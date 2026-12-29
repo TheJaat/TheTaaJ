@@ -158,12 +158,17 @@ pub(crate) struct File {
     /// one memory object, kept while the file is open, grown to the
     /// largest read (at most 4 MiB), let go when the File is.
     pub(crate) window: taaj::files::ReadWindow,
+    /// Reads answered with no message while the file is as it was opened
+    /// (fs-pages-2, `taaj::files::File::read_shared`): its end, and from
+    /// the second read on its bytes, from the service's shared object of
+    /// it. Let go when the File is.
+    pub(crate) share: taaj::files::ReadShare,
 }
 
 impl File {
     /// A file newly open, at its start or `offset`.
     pub(crate) fn new(file: taaj::files::File, path: String, offset: u64, flags: c_int) -> File {
-        File { file, path, offset, flags, window: taaj::files::ReadWindow::new() }
+        File { file, path, offset, flags, window: taaj::files::ReadWindow::new(), share: taaj::files::ReadShare::new() }
     }
 
     fn reads(&self) -> bool {
@@ -874,10 +879,16 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: usize) -> i
             if !file.reads() {
                 return fail(EBADF);
             }
-            // More than a message: through the file's window, one
-            // request (fread-big-1). (`file` is a guard: its fields
-            // borrowed apart through one &mut.)
+            // (`file` is a guard: its fields borrowed apart through one
+            // &mut.)
             let file = &mut *file;
+            // The file as it was opened: no message (fs-pages-2).
+            if let Some(taken) = file.file.read_shared(file.offset, out, &mut file.share) {
+                file.offset += taken as u64;
+                return taken as isize;
+            }
+            // More than a message: through the file's window, one
+            // request (fread-big-1).
             match file.file.read_at_with(file.offset, out, &mut file.window) {
                 Ok(taken) => {
                     file.offset += taken as u64;
@@ -1072,6 +1083,10 @@ pub unsafe extern "C" fn pread(fd: c_int, buffer: *mut c_void, count: usize, off
         return fail(EBADF);
     }
     let file = &mut *file;
+    // The file as it was opened: no message (fs-pages-2).
+    if let Some(taken) = file.file.read_shared(offset, out, &mut file.share) {
+        return taken as isize;
+    }
     match file.file.read_at_with(offset, out, &mut file.window) {
         Ok(taken) => taken as isize,
         Err(error) => fail(reason(error)),

@@ -351,9 +351,11 @@ static int files(const char *dir)
  * watch (fs-pages-1): `taajbench loop WHAT DIR SECONDS`, WHAT one of
  * append (4 KiB writes to one file, cut back to nothing every 4 MiB),
  * create (create, write 4 KiB, close, no fsync; then unlink), stat,
- * read (open, read 4 KiB, close), unlink (create and close, then
- * unlink: both timed). Prints how many and the microseconds each: not
- * a result of the table. */
+ * read (open, read 4 KiB, close), readall (open, read 4 KiB, read to
+ * the end, close: what cat and fread do), pread (one descriptor, the
+ * same 4 KiB read again and again: fs-pages-2), unlink (create and
+ * close, then unlink: both timed). Prints how many and the microseconds
+ * each: not a result of the table. */
 static int loop(const char *what, const char *dir, int seconds)
 {
     char name[480], file[512];
@@ -365,13 +367,14 @@ static int loop(const char *what, const char *dir, int seconds)
     file[0] = 0;
     memset(buffer, 'x', SMALL_SIZE);
     int fd = -1;
+    struct stat st;
     if (!strcmp(what, "append")) {
         fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) {
             failed("loop open");
             return 1;
         }
-    } else if (!strcmp(what, "stat") || !strcmp(what, "read")) {
+    } else if (!strcmp(what, "stat") || !strcmp(what, "read") || !strcmp(what, "readall") || !strcmp(what, "pread")) {
         int made = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (made < 0 || write(made, buffer, SMALL_SIZE) != SMALL_SIZE || fsync(made) != 0) {
             failed("loop make");
@@ -382,12 +385,27 @@ static int loop(const char *what, const char *dir, int seconds)
         }
         close(made);
     } else if (strcmp(what, "create") && strcmp(what, "unlink")) {
-        printf("taajbench loop: WHAT is append, create, stat, read or unlink\n");
+        printf("taajbench loop: WHAT is append, create, stat, read, readall, pread or unlink\n");
         return 1;
+    }
+    int reading = -1;
+    if (!strcmp(what, "pread")) {
+        /* A program's first few path requests go on its shared channel
+         * to the file service; from the fourth its private root is open
+         * (j115-13), and a file opened through it can be read with no
+         * message (fs-pages-2). A few looks first, as any program that
+         * reads a file again and again has made. */
+        for (int i = 0; i < 4; i++)
+            stat(name, &st);
+        reading = open(name, O_RDONLY);
+        if (reading < 0) {
+            failed("loop open");
+            unlink(name);
+            return 1;
+        }
     }
     long count = 0;
     double start = now_us(), end = start + seconds * 1e6, at = start;
-    struct stat st;
     while (at < end) {
         for (int i = 0; i < 64; i++, count++) {
             int ok = 1;
@@ -397,9 +415,13 @@ static int loop(const char *what, const char *dir, int seconds)
                     ok = ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0;
             } else if (!strcmp(what, "stat")) {
                 ok = stat(name, &st) == 0 && st.st_size == SMALL_SIZE;
-            } else if (!strcmp(what, "read")) {
+            } else if (reading >= 0) {
+                ok = pread(reading, buffer, SMALL_SIZE, 0) == SMALL_SIZE;
+            } else if (!strcmp(what, "read") || !strcmp(what, "readall")) {
                 int r = open(name, O_RDONLY);
                 ok = r >= 0 && read(r, buffer, SMALL_SIZE) == SMALL_SIZE;
+                if (ok && what[4] == 'a')
+                    ok = read(r, buffer, SMALL_SIZE) == 0;
                 if (r >= 0)
                     close(r);
             } else {
@@ -414,6 +436,8 @@ static int loop(const char *what, const char *dir, int seconds)
                 failed("loop");
                 if (fd >= 0)
                     close(fd);
+                if (reading >= 0)
+                    close(reading);
                 unlink(file);
                 unlink(name);
                 return 1;
@@ -423,6 +447,8 @@ static int loop(const char *what, const char *dir, int seconds)
     }
     if (fd >= 0)
         close(fd);
+    if (reading >= 0)
+        close(reading);
     unlink(name);
     printf("taajbench: loop %s %ld in %.0f ms: %.2f us each\n", what, count, (at - start) / 1e3, (at - start) / (double)count);
     return 0;

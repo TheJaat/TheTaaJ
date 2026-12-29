@@ -1222,8 +1222,7 @@ fn shared_follow(nodes: &Nodes, shared: &mut fileserver::shared::Shared) {
 /// (`Store::pin_changes`, j115-rest-1). A detached object is written to
 /// nothing more: not among them.
 fn shared_pins(store: &mut impl Store, shared: &fileserver::shared::Shared) {
-    let paths: Vec<&str> = shared.files.iter().filter(|file| !file.detached).map(|file| file.path.as_str()).collect();
-    store.pin_changes(&paths);
+    store.pin_changes(&shared.pinned());
 }
 
 /// Whether an object's lists may grow by `more` pages: their kernel
@@ -1317,10 +1316,8 @@ fn map_shared(
             file.strong = object;
             file.channel = channel;
             shared.files.push(file);
-            // From now on its mappings write what no request carries:
-            // clients' kept answers of it held off, before this answer
-            // goes (j115-rest-1; `serve_one` keeps it so).
-            shared_pins(store, shared);
+            // Pinned below if a writable handle is asked (j115-rest-1,
+            // fs-pages-2).
             bind(channel, SHARED | id);
             (shared.files.len() - 1, true)
         }
@@ -1333,6 +1330,12 @@ fn map_shared(
     // away on the way, so the program may still give its one handle away
     // (and close its hold) - the receiver then maps a detached object
     // (journal: Not done).
+    // The first writable handle: from now on its mappings write what no
+    // request carries - pinned before this answer goes (fs-pages-2: one
+    // only ever read through is not; `SharedFile::writable`).
+    if shared.give_writable(index, target.write) {
+        shared_pins(store, shared);
+    }
     let rights = taaj::rights::READ | taaj::rights::TRANSFER | if target.write { taaj::rights::WRITE } else { 0 };
     match taaj::duplicate(shared.files[index].strong, rights) {
         Ok(copy) => {

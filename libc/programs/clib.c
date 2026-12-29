@@ -951,6 +951,59 @@ static void files(void)
     check(execvp("no-such-program", arguments) == -1 && errno == ENOENT, "execvp of nothing: ENOENT");
 }
 
+/* Reads answered from the file service's shared object while the file
+ * is as it was opened (fs-pages-2): from a descriptor's second read on,
+ * and its end at once. Every change to the file - a write through
+ * another descriptor, a truncate, a rename over its name, a second name -
+ * is seen by the next read, as when every read was asked. */
+static int read_is(int fd, off_t at, const char *want, size_t length)
+{
+    char got[32] = "";
+    return length < sizeof got && pread(fd, got, sizeof got, at) == (ssize_t)length && memcmp(got, want, length) == 0;
+}
+
+static void shared_reads(void)
+{
+    const char *name = "shared-read";
+    int w = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(w >= 0 && write(w, "abcdefgh", 8) == 8, "shared reads: a file of 8 bytes written");
+    int r = open(name, O_RDONLY);
+    char got[8] = "";
+    check(r >= 0 && read(r, got, 4) == 4 && memcmp(got, "abcd", 4) == 0, "shared reads: the first read, asked");
+    check(read(r, got, 4) == 4 && memcmp(got, "efgh", 4) == 0, "shared reads: the second, from the object");
+    check(read(r, got, 4) == 0, "shared reads: the end");
+    check(read_is(r, 0, "abcdefgh", 8), "shared reads: pread from the object");
+    check(lseek(r, 2, SEEK_SET) == 2 && read(r, got, 3) == 3 && memcmp(got, "cde", 3) == 0, "shared reads: after lseek");
+    check(pwrite(w, "XY", 2, 0) == 2 && read_is(r, 0, "XYcdefgh", 8), "shared reads: a write through another descriptor is seen");
+    check(pwrite(w, "ijk", 3, 8) == 3 && read_is(r, 6, "ghijk", 5), "shared reads: and bytes it added");
+
+    int r2 = open(name, O_RDONLY);
+    check(r2 >= 0 && read_is(r2, 0, "XYcdefghijk", 11) && read_is(r2, 1, "Ycdefghijk", 10), "shared reads: a new descriptor's object");
+    check(ftruncate(w, 3) == 0 && read_is(r2, 0, "XYc", 3), "shared reads: a truncate is seen");
+
+    int r3 = open(name, O_RDONLY);
+    check(r3 >= 0 && read_is(r3, 0, "XYc", 3) && read_is(r3, 0, "XYc", 3), "shared reads: before a rename over the name");
+    int n = open("shared-new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(n >= 0 && write(n, "NEW!", 4) == 4 && close(n) == 0 && rename("shared-new", name) == 0, "shared reads: another file renamed over it");
+    check(read_is(r3, 0, "XYc", 3), "shared reads: the open file is still the old one");
+    int r4 = open(name, O_RDONLY);
+    check(r4 >= 0 && read_is(r4, 0, "NEW!", 4) && read_is(r4, 0, "NEW!", 4), "shared reads: the new file, from its object");
+    check(link(name, "shared-link") == 0, "shared reads: a second name");
+    int l = open("shared-link", O_WRONLY);
+    check(l >= 0 && pwrite(l, "n", 1, 0) == 1 && read_is(r4, 0, "nEW!", 4), "shared reads: a write through the second name is seen");
+    if (l >= 0)
+        close(l);
+    int r5 = open(name, O_RDONLY);
+    check(r5 >= 0 && read_is(r5, 0, "nEW!", 4) && read_is(r5, 0, "nEW!", 4), "shared reads: a file with two names, asked each time");
+    int e = open("shared-empty", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(e >= 0 && read(e, got, 4) == 0 && write(e, "z", 1) == 1 && read_is(e, 0, "z", 1), "shared reads: an empty file's end, then a byte written");
+    int fds[] = {w, r, r2, r3, r4, r5, e};
+    for (size_t i = 0; i < sizeof fds / sizeof fds[0]; i++)
+        if (fds[i] >= 0)
+            close(fds[i]);
+    check(unlink(name) == 0 && unlink("shared-link") == 0 && unlink("shared-empty") == 0, "shared reads: the files removed");
+}
+
 /* ---- what C++'s library needs ---- */
 
 static int constructed;
@@ -8021,6 +8074,7 @@ int main(int argc, char **argv)
     scheduling();
     timers();
     files();
+    shared_reads();
     attributes();
     unlinking_links();
     queries();

@@ -2962,7 +2962,7 @@ pub fn memory_read(memory: Handle, offset: u64, buffer: &mut [u8]) -> Result<(),
 /// `memory_read` with a deadline (loader-safe-1): `deadline`, in
 /// nanoseconds of `monotonic_ns`, ends every wait for a page a pager
 /// gives. A file service's clean paged object (or an alias of one) is
-/// read too. TimedOut if a page has not come by then, BadAddress if its
+/// read too, and a file's shared object (`abi::pager::FILE`, fs-pages-2). TimedOut if a page has not come by then, BadAddress if its
 /// pager cannot give it (a bad block) - never a fault, as a touch of a
 /// mapping of it would be. WrongType for any other paged object.
 pub fn memory_read_until(memory: Handle, offset: u64, buffer: &mut [u8], deadline: u64) -> Result<(), Error> {

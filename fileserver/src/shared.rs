@@ -296,6 +296,13 @@ pub struct SharedFile {
     /// zeros and nothing is written back. Its pages are still the room's,
     /// and dropped to make room (their bytes go: it is no file's).
     pub detached: bool,
+    /// A writable handle of it was ever given (MAP_SHARE_WRITE): then its
+    /// mappings may write what no request carries, and clients' kept
+    /// answers of it are held off (`Shared::pinned`, j115-rest-1). One
+    /// only ever given read-only - libc's read() of a file (fs-pages-2)
+    /// - changes only by requests, each marked, and is not pinned: a
+    /// kept answer of it, and a read through it, hold until a mark.
+    pub writable: bool,
     /// The last write-back error (a dirty page that could not be written
     /// to the file), and how many there have been, wrapping: each open
     /// file is told of them once, at its next fsync or msync (`take_error`),
@@ -331,6 +338,7 @@ impl SharedFile {
             guards: Vec::new(),
             holds: Vec::new(),
             detached: false,
+            writable: false,
             error: None,
             errors: 0,
             error_seen: false,
@@ -743,6 +751,25 @@ impl Shared {
                 None => file.detached = true,
             }
         }
+    }
+
+    /// The paths whose clients' kept answers are held off
+    /// (`Store::pin_changes`): the files with an object a writable
+    /// handle of was given, and not detached (a detached one is written
+    /// to nothing more). One only read through is not among them
+    /// (fs-pages-2, `SharedFile::writable`).
+    pub fn pinned(&self) -> Vec<&str> {
+        self.files.iter().filter(|file| !file.detached && file.writable).map(|file| file.path.as_str()).collect()
+    }
+
+    /// Whether a mapping of `index` asked `writable` changes what is
+    /// pinned: the first writable one. Marks it so (`pinned` then has
+    /// it): the caller pins again before it answers.
+    pub fn give_writable(&mut self, index: usize, writable: bool) -> bool {
+        let file = &mut self.files[index];
+        let first = writable && !file.writable;
+        file.writable |= writable;
+        first
     }
 
     /// The object of the file at `path`, for a new mapping: the file's
@@ -2458,4 +2485,23 @@ mod tests {
         assert_eq!(Take::from_answer(2, 5), Take::Moving(5));
         assert_eq!(Take::from_answer(1, 5), Take::None);
     }
+
+    /// fs-pages-2: an object only ever given read-only is not pinned; the
+    /// first writable handle pins it (and says so once), a detached one
+    /// never is.
+    #[test]
+    fn only_writable_objects_are_pinned_fs_pages_2() {
+        let mut shared = Shared::new(4096);
+        shared.files.push(SharedFile::new(1, "r", 7, 1));
+        shared.files.push(SharedFile::new(2, "w", 8, 1));
+        assert!(shared.pinned().is_empty(), "nothing writable given yet");
+        assert!(!shared.give_writable(0, false), "a read-only handle pins nothing");
+        assert!(shared.give_writable(1, true), "the first writable handle");
+        assert!(!shared.give_writable(1, true), "said once");
+        assert!(!shared.give_writable(1, false), "a read-only one after keeps it pinned");
+        assert_eq!(shared.pinned(), vec!["w"]);
+        shared.files[1].detached = true;
+        assert!(shared.pinned().is_empty(), "detached: written to nothing more");
+    }
+
 }
