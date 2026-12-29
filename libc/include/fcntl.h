@@ -17,6 +17,12 @@ extern "C" {
 #define O_EXCL   0200   /* with O_CREAT: fail if it is there */
 #define O_TRUNC  01000  /* empty it first */
 #define O_APPEND 02000  /* every write goes at the end */
+/* Each write returns once it is on the disk (write-batch-1: a plain
+ * write is otherwise on it within 50 ms, or at fsync). Linux's numbers:
+ * O_SYNC includes O_DSYNC's bit; here they mean the same. */
+#define O_DSYNC  010000
+#define O_SYNC   04010000
+#define O_RSYNC  O_SYNC
 
 /* Accepted, and meaning nothing more here: a program cannot replace
  * itself with another (exec), so there is nothing to close on it;

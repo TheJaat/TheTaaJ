@@ -305,9 +305,15 @@ int dup2(int fd, int to);
 int pipe(int fds[2]);
 int pipe2(int fds[2], int flags);
 
-/* Writing out to the disk: fsync waits until what was written to the
- * file is on it; sync does so for every file this program has open. */
+/* Writing out to the disk (write-batch-1): the file service holds a
+ * plain write for up to 50 ms before it is on the disk, so a power cut
+ * in that time loses it. fsync and fdatasync wait until what was written
+ * to the file is on it (and everything else the service held with it);
+ * syncfs does so for the file service that holds the file; sync for
+ * everything written, by any program. */
 int fsync(int fd);
+int fdatasync(int fd);
+int syncfs(int fd);
 void sync(void);
 
 #ifdef __cplusplus

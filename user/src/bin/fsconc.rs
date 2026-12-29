@@ -25,7 +25,9 @@
 //! For each: the requests a second from all threads together, and each
 //! request's time as a client saw it - the mean, the 99th percentile
 //! and the longest. Only times are measured; what they mean is for the
-//! journal (docs/design/fs-threads.md), not a test.
+//! journal (docs/design/fs-threads.md), not a test. Since write-batch-1
+//! the file service holds plain writes for a commit within 50 ms, so
+//! "each a commit" above is each a commit only where /etc/fs-no-defer is.
 
 #![no_std]
 #![no_main]

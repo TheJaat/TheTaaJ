@@ -1961,6 +1961,9 @@ impl Shell {
         if self.read_users_file(&made) == Read::Missing {
             files.write(&made, b"users were made: a lost or damaged /etc/users never starts without a log-in\n").map_err(|error| failed("/etc/users.made", error))?;
         }
+        // On the disk before "from the next start" is said (write-batch-1:
+        // a write is answered before its commit).
+        files.sync(&alloc::format!("/{}", users::USERS)).map_err(|error| failed("/etc/users", error))?;
         Ok(())
     }
 }

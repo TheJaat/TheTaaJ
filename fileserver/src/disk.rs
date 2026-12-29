@@ -877,6 +877,24 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.volume.has_held_changes()
     }
 
+    /// TaajFS holds a change in its pending tree until `commit_held`
+    /// (J71), and says how much (write-batch-1).
+    fn defers_writes(&self) -> bool {
+        true
+    }
+
+    fn held_bytes(&self) -> u64 {
+        self.volume.held_blocks() as u64 * taajfs::format::BLOCK_SIZE as u64
+    }
+
+    fn free_for_writes(&self) -> u64 {
+        u64::from(self.volume.free_blocks()) * taajfs::format::BLOCK_SIZE as u64
+    }
+
+    fn committed_generation(&self) -> Option<u64> {
+        Some(u64::from(self.volume.superblock().generation))
+    }
+
     fn sync(&mut self) -> Result<(), Status> {
         self.volume.flush().map_err(status)
     }
@@ -2452,5 +2470,193 @@ pub(crate) mod tests {
         assert_eq!(s.hold_again("removed", &versions[2]), Err(Status::NotFound), "not there");
         assert_eq!(s.hold_again("kept", &versions[0][..15]), Err(Status::BadRequest));
         assert_eq!(s.hold_again(".clones/x/kept", &versions[0]), Err(Status::NotPermitted));
+    }
+
+    // ---- write-back (write-batch-1) ------------------------------------------
+    //
+    // The request loop now answers a plain write before its commit and
+    // holds it over several groups (`hold` again at each, nothing
+    // committed) until a request judged Now, a deadline or fsync commits
+    // all of it (`crate::writeback`). These cut the power after every
+    // number of the disk's requests, on a disk with a write cache whose
+    // cached writes land or not by a pattern, and check what is found:
+    // a whole prefix of the requests, never part of one.
+
+    /// A volume on a disk with a write cache, `setup` done and on the
+    /// medium: its blocks.
+    fn cached_base(setup: impl FnOnce(&mut DiskStore<taajfs::CachingDisk>)) -> Vec<taajfs::format::Block> {
+        let mut device = taajfs::CachingDisk::new(vec![[0u8; BLOCK_SIZE]; 512], None);
+        format_volume(&mut device, 512).unwrap();
+        let mut s = DiskStore::mount(device).unwrap();
+        setup(&mut s);
+        let mut device = s.into_device();
+        taajfs::BlockDevice::flush(&mut device).unwrap();
+        device.blocks
+    }
+
+    /// The power gone: each cached write landed if `pattern`'s bit for it
+    /// says so; the volume checked clean, and mounted again.
+    fn cut_cached(mut device: taajfs::CachingDisk, pattern: u32) -> DiskStore<taajfs::CachingDisk> {
+        let mut n = 0u32;
+        device.lose_power(|_| {
+            n += 1;
+            pattern >> (n % 32) & 1 == 1
+        });
+        let report = taajfs::check::check(&mut device).expect("a volume");
+        assert!(report.is_clean(), "nothing corrupt: {:?}", report.problems);
+        DiskStore::mount(device).expect("always mountable")
+    }
+
+    /// One request through the protocol, as the loop serves it: its status.
+    fn ask<D: BlockDevice>(s: &mut DiskStore<D>, op: u8, name: &str, number: u64, data: &[u8]) -> Status {
+        let mut message = [0u8; MESSAGE_MAX];
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = Request { op, name, number, data }.encode(&mut message).unwrap();
+        serve(s, Access::ReadWrite, &message[..n], &mut reply);
+        Status::from_u8(reply[0])
+    }
+
+    fn whole<D: BlockDevice>(s: &mut DiskStore<D>, name: &str) -> Option<Vec<u8>> {
+        let size = s.size(name).ok()?;
+        let mut data = vec![0u8; size as usize];
+        assert_eq!(s.read(name, 0, &mut data), Ok(size as usize));
+        Some(data)
+    }
+
+    const PATTERNS: [u32; 4] = [0, u32::MAX, 0x5555_5555, 0x0f0f_3c3c];
+
+    #[test]
+    fn a_file_replaced_by_a_rename_over_it_is_old_or_new_after_any_power_cut() {
+        // The atomic replace: the new file written (answered, held, in
+        // two groups), then renamed over the old one - the rename judged
+        // Now, so it commits the held data with it. Never the old name
+        // with an empty or partly written file (ext4's auto_da_alloc
+        // case): copy-on-write and one commit for all of it.
+        let old = vec![0x11u8; 2 * BLOCK_SIZE + 5];
+        let new: Vec<u8> = (0..3 * BLOCK_SIZE + 77).map(|i| (i % 251) as u8).collect();
+        let base = cached_base(|s| s.write("conf", 0, &old).map(|_| ()).unwrap());
+        // As the loop judges them: the writes held, the rename committing.
+        let judged = |op, name, data: &[u8]| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op, name, number: 0, data }.encode(&mut message).unwrap();
+            crate::writeback::judge(&message[..n])
+        };
+        assert_eq!(judged(protocol::WRITE, "conf.new", &new[..8]), crate::writeback::Commit::Defer);
+        assert_eq!(judged(protocol::RENAME, "conf.new", b"conf"), crate::writeback::Commit::Now);
+        for pattern in PATTERNS {
+            let mut cuts = 0;
+            for allowed in 0.. {
+                let mut s = match DiskStore::mount(taajfs::CachingDisk::new(base.clone(), Some(allowed))) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                s.hold();
+                let mut done = ask(&mut s, protocol::WRITE, "conf.new", 0, &new[..BLOCK_SIZE]) == Status::Ok;
+                s.hold();
+                done &= ask(&mut s, protocol::WRITE, "conf.new", BLOCK_SIZE as u64, &new[BLOCK_SIZE..]) == Status::Ok;
+                s.hold();
+                done &= ask(&mut s, protocol::RENAME, "conf.new", 0, b"conf") == Status::Ok;
+                let committed = done && s.commit_held().is_ok();
+                let mut s = cut_cached(s.into_device(), pattern);
+                let conf = whole(&mut s, "conf");
+                assert!(conf.as_ref() == Some(&old) || conf.as_ref() == Some(&new), "after {allowed} requests, pattern {pattern:#x}: {} bytes", conf.map_or(0, |c| c.len()));
+                assert_eq!(s.stat("conf.new"), Err(Status::NotFound), "the new name never alone: it is committed only with its rename");
+                if committed {
+                    assert_eq!(conf, Some(new.clone()), "committed: the new file");
+                    break;
+                }
+                cuts += 1;
+            }
+            assert!(cuts > 3, "cuts came at the commit");
+        }
+    }
+
+    #[test]
+    fn a_file_emptied_and_rewritten_while_held_is_old_or_new_after_any_power_cut() {
+        // O_TRUNC, then the writes: all held, then committed at once (an
+        // fsync, or one deadline for all of them). The emptying is held
+        // with them, so a crash finds the old bytes, never the file empty.
+        // (Split by a deadline, it is not all or nothing: the module's
+        // docs.)
+        let old = vec![0x22u8; BLOCK_SIZE + 9];
+        let new: Vec<u8> = (0..2 * BLOCK_SIZE + 3).map(|i| (i % 13) as u8 + 1).collect();
+        let base = cached_base(|s| s.write("data", 0, &old).map(|_| ()).unwrap());
+        for pattern in PATTERNS {
+            for allowed in 0.. {
+                let Ok(mut s) = DiskStore::mount(taajfs::CachingDisk::new(base.clone(), Some(allowed))) else { continue };
+                s.hold();
+                let mut done = ask(&mut s, protocol::TRUNCATE, "data", 0, &[]) == Status::Ok;
+                for (n, piece) in new.chunks(BLOCK_SIZE / 2).enumerate() {
+                    s.hold();
+                    done &= ask(&mut s, protocol::WRITE, "data", (n * BLOCK_SIZE / 2) as u64, piece) == Status::Ok;
+                }
+                let committed = done && s.commit_held().is_ok();
+                let mut s = cut_cached(s.into_device(), pattern);
+                let data = whole(&mut s, "data");
+                assert!(data.as_ref() == Some(&old) || data.as_ref() == Some(&new), "after {allowed} requests: {:?} bytes", data.map(|d| d.len()));
+                if committed {
+                    assert_eq!(data, Some(new.clone()));
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_power_cut_loses_only_the_writes_held_since_the_last_commit_whole() {
+        // Appends answered and held; one fsync between them. The power
+        // cut finds everything up to the fsync, and nothing after it -
+        // whole requests, from the end.
+        let base = cached_base(|s| s.write("log", 0, b"a\n").map(|_| ()).unwrap());
+        for pattern in PATTERNS {
+            let mut s = DiskStore::mount(taajfs::CachingDisk::new(base.clone(), None)).unwrap();
+            s.hold();
+            assert_eq!(ask(&mut s, protocol::WRITE, "log", APPEND, b"b\n"), Status::Ok);
+            s.hold();
+            assert_eq!(ask(&mut s, protocol::WRITE, "log", APPEND, b"c\n"), Status::Ok);
+            assert_eq!(whole(&mut s, "log"), Some(b"a\nb\nc\n".to_vec()), "held writes read at once");
+            // fsync: a request judged Now - the group commits.
+            s.hold();
+            assert_eq!(ask(&mut s, protocol::STAT, "log", protocol::STAT_SYNC, &[]), Status::Ok);
+            s.commit_held().unwrap();
+            s.hold();
+            assert_eq!(ask(&mut s, protocol::WRITE, "log", APPEND, b"d\n"), Status::Ok);
+            s.hold();
+            assert_eq!(ask(&mut s, protocol::WRITE, "made", 0, b"new"), Status::Ok);
+            assert!(s.holds_changes() && s.held_bytes() > 0, "held, and how much");
+            let mut s = cut_cached(s.into_device(), pattern);
+            assert_eq!(whole(&mut s, "log"), Some(b"a\nb\nc\n".to_vec()), "pattern {pattern:#x}: up to the fsync");
+            assert_eq!(s.stat("made"), Err(Status::NotFound), "made after it: gone");
+        }
+    }
+
+    #[test]
+    fn a_held_write_past_the_space_is_refused_at_the_write_and_the_rest_commits() {
+        // Space is given at the write, not at the commit: the write that
+        // does not fit is refused (ENOSPC at write()), the ones before
+        // it, answered, commit - the commit's own blocks were kept back.
+        let mut s = fresh();
+        let free = s.free_for_writes();
+        assert_eq!(s.held_bytes(), 0, "nothing held");
+        s.hold();
+        let piece = vec![7u8; 4 * BLOCK_SIZE];
+        let mut written = 0u64;
+        let refused = loop {
+            match s.write("big", written, &piece) {
+                Ok(_) => written += piece.len() as u64,
+                Err(status) => break status,
+            }
+            s.hold();
+            assert!(s.held_bytes() >= written, "the blocks held counted");
+            assert!(s.free_for_writes() < free, "and taken from what is free");
+        };
+        assert_eq!(refused, Status::Full);
+        assert!(written > 0);
+        assert!(crate::writeback::must_commit_now(s.held_bytes(), s.free_for_writes()), "held past what is left: committed at once by the loop");
+        s.commit_held().unwrap();
+        assert_eq!(s.held_bytes(), 0);
+        let mut s = remount(s);
+        assert_eq!(s.size("big"), Ok(written), "every write answered is there");
+        assert_eq!(contents(&mut s, "big"), vec![7u8; written as usize]);
     }
 }

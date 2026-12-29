@@ -611,6 +611,18 @@ impl<S: Store> Store for Marked<S> {
     fn holds_changes(&self) -> bool {
         self.inner.holds_changes()
     }
+    fn defers_writes(&self) -> bool {
+        self.inner.defers_writes()
+    }
+    fn held_bytes(&self) -> u64 {
+        self.inner.held_bytes()
+    }
+    fn free_for_writes(&self) -> u64 {
+        self.inner.free_for_writes()
+    }
+    fn committed_generation(&self) -> Option<u64> {
+        self.inner.committed_generation()
+    }
     fn cache_counts(&self) -> Option<(u64, u64)> {
         self.inner.cache_counts()
     }
@@ -855,6 +867,115 @@ mod tests {
         let mut device = MemDevice::new(4096);
         taajfs::volume::format(&mut device, 4096).expect("format");
         DiskStore::mount(Cache::new(device, 512)).expect("mount")
+    }
+
+    /// Every request the marks pass on reaches the store as it was asked,
+    /// and its answer comes back unchanged (write-batch-1: the three it
+    /// added - whether writes are held, how much, the room for them - and
+    /// the rest of the store with them): the same calls on a bare store
+    /// and on a marked one, on two volumes made alike, answer alike.
+    #[test]
+    fn the_marks_pass_every_request_and_answer_on_unchanged() {
+        let mut bare = disk();
+        let mut marked = Marked::new(disk(), None);
+        macro_rules! alike {
+            ($($call:tt)*) => {{
+                let (a, b) = (format!("{:?}", bare.$($call)*), format!("{:?}", marked.$($call)*));
+                assert_eq!(a, b, "{}", stringify!($($call)*));
+            }};
+        }
+        alike!(defers_writes());
+        alike!(held_bytes());
+        alike!(free_for_writes());
+        alike!(committed_generation());
+        alike!(hold());
+        alike!(write_whole("f", b"hello"));
+        alike!(held_bytes());
+        alike!(holds_changes());
+        alike!(make_directory("d"));
+        alike!(touch("d/t"));
+        alike!(write("f", APPEND, b" world"));
+        alike!(truncate("f", 8));
+        alike!(size("f"));
+        alike!(stat("f"));
+        alike!(stamp("f"));
+        alike!(time("f"));
+        alike!(identity("f").is_some());
+        alike!(metadata("f"));
+        alike!(stat_all("f", true));
+        alike!(set_mode("f", 0o600));
+        alike!(set_owner("f", 7, 7));
+        alike!(set_times("f", Some(5), Some(6)));
+        alike!(link("f", "g"));
+        alike!(symlink("s", b"f"));
+        alike!(read_link("s"));
+        alike!(find_link("s", true));
+        alike!(make_socket("sock", 0o600));
+        alike!(socket_identity("sock").is_ok());
+        alike!(other_names("f"));
+        alike!(set_attribute("f", Attribute { name: String::from("user.k"), kind: 1, value: b"v".to_vec() }));
+        alike!(attributes("f"));
+        alike!(remove_attribute("f", "user.k"));
+        alike!(make_index("user.k", 1));
+        alike!(indexes());
+        alike!(query("", "user.k == \"v\""));
+        alike!(query_file("", "f", "user.k == \"v\""));
+        alike!(remove_index("user.k"));
+        alike!(rename("g", "h"));
+        alike!(remove("h"));
+        alike!(commit_held());
+        alike!(sync());
+        alike!(committed_generation());
+        alike!(read_only());
+        alike!(exact_names());
+        alike!(shares_maps());
+        alike!(holds_files());
+        alike!(space());
+        alike!(over());
+        alike!(cache_counts().is_some());
+        alike!(cache_limit(None) > 0);
+        alike!(scrub_start());
+        alike!(scrub_step(1 << 20));
+        alike!(mended_on_reads());
+        alike!(trim_start());
+        alike!(trim_step(1 << 20).is_ok());
+        alike!(discards_waiting());
+        alike!(owed_wipe());
+        alike!(reseal_owed());
+        alike!(quotas(None));
+        alike!(set_quota(7, 100, 10));
+        alike!(quotas(Some(7)));
+        alike!(snapshot_take("snap"));
+        alike!(snapshot_list().map(|list| list.len()));
+        alike!(clone_make("snap", "c"));
+        alike!(clone_list().map(|list| list.len()));
+        alike!(clone_delete("c"));
+        alike!(snapshot_delete("snap"));
+        let (mut a, mut b) = ([0u8; 16], [0u8; 16]);
+        assert_eq!(bare.read("f", 0, &mut a), marked.read("f", 0, &mut b));
+        assert_eq!(a, b);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        bare.list("", 0, &mut |name, kind, size| { a.push(format!("{name} {kind:?} {size}")); true }).unwrap();
+        marked.list("", 0, &mut |name, kind, size| { b.push(format!("{name} {kind:?} {size}")); true }).unwrap();
+        assert_eq!(a, b);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        bare.list_identified("", 0, &mut |name, _, _, _| { a.push(String::from(name)); true }).unwrap();
+        marked.list_identified("", 0, &mut |name, _, _, _| { b.push(String::from(name)); true }).unwrap();
+        assert_eq!(a, b);
+        let (held_a, held_b) = (bare.hold_file("f"), marked.hold_file("f"));
+        assert_eq!(held_a.map(|(_, size)| size), held_b.map(|(_, size)| size));
+        if let (Ok((ia, _)), Ok((ib, _))) = (held_a, held_b) {
+            let (mut a, mut b) = ([0u8; 8], [0u8; 8]);
+            assert_eq!(bare.read_held(ia, 0, &mut a), marked.read_held(ib, 0, &mut b));
+            assert_eq!(a, b);
+            let (va, vb) = (bare.held_version(ia), marked.held_version(ib));
+            assert_eq!(va.is_some(), vb.is_some());
+            if let (Some(va), Some(vb)) = (va, vb) {
+                assert_eq!(bare.hold_again("f", &va).map(|(_, size)| size), marked.hold_again("f", &vb).map(|(_, size)| size));
+            }
+            bare.release_hold(ia);
+            marked.release_hold(ib);
+        }
     }
 
     #[test]

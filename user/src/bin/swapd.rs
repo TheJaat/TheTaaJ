@@ -654,7 +654,8 @@ impl Keeper {
         self.order.wrote();
         let refusing = self.disk.refusing();
         let files = &self.files;
-        let (wrote, error) = match self.pending.write(self.page_size, |at, run| files.write_from(FILE, at, run).map(|_| ())) {
+        // Synced before the bytes are let go (write-batch-1; `write_and_sync`).
+        let (wrote, error) = match self.pending.write_and_sync(self.page_size, |at, run| files.write_from(FILE, at, run).map(|_| ()), || files.sync(FILE)) {
             Ok(()) => (swapkeep::disk::Wrote::All, None),
             Err(error) if may_pass(error) => (swapkeep::disk::Wrote::Passing, Some(error)),
             Err(error) => (swapkeep::disk::Wrote::Lasting, Some(error)),

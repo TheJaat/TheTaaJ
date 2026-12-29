@@ -92,6 +92,23 @@ pub fn wait_until(handles: &[Handle], deadline: u64) -> Result<Waited, Error> {
     waited(|| crate::object_wait_once(handles, Some(deadline)))
 }
 
+/// As `crate::port_wait`: until an event comes on `port` (its key in
+/// `keys`), the tick count reaches `deadline`, or SIGTERM - which ends
+/// it as a deadline passed would, Ok(None): the caller looks at `asked`
+/// (write-batch-1: the file service, whose loop commits what it holds
+/// and ends). Without `catch` it is `crate::port_wait`.
+pub fn port_wait(port: Handle, keys: &mut [u64], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    loop {
+        if asked() {
+            return Ok(None);
+        }
+        match crate::port_wait_once(port, keys, deadline) {
+            Err(Error::Interrupted) => continue,
+            other => return other,
+        }
+    }
+}
+
 fn waited(mut once: impl FnMut() -> Result<Option<usize>, Error>) -> Result<Waited, Error> {
     loop {
         if asked() {

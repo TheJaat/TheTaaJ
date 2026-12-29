@@ -2648,7 +2648,7 @@ A system that restarts crashed drivers must answer the question a user asks afte
 The guarantees come from two layers:
 
 - the **driver layer**: a new driver resets the device, takes the same channels and DMA memory, and serves on; a request in flight when the old one died gets no answer, and its reply channel closes, so the client is told;
-- the **file system layer**: a write is answered only after it is **committed** (copy-on-write, the disk's cache flushed), so an answered write survives any later crash; an unanswered one is tried again (see [10-storage-and-file-systems](10-storage-and-file-systems.md)).
+- the **file system layer**: a change is answered only after it is **committed** (copy-on-write, the disk's cache flushed), so an answered change survives any later crash; an unanswered one is tried again. Plain writes are the exception since write-batch-1: answered at once, they are committed with the next change, an fsync, or within 50 ms, and a crash before that loses the last of them whole (see [10-storage-and-file-systems](10-storage-and-file-systems.md)).
 
 A **watchdog** finds drivers that hang instead of crash: `init` asks each disk driver INFO every second and stops one that has not answered for 2 s ([08-services-and-supervision](08-services-and-supervision.md)).
 

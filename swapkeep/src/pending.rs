@@ -112,7 +112,24 @@ impl Waiting {
     /// came. At the first write that fails, it and the rest stay
     /// waiting - the file service that refused one run would refuse the
     /// next (swapd-safe-1) - and its error is returned.
-    pub fn write<E>(&mut self, page_size: u64, mut write: impl FnMut(u64, &[u8]) -> Result<(), E>) -> Result<(), E> {
+    pub fn write<E>(&mut self, page_size: u64, write: impl FnMut(u64, &[u8]) -> Result<(), E>) -> Result<(), E> {
+        self.write_and_sync(page_size, write, || Ok(()))
+    }
+
+    /// As `write`, and then, when every run was written, `sync()` before
+    /// the bytes are let go (write-batch-1): the file service answers a
+    /// write before its commit, so a file service killed or crashed in
+    /// between would lose these, the only copies (the kernel freed the
+    /// pages' frames when it sent them). A sync that fails keeps every
+    /// page of the round, to be written again, and its error is returned.
+    /// (Carried here from swapd's `write_pending` when swap-margin-1 moved
+    /// that into this module: stack-batch-1.)
+    pub fn write_and_sync<E>(
+        &mut self,
+        page_size: u64,
+        mut write: impl FnMut(u64, &[u8]) -> Result<(), E>,
+        sync: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         let most = (self.run.capacity() / self.size).max(1);
         self.pages.sort_unstable_by_key(|page| (page.at, page.from));
         let mut written = 0;
@@ -132,6 +149,12 @@ impl Waiting {
                 break;
             }
             written = last + 1;
+        }
+        if failed.is_none() && written > 0 {
+            if let Err(error) = sync() {
+                written = 0;
+                failed = Some(error);
+            }
         }
         self.keep(|i, _| i >= written);
         failed.map_or(Ok(()), Err)
@@ -225,6 +248,42 @@ mod tests {
         let kept: Vec<(u64, u8)> = (0..w.len()).map(|i| (w.pages[i].at / PAGE, w.bytes(i)[0])).collect();
         assert_eq!(kept, vec![(9, 1), (5, 4), (9, 5)], "1 and 2 written; 5, and both copies of 9, in the order they came");
         assert_eq!(w.latest(9 * PAGE), Some(&page(5)[..]));
+        same_memory(&w, p, d, r);
+    }
+
+    #[test]
+    fn a_sync_comes_after_every_write_and_one_that_fails_keeps_the_round() {
+        let mut w = Waiting::new(8, SIZE, 4);
+        let (p, d, r) = (w.pages.capacity(), w.data.capacity(), w.run.capacity());
+        for (at, n) in [(3, 1), (1, 2), (3, 3)] {
+            w.push(at * PAGE, &page(n));
+        }
+        let writes = core::cell::Cell::new(0);
+        let mut synced_after = None;
+        let done = w.write_and_sync(PAGE, |_, _| {
+            writes.set(writes.get() + 1);
+            Ok(())
+        }, || {
+            synced_after = Some(writes.get());
+            Err("sync")
+        });
+        assert_eq!(done, Err("sync"));
+        assert_eq!(synced_after, Some(3), "the sync after the last write");
+        let kept: Vec<(u64, u8)> = (0..w.len()).map(|i| (w.pages[i].at / PAGE, w.bytes(i)[0])).collect();
+        assert_eq!(kept, vec![(3, 1), (1, 2), (3, 3)], "every page kept, in the order they came");
+        assert_eq!(w.latest(3 * PAGE), Some(&page(3)[..]));
+        // Then a round whose sync passes lets them go; a failed write is
+        // not followed by a sync; nothing waiting asks for none.
+        assert_eq!(w.write_and_sync(PAGE, |_, _| Ok(()), || Ok::<(), &str>(())), Ok(()));
+        assert!(w.is_empty());
+        let mut synced = false;
+        w.push(PAGE, &page(4));
+        assert_eq!(w.write_and_sync(PAGE, |_, _| Err("gone"), || { synced = true; Ok(()) }), Err("gone"));
+        assert!(!synced, "no sync after a failed write");
+        assert_eq!(w.len(), 1);
+        w.keep(|_, _| false);
+        assert_eq!(w.write_and_sync(PAGE, |_, _| Ok::<(), &str>(()), || { synced = true; Ok(()) }), Ok(()));
+        assert!(!synced, "no sync when nothing was written");
         same_memory(&w, p, d, r);
     }
 

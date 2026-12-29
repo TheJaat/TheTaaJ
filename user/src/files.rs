@@ -92,8 +92,9 @@ pub const LINKS_MAX: usize = 8;
 /// How many WRITE_FROMs (a megabyte each) one write sends before it
 /// takes their answers (cp-big-1). The file service serves the requests
 /// already waiting as one group, one commit (J71): sent one at a time,
-/// each waiting for its answer, they were a commit each. Each is still
-/// answered only once it is on the disk. Well under what a channel
+/// each waiting for its answer, they were a commit each. (Since
+/// write-batch-1 a write is answered before its commit, held with the
+/// writes around it; `File::sync` waits for the disk.) Well under what a channel
 /// queues (CHANNEL_QUEUE_MAX, 32) and the service groups (32).
 pub const WRITES_IN_FLIGHT: usize = 8;
 
@@ -1400,10 +1401,11 @@ impl Files {
 
     /// Replaces the file's contents with `data`, creating it if needed.
     ///
-    /// Data that fits one message goes in one request, WRITE_WHOLE: one
-    /// commit (write-whole-1). More, or a service from before that
-    /// answers it BadRequest: a TRUNCATE, then the writes - a commit
-    /// each, as before.
+    /// Data that fits one message goes in one request, WRITE_WHOLE
+    /// (write-whole-1). More, or a service from before that answers it
+    /// BadRequest: a TRUNCATE, then the writes. Either way all of it is
+    /// held for one commit (write-batch-1): the file is the old or the
+    /// new after a power cut, and on the disk once `sync` returns.
     pub fn write(&self, name: &str, data: &[u8]) -> Result<u64, FileError> {
         let mut reply = MessageBuffer::zeroed();
         let followed = self.follow_if(name, protocol::STAT)?;
@@ -1452,6 +1454,18 @@ impl Files {
         let mut reply = MessageBuffer::zeroed();
         let n = self.call(protocol::STAT, path, protocol::STAT_FOLLOW, &[], &mut reply)?;
         protocol::stat(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
+    }
+
+    /// syncfs, and sync's part for one file service (write-batch-1):
+    /// everything the service that serves `path` holds for its commit -
+    /// plain writes are answered before it, from anyone - put on the disk
+    /// before this returns: a STAT with `protocol::STAT_SYNC`, which the
+    /// service answers only once all of it is committed. A service from
+    /// before answers it as a plain STAT: every write it answered was on
+    /// the disk already.
+    pub fn sync(&self, path: &str) -> Result<(), FileError> {
+        let mut reply = MessageBuffer::zeroed();
+        self.call(protocol::STAT, path, protocol::STAT_SYNC, &[], &mut reply).map(|_| ())
     }
 
     /// As `stat`, but a symbolic link the path ends in is said as itself
@@ -3075,6 +3089,11 @@ impl File {
     /// service writes a shared mapping's dirty pages to the file first,
     /// and refuses it (DiskError) if some could not be written since the
     /// last one was asked. A service from before answers it as a STAT.
+    /// Since write-batch-1 the service answers writes before their
+    /// commit, and this is what puts them on the disk: everything it
+    /// holds, this file's writes among them, is committed before the
+    /// answer - DiskError if that commit fails, or if one of a service
+    /// before it failed with this file's writes held.
     pub fn sync(&self) -> Result<(), FileError> {
         let mut reply = MessageBuffer::zeroed();
         self.call(Request::new(protocol::STAT, "", protocol::STAT_SYNC), &mut reply).map(|_| ())

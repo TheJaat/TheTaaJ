@@ -1659,8 +1659,19 @@ pub fn port_unbind(port: Handle, key: u64) -> Result<(), Error> {
 /// and returns how many, each now asleep until bound again. None if
 /// `deadline` passed first.
 pub fn port_wait(port: Handle, keys: &mut [u64], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    loop {
+        match port_wait_once(port, keys, deadline) {
+            Err(Error::Interrupted) => continue,
+            other => return other,
+        }
+    }
+}
+
+/// `port_wait`, once: Err(Interrupted) if a signal or THREAD_INTERRUPT
+/// ended the wait (`stop::port_wait` looks then whether it was SIGTERM).
+pub fn port_wait_once(port: Handle, keys: &mut [u64], deadline: Option<u64>) -> Result<Option<usize>, Error> {
     let deadline = deadline.unwrap_or(abi::wait::FOREVER);
-    match restarting(|| syscall5(call::PORT_WAIT, port, keys.as_mut_ptr() as u64, keys.len() as u64, deadline, 0)) {
+    match abi::decode(syscall5(call::PORT_WAIT, port, keys.as_mut_ptr() as u64, keys.len() as u64, deadline, 0)) {
         Ok(count) => Ok(Some(count as usize)),
         Err(Error::TimedOut) => Ok(None),
         Err(error) => Err(error),

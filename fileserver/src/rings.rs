@@ -103,18 +103,13 @@ pub fn takes(op: u8) -> bool {
     )
 }
 
-/// Whether the ring's request `message` must be on the disk before it is
-/// answered - as the same request in place on the ring's channel (an open
-/// node's) is judged (serve.rs `serve_request`): anything that changes,
-/// and anything about the node itself (no name inside it: `fsync`'s
-/// STAT); a read by a name inside it does not.
-pub fn commits(message: &[u8]) -> bool {
-    let Some(request) = Request::decode(message) else {
-        return true;
-    };
-    let inside = request.name.split('/').any(|part| !part.is_empty());
-    let reads = matches!(request.op, protocol::STAT | protocol::READ | protocol::LIST | protocol::READLINK | protocol::ATTRS | protocol::ATTR_READ);
-    !(inside && reads)
+/// What the ring's request `message` asks of what is held - as the same
+/// request in place on the ring's channel (an open node's) is judged
+/// (`writeback::judge`, write-batch-1): a plain write waits with the
+/// others, fsync's STAT and every other change commit first, a read asks
+/// nothing.
+pub fn judge(message: &[u8]) -> crate::writeback::Commit {
+    crate::writeback::judge(message)
 }
 
 /// What a request taken from a ring is: one to serve, or one answered
@@ -988,19 +983,29 @@ mod tests {
 
     #[test]
     fn what_commits_is_judged_as_on_an_open_nodes_channel() {
-        let encode = |op, name: &str| {
+        use crate::writeback::Commit;
+        let encode = |op, name: &str, number| {
             let mut out = [0u8; MESSAGE_MAX];
-            let n = Request::new(op, name, 0).encode(&mut out).unwrap();
+            let n = Request::new(op, name, number).encode(&mut out).unwrap();
             out[..n].to_vec()
         };
-        assert!(!commits(&encode(protocol::STAT, "a/b")));
-        assert!(!commits(&encode(protocol::READ, "a")));
-        assert!(!commits(&encode(protocol::LIST, "a/")));
-        // About the node itself: fsync's STAT.
-        assert!(commits(&encode(protocol::STAT, "")));
-        assert!(commits(&encode(protocol::STAT, "/")));
-        assert!(commits(&encode(protocol::WRITE, "a")));
-        assert!(commits(&encode(protocol::REMOVE, "a")));
-        assert!(commits(&[1, 2]));
+        assert_eq!(judge(&encode(protocol::STAT, "a/b", 0)), Commit::No);
+        assert_eq!(judge(&encode(protocol::READ, "a", 0)), Commit::No);
+        assert_eq!(judge(&encode(protocol::LIST, "a/", 0)), Commit::No);
+        // About the node itself: a plain STAT reads; fsync's commits.
+        assert_eq!(judge(&encode(protocol::STAT, "", 0)), Commit::No);
+        assert_eq!(judge(&encode(protocol::STAT, "", protocol::STAT_SYNC)), Commit::Now);
+        assert_eq!(judge(&encode(protocol::WRITE, "a", 0)), Commit::Defer);
+        assert_eq!(judge(&encode(protocol::WRITE_WHOLE, "a", 0)), Commit::Defer);
+        assert_eq!(judge(&encode(protocol::TRUNCATE, "", 0)), Commit::Defer);
+        assert_eq!(judge(&encode(protocol::REMOVE, "a", 0)), Commit::Now);
+        assert_eq!(judge(&[1, 2]), Commit::Now);
+        // Every request a ring takes is judged one of the three, and only
+        // the plain writes wait.
+        for op in 0..=u8::MAX {
+            if takes(op) && judge(&encode(op, "x", 0)) == Commit::Defer {
+                assert!(matches!(op, protocol::WRITE | protocol::TRUNCATE | protocol::WRITE_WHOLE), "op {op}");
+            }
+        }
     }
 }

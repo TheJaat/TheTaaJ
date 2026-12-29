@@ -17,6 +17,7 @@ use fileserver::nodes::{NodeId, ROOT, ROOT_READ_ONLY};
 use fileserver::pagerhold::KeptPager;
 use fileserver::protocol::{self, Request, Status, MESSAGE_MAX};
 use fileserver::watch::{Change, Sent, WatchChannels, Watcher, Watchers, What};
+use fileserver::writeback::Commit;
 use fileserver::{Access, Nodes, Opened, Store, Stream};
 use taaj::{println, Error, Handle};
 
@@ -178,9 +179,10 @@ const STREAM_TURN: usize = 64;
 /// its group to be served - at most this many - and then for one commit
 /// instead of its own.
 const GROUP_MAX: usize = 32;
-/// The longest a file made by OPEN waits for its commit, if no request
-/// commits it first (smallfiles-3): two ticks, 10 to 20 ms.
-const DEFER_TICKS: u64 = 2;
+/// The longest a change answered before its commit waits for it, if no
+/// request commits it first: a file made by OPEN (smallfiles-3), a plain
+/// write (write-batch-1). `fileserver::writeback` says why 50 ms.
+const DEFER_TICKS: u64 = fileserver::writeback::WRITE_BACK_TICKS;
 
 /// Blocks freed are told to the disk (DISCARD) once no request has come
 /// for this long (j115-commit-2): 50 ms. Until then they wait, so that
@@ -200,9 +202,18 @@ static IDLE_DISCARDS: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::
 /// 100 to 200 ms. (After every request and pager message too.)
 const LINGER_TICKS: u64 = 20;
 /// A file that, there when the service starts, keeps a file made by OPEN
-/// from being answered before its commit (smallfiles-3; on by default
-/// since block-arena-1).
+/// (smallfiles-3; on by default since block-arena-1) and a plain write
+/// (write-batch-1) from being answered before its commit: every change
+/// on the disk when it is answered, as before them.
 const NO_DEFER_FILE: &str = "etc/fs-no-defer";
+/// After a DROP_CACHE - hibernate's, just before its snapshot - nothing is
+/// held for a later commit for this long (write-batch-1): 2 s, every
+/// change committed before its answer, so the memory image never has a
+/// change held. A machine resumed from it goes on with that image's file
+/// service until init stops it, over a disk that boots since moved on; a
+/// commit of something it held then would write by a free map that is
+/// no longer the disk's.
+const WRITE_THROUGH_AFTER_DROP: u64 = 2 * abi::TICKS_PER_SECOND;
 
 /// An answer kept until its group's commit is on the disk.
 struct Answer {
@@ -1691,18 +1702,34 @@ struct Service<'a, S: Store> {
     /// (fs-suspend-1).
     power: Option<Handle>,
     /// Whether this group's changes must be on the disk before its
-    /// answers go (smallfiles-3): every change but an OPEN that only made
-    /// an empty file - and every request on an open file's channel, which
-    /// is how `fsync` asks for what is held to be committed.
+    /// answers go (smallfiles-3, write-batch-1): a request judged Now by
+    /// `fileserver::writeback::judge` - fsync's STAT, and every change but
+    /// a plain write or an OPEN that made or emptied a file.
     must_commit: bool,
     /// This group made a file with OPEN (`Opened::Made`).
     made: bool,
-    /// Whether a file made by OPEN may be answered before its commit:
-    /// unless `NO_DEFER_FILE` is on the store when the service starts.
-    /// It makes a small file faster to make (smallfiles-3); the later
-    /// requests it slowed in the guest were the block cache's scattered
-    /// blocks, gone with its arena (block-arena-1).
+    /// This group held a plain write, answered before its commit
+    /// (write-batch-1).
+    wrote: bool,
+    /// Whether a file made by OPEN, or a plain write, may be answered
+    /// before its commit: unless `NO_DEFER_FILE` is on the store when the
+    /// service starts. It makes a small file faster to make (smallfiles-3);
+    /// the later requests it slowed in the guest were the block cache's
+    /// scattered blocks, gone with its arena (block-arena-1). A write is
+    /// held only on a store that says it may (`Store::defers_writes`).
     defer: bool,
+    /// What had changes held since the last commit, to tell if a commit
+    /// of them fails (write-batch-1, `writeback::Unsaved`).
+    unsaved: fileserver::writeback::Unsaved,
+    /// The open nodes (numbers in the port's keys) whose changes a commit
+    /// of the service before lost (`writeback::LOST_HOLD`): their next
+    /// fsync is answered DiskError, once.
+    lost: alloc::collections::BTreeSet<u64>,
+    /// Until this tick nothing is held (`WRITE_THROUGH_AFTER_DROP`).
+    write_through_until: u64,
+    /// `writeback::HELD_MARK` is kept in the hold for the writes held
+    /// now: the disk's commit number it carries, which a commit moves past.
+    marked: Option<u64>,
     store: &'a mut S,
     nodes: Nodes,
     /// The root open to change: requests on it may change files.
@@ -1993,6 +2020,16 @@ pub const CANNOT_WRITE: i64 = 3;
 /// What `serve_extra` returns when its `Extra` said to end (K109: the
 /// disk unlocked, to be served from then on as itself).
 pub const EXTRA_END: i64 = 5;
+/// What `serve_extra` returns when asked to stop (SIGTERM, caught by a
+/// program that called `taaj::stop::catch` - the file service): what it
+/// held committed and its disk flushed first (write-batch-1).
+pub const STOPPED: i64 = 0;
+/// What `serve_extra` returns when asked to stop and what it held could
+/// not be committed: its writes are lost (said, and owed to fsync as any
+/// failed commit's), but the disk is not left to rest - woken from a
+/// suspend to RAM, the disk's driver may not have its device back yet
+/// when the stop comes (write-batch-1's review).
+pub const STOP_FAILED: i64 = 6;
 
 /// Channels a service serves beside its files' (K109: `files.unlock` and
 /// `files.slots`), on the same loop, so that neither waits for the other
@@ -2190,7 +2227,9 @@ pub fn serve_extra<'a, S: Store>(
     let times = Times::new(store.stat(TIMES_FILE).is_ok());
     let defer = store.stat(NO_DEFER_FILE).is_err();
     if !defer {
-        println!("[{name}] files made by OPEN answered only after their commit ({NO_DEFER_FILE} is there)");
+        println!("[{name}] files made by OPEN and writes answered only after their commit ({NO_DEFER_FILE} is there)");
+    } else if store.defers_writes() {
+        println!("[{name}] writes held up to {} ms, committed sooner by fsync, sync or any other change", DEFER_TICKS * 1000 / abi::TICKS_PER_SECOND);
     }
     if times.on {
         // A clock read is a system call: what each step's number has in
@@ -2209,7 +2248,12 @@ pub fn serve_extra<'a, S: Store>(
         power: None,
         must_commit: false,
         made: false,
+        wrote: false,
         defer,
+        unsaved: fileserver::writeback::Unsaved::new(),
+        lost: alloc::collections::BTreeSet::new(),
+        write_through_until: 0,
+        marked: None,
         store,
         nodes,
         requests,
@@ -2286,6 +2330,47 @@ pub fn serve_extra<'a, S: Store>(
         for held in [&nodes_held, &watches_held, &lives_held] {
             ids_past(held);
         }
+        // The open nodes whose held changes the service before could not
+        // commit (write-batch-1): each owed DiskError at its next fsync.
+        // (Kept again, by this service's numbers, once the nodes are back:
+        // `keep_lost` - so a stop or a crash before they are told leaves
+        // them owed to the next one. LOST_HOLD and HELD_MARK are sent to
+        // init directly, never queued with `owed`: no keep of theirs
+        // can then be overtaken by an older forget.)
+        // Init not answering (its queue full, no answer in time) is not
+        // "nothing kept": asked again, and in the end taken as the worst -
+        // every open file owed (`unknown`).
+        let mut unknown = false;
+        let lost_before = match taken_retrying(hold, fileserver::writeback::LOST_HOLD) {
+            Ok(Some((bytes, handles))) => {
+                close_all(&handles);
+                fileserver::writeback::lost_from_bytes(&bytes)
+            }
+            Ok(None) => alloc::collections::BTreeSet::new(),
+            Err(_) => {
+                unknown = true;
+                alloc::collections::BTreeSet::new()
+            }
+        };
+        // The service before ended with writes answered and held, and no
+        // commit since: any open file may have lost one
+        // (`writeback::HELD_MARK`). Let go below, once what it owes is
+        // kept as LOST_HOLD.
+        let mark = taken_retrying(hold, fileserver::writeback::HELD_MARK);
+        let had_mark = !matches!(mark, Ok(None));
+        let not_told = unknown || mark.is_err();
+        let crashed_holding = unknown
+            || match mark {
+                Ok(Some((bytes, handles))) => {
+                    close_all(&handles);
+                    fileserver::writeback::mark_owes(&bytes, service.store.committed_generation())
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            };
+        if not_told {
+            println!("[{name}] init did not say what the last one left held: every open file is told an error at its next fsync");
+        }
         for name in nodes_held {
             let taken = hold.take(&name);
             forget_held(hold, &mut service.owed, &name);
@@ -2293,6 +2378,9 @@ pub fn serve_extra<'a, S: Store>(
             match (service.nodes.restore(service.store, &bytes), &handles[..]) {
                 (Some(node), &[channel]) => {
                     let id = next_id();
+                    if crashed_holding || fileserver::writeback::held_node_id(&name).is_some_and(|old| fileserver::writeback::owed(&lost_before, old)) {
+                        service.lost.insert(id);
+                    }
                     keep_node(hold, &mut service.owed, id, &bytes, channel);
                     service.opened.push((channel, node, id));
                     bind(channel, NODE | id);
@@ -2393,6 +2481,22 @@ pub fn serve_extra<'a, S: Store>(
         if nodes_back + watches_back + lives_back + ports_back + lost > 0 {
             println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches, {lives_back} live queries, {ports_back} sockets' ports; {lost} gone");
         }
+        let kept = if !lost_before.is_empty() || crashed_holding { keep_lost(service.name, service.hold.as_ref(), &service.lost) } else { true };
+        // The owed kept by this service's numbers first, then the mark let
+        // go - only then: a crash between leaves both, which owe the same
+        // files; LOST not kept, the mark stays, and owes every open file.
+        if had_mark && kept {
+            if let Some(hold) = service.hold.as_ref() {
+                if !sent_retrying(|| hold.try_forget(fileserver::writeback::HELD_MARK)) {
+                    println!("[{name}] the last one's mark of held writes could not be let go: a crash before this one's first commit would tell its files again");
+                }
+            }
+        }
+        if !service.lost.is_empty() && crashed_holding {
+            println!("[{name}] the last one ended with writes answered and not committed: they are lost, and its {} open files are each told at their next fsync", service.lost.len());
+        } else if !service.lost.is_empty() {
+            println!("[{name}] {} open files lost writes the last one could not commit: each told at its next fsync", service.lost.len());
+        }
         // Paged objects (k88-restart-1): their programs run on.
         let back = take_back_pagers(name, service.store, &mut service.pagers, hold);
         if back.attached + back.gone + back.ended > 0 {
@@ -2442,6 +2546,63 @@ pub fn serve_extra<'a, S: Store>(
         println!("[{name}] holds suspends: what it holds committed and the disk flushed before each");
     }
     loop {
+        // Committed by the store itself, outside a group (a version
+        // raised, a key slot changed: what is held committed first): the
+        // disk's number moved past the mark's and nothing is held -
+        // nothing is unsaved any more. (Something held again after such
+        // a commit is marked anew: `held_marked`.)
+        if service.marked.is_some_and(|kept| service.store.committed_generation() != Some(kept)) && !service.store.holds_changes() {
+            held_committed(&mut service);
+        }
+        // Asked to stop (write-batch-1): SIGTERM - init stopping the
+        // service at a switch-off or a reset, for `service stop` or
+        // `restart`, or a hibernation's switch-off. Writes are answered
+        // before their commit now, so they are committed here - the
+        // output streams' bytes taken first - and the disk flushed,
+        // before the service ends: a clean stop loses nothing answered.
+        // (Only a program that catches SIGTERM - fs - ever gets here; the
+        // wait below ends for it.)
+        if taaj::stop::asked() {
+            empty_outputs(service.name, service.store, &mut service.nodes, &mut service.shared, &mut service.streams, &mut service.message);
+            // Nothing held: no disk request at all, as an uncaught SIGTERM
+            // made none (the review: woken from a suspend to RAM, init asks
+            // the file service to stop before the disk's driver is started
+            // again, and a flush to a reset device could fail or hang).
+            // Every change answered is on the disk already.
+            if !service.store.holds_changes() {
+                held_committed(&mut service);
+                println!("[{name}] stopping: nothing held");
+                return STOPPED;
+            }
+            let start = taaj::monotonic_ns();
+            // Committed but not flushed: the commit flushed after its own
+            // superblock already, so its writes are not lost - nothing
+            // left owed for them (the review's round 3).
+            let committed = service.store.commit_held();
+            let committed_ok = committed.is_ok();
+            if committed_ok {
+                held_committed(&mut service);
+            }
+            match committed.and_then(|()| service.store.sync()) {
+                Ok(()) => {
+                    held_committed(&mut service);
+                    let took = taaj::monotonic_ns() - start;
+                    println!("[{name}] stopping: what was held committed and the disk flushed in {}.{:03} ms", took / 1_000_000, took / 1000 % 1000);
+                    return STOPPED;
+                }
+                Err(status) => {
+                    println!("[{name}] stopping: cannot write the disk: {}; ending", status.describe());
+                    // Committed, the flush after failing: nothing it held
+                    // is lost - only what was owed before stays owed.
+                    if committed_ok {
+                        keep_lost(service.name, service.hold.as_ref(), &service.lost);
+                    } else {
+                        leave_lost_writes(&mut service);
+                    }
+                    return STOP_FAILED;
+                }
+            }
+        }
         if let (Some((when, left)), Some(find)) = (power_try, find_power) {
             if taaj::ticks() >= when {
                 power_try = match find() {
@@ -2541,7 +2702,8 @@ pub fn serve_extra<'a, S: Store>(
         // while it waited (the review: served only when the port had
         // nothing, a ring starved while other clients kept it busy).
         let ring_turn = if before.ring { next_ring(&mut service) } else { None };
-        let mut from = match ring_turn.map(|key| Ok(Some(key))).unwrap_or_else(|| taaj::port_wait(port, &mut keys, until).map(|got| got.map(|_| keys[0]))) {
+        // (A SIGTERM ends the wait as a deadline would: `stop::port_wait`.)
+        let mut from = match ring_turn.map(|key| Ok(Some(key))).unwrap_or_else(|| taaj::stop::port_wait(port, &mut keys, until).map(|got| got.map(|_| keys[0]))) {
             Ok(Some(key)) => {
                 // Asked something (a ring's request too): not idle
                 // (j115-commit-2's discards wait for quiet).
@@ -2551,6 +2713,11 @@ pub fn serve_extra<'a, S: Store>(
                 }
                 key
             }
+            // Woken by SIGTERM: to the stop at the top of the loop, with
+            // no step of the idle's before it - a scrub's, a trim's, a
+            // deferred commit's are disk requests, and woken from a
+            // suspend the disk's driver may not be back yet.
+            Ok(None) if taaj::stop::asked() => continue,
             Ok(None) => {
                 // No request in time to carry the files made: committed
                 // now, on their own - when their time came, or when a
@@ -2569,8 +2736,10 @@ pub fn serve_extra<'a, S: Store>(
                     shared_lingering(name, service.store, &mut service.nodes, &mut service.shared, &mut service.linger_tried);
                     if let Err(status) = service.store.commit_held() {
                         println!("[{name}] cannot write the disk: {}; ending", status.describe());
+                        leave_lost_writes(&mut service);
                         return CANNOT_WRITE;
                     }
+                    held_committed(&mut service);
                 }
                 scrub_step(&mut service);
                 trim_step(&mut service);
@@ -2600,6 +2769,7 @@ pub fn serve_extra<'a, S: Store>(
         service.store.hold();
         service.must_commit = false;
         service.made = false;
+        service.wrote = false;
         let mut stall = None;
         let mut end = None;
         let mut served = 0;
@@ -2661,15 +2831,29 @@ pub fn serve_extra<'a, S: Store>(
         // (A group of more than one: the steps after it are counted to
         // its last request.)
 
-        // Only files made, empty, by OPEN (smallfiles-3): answered now,
-        // committed with the next change, at the next request on an open
-        // file, or when DEFER_TICKS have passed - POSIX promises no more
-        // of a file made until fsync, and Linux keeps no more without one.
-        // A crash before loses an empty file nobody wrote to.
-        // (Only where a file was made, now or before and still held: a
-        // store that holds nothing, or says it might - /dev, memory -
-        // answers as before.)
-        if service.defer && !service.must_commit && (service.made || deferred.is_some()) && service.store.holds_changes() && stall.is_none() && end.is_none() {
+        // Only files made, empty, by OPEN (smallfiles-3), and plain writes
+        // (write-batch-1): answered now, committed with the next change,
+        // at the next fsync, or when DEFER_TICKS have passed since the
+        // first of them - POSIX promises no more of a write until fsync,
+        // and Linux keeps no more without one. A crash before loses what
+        // was written since the last commit, whole requests from the end,
+        // never part of one (copy-on-write: `fileserver::writeback`).
+        // Not when what is held has grown past `writeback::HELD_MOST`, or
+        // the space left: committed now, the writer waiting for it.
+        // (Only where a change is held, now or before and still: a store
+        // that holds nothing, or says it might - /dev, memory - answers
+        // as before.)
+        let may_wait = service.defer
+            && taaj::ticks() >= service.write_through_until
+            && !service.must_commit
+            && (service.made || service.wrote || deferred.is_some())
+            && service.store.holds_changes()
+            && stall.is_none()
+            && end.is_none()
+            && !fileserver::writeback::must_commit_now(service.store.held_bytes(), service.store.free_for_writes())
+            // The mark kept before any answer goes: else committed now.
+            && held_marked(&mut service);
+        if may_wait {
             service.times.answered_early = true;
             service.times.lap(COMMIT);
             for answer in answers.drain(..) {
@@ -2702,8 +2886,10 @@ pub fn serve_extra<'a, S: Store>(
             }
             send_ring_answers(&mut service, Some(status));
             close_after_answers(&mut service.closing);
+            leave_lost_writes(&mut service);
             return CANNOT_WRITE;
         }
+        held_committed(&mut service);
         for answer in answers.drain(..) {
             answer.send();
         }
@@ -2790,9 +2976,11 @@ fn run_duties<S: Store>(service: &mut Service<'_, S>, name: &str, deferred: &mut
     if deferred.is_some_and(|when| force || taaj::ticks() >= when) {
         *deferred = None;
         if let Err(status) = service.store.commit_held() {
-            println!("[{name}] cannot write the disk: {}; files made and answered are lost, and ending", status.describe());
+            println!("[{name}] cannot write the disk: {}; files made and writes answered are lost, and ending", status.describe());
+            leave_lost_writes(service);
             return Err(());
         }
+        held_committed(service);
         let changes = service.nodes.take_changes();
         service.maps.seen = 0;
         service.watchers.tell(&changes, &mut Channels { hold: service.hold.as_ref() });
@@ -2887,8 +3075,16 @@ fn serve_ring<S: Store>(service: &mut Service<S>, id: u64) -> Served {
 /// served on open node `node` as the same request in place on its
 /// channel is (`serve_request`'s last steps): its answer.
 fn serve_ring_request<S: Store>(service: &mut Service<S>, node: NodeId, open_id: u64, length: usize) -> Vec<u8> {
-    if fileserver::rings::commits(&service.message[..length]) {
-        service.must_commit = true;
+    // Judged as the same request on the node's channel (write-batch-1).
+    match fileserver::rings::judge(&service.message[..length]) {
+        Commit::Now => service.must_commit = true,
+        Commit::Defer if service.defer && service.store.defers_writes() => {
+            service.wrote = true;
+            let path = Request::decode(&service.message[..length]).and_then(|request| service.nodes.resolve(node, request.name).ok()).map(|(path, _)| path);
+            service.unsaved.wrote_node(open_id, path.as_deref());
+        }
+        Commit::Defer => service.must_commit = true,
+        Commit::No => {}
     }
     service.times.op = service.message[0];
     // A request this service died serving twice is refused (K148).
@@ -2905,6 +3101,13 @@ fn serve_ring_request<S: Store>(service: &mut Service<S>, node: NodeId, open_id:
     // node's the ring is on (`open_id`), as `serve_request`'s `key`.
     let name = service.name;
     let (touch, sync_refused) = shared_before(name, &mut *service.store, &service.nodes, &mut service.shared, node, Some(open_id), &service.message[..length]);
+    // A write the service before could not commit, told at this fsync
+    // (write-batch-1), as a ring's own channel tells it.
+    let told = if sync_refused.is_none() { lost_write_told(&mut service.lost, open_id, &service.message[..length]) } else { None };
+    if told.is_some() {
+        keep_lost(service.name, service.hold.as_ref(), &service.lost);
+    }
+    let sync_refused = sync_refused.or(told);
     if let Some(status) = sync_refused {
         if let Some(crashes) = service.crashes.as_mut() {
             crashes.end();
@@ -2952,6 +3155,132 @@ fn serve_ring_request<S: Store>(service: &mut Service<S>, node: NodeId, open_id:
         crashes.end();
     }
     service.reply[..answered].to_vec()
+}
+
+/// Before writes are answered and left held: `writeback::HELD_MARK`
+/// kept, once a held window, with the disk's last commit - for a service
+/// after this one, if this one ends before their commit. False if it
+/// could not be kept (init's queue full): the writes are then committed
+/// before their answers, as a mark nobody has must never stand for them.
+/// True with no hold (a service with no init: nothing comes after it).
+///
+/// A mark kept before stands only while the disk is still at its commit:
+/// once the store committed by itself (a version raised by a write, a
+/// key slot changed), what is held now came after that commit, and a
+/// new mark is kept for it.
+fn held_marked<S: Store>(service: &mut Service<'_, S>) -> bool {
+    if service.unsaved.is_empty() && !service.store.holds_changes() {
+        return true;
+    }
+    let Some(hold) = service.hold.as_ref() else { return true };
+    // A store with no commit number holds no answered write that needs a
+    // mark - only one that defers writes does (TaajFS): files made by
+    // OPEN wait on the others as before.
+    let Some(generation) = service.store.committed_generation() else { return !service.store.defers_writes() };
+    if service.marked == Some(generation) {
+        return true;
+    }
+    if hold.try_keep(fileserver::writeback::HELD_MARK, &fileserver::writeback::mark_bytes(generation), &[]).is_err() {
+        return false;
+    }
+    service.marked = Some(generation);
+    true
+}
+
+/// What was held is committed: nothing is unsaved, and the mark is stale
+/// by itself (its commit number is behind the disk's) - no message.
+fn held_committed<S: Store>(service: &mut Service<'_, S>) {
+    service.unsaved.committed();
+    service.marked = None;
+}
+
+/// `Hold::take_answered`, asked again as `sent_retrying` sends while
+/// the failure is a quick one - the request not sent (init's queue
+/// full), or init could not ask (FAILED) - but not after no answer in
+/// time (10 s each: the watchdog would not wait). Err only if init never
+/// said whether anything is kept under `name`.
+fn taken_retrying(hold: &taaj::hold::Hold, name: &str) -> Result<Option<(Vec<u8>, Vec<Handle>)>, Error> {
+    let mut last = Error::QueueFull;
+    for _ in 0..50 {
+        match hold.take_answered(name) {
+            Ok(taken) => return Ok(taken),
+            Err(error) if fileserver::held::for_room(error) || error == Error::InvalidArgument => last = error,
+            Err(error) => return Err(error),
+        }
+        taaj::sleep(1);
+    }
+    Err(last)
+}
+
+/// A message to init that may find its queue full (`held::for_room`),
+/// sent again, a tick apart, for up to half a second: the records of
+/// lost writes must not be left behind or out of date.
+fn sent_retrying(send: impl Fn() -> Result<(), Error>) -> bool {
+    for _ in 0..50 {
+        match send() {
+            Ok(()) => return true,
+            Err(error) if fileserver::held::for_room(error) => taaj::sleep(1),
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// The open nodes still owed a lost write's error (`service.lost`) kept
+/// in the hold under `writeback::LOST_HOLD` by their numbers here, or
+/// let go once none is: a service after this one - stopped, crashed -
+/// still owes them (write-batch-1).
+fn keep_lost(name: &str, hold: Option<&taaj::hold::Hold>, lost: &alloc::collections::BTreeSet<u64>) -> bool {
+    let Some(hold) = hold else { return true };
+    let ids: Vec<u64> = lost.iter().copied().collect();
+    let sent = sent_retrying(|| {
+        if ids.is_empty() {
+            hold.try_forget(fileserver::writeback::LOST_HOLD)
+        } else {
+            hold.try_keep(fileserver::writeback::LOST_HOLD, &fileserver::writeback::lost_to_bytes(&ids), &[])
+        }
+    });
+    if !sent {
+        println!("[{name}] the files owed a lost write's error could not be kept for a next service");
+    }
+    sent
+}
+
+/// DiskError if `message` is an fsync (STAT with STAT_SYNC) on open node
+/// `id`, and `id` is owed one: a write the service before held for it
+/// could not be committed (write-batch-1, `writeback::LOST_HOLD`). Told
+/// once: the next fsync is answered as any.
+fn lost_write_told(lost: &mut alloc::collections::BTreeSet<u64>, id: u64, message: &[u8]) -> Option<Status> {
+    (fileserver::writeback::is_sync(message) && lost.remove(&id)).then_some(Status::DiskError)
+}
+
+/// The open nodes whose held changes are lost with a commit that failed
+/// (write-batch-1, `writeback::Unsaved`), left in the hold for the next
+/// service to tell each at its next fsync - and said, loudly: these were
+/// answered as done. A file mapped shared may have had its pages written
+/// back into what was lost, whatever path: every open node is told then.
+fn leave_lost_writes<S: Store>(service: &mut Service<'_, S>) {
+    if !service.shared.is_empty() {
+        service.unsaved.wrote_somewhere();
+    }
+    if service.unsaved.is_empty() && service.lost.is_empty() {
+        return;
+    }
+    let open = service.opened.iter().map(|&(_, node, id)| (id, service.nodes.resolve(node, "").ok().map(|(path, _)| path)));
+    let mut lost = if service.unsaved.is_empty() { Vec::new() } else { service.unsaved.lost(open) };
+    // Owed by the service before and not told yet: still owed.
+    lost.extend(service.lost.iter().copied().filter(|id| service.opened.iter().any(|&(_, _, open)| open == *id)));
+    lost.sort_unstable();
+    lost.dedup();
+    println!("[{}] writes answered and held are lost with the commit: {} open files will be told at their next fsync", service.name, lost.len());
+    if let Some(hold) = service.hold.as_ref() {
+        if !lost.is_empty() && !sent_retrying(|| hold.try_keep(fileserver::writeback::LOST_HOLD, &fileserver::writeback::lost_to_bytes(&lost), &[])) {
+            println!("[{}] the lost writes could not be left for the next service: their files will not be told", service.name);
+        } else if service.marked.is_some() && sent_retrying(|| hold.try_forget(fileserver::writeback::HELD_MARK)) {
+            // Which ones is known now: not every open file.
+            service.marked = None;
+        }
+    }
 }
 
 /// Open node `id`'s record (`Nodes::describe`'s `bytes`) and `channel`
@@ -3121,7 +3450,17 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
             return Served::Nothing;
         }
         STREAM => {
-            service.must_commit = true;
+            // Its bytes are a plain write (write-batch-1): held, where the
+            // store may hold them.
+            if service.defer && service.store.defers_writes() {
+                service.wrote = true;
+                match service.streams.iter().find(|open| open.id == key & !KIND).map(|open| &open.stream) {
+                    Some(Stream::Out { path }) => service.unsaved.wrote_path(path),
+                    _ => service.unsaved.wrote_somewhere(),
+                }
+            } else {
+                service.must_commit = true;
+            }
             if let Some(index) = service.streams.iter().position(|open| open.id == key & !KIND) {
                 if take_from(service.name, service.store, &mut service.nodes, &mut service.shared, &mut service.streams, index, &mut service.message) {
                     bind(service.streams[index].channel, key);
@@ -3259,39 +3598,36 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         Err(_) => CLOSED,
     };
     times.lap(RECEIVE);
-    // A request on a root that may change something is committed before
-    // it is answered; one that only reads is not, and an OPEN is judged
-    // by what it did (below).
-    // A request on an open file's channel - a write, `fsync`'s STAT, or
-    // its last handle closed: what is held goes to the disk first. But
-    // one naming something inside an open directory is judged as the
-    // same request on the root is (j115-13): a client's private root, a
-    // twin of the root (open::TWIN), asks the root's path requests there,
-    // and a STAT or READ by name must not commit where on the root it
-    // would not. A request about the directory itself ("") still does:
-    // fsync of a directory.
-    let inside = from >= 2 && matches!(received, Ok((n, _)) if Request::decode(&message[..n]).is_some_and(|request| request.name.split('/').any(|part| !part.is_empty())));
-    // (CHANGES, on a private root with no name, changes and asks for
-    // nothing on the disk: j115-rest-1.)
-    let changes = matches!(received, Ok((n, _)) if n > 0 && message[0] == protocol::CHANGES);
-    if from >= 2 && !inside && !changes {
-        service.must_commit = true;
-    }
+    // What the request asks of what is held (write-batch-1,
+    // `fileserver::writeback::judge`), the same on every channel: a read -
+    // a STAT, a READ, an open file's or a root's - asks nothing; a plain
+    // write is answered at once and held, where the store may hold it;
+    // fsync's STAT (STAT_SYNC) and every other change have everything held
+    // committed before their answer. An OPEN is judged by what it did
+    // (below). A close (the channel's last handle gone) asks nothing:
+    // POSIX's close promises nothing of the disk, and the deadline bounds
+    // the wait.
     if let Ok((n, _)) = received {
-        let reads = n > 0
-            && matches!(
-                message[0],
-                protocol::STAT | protocol::READ | protocol::LIST | protocol::READLINK | protocol::ATTRS | protocol::ATTR_READ | protocol::ACCESS | protocol::MAP | protocol::READ_INTO | protocol::WATCH | protocol::OPEN
-                    // /shm is in memory only: nothing of it is committed.
-                    | protocol::SHM_OPEN | protocol::SHM_SIZE | protocol::SHM_UNLINK
-                    // A connection changes nothing of the store.
-                    | protocol::SOCK_CONNECT
-                    // The table of changes is handed out, nothing changed
-                    // (j115-rest-1).
-                    | protocol::CHANGES
-            );
-        if !reads {
-            service.must_commit = true;
+        if n > 0 && message[0] == protocol::DROP_CACHE {
+            service.write_through_until = taaj::ticks() + WRITE_THROUGH_AFTER_DROP;
+        }
+        match fileserver::writeback::judge(&message[..n]) {
+            Commit::Now => service.must_commit = true,
+            Commit::Defer if service.defer && store.defers_writes() => {
+                service.wrote = true;
+                // Noted, to tell if its commit fails (errseq): the open
+                // node it came on, and the path it wrote.
+                let path = Request::decode(&message[..n]).and_then(|request| nodes.resolve(node, request.name).ok()).map(|(path, _)| path);
+                match (from >= 2).then(|| service.opened[from - 2].2) {
+                    Some(id) => service.unsaved.wrote_node(id, path.as_deref()),
+                    None => match path {
+                        Some(path) => service.unsaved.wrote_path(&path),
+                        None => service.unsaved.wrote_somewhere(),
+                    },
+                }
+            }
+            Commit::Defer => service.must_commit = true,
+            Commit::No => {}
         }
     }
     let (n, count) = match received {
@@ -3341,6 +3677,14 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // open file is told of a write-back error once (the fifth review).
     let key = (from >= 2).then(|| service.opened[from - 2].2);
     let (touch, sync_refused) = shared_before(name, store, nodes, &mut service.shared, node, key, &message[..n]);
+    // A write of this open file the service before could not commit
+    // (write-batch-1): told at its next fsync, once - after a shared
+    // mapping's error, which is told first.
+    let told = if sync_refused.is_none() { key.and_then(|key| lost_write_told(&mut service.lost, key, &message[..n])) } else { None };
+    if told.is_some() {
+        keep_lost(service.name, service.hold.as_ref(), &service.lost);
+    }
+    let sync_refused = sync_refused.or(told);
     service.shared_touch = touch;
     // Where the answer goes. In place only on an open file's or
     // directory's channel (`from` 2 on): one client's, made by it for its
@@ -3550,15 +3894,32 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         if ahead.is_some() {
             store.mark_ahead(None);
         }
-        // A file emptied is a change to what was there: committed first.
-        match nodes.last_opened {
-            Opened::Emptied => service.must_commit = true,
-            Opened::Made => service.made = true,
-            Opened::Unchanged => {}
-        }
+        // A file emptied (O_TRUNC) is held with the writes that follow it,
+        // as a plain write is (write-batch-1): a crash before their commit
+        // finds the old bytes, never the file empty. Where writes are not
+        // held, committed first.
+        let held_open = match nodes.last_opened {
+            Opened::Emptied if service.defer && store.defers_writes() => {
+                service.wrote = true;
+                true
+            }
+            Opened::Emptied => {
+                service.must_commit = true;
+                false
+            }
+            Opened::Made => {
+                service.made = true;
+                service.defer && store.defers_writes()
+            }
+            Opened::Unchanged => false,
+        };
         match opened {
             Some(opened) => {
                 let id = next_id();
+                if held_open {
+                    let path = nodes.resolve(opened, "").ok().map(|(path, _)| path);
+                    service.unsaved.wrote_node(id, path.as_deref());
+                }
                 if let (Some(hold), Some(bytes)) = (service.hold.as_ref(), nodes.describe(opened)) {
                     keep_node(hold, &mut service.owed, id, &bytes, handles[1]);
                 }
@@ -4471,11 +4832,13 @@ fn power_events<S: Store>(service: &mut Service<S>) -> Served {
         let start = taaj::monotonic_ns();
         match fileserver::power::on_event(event.kind, service.store, &mut PowerReady(channel)) {
             Some(Ok(())) => {
+                held_committed(service);
                 let took = taaj::monotonic_ns() - start;
                 println!("[{name}] suspend coming: what was held committed and the disk flushed in {}.{:03} ms; ready", took / 1_000_000, took / 1000 % 1000);
             }
             Some(Err(status)) => {
                 println!("[{name}] suspend coming: the disk failed ({}); ready, and ending", status.describe());
+                leave_lost_writes(service);
                 return Served::Fail(3);
             }
             None if event.kind == abi::power::EVENT_WOKE => {

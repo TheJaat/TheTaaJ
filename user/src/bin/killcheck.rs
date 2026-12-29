@@ -15,9 +15,10 @@
 //! Each file is 8 KiB, its bytes made from its name and its number, so
 //! that a file holding another's bytes, or half of the old and half of
 //! the new, is told from the right one. A write the file service
-//! answered is on the disk: TaajFS commits every change before it
-//! answers (copy-on-write, the disk's cache flushed). So each answered
-//! write is said - "killcheck: acked SET3" - and the test checks every
+//! synced is on the disk: the file service holds a plain write for its
+//! commit (write-batch-1), and a sync answers only once it is committed
+//! (copy-on-write, the disk's cache flushed). So each write synced is
+//! said - "killcheck: acked SET3" - and the test checks every
 //! acked file later, here and on the disk image after the machine is
 //! off.
 //!
@@ -88,7 +89,7 @@ fn main() -> i64 {
             let mut tries = 0;
             loop {
                 tries += 1;
-                let done = files.write(&name, &data).and_then(|_| if timed { files.set_times(&name, None, Some(time_of(number))) } else { Ok(()) });
+                let done = files.write(&name, &data).and_then(|_| if timed { files.set_times(&name, None, Some(time_of(number))) } else { Ok(()) }).and_then(|()| files.sync(&name));
                 match done {
                     Ok(_) => {
                         println!("killcheck: acked {name}");

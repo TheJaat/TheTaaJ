@@ -151,6 +151,12 @@ pub trait BlockDevice {
     /// read from memory after. Blocks waiting to be written stay.
     fn forget_cached(&mut self) {}
 
+    /// Blocks `numbers` free again before anything was committed in them
+    /// (write-batch-1): a cache above the disk lets go of what it holds
+    /// to be written there - nothing will read them, and writing them
+    /// would only cost the disk's time. Layers between pass it on.
+    fn drop_unwritten(&mut self, _numbers: &[u32]) {}
+
     /// Per-user keys (K184): `user`'s key loaded on the encrypted device
     /// below. False where there is none with per-user keys.
     fn load_user_key(&mut self, _user: u16, _key: &[u8; 32]) -> bool {
@@ -620,6 +626,9 @@ impl<D: BlockDevice> BlockDevice for Look<D> {
     fn cache_drop(&mut self) -> usize {
         self.0.cache_drop()
     }
+    fn drop_unwritten(&mut self, numbers: &[u32]) {
+        self.0.drop_unwritten(numbers)
+    }
     fn user_key(&self, user: u16) -> Option<bool> {
         self.0.user_key(user)
     }
@@ -813,6 +822,9 @@ impl<D: BlockDevice> BlockDevice for Guard<D> {
     }
     fn cache_drop(&mut self) -> usize {
         self.device.cache_drop()
+    }
+    fn drop_unwritten(&mut self, numbers: &[u32]) {
+        self.device.drop_unwritten(numbers)
     }
 }
 
