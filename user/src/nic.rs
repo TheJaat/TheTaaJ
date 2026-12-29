@@ -37,6 +37,11 @@ const _: () = assert!(nic::RING_SENDS_AT % 4 == 0 && nic::RING_SENDS_AT + 4 <= n
 // apart, before RING_IN; each ring a ring's size, 64-aligned.
 const _: () = assert!(nic::RING_RECEIVES_AT % 4 == 0 && nic::RING_STEER_AT % 4 == 0 && nic::RING_STEERED_AT % 4 == 0 && nic::RING_STEERED_AT + 4 <= nic::RING_IN);
 const _: () = assert!(nic::ring_receive_at(0, 0) == nic::RING_MEMORY && nic::RSS_KEY == ::net::toeplitz::KEY && nic::RSS_TABLE == ::net::toeplitz::TABLE);
+// The larger rings (net-fast-2) laid out as the ring crate lays them,
+// and the word that asks for them in the header.
+const _: () = assert!(nic::ring_out(nic::RING_CAPACITY_LARGE) + ring::size(nic::RING_CAPACITY_LARGE) == nic::RING_MEMORY_LARGE);
+const _: () = assert!(nic::ring_size(nic::RING_CAPACITY_LARGE) == ring::size(nic::RING_CAPACITY_LARGE) && ring::record_max(nic::RING_CAPACITY_LARGE) >= nic::Hint::SIZE + nic::SEGMENTED_LARGE);
+const _: () = assert!(nic::RING_CAPACITY_AT % 4 == 0 && nic::RING_STEERED_AT + 4 <= nic::RING_CAPACITY_AT && nic::RING_CAPACITY_AT + 4 <= nic::RING_IN);
 
 /// The rings' memory, mapped here: unmapped when the last of the two
 /// sides of this program (the `Nic`, the `Frames`) lets go of it.
@@ -248,7 +253,7 @@ impl Nic {
     /// or one with messages only). The k-th's frames go out on the
     /// card's queue pair k.
     pub fn listen_ring_with(&mut self, types: &[u16], more: usize) -> Result<(Frames, Vec<SendRing>), Error> {
-        self.listen_rings(types, more, 0, None).map(|listened| (listened.frames, listened.sends))
+        self.listen_rings(types, more, 0, None, false).map(|listened| (listened.frames, listened.sends))
     }
 
     /// As `listen_ring_with`, with `receives` further rings of frames
@@ -259,12 +264,21 @@ impl Nic {
     /// to the first `Frames`. `steer`: the key the card is to steer
     /// connections by over them (RSS), if it can. A driver that takes no
     /// further receive rings (an older one): as `listen_ring_with`.
-    pub fn listen_rings(&mut self, types: &[u16], more: usize, receives: usize, steer: Option<&[u8; nic::RSS_KEY]>) -> Result<Listened, Error> {
+    /// `large`: rings of RING_CAPACITY_LARGE bytes each (net-fast-2), if
+    /// the driver lays them out so; else of RING_CAPACITY.
+    pub fn listen_rings(&mut self, types: &[u16], more: usize, receives: usize, steer: Option<&[u8; nic::RSS_KEY]>, large: bool) -> Result<Listened, Error> {
         let receives = receives.min(nic::RING_RECEIVES_MAX);
-        match self.listen_rings_once(types, more, receives, steer)? {
+        // An error too goes on to the smaller rings: the larger memory
+        // (some 4 MiB a card, zeroed) may be what could not be made.
+        if large {
+            if let Ok(Some(listened)) = self.listen_rings_once(types, more, receives, steer, nic::RING_CAPACITY_LARGE) {
+                return Ok(listened);
+            }
+        }
+        match self.listen_rings_once(types, more, receives, steer, nic::RING_CAPACITY)? {
             Some(listened) => Ok(listened),
             // Refused with further receive rings: asked again without.
-            None if receives > 0 => match self.listen_rings_once(types, more, 0, None)? {
+            None if receives > 0 => match self.listen_rings_once(types, more, 0, None, nic::RING_CAPACITY)? {
                 Some(listened) => Ok(listened),
                 None => self.listen_messages(types),
             },
@@ -275,13 +289,17 @@ impl Nic {
     /// A driver without rings closed both: messages, then.
     fn listen_messages(&mut self, types: &[u16]) -> Result<Listened, Error> {
         self.out = None;
-        self.listen(types).map(|frames| Listened { frames, sends: Vec::new(), receives: Vec::new(), steered: false })
+        self.listen(types).map(|frames| Listened { frames, sends: Vec::new(), receives: Vec::new(), steered: false, capacity: 0 })
     }
 
-    /// One LISTEN_RING: None if the driver did not take the rings.
-    fn listen_rings_once(&mut self, types: &[u16], more: usize, receives: usize, steer: Option<&[u8; nic::RSS_KEY]>) -> Result<Option<Listened>, Error> {
+    /// One LISTEN_RING, of rings of `capacity` bytes (RING_CAPACITY or
+    /// RING_CAPACITY_LARGE): None if the driver did not take the rings,
+    /// or laid them out at another size.
+    fn listen_rings_once(&mut self, types: &[u16], more: usize, receives: usize, steer: Option<&[u8; nic::RSS_KEY]>, capacity: usize) -> Result<Option<Listened>, Error> {
         let more = more.min(nic::RING_SENDS_MAX);
-        let memory = crate::memory_create(nic::ring_receive_at(more, receives) as u64)?;
+        let large = capacity == nic::RING_CAPACITY_LARGE;
+        let (capacity, asked_capacity, said_taken) = if large { (capacity, capacity as u32, nic::RING_TAKEN_LARGE) } else { (nic::RING_CAPACITY, 0, nic::RING_TAKEN) };
+        let memory = crate::memory_create(nic::ring_receive_at_of(capacity, more, receives) as u64)?;
         let base = match crate::memory_map(memory, true) {
             Ok(base) => base,
             Err(error) => {
@@ -290,6 +308,11 @@ impl Nic {
             }
         };
         let mapping = Arc::new(Mapping(base));
+        // The rings' size asked (net-fast-2), written before the driver
+        // has the memory.
+        // SAFETY: a header word, 4-aligned (checked above), inside the
+        // fresh mapping; nobody else has the memory yet.
+        unsafe { (*(base.add(nic::RING_CAPACITY_AT) as *const AtomicU32)).store(asked_capacity, Ordering::Relaxed) };
         // Steering asked (K228): over the receive rings, by `steer`'s key
         // - written before the driver has the memory.
         if let (Some(key), 2..) = (steer, receives) {
@@ -365,13 +388,15 @@ impl Nic {
                 return Err(Error::InvalidArgument);
             }
         }
-        // SAFETY: the mapping is RING_MEMORY bytes, page-aligned, and
-        // kept by `mapping` while either side here uses it; the word is
-        // 4-aligned and only ever reached atomically.
+        // SAFETY: the mapping is `ring_memory(capacity)` bytes or more,
+        // page-aligned, and kept by `mapping` while either side here uses
+        // it; the word is 4-aligned and only ever reached atomically.
         let taken = unsafe { &*(base.add(nic::RING_TAKEN_AT) as *const AtomicU32) };
-        if taken.load(Ordering::Acquire) != nic::RING_TAKEN {
+        if taken.load(Ordering::Acquire) != said_taken {
             // A driver without rings - or without further receive rings -
-            // closed what it was given.
+            // closed what it was given; one that laid them out at another
+            // size than asked (an older driver, net-fast-2) has them, and
+            // lets them go as this channel closes.
             let _ = crate::close(ours);
             close_bells(&bells);
             return Ok(None);
@@ -379,12 +404,12 @@ impl Nic {
         // SAFETY: as RING_TAKEN_AT's word: 4-aligned, inside, atomic.
         let sends_taken = unsafe { &*(base.add(nic::RING_SENDS_AT) as *const AtomicU32) };
         let took = (sends_taken.load(Ordering::Acquire) as usize).min(more);
-        // SAFETY: RING_IN and RING_OUT are 64-aligned, and the rings'
-        // bytes inside the mapping (abi::nic's layout, checked against
-        // the ring crate's above). This program is the one consumer of
+        // SAFETY: RING_IN and `ring_out(capacity)` are 64-aligned, and the
+        // rings' bytes inside the mapping (abi::nic's layout, checked
+        // against the ring crate's above, for both sizes). This program is the one consumer of
         // the frames in and the one producer of those out: the rings
         // are new, and the old ones' (a listen before) are let go here.
-        let rings = unsafe { Consumer::new(base.add(nic::RING_IN), nic::RING_CAPACITY).zip(Producer::new(base.add(nic::RING_OUT), nic::RING_CAPACITY)) };
+        let rings = unsafe { Consumer::new(base.add(nic::RING_IN), capacity).zip(Producer::new(base.add(nic::ring_out(capacity)), capacity)) };
         let Some((frames_in, frames_out)) = rings else {
             let _ = crate::close(ours);
             close_bells(&bells);
@@ -397,10 +422,10 @@ impl Nic {
         let mut further = Vec::new();
         for (j, &(bell, _)) in bells.iter().enumerate() {
             // SAFETY: each further receive ring the driver took lies at
-            // `ring_receive_at(more, j)`, 64-aligned, inside the memory
+            // `ring_receive_at_of(capacity, more, j)`, 64-aligned, inside the memory
             // made above for `receives` of them; this program is its one
             // consumer (the `Frames` is handed to one thread).
-            let consumer = if j < took_receives { unsafe { Consumer::new(base.add(nic::ring_receive_at(more, j)), nic::RING_CAPACITY) } } else { None };
+            let consumer = if j < took_receives { unsafe { Consumer::new(base.add(nic::ring_receive_at_of(capacity, more, j)), capacity) } } else { None };
             match consumer {
                 Some(frames_in) => further.push(Frames { channel: bell, way: Way::Ring { frames_in, _mapping: Arc::clone(&mapping) } }),
                 None => {
@@ -409,14 +434,14 @@ impl Nic {
             }
         }
         // SAFETY: each further ring the driver took lies at
-        // `ring_send_at(k)`, 64-aligned, inside the memory made above for
+        // `ring_send_at_of(capacity, k)`, 64-aligned, inside the memory made above for
         // `more` of them; this program is its one producer (the
         // `SendRing` is handed to one thread).
         let sends: Option<Vec<SendRing>> = (0..took)
             .map(|k| {
-                // SAFETY: as said above - ring k at `ring_send_at(k)`, inside
+                // SAFETY: as said above - ring k at `ring_send_at_of(capacity, k)`, inside
                 // the memory made for `more` rings, 64-aligned; one producer.
-                let producer = unsafe { Producer::new(base.add(nic::ring_send_at(k)), nic::RING_CAPACITY) }?;
+                let producer = unsafe { Producer::new(base.add(nic::ring_send_at_of(capacity, k)), capacity) }?;
                 Some(SendRing { producer, requests: self.requests, sent: Arc::clone(&self.sent_more), _mapping: Arc::clone(&mapping) })
             })
             .collect();
@@ -425,7 +450,7 @@ impl Nic {
         self.out = Some((frames_out, Arc::clone(&mapping)));
         self.torn = false;
         let frames = Frames { channel: ours, way: Way::Ring { frames_in, _mapping: mapping } };
-        Ok(Some(Listened { frames, sends: sends.unwrap_or_default(), receives: further, steered: steered && took_receives >= 2 }))
+        Ok(Some(Listened { frames, sends: sends.unwrap_or_default(), receives: further, steered: steered && took_receives >= 2, capacity }))
     }
 
     /// Sends one frame: destination, source, type, payload - 14 to
@@ -509,12 +534,14 @@ impl Nic {
 /// What `Nic::listen_rings` gives: the frames, the further rings to
 /// send through and the further rings of frames received (K203 step 5,
 /// K228), as many of each as the driver took, and whether the card now
-/// steers each connection's frames to one of those (RSS).
+/// steers each connection's frames to one of those (RSS). And each
+/// ring's size (RING_CAPACITY or RING_CAPACITY_LARGE; 0 with messages).
 pub struct Listened {
     pub frames: Frames,
     pub sends: Vec<SendRing>,
     pub receives: Vec<Frames>,
     pub steered: bool,
+    pub capacity: usize,
 }
 
 /// One frame into a ring of frames to send (K54), with its hint, and

@@ -132,8 +132,14 @@ pub const TCP_BACKLOG: usize = 16;
 const ACK_EVERY: usize = 2;
 /// What each TCP connection keeps each way (K228): the most it has on
 /// its way unacknowledged, and the most window it offers. 16 KiB each
-/// way held a connection through a card to 16 KiB a round trip.
-pub const TCP_BUFFERS: Buffers = Buffers { send: 256 * 1024, receive: 256 * 1024 };
+/// way held a connection through a card to 16 KiB a round trip. The
+/// receive side 1 MiB (net-fast-2; 256 KiB before), the most a window
+/// scale lets `Connection::new` take: on a tap TCP in went from 1.5 to
+/// 1.6 GB/s (with the program's ring the limit then). Only a limit:
+/// the buffer starts at 16 KiB and doubles as data waits in it, and
+/// gives the memory back once idle (`tcp::Ring`), as Linux grows a
+/// connection's receive buffer only as it is used.
+pub const TCP_BUFFERS: Buffers = Buffers { send: 256 * 1024, receive: 1024 * 1024 };
 /// The longest TCP segment over IPv6 (K36): a frame less the two
 /// headers, IPv6's being 40 bytes.
 pub const MSS6: u16 = (FRAME_MAX - INNER6_AT - tcp::HEADER) as u16;

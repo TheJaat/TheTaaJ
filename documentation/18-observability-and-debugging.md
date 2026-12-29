@@ -731,7 +731,7 @@ A taxi meter shows the total fare (CPU time); to know how fast the fare is going
 
 `top` asks the kernel for the process list through the `system` handle - a capability that lets a program look at the system without being able to touch it (the same handle `ps` uses). The shell gives it that name: `top` is in `SYSTEM_PROGRAMS`. Each `abi::ProcessEntry` carries what `top` shows:
 
-`kernel/abi/src/lib.rs:1924-1941`
+`kernel/abi/src/lib.rs:5855-5885`
 ```rust
 pub struct ProcessEntry {
     pub pid: u64,

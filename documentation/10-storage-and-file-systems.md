@@ -59,7 +59,7 @@ The trait also has `read_blocks`, `write_blocks` and `write_runs`, which move ru
 
 **The block protocol.** The disk driver is a separate program (chapter 09). The file service talks to it over a channel, in 512-byte sectors. A channel message is small, so the first protocol carried one sector per message. Entry 018 measured the cost: a 33 KB program took about 800 round trips to the device. The fix was to stop sending data in messages:
 
-`kernel/abi/src/lib.rs:3684-3696`
+`kernel/abi/src/lib.rs:7074-7086`
 
 ```rust
     /// Payload: the first sector (u64 LE) and how many (u32 LE, 1 to

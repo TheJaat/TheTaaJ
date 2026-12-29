@@ -37,6 +37,11 @@
 //! CPUs: 100% each). With 1, the same done one at a time, to compare.
 //! -l: through loopback alone - the service with no card, long enough
 //! for `profile` (started meanwhile) to say where its time goes.
+//!
+//!   netbench -i HOST SINK SOURCE CLOSE [MIB]
+//!
+//! measures TCP in alone, MIB from SOURCE (net-fast-2): long enough,
+//! with a large MIB, for `profile` to say where receiving's time goes.
 
 #![no_std]
 #![no_main]
@@ -344,6 +349,8 @@ fn main() -> i64 {
     // through loopback (the service alone, for `profile` to look at).
     let mut streams = None;
     let mut loopback_only = false;
+    // -i: TCP in alone (net-fast-2), for `profile` to look at receiving.
+    let mut in_only = false;
     loop {
         match arguments.as_slice() {
             [flag, count, ..] if flag == "-p" => match count.parse::<u16>() {
@@ -352,7 +359,7 @@ fn main() -> i64 {
                     streams = Some(usize::from(n));
                 }
                 _ => {
-                    eprintln!("usage: netbench [-p STREAMS [-l]] HOST SINK SOURCE CLOSE [MIB]  (STREAMS 1 to {STREAMS_MAX})");
+                    eprintln!("usage: netbench [-i] [-p STREAMS [-l]] HOST SINK SOURCE CLOSE [MIB]  (STREAMS 1 to {STREAMS_MAX})");
                     return 2;
                 }
             },
@@ -360,8 +367,16 @@ fn main() -> i64 {
                 arguments.remove(0);
                 loopback_only = true;
             }
+            [flag, ..] if flag == "-i" => {
+                arguments.remove(0);
+                in_only = true;
+            }
             _ => break,
         }
+    }
+    if in_only && streams.is_some() {
+        eprintln!("netbench: -i measures one connection: not with -p");
+        return 2;
     }
     let numbers: Vec<u16> = arguments.iter().skip(1).filter_map(|a| a.parse().ok()).collect();
     let (Some(host), [sink, source, close, rest @ ..]) = (arguments.first().and_then(|a| Ipv4::parse(a)), numbers.as_slice()) else {
@@ -383,6 +398,14 @@ fn main() -> i64 {
     let bulk = mib << 20;
     if let Some(streams) = streams {
         parallel(&net, host, *sink, *source, mib, streams, loopback_only);
+        println!("netbench: done");
+        return 0;
+    }
+    if in_only {
+        match from_source(&net, host, *source, bulk) {
+            Ok(rate) => println!("netbench: TCP in, {mib} MiB: {rate} MB/s"),
+            Err(error) => println!("netbench: TCP in: FAILED - {}", error.describe()),
+        }
         println!("netbench: done");
         return 0;
     }

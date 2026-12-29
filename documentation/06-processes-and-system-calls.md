@@ -392,7 +392,7 @@ The call numbers are constants in a module `call`: for example `EXIT = 0`, `YIEL
 
 The errors are an enum with fixed numbers:
 
-`kernel/abi/src/lib.rs:2296-2330` (trimmed)
+`kernel/abi/src/lib.rs:4593-4627` (trimmed)
 ```rust
 pub enum Error {
     /// No system call has that number.
@@ -664,7 +664,7 @@ Rust note: `into_iter().enumerate()` walks the list and gives each item with its
 
 **The argument is a set of flags.** Each flag says "one more handle is present", and the handles come in the order of the flags' bits. Entry 016 began with three flags (STDOUT, ARGUMENTS, FILES). Today the set is larger: STDOUT, ARGUMENTS, SERVICES (the channel to the registry, which replaced FILES), DIRECTORY, STDIN, STDERR, KEYBOARD and SCREEN (two flags that bring no handle), DESCRIPTORS (section 9) and LOG. Two of them, verbatim:
 
-`kernel/abi/src/lib.rs:1402-1418` (trimmed)
+`kernel/abi/src/lib.rs:3069-3085` (trimmed)
 ```rust
 pub mod startup {
     /// Standard output: a channel to send what the program prints on,
@@ -679,7 +679,7 @@ pub mod startup {
 
 Finding the handle of a flag is a count of the handle-bringing bits **below** it:
 
-`kernel/abi/src/lib.rs:1501-1507`
+`kernel/abi/src/lib.rs:3215-3221`
 ```rust
     /// Which of the startup handles flag `flag` stands for (counting
     /// from 0), given the flags a program was started with - if it has
@@ -1153,7 +1153,7 @@ Where it stops: two people reading the same paper file both move one bookmark. I
 
 There are not enough startup handles for one per descriptor (entry 092 counted 8 allowed and 7 used; 16 are allowed since K204, still far fewer than a program's descriptors). So all descriptors 3 and up travel on **one** channel, as one message each, flagged by `startup::DESCRIPTORS`. The format is in the ABI crate:
 
-`kernel/abi/src/lib.rs:1509-1518`
+`kernel/abi/src/lib.rs:3224-3232`
 ```rust
 /// A program's descriptors beyond 0, 1 and 2, as its parent hands them
 /// down (startup::DESCRIPTORS): one message per descriptor, on a
