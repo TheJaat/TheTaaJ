@@ -1151,8 +1151,12 @@ impl<B: Bus> Start<'_, B> {
         // e1000_flush_tx_ring: one descriptor sent.
         let tctl = self.bus.read(mac::TCTL);
         self.bus.write(mac::TCTL, tctl | crate::reg::TCTL_EN);
-        let tdt = self.bus.read(crate::reg::TDT);
-        let next = rings.put_flush_descriptor(tdt);
+        // In the ring as long as TDLEN says - its owner's, which may have
+        // been another driver's with fewer descriptors (Linux counts its
+        // own ring's) - and never past this driver's memory.
+        let count = (tdlen as usize / crate::desc::SIZE).clamp(1, crate::TX_DESCRIPTORS) as u32;
+        let tdt = self.bus.read(crate::reg::TDT) % count;
+        let next = rings.put_flush_descriptor(tdt) % count;
         self.bus.write(crate::reg::TDT, next);
         delay(self.bus, 1);
         if rings.hang_state() & mac::FLUSH_DESC_REQUIRED == 0 {
@@ -1493,7 +1497,7 @@ pub fn rings<B: Bus>(bus: B, dma: Dma, address: [u8; 6]) -> Result<Card<B>, &'st
     }
     // No MSI-X vectors set up (k79-nic-msix-1's field): the I219 uses
     // the one line, as at its start (night-b17's merge, devices.md K).
-    let mut card = Card { bus, dma, rx_next: 0, rx_discarding: false, tx_tail: 0, tx_clean: 0, segmenting: false, msix_mask: 0, address };
+    let mut card = Card { bus, dma, rx_next: 0, rx_discarding: false, tx_tail: 0, tx_clean: 0, segmenting: false, untold: 0, batching: false, rx_untold: 0, rx_batching: false, msix_mask: 0, address };
     for n in 0..RX_DESCRIPTORS {
         let at = layout::RX_RING + n * desc::SIZE;
         let buffer = card.dma.physical(layout::RX_BUFFERS + n * BUFFER);

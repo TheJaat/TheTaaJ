@@ -2758,6 +2758,26 @@ impl Stack {
         self.tcp(n).map_or(0, |connection| connection.peek(out))
     }
 
+    /// What has arrived on connection `n`, `most` bytes at most, without
+    /// taking it: in two pieces (`Connection::peek_parts`).
+    pub fn tcp_peek_parts(&self, n: usize, most: usize) -> (&[u8], &[u8]) {
+        self.tcp(n).map_or((&[], &[]), |connection| connection.peek_parts(most))
+    }
+
+    /// As `tcp_write`: `count` bytes at most, which `fill` writes in
+    /// place (`Connection::write_with`). How many.
+    pub fn tcp_write_with(&mut self, n: usize, count: usize, fill: &mut dyn FnMut(&mut [u8], &mut [u8]), now: u64, wire: &mut dyn Wire) -> usize {
+        let Some((shard, place, mut way)) = self.tcp_mut(n) else { return 0 };
+        let taken = shard.slots[place].as_mut().map_or(0, |slot| slot.connection.write_with(count, fill));
+        shard.flush(&mut way, place, now, wire);
+        taken
+    }
+
+    /// How many bytes `tcp_write` would take now on connection `n`.
+    pub fn tcp_writable(&self, n: usize) -> usize {
+        self.tcp(n).map_or(0, Connection::writable)
+    }
+
     /// Takes `count` bytes that `tcp_peek` showed.
     pub fn tcp_consume(&mut self, n: usize, count: usize, now: u64, wire: &mut dyn Wire) {
         if let Some((shard, place, mut way)) = self.tcp_mut(n) {
@@ -4882,6 +4902,86 @@ mod tests {
         assert_eq!(a.tcp(n).map(|connection| connection.state()), Some(State::Closed), "after its TimeWait");
         assert_eq!(b.tcp(m.unwrap()).map(|connection| (connection.state(), connection.failure())), Some((State::Closed, None)));
         assert_eq!((a.counters().segments_again, b.counters().segments_again), (0, 0), "nothing was lost: nothing sent twice");
+    }
+
+    /// net-fast-1: A sends `total` bytes to B; each round's frames to B
+    /// go through a driver's joiner (`gro::Joiner`, `limit` bytes of data
+    /// at most) when `limit` is given, in one batch, two of them swapped
+    /// if `reorder`. What B got, the acknowledgments B sent, and the
+    /// segments A sent again.
+    fn through_a_joiner(total: usize, limit: Option<usize>, reorder: bool) -> (Vec<u8>, usize, u64) {
+        let config = |mac, address| Config { mac, address, prefix: 24, gateway: Ipv4::NONE };
+        let (mut a, mut b) = (Stack::new(config(OUR_MAC, OURS)), Stack::new(config(PEER_MAC, PEER)));
+        assert!(b.tcp_listen(80));
+        let (mut to_b, mut to_a) = (Sink::default(), Sink::default());
+        let there: Vec<u8> = (0..total as u32).map(|n| (n * 7 + n / 251) as u8).collect();
+        let n = a.tcp_connect(49152, PEER, 80, 0, &mut to_b).unwrap();
+        let (mut m, mut written, mut got, mut acks) = (None, 0, Vec::new(), 0);
+        let mut joiner = limit.map(crate::gro::Joiner::with_limit);
+        let mut piece = [0u8; 65536];
+        for now in (0..20_000).step_by(10) {
+            let mut frames = core::mem::take(&mut to_b.0);
+            if reorder && frames.len() > 3 {
+                frames.swap(1, 2);
+            }
+            b.begin_batch();
+            match joiner.as_mut() {
+                Some(joiner) => {
+                    let mut joined = Vec::new();
+                    for frame in &frames {
+                        joiner.feed(frame, false, &mut |f, c| joined.push((f.to_vec(), c)));
+                    }
+                    joiner.flush(&mut |f, c| joined.push((f.to_vec(), c)));
+                    for (frame, checked) in joined {
+                        b.receive_checked(&frame, checked, now, &mut to_a);
+                    }
+                }
+                None => {
+                    for frame in &frames {
+                        b.receive(frame, now, &mut to_a);
+                    }
+                }
+            }
+            b.end_of_batch(now, &mut to_a);
+            for frame in core::mem::take(&mut to_a.0) {
+                if frame.len() <= INNER_AT + tcp::HEADER + tcp::OPTIONS_MAX {
+                    acks += 1;
+                }
+                a.receive(&frame, now, &mut to_b);
+            }
+            a.tick(now, &mut to_b, &mut |_| {});
+            b.tick(now, &mut to_a, &mut |_| {});
+            written += a.tcp_write(n, &there[written..], now, &mut to_b);
+            m = m.or_else(|| b.tcp_accept(80).map(|(m, _, _)| m));
+            if let Some(m) = m {
+                let count = b.tcp_peek(m, &mut piece);
+                got.extend_from_slice(&piece[..count]);
+                b.tcp_consume(m, count, now, &mut to_a);
+            }
+            if got.len() == total {
+                break;
+            }
+        }
+        assert_eq!(got.len(), total);
+        assert!(got == there, "the same bytes, in order");
+        (got, acks, a.counters().segments_again)
+    }
+
+    #[test]
+    fn segments_joined_by_the_driver_carry_the_same_bytes_with_fewer_acknowledgments() {
+        let total = 600_000;
+        let (_, plain, again) = through_a_joiner(total, None, false);
+        assert_eq!(again, 0);
+        let (_, joined, again) = through_a_joiner(total, Some(16 * 1024), false);
+        assert_eq!(again, 0, "nothing lost, nothing sent again");
+        assert!(joined * 3 < plain, "acknowledgments: {joined} joined, {plain} not");
+        // Out of order within a batch: nothing joined across the gap,
+        // every byte still there in order.
+        let (_, _, _) = through_a_joiner(total, Some(16 * 1024), true);
+        // A joiner with room for less than one full segment joins only
+        // short ones (the last pieces): about as many acknowledgments.
+        let (_, one, _) = through_a_joiner(total, Some(1000), false);
+        assert!(one <= plain && one + 5 >= plain, "{one} against {plain}");
     }
 
     // ---- K57: two cards, and a routing table ------------------------

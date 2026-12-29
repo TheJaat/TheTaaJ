@@ -450,9 +450,14 @@ pub mod net {
     /// its link, checksums both ways and TSO (K58) - and joined segments
     /// coming in (K228 step 3), which take merged receive buffers: both,
     /// with the checked sums, or neither. Without them every receive
-    /// buffer is one whole frame, as before.
+    /// buffer is one whole frame, as before. And the event index
+    /// (net-fast-1, VIRTIO_F_EVENT_IDX as `blk` takes it since
+    /// doorbell-1): the card asks for a doorbell only when it has
+    /// stopped looking at a queue, and is asked for an interrupt only
+    /// when the driver has stopped looking at one - one exit to the
+    /// hypervisor a batch of frames, not one a frame.
     pub const fn accepted(offered: u32) -> u32 {
-        let mut wanted = offered & (FEATURE_MAC | FEATURE_STATUS | FEATURE_CSUM | FEATURE_GUEST_CSUM | FEATURE_HOST_TSO4);
+        let mut wanted = offered & (FEATURE_MAC | FEATURE_STATUS | FEATURE_CSUM | FEATURE_GUEST_CSUM | FEATURE_HOST_TSO4 | crate::ring::FEATURE_EVENT_IDX);
         // TSO without the checksum is not allowed.
         if wanted & FEATURE_CSUM == 0 {
             wanted &= !FEATURE_HOST_TSO4;
@@ -2028,7 +2033,10 @@ mod tests {
         let offered = 0x79bf_ffe7;
         // (K228 step 3: joined segments coming in, with merged buffers.)
         let offloads = net::FEATURE_CSUM | net::FEATURE_GUEST_CSUM | net::FEATURE_HOST_TSO4 | net::FEATURE_GUEST_TSO4 | net::FEATURE_MRG_RXBUF;
-        assert_eq!(net::accepted(offered), net::FEATURE_MAC | net::FEATURE_STATUS | offloads);
+        // (net-fast-1: and the event index, QEMU's bit 29.)
+        assert_eq!(net::accepted(offered), net::FEATURE_MAC | net::FEATURE_STATUS | offloads | ring::FEATURE_EVENT_IDX);
+        assert_eq!(net::accepted(ring::FEATURE_EVENT_IDX), ring::FEATURE_EVENT_IDX);
+        assert_eq!(net::accepted(offered & !ring::FEATURE_EVENT_IDX) & ring::FEATURE_EVENT_IDX, 0, "not offered, not taken");
         // Cutting segments without finishing checksums is not allowed.
         assert_eq!(net::accepted(net::FEATURE_MAC | net::FEATURE_HOST_TSO4), net::FEATURE_MAC);
         // Joined segments only with checked sums and merged buffers, and

@@ -238,12 +238,38 @@ impl StreamRings {
             if stream.shut {
                 return Ok(true);
             }
-            let next = self.from_program.next(&mut self.carry);
+            // Data straight from the program's ring into the connection's
+            // buffer when it has room for the whole record (net-fast-1:
+            // one copy, not two through `carry`); else, or for what did
+            // not go in, into `carry`, as before. Either way the record
+            // is copied once from the ring, never read there twice.
+            let carry = &mut self.carry;
+            let next = self.from_program.next_in_place(carry.len(), |tag, record| {
+                if tag != protocol::STREAM_RECORD_DATA {
+                    return (tag, 0);
+                }
+                let length = record.len();
+                let taken = if length <= stack.tcp_writable(n) {
+                    stack.tcp_write_with(
+                        n,
+                        length,
+                        &mut |first, second| {
+                            record.copy_to(0, first);
+                            record.copy_to(first.len(), second);
+                        },
+                        ms,
+                        wire,
+                    )
+                } else {
+                    0
+                };
+                (tag, record.copy_to(taken, carry))
+            });
             if self.from_program.room_needed() && !self.gone {
                 let _ = taaj::send(channel, &[protocol::STREAM_ROOM], &[]);
             }
             match next {
-                Ok(Some((protocol::STREAM_RECORD_DATA, length))) => (self.at, self.end) = (0, length),
+                Ok(Some((protocol::STREAM_RECORD_DATA, carried))) => (self.at, self.end) = (0, carried),
                 Ok(Some((protocol::STREAM_RECORD_END, _))) => {
                     stream.shut = true;
                     stack.tcp_shutdown(n, ms, wire);
@@ -266,13 +292,17 @@ impl StreamRings {
         let mut pushed = false;
         let mut room = Ok(true);
         loop {
-            let count = stack.tcp_peek(n, record);
+            // Straight from the connection's buffer into the ring, in
+            // its two pieces if it wraps (net-fast-1: no copy into
+            // `record` first). A record is at most `record`'s length.
+            let (first, second) = stack.tcp_peek_parts(n, record.len());
+            let count = first.len() + second.len();
             let finished = count == 0 && !stream.end_told && stack.tcp(n).is_some_and(|connection| connection.finished());
             if count == 0 && !finished {
                 break;
             }
-            let (tag, bytes) = if count > 0 { (protocol::STREAM_RECORD_DATA, &record[..count]) } else { (protocol::STREAM_RECORD_END, &record[..0]) };
-            match self.to_program.push(tag, &[bytes]) {
+            let tag = if count > 0 { protocol::STREAM_RECORD_DATA } else { protocol::STREAM_RECORD_END };
+            match self.to_program.push(tag, &[first, second]) {
                 Ok(()) if count > 0 => stack.tcp_consume(n, count, ms, wire),
                 Ok(()) => stream.end_told = true,
                 // Room came meanwhile: again.
