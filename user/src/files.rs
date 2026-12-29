@@ -58,7 +58,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 pub use fileserver::path;
 pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, MAP_PAGED, MAP_SHARE, MAP_SHARE_WRITE, NAME_MAX, PAGED_MAX, PATH_ROOM, SPACE_READ_ONLY};
@@ -360,10 +360,12 @@ impl PrivateRoot {
 /// NotFound - each tagged with the table's count read before it was
 /// asked (`Table::seq`), and from an OPEN's answer, which is the file's
 /// STAT, as `fileserver::changes` says. Never kept: any other answer
-/// (Link among them), anything asked on another channel. At most
-/// `fileserver::changes::ANSWERS`, one a slot by the path's hash; a new
-/// one takes its slot's place (`fileserver::changes::Answers`, tested
-/// there with the OPEN's tag, `open_tag`).
+/// (Link among them), anything asked on another channel. And from a
+/// file's WRITE, whose answer is its STAT after it (fs-meta-1,
+/// `Opened::write`). At most `fileserver::changes::ANSWERS`, in sets by
+/// the path's hash; a new one takes the place of the set's oldest
+/// (`fileserver::changes::Answers`, tested there with the OPEN's tag,
+/// `open_tag`, and the WRITE's, `write_tag`).
 ///
 /// The table is mapped once, read-only (the service's 512 KiB), and
 /// unmapped with the private root (the last clone of the `Files`).
@@ -2283,12 +2285,16 @@ impl Drop for ReadWindow {
 /// bytes. Only for a file with one name, opened on the private root:
 /// a change through another name marks that name only.
 struct Opened {
-    /// Holds the table mapped for as long as this is kept.
-    _root: Arc<PrivateRoot>,
+    /// Holds the table mapped for as long as this is kept; its answers
+    /// take what this file's writes are answered (`write`).
+    root: Arc<PrivateRoot>,
     table: fileserver::changes::Table,
     path: String,
     tag: u64,
     size: u64,
+    /// The tag of the last answer this file's writes kept (fs-meta-1),
+    /// `tag` before the first: the path named this file then.
+    written: AtomicU64,
 }
 
 impl Opened {
@@ -2301,12 +2307,43 @@ impl Opened {
         if payload.len() < protocol::STAT_SIZE_META || !fileserver::changes::shares_reads(kind, protocol::meta(payload).links) {
             return None;
         }
-        Some(Box::new(Opened { _root: Arc::clone(root), table, path: String::from(path), tag, size }))
+        Some(Box::new(Opened { root: Arc::clone(root), table, path: String::from(path), tag, size, written: AtomicU64::new(tag) }))
     }
 
     /// Nothing about the file changed since its OPEN was answered.
     fn still(&self) -> bool {
         self.table.valid(&self.path, self.tag)
+    }
+
+    /// One WRITE (of at most `write_max("")` bytes) on `way`, its answer -
+    /// from a service from fs-meta-1 on, the file's STAT after it - kept
+    /// as the answer to a STAT of the path (as `Files::stat` asks, with
+    /// either number), tagged with the table's count after it
+    /// (`changes::write_tag`). Only if the path named this file until
+    /// then - unmarked since this file's last kept answer, read after
+    /// `before`, so a rename or a remove of it is seen - and the count
+    /// moved by the write's own mark alone: then the answer is what a
+    /// STAT asked after it would be.
+    fn write(&self, way: Way, patience: u64, offset: u64, data: &[u8]) -> Result<u64, FileError> {
+        let before = self.table.seq();
+        let named = self.table.valid(&self.path, self.written.load(Ordering::Acquire));
+        let mut reply = MessageBuffer::zeroed();
+        let done = exchange(way, patience, Request { op: protocol::WRITE, name: "", number: offset, data }, &[], &mut reply);
+        let after = self.table.seq();
+        let size = done.as_ref().ok().and_then(|&n| protocol::number(&reply[1..=n]));
+        if let (true, Some(tag), Some(size)) = (named, fileserver::changes::write_tag(before, after), size) {
+            // A STAT with its metadata, from a service from fs-meta-1 on
+            // (one from before answers the size alone: nothing kept). The
+            // service sends one only when its size is the written size.
+            if done.as_ref().is_ok_and(|&n| n >= protocol::STAT_SIZE_META) {
+                for stat in [0, protocol::STAT_FOLLOW] {
+                    self.root.kept.keep(&self.path, stat, tag, &done, &reply);
+                }
+                self.written.fetch_max(tag, Ordering::AcqRel);
+            }
+        }
+        done?;
+        size.ok_or(FileError::Refused(Status::BadRequest))
     }
 }
 
@@ -3229,14 +3266,20 @@ impl File {
     /// Writes `data` from `offset` on, over what is there and past its
     /// end. Returns the file's size afterwards.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<u64, FileError> {
-        write_at(self.way(), self.patience, "", offset, data)
+        match self.opened.as_deref() {
+            Some(opened) if data.len() <= protocol::write_max("") => opened.write(self.way(), self.patience, offset, data),
+            _ => write_at(self.way(), self.patience, "", offset, data),
+        }
     }
 
     /// Adds `data` at the end - where the end is when the service
     /// writes, so two writers appending cannot write over each other.
     /// Returns the file's size afterwards.
     pub fn append(&self, data: &[u8]) -> Result<u64, FileError> {
-        write_at(self.way(), self.patience, "", protocol::APPEND, data)
+        match self.opened.as_deref() {
+            Some(opened) if data.len() <= protocol::write_max("") => opened.write(self.way(), self.patience, protocol::APPEND, data),
+            _ => write_at(self.way(), self.patience, "", protocol::APPEND, data),
+        }
     }
 
     /// Sets the size; growing fills with zeros.

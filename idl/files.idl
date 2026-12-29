@@ -15,7 +15,7 @@ request Read 66
     data: bytes
     handle answer
 
-# `data` written into `name` at offset `number` (or APPEND), made if not there: a Written.
+# `data` written into `name` at offset `number` (or APPEND), made if not there: a Written. From fs-meta-1 (an addition to version 3) fs answers it with the Described of the file after the write, whose first word is the Written's count, the new size: a client that reads only the Written reads the same; a writer keeps the rest as the answer to a Stat of the file, tagged as J115 says (Changes) with the count after it if that is one more than before it.
 request Write 67
     name: text16
     number: u64

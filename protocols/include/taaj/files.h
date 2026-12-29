@@ -105,7 +105,7 @@ static inline size_t files_read_encode(unsigned char *out, size_t room, const vo
     return at;
 }
 
-/* `data` written into `name` at offset `number` (or APPEND), made if not there: a Written. Handles: answer. Its length, or 0 if it does not fit. */
+/* `data` written into `name` at offset `number` (or APPEND), made if not there: a Written. From fs-meta-1 (an addition to version 3) fs answers it with the Described of the file after the write, whose first word is the Written's count, the new size: a client that reads only the Written reads the same; a writer keeps the rest as the answer to a Stat of the file, tagged as J115 says (Changes) with the count after it if that is one more than before it. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_write_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;

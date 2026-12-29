@@ -128,7 +128,10 @@ pub mod protocol {
     /// for means the end of the file.
     pub const READ: u8 = LONG + 2;
     /// Writes the data at `number` (an offset, or APPEND), creating the
-    /// file if needed. Payload: the new size, u64 LE.
+    /// file if needed. Payload: the new size, u64 LE - and from fs-meta-1
+    /// on, after it, the rest of the file's STAT answer as it is after
+    /// the write (the whole is a STAT payload, whose first word is the
+    /// size): a writer keeps it as its answer to a STAT of the file.
     pub const WRITE: u8 = LONG + 3;
     /// Sets the size to `number`, creating the file if needed; growing
     /// fills with zeros.
@@ -1567,6 +1570,18 @@ pub fn valid_path(path: &str) -> bool {
     valid_directory(path) && names(path).next().is_some()
 }
 
+/// A STAT answer's payload for `all` into `out` (at least
+/// `protocol::STAT_SIZE` bytes): its length.
+pub fn put_stat(out: &mut [u8], all: &StatAll) -> usize {
+    out[..8].copy_from_slice(&all.size.to_le_bytes());
+    out[8] = all.kind as u8;
+    out[9..17].copy_from_slice(&all.stamp.to_le_bytes());
+    out[17..25].copy_from_slice(&all.time.to_le_bytes());
+    all.meta.write(&mut out[25..protocol::STAT_SIZE_META]);
+    out[protocol::STAT_SIZE_META..protocol::STAT_SIZE].copy_from_slice(&all.file.to_le_bytes());
+    protocol::STAT_SIZE
+}
+
 /// What a STAT answers (`Store::stat_all`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatAll {
@@ -2699,7 +2714,16 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             Ok(listing.length())
         }
         protocol::READ => store.read(name, request.number, out),
-        protocol::WRITE => Ok(put_number(out, store.write(name, request.number, request.data)?)),
+        // The file's STAT after it (fs-meta-1): its first word is the new
+        // size, all a client from before reads; a writer keeps the rest
+        // as its answer to a STAT of the file (`changes::write_tag`).
+        protocol::WRITE => {
+            let size = store.write(name, request.number, request.data)?;
+            Ok(match store.stat_all(name, false) {
+                Ok(all) if all.size == size => put_stat(out, &all),
+                _ => put_number(out, size),
+            })
+        }
         protocol::WRITE_WHOLE => Ok(put_number(out, store.write_whole(name, request.data)?)),
         protocol::TRUNCATE => store.truncate(name, request.number).map(|()| 0),
         protocol::REMOVE if request.number == protocol::REMOVE_WIPED => remove_wiped(store, name, out),
@@ -2707,13 +2731,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         protocol::STAT => {
             // `stat`, not `lstat`: the client follows the link (J77).
             let all = store.stat_all(name, request.number == protocol::STAT_FOLLOW)?;
-            out[8] = all.kind as u8;
-            out[9..17].copy_from_slice(&all.stamp.to_le_bytes());
-            out[17..25].copy_from_slice(&all.time.to_le_bytes());
-            all.meta.write(&mut out[25..protocol::STAT_SIZE_META]);
-            out[protocol::STAT_SIZE_META..protocol::STAT_SIZE].copy_from_slice(&all.file.to_le_bytes());
-            put_number(out, all.size);
-            Ok(protocol::STAT_SIZE)
+            Ok(put_stat(out, &all))
         }
         protocol::CHMOD if request.number <= 0o7777 => store.set_mode(name, request.number as u16).map(|()| 0),
         protocol::CHOWN => store.set_owner(name, request.number as u32, (request.number >> 32) as u32).map(|()| 0),

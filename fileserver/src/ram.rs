@@ -684,7 +684,11 @@ mod tests {
     #[test]
     fn write_read_append_and_stat() {
         let mut files = RamStore::new();
-        assert_eq!(write(&mut files, "notes", 0, b"hello"), (Status::Ok, 5u64.to_le_bytes().to_vec()));
+        // The new size first, then the rest of the file's STAT (fs-meta-1):
+        // the whole is what a STAT answers now.
+        let (status, written) = write(&mut files, "notes", 0, b"hello");
+        assert_eq!((status, &written[..8]), (Status::Ok, &5u64.to_le_bytes()[..]));
+        assert_eq!(written, call(&mut files, Request::new(STAT, "notes", 0)).1, "the file's STAT after the write");
         assert_eq!(write(&mut files, "notes", APPEND, b" world").0, Status::Ok);
         assert_eq!(write(&mut files, "notes", 0, b"J").0, Status::Ok, "overwrites in place");
         assert_eq!(call(&mut files, Request::new(READ, "notes", 0)), (Status::Ok, b"Jello world".to_vec()));

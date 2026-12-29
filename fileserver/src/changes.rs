@@ -77,6 +77,7 @@
 //! `Marked` (a service started, or a store served afresh after an
 //! unlock) marks `all`.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
@@ -281,15 +282,24 @@ impl Table {
     }
 }
 
-/// How many answers a client keeps (`Answers`): one a slot, by hash.
-pub const ANSWERS: usize = 256;
+/// How many answers a client keeps (`Answers`), in sets of `WAYS` by hash.
+pub const ANSWERS: usize = 4096;
+
+/// How many answers one set of `Answers` holds (fs-meta-1): a path whose
+/// hash meets another's takes the place of the oldest of its set, not of
+/// the one answer it met - a directory's worth of files fits.
+pub const WAYS: usize = 4;
 
 /// The answers a client keeps to its STATs (the client's side, above):
-/// at most `ANSWERS`, one a slot by the hash of the path and the STAT's
-/// number; a new one takes its slot's place. Kept: Ok for a directory or
+/// at most `ANSWERS`, in the set of the hash of the path and the STAT's
+/// number; a new one takes the place of its own older answer, or an empty
+/// one, or the set's oldest (the least tag). Kept: Ok for a directory or
 /// a file with one name, and NotFound. Never anything else.
 pub struct Answers {
-    slots: Vec<Option<Answer>>,
+    /// Each answer boxed (fs-meta-1): an empty slot costs a word, so the
+    /// table can hold a directory's worth of files - two slots each, a
+    /// STAT and a STAT_FOLLOW - for 32 KiB.
+    slots: Vec<Option<Box<Answer>>>,
 }
 
 struct Answer {
@@ -311,19 +321,26 @@ impl Answers {
         Answers { slots: Vec::new() }
     }
 
-    fn slot(path: &str, number: u64) -> usize {
+    /// The first slot of the set of `path` and `number`'s answer.
+    fn set(path: &str, number: u64) -> usize {
         let mut hash = OFFSET ^ number;
         for &byte in path.as_bytes() {
             hash = step(hash, byte);
         }
-        (hash % ANSWERS as u64) as usize
+        (hash % (ANSWERS / WAYS) as u64) as usize * WAYS
+    }
+
+    /// The slot that holds `path` and `number`'s answer, if one does.
+    fn find(&self, path: &str, number: u64) -> Option<usize> {
+        let set = Answers::set(path, number);
+        (set..set + WAYS).find(|&at| self.slots.get(at).and_then(|kept| kept.as_ref()).is_some_and(|kept| kept.number == number && kept.path == path))
     }
 
     /// The answer kept to STAT `number` of `path` (its status and
     /// payload), if `table` says it is still the answer.
     pub fn answer(&self, table: Table, path: &str, number: u64) -> Option<(Status, &[u8])> {
-        let kept = self.slots.get(Answers::slot(path, number))?.as_ref()?;
-        (kept.number == number && kept.path == path && table.valid(path, kept.tag)).then_some((kept.status, kept.payload.as_slice()))
+        let kept = self.slots[self.find(path, number)?].as_ref()?;
+        table.valid(path, kept.tag).then_some((kept.status, kept.payload.as_slice()))
     }
 
     /// The answer `status` with `payload` to STAT `number` of `path`,
@@ -340,21 +357,43 @@ impl Answers {
             Status::NotFound => true,
             _ => false,
         };
-        let slot = Answers::slot(path, number);
+        let own = self.find(path, number);
         if !keeps {
-            if let Some(kept) = self.slots.get_mut(slot) {
-                if kept.as_ref().is_some_and(|kept| kept.number == number && kept.path == path) {
-                    *kept = None;
-                }
+            if let Some(own) = own {
+                self.slots[own] = None;
+            }
+            return;
+        }
+        // Its own older answer: changed in place, nothing allocated (a
+        // writer keeps one at every write).
+        if let Some(kept) = own.and_then(|own| self.slots[own].as_mut()) {
+            kept.tag = tag;
+            kept.status = status;
+            kept.payload.clear();
+            if status == Status::Ok {
+                kept.payload.extend_from_slice(payload);
             }
             return;
         }
         if self.slots.is_empty() {
             self.slots.resize_with(ANSWERS, || None);
         }
+        let set = Answers::set(path, number);
+        let slot = (set..set + WAYS)
+            .find(|&at| self.slots[at].is_none())
+            .unwrap_or_else(|| (set..set + WAYS).min_by_key(|&at| self.slots[at].as_ref().map_or(0, |kept| kept.tag)).unwrap_or(set));
         let payload = if status == Status::Ok { payload.to_vec() } else { Vec::new() };
-        self.slots[slot] = Some(Answer { path: String::from(path), number, tag, status, payload });
+        self.slots[slot] = Some(Box::new(Answer { path: String::from(path), number, tag, status, payload }));
     }
+}
+
+/// The tag of a WRITE's answer (fs-meta-1: the file's STAT after the
+/// write), read `before` it was sent and `after` it came, by a writer
+/// whose answer for the file was still valid at `before`: `after` if it is
+/// exactly one more - the service's mark of that write alone (a write
+/// marks its file once, before it is made) - and else none.
+pub fn write_tag(before: u64, after: u64) -> Option<u64> {
+    (after == before.wrapping_add(1)).then_some(after)
 }
 
 /// The tag of an OPEN's answer, read `before` it was sent and `after` it
@@ -1340,6 +1379,39 @@ mod tests {
         assert!(answered <= ANSWERS && answered > ANSWERS / 2, "{answered}");
     }
 
+    /// fs-meta-1: a directory's worth of files - both numbers each - is
+    /// kept nearly whole (sets of `WAYS`, not one answer a slot), and a
+    /// full set lets go of its oldest answer, not a newer one.
+    #[test]
+    fn a_full_set_lets_go_of_its_oldest_answer() {
+        let (t, _words) = table();
+        let mut kept = Answers::new();
+        let file = stat_payload(Kind::File, 1);
+        for n in 0..500 {
+            for number in [0, crate::protocol::STAT_FOLLOW] {
+                kept.keep(&format!("tb-small/f{n:04}"), number, t.seq(), Status::Ok, &file);
+            }
+        }
+        let answered = (0..500).filter(|n| kept.answer(t, &format!("tb-small/f{n:04}"), crate::protocol::STAT_FOLLOW).is_some()).count();
+        assert!(answered >= 495, "{answered} of 500");
+        // Five answers in one set: the first (the least tag) goes.
+        let mut kept = Answers::new();
+        let set = Answers::set("p0", 0);
+        let mut same = (0..).map(|n| format!("p{n}")).filter(|path| Answers::set(path, 0) == set);
+        let paths: Vec<String> = (0..WAYS + 1).map(|_| same.next().expect("paths")).collect();
+        for (tag, path) in paths.iter().enumerate() {
+            kept.keep(path, 0, tag as u64 + 1, Status::Ok, &file);
+        }
+        assert!(kept.answer(t, &paths[0], 0).is_none(), "the oldest went");
+        assert!(paths[1..].iter().all(|path| kept.answer(t, path, 0).is_some()), "the newer stay");
+        // Kept again: its own place, nothing else lost.
+        kept.keep(&paths[1], 0, 9, Status::Ok, &file);
+        assert!(paths[1..].iter().all(|path| kept.answer(t, path, 0).is_some()));
+        // One not to keep lets go of its own only.
+        kept.keep(&paths[2], 0, 10, Status::Ok, &[]);
+        assert!(kept.answer(t, &paths[2], 0).is_none() && kept.answer(t, &paths[3], 0).is_some());
+    }
+
     #[test]
     fn an_open_is_tagged_as_its_changes_allow() {
         assert_eq!(open_tag(7, 9, false), Some(7), "an open that changes nothing: the count before it");
@@ -1368,7 +1440,8 @@ mod tests {
     /// what it kept whenever `valid` says it may - over thousands of
     /// random changes (made, written, emptied, removed, renamed - files
     /// and directories, symbolic and hard links made, modes changed) - always
-    /// answers what the store answers then.
+    /// answers what the store answers then. The answers of its writes are
+    /// kept too, as `write_tag` says (fs-meta-1).
     #[test]
     fn a_kept_answer_that_is_valid_is_always_the_answer() {
         const NAMES: [&str; 18] = [
@@ -1379,14 +1452,37 @@ mod tests {
             let mut s = Marked::new(disk(), Some((t, 1)));
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
             let mut kept: Vec<(String, u64, Result<StatAll, Status>)> = Vec::new();
-            let (mut hits, mut checked) = (0u32, 0u32);
+            let (mut hits, mut checked, mut writes_kept) = (0u32, 0u32, 0u32);
             for round in 0..4000 {
                 let path = rng.pick(&NAMES);
                 let other = rng.pick(&NAMES);
                 match rng.next() % 34 {
                     0 => drop(s.make_directory(path)),
-                    1 => drop(s.write(path, APPEND, b"")),
-                    2 => drop(s.write(path, 0, &vec![1u8; (rng.next() % 9000) as usize])),
+                    // A write, and its answer - the STAT after it, as the
+                    // service answers WRITE - kept as a writer keeps it
+                    // (fs-meta-1, `write_tag`).
+                    1 | 2 => {
+                        let before = t.seq();
+                        let data = if rng.next() % 2 == 0 { Vec::new() } else { vec![1u8; (rng.next() % 9000) as usize] };
+                        let written = s.write(path, if data.is_empty() { APPEND } else { 0 }, &data);
+                        // The answer, made before the next request.
+                        let answer = s.stat_all(path, false);
+                        // Another client's change, sometimes, between the
+                        // answer and the writer's reading of the count.
+                        if rng.next() % 4 == 0 {
+                            drop(s.truncate(path, rng.next() % 100));
+                        }
+                        let after = t.seq();
+                        if let (Ok(size), Some(tag)) = (written, write_tag(before, after)) {
+                            if let Ok(all) = answer {
+                                if all.size == size && (all.meta.links <= 1 || all.kind == Kind::Directory) {
+                                    kept.retain(|(p, _, _)| p != path);
+                                    kept.push((String::from(path), tag, Ok(all)));
+                                    writes_kept += 1;
+                                }
+                            }
+                        }
+                    }
                     3 => drop(s.truncate(path, rng.next() % 100)),
                     4 => drop(s.remove(path)),
                     5 => drop(s.rename(path, other)),
@@ -1425,6 +1521,7 @@ mod tests {
                 }
             }
             assert!(hits > checked / 20, "seed {seed}: the model kept answers often enough to test something ({hits} of {checked})");
+            assert!(writes_kept > 10, "seed {seed}: writes' answers kept ({writes_kept})");
         }
     }
 
@@ -1447,6 +1544,32 @@ mod tests {
         assert_eq!(share_span(10, 11, 4), 0, "past it");
         assert_eq!(share_span(0, 0, 4), 0);
         assert_eq!(share_span(u64::MAX, 0, usize::MAX), usize::MAX);
+    }
+
+    /// fs-meta-1: a write's answer is kept only when the table moved by
+    /// its own mark alone.
+    /// fs-meta-1, the writer's other rule (`files::Opened::write`): a
+    /// file opened at a path that was renamed away, and another file made
+    /// there, is no longer named by it - the path's mark is past the
+    /// writer's last tag, so its writes' answers are not kept for it.
+    #[test]
+    fn a_renamed_files_writes_are_not_kept_for_its_old_path() {
+        let (t, _words) = table();
+        let mut s = Marked::new(disk(), Some((t, 1)));
+        s.write("p", 0, b"f").unwrap();
+        let written = t.seq();
+        assert!(t.valid("p", written), "named until something changes it");
+        s.rename("p", "q").unwrap();
+        s.write("p", 0, b"g").unwrap();
+        assert!(!t.valid("p", written), "renamed away: not named, nothing kept");
+    }
+
+    #[test]
+    fn write_tags_fs_meta_1() {
+        assert_eq!(write_tag(7, 8), Some(8));
+        assert_eq!(write_tag(7, 7), None, "no mark: not a write that was made");
+        assert_eq!(write_tag(7, 9), None, "another change came between");
+        assert_eq!(write_tag(u64::MAX, 0), Some(0), "wrapping");
     }
 
 }
