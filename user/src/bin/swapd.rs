@@ -100,6 +100,14 @@ fn batch(page_size: u64) -> usize {
     (BATCH_BYTES / page_size).max(1) as usize
 }
 
+/// How long one turn of swapd's loop writes to the file service before
+/// it reads its channels again (`Keeper::write`, `Waiting::write`,
+/// swap-margin-1): half a second, one write at least. A working disk
+/// writes everything waiting well within it; a file service slow after
+/// its restart (MaK's L2: 4 s a write, in the test build that showed it)
+/// writes once a turn, and the kernel sees pages taken in between.
+const TURN_TICKS: u64 = abi::TICKS_PER_SECOND / 2;
+
 /// While pages wait because the file service would not take them, how
 /// often swapd tries again (swapd-safe-1): each second, never waiting in
 /// between - FILLs are answered meanwhile, the waiting ones from memory.
@@ -496,6 +504,15 @@ struct Keeper {
     /// When the STOREs kept are written: page-ins first
     /// (`swapkeep::order`, reclaim-recency-1).
     order: swapkeep::order::Order,
+    /// Until when this turn of `main`'s loop may write (TURN_TICKS from
+    /// its start), and whether it has: one write a turn always
+    /// (swap-margin-1).
+    turn_until: u64,
+    wrote_this_turn: bool,
+    /// A write took pages since `unpark` last looked: reading may start
+    /// again under the cap (`Kept::room`) - not for a give-back or a
+    /// drop, which stay at half (mail 492).
+    took: bool,
 }
 
 impl Keeper {
@@ -651,10 +668,29 @@ impl Keeper {
             }
             return;
         }
+        // A few writes a turn of `main`'s loop, then the channels again
+        // (`Waiting::write`, swap-margin-1): this turn's are spent, the
+        // rest wait for the next (`main`'s timer while any wait).
+        let until = self.turn_until;
+        if self.wrote_this_turn && taaj::ticks() >= until {
+            return;
+        }
         self.order.wrote();
         let refusing = self.disk.refusing();
         let files = &self.files;
-        let (wrote, error) = match self.pending.write(self.page_size, |at, run| files.write_from(FILE, at, run).map(|_| ())) {
+        let before = self.pending.len();
+        let wrote = core::cell::Cell::new(self.wrote_this_turn);
+        let result = self.pending.write(
+            self.page_size,
+            || !wrote.get() || taaj::ticks() < until,
+            |at, run| {
+                wrote.set(true);
+                files.write_from(FILE, at, run).map(|_| ())
+            },
+        );
+        self.wrote_this_turn = wrote.get();
+        self.took |= self.pending.len() < before;
+        let (wrote, error) = match result {
             Ok(()) => (swapkeep::disk::Wrote::All, None),
             Err(error) if may_pass(error) => (swapkeep::disk::Wrote::Passing, Some(error)),
             Err(error) => (swapkeep::disk::Wrote::Lasting, Some(error)),
@@ -851,6 +887,9 @@ fn main() -> i64 {
         short: false,
         kept,
         order: swapkeep::order::Order::new(swapkeep::order::BATCHES_WAITING * batch(page_size), swapkeep::order::FILLS_PER_WRITE),
+        turn_until: 0,
+        wrote_this_turn: false,
+        took: false,
     };
     println!("[swapd] ready: memory swapped to /{FILE}, up to {} MiB, each page encrypted with a key made at boot", limit >> 20);
     println!("[swapd] each program may keep {} MiB of it ({share}% of the file, {} MiB at most), in all its sessions", budget >> 20, cap >> 20);
@@ -879,8 +918,24 @@ fn main() -> i64 {
         // room again (K288).
         // And while pager channels are set aside, to try what is kept
         // again (mail 492).
-        let deadline = (keeper.disk.wants_timer() || keeper.kept.stopped()).then(|| taaj::ticks() + RETRY_TICKS);
-        let count = match taaj::port_wait(port, &mut ready, deadline) {
+        // And while pages wait at all: a turn writes for TURN_TICKS at
+        // most, and the rest must not wait for a channel to come ready
+        // (swap-margin-1).
+        let deadline = (keeper.disk.wants_timer() || keeper.kept.stopped() || !keeper.pending.is_empty()).then(|| taaj::ticks() + RETRY_TICKS);
+        // A turn whose writing time ran out with pages waiting on a disk
+        // that takes them: the next turn at once, not a second later -
+        // its channels may be set aside at the cap meanwhile, and nothing
+        // else would start it (swap-margin-1).
+        let deadline = if keeper.disk.writes_now() && !keeper.pending.is_empty() && keeper.wrote_this_turn && taaj::ticks() >= keeper.turn_until {
+            Some(taaj::ticks())
+        } else {
+            deadline
+        };
+        let count = taaj::port_wait(port, &mut ready, deadline);
+        // A turn begins: it writes for TURN_TICKS at most (swap-margin-1).
+        keeper.turn_until = taaj::ticks() + TURN_TICKS;
+        keeper.wrote_this_turn = false;
+        let count = match count {
             Ok(Some(count)) => count,
             Ok(None) => {
                 keeper.write(&mut objects);
@@ -1015,10 +1070,14 @@ fn main() -> i64 {
 /// watched again - one whose channel cannot be is ended, as anywhere
 /// (K293).
 fn unpark(sessions: &mut [Option<Session>], objects: &mut [Option<Object>], space: &mut Space, keeper: &mut Keeper, port: Handle) {
-    if !keeper.kept.resumes(keeper.pending.len()) {
+    // At half, said; under the cap after a write took some, quietly
+    // (`Kept::room`, swap-margin-1).
+    let took = core::mem::take(&mut keeper.took);
+    if keeper.kept.resumes(keeper.pending.len()) {
+        println!("[swapd] pages kept in swapd's memory down to {}: pager channels read as before", keeper.pending.len());
+    } else if !(took && keeper.kept.room(keeper.pending.len())) {
         return;
     }
-    println!("[swapd] pager channels read again: {} pages kept in swapd's memory", keeper.pending.len());
     for index in 0..sessions.len() {
         let Some(session) = sessions[index].as_mut().filter(|session| session.parked) else { continue };
         session.parked = false;

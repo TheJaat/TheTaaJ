@@ -112,12 +112,23 @@ impl Waiting {
     /// came. At the first write that fails, it and the rest stay
     /// waiting - the file service that refused one run would refuse the
     /// next (swapd-safe-1) - and its error is returned.
-    pub fn write<E>(&mut self, page_size: u64, mut write: impl FnMut(u64, &[u8]) -> Result<(), E>) -> Result<(), E> {
+    ///
+    /// Each write is made only if `go_on()` says so, asked before it:
+    /// the rest wait for the next call, and swapd reads its pager
+    /// channels in between, so the kernel sees pages taken while a slow
+    /// file service works through them. Writing all of them first, a run
+    /// at a time, the kernel saw nothing taken for as long as that took -
+    /// past a minute (HELD_UP_TICKS) it called reclaim stalled, and the
+    /// program swapping took every frame down to the reserve
+    /// (swap-margin-1: MaK's L2, a file service slow to write after its
+    /// restart). swapd's `go_on` is time, not a count: a bound on pages
+    /// or writes would hold back a fast disk with scattered pages.
+    pub fn write<E>(&mut self, page_size: u64, mut go_on: impl FnMut() -> bool, mut write: impl FnMut(u64, &[u8]) -> Result<(), E>) -> Result<(), E> {
         let most = (self.run.capacity() / self.size).max(1);
         self.pages.sort_unstable_by_key(|page| (page.at, page.from));
         let mut written = 0;
         let mut failed = None;
-        while written < self.pages.len() {
+        while written < self.pages.len() && go_on() {
             let first = written;
             let mut last = first;
             while last + 1 < self.pages.len() && last + 1 - first < most && self.pages[last + 1].at == self.pages[last].at + page_size {
@@ -192,7 +203,7 @@ mod tests {
             w.push(at * PAGE, &page(n));
         }
         let mut writes = Vec::new();
-        let done: Result<(), ()> = w.write(PAGE, |at, bytes| {
+        let done: Result<(), ()> = w.write(PAGE, || true, |at, bytes| {
             writes.push((at / PAGE, bytes.chunks(SIZE).map(|b| b[0]).collect::<Vec<u8>>()));
             Ok(())
         });
@@ -212,7 +223,7 @@ mod tests {
             w.push(at * PAGE, &page(n));
         }
         let mut calls = 0;
-        let done = w.write(PAGE, |at, _| {
+        let done = w.write(PAGE, || true, |at, _| {
             calls += 1;
             if at == 5 * PAGE {
                 Err("gone")
@@ -226,6 +237,44 @@ mod tests {
         assert_eq!(kept, vec![(9, 1), (5, 4), (9, 5)], "1 and 2 written; 5, and both copies of 9, in the order they came");
         assert_eq!(w.latest(9 * PAGE), Some(&page(5)[..]));
         same_memory(&w, p, d, r);
+    }
+
+    #[test]
+    fn a_write_asks_before_each_and_keeps_the_rest() {
+        let mut w = Waiting::new(8, SIZE, 2);
+        for at in [4, 1, 3, 2, 9, 6] {
+            w.push(at * PAGE, &page(at as u8));
+        }
+        let mut writes = Vec::new();
+        let mut asked = 0;
+        let done = w.write(
+            PAGE,
+            || {
+                asked += 1;
+                asked <= 2
+            },
+            |at, b| {
+                writes.push((at / PAGE, b.len() / SIZE));
+                Ok::<(), ()>(())
+            },
+        );
+        assert_eq!(done, Ok(()));
+        assert_eq!(writes, vec![(1, 2), (3, 2)], "two writes, a run of two each");
+        assert_eq!(asked, 3, "asked before each, and once more");
+        let left: Vec<u64> = w.pages.iter().map(|page| page.at / PAGE).collect();
+        assert_eq!(left, vec![9, 6], "the rest kept, in the order they came");
+        assert_eq!(w.latest(9 * PAGE), Some(&page(9)[..]));
+        // Told no at once: nothing written, nothing lost.
+        writes.clear();
+        assert_eq!(w.write(PAGE, || false, |at, b| { writes.push((at / PAGE, b.len() / SIZE)); Ok::<(), ()>(()) }), Ok(()));
+        assert!(writes.is_empty());
+        assert_eq!(w.len(), 2);
+        // A failure is a failure.
+        assert_eq!(w.write(PAGE, || true, |_, _| Err("gone")), Err("gone"));
+        assert_eq!(w.len(), 2);
+        // Nothing waiting: never asked.
+        let mut e = Waiting::new(2, SIZE, 1);
+        assert_eq!(e.write(PAGE, || panic!("asked with nothing to write"), |_, _| Ok::<(), ()>(())), Ok(()));
     }
 
     /// Random pushes, drops and writes that fail now and then, against a
@@ -266,8 +315,13 @@ mod tests {
                     }
                     _ => {
                         let fail = next(3) == 0;
+                        let mut runs = next(4) as usize;
                         let mut n = 0;
-                        let _ = w.write(PAGE, |at, bytes| {
+                        let go_on = move || {
+                            runs = runs.wrapping_sub(1);
+                            runs != usize::MAX
+                        };
+                        let _ = w.write(PAGE, go_on, |at, bytes| {
                             n += 1;
                             if fail && n > 1 {
                                 return Err(());
@@ -286,7 +340,7 @@ mod tests {
                 same_memory(&w, p, d, r);
             }
             while !w.is_empty() {
-                let _ = w.write(PAGE, |at, bytes| {
+                let _ = w.write(PAGE, || true, |at, bytes| {
                     for (k, b) in bytes.chunks(SIZE).enumerate() {
                         file.insert(at + k as u64 * PAGE, b[0]);
                     }
