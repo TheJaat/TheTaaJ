@@ -667,6 +667,19 @@ fn a_manifest_may_ask_to_cover_the_screen() {
     assert!(!fullscreen("fullscreen yes\n"));
 }
 
+/// files-launch-1: a manifest may say its windows may ask the desk to
+/// open files - one word, once; `opens` reads it.
+#[test]
+fn a_manifest_may_ask_to_open_files_through_the_desk() {
+    assert_eq!(manifest("uses windows\nopens\n").unwrap(), vec![("windows", "windows")]);
+    assert!(opens("uses windows\nopens\n"));
+    assert!(!opens("uses windows\nfullscreen\n") && !fullscreen("uses windows\nopens\n"));
+    assert!(!opens("# opens, in a comment only\n"));
+    assert_eq!(manifest("opens\nopens\n").unwrap_err(), Error { line: 2, what: "a second opens line" });
+    assert_eq!(manifest("opens all\n").unwrap_err(), Error { line: 1, what: "opens, alone" });
+    assert!(!opens("opens all\n"));
+}
+
 /// Every service file that says `swap no` says why, and the ones whose
 /// heap swapd's own work goes through say it (swap-default-1).
 #[test]

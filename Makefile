@@ -3053,6 +3053,17 @@ define put-menu-package
 	@rm -rf $(1).menu
 endef
 
+# Files' Open (files-launch-1): /0open - the root's first row - with a
+# picture, a.png (user/icons' picture.png), and a text of two lines,
+# b.txt. gui-test.sh opens each from Files: view and edit, started by
+# the terminal's shell as the desk starts them.
+define put-open-files
+	@printf 'first line\nsecond line\n' > $(1).b.txt
+	@$(TFSTOOL_RS) mkdir $(1) 0open > /dev/null && $(TFSTOOL_RS) put $(1) 0open/a.png user/icons/picture.png > /dev/null \
+	    && $(TFSTOOL_RS) put $(1) 0open/b.txt $(1).b.txt > /dev/null
+	@rm -f $(1).b.txt
+endef
+
 # Users and the log-in (K108, users-1 to 3): a user list made in the
 # shell, a log-in at the next start, an administrator's session and a
 # user's with only their view of the disk, no password logged, and a
@@ -7173,6 +7184,7 @@ gui64-test: iso64 cprogs64 taajui64 tfstool-rs
 	$(call put-menu-package,$(GUI64_LOG).disk,$(USER_BIN))
 	@# notes, libtaajui's demo (k275-capi-1): gui-test.sh's last step.
 	$(call put-notes,$(GUI64_LOG).disk,$(C_BIN)/notes)
+	$(call put-open-files,$(GUI64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"
 
@@ -7196,6 +7208,7 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(GUI_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	$(call put-menu-package,$(GUI_A64_LOG).disk,$(A64_USER_BIN))
 	$(call put-notes,$(GUI_A64_LOG).disk,$(C_A64_BIN)/notes)
+	$(call put-open-files,$(GUI_A64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/gui-test.sh aarch64 $(KERNEL_A64_IMAGE) $(GUI_A64_LOG).disk $(GUI_A64_LOG)
 	@echo "aarch64-gui-test passed"
 else

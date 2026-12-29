@@ -32,6 +32,7 @@ pub const OP_DROPS: u8 = 21;
 pub const OP_BUFFER: u8 = 22;
 pub const OP_FULLSCREEN: u8 = 23;
 pub const OP_CHOOSE_KINDS: u8 = 30;
+pub const OP_OPEN_PATH: u8 = 31;
 pub const OP_POPUP: u8 = 24;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
@@ -807,6 +808,35 @@ impl<'a> ChooseKinds<'a> {
     }
 }
 
+/// Program to server (files-launch-1; 31, after ChooseKinds's 30 - 25-29 still K233's): open this file or folder as the desk opens one, if the program's manifest says `opens` (Program's permits bit 2). The display asks the terminal's shell, which starts the program that opens its kind (gui::launcher::opener) with the path as its one argument and that program's own manifest's rights - never the asking program's. Only while the window has the focus. The path: absolute, not the root alone, at most LAUNCH_MAX (56) bytes, printable ASCII with no blank, quote or backslash (gui::protocol::open_path_valid, abi::stream::launched_path's rule); any other is dropped. Nothing answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenPath<'a> {
+    pub path: &'a [u8],
+}
+
+impl<'a> OpenPath<'a> {
+    pub const OP: u8 = 31;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes(out, &mut at, self.path)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let path = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(OpenPath { path })
+    }
+}
+
 /// Program to server (k233-popup-1, K233, mail 543): a popup or dialog of this window - asked on its own channel, so only its owner can. `kind` 1 MENU (takes the keys and the pointer while open; a press outside its chain ends it), 2 TOOLTIP (takes nothing; any press ends it and goes on where it was aimed - only a menu's ending press is swallowed), 3 DIALOG (a framed window kept above this one, centred on it); `edge` 0 below the anchor (flipped above if it fits only there), 1 right of it (flipped left), a DIALOG's 0; the anchor (x and y are i32, here u32 of the same bits) in this window's pixels from its content's top-left, its sides 0 to SIZE_MAX, cut to the content (wholly outside: refused); the new window's size in this window's pixels, 1 to SIZE_MAX each; a title of at most TITLE_MAX bytes. A MENU or TOOLTIP only while this window (or the window under its menus) has the focus, at most 8 menus deep, one tool tip. The handles, as OPEN's: the new window's channel and its memory of width x height x 4 bytes; the answer, Opened or Refused, comes on the new channel. Ended with its parent.
 ///
 /// Its handles, in order: channel, memory.
@@ -1011,7 +1041,7 @@ impl DeskPicture {
     }
 }
 
-/// Init's shell to server, on "windows.sessions" (K125, k125-lock-1): kind 5 (PROGRAM), a program's own door - `permits` 1 if its windows may cover the screen when it asks (its manifest's `fullscreen`), else 0 - and exactly one handle: the receiving end of a channel whose sending end the shell gives the program as its "windows". Windows opened through it count against one program's limit (the setting desktop.window-limit). Not answered: refused (other bytes, other handles, the display's table of doors full), the handle is closed.
+/// Init's shell to server, on "windows.sessions" (K125, k125-lock-1): kind 5 (PROGRAM), a program's own door - `permits` a bit each: 1 if its windows may cover the screen when it asks (its manifest's `fullscreen`), 2 if they may ask the desk to open a file or folder (OpenPath; its manifest's `opens`, files-launch-1); no other bit - and exactly one handle: the receiving end of a channel whose sending end the shell gives the program as its "windows". Windows opened through it count against one program's limit (the setting desktop.window-limit). Not answered: refused (other bytes, other handles, the display's table of doors full), the handle is closed.
 ///
 /// Its handles, in order: channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2084,6 +2114,7 @@ pub enum Request<'a> {
     Buffer(Buffer),
     Fullscreen(Fullscreen),
     ChooseKinds(ChooseKinds<'a>),
+    OpenPath(OpenPath<'a>),
     Popup(Popup<'a>),
 }
 
@@ -2116,6 +2147,7 @@ impl<'a> Request<'a> {
             Buffer::OP => Buffer::decode(message).map(Request::Buffer),
             Fullscreen::OP => Fullscreen::decode(message).map(Request::Fullscreen),
             ChooseKinds::OP => ChooseKinds::decode(message).map(Request::ChooseKinds),
+            OpenPath::OP => OpenPath::decode(message).map(Request::OpenPath),
             Popup::OP => Popup::decode(message).map(Request::Popup),
             _ => None,
         }
@@ -2248,6 +2280,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(ChooseKinds::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::ChooseKinds(sent)));
+        let sent = OpenPath { path: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(OpenPath::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::OpenPath(sent)));
         let sent = Popup { kind: 7, edge: 7, x: 0x1234_5678, y: 0x1234_5678, anchor_width: 0x1234, anchor_height: 0x1234, width: 0x1234, height: 0x1234, title: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Popup::decode(&out[..n]), Some(sent));

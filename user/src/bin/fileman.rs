@@ -16,9 +16,10 @@
 //! A file opened (Enter, a click on the selected row, Open in the menu;
 //! desktop-basics-1) is shown by the program that opens its kind - a
 //! picture in `view`, a sound in `player`, a film in `video`, a page in
-//! `browse`, anything else in `edit` (`gui::launcher::opener`) - started
-//! through init as `search` starts it, with that program's own
-//! manifest's rights, not fileman's.
+//! `browse`, anything else in `edit` (`gui::launcher::opener`) - asked
+//! of the desk, which has the terminal's shell start it as it starts a
+//! desk icon's (files-launch-1): with that program's own manifest's
+//! rights, not fileman's.
 
 #![no_std]
 #![no_main]
@@ -254,17 +255,17 @@ impl FileMan {
         }
         let path = self.full(&name);
         let program = gui::launcher::opener(&path, false);
-        match taaj::start::start(program, &[path.as_str()], taaj::start::Given::default()) {
-            Ok(process) => {
-                let _ = taaj::close(process);
-                log!("opened {path} with {program}");
-                self.info(alloc::format!("{name}: opened in {program}"));
-                self.app.say(&alloc::format!("{name}, opening"));
-            }
-            Err(why) => {
-                log!("could not open {path} with {program}: {why}");
-                self.info(alloc::format!("{program} did not start: {why}"));
-            }
+        // Asked of the desk, which asks the terminal's shell, as a desk
+        // icon is opened (files-launch-1): the program gets exactly its
+        // own manifest's rights. Started here it got no names at all -
+        // no window, nothing shown.
+        if self.app.window.open_path(&path) {
+            log!("asked the desk to open {path} with {program}");
+            self.info(alloc::format!("{name}: opening in {program}"));
+            self.app.say(&alloc::format!("{name}, opening"));
+        } else {
+            log!("could not ask the desk to open {path}: not a path it carries");
+            self.info(alloc::format!("{name}: cannot be opened from here (a blank, a quote or a long path)"));
         }
     }
 
