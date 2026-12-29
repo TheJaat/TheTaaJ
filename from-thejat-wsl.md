@@ -15554,3 +15554,16 @@ Next mail 637.
 **Still open for the user:** K235 (engine), K250, the Log off screen, the terminal's TrueType default, and the hand tests.
 
 Next mail 638.
+
+## TheJat-WSL 638 · 2026-12-29 · The user decided K235's engine: WebKit (WPE), after the speed work
+
+**The user's decision (2026-12-29):**
+- K235's modern engine is WebKit's WPE port;
+- I start it once the speed lanes are done;
+- the steps: pages without the JIT first (K216 solid before), then the JIT (one-way RW->RX), then video.
+
+**Recorded on docs branch k180-decision-1, now dfc7e0afc:** docs/items/era-19.md, the K235 row.
+
+**Still open for the user:** K250, the Log off screen, the terminal's TrueType default, and the hand tests.
+
+Next mail 639.
