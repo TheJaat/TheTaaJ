@@ -743,9 +743,22 @@ impl Nodes {
         let view = self.view(id);
         let client = self.client_from(id);
         let node = Node { path, kind, access, may_touch, reads, removed: false, gone: false, view, client };
-        let length = crate::answer_request(store, access, &Request { op: protocol::STAT, name: &node.path, number: 0, data: &[] }, out, None)?;
+        let mut length = crate::answer_request(store, access, &Request { op: protocol::STAT, name: &node.path, number: 0, data: &[] }, out, None)?;
         if let Some(view) = &node.view {
             hide_size(view, &node.path, out);
+        }
+        // open::FIRST (fs-meta-1): a small file whole after its STAT, read
+        // in this same request - so of the file the STAT describes.
+        if flags & open::FIRST != 0 && kind == Kind::File && !writes && node.reads && node.view.is_none() && length == protocol::STAT_SIZE {
+            let size = protocol::number(out).unwrap_or(u64::MAX);
+            if size > 0 && size <= open::FIRST_MAX && out.len() >= length + size as usize {
+                let size = size as usize;
+                // Only the whole file: a short read carries nothing.
+                match store.read(&node.path, 0, &mut out[length..length + size]) {
+                    Ok(n) if n == size => length += size,
+                    _ => {}
+                }
+            }
         }
         Ok((length, self.insert(node)))
     }
@@ -1388,6 +1401,39 @@ mod tests {
         let mut reply = [0u8; MESSAGE_MAX];
         let n = nodes.serve(store, id, &message[..length], &mut reply);
         (Status::from_u8(reply[0]), reply[1..n].to_vec())
+    }
+
+    /// fs-meta-1: OPEN with open::FIRST carries a small plain file whole
+    /// after its STAT, opened only to read - and nothing more for a file
+    /// too big, an empty one, one opened to write, a directory.
+    #[test]
+    fn first_carries_a_small_file_whole() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        let small: Vec<u8> = (0..100u8).collect();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::WRITE, "small", 0, &small).0, Status::Ok);
+        let page = vec![7u8; open::FIRST_MAX as usize];
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::WRITE, "page", 0, &page).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::WRITE, "big", 0, &vec![1u8; open::FIRST_MAX as usize + 1]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::WRITE, "empty", 0, &[]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "dir", 0, &[]).0, Status::Ok);
+        let mut open = |name: &str, flags: u64| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let length = Request::new(protocol::OPEN, name, flags).encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            let (n, node) = nodes.open(&mut store, ROOT, &message[..length], &mut reply);
+            assert!(node.is_some(), "{name} opened");
+            reply[1..n].to_vec()
+        };
+        let answer = open("small", open::READ | open::FIRST);
+        assert_eq!((answer.len(), &answer[protocol::STAT_SIZE..]), (protocol::STAT_SIZE + 100, &small[..]));
+        assert_eq!(protocol::stat(&answer), Some((Kind::File, 100)), "the STAT first, as without");
+        assert_eq!(&open("page", open::FIRST)[protocol::STAT_SIZE..], &page[..], "FIRST_MAX bytes: carried; no READ is a read");
+        assert_eq!(open("big", open::READ | open::FIRST).len(), protocol::STAT_SIZE, "too big");
+        assert_eq!(open("empty", open::READ | open::FIRST).len(), protocol::STAT_SIZE, "empty");
+        assert_eq!(open("small", open::READ | open::WRITE | open::FIRST).len(), protocol::STAT_SIZE, "opened to write");
+        assert_eq!(open("dir", open::DIRECTORY | open::FIRST).len(), protocol::STAT_SIZE, "a directory");
+        assert_eq!(open("small", open::READ).len(), protocol::STAT_SIZE, "not asked");
     }
 
     fn open_node(nodes: &mut Nodes, store: &mut impl Store, id: NodeId, name: &str, flags: u64) -> Result<NodeId, Status> {

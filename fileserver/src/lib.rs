@@ -260,7 +260,7 @@ pub mod protocol {
         /// flag (BadRequest): the client may then look first itself.
         pub const NOFOLLOW: u64 = 128;
         /// Every flag there is; others are a bad request.
-        pub const ALL: u64 = READ | WRITE | DIRECTORY | CREATE | EXCLUSIVE | TRUNCATE | VIEW | NOFOLLOW;
+        pub const ALL: u64 = READ | WRITE | DIRECTORY | CREATE | EXCLUSIVE | TRUNCATE | VIEW | NOFOLLOW | FIRST;
         /// The client will ask the opened channel some requests marked
         /// `protocol::HERE`, to be answered on that channel itself
         /// (j115-13). Not about what is opened, so not in ALL: only the
@@ -287,6 +287,15 @@ pub mod protocol {
         /// so not held to TWIN's three quarters of the open-files table:
         /// refused Busy only where an open is, at OPEN_MAX. Not in ALL.
         pub const SOCKETS: u64 = 1024;
+        /// The answer carries, after the STAT, the whole file if it is a
+        /// plain file of at most FIRST_MAX bytes opened only to read, not
+        /// through a user's view (fs-meta-1): nothing more otherwise. A
+        /// client whose kept answers (J115) say the file is unchanged
+        /// reads from it with no message. A service from before refuses
+        /// the flag (BadRequest), and is asked again without it.
+        pub const FIRST: u64 = 2048;
+        /// The most bytes FIRST carries: a page.
+        pub const FIRST_MAX: u64 = 4096;
     }
 
     /// A request's first byte with this bit set (j115-13): answer it on

@@ -285,6 +285,9 @@ struct PrivateRoot {
     file: UnsafeCell<Option<File>>,
     /// Answers kept to STATs asked on it (j115-rest-1).
     kept: Kept,
+    /// Its service refused open::FIRST (one from before fs-meta-1):
+    /// files are opened on it without the flag from then on.
+    no_first: AtomicBool,
 }
 
 // SAFETY: `file` is written by one thread only, before `state` says
@@ -294,7 +297,7 @@ unsafe impl Sync for PrivateRoot {}
 
 impl PrivateRoot {
     fn new() -> Arc<PrivateRoot> {
-        Arc::new(PrivateRoot { state: AtomicU8::new(ROOT_NOT_YET), asked: AtomicU32::new(0), file: UnsafeCell::new(None), kept: Kept::new() })
+        Arc::new(PrivateRoot { state: AtomicU8::new(ROOT_NOT_YET), asked: AtomicU32::new(0), file: UnsafeCell::new(None), kept: Kept::new(), no_first: AtomicBool::new(false) })
     }
 
     /// The private root, if it is open - opened now if its time has
@@ -1093,14 +1096,13 @@ impl Files {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
             let (channel, sent, _) = self.route_for(op, number, &name);
-            let request = Request { op, name: &sent, number, data };
             let mut reply = MessageBuffer::zeroed();
             // A named socket's request on `requests`: on this program's
             // own twin, or not at all (`socket_exchange`).
             let socket = matches!(op, protocol::SOCK_BIND | protocol::SOCK_CONNECT) && channel.line.is_none() && channel.channel == self.requests;
             let mut opened = None;
             let (ours, done) = if socket {
-                self.socket_exchange(request, make, &mut reply)?
+                self.socket_exchange(Request { op, name: &sent, number, data }, make, &mut reply)?
             } else {
                 let (ours, theirs) = make().map_err(FileError::Unreachable)?;
                 // An OPEN on the private root: its answer is the file's
@@ -1110,8 +1112,39 @@ impl Files {
                 // service marked that open's change alone, ahead
                 // (`Store::mark_ahead`), so nothing else came between.
                 let kept = (op == protocol::OPEN && number & (open::TWIN | open::VIEW) == 0).then(|| self.kept_on(&channel)).flatten();
+                // An open only to read, on the private root: its answer
+                // asked to carry a small file whole (fs-meta-1,
+                // open::FIRST), for its reads to need no message.
+                let first = kept.is_some()
+                    && number & (open::WRITE | open::CREATE | open::TRUNCATE | open::DIRECTORY) == 0
+                    && !self.root.no_first.load(Ordering::Relaxed);
                 let before = kept.map(|table| table.seq());
-                let done = exchange(channel, self.patience, request, &[theirs], &mut reply);
+                let asked = if first { number | open::FIRST } else { number };
+                let mut done = exchange(channel, self.patience, Request { op, name: &sent, number: asked, data }, &[theirs], &mut reply);
+                // A service from before refuses the flag (BadRequest,
+                // having done nothing, `theirs` closed with the request):
+                // asked again without it, on a new channel, and never
+                // again of it.
+                let mut ours = ours;
+                if first && matches!(done, Err(FileError::Refused(Status::BadRequest))) {
+                    let _ = crate::close(ours);
+                    let (again, theirs) = make().map_err(FileError::Unreachable)?;
+                    ours = again;
+                    done = exchange(channel, self.patience, Request { op, name: &sent, number, data }, &[theirs], &mut reply);
+                    // Any other answer (NotFound too) says it was the flag.
+                    if !matches!(done, Err(FileError::Refused(Status::BadRequest)) | Err(FileError::Unreachable(_))) {
+                        self.root.no_first.store(true, Ordering::Relaxed);
+                    }
+                }
+                // The STAT alone is the open's answer; what came after it
+                // is the file's bytes.
+                let mut carried = 0..0;
+                if let Ok(n) = done.as_mut() {
+                    if first && *n > protocol::STAT_SIZE {
+                        carried = 1 + protocol::STAT_SIZE..*n + 1;
+                        *n = protocol::STAT_SIZE;
+                    }
+                }
                 if let (Some(table), Some(before), Ok(_)) = (kept, before, &done) {
                     let changes = number & (open::CREATE | open::TRUNCATE) != 0;
                     if let Some(tag) = fileserver::changes::open_tag(before, table.seq(), changes) {
@@ -1119,7 +1152,7 @@ impl Files {
                             self.root.kept.keep(&sent, stat, tag, &done, &reply);
                         }
                         if let Ok(n) = done {
-                            opened = Opened::of(&self.root, table, &sent, tag, &reply[1..=n]);
+                            opened = Opened::of(&self.root, table, &sent, tag, &reply[1..=n], &reply[carried.clone()]);
                         }
                     }
                 }
@@ -2295,19 +2328,25 @@ struct Opened {
     /// The tag of the last answer this file's writes kept (fs-meta-1),
     /// `tag` before the first: the path named this file then.
     written: AtomicU64,
+    /// The whole file, as its OPEN's answer carried it (fs-meta-1,
+    /// `open::FIRST`): reads answered from it while `still`.
+    first: Option<Vec<u8>>,
 }
 
 impl Opened {
     /// From an OPEN's answer (`payload`, a STAT's), kept at `tag` for
     /// `path`: a plain file with one name, or nothing.
-    fn of(root: &Arc<PrivateRoot>, table: fileserver::changes::Table, path: &str, tag: u64, payload: &[u8]) -> Option<Box<Opened>> {
+    /// `first`: the bytes the answer carried after the STAT (`open::FIRST`),
+    /// kept only if they are the whole file.
+    fn of(root: &Arc<PrivateRoot>, table: fileserver::changes::Table, path: &str, tag: u64, payload: &[u8], first: &[u8]) -> Option<Box<Opened>> {
         let (kind, size) = protocol::stat(payload)?;
         // Without its metadata the answer says nothing of its names
         // (`meta` would say one): not kept, as `Answers::keep` keeps none.
         if payload.len() < protocol::STAT_SIZE_META || !fileserver::changes::shares_reads(kind, protocol::meta(payload).links) {
             return None;
         }
-        Some(Box::new(Opened { root: Arc::clone(root), table, path: String::from(path), tag, size, written: AtomicU64::new(tag) }))
+        let first = (!first.is_empty() && first.len() as u64 == size).then(|| first.to_vec());
+        Some(Box::new(Opened { root: Arc::clone(root), table, path: String::from(path), tag, size, written: AtomicU64::new(tag), first }))
     }
 
     /// Nothing about the file changed since its OPEN was answered.
@@ -3131,6 +3170,13 @@ impl File {
         let n = fileserver::changes::share_span(opened.size, offset, out.len());
         if n == 0 {
             return Some(0);
+        }
+        // The whole file came with its OPEN (fs-meta-1): copied from
+        // there, which nothing changed since (`still` above).
+        if let Some(first) = &opened.first {
+            let start = offset as usize;
+            out[..n].copy_from_slice(&first[start..start + n]);
+            return Some(n);
         }
         if share.object == 0 {
             share.reads = share.reads.saturating_add(1);

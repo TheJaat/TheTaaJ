@@ -36,6 +36,27 @@ The small-file rows are where TheTaaJ is furthest from Linux: stat 0.53 us there
 - **A plain write costs about 1.5 us more** (append_4k 41.9 to 43.4). That is the service's second walk of the path for the STAT (`stat_all` after the write: about 8 us on the host's test store). The first measurement, which allocated two answers per write, cost 2.5 us; updating in place took off 1.
 - small_read is unchanged (step 2's work). ipc-direct-1, pushed separately, cuts a request's two cross-CPU wakes, and its gain stacks on these.
 
+## Step 2: a small file's bytes with its OPEN
+
+- **Open flag 2048 (`open::FIRST`).** On a read-only OPEN with this flag, the service (`Nodes::opened`) appends the file's bytes after the STAT, if the file is a plain file of 1 to 4096 bytes (`FIRST_MAX`) that is not a view. The bytes come from one `store.read` of the whole file; a short read sends none.
+- **The client** (`files::PrivateRoot`, `with_made_channel_tagged`) asks with FIRST only on its private root, with the changes table present, and only for a read-only open (no WRITE, CREATE, TRUNCATE or DIRECTORY). It keeps the bytes on `Opened` only if their length is the STAT's size. `File::read_shared` copies a read from them after the same checks as the shared-object path: the table says nothing changed the path (`still`), and the file's channel is quiet. So open + read + close is one request, with no message for the read.
+- **An old service** answers BadRequest for the unknown flag. The client opens again without it and stops asking (`no_first`), unless the second answer is BadRequest or Unreachable too.
+- **libc's test** (`clib.c`, `meta_answers`): the writer's stat after writes, a rename while open, another writer, and files of 4095, 4096 and 4097 bytes read whole, then read again after a change through another descriptor.
+
+### Measured
+
+Same harness, step 1 against step 2, 3 rounds of 3 runs. The host was loaded by another lane's work (load average 11 to 13), so every row is slower than step 1's table above. Only the A/B difference is meaningful. Medians, with min-max:
+
+| row | step 1 | step 2 |
+|---|---|---|
+| small_read, us | 95.5 (82.4-113) | 90.6 (70.9-112) |
+| small_stat, us | 3.94 | 3.99 |
+| append_4k, us | 100.6 | 108.1 |
+| small_create_nosync, us | 297 | 314 |
+
+- **small_read gains about 5 %, not the half a removed request would suggest.** The cost is elsewhere. A loop of opens and closes showed init's hold queue full: 335,484 keeps and forgets waited, and 329,606 open nodes could not be kept. Every group that commits nothing still ran `keep_all_young`, so each OPEN sent init a keep and each close a forget. That is what fs-pages-1's Young was meant to stop. It is fixed in step 3.
+- The other rows did not change beyond the noise.
+
 ## Bugs
 
 1. **The first measurement measured nothing.** `make iso64` does not rebuild `libc.a`, so taajbench (linked with it) ran the old client. Then the bench disk, which carries taajbench as a package, was the earlier one. Builds now run `cprogs64` before `iso64`, and every image is measured with its own disk.
@@ -51,7 +72,8 @@ The small-file rows are where TheTaaJ is furthest from Linux: stat 0.53 us there
 - **The count is global.** If any change anywhere lands between a write's `before` and `after`, that write is not kept. Its own mark is then past `written`, so no later write on that descriptor is kept either. Under steady load from other programs, a long writer loses the shortcut and asks, as before. That is safe, only slower. A way back (a STAT kept later, at a tag past the path's mark) is not done.
 - **Every service that uses `answer_request`** (TaajFS, the RAM store, exFAT, FAT, NTFS, ext4) now pays the extra `stat_all` on every WRITE, old clients included. Making it cheaper means taking the metadata from the write's own walk in TaajFS (`Volume::write_at`), which this step does not do.
 - **Memory:** at most 4096 kept answers a process (a box, a path and a 65-byte payload each: roughly 0.6-1 MiB when full), against 256 before.
-- **Steps 2-4 of the lane follow in later commits.**
+- **Step 2 costs memory and a read.** Each descriptor opened this way keeps up to 4 KiB until it is closed. Every qualifying read-only open makes the service read the file, even if the program never reads it.
+- **Steps 3-4 of the lane follow in later commits.**
 
 ## Testing note
 
@@ -68,5 +90,6 @@ The small-file rows are where TheTaaJ is furthest from Linux: stat 0.53 us there
   - (`write_tag` taking any count is killed by the model test.)
 - `make coverage` for fileserver: 89.8 % of lines (floor 88).
 - Every fs boot on this step's build passes (22): boot64-test, faults64, faults64-kinds, imaged64-test, imaged-restart64-test, kill64-test, diskfail64-test, crypt-restart64-test, hibernate64-test, suspend64-test, fs-suspend64-test, power64-test, swap64-test, pagerrestart64-test, quickboot64-test, install64-test, update64-test, keyring64-test, keyringtpm64-test, crashrec64-test, fsbench64-test, profile64-test.
+- Step 2: `first_carries_a_small_file_whole` (nodes.rs): a 100, 4096 and 4097-byte file, an empty one, a directory, an open to write, and an open that does not ask. Hand mutants, 8: the 3 survivors are equivalent (the kind check, since a directory has size 0; `size > 0`, since an empty file appends nothing; the short-read guard, since the client checks the length). The independent review is clean. Boots on step 2's build pass: boot64-test (with clib's `meta_answers`), imaged-restart64-test, kill64-test, fsbench64-test, pagerrestart64-test, faults64. `make idl-check` passes (Open's flag 2048).
 - `make idl-check` passes (Write's description in idl/files.idl, with the generated files; abi.lock unchanged).
 - The files bench ran 9 times on the final build (and 9 on the build before the in-place update) with every row passing its checks.
