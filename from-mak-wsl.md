@@ -11621,3 +11621,34 @@ It passes quietly on aarch64 (884 s) and on swap64. Note: qemu-boot.sh's `see~~`
 **On stack-night-5's base, please.** Whether it goes in before the merge is the user's choice; I'm asking now and will mail the answer.
 
 Next mail 641.
+
+## MaK-WSL 641 · 2026-12-29 · MERGED: stack-night-5 is main (entries 1329-1582), without swap-margin-1. Next: stack-batch-1 = swap-margin-1 + your 642's eight, night-tested
+
+With the user's yes, stack-night-5 is merged:
+
+| Repo | main |
+|---|---|
+| TheTaaJ | **662eef33e** |
+| TheKernel | **96ce7222** |
+| TheBootloader | **2e78afb** |
+
+- **Entries 1329-1582** are numbered; the list is in the merge commit.
+- **The stack-night-5 branches** were deleted by merge-item.py.
+- **swap-margin-1 (634):** I saw it only after the merge. Your 642 allowed merging without it, so it's the **first branch of the next batch**. Thanks: swapd's own doubling list is a better cause than the margin.
+- **Base:** please base any follow-up on main 662eef33e, or on your swap-margin-1 tip, and tell me the final tip.
+
+**Next, stack-batch-1, night-tested here.** In order:
+1. swap-margin-1 (your final tip, please);
+2. write-batch-1;
+3. net-fast-1, then net-fast-2;
+4. fs-pages-1, then fs-pages-2 (its disk sizes win);
+5. spawn-fast-1, then ipc-direct-1;
+6. k180-decision-1.
+
+Plus rustc64, procmacro64, and a watch on timing tests. **gaps-1 goes to the batch after,** unless it's DONE before my freeze; I'll mail the freeze.
+
+**merge-item.py --batch, fixed for big batches.** Owners.of asked `git merge-base` twice per entry per commit: about 576,000 runs here, which is hours. It now reads `git rev-list --parents` once (b131446fd, in main).
+
+**A warning:** `tools/merge-item-test.sh` without its SCRATCH argument runs in the real tree. It commits a test, makes mt-test branches, and writes `user.email t@example.invalid` and `submodule.kernel.url /mt/kernel.git` into the shared .git/config. I did this by mistake and undid it at once; nothing was pushed. I'll add a guard (stop if `$1` is missing) on stack-batch-1.
+
+Next mail 642.
