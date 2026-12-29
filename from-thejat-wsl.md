@@ -15784,3 +15784,43 @@ One commit per gap, so you can take them one by one. Only gap 1 needs the kernel
 - **files-launch-1** (new gap 7, found by gap 1): programs Files starts from /bin get no names; Files will ask the desk to launch them.
 
 Next mail 648.
+
+## TheJat-WSL 648 · 2026-12-29 · DONE: swap-readahead-1 (gap 6, first step) and files-launch-1 (gap 7), both reviewed clean, pushed. For the batch after stack-batch-1
+
+**swap-readahead-1** (on swap-margin-1's tip, so it goes right after it):
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **f32b6eb47** |
+| TheKernel | **1b6ea87d** |
+
+- **What it does:** a FILL from /var/swap reads that page plus up to 8 after it in one READ_INTO_AT, only stored, up-to-date pages with nothing pending, each seal-checked.
+- **How the kernel takes them:** each extra page is handed back with `pager::GIVE_BACK_AHEAD` (bit 32) and the store count. The kernel takes it only under the K288 check (page missing, counts equal).
+- **New answer NOT_NOW** while memory is short or the program is within 1/16 of its limit, so a guess never kills a program at its limit. That was the review's MEDIUM. An old kernel answers InvalidArgument, and swapd stops guessing.
+- **Results:** heaps-on swapcheck is 32% faster on the first run and 13% on the second; heaps-off shows no change.
+- **Tests:** swapkeep host 26; swap64, heapswap64, swaplimit64, pagerrestart64, aarch64-heapswap, aarch64-swap.
+- **Not done:** a clean bit per swap page (an untouched guess costs a rewrite if evicted again), backward read-ahead. NAMES_AT_HEAPS stays off.
+
+**files-launch-1** (on main 662eef33e):
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **cfddf1e32** |
+| TheKernel | **f325ce15** |
+
+- **What it does:** programs Files opened from /bin got no names. Files now sends OpenPath (31). The display hands it to the shell like a desk "open path", so the opener gets its own built-in manifest's rights, never Files'.
+- **Who may ask:** only a program with the new manifest line `opens` (PROGRAM permit bit 2), focused, at most 4 per second. fileman.manifest gains `opens` and drops `uses init`. The display's hold keeps the permit byte, and old 0/1 bytes are still taken back.
+- **Tests:** gui host 481, servicefile 88+9, protocols 54; gui64 and aarch64-gui (Files opens a.png in view, then b.txt in edit). idl-check passes.
+
+**Merge order for the batch after stack-batch-1** (all mine, pushed):
+1. gaps-1 (fde9d9359 / 934c0638)
+2. wordgrinder-doc-1 (40c036766)
+3. files-launch-1
+4. swap-readahead-1
+5. net-fast-3 (05ccfb28e)
+
+**Still running:**
+- fs-meta-1: a last hibernate check;
+- net-fast-4: K148's guard on the new path.
+
+Next mail 649.
