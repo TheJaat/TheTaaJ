@@ -430,14 +430,16 @@ impl<D: BlockDevice> DiskStore<D> {
 /// held by the intent log would otherwise make a write after it fail,
 /// on a nearly full volume, for room its commit gives back: ENOSPC that
 /// is not so. A change that fails does nothing (`Volume::hold`), so the
-/// second try is the first's. The commit is `commit_held_first`'s:
+/// second try is the first's. The commit is `commit_held_and_go_on`'s:
 /// holding goes on after it, and one that fails leaves the volume's
 /// next `commit_held` failing too - the request loop then tells every
-/// change it held as lost, as for any commit that fails.
+/// change it held as lost, as for any commit that fails. The request
+/// itself is answered with the commit's own error (Full for a commit
+/// that does not fit, DiskError for a device's).
 fn roomier<D: BlockDevice, T>(volume: &mut Volume<D>, result: Result<T, Error>, mut again: impl FnMut(&mut Volume<D>) -> Option<Result<T, Error>>) -> Result<T, Error> {
     match result {
         Err(Error::Full) if volume.has_held_changes() => {
-            volume.commit_held_first()?;
+            volume.commit_held_and_go_on()?;
             again(volume).unwrap_or(Err(Error::Full))
         }
         result => result,

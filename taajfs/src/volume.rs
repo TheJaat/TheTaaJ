@@ -103,7 +103,7 @@ const MAX_DIR_BLOCKS: usize = 64;
 /// enum is a closed set of cases: a `match` on it must handle every
 /// one, and a `Device` error carries what the device said instead of
 /// flattening it to -1.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Error {
     Device(DeviceError),
     Magic,
@@ -5917,7 +5917,7 @@ impl<D: BlockDevice> Volume<D> {
     /// committed tree under them would give their blocks out again (the
     /// commit frees `fresh`), and they were made under the old version,
     /// which the new one still reads. Holding goes on after.
-    pub fn commit_held_first(&mut self) -> Result<()> {
+    fn commit_held_first(&mut self) -> Result<()> {
         if self.holding && self.pending.is_some() {
             let held = self.commit_held();
             self.holding = true;
@@ -5926,6 +5926,27 @@ impl<D: BlockDevice> Volume<D> {
                 self.lost = Some(error);
                 return Err(Error::Corrupt(said));
             }
+        }
+        Ok(())
+    }
+
+    /// The changes held so far committed with one commit of their own,
+    /// and holding going on (fs-meta-1: a change refused for want of
+    /// room tried again in what the held removals give back). If the
+    /// commit fails, the commit's own error - the request that asked for
+    /// it is answered with it, Full for a commit that does not fit, a
+    /// device's error for a write that failed - and the volume's next
+    /// `commit_held` fails with it too: the held changes are gone, as
+    /// for any commit that fails. Nothing held: nothing done.
+    pub fn commit_held_and_go_on(&mut self) -> Result<()> {
+        if !(self.holding && self.pending.is_some()) {
+            return Ok(());
+        }
+        let held = self.commit_held();
+        self.holding = true;
+        if let Err(error) = held {
+            self.lost = Some(error.clone());
+            return Err(error);
         }
         Ok(())
     }
@@ -11373,6 +11394,33 @@ mod tests {
             self.by_fua += 1;
             Ok(())
         }
+    }
+
+    /// fs-meta-1: the commit `commit_held_and_go_on` makes fails with
+    /// its own error - the device's here, not a Corrupt saying so - and
+    /// the next `commit_held` with it too; nothing held is on the disk,
+    /// and holding goes on. With nothing held it does nothing.
+    #[test]
+    fn a_held_commit_that_fails_says_its_own_error() {
+        let mut base = MemDevice::new(TOTAL);
+        format(&mut base, TOTAL).unwrap();
+        let mut v = Volume::mount(CachingDisk::new(base.blocks.clone(), None)).unwrap();
+        v.put("old", b"before").unwrap();
+        v.hold();
+        assert!(v.commit_held_and_go_on().is_ok(), "nothing held: nothing done");
+        v.put("new", b"held").unwrap();
+        v.device_mut().requests_left = Some(0);
+        match v.commit_held_and_go_on() {
+            Err(Error::Device(error)) => assert_eq!(error.what, "simulated power loss"),
+            other => panic!("the device's error, not {other:?}"),
+        }
+        assert!(v.holding, "holding goes on");
+        assert!(matches!(v.commit_held(), Err(Error::Device(_))), "and the next commit says it too");
+        let mut device = v.into_device();
+        device.lose_power(|_| true);
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(contents(&mut v, "old"), b"before");
+        assert!(matches!(v.lookup("new"), Err(Error::NotFound)), "the held change is not on the disk");
     }
 
     fn fua_cuts(ignore_unflushed: bool) -> (usize, usize) {
