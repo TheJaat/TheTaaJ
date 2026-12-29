@@ -2127,12 +2127,26 @@ impl Files {
     /// Removes the file, or empty directory, `name`. Not a mount
     /// (MountPoint): unmount it first.
     pub fn remove(&self, name: &str) -> Result<(), FileError> {
+        self.remove_with(name, protocol::REMOVE_COMMIT)
+    }
+
+    /// `remove`, held as a write is where the file service can make it
+    /// again after its own crash (fs-meta-1): answered before its commit,
+    /// on the disk within 50 ms or at the next fsync or other change -
+    /// POSIX's unlink, which promises no more until the directory's
+    /// fsync. libc's unlink and rmdir; `remove` (on the disk before its
+    /// answer) for a program that orders other steps after it.
+    pub fn remove_held(&self, name: &str) -> Result<(), FileError> {
+        self.remove_with(name, 0)
+    }
+
+    fn remove_with(&self, name: &str, number: u64) -> Result<(), FileError> {
         let (_, _, mount) = self.route(name);
         if mount {
             return Err(FileError::Refused(Status::MountPoint));
         }
         let mut reply = MessageBuffer::zeroed();
-        self.call(protocol::REMOVE, name, 0, &[], &mut reply).map(|_| ())
+        self.call(protocol::REMOVE, name, number, &[], &mut reply).map(|_| ())
     }
 
     /// Removes the file `name` and wipes its bytes (k184-wipe-1, `rm

@@ -580,6 +580,16 @@ pub mod protocol {
     /// the client says the file was not wiped. Not a directory
     /// (IsDirectory), nor a file open (Busy: its reader keeps its bytes).
     pub const REMOVE_WIPED: u64 = 1;
+    /// REMOVE's `number` 2 (fs-meta-1): on the disk before its answer,
+    /// as every change but a plain write was - a program's ordering step
+    /// (a record removed before what it vouched for, a lock file let
+    /// go). Without it, where the file service keeps an intent log, a
+    /// removal is held as a write is: answered at once, on the disk at
+    /// the next commit (at most 50 ms, or the next fsync or other change),
+    /// as POSIX and Linux promise no more of unlink until the
+    /// directory's fsync. A file service from before treats it as a plain
+    /// removal, committed at once.
+    pub const REMOVE_COMMIT: u64 = 2;
     /// Removed; the wipe owed, under way.
     pub const WIPE_OWED: u8 = 0;
     /// Removed and the wipe owed, but another name of the file or a

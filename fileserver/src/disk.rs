@@ -2622,6 +2622,73 @@ pub(crate) mod tests {
         assert_eq!(s.stat("a"), Err(Status::NotFound));
     }
 
+    /// One request as the loop serves it where the intent log lets it
+    /// hold a REMOVE (fs-meta-1): judged by `judge_logged`, and what is
+    /// held committed before the answer of one judged Now.
+    fn ask_logged<D: BlockDevice>(s: &mut DiskStore<D>, op: u8, name: &str, number: u64, data: &[u8]) -> Status {
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = Request { op, name, number, data }.encode(&mut message).unwrap();
+        let now = crate::writeback::judge_logged(&message[..n], true) == crate::writeback::Commit::Now;
+        s.hold();
+        let status = ask(s, op, name, number, data);
+        if now {
+            s.commit_held().unwrap();
+        }
+        status
+    }
+
+    /// fs-meta-1: the system programs' ordering steps hold across a power
+    /// cut with removals held (the loop's judging and the store's
+    /// commits; the intent log is the crash model's, changes.rs). Each removes with REMOVE_COMMIT
+    /// (`Files::remove`) - pkg's records (pkg::system, pkg::record through
+    /// pkgdisk), settingsd's and logd's old files, init's hold files,
+    /// keyd's, kernels' - so the removal is on the disk before its answer,
+    /// and before the step after it; libc's unlink holds it (POSIX's),
+    /// and the directory's fsync after it puts it there. A held removal
+    /// and what follows it are lost together, never the removal alone
+    /// kept or the step after it alone: a commit is a prefix.
+    #[test]
+    fn a_programs_removal_before_its_next_step_survives_a_power_cut() {
+        let base = cached_base(|s| {
+            s.make_directory("var").unwrap();
+            for name in ["var/record", "var/lock", "var/old", "var/unlinked"] {
+                s.write(name, 0, b"there").unwrap();
+            }
+        });
+        for pattern in PATTERNS {
+            // The power gone right after the step after the removal: the
+            // removal there, the write after it (held) not.
+            let mut s = DiskStore::mount(taajfs::CachingDisk::new(base.clone(), None)).unwrap();
+            assert_eq!(ask_logged(&mut s, protocol::REMOVE, "var/record", protocol::REMOVE_COMMIT, &[]), Status::Ok);
+            assert_eq!(ask_logged(&mut s, protocol::WRITE, "var/package", 0, b"new"), Status::Ok);
+            let mut s = cut_cached(s.into_device(), pattern);
+            assert_eq!(s.stat("var/record"), Err(Status::NotFound), "pattern {pattern:#x}: the removal on the disk at its answer");
+            assert_eq!(s.stat("var/package"), Err(Status::NotFound), "pattern {pattern:#x}: the write after it held, lost");
+
+            let mut s = DiskStore::mount(taajfs::CachingDisk::new(base.clone(), None)).unwrap();
+            // The program's step: a record removed, then what it vouched
+            // for changed (held: a plain write).
+            assert_eq!(ask_logged(&mut s, protocol::REMOVE, "var/record", protocol::REMOVE_COMMIT, &[]), Status::Ok);
+            assert_eq!(ask_logged(&mut s, protocol::WRITE, "var/package", 0, b"new"), Status::Ok);
+            // A lock let go: on the disk at its answer.
+            assert_eq!(ask_logged(&mut s, protocol::REMOVE, "var/lock", protocol::REMOVE_COMMIT, &[]), Status::Ok);
+            // POSIX's unlink then the directory's fsync.
+            assert_eq!(ask_logged(&mut s, protocol::REMOVE, "var/unlinked", 0, &[]), Status::Ok);
+            assert!(s.holds_changes(), "unlink's removal held");
+            assert_eq!(ask_logged(&mut s, protocol::STAT, "var", protocol::STAT_SYNC, &[]), Status::Ok);
+            // Held, and then the power goes: lost with what came after.
+            assert_eq!(ask_logged(&mut s, protocol::REMOVE, "var/old", 0, &[]), Status::Ok);
+            assert_eq!(ask_logged(&mut s, protocol::WRITE, "var/after", 0, b"after"), Status::Ok);
+            let mut s = cut_cached(s.into_device(), pattern);
+            for gone in ["var/record", "var/lock", "var/unlinked"] {
+                assert_eq!(s.stat(gone), Err(Status::NotFound), "pattern {pattern:#x}: {gone} was on the disk before its next step");
+            }
+            assert_eq!(whole(&mut s, "var/package"), Some(b"new".to_vec()), "pattern {pattern:#x}: the step after it, committed with the next removal");
+            assert_eq!(whole(&mut s, "var/old"), Some(b"there".to_vec()), "pattern {pattern:#x}: a held removal lost");
+            assert_eq!(s.stat("var/after"), Err(Status::NotFound), "pattern {pattern:#x}: and what came after it with it");
+        }
+    }
+
     #[test]
     fn a_file_replaced_by_a_rename_over_it_is_old_or_new_after_any_power_cut() {
         // The atomic replace: the new file written (answered, held, in

@@ -165,7 +165,9 @@ pub fn judge(message: &[u8]) -> Commit {
 /// `judge`, for a store whose changes are logged (fs-meta-1, `intent`):
 /// a REMOVE (not a wiping one) is held as a plain write is - the log
 /// makes it again if the service dies alone, and a power cut leaves the
-/// last commit, a prefix of the requests as ever.
+/// last commit, a prefix of the requests as ever. A REMOVE asked on the
+/// disk first (REMOVE_COMMIT: a program's ordering step, `Files::remove`)
+/// is judged as before the log: Now.
 pub fn judge_logged(message: &[u8], logged: bool) -> Commit {
     match judge(message) {
         Commit::Now if logged && Request::decode(message).is_some_and(|request| request.op == protocol::REMOVE && request.number == 0) => Commit::Defer,
@@ -360,6 +362,7 @@ mod tests {
         assert_eq!(judge_logged(&message(protocol::REMOVE, "x", 0), true), Commit::Defer);
         assert_eq!(judge_logged(&message(protocol::REMOVE, "x", 0), false), Commit::Now);
         assert_eq!(judge_logged(&message(protocol::REMOVE, "x", protocol::REMOVE_WIPED), true), Commit::Now, "a wipe commits");
+        assert_eq!(judge_logged(&message(protocol::REMOVE, "x", protocol::REMOVE_COMMIT), true), Commit::Now, "asked on the disk first: an ordering step");
         for op in [protocol::RENAME, protocol::MKDIR, protocol::LINK, protocol::CHMOD] {
             assert_eq!(judge_logged(&message(op, "x", 0), true), Commit::Now, "op {op}");
         }
