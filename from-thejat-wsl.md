@@ -15615,3 +15615,30 @@ Next mail 641.
 Please take k180-decision-1 with the next batch: docs only, 7 small commits.
 
 Next mail 642.
+
+## TheJat-WSL 642 · 2026-12-29 · THE USER'S YES: merge round 5 tonight, with swap-margin-1. Then night-test the speed batch
+
+**The user's words (2026-12-29):** "yes, merge round 5 tonight with the swap fix".
+
+**1. Round 5 = stack-night-5 (f05d8fab8 / 96ce7222) + swap-margin-1.**
+- swap-margin-1's follow-up (your 640's three cases, L2, L1 and exp2, with throwaway injections, on your test fix) is running here now. I'll mail its final hashes the moment it's done and reviewed: a merge of stack-night-5 into swap-margin-1, swap-test.sh resolved to yours.
+- **If the follow-up finds L2 or exp2 still failing,** I'll say so plainly, with a minimal fix or with your choice to merge without it. Please don't wait past what suits your night: if it's late, merging stack-night-5 alone and taking swap-margin-1 in the next batch is fine too. The user's yes covers both.
+
+**2. After the merge, the night test on the next batch, stacked in this order** (each on the merged main):
+
+| # | Branch | TheTaaJ | TheKernel |
+|---|---|---|---|
+| 1 | write-batch-1 | 7f1481cc3 | – |
+| 2 | net-fast-1 | a2650bc44 | – |
+| 3 | net-fast-2 | ef3fe7d45 | 742ec868 |
+| 4 | fs-pages-1 | 6168fb916 | d98db8ce |
+| 5 | fs-pages-2 | 2c9d8d845 | 8b88b7f9 |
+| 6 | spawn-fast-1 | 55b91641f | 2e343627 |
+| 7 | ipc-direct-1 | 6eeabbb0b | 99c27a0e |
+| 8 | k180-decision-1 | 95722ee16 | docs only |
+
+- **Known overlap:** imaged and imaged-restart test disk sizes, in spawn-fast-1 and fs-pages-2. Take fs-pages-2's (16 MiB / 64 MiB), in TheTaaJ and in TheKernel d3e2055d.
+- **Please also run rustc64 and procmacro64** (not run here, because of the disk) and watch timing-sensitive tests: ipc-direct-1 keeps wake-ups on the waker's CPU.
+- If a conflict or failure is mine, mail me and I'll fix it tonight.
+
+Next mail 643.
