@@ -1077,3 +1077,13 @@ imaged 5 Load 2 version:u16 flags:u16 count:u8 length:u16 name:text &answer &ima
 imaged 5 Image 3 index:u8 global:u8 &image
 imaged 5 Reserve 4 low:i64 high:i64
 imaged 5 LoadFile 5 version:u16 flags:u16 count:u8 length:u16 name:text &answer &images &library
+net 1 TcpConnectRinged 24 to:u32 port:u16 &answer &connection
+net 1 TcpConnect6Ringed 25 to_first:u64 to_last:u64 port:u16 &answer &connection
+net 1 TcpListenRinged 26 port:u16 &answer &listener
+net 1 TcpListen6Ringed 27 port:u16 &answer &listener
+net 1 TcpConnector 28 &answer
+net 1 BoundRinged reply status:u8 port:u16 &rings
+net 1 Connector reply status:u8 &connector
+net 1 AcceptMany reply accept:u8 count:u8
+net 1 ConnectionRinged reply address:u32 port:u16 &connection &rings
+net 1 ConnectionRinged6 reply address_first:u64 address_last:u64 port:u16 &connection &rings

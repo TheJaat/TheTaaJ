@@ -21,6 +21,11 @@ pub const OP_PING6: u8 = 10;
 pub const OP_UDP_BIND6: u8 = 11;
 pub const OP_TCP_CONNECT6: u8 = 12;
 pub const OP_TCP_LISTEN6: u8 = 13;
+pub const OP_TCP_CONNECT_RINGED: u8 = 24;
+pub const OP_TCP_CONNECT6_RINGED: u8 = 25;
+pub const OP_TCP_LISTEN_RINGED: u8 = 26;
+pub const OP_TCP_LISTEN6_RINGED: u8 = 27;
+pub const OP_TCP_CONNECTOR: u8 = 28;
 pub const OP_INFO6: u8 = 14;
 pub const OP_RESTART: u8 = 15;
 pub const OP_CRASH: u8 = 23;
@@ -491,6 +496,166 @@ impl TcpListen6 {
     }
 }
 
+/// As TcpConnect, with fewer hops (net-fast-4): answered BoundRinged when made - the port here, and the connection's rings, memory of STREAM_RING_MEMORY bytes that the program maps and uses at once, following grown rings (as having answered StreamRingsTaken 2); nothing about them comes on `connection`. Answered Bound with no handle when there was no memory for rings (the stream in messages), or Status.
+///
+/// Its handles, in order: answer, connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpConnectRinged {
+    pub to: u32,
+    pub port: u16,
+}
+
+impl TcpConnectRinged {
+    pub const OP: u8 = 24;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.to)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let to = get_u32(message, &mut at)?;
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(TcpConnectRinged { to, port })
+    }
+}
+
+/// As TcpConnectRinged, to an address of either kind.
+///
+/// Its handles, in order: answer, connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpConnect6Ringed {
+    pub to_first: u64,
+    pub to_last: u64,
+    pub port: u16,
+}
+
+impl TcpConnect6Ringed {
+    pub const OP: u8 = 25;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u64(out, &mut at, self.to_first)?;
+        put_u64(out, &mut at, self.to_last)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let to_first = get_u64(message, &mut at)?;
+        let to_last = get_u64(message, &mut at)?;
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(TcpConnect6Ringed { to_first, to_last, port })
+    }
+}
+
+/// As TcpListen, but on `listener` the program asks with AcceptMany, and each connection comes as ConnectionRinged (or as Connection, in messages, with no memory for rings).
+///
+/// Its handles, in order: answer, listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpListenRinged {
+    pub port: u16,
+}
+
+impl TcpListenRinged {
+    pub const OP: u8 = 26;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(TcpListenRinged { port })
+    }
+}
+
+/// As TcpListenRinged, the connections as ConnectionRinged6 (or Connection6).
+///
+/// Its handles, in order: answer, listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpListen6Ringed {
+    pub port: u16,
+}
+
+impl TcpListen6Ringed {
+    pub const OP: u8 = 27;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(TcpListen6Ringed { port })
+    }
+}
+
+/// A channel straight to one of the service's shards' threads (net-fast-4): TcpConnectRinged and TcpConnect6Ringed sent there are served by it, answered as on "net". Answered Connector, or Status. A service before it answers BAD_REQUEST.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpConnector;
+
+impl TcpConnector {
+    pub const OP: u8 = 28;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(TcpConnector)
+    }
+}
+
 /// IPv6's side of Info: answered Described6.
 ///
 /// Its handles, in order: answer.
@@ -847,6 +1012,61 @@ impl Bound {
         let status = get_u8(message, &mut at)?;
         let port = get_u16(message, &mut at)?;
         (at == message.len()).then_some(Bound { status, port })
+    }
+}
+
+/// What TcpConnectRinged is answered (net-fast-4): OK, the port here, and the connection's rings.
+///
+/// Its handles, in order: rings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundRinged {
+    pub status: u8,
+    pub port: u16,
+}
+
+impl BoundRinged {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(BoundRinged { status, port })
+    }
+}
+
+/// What TcpConnector is answered: OK and the channel to a shard's thread.
+///
+/// Its handles, in order: connector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connector {
+    pub status: u8,
+}
+
+impl Connector {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Connector { status })
     }
 }
 
@@ -1442,6 +1662,94 @@ impl Connection {
     }
 }
 
+/// On a ringed listener's channel, from the program (net-fast-4): `count` more connections will be taken (1 to ACCEPT_AHEAD_MAX). `accept` is always 1 (LISTENER_ACCEPT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcceptMany {
+    pub accept: u8,
+    pub count: u8,
+}
+
+impl AcceptMany {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.accept)?;
+        put_u8(out, &mut at, self.count)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let accept = get_u8(message, &mut at)?;
+        let count = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(AcceptMany { accept, count })
+    }
+}
+
+/// On a ringed listener's channel, to the program (net-fast-4): as Connection, with the connection's rings.
+///
+/// Its handles, in order: connection, rings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionRinged {
+    pub address: u32,
+    pub port: u16,
+}
+
+impl ConnectionRinged {
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.address)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let address = get_u32(message, &mut at)?;
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(ConnectionRinged { address, port })
+    }
+}
+
+/// On a ringed IPv6 listener's channel, to the program: as Connection6, with the connection's rings.
+///
+/// Its handles, in order: connection, rings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionRinged6 {
+    pub address_first: u64,
+    pub address_last: u64,
+    pub port: u16,
+}
+
+impl ConnectionRinged6 {
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u64(out, &mut at, self.address_first)?;
+        put_u64(out, &mut at, self.address_last)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let address_first = get_u64(message, &mut at)?;
+        let address_last = get_u64(message, &mut at)?;
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(ConnectionRinged6 { address_first, address_last, port })
+    }
+}
+
 /// On a connection's channel, both ways: the next bytes of the stream. `what` is always 1 (STREAM_DATA); STREAM_DATA_MAX bytes at most.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamData<'a> {
@@ -1638,6 +1946,11 @@ pub enum Request<'a> {
     UdpBind6(UdpBind6),
     TcpConnect6(TcpConnect6),
     TcpListen6(TcpListen6),
+    TcpConnectRinged(TcpConnectRinged),
+    TcpConnect6Ringed(TcpConnect6Ringed),
+    TcpListenRinged(TcpListenRinged),
+    TcpListen6Ringed(TcpListen6Ringed),
+    TcpConnector(TcpConnector),
     Info6(Info6),
     Restart(Restart),
     Crash(Crash),
@@ -1668,6 +1981,11 @@ impl<'a> Request<'a> {
             UdpBind6::OP => UdpBind6::decode(message).map(Request::UdpBind6),
             TcpConnect6::OP => TcpConnect6::decode(message).map(Request::TcpConnect6),
             TcpListen6::OP => TcpListen6::decode(message).map(Request::TcpListen6),
+            TcpConnectRinged::OP => TcpConnectRinged::decode(message).map(Request::TcpConnectRinged),
+            TcpConnect6Ringed::OP => TcpConnect6Ringed::decode(message).map(Request::TcpConnect6Ringed),
+            TcpListenRinged::OP => TcpListenRinged::decode(message).map(Request::TcpListenRinged),
+            TcpListen6Ringed::OP => TcpListen6Ringed::decode(message).map(Request::TcpListen6Ringed),
+            TcpConnector::OP => TcpConnector::decode(message).map(Request::TcpConnector),
             Info6::OP => Info6::decode(message).map(Request::Info6),
             Restart::OP => Restart::decode(message).map(Request::Restart),
             Crash::OP => Crash::decode(message).map(Request::Crash),
@@ -1759,6 +2077,31 @@ mod written_tests {
         assert_eq!(TcpListen6::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::TcpListen6(sent)));
         assert_eq!(TcpListen6::decode(&out[..n + 1]), None);
+        let sent = TcpConnectRinged { to: 0x1234_5678, port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(TcpConnectRinged::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::TcpConnectRinged(sent)));
+        assert_eq!(TcpConnectRinged::decode(&out[..n + 1]), None);
+        let sent = TcpConnect6Ringed { to_first: 0x1234_5678_9abc_def0, to_last: 0x1234_5678_9abc_def0, port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(TcpConnect6Ringed::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::TcpConnect6Ringed(sent)));
+        assert_eq!(TcpConnect6Ringed::decode(&out[..n + 1]), None);
+        let sent = TcpListenRinged { port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(TcpListenRinged::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::TcpListenRinged(sent)));
+        assert_eq!(TcpListenRinged::decode(&out[..n + 1]), None);
+        let sent = TcpListen6Ringed { port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(TcpListen6Ringed::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::TcpListen6Ringed(sent)));
+        assert_eq!(TcpListen6Ringed::decode(&out[..n + 1]), None);
+        let sent = TcpConnector;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(TcpConnector::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::TcpConnector(sent)));
+        assert_eq!(TcpConnector::decode(&out[..n + 1]), None);
         let sent = Info6;
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Info6::decode(&out[..n]), Some(sent));
@@ -1816,6 +2159,14 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Bound::decode(&out[..n]), Some(sent));
         assert_eq!(Bound::decode(&out[..n + 1]), None);
+        let sent = BoundRinged { status: 7, port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(BoundRinged::decode(&out[..n]), Some(sent));
+        assert_eq!(BoundRinged::decode(&out[..n + 1]), None);
+        let sent = Connector { status: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Connector::decode(&out[..n]), Some(sent));
+        assert_eq!(Connector::decode(&out[..n + 1]), None);
         let sent = Described { status: 7, mac_first: 0x1234_5678, mac_last: 0x1234, address: 0x1234_5678, prefix: 7, gateway: 0x1234_5678, frames_in: 0x1234_5678_9abc_def0, frames_out: 0x1234_5678_9abc_def0, arp_answered: 0x1234_5678_9abc_def0, echoes_answered: 0x1234_5678_9abc_def0, datagrams_in: 0x1234_5678_9abc_def0, bad: 0x1234_5678_9abc_def0, not_for_us: 0x1234_5678_9abc_def0, unsupported: 0x1234_5678_9abc_def0, undelivered: 0x1234_5678_9abc_def0, no_such_port: 0x1234_5678_9abc_def0, not_taken: 0x1234_5678_9abc_def0, segments_in: 0x1234_5678_9abc_def0, segments_again: 0x1234_5678_9abc_def0, segments_refused: 0x1234_5678_9abc_def0, reassembled: 0x1234_5678_9abc_def0, pieces_dropped: 0x1234_5678_9abc_def0, icmp_errors: 0x1234_5678_9abc_def0, filtered: 0x1234_5678_9abc_def0, dns: 0x1234_5678 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Described::decode(&out[..n]), Some(sent));
@@ -1876,6 +2227,18 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Connection::decode(&out[..n]), Some(sent));
         assert_eq!(Connection::decode(&out[..n + 1]), None);
+        let sent = AcceptMany { accept: 7, count: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(AcceptMany::decode(&out[..n]), Some(sent));
+        assert_eq!(AcceptMany::decode(&out[..n + 1]), None);
+        let sent = ConnectionRinged { address: 0x1234_5678, port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ConnectionRinged::decode(&out[..n]), Some(sent));
+        assert_eq!(ConnectionRinged::decode(&out[..n + 1]), None);
+        let sent = ConnectionRinged6 { address_first: 0x1234_5678_9abc_def0, address_last: 0x1234_5678_9abc_def0, port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ConnectionRinged6::decode(&out[..n]), Some(sent));
+        assert_eq!(ConnectionRinged6::decode(&out[..n + 1]), None);
         let sent = StreamData { what: 7, data: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(StreamData::decode(&out[..n]), Some(sent));

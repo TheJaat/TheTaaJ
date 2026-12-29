@@ -113,6 +113,11 @@ pub const SHARDS_MAX: usize = 4;
 /// How many free ports `Stack::port_for` tries for the shard it wants:
 /// with 4 shards, the chance that none of 8 lands there is a tenth.
 const PORT_TRIES: usize = 8;
+/// The free ports `claim_tcp_port` looks at for one on the shard asked
+/// (net-fast-4): with four shards, one in 10,000 misses it, where
+/// PORT_TRIES' eight missed one in ten - a shard's thread asked straight
+/// hands a miss on to the shard it lands on.
+const CLAIM_TRIES: usize = 32;
 /// How many ports can be listened on at once (16 before K203: test_ftplib's
 /// servers, left running by failed set-ups, held them all), and how many
 /// connections to one such port may be waiting - half made, or made and
@@ -1586,6 +1591,46 @@ impl Stack {
         None
     }
 
+    /// A port for a connection from here to `remote_port` on `remote`,
+    /// found and set aside (`reserve_port`) at once, under the ports'
+    /// lock - so that two threads choosing ports (net-fast-4: the
+    /// control thread, and a shard's thread a program asked straight)
+    /// never choose the same one. Of the next CLAIM_TRIES free ports from
+    /// `*next` on (as `free_tcp_port` finds them), the first whose
+    /// connection is on shard `wanted` - or, with None, on the shard with
+    /// the fewest (as `port_for`) - else the first of them. None if
+    /// every dynamic port is taken. The caller makes the connection (on
+    /// the shard `shard_of` says), then calls `unreserve_port`.
+    pub fn claim_tcp_port(&self, wanted: Option<usize>, remote: Ip, remote_port: u16, next: &mut u16) -> Option<u16> {
+        let shards = self.shards.len();
+        let wanted = wanted.unwrap_or_else(|| self.least_loaded_shard());
+        let local = self.source_for(remote);
+        let listening = self.common.listening.read();
+        let mut ports = self.common.ports.lock();
+        let span = usize::from(u16::MAX - EPHEMERAL_FIRST) + 1;
+        let mut first = None;
+        let mut tried = 0;
+        for _ in 0..span {
+            let port = (*next).max(EPHEMERAL_FIRST);
+            *next = port.checked_add(1).unwrap_or(EPHEMERAL_FIRST);
+            if listening.contains(&port) || ports.contains_key(&port) {
+                continue;
+            }
+            first.get_or_insert(port);
+            if shards == 1 || shard_of(&self.keys, shards, local, port, remote, remote_port) == wanted {
+                first = Some(port);
+                break;
+            }
+            tried += 1;
+            if tried == CLAIM_TRIES {
+                break;
+            }
+        }
+        let port = first?;
+        *ports.entry(port).or_insert(0) += 1;
+        Some(port)
+    }
+
     /// `port` set aside for a connection another thread is to make
     /// (K203 step 3): not free (`tcp_port_free`) until `unreserve_port`.
     pub fn reserve_port(&self, port: u16) {
@@ -2660,10 +2705,14 @@ impl Stack {
     /// hands them out). False if the port is in use, or too many are
     /// listened on.
     pub fn tcp_listen(&mut self, port: u16) -> bool {
-        if port == 0 || !self.tcp_port_free(port) {
+        // The look and the taking under the listening lock, the ports'
+        // after it, as `claim_tcp_port` takes them (net-fast-4): a port
+        // a shard's thread claims meanwhile is not listened on as well.
+        let mut listening = self.common.listening.write();
+        if port == 0 || listening.contains(&port) || self.common.ports.lock().contains_key(&port) {
             return false;
         }
-        match self.common.listening.write().iter_mut().find(|listened| **listened == 0) {
+        match listening.iter_mut().find(|listened| **listened == 0) {
             Some(place) => {
                 *place = port;
                 true
@@ -5696,6 +5745,42 @@ mod tests {
         stack.unreserve_port(u16::MAX);
         assert_eq!(stack.free_tcp_port(&mut next), Some(u16::MAX));
         assert_eq!(next, EPHEMERAL_FIRST, "wrapped");
+    }
+
+    #[test]
+    fn a_claimed_port_is_set_aside_at_once_and_lands_on_the_shard_asked() {
+        // net-fast-4: two threads choosing ports never choose one twice.
+        let stack = sharded(4, 0x26);
+        let to = Ip::V4(GATEWAY);
+        let (mut a, mut b) = (EPHEMERAL_FIRST, EPHEMERAL_FIRST);
+        let first = stack.claim_tcp_port(Some(2), to, 80, &mut a).unwrap();
+        assert!(!stack.tcp_port_free(first), "set aside with the choice");
+        assert_eq!(stack.shard_of(first, to, 80), 2, "on the shard asked");
+        let second = stack.claim_tcp_port(Some(2), to, 80, &mut b).unwrap();
+        assert_ne!(first, second, "a second chooser from the same place passes it by");
+        let mut landed = [0usize; 4];
+        let mut next = EPHEMERAL_FIRST;
+        for _ in 0..64 {
+            let port = stack.claim_tcp_port(Some(1), to, 80, &mut next).unwrap();
+            landed[stack.shard_of(port, to, 80)] += 1;
+        }
+        assert!(landed[1] >= 60, "nearly always on the shard asked: {landed:?}");
+        stack.unreserve_port(first);
+        assert!(stack.tcp_port_free(first));
+        // Every port taken: None, and no endless loop; one shard, the
+        // first free.
+        let one = sharded(1, 0x27);
+        {
+            let mut ports = one.common.ports.lock();
+            for port in EPHEMERAL_FIRST..=u16::MAX {
+                ports.insert(port, 1);
+            }
+        }
+        let mut next = 60000;
+        assert_eq!(one.claim_tcp_port(None, to, 80, &mut next), None);
+        one.unreserve_port(EPHEMERAL_FIRST + 9);
+        assert_eq!(one.claim_tcp_port(None, to, 80, &mut next), Some(EPHEMERAL_FIRST + 9));
+        assert!(!one.tcp_port_free(EPHEMERAL_FIRST + 9));
     }
 
     #[test]
