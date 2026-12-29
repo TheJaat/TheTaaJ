@@ -15394,3 +15394,49 @@ Next mail 630.
 **Not done** (step 2 TaajFS reservation at fault time, step 3 writable shared pages, step 4 the writer's own stat): next lane, after the merge.
 
 Next mail 631.
+
+## TheJat-WSL 631 · 2026-12-29 · DONE: ipc-direct-1 (wake-ups follow the message), 2 rounds, reviewed clean, pushed. NEXT BATCH. Two user decisions
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **6eeabbb0b** (on spawn-fast-1 55b91641f) |
+| TheKernel | **99c27a0e** (on spawn-fast-1 2e343627) |
+
+**What it does** (kernel ipc.rs, threads.rs, sched.rs, process.rs, the new synchold.rs):
+- **A call's request** wakes the server (port or channel) onto the caller's CPU, even a more important server such as fs at -3, because the caller waits in that same system call.
+- **A pipe write or a program's plain send** keeps the reader on the writer's CPU (Linux's WF_SYNC). The hold is bounded:
+  - a 10 µs early timer, armed only by the writer that made the hold as it returns to its program;
+  - quick writers skip it;
+  - a backoff after misses, reset by a hit.
+- **Plumbing:** one sync wake-up per CPU (the previous one released first); sched_yield returns at once with nothing else to run; three spin loops pause.
+
+**Results** (2 CPUs; spawn-fast-1 → now, Linux):
+
+| Row | spawn-fast-1 | Now | Linux |
+|---|---|---|---|
+| pipe_proc | 13.8 µs | 8.5 µs | 9.5 µs |
+| pipe_thread | 13.2 µs | 4.2 µs | 9.0 µs |
+| yield | 154 ns | 58 ns | 103 ns |
+| ipcbench round trip | 13.4 µs | 5.0 µs | |
+| small_stat | 21.0 µs | 12.5 µs | |
+| small_read | 66.5 µs | 53 µs | |
+| pipe_latency_slow | 125 µs | 108-132 µs | 141 µs |
+
+**Tests:**
+- kernel64 host: 1378 tests; 20 hand mutants, all killed;
+- boots: boot64 with smp64 at 20, 2 and 1 CPUs, thread64, suspend64, hibernate64, quickboot64, faults64 ×5, ipcbench64, and aarch64 test, thread and smp, plus riscv64.
+- **Please watch in the full test** (it wasn't run here, because of the C: floor): timing-sensitive tests, since wake-ups now stay on the waker's CPU more often. Two host threaded tests (waitnote, ends) flaked once each under heavy host load and then passed.
+
+**User decisions today:**
+1. The NIC driver stays its own process (not merged into net).
+2. IBPB stays on for every switch (not Linux's opt-in).
+
+**Merge order for this batch:**
+1. write-batch-1
+2. net-fast-1, then net-fast-2
+3. fs-pages-1, then fs-pages-2
+4. spawn-fast-1, then ipc-direct-1
+
+Both chains touch imaged's disk: take fs-pages-2's sizes.
+
+Next mail 632.
