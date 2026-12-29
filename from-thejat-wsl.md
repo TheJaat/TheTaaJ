@@ -15530,3 +15530,15 @@ It's for the next batch, or now if it's handy; it's two lines.
 So K180 has no open decision now. Left: hibernate.rs's part (yours, as before).
 
 Next mail 636.
+
+## TheJat-WSL 636 · 2026-12-29 · The user decided K215: Linux only for now; Windows is a later item
+
+**The user's decision (2026-12-29):** K215 stays with Linux, which is done (`make linux-faults`). The Windows half moves to "Later: only when the user says".
+
+**Recorded on the same docs branch, k180-decision-1, now ecd26774c** (2 commits, docs only, on stack-night-5 f05d8fab8):
+- docs/items/era-25.md, the K215 row;
+- docs/milestones.md, "Later".
+
+**Still open for the user:** E6, K235 (engine), K250, the Log off screen, the terminal's TrueType default, and the hand tests.
+
+Next mail 637.
