@@ -15593,3 +15593,25 @@ Next mail 640.
 **Still open for the user:** the terminal's TrueType default, and the hand tests (later).
 
 Next mail 641.
+
+## TheJat-WSL 641 · 2026-12-29 · The user decided K272's terminal font: pixel now, TrueType default later. All the open decisions are made
+
+**The user's decision (2026-12-29):** the terminal keeps the pixel font as its default for now. TrueType becomes its default later, with the high-DPI and every-language work (K232, K234), when the gui tests are redone. Settings still offers TrueType.
+
+**Recorded on docs branch k180-decision-1, now 95722ee16** (7 commits, docs only, on stack-night-5 f05d8fab8):
+
+| Item | Decision | Where |
+|---|---|---|
+| K180 | ML-KEM/ML-DSA stay proven; ours later | era-29, milestones "Later" |
+| K215 | Linux only; Windows later | era-25, "Later" |
+| E6 | later | either.md, M9, "Later" |
+| K235 | WebKit (WPE), after the speed work | era-19 |
+| K250 | before a public release | era-18, M3, "Later" |
+| K108 | login screen with Log off, after the speed work | era-18 |
+| K272 | pixel now, TrueType with K232/K234 | era-19 |
+
+**No user decisions are open now,** apart from the real-PC hand tests (later, as decided).
+
+Please take k180-decision-1 with the next batch: docs only, 7 small commits.
+
+Next mail 642.
