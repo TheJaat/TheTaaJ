@@ -2596,9 +2596,9 @@ pub(crate) mod tests {
 
     const PATTERNS: [u32; 4] = [0, u32::MAX, 0x5555_5555, 0x0f0f_3c3c];
 
-    /// The same for a rename (`on_two`): one that needs a block on a
-    /// full volume, after a held removal, has the removal committed and
-    /// is made.
+    /// As `a_write_after_a_held_removal_on_a_full_volume_is_not_refused`,
+    /// for a rename (`on_two`): one that needs a block on a full volume,
+    /// after a held removal, has the removal committed and is made.
     #[test]
     fn a_rename_after_a_held_removal_on_a_full_volume_is_not_refused() {
         let mut s = fresh();
@@ -2615,10 +2615,13 @@ pub(crate) mod tests {
         assert_eq!(full, Err(Status::Full), "a rename that needs a block on a full volume");
         s.hold();
         s.remove("a").unwrap();
+        let generation = s.committed_generation();
         assert_eq!(s.rename("small", &long), Ok(()), "made in the room the removal gives back");
+        assert_ne!(s.committed_generation(), generation, "by committing what was held first");
         s.commit_held().unwrap();
         let mut s = remount(s);
         assert_eq!(whole(&mut s, &long), Some(b"moved".to_vec()));
+        assert_eq!(s.stat("small"), Err(Status::NotFound));
         assert_eq!(s.stat("a"), Err(Status::NotFound));
     }
 
@@ -2812,12 +2815,14 @@ pub(crate) mod tests {
         let mut owed_commit = false;
         let refused = loop {
             // What the loop would have done before the store filled:
-            // committed at once, the held blocks past what is left.
-            if s.held_bytes() > 0 && crate::writeback::must_commit_now(s.held_bytes() + piece.len() as u64, s.free_for_writes()) {
-                owed_commit = true;
-            }
+            // committed at once, the held blocks past what is left - asked
+            // before a write that then fits.
+            let owed = s.held_bytes() > 0 && crate::writeback::must_commit_now(s.held_bytes() + piece.len() as u64, s.free_for_writes());
             match s.write("big", written, &piece) {
-                Ok(_) => written += piece.len() as u64,
+                Ok(_) => {
+                    written += piece.len() as u64;
+                    owed_commit |= owed;
+                }
                 Err(status) => break status,
             }
             if s.committed_generation() != generation {
