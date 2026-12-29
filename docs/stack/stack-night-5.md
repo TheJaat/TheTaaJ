@@ -235,3 +235,45 @@ it had failed in rounds 2, 3 and 4), suspend64-test (143 s) and
 thermal64-test (443 s) (power-watch-1's), intremap64-test (1442 s,
 keeper-leak-1's; keeper at 430 handles), aarch64-thread-test (39 s,
 lend-stall-1's).
+
+## Full test64 (229006c1b / 05acf00d / 2e78afb)
+
+`flock /tmp/taaj-test64.lock nice -n 19 make -k test64`, from
+2026-12-28T20:08:54Z to 22:44:39Z (2 h 36 min), log in
+`~/scratch-taaj/night5-test64.log`. 332 parts timed: **325 passed, 7
+failed**; skipped as always: aarch64-clang, -llvm, -rustc (not built),
+sc64, wordgrinder64, docread64. Round 4 had 10 of 332 failed. C: went
+from 74 GB free to 43 GB (the run's build/ and logs); / peaked at 268 GB
+used, /tmp at 1%.
+
+| Part | Failed how | Cause | Owner | Fix | Proof |
+|---|---|---|---|---|---|
+| hibernate64-uefi-test | boot 2b (and in later tries boot 1 or 4): `writing /var/hibernate failed at page N`, right after `memory short` | **A kernel bug the merge exposed**: `user_pages` tried a write again when the page it had brought in for the call was taken back before its look under the locks (j79-shared-1), but failed a read at once with BadAddress. reclaim-recency-1's recency choice takes first a page whose accessed bit is clear - and on the PC a page brought in for a system call has it clear (no CPU touched it). hibernate's MEMORY_WRITE from its 65 KiB buffer on its paged heap failed BadAddress (found by a diagnostic build: call 96, args `[.., 0, 0x23ca78c94000, 0x10180]`; not from `user_pages_once`'s locked walk but from its `Paged` answer). Without reclaim-recency-1's kernel (TheKernel b2ff455b) 2 boots of 2 passed; with it, 0 of 3 (and 1 of 3 with the accessed bit alone set at map). | reclaim-recency-1 (with j79-shared-1's retry, which covered writes only) | TheKernel e627614f: reads tried again as writes are (FILE_PAGE_TRIES); a page `paged_fault` maps starts with its accessed bit set (`mark_accessed`). TheTaaJ bce47952b: hibernate says the file service's answer when a write fails | 3 of 3 with a diagnostic (reads tried again once or twice, never more), then 1 of 1 clean; hibernate64-test passed; kernel64-test 7220 passed |
+| kernel64-test | `waitnote::tests::a_reader_never_sees_a_note_whose_objects_are_gone`: "the reader never read: the test proved nothing" | test race under load: the writer's 200,000 rounds ended before the reader thread ran | cmake-hang-1 | TheKernel 47995645: rounds go on (at most a minute more) until the reader has read | kernel64-test twice: 189 results, 7220 passed, 0 failed |
+| portrace64-test | "portrace did not finish"; wait notes: main (316) in FUTEX_WAIT (the join), the receiver (318) in a receive on an empty channel, the sender gone | the sender's last message (which wakes a receiver asleep on the empty channel) was dropped with QueueFull | deadlock-1 | TheTaaJ ea1f01d4e: tried again while the channel is full | portrace64-test passed (141 s; 40000 ports closed, 57525 sent and received) |
+| watch64-test | x86_64: 257 channels after the first quiet watch, 256 after the second | test-side: the script compared the machine's total; only net (21 -> 20 handles, still answering its router) and e1000 (13 -> 12) changed; fs's 32 and 10 the same | watch-sweep-1 | TheKernel a513a7f6: where the totals differ, the file service's handles decide (checked on the failed log: 32 10 and 32 10) | watch64-test passed (both architectures, 256 and 236 the same) |
+| coverage | servicefile 99.2% of lines, floor 100 | keeper-leak-1's new backlog.rs: `settle`'s Failed request, `Owed::default`, `Owed::iter` untested (7 lines) | keeper-leak-1 | TheTaaJ c52050116: one test for the three | `tools/coverage.py servicefile`: 100.0%; fileserver 90.4% (floor 88) |
+| aarch64-heapswap-test | steps not all run within 300 s; init up to 148 ticks late, memory short again and again | load (Q1 of rounds 2-4) | - | none | passed quietly in the smoke boots (418 s) |
+| aarch64-swap-test | "swap memory was not read back as written across the file service's restart"; fs's ready came after `== end ==` | load (L2 of round 4) | - | none | one quiet-host rerun, as a load test: passed (838 s) |
+
+The two load failures: one quiet run each, said to be a test of the load
+hypothesis, both passed; nothing changed for them.
+
+### After the fixes (bce47952b / e627614f / 2e78afb)
+
+kernel64 built with no warnings. Under the lock, one at a time:
+kernel64-test (440 s; 189 results, 7220 passed, 0 failed),
+hibernate64-uefi-test (203 s), hibernate64-test (189 s),
+heapswap64-test (112 s) and aarch64-heapswap-test (397 s) - the last
+three for the kernel's change to reclaim's path - all passed. Earlier,
+with the other fixes: portrace64-test (141 s), watch64-test.
+
+Not run again: the whole test64. The kernel fix touches every system
+call that copies from a paged page (it only adds tries where a read
+failed before), so the next full test64 is the proof that matters.
+
+At the end `not-in-stack.sh` lists four branches marked DONE since this
+round began (mails 624-627: write-batch-1 7f1481cc3, net-fast-1
+a2650bc44, fs-pages-1 6168fb916, spawn-fast-1 55b91641f) - for the next
+round, not merged here. The duplicate scan is still clean. C: 43 GB free
+at the end.
