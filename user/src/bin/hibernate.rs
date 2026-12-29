@@ -100,11 +100,21 @@ struct ImageFile<'a>(&'a taaj::files::Files);
 
 impl hibernate::Out for ImageFile<'_> {
     fn replace(&mut self, data: &[u8]) -> bool {
-        self.0.write(FILE, data).is_ok()
+        said(self.0.write(FILE, data).map(|_| ()))
     }
     fn write_at(&mut self, at: u64, data: &[u8]) -> bool {
-        self.0.write_from(FILE, at, data).is_ok()
+        said(self.0.write_from(FILE, at, data).map(|_| ()))
     }
+}
+
+/// Whether a write of the image went; if not, the file service's answer
+/// said (stack-night-5: "writing /var/hibernate failed at page N" told
+/// nothing of why).
+fn said(written: Result<(), taaj::files::FileError>) -> bool {
+    if let Err(why) = written {
+        eprintln!("hibernate: the file service: {} ({why:?})", why.describe());
+    }
+    written.is_ok()
 }
 
 /// Where the image's key comes from: a passphrase, or keyd (which ring:
