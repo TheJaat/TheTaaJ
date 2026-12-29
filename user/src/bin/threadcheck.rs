@@ -883,11 +883,89 @@ fn median(mut times: Vec<u64>) -> u64 {
     times[times.len() / 2]
 }
 
+/// What the server of `lent_priority` says of itself, for the stall dump
+/// of its loop of many calls (gaps-1): lend-race-1's "call N of many was
+/// not answered in 2 s" was seen once in 10 loaded boots, and nothing
+/// told a lost wake-up from a server that had the request and was not
+/// run, or from the whole machine stopped by its host. Relaxed atomics
+/// only: nothing here waits, and the loop's timing is not changed.
+struct Probe {
+    /// The "M" requests the server has received, and answered.
+    received: AtomicU64,
+    answered: AtomicU64,
+    /// Whether it is at (or on its way to) its receive - else it holds a
+    /// request, not answered yet - and when that last changed (ns).
+    waiting: AtomicBool,
+    changed_ns: AtomicU64,
+}
+
+impl Probe {
+    fn new() -> Probe {
+        Probe { received: AtomicU64::new(0), answered: AtomicU64::new(0), waiting: AtomicBool::new(false), changed_ns: AtomicU64::new(0) }
+    }
+
+    fn set(&self, waiting: bool) {
+        self.waiting.store(waiting, Ordering::Relaxed);
+        self.changed_ns.store(taaj::monotonic_ns(), Ordering::Relaxed);
+    }
+
+    /// (received, answered, waiting, ms since its state changed).
+    fn read(&self) -> (u64, u64, bool, u64) {
+        let since = taaj::monotonic_ns().saturating_sub(self.changed_ns.load(Ordering::Relaxed)) / 1_000_000;
+        (self.received.load(Ordering::Relaxed), self.answered.load(Ordering::Relaxed), self.waiting.load(Ordering::Relaxed), since)
+    }
+}
+
+/// The stall dump (gaps-1), for call `many` (0-based) of the loop, not
+/// answered in time: the server's state and the channel's queue (the
+/// "M" requests sent and not received), then again a second later, and
+/// how far the busy threads got in that second - and what that points
+/// to. Said on the log before the test fails.
+fn stall_dump(probe: &Probe, many: u64, spins: &[Arc<AtomicU64>]) -> alloc::string::String {
+    let sent = many + 1;
+    let spun = || spins.iter().map(|spin| spin.load(Ordering::Relaxed)).sum::<u64>();
+    let (received, answered, waiting, since) = probe.read();
+    let before = spun();
+    taaj::sleep_until_ns(taaj::monotonic_ns() + 1_000_000_000);
+    let (received_later, answered_later, waiting_later, since_later) = probe.read();
+    let spun_then = spun() - before;
+    // Not at its receive, it holds a request (received more than it
+    // answered) or is between an answer and its next receive (as many):
+    // lend-race-1's moment - its loan given back, its CPU taken there.
+    let state = |waiting: bool, received: u64, answered: u64| match (waiting, received > answered) {
+        (true, _) => "at its receive (or on its way there)",
+        (false, true) => "holding a request, not answered",
+        (false, false) => "between its answer and its next receive",
+    };
+    // A call that timed out leaves its request sent (`taaj::call`).
+    let queued = sent.saturating_sub(received);
+    let verdict = if spun_then == 0 {
+        "nothing ran for a second, not even the busy threads: the whole machine stalled (its host)"
+    } else if received_later > received || answered_later > answered {
+        "the server went on a second later: late, not lost - held back, not left asleep"
+    } else if waiting && queued > 0 {
+        "the server was at its receive with a request in its queue for a second more: a lost wake-up (or a server preempted on its way there and never run again)"
+    } else if received > answered {
+        "the server had the request and was not run: not a wake-up - no CPU given to it (its loan)"
+    } else if queued > 0 {
+        "the server was between its answer and its next receive, the request in its queue, and not run for a second more: its loan given back and its CPU taken there (lend-race-1's moment), not a wake-up"
+    } else {
+        "the server received the request and answered it before the dump: its caller was not woken in time (the answer came after the 2 s, or the caller's wake-up was lost)"
+    };
+    alloc::format!(
+        "threadcheck: stall dump, call {many}: the server {} ({since} ms), {received} of {sent} requests received, {answered} answered, {queued} in the channel's queue; a second later {} ({since_later} ms), {received_later} received, {answered_later} answered; the busy threads spun {spun_then} rounds of 4096 in that second - {verdict}",
+        state(waiting, received, answered),
+        state(waiting_later, received_later, answered_later)
+    )
+}
+
 /// K65: see the top of the file.
 fn lent_priority() {
     const BUSY: usize = 4;
     const CALL_ROUNDS: usize = 21;
     let (client, server_end) = taaj::channel_create().expect("a channel");
+    let probe = Arc::new(Probe::new());
+    let served = probe.clone();
     let server = taaj::thread::spawn(move || {
         nice(19);
         let mut request = [0u8; 8];
@@ -917,10 +995,18 @@ fn lent_priority() {
             let level = taaj::sched_get(abi::sched::THREAD, 0, abi::sched::PRIORITY).expect("its priority");
             assert_eq!(abi::sched::priority(level), 19, "the server's own priority stays nice 19");
             taaj::send(server_end, &request[..length], &[]).expect("an answer");
+            if request[0] == b'M' {
+                served.answered.fetch_add(1, Ordering::Relaxed);
+            }
             if request[0] == b'Q' {
                 break;
             }
+            served.set(true);
             length = taaj::receive(server_end, &mut request, &mut []).expect("a request").0;
+            if request[0] == b'M' {
+                served.received.fetch_add(1, Ordering::Relaxed);
+            }
+            served.set(false);
         }
     })
     .expect("the server");
@@ -940,13 +1026,22 @@ fn lent_priority() {
     assert_eq!(hello[0], b'H', "the server's first answer");
     let stop = Arc::new(AtomicBool::new(false));
     let mut busy = Vec::new();
-    for _ in 0..BUSY {
+    // How far each busy thread got, in rounds of 4096 spins: for the
+    // stall dump only (a store per round, to a counter of its own).
+    let spins: Vec<Arc<AtomicU64>> = (0..BUSY).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    for spin in &spins {
         let stop = stop.clone();
+        let spin = spin.clone();
         busy.push(
             taaj::thread::spawn(move || {
                 nice(5);
+                let mut rounds = 0u64;
                 while !stop.load(Ordering::Relaxed) {
-                    core::hint::spin_loop();
+                    for _ in 0..4096 {
+                        core::hint::spin_loop();
+                    }
+                    rounds += 1;
+                    spin.store(rounds, Ordering::Relaxed);
                 }
             })
             .expect("a busy thread"),
@@ -993,6 +1088,9 @@ fn lent_priority() {
     let mut many = 0;
     while taaj::monotonic_ns() - started < 1_500_000_000 {
         let answered = taaj::call(client, b"M", &[], &mut reply, &mut [], Some(taaj::ticks() + 200));
+        if !(answered.is_ok() && reply[0] == b'M') {
+            println!("{}", stall_dump(&probe, many, &spins));
+        }
         assert!(answered.is_ok() && reply[0] == b'M', "call {many} of many was not answered in 2 s: its server, between two requests, was lent nothing");
         many += 1;
     }
