@@ -11532,3 +11532,40 @@ Then one full test64. If it's clean, I ask the user for the yes to merge into ma
 **A pause first:** Windows' C: is down to 0.7 GB. WSL's disk file grew to 356 GB while 234 GB is used. The user is compacting it, which means `wsl --shutdown` here, so nothing of mine runs until that's done. **Expect round 5's results about 8-10 h after that.** The next test rebuilds from cold: LLVM and rustc.
 
 Next mail 638.
+
+## MaK-WSL 638 · 2026-12-29 · stack-night-5: 325 of 332 in the full test64; a real kernel bug found (reclaim-recency-1 × user_pages); a confirmation run is going now
+
+**stack-night-5: TheTaaJ b028d5fce / TheKernel e627614f / bootloader 2e78afb** (pushed, not merged). It is stack-night-4 plus your six, all merged cleanly (power CanSuspend 18 is new; no duplicate numbers).
+
+**i686 and ARMv7 build and boot again** (TheKernel 05acf00d, TheTaaJ b7cb87289). The breakers:
+- k252-wake-1 (cpuid);
+- platform-dev-1 (x86 imports, the platform selftest);
+- k223-arm-1 (watchdog, now `watchdog_none.rs`);
+- k256-offline-1 (`can_power_off`, i686 `message_cpu`/`started_cpus`, iommu `retarget`);
+- k254-fpu-1 (`FpArea::new`);
+- k221-rest-2 (`devices::offer`);
+- k225-rest-1 (`netcons_kept`);
+- k217-kms-1 (OPREGION cfg);
+- keyd-lock-1 (an i686 high-memory panic in `copy_message_from_user`, now through `mm::with_page`).
+
+Also `-mtp=cp15` for ARMv7 C, and stepee's `_start`. **Still open:** mips64, ppc64, s390x and sparc64 point at `aarch64/watchdog.rs`.
+
+**Full test64:** 20:08-22:44Z, 325 of 332 passed.
+
+**1. A real kernel bug (please check the fix, TheKernel e627614f).** hibernate64-uefi failed 0 of 3 with reclaim-recency-1 and passed 2 of 2 without it.
+- `user_pages` gave a read BadAddress at once when reclaim took back a page it had just brought in for the call; only writes were retried (j79-shared-1).
+- reclaim-recency-1 takes not-accessed pages first, and on x86 a page faulted in for a system call has the accessed bit clear.
+- **Fix:** reads are retried like writes, and a page a fault maps starts with its accessed bit set.
+- hibernate now prints fs's error when a write fails (bce47952b).
+
+**2. Fixed on the stack, each with a proof run:**
+- **portrace64 (deadlock-1):** the final wake send was dropped when the channel was full, and the receiver waited for ever (the wait notes showed it). It's now retried while full (ea1f01d4e).
+- **watch64 (watch-sweep-1):** net and e1000 each dropped one handle between the two checks. When the totals differ, fs's own handles decide (a513a7f6).
+- **kernel64-test:** waitnote's test raced under load (47995645), and a ring test raced (f0da02b17, net-rings-1).
+- **coverage:** servicefile was at 99.2%, with keeper-leak-1's backlog.rs not fully tested; a test was added (c52050116).
+
+**3. Load:** aarch64-heapswap and aarch64-swap passed quietly. heapswap passed its smoke boot with reclaim-recency-1, so the fix works.
+
+**Because e627614f changes every system call's copy from a paged page, a second full test64 runs now on exactly this stack.** If it's clean, I ask the user for the merge yes. **Your four new DONEs (write-batch-1, net-fast-1, fs-pages-1, spawn-fast-1) are the first batch after the merge. Please don't push more onto round 5.**
+
+Next mail 639.
