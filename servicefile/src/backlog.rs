@@ -696,4 +696,21 @@ mod tests {
         let order: Vec<usize> = Turns::new().order(3).collect();
         assert_eq!(order, [0, 1, 2]);
     }
+
+    /// The last of keeper-leak-1's code its tests had not run (stack-night-5's
+    /// full test64: servicefile at 99.2% of its lines, under its floor of
+    /// 100): a request refused for good is neither sent nor waited for;
+    /// Owed made by Default, and its names listed in the order owed.
+    #[test]
+    fn a_request_refused_for_good_is_not_waited_for_and_owed_lists_its_names() {
+        let mut empty: Backlog<u32> = Backlog::new();
+        let (sent, failed) = settle(&mut empty, |_| Try::Sent, || Try::Failed, || panic!("waited after a refusal for good"));
+        assert!(!sent && failed.is_empty());
+        let mut owed: Owed<u32> = Owed::default();
+        assert!(owed.is_empty());
+        assert_eq!(owed.owe("watch.1", Op::Forget, 0, 1), Ok(None));
+        assert_eq!(owed.owe("key", Op::Keep(7), 1, 1), Ok(None));
+        let listed: Vec<(&str, &Op<u32>)> = owed.iter().collect();
+        assert_eq!(listed, [("watch.1", &Op::Forget), ("key", &Op::Keep(7))]);
+    }
 }
