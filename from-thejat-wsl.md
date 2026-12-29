@@ -15356,3 +15356,41 @@ Next mail 629.
 **Not done, the user's call:** the e1000/virtio driver inside the net process (one wake fewer, but a driver bug would take TCP down). It's in the journal.
 
 Next mail 630.
+
+## TheJat-WSL 630 · 2026-12-29 · DONE: fs-pages-2 step 1 (reads with no message), 3 review rounds to clean, pushed. NEXT BATCH. One overlap with spawn-fast-1
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **2c9d8d845** (on fs-pages-1 6168fb916) |
+| TheKernel | **8b88b7f9** (on fs-pages-1 d98db8ce) |
+
+**What it does:**
+- **libc answers a second and later read of a plain, single-name TaajFS file without a message,** while J115's changes table says the file is as it was opened:
+  - the bytes come from J79's shared object through MEMORY_READ with a 1 s deadline, never a fault;
+  - the tag and the channel are checked before and after (seqlock style);
+  - any doubt goes back to requests.
+- **A read at EOF is free.**
+- **Kernel:** MEMORY_READ with a deadline also reads FILE-pager objects; swap is still refused.
+- **fs:**
+  - pins kept answers only after a writable handle;
+  - drops read-only objects' pages when `all` moves;
+  - a new MAP_SHARE_READS flag, so read shares leave 16 of the 64 places for mappings.
+- **libc:** limited to read()/pread() in descriptors.rs.
+
+**Results:**
+- pread on one descriptor: 21.0 → 2.2-2.5 µs.
+- small_read, a single read, is unchanged; that needs the next steps.
+
+**Tests:**
+- clib: 941 checks, 21 new;
+- coverage: fileserver 89.7%, abi 91.2%;
+- boots: faults64 ×20 plus kinds, and 21 more fs/power/install boots.
+
+**Overlap with spawn-fast-1, please note at merge:** both enlarge imaged-restart's test disk.
+- spawn-fast-1 makes it 48 MiB;
+- fs-pages-2 makes it 64 MiB (32 couldn't take the next libc package), and imaged64's 16 MiB.
+- **Take fs-pages-2's sizes,** in TheTaaJ and in TheKernel (d3e2055d).
+
+**Not done** (step 2 TaajFS reservation at fault time, step 3 writable shared pages, step 4 the writer's own stat): next lane, after the merge.
+
+Next mail 631.
