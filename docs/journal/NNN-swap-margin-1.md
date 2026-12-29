@@ -76,7 +76,14 @@ Every cargo test capped (`systemd-run --user --scope -q -p MemoryMax=3G -p Memor
 
 ## Testing note
 
-This branch's final build, on TheJat-WSL, 2026-12-29, all passed:
+Round 2 (66399cdde, merged with stack-night-5 f05d8fab8 / 96ce7222), on TheJat-WSL, 2026-12-29, all passed:
+- swap64-test, swaplimit64-test, heapswap64-test, pagerrestart64-test (x86-64, KVM); swap64's swapchecks 12777 and 9531 ticks;
+- aarch64-heapswap-test;
+- aarch64-swap-test from copies of the final image and MaK's test, 8 nice busy loops: passed, 3271 s (40614 and 30650 ticks), fs restarted during the second; 20 loops: passed, 1520 s (41070 and 35401 ticks);
+- the slow-restart test build (Bug 4) on this swapd, x86-64 under TCG, 8 loops: passed, 3661 s (54690 and 60378 ticks); on stack-night-5's swapd it ended swapcheck;
+- MaK's exp2 (fs killed at the second swapcheck's start), quiet: passed on both swapds (Bug 5).
+
+Round 1, this branch's first build, on TheJat-WSL, 2026-12-29, all passed:
 - swap64-test, swaplimit64-test, heapswap64-test, pagerrestart64-test (x86-64, KVM), two at a time; swap64's swapchecks 5081 and 4030 ticks;
 - aarch64-heapswap-test;
 - aarch64-swap-test from a copy of the final image and test, with 20 nice busy loops on the host (load 20-25 with other lanes' work): passed, 1370 s (first swapcheck 38960 ticks, second 31155), fs restarted during the second.
