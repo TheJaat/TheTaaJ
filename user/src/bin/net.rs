@@ -771,6 +771,11 @@ struct Shared {
     /// INFO's count of an interface's frames in beside the control
     /// thread's own.
     frames_in: [AtomicU64; CARDS_MAX],
+    /// The requests it died serving (K148): one record for every way a
+    /// request comes in - the request channels (the control thread) and
+    /// each shard's thread's connector (net-fast-4) - each request served
+    /// under its lock (`servicefile::crashes::guarded`).
+    crashes: taaj::sync::Mutex<Option<servicefile::crashes::Crashes<'static>>>,
 }
 
 impl Shared {
@@ -901,8 +906,6 @@ struct Service {
     hosts: Option<taaj::net::HostsFile>,
     /// Asked to end (RESTART, K59's test): after this turn.
     ending: bool,
-    /// The requests it died serving (K148).
-    crashes: Option<servicefile::crashes::Crashes<'static>>,
 }
 
 /// Socket `socket` left in the hold (K59): under its port, whether it is
@@ -1851,6 +1854,19 @@ struct ShardThread {
 /// the rest at the next, which is then no wait.
 const CONNECTS_AT_ONCE: usize = 16;
 
+/// A request the service died serving `deaths` times (K148): answered
+/// BAD_REQUEST if it came with somewhere to answer, the rest of what came
+/// with it closed.
+fn refuse_deadly(deaths: u64, handles: &[Handle]) {
+    println!("[net] a request it died serving {deaths} times: refused");
+    if let Some(&reply) = handles.first() {
+        answer(reply, &[protocol::BAD_REQUEST]);
+    }
+    for &extra in handles.iter().skip(1) {
+        let _ = taaj::close(extra);
+    }
+}
+
 /// TCP_CONNECT_RINGED's or TCP_CONNECT6_RINGED's address and port.
 fn connect_ringed_decode(request: &[u8]) -> Option<(Ip, u16)> {
     let (to, length, port) = protocol::connect_ringed_decode(request)?;
@@ -2058,28 +2074,40 @@ impl ShardThread {
             }
             let Ok((length, count)) = taaj::receive(self.connects, &mut message, &mut handles) else { return };
             let (asked, given) = (&message[..length.min(message.len())], &handles[..count.min(handles.len())]);
-            let (Some((to, to_port)), &[reply, channel]) = (connect_ringed_decode(asked), given) else {
-                // Not a request: answered if there is somewhere to answer.
-                for &handle in given.iter().skip(1) {
-                    let _ = taaj::close(handle);
-                }
-                if let Some(&reply) = given.first() {
-                    answer(reply, &[protocol::BAD_REQUEST]);
-                }
-                continue;
-            };
-            let Some(port) = self.stack.claim_tcp_port(Some(self.s), to, to_port, &mut self.next_port) else {
-                let _ = taaj::close(channel);
-                answer(reply, &[protocol::NO_ROOM]);
-                continue;
-            };
-            let s = self.stack.shard_of(port, to, to_port);
-            if s == self.s {
-                self.make(card, now, port, to, to_port, reply, channel, true);
-            } else {
-                self.shared.orders[s].lock().push_back(Order::Connect { port, to, to_port, reply, channel, rings: true });
-                self.shared.bells[s].ring();
+            // Under K148's record, as the control thread's requests: one
+            // this service died serving twice is refused, on either way.
+            let shared = Arc::clone(&self.shared);
+            let mut record = shared.crashes.lock();
+            if let Err(deaths) = servicefile::crashes::guarded(record.as_mut(), asked, || self.connect_asked(asked, given, card, now)) {
+                refuse_deadly(deaths, given);
             }
+        }
+    }
+
+    /// One request on its connector (net-fast-4): a connection made, or
+    /// refused.
+    fn connect_asked(&mut self, asked: &[u8], given: &[Handle], card: &Cards, now: u64) {
+        let (Some((to, to_port)), &[reply, channel]) = (connect_ringed_decode(asked), given) else {
+            // Not a request: answered if there is somewhere to answer.
+            for &handle in given.iter().skip(1) {
+                let _ = taaj::close(handle);
+            }
+            if let Some(&reply) = given.first() {
+                answer(reply, &[protocol::BAD_REQUEST]);
+            }
+            return;
+        };
+        let Some(port) = self.stack.claim_tcp_port(Some(self.s), to, to_port, &mut self.next_port) else {
+            let _ = taaj::close(channel);
+            answer(reply, &[protocol::NO_ROOM]);
+            return;
+        };
+        let s = self.stack.shard_of(port, to, to_port);
+        if s == self.s {
+            self.make(card, now, port, to, to_port, reply, channel, true);
+        } else {
+            self.shared.orders[s].lock().push_back(Order::Connect { port, to, to_port, reply, channel, rings: true });
+            self.shared.bells[s].ring();
         }
     }
 
@@ -2509,19 +2537,12 @@ impl Service {
     /// channels, and the frames from the wire, are not looked at: a hash
     /// of every byte that comes by would cost more than it gives.)
     fn request_that_lives(&mut self, request: &[u8], handles: &[Handle], card: &Cards, now: u64, asker: Asker) {
-        if let Some(Err(deaths)) = self.crashes.as_mut().map(|crashes| crashes.begin(request)) {
-            println!("[net] a request it died serving {deaths} times: refused");
-            if let Some(&reply) = handles.first() {
-                answer(reply, &[protocol::BAD_REQUEST]);
-            }
-            for &extra in handles.iter().skip(1) {
-                let _ = taaj::close(extra);
-            }
-            return;
-        }
-        self.request(request, handles, card, now, asker);
-        if let Some(crashes) = self.crashes.as_mut() {
-            crashes.end();
+        // (The record's lock outermost: nothing else is held here, nor
+        // where a shard's thread takes it.)
+        let shared = Arc::clone(&self.shared);
+        let mut record = shared.crashes.lock();
+        if let Err(deaths) = servicefile::crashes::guarded(record.as_mut(), request, || self.request(request, handles, card, now, asker)) {
+            refuse_deadly(deaths, handles);
         }
     }
 
@@ -2934,6 +2955,12 @@ fn main() -> i64 {
         lost: (0..SHARDS).map(|_| AtomicU64::new(0)).collect(),
         loss: AtomicU8::new(0),
         frames_in: core::array::from_fn(|_| AtomicU64::new(0)),
+        crashes: taaj::sync::Mutex::new(taaj::crash_record().map(|(crashes, died)| {
+            if let Some((hash, deaths)) = died {
+                println!("[net] the last one died serving a request ({hash:016x}), its death number {deaths}");
+            }
+            crashes
+        })),
     });
     if shared.bells.len() < SHARDS {
         println!("[net] no channels for its threads' doorbells");
@@ -2978,12 +3005,6 @@ fn main() -> i64 {
         hot_slots: [None; HOTPLUGS],
         hosts: None,
         ending: false,
-        crashes: taaj::crash_record().map(|(crashes, died)| {
-            if let Some((hash, deaths)) = died {
-                println!("[net] the last one died serving a request ({hash:016x}), its death number {deaths}");
-            }
-            crashes
-        }),
     };
 
     service.stack.seed(secret);

@@ -2218,6 +2218,8 @@ The `ring` crate gains the second flag, `waiting`, on the consumer's cache line,
 - **The rings in the answer.** `TCP_CONNECT_RINGED` is answered `[OK, port]` with the rings' memory as its handle. The program takes them as given, as a program that answered `2` would; nothing about them goes on the channel, and nobody waits for an answer. Without memory for rings, the answer comes without a handle, and the stream uses messages.
 - **Accepted with their rings.** A listener asked for with `TCP_LISTEN_RINGED` gets each connection with its rings as a second handle. It may say `[LISTENER_ACCEPT, count]` for up to `ACCEPT_AHEAD_MAX` connections at once, but `taaj::net` asks for one at a time: a connection handed over early is one the stack took off its queue of those waiting, so asking ahead would make more connections than the listener's backlog lets wait.
 
+Requests on a connector are under K148's crash guard as the request channels' are: the record of the request in hand is shared by the threads behind one lock, and each request is served through `servicefile::crashes::guarded`. After a restart a program's connector is gone with the old process; its next connect finds it closed, asks the old way, and asks for a new connector the time after.
+
 A service from before these answers `BAD_REQUEST` to `TCP_CONNECTOR` and `TCP_LISTEN_RINGED`, and `taaj::net` then asks as before. A program from before them is served as it was.
 
 **Reading.** `take` brings in whatever has come: a record, or, with the ring empty, a message after saying it sleeps. It leaves the flag set when nothing comes, so that `poll`, which waits on the channel next, is woken by the service's doorbell:

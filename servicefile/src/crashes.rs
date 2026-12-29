@@ -92,6 +92,28 @@ pub fn forgive(words: &mut [u64; WORDS]) {
     }
 }
 
+/// `serve`, for `request`, under the record (`begin`, then `end` once
+/// it has returned): Err(deaths), unserved, if the request died with the
+/// service REFUSED_AFTER times. Without a record, served. For a service
+/// whose requests come in on more than one way (net-fast-4: the network
+/// service's request channels, and each shard's thread's connector),
+/// every way through this, with the record behind one lock held around
+/// it: the record has one request in hand, so one at a time - and the
+/// same bytes are the same request whichever way they came (another
+/// form of the same question, as TCP_CONNECT for TCP_CONNECT_RINGED, is
+/// another request, counted on its own).
+pub fn guarded<R>(record: Option<&mut Crashes<'_>>, request: &[u8], serve: impl FnOnce() -> R) -> Result<R, u64> {
+    match record {
+        None => Ok(serve()),
+        Some(crashes) => {
+            crashes.begin(request)?;
+            let served = serve();
+            crashes.end();
+            Ok(served)
+        }
+    }
+}
+
 /// A service's record, in memory that outlives the process.
 pub struct Crashes<'a> {
     words: &'a mut [u64; WORDS],

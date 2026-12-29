@@ -22,6 +22,9 @@ The driver stays its own process and IBPB stays on (the user's decisions).
 - **The rings in the answer.** `TCP_CONNECT_RINGED` is answered `[OK, port]` with the rings' memory as its handle. The program takes them as given, as one that answered `[STREAM_RINGS, 2]`. No message for them goes on the channel, and no answer is waited for. That saves a send and a receive on each side, and a wake of the shard's thread. Without memory for rings, the answer comes without a handle, and the stream is in messages.
 - **Accepted with their rings.** A listener asked for with `TCP_LISTEN_RINGED` gets each connection with its rings as a second handle, taken as given, so the STREAM_RINGS message and its answer are gone on that side too. The listener may say `[LISTENER_ACCEPT, count]` for up to ACCEPT_AHEAD_MAX (16) at once, as Linux's accept queue holds connections made before the program takes them. But `taaj::net` asks for one at a time (bug 4): a connection handed over early is one the stack took off its queue of those waiting, so more would be made than the listener's backlog lets wait.
 - **Old and new.** A service from before these answers `BAD_REQUEST` to `TCP_CONNECTOR` and to `TCP_LISTEN_RINGED`, and `taaj::net` then asks as before (for the connector, it remembers the refusal). A program from before them is served as it was. A ringed listener is kept over a restart (K59); its hold entry is a byte longer, six bytes.
+- **K148's crash guard on the connector too.** The record of the request in hand (`servicefile::crashes`) has one slot, and the shards' threads now serve requests beside the control thread. The record moved into what the threads share, behind one lock. Each request on a request channel and each request on a connector is served through `servicefile::crashes::guarded` with that lock held. A request the service died serving twice is refused (`BAD_REQUEST`, its other handles closed) on either way.
+  - After a restart, a program's connector is closed with the old process. Its next connect finds it gone (PeerClosed), asks the old way, and asks for a new connector the time after. A connect in flight when it died has its answer channel closed with the old process, so `finish_by`'s receive ends with an error, not a wait (by the code; not tested).
+  - `netsurvive` (tcp64-test) checks this: two connections after the service died twice, one after the other, neither waiting, the first finding the kept connector gone.
 - **One way to connect.** `tcp_connect` is now `tcp_connect_start` and a wait for its answer, so the blocking connect and the non-blocking one (libc's) take one way.
 
 ## Polling the card (NAPI): measured, and not kept
@@ -62,7 +65,11 @@ On the tap (`netbench-tap64`'s setup), 256 MiB per run. net-fast-3, this branch 
 - **Connections are still well behind Linux.** What is left per connection is the wakes across three processes: the card's interrupt to nic, nic to net, net to the program. On top of that come the end-of-stream records and the unmapping at close. Cutting those needs the driver in net's process, which the user has ruled out, or fewer messages at close.
 - **NAPI polling:** measured and dropped (above). Adaptive interrupt coalescing was not tried: an index set a few frames ahead of the driver (`used_event`), with a timer, would hold the same acknowledgements back.
 - **One shard per program:** all of a program's connections are on the shard whose connector it was given, as with SO_REUSEPORT. Before, each connection went to the least-loaded shard. This matters only with several shards (TAAJ_NET_SHARDS; one by default).
-- **K148's crash guard** fingerprints only the control thread's requests. If a request on a connector crashed a shard's thread, it would not be refused after the restart. The connector's requests are fixed-length and decoded before use.
+- **K148, what the guard covers:**
+  - A connect ordered of a shard's thread (from the control thread, or a connector's port that landed on another shard) is made there outside the guard, as before this branch: the guard covered the order, not the making.
+  - A death in unguarded code (a frame, a stream) is blamed on whatever request is in hand, which can now be a connector's as well as the control thread's. Likewise, a watchdog stop while its INFO ping waits for the lock behind a slow connector connect blames the connect, which is then not forgiven.
+  - TCP_CONNECT_RINGED and its fallback TCP_CONNECT are different bytes, so a destination that kills the service is refused after three deaths, not two (within init's restarts).
+  - A slow control request (HOSTS reading `/etc/hosts` through the files service, up to its 1 s patience) holds the record's lock, so a shard's thread with a connect to serve waits for it, with that shard's connections.
 - **Accept queue:** asking for several connections at once is in the protocol but unused (bug 4). Doing it right needs libc's `listen` backlog passed on, so that the connections handed over and those waiting count together. Connections handed over but never accepted would end with a FIN when the listener goes, where Linux sends a RST.
 - **An older service** does not take back a ringed listener's six-byte hold entry. That matters only when a newer service is replaced by an older one.
 
@@ -77,14 +84,16 @@ On the tap (`netbench-tap64`'s setup), 256 MiB per run. net-fast-3, this branch 
    - The shard's port search could start from stale tables.
    - The port-start arithmetic wrapped (moot after bug 2).
 4. **Asking for 8 connections at once broke the listen backlog.** cnet's `self` test (in tcp64-test) fills a listener's queue and expects the next connection to stay unmade. With 8 asked for ahead, the stack handed connections over and made the next one. `taaj::net` now asks for one at a time.
+5. **Review of the K148 change:** `netsurvive`'s new step never met a dead connector: step 4 had already dropped it, and nothing asked for a new one before the deaths. Step 4 now makes a second connection, which keeps a new connector.
 
 ## Tests
 
 - `net` host tests: 227 and 13 pass, among them the new `a_claimed_port_is_set_aside_at_once_and_lands_on_the_shard_asked`.
 - abi's encoding test covers the ringed connect: both kinds of address, port 0 and wrong lengths.
 - `make idl-check` passes.
+- servicefile host tests: 74 and 9 pass, among them the new `a_request_that_kills_the_service_on_another_way_in_is_guarded_the_same` (a request that dies on the second way is counted, then refused unserved; the others still served).
 - The 20 network boots all pass on the final code: net64, tcp64, kill64, netescape64, netstress64, virtio-modern64, prt64, sshd64, http64, iommu64, e1000-64-tcp, netdebug64, netdebug-cards64, netbench-parallel64, quickboot64, boot64, netbench64, aarch64-net, riscv64-net and netbench-tap64. `niccheck`: 1192 checks and 9 restart checks, all passed.
-- An independent review: round 1's findings are in Bugs 3 and Not done; round 2 was clean.
+- An independent review: round 1's findings are in Bugs 3 and Not done; round 2 was clean. The K148 change had a review of its own: round 1's test finding is Bug 5, its risks are under Not done; round 2 found only wording, fixed.
 
 ## Testing note
 
