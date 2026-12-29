@@ -552,6 +552,9 @@ pub struct Shared {
 /// The most files mapped shared at once: each holds a channel and a port
 /// binding.
 pub const SHARED_MAX: usize = 64;
+/// The places a new read-only object leaves for writable mappings
+/// (`Shared::room_for_read_only_object`, fs-pages-2).
+pub const READ_ONLY_RESERVE: usize = 16;
 
 /// How far past a file's end (rounded up to a page) a shared mapping may
 /// reach (the fourth review): its object's lists cost the service kernel
@@ -727,6 +730,45 @@ impl Shared {
     /// channel and a binding until its last mapping goes.
     pub fn room_for_object(&self) -> bool {
         self.files.iter().filter(|file| !file.detached).count() < SHARED_MAX && self.files.len() < OBJECTS_MAX
+    }
+
+    /// Room for a new object asked only to read (fs-pages-2: libc's
+    /// read() asks for one at a descriptor's second read): only while
+    /// READ_ONLY_RESERVE places are left after it - a program reading
+    /// many files never takes the last places from a writable mapping,
+    /// which has no other way to be shared.
+    pub fn room_for_read_only_object(&self) -> bool {
+        let live = self.files.iter().filter(|file| !file.detached).count();
+        live + READ_ONLY_RESERVE < SHARED_MAX && self.files.len() + READ_ONLY_RESERVE < OBJECTS_MAX
+    }
+
+    /// Every page there of every object only ever read through dropped
+    /// (fs-pages-2), when anything may have changed (`all` marked: a
+    /// failed commit, a roll back): a held write a failed commit lost
+    /// was put into the pages when it was served, and they would show it
+    /// to a read after. Their next touch reads the store. A page kept
+    /// (moving) is on its way out already: a read-only object's pages
+    /// are never dirty. Returns how many went.
+    pub fn drop_read_only_pages(&mut self, kernel: &mut impl Kernel) -> u64 {
+        let mut dropped = 0;
+        for index in 0..self.files.len() {
+            let file = &self.files[index];
+            if file.writable || file.detached || file.resident == 0 {
+                continue;
+            }
+            let object = file.object;
+            for page in 0..file.pages {
+                if !self.files[index].is_present(page) {
+                    continue;
+                }
+                if kernel.drop_clean(object, page * self.page) == Evict::Evicted {
+                    self.files[index].gone(page);
+                    self.files[index].forget_guards(page);
+                    dropped += 1;
+                }
+            }
+        }
+        dropped
     }
 
     pub fn index_of(&self, id: u64) -> Option<usize> {
@@ -2502,6 +2544,50 @@ mod tests {
         assert_eq!(shared.pinned(), vec!["w"]);
         shared.files[1].detached = true;
         assert!(shared.pinned().is_empty(), "detached: written to nothing more");
+    }
+
+
+    /// fs-pages-2: a read-only object's pages are dropped when anything
+    /// may have changed; a writable or detached one's are left; a page
+    /// the kernel keeps (moving) stays counted.
+    #[test]
+    fn read_only_pages_dropped_fs_pages_2() {
+        let mut shared = Shared::new(PAGE);
+        let mut kernel = Kernel::default();
+        for (id, path, handle) in [(1, "r", 7), (2, "w", 8), (3, "d", 9)] {
+            shared.files.push(SharedFile::new(id, path, handle, 3));
+            let index = shared.files.len() - 1;
+            for page in 0..2 {
+                super::Kernel::supply_page(&mut kernel, handle, page * PAGE, &[1u8; PAGE as usize]);
+                shared.files[index].supplied(page);
+            }
+        }
+        shared.give_writable(1, true);
+        shared.files[2].detached = true;
+        kernel.object(7).moving.insert(1, 1);
+        assert_eq!(shared.drop_read_only_pages(&mut kernel), 1, "page 0 of r; page 1 moving");
+        assert!(!shared.files[0].is_present(0) && shared.files[0].is_present(1));
+        assert_eq!(shared.files[0].resident, 1);
+        assert_eq!(shared.files[1].resident, 2, "a writable object's pages stay");
+        assert_eq!(shared.files[2].resident, 2, "a detached one's stay");
+        assert!(!kernel.object(7).there.contains_key(&0) && kernel.object(8).there.contains_key(&0));
+        assert_eq!(shared.drop_read_only_pages(&mut kernel), 0, "nothing more to drop");
+    }
+
+    /// fs-pages-2: a read-only object leaves READ_ONLY_RESERVE places.
+    #[test]
+    fn read_only_objects_leave_places_fs_pages_2() {
+        let mut shared = Shared::new(PAGE);
+        let last = SHARED_MAX - READ_ONLY_RESERVE - 1;
+        for id in 0..last as u64 {
+            shared.files.push(SharedFile::new(id + 1, "f", id, 1));
+        }
+        assert!(shared.room_for_read_only_object() && shared.room_for_object());
+        shared.files.push(SharedFile::new(1000, "g", 1000, 1));
+        assert!(!shared.room_for_read_only_object(), "the reserve is reached");
+        assert!(shared.room_for_object(), "a writable mapping still finds a place");
+        shared.files[0].detached = true;
+        assert!(shared.room_for_read_only_object(), "a detached one counts only within OBJECTS_MAX");
     }
 
 }

@@ -1667,6 +1667,13 @@ pub trait Store {
     fn changes(&self) -> Option<u64> {
         None
     }
+    /// The number of the last change that may have changed anything
+    /// (`changes::Table`'s `all`), 0 for a store whose changes are not
+    /// marked: the service drops what read-only shared objects hold when
+    /// it moves (fs-pages-2).
+    fn all_changed_at(&self) -> u64 {
+        0
+    }
     /// A change of `path` about to be made by the request now served
     /// (an OPEN that may make or empty it): marked now, once, and not
     /// again for that path until `mark_ahead(None)`, which the serve loop

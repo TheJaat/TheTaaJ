@@ -2296,7 +2296,9 @@ impl Opened {
     /// `path`: a plain file with one name, or nothing.
     fn of(root: &Arc<PrivateRoot>, table: fileserver::changes::Table, path: &str, tag: u64, payload: &[u8]) -> Option<Box<Opened>> {
         let (kind, size) = protocol::stat(payload)?;
-        if !fileserver::changes::shares_reads(kind, protocol::meta(payload).links) {
+        // Without its metadata the answer says nothing of its names
+        // (`meta` would say one): not kept, as `Answers::keep` keeps none.
+        if payload.len() < protocol::STAT_SIZE_META || !fileserver::changes::shares_reads(kind, protocol::meta(payload).links) {
             return None;
         }
         Some(Box::new(Opened { _root: Arc::clone(root), table, path: String::from(path), tag, size }))
@@ -3058,12 +3060,6 @@ impl File {
         Ok(taken)
     }
 
-    /// `read_at`, a big read through `window` (fread-big-1): up to a
-    /// message is a READ, as `read_at`; more is one READ_INTO_AT of up to
-    /// READ_INTO_MAX bytes into the window, then copied to `out`. Returns
-    /// how many came - fewer at the end of the file, and no more than
-    /// READ_INTO_MAX: a caller wanting more asks again. A service that
-    /// does not know READ_INTO_AT is read with READs from then on.
     /// A read answered with no message (fs-pages-2), or None: ask the
     /// service. While nothing about the file changed since its OPEN was
     /// answered (`Opened::still`), a read at or past the size it was
@@ -3075,7 +3071,8 @@ impl File {
     /// program. The table is looked at again after the copy: a change
     /// marked meanwhile may have torn it, and the read is asked instead,
     /// as from then on (seqlock-style; the service marks before it
-    /// changes).
+    /// changes). Asked too, as from then on, once the file's channel is
+    /// found closed or a copy failed.
     pub fn read_shared(&self, offset: u64, out: &mut [u8], share: &mut ReadShare) -> Option<usize> {
         if share.off || out.is_empty() {
             return None;
@@ -3084,7 +3081,13 @@ impl File {
             share.off = true;
             return None;
         };
-        if !opened.still() {
+        // The table, and the file's channel: a service that ended takes
+        // its table's marks with it, and one started again with no hold
+        // makes a new table this one never hears of - its channel closed
+        // says so (between requests nothing waits on it: ready means the
+        // service that made it ended, or a late answer came - asked
+        // either way, as `PrivateRoot::get` does for the root).
+        if !opened.still() || !matches!(crate::poll(&[self.channel]), Ok(None)) {
             share.turn_off();
             return None;
         }
@@ -3115,7 +3118,11 @@ impl File {
         let mut done = 0;
         while done < n {
             let piece = (n - done).min(abi::MEMORY_COPY_MAX as usize);
+            // A page the service cannot give, or not in time: this read
+            // and every later one asked of it (the review: a busy service
+            // or a lost page would make each read wait first).
             if crate::memory_read_until(share.object, offset + done as u64, &mut out[done..done + piece], deadline).is_err() {
+                share.turn_off();
                 return None;
             }
             done += piece;
@@ -3127,6 +3134,12 @@ impl File {
         Some(n)
     }
 
+    /// `read_at`, a big read through `window` (fread-big-1): up to a
+    /// message is a READ, as `read_at`; more is one READ_INTO_AT of up to
+    /// READ_INTO_MAX bytes into the window, then copied to `out`. Returns
+    /// how many came - fewer at the end of the file, and no more than
+    /// READ_INTO_MAX: a caller wanting more asks again. A service that
+    /// does not know READ_INTO_AT is read with READs from then on.
     pub fn read_at_with(&self, offset: u64, out: &mut [u8], window: &mut ReadWindow) -> Result<usize, FileError> {
         if out.len() <= protocol::READ_MAX || window.known == Some(false) {
             return self.read_at(offset, out);

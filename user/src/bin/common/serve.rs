@@ -1291,7 +1291,7 @@ fn map_shared(
             // nothing until touched, and its pages make room for
             // themselves (`Shared::fill`). Past SHARED_MAX objects of files
             // (or OBJECTS_MAX in all) the client copies, as before.
-            if !shared.room_for_object() {
+            if !shared.room_for_object() || (!target.write && !shared.room_for_read_only_object()) {
                 return refused(reply, Status::Busy);
             }
             let id = shared.next_id();
@@ -1768,6 +1768,9 @@ struct Service<'a, S: Store> {
     shared: fileserver::shared::Shared,
     /// Whether paths were pinned for it (`shared_pins`) at the last look.
     pinned: bool,
+    /// The store's `all` as it was at the last request (fs-pages-2):
+    /// when it moves, what read-only shared objects hold is dropped.
+    all_seen: u64,
     shared_touch: Option<SharedTouch>,
     /// When the shared files that linger were last tried (`shared_lingering`).
     linger_tried: u64,
@@ -2277,6 +2280,7 @@ pub fn serve_extra<'a, S: Store>(
         pagers: Pagers::new(),
         shared: fileserver::shared::Shared::new(taaj::page_size()),
         pinned: false,
+        all_seen: 0,
         shared_touch: None,
         linger_tried: 0,
         // Watching starts once the port is there, below.
@@ -3493,6 +3497,16 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         shared_follow(&service.nodes, &mut service.shared);
         shared_pins(service.store, &service.shared);
         service.pinned = !service.shared.is_empty();
+    }
+    // Anything may have changed since the last request (`all` marked: a
+    // failed commit that lost held writes, a roll back): what read-only
+    // shared objects hold is dropped before this one is served, and
+    // read from the store again (fs-pages-2). A reader holding a tag from
+    // before sees the mark and asks.
+    let all = service.store.all_changed_at();
+    if all != service.all_seen {
+        service.all_seen = all;
+        service.shared.drop_read_only_pages(&mut KernelCalls);
     }
     match key & KIND {
         // A waiting lock's answer channel: closed by its client (EINTR,

@@ -212,6 +212,12 @@ impl Table {
     }
 
     /// How many changes there have been: a kept answer's tag.
+    /// `all`: the number of the last change that may have changed
+    /// anything.
+    pub fn all(&self) -> u64 {
+        self.word(W_ALL).load(Ordering::Acquire)
+    }
+
     pub fn seq(&self) -> u64 {
         self.word(W_SEQ).load(Ordering::Acquire)
     }
@@ -838,6 +844,9 @@ impl<S: Store> Store for Marked<S> {
     }
     fn changes(&self) -> Option<u64> {
         self.handle.filter(|_| self.table.is_some())
+    }
+    fn all_changed_at(&self) -> u64 {
+        self.table.map_or(0, |table| table.all())
     }
     fn pin_changes(&mut self, paths: &[&str]) {
         let Some(table) = self.table else { return };
