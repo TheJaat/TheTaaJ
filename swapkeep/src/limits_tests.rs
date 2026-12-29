@@ -217,11 +217,18 @@ fn a_full_disk_gives_back_takes_no_piece_and_ends_when_written_or_freed() {
 /// again at half.
 #[test]
 fn pages_kept_stop_at_the_cap_and_reading_starts_again_at_half() {
-    assert_eq!(kept::max_pages(4096, 64), 4096, "16 MiB of 4 KiB pages");
+    assert_eq!(kept::max_pages(4096, 64), 256, "1 MiB of 4 KiB pages");
     assert_eq!(kept::max_pages(65536, 64), 256);
     assert_eq!(kept::max_pages(65536, 128), 512, "four batches at least");
-    assert_eq!(kept::max_pages(16384, 64), 1024);
+    assert_eq!(kept::max_pages(16384, 64), 256);
     assert!(kept::max_pages(4096, 64) > 64, "a working disk's batch never meets it");
+    // swapd's own batches (BATCH_BYTES, 256 KiB): four, 1 MiB, in every
+    // page size.
+    for page in [4096u64, 16384, 65536] {
+        let batch = (256 << 10) / page as usize;
+        assert_eq!(kept::max_pages(page, batch), 4 * batch, "{page}-byte pages");
+        assert_eq!(kept::max_pages(page, batch) as u64 * page, 1 << 20);
+    }
 
     let mut k = Kept::new(8);
     // The kernel's side: each read STORE adds a page while give-backs
