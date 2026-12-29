@@ -296,6 +296,19 @@ impl Trusted {
     /// Backspace as 0x08 or 0x7F, Escape as 0x1B), at `now` (ms, any
     /// clock that only goes forward: the waits are counted on it).
     pub fn key(&mut self, byte: u8, now: u64) -> Outcome {
+        self.key_kept(byte, now, &mut |_, _| {})
+    }
+
+    /// `key`, with a passphrase being chosen made crash-safe (gaps-1, as
+    /// `locking` makes a lock): the second Enter that sets a passphrase
+    /// hands `keep` what a display started again needs to come back
+    /// locked with it - locked, the new salt's hash - and only then is
+    /// the passphrase set and the screen locked. A display that stops
+    /// after that Enter comes back locked with the passphrase just typed
+    /// twice, never unlocked with none (power-watch-1 left that instant
+    /// open: the hash did not exist before the Enter, and was kept only
+    /// after `Set`). `keep` is called for nothing else.
+    pub fn key_kept(&mut self, byte: u8, now: u64, keep: &mut dyn FnMut(&Trusted, &[u8; 50])) -> Outcome {
         match (self.screen, byte) {
             (Screen::None, _) => Outcome::Nothing,
             // With the log-in's answer on its way, no key does anything:
@@ -336,7 +349,7 @@ impl Trusted {
                 self.typed.pop();
                 Outcome::Changed
             }
-            (_, b'\n' | b'\r') => self.enter(now),
+            (_, b'\n' | b'\r') => self.enter(now, keep),
             (_, byte) if byte >= 0x20 && self.typed.len() < PASSPHRASE_MAX => {
                 self.typed.push(byte);
                 Outcome::Changed
@@ -345,7 +358,7 @@ impl Trusted {
         }
     }
 
-    fn enter(&mut self, now: u64) -> Outcome {
+    fn enter(&mut self, now: u64, keep: &mut dyn FnMut(&Trusted, &[u8; 50])) -> Outcome {
         if self.screen == Screen::Locked {
             // Too soon after a wrong one: not checked, and gone - a guess
             // typed during the wait is not kept for its end.
@@ -377,6 +390,14 @@ impl Trusted {
             }
             Screen::Choosing { again: true } => {
                 if self.first.take() == Some(hashed) {
+                    // Kept first: locked, with the passphrase about to be
+                    // set (`key_kept`).
+                    let mut bytes = [0u8; 50];
+                    bytes[0] = 1;
+                    bytes[1] = 1;
+                    bytes[2..18].copy_from_slice(&self.salt);
+                    bytes[18..50].copy_from_slice(&hashed);
+                    keep(self, &bytes);
                     self.lock = Some(hashed);
                     self.screen = Screen::Locked;
                     Outcome::Set
@@ -1362,5 +1383,43 @@ mod tests {
             }
             assert!(!t.locked());
         }
+    }
+
+    #[test]
+    fn a_passphrase_chosen_is_kept_before_it_is_set() {
+        let mut t = Trusted::new([5; 16], hash);
+        let mut seen: Vec<(bool, Option<[u8; 32]>, [u8; 50])> = Vec::new();
+        t.attention();
+        t.key(b'l', 0);
+        assert_eq!(t.screen(), Screen::Choosing { again: false });
+        // Typing, the first Enter, a second that differs, Escape: nothing kept.
+        for &b in b"abc\nabd\n" {
+            t.key_kept(b, 0, &mut |t, bytes| seen.push((t.locked(), t.lock, *bytes)));
+        }
+        assert_eq!(t.screen(), Screen::Choosing { again: false }, "a mismatch chooses again");
+        assert!(seen.is_empty(), "kept though nothing was set");
+        // The same twice: kept once, before the passphrase was set or the
+        // screen locked, as the lock will keep it.
+        let mut outcome = Outcome::Nothing;
+        for &b in b"abc\nabc\n" {
+            outcome = t.key_kept(b, 0, &mut |t, bytes| seen.push((t.locked(), t.lock, *bytes)));
+        }
+        assert_eq!(outcome, Outcome::Set);
+        assert_eq!(seen.len(), 1, "kept once");
+        assert!(!seen[0].0, "kept after the screen locked");
+        assert_eq!(seen[0].1, None, "kept after the passphrase was set");
+        assert_eq!(seen[0].2, t.kept(), "kept other than the lock keeps");
+        // A display started from what was kept: locked, and the new
+        // passphrase opens it - nothing else does.
+        let mut again = Trusted::new([9; 16], hash);
+        assert!(again.restore(&seen[0].2, false), "a display started from it is not locked");
+        for &b in b"abd\n" {
+            again.key(b, 0);
+        }
+        assert!(again.locked(), "another passphrase opened it");
+        for &b in b"abc\n" {
+            again.key(b, 10_000);
+        }
+        assert!(!again.locked(), "the passphrase chosen does not open it");
     }
 }
