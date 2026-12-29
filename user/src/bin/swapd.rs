@@ -75,7 +75,7 @@ use alloc::vec::Vec;
 use crypto::{Chosen, Suite};
 use protocols::swap;
 use swapkeep::pending::Waiting;
-use taaj::files::{FileError, Files, Status};
+use taaj::files::{FileError, Files, ReadWindow, Status};
 use taaj::{println, Handle};
 
 taaj::program!(main);
@@ -237,8 +237,16 @@ fn may_pass(error: FileError) -> bool {
 /// the one program that touches it is ended, said why (`lose`, K294),
 /// where zeros would be its memory changed without a word - and swapd goes on serving
 /// every other (a review of the M5 stack: one bad block stopped swapd).
-fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut [u8], waiting: Option<&[u8]>) {
+///
+/// `more` pages after it are read with it, in one READ_INTO_AT into
+/// `ahead`'s buffer, if `ahead` is given (swap-readahead-1): returns how
+/// many of them came - their bytes after the page's in the buffer, for
+/// `give_ahead` - once the page itself was given. 0 if none: a read
+/// ahead that fails is passed over, and the page read as before.
+#[allow(clippy::too_many_arguments)]
+fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut [u8], waiting: Option<&[u8]>, more: u64, ahead: Option<&mut Ahead>) -> u64 {
     page.fill(0);
+    let mut read_ahead = 0;
     let n = offset / page.len() as u64;
     if let Some(bytes) = waiting.filter(|_| object.is_stored(n)) {
         page.copy_from_slice(bytes);
@@ -246,12 +254,37 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
             // Lost, said (K294) - not zeros, as for one read back from
             // the file (the review of k294-1: this path still gave zeros).
             lose(object, offset, "is not as it was kept, waiting to be written (its check failed)");
-            return;
+            return 0;
         }
     } else if object.is_stored(n) {
         let mut at = 0;
-        let mut said = false;
+        // From before the read ahead: a file service that hangs costs a
+        // FILL READ_PATIENCE_TICKS in all, read ahead or not.
         let since = taaj::ticks();
+        if let Some(ahead) = ahead {
+            let size = page.len();
+            let want = (1 + more as usize) * size;
+            match files.read_from_with(FILE, object.at + offset, &mut ahead.buffer[..want], &mut ahead.window) {
+                Ok(got) if got >= size => {
+                    ahead.worked = true;
+                    page.copy_from_slice(&ahead.buffer[..size]);
+                    at = size;
+                    read_ahead = (got / size - 1) as u64;
+                }
+                // Short, or not read: the page alone, as before.
+                Ok(_) => {}
+                // Refused by a service that does not know READ_INTO_AT: on
+                // the first try only - after one has worked, a refusal
+                // is a passing one (its memory short) and the next FILL
+                // tries again (the review of swap-readahead-1).
+                Err(FileError::Refused(Status::BadRequest | Status::NotSupported)) if !ahead.worked => {
+                    println!("[swapd] the file service reads no more than a message at a time: no page read ahead");
+                    ahead.on = false;
+                }
+                Err(_) => {}
+            }
+        }
+        let mut said = false;
         while at < page.len() {
             let mut got = 0;
             let read = files.read_from(FILE, object.at + offset + at as u64, |piece| {
@@ -266,7 +299,7 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
                 // memory is never changed without a word.
                 Ok(_) => {
                     lose(object, offset, "is not there");
-                    return;
+                    return 0;
                 }
                 Err(error) if may_pass(error) && taaj::ticks().saturating_sub(since) < READ_PATIENCE_TICKS => {
                     if !said {
@@ -277,7 +310,7 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
                 }
                 Err(error) => {
                     lose(object, offset, &alloc::format!("cannot be read ({})", error.describe()));
-                    return;
+                    return 0;
                 }
             }
         }
@@ -287,7 +320,7 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
             // read is, and said so - its toucher ended (K294), where
             // before it was given zeros and ran on with them.
             lose(object, offset, "is not as it was written (its check failed)");
-            return;
+            return 0;
         }
     }
     // Once. Refused for want of memory (the program's limit, or no
@@ -298,11 +331,62 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
     // pager channel FILLs for its own pieces, at its own limit, to make
     // swapd do so (a review of supply-limit-1).
     match taaj::memory_supply(object.memory, offset, page) {
+        // Given: its neighbours read with it are given next.
+        Ok(()) => read_ahead,
         // PeerClosed: the object has gone - its program ended, and with
         // it every mapping (swap-restart-1: swapd's handle no longer
         // keeps it). Nobody waits for the page; the session ends next.
-        Ok(()) | Err(taaj::Error::OutOfMemory | taaj::Error::PeerClosed) => {}
-        Err(error) => println!("[swapd] a page not given: {error:?}"),
+        // Memory short or the program at its limit: no guesses either.
+        Err(taaj::Error::OutOfMemory | taaj::Error::PeerClosed) => 0,
+        Err(error) => {
+            println!("[swapd] a page not given: {error:?}");
+            0
+        }
+    }
+}
+
+/// The `read` pages after page `n` that `fill` read with it
+/// (swap-readahead-1), given back to their object from `ahead`'s buffer
+/// as pages read ahead: each taken only if swapd has read the latest
+/// STORE of it (its count is the kernel's) and it is not there, and only
+/// into a spare frame - the first the kernel will not take now ends it.
+/// A page taken is its object's again: swapd's copy is dropped, as for a
+/// page given back (K288), and a FILL of it already sent is passed over.
+/// One whose check fails is left: a FILL of it says it lost (K294).
+fn give_ahead(sealer: &Sealer, object: &mut Object, n: u64, read: u64, ahead: &mut Ahead, page: &mut [u8]) {
+    let size = page.len();
+    let mut taken = 0;
+    for m in n + 1..=n + read {
+        let from = (m - n) as usize * size;
+        page.copy_from_slice(&ahead.buffer[from..from + size]);
+        let offset = m * size as u64;
+        if !sealer.open(object.at + offset, page, &object.seals[m as usize]) {
+            break;
+        }
+        let answer = taaj::memory_give_back_ahead(object.memory, offset, page, object.counts.stores(m));
+        crypto::ct::wipe(page);
+        match answer {
+            Ok(taaj::Ahead::Taken) => {
+                object.mark(m, false);
+                object.counts.given_back(m);
+                taken += 1;
+            }
+            Ok(taaj::Ahead::Stale) => {}
+            // A kernel before swap-readahead-1.
+            Err(taaj::Error::InvalidArgument) => {
+                println!("[swapd] the kernel takes no page read ahead: none read ahead from now on");
+                ahead.on = false;
+                break;
+            }
+            // Memory short, the program at its limit, or gone.
+            Ok(taaj::Ahead::NotNow) | Err(_) => break,
+        }
+    }
+    crypto::ct::wipe(page);
+    let before = ahead.taken;
+    ahead.taken += taken;
+    if before.leading_zeros() != ahead.taken.leading_zeros() {
+        println!("[swapd] {} pages read ahead and taken so far", ahead.taken);
     }
 }
 
@@ -513,6 +597,34 @@ struct Keeper {
     /// again under the cap (`Kept::room`) - not for a give-back or a
     /// drop, which stay at half (mail 492).
     took: bool,
+    /// Read-ahead (swap-readahead-1): a FILL's page and up to
+    /// `swapkeep::AHEAD_MOST` after it, read in one READ_INTO_AT through
+    /// `window` into `ahead`.
+    ahead: Ahead,
+}
+
+/// The window read-ahead reads through, made now - at the start, as
+/// swapd's other memory is (swap-margin-1) - not at a FILL, when memory
+/// is short (the review of swap-readahead-1).
+fn ahead_window(page_size: u64) -> ReadWindow {
+    let mut window = ReadWindow::new();
+    let _ = window.reserve(((1 + swapkeep::AHEAD_MOST) * page_size) as usize);
+    window
+}
+
+/// swapd's read-ahead (swap-readahead-1).
+struct Ahead {
+    /// Off once the kernel (before swap-readahead-1) or the file service
+    /// (no READ_INTO_AT) said it does not know it.
+    on: bool,
+    /// Whether a read ahead has come back yet: the file service knows
+    /// READ_INTO_AT.
+    worked: bool,
+    buffer: Vec<u8>,
+    window: ReadWindow,
+    /// Pages read ahead and taken, all told: said at each power of two
+    /// passed.
+    taken: u64,
 }
 
 impl Keeper {
@@ -604,7 +716,25 @@ impl Keeper {
                             // (a page kept twice waits twice; the later is
                             // the one written last).
                             let at = object.at + offset;
-                            fill(&self.files, &self.sealer, object, offset, &mut self.page, self.pending.latest(at));
+                            let waiting = self.pending.latest(at);
+                            // Its neighbours after it, read with it in one
+                            // go (swap-readahead-1): only for a page read
+                            // from the file, and only those whose latest
+                            // bytes are there - none waiting to be written.
+                            let n = offset / page_size;
+                            let pending = &self.pending;
+                            let more = if self.ahead.on && waiting.is_none() && object.is_stored(n) {
+                                swapkeep::ahead(n, object.pages, swapkeep::AHEAD_MOST, |m| {
+                                    object.is_stored(m) && object.counts.fill_wanted(m) && pending.latest(object.at + m * page_size).is_none()
+                                })
+                            } else {
+                                0
+                            };
+                            let ahead = (more > 0).then_some(&mut self.ahead);
+                            let read = fill(&self.files, &self.sealer, object, offset, &mut self.page, waiting, more, ahead);
+                            if read > 0 {
+                                give_ahead(&self.sealer, object, n, read, &mut self.ahead, &mut self.page);
+                            }
                         }
                         // The STOREs kept are not left waiting for ever
                         // behind page-ins (`swapkeep::order`).
@@ -890,6 +1020,7 @@ fn main() -> i64 {
         turn_until: 0,
         wrote_this_turn: false,
         took: false,
+        ahead: Ahead { on: true, worked: false, buffer: vec![0u8; ((1 + swapkeep::AHEAD_MOST) * page_size) as usize], window: ahead_window(page_size), taken: 0 },
     };
     println!("[swapd] ready: memory swapped to /{FILE}, up to {} MiB, each page encrypted with a key made at boot", limit >> 20);
     println!("[swapd] each program may keep {} MiB of it ({share}% of the file, {} MiB at most), in all its sessions", budget >> 20, cap >> 20);

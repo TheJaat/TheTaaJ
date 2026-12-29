@@ -105,6 +105,11 @@ struct World {
     /// STORE read (kept).
     forgot: u32,
     forget_kept: u32,
+    /// swap-readahead-1: pages written to the file (the oldest waiting
+    /// first, as `Waiting::write`), a version each; FILLs read ahead.
+    file: Vec<u32>,
+    ahead: bool,
+    ahead_taken: u32,
 }
 
 impl World {
@@ -124,6 +129,22 @@ impl World {
             unsent: Vec::new(),
             forgot: 0,
             forget_kept: 0,
+            file: vec![0; pages],
+            ahead: false,
+            ahead_taken: 0,
+        }
+    }
+
+    /// With writes to the file and FILLs reading ahead (swap-readahead-1).
+    fn reading_ahead(pages: usize, seed: u64) -> World {
+        World { ahead: true, ..World::new(pages, seed) }
+    }
+
+    /// The disk takes the oldest page waiting.
+    fn disk_write(&mut self) {
+        if !self.pending.is_empty() {
+            let (n, version) = self.pending.remove(0);
+            self.file[n] = version;
         }
     }
 
@@ -216,6 +237,8 @@ impl World {
             }
             // swapd reads its channel.
             3 | 4 | 5 => self.swapd_read(),
+            // The disk takes a page, when there is one (swap-readahead-1).
+            _ if self.ahead && self.random(2) == 0 => self.disk_write(),
             // swapd gives back what waits.
             _ => self.swapd_give_back(),
         }
@@ -245,10 +268,32 @@ impl World {
                 }
                 let version = match self.pending.iter().rev().find(|&&(at, _)| at == n) {
                     Some(&(_, version)) if self.stored[n] => version,
+                    // Written: read back from the file.
+                    None if self.stored[n] => self.file[n],
                     // Never stored (or given back): zeros.
                     _ => 0,
                 };
                 self.supply(n, version);
+                if self.ahead {
+                    self.read_ahead(n);
+                }
+            }
+        }
+    }
+
+    /// swapd's read-ahead (swap-readahead-1): the run of written pages
+    /// after `n`, nothing of theirs waiting, given back from the file
+    /// with the STOREs swapd has read of each - as `fill_ahead`.
+    fn read_ahead(&mut self, n: usize) {
+        let run = ahead(n as u64, self.pages.len() as u64, AHEAD_MOST, |m| {
+            let m = m as usize;
+            self.stored[m] && self.counts.fill_wanted(m as u64) && !self.pending.iter().any(|&(at, _)| at == m)
+        });
+        for m in n + 1..=n + run as usize {
+            if self.kernel_give_back(m, self.file[m], self.counts.stores(m as u64)) == Answer::Taken {
+                self.counts.given_back(m as u64);
+                self.stored[m] = false;
+                self.ahead_taken += 1;
             }
         }
     }
@@ -285,7 +330,8 @@ impl World {
                 Page::Missing | Page::Asked => {
                     let sent = self.channel.iter().any(|m| matches!(m, Message::Store(at, v) if *at == n && *v == self.latest[n]));
                     let waiting = self.stored[n] && self.pending.iter().rev().find(|&&(at, _)| at == n).is_some_and(|&(_, v)| v == self.latest[n]);
-                    assert!(sent || waiting, "page {n}'s latest bytes are nowhere (seed {})", self.seed);
+                    let written = self.stored[n] && !self.pending.iter().any(|&(at, _)| at == n) && self.file[n] == self.latest[n];
+                    assert!(sent || waiting || written, "page {n}'s latest bytes are nowhere (seed {})", self.seed);
                 }
                 Page::Fresh => assert_eq!(self.latest[n], 0),
             }
@@ -339,4 +385,32 @@ fn pages_given_back_in_any_order_are_never_old_and_never_lost() {
     }
     // The give-back really happened, many times: not a test of nothing.
     assert!(taken > 10_000, "only {taken} pages given back");
+}
+
+#[test]
+fn the_run_read_ahead_stops_at_the_first_page_not_wanted_and_the_object_s_end() {
+    assert_eq!(ahead(0, 100, 8, |_| true), 8);
+    assert_eq!(ahead(95, 100, 8, |_| true), 4);
+    assert_eq!(ahead(99, 100, 8, |_| true), 0);
+    assert_eq!(ahead(10, 100, 8, |m| m != 13), 2);
+    assert_eq!(ahead(10, 100, 8, |m| m != 11), 0);
+    assert_eq!(ahead(u64::MAX - 1, u64::MAX, 8, |_| true), 0);
+    assert_eq!(ahead(0, 100, 0, |_| true), 0);
+}
+
+#[test]
+fn pages_read_ahead_are_never_old_and_never_lost() {
+    let (mut ahead_taken, mut taken) = (0, 0);
+    for seed in 1..=400u64 {
+        let mut world = World::reading_ahead(12, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        for _ in 0..3000 {
+            world.step();
+        }
+        drain(&mut world);
+        ahead_taken += world.ahead_taken;
+        taken += world.taken;
+    }
+    // Read ahead and given back, many times, beside the full disk's
+    // give-back: not a test of nothing.
+    assert!(ahead_taken > 3_000 && taken > 1_000, "{ahead_taken} read ahead, {taken} given back");
 }

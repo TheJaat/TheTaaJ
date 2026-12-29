@@ -1398,6 +1398,24 @@ impl Files {
         Ok(n)
     }
 
+    /// `read_from`, more than a message in one exchange (swap-readahead-1):
+    /// up to `out.len()` bytes of the file from `offset`, at most
+    /// protocol::READ_INTO_MAX, read with one READ_INTO_AT into `window`
+    /// and copied to `out`. Returns how many: fewer where the file ends.
+    /// A service that does not know READ_INTO_AT refuses it (BadRequest,
+    /// NotSupported): the caller reads with `read_from` instead.
+    pub fn read_from_with(&self, name: &str, offset: u64, out: &mut [u8], window: &mut ReadWindow) -> Result<usize, FileError> {
+        let length = out.len().min(protocol::READ_INTO_MAX);
+        window.ensure(length)?;
+        let (channel, sent, _) = self.route_for(protocol::READ_INTO_AT, offset, name);
+        let got = read_into_at(channel, self.patience, &sent, offset, window.memory, length)?;
+        // SAFETY: the window is at least `length` bytes, mapped to read;
+        // the service wrote its `got` bytes (at most `length`) and let
+        // the object go before it answered.
+        out[..got].copy_from_slice(unsafe { core::slice::from_raw_parts(window.base, got) });
+        Ok(got)
+    }
+
     /// Replaces the file's contents with `data`, creating it if needed.
     ///
     /// Data that fits one message goes in one request, WRITE_WHOLE: one
@@ -2204,6 +2222,13 @@ impl ReadWindow {
     /// How big the object is now: 0 before the first big read.
     pub fn size(&self) -> usize {
         self.size
+    }
+
+    /// At least `length` bytes (at most READ_INTO_MAX), made and mapped
+    /// now: a caller that must not make memory later (swapd, at its
+    /// start) makes it first.
+    pub fn reserve(&mut self, length: usize) -> Result<(), FileError> {
+        self.ensure(length.min(protocol::READ_INTO_MAX))
     }
 
     /// At least `length` bytes (at most READ_INTO_MAX), mapped to read.

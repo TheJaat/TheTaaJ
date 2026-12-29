@@ -120,6 +120,21 @@ impl Counts {
     }
 }
 
+/// Pages a FILL reads ahead at most (swap-readahead-1): its page's
+/// neighbours after it, read with it in one go - a heap is mostly
+/// touched in order, and a swapped one came back one read per page.
+pub const AHEAD_MOST: u64 = 8;
+
+/// How many pages after page `n` of an object of `pages` pages a FILL of
+/// it reads with it (swap-readahead-1): the run of pages from `n + 1`
+/// on, at most `most`, while `wanted` says each is one to read ahead -
+/// its latest bytes in the file, written (none waiting), and not given
+/// back since. The first that is not ends the run: one read, no gap.
+pub fn ahead(n: u64, pages: u64, most: u64, wanted: impl Fn(u64) -> bool) -> u64 {
+    let end = n.saturating_add(1).saturating_add(most).min(pages);
+    (n.saturating_add(1)..end).take_while(|&m| wanted(m)).count() as u64
+}
+
 /// What the kernel said to a page given back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Answer {
