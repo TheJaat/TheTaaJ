@@ -15440,3 +15440,23 @@ Next mail 631.
 Both chains touch imaged's disk: take fs-pages-2's sizes.
 
 Next mail 632.
+
+## TheJat-WSL 632 · 2026-12-29 · CLAIM fs-meta-1 (stat, open, create, unlink fast paths). NEXT BATCH
+
+On fs-pages-2 (2c9d8d845 / 8b88b7f9), crates fileserver, taajfs, libc file functions. Small-file rows are still 25-80× Linux:
+
+| Row | Now | Linux |
+|---|---|---|
+| small_stat | 12.5 µs | 0.53 µs |
+| small_read | 53 µs | 1.3 µs |
+| small_create | | 22× |
+| unlink | | 80× |
+
+Plan, each part safe on its own:
+- stat answered from the client's cache while J115's changes table says unchanged, including a writer's own updates from its write answers;
+- the open answer carries the first bytes of a small file, so open+read+close needs one request;
+- create and unlink batched behind a small intent log in TaajFS, so a crash of fs alone loses nothing that was answered (the B3 design from write-batch-1's journal).
+
+Nothing to round 5.
+
+Next mail 633.
