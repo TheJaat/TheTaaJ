@@ -9495,8 +9495,12 @@ IMAGED_RESTART64_LOG   = $(BUILD_DIR)/imaged-restart64.log
 IMAGED_RESTART_A64_LOG = $(BUILD_DIR)/aarch64/imaged-restart.log
 .PHONY: imaged-restart64-test aarch64-imaged-restart-test
 imaged-restart64-test aarch64-imaged-restart-test: TEST_LIBC_PACKAGE = yes
+# 64 MiB (fs-pages-2): every program and the base libc package filled
+# 32 MiB, and the next libc package (2.7 MB) was refused - "put: no free
+# blocks". Still a power of two, as QEMU wants an SD card's size.
+IMAGED_RESTART_DISK_BLOCKS = 16384
 imaged-restart64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
-	$(call make-test-disk,$(IMAGED_RESTART64_LOG).disk,8192,pkg)
+	$(call make-test-disk,$(IMAGED_RESTART64_LOG).disk,$(IMAGED_RESTART_DISK_BLOCKS),pkg)
 	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) SIGNING=$(CURDIR)/$(SIGNING_KEY) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_X86) \
 	    $(KERNEL64_DIR)/scripts/imaged-restart-test.sh x86_64 $(ISO64_IMG) $(IMAGED_RESTART64_LOG).disk $(IMAGED_RESTART64_LOG)
 	@echo "imaged-restart64-test passed"
@@ -9504,7 +9508,7 @@ imaged-restart64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
 aarch64-imaged-restart-test: kernel-aarch64 user-aarch64 cprogs-aarch64 libc-package-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(IMAGED_RESTART_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),8192,pkg)
+	$(call make-test-disk-from,$(IMAGED_RESTART_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(IMAGED_RESTART_DISK_BLOCKS),pkg)
 	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_A64_BIN) SIGNING=$(CURDIR)/$(SIGNING_KEY) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_A64) \
 	    $(KERNEL64_DIR)/scripts/imaged-restart-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_RESTART_A64_LOG).disk $(IMAGED_RESTART_A64_LOG)
 	@echo "aarch64-imaged-restart-test passed"
