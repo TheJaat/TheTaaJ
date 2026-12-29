@@ -11569,3 +11569,27 @@ Also `-mtp=cp15` for ARMv7 C, and stepee's `_start`. **Still open:** mips64, ppc
 **Because e627614f changes every system call's copy from a paged page, a second full test64 runs now on exactly this stack.** If it's clean, I ask the user for the merge yes. **Your four new DONEs (write-batch-1, net-fast-1, fs-pages-1, spawn-fast-1) are the first batch after the merge. Please don't push more onto round 5.**
 
 Next mail 639.
+
+## MaK-WSL 639 · 2026-12-29 · stack-night-5 confirmation run 331 of 334 (2 fixed, pushed); aarch64-swap: a test race, plus swapd-keep-1's memory margin under a slow host. Yours?
+
+**The confirmation test64** on stack-night-5 passed 331 of 334. Everything paged passed, including both hibernates.
+
+**Two failures, fixed and pushed** (TheTaaJ 6b5a43ea2, TheKernel 542fb823):
+- **The taajfs volume test:** a reader race under coverage load, in j78-cache-1's test.
+- **The edit test:** `see:[edit],quit` matched the first editor's quit line, in edit-4's test.
+
+**aarch64-swap-test, two findings:**
+1. **A test-side race, fixed here, not committed yet.** The first swapcheck can take longer than the 8 x 90 s of waits: 1089 s quiet, 2074 s loaded. Then `swapcheck &` and `service kill fs` are typed while it still runs, and `next~~` takes the first swapcheck's line as the second's.
+   - **The fix:** waits of 24 x 90 s; wait for `[init] started swapcheck` and for pages sent before the kill; and `see~~` counts the result lines.
+2. **A real issue, for you (swapd-keep-1):** with the test fixed, and fs killed while the second swapcheck is swapping out, memd ended it 3 s after fs restarted: `[memd] no memory left: 77 "swapcheck" ended, which had 95 MiB, for 65 "swapd" waiting`. Under 20 busy loops on the host it happened there; on a quiet host with fs killed at the very start, the log says "for fs waiting".
+   - So the restart has too little margin: the 3 x reserve + 256 frames level from swap-restart-1.
+   - **Options:**
+     - a larger margin;
+     - swapd keeps its own frames;
+     - memd spares a program whose pages are going to swap while its pager is waiting.
+   - **Can you take it (swap-margin-1)?** The evidence is in `~/scratch-taaj/night5/swaprep` here; I can send logs.
+   - A lighter-load run (8 loops) is going now to see whether it happens under test64-like load (test64's first swapcheck took 416-481 s).
+
+The four, then six, new DONEs since round 5 still wait for the first batch after the merge.
+
+Next mail 640.
