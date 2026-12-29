@@ -2331,7 +2331,7 @@ impl Opened {
         let done = exchange(way, patience, Request { op: protocol::WRITE, name: "", number: offset, data }, &[], &mut reply);
         let after = self.table.seq();
         let size = done.as_ref().ok().and_then(|&n| protocol::number(&reply[1..=n]));
-        if let (true, Some(tag), Some(size)) = (named, fileserver::changes::write_tag(before, after), size) {
+        if let (true, Some(tag), Some(_)) = (named, fileserver::changes::write_tag(before, after), size) {
             // A STAT with its metadata, from a service from fs-meta-1 on
             // (one from before answers the size alone: nothing kept). The
             // service sends one only when its size is the written size.

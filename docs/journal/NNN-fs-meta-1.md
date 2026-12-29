@@ -44,13 +44,14 @@ The small-file rows are where TheTaaJ is furthest from Linux: stat 0.53 us there
    - The keep's check compared the STAT's size with itself (the same 8 bytes). It now checks for the metadata explicitly.
    - Nothing tested the writer's path rule. Added `a_renamed_files_writes_are_not_kept_for_its_old_path`.
    - Two leftovers in a test.
+4. **Mutants found an untested update in place.** If `keep` updated an answer in place without clearing its old payload, status or tag, no test noticed. Added `an_answer_kept_again_is_the_new_one_whole`, which also pins the hash rule below.
 
 ## Known, not done
 
 - **The count is global.** If any change anywhere lands between a write's `before` and `after`, that write is not kept. Its own mark is then past `written`, so no later write on that descriptor is kept either. Under steady load from other programs, a long writer loses the shortcut and asks, as before. That is safe, only slower. A way back (a STAT kept later, at a tag past the path's mark) is not done.
 - **Every service that uses `answer_request`** (TaajFS, the RAM store, exFAT, FAT, NTFS, ext4) now pays the extra `stat_all` on every WRITE, old clients included. Making it cheaper means taking the metadata from the write's own walk in TaajFS (`Volume::write_at`), which this step does not do.
 - **Memory:** at most 4096 kept answers a process (a box, a path and a 65-byte payload each: roughly 0.6-1 MiB when full), against 256 before.
-- **Steps 2-4 of the lane are not done in this entry.** Building stopped when the Windows disk under the WSL machine went below 20 GB.
+- **Steps 2-4 of the lane follow in later commits.**
 
 ## Testing note
 
@@ -60,7 +61,12 @@ The small-file rows are where TheTaaJ is furthest from Linux: stat 0.53 us there
   - `a_renamed_files_writes_are_not_kept_for_its_old_path`;
   - `a_kept_answer_that_is_valid_is_always_the_answer`: writes' answers kept by the write rule, with another client's change injected;
   - `ram::tests::write_read_append_and_stat`: the WRITE answer is the STAT after it.
-- A hand mutant (`write_tag` taking any count) is killed by the model test.
+  - `an_answer_kept_again_is_the_new_one_whole`: an answer kept again replaces the whole answer (tag, status and payload), and a path's two numbers never share a set.
+- Hand mutants (cargo-mutants is not installed here), 14 on the new code: 12 killed (three of them only after the new test). The 2 survivors are equivalent:
+  - comparing the number in `find`: a path's two numbers hash into different sets, since FNV keeps the low bit's difference;
+  - the size guard in `keep`: with a real store, a STAT payload always has its metadata.
+  - (`write_tag` taking any count is killed by the model test.)
+- `make coverage` for fileserver: 89.8 % of lines (floor 88).
+- Every fs boot on this step's build passes (22): boot64-test, faults64, faults64-kinds, imaged64-test, imaged-restart64-test, kill64-test, diskfail64-test, crypt-restart64-test, hibernate64-test, suspend64-test, fs-suspend64-test, power64-test, swap64-test, pagerrestart64-test, quickboot64-test, install64-test, update64-test, keyring64-test, keyringtpm64-test, crashrec64-test, fsbench64-test, profile64-test.
 - `make idl-check` passes (Write's description in idl/files.idl, with the generated files; abi.lock unchanged).
 - The files bench ran 9 times on the final build (and 9 on the build before the in-place update) with every row passing its checks.
-- Not run for this step, because builds were stopped for disk space: the fs boots, cargo-mutants and the coverage floors.

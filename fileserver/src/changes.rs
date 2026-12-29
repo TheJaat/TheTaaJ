@@ -1470,7 +1470,7 @@ mod tests {
                         // Another client's change, sometimes, between the
                         // answer and the writer's reading of the count.
                         if rng.next() % 4 == 0 {
-                            drop(s.truncate(path, rng.next() % 100));
+                            let _ = s.truncate(path, rng.next() % 100);
                         }
                         let after = t.seq();
                         if let (Ok(size), Some(tag)) = (written, write_tag(before, after)) {
@@ -1546,8 +1546,29 @@ mod tests {
         assert_eq!(share_span(u64::MAX, 0, usize::MAX), usize::MAX);
     }
 
-    /// fs-meta-1: a write's answer is kept only when the table moved by
-    /// its own mark alone.
+    /// fs-meta-1: an answer kept again for its path takes its own place
+    /// in place - the new tag, status and payload, nothing of the old.
+    #[test]
+    fn an_answer_kept_again_is_the_new_one_whole() {
+        let (t, _words) = table();
+        let mut kept = Answers::new();
+        let mut one = stat_payload(Kind::File, 1);
+        let old = t.seq();
+        kept.keep("p", 0, old, Status::Ok, &one);
+        t.mark("p");
+        one[0] = 9;
+        one.push(0);
+        let new = t.seq();
+        kept.keep("p", 0, new, Status::Ok, &one);
+        assert_eq!(kept.answer(t, "p", 0), Some((Status::Ok, one.as_slice())), "the new tag (the old is marked past), the new payload whole");
+        kept.keep("p", 0, new, Status::NotFound, &[]);
+        assert_eq!(kept.answer(t, "p", 0), Some((Status::NotFound, &[][..])), "NotFound keeps no payload");
+        // A path's two numbers (0 and STAT_FOLLOW) are never in one set:
+        // the hash starts from the number, and FNV keeps the low bit's
+        // difference through every step.
+        assert_ne!(Answers::set("p", 0), Answers::set("p", crate::protocol::STAT_FOLLOW));
+    }
+
     /// fs-meta-1, the writer's other rule (`files::Opened::write`): a
     /// file opened at a path that was renamed away, and another file made
     /// there, is no longer named by it - the path's mark is past the
@@ -1564,6 +1585,8 @@ mod tests {
         assert!(!t.valid("p", written), "renamed away: not named, nothing kept");
     }
 
+    /// fs-meta-1: a write's answer is kept only when the table moved by
+    /// its own mark alone.
     #[test]
     fn write_tags_fs_meta_1() {
         assert_eq!(write_tag(7, 8), Some(8));
