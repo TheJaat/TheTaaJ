@@ -114,7 +114,7 @@ All three also see `/system`, the system's packages, which nothing can change: a
 | `log [-n LINES \| -a] [-l LEVEL] [-s WRITER] [-b]` | The system log (below) |
 | `top [-n TIMES] [-d SECONDS]` | The processes, refreshed: each one's CPU (the busiest first), memory, threads and handles; Ctrl+C ends it |
 | `trace [-s SECONDS] [-e EVENTS]` | What the kernel does for a while - system calls, messages, switches, page faults, interrupts - counted by kind, CPU and process, and the last events |
-| `profile [-s SECONDS] [-n PLACES]` | Where the CPUs spend their time, for a while (5 s): by program, and the busiest places - the kernel's functions by name, programs' addresses |
+| `profile [-s SECONDS] [-n PLACES] [-p PROGRAM] [-r]` | Where the CPUs spend their time, for a while (5 s): by program, the kernel's time by the program it served, and the busiest places - the kernel's functions by name, programs' addresses; `-p fs` only one program's places, `-r` every sample's address too, for `tools/profile-names.py` on the host to name with a linker map. Only timer samples are recorded, so what it measures runs at its usual speed |
 | `debug PROGRAM [ARGUMENTS]` | A small debugger: starts the program, then `stop`, `wait`, `cont`, `regs`, `x ADDR [N]` (its memory), `w ADDR BYTE...`, `break ADDR` or `break pc`, `kill`, `quit` |
 
 ## Windows
