@@ -5917,7 +5917,7 @@ impl<D: BlockDevice> Volume<D> {
     /// committed tree under them would give their blocks out again (the
     /// commit frees `fresh`), and they were made under the old version,
     /// which the new one still reads. Holding goes on after.
-    fn commit_held_first(&mut self) -> Result<()> {
+    pub fn commit_held_first(&mut self) -> Result<()> {
         if self.holding && self.pending.is_some() {
             let held = self.commit_held();
             self.holding = true;

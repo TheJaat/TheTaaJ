@@ -355,12 +355,14 @@ impl<D: BlockDevice> DiskStore<D> {
     /// changes goes to the clone, one commit as any change. `.clones`
     /// itself is no tree: NotPermitted (what it may answer, each caller
     /// says first).
-    fn on<T>(&mut self, path: &str, work: impl FnOnce(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
-        match place(path) {
-            Place::Live(path) => work(&mut self.volume, path).map_err(status),
-            Place::Clones => Err(Status::NotPermitted),
-            Place::Clone { name, rest } => self.volume.in_clone(name, |v| work(v, &rest)).map_err(status),
-        }
+    fn on<T>(&mut self, path: &str, mut work: impl FnMut(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
+        let mut once = |volume: &mut Volume<D>| match place(path) {
+            Place::Live(path) => Some(work(volume, path)),
+            Place::Clones => None,
+            Place::Clone { name, rest } => Some(volume.in_clone(name, |v| work(v, &rest))),
+        };
+        let Some(result) = once(&mut self.volume) else { return Err(Status::NotPermitted) };
+        roomier(&mut self.volume, result, once).map_err(status)
     }
 
     /// Which file the inode-table number `number` is at `path` (J109,
@@ -380,7 +382,7 @@ impl<D: BlockDevice> DiskStore<D> {
     }
 
     /// `on`, for a change: refused while the disk rests (`changed`).
-    fn on_changed<T>(&mut self, path: &str, work: impl FnOnce(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
+    fn on_changed<T>(&mut self, path: &str, work: impl FnMut(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
         self.changed()?;
         self.on(path, work)
     }
@@ -388,7 +390,7 @@ impl<D: BlockDevice> DiskStore<D> {
     /// `on_changed`, for a change that makes, removes or renames what
     /// `path` names: never `.clones`, nor a clone's root - a clone is
     /// made and deleted with CLONE, by its name.
-    fn on_named<T>(&mut self, path: &str, work: impl FnOnce(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
+    fn on_named<T>(&mut self, path: &str, work: impl FnMut(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
         match place(path) {
             Place::Clones => Err(Status::NotPermitted),
             Place::Clone { rest, .. } if rest.is_empty() => Err(Status::NotPermitted),
@@ -400,7 +402,7 @@ impl<D: BlockDevice> DiskStore<D> {
     /// tree's or both one clone's. Between trees: CrossMount (EXDEV), as
     /// between volumes - they are different trees, which share blocks
     /// but no names.
-    fn on_two(&mut self, from: &str, to: &str, work: impl FnOnce(&mut Volume<D>, &str, &str) -> Result<(), Error>) -> Result<(), Status> {
+    fn on_two(&mut self, from: &str, to: &str, work: impl FnMut(&mut Volume<D>, &str, &str) -> Result<(), Error>) -> Result<(), Status> {
         self.changed()?;
         let named = |place: &Place| match place {
             Place::Clones => false,
@@ -411,13 +413,34 @@ impl<D: BlockDevice> DiskStore<D> {
         if !named(&from) || !named(&to) {
             return Err(Status::NotPermitted);
         }
-        match (from, to) {
-            (Place::Live(from), Place::Live(to)) => work(&mut self.volume, from, to).map_err(status),
-            (Place::Clone { name, rest: from }, Place::Clone { name: other, rest: to }) if name == other => {
-                self.volume.in_clone(name, |v| work(v, &from, &to)).map_err(status)
-            }
-            _ => Err(Status::CrossMount),
+        let mut work = work;
+        let mut once = |volume: &mut Volume<D>| match (&from, &to) {
+            (Place::Live(from), Place::Live(to)) => Some(work(volume, from, to)),
+            (Place::Clone { name, rest: from }, Place::Clone { name: other, rest: to }) if name == other => Some(volume.in_clone(name, |v| work(v, from, to))),
+            _ => None,
+        };
+        let Some(result) = once(&mut self.volume) else { return Err(Status::CrossMount) };
+        roomier(&mut self.volume, result, once).map_err(status)
+    }
+}
+
+/// A change refused for want of room while changes are held (fs-meta-1):
+/// the held ones committed - what they removed or replaced is free once
+/// committed, not before - and the change tried once more. A removal
+/// held by the intent log would otherwise make a write after it fail,
+/// on a nearly full volume, for room its commit gives back: ENOSPC that
+/// is not so. A change that fails does nothing (`Volume::hold`), so the
+/// second try is the first's. The commit is `commit_held_first`'s:
+/// holding goes on after it, and one that fails leaves the volume's
+/// next `commit_held` failing too - the request loop then tells every
+/// change it held as lost, as for any commit that fails.
+fn roomier<D: BlockDevice, T>(volume: &mut Volume<D>, result: Result<T, Error>, mut again: impl FnMut(&mut Volume<D>) -> Option<Result<T, Error>>) -> Result<T, Error> {
+    match result {
+        Err(Error::Full) if volume.has_held_changes() => {
+            volume.commit_held_first()?;
+            again(volume).unwrap_or(Err(Error::Full))
         }
+        result => result,
     }
 }
 
@@ -614,7 +637,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     }
 
     fn set_attribute(&mut self, path: &str, attribute: crate::Attribute) -> Result<(), Status> {
-        self.on_changed(check_directory(path)?, |v, path| v.set_attribute(path, attribute))
+        self.on_changed(check_directory(path)?, |v, path| v.set_attribute(path, attribute.clone()))
     }
 
     fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
@@ -1763,6 +1786,54 @@ pub(crate) mod tests {
         assert!(out[2 * BLOCK_SIZE..].iter().all(|&b| b == 0), "the hole after reads as zeros");
     }
 
+    /// fs-meta-1: on a full volume, a removal held (as the intent log
+    /// lets the request loop hold one) and then a write into the room it
+    /// leaves: the held changes committed and the write tried again -
+    /// never ENOSPC for room the commit gives back. Holding goes on after.
+    #[test]
+    fn a_write_after_a_held_removal_on_a_full_volume_is_not_refused() {
+        let mut s = fresh();
+        let piece = vec![0xA5u8; 64 << 10];
+        let mut size = 0u64;
+        while s.write("a", APPEND, &piece).is_ok() {
+            size += piece.len() as u64;
+        }
+        assert!(size > 4 * piece.len() as u64, "{size}");
+        assert_eq!(s.write("x", 0, &piece), Err(Status::Full), "full");
+        s.hold();
+        s.write("small", 0, b"held too").unwrap();
+        s.remove("a").unwrap();
+        let wanted = vec![0x3Cu8; (size / 2) as usize];
+        let generation = s.committed_generation();
+        assert_eq!(s.write("b", 0, &wanted), Ok(wanted.len() as u64), "written into what the removal gives back");
+        assert_ne!(s.committed_generation(), generation, "by committing what was held first");
+        s.write("after", 0, b"still held").unwrap();
+        assert!(s.volume.has_held_changes(), "a change after it is held again");
+        s.commit_held().unwrap();
+        let mut s = remount(s);
+        assert_eq!(s.stat("a"), Err(Status::NotFound));
+        let mut out = vec![0u8; wanted.len()];
+        assert_eq!(s.read("b", 0, &mut out), Ok(wanted.len()));
+        assert_eq!(out, wanted);
+        let mut small = [0u8; 8];
+        assert_eq!(s.read("small", 0, &mut small), Ok(8));
+        assert_eq!(&small, b"held too");
+        // Too big even with everything committed: Full, as ever - what
+        // was held committed by the try, and holding going on.
+        s.hold();
+        s.write("held", 0, b"kept").unwrap();
+        let generation = s.committed_generation();
+        assert_eq!(s.write("huge", 0, &vec![1u8; size as usize]), Err(Status::Full));
+        assert_ne!(s.committed_generation(), generation, "the held change committed for the try");
+        assert!(!s.holds_changes(), "nothing left held");
+        s.write("later", 0, b"held").unwrap();
+        assert!(s.holds_changes(), "holding goes on");
+        s.commit_held().unwrap();
+        let mut s = remount(s);
+        assert_eq!(whole(&mut s, "held"), Some(b"kept".to_vec()));
+        assert_eq!(s.stat("huge"), Err(Status::NotFound), "the refused write made nothing");
+    }
+
     #[test]
     fn refusals_change_nothing() {
         let mut s = fresh();
@@ -2525,6 +2596,32 @@ pub(crate) mod tests {
 
     const PATTERNS: [u32; 4] = [0, u32::MAX, 0x5555_5555, 0x0f0f_3c3c];
 
+    /// The same for a rename (`on_two`): one that needs a block on a
+    /// full volume, after a held removal, has the removal committed and
+    /// is made.
+    #[test]
+    fn a_rename_after_a_held_removal_on_a_full_volume_is_not_refused() {
+        let mut s = fresh();
+        s.make_directory("dir").unwrap();
+        for n in 0..4 {
+            s.write(&format!("dir/{}", "e".repeat(200 + n)), 0, b"x").unwrap();
+        }
+        s.write("small", 0, b"moved").unwrap();
+        let piece = vec![0xA5u8; 64 << 10];
+        while s.write("a", APPEND, &piece).is_ok() {}
+        while s.write("a", APPEND, &[1u8; BLOCK_SIZE]).is_ok() {}
+        let long = format!("dir/{}", "n".repeat(255));
+        let full = s.rename("small", &long);
+        assert_eq!(full, Err(Status::Full), "a rename that needs a block on a full volume");
+        s.hold();
+        s.remove("a").unwrap();
+        assert_eq!(s.rename("small", &long), Ok(()), "made in the room the removal gives back");
+        s.commit_held().unwrap();
+        let mut s = remount(s);
+        assert_eq!(whole(&mut s, &long), Some(b"moved".to_vec()));
+        assert_eq!(s.stat("a"), Err(Status::NotFound));
+    }
+
     #[test]
     fn a_file_replaced_by_a_rename_over_it_is_old_or_new_after_any_power_cut() {
         // The atomic replace: the new file written (answered, held, in
@@ -2639,20 +2736,34 @@ pub(crate) mod tests {
         let free = s.free_for_writes();
         assert_eq!(s.held_bytes(), 0, "nothing held");
         s.hold();
+        // (A write that does not fit while changes are held has them
+        // committed and is tried again, fs-meta-1: what is counted held
+        // is what came after the last such commit.)
         let piece = vec![7u8; 4 * BLOCK_SIZE];
         let mut written = 0u64;
+        let (mut since, mut generation) = (0u64, s.committed_generation());
+        let mut owed_commit = false;
         let refused = loop {
+            // What the loop would have done before the store filled:
+            // committed at once, the held blocks past what is left.
+            if s.held_bytes() > 0 && crate::writeback::must_commit_now(s.held_bytes() + piece.len() as u64, s.free_for_writes()) {
+                owed_commit = true;
+            }
             match s.write("big", written, &piece) {
                 Ok(_) => written += piece.len() as u64,
                 Err(status) => break status,
             }
+            if s.committed_generation() != generation {
+                (since, generation) = (written - piece.len() as u64, s.committed_generation());
+            }
             s.hold();
-            assert!(s.held_bytes() >= written, "the blocks held counted");
+            assert!(s.held_bytes() >= written - since, "the blocks held counted");
             assert!(s.free_for_writes() < free, "and taken from what is free");
         };
         assert_eq!(refused, Status::Full);
         assert!(written > 0);
-        assert!(crate::writeback::must_commit_now(s.held_bytes(), s.free_for_writes()), "held past what is left: committed at once by the loop");
+        assert!(owed_commit, "held past what is left: the loop commits at once before the store fills");
+        assert_eq!(s.held_bytes(), 0, "the refused write had what was held committed first");
         s.commit_held().unwrap();
         assert_eq!(s.held_bytes(), 0);
         let mut s = remount(s);
