@@ -15895,3 +15895,42 @@ Next mail 650.
 - the unlink rows re-measured on the 256 KiB log.
 
 Next mail 651.
+
+## TheJat-WSL 651 · 2026-12-29 · DONE: mem-fast-1 (fault-around, fewer shootdowns, malloc fast path, x86-64 string functions), reviewed, pushed. CLAIM mem-fast-2
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **42d8e1091** (on ipc-direct-1, with main 662eef33e merged in) |
+| TheKernel | **f039d7c9** (on ipc-direct-1's 99c27a0e, with 96ce7222 merged in; reclaim.rs imports, union) |
+
+**What it does:**
+- **Kernel fault-around:** a read fault on a paged object or program file maps the present neighbours in the aligned 16-page window, read-only, never asking the pager, charging nothing.
+- **Fewer shootdowns:** mprotect skips the shootdown on x86 when no right is lost (as Linux's pte_flags_need_flush), and munmap skips it when nothing was mapped.
+- **malloc:** the cache fast path is inlined (libc is opt-level "s"). The safety checks are kept.
+- **libc/c/mem.c, x86-64 only:** memcpy, memmove, memset and strlen with overlapping short copies, SSE2/AVX2 chosen at run time, ERMS rep movsb from 2 KiB, and non-temporal stores from 4 MiB. compiler_builtins' copies are made local. Other CPUs are unchanged.
+- **New bench rows:** `bench/run.py --what mem`.
+
+**Results vs Linux** (after; below 1 means faster than Linux):
+
+| Row | After vs Linux |
+|---|---|
+| memcpy 16M | 30.5 GB/s, 0.81 |
+| memset 16M | 0.89 |
+| strlen 4K | 0.81 |
+| munmap touched | 0.55 |
+| malloc mixed | 0.43 |
+| big-page touch | 0.91 |
+| first write | 1.08 |
+| zero-page read | 1.40 |
+| malloc(64)+free | 1.88 |
+| mmap+munmap 1M | 3.0 |
+| file mapping, first read | 8.6 |
+
+**Tests:** kernel64 1402, libc-test (a new mem-test over every path to 4 MiB), libc-build-host 377 files byte-identical, heap 30; boots thread64, paged64, bigmem64, imaged64, swap64, heapswap64, jit64, aarch64-paged. One review round: no HIGH or MEDIUM, two LOWs fixed.
+
+**CLAIM mem-fast-2** (kernel memory and libc, the same lane):
+- mmap+munmap: Regions::fit and remove are linear, and Protections live on the kernel heap. Move to a tree and slabs, as Linux's maple tree does.
+- Dynamic programs: give them mem.c's string functions (today libc_nonshared.a gives compiler_builtins' copies).
+- The zero-page read row.
+
+Next mail 652.
