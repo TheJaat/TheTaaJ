@@ -466,6 +466,16 @@ LIBC_RUST_PRIVATE = --remove-section=.llvmbc --remove-section=.llvmcmd \
                     --localize-symbol='^(sqrt|rint|cbrt|hypot|fmin|fmax|fma|floor|ceil|trunc|round|exp|exp2|log|log2|log10|pow|sin|cos|tan|atan|atan2|fabs|copysign|fmod|ldexp|frexp|scalbn)[fl]?$$' \
                     --localize-symbol='^(a?(sin|cos|tan)h?|erfc?|expm1|log1p|fdim|[lt]gamma)f?(_r)?$$' \
                     --localize-symbol='^(lgammaf?_r|wcslen|__(mul|div)[sd]c3)$$'
+# x86-64's libc.a has libc/c/mem.c's memcpy, memmove, memset, memcmp,
+# bcmp and strlen (mem-fast-1): its SSE2, AVX2 and `rep movsb` ways in
+# place of the support library's three `rep` instructions whatever the
+# length, and its byte-at-a-time strlen (mem.c says why). The support
+# library's are made local, as the maths names above are; mem.c is
+# compiled -fno-builtin, so its loops are not made calls to themselves.
+# The other CPUs keep the support library's (mem.c there is libc.so's
+# word loops, no faster).
+LIBC_MEM_X86          = mem
+LIBC_RUST_PRIVATE_X86 = $(LIBC_RUST_PRIVATE) --localize-symbol='^(memcpy|memmove|memset|memcmp|bcmp|strlen)$$'
 # The stack protector and stack probes (K26), for every C and C++ program
 # and libc's own C:
 #   -fstack-protector-strong   a function with an array, or a local whose
@@ -1868,13 +1878,13 @@ libc64: $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a
 ifeq ($(HAVE_CC),yes)
 	@if $(call libc-stale,$(LIBC_A),$(LIBC_RUST_A)); then \
 	    mkdir -p $(C_BIN)/lib/libm $(C_BIN)/lib/musl && \
-	    for part in $(LIBC_C_X86); do \
+	    for part in $(LIBC_C_X86) $(LIBC_MEM_X86); do \
 	        echo "  CC      libc/c/$$part.c"; \
-	        clang $(TAAJ_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_BIN)/lib/$$part.o || exit 1; \
+	        clang $(TAAJ_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; mem) echo -fno-builtin;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_RUST_A) $(LIBC_A).new && \
-	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(LIBC_A).new && \
-	    ar rs $(LIBC_A).new $(addprefix $(C_BIN)/lib/,$(addsuffix .o,$(LIBC_C_X86))) && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE_X86) $(LIBC_A).new && \
+	    ar rs $(LIBC_A).new $(addprefix $(C_BIN)/lib/,$(addsuffix .o,$(LIBC_C_X86) $(LIBC_MEM_X86))) && \
 	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(LIBC_A).new && \
 	    { $(call replace-if-changed,$(LIBC_A)); }; \
 	else echo "  libc.a is up to date"; fi
@@ -8513,13 +8523,13 @@ user-build-sim-test: user64
 # the Makefile's build and cannot drift from it. One for each CPU:
 #   build/selfbuild/libc-build-x86_64.sh, libc-build-aarch64.sh
 SELFBUILD_DIR = $(BUILD_DIR)/selfbuild
-# selfbuild-spec ARCH OUT RUST_A CARGO_ARGS CFLAGS LD128_FLAGS PARTS LDFLAGS PROGRAMS
+# selfbuild-spec ARCH OUT RUST_A CARGO_ARGS CFLAGS LD128_FLAGS PARTS LDFLAGS PROGRAMS OBJCOPY
 define selfbuild-spec
 	@{ echo '== arch'; echo $(1); echo '== out'; echo $(2); echo '== rust-archive'; echo $(3); \
 	   echo '== cargo-args'; printf '%s\n' $(4); echo '== cflags'; printf '%s\n' $(5); \
 	   echo '== part-flags'; printf '%s\n' $(LIBC_PART_FLAGS); echo '== musl-flags'; printf '%s\n' $(LIBC_MUSL_FLAGS); \
 	   echo '== ld128-flags'; printf '%s\n' $(6); echo '== parts'; printf '%s\n' $(7); \
-	   echo '== objcopy'; printf '%s\n' $(LIBC_RUST_PRIVATE); echo '== ldflags'; printf '%s\n' $(8); \
+	   echo '== objcopy'; printf '%s\n' $(10); echo '== ldflags'; printf '%s\n' $(8); \
 	   echo '== programs'; printf '%s\n' $(9); } > $(SELFBUILD_DIR)/libc-$(1).spec
 	@python3 -I tools/selfbuild-libc.py $(SELFBUILD_DIR)/libc-$(1).spec $(SELFBUILD_DIR)/libc-build-$(1).sh \
 	    $(SELFBUILD_DIR)/libc-build-$(1).outputs
@@ -8529,8 +8539,8 @@ endef
 .PHONY: selfbuild-libc-scripts
 selfbuild-libc-scripts:
 	@mkdir -p $(SELFBUILD_DIR)
-	$(call selfbuild-spec,x86_64,$(C_BIN),$(LIBC_RUST_A),,$(TAAJ_CFLAGS),,$(LIBC_C_X86),$(TAAJ_LDFLAGS),$(C_PROGRAMS))
-	$(call selfbuild-spec,aarch64,$(C_A64_BIN),$(LIBC_A64_RUST),--target $(USER_A64_TARGET),$(TAAJ_A64_CFLAGS),$(LIBC_LD128_FLAGS),$(LIBC_C_A64),$(TAAJ_A64_LDFLAGS),$(C_A64_PROGRAMS))
+	$(call selfbuild-spec,x86_64,$(C_BIN),$(LIBC_RUST_A),,$(TAAJ_CFLAGS),,$(LIBC_C_X86) $(LIBC_MEM_X86),$(TAAJ_LDFLAGS),$(C_PROGRAMS),$(LIBC_RUST_PRIVATE_X86))
+	$(call selfbuild-spec,aarch64,$(C_A64_BIN),$(LIBC_A64_RUST),--target $(USER_A64_TARGET),$(TAAJ_A64_CFLAGS),$(LIBC_LD128_FLAGS),$(LIBC_C_A64),$(TAAJ_A64_LDFLAGS),$(C_A64_PROGRAMS),$(LIBC_RUST_PRIVATE))
 
 # The script run on the host, before any boot (tools/libc-build-host-
 # test.sh): the tree's sources copied to another directory, the script

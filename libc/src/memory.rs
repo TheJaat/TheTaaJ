@@ -352,26 +352,55 @@ fn release_piece(piece: *mut u8) {
 }
 
 /// A block of `class`: from this thread's cache, or a batch from the
-/// pieces into it.
+/// pieces into it. Inlined, as everything on malloc's and free's way to
+/// and from the cache (mem-fast-1): libc is built for size, and the
+/// calls - class_of, the cache's pop, header, release, each its own -
+/// took malloc(64) and free to 9.7 ns a pair, Linux's musl 3.6.
 ///
 /// No signal handler runs on the thread meanwhile (signal-safe-1,
 /// `threads::without_handlers`): one that called malloc or free - not
 /// async-signal-safe, but common - would find the cache half changed,
 /// or wait for the pieces' lock its own thread held. A signal that
 /// comes meanwhile is delivered as this ends.
+#[inline(always)]
 fn take_small(class: usize) -> *mut u8 {
-    crate::threads::without_handlers(|| {
-        let cache = crate::threads::malloc_cache();
-        // SAFETY: this thread's own cache: nothing else uses it while
-        // this runs - no other thread, and no handler on this one.
-        unsafe {
-            let block = (*cache).pop(class);
-            if !block.is_null() {
-                return block;
-            }
-            with_pieces(|pieces| (*cache).refill(pieces, class, new_piece))
-        }
-    })
+    handlers_wait();
+    let cache = crate::threads::malloc_cache();
+    // SAFETY: this thread's own cache: nothing else uses it while this
+    // runs - no other thread, and no handler on this one.
+    let block = unsafe {
+        let block = (*cache).pop(class);
+        if block.is_null() { refill(cache, class) } else { block }
+    };
+    handlers_go();
+    block
+}
+
+/// `threads::without_handlers`'s two halves, inlined here (mem-fast-1):
+/// built for size, it and its closure stayed calls of their own on every
+/// malloc and free. The same steps: handlers held off; then, the work
+/// done, any signal that came meanwhile delivered.
+#[inline(always)]
+fn handlers_wait() {
+    crate::threads::signals_wait();
+}
+
+#[inline(always)]
+fn handlers_go() {
+    if crate::threads::signals_go_noting() == Some(true) {
+        crate::threads::run_waiting();
+    }
+}
+
+/// take_small's batch from the pieces, out of line: the fast path stays
+/// small.
+///
+/// # Safety
+/// `cache` is this thread's own, as in take_small.
+#[inline(never)]
+unsafe fn refill(cache: *mut Cache, class: usize) -> *mut u8 {
+    // SAFETY: the caller's promise.
+    with_pieces(|pieces| unsafe { (*cache).refill(pieces, class, new_piece) })
 }
 
 /// Gives a block of `class` back: to this thread's cache, and half of
@@ -381,18 +410,29 @@ fn take_small(class: usize) -> *mut u8 {
 /// `block` is a block of `class` that take_small gave, not in use.
 ///
 /// As take_small, with no handler running meanwhile.
+#[inline(always)]
 unsafe fn give_small(block: *mut u8, class: usize) {
-    crate::threads::without_handlers(|| {
-        let cache = crate::threads::malloc_cache();
-        // SAFETY: this thread's own cache, as take_small's; the caller's
-        // promise for the block.
-        unsafe {
-            if !(*cache).push(class, block) {
-                with_pieces(|pieces| (*cache).drain(pieces, class, pieces::cache_limit(class) / 2, release_piece));
-                (*cache).push(class, block);
-            }
+    handlers_wait();
+    let cache = crate::threads::malloc_cache();
+    // SAFETY: this thread's own cache, as take_small's; the caller's
+    // promise for the block.
+    unsafe {
+        if !(*cache).push(class, block) {
+            drain(cache, class);
+            (*cache).push(class, block);
         }
-    })
+    }
+    handlers_go();
+}
+
+/// give_small's half of a full cache back to the pieces, out of line.
+///
+/// # Safety
+/// `cache` is this thread's own, as in give_small.
+#[inline(never)]
+unsafe fn drain(cache: *mut Cache, class: usize) {
+    // SAFETY: the caller's promise.
+    with_pieces(|pieces| unsafe { (*cache).drain(pieces, class, pieces::cache_limit(class) / 2, release_piece) });
 }
 
 /// A thread's last: its cache back to the pieces (threads.rs, from
@@ -433,6 +473,8 @@ extern "C" {
 
 /// Ends the program because of a mistake with a block: `what`, and the
 /// block's address, on standard error, then abort (SIGABRT).
+#[cold]
+#[inline(never)]
 fn mistake(what: &str, pointer: *mut c_void) -> ! {
     let mut line = [0u8; 160];
     let mut length = 0;
@@ -485,6 +527,7 @@ impl Header {
 /// malloc's, live or freed. (A pointer from anywhere else is the
 /// program's bug; it is caught if the bytes before it are nonsense, as
 /// they mostly are.)
+#[inline(always)]
 unsafe fn header(pointer: *mut c_void) -> Header {
     // SAFETY: the caller's promise; malloc wrote both words, aligned.
     let (size, word) = unsafe {
@@ -506,6 +549,7 @@ unsafe fn header(pointer: *mut c_void) -> Header {
 /// # Safety
 /// `start` has `size` bytes (and the guard's 8 after them, if guarded)
 /// and the 16-byte header before it, all the block's own.
+#[inline(always)]
 unsafe fn write_header(start: *mut u8, size: usize, alignment: usize, guarded: bool) {
     // SAFETY: the caller's promise.
     unsafe {
@@ -529,6 +573,7 @@ unsafe fn guard_intact(start: *mut u8, size: usize) -> bool {
 
 /// A block's class, if it is one of the pieces': malloc's own alignment
 /// and 8 KiB or less in all.
+#[inline(always)]
 fn class(whole: usize, alignment: usize) -> Option<usize> {
     if alignment == ALIGNMENT { pieces::class_of(whole) } else { None }
 }
@@ -537,6 +582,7 @@ fn class(whole: usize, alignment: usize) -> Option<usize> {
 /// more), behind a header of `alignment` bytes whose last 16 say the
 /// size and alignment; a guard after, if checking. All zero if
 /// `zeroed` (calloc).
+#[inline(always)]
 fn allocate(size: usize, alignment: usize, zeroed: bool) -> *mut c_void {
     let guarded = checking();
     let Some(whole) = size.checked_add(alignment).and_then(|n| n.checked_add(if guarded { GUARD } else { 0 })) else {
@@ -545,6 +591,15 @@ fn allocate(size: usize, alignment: usize, zeroed: bool) -> *mut c_void {
     let block = if let Some(class) = class(whole, alignment) {
         take_small(class)
     } else {
+        return allocate_big(size, whole, alignment, zeroed, guarded);
+    };
+    finish(block, size, whole, alignment, zeroed, guarded)
+}
+
+/// allocate's block from the heap (bigger than a class), out of line.
+#[inline(never)]
+fn allocate_big(size: usize, whole: usize, alignment: usize, zeroed: bool, guarded: bool) -> *mut c_void {
+    let block = {
         let Ok(layout) = Layout::from_size_align(whole, alignment) else {
             return no_memory();
         };
@@ -560,6 +615,14 @@ fn allocate(size: usize, alignment: usize, zeroed: bool) -> *mut c_void {
         // so (the journal entry's numbers).
         unsafe { if zeroed { alloc_zeroed(layout) } else { alloc(layout) } }
     };
+    finish(block, size, whole, alignment, zeroed, guarded)
+}
+
+/// allocate's end: the header written in `block` (from a class or the
+/// heap, of `whole` bytes), zeroed or filled as asked; null if `block`
+/// is.
+#[inline(always)]
+fn finish(block: *mut u8, size: usize, whole: usize, alignment: usize, zeroed: bool, guarded: bool) -> *mut c_void {
     if block.is_null() {
         return no_memory();
     }
@@ -587,6 +650,7 @@ fn allocate(size: usize, alignment: usize, zeroed: bool) -> *mut c_void {
 ///
 /// # Safety
 /// `pointer` is a live block of malloc's, and `header` its header.
+#[inline(always)]
 unsafe fn release(pointer: *mut c_void, header: Header) {
     let start = pointer.cast::<u8>();
     // SAFETY: the caller's promise: the block has its size, its guard
@@ -603,9 +667,20 @@ unsafe fn release(pointer: *mut c_void, header: Header) {
         let block = start.sub(header.alignment);
         match class(header.whole(), header.alignment) {
             Some(class) => give_small(block, class),
-            None => dealloc(block, Layout::from_size_align_unchecked(header.whole(), header.alignment)),
+            None => release_big(block, header),
         }
     }
+}
+
+/// release's block back to the heap (bigger than a class), out of line.
+///
+/// # Safety
+/// `block` is the heap's block of a live block of malloc's whose header
+/// was `header`.
+#[inline(never)]
+unsafe fn release_big(block: *mut u8, header: Header) {
+    // SAFETY: the caller's promise: the heap's block, of this layout.
+    unsafe { dealloc(block, Layout::from_size_align_unchecked(header.whole(), header.alignment)) }
 }
 
 /// The answer when there is no memory: null, and the reason in errno.
