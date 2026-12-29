@@ -306,3 +306,66 @@ or above its floor but taajfs (below); servicefile 100%, fileserver 90.4%.
 So the round's remaining failure is aarch64-swap-test under load; every
 other failure of both runs is fixed and proved, or was load and passed
 quietly.
+
+## aarch64-swap-test: the cause (after the confirmation run)
+
+Failed in every loaded full test64 since round 4 (round 4's L2, both
+runs of round 5), passed on a quiet host. Hunted with times added: the
+serial log's size sampled each second (`~/scratch-taaj/night5/swaprep/`,
+`times.py` maps each line to seconds since boot), on TheTaaJ 6b5a43ea2.
+
+**1. The test (fixed, TheKernel: swap-test.sh).** The first `swapcheck
+160` had 8 x 90 s (720 s) of waits. On this quiet host it took from
+236 s to 1089 s (23630 to 74062 ticks) in four boots of the same kernel
+and disk - and up to 2074 s under load. Past its waits the next keys
+(`swapcheck 160 &`, `service kill fs`) were typed into the shell still
+running it; read when it ended, fs was killed before the second
+swapcheck had started; and the second's end, waited for as text after
+the last key (`next~~`), was met by the first's late line - `echo ==
+end ==` came in the same second and the boot ended with the second
+still running (exp1: all of it at 1119.4 s). Now: 24 waits (36 min,
+only spent on a failure); the second's start (`[init] started
+swapcheck`) and its first pages sent to their pagers are waited for
+before fs is killed; then its end. (`see~~` was tried for the end and
+is wrong: on the PC qemu-boot.sh takes `see~~` text anywhere in the log
+- swap64-test ended at once.) Proof, with the final script:
+aarch64-swap-test on a quiet host passed (884 s: the first swapcheck
+ended at 428 s, fs was killed at 508 s once the second's pages went to
+swap, the second ended at 883 s), swap64-test passed (140 s).
+
+Not e627614f: the first swapcheck took 33739 ticks on it, 38289 with
+its read retry taken out, 23630 on 05acf00d - within the host's spread.
+
+**2. Open: a restarted file service starved of memory (swapd-keep-1,
+swap-restart-1's margin, m5-swap-1's HELD_UP_TICKS).** With the test
+fixed, fs is killed as the step means - while the second swapcheck
+swaps - and under host load (8 busy loops: L2; 20: L1) the machine runs
+out of memory:
+
+- L2: fs killed at 2755 s, ready again at once (mounted, its 8 open
+  files taken back), but swapd's 18 unwritten pages were not taken;
+  swapd kept 4096 pages (16 MiB) and stopped reading its pager channel;
+  then nothing for 800 s (init "looks 50-470 ticks late", CPU 0 without
+  a tick for up to 740 ms) until `[memd] no memory left: 78 "swapcheck"
+  ended, which had 104 MiB, for 80 "fs" waiting` (3556 s); swapd's
+  pages were written 40 s later.
+- L1 (heavier): `... "swapcheck" ended, which had 95 MiB, for 65
+  "swapd" waiting`, 3 s after fs's restart.
+- exp2 (05acf00d, quiet, fs killed before the second swapped):
+  `... for 79 "fs" waiting`.
+
+So the file service that comes back, or swapd, waits for memory the
+swapping program took: the case process.rs's comment on HELD_UP_TICKS
+describes (a pager behind for as long as what it writes through is
+slow; 60 s, then reclaim is called stalled and the toucher takes the
+frames down to the reserve). On a slow host fs's first writes after its
+restart take longer than that. The test reports it truly now (`a
+swapcheck was ended for want of memory ...`). Not changed here: the
+margin (swap level 3 x reserve + 256, the user's choice for hole B,
+2026-12-24) and the held-up time are design choices - for the user and
+TheJat-WSL (swapd-keep-1). Ways: a longer held-up time while the pager's
+file service is restarting, frames kept for the file service and swapd
+past the stall, or memd not ending a program while its pager waits.
+
+The three loaded proof runs asked for were not possible: two loaded
+runs (L1, L2) both ended in this; the quiet run and swap64-test pass.
