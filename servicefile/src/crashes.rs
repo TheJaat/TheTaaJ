@@ -32,14 +32,44 @@ pub const REFUSED_AFTER: u64 = 2;
 /// Says the memory holds a record (and not the zeros of a new page).
 const MARK: u64 = u64::from_le_bytes(*b"crashes1");
 
-/// FNV-1a, 64 bits: never 0, which means "no request".
+/// The bytes of a request hashed one at a time (FNV-1a); the rest eight
+/// at a time (`hash`).
+pub const BYTEWISE: usize = 64;
+
+/// A request's hash: never 0, which means "no request". FNV-1a, 64 bits,
+/// over its first BYTEWISE bytes - every request up to that is hashed as
+/// before, the watchdog's ping among them - then the rest a word at a
+/// time, each word mixed in with a multiply and a shift, and the length
+/// last (fs-pages-1). FNV-1a a byte at a time was one multiply a byte, in
+/// one chain: a 4 KiB WRITE's hash, taken before every request was
+/// served, was 14% of the file service's own time in a loop of 4 KiB
+/// appends. Equal bytes still give equal hashes - all a death count
+/// needs; two requests that collide only share a count.
 pub fn hash(bytes: &[u8]) -> u64 {
+    let (head, rest) = bytes.split_at(bytes.len().min(BYTEWISE));
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &byte in bytes {
+    for &byte in head {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    hash.max(1)
+    if rest.is_empty() {
+        return hash.max(1);
+    }
+    let mut words = rest.chunks_exact(8);
+    for word in &mut words {
+        hash = mix(hash ^ u64::from_le_bytes(word.try_into().expect("8 bytes")));
+    }
+    let mut tail = [0u8; 8];
+    tail[..words.remainder().len()].copy_from_slice(words.remainder());
+    hash = mix(hash ^ u64::from_le_bytes(tail));
+    mix(hash ^ bytes.len() as u64).max(1)
+}
+
+/// One word's mixing: a multiply by an odd constant (2^64 / phi), then
+/// the high half folded into the low.
+fn mix(value: u64) -> u64 {
+    let product = value.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    product ^ (product >> 32)
 }
 
 /// Whether a service that ended with `code` was stopped by someone -

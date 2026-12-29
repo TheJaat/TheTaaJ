@@ -1812,6 +1812,11 @@ struct Service<'a, S: Store> {
     /// The open nodes' keeps init's queue had no room for (K146,
     /// hold-rekeep-1): sent again from the loop, never dropped.
     owed: fileserver::held::Owed,
+    /// The open nodes not kept in the hold yet (fs-pages-1,
+    /// `fileserver::held::Young`): kept once they have aged, or are asked
+    /// more than plain reads and writes, or before a commit or a stop;
+    /// one closed before that sends init nothing.
+    young: fileserver::held::Young,
 }
 
 /// A ring for one open node's requests (K251 step 3, k251-rings-1;
@@ -2288,6 +2293,7 @@ pub fn serve_extra<'a, S: Store>(
         turns: fileserver::rings::Turns::new(),
         ring_answers: Vec::new(),
         owed: fileserver::held::Owed::new(),
+        young: fileserver::held::Young::new(),
     };
     // With a hold, the nodes a rename or remove moves are noted, and only
     // those kept again (hold-rekeep-1).
@@ -2563,6 +2569,12 @@ pub fn serve_extra<'a, S: Store>(
         // (Only a program that catches SIGTERM - fs - ever gets here; the
         // wait below ends for it.)
         if taaj::stop::asked() {
+            // Every open file kept for the next service (fs-pages-1) - and
+            // what init's queue had no room for sent again, for up to half
+            // a second: the young nodes go in one burst here, while init
+            // is busy stopping services (the review).
+            keep_all_young(&mut service);
+            keeps_out_before_stop(&mut service);
             empty_outputs(service.name, service.store, &mut service.nodes, &mut service.shared, &mut service.streams, &mut service.message);
             // Nothing held: no disk request at all, as an uncaught SIGTERM
             // made none (the review: woken from a suspend to RAM, init asks
@@ -2634,6 +2646,11 @@ pub fn serve_extra<'a, S: Store>(
         if let Some(hold) = service.hold.as_ref().filter(|hold| hold.owed_deadline().is_some_and(|when| taaj::ticks() >= when)) {
             hold.flush_owed();
         }
+        // Open nodes that have aged kept now (fs-pages-1).
+        if service.young.due(taaj::ticks()) {
+            let ids = service.young.aged(taaj::ticks());
+            keep_young(service.hold.as_ref(), &mut service.owed, &service.nodes, &service.opened, ids);
+        }
         if service.store.over() {
             println!("[{name}] the disk answers again: ending, for the next one to use it");
             return 4;
@@ -2697,7 +2714,7 @@ pub fn serve_extra<'a, S: Store>(
             return CANNOT_WRITE;
         }
         let rings_ready = any_ready.then(taaj::ticks);
-        let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).chain(linger).chain(idle).chain(rings_ready).chain(service.owed.deadline()).chain(service.hold.as_ref().and_then(|hold| hold.owed_deadline())).min();
+        let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).chain(linger).chain(idle).chain(rings_ready).chain(service.owed.deadline()).chain(service.hold.as_ref().and_then(|hold| hold.owed_deadline())).chain(service.young.deadline()).min();
         // A ready ring's turn, once the port has had EVENTS_PER_RING
         // while it waited (the review: served only when the port had
         // nothing, a ring starved while other clients kept it busy).
@@ -2871,6 +2888,9 @@ pub fn serve_extra<'a, S: Store>(
         }
         deferred = None;
 
+        // Every young open node kept first (fs-pages-1): its program may
+        // count on what it asked surviving a restart from here on.
+        keep_all_young(&mut service);
         // On the disk, then answered.
         let committed = service.store.commit_held();
         service.times.lap(COMMIT);
@@ -3150,7 +3170,7 @@ fn serve_ring_request<S: Store>(service: &mut Service<S>, node: NodeId, open_id:
     }
     // A rename or a remove may have moved open nodes (K146): those it
     // moved are kept again (hold-rekeep-1).
-    rekeep_moved(service.hold.as_ref(), &mut service.owed, &mut service.nodes, &service.opened);
+    rekeep_moved(service.hold.as_ref(), &mut service.owed, &mut service.nodes, &service.opened, &service.young);
     if let Some(crashes) = service.crashes.as_mut() {
         crashes.end();
     }
@@ -3260,6 +3280,11 @@ fn lost_write_told(lost: &mut alloc::collections::BTreeSet<u64>, id: u64, messag
 /// answered as done. A file mapped shared may have had its pages written
 /// back into what was lost, whatever path: every open node is told then.
 fn leave_lost_writes<S: Store>(service: &mut Service<'_, S>) {
+    // Young open nodes kept first (fs-pages-1's review): a failed commit
+    // that answered nothing (a deferred one, a lingering file's) would
+    // otherwise leave one out of the hold, and its client would see its
+    // file gone rather than the error owed at its next fsync.
+    keep_all_young(service);
     if !service.shared.is_empty() {
         service.unsaved.wrote_somewhere();
     }
@@ -3322,15 +3347,58 @@ fn forget_held(hold: &taaj::hold::Hold, owed: &mut fileserver::held::Owed, name:
 /// kept every open node again, and a burst of removes filled init's
 /// queue). Nothing moved, nothing done; else one pass over `opened` in
 /// memory, and a keep for each moved.
-fn rekeep_moved(hold: Option<&taaj::hold::Hold>, owed: &mut fileserver::held::Owed, nodes: &mut Nodes, opened: &[(Handle, NodeId, u64)]) {
+fn rekeep_moved(hold: Option<&taaj::hold::Hold>, owed: &mut fileserver::held::Owed, nodes: &mut Nodes, opened: &[(Handle, NodeId, u64)], young: &fileserver::held::Young) {
     let moved = nodes.take_moved();
     let Some(hold) = hold.filter(|_| !moved.is_empty()) else { return };
     for &(channel, node, id) in opened {
-        if moved.binary_search(&node).is_ok() {
+        // A young node is not kept yet: it is kept as it is then
+        // (fs-pages-1).
+        if moved.binary_search(&node).is_ok() && !young.contains(id) {
             if let Some(bytes) = nodes.describe(node) {
                 keep_node(hold, owed, id, &bytes, channel);
             }
         }
+    }
+}
+
+/// The young open nodes `ids` (fs-pages-1, `fileserver::held::Young`,
+/// taken out of it by the caller) kept in the hold now, each as it is
+/// now; one closed meanwhile is not among `opened`. One pass over
+/// `opened` for them all.
+fn keep_young(hold: Option<&taaj::hold::Hold>, owed: &mut fileserver::held::Owed, nodes: &Nodes, opened: &[(Handle, NodeId, u64)], ids: Vec<u64>) {
+    let Some(hold) = hold.filter(|_| !ids.is_empty()) else { return };
+    let wanted: alloc::collections::BTreeSet<u64> = ids.into_iter().collect();
+    for &(channel, node, id) in opened {
+        if wanted.contains(&id) {
+            if let Some(bytes) = nodes.describe(node) {
+                keep_node(hold, owed, id, &bytes, channel);
+            }
+        }
+    }
+}
+
+/// Every young open node kept now (fs-pages-1): before a commit is
+/// answered - an fsync's among them - and before the service stops, so
+/// a program that synced, and every open file at a clean stop, is taken
+/// back by the next service.
+fn keep_all_young<S: Store>(service: &mut Service<S>) {
+    if !service.young.is_empty() {
+        let ids = service.young.all();
+        keep_young(service.hold.as_ref(), &mut service.owed, &service.nodes, &service.opened, ids);
+    }
+}
+
+/// Before a clean stop (fs-pages-1's review): the keeps and forgets
+/// still owed sent again a tick apart, until none is owed or half a
+/// second has gone - the stop does not wait longer for init than that.
+fn keeps_out_before_stop<S: Store>(service: &mut Service<S>) {
+    let until = taaj::ticks() + abi::TICKS_PER_SECOND / 2;
+    while !service.owed.is_empty() && service.hold.is_some() {
+        flush_keeps(service);
+        if service.owed.is_empty() || taaj::ticks() >= until {
+            break;
+        }
+        taaj::sleep(1);
     }
 }
 
@@ -3340,23 +3408,21 @@ fn rekeep_moved(hold: Option<&taaj::hold::Hold>, owed: &mut fileserver::held::Ow
 fn flush_keeps<S: Store>(service: &mut Service<S>) {
     let Some(hold) = service.hold.as_ref() else { return };
     let now = taaj::ticks();
-    // The owed among the open nodes, found in one pass: the owed keeps'
-    // numbers first (no name made for each open node), then `opened`.
-    let mut owed_open: alloc::collections::BTreeMap<u64, Option<(Handle, NodeId)>> = service.owed.keep_ids().map(|id| (id, None)).collect();
-    if !owed_open.is_empty() {
-        for &(channel, node, id) in &service.opened {
-            if let Some(slot) = owed_open.get_mut(&id) {
-                *slot = Some((channel, node));
-            }
-        }
-    }
+    // The open nodes by number, made at the first keep tried - only the
+    // keeps tried are looked up, never every one owed (fs-pages-1: a
+    // map of all the owed keeps, up to OWED_MAX, made at every flush -
+    // every tick while init lagged - was the file service's busiest code
+    // in a loop of opens).
+    let opened = &service.opened;
+    let mut open_by_id: Option<alloc::collections::BTreeMap<u64, (Handle, NodeId)>> = None;
     let nodes = &service.nodes;
     let burst = service.owed.flush(now, |name, owe| {
         use fileserver::held::{Attempt, Owe};
         let sent = match owe {
             Owe::Forget => hold.try_forget(name),
             Owe::Keep(id) => {
-                let Some(&Some((channel, node))) = owed_open.get(&id) else { return Attempt::Gone };
+                let by_id = open_by_id.get_or_insert_with(|| opened.iter().map(|&(channel, node, id)| (id, (channel, node))).collect());
+                let Some(&(channel, node)) = by_id.get(&id) else { return Attempt::Gone };
                 let Some(bytes) = nodes.describe(node) else { return Attempt::Gone };
                 hold.try_keep(name, &bytes, &[channel])
             }
@@ -3598,6 +3664,18 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         Err(_) => CLOSED,
     };
     times.lap(RECEIVE);
+    // A young open node (fs-pages-1) asked more than plain reads, writes
+    // and its status - a mapping, a lock, a ring, an fsync, anything that
+    // ties more to it - is kept first.
+    if let (Ok((n, _)), true) = (received, from >= 2) {
+        let id = service.opened[from - 2].2;
+        if n > 0 && service.young.contains(id) {
+            let number = Request::decode(&message[..n]).map_or(u64::MAX, |request| request.number);
+            if !fileserver::held::plain(message[0], number) && service.young.take(id) {
+                keep_young(service.hold.as_ref(), &mut service.owed, nodes, &service.opened, alloc::vec![id]);
+            }
+        }
+    }
     // What the request asks of what is held (write-batch-1,
     // `fileserver::writeback::judge`), the same on every channel: a read -
     // a STAT, a READ, an open file's or a root's - asks nothing; a plain
@@ -3646,7 +3724,9 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             // The files it held mapped shared (j79-shared-1): written back,
             // and let go if nobody else holds them.
             let lingers = !service.shared.is_empty() && shared_released(name, store, nodes, &mut service.shared, id, node);
-            if let Some(hold) = service.hold.as_ref() {
+            // Never kept (fs-pages-1): nothing to forget.
+            let was_young = service.young.closed(id);
+            if let Some(hold) = service.hold.as_ref().filter(|_| !was_young) {
                 forget_held(hold, &mut service.owed, &fileserver::held::node_name(id));
             }
             // A ring asked on it goes with it (K251 step 3).
@@ -3920,8 +4000,10 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                     let path = nodes.resolve(opened, "").ok().map(|(path, _)| path);
                     service.unsaved.wrote_node(id, path.as_deref());
                 }
-                if let (Some(hold), Some(bytes)) = (service.hold.as_ref(), nodes.describe(opened)) {
-                    keep_node(hold, &mut service.owed, id, &bytes, handles[1]);
+                // Kept once it has aged (fs-pages-1): opened and closed
+                // within YOUNG_TICKS, it costs init no message.
+                if service.hold.is_some() {
+                    service.young.opened(id, taaj::ticks());
                 }
                 service.opened.push((handles[1], opened, id));
                 bind(handles[1], NODE | id);
@@ -4255,7 +4337,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // A rename or a remove may have moved open nodes (K146): what the hold
     // says of each it moved is said again (hold-rekeep-1) - not of every
     // open node.
-    rekeep_moved(service.hold.as_ref(), &mut service.owed, nodes, &service.opened);
+    rekeep_moved(service.hold.as_ref(), &mut service.owed, nodes, &service.opened, &service.young);
     // K148's test: a request that kills the service, unanswered - only
     // on a channel that may change files (`serve` checked it).
     if reply[0] == Status::Ok as u8 && matches!(Request::decode(&message[..n]), Some(Request { op: protocol::CRASH, .. })) {

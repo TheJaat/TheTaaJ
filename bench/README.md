@@ -78,6 +78,8 @@ qemu-system-x86_64 -accel kvm -cpu host -m 2G -smp 2 -display none -no-reboot
 | getpid | getpid in a loop |
 | tcp_out, tcp_in | 64 MiB guest to host and host to guest, on the user-mode network |
 | tcp_rtt | 64 bytes to the host's echo and back: median and 99th centile |
+
+`taajbench loop WHAT DIR SECONDS` (fs-pages-1) is not part of the table. It repeats one file operation for SECONDS, so a profiler can watch it: append (4 KiB writes, the file cut back every 4 MiB), create (create, write, close, unlink), stat, read (open, read, close) or unlink (create, close, unlink). It prints the count and the microseconds each.
 | tcp_connect | connect, a one-byte answer, close |
 | compose, drag_fps, pointer_move | TheTaaJ only: the display's own `display bench` (K114) |
 
