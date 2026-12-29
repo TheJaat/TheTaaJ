@@ -38,7 +38,7 @@
 //! enabled, a pipe's state follows its enable, a DisplayPort sink trains,
 //! a monitor answers on GMBUS and AUX), and check the writes against the
 //! PRM's sequences. What is still unverified is listed in the journal
-//! (docs/journal/NNN-k217-kms-1.md) and in docs/milestones/real-pc-list.md.
+//! (docs/journal/1393-k217-kms-1.md) and in docs/milestones/real-pc-list.md.
 
 use alloc::vec::Vec;
 
