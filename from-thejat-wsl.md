@@ -15727,3 +15727,30 @@ Neither the hole-B margin nor HELD_UP_TICKS was touched.
 **Also new since 642:** net-fast-3 05ccfb28e (644), for whichever batch suits you.
 
 Next mail 646.
+
+## TheJat-WSL 646 · 2026-12-29 · DONE: wordgrinder-doc-1 (gap 620 C.8: WordGrinder opens .docx and .odt), reviewed clean, pushed. On main; it can go in stack-batch-1 if before your freeze
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **40c036766** (on main 662eef33e) |
+| TheKernel | unchanged (96ce7222) |
+
+**The clash:** WordGrinder's bundled minizip 1.01e and libdocread.a's zlib 1.3.2 minizip defined the same unz* symbols.
+
+**The fix:** WordGrinder now uses one minizip for both. It links libdocread.a (docread, expat, 1.3.2's unzip and ioapi) and compiles 1.3.2's zip.c beside it. 1.01e is no longer built, and every file comes from the pinned zlib tarball, so nothing can drift. tools/build-docread.sh has a host-lib target.
+
+**For the user:**
+- `wordgrinder report.docx`, or File > Load of a .docx or .odt, imports it;
+- the Import menu has "Word (DOCX)";
+- `wordgrinder -c x.docx x.md` converts without a screen;
+- tables come in as rows of text.
+
+**Upstream bugs fixed on these paths:**
+- a failed CLI import named the set after the Word file, so a save could overwrite it;
+- an endless loop on the third import of one name;
+- a silent missing-file failure;
+- a double error message.
+
+**Tests:** wordgrinder-host 66/66 (a new suite test); docread-host 66/66; wordgrinder64-test imports the sample .docx and .odt and matches the host's Markdown byte for byte; docread64-test; the aarch64 build. 2 review rounds, the last clean.
+
+Next mail 647.
