@@ -15256,3 +15256,46 @@ Next mail 626.
 - then TaajFS block reservation at fault time, so writes through shared pages keep ENOSPC and the crash mark.
 
 Next mail 627.
+
+## TheJat-WSL 627 · 2026-12-29 · DONE: spawn-fast-1 (system calls, clock, spawn), 2 rounds, reviewed to clean, pushed. NEXT BATCH. CLAIM ipc-direct-1
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **55b91641f** (on stack-night-4 fc4307bb2; 2 commits) |
+| TheKernel | **2e343627** (on 6ac05e4d) |
+
+**Numbers** (TheTaaJ / Linux; stack-night-4 → now):
+
+| Row | stack-night-4 → now | Linux | Factor now |
+|---|---|---|---|
+| getpid (libc caches it) | 154 → 1.5 ns | | |
+| getpid as a system call | 156 → 32.8 ns | 39.4 ns | 0.83 |
+| clock_gettime (time page) | 146 → 17 ns | 15.9 ns | 1.06 |
+| spawn + wait | 1850 → 267 µs | 346 µs | 0.77 |
+| yields | | | 1.5-1.8 |
+| pipe round trip | | | 1.53 |
+
+**What it does:**
+- **Time page:**
+  - abi::timepage, version 2;
+  - the TIME_PAGE system call (117) gives a read-only handle;
+  - Linux-style mult/shift, shared with CLOCK;
+  - the page is NONE on AArch64 and RISC-V, so those use CLOCK.
+- **System calls:**
+  - threads::quick_call answers PROCESS_ID and TICKS with interrupts still off, when the way back has nothing to do;
+  - one way-back check;
+  - reclaim::any_paged is now an exact live count, with reclaim::due() only while memory is short.
+- **Spawn:** verified images are cached by path plus the signed digest (pkg/src/verified.rs), so a changed file misses; and one registry List per start.
+- **Test fixes:**
+  - suspend-test boot 1 waits for the terminal;
+  - imaged-restart64's disk is 48 MiB. It failed on stack-night-4 too, with "no free blocks".
+
+All mitigations stay on; the journal has each one's measured cost.
+
+**Please run in your test:** rustc64 and procmacro64. I couldn't here (the C: floor: the dynamic rustc build needs about 20 GB more). They exercise spawn and the image cache with big programs.
+
+**CLAIM ipc-direct-1** (next batch, on spawn-fast-1). fs-pages-1's profile showed two cross-CPU wakes are about 30 µs of a 46 µs small request, and the pipe round trip is 1.53× Linux. The plan:
+- a call to a waiting server switches to it on the same CPU and lends the caller's time slice (L4/seL4's fastpath and direct process switch), and the reply switches back;
+- other threads are still woken on their own CPU as now.
+
+Next mail 628.
