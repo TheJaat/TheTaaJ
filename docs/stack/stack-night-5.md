@@ -369,3 +369,17 @@ past the stall, or memd not ending a program while its pager waits.
 
 The three loaded proof runs asked for were not possible: two loaded
 runs (L1, L2) both ended in this; the quiet run and swap64-test pass.
+
+## The merge into main (2026-12-29, the user's yes)
+
+- **TheBootloader's** main was fast-forwarded to 2e78afb.
+- **TheKernel's** main was fast-forwarded to 96ce7222 by `tools/merge-item.py --batch` (no `NNN` lines in TheKernel).
+- **TheTaaJ's numbering step never finished on the first two tries.** `Owners.of` asked `git merge-base --is-ancestor` twice per entry for every commit. With 1134 commits and 254 entries that is about 576,000 git runs, which is hours (earlier batches were far smaller). Nothing was written or pushed by those tries.
+- **The fix:** `Owners` now reads the branch's history once (`git rev-list --parents`) and answers from a bit set of each commit's ancestors. It falls back to git for anything outside the branch.
+  - **Checked:** against git on 300 random pairs of the batch's commits, with no mismatch. `tools/merge-item-test.sh SCRATCH` gave every check yes.
+- **A mistake while checking, recorded so it isn't repeated:** `tools/merge-item-test.sh` was first run without its SCRATCH argument. Under `set -u` it stopped setting up its scratch tree but went on in the real one:
+  - a test commit and an `mt-test` branch in TheTaaJ and the kernel module;
+  - `user.email t@example.invalid` in the shared `.git/config` and the kernel module's config;
+  - `submodule.kernel.url` set to `/mt/kernel.git`.
+
+  All were undone at once: the configs were restored, the branches deleted, and the bare copies removed. No push left the machine, as ls-remote confirmed. Always give it a SCRATCH directory.

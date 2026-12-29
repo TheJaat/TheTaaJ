@@ -368,11 +368,33 @@ class Owners:
 
     def __init__(self, order, first):
         self.order, self.first, self.known = order, first, {}
+        # The branch's history read once: each commit's ancestors since
+        # origin/main, as a bit set. Asking git (merge-base --is-ancestor)
+        # twice per entry per commit took hours on stack-night-5's batch
+        # (1134 commits x 254 entries, about 576000 calls, 2026-12-29);
+        # this is the same answer from one `git rev-list --parents`. Both
+        # sides of every question asked here are commits of the branch
+        # (an entry's first commit is one), so ancestors on main never
+        # matter.
+        self.index, self.ancestors = {}, []
+        for line in git("rev-list", "--topo-order", "--reverse", "--parents", "origin/main..HEAD").splitlines():
+            commit, *parents = line.split()
+            bits = 1 << len(self.ancestors)
+            for parent in parents:
+                if parent in self.index:
+                    bits |= self.ancestors[self.index[parent]]
+            self.index[commit] = len(self.ancestors)
+            self.ancestors.append(bits)
+
+    def _is_ancestor(self, older, newer, cwd):
+        if cwd == ROOT and older in self.index and newer in self.index:
+            return bool(self.ancestors[self.index[newer]] >> self.index[older] & 1)
+        return is_ancestor(older, newer, cwd)
 
     def of(self, commit, cwd=ROOT):
         if commit not in self.known:
-            before = [e for e in self.order if is_ancestor(commit, self.first[e], cwd)]
-            after = [e for e in self.order if is_ancestor(self.first[e], commit, cwd)]
+            before = [e for e in self.order if self._is_ancestor(commit, self.first[e], cwd)]
+            after = [e for e in self.order if self._is_ancestor(self.first[e], commit, cwd)]
             self.known[commit] = before[0] if before else (after[-1] if after else None)
         return self.known[commit]
 
