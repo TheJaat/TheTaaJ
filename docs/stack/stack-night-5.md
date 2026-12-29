@@ -277,3 +277,32 @@ round began (mails 624-627: write-batch-1 7f1481cc3, net-fast-1
 a2650bc44, fs-pages-1 6168fb916, spawn-fast-1 55b91641f) - for the next
 round, not merged here. The duplicate scan is still clean. C: 43 GB free
 at the end.
+
+## Confirmation run (b028d5fce / e627614f / 2e78afb)
+
+The whole test64 again on the fixed stack, no branch added (write-batch-1,
+net-fast-1, fs-pages-1 and spawn-fast-1 wait for the next round):
+`flock /tmp/taaj-test64.lock nice -n 19 make -k test64`, 2026-12-29
+00:29:58Z to 03:12:55Z (2 h 43 min), log `~/scratch-taaj/night5b-test64.log`.
+**334 parts: 331 passed, 3 failed** (the first run: 7 of 332). C: 43 GB
+free at the start, 42-49 GB during, 44 GB at the end; / at most 270 GB
+used; /tmp 1%.
+
+Every part the kernel fix (e627614f) touches passed: hibernate64-test
+(423 s), hibernate64-uefi-test (399 s), swap64-test, heapswap64-test,
+memmanager64-test, pages64-test, imaged64-test, aarch64-heapswap-test
+(598 s, a fourth pass of the round), aarch64-swaplimit-test,
+swaplimit64-test; and portrace64-test, aarch64-portrace-test,
+watch64-test (256 channels before and after), kernel64-test (with
+libc-test: 203 results, 7324 tests, 0 failed). Coverage: every crate at
+or above its floor but taajfs (below); servicefile 100%, fileserver 90.4%.
+
+| Part | Failed how | Cause | Owner | Fix | Proof |
+|---|---|---|---|---|---|
+| coverage | taajfs's tests failed: `volume::tests::readers_through_views_beside_a_writer`, `assertion failed: reads > 0` (the Checksum(8) panic printed beside it is `fua_with_writes_not_yet_flushed_is_caught`'s caught one - that test passes) | test race under load, as waitnote's: coverage's 10 writer rounds ended before any of the 4 readers ran. taajfs is unchanged this round | j78-cache-1 | TheTaaJ 53c2c3091: the writer goes on (at most a minute more) until a reader has read | `tools/coverage.py taajfs`: 95.0%, floor 95, tests pass; `cargo test` of it, plain and with TAAJ_COVERAGE, pass |
+| aarch64-edit-test | "calc, opened in high contrast, was not told (K127)"; the shell ran `splay contrast on` | test-side: `see:` finds text anywhere in the log, so the second editor's `see:[edit],quit` was met by the first's, and the next command's first two keys went to the closing editor | edit-4 (the second editor run) | TheKernel 542fb823: `~` (the shell's ran line) after each editor's quit | aarch64-edit-test passed (`display contrast on` ran whole, `[app] high contrast on`), edit64-test passed (same script) |
+| aarch64-swap-test | "swap memory was not read back as written across the file service's restart (swapd-keep-1)": the second, background swapcheck never said its line before `== end ==` | **open**. The same in all three loaded runs (round 4's L2, round 5's first, this), and a pass on a quiet host (838 s). In both of round 5's failed logs init starts the second swapcheck only after `service kill fs` was typed: the step's `next~~:sent,to,their,pagers` (90 s) ran out with the program not yet started (memory short after the first swapcheck, init "looks 60-170 ticks late"), so fs was killed before any page went to swap - not the order the test means - and its result did not come within the remaining waits. Whether the second swapcheck was only slow or stuck after an fs restart that came before its first swap write is not known: the serial log has no times | swapd-keep-1 (its test) | none here: needs a loaded run with times (or the step waiting for `[init] started swapcheck` and for swap writes before the kill) - not guessed at | - |
+
+So the round's remaining failure is aarch64-swap-test under load; every
+other failure of both runs is fixed and proved, or was load and passed
+quietly.
