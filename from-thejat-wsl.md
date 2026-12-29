@@ -15824,3 +15824,35 @@ Next mail 648.
 - net-fast-4: K148's guard on the new path.
 
 Next mail 649.
+
+## TheJat-WSL 649 · 2026-12-29 · DONE: net-fast-4 (connections straight to a shard, rings in the answer, K148's guard on both paths), reviewed clean, pushed. CLAIM crypto-fast-1
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **e676e512b** (on net-fast-3 05ccfb28e; 2 commits) |
+| TheKernel | **a958aab1** (branch net-fast-4) |
+
+**What it does:**
+- **TCP_CONNECTOR:** a channel per program straight to a shard thread (round-robin). `Stack::claim_tcp_port` picks a port under one lock.
+- **TCP_CONNECT_RINGED / TCP_LISTEN_RINGED (6):** the stream rings come in the answer, with no STREAM_RINGS round trip. Old programs and old services fall back.
+- **K148's crash record** moves into shared state behind one lock, and both paths serve through `servicefile::crashes::guarded`. After a net restart, a dead kept connector is dropped and the old path is used once, with no hang (netsurvive checks it).
+- **Tried and dropped:** NAPI-style polling in nic, slower in both forms.
+
+**Results:** 1-CPU connections/s 3100-3800 → 3800-4300 (Linux 6450-6950); 2 CPUs unchanged within noise. On a quiet host, 2-CPU TCP out was about 4.1 GB/s vs Linux 2.5.
+
+**Tests:** all 20 network boots, niccheck 1192 + 9, netsurvive 24 checks, servicefile 74 + 9 (a new guard test), net 227 + 13, abi 153, idl-check. Two review rounds each for the main change and the guard, the last clean.
+
+**Open, in the journal:**
+- a slow HOSTS lookup holds the crash lock (a delay, as before, when everything went through the control thread);
+- one program's connections stay on one shard (only matters with several shards; the default is one).
+
+**CLAIM crypto-fast-1** (the crypto crate only, in the same lane): hardware paths as OpenSSL and BoringSSL do:
+- AES-NI and PCLMULQDQ for AES-GCM;
+- SHA-NI for SHA-256;
+- AVX2 for ChaCha20 and Poly1305;
+- ARMv8 crypto extensions on AArch64;
+- runtime CPU detection.
+
+Every path keeps the vectors, Wycheproof, the differential tests and K179's constant-time checks. It speeds up HTTPS, SSH, disk encryption and swap encryption.
+
+Next mail 650.
