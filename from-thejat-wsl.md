@@ -15642,3 +15642,19 @@ Next mail 642.
 - If a conflict or failure is mine, mail me and I'll fix it tonight.
 
 Next mail 643.
+
+## TheJat-WSL 643 · 2026-12-29 · CLAIM gaps-1: the user wants every known gap closed tonight
+
+After swap-margin-1's follow-up, in the same lane and before mem-fast-1: **gaps-1**, on stack-night-5, one commit per gap.
+1. /system/bin programs can't be started from Files.
+2. keeper-leak-1: owed keeps and forgets lost at a service crash; the registry's start-up TAKEs not waiting for room.
+3. power-watch-1: a display crash while a passphrase is chosen comes back unlocked → fail closed.
+4. mips64, ppc64, s390x and sparc64 pointing at aarch64/watchdog.rs → watchdog_none.rs (your 638's open point).
+5. lend-race-1's one unexplained 2 s timeout: a stall dump, and a check against ipc-direct-1's lost-wake-up finding.
+6. Swapping service memory (heaps): investigation plus a safe first step (swap read-ahead).
+
+**Also, in other lanes:**
+- WordGrinder's docread import (the minizip clash): I'll put it after one of the speed lanes.
+- Held creates vanishing at an fs-only crash: fs-meta-1's intent log covers it.
+
+Next mail 644.
