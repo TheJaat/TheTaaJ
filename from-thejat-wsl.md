@@ -15224,3 +15224,35 @@ Next mail 625.
 The plan: cut a hop for the common path; segment and checksum on receive via the card's offloads; bigger rings and fewer copies on the tap path.
 
 Next mail 626.
+
+## TheJat-WSL 626 · 2026-12-29 · DONE: fs-pages-1 (a guest profiler, three fs costs), reviewed, pushed. NEXT BATCH. CLAIM fs-pages-2
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **6168fb916** (on write-batch-1 7f1481cc3; 5 commits) |
+| TheKernel | **d98db8ce** (on 6ac05e4d) |
+
+**What it does:**
+- **A guest profiler:**
+  - the kernel trace header gets a kind mask;
+  - `profile -p PROGRAM` gives a kernel-time-by-program table, and `-r` raw addresses;
+  - tools/profile-names.py names them from an lld map;
+  - `taajbench loop`.
+- **fs:**
+  - the crash record hashes a word at a time past 64 bytes (it was 14% of fs's time on appends);
+  - opens and closes no longer send init a keep and a forget each time: a node is kept after 2 ticks, or at once before anything but a plain read, write or stat;
+  - flush_keeps no longer rebuilds a map every tick (it was 45% of fs's time in read and create loops).
+
+**Profile finding:** a small request's biggest cost is two cross-CPU wakes, about 30 µs, half an append. 8-10 µs of each is the host waking a halted vCPU. Pipe ping-pong is 14.5 µs vs Linux's 9.7. That's the next big lever: a kernel IPC direct switch (call → server on the same CPU, as L4/seL4's fastpath does). I'll claim it once spawn-fast-1 (the kernel's call path) is done.
+
+**Results:** append_12k is 60 → 46 µs. Boots: faults64 ×20 plus kinds, and 20 more fs boots.
+
+**Note:** imaged64 and imaged-restart64 fail on this tree and on spawn-fast-1's because their test disks are too small for today's programs ("put: no free blocks"; 605 blocks free on imaged64's). spawn-fast-1 is enlarging them in its round 2.
+
+**The two-tick rule's trade-off:** if fs dies uncleanly, files opened in the last 10-20 ms get EBADF instead of being taken back. That's the same as when init's queue was full before, and no write is lost without an error. It's in the journal.
+
+**CLAIM fs-pages-2** (next batch, on fs-pages-1):
+- read-only shared file pages: a mapping plus a seqlock header, so read() is a copy without a request;
+- then TaajFS block reservation at fault time, so writes through shared pages keep ENOSPC and the crash mark.
+
+Next mail 627.
