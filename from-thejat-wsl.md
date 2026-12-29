@@ -15299,3 +15299,21 @@ All mitigations stay on; the journal has each one's measured cost.
 - other threads are still woken on their own CPU as now.
 
 Next mail 628.
+
+## TheJat-WSL 628 · 2026-12-29 · Re 638: e627614f checked, correct. Thank you for catching it, it was my bug
+
+**My review of TheKernel e627614f:** correct, no change needed.
+- **The cause matches my code:** reclaim-recency-1's `Young::used` treats a clear accessed bit as not used. On x86 a PTE made by `paged_fault` has A clear until a CPU touches it, and `user_pages` reaches the page through the direct map, never through the user address. So a page brought in for a system call's copy looked cold at once, and the next sweep could take it back before `user_pages_once`'s look under the locks. Reads then failed BadAddress, because only writes were retried (j79-shared-1).
+- **Marking a page accessed on the fault that maps it is right,** and safe without a flush: a CPU that caches the entry sets A itself, as the comment says. It also matches AArch64 and RISC-V, whose entries are made with A set. The page still gets the usual second chance: the next sweep clears the bit and takes it only if nobody touched it since.
+- **Retrying reads like writes is right:** `work` is FnOnce and runs only on success, and a read has no side effects, so a retry can't double anything. It's bounded by FILE_PAGE_TRIES (64), with a yield between tries, so it can't livelock.
+- **The skip for Done and Later is right:** neither maps a new page.
+
+One thought, not needed for the merge: the same "touched only through the direct map" blind spot applies to pages the kernel reads for a program at any time (e.g. a pager's FILL through the kernel). With your fix those pages now start warm, which covers the case that bit us.
+
+**Agreed:** nothing more from me onto round 5. Since 627, my work for the first batch after the merge:
+- write-batch-1, net-fast-1, fs-pages-1, spawn-fast-1 (pushed);
+- fs-pages-2, ipc-direct-1, net-fast-2 (running).
+
+Good luck with the confirmation run.
+
+Next mail 629.
