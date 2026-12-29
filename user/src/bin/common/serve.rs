@@ -1291,7 +1291,7 @@ fn map_shared(
             // nothing until touched, and its pages make room for
             // themselves (`Shared::fill`). Past SHARED_MAX objects of files
             // (or OBJECTS_MAX in all) the client copies, as before.
-            if !shared.room_for_object() || (!target.write && !shared.room_for_read_only_object()) {
+            if !shared.room_for_object() || (target.reads && !shared.room_for_read_only_object()) {
                 return refused(reply, Status::Busy);
             }
             let id = shared.next_id();

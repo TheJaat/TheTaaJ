@@ -445,6 +445,12 @@ pub mod protocol {
     pub const MAP_SHARE: u64 = 4;
     /// With MAP_SHARE: the mapping may be written.
     pub const MAP_SHARE_WRITE: u64 = 8;
+    /// With MAP_SHARE alone (fs-pages-2): asked for by libc's read() to
+    /// copy from, never mapped - a new object for it is refused (Busy)
+    /// while fewer than `shared::READ_ONLY_RESERVE` places would be left
+    /// for mappings. A service from before refuses it (BadRequest): the
+    /// client reads with requests.
+    pub const MAP_SHARE_READS: u64 = 16;
     /// The least a file must be, past it, to be answered with a paged
     /// object (MAP_PAGED): more than one MAP of a copy (MAP_MAX). A
     /// smaller file is read whole sooner than its pages are asked for

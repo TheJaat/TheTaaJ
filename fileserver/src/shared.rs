@@ -732,8 +732,9 @@ impl Shared {
         self.files.iter().filter(|file| !file.detached).count() < SHARED_MAX && self.files.len() < OBJECTS_MAX
     }
 
-    /// Room for a new object asked only to read (fs-pages-2: libc's
-    /// read() asks for one at a descriptor's second read): only while
+    /// Room for a new object asked only to read from (MAP_SHARE_READS,
+    /// fs-pages-2: libc's read() asks for one at a descriptor's second
+    /// read; a read-only mapping is not counted so): only while
     /// READ_ONLY_RESERVE places are left after it - a program reading
     /// many files never takes the last places from a writable mapping,
     /// which has no other way to be shared.

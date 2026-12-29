@@ -3101,7 +3101,7 @@ impl File {
                 return None;
             }
             let length = opened.size.checked_next_multiple_of(crate::page_size())?;
-            match self.map_flags(0, length, protocol::MAP_SHARE) {
+            match self.map_flags(0, length, protocol::MAP_SHARE | protocol::MAP_SHARE_READS) {
                 Ok((object, bytes)) if bytes == opened.size => share.object = object,
                 Ok((object, _)) => {
                     let _ = crate::close(object);
@@ -3127,7 +3127,9 @@ impl File {
             }
             done += piece;
         }
-        if !opened.still() {
+        // Both again (the review): a change, or the service's end and a
+        // new one's change, while the copy was made.
+        if !opened.still() || !matches!(crate::poll(&[self.channel]), Ok(None)) {
             share.turn_off();
             return None;
         }

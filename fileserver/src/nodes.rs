@@ -130,6 +130,8 @@ pub struct MapTarget {
     pub share: bool,
     /// MAP_SHARE_WRITE: it may be mapped writable (the channel may write).
     pub write: bool,
+    /// MAP_SHARE_READS (fs-pages-2): for libc's read() to copy from.
+    pub reads: bool,
 }
 
 /// Which node a channel stands for: an index into the table.
@@ -886,14 +888,16 @@ impl Nodes {
         let (Some(length), Some(flags)) = (length, flags) else {
             return Err(Status::BadRequest);
         };
-        let known = protocol::MAP_PROGRAM | protocol::MAP_PAGED | protocol::MAP_SHARE | protocol::MAP_SHARE_WRITE;
+        let known = protocol::MAP_PROGRAM | protocol::MAP_PAGED | protocol::MAP_SHARE | protocol::MAP_SHARE_WRITE | protocol::MAP_SHARE_READS;
         if offset % protocol::MAP_ALIGN != 0 || length == 0 || flags & !known != 0 {
             return Err(Status::BadRequest);
         }
         // Shared (j79-shared-1): alone, or with MAP_SHARE_WRITE.
         let share = flags & protocol::MAP_SHARE != 0;
         let write = flags & protocol::MAP_SHARE_WRITE != 0;
-        if (write && !share) || (share && flags & (protocol::MAP_PROGRAM | protocol::MAP_PAGED) != 0) {
+        // To read from (fs-pages-2): with MAP_SHARE alone.
+        let reads = flags & protocol::MAP_SHARE_READS != 0;
+        if (write && !share) || (reads && (!share || write)) || (share && flags & (protocol::MAP_PROGRAM | protocol::MAP_PAGED) != 0) {
             return Err(Status::BadRequest);
         }
         let paged = flags & protocol::MAP_PAGED != 0;
@@ -918,7 +922,7 @@ impl Nodes {
         let links = store.metadata(&path)?.links;
         let cache = crate::mapcache::cacheable(&path, links);
         let file_bytes = size.saturating_sub(offset).min(length);
-        Ok(MapTarget { key: crate::mapcache::Key { path, stamp, size, offset, length }, file_bytes, cache, program: flags & protocol::MAP_PROGRAM != 0, paged, share, write })
+        Ok(MapTarget { key: crate::mapcache::Key { path, stamp, size, offset, length }, file_bytes, cache, program: flags & protocol::MAP_PROGRAM != 0, paged, share, write, reads })
     }
 
     /// The changes noted since the last time: for the service to tell
@@ -1633,6 +1637,11 @@ mod tests {
         assert_eq!(shared(&nodes, &mut store, ROOT, 4096, protocol::MAP_SHARE | protocol::MAP_PROGRAM), Err(Status::BadRequest as u8));
         assert_eq!(shared(&nodes, &mut store, ROOT_READ_ONLY, 4096, write), Err(Status::ReadOnly as u8), "a channel that only reads");
         assert_eq!(shared(&nodes, &mut store, ROOT_READ_ONLY, 4096, protocol::MAP_SHARE), Ok((true, false)));
+        // MAP_SHARE_READS (fs-pages-2): with MAP_SHARE alone.
+        let reads = protocol::MAP_SHARE | protocol::MAP_SHARE_READS;
+        assert_eq!(shared(&nodes, &mut store, ROOT_READ_ONLY, 4096, reads), Ok((true, false)));
+        assert_eq!(shared(&nodes, &mut store, ROOT, 4096, protocol::MAP_SHARE_READS), Err(Status::BadRequest as u8), "reads without share");
+        assert_eq!(shared(&nodes, &mut store, ROOT, 4096, reads | protocol::MAP_SHARE_WRITE), Err(Status::BadRequest as u8), "reads and write");
         // Through a symbolic link: the client follows it.
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, "l", 0, b"d/a").0, Status::Ok);
         assert_eq!(map(&nodes, &mut store, ROOT, "l", 0, 4096), Err(Status::Link));
