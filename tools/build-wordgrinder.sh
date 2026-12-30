@@ -27,8 +27,11 @@
 # script writing a ninja file from pkg-config's answers for the host -
 # nothing TheTaaJ can answer - so this script is its build: build.lua's
 # list of files and its flags for the "static" curses build with the
-# built-in Lua 5.1, lpeg, LuaBitOp, minizip and uthash, written out
-# here. Like upstream, it first compiles the built-in Lua for the host
+# built-in Lua 5.1, lpeg, LuaBitOp and uthash, written out here - and
+# with zlib 1.3.2's minizip and docread's library (tools/build-docread.sh
+# builds them into OUT/docread) in place of the bundled minizip 1.01e, so
+# that WordGrinder imports Word files through docread (patches/03,
+# wordgrinder-doc-1). Like upstream, it first compiles the built-in Lua for the host
 # and runs tools/multibin2c.lua with it: WordGrinder's Lua program
 # (src/lua, 50 files) becomes a C table compiled into the binary, as
 # text - nothing in it depends on the machine it was made on. The host
@@ -61,6 +64,8 @@ plain() {
 }
 ARCH=$1
 OUT=$2
+# As given, for tools/build-docread.sh (which takes them so itself).
+GIVEN_CFLAGS=${3:-} GIVEN_LDFLAGS=${4:-} GIVEN_LIBC_A=${5:-} GIVEN_LIBZ_A=${6:-}
 case $ARCH in
     x86_64 | aarch64)
         CFLAGS=$(plain "$(absolute "$3")")
@@ -115,7 +120,7 @@ fetch "$PDC_TARBALL" "https://github.com/Bill-Gray/PDCursesMod/archive/refs/tags
 headers=
 [ "$ARCH" = host ] || headers=$(find "$ROOT/libc/include" -name '*.h' | sort)
 stamp=$( (echo "$WG_VERSION $PDC_VERSION $ARCH ${CFLAGS:-} ${LDFLAGS:-}"; cat "$ROOT"/ports/pdcurses/patches/*.patch \
-    "$ROOT"/ports/wordgrinder/patches/*.patch "$0" $headers) | sha256sum | cut -d' ' -f1)
+    "$ROOT"/ports/wordgrinder/patches/*.patch "$0" "$ROOT/tools/build-docread.sh" "$ROOT/ports/docread/docread.h" $headers) | sha256sum | cut -d' ' -f1)
 PDC=$OUT/pdcurses
 WG=$OUT/wg-src
 OBJ=$OUT/obj
@@ -141,7 +146,7 @@ fi
 # files are run in it.
 LUA_FILES="_prologue events main xml utils redraw settings document forms ui browser html margin xpattern fileio
     export export/text export/html export/latex export/troff export/opendocument export/markdown
-    import import/html import/text import/opendocument import/markdown navigate
+    import import/html import/text import/opendocument import/markdown import/docx navigate
     addons/goto addons/autosave addons/docsetman addons/scrapbook addons/statusbar_charstyle
     addons/statusbar_pagecount addons/statusbar_position addons/statusbar_wordcount addons/debug
     addons/look-and-feel addons/keymapoverride addons/smartquotes addons/undo addons/spillchocker
@@ -188,7 +193,17 @@ PDC_DEFS="-DPDC_WIDE -DPDC_FORCE_UTF8"
 # its tmpnam (LUA_USE_EMU_TMPNAM: no LUA_USE_POSIX, so no io.popen -
 # WordGrinder never runs a program), and the -Os -DNDEBUG of a release.
 WG_DEFS="-DVERSION=\"$WG_VERSION\" -DFILEFORMAT=8 -DNOUNCRYPT -DNOCRYPT -DEMULATED_WCWIDTH -DWINSHIM -DLUA_USE_EMU_TMPNAM -DARCH=\"unix\""
-WG_INCS="-I $WG/src/c -I $WG/src/c/emu/lua-5.1.5 -I $WG/src/c/emu/luabitop -I $WG/src/c/emu/uthash -I $WG/src/c/emu/minizip -I $WG/src/c/emu/lpeg"
+# One minizip for WordGrinder and docread (wordgrinder-doc-1): zlib
+# 1.3.2's, the one libdocread.a holds (its unzip.c and ioapi.c; zip.c
+# compiled here from the same tree), not WordGrinder's bundled 1.01e -
+# whose unzOpen and the rest clashed with libdocread.a's at the link.
+DR=$OUT/docread
+if [ "$ARCH" = host ]; then
+    "$ROOT/tools/build-docread.sh" host-lib "$DR" > /dev/null
+else
+    "$ROOT/tools/build-docread.sh" "$ARCH" "$DR" "$GIVEN_CFLAGS" "$GIVEN_LDFLAGS" "$GIVEN_LIBC_A" "$GIVEN_LIBZ_A" > /dev/null
+fi
+WG_INCS="-I $WG/src/c -I $WG/src/c/emu/lua-5.1.5 -I $WG/src/c/emu/luabitop -I $WG/src/c/emu/uthash -I $DR/minizip -I $ROOT/ports/docread -I $WG/src/c/emu/lpeg"
 ZINC="-I $ROOT/ports/zlib -DZ_HAVE_UNISTD_H" # zlib.h as ZLIB_CFLAGS says it
 # The compilers' warnings go to OUT/warnings.log (emptied when the trees
 # are made again), never fatal - as build-sc.sh. PDCursesMod with -w.
@@ -226,7 +241,6 @@ WG_SOURCES="src/c/utils.c src/c/filesystem.c src/c/zip.c src/c/main.c src/c/lua.
     src/c/emu/lua-5.1.5/ltablib.c src/c/emu/lua-5.1.5/ltm.c src/c/emu/lua-5.1.5/lundump.c src/c/emu/lua-5.1.5/lvm.c
     src/c/emu/lua-5.1.5/lzio.c src/c/emu/lua-5.1.5/winshim.c src/c/emu/tmpnam.c
     src/c/arch/unix/cursesw/dpy.c
-    src/c/emu/minizip/ioapi.c src/c/emu/minizip/zip.c src/c/emu/minizip/unzip.c
     src/c/emu/lpeg/lpvm.c src/c/emu/lpeg/lpcap.c src/c/emu/lpeg/lptree.c src/c/emu/lpeg/lpcode.c src/c/emu/lpeg/lpprint.c"
 objects=
 for source in $WG_SOURCES "$OBJ/luascripts.c"; do
@@ -236,6 +250,9 @@ for source in $WG_SOURCES "$OBJ/luascripts.c"; do
         -Werror=implicit-function-declaration -Wall -Wno-unused-function $WG_DEFS $WG_INCS $ZINC $PDC_DEFS -I "$PDC"
     objects="$objects $object"
 done
+# minizip's zip.c, as libdocread.a's unzip.c and ioapi.c are built.
+compile "$DR/minizip/zip.c" "$OBJ/mz-zip.o" -std=gnu99 -Os -DNDEBUG -ffunction-sections -fdata-sections -DNOCRYPT -DIOAPI_NO_64 $ZINC -I "$DR/minizip" -w
+objects="$objects $OBJ/mz-zip.o"
 
 # zlib for the host build: ports/zlib compiled as the Makefile's
 # zlib64 does (its ZLIB_PARTS), so the host's sees the same zlib.
@@ -252,12 +269,12 @@ if [ "$ARCH" = host ]; then
 fi
 
 program=$OUT/wordgrinder
-if [ ! -f "$program" ] || [ -n "$(find $objects "$OUT/libpdcursesw.a" "$LIBZ_A" ${LIBC_A:-} -newer "$program" 2> /dev/null)" ]; then
+if [ ! -f "$program" ] || [ -n "$(find $objects "$OUT/libpdcursesw.a" "$DR/libdocread.a" "$LIBZ_A" ${LIBC_A:-} -newer "$program" 2> /dev/null)" ]; then
     echo "  LD      wordgrinder ($ARCH)"
     if [ "$ARCH" = host ]; then
-        clang -o "$program.new" $objects "$OUT/libpdcursesw.a" "$LIBZ_A" -lm -Wl,--gc-sections
+        clang -o "$program.new" $objects "$OUT/libpdcursesw.a" "$DR/libdocread.a" "$LIBZ_A" -lm -Wl,--gc-sections
     else
-        ld.lld $LDFLAGS --gc-sections $objects "$OUT/libpdcursesw.a" "$LIBZ_A" "$LIBC_A" -o "$program.new"
+        ld.lld $LDFLAGS --gc-sections $objects "$OUT/libpdcursesw.a" "$DR/libdocread.a" "$LIBZ_A" "$LIBC_A" -o "$program.new"
     fi
     mv "$program.new" "$program"
 fi

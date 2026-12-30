@@ -34,6 +34,11 @@
 #   wordgrinder -c letter.wg letter.html   (and letter.md, letter.odt)
 #   wordgrinder -c letter.odt back.txt
 #                       the .odt read back by WordGrinder's own importer
+#   wordgrinder -c sample.docx docx.md   (and sample.odt to odt.md)
+#                       ports/docread/docs.py's sample Word and
+#                       OpenDocument files imported (the .docx through
+#                       docread, wordgrinder-doc-1) and written as
+#                       Markdown: each the host WordGrinder's to the byte
 #   echo done
 
 set -u
@@ -67,6 +72,11 @@ rm -f "$DISK" "$LOG".*
 "$TFSTOOL" mkfs "$DISK" 4096 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
 "$TFSTOOL" put "$DISK" wordgrinder "$WG" > /dev/null || fail "cannot put wordgrinder on the disk"
 "$TFSTOOL" put "$DISK" letter.txt "$ROOT/ports/wordgrinder/letter.txt" > /dev/null || fail "cannot put letter.txt on the disk"
+mkdir -p "$LOG.docs"
+python3 -I "$ROOT/ports/docread/docs.py" "$LOG.docs" || fail "docs.py could not write the sample documents"
+for file in sample.docx sample.odt; do
+    "$TFSTOOL" put "$DISK" "$file" "$LOG.docs/$file" > /dev/null || fail "cannot put $file on the disk"
+done
 
 # Each step waits for what WordGrinder says after it. The typed text is
 # not waited for: curses draws it a character at a time, never as one
@@ -81,6 +91,8 @@ steps="$steps $(keys 'wordgrinder -c letter.wg letter.html') ret ~~"
 steps="$steps $(keys 'wordgrinder -c letter.wg letter.md') ret ~~"
 steps="$steps $(keys 'wordgrinder -c letter.wg letter.odt') ret ~~"
 steps="$steps $(keys 'wordgrinder -c letter.odt back.txt') ret ~~"
+steps="$steps $(keys 'wordgrinder -c sample.docx docx.md') ret ~~"
+steps="$steps $(keys 'wordgrinder -c sample.odt odt.md') ret ~~"
 steps="$steps $(keys 'echo done') ret ~"
 
 echo "Booting to write a letter with WordGrinder (log: $LOG)..."
@@ -95,11 +107,13 @@ said 'Save succeeded\.' "WordGrinder did not save letter.wg (Ctrl+S)"
 said '\[shell\] line: "wordgrinder -c letter.wg letter.html"' "the shell did not get its keys back after WordGrinder"
 said '\[shell\] line: "wordgrinder -c letter.odt back.txt"' "the .odt was not imported"
 said '\[shell\] line: "echo done"' "the shell did not get its keys back at the end"
-[ "$(grep -ac '"wordgrinder" exited with code 0' "$LOG")" -ge 6 ] || fail "not every wordgrinder run exited with 0"
+said '\[shell\] line: "wordgrinder -c sample.docx docx.md"' "the sample .docx was not imported"
+said '\[shell\] line: "wordgrinder -c sample.odt odt.md"' "the sample .odt was not imported"
+[ "$(grep -ac '"wordgrinder" exited with code 0' "$LOG")" -ge 8 ] || fail "not every wordgrinder run exited with 0"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 
 # The files themselves, off the disk.
-for file in letter.wg letter.html letter.md letter.odt back.txt; do
+for file in letter.wg letter.html letter.md letter.odt back.txt docx.md odt.md; do
     "$TFSTOOL" get "$DISK" "$file" > "$LOG.$file" || fail "$file cannot be read off the disk"
 done
 # The typed paragraph in the document: the bold word between WordGrinder's
@@ -137,5 +151,15 @@ if b'<text:span text:style-name="B">TheTaaJ</text:span>' not in content:
 EOF
 grep -q '^Words ground on TheTaaJ\.$' "$LOG.back.txt" || fail "the .odt imported on TheTaaJ has not the paragraph: $(cat "$LOG.back.txt")"
 grep -q '^The second paragraph\.$' "$LOG.back.txt" || fail "the .odt imported on TheTaaJ lost the text: $(cat "$LOG.back.txt")"
-echo "WordGrinder on TheTaaJ: a letter imported, edited (a bold word), saved and exported; the host's WordGrinder makes the same HTML, Markdown and .odt of it, and TheTaaJ read its own .odt back"
+# The sample Word and OpenDocument files, imported on TheTaaJ: the
+# host's WordGrinder's Markdown of each, to the byte, with the sample's
+# heading and its bold word.
+for kind in docx odt; do
+    env -u HOME "$HOST_WG" -c "$LOG.docs/sample.$kind" "$host/$kind.md" < /dev/null > /dev/null 2>&1 \
+        || fail "the host's WordGrinder could not import sample.$kind"
+    grep -q '^# Report title$' "$LOG.$kind.md" || fail "sample.$kind imported on TheTaaJ has not the heading: $(head -n 20 "$LOG.$kind.md")"
+    grep -q '<b>bold</b>' "$LOG.$kind.md" || fail "sample.$kind imported on TheTaaJ has not the bold word: $(head -n 20 "$LOG.$kind.md")"
+    cmp -s "$host/$kind.md" "$LOG.$kind.md" || fail "TheTaaJ's import of sample.$kind differs from the host's: $(diff "$host/$kind.md" "$LOG.$kind.md" | head -n 20)"
+done
+echo "WordGrinder on TheTaaJ: a letter imported, edited (a bold word), saved and exported; the host's WordGrinder makes the same HTML, Markdown and .odt of it, and TheTaaJ read its own .odt back; a Word (.docx, through docread) and an OpenDocument file imported as on the host"
 exit 0
