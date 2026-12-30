@@ -1291,7 +1291,8 @@ Entry crypto-fast-1 made it fast without weakening anything; the portable code a
 - **On the CPU's instructions where it has them**, found at run time (CPUID on x86-64, the HWCAP bits on AArch64): AES-GCM with AES-NI and PCLMULQDQ, eight blocks at a time, or VAES and VPCLMULQDQ on 256-bit registers where the CPU has those; AArch64's AES and PMULL; ChaCha20 eight blocks at a time on AVX2, four on Neon. These instructions take the same time whatever the data. `TAAJ_CRYPTO_HW=portable` (or `hw::set_portable`) forces the portable code, so both paths can be tested on one CPU.
 - **Ed25519** multiplies by the base point with a table of its multiples (ref10's way): every lookup reads all eight entries and keeps one with masks, so the address does not depend on the secret. Verifying uses a variable-time double multiplication, which is fine: everything in it is public.
 - **Field inversion** uses ref10's addition chain, with squarings of their own. **Scalar reduction** uses Barrett's method (HAC 14.42): no branches, checked against the old bit-by-bit code by a test.
-- **Poly1305** works on 64-bit words (130 bits in three words), as OpenSSL does.
+- **Poly1305** works on 64-bit words (130 bits in three words), as OpenSSL does. Since crypto-fast-2, long messages go four blocks at a time on AVX2: 26-bit limbs in 64-bit lanes, each lane a Horner sum of every fourth block times r^4, as OpenSSL's and BoringSSL's poly1305-x86_64 do.
+- **X25519** (crypto-fast-2), where the CPU has BMI2 and ADX: the field in four 64-bit words, multiplied with MULX and two carry chains at once (ADCX, ADOX), as OpenSSL's x25519-x86_64 does. The ladder and its masked swap are unchanged.
 
 The crate is built at `opt-level = 3` on TheTaaJ, unlike the rest of the programs, which are built small ("s"): at "s", X25519 and Ed25519 ran at half the speed or less.
 

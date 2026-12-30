@@ -204,8 +204,9 @@ x86_64-unknown-none 26 AesGcm::ctr
 x86_64-unknown-none 3 AesGcm::tag
 x86_64-unknown-none 0 Fe::pow_2_250_1
 x86_64-unknown-none 3 Fe::to_bytes
+x86_64-unknown-none 7 Poly1305::blocks
 x86_64-unknown-none 3 Poly1305::finish
-x86_64-unknown-none 7 Poly1305::update
+x86_64-unknown-none 4 Poly1305::update
 x86_64-unknown-none 4 argon2::compress
 x86_64-unknown-none 1 chacha20::block_into
 x86_64-unknown-none 11 chacha20::xor
@@ -225,8 +226,11 @@ x86_64-unknown-none 6 hw asm taaj_hw_aes_encrypt
 x86_64-unknown-none 0 hw asm taaj_hw_aes_subword
 x86_64-unknown-none 2 hw asm taaj_hw_chacha20
 x86_64-unknown-none 0 hw asm taaj_hw_clmul
+x86_64-unknown-none 0 hw asm taaj_hw_fe64_mul
+x86_64-unknown-none 0 hw asm taaj_hw_fe64_sqr
 x86_64-unknown-none 4 hw asm taaj_hw_ghash
 x86_64-unknown-none 4 hw asm taaj_hw_ghash_wide
+x86_64-unknown-none 2 hw asm taaj_hw_poly1305
 x86_64-unknown-none 1 hw asm taaj_hw_sha256
 x86_64-unknown-none 1 hw asm taaj_hw_sha512
 x86_64-unknown-none 13 mldsa Expanded::new
@@ -486,4 +490,4 @@ x86_64-unknown-none 0 scalar25519::reduce_words
 x86_64-unknown-none 7 sha3 Sponge::squeeze
 x86_64-unknown-none 5 sha3 Sponge::update
 x86_64-unknown-none 1 sha3 keccak_f
-x86_64-unknown-none 1 x25519::x25519
+x86_64-unknown-none 8 x25519::x25519

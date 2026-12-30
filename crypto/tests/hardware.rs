@@ -78,6 +78,7 @@ fn the_cpu_is_asked_and_the_knob_works() {
         // Linux lists avx2 only where the kernel saves the YMM registers.
         assert_eq!(offered.chacha, cpuinfo("avx2"));
         assert_eq!(offered.wide, cpuinfo("avx2") && cpuinfo("vaes") && cpuinfo("vpclmulqdq") && offered.aes && offered.clmul);
+        assert_eq!(offered.mulx, cpuinfo("bmi2") && cpuinfo("adx"));
         // (Linux 6.6's /proc/cpuinfo has no flag for SHA512 yet: asked
         // of CPUID itself in the tests below.)
     } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
@@ -88,6 +89,7 @@ fn the_cpu_is_asked_and_the_knob_works() {
         assert_eq!(offered.sha512, cpuinfo("sha512"));
         assert!(offered.chacha);
         assert!(!offered.wide);
+        assert!(!offered.mulx);
     } else {
         assert_eq!(offered, Features::default());
     }
@@ -103,7 +105,7 @@ fn the_cpu_is_asked_and_the_knob_works() {
 /// field's steps.
 #[test]
 fn isar0_is_decoded() {
-    let all = Features { aes: true, clmul: true, sha256: true, sha512: true, chacha: false, wide: false };
+    let all = Features { aes: true, clmul: true, sha256: true, sha512: true, chacha: false, wide: false, mulx: false };
     // cortex-a72: AES 2 (with PMULL), SHA1 1, SHA2 1, CRC32 1.
     assert_eq!(Features::from_isar0(0x11120), Features { sha512: false, ..all });
     // max: AES 2, SHA2 2 (SHA-512 too), and much more.
@@ -321,5 +323,84 @@ fn chacha20_agrees_at_every_length_and_counter() {
             assert_eq!(back, message);
             (data, tag)
         });
+    }
+}
+
+/// Poly1305's four-block routine (AVX2; crypto-fast-2) against the
+/// portable code: random keys and messages fed in random pieces, so that
+/// runs start after a partial block and end before one; then the extremes
+/// - every key and message byte 0xff (r clamped to its largest, each
+/// block 2^129 - 1), which push the 26-bit limbs to their bounds.
+#[test]
+fn poly1305_agrees_in_pieces_and_at_the_extremes() {
+    let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = Random(seed());
+    let tag = |key: &[u8; 32], message: &[u8], cuts: &[usize]| {
+        let mut mac = crypto::poly1305::Poly1305::new(key);
+        let mut at = 0;
+        for &cut in cuts {
+            let end = (at + cut).min(message.len());
+            mac.update(&message[at..end]);
+            at = end;
+        }
+        mac.update(&message[at..]);
+        mac.finish()
+    };
+    for round in 0..600 {
+        let key: [u8; 32] = r.bytes(32).try_into().unwrap();
+        let length = if round < 200 { 200 + round * 7 } else { r.below(5000) };
+        let message = r.bytes(length);
+        let cuts: Vec<usize> = (0..r.below(4)).map(|_| r.below(700)).collect();
+        both("Poly1305", |f| f.chacha && cfg!(target_arch = "x86_64"), || tag(&key, &message, &cuts));
+    }
+    for length in [256, 320, 1024, 4096, 16384, 16384 + 15] {
+        for (key_byte, message_byte) in [(0xff, 0xff), (0xff, 0x00), (0x00, 0xff), (0x5a, 0xff)] {
+            let key = [key_byte; 32];
+            let message = vec![message_byte; length];
+            both("Poly1305, the extremes", |f| f.chacha && cfg!(target_arch = "x86_64"), || tag(&key, &message, &[]));
+        }
+    }
+}
+
+/// X25519 on the four-word field (MULX and ADX; crypto-fast-2) against
+/// the portable 51-bit limbs: random scalars and points, then the points
+/// that test the edges - 0, 1, p - 1, p, p + 1, 2^255 - 1 (above p, taken
+/// mod p), the top bit set (ignored), and the small-order points that
+/// make the result 0 - each with random scalars.
+#[test]
+fn x25519_agrees_on_random_and_edge_points() {
+    let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = Random(seed());
+    let words = |w: [u64; 4]| -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, word) in w.iter().enumerate() {
+            out[8 * i..8 * i + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    };
+    let p = [0xffff_ffff_ffff_ffed, u64::MAX, u64::MAX, 0x7fff_ffff_ffff_ffff];
+    let mut points: Vec<[u8; 32]> = vec![
+        [0; 32],
+        words([1, 0, 0, 0]),
+        words([9, 0, 0, 0]),
+        words([p[0] - 1, p[1], p[2], p[3]]),
+        words(p),
+        words([p[0] + 1, p[1], p[2], p[3]]),
+        words([u64::MAX, u64::MAX, u64::MAX, 0x7fff_ffff_ffff_ffff]),
+        [0xff; 32],
+        words([0, 0, 0, 1 << 63]),
+        // Small order (RFC 7748's list, Wycheproof's).
+        words([0xb8495f16056286e0, 0x00b1d0b1fd0ee05f, 0x15aeb5c7cdd3f3d3, 0x57119fd0dd4e3e75]),
+        words([0x1fd59a6b1baf44c7, 0xb179be1a8a29e7e1, 0x9b41440bd832d7ea, 0x00c4fe6c829ec66b]),
+        words([0xffffffffffffffec, u64::MAX, u64::MAX, 0x7fffffffffffffff]),
+    ];
+    for _ in 0..300 {
+        points.push(r.bytes(32).try_into().unwrap());
+    }
+    for point in &points {
+        for _ in 0..3 {
+            let scalar: [u8; 32] = r.bytes(32).try_into().unwrap();
+            both("X25519", |f| f.mulx, || crypto::x25519::x25519(&scalar, point));
+        }
     }
 }

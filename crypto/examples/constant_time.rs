@@ -309,6 +309,7 @@ fn suite<S: Suite>(budget: Duration, name: &str) {
         let mut data = long;
         sink ^= S::chacha20poly1305_seal(key, &[1; 12], b"ad", &mut data)[0];
     });
+    measure("Poly1305 over 1 KiB, the key (crypto-fast-2)", name, budget, |key| sink ^= S::poly1305(key, &long)[0]);
     measure("AES-256-GCM seal over 1 KiB, the key (crypto-fast-1)", name, budget, |key| {
         let mut data = long;
         sink ^= S::aes_gcm_seal(key, &[1; 12], b"ad", &mut data).map_or(0, |t| t[0]);

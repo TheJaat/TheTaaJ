@@ -47,6 +47,7 @@ const SHA256: u8 = 4;
 const SHA512: u8 = 8;
 const CHACHA: u8 = 16;
 const WIDE: u8 = 32;
+const MULX: u8 = 64;
 const DECIDED: u8 = 0x80;
 
 static CHOSEN: AtomicU8 = AtomicU8::new(0);
@@ -75,11 +76,14 @@ pub struct Features {
     /// instruction (crypto-fast-1). Not in `describe` either:
     /// `gcm_engine` names it.
     pub wide: bool,
+    /// BMI2 (MULX) and ADX (ADCX, ADOX), x86_64: X25519's field in four
+    /// 64-bit words (crypto-fast-2). Named by `x25519_engine`.
+    pub mulx: bool,
 }
 
 impl Features {
     fn from_bits(bits: u8) -> Features {
-        Features { aes: bits & AES != 0, clmul: bits & CLMUL != 0, sha256: bits & SHA256 != 0, sha512: bits & SHA512 != 0, chacha: bits & CHACHA != 0, wide: bits & WIDE != 0 }
+        Features { aes: bits & AES != 0, clmul: bits & CLMUL != 0, sha256: bits & SHA256 != 0, sha512: bits & SHA512 != 0, chacha: bits & CHACHA != 0, wide: bits & WIDE != 0, mulx: bits & MULX != 0 }
     }
 
     /// What ID_AA64ISAR0_EL1's value offers: its AES field (bits 7:4 - 1
@@ -98,6 +102,15 @@ impl Features {
             (false, _) => "portable",
             (true, false) => "AVX2, 8 blocks",
             (true, true) => "Neon, 4 blocks",
+        }
+    }
+
+    /// What X25519's field runs on, for a program to say.
+    pub fn x25519_engine(&self) -> &'static str {
+        if self.mulx {
+            "MULX and ADX, 4 words"
+        } else {
+            "portable, 5 limbs"
         }
     }
 
@@ -191,6 +204,12 @@ fn detect() -> u8 {
         let leaf7 = unsafe { __cpuid_count(7, 0) };
         if leaf7.ebx & (1 << 29) != 0 {
             bits |= SHA256;
+        }
+        // BMI2 (EBX 8) and ADX (EBX 19): general registers only, nothing
+        // for the kernel to save.
+        let mulx = (1 << 8) | (1 << 19);
+        if leaf7.ebx & mulx == mulx {
+            bits |= MULX;
         }
         let avx = (1 << 27) | (1 << 28);
         if leaf7.ebx & (1 << 5) != 0 && leaf1.ecx & avx == avx {
@@ -364,6 +383,65 @@ static CHACHA_CONSTANTS: [u8; 48] = {
     c
 };
 
+/// Whether X25519 runs on the four-word field (crypto-fast-2).
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn mulx() -> bool {
+    bits() & MULX != 0
+}
+
+/// a * b mod 2^255 - 19, in four 64-bit words, not wholly reduced (any
+/// 256-bit value in, any out). Only where `mulx()`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn fe64_mul(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    debug_assert!(mulx());
+    let mut out = core::mem::MaybeUninit::<[u64; 4]>::uninit();
+    // SAFETY: the CPU has BMI2 and ADX (`mulx`); a and b are four words
+    // read, out's four written whole by the routine (so it is then
+    // initialised); the routine keeps the callee-saved registers and
+    // uses no stack beyond them.
+    unsafe {
+        taaj_hw_fe64_mul(out.as_mut_ptr().cast::<u64>(), a.as_ptr(), b.as_ptr());
+        out.assume_init()
+    }
+}
+
+/// a^2 mod 2^255 - 19, as `fe64_mul`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn fe64_sqr(a: &[u64; 4]) -> [u64; 4] {
+    debug_assert!(mulx());
+    let mut out = core::mem::MaybeUninit::<[u64; 4]>::uninit();
+    // SAFETY: as fe64_mul's; out is written whole by the routine.
+    unsafe {
+        taaj_hw_fe64_sqr(out.as_mut_ptr().cast::<u64>(), a.as_ptr());
+        out.assume_init()
+    }
+}
+
+/// Whether Poly1305 has a vector routine here (crypto-fast-2): AVX2's
+/// four blocks at a time, on x86-64 only.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn poly1305() -> bool {
+    chacha()
+}
+
+/// Poly1305's blocks, four at a time (crypto-fast-2): `data` a non-zero
+/// multiple of 64 bytes of whole 16-byte blocks (each with its 2^128),
+/// `h` the running value in five 26-bit limbs (each below 2^27), read
+/// and written; `table` what poly1305.rs's `vector_table` made from r.
+/// Only where `poly1305()`.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn poly1305_blocks(table: &[u64; 80], h: &mut [u64; 5], data: &[u8]) {
+    let groups = data.len() / 64;
+    debug_assert!(poly1305());
+    assert!(data.len() % 64 == 0 && groups > 0);
+    // SAFETY: the CPU has AVX2 and the kernel saves YMM (`poly1305`, as
+    // `chacha`); `table` is 80 words (640 bytes) and `h` 5, read with
+    // unaligned loads; `data` is `groups` 64-byte groups, read only.
+    unsafe { taaj_hw_poly1305(table.as_ptr(), h.as_mut_ptr(), data.as_ptr(), groups) };
+}
+
 /// ChaCha20's key stream xored into `data`, CHACHA_BLOCKS blocks at a
 /// time (its length a non-zero multiple of that many 64-byte blocks):
 /// `state` is the first block's 16 input words; word 12, the counter,
@@ -395,6 +473,9 @@ extern "sysv64" {
     fn taaj_hw_ghash_wide(table: *const u128, y: *mut u128, blocks: *const u8, count: usize, mask: *const u8);
     fn taaj_hw_aes_ctr32_wide(keys: *const u8, rounds: usize, counter: *const u8, data: *mut u8, count: usize, constants: *const u8);
     fn taaj_hw_aes_subword(word: u32) -> u32;
+    fn taaj_hw_poly1305(table: *const u64, h: *mut u64, blocks: *const u8, groups: usize);
+    fn taaj_hw_fe64_mul(out: *mut u64, a: *const u64, b: *const u64);
+    fn taaj_hw_fe64_sqr(out: *mut u64, a: *const u64);
 }
 
 /// pshufb's masks: each 32-bit (SHA-256) or 64-bit (SHA-512) word's
@@ -1800,6 +1881,383 @@ core::arch::global_asm!(
     "    vzeroall",
     "    mov rsp, rbp",
     "    pop rbp",
+    "    ret",
+    // ---- Field arithmetic mod 2^255 - 19 in four 64-bit words (crypto-fast-2),
+    // for X25519 where the CPU has BMI2 (MULX) and ADX (ADCX, ADOX): the way
+    // OpenSSL's x25519-x86_64 works. A number is any 256-bit value, reduced
+    // mod p only at the end (2^256 = 38 mod p). rdi the result (4 words),
+    // rsi a, rdx b (mul). The product's rows are added with two carry chains
+    // at once (ADCX the low halves, ADOX the high); then the high 256 bits
+    // times 38 into the low, the carry out times 38 again, and a last wrap
+    // (at most 38) chosen with a mask. No branches; rbx, rbp, r12-r15 kept.
+    ".p2align 4",
+    ".globl taaj_hw_fe64_mul",
+    ".hidden taaj_hw_fe64_mul",
+    "taaj_hw_fe64_mul:",
+    "    push rbx",
+    "    push rbp",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    "    mov rcx, rdx",
+    "    mov rdx, qword ptr [rcx]",
+    "    mulx r9, r8, qword ptr [rsi]",
+    "    mulx r10, rax, qword ptr [rsi + 8]",
+    "    add r9, rax",
+    "    mulx r11, rax, qword ptr [rsi + 16]",
+    "    adc r10, rax",
+    "    mulx r12, rax, qword ptr [rsi + 24]",
+    "    adc r11, rax",
+    "    adc r12, 0",
+    "    mov rdx, qword ptr [rcx + 8]",
+    "    xor ebp, ebp",
+    "    mulx rbx, rax, qword ptr [rsi + 0]",
+    "    adcx r9, rax",
+    "    adox r10, rbx",
+    "    mulx rbx, rax, qword ptr [rsi + 8]",
+    "    adcx r10, rax",
+    "    adox r11, rbx",
+    "    mulx rbx, rax, qword ptr [rsi + 16]",
+    "    adcx r11, rax",
+    "    adox r12, rbx",
+    "    mulx r13, rax, qword ptr [rsi + 24]",
+    "    adcx r12, rax",
+    "    adox r13, rbp",
+    "    adcx r13, rbp",
+    "    mov rdx, qword ptr [rcx + 16]",
+    "    xor ebp, ebp",
+    "    mulx rbx, rax, qword ptr [rsi + 0]",
+    "    adcx r10, rax",
+    "    adox r11, rbx",
+    "    mulx rbx, rax, qword ptr [rsi + 8]",
+    "    adcx r11, rax",
+    "    adox r12, rbx",
+    "    mulx rbx, rax, qword ptr [rsi + 16]",
+    "    adcx r12, rax",
+    "    adox r13, rbx",
+    "    mulx r14, rax, qword ptr [rsi + 24]",
+    "    adcx r13, rax",
+    "    adox r14, rbp",
+    "    adcx r14, rbp",
+    "    mov rdx, qword ptr [rcx + 24]",
+    "    xor ebp, ebp",
+    "    mulx rbx, rax, qword ptr [rsi + 0]",
+    "    adcx r11, rax",
+    "    adox r12, rbx",
+    "    mulx rbx, rax, qword ptr [rsi + 8]",
+    "    adcx r12, rax",
+    "    adox r13, rbx",
+    "    mulx rbx, rax, qword ptr [rsi + 16]",
+    "    adcx r13, rax",
+    "    adox r14, rbx",
+    "    mulx r15, rax, qword ptr [rsi + 24]",
+    "    adcx r14, rax",
+    "    adox r15, rbp",
+    "    adcx r15, rbp",
+    "    mov edx, 38",
+    "    xor ebp, ebp",
+    "    mulx rbx, rax, r12",
+    "    adcx r8, rax",
+    "    adox r9, rbx",
+    "    mulx rbx, rax, r13",
+    "    adcx r9, rax",
+    "    adox r10, rbx",
+    "    mulx rbx, rax, r14",
+    "    adcx r10, rax",
+    "    adox r11, rbx",
+    "    mulx r12, rax, r15",
+    "    adcx r11, rax",
+    "    adox r12, rbp",
+    "    adcx r12, rbp",
+    "    imul r12, r12, 38",
+    "    add r8, r12",
+    "    adc r9, 0",
+    "    adc r10, 0",
+    "    adc r11, 0",
+    "    sbb rax, rax",
+    "    and eax, 38",
+    "    add r8, rax",
+    "    mov qword ptr [rdi + 0], r8",
+    "    mov qword ptr [rdi + 8], r9",
+    "    mov qword ptr [rdi + 16], r10",
+    "    mov qword ptr [rdi + 24], r11",
+    "    xor eax, eax",
+    "    xor ebx, ebx",
+    "    xor edx, edx",
+    "    xor r8d, r8d",
+    "    xor r9d, r9d",
+    "    xor r10d, r10d",
+    "    xor r11d, r11d",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop rbp",
+    "    pop rbx",
+    "    ret",
+    // ---- The square: the cross products a_i a_j (i < j) once, doubled with
+    // add-with-carry, then the four squares a_i^2 added; then reduced as the
+    // product is. rdi the result, rsi a.
+    ".p2align 4",
+    ".globl taaj_hw_fe64_sqr",
+    ".hidden taaj_hw_fe64_sqr",
+    "taaj_hw_fe64_sqr:",
+    "    push rbx",
+    "    push rbp",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    "    mov rdx, qword ptr [rsi]",
+    "    mulx r10, r9, qword ptr [rsi + 8]",
+    "    mulx r11, rax, qword ptr [rsi + 16]",
+    "    add r10, rax",
+    "    mulx r12, rax, qword ptr [rsi + 24]",
+    "    adc r11, rax",
+    "    adc r12, 0",
+    "    mov rdx, qword ptr [rsi + 8]",
+    "    xor ebp, ebp",
+    "    mulx rbx, rax, qword ptr [rsi + 16]",
+    "    adcx r11, rax",
+    "    adox r12, rbx",
+    "    mulx r13, rax, qword ptr [rsi + 24]",
+    "    adcx r12, rax",
+    "    adox r13, rbp",
+    "    adcx r13, rbp",
+    "    mov rdx, qword ptr [rsi + 16]",
+    "    mulx r14, rax, qword ptr [rsi + 24]",
+    "    add r13, rax",
+    "    adc r14, 0",
+    "    xor r15d, r15d",
+    "    add r9, r9",
+    "    adc r10, r10",
+    "    adc r11, r11",
+    "    adc r12, r12",
+    "    adc r13, r13",
+    "    adc r14, r14",
+    "    adc r15, 0",
+    "    mov rdx, qword ptr [rsi]",
+    "    mulx rbx, r8, rdx",
+    "    add r9, rbx",
+    "    mov rdx, qword ptr [rsi + 8]",
+    "    mulx rbx, rax, rdx",
+    "    adc r10, rax",
+    "    adc r11, rbx",
+    "    mov rdx, qword ptr [rsi + 16]",
+    "    mulx rbx, rax, rdx",
+    "    adc r12, rax",
+    "    adc r13, rbx",
+    "    mov rdx, qword ptr [rsi + 24]",
+    "    mulx rbx, rax, rdx",
+    "    adc r14, rax",
+    "    adc r15, rbx",
+    "    mov edx, 38",
+    "    xor ebp, ebp",
+    "    mulx rbx, rax, r12",
+    "    adcx r8, rax",
+    "    adox r9, rbx",
+    "    mulx rbx, rax, r13",
+    "    adcx r9, rax",
+    "    adox r10, rbx",
+    "    mulx rbx, rax, r14",
+    "    adcx r10, rax",
+    "    adox r11, rbx",
+    "    mulx r12, rax, r15",
+    "    adcx r11, rax",
+    "    adox r12, rbp",
+    "    adcx r12, rbp",
+    "    imul r12, r12, 38",
+    "    add r8, r12",
+    "    adc r9, 0",
+    "    adc r10, 0",
+    "    adc r11, 0",
+    "    sbb rax, rax",
+    "    and eax, 38",
+    "    add r8, rax",
+    "    mov qword ptr [rdi + 0], r8",
+    "    mov qword ptr [rdi + 8], r9",
+    "    mov qword ptr [rdi + 16], r10",
+    "    mov qword ptr [rdi + 24], r11",
+    "    xor eax, eax",
+    "    xor ebx, ebx",
+    "    xor edx, edx",
+    "    xor r8d, r8d",
+    "    xor r9d, r9d",
+    "    xor r10d, r10d",
+    "    xor r11d, r11d",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop rbp",
+    "    pop rbx",
+    "    ret",
+    // ---- Poly1305, four blocks at a time on AVX2 (crypto-fast-2): rdi
+    // the table (`poly1305_table`), rsi h in five 26-bit limbs (u64s,
+    // read and written), rdx the blocks, rcx how many groups of four
+    // (at least 1). Each of the four 64-bit lanes is a Horner sum of
+    // every fourth block, times r^4 a group; the last product is by
+    // the lanes' own powers, then the lanes are added. h goes into the
+    // first lane with the first block. Limbs of 26 bits, so that
+    // vpmuludq (32x32->64) can multiply them: the way OpenSSL's and
+    // BoringSSL's poly1305-x86_64 work. ymm15 the 26-bit mask, ymm14
+    // 2^24 (the block's 2^128 in the top limb).
+    ".macro taaj_poly_mul base",
+    "    vpmuludq ymm5, ymm0, ymmword ptr [\\base + 0]",
+    "    vpmuludq ymm6, ymm0, ymmword ptr [\\base + 32]",
+    "    vpmuludq ymm7, ymm0, ymmword ptr [\\base + 64]",
+    "    vpmuludq ymm8, ymm0, ymmword ptr [\\base + 96]",
+    "    vpmuludq ymm9, ymm0, ymmword ptr [\\base + 128]",
+    "    vpmuludq ymm10, ymm1, ymmword ptr [\\base + 256]",
+    "    vpaddq ymm5, ymm5, ymm10",
+    "    vpmuludq ymm10, ymm1, ymmword ptr [\\base + 0]",
+    "    vpaddq ymm6, ymm6, ymm10",
+    "    vpmuludq ymm10, ymm1, ymmword ptr [\\base + 32]",
+    "    vpaddq ymm7, ymm7, ymm10",
+    "    vpmuludq ymm10, ymm1, ymmword ptr [\\base + 64]",
+    "    vpaddq ymm8, ymm8, ymm10",
+    "    vpmuludq ymm10, ymm1, ymmword ptr [\\base + 96]",
+    "    vpaddq ymm9, ymm9, ymm10",
+    "    vpmuludq ymm10, ymm2, ymmword ptr [\\base + 224]",
+    "    vpaddq ymm5, ymm5, ymm10",
+    "    vpmuludq ymm10, ymm2, ymmword ptr [\\base + 256]",
+    "    vpaddq ymm6, ymm6, ymm10",
+    "    vpmuludq ymm10, ymm2, ymmword ptr [\\base + 0]",
+    "    vpaddq ymm7, ymm7, ymm10",
+    "    vpmuludq ymm10, ymm2, ymmword ptr [\\base + 32]",
+    "    vpaddq ymm8, ymm8, ymm10",
+    "    vpmuludq ymm10, ymm2, ymmword ptr [\\base + 64]",
+    "    vpaddq ymm9, ymm9, ymm10",
+    "    vpmuludq ymm10, ymm3, ymmword ptr [\\base + 192]",
+    "    vpaddq ymm5, ymm5, ymm10",
+    "    vpmuludq ymm10, ymm3, ymmword ptr [\\base + 224]",
+    "    vpaddq ymm6, ymm6, ymm10",
+    "    vpmuludq ymm10, ymm3, ymmword ptr [\\base + 256]",
+    "    vpaddq ymm7, ymm7, ymm10",
+    "    vpmuludq ymm10, ymm3, ymmword ptr [\\base + 0]",
+    "    vpaddq ymm8, ymm8, ymm10",
+    "    vpmuludq ymm10, ymm3, ymmword ptr [\\base + 32]",
+    "    vpaddq ymm9, ymm9, ymm10",
+    "    vpmuludq ymm10, ymm4, ymmword ptr [\\base + 160]",
+    "    vpaddq ymm5, ymm5, ymm10",
+    "    vpmuludq ymm10, ymm4, ymmword ptr [\\base + 192]",
+    "    vpaddq ymm6, ymm6, ymm10",
+    "    vpmuludq ymm10, ymm4, ymmword ptr [\\base + 224]",
+    "    vpaddq ymm7, ymm7, ymm10",
+    "    vpmuludq ymm10, ymm4, ymmword ptr [\\base + 256]",
+    "    vpaddq ymm8, ymm8, ymm10",
+    "    vpmuludq ymm10, ymm4, ymmword ptr [\\base + 0]",
+    "    vpaddq ymm9, ymm9, ymm10",
+    ".endm",
+    ".macro taaj_poly_carry",
+    "    vpsrlq ymm10, ymm8, 26",
+    "    vpand ymm8, ymm8, ymm15",
+    "    vpaddq ymm9, ymm9, ymm10",
+    "    vpsrlq ymm10, ymm5, 26",
+    "    vpand ymm5, ymm5, ymm15",
+    "    vpaddq ymm6, ymm6, ymm10",
+    "    vpsrlq ymm10, ymm9, 26",
+    "    vpand ymm9, ymm9, ymm15",
+    "    vpsllq ymm11, ymm10, 2",
+    "    vpaddq ymm10, ymm10, ymm11",
+    "    vpaddq ymm5, ymm5, ymm10",
+    "    vpsrlq ymm10, ymm6, 26",
+    "    vpand ymm6, ymm6, ymm15",
+    "    vpaddq ymm7, ymm7, ymm10",
+    "    vpsrlq ymm10, ymm7, 26",
+    "    vpand ymm7, ymm7, ymm15",
+    "    vpaddq ymm8, ymm8, ymm10",
+    "    vpsrlq ymm10, ymm5, 26",
+    "    vpand ymm5, ymm5, ymm15",
+    "    vpaddq ymm6, ymm6, ymm10",
+    "    vpsrlq ymm10, ymm8, 26",
+    "    vpand ymm8, ymm8, ymm15",
+    "    vpaddq ymm9, ymm9, ymm10",
+    ".endm",
+    ".macro taaj_poly_message",
+    "    vmovdqu ymm12, ymmword ptr [rdx]",
+    "    vmovdqu ymm13, ymmword ptr [rdx + 32]",
+    "    vpunpckhqdq ymm11, ymm12, ymm13",
+    "    vpunpcklqdq ymm12, ymm12, ymm13",
+    "    vpand ymm5, ymm12, ymm15",
+    "    vpsrlq ymm6, ymm12, 26",
+    "    vpand ymm6, ymm6, ymm15",
+    "    vpsrlq ymm7, ymm12, 52",
+    "    vpsllq ymm8, ymm11, 12",
+    "    vpor ymm7, ymm7, ymm8",
+    "    vpand ymm7, ymm7, ymm15",
+    "    vpsrlq ymm8, ymm11, 14",
+    "    vpand ymm8, ymm8, ymm15",
+    "    vpsrlq ymm9, ymm11, 40",
+    "    vpor ymm9, ymm9, ymm14",
+    ".endm",
+    ".p2align 4",
+    ".globl taaj_hw_poly1305",
+    ".hidden taaj_hw_poly1305",
+    "taaj_hw_poly1305:",
+    "    vmovdqu ymm15, ymmword ptr [rdi + 576]",
+    "    vmovdqu ymm14, ymmword ptr [rdi + 608]",
+    "    vmovq xmm0, qword ptr [rsi + 0]",
+    "    vmovq xmm1, qword ptr [rsi + 8]",
+    "    vmovq xmm2, qword ptr [rsi + 16]",
+    "    vmovq xmm3, qword ptr [rsi + 24]",
+    "    vmovq xmm4, qword ptr [rsi + 32]",
+    "    taaj_poly_message",
+    "    vpaddq ymm0, ymm0, ymm5",
+    "    vpaddq ymm1, ymm1, ymm6",
+    "    vpaddq ymm2, ymm2, ymm7",
+    "    vpaddq ymm3, ymm3, ymm8",
+    "    vpaddq ymm4, ymm4, ymm9",
+    "    dec rcx",
+    "    jz .Ltaaj_poly_last",
+    ".Ltaaj_poly_group:",
+    "    add rdx, 64",
+    "    taaj_poly_mul rdi",
+    "    taaj_poly_carry",
+    "    vmovdqa ymm0, ymm5",
+    "    vmovdqa ymm1, ymm6",
+    "    vmovdqa ymm2, ymm7",
+    "    vmovdqa ymm3, ymm8",
+    "    vmovdqa ymm4, ymm9",
+    "    taaj_poly_message",
+    "    vpaddq ymm0, ymm0, ymm5",
+    "    vpaddq ymm1, ymm1, ymm6",
+    "    vpaddq ymm2, ymm2, ymm7",
+    "    vpaddq ymm3, ymm3, ymm8",
+    "    vpaddq ymm4, ymm4, ymm9",
+    "    dec rcx",
+    "    jnz .Ltaaj_poly_group",
+    ".Ltaaj_poly_last:",
+    "    lea rax, [rdi + 288]",
+    "    taaj_poly_mul rax",
+    "    vextracti128 xmm10, ymm5, 1",
+    "    vpaddq xmm5, xmm5, xmm10",
+    "    vpshufd xmm10, xmm5, 0x4e",
+    "    vpaddq xmm5, xmm5, xmm10",
+    "    vextracti128 xmm10, ymm6, 1",
+    "    vpaddq xmm6, xmm6, xmm10",
+    "    vpshufd xmm10, xmm6, 0x4e",
+    "    vpaddq xmm6, xmm6, xmm10",
+    "    vextracti128 xmm10, ymm7, 1",
+    "    vpaddq xmm7, xmm7, xmm10",
+    "    vpshufd xmm10, xmm7, 0x4e",
+    "    vpaddq xmm7, xmm7, xmm10",
+    "    vextracti128 xmm10, ymm8, 1",
+    "    vpaddq xmm8, xmm8, xmm10",
+    "    vpshufd xmm10, xmm8, 0x4e",
+    "    vpaddq xmm8, xmm8, xmm10",
+    "    vextracti128 xmm10, ymm9, 1",
+    "    vpaddq xmm9, xmm9, xmm10",
+    "    vpshufd xmm10, xmm9, 0x4e",
+    "    vpaddq xmm9, xmm9, xmm10",
+    "    taaj_poly_carry",
+    "    vmovq qword ptr [rsi + 0], xmm5",
+    "    vmovq qword ptr [rsi + 8], xmm6",
+    "    vmovq qword ptr [rsi + 16], xmm7",
+    "    vmovq qword ptr [rsi + 24], xmm8",
+    "    vmovq qword ptr [rsi + 32], xmm9",
+    "    vzeroall",
     "    ret",
 );
 

@@ -38,7 +38,7 @@ fn main() -> i64 {
     }
     crypto::hw::set_portable(portable);
     let features = crypto::hw::features();
-    println!("cryptobench: {}; ChaCha20 {}", features.describe(), features.chacha_engine());
+    println!("cryptobench: {}; ChaCha20 {}; X25519 {}", features.describe(), features.chacha_engine(), features.x25519_engine());
     let wanted = |name: &str| words.is_empty() || words.iter().any(|w| name.contains(w.as_str()));
     crypto::bench::run(&taaj::monotonic_ns, 100_000_000, &wanted, &mut |row| {
         // Tenths, in integers: the numbers line up as the host's do.
