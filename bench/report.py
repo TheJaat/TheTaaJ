@@ -28,6 +28,7 @@ ROWS = [
     ("small_create_nosync", "4 KiB file: create, write, close (no fsync)", "us", False),
     ("small_stat", "stat of a file (500, mixed order)", "us", False),
     ("small_read", "4 KiB file: open, read, close", "us", False),
+    ("small_reopen", "the same, one file again and again", "us", False),
     ("small_unlink", "unlink of a file", "us", False),
     ("big_write", "64 MiB file, 64 KiB writes, then fsync", "MB/s", True),
     ("big_write_1m", "64 MiB file, 1 MiB writes, then fsync", "MB/s", True),

@@ -1043,6 +1043,190 @@ static void meta_answers(void)
     check(unlink("meta-b") == 0 && unlink("meta-page") == 0, "meta: the files removed");
 }
 
+/* fs-cache-1: a small file closed after a read is kept open by the file
+ * client, and an open of it again takes it back with no message - only
+ * while nothing about it changed. Each change by another descriptor (a
+ * write, an emptying, a rename away, one onto it, a removal, a mode) is
+ * seen by the next open; a lock asked keeps it from being kept; and any
+ * wait, or a request that goes to the service, lets every kept one go. */
+int __taaj_test_parked(void);
+
+static int whole_is(const char *name, const char *want)
+{
+    char got[64];
+    int fd = open(name, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    ssize_t n = read(fd, got, sizeof got);
+    close(fd);
+    return n == (ssize_t)strlen(want) && memcmp(got, want, (size_t)n) == 0;
+}
+
+static int write_whole(const char *name, const char *text)
+{
+    int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int ok = fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text);
+    if (fd >= 0)
+        ok = close(fd) == 0 && ok;
+    return ok;
+}
+
+static void parked_files(void)
+{
+    struct stat st;
+    check(write_whole("park-a", "one"), "parked: a small file written");
+    check(whole_is("park-a", "one") && whole_is("park-a", "one"), "parked: read whole twice");
+    check(__taaj_test_parked() == 1, "parked: the closed file kept open");
+    check(whole_is("park-a", "one") && __taaj_test_parked() == 1, "parked: taken back and kept again");
+    usleep(1);
+    check(__taaj_test_parked() == 0, "parked: a wait lets it go");
+    check(whole_is("park-a", "one") && __taaj_test_parked() == 1, "parked: kept again");
+    check(stat("park-none", &st) == -1 && errno == ENOENT && __taaj_test_parked() == 0, "parked: a request to the service lets it go");
+
+    /* Changes made through other descriptors, each seen at the next open. */
+    check(whole_is("park-a", "one"), "parked: kept again before a write");
+    int w = open("park-a", O_WRONLY);
+    check(w >= 0 && pwrite(w, "TWO", 3, 0) == 3, "parked: written through another descriptor");
+    check(whole_is("park-a", "TWO"), "parked: the write is seen");
+    check(w >= 0 && ftruncate(w, 1) == 0 && whole_is("park-a", "T"), "parked: emptying is seen");
+    if (w >= 0)
+        close(w);
+    check(whole_is("park-a", "T") && write_whole("park-c", "three") && rename("park-c", "park-a") == 0, "parked: another file renamed onto it");
+    check(whole_is("park-a", "three"), "parked: the file renamed onto it is read");
+    check(whole_is("park-a", "three") && rename("park-a", "park-b") == 0, "parked: renamed away");
+    int gone = open("park-a", O_RDONLY);
+    check(gone == -1 && errno == ENOENT, "parked: the old name is gone");
+    if (gone >= 0)
+        close(gone);
+    check(whole_is("park-b", "three") && whole_is("park-b", "three"), "parked: the new name is read");
+    check(whole_is("park-b", "three") && chmod("park-b", 0600) == 0, "parked: its mode changed");
+    int r = open("park-b", O_RDONLY);
+    check(r >= 0 && fstat(r, &st) == 0 && (st.st_mode & 0777) == 0600, "parked: the new mode is what fstat says");
+    if (r >= 0)
+        close(r);
+    check(whole_is("park-b", "three") && unlink("park-b") == 0, "parked: removed");
+    gone = open("park-b", O_RDONLY);
+    check(gone == -1 && errno == ENOENT, "parked: a removed file is not taken back");
+    if (gone >= 0)
+        close(gone);
+
+    /* Two open at once, a copy made with dup, a lock. */
+    check(write_whole("park-d", "dd"), "parked: another file");
+    usleep(1);
+    int a = open("park-d", O_RDONLY), b = open("park-d", O_RDONLY);
+    check(a >= 0 && b >= 0, "parked: opened twice");
+    int copy = a >= 0 ? dup(a) : -1;
+    if (a >= 0)
+        close(a);
+    check(__taaj_test_parked() == 0, "parked: not while a copy is open");
+    if (copy >= 0)
+        close(copy);
+    if (b >= 0)
+        close(b);
+    check(__taaj_test_parked() == 2, "parked: both kept once all are closed");
+    usleep(1);
+    int l = open("park-d", O_RDONLY);
+    check(l >= 0 && flock(l, LOCK_SH) == 0, "parked: a lock asked");
+    if (l >= 0)
+        close(l);
+    check(__taaj_test_parked() == 0, "parked: a file a lock was asked on is closed");
+    check(unlink("park-d") == 0, "parked: the files removed");
+
+    /* Another program's changes, each made while this one goes on taking
+     * the kept file back without a wait (a wait, or a request of its own,
+     * would let it go): written in place, another file renamed onto it,
+     * removed. The next open after each sees it - a file taken back after
+     * the rename would read the old file's bytes, one after the removal
+     * would open at all. */
+    int go[2];
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    check(named > 0 && pipe(go) == 0 && write_whole("park-x", "before"), "parked: a file for another program to change");
+    if (named <= 0)
+        return;
+    self[named] = '\0';
+    char *argv[] = {self, "park-writer", "park-x", NULL};
+    posix_spawn_file_actions_t actions;
+    pid_t child = -1;
+    int started = posix_spawn_file_actions_init(&actions) == 0 && posix_spawn_file_actions_adddup2(&actions, go[0], 0) == 0
+                  && posix_spawn_file_actions_addclose(&actions, go[1]) == 0 && posix_spawn(&child, self, &actions, NULL, argv, environ) == 0;
+    posix_spawn_file_actions_destroy(&actions);
+    close(go[0]);
+    check(started, "parked: the other program started");
+    static const struct {
+        char step;
+        const char *want; /* NULL: the open fails, ENOENT */
+        const char *what;
+    } steps[] = {
+        {'w', "changed", "parked: another program's write in place is read"},
+        {'r', "renamed", "parked: the file another program renamed onto it is read"},
+        {'u', NULL, "parked: another program's removal is seen"},
+    };
+    long taken = 0;
+    for (size_t i = 0; started && i < sizeof steps / sizeof steps[0]; i++) {
+        const char *before = i == 0 ? "before" : steps[i - 1].want;
+        check(whole_is("park-x", before) && whole_is("park-x", before) && __taaj_test_parked() == 1, "parked: kept before another program's change");
+        struct timespec from, now;
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        check(write(go[1], &steps[i].step, 1) == 1, "parked: the other program told to change it");
+        int seen = 0;
+        for (;;) {
+            int gone_now = 0;
+            if (steps[i].want == NULL) {
+                int fd = open("park-x", O_RDONLY);
+                gone_now = fd == -1 && errno == ENOENT;
+                if (fd >= 0)
+                    close(fd);
+            }
+            if (steps[i].want != NULL ? whole_is("park-x", steps[i].want) : gone_now) {
+                seen = 1;
+                break;
+            }
+            taken++;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (now.tv_sec - from.tv_sec > 10)
+                break;
+        }
+        check(seen, steps[i].what);
+    }
+    close(go[1]);
+    int status = -1;
+    check(started && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, "parked: the other program made its changes");
+    printf("clib: parked: taken back %ld times while another program changed its file\n", taken);
+    unlink("park-x");
+    unlink("park-x.new");
+}
+
+/* `clib park-writer PATH` (parked_files): for each step told on standard
+ * input, PATH changed by this other program - 'w' written in place, 'r'
+ * another file renamed onto it, 'u' removed - until the end of input. */
+static int park_writer_child(const char *path)
+{
+    char step, other[PATH_MAX];
+    snprintf(other, sizeof other, "%s.new", path);
+    while (read(0, &step, 1) == 1) {
+        int fd;
+        switch (step) {
+        case 'w':
+            fd = open(path, O_WRONLY | O_TRUNC);
+            if (fd < 0 || write(fd, "changed", 7) != 7 || close(fd) != 0)
+                return 3;
+            break;
+        case 'r':
+            if (!write_whole(other, "renamed") || rename(other, path) != 0)
+                return 4;
+            break;
+        case 'u':
+            if (unlink(path) != 0)
+                return 5;
+            break;
+        default:
+            return 2;
+        }
+    }
+    return 0;
+}
+
 /* ---- what C++'s library needs ---- */
 
 static int constructed;
@@ -8058,6 +8242,8 @@ int main(int argc, char **argv)
         return share_close(argv[2]);
     if (argc > 1 && strcmp(argv[1], "share-fds") == 0)
         return share_fds();
+    if (argc > 2 && strcmp(argv[1], "park-writer") == 0)
+        return park_writer_child(argv[2]);
     if (argc > 2 && strcmp(argv[1], "share-append") == 0)
         return write(1, argv[2], strlen(argv[2])) == (ssize_t)strlen(argv[2]) ? 0 : 2;
     if (argc > 2 && strcmp(argv[1], "sem-child") == 0)
@@ -8125,6 +8311,7 @@ int main(int argc, char **argv)
     files();
     shared_reads();
     meta_answers();
+    parked_files();
     attributes();
     unlinking_links();
     queries();

@@ -283,6 +283,13 @@ pub(crate) fn input_give_back() {
     }
 }
 
+/// For tests only (clib's parked_files, fs-cache-1): how many closed
+/// files the file client keeps open now (`taaj::files::parked_open`).
+#[no_mangle]
+pub extern "C" fn __taaj_test_parked() -> core::ffi::c_int {
+    core::ffi::c_int::try_from(taaj::files::parked_open()).unwrap_or(core::ffi::c_int::MAX)
+}
+
 /// For tests only (ctty's inject check, k45-tty-1's third review): a
 /// give-back of `length` bytes at `bytes` sent on standard input's
 /// channel as a program could, in one message (abi::stream::GIVE_BACK,

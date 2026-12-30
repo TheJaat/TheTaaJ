@@ -28,6 +28,9 @@
  *                    asks the same (small_create_nosync is without it)
  *   small_stat       stat of each, in a mixed order - us a file
  *   small_read       open, read 4 KiB, close - us a file
+ *   small_reopen     the same, of one file again and again (fs-cache-1:
+ *                    what a program that reads one file again costs) -
+ *                    us a time
  *   small_unlink     unlink of each - us a file
  *   big_write        BIG MiB in 64 KiB writes, then fsync - MB/s
  *   big_write_1m     the same in 1 MiB writes - MB/s
@@ -210,6 +213,19 @@ static int small_files(const char *dir, int durable, const char *create_name)
         close(fd);
     }
     result("small_read", (now_us() - start) / SMALL_COUNT, "us");
+    small_name(name, sizeof name, dir, 0);
+    start = now_us();
+    for (int n = 0; n < SMALL_COUNT; n++) {
+        int fd = open(name, O_RDONLY);
+        if (fd < 0 || read(fd, buffer, SMALL_SIZE) != SMALL_SIZE) {
+            failed("small reopen");
+            if (fd >= 0)
+                close(fd);
+            return 1;
+        }
+        close(fd);
+    }
+    result("small_reopen", (now_us() - start) / SMALL_COUNT, "us");
     return 0;
 }
 
