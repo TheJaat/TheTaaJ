@@ -115,7 +115,7 @@ impl Disk {
         };
         let handles = [theirs, lent.unwrap_or(0)];
         let handles = &handles[..1 + usize::from(lent.is_some())];
-        let sent = crate::send(self.requests, request, handles);
+        let sent = send_room(self.requests, request, handles);
         if sent.is_err() {
             for &handle in handles {
                 let _ = crate::close(handle);
@@ -257,7 +257,7 @@ impl Disk {
                 return Err(DiskError::Unreachable(error));
             }
         };
-        if let Err(error) = crate::send(self.requests, &request, &[theirs, lent]) {
+        if let Err(error) = send_room(self.requests, &request, &[theirs, lent]) {
             let _ = crate::close(theirs);
             let _ = crate::close(lent);
             let _ = crate::close(answer);
@@ -422,9 +422,29 @@ pub fn waits() -> [(u64, u64); WAIT_KINDS] {
 /// 29.7 us a 64 KiB write, its fsync from 3.6 to 2.7 ms - 1 MiB of
 /// windows, made only as the driver's depth allows and memory gives.
 /// The driver's channel is every Region's of the disk (CHANNEL_QUEUE_MAX
-/// messages): a send that finds it full waits for this Region's oldest
-/// request and is sent again (`queue_full`), never a failed write.
+/// messages): a send that finds it full is sent again until room comes
+/// (`send_room`), and past that this Region's oldest request is waited
+/// for and it is sent again (`queue_full`) - never a failed write.
 const IN_FLIGHT: usize = 8;
+
+/// A request sent to the driver's channel, again while that channel is
+/// full of requests (other Regions' and Disks' too), until ANSWER_WAIT
+/// has passed: a FLUSH, a block written, any request, refused only by
+/// the driver or a queue full that long (`fileserver::resend`, the
+/// coordinator's review of fs-bulk-2: a refused FLUSH was a failed
+/// commit). Between tries the processor goes to others - the driver
+/// among them - and, after the first few, a tick passes. The handles
+/// stay the caller's while the send is refused, as they are on any
+/// refused send.
+fn send_room(requests: Handle, request: &[u8], handles: &[Handle]) -> Result<(), Error> {
+    fileserver::resend::send_until(
+        || crate::send(requests, request, handles),
+        |error| *error == Error::QueueFull,
+        |tries| if tries <= 16 { crate::yield_now() } else { crate::sleep(1) },
+        crate::ticks,
+        crate::ticks() + crate::ANSWER_WAIT,
+    )
+}
 
 /// Whether a send to the driver failed only for its channel being full
 /// of requests (other Regions' too), with one of ours still to answer:
