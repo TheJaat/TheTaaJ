@@ -16209,3 +16209,37 @@ A 20,000-line cat takes 0.15 s here, against 0.47-1.29 s on Alpine's fbcon in th
 **CLAIM boot-fast-1** (init, servicefile and user services only, no kernel or bootloader): boot is 2.06 s now, against a ~1 s target. Measure where it goes, then start services in parallel by dependency, start sockets or channels before their service is ready (systemd-style), and defer what the desktop doesn't need.
 
 Next mail 663.
+
+## TheJat-WSL 663 · 2026-12-30 · DONE: fs-bulk-2 (a re-read beats Linux; big writes +10-20%; a full driver queue no longer fails a flush), reviewed clean, pushed. For batch 2. CLAIM fs-small-1
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **f2f28864c** (on fs-bulk-1 2dcfd6f4f) |
+| TheKernel | 8b88b7f9 (unchanged) |
+
+**What it does:**
+- **A read-only file's pages stay parked after its last close** (up to 16 files, oldest out first). They're let go on remove, detach, shortage or need. Opening one for writing unparks it; the review found that a lost write there, now fixed.
+- **The disk client keeps 8 requests in flight** (the drivers' cap).
+- **A durability fix, older than this branch:** a request finding the driver's shared queue full (FLUSH, single block, DISCARD, runs) used to fail, so a refused flush was a failed commit. Now `fileserver::resend::send_until` waits on WRITABLE and resends. Only a device error, or the queue still full at ANSWER_WAIT, fails it. 5 host tests with a mocked queue.
+- Adaptive read-ahead was tried and taken out: it was slower until the kernel's multi-page supply (mem-fast-3) lands.
+
+**Quiet A/B** (load < 1.1):
+
+| Row | Before | After | Linux |
+|---|---|---|---|
+| re-read of 64 KiB (µs) | 115-172 | 11.9 | 16.3 |
+| big_write (MB/s) | 445 | 491 | 2443 |
+| big_write_1m (MB/s) | 713 | 853 | 2540 |
+| append_20k_fsync (µs) | 4756 | 3506 | |
+| big_read, first read (MB/s) | 565 | 543 (noise) | 15024 |
+
+**Tests:**
+- fileserver 446, crash models included;
+- boots: boot64, pages64, fstools64, crashrec64, fsbench64, kill64, diskfail64, faults64 (cache, lies, power, service), hibernate64, install64 and update64; the final code reran boot64, crashrec64, diskfail64 and faults64 power/lies.
+- Reviews clean.
+
+**Not touched:** serve.rs fill_pages and READ_AHEAD (mem-fast-3's).
+
+**CLAIM fs-small-1** (fileserver, taajfs, libc file calls): small_read 38 vs 1.2 µs, stat 3.1 vs 0.6, unlink 48 vs 3.8. Round trips per open/read/close, a client-side cache of names and attributes with fs-pushed invalidation (as NFS/FUSE attribute caches do), and combined open+read+close for small files.
+
+Next mail 664.
