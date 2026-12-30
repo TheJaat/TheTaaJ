@@ -3,9 +3,9 @@
 //! The bits are laid out as the free map on the disk lays them out (bit
 //! n % 8 of byte n / 8, see `format::MAP_MAGIC8`), and cut where version
 //! 8's is cut: page 0 is what the map's index block holds, page c its
-//! chunk c. So the page in use, the one the last commit left, and the
-//! block written to the disk are one piece of memory for as long as they
-//! are the same.
+//! chunk c (and a JAMA map's leaf c, `format::MAP_MAGICA`). So the page
+//! in use, the one the last commit left, and the block written to the
+//! disk are one piece of memory for as long as they are the same.
 //!
 //! That is what keeps a commit's work to what it changed (big-mount-1).
 //! Each commit works out the map as it will be beside the one that is,
@@ -13,9 +13,19 @@
 //! copied and compared the whole map several times: 12 ms a commit on a
 //! volume of 512 GiB, 86 ms on one of 2 TiB. A copy is now a pointer a
 //! page, and pages that are the same memory need no comparing.
+//!
+//! The pages are sparse (fs-pool-1, docs/design/taajfs-pools.md): a page
+//! directory keyed by number, in tables of `TABLE` pages, and a page that
+//! is not there has nothing in use. A page whose last block is freed is
+//! dropped. Each page keeps how many of its blocks are in use, and each
+//! table the sum of its pages, so a search passes full pages and tables
+//! without reading their bits, and `count` is a sum of tables. So the
+//! memory a map takes is what is used, 4 KiB for each 128 MiB region that
+//! holds anything, whatever the volume's size: an empty volume of 8 EiB
+//! is a table and a page.
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 // (Shared by readers of the volume: a Cell they may hold `&` of, J78.)
 use crate::sync::SyncCell as Cell;
@@ -24,26 +34,46 @@ use crate::format::{empty_block, Block, BLOCK_SIZE, INLINE8_BITS};
 
 /// Bytes of bits in page 0; every other page is a whole block.
 const FIRST: usize = INLINE8_BITS / 8;
+/// Blocks page 0 covers.
+const FIRST_BITS: u64 = INLINE8_BITS as u64;
+/// Blocks every page after page 0 covers.
+const PAGE_BITS: u64 = (BLOCK_SIZE * 8) as u64;
+/// Pages a table of the page directory holds: 64 GiB of the volume.
+const TABLE: usize = 512;
 
-/// A block number (or count) as an index of a `Bitmap`: one past what
-/// `usize` holds is `usize::MAX`, past the end of any map - `get` says
-/// None, `set` changes nothing - never a wrapped index.
-pub(crate) fn index(number: u64) -> usize {
-    usize::try_from(number).unwrap_or(usize::MAX)
+/// Page `page` of a map, and how many of its blocks are in use: a
+/// page that is there has at least one.
+#[derive(Debug, Clone)]
+struct Table {
+    pages: [Option<Arc<Block>>; TABLE],
+    /// Blocks in use in each page (at most PAGE_BITS: a u16 holds it).
+    counts: [u16; TABLE],
+    /// Their sum.
+    used: u64,
+    /// How many pages are there.
+    present: u16,
+}
+
+impl Table {
+    fn new() -> Table {
+        Table { pages: [const { None }; TABLE], counts: [0; TABLE], used: 0, present: 0 }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct Bitmap {
-    pages: Vec<Arc<Block>>,
-    /// The page with nothing in use: one piece of memory for every such
-    /// page, as most are on a big volume.
+    /// The page directory: table t holds pages t * TABLE and on. A
+    /// table copied is shared until one of the copies changes it.
+    tables: BTreeMap<u64, Arc<Table>>,
+    /// The page with nothing in use, which every page not there reads
+    /// as (`page`): one piece of memory.
     blank: Arc<Block>,
     /// How many blocks: bits. Those past it are always 0.
-    len: usize,
+    len: u64,
     /// Every block below it is in use. Where a search from the start
     /// begins: the first free block of a half-full terabyte is 16 MiB of
     /// bits away, and every block given out was searched for from there.
-    full_below: Cell<usize>,
+    full_below: Cell<u64>,
     /// What searches for stretches learned (j115-files-1, `free_run`): a few
     /// (from, want, mark), each saying that no stretch of `want` free
     /// blocks starts at or past `from` and below `mark`. A commit's
@@ -58,9 +88,9 @@ pub(crate) struct Bitmap {
 /// One search's lesson (`Bitmap::runs`); `want` 0: none.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RunMark {
-    from: usize,
-    want: usize,
-    mark: usize,
+    from: u64,
+    want: u64,
+    mark: u64,
 }
 
 /// How many searches' lessons are kept: a commit's stretch, a file's
@@ -69,7 +99,17 @@ const RUN_MARKS: usize = 4;
 
 impl PartialEq for Bitmap {
     fn eq(&self, other: &Bitmap) -> bool {
-        self.len == other.len && self.pages.iter().zip(&other.pages).all(|(a, b)| same(a, b))
+        // A page that is there has a block in use, so the same bits are
+        // the same pages, each the same.
+        self.len == other.len
+            && self.tables.len() == other.tables.len()
+            && self.tables.iter().zip(&other.tables).all(|((t, a), (u, b))| {
+                t == u && (Arc::ptr_eq(a, b) || a.pages.iter().zip(&b.pages).all(|pair| match pair {
+                    (Some(a), Some(b)) => same(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }))
+            })
     }
 }
 
@@ -80,39 +120,112 @@ pub(crate) fn same(a: &Arc<Block>, b: &Arc<Block>) -> bool {
     Arc::ptr_eq(a, b) || **a == **b
 }
 
-/// The page of byte `at`, and where in it.
-const fn place(at: usize) -> (usize, usize) {
-    if at < FIRST { (0, at) } else { (1 + (at - FIRST) / BLOCK_SIZE, (at - FIRST) % BLOCK_SIZE) }
+/// The page block `n` is in, and its bit there.
+pub(crate) const fn page_of(n: u64) -> (u64, u64) {
+    if n < FIRST_BITS { (0, n) } else { (1 + (n - FIRST_BITS) / PAGE_BITS, (n - FIRST_BITS) % PAGE_BITS) }
 }
 
-/// The first byte of page `page`.
-const fn start(page: usize) -> usize {
-    if page == 0 { 0 } else { FIRST + (page - 1) * BLOCK_SIZE }
+/// The first block page `page` covers. (A page past what a u64 of
+/// blocks reaches is past every map: u64::MAX.)
+pub(crate) const fn page_start(page: u64) -> u64 {
+    if page == 0 {
+        0
+    } else {
+        match (page - 1).checked_mul(PAGE_BITS) {
+            Some(n) => n.saturating_add(FIRST_BITS),
+            None => u64::MAX,
+        }
+    }
+}
+
+/// How many blocks page `page` covers.
+pub(crate) const fn page_size(page: u64) -> u64 {
+    if page == 0 { FIRST_BITS } else { PAGE_BITS }
+}
+
+/// Bytes of bits page `page` holds.
+const fn page_bytes(page: u64) -> usize {
+    if page == 0 { FIRST } else { BLOCK_SIZE }
+}
+
+/// The table of page `page`, and its place in it.
+const fn table_of(page: u64) -> (u64, usize) {
+    (page / TABLE as u64, (page % TABLE as u64) as usize)
+}
+
+/// How many bits of a page are 1: its first `bytes` bytes.
+fn ones(bits: &Block, bytes: usize) -> u64 {
+    bits[..bytes].chunks_exact(8).map(|word| u64::from(u64::from_le_bytes(word.try_into().expect("8 bytes")).count_ones())).sum()
 }
 
 impl Bitmap {
-    /// Every block free.
-    pub(crate) fn new(len: usize) -> Bitmap {
-        let pages = 1 + len.div_ceil(8).saturating_sub(FIRST).div_ceil(BLOCK_SIZE);
-        let blank = Arc::new(empty_block());
-        Bitmap { pages: vec![blank.clone(); pages], blank, len, full_below: Cell::new(0), runs: Cell::new([RunMark::default(); RUN_MARKS]), next_mark: Cell::new(0) }
+    /// Every block free: no page at all.
+    pub(crate) fn new(len: u64) -> Bitmap {
+        Bitmap {
+            tables: BTreeMap::new(),
+            blank: Arc::new(empty_block()),
+            len,
+            full_below: Cell::new(0),
+            runs: Cell::new([RunMark::default(); RUN_MARKS]),
+            next_mark: Cell::new(0),
+        }
+    }
+
+    /// How many blocks it has bits for.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// How many pages a map of `len` blocks has (absent or not).
+    pub(crate) fn pages_of(len: u64) -> u64 {
+        if len == 0 { 0 } else { page_of(len - 1).0 + 1 }
+    }
+
+    /// How many blocks of page `page` are inside the map.
+    fn inside(&self, page: u64) -> u64 {
+        let start = page_start(page);
+        if start >= self.len { 0 } else { (self.len - start).min(page_size(page)) }
     }
 
     /// Whether block `n` is in use; None past the end.
-    pub(crate) fn get(&self, n: usize) -> Option<bool> {
-        let (page, at) = place(n / 8);
-        (n < self.len).then(|| self.pages[page][at] & (1 << (n % 8)) != 0)
+    pub(crate) fn get(&self, n: u64) -> Option<bool> {
+        if n >= self.len {
+            return None;
+        }
+        let (page, bit) = page_of(n);
+        let (table, at) = table_of(page);
+        let used = self.tables.get(&table).and_then(|t| t.pages[at].as_ref()).is_some_and(|bits| bits[(bit / 8) as usize] & (1 << (bit % 8)) != 0);
+        Some(used)
     }
 
     /// Marks block `n` used or free; whether that changed it (never past
     /// the end).
-    pub(crate) fn set(&mut self, n: usize, value: bool) -> bool {
+    pub(crate) fn set(&mut self, n: u64, value: bool) -> bool {
         if self.get(n) != Some(!value) {
             return false;
         }
-        let (page, at) = place(n / 8);
-        Arc::make_mut(&mut self.pages[page])[at] ^= 1 << (n % 8);
-        if !value {
+        let (page, bit) = page_of(n);
+        let (key, at) = table_of(page);
+        let table = Arc::make_mut(self.tables.entry(key).or_insert_with(|| Arc::new(Table::new())));
+        if table.pages[at].is_none() {
+            table.pages[at] = Some(self.blank.clone());
+            table.present += 1;
+        }
+        let bits = table.pages[at].as_mut().expect("just put there");
+        Arc::make_mut(bits)[(bit / 8) as usize] ^= 1 << (bit % 8);
+        if value {
+            table.counts[at] += 1;
+            table.used += 1;
+        } else {
+            table.counts[at] -= 1;
+            table.used -= 1;
+            if table.counts[at] == 0 {
+                table.pages[at] = None;
+                table.present -= 1;
+                if table.present == 0 {
+                    self.tables.remove(&key);
+                }
+            }
             self.full_below.set(self.full_below.get().min(n));
             self.freed(n);
         }
@@ -125,11 +238,11 @@ impl Bitmap {
     /// its first block (or the lesson's `from`), is looked at - `want`
     /// blocks at most either way - and the mark goes back to that start
     /// if it is `want` long. Else the lesson holds as it was.
-    fn freed(&self, n: usize) {
+    fn freed(&self, n: u64) {
         let mut runs = self.runs.get();
         // Only a lesson whose `from` is at or below `n`, and whose mark is
         // past `n + 1 - want`, can pass a start that now leads to `want`.
-        for run in runs.iter_mut().filter(|run| run.want > 0 && n >= run.from && n + 1 < run.mark + run.want) {
+        for run in runs.iter_mut().filter(|run| run.want > 0 && n >= run.from && n + 1 < run.mark.saturating_add(run.want)) {
             // Back to the stretch's first block, or `from`, at most
             // `want - 1` blocks: if it began further back, it was `want`
             // long before `n` was freed, so it starts at or past the
@@ -143,7 +256,8 @@ impl Bitmap {
             if first >= run.mark {
                 continue;
             }
-            let end = self.first_used_in(first, first + run.want).unwrap_or((first + run.want).min(self.len));
+            let reach = first.saturating_add(run.want);
+            let end = self.first_used_in(first, reach).unwrap_or(reach.min(self.len));
             if end - first >= run.want {
                 run.mark = first;
             }
@@ -157,7 +271,7 @@ impl Bitmap {
     }
 
     /// The lowest free block from `from` on.
-    pub(crate) fn first_free(&self, from: usize) -> Option<usize> {
+    pub(crate) fn first_free(&self, from: u64) -> Option<u64> {
         let full = self.full_below.get();
         let found = self.search(from.max(full));
         if from <= full {
@@ -167,48 +281,84 @@ impl Bitmap {
         found
     }
 
-    /// The same, looking at every bit from `from`: whole bytes of used
-    /// blocks are passed over eight at a time.
-    fn search(&self, from: usize) -> Option<usize> {
-        if from >= self.len {
-            return None;
-        }
-        // The byte `from` is in, the blocks before it taken for used.
-        let (mut page, mut at) = place(from / 8);
-        let mut before = (1u8 << (from % 8)) - 1;
-        while page < self.pages.len() {
-            let bytes = if page == 0 { FIRST } else { BLOCK_SIZE };
-            let found = self.pages[page][at..bytes].iter().position(|&byte| {
-                let used = byte | core::mem::take(&mut before);
-                used != 0xFF
-            });
-            if let Some(n) = found {
-                let byte = start(page) + at + n;
-                let low = if byte == from / 8 { (1u8 << (from % 8)) - 1 } else { 0 };
-                let block = byte * 8 + (self.pages[page][at + n] | low).trailing_ones() as usize;
-                return (block < self.len).then_some(block);
+    /// The same, from `from`: a page or a table that is not there is
+    /// free from its start, and full ones are passed by their counts;
+    /// in the rest, whole bytes of used blocks are passed eight at a
+    /// time.
+    fn search(&self, from: u64) -> Option<u64> {
+        let found = |block: u64| (block < self.len).then_some(block);
+        let (mut page, mut bit) = page_of(from);
+        loop {
+            let start = page_start(page);
+            if start >= self.len {
+                return None;
             }
-            (page, at) = (page + 1, 0);
+            let (key, at) = table_of(page);
+            let Some(table) = self.tables.get(&key) else { return found(start + bit) };
+            // A table whose every page inside the map is full.
+            let last = page_start((key + 1).saturating_mul(TABLE as u64)).min(self.len);
+            if table.used == last - page_start(key * TABLE as u64) {
+                (page, bit) = ((key + 1) * TABLE as u64, 0);
+                continue;
+            }
+            let Some(bits) = &table.pages[at] else { return found(start + bit) };
+            if u64::from(table.counts[at]) < self.inside(page) {
+                // The byte `bit` is in, the blocks before it taken for used.
+                let mut before = (1u8 << (bit % 8)) - 1;
+                let byte = (bit / 8) as usize;
+                let hit = bits[byte..page_bytes(page)].iter().position(|&b| {
+                    let used = b | core::mem::take(&mut before);
+                    used != 0xFF
+                });
+                if let Some(n) = hit {
+                    let low = if n == 0 { (1u8 << (bit % 8)) - 1 } else { 0 };
+                    let at = (byte + n) as u64 * 8 + u64::from((bits[byte + n] | low).trailing_ones());
+                    return found(start + at);
+                }
+            }
+            (page, bit) = (page + 1, 0);
+        }
+    }
+
+    /// The first page at or past `page` that is there.
+    fn next_page(&self, page: u64) -> Option<u64> {
+        let (key, at) = table_of(page);
+        for (&t, table) in self.tables.range(key..) {
+            let from = if t == key { at } else { 0 };
+            if let Some(i) = table.pages[from..].iter().position(Option::is_some) {
+                return Some(t * TABLE as u64 + (from + i) as u64);
+            }
         }
         None
     }
 
     /// The first block in use from `from` up to `to` (not included);
     /// None if every one is free. It looks at no more than those blocks'
-    /// bits, so asking about a short stretch of a vast empty volume is
-    /// cheap (alloc-runs-1).
-    pub(crate) fn first_used_in(&self, from: usize, to: usize) -> Option<usize> {
+    /// bits, and passes pages that are not there by the directory, so
+    /// asking about a stretch of a vast empty volume is cheap
+    /// (alloc-runs-1).
+    pub(crate) fn first_used_in(&self, from: u64, to: u64) -> Option<u64> {
         let to = to.min(self.len);
         let mut n = from;
         while n < to {
-            let (page, at) = place(n / 8);
-            // The byte's bits from `n` on.
-            let byte = self.pages[page][at] & !((1u8 << (n % 8)) - 1);
-            if byte != 0 {
-                let block = (n / 8) * 8 + byte.trailing_zeros() as usize;
-                return (block < to).then_some(block);
+            let (page, bit) = page_of(n);
+            let (key, at) = table_of(page);
+            let Some(bits) = self.tables.get(&key).and_then(|t| t.pages[at].as_ref()) else {
+                n = page_start(self.next_page(page + 1)?);
+                continue;
+            };
+            let end = (page_start(page) + page_size(page)).min(to);
+            let mut b = bit;
+            while page_start(page) + b < end {
+                // The byte's bits from `b` on.
+                let byte = bits[(b / 8) as usize] & !((1u8 << (b % 8)) - 1);
+                if byte != 0 {
+                    let block = page_start(page) + (b / 8) * 8 + u64::from(byte.trailing_zeros());
+                    return (block < to).then_some(block);
+                }
+                b = (b / 8 + 1) * 8;
             }
-            n = (n / 8 + 1) * 8;
+            n = end;
         }
         None
     }
@@ -232,7 +382,7 @@ impl Bitmap {
     /// longest of the shorter ones from the mark on (from `from` again
     /// if there are none past the mark) - which block, never anything
     /// else.
-    pub(crate) fn free_run(&self, from: usize, below: usize, want: usize, tries: usize) -> Option<(usize, usize)> {
+    pub(crate) fn free_run(&self, from: u64, below: u64, want: u64, tries: usize) -> Option<(u64, u64)> {
         let below = below.min(self.len);
         let mut runs = self.runs.get();
         let slot = runs.iter().position(|run| run.want == want && run.from == from && want > 0);
@@ -265,8 +415,8 @@ impl Bitmap {
     /// the walk can be skipped - past every stretch it saw that was
     /// shorter than `want` and ended by a block in use, not by `below`
     /// (it may be longer past it, for another search).
-    fn scan(&self, at: usize, below: usize, want: usize, tries: usize) -> (Option<(usize, usize)>, Option<(usize, usize)>, usize) {
-        let mut best: Option<(usize, usize)> = None;
+    fn scan(&self, at: u64, below: u64, want: u64, tries: usize) -> (Option<(u64, u64)>, Option<(u64, u64)>, u64) {
+        let mut best: Option<(u64, u64)> = None;
         let (mut at, mut passed) = (at, at);
         for _ in 0..tries {
             let Some(start) = self.first_free(at).filter(|&start| start < below) else { break };
@@ -289,95 +439,199 @@ impl Bitmap {
 
     /// The same bits for a volume of `len` blocks: those past the old
     /// end free, those past the new one gone.
-    pub(crate) fn resized(&self, len: usize) -> Bitmap {
-        let mut bitmap = Bitmap::new(len);
-        for (mine, old) in bitmap.pages.iter_mut().zip(&self.pages) {
-            *mine = old.clone();
+    pub(crate) fn resized(&self, len: u64) -> Bitmap {
+        let mut map = Bitmap::new(len);
+        let pages = Bitmap::pages_of(len);
+        map.tables = self.tables.range(..pages.div_ceil(TABLE as u64)).map(|(&t, table)| (t, table.clone())).collect();
+        // What the last page, and the pages after it in its table, held
+        // past the new end.
+        if pages > 0 {
+            let last = pages - 1;
+            let there: Vec<u64> = (last..(last / TABLE as u64 + 1) * TABLE as u64).filter(|&p| map.page_is_there(p)).collect();
+            for page in there {
+                let keep = map.inside(page);
+                let bits: Block = **map.page(page);
+                let mut cut = bits;
+                let whole = (keep / 8) as usize;
+                if whole < page_bytes(page) {
+                    cut[whole] &= (1u8 << (keep % 8)) - 1;
+                    cut[whole + 1..].fill(0);
+                }
+                if cut != bits {
+                    map.put_page(page, Arc::new(cut));
+                }
+            }
         }
-        // What a page held past the new end.
-        let (page, at) = place(len / 8);
-        if let Some(last) = bitmap.pages.get_mut(page) {
-            let last = Arc::make_mut(last);
-            last[at] &= (1u8 << (len % 8)) - 1;
-            last[at + 1..].fill(0);
-        }
-        bitmap.full_below.set(self.full_below.get().min(self.len).min(len));
-        bitmap
+        map.full_below.set(self.full_below.get().min(self.len).min(len));
+        map
+    }
+
+    /// Whether page `page` is there (has a block in use).
+    fn page_is_there(&self, page: u64) -> bool {
+        let (key, at) = table_of(page);
+        self.tables.get(&key).is_some_and(|t| t.pages[at].is_some())
     }
 
     /// How many blocks are in use.
     pub(crate) fn count(&self) -> u64 {
-        self.pages.iter().flat_map(|page| page.iter()).map(|b| u64::from(b.count_ones())).sum()
+        self.tables.values().map(|table| table.used).sum()
     }
 
-    /// Page `page`: version 8's chunk `page` of the map, to be kept or
-    /// written (and, page 0, the bits of its index block).
-    pub(crate) fn page(&self, page: usize) -> &Arc<Block> {
-        &self.pages[page]
+    /// How many blocks from `from` up to `to` (not included) are in use:
+    /// whole pages by their counts, the pages at either end by their
+    /// bits, pages that are not there passed by the directory.
+    pub(crate) fn used_in(&self, from: u64, to: u64) -> u64 {
+        let to = to.min(self.len);
+        if from >= to {
+            return 0;
+        }
+        let (first, last) = (page_of(from).0, page_of(to - 1).0);
+        let mut used = 0;
+        for (&t, table) in self.tables.range(first / TABLE as u64..=last / TABLE as u64) {
+            for (at, bits) in table.pages.iter().enumerate().filter_map(|(at, p)| p.as_ref().map(|p| (at, p))) {
+                let page = t * TABLE as u64 + at as u64;
+                if page < first || page > last {
+                    continue;
+                }
+                let start = page_start(page);
+                if from <= start && start + page_size(page) <= to {
+                    used += u64::from(table.counts[at]);
+                    continue;
+                }
+                let bit = |n: u64| bits[((n - start) / 8) as usize] & (1 << ((n - start) % 8)) != 0;
+                used += (from.max(start)..to.min(start + page_size(page))).filter(|&n| bit(n)).count() as u64;
+            }
+        }
+        used
+    }
+
+    /// How many blocks of page `page` are in use.
+    pub(crate) fn page_used(&self, page: u64) -> u64 {
+        let (key, at) = table_of(page);
+        self.tables.get(&key).map_or(0, |t| u64::from(t.counts[at]))
+    }
+
+    /// The pages that are there - those with a block in use - in order.
+    pub(crate) fn pages(&self) -> impl Iterator<Item = u64> + '_ {
+        self.tables.iter().flat_map(|(&t, table)| table.pages.iter().enumerate().filter(|(_, p)| p.is_some()).map(move |(at, _)| t * TABLE as u64 + at as u64))
+    }
+
+    /// How many pages are there: the map's memory, a block each.
+    pub(crate) fn pages_there(&self) -> u64 {
+        self.tables.values().map(|table| u64::from(table.present)).sum()
+    }
+
+    /// How many tables the page directory has.
+    #[cfg(test)]
+    pub(crate) fn tables_there(&self) -> usize {
+        self.tables.len()
+    }
+
+    /// Page `page`: version 8's chunk `page` of the map (or JAMA's leaf),
+    /// to be kept or written (and, page 0, the bits of its index block).
+    /// A page that is not there is the blank one.
+    pub(crate) fn page(&self, page: u64) -> &Arc<Block> {
+        let (key, at) = table_of(page);
+        self.tables.get(&key).and_then(|t| t.pages[at].as_ref()).unwrap_or(&self.blank)
+    }
+
+    /// Puts `bits` as page `page`, its count from them: dropped if none
+    /// is in use. (Within the map: the caller checked.)
+    fn put_page(&mut self, page: u64, bits: Arc<Block>) {
+        let used = ones(&bits, page_bytes(page));
+        let (key, at) = table_of(page);
+        let table = Arc::make_mut(self.tables.entry(key).or_insert_with(|| Arc::new(Table::new())));
+        let before = u64::from(table.counts[at]);
+        let was = table.pages[at].is_some();
+        table.used = table.used - before + used;
+        table.counts[at] = u16::try_from(used).expect("a page's bits fit a u16");
+        table.pages[at] = (used > 0).then_some(bits);
+        match (was, used > 0) {
+            (false, true) => table.present += 1,
+            (true, false) => table.present -= 1,
+            _ => {}
+        }
+        if table.present == 0 {
+            self.tables.remove(&key);
+        }
     }
 
     /// Page `page` as a chunk read from the disk holds it, whatever it
-    /// held; Err, and as it was, if a block past the end is marked.
-    pub(crate) fn set_page(&mut self, page: usize, bits: Arc<Block>) -> core::result::Result<(), ()> {
-        if self.marks_past_end(start(page), &bits[..if page == 0 { FIRST } else { BLOCK_SIZE }]) {
+    /// held; Err, and as it was, if a block past the end is marked, or
+    /// (page 0) a byte past its bits is not 0.
+    pub(crate) fn set_page(&mut self, page: u64, bits: Arc<Block>) -> core::result::Result<(), ()> {
+        if page_start(page) >= self.len || self.marks_past_end(page, &bits[..page_bytes(page)]) || bits[page_bytes(page)..].iter().any(|&b| b != 0) {
             return Err(());
         }
-        self.pages[page] = if same(&bits, &self.blank) { self.blank.clone() } else { bits };
+        self.put_page(page, bits);
         self.full_below.set(0);
         self.forget_runs();
         Ok(())
     }
 
-    /// Whether `bits`, the bytes from `first` on, mark a block past the
-    /// end.
-    fn marks_past_end(&self, first: usize, bits: &[u8]) -> bool {
-        let whole = self.len / 8;
-        let past = bits.iter().enumerate().skip(whole.saturating_sub(first));
-        past.into_iter().any(|(i, &byte)| {
-            let inside = if first + i == whole { (1u8 << (self.len % 8)) - 1 } else { 0 };
-            byte & !inside != 0
+    /// Whether `bits`, page `page`'s bytes, mark a block past the end.
+    fn marks_past_end(&self, page: u64, bits: &[u8]) -> bool {
+        let inside = self.inside(page);
+        let whole = (inside / 8) as usize;
+        bits.iter().enumerate().skip(whole).any(|(i, &byte)| {
+            let kept = if i == whole { (1u8 << (inside % 8)) - 1 } else { 0 };
+            byte & !kept != 0
         })
     }
 
     /// The bits of `count` blocks from `first` on (whole bytes both),
     /// into `out`: 1 if in use, 0 past the end. For the map's layout
     /// before version 8's, whose chunks are not pages.
-    pub(crate) fn bits_of(&self, (first, count): (usize, usize), out: &mut [u8]) {
+    pub(crate) fn bits_of(&self, (first, count): (u64, u64), out: &mut [u8]) {
         debug_assert!(first % 8 == 0 && count % 8 == 0);
         out.fill(0);
-        for (i, byte) in out[..count / 8].iter_mut().enumerate() {
-            let (page, at) = place(first / 8 + i);
-            *byte = self.pages.get(page).map_or(0, |page| page[at]);
+        for (i, byte) in out[..(count / 8) as usize].iter_mut().enumerate() {
+            let (page, bit) = page_of(first + i as u64 * 8);
+            *byte = self.page(page)[(bit / 8) as usize];
         }
     }
 
     /// Marks used the blocks whose bits in a chunk are 1. Err if one is
     /// past the end of the volume.
-    pub(crate) fn read_bits(&mut self, (first, count): (usize, usize), bits: &[u8]) -> core::result::Result<(), ()> {
+    pub(crate) fn read_bits(&mut self, (first, count): (u64, u64), bits: &[u8]) -> core::result::Result<(), ()> {
         debug_assert!(first % 8 == 0 && count % 8 == 0);
-        let bits = &bits[..count / 8];
-        if self.marks_past_end(first / 8, bits) {
+        let bits = &bits[..(count / 8) as usize];
+        let past = bits.iter().enumerate().any(|(i, &byte)| {
+            let n = first + i as u64 * 8;
+            let kept = if n >= self.len { 0 } else if self.len - n >= 8 { 0xFF } else { (1u8 << (self.len - n)) - 1 };
+            byte & !kept != 0
+        });
+        if past {
             return Err(());
         }
         for (i, &byte) in bits.iter().enumerate().filter(|(_, &b)| b != 0) {
-            let (page, at) = place(first / 8 + i);
-            Arc::make_mut(&mut self.pages[page])[at] |= byte;
+            for bit in (0..8).filter(|bit| byte & (1 << bit) != 0) {
+                self.set(first + i as u64 * 8 + bit, true);
+            }
         }
         Ok(())
     }
 
     /// Marks used what `other` has in use, as far as this one reaches.
     pub(crate) fn add(&mut self, other: &Bitmap) {
-        let len = self.len;
-        for (page, theirs) in other.pages.iter().enumerate().take(self.pages.len()) {
-            if Arc::ptr_eq(&self.pages[page], theirs) {
+        for page in other.pages().collect::<Vec<u64>>() {
+            let inside = self.inside(page);
+            if inside == 0 {
+                break;
+            }
+            let theirs = other.page(page);
+            let mine = self.page(page);
+            if Arc::ptr_eq(mine, theirs) {
                 continue;
             }
-            let mine = Arc::make_mut(&mut self.pages[page]);
-            for (at, (mine, theirs)) in mine.iter_mut().zip(theirs.iter()).enumerate() {
-                let first = (start(page) + at) * 8;
-                let inside = if first + 8 <= len { 0xFF } else { (1u16 << len.saturating_sub(first)).wrapping_sub(1) as u8 };
-                *mine |= theirs & inside;
+            let mut sum = **mine;
+            for (at, (mine, theirs)) in sum.iter_mut().zip(theirs.iter()).enumerate().take(page_bytes(page)) {
+                let first = at as u64 * 8;
+                let kept = if first + 8 <= inside { 0xFF } else if first >= inside { 0 } else { (1u8 << (inside - first)) - 1 };
+                *mine |= theirs & kept;
+            }
+            if sum != **mine {
+                self.put_page(page, Arc::new(sum));
             }
         }
     }
@@ -385,14 +639,15 @@ impl Bitmap {
     /// The blocks in use in `before` and free here, in order.
     pub(crate) fn freed_since(&self, before: &Bitmap) -> Vec<u64> {
         let mut freed = Vec::new();
-        for (page, (old, new)) in before.pages.iter().zip(&self.pages).enumerate() {
+        for page in before.pages() {
+            let (old, new) = (before.page(page), self.page(page));
             if Arc::ptr_eq(old, new) {
                 continue;
             }
-            for (at, (&old, &new)) in old.iter().zip(new.iter()).enumerate() {
+            for (at, (&old, &new)) in old.iter().zip(new.iter()).enumerate().take(page_bytes(page)) {
                 let gone = old & !new;
                 for bit in (0..8).filter(|bit| gone & (1 << bit) != 0) {
-                    freed.push(((start(page) + at) * 8 + bit) as u64);
+                    freed.push(page_start(page) + at as u64 * 8 + bit);
                 }
             }
         }
@@ -402,37 +657,43 @@ impl Bitmap {
     /// Whether every block in use here is in use in `other`.
     #[cfg(test)]
     pub(crate) fn within(&self, other: &Bitmap) -> bool {
-        self.pages.iter().zip(&other.pages).all(|(a, b)| a.iter().zip(b.iter()).all(|(a, b)| a & !b == 0))
+        self.pages().all(|page| self.page(page).iter().zip(other.page(page).iter()).all(|(a, b)| a & !b == 0))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     /// Every number of blocks at which something ends: a byte, page 0, a
     /// page after it - and one either side.
-    fn ends() -> Vec<usize> {
-        let edges = [8, INLINE8_BITS, INLINE8_BITS + BLOCK_SIZE * 8, INLINE8_BITS + 2 * BLOCK_SIZE * 8];
+    fn ends() -> Vec<u64> {
+        let edges = [8, FIRST_BITS, FIRST_BITS + PAGE_BITS, FIRST_BITS + 2 * PAGE_BITS];
         edges.into_iter().flat_map(|e| [e - 1, e, e + 1, e + 9]).collect()
     }
 
     /// Numbers from a seed (xorshift): the same on every run.
-    fn random(state: &mut u64) -> usize {
+    fn random(state: &mut u64) -> u64 {
         *state ^= *state << 13;
         *state ^= *state >> 7;
         *state ^= *state << 17;
-        (*state >> 11) as usize
+        *state >> 11
+    }
+
+    /// A random index below `n`.
+    fn pick(state: &mut u64, n: u64) -> usize {
+        (random(state) % n) as usize
     }
 
     #[test]
     fn a_free_run_is_the_first_long_enough_or_the_longest_seen() {
         // Against a model, at random: across byte and page edges.
-        let len = INLINE8_BITS + 2 * BLOCK_SIZE * 8 + 77;
+        let len = FIRST_BITS + 2 * PAGE_BITS + 77;
         let mut state = 0x5eed_u64;
         for round in 0..300 {
             let mut map = Bitmap::new(len);
-            let mut model = vec![false; len];
+            let mut model = vec![false; len as usize];
             // Used blocks in clumps, so free stretches of every length.
             let density = 1 + random(&mut state) % 60;
             let mut n = 0;
@@ -441,7 +702,7 @@ mod tests {
                     let clump = 1 + random(&mut state) % 40;
                     for m in n..(n + clump).min(len) {
                         map.set(m, true);
-                        model[m] = true;
+                        model[m as usize] = true;
                     }
                     n += clump;
                 } else {
@@ -451,23 +712,23 @@ mod tests {
             for _ in 0..20 {
                 let from = random(&mut state) % len;
                 let to = from + random(&mut state) % 600;
-                let expected = (from..to.min(len)).find(|&m| model[m]);
+                let expected = (from..to.min(len)).find(|&m| model[m as usize]);
                 assert_eq!(map.first_used_in(from, to), expected, "round {round}: used in {from}..{to}");
                 let below = from + random(&mut state) % (len + 50 - from);
                 let want = 1 + random(&mut state) % 300;
-                let tries = 1 + random(&mut state) % 8;
+                let tries = 1 + pick(&mut state, 8);
                 // The model: the free stretches from `from`, cut at
                 // `below` and at `want`, the first `tries` of them.
                 let below_ = below.min(len);
                 let mut seen = Vec::new();
                 let mut m = from;
                 while seen.len() < tries && m < below_ {
-                    if model[m] {
+                    if model[m as usize] {
                         m += 1;
                         continue;
                     }
                     let start = m;
-                    while m < below_ && !model[m] && m - start < want {
+                    while m < below_ && !model[m as usize] && m - start < want {
                         m += 1;
                     }
                     seen.push((start, m - start));
@@ -477,7 +738,7 @@ mod tests {
                 }
                 let expected = match seen.iter().find(|&&(_, l)| l >= want) {
                     Some(&found) => Some(found),
-                    None => seen.iter().copied().fold(None, |best: Option<(usize, usize)>, run| match best {
+                    None => seen.iter().copied().fold(None, |best: Option<(u64, u64)>, run| match best {
                         Some(b) if b.1 >= run.1 => Some(b),
                         _ => Some(run),
                     }),
@@ -487,7 +748,7 @@ mod tests {
         }
         // A vast empty map: the first stretch at once, its bits only.
         let map = Bitmap::new(1 << 28);
-        assert_eq!(map.free_run(5, usize::MAX, 256, 64), Some((5, 256)));
+        assert_eq!(map.free_run(5, u64::MAX, 256, 64), Some((5, 256)));
         assert_eq!(map.first_used_in(0, 1 << 28), None);
     }
 
@@ -500,14 +761,14 @@ mod tests {
         // search: the same stretch whenever that finds one long enough;
         // else none only if it finds none, and a free stretch no longer
         // than asked.
-        let len = INLINE8_BITS + 2 * BLOCK_SIZE * 8 + 77;
+        let len = FIRST_BITS + 2 * PAGE_BITS + 77;
         let mut state = 0x7115_u64;
         for round in 0..200 {
             let mut map = Bitmap::new(len);
-            let mut model = vec![false; len];
-            let mark = |map: &mut Bitmap, model: &mut [bool], n: usize, used: bool| {
+            let mut model = vec![false; len as usize];
+            let mark = |map: &mut Bitmap, model: &mut [bool], n: u64, used: bool| {
                 map.set(n, used);
-                model[n] = used;
+                model[n as usize] = used;
             };
             let density = 30 + random(&mut state) % 60;
             for n in 0..len {
@@ -519,21 +780,21 @@ mod tests {
             // them each: memos are kept, reused, and pushed out.
             let froms = [random(&mut state) % 64, random(&mut state) % len, random(&mut state) % len];
             for step in 0..300 {
-                let from = froms[random(&mut state) % 3];
+                let from = froms[pick(&mut state, 3)];
                 let want = 1 + random(&mut state) % 20;
                 let want = if step % 3 == 0 { 16 } else { want };
                 let below = if random(&mut state) % 4 == 0 { from + random(&mut state) % (len + 50 - from) } else { len };
-                let tries = 1 + random(&mut state) % 40;
+                let tries = 1 + pick(&mut state, 40);
                 // The full search, on the model.
                 let below_ = below.min(len);
                 let (mut seen, mut m) = (Vec::new(), from);
                 while seen.len() < tries && m < below_ {
-                    if model[m] {
+                    if model[m as usize] {
                         m += 1;
                         continue;
                     }
                     let start = m;
-                    while m < below_ && !model[m] && m - start < want {
+                    while m < below_ && !model[m as usize] && m - start < want {
                         m += 1;
                     }
                     seen.push((start, m - start));
@@ -549,7 +810,7 @@ mod tests {
                     None => {
                         let (start, l) = got.unwrap_or_else(|| panic!("{what}: none found, the full search found {seen:?}"));
                         assert!(l >= 1 && l <= want && start >= from && start + l <= below_, "{what}: {got:?}");
-                        assert!((start..start + l).all(|n| !model[n]), "{what}: {got:?} is not free");
+                        assert!((start..start + l).all(|n| !model[n as usize]), "{what}: {got:?} is not free");
                     }
                 }
                 // Take the stretch found (as a commit does), sometimes.
@@ -574,14 +835,15 @@ mod tests {
                         // A page's bits as a chunk read from the disk.
                         let page = random(&mut state) % 2;
                         let mut bits = empty_block();
-                        let room = if page == 0 { FIRST } else { BLOCK_SIZE };
+                        let room = page_bytes(page);
                         for byte in bits.iter_mut().take(room) {
                             *byte = (random(&mut state) & 0xFF) as u8 & (random(&mut state) & 0xFF) as u8;
                         }
                         // Within the volume (page 0 and 1 are whole).
                         map.set_page(page, Arc::new(bits)).unwrap();
-                        for n in start(page) * 8..(start(page) + room) * 8 {
-                            model[n] = bits[n / 8 - start(page)] & (1 << (n % 8)) != 0;
+                        for n in page_start(page)..page_start(page) + page_size(page) {
+                            let at = n - page_start(page);
+                            model[n as usize] = bits[(at / 8) as usize] & (1 << (at % 8)) != 0;
                         }
                     }
                     _ => {}
@@ -616,34 +878,45 @@ mod tests {
 
     fn holds(map: &Bitmap, model: &[bool]) {
         assert_eq!(map.count() as usize, model.iter().filter(|&&b| b).count());
-        assert!((0..model.len()).all(|n| map.get(n) == Some(model[n])));
-        assert_eq!(map.get(model.len()), None);
+        assert!((0..model.len()).all(|n| map.get(n as u64) == Some(model[n])));
+        assert_eq!(map.get(model.len() as u64), None);
         let total = model.len().div_ceil(8) * 8 + 64;
         let mut bits = vec![0u8; total / 8];
-        map.bits_of((0, total), &mut bits);
+        map.bits_of((0, total as u64), &mut bits);
         assert!((0..total).all(|n| (bits[n / 8] & 1 << (n % 8) != 0) == model.get(n).copied().unwrap_or(false)));
+        // Pages there: those with a block in use, each counted.
+        for page in 0..Bitmap::pages_of(map.len) {
+            let used = (page_start(page)..page_start(page) + map.inside(page)).filter(|&n| model[n as usize]).count() as u64;
+            assert_eq!((map.page_used(page), map.page_is_there(page)), (used, used > 0), "page {page}");
+        }
+        assert_eq!(map.pages().count() as u64, map.pages_there());
+        let len = model.len() as u64;
+        for (from, to) in [(0, len), (1, len / 2), (len / 3, len + 5), (FIRST_BITS - 3, FIRST_BITS + PAGE_BITS + 3)] {
+            let expected = (from..to.min(len)).filter(|&n| model[n as usize]).count() as u64;
+            assert_eq!(map.used_in(from, to), expected, "used in {from}..{to}");
+        }
     }
 
     #[test]
     fn the_bitmap_is_what_a_list_of_blocks_is() {
         let mut seed = 0x5EED_1234_5678_9ABC;
         for len in ends() {
-            let (mut map, mut model) = (Bitmap::new(len), vec![false; len]);
+            let (mut map, mut model) = (Bitmap::new(len), vec![false; len as usize]);
             holds(&map, &model);
             // Mostly full, as the searches find hardest: long runs marked,
             // some let go, single ones either way.
             for round in 0..60 {
                 let first = random(&mut seed) % len;
-                let count = [1, 7, 300, len][random(&mut seed) % 4];
+                let count = [1, 7, 300, len][pick(&mut seed, 4)];
                 let value = random(&mut seed) % 4 != 0;
                 for n in first..(first + count).min(len) {
-                    assert_eq!(map.set(n, value), model[n] != value);
-                    model[n] = value;
+                    assert_eq!(map.set(n, value), model[n as usize] != value);
+                    model[n as usize] = value;
                 }
                 assert!(!map.set(len + round, true), "past the end");
                 let from = random(&mut seed) % (len + 10);
                 for from in [0, from, 0, len, from / 2] {
-                    let expected = (from..len).find(|&n| !model[n]);
+                    let expected = (from..len).find(|&n| !model[n as usize]);
                     assert_eq!(map.first_free(from), expected, "{len} blocks, from {from}");
                 }
             }
@@ -653,16 +926,16 @@ mod tests {
 
     #[test]
     fn a_copy_shares_what_is_not_changed() {
-        let len = INLINE8_BITS + 3 * BLOCK_SIZE * 8;
+        let len = FIRST_BITS + 3 * PAGE_BITS;
         let mut map = Bitmap::new(len);
         (0..len).filter(|n| n % 3 == 0).for_each(|n| assert!(map.set(n, true)));
         let before = map.clone();
         assert!(map == before && map.freed_since(&before).is_empty());
-        let there = INLINE8_BITS + BLOCK_SIZE * 8 + 3;
+        let there = FIRST_BITS + PAGE_BITS + 3;
         let there = there - there % 3;
         assert!(map.set(there, false) && map.set(there + 1, true) && map.set(0, false));
         assert_eq!(before.get(there), Some(true), "the copy is as it was");
-        assert_eq!(map.freed_since(&before), [0, there as u64]);
+        assert_eq!(map.freed_since(&before), [0, there]);
         assert!(before != map && !before.within(&map));
         let shared: Vec<bool> = (0..4).map(|p| Arc::ptr_eq(map.page(p), before.page(p))).collect();
         assert_eq!(shared, [false, true, false, true], "only the pages changed are the map's own");
@@ -673,10 +946,10 @@ mod tests {
 
     #[test]
     fn a_map_read_from_the_disk_is_taken_page_by_page() {
-        for len in ends().into_iter().filter(|&len| len > INLINE8_BITS) {
+        for len in ends().into_iter().filter(|&len| len > FIRST_BITS) {
             let mut map = Bitmap::new(len);
             (0..len).filter(|n| n % 5 < 3).for_each(|n| assert!(map.set(n, true)));
-            let pages = 1 + (len - INLINE8_BITS).div_ceil(BLOCK_SIZE * 8);
+            let pages = Bitmap::pages_of(len);
             let mut read = Bitmap::new(len);
             // Found full from its own pages, not from what it was before.
             assert_eq!(read.first_free(0), Some(0));
@@ -686,21 +959,27 @@ mod tests {
             assert!(read == map);
             assert_eq!(read.first_free(0), Some(3));
             // A block past the end marked: refused, and nothing changed.
-            let inside = (len - INLINE8_BITS) - (pages - 2) * BLOCK_SIZE * 8;
-            if inside < BLOCK_SIZE * 8 {
+            let inside = map.inside(pages - 1);
+            if inside < PAGE_BITS {
                 let mut bits = **map.page(pages - 1);
-                bits[inside / 8] |= 1 << (inside % 8);
+                bits[(inside / 8) as usize] |= 1 << (inside % 8);
                 assert!(read.set_page(pages - 1, Arc::new(bits)).is_err());
-                assert!(read.read_bits((INLINE8_BITS + (pages - 2) * BLOCK_SIZE * 8, BLOCK_SIZE * 8), &bits).is_err());
+                assert!(read.read_bits((page_start(pages - 1), PAGE_BITS), &bits).is_err());
                 assert!(read == map);
             }
+            // Page 0 with a byte past its bits: refused.
+            let mut bits = **map.page(0);
+            bits[FIRST] = 1;
+            assert!(read.set_page(0, Arc::new(bits)).is_err());
+            assert!(read.set_page(pages, map.page(1).clone()).is_err(), "a page past the end");
         }
-        // Blank pages of a big, empty volume are one page of memory.
-        let mut empty = Bitmap::new(INLINE8_BITS + 5 * BLOCK_SIZE * 8);
+        // Blank pages of a big, empty volume are no memory at all.
+        let mut empty = Bitmap::new(FIRST_BITS + 5 * PAGE_BITS);
         for page in 1..6 {
             empty.set_page(page, Arc::new(empty_block())).unwrap();
         }
-        assert!((2..6).all(|page| Arc::ptr_eq(empty.page(page), empty.page(1))));
+        assert!((0..6).all(|page| Arc::ptr_eq(empty.page(page), &empty.blank)));
+        assert_eq!((empty.pages_there(), empty.tables_there()), (0, 0));
     }
 
     #[test]
@@ -708,24 +987,24 @@ mod tests {
         let mut seed = 0x0DD5_EED5;
         for from in ends() {
             for to in ends() {
-                let (mut map, mut model) = (Bitmap::new(from), vec![false; from]);
+                let (mut map, mut model) = (Bitmap::new(from), vec![false; from as usize]);
                 for _ in 0..200 {
                     let n = random(&mut seed) % from;
                     map.set(n, true);
-                    model[n] = true;
+                    model[n as usize] = true;
                 }
-                (0..from.min(9)).for_each(|n| (_, model[n]) = (map.set(n, true), true));
+                (0..from.min(9)).for_each(|n| (_, model[n as usize]) = (map.set(n, true), true));
                 let _ = map.first_free(0);
                 let resized = map.resized(to);
                 let mut kept = model.clone();
-                kept.resize(to, false);
+                kept.resize(to as usize, false);
                 holds(&resized, &kept);
-                assert_eq!(resized.first_free(0), (0..to).find(|&n| !kept[n]));
+                assert_eq!(resized.first_free(0), (0..to).find(|&n| !kept[n as usize]));
                 // Another volume's blocks, as far as this one reaches.
                 let mut sum = Bitmap::new(to);
                 sum.set(to - 1, true);
                 sum.add(&map);
-                kept[to - 1] = true;
+                kept[to as usize - 1] = true;
                 holds(&sum, &kept);
             }
         }
@@ -749,5 +1028,47 @@ mod tests {
         back.read_bits((0, 64), &bits).unwrap();
         assert_eq!(back, map);
         assert!(back.read_bits((0, 64), &[0, 0, 0x20, 0, 0, 0, 0, 0]).is_err(), "block 21 is past the end");
+    }
+
+    #[test]
+    fn a_vast_map_takes_memory_for_what_is_used_only() {
+        // 2^51 blocks, 8 EiB: nothing there until something is used.
+        let len = 1u64 << 51;
+        let mut map = Bitmap::new(len);
+        assert_eq!((map.first_free(0), map.count(), map.pages_there()), (Some(0), 0, 0));
+        // Blocks far apart, each its own page and table.
+        let far = [0, 5, 1 << 32, (1 << 32) + 1, 1 << 40, (1 << 48) + 77, len - 1];
+        for &n in &far {
+            assert!(map.set(n, true));
+        }
+        assert_eq!((map.count(), map.pages_there()), (far.len() as u64, 5));
+        assert_eq!(map.tables_there(), 5);
+        assert_eq!(map.first_used_in(6, len), Some(1 << 32));
+        assert_eq!(map.first_used_in((1 << 32) + 2, len), Some(1 << 40));
+        assert_eq!(map.first_used_in((1 << 48) + 78, len - 1), None);
+        assert_eq!(map.first_free(1 << 32), Some((1 << 32) + 2));
+        assert_eq!(map.free_run(1 << 40, len, 1000, 4), Some(((1 << 40) + 1, 1000)));
+        // A page filled is passed by its count; a table filled by its sum.
+        let mut full = Bitmap::new(len);
+        for n in 0..FIRST_BITS + 2 * PAGE_BITS {
+            full.set(n, true);
+        }
+        assert_eq!(full.first_free(0), Some(FIRST_BITS + 2 * PAGE_BITS));
+        // The pages it held freed: dropped, and the copy keeps its own.
+        let copy = map.clone();
+        for &n in &far {
+            assert!(map.set(n, false));
+        }
+        assert_eq!((map.pages_there(), map.tables_there(), map.count()), (0, 0, 0));
+        assert_eq!(copy.count(), far.len() as u64);
+        assert_eq!(map.freed_since(&copy), far);
+        assert_eq!(copy.used_in(0, len), far.len() as u64);
+        assert_eq!(copy.used_in(5, 1 << 40), 3);
+        assert_eq!(copy.used_in(6, (1 << 32) + 1), 1);
+        assert_eq!(copy.used_in(len - 1, u64::MAX), 1);
+        // Shrunk: what was past the end gone.
+        let small = copy.resized(1 << 40);
+        assert_eq!((small.count(), small.pages_there()), (4, 2));
+        assert_eq!(small.get(1 << 40), None);
     }
 }

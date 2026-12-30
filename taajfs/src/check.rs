@@ -39,7 +39,7 @@ use crate::format::{
     Attribute, INLINE_MAX, FEATURE_INLINE, VERSION_INLINE, QUOTAS_FILE, FEATURE_QUOTAS, quotas_from_bytes, FEATURE_COMPRESSION, CLUSTER_BLOCKS, marker_of, cluster_stream, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, MAP_MAGIC9, MAP9_GROUP, map9_groups,
 };
 use crate::format::{is_hash8, max_blocks, max_depth};
-use crate::bitmap::{self, Bitmap};
+use crate::bitmap::Bitmap;
 use crate::volume::{Volume, MAX_DEPTH};
 
 /// A block's number and the CRC32 its pointer carries (0: none).
@@ -191,7 +191,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     pub fn new(device: &'d mut D, sb: Superblock) -> Walker<'d, D> {
         Walker {
             device,
-            reached: Bitmap::new(bitmap::index(sb.total_blocks)),
+            reached: Bitmap::new(sb.total_blocks),
             sb,
             verify_data: true,
             problems: Vec::new(),
@@ -232,7 +232,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
 
     /// Whether the walk so far reached block `number`.
     pub fn is_reached(&self, number: u64) -> bool {
-        self.reached.get(bitmap::index(number)) == Some(true)
+        self.reached.get(number) == Some(true)
     }
 
     /// Whether the volume may hold sockets' nodes (version 25).
@@ -281,9 +281,9 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         }
         let copy = copy_of(total, number);
         let seen = self.is_reached(copy);
-        self.reached.set(bitmap::index(copy), true);
+        self.reached.set(copy, true);
         if let Some(tree) = &mut self.tree {
-            tree.set(bitmap::index(copy), true);
+            tree.set(copy, true);
         }
         if seen && primary.is_ok() {
             return primary;
@@ -314,9 +314,9 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         if self.wanted.contains(&number) {
             self.owners.entry(number).or_insert_with(|| path.to_string());
         }
-        let first = self.reached.set(bitmap::index(number), true);
+        let first = self.reached.set(number, true);
         match &mut self.tree {
-            Some(tree) => tree.set(bitmap::index(number), true),
+            Some(tree) => tree.set(number, true),
             None => first,
         }
     }
@@ -349,7 +349,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         let snapshots = core::mem::take(&mut self.snapshots);
         let counts = (self.files, self.directories, self.links);
         for (name, root) in snapshots {
-            self.tree = Some(Bitmap::new(bitmap::index(self.sb.total_blocks)));
+            self.tree = Some(Bitmap::new(self.sb.total_blocks));
             (self.has_indexes, self.attributes) = (false, Vec::new());
             let before = self.problems.len();
             if self.directory(root, "", 0, &mut |_| {}) {
@@ -994,7 +994,22 @@ pub struct Map {
 impl Map {
     /// Whether the map marks block `number` in use.
     pub fn is_marked(&self, number: u64) -> bool {
-        self.marked.get(bitmap::index(number)) == Some(true)
+        self.marked.get(number) == Some(true)
+    }
+
+    /// The map against what `walker` reached, the superblocks and the
+    /// map's own blocks: those in use that the map says are free, in
+    /// order, and how many it marks that nothing reaches (lost). Page by
+    /// page, so in memory and time as the used part of the volume, not
+    /// its size.
+    pub fn against<D: BlockDevice>(&self, walker: &Walker<'_, D>) -> (Vec<u64>, u64) {
+        let mut expected = walker.reached.clone();
+        for number in [SUPER_A, SUPER_B].into_iter().chain(self.blocks.iter().copied()) {
+            expected.set(number, true);
+        }
+        let unmarked = self.marked.freed_since(&expected);
+        let lost = expected.freed_since(&self.marked).len() as u64;
+        (unmarked, lost)
     }
 }
 
@@ -1031,7 +1046,7 @@ pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result
         return Err(format!("its index says {} chunks; a volume this size has {chunks}", get_u32(&index, 4)));
     }
     let range = |chunk| if eight { map8_range(chunk) } else { map_range(chunk) };
-    let mut marked = Bitmap::new(bitmap::index(total));
+    let mut marked = Bitmap::new(total);
     let header = if eight { MAP8_HEADER } else { MAP_HEADER };
     marked.read_bits(range(0), &index[header..]).map_err(|()| "it marks a block past the end".to_string())?;
     let mut blocks = vec![index_number];
@@ -1050,7 +1065,7 @@ pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result
             (u64::from(get_u32(&index, 16 + 4 * (chunk - 1))), 0)
         };
         let block = read(device, number, check)?;
-        marked.read_bits(range(chunk), &block).map_err(|()| "it marks a block past the end".to_string())?;
+        marked.read_bits(range(chunk as u64), &block).map_err(|()| "it marks a block past the end".to_string())?;
         blocks.push(number);
     }
     // (Version 16: each with its copy.)
@@ -1389,17 +1404,17 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
             problems.push(Problem { path: QUOTAS_FILE.into(), block: None, what, kind: Kind::Quotas });
         }
     }
-    reached.set(bitmap::index(SUPER_A), true);
-    reached.set(bitmap::index(SUPER_B), true);
+    reached.set(SUPER_A, true);
+    reached.set(SUPER_B, true);
     // The live commit's record (version 22): the map keeps it used.
     if let Some((record, _)) = sb.record() {
-        reached.set(bitmap::index(record), true);
+        reached.set(record, true);
     }
     // A block of the passed-over record that did not read: kept out of
     // use, as the mount keeps it - reached, so a repair keeps it marked.
     let mut kept_out: Vec<u64> = bad.filter(|&number| number < sb.total_blocks).into_iter().collect();
     for &number in &kept_out {
-        reached.set(bitmap::index(number), true);
+        reached.set(number, true);
     }
     let mut in_use = reached.count();
 
@@ -1411,19 +1426,11 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
                 in_use += map.blocks.len() as u64;
                 let mut expected = reached.clone();
                 for &number in &map.blocks {
-                    expected.set(bitmap::index(number), true);
+                    expected.set(number, true);
                 }
-                let mut leaked = Vec::new();
-                let mut unmarked = BTreeSet::new();
-                for n in 0..sb.total_blocks {
-                    match (map.marked.get(bitmap::index(n)), expected.get(bitmap::index(n))) {
-                        (Some(true), Some(false)) => leaked.push(n),
-                        (Some(false), Some(true)) => {
-                            unmarked.insert(n);
-                        }
-                        _ => {}
-                    }
-                }
+                // Compared page by page: those either has in use only.
+                let mut leaked = expected.freed_since(&map.marked);
+                let unmarked: BTreeSet<u64> = map.marked.freed_since(&expected).into_iter().collect();
                 // Damage hides what is under it: its blocks are not
                 // reached, and are not lost but the damage's own - and
                 // repair, writing the map again, frees them anyway.
@@ -1435,7 +1442,7 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
                 leaked.retain(|&number| match device.read_block(number, &mut block) {
                     Err(error) if error.what != crate::seal::SEAL_FAILED && error.what != crate::seal::KEY_ABSENT => {
                         kept_out.push(number);
-                        reached.set(bitmap::index(number), true);
+                        reached.set(number, true);
                         false
                     }
                     _ => true,

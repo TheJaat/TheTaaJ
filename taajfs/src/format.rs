@@ -1227,8 +1227,9 @@ const fn chunk_count(chunks: u64) -> usize {
 
 /// The first block chunk `chunk` of a version-8 map covers, and how
 /// many (chunk 0: the index's own bits).
-pub fn map8_range(chunk: usize) -> (usize, usize) {
-    if chunk == 0 { (0, INLINE8_BITS) } else { (INLINE8_BITS + (chunk - 1) * MAP_BITS, MAP_BITS) }
+pub fn map8_range(chunk: u64) -> (u64, u64) {
+    let (inline, bits) = (INLINE8_BITS as u64, MAP_BITS as u64);
+    if chunk == 0 { (0, inline) } else { ((chunk - 1).saturating_mul(bits).saturating_add(inline), bits) }
 }
 
 pub const DIR_HEADER: usize = 16;
@@ -1805,10 +1806,11 @@ const _: () = assert!(map_chunks(MAX_BLOCKS) <= MAP_CHUNKS_MAX);
 
 /// The first block chunk `chunk` covers (0 is the index's own bits),
 /// and how many it covers.
-pub fn map_range(chunk: usize) -> (usize, usize) {
+pub fn map_range(chunk: u64) -> (u64, u64) {
+    let (inline, bits) = (INLINE_BITS as u64, MAP_BITS as u64);
     match chunk {
-        0 => (0, INLINE_BITS),
-        _ => (INLINE_BITS + (chunk - 1) * MAP_BITS, MAP_BITS),
+        0 => (0, inline),
+        _ => ((chunk - 1).saturating_mul(bits).saturating_add(inline), bits),
     }
 }
 
@@ -3824,7 +3826,7 @@ mod tests {
         assert_eq!(map8_chunks(INLINE8_BITS as u64), 0);
         assert_eq!(map8_chunks(INLINE8_BITS as u64 + 1), 1);
         assert_eq!(map8_chunks(MAX_BLOCKS8), MAP8_CHUNKS_MAX);
-        assert_eq!(map8_range(2), (INLINE8_BITS + MAP_BITS, MAP_BITS));
+        assert_eq!(map8_range(2), ((INLINE8_BITS + MAP_BITS) as u64, MAP_BITS as u64));
         // About 32 GiB.
         assert_eq!(MAX_BLOCKS8 * BLOCK_SIZE as u64 >> 30, 32);
     }

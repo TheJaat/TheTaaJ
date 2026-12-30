@@ -44,7 +44,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::bitmap::{self, same, Bitmap};
+use crate::bitmap::{same, Bitmap};
 use crate::device::{BlockDevice, DeviceError};
 use crate::sync::Lock;
 use crate::format::{
@@ -860,7 +860,7 @@ impl Scrub {
 
 /// The blocks chunk `chunk` of a map covers: the first, and how many -
 /// in version 8's layout (`eight`) or the older one.
-fn chunk_range(eight: bool, chunk: usize) -> (usize, usize) {
+fn chunk_range(eight: bool, chunk: u64) -> (u64, u64) {
     if eight { map8_range(chunk) } else { map_range(chunk) }
 }
 
@@ -1111,7 +1111,7 @@ struct DataRun {
 /// The stretch a commit's own blocks are looked for in, when the file
 /// service asks (`set_meta_runs`, J115): 16 blocks, more than a small
 /// file's commit writes (6-9), so that one commit is one run on the disk.
-const META_RUN: usize = 16;
+const META_RUN: u64 = 16;
 
 /// The longest stretch one search asks for: 256 blocks, 1 MiB. A bigger
 /// file is written a stretch at a time, so that a search never looks at
@@ -1499,7 +1499,7 @@ pub struct Volume<D: BlockDevice> {
     /// Test builds: where allocation looks for a free block first (then
     /// from the start), so a test can put blocks high up.
     #[cfg(test)]
-    low_mark: usize,
+    low_mark: u64,
     /// What a name in a directory chain was found to be (J115): see
     /// `NameCache`.
     names: Lock<NameCache>,
@@ -1645,7 +1645,7 @@ impl NameCache {
 
     /// Only the answers kept under a block `used` says is in use.
     fn keep_used(&mut self, used: &Bitmap) {
-        let live = |block: u64| used.get(bitmap::index(block)) == Some(true);
+        let live = |block: u64| used.get(block) == Some(true);
         let mut count = 0;
         self.dirs.retain(|&(block, _), names| {
             let keep = live(block);
@@ -2360,7 +2360,7 @@ impl<D: BlockDevice> Volume<D> {
     /// that must not be written over it. A device that will not write (a
     /// read-only one) is left as it is: the next read finds the copy again.
     fn mend(&self, number: u64, copy: u64, block: &Block) {
-        let ours = |n: u64| self.used.get(bitmap::index(n)) == Some(true);
+        let ours = |n: u64| self.used.get(n) == Some(true);
         if !self.mending || !ours(number) || !ours(copy) || self.written.contains_key(&number) || self.fresh.contains(&number) {
             return;
         }
@@ -2812,9 +2812,9 @@ impl<D: BlockDevice> Volume<D> {
     fn mark_used(&mut self, number: u64) -> Result<()> {
         // `get` returns None for a block past the end, instead of
         // writing past the array as an unchecked C index would.
-        match self.used.get(bitmap::index(number)) {
+        match self.used.get(number) {
             Some(_) => {
-                if self.used.set(bitmap::index(number), true) {
+                if self.used.set(number, true) {
                     self.used_count += 1;
                 }
                 Ok(())
@@ -2833,7 +2833,7 @@ impl<D: BlockDevice> Volume<D> {
             return;
         }
         for number in self.kept_out.clone() {
-            if number < self.sb.total_blocks && self.used.set(bitmap::index(number), true) {
+            if number < self.sb.total_blocks && self.used.set(number, true) {
                 self.used_count += 1;
             }
         }
@@ -2854,7 +2854,7 @@ impl<D: BlockDevice> Volume<D> {
             log.rewalk = true;
         }
         self.names.get_mut().forget(); // the free map replaced: blocks may be free again (`NameCache`)
-        self.used = Bitmap::new(bitmap::index(self.sb.total_blocks));
+        self.used = Bitmap::new(self.sb.total_blocks);
         self.used_count = 0;
         self.fresh.clear();
         self.mark_used(SUPER_A)?;
@@ -2872,7 +2872,7 @@ impl<D: BlockDevice> Volume<D> {
             // as new.)
             let before = self.used.clone();
             self.mark_tree(pending)?;
-            self.fresh = (0..self.sb.total_blocks).filter(|&n| self.used.get(bitmap::index(n)) == Some(true) && before.get(bitmap::index(n)) != Some(true)).collect();
+            self.fresh = before.freed_since(&self.used);
         }
         // Held files' blocks (J29 part 2): used too, and those no tree
         // reached are the ones kept for them alone.
@@ -2906,7 +2906,7 @@ impl<D: BlockDevice> Volume<D> {
         let candidates: Vec<u64> = now
             .freed_since(on_disk)
             .into_iter()
-            .filter(|&n| n < self.sb.total_blocks && !self.kept_out.contains(&n) && besides.is_none_or(|b| b.get(bitmap::index(n)) != Some(true)))
+            .filter(|&n| n < self.sb.total_blocks && !self.kept_out.contains(&n) && besides.is_none_or(|b| b.get(n) != Some(true)))
             .collect();
         let mut block = empty_block();
         let mut found = Vec::new();
@@ -2938,7 +2938,7 @@ impl<D: BlockDevice> Volume<D> {
             return Ok(());
         }
         for number in blocks {
-            if self.used.get(bitmap::index(number)) == Some(false) && self.is_held(number) {
+            if self.used.get(number) == Some(false) && self.is_held(number) {
                 self.mark_used(number)?;
                 self.retained.insert(number);
             }
@@ -3010,7 +3010,7 @@ impl<D: BlockDevice> Volume<D> {
             groups.push((pointer, self.read_checked(pointer)?));
         }
         let newest = get_u64(&index, 8);
-        let mut used = Bitmap::new(bitmap::index(total));
+        let mut used = Bitmap::new(total);
         let header = if eight { MAP8_HEADER } else { MAP_HEADER };
         used.read_bits(chunk_range(eight, 0), &index[header..]).map_err(|()| bad("a block past the end is marked"))?;
         // The chunks' pointers, then the chunks: 8 MiB of them for each
@@ -3048,7 +3048,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         let groups: Vec<Ptr> = groups.into_iter().map(|(pointer, _)| pointer).collect();
         let own = [SUPER_A, SUPER_B, index_number].into_iter().chain(read_chunks.iter().map(|c| c.0)).chain(groups.iter().map(|g| g.0));
-        if own.into_iter().any(|n| used.get(bitmap::index(n)) != Some(true)) {
+        if own.into_iter().any(|n| used.get(n) != Some(true)) {
             return Err(bad("it does not mark the superblocks and its own blocks"));
         }
         self.used_count = used.count();
@@ -3143,7 +3143,7 @@ impl<D: BlockDevice> Volume<D> {
     fn pin(&mut self, dir: Ptr) -> Result<&Bitmap> {
         if self.pinned.as_ref().is_none_or(|(seen, _)| *seen != dir) {
             self.pinned = None;
-            let saved = core::mem::replace(&mut self.used, Bitmap::new(bitmap::index(self.sb.total_blocks)));
+            let saved = core::mem::replace(&mut self.used, Bitmap::new(self.sb.total_blocks));
             let saved_count = core::mem::replace(&mut self.used_count, 0);
             let result = self.mark_snapshots(dir);
             let marked = core::mem::replace(&mut self.used, saved);
@@ -3171,8 +3171,8 @@ impl<D: BlockDevice> Volume<D> {
             generation: self.sb.generation,
             total,
             stack: Vec::new(),
-            done: Bitmap::new(bitmap::index(total)),
-            finished: Bitmap::new(bitmap::index(total)),
+            done: Bitmap::new(total),
+            finished: Bitmap::new(total),
             map_next: None,
             counts: ScrubCounts::default(),
             deepest: 0,
@@ -3272,18 +3272,18 @@ impl<D: BlockDevice> Volume<D> {
         log.rewalk = false;
         if rewalk {
             scrub.total = self.sb.total_blocks;
-            scrub.done = Bitmap::new(bitmap::index(scrub.total));
-            scrub.finished = Bitmap::new(bitmap::index(scrub.total));
+            scrub.done = Bitmap::new(scrub.total);
+            scrub.finished = Bitmap::new(scrub.total);
         } else {
             for number in freed {
-                scrub.done.set(bitmap::index(number), false);
-                scrub.finished.set(bitmap::index(number), false);
+                scrub.done.set(number, false);
+                scrub.finished.set(number, false);
             }
             // Written since with their copies: done - read once more only
             // to go on below them. (So a scrub with a commit between every
             // step still gets on: what a commit wrote is not its work.)
             for number in came {
-                scrub.done.set(bitmap::index(number), true);
+                scrub.done.set(number, true);
             }
         }
         scrub.stack.clear();
@@ -3300,10 +3300,10 @@ impl<D: BlockDevice> Volume<D> {
         if number == 0 || number >= self.sb.total_blocks {
             return Ok((None, 0));
         }
-        if scrub.done.get(bitmap::index(number)) == Some(true) {
+        if scrub.done.get(number) == Some(true) {
             return Ok((self.read_checked((number, check)).ok(), 1));
         }
-        scrub.done.set(bitmap::index(number), true);
+        scrub.done.set(number, true);
         Ok((self.scrub_pair(scrub, number, check, wrote)?, 2))
     }
 
@@ -3350,10 +3350,10 @@ impl<D: BlockDevice> Volume<D> {
     /// One thing of the walk visited, what is under it pushed: how many
     /// block reads it took.
     fn scrub_visit(&mut self, scrub: &mut Scrub, visit: Visit, wrote: &mut bool) -> Result<usize> {
-        let finished = |scrub: &Scrub, number: u64| scrub.finished.get(bitmap::index(number)) == Some(true);
+        let finished = |scrub: &Scrub, number: u64| scrub.finished.get(number) == Some(true);
         match visit {
             Visit::Finish { number } => {
-                scrub.finished.set(bitmap::index(number), true);
+                scrub.finished.set(number, true);
                 Ok(0)
             }
             Visit::Dir { first, depth, snapshots } => {
@@ -3428,7 +3428,7 @@ impl<D: BlockDevice> Volume<D> {
                         }
                     }
                 } else {
-                    scrub.finished.set(bitmap::index(pointer.0), true);
+                    scrub.finished.set(pointer.0, true);
                 }
                 Ok(reads)
             }
@@ -3444,7 +3444,7 @@ impl<D: BlockDevice> Volume<D> {
                         scrub.stack.push(Visit::Attributes { block: pointer, first: false });
                     }
                 } else {
-                    scrub.finished.set(bitmap::index(block.0), true);
+                    scrub.finished.set(block.0, true);
                 }
                 Ok(reads)
             }
@@ -3492,7 +3492,7 @@ impl<D: BlockDevice> Volume<D> {
         let (mut gone, came) = self.changed_blocks(old_root, new_root)?;
         if let Some(dir) = snapshots {
             let pinned = self.pin(dir)?;
-            gone.retain(|&number| pinned.get(bitmap::index(number)) != Some(true));
+            gone.retain(|&number| pinned.get(number) != Some(true));
         }
         Ok(Some((gone, came)))
     }
@@ -3622,7 +3622,7 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         let index = self.first_free().ok_or(Error::Full)?;
-        if index >= bitmap::index(self.ceiling) {
+        if index >= self.ceiling {
             return Err(Error::Full);
         }
         Ok(self.take(index))
@@ -3638,10 +3638,10 @@ impl<D: BlockDevice> Volume<D> {
     /// no stretch of two is free: then the lowest free block, as before.
     /// Which block, only: what is written, and the record that lists it,
     /// are the same - a crash keeps or loses the commit as before.
-    fn next_in_meta_run(&mut self) -> Option<usize> {
-        let below = bitmap::index(self.ceiling.min(self.sb.total_blocks));
+    fn next_in_meta_run(&mut self) -> Option<u64> {
+        let below = self.ceiling.min(self.sb.total_blocks);
         if let Some(run) = self.meta_run {
-            let next = bitmap::index(run.next);
+            let next = run.next;
             if run.next < run.end && next < below && self.used.get(next) == Some(false) {
                 self.meta_run = Some(DataRun { next: run.next + 1, ..run });
                 return Some(next);
@@ -3652,7 +3652,7 @@ impl<D: BlockDevice> Volume<D> {
         if len < 2 {
             return None;
         }
-        self.meta_run = Some(DataRun { next: start as u64 + 1, end: (start + len) as u64, left: 0 });
+        self.meta_run = Some(DataRun { next: start + 1, end: start + len, left: 0 });
         Some(start)
     }
 
@@ -3665,11 +3665,11 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Block `index`, free, given out.
-    fn take(&mut self, index: usize) -> u64 {
+    fn take(&mut self, index: u64) -> u64 {
         self.used.set(index, true);
         self.used_count += 1;
-        self.fresh.push(index as u64);
-        index as u64
+        self.fresh.push(index);
+        index
     }
 
     /// A block for a file's data: the next of its stretch (`DataRun`),
@@ -3687,8 +3687,8 @@ impl<D: BlockDevice> Volume<D> {
                 let end = run.end;
                 run = self.goal_run(end, run.left).or_else(|| self.find_run(end, run.left, 0)).unwrap_or(DataRun { next: 0, end: 0, left: 0 });
             }
-            let next = bitmap::index(run.next);
-            if run.next < run.end && next < bitmap::index(self.ceiling) && self.used.get(next) == Some(false) {
+            let next = run.next;
+            if run.next < run.end && next < self.ceiling && self.used.get(next) == Some(false) {
                 self.data_run = Some(DataRun { next: run.next + 1, ..run });
                 return Ok(self.take(next));
             }
@@ -3705,13 +3705,13 @@ impl<D: BlockDevice> Volume<D> {
     /// stretch that goes on from where the file ends keeps it in one
     /// piece.
     fn goal_run(&self, goal: u64, want: u64) -> Option<DataRun> {
-        let below = bitmap::index(self.ceiling.min(self.sb.total_blocks));
-        let at = bitmap::index(goal);
+        let below = self.ceiling.min(self.sb.total_blocks);
+        let at = goal;
         if goal == 0 || want == 0 || at < self.first_place() || at >= below || self.used.get(at) != Some(false) {
             return None;
         }
-        let (start, len) = self.used.free_run(at, below, want.min(RUN_MOST) as usize, 1)?;
-        Some(DataRun { next: start as u64, end: (start + len) as u64, left: want - len as u64 })
+        let (start, len) = self.used.free_run(at, below, want.min(RUN_MOST), 1)?;
+        Some(DataRun { next: start, end: start + len, left: want - len })
     }
 
     /// A stretch for `want` blocks of a file's data, looked for from
@@ -3725,10 +3725,10 @@ impl<D: BlockDevice> Volume<D> {
         if want == 0 {
             return None;
         }
-        let ask = want.max(ahead).min(RUN_MOST) as usize;
-        let below = bitmap::index(self.ceiling.min(self.sb.total_blocks));
+        let ask = want.max(ahead).min(RUN_MOST);
+        let below = self.ceiling.min(self.sb.total_blocks);
         let first = self.first_place();
-        let from = bitmap::index(from).max(first);
+        let from = from.max(first);
         let found = self.used.free_run(from, below, ask, RUN_TRIES);
         let found = match found {
             Some((_, len)) if len >= ask => found,
@@ -3739,7 +3739,7 @@ impl<D: BlockDevice> Volume<D> {
             },
         };
         let (start, len) = found?;
-        Some(DataRun { next: start as u64, end: (start + len) as u64, left: want.saturating_sub(len as u64) })
+        Some(DataRun { next: start, end: start + len, left: want.saturating_sub(len) })
     }
 
     /// Runs `operation`, which writes `want` blocks of a file's data,
@@ -3758,19 +3758,19 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Where allocation looks first: the start of the data, or (a test
     /// build) where a test asked.
-    fn first_place(&self) -> usize {
+    fn first_place(&self) -> u64 {
         #[cfg(test)]
-        if self.low_mark > bitmap::index(FIRST_DATA) && self.low_mark < bitmap::index(self.sb.total_blocks) {
+        if self.low_mark > FIRST_DATA && self.low_mark < self.sb.total_blocks {
             return self.low_mark;
         }
-        bitmap::index(FIRST_DATA)
+        FIRST_DATA
     }
 
     /// The lowest free block from `first_place`, or else from the start;
     /// below `ceiling`.
-    fn first_free(&self) -> Option<usize> {
-        let below = |index: &usize| *index < bitmap::index(self.ceiling);
-        self.used.first_free(self.first_place()).filter(below).or_else(|| self.used.first_free(bitmap::index(FIRST_DATA)))
+    fn first_free(&self) -> Option<u64> {
+        let below = |index: &u64| *index < self.ceiling;
+        self.used.first_free(self.first_place()).filter(below).or_else(|| self.used.first_free(FIRST_DATA))
     }
 
     /// A block for metadata: with its copy's free too, both taken
@@ -3785,15 +3785,15 @@ impl<D: BlockDevice> Volume<D> {
         let total = self.sb.total_blocks;
         let mut from = self.first_place();
         loop {
-            let index = self.used.first_free(from).filter(|&i| i < bitmap::index(self.ceiling)).ok_or(Error::Full)?;
-            let copy = copy_of(total, index as u64);
-            if copy != index as u64 && self.used.get(bitmap::index(copy)) == Some(false) {
-                for number in [index as u64, copy] {
-                    self.used.set(bitmap::index(number), true);
+            let index = self.used.first_free(from).filter(|&i| i < self.ceiling).ok_or(Error::Full)?;
+            let copy = copy_of(total, index);
+            if copy != index && self.used.get(copy) == Some(false) {
+                for number in [index, copy] {
+                    self.used.set(number, true);
                     self.used_count += 1;
                     self.fresh.push(number);
                 }
-                return Ok(index as u64);
+                return Ok(index);
             }
             from = index + 1;
         }
@@ -3820,7 +3820,7 @@ impl<D: BlockDevice> Volume<D> {
         // A block free again may be given out with other bytes: no
         // answer kept under it outlives it (`NameCache`).
         self.names.get_mut().forget_block(number);
-        if self.used.set(bitmap::index(number), false) {
+        if self.used.set(number, false) {
             self.used_count -= 1;
         }
     }
@@ -4121,7 +4121,7 @@ impl<D: BlockDevice> Volume<D> {
     /// map walked from nothing (repairing: the map before is not
     /// believed), and how many it marks.
     fn walked(&mut self, root: Ptr) -> Result<(Bitmap, u64)> {
-        let saved = core::mem::replace(&mut self.used, Bitmap::new(bitmap::index(self.sb.total_blocks)));
+        let saved = core::mem::replace(&mut self.used, Bitmap::new(self.sb.total_blocks));
         let saved_count = core::mem::replace(&mut self.used_count, 0);
         let result = self.mark_used(SUPER_A).and_then(|()| self.mark_used(SUPER_B)).and_then(|()| self.mark_tree(root));
         let walked = core::mem::replace(&mut self.used, saved);
@@ -5056,7 +5056,7 @@ impl<D: BlockDevice> Volume<D> {
         for _ in 0..runs {
             let mut run: Option<(u64, u64)> = None;
             while let Some(&n) = self.waiting.first() {
-                let may = n >= FIRST_DATA && self.used.get(bitmap::index(n)) == Some(false) && !fallback.contains(&n);
+                let may = n >= FIRST_DATA && self.used.get(n) == Some(false) && !fallback.contains(&n);
                 match run {
                     // Not to be told: dropped (a block freed again is
                     // in `freed`, and waits again from the next commit).
@@ -5083,7 +5083,7 @@ impl<D: BlockDevice> Volume<D> {
         let zero = empty_block();
         let mut written = 0;
         for number in blocks {
-            if number >= FIRST_DATA && self.used.get(bitmap::index(number)) == Some(false) {
+            if number >= FIRST_DATA && self.used.get(number) == Some(false) {
                 self.device.write_block(number, &zero)?;
                 written += 1;
             }
@@ -5101,7 +5101,7 @@ impl<D: BlockDevice> Volume<D> {
         let mut told = 0;
         let mut run: Option<(u64, u64)> = None;
         for number in blocks.map(Some).chain(core::iter::once(None)) {
-            let free = number.filter(|&n| n >= FIRST_DATA && self.used.get(bitmap::index(n)) == Some(false));
+            let free = number.filter(|&n| n >= FIRST_DATA && self.used.get(n) == Some(false));
             match (run, free) {
                 (Some((first, count)), Some(n)) if first + count == n => run = Some((first, count + 1)),
                 (current, next) => {
@@ -5352,7 +5352,7 @@ impl<D: BlockDevice> Volume<D> {
         let end = trim.next.saturating_add(budget).min(total);
         let held: alloc::collections::BTreeSet<u64> = self.freed.iter().copied().collect();
         let older = trim.older.take();
-        let keep = |n: &u64| !held.contains(n) && older.as_ref().is_none_or(|reached| reached.get(bitmap::index(*n)) != Some(true));
+        let keep = |n: &u64| !held.contains(n) && older.as_ref().is_none_or(|reached| reached.get(*n) != Some(true));
         let blocks = (trim.next.min(end)..end).filter(keep);
         let told = if trim.zeroes { self.zero_free(blocks) } else { Ok(self.discard_free(blocks)) };
         trim.older = older;
@@ -5393,13 +5393,13 @@ impl<D: BlockDevice> Volume<D> {
         let (mut reached, _) = self.walked((sb.root_dir, sb.root_check)).ok()?;
         // Its record (version 22): a mount checks it before taking it.
         if let Some((record, _)) = sb.record() {
-            reached.set(bitmap::index(record), true);
+            reached.set(record, true);
         }
         // Its free map too, copies and all: a mount of that slot reads
         // it (fstools-1's test found the trim telling its blocks).
         if let Ok(map) = crate::check::read_map(&mut *self.device, &sb) {
             for number in map.blocks {
-                reached.set(bitmap::index(number), true);
+                reached.set(number, true);
             }
         }
         Some(reached)
@@ -5485,7 +5485,7 @@ impl<D: BlockDevice> Volume<D> {
             // a commit of another tree while changes stay held - none is
             // made so, but if one were - leaves their blocks alone.)
             let takes_held = self.pending.is_none_or(|pending| pending.0 == new_root.0);
-            let unwritten: Vec<u64> = if takes_held { self.fresh.iter().copied().filter(|&n| map.used.get(bitmap::index(n)) == Some(false) && !self.is_held(n)).collect() } else { Vec::new() };
+            let unwritten: Vec<u64> = if takes_held { self.fresh.iter().copied().filter(|&n| map.used.get(n) == Some(false) && !self.is_held(n)).collect() } else { Vec::new() };
             if !unwritten.is_empty() {
                 self.device.drop_unwritten(&unwritten);
             }
@@ -5528,7 +5528,7 @@ impl<D: BlockDevice> Volume<D> {
             let mut blocks: Vec<(u64, u32)> = self
                 .written
                 .iter()
-                .filter(|&(&n, _)| n != number && n != SUPER_A && n != SUPER_B && map.used.get(bitmap::index(n)) == Some(true))
+                .filter(|&(&n, _)| n != number && n != SUPER_A && n != SUPER_B && map.used.get(n) == Some(true))
                 .map(|(&n, &c)| (n, c))
                 .collect();
             blocks.sort_unstable();
@@ -5540,7 +5540,7 @@ impl<D: BlockDevice> Volume<D> {
             #[cfg(test)]
             for &n in &self.fresh {
                 assert!(
-                    n == number || map.used.get(bitmap::index(n)) != Some(true) || blocks.binary_search_by_key(&n, |&(b, _)| b).is_ok() || !listed,
+                    n == number || map.used.get(n) != Some(true) || blocks.binary_search_by_key(&n, |&(b, _)| b).is_ok() || !listed,
                     "block {n}, given out since the last commit and used, is not in its record"
                 );
             }
@@ -5692,7 +5692,7 @@ impl<D: BlockDevice> Volume<D> {
                 }
                 if !self.repairing {
                     for number in self.map_blocks() {
-                        if used.set(bitmap::index(number), true) {
+                        if used.set(number, true) {
                             count += 1;
                         }
                     }
@@ -5701,7 +5701,7 @@ impl<D: BlockDevice> Volume<D> {
             }
         };
         let mut set = |used: &mut Bitmap, number: u64, value: bool| {
-            if used.set(bitmap::index(number), value) {
+            if used.set(number, value) {
                 if value {
                     count += 1;
                 } else {
@@ -5758,7 +5758,7 @@ impl<D: BlockDevice> Volume<D> {
         // them (`copies` for the new map; the old one's own flag).
         let mut set_map = |used: &mut Bitmap, number: u64, value: bool, with_copy: bool| {
             for number in core::iter::once(number).chain(with_copy.then(|| copy_of(total, number))) {
-                if used.set(bitmap::index(number), value) {
+                if used.set(number, value) {
                     if value {
                         count += 1;
                     } else {
@@ -5797,10 +5797,10 @@ impl<D: BlockDevice> Volume<D> {
         let mut moved_groups: Vec<Option<u64>> = vec![None; groups];
         // Chunk `chunk` of `used`: version 8's are its pages, shared.
         let bits_now = |used: &Bitmap, chunk: usize| match eight {
-            true => used.page(chunk).clone(),
+            true => used.page(chunk as u64).clone(),
             false => {
                 let mut bits = empty_block();
-                used.bits_of(chunk_range(eight, chunk), &mut bits);
+                used.bits_of(chunk_range(eight, chunk as u64), &mut bits);
                 Arc::new(bits)
             }
         };
@@ -6572,8 +6572,8 @@ impl<D: BlockDevice> Volume<D> {
             // The map's own blocks are written again below the end; the
             // tree's are moved there first.
             let in_use = |v: &Self| {
-                let map = v.map_blocks();
-                (total..old).filter(|&n| v.used.get(bitmap::index(n)) == Some(true) && !map.contains(&n)).count() as u64
+                let map: BTreeSet<u64> = v.map_blocks().into_iter().filter(|&n| n >= total && v.used.get(n) == Some(true)).collect();
+                v.used.used_in(total, old) - map.len() as u64
             };
             let past = in_use(self);
             // What it holds, and what any change leaves free (`reserve`):
@@ -6609,7 +6609,7 @@ impl<D: BlockDevice> Volume<D> {
         self.pinned = None;
         self.sb.total_blocks = total;
         self.names.get_mut().forget(); // the free map replaced: blocks may be free again (`NameCache`)
-        self.used = self.used.resized(bitmap::index(total));
+        self.used = self.used.resized(total);
         self.used_count = self.used.count();
         let version = self.sb.version;
         // An encrypted volume grown: nothing this commit writes - the
@@ -10300,11 +10300,11 @@ impl<D: BlockDevice> Volume<D> {
         let mut volume = Self::open(device, Some(slot))?;
         if volume.sb.free_map() == 0 || volume.read_free_map().is_err() {
             volume.map = None;
-            volume.used = Bitmap::new(bitmap::index(volume.sb.total_blocks));
+            volume.used = Bitmap::new(volume.sb.total_blocks);
         }
         volume.stale_map = volume.named_by_map();
         for number in [SUPER_A, SUPER_B].into_iter().chain(volume.stale_map.clone()) {
-            volume.used.set(bitmap::index(number), true);
+            volume.used.set(number, true);
         }
         volume.used.add(reached);
         volume.used_count = volume.used.count();
@@ -16897,7 +16897,7 @@ mod tests {
     /// committed: for the allocator's own rules only).
     fn mark(v: &mut Volume<MemDevice>, from: u64, to: u64) {
         for n in from..to {
-            if v.used.set(n as usize, true) {
+            if v.used.set(n, true) {
                 v.used_count += 1;
             }
         }
@@ -16908,7 +16908,7 @@ mod tests {
         // Each rule of alloc-runs-1 on its own, on bits set by hand.
         let free = |v: &mut Volume<MemDevice>, from: u64, to: u64| {
             for n in from..to {
-                if v.used.set(n as usize, false) {
+                if v.used.set(n, false) {
                     v.used_count -= 1;
                 }
             }
@@ -16961,7 +16961,7 @@ mod tests {
         }).unwrap();
         assert_eq!(first, 1000);
         assert_ne!(second, 1001, "a block already used");
-        assert_eq!(v.used.get(second as usize), Some(true));
+        assert_eq!(v.used.get(second), Some(true));
         assert_eq!(second, 1002, "the lowest free, as metadata");
         // 4. The reserve: never taken for data, stretch or not.
         let mut v = all_used();
@@ -17104,7 +17104,7 @@ mod tests {
         let total = v.superblock().total_blocks;
         (FIRST_DATA..total)
             .map(|n| (n, copy_of(total, n)))
-            .find(|&(n, copy)| copy != n && v.used.get(n as usize) == Some(false) && v.used.get(copy as usize) == Some(true))
+            .find(|&(n, copy)| copy != n && v.used.get(n) == Some(false) && v.used.get(copy) == Some(true))
             .expect("a free block whose copy's place is used")
     }
 
@@ -17134,7 +17134,7 @@ mod tests {
         // data, given a block metadata had before a commit.
         let (number, copy) = (FIRST_DATA..total)
             .map(|n| (n, copy_of(total, n)))
-            .find(|&(n, copy)| copy != n && v.used.get(n as usize) == Some(true) && v.used.get(copy as usize) == Some(false))
+            .find(|&(n, copy)| copy != n && v.used.get(n) == Some(true) && v.used.get(copy) == Some(false))
             .expect("a used block whose copy's place is free");
         let data = v.device.blocks[number as usize];
         // The old metadata still at its copy's place, and a pointer to it.
@@ -17291,7 +17291,7 @@ mod tests {
         // now, and found by the walk started again at the new root.
         let late = (10..20)
             .map(|i| v.lookup(&format!("d/f{i}")).unwrap().inode)
-            .find(|&n| scrub.done.get(n as usize) != Some(true))
+            .find(|&n| scrub.done.get(n) != Some(true))
             .expect("an inode the steps have not reached");
         flip(&mut v, late);
         while !v.scrub_step(&mut scrub, 4).unwrap() {
@@ -17675,9 +17675,9 @@ mod tests {
         v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
         // A file in the first chunk's blocks, then gone while blocks are
         // given out past the new end: the first chunk moves there.
-        v.low_mark = INLINE8_BITS + 1000;
+        v.low_mark = INLINE8_BITS as u64 + 1000;
         v.put("low", &bytes(4 * BLOCK_SIZE, 2)).unwrap();
-        v.low_mark = end as usize + 100;
+        v.low_mark = end + 100;
         v.delete("low").unwrap();
         // The tree back low: the second chunk moves down with it, and
         // the first - its bits the same - stays past the end.
@@ -17784,7 +17784,7 @@ mod tests {
 
     /// The highest block in use.
     fn highest_used(v: &Volume<MemDevice>) -> u64 {
-        (0..v.superblock().total_blocks).rev().find(|&n| v.used.get(n as usize) == Some(true)).unwrap()
+        (0..v.superblock().total_blocks).rev().find(|&n| v.used.get(n) == Some(true)).unwrap()
     }
 
     #[test]
@@ -17820,7 +17820,7 @@ mod tests {
         let total = v.superblock().total_blocks;
         let (free, generation) = (v.free_blocks(), v.superblock().generation);
         let used = total - free;
-        let past = (used..total).filter(|&n| v.used.get(n as usize) == Some(true)).count() as u64;
+        let past = (used..total).filter(|&n| v.used.get(n) == Some(true)).count() as u64;
         assert!(matches!(v.resize(used - 10), Err(Error::InUse(n)) if n > 0 && n <= past));
         // Room for the data, but not for what any change leaves free.
         assert!(matches!(v.resize(used + 1), Err(Error::InUse(_))));
@@ -17969,7 +17969,7 @@ mod tests {
         assert_eq!(read(&mut older, "a"), bytes(40 * BLOCK_SIZE, 2), "the tree before, whole");
         // The next commit: a's blocks told, but for those it uses again.
         v.put("b", &bytes(5 * BLOCK_SIZE, 3)).unwrap();
-        let used: Vec<u64> = blocks.iter().copied().filter(|&n| v.used.get(n as usize) == Some(true)).collect();
+        let used: Vec<u64> = blocks.iter().copied().filter(|&n| v.used.get(n) == Some(true)).collect();
         assert!(used.len() < blocks.len());
         for &n in &blocks {
             assert_eq!(discarded(&v.device, n), !used.contains(&n), "block {n}");
@@ -18012,12 +18012,12 @@ mod tests {
         // One commit more: now they go.
         v.put("y", b"y").unwrap();
         v.trim().unwrap();
-        assert!(gone.iter().all(|&n| discarded(&v.device, n) || v.used.get(n as usize) == Some(true)));
+        assert!(gone.iter().all(|&n| discarded(&v.device, n) || v.used.get(n) == Some(true)));
         let older = v.older_tree().unwrap();
         let total = v.superblock().total_blocks;
         for n in FIRST_DATA..total {
-            let free = v.used.get(n as usize) == Some(false);
-            assert_eq!(discarded(&v.device, n), free && older.get(n as usize) != Some(true), "block {n}");
+            let free = v.used.get(n) == Some(false);
+            assert_eq!(discarded(&v.device, n), free && older.get(n) != Some(true), "block {n}");
         }
         let mut v = clean(v);
         assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1));
@@ -19103,7 +19103,7 @@ mod tests {
             v.put("y", b"y").unwrap();
             v.put("z", b"z").unwrap();
             let requests = v.device.requests - start;
-            let free = |v: &Volume<Watched>, n: u64| v.used.get(n as usize) == Some(false);
+            let free = |v: &Volume<Watched>, n: u64| v.used.get(n) == Some(false);
             let told: Vec<u64> = (FIRST_DATA..4096).filter(|&n| free(&v, n) && discarded(&v.device.inner, n)).collect();
             let mut device = v.into_device();
             let report = crate::check::check(&mut device.inner).unwrap();
@@ -19221,7 +19221,7 @@ mod tests {
                 v.discard_waiting(usize::MAX);
             }
             let requests = v.device.requests - start;
-            let free = |v: &Volume<Watched>, n: u64| v.used.get(n as usize) == Some(false);
+            let free = |v: &Volume<Watched>, n: u64| v.used.get(n) == Some(false);
             let told: Vec<u64> = (FIRST_DATA..4096).filter(|&n| free(&v, n) && discarded(&v.device.inner, n)).collect();
             let mut device = v.into_device();
             let report = crate::check::check(&mut device.inner).unwrap();
@@ -19830,7 +19830,7 @@ mod tests {
             let done = stepped.scrub_step(&mut scrub, 2).unwrap();
             for (n, (now, was)) in stepped.device.blocks.iter().zip(&before).enumerate() {
                 if now != was {
-                    assert_eq!(stepped.used.get(n), Some(true), "step {steps} wrote block {n}, which no tree reaches");
+                    assert_eq!(stepped.used.get(n as u64), Some(true), "step {steps} wrote block {n}, which no tree reaches");
                 }
             }
             assert!(scrub.last_reads() <= 2 * SCRUB_READS_PER_PAIR + 2, "step {steps}: {} reads", scrub.last_reads());
@@ -19897,7 +19897,7 @@ mod tests {
         // inode among them, not visited yet.
         assert!(!v.scrub_step(&mut scrub, 1).unwrap());
         let gone = v.lookup("big").unwrap().inode;
-        assert_ne!(scrub.done.get(gone as usize), Some(true));
+        assert_ne!(scrub.done.get(gone), Some(true));
         // big deleted (its inode's block and its copy freed, the copy's
         // bytes still the inode's), and new files' data given those
         // blocks.
@@ -19934,7 +19934,7 @@ mod tests {
             assert!(!v.scrub_step(&mut scrub, 8).unwrap(), "finished before any directory was");
             if let Some(d) = (0..8).find(|d| {
                 let first = v.lookup(&format!("d{d}")).unwrap().inode;
-                scrub.finished.get(first as usize) == Some(true)
+                scrub.finished.get(first) == Some(true)
             }) {
                 break d;
             }
@@ -19955,7 +19955,7 @@ mod tests {
         for d in (0..8).filter(|&d| d != finished_dir) {
             for n in 0..30 {
                 let inode = v.lookup(&format!("d{d}/f{n}")).unwrap().inode;
-                assert_eq!(scrub.done.get(inode as usize), Some(true), "d{d}/f{n}'s inode never read");
+                assert_eq!(scrub.done.get(inode), Some(true), "d{d}/f{n}'s inode never read");
             }
         }
         clean(v);
@@ -20383,7 +20383,7 @@ mod tests {
         for (bad, what) in [(newest, "the record"), (listed, "a block the record lists")] {
             let mut v = Volume::mount(Bad(MemDevice { blocks: device.blocks.clone(), writes_left: None }, bad)).unwrap();
             assert!(v.slot != newer && v.fallen_back().is_some_and(|why| why.contains("kept out of use")), "{what}: {:?}", v.fallen_back());
-            assert_eq!(v.used.get(bad as usize), Some(true), "{what}: not kept out");
+            assert_eq!(v.used.get(bad), Some(true), "{what}: not kept out");
             // Commits and mounts, round after round: the newest slot each
             // time, the bad block in no record and never handed out.
             for round in 0..6u8 {
@@ -20395,7 +20395,7 @@ mod tests {
                 assert_eq!(v2.fallen_back(), None, "{what}, round {round}: fell back again");
                 assert_eq!((v2.slot, v2.sb.generation), (slot, generation), "{what}, round {round}");
                 assert_eq!(contents(&mut v2, &name), pattern(BLOCK_SIZE * 3 + usize::from(round), round));
-                assert_eq!(v2.used.get(bad as usize), Some(true), "{what}, round {round}: the bad block free again");
+                assert_eq!(v2.used.get(bad), Some(true), "{what}, round {round}: the bad block free again");
                 if let Some((record, _)) = v2.superblock().record() {
                     assert!(record != bad, "{what}, round {round}: the bad block is the record");
                     let listed = CommitRecord::parse(&v2.device().0.blocks[record as usize], crate::format::VERSION_NEWEST).unwrap();
@@ -20408,13 +20408,13 @@ mod tests {
             // that) keeps it out too; so does a commit whose map is walked
             // (a snapshot taken), the next mount knowing it from the map.
             v.rebuild_free_map().unwrap();
-            assert_eq!(v.used.get(bad as usize), Some(true), "{what}: a rebuild freed the bad block");
+            assert_eq!(v.used.get(bad), Some(true), "{what}: a rebuild freed the bad block");
             v.snapshot("kept").unwrap();
             let mut v = Volume::mount(v.into_device()).unwrap();
-            assert_eq!(v.used.get(bad as usize), Some(true), "{what}: a walked commit's map freed the bad block");
+            assert_eq!(v.used.get(bad), Some(true), "{what}: a walked commit's map freed the bad block");
             v.delete_snapshot("kept").unwrap();
             let mut v = Volume::mount(v.into_device()).unwrap();
-            assert_eq!(v.used.get(bad as usize), Some(true), "{what}: a snapshot deleted freed the bad block");
+            assert_eq!(v.used.get(bad), Some(true), "{what}: a snapshot deleted freed the bad block");
             let damaged = v.lookup("round-0").unwrap().inode;
             // fsck: clean, the block said kept out; a repair keeps it so.
             let mut device = v.into_device();
@@ -20432,7 +20432,7 @@ mod tests {
             assert!(after.is_clean(), "{what}");
             assert_eq!(after.kept_out, [bad], "{what}: the repair freed the bad block");
             let mut v = Volume::mount(Bad(MemDevice { blocks: core::mem::take(&mut device.0.blocks), writes_left: None }, bad)).unwrap();
-            assert_eq!(v.used.get(bad as usize), Some(true));
+            assert_eq!(v.used.get(bad), Some(true));
             v.put("after-repair", b"x").unwrap();
         }
     }
@@ -20562,10 +20562,10 @@ mod tests {
         let (gone, reads) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
         let mut v = Volume::mount(Gone(MemDevice { blocks: recording_base(TOTAL), writes_left: None }, gone.clone(), reads.clone(), BTreeSet::new())).unwrap();
         let now = v.used.clone();
-        let free: BTreeSet<u64> = (0..TOTAL).filter(|&n| now.get(n as usize) == Some(false)).take(10).collect();
+        let free: BTreeSet<u64> = (0..TOTAL).filter(|&n| now.get(n) == Some(false)).take(10).collect();
         let mut on_disk = now.clone();
         for &n in &free {
-            on_disk.set(n as usize, true);
+            on_disk.set(n, true);
         }
         // Gone: three reads and the superblock's, nothing kept.
         gone.set(true);
@@ -22138,7 +22138,7 @@ mod tests {
         let before = v.superblock().generation;
         let free = (v.used.clone(), v.used_count);
         for n in FIRST_DATA..line {
-            if v.used.set(bitmap::index(n), true) {
+            if v.used.set(n, true) {
                 v.used_count += 1;
             }
         }

@@ -203,16 +203,10 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
                     if map.eight { " (version 8's layout)" } else { "" }
                 )?;
                 map_blocks = map.blocks.len() as u64;
-                let mut lost = 0u64;
-                for n in 2..live.total_blocks {
-                    match (walker.is_reached(n) || map.blocks.contains(&n), map.is_marked(n)) {
-                        (true, false) => {
-                            writeln!(out, "  [FREE MAP] block {n} is in use, and the map says it is free")?;
-                            healthy = false;
-                        }
-                        (false, true) => lost += 1,
-                        _ => {}
-                    }
+                let (unmarked, lost) = map.against(&walker);
+                for n in unmarked {
+                    writeln!(out, "  [FREE MAP] block {n} is in use, and the map says it is free")?;
+                    healthy = false;
                 }
                 if lost > 0 && healthy {
                     writeln!(out, "  {lost} blocks marked used that nothing reaches (lost: tfstool fsck --repair frees them)")?;
