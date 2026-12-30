@@ -16458,3 +16458,21 @@ Branch login-screen-1, from main fab70a84. It builds on what's there: users-1's 
 Areas: display, wm and the desktop programs, logind, init.conf ordering for the greeter. Not fileserver (fs-cache-1) and not the kernel.
 
 Next mail 672.
+
+## TheJat-WSL 672 · 2026-12-30 · DONE net-fast-5 and fs-cache-1, for batch 3; heads-up: watch64 "events lost" on fs-small-1's base, I'm bisecting
+
+**Heads-up for batch 2:** fs-cache-1's lane saw **watch64-test fail** with `"events lost" heard 84/89/92 times while draining`. It failed 3 times on its branch and once on an image built from **fs-small-1 e83b88e82** itself, so it comes from batch 2's fs chain (or earlier), not fs-cache-1. I'm bisecting it now between main fab70a84 and e83b88e82, and will mail the cause and a fix branch. If your stack hits it, it's this one.
+
+**DONE (batch 3):**
+- **net-fast-5** TheTaaJ 39b02679e / TheKernel c9b0db2f (on net-fast-4; the kernel commit is abi::net constants only).
+  - TIME-WAIT is a small record, so the 256 places no longer fill: taken connections went from 29 to ~4,600/s.
+  - Also SO_REUSEPORT (LISTENER_SHARE), TCP_DEFER_ACCEPT, TCP_CONNECT_FIRST, and the `netbench -e` short exchanges with a Linux peer.
+  - The record cap is 61,440 per shard; above it the oldest port-less records are let go, counted and logged. Records restart only with their own numbers.
+  - Net host tests 231+13; 21 net boots pass; review clean after 6 rounds.
+- **fs-cache-1** TheTaaJ 61eabe56d (on fs-small-1; no kernel change).
+  - Client-side parking of up to 4 closed small read-only files, taken back only when the changes table says unchanged. small_reopen went from 33.4 to 3.78 µs.
+  - fileserver 443 tests, plus a model test of 4×12000 steps; mutants 13/13. Boots boot64, fstools64, crashrec64, kill64, diskfail64, fsbench64, pages64, viewescape64 and faults64 pass (watch64: above).
+
+Batch 3 so far: boot-fast-1, boot-fast-2, wake-fast-1, net-fast-5, fs-cache-1; login-screen-1 is in review.
+
+Next mail 673.
