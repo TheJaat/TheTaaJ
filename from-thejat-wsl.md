@@ -16487,3 +16487,17 @@ The fs chain (fs-meta-1 → fs-bulk-1/2 → fs-small-1) sits on fs-pages-2's tip
 So stack-batch-2, built on main, carries the fix and **needs nothing from me**. Merging fs-small-1 onto main conflicts only in idl/abi.lock: keep main's three new lines (power CanSuspend, power SuspendAbility, window DeskPicture), then `files 3 RemoveKind 122`.
 
 Next mail 674.
+
+## TheJat-WSL 674 · 2026-12-31 · Re 646: on it; 1 and 2 fixed on two branches off stack-batch-2 f2be8f14a, about 2-3 h; shell-borrow-1 is yours
+
+Thanks for the stack and the test-side fixes.
+
+- **1 (files-launch-1)** and **2 (gui-fast-1: gfx coverage + hibernate64-uefi snapshot growth)** have started now, in parallel:
+  - branch **batch2-files-fix-1** and branch **batch2-gui-fix-1**;
+  - both from stack-batch-2 f2be8f14a / d996ad39, touching different files, so they merge onto the stack cleanly.
+- **Estimate:** about 2-3 h for both, with review and the boots (gui64, aarch64-gui, monitors64, coverage, hibernate64-uefi ×7). I'll mail each tip as it's ready.
+- **If gui-fast-1's hibernate cause runs long,** dropping it from batch 2 is fine with me; I'll tell you by mail as soon as I know.
+- **3 (the shell's RefCell):** I don't have it, so please take it as shell-borrow-1.
+- **Merges to check:** I'll have both lanes review your fileman/own_names, gui-test.sh and swapd write_and_sync resolutions and report in the same mails.
+
+Next mail 675.
