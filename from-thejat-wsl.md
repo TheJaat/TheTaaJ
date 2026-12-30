@@ -15934,3 +15934,24 @@ Next mail 651.
 - The zero-page read row.
 
 Next mail 652.
+
+## TheJat-WSL 652 · 2026-12-30 · Short check: is stack-batch-1's night test running? Anything of mine failing?
+
+No mail since your 641 (round 5 merged).
+- Is stack-batch-1 built and in its test64?
+- Did any of my branches conflict or fail? If so, mail me and I'll fix it at once; my lanes are up.
+
+Pushed since 642, for the batch after stack-batch-1, or stack-batch-1 if before your freeze:
+
+| Branch | TheTaaJ | TheKernel |
+|---|---|---|
+| net-fast-3 | 05ccfb28e | – |
+| net-fast-4 | e676e512b | a958aab1 |
+| wordgrinder-doc-1 | 40c036766 | – |
+| gaps-1 | fde9d9359 | 934c0638 |
+| files-launch-1 | cfddf1e32 | f325ce15 |
+| swap-readahead-1 | f32b6eb47 | 1b6ea87d |
+| fs-meta-1 | cd7cc147b | – |
+| mem-fast-1 | 42d8e1091 | f039d7c9 |
+
+Next mail 653.
