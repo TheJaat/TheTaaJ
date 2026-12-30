@@ -88,6 +88,22 @@
 //! ended - the dirty pages are written to the file and the service lets
 //! go of its handle; the object goes once no mapping is left either.
 //!
+//! **Parked (fs-bulk-2).** An object only ever read through (libc's
+//! read(), fs-pages-2: never a writable handle given) whose last holder
+//! closes is kept - parked - through that holder's node, which the
+//! service keeps open, as a lingering file's (`park`): the next open of
+//! the file reads the same pages, as Linux reads its page cache after a
+//! close and an open. It is the file's while parked as while held: its
+//! path is followed through the node, and every change made by a
+//! request is put into its pages (`written`). It is unparked - the node
+//! given back to close, and the object let go if nobody holds it - when
+//! the file is removed, set aside or gone (`unpark_stale`: else the node
+//! would keep a removed file's blocks), when a writable handle of it is
+//! given (`give_writable`: its dirty pages must be written at its last
+//! close), when PARKED_MAX are parked and another would be, when a new
+//! object needs its place, and when memory runs low (the service's
+//! part). Its pages are the room's, as any: the oldest dropped first.
+//!
 //! **Errors.** A dirty page that could not be written is noted on its
 //! object and told to the next fsync or msync(MS_SYNC) of the file
 //! (STAT with `protocol::STAT_SYNC`), as Linux tells a write-back error.
@@ -318,6 +334,9 @@ pub struct SharedFile {
     /// Its error count when it began to linger (`Shared::linger`): an
     /// error since is one of its lingering pages (`lingering_failed`).
     lingered_at: u32,
+    /// When it was parked (`Shared::park`, a count: the oldest goes
+    /// first), 0 if it is not.
+    pub parked: u64,
 }
 
 impl SharedFile {
@@ -344,6 +363,7 @@ impl SharedFile {
             error_seen: false,
             seen: Vec::new(),
             lingered_at: 0,
+            parked: 0,
         }
     }
 
@@ -544,9 +564,12 @@ pub struct Shared {
     /// FILLs that found no room and nothing to drop: (id, page), answered
     /// when room is made (`retry_waiting`).
     waiting: Vec<(u64, u64)>,
-    /// The nodes of lingering files removed (`remove`), for the service
-    /// to close (`take_closing`).
+    /// The nodes of lingering files removed (`remove`), and of parked
+    /// files unparked (`unpark`), for the service to close
+    /// (`take_closing`).
     closing: Vec<usize>,
+    /// Parkings so far: each parked file's `parked`.
+    parkings: u64,
 }
 
 /// The most files mapped shared at once: each holds a channel and a port
@@ -574,6 +597,14 @@ pub fn mapping_allowed(size: u64, end: u64, page: u64) -> bool {
 /// The hold of a file that lingers (`Shared::linger`): no open file's
 /// number in the port's keys, which count up from 1.
 pub const LINGER: u64 = u64::MAX;
+
+/// The holder's key of a parked object (`Shared::park`, fs-bulk-2): no
+/// open file's number, as LINGER's.
+pub const PARKED: u64 = u64::MAX - 1;
+
+/// The most objects parked at once: within READ_ONLY_RESERVE's places,
+/// so that parked ones leave room for the files being read now.
+pub const PARKED_MAX: usize = 16;
 
 /// What one page costs the kernel in a FILE object's lists, at most (the
 /// fourth review's charge: kernel64 `Pages::cost` - a 16-byte entry, a
@@ -675,7 +706,7 @@ pub fn write_length(op: u8, data: &[u8]) -> u64 {
 
 impl Shared {
     pub fn new(page: u64) -> Shared {
-        Shared { files: Vec::new(), page, next: 1, age: VecDeque::new(), waiting: Vec::new(), closing: Vec::new() }
+        Shared { files: Vec::new(), page, next: 1, age: VecDeque::new(), waiting: Vec::new(), closing: Vec::new(), parkings: 0 }
     }
 
     /// No file mapped shared, and no node left to close.
@@ -689,6 +720,9 @@ impl Shared {
     /// removed file set aside for it, stayed until a restart).
     pub fn remove(&mut self, index: usize) -> SharedFile {
         if let Some(node) = self.lingers(index) {
+            self.closing.push(node);
+        }
+        if let Some(node) = self.parked_through(index) {
             self.closing.push(node);
         }
         self.files.swap_remove(index)
@@ -812,6 +846,15 @@ impl Shared {
         let file = &mut self.files[index];
         let first = writable && !file.writable;
         file.writable |= writable;
+        // Parked no more (fs-bulk-2): a writable object's dirty pages are
+        // written at its last close, which a parked hold would put off
+        // for good. Never let go here, though no open file may hold it
+        // yet: the mapping asking is given it, and holds it, next (the
+        // review: let go, its writes went nowhere). The caller lets it go
+        // if that fails (`unheld`).
+        if first && self.files[index].parked != 0 {
+            self.end_park(index);
+        }
         first
     }
 
@@ -863,7 +906,10 @@ impl Shared {
             file.seen.retain(|&(k, _)| k != key);
             if let Some(at) = file.holds.iter().position(|&(k, _)| k == key) {
                 file.holds.swap_remove(at);
-                if file.holds.is_empty() {
+                // Its parked hold is no open file (fs-bulk-2): the last
+                // open one closed, it is free as before - written back
+                // and parked again, or let go.
+                if file.holds.iter().all(|&(k, _)| k == PARKED) {
                     free.push(i);
                 }
             }
@@ -957,6 +1003,99 @@ impl Shared {
             self.let_go(index);
         }
         Some(node)
+    }
+
+    /// Whether file `index` may be parked now (fs-bulk-2): held, by no
+    /// open file, never given writable, not detached, its file not set
+    /// aside (a removed file's node is not kept for it), not lingering
+    /// and not parked already, and no write-back error untold (a later
+    /// open's fsync is told of it either way; kept simple: not parked).
+    pub fn may_park(&self, index: usize) -> bool {
+        let file = &self.files[index];
+        file.held && file.holds.is_empty() && !file.writable && !file.detached && file.parked == 0 && file.error.is_none() && !crate::nodes::in_removed(&file.path)
+    }
+
+    /// File `index` parked through `node`, its last holder's, which the
+    /// service keeps open until it is unparked (`take_closing`). The
+    /// caller made sure it `may_park`, and that a place is free
+    /// (`parked_count` under PARKED_MAX).
+    pub fn park(&mut self, index: usize, node: usize) {
+        self.parkings += 1;
+        let file = &mut self.files[index];
+        file.parked = self.parkings;
+        file.holds.push((PARKED, node));
+    }
+
+    /// How many are parked.
+    pub fn parked_count(&self) -> usize {
+        self.files.iter().filter(|file| file.parked != 0).count()
+    }
+
+    /// The node file `index` is parked through, if it is.
+    pub fn parked_through(&self, index: usize) -> Option<usize> {
+        self.files[index].holds.iter().find(|&&(k, _)| k == PARKED).map(|&(_, node)| node)
+    }
+
+    /// The file parked longest ago, if any is.
+    pub fn oldest_parked(&self) -> Option<usize> {
+        (0..self.files.len()).filter(|&i| self.files[i].parked != 0).min_by_key(|&i| self.files[i].parked)
+    }
+
+    /// File `index` parked no more: its node given back to close
+    /// (`take_closing`), and let go if no open file holds it. True if it
+    /// was let go: the caller closes its strong handle then.
+    pub fn unpark(&mut self, index: usize) -> bool {
+        if !self.end_park(index) {
+            return false;
+        }
+        if self.files[index].holds.is_empty() && self.files[index].held {
+            self.let_go(index);
+            return true;
+        }
+        false
+    }
+
+    /// File `index`'s parked hold taken away, its node given back to
+    /// close; never let go. False if it was not parked.
+    fn end_park(&mut self, index: usize) -> bool {
+        let file = &mut self.files[index];
+        file.parked = 0;
+        let Some(at) = file.holds.iter().position(|&(k, _)| k == PARKED) else { return false };
+        let (_, node) = file.holds.swap_remove(at);
+        self.closing.push(node);
+        true
+    }
+
+    /// Whether file `index` is held by the service with no holder: an
+    /// object unparked for a mapping that then failed (`give_writable`).
+    /// The caller lets it go then.
+    pub fn unheld(&self, index: usize) -> bool {
+        self.files[index].held && self.files[index].holds.is_empty()
+    }
+
+    /// Whether a new object lacks a place that unparking one gives at
+    /// once: SHARED_MAX's (or READ_ONLY_RESERVE's, for one only to read
+    /// from) count of files not detached. OBJECTS_MAX counts an object
+    /// let go until its last mapping goes, so unparking does not help
+    /// there now (the review: every parked one went for nothing).
+    pub fn short_of_live_places(&self, reads: bool) -> bool {
+        let live = self.files.iter().filter(|file| !file.detached).count();
+        live >= SHARED_MAX || (reads && live + READ_ONLY_RESERVE >= SHARED_MAX)
+    }
+
+    /// The parked files whose file was removed or set aside (followed to
+    /// REMOVED: their node would keep its blocks), or is gone (detached),
+    /// unparked; those let go, for the caller to close their strong
+    /// handles. After `follow`.
+    pub fn unpark_stale(&mut self) -> Vec<usize> {
+        let mut gone = Vec::new();
+        for index in 0..self.files.len() {
+            let file = &self.files[index];
+            if file.parked != 0 && (file.detached || crate::nodes::in_removed(&file.path)) && self.unpark(index) {
+                gone.push(index);
+            }
+        }
+        gone
     }
 
     /// A message on the channel of the object `id`, handled: its paths
@@ -1111,8 +1250,14 @@ impl Shared {
             return Err(Status::BadRequest);
         }
         let size = if file.detached { 0 } else { store.size(&file.path)? };
+        // Up to a page given before, as a rule: a page that went may have
+        // a STORE on its way, whose bytes the file does not have yet. One
+        // never given writable has no dirty page, so no STORE: it reads
+        // on up to a page there (fs-bulk-2) - a page dropped since it was
+        // given comes back with the rest, not one FILL at a time.
+        let stops = |file: &SharedFile, n: u64| if file.writable { file.is_given(n) } else { file.is_present(n) };
         let mut count = 1;
-        while count < ahead && first + count < file.pages && !file.is_given(first + count) && (first + count) * page < size {
+        while count < ahead && first + count < file.pages && !stops(file, first + count) && (first + count) * page < size {
             count += 1;
         }
         let length = (count * page) as usize;
@@ -1866,6 +2011,161 @@ mod tests {
         shared.files.push(SharedFile::new(id, "g", 8, 1));
         let _ = shared.remove(0);
         assert!(shared.take_closing().is_empty());
+    }
+
+    /// fs-bulk-2: an object only ever read through is parked at its last
+    /// close, through that node; the next open holds it again, and its
+    /// close parks it again - one node kept, never two.
+    #[test]
+    fn a_read_only_object_is_parked_at_its_last_close_and_held_again() {
+        let (mut shared, mut kernel, mut store) = mapped(2, b'p');
+        touch(&mut shared, &mut kernel, &mut store, 0, 0);
+        shared.hold(0, 1, 5);
+        assert_eq!(shared.released(1), [0]);
+        assert!(shared.may_park(0));
+        shared.park(0, 5);
+        assert_eq!(shared.parked_through(0), Some(5));
+        assert!(!shared.may_park(0), "parked already");
+        assert!(shared.files[0].held && shared.find(&mut store, "f") == Some(0), "the next open finds it");
+        assert!(shared.files[0].is_present(0), "with its pages");
+        // A second open and its close: free again, still parked.
+        shared.hold(0, 2, 6);
+        assert_eq!(shared.released(2), [0], "its last open file closed");
+        assert_eq!(shared.parked_through(0), Some(5));
+        assert!(shared.take_closing().is_empty(), "the parked node stays open");
+        // Unparked: its node to close, and let go.
+        assert!(shared.unpark(0));
+        assert_eq!(shared.take_closing(), [5]);
+        assert!(!shared.files[0].held && shared.files[0].detached);
+        assert_eq!(shared.parked_count(), 0);
+    }
+
+    /// What may not be parked: a writable one, one still held, one
+    /// detached, one set aside in REMOVED, one with an error.
+    #[test]
+    fn only_a_clean_file_held_by_nobody_may_be_parked() {
+        let (mut shared, _kernel, _store) = mapped(1, b'q');
+        assert!(shared.may_park(0));
+        shared.hold(0, 1, 5);
+        assert!(!shared.may_park(0), "held by an open file");
+        let _ = shared.released(1);
+        shared.files[0].writable = true;
+        assert!(!shared.may_park(0), "given writable");
+        shared.files[0].writable = false;
+        shared.files[0].detached = true;
+        assert!(!shared.may_park(0), "detached");
+        shared.files[0].detached = false;
+        shared.files[0].path = alloc::format!("{}/7", crate::nodes::REMOVED);
+        assert!(!shared.may_park(0), "set aside");
+        shared.files[0].path = String::from("f");
+        shared.files[0].note_error(Status::DiskError);
+        assert!(!shared.may_park(0), "an error");
+    }
+
+    /// A parked file given writable is parked no more (its dirty pages
+    /// are written at its last close); the open file asking holds it -
+    /// after: as serve.rs asks, the writable mark first (the review).
+    #[test]
+    fn a_parked_file_given_writable_is_unparked_and_held() {
+        let (mut shared, _kernel, _store) = mapped(1, b'r');
+        shared.park(0, 5);
+        assert!(shared.give_writable(0, true));
+        assert!(shared.files[0].held && !shared.files[0].detached, "never let go before its holder comes");
+        assert!(shared.unheld(0), "held by nobody yet: let go by the caller if the mapping fails");
+        assert_eq!(shared.pinned(), ["f"]);
+        shared.hold(0, 1, 6);
+        assert!(!shared.unheld(0));
+        assert_eq!(shared.parked_through(0), None);
+        assert_eq!(shared.take_closing(), [5]);
+        assert!(shared.files[0].held && !shared.files[0].detached, "held by the open file");
+        assert_eq!(shared.released(1), [0], "and free at its close, to be written back");
+        assert!(!shared.may_park(0));
+    }
+
+    /// A parked file removed (followed into REMOVED) or gone is unparked:
+    /// its node closed, so the removed file's blocks go.
+    #[test]
+    fn a_parked_file_removed_or_gone_is_unparked() {
+        let (mut shared, _kernel, _store) = mapped(1, b's');
+        let id = shared.next_id();
+        shared.files.push(SharedFile::new(id, "g", 8, 1));
+        let id = shared.next_id();
+        shared.files.push(SharedFile::new(id, "h", 9, 1));
+        shared.park(0, 5);
+        shared.park(1, 6);
+        shared.park(2, 7);
+        let removed = alloc::format!("{}/1", crate::nodes::REMOVED);
+        shared.follow(|node| match node {
+            5 => Located::At(removed.clone()),
+            6 => Located::Gone,
+            _ => Located::At(String::from("h")),
+        });
+        let mut gone = shared.unpark_stale();
+        gone.sort_unstable();
+        assert_eq!(gone, [0, 1]);
+        let mut closing = shared.take_closing();
+        closing.sort_unstable();
+        assert_eq!(closing, [5, 6]);
+        assert_eq!(shared.parked_through(2), Some(7), "the one still there stays parked");
+    }
+
+    /// The oldest parked goes first; a parked object removed (its
+    /// channel closed) leaves its node to close.
+    #[test]
+    fn the_oldest_parked_goes_first_and_a_removed_one_leaves_its_node() {
+        let (mut shared, _kernel, _store) = mapped(1, b't');
+        for (name, handle) in [("g", 8), ("h", 9)] {
+            let id = shared.next_id();
+            shared.files.push(SharedFile::new(id, name, handle, 1));
+        }
+        shared.park(1, 6);
+        shared.park(0, 5);
+        shared.park(2, 7);
+        assert_eq!(shared.parked_count(), 3);
+        assert_eq!(shared.oldest_parked(), Some(1));
+        assert!(shared.unpark(1));
+        assert_eq!(shared.oldest_parked(), Some(0));
+        let _ = shared.remove(2);
+        let mut closing = shared.take_closing();
+        closing.sort_unstable();
+        assert_eq!(closing, [6, 7]);
+        assert_eq!(shared.parked_count(), 1);
+    }
+
+    /// A parked object is the file's as a held one is: a write through
+    /// another open file goes into its pages, and a failed commit's drop
+    /// of read-only pages takes them.
+    #[test]
+    fn a_parked_object_takes_writes_and_a_failed_commits_drop() {
+        use crate::protocol;
+        let (mut shared, mut kernel, mut store) = mapped(1, b'.');
+        touch(&mut shared, &mut kernel, &mut store, 0, 0);
+        shared.park(0, 5);
+        request(&mut shared, &mut kernel, &mut store, protocol::WRITE, 0, b"new");
+        assert_eq!(kernel.map_read(7, 0, 5), b"new..");
+        assert_eq!(shared.drop_read_only_pages(&mut kernel), 1);
+        assert!(!shared.files[0].is_present(0));
+    }
+
+    /// A page given and gone since: an object only ever read reads it
+    /// again with the rest of a run (no STORE can be on its way); a
+    /// writable one stops before it, as before.
+    #[test]
+    fn a_read_only_object_reads_ahead_over_pages_gone_a_writable_one_stops() {
+        for writable in [false, true] {
+            let (mut shared, mut kernel, mut store) = mapped(8, b'g');
+            shared.files[0].writable = writable;
+            let mut buffer = Vec::new();
+            assert_eq!(shared.fill(&mut store, &mut kernel, 0, 0, 100, 8, &mut buffer), Filled::Done);
+            assert!((0..8).all(|page| shared.files[0].is_present(page)));
+            // Pages 2..8 dropped (by the kernel: a DROP each, read).
+            for page in 2..8 {
+                shared.files[0].gone(page);
+                kernel.object(shared.files[0].object).there.remove(&page);
+            }
+            assert_eq!(shared.fill_run(&mut store, 0, 2, 8, &mut buffer), Ok(if writable { 1 } else { 6 }), "writable {writable}");
+            assert!(buffer.iter().all(|&b| b == b'g'));
+        }
     }
 
     #[test]

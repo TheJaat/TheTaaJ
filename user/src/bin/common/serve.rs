@@ -1247,6 +1247,24 @@ const SETTLE_TRIES: u32 = 10_000;
 /// set them aside, a file gone detached its object.
 fn shared_follow(nodes: &Nodes, shared: &mut fileserver::shared::Shared) {
     shared.follow(shared_locate(nodes));
+    // A parked file removed, set aside or gone (fs-bulk-2): its node goes
+    // (closed with the lingering ones', `shared_lingering`), so a removed
+    // file's blocks are freed as they would be without it.
+    if shared.parked_count() > 0 {
+        for index in shared.unpark_stale() {
+            let _ = taaj::close(shared.files[index].strong);
+        }
+    }
+}
+
+/// The file parked longest ago unparked (fs-bulk-2): for a place, or
+/// for memory. False if none is parked.
+fn shared_unpark_oldest(shared: &mut fileserver::shared::Shared) -> bool {
+    let Some(index) = shared.oldest_parked() else { return false };
+    if shared.unpark(index) {
+        let _ = taaj::close(shared.files[index].strong);
+    }
+    true
 }
 
 /// The paths of the files mapped shared, told to the store
@@ -1322,6 +1340,9 @@ fn map_shared(
             // nothing until touched, and its pages make room for
             // themselves (`Shared::fill`). Past SHARED_MAX objects of files
             // (or OBJECTS_MAX in all) the client copies, as before.
+            // Parked objects give their places first (fs-bulk-2). One let
+            // go may still count until its last mapping goes.
+            while shared.short_of_live_places(target.reads) && shared_unpark_oldest(shared) {}
             if !shared.room_for_object() || (target.reads && !shared.room_for_read_only_object()) {
                 return refused(reply, Status::Busy);
             }
@@ -1381,6 +1402,11 @@ fn map_shared(
                 let file = shared.files.swap_remove(index);
                 let _ = taaj::port_unbind(port(), SHARED | file.id);
                 close_all(&[file.channel, file.object, file.strong]);
+            } else if shared.unheld(index) {
+                // Unparked for this mapping (`give_writable`) and held by
+                // nobody: let go, as at a last close.
+                shared.let_go(index);
+                let _ = taaj::close(shared.files[index].strong);
             }
             refused(reply, Status::Busy)
         }
@@ -1559,13 +1585,16 @@ fn shared_id(store: &mut impl Store, shared: &fileserver::shared::Shared, path: 
 /// left either (its channel then closes). True if one lingers through
 /// the open file's `node` (`shared_let_go`): the caller keeps the node
 /// open then, for `shared_lingering` to close.
-fn shared_released(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, key: u64, node: NodeId) -> bool {
+fn shared_released(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, key: u64, node: NodeId, may_park: bool) -> bool {
     shared_follow(nodes, shared);
     let free = shared.released(key);
     let ids: Vec<u64> = free.iter().map(|&index| shared.files[index].id).collect();
+    // Parked through the node only if it holds just one (fs-bulk-2): a
+    // node is closed once, by whichever lets it go.
+    let may_park = may_park && ids.len() == 1;
     let mut kept = false;
     for id in ids {
-        kept |= shared_let_go(name, store, nodes, shared, id, node);
+        kept |= shared_let_go(name, store, nodes, shared, id, node, may_park);
     }
     kept
 }
@@ -1578,7 +1607,7 @@ fn shared_released(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &m
 /// file of its old name. Its error is told to the next fsync of an open
 /// file, and it is tried again after each request and message and on a
 /// timer (`shared_lingering`) until it settles. True if it lingers.
-fn shared_let_go(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, id: u64, node: NodeId) -> bool {
+fn shared_let_go(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, id: u64, node: NodeId, may_park: bool) -> bool {
     let settled = shared_write_back(name, store, nodes, shared, id);
     let Some(index) = shared.index_of(id) else { return false };
     if !settled {
@@ -1589,6 +1618,15 @@ fn shared_let_go(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut
         // Told to nobody: the last write-back error, which may have been
         // only that pages had not settled then (the sixth review).
         println!("[{name}] /{}: a shared mapping's last write-back error was told to nobody before its last close: {:?}", shared.files[index].path, shared.files[index].error);
+    }
+    // Only ever read through: parked, its pages kept for the next open
+    // (fs-bulk-2) - the oldest parked one unparked first if PARKED_MAX
+    // are. The node stays open (true) until it is unparked.
+    if may_park && shared.may_park(index) {
+        while shared.parked_count() >= fileserver::shared::PARKED_MAX && shared_unpark_oldest(shared) {}
+        // Unparking let objects go, never removed one: `index` holds.
+        shared.park(index, node);
+        return true;
     }
     if shared.files[index].held && shared.files[index].holds.is_empty() {
         shared.let_go(index);
@@ -2999,6 +3037,11 @@ pub fn serve_extra<'a, S: Store>(
         // of it, if memory runs low.
         service.maps.forget_changed(&service.nodes);
         service.maps.give_back_if_short();
+        // Parked objects let go too, if memory runs low (fs-bulk-2): their
+        // pages are clean, and go back as their objects do.
+        if service.shared.parked_count() > 0 && !service.maps.may_keep() {
+            while shared_unpark_oldest(&mut service.shared) {}
+        }
         if service.keep.limited {
             service.keep.batches += 1;
             if service.keep.batches >= CACHE_LOOK_BATCHES {
@@ -3965,7 +4008,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             let (channel, node, id) = service.opened.remove(from - 2);
             // The files it held mapped shared (j79-shared-1): written back,
             // and let go if nobody else holds them.
-            let lingers = !service.shared.is_empty() && shared_released(name, store, nodes, &mut service.shared, id, node);
+            let lingers = !service.shared.is_empty() && shared_released(name, store, nodes, &mut service.shared, id, node, service.maps.may_keep());
             // Never kept (fs-pages-1): nothing to forget.
             let was_young = service.young.closed(id);
             if let Some(hold) = service.hold.as_ref().filter(|_| !was_young) {

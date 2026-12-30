@@ -388,8 +388,10 @@ static int files(const char *dir)
  * same 4 KiB read again and again: fs-pages-2), unlink (create and
  * close, then unlink: both timed), bigwrite (64 KiB writes to one
  * file, fsynced and cut back to nothing every 64 MiB: big_write's
- * pattern, fs-bulk-1). Prints how many and the microseconds
- * each: not a result of the table. */
+ * pattern, fs-bulk-1), bigread (a file of BIG_MIB MiB - or of N MiB,
+ * bigreadN - read in 64 KiB reads, opened again at its end: big_read's
+ * pattern, fs-bulk-2). Prints how many and the microseconds each: not
+ * a result of the table. */
 static int loop(const char *what, const char *dir, int seconds)
 {
     char name[480], file[512];
@@ -400,10 +402,11 @@ static int loop(const char *what, const char *dir, int seconds)
     snprintf(name, sizeof name, "%s/tb-loop", dir);
     file[0] = 0;
     memset(buffer, 'x', SMALL_SIZE);
-    int fd = -1;
+    int fd = -1, reading = -1;
     struct stat st;
     int bigwrite = !strcmp(what, "bigwrite");
-    if (bigwrite) {
+    int bigread = !strncmp(what, "bigread", 7);
+    if (bigwrite || bigread) {
         /* The same bytes big_write writes, not zeros. */
         for (size_t i = 0; i < sizeof big; i++)
             big[i] = (char)(i * 31 + 7);
@@ -424,11 +427,29 @@ static int loop(const char *what, const char *dir, int seconds)
             return 1;
         }
         close(made);
+    } else if (bigread) {
+        int made = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int ok = made >= 0;
+        for (long n = 0; ok && n < (what[7] ? atol(what + 7) : (long)BIG_MIB) * 16; n++)
+            ok = write(made, big, CHUNK) == CHUNK;
+        if (!ok || fsync(made) != 0) {
+            failed("loop make");
+            if (made >= 0)
+                close(made);
+            unlink(name);
+            return 1;
+        }
+        close(made);
+        reading = open(name, O_RDONLY);
+        if (reading < 0) {
+            failed("loop open");
+            unlink(name);
+            return 1;
+        }
     } else if (strcmp(what, "create") && strcmp(what, "unlink")) {
-        printf("taajbench loop: WHAT is append, bigwrite, create, stat, read, readall, pread or unlink\n");
+        printf("taajbench loop: WHAT is append, bigwrite, bigread, create, stat, read, readall, pread or unlink\n");
         return 1;
     }
-    int reading = -1;
     if (!strcmp(what, "pread")) {
         /* A program's first few path requests go on its shared channel
          * to the file service; from the fourth its private root is open
@@ -459,6 +480,14 @@ static int loop(const char *what, const char *dir, int seconds)
                     ok = ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0;
             } else if (!strcmp(what, "stat")) {
                 ok = stat(name, &st) == 0 && st.st_size == SMALL_SIZE;
+            } else if (bigread) {
+                ssize_t got = read(reading, buffer, CHUNK);
+                if (got == 0) {
+                    close(reading);
+                    reading = open(name, O_RDONLY);
+                    got = reading >= 0 ? read(reading, buffer, CHUNK) : -1;
+                }
+                ok = got == CHUNK;
             } else if (reading >= 0) {
                 ok = pread(reading, buffer, SMALL_SIZE, 0) == SMALL_SIZE;
             } else if (!strcmp(what, "read") || !strcmp(what, "readall")) {

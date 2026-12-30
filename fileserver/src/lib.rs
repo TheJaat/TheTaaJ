@@ -44,6 +44,7 @@ pub mod held;
 pub mod live;
 pub mod locks;
 pub mod mapcache;
+pub mod resend;
 pub mod shared;
 pub mod shm;
 pub mod sockets;
