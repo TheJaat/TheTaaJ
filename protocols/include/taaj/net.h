@@ -703,6 +703,24 @@ static inline size_t net_accept_many_encode(unsigned char *out, size_t room, uin
     return at;
 }
 
+/* On a listener's channel, from the program (net-fast-5): another listener of the same port, as SO_REUSEPORT's, the new channel's other end the handle. The port's connections are shared among its listeners. The new channel's first message is the answer: `[OK]`, or NO_ROOM. `share` is always 2 (LISTENER_SHARE). Handles: listener. Its length, or 0 if it does not fit. */
+static inline size_t net_share_encode(unsigned char *out, size_t room, uint8_t share)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, share))
+        return 0;
+    return at;
+}
+
+/* On a ringed listener's channel, from the program (net-fast-5): from now on each connection is handed over once its first bytes or its end have come, or DEFER_MS after it was made, as Linux's TCP_DEFER_ACCEPT. `defer` is always 3 (LISTENER_DEFER). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_defer_encode(unsigned char *out, size_t room, uint8_t defer)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, defer))
+        return 0;
+    return at;
+}
+
 /* On a ringed listener's channel, to the program (net-fast-4): as Connection, with the connection's rings. Handles: connection, rings. Its length, or 0 if it does not fit. */
 static inline size_t net_connection_ringed_encode(unsigned char *out, size_t room, uint32_t address, uint16_t port)
 {

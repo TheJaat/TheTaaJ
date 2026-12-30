@@ -51,6 +51,16 @@
 //!
 //! measures connections a second alone (net-fast-3): COUNT (default
 //! 200) to CLOSE, each made and ended - for `profile` with a large one.
+//!
+//!   netbench -e HOST EXCHANGE PULL [COUNT]
+//!
+//! measures short exchanges (net-fast-5), as a small HTTP/1.0 one: a new
+//! connection each, a 64-byte request, a 256-byte answer, the server
+//! closing. COUNT (default 1000) made from here to EXCHANGE, on one
+//! thread and on four; then as many taken here - netbench-peer's PULL
+//! asked to make them to this program's port - on one thread and on
+//! four, each with a listener of its own on one port (SO_REUSEPORT's
+//! sharing). Each line: a second, and the median exchange's time.
 
 #![no_std]
 #![no_main]
@@ -67,6 +77,14 @@ use taaj::{eprintln, println};
 taaj::program!(main);
 
 const CONNECTIONS: usize = 200;
+/// Short exchanges (-e): their count, the request's and the answer's
+/// sizes (netbench-peer's REQUEST and ANSWER), the threads of the
+/// second run, and the first port the peer is asked to connect to.
+const EXCHANGES: u32 = 1000;
+const REQUEST: usize = 64;
+const ANSWER: usize = 256;
+const EXCHANGE_THREADS: u16 = 4;
+const PULLED_PORT: u16 = 9300;
 const PINGS: u16 = 50;
 const LOOPBACK_PORT: u16 = 9100;
 
@@ -163,6 +181,150 @@ fn connections_timed(net: &Net, host: Ipv4, port: u16, count: usize) -> Result<(
     let ns = taaj::monotonic_ns() - start;
     let each = spent.map(|total| total / count.max(1) as u64 / 1000);
     Ok((count as u64 * 1_000_000_000 / ns.max(1), each))
+}
+
+/// One exchange made from here: its time in ns.
+fn exchange(net: &Net, host: Ipv4, port: u16) -> Result<u64, NetError> {
+    let start = taaj::monotonic_ns();
+    // The request with the connect (net-fast-5: TCP_CONNECT_FIRST).
+    let mut stream = net.tcp_connect_first(host, port, &[0x5a; REQUEST])?;
+    let got = read_all(&mut stream)?;
+    drop(stream);
+    if got != ANSWER as u64 {
+        return Err(NetError::Refused(abi::net::BAD_REQUEST));
+    }
+    Ok(taaj::monotonic_ns() - start)
+}
+
+/// `count` exchanges on `threads` threads at once, by `one` (given each
+/// thread's number): the total ns and the median exchange's.
+fn exchanges(count: u32, threads: u16, one: impl Fn(u16) -> Result<u64, NetError> + Send + Sync + 'static) -> Result<(u64, u64), NetError> {
+    let one = Arc::new(one);
+    let start = taaj::monotonic_ns();
+    let mut running = Vec::new();
+    for k in 0..threads {
+        let n = count / u32::from(threads) + u32::from(u32::from(k) < count % u32::from(threads));
+        let one = Arc::clone(&one);
+        let times = Arc::new(taaj::sync::Mutex::new(Ok(Vec::new())));
+        let kept = Arc::clone(&times);
+        let thread = taaj::thread::spawn(move || {
+            let mut done = Vec::new();
+            for _ in 0..n {
+                match one(k) {
+                    Ok(ns) => done.push(ns),
+                    Err(error) => {
+                        *kept.lock() = Err(error);
+                        return;
+                    }
+                }
+            }
+            *kept.lock() = Ok(done);
+        })
+        .map_err(NetError::Unreachable)?;
+        running.push((thread, times));
+    }
+    let mut all = Vec::new();
+    let mut failed = None;
+    for (thread, times) in running {
+        thread.join();
+        match core::mem::replace(&mut *times.lock(), Ok(Vec::new())) {
+            Ok(done) => all.extend(done),
+            Err(error) => failed = Some(error),
+        }
+    }
+    let ns = taaj::monotonic_ns() - start;
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    all.sort_unstable();
+    Ok((ns.max(1), all.get(all.len() / 2).copied().unwrap_or(0)))
+}
+
+/// Exchanges taken here: `threads` listeners on `port` (one each, shared
+/// as SO_REUSEPORT shares), each served on a thread of its own, while
+/// the peer's PULL makes `count` exchanges to them; the peer's total ns
+/// and median.
+fn taken(net: &Arc<Net>, host: Ipv4, pull: u16, port: u16, count: u32, threads: u16) -> Result<(u64, u64), NetError> {
+    let first = net.tcp_listen(port)?;
+    // The request comes first: each connection handed over with it.
+    first.defer()?;
+    let mut listeners = Vec::new();
+    for _ in 1..threads {
+        listeners.push(first.share()?);
+    }
+    listeners.push(first);
+    let stop = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let mut serving = Vec::new();
+    for mut listener in listeners {
+        let stop = Arc::clone(&stop);
+        serving.push(
+            taaj::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut stream = match listener.accept_until(taaj::ticks() + 10) {
+                        Ok(Some(stream)) => stream,
+                        Ok(None) => continue,
+                        Err(_) => break,
+                    };
+                    let mut request = [0u8; REQUEST];
+                    let mut got = 0;
+                    while got < REQUEST {
+                        match stream.read(&mut request[got..]) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => got += n,
+                        }
+                    }
+                    if got == REQUEST {
+                        let _ = stream.write(&[0x5a; ANSWER]);
+                    }
+                }
+            })
+            .map_err(NetError::Unreachable)?,
+        );
+    }
+    let asked = net.tcp_connect(host, pull).and_then(|mut peer| {
+        let mut ask = [0u8; 8];
+        ask[..4].copy_from_slice(&count.to_le_bytes());
+        ask[4..6].copy_from_slice(&port.to_le_bytes());
+        ask[6..].copy_from_slice(&threads.to_le_bytes());
+        peer.write(&ask)?;
+        let mut answer = [0u8; 16];
+        let mut got = 0;
+        while got < answer.len() {
+            match peer.read(&mut answer[got..])? {
+                0 => return Err(NetError::Refused(abi::net::RESET)),
+                n => got += n,
+            }
+        }
+        let ns = u64::from_le_bytes(answer[..8].try_into().unwrap_or_default());
+        let median = u64::from_le_bytes(answer[8..].try_into().unwrap_or_default());
+        if ns == 0 { Err(NetError::Refused(abi::net::RESET)) } else { Ok((ns, median)) }
+    });
+    stop.store(true, Ordering::Relaxed);
+    serving.into_iter().for_each(taaj::thread::JoinHandle::join);
+    asked
+}
+
+fn exchanges_said(what: &str, count: u32, threads: u16, result: Result<(u64, u64), NetError>) {
+    match result {
+        Ok((ns, median)) => println!("netbench: {what}, {count} on {threads} threads: {} a second, median {} us", u64::from(count) * 1_000_000_000 / ns, median / 1000),
+        Err(error) => println!("netbench: {what}, {count} on {threads} threads FAILED - {}", error.describe()),
+    }
+}
+
+/// -e: the four short-exchange lines.
+fn short_exchanges(net: Net, host: Ipv4, exchange_port: u16, pull: u16, count: u32) {
+    let net = Arc::new(net);
+    for threads in [1, EXCHANGE_THREADS] {
+        let made = {
+            let net = Arc::clone(&net);
+            exchanges(count, threads, move |_| exchange(&net, host, exchange_port))
+        };
+        exchanges_said("made", count, threads, made);
+    }
+    for (k, threads) in [1, EXCHANGE_THREADS].into_iter().enumerate() {
+        exchanges_said("taken", count, threads, taken(&net, host, pull, PULLED_PORT + k as u16, count, threads));
+    }
+    println!("netbench: exchanges done");
 }
 
 fn pings(net: &Net, host: Ipv4) -> Option<(u64, u64)> {
@@ -381,6 +543,28 @@ fn main() -> i64 {
     let mut connections_only = false;
     // -o: TCP out alone (net-fast-3).
     let mut out_only = false;
+    if arguments.first().is_some_and(|flag| flag == "-e") {
+        let numbers: Vec<u32> = arguments.iter().skip(2).filter_map(|a| a.parse().ok()).collect();
+        let host = arguments.get(1).and_then(|a| Ipv4::parse(a));
+        let (Some(host), [exchange_port @ 1..=65535, pull @ 1..=65535, rest @ ..]) = (host, numbers.as_slice()) else {
+            eprintln!("usage: netbench -e HOST EXCHANGE PULL [COUNT]");
+            return 2;
+        };
+        let count = match rest {
+            [] => EXCHANGES,
+            [count @ 1..=1_000_000] => *count,
+            _ => {
+                eprintln!("usage: netbench -e HOST EXCHANGE PULL [COUNT]");
+                return 2;
+            }
+        };
+        let Some(net) = Net::find() else {
+            eprintln!("netbench: no network for this program");
+            return 1;
+        };
+        short_exchanges(net, host, *exchange_port as u16, *pull as u16, count);
+        return 0;
+    }
     loop {
         match arguments.as_slice() {
             [flag, count, ..] if flag == "-p" => match count.parse::<u16>() {

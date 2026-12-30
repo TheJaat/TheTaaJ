@@ -140,6 +140,25 @@ struct Listener {
     /// Asked for with TCP_LISTEN_RINGED (net-fast-4): its connections
     /// handed over with their rings, and asked for several at once.
     ringed: bool,
+    /// LISTENER_DEFER said (net-fast-5): a connection handed over once
+    /// its first bytes have come, or DEFER_MS after it was made.
+    deferred: bool,
+    /// Which of its port's listeners (net-fast-5: LISTENER_SHARE adds
+    /// them, as SO_REUSEPORT): 0 the first, made by TCP_LISTEN; the
+    /// rest each a number of its own among them. Its name in the hold.
+    member: u16,
+}
+
+impl Listener {
+    /// Its name in the hold (K59): "listen.PORT", or for one added by
+    /// LISTENER_SHARE "listen.PORT.MEMBER" (a service from before
+    /// net-fast-5 does not take that back, and closes it).
+    fn held_as(&self) -> alloc::string::String {
+        match self.member {
+            0 => alloc::format!("listen.{}", self.port),
+            member => alloc::format!("listen.{}.{member}", self.port),
+        }
+    }
 }
 
 /// A TCP connection's other half: the channel to its program. (Which
@@ -742,7 +761,8 @@ enum Order {
     /// to `to_port` on `to`, for the program at the other end of
     /// `channel`, told on `reply` when it is made or why it is not.
     /// `rings`: asked for with TCP_CONNECT_RINGED (net-fast-4).
-    Connect { port: u16, to: Ip, to_port: u16, reply: Handle, channel: Handle, rings: bool },
+    /// `first`: TCP_CONNECT_FIRST's bytes (net-fast-5).
+    Connect { port: u16, to: Ip, to_port: u16, reply: Handle, channel: Handle, rings: bool, first: Option<alloc::vec::Vec<u8>> },
     /// Card `on`'s ring of frames received for this shard (K228,
     /// k228-rest-1) - its TCP segments that came in on the card's queue
     /// pair of the shard's number - from now on: the card was listened
@@ -922,9 +942,12 @@ fn keep_socket(hold: Option<&Hold>, socket: &Socket) {
 fn keep_listener(hold: Option<&Hold>, listener: &Listener) {
     if let Some(hold) = hold {
         let [a, b, c, d] = listener.wanted.to_le_bytes();
-        // (A ringed one's sixth byte: net-fast-4.)
-        let kept = [u8::from(listener.six), a, b, c, d, 1];
-        hold.keep(&alloc::format!("listen.{}", listener.port), &kept[..if listener.ringed { 6 } else { 5 }], &[listener.channel]);
+        // (A ringed one's sixth byte: net-fast-4; a deferred one's
+        // seventh, net-fast-5 - which a service from before does not
+        // take back.)
+        let kept = [u8::from(listener.six), a, b, c, d, 1, 1];
+        let length = if listener.deferred { 7 } else if listener.ringed { 6 } else { 5 };
+        hold.keep(&listener.held_as(), &kept[..length], &[listener.channel]);
     }
 }
 
@@ -1162,7 +1185,14 @@ impl Service {
             held.extend(taken(&name).map(|kept| (false, name, kept)));
         }
         for (udp, name, (data, handles)) in held {
-            let port = name.split_once('.').and_then(|(_, port)| port.parse::<u16>().ok()).filter(|&port| port != 0);
+            // "listen.PORT", or "listen.PORT.MEMBER" (net-fast-5).
+            let rest = name.split_once('.').map(|(_, rest)| rest);
+            let (port, member) = match rest.map(|rest| (rest, rest.split_once('.'))) {
+                Some((port, None)) => (port.parse::<u16>().ok(), Some(0)),
+                Some((_, Some((port, member)))) if !udp => (port.parse::<u16>().ok(), member.parse::<u16>().ok().filter(|&member| member != 0)),
+                _ => (None, None),
+            };
+            let port = port.filter(|&port| port != 0);
             let back = match (port, &data[..], &handles[..]) {
                 (Some(port), &[six @ (0 | 1)], &[channel]) if udp => {
                     let free = !self.sockets.iter().flatten().any(|socket| socket.port == port);
@@ -1176,12 +1206,24 @@ impl Service {
                         None => false,
                     }
                 }
-                (Some(port), &[six @ (0 | 1), a, b, c, d, ref ringed @ ..], &[channel]) if !udp && matches!(ringed, [] | [0 | 1]) => {
+                (Some(port), &[six @ (0 | 1), a, b, c, d, ref more @ ..], &[channel]) if !udp && matches!(more, [] | [0 | 1] | [1, 0 | 1]) && member.is_some() => {
+                    let member = member.unwrap_or(0);
                     let mut kept = self.shared.listeners.lock();
                     let slot = kept.iter().position(Option::is_none);
-                    match slot.filter(|_| self.stack.tcp_port_free(port) && self.stack.tcp_listen(port)) {
+                    // Another of a port's listeners (net-fast-5): joins
+                    // those taken back already, the port listened on once.
+                    let joins = kept.iter().flatten().any(|other| other.port == port && other.member != member);
+                    match slot.filter(|_| joins || (self.stack.tcp_port_free(port) && self.stack.tcp_listen(port))) {
                         Some(slot) => {
-                            let listener = Listener { port, channel, wanted: u32::from_le_bytes([a, b, c, d]), six: six == 1, ringed: ringed == [1] };
+                            let listener = Listener {
+                                port,
+                                channel,
+                                wanted: u32::from_le_bytes([a, b, c, d]),
+                                six: six == 1,
+                                ringed: more.first() == Some(&1),
+                                deferred: more.get(1) == Some(&1),
+                                member,
+                            };
                             kept[slot] = Some(listener);
                             listeners += 1;
                             true
@@ -1708,7 +1750,7 @@ impl Service {
             return answer(reply, &[protocol::NO_ROOM]);
         };
         let s = self.stack.shard_of(port, to, to_port);
-        self.shared.orders[s].lock().push_back(Order::Connect { port, to, to_port, reply, channel, rings });
+        self.shared.orders[s].lock().push_back(Order::Connect { port, to, to_port, reply, channel, rings, first: None });
         self.shared.bells[s].ring();
     }
 
@@ -1745,7 +1787,7 @@ impl Service {
         if !self.stack.tcp_listen(port) {
             return refuse(protocol::NO_ROOM);
         }
-        let listener = Listener { port, channel, wanted: 0, six, ringed };
+        let listener = Listener { port, channel, wanted: 0, six, ringed, deferred: false, member: 0 };
         let mut listeners = self.shared.listeners.lock();
         listeners[slot] = Some(listener);
         keep_listener(self.shared.hold.as_ref(), &listener);
@@ -1762,6 +1804,31 @@ impl Service {
         let mut message = [0u8; 8];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         match taaj::receive(listener.channel, &mut message, &mut handles) {
+            // Another listener of the port (net-fast-5: LISTENER_SHARE).
+            Ok((1, 1)) if message[0] == protocol::LISTENER_SHARE => {
+                // Of the same kind, deferred if it is.
+                let (port, six, ringed, deferred) = (listener.port, listener.six, listener.ringed, listener.deferred);
+                let free = listeners.iter().position(Option::is_none);
+                let member = (1..=u16::MAX).find(|&member| !listeners.iter().flatten().any(|other| other.port == port && other.member == member));
+                match (free, member) {
+                    (Some(slot), Some(member)) if taaj::send(handles[0], &[protocol::OK], &[]).is_ok() => {
+                        let added = Listener { port, channel: handles[0], wanted: 0, six, ringed, deferred, member };
+                        listeners[slot] = Some(added);
+                        keep_listener(self.shared.hold.as_ref(), &added);
+                    }
+                    _ => {
+                        let _ = taaj::send(handles[0], &[protocol::NO_ROOM], &[]);
+                        let _ = taaj::close(handles[0]);
+                    }
+                }
+            }
+            // Handed over with their first bytes (net-fast-5).
+            Ok((1, 0)) if message[0] == protocol::LISTENER_DEFER && listener.ringed => {
+                if !listener.deferred {
+                    listener.deferred = true;
+                    keep_listener(self.shared.hold.as_ref(), listener);
+                }
+            }
             Ok((length, count)) => {
                 for &handle in &handles[..count] {
                     let _ = taaj::close(handle);
@@ -1789,8 +1856,14 @@ impl Service {
             Err(_) => {
                 let _ = taaj::close(listener.channel);
                 let port = listener.port;
-                forget(self.shared.hold.as_ref(), "listen", port);
+                if let Some(hold) = self.shared.hold.as_ref() {
+                    hold.forget(&listener.held_as());
+                }
                 listeners[n] = None;
+                // The port's other listeners (net-fast-5) go on listening.
+                if listeners.iter().flatten().any(|other| other.port == port) {
+                    return;
+                }
                 drop(listeners);
                 self.stack.tcp_unlisten(port, now * MS_PER_TICK, &mut Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice), bells: &self.shared.bells, own: usize::MAX });
             }
@@ -1833,10 +1906,16 @@ struct ShardThread {
     streams: alloc::vec::Vec<Option<Stream>>,
     /// Each stream's rings, if it has them (K210).
     rings: alloc::vec::Vec<Option<StreamRings>>,
+    /// TCP_CONNECT_FIRST's bytes (net-fast-5) of connection `n` being
+    /// made: sent once it is, before its answer.
+    firsts: alloc::vec::Vec<Option<alloc::vec::Vec<u8>>>,
     /// A record's bytes on their way to a stream's ring.
     record: alloc::boxed::Box<[u8]>,
     /// A program's channel was full: try again at this tick.
     retry: Option<u64>,
+    /// Which listener's turn comes first in the next look for new
+    /// connections (net-fast-5: a port's listeners take them in turn).
+    accept_turn: usize,
     /// Its own: frames the driver had no room for, whether the driver
     /// seemed stuck, frames dropped on purpose (K35's test) and the dice.
     lost: u64,
@@ -2024,7 +2103,7 @@ impl ShardThread {
         loop {
             let Some(order) = self.shared.orders[self.s].lock().pop_front() else { return };
             match order {
-                Order::Connect { port, to, to_port, reply, channel, rings } => self.make(card, now, port, to, to_port, reply, channel, rings),
+                Order::Connect { port, to, to_port, reply, channel, rings, first } => self.make(card, now, port, to, to_port, reply, channel, rings, first),
                 Order::Receives { on, frames } => {
                     if self.receives.len() <= on {
                         self.receives.resize_with(on + 1, || None);
@@ -2039,7 +2118,8 @@ impl ShardThread {
     /// to `to_port` on `to`, for the program at the other end of
     /// `channel`, told on `reply` when it is made or why it is not.
     #[allow(clippy::too_many_arguments)]
-    fn make(&mut self, card: &Cards, now: u64, port: u16, to: Ip, to_port: u16, reply: Handle, channel: Handle, rings: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn make(&mut self, card: &Cards, now: u64, port: u16, to: Ip, to_port: u16, reply: Handle, channel: Handle, rings: bool, first: Option<alloc::vec::Vec<u8>>) {
         let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice), bells: &self.shared.bells, own: self.s };
         let made = self.stack.tcp_connect(port, to, to_port, now * MS_PER_TICK, &mut wire);
         // (Counted by the connection itself now, if made.)
@@ -2047,7 +2127,10 @@ impl ShardThread {
         match made {
             // The answer comes when the connection is made, or is known
             // not to be (`pump`).
-            Ok(n) => self.streams[n] = Some(Stream { channel, connecting: Some(reply), shut: false, end_told: false, ringed: Ringed::No, rings_in_answer: rings }),
+            Ok(n) => {
+                self.streams[n] = Some(Stream { channel, connecting: Some(reply), shut: false, end_told: false, ringed: Ringed::No, rings_in_answer: rings });
+                self.firsts[n] = first;
+            }
             Err(why) => {
                 let _ = taaj::close(channel);
                 answer(reply, &[if why == Sent::NoRoute { protocol::NO_ROUTE } else { protocol::NO_ROOM }]);
@@ -2087,6 +2170,22 @@ impl ShardThread {
     /// One request on its connector (net-fast-4): a connection made, or
     /// refused.
     fn connect_asked(&mut self, asked: &[u8], given: &[Handle], card: &Cards, now: u64) {
+        // TCP_CONNECT_FIRST (net-fast-5): a ringed connect's request, and
+        // the first bytes after it.
+        let (asked, first) = match asked {
+            [protocol::TCP_CONNECT_FIRST, inner @ ..] => {
+                let length = match inner.first() {
+                    Some(&protocol::TCP_CONNECT_RINGED) => 7,
+                    Some(&protocol::TCP_CONNECT6_RINGED) => 19,
+                    _ => 0,
+                };
+                match inner.split_at_checked(length) {
+                    Some((request, first)) if length > 0 && (1..=protocol::FIRST_MAX).contains(&first.len()) => (request, Some(first.to_vec())),
+                    _ => (&[][..], None),
+                }
+            }
+            asked => (asked, None),
+        };
         let (Some((to, to_port)), &[reply, channel]) = (connect_ringed_decode(asked), given) else {
             // Not a request: answered if there is somewhere to answer.
             for &handle in given.iter().skip(1) {
@@ -2104,9 +2203,9 @@ impl ShardThread {
         };
         let s = self.stack.shard_of(port, to, to_port);
         if s == self.s {
-            self.make(card, now, port, to, to_port, reply, channel, true);
+            self.make(card, now, port, to, to_port, reply, channel, true, first);
         } else {
-            self.shared.orders[s].lock().push_back(Order::Connect { port, to, to_port, reply, channel, rings: true });
+            self.shared.orders[s].lock().push_back(Order::Connect { port, to, to_port, reply, channel, rings: true, first });
             self.shared.bells[s].ring();
         }
     }
@@ -2167,6 +2266,7 @@ impl ShardThread {
             }
             self.streams[n] = None;
             self.rings[n] = None;
+            self.firsts[n] = None;
             self.stack.tcp_abort(n, now * MS_PER_TICK, &mut wire);
             return;
         }
@@ -2253,12 +2353,42 @@ impl ShardThread {
 
         // New connections, to the listeners that will take them - those
         // of its shard's (K203 step 3), under the listeners' lock.
+        // A port's listeners (net-fast-5: LISTENER_SHARE) take its
+        // connections in turn, one each while any will take one - the
+        // turn starting further on each time - so that each thread
+        // accepting on one has its share. A deferred listener's are
+        // handed over with their first bytes (`tcp_accept_deferred`); if
+        // some wait without, the thread looks again when the oldest has
+        // waited DEFER_MS.
         let shared = Arc::clone(&self.shared);
         let mut listeners = shared.listeners.lock();
-        for listener in listeners.iter_mut().flatten() {
-            let wanted = listener.wanted;
-            while listener.wanted > 0 {
-                let Some((n, from, from_port)) = self.stack.tcp_accept(listener.port) else { break };
+        let mut changed = [false; LISTENERS];
+        let start = self.accept_turn;
+        self.accept_turn = (self.accept_turn + 1) % LISTENERS;
+        let mut handed_any = true;
+        while handed_any {
+            handed_any = false;
+            for turn in 0..LISTENERS {
+                let k = (start + turn) % LISTENERS;
+                let Some(listener) = listeners[k].as_mut() else { continue };
+                if listener.wanted == 0 {
+                    continue;
+                }
+                let taken = if listener.deferred {
+                    let taken = self.stack.tcp_accept_deferred(listener.port, ms.saturating_sub(protocol::DEFER_MS));
+                    if taken.is_none() {
+                        if let Some(since) = self.stack.tcp_deferred_since(listener.port) {
+                            let at = (since + protocol::DEFER_MS).div_ceil(MS_PER_TICK);
+                            self.retry = Some(self.retry.map_or(at, |retry| retry.min(at)));
+                        }
+                    }
+                    taken
+                } else {
+                    self.stack.tcp_accept(listener.port)
+                };
+                let Some((n, from, from_port)) = taken else { continue };
+                handed_any = true;
+                changed[k] = true;
                 // From an IPv6 machine, to a program listening for
                 // IPv4's alone: nobody here for it.
                 let message = match (listener.six, from) {
@@ -2314,13 +2444,16 @@ impl ShardThread {
                     Ok(ours) => {
                         self.rings[n] = offered;
                         self.streams[n] = Some(Stream { channel: ours, connecting: None, shut: false, end_told: false, ringed, rings_in_answer: false });
+                        self.firsts[n] = None;
                     }
                     // Its program is not reading, or has gone (which
                     // `listener` will notice): nobody to give it to.
                     Err(_) => self.stack.tcp_abort(n, ms, &mut wire),
                 }
             }
-            if listener.wanted != wanted {
+        }
+        for (listener, _) in listeners.iter().zip(changed).filter(|(_, changed)| *changed) {
+            if let Some(listener) = listener {
                 keep_listener(shared.hold.as_ref(), listener);
             }
         }
@@ -2348,9 +2481,25 @@ impl ShardThread {
                 Failure::Unreachable => protocol::UNREACHABLE,
             });
             if let Some(reply) = stream.connecting {
+                // TCP_CONNECT_FIRST's bytes (net-fast-5), once it is made:
+                // sent now, as the program's first write, before it is
+                // told. No room for them all (never, with the stack's
+                // buffers): refused as if reset, rather than cut.
+                if !matches!(state, State::SynSent | State::SynReceived | State::Closed) {
+                    if let Some(first) = self.firsts[n].take() {
+                        if self.stack.tcp_write(n, &first, ms, &mut wire) < first.len() {
+                            answer(reply, &[protocol::RESET]);
+                            let _ = taaj::close(stream.channel);
+                            self.stack.tcp_abort(n, ms, &mut wire);
+                            self.streams[n] = None;
+                            continue;
+                        }
+                    }
+                }
                 match state {
                     State::SynSent | State::SynReceived => continue,
                     State::Closed => {
+                        self.firsts[n] = None;
                         answer(reply, &[status.unwrap_or(protocol::RESET)]);
                         over(&mut self.stack, &mut wire, &stream, None);
                         self.streams[n] = None;
@@ -3144,8 +3293,10 @@ fn main() -> i64 {
             shared: Arc::clone(&shared),
             streams: (0..TCP_CONNECTIONS).map(|_| None).collect(),
             rings: (0..TCP_CONNECTIONS).map(|_| None).collect(),
+            firsts: (0..TCP_CONNECTIONS).map(|_| None).collect(),
             record: alloc::vec![0u8; protocol::STREAM_RECORD_MAX].into_boxed_slice(),
             retry: None,
+            accept_turn: 0,
             lost: 0,
             stuck: false,
             loss: 0,

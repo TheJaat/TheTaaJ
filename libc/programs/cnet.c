@@ -66,6 +66,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <signal.h>
@@ -1007,6 +1008,52 @@ static void unfinished_connects(const struct sockaddr_in *refused)
     close(l);
 }
 
+/* SO_REUSEPORT and TCP_DEFER_ACCEPT (net-fast-5): two sockets of this
+ * program listening on one port, each set so, take its connections
+ * between them; one not set so hears EADDRINUSE; the port is listened
+ * on until the last is closed. A deferred listener's connection comes
+ * with its first bytes. */
+static void shared_port(void)
+{
+    int on = 1, value = 0;
+    socklen_t size = sizeof value;
+    int a = socket(AF_INET, SOCK_STREAM, 0), b = socket(AF_INET, SOCK_STREAM, 0), other = socket(AF_INET, SOCK_STREAM, 0);
+    check(setsockopt(a, SOL_SOCKET, SO_REUSEPORT, &on, sizeof on) == 0 && setsockopt(b, SOL_SOCKET, SO_REUSEPORT, &on, sizeof on) == 0 &&
+              getsockopt(b, SOL_SOCKET, SO_REUSEPORT, &value, &size) == 0 && value == 1,
+          "SO_REUSEPORT: set, and said back");
+    struct sockaddr_in here = loopback(0), named;
+    socklen_t length = sizeof named;
+    check(bind(a, ADDRESS(here), sizeof here) == 0 && listen(a, 4) == 0 && getsockname(a, ADDRESS(named), &length) == 0,
+          "SO_REUSEPORT: the first bound and listening");
+    check(bind(b, ADDRESS(named), sizeof named) == 0 && listen(b, 4) == 0, "SO_REUSEPORT: a second bound to the same port");
+    errno = 0;
+    check(bind(other, ADDRESS(named), sizeof named) == -1 && errno == EADDRINUSE, "without SO_REUSEPORT: EADDRINUSE");
+    close(other);
+    int c1 = socket(AF_INET, SOCK_STREAM, 0), c2 = socket(AF_INET, SOCK_STREAM, 0);
+    check(connect(c1, ADDRESS(named), sizeof named) == 0 && connect(c2, ADDRESS(named), sizeof named) == 0, "two connections to the shared port");
+    int x = accept(a, NULL, NULL), y = accept(b, NULL, NULL);
+    check(x >= 0 && y >= 0, "each listener accepts one of them");
+    close(x);
+    close(y);
+    close(c1);
+    close(c2);
+    /* The first gone: the second still listens - and, deferred, hands a
+     * connection over with its first bytes. */
+    close(a);
+    check(setsockopt(b, IPPROTO_TCP, TCP_DEFER_ACCEPT, &on, sizeof on) == 0 && getsockopt(b, IPPROTO_TCP, TCP_DEFER_ACCEPT, &value, &size) == 0 &&
+              value == 1,
+          "TCP_DEFER_ACCEPT: set, and said back");
+    int c3 = socket(AF_INET, SOCK_STREAM, 0);
+    check(connect(c3, ADDRESS(named), sizeof named) == 0 && write(c3, "first", 5) == 5, "a connection to it, and its first bytes");
+    int z = accept(b, NULL, NULL);
+    char got[8] = { 0 };
+    check(z >= 0 && recv(z, got, sizeof got, MSG_DONTWAIT) == 5 && memcmp(got, "first", 5) == 0,
+          "the one left accepts it, its first bytes there at once");
+    close(z);
+    close(c3);
+    close(b);
+}
+
 static int self(const struct sockaddr_in *refused)
 {
     datagrams();
@@ -1014,6 +1061,7 @@ static int self(const struct sockaddr_in *refused)
     streams();
     many();
     names();
+    shared_port();
     accept_in_a_thread();
     interrupted_send();
     peer_gone(0, 0);

@@ -47,6 +47,13 @@
 
 #define CHUNK (64 << 10)
 #define CONNECTIONS 200
+/* A short exchange (net-fast-5): the request's and the answer's sizes,
+ * as a small HTTP/1.0 one, the server closing after its answer. */
+#define REQUEST 64
+#define ANSWER 256
+#define EXCHANGES 1000
+#define EXCHANGE_THREADS 4
+#define PULLED_PORT 9300
 #define LOOPBACK_PORT 9100
 
 static char zeros[1 << 20];
@@ -121,12 +128,94 @@ static int send_count(int fd, uint64_t count)
 
 /* ---- the server's side ---- */
 
-enum kind { SINK, SOURCE, CLOSE };
+enum kind { SINK, SOURCE, CLOSE, EXCHANGE, PULL };
+#define KINDS 5
 
 struct served {
     int fd;
     enum kind kind;
 };
+
+/* One exchange as the client: connect, the request, the answer until the
+ * end. Its time in ns, or 0 if it failed. */
+static uint64_t exchange(uint32_t host, uint16_t port);
+
+static int compare_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+struct exchanges {
+    uint32_t host;
+    uint16_t port;
+    uint32_t count;
+    uint64_t *times;
+    int failed;
+};
+
+static void *exchanges_thread(void *arg)
+{
+    struct exchanges *e = arg;
+    for (uint32_t i = 0; i < e->count; i++) {
+        e->times[i] = exchange(e->host, e->port);
+        if (!e->times[i]) {
+            e->failed = 1;
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+/* COUNT exchanges with HOST:PORT on THREADS threads at once: the total
+ * ns and the median exchange's, or 0 if any failed. */
+static uint64_t exchanges(uint32_t host, uint16_t port, uint32_t count, uint32_t threads, uint64_t *median)
+{
+    if (threads < 1)
+        threads = 1;
+    if (threads > 64)
+        threads = 64;
+    uint64_t *times = calloc(count ? count : 1, sizeof *times);
+    struct exchanges e[64];
+    pthread_t t[64];
+    uint64_t start = now_ns();
+    uint32_t given = 0;
+    for (uint32_t k = 0; k < threads; k++) {
+        uint32_t n = count / threads + (k < count % threads);
+        e[k] = (struct exchanges){ host, port, n, times + given, 0 };
+        given += n;
+        pthread_create(&t[k], NULL, exchanges_thread, &e[k]);
+    }
+    int failed = 0;
+    for (uint32_t k = 0; k < threads; k++) {
+        pthread_join(t[k], NULL);
+        failed |= e[k].failed;
+    }
+    uint64_t ns = now_ns() - start;
+    qsort(times, count, sizeof *times, compare_u64);
+    *median = count ? times[count / 2] : 0;
+    free(times);
+    return failed ? 0 : (ns ? ns : 1);
+}
+
+/* PULL: the guest asks for COUNT exchanges with its PORT on THREADS
+ * threads (u32, u16, u16, little-endian), made from here to the guest;
+ * answered with the total ns and the median's (u64 each; 0 if any
+ * failed). Measures the guest's accepting side. */
+static void pull(int fd)
+{
+    unsigned char asked[8];
+    struct sockaddr_in from;
+    socklen_t len = sizeof from;
+    if (read_exactly(fd, asked, 8) < 0 || getpeername(fd, (struct sockaddr *)&from, &len) < 0)
+        return;
+    uint32_t count = asked[0] | asked[1] << 8 | asked[2] << 16 | (uint32_t)asked[3] << 24;
+    uint16_t port = (uint16_t)(asked[4] | asked[5] << 8);
+    uint16_t threads = (uint16_t)(asked[6] | asked[7] << 8);
+    uint64_t answer[2] = { 0, 0 };
+    answer[0] = exchanges(from.sin_addr.s_addr, port, count, threads, &answer[1]);
+    write_all(fd, answer, sizeof answer);
+}
 
 static void *handle(void *arg)
 {
@@ -140,6 +229,12 @@ static void *handle(void *arg)
         uint64_t asked;
         if (read_exactly(fd, &asked, 8) == 0)
             send_count(fd, asked);
+    } else if (s->kind == EXCHANGE) {
+        char request[REQUEST];
+        if (read_exactly(fd, request, REQUEST) == 0)
+            write_all(fd, zeros, ANSWER);
+    } else if (s->kind == PULL) {
+        pull(fd);
     }
     close(fd);
     free(s);
@@ -190,10 +285,11 @@ static int listen_on(uint32_t addr, uint16_t port, uint16_t *bound)
     return fd;
 }
 
-/* Starts SINK, SOURCE and CLOSE on addr (port 0: any), in threads. */
-static void start_serving(uint32_t addr, uint16_t first_port, uint16_t ports[3])
+/* Starts SINK, SOURCE, CLOSE, EXCHANGE and PULL on addr (port 0: any),
+ * in threads. */
+static void start_serving(uint32_t addr, uint16_t first_port, uint16_t ports[KINDS])
 {
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < KINDS; k++) {
         struct listening *l = malloc(sizeof *l);
         l->kind = (enum kind)k;
         l->fd = listen_on(addr, first_port ? (uint16_t)(first_port + k) : 0, &ports[k]);
@@ -219,7 +315,7 @@ static int serve(const char *addr, const char *port_file)
     }
     signal(SIGTERM, on_term);
     signal(SIGPIPE, SIG_IGN);
-    uint16_t ports[3];
+    uint16_t ports[KINDS];
     start_serving(a.s_addr, 0, ports);
     char tmp[4096];
     snprintf(tmp, sizeof tmp, "%s.new", port_file);
@@ -228,7 +324,7 @@ static int serve(const char *addr, const char *port_file)
         perror(tmp);
         return 1;
     }
-    fprintf(f, "%u %u %u\n", ports[0], ports[1], ports[2]);
+    fprintf(f, "%u %u %u %u %u\n", ports[0], ports[1], ports[2], ports[3], ports[4]);
     fclose(f);
     rename(tmp, port_file);
     while (!stopping)
@@ -297,6 +393,97 @@ static int64_t connections(uint32_t host, uint16_t port)
     return (int64_t)((uint64_t)CONNECTIONS * 1000000000u / (ns ? ns : 1));
 }
 
+static uint64_t exchange(uint32_t host, uint16_t port)
+{
+    uint64_t start = now_ns();
+    int fd = connect_to(host, port);
+    if (fd < 0)
+        return 0;
+    int64_t got = -1;
+    if (write_all(fd, zeros, REQUEST) == 0)
+        got = read_all(fd, CHUNK);
+    close(fd);
+    return got == ANSWER ? now_ns() - start : 0;
+}
+
+/* netbench's lines for short exchanges: made from here with EXCHANGE on
+ * one thread and on EXCHANGE_THREADS, and taken here (the host pulled:
+ * PULL) by one thread and by EXCHANGE_THREADS, each accepting on its
+ * own listener of one port (SO_REUSEPORT). */
+static void print_exchanges(const char *what, uint32_t count, uint32_t threads, uint64_t ns, uint64_t median)
+{
+    if (!ns)
+        printf("netbench: %s, %u on %u threads FAILED\n", what, count, threads);
+    else
+        printf("netbench: %s, %u on %u threads: %llu a second, median %llu us\n", what, count, threads,
+               (unsigned long long)((uint64_t)count * 1000000000u / ns), (unsigned long long)(median / 1000));
+    fflush(stdout);
+}
+
+struct accepting {
+    int fd;
+};
+
+static void *accept_loop(void *arg)
+{
+    struct accepting *a = arg;
+    for (;;) {
+        int fd = accept(a->fd, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR)
+                continue;
+            return NULL;
+        }
+        char request[REQUEST];
+        if (read_exactly(fd, request, REQUEST) == 0)
+            write_all(fd, zeros, ANSWER);
+        close(fd);
+    }
+}
+
+static void pulled(uint32_t host, uint16_t pull_port, uint16_t port, uint32_t count, uint16_t threads)
+{
+    /* One listener a thread on one port, SO_REUSEPORT, each handing a
+     * connection over with its request (TCP_DEFER_ACCEPT): Linux's
+     * best, and what TheTaaJ's netbench asks of its own. */
+    for (uint16_t k = 0; k < threads; k++) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+        setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &one, sizeof one);
+        struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_ANY) };
+        if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(fd, 128) < 0) {
+            printf("netbench: taken, %u on %u threads FAILED (listen: %s)\n", count, threads, strerror(errno));
+            return;
+        }
+        struct accepting *l = malloc(sizeof *l);
+        l->fd = fd;
+        pthread_t t;
+        pthread_create(&t, NULL, accept_loop, l);
+        pthread_detach(t);
+    }
+    uint64_t answer[2] = { 0, 0 };
+    int fd = connect_to(host, pull_port);
+    unsigned char asked[8] = { count, count >> 8, count >> 16, count >> 24, port, port >> 8, threads, threads >> 8 };
+    if (fd < 0 || write_all(fd, asked, 8) < 0 || read_exactly(fd, answer, sizeof answer) < 0)
+        answer[0] = 0;
+    if (fd >= 0)
+        close(fd);
+    print_exchanges("taken", count, threads, answer[0], answer[1]);
+}
+
+static void short_exchanges(uint32_t host, uint16_t exchange_port, uint16_t pull_port)
+{
+    uint64_t median;
+    uint64_t ns = exchanges(host, exchange_port, EXCHANGES, 1, &median);
+    print_exchanges("made", EXCHANGES, 1, ns, median);
+    ns = exchanges(host, exchange_port, EXCHANGES, EXCHANGE_THREADS, &median);
+    print_exchanges("made", EXCHANGES, EXCHANGE_THREADS, ns, median);
+    pulled(host, pull_port, PULLED_PORT, EXCHANGES, 1);
+    pulled(host, pull_port, PULLED_PORT + 1, EXCHANGES, EXCHANGE_THREADS);
+}
+
 static int client(uint32_t host, uint16_t sink, uint16_t source, uint16_t closing, uint64_t mib, int loopback)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -320,7 +507,7 @@ static int client(uint32_t host, uint16_t sink, uint16_t source, uint16_t closin
         printf("netbench: connections, %d made and ended: %lld a second\n", CONNECTIONS, (long long)r);
     fflush(stdout);
     if (loopback) {
-        uint16_t ports[3];
+        uint16_t ports[KINDS];
         uint32_t lo = htonl(INADDR_LOOPBACK);
         start_serving(lo, LOOPBACK_PORT, ports);
         r = to_sink(lo, ports[0], bulk);
@@ -384,9 +571,9 @@ static int as_init(void)
     load_modules();
     interface_up("lo", "127.0.0.1", "255.0.0.0");
     const char *nb = getenv("nb");
-    unsigned sink, source, closing, mib;
+    unsigned sink, source, closing, mib, exchange_port = 0, pull_port = 0;
     if (interface_up("eth0", "10.0.2.15", "255.255.255.0") == 0 && nb &&
-        sscanf(nb, "%u,%u,%u,%u", &sink, &source, &closing, &mib) == 4) {
+        sscanf(nb, "%u,%u,%u,%u,%u,%u", &sink, &source, &closing, &mib, &exchange_port, &pull_port) >= 4) {
         printf("netbench-peer: this machine is 10.0.2.15 (Linux)\n");
         fflush(stdout);
         /* The host's side may need a moment to see the link. */
@@ -400,7 +587,12 @@ static int as_init(void)
             }
             usleep(100000);
         }
-        client(host, (uint16_t)sink, (uint16_t)source, (uint16_t)closing, mib, 1);
+        if (mib)
+            client(host, (uint16_t)sink, (uint16_t)source, (uint16_t)closing, mib, 1);
+        if (exchange_port && pull_port) {
+            short_exchanges(host, (uint16_t)exchange_port, (uint16_t)pull_port);
+            printf("netbench: exchanges done\n");
+        }
         /* What was sent again, as TheTaaJ's netinfo says it. */
         FILE *snmp = fopen("/proc/net/snmp", "r");
         char line[1024];

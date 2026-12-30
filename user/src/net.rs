@@ -87,6 +87,9 @@ pub struct Net {
     /// asked for: CONNECTOR_UNKNOWN until then, CONNECTOR_NONE from a
     /// service before it.
     connector: AtomicU64,
+    /// TCP_CONNECT_FIRST refused (net-fast-5: a service from before):
+    /// `tcp_connect_first` connects, then writes.
+    first_refused: core::sync::atomic::AtomicBool,
 }
 
 const CONNECTOR_UNKNOWN: u64 = u64::MAX;
@@ -219,7 +222,7 @@ pub fn hosts(name: &str) -> alloc::vec::Vec<Ip> {
 
 impl Net {
     pub fn new(requests: Handle) -> Net {
-        Net { requests, connector: AtomicU64::new(CONNECTOR_UNKNOWN) }
+        Net { requests, connector: AtomicU64::new(CONNECTOR_UNKNOWN), first_refused: core::sync::atomic::AtomicBool::new(false) }
     }
 
     /// The connector, if it has been asked for and given.
@@ -481,6 +484,59 @@ impl Net {
             Ok((outcome, _answered)) => outcome,
             Err(_still) => Err(NetError::Unreachable(Error::TimedOut)),
         }
+    }
+
+    /// As `tcp_connect`, then `first` written (net-fast-5): with a
+    /// connector, `first` (up to FIRST_MAX bytes) goes with the request
+    /// (TCP_CONNECT_FIRST), and the service sends it as soon as the
+    /// connection is made, before it answers - a client that speaks
+    /// first saves a wake of the service and one of its own. Else, or
+    /// refused by a service from before, connected and written.
+    pub fn tcp_connect_first(&self, to: impl Into<Ip>, port: u16, first: &[u8]) -> Result<TcpStream, NetError> {
+        let to = to.into();
+        if (1..=net::FIRST_MAX).contains(&first.len()) && !self.first_refused.load(Ordering::Relaxed) {
+            if let Some(connecting) = self.connect_first_start(to, port, first)? {
+                match connecting.finish_by(crate::ticks() + net::CONNECT_WAIT + crate::ANSWER_WAIT) {
+                    Ok((Err(NetError::Refused(net::BAD_REQUEST)), _)) => self.first_refused.store(true, Ordering::Relaxed),
+                    Ok((outcome, _answered)) => return outcome,
+                    Err(_still) => return Err(NetError::Unreachable(Error::TimedOut)),
+                }
+            }
+        }
+        let mut stream = self.tcp_connect(to, port)?;
+        stream.write(first)?;
+        Ok(stream)
+    }
+
+    /// TCP_CONNECT_FIRST sent on the connector: None if there is none,
+    /// or it could not be sent (then nothing was).
+    fn connect_first_start(&self, to: Ip, port: u16, first: &[u8]) -> Result<Option<Connecting>, NetError> {
+        let Some(connector) = self.connector() else { return Ok(None) };
+        let address: &[u8] = match &to {
+            Ip::V4(v4) => &v4.0,
+            Ip::V6(v6) => &v6.0,
+        };
+        let Some((inner, length)) = net::connect_ringed_encode(address, port) else { return Ok(None) };
+        let mut request = alloc::vec::Vec::with_capacity(1 + length + first.len());
+        request.push(net::TCP_CONNECT_FIRST);
+        request.extend_from_slice(&inner[..length]);
+        request.extend_from_slice(first);
+        let (ours, theirs) = crate::channel_create().map_err(NetError::Unreachable)?;
+        let (answer, answer_theirs) = match crate::channel_create() {
+            Ok(pair) => pair,
+            Err(error) => {
+                let _ = (crate::close(ours), crate::close(theirs));
+                return Err(NetError::Unreachable(error));
+            }
+        };
+        match crate::send(connector, &request, &[answer_theirs, theirs]) {
+            Ok(()) => return Ok(Some(Connecting { answer, ours, to, port })),
+            // As tcp_connect_start: let go, asked for anew next time.
+            Err(Error::PeerClosed) => self.connector_gone(connector),
+            Err(_) => {}
+        }
+        let _ = (crate::close(ours), crate::close(theirs), crate::close(answer), crate::close(answer_theirs));
+        Ok(None)
     }
 
     /// As `tcp_connect`, without waiting (k203-threads-2): the request
@@ -913,6 +969,39 @@ impl Drop for UdpSocket {
     }
 }
 
+/// What `TcpListener::share` needs of a listener (net-fast-5:
+/// `TcpListener::sharer`): its channel and kind, not the listener.
+#[derive(Clone, Copy)]
+pub struct Sharer {
+    channel: Handle,
+    port: u16,
+    six: bool,
+    ringed: bool,
+}
+
+impl Sharer {
+    /// As `TcpListener::share`. Its listener must still be there.
+    pub fn share(self) -> Result<TcpListener, NetError> {
+        let (ours, theirs) = crate::channel_create().map_err(NetError::Unreachable)?;
+        if let Err(error) = crate::send(self.channel, &[net::LISTENER_SHARE], &[theirs]) {
+            let _ = crate::close(ours);
+            let _ = crate::close(theirs);
+            return Err(NetError::Unreachable(error));
+        }
+        let mut answer = [0u8; 8];
+        let deadline = crate::ticks() + 5 * abi::TICKS_PER_SECOND;
+        let outcome = match crate::receive_until(ours, &mut answer, &mut [], deadline) {
+            Ok((1, 0)) if answer[0] == net::OK => return Ok(TcpListener { channel: ours, port: self.port, asked: 0, six: self.six, ringed: self.ringed }),
+            Ok((1, 0)) => NetError::Refused(answer[0]),
+            // Closed unanswered: a service from before net-fast-5.
+            Ok(_) | Err(Error::PeerClosed) => NetError::Refused(net::BAD_REQUEST),
+            Err(error) => NetError::Unreachable(error),
+        };
+        let _ = crate::close(ours);
+        Err(outcome)
+    }
+}
+
 /// A port of this machine that others can connect to.
 pub struct TcpListener {
     channel: Handle,
@@ -945,6 +1034,36 @@ impl TcpListener {
     pub fn acceptable(&mut self) -> Result<bool, NetError> {
         self.ask()?;
         Ok(matches!(crate::poll(&[self.channel]), Ok(Some(_))))
+    }
+
+    /// Another listener of this port, sharing its new connections with
+    /// this one (net-fast-5: LISTENER_SHARE, as SO_REUSEPORT shares a
+    /// port): for another thread to accept on, each connection going to
+    /// one that has said it will take one. The port is listened on
+    /// until the last of them is closed. Refused BAD_REQUEST by a
+    /// service from before.
+    pub fn share(&self) -> Result<TcpListener, NetError> {
+        self.sharer().share()
+    }
+
+    /// What `share` needs of this listener, to share it with no hold on
+    /// it (libc's SO_REUSEPORT, which lets go of the other socket's lock
+    /// first): valid while this listener is.
+    pub fn sharer(&self) -> Sharer {
+        Sharer { channel: self.channel, port: self.port, six: self.six, ringed: self.ringed }
+    }
+
+    /// From now on, connections handed over once their first bytes (or
+    /// their end) have come, or abi::net::DEFER_MS after they were made
+    /// (net-fast-5: LISTENER_DEFER, as Linux's TCP_DEFER_ACCEPT): an
+    /// accept and its first read are then one wake. For protocols whose
+    /// client speaks first. Only a ringed listener's; a service from
+    /// before goes on as it was.
+    pub fn defer(&self) -> Result<(), NetError> {
+        if !self.ringed {
+            return Ok(());
+        }
+        crate::send(self.channel, &[net::LISTENER_DEFER], &[]).map_err(NetError::Unreachable)
     }
 
     /// The service told more connections will be taken, if none are

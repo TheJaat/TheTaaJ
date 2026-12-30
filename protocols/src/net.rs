@@ -1689,6 +1689,56 @@ impl AcceptMany {
     }
 }
 
+/// On a listener's channel, from the program (net-fast-5): another listener of the same port, as SO_REUSEPORT's, the new channel's other end the handle. The port's connections are shared among its listeners. The new channel's first message is the answer: `[OK]`, or NO_ROOM. `share` is always 2 (LISTENER_SHARE).
+///
+/// Its handles, in order: listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Share {
+    pub share: u8,
+}
+
+impl Share {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.share)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let share = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Share { share })
+    }
+}
+
+/// On a ringed listener's channel, from the program (net-fast-5): from now on each connection is handed over once its first bytes or its end have come, or DEFER_MS after it was made, as Linux's TCP_DEFER_ACCEPT. `defer` is always 3 (LISTENER_DEFER).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Defer {
+    pub defer: u8,
+}
+
+impl Defer {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.defer)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let defer = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Defer { defer })
+    }
+}
+
 /// On a ringed listener's channel, to the program (net-fast-4): as Connection, with the connection's rings.
 ///
 /// Its handles, in order: connection, rings.
@@ -2231,6 +2281,14 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(AcceptMany::decode(&out[..n]), Some(sent));
         assert_eq!(AcceptMany::decode(&out[..n + 1]), None);
+        let sent = Share { share: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Share::decode(&out[..n]), Some(sent));
+        assert_eq!(Share::decode(&out[..n + 1]), None);
+        let sent = Defer { defer: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Defer::decode(&out[..n]), Some(sent));
+        assert_eq!(Defer::decode(&out[..n + 1]), None);
         let sent = ConnectionRinged { address: 0x1234_5678, port: 0x1234 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(ConnectionRinged::decode(&out[..n]), Some(sent));

@@ -2222,6 +2222,18 @@ Requests on a connector are under K148's crash guard as the request channels' ar
 
 A service from before these answers `BAD_REQUEST` to `TCP_CONNECTOR` and `TCP_LISTEN_RINGED`, and `taaj::net` then asks as before. A program from before them is served as it was.
 
+**Short connections** (net-fast-5). A server that takes many short connections, each a request and an answer and then closed by the server, as HTTP/1.0 does, needs four more things, each borrowed from Linux:
+- **TIME-WAIT kept small.** The side that closes first waits TIME_WAIT_MS (10 s) before the four numbers of its connection may be used again. That wait used to keep one of the shard's 256 connection places, so a server ran out of places after 256 connections and then took about 29 a second.
+  - Now the place is given back at once, and the TIME-WAIT is kept as a record: its four numbers and the two it answers with (`held_ends`, at most 32768 a shard), as Linux keeps timewait sockets.
+  - The record answers a FIN sent again, and anything out of order, with the TIME-WAIT's ACK, and starts its time over. A RST at the number it expects ends it.
+  - A SYN for the same four numbers makes a new connection only if its number is past all the old connection had. The new connection's numbering then starts well past the old one's.
+  - A connection made from here keeps its port until the time is up, so this machine never uses the four numbers again early.
+- **Shared listeners.** `[LISTENER_SHARE]` on a listener's channel, with one end of a new channel, adds another listener of the same port, as `SO_REUSEPORT` does. Only a holder of one of the port's listeners can add one. The port's connections go to its listeners in turn, one to each that has said it will take one, and the port is listened on until the last listener closes. `TcpListener::share` asks for one, and libc's `SO_REUSEPORT` uses it.
+- **Deferred accepts.** After `[LISTENER_DEFER]`, a ringed listener gets a connection only once its first bytes have come, or after DEFER_MS (1 s), as with Linux's `TCP_DEFER_ACCEPT`. The bytes are in the rings already, so the accept and the first read are one wake of the program. libc's `TCP_DEFER_ACCEPT` turns it on.
+- **The first bytes with the connect.** `TCP_CONNECT_FIRST` is a ringed connect's request followed by the first bytes to send. The service writes them as soon as the connection is made, before it answers, so the program's first write and the wake it costs are saved. The bytes go after the handshake, not in the SYN as with TCP Fast Open, so nothing changes on the wire. `Net::tcp_connect_first` uses it.
+
+`netbench -e` measures short exchanges both ways against `netbench-peer`, and the Linux guest measures the same (`EXCHANGES=only tools/nettap/tap-bench.sh`).
+
 **Reading.** `take` brings in whatever has come: a record, or, with the ring empty, a message after saying it sleeps. It leaves the flag set when nothing comes, so that `poll`, which waits on the channel next, is woken by the service's doorbell:
 
 `user/src/net.rs:1240-1257`

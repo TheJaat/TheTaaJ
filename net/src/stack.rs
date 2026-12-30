@@ -600,6 +600,9 @@ struct Slot {
     /// Made from here (`tcp_connect`), not accepted: its port is the one
     /// a new connection could take again (`Shard::time_wait_apart`).
     from_here: bool,
+    /// When it began (ms): its SYN came, or its connect was asked for -
+    /// for a deferred listener (net-fast-5, `tcp_accept_deferred`).
+    made: u64,
 }
 
 /// What every connection reads and few things change (K203's split):
@@ -694,24 +697,52 @@ pub struct Shard {
     deferred: Vec<(usize, usize, usize)>,
     frame: Frame,
     counters: Counters,
-    /// Ports held for a TIME-WAIT whose place was given back (K203,
-    /// `Shard::time_wait_apart`): each counted in use (`Common::ports`)
-    /// until the tick it says, HELD_PORTS_MAX at most.
-    held_ports: Vec<HeldPort>,
+    /// TIME-WAITs given back their places (K203, net-fast-5:
+    /// `Shard::time_wait_apart`), oldest first - each one's end comes
+    /// TIME_WAIT_MS after it began, so the order is the ends' order.
+    /// Those that hold a port count it in use (`Common::ports`) until
+    /// then, HELD_PORTS_MAX at most on the machine; the others hold
+    /// only their four numbers (`held_ends`), TIME_WAITS_MAX at most on
+    /// the shard.
+    held_ports: VecDeque<HeldPort>,
+    /// The held TIME-WAITs by their ends (`held_key`): what to answer
+    /// with, as the TIME-WAIT would have (`HeldPort::numbers`).
+    /// And when it ends now (ms): later than its place in `held_ports`
+    /// says if the other end's FIN came again meanwhile, which starts
+    /// TIME_WAIT_MS over, as in its place (`let_held_ports_go`).
+    held_ends: BTreeMap<HeldKey, (u32, u32, u64)>,
+    /// How many of `held_ports` hold no port.
+    held_portless: usize,
 }
 
-/// A port held for a TIME-WAIT given back its place (`held_ports`): the
-/// port held, and the TIME-WAIT's own ends - this machine's port, the
-/// other's, its address - to answer the other end's FIN asked for again
-/// as the TIME-WAIT would have (`answer_held`).
+/// A held TIME-WAIT's ends: this machine's port, the other's, its
+/// address (as IPv6's: IPv4's mapped).
+type HeldKey = (u16, u16, [u8; 16]);
+
+fn held_key(local_port: u16, remote_port: u16, remote: Ip) -> HeldKey {
+    (local_port, remote_port, remote.to_ipv6().0)
+}
+
+/// A TIME-WAIT given back its place (`held_ports`): the port it holds,
+/// if any, its own ends - this machine's port, the other's, its address
+/// - and when it ends. `held_ends` has what it answers with.
 #[derive(Clone, Copy)]
 struct HeldPort {
-    port: u16,
+    port: Option<u16>,
     local_port: u16,
     remote_port: u16,
     remote: Ip,
     until: u64,
 }
+
+/// The most TIME-WAITs a shard holds with no port (net-fast-5): beyond
+/// them a TIME-WAIT keeps its place, as before. Linux's
+/// tcp_max_tw_buckets in kind: about 40 bytes each with its entry in
+/// `held_ends`, and a connection's place (TCP_CONNECTIONS a shard) is
+/// not taken for TIME_WAIT_MS by each connection the other end asked
+/// for and this end closed first - 256 places were gone in 64 ms at
+/// 4000 connections a second.
+const TIME_WAITS_MAX: usize = 32768;
 
 /// The most ports the machine holds for TIME-WAITs given back their
 /// places (one each), whatever its shards: beyond them a TIME-WAIT keeps
@@ -734,7 +765,9 @@ impl Shard {
             deferred: Vec::new(),
             frame: Frame::new(),
             counters: Counters::default(),
-            held_ports: Vec::new(),
+            held_ports: VecDeque::new(),
+            held_ends: BTreeMap::new(),
+            held_portless: 0,
         }
     }
 
@@ -781,27 +814,97 @@ impl Shard {
     /// RST, counted as "no such connection" - k203-threads-2's review).
     /// False: kept in its place (another kind of connection, or
     /// HELD_PORTS_MAX ports held on the machine).
+    ///
+    /// With another machine (net-fast-5, as Linux's timewait sockets):
+    /// its place given back too, the TIME-WAIT kept as its four numbers
+    /// and the two it answers with (`held_ends`). Late segments may
+    /// come from there, so the four numbers are kept from a new
+    /// connection made from here by holding this end's port, if it made
+    /// the connection; and a SYN from the other end for the same four
+    /// numbers is taken only if it starts past all the old connection
+    /// had (`opened_past_held`), as a TIME-WAIT takes one (RFC 1122
+    /// 4.2.2.13, Linux).
     fn time_wait_apart(&mut self, common: &Common, tables: &Tables, place: usize) -> bool {
         let Some(slot) = self.slots[place].as_ref() else { return false };
+        if slot.connection.state() != State::TimeWait || !slot.released {
+            return false;
+        }
+        let Some(until) = slot.connection.next_timer() else { return false };
+        let key = held_key(slot.local_port, slot.remote_port, slot.remote);
+        if self.held_ends.contains_key(&key) {
+            return false;
+        }
         // Through loopback: the rule `dispatch` loops a frame back by -
         // its route being this machine itself - and not a test of the
         // address beside it (k203-threads-2's review), so that the two
         // cannot come apart if either changes.
-        if slot.connection.state() != State::TimeWait || !slot.released || !matches!(tables.route(slot.remote, None), Route::Local) {
-            return false;
+        let local = matches!(tables.route(slot.remote, None), Route::Local);
+        let port = match (local, slot.from_here) {
+            (true, true) | (false, true) => Some(slot.local_port),
+            (true, false) => Some(slot.remote_port),
+            (false, false) => None,
+        };
+        match port {
+            Some(port) => {
+                // One more held on the machine, if there is room (every
+                // shard's count together, not this one's).
+                if common.held.fetch_add(1, Ordering::AcqRel) >= HELD_PORTS_MAX {
+                    common.held.fetch_sub(1, Ordering::AcqRel);
+                    return false;
+                }
+                *common.ports.lock().entry(port).or_insert(0) += 1;
+            }
+            None if self.held_portless >= TIME_WAITS_MAX => return false,
+            None => self.held_portless += 1,
         }
-        let Some(until) = slot.connection.next_timer() else { return false };
-        // One more held on the machine, if there is room (every shard's
-        // count together, not this one's).
-        if common.held.fetch_add(1, Ordering::AcqRel) >= HELD_PORTS_MAX {
-            common.held.fetch_sub(1, Ordering::AcqRel);
-            return false;
-        }
-        let port = if slot.from_here { slot.local_port } else { slot.remote_port };
-        *common.ports.lock().entry(port).or_insert(0) += 1;
-        self.held_ports.push(HeldPort { port, local_port: slot.local_port, remote_port: slot.remote_port, remote: slot.remote, until });
+        // Kept in end order (one released after entering TIME-WAIT may
+        // end before the last pushed): never let go earlier than its time.
+        let until = self.held_ports.back().map_or(until, |last| until.max(last.until));
+        let (sent, received) = slot.connection.time_wait_numbers();
+        self.held_ends.insert(key, (sent, received, until));
+        self.held_ports.push_back(HeldPort { port, local_port: slot.local_port, remote_port: slot.remote_port, remote: slot.remote, until });
         self.empty(common, place);
         true
+    }
+
+    /// A SYN for the ends of a held TIME-WAIT (net-fast-5): taken - the
+    /// TIME-WAIT let go, a new connection made by the caller - if its
+    /// number is past the last the old connection had from there, as a
+    /// TIME-WAIT takes one; else Some(false): answered as the TIME-WAIT
+    /// would have (`answer_held`). None: no such TIME-WAIT. Taken, it
+    /// says the number the old connection's last segment from here came
+    /// after (`sent`): the new one's numbering starts well past it
+    /// (RFC 6191, as Linux: `sent` + 65537), so that a late segment of
+    /// the old cannot fall in the new one's window at the other end.
+    fn opened_past_held(&mut self, common: &Common, from: Ip, segment: &tcp::Segment<'_>) -> Option<Result<u32, ()>> {
+        let key = held_key(segment.destination_port, segment.source_port, from);
+        let &(sent, received, _) = self.held_ends.get(&key)?;
+        if (segment.sequence.wrapping_sub(received) as i32) <= 0 {
+            return Some(Err(()));
+        }
+        self.forget_held(common, key);
+        Some(Ok(sent))
+    }
+
+    /// The held TIME-WAIT with ends `key` let go now.
+    fn forget_held(&mut self, common: &Common, key: HeldKey) {
+        self.held_ends.remove(&key);
+        if let Some(at) = self.held_ports.iter().position(|held| held_key(held.local_port, held.remote_port, held.remote) == key) {
+            if let Some(held) = self.held_ports.remove(at) {
+                self.let_held_go(common, &held);
+            }
+        }
+    }
+
+    /// What a held TIME-WAIT held, given back.
+    fn let_held_go(&mut self, common: &Common, held: &HeldPort) {
+        match held.port {
+            Some(port) => {
+                release_port(common, port);
+                common.held.fetch_sub(1, Ordering::AcqRel);
+            }
+            None => self.held_portless -= 1,
+        }
     }
 
     /// A segment for the ends of a TIME-WAIT given back its place
@@ -810,18 +913,37 @@ impl Shard {
     /// the number the other end expects next (a FIN asked for again, its
     /// first ACK lost, ends its LAST-ACK as it should). Whether it was.
     fn answer_held(&mut self, way: &mut Way<'_>, from: Ip, segment: &tcp::Segment<'_>, now: u64, wire: &mut dyn Wire) -> bool {
-        if segment.has(tcp::RST) || segment.has(tcp::SYN) {
+        let key = held_key(segment.destination_port, segment.source_port, from);
+        let Some(&(sent, received, _)) = self.held_ends.get(&key) else {
             return false;
+        };
+        // A RST at the number expected ends it, as it ends a TIME-WAIT
+        // here (`Connection::segment`) and in Linux by default; any other
+        // is dropped. (Not through loopback, as before net-fast-5: there
+        // the port held is all that keeps the four numbers.)
+        if segment.has(tcp::RST) {
+            if segment.sequence == received && !matches!(way.tables.route(from, None), Route::Local) {
+                self.forget_held(way.common, key);
+            }
+            return true;
         }
-        let ours = |held: &HeldPort| held.local_port == segment.destination_port && held.remote_port == segment.source_port && held.remote == from;
-        if !self.held_ports.iter().any(ours) {
-            return false;
+        // A bare ACK in order: nothing to say, as in its place and in
+        // Linux (an answer could draw a RST that ends it).
+        if segment.length() == 0 && segment.sequence == received {
+            return true;
         }
+        // Anything else - the other end's FIN again, a segment out of
+        // order - starts TIME_WAIT_MS over, as in its place.
+        if let Some(held) = self.held_ends.get_mut(&key) {
+            held.2 = held.2.max(now + crate::tcp::TIME_WAIT_MS);
+        }
+        // As the TIME-WAIT answers: with the number after its FIN, and
+        // all it had from there, the other end's FIN with it.
         let answer = tcp::Segment {
             source_port: segment.destination_port,
             destination_port: segment.source_port,
-            sequence: segment.acknowledgment,
-            acknowledgment: segment.sequence.wrapping_add(segment.length()),
+            sequence: sent,
+            acknowledgment: received,
             flags: tcp::ACK,
             window: 0,
             mss: None,
@@ -838,14 +960,21 @@ impl Shard {
     /// The ports held for TIME-WAITs given back their places, let go of
     /// once their time has come.
     fn let_held_ports_go(&mut self, common: &Common, now: u64) {
-        self.held_ports.retain(|&HeldPort { port, until, .. }| {
-            let keep = now < until;
-            if !keep {
-                release_port(common, port);
-                common.held.fetch_sub(1, Ordering::AcqRel);
+        while let Some(&held) = self.held_ports.front().filter(|held| now >= held.until) {
+            self.held_ports.pop_front();
+            let key = held_key(held.local_port, held.remote_port, held.remote);
+            // Started over meanwhile: to the back, with its new end.
+            if let Some(&(_, _, until)) = self.held_ends.get(&key).filter(|&&(_, _, until)| until > now) {
+                let until = self.held_ports.back().map_or(until, |last| until.max(last.until));
+                if let Some(ends) = self.held_ends.get_mut(&key) {
+                    ends.2 = until;
+                }
+                self.held_ports.push_back(HeldPort { until, ..held });
+                continue;
             }
-            keep
-        });
+            self.held_ends.remove(&key);
+            self.let_held_go(common, &held);
+        }
     }
 
     /// Place `place` free again.
@@ -2096,7 +2225,7 @@ impl Stack {
         };
         let connections = self.here().flat_map(|shard| shard.slots.iter().flatten()).filter_map(|slot| slot.connection.next_timer());
         // (And the ports held for TIME-WAITs given back their places.)
-        let held = self.here().flat_map(|shard| shard.held_ports.iter().map(|held| held.until));
+        let held = self.here().filter_map(|shard| shard.held_ports.front().map(|held| held.until));
         let connections = connections.chain(held);
         let six = if self.control { self.next_timer6() } else { None };
         asking.into_iter().chain(connections).chain(six).min()
@@ -2739,8 +2868,32 @@ impl Stack {
     /// yet: its number, and who it is with. It is the caller's from
     /// now on, until `tcp_close`.
     pub fn tcp_accept(&mut self, port: u16) -> Option<(usize, Ip, u16)> {
+        self.accept_where(port, |_| true)
+    }
+
+    /// As `tcp_accept`, for a deferred listener (net-fast-5: Linux's
+    /// TCP_DEFER_ACCEPT): only a connection whose first bytes, or its
+    /// end, have come - or one made at `made_by` (ms) or before, handed
+    /// over without them.
+    pub fn tcp_accept_deferred(&mut self, port: u16, made_by: u64) -> Option<(usize, Ip, u16)> {
+        self.accept_where(port, |slot| slot.connection.readable() > 0 || slot.connection.finished() || slot.made <= made_by)
+    }
+
+    /// When the oldest connection waiting on `port` without its first
+    /// bytes was made (ms): with DEFER_MS on top, when a deferred
+    /// listener takes it anyway. None if none waits so.
+    pub fn tcp_deferred_since(&self, port: u16) -> Option<u64> {
+        self.numbers()
+            .filter_map(|n| self.slot(n))
+            .filter(|slot| slot.waiting && slot.local_port == port && !matches!(slot.connection.state(), State::SynReceived | State::Closed))
+            .filter(|slot| slot.connection.readable() == 0 && !slot.connection.finished())
+            .map(|slot| slot.made)
+            .min()
+    }
+
+    fn accept_where(&mut self, port: u16, ready: impl Fn(&Slot) -> bool) -> Option<(usize, Ip, u16)> {
         let n = self.numbers().find(|&n| {
-            self.slot(n).is_some_and(|slot| slot.waiting && slot.local_port == port && !matches!(slot.connection.state(), State::SynReceived | State::Closed))
+            self.slot(n).is_some_and(|slot| slot.waiting && slot.local_port == port && !matches!(slot.connection.state(), State::SynReceived | State::Closed) && ready(slot))
         })?;
         let common = Arc::clone(&self.common);
         let slot = self.slot_mut(n)?;
@@ -3117,7 +3270,7 @@ impl Shard {
         if matches!(remote, Ip::V6(_)) {
             connection.set_mss_ours(MSS6);
         }
-        self.fill(way.common, place, Slot { connection, local_port, remote, remote_port, waiting: false, released: false, from_here: true });
+        self.fill(way.common, place, Slot { connection, local_port, remote, remote_port, waiting: false, released: false, from_here: true, made: now });
         self.flush(way, place, now, wire);
     }
 
@@ -3259,6 +3412,20 @@ impl Shard {
         // below), so that its program hears ECONNREFUSED now rather
         // than wait out its SYN's tries (K203).
         let opening = segment.flags & (tcp::SYN | tcp::ACK | tcp::RST | tcp::FIN) == tcp::SYN;
+        // The ends of a held TIME-WAIT: a SYN to a port listened on is
+        // taken only past its numbers (anything else is answered by
+        // `answer_held`, below, as the TIME-WAIT would).
+        let mut after_held = None;
+        if opening && is_listening(way.common, segment.destination_port) {
+            match self.opened_past_held(way.common, from, segment) {
+                Some(Err(())) => {
+                    self.answer_held(way, from, segment, now, wire);
+                    return;
+                }
+                Some(Ok(sent)) => after_held = Some(sent.wrapping_add(65537)),
+                None => {}
+            }
+        }
         if opening && is_listening(way.common, segment.destination_port) {
             // A SYN from itself: the place its connect promised is the
             // one it takes now, or none (and its connect hears so).
@@ -3270,7 +3437,10 @@ impl Shard {
             let place = self.free_place_leaving(way.common);
             match (place, place.is_some() && take_backlog(way.common, segment.destination_port)) {
                 (Some(place), true) => {
-                    let first = first_number(way.tables, way.secret, segment.destination_port, from, segment.source_port, now);
+                    let mut first = first_number(way.tables, way.secret, segment.destination_port, from, segment.source_port, now);
+                    if let Some(least) = after_held.filter(|&least| (first.wrapping_sub(least) as i32) < 0) {
+                        first = least;
+                    }
                     let mut connection = Connection::accept(first, segment, TCP_BUFFERS);
                     connection.set_keepalive(Some(crate::tcp::Keepalive::USUAL));
                     if matches!(from, Ip::V6(_)) {
@@ -3284,6 +3454,7 @@ impl Shard {
                         waiting: true,
                         released: false,
                         from_here: false,
+                        made: now,
                     });
                     self.flush(way, place, now, wire);
                     return;
@@ -4459,6 +4630,73 @@ mod tests {
         (n, first)
     }
 
+    /// net-fast-5: a TIME-WAIT with another machine gives its place back
+    /// at once; a SYN for the same four numbers past the old ones makes
+    /// a new connection, as a TIME-WAIT takes one; and the TIME-WAITs
+    /// held are let go at their time.
+    #[test]
+    fn a_time_wait_with_another_machine_gives_its_place_back_and_a_later_syn_is_taken() {
+        let (mut stack, mut wire) = with_peer();
+        assert!(stack.tcp_listen(7));
+        let (n, first) = accepted(&mut stack, &mut wire, 4000);
+        stack.tcp_close(n, 1, &mut wire);
+        assert_eq!(segments(&mut wire), [(7, 4000, first + 1, 101, tcp::FIN | tcp::ACK, vec![])]);
+        from_peer(&mut stack, &mut wire, 2, &segment(4000, 7, 101, first + 2, tcp::FIN | tcp::ACK, &[]));
+        assert_eq!(segments(&mut wire), [(7, 4000, first + 2, 102, tcp::ACK, vec![])]);
+        assert!(stack.tcp(n).is_none(), "its place given back");
+        assert_eq!(stack.leftovers().0, 0);
+        // A SYN past the old numbers: a new connection.
+        from_peer(&mut stack, &mut wire, 3, &segment(4000, 7, 5000, 0, tcp::SYN, &[]));
+        let answer = segments(&mut wire);
+        assert_eq!(answer.len(), 1);
+        assert_eq!((answer[0].3, answer[0].4), (5001, tcp::SYN | tcp::ACK));
+        // Its numbering well past the old one's (RFC 6191).
+        assert!((answer[0].2.wrapping_sub(first.wrapping_add(2).wrapping_add(65537)) as i32) >= 0, "the new numbering starts past the old");
+        from_peer(&mut stack, &mut wire, 3, &segment(4000, 7, 5001, answer[0].2.wrapping_add(1), tcp::ACK, &[]));
+        assert!(stack.tcp_accept(7).is_some(), "made again");
+        // Many in a row, none holding a place.
+        for port in 5000..5300 {
+            let (m, first) = accepted(&mut stack, &mut wire, port);
+            stack.tcp_close(m, 4, &mut wire);
+            from_peer(&mut stack, &mut wire, 4, &segment(port, 7, 101, first + 2, tcp::FIN | tcp::ACK, &[]));
+            wire.0.clear();
+        }
+        let held: usize = stack.shards.iter().flatten().map(|shard| shard.held_ports.len()).sum();
+        assert_eq!(held, 300, "300 TIME-WAITs held, more than there are places");
+        // A RST at the number a TIME-WAIT expects ends it; another is
+        // dropped.
+        from_peer(&mut stack, &mut wire, 5, &segment(5000, 7, 999, 0, tcp::RST, &[]));
+        from_peer(&mut stack, &mut wire, 5, &segment(5001, 7, 102, 0, tcp::RST, &[]));
+        assert!(wire.0.is_empty(), "a RST is not answered");
+        let held: usize = stack.shards.iter().flatten().map(|shard| shard.held_ends.len()).sum();
+        assert_eq!(held, 299, "the RST at its number ended one");
+        stack.tick(4 + crate::tcp::TIME_WAIT_MS, &mut wire, &mut |_| {});
+        let held: usize = stack.shards.iter().flatten().map(|shard| shard.held_ports.len() + shard.held_ends.len() + shard.held_portless).sum();
+        assert_eq!(held, 0, "let go at their time");
+    }
+
+    /// net-fast-5: a deferred listener's connection is handed over once
+    /// its first bytes have come, or once it is old enough.
+    #[test]
+    fn a_deferred_listener_takes_a_connection_with_its_first_bytes() {
+        let (mut stack, mut wire) = with_peer();
+        assert!(stack.tcp_listen(7));
+        from_peer(&mut stack, &mut wire, 10, &segment(4000, 7, 100, 0, tcp::SYN, &[]));
+        let first = segments(&mut wire)[0].2;
+        from_peer(&mut stack, &mut wire, 10, &segment(4000, 7, 101, first.wrapping_add(1), tcp::ACK, &[]));
+        assert_eq!(stack.tcp_accept_deferred(7, 0), None, "no bytes yet");
+        assert_eq!(stack.tcp_deferred_since(7), Some(10));
+        from_peer(&mut stack, &mut wire, 11, &segment(4000, 7, 101, first.wrapping_add(1), tcp::ACK | tcp::PSH, b"GET"));
+        assert!(stack.tcp_accept_deferred(7, 0).is_some(), "with its first bytes");
+        // Another, with no bytes: handed over once made long enough ago.
+        from_peer(&mut stack, &mut wire, 20, &segment(4001, 7, 100, 0, tcp::SYN, &[]));
+        let first = segments(&mut wire).iter().find(|sent| sent.1 == 4001).expect("its SYN-ACK").2;
+        from_peer(&mut stack, &mut wire, 20, &segment(4001, 7, 101, first.wrapping_add(1), tcp::ACK, &[]));
+        assert_eq!(stack.tcp_accept_deferred(7, 19), None);
+        assert!(stack.tcp_accept_deferred(7, 20).is_some());
+        assert_eq!(stack.tcp_deferred_since(7), None);
+    }
+
     /// K228: in a batch, data that comes in order is acknowledged at
     /// the batch's end or every second segment, whichever is first; data
     /// past a gap, or filling one, and what is not data, at once; and
@@ -4687,10 +4925,18 @@ mod tests {
         assert_eq!(segments(&mut wire), [(7, 4000, first + 15, 106, tcp::FIN | tcp::ACK, vec![])]);
         from_peer(&mut stack, &mut wire, 9, &segment(4000, 7, 106, first + 16, tcp::FIN | tcp::ACK, &[]));
         assert_eq!(segments(&mut wire), [(7, 4000, first + 16, 107, tcp::ACK, vec![])]);
-        assert_eq!(stack.tcp(n).map(|connection| connection.state()), Some(State::TimeWait));
-        assert_eq!(stack.next_timer(), Some(9 + crate::tcp::TIME_WAIT_MS));
-        stack.tick(9 + crate::tcp::TIME_WAIT_MS, &mut wire, &mut |_| {});
+        // Its place given back at once (net-fast-5), the TIME-WAIT held
+        // by its four numbers until its time.
         assert!(stack.tcp(n).is_none());
+        assert_eq!(stack.next_timer(), Some(9 + crate::tcp::TIME_WAIT_MS));
+        // The other end's FIN again: answered as the TIME-WAIT would.
+        from_peer(&mut stack, &mut wire, 10, &segment(4000, 7, 106, first + 16, tcp::FIN | tcp::ACK, &[]));
+        assert_eq!(segments(&mut wire), [(7, 4000, first + 16, 107, tcp::ACK, vec![])]);
+        // A SYN for the same four numbers, not past the old ones: the
+        // TIME-WAIT's ACK, no connection.
+        from_peer(&mut stack, &mut wire, 11, &segment(4000, 7, 50, 0, tcp::SYN, &[]));
+        assert_eq!(segments(&mut wire), [(7, 4000, first + 16, 107, tcp::ACK, vec![])]);
+        stack.tick(9 + crate::tcp::TIME_WAIT_MS, &mut wire, &mut |_| {});
         assert!(stack.tcp(m).is_some());
         // Not listened on any more: the one nobody took is cut off,
         // and a new SYN is refused.
@@ -5655,12 +5901,20 @@ mod tests {
         let segment = tcp::parse(header.source, header.destination, payload).unwrap();
         assert_eq!((segment.source_port, segment.destination_port), (port, 9000));
         assert_eq!(segment.flags, tcp::ACK, "an ACK, not a RST");
-        assert_eq!((segment.sequence, segment.acknowledgment), (7000, 5001), "all of the FIN acknowledged");
-        // Once the port is let go, refused as any other.
+        // As the TIME-WAIT answers (net-fast-5): its own numbers - the
+        // one after its FIN, and all it had, the server's FIN with it.
+        let held: Vec<(u32, u32)> = stack.shards.iter().flatten().flat_map(|shard| shard.held_ends.values().map(|&(sent, received, _)| (sent, received))).collect();
+        assert_eq!(held.len(), 1);
+        assert_eq!((segment.sequence, segment.acknowledgment), held[0], "all of the FIN acknowledged");
+        // The FIN again started TIME_WAIT_MS over (net-fast-5, as in
+        // its place): still held at the first end, let go at the new
+        // one, and refused then as any other.
         stack.tick(crate::tcp::TIME_WAIT_MS, &mut cards, &mut |_| {});
+        assert_eq!(stack.next_timer(), Some(1 + crate::tcp::TIME_WAIT_MS), "started over at the FIN again");
+        stack.tick(1 + crate::tcp::TIME_WAIT_MS, &mut cards, &mut |_| {});
         assert!(stack.common.looped.push(0, fin(tcp::FIN | tcp::ACK), false));
         let (frame, checked) = stack.take_looped_checked().unwrap();
-        stack.receive_checked(&frame, checked, crate::tcp::TIME_WAIT_MS, &mut cards);
+        stack.receive_checked(&frame, checked, 1 + crate::tcp::TIME_WAIT_MS, &mut cards);
         assert_eq!(stack.counters().refused, refused + 1, "no TIME-WAIT any more: a RST");
     }
 

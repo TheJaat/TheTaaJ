@@ -681,6 +681,13 @@ impl Connection {
         self.failure
     }
 
+    /// The next number to send and the next expected (net-fast-5): in
+    /// TIME-WAIT, what it answers the other end with - the number after
+    /// its FIN, and all it had from there, the other end's FIN with it.
+    pub fn time_wait_numbers(&self) -> (u32, u32) {
+        (self.next, self.receive_next)
+    }
+
     /// How many bytes have arrived and wait to be read.
     pub fn readable(&self) -> usize {
         self.receive.length

@@ -13,5 +13,9 @@
 #define TCP_KEEPIDLE 4
 #define TCP_KEEPINTVL 5
 #define TCP_KEEPCNT 6
+/* On a listening socket: connections accepted once their first bytes
+ * have come, or after a second (net-fast-5). The seconds asked for are
+ * not kept: any value above 0 turns it on. */
+#define TCP_DEFER_ACCEPT 9
 
 #endif

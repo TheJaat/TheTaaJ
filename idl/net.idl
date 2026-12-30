@@ -318,6 +318,15 @@ reply AcceptMany
     accept: u8
     count: u8
 
+# On a listener's channel, from the program (net-fast-5): another listener of the same port, as SO_REUSEPORT's, the new channel's other end the handle. The port's connections are shared among its listeners. The new channel's first message is the answer: `[OK]`, or NO_ROOM. `share` is always 2 (LISTENER_SHARE).
+reply Share
+    share: u8
+    handle listener
+
+# On a ringed listener's channel, from the program (net-fast-5): from now on each connection is handed over once its first bytes or its end have come, or DEFER_MS after it was made, as Linux's TCP_DEFER_ACCEPT. `defer` is always 3 (LISTENER_DEFER).
+reply Defer
+    defer: u8
+
 # On a ringed listener's channel, to the program (net-fast-4): as Connection, with the connection's rings.
 reply ConnectionRinged
     address: u32

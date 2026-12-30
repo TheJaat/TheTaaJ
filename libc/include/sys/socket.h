@@ -87,6 +87,9 @@ struct sockaddr_storage {
  * refused by setsockopt and getsockopt (ENOPROTOOPT) - close here never
  * waits. */
 #define SO_LINGER 13
+/* Several of this program's sockets listening on one port, each set so
+ * before bind: the port's connections shared among them (net-fast-5). */
+#define SO_REUSEPORT 15
 /* getsockopt's answers (J15): the error a connection ended with (here
  * always 0: each call already says its own) and the socket's type. */
 #define SO_ERROR 4

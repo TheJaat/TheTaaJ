@@ -121,6 +121,12 @@ const IPPROTO_TCP: c_int = 6;
 const IPPROTO_UDP: c_int = 17;
 const SOL_SOCKET: c_int = 1;
 const SO_REUSEADDR: c_int = 2;
+/// Linux's SO_REUSEPORT (net-fast-5): several sockets of this program
+/// listening on one port, its connections shared among them.
+const SO_REUSEPORT: c_int = 15;
+/// Linux's TCP_DEFER_ACCEPT (net-fast-5): a connection accepted once its
+/// first bytes have come.
+const TCP_DEFER_ACCEPT: c_int = 9;
 const SO_TYPE: c_int = 3;
 const SO_ERROR: c_int = 4;
 const SO_SNDBUF: c_int = 7;
@@ -165,6 +171,15 @@ pub struct Socket {
     /// said back as set - CPython's tests refuse a socket that says 1
     /// where they set nothing (support.socket_helper.bind_port).
     reuse: bool,
+    /// SO_REUSEPORT as set (net-fast-5): bound to a port another of this
+    /// program's sockets with it set listens on, it shares that one's
+    /// connections (taaj::net's `TcpListener::share`) rather than hear
+    /// EADDRINUSE.
+    reuse_port: bool,
+    /// TCP_DEFER_ACCEPT set (net-fast-5): its listener hands connections
+    /// over with their first bytes (`TcpListener::defer`). Linux's
+    /// seconds are not kept: abi::net::DEFER_MS.
+    defer: bool,
     /// SO_SNDBUF and SO_RCVBUF as the program set them (k264-5): kept
     /// and said back, as a hint is - Linux too takes them as one and
     /// sizes its queues itself; here the service sizes its rings (they
@@ -262,7 +277,7 @@ pub struct Readiness {
 
 impl Socket {
     fn new(is: Is, nonblocking: bool, six: bool) -> Socket {
-        Socket { is, nonblocking, six, at: None, reuse: false, buffers: [BUFFER_FIRST; 2], error: 0, answered: None, unix: Unix::default() }
+        Socket { is, nonblocking, six, at: None, reuse: false, reuse_port: false, defer: false, buffers: [BUFFER_FIRST; 2], error: 0, answered: None, unix: Unix::default() }
     }
 
     /// `read` on this socket.
@@ -758,6 +773,67 @@ fn udp_bind(port: u16, six: bool) -> Result<UdpSocket, c_int> {
     }
 }
 
+/// A listener for `port` (k264-5's bind and listen), made for a socket
+/// with SO_REUSEPORT and TCP_DEFER_ACCEPT as `socket` has them
+/// (net-fast-5): if the port is in use and SO_REUSEPORT is set, a share
+/// of another socket's listener of the port, of this program's, that
+/// has it set too - as Linux lets sockets of one user share a port.
+/// `others` are the program's other sockets, gathered by the caller
+/// before it locked `socket` (`other_sockets`: the table's lock is never
+/// taken under a socket's, as fcntl takes them the other way); each is
+/// looked at only if free - one in its own bind or listen is not
+/// listening yet - a few times over, and let go of before the share is
+/// asked for.
+fn listener_for(socket: &Socket, others: &[Shared<Socket>], port: u16) -> Result<Result<TcpListener, NetError>, c_int> {
+    let net = net()?;
+    let six = socket.six;
+    let made = if six { net.tcp_listen6(port) } else { net.tcp_listen(port) };
+    let made = match made {
+        Err(NetError::Refused(abi::net::IN_USE)) if socket.reuse_port && port != 0 => {
+            let sharer = (0..8).find_map(|tries| {
+                if tries > 0 {
+                    taaj::yield_now();
+                }
+                others.iter().find_map(|other| {
+                    let other = other.try_lock()?;
+                    match &other.is {
+                        Is::Bound { listener, .. } | Is::Listening(listener) if other.reuse_port && other.six == six && listener.port() == port => Some(listener.sharer()),
+                        _ => None,
+                    }
+                })
+            });
+            // (Refused by a service from before net-fast-5: in use.)
+            match sharer.map(taaj::net::Sharer::share) {
+                Some(Ok(listener)) => Ok(listener),
+                Some(Err(NetError::Refused(abi::net::BAD_REQUEST))) | None => Err(NetError::Refused(abi::net::IN_USE)),
+                Some(Err(error)) => Err(error),
+            }
+        }
+        made => made,
+    };
+    Ok(made.and_then(|listener| {
+        if socket.defer {
+            listener.defer()?;
+        }
+        Ok(listener)
+    }))
+}
+
+/// The program's sockets other than `me` (net-fast-5: SO_REUSEPORT's
+/// `listener_for`), taken under the table's lock alone; none for a
+/// socket without SO_REUSEPORT.
+fn other_sockets(me: &Shared<Socket>) -> alloc::vec::Vec<Shared<Socket>> {
+    if !me.lock().reuse_port {
+        return alloc::vec::Vec::new();
+    }
+    with(|state| {
+        state.table.iter().flatten().filter_map(|open| match open {
+            Open::Socket(other) if !Arc::ptr_eq(other, me) => Some(other.clone()),
+            _ => None,
+        }).collect()
+    })
+}
+
 /// The socket behind descriptor `fd`, or why there is none: taken out
 /// of the table, which is let go again before the socket is used.
 fn socket_of(fd: c_int) -> Result<Shared<Socket>, c_int> {
@@ -1022,11 +1098,12 @@ fn connect_wait(socket: &Shared<Socket>, answer: Handle) -> c_int {
 /// `address` must be null or point to `length` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint) -> c_int {
-    let socket = match socket_of(fd) {
+    let me = match socket_of(fd) {
         Ok(socket) => socket,
         Err(code) => return fail(code),
     };
-    let mut socket = socket.lock();
+    let others = other_sockets(&me);
+    let mut socket = me.lock();
     if matches!(socket.is, Is::Unnamed { .. } | Is::UnixBound { .. }) {
         // SAFETY: the caller's promise.
         return match unsafe { unix_bind(&mut socket, address, length) } {
@@ -1052,7 +1129,7 @@ pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint)
         },
         // A stream socket's listener made now (k264-5): the port is
         // taken (EADDRINUSE here, as Linux says it), and known.
-        Is::Fresh { port: 0, datagram: false } => match net().map(|net| if six { net.tcp_listen6(port) } else { net.tcp_listen(port) }) {
+        Is::Fresh { port: 0, datagram: false } => match listener_for(&socket, &others, port) {
             Ok(Ok(listener)) => {
                 socket.is = Is::Bound { listener, asked: port };
                 0
@@ -1085,11 +1162,12 @@ fn this_machine(to: Ip) -> Ip {
 /// port of the service's choosing, which getsockname tells.)
 #[no_mangle]
 pub extern "C" fn listen(fd: c_int, _backlog: c_int) -> c_int {
-    let socket = match socket_of(fd) {
+    let me = match socket_of(fd) {
         Ok(socket) => socket,
         Err(code) => return fail(code),
     };
-    let mut socket = socket.lock();
+    let others = other_sockets(&me);
+    let mut socket = me.lock();
     // A named AF_UNIX socket (unix-named-1): connections taken from its
     // port from now on.
     if let Is::UnixBound { listening, .. } = &mut socket.is {
@@ -1114,8 +1192,7 @@ pub extern "C" fn listen(fd: c_int, _backlog: c_int) -> c_int {
         Is::Unnamed { kind: SOCK_STREAM | SOCK_SEQPACKET } => return fail(EINVAL),
         Is::Fresh { .. } | Is::Datagram { .. } | Is::Unnamed { .. } => return fail(EOPNOTSUPP),
     };
-    let six = socket.six;
-    let listener = match net().map(|net| if six { net.tcp_listen6(port) } else { net.tcp_listen(port) }) {
+    let listener = match listener_for(&socket, &others, port) {
         Ok(Ok(listener)) => listener,
         Ok(Err(error)) => return fail(reason(error)),
         Err(code) => return fail(code),
@@ -1607,6 +1684,30 @@ pub extern "C" fn setsockopt(fd: c_int, level: c_int, option: c_int, value: *con
             socket.lock().reuse = unsafe { value.cast::<c_int>().read_unaligned() } != 0;
             0
         }
+        // (net-fast-5) Kept, for the next bind or listen; TCP_DEFER_ACCEPT
+        // on a socket listening already is said to its listener now.
+        Ok(socket) if (level, option) == (SOL_SOCKET, SO_REUSEPORT) || ((level, option) == (IPPROTO_TCP, TCP_DEFER_ACCEPT) && !is_datagram(&socket.lock())) => {
+            if value.is_null() || (length as usize) < core::mem::size_of::<c_int>() {
+                return fail(EINVAL);
+            }
+            // SAFETY: not null, and the caller's promise of `length`
+            // bytes, enough for an int.
+            let on = unsafe { value.cast::<c_int>().read_unaligned() } > 0;
+            let mut socket = socket.lock();
+            if option == SO_REUSEPORT {
+                socket.reuse_port = on;
+                return 0;
+            }
+            socket.defer = on;
+            if on {
+                if let Is::Bound { listener, .. } | Is::Listening(listener) = &socket.is {
+                    if let Err(error) = listener.defer() {
+                        return fail(reason(error));
+                    }
+                }
+            }
+            0
+        }
         Ok(socket) if level == SOL_SOCKET && (option == SO_SNDBUF || option == SO_RCVBUF) => {
             if value.is_null() || (length as usize) < core::mem::size_of::<c_int>() {
                 return fail(EINVAL);
@@ -1699,6 +1800,8 @@ pub unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, option: c_int, valu
                 }
             }
             (SOL_SOCKET, SO_REUSEADDR) => c_int::from(socket.reuse),
+            (SOL_SOCKET, SO_REUSEPORT) => c_int::from(socket.reuse_port),
+            (IPPROTO_TCP, TCP_DEFER_ACCEPT) if !datagram => c_int::from(socket.defer),
             (SOL_SOCKET, SO_SNDBUF) => socket.buffers[0],
             (SOL_SOCKET, SO_RCVBUF) => socket.buffers[1],
             (IPPROTO_TCP, TCP_NODELAY) if !datagram => 1,

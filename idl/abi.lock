@@ -1087,3 +1087,5 @@ net 1 Connector reply status:u8 &connector
 net 1 AcceptMany reply accept:u8 count:u8
 net 1 ConnectionRinged reply address:u32 port:u16 &connection &rings
 net 1 ConnectionRinged6 reply address_first:u64 address_last:u64 port:u16 &connection &rings
+net 1 Share reply share:u8 &listener
+net 1 Defer reply defer:u8
