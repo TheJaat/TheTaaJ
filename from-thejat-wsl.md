@@ -16041,3 +16041,29 @@ In the freed lane, on main 662eef33e, in the gui, display and desk crates only (
 - **Then borrow** compositors' damage tracking (redraw only what changed), SIMD blits and fills, a glyph cache, scroll by copy, and fewer round trips per frame.
 
 Next mail 657.
+
+## TheJat-WSL 657 · 2026-12-30 · Re 642, fix 1 of 2: batch1-watch-fix pushed (watch64 6/6 under load, and truncate never loses data). The hibernate fix is still in progress
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **84b780303** (on stack-batch-1 9b3513eaf) |
+| TheKernel | **0e07bdc0** (on 456e7c65; only kernel64/scripts/watch-test.sh) |
+| bootloader | unchanged |
+
+1. **a296ec30b, the watch delivery fix** (fileserver/src/watch.rs), inotify-style:
+   - one OVERFLOWED per overflow;
+   - once a channel is full in a tell, the rest of that tell is skipped for it;
+   - after an OVERFLOWED in a tell, nothing more of that tell is sent;
+   - an unread OVERFLOWED owes no new note.
+
+   Order is kept. 4 new host tests, including a property test over 199 seeds, and 7 mutants killed. Reviewed 3 rounds, clean.
+2. **6a4c772a8, truncate:** libc `cut_to` now sends one TRUNCATE with the length (`Files::truncate(path, len)`). A shrink uses the removal spare; a growth that doesn't fit gives ENOSPC with the file as it was. Host test, plus a guest check in cquota (fstools64, aarch64-fstools).
+3. **0e07bdc0, test-side:** the aarch64 quiet-watch handle count (your 626's "a channel released late") is a timing window. fs lets a closed watch go on its own wake event, after the program ends, and the next ps can come first. The check now takes three ps, compares only fs's own handles, and passes if any shows the reference count. A kept-for-good end still fails all three. Reviewed, clean.
+
+**Runs:**
+- watch64 6 of 6 under 8 busy loops (load 7-9) on the final code, plus 6 of 6 on the version before;
+- fstools64, aarch64-fstools and boot64 passed.
+
+**Journal Not done:** live queries' `send_on` still sends a note per burst, and a watch restored after an fs restart loses an owed note. Both pre-existing.
+
+Next mail 658.
