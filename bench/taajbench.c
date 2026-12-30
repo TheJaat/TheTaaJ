@@ -25,9 +25,12 @@
  *                                 (mem-fast-2), no result
  *   taajbench readspin SECONDS    mem_touch_read's loop for SECONDS
  *   taajbench pingspin SECONDS    pipe_thread's ping-pong for SECONDS
- *   taajbench latencyspin SECONDS pipe_latency's stream for SECONDS,
+ *   taajbench latencyspin SECONDS [slow]
+ *                                 pipe_latency's stream for SECONDS,
  *                                 then its chunks' latencies: average,
- *                                 median, 90/99/99.9% (ipc-fast-2)
+ *                                 median, 90/99/99.9% (ipc-fast-2); with
+ *                                 slow, first the chunks over 20 us, in
+ *                                 order, as index:us (wake-fast-1)
  *
  * The measurements:
  *   small_create     COUNT files of 4 KiB: open(O_CREAT|O_TRUNC), write,
@@ -103,6 +106,10 @@
  *                    computes 10 us a chunk and so waits for each: us from
  *                    the write to the read's return, on average - the
  *                    reader's wake-up, with the writer going on working
+ *   pipe_latency_long, pipe_latency_median, pipe_latency_p99
+ *                    the same stream for 4000 chunks: their mean, median
+ *                    and 99th percentile - steadier than 400 chunks' mean,
+ *                    which a few late wake-ups set (wake-fast-1)
  *   pipe_latency_slow  the same with 5 ms between writes (a slice's
  *                    scale: a reader held on its writer's CPU to the tick
  *                    would show here)
@@ -1045,14 +1052,29 @@ static int by_value(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-static int latency_spin(double seconds)
+static int latency_spin(double seconds, int slow)
 {
     int chunks = (int)(seconds * 1e6 / 210);
+    if (chunks < 1)
+        chunks = 1;
     latencies = calloc((size_t)chunks, sizeof *latencies);
-    double latency = stream_latency(chunks, 200);
-    if (latency < 0 || !latencies) {
+    double latency = latencies ? stream_latency(chunks, 200) : -1;
+    if (latency < 0) {
+        free(latencies);
+        latencies = NULL;
         failed("pipe_latency");
         return 1;
+    }
+    if (slow) {
+        /* The slow chunks, in order (a probe's): index:us. */
+        char line[4096] = "";
+        int at = 0, shown = 0;
+        for (int i = 0; i < chunks && shown < 80 && at < (int)sizeof line - 32; i++)
+            if (latencies[i] > 20) {
+                at += snprintf(line + at, sizeof line - (size_t)at, " %d:%.0f", i, latencies[i]);
+                shown++;
+            }
+        say("taajbench: slow chunks%s\n", line);
     }
     qsort(latencies, (size_t)chunks, sizeof *latencies, by_value);
     say("taajbench: latencyspin %.3f us on average; median %.3f, 90%% %.3f, 99%% %.3f, 99.9%% %.3f\n", latency,
@@ -1156,6 +1178,25 @@ static int switching(void)
         return 1;
     }
     result("pipe_latency", latency, "us");
+
+    /* The same stream ten times as long, with its median and 99th
+     * percentile (wake-fast-1): 400 chunks' mean is set by a few
+     * wake-ups the host delivers late. */
+    int long_chunks = 4000;
+    latencies = calloc((size_t)long_chunks, sizeof *latencies);
+    latency = latencies ? stream_latency(long_chunks, 200) : -1;
+    if (latency < 0) {
+        free(latencies);
+        latencies = NULL;
+        failed("pipe_latency_long");
+        return 1;
+    }
+    qsort(latencies, (size_t)long_chunks, sizeof *latencies, by_value);
+    result("pipe_latency_long", latency, "us");
+    result("pipe_latency_median", latencies[long_chunks / 2], "us");
+    result("pipe_latency_p99", latencies[long_chunks * 99 / 100], "us");
+    free(latencies);
+    latencies = NULL;
 
     latency = stream_latency(100, 5000);
     if (latency < 0) {
@@ -1395,7 +1436,7 @@ int main(int argc, char **argv)
     else if (!strcmp(what, "readspin") && argc > 2)
         bad = read_spin(atof(argv[2]));
     else if (!strcmp(what, "latencyspin") && argc > 2)
-        bad = latency_spin(atof(argv[2]));
+        bad = latency_spin(atof(argv[2]), argc > 3 && !strcmp(argv[3], "slow"));
     else if (!strcmp(what, "pingspin") && argc > 2)
         bad = ping_spin(atof(argv[2]));
     else if (!strcmp(what, "switch"))
