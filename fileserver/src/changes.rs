@@ -2255,18 +2255,22 @@ mod tests {
         kept.keep("x", 0, 0, Status::DiskError, &[]);
         assert!(kept.slots.is_empty(), "no table of slots for nothing");
         assert!(kept.answer(t, "x", 0).is_none());
-        // A refusal for another path in the same slot leaves the kept one.
+        // A refusal for another path in the same set leaves the kept one.
+        // (fs-meta-1 made the answers sets of WAYS, not one a slot;
+        // stack-batch-2 moved this test of changes-cover-1's to them.)
         let file = stat_payload(Kind::File, 1);
         kept.keep("p", 3, 0, Status::Ok, &file);
-        let slot = Answers::slot("p", 3);
-        // Another path, asked by the same STAT number, in the same slot.
+        let set = Answers::set("p", 3);
+        // Another path, asked by the same STAT number, in the same set.
         let number = 3;
-        let other = (0..).map(|n| format!("q{n}")).find(|path| Answers::slot(path, number) == slot).expect("a path in its slot");
+        let other = (0..).map(|n| format!("q{n}")).find(|path| Answers::set(path, number) == set).expect("a path in its set");
         kept.keep(&other, number, 0, Status::DiskError, &[]);
         assert!(kept.answer(t, "p", 3).is_some(), "another's refusal: what is kept stays");
-        // A newer answer for another path in the slot takes its place.
+        // A newer answer for another path in the set is kept beside it
+        // while the set has room (a full set lets go of its oldest:
+        // a_full_set_lets_go_of_its_oldest_answer).
         kept.keep(&other, number, 0, Status::NotFound, &[]);
-        assert!(kept.answer(t, "p", 3).is_none());
+        assert!(kept.answer(t, "p", 3).is_some());
         assert_eq!(kept.answer(t, &other, number), Some((Status::NotFound, &[][..])));
         // A file with no name (unlinked, still open) is kept: nothing else can change it.
         kept.keep("z", 0, 0, Status::Ok, &stat_payload(Kind::File, 0));
