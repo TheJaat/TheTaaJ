@@ -3898,7 +3898,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         match watching {
             Some((path, directory)) => {
                 let key = next_id();
-                let watcher = Watcher { channel: handles[1], path, directory, key, overflowed: false, view: nodes.view(node) };
+                let watcher = Watcher { channel: handles[1], path, directory, key, overflowed: false, told_overflowed: false, full: false, view: nodes.view(node) };
                 if let Some(hold) = service.hold.as_ref() {
                     hold.keep(&alloc::format!("watch.{key}"), &watcher.to_bytes(), &[handles[1]]);
                 }
