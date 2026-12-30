@@ -1440,7 +1440,12 @@ BOOT_TEST_DISK_BLOCKS = 8192
 # 48 MiB since full-1222: every program left about 3000 blocks, and the
 # 12.3 MB kernel needs about 3005 - satainstall64-test's "put: no free
 # blocks" (2026-12-20). keyring64 and aarch64-keyring put only pkg and fit.
-BOOT_PUT_DISK_BLOCKS = 12288
+# 64 MiB since stack-batch-2: the programs came to 31.5 MB (crypto-fast's
+# crypto at opt-level 3) and kernel.elf, which carries the boot's
+# programs, to 20.8 MB - about 7700 and 5100 blocks, past 12288: "put: no
+# free blocks" in handtest64, satainstall64, install64, stickinstall64
+# and ab64 (its full test, 2026-12-30).
+BOOT_PUT_DISK_BLOCKS = 16384
 # The least a test disk may have free once its files are on it, in 4 KiB
 # blocks (tools/disk-room.sh, checked where each disk is made and after
 # put-boot): 768 KiB. Measured on 2026-12-07: a new 12 MiB disk had 262
@@ -2088,7 +2093,11 @@ ESP_LABEL     = TAAJESP
 ESP_DIRS      = EFI EFI/BOOT kernel
 ESP64_KIB     = 32768
 ESP64_FILES   = $(UEFI_EFI)=EFI/BOOT/BOOTX64.EFI $(ISO64_DIR)/kernel/kernel.elf=kernel/kernel.elf $(KERNEL64_SIG)=kernel/kernel.elf.sig
-A64_ESP_KIB   = 32768
+# 48 MiB since stack-batch-2: the AArch64 Image, which carries the
+# programs, passed 16 MiB (16792801 bytes), and crashrec-test's second
+# kernel and netdebug-test's gdb-stub kernel (16813281) no longer fit
+# beside it in 32 MiB: mtools' "Disk full" (its full test, 2026-12-30).
+A64_ESP_KIB   = 49152
 A64_ESP_FILES = $(UEFI_A64_EFI)=EFI/BOOT/BOOTAA64.EFI $(KERNEL_A64_IMAGE)=kernel/Image $(KERNEL_A64_IMAGE).sig=kernel/Image.sig
 define esp-files
 	TZ=UTC0 mmd -i $(1) $(addprefix ::/,$(ESP_DIRS))
@@ -5623,8 +5632,9 @@ ifeq ($(HAVE_A64_UEFI),yes)
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(KERNEL_A64_IMAGE)
 	@rm -f $(A64_ESP_IMG)
 	@# 32 MiB: the kernel is 8.4 MB, and crashrec-test puts a second one
-	@# beside it - 16 no longer held two (m1-fixes-1). (The installer's,
-	@# the PC's, is 64 MiB since j102-kernel-1.)
+	@# beside it - 16 no longer held two (m1-fixes-1). 48 MiB since
+	@# stack-batch-2 (A64_ESP_KIB). (The installer's, the PC's, is 64 MiB
+	@# since j102-kernel-1.)
 	$(MKFS_FAT) -C -n $(ESP_LABEL) $(A64_ESP_IMG) $(A64_ESP_KIB) >/dev/null
 	$(call esp-files,$(A64_ESP_IMG),$(A64_ESP_FILES))
 else
@@ -6183,6 +6193,9 @@ rustlate-aarch64: rusthello-dyn-aarch64
 # x86_64's disk is 64 MiB (16384 blocks), not BOOT_TEST_DISK_BLOCKS: its
 # 142 signed programs and the three packages no longer fit in 32 MiB
 # (stack-night-2's full test: "put: no free blocks" for rusthello).
+# AArch64's too since stack-batch-2: its programs grew past the room the
+# three packages and rustlate need ("cannot put rustlate on the disk",
+# its full test, 2026-12-30).
 std64-test aarch64-std-test: TEST_LIBC_PACKAGE = yes
 std64-test: iso64 cprogs64 tfstool-rs rusthello64 rusthello-dyn64 cxx-package64 rustlate64
 	$(call make-test-disk,$(STD64_LOG).disk,16384)
@@ -6197,7 +6210,7 @@ std64-test: iso64 cprogs64 tfstool-rs rusthello64 rusthello-dyn64 cxx-package64 
 aarch64-std-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs rusthello-aarch64 rusthello-dyn-aarch64 cxx-package-aarch64 rustlate-aarch64
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(STD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS))
+	$(call make-test-disk-from,$(STD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),16384)
 	$(call put-store-package,$(STD_A64_LOG).disk,$(LIBUNWIND_PKG_A64),libunwind)
 	$(call put-store-package,$(STD_A64_LOG).disk,$(RUST_STD_PKG_A64),rust-std)
 	$(call put-store-package,$(STD_A64_LOG).disk,$(RUST_LATE_PKG_A64),rust-late)
