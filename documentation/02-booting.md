@@ -1799,6 +1799,13 @@ They showed where user space waits on a boot with `selftest=quick`:
 - The terminal's first frame waits for settingsd (its kept zoom and panes). settingsd waits for the file service's mount. And the shell waits for the file service (its private roots, its history). So the disk, the file service, the log service, settingsd, swapd and the shell are now started before the screen's driver and the other services that read the disk at their start. Their requests are then first in the file service's queue.
 - The CPUs are busy the whole time: the 8250 alone costs about a VM exit per byte. So the file service, settingsd and the display have `weight 400`, four times a service's share while others are busy. This is systemd's StartupCPUWeight, but kept.
 
+**The kernel's programs, packed (boot-fast-2).** The loader reads the whole kernel in one call, so its time is the file's size: about 18 MB a second from a CD through the firmware. 16.5 MB of the PC's kernel was the programs it carries.
+- `tools/lz4pack.c` packs each into an LZ4 block (`build/packed64`). The kernel, built with its feature `packed-programs`, includes those, and the file goes from 19.4 to 12.1 MB.
+- A program is unpacked once a boot, at its first start (`kernel64/src/lz4.rs`, about 2 GB a second). It goes into a sealed memory object that later starts share, as programs from the disk share their files' pages.
+- A quick boot also leaves the timer's wiring checks and a display's screens' budget to the tests' boots, which run everything.
+
+Together the kernel's first line comes about 0.4 s earlier, and init about 100 ms earlier after it.
+
 **On AArch64** (entry 294), the kernel gets no `TaajBootInfo`, only a **device tree**: a data structure describing the hardware, which every AArch64 kernel reads. A command line goes where every AArch64 kernel looks for one, the tree's `/chosen` node, property `bootargs`. The AArch64 loader uses the same `menu.h`:
 
 `bootloader/src/boot/uefi/aarch64.c:1-22`

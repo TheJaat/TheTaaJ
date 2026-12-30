@@ -1843,9 +1843,25 @@ user-files-check: | $(BUILD_DIR)
 	    || { cat $(CURDIR)/$(BUILD_DIR)/user-files-check.log; cargo test --release -q --test user_files; exit 1; }
 
 # User programs come first: the kernel embeds them (kernel/kernel64/src/programs.rs).
-user64: $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a user-files-check
+# Packed (boot-fast-2): the loader reads the whole kernel from the boot
+# medium, 16 MiB of it programs, about 18 MB a second from a CD; packed,
+# half. tools/lz4pack.c writes build/packed64/NAME for each program
+# programs.rs names with `program!` (the ones it carries packed; those
+# with `raw_program!` are not), and rewrites only those that changed;
+# a name with no program built (another CPU's) has none, nor a stale one.
+# Only the kernel64 build uses them (its feature `packed-programs`), and
+# TheTaaJ's own build the same way (tools/selfbuild-driver.py).
+LZ4PACK          = $(BUILD_DIR)/tools/lz4pack
+PACKED64_DIR     = $(BUILD_DIR)/packed64
+USER64_RELEASE   = user/target/x86_64-unknown-none-hardfloat/release
+PACKED64_NAMES   = $(shell sed -n 's/.*[^_a-z]program!("\([a-z0-9_-]*\)").*/\1/p' $(KERNEL64_DIR)/src/programs.rs | sort -u)
+$(LZ4PACK): tools/lz4pack.c
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -O2 -Wall -Wextra -o $@ $<
+user64: $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a user-files-check $(LZ4PACK)
 	@echo "Building the user programs..."
 	cd user && $(USER_CARGO) build --release
+	@$(LZ4PACK) $(PACKED64_DIR) $(USER64_RELEASE) $(PACKED64_NAMES)
 
 # libc.a is built again only when something it is made of is newer than
 # its last build (FILE.stamp): the Rust half (cargo decides that), the C
@@ -2010,7 +2026,7 @@ endif
 KERNEL64_FEATURES ?=
 kernel64: user64
 	@echo "Building the 64-bit kernel..."
-	cd $(KERNEL64_DIR) && cargo build --release $(if $(KERNEL64_FEATURES),--features $(KERNEL64_FEATURES))
+	cd $(KERNEL64_DIR) && cargo build --release --features packed-programs $(if $(KERNEL64_FEATURES),--features $(KERNEL64_FEATURES))
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL64_DIR)/target/x86_64-unknown-none/release/kernel64
 
 # The kernel's signature (K107): TheTaaJBoot checks every kernel it
@@ -8892,6 +8908,7 @@ define self-build-driver-spec
 	   echo '== kernel-image'; echo $(11); \
 	   echo '== disk-dir'; echo $(SELF_BUILD_IN_TREE)/$(14); \
 	   echo '== disk-programs'; printf '%s\n' $(DISK_PROGRAMS); echo '== disk-c-programs'; printf '%s\n' $(15); \
+	   echo '== packed-dir'; $(if $(16),echo $(16);) echo '== packed-names'; $(if $(17),printf '%s\n' $(17);) \
 	 } > $(SELF_BUILD_SCRIPTS)/driver-$(1).spec
 	@python3 -I tools/selfbuild-driver.py $(SELF_BUILD_SCRIPTS)/driver-$(1).spec $(SELF_BUILD_SCRIPTS)/self-build-$(1).sh \
 	    $(SELF_BUILD_SCRIPTS)/self-build-$(1).outputs
@@ -8949,7 +8966,7 @@ self-build-scripts: user64 cprogs64 user-aarch64 cprogs-aarch64 selfbuild-libc-s
 	@# AArch64's, user-aarch64's --bin list (USER_A64_BINS).
 	@for f in $(USER_BIN)/*; do case $${f##*/} in *.*) ;; *) if [ -f "$$f" ] && [ -x "$$f" ]; then echo $${f##*/}; fi;; esac; done \
 	    > $(SELF_BUILD_SCRIPTS)/user-programs-x86_64
-	$(call self-build-driver-spec,x86_64,$(KERNEL_STRIP_FLAGS),build --release,$(USER_BIN),$$(cat $(SELF_BUILD_SCRIPTS)/user-programs-x86_64),build --release $(if $(KERNEL64_FEATURES),--features $(KERNEL64_FEATURES)),$(KERNEL64_ELF),$(TAAJ_CFLAGS),$(TAAJ_LDFLAGS),$(C_BIN),$(ISO64_DIR)/kernel/kernel.elf,$(ISO64_DIR),$(STAGE1_BIN) $(STAGE2_BIN),disk,$(C_PROGRAMS))
+	$(call self-build-driver-spec,x86_64,$(KERNEL_STRIP_FLAGS),build --release,$(USER_BIN),$$(cat $(SELF_BUILD_SCRIPTS)/user-programs-x86_64),build --release --features packed-programs $(if $(KERNEL64_FEATURES),--features $(KERNEL64_FEATURES)),$(KERNEL64_ELF),$(TAAJ_CFLAGS),$(TAAJ_LDFLAGS),$(C_BIN),$(ISO64_DIR)/kernel/kernel.elf,$(ISO64_DIR),$(STAGE1_BIN) $(STAGE2_BIN),disk,$(C_PROGRAMS),$(PACKED64_DIR),$(PACKED64_NAMES))
 	$(call self-build-driver-spec,aarch64,$(KERNEL_A64_IMAGE_FLAGS),build --release --target $(USER_A64_TARGET) $(addprefix --bin ,$(USER_A64_BINS)),$(A64_USER_BIN),$(USER_A64_BINS),build --release --target $(KERNEL_A64_TARGET),$(KERNEL_A64_ELF),$(TAAJ_A64_CFLAGS),$(TAAJ_A64_LDFLAGS),$(C_A64_BIN),$(KERNEL_A64_IMAGE),,,disk-aarch64,$(C_A64_PROGRAMS))
 
 # The driver run on the host first (tools/self-build-plan-test.sh): keys

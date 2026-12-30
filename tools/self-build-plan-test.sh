@@ -37,9 +37,9 @@
 #   name may reach a crate's hash, and this shows none does).
 #   Linked by ld.lld 23.1.5, as TheTaaJ's rust-lld is.
 # - The programs the build makes for TheTaaJ and runs (kernel-sign, the
-#   revision tool, fill-symbols): built by the script as on TheTaaJ, and
+#   revision tool, fill-symbols, lz4pack): built by the script as on TheTaaJ, and
 #   run as the host's builds of the same sources (KERNEL_SIGN, REVISION,
-#   FILL_SYMBOLS), since a TheTaaJ program does not run here. tfstool,
+#   FILL_SYMBOLS, LZ4PACK), since a TheTaaJ program does not run here. tfstool,
 #   pkgtool, esptool, mkiso and rustc-remap (the rustc wrapper) likewise.
 #
 # Keys: a kernel key and a package signing key made for this run
@@ -124,6 +124,7 @@ ln -s "$ESPTOOL" "$BIN/esptool"
 ln -s "$MKISO" "$BIN/mkiso"
 ln -s "$RUSTC_REMAP" "$BIN/rustc-remap"
 "$HOST_CC" -std=c11 -O2 -Wall -Wextra -Werror "$ROOT/tools/fill-symbols.c" -o "$WORK/fill-symbols" || fail "fill-symbols.c did not build for the host"
+"$HOST_CC" -std=c11 -O2 -Wall -Wextra -Werror "$ROOT/tools/lz4pack.c" -o "$WORK/lz4pack" || fail "lz4pack.c did not build for the host"
 REAL_RUSTC=$SYSROOT/bin/rustc
 cat > "$BIN/rustc" <<EOF
 #!/bin/sh
@@ -151,7 +152,7 @@ chmod +x "$BIN/rustc" "$BIN/cargo"
 # environment: what it needs it says itself (the stamps, CARGO_HOME).
 echo "  the driver in $PLACE/tree, by TheTaaJ's sh language (taaj-sh-host)"
 (cd "$PLACE/tree" && env -i HOME="$HOME" PATH="$BIN:/usr/bin:/bin" RUSTC="$BIN/rustc" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
-    KERNEL_SIGN="$KERNEL_SIGN" REVISION="$REVISION" FILL_SYMBOLS="$WORK/fill-symbols" \
+    KERNEL_SIGN="$KERNEL_SIGN" REVISION="$REVISION" FILL_SYMBOLS="$WORK/fill-symbols" LZ4PACK="$WORK/lz4pack" \
     "$SH_HOST" build/selfbuild/self-build/self-build-$ARCH.sh) > "$WORK/build.txt" 2>&1 \
     || fail "the driver stopped: $(grep -av '^ *\(CC\|Compiling\) ' "$WORK/build.txt" | tail -3 | tr '\n' ' ') (all of it: $WORK/build.txt)"
 grep -aq '^== self-build: done' "$WORK/build.txt" || fail "the driver did not say it was done ($WORK/build.txt)"

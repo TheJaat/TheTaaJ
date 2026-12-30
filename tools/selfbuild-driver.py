@@ -27,7 +27,9 @@ kernel-key for the same reason. So:
   1. crypto's audited C (tools/crypto-c.sh's script, buildrs-1);
   2. user/'s Rust programs (cargo, as make user64; the kernel holds 70);
   3. libc.a and the C programs (selfbuild-2's script);
-  4. the kernel (cargo, as make kernel64), and its symbols written into
+  4. the kernel (cargo, as make kernel64) - on the PC its programs
+     packed first (tools/lz4pack.c, built here for TheTaaJ, as make's
+     user64 packs them; boot-fast-2) - and its symbols written into
      it - tools/fill-symbols.c, built here first for TheTaaJ, reading
      llvm-nm's listing (make runs kernel64/scripts/fill-symbols.py);
   5. the image's kernel: llvm-objcopy --strip-debug (image-strip-1),
@@ -81,9 +83,10 @@ SECTIONS = ("arch", "kernel-objcopy", "stamps", "place", "cargo-home", "remap-fi
             "kernel-elf", "taaj-cflags", "taaj-ldflags", "libc", "crypto-script", "crypto-archive", "libc-script",
             "libc-outputs", "sign-script", "sign-outputs", "loaders-script", "loaders-outputs", "image-script",
             "image-outputs", "iso-dir", "iso-files", "kernel-image", "disk-dir", "disk-programs", "disk-c-programs",
-            "c-bin")
-# Sections that may be empty: AArch64 has no ISO.
-MAY_BE_EMPTY = ("iso-dir", "iso-files")
+            "c-bin", "packed-dir", "packed-names")
+# Sections that may be empty: AArch64 has no ISO, and carries its
+# programs as built (no packed-dir, packed-names).
+MAY_BE_EMPTY = ("iso-dir", "iso-files", "packed-dir", "packed-names")
 ARCHES = ("x86_64", "aarch64")
 OUT = "out"
 TOOLS = "build/selfbuild/tools"
@@ -169,6 +172,14 @@ def main():
     iso_dir = in_tree(one(spec, "iso-dir")) if spec["iso-dir"] else None
     if bool(iso_dir) != bool(spec["iso-files"]):
         fail("iso-dir and iso-files are given together (the PC's ISO) or neither (AArch64)")
+    # The PC's programs packed for its kernel (boot-fast-2): where, and
+    # programs.rs's names; both or neither.
+    packed_dir = in_tree(one(spec, "packed-dir")) if spec["packed-dir"] else None
+    if bool(packed_dir) != bool(spec["packed-names"]):
+        fail("packed-dir and packed-names are given together (the PC's kernel) or neither (AArch64)")
+    for name in spec["packed-names"]:
+        if not re.fullmatch(r"[A-Za-z0-9_+-]+", name):
+            fail(f"not a program's name: {name!r}")
     for flag in spec["kernel-objcopy"]:
         if not re.fullmatch(r"-[-A-Za-z0-9=]+|binary", flag):
             fail(f"not an llvm-objcopy flag the driver expects: {flag!r}")
@@ -217,6 +228,8 @@ def main():
     say("TFSTOOL=${TFSTOOL:-tfstool}")
     say("PKGTOOL=${PKGTOOL:-pkgtool}")
     say(f"FILL_SYMBOLS=${{FILL_SYMBOLS:-{TOOLS}/fill-symbols}}")
+    if packed_dir:
+        say(f"LZ4PACK=${{LZ4PACK:-{TOOLS}/lz4pack}}")
     say('md() { [ -d "$1" ] || mkdir "$1"; }')
     say("")
     say("# The tree's stamps (make selfbuild-stamps): what make asks git for -")
@@ -255,11 +268,18 @@ def main():
 
     say("")
     say("echo '== self-build: 4 kernel =='")
+    directory(TOOLS)
+    if packed_dir:
+        # The programs packed for it, as make's user64 does (boot-fast-2):
+        # tools/lz4pack.c built for TheTaaJ, as fill-symbols is below.
+        say(f"$CLANG {q(spec['taaj-cflags'])} -c tools/lz4pack.c -o {TOOLS}/lz4pack.o")
+        say(f"$LLD {q(spec['taaj-ldflags'])} {TOOLS}/lz4pack.o {shlex.quote(libc)} -o {TOOLS}/lz4pack")
+        directory(packed_dir)
+        say(f"$LZ4PACK {packed_dir} {user_bin} {q(spec['packed-names'])}")
     say(f"cd {kernel_dir}")
     say(f"$CARGO {q(spec['kernel-cargo'])} $CARGO_FLAGS")
     say(f"cd {up(kernel_dir)}")
     # fill-symbols for TheTaaJ, as the C programs are built (cprogs64).
-    directory(TOOLS)
     say(f"$CLANG {q(spec['taaj-cflags'])} -c tools/fill-symbols.c -o {TOOLS}/fill-symbols.o")
     say(f"$LLD {q(spec['taaj-ldflags'])} {TOOLS}/fill-symbols.o {shlex.quote(libc)} -o {TOOLS}/fill-symbols")
     say(f"$NM -C --defined-only -n {kernel_elf} > build/selfbuild/kernel64.nm")
