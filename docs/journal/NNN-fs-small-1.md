@@ -33,6 +33,8 @@ New loop modes in taajbench do what the rows do, a file at a time over SMALL_COU
    - A directory put there between the look and the removal can no longer be removed by unlink, nor a file by rmdir.
    - The errors are as before: EISDIR, ENOTDIR, ENOENT, EBUSY for rmdir of a mount and EISDIR for unlink of one.
    - Both bits together are BadRequest. `writeback::judge_logged` holds a REMOVE with either bit as it holds a plain one (`protocol::remove_held`); with REMOVE_COMMIT or REMOVE_WIPED it is still on the disk first.
+   - **Asked as a request of its own, REMOVE_KIND (op 122, idl's RemoveKind),** laid out as REMOVE. A service from before this branch would take the bits on a plain REMOVE as a plain removal. A new libc meets such a service during an update: programs are installed before the service restarts, and statically linked programs from a newer build run anywhere. There it would have removed a directory that unlink was asked to remove. Such a service refuses REMOVE_KIND as it refuses any request it does not know (BadRequest). The client (`Files::remove_kind`, `fileserver::remove_kinded`) then looks and removes as before (an lstat, then a plain REMOVE), checks the kind itself, and remembers the channel for 10 s, so later removals there skip the refused request. That memory is only tried, never waited for, since unlink may be called from a signal handler. Against a service that knows REMOVE_KIND, a removal is still one request.
+   - The service turns each REMOVE_KIND into the REMOVE it asks for as soon as it receives it (`protocol::take_kind`, after `take_here`). Every check of a change (read-only channels, views, the intent log, the changes table, socket ports) therefore sees a REMOVE. One that reached `Nodes` untaken would be refused, never acted on as a plain removal.
 3. **A close with no locks walks nothing.** `Locks::release` returns at once when no lock is held and none is waited for, after dropping the node's keys. The walk was only to tell which file each lock's node is open on.
 4. The intent log no longer writes a REMOVE's or TRUNCATE's empty data, one memory write fewer each.
 
@@ -77,17 +79,22 @@ small_create_nosync: the second set's medians differ by 3 us within overlapping 
 ## Bugs
 
 1. **unlink and rmdir checked nothing in the running service** (found by the independent review, fixed before any boot finished). The first version put the REMOVE_FILE/REMOVE_DIRECTORY check in `answer_request`, but the service answers a REMOVE in `Nodes::dispatch` → `Nodes::remove`, which never reads the request's number. The host tests called `answer_request` directly, so they passed. With libc's lstat gone, `unlink` of an empty directory would have removed it, and `rmdir` of a file would have removed the file. The check is now `remove_checked`, called by both paths, and in `Nodes::remove` it comes before an open file is set aside. Test: `the_services_remove_checks_the_kind_asked`, through `Nodes`, on the disk and in memory. clib's new checks would have caught it on boot64-test.
-2. **The first profile run never ran**: it waited on the perf lock behind another lane's bench, then was stopped by hand before any boot when the host was asked quiet.
-3. **A host timing test overlapped the first A/B set** (a cargo build during two of the new image's runs): that set's small_create_nosync went to 220 us. The second set, with nothing else of this lane running, is the table.
+2. **A new libc with an older file service would have removed directories** (found at the coordinator's review of the finished branch). The first version sent the bits on a plain REMOVE, which a service from before ignores. Fixed with REMOVE_KIND above. Test: `a_client_looks_first_on_a_service_from_before_remove_kind` simulates the older service (a request byte nobody is given gets BadRequest, and nothing is removed). It shows the look-then-remove path gives IsDirectory, NotDirectory and NotFound, removes nothing of the wrong kind, and stops asking once the service is known to be older.
+   - The same round found that the first version had changed the generated `protocols/src/files.rs` by hand, not `idl/files.idl`. The protocol files are now generated from idl/ (`make idl`; `make idl-check` passes).
+3. **The first profile run never ran**: it waited on the perf lock behind another lane's bench, then was stopped by hand before any boot when the host was asked quiet.
+4. **A host timing test overlapped the first A/B set** (a cargo build during two of the new image's runs): that set's small_create_nosync went to 220 us. The second set, with nothing else of this lane running, is the table.
 
 ## Tests
 
-- fileserver, `cargo test --release`: 436 lib tests and the integration tests pass. New:
+- fileserver, `cargo test --release`: 439 lib tests and the integration tests pass. New:
   - `removes_only_the_kind_asked_in_memory` and `_on_disk`: each bit's refusal, nothing removed, BadRequest for both, NotFound, a path through a file as a look says, NotEmpty, ReadOnly, the removal with REMOVE_COMMIT, and on TaajFS a symbolic link to a directory removed by unlink and refused by rmdir;
   - `only_plain_and_kind_checked_removals_may_be_held`;
   - `stat_first_is_stat_all_then_a_whole_read`: TaajFS's one walk against two looks, for files small, a page, too big and empty, a directory, a file in one, a symbolic link, a file with two names, names not there, through a file, the root, a bad name, `.clones` and paths in a clone, with room for 4096, 5, 4 and 0 bytes;
   - `an_opens_stat_is_what_a_stat_after_it_says`: an open's STAT and FIRST's bytes against a STAT and a read after it, for opens to read, to write, to make, to empty, of a directory, on TaajFS and in memory;
   - judge_logged's asserts for both bits, with and without REMOVE_COMMIT and a log;
+  - `removes_only_the_kind_asked_*` run with REMOVE_KIND as well as with the bits on REMOVE;
+  - `a_remove_kind_is_served_as_its_remove` (`take_kind`: its byte, neither bit refused, other messages and short ones left alone), `a_remove_kind_is_a_remove_to_a_view_and_refused_untaken`, `a_client_looks_first_on_a_service_from_before_remove_kind`;
+  - viewescape (viewescape64) now also sends REMOVE_KIND, with each kind, neither, and both;
   - `the_services_remove_checks_the_kind_asked`: the same checks through `Nodes`, and rmdir of an open file refused without setting it aside;
   - from the mutants' survivors: `an_open_reads_only_for_first_and_carries_only_a_whole_read` (no read without FIRST; a short read carries nothing, in `stat_then_read` or the open), `first_carries_nothing_through_a_view_and_a_name_too_long_is_refused`, and in locks.rs `a_close_with_nothing_held_forgets_its_keys`.
 - taajfs, `cargo test --release`: 523 lib tests and the crash and integration tests pass.
@@ -98,12 +105,19 @@ small_create_nosync: the second set's medians differ by 3 us within overlapping 
   - TaajFS's whole-read rule: a consistent volume never reads short;
   - `DiskStore::stat_first`'s `check(path)`: one walk and two looks refuse such paths alike, as the comparison test shows;
   - `release`'s `waiting.is_empty()`: nothing waits while nothing is held.
-  The review's fix: both of its mutants are killed.
+  The review's fix: both of its mutants are killed. REMOVE_KIND's: 8, all killed. One survived until the fall-back's test covered a symbolic link and a socket under rmdir.
 - Review: an independent reviewer read the whole diff. Round 1 found the REMOVE bug above, plus two of the bench's nits: files left after a failed loop, and smallreadsplit missing from the usage line. Both are fixed. Round 2 was clean, including every other REMOVE path in the service: rings, views, twins, mounts, replay and remove_wiped.
+  - REMOVE_KIND was reviewed on its own (a new reviewer).
+    - Round 1 found that the client's memory of older services took a lock that a signal handler's unlink could wait on forever. It is now only tried, never waited on.
+    - The same round asked for an expiry, no duplicate entries, and sharing with the `Files` that libc's *at calls make. All three are done.
+    - It also found that a REMOVE_KIND carrying any other bit was taken quietly; such a request is now refused.
+    - It also asked for tests of the mark to answer in place, a name length past the end, the read-only root, and an untaken request through a view. These were added.
+    - Round 2 was clean.
 
 ## Testing note
 
-- Boots on the last commit, all passed:
+- Boots on the last commit (REMOVE_KIND), all passed: boot64-test (clib 966 of 966), fstools64-test, viewescape64-test (184533 probes, REMOVE_KIND among them, 0 escapes).
+- Boots on the commit before REMOVE_KIND, all passed:
   - boot64-test (clib: 966 checks, all passed, the new unlink and rmdir ones among them), fstools64-test, crashrec64-test, kill64-test, diskfail64-test, fsbench64-test, pages64-test;
   - faults64 with FAULTS_KINDS=cache,lies,power,service: 20 of 20 runs recovered.
 - A first boot batch ran on the commit before the review's fix and was stopped during boot64-test. None of its results are counted.
