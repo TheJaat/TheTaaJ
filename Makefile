@@ -3039,13 +3039,21 @@ endef
 # and sees the shell start it from /system/bin, signed by its package,
 # and its window open. Any other package in use on DISK is replaced:
 # test disks have none.
+# gaps-1: the package carries bin/video too, another copy of counter -
+# no gui test disk has the system's video (an APP_PROGRAMS one) - and
+# the disk a film's name, 0films/clip.avi (0films the root's first
+# row): Files opens it with `video` (gui::launcher::opener), which
+# taaj::start finds only in /system/bin, checks against its package's
+# signed hash and gives "windows" by its package's manifest.
 define put-menu-package
 	@rm -rf $(1).menu && mkdir -p $(1).menu
 	@printf 'program pcounter\nname Package counter\n' > $(1).menu/pcounter.entry
 	@printf 'uses windows\n' > $(1).menu/manifest
 	@$(PKGTOOL) pack $(1).menu/pcounter-1.0.0.pkg --key $(SIGNING_KEY).seed --name pcounter --version 1.0.0 \
 	    --summary "the tests' package with a menu entry" --manifest $(1).menu/manifest --dir bin --dir apps \
-	    --file bin/pcounter=$(2)/counter --file apps/pcounter.entry=$(1).menu/pcounter.entry > /dev/null
+	    --file bin/pcounter=$(2)/counter --file bin/video=$(2)/counter --file apps/pcounter.entry=$(1).menu/pcounter.entry > /dev/null
+	@printf 'not a film: only its name is read\n' > $(1).menu/clip.avi
+	@$(TFSTOOL_RS) mkdir $(1) 0films > /dev/null && $(TFSTOOL_RS) put $(1) 0films/clip.avi $(1).menu/clip.avi > /dev/null
 	@echo "pcounter 1.0.0" > $(1).menu/active
 	@$(TFSTOOL_RS) put $(1) packages/pcounter-1.0.0.pkg $(1).menu/pcounter-1.0.0.pkg > /dev/null
 	@$(TFSTOOL_RS) rm $(1) packages/active > /dev/null 2>&1; true

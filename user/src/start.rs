@@ -134,6 +134,14 @@ pub struct Given {
     /// it, it gets none (git-login-1: git started for its credentials
     /// needs its files and /dev).
     pub services: bool,
+    /// A program from /system/bin (a package's) given its own names
+    /// even if `services` is false (gaps-1, Files): its package's names
+    /// that this program has - never more, and never this program's
+    /// whole registry. Without it, and without `services`, it gets none,
+    /// as any program so started. With `services`, a package's program
+    /// gets those names too, not this program's registry (as libc's
+    /// posix_spawn gives it).
+    pub own_names: bool,
 }
 
 impl Given {
@@ -154,12 +162,19 @@ impl Given {
             no_log: false,
             services: false,
             group: None,
+            own_names: false,
         }
     }
 }
 
 /// Starts `name` with `arguments`: the file `/name`, or `/bin/name`
-/// (J55: programs live in /bin; the shell and libc look in / first). The handles in
+/// (J55: programs live in /bin; the shell and libc look in / first), or
+/// else `/system/bin/name`, a package's (J99; gaps-1 - the shell's order,
+/// `lineedit::complete::command_file`). A package's program is given its
+/// package's names, those this program has, if its bytes are the ones
+/// its package signed, if `given.services` or `given.own_names` asks
+/// for names at all; if they are not, it is not started (see
+/// `package_names`). The handles in
 /// `given` are handed over: they are not this program's any more,
 /// whether it started or not.
 pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, String> {
@@ -186,11 +201,10 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
         close_given();
         return Err(String::from("not given init and the files"));
     };
-    let find = |files: &Files| [format!("/{name}"), format!("/bin/{name}")].into_iter().find(|path| files.size(path).is_ok()).unwrap_or_else(|| format!("/{name}"));
-    let mut files = Files::new(files_kept);
+    let find = |files: Files| locate(files, name);
     // Sealed, read-only for good (J58), and kept for the next start of
     // the same unchanged file (images-1): then not read again.
-    let mut path = find(&files);
+    let (mut files, mut path) = find(Files::new(files_kept));
     let mut image = crate::images::image(&IMAGES, &files, &path);
     // The file service kept is one that has ended (started again since):
     // asked again of the one there now - and what was kept from the old
@@ -203,13 +217,12 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
         // succeeds.
         IMAGES.lock().clear();
         if let Some(again) = kept_again(Kept::Files, files_kept) {
-            files = Files::new(again);
-            path = find(&files);
+            (files, path) = find(Files::new(again));
             image = crate::images::image(&IMAGES, &files, &path);
         }
     }
-    let image = match image {
-        Ok((image, _)) => image,
+    let (image, size) = match image {
+        Ok(found) => found,
         Err(why) => {
             close_given();
             return Err(String::from(match why {
@@ -219,7 +232,87 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
             }));
         }
     };
-    ask_init(init, name, &path, Some(image), arguments, environment, given, None)
+    let own = match package_names(&files, name, &path, image, size, given.services || given.own_names) {
+        Ok(own) => own,
+        Err(why) => {
+            let _ = crate::close(image);
+            close_given();
+            return Err(why);
+        }
+    };
+    ask_init(init, name, &path, Some(image), arguments, environment, given, None, own)
+}
+
+/// Where `name` is, from the root with its '/', and the view of the
+/// files to read it through - the shell's and libc's order
+/// (`lineedit::complete::command_file`, J99), so a package can add a
+/// program but never take one the system has:
+/// - the root (anything of that name, as `start` always took it), then
+///   /bin (a file), on `files` as it is: no more asked than before;
+/// - else /system/bin (a file) - only ever through the packages service,
+///   mounted at /system on a copy of `files` as every program's own view
+///   has it (`with_mounts`): the runtime's kept file service is the
+///   disk's alone, whose own /system is not the packages in use and may
+///   say anything of itself (the review: a program put at the disk's
+///   system/bin with a `taaj:grants` of its own making would have been
+///   given its starter's names). Without "packages" among this
+///   program's names, nothing is found there.
+/// A name with a '/' in it is that path from the root, as before; a name
+/// found nowhere, the root's, for the message.
+fn locate(files: Files, name: &str) -> (Files, String) {
+    let plain = format!("/{name}");
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || files.size(name).is_ok() {
+        return (files, plain);
+    }
+    let bin = format!("bin/{name}");
+    if is_file(&files, &bin) {
+        return (files, format!("/{bin}"));
+    }
+    let Some(service) = crate::services().and_then(|services| services.lookup("packages").ok()) else { return (files, plain) };
+    // Refused (not a directory, or gone): its handle closed with it.
+    let Ok(system) = crate::files::File::from_handle(service) else { return (files, plain) };
+    let Ok(viewed) = files.mounted("/system", system) else { return (files, plain) };
+    let packaged = format!("system/bin/{name}");
+    if is_file(&viewed, &packaged) {
+        return (viewed, format!("/{packaged}"));
+    }
+    (files, plain)
+}
+
+fn is_file(files: &Files, path: &str) -> bool {
+    matches!(files.stat(path), Ok((crate::files::Kind::File, _)))
+}
+
+/// A package's program's own names (J99, gaps-1): for a file in /system,
+/// `Ok(Some(names))` - its package's names this program has
+/// (`pkg::packaged::granted`), on a registry of their own, or `None` if
+/// that leaves none - when `taaj::signed::package` says its bytes are
+/// the ones its package signed (it seals `image` and hashes it, so the
+/// bytes checked are the bytes that run). Not signed: `Err`, and it is
+/// not started - the shell and libc start one with no names and say why
+/// on the screen, which a program like Files does not have to say it on.
+/// Not in /system: `Ok(None)`, the names as `given` says, as before.
+/// `named` false (neither `given.services` nor `given.own_names`):
+/// checked all the same, and `Ok(Some(None))` - no names.
+fn package_names(files: &Files, name: &str, path: &str, image: Handle, size: u64, named: bool) -> Result<Option<Option<Handle>>, String> {
+    let uses = match crate::signed::package(files, path, image, size) {
+        crate::signed::Packaged::NotPackage => return Ok(None),
+        crate::signed::Packaged::Signed(uses) => uses,
+        crate::signed::Packaged::Unsigned(why) => return Err(format!("{path} is not signed ({why})")),
+    };
+    if uses.is_empty() || !named {
+        return Ok(Some(None));
+    }
+    // This program's names, asked of the registry now - never kept - and
+    // an error refuses the start, as libc's `package_registry`.
+    let Some(services) = crate::services() else { return Ok(Some(None)) };
+    let listed = services.list().map_err(|_| String::from("its names could not be asked of the registry"))?;
+    let has: Vec<&str> = listed.iter().map(String::as_str).collect();
+    let given = pkg::packaged::granted(&uses, &has);
+    if given.is_empty() {
+        return Ok(Some(None));
+    }
+    services.narrow(name, &given).map(|names| Some(Some(names))).map_err(|_| String::from("the registry did not make its names"))
 }
 
 /// Starts `name`, a program built into the kernel image that init starts
@@ -236,7 +329,7 @@ pub fn start_built_in(name: &str, arguments: &[&str], environment: &[&str], give
         }
         return Err(String::from("not given init"));
     };
-    ask_init(init, name, "", None, arguments, environment, given, None)
+    ask_init(init, name, "", None, arguments, environment, given, None, None)
 }
 
 /// What a program started for a user's session is given that its starter
@@ -264,11 +357,11 @@ pub struct ForSession<'a> {
 /// or not.
 pub fn start_for_session(name: &str, files: Option<&Files>, arguments: &[&str], environment: &[&str], given: Given, session: ForSession) -> Result<Handle, String> {
     let Some(files) = files else {
-        return ask_init(session.init, name, "", None, arguments, environment, given, Some(&session));
+        return ask_init(session.init, name, "", None, arguments, environment, given, Some(&session), None);
     };
     let path = [format!("/{name}"), format!("/bin/{name}")].into_iter().find(|path| files.size(path).is_ok()).unwrap_or_else(|| format!("/{name}"));
     match crate::images::image(&IMAGES, files, &path) {
-        Ok((image, _)) => ask_init(session.init, name, &path, Some(image), arguments, environment, given, Some(&session)),
+        Ok((image, _)) => ask_init(session.init, name, &path, Some(image), arguments, environment, given, Some(&session), None),
         Err(_) => {
             for handle in [given.output, given.input, given.error, Some(session.names)].into_iter().flatten() {
                 let _ = crate::close(handle);
@@ -281,11 +374,13 @@ pub fn start_for_session(name: &str, files: Option<&Files>, arguments: &[&str], 
 /// The request to init (abi::init::Run) and its answer, for both kinds of
 /// start: from `image` - the program's file at `path`, IMAGE - or, with
 /// none, the program built in under `name` (BUILT_IN, with no file). The
-/// image and the handles in `given` are handed over whatever happens.
+/// image and the handles in `given` are handed over whatever happens, as
+/// is `own`: a package's program's own names (`package_names`), given in
+/// place of `given.services`'s - `Some(None)` is none at all.
 #[allow(clippy::too_many_arguments)]
-fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, arguments: &[&str], environment: &[&str], given: Given, session: Option<&ForSession>) -> Result<Handle, String> {
+fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, arguments: &[&str], environment: &[&str], given: Given, session: Option<&ForSession>, own: Option<Option<Handle>>) -> Result<Handle, String> {
     let close_given = || {
-        for handle in [given.output, given.input, given.error, session.map(|session| session.names)].into_iter().flatten() {
+        for handle in [given.output, given.input, given.error, session.map(|session| session.names), own.flatten()].into_iter().flatten() {
             let _ = crate::close(handle);
         }
     };
@@ -329,6 +424,13 @@ fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, argumen
     if let Some(session) = session {
         flags |= abi::startup::SERVICES;
         handles.push(session.names);
+    } else if let Some(own) = own {
+        // A package's program (`package_names`): its own names, or none -
+        // never this program's registry.
+        if let Some(names) = own {
+            flags |= abi::startup::SERVICES;
+            handles.push(names);
+        }
     } else if given.services {
         let rights = abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER;
         if let Some(registry) = crate::services().and_then(|services| crate::duplicate(services.handle(), rights).ok()) {

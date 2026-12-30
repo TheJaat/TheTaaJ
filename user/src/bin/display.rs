@@ -2598,11 +2598,18 @@ impl Server {
             // Its keys: a key's one byte (an arrow's three are not one).
             if let (true, Some(&[byte])) = (down, bytes) {
                 // L on the system's screen may lock: kept first, as every
-                // lock is (power-watch-1).
+                // lock is (power-watch-1). And the Enter that sets a
+                // passphrase being chosen: locked with it, kept before
+                // it is set (gaps-1, `Trusted::key_kept`).
                 let outcome = if self.trusted.screen() == TrustedScreen::Menu && matches!(byte, b'l' | b'L') {
                     self.lock_kept_first(|t| t.key(byte, now_ms()))
                 } else {
-                    self.trusted.key(byte, now_ms())
+                    let hold = &self.hold;
+                    self.trusted.key_kept(byte, now_ms(), &mut |_, bytes| {
+                        if let Some(hold) = hold {
+                            hold.keep(LOCK_KEPT, bytes, &[]);
+                        }
+                    })
                 };
                 self.trusted_said(outcome);
             }

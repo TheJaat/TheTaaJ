@@ -254,7 +254,9 @@ impl FileMan {
         }
         let path = self.full(&name);
         let program = gui::launcher::opener(&path, false);
-        match taaj::start::start(program, &[path.as_str()], taaj::start::Given::default()) {
+        // A package's program (gaps-1) is given its package's names
+        // that Files has; any other program, none (as before).
+        match taaj::start::start(program, &[path.as_str()], taaj::start::Given { own_names: true, ..Default::default() }) {
             Ok(process) => {
                 let _ = taaj::close(process);
                 log!("opened {path} with {program}");
