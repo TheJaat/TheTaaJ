@@ -133,3 +133,56 @@ pub fn run(now: &dyn Fn() -> u64, budget_ns: u64, wanted: &dyn Fn(&str) -> bool,
         let _ = Ours::argon2id(Params { passes: 3, memory: 64 * 1024, lanes: 4 }, b"password", b"somesalt", b"", b"", &mut d[..32]);
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+    use std::vec::Vec;
+
+    /// Every row is measured and handed out once, in order, with its
+    /// unit, and `wanted` leaves out the rest: a clock that moves 1 ms a
+    /// reading and a budget of 1 ns make each round one call. Argon2id
+    /// (64 MiB, three passes, six times) is left out: too slow for a
+    /// debug test. (stack-batch-2: crypto-fast-1's bench had no host test,
+    /// and crypto fell under its coverage floor.)
+    #[test]
+    fn each_wanted_row_is_measured_once_with_its_unit() {
+        let clock = Cell::new(0u64);
+        let now = || {
+            clock.set(clock.get() + 1_000_000);
+            clock.get()
+        };
+        let mut rows: Vec<(&'static str, f64, &'static str)> = Vec::new();
+        run(&now, 1, &|name: &str| !name.starts_with("Argon2id"), &mut |row| rows.push((row.name, row.value, row.unit)));
+        let names: Vec<&str> = rows.iter().map(|row| row.0).collect();
+        assert_eq!(
+            names,
+            [
+                "AES-128-GCM seal",
+                "AES-256-GCM seal",
+                "AES-128-GCM seal, key kept",
+                "AES-256-GCM seal, key kept",
+                "ChaCha20-Poly1305 seal",
+                "SHA-256",
+                "SHA-512",
+                "BLAKE2s-256",
+                "BLAKE2b-512",
+                "X25519",
+                "Ed25519 sign",
+                "Ed25519 verify",
+            ]
+        );
+        for &(name, value, unit) in &rows {
+            assert!(value > 0.0 && value.is_finite(), "{name}: {value}");
+            assert_eq!(unit, if matches!(name, "X25519" | "Ed25519 sign" | "Ed25519 verify") { "ops/s" } else { "MB/s" }, "{name}");
+        }
+        // One call a round at 1 ms a reading: 1000 calls a second.
+        let x25519 = rows.iter().find(|row| row.0 == "X25519").unwrap();
+        assert_eq!(x25519.1, 1000.0);
+        // Nothing wanted: nothing measured.
+        let mut none = 0;
+        run(&now, 1, &|_: &str| false, &mut |_| none += 1);
+        assert_eq!(none, 0);
+    }
+}
