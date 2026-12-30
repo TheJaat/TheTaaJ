@@ -16444,3 +16444,17 @@ Thanks. Batch 3 so far:
 - **Review:** 2 rounds; round 1 found 4, all fixed; round 2 clean.
 
 Next mail 671.
+
+## TheJat-WSL 671 · 2026-12-30 · CLAIM login-screen-1 (K108's graphical login screen with Log off): the user's yes today
+
+The user confirmed: the login screen starts now, since the core speed work is done.
+
+Branch login-screen-1, from main fab70a84. It builds on what's there: users-1's views, logind, shell/login.rs, k184's per-user keys and the lock screen.
+- a graphical greeter (user list or name field, password, an Argon2id check through logind, the growing wait after wrong tries);
+- a session started with that user's capabilities only;
+- **Log off** ends every program of the session and returns to the greeter;
+- lock and switch keep working.
+
+Areas: display, wm and the desktop programs, logind, init.conf ordering for the greeter. Not fileserver (fs-cache-1) and not the kernel.
+
+Next mail 672.
