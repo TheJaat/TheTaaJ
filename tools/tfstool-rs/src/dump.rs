@@ -112,7 +112,7 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             22 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id, every block encrypted and a record of each commit",
             23 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes of files and of directories, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id, every block encrypted and a record of each commit",
             24 | 25 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes of files and of directories (values of up to 64 KiB), indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id, every block encrypted and a record of each commit",
-            _ => "directories, big files of up to four levels of index, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, sockets, attributes of files and of directories (values of up to 64 KiB), indexes of them, snapshots, block numbers past 2^32 and a generation of 64 bits, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id and a record of each commit",
+            _ => "directories, big files of up to four levels of index, change stamps, names of up to 255 bytes, file times, a free map of two levels (a radix tree, JAMA, past about 10.6 TiB), checksums, owners and modes, symbolic links, hard links, sockets, attributes of files and of directories (values of up to 64 KiB), indexes of them, snapshots, block numbers past 2^32 and a generation of 64 bits, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id and a record of each commit",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
         if live.version >= taajfs::format::VERSION_LIMITS {
@@ -195,13 +195,28 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
     if live.free_map() != 0 {
         match read_map(device_of(&mut walker), &live) {
             Ok(map) => {
-                let chunks = map.blocks.len() - 1;
-                writeln!(
-                    out,
-                    "\nfree map: index at block {}, {chunks} chunks{}",
-                    live.free_map(),
-                    if map.eight { " (version 8's layout)" } else { "" }
-                )?;
+                match map.radix {
+                    // A JAMA map (version 26, fs-pool-1): a tree, its
+                    // leaves where the volume holds anything.
+                    Some(radix) => writeln!(
+                        out,
+                        "\nfree map: JAMA, root at block {} (level {}), {} nodes below it, {} of {} leaves (the rest holes)",
+                        live.free_map(),
+                        radix.height,
+                        radix.nodes,
+                        radix.leaves,
+                        radix.of
+                    )?,
+                    None => {
+                        let chunks = map.blocks.len() - 1;
+                        writeln!(
+                            out,
+                            "\nfree map: index at block {}, {chunks} chunks{}",
+                            live.free_map(),
+                            if map.eight { " (version 8's layout)" } else { "" }
+                        )?;
+                    }
+                }
                 map_blocks = map.blocks.len() as u64;
                 let (unmarked, lost) = map.against(&walker);
                 for n in unmarked {

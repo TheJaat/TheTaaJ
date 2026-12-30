@@ -1372,16 +1372,80 @@ mod tests {
         let file = v.lookup("hello.txt").unwrap();
         assert_eq!(v.read_all(&file).unwrap(), b"version 26");
         // Without it, version 1 (20 with an id) as always; only 26 is asked for; never
-        // with --encrypt; and past what 26 makes yet (until its JAMA
-        // maps), refused before an image is made.
+        // with --encrypt; and past what 26 makes, refused before an
+        // image is made.
         assert_eq!(run(&["mkfs", &image.0, "512", "--no-volume-id"]).unwrap(), ExitCode::SUCCESS);
         assert_eq!(open(&image.0).unwrap().superblock().version, 1);
         assert!(run(&["mkfs", &image.0, "512", "--version", "25"]).unwrap_err().contains("only 26"));
         assert!(run(&["mkfs", &image.0, "512", "--version"]).is_err());
         assert!(run(&["mkfs", &image.0, "512", "--version", "26", "--encrypt"]).unwrap_err().contains("encrypted"));
-        let blocks = (taajfs::format::MAX_BLOCKS17 + 1).to_string();
+        let blocks = (taajfs::format::MAX_BLOCKS26 + 1).to_string();
         assert!(run(&["mkfs", &big.0, &blocks]).is_err());
         assert!(fs::metadata(&big.0).is_err(), "no image made");
+    }
+
+    /// An image of a big volume, sparse, in the tree's build directory
+    /// (never the temporary one, which may be in memory): removed when
+    /// dropped.
+    fn big_image(name: &str) -> Image {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build");
+        fs::create_dir_all(dir).unwrap();
+        Image(format!("{dir}/tfstool-{}-{name}.img", std::process::id()))
+    }
+
+    /// The bytes an image takes on its disk, not its length.
+    fn taken(image: &Image) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&image.0).unwrap().blocks() * 512
+    }
+
+    /// What `dump` says of an image.
+    fn dumped(image: &Image) -> String {
+        let file = File::open(&image.0).unwrap();
+        let mut out = Vec::new();
+        assert!(tfstool::dump::dump(&mut FileDevice::new(file), &mut out).unwrap(), "dump finds it healthy");
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_volume_of_12_tib_is_made_checked_and_dumped_on_a_sparse_image() {
+        // Past MAX_BLOCKS17: version 26 on its own, a JAMA map.
+        let image = big_image("12tib");
+        let blocks = 12u64 << 28;
+        assert_eq!(run(&["mkfs", &image.0, &blocks.to_string()]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(fs::metadata(&image.0).unwrap().len(), blocks * BLOCK_SIZE as u64);
+        {
+            let mut v = open(&image.0).unwrap();
+            assert_eq!((v.superblock().version, v.superblock().total_blocks), (taajfs::format::VERSION_BIG, blocks));
+            v.put("hello.txt", b"12 TiB").unwrap();
+        }
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
+        let text = dumped(&image);
+        assert!(text.contains("free map: JAMA, root at block"), "{text}");
+        assert!(text.contains(&format!("of {blocks}")), "{text}");
+        let taken = taken(&image);
+        assert!(taken < 1 << 20, "{taken} bytes taken by an image of 12 TiB");
+    }
+
+    #[test]
+    fn grow_and_shrink_take_a_volume_across_max_blocks17_and_its_map_stays_jama() {
+        let image = big_image("across");
+        let line = taajfs::format::MAX_BLOCKS17;
+        assert_eq!(run(&["mkfs", &image.0, "1000000", "--version", "26"]).unwrap(), ExitCode::SUCCESS);
+        open(&image.0).unwrap().put("kept.txt", b"across the line").unwrap();
+        assert!(!dumped(&image).contains("free map: JAMA"), "below the line: JAM9");
+        assert_eq!(run(&["grow", &image.0, &(line + 1000).to_string()]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
+        assert!(dumped(&image).contains("free map: JAMA"));
+        assert_eq!(run(&["shrink", &image.0, "1000000"]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
+        assert!(dumped(&image).contains("free map: JAMA"), "once JAMA, JAMA below the line too");
+        let mut v = open(&image.0).unwrap();
+        assert_eq!(v.superblock().total_blocks, 1_000_000);
+        let file = v.lookup("kept.txt").unwrap();
+        assert_eq!(v.read_all(&file).unwrap(), b"across the line");
+        drop(v);
+        assert!(taken(&image) < 1 << 20);
     }
 
     #[test]
