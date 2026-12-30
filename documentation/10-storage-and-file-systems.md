@@ -3662,10 +3662,10 @@ fs-pool-1 added version 26 (the design: `docs/design/taajfs-pools.md`, Part 1).
 - **Pointers:** any 12-byte pointer may name a block past 2^32. Below version 26 such a number is still damage.
 - **Only where needed:** a file, directory or hashed directory whose attribute block is past 2^32 is written as JAI9, JAF9 or JAH9, which name that block with a 12-byte pointer. A JAI9 holds 4012 bytes of a link's target or an inline file (JAI8: 4016), and a JAF9 first block 62 slots (JAF8: 63). A link of 4013 to 4016 bytes gets its attribute block below 2^32, or the change fails with TooBig and changes nothing; an inline file of that size moves to a block; a full first directory block moves its last entry on. A commit's record that lists a block past 2^32 is a TFC2 (339 entries, a 64-bit generation); otherwise it stays a TFCR, checked against the generation's low word.
 - **Bigger files:** three and four levels of index, up to 334 x 341^4 blocks (about 16.4 PiB).
-- **Raised:** in both slots first, as every version, and only when needed: a file that needs a third level of index, a generation within 2^20 of 2^32, `tfstool mkfs --version 26`. Never on an encrypted volume, whose superblock's MAC does not cover the high word: there a file that needs three levels is TooBig, and a commit past 2^32 is refused, as before.
-- **Not yet:** volumes past `MAX_BLOCKS17` (about 10.6 TiB) wait for the JAMA free map; until then `max_blocks(26)` is `MAX_BLOCKS17`, and a grow past it is refused (an encrypted volume's with its own error).
+- **Raised:** in both slots first, as every version, and only when needed: a file that needs a third level of index, a generation within 2^20 of 2^32 (after any commit), a grow past `MAX_BLOCKS17`, `tfstool mkfs --version 26` or of more blocks than `MAX_BLOCKS17`. Never on an encrypted volume, whose superblock's MAC does not cover the high word: there a file that needs three levels is TooBig, and a commit past 2^32 is refused, as before.
+- **Bigger volumes:** past `MAX_BLOCKS17` (about 10.6 TiB) a volume keeps its free map as a JAMA tree (10.42), up to `MAX_BLOCKS26`, 2^51 blocks (8 EiB).
 
-`taajfs/src/format.rs:1359-1367`
+`taajfs/src/format.rs:1361-1369`
 
 ```rust
 /// Where a version-26 superblock keeps its generation's high 32 bits
@@ -3698,6 +3698,61 @@ pub const SUPER26_SIZE: usize = GENERATION_HIGH_AT + 4 + 4;
 
 ---
 
+## 10.42 JAMA: a free map for volumes up to 8 EiB
+
+### The idea
+
+The free map of 10.9 is a list of chunks, each a bitmap of 32,768 blocks, named from an index (JAM8) or from groups under it (JAM9). Past about 10.6 TiB the groups no longer fit one block, and a map of every chunk would be read and kept whole: 640 MiB of memory for 20 TiB, almost all of it zeros. JAMA, version 26's map past `MAX_BLOCKS17`, is a tree of the same chunks in which a region with nothing in use is a hole: it has no block on the disk and no page in memory. A volume of 8 EiB with one file in it takes a few blocks of map.
+
+### An analogy
+
+A register of seats in a stadium of a million rows. The old register had one page per row, printed whether anyone sat there or not. The new one has a page per section saying how many seats in it are taken, and a row's page is only printed if someone sits in that row; an empty section is a blank line on the section's page.
+
+### How TheTaaJ does it
+
+fs-pool-1 added JAMA (the design: `docs/design/taajfs-pools.md`, Part 1, The JAMA free map).
+- **Leaves:** a leaf is a JAM8 chunk, cut where JAM8 cuts them: leaf 0 holds the first 8,064 blocks in its first bytes, each leaf after it 32,768 blocks. A leaf is a page of the volume's `Bitmap`, the same memory in use and on the disk.
+- **Nodes:** above the leaves, nodes of 203 children, each a 12-byte pointer and how many blocks below it are used; a node's own `used` is their sum, and the root's is the volume's. The superblock's free-map pointer names the root; its level is the tree's height, the least that reaches every leaf (5 for 2^51 blocks).
+- **Holes:** a child of block 0 and check 0 has nothing used below it. A subtree with nothing used is always a hole, never a node or a leaf of zeros.
+- **One form:** a map in any other form - a count that is not the geometry's, a node whose used disagrees with its children's, bytes past the children, a node or leaf of zeros, a leaf whose bits are not its count - is not believed, and mount walks the tree instead (10.9). `check` says why.
+- **The commit:** it visits the leaves in memory and those the old map has, and writes only the leaves that changed and the nodes on their paths, each somewhere new; a leaf emptied becomes a hole and its block is freed. The root is written every commit. A grow or a shrink that changes the height writes the new root in the same commit. As in 10.9, the map's own blocks are marked, and the commit repeats until nothing changes.
+- **Memory:** the volume's `Bitmap` keeps a 4 KiB page only for a region that holds anything, under a small table for each 512 regions (64 GiB); a mount of a 20 TiB volume with files in four places far apart keeps four to six pages. Check, repair and `tfstool dump` read the tree the same way, so none of them takes memory for the volume's size.
+- **When:** every map of a version-26 volume past `MAX_BLOCKS17`. A grow across the line raises the volume to 26 first, then turns JAM9 into JAMA in the resize's commit, keeping each chunk that holds anything as a leaf where it is (on a volume with copies the resize writes every block again, so none is kept). Once a volume has a JAMA map it keeps one, below the line too. An encrypted volume is never of version 26, so it stops at the line.
+- **Files:** the walks of a file - marking its blocks, holding it, freeing it and the check - go down its index a block at a time (`IndexWalk`), and a hole in the index is one step however many blocks it covers, so a sparse file of more than 2^32 blocks takes memory for its depth. What they collect is only the blocks in use: a hold and a removal still list those. A change that writes a file's whole list again (a cut, a write that is not of the fast kind) still builds it.
+
+`taajfs/src/jama.rs:41-48`
+
+```rust
+/// A JAMA node's magic: "JAMA".
+pub const MAP_MAGICA: u32 = u32::from_le_bytes(*b"JAMA");
+/// Bytes before a node's first child.
+pub const NODE_HEADER: usize = 32;
+/// A child: its pointer, then the blocks used below it (u64).
+pub const CHILD: usize = POINTER + 8;
+/// The children a node holds.
+pub const FANOUT: usize = 203;
+```
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| The map's shape | A radix tree of bitmap leaves, with holes and counts | Extents in a B-tree (XFS, Btrfs): splits and rebalancing to keep crash-safe, and every user of the bitmap rewritten |
+| A leaf | A JAM8 chunk, where JAM8 cuts it | A new size: the conversion from JAM9 could not keep the chunks where they are |
+| Empty regions | Holes, never written | Leaves of zeros: a map as big as the volume |
+| A map in another form | Not believed: mount walks | Believed when its bits look right: two maps of one state would compare unequal, and a damaged count could hide a block in use |
+| Below the line | JAMA stays once written | Back to JAM9: one more conversion to keep crash-safe, for no gain |
+
+### See it work
+
+`cargo test` in `taajfs/` makes volumes of 2^36 and 2^51 blocks on a sparse disk in memory and writes files, directories and attributes past 2^32 on them; grows a volume of version 17 from 10 TiB to 20 TiB and shrinks it back; raises and lowers the tree's height; breaks each rule of the one form and checks that mount walks; and cuts the power at every write of a commit on a 20 TiB volume, of a grow and a shrink across the line and of a height change, with the disk's cache landing in every way. `tfstool mkfs IMAGE 3221225472` makes a 12 TiB image that takes about 50 KiB of disk, and `tfstool dump` prints its map: `free map: JAMA, root at block 9 (level 3), 2 nodes below it, 1 of 98305 leaves (the rest holes)`.
+
+### Read more
+
+- `docs/design/taajfs-pools.md`, Part 1: the JAMA free map; Part 5: its tests
+
+---
+
 ## Summary
 
 - A disk is numbered sectors; TaajFS uses 4 KiB blocks through the `BlockDevice` trait, so the same code runs on a real disk, an image file and a disk in memory.
@@ -3708,6 +3763,7 @@ pub const SUPER26_SIZE: usize = GENERATION_HIGH_AT + 4 + 4;
 - Crash safety is tested by cutting the power at every write of every operation, on a plain disk and on one whose cache reorders writes.
 - Twenty format versions, each raised in both superblock slots before the first new thing is written, so old readers refuse rather than corrupt: directories, big files, stamps, long names, times, free map and hashed directories, checksums and metadata and symbolic links, hard links, attributes, indexes, index trees, names trees, indexes of a file's own fields, snapshots, copies of metadata, longer names and bigger volumes, quotas and compression, small files in their inodes, and a volume id.
 - Freed blocks are told to the device (TRIM) one commit later, once no slot's tree needs them.
+- Past about 10.6 TiB the free map is a JAMA tree whose empty regions are holes, so volumes up to 8 EiB take memory and map blocks only for what they hold.
 - Attributes can be indexed, and a query on a directory is answered from the indexes, never by walking the tree. An index is a B+tree, so a change writes a few of its blocks; the names map is one too, kept a directory at a time, so renaming a directory changes two records. A file's own name, size and time can be indexed too.
 - A live query stays open and is told, after each commit, which files started or stopped matching.
 - Directories form a tree; a change copies the path from the leaf to the root and is still one commit.
@@ -3751,6 +3807,7 @@ pub const SUPER26_SIZE: usize = GENERATION_HIGH_AT + 4 + 4;
 - **Hold (service)**: where a service leaves copies of its clients' channels with init, to take back after a restart.
 - **Hole**: a part of a sparse file that reads as zeros and uses no block.
 - **Inode**: a block describing one file: size, metadata, and where its data is.
+- **JAMA**: version 26's free map past about 10.6 TiB: a radix tree of bitmap leaves, empty regions holes (10.42).
 - **Index (attribute)**: a list of the files with one attribute, in order of its value, that a query reads instead of the tree (version 11).
 - **Inode table**: TaajFS's hidden root directory of files that have more than one name, or an indexed attribute.
 - **Live query**: a query that stays open and is told when files start or stop matching it.
