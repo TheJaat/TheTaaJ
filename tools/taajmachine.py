@@ -329,8 +329,11 @@ def killcheck_contents(name):
 
 
 def acked(text):
-    """The files killcheck said were written and synced (committed)."""
-    return [m.decode() for m in re.findall(rb"killcheck: acked (\S+)", text)]
+    """The files killcheck said were written and synced (committed). A
+    name counts only with its line's end after it: the power cut can stop
+    the console mid-line, and "killcheck: acked fe" - the start of fe91's
+    line - named a file that never was (fs-bulk-1's faults64 run)."""
+    return [m.decode() for m in re.findall(rb"killcheck: acked (\S+)(?=\s)", text)]
 
 
 def check_image(tfstool, image, names):
