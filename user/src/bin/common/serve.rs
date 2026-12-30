@@ -1342,7 +1342,7 @@ fn map_shared(
             // (or OBJECTS_MAX in all) the client copies, as before.
             // Parked objects give their places first (fs-bulk-2). One let
             // go may still count until its last mapping goes.
-            while (!shared.room_for_object() || (target.reads && !shared.room_for_read_only_object())) && shared_unpark_oldest(shared) {}
+            while shared.short_of_live_places(target.reads) && shared_unpark_oldest(shared) {}
             if !shared.room_for_object() || (target.reads && !shared.room_for_read_only_object()) {
                 return refused(reply, Status::Busy);
             }
@@ -1402,6 +1402,11 @@ fn map_shared(
                 let file = shared.files.swap_remove(index);
                 let _ = taaj::port_unbind(port(), SHARED | file.id);
                 close_all(&[file.channel, file.object, file.strong]);
+            } else if shared.unheld(index) {
+                // Unparked for this mapping (`give_writable`) and held by
+                // nobody: let go, as at a last close.
+                shared.let_go(index);
+                let _ = taaj::close(shared.files[index].strong);
             }
             refused(reply, Status::Busy)
         }
