@@ -364,30 +364,33 @@ fn release_piece(piece: *mut u8) {
 /// comes meanwhile is delivered as this ends.
 #[inline(always)]
 fn take_small(class: usize) -> *mut u8 {
-    handlers_wait();
-    let cache = crate::threads::malloc_cache();
+    let thread = crate::threads::current_or_null();
+    handlers_wait(thread);
+    let cache = crate::threads::malloc_cache_of(thread);
     // SAFETY: this thread's own cache: nothing else uses it while this
     // runs - no other thread, and no handler on this one.
     let block = unsafe {
         let block = (*cache).pop(class);
         if block.is_null() { refill(cache, class) } else { block }
     };
-    handlers_go();
+    handlers_go(thread);
     block
 }
 
 /// `threads::without_handlers`'s two halves, inlined here (mem-fast-1):
 /// built for size, it and its closure stayed calls of their own on every
 /// malloc and free. The same steps: handlers held off; then, the work
-/// done, any signal that came meanwhile delivered.
+/// done, any signal that came meanwhile delivered. On `thread`, the
+/// running thread's record read once for both and the cache
+/// (mem-fast-2).
 #[inline(always)]
-fn handlers_wait() {
-    crate::threads::signals_wait();
+fn handlers_wait(thread: *mut crate::threads::Thread) {
+    crate::threads::signals_wait_on(thread);
 }
 
 #[inline(always)]
-fn handlers_go() {
-    if crate::threads::signals_go_noting() == Some(true) {
+fn handlers_go(thread: *mut crate::threads::Thread) {
+    if crate::threads::signals_go_noting_on(thread) == Some(true) {
         crate::threads::run_waiting();
     }
 }
@@ -412,8 +415,9 @@ unsafe fn refill(cache: *mut Cache, class: usize) -> *mut u8 {
 /// As take_small, with no handler running meanwhile.
 #[inline(always)]
 unsafe fn give_small(block: *mut u8, class: usize) {
-    handlers_wait();
-    let cache = crate::threads::malloc_cache();
+    let thread = crate::threads::current_or_null();
+    handlers_wait(thread);
+    let cache = crate::threads::malloc_cache_of(thread);
     // SAFETY: this thread's own cache, as take_small's; the caller's
     // promise for the block.
     unsafe {
@@ -422,7 +426,7 @@ unsafe fn give_small(block: *mut u8, class: usize) {
             (*cache).push(class, block);
         }
     }
-    handlers_go();
+    handlers_go(thread);
 }
 
 /// give_small's half of a full cache back to the pieces, out of line.

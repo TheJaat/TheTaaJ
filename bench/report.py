@@ -54,6 +54,7 @@ ROWS = [
     ("mem_touch_read", "the same, read instead of written (a zero page)", "ns", False),
     ("mem_file_touch", "a cached 16 MiB file mapped private, first read of each 4 KiB page", "ns", False),
     ("mmap_munmap", "mmap + munmap of 1 MiB anonymous, untouched", "us", False),
+    ("mmap_munmap_many", "the same among 2000 other mappings", "us", False),
     ("munmap_touched", "munmap of 1 MiB all touched, a second thread on the other CPU", "us", False),
     ("mprotect_touched", "mprotect of the same (each of to read-only and back)", "us", False),
     ("malloc_small", "malloc(64) + free, one thread", "ns", False),

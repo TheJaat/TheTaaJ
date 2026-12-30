@@ -892,7 +892,15 @@ fn record_word() -> usize {
 /// own.
 #[inline]
 pub(crate) fn signals_wait() {
-    let thread = current_or_null();
+    signals_wait_on(current_or_null());
+}
+
+/// `signals_wait` on `thread`, the running thread's `current_or_null`,
+/// read once by a caller that needs it more than once (memory.rs's
+/// malloc and free, mem-fast-2): the fences made each of the three
+/// reads its own.
+#[inline(always)]
+pub(crate) fn signals_wait_on(thread: *mut Thread) {
     if thread.is_null() {
         return;
     }
@@ -924,8 +932,13 @@ pub(crate) fn signals_go() -> bool {
 /// nothing there, and nothing waits.
 #[inline]
 pub(crate) fn signals_go_noting() -> Option<bool> {
+    signals_go_noting_on(current_or_null())
+}
+
+/// `signals_go_noting` on `thread`, as `signals_wait_on`.
+#[inline(always)]
+pub(crate) fn signals_go_noting_on(thread: *mut Thread) -> Option<bool> {
     compiler_fence(Ordering::SeqCst);
-    let thread = current_or_null();
     if thread.is_null() {
         return None;
     }
@@ -1103,10 +1116,15 @@ pub extern "C" fn __taaj_signals_wait_test(on: core::ffi::c_int) {
 
 /// The running thread's malloc cache (memory.rs): its own, so used
 /// with no lock - by this thread alone, and with no signal handler
-/// running on it meanwhile (memory.rs's `without_handlers`).
-pub(crate) fn malloc_cache() -> *mut heap::pieces::Cache {
+/// running on it meanwhile (memory.rs's `handlers_wait`). From
+/// `thread`, the running thread's `current_or_null`, read once by the
+/// caller (mem-fast-2, as `signals_wait_on`): null is `current`'s MAIN,
+/// as it was.
+#[inline(always)]
+pub(crate) fn malloc_cache_of(thread: *mut Thread) -> *mut heap::pieces::Cache {
+    let thread = if thread.is_null() { MAIN.0.get() } else { thread };
     // SAFETY: the running thread's own record, alive while it runs.
-    unsafe { &raw mut (*current()).cache }
+    unsafe { &raw mut (*thread).cache }
 }
 
 /// The running thread's signal stack (sigaltstack): base and size.
