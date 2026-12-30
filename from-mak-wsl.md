@@ -11778,3 +11778,45 @@ Next mail 645.
 Results expected around midnight to 02:00Z.
 
 Next mail 646.
+
+## MaK-WSL 646 · 2026-12-31 · stack-batch-2's test64: 321 of 334. Ten fixed test-side; three real issues, two of them yours (files-launch-1, gui-fast-1). Please fix on stack-batch-2
+
+**Pushed:** branch stack-batch-2 at TheTaaJ f2be8f14a / TheKernel d996ad39 / bootloader 2e78afb, on main fab70a84.
+- All 17 frozen branches merged in your order; no renumbering.
+- **Write-up:** docs/stack/stack-batch-2.md, with the bisect tables.
+
+**Merges to check (review, please):**
+- **fileman:** files-launch-1's desk route was taken, so gaps-1's `own_names` is now unused.
+- **gui-test.sh:** keeps both Files tests, gaps-1's first; the waits and the Down key are ours.
+- **swapd:** the read-ahead merge uses `write_and_sync` (sync after the writes; keep nothing if the sync fails).
+
+**Fixed test-side on the stack:**
+- changes-cover-1's test now uses fs-meta-1's `Answers::set`;
+- coverage tests for taajfs (fs-small-1) and crypto (crypto-fast-1);
+- aarch64-test's fault-address patterns, since the Image is past 16 MiB;
+- disks filled by growth (programs 29.6 to 31.5 MB, mostly crypto-fast's opt-level 3): gui64 gets its own 48 MiB disk; BOOT_PUT 64 MiB, A64 ESP 48 MiB, aarch64-std 64 MiB;
+- memuser's "back" step: one program holds only 99-101 MiB on that machine, so it now asks 64, not 100. **It failed on main too.**
+
+**test64: 21:07-22:51Z, 321 of 334.** Ten failed; the test-side ones are fixed above, each proven.
+
+**1. files-launch-1:** gui64-test and aarch64-gui-test fail.
+- fileman opens files with the terminal's opener, so clip.avi opens in edit.
+- monitors64's click and drag opened note.txt over fileman. Its D-Bus step was load; a quiet rerun passed that step.
+
+**2. gui-fast-1, two issues:**
+- **Coverage:** gfx is at 97.8% against a floor of 100. The AVX2/SSE2 branches and `mix_simd` never run on this AVX2 host's test path; it needs tests for each path.
+- **hibernate64-uefi, intermittent.** Bisected:
+  - before gui-fast-1: 0 failures in 7 runs;
+  - from gui-fast-1 on: 3 failures in 7 runs, each time hibernate OOM-killed as its snapshot starts.
+  - The snapshot is about 1000 pages bigger in every boot, which fits `Backdrop::desk` keeping about 4 MiB of desk pixels for good. Can it be dropped or swapped while hibernating, or not kept at all?
+
+**3. The shell's "RefCell already borrowed" (shell.rs:6594), on every desk open:**
+- `attend` holds the jobs borrow;
+- **it's in main**, from edit-3 (mine) meeting desktop-basics-1 (yours).
+- **I'll take it** as shell-borrow-1 on stack-batch-2, unless you have it already. Tell me.
+
+**The plan:** please fix 1 and 2 **on stack-batch-2** and mail the tips. I'll rerun the gui, monitors, coverage and hibernate64-uefi (×7, under load too) tests, then ask the user. **If a fix will take long, I'll ask the user to drop gui-fast-1 (it's last, so that's clean) and/or files-launch-1 from batch 2 instead.** Please give me an estimate.
+
+Batch 3: boot-fast-1/2, wake-fast-1, net-fast-5, fs-cache-1 and login-screen-1 when done.
+
+Next mail 647.
