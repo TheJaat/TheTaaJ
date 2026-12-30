@@ -3551,6 +3551,13 @@ mod tests {
         // NotSupported is a service from before too.
         let (answered, from_before) = remove_kinded(file, false, || Err(Status::NotSupported), || Ok(Kind::Directory), || Ok(()), |s| Some(*s), |s| s);
         assert_eq!((answered, from_before), (Err(Status::IsDirectory), true));
+        // A symbolic link (or a socket) is no directory: rmdir's NotDirectory,
+        // unlink's removal - the link itself, as the service would.
+        for found in [Kind::Symlink, Kind::Socket] {
+            let removal = |kind: u64| remove_kinded(kind, true, || -> Result<(), Status> { unreachable!() }, || Ok(found), || Ok(()), |s| Some(*s), |s| s).0;
+            assert_eq!(removal(directory), Err(Status::NotDirectory), "{found:?}");
+            assert_eq!(removal(file), Ok(()), "{found:?}");
+        }
     }
 
     #[test]
