@@ -417,11 +417,21 @@ pub fn waits() -> [(u64, u64); WAIT_KINDS] {
 }
 
 /// The most requests a Region keeps in flight at once, a window of
-/// abi::block::SECTORS_MAX each (fs-bulk-2: 4 until then; 16 took a big
-/// write's commit from 37.8 to 29.7 us a 64 KiB write, its fsync from
-/// 3.6 to 2.7 ms - 2 MiB of windows, made only as the driver's depth
-/// allows and as memory gives).
-const IN_FLIGHT: usize = 16;
+/// abi::block::SECTORS_MAX each: the drivers' own most (their DEPTH_MAX,
+/// 8). fs-bulk-2: 4 until then; 8 took a big write's commit from 37.8 to
+/// 29.7 us a 64 KiB write, its fsync from 3.6 to 2.7 ms - 1 MiB of
+/// windows, made only as the driver's depth allows and memory gives.
+/// The driver's channel is every Region's of the disk (CHANNEL_QUEUE_MAX
+/// messages): a send that finds it full waits for this Region's oldest
+/// request and is sent again (`queue_full`), never a failed write.
+const IN_FLIGHT: usize = 8;
+
+/// Whether a send to the driver failed only for its channel being full
+/// of requests (other Regions' too), with one of ours still to answer:
+/// waited for, the send is tried again.
+fn queue_full(error: &DiskError, pending: usize) -> bool {
+    pending > 0 && *error == DiskError::Unreachable(Error::QueueFull)
+}
 
 const BLOCK_SECTORS: u64 = (taajfs::format::BLOCK_SIZE / block::SECTOR) as u64;
 
@@ -572,17 +582,34 @@ impl Region {
             let target = self.window_mut(window).bytes();
             let length = part.fill(target);
             let sectors = (length / block::SECTOR) as u32;
-            let sent = if fua {
-                self.disk.send_write_many_fua(self.window_ref(window), start, sectors)
-            } else {
-                self.disk.send_write_many(self.window_ref(window), start, sectors)
-            };
-            match sent {
-                Ok(pending) => out.push_back((window, pending)),
-                Err(error) => {
-                    failed = Some(error);
-                    break;
+            loop {
+                let sent = if fua {
+                    self.disk.send_write_many_fua(self.window_ref(window), start, sectors)
+                } else {
+                    self.disk.send_write_many(self.window_ref(window), start, sectors)
+                };
+                match sent {
+                    Ok(pending) => {
+                        out.push_back((window, pending));
+                        break;
+                    }
+                    // The driver's queue full: our oldest answered, then
+                    // this one sent again (the review: a refused write).
+                    Err(error) if queue_full(&error, out.len()) => {
+                        let (_, oldest) = out.pop_front().expect("one pending");
+                        if let Err(error) = oldest.wait() {
+                            failed = Some(error);
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        failed = Some(error);
+                        break;
+                    }
                 }
+            }
+            if failed.is_some() {
+                break;
             }
         }
         for (_, pending) in out {
@@ -749,7 +776,24 @@ impl taajfs::BlockDevice for Region {
                     window
                 }
             };
-            match self.disk.send_read_many(self.window_ref(window), start, sectors) {
+            let mut sent = self.disk.send_read_many(self.window_ref(window), start, sectors);
+            // The driver's queue full: our oldest answered, then this one
+            // sent again.
+            while let Err(error) = &sent {
+                if !queue_full(error, out.len()) {
+                    break;
+                }
+                let oldest = out.pop_front().expect("one pending");
+                take(self, oldest, &mut failed);
+                if failed.is_some() {
+                    break;
+                }
+                sent = self.disk.send_read_many(self.window_ref(window), start, sectors);
+            }
+            if failed.is_some() {
+                break;
+            }
+            match sent {
                 Ok(pending) => out.push_back((window, pending, part)),
                 Err(error) => {
                     failed = Some(error);
