@@ -1365,3 +1365,24 @@ fn a_wiped_removal_on_an_encrypted_volume_says_it_only_removed() {
     assert!(v.lookup("disk.key").is_err());
     assert_eq!(v.wipe_owed().unwrap(), None);
 }
+
+#[test]
+fn an_encrypted_volume_is_not_grown_past_max_blocks17_nor_raised_to_26() {
+    // Version 26 (fs-pool-1) is never an encrypted volume's: its MAC
+    // does not cover the generation's high word, its seals keep u32
+    // generations. A grow past where 26 begins is refused, with its own
+    // error, before anything is written.
+    let crypto = Test::new();
+    let mut v = made(&crypto, 1024);
+    v.put("kept.txt", b"before").unwrap();
+    let before = disk(v);
+    let mut v = mounted(&crypto, before.clone_blocks()).unwrap();
+    let total = v.superblock().total_blocks;
+    assert!(matches!(v.resize(taajfs::format::MAX_BLOCKS17 + 1), Err(Error::Encrypted(_))));
+    assert!(matches!(v.allow_big(), Err(Error::Encrypted(_))));
+    assert_eq!((v.superblock().total_blocks, v.superblock().version), (total, VERSION_ENCRYPTED));
+    assert_eq!(raw(&disk(v)), raw(&before), "nothing written");
+    let mut v = mounted(&crypto, before).unwrap();
+    let file = v.lookup("kept.txt").unwrap();
+    assert_eq!(v.read_all(&file).unwrap(), b"before");
+}

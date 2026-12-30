@@ -48,7 +48,7 @@ use crate::bitmap::{self, same, Bitmap};
 use crate::device::{BlockDevice, DeviceError};
 use crate::sync::Lock;
 use crate::format::{
-    CommitRecord, FEATURE_RECORD, RECORD_MAX, VERSION_RECORD, empty_block, get_u32, get_u64, put_u32, put_u64, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, DIR_ENTRIES,
+    CommitRecord, FEATURE_RECORD, VERSION_RECORD, empty_block, get_u32, get_u64, put_u32, put_u64, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, DIR_ENTRIES,
     FIRST_DATA, INDEX_BLOCKS, INODE_BLOCKS, MAGIC, MAX_BLOCKS, MAX_FILE_SIZE, LONG_NAME_MAX, NAME_MAX, SUPER_A, SUPER_B,
     TYPE_DIR, TYPE_FILE, TYPE_SYMLINK, TYPE_SOCKET, VERSION_SOCKETS, VERSION_BIG_FILES, VERSION_DIRECTORIES, VERSION_LONG_NAMES, VERSION_NEWEST, VERSION_STAMPS,
     VERSION_TIMES, STAMPED_BLOCKS, TIMED_BLOCKS, VERSION_FREE_MAP, MAP_MAGIC, MAP_HEADER, map_chunks, map_range, bucket_of, valid_buckets,
@@ -63,6 +63,7 @@ use crate::format::{
     OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks, VERSION_QUOTAS, FEATURE_QUOTAS, QUOTAS_FILE, WIPE_OWED_FILE, RESEAL_OWED_FILE, Quota,
     FEATURE_COMPRESSION, FEATURE_INLINE, VERSION_INLINE, FEATURE_VOLUME_ID, VERSION_VOLUME_ID, VOLUME_ID_SIZE, FEATURE_ENCRYPTED, FEATURE_USER_KEYS, VERSION_ENCRYPTED, INLINE_MAX, INLINE_DEPTH, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
     quotas_from_bytes, quotas_to_bytes,
+    VERSION_BIG, MAX_FILE_SIZE26, INLINE_MAX9, max_depth, wide, wide_from, is_dir8, is_hash8, dir_meta_fits, to_disk, from_disk,
 };
 use crate::btree::{self, Record, Tree};
 use crate::names::NameTree;
@@ -282,7 +283,7 @@ impl IndexFile {
 struct FileNodes<'a, D: BlockDevice> {
     volume: &'a mut Volume<D>,
     inode: Option<&'a Inode>,
-    cache: [Option<(u64, Block)>; 2],
+    cache: IndexCache,
 }
 
 impl<D: BlockDevice> btree::Nodes for FileNodes<'_, D> {
@@ -600,12 +601,20 @@ fn pack(entries: &[DirEntry]) -> Vec<&[DirEntry]> {
 /// The same, into version-8 blocks (`eight`: DIR8_ENTRIES slots of 64
 /// bytes, a name of 40 bytes or more taking two) or the older ones.
 fn pack_as(entries: &[DirEntry], eight: bool) -> Vec<&[DirEntry]> {
+    pack_first(entries, eight, if eight { DIR8_ENTRIES } else { DIR_ENTRIES })
+}
+
+/// The same, the first block holding `first` slots: a JAF9 first block
+/// (version 26) one fewer than the blocks after it. An entry that does
+/// not fit whole goes to the next block, all its slots.
+fn pack_first(entries: &[DirEntry], eight: bool, first: usize) -> Vec<&[DirEntry]> {
     let (capacity, slots): (usize, fn(&DirEntry) -> usize) =
         if eight { (DIR8_ENTRIES, DirEntry::slots8) } else { (DIR_ENTRIES, DirEntry::slots) };
     let mut blocks = Vec::new();
     let (mut start, mut used) = (0, 0);
     for (i, entry) in entries.iter().enumerate() {
-        if used + slots(entry) > capacity {
+        let room = if blocks.is_empty() { first } else { capacity };
+        if used + slots(entry) > room {
             blocks.push(&entries[start..i]);
             (start, used) = (i, 0);
         }
@@ -702,6 +711,15 @@ pub fn format17<D: BlockDevice>(device: &mut D, total_blocks: u64) -> Result<()>
     format_as(device, total_blocks, VERSION_LIMITS)
 }
 
+/// The same, of version 26 (fs-pool-1): block numbers past u32 wherever
+/// they come, a generation of 64 bits, files of four levels of index.
+/// Up to `max_blocks(VERSION_BIG)` - MAX_BLOCKS17 until this code writes
+/// JAMA free maps. Its blocks are those of version 17's until a number
+/// needs more (JAI8, JAF8, TFCR while they fit).
+pub fn format26<D: BlockDevice>(device: &mut D, total_blocks: u64) -> Result<()> {
+    format_as(device, total_blocks, VERSION_BIG)
+}
+
 fn format_as<D: BlockDevice>(device: &mut D, total_blocks: u64, version: u32) -> Result<()> {
     if !(8..=max_blocks(version)).contains(&total_blocks) {
         return Err(Error::BadSize);
@@ -709,7 +727,9 @@ fn format_as<D: BlockDevice>(device: &mut D, total_blocks: u64, version: u32) ->
     let root = DirBlock::new8(Vec::new(), 0, 0, Some(DirMeta::new(Meta::new(MODE_DIR), 0))).to_block();
     device.write_block(FIRST_DATA, &root)?;
     device.flush()?;
-    let sb = Superblock { version, root_check: block_check(&root), ..Superblock::new(total_blocks, 1, FIRST_DATA) };
+    // (The root named after `new`, which seals as version 1: a version-26
+    // root may be past u32 on the disk, which version 1 cannot say.)
+    let sb = Superblock { version, root_dir: FIRST_DATA, root_check: block_check(&root), ..Superblock::new(total_blocks, 1, 0) };
     device.write_block(SUPER_A, &sb.sealed().to_block())?;
     device.write_block(SUPER_B, &empty_block())?;
     device.flush()?;
@@ -1006,6 +1026,11 @@ fn verify(number: u64, check: u32, block: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The index block last read at each level of a file's index, so a run
+/// of blocks reads each one once (`data_pointer`, `index_pointer`): four
+/// levels at most (version 26).
+type IndexCache = [Option<(u64, Block)>; 4];
+
 /// The version-8 index block holding `pointers` (at most
 /// INDEX8_POINTERS), the rest zero.
 fn index8_block(pointers: &[Ptr]) -> Block {
@@ -1018,10 +1043,10 @@ fn index8_block(pointers: &[Ptr]) -> Block {
 
 /// The first `count` pointers of a version-8 index block. One past
 /// what a volume reaches is damage.
-fn index8_pointers(number: u64, block: &Block, count: usize) -> Result<Vec<Ptr>> {
+fn index8_pointers(number: u64, block: &Block, count: usize, version: u32) -> Result<Vec<Ptr>> {
     (0..count)
         .map(|i| {
-            get_pointer(block, i * POINTER).ok_or_else(|| Error::Corrupt(format!("index block {number} names a block past the volume")))
+            get_pointer(block, i * POINTER, version).ok_or_else(|| Error::Corrupt(format!("index block {number} names a block past the volume")))
         })
         .collect()
 }
@@ -1467,6 +1492,10 @@ pub struct Volume<D: BlockDevice> {
     /// writing half a gigabyte.
     #[cfg(test)]
     depths: (usize, usize),
+    /// The same for three levels and four (version 26): more than the
+    /// first take three, more than the second four.
+    #[cfg(test)]
+    deeper: (u64, u64),
     /// Test builds: where allocation looks for a free block first (then
     /// from the start), so a test can put blocks high up.
     #[cfg(test)]
@@ -1490,6 +1519,11 @@ pub struct Volume<D: BlockDevice> {
     /// map made again from the tree looks for bad sectors it kept out.
     on_disk: Option<Bitmap>,
 }
+
+/// How many commits before 2^32 a volume below version 26 is raised to
+/// it (`big_first_use`): 2^20, about 22 minutes at the fastest commit
+/// rate measured (1285 us a commit, entry 482). The raise itself is two.
+const GENERATION_MARGIN: u64 = 1 << 20;
 
 /// The most answers `NameCache` keeps before it starts again: each is
 /// its name and 24 bytes (`Found`), about 1.5 MB in all with the map's
@@ -1828,6 +1862,14 @@ impl<D: BlockDevice> Volume<D> {
                 chosen = Some((slot, sb));
             }
         }
+        // A slot of version 26 may say more blocks than this code mounts
+        // (`max_blocks`: no JAMA free map yet): the volume is refused,
+        // nothing written - either slot, as `check` refuses it: never the
+        // other, smaller slot taken instead, whose tree the bigger one's
+        // may have given blocks of.
+        if slots_read.iter().flatten().any(|sb| sb.total_blocks > max_blocks(sb.version)) {
+            return Err((device, Error::BadSize));
+        }
         // Version 22: the newest slot only if its commit landed whole -
         // else the one before it, which nothing since has written over.
         if wanted.is_none() {
@@ -1906,6 +1948,8 @@ impl<D: BlockDevice> Volume<D> {
             on_disk: None,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
+            #[cfg(test)]
+            deeper: (Inode::reach8(2), Inode::reach8(3)),
             #[cfg(test)]
             low_mark: 0,
         };
@@ -2486,7 +2530,7 @@ impl<D: BlockDevice> Volume<D> {
     fn read_dir_block(&self, pointer: Ptr) -> Result<DirBlock> {
         let mut block = empty_block();
         self.read_checked_into(pointer, &mut block)?;
-        let dir = DirBlock::parse(&block);
+        let dir = DirBlock::parse(&block, self.sb.version);
         // Version 8's directory blocks only on a volume that may hold
         // them.
         if dir.magic != MAGIC && !(dir.magic == MAGIC_DIR8 && self.sb.version >= VERSION_CHECKSUMS) {
@@ -2495,10 +2539,10 @@ impl<D: BlockDevice> Volume<D> {
         Ok(dir)
     }
 
-    fn read_inode(&self, pointer: Ptr) -> Result<Inode> {
+    pub(crate) fn read_inode(&self, pointer: Ptr) -> Result<Inode> {
         let mut block = empty_block();
         self.read_checked_into(pointer, &mut block)?;
-        let inode = Inode::parse(&block);
+        let inode = Inode::parse(&block, self.sb.version);
         if !inode.is_valid() || (inode.is_v8() && self.sb.version < VERSION_CHECKSUMS) {
             return Err(Error::Magic);
         }
@@ -2521,7 +2565,7 @@ impl<D: BlockDevice> Volume<D> {
         let block = self.first_block(first)?;
         if let Some(buckets) = self.index_of(first.0, &block)? {
             seen.insert(first.0);
-            chain.push((first.0, DirBlock { magic: HASH_MAGIC, count: 0, next: 0, next_check: 0, meta: dir_meta(&block), entries: Vec::new() }));
+            chain.push((first.0, DirBlock { magic: HASH_MAGIC, count: 0, next: 0, next_check: 0, meta: dir_meta(&block, self.sb.version), entries: Vec::new() }));
             for bucket in buckets.into_iter().filter(|b| b.0 != 0) {
                 self.follow_chain(bucket, &mut seen, &mut chain)?;
             }
@@ -2557,7 +2601,7 @@ impl<D: BlockDevice> Volume<D> {
             first => first?,
         };
         let mut blocks = vec![pointer.0];
-        match big_attributes_more(&first) {
+        match big_attributes_more(&first, self.sb.version) {
             None => {}
             Some(Ok(more)) => blocks.extend(more.iter().map(|p| p.0)),
             Some(Err(_)) => self.lost_blocks(),
@@ -2568,10 +2612,11 @@ impl<D: BlockDevice> Volume<D> {
     /// Writes `list` (not empty) as metadata - with copies, where blocks
     /// have them: one JAA8 block when it fits one, as before version 24;
     /// else its blocks after the first, then the first naming them, so
-    /// each pointer is written with its block's check. Its first block.
-    fn write_attribute_list(&mut self, list: &[Attribute]) -> Result<Ptr> {
+    /// each pointer is written with its block's check. Its first block -
+    /// below 2^32 if `narrow` (`write_meta_below`: a symbolic link's).
+    fn write_attribute_list(&mut self, list: &[Attribute], narrow: bool) -> Result<Ptr> {
         if let Some(block) = attributes_block(list) {
-            return self.write_meta(&block);
+            return if narrow { self.write_meta_below(&block) } else { self.write_meta(&block) };
         }
         let (mut first, more) = big_attributes_blocks(list).ok_or(Error::TooBig)?;
         let mut pointers = Vec::with_capacity(more.len());
@@ -2579,7 +2624,34 @@ impl<D: BlockDevice> Volume<D> {
             pointers.push(self.write_meta(block)?);
         }
         put_big_attributes_more(&mut first, &pointers);
-        self.write_meta(&first)
+        if narrow { self.write_meta_below(&first) } else { self.write_meta(&first) }
+    }
+
+    /// `write_meta`, to a block below 2^32 if `narrow` (version 26: a
+    /// block a JAI8, JAF8 or JAH8 names in its u32 - a symbolic link's
+    /// attribute block when its target leaves no room for JAI9's wider
+    /// pointer, or an attribute block moved or copied from below 2^32,
+    /// so the layout naming it stays the one it was). None free there:
+    /// Full.
+    fn write_meta_narrow(&mut self, block: &Block, narrow: bool) -> Result<Ptr> {
+        if !narrow {
+            return self.write_meta(block);
+        }
+        let ceiling = self.ceiling;
+        self.ceiling = ceiling.min(wide_from());
+        let written = self.write_meta(block);
+        self.ceiling = ceiling;
+        written
+    }
+
+    /// `write_meta_narrow` for a symbolic link's attribute block, which
+    /// must be below 2^32: none free there is TooBig (the link cannot
+    /// have one), not Full (the volume may have room above).
+    fn write_meta_below(&mut self, block: &Block) -> Result<Ptr> {
+        self.write_meta_narrow(block, true).map_err(|error| match error {
+            Error::Full => Error::TooBig,
+            error => error,
+        })
     }
 
     /// Whether `list` can be kept, and whether it needs version 24's
@@ -2650,13 +2722,13 @@ impl<D: BlockDevice> Volume<D> {
                 }
                 Ok(Some((0..buckets).map(|b| (u64::from(get_u32(block, HASH_HEADER + 4 * b)), 0)).collect()))
             }
-            HASH_MAGIC8 => {
+            magic if is_hash8(magic, self.sb.version) => {
                 if self.sb.version < VERSION_CHECKSUMS || !valid_buckets(buckets) || buckets > HASH8_BUCKETS_MAX {
                     return refuse();
                 }
                 // A pointer past what a volume reaches is outside it:
                 // following it says so.
-                let at = |b: usize| get_pointer(block, HASH8_HEADER + POINTER * b).unwrap_or((u64::from(u32::MAX), 0));
+                let at = |b: usize| get_pointer(block, HASH8_HEADER + POINTER * b, self.sb.version).unwrap_or((u64::from(u32::MAX), 0));
                 Ok(Some((0..buckets).map(at).collect()))
             }
             _ => Ok(None),
@@ -2931,7 +3003,7 @@ impl<D: BlockDevice> Volume<D> {
         // Two levels (version 17): the group blocks first.
         let mut groups = Vec::new();
         for group in 0..if eight { map9_groups(chunks) } else { 0 } {
-            let pointer = get_pointer(&index, 16 + POINTER * group).unwrap_or((u64::from(u32::MAX), 0));
+            let pointer = get_pointer(&index, 16 + POINTER * group, self.sb.version).unwrap_or((u64::from(u32::MAX), 0));
             if !in_volume(pointer.0) {
                 return Err(bad("a group of chunks is outside the volume"));
             }
@@ -2949,9 +3021,9 @@ impl<D: BlockDevice> Volume<D> {
             let (number, check) = match eight {
                 true if !groups.is_empty() => {
                     let (_, group) = &groups[(chunk - 1) / MAP9_GROUP];
-                    get_pointer(group, POINTER * ((chunk - 1) % MAP9_GROUP)).unwrap_or((u64::from(u32::MAX), 0))
+                    get_pointer(group, POINTER * ((chunk - 1) % MAP9_GROUP), self.sb.version).unwrap_or((u64::from(u32::MAX), 0))
                 }
-                true => get_pointer(&index, 16 + POINTER * (chunk - 1)).unwrap_or((u64::from(u32::MAX), 0)),
+                true => get_pointer(&index, 16 + POINTER * (chunk - 1), self.sb.version).unwrap_or((u64::from(u32::MAX), 0)),
                 false => (u64::from(get_u32(&index, 16 + 4 * (chunk - 1))), 0),
             };
             if !in_volume(number) {
@@ -3007,21 +3079,21 @@ impl<D: BlockDevice> Volume<D> {
             if magic == MAP_MAGIC9 {
                 // Two levels: the groups, and the chunks they name.
                 for group in 0..map9_groups(chunks) {
-                    let number = get_pointer(&block, 16 + POINTER * group).map_or(0, |p| p.0);
+                    let number = get_pointer(&block, 16 + POINTER * group, self.sb.version).map_or(0, |p| p.0);
                     if !inside(number) {
                         continue;
                     }
                     named.push(number);
                     if let Ok(pointers) = self.read(number) {
                         let here = (chunks - group * MAP9_GROUP).min(MAP9_GROUP);
-                        named.extend((0..here).filter_map(|i| get_pointer(&pointers, POINTER * i)).map(|p| p.0).filter(|&n| inside(n)));
+                        named.extend((0..here).filter_map(|i| get_pointer(&pointers, POINTER * i, self.sb.version)).map(|p| p.0).filter(|&n| inside(n)));
                     }
                 }
                 return named;
             }
             for chunk in 1..=chunks {
                 let number = match eight {
-                    true => get_pointer(&block, 16 + POINTER * (chunk - 1)).map_or(0, |p| p.0),
+                    true => get_pointer(&block, 16 + POINTER * (chunk - 1), self.sb.version).map_or(0, |p| p.0),
                     false => u64::from(get_u32(&block, 16 + 4 * (chunk - 1))),
                 };
                 if inside(number) {
@@ -3292,7 +3364,7 @@ impl<D: BlockDevice> Volume<D> {
                 let Some(block) = block else { return Ok(reads) };
                 scrub.stack.push(Visit::Finish { number: first.0 });
                 // Its attribute block (version 23), as a file's.
-                if let Some(attributes) = dir_meta(&block).map(|d| d.attributes).filter(|a| a.0 != 0) {
+                if let Some(attributes) = dir_meta(&block, self.sb.version).map(|d| d.attributes).filter(|a| a.0 != 0) {
                     scrub.stack.push(Visit::Attributes { block: attributes, first: true });
                 }
                 // A hashed directory: its index, then each bucket's chain.
@@ -3302,7 +3374,7 @@ impl<D: BlockDevice> Volume<D> {
                             scrub.stack.push(Visit::Chain { block: bucket, depth, snapshots });
                         }
                     }
-                    Ok(None) => self.scrub_entries(scrub, &DirBlock::parse(&block), depth, snapshots),
+                    Ok(None) => self.scrub_entries(scrub, &DirBlock::parse(&block, self.sb.version), depth, snapshots),
                     Err(_) => {}
                 }
                 Ok(reads)
@@ -3314,7 +3386,7 @@ impl<D: BlockDevice> Volume<D> {
                 let (block, reads) = self.scrub_block(scrub, pointer, wrote)?;
                 if let Some(block) = block {
                     scrub.stack.push(Visit::Finish { number: pointer.0 });
-                    self.scrub_entries(scrub, &DirBlock::parse(&block), depth, snapshots);
+                    self.scrub_entries(scrub, &DirBlock::parse(&block, self.sb.version), depth, snapshots);
                 }
                 Ok(reads)
             }
@@ -3325,14 +3397,14 @@ impl<D: BlockDevice> Volume<D> {
                 let (block, reads) = self.scrub_block(scrub, pointer, wrote)?;
                 let Some(block) = block else { return Ok(reads) };
                 scrub.stack.push(Visit::Finish { number: pointer.0 });
-                let inode = Inode::parse(&block);
+                let inode = Inode::parse(&block, self.sb.version);
                 if inode.attributes.0 != 0 {
                     scrub.stack.push(Visit::Attributes { block: inode.attributes, first: true });
                 }
                 // A file's index blocks (version 8): those its pointers
                 // name, a level above its data or two. A symbolic link and
                 // an inline file have none; data blocks have no copy.
-                if inode.is_v8() && inode.kind == TYPE_FILE && inode.inline.is_none() && (1..=2).contains(&inode.depth) {
+                if inode.is_v8() && inode.kind == TYPE_FILE && inode.inline.is_none() && (1..=max_depth(self.sb.version)).contains(&inode.depth) {
                     for (&number, &check) in inode.blocks.iter().zip(&inode.checks).filter(|(&n, _)| n != 0) {
                         scrub.stack.push(Visit::Index { block: (number, check), level: inode.depth });
                     }
@@ -3348,11 +3420,11 @@ impl<D: BlockDevice> Volume<D> {
                     return Ok(0);
                 }
                 let (block, reads) = self.scrub_block(scrub, pointer, wrote)?;
-                if let (Some(block), 2) = (block, level) {
+                if let (Some(block), 2..) = (block, level) {
                     scrub.stack.push(Visit::Finish { number: pointer.0 });
                     for at in 0..INDEX8_POINTERS {
-                        if let Some(child) = get_pointer(&block, at * POINTER).filter(|p| p.0 != 0) {
-                            scrub.stack.push(Visit::Index { block: child, level: 1 });
+                        if let Some(child) = get_pointer(&block, at * POINTER, self.sb.version).filter(|p| p.0 != 0) {
+                            scrub.stack.push(Visit::Index { block: child, level: level - 1 });
                         }
                     }
                 } else {
@@ -3365,7 +3437,7 @@ impl<D: BlockDevice> Volume<D> {
                     return Ok(0);
                 }
                 let (read, reads) = self.scrub_block(scrub, block, wrote)?;
-                let more = read.filter(|_| first && self.sb.version >= VERSION_BIG_ATTRIBUTES).and_then(|read| big_attributes_more(&read));
+                let more = read.filter(|_| first && self.sb.version >= VERSION_BIG_ATTRIBUTES).and_then(|read| big_attributes_more(&read, self.sb.version));
                 if let Some(Ok(more)) = more {
                     scrub.stack.push(Visit::Finish { number: block.0 });
                     for pointer in more {
@@ -3809,8 +3881,8 @@ impl<D: BlockDevice> Volume<D> {
             // come, unless both name the same - the case of every copy of
             // a directory a change below it wrote (its first block is
             // written from the old one's `DirMeta`).
-            let old_attributes = dir_meta(&self.first_block(old)?).map_or((0, 0), |d| d.attributes);
-            let new_attributes = dir_meta(&self.first_block(new)?).map_or((0, 0), |d| d.attributes);
+            let old_attributes = dir_meta(&self.first_block(old)?, self.sb.version).map_or((0, 0), |d| d.attributes);
+            let new_attributes = dir_meta(&self.first_block(new)?, self.sb.version).map_or((0, 0), |d| d.attributes);
             if old_attributes.0 != new_attributes.0 {
                 for number in self.attribute_blocks(old_attributes)? {
                     self.push_meta(&mut gone, number);
@@ -3919,7 +3991,8 @@ impl<D: BlockDevice> Volume<D> {
         }
         let was = self.read_inode((old.inode, old.check))?;
         let is = self.read_inode((new.inode, new.check))?;
-        let fits = |inode: &Inode| inode.is_v8() && inode.inline.is_none() && inode.depth <= 2 && inode.blocks.len() == Inode::pointers8(inode.block_count, inode.depth) && inode.checks.len() == inode.blocks.len();
+        let most = max_depth(self.sb.version);
+        let fits = |inode: &Inode| inode.is_v8() && inode.inline.is_none() && inode.depth <= most && inode.blocks.len() == Inode::pointers8(inode.block_count, inode.depth) && inode.checks.len() == inode.blocks.len();
         if !fits(&was) || !fits(&is) || was.depth != is.depth {
             return Ok(None);
         }
@@ -3969,7 +4042,7 @@ impl<D: BlockDevice> Volume<D> {
                     }
                     v.push_meta(out, pointer.0);
                     let block = v.read_index(pointer)?;
-                    index8_pointers(pointer.0, &block, here)
+                    index8_pointers(pointer.0, &block, here, v.sb.version)
                 };
                 let at = base + i;
                 let olds = below(self, a, holds(was.block_count, height, at), &mut gone)?;
@@ -4574,6 +4647,19 @@ impl<D: BlockDevice> Volume<D> {
         self.raise_version(VERSION_RECORD)
     }
 
+    /// Before a change: a volume below version 26 whose generation has
+    /// passed 2^32 - GENERATION_MARGIN raised to 26, in commits of its own
+    /// first, before a commit would need the generation's high word
+    /// (docs/design/taajfs-pools.md). Not an encrypted volume, never
+    /// raised: its commits stop at 2^32 ("generation counter exhausted").
+    /// Not while repairing: the next change raises it.
+    fn big_first_use(&mut self) -> Result<()> {
+        if self.repairing || self.encrypted() || self.lowest >= VERSION_BIG || self.sb.generation < (1 << 32) - GENERATION_MARGIN {
+            return Ok(());
+        }
+        self.allow_big()
+    }
+
     /// Makes the volume one of version 22 now (j115-3; see
     /// `set_record_raise`).
     pub fn allow_records(&mut self) -> Result<()> {
@@ -4606,15 +4692,20 @@ impl<D: BlockDevice> Volume<D> {
         meta.changed = time;
         let links = old.map_or(1, |inode| inode.links);
         let attributes = old.map_or((0, 0), |inode| inode.attributes);
+        // Its attribute block past u32 (version 26): a JAI9, which holds
+        // four bytes fewer - a file of 4013 to 4016 bytes goes to a block,
+        // as any file past the inline room does.
+        if data.len() > Inode::room8(attributes.0) {
+            let blocks = self.blocks_of(data, meta.key)?;
+            return self.write_inode8_from(data.len() as u64, TYPE_FILE, blocks, meta, stamp, time, links, attributes, None);
+        }
         let inode = Inode { links, attributes, inline: Some(data.to_vec()), depth: INLINE_DEPTH, ..Inode::new8(data.len() as u64, TYPE_FILE, 0, 0, Vec::new(), meta, stamp, time) };
         self.write_meta(&inode.to_block())
     }
 
-    /// The data blocks of the file of `inode`, for a change that leaves
-    /// it bigger than an inode holds: an inline file's bytes written out
-    /// to blocks first (a block of zeros a hole), others' as they are.
-    fn file_blocks_out(&mut self, inode: &Inode, key: u16) -> Result<Vec<Ptr>> {
-        let Some(data) = &inode.inline else { return self.file_blocks(inode) };
+    /// `data` written to data blocks, sealed with `key`: a block of
+    /// zeros a hole.
+    fn blocks_of(&mut self, data: &[u8], key: u16) -> Result<Vec<Ptr>> {
         let mut blocks = Vec::with_capacity(data.len().div_ceil(BLOCK_SIZE));
         for chunk in data.chunks(BLOCK_SIZE) {
             if chunk.iter().all(|&b| b == 0) {
@@ -4626,6 +4717,16 @@ impl<D: BlockDevice> Volume<D> {
             blocks.push(self.write_data(&block, key)?);
         }
         Ok(blocks)
+    }
+
+    /// The data blocks of the file of `inode`, for a change that leaves
+    /// it bigger than an inode holds: an inline file's bytes written out
+    /// to blocks first (a block of zeros a hole), others' as they are.
+    fn file_blocks_out(&mut self, inode: &Inode, key: u16) -> Result<Vec<Ptr>> {
+        match &inode.inline {
+            Some(data) => self.blocks_of(data, key),
+            None => self.file_blocks(inode),
+        }
     }
 
     /// The first `length` bytes of the file `file`, zeros past its end
@@ -5156,11 +5257,17 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// The record of a wipe owed, saying the block it has reached
-    /// (0: none yet), in the tree being changed.
+    /// (0: none yet), in the tree being changed: a u32, 4 bytes, as it
+    /// always was; a u64, 8 bytes, from version 26 (`wipe_owed_start`
+    /// reads either).
     fn write_wipe_record(&mut self, next: u64) -> Result<()> {
-        // Kept as a u32, 4 bytes, as it always was.
-        let next = u32::try_from(next).map_err(|_| Error::TooBig)?;
-        let entry = self.write_whole(WIPE_OWED_FILE, &next.to_le_bytes())?;
+        let next = to_disk(next);
+        let bytes = if self.sb.version >= VERSION_BIG {
+            next.to_le_bytes().to_vec()
+        } else {
+            u32::try_from(next).map_err(|_| Error::TooBig)?.to_le_bytes().to_vec()
+        };
+        let entry = self.write_whole(WIPE_OWED_FILE, &bytes)?;
         let root = self.rewrite_path_from(self.root(), &[], WIPE_OWED_FILE, Some(entry))?;
         self.commit(root)
     }
@@ -5190,9 +5297,14 @@ impl<D: BlockDevice> Volume<D> {
             return Ok(None);
         };
         let saved = self.read_whole(&entry)?;
-        let from = match saved.get(..4) {
-            Some(bytes) => u64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
-            None => 0,
+        // 8 bytes on a volume of version 26 are a u64; else the first 4
+        // are a u32, as they always were (a volume raised to 26 may keep
+        // a record written before); fewer say nothing, and the wipe
+        // starts from the beginning.
+        let from = match saved.len() {
+            8.. if self.sb.version >= VERSION_BIG => from_disk(u64::from_le_bytes(saved[..8].try_into().expect("8 bytes"))),
+            4.. => from_disk(u64::from(u32::from_le_bytes(saved[..4].try_into().expect("4 bytes")))),
+            _ => 0,
         };
         let mut wipe = self.wipe_start()?;
         wipe.next = wipe.next.max(from).min(self.sb.total_blocks);
@@ -5273,7 +5385,9 @@ impl<D: BlockDevice> Volume<D> {
             return None;
         }
         let sb = Superblock::parse(&block);
-        if sb.generation >= self.sb.generation {
+        // (Bigger than this code mounts: no tree of this volume's - its
+        // mount refuses such a slot - and no map of that size is made.)
+        if sb.generation >= self.sb.generation || sb.total_blocks > max_blocks(sb.version) {
             return None;
         }
         let (mut reached, _) = self.walked((sb.root_dir, sb.root_check)).ok()?;
@@ -5315,13 +5429,16 @@ impl<D: BlockDevice> Volume<D> {
         };
 
         // A wrapped generation would make the new superblock look OLDER
-        // than the one it replaces, and mount would pick the old one. The
-        // superblock keeps it as a u32: past that it is exhausted too.
+        // than the one it replaces, and mount would pick the old one.
+        // Below version 26 the superblock keeps it as a u32: past that it
+        // is exhausted too (a volume that may be raised was raised long
+        // before, `big_first_use`; an encrypted one stops here). From 26
+        // it is a u64.
         let generation = self
             .sb
             .generation
             .checked_add(1)
-            .filter(|&next| u32::try_from(next).is_ok())
+            .filter(|&next| version >= VERSION_BIG || u32::try_from(next).is_ok())
             .ok_or_else(|| Error::Corrupt("generation counter exhausted".to_string()))?;
 
         // Version 8: the superblock carries the root's check - written
@@ -5415,7 +5532,8 @@ impl<D: BlockDevice> Volume<D> {
                 .map(|(&n, &c)| (n, c))
                 .collect();
             blocks.sort_unstable();
-            listed = blocks.len() <= RECORD_MAX;
+            // (A TFCR, or a TFC2 if one is past u32: `CommitRecord`.)
+            listed = CommitRecord::fits(&blocks);
             // The test build: every block given out since the last commit
             // that the new map keeps is listed - nothing the tree or the
             // map came to use reaches the disk unchecked.
@@ -6063,6 +6181,13 @@ impl<D: BlockDevice> Volume<D> {
         if total < self.sb.total_blocks && !self.holds.is_empty() {
             return Err(Error::Held);
         }
+        // Past MAX_BLOCKS17 a volume is of version 26 (fs-pool-1), which
+        // an encrypted one never is: refused with its own error, before
+        // anything is written (its seal tree reaches about 51.6 TiB
+        // anyway).
+        if self.encrypted() && total > MAX_BLOCKS17 {
+            return Err(Error::Encrypted("not grown past about 10.6 TiB: that takes version 26, which an encrypted volume is not raised to"));
+        }
         if self.encrypted() && total > self.sb.total_blocks {
             // Its new seal tree is written past the old one first
             // (grow-crypt-1): checked before anything is written. No block
@@ -6083,11 +6208,15 @@ impl<D: BlockDevice> Volume<D> {
                 return Err(Error::SealRoom(most));
             }
         }
-        if !(8..=MAX_BLOCKS17).contains(&total) {
+        if !(8..=max_blocks(VERSION_NEWEST)).contains(&total) {
             return Err(Error::BadSize);
         }
         if total > max_blocks(self.sb.version) {
-            if total > MAX_BLOCKS8 {
+            if total > MAX_BLOCKS17 {
+                // (Not reached until this code writes JAMA maps: see
+                // `max_blocks`.)
+                self.allow_big()?;
+            } else if total > MAX_BLOCKS8 {
                 self.raise_version(VERSION_LIMITS)?;
             } else {
                 self.allow_checksums()?;
@@ -6161,10 +6290,11 @@ impl<D: BlockDevice> Volume<D> {
             // pointers, each a chain.
             Some(buckets) => {
                 let mut block = self.read_checked(first)?;
-                let eight = get_u32(&block, 0) == HASH_MAGIC8;
+                let eight = is_hash8(get_u32(&block, 0), self.sb.version);
                 let mut changed = first.0 >= moves.limit;
-                // Its attributes (version 23), named in the index.
-                if let Some(mut dir) = dir_meta(&block).filter(|d| d.attributes.0 != 0) {
+                // Its attributes (version 23), named in the index. (An
+                // index holds either layout's field: `put_dir_meta`.)
+                if let Some(mut dir) = dir_meta(&block, self.sb.version).filter(|d| d.attributes.0 != 0) {
                     let to = self.moved_attributes(dir.attributes, moves)?;
                     if to != dir.attributes {
                         changed = true;
@@ -6351,7 +6481,7 @@ impl<D: BlockDevice> Volume<D> {
         let mut block = self.read_index(pointer)?;
         let mut changed = pointer.0 >= moves.limit;
         let mut left = count;
-        for (i, from) in index8_pointers(pointer.0, &block, here)?.into_iter().enumerate() {
+        for (i, from) in index8_pointers(pointer.0, &block, here, self.sb.version)?.into_iter().enumerate() {
             let to = self.moved_pointer(from, levels - 1, left.min(per), moves)?;
             left = left.saturating_sub(per);
             if to != from {
@@ -6371,16 +6501,20 @@ impl<D: BlockDevice> Volume<D> {
     /// A big list (version 24): each block after the first moved, and
     /// the first written again if it is past the limit or names one that
     /// moved.
+    ///
+    /// The first block, which an inode or a directory names, stays below
+    /// 2^32 if it was (`write_meta_narrow`): the layout that names it is
+    /// not changed by a move.
     fn moved_attributes(&mut self, pointer: Ptr, moves: &mut Moves) -> Result<Ptr> {
         if pointer.0 == 0 || self.sb.version < VERSION_BIG_ATTRIBUTES {
-            return self.moved_block(pointer, true, moves);
+            return self.moved_first_attributes(pointer, moves);
         }
         if let Some(&to) = moves.moved.get(&pointer.0) {
             return Ok(to);
         }
         let mut first = self.read_checked(pointer)?;
-        let Some(more) = big_attributes_more(&first) else {
-            return self.moved_block(pointer, true, moves);
+        let Some(more) = big_attributes_more(&first, self.sb.version) else {
+            return self.moved_first_attributes(pointer, moves);
         };
         let more = more.map_err(|why| Error::Corrupt(format!("attribute block {}: {why}", pointer.0)))?;
         let mut changed = pointer.0 >= moves.limit;
@@ -6392,10 +6526,25 @@ impl<D: BlockDevice> Volume<D> {
         }
         let to = if changed {
             put_big_attributes_more(&mut first, &moved);
-            self.write_meta(&first)?
+            self.write_meta_narrow(&first, !wide(pointer.0))?
         } else {
             pointer
         };
+        moves.moved.insert(pointer.0, to);
+        Ok(to)
+    }
+
+    /// An attribute list's first block of one block (`moved_block`'s
+    /// work), kept below 2^32 if it was.
+    fn moved_first_attributes(&mut self, pointer: Ptr, moves: &mut Moves) -> Result<Ptr> {
+        if pointer.0 == 0 || pointer.0 < moves.limit {
+            return Ok(pointer);
+        }
+        if let Some(&to) = moves.moved.get(&pointer.0) {
+            return Ok(to);
+        }
+        let block = self.read_checked(pointer)?;
+        let to = self.write_meta_narrow(&block, !wide(pointer.0))?;
         moves.moved.insert(pointer.0, to);
         Ok(to)
     }
@@ -6528,7 +6677,7 @@ impl<D: BlockDevice> Volume<D> {
         let count = inode.block_count;
         let depth = u32::from(inode.depth);
         let per = INDEX8_POINTERS as u64;
-        if depth > 2 || count > INODE8_POINTERS as u64 * per.pow(depth) || inode.blocks.len() != Inode::pointers8(count, inode.depth) {
+        if inode.depth > max_depth(self.sb.version) || count > Inode::reach8(inode.depth) || inode.blocks.len() != Inode::pointers8(count, inode.depth) {
             return Err(Error::Corrupt(format!("a file says it has {count} blocks under {depth} levels of index")));
         }
         let mut level: Vec<Ptr> = inode.blocks.iter().copied().zip(inode.checks.iter().copied()).collect();
@@ -6546,7 +6695,7 @@ impl<D: BlockDevice> Volume<D> {
                 }
                 index.push(pointer.0);
                 let block = self.read_index(pointer)?;
-                next.extend(index8_pointers(pointer.0, &block, here)?);
+                next.extend(index8_pointers(pointer.0, &block, here, self.sb.version)?);
             }
             level = next;
         }
@@ -6560,7 +6709,7 @@ impl<D: BlockDevice> Volume<D> {
         let count = inode.block_count;
         let depth = u32::from(inode.depth);
         let per = INDEX8_POINTERS as u64;
-        if depth > 2 || count > INODE8_POINTERS as u64 * per.pow(depth) || inode.blocks.len() != Inode::pointers8(count, inode.depth) || inode.checks.len() != inode.blocks.len() {
+        if inode.depth > max_depth(self.sb.version) || count > Inode::reach8(inode.depth) || inode.blocks.len() != Inode::pointers8(count, inode.depth) || inode.checks.len() != inode.blocks.len() {
             return Err(Error::Corrupt(format!("a file says it has {count} blocks under {depth} levels of index")));
         }
         let mut levels: Vec<Vec<Ptr>> = vec![inode.blocks.iter().copied().zip(inode.checks.iter().copied()).collect()];
@@ -6574,7 +6723,7 @@ impl<D: BlockDevice> Volume<D> {
                     continue;
                 }
                 let block = self.read_index(pointer)?;
-                next.extend(index8_pointers(pointer.0, &block, here)?);
+                next.extend(index8_pointers(pointer.0, &block, here, self.sb.version)?);
             }
             levels.push(next);
         }
@@ -6584,7 +6733,7 @@ impl<D: BlockDevice> Volume<D> {
     /// Data block `n` of a file, with its check, without reading every
     /// index block: None past its end. `cache` keeps the index block last
     /// read at each level, so a run of blocks reads each one once.
-    fn data_pointer(&self, inode: &Inode, n: u64, cache: &mut [Option<(u64, Block)>; 2]) -> Result<Option<Ptr>> {
+    fn data_pointer(&self, inode: &Inode, n: u64, cache: &mut IndexCache) -> Result<Option<Ptr>> {
         // (An index past what `usize` holds is past every list here.)
         if !inode.is_big() {
             let Ok(n) = usize::try_from(n) else { return Ok(None) };
@@ -6600,7 +6749,7 @@ impl<D: BlockDevice> Volume<D> {
             return Ok(Some((u64::from(get_u32(block, (n % per) as usize * 4)), 0)));
         }
         let depth = u32::from(inode.depth);
-        if depth > 2 {
+        if inode.depth > max_depth(self.sb.version) {
             return Err(Error::Corrupt(format!("a file has {depth} levels of index")));
         }
         let per = INDEX8_POINTERS as u64;
@@ -6614,7 +6763,7 @@ impl<D: BlockDevice> Volume<D> {
             // How many data blocks each pointer in this index block covers.
             let span = per.pow(depth - 1 - level);
             let block = self.cached_index(&mut cache[level as usize], pointer)?;
-            pointer = get_pointer(block, (n / span % per) as usize * POINTER)
+            pointer = get_pointer(block, (n / span % per) as usize * POINTER, self.sb.version)
                 .ok_or_else(|| Error::Corrupt(format!("index block {} names a block past the volume", pointer.0)))?;
         }
         Ok(Some(pointer))
@@ -6641,19 +6790,58 @@ impl<D: BlockDevice> Volume<D> {
 
     /// How many levels of index blocks a version-8 inode of `count` data
     /// blocks has: none while its own pointers name them all, one while
-    /// its pointers to index blocks do, else two.
-    fn depth8(&self, count: usize) -> u16 {
+    /// its pointers to index blocks do, two while theirs do; then three,
+    /// then four (version 26: `allow_depth` raises a volume for them
+    /// first). Past four, more than any file may have, 5: `write_inode8`
+    /// refuses it.
+    fn depth8(&self, count: u64) -> u16 {
         #[cfg(test)]
-        let (one, two) = self.depths;
+        let reach = [self.depths.0 as u64, self.depths.1 as u64, self.deeper.0, self.deeper.1, Inode::reach8(4)];
         #[cfg(not(test))]
-        let (one, two) = (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS);
-        if count <= one {
-            0
-        } else if count <= two {
-            1
-        } else {
-            2
+        let reach = [Inode::reach8(0), Inode::reach8(1), Inode::reach8(2), Inode::reach8(3), Inode::reach8(4)];
+        reach.iter().position(|&most| count <= most).unwrap_or(reach.len()) as u16
+    }
+
+    /// Before a change that leaves a file of `count` blocks: a volume
+    /// below version 26 raised to it if the file needs three levels of
+    /// index or four (`depth8`), in commits of its own first
+    /// (`raise_version`'s way). An encrypted volume, never raised to 26,
+    /// keeps its files to two levels: TooBig. Past four levels, TooBig.
+    fn allow_depth(&mut self, count: u64) -> Result<()> {
+        // (Below version 8 a file is at most MAX_FILE_SIZE: no index of
+        // version 8's at all.)
+        if !self.checksumming() {
+            return Ok(());
         }
+        let depth = self.depth8(count);
+        if depth > max_depth(VERSION_NEWEST) {
+            return Err(Error::TooBig);
+        }
+        if depth > max_depth(self.sb.version) {
+            if self.encrypted() {
+                return Err(Error::TooBig);
+            }
+            self.allow_big()?;
+        }
+        Ok(())
+    }
+
+    /// Makes the volume one of version 26 (fs-pool-1): both slots, its
+    /// blocks from then on in version 8's layouts, with numbers past u32
+    /// where they need them - asked for by what needs it (a file of
+    /// three levels, a generation near 2^32, mkfs), never on its own. An
+    /// encrypted volume is not raised: its superblock's MAC does not
+    /// cover the generation's high word, and its seals keep u32
+    /// generations (docs/design/taajfs-pools.md).
+    pub fn allow_big(&mut self) -> Result<()> {
+        if self.lowest >= VERSION_BIG {
+            return Ok(());
+        }
+        if self.encrypted() {
+            return Err(Error::Encrypted("not raised to version 26: its superblock's MAC and its seals keep 32-bit generations"));
+        }
+        self.allow_checksums()?;
+        self.raise_version(VERSION_BIG)
     }
 
     /// Writes a new inode for a file of `size` bytes in `blocks` (each
@@ -6732,11 +6920,18 @@ impl<D: BlockDevice> Volume<D> {
     #[allow(clippy::too_many_arguments)]
     fn write_inode8_from(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, meta: Meta, stamp: u64, time: u64, links: u16, attributes: Ptr, reuse: Option<&Inode>) -> Result<Ptr> {
         let count = blocks.len();
+        let depth = self.depth8(count as u64);
+        // Deeper than the volume's version allows (version 26's levels
+        // three and four): its caller raises it first (`allow_depth`), so
+        // a file that still needs more - on an encrypted volume - is
+        // refused before anything is written.
+        if depth > max_depth(self.sb.version) {
+            return Err(Error::TooBig);
+        }
         let mut level = Vec::with_capacity(count);
         for (number, known) in blocks {
             level.push((number, self.data_check_of(number, known)));
         }
-        let depth = self.depth8(count);
         let old = match reuse {
             // A damaged old file is replaced all the same (`write_file`):
             // its index blocks are then not kept, not an error.
@@ -6793,6 +6988,7 @@ impl<D: BlockDevice> Volume<D> {
     fn change<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.id_first_use()?;
         self.record_first_use()?;
+        self.big_first_use()?;
         let before = (self.used.clone(), self.used_count, self.fresh.len(), self.sb.generation);
         let result = operation(self);
         if result.is_err() {
@@ -7129,7 +7325,7 @@ impl<D: BlockDevice> Volume<D> {
         let firsts = self.descend_from(root, dirs)?;
         let first = firsts[dirs.len()];
         let block = self.first_block(first)?;
-        let meta = dir_meta(&block).or(Some(DirMeta::new(Meta::new(MODE_DIR), 0)));
+        let meta = dir_meta(&block, self.sb.version).or(Some(DirMeta::new(Meta::new(MODE_DIR), 0)));
         let mut entries = self.entries(first)?;
         let mut changed = false;
         for (name, edit) in edits {
@@ -7160,7 +7356,7 @@ impl<D: BlockDevice> Volume<D> {
     fn rewrite_directory(&mut self, first: Ptr, name: &str, replacement: Option<DirEntry>) -> Result<Ptr> {
         let eight = self.checksumming();
         let block = self.first_block(first)?;
-        let meta = dir_meta(&block).or(Some(DirMeta::new(Meta::new(MODE_DIR), 0)));
+        let meta = dir_meta(&block, self.sb.version).or(Some(DirMeta::new(Meta::new(MODE_DIR), 0)));
         let most = if eight { HASH8_BUCKETS_MAX } else { HASH_BUCKETS_MAX };
         let key = name.as_bytes();
         // A hashed directory: only the bucket the name is in changes, and
@@ -7287,8 +7483,10 @@ impl<D: BlockDevice> Volume<D> {
                 entry.check = self.check_of(entry.inode, entry.check);
             }
         }
-        // Where each block's entries start.
-        let starts: Vec<usize> = pack_as(&entries, eight).iter().scan(0, |at, chunk| Some(core::mem::replace(at, *at + chunk.len()))).collect();
+        // Where each block's entries start. (A first block whose
+        // attribute block is past u32 is a JAF9, of a slot fewer.)
+        let first = if eight { DirBlock::capacity8(meta.as_ref()) } else { DIR_ENTRIES };
+        let starts: Vec<usize> = pack_first(&entries, eight, first).iter().scan(0, |at, chunk| Some(core::mem::replace(at, *at + chunk.len()))).collect();
         if starts.len() > MAX_DIR_BLOCKS {
             return Err(Error::Full);
         }
@@ -7491,7 +7689,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         let found = if kind == TYPE_DIR {
             let block = self.first_block(pointer)?;
-            let DirMeta { meta, modified, .. } = dir_meta(&block).unwrap_or(DirMeta::new(Meta::new(MODE_DIR), 0));
+            let DirMeta { meta, modified, .. } = dir_meta(&block, self.sb.version).unwrap_or(DirMeta::new(Meta::new(MODE_DIR), 0));
             Metadata::new(kind, 0, meta, modified, 0, 2)
         } else {
             let inode = self.read_inode(pointer)?;
@@ -7588,11 +7786,14 @@ impl<D: BlockDevice> Volume<D> {
     /// its attribute block too (version 23).
     fn dir_with(&mut self, first: Ptr, change: impl FnOnce(&mut DirMeta)) -> Result<Ptr> {
         let mut block = self.first_block(first)?;
-        let mut dir = dir_meta(&block).unwrap_or(DirMeta::new(Meta::new(MODE_DIR), 0));
+        let mut dir = dir_meta(&block, self.sb.version).unwrap_or(DirMeta::new(Meta::new(MODE_DIR), 0));
         change(&mut dir);
         self.newest = self.newest.max(dir.modified);
         let magic = get_u32(&block, 0);
-        if magic == MAGIC_DIR8 || magic == HASH_MAGIC8 {
+        // In place, unless the attribute block past u32 makes the first
+        // block a JAF9 of a slot fewer than it fills: then the chain is
+        // written again, its last entry moved on.
+        if (is_dir8(magic, self.sb.version) || is_hash8(magic, self.sb.version)) && dir_meta_fits(&block, &dir) {
             put_dir_meta(&mut block, &dir);
             return self.write_meta(&block);
         }
@@ -7647,7 +7848,7 @@ impl<D: BlockDevice> Volume<D> {
     /// (version 23), named by that block.
     fn dir_attributes_of(&mut self, first: Ptr) -> Result<Vec<Attribute>> {
         let block = self.first_block(first)?;
-        let pointer = dir_meta(&block).map_or((0, 0), |dir| dir.attributes);
+        let pointer = dir_meta(&block, self.sb.version).map_or((0, 0), |dir| dir.attributes);
         self.attribute_list(pointer, VERSION_DIR_ATTRIBUTES)
     }
 
@@ -7678,7 +7879,7 @@ impl<D: BlockDevice> Volume<D> {
         let corrupt = |why: String| Error::Corrupt(format!("attribute block {}: {why}", pointer.0));
         // A big list (version 24): its first block, and those it names,
         // each read through its check.
-        if let Some(more) = big_attributes_more(&block) {
+        if let Some(more) = big_attributes_more(&block, self.sb.version) {
             if self.sb.version < VERSION_BIG_ATTRIBUTES {
                 return Err(corrupt(format!("a big list, on a volume of version {}", self.sb.version)));
             }
@@ -7686,7 +7887,7 @@ impl<D: BlockDevice> Volume<D> {
             for pointer in more.map_err(corrupt)? {
                 blocks.push(self.read_checked(pointer)?);
             }
-            return parse_big_attributes(&block, &blocks).map_err(corrupt);
+            return parse_big_attributes(&block, &blocks, self.sb.version).map_err(corrupt);
         }
         parse_attributes(&block).map_err(corrupt)
     }
@@ -7790,9 +7991,24 @@ impl<D: BlockDevice> Volume<D> {
                 pointer = v.inode_with_meta(pointer, |_, _| {})?;
             }
             let mut inode = v.read_inode(pointer)?;
-            inode.attributes = if list.is_empty() { (0, 0) } else { v.write_attribute_list(&list)? };
+            // A symbolic link of 4013 to 4016 bytes stays JAI8, which has
+            // no room for JAI9's pointer: its attribute block below 2^32,
+            // or (none free there) TooBig, nothing changed.
+            let narrow = inode.kind == TYPE_SYMLINK && inode.target.len() > INLINE_MAX9;
+            inode.attributes = match list.is_empty() {
+                true => (0, 0),
+                false => v.write_attribute_list(&list, narrow)?,
+            };
             inode.meta.changed = v.time_now();
-            let new = v.write_meta(&inode.to_block())?;
+            let new = match inode.inline.take() {
+                // An inline file of 4013 to 4016 bytes whose attribute
+                // block is past u32 goes to a block (JAI9 holds 4012).
+                Some(data) if data.len() > Inode::room8(inode.attributes.0) => {
+                    let blocks = v.blocks_of(&data, inode.meta.key)?;
+                    v.write_inode8_from(inode.size, inode.kind, blocks, inode.meta, inode.stamp, inode.time, inode.links, inode.attributes, None)?
+                }
+                inline => v.write_meta(&Inode { inline, ..inode }.to_block())?,
+            };
             let replaced = DirEntry { inode: new.0, check: new.1, ..entry };
             let root = v.rewrite_path(&dirs, leaf, Some(replaced))?;
             // The indexes (J112), in the same commit.
@@ -7825,7 +8041,7 @@ impl<D: BlockDevice> Volume<D> {
         self.allow_checksums()?;
         self.raise_version(if big { VERSION_BIG_ATTRIBUTES } else { VERSION_DIR_ATTRIBUTES })?;
         self.change(|v| {
-            let attributes = if list.is_empty() { (0, 0) } else { v.write_attribute_list(&list)? };
+            let attributes = if list.is_empty() { (0, 0) } else { v.write_attribute_list(&list, false)? };
             let now = v.time_now();
             let named = |dir: &mut DirMeta| {
                 dir.attributes = attributes;
@@ -8084,7 +8300,7 @@ impl<D: BlockDevice> Volume<D> {
                 return Err(corrupt("not a file".into()));
             }
             let inode = self.read_inode((entry.inode, entry.check))?;
-            let first = match self.data_pointer(&inode, 0, &mut [None, None])? {
+            let first = match self.data_pointer(&inode, 0, &mut [None; 4])? {
                 Some(pointer) if pointer.0 != 0 => Some(self.read_checked(pointer)?),
                 _ => None,
             };
@@ -8117,7 +8333,7 @@ impl<D: BlockDevice> Volume<D> {
             return Err(corrupt("not a file".into()));
         }
         let inode = self.read_inode((entry.inode, entry.check))?;
-        let first = match self.data_pointer(&inode, 0, &mut [None, None])? {
+        let first = match self.data_pointer(&inode, 0, &mut [None; 4])? {
             Some(pointer) if pointer.0 != 0 => Some(self.read_checked(pointer)?),
             _ => None,
         };
@@ -8145,7 +8361,7 @@ impl<D: BlockDevice> Volume<D> {
         let Indexes { names, names_inode, names_changed, .. } = indexes;
         let done = match names.as_mut().expect("read above") {
             NameMap::List(list) => list.insert(number, path),
-            NameMap::Tree(tree) => tree.insert(&mut FileNodes { volume: self, inode: names_inode.as_ref(), cache: [None, None] }, number, path)?,
+            NameMap::Tree(tree) => tree.insert(&mut FileNodes { volume: self, inode: names_inode.as_ref(), cache: [None; 4] }, number, path)?,
         };
         *names_changed |= done;
         Ok(done)
@@ -8158,7 +8374,7 @@ impl<D: BlockDevice> Volume<D> {
         let Indexes { names, names_inode, names_changed, .. } = indexes;
         let done = match names.as_mut().expect("read above") {
             NameMap::List(list) => list.remove(number, path),
-            NameMap::Tree(tree) => tree.remove(&mut FileNodes { volume: self, inode: names_inode.as_ref(), cache: [None, None] }, number, path)?,
+            NameMap::Tree(tree) => tree.remove(&mut FileNodes { volume: self, inode: names_inode.as_ref(), cache: [None; 4] }, number, path)?,
         };
         *names_changed |= done;
         Ok(done)
@@ -8172,7 +8388,7 @@ impl<D: BlockDevice> Volume<D> {
         let done = match names.as_mut().expect("read above") {
             NameMap::List(list) => list.moved(from, to),
             NameMap::Tree(tree) => {
-                let nodes = &mut FileNodes { volume: self, inode: names_inode.as_ref(), cache: [None, None] };
+                let nodes = &mut FileNodes { volume: self, inode: names_inode.as_ref(), cache: [None; 4] };
                 match number {
                     Some(number) => tree.moved_file(nodes, number, from, to)?,
                     None => tree.moved_dir(nodes, from, to)?,
@@ -8193,7 +8409,7 @@ impl<D: BlockDevice> Volume<D> {
         let Indexes { names, names_inode, names_changed, .. } = indexes;
         let done = match names.as_mut().expect("read above") {
             NameMap::List(_) => false,
-            NameMap::Tree(tree) => tree.dir_removed(&mut FileNodes { volume: self, inode: names_inode.as_ref(), cache: [None, None] }, path)?,
+            NameMap::Tree(tree) => tree.dir_removed(&mut FileNodes { volume: self, inode: names_inode.as_ref(), cache: [None; 4] }, path)?,
         };
         *names_changed |= done;
         Ok(done)
@@ -8205,7 +8421,7 @@ impl<D: BlockDevice> Volume<D> {
         let Indexes { names, names_inode, .. } = indexes;
         match names.as_mut().expect("read above") {
             NameMap::List(list) => Ok(list.paths(number).map(String::from).collect()),
-            NameMap::Tree(tree) => tree.paths(&mut FileNodes { volume: self, inode: names_inode.as_ref(), cache: [None, None] }, number),
+            NameMap::Tree(tree) => tree.paths(&mut FileNodes { volume: self, inode: names_inode.as_ref(), cache: [None; 4] }, number),
         }
     }
 
@@ -8213,7 +8429,7 @@ impl<D: BlockDevice> Volume<D> {
     fn index_insert(&mut self, index: &mut IndexFile, key: Vec<u8>, number: u32) -> Result<bool> {
         let inserted = match &mut index.body {
             IndexBody::List(list) => list.insert(key, number),
-            IndexBody::Tree(tree) => tree.insert(&mut FileNodes { volume: self, inode: index.inode.as_ref(), cache: [None, None] }, (key, number))?,
+            IndexBody::Tree(tree) => tree.insert(&mut FileNodes { volume: self, inode: index.inode.as_ref(), cache: [None; 4] }, (key, number))?,
         };
         index.changed |= inserted;
         Ok(inserted)
@@ -8224,7 +8440,7 @@ impl<D: BlockDevice> Volume<D> {
     fn index_remove(&mut self, index: &mut IndexFile, record: &Record) -> Result<bool> {
         let removed = match &mut index.body {
             IndexBody::List(list) => list.remove(&record.0, record.1),
-            IndexBody::Tree(tree) => tree.remove(&mut FileNodes { volume: self, inode: index.inode.as_ref(), cache: [None, None] }, record)?,
+            IndexBody::Tree(tree) => tree.remove(&mut FileNodes { volume: self, inode: index.inode.as_ref(), cache: [None; 4] }, record)?,
         };
         index.changed |= removed;
         Ok(removed)
@@ -8236,7 +8452,7 @@ impl<D: BlockDevice> Volume<D> {
         match &mut index.body {
             IndexBody::List(list) => Ok(list.range(from, to).collect()),
             IndexBody::Tree(tree) => {
-                let records = tree.range(&mut FileNodes { volume: self, inode: index.inode.as_ref(), cache: [None, None] }, from, to)?;
+                let records = tree.range(&mut FileNodes { volume: self, inode: index.inode.as_ref(), cache: [None; 4] }, from, to)?;
                 Ok(records.into_iter().map(|(_, number)| number).collect())
             }
         }
@@ -8695,7 +8911,7 @@ impl<D: BlockDevice> Volume<D> {
             return Ok(length);
         }
         // A big file's index blocks, read once for every block they name.
-        let mut cache = [None, None];
+        let mut cache = [None; 4];
         let mut done = 0;
         // Which block each piece of the buffer comes from, gathered
         // first: then a run of neighbouring blocks - a file written in
@@ -8963,12 +9179,15 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// The biggest file the volume holds: on a volume of version 8, what
-    /// two levels of index blocks reach (MAX_FILE_SIZE8, J75), but no
-    /// more than the volume itself; below, just under 4 GiB, what a
-    /// 32-bit size says (MAX_FILE_SIZE).
+    /// four levels of index blocks reach (MAX_FILE_SIZE26: a file past
+    /// two raises the volume to 26, `allow_depth`) - two on an encrypted
+    /// volume, never raised (MAX_FILE_SIZE8, J75) - but no more than the
+    /// volume itself; below, just under 4 GiB, what a 32-bit size says
+    /// (MAX_FILE_SIZE).
     pub fn max_file_size(&self) -> u64 {
         if self.checksumming() {
-            MAX_FILE_SIZE8.min(self.sb.total_blocks * BLOCK_SIZE as u64)
+            let most = if self.encrypted() { MAX_FILE_SIZE8 } else { MAX_FILE_SIZE26 };
+            most.min(self.sb.total_blocks.saturating_mul(BLOCK_SIZE as u64))
         } else {
             MAX_FILE_SIZE as u64
         }
@@ -9110,6 +9329,7 @@ impl<D: BlockDevice> Volume<D> {
         if end.div_ceil(BLOCK_SIZE as u64) > self.direct_slots() as u64 {
             self.allow_big_files()?;
         }
+        self.allow_depth(end.div_ceil(BLOCK_SIZE as u64))?;
         self.inline_first_use(file.size.max(end))?;
 
         self.change(|v| {
@@ -9233,7 +9453,7 @@ impl<D: BlockDevice> Volume<D> {
             && inode.inline.is_none()
             && inode.kind == TYPE_FILE
             && inode.depth >= 1
-            && self.depth8(new_count) == inode.depth
+            && self.depth8(new_count as u64) == inode.depth
             && inode.blocks.len() == Inode::pointers8(inode.block_count, inode.depth)
             && inode.checks.len() == inode.blocks.len()
             && self.checksumming()
@@ -9244,7 +9464,7 @@ impl<D: BlockDevice> Volume<D> {
         if !takes || data.is_empty() {
             return Ok(None);
         }
-        let mut cache = [None, None];
+        let mut cache = [None; 4];
         let first = (offset / BLOCK_SIZE as u64) as usize;
         // Its stretch, as `write_at` looks for one.
         let before = match first.checked_sub(1) {
@@ -9281,7 +9501,7 @@ impl<D: BlockDevice> Volume<D> {
         // replaces with the changes in it.
         let per = INDEX8_POINTERS;
         let depth = u32::from(inode.depth);
-        let mut cache = [None, None];
+        let mut cache = [None; 4];
         for height in 1..=depth {
             let below = new_count.div_ceil(per.pow(height - 1));
             let mut up = Vec::new();
@@ -9289,7 +9509,7 @@ impl<D: BlockDevice> Volume<D> {
             while i < changes.len() {
                 let c = changes[i].0 / per;
                 let mut entries = match self.index_pointer(inode, height, c, &mut cache)? {
-                    Some(was) if was.0 != 0 => index8_pointers(was.0, &self.read_index(was)?, per)?,
+                    Some(was) if was.0 != 0 => index8_pointers(was.0, &self.read_index(was)?, per, self.sb.version)?,
                     _ => vec![(0, 0); per],
                 };
                 while i < changes.len() && changes[i].0 / per == c {
@@ -9318,7 +9538,7 @@ impl<D: BlockDevice> Volume<D> {
     /// The pointer to index block `c` of height `height` (1: it names
     /// data blocks) under version-8 inode `inode`, which has `depth`
     /// levels of them: None past its end, a hole as (0, 0).
-    fn index_pointer(&self, inode: &Inode, height: u32, c: usize, cache: &mut [Option<(u64, Block)>; 2]) -> Result<Option<Ptr>> {
+    fn index_pointer(&self, inode: &Inode, height: u32, c: usize, cache: &mut IndexCache) -> Result<Option<Ptr>> {
         let depth = u32::from(inode.depth);
         let per = INDEX8_POINTERS;
         let top = c / per.pow(depth - height);
@@ -9330,7 +9550,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             let span = per.pow(level - height);
             let block = self.cached_index(&mut cache[(depth - 1 - level) as usize], pointer)?;
-            pointer = get_pointer(block, (c / span % per) * POINTER).ok_or_else(|| Error::Corrupt(format!("index block {} names a block past the volume", pointer.0)))?;
+            pointer = get_pointer(block, (c / span % per) * POINTER, self.sb.version).ok_or_else(|| Error::Corrupt(format!("index block {} names a block past the volume", pointer.0)))?;
         }
         Ok(Some(pointer))
     }
@@ -9386,6 +9606,7 @@ impl<D: BlockDevice> Volume<D> {
         if count > self.direct_slots() as u64 {
             self.allow_big_files()?;
         }
+        self.allow_depth(count)?;
         self.allow_name(name)?;
         let compress = match &old {
             Some(inode) => self.wants_compression(inode)?,
@@ -9462,6 +9683,7 @@ impl<D: BlockDevice> Volume<D> {
         if count > self.direct_slots() {
             self.allow_big_files()?;
         }
+        self.allow_depth(length.div_ceil(BLOCK_SIZE as u64))?;
         // Made shorter, it gives room back: it may use what a full
         // volume keeps for that.
         let spending = if length < file.size { Spending::Removal } else { Spending::Change };
@@ -10123,7 +10345,7 @@ impl<D: BlockDevice> Volume<D> {
         let firsts = self.descend(dirs)?;
         let first = firsts[dirs.len()];
         let block = self.first_block(first)?;
-        let mut meta = dir_meta(&block).or(Some(DirMeta::new(Meta::new(MODE_DIR), 0)));
+        let mut meta = dir_meta(&block, self.sb.version).or(Some(DirMeta::new(Meta::new(MODE_DIR), 0)));
         // Attributes (version 23) that cannot be read are dropped: they
         // are what of it cannot be (the check's Kind::Directory).
         if let Some(dir) = meta.as_mut().filter(|d| d.attributes.0 != 0) {
@@ -10231,7 +10453,7 @@ impl<D: BlockDevice> Volume<D> {
     fn attributes_copied(&mut self, pointer: Ptr) -> Result<Ptr> {
         let mut block = self.read_checked(pointer)?;
         if self.sb.version >= VERSION_BIG_ATTRIBUTES {
-            if let Some(more) = big_attributes_more(&block) {
+            if let Some(more) = big_attributes_more(&block, self.sb.version) {
                 let more = more.map_err(|why| Error::Corrupt(format!("attribute block {}: {why}", pointer.0)))?;
                 let mut copied = Vec::with_capacity(more.len());
                 for pointer in more {
@@ -10241,13 +10463,14 @@ impl<D: BlockDevice> Volume<D> {
                 put_big_attributes_more(&mut block, &copied);
             }
         }
-        self.write_meta(&block)
+        // (Below 2^32 if it was: the layout naming it stays as it was.)
+        self.write_meta_narrow(&block, !wide(pointer.0))
     }
 
     /// `upgrade_directory`'s work, for a directory not yet written again.
     fn upgrade_directory_once(&mut self, first: Ptr, depth: usize, done: &mut BTreeMap<u64, Ptr>) -> Result<Ptr> {
         let block = self.first_block(first)?;
-        let mut meta = dir_meta(&block).or(Some(DirMeta::new(Meta::new(MODE_DIR), 0)));
+        let mut meta = dir_meta(&block, self.sb.version).or(Some(DirMeta::new(Meta::new(MODE_DIR), 0)));
         // Its attributes (version 23), where blocks get copies: metadata,
         // written again for theirs, as a file's are.
         if let Some(dir) = meta.as_mut().filter(|d| d.attributes.0 != 0 && self.copies) {
@@ -10328,7 +10551,7 @@ mod tests {
     use super::*;
     use crate::cache::Cache;
     use crate::device::{CachingDisk, MemDevice};
-    use crate::format::VERSION;
+    use crate::format::{VERSION, RECORD_MAX};
 
     const TOTAL: u64 = 512;
 
@@ -10502,7 +10725,7 @@ mod tests {
         };
         for (next, what) in [(total + 5, "is outside the volume"), (d, "loops at block")] {
             let mut v = forged(&|device: &mut MemDevice| {
-                let mut dir = DirBlock::parse(&device.blocks[d as usize]);
+                let mut dir = DirBlock::parse(&device.blocks[d as usize], crate::format::VERSION_NEWEST);
                 dir.next = next;
                 device.blocks[d as usize] = dir.to_block();
             });
@@ -10515,7 +10738,7 @@ mod tests {
         // A name for a directory whose block is past the volume; one for a
         // file whose block is no inode.
         let mut v = forged(&|device: &mut MemDevice| {
-            let mut dir = DirBlock::parse(&device.blocks[root as usize]);
+            let mut dir = DirBlock::parse(&device.blocks[root as usize], crate::format::VERSION_NEWEST);
             for entry in dir.entries.iter_mut() {
                 if entry.is_named("d") {
                     entry.inode = total + 9;
@@ -10692,7 +10915,7 @@ mod tests {
         let mut used = Vec::new();
         let mut number = first;
         while number != 0 {
-            let dir = DirBlock::parse(&v.read(number).unwrap());
+            let dir = DirBlock::parse(&v.read(number).unwrap(), crate::format::VERSION_NEWEST);
             used.push(dir.count);
             number = dir.next;
         }
@@ -11743,7 +11966,7 @@ mod tests {
         }
         let root = v.superblock().root_dir;
         let mut device = v.into_device();
-        let mut dir = DirBlock::parse(&device.blocks[root as usize]);
+        let mut dir = DirBlock::parse(&device.blocks[root as usize], crate::format::VERSION_NEWEST);
         assert_eq!(dir.entries.len(), 4);
         dir.entries[0].inode = 0;
         dir.entries[2].inode = 0;
@@ -13086,7 +13309,7 @@ mod tests {
         // A directory written again at 8 for the first time: a
         // directory's mode; a name came into it, so modified then.
         let d = v.lookup("d").unwrap().inode;
-        let DirMeta { meta, modified, .. } = dir_meta(&v.read(d).unwrap()).unwrap();
+        let DirMeta { meta, modified, .. } = dir_meta(&v.read(d).unwrap(), crate::format::VERSION_NEWEST).unwrap();
         assert_eq!((meta.mode, meta.owner), (MODE_DIR, 0));
         assert!(modified > 5000 && meta.changed == modified);
         // The entries under a v8 directory carry their checks; under an
@@ -13366,7 +13589,7 @@ mod tests {
         let mut v = checked();
         v.make_directory("d").unwrap();
         let first = v.lookup("d").unwrap().inode;
-        let DirMeta { meta, modified, .. } = dir_meta(&v.read(first).unwrap()).unwrap();
+        let DirMeta { meta, modified, .. } = dir_meta(&v.read(first).unwrap(), crate::format::VERSION_NEWEST).unwrap();
         assert_eq!(meta.mode, MODE_DIR);
         assert!(modified >= 5000 && meta.changed == modified, "made now: {meta:?} {modified}");
         // Written again, and hashed: the same metadata, now in the index,
@@ -13378,13 +13601,13 @@ mod tests {
         assert!(is_hashed(&mut v, "d"));
         let first = v.lookup("d").unwrap().inode;
         assert_eq!(magic_of(&mut v, first), HASH_MAGIC8);
-        let DirMeta { meta: after, modified: later, .. } = dir_meta(&v.read(first).unwrap()).unwrap();
+        let DirMeta { meta: after, modified: later, .. } = dir_meta(&v.read(first).unwrap(), crate::format::VERSION_NEWEST).unwrap();
         assert_eq!(after, Meta { changed: later, ..meta });
         assert!(later > modified);
         // A file in it written again: no name came or went - the same.
         v.put("d/f", b"y").unwrap();
         let first = v.lookup("d").unwrap().inode;
-        assert_eq!(dir_meta(&v.read(first).unwrap()), Some(DirMeta::new(after, later)));
+        assert_eq!(dir_meta(&v.read(first).unwrap(), crate::format::VERSION_NEWEST), Some(DirMeta::new(after, later)));
 
         // A file's inode: a file's mode, changed when written.
         let inode = inode_of(&mut v, "d/f");
@@ -14717,7 +14940,7 @@ mod tests {
     /// ("" the root) names.
     fn dir_attributes_at(v: &mut Volume<MemDevice>, path: &str) -> Ptr {
         let first = if path.is_empty() { v.root() } else { let d = v.lookup(path).unwrap(); (d.inode, d.check) };
-        dir_meta(&v.read(first.0).unwrap()).map_or((0, 0), |d| d.attributes)
+        dir_meta(&v.read(first.0).unwrap(), crate::format::VERSION_NEWEST).map_or((0, 0), |d| d.attributes)
     }
 
     #[test]
@@ -15742,7 +15965,7 @@ mod tests {
         assert_eq!(number, 1);
         let index = &mut indexes.list[0];
         let records = match &mut index.body {
-            IndexBody::Tree(tree) => tree.range(&mut FileNodes { volume: &mut v, inode: index.inode.as_ref(), cache: [None, None] }, None, None).unwrap(),
+            IndexBody::Tree(tree) => tree.range(&mut FileNodes { volume: &mut v, inode: index.inode.as_ref(), cache: [None; 4] }, None, None).unwrap(),
             IndexBody::List(_) => panic!("a tree on version 13"),
         };
         assert!(v.index_remove(&mut indexes.list[0], &records[0]).unwrap());
@@ -15864,7 +16087,7 @@ mod tests {
         let at = indexes.list.iter().position(|i| i.name == "rating").unwrap();
         let index = &mut indexes.list[at];
         let IndexBody::Tree(tree) = &mut index.body else { panic!("an index made on version 12 is a tree") };
-        let first = tree.range(&mut FileNodes { volume: &mut v, inode: index.inode.as_ref(), cache: [None, None] }, None, None).unwrap()[0].clone();
+        let first = tree.range(&mut FileNodes { volume: &mut v, inode: index.inode.as_ref(), cache: [None; 4] }, None, None).unwrap()[0].clone();
         assert!(v.index_remove(index, &first).unwrap());
         let path = v.names_paths(&mut indexes, first.1).unwrap()[0].clone();
         assert!(v.names_remove(&mut indexes, first.1, &path).unwrap());
@@ -19831,7 +20054,7 @@ mod tests {
         let mut device = v.into_device();
         let mut block = empty_block();
         device.read_block(record.0, &mut block).unwrap();
-        let listed = CommitRecord::parse(&block).unwrap();
+        let listed = CommitRecord::parse(&block, crate::format::VERSION_NEWEST).unwrap();
         assert!(!listed.blocks.is_empty() && listed.blocks.len() < 20, "{listed:?}");
         let mut v = Volume::mount(device).unwrap();
         assert_eq!((contents(&mut v, "a"), contents(&mut v, "b")), (b"one".to_vec(), b"two".to_vec()));
@@ -20001,7 +20224,7 @@ mod tests {
         let record = v.superblock().record().unwrap();
         let mut block = empty_block();
         v.device.read_block(record.0, &mut block).unwrap();
-        assert_eq!(CommitRecord::parse(&block).unwrap().blocks, []);
+        assert_eq!(CommitRecord::parse(&block, crate::format::VERSION_NEWEST).unwrap().blocks, []);
         let before = v.device.flushes;
         v.put("small", b"after").unwrap();
         assert_eq!(v.device.flushes - before, 1);
@@ -20022,7 +20245,7 @@ mod tests {
         v.put("third", b"3").unwrap();
         let newest = v.superblock().record().unwrap().0;
         let mut device = v.into_device();
-        let listed = CommitRecord::parse(&device.blocks[newest as usize]).unwrap();
+        let listed = CommitRecord::parse(&device.blocks[newest as usize], crate::format::VERSION_NEWEST).unwrap();
         let (victim, _) = listed.blocks[0];
         let kept = device.blocks[victim as usize];
         device.blocks[victim as usize][100] ^= 1;
@@ -20078,7 +20301,7 @@ mod tests {
         let (newer, generation) = (v.slot, v.sb.generation);
         let newest = v.superblock().record().unwrap().0;
         let device = v.into_device();
-        let (listed, _) = CommitRecord::parse(&device.blocks[newest as usize]).unwrap().blocks[0];
+        let (listed, _) = CommitRecord::parse(&device.blocks[newest as usize], crate::format::VERSION_NEWEST).unwrap().blocks[0];
         let failing = |block: u64, fails: u32, words: &'static str, writes: Option<usize>| Failing(MemDevice { blocks: device.blocks.clone(), writes_left: writes }, block, Rc::new(Cell::new(fails)), words);
         for (block, what) in [(newest, "the record"), (listed, "a block the record lists")] {
             // Clears on a read again - three failed reads, then one that
@@ -20156,7 +20379,7 @@ mod tests {
         let newer = v.slot;
         let newest = v.superblock().record().unwrap().0;
         let device = v.into_device();
-        let (listed, _) = CommitRecord::parse(&device.blocks[newest as usize]).unwrap().blocks[0];
+        let (listed, _) = CommitRecord::parse(&device.blocks[newest as usize], crate::format::VERSION_NEWEST).unwrap().blocks[0];
         for (bad, what) in [(newest, "the record"), (listed, "a block the record lists")] {
             let mut v = Volume::mount(Bad(MemDevice { blocks: device.blocks.clone(), writes_left: None }, bad)).unwrap();
             assert!(v.slot != newer && v.fallen_back().is_some_and(|why| why.contains("kept out of use")), "{what}: {:?}", v.fallen_back());
@@ -20175,7 +20398,7 @@ mod tests {
                 assert_eq!(v2.used.get(bad as usize), Some(true), "{what}, round {round}: the bad block free again");
                 if let Some((record, _)) = v2.superblock().record() {
                     assert!(record != bad, "{what}, round {round}: the bad block is the record");
-                    let listed = CommitRecord::parse(&v2.device().0.blocks[record as usize]).unwrap();
+                    let listed = CommitRecord::parse(&v2.device().0.blocks[record as usize], crate::format::VERSION_NEWEST).unwrap();
                     assert!(listed.blocks.iter().all(|&(n, _)| n != bad), "{what}, round {round}: listed");
                 }
                 v = v2;
@@ -20382,7 +20605,7 @@ mod tests {
         v.put("third", &third()).unwrap();
         let (slot, sb) = (v.slot, v.sb);
         if let Some((record, _)) = sb.record() {
-            assert_eq!(CommitRecord::parse(&v.device.blocks[record as usize]).unwrap().blocks, [], "an empty record");
+            assert_eq!(CommitRecord::parse(&v.device.blocks[record as usize], crate::format::VERSION_NEWEST).unwrap().blocks, [], "an empty record");
         }
         (v.into_device(), slot, sb)
     }
@@ -20563,7 +20786,7 @@ mod tests {
         v.put("third", b"3").unwrap();
         let record = v.superblock().record().unwrap().0;
         let mut cut = v.into_device();
-        let (victim, _) = CommitRecord::parse(&cut.blocks[record as usize]).unwrap().blocks[0];
+        let (victim, _) = CommitRecord::parse(&cut.blocks[record as usize], crate::format::VERSION_NEWEST).unwrap().blocks[0];
         cut.blocks[victim as usize][100] ^= 1;
         cut.writes_left = Some(0);
         let Err((_, error)) = Volume::mount_newest(cut) else { panic!("an older state taken without a password") };
@@ -20736,7 +20959,7 @@ mod tests {
         let mut device = v.into_device();
         let mut empty = empty_block();
         device.read_block(record, &mut empty).unwrap();
-        assert_eq!(CommitRecord::parse(&empty).unwrap().blocks, [], "an empty record");
+        assert_eq!(CommitRecord::parse(&empty, crate::format::VERSION_NEWEST).unwrap().blocks, [], "an empty record");
         for n in 0..BIG_TOTAL as usize {
             if n != newer as usize && n != record as usize {
                 device.blocks[n] = before[n];
@@ -20816,10 +21039,10 @@ mod tests {
         let none = Superblock { record: (0, 0), ..sb }.sealed();
         assert!(!Superblock::block_is_valid(&none.to_block()), "a record at block 0");
         let record = CommitRecord { generation: 5, blocks: vec![(9, 1), (10, 2)] };
-        assert_eq!(CommitRecord::parse(&record.to_block()), Some(record.clone()));
+        assert_eq!(CommitRecord::parse(&record.to_block(), crate::format::VERSION_NEWEST), Some(record.clone()));
         let mut bad = record.to_block();
         bad[13] ^= 1;
-        assert_eq!(CommitRecord::parse(&bad), None);
+        assert_eq!(CommitRecord::parse(&bad, crate::format::VERSION_NEWEST), None);
     }
 
     /// A record pointer to no record, or a record listing a block no
@@ -21620,5 +21843,675 @@ mod tests {
         let mut v = Arc::try_unwrap(volume).ok().expect("the readers are done").into_inner().unwrap();
         v.check_against_walk("readers beside a writer").unwrap();
     }
-}
 
+    // ---- version 26: block numbers past u32 (fs-pool-1) ---------------
+
+    use crate::format as fmt26;
+
+    /// The test switch of version 26 (`format::HighWindow`), for as long
+    /// as this lives: blocks from `from` on are written on the disk as
+    /// numbers from `to`, past u32, and read back as they were.
+    struct Window(Option<fmt26::HighWindow>);
+
+    impl Window {
+        fn at(from: u64, to: u64) -> Window {
+            Window(fmt26::set_high_window(Some(fmt26::HighWindow { from, to })))
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            fmt26::set_high_window(self.0.take());
+        }
+    }
+
+    /// Where the window's blocks land: just past u32, and far past it.
+    const WINDOWS: [u64; 2] = [(1 << 32) + 5, 1 << 48];
+
+    /// A new volume of version 26 on a disk in memory of `total` blocks.
+    fn made26(total: u64) -> Volume<MemDevice> {
+        let mut device = MemDevice::new(total);
+        format26(&mut device, total).unwrap();
+        let v = Volume::mount(device).unwrap();
+        assert_eq!((v.superblock().version, v.lowest), (VERSION_BIG, VERSION_BIG));
+        v
+    }
+
+    /// The same on a sparse disk (`Sparse`).
+    fn sparse26(total: u64) -> Volume<Sparse> {
+        let mut device = Sparse { blocks: Default::default(), total };
+        format26(&mut device, total).unwrap();
+        Volume::mount(device).unwrap()
+    }
+
+    /// `clean`, on any disk.
+    fn clean_of<D: BlockDevice>(v: Volume<D>) -> Volume<D> {
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        Volume::mount(device).unwrap()
+    }
+
+    fn read_of<D: BlockDevice>(v: &mut Volume<D>, path: &str) -> Vec<u8> {
+        let file = v.lookup(path).unwrap();
+        v.read_all(&file).unwrap()
+    }
+
+    fn inode26<D: BlockDevice>(v: &mut Volume<D>, path: &str) -> Inode {
+        let file = v.lookup(path).unwrap();
+        v.read_inode((file.inode, file.check)).unwrap()
+    }
+
+    /// The first block of `path` (a directory's, or a file's inode), as
+    /// it is on the disk, and its magic.
+    fn first_magic<D: BlockDevice>(v: &mut Volume<D>, path: &str) -> u32 {
+        let number = if path.is_empty() { v.root().0 } else { v.lookup(path).unwrap().inode };
+        get_u32(&v.read(number).unwrap(), 0)
+    }
+
+    fn hashed26<D: BlockDevice>(v: &mut Volume<D>, path: &str) -> bool {
+        let file = v.lookup(path).unwrap();
+        v.hashed_index((file.inode, file.check)).unwrap().is_some()
+    }
+
+    /// What a reader of version 25 sees on `device`: only the slots of a
+    /// version it knows - the others are no volume to it. Its tree is
+    /// read here by this code, which reads every layout 25 does the
+    /// same way; None if no slot is left.
+    fn older_reader(device: &MemDevice) -> Option<Volume<MemDevice>> {
+        let mut old = MemDevice { blocks: device.blocks.clone(), writes_left: None };
+        for slot in [SUPER_A, SUPER_B] {
+            if Superblock::parse(&old.blocks[slot as usize]).version > VERSION_SOCKETS {
+                old.blocks[slot as usize] = empty_block();
+            }
+        }
+        match Volume::mount(old) {
+            Ok(v) => Some(v),
+            Err(Error::NoSuper) => None,
+            Err(error) => panic!("an older reader's mount: {error}"),
+        }
+    }
+
+    /// A name of `slots` directory slots (version 8's layout).
+    fn name_of_slots(slots: usize, seed: char) -> String {
+        (1..=LONG_NAME_MAX).map(|len| core::iter::repeat_n(seed, len).collect::<String>()).find(|name| DirEntry::new(name, 1, 0, TYPE_FILE).slots8() == slots).unwrap()
+    }
+
+    #[test]
+    fn a_volume_made_as_26_round_trips_and_stays_in_the_old_layouts() {
+        let mut v = made26(BIG_TOTAL);
+        // Its superblock: the u64s, a generation's high word and its CRC.
+        let raw = v.device.blocks[SUPER_A as usize];
+        assert_eq!(get_u64(&raw, fmt26::SUPER_SIZE + 2 * POINTER), BIG_TOTAL);
+        assert_eq!(get_u32(&raw, fmt26::GENERATION_HIGH_AT), 0);
+        assert_eq!(get_u32(&raw, fmt26::GENERATION_HIGH_AT + 4), fmt26::generation_crc(&raw));
+        v.make_directory("d").unwrap();
+        v.put("d/f", &pattern(3 * BLOCK_SIZE, 1)).unwrap();
+        v.symlink("link", b"d/f").unwrap();
+        v.set_attribute("d/f", text("a", "1")).unwrap();
+        v.set_attribute("d", text("a", "2")).unwrap();
+        v.rename("d/f", "g").unwrap();
+        v.put("gone", b"x").unwrap();
+        v.delete("gone").unwrap();
+        let mut v = clean_of(v);
+        assert_eq!(read_of(&mut v, "g"), pattern(3 * BLOCK_SIZE, 1));
+        assert_eq!(v.attributes("d").unwrap(), [text("a", "2")]);
+        // Every number fits u32: the layouts of version 8, nothing of 26's.
+        assert_eq!(first_magic(&mut v, "g"), MAGIC_INODE8);
+        assert_eq!(first_magic(&mut v, "d"), MAGIC_DIR8);
+        let live = live_slot(&v.device);
+        let record = v.superblock().record().unwrap().0;
+        assert_eq!(get_u32(&v.device.blocks[record as usize], 0), fmt26::RECORD_MAGIC, "TFCR while its blocks fit");
+        assert_eq!(Superblock::parse(&v.device.blocks[live as usize]).version, VERSION_BIG);
+        // Past MAX_BLOCKS17: not until this code writes JAMA maps.
+        let mut device = Sparse { blocks: Default::default(), total: MAX_BLOCKS17 + 1 };
+        assert!(matches!(format26(&mut device, MAX_BLOCKS17 + 1), Err(Error::BadSize)));
+        assert!(matches!(format26(&mut device, 7), Err(Error::BadSize)));
+        assert!(device.blocks.is_empty(), "nothing written");
+    }
+
+    #[test]
+    fn blocks_past_u32_are_written_in_every_layout_and_read_back() {
+        for to in WINDOWS {
+            let _window = Window::at(FIRST_DATA, to);
+            // Big enough for a free map with chunks after its index.
+            let total = 40_000;
+            let mut v = sparse26(total);
+            v.set_clock(clock_at_5000);
+            v.allow_inline().unwrap();
+            v.depths = (4, 12);
+            v.put("big", &pattern(30 * BLOCK_SIZE + 7, 1)).unwrap();
+            v.put("small", b"in its inode").unwrap();
+            v.make_directory("d").unwrap();
+            v.put("d/f", &pattern(5000, 2)).unwrap();
+            v.symlink("d/link", b"../big").unwrap();
+            for path in ["big", "small", "d", "d/f", "d/link"] {
+                v.set_attribute(path, text("a", path)).unwrap();
+            }
+            v.make_directory("h").unwrap();
+            v.set_attribute("h", text("a", "hashed")).unwrap();
+            let mut names = 0;
+            while !hashed26(&mut v, "h") {
+                v.put(&format!("h/name-{names:04}"), b"x").unwrap();
+                names += 1;
+                assert!(names < 1000);
+            }
+            let mut v = clean_of(v);
+            for path in ["big", "small", "d/f", "d/link"] {
+                assert_eq!(first_magic(&mut v, path), fmt26::MAGIC_INODE9, "{path}");
+                assert!(to_disk(inode26(&mut v, path).attributes.0) > u64::from(u32::MAX));
+                assert_eq!(v.attributes(path).unwrap(), [text("a", path)], "{path}");
+            }
+            assert_eq!(first_magic(&mut v, "d"), fmt26::MAGIC_DIR9);
+            assert_eq!(first_magic(&mut v, "h"), fmt26::HASH_MAGIC9);
+            assert_eq!(v.attributes("h").unwrap(), [text("a", "hashed")]);
+            assert_eq!(v.list_in("h").unwrap().len(), names);
+            assert_eq!(read_of(&mut v, "big"), pattern(30 * BLOCK_SIZE + 7, 1));
+            assert_eq!(inode26(&mut v, "big").depth, 2);
+            assert_eq!(read_of(&mut v, "small"), b"in its inode");
+            assert!(inode26(&mut v, "small").inline.is_some());
+            assert_eq!(read_of(&mut v, "d/f"), pattern(5000, 2));
+            assert_eq!(inode26(&mut v, "d/link").target, b"../big");
+            // The superblock's numbers, the record and the map: past u32
+            // on the disk, and each read back.
+            let sb = *v.superblock();
+            let mut device = v.into_device();
+            let live = if Superblock::parse(&device.blocks[&SUPER_B]).generation > Superblock::parse(&device.blocks[&SUPER_A]).generation { SUPER_B } else { SUPER_A };
+            let raw = device.blocks[&live];
+            assert_eq!(get_u64(&raw, fmt26::SUPER_SIZE), to_disk(sb.root_dir));
+            assert_eq!(get_u64(&raw, fmt26::SUPER_SIZE + POINTER), to_disk(sb.free_map()));
+            assert!(to_disk(sb.root_dir) > u64::from(u32::MAX) && to_disk(sb.free_map()) > u64::from(u32::MAX));
+            let record = sb.record().unwrap().0;
+            assert_eq!(get_u64(&raw, fmt26::RECORD_AT), to_disk(record));
+            assert_eq!(get_u32(&device.blocks[&record], 0), fmt26::RECORD_MAGIC2, "TFC2");
+            assert!(CommitRecord::parse(&device.blocks[&record], VERSION_BIG).unwrap().is_for(sb.generation));
+            let map = crate::check::read_map(&mut device, &sb).unwrap();
+            assert!(map.blocks.len() > 1, "an index and its chunks");
+            // And changed again: renamed, removed, written over.
+            let mut v = Volume::mount(device).unwrap();
+            v.rename("d/f", "h/moved").unwrap();
+            v.delete("big").unwrap();
+            v.write_at("small", 3, b"!!").unwrap();
+            let mut v = clean_of(v);
+            assert_eq!(read_of(&mut v, "h/moved"), pattern(5000, 2));
+            assert_eq!(read_of(&mut v, "small"), b"in !!s inode");
+            assert!(v.lookup("big").is_err());
+        }
+    }
+
+    #[test]
+    fn an_owed_wipe_starts_again_from_a_block_past_u32() {
+        let _window = Window::at(FIRST_DATA, WINDOWS[0]);
+        let mut v = made26(BIG_TOTAL);
+        v.put("keep", &bytes(40 * BLOCK_SIZE, 1)).unwrap();
+        v.put("disk.key", &KEY).unwrap();
+        v.put("disk.key", &KEY).unwrap();
+        v.hold();
+        v.spending(Spending::Removal, |v| v.change(|v| v.write_wipe_record(0))).unwrap();
+        v.delete("disk.key").unwrap();
+        v.commit_held().unwrap();
+        let mut wipe = v.wipe_owed_start().unwrap().unwrap();
+        for _ in 0..3 {
+            assert!(!v.trim_step(&mut wipe, 16).unwrap());
+        }
+        v.wipe_owed_save(&wipe).unwrap();
+        let reached = wipe.next;
+        // Its record: 8 bytes, the number on the disk past u32.
+        let entry = v.find_in(v.whole_root(), WIPE_OWED_FILE).unwrap().unwrap();
+        let saved = v.read_whole(&entry).unwrap();
+        assert_eq!(saved, to_disk(reached).to_le_bytes());
+        assert!(to_disk(reached) > u64::from(u32::MAX));
+        // A reset: begun again from there.
+        let mut v = mounted(&v.into_device());
+        let mut wipe = v.wipe_owed_start().unwrap().unwrap();
+        assert_eq!(wipe.next, reached);
+        while !v.trim_step(&mut wipe, 16).unwrap() {}
+        v.wipe_owed_end().unwrap();
+        assert!(!device_holds(&v.device, &KEY));
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "keep"), bytes(40 * BLOCK_SIZE, 1));
+    }
+
+    #[test]
+    fn a_wipe_record_of_4_bytes_is_still_read_once_the_volume_is_26() {
+        let mut v = checked();
+        v.allow_records().unwrap();
+        v.put("keep", b"kept").unwrap();
+        v.spending(Spending::Removal, |v| v.change(|v| v.write_wipe_record(77))).unwrap();
+        let entry = v.find_in(v.whole_root(), WIPE_OWED_FILE).unwrap().unwrap();
+        assert_eq!(v.read_whole(&entry).unwrap(), 77u32.to_le_bytes());
+        v.allow_big().unwrap();
+        let mut v = mounted(&v.into_device());
+        assert_eq!(v.superblock().version, VERSION_BIG);
+        assert_eq!(v.wipe_owed_start().unwrap().unwrap().next, 77);
+        // Written again at 26: 8 bytes.
+        v.spending(Spending::Removal, |v| v.change(|v| v.write_wipe_record(78))).unwrap();
+        let entry = v.find_in(v.whole_root(), WIPE_OWED_FILE).unwrap().unwrap();
+        assert_eq!(v.read_whole(&entry).unwrap(), 78u64.to_le_bytes());
+        assert_eq!(v.wipe_owed_start().unwrap().unwrap().next, 78);
+    }
+
+    #[test]
+    fn an_attribute_block_across_the_line_flips_jai8_and_jai9_jaf8_and_jaf9() {
+        // Blocks from 2048 on are past u32 on the disk; `low_mark` puts
+        // a change's blocks above the line (3000) or below it (0).
+        let line = 2048;
+        let _window = Window::at(line, WINDOWS[0]);
+        let mut v = made26(BIG_TOTAL);
+        v.put("f", b"file").unwrap();
+        v.make_directory("d").unwrap();
+        for (round, (low_mark, inode, dir)) in [(0, MAGIC_INODE8, MAGIC_DIR8), (3000, fmt26::MAGIC_INODE9, fmt26::MAGIC_DIR9), (0, MAGIC_INODE8, MAGIC_DIR8), (3000, fmt26::MAGIC_INODE9, fmt26::MAGIC_DIR9)].into_iter().enumerate() {
+            v.low_mark = low_mark;
+            let value = round.to_string();
+            v.set_attribute("f", text("a", &value)).unwrap();
+            v.set_attribute("d", text("a", &value)).unwrap();
+            assert_eq!(inode26(&mut v, "f").attributes.0 >= line, low_mark > 0);
+            assert_eq!((first_magic(&mut v, "f"), first_magic(&mut v, "d")), (inode, dir), "round {round}");
+            assert_eq!(v.attributes("f").unwrap(), [text("a", &value)]);
+            assert_eq!(v.attributes("d").unwrap(), [text("a", &value)]);
+        }
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "f"), b"file");
+        assert_eq!(v.attributes("d").unwrap(), [text("a", "3")]);
+    }
+
+    #[test]
+    fn a_symbolic_link_of_4013_to_4016_bytes_keeps_its_attributes_below_the_line() {
+        let line = 2048;
+        let _window = Window::at(line, WINDOWS[0]);
+        let mut v = made26(BIG_TOTAL);
+        v.low_mark = 3000;
+        // 4012 bytes fit JAI9: its attribute block may be past u32.
+        v.symlink("short", &[b's'; INLINE_MAX9]).unwrap();
+        v.set_attribute("short", text("a", "1")).unwrap();
+        assert_eq!(first_magic(&mut v, "short"), fmt26::MAGIC_INODE9);
+        for length in INLINE_MAX9 + 1..=SYMLINK_MAX {
+            let name = format!("long{length}");
+            v.symlink(&name, &vec![b'l'; length]).unwrap();
+            v.set_attribute(&name, text("a", "1")).unwrap();
+            let inode = inode26(&mut v, &name);
+            assert!(inode.attributes.0 < line, "{length}: below the line, low mark or not");
+            assert_eq!(first_magic(&mut v, &name), MAGIC_INODE8);
+            assert_eq!(inode.target.len(), length);
+        }
+        // No block free below the line: TooBig, and nothing changed.
+        let before = v.superblock().generation;
+        let free = (v.used.clone(), v.used_count);
+        for n in FIRST_DATA..line {
+            if v.used.set(bitmap::index(n), true) {
+                v.used_count += 1;
+            }
+        }
+        assert!(matches!(v.set_attribute("long4016", text("b", "2")), Err(Error::TooBig)));
+        assert_eq!(v.superblock().generation, before, "nothing committed");
+        (v.used, v.used_count) = free;
+        // (A link that fits JAI9 is not held to the line.)
+        v.set_attribute("short", text("b", "2")).unwrap();
+        let mut v = clean(v);
+        assert_eq!(v.attributes("long4016").unwrap(), [text("a", "1")]);
+        assert_eq!(inode26(&mut v, "long4016").target, vec![b'l'; SYMLINK_MAX]);
+        assert_eq!(v.attributes("short").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_inline_file_of_4013_to_4016_bytes_moves_to_a_block_for_jai9() {
+        let line = 2048;
+        let _window = Window::at(line, WINDOWS[0]);
+        let mut v = made26(BIG_TOTAL);
+        v.allow_inline().unwrap();
+        let data = pattern(INLINE_MAX9 + 2, 3);
+        v.put("i", &data).unwrap();
+        assert!(inode26(&mut v, "i").inline.is_some(), "in its inode (JAI8 holds 4016)");
+        v.low_mark = 3000;
+        v.set_attribute("i", text("a", "1")).unwrap();
+        let inode = inode26(&mut v, "i");
+        assert!(inode.inline.is_none() && inode.block_count == 1, "moved out");
+        assert_eq!(first_magic(&mut v, "i"), fmt26::MAGIC_INODE9);
+        assert_eq!(read(&mut v, "i"), data);
+        // Written again at that size, under a wide attribute block: a
+        // block, not the inode; smaller: back in the inode, a JAI9.
+        v.put("i", &pattern(SYMLINK_MAX, 4)).unwrap();
+        assert!(inode26(&mut v, "i").inline.is_none());
+        v.put("i", &pattern(INLINE_MAX9, 5)).unwrap();
+        assert!(inode26(&mut v, "i").inline.is_some());
+        assert_eq!(first_magic(&mut v, "i"), fmt26::MAGIC_INODE9);
+        v.write_at("i", INLINE_MAX9 as u64, b"++").unwrap();
+        assert!(inode26(&mut v, "i").inline.is_none());
+        let mut expected = pattern(INLINE_MAX9, 5);
+        expected.extend_from_slice(b"++");
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "i"), expected);
+        assert_eq!(v.attributes("i").unwrap(), [text("a", "1")]);
+    }
+
+    #[test]
+    fn a_full_first_directory_block_moves_its_last_entry_on_for_jaf9() {
+        let line = 2048;
+        let _window = Window::at(line, WINDOWS[0]);
+        let mut v = made26(BIG_TOTAL);
+        v.make_directory("full").unwrap();
+        // 63 slots: 60 names of one, one of three.
+        let long = name_of_slots(3, 'L');
+        let mut names: Vec<String> = (0..60).map(|i| format!("n{i:02}")).collect();
+        names.push(long);
+        for name in &names {
+            v.put(&format!("full/{name}"), b"x").unwrap();
+        }
+        let first = |v: &mut Volume<MemDevice>| {
+            let file = v.lookup("full").unwrap();
+            DirBlock::parse(&v.read(file.inode).unwrap(), VERSION_BIG)
+        };
+        let dir = first(&mut v);
+        assert_eq!((dir.entries.iter().map(DirEntry::slots8).sum::<usize>(), dir.next), (DIR8_ENTRIES, 0), "one full block");
+        v.low_mark = 3000;
+        v.set_attribute("full", text("a", "1")).unwrap();
+        assert_eq!(first_magic(&mut v, "full"), fmt26::MAGIC_DIR9);
+        let dir = first(&mut v);
+        assert!(dir.entries.iter().map(DirEntry::slots8).sum::<usize>() < DIR8_ENTRIES);
+        assert_ne!(dir.next, 0, "an entry moved on, to a next block");
+        let mut v = clean(v);
+        let mut listed: Vec<String> = v.list_in("full").unwrap().into_iter().map(|f| f.name).collect();
+        listed.sort();
+        names.sort();
+        assert_eq!(listed, names);
+        assert_eq!(v.attributes("full").unwrap(), [text("a", "1")]);
+    }
+
+    #[test]
+    fn files_of_three_and_four_levels_of_index_read_and_write_at_26() {
+        // 4 GiB, sparse: a file may pass 341^2 blocks, where its second
+        // level of index blocks turns over.
+        let mut v = sparse26(1 << 20);
+        (v.depths, v.deeper) = ((2, 4), (8, 16));
+        v.put("three", &pattern(10 * BLOCK_SIZE + 3, 1)).unwrap();
+        v.put("four", &pattern(700 * BLOCK_SIZE + 5, 2)).unwrap();
+        assert_eq!((inode_of_sparse(&mut v, "three").depth, inode_of_sparse(&mut v, "four").depth), (3, 4));
+        let per = INDEX8_POINTERS as u64;
+        let turn = per * per * BLOCK_SIZE as u64;
+        v.create("holes").unwrap();
+        v.write_at("holes", 0, b"near").unwrap();
+        v.write_at("holes", turn - 6, b"across-turn!").unwrap();
+        v.write_at("holes", turn + 5 * BLOCK_SIZE as u64, b"far").unwrap();
+        let mut v = clean_of(v);
+        assert_eq!(inode_of_sparse(&mut v, "holes").depth, 4);
+        assert_eq!(read_of(&mut v, "three"), pattern(10 * BLOCK_SIZE + 3, 1));
+        assert_eq!(read_of(&mut v, "four"), pattern(700 * BLOCK_SIZE + 5, 2));
+        let file = v.lookup("holes").unwrap();
+        assert_eq!(file.size, turn + 5 * BLOCK_SIZE as u64 + 3);
+        let at = |v: &mut Volume<Sparse>, offset: u64, length: usize| {
+            let mut buffer = vec![0xAA; length];
+            let read = v.read_at(&file, offset, &mut buffer).unwrap();
+            buffer.truncate(read);
+            buffer
+        };
+        assert_eq!(at(&mut v, 0, 6), b"near\0\0");
+        assert_eq!(at(&mut v, turn - 7, 14), b"\0across-turn!\0");
+        assert_eq!(at(&mut v, turn + 5 * BLOCK_SIZE as u64 - 1, 10), b"\0far");
+        assert_eq!(at(&mut v, turn / 2, 4), [0; 4], "a hole");
+        // Read across each index block's end in the four-level file.
+        let four = v.lookup("four").unwrap();
+        let mut buffer = vec![0; 2 * BLOCK_SIZE];
+        let from = (per - 1) * BLOCK_SIZE as u64;
+        assert_eq!(v.read_at(&four, from, &mut buffer).unwrap(), buffer.len());
+        assert_eq!(buffer, pattern(700 * BLOCK_SIZE + 5, 2)[from as usize..from as usize + 2 * BLOCK_SIZE]);
+        // Changed with the format's own levels: written again shallower.
+        v.write_at("four", 3, b"!!").unwrap();
+        v.truncate("three", 5).unwrap();
+        let mut v = clean_of(v);
+        assert_eq!(inode_of_sparse(&mut v, "four").depth, 1);
+        assert_eq!(read_of(&mut v, "three"), &pattern(10 * BLOCK_SIZE + 3, 1)[..5]);
+        let mut expected = pattern(700 * BLOCK_SIZE + 5, 2);
+        expected[3..5].copy_from_slice(b"!!");
+        assert_eq!(read_of(&mut v, "four"), expected);
+    }
+
+    #[test]
+    fn three_levels_of_index_below_26_are_damage() {
+        let mut v = made26(BIG_TOTAL);
+        (v.depths, v.deeper) = ((2, 4), (8, 16));
+        v.put("three", &pattern(10 * BLOCK_SIZE, 1)).unwrap();
+        v.put("two", &pattern(3 * BLOCK_SIZE, 2)).unwrap();
+        let mut device = v.into_device();
+        // Both slots said to be 25: the same tree, a version that knows
+        // two levels.
+        for slot in [SUPER_A, SUPER_B] {
+            let sb = Superblock::parse(&device.blocks[slot as usize]);
+            if sb.is_valid() {
+                device.blocks[slot as usize] = Superblock { version: VERSION_SOCKETS, ..sb }.sealed().to_block();
+            }
+        }
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(report.problems.iter().any(|p| p.path == "three"), "{:?}", report.problems);
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(v.superblock().version, VERSION_SOCKETS);
+        let file = v.lookup("three").unwrap();
+        assert!(matches!(v.read_all(&file), Err(Error::Corrupt(_))));
+        assert_eq!(read(&mut v, "two"), pattern(3 * BLOCK_SIZE, 2));
+    }
+
+    #[test]
+    fn a_file_that_needs_three_levels_raises_the_volume_and_a_power_cut_leaves_25_or_26() {
+        let mut v = checked();
+        v.allow_records().unwrap();
+        v.put("keep", b"kept").unwrap();
+        let base = v.into_device();
+        assert!(slot_versions(&base).iter().all(|&n| n < VERSION_BIG));
+        let (mut cuts, mut mixed, mut both) = (0, 0, 0);
+        for writes in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes) };
+            let mut v = Volume::mount(device).unwrap();
+            (v.depths, v.deeper) = ((2, 4), (8, 16));
+            let done = v.put("deep", &pattern(10 * BLOCK_SIZE, 3)).is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let versions = slot_versions(&device);
+            let at = format!("after {writes} writes");
+            match older_reader(&device) {
+                // After the first raise commit: a slot of each, the same
+                // tree - which a reader of 25 mounts.
+                Some(mut old) if versions.contains(&VERSION_BIG) => {
+                    mixed += 1;
+                    assert_eq!(read(&mut old, "keep"), b"kept", "{at}");
+                    assert!(old.lookup("deep").is_err(), "{at}");
+                }
+                Some(_) => assert!(!versions.contains(&VERSION_BIG), "{at}"),
+                // After the second: both 26, refused by 25's rules.
+                None => {
+                    both += 1;
+                    assert_eq!(versions, [VERSION_BIG, VERSION_BIG], "{at}");
+                }
+            }
+            let report = crate::check::check(&mut device).unwrap();
+            assert!(report.problems.is_empty(), "{at}: {:?}", report.problems);
+            let mut v = Volume::mount(device).expect("volume must always mount");
+            assert_eq!(read(&mut v, "keep"), b"kept", "{at}");
+            if v.lookup("deep").is_ok() {
+                assert_eq!(read(&mut v, "deep"), pattern(10 * BLOCK_SIZE, 3), "{at}");
+                assert_eq!(inode_of(&mut v, "deep").depth, 3, "{at}");
+                assert_eq!(versions, [VERSION_BIG, VERSION_BIG], "{at}");
+            }
+            if done {
+                assert!(v.lookup("deep").is_ok());
+                break;
+            }
+            cuts += 1;
+        }
+        assert!(mixed > 0 && both > 0 && cuts > 5, "{cuts} cuts, {mixed} between the raise's commits, {both} after them");
+    }
+
+    #[test]
+    fn a_power_cut_in_a_commit_that_writes_a_tfc2_record_leaves_old_or_new() {
+        let _window = Window::at(FIRST_DATA, WINDOWS[0]);
+        let mut v = made26(BIG_TOTAL);
+        v.put("keep", &pattern(3 * BLOCK_SIZE, 1)).unwrap();
+        let base = v.into_device();
+        let mut changed = pattern(3 * BLOCK_SIZE, 1);
+        changed[5..7].copy_from_slice(b"!!");
+        let mut cuts = 0;
+        for writes in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.put("new", &pattern(2 * BLOCK_SIZE + 1, 2)).is_ok() && v.write_at("keep", 5, b"!!").is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let at = format!("after {writes} writes");
+            let report = crate::check::check(&mut device).unwrap();
+            assert!(report.problems.is_empty(), "{at}: {:?}", report.problems);
+            let mut v = Volume::mount(device).expect("volume must always mount");
+            let record = v.superblock().record().unwrap().0;
+            assert_eq!(get_u32(&v.device.blocks[record as usize], 0), fmt26::RECORD_MAGIC2, "{at}");
+            let keep = read(&mut v, "keep");
+            assert!(keep == pattern(3 * BLOCK_SIZE, 1) || keep == changed, "{at}");
+            if v.lookup("new").is_ok() {
+                assert_eq!(read(&mut v, "new"), pattern(2 * BLOCK_SIZE + 1, 2), "{at}");
+            }
+            if done {
+                assert_eq!(keep, changed);
+                break;
+            }
+            cuts += 1;
+        }
+        assert!(cuts > 5, "only {cuts} cuts");
+    }
+
+    #[test]
+    fn a_generation_passes_2_to_the_32_at_26_and_mount_takes_the_newer_slot() {
+        let mut v = made26(BIG_TOTAL);
+        v.put("before", b"there").unwrap();
+        v.sb.generation = (1 << 32) - 2;
+        for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
+            v.put(name, name.as_bytes()).unwrap();
+            assert_eq!(v.superblock().generation, (1 << 32) - 1 + i as u64);
+            let mut again = mounted(&v.device);
+            assert_eq!(again.superblock().generation, v.superblock().generation, "the newer slot, across 2^32");
+            assert_eq!(read(&mut again, name), name.as_bytes());
+        }
+        let device = v.into_device();
+        let generations: Vec<u64> = [SUPER_A, SUPER_B].iter().map(|&n| Superblock::parse(&device.blocks[n as usize]).generation).collect();
+        assert!(generations.contains(&(1 << 32)) && generations.contains(&((1 << 32) + 1)), "{generations:?}");
+        assert!([SUPER_A, SUPER_B].iter().all(|&n| Superblock::block_is_valid(&device.blocks[n as usize])));
+        // Its records list blocks below 2^32: TFCR, believed by the low
+        // word of the generation.
+        let mut v = clean(Volume::mount(device).unwrap());
+        let record = v.superblock().record().unwrap().0;
+        assert_eq!(get_u32(&v.device.blocks[record as usize], 0), fmt26::RECORD_MAGIC);
+        assert_eq!(read(&mut v, "before"), b"there");
+        assert_eq!(read(&mut v, "c"), b"c");
+    }
+
+    #[test]
+    fn a_generation_near_2_to_the_32_raises_the_volume_to_26() {
+        for raised_first in [true, false] {
+            // From version 22 - and from version 1, through every version
+            // on the way.
+            let mut v = if raised_first {
+                let mut v = checked();
+                v.allow_records().unwrap();
+                v
+            } else {
+                fresh_big()
+            };
+            v.put("before", b"there").unwrap();
+            let line = (1 << 32) - GENERATION_MARGIN;
+            v.sb.generation = line - 1;
+            v.put("one", b"1").unwrap();
+            assert!(slot_versions(&v.device).iter().all(|&n| n < VERSION_BIG), "below the line: as it was");
+            v.put("two", b"2").unwrap();
+            assert_eq!(slot_versions(&v.device), [VERSION_BIG, VERSION_BIG]);
+            assert!(v.superblock().generation > line + 2, "the raise's commits, then the change's");
+            let mut v = clean(v);
+            assert_eq!(read(&mut v, "before"), b"there");
+            assert_eq!(read(&mut v, "two"), b"2");
+        }
+    }
+
+    #[test]
+    fn an_encrypted_volume_is_never_raised_to_26() {
+        // The feature said in memory only: what an encrypted volume's
+        // commits decide, on a disk that does not seal.
+        let mut v = checked();
+        v.allow_records().unwrap();
+        v.put("before", b"there").unwrap();
+        v.sb.features_word |= FEATURE_ENCRYPTED;
+        assert!(v.encrypted());
+        // A file of three levels: TooBig, nothing raised.
+        (v.depths, v.deeper) = ((2, 4), (8, 16));
+        assert!(matches!(v.put("deep", &pattern(10 * BLOCK_SIZE, 1)), Err(Error::TooBig)));
+        assert!(matches!(v.allow_big(), Err(Error::Encrypted(_))));
+        assert!(v.lookup("deep").is_err());
+        // Its generation: up to the last u32, then refused, not raised.
+        v.sb.generation = u64::from(u32::MAX) - 1;
+        v.put("last", b"x").unwrap();
+        assert_eq!(v.superblock().generation, u64::from(u32::MAX));
+        assert!(matches!(v.put("never", b"x"), Err(Error::Corrupt(ref why)) if why.contains("generation")));
+        assert!(v.lowest < VERSION_BIG && v.superblock().version < VERSION_BIG);
+        // Grown past MAX_BLOCKS17: refused before anything else.
+        assert!(matches!(v.resize(MAX_BLOCKS17 + 1), Err(Error::Encrypted(_))));
+    }
+
+    #[test]
+    fn a_slot_of_26_is_held_to_its_generations_high_word() {
+        let mut v = made26(BIG_TOTAL);
+        v.put("one", b"1").unwrap();
+        v.sb.generation = (1 << 32) + 7;
+        v.put("two", b"2").unwrap();
+        let device = v.into_device();
+        let live = live_slot(&device) as usize;
+        assert!(Superblock::block_is_valid(&device.blocks[live]));
+        // The high word, or its CRC, changed: the slot is invalid, and a
+        // mount takes the other one.
+        for at in [fmt26::GENERATION_HIGH_AT, fmt26::GENERATION_HIGH_AT + 3, fmt26::GENERATION_HIGH_AT + 4, fmt26::GENERATION_HIGH_AT + 7] {
+            let mut bad = MemDevice { blocks: device.blocks.clone(), writes_left: None };
+            bad.blocks[live][at] ^= 0x10;
+            assert!(!Superblock::block_is_valid(&bad.blocks[live]), "byte {at}");
+            let mut v = Volume::mount(bad).unwrap();
+            assert!(v.lookup("two").is_err(), "byte {at}: the slot before");
+            assert_eq!(read(&mut v, "one"), b"1");
+        }
+        // A version this code does not know: no slot.
+        let mut unknown = MemDevice { blocks: device.blocks.clone(), writes_left: None };
+        let sb = Superblock::parse(&unknown.blocks[live]);
+        unknown.blocks[live] = Superblock { version: VERSION_BIG + 1, ..sb }.sealed().to_block();
+        assert!(!Superblock::block_is_valid(&unknown.blocks[live]));
+        // A generation past 2^32 is refused by 25's rules: its version.
+        assert!(older_reader(&device).is_none());
+    }
+
+    #[test]
+    fn a_slot_of_26_bigger_than_this_code_mounts_is_refused_by_mount_and_check() {
+        let v = made26(BIG_TOTAL);
+        let mut device = v.into_device();
+        let sb = Superblock::parse(&device.blocks[SUPER_A as usize]);
+        let big = Superblock { total_blocks: MAX_BLOCKS17 + 1, ..sb }.sealed();
+        assert!(big.is_valid(), "valid to the format: up to MAX_BLOCKS26");
+        device.blocks[SUPER_A as usize] = big.to_block();
+        let Err(why) = crate::check::check(&mut device) else { panic!("checked") };
+        assert!(why.contains("more than this code"), "{why}");
+        assert!(matches!(Volume::mount(device), Err(Error::BadSize)));
+        // The older slot too big, the newer one not: refused all the same.
+        let mut v = made26(BIG_TOTAL);
+        v.put("f", b"x").unwrap();
+        let mut device = v.into_device();
+        let older = if live_slot(&device) == SUPER_A { SUPER_B } else { SUPER_A } as usize;
+        let sb = Superblock::parse(&device.blocks[older]);
+        device.blocks[older] = Superblock { total_blocks: MAX_BLOCKS17 + 1, ..sb }.sealed().to_block();
+        assert!(crate::check::check(&mut device).is_err());
+        assert!(matches!(Volume::mount(device), Err(Error::BadSize)));
+    }
+
+    #[test]
+    fn a_slot_below_26_ignores_what_is_where_26_keeps_the_high_word() {
+        let mut v = checked();
+        v.raise_version(VERSION_SOCKETS).unwrap();
+        v.put("f", b"there").unwrap();
+        let generation = v.superblock().generation;
+        let mut device = v.into_device();
+        let live = live_slot(&device) as usize;
+        device.blocks[live][fmt26::GENERATION_HIGH_AT..fmt26::GENERATION_HIGH_AT + 8].copy_from_slice(&[0xEE; 8]);
+        assert!(Superblock::block_is_valid(&device.blocks[live]));
+        assert_eq!(Superblock::parse(&device.blocks[live]).generation, generation);
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(v.superblock().generation, generation);
+        assert_eq!(read(&mut v, "f"), b"there");
+    }
+}

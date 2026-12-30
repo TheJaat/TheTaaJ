@@ -3645,6 +3645,57 @@ pub const RECORD_AT: usize = 488;
 
 - j115-3: commit records, version 22 ([the journal's list](../docs/journal/README.md))
 
+## 10.41 Version 26: block numbers past 2^32
+
+### The idea
+
+Every block number TaajFS kept in a superblock, an attribute pointer or a commit's record was a u32, so no volume could pass 16 TiB, and a file could not pass what two levels of index reach (148 GiB). The superblock's generation was a u32 too: 2^32 commits, about 64 days of creating small files without a pause. Version 26 gives each of those 64 bits, and changes nothing for a volume that does not need them.
+
+### An analogy
+
+House numbers on a street that keeps growing. The street gets six-digit numbers, but a house keeps its old door plate until it is rebuilt, and a new plate is only made for a house whose number does not fit the old one.
+
+### How TheTaaJ does it
+
+fs-pool-1 added version 26 (the design: `docs/design/taajfs-pools.md`, Part 1).
+- **The superblock:** the block count, the root and the free map are the u64s of version 8's extension; the u32 words at 12, 20 and 24 keep their low halves. The generation's high word is at byte 504, then a CRC32 of the generation's two words at 508, all in the first sector. A slot whose high word does not match its CRC is not trusted.
+- **Pointers:** any 12-byte pointer may name a block past 2^32. Below version 26 such a number is still damage.
+- **Only where needed:** a file, directory or hashed directory whose attribute block is past 2^32 is written as JAI9, JAF9 or JAH9, which name that block with a 12-byte pointer. A JAI9 holds 4012 bytes of a link's target or an inline file (JAI8: 4016), and a JAF9 first block 62 slots (JAF8: 63). A link of 4013 to 4016 bytes gets its attribute block below 2^32, or the change fails with TooBig and changes nothing; an inline file of that size moves to a block; a full first directory block moves its last entry on. A commit's record that lists a block past 2^32 is a TFC2 (339 entries, a 64-bit generation); otherwise it stays a TFCR, checked against the generation's low word.
+- **Bigger files:** three and four levels of index, up to 334 x 341^4 blocks (about 16.4 PiB).
+- **Raised:** in both slots first, as every version, and only when needed: a file that needs a third level of index, a generation within 2^20 of 2^32, `tfstool mkfs --version 26`. Never on an encrypted volume, whose superblock's MAC does not cover the high word: there a file that needs three levels is TooBig, and a commit past 2^32 is refused, as before.
+- **Not yet:** volumes past `MAX_BLOCKS17` (about 10.6 TiB) wait for the JAMA free map; until then `max_blocks(26)` is `MAX_BLOCKS17`, and a grow past it is refused (an encrypted volume's with its own error).
+
+`taajfs/src/format.rs:1359-1367`
+
+```rust
+/// Where a version-26 superblock keeps its generation's high 32 bits
+/// (the low ones are the u32 at 16): after version 22's record, at 504;
+/// then at 508 a CRC32 of the two words (`generation_crc`), as
+/// `record_crc` checks the record's pointer - all inside the first
+/// sector, which a disk writes whole or not at all. An encrypted
+/// volume's crypto header (92..488) never shares a byte with them, and
+/// no such volume is of version 26.
+pub const GENERATION_HIGH_AT: usize = SUPER22_SIZE;
+pub const SUPER26_SIZE: usize = GENERATION_HIGH_AT + 4 + 4;
+```
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| How many versions | One for every 64-bit change | One per change: every version is an upgrade path to keep and test |
+| The 9 layouts | Only for an attribute block past 2^32 | Always at 26: every raised volume's files would be written again, and small volumes would lose 4 bytes of inline room |
+| A link of 4013 to 4016 bytes | Its attribute block below 2^32, else TooBig | A JAI10 with the target cut: a second layout to read for four bytes |
+| Encrypted volumes | Never raised | Raised: the high word would not be under the MAC, and the seals keep 32-bit generations |
+
+### See it work
+
+`cargo test` in `taajfs/` runs with a test switch that writes blocks from a chosen number on as numbers past 2^32 (just past it, and at 2^48), so inodes, directories, attribute blocks, index blocks, records and the free map all land there, then reads them back and checks the volume. It cuts the power at every write of a commit that writes a TFC2 record and of a raise to 26, takes a generation across 2^32, and writes files of three and four levels of index. `tfstool mkfs --version 26` makes a version-26 volume, which `tfstool dump` and `fsck` read.
+
+### Read more
+
+- `docs/design/taajfs-pools.md`, Part 1: bigger volumes, version 26
+
 ---
 
 ## Summary
