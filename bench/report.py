@@ -52,6 +52,7 @@ ROWS = [
     ("mem_touch_rate", "the same as faults a second", "faults/s", True),
     ("mem_touch_big", "the same per 4 KiB, one 256 MiB mapping, big pages allowed", "ns", False),
     ("mem_touch_read", "the same, read instead of written (a zero page)", "ns", False),
+    ("mem_file_first_touch", "the same file's first mapping: each page brought in by the pager", "ns", False),
     ("mem_file_touch", "a cached 16 MiB file mapped private, first read of each 4 KiB page", "ns", False),
     ("mmap_munmap", "mmap + munmap of 1 MiB anonymous, untouched", "us", False),
     ("mmap_munmap_many", "the same among 2000 other mappings", "us", False),

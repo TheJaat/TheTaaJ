@@ -887,8 +887,12 @@ struct Pager {
 const PAGERS_MAX: usize = 256;
 /// Pages read and given at once for a FILL (J29 part 2): the one asked
 /// for and those after it never given yet - a program's code is touched
-/// mostly in runs, and one read of 64 KiB costs less than sixteen.
-const READ_AHEAD: u64 = 16;
+/// mostly in runs, and one read of 64 KiB costs less than sixteen. 32
+/// since mem-fast-3, given in one call (SUPPLY_RUN): 128 KiB, Linux's
+/// read-ahead window (VM_READAHEAD_PAGES). A 16 MiB file's first mapping
+/// read 5.0 us a page with 16 given one by one, 2.6 with 16 in a run,
+/// 1.8 with 64 in a run, no page asked for twice.
+const READ_AHEAD: u64 = 32;
 
 impl Pagers {
     fn new() -> Pagers {
@@ -1146,6 +1150,17 @@ fn fill_pages(store: &mut impl Store, pager: &mut Pager, buffer: &mut Vec<u8>, o
         return true;
     }
     let is_given = |given: &[u64], n: u64| given[(n / 64) as usize] & (1 << (n % 64)) != 0;
+    // Asked for a page given already (mem-fast-3): the toucher reached it
+    // while its run was being read, and its FILL came before the run.
+    // Read again only if it is gone since (dropped clean: the kernel asks
+    // for it again then); a kernel that cannot say reads it as before.
+    if is_given(&pager.given, first) {
+        match taaj::memory_there(pager.memory, offset) {
+            Ok(true) => return true,
+            Err(Error::PeerClosed) => return false,
+            Ok(false) | Err(_) => {}
+        }
+    }
     let mut count = 1;
     while count < READ_AHEAD && first + count < pages && !is_given(&pager.given, first + count) && (first + count) * page < pager.file_bytes {
         count += 1;
@@ -1171,6 +1186,23 @@ fn fill_pages(store: &mut impl Store, pager: &mut Pager, buffer: &mut Vec<u8>, o
         }
     }
     pager.asked += 1;
+    // The whole run in one call (mem-fast-3: a call a page was 5 to 7 us,
+    // half a first mapping's time); one page at a time as before from a
+    // kernel that has no SUPPLY_RUN, or for what a run left.
+    match taaj::memory_supply_run(pager.memory, first * page, bytes) {
+        // Fewer than the run's pages handled: one refused for want of
+        // memory - the rest when asked.
+        Ok((handled, _)) => {
+            for at in first..first + handled {
+                pager.given[(at / 64) as usize] |= 1 << (at % 64);
+            }
+            pager.ahead += handled.saturating_sub(1);
+            return true;
+        }
+        Err(Error::PeerClosed) => return false,
+        Err(Error::OutOfMemory) => return true,
+        Err(_) => {}
+    }
     for (n, chunk) in bytes.chunks_exact(page as usize).enumerate() {
         let at = first + n as u64;
         match taaj::memory_supply(pager.memory, at * page, chunk) {

@@ -45,6 +45,19 @@
 //!                                  this program's limit: it is ended
 //!                                  "out of memory", not left waiting
 //!                                  (supply-limit-1)
+//!   heapswap thrash                hibernate's livelock (batch1-hib-fix,
+//!                                  mem-fast-3): a 1 MiB block of heap
+//!                                  touched over and over while memory
+//!                                  nobody can take (plain objects,
+//!                                  counted against this program) holds
+//!                                  the machine at the swap level - this
+//!                                  program's pages then go in turn, and
+//!                                  its heap may be the only swap there
+//!                                  is. Its pages, taken and asked for
+//!                                  again at once, must stay: the rounds
+//!                                  under pressure cost what they cost
+//!                                  before it, not a STORE and a FILL a
+//!                                  page each
 //!
 //! Each turns the heap's switch on (`taaj::heap_from_swap`) unless
 //! `reserve` is said, and says how many of its regions were swap pieces.
@@ -85,11 +98,113 @@ fn main() -> i64 {
         Some("two") => two(),
         Some("two-b") => two_b(),
         Some("limit") => limit(),
+        Some("thrash") => thrash(),
         _ => {
-            println!("usage: heapswap touch MIB [reserve] | malloc ROUNDS [reserve] | pressure MIB | survive [SECONDS] | hostile | deaf | zero | two | limit");
+            println!("usage: heapswap touch MIB [reserve] | malloc ROUNDS [reserve] | pressure MIB | survive [SECONDS] | hostile | deaf | zero | two | limit | thrash");
             2
         }
     }
+}
+
+/// `heapswap thrash` (see the top of this file): the 1 MiB block's
+/// rounds timed before memory is held and under pressure.
+fn thrash() -> i64 {
+    const ROUNDS: u64 = 3000;
+    /// A round under pressure may cost this many times one before it, at
+    /// most - and never less than THRASH_FLOOR_NS a page: a STORE and a
+    /// FILL a page cost tens of microseconds.
+    const SLOWER: u64 = 8;
+    const THRASH_FLOOR_NS: u64 = 2_000;
+    let page = taaj::page_size() as usize;
+    let bytes = 1usize << 20;
+    let pages = (bytes / page) as u64;
+    let mut block: Vec<u8> = Vec::with_capacity(bytes);
+    let base = block.as_mut_ptr();
+    // Rounds of the block, timed: ns a page. With `held`, a MiB more of
+    // memory nobody can take before any round that finds memory not
+    // short (`pressure` not ready): it stays at the swap level, as
+    // hibernate's image held it. How many rounds found it short, and the
+    // slowest round's ns a page.
+    let rounds = |count: u64, held: Option<&mut Vec<(taaj::Handle, *mut u8)>>, pressure: taaj::Handle| -> (u64, u64, u64) {
+        let mut held = held;
+        let mut short = 0;
+        let mut took = 0;
+        let mut slowest = 0;
+        for round in 0..count {
+            if let Some(held) = held.as_deref_mut() {
+                if taaj::poll(&[pressure]).ok().flatten().is_some() {
+                    short += 1;
+                } else if held.len() < HELD_MAX {
+                    if let Some(piece) = hold_mib(page) {
+                        held.push(piece);
+                    }
+                }
+            }
+            let started = taaj::monotonic_ns();
+            for at in (0..bytes).step_by(page) {
+                // SAFETY: inside the block's capacity, which is ours.
+                unsafe { base.add(at).write_volatile((round as u8) | 1) };
+            }
+            let round_took = taaj::monotonic_ns() - started;
+            took += round_took;
+            slowest = slowest.max(round_took / pages);
+            // A system call each round: reclaim runs on its way back
+            // while memory is short.
+            taaj::yield_now();
+        }
+        (took / (count * pages), short, slowest)
+    };
+    let Ok(pressure) = taaj::memory_pressure() else {
+        println!("heapswap: thrash: no pressure handle");
+        return 1;
+    };
+    let (before, _, _) = rounds(ROUNDS, None, pressure);
+    // Memory nobody can take, a MiB at a time, until it is short.
+    let mut held = Vec::new();
+    while taaj::poll(&[pressure]).ok().flatten().is_none() && held.len() < HELD_MAX {
+        let Some(piece) = hold_mib(page) else { break };
+        held.push(piece);
+    }
+    // Its pages taken in turn now, and asked for again at once.
+    let (warm, _, warm_slowest) = rounds(ROUNDS / 10, Some(&mut held), pressure);
+    let (under, short, _) = rounds(ROUNDS, Some(&mut held), pressure);
+    for &(memory, address) in &held {
+        let _ = taaj::memory_unmap(address);
+        let _ = taaj::close(memory);
+    }
+    let _ = taaj::close(pressure);
+    drop(block);
+    let limit = (before * SLOWER).max(THRASH_FLOOR_NS);
+    // Short for nine rounds in ten at least, and its pages taken at first
+    // - one of the first rounds slower than the limit: some of its pages
+    // taken and asked for again (the review: their average is not, when
+    // only the first few rounds pay) - or the test did not test.
+    let tested = short * 10 >= ROUNDS * 9 && warm_slowest > limit;
+    let kept = under <= limit;
+    println!(
+        "heapswap: thrash: {} MiB held, memory short in {short} of {ROUNDS} rounds; {pages} pages a round, {before} ns a page before, {warm} the first rounds under pressure (the slowest {warm_slowest}), {under} after them (at most {limit}): {}",
+        held.len(),
+        if !tested { "NOT TESTED" } else if kept { "its pages kept" } else { "THRASHED" }
+    );
+    i64::from(!tested || !kept)
+}
+
+/// The most MiB `heapswap thrash` holds.
+const HELD_MAX: usize = 4096;
+
+/// A MiB of memory nobody can take: a plain object, mapped and every
+/// page written. None if none can be had.
+fn hold_mib(page: usize) -> Option<(taaj::Handle, *mut u8)> {
+    let memory = taaj::memory_create(1 << 20).ok()?;
+    let Ok(address) = taaj::memory_map(memory, true) else {
+        let _ = taaj::close(memory);
+        return None;
+    };
+    for at in (0..1usize << 20).step_by(page) {
+        // SAFETY: the object's 1 MiB, mapped writable just now.
+        unsafe { address.add(at).write_volatile(1) };
+    }
+    Some((memory, address))
 }
 
 /// One block of `mib` MiB, each page written once, timed.
