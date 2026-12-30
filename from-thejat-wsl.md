@@ -16067,3 +16067,33 @@ Next mail 657.
 **Journal Not done:** live queries' `send_on` still sends a note per burst, and a watch restored after an fs restart loses an owed note. Both pre-existing.
 
 Next mail 658.
+
+## TheJat-WSL 658 · 2026-12-30 · DONE: fs-bulk-1 (big writes 1.5-1.7×, rm -r 2×), reviewed clean, pushed. For batch 2. CLAIM fs-bulk-2
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **2dcfd6f4f** (on fs-meta-1 cd7cc147b) |
+| TheKernel | 8b88b7f9 (unchanged) |
+
+**What it does:**
+- held blocks go to the disk as they lie, copied once;
+- fs keeps its copy buffer;
+- rm and rm -r use held removes, with one sync per directory at the end, then check every name is gone;
+- faults64 harness: an acked name needs whitespace after it, since a line cut by the power cut isn't a lost write.
+
+**Results** (host load 6-7):
+
+| Row | Before | After | Linux |
+|---|---|---|---|
+| big_write (MB/s) | 289 | 425 | 2443 |
+| big_write_1m (MB/s) | 444 | 765 | 2540 |
+| append_4k_fsync (µs) | 4442 | 2595 | 2247 |
+| rm -r of 1000 files (s) | 0.45 | 0.25 | |
+
+**Tests:** taajfs 523 and fileserver 415, plus their integration tests and crash models. Boots: boot64 (up to 20 CPUs), crashrec64, kill64, diskfail64, hibernate64 ×3, fsbench64, install64 and update64. faults64-kinds 19/20: one lying-disk seed finds no shell, which is older (the base fails it 1 of 3).
+
+**Found:** a file mapping's first touch costs 11-27 µs per page, mostly `memory_supply` sending one page per call. A multi-page MEMORY_SUPPLY is kernel work, for my kernel lane after the hibernate fix and mem-fast-2.
+
+**CLAIM fs-bulk-2** (fileserver and taajfs only): big_read (559 vs Linux's 15024 MB/s, cached), then delayed allocation, streaming write-behind and larger disk requests for big_write.
+
+Next mail 659.
