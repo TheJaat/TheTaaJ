@@ -337,10 +337,6 @@ pub struct SharedFile {
     /// When it was parked (`Shared::park`, a count: the oldest goes
     /// first), 0 if it is not.
     pub parked: u64,
-    /// The page a FILL that goes on from the last one asks for, and how
-    /// many pages that one read (`Shared::fill`'s read-ahead, fs-bulk-2).
-    next_fill: u64,
-    window: u64,
 }
 
 impl SharedFile {
@@ -368,8 +364,6 @@ impl SharedFile {
             seen: Vec::new(),
             lingered_at: 0,
             parked: 0,
-            next_fill: u64::MAX,
-            window: 0,
         }
     }
 
@@ -649,23 +643,6 @@ pub const ROOM_MIN: u64 = 64;
 /// The most pages one making of room drops (`make_room`): a FILL's
 /// read-ahead, so that the next FILLs find room without each dropping.
 pub const DROP_BATCH: u64 = 16;
-
-/// The most pages one FILL reads ahead (fs-bulk-2): a FILL that goes on
-/// from where the last one stopped reads twice as many as the last, up
-/// to this, as Linux's on-demand read-ahead grows its window on a
-/// sequential reader; any other starts again from the service's `ahead`.
-pub const AHEAD_MAX: u64 = 256;
-
-/// A FILL's read-ahead (fs-bulk-2): twice the last one's `window`, up to
-/// AHEAD_MAX (never under `ahead`), if it asks for `next`, where the
-/// last one stopped; `ahead` otherwise.
-pub fn read_window(next: u64, window: u64, page: u64, ahead: u64) -> u64 {
-    if page == next {
-        window.saturating_mul(2).clamp(ahead.max(1), AHEAD_MAX.max(ahead))
-    } else {
-        ahead
-    }
-}
 
 /// What became of a FILL (`Shared::fill`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1169,16 +1146,10 @@ impl Shared {
             return Filled::Waiting;
         }
         let object = self.files[index].object;
-        // The window: doubled for a reader going on in order.
-        let window = read_window(self.files[index].next_fill, self.files[index].window, page, ahead);
-        let count = match self.fill_run(store, index, page, window.clamp(1, left), buffer) {
+        let count = match self.fill_run(store, index, page, ahead.clamp(1, left), buffer) {
             Ok(count) => count,
             Err(_) => return if kernel.lose_page(object, page * self.page) { Filled::Done } else { Filled::Gone },
         };
-        // What was read is what the next doubles (the review: a FILL cut
-        // short by the room kept doubling a window it never read).
-        self.files[index].next_fill = page + count;
-        self.files[index].window = count;
         for k in 0..count {
             let at = page + k;
             let bytes = &buffer[(k * self.page) as usize..((k + 1) * self.page) as usize];
@@ -2159,43 +2130,6 @@ mod tests {
         closing.sort_unstable();
         assert_eq!(closing, [6, 7]);
         assert_eq!(shared.parked_count(), 1);
-    }
-
-    /// fs-bulk-2: a reader going on in order has its read-ahead doubled
-    /// at each FILL, up to AHEAD_MAX; a FILL elsewhere starts again from
-    /// the service's `ahead`.
-    #[test]
-    fn read_ahead_doubles_for_a_reader_in_order_and_starts_again_elsewhere() {
-        let pages = 256;
-        let (mut shared, mut kernel, mut store) = mapped(pages, b'a');
-        let mut buffer = Vec::new();
-        let (room, ahead) = (10 * pages, 1);
-        let mut at = 0;
-        let mut sizes = Vec::new();
-        while at < pages {
-            assert_eq!(shared.fill(&mut store, &mut kernel, 0, at, room, ahead, &mut buffer), Filled::Done);
-            let mut next = at;
-            while next < pages && shared.files[0].is_present(next) {
-                next += 1;
-            }
-            sizes.push(next - at);
-            at = next;
-        }
-        assert_eq!(sizes, [1, 2, 4, 8, 16, 32, 64, 128, 1], "the last cut by the end");
-        assert!((0..pages).all(|page| shared.files[0].is_present(page)));
-        // The window's growth stops at AHEAD_MAX, and never goes under
-        // `ahead`.
-        assert_eq!(read_window(10, AHEAD_MAX, 10, 16), AHEAD_MAX);
-        assert_eq!(read_window(10, AHEAD_MAX / 2 + 1, 10, 16), AHEAD_MAX);
-        assert_eq!(read_window(10, 0, 10, 16), 16);
-        assert_eq!(read_window(10, 64, 11, 16), 16);
-        assert_eq!(read_window(10, 64, 10, 512), 512, "a service asking more than AHEAD_MAX gets it");
-        let ahead = 4;
-        // Elsewhere: the window from `ahead` again.
-        let (mut shared, mut kernel, mut store) = mapped(pages, b'a');
-        assert_eq!(shared.fill(&mut store, &mut kernel, 0, 0, room, ahead, &mut buffer), Filled::Done);
-        assert_eq!(shared.fill(&mut store, &mut kernel, 0, 100, room, ahead, &mut buffer), Filled::Done);
-        assert!((100..104).all(|page| shared.files[0].is_present(page)) && !shared.files[0].is_present(104));
     }
 
     /// A parked object is the file's as a held one is: a write through
