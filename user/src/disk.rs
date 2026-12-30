@@ -416,8 +416,12 @@ pub fn waits() -> [(u64, u64); WAIT_KINDS] {
     core::array::from_fn(|kind| (WAITED[kind].0.load(Ordering::Relaxed), WAITED[kind].1.load(Ordering::Relaxed)))
 }
 
-/// The most requests a Region keeps in flight at once.
-const IN_FLIGHT: usize = 4;
+/// The most requests a Region keeps in flight at once, a window of
+/// abi::block::SECTORS_MAX each (fs-bulk-2: 4 until then; 16 took a big
+/// write's commit from 37.8 to 29.7 us a 64 KiB write, its fsync from
+/// 3.6 to 2.7 ms - 2 MiB of windows, made only as the driver's depth
+/// allows and as memory gives).
+const IN_FLIGHT: usize = 16;
 
 const BLOCK_SECTORS: u64 = (taajfs::format::BLOCK_SIZE / block::SECTOR) as u64;
 
