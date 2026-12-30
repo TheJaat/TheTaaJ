@@ -346,3 +346,80 @@ most 271 GB used; /tmp 29%. Not pushed, nothing mailed.
 | | TheTaaJ | TheKernel | TheBootloader |
 |---|---|---|---|
 | stack-batch-1 | (this commit) | 456e7c65 | 2e78afb |
+
+## After the fixes: test64 of f4a4674e5
+
+On f4a4674e5 / 0e07bdc0 / 2e78afb - the stack with batch1-watch-fix
+(84b780303, TheKernel 0e07bdc0) and batch1-hib-fix (4f0888679) merged -
+`flock /tmp/taaj-test64.lock nice -n 19 make -k test64`, 2026-12-30
+06:09 to 07:48Z (1 h 39 min), log `~/scratch-taaj/batch1b-test64.log`,
+the failed parts' logs in `~/scratch-taaj/batch1b-failed-logs/`. **334
+parts: 332 passed, 2 failed** (ab64-test, tpmupdate64-test). A third
+failure came from the single runs before it: watch64-test's AArch64 half
+(`~/scratch-taaj/batch1-fixes/watch64-test.1.log`, ended 06:03:40Z).
+
+The host: eight busy loops ran for hibernate64-uefi runs from about
+05:35 to 06:20Z. watch64's failed run (06:03) was inside that window,
+and so was ab64's failed boot (`ab64.log.good` ended 06:10:57Z, at the
+start of test64); tpmupdate64's failed boot (`crb.back`, 07:38:31Z) was
+on a quiet host. None of the three causes needs load.
+
+| Part | Failed how | Cause | Owner | Fix | Proof |
+|---|---|---|---|---|---|
+| ab64-test | "good: the loader did not try kernel B" | test-side: OVMF writes the loader's lines to both of its consoles, COM1 and the virtio console qemu-boot.sh adds (K280, vconsole-2), and both chardevs append to the one log, so the two copies interleave: `  trying kerot (UEFI)`, `  trying kernel nel B (it boots this once unless marked good)`, `B (it boots ...)` - no whole copy, and the check was anchored on the whole line. The boot itself was right: `command line   slot=b`, `[kernels] kernel B came up`, every other check holds. ab-test's own QEMU boots (`-serial` alone) show the loader's lines whole | ab-test (boot-ab, K132) meeting vconsole-2 (K280) | TheKernel 739c5104 | below |
+| tpmupdate64-test | the crb pass's fourth boot: "back: the loader did not try kernel B" | the same, not new and not load: `  trying kernel rnel B (it boots ...` and `...sig): bB (it boots ...` two lines on - on a quiet host. 6e701e1c's piece `kernel B \(it` (the hang boot) would have missed it too: neither this log nor ab64's has it whole. The back, next and upgrade boots matched `trying kernel B `, the hang boot `kernel B \(it` - each a smaller piece, waiting for the next cut | j102-kernel-1 (J102, tpm-update-test.sh) meeting vconsole-2 | TheKernel 739c5104 | below |
+| watch64-test (AArch64) | "ps did not list the processes seven times" | test-side, introduced by **0e07bdc0** (batch1-watch-fix, TheJat-WSL; `git log -S`): its check found the seven totals lines (the check before passed) but not seven `PID NAME STATE` headers - one header broken by another line. On AArch64 the log's lines share the serial terminal with ps (the passing run of 07:09 has `taaj:/> with[serial] 8 interrupts taken: ...` inside a typed line). The header count guarded fs_handles, which found the n-th ps by its header. That run's log was written over by test64's (passing) run, so the broken line itself is not kept | batch1-watch-fix (0e07bdc0) | TheKernel dfa23ac3 | below |
+
+**The fixes (TheKernel, on stack-batch-1):**
+- **739c5104** - ab-test's good boot and tpm-update-test's hang, next,
+  back and upgrade boots tell B's try by the kernel's own `command line
+  [recovery ]slot=b`, written on COM1 alone after the firmware. That
+  line, together with boot.state naming B as the try and `[kernels]
+  kernel B came up` (both checked already), says the loader tried B.
+  tpm-update-test's cut boot stops the machine at the try line or the
+  line after it (`  Secure Boot: `), whichever shows whole first, and
+  checks the try by boot.state (left=0), as before. The BIOS boots
+  (stage2, one console) and ab-test's own boots keep their line checks.
+  Checked on the failed logs: the new checks pass on `ab64.log.good` and
+  every `tpmupdate64.log[.crb].{hang,next,back,upgrade}`.
+- **dfa23ac3** - watch-test finds which ps a row is in by the row
+  itself: the k-th row of each fs process is from the k-th ps, and each
+  fs process must have all seven. A broken header or totals line costs
+  nothing now. A broken fs row still fails, and says so, because that
+  row is what the test measures. Checked offline: on test64's logs it
+  passes with the same handles as before. On a copy with a header broken
+  the old check fails and the new one passes. On a copy with an fs row
+  broken it fails: "process 55 has 6 rows".
+
+**Proofs**, one at a time under the lock
+(`~/scratch-taaj/batch1b-proofs/`, `result` and each run's log):
+- quiet: ab64-test 3 of 3 passed (98, 82, 82 s); watch64-test 3 of 3
+  (49, 38, 38 s); tpmupdate64-test passed (about 25 min - the WSL clock
+  jumped about five hours while it ran, so its `result` line says
+  20347 s). That run's tis and crb hang boots had their try line cut
+  again (`  trying kernel B (it` and `  trying kernel B (it bo boots ...`),
+  and the new check passed them.
+- under eight host busy loops (`sh -c 'while :; do :; done'`, PIDs
+  9337-9344, started 13:41:11Z and stopped by PID at 14:13:51Z):
+  ab64-test (130 s), watch64-test (56 s) and tpmupdate64-test (1773 s)
+  passed.
+- No watch64 boot broke a ps line by itself (seven headers in each), so
+  the broken-header path is proved by the offline copy above.
+
+No other part was rerun, and test64 was not run again: these three
+scripts are the only change since f4a4674e5, and each part that uses
+them passed. (watch-test.sh is used only by watch64-test; ab-test.sh
+only by ab64-test; tpm-update-test.sh only by tpmupdate64-test.)
+
+The two open items above (watch64-test, hibernate64-uefi-test) were
+taken up by batch1-watch-fix and batch1-hib-fix (merged in f4a4674e5;
+their own journal entries say how). Both parts passed in this test64.
+hibernate64-uefi-test also passed the five runs before it, two of them
+under the busy loops (`~/scratch-taaj/batch1-fixes/result`).
+
+C: had 31 GB free at the start, 33 GB at the end. Not pushed, nothing
+mailed.
+
+| | TheTaaJ | TheKernel | TheBootloader |
+|---|---|---|---|
+| stack-batch-1 | (this commit) | dfa23ac3 | 2e78afb |
