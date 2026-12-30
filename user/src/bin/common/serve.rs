@@ -3932,6 +3932,12 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // off at once, so that everything below - the times, the commit's
     // judgement, the crash record - sees the request itself.
     let here = matches!(received, Ok((n, _)) if n > 0) && protocol::take_here(&mut message[..1]);
+    // REMOVE_KIND (fs-small-1): served as the REMOVE it asks, so that
+    // everything below - each check of a change, the intent log, the
+    // changes table - sees a REMOVE.
+    if let Ok((n, _)) = received {
+        protocol::take_kind(&mut message[..n]);
+    }
     times.op = match received {
         Ok((n, _)) if n > 0 => message[0],
         Ok(_) => 0,

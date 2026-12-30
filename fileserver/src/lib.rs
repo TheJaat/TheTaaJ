@@ -597,12 +597,46 @@ pub mod protocol {
     /// there between a look and the removal is never taken. A symbolic
     /// link is itself, as unlink says. With REMOVE_COMMIT or without; not
     /// with REMOVE_DIRECTORY (BadRequest), nor with REMOVE_WIPED (which
-    /// is the number 1 alone, a file only already).
+    /// is the number 1 alone, a file only already). A client asks it as
+    /// REMOVE_KIND, never on a plain REMOVE: a service from before
+    /// ignores the bit there.
     pub const REMOVE_FILE: u64 = 4;
     /// REMOVE's `number` bit 8 (fs-small-1): only if `name` is a
     /// directory - NotDirectory if not, nothing removed: rmdir's check,
     /// as REMOVE_FILE's.
     pub const REMOVE_DIRECTORY: u64 = 8;
+    /// REMOVE_KIND (fs-small-1): a REMOVE with REMOVE_FILE or
+    /// REMOVE_DIRECTORY in its `number`, as a request of its own, laid
+    /// out as REMOVE. A service from before does not know it and refuses
+    /// it (BadRequest) - where it would take a REMOVE with either bit as
+    /// a plain removal, and remove a directory unlink was asked - so a
+    /// client looks and removes the old way there (`remove_kinded`). The
+    /// service serves it as that REMOVE (`take_kind`, on receiving it).
+    /// Not through a ring (BadRequest there, as any request not listed).
+    pub const REMOVE_KIND: u8 = LONG + 58;
+    /// A REMOVE_KIND `message` made the REMOVE it asks, in place: its
+    /// byte REMOVE's, and - if its `number` has neither REMOVE_FILE nor
+    /// REMOVE_DIRECTORY, which a REMOVE_KIND always carries - both, which
+    /// is refused (BadRequest) rather than removing as a plain REMOVE.
+    /// Any other message is left as it is. The service calls it on each
+    /// message it receives, after `take_here`: everything after sees a
+    /// REMOVE, which every check of a change (read-only channels, views,
+    /// the intent log, the changes table) knows.
+    pub fn take_kind(message: &mut [u8]) {
+        if message.first() != Some(&REMOVE_KIND) {
+            return;
+        }
+        message[0] = REMOVE;
+        let Some(&[low, high]) = message.get(1..3) else { return };
+        let at = 3 + usize::from(u16::from_le_bytes([low, high]));
+        if let Some(bytes) = message.get_mut(at..at + 8) {
+            let number = u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+            let kinds = REMOVE_FILE | REMOVE_DIRECTORY;
+            if number & kinds == 0 {
+                bytes.copy_from_slice(&(number | kinds).to_le_bytes());
+            }
+        }
+    }
     /// Whether REMOVE's `number` asks the removal held where the service
     /// keeps an intent log (`writeback::judge_logged`): no bit but
     /// REMOVE_FILE or REMOVE_DIRECTORY - not on the disk first
@@ -1660,6 +1694,39 @@ pub(crate) fn remove_checked<S: Store + ?Sized>(store: &mut S, name: &str, numbe
         return Err(Status::NotDirectory);
     }
     Ok(Some(kind))
+}
+
+/// A client's unlink or rmdir (fs-small-1), `kind` REMOVE_FILE or
+/// REMOVE_DIRECTORY, on a service that may be from before REMOVE_KIND:
+/// asked as a REMOVE_KIND (`kinded`) unless the service is known to be
+/// from before (`before`). A service from before refuses it -
+/// BadRequest, or NotSupported - and then, as before REMOVE_KIND, what
+/// the name is itself is looked at (`look`, an lstat) and checked here,
+/// as the service would (IsDirectory, NotDirectory), and the name
+/// removed by a plain REMOVE (`plain`). `status` is the Status an error
+/// refuses with, if it is a refusal; `refused` makes one. The answer,
+/// and whether the service is known to be from before now.
+pub fn remove_kinded<E>(
+    kind: u64,
+    before: bool,
+    kinded: impl FnOnce() -> Result<(), E>,
+    look: impl FnOnce() -> Result<Kind, E>,
+    plain: impl FnOnce() -> Result<(), E>,
+    status: impl Fn(&E) -> Option<Status>,
+    refused: impl Fn(Status) -> E,
+) -> (Result<(), E>, bool) {
+    if !before {
+        match kinded() {
+            Err(error) if matches!(status(&error), Some(Status::BadRequest | Status::NotSupported)) => {}
+            answered => return (answered, false),
+        }
+    }
+    let looked = look().and_then(|found| match found {
+        Kind::Directory if kind == protocol::REMOVE_FILE => Err(refused(Status::IsDirectory)),
+        found if found != Kind::Directory && kind == protocol::REMOVE_DIRECTORY => Err(refused(Status::NotDirectory)),
+        _ => Ok(()),
+    });
+    (looked.and_then(|()| plain()), true)
 }
 
 /// `Store::stat_first` as two requests' work: `stat_all`, then - for a
@@ -2732,6 +2799,16 @@ fn answer(store: &mut impl Store, access: Access, message: &[u8], out: &mut [u8]
         out[..2].copy_from_slice(&protocol::VERSION.to_le_bytes());
         return Ok(2);
     }
+    // REMOVE_KIND: the REMOVE it is (fs-small-1).
+    let mut kinded;
+    let message = match message.first() {
+        Some(&protocol::REMOVE_KIND) => {
+            kinded = message.to_vec();
+            protocol::take_kind(&mut kinded);
+            &kinded[..]
+        }
+        _ => message,
+    };
     let request = Request::decode(message).ok_or(Status::BadRequest)?;
     answer_request(store, access, &request, out, None)
 }
@@ -3010,6 +3087,7 @@ mod idl_tests {
             SockBind = protocol::SOCK_BIND, SockConnect = protocol::SOCK_CONNECT,
             Ring = protocol::RING,
             DropCache = protocol::DROP_CACHE,
+            RemoveKind = protocol::REMOVE_KIND,
         );
     }
 
@@ -3303,9 +3381,11 @@ mod tests {
     /// fs-small-1: REMOVE_FILE and REMOVE_DIRECTORY look at what the name
     /// is in the removal's own request: the wrong kind is refused and
     /// nothing removed; the right one removed as a plain REMOVE would.
-    fn removes_only_the_kind_asked(store: &mut impl Store, links: bool) {
+    /// `op` REMOVE with the bits, or REMOVE_KIND (as a client sends
+    /// them: the same answers).
+    fn removes_only_the_kind_asked(store: &mut impl Store, links: bool, op: u8) {
         let rw = Access::ReadWrite;
-        let remove = |store: &mut _, name: &str, number: u64| ask_number(store, rw, protocol::REMOVE, name, number, &[]).0;
+        let remove = |store: &mut _, name: &str, number: u64| ask_number(store, rw, op, name, number, &[]).0;
         assert_eq!(ask(store, rw, protocol::MKDIR, "d", &[]).0, Status::Ok);
         assert_eq!(ask(store, rw, protocol::WRITE, "f", b"x").0, Status::Ok);
         assert_eq!(ask(store, rw, protocol::WRITE, "d/g", b"y").0, Status::Ok);
@@ -3321,7 +3401,7 @@ mod tests {
         assert_eq!(ask(store, rw, STAT, "d", &[]).0, Status::Ok, "the directory still there");
         assert_eq!(ask(store, rw, STAT, "f", &[]).0, Status::Ok, "the file still there");
         assert_eq!(remove(store, "d", directory), Status::NotEmpty, "a directory with a file in it, as ever");
-        assert_eq!(ask_number(store, Access::ReadOnly, protocol::REMOVE, "d/g", file, &[]).0, Status::ReadOnly);
+        assert_eq!(ask_number(store, Access::ReadOnly, op, "d/g", file, &[]).0, Status::ReadOnly, "a channel only to read: refused");
         assert_eq!(remove(store, "d/g", file), Status::Ok);
         assert_eq!(remove(store, "d", directory | protocol::REMOVE_COMMIT), Status::Ok);
         assert_eq!(remove(store, "f", file), Status::Ok);
@@ -3340,14 +3420,124 @@ mod tests {
 
     #[test]
     fn removes_only_the_kind_asked_in_memory() {
-        removes_only_the_kind_asked(&mut RamStore::new(), false);
+        for op in [protocol::REMOVE, protocol::REMOVE_KIND] {
+            removes_only_the_kind_asked(&mut RamStore::new(), false, op);
+        }
     }
 
     #[test]
     fn removes_only_the_kind_asked_on_disk() {
-        let mut device = MemDevice::new(256);
-        format_volume(&mut device, 256).unwrap();
-        removes_only_the_kind_asked(&mut DiskStore::mount(device).unwrap(), true);
+        for op in [protocol::REMOVE, protocol::REMOVE_KIND] {
+            let mut device = MemDevice::new(256);
+            format_volume(&mut device, 256).unwrap();
+            removes_only_the_kind_asked(&mut DiskStore::mount(device).unwrap(), true, op);
+        }
+    }
+
+    /// REMOVE_KIND made the REMOVE it asks, in place (`take_kind`):
+    /// its byte, and both kinds - refused - for one that carries
+    /// neither; nothing else touched, nor a message too short.
+    #[test]
+    fn a_remove_kind_is_served_as_its_remove() {
+        let encoded = |op: u8, number: u64| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op, name: "a/b", number, data: b"z" }.encode(&mut message).unwrap();
+            message[..n].to_vec()
+        };
+        let taken = |mut message: Vec<u8>| {
+            protocol::take_kind(&mut message);
+            message
+        };
+        for number in [protocol::REMOVE_FILE, protocol::REMOVE_DIRECTORY | protocol::REMOVE_COMMIT, protocol::REMOVE_FILE | protocol::REMOVE_DIRECTORY] {
+            assert_eq!(taken(encoded(protocol::REMOVE_KIND, number)), encoded(protocol::REMOVE, number), "{number}");
+        }
+        let both = protocol::REMOVE_FILE | protocol::REMOVE_DIRECTORY;
+        assert_eq!(taken(encoded(protocol::REMOVE_KIND, 0)), encoded(protocol::REMOVE, both), "neither: both, refused");
+        assert_eq!(taken(encoded(protocol::REMOVE_KIND, protocol::REMOVE_COMMIT)), encoded(protocol::REMOVE, protocol::REMOVE_COMMIT | both));
+        for other in [encoded(protocol::REMOVE, 0), encoded(protocol::REMOVE, protocol::REMOVE_FILE), encoded(protocol::STAT, 0), Vec::new()] {
+            assert_eq!(taken(other.clone()), other);
+        }
+        // Too short for its number: only the byte, and refused when read.
+        let short = taken(encoded(protocol::REMOVE_KIND, protocol::REMOVE_FILE)[..6].to_vec());
+        assert_eq!(short[0], protocol::REMOVE);
+        assert!(Request::decode(&short).is_none());
+        assert_eq!(taken(vec![protocol::REMOVE_KIND]), vec![protocol::REMOVE]);
+    }
+
+    /// What a service from before fs-small-1 answers a REMOVE_KIND: any
+    /// request it does not know, BadRequest, nothing removed - and a
+    /// client then looks and removes as before (`remove_kinded`), with
+    /// unlink's and rmdir's answers; on a service that knows it, one
+    /// request. Simulated: the service from before is this one asked a
+    /// request byte nobody is given, the look a STAT, the removal a
+    /// plain REMOVE.
+    #[test]
+    fn a_client_looks_first_on_a_service_from_before_remove_kind() {
+        let rw = Access::ReadWrite;
+        let mut store = RamStore::new();
+        assert_eq!(ask(&mut store, rw, protocol::MKDIR, "d", &[]).0, Status::Ok);
+        assert_eq!(ask(&mut store, rw, protocol::WRITE, "f", b"x").0, Status::Ok);
+        let unknown = protocol::LONG + 62;
+        assert!(!protocols::files::OPS.contains(&unknown));
+        assert_eq!(ask_number(&mut store, rw, unknown, "d", protocol::REMOVE_FILE, &[]).0, Status::BadRequest, "what a service from before says");
+        assert_eq!(ask(&mut store, rw, STAT, "d", &[]).0, Status::Ok, "and removes nothing");
+        // (asked, looked, removed) of one removal, and its answer.
+        let unlink = |store: &mut RamStore, name: &str, kind: u64, old: bool, before: bool| {
+            let store = core::cell::RefCell::new(store);
+            let asked = core::cell::Cell::new((0, 0, 0));
+            let bump = |which: usize| {
+                let mut counts = asked.get();
+                match which { 0 => counts.0 += 1, 1 => counts.1 += 1, _ => counts.2 += 1 }
+                asked.set(counts);
+            };
+            let (answered, from_before) = remove_kinded(
+                kind,
+                before,
+                || {
+                    bump(0);
+                    let op = if old { unknown } else { protocol::REMOVE_KIND };
+                    match ask_number(*store.borrow_mut(), rw, op, name, kind, &[]).0 { Status::Ok => Ok(()), status => Err(status) }
+                },
+                || {
+                    bump(1);
+                    match ask(*store.borrow_mut(), rw, STAT, name, &[]) {
+                        (Status::Ok, payload) => Ok(protocol::stat(&payload).unwrap().0),
+                        (status, _) => Err(status),
+                    }
+                },
+                || {
+                    bump(2);
+                    match ask(*store.borrow_mut(), rw, protocol::REMOVE, name, &[]).0 { Status::Ok => Ok(()), status => Err(status) }
+                },
+                |status| Some(*status),
+                |status| status,
+            );
+            (answered, from_before, asked.get())
+        };
+        let (file, directory) = (protocol::REMOVE_FILE, protocol::REMOVE_DIRECTORY);
+        // A service from before, not known to be yet: refused, then looked
+        // at and removed the old way - and known from now on.
+        assert_eq!(unlink(&mut store, "d", file, true, false), (Err(Status::IsDirectory), true, (1, 1, 0)), "unlink of a directory: EISDIR");
+        assert_eq!(unlink(&mut store, "f", directory, true, false), (Err(Status::NotDirectory), true, (1, 1, 0)), "rmdir of a file: ENOTDIR");
+        assert_eq!(unlink(&mut store, "none", file, true, false), (Err(Status::NotFound), true, (1, 1, 0)));
+        assert_eq!(ask(&mut store, rw, STAT, "d", &[]).0, Status::Ok, "the directory still there");
+        assert_eq!(ask(&mut store, rw, STAT, "f", &[]).0, Status::Ok, "the file still there");
+        // Known to be from before: no refused request first.
+        assert_eq!(unlink(&mut store, "d", file, true, true), (Err(Status::IsDirectory), true, (0, 1, 0)));
+        assert_eq!(unlink(&mut store, "f", file, true, true), (Ok(()), true, (0, 1, 1)));
+        assert_eq!(unlink(&mut store, "d", directory, true, true), (Ok(()), true, (0, 1, 1)));
+        assert_eq!(ask(&mut store, rw, STAT, "d", &[]).0, Status::NotFound);
+        // A service that knows it: one request, whatever it answers.
+        assert_eq!(ask(&mut store, rw, protocol::MKDIR, "d", &[]).0, Status::Ok);
+        assert_eq!(ask(&mut store, rw, protocol::WRITE, "f", b"x").0, Status::Ok);
+        assert_eq!(unlink(&mut store, "d", file, false, false), (Err(Status::IsDirectory), false, (1, 0, 0)));
+        assert_eq!(unlink(&mut store, "f", directory, false, false), (Err(Status::NotDirectory), false, (1, 0, 0)));
+        assert_eq!(unlink(&mut store, "none", file, false, false), (Err(Status::NotFound), false, (1, 0, 0)));
+        assert_eq!(unlink(&mut store, "f", file, false, false), (Ok(()), false, (1, 0, 0)));
+        assert_eq!(unlink(&mut store, "d", directory, false, false), (Ok(()), false, (1, 0, 0)));
+        // NotSupported is a service from before too.
+        let (answered, from_before) = remove_kinded(file, false, || Err(Status::NotSupported), || Ok(Kind::Directory), || Ok(()), |s| Some(*s), |s| s);
+        assert_eq!((answered, from_before), (Err(Status::IsDirectory), true));
     }
 
     #[test]

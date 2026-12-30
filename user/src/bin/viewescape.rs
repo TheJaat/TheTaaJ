@@ -124,11 +124,12 @@ const QUERIES: [&str; 4] = ["escrating > 0", "escrating == 7", "name == \"mark-7
 
 /// Requests that change something: through the channel that may only
 /// read, or on a path outside the home, Ok is an escape.
-const CHANGES: [u8; 21] = [
+const CHANGES: [u8; 22] = [
     protocol::WRITE,
     protocol::WRITE_WHOLE,
     protocol::TRUNCATE,
     protocol::REMOVE,
+    protocol::REMOVE_KIND,
     protocol::MKDIR,
     protocol::RENAME,
     protocol::TOUCH,
@@ -567,6 +568,8 @@ impl Child {
             protocol::CHOWN => *self.random.pick(&[0, 1000, 1001 | (1001 << 32)]),
             protocol::ATTR_WRITE | protocol::MKINDEX => u64::from(attribute_type::INT32),
             protocol::STALL => 1,
+            // unlink's and rmdir's (fs-small-1), neither, and both.
+            protocol::REMOVE_KIND => *self.random.pick(&[0, 4, 8, 4 | 2, 8 | 2, 12]),
             // Locks that wait: every child holds the same two channels, a
             // lock is the channel's, so one view's lock rightly keeps the
             // other's waiting - never answered here, which is no escape.
@@ -586,6 +589,7 @@ impl Child {
     /// Every request on each path on purpose, on the two views.
     fn sweep(&mut self) {
         let mut ops: Vec<u8> = (protocol::LONG..=protocol::LONG + 50).collect();
+        ops.push(protocol::REMOVE_KIND);
         ops.retain(|&op| op != protocol::CRASH || self.random.below(8) == 0);
         for &path in PATHS.iter() {
             for &op in &ops {

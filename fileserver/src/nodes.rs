@@ -1550,6 +1550,34 @@ mod tests {
         check(&mut RamStore::new());
     }
 
+    /// REMOVE_KIND as the service gets it (`take_kind` on receiving):
+    /// a REMOVE to every check of a change - a view's system is not its
+    /// to change. And one that reached `Nodes` untaken would be refused,
+    /// never a plain removal.
+    #[test]
+    fn a_remove_kind_is_a_remove_to_a_view_and_refused_untaken() {
+        let (mut store, mut nodes) = homes();
+        let (store, nodes) = (&mut store, &mut nodes);
+        let ann = view_of(nodes, store, "home/ann", true);
+        let kinded = |nodes: &mut Nodes, store: &mut DiskStore<MemDevice>, id: NodeId, name: &str, take: bool| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op: protocol::REMOVE_KIND, name, number: protocol::REMOVE_FILE, data: &[] }.encode(&mut message).unwrap();
+            if take {
+                protocol::take_kind(&mut message[..n]);
+            }
+            let mut reply = [0u8; MESSAGE_MAX];
+            nodes.serve(store, id, &message[..n], &mut reply);
+            Status::from_u8(reply[0])
+        };
+        assert_eq!(kinded(nodes, store, ann, "etc/hosts", true), Status::ReadOnly, "the system, through a view");
+        assert_eq!(kinded(nodes, store, ann, "home/bob/notes", true), Status::NotFound, "another's home: not there");
+        assert_eq!(kinded(nodes, store, ann, "home/ann", true), Status::ReadOnly, "the home itself, as a REMOVE");
+        assert_eq!(kinded(nodes, store, ROOT, "etc/hosts", false), Status::BadRequest, "untaken: refused");
+        assert_eq!(store.stat("etc/hosts").map(|(kind, _)| kind), Ok(Kind::File));
+        assert_eq!(kinded(nodes, store, ann, "home/ann/mine", true), Status::Ok);
+        assert_eq!(store.stat("home/ann/mine"), Err(Status::NotFound));
+    }
+
     /// fs-small-1: an open reads the file's bytes only when FIRST asks
     /// for them; and `stat_first`'s two-look way carries none from a
     /// read that came back short - nor does the open.
