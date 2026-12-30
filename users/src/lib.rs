@@ -30,6 +30,7 @@ use alloc::vec::Vec;
 
 pub use crypto::argon2::Params;
 
+pub mod logoff;
 pub mod remote;
 
 /// The user list, its previous version, and the mark that one was ever

@@ -2521,6 +2521,20 @@ pub fn job_terminal_apart(group: Handle) -> Result<(), Error> {
     abi::decode(syscall(call::JOB_TERMINAL, group, abi::job_terminal::APART, 0)).map(|_| ())
 }
 
+/// Seals the group `group` (a handle with KILL) for good and sends
+/// SIGKILL to every process in it and in the groups inside it
+/// (abi::job_terminal::SEAL, login-screen-1): how many had not ended.
+/// Asked again until it answers 0. No start lands in it afterwards.
+pub fn job_terminal_seal(group: Handle) -> Result<u64, Error> {
+    abi::decode(syscall(call::JOB_TERMINAL, group, abi::job_terminal::SEAL, 0))
+}
+
+/// Whether the group `inner` is `outer` or inside it
+/// (abi::job_terminal::WITHIN, login-screen-1).
+pub fn job_terminal_within(inner: Handle, outer: Handle) -> Result<bool, Error> {
+    abi::decode(syscall(call::JOB_TERMINAL, inner, abi::job_terminal::WITHIN, outer)).map(|answer| answer == 1)
+}
+
 /// How many processes of the group `group` (a handle with KILL) have not
 /// ended (k45-tty-1's review: JOB_TERMINAL's SIGNAL with signal 0). An
 /// error from a kernel before it, which refused signal 0: the caller
