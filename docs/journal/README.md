@@ -1590,6 +1590,16 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 1580 | [power-watch-1: the display watches power - the panel's battery, and the lock before every sleep](1580-power-watch-1.md) | written | `825e87a1` (TheKernel `96ce722`) |
 | 1581 | [desktop-basics-1: switching off from the menu, the desk's own menu, a picture as the wallpaper, samples to open](1581-desktop-basics-1.md) | written | `68d3fe47` (TheKernel `96ce722`) |
 | 1582 | [reclaim-recency-1: reclaim keeps a page that was used since its clock's hand last came by - one hand round all paged objects, the accessed bits read and cleared in every mapping, one shootdown per process and turn of the hand; a few looks per page wanted; swapd answers page-ins before it writes; recency only where the hardware sets the bit; NAMES_AT_HEAPS still off](1582-reclaim-recency-1.md) | written | `b131446f` (TheKernel `96ce722`) |
+| 1583 | [swap-margin-1 (E5, K208): swapd keeps its pages in memory it took at its start, so a file service restart no longer costs the program that swaps](1583-swap-margin-1.md) | written | `223f9b9d` (TheKernel `dfa23ac`) |
+| 1584 | [write-batch-1: faster file writes - plain writes held for 50 ms and committed together](1584-write-batch-1.md) | written | `24268179` (TheKernel `dfa23ac`) |
+| 1585 | [net-fast-1: TCP over virtio-net and the e1000 - batched doorbells and tails, the event index, a faster checksum, joined segments, one copy fewer each way](1585-net-fast-1.md) | written | `6fc60fce` (TheKernel `dfa23ac`) |
+| 1586 | [net-fast-2: TCP on a tap - the card's checksum trusted, rings that grow for a busy connection, larger frame rings for the network service](1586-net-fast-2.md) | written | `ef3fe7d4` (TheKernel `dfa23ac`) |
+| 1587 | [fs-pages-1: a profiler for a file request, and what it found](1587-fs-pages-1.md) | written | `6168fb91` (TheKernel `dfa23ac`) |
+| 1588 | [fs-pages-2: reads with no message while a file is as it was opened](1588-fs-pages-2.md) | written | `2c9d8d84` (TheKernel `dfa23ac`) |
+| 1589 | [spawn-fast-1: getpid, the clock and program starts made fast - a kept pid, a time page, one look on the way back, checked images kept by digest](1589-spawn-fast-1.md) | written | `5a5bf845` (TheKernel `dfa23ac`) |
+| 1590 | [ipc-direct-1: pipes, ports and yields - a woken reader or server kept on its waker's CPU, a yield with nothing else to run returned at once](1590-ipc-direct-1.md) | written | `f9134797` (TheKernel `dfa23ac`) |
+| 1591 | [batch1-watch-fix: a watch hears "events lost" once for an overflow, not once per burst; libc's truncate cuts in place and never loses a file's bytes on a full disk; watch64's quiet-watch check waits for the service's let-go](1591-batch1-watch-fix.md) | written | `84b78030` (TheKernel `dfa23ac`) |
+| 1592 | [batch1-hib-fix (K245, K208): hibernate's heap out of swap, and the image resumed before removed before a new one, so hibernate64-uefi-test passes on stack-batch-1](1592-batch1-hib-fix.md) | written | `2b9defca` (TheKernel `dfa23ac`) |
 
 ## How to run what the entries describe
 
