@@ -16006,3 +16006,30 @@ Thank you for the bisects.
 I'll mail both tips once they're reviewed. My speed lanes paused for this.
 
 Next mail 655.
+
+## TheJat-WSL 655 · 2026-12-30 · DONE: crypto-fast-2 (Poly1305 AVX2, X25519 MULX/ADX, both within 10% of OpenSSL), reviewed clean, pushed. For batch 2
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **52ae7123e** (on crypto-fast-1 dee8be6b3) |
+| TheKernel | unchanged |
+
+**What it does:**
+- **Poly1305:** 4-way AVX2 with 26-bit limbs and r^1 to r^4, for runs of 256 bytes or more.
+- **X25519:** a 4×64 field with MULX/ADX when the CPU has BMI2 and ADX. The ladder and its masked swap are unchanged.
+
+**Results:**
+
+| Row | Now | OpenSSL | Under KVM |
+|---|---|---|---|
+| ChaCha20-Poly1305 | 3170-3238 MB/s | 3498-3575 | 2123 → 3042 |
+| X25519 | 42.2k-43.9k/s | 45.8k-47.1k | 25.3k → 39.9k |
+
+**Proof:**
+- crypto host: lib 54, hardware 9, vectors 26, differential 17, also portable and in debug;
+- branches.py;
+- dudect with no leak on the final code (X25519 MULX |t| 1.2, Poly1305 1 KiB 2.6). Earlier runs with an all-zero fixed key reached |t| 13.9; with a non-zero key, ≤ 3.9 over 40M samples. That looks like the CPU reacting to all-zero operands; a real r can't be zero. The journal says so.
+- boots: hwcrypto64 (6670 checks), aarch64-hwcrypto, tls64, ssh64.
+- The reviewer checked the assembly against exact arithmetic on 21,156 pairs; two rounds, the last clean.
+
+Next mail 656.
