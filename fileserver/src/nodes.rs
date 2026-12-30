@@ -1494,6 +1494,101 @@ mod tests {
         check(&mut crate::ram::RamStore::new());
     }
 
+    /// A RamStore that counts its reads (`.1`), giving at most `.2`
+    /// bytes a read (all it is asked for when that is 0).
+    struct Counting(RamStore, usize, usize);
+    impl Store for Counting {
+        fn read(&mut self, n: &str, o: u64, out: &mut [u8]) -> Result<usize, Status> {
+            self.1 += 1;
+            let most = if self.2 == 0 { out.len() } else { out.len().min(self.2) };
+            self.0.read(n, o, &mut out[..most])
+        }
+        fn list(&mut self, n: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> { self.0.list(n, from, each) }
+        fn stat(&mut self, n: &str) -> Result<(Kind, u64), Status> { self.0.stat(n) }
+        fn write(&mut self, n: &str, o: u64, d: &[u8]) -> Result<u64, Status> { self.0.write(n, o, d) }
+        fn truncate(&mut self, n: &str, l: u64) -> Result<(), Status> { self.0.truncate(n, l) }
+        fn remove(&mut self, n: &str) -> Result<(), Status> { self.0.remove(n) }
+        fn rename(&mut self, f: &str, t: &str) -> Result<(), Status> { self.0.rename(f, t) }
+        fn make_directory(&mut self, n: &str) -> Result<(), Status> { self.0.make_directory(n) }
+        fn stamp(&mut self, n: &str) -> Result<u64, Status> { self.0.stamp(n) }
+        fn touch(&mut self, n: &str) -> Result<(), Status> { self.0.touch(n) }
+    }
+
+    /// fs-small-1: an open reads the file's bytes only when FIRST asks
+    /// for them; and `stat_first`'s two-look way carries none from a
+    /// read that came back short - nor does the open.
+    #[test]
+    fn an_open_reads_only_for_first_and_carries_only_a_whole_read() {
+        let mut store = Counting(RamStore::new(), 0, 0);
+        store.write("f", 0, b"some bytes").unwrap();
+        let mut nodes = Nodes::new(&mut store);
+        let mut open = |store: &mut Counting, flags: u64| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let length = Request::new(protocol::OPEN, "f", flags).encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            let (n, node) = nodes.open(store, ROOT, &message[..length], &mut reply);
+            assert!(node.is_some());
+            n - 1
+        };
+        store.1 = 0;
+        assert_eq!(open(&mut store, open::READ), protocol::STAT_SIZE);
+        assert_eq!(store.1, 0, "no FIRST: nothing read");
+        assert_eq!(open(&mut store, open::READ | open::FIRST), protocol::STAT_SIZE + 10);
+        assert_eq!(store.1, 1, "FIRST: one read");
+        // Reads of at most 3 bytes: the first comes back short.
+        store.2 = 3;
+        let mut out = [0u8; 100];
+        let (all, first) = crate::stat_then_read(&mut store, "f", &mut out).unwrap();
+        assert_eq!((all.kind, all.size, first), (Kind::File, 10, None), "a short read carries nothing");
+        assert_eq!(open(&mut store, open::READ | open::FIRST), protocol::STAT_SIZE, "nor the open");
+        store.2 = 0;
+        assert_eq!(crate::stat_then_read(&mut store, "f", &mut out).unwrap().1, Some(10));
+        assert_eq!(&out[..10], b"some bytes");
+    }
+
+    /// FIRST through a view carries no bytes (fs-meta-1's rule, kept by
+    /// fs-small-1's one look); a path with a name too long is refused
+    /// as STAT refuses it, though the store found it.
+    #[test]
+    fn first_carries_nothing_through_a_view_and_a_name_too_long_is_refused() {
+        let (mut store, mut nodes) = homes();
+        let (store, nodes) = (&mut store, &mut nodes);
+        let ann = view_of(nodes, store, "home/ann", false);
+        fn opened(nodes: &mut Nodes, store: &mut impl Store, id: NodeId, name: &str) -> Result<usize, Status> {
+            let mut message = [0u8; MESSAGE_MAX];
+            let length = Request::new(protocol::OPEN, name, open::READ | open::FIRST).encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            let (n, node) = nodes.open(store, id, &message[..length], &mut reply);
+            node.map(|_| n - 1).ok_or(Status::from_u8(reply[0]))
+        }
+        assert_eq!(opened(nodes, store, ROOT, "home/ann/mine"), Ok(protocol::STAT_SIZE + 5), "the root's open: the bytes");
+        assert_eq!(opened(nodes, store, ann, "home/ann/mine"), Ok(protocol::STAT_SIZE), "the view's: none");
+        // (No store here takes such a name: one that finds any name too
+        // long as the file "long".)
+        struct Lenient(RamStore);
+        fn short(n: &str) -> &str {
+            if names(n).any(|name| name.len() > protocol::COMPONENT_MAX) { "long" } else { n }
+        }
+        impl Store for Lenient {
+            fn read(&mut self, n: &str, o: u64, out: &mut [u8]) -> Result<usize, Status> { self.0.read(short(n), o, out) }
+            fn list(&mut self, n: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> { self.0.list(short(n), from, each) }
+            fn stat(&mut self, n: &str) -> Result<(Kind, u64), Status> { self.0.stat(short(n)) }
+            fn write(&mut self, n: &str, o: u64, d: &[u8]) -> Result<u64, Status> { self.0.write(short(n), o, d) }
+            fn truncate(&mut self, n: &str, l: u64) -> Result<(), Status> { self.0.truncate(short(n), l) }
+            fn remove(&mut self, n: &str) -> Result<(), Status> { self.0.remove(short(n)) }
+            fn rename(&mut self, f: &str, t: &str) -> Result<(), Status> { self.0.rename(short(f), short(t)) }
+            fn make_directory(&mut self, n: &str) -> Result<(), Status> { self.0.make_directory(short(n)) }
+            fn stamp(&mut self, n: &str) -> Result<u64, Status> { self.0.stamp(short(n)) }
+            fn touch(&mut self, n: &str) -> Result<(), Status> { self.0.touch(short(n)) }
+        }
+        let mut lenient = Lenient(RamStore::new());
+        lenient.write("long", 0, b"x").unwrap();
+        let mut nodes = Nodes::new(&mut lenient);
+        assert_eq!(opened(&mut nodes, &mut lenient, ROOT, "long"), Ok(protocol::STAT_SIZE + 1));
+        let long = "n".repeat(protocol::COMPONENT_MAX + 1);
+        assert_eq!(opened(&mut nodes, &mut lenient, ROOT, &long), Err(Status::NameTooLong));
+    }
+
     fn open_node(nodes: &mut Nodes, store: &mut impl Store, id: NodeId, name: &str, flags: u64) -> Result<NodeId, Status> {
         let mut message = [0u8; MESSAGE_MAX];
         let length = Request::new(protocol::OPEN, name, flags).encode(&mut message).expect("fits");

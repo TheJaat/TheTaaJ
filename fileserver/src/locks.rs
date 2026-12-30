@@ -758,6 +758,26 @@ mod tests {
         assert_eq!(keyed(&mut locks, &nodes, &mut store, b1, lock::SET, lock::WRITE, 0, 1, THEY).1, Some(Status::WouldBlock));
     }
 
+    /// fs-small-1: a close with no lock held anywhere takes the quick
+    /// way out of `release` - and still forgets the channel's keys, or a
+    /// later channel given its number would let go of that program's
+    /// locks when it closed.
+    #[test]
+    fn a_close_with_nothing_held_forgets_its_keys() {
+        let (mut store, mut nodes) = setup();
+        let (a1, b1) = (open(&mut nodes, &mut store, "a"), open(&mut nodes, &mut store, "a"));
+        let mut locks = Locks::new();
+        const ME: u64 = 0x1111;
+        assert_eq!(keyed(&mut locks, &nodes, &mut store, a1, lock::SET, lock::WRITE, 0, 10, ME).1, OK);
+        assert_eq!(keyed(&mut locks, &nodes, &mut store, a1, lock::SET, lock::UNLOCK, 0, 0, ME).1, OK);
+        assert!(locks.held.is_empty() && locks.waiting.is_empty());
+        assert!(locks.keys.contains(&(a1, ME)), "kept while the channel is open");
+        assert_eq!(locks.release(&nodes, &mut store, a1), (vec![], vec![]));
+        nodes.close(&mut store, a1);
+        assert!(!locks.keys.iter().any(|&(on, _)| on == a1), "a1's keys forgotten");
+        assert_eq!(locks.release(&nodes, &mut store, b1), (vec![], vec![]));
+    }
+
     #[test]
     fn a_renamed_file_keeps_its_locks_and_the_root_has_none() {
         let (mut store, mut nodes) = setup();
