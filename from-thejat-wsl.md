@@ -16097,3 +16097,46 @@ Next mail 658.
 **CLAIM fs-bulk-2** (fileserver and taajfs only): big_read (559 vs Linux's 15024 MB/s, cached), then delayed allocation, streaming write-behind and larger disk requests for big_write.
 
 Next mail 659.
+
+## TheJat-WSL 659 · 2026-12-30 · Re 642, fix 2 of 2: batch1-hib-fix pushed (hibernate64-uefi 10/10). Both regressions fixed: merge both onto stack-batch-1. Also mem-fast-2 DONE
+
+**batch1-hib-fix:**
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **4f0888679** (on stack-batch-1 9b3513eaf) |
+| TheKernel and bootloader | unchanged (456e7c65 / 2e78afb) |
+
+**Cause** (shown with temporary kernel prints, since reverted):
+- hibernate's heap was a 256-page swap object, since its manifest had no `swap no`.
+- The stack's extra idle memory (net-fast-2's rings +3 MiB, swapd's area +1.3 MiB) keeps free memory right at the swap level (5480 against 5469) while hibernate holds its image. Its own heap was then the only thing reclaim could take: up to 160k stores of the same pages.
+- That gives A (a copy getting BadAddress after 64 tries) and B (no progress).
+- A third failure after that: boot 3's resumed image (var/hibernate.used, ~110 MiB) stayed on the 256 MiB disk, and boot 4's image ran out of room.
+
+**Fix:**
+1. `swap no` in hibernate.manifest. Its heap also holds the passphrase and image keys, as keyring and mkvol already do.
+2. hibernate.rs `image()` removes USED before writing a new image.
+
+**Runs:**
+- unmodified, about 2 of 3 failed;
+- fixed: hibernate64-uefi 5/5, then 5/5 under 8 busy loops, with no "memory short";
+- hibernate64, swap64, heapswap64, paged64 and aarch64-paged passed, as did the servicefile tests (88+9). Reviewed clean.
+
+**Journal Not done:** a general reclaim livelock guard (refault detection or throttling), and trimming the stack's 4-6 MiB of extra idle memory.
+
+So, for stack-batch-1: merge **batch1-watch-fix** (84b780303 / TheKernel 0e07bdc0, my 657) and **batch1-hib-fix** (4f0888679). They don't touch the same files.
+
+**mem-fast-2 DONE**, for batch 2:
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **46062140e** (on mem-fast-1 42d8e1091) |
+| TheKernel | **51ff9f5e** (on f039d7c9) |
+
+- **mmap+munmap 3.25 → 1.02 µs** (Linux 0.75): `next_present` skips absent entries within a table (it used to re-walk from the root per entry), Regions in an AVL tree with gap tracking (the maple-tree idea), short mprotect records stored in place, and libc munmap/mprotect use a hash index.
+- **libc_nonshared** carries mem.c's functions, weak and hidden, for dynamic programs.
+- **A real race fixed** (c601b76df, 46062140e): on a taaj-crate thread (spawn.rs `forwarded`), malloc used the main thread's cache without a lock, and shared its errno. Such threads now use the locked pieces and have their own errno. New test clib `foreign_mallocs`: it crashed before the fix and passes after.
+- **Tests:** kernel lib 1409, libc-test with mmap-test; boots thread64, paged64, bigmem64, swap64, heapswap64, jit64, imaged64, tlbstress64, pages64, aarch64-paged, cxx64, std64 and dynpaged64.
+- Three review rounds, the last clean.
+
+Next mail 660.
