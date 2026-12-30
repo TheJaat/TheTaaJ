@@ -58,7 +58,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 pub use fileserver::path;
 pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, MAP_PAGED, MAP_SHARE, MAP_SHARE_WRITE, NAME_MAX, PAGED_MAX, PATH_ROOM, SPACE_READ_ONLY};
@@ -526,7 +526,7 @@ fn open_twin(requests: Handle, patience: u64, more: u64) -> Result<File, FileErr
     let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
     let mut reply = MessageBuffer::zeroed();
     match exchange(requests, patience, Request::new(protocol::OPEN, "", open::TWIN | open::HERE | more), &[theirs], &mut reply) {
-        Ok(_) => Ok(File { channel: ours, kind: Kind::Directory, patience, line: Line::on(), opened: None }),
+        Ok(_) => Ok(File { channel: ours, kind: Kind::Directory, patience, line: Line::on(), opened: None, locked: AtomicBool::new(false) }),
         Err(error) => {
             let _ = crate::close(ours);
             Err(error)
@@ -961,6 +961,22 @@ impl Files {
     /// `call`, and where it was answered: the path the links met led to
     /// - the name itself if none - as a path from the root (`path`).
     fn call_reaching(&self, op: u8, name: &str, number: u64, more: &[Handle], reply: &mut [u8; MESSAGE_MAX]) -> Result<(usize, String), FileError> {
+        self.call_reaching_in(op, name, number, more, reply, true)
+    }
+
+    /// `call_reaching`, into a `reply` that is zeros (`cleared`) or not
+    /// (fs-cache-1): one that is not is cleared before a request is sent
+    /// - a Link refusal's payload is read from the whole buffer - and not
+    /// for an answer kept, which writes all it says: a STAT answered from
+    /// what was kept costs no 16 KiB of zeros.
+    fn call_reaching_in(&self, op: u8, name: &str, number: u64, more: &[Handle], reply: &mut [u8; MESSAGE_MAX], cleared: bool) -> Result<(usize, String), FileError> {
+        let mut cleared = cleared;
+        let mut clear = |reply: &mut [u8; MESSAGE_MAX]| {
+            if !cleared {
+                reply.fill(0);
+                cleared = true;
+            }
+        };
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
             let (channel, sent, _) = self.route_for(op, number, &name);
@@ -974,12 +990,16 @@ impl Files {
                     Some(answered) => answered,
                     None => {
                         let tag = table.seq();
+                        clear(reply);
                         let answered = exchange(channel, self.patience, Request::new(op, &sent, number), more, reply);
                         self.root.kept.keep(&sent, number, tag, &answered, reply);
                         answered
                     }
                 },
-                None => exchange(channel, self.patience, Request::new(op, &sent, number), more, reply),
+                None => {
+                    clear(reply);
+                    exchange(channel, self.patience, Request::new(op, &sent, number), more, reply)
+                }
             };
             match answered {
                 Err(FileError::Refused(Status::Link)) if more.is_empty() => name = self.linked(&name, &sent, &reply[1..])?,
@@ -1080,10 +1100,12 @@ impl Files {
             }
             opened => opened.map(|opened| (opened, asked)),
         };
-        let ((channel, reply, reached, opened), here) = opened?;
+        let ((channel, reply, reached, opened, parked), here) = opened?;
         let (kind, _) = protocol::stat(&reply).unwrap_or((Kind::File, 0));
-        let line = if here { Line::on() } else { Line::off() };
-        Ok((File { channel, kind, patience: self.patience, line, opened }, reached))
+        // A parked file taken back (fs-cache-1): parked only with its line
+        // in place and idle.
+        let line = if here || parked { Line::on() } else { Line::off() };
+        Ok((File { channel, kind, patience: self.patience, line, opened, locked: AtomicBool::new(false) }, reached))
     }
 
     /// A request that sends one end of a new channel: our end, and the
@@ -1106,16 +1128,26 @@ impl Files {
     /// `with_channel_reaching`, the channel made by `make` (unix-named-1:
     /// a stream channel for a SOCK_STREAM connection).
     fn with_made_channel(&self, op: u8, name: &str, number: u64, data: &[u8], make: fn() -> Result<(Handle, Handle), crate::Error>) -> Result<(Handle, Vec<u8>, String), FileError> {
-        self.with_made_channel_tagged(op, name, number, data, make).map(|(ours, reply, reached, _)| (ours, reply, reached))
+        self.with_made_channel_tagged(op, name, number, data, make).map(|(ours, reply, reached, _, _)| (ours, reply, reached))
     }
 
     /// `with_made_channel`, and for an OPEN of a file with one name on
     /// the private root, kept (j115-rest-1), what it was answered at its
-    /// tag (fs-pages-2, `Opened`).
-    fn with_made_channel_tagged(&self, op: u8, name: &str, number: u64, data: &[u8], make: fn() -> Result<(Handle, Handle), crate::Error>) -> Result<(Handle, Vec<u8>, String, Option<Box<Opened>>), FileError> {
+    /// tag (fs-pages-2, `Opened`); and whether it was a parked file taken
+    /// back, with no message (fs-cache-1, `take_parked`).
+    #[allow(clippy::type_complexity)]
+    fn with_made_channel_tagged(&self, op: u8, name: &str, number: u64, data: &[u8], make: fn() -> Result<(Handle, Handle), crate::Error>) -> Result<(Handle, Vec<u8>, String, Option<Box<Opened>>, bool), FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
             let (channel, sent, _) = self.route_for(op, number, &name);
+            // A file of the path this program closed, kept open, on the
+            // private root: the answer, with no message, if nothing about
+            // it changed since (fs-cache-1). Before anything is made.
+            if op == protocol::OPEN && data.is_empty() && fileserver::changes::reopens_as(number) {
+                if let Some((parked, opened)) = self.kept_on(&channel).and_then(|table| take_parked(&self.root, table, &sent, number)) {
+                    return Ok((parked, opened.payload.clone(), self.path(&name), Some(opened), true));
+                }
+            }
             let mut reply = MessageBuffer::zeroed();
             // A named socket's request on `requests`: on this program's
             // own twin, or not at all (`socket_exchange`).
@@ -1172,14 +1204,14 @@ impl Files {
                             self.root.kept.keep(&sent, stat, tag, &done, &reply);
                         }
                         if let Ok(n) = done {
-                            opened = Opened::of(&self.root, table, &sent, tag, &reply[1..=n], &reply[carried.clone()]);
+                            opened = Opened::of(&self.root, table, &sent, tag, asked, &reply[1..=n], &reply[carried.clone()]);
                         }
                     }
                 }
                 (ours, done)
             };
             match done {
-                Ok(n) => return Ok((ours, reply[1..=n].to_vec(), self.path(&name), opened)),
+                Ok(n) => return Ok((ours, reply[1..=n].to_vec(), self.path(&name), opened, false)),
                 Err(FileError::Refused(Status::Link)) => {
                     let _ = crate::close(ours);
                     name = self.linked(&name, &sent, &reply[1..])?;
@@ -1518,8 +1550,9 @@ impl Files {
     /// What `path` names - a file or a directory - and its size; a
     /// symbolic link followed, as `stat` does.
     pub fn stat(&self, path: &str) -> Result<(Kind, u64), FileError> {
-        let mut reply = MessageBuffer::zeroed();
-        let n = self.call(protocol::STAT, path, protocol::STAT_FOLLOW, &[], &mut reply)?;
+        // Cleared only if asked (fs-cache-1, `call_reaching_in`).
+        let mut reply = MessageBuffer::uncleared();
+        let (n, _) = self.call_reaching_in(protocol::STAT, path, protocol::STAT_FOLLOW, &[], &mut reply, false)?;
         protocol::stat(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
     }
 
@@ -1547,8 +1580,8 @@ impl Files {
     /// As `stat`, but a symbolic link the path ends in is said as itself
     /// (as `lstat`).
     pub fn lstat(&self, path: &str) -> Result<(Kind, u64), FileError> {
-        let mut reply = MessageBuffer::zeroed();
-        let n = self.call(protocol::STAT, path, 0, &[], &mut reply)?;
+        let mut reply = MessageBuffer::uncleared();
+        let (n, _) = self.call_reaching_in(protocol::STAT, path, 0, &[], &mut reply, false)?;
         protocol::stat(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
     }
 
@@ -1566,9 +1599,10 @@ impl Files {
     /// libc numbers them alike (st_ino, k264-3); before, it numbered
     /// each by the name it was asked by.
     pub fn metadata_reached(&self, path: &str, follow: bool) -> Result<(Metadata, String), FileError> {
-        let mut reply = MessageBuffer::zeroed();
+        // Cleared only if asked (fs-cache-1, `call_reaching_in`).
+        let mut reply = MessageBuffer::uncleared();
         let number = if follow { protocol::STAT_FOLLOW } else { 0 };
-        let (n, reached) = self.call_reaching(protocol::STAT, path, number, &[], &mut reply)?;
+        let (n, reached) = self.call_reaching_in(protocol::STAT, path, number, &[], &mut reply, false)?;
         Ok((Metadata::of(&reply[1..=n])?, reached))
     }
 
@@ -2430,6 +2464,13 @@ struct Opened {
     /// The whole file, as its OPEN's answer carried it (fs-meta-1,
     /// `open::FIRST`): reads answered from it while `still`.
     first: Option<Vec<u8>>,
+    /// The OPEN's number, as it was asked (fs-cache-1): what the file
+    /// allows, for whether it may be parked and taken back
+    /// (`changes::reopens_as`).
+    flags: u64,
+    /// The OPEN's answer, the file's STAT (fs-cache-1): an open taken
+    /// back from the parked files is answered it again.
+    payload: Vec<u8>,
 }
 
 impl Opened {
@@ -2437,7 +2478,8 @@ impl Opened {
     /// `path`: a plain file with one name, or nothing.
     /// `first`: the bytes the answer carried after the STAT (`open::FIRST`),
     /// kept only if they are the whole file.
-    fn of(root: &Arc<PrivateRoot>, table: fileserver::changes::Table, path: &str, tag: u64, payload: &[u8], first: &[u8]) -> Option<Box<Opened>> {
+    /// `flags`: the OPEN's number as it was asked.
+    fn of(root: &Arc<PrivateRoot>, table: fileserver::changes::Table, path: &str, tag: u64, flags: u64, payload: &[u8], first: &[u8]) -> Option<Box<Opened>> {
         let (kind, size) = protocol::stat(payload)?;
         // Without its metadata the answer says nothing of its names
         // (`meta` would say one): not kept, as `Answers::keep` keeps none.
@@ -2445,7 +2487,16 @@ impl Opened {
             return None;
         }
         let first = (!first.is_empty() && first.len() as u64 == size).then(|| first.to_vec());
-        Some(Box::new(Opened { root: Arc::clone(root), table, path: String::from(path), tag, size, written: AtomicU64::new(tag), first }))
+        // The STAT kept only for a file that may be parked.
+        let payload = if fileserver::changes::reopens_as(flags) && first.is_some() { payload.to_vec() } else { Vec::new() };
+        Some(Box::new(Opened { root: Arc::clone(root), table, path: String::from(path), tag, size, written: AtomicU64::new(tag), first, flags, payload }))
+    }
+
+    /// Whether the file may be parked when the program closes it
+    /// (fs-cache-1, `changes::parks`).
+    fn parks(&self) -> bool {
+        let (kind, _) = protocol::stat(&self.payload).unwrap_or((Kind::Directory, 0));
+        fileserver::changes::parks(self.flags, kind, protocol::meta(&self.payload).links, self.first.is_some())
     }
 
     /// Nothing about the file changed since its OPEN was answered.
@@ -2483,6 +2534,150 @@ impl Opened {
         done?;
         size.ok_or(FileError::Refused(Status::BadRequest))
     }
+}
+
+/// A closed file kept open (fs-cache-1, `fileserver::changes::Parked`):
+/// its channel, and what its OPEN was answered - which holds its private
+/// root, so the root is the same one for as long as it is parked
+/// (`Arc::ptr_eq`, never an address another root could take).
+struct ParkedFile {
+    /// 0 once `before_wait` has closed it in place: only to let go of.
+    channel: Handle,
+    opened: Box<Opened>,
+}
+
+/// The files this program closed and the client keeps open (fs-cache-1):
+/// a small file read whole, opened only to read, on a private root - an
+/// open of the same path asked the same way takes it back with no
+/// message while the table of changes says nothing about it changed
+/// (`fileserver::changes`, "Closed files kept open", for the rules and
+/// why they are enough). One list for the program, so that a wait in any
+/// thread finds them all (`before_wait`). Its lock is only ever tried:
+/// a close or an open in a signal handler that finds it held closes or
+/// asks as before.
+static PARKED: Mutex<fileserver::changes::Parked<ParkedFile>> = Mutex::new(fileserver::changes::Parked::new());
+
+/// How many parked channels are still open: whether `before_wait` has
+/// anything to do (kept by `park`, `take_parked` and `close_parked`).
+static PARKED_OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// How many of `PARKED`'s places are taken, closed in place or not: an
+/// open looks at the list only if one is (kept with `PARKED` held).
+static PARKED_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// The file of `channel`, whose OPEN was answered `opened`, closed by the
+/// program: parked (fs-cache-1) - or closed now, if it is stale already
+/// or the list is held. One it takes the place of, and any `before_wait`
+/// closed, let go of after the list is.
+fn park(channel: Handle, opened: Box<Opened>) {
+    if !opened.still() {
+        let _ = crate::close(channel);
+        return;
+    }
+    let Some(mut parked) = PARKED.try_lock() else {
+        let _ = crate::close(channel);
+        return;
+    };
+    let mut gone: [Option<ParkedFile>; fileserver::changes::PARKED_MAX + 1] = [const { None }; fileserver::changes::PARKED_MAX + 1];
+    let mut n = 0;
+    // Those closed in place by a wait: let go of now.
+    while let Some(closed) = parked.take_unless(|file| file.channel != 0) {
+        gone[n] = Some(closed);
+        n += 1;
+        PARKED_HELD.fetch_sub(1, Ordering::Relaxed);
+    }
+    PARKED_HELD.fetch_add(1, Ordering::Relaxed);
+    let path = opened.path.clone();
+    let tag = opened.tag;
+    PARKED_OPEN.fetch_add(1, Ordering::Relaxed);
+    if let Some(oldest) = parked.park(path, tag, ParkedFile { channel, opened }) {
+        if oldest.channel != 0 {
+            let _ = crate::close(oldest.channel);
+            PARKED_OPEN.fetch_sub(1, Ordering::Relaxed);
+        }
+        PARKED_HELD.fetch_sub(1, Ordering::Relaxed);
+        gone[n] = Some(oldest);
+    }
+    drop(parked);
+    drop(gone);
+}
+
+/// For an open of `path` asked with `flags` on `root`'s private root,
+/// whose table is `table`: a parked file of it to answer it with no
+/// message (fs-cache-1) - its channel and what its OPEN was answered -
+/// if one is fresh (`Parked::take`) and its channel is as it was: open
+/// at both ends, nothing on it (a service that ended takes its channels
+/// with it, and one started again with no hold makes a table this one
+/// never hears of: as `File::read_shared` looks). A stale one found is
+/// closed - just before the open's own request, whose wake it shares.
+fn take_parked(root: &Arc<PrivateRoot>, table: fileserver::changes::Table, path: &str, flags: u64) -> Option<(Handle, Box<Opened>)> {
+    use fileserver::changes::Taken;
+    if PARKED_HELD.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let mut parked = PARKED.try_lock()?;
+    let taken = parked.take(table, path, flags, |file| file.channel != 0 && Arc::ptr_eq(&file.opened.root, root));
+    if !matches!(taken, Taken::Nothing) {
+        PARKED_HELD.fetch_sub(1, Ordering::Relaxed);
+    }
+    // Those a wait closed in place, let go of here too (with what they
+    // hold: a private root's twin among it), not only at the next park.
+    let mut gone: [Option<ParkedFile>; fileserver::changes::PARKED_MAX] = [const { None }; fileserver::changes::PARKED_MAX];
+    for slot in gone.iter_mut() {
+        *slot = parked.take_unless(|file| file.channel != 0);
+        if slot.is_some() {
+            PARKED_HELD.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    drop(parked);
+    drop(gone);
+    let file = match taken {
+        Taken::Fresh(file) => file,
+        Taken::Stale(file) => {
+            let _ = crate::close(file.channel);
+            PARKED_OPEN.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Taken::Nothing => return None,
+    };
+    PARKED_OPEN.fetch_sub(1, Ordering::Relaxed);
+    if !matches!(crate::poll(&[file.channel]), Ok(None)) {
+        let _ = crate::close(file.channel);
+        return None;
+    }
+    Some((file.channel, file.opened))
+}
+
+/// Before the program waits for anything (fs-cache-1): every parked
+/// channel closed - the parked files are let go of with the next park.
+/// Called by every wait in this library (lib.rs): a program at rest keeps
+/// no file open that it closed, and a close made just before a request
+/// shares the wake the request makes. Nothing allocated or freed: a wait
+/// may come from inside the allocator. Only tried: a signal handler that
+/// waits while its thread holds the list leaves it to the next wait.
+#[inline]
+pub fn before_wait() {
+    if PARKED_OPEN.load(Ordering::Relaxed) != 0 {
+        close_parked();
+    }
+}
+
+#[cold]
+fn close_parked() {
+    let Some(mut parked) = PARKED.try_lock() else { return };
+    parked.each(|file| {
+        if file.channel != 0 {
+            let _ = crate::close(file.channel);
+            file.channel = 0;
+            PARKED_OPEN.fetch_sub(1, Ordering::Relaxed);
+        }
+    });
+}
+
+/// How many closed files the program keeps open now (fs-cache-1): for
+/// tests and measurements.
+pub fn parked_open() -> usize {
+    PARKED_OPEN.load(Ordering::Relaxed)
 }
 
 /// How long a read from a file's shared object waits for a page its
@@ -3117,6 +3312,9 @@ pub struct File {
     /// from its size and its shared object while nothing about it has
     /// changed (`read_shared`).
     opened: Option<Box<Opened>>,
+    /// A lock was asked on it (fs-cache-1): never parked when it is
+    /// dropped - its close is what lets its locks go.
+    locked: AtomicBool,
 }
 
 impl File {
@@ -3125,7 +3323,7 @@ impl File {
     /// only: whoever handed it on may hold the channel too, and an
     /// answer in place could be taken by either (j115-13).
     pub fn from_handle(channel: Handle) -> Result<File, FileError> {
-        let mut file = File { channel, kind: Kind::File, patience: crate::ANSWER_WAIT, line: Line::off(), opened: None };
+        let mut file = File { channel, kind: Kind::File, patience: crate::ANSWER_WAIT, line: Line::off(), opened: None, locked: AtomicBool::new(false) };
         file.kind = file.stat()?.0;
         Ok(file)
     }
@@ -3213,6 +3411,7 @@ impl File {
     /// UNLOCK. Without NOWAIT it waits as long as it takes (the service
     /// answers when the lock can be had). WouldBlock, Deadlock: refused.
     pub fn flock(&self, flags: u64) -> Result<(), FileError> {
+        self.locked.store(true, Ordering::Relaxed);
         flock_on(self.channel, flags, &mut || false)
     }
 
@@ -3222,6 +3421,7 @@ impl File {
     /// lock in the way - its kind, start and length - or None. SET_WAIT
     /// waits as long as it takes.
     pub fn lock(&self, command: u64, kind: u8, start: u64, length: u64) -> Result<Option<(u8, u64, u64)>, FileError> {
+        self.locked.store(true, Ordering::Relaxed);
         lock_on(self.channel, command, kind, start, length, None, &mut || false)
     }
 
@@ -3554,6 +3754,19 @@ impl File {
 
 impl Drop for File {
     fn drop(&mut self) {
+        // A small file read whole, opened only to read, on the private
+        // root (fs-cache-1): kept open, for an open of it again to take
+        // back, until the program next waits (`park`). Only with nothing
+        // under way on its line, no copy given away and no lock asked.
+        // (libc's flock and fcntl locks go through a copy of the channel,
+        // `channel()`, which exposes the line; `locked` covers this
+        // module's own `flock` and `lock`.)
+        if let Some(opened) = self.opened.take() {
+            if self.kind == Kind::File && opened.parks() && self.line.idle() && !self.locked.load(Ordering::Relaxed) {
+                park(self.channel, opened);
+                return;
+            }
+        }
         let _ = crate::close(self.channel);
     }
 }

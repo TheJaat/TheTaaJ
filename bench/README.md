@@ -63,6 +63,7 @@ qemu-system-x86_64 -accel kvm -cpu host -m 2G -smp 2 -display none -no-reboot
 | small_create_nosync | the same without fsync |
 | small_stat | stat of each, in a mixed order |
 | small_read | open, read 4 KiB, close |
+| small_reopen | the same, of one file again and again, 500 times |
 | small_unlink | unlink of each |
 | big_write, big_write_1m | 64 MiB in 64 KiB (or 1 MiB) writes, then fsync |
 | append_4k | 4 MiB in 4 KiB writes to a new file: microseconds a write, the writes alone (the clock stops before the fsync) |

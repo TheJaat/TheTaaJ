@@ -434,6 +434,156 @@ pub fn share_span(size: u64, offset: u64, wanted: usize) -> usize {
     usize::try_from(size.saturating_sub(offset).min(wanted as u64)).unwrap_or(wanted)
 }
 
+// # Closed files kept open (fs-cache-1)
+//
+// A small file read whole - opened only to read, on a private root, its
+// bytes carried by its OPEN's answer (fs-meta-1, open::FIRST) - needs no
+// message to be read. Closing it, though, closed its channel, which woke
+// the service's CPU (7 us of the program's time), and opening it again
+// was a round trip (26 us). So the client keeps such a file's channel
+// open when the program closes it - *parks* it - and an open of the same
+// path asked the same way takes it back, with no message, while this
+// table says nothing about the path changed since the file's OPEN was
+// answered (`valid(path, tag)`, the tag its answer was kept with). That
+// is the rule a kept STAT answer is used by (above), with the same
+// meaning: an OPEN asked now would be answered exactly so. The file's
+// own STAT (its kind, size, mode, owner and names), its bytes, and every
+// directory above it (made, removed, renamed, its mode changed: their
+// under) are what the table watches; a change to any of them, a roll
+// back, a user's key, a service started again (`all`) - each makes the
+// parked file stale, and it is closed instead. What the file allows was
+// fixed by its OPEN: only an open asking the same - to read, nothing
+// else - may take it (`reopens_as`), and only through the same private
+// root, so the same channel to the service and the same user.
+//
+// A parked channel is a node the service holds open: a removed file's
+// blocks, its place in the open files' table, a wipe of it refused Busy.
+// So none is kept for long: the client closes every parked channel
+// before the program next waits for anything (any of its threads: a
+// request's answer, a message, a lock, a sleep) - the close then shares
+// the wake that wait's request makes, if it makes one, and a program at
+// rest holds none. At most PARKED_MAX at once; the oldest goes first.
+
+/// The most closed files a client keeps open at once (`Parked`).
+pub const PARKED_MAX: usize = 4;
+
+/// Whether an open asked with `flags` (the OPEN's number) may be answered
+/// by a parked file, and a file opened so be parked: an open to read and
+/// nothing else. NOFOLLOW aside - an open that was answered at a path met
+/// no symbolic link as its last name, and while nothing changed there it
+/// still meets none - and the flags that say only how it is answered
+/// (HERE, FIRST).
+pub fn reopens_as(flags: u64) -> bool {
+    use crate::protocol::open;
+    flags & !(open::HERE | open::FIRST | open::NOFOLLOW) == open::READ
+}
+
+/// Whether a file closed by the program may be parked (`Parked`): opened
+/// with `flags` as `reopens_as` says, a plain file with one name
+/// (`shares_reads`: a change through another name marks that name only),
+/// and its bytes all carried by its OPEN's answer (`whole`) - its reads
+/// need no message, and a removed one keeps at most FIRST_MAX bytes from
+/// being freed until the client lets it go.
+pub fn parks(flags: u64, kind: Kind, links: u32, whole: bool) -> bool {
+    reopens_as(flags) && whole && shares_reads(kind, links)
+}
+
+/// What `Parked::take` found for an open.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Taken<T> {
+    /// A parked file of the path, nothing about it changed since its tag:
+    /// the open's answer.
+    Fresh(T),
+    /// A parked file of the path that is stale: to close (the open is
+    /// asked of the service).
+    Stale(T),
+    /// None of the path.
+    Nothing,
+}
+
+struct ParkedSlot<T> {
+    path: String,
+    tag: u64,
+    /// When it was parked: the least goes first.
+    age: u64,
+    item: T,
+}
+
+/// The files a client has parked (above), at most PARKED_MAX: each with
+/// the path its OPEN was answered at and that answer's tag. Whose they
+/// are - which private root - is the item's to say (`take`'s `mine`).
+pub struct Parked<T> {
+    slots: [Option<ParkedSlot<T>>; PARKED_MAX],
+    ages: u64,
+}
+
+impl<T> Default for Parked<T> {
+    fn default() -> Parked<T> {
+        Parked::new()
+    }
+}
+
+impl<T> Parked<T> {
+    pub const fn new() -> Parked<T> {
+        Parked { slots: [const { None }; PARKED_MAX], ages: 0 }
+    }
+
+    /// How many are parked.
+    pub fn len(&self) -> usize {
+        self.slots.iter().flatten().count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// `item`, the file of `path` answered at `tag`, parked; returns the
+    /// one it took the place of (the oldest, all being taken), to close.
+    pub fn park(&mut self, path: String, tag: u64, item: T) -> Option<T> {
+        self.ages = self.ages.wrapping_add(1);
+        let slot = ParkedSlot { path, tag, age: self.ages, item };
+        let at = match self.slots.iter().position(Option::is_none) {
+            Some(free) => free,
+            None => (0..PARKED_MAX).min_by_key(|&at| self.slots[at].as_ref().map_or(0, |slot| slot.age)).unwrap_or(0),
+        };
+        self.slots[at].replace(slot).map(|old| old.item)
+    }
+
+    /// For an open of `path` asked with `flags`: a parked file of the path
+    /// that `mine` says is this client's, taken out - Fresh if the open
+    /// may be answered by it (`reopens_as`, and `table` says nothing about
+    /// the path changed since its tag), Stale if not. The newest first.
+    pub fn take(&mut self, table: Table, path: &str, flags: u64, mine: impl Fn(&T) -> bool) -> Taken<T> {
+        if !reopens_as(flags) {
+            return Taken::Nothing;
+        }
+        let found = (0..PARKED_MAX)
+            .filter(|&at| self.slots[at].as_ref().is_some_and(|slot| same_path(&slot.path, path) && mine(&slot.item)))
+            .max_by_key(|&at| self.slots[at].as_ref().map_or(0, |slot| slot.age));
+        let Some(slot) = found.and_then(|at| self.slots[at].take()) else { return Taken::Nothing };
+        if table.valid(&slot.path, slot.tag) {
+            Taken::Fresh(slot.item)
+        } else {
+            Taken::Stale(slot.item)
+        }
+    }
+
+    /// Every parked file, each as it is (`each`), nothing taken out and
+    /// nothing allocated or freed: for a client about to wait, which
+    /// closes their channels in place (and may be inside its allocator).
+    pub fn each(&mut self, mut each: impl FnMut(&mut T)) {
+        for slot in self.slots.iter_mut().flatten() {
+            each(&mut slot.item);
+        }
+    }
+
+    /// One parked file that `keep` does not keep, taken out.
+    pub fn take_unless(&mut self, keep: impl Fn(&T) -> bool) -> Option<T> {
+        let at = (0..PARKED_MAX).find(|&at| self.slots[at].as_ref().is_some_and(|slot| !keep(&slot.item)))?;
+        self.slots[at].take().map(|slot| slot.item)
+    }
+}
+
 /// A store whose changes are marked in a table before they are made (the
 /// service's side, above). Without a table it is the store as it is.
 pub struct Marked<S> {
@@ -1880,6 +2030,214 @@ mod tests {
         assert_eq!(write_tag(7, 7), None, "no mark: not a write that was made");
         assert_eq!(write_tag(7, 9), None, "another change came between");
         assert_eq!(write_tag(u64::MAX, 0), Some(0), "wrapping");
+    }
+
+    /// fs-cache-1: which opens a parked file may answer, and which closed
+    /// files may be parked.
+    #[test]
+    fn only_a_small_file_read_whole_opened_to_read_is_parked_and_taken_back() {
+        use crate::protocol::{open, Kind};
+        assert!(reopens_as(open::READ));
+        assert!(reopens_as(open::READ | open::HERE | open::FIRST), "how it is answered: no right");
+        assert!(reopens_as(open::READ | open::NOFOLLOW), "a path answered with no link at its end");
+        assert!(!reopens_as(0), "nothing asked: another right than the parked file's");
+        assert!(!reopens_as(open::HERE | open::FIRST));
+        for more in [open::WRITE, open::CREATE, open::EXCLUSIVE, open::TRUNCATE, open::DIRECTORY, open::VIEW, open::TWIN, open::SOCKETS, 1 << 20] {
+            assert!(!reopens_as(open::READ | more), "{more:#x}: another right, or a change");
+        }
+        let read = open::READ | open::HERE | open::FIRST;
+        assert!(parks(read, Kind::File, 1, true));
+        assert!(parks(read, Kind::File, 0, true), "removed while open: no name to change it through");
+        assert!(!parks(read, Kind::File, 1, false), "its bytes not all carried: reads would ask");
+        assert!(!parks(read, Kind::File, 2, true), "a change through its other name marks that name only");
+        assert!(!parks(read, Kind::Directory, 1, true));
+        assert!(!parks(read, Kind::Symlink, 1, true));
+        assert!(!parks(read | open::WRITE, Kind::File, 1, true));
+    }
+
+    /// fs-cache-1: the list of parked files - at most PARKED_MAX, the
+    /// oldest going first; taken back only by its owner, for its path
+    /// however written, fresh while nothing marked it since its tag, the
+    /// newest first; stale ones found and taken out to close.
+    #[test]
+    fn parked_files_are_taken_back_fresh_by_their_owner_or_found_stale() {
+        use crate::protocol::open;
+        let (t, _words) = table();
+        let read = open::READ | open::HERE;
+        let mut parked: Parked<(u8, u32)> = Parked::new();
+        assert!(parked.is_empty());
+        assert_eq!(parked.take(t, "a", read, |_| true), Taken::Nothing);
+        let tag = t.seq();
+        for n in 0..PARKED_MAX as u32 {
+            assert_eq!(parked.park(format!("f{n}"), tag, (0, n)), None, "room for {n}");
+        }
+        assert_eq!(parked.len(), PARKED_MAX);
+        assert_eq!(parked.park(String::from("g"), tag, (0, 100)), Some((0, 0)), "full: the oldest goes");
+        assert_eq!(parked.take(t, "f0", read, |_| true), Taken::Nothing, "gone with its place");
+        assert_eq!(parked.take(t, "/f1/", read, |_| true), Taken::Fresh((0, 1)), "its path however written");
+        assert_eq!(parked.take(t, "f1", read, |_| true), Taken::Nothing, "taken back once");
+        assert_eq!(parked.take(t, "f2", open::READ | open::WRITE, |_| true), Taken::Nothing, "asked for more");
+        assert_eq!(parked.take(t, "f2", read, |&(owner, _)| owner == 1), Taken::Nothing, "another owner's");
+        // A change of the path, of a directory above, of everything.
+        t.mark("f2");
+        assert_eq!(parked.take(t, "f2", read, |_| true), Taken::Stale((0, 2)));
+        let mut parked: Parked<(u8, u32)> = Parked::new();
+        let tag = t.seq();
+        parked.park(String::from("d/x"), tag, (0, 1));
+        parked.park(String::from("d/y"), tag, (0, 2));
+        parked.park(String::from("e/z"), tag, (0, 3));
+        t.mark("d");
+        assert_eq!(parked.take(t, "d/x", read, |_| true), Taken::Stale((0, 1)), "its directory changed");
+        assert_eq!(parked.take(t, "d/y", read, |_| true), Taken::Stale((0, 2)));
+        assert_eq!(parked.take(t, "e/z", read, |_| true), Taken::Fresh((0, 3)), "another directory's");
+        let tag = t.seq();
+        parked.park(String::from("e/z"), tag, (0, 4));
+        t.mark_all();
+        assert_eq!(parked.take(t, "e/z", read, |_| true), Taken::Stale((0, 4)), "everything changed");
+        // Two of one path: the newest first; an owner's only.
+        let tag = t.seq();
+        parked.park(String::from("p"), tag, (1, 1));
+        parked.park(String::from("p"), tag, (2, 2));
+        parked.park(String::from("p"), tag, (1, 3));
+        assert_eq!(parked.take(t, "p", read, |&(owner, _)| owner == 1), Taken::Fresh((1, 3)));
+        assert_eq!(parked.take(t, "p", read, |&(owner, _)| owner == 1), Taken::Fresh((1, 1)));
+        assert_eq!(parked.take(t, "p", read, |&(owner, _)| owner == 1), Taken::Nothing);
+        // Changed in place, taken out unless kept.
+        parked.each(|item| item.1 = 0);
+        assert_eq!(parked.take_unless(|&(_, n)| n != 0), Some((2, 0)));
+        assert_eq!(parked.take_unless(|_| false), None);
+        assert!(parked.is_empty());
+    }
+
+    /// fs-cache-1, the property: a client that parks every small file it
+    /// opens to read and closes, and takes it back for an open of the same
+    /// path whenever `Parked::take` says Fresh - while another client
+    /// changes files at random (writes, empties, removes, renames - of the
+    /// files and of the directories above them - makes links, symbolic
+    /// links and directories, changes modes, owners and attributes,
+    /// commits, maps files shared) - is always answered exactly what an
+    /// OPEN asked then would answer: the same STAT (kind, size, owner,
+    /// mode, names, file), the same bytes, and every directory above it
+    /// still there with the same owner and mode. So it never reads stale
+    /// bytes or metadata, nor keeps access a change would take away. A
+    /// second client's parked files are never taken by the first. And
+    /// a wait lets every parked file go.
+    #[test]
+    fn a_parked_file_taken_back_is_always_what_an_open_would_answer() {
+        use crate::protocol::{open, Kind};
+        #[derive(Debug)]
+        struct Item {
+            owner: u8,
+            path: String,
+            all: StatAll,
+            bytes: Vec<u8>,
+            above: Vec<(String, Kind, u32, u32, u32)>,
+            /// The tag of the OPEN that made it: kept while it is parked
+            /// and taken back, as the client's `Opened` keeps it.
+            tag_of_open: u64,
+        }
+        fn above(s: &mut impl Store, path: &str) -> Option<Vec<(String, Kind, u32, u32, u32)>> {
+            let names: Vec<&str> = path.split('/').collect();
+            let mut out = Vec::new();
+            for n in 1..names.len() {
+                let dir = names[..n].join("/");
+                let all = s.stat_all(&dir, false).ok()?;
+                out.push((dir, all.kind, all.meta.owner, all.meta.group, all.meta.mode));
+            }
+            Some(out)
+        }
+        /// An OPEN to read with FIRST, as the service answers it: the
+        /// STAT and, for a file of 1 to FIRST_MAX bytes, its bytes.
+        fn opened(s: &mut impl Store, owner: u8, path: &str) -> Option<Item> {
+            let mut out = vec![0u8; crate::protocol::open::FIRST_MAX as usize];
+            let (all, first) = s.stat_first(path, &mut out).ok()?;
+            let whole = first.is_some_and(|n| n as u64 == all.size && n > 0);
+            if !parks(open::READ | open::HERE | open::FIRST, all.kind, all.meta.links, whole) {
+                return None;
+            }
+            out.truncate(first.unwrap_or(0));
+            Some(Item { owner, path: String::from(path), all, bytes: out, above: above(s, path)?, tag_of_open: 0 })
+        }
+        const NAMES: [&str; 12] = ["a", "b", "c", "d/x", "d/y", "d/e/z", "d/e", "d", "f/x", "f", "d/e/w", "b/x"];
+        let read = open::READ | open::HERE;
+        for seed in [3u64, 11, 404, 2030] {
+            let (t, _words) = table();
+            let mut s = Marked::new(disk(), Some((t, 1)));
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
+            let mut parked: Parked<Item> = Parked::new();
+            let (mut taken, mut stale, mut opens) = (0u32, 0u32, 0u32);
+            let _ = s.make_directory("d");
+            let _ = s.make_directory("d/e");
+            for round in 0..12000 {
+                let path = rng.pick(&NAMES);
+                let other = rng.pick(&NAMES);
+                let owner = (rng.next() % 2) as u8;
+                match rng.next() % 64 {
+                    0 => drop(s.make_directory(path)),
+                    1 | 2 => {
+                        let data = vec![(rng.next() % 251) as u8; (rng.next() % 5000) as usize];
+                        let _ = s.write(path, 0, &data);
+                    }
+                    3 => drop(s.write_whole(path, &[rng.next() as u8; 7])),
+                    4 => drop(s.truncate(path, rng.next() % 50)),
+                    5 => drop(s.remove(path)),
+                    6 => drop(s.rename(path, other)),
+                    7 => drop(s.symlink(path, other.as_bytes())),
+                    8 => drop(s.set_mode(path, (rng.next() % 0o777) as u16)),
+                    9 => drop(s.set_owner(path, (rng.next() % 3) as u32, (rng.next() % 3) as u32)),
+                    10 => drop(s.link(path, other)),
+                    11 => drop(s.set_attribute(path, crate::Attribute::new("user.tag", 0, &[rng.next() as u8]))),
+                    12 if rng.next() % 2 == 0 => s.hold(),
+                    12 => drop(s.commit_held()),
+                    // A file mapped shared, and let go.
+                    13 => s.pin_changes(&[path]),
+                    14 => s.pin_changes(&[]),
+                    15 => drop(s.set_times(path, Some(rng.next() % 1000), Some(rng.next() % 1000))),
+                    // The client waits: every parked file let go.
+                    16 => while parked.take_unless(|_| false).is_some() {},
+                    _ => {
+                        // The client opens `path` to read, and closes it.
+                        opens += 1;
+                        let item = match parked.take(t, path, read, |item| item.owner == owner) {
+                            Taken::Fresh(item) => {
+                                taken += 1;
+                                let now = opened(&mut s, owner, path);
+                                let now = now.as_ref().expect("a fresh parked file: an open now finds a file to park too");
+                                assert_eq!(item.all, now.all, "seed {seed}, round {round}: {path}'s STAT is stale");
+                                assert_eq!(item.bytes, now.bytes, "seed {seed}, round {round}: {path}'s bytes are stale");
+                                assert_eq!(item.above, now.above, "seed {seed}, round {round}: a directory above {path} changed");
+                                assert_eq!(item.owner, owner, "another client's");
+                                Some(item)
+                            }
+                            Taken::Stale(_) => {
+                                stale += 1;
+                                None
+                            }
+                            Taken::Nothing => None,
+                        };
+                        let (item, tag) = match item {
+                            // Its tag stays its OPEN's.
+                            Some(item) => {
+                                let tag = item.tag_of_open;
+                                (Some(item), tag)
+                            }
+                            None => {
+                                let tag = t.seq();
+                                (opened(&mut s, owner, path).map(|item| Item { tag_of_open: tag, ..item }), tag)
+                            }
+                        };
+                        // Closed: parked if nothing changed since its tag
+                        // (`files::park` looks first).
+                        if let Some(item) = item.filter(|_| t.valid(path, tag)) {
+                            let path = item.path.clone();
+                            drop(parked.park(path, tag, item));
+                        }
+                    }
+                }
+            }
+            assert!(taken > opens / 30 && taken > 300, "seed {seed}: parked files taken back often enough to test something ({taken} of {opens})");
+            assert!(stale > 20, "seed {seed}: parked files found stale ({stale})");
+        }
     }
 
 }
