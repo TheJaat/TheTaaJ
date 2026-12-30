@@ -8,6 +8,7 @@ The same C program runs the measurements on both.
 make bench64                                  # build, boot both, write bench/results/DATE.md
 make bench64 PERF_LOCK=/path/to/perf.lock     # hold the host's perf lock for the timed part
 make bench64 BENCH_ARGS="--no-wait"           # a trial on a busy host (marked noisy)
+make bench64 BENCH_ARGS="--what switch"       # only the pipe, yield and getpid rows (or mem)
 BOOTS=5 RUNS=5 make bench64                   # how many are counted (the defaults)
 ```
 

@@ -4,7 +4,7 @@
 
     usage: bench/run.py taaj|linux --iso ISO --disk DISK --out JSON
                         [--boots N] [--runs N] [--smp N] [--memory SIZE]
-                        [--cpu MODEL] [--accel kvm|tcg] [--work DIR] [--what all|mem]
+                        [--cpu MODEL] [--accel kvm|tcg] [--work DIR] [--what all|mem|switch]
 
 Both systems get the same machine (machine_args below): the same QEMU,
 accelerator, CPU model, CPUs, memory, screen, CD drive, a raw disk as
@@ -482,8 +482,9 @@ def main():
     parser.add_argument("--work", default=None)
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--boots-only", action="store_true", help="only the boots, no benchmark runs")
-    parser.add_argument("--what", choices=["all", "files", "mem"], default="all",
-                        help="the runs' part: all (the table), only the file rows (write-batch-1), or only the memory rows (mem-fast-1; no desktop bench)")
+    parser.add_argument("--what", choices=["all", "files", "mem", "switch"], default="all",
+                        help="the runs' part: all (the table), only the file rows (write-batch-1), only the memory rows "
+                             "(mem-fast-1), or only the switching rows (ipc-fast-2: pipes, yield, getpid); no desktop bench but for all")
     parser.add_argument("--ignore-pid", type=int, action="append", default=[],
                         help="a QEMU not to wait for (one left running, idle, that will never end): "
                              "recorded in the results")
