@@ -150,6 +150,7 @@ Rows not touched here (first touches, the file row, the string rows) moved withi
     - The Rust crates linked into C programs (taajui, image, ttf, tls, crypto) start no taaj-crate threads outside their host tests.
     - The taaj crate's own threaded parts (`pool`, `speaker`, the Wi-Fi and Bluetooth keepers) are used by its own services, which have no libc.
   - **The fix:** `take_small` and `give_small` send a thread with no record to the pieces themselves, under their lock (`take_foreign` and `give_foreign`, cold and out of line). Nothing is counted for it, as before: such a thread has no slot in signal.c's table, so no handler runs on it. `malloc_cache_of` no longer turns null into MAIN, and has a debug assertion that it is never given null. The fast path for a C-library thread is the same apart from one test of a register it already had.
+  - **errno too (the third review):** `__errno_location` still turned null into MAIN, so a malloc failing on such a thread set the main thread's errno, and posix_memalign, which reads errno and writes it back on every call, could undo a value the main thread had just set (Rust std's allocator uses posix_memalign for over-aligned layouts). Such threads now share one errno of their own (`FOREIGN_ERRNO`). `init` gives the main thread its record before anything runs, so the main thread never uses it. The test's marks are now unique to each thread too: the old formula gave thread 2 some of the main thread's marks.
 - None in what was there before, besides the one above.
 
 ### Noted, not changed
@@ -206,6 +207,7 @@ As mem-fast-1's Finding 1 said, this is the files lane's (serve.rs was left alon
   - imaged64-test with clib's new `foreign_mallocs`: passed (on the code before the fix, the same test killed dclib, as "Fixed here" says);
   - thread64-test, jit64-test, cxx64-test, libc-test: passed;
   - std64-test (a Rust std program's threads through pthread_create; std's libraries late-loaded): passed.
+- A third independent review, of the malloc fix: correct (pieces taking any block back, the piece's release, the lock order, the fast path read in the disassembly); errno and the test's marks, fixed as said in "Fixed here", then imaged64-test, thread64-test and libc-test again: passed.
 - A second independent review of the whole branch, after the first review's fix: no bugs. Its one small point, taajbench dividing by the whole round count when an mmap failed partway through `mmap_munmap_many`, is fixed: the row is then not given.
 - Not run: rustc64-test. This tree has no stage-2 rustc for TheTaaJ, and building one takes hours and many GB of disk.
 

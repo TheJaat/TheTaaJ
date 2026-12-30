@@ -943,7 +943,10 @@ fn foreign_hammer(seed: u32, rounds: u32) -> u32 {
     let mut held = [(ptr::null_mut::<u8>(), 0usize); HELD];
     let mut state = (0x9e37_79b9u32 ^ seed.wrapping_mul(0x85eb_ca6b)) | 1;
     let mut wrong = 0;
-    let mark = |slot: usize| (seed as usize * 61 + slot) as u8 | 0x80;
+    // A mark no other thread uses (seed 0..2, slot 0..31): seed in bits
+    // 5-6, the slot below (second review: seed * 61 + slot met another
+    // thread's marks).
+    let mark = |slot: usize| 0x80 | ((seed as u8 & 3) << 5) | slot as u8;
     let look = |block: *mut u8, size: usize, slot: usize| {
         // SAFETY: `size` bytes this thread was given and has not freed.
         let bytes = unsafe { core::slice::from_raw_parts(block, size) };

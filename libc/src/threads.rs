@@ -1142,12 +1142,27 @@ pub(crate) fn set_signal_stack(stack: (usize, usize)) {
 }
 
 /// errno's home: the running thread's (errno.h:
-/// `#define errno (*__errno_location())`).
+/// `#define errno (*__errno_location())`). On a thread that is not the
+/// C library's (`current_or_null`), FOREIGN_ERRNO - never the main
+/// thread's, as `current`'s MAIN would be (mem-fast-2, second review):
+/// a malloc failing there, or posix_memalign keeping errno as it was,
+/// wrote the main thread's errno under it.
 #[no_mangle]
 pub extern "C" fn __errno_location() -> *mut c_int {
+    let thread = current_or_null();
+    if thread.is_null() {
+        return FOREIGN_ERRNO.as_ptr();
+    }
     // SAFETY: the running thread's own record, which lives as long as it.
-    unsafe { &raw mut (*current()).errno }
+    unsafe { &raw mut (*thread).errno }
 }
+
+/// errno for threads that are not the C library's (`__errno_location`):
+/// one for all of them, since they have no record - only spawn.rs's
+/// `forwarded` is one in a C program, and it reads no errno. `init`
+/// gives the main thread its record before anything runs, so the main
+/// thread never uses it.
+static FOREIGN_ERRNO: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 
 /// Threads that were detached and have ended: their stacks unmapped,
 /// their records freed.
