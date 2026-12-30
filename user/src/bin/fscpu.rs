@@ -67,7 +67,7 @@ fn main() -> i64 {
     let arguments = taaj::arguments();
     let files = arguments.first().and_then(|n| n.parse::<usize>().ok()).unwrap_or(1000).max(100);
     let mut sweep = if arguments.iter().any(|word| word == "cold") { vec![0u8; 4 << 20] } else { Vec::new() };
-    let blocks = given(&arguments, "blocks").map_or(8192u32.max(files as u32 * 4), |blocks| blocks as u32);
+    let blocks = given(&arguments, "blocks").map_or(8192u64.max(files as u64 * 4), |blocks| blocks as u64);
     let cache = given(&arguments, "cache").unwrap_or(CACHE_BLOCKS);
     let cold = if sweep.is_empty() { "" } else { ", the caches swept before each" };
     println!("fscpu: {files} files, each as fs makes it{cold}, a cache of {cache} blocks over {blocks}; the last 100, us median / p90");

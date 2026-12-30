@@ -25,6 +25,13 @@ use crate::format::{empty_block, Block, BLOCK_SIZE, INLINE8_BITS};
 /// Bytes of bits in page 0; every other page is a whole block.
 const FIRST: usize = INLINE8_BITS / 8;
 
+/// A block number (or count) as an index of a `Bitmap`: one past what
+/// `usize` holds is `usize::MAX`, past the end of any map - `get` says
+/// None, `set` changes nothing - never a wrapped index.
+pub(crate) fn index(number: u64) -> usize {
+    usize::try_from(number).unwrap_or(usize::MAX)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Bitmap {
     pages: Vec<Arc<Block>>,
@@ -299,8 +306,8 @@ impl Bitmap {
     }
 
     /// How many blocks are in use.
-    pub(crate) fn count(&self) -> u32 {
-        self.pages.iter().flat_map(|page| page.iter()).map(|b| b.count_ones()).sum()
+    pub(crate) fn count(&self) -> u64 {
+        self.pages.iter().flat_map(|page| page.iter()).map(|b| u64::from(b.count_ones())).sum()
     }
 
     /// Page `page`: version 8's chunk `page` of the map, to be kept or
@@ -376,7 +383,7 @@ impl Bitmap {
     }
 
     /// The blocks in use in `before` and free here, in order.
-    pub(crate) fn freed_since(&self, before: &Bitmap) -> Vec<u32> {
+    pub(crate) fn freed_since(&self, before: &Bitmap) -> Vec<u64> {
         let mut freed = Vec::new();
         for (page, (old, new)) in before.pages.iter().zip(&self.pages).enumerate() {
             if Arc::ptr_eq(old, new) {
@@ -385,7 +392,7 @@ impl Bitmap {
             for (at, (&old, &new)) in old.iter().zip(new.iter()).enumerate() {
                 let gone = old & !new;
                 for bit in (0..8).filter(|bit| gone & (1 << bit) != 0) {
-                    freed.push(((start(page) + at) * 8 + bit) as u32);
+                    freed.push(((start(page) + at) * 8 + bit) as u64);
                 }
             }
         }
@@ -655,7 +662,7 @@ mod tests {
         let there = there - there % 3;
         assert!(map.set(there, false) && map.set(there + 1, true) && map.set(0, false));
         assert_eq!(before.get(there), Some(true), "the copy is as it was");
-        assert_eq!(map.freed_since(&before), [0, there as u32]);
+        assert_eq!(map.freed_since(&before), [0, there as u64]);
         assert!(before != map && !before.within(&map));
         let shared: Vec<bool> = (0..4).map(|p| Arc::ptr_eq(map.page(p), before.page(p))).collect();
         assert_eq!(shared, [false, true, false, true], "only the pages changed are the map's own");

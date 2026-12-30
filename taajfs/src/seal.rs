@@ -54,7 +54,7 @@ use alloc::vec::Vec;
 use crate::device::{BlockDevice, DeviceError};
 use crate::volume::Volume;
 use crate::format::{
-    block_check, empty_block, Block, Superblock, BLOCK_SIZE, FEATURE_ENCRYPTED, FEATURE_USER_SLOTS, POINTER, SUPER8_SIZE, SUPER_SIZE,
+    block_check, empty_block, fit32, Block, Superblock, BLOCK_SIZE, FEATURE_ENCRYPTED, FEATURE_USER_SLOTS, POINTER, SUPER8_SIZE, SUPER_SIZE,
     FEATURE_USER_KEYS, VERSION_ENCRYPTED, VOLUME_ID_AT, VOLUME_ID_SIZE,
 };
 use crate::slots::{self, Binding, Costs, Slot, SlotBlock, SLOTS_MAX, USERS_KEY_NAME};
@@ -185,7 +185,7 @@ pub struct VolumeKey {
     /// The volume's superblock generation when the key was taken: a disk
     /// whose newest superblock is older is refused (k109key-2) - an image
     /// of this same disk copied earlier and written back.
-    generation: u32,
+    generation: u64,
 }
 
 impl VolumeKey {
@@ -205,11 +205,11 @@ impl VolumeKey {
         out[0] = VolumeKey::VERSION;
         out[1..1 + VOLUME_ID_SIZE].copy_from_slice(&self.volume_id);
         out[1 + VOLUME_ID_SIZE..1 + VOLUME_ID_SIZE + 32].copy_from_slice(&self.master.0);
-        out[1 + VOLUME_ID_SIZE + 32..].copy_from_slice(&self.generation.to_le_bytes());
+        out[1 + VOLUME_ID_SIZE + 32..].copy_from_slice(&fit32(self.generation).to_le_bytes());
     }
 
     /// The generation it was taken at: the oldest state it opens.
-    pub fn generation(&self) -> u32 {
+    pub fn generation(&self) -> u64 {
         self.generation
     }
 
@@ -219,7 +219,7 @@ impl VolumeKey {
         if bytes.len() != VolumeKey::SIZE || bytes[0] != VolumeKey::VERSION {
             return None;
         }
-        let generation = u32::from_le_bytes(bytes[1 + VOLUME_ID_SIZE + 32..].try_into().ok()?);
+        let generation = u64::from(u32::from_le_bytes(bytes[1 + VOLUME_ID_SIZE + 32..].try_into().ok()?));
         let mut key = VolumeKey { volume_id: [0; VOLUME_ID_SIZE], master: Master([0; 32]), generation };
         key.volume_id.copy_from_slice(&bytes[1..1 + VOLUME_ID_SIZE]);
         key.master.0.copy_from_slice(&bytes[1 + VOLUME_ID_SIZE..1 + VOLUME_ID_SIZE + 32]);
@@ -263,8 +263,10 @@ struct Node {
 
 /// The shape of the seal tree for a volume of `total` blocks: how many
 /// leaves, and nodes on each level above them (the last 1).
-fn geometry(total: u32) -> (u32, Vec<u32>) {
-    let leaves = total.div_ceil(LEAF_SEALS);
+fn geometry(total: u64) -> (u32, Vec<u32>) {
+    // A volume's blocks fit a u32 (`volume_blocks` caps them, and no
+    // superblock says more), so its leaves do: far fewer.
+    let leaves = u32::try_from(total.div_ceil(u64::from(LEAF_SEALS))).expect("a seal tree's leaves past u32");
     let mut levels = Vec::new();
     let mut count = leaves;
     loop {
@@ -279,33 +281,33 @@ fn geometry(total: u32) -> (u32, Vec<u32>) {
 
 /// The blocks one copy of the seal tree takes: two places for each leaf
 /// and node.
-fn copy_blocks(total: u32) -> u64 {
+fn copy_blocks(total: u64) -> u64 {
     let (leaves, levels) = geometry(total);
     2 * (u64::from(leaves) + levels.iter().map(|&n| u64::from(n)).sum::<u64>())
 }
 
 /// The biggest volume a device of `device_blocks` holds with its seal
 /// tree after it, and the tree's blocks (its copies included).
-pub fn volume_blocks(device_blocks: u64) -> Option<(u32, u64)> {
+pub fn volume_blocks(device_blocks: u64) -> Option<(u64, u64)> {
     volume_blocks_with(device_blocks, SEAL_COPIES, 0)
 }
 
 /// The same for a volume with user slots (K109): two blocks more after
 /// the seal tree, the slot block's places.
-pub fn volume_blocks_with_slots(device_blocks: u64) -> Option<(u32, u64)> {
+pub fn volume_blocks_with_slots(device_blocks: u64) -> Option<(u64, u64)> {
     volume_blocks_with(device_blocks, SEAL_COPIES, SLOT_PLACES)
 }
 
-fn volume_blocks_with(device_blocks: u64, copies: u8, tail: u64) -> Option<(u32, u64)> {
-    let mut total = u32::try_from(device_blocks.min(u64::from(u32::MAX))).ok()?;
+fn volume_blocks_with(device_blocks: u64, copies: u8, tail: u64) -> Option<(u64, u64)> {
+    let mut total = device_blocks.min(u64::from(u32::MAX));
     while total >= 8 {
         let region = u64::from(copies) * copy_blocks(total);
-        if u64::from(total) + region + tail <= device_blocks {
+        if total + region + tail <= device_blocks {
             return Some((total, region));
         }
         // Each step gives back at least the excess.
-        let over = u64::from(total) + region + tail - device_blocks;
-        total = total.saturating_sub(u32::try_from(over).unwrap_or(u32::MAX).max(1));
+        let over = total + region + tail - device_blocks;
+        total = total.saturating_sub(over.min(u64::from(u32::MAX)).max(1));
     }
     None
 }
@@ -317,7 +319,7 @@ pub struct Sealed<D: BlockDevice, C: Crypto> {
     data_key: [u8; 32],
     super_key: [u8; 32],
     /// The volume's blocks: the seal tree starts here.
-    total: u32,
+    total: u64,
     leaves: u32,
     /// Nodes on each level above the leaves; the last is the root's (1).
     levels: Vec<u32>,
@@ -342,7 +344,7 @@ pub struct Sealed<D: BlockDevice, C: Crypto> {
     /// grow-crypt-1's `grow_own`): the superblock written next with it
     /// moves the seal tree - inside the old end for a smaller volume,
     /// past the old tree for a bigger one.
-    resizing: Option<u32>,
+    resizing: Option<u64>,
     /// The user slots (K109), on a volume that has them.
     users: Option<Users>,
     /// Per-user keys (K184, FEATURE_USER_KEYS): whether each seal's nonce
@@ -354,10 +356,10 @@ pub struct Sealed<D: BlockDevice, C: Crypto> {
     user_keys: BTreeMap<u16, [u8; 32]>,
     /// Blocks to be sealed with a user's key when next written
     /// (`BlockDevice::key_block`, from the volume): taken by the write.
-    keyed: BTreeMap<u32, u16>,
+    keyed: BTreeMap<u64, u16>,
     /// The generation of the newest superblock opened or written: the
     /// floor a key kept for this volume carries (`VolumeKey`, k109key-2).
-    generation: u32,
+    generation: u64,
 }
 
 /// The seal tree's pieces read with their copies, and what was done
@@ -381,6 +383,11 @@ fn aad(volume_id: &[u8; VOLUME_ID_SIZE], number: u64) -> [u8; VOLUME_ID_SIZE + 1
     out[VOLUME_ID_SIZE..VOLUME_ID_SIZE + 8].copy_from_slice(&number.to_le_bytes());
     out[VOLUME_ID_SIZE + 8..].copy_from_slice(&VERSION_ENCRYPTED.to_le_bytes());
     out
+}
+
+/// The leaf that holds block `number`'s seal.
+fn leaf_of(number: u64) -> Result<u32, DeviceError> {
+    u32::try_from(number / u64::from(LEAF_SEALS)).map_err(|_| DeviceError::new("a block past what a seal tree reaches"))
 }
 
 /// The number a leaf or node of the seal tree is sealed as: never a
@@ -557,7 +564,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         let (data_key, super_key) = keys(&mut crypto, &master, &volume_id);
         let total = sb.total_blocks;
         let (leaves, levels) = geometry(total);
-        if get_u64(block, REGION_AT) != u64::from(total)
+        if get_u64(block, REGION_AT) != total
             || get_u64(block, LEAVES_AT) != u64::from(leaves)
             || (0..MOST_LEVELS).any(|k| get_u32(block, LEVELS_AT + 4 * k) != levels.get(k).copied().unwrap_or(0))
         {
@@ -636,7 +643,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         let wrapped = slots::wrap(&mut crypto, wrap_key, &volume_id, &tag, master);
         let mut sealed = Sealed::create_sized(inner, crypto, device_blocks, master, volume_id, USERS_KEY_NAME, &[0; WRAPPED_SIZE], SEAL_COPIES, SLOT_PLACES)?;
         debug_assert_eq!(sealed.total, total);
-        let first = u64::from(total) + region;
+        let first = total + region;
         sealed.users = Some(Users {
             master: Master(*master),
             // As if the committed copy were B: the first goes to A.
@@ -802,7 +809,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         // commits (dirty; `other` unknown, so first a catch-up).
         let Some(older) = chosen.filter(|_| fallback) else { return Err((OpenError::Damaged("the user slot block is not the one the superblock names"), sealed.into_inner())) };
         let mut older_copy = empty_block();
-        let readable = u32::try_from(older.place()).is_ok_and(|place| sealed.inner.read_block(place, &mut older_copy).is_ok());
+        let readable = u32::try_from(older.place()).is_ok_and(|place| sealed.inner.read_block(u64::from(place), &mut older_copy).is_ok());
         let sound = readable
             && slots::hash(&mut sealed.crypto, &older_copy) == older.hash
             && SlotBlock::parse(&older_copy).is_ok_and(|b| b.generation == older.generation)
@@ -906,7 +913,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     }
 
     /// The volume's blocks (the seal tree is after them).
-    pub fn blocks(&self) -> u32 {
+    pub fn blocks(&self) -> u64 {
         self.total
     }
 
@@ -1155,13 +1162,13 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     }
 
     /// Where a leaf (level 0) or node is: its two places, in each copy.
-    fn place_of(&self, level: u8, index: u32, place: u8, copy: u8) -> u32 {
-        let mut base = u64::from(self.total) + u64::from(copy) * copy_blocks(self.total);
+    fn place_of(&self, level: u8, index: u32, place: u8, copy: u8) -> u64 {
+        let mut base = self.total + u64::from(copy) * copy_blocks(self.total);
         let mut counts = core::iter::once(self.leaves).chain(self.levels.iter().copied());
         for _ in 0..level {
             base += 2 * u64::from(counts.next().expect("a level"));
         }
-        (base + 2 * u64::from(index) + u64::from(place)) as u32
+        base + 2 * u64::from(index) + u64::from(place)
     }
 
     /// The top level's number (the root's).
@@ -1298,7 +1305,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// The places of every leaf and node of the committed seal tree, in
     /// each copy (for the tests: what to damage).
     #[doc(hidden)]
-    pub fn committed_pieces(&mut self) -> Result<Vec<Vec<u32>>, DeviceError> {
+    pub fn committed_pieces(&mut self) -> Result<Vec<Vec<u64>>, DeviceError> {
         let mut out = Vec::new();
         let mut stack = Vec::new();
         if self.root.written() {
@@ -1321,16 +1328,16 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     }
 
     /// Block `number`'s seal.
-    fn block_seal(&mut self, number: u32) -> Result<Seal, DeviceError> {
-        let leaf = self.node(0, number / LEAF_SEALS)?;
-        let at = (number % LEAF_SEALS) as usize * 32;
+    fn block_seal(&mut self, number: u64) -> Result<Seal, DeviceError> {
+        let leaf = self.node(0, leaf_of(number)?)?;
+        let at = (number % u64::from(LEAF_SEALS)) as usize * 32;
         Ok(read_seal(&leaf.bytes[at..at + 32]))
     }
 
     /// Block `number`'s seal changed to `seal`.
-    fn set_block_seal(&mut self, number: u32, seal: &Seal) -> Result<(), DeviceError> {
-        let leaf = self.node(0, number / LEAF_SEALS)?;
-        let at = (number % LEAF_SEALS) as usize * 32;
+    fn set_block_seal(&mut self, number: u64, seal: &Seal) -> Result<(), DeviceError> {
+        let leaf = self.node(0, leaf_of(number)?)?;
+        let at = (number % u64::from(LEAF_SEALS)) as usize * 32;
         leaf.bytes[at..at + 16].copy_from_slice(&seal.nonce);
         leaf.bytes[at + 16..at + 32].copy_from_slice(&seal.tag);
         leaf.dirty = true;
@@ -1339,7 +1346,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
 
     /// Whether `number` is a block of the volume, sealed (not a
     /// superblock, not the seal tree's).
-    fn check_number(&self, number: u32) -> Result<(), DeviceError> {
+    fn check_number(&self, number: u64) -> Result<(), DeviceError> {
         if number < 2 || number >= self.total {
             return Err(DeviceError::new("a block outside an encrypted volume's sealed blocks"));
         }
@@ -1347,14 +1354,14 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     }
 
     /// Opens block `number` read from the disk into `buffer`.
-    fn opened(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn opened(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         let seal = self.block_seal(number)?;
         if !seal.written() {
             // Never written since mkfs: zeros, as a new disk's.
             buffer.fill(0);
             return Ok(());
         }
-        if !self.open_block(u64::from(number), &seal, buffer)? {
+        if !self.open_block(number, &seal, buffer)? {
             return Err(DeviceError::new(SEAL_FAILED));
         }
         Ok(())
@@ -1380,7 +1387,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// of the size the volume is being made (`shrink_own`, `grow_own`)
     /// moves the seal tree first (`write_moved_tree`); one of any other
     /// size than the tree's is refused.
-    fn superblock_write(&mut self, number: u32, block: &Block) -> Result<(), DeviceError> {
+    fn superblock_write(&mut self, number: u64, block: &Block) -> Result<(), DeviceError> {
         let sb = Superblock::parse(block);
         let written = if sb.total_blocks == self.total {
             self.write_tree(number, block)
@@ -1396,7 +1403,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     }
 
     /// The generation of the newest superblock this mount opened or wrote.
-    pub fn generation(&self) -> u32 {
+    pub fn generation(&self) -> u64 {
         self.generation
     }
 
@@ -1406,8 +1413,8 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// blocks below the new end, the old seal tree after the old - is
     /// written over before the switch. As if the device ended at the
     /// old end (`volume_blocks`).
-    pub fn shrink_limit(&self) -> u32 {
-        volume_blocks_with(u64::from(self.total), self.copies, self.tail()).map_or(0, |(total, _)| total)
+    pub fn shrink_limit(&self) -> u64 {
+        volume_blocks_with(self.total, self.copies, self.tail()).map_or(0, |(total, _)| total)
     }
 
     /// The device's blocks the volume and its seal tree take: the
@@ -1419,8 +1426,8 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
 
     /// The same for a volume of `total` blocks: how long a device (an
     /// image file) must be to hold it grown to that (grow-crypt-1).
-    pub fn device_end_at(&self, total: u32) -> u64 {
-        u64::from(total) + u64::from(self.copies) * copy_blocks(total) + self.tail()
+    pub fn device_end_at(&self, total: u64) -> u64 {
+        total + u64::from(self.copies) * copy_blocks(total) + self.tail()
     }
 
     /// The fewest blocks the volume may be grown to (grow-crypt-1): its
@@ -1428,34 +1435,39 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// must lie past everything the committed tree reaches - the
     /// volume's blocks, the old seal tree and the slot block's places
     /// after it. The old tree's blocks are then the grown volume's, free.
-    pub fn grow_least(&self) -> u32 {
-        u32::try_from(self.device_end()).unwrap_or(u32::MAX)
+    pub fn grow_least(&self) -> u64 {
+        self.device_end().min(u64::from(u32::MAX))
     }
 
     /// The most blocks the volume may be grown to, if the device says
     /// how many it holds: the biggest volume whose seal tree fits after
     /// it there (`volume_blocks`). None if the device cannot say.
-    pub fn grow_most(&mut self) -> Option<u32> {
+    pub fn grow_most(&mut self) -> Option<u64> {
         let device = self.inner.blocks()?;
-        Some(volume_blocks_with(u64::from(device), self.copies, self.tail()).map_or(0, |(total, _)| total))
+        Some(volume_blocks_with(device, self.copies, self.tail()).map_or(0, |(total, _)| total))
     }
 
     /// The volume is being made `total` blocks, bigger (grow-crypt-1): the
     /// next superblock written with that size has a whole new seal tree
     /// after it (`write_moved_tree`). Refused below `grow_least`, and if
     /// the device has no room for that tree: its last block must read.
-    pub fn grow_to(&mut self, total: u32) -> Result<(), DeviceError> {
+    pub fn grow_to(&mut self, total: u64) -> Result<(), DeviceError> {
         if total < self.grow_least() {
             return Err(DeviceError::new("too little bigger for the new seal tree to lie past the old one"));
+        }
+        // A volume's blocks are u32s (the format's): past that, refused
+        // here, before the tree's size is worked out for it.
+        if u32::try_from(total).is_err() {
+            return Err(DeviceError::new("the seal tree would be past the device's addresses"));
         }
         let end = self.device_end_at(total);
         // Every place is a block number (u32): the tree's last too.
         let last = u32::try_from(end - 1).map_err(|_| DeviceError::new("the seal tree would be past the device's addresses"))?;
-        if self.inner.blocks().is_some_and(|blocks| u64::from(blocks) < end) {
+        if self.inner.blocks().is_some_and(|blocks| blocks < end) {
             return Err(DeviceError::new("the device has no room for the volume grown and its seal tree"));
         }
         let mut block = empty_block();
-        self.inner.read_block(last, &mut block)?;
+        self.inner.read_block(u64::from(last), &mut block)?;
         self.resizing = Some(total);
         Ok(())
     }
@@ -1469,7 +1481,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// The volume is being made `total` blocks (shrink-2): the next
     /// superblock written with that size moves the seal tree to just
     /// after it. Refused past `shrink_limit`.
-    pub fn shrink_to(&mut self, total: u32) -> Result<(), DeviceError> {
+    pub fn shrink_to(&mut self, total: u64) -> Result<(), DeviceError> {
         if total < 8 || total > self.shrink_limit() {
             return Err(DeviceError::new("too little smaller for the seal tree to move inside the old end"));
         }
@@ -1490,7 +1502,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// (`grow_least`): a cut before the superblock leaves the old size
     /// with the old tree, untouched; after it, the new size with the new.
     /// If it fails, the old tree is this mount's again, as it was.
-    fn write_moved_tree(&mut self, number: u32, block: &Block, total: u32) -> Result<(), DeviceError> {
+    fn write_moved_tree(&mut self, number: u64, block: &Block, total: u64) -> Result<(), DeviceError> {
         let (leaves, levels) = geometry(total);
         let mut nodes = BTreeMap::new();
         for index in 0..leaves.min(self.leaves) {
@@ -1500,7 +1512,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
                 continue;
             }
             let mut bytes = leaf.bytes.clone();
-            let kept = (total - index * LEAF_SEALS).min(LEAF_SEALS) as usize;
+            let kept = (total - u64::from(index) * u64::from(LEAF_SEALS)).min(u64::from(LEAF_SEALS)) as usize;
             bytes[kept * 32..].fill(0);
             nodes.insert((0, index), Node { bytes, committed: None, dirty: true });
         }
@@ -1529,7 +1541,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// The seal tree's changed leaves and nodes written (each to the
     /// place the committed tree does not use), flushed; then the
     /// superblock `block`, with the crypto header.
-    fn write_tree(&mut self, number: u32, block: &Block) -> Result<(), DeviceError> {
+    fn write_tree(&mut self, number: u64, block: &Block) -> Result<(), DeviceError> {
         let mut root = self.root;
         let mut written = Vec::new();
         for level in 0..=self.top() {
@@ -1570,7 +1582,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         out[HEADER_AT] = if self.copies == 1 { 1 } else { CRYPTO_VERSION };
         out[HEADER_AT + 1] = ALGORITHM;
         out[COPIES_AT] = if self.copies == 1 { 0 } else { self.copies };
-        out[REGION_AT..REGION_AT + 8].copy_from_slice(&u64::from(self.total).to_le_bytes());
+        out[REGION_AT..REGION_AT + 8].copy_from_slice(&self.total.to_le_bytes());
         out[LEAVES_AT..LEAVES_AT + 8].copy_from_slice(&u64::from(self.leaves).to_le_bytes());
         for k in 0..MOST_LEVELS {
             let count = self.levels.get(k).copied().unwrap_or(0);
@@ -1590,7 +1602,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             // The features word is in the base superblock, under its own
             // checksum: encoded again through `sealed`, which sets it.
             let mut sb = Superblock::parse(&out);
-            sb.reserved[1] |= FEATURE_USER_SLOTS;
+            sb.features_word |= FEATURE_USER_SLOTS;
             out[..SUPER_SIZE].copy_from_slice(&sb.sealed().to_bytes());
         }
         let generation = get_u32(&out, 16);
@@ -1628,7 +1640,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// committed binding: a superblock write that fails leaves it, and
     /// the next writes the same place again.
     fn write_slot_block(&mut self) -> Result<Option<Binding>, DeviceError> {
-        let first = u64::from(self.total) + u64::from(self.copies) * copy_blocks(self.total);
+        let first = self.total + u64::from(self.copies) * copy_blocks(self.total);
         let Some(users) = self.users.as_ref() else { return Ok(None) };
         let committed = users.binding;
         let places = [first, first + 1];
@@ -1655,7 +1667,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         let bytes = block.to_block(&mut self.crypto, &super_key);
         let hash = slots::hash(&mut self.crypto, &bytes);
         let at = u32::try_from(places[usize::from(current)]).map_err(|_| DeviceError::new("the slot block's place is past the device's addresses"))?;
-        self.inner.write_block(at, &bytes)?;
+        self.inner.write_block(u64::from(at), &bytes)?;
         Ok(Some(Binding { places, current, generation: block.generation, hash }))
     }
 }
@@ -1762,7 +1774,7 @@ fn check_slots<D: BlockDevice, C: Crypto>(device: &mut D, crypto: &mut C, super_
         let sb = Superblock::parse(block);
         let copies = if block[HEADER_AT] == 1 { 1 } else { block[COPIES_AT] };
         if (1..=SEAL_COPIES).contains(&copies) {
-            let first = u64::from(sb.total_blocks) + u64::from(copies) * copy_blocks(sb.total_blocks);
+            let first = sb.total_blocks + u64::from(copies) * copy_blocks(sb.total_blocks);
             if binding.places != [first, first + 1] {
                 problems.push(alloc::format!(
                     "superblock {x}: the slot block's places are {} and {}, not the two blocks after the seal tree ({first} and {})",
@@ -1780,12 +1792,12 @@ fn check_slots<D: BlockDevice, C: Crypto>(device: &mut D, crypto: &mut C, super_
             continue;
         }
         let place = binding.place();
-        if device_blocks.is_some_and(|n| place >= u64::from(n)) || u32::try_from(place).is_err() {
+        if device_blocks.is_some_and(|n| place >= n) || u32::try_from(place).is_err() {
             problems.push(alloc::format!("superblock {x}: its slot block copy at {place} is past the device's end"));
             continue;
         }
         let mut copy = empty_block();
-        if let Err(error) = device.read_block(place as u32, &mut copy) {
+        if let Err(error) = device.read_block(place, &mut copy) {
             problems.push(alloc::format!("superblock {x}: its slot block copy at {place} does not read: {error}"));
             continue;
         }
@@ -1858,7 +1870,7 @@ fn read_slot_copy<D: BlockDevice, C: Crypto>(inner: &mut D, crypto: &mut C) -> R
         let Some(binding) = binding_of(&blocks[s]) else { continue };
         let mut copy = empty_block();
         let Ok(place) = u32::try_from(binding.place()) else { continue };
-        if let Err(error) = inner.read_block(place, &mut copy) {
+        if let Err(error) = inner.read_block(u64::from(place), &mut copy) {
             unread = Some(error);
             continue;
         }
@@ -1887,7 +1899,7 @@ fn read_heads<D: BlockDevice>(inner: &mut D) -> Result<([Block; 2], [bool; 2]), 
     let mut blocks = [empty_block(), empty_block()];
     let mut encrypted = [false; 2];
     for (slot, block) in blocks.iter_mut().enumerate() {
-        if inner.read_block(slot as u32, block).is_ok() && Superblock::block_is_valid(block) {
+        if inner.read_block(slot as u64, block).is_ok() && Superblock::block_is_valid(block) {
             let sb = Superblock::parse(block);
             encrypted[slot] = sb.version >= VERSION_ENCRYPTED && sb.features() & FEATURE_ENCRYPTED != 0 && CRYPTO_VERSIONS.contains(&block[HEADER_AT]) && block[HEADER_AT + 1] == ALGORITHM;
         }
@@ -1969,7 +1981,7 @@ fn write_seal(bytes: &mut [u8], seal: &Seal) {
 }
 
 impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
-    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         if number < 2 {
             self.inner.read_block(number, buffer)?;
             self.superblock_read(buffer);
@@ -1980,7 +1992,7 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
         self.opened(number, buffer)
     }
 
-    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+    fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
         if number < 2 {
             if Superblock::block_is_valid(buffer) {
                 return self.superblock_write(number, buffer);
@@ -1991,7 +2003,7 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
         self.check_number(number)?;
         let mut sealed = buffer.clone();
         let user = self.keyed.remove(&number).unwrap_or(0);
-        let seal = self.seal_block(u64::from(number), user, &mut sealed);
+        let seal = self.seal_block(number, user, &mut sealed);
         self.set_block_seal(number, &seal)?;
         self.inner.write_block(number, &sealed)
     }
@@ -2000,8 +2012,8 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
         self.inner.flush()
     }
 
-    fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
-        let count = (buffer.len() / BLOCK_SIZE) as u32;
+    fn read_blocks(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        let count = (buffer.len() / BLOCK_SIZE) as u64;
         if first < 2 || count == 0 {
             return self.read_blocks_one_by_one(first, buffer);
         }
@@ -2011,19 +2023,19 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
         let mut block = empty_block();
         for (n, part) in buffer.chunks_exact_mut(BLOCK_SIZE).enumerate() {
             block.copy_from_slice(part);
-            self.opened(first + n as u32, &mut block)?;
+            self.opened(first + n as u64, &mut block)?;
             part.copy_from_slice(&block);
         }
         Ok(())
     }
 
-    fn write_blocks(&mut self, first: u32, buffer: &[u8]) -> Result<(), DeviceError> {
-        let count = (buffer.len() / BLOCK_SIZE) as u32;
+    fn write_blocks(&mut self, first: u64, buffer: &[u8]) -> Result<(), DeviceError> {
+        let count = (buffer.len() / BLOCK_SIZE) as u64;
         if first < 2 || count == 0 {
             let mut block = empty_block();
             for (n, part) in buffer.chunks_exact(BLOCK_SIZE).enumerate() {
                 block.copy_from_slice(part);
-                self.write_block(first + n as u32, &block)?;
+                self.write_block(first + n as u64, &block)?;
             }
             return Ok(());
         }
@@ -2031,14 +2043,14 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
         self.check_number(first + count - 1)?;
         let mut sealed = buffer.to_vec();
         for (n, part) in sealed.chunks_exact_mut(BLOCK_SIZE).enumerate() {
-            let user = self.keyed.remove(&(first + n as u32)).unwrap_or(0);
-            let seal = self.seal_block(u64::from(first + n as u32), user, part);
-            self.set_block_seal(first + n as u32, &seal)?;
+            let user = self.keyed.remove(&(first + n as u64)).unwrap_or(0);
+            let seal = self.seal_block(first + n as u64, user, part);
+            self.set_block_seal(first + n as u64, &seal)?;
         }
         self.inner.write_blocks(first, &sealed)
     }
 
-    fn write_runs(&mut self, runs: &[(u32, &[u8])]) -> Result<(), DeviceError> {
+    fn write_runs(&mut self, runs: &[(u64, &[u8])]) -> Result<(), DeviceError> {
         for &(first, buffer) in runs {
             self.write_blocks(first, buffer)?;
         }
@@ -2057,7 +2069,7 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
         self.inner.cache_limit(blocks)
     }
 
-    fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+    fn discard(&mut self, first: u64, count: u64) -> Result<(), DeviceError> {
         if !self.discarding || first < 2 || first.saturating_add(count) > self.total {
             return Ok(());
         }
@@ -2070,7 +2082,7 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
 
     /// Taken by the block's next write; a hint for a user whose key is
     /// not loaded, or on a volume without per-user keys, is not kept.
-    fn key_block(&mut self, number: u32, user: u16) {
+    fn key_block(&mut self, number: u64, user: u16) {
         if user == 0 || !self.user_keys_on || !self.user_keys.contains_key(&user) {
             self.keyed.remove(&number);
         } else {
@@ -2101,7 +2113,7 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
         self.user_key_matches(user, key)
     }
 
-    fn blocks(&mut self) -> Option<u32> {
+    fn blocks(&mut self) -> Option<u64> {
         // What the volume may grow to (grow-crypt-1): as far as the
         // device holds it with its seal tree after - if that is past
         // the old tree, else its own size.
@@ -2114,19 +2126,19 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
         Ok(Some((counts.pieces, counts.mended, counts.lost)))
     }
 
-    fn shrinks_to(&mut self) -> Option<u32> {
+    fn shrinks_to(&mut self) -> Option<u64> {
         Some(self.shrink_limit())
     }
 
-    fn shrink_own(&mut self, total: u32) -> Result<(), DeviceError> {
+    fn shrink_own(&mut self, total: u64) -> Result<(), DeviceError> {
         self.shrink_to(total)
     }
 
-    fn grows_from(&mut self) -> Option<u32> {
+    fn grows_from(&mut self) -> Option<u64> {
         Some(self.grow_least())
     }
 
-    fn grow_own(&mut self, total: u32) -> Result<(), DeviceError> {
+    fn grow_own(&mut self, total: u64) -> Result<(), DeviceError> {
         self.grow_to(total)
     }
 
@@ -2142,7 +2154,7 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
         self.check_user_slots()
     }
 
-    fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn read_medium(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         if number < 2 {
             self.inner.read_medium(number, buffer)?;
             self.superblock_read(buffer);
@@ -2155,10 +2167,10 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
 }
 
 impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
-    fn read_blocks_one_by_one(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+    fn read_blocks_one_by_one(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
         let mut block = empty_block();
         for (n, part) in buffer.chunks_exact_mut(BLOCK_SIZE).enumerate() {
-            self.read_block(first + n as u32, &mut block)?;
+            self.read_block(first + n as u64, &mut block)?;
             part.copy_from_slice(&block);
         }
         Ok(())
@@ -2169,7 +2181,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// Whether block `number` has been written since mkfs (its seal is
     /// not all zeros): one never written reads as zeros, whatever the
     /// disk holds there.
-    pub fn written(&mut self, number: u32) -> Result<bool, DeviceError> {
+    pub fn written(&mut self, number: u64) -> Result<bool, DeviceError> {
         self.check_number(number)?;
         Ok(self.block_seal(number)?.written())
     }

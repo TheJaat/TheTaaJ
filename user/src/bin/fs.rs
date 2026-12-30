@@ -455,7 +455,7 @@ fn mount(disk: Handle, say: bool) -> Result<Mounted, NoVolume> {
 /// A volume mounted, made ready to serve: if it fits the disk, its clock,
 /// its id's source and discards set.
 fn ready<D: BlockDevice>(mut store: DiskStore<D>, sectors: u64, discards: Option<(u32, u32)>, say: bool) -> Result<DiskStore<D>, NoVolume> {
-    if u64::from(store.total_blocks()) * SECTORS_PER_BLOCK > sectors {
+    if store.total_blocks() * SECTORS_PER_BLOCK > sectors {
         return Err(NoVolume::None(format!("the volume says it has {} blocks; the disk is smaller", store.total_blocks())));
     }
     // The older superblock slot taken (taajfs-fallback-1): said whatever
@@ -1066,7 +1066,7 @@ struct Unlocked {
     /// an image of the disk copied before that commit and written back
     /// is refused at fs's next start. A KEEP is one message, no answer,
     /// 59 bytes; a commit is at least two writes and a flush of the disk.
-    hold: Option<(Handle, u32)>,
+    hold: Option<(Handle, u64)>,
 }
 
 impl Unlocked {

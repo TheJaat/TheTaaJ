@@ -21,7 +21,7 @@ use taajfs::device::{BlockDevice, DeviceError, MemDevice};
 use taajfs::format::Block;
 
 /// The volume: 32 MiB, as fsbench64-test's disk.
-const BLOCKS: u32 = 8192;
+const BLOCKS: u64 = 8192;
 /// fs's cache.
 const CACHE_BLOCKS: usize = 256;
 
@@ -39,11 +39,11 @@ struct Counting {
 }
 
 impl BlockDevice for Counting {
-    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         self.counts.reads.set(self.counts.reads.get() + 1);
         self.inner.read_block(number, buffer)
     }
-    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+    fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
         self.counts.writes.set(self.counts.writes.get() + 1);
         self.inner.write_block(number, buffer)
     }

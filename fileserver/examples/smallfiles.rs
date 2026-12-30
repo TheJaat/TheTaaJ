@@ -31,7 +31,7 @@ use taajfs::device::{BlockDevice, DeviceError, MemDevice};
 use taajfs::format::{Block, BLOCK_SIZE};
 
 /// The volume: 256 MiB, as smallfiles-test's disk.
-const BLOCKS: u32 = 65536;
+const BLOCKS: u64 = 65536;
 /// fs's smallest cache (on a machine of 512 MiB it has about 3800
 /// blocks: smallfiles-2). The smallest shows what a miss costs.
 const CACHE_BLOCKS: usize = 256;
@@ -49,11 +49,11 @@ struct Counting {
 }
 
 impl BlockDevice for Counting {
-    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         self.counts.reads.set(self.counts.reads.get() + 1);
         self.inner.read_block(number, buffer)
     }
-    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+    fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
         self.counts.writes.set(self.counts.writes.get() + 1);
         self.inner.write_block(number, buffer)
     }

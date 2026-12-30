@@ -221,7 +221,7 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
     writeln!(
         out,
         "{reachable} blocks reachable, {} of {} free",
-        u64::from(live.total_blocks).saturating_sub(reachable),
+        live.total_blocks.saturating_sub(reachable),
         live.total_blocks
     )?;
     let damaged = walker.problems.iter().filter(|p| !matches!(p.kind, Kind::Size(_))).count();
@@ -494,7 +494,7 @@ tree:
         assert!(text.lines().filter(|l| l.contains(" stamp ")).count() >= 303);
         // And the free count is the volume's.
         let line = text.lines().find(|l| l.contains(" blocks reachable, ")).unwrap();
-        let free: u32 = line.rsplit(" of ").nth(1).unwrap().rsplit(", ").next().unwrap().parse().unwrap();
+        let free: u64 = line.rsplit(" of ").nth(1).unwrap().rsplit(", ").next().unwrap().parse().unwrap();
         let v = Volume::mount(device).unwrap();
         assert_eq!(v.free_blocks(), free, "{line}");
     }

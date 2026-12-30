@@ -93,12 +93,12 @@ fn salt(n: u8) -> [u8; 16] {
 }
 
 /// A new encrypted system disk of `blocks`, its first user `name`.
-fn made(blocks: u32, name: &str, password: &str) -> Volume<Disk> {
+fn made(blocks: u64, name: &str, password: &str) -> Volume<Disk> {
     let mut c = Test::new();
     let mut master = [0u8; 32];
     c.random(&mut master);
     let key = Derive::key(password, &NEW, &salt(1));
-    let mut sealed = Sealed::create_with_users(MemDevice::new(blocks), c, u64::from(blocks), &master, ID, name, &key, NEW, salt(1)).unwrap();
+    let mut sealed = Sealed::create_with_users(MemDevice::new(blocks), c, blocks, &master, ID, name, &key, NEW, salt(1)).unwrap();
     let total = sealed.blocks();
     format_encrypted(&mut sealed, total, ID).unwrap();
     let v = Volume::mount(sealed).unwrap();
@@ -156,7 +156,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// The superblock with the highest generation, and its number.
-fn newest(disk: &MemDevice) -> (u32, Superblock) {
+fn newest(disk: &MemDevice) -> (u64, Superblock) {
     let a = Superblock::parse(&disk.blocks[0]);
     let b = Superblock::parse(&disk.blocks[1]);
     if b.generation > a.generation { (1, b) } else { (0, a) }
@@ -1004,17 +1004,17 @@ fn a_kept_key_never_opens_an_older_state_where_a_password_would_fall_back() {
 /// restarting): every other read and write as `MemDevice`'s.
 struct Unreadable {
     disk: MemDevice,
-    bad: u32,
+    bad: u64,
 }
 
 impl taajfs::BlockDevice for Unreadable {
-    fn read_block(&mut self, number: u32, buffer: &mut taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+    fn read_block(&mut self, number: u64, buffer: &mut taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
         if number == self.bad {
             return Err(taajfs::DeviceError::new("unreadable"));
         }
         self.disk.read_block(number, buffer)
     }
-    fn write_block(&mut self, number: u32, buffer: &taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+    fn write_block(&mut self, number: u64, buffer: &taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
         self.disk.write_block(number, buffer)
     }
     fn flush(&mut self) -> Result<(), taajfs::DeviceError> {
@@ -1072,12 +1072,12 @@ fn a_slot_block_that_cannot_be_read_is_a_disk_error_not_damage() {
     let d = disk(v);
     let kept = kept_bytes(&d, "ann", "a");
     let (n, _) = newest(&d);
-    let place = u32::try_from(binding_of(&d, n as usize).place()).unwrap();
+    let place = binding_of(&d, n as usize).place();
     let key = VolumeKey::read(&kept).unwrap();
     let opened = Sealed::try_open_user_with_key(Unreadable { disk: d.clone_blocks(), bad: place }, Test::new(), &key);
     assert!(matches!(opened, Err((OpenError::Device(_), _))), "the newest copy unreadable: {:?}", opened.as_ref().err().map(|e| &e.0));
     // Both copies unreadable: a password's open says Device too.
-    let other = u32::try_from(binding_of(&d, 1 - n as usize).place()).unwrap();
+    let other = binding_of(&d, 1 - n as usize).place();
     assert_ne!(other, place);
     let mut both = d.clone_blocks();
     both.blocks[other as usize].fill(0xAA);
@@ -1119,7 +1119,7 @@ fn repaired_whole(d: &MemDevice, what: &str) {
 }
 
 /// `d` opened by bob, its slot block written again; the commits it took.
-fn rewrite(d: &MemDevice) -> (MemDevice, u32) {
+fn rewrite(d: &MemDevice) -> (MemDevice, u64) {
     let mut v = mounted(d.clone_blocks(), "bob", "b");
     let before = v.device().generation();
     assert_eq!(v.rewrite_user_slots().unwrap(), true);

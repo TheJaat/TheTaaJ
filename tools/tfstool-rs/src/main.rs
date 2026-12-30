@@ -177,7 +177,7 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
                 .map_err(|_| format!("mkfs: '{blocks}' is not a block count"))?;
             let (encrypt, options) = encrypt_option(options);
             let (user_keys, options) = user_keys_option(options);
-            mkfs(image, blocks, volume_id_option(&options, image)?, encrypt, user_keys)
+            mkfs(image, u64::from(blocks), volume_id_option(&options, image)?, encrypt, user_keys)
         }
 
         ["clone-id", image, given @ ..] if given.len() <= 1 => {
@@ -221,7 +221,7 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
 
         ["grow" | "shrink", image, blocks] => {
             let blocks = blocks.parse::<u32>().map_err(|_| format!("{}: '{blocks}' is not a block count", args[0]))?;
-            resize(image, blocks, args[0] == "grow")
+            resize(image, u64::from(blocks), args[0] == "grow")
         }
 
         // A new key (K184's rotation): the master key wrapped under the
@@ -767,10 +767,10 @@ fn mode() -> Mode {
 /// One byte of block `number` of the volume in `image` flipped (bit 6,
 /// 100 bytes in, as scrub-test.sh does), written past the volume, on the
 /// file itself: the block's checksum no longer matches.
-fn damage_block(image: &str, number: u32) -> Result<(), String> {
+fn damage_block(image: &str, number: u64) -> Result<(), String> {
     let file = OpenOptions::new().read(true).write(true).open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
     let (_, first) = FileDevice::find(file.try_clone().map_err(|e| format!("cannot open {image}: {e}"))?).map_err(|e| format!("cannot read {image}: {e}"))?;
-    let at = first.unwrap_or(0) * taajfs::partition::SECTOR as u64 + u64::from(number) * BLOCK_SIZE as u64 + 100;
+    let at = first.unwrap_or(0) * taajfs::partition::SECTOR as u64 + number * BLOCK_SIZE as u64 + 100;
     let mut file = file;
     let mut byte = [0u8; 1];
     file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(&mut byte)).map_err(|e| format!("cannot read {image}: {e}"))?;
@@ -807,7 +807,7 @@ fn user_keys_option(options: Vec<&str>) -> (bool, Vec<&str>) {
 
 /// The encrypted volume on `device` formatted: with per-user keys if
 /// `--user-keys` was given (the device told first, before any write).
-fn format_sealed<D: taajfs::BlockDevice>(device: &mut taajfs::seal::Sealed<D, sealed::HostCrypto>, id: [u8; 16], user_keys: bool) -> Result<u32, String> {
+fn format_sealed<D: taajfs::BlockDevice>(device: &mut taajfs::seal::Sealed<D, sealed::HostCrypto>, id: [u8; 16], user_keys: bool) -> Result<u64, String> {
     let total = device.blocks();
     if user_keys {
         device.start_user_keys().map_err(|e| format!("mkfs: {e}"))?;
@@ -865,7 +865,7 @@ fn parse_volume_id(text: &str) -> Result<[u8; 16], String> {
     Ok(id)
 }
 
-fn mkfs(image: &str, blocks: u32, id: Option<[u8; 16]>, encrypt: Option<&str>, user_keys: bool) -> Result<ExitCode, String> {
+fn mkfs(image: &str, blocks: u64, id: Option<[u8; 16]>, encrypt: Option<&str>, user_keys: bool) -> Result<ExitCode, String> {
     if let Some(slot) = encrypt {
         return mkfs_encrypted(image, blocks, id, slot, user_keys);
     }
@@ -885,7 +885,7 @@ fn mkfs(image: &str, blocks: u32, id: Option<[u8; 16]>, encrypt: Option<&str>, u
         .write(true)
         .open(image)
         .map_err(|e| format!("mkfs: {e}"))?;
-    file.set_len(u64::from(blocks) * BLOCK_SIZE as u64)
+    file.set_len(blocks * BLOCK_SIZE as u64)
         .map_err(|e| format!("mkfs: {e}"))?;
     // The volume's id (volid-1): version 20, in both slots - on the image
     // opened again for reading too.
@@ -905,7 +905,7 @@ fn mkfs(image: &str, blocks: u32, id: Option<[u8; 16]>, encrypt: Option<&str>, u
 /// `blocks`, its seal tree after its last block. The master key is new
 /// and random, wrapped under the key file's key in the first key slot,
 /// named `slot`.
-fn mkfs_encrypted(image: &str, blocks: u32, id: Option<[u8; 16]>, slot: &str, user_keys: bool) -> Result<ExitCode, String> {
+fn mkfs_encrypted(image: &str, blocks: u64, id: Option<[u8; 16]>, slot: &str, user_keys: bool) -> Result<ExitCode, String> {
     if slot == sealed::USERS_SLOT {
         return mkfs_users(image, blocks, id, user_keys);
     }
@@ -918,8 +918,8 @@ fn mkfs_encrypted(image: &str, blocks: u32, id: Option<[u8; 16]>, slot: &str, us
     taajfs::seal::Crypto::random(&mut sealed::HostCrypto, &mut master);
     let wrapped = sealed::wrap(&key, &id, &master);
     let file = File::create(image).map_err(|e| format!("mkfs: cannot create {image}: {e}"))?;
-    file.set_len(u64::from(blocks) * BLOCK_SIZE as u64).map_err(|e| format!("mkfs: {e}"))?;
-    let mut device = taajfs::seal::Sealed::create(FileDevice::new(file), sealed::HostCrypto, u64::from(blocks), &master, id, slot, &wrapped)
+    file.set_len(blocks * BLOCK_SIZE as u64).map_err(|e| format!("mkfs: {e}"))?;
+    let mut device = taajfs::seal::Sealed::create(FileDevice::new(file), sealed::HostCrypto, blocks, &master, id, slot, &wrapped)
         .map_err(|e| format!("mkfs: {e:?}"))?;
     let total = format_sealed(&mut device, id, user_keys)?;
     println!(
@@ -933,7 +933,7 @@ fn mkfs_encrypted(image: &str, blocks: u32, id: Option<[u8; 16]>, slot: &str, us
 /// `mkfs --encrypt=users` (K109): a system disk whose master key each
 /// user's password opens. The first user's slot is --user's, under
 /// --password-file's password, with a new slot's costs.
-fn mkfs_users(image: &str, blocks: u32, id: Option<[u8; 16]>, user_keys: bool) -> Result<ExitCode, String> {
+fn mkfs_users(image: &str, blocks: u64, id: Option<[u8; 16]>, user_keys: bool) -> Result<ExitCode, String> {
     let (name, password) = sealed::user().ok_or("mkfs: --encrypt=users needs its first user: tfstool --user NAME --password-file FILE mkfs ...")?;
     let id = id.ok_or("mkfs: an encrypted volume has a volume id (not --no-volume-id)")?;
     let mut master = [0u8; 32];
@@ -942,8 +942,8 @@ fn mkfs_users(image: &str, blocks: u32, id: Option<[u8; 16]>, user_keys: bool) -
     taajfs::seal::Crypto::random(&mut sealed::HostCrypto, &mut salt);
     let key = sealed::derive(&password, &sealed::NEW_COSTS, &salt);
     let file = File::create(image).map_err(|e| format!("mkfs: cannot create {image}: {e}"))?;
-    file.set_len(u64::from(blocks) * BLOCK_SIZE as u64).map_err(|e| format!("mkfs: {e}"))?;
-    let mut device = taajfs::seal::Sealed::create_with_users(FileDevice::new(file), sealed::HostCrypto, u64::from(blocks), &master, id, &name, &key, sealed::NEW_COSTS, salt)
+    file.set_len(blocks * BLOCK_SIZE as u64).map_err(|e| format!("mkfs: {e}"))?;
+    let mut device = taajfs::seal::Sealed::create_with_users(FileDevice::new(file), sealed::HostCrypto, blocks, &master, id, &name, &key, sealed::NEW_COSTS, salt)
         .map_err(|e| format!("mkfs: {e:?}"))?;
     master.fill(0);
     let total = format_sealed(&mut device, id, user_keys)?;
@@ -959,7 +959,7 @@ fn mkfs_users(image: &str, blocks: u32, id: Option<[u8; 16]>, user_keys: bool) -
 /// a partition, whose table would need changing too) made `blocks`
 /// long, after a check: a volume with copies has them dropped and made
 /// again, and a block whose copy alone was good then would be lost.
-fn resize(image: &str, blocks: u32, grow: bool) -> Result<ExitCode, String> {
+fn resize(image: &str, blocks: u64, grow: bool) -> Result<ExitCode, String> {
     let command = if grow { "grow" } else { "shrink" };
     let file = OpenOptions::new().read(true).write(true).open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
     let (device, partition) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
@@ -991,7 +991,7 @@ fn resize(image: &str, blocks: u32, grow: bool) -> Result<ExitCode, String> {
     // old length if the volume could not change.
     let was = fs::metadata(image).map_err(|e| format!("{command}: {e}"))?.len();
     if grow {
-        let end = v.device_mut().sealed().map_or(u64::from(blocks), |s| s.device_end_at(blocks));
+        let end = v.device_mut().sealed().map_or(blocks, |s| s.device_end_at(blocks));
         set_length(was.max(end * BLOCK_SIZE as u64))?;
     }
     if let Err(error) = v.resize(blocks) {
@@ -1002,7 +1002,7 @@ fn resize(image: &str, blocks: u32, grow: bool) -> Result<ExitCode, String> {
     }
     if !grow {
         // An encrypted volume's image keeps its seal tree, after the end.
-        let end = v.device_mut().sealed().map_or(u64::from(blocks), |s| s.device_end());
+        let end = v.device_mut().sealed().map_or(blocks, |s| s.device_end());
         File::options().write(true).open(image).and_then(|f| f.set_len(end * BLOCK_SIZE as u64)).map_err(|e| format!("{command}: {e}"))?;
     }
     println!("{command}: {old} -> {blocks} blocks; version {}; {} free", v.superblock().version, v.free_blocks());
@@ -1122,7 +1122,7 @@ mod tests {
         let block = v.lookup("d/kept.txt").unwrap().inode;
         let copy = tfstool::format::copy_of(v.superblock().total_blocks, block);
         drop(v);
-        let bytes = |n: u32| fs::read(&image.0).unwrap()[n as usize * 4096..(n as usize + 1) * 4096].to_vec();
+        let bytes = |n: u64| fs::read(&image.0).unwrap()[n as usize * 4096..(n as usize + 1) * 4096].to_vec();
         assert_eq!(bytes(block), bytes(copy), "the copy is not the block before damage");
         run(&["damage", &image.0, "d/kept.txt"]).unwrap();
         let damaged = bytes(block);

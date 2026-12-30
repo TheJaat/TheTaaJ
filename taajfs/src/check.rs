@@ -38,11 +38,11 @@ use crate::format::{
     TYPE_FILE, TYPE_SYMLINK, TYPE_SOCKET, VERSION_SOCKETS, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes, VERSION_BIG_ATTRIBUTES, big_attributes_more, parse_big_attributes,
     Attribute, INLINE_MAX, FEATURE_INLINE, VERSION_INLINE, QUOTAS_FILE, FEATURE_QUOTAS, quotas_from_bytes, FEATURE_COMPRESSION, CLUSTER_BLOCKS, marker_of, cluster_stream, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, MAP_MAGIC9, MAP9_GROUP, map9_groups,
 };
-use crate::bitmap::Bitmap;
+use crate::bitmap::{self, Bitmap};
 use crate::volume::{Volume, MAX_DEPTH};
 
 /// A block's number and the CRC32 its pointer carries (0: none).
-pub type Ptr = (u32, u32);
+pub type Ptr = (u64, u32);
 
 /// The most blocks one chain of directory blocks has (the volume's
 /// MAX_DIR_BLOCKS): more is a loop.
@@ -82,10 +82,10 @@ pub enum Kind {
     Indexes,
     /// The copy (version 16, J116) of metadata block `0` is not what was
     /// written; the block is. Repair writes the copy again from it.
-    Copy(u32),
+    Copy(u64),
     /// Metadata block `0` is not what was written, and its copy is: the
     /// walk read the copy. Repair writes the block again from it.
-    Mend(u32),
+    Mend(u64),
     /// The quotas' file (version 18, J117) does not say what the tree
     /// has each owner use, or cannot be read: repair counts again.
     Quotas,
@@ -102,7 +102,7 @@ pub struct Problem {
     /// Where: the path of the entry or directory ("" is the root; "-"
     /// for the free map, which is no path).
     pub path: String,
-    pub block: Option<u32>,
+    pub block: Option<u64>,
     pub what: String,
     pub kind: Kind,
 }
@@ -110,10 +110,10 @@ pub struct Problem {
 /// What a walk meets, in order, for whoever prints it.
 pub enum Event<'a> {
     /// A hashed directory's index: its block, buckets used and in all.
-    HashIndex { depth: usize, block: u32, used: usize, buckets: usize, meta: Option<DirMeta> },
+    HashIndex { depth: usize, block: u64, used: usize, buckets: usize, meta: Option<DirMeta> },
     /// A block of a directory (`first`: the directory's first, which on
     /// version 8 holds its metadata).
-    DirBlock { depth: usize, block: u32, dir: &'a DirBlock, first: bool },
+    DirBlock { depth: usize, block: u64, dir: &'a DirBlock, first: bool },
     /// An entry that is a directory, before what is in it.
     Directory { depth: usize, entry: &'a DirEntry },
     /// A file or a symbolic link, its inode as read, and how many of its
@@ -142,8 +142,8 @@ pub struct Walker<'d, D: BlockDevice> {
     /// The newest time an inode holds.
     pub newest: u64,
     /// Blocks whose owner is wanted (`owners`), and who it is.
-    wanted: BTreeSet<u32>,
-    owners: BTreeMap<u32, String>,
+    wanted: BTreeSet<u64>,
+    owners: BTreeMap<u64, String>,
     /// Hard links (J109): each number named, and the paths of its names;
     /// each file in the inode table, its link count and path; the
     /// number of the table's file being walked.
@@ -190,7 +190,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     pub fn new(device: &'d mut D, sb: Superblock) -> Walker<'d, D> {
         Walker {
             device,
-            reached: Bitmap::new(sb.total_blocks as usize),
+            reached: Bitmap::new(bitmap::index(sb.total_blocks)),
             sb,
             verify_data: true,
             problems: Vec::new(),
@@ -221,7 +221,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
 
     /// How many blocks the tree reaches.
     pub fn reached_count(&self) -> u64 {
-        u64::from(self.reached.count())
+        self.reached.count()
     }
 
     /// The device the walk reads.
@@ -230,8 +230,8 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     }
 
     /// Whether the walk so far reached block `number`.
-    pub fn is_reached(&self, number: u32) -> bool {
-        self.reached.get(number as usize) == Some(true)
+    pub fn is_reached(&self, number: u64) -> bool {
+        self.reached.get(bitmap::index(number)) == Some(true)
     }
 
     /// Whether the volume may hold sockets' nodes (version 25).
@@ -243,7 +243,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         self.sb.version >= VERSION_CHECKSUMS
     }
 
-    fn problem(&mut self, depth: usize, path: &str, block: Option<u32>, what: String, kind: Kind, visit: &mut dyn FnMut(Event)) {
+    fn problem(&mut self, depth: usize, path: &str, block: Option<u64>, what: String, kind: Kind, visit: &mut dyn FnMut(Event)) {
         let problem = Problem { path: path.to_string(), block, what, kind };
         visit(Event::Problem { depth, problem: &problem });
         self.problems.push(problem);
@@ -280,9 +280,9 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         }
         let copy = copy_of(total, number);
         let seen = self.is_reached(copy);
-        self.reached.set(copy as usize, true);
+        self.reached.set(bitmap::index(copy), true);
         if let Some(tree) = &mut self.tree {
-            tree.set(copy as usize, true);
+            tree.set(bitmap::index(copy), true);
         }
         if seen && primary.is_ok() {
             return primary;
@@ -309,13 +309,13 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
 
     /// Marks block `number` reached by `path`; false if it was already -
     /// by another file, or another directory.
-    fn mark(&mut self, number: u32, path: &str) -> bool {
+    fn mark(&mut self, number: u64, path: &str) -> bool {
         if self.wanted.contains(&number) {
             self.owners.entry(number).or_insert_with(|| path.to_string());
         }
-        let first = self.reached.set(number as usize, true);
+        let first = self.reached.set(bitmap::index(number), true);
         match &mut self.tree {
-            Some(tree) => tree.set(number as usize, true),
+            Some(tree) => tree.set(bitmap::index(number), true),
             None => first,
         }
     }
@@ -348,7 +348,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         let snapshots = core::mem::take(&mut self.snapshots);
         let counts = (self.files, self.directories, self.links);
         for (name, root) in snapshots {
-            self.tree = Some(Bitmap::new(self.sb.total_blocks as usize));
+            self.tree = Some(Bitmap::new(bitmap::index(self.sb.total_blocks)));
             (self.has_indexes, self.attributes) = (false, Vec::new());
             let before = self.problems.len();
             if self.directory(root, "", 0, &mut |_| {}) {
@@ -414,8 +414,8 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         }
         let buckets: Vec<Ptr> = (0..count)
             .map(|b| match magic {
-                HASH_MAGIC8 => get_pointer(&block, HASH8_HEADER + POINTER * b).unwrap_or((u32::MAX, 0)),
-                _ => (get_u32(&block, HASH_HEADER + 4 * b), 0),
+                HASH_MAGIC8 => get_pointer(&block, HASH8_HEADER + POINTER * b).unwrap_or((u64::from(u32::MAX), 0)),
+                _ => (u64::from(get_u32(&block, HASH_HEADER + 4 * b)), 0),
             })
             .collect();
         let used = buckets.iter().filter(|b| b.0 != 0).count();
@@ -454,7 +454,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     /// version 24 those a big one names, bytes of the list. Its
     /// attributes and how many blocks they take; or the block that is
     /// wrong, and why.
-    fn attribute_list(&mut self, (number, check): Ptr, path: &str) -> core::result::Result<(Vec<Attribute>, u64), (Option<u32>, String)> {
+    fn attribute_list(&mut self, (number, check): Ptr, path: &str) -> core::result::Result<(Vec<Attribute>, u64), (Option<u64>, String)> {
         let block = self.attribute_block((number, check), path)?;
         let Some(more) = big_attributes_more(&block) else {
             let list = parse_attributes(&block).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
@@ -474,7 +474,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
 
     /// One block of an attribute list: in the volume, read through its
     /// check, and no other's.
-    fn attribute_block(&mut self, (number, check): Ptr, path: &str) -> core::result::Result<Block, (Option<u32>, String)> {
+    fn attribute_block(&mut self, (number, check): Ptr, path: &str) -> core::result::Result<Block, (Option<u64>, String)> {
         if number < FIRST_DATA || number >= self.sb.total_blocks {
             return Err((Some(number), format!("its attribute block, {number}, is outside the volume")));
         }
@@ -610,7 +610,12 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             TYPE_SOCKET if self.sockets() => self.file(entry, &path, at, visit),
             TYPE_LINKED if links => {
                 visit(Event::Linked { depth, entry });
-                self.named.entry(entry.inode).or_default().push(path);
+                // (A number past u32 is none the inode table holds: its
+                // names are hex u32s. No version-8 pointer reads as one.)
+                match u32::try_from(entry.inode) {
+                    Ok(number) => self.named.entry(number).or_default().push(path),
+                    Err(_) => self.problem(at, &path, Some(entry.inode), "a name for a file number past what the inode table holds".into(), Kind::Damaged, visit),
+                }
             }
             kind => self.problem(at, &path, Some(entry.inode), format!("an entry of a kind this volume does not hold ({kind})"), Kind::Damaged, visit),
         }
@@ -818,7 +823,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     /// The index and data blocks of a file, each marked reached, checked
     /// and - `verify_data` - its data read through its check. How many
     /// holes; or the block that is wrong, and why.
-    fn layout(&mut self, inode: &Inode, path: &str) -> core::result::Result<u64, (Option<u32>, String)> {
+    fn layout(&mut self, inode: &Inode, path: &str) -> core::result::Result<u64, (Option<u64>, String)> {
         // Its attribute block (version 10): read through its check, of
         // its kind, and its own.
         let (number, check) = inode.attributes;
@@ -857,7 +862,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
                         return Err((Some(index), format!("its index block {index} is another file's too")));
                     }
                     let here = (count as usize - data.len()).min(INDEX_BLOCKS);
-                    data.extend((0..here).map(|i| (get_u32(&block, i * 4), 0)));
+                    data.extend((0..here).map(|i| (u64::from(get_u32(&block, i * 4)), 0)));
                 }
             }
         } else {
@@ -936,7 +941,7 @@ impl<D: BlockDevice> Walker<'_, D> {
     /// marker only last, after the stream's m blocks, and as many markers
     /// as the rest, each saying m; the stream decompressing, when data is
     /// verified.
-    fn clusters(&mut self, data: &[Ptr]) -> core::result::Result<(), (Option<u32>, String)> {
+    fn clusters(&mut self, data: &[Ptr]) -> core::result::Result<(), (Option<u64>, String)> {
         for (c, slots) in data.chunks(CLUSTER_BLOCKS).enumerate() {
             let at = c * CLUSTER_BLOCKS;
             let Some(m) = slots.last().copied().and_then(marker_of) else {
@@ -968,21 +973,21 @@ impl<D: BlockDevice> Walker<'_, D> {
 #[derive(Debug, Clone, Copy)]
 pub struct Slot {
     pub letter: char,
-    pub number: u32,
+    pub number: u64,
     pub sb: Option<Superblock>,
 }
 
 /// The free map on the disk, read: the blocks it marks, its own blocks.
 pub struct Map {
     pub(crate) marked: Bitmap,
-    pub blocks: Vec<u32>,
+    pub blocks: Vec<u64>,
     pub eight: bool,
 }
 
 impl Map {
     /// Whether the map marks block `number` in use.
-    pub fn is_marked(&self, number: u32) -> bool {
-        self.marked.get(number as usize) == Some(true)
+    pub fn is_marked(&self, number: u64) -> bool {
+        self.marked.get(bitmap::index(number)) == Some(true)
     }
 }
 
@@ -990,7 +995,7 @@ impl Map {
 /// through its checks.
 pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result::Result<Map, String> {
     let total = sb.total_blocks;
-    let read = |device: &mut D, number: u32, check: u32| -> core::result::Result<Block, String> {
+    let read = |device: &mut D, number: u64, check: u32| -> core::result::Result<Block, String> {
         if !(FIRST_DATA..total).contains(&number) {
             return Err(format!("block {number} is outside the volume"));
         }
@@ -1019,23 +1024,23 @@ pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result
         return Err(format!("its index says {} chunks; a volume this size has {chunks}", get_u32(&index, 4)));
     }
     let range = |chunk| if eight { map8_range(chunk) } else { map_range(chunk) };
-    let mut marked = Bitmap::new(total as usize);
+    let mut marked = Bitmap::new(bitmap::index(total));
     let header = if eight { MAP8_HEADER } else { MAP_HEADER };
     marked.read_bits(range(0), &index[header..]).map_err(|()| "it marks a block past the end".to_string())?;
     let mut blocks = vec![index_number];
     let mut groups = Vec::new();
     for group in 0..if two { map9_groups(chunks) } else { 0 } {
-        let (number, check) = get_pointer(&index, 16 + POINTER * group).unwrap_or((u32::MAX, 0));
+        let (number, check) = get_pointer(&index, 16 + POINTER * group).unwrap_or((u64::from(u32::MAX), 0));
         groups.push(read(device, number, check)?);
         blocks.push(number);
     }
     for chunk in 1..=chunks {
         let (number, check) = if two {
-            get_pointer(&groups[(chunk - 1) / MAP9_GROUP], POINTER * ((chunk - 1) % MAP9_GROUP)).unwrap_or((u32::MAX, 0))
+            get_pointer(&groups[(chunk - 1) / MAP9_GROUP], POINTER * ((chunk - 1) % MAP9_GROUP)).unwrap_or((u64::from(u32::MAX), 0))
         } else if eight {
-            get_pointer(&index, 16 + POINTER * (chunk - 1)).unwrap_or((u32::MAX, 0))
+            get_pointer(&index, 16 + POINTER * (chunk - 1)).unwrap_or((u64::from(u32::MAX), 0))
         } else {
-            (get_u32(&index, 16 + 4 * (chunk - 1)), 0)
+            (u64::from(get_u32(&index, 16 + 4 * (chunk - 1))), 0)
         };
         let block = read(device, number, check)?;
         marked.read_bits(range(chunk), &block).map_err(|()| "it marks a block past the end".to_string())?;
@@ -1043,7 +1048,7 @@ pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result
     }
     // (Version 16: each with its copy.)
     if sb.copies() {
-        let copies: Vec<u32> = blocks.iter().map(|&number| copy_of(total, number)).collect();
+        let copies: Vec<u64> = blocks.iter().map(|&number| copy_of(total, number)).collect();
         blocks.extend(copies);
     }
     Ok(Map { marked, blocks, eight })
@@ -1055,7 +1060,7 @@ pub struct Report {
     /// Which of `slots` is live: the newest valid one.
     pub live: usize,
     pub version: u32,
-    pub total: u32,
+    pub total: u64,
     pub problems: Vec<Problem>,
     pub files: u64,
     pub directories: u64,
@@ -1086,7 +1091,7 @@ pub struct Report {
     /// block of a record it passed over (taajfs-fallback-1). Not a
     /// problem - the map is safe - and a repair keeps them marked; said,
     /// so an admin knows of the bad sectors.
-    pub kept_out: Vec<u32>,
+    pub kept_out: Vec<u64>,
 }
 
 impl Report {
@@ -1127,7 +1132,7 @@ pub const RECORD_TRIES: u32 = 4;
 /// loses one commit at most, where refusing would leave the volume - the
 /// system's own - unmountable at every boot (taajfs-fallback-1). The Err
 /// is for the words the mount and fsck say.
-pub fn record_read<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result::Result<bool, (u32, crate::device::DeviceError)> {
+pub fn record_read<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result::Result<bool, (u64, crate::device::DeviceError)> {
     let Some((number, check)) = sb.record() else {
         return Ok(true);
     };
@@ -1135,7 +1140,7 @@ pub fn record_read<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::res
         return Ok(false);
     }
     let mut block = empty_block();
-    let read = |device: &mut D, number: u32, block: &mut Block| {
+    let read = |device: &mut D, number: u64, block: &mut Block| {
         let mut last = None;
         for _ in 0..RECORD_TRIES {
             match device.read_block(number, block) {
@@ -1178,7 +1183,7 @@ pub fn record_read<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::res
 /// device did not give (`record_read`'s Err), that block and why, in
 /// words: the mount and fsck say it as a fallback, and the mount keeps
 /// the block out of use - a bad sector (taajfs-fallback-1).
-pub fn live_slot<D: BlockDevice>(device: &mut D, a: &Superblock, b: &Superblock) -> (usize, Option<(u32, String)>) {
+pub fn live_slot<D: BlockDevice>(device: &mut D, a: &Superblock, b: &Superblock) -> (usize, Option<(u64, String)>) {
     let (newer, older) = if b.generation > a.generation { (1, 0) } else { (0, 1) };
     let sbs = [a, b];
     let newer_read = record_read(device, sbs[newer]);
@@ -1212,7 +1217,7 @@ struct Watched<'a, D: BlockDevice> {
 }
 
 impl<D: BlockDevice> BlockDevice for Watched<'_, D> {
-    fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), crate::device::DeviceError> {
+    fn read_block(&mut self, number: u64, buffer: &mut Block) -> core::result::Result<(), crate::device::DeviceError> {
         let result = self.inner.read_block(number, buffer);
         if let Err(error) = &result {
             // A seal that does not hold is damage, as a checksum is.
@@ -1222,7 +1227,7 @@ impl<D: BlockDevice> BlockDevice for Watched<'_, D> {
         }
         result
     }
-    fn write_block(&mut self, _: u32, _: &Block) -> core::result::Result<(), crate::device::DeviceError> {
+    fn write_block(&mut self, _: u64, _: &Block) -> core::result::Result<(), crate::device::DeviceError> {
         Err(crate::device::DeviceError::new("a check writes nothing"))
     }
     fn flush(&mut self) -> core::result::Result<(), crate::device::DeviceError> {
@@ -1289,7 +1294,7 @@ pub fn slots_why<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot;
 
 /// `slots_why`, and the block of a passed-over record that did not read
 /// (`live_slot`), which a mount keeps out of use and so does a repair.
-fn slots_pick<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2], usize, Option<String>, Option<u32>), String> {
+fn slots_pick<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2], usize, Option<String>, Option<u64>), String> {
     let mut slots = [Slot { letter: 'A', number: SUPER_A, sb: None }, Slot { letter: 'B', number: SUPER_B, sb: None }];
     for slot in slots.iter_mut() {
         let mut block = empty_block();
@@ -1327,7 +1332,7 @@ fn slots_pick<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2]
 
 /// What a mount that fell back says (fs's console, fsck's line): the
 /// slot taken, the slot passed over, and why.
-pub fn fallback_words(taken: char, taken_generation: u32, passed: char, passed_generation: u32, why: &str) -> String {
+pub fn fallback_words(taken: char, taken_generation: u64, passed: char, passed_generation: u64, why: &str) -> String {
     let lost = if passed_generation > taken_generation { format!(" - what slot {passed}'s commit changed is lost,") } else { String::from(" -") };
     format!("slot {taken} (generation {taken_generation}) taken, not slot {passed} (generation {passed_generation}): {why}{lost} and the next commit writes over slot {passed}")
 }
@@ -1368,19 +1373,19 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
             problems.push(Problem { path: QUOTAS_FILE.into(), block: None, what, kind: Kind::Quotas });
         }
     }
-    reached.set(SUPER_A as usize, true);
-    reached.set(SUPER_B as usize, true);
+    reached.set(bitmap::index(SUPER_A), true);
+    reached.set(bitmap::index(SUPER_B), true);
     // The live commit's record (version 22): the map keeps it used.
     if let Some((record, _)) = sb.record() {
-        reached.set(record as usize, true);
+        reached.set(bitmap::index(record), true);
     }
     // A block of the passed-over record that did not read: kept out of
     // use, as the mount keeps it - reached, so a repair keeps it marked.
-    let mut kept_out: Vec<u32> = bad.filter(|&number| number < sb.total_blocks).into_iter().collect();
+    let mut kept_out: Vec<u64> = bad.filter(|&number| number < sb.total_blocks).into_iter().collect();
     for &number in &kept_out {
-        reached.set(number as usize, true);
+        reached.set(bitmap::index(number), true);
     }
-    let mut in_use = u64::from(reached.count());
+    let mut in_use = reached.count();
 
     // The free map against the tree.
     if sb.free_map() != 0 {
@@ -1390,15 +1395,15 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
                 in_use += map.blocks.len() as u64;
                 let mut expected = reached.clone();
                 for &number in &map.blocks {
-                    expected.set(number as usize, true);
+                    expected.set(bitmap::index(number), true);
                 }
                 let mut leaked = Vec::new();
                 let mut unmarked = BTreeSet::new();
-                for n in 0..sb.total_blocks as usize {
-                    match (map.marked.get(n), expected.get(n)) {
-                        (Some(true), Some(false)) => leaked.push(n as u32),
+                for n in 0..sb.total_blocks {
+                    match (map.marked.get(bitmap::index(n)), expected.get(bitmap::index(n))) {
+                        (Some(true), Some(false)) => leaked.push(n),
                         (Some(false), Some(true)) => {
-                            unmarked.insert(n as u32);
+                            unmarked.insert(n);
                         }
                         _ => {}
                     }
@@ -1414,7 +1419,7 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
                 leaked.retain(|&number| match device.read_block(number, &mut block) {
                     Err(error) if error.what != crate::seal::SEAL_FAILED && error.what != crate::seal::KEY_ABSENT => {
                         kept_out.push(number);
-                        reached.set(number as usize, true);
+                        reached.set(bitmap::index(number), true);
                         false
                     }
                     _ => true,
@@ -1485,7 +1490,7 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
 }
 
 /// Block numbers as ranges: "3-7, 12, 40-41", the first few.
-fn ranges(numbers: &[u32]) -> String {
+fn ranges(numbers: &[u64]) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < numbers.len() && out.len() < 8 {
@@ -1821,11 +1826,11 @@ mod tests {
         check(device).expect("checkable")
     }
 
-    fn flip(device: &mut MemDevice, number: u32) {
+    fn flip(device: &mut MemDevice, number: u64) {
         device.blocks[number as usize][100] ^= 0x40;
     }
 
-    fn inode_at(device: &MemDevice, number: u32) -> Inode {
+    fn inode_at(device: &MemDevice, number: u64) -> Inode {
         Inode::parse(&device.blocks[number as usize])
     }
 
@@ -1897,7 +1902,7 @@ mod tests {
             let report = checked(&mut device);
             assert!(report.is_clean(), "version {version}: {:?}", report.problems);
             assert_eq!(report.version, version);
-            assert_eq!(report.in_use, u64::from(used), "version {version}: the blocks in use are the volume's");
+            assert_eq!(report.in_use, used, "version {version}: the blocks in use are the volume's");
             files.insert(version, (report.files, report.directories));
         }
         files
@@ -1920,7 +1925,7 @@ mod tests {
     fn volumes_of_earlier_versions_check_clean() {
         versions_check_clean(&[1, 4, 7, 8, 10, 11, 12, 13]);
         // Made as version 8 straight away, its map past the index's bits.
-        let total = (INLINE8_BITS + 500) as u32;
+        let total = (INLINE8_BITS + 500) as u64;
         let mut device = MemDevice::new(total);
         format8(&mut device, total).unwrap();
         let mut v = Volume::mount(device).unwrap();
@@ -2159,7 +2164,7 @@ mod tests {
 
     /// Version 7's blocks carry no checks: damage is what a block says,
     /// forged here as a bad disk or a bad writer would leave it.
-    fn forge_inode(device: &mut MemDevice, number: u32, change: impl FnOnce(&mut Inode)) {
+    fn forge_inode(device: &mut MemDevice, number: u64, change: impl FnOnce(&mut Inode)) {
         let mut inode = inode_at(device, number);
         change(&mut inode);
         device.blocks[number as usize] = inode.to_block();
@@ -2231,7 +2236,7 @@ mod tests {
             ("is outside the volume", &|d: &mut MemDevice| {
                 let live = if Superblock::parse(&d.blocks[1]).generation > Superblock::parse(&d.blocks[0]).generation { 1 } else { 0 };
                 let mut sb = Superblock::parse(&d.blocks[live]);
-                sb.reserved[0] = sb.total_blocks + 3;
+                sb.map_word = sb.total_blocks + 3;
                 d.blocks[live] = sb.sealed().to_block();
             }),
         ];

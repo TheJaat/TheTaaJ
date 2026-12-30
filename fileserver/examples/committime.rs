@@ -35,7 +35,7 @@ use taajfs::cache::Cache;
 use taajfs::device::MemDevice;
 
 /// The volume: 32 MiB, as fsbench64-test's disk; more for a long run.
-const BLOCKS: u32 = 8192;
+const BLOCKS: u64 = 8192;
 /// fs's cache.
 const CACHE_BLOCKS: usize = 256;
 
@@ -56,7 +56,7 @@ fn main() {
     if profile.is_some() {
         sampler::start();
     }
-    let blocks = BLOCKS.max((files as u32) * 4);
+    let blocks = BLOCKS.max((files as u64) * 4);
     if std::env::var("FS").is_ok() {
         as_fs_does(files, blocks);
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -91,7 +91,7 @@ fn main() {
 }
 
 /// Each file as `fs` makes it for open(O_CREAT), write, close (FS=1).
-fn as_fs_does(files: usize, blocks: u32) {
+fn as_fs_does(files: usize, blocks: u64) {
     use fileserver::protocol::APPEND;
     println!("| File | OPEN with CREATE (µs, median / p90), last 100 | WRITE and the commit, last 100 |");
     println!("|---|---|---|");

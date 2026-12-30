@@ -291,7 +291,7 @@ impl<D: BlockDevice> DiskStore<D> {
         Ok(&mut self.volume)
     }
 
-    pub fn free_blocks(&self) -> u32 {
+    pub fn free_blocks(&self) -> u64 {
         self.volume.free_blocks()
     }
 
@@ -322,7 +322,7 @@ impl<D: BlockDevice> DiskStore<D> {
         self.volume.device()
     }
 
-    pub fn total_blocks(&self) -> u32 {
+    pub fn total_blocks(&self) -> u64 {
         self.volume.superblock().total_blocks
     }
 
@@ -469,6 +469,12 @@ fn roomier<D: BlockDevice, T>(volume: &mut Volume<D>, result: Result<T, Error>, 
         }
         result => result,
     }
+}
+
+/// A volume's size as the protocol gives it, a u32: every volume's
+/// fits (the format's limit), so TooBig is for one that does not.
+fn blocks32(blocks: u64) -> Result<u32, Status> {
+    u32::try_from(blocks).map_err(|_| Status::TooBig)
 }
 
 impl<D: BlockDevice> Store for DiskStore<D> {
@@ -710,10 +716,10 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     /// (a commit that would not fit is refused, Full, and the volume is
     /// left as it was).
     fn space(&mut self) -> Result<crate::protocol::Space, Status> {
-        let free = u64::from(self.volume.free_blocks());
+        let free = self.volume.free_blocks();
         Ok(crate::protocol::Space {
             block_size: taajfs::format::BLOCK_SIZE as u32,
-            blocks: u64::from(self.volume.superblock().total_blocks),
+            blocks: self.volume.superblock().total_blocks,
             free,
             available: free,
             name_max: taajfs::format::LONG_NAME_MAX as u32,
@@ -931,11 +937,11 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     }
 
     fn free_for_writes(&self) -> u64 {
-        u64::from(self.volume.free_blocks()) * taajfs::format::BLOCK_SIZE as u64
+        self.volume.free_blocks() * taajfs::format::BLOCK_SIZE as u64
     }
 
     fn committed_generation(&self) -> Option<u64> {
-        Some(u64::from(self.volume.superblock().generation))
+        Some(self.volume.superblock().generation)
     }
 
     fn sync(&mut self) -> Result<(), Status> {
@@ -1036,7 +1042,8 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn discard_step(&mut self, runs: usize) -> u32 {
         match self.changed() {
-            Ok(volume) => volume.discard_waiting(runs),
+            // (Never more than the volume's blocks, which fit a u32.)
+            Ok(volume) => u32::try_from(volume.discard_waiting(runs)).unwrap_or(u32::MAX),
             Err(_) => 0,
         }
     }
@@ -1059,7 +1066,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
             return Some(Err(failed));
         }
         let mut wipe = self.owed.take()?;
-        match self.changed().map(|v| v.trim_step(&mut wipe, budget)) {
+        match self.changed().map(|v| v.trim_step(&mut wipe, u64::from(budget))) {
             Err(status) => Some(Err(status)),
             Ok(Err(error)) => Some(Err(status(error))),
             Ok(Ok(false)) => {
@@ -1070,7 +1077,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
                 self.owed = Some(wipe);
                 None
             }
-            Ok(Ok(true)) => Some(self.volume.wipe_owed_end().map(|()| wipe.told()).map_err(status)),
+            Ok(Ok(true)) => Some(self.volume.wipe_owed_end().map_err(status).and_then(|()| u32::try_from(wipe.told()).map_err(|_| Status::TooBig))),
         }
     }
 
@@ -1079,11 +1086,11 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         let Some(mut trim) = self.trim.take() else {
             return Err(Status::BadRequest);
         };
-        if !self.volume.trim_step(&mut trim, budget).map_err(status)? {
+        if !self.volume.trim_step(&mut trim, u64::from(budget)).map_err(status)? {
             self.trim = Some(trim);
             return Ok(None);
         }
-        Ok(Some(u64::from(trim.told())))
+        Ok(Some(trim.told()))
     }
 
     fn quotas(&mut self, owner: Option<u32>) -> Result<alloc::vec::Vec<(u32, [u64; 4])>, Status> {
@@ -1108,7 +1115,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         }
         let old = self.volume.superblock().total_blocks;
         let room = self.volume.device_blocks();
-        let new = match (blocks, room) {
+        let new = match (blocks.map(u64::from), room) {
             (Some(blocks), Some(room)) if blocks > room => return Err(Status::TooBig),
             (Some(blocks), _) => blocks,
             (None, Some(room)) => room,
@@ -1117,8 +1124,10 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         if new < old {
             return Err(Status::BadRequest);
         }
+        let old32 = blocks32(old)?;
         self.changed()?.resize(new).map_err(status)?;
-        Ok((old, new))
+        // (A size the volume took fits: resize refuses any past the format's.)
+        Ok((old32, blocks32(new)?))
     }
 
     /// Smaller (shrink-1): not bigger, and not while a scrub or a trim
@@ -1126,10 +1135,11 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     fn shrink(&mut self, blocks: u32) -> Result<(u32, u32), Status> {
         self.not_walking()?;
         let old = self.volume.superblock().total_blocks;
-        if blocks > old {
+        if u64::from(blocks) > old {
             return Err(Status::BadRequest);
         }
-        self.changed()?.resize(blocks).map_err(status)?;
+        let old = blocks32(old)?;
+        self.changed()?.resize(u64::from(blocks)).map_err(status)?;
         Ok((old, blocks))
     }
 
@@ -1313,7 +1323,7 @@ pub(crate) mod tests {
     use taajfs::format::BLOCK_SIZE;
     use taajfs::{format_volume, MemDevice};
 
-    const BLOCKS: u32 = 256;
+    const BLOCKS: u64 = 256;
 
     pub(crate) fn fresh() -> DiskStore<MemDevice> {
         let mut device = MemDevice::new(BLOCKS);
@@ -1833,7 +1843,7 @@ pub(crate) mod tests {
         const BLOCK_SIZE: usize = taajfs::format::BLOCK_SIZE;
         let mut s = fresh();
         let free = s.free_blocks();
-        let image = u64::from(BLOCKS) * BLOCK_SIZE as u64;
+        let image = BLOCKS * BLOCK_SIZE as u64;
         assert_eq!(s.truncate("too.img", image + 1), Err(Status::TooBig));
         s.truncate("disk.img", image).unwrap();
         assert_eq!(s.size("disk.img"), Ok(image));

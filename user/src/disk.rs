@@ -528,8 +528,8 @@ impl Region {
         (1 + self.spare.len()).min(wanted)
     }
 
-    fn first_sector(&self, number: u32) -> Result<u64, taajfs::DeviceError> {
-        let first = u64::from(number) * BLOCK_SECTORS;
+    fn first_sector(&self, number: u64) -> Result<u64, taajfs::DeviceError> {
+        let first = number.checked_mul(BLOCK_SECTORS).ok_or(taajfs::DeviceError::new("block past the end of the disk"))?;
         if first + BLOCK_SECTORS > self.sectors {
             return Err(taajfs::DeviceError::new("block past the end of the disk"));
         }
@@ -538,7 +538,7 @@ impl Region {
 
     /// `write_runs`' work (J78), each piece a WRITE_MANY - or with `fua`
     /// a WRITE_MANY_FUA (j115-commit-2, `write_runs_durable`).
-    fn send_runs(&mut self, runs: &[(u32, &[u8])], fua: bool) -> Result<(), taajfs::DeviceError> {
+    fn send_runs(&mut self, runs: &[(u64, &[u8])], fua: bool) -> Result<(), taajfs::DeviceError> {
         const BLOCK: usize = taajfs::format::BLOCK_SIZE;
         let per = self.window.sectors() as usize / BLOCK_SECTORS as usize * BLOCK;
         if per == 0 {
@@ -551,7 +551,7 @@ impl Region {
                 return Err(taajfs::DeviceError::new("a run that is not whole blocks"));
             }
             for (n, part) in buffer.chunks(per).enumerate() {
-                let start = self.piece_start(first + (n * per / BLOCK) as u32, part.len() / BLOCK)?;
+                let start = self.piece_start(first + (n * per / BLOCK) as u64, part.len() / BLOCK)?;
                 pieces.push((start, Piece::Bytes(part)));
             }
         }
@@ -561,7 +561,7 @@ impl Region {
     /// `send_runs` for runs given as the blocks themselves
     /// (`write_block_runs`, fs-bulk-1): each block copied straight into
     /// the window its piece goes in - the one copy of its bytes here.
-    fn send_block_runs(&mut self, runs: &[(u32, &[&taajfs::format::Block])], fua: bool) -> Result<(), taajfs::DeviceError> {
+    fn send_block_runs(&mut self, runs: &[(u64, &[&taajfs::format::Block])], fua: bool) -> Result<(), taajfs::DeviceError> {
         let per = self.window.sectors() as usize / BLOCK_SECTORS as usize;
         if per == 0 {
             return Err(taajfs::DeviceError::new("a window smaller than a block"));
@@ -569,7 +569,7 @@ impl Region {
         let mut pieces = alloc::vec::Vec::new();
         for &(first, blocks) in runs {
             for (n, part) in blocks.chunks(per).enumerate() {
-                let start = self.piece_start(first + (n * per) as u32, part.len())?;
+                let start = self.piece_start(first + (n * per) as u64, part.len())?;
                 pieces.push((start, Piece::Blocks(part)));
             }
         }
@@ -578,7 +578,7 @@ impl Region {
 
     /// The first sector of `blocks` blocks from block `first`, if they
     /// are all on the region.
-    fn piece_start(&self, first: u32, blocks: usize) -> Result<u64, taajfs::DeviceError> {
+    fn piece_start(&self, first: u64, blocks: usize) -> Result<u64, taajfs::DeviceError> {
         let start = self.first_sector(first)?;
         if start + blocks as u64 * BLOCK_SECTORS > self.start + self.sectors {
             return Err(taajfs::DeviceError::new("block past the end of the disk"));
@@ -725,14 +725,15 @@ impl taajfs::BlockDevice for Region {
     /// The disk's, or the partition's, size as found when the volume was
     /// mounted (fstools-1: what `growfs` grows to). A disk grown while
     /// the system runs is seen at the next mount.
-    fn blocks(&mut self) -> Option<u32> {
-        Some(u32::try_from(self.sectors / BLOCK_SECTORS).unwrap_or(u32::MAX))
+    fn blocks(&mut self) -> Option<u64> {
+        // (At most u32::MAX: the format's limit, as before.)
+        Some((self.sectors / BLOCK_SECTORS).min(u64::from(u32::MAX)))
     }
 
-    fn discard(&mut self, first: u32, count: u32) -> Result<(), taajfs::DeviceError> {
+    fn discard(&mut self, first: u64, count: u64) -> Result<(), taajfs::DeviceError> {
         let Some((granularity, max)) = self.discard_info() else { return Ok(()) };
-        let end = u64::from(first) + u64::from(count);
-        if end * BLOCK_SECTORS > self.sectors {
+        let end = first.checked_add(count).and_then(|end| end.checked_mul(BLOCK_SECTORS));
+        if end.is_none_or(|end| end > self.sectors) {
             return Err(taajfs::DeviceError::new("discard past the end of the disk"));
         }
         for (at, sectors) in taajfs::discard_pieces(self.start, BLOCK_SECTORS, first, count, granularity, max) {
@@ -749,7 +750,7 @@ impl taajfs::BlockDevice for Region {
         Ok(())
     }
 
-    fn read_block(&mut self, number: u32, buffer: &mut taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+    fn read_block(&mut self, number: u64, buffer: &mut taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
         let _wait = Wait::start(Wait::READ);
         let first = self.first_sector(number)?;
         self.disk.read_many(&mut self.window, first, BLOCK_SECTORS as u32).map_err(device_error("disk read"))?;
@@ -760,14 +761,14 @@ impl taajfs::BlockDevice for Region {
     /// A run longer than a window: its pieces read with several in
     /// flight at once (J78), as `write_runs` writes them; each copied out
     /// in order as its answer comes. Every request sent is waited for.
-    fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), taajfs::DeviceError> {
+    fn read_blocks(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), taajfs::DeviceError> {
         let _wait = Wait::start(Wait::READ);
         const BLOCK: usize = taajfs::format::BLOCK_SIZE;
         let per_request = (self.window.sectors() as usize * block::SECTOR / BLOCK).max(1);
         let mut pieces = alloc::vec::Vec::new();
         for (n, part) in buffer.chunks_mut(per_request * BLOCK).enumerate() {
             let blocks = (part.len() / BLOCK) as u32;
-            let start = self.first_sector(first + (n * per_request) as u32)?;
+            let start = self.first_sector(first + (n * per_request) as u64)?;
             if start + u64::from(blocks) * BLOCK_SECTORS > self.start + self.sectors {
                 return Err(taajfs::DeviceError::new("block past the end of the disk"));
             }
@@ -837,7 +838,7 @@ impl taajfs::BlockDevice for Region {
         }
     }
 
-    fn write_block(&mut self, number: u32, buffer: &taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+    fn write_block(&mut self, number: u64, buffer: &taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
         let _wait = Wait::start(Wait::WRITE);
         let first = self.first_sector(number)?;
         self.unflushed = true;
@@ -845,7 +846,7 @@ impl taajfs::BlockDevice for Region {
         self.disk.write_many(&mut self.window, first, BLOCK_SECTORS as u32).map_err(device_error("disk write"))
     }
 
-    fn write_blocks(&mut self, first: u32, buffer: &[u8]) -> Result<(), taajfs::DeviceError> {
+    fn write_blocks(&mut self, first: u64, buffer: &[u8]) -> Result<(), taajfs::DeviceError> {
         self.write_runs(&[(first, buffer)])
     }
 
@@ -857,7 +858,7 @@ impl taajfs::BlockDevice for Region {
     /// Every request sent is waited for before this returns, an error or
     /// not: a window is not reused, nor this returned from, while the
     /// driver may still read it.
-    fn write_runs(&mut self, runs: &[(u32, &[u8])]) -> Result<(), taajfs::DeviceError> {
+    fn write_runs(&mut self, runs: &[(u64, &[u8])]) -> Result<(), taajfs::DeviceError> {
         self.unflushed = true;
         self.send_runs(runs, false)
     }
@@ -878,7 +879,7 @@ impl taajfs::BlockDevice for Region {
     /// commit's order ever relied on (its record names every block, and
     /// a mount takes the slot before if one is missing; or the tree was
     /// made durable before its superblock was sent).
-    fn write_runs_durable(&mut self, runs: &[(u32, &[u8])]) -> Result<(), taajfs::DeviceError> {
+    fn write_runs_durable(&mut self, runs: &[(u64, &[u8])]) -> Result<(), taajfs::DeviceError> {
         if self.unflushed || !self.takes_fua() {
             self.write_runs(runs)?;
             return self.flush();
@@ -905,7 +906,7 @@ impl taajfs::BlockDevice for Region {
     /// they lie straight into the windows (fs-bulk-1): the same requests,
     /// the same order and the same FUA rule, with no buffer of the run's
     /// size made first.
-    fn write_block_runs(&mut self, runs: &[(u32, &[&taajfs::format::Block])], durable: bool) -> Result<(), taajfs::DeviceError> {
+    fn write_block_runs(&mut self, runs: &[(u64, &[&taajfs::format::Block])], durable: bool) -> Result<(), taajfs::DeviceError> {
         if !durable || self.unflushed || !self.takes_fua() {
             self.unflushed = true;
             self.send_block_runs(runs, false)?;

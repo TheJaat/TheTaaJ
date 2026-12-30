@@ -141,7 +141,7 @@ fn main() -> i64 {
         eprintln!("mkvol: {name} holds a TaajFS volume already: not made over it (mnt may have it mounted)");
         return 1;
     }
-    let blocks = (sectors / BLOCK_SECTORS).min(u64::from(taajfs::format::max_blocks(taajfs::format::VERSION_LIMITS)));
+    let blocks = (sectors / BLOCK_SECTORS).min(taajfs::format::max_blocks(taajfs::format::VERSION_LIMITS));
     let what = if asked.recovery {
         "an encrypted TaajFS volume, its key keyd's (keyd-volume), with a recovery key"
     } else {
@@ -218,5 +218,5 @@ fn make_sealed(name: &str, admin: &Keyring, region: Region, device_blocks: u64, 
         println!("mkvol: {name}: the recovery key, shown once and kept nowhere - write it down: {}", hex(&recovery_key));
     }
     crypto::ct::wipe(&mut recovery_key);
-    checked.map(|()| u64::from(total))
+    checked.map(|()| total)
 }
