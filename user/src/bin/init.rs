@@ -3121,6 +3121,11 @@ fn main() -> i64 {
     // on it comes from a holder of that name. Its own channel, beside
     // "init"'s: who sent a message is known by where it came.
     let Ok((carry_requests, carry_requests_out)) = keeper.pair("carry.requests") else { return 2 };
+    // "init.bind" (login-screen-1): start channels bound to a group
+    // (abi::init::BIND), asked by the log-in alone - its own channel, so
+    // that no other holder of "init" (an SSH session's, say) can take the
+    // BOUND_MAX there are.
+    let Ok((bind_requests, bind_requests_out)) = keeper.pair("bind.requests") else { return 2 };
     // "init.services" (K144): the services listed, stopped and started -
     // a channel apart, which the shell gives the `service` program only.
     let Ok((services_in, services_out)) = keeper.pair("services.in") else { return 2 };
@@ -3448,7 +3453,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 187] = [
+    let named: [(&str, Handle); 188] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -3462,6 +3467,7 @@ fn main() -> i64 {
         // Requests to init, and about its services (K144).
         ("shell.requests", shell_requests),
         ("carry.requests", carry_requests_out),
+        ("bind.requests", bind_requests_out),
         ("services.out", services_out),
         ("off.out", off_out),
         ("watch.out", watch_out),
@@ -4571,7 +4577,13 @@ fn main() -> i64 {
     // What a start asking for build-code needs (k261-cargo-2), and the
     // threads such starts are served on.
     let carry = Carry { files: files_out, imaged: imaged_out, code: build_code_out };
-    let mut carrying: Vec<taaj::thread::JoinHandle> = Vec::new();
+    // "init.bind"'s requests, served on a thread of their own: each BIND
+    // is quick, and its channel is then served on a thread of its own
+    // (`serve_bound`) - nothing for init's loop to watch.
+    if taaj::thread::spawn_with(CARRY_STACK, move || serve_binds(launcher, carry, bind_requests)).is_err() {
+        println!("[init] no thread for init.bind: no session can be logged in to");
+    }
+    let mut carrying = Threads::default();
     // When the watchdog next had something to do, as last reckoned.
     let mut due = u64::MAX;
     let mut alive_at = 0;
@@ -5235,7 +5247,7 @@ fn main() -> i64 {
 /// programs holds, CARRY_CODE is ignored: the start is served here as
 /// any other, and does no more work than any other
 /// (`imaged_decide::carry_serving`).
-fn serve_request(launcher: Handle, requests: Handle, carry: Carry, on_carried: bool, carrying: Option<&mut Vec<taaj::thread::JoinHandle>>) {
+fn serve_request(launcher: Handle, requests: Handle, carry: Carry, on_carried: bool, carrying: Option<&mut Threads>) {
     use imaged_decide::{carry_serving, Serving};
     // Room for any message and any number of handles: a request that
     // did not fit would stay at the head of the queue forever.
@@ -5243,28 +5255,22 @@ fn serve_request(launcher: Handle, requests: Handle, carry: Carry, on_carried: b
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else { return };
     let shutting_down = carrying.is_none();
-    let mut threads = carrying;
-    if let Some(threads) = threads.as_deref_mut() {
+    let mut all = carrying;
+    if let Some(all) = all.as_deref_mut() {
         // Those done let go of first: each holds its stack until joined.
-        let mut at = 0;
-        while at < threads.len() {
-            if threads[at].is_finished() {
-                threads.swap_remove(at).join();
-            } else {
-                at += 1;
-            }
-        }
+        join_finished(&mut all.carrying);
     }
+    let threads = all.map(|all| &mut all.carrying);
     let run = abi::init::Run::decode(&message[..n]);
     let asks = run.as_ref().is_some_and(|run| run.carries_code());
     let free = threads.as_deref().is_some_and(|threads| threads.len() < CARRY_THREADS_MAX);
     match carry_serving(asks, on_carried, free, shutting_down) {
-        Serving::Here => start_program(launcher, requests, &message[..n], &handles[..count], carry, on_carried),
+        Serving::Here => start_program(launcher, requests, &message[..n], &handles[..count], carry, on_carried, None),
         Serving::Thread => {
             let (asked, given) = (message[..n].to_vec(), handles[..count].to_vec());
             // Not started: the closure is dropped, its copies with it -
             // the handles are numbers there, still held: refused busy.
-            match taaj::thread::spawn_with(CARRY_STACK, move || start_program(launcher, requests, &asked, &given, carry, on_carried)) {
+            match taaj::thread::spawn_with(CARRY_STACK, move || start_program(launcher, requests, &asked, &given, carry, on_carried, None)) {
                 Ok(thread) => {
                     if let Some(threads) = threads {
                         threads.push(thread);
@@ -5304,6 +5310,151 @@ fn refuse_busy(replies_apart: bool, handles: &[Handle]) {
     }
 }
 
+/// The threads `serve_request` serves on: starts asking for build-code
+/// (CARRY_THREADS_MAX at most).
+#[derive(Default)]
+struct Threads {
+    carrying: Vec<taaj::thread::JoinHandle>,
+}
+
+/// The threads of `threads` that have ended, joined: each holds its
+/// stack until then.
+fn join_finished(threads: &mut Vec<taaj::thread::JoinHandle>) {
+    let mut at = 0;
+    while at < threads.len() {
+        if threads[at].is_finished() {
+            threads.swap_remove(at).join();
+        } else {
+            at += 1;
+        }
+    }
+}
+
+/// "init.bind"'s requests (login-screen-1), on a thread of their own for
+/// init's life: each a BIND (`bind`); anything else let go of,
+/// unanswered. Only the log-in holds the name.
+fn serve_binds(launcher: Handle, carry: Carry, requests: Handle) {
+    let mut bound: Vec<taaj::thread::JoinHandle> = Vec::new();
+    // Room for any message: one that did not fit would stay at the head
+    // of the queue for ever.
+    let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    loop {
+        let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else { return };
+        join_finished(&mut bound);
+        if &message[..n] == abi::init::BIND {
+            bind(launcher, carry, &handles[..count], &mut bound);
+        } else {
+            for &handle in &handles[..count] {
+                let _ = taaj::close(handle);
+            }
+        }
+    }
+}
+
+/// abi::init::BIND (login-screen-1): `handles`, a group and the asker's
+/// reply channel. A start channel bound to the group, and its control
+/// channel, made and sent back, the channel served on a thread of its
+/// own (`serve_bound`), listed in `bound` (BOUND_MAX at most).
+fn bind(launcher: Handle, carry: Carry, handles: &[Handle], bound: &mut Vec<taaj::thread::JoinHandle>) {
+    let close = |handles: &[Handle]| {
+        for &handle in handles {
+            let _ = taaj::close(handle);
+        }
+    };
+    let &[group, reply] = handles else {
+        // Nothing to answer on: let go of, unanswered (as `refuse_busy`).
+        close(handles);
+        return;
+    };
+    let refuse = |why: &[u8]| {
+        let _ = taaj::send(reply, why, &[]);
+        close(&[group, reply]);
+    };
+    if bound.len() >= abi::init::BOUND_MAX {
+        return refuse(b"error: no channel can be bound now");
+    }
+    // A group, or nothing bound (WITHIN answers WrongType for anything else).
+    if taaj::job_terminal_within(group, group) != Ok(true) {
+        return refuse(b"error: not a group");
+    }
+    let Ok((starts, starts_any)) = taaj::channel_create() else { return refuse(b"error: out of memory") };
+    // The session's end sends only (the registry gives nothing that can
+    // receive): no program reads another's start.
+    let starts_out = taaj::duplicate(starts_any, SEND | DUPLICATE | TRANSFER);
+    let _ = taaj::close(starts_any);
+    let Ok(starts_out) = starts_out else {
+        let _ = taaj::close(starts);
+        return refuse(b"error: out of memory");
+    };
+    let Ok((control, control_out)) = taaj::channel_create() else {
+        close(&[starts, starts_out]);
+        return refuse(b"error: out of memory");
+    };
+    // Served before it is handed over: a thread that cannot be had is
+    // said, and nothing is bound.
+    match taaj::thread::spawn_with(CARRY_STACK, move || serve_bound(launcher, carry, group, starts, control)) {
+        Ok(thread) => bound.push(thread),
+        Err(_) => {
+            close(&[starts, starts_out, control, control_out]);
+            return refuse(b"error: no thread to serve it on");
+        }
+    }
+    // Not taken (the asker gone): both ends closed, and the thread,
+    // seeing the control channel closed, ends at once.
+    if taaj::send(reply, abi::init::BOUND, &[starts_out, control_out]).is_err() {
+        close(&[starts_out, control_out]);
+    }
+    let _ = taaj::close(reply);
+}
+
+/// One bound start channel's thread (`bind`): its starts served
+/// (`start_program`, in `group`) until SEAL comes on `control`, or
+/// `control` closes; then every start still waiting let go of, and the
+/// channel closed - SEALED answered if asked. Also ended when nobody
+/// holds the start channel any more.
+fn serve_bound(launcher: Handle, carry: Carry, group: Handle, starts: Handle, control: Handle) {
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let close = |handles: &[Handle]| {
+        for &handle in handles {
+            let _ = taaj::close(handle);
+        }
+    };
+    loop {
+        // The control channel first, so a SEAL is never behind a start.
+        match taaj::object_wait_until(&[control, starts], u64::MAX) {
+            Ok(Some(1)) => {
+                let Ok((n, count)) = taaj::receive(starts, &mut message, &mut handles) else { break };
+                let (asked, given) = (&message[..n], &handles[..count]);
+                // A reply channel of its own, or let go of unanswered.
+                match abi::init::Run::decode(asked) {
+                    Some(run) if run.replies_apart() => start_program(launcher, starts, asked, given, carry, false, Some(group)),
+                    _ => close(given),
+                }
+            }
+            _ => break,
+        }
+    }
+    // Sealed (or the log-in gone, or nobody to start anything): what
+    // still waits, let go of, then the channel closed - a later start is
+    // refused by the kernel (its send to a closed channel).
+    while matches!(taaj::poll(&[starts]), Ok(Some(_))) {
+        let Ok((_, count)) = taaj::receive(starts, &mut message, &mut handles) else { break };
+        close(&handles[..count]);
+    }
+    let _ = taaj::close(starts);
+    let _ = taaj::close(group);
+    // SEALED, if SEAL was asked (and not merely the channel closed).
+    if let Ok((n, count)) = taaj::receive(control, &mut message, &mut handles) {
+        close(&handles[..count]);
+        if &message[..n] == abi::init::SEAL {
+            let _ = taaj::send(control, abi::init::SEALED, &[]);
+        }
+    }
+    let _ = taaj::close(control);
+}
+
 /// The most starts asking for build-code served at once on threads of
 /// their own (`serve_request`): cargo starts rustc once per job.
 const CARRY_THREADS_MAX: usize = 8;
@@ -5312,7 +5463,9 @@ const CARRY_THREADS_MAX: usize = 8;
 const CARRY_STACK: usize = 256 * 1024;
 
 /// One request from `serve_request`: `message`, with `handles`.
-fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[Handle], carry: Carry, on_carried: bool) {
+/// `bound`: asked on a channel bound to that group (abi::init::BIND,
+/// `serve_bound`) - started in it, or in a group inside it, or not at all.
+fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[Handle], carry: Carry, on_carried: bool, bound: Option<Handle>) {
     use abi::init::{Run, BUILT_IN, IMAGE};
     use abi::startup::{ARGUMENTS, CODE, DESCRIPTORS, DIRECTORY, HANDLES, KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
     let (n, count) = (message.len(), handles.len());
@@ -5353,6 +5506,12 @@ fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[
             // stopped, and with a reply channel of the asker's own (the
             // third review).
             && (!carries(run) || imaged_decide::carried_request_ok(run.what() == IMAGE, run.is_exec(), run.stopped(), run.replies_apart()))
+            // On carried.build-code's channel a start names its group
+            // (login-screen-1): one without would go in a group of its
+            // own among the sessions', outside the session that asked -
+            // which a log off then could not end. An exec's next self
+            // goes beside its asker.
+            && (!on_carried || run.has_group() || run.is_exec())
             && count
                 == usize::from(run.what() == IMAGE)
                     + (flags & HANDLES).count_ones() as usize
@@ -5363,7 +5522,11 @@ fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[
     });
     let Some(run) = run else {
         close(&handles[..count]);
-        let _ = taaj::send(requests, b"error: unknown request", &[]);
+        // Never on a bound channel, which everyone it is given to shares
+        // and nobody reads (`serve_bound`).
+        if bound.is_none() {
+            let _ = taaj::send(requests, b"error: unknown request", &[]);
+        }
         return;
     };
     // Where the reply goes: back on the shared channel, or on the
@@ -5407,6 +5570,28 @@ fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[
     let (passed, asked_group) = match passed.split_last() {
         Some((&group, rest)) if run.has_group() => (rest, Some(group)),
         _ => (passed, None),
+    };
+    // Asked on a bound channel (abi::init::BIND, login-screen-1): the
+    // group named must be inside the bound one; none named, the bound
+    // one (a copy, as a start with GROUP passes it) - never a group of
+    // its own among the sessions', outside it. An exec's next self goes
+    // beside its asker, which is inside.
+    let asked_group = match bound {
+        None => asked_group,
+        Some(bound) => {
+            let taken = match asked_group {
+                Some(group) => (taaj::job_terminal_within(group, bound) == Ok(true)).then_some(group),
+                None if run.is_exec() => None,
+                None => taaj::duplicate(bound, DUPLICATE | TRANSFER).ok(),
+            };
+            if taken.is_none() && !(asked_group.is_none() && run.is_exec()) {
+                close(passed);
+                close(image.iter().chain(&asked_group).copied().collect::<Vec<_>>().as_slice());
+                reply(b"error: not in the group this channel starts in", &[]);
+                return;
+            }
+            taken
+        }
     };
     // Started stopped (abi::init::STOPPED, for a debugger: K262) only
     // for an asker with a reply channel of its own - the process handle,
@@ -5870,9 +6055,44 @@ fn let_go_of_hold(keeper: &Keeper, service: &str, hold: Option<Handle>) {
         }
     }
     for held in keeper.list(&alloc::format!("held.{service}.")) {
+        // A session kept there (login-screen-1: the log-in keeps its
+        // session's group, with KILL, as "session" in its hold from before
+        // anything is started in it until it counts none) is sealed and
+        // its processes ended: it must not run on with nobody to log it
+        // off. Only that entry: what other services keep is let go of.
+        if held == alloc::format!("held.{service}.{SESSION_HELD}") {
+            if let Some((_, handles)) = keeper.take(&held) {
+                for handle in handles {
+                    end_group(service, handle);
+                    let _ = taaj::close(handle);
+                }
+            }
+        }
         keeper.forget(&held);
     }
 }
+
+/// `handle`, if it is a group of processes held with KILL: sealed, and
+/// SIGKILL to all of it until none is left (`let_go_of_hold`). The kernel
+/// ends a killed process the next time it would run, so a few looks are
+/// enough; past them, said, and on.
+fn end_group(service: &str, handle: Handle) {
+    for _ in 0..GROUP_END_LOOKS {
+        match taaj::job_terminal_seal(handle) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => taaj::sleep(1),
+        }
+    }
+    println!("[init] a group {service} kept still has processes after it was sealed and killed");
+}
+
+/// The name a log-in keeps its session's group under in its hold
+/// (login-screen-1; login.rs's SESSION_KEPT): sealed and ended by
+/// `let_go_of_hold`.
+const SESSION_HELD: &str = "session";
+
+/// How many times `end_group` looks, a tick apart.
+const GROUP_END_LOOKS: u32 = 100;
 
 /// Answers one request on a service's hold (K146): what it keeps there
 /// is kept with keeper, as "held.SERVICE.NAME", so that it outlives an
