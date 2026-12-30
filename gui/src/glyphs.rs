@@ -34,6 +34,20 @@ use ttf::{rasterise_with, CharMap, Font, Glyph, Render};
 
 /// Glyphs kept, drawn once each: a screen of text uses a few hundred.
 const KEEP: usize = 512;
+/// `Glyphs::places`' slots: twice KEEP, so that few glyphs share one.
+const PLACES: usize = 1024;
+const _: () = assert!(KEEP < u16::MAX as usize);
+
+/// A glyph's slot in `Glyphs::places`: its font, glyph and size hashed
+/// (FNV-1a).
+fn place_of(font: usize, glyph: u16, size: u32) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for word in [font as u64, u64::from(glyph), u64::from(size)] {
+        hash ^= word;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    (hash ^ (hash >> 32)) as usize % PLACES
+}
 
 /// While the disk's fonts cannot be listed, how many characters go
 /// without before they are asked for again.
@@ -116,6 +130,15 @@ pub struct Glyphs {
     /// RETRY of them it is asked again.
     misses: u32,
     kept: Vec<Kept>,
+    /// Where in `kept` a glyph was put, by its key's hash (gui-fast-1):
+    /// the place plus one, 0 for none - a glyph found in one look, not by
+    /// going through up to KEEP of them for every one drawn. A place
+    /// another glyph took since is told by its key, and then `kept` is
+    /// gone through as before.
+    places: Box<[u16; PLACES]>,
+    /// Where the next glyph kept goes once `kept` is full: the oldest
+    /// is replaced (it was taken out, and every one after it moved down).
+    next: usize,
     /// Pixels per em of the built-in fonts: the bitmap font's capitals
     /// are 7 font pixels tall, DejaVu's 0.729 em - so 9.6 pixels per em
     /// for each font pixel.
@@ -254,7 +277,7 @@ impl Glyphs {
     pub fn new(scale: usize) -> Option<Glyphs> {
         let built_in = vec![Font::parse(ttf::embedded::MONO)?, Font::parse(ttf::embedded::SANS)?];
         let scale = scale.max(1) as u32;
-        Some(Glyphs { built_in, disk: Vec::new(), files: None, looked: false, misses: 0, kept: Vec::new(), size: (scale * 96 + 5) / 10, baseline: 7 * scale as i32, ascii: false, bold: false, italic: false, render: Render::DEFAULT, styles: [Styled::Unwanted, Styled::Unwanted, Styled::Unwanted] })
+        Some(Glyphs { built_in, disk: Vec::new(), files: None, looked: false, misses: 0, kept: Vec::new(), places: Box::new([0; PLACES]), next: 0, size: (scale * 96 + 5) / 10, baseline: 7 * scale as i32, ascii: false, bold: false, italic: false, render: Render::DEFAULT, styles: [Styled::Unwanted, Styled::Unwanted, Styled::Unwanted] })
     }
 
     /// Back to the bitmap font's cells at `scale` (`new`'s size and
@@ -308,6 +331,8 @@ impl Glyphs {
         if render != self.render {
             self.render = render;
             self.kept.clear();
+            self.places.fill(0);
+            self.next = 0;
         }
     }
 
@@ -517,18 +542,26 @@ impl Glyphs {
 
     /// Glyph `glyph` of font `n`, drawn at `size`: kept.
     fn image(&mut self, n: usize, glyph: u16, size: u32) -> Option<&Glyph> {
-        let at = match self.kept.iter().position(|k| k.font == n && k.glyph == glyph && k.size == size) {
+        let is = |k: &Kept| k.font == n && k.glyph == glyph && k.size == size;
+        let hash = place_of(n, glyph, size);
+        let hinted = usize::from(self.places[hash]).checked_sub(1).filter(|&at| self.kept.get(at).is_some_and(is));
+        let at = match hinted.or_else(|| self.kept.iter().position(is)) {
             Some(at) => at,
             None => {
                 let render = self.render;
                 let drawn = self.font(n).and_then(|font| rasterise_with(font, glyph, size, render));
-                if self.kept.len() >= KEEP {
-                    self.kept.remove(0);
+                if self.kept.len() < KEEP {
+                    self.kept.push(Kept { font: n, glyph, size, drawn });
+                    self.kept.len() - 1
+                } else {
+                    let at = self.next;
+                    self.next = (self.next + 1) % KEEP;
+                    self.kept[at] = Kept { font: n, glyph, size, drawn };
+                    at
                 }
-                self.kept.push(Kept { font: n, glyph, size, drawn });
-                self.kept.len() - 1
             }
         };
+        self.places[hash] = at as u16 + 1;
         self.kept[at].drawn.as_ref()
     }
 

@@ -7216,6 +7216,16 @@ composebench64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/compose-bench.sh $(ISO64_IMG) $(COMPOSEBENCH64_LOG).disk $(COMPOSEBENCH64_LOG)
 	@echo "composebench64-test passed"
 
+# The desktop's frames (gui-fast-1): a terminal scrolling 20000 lines,
+# each frame timed; an editor's first frame, its pages and letters from
+# key to frame; calc from the menu's start to its first frame. Not part
+# of test64: a measurement (tools/guibench.sh), as deskbench64-test.
+GUIBENCH64_LOG = $(BUILD_DIR)/guibench64.log
+guibench64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(GUIBENCH64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) KERNEL64_DIR=$(KERNEL64_DIR) tools/guibench.sh $(ISO64_IMG) $(GUIBENCH64_LOG).disk $(GUIBENCH64_LOG)
+	@echo "guibench64-test passed"
+
 gui64-test: iso64 cprogs64 taajui64 tfstool-rs
 	@# A test disk (TEST_DISK_BLOCKS, 32 MiB since night-c1): the input
 	@# method, gldemo, browse, clock and calendar (APP_PROGRAMS, about
