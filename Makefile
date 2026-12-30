@@ -6689,6 +6689,17 @@ hwcrypto64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/hwcrypto-test.sh x86_64 $(ISO64_IMG) $(HWCRYPTO64_LOG).disk $(HWCRYPTO64_LOG)
 	@echo "hwcrypto64-test passed"
 
+# The crypto crate's speed on TheTaaJ (crypto-fast-1): cryptobench under
+# KVM with the host's CPU, both on the CPU's instructions and forced
+# portable; the rows in build/cryptobench64.log.rows. Numbers to put beside
+# the host's (crypto/examples/cryptobench.rs) and `openssl speed`, not a
+# test.
+CRYPTOBENCH64_LOG = $(BUILD_DIR)/cryptobench64.log
+.PHONY: cryptobench64
+cryptobench64: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(CRYPTOBENCH64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),cryptobench)
+	@TAAJ_CPU=$${TAAJ_CPU:-host} tools/cryptobench-guest.sh $(ISO64_IMG) $(CRYPTOBENCH64_LOG).disk $(CRYPTOBENCH64_LOG)
+
 aarch64-hwcrypto-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64

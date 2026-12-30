@@ -49,6 +49,7 @@ extern crate alloc;
 
 pub mod aes;
 pub mod argon2;
+pub mod bench;
 #[cfg(feature = "audited")]
 #[allow(unsafe_code)]
 pub mod audited;
@@ -65,6 +66,7 @@ pub mod cmac;
 pub mod ct;
 pub mod ecdsa;
 pub mod ed25519;
+mod ed25519_table;
 mod field25519;
 pub mod gcm;
 pub mod hkdf;

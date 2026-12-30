@@ -301,6 +301,18 @@ fn suite<S: Suite>(budget: Duration, name: &str) {
         let mut data = message;
         sink ^= S::aes_gcm_seal(key, &[1; 12], b"ad", &mut data).map_or(0, |t| t[0]);
     });
+    // Over 1 KiB too: past 64 bytes, whole groups of blocks go to the
+    // CPU's vector routines (AVX2 or Neon ChaCha20, 8-block AES-GCM;
+    // crypto-fast-1), which 64 bytes do not reach.
+    let long = [7u8; 1024];
+    measure("ChaCha20-Poly1305 seal over 1 KiB, the key (crypto-fast-1)", name, budget, |key| {
+        let mut data = long;
+        sink ^= S::chacha20poly1305_seal(key, &[1; 12], b"ad", &mut data)[0];
+    });
+    measure("AES-256-GCM seal over 1 KiB, the key (crypto-fast-1)", name, budget, |key| {
+        let mut data = long;
+        sink ^= S::aes_gcm_seal(key, &[1; 12], b"ad", &mut data).map_or(0, |t| t[0]);
+    });
     measure("X25519, the scalar", name, budget, |scalar| sink ^= S::x25519(scalar, &[9; 32])[0]);
     measure("Ed25519 sign, the seed", name, budget, |seed| sink ^= S::ed25519_sign(seed, &message)[0]);
     // P-256 (k180-1). A scalar of zeros is refused at once, which would

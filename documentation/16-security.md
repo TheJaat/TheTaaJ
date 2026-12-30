@@ -1229,7 +1229,7 @@ The whole crate starts with `#![deny(unsafe_code)]`: `unsafe` is a compile error
 
 ChaCha20's heart is the **quarter round**: four additions, four XORs, four rotations. Twenty rounds of these, on a 4x4 grid of 32-bit words, make a 64-byte block of key stream:
 
-`crypto/src/chacha20.rs:10-19`
+`crypto/src/chacha20.rs:15-24`
 
 ```rust
 fn quarter(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
@@ -1284,7 +1284,18 @@ Other design choices recorded in entry 189:
 - **AES computes its S-box** (the inverse in GF(2^8) as x^254, then the affine map) instead of looking it up in a table, because a table lookup's address depends on the key and the cache remembers it (Bernstein showed in 2005 that this gives AES keys away). It is much slower: a few hundred operations per S-box use instead of one load.
 - **GHASH multiplies bit by bit with masks**, not with the usual 4-bit tables indexed by a secret.
 - **Ed25519 is strict**: S must be below the group order L (otherwise S + L would also verify: a **malleable** signature), the public key must be a canonical point, and R is compared byte for byte. The signing nonce comes from the key and the message, never from a random generator: one nonce used for two signatures gives the key away (how the PS3's key was found).
-- **Simple over fast**: field elements as 5 limbs of 51 bits, inversion by exponentiation, scalar reduction one bit at a time.
+- **Simple over fast**, at first: field elements as 5 limbs of 51 bits, inversion by exponentiation, scalar reduction one bit at a time.
+
+Entry crypto-fast-1 made it fast without weakening anything; the portable code above stays as the fallback, and the tests run both:
+
+- **On the CPU's instructions where it has them**, found at run time (CPUID on x86-64, the HWCAP bits on AArch64): AES-GCM with AES-NI and PCLMULQDQ, eight blocks at a time, or VAES and VPCLMULQDQ on 256-bit registers where the CPU has those; AArch64's AES and PMULL; ChaCha20 eight blocks at a time on AVX2, four on Neon. These instructions take the same time whatever the data. `TAAJ_CRYPTO_HW=portable` (or `hw::set_portable`) forces the portable code, so both paths can be tested on one CPU.
+- **Ed25519** multiplies by the base point with a table of its multiples (ref10's way): every lookup reads all eight entries and keeps one with masks, so the address does not depend on the secret. Verifying uses a variable-time double multiplication, which is fine: everything in it is public.
+- **Field inversion** uses ref10's addition chain, with squarings of their own. **Scalar reduction** uses Barrett's method (HAC 14.42): no branches, checked against the old bit-by-bit code by a test.
+- **Poly1305** works on 64-bit words (130 bits in three words), as OpenSSL does.
+
+The crate is built at `opt-level = 3` on TheTaaJ, unlike the rest of the programs, which are built small ("s"): at "s", X25519 and Ed25519 ran at half the speed or less.
+
+`cryptobench` times each algorithm, on the host (`cd crypto && cargo run --release --example cryptobench`) and on TheTaaJ (`make cryptobench64`); the journal entry puts the numbers beside `openssl speed`.
 
 **How it is checked**, all in `cargo test` on the host:
 
@@ -1306,7 +1317,7 @@ From entry 189:
 | GHASH | Bit by bit, with masks | 4-bit tables indexed by H, a secret |
 | Order in `open` | Tag first, then decrypt | Decrypt then check: unchecked plaintext would exist, if only briefly |
 | Ed25519 nonce | From key and message (RFC 8032) | Random: a repeated nonce gives the key away |
-| Scalar reduction | One bit at a time from the top | Barrett reduction: faster, "but would leave more to get wrong" |
+| Scalar reduction | One bit at a time from the top; Barrett since crypto-fast-1, tested against the bit-by-bit way | Barrett at first: faster, "but would leave more to get wrong" |
 | Where the C names live | In libc (`#include <taaj/crypto.h>`) | A separate C library: libc already links the crate |
 
 ### See it work
@@ -1565,7 +1576,7 @@ Rust notes: `a.iter().zip(b)` walks two slices side by side; `fold(0u8, |d, (x, 
 
 The masked swap used by X25519's ladder:
 
-`crypto/src/field25519.rs:184-191`
+`crypto/src/field25519.rs:231-238`
 
 ```rust
     pub(crate) fn swap(bit: u64, a: &mut Fe, b: &mut Fe) {

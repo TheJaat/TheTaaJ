@@ -4,6 +4,11 @@
 //! nothing to time); the data is xored with it. The kernel's random
 //! generator is the same function (TheKernel's `chacha.rs`); this is the
 //! library's own, for programs.
+//!
+//! Where the CPU has the vector registers for it (crate::hw:
+//! AVX2, Neon), whole runs of 8 (4) blocks go through the vector routine,
+//! which makes the same key stream; the rest, and every block when
+//! `hw::set_portable(true)`, here a block at a time (crypto-fast-1).
 
 const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]; // "expand 32-byte k"
 
@@ -18,6 +23,40 @@ fn quarter(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
     s[b] = (s[b] ^ s[c]).rotate_left(7);
 }
 
+/// A block's 16 input words: the constants, the key, the counter and
+/// the nonce.
+fn input(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u32; 16] {
+    let mut input = [0u32; 16];
+    input[..4].copy_from_slice(&CONSTANTS);
+    for (word, bytes) in input[4..12].iter_mut().zip(key.chunks_exact(4)) {
+        *word = u32::from_le_bytes(bytes.try_into().expect("four bytes"));
+    }
+    input[12] = counter;
+    for (word, bytes) in input[13..].iter_mut().zip(nonce.chunks_exact(4)) {
+        *word = u32::from_le_bytes(bytes.try_into().expect("four bytes"));
+    }
+    input
+}
+
+/// Xors the key stream of blocks `counter` on into the longest start of
+/// `data` the vector routine takes - at most `limit` blocks - and says
+/// how many blocks that was (0: none, or no routine on this CPU).
+#[allow(unused_variables)]
+fn vector_run(key: &[u8; 32], nonce: &[u8; 12], counter: u32, data: &mut [u8], limit: u64) -> usize {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if crate::hw::chacha() {
+        let step = crate::hw::CHACHA_BLOCKS;
+        let blocks = ((data.len() / 64) as u64).min(limit) as usize / step * step;
+        if blocks > 0 {
+            let mut state = input(key, nonce, counter);
+            crate::hw::chacha20_xor(&state, &mut data[..blocks * 64]);
+            crate::ct::wipe_value(&mut state, [0; 16]);
+        }
+        return blocks;
+    }
+    0
+}
+
 /// One 64-byte block of key stream.
 pub fn block(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u8; 64] {
     let mut out = [0u8; 64];
@@ -28,15 +67,7 @@ pub fn block(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u8; 64] {
 /// The same, into `out`: no copy of it is returned through the stack,
 /// and the working state - which holds the key - is wiped (K179).
 pub fn block_into(key: &[u8; 32], nonce: &[u8; 12], counter: u32, out: &mut [u8; 64]) {
-    let mut input = [0u32; 16];
-    input[..4].copy_from_slice(&CONSTANTS);
-    for (word, bytes) in input[4..12].iter_mut().zip(key.chunks_exact(4)) {
-        *word = u32::from_le_bytes(bytes.try_into().expect("four bytes"));
-    }
-    input[12] = counter;
-    for (word, bytes) in input[13..].iter_mut().zip(nonce.chunks_exact(4)) {
-        *word = u32::from_le_bytes(bytes.try_into().expect("four bytes"));
-    }
+    let mut input = input(key, nonce, counter);
     let mut s = input;
     for _ in 0..10 {
         quarter(&mut s, 0, 4, 8, 12);
@@ -58,6 +89,9 @@ pub fn block_into(key: &[u8; 32], nonce: &[u8; 12], counter: u32, out: &mut [u8;
 /// Encrypts or decrypts `data` in place (the same thing: an xor), from
 /// block `counter` on.
 pub fn xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, data: &mut [u8]) {
+    // The routine's counter wraps at 2^32 as this one's does.
+    let done = vector_run(key, nonce, counter, data, u64::MAX);
+    let (counter, data) = (counter.wrapping_add(done as u32), &mut data[done * 64..]);
     for (n, chunk) in data.chunks_mut(64).enumerate() {
         let mut stream = [0u8; 64];
         block_into(key, nonce, counter.wrapping_add(n as u32), &mut stream);
@@ -78,6 +112,12 @@ pub fn xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, data: &mut [u8]) {
 pub fn xor_djb(key: &[u8; 32], nonce: &[u8; 8], counter: u64, data: &mut [u8]) {
     let mut wide = [0u8; 12];
     wide[4..].copy_from_slice(nonce);
+    // The vector routine's counter does not carry into word 13: it runs
+    // only up to where the low half would wrap; the rest is done here.
+    wide[..4].copy_from_slice(&((counter >> 32) as u32).to_le_bytes());
+    let until_wrap = (1u64 << 32) - u64::from(counter as u32);
+    let done = vector_run(key, &wide, counter as u32, data, until_wrap);
+    let (counter, data) = (counter.wrapping_add(done as u64), &mut data[done * 64..]);
     for (n, chunk) in data.chunks_mut(64).enumerate() {
         let at = counter.wrapping_add(n as u64);
         wide[..4].copy_from_slice(&((at >> 32) as u32).to_le_bytes());

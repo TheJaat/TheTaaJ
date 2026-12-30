@@ -10,7 +10,8 @@
 //! key sizes in runs of 0 to 12 blocks (the routines' four-at-a-time and
 //! one-at-a-time paths) and back, AES-GCM at every length to 99 and
 //! longer ones at every byte offset, SHA-256, SHA-384 and SHA-512 in
-//! pieces, and HMAC, CMAC and the key wrap built on them. Known answers
+//! pieces, ChaCha20 on the vector registers (AVX2, Neon; crypto-fast-1)
+//! and the AEAD on it, and HMAC, CMAC and the key wrap built on them. Known answers
 //! (FIPS 197 and 180-2) too. Inputs from a SplitMix64 of SEED (random
 //! if not given: said, so a failure can be run again).
 //!
@@ -32,6 +33,7 @@ use crypto::aes::Aes;
 use crypto::gcm::AesGcm;
 use crypto::hw::{features, offered, set_portable, Features};
 use crypto::sha2::{Sha256, Sha512};
+use crypto::Suite;
 use taaj::println;
 
 taaj::program!(main);
@@ -164,16 +166,22 @@ fn main() -> i64 {
     for round in 0..150 {
         let size = [16, 24, 32][r.below(3)];
         let key = r.bytes(size);
-        let nonce_length = if r.below(8) == 0 { 1 + r.below(40) } else { 12 };
+        // Long nonces and AADs too: GHASH's eight-block routine over them
+        // (crypto-fast-1).
+        let nonce_length = match r.below(16) {
+            0 => 1 + r.below(300),
+            1 | 2 => 1 + r.below(40),
+            _ => 12,
+        };
         let nonce = r.bytes(nonce_length);
-        let aad_length = r.below(70);
+        let aad_length = if r.below(8) == 0 { r.below(600) } else { r.below(70) };
         let aad = r.bytes(aad_length);
         let length = if round < 100 { round } else { r.below(3000) };
         let offset = r.below(16);
         let buffer = r.bytes(offset + length);
         let flip = r.below(4) == 0 && length > 0;
         let at = r.below(length.max(1));
-        let used = checks.both("AES-GCM: the CPU's answer differs", |f| f.aes && f.clmul, |checks| {
+        let seal = |checks: &mut Checks| {
             let gcm = AesGcm::new(&key).expect("a key");
             let mut data = buffer.clone();
             let Ok(tag) = gcm.seal(&nonce, &aad, &mut data[offset..]) else {
@@ -189,8 +197,50 @@ fn main() -> i64 {
                 checks.check(opened && data[offset..] == buffer[offset..], "AES-GCM: did not open what it sealed");
             }
             (sealed, tag)
-        });
+        };
+        let used = checks.both("AES-GCM: the CPU's answer differs", |f| f.aes && f.clmul, seal);
+        // Where the CPU has VAES and VPCLMULQDQ, the 128-bit routines too
+        // (crypto-fast-1).
+        if used && offered.wide {
+            crypto::hw::set_narrow(true);
+            checks.check(!features().wide, "the narrow knob did not take the wide routines away");
+            checks.both("AES-GCM, 128-bit routines: the CPU's answer differs", |f| f.aes && f.clmul, seal);
+            crypto::hw::set_narrow(false);
+        }
         ran.push(("AES-GCM", used));
+    }
+
+    // ChaCha20 on the vector registers (crypto-fast-1: AVX2's eight
+    // blocks, Neon's four) against the portable code: every length to 600
+    // (whole groups, then a tail), counters that wrap at 2^32 inside a
+    // group, Bernstein's 64-bit counter across its low half's wrap, and
+    // ChaCha20-Poly1305 with its tag.
+    for round in 0..250 {
+        let key: [u8; 32] = r.bytes(32).try_into().expect("32 bytes");
+        let nonce: [u8; 12] = r.bytes(12).try_into().expect("12 bytes");
+        let counter = match round % 3 {
+            0 => r.next() as u32,
+            1 => u32::MAX - r.below(9) as u32,
+            _ => 1,
+        };
+        let length = if round < 200 { round * 3 } else { r.below(4000) };
+        let offset = r.below(16);
+        let buffer = r.bytes(offset + length);
+        let wide_counter = (r.next() << 32) | u64::from(u32::MAX - r.below(20) as u32);
+        let used = checks.both("ChaCha20: the CPU's answer differs", |f| f.chacha, |checks| {
+            let mut data = buffer.clone();
+            crypto::chacha20::xor(&key, &nonce, counter, &mut data[offset..]);
+            let mut djb = buffer.clone();
+            let short: [u8; 8] = nonce[..8].try_into().expect("8 bytes");
+            crypto::Ours::chacha20_djb_xor(&key, &short, wide_counter, &mut djb[offset..]);
+            let mut sealed = buffer[offset..].to_vec();
+            let tag = crypto::Ours::chacha20poly1305_seal(&key, &nonce, &nonce[..length % 12], &mut sealed);
+            let mut opened = sealed.clone();
+            let ok = crypto::Ours::chacha20poly1305_open(&key, &nonce, &nonce[..length % 12], &mut opened, &tag).is_ok();
+            checks.check(ok && opened[..] == buffer[offset..], "ChaCha20-Poly1305: did not open what it sealed");
+            (data, djb, sealed, tag)
+        });
+        ran.push(("ChaCha20", used));
     }
 
     for round in 0..200 {
@@ -246,7 +296,9 @@ fn main() -> i64 {
         ran.push(("CMAC, the key wrap, HMAC", used));
     }
 
-    for name in ["AES", "AES-GCM", "SHA-256", "SHA-512", "CMAC, the key wrap, HMAC"] {
+    println!("[hwcrypto] ChaCha20 on: {}", offered.chacha_engine());
+    println!("[hwcrypto] AES-GCM on: {}", offered.gcm_engine());
+    for name in ["AES", "AES-GCM", "ChaCha20", "SHA-256", "SHA-512", "CMAC, the key wrap, HMAC"] {
         let (cases, used) = ran.iter().filter(|(n, _)| *n == name).fold((0, 0), |(c, u), (_, used)| (c + 1, u + usize::from(*used)));
         if used == 0 {
             println!("[hwcrypto] {name}: {cases} cases, the portable code only (not on this CPU)");
