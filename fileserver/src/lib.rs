@@ -1123,7 +1123,8 @@ pub mod protocol {
     pub fn follows_last(op: u8, number: u64) -> bool {
         match op {
             REMOVE | RENAME | READLINK | SYMLINK | MKDIR | LINK | SOCK_BIND => false,
-            STAT => number == STAT_FOLLOW,
+            // A bit (fs-bulk-1): fsync's STAT_SYNC may come with it.
+            STAT => number & STAT_FOLLOW != 0,
             // open::NOFOLLOW: the last name is looked at itself (IsLink).
             OPEN => number & open::NOFOLLOW == 0,
             _ => true,
@@ -2759,7 +2760,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         protocol::REMOVE => store.remove(name).map(|()| 0),
         protocol::STAT => {
             // `stat`, not `lstat`: the client follows the link (J77).
-            let all = store.stat_all(name, request.number == protocol::STAT_FOLLOW)?;
+            let all = store.stat_all(name, request.number & protocol::STAT_FOLLOW != 0)?;
             Ok(put_stat(out, &all))
         }
         protocol::CHMOD if request.number <= 0o7777 => store.set_mode(name, request.number as u16).map(|()| 0),

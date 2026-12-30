@@ -1543,6 +1543,15 @@ impl Files {
         self.call(protocol::STAT, path, protocol::STAT_SYNC, &[], &mut reply).map(|_| ())
     }
 
+    /// `sync`, a symbolic link the path ends in followed (fs-bulk-1): the
+    /// service that serves what it names is the one asked - rm's sync of
+    /// the directory it removed in, reached through a link to another
+    /// service's.
+    pub fn sync_following(&self, path: &str) -> Result<(), FileError> {
+        let mut reply = MessageBuffer::zeroed();
+        self.call(protocol::STAT, path, protocol::STAT_SYNC | protocol::STAT_FOLLOW, &[], &mut reply).map(|_| ())
+    }
+
     /// As `stat`, but a symbolic link the path ends in is said as itself
     /// (as `lstat`).
     pub fn lstat(&self, path: &str) -> Result<(Kind, u64), FileError> {

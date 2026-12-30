@@ -251,6 +251,34 @@ pub trait BlockDevice {
         self.flush()
     }
 
+    /// Runs of blocks given as the blocks themselves, wherever each lies
+    /// (a cache's slots): written as `write_runs` - or, with `durable`,
+    /// `write_runs_durable` - writes them. The default puts each run's
+    /// blocks side by side first, in one buffer of its size, and writes
+    /// that. A device that copies the bytes anyway on their way to the
+    /// disk (a driver's window) copies each block there instead
+    /// (fs-bulk-1): one copy of a commit's blocks fewer, and no memory
+    /// taken - touched for the first time, on TheTaaJ a fault a page -
+    /// for the buffers.
+    fn write_block_runs(&mut self, runs: &[(u32, &[&Block])], durable: bool) -> Result<(), DeviceError> {
+        let owned: Vec<(u32, Vec<u8>)> = runs
+            .iter()
+            .map(|&(first, blocks)| {
+                let mut bytes = Vec::with_capacity(blocks.len() * core::mem::size_of::<Block>());
+                for block in blocks {
+                    bytes.extend_from_slice(&block[..]);
+                }
+                (first, bytes)
+            })
+            .collect();
+        let views: Vec<(u32, &[u8])> = owned.iter().map(|(first, bytes)| (*first, &bytes[..])).collect();
+        if durable {
+            self.write_runs_durable(&views)
+        } else {
+            self.write_runs(&views)
+        }
+    }
+
     /// Blocks `first` to `first + count - 1` hold nothing anyone will
     /// read again (J117): an SSD may forget them (TRIM, NVMe's
     /// deallocate), an image file may give their space back. After it,

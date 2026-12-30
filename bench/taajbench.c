@@ -386,7 +386,9 @@ static int files(const char *dir)
  * read (open, read 4 KiB, close), readall (open, read 4 KiB, read to
  * the end, close: what cat and fread do), pread (one descriptor, the
  * same 4 KiB read again and again: fs-pages-2), unlink (create and
- * close, then unlink: both timed). Prints how many and the microseconds
+ * close, then unlink: both timed), bigwrite (64 KiB writes to one
+ * file, fsynced and cut back to nothing every 64 MiB: big_write's
+ * pattern, fs-bulk-1). Prints how many and the microseconds
  * each: not a result of the table. */
 static int loop(const char *what, const char *dir, int seconds)
 {
@@ -400,7 +402,13 @@ static int loop(const char *what, const char *dir, int seconds)
     memset(buffer, 'x', SMALL_SIZE);
     int fd = -1;
     struct stat st;
-    if (!strcmp(what, "append")) {
+    int bigwrite = !strcmp(what, "bigwrite");
+    if (bigwrite) {
+        /* The same bytes big_write writes, not zeros. */
+        for (size_t i = 0; i < sizeof big; i++)
+            big[i] = (char)(i * 31 + 7);
+    }
+    if (!strcmp(what, "append") || bigwrite) {
         fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) {
             failed("loop open");
@@ -417,7 +425,7 @@ static int loop(const char *what, const char *dir, int seconds)
         }
         close(made);
     } else if (strcmp(what, "create") && strcmp(what, "unlink")) {
-        printf("taajbench loop: WHAT is append, create, stat, read, readall, pread or unlink\n");
+        printf("taajbench loop: WHAT is append, bigwrite, create, stat, read, readall, pread or unlink\n");
         return 1;
     }
     int reading = -1;
@@ -441,7 +449,11 @@ static int loop(const char *what, const char *dir, int seconds)
     while (at < end) {
         for (int i = 0; i < 64; i++, count++) {
             int ok = 1;
-            if (fd >= 0) {
+            if (fd >= 0 && bigwrite) {
+                ok = write(fd, big, CHUNK) == CHUNK;
+                if (ok && (count + 1) % (BIG_MIB * 16) == 0)
+                    ok = fsync(fd) == 0 && ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0;
+            } else if (fd >= 0) {
                 ok = write(fd, buffer, SMALL_SIZE) == SMALL_SIZE;
                 if (ok && (count + 1) % 1024 == 0)
                     ok = ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0;
