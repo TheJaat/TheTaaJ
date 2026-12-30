@@ -3065,6 +3065,21 @@ users64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/users-test.sh $(ISO64_IMG) $(USERS64_LOG).disk $(USERS64_LOG)
 	@echo "users64-test passed"
 
+# The log-in screen and Log off (K108, login-screen-1): the display's
+# log-in screen, two sessions, Log off by Ctrl+Alt+Delete O and by the
+# menu, every process of the session ended - cstay, built for this test
+# alone, ignores SIGTERM and has a child in a group of its own - and
+# nothing of one user's reaching the next (scripts/login-test.sh: two
+# boots on one disk).
+LOGIN64_LOG = $(BUILD_DIR)/login64.log
+login64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(LOGIN64_LOG).disk)
+	@clang $(TAAJ_CFLAGS) -c $(LIBC_DIR)/programs/cstay.c -o $(C_BIN)/cstay.o
+	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/cstay.o $(LIBC_A) -o $(C_BIN)/cstay
+	$(call sign-disk-for,$(LOGIN64_LOG).disk,cstay=$(C_BIN)/cstay)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/login-test.sh $(ISO64_IMG) $(LOGIN64_LOG).disk $(LOGIN64_LOG) $(C_BIN)/cstay
+	@echo "login64-test passed"
+
 # K109: a system disk encrypted for its users, unlocked at the log-in.
 # The test disk is made on the host as ann's (her slot the first, as
 # `install` makes one): every tfstool and pkgtool line opens it with
