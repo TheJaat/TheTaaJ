@@ -46,16 +46,39 @@ struct Lent {
     mapped: Option<*mut u8>,
 }
 
+/// `Lent`'s buffer, kept from one request to the next (fs-bulk-1): a
+/// 64 KiB write no longer takes 64 KiB from the heap, zeroes it and
+/// gives it back each time - on TheTaaJ fresh pages, each a fault.
+static SPARE: taaj::sync::Mutex<Vec<u8>> = taaj::sync::Mutex::new(Vec::new());
+
 impl Lent {
     /// The object `memory`, or None if its size cannot be had.
     fn new(memory: Handle) -> Option<Lent> {
         let size = usize::try_from(taaj::memory_size(memory).ok()?).ok()?;
-        Some(Lent { memory, size, buffer: Vec::new(), mapped: None })
+        let buffer = core::mem::take(&mut *SPARE.lock());
+        Some(Lent { memory, size, buffer, mapped: None })
+    }
+
+    /// The buffer, `length` bytes of it: grown with zeroes if it is
+    /// shorter (to that length exactly, so a kept one stays within
+    /// COPY_MAX), not zeroed again here - a write's bytes fill all of it
+    /// (`bytes`); a read zeroes it first (`read_into`).
+    fn buffer(&mut self, length: usize) -> &mut [u8] {
+        if self.buffer.len() < length {
+            self.buffer.reserve_exact(length - self.buffer.len());
+            self.buffer.resize(length, 0);
+        }
+        &mut self.buffer[..length]
     }
 }
 
 impl Drop for Lent {
     fn drop(&mut self) {
+        // Kept for the next request; a larger one than COPY_MAX (no
+        // request uses more) let go.
+        if self.buffer.capacity() <= COPY_MAX {
+            *SPARE.lock() = core::mem::take(&mut self.buffer);
+        }
         if let Some(base) = self.mapped.take() {
             let _ = taaj::memory_unmap(base);
         }
@@ -85,9 +108,11 @@ impl fileserver::IntoMemory for Lent {
             let _ = taaj::memory_unmap(base);
             return read;
         }
-        self.buffer.clear();
-        self.buffer.resize(length, 0);
-        let n = store.read(name, offset, &mut self.buffer)?.min(length);
+        // Zeroed: the buffer last held another request's bytes - perhaps
+        // another client's - and no store need fill what it skips.
+        let into = self.buffer(length);
+        into.fill(0);
+        let n = store.read(name, offset, into)?.min(length);
         // Nothing read (the end of the file, or a window of nothing at
         // the object's end): nothing to copy - MEMORY_WRITE takes no
         // empty copy (InvalidArgument), which fscheck's read at the
@@ -133,13 +158,11 @@ impl fileserver::FromMemory for Lent {
             // within it (checked); it is only read.
             return Some(unsafe { &core::slice::from_raw_parts(base, self.size)[start..end] });
         }
-        self.buffer.clear();
-        self.buffer.resize(length, 0);
         // An empty write copies nothing (MEMORY_READ takes no empty copy).
         if length > 0 {
-            taaj::memory_read_or_map(self.memory, start as u64, &mut self.buffer).ok()?;
+            taaj::memory_read_or_map(self.memory, start as u64, self.buffer(length)).ok()?;
         }
-        Some(&self.buffer)
+        Some(&self.buffer[..length])
     }
 }
 
