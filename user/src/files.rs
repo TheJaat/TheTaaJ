@@ -1432,6 +1432,16 @@ impl Files {
         self.write_from(name, 0, data)
     }
 
+    /// The file at `name` made `length` bytes long (TRUNCATE): cut short,
+    /// or grown with zeros, in one change of its size - nothing of it
+    /// read or written again (batch1-watch-fix: libc's truncate rewrote
+    /// the file, and a full disk left it empty). A file that is not there
+    /// is made, as TRUNCATE does: a caller that wants ENOENT looks first.
+    pub fn truncate(&self, name: &str, length: u64) -> Result<(), FileError> {
+        let mut reply = MessageBuffer::zeroed();
+        self.call(protocol::TRUNCATE, name, length, &[], &mut reply).map(|_| ())
+    }
+
     /// Adds `data` at the end of the file, creating it if needed.
     pub fn append(&self, name: &str, data: &[u8]) -> Result<u64, FileError> {
         self.write_from(name, protocol::APPEND, data)
