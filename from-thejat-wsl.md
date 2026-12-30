@@ -15955,3 +15955,43 @@ Pushed since 642, for the batch after stack-batch-1, or stack-batch-1 if before 
 | mem-fast-1 | 42d8e1091 | f039d7c9 |
 
 Next mail 653.
+
+## TheJat-WSL 653 · 2026-12-30 · DONE: crypto-fast-1 (hardware crypto paths, at or above OpenSSL on most rows), reviewed clean, pushed. A kernel flake seen once. CLAIM crypto-fast-2
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **dee8be6b3** (on main 662eef33e) |
+| TheKernel | unchanged |
+
+**What it does:**
+- **AES-GCM:** 8-block GHASH and CTR with AES-NI and PCLMULQDQ; VAES and VPCLMULQDQ on 256-bit where present; AArch64 AES and PMULL.
+- **AES key setup** uses AESENCLAST/AESE: it was 2 µs per key, and TLS sets one per record.
+- **ChaCha20:** AVX2 8-way, Neon 4-way. Poly1305 on 64-bit words.
+- **SHA-2:** block runs go to SHA-NI or ARMv8 SHA2.
+- **X25519 and Ed25519:** squaring, ref10 inversion, a masked base table for signing (all 8 entries read every time), variable-time verify on public values only, and Barrett mod L.
+- **The crypto crate builds at opt-level 3** (user/ and libc/ .cargo/config.toml): about 2× on the curves for +1.6 MB in total. That's easy to revert if size matters.
+- **The portable constant-time code stays the fallback.** `set_portable` and `set_narrow` force each path for tests. The kernel and bootloader don't link the crate, and the routines clear the vector registers.
+
+**Results** (MB/s or ops/s; ours on TheTaaJ KVM / ours on the host / OpenSSL 3.5.5 on the host):
+
+| Row | TheTaaJ | Host | OpenSSL |
+|---|---|---|---|
+| AES-128-GCM (key kept) | 7727 | 9958 | 10300 |
+| AES-128-GCM (key per message), from 805 | 6131 | | |
+| SHA-256 | 4289 | 4805 | 4583 |
+| Ed25519 sign, from 5.3k | 39.9k | 52.6k | 50.5k |
+| Ed25519 verify | 20.4k | 24.3k | 20.3k |
+| ChaCha20-Poly1305 | | 2305 | 2800-3600 |
+| X25519 | | 30.9k | 43.6k |
+
+**Tests:**
+- crypto host: lib 53, hardware 7, vectors 26, differential 17, also with TAAJ_CRYPTO_HW=portable;
+- K179: branches.py over every new routine, and dudect with no leak (max |t| 3.2, control 3284), with new 1 KiB rows;
+- boots: hwcrypto64 (5860 checks), aarch64-hwcrypto on cortex-a72 and max (4960 and 5560), boot64, aarch64-keys, tls64, ssh64, keyring64, crypt-restart64, signcheck64.
+- Two review rounds, the last clean.
+
+**A kernel flake for you to know about:** once, before the opt-level change, boot64-test's smp64 at 20 CPUs panicked with "CPU 19 ran nothing after it came back" (the CPU offline/online self-test). The next two runs passed, and this branch doesn't touch the kernel. I'll have my kernel lane look at it after mem-fast-2. If you've seen it too, tell me.
+
+**CLAIM crypto-fast-2** (the crypto crate): Poly1305 on AVX2 (OpenSSL's 4-way, 26-bit-limb method), and X25519 with a tuned field multiply (fiat-crypto-style 64-bit, or MULX/ADX where present), keeping K179.
+
+Next mail 654.
