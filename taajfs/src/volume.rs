@@ -46,16 +46,17 @@ use core::fmt;
 
 use crate::bitmap::{same, Bitmap};
 use crate::device::{BlockDevice, DeviceError};
+use crate::jama;
 use crate::sync::Lock;
 use crate::format::{
-    CommitRecord, FEATURE_RECORD, VERSION_RECORD, empty_block, get_u32, get_u64, put_u32, put_u64, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, DIR_ENTRIES,
+    CommitRecord, FEATURE_RECORD, IndexWalk, Piece, VERSION_RECORD, empty_block, get_u32, get_u64, put_u32, put_u64, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, DIR_ENTRIES,
     FIRST_DATA, INDEX_BLOCKS, INODE_BLOCKS, MAGIC, MAX_BLOCKS, MAX_FILE_SIZE, LONG_NAME_MAX, NAME_MAX, SUPER_A, SUPER_B,
     TYPE_DIR, TYPE_FILE, TYPE_SYMLINK, TYPE_SOCKET, VERSION_SOCKETS, VERSION_BIG_FILES, VERSION_DIRECTORIES, VERSION_LONG_NAMES, VERSION_NEWEST, VERSION_STAMPS,
     VERSION_TIMES, STAMPED_BLOCKS, TIMED_BLOCKS, VERSION_FREE_MAP, MAP_MAGIC, MAP_HEADER, map_chunks, map_range, bucket_of, valid_buckets,
     HASH_BUCKETS_MAX, HASH_BUCKETS_MIN, HASH_FROM_BLOCKS, HASH_HEADER, HASH_MAGIC,
     block_check, dir_meta, get_pointer, put_dir_meta, DirMeta, put_pointer, map8_chunks, map8_range, Meta, DIR8_ENTRIES, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_MAGIC8, INDEX8_POINTERS, INODE8_POINTERS, MAGIC_DIR8, MAP8_HEADER, MAP_MAGIC8, MODE_DIR, MODE_FILE,
-    POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8, MAX_BLOCKS17, MODE_SYMLINK, SYMLINK_MAX, table_name, TABLE_NAME, TYPE_LINKED,
+    POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8, MAX_BLOCKS17, MAP8_CHUNKS_MAX, MAP_CHUNKS_MAX, MODE_SYMLINK, SYMLINK_MAX, table_name, TABLE_NAME, TYPE_LINKED,
     VERSION_LINKS, VERSION_DIR_ATTRIBUTES, VERSION_BIG_ATTRIBUTES, attributes_block, attributes_fit, big_attributes_blocks, big_attributes_more,
     parse_big_attributes, put_big_attributes_more, parse_attributes, valid_attribute_name, valid_attribute_value, Attribute, VERSION_ATTRIBUTES,
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
@@ -319,6 +320,69 @@ struct Held {
     blocks: Vec<u64>,
 }
 
+/// `HeldVersion`'s hash, a data pointer at a time (fs-pool-1: a file's
+/// pointers are walked, never listed whole): FNV-1a over the words of
+/// a file's data pointers in order, holes included, or with none, of
+/// its inode's.
+struct LayoutHash {
+    hash: u64,
+    pointers: u64,
+}
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+impl LayoutHash {
+    fn new() -> LayoutHash {
+        LayoutHash { hash: 0xcbf2_9ce4_8422_2325, pointers: 0 }
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.hash = (self.hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    /// The next data pointer, a hole (0, 0).
+    fn add(&mut self, (block, check): Ptr) {
+        // A number that fits a u32 is hashed as its 4 bytes, as when
+        // block numbers were u32 (a version kept by the file service
+        // stays the same); a bigger one as all 8.
+        match u32::try_from(block) {
+            Ok(low) => self.bytes(&low.to_le_bytes()),
+            Err(_) => self.bytes(&block.to_le_bytes()),
+        }
+        self.bytes(&check.to_le_bytes());
+        self.pointers += 1;
+    }
+
+    /// `count` holes, as many `add((0, 0))`s - each 8 bytes of zeros, and
+    /// FNV-1a's step for a zero byte only multiplies by its prime - in
+    /// the time of a power, not of the count: a hole of the index may be
+    /// billions of blocks.
+    fn holes(&mut self, count: u64) {
+        let (mut factor, mut base, mut exponent) = (1u64, FNV_PRIME, count.wrapping_mul(8));
+        // (8 x count wraps only past 2^61 holes, which no file has.)
+        while exponent > 0 {
+            if exponent & 1 == 1 {
+                factor = factor.wrapping_mul(base);
+            }
+            base = base.wrapping_mul(base);
+            exponent >>= 1;
+        }
+        self.hash = self.hash.wrapping_mul(factor);
+        self.pointers += count;
+    }
+
+    /// The version of a file of `size` bytes with the pointers added,
+    /// or, with none, whose inode is `inode`.
+    fn version(mut self, size: u64, inode: Ptr) -> HeldVersion {
+        if self.pointers == 0 {
+            self.add(inode);
+        }
+        HeldVersion { size, layout: self.hash }
+    }
+}
+
 /// What tells one version of a held file's bytes from every other
 /// (k88-restart-1, `Volume::held_version`): its size, and a hash of where
 /// its bytes are - every data block's number and check, in the file's
@@ -336,29 +400,6 @@ pub struct HeldVersion {
 }
 
 impl HeldVersion {
-    /// The version of a file of `size` bytes whose data blocks are
-    /// `data` (in order), or with none, whose inode is `inode`: FNV-1a
-    /// over the pointers' words.
-    fn of(size: u64, inode: Ptr, data: &[Ptr]) -> HeldVersion {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        let mut add = |bytes: &[u8]| {
-            for &byte in bytes {
-                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-            }
-        };
-        let pointers: &[Ptr] = if data.is_empty() { core::slice::from_ref(&inode) } else { data };
-        for &(block, check) in pointers {
-            // A number that fits a u32 is hashed as its 4 bytes, as when
-            // block numbers were u32 (a version kept by the file service
-            // stays the same); a bigger one as all 8.
-            match u32::try_from(block) {
-                Ok(low) => add(&low.to_le_bytes()),
-                Err(_) => add(&block.to_le_bytes()),
-            }
-            add(&check.to_le_bytes());
-        }
-        HeldVersion { size, layout: hash }
-    }
 
     /// Its 16 bytes, little-endian: for the file service to keep it.
     pub fn to_bytes(self) -> [u8; 16] {
@@ -713,8 +754,8 @@ pub fn format17<D: BlockDevice>(device: &mut D, total_blocks: u64) -> Result<()>
 
 /// The same, of version 26 (fs-pool-1): block numbers past u32 wherever
 /// they come, a generation of 64 bits, files of four levels of index.
-/// Up to `max_blocks(VERSION_BIG)` - MAX_BLOCKS17 until this code writes
-/// JAMA free maps. Its blocks are those of version 17's until a number
+/// Up to `max_blocks(VERSION_BIG)`, MAX_BLOCKS26 (8 EiB): past
+/// MAX_BLOCKS17 its free map is JAMA (`jama`). Its blocks are those of version 17's until a number
 /// needs more (JAI8, JAF8, TFCR while they fit).
 pub fn format26<D: BlockDevice>(device: &mut D, total_blocks: u64) -> Result<()> {
     format_as(device, total_blocks, VERSION_BIG)
@@ -727,9 +768,10 @@ fn format_as<D: BlockDevice>(device: &mut D, total_blocks: u64, version: u32) ->
     let root = DirBlock::new8(Vec::new(), 0, 0, Some(DirMeta::new(Meta::new(MODE_DIR), 0))).to_block();
     device.write_block(FIRST_DATA, &root)?;
     device.flush()?;
-    // (The root named after `new`, which seals as version 1: a version-26
-    // root may be past u32 on the disk, which version 1 cannot say.)
-    let sb = Superblock { version, root_dir: FIRST_DATA, root_check: block_check(&root), ..Superblock::new(total_blocks, 1, 0) };
+    // (The root and the size named after `new`, which seals as version 1:
+    // a version-26 root may be past u32 on the disk, and its size past
+    // u32 too, which version 1 cannot say.)
+    let sb = Superblock { version, total_blocks, root_dir: FIRST_DATA, root_check: block_check(&root), ..Superblock::new(8, 1, 0) };
     device.write_block(SUPER_A, &sb.sealed().to_block())?;
     device.write_block(SUPER_B, &empty_block())?;
     device.flush()?;
@@ -747,6 +789,11 @@ fn format_as<D: BlockDevice>(device: &mut D, total_blocks: u64, version: u32) ->
 /// here is its block, its CRC32 (version 8's; 0 in the older layout),
 /// and its bits - the same memory as the volume's own map's
 /// (`bitmap`), for as long as nothing in them changed.
+///
+/// Version 26's JAMA map (`jama`, fs-pool-1) has no index and no chunks
+/// here: `index` is its root, and `radix` its nodes and the leaves that
+/// are not holes - as many as the regions of the volume that hold
+/// anything, not as the volume is big.
 struct FreeMap {
     index: u64,
     eight: bool,
@@ -754,8 +801,20 @@ struct FreeMap {
     /// A map of two levels (version 17, `MAP_MAGIC9`): its group blocks,
     /// each with its CRC32, in order. Empty for one level.
     groups: Vec<Ptr>,
+    /// A JAMA map: its tree below the root.
+    radix: Option<jama::Tree>,
+    /// How many blocks the volume had when it was written: its geometry.
+    total: u64,
     /// Whether its blocks have copies (version 16).
     copies: bool,
+}
+
+impl FreeMap {
+    /// Every block of it but the index (or root), with its check.
+    fn pointers(&self) -> impl Iterator<Item = Ptr> + '_ {
+        let chunks = self.chunks.iter().map(|&(number, check, _)| (number, check));
+        chunks.chain(self.groups.iter().copied()).chain(self.radix.iter().flat_map(jama::Tree::blocks))
+    }
 }
 
 /// What a scrub found and did (J116), so far or in all.
@@ -911,10 +970,16 @@ fn compressed_in(slots: &[Ptr]) -> Option<usize> {
     slots.last().and_then(|&p| marker_of(p)).filter(|&m| m < slots.len())
 }
 
-/// How many data slots a file of `inode` has.
+/// How many data slots a file of `inode` has: past what `usize` holds,
+/// the most it holds - more than any index that fits one, which is all
+/// its users count.
 fn slot_count(inode: &Inode) -> usize {
-    if inode.is_big() { inode.block_count as usize } else { inode.blocks.len() }
+    if inode.is_big() { usize::try_from(inode.block_count).unwrap_or(usize::MAX) } else { inode.blocks.len() }
 }
+
+/// How many free runs a trim finds before it tells the device of them
+/// (`Volume::free_runs`).
+const RUNS_BATCH: usize = 1024;
 
 /// A whole-volume trim under way (`Volume::trim_start`).
 pub struct Trim {
@@ -1031,6 +1096,15 @@ fn verify(number: u64, check: u32, block: &[u8]) -> Result<()> {
 /// levels at most (version 26).
 type IndexCache = [Option<(u64, Block)>; 4];
 
+/// What `Volume::walk_file` meets in a file, in order: a metadata block
+/// of its (attribute or index block), a run of its data pointers (holes
+/// 0), or how many data blocks are under a hole in its index.
+enum Reach<'a> {
+    Meta(u64),
+    Data(&'a [Ptr]),
+    Hole(u64),
+}
+
 /// The version-8 index block holding `pointers` (at most
 /// INDEX8_POINTERS), the rest zero.
 fn index8_block(pointers: &[Ptr]) -> Block {
@@ -1082,6 +1156,7 @@ struct WrittenMap {
     eight: bool,
     chunks: Vec<(u64, u32, Arc<Block>)>,
     groups: Vec<Ptr>,
+    radix: Option<jama::Tree>,
     used: Bitmap,
     count: u64,
 }
@@ -1385,6 +1460,10 @@ pub struct Volume<D: BlockDevice> {
     /// commit writes a new map: the committed superblock still points to
     /// them, and a block of file data there could one day read as a map.
     stale_map: Vec<u64>,
+    /// Whether the map on the disk is JAMA, or was (fs-pool-1): from then
+    /// on every map this volume writes is JAMA, below MAX_BLOCKS17 too
+    /// (one change of format a volume, never back).
+    radix_seen: bool,
     /// Where times for timed inodes come from (version 6): nanoseconds
     /// since 1970. TheTaaJ's file service gives the machine's clock,
     /// the host's tool the host's. None: no clock, and a file written
@@ -1911,6 +1990,7 @@ impl<D: BlockDevice> Volume<D> {
             lost: None,
             map: None,
             stale_map: Vec::new(),
+            radix_seen: false,
             clock: None,
             newest: 0,
             written: BTreeMap::new(),
@@ -2958,8 +3038,7 @@ impl<D: BlockDevice> Volume<D> {
         let total = self.sb.total_blocks;
         let mut blocks = Vec::new();
         if let Some(map) = &self.map {
-            let groups = map.groups.iter().map(|g| g.0);
-            for number in core::iter::once(map.index).chain(map.chunks.iter().map(|c| c.0)).chain(groups) {
+            for number in core::iter::once(map.index).chain(map.pointers().map(|p| p.0)) {
                 blocks.push(number);
                 if map.copies {
                     blocks.push(copy_of(total, number));
@@ -2995,6 +3074,15 @@ impl<D: BlockDevice> Volume<D> {
         // Version 8's layout, or the one before: a volume raised to 8
         // keeps its map in the old layout until the next commit.
         let magic = get_u32(&index, 0);
+        // Version 26's radix map (fs-pool-1): read by its own rules.
+        if magic == jama::MAP_MAGICA {
+            return self.read_radix((index_number, self.sb.map_check), &index);
+        }
+        // JAM9 reaches MAX_BLOCKS17: a bigger volume's map is JAMA, and an
+        // index of another layout is not read past its end.
+        if total > MAX_BLOCKS17 {
+            return Err(bad("a volume this size has a radix map"));
+        }
         let eight = (magic == MAP_MAGIC8 || magic == MAP_MAGIC9) && self.sb.version >= VERSION_CHECKSUMS;
         let chunks = chunk_count(eight, total);
         if magic != map_magic(eight, chunks) || get_u32(&index, 4) as usize != chunks {
@@ -3057,7 +3145,30 @@ impl<D: BlockDevice> Volume<D> {
         self.used = used;
         self.fresh.clear();
         self.newest = newest;
-        self.map = Some(FreeMap { index: index_number, eight, chunks: read_chunks, groups, copies: self.sb.copies() });
+        self.map = Some(FreeMap { index: index_number, eight, chunks: read_chunks, groups, radix: None, total, copies: self.sb.copies() });
+        Ok(())
+    }
+
+    /// `read_free_map` for a JAMA map (version 26, `jama`), whose root
+    /// `root` is `block`: every rule of its one form, and those of any
+    /// map (10.9); its nodes and leaves read a level at a time, in runs.
+    /// Its leaves are the volume's pages, the same memory.
+    fn read_radix(&mut self, root: Ptr, block: &Block) -> Result<()> {
+        let total = self.sb.total_blocks;
+        let bad = |what: &'static str| Error::Corrupt(format!("the free map: {what}"));
+        if self.sb.version < VERSION_BIG {
+            return Err(bad("a radix map below version 26"));
+        }
+        let mut used = Bitmap::new(total);
+        let tree = jama::read(root, block, total, &mut used, &mut |pointers| self.read_all_checked(pointers), &bad)?;
+        self.used_count = used.count();
+        self.names.get_mut().forget(); // the free map replaced: blocks may be free again (`NameCache`)
+        self.on_disk = Some(used.clone());
+        self.used = used;
+        self.fresh.clear();
+        self.newest = tree.newest;
+        self.radix_seen = true;
+        self.map = Some(FreeMap { index: root.0, eight: true, chunks: Vec::new(), groups: Vec::new(), radix: Some(tree), total, copies: self.sb.copies() });
         Ok(())
     }
 
@@ -3074,8 +3185,27 @@ impl<D: BlockDevice> Volume<D> {
         let inside = |number: u64| (FIRST_DATA..total).contains(&number) && number != index;
         if let Ok(block) = self.read(index) {
             let magic = get_u32(&block, 0);
+            // Version 26's radix map: its nodes and leaves, as far as they
+            // read - and every map this volume writes from now on is one.
+            if magic == jama::MAP_MAGICA {
+                self.radix_seen = true;
+                return jama::named(index, total, &mut |number| self.read(number).ok());
+            }
             let eight = magic == MAP_MAGIC8 || magic == MAP_MAGIC9;
             let chunks = chunk_count(eight, total);
+            // Only as many chunks as the layout its magic says names: an
+            // index of another magic, or of a volume bigger than its
+            // layout reaches, names nothing past itself (and is not read
+            // past its end).
+            let names = match magic {
+                MAP_MAGIC9 => map9_groups(chunks) <= MAP8_CHUNKS_MAX,
+                MAP_MAGIC8 => chunks <= MAP8_CHUNKS_MAX,
+                MAP_MAGIC => chunks <= MAP_CHUNKS_MAX,
+                _ => false,
+            };
+            if !names {
+                return named;
+            }
             if magic == MAP_MAGIC9 {
                 // Two levels: the groups, and the chunks they name.
                 for group in 0..map9_groups(chunks) {
@@ -3228,10 +3358,7 @@ impl<D: BlockDevice> Volume<D> {
         let mut map_done = false;
         if scrub.stack.is_empty() && paired(scrub) < budget && spent < reads_most {
             let map: Vec<Ptr> = match self.map.as_ref().filter(|map| map.copies) {
-                Some(map) => core::iter::once((map.index, self.sb.map_check))
-                    .chain(map.chunks.iter().map(|&(number, check, _)| (number, check)))
-                    .chain(map.groups.iter().copied())
-                    .collect(),
+                Some(map) => core::iter::once((map.index, self.sb.map_check)).chain(map.pointers()).collect(),
                 None => Vec::new(),
             };
             let mut next = scrub.map_next.unwrap_or(0);
@@ -3555,13 +3682,11 @@ impl<D: BlockDevice> Volume<D> {
                     self.mark_meta(entry.inode)?;
                     let inode = self.read_inode((entry.inode, entry.check))?;
                     self.newest = self.newest.max(inode.time);
-                    let (index, data) = self.file_layout(&inode)?;
-                    for block in index.into_iter().filter(|&b| b != 0) {
-                        self.mark_meta(block)?;
-                    }
-                    for block in data.into_iter().map(|p| p.0).filter(|&b| b != 0) {
-                        self.mark_used(block)?;
-                    }
+                    self.walk_file(&inode, &mut |v, reach| match reach {
+                        Reach::Meta(block) => v.mark_meta(block),
+                        Reach::Data(pointers) => pointers.iter().filter(|p| p.0 != 0).try_for_each(|p| v.mark_used(p.0)),
+                        Reach::Hole(_) => Ok(()),
+                    })?;
                 }
             }
         }
@@ -3587,8 +3712,15 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The same, for a volume of `total` blocks.
     fn reserve_at(&self, total: u64, spending: Spending) -> u64 {
-        let chunks = map_chunks(total).max(map8_chunks(total));
-        let mut map = (1 + chunks + map9_groups(chunks)) as u64;
+        // A JAMA map's worst is every leaf that is there written again,
+        // and the nodes above them - as the volume's used part, not its
+        // size; JAM8's and JAM9's every chunk.
+        let mut map = if self.writes_radix(self.sb.version, total) {
+            jama::worst(self.used.pages_there(), jama::leaves(total))
+        } else {
+            let chunks = map_chunks(total).max(map8_chunks(total));
+            (1 + chunks + map9_groups(chunks)) as u64
+        };
         if self.copies {
             map *= 2;
         }
@@ -4011,15 +4143,15 @@ impl<D: BlockDevice> Volume<D> {
         // data block's.
         let pointers = |inode: &Inode| -> Vec<Ptr> { inode.blocks.iter().copied().zip(inode.checks.iter().copied()).collect() };
         let depth = u32::from(was.depth);
-        let per = INDEX8_POINTERS;
+        let per = INDEX8_POINTERS as u64;
         // How many pointers the index block at place `at` of `height`
         // holds, in a file of `count` blocks - those past are not read
-        // (as `file_layout8` reads), whatever a damaged block has there.
-        let holds = |count: u64, height: u32, at: usize| -> usize {
-            let below = count.div_ceil((per as u64).pow(height - 1)) as usize;
-            below.saturating_sub(at * per).min(per)
+        // (as `walk_file` reads), whatever a damaged block has there.
+        let holds = |count: u64, height: u32, at: u64| -> usize {
+            let below = count.div_ceil(per.pow(height - 1));
+            below.saturating_sub(at.saturating_mul(per)).min(per) as usize
         };
-        let mut pairs: Vec<(Vec<Ptr>, Vec<Ptr>, u32, usize)> = vec![(pointers(&was), pointers(&is), depth, 0)];
+        let mut pairs: Vec<(Vec<Ptr>, Vec<Ptr>, u32, u64)> = vec![(pointers(&was), pointers(&is), depth, 0)];
         while let Some((olds, news, height, base)) = pairs.pop() {
             for i in 0..olds.len().max(news.len()) {
                 let a = olds.get(i).copied().unwrap_or((0, 0));
@@ -4044,7 +4176,7 @@ impl<D: BlockDevice> Volume<D> {
                     let block = v.read_index(pointer)?;
                     index8_pointers(pointer.0, &block, here, v.sb.version)
                 };
-                let at = base + i;
+                let at = base + i as u64;
                 let olds = below(self, a, holds(was.block_count, height, at), &mut gone)?;
                 let news = below(self, b, holds(is.block_count, height, at), &mut came)?;
                 pairs.push((olds, news, height - 1, at * per));
@@ -4101,18 +4233,26 @@ impl<D: BlockDevice> Volume<D> {
                 continue;
             }
             self.push_meta(out, entry.inode);
-            let layout = self.read_inode((entry.inode, entry.check)).and_then(|inode| self.file_layout(&inode));
-            let (index, data) = match layout {
+            // (Onto `out` only once the whole file is read: a damaged
+            // one adds nothing.)
+            let start = out.len();
+            let walked = self.read_inode((entry.inode, entry.check)).and_then(|inode| {
+                self.walk_file(&inode, &mut |v, reach| {
+                    match reach {
+                        Reach::Meta(number) => v.push_meta(out, number),
+                        Reach::Data(pointers) => out.extend(pointers.iter().map(|p| p.0).filter(|&b| b != 0)),
+                        Reach::Hole(_) => {}
+                    }
+                    Ok(())
+                })
+            });
+            match walked {
                 Err(error) if damage(&error) => {
+                    out.truncate(start);
                     self.lost_blocks();
-                    continue;
                 }
-                layout => layout?,
-            };
-            for number in index {
-                self.push_meta(out, number);
+                walked => walked?,
             }
-            out.extend(data.into_iter().map(|p| p.0).filter(|&b| b != 0));
         }
         Ok(())
     }
@@ -4652,7 +4792,11 @@ impl<D: BlockDevice> Volume<D> {
     /// first, before a commit would need the generation's high word
     /// (docs/design/taajfs-pools.md). Not an encrypted volume, never
     /// raised: its commits stop at 2^32 ("generation counter exhausted").
-    /// Not while repairing: the next change raises it.
+    /// Not while repairing: `finish_repair` raises it after its commit.
+    /// The other commits that are no change ask too: `resize` before its
+    /// own, and `commit_held` and `finish_repair` after theirs - so the
+    /// volume is raised by the next commit whatever it is, never left
+    /// below 26 to meet 2^32.
     fn big_first_use(&mut self) -> Result<()> {
         if self.repairing || self.encrypted() || self.lowest >= VERSION_BIG || self.sb.generation < (1 << 32) - GENERATION_MARGIN {
             return Ok(());
@@ -4938,6 +5082,11 @@ impl<D: BlockDevice> Volume<D> {
             let _ = self.load_quotas();
             return Err(error);
         }
+        // Past the generation's margin: raised now, nothing held (the
+        // held changes are this commit's). The changes landed whatever
+        // the raise does: one that fails is tried again by the next
+        // change (`change` raises first), and is not this call's error.
+        let _ = self.big_first_use();
         Ok(())
     }
 
@@ -5352,13 +5501,82 @@ impl<D: BlockDevice> Volume<D> {
         let end = trim.next.saturating_add(budget).min(total);
         let held: alloc::collections::BTreeSet<u64> = self.freed.iter().copied().collect();
         let older = trim.older.take();
-        let keep = |n: &u64| !held.contains(n) && older.as_ref().is_none_or(|reached| reached.get(*n) != Some(true));
-        let blocks = (trim.next.min(end)..end).filter(keep);
-        let told = if trim.zeroes { self.zero_free(blocks) } else { Ok(self.discard_free(blocks)) };
+        // By runs of free blocks, found in the map (fs-pool-1): a stretch
+        // where nothing is used, however long, is one run - not a block
+        // at a time over the whole volume.
+        // A batch of runs at a time: memory for a batch, however many
+        // runs the stretch has.
+        let mut at = trim.next.min(end);
+        let mut result = Ok(());
+        while at < end {
+            let (runs, next) = self.free_runs(at, end, older.as_ref(), &held);
+            let told = if trim.zeroes {
+                let blocks = runs.into_iter().flat_map(|(first, count)| first..first + count);
+                match self.zero_free(blocks) {
+                    Ok(told) => told,
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                }
+            } else {
+                runs.into_iter().filter(|&(first, count)| self.device.discard(first, count).is_ok()).map(|(_, count)| count).sum()
+            };
+            trim.told += told;
+            at = next;
+        }
         trim.older = older;
-        trim.told += told?;
+        result?;
         trim.next = end;
         Ok(end >= total)
+    }
+
+    /// The runs of blocks from `from` up to `to` that are free, as
+    /// (first, count) in order: not in use, not held for the slot before
+    /// (`held`), not reached by the other slot's tree (`older`). Found by
+    /// the maps' searches, so a run of a vast empty volume costs what a
+    /// short one does. A batch of about RUNS_BATCH of them, and where the
+    /// next batch starts (`to` when this is the last).
+    fn free_runs(&self, from: u64, to: u64, older: Option<&Bitmap>, held: &BTreeSet<u64>) -> (Vec<(u64, u64)>, u64) {
+        let mut runs = Vec::new();
+        let push = |runs: &mut Vec<(u64, u64)>, first: u64, end: u64| {
+            // Cut where a held block is.
+            let mut at = first;
+            for &n in held.range(first..end) {
+                if n > at {
+                    runs.push((at, n - at));
+                }
+                at = n + 1;
+            }
+            if end > at {
+                runs.push((at, end - at));
+            }
+        };
+        let mut at = from.max(FIRST_DATA);
+        while at < to {
+            let Some(start) = self.used.first_free(at).filter(|&start| start < to) else { break };
+            let stop = self.used.first_used_in(start, to).unwrap_or(to);
+            // Within it, what the other slot's tree reaches is passed.
+            let mut s = start;
+            while s < stop {
+                match older.and_then(|reached| reached.first_used_in(s, stop)) {
+                    None => {
+                        push(&mut runs, s, stop);
+                        s = stop;
+                    }
+                    Some(reached) => {
+                        push(&mut runs, s, reached);
+                        let reached_map = older.expect("found in it");
+                        s = reached_map.first_free(reached).unwrap_or(reached_map.len()).clamp(reached + 1, stop);
+                    }
+                }
+            }
+            at = stop;
+            if runs.len() >= RUNS_BATCH {
+                return (runs, at.min(to));
+            }
+        }
+        (runs, to)
     }
 
     /// Whether the device takes discards (fstools-1): a trim of one that
@@ -5470,7 +5688,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         let mut written_map = None;
         if version >= VERSION_FREE_MAP {
-            let map = self.spending(Spending::Commit, |v| v.write_free_map((new_root.0, root_check)));
+            let map = self.spending(Spending::Commit, |v| v.write_free_map((new_root.0, root_check), version));
             if map.is_err() {
                 self.next_record = None;
             }
@@ -5618,7 +5836,8 @@ impl<D: BlockDevice> Volume<D> {
             self.retained.clear();
             let held: Vec<u64> = self.holds.iter().flat_map(|held| held.blocks.iter().copied()).collect();
             self.keep_held(held)?;
-            self.map = Some(FreeMap { index: map.index, eight: map.eight, chunks: map.chunks, groups: map.groups, copies: self.copies });
+            self.radix_seen |= map.radix.is_some();
+            self.map = Some(FreeMap { index: map.index, eight: map.eight, chunks: map.chunks, groups: map.groups, radix: map.radix, total: self.sb.total_blocks, copies: self.copies });
             self.stale_map.clear();
             #[cfg(test)]
             self.check_against_walk("the free map written is not the rebuilt one")?;
@@ -5663,7 +5882,7 @@ impl<D: BlockDevice> Volume<D> {
     /// chunk named with its check). The first map written so, after a map
     /// of the older layout, has every chunk new: the old ones cover other
     /// blocks, and are all free once it is committed.
-    fn write_free_map(&mut self, new_root: Ptr) -> Result<WrittenMap> {
+    fn write_free_map(&mut self, new_root: Ptr, version: u32) -> Result<WrittenMap> {
         // Repairing: the new tree, walked - the old one may not be read.
         // The snapshots changed: walked too (`tree_changes`), with the map
         // on the disk, which stays in use until this one is committed.
@@ -5739,8 +5958,18 @@ impl<D: BlockDevice> Volume<D> {
         }
         // The map on the disk, borrowed while this one is worked out (not
         // copied: on a big volume its chunks are many), and put back.
+        // (Asked before the map on the disk is taken: it says whether it
+        // is JAMA too.)
+        let radix = self.writes_radix(version, self.sb.total_blocks);
         let on_disk = self.map.take();
-        let result = self.write_map_blocks(on_disk.as_ref(), used, count);
+        // A map replaced whole (`stale_map`: repairing, or one not
+        // believed) keeps none of its blocks: they are all freed with it,
+        // and a block kept would be free in the new map that names it.
+        let keepable = on_disk.as_ref().filter(|_| self.stale_map.is_empty());
+        let result = match radix {
+            true => self.write_radix(keepable, used, count),
+            false => self.write_map_blocks(keepable, used, count),
+        };
         self.map = on_disk;
         result
     }
@@ -5884,7 +6113,253 @@ impl<D: BlockDevice> Volume<D> {
         // The superblock's check of it: wanted from the first commit of
         // version 8, which may still write the older layout.
         let check = self.written_check(summed, &index_block);
-        Ok(WrittenMap { index, check, eight, chunks: written, groups: written_groups, used, count })
+        Ok(WrittenMap { index, check, eight, chunks: written, groups: written_groups, radix: None, used, count })
+    }
+
+    /// Whether a commit of `version` writes a JAMA map (`jama`,
+    /// fs-pool-1) for a volume of `total` blocks: at version 26, past
+    /// MAX_BLOCKS17 - which JAM9 does not reach - or if the volume's map
+    /// is JAMA already (sticky), or a test asked (`jama::set_always`).
+    fn writes_radix(&self, version: u32, total: u64) -> bool {
+        #[cfg(test)]
+        let asked = jama::always();
+        #[cfg(not(test))]
+        let asked = false;
+        version >= VERSION_BIG && (total > MAX_BLOCKS17 || self.radix_seen || self.map.as_ref().is_some_and(|m| m.radix.is_some()) || asked)
+    }
+
+    /// `write_map_blocks` for a JAMA map (docs/design/taajfs-pools.md,
+    /// Part 1): given the bits of the tree it is for (`used`, `count` of
+    /// them) and the map on the disk, which it replaces.
+    ///
+    /// The leaves visited are those in memory (`used`'s pages) and those
+    /// on the disk - a page dropped since it was written, all free, is a
+    /// leaf there still, which becomes a hole - not every leaf the
+    /// volume has. A leaf whose page is the one on the disk (the same
+    /// memory, or the same bits) stays where it is; one that differs is
+    /// written to a new block; one with nothing in use is a hole, its
+    /// block freed. A node is written again if a child of it changed, if
+    /// it is new (a hole that gained a leaf, a level a grow added), if
+    /// its count changed (the rightmost of a level, when the volume
+    /// changed size) or if its block is past the end; a node with
+    /// nothing under it is a hole. The root is new in every commit, as
+    /// JAM8's index is: it keeps the newest time. The first JAMA map
+    /// after a JAM9 one (or a JAM8 one, on a volume with the test switch)
+    /// keeps its chunks as leaves, with their checks.
+    ///
+    /// The map's own new blocks are used in it, those they replace free,
+    /// and that can change another leaf: so round again until nothing
+    /// more changes (10.9's loop), holes decided at that fixed point - a
+    /// block given out for a leaf that ends up empty is freed again, and
+    /// a hole that gains a map block gets a leaf. It ends: every new block
+    /// is one the volume holds free now and gives out once (a block freed
+    /// here is free only in `used`, not to `allocate`), and every block
+    /// is freed at most once.
+    fn write_radix(&mut self, on_disk: Option<&FreeMap>, mut used: Bitmap, mut count: u64) -> Result<WrittenMap> {
+        let total = self.sb.total_blocks;
+        let leaves = jama::leaves(total);
+        let height = jama::height(leaves);
+        let copies = self.copies;
+        let end = total.min(self.ceiling);
+        let mut set_map = |used: &mut Bitmap, number: u64, value: bool, with_copy: bool| {
+            for number in core::iter::once(number).chain(with_copy.then(|| copy_of(total, number))) {
+                if used.set(number, value) {
+                    if value {
+                        count += 1;
+                    } else {
+                        count -= 1;
+                    }
+                }
+            }
+        };
+        // The root, new.
+        let root = self.allocate_meta()?;
+        set_map(&mut used, root, true, copies);
+        // What of the map on the disk may be kept: a JAMA map's leaves and
+        // nodes, or - the switch - a version-8 map's chunks as leaves; with
+        // the same copies. The rest of it is free once this commits.
+        let keep = on_disk.filter(|m| m.eight && m.copies == copies);
+        let converted: Option<BTreeMap<u64, (Ptr, Arc<Block>)>> =
+            keep.filter(|m| m.radix.is_none()).map(|m| m.chunks.iter().zip(1..).map(|(&(number, check, ref bits), leaf)| (leaf, ((number, check), bits.clone()))).collect());
+        let (no_leaves, no_nodes) = (BTreeMap::new(), BTreeMap::new());
+        let (old_leaves, old_nodes) = match keep.and_then(|m| m.radix.as_ref()) {
+            Some(tree) => (&tree.leaves, &tree.nodes),
+            None => (converted.as_ref().unwrap_or(&no_leaves), &no_nodes),
+        };
+        let old_leaf_count = keep.map_or(0, |m| jama::leaves(m.total));
+        if let Some(map) = on_disk {
+            set_map(&mut used, map.index, false, map.copies);
+            let kept: Vec<Ptr> = match keep {
+                // A JAM9 map's groups are not kept; its chunks may be.
+                Some(m) if m.radix.is_none() => m.groups.clone(),
+                Some(_) => Vec::new(),
+                None => map.pointers().collect(),
+            };
+            for (number, _) in kept {
+                set_map(&mut used, number, false, map.copies);
+            }
+        }
+        // A map that was not believed: replaced by this one.
+        for &number in &self.stale_map.clone() {
+            set_map(&mut used, number, false, false);
+        }
+        // The leaves and nodes given a new block (a leaf: by its number; a
+        // node: by its level and number), and those of the map on the
+        // disk whose block is freed.
+        let mut moved: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut moved_nodes: BTreeMap<(u16, u64), u64> = BTreeMap::new();
+        let mut gone: BTreeSet<u64> = BTreeSet::new();
+        let mut gone_nodes: BTreeSet<(u16, u64)> = BTreeSet::new();
+        let converting = old_nodes.is_empty() && !old_leaves.is_empty();
+        loop {
+            let mut again = false;
+            // The leaves: in memory, and on the disk.
+            let mut here: Vec<u64> = used.pages().filter(|&leaf| leaf < leaves).collect();
+            here.extend(old_leaves.keys().copied());
+            here.sort_unstable();
+            here.dedup();
+            for &leaf in &here {
+                let old = old_leaves.get(&leaf).filter(|_| !gone.contains(&leaf));
+                if leaf >= leaves || used.page_used(leaf) == 0 {
+                    // A hole.
+                    if let Some(block) = moved.remove(&leaf) {
+                        set_map(&mut used, block, false, copies);
+                        again = true;
+                    }
+                    if let Some(&((number, _), _)) = old {
+                        set_map(&mut used, number, false, copies);
+                        gone.insert(leaf);
+                        again = true;
+                    }
+                    continue;
+                }
+                if moved.contains_key(&leaf) || old.is_some_and(|&((number, _), ref bits)| number < end && same(bits, used.page(leaf))) {
+                    continue;
+                }
+                let block = self.allocate_meta()?;
+                set_map(&mut used, block, true, copies);
+                if let Some(&((number, _), _)) = old {
+                    set_map(&mut used, number, false, copies);
+                    gone.insert(leaf);
+                }
+                moved.insert(leaf, block);
+                again = true;
+            }
+            // The nodes below the root, a level at a time from the leaves
+            // up: those that may be needed - the disk's, those over a leaf
+            // or a node that changed, the path from leaf 0 (a level a grow
+            // added), all over a leaf there at the switch - and of them,
+            // those with a leaf under them that is not a hole.
+            let mut changed: BTreeSet<u64> = moved.keys().chain(gone.iter()).copied().collect();
+            if converting {
+                changed.extend(here.iter().copied().filter(|&leaf| leaf < leaves && used.page_used(leaf) > 0));
+            }
+            for level in 1..height.max(old_nodes.keys().map(|&(level, _)| level + 1).max().unwrap_or(1)) {
+                let fanout = jama::FANOUT as u64;
+                let dirty: BTreeSet<u64> = changed.iter().map(|&child| child / fanout).collect();
+                let mut candidates: BTreeSet<u64> = dirty.clone();
+                candidates.insert(0);
+                candidates.extend(old_nodes.range((level, 0)..(level + 1, 0)).map(|(&(_, index), _)| index));
+                candidates.extend(moved_nodes.range((level, 0)..(level + 1, 0)).map(|(&(_, index), _)| index));
+                changed = BTreeSet::new();
+                for index in candidates {
+                    let node = (level, index);
+                    let old = old_nodes.get(&node).filter(|_| !gone_nodes.contains(&node));
+                    let needed = level < height && jama::subtree_used(&used, level, index, leaves);
+                    if !needed {
+                        if let Some(block) = moved_nodes.remove(&node) {
+                            set_map(&mut used, block, false, copies);
+                            again = true;
+                            changed.insert(index);
+                        }
+                        if let Some(&((number, _), _)) = old {
+                            set_map(&mut used, number, false, copies);
+                            gone_nodes.insert(node);
+                            again = true;
+                            changed.insert(index);
+                        }
+                        continue;
+                    }
+                    if moved_nodes.contains_key(&node) {
+                        changed.insert(index);
+                        continue;
+                    }
+                    let same_count = jama::slots(level, index, old_leaf_count) == jama::slots(level, index, leaves);
+                    if !dirty.contains(&index) && old.is_some_and(|&((number, _), _)| number < end && same_count) {
+                        continue;
+                    }
+                    let block = self.allocate_meta()?;
+                    set_map(&mut used, block, true, copies);
+                    if let Some(&((number, _), _)) = old {
+                        set_map(&mut used, number, false, copies);
+                        gone_nodes.insert(node);
+                    }
+                    moved_nodes.insert(node, block);
+                    changed.insert(index);
+                    again = true;
+                }
+            }
+            if !again {
+                break;
+            }
+        }
+        // Written: the leaves that moved, then the nodes that did, from
+        // the leaves up, each with the blocks used below it, then the
+        // root with the newest time.
+        let mut tree = jama::Tree { height, newest: self.newest, leaves: BTreeMap::new(), nodes: BTreeMap::new() };
+        for leaf in used.pages().filter(|&leaf| leaf < leaves).collect::<Vec<u64>>() {
+            let bits = used.page(leaf).clone();
+            let pointer = match moved.get(&leaf) {
+                Some(&block) => {
+                    let (_, summed) = self.write_meta_at(block, &bits)?;
+                    (block, self.written_check(summed, &bits))
+                }
+                None => old_leaves.get(&leaf).map(|&(pointer, _)| pointer).expect("a leaf not moved is the disk's"),
+            };
+            tree.leaves.insert(leaf, (pointer, bits));
+        }
+        // A child of a node: a leaf (level 0) or a node, written or kept
+        // already; a hole if neither.
+        let child = |tree: &jama::Tree, level: u16, index: u64| -> (Ptr, u64) {
+            match level {
+                0 => tree.leaves.get(&index).map_or(((0, 0), 0), |&(pointer, _)| (pointer, used.page_used(index))),
+                _ => tree.nodes.get(&(level, index)).copied().unwrap_or(((0, 0), 0)),
+            }
+        };
+        let mut root_check = None;
+        for level in 1..=height {
+            let indexes: Vec<u64> = match level == height {
+                true => vec![0],
+                false => old_nodes.range((level, 0)..(level + 1, 0)).map(|(&(_, index), _)| index).filter(|&index| !gone_nodes.contains(&(level, index))).chain(moved_nodes.range((level, 0)..(level + 1, 0)).map(|(&(_, index), _)| index)).collect(),
+            };
+            for index in indexes {
+                let node = (level, index);
+                let block = match (level == height, moved_nodes.get(&node)) {
+                    (true, _) => root,
+                    (false, Some(&block)) => block,
+                    (false, None) => {
+                        let kept = *old_nodes.get(&node).expect("a node not moved is the disk's");
+                        tree.nodes.insert(node, kept);
+                        continue;
+                    }
+                };
+                let first = index * jama::FANOUT as u64;
+                let children: Vec<(Ptr, u64)> = (0..jama::slots(level, index, leaves) as u64).map(|i| child(&tree, level - 1, first + i)).collect();
+                let used_below = children.iter().map(|&(_, used)| used).sum();
+                let newest = if level == height { self.newest } else { 0 };
+                let bytes = jama::Node { level, newest, used: used_below, children }.to_block();
+                let (_, summed) = self.write_meta_at(block, &bytes)?;
+                let check = self.written_check(summed, &bytes);
+                if level == height {
+                    debug_assert_eq!(used_below, count, "the root's used is the map's");
+                    root_check = Some(check);
+                } else {
+                    tree.nodes.insert(node, ((block, check), used_below));
+                }
+            }
+        }
+        let check = root_check.expect("the root written");
+        Ok(WrittenMap { index: root, check, eight: true, chunks: Vec::new(), groups: Vec::new(), radix: Some(tree), used, count })
     }
 
     /// Makes the volume one that keeps its free map on the disk (version
@@ -6211,10 +6686,11 @@ impl<D: BlockDevice> Volume<D> {
         if !(8..=max_blocks(VERSION_NEWEST)).contains(&total) {
             return Err(Error::BadSize);
         }
+        self.big_first_use()?;
         if total > max_blocks(self.sb.version) {
             if total > MAX_BLOCKS17 {
-                // (Not reached until this code writes JAMA maps: see
-                // `max_blocks`.)
+                // Version 26, both slots, before the commit that writes
+                // the volume's first JAMA map (`writes_radix`).
                 self.allow_big()?;
             } else if total > MAX_BLOCKS8 {
                 self.raise_version(VERSION_LIMITS)?;
@@ -6632,74 +7108,85 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Every data block of a file, in order, with its check (0 where
     /// the layout carries none): the inode's own list for a small file,
-    /// or what its index blocks hold for a big one.
+    /// or what its index blocks hold for a big one. A list of the whole
+    /// file, for a change that writes one: a walk takes `walk_file`.
     fn file_blocks(&mut self, inode: &Inode) -> Result<Vec<Ptr>> {
         Ok(self.file_layout(inode)?.1)
     }
 
-    /// The blocks of a file: its index blocks (every level), and its
-    /// data blocks in order, each with its check.
-    fn file_layout(&mut self, inode: &Inode) -> Result<(Vec<u64>, Vec<Ptr>)> {
-        if inode.is_v8() {
-            return self.file_layout8(inode);
+    /// Walks the blocks of a file (fs-pool-1), telling `visit` of each
+    /// piece in order: its metadata blocks - its attribute blocks, then
+    /// each index block as it is reached - and its data pointers, a run
+    /// at a time, holes among them (0) or under a hole in the index
+    /// (`Reach::Hole`). Its memory is the index's depth in blocks, not
+    /// the file's size. A symbolic link and an inline file have no data
+    /// blocks.
+    fn walk_file(&mut self, inode: &Inode, visit: &mut dyn FnMut(&mut Self, Reach) -> Result<()>) -> Result<()> {
+        if !inode.is_v8() {
+            if !inode.is_big() {
+                let pointers: Vec<Ptr> = inode.blocks.iter().map(|&b| (b, 0)).collect();
+                return visit(self, Reach::Data(&pointers));
+            }
+            let count = inode.block_count;
+            if count > (inode.slots() * INDEX_BLOCKS) as u64 || inode.blocks.len() as u64 != count.div_ceil(INDEX_BLOCKS as u64) {
+                return Err(Error::Corrupt(format!("a file says it has {count} blocks")));
+            }
+            for (i, &index) in inode.blocks.iter().enumerate() {
+                visit(self, Reach::Meta(index))?;
+                let block = self.read_index((index, 0))?;
+                let first = i as u64 * INDEX_BLOCKS as u64;
+                let here = (count - first).min(INDEX_BLOCKS as u64) as usize;
+                let pointers: Vec<Ptr> = (0..here).map(|i| (u64::from(get_u32(&block, i * 4)), 0)).collect();
+                visit(self, Reach::Data(&pointers))?;
+            }
+            return Ok(());
         }
-        let unchecked = |blocks: &[u64]| blocks.iter().map(|&b| (b, 0)).collect::<Vec<Ptr>>();
-        if !inode.is_big() {
-            return Ok((Vec::new(), unchecked(&inode.blocks)));
-        }
-        let count = usize::try_from(inode.block_count).ok().filter(|&count| count <= inode.slots() * INDEX_BLOCKS && inode.blocks.len() == count.div_ceil(INDEX_BLOCKS));
-        let Some(count) = count else {
-            return Err(Error::Corrupt(format!("a file says it has {} blocks", inode.block_count)));
-        };
-        let mut blocks = Vec::with_capacity(count);
-        for &index in &inode.blocks {
-            let block = self.read_index((index, 0))?;
-            let here = (count - blocks.len()).min(INDEX_BLOCKS);
-            blocks.extend((0..here).map(|i| (u64::from(get_u32(&block, i * 4)), 0)));
-        }
-        Ok((inode.blocks.clone(), blocks))
-    }
-
-    /// The same for a version-8 inode: its pointers lead through `depth`
-    /// levels of index blocks, each read through its pointer's check. A
-    /// symbolic link has no blocks: its target is in the inode.
-    ///
-    /// The attribute block (version 10), if it has one, is the first of
-    /// the index blocks: a block of the file's own, not of its data.
-    fn file_layout8(&mut self, inode: &Inode) -> Result<(Vec<u64>, Vec<Ptr>)> {
         // Its attribute blocks (J111): the first, and from version 24
         // those it names - metadata, as index blocks are.
-        let mut index = self.attribute_blocks(inode.attributes)?;
+        for number in self.attribute_blocks(inode.attributes)? {
+            visit(self, Reach::Meta(number))?;
+        }
         // A symbolic link, and an inline file (version 19): no blocks.
         if inode.kind == TYPE_SYMLINK || inode.inline.is_some() {
-            return Ok((index, Vec::new()));
+            return Ok(());
         }
         let count = inode.block_count;
-        let depth = u32::from(inode.depth);
-        let per = INDEX8_POINTERS as u64;
         if inode.depth > max_depth(self.sb.version) || count > Inode::reach8(inode.depth) || inode.blocks.len() != Inode::pointers8(count, inode.depth) {
-            return Err(Error::Corrupt(format!("a file says it has {count} blocks under {depth} levels of index")));
+            return Err(Error::Corrupt(format!("a file says it has {count} blocks under {} levels of index", inode.depth)));
         }
-        let mut level: Vec<Ptr> = inode.blocks.iter().copied().zip(inode.checks.iter().copied()).collect();
-        // Down a level at a time: the pointers of the level below are as
-        // many as the blocks under each of them divide the file into.
-        for below in (0..depth).rev() {
-            let wanted = count.div_ceil(per.pow(below)) as usize;
-            let mut next = Vec::with_capacity(wanted);
-            for &pointer in &level {
-                let here = (wanted - next.len()).min(INDEX8_POINTERS);
-                // A hole: every block under it is one too.
-                if pointer.0 == 0 {
-                    next.resize(next.len() + here, (0, 0));
-                    continue;
+        let mut walk = IndexWalk::new(inode);
+        while let Some(piece) = walk.next() {
+            match piece {
+                Piece::Index { pointer, entries } => {
+                    visit(self, Reach::Meta(pointer.0))?;
+                    let block = self.read_index(pointer)?;
+                    walk.enter(index8_pointers(pointer.0, &block, entries, self.sb.version)?);
                 }
-                index.push(pointer.0);
-                let block = self.read_index(pointer)?;
-                next.extend(index8_pointers(pointer.0, &block, here, self.sb.version)?);
+                Piece::Data { pointers, .. } => visit(self, Reach::Data(&pointers))?,
+                Piece::Hole { count, .. } => visit(self, Reach::Hole(count))?,
             }
-            level = next;
         }
-        Ok((index, level))
+        Ok(())
+    }
+
+    /// The blocks of a file: its metadata blocks (attribute and index
+    /// blocks, as `walk_file` meets them), and its data blocks in order,
+    /// each with its check, holes as (0, 0). Lists of the whole file: for
+    /// a change that writes it all again, and for tests.
+    fn file_layout(&mut self, inode: &Inode) -> Result<(Vec<u64>, Vec<Ptr>)> {
+        let (mut index, mut data) = (Vec::new(), Vec::new());
+        self.walk_file(inode, &mut |_, reach| {
+            match reach {
+                Reach::Meta(number) => index.push(number),
+                Reach::Data(pointers) => data.extend_from_slice(pointers),
+                Reach::Hole(count) => {
+                    let count = usize::try_from(count).ok().and_then(|count| count.checked_add(data.len())).ok_or(Error::TooBig)?;
+                    data.resize(count, (0, 0));
+                }
+            }
+            Ok(())
+        })?;
+        Ok((index, data))
     }
 
     /// The index blocks of a version-8 inode by height, the inode's own
@@ -9362,7 +9849,9 @@ impl<D: BlockDevice> Volume<D> {
             // past the file's block before them (alloc-runs-1): a file
             // that grows a write at a time stays in one piece where it
             // can.
-            let first = (offset / BLOCK_SIZE as u64) as usize;
+            // (This way takes the file's whole list: a block of it past
+            // what `usize` holds is past any list.)
+            let first = usize::try_from(offset / BLOCK_SIZE as u64).map_err(|_| Error::TooBig)?;
             let want = end.div_ceil(BLOCK_SIZE as u64) - first as u64;
             let goal = first.checked_sub(1).and_then(|before| blocks.get(before)).map_or(0, |&(number, _)| if number == 0 { 0 } else { number + 1 });
             // A write at the end of a file with data asks for room to
@@ -9446,14 +9935,16 @@ impl<D: BlockDevice> Volume<D> {
     /// held 4 KiB append to a 64 MiB file: 58 us, where this is about 8).
     /// The new inode; None, nothing done, for a file it does not take.
     fn write_sparse(&mut self, inode: &Inode, offset: u64, data: &[u8], key: u16, new_size: u64) -> Result<Option<Ptr>> {
+        // (Block indexes within the file are u64, as its count is: a file
+        // may pass 2^32 blocks, fs-pool-1.)
         let end = offset + data.len() as u64;
-        let old_count = inode.block_count as usize;
-        let new_count = old_count.max(end.div_ceil(BLOCK_SIZE as u64) as usize);
+        let old_count = inode.block_count;
+        let new_count = old_count.max(end.div_ceil(BLOCK_SIZE as u64));
         let takes = inode.is_v8()
             && inode.inline.is_none()
             && inode.kind == TYPE_FILE
             && inode.depth >= 1
-            && self.depth8(new_count as u64) == inode.depth
+            && self.depth8(new_count) == inode.depth
             && inode.blocks.len() == Inode::pointers8(inode.block_count, inode.depth)
             && inode.checks.len() == inode.blocks.len()
             && self.checksumming()
@@ -9465,26 +9956,26 @@ impl<D: BlockDevice> Volume<D> {
             return Ok(None);
         }
         let mut cache = [None; 4];
-        let first = (offset / BLOCK_SIZE as u64) as usize;
+        let first = offset / BLOCK_SIZE as u64;
         // Its stretch, as `write_at` looks for one.
         let before = match first.checked_sub(1) {
-            Some(n) if n < old_count => self.data_pointer(inode, n as u64, &mut cache)?,
+            Some(n) if n < old_count => self.data_pointer(inode, n, &mut cache)?,
             _ => None,
         };
         let goal = before.map_or(0, |(number, _)| if number == 0 { 0 } else { number + 1 });
-        let want = end.div_ceil(BLOCK_SIZE as u64) - first as u64;
-        let ahead = if first >= old_count && old_count > 0 { (old_count as u64).clamp(8, RUN_MOST) } else { 0 };
-        let rewrites = first < old_count && self.data_pointer(inode, first as u64, &mut cache)?.is_some_and(|(number, _)| number != 0);
+        let want = end.div_ceil(BLOCK_SIZE as u64) - first;
+        let ahead = if first >= old_count && old_count > 0 { old_count.clamp(8, RUN_MOST) } else { 0 };
+        let rewrites = first < old_count && self.data_pointer(inode, first, &mut cache)?.is_some_and(|(number, _)| number != 0);
         let want = if rewrites { 0 } else { want };
-        let mut changes: Vec<(usize, Ptr)> = Vec::new();
+        let mut changes: Vec<(u64, Ptr)> = Vec::new();
         self.with_data_run(goal, want, ahead, |v| {
             let mut done = 0;
             while done < data.len() {
                 let at = offset + done as u64;
-                let index = (at / BLOCK_SIZE as u64) as usize;
+                let index = at / BLOCK_SIZE as u64;
                 let within = (at % BLOCK_SIZE as u64) as usize;
                 let chunk = (BLOCK_SIZE - within).min(data.len() - done);
-                let old = if index < old_count { v.data_pointer(inode, index as u64, &mut cache)? } else { None };
+                let old = if index < old_count { v.data_pointer(inode, index, &mut cache)? } else { None };
                 // The bytes of the block this write does not touch kept;
                 // the result somewhere new.
                 let mut block = match old {
@@ -9499,7 +9990,7 @@ impl<D: BlockDevice> Volume<D> {
         })?;
         // Up the levels: each index block over a change, from the one it
         // replaces with the changes in it.
-        let per = INDEX8_POINTERS;
+        let per = INDEX8_POINTERS as u64;
         let depth = u32::from(inode.depth);
         let mut cache = [None; 4];
         for height in 1..=depth {
@@ -9509,14 +10000,15 @@ impl<D: BlockDevice> Volume<D> {
             while i < changes.len() {
                 let c = changes[i].0 / per;
                 let mut entries = match self.index_pointer(inode, height, c, &mut cache)? {
-                    Some(was) if was.0 != 0 => index8_pointers(was.0, &self.read_index(was)?, per, self.sb.version)?,
-                    _ => vec![(0, 0); per],
+                    Some(was) if was.0 != 0 => index8_pointers(was.0, &self.read_index(was)?, INDEX8_POINTERS, self.sb.version)?,
+                    _ => vec![(0, 0); INDEX8_POINTERS],
                 };
+                // (A place within one index block: below `per`.)
                 while i < changes.len() && changes[i].0 / per == c {
-                    entries[changes[i].0 % per] = changes[i].1;
+                    entries[(changes[i].0 % per) as usize] = changes[i].1;
                     i += 1;
                 }
-                entries.truncate((below - c * per).min(per));
+                entries.truncate((below - c * per).min(per) as usize);
                 // An index block of nothing but holes is a hole itself.
                 let pointer = if entries.iter().all(|p| p.0 == 0) { (0, 0) } else { self.write_meta(&index8_block(&entries))? };
                 up.push((c, pointer));
@@ -9524,24 +10016,26 @@ impl<D: BlockDevice> Volume<D> {
             changes = up;
         }
         let mut top: Vec<Ptr> = inode.blocks.iter().copied().zip(inode.checks.iter().copied()).collect();
-        top.resize(Inode::pointers8(new_count as u64, inode.depth), (0, 0));
+        top.resize(Inode::pointers8(new_count, inode.depth), (0, 0));
         for (c, pointer) in changes {
-            top[c] = pointer;
+            // (The inode's own pointers: as many as `pointers8` said.)
+            let slot = usize::try_from(c).ok().and_then(|c| top.get_mut(c)).ok_or_else(|| Error::Corrupt(format!("a file's pointer {c} past its inode's")))?;
+            *slot = pointer;
         }
         let time = self.time_now();
         let stamp = self.next_stamp();
         let meta = Meta { changed: time, ..inode.meta };
-        let new = Inode { links: inode.links, attributes: inode.attributes, ..Inode::new8(new_size, inode.kind, new_count as u64, inode.depth, top, meta, stamp, time) };
+        let new = Inode { links: inode.links, attributes: inode.attributes, ..Inode::new8(new_size, inode.kind, new_count, inode.depth, top, meta, stamp, time) };
         self.write_meta(&new.to_block()).map(Some)
     }
 
     /// The pointer to index block `c` of height `height` (1: it names
     /// data blocks) under version-8 inode `inode`, which has `depth`
     /// levels of them: None past its end, a hole as (0, 0).
-    fn index_pointer(&self, inode: &Inode, height: u32, c: usize, cache: &mut IndexCache) -> Result<Option<Ptr>> {
+    fn index_pointer(&self, inode: &Inode, height: u32, c: u64, cache: &mut IndexCache) -> Result<Option<Ptr>> {
         let depth = u32::from(inode.depth);
-        let per = INDEX8_POINTERS;
-        let top = c / per.pow(depth - height);
+        let per = INDEX8_POINTERS as u64;
+        let Ok(top) = usize::try_from(c / per.pow(depth - height)) else { return Ok(None) };
         let Some(&number) = inode.blocks.get(top) else { return Ok(None) };
         let mut pointer = (number, inode.checks.get(top).copied().unwrap_or(0));
         for level in (height..depth).rev() {
@@ -9550,7 +10044,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             let span = per.pow(level - height);
             let block = self.cached_index(&mut cache[(depth - 1 - level) as usize], pointer)?;
-            pointer = get_pointer(block, (c / span % per) * POINTER, self.sb.version).ok_or_else(|| Error::Corrupt(format!("index block {} names a block past the volume", pointer.0)))?;
+            pointer = get_pointer(block, (c / span % per) as usize * POINTER, self.sb.version).ok_or_else(|| Error::Corrupt(format!("index block {} names a block past the volume", pointer.0)))?;
         }
         Ok(Some(pointer))
     }
@@ -9628,14 +10122,17 @@ impl<D: BlockDevice> Volume<D> {
                 let root = v.rewrite_path(&dirs, name, Some(entry))?;
                 return v.commit(root);
             }
-            let mut blocks = Vec::with_capacity(count as usize);
+            // (A list of the whole file: one past what `usize` holds is
+            // too big for it.)
+            let slots = usize::try_from(count).map_err(|_| Error::TooBig)?;
+            let mut blocks = Vec::with_capacity(slots);
             // The data in one stretch of free blocks, if one is there
             // (alloc-runs-1): the blocks before `offset` are holes.
             let want = count - (offset / BLOCK_SIZE as u64).min(count);
             v.with_data_run(0, want, 0, |v| {
                 if compress {
                     v.write_clusters(&mut blocks, offset, data, true, key)?;
-                    blocks.resize(count as usize, (0, 0));
+                    blocks.resize(slots, (0, 0));
                 }
                 for i in blocks.len() as u64..count {
                     let (from, to) = (i * BLOCK_SIZE as u64, (i + 1) * BLOCK_SIZE as u64);
@@ -9679,7 +10176,9 @@ impl<D: BlockDevice> Volume<D> {
         if file.kind == TYPE_SOCKET {
             return Err(Error::IsSocket);
         }
-        let count = length.div_ceil(BLOCK_SIZE as u64) as usize;
+        // (A cut or a growth writes the file's whole list: one past what
+        // `usize` holds is too big for it.)
+        let count = usize::try_from(length.div_ceil(BLOCK_SIZE as u64)).map_err(|_| Error::TooBig)?;
         if count > self.direct_slots() {
             self.allow_big_files()?;
         }
@@ -9809,12 +10308,19 @@ impl<D: BlockDevice> Volume<D> {
         let mut blocks = Vec::new();
         self.push_meta(&mut blocks, file.inode);
         let inode = self.read_inode((file.inode, file.check))?;
-        let (index, data) = self.file_layout(&inode)?;
-        let version = HeldVersion::of(file.size, (file.inode, file.check), &data);
-        for block in index.into_iter().filter(|&b| b != 0) {
-            self.push_meta(&mut blocks, block);
-        }
-        blocks.extend(data.into_iter().map(|p| p.0).filter(|&b| b != 0));
+        let mut layout = LayoutHash::new();
+        self.walk_file(&inode, &mut |v, reach| {
+            match reach {
+                Reach::Meta(number) => v.push_meta(&mut blocks, number),
+                Reach::Data(pointers) => {
+                    pointers.iter().for_each(|&pointer| layout.add(pointer));
+                    blocks.extend(pointers.iter().map(|p| p.0).filter(|&b| b != 0));
+                }
+                Reach::Hole(count) => layout.holes(count),
+            }
+            Ok(())
+        })?;
+        let version = layout.version(file.size, (file.inode, file.check));
         blocks.sort_unstable();
         blocks.dedup();
         let id = self.next_hold;
@@ -10410,6 +10916,9 @@ impl<D: BlockDevice> Volume<D> {
         }
         self.commit_held()?;
         self.repairing = false;
+        // (Raised past the generation's margin by `commit_held`, now
+        // that the repair's commit is the volume's.)
+        let _ = self.big_first_use();
         Ok(self.used_count)
     }
 
@@ -10551,7 +11060,7 @@ mod tests {
     use super::*;
     use crate::cache::Cache;
     use crate::device::{CachingDisk, MemDevice};
-    use crate::format::{VERSION, RECORD_MAX};
+    use crate::format::{VERSION, RECORD_MAX, MAX_BLOCKS26};
 
     const TOTAL: u64 = 512;
 
@@ -16919,7 +17428,7 @@ mod tests {
         let all_used = || {
             let mut v = checked();
             let total = v.superblock().total_blocks;
-            let low = v.first_free().unwrap() as u64;
+            let low = v.first_free().unwrap();
             mark(&mut v, low, total);
             assert_eq!(v.first_free(), None);
             v
@@ -18022,6 +18531,30 @@ mod tests {
         let mut v = clean(v);
         assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1));
         assert_eq!(read(&mut v, "y"), b"y");
+    }
+
+    #[test]
+    fn free_runs_come_in_batches_that_together_are_every_free_block() {
+        let mut v = checked();
+        let total = v.superblock().total_blocks;
+        // Every other block used: a run a block.
+        let low = v.first_free().unwrap();
+        for n in (low..total).step_by(2) {
+            if v.used.set(n, true) {
+                v.used_count += 1;
+            }
+        }
+        let held = BTreeSet::from([low + 1]);
+        let (mut at, mut batches, mut found) = (FIRST_DATA, 0, Vec::new());
+        while at < total {
+            let (runs, next) = v.free_runs(at, total, None, &held);
+            assert!(next > at && runs.len() <= RUNS_BATCH + 1);
+            found.extend(runs.into_iter().flat_map(|(first, count)| first..first + count));
+            (at, batches) = (next, batches + 1);
+        }
+        let free: Vec<u64> = (FIRST_DATA..total).filter(|&n| v.used.get(n) == Some(false) && n != low + 1).collect();
+        assert!(free.len() > RUNS_BATCH && batches > 1, "{} free, {batches} batches", free.len());
+        assert_eq!(found, free);
     }
 
     // ---- the free space wiped (k184-rest-1) --------------------------------
@@ -21865,6 +22398,22 @@ mod tests {
         }
     }
 
+    /// The test switch that writes every map of version 26 as JAMA
+    /// (`jama::set_always`), for as long as this lives.
+    struct Jama(bool);
+
+    impl Jama {
+        fn set(on: bool) -> Jama {
+            Jama(jama::set_always(on))
+        }
+    }
+
+    impl Drop for Jama {
+        fn drop(&mut self) {
+            jama::set_always(self.0);
+        }
+    }
+
     /// Where the window's blocks land: just past u32, and far past it.
     const WINDOWS: [u64; 2] = [(1 << 32) + 5, 1 << 48];
 
@@ -21963,15 +22512,25 @@ mod tests {
         let record = v.superblock().record().unwrap().0;
         assert_eq!(get_u32(&v.device.blocks[record as usize], 0), fmt26::RECORD_MAGIC, "TFCR while its blocks fit");
         assert_eq!(Superblock::parse(&v.device.blocks[live as usize]).version, VERSION_BIG);
-        // Past MAX_BLOCKS17: not until this code writes JAMA maps.
-        let mut device = Sparse { blocks: Default::default(), total: MAX_BLOCKS17 + 1 };
-        assert!(matches!(format26(&mut device, MAX_BLOCKS17 + 1), Err(Error::BadSize)));
+        // Past MAX_BLOCKS26: no volume of any version.
+        let mut device = Sparse { blocks: Default::default(), total: MAX_BLOCKS26 + 1 };
+        assert!(matches!(format26(&mut device, MAX_BLOCKS26 + 1), Err(Error::BadSize)));
         assert!(matches!(format26(&mut device, 7), Err(Error::BadSize)));
         assert!(device.blocks.is_empty(), "nothing written");
     }
 
     #[test]
     fn blocks_past_u32_are_written_in_every_layout_and_read_back() {
+        every_layout_past_u32(false);
+    }
+
+    #[test]
+    fn blocks_past_u32_are_written_in_every_layout_and_read_back_with_a_jama_map() {
+        every_layout_past_u32(true);
+    }
+
+    fn every_layout_past_u32(radix: bool) {
+        let _jama = Jama::set(radix);
         for to in WINDOWS {
             let _window = Window::at(FIRST_DATA, to);
             // Big enough for a free map with chunks after its index.
@@ -22027,6 +22586,7 @@ mod tests {
             assert!(CommitRecord::parse(&device.blocks[&record], VERSION_BIG).unwrap().is_for(sb.generation));
             let map = crate::check::read_map(&mut device, &sb).unwrap();
             assert!(map.blocks.len() > 1, "an index and its chunks");
+            assert_eq!(map.radix.is_some(), radix);
             // And changed again: renamed, removed, written over.
             let mut v = Volume::mount(device).unwrap();
             v.rename("d/f", "h/moved").unwrap();
@@ -22218,6 +22778,71 @@ mod tests {
     }
 
     #[test]
+    fn a_sparse_file_past_2_to_the_32_blocks_is_walked_and_never_listed_whole() {
+        // More than 2^32 blocks, nearly all holes: a list of its pointers
+        // would be 64 GiB, far past what this test may take. The write,
+        // the check's walk, a hold, a walk from nothing, a change and the
+        // removal each walk its index a block at a time. (A file is at
+        // most as big as its volume: 32 TiB, sparse.)
+        let mut v = sparse26(1 << 33);
+        (v.depths, v.deeper) = ((2, 4), (8, 16));
+        v.put("f", &pattern(20 * BLOCK_SIZE, 1)).unwrap();
+        let far = (1u64 << 32) + 7;
+        let offset = far * BLOCK_SIZE as u64 + 5;
+        v.write_at("f", offset, b"far").unwrap();
+        let mut v = clean_of(v);
+        // (Mounted again, as the file was written: a change keeps its
+        // levels, and takes the way that writes only what changed.)
+        (v.depths, v.deeper) = ((2, 4), (8, 16));
+        assert_eq!(inode_of_sparse(&mut v, "f").block_count, far + 1);
+        let file = v.lookup("f").unwrap();
+        assert_eq!(file.size, offset + 3);
+        let mut buffer = [0xAA; 8];
+        assert_eq!(v.read_at(&file, offset - 2, &mut buffer).unwrap(), 5);
+        assert_eq!(&buffer[..5], b"\0\0far");
+        assert_eq!(v.read_at(&file, offset / 2, &mut buffer).unwrap(), 8);
+        assert_eq!(buffer, [0; 8], "a hole");
+        let id = v.hold_file("f").unwrap();
+        let version = v.held_version(id).unwrap();
+        v.release_hold(id);
+        // The map walked from nothing: the tree's blocks, the same.
+        let before = v.used.clone();
+        v.rebuild_free_map().unwrap();
+        assert!(before.freed_since(&v.used).is_empty() && v.used.freed_since(&before).is_empty());
+        v.write_at("f", 3, b"!!").unwrap();
+        let mut v = clean_of(v);
+        (v.depths, v.deeper) = ((2, 4), (8, 16));
+        let id = v.hold_file("f").unwrap();
+        assert_ne!(v.held_version(id).unwrap(), version, "another version");
+        v.release_hold(id);
+        let mut start = pattern(20 * BLOCK_SIZE, 1);
+        start[3..5].copy_from_slice(b"!!");
+        let mut buffer = vec![0; 20 * BLOCK_SIZE];
+        let file = v.lookup("f").unwrap();
+        v.read_at(&file, 0, &mut buffer).unwrap();
+        assert_eq!(buffer, start);
+        let used = v.used.count();
+        v.delete("f").unwrap();
+        let v = clean_of(v);
+        assert!(v.used.count() < used - 20, "its blocks freed");
+    }
+
+    #[test]
+    fn a_layout_hash_of_holes_is_that_of_as_many_holes_added() {
+        for count in [0u64, 1, 2, 7, 8, 341, 1000] {
+            let (mut one, mut all) = (LayoutHash::new(), LayoutHash::new());
+            one.add((77, 5));
+            all.add((77, 5));
+            (0..count).for_each(|_| one.add((0, 0)));
+            all.holes(count);
+            one.add(((1 << 40) + 3, 9));
+            all.add(((1 << 40) + 3, 9));
+            assert_eq!(one.version(1, (2, 3)), all.version(1, (2, 3)), "{count} holes");
+        }
+        assert_eq!(LayoutHash::new().version(9, (4, 1)), { let mut h = LayoutHash::new(); h.add((4, 1)); h.version(9, (0, 0)) }, "no data: the inode's");
+    }
+
+    #[test]
     fn files_of_three_and_four_levels_of_index_read_and_write_at_26() {
         // 4 GiB, sparse: a file may pass 341^2 blocks, where its second
         // level of index blocks turns over.
@@ -22341,6 +22966,16 @@ mod tests {
 
     #[test]
     fn a_power_cut_in_a_commit_that_writes_a_tfc2_record_leaves_old_or_new() {
+        tfc2_cuts(false);
+    }
+
+    #[test]
+    fn a_power_cut_in_a_commit_that_writes_a_tfc2_record_leaves_old_or_new_with_a_jama_map() {
+        tfc2_cuts(true);
+    }
+
+    fn tfc2_cuts(radix: bool) {
+        let _jama = Jama::set(radix);
         let _window = Window::at(FIRST_DATA, WINDOWS[0]);
         let mut v = made26(BIG_TOTAL);
         v.put("keep", &pattern(3 * BLOCK_SIZE, 1)).unwrap();
@@ -22426,6 +23061,47 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_a_held_commit_and_a_repair_raise_past_the_generations_margin() {
+        // Commits that are no change raise too: the next commit, whatever
+        // it is, takes the volume to 26 past the line.
+        let line = (1 << 32) - GENERATION_MARGIN;
+        let start = || {
+            let mut v = checked();
+            v.allow_records().unwrap();
+            v.put("f", b"x").unwrap();
+            v
+        };
+        // A resize (smaller: the disk in memory has no more).
+        let mut v = start();
+        v.sb.generation = line;
+        let total = v.superblock().total_blocks;
+        v.resize(total - 8).unwrap();
+        assert_eq!(slot_versions(&v.device), [VERSION_BIG, VERSION_BIG]);
+        assert_eq!(v.superblock().total_blocks, total - 8);
+        clean(v);
+        // Changes held, then committed: their commit, then the raise.
+        let mut v = start();
+        v.hold();
+        v.put("g", b"y").unwrap();
+        v.sb.generation = line;
+        v.commit_held().unwrap();
+        assert_eq!(slot_versions(&v.device), [VERSION_BIG, VERSION_BIG]);
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "g"), b"y");
+        // A repair's commit.
+        let mut v = start();
+        v.link("f", "h").unwrap();
+        v.sb.generation = line;
+        let root = v.root();
+        v.repair_links_for_test(root, 1, 5);
+        let (device, _, report) = crate::check::repair(v.into_device()).map_err(|(_, why)| why).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+        assert_eq!(slot_versions(&device), [VERSION_BIG, VERSION_BIG]);
+        let mut v = clean(Volume::mount(device).unwrap());
+        assert_eq!(read(&mut v, "h"), b"x");
+    }
+
+    #[test]
     fn an_encrypted_volume_is_never_raised_to_26() {
         // The feature said in memory only: what an encrypted volume's
         // commits decide, on a disk that does not seal.
@@ -22478,25 +23154,35 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_of_26_bigger_than_this_code_mounts_is_refused_by_mount_and_check() {
-        let v = made26(BIG_TOTAL);
-        let mut device = v.into_device();
-        let sb = Superblock::parse(&device.blocks[SUPER_A as usize]);
-        let big = Superblock { total_blocks: MAX_BLOCKS17 + 1, ..sb }.sealed();
-        assert!(big.is_valid(), "valid to the format: up to MAX_BLOCKS26");
-        device.blocks[SUPER_A as usize] = big.to_block();
-        let Err(why) = crate::check::check(&mut device) else { panic!("checked") };
-        assert!(why.contains("more than this code"), "{why}");
-        assert!(matches!(Volume::mount(device), Err(Error::BadSize)));
-        // The older slot too big, the newer one not: refused all the same.
+    fn a_slot_of_26_past_max_blocks17_has_a_radix_map_or_none_believed() {
+        // A slot of 26 that says MAX_BLOCKS17 + 1 blocks over a map of
+        // version 17's layout: the map is not believed (JAM9 does not
+        // reach that far; its index is not read past its end), mount
+        // walks the tree, check says so - and the next commit writes a
+        // JAMA map, which the next mount believes.
         let mut v = made26(BIG_TOTAL);
         v.put("f", b"x").unwrap();
-        let mut device = v.into_device();
-        let older = if live_slot(&device) == SUPER_A { SUPER_B } else { SUPER_A } as usize;
-        let sb = Superblock::parse(&device.blocks[older]);
-        device.blocks[older] = Superblock { total_blocks: MAX_BLOCKS17 + 1, ..sb }.sealed().to_block();
-        assert!(crate::check::check(&mut device).is_err());
-        assert!(matches!(Volume::mount(device), Err(Error::BadSize)));
+        let device = v.into_device();
+        let mut device = Sparse { blocks: device.blocks.into_iter().enumerate().map(|(n, b)| (n as u64, b)).collect(), total: MAX_BLOCKS17 + 1 };
+        for slot in [SUPER_A, SUPER_B] {
+            let sb = Superblock::parse(&device.blocks[&slot]);
+            if sb.version == VERSION_BIG {
+                device.blocks.insert(slot, Superblock { total_blocks: MAX_BLOCKS17 + 1, ..sb }.sealed().to_block());
+            }
+        }
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(report.problems.iter().any(|p| p.kind == crate::check::Kind::Map), "{:?}", report.problems);
+        let mut v = Volume::mount(device).unwrap();
+        assert!(v.map.is_none(), "not believed: walked");
+        assert_eq!(read_of(&mut v, "f"), b"x");
+        v.put("g", b"y").unwrap();
+        assert!(v.map.as_ref().is_some_and(|m| m.radix.is_some()), "the next map is JAMA");
+        let mut v = Volume::mount(v.into_device()).unwrap();
+        assert!(v.map.is_some(), "believed");
+        assert_eq!(read_of(&mut v, "g"), b"y");
+        // Past MAX_BLOCKS26: no slot.
+        let sb = *v.superblock();
+        assert!(!Superblock { total_blocks: MAX_BLOCKS26 + 1, ..sb }.sealed().is_valid());
     }
 
     #[test]
@@ -22513,5 +23199,542 @@ mod tests {
         let mut v = Volume::mount(device).unwrap();
         assert_eq!(v.superblock().generation, generation);
         assert_eq!(read(&mut v, "f"), b"there");
+    }
+
+    // ---- version 26: the JAMA free map, volumes past MAX_BLOCKS17 ------
+
+    use crate::device::SparseCachingDisk;
+
+    /// 20 TiB of blocks.
+    const TIB20: u64 = 20 << 28;
+    /// 10 TiB of blocks: under MAX_BLOCKS17.
+    const TIB10: u64 = 10 << 28;
+    /// A JAM9 volume's size (more chunks than JAM8's index names), small
+    /// enough to cut the power at every write of its grow past the line.
+    const JAM9_SIZE: u64 = 10_000_000;
+    /// The first block past u32 that a test's allocation starts at
+    /// (`low_mark`): docs/design/taajfs-pools.md, Part 5, test 2.
+    const PAST_U32: u64 = (1 << 32) + 5;
+
+    /// A volume of version 26, `size` blocks, on a sparse disk of
+    /// `total`.
+    fn big26(size: u64, total: u64) -> Volume<SparseCachingDisk> {
+        let mut device = SparseCachingDisk::new(BTreeMap::new(), total, None);
+        format26(&mut device, size).unwrap();
+        Volume::mount(device).unwrap()
+    }
+
+    /// The volume's JAMA map.
+    fn radix_of<D: BlockDevice>(v: &Volume<D>) -> &jama::Tree {
+        v.map.as_ref().and_then(|m| m.radix.as_ref()).expect("a JAMA map")
+    }
+
+    /// The volume on `device` mounted again and checked: clean, its map
+    /// believed.
+    fn sound(v: Volume<SparseCachingDisk>) -> Volume<SparseCachingDisk> {
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems.iter().map(|p| p.what.clone()).collect::<Vec<_>>());
+        let v = Volume::mount(device).unwrap();
+        assert!(v.map.is_some(), "the map on the disk is believed");
+        v
+    }
+
+    /// Cuts the power at every request (write or flush) of `op` on a
+    /// volume whose sparse disk holds `base` (`total` blocks), for each
+    /// way a disk's cache may land (`landings` of them, as the record's
+    /// cut models do): only the superblocks, nothing, everything, and
+    /// seeded random halves (the odd ones with the superblocks). After
+    /// each, the volume mounts, `verify` holds - told whether `op`
+    /// returned done - and the check is clean. Returns how many cuts.
+    fn cut_everywhere(base: &BTreeMap<u64, Block>, total: u64, landings: u32, op: &dyn Fn(&mut Volume<SparseCachingDisk>) -> bool, verify: &dyn Fn(&mut Volume<SparseCachingDisk>, bool, &str)) -> usize {
+        let mut tried = 0;
+        for landing in 0..landings {
+            let mut seed = 0x9e37_79b9u32 ^ landing.wrapping_mul(0x85eb_ca6b);
+            for requests in 0.. {
+                let mut v = Volume::mount(SparseCachingDisk::new(base.clone(), total, Some(requests))).unwrap();
+                let finished = op(&mut v);
+                let mut device = v.into_device();
+                device.lose_power(|n| match landing {
+                    0 => n == SUPER_A || n == SUPER_B,
+                    1 => false,
+                    2 => true,
+                    _ if landing % 2 == 1 && (n == SUPER_A || n == SUPER_B) => true,
+                    _ => {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        seed & 1 == 0
+                    }
+                });
+                let said = format!("landing {landing}, after {requests} requests");
+                let mut v = Volume::mount(device).unwrap_or_else(|e| panic!("{said}: no mount: {e}"));
+                verify(&mut v, finished, &said);
+                fsck_clean(&mut v.into_device(), &said);
+                tried += 1;
+                if finished {
+                    break;
+                }
+            }
+        }
+        tried
+    }
+
+    #[test]
+    fn jama_volumes_of_2_to_the_36_and_2_to_the_51_blocks_hold_files_past_u32() {
+        for total in [1 << 36, MAX_BLOCKS26] {
+            let mut v = big26(total, total);
+            v.set_clock(clock_at_5000);
+            v.allow_inline().unwrap();
+            // Everything from here on past u32, for real.
+            v.low_mark = PAST_U32;
+            v.put("big", &pattern(40 * BLOCK_SIZE + 3, 1)).unwrap();
+            v.put("small", b"in its inode").unwrap();
+            v.make_directory("d").unwrap();
+            v.put("d/f", &pattern(9000, 2)).unwrap();
+            v.symlink("d/link", b"../big").unwrap();
+            for path in ["big", "small", "d", "d/f", "d/link"] {
+                v.set_attribute(path, text("a", path)).unwrap();
+            }
+            v.put("gone", &pattern(3 * BLOCK_SIZE, 3)).unwrap();
+            v.rename("d/f", "moved").unwrap();
+            v.delete("gone").unwrap();
+            let mut v = sound(v);
+            for path in ["big", "small", "moved", "d/link"] {
+                assert!(v.lookup(path).unwrap().inode >= PAST_U32, "{path}'s inode past u32");
+                assert_eq!(first_magic(&mut v, path), fmt26::MAGIC_INODE9, "{path}: JAI9, its attributes past u32");
+            }
+            assert_eq!(first_magic(&mut v, "d"), fmt26::MAGIC_DIR9);
+            assert!(v.superblock().root_dir >= PAST_U32 && v.superblock().free_map() >= PAST_U32);
+            assert_eq!(read_of(&mut v, "big"), pattern(40 * BLOCK_SIZE + 3, 1));
+            assert_eq!(read_of(&mut v, "moved"), pattern(9000, 2));
+            assert_eq!(read_of(&mut v, "small"), b"in its inode");
+            assert_eq!(v.attributes("d").unwrap(), [text("a", "d")]);
+            assert!(v.lookup("gone").is_err());
+            // The map: the root, its path, and the leaves that hold
+            // anything - leaf 0 (the superblocks, the first root) and the
+            // one past u32 - read at mount; memory for those two pages.
+            let tree = radix_of(&v);
+            assert_eq!(tree.height, jama::height(jama::leaves(total)));
+            assert_eq!(tree.leaves.keys().copied().collect::<Vec<u64>>(), [0, crate::bitmap::page_of(PAST_U32).0]);
+            assert!(tree.nodes.len() <= 2 * usize::from(tree.height), "{} nodes", tree.nodes.len());
+            assert_eq!(v.used.pages_there(), 2);
+            let device = v.into_device();
+            assert!(device.blocks.len() < 200, "{} blocks on the disk", device.blocks.len());
+        }
+    }
+
+    #[test]
+    fn a_jama_volume_of_20_tib_mounts_in_memory_bounded_by_what_is_used() {
+        let mut v = big26(TIB20, TIB20);
+        // Files in four places far apart: four regions in use, and leaf 0.
+        for (i, at) in [FIRST_DATA, 1 << 31, PAST_U32, TIB20 - 1000].into_iter().enumerate() {
+            v.low_mark = at;
+            v.put(&format!("f{i}"), &pattern(5 * BLOCK_SIZE, i as u8)).unwrap();
+        }
+        let v = sound(v);
+        // 4 KiB a region that holds anything, a table of the page
+        // directory for each 64 GiB of them - not 340 MiB, as a map of
+        // every chunk of 20 TiB would be.
+        let pages = v.used.pages_there();
+        assert!((4..=6).contains(&pages), "{pages} pages");
+        assert!(v.used.tables_there() <= 5);
+        assert_eq!(radix_of(&v).leaves.len() as u64, pages);
+        let mut v = v;
+        for i in 0..4 {
+            assert_eq!(read_of(&mut v, &format!("f{i}")), pattern(5 * BLOCK_SIZE, i as u8));
+        }
+    }
+
+    #[test]
+    fn a_power_cut_at_every_write_of_a_commit_on_a_20_tib_jama_volume_leaves_old_or_new() {
+        let mut v = big26(TIB20, TIB20);
+        v.put("old", b"before").unwrap();
+        v.put("gone", &pattern(2 * BLOCK_SIZE, 4)).unwrap();
+        v.low_mark = PAST_U32;
+        v.make_directory("far").unwrap();
+        v.put("far/f", &pattern(3 * BLOCK_SIZE, 5)).unwrap();
+        let base = v.into_device().blocks;
+        let new_data = pattern(3 * BLOCK_SIZE + 7, 9);
+        // Blocks given out past u32 and freed below it: leaves change in
+        // both places, and the one below may become a hole.
+        let op = |v: &mut Volume<SparseCachingDisk>| {
+            v.low_mark = PAST_U32 + 100_000;
+            v.put("old", &new_data).is_ok() && v.delete("gone").is_ok() && v.put("far/new", b"also").is_ok()
+        };
+        let verify = |v: &mut Volume<SparseCachingDisk>, finished: bool, said: &str| {
+            let old = contents(v, "old");
+            let new = v.lookup("far/new").is_ok();
+            if finished {
+                assert_eq!((&old, new), (&new_data, true), "{said}: changes that returned Ok were lost");
+            }
+            assert!(old == b"before" || old == new_data, "{said}: neither state");
+            assert!(!new || (old == new_data && v.lookup("gone").is_err()), "{said}: a later change without an earlier one");
+            assert_eq!(contents(v, "far/f"), pattern(3 * BLOCK_SIZE, 5), "{said}");
+            assert!(v.map.as_ref().is_none_or(|m| m.radix.is_some()), "{said}: a map past the line is JAMA");
+        };
+        let cuts = cut_everywhere(&base, TIB20, 24, &op, &verify);
+        std::eprintln!("cut points: a commit on a 20 TiB JAMA volume: {cuts}");
+        assert!(cuts > 500, "only {cuts} cuts");
+    }
+
+    #[test]
+    fn ordinary_commits_on_a_small_jama_volume_leave_old_or_new_at_every_cut() {
+        // The switch: JAMA on a volume of 4096 blocks, every cut of a few
+        // commits, on the reordering cache (Part 5, test 5's last case).
+        let _jama = Jama::set(true);
+        let mut v = big26(BIG_TOTAL, BIG_TOTAL);
+        v.put("old", b"before").unwrap();
+        v.put("gone", &pattern(5 * BLOCK_SIZE, 4)).unwrap();
+        assert!(v.map.as_ref().is_some_and(|m| m.radix.is_some()));
+        let base = v.into_device().blocks;
+        let new_data = pattern(9 * BLOCK_SIZE + 7, 9);
+        let op = |v: &mut Volume<SparseCachingDisk>| {
+            v.hold();
+            let held = v.put("held", b"h").is_ok() && v.commit_held().is_ok();
+            held && v.put("old", &new_data).is_ok() && v.delete("gone").is_ok()
+        };
+        let verify = |v: &mut Volume<SparseCachingDisk>, finished: bool, said: &str| {
+            let old = contents(v, "old");
+            if finished {
+                assert_eq!(old, new_data, "{said}: lost");
+                assert!(v.lookup("gone").is_err() && v.lookup("held").is_ok(), "{said}");
+            }
+            assert!(old == b"before" || old == new_data, "{said}: neither state");
+            assert!(old == b"before" || v.lookup("held").is_ok(), "{said}: a later change without an earlier one");
+            assert!(v.map.as_ref().is_none_or(|m| m.radix.is_some()), "{said}: JAMA stays");
+        };
+        let cuts = cut_everywhere(&base, BIG_TOTAL, 40, &op, &verify);
+        std::eprintln!("cut points: commits on a small JAMA volume: {cuts}");
+        assert!(cuts > 500, "only {cuts} cuts");
+    }
+
+    #[test]
+    fn a_repair_of_a_20_tib_jama_volume_writes_a_map_that_marks_its_own_blocks() {
+        // Leaves far from where the map's blocks are: a repair's map, walked
+        // from its tree, keeps none of the old map's blocks, which it
+        // frees - a leaf kept where it was would be free in the map that
+        // names it.
+        let mut v = big26(TIB20, TIB20);
+        v.put("f", b"x").unwrap();
+        v.link("f", "g").unwrap();
+        for (i, at) in [PAST_U32, TIB20 / 2, TIB20 - 1000].into_iter().enumerate() {
+            v.low_mark = at;
+            v.put(&format!("far{i}"), &pattern(3 * BLOCK_SIZE, i as u8)).unwrap();
+        }
+        v.low_mark = 0;
+        let root = v.root();
+        v.repair_links_for_test(root, 1, 5);
+        let (device, _, report) = crate::check::repair(v.into_device()).map_err(|(_, why)| why).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+        let mut v = sound(Volume::mount(device).unwrap());
+        assert!(v.map.as_ref().is_some_and(|m| m.radix.is_some()));
+        for i in 0..3 {
+            assert_eq!(read_of(&mut v, &format!("far{i}")), pattern(3 * BLOCK_SIZE, i as u8));
+        }
+        // And changed after: its blocks are not given out again.
+        v.put("after", &pattern(9 * BLOCK_SIZE, 7)).unwrap();
+        let mut v = sound(v);
+        assert_eq!(read_of(&mut v, "far1"), pattern(3 * BLOCK_SIZE, 1));
+    }
+
+    #[test]
+    fn the_reserve_of_a_jama_map_counts_a_node_over_each_leaf_far_apart() {
+        // Ten leaves in ten subtrees of level 1, three levels: each a
+        // node of level 1, up to as many of level 2 as there are, the
+        // root; and the map's own two new leaves too.
+        let leaves = jama::span(3);
+        assert_eq!(jama::worst(10, leaves), 12 + 12 + 12 + 1);
+        assert_eq!(jama::worst(10, jama::span(2)), 12 + 12 + 1);
+        assert_eq!(jama::worst(0, 1), 2 + 1, "one leaf: the root above it");
+        // Never more nodes at a level than it has.
+        assert_eq!(jama::worst(1000, jama::span(2)), 1002 + 203 + 1);
+    }
+
+    #[test]
+    fn a_leaf_emptied_becomes_a_hole_and_its_block_is_freed() {
+        let _jama = Jama::set(true);
+        let total = 8064 + 40 * 32768;
+        let mut v = big26(total, total);
+        v.put("low", b"x").unwrap();
+        v.low_mark = 8064 + 20 * 32768 + 5;
+        v.put("far", &pattern(3 * BLOCK_SIZE, 1)).unwrap();
+        // The commit that wrote "far" put its map blocks there too.
+        let leaf = crate::bitmap::page_of(v.low_mark).0;
+        let block = radix_of(&v).leaves[&leaf].0 .0;
+        v.low_mark = 0;
+        v.delete("far").unwrap();
+        // Its region empty once its map blocks move down: a hole.
+        v.put("again", b"y").unwrap();
+        let tree = radix_of(&v);
+        assert!(!tree.leaves.contains_key(&leaf), "a hole: {:?}", tree.leaves.keys().collect::<Vec<_>>());
+        assert_eq!(v.used.get(block), Some(false), "its block freed");
+        assert_eq!(v.used.pages_there(), 1);
+        sound(v);
+    }
+
+    #[test]
+    fn a_grow_across_max_blocks17_raises_to_26_and_turns_jam9_into_jama() {
+        // 10 TiB of version 17 (a JAM9 map), grown to 20 TiB: raised to
+        // 26 first, then the resize's commit writes JAMA, keeping the
+        // chunks that hold anything as leaves where they are.
+        let mut device = SparseCachingDisk::new(BTreeMap::new(), TIB20, None);
+        format17(&mut device, TIB10).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.put("f", b"before").unwrap();
+        v.low_mark = TIB10 / 2;
+        v.put("mid", &pattern(4 * BLOCK_SIZE, 1)).unwrap();
+        // The raise's commits and the resize's allocate low: the chunk of
+        // "mid" changes no more.
+        v.low_mark = 0;
+        v.put("f", b"before").unwrap();
+        let map = v.map.as_ref().unwrap();
+        assert!(map.radix.is_none() && !map.groups.is_empty(), "JAM9");
+        let chunk = crate::bitmap::page_of(TIB10 / 2).0;
+        let chunk_block = map.chunks[chunk as usize - 1].0;
+        v.resize(TIB20).unwrap();
+        assert_eq!(slot_versions_of(&v.device), [VERSION_BIG, VERSION_BIG]);
+        let tree = radix_of(&v);
+        assert_eq!(tree.leaves.get(&chunk).map(|l| l.0 .0), Some(chunk_block), "a chunk kept as a leaf, where it was");
+        assert!(tree.leaves.len() <= 3, "the chunks with nothing in use are holes: {}", tree.leaves.len());
+        // Files past u32, for real.
+        v.low_mark = PAST_U32;
+        v.put("past", &pattern(6 * BLOCK_SIZE, 2)).unwrap();
+        let mut v = sound(v);
+        assert_eq!(v.superblock().total_blocks, TIB20);
+        assert_eq!(read_of(&mut v, "past"), pattern(6 * BLOCK_SIZE, 2));
+        // Back below the line: what is past the new end moved, and the
+        // map stays JAMA (one change of format a volume, never back).
+        v.resize(TIB10).unwrap();
+        assert!(v.map.as_ref().is_some_and(|m| m.radix.is_some()), "JAMA, below the line too");
+        let mut v = sound(v);
+        assert!(v.map.as_ref().is_some_and(|m| m.radix.is_some()));
+        assert_eq!(v.superblock().total_blocks, TIB10);
+        assert_eq!(read_of(&mut v, "past"), pattern(6 * BLOCK_SIZE, 2));
+        assert_eq!(read_of(&mut v, "mid"), pattern(4 * BLOCK_SIZE, 1));
+        assert!(v.lookup("past").unwrap().inode < TIB10);
+        v.put("after", b"z").unwrap();
+        let mut v = sound(v);
+        assert_eq!(read_of(&mut v, "f"), b"before");
+    }
+
+    /// Which versions the two slots of a sparse disk say.
+    fn slot_versions_of(device: &SparseCachingDisk) -> [u32; 2] {
+        [SUPER_A, SUPER_B].map(|slot| Superblock::parse(&device.blocks.get(&slot).copied().unwrap_or_else(empty_block)).version)
+    }
+
+    #[test]
+    fn a_power_cut_at_every_write_of_a_grow_across_the_line_leaves_old_or_new() {
+        // A raise to 26 (two commits) and the resize's, which turns JAM9
+        // into JAMA, past u32.
+        let mut device = SparseCachingDisk::new(BTreeMap::new(), 1 << 33, None);
+        format17(&mut device, JAM9_SIZE).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.put("f", &pattern(2 * BLOCK_SIZE, 1)).unwrap();
+        v.low_mark = JAM9_SIZE - 50_000;
+        v.put("g", b"high").unwrap();
+        assert!(v.map.as_ref().is_some_and(|m| !m.groups.is_empty()), "JAM9");
+        let base = v.into_device().blocks;
+        let op = |v: &mut Volume<SparseCachingDisk>| v.resize(1 << 33).is_ok();
+        let verify = |v: &mut Volume<SparseCachingDisk>, finished: bool, said: &str| {
+            let total = v.superblock().total_blocks;
+            assert!(total == JAM9_SIZE || total == 1 << 33, "{said}: {total} blocks");
+            if finished {
+                assert_eq!(total, 1 << 33, "{said}: lost");
+            }
+            if total == 1 << 33 {
+                assert_eq!(slot_versions_of(&v.device), [VERSION_BIG, VERSION_BIG], "{said}");
+                assert!(v.map.as_ref().is_none_or(|m| m.radix.is_some()), "{said}: JAMA");
+            }
+            assert_eq!(contents(v, "f"), pattern(2 * BLOCK_SIZE, 1), "{said}");
+            assert_eq!(contents(v, "g"), b"high", "{said}");
+        };
+        let cuts = cut_everywhere(&base, 1 << 33, 8, &op, &verify);
+        std::eprintln!("cut points: a grow across MAX_BLOCKS17 (raise and conversion): {cuts}");
+        assert!(cuts > 50, "only {cuts} cuts");
+    }
+
+    #[test]
+    fn a_power_cut_at_every_write_of_a_shrink_across_the_line_leaves_old_or_new() {
+        // A JAMA volume of 2^33 blocks, files past u32, shrunk to under
+        // MAX_BLOCKS17 - which moves them first, in a commit of its own.
+        let mut v = big26(1 << 33, 1 << 33);
+        v.put("f", &pattern(2 * BLOCK_SIZE, 1)).unwrap();
+        v.low_mark = PAST_U32;
+        v.put("past", &pattern(3 * BLOCK_SIZE, 2)).unwrap();
+        let base = v.into_device().blocks;
+        let op = |v: &mut Volume<SparseCachingDisk>| v.resize(JAM9_SIZE).is_ok();
+        let verify = |v: &mut Volume<SparseCachingDisk>, finished: bool, said: &str| {
+            let total = v.superblock().total_blocks;
+            assert!(total == JAM9_SIZE || total == 1 << 33, "{said}: {total} blocks");
+            if finished {
+                assert_eq!(total, JAM9_SIZE, "{said}: lost");
+            }
+            assert!(v.map.as_ref().is_none_or(|m| m.radix.is_some()), "{said}: JAMA, never back");
+            assert_eq!(contents(v, "f"), pattern(2 * BLOCK_SIZE, 1), "{said}");
+            assert_eq!(contents(v, "past"), pattern(3 * BLOCK_SIZE, 2), "{said}");
+        };
+        let cuts = cut_everywhere(&base, 1 << 33, 8, &op, &verify);
+        std::eprintln!("cut points: a shrink across MAX_BLOCKS17: {cuts}");
+        assert!(cuts > 50, "only {cuts} cuts");
+    }
+
+    /// Sizes whose JAMA maps have one level, two and three.
+    const HEIGHT1: u64 = 8064 + 150 * 32768;
+    const HEIGHT2: u64 = 8064 + 300 * 32768;
+    const HEIGHT3: u64 = 8064 + (203 * 203 + 10) * 32768;
+
+    #[test]
+    fn a_jama_map_grows_and_shrinks_in_height_with_the_volume() {
+        let _jama = Jama::set(true);
+        let mut v = big26(HEIGHT1, HEIGHT3);
+        v.put("f", b"one").unwrap();
+        assert_eq!(radix_of(&v).height, 1);
+        v.resize(HEIGHT2).unwrap();
+        assert_eq!(radix_of(&v).height, 2);
+        v.low_mark = HEIGHT2 - 1000;
+        v.put("g", &pattern(2 * BLOCK_SIZE, 1)).unwrap();
+        let mut v = sound(v);
+        assert_eq!(radix_of(&v).height, 2);
+        v.resize(HEIGHT3).unwrap();
+        assert_eq!(radix_of(&v).height, 3);
+        v.low_mark = HEIGHT3 - 1000;
+        v.put("h", &pattern(2 * BLOCK_SIZE, 2)).unwrap();
+        let mut v = sound(v);
+        assert_eq!(radix_of(&v).height, 3);
+        // Down again: two levels, then one, the blocks past each end
+        // moved below it.
+        v.low_mark = 0;
+        v.resize(HEIGHT2).unwrap();
+        assert_eq!(radix_of(&v).height, 2);
+        let mut v = sound(v);
+        v.resize(HEIGHT1).unwrap();
+        let mut v = sound(v);
+        assert_eq!(radix_of(&v).height, 1);
+        assert!(radix_of(&v).nodes.is_empty(), "the root alone above the leaves");
+        assert_eq!(read_of(&mut v, "f"), b"one");
+        assert_eq!(read_of(&mut v, "g"), pattern(2 * BLOCK_SIZE, 1));
+        assert_eq!(read_of(&mut v, "h"), pattern(2 * BLOCK_SIZE, 2));
+    }
+
+    #[test]
+    fn a_power_cut_at_every_write_of_a_jama_height_change_leaves_old_or_new() {
+        let _jama = Jama::set(true);
+        for (from, to) in [(HEIGHT1, HEIGHT2), (HEIGHT2, HEIGHT1)] {
+            let mut v = big26(from, HEIGHT2);
+            v.put("f", b"one").unwrap();
+            // Past HEIGHT1 on the bigger volume, which a shrink moves.
+            v.low_mark = HEIGHT1 + 1000;
+            v.put("g", &pattern(2 * BLOCK_SIZE, 1)).unwrap();
+            let base = v.into_device().blocks;
+            let op = |v: &mut Volume<SparseCachingDisk>| v.resize(to).is_ok();
+            let verify = |v: &mut Volume<SparseCachingDisk>, finished: bool, said: &str| {
+                let total = v.superblock().total_blocks;
+                assert!(total == from || total == to, "{said}: {total} blocks");
+                if finished {
+                    assert_eq!(total, to, "{said}: lost");
+                }
+                if let Some(map) = v.map.as_ref() {
+                    let height = map.radix.as_ref().map(|tree| tree.height);
+                    assert_eq!(height, Some(jama::height(jama::leaves(total))), "{said}");
+                }
+                assert_eq!(contents(v, "f"), b"one", "{said}");
+                assert_eq!(contents(v, "g"), pattern(2 * BLOCK_SIZE, 1), "{said}");
+            };
+            let cuts = cut_everywhere(&base, HEIGHT2, 8, &op, &verify);
+            std::eprintln!("cut points: a JAMA height change {from} to {to} blocks: {cuts}");
+            assert!(cuts > 30, "only {cuts} cuts");
+        }
+    }
+
+    /// The disk `base` of a JAMA volume whose map is `tree` (superblock
+    /// `sb`), with the map's block at (`level`, `index`) - 0 a leaf,
+    /// `tree.height` the root - changed by `change`, and every check of
+    /// it on the path from the root made the new one: the root's in the
+    /// live slot, whose record is taken off, so that the map alone is
+    /// wrong, and wrong only in its form.
+    fn map_changed(base: &BTreeMap<u64, Block>, sb: &Superblock, tree: &jama::Tree, (level, index): (u16, u64), change: &dyn Fn(&mut Block)) -> BTreeMap<u64, Block> {
+        let mut blocks = base.clone();
+        let block_of = |level: u16, index: u64| match level {
+            0 => tree.leaves[&index].0 .0,
+            _ if level == tree.height => sb.free_map(),
+            _ => tree.nodes[&(level, index)].0 .0,
+        };
+        let number = block_of(level, index);
+        let mut block = blocks.get(&number).copied().unwrap_or_else(empty_block);
+        change(&mut block);
+        let mut check = block_check(&block);
+        blocks.insert(number, block);
+        let (mut level, mut index) = (level, index);
+        while level < tree.height {
+            let parent = (level + 1, index / jama::FANOUT as u64);
+            let number = block_of(parent.0, parent.1);
+            let mut block = blocks[&number];
+            let slot = (index % jama::FANOUT as u64) as usize;
+            put_u32(&mut block, jama::NODE_HEADER + slot * jama::CHILD + 8, check);
+            check = block_check(&block);
+            blocks.insert(number, block);
+            (level, index) = parent;
+        }
+        let live = [SUPER_A, SUPER_B].into_iter().find(|&slot| Superblock::parse(&blocks[&slot]).generation == sb.generation).expect("the live slot");
+        let changed = Superblock { map_check: check, features_word: sb.features_word & !FEATURE_RECORD, ..*sb };
+        blocks.insert(live, changed.sealed().to_block());
+        blocks
+    }
+
+    #[test]
+    fn a_jama_map_in_any_other_form_is_not_believed_and_mount_walks() {
+        // Two levels, leaves under two nodes; then each rule of the one
+        // form broken (Part 5, tests 25 and 31), the checks made to match:
+        // the map is not believed, mount walks the tree, check says so,
+        // and the next commit writes a map that is.
+        let _jama = Jama::set(true);
+        let mut v = big26(HEIGHT2, HEIGHT2);
+        v.put("low", b"x").unwrap();
+        v.low_mark = 8064 + 250 * 32768;
+        v.put("high", &pattern(2 * BLOCK_SIZE, 1)).unwrap();
+        let sb = *v.superblock();
+        let tree = radix_of(&v).clone();
+        assert_eq!((tree.height, tree.nodes.len()), (2, 2));
+        let far = *tree.leaves.keys().last().unwrap();
+        let free_bit = (0..32768u64).find(|&bit| v.used.get(crate::bitmap::page_start(far) + bit) == Some(false)).unwrap();
+        let base = v.into_device().blocks;
+        let count_at = 6;
+        let used_at = 16;
+        let child_used = |slot: usize| jama::NODE_HEADER + slot * jama::CHILD + POINTER;
+        type Case<'a> = (&'a str, (u16, u64), &'a dyn Fn(&mut Block));
+        let cases: [Case; 8] = [
+            ("a root of zeros", (2, 0), &|b| b.fill(0)),
+            ("a count other than the geometry's", (2, 0), &|b| b[count_at] += 1),
+            ("a node's used that disagrees with its children's", (2, 0), &|b| {
+                let used = get_u64(b, used_at);
+                put_u64(b, used_at, used + 1);
+            }),
+            ("a child's used that disagrees with its node's own", (2, 0), &|b| {
+                let (child, used) = (get_u64(b, child_used(1)), get_u64(b, used_at));
+                put_u64(b, child_used(1), child + 1);
+                put_u64(b, used_at, used + 1);
+            }),
+            ("bytes past the children", (2, 0), &|b| b[BLOCK_SIZE - 1] = 1),
+            ("a node of zeros", (1, 1), &|b| b.fill(0)),
+            ("a leaf of zeros", (0, far), &|b| b.fill(0)),
+            ("a leaf whose count is not its bits", (0, far), &|b| b[(free_bit / 8) as usize] |= 1 << (free_bit % 8)),
+        ];
+        for (what, place, change) in cases {
+            let blocks = map_changed(&base, &sb, &tree, place, change);
+            let mut device = SparseCachingDisk::new(blocks, HEIGHT2, None);
+            let report = crate::check::check(&mut device).unwrap();
+            assert!(report.problems.iter().any(|p| p.kind == crate::check::Kind::Map), "{what}: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert!(v.map.is_none(), "{what}: believed");
+            assert_eq!(read_of(&mut v, "high"), pattern(2 * BLOCK_SIZE, 1), "{what}");
+            v.put("after", b"y").unwrap();
+            let mut v = sound(v);
+            assert_eq!(read_of(&mut v, "low"), b"x", "{what}");
+        }
+        // Unchanged, the same steps: a map that reads.
+        let blocks = map_changed(&base, &sb, &tree, (2, 0), &|_| {});
+        let live = [SUPER_A, SUPER_B].map(|slot| Superblock::parse(&blocks[&slot])).into_iter().max_by_key(|sb| sb.generation).unwrap();
+        assert!(crate::check::read_map(&mut SparseCachingDisk::new(blocks, HEIGHT2, None), &live).is_ok(), "the map as it was reads");
     }
 }

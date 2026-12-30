@@ -155,7 +155,9 @@ const fn table_of(page: u64) -> (u64, usize) {
 
 /// How many bits of a page are 1: its first `bytes` bytes.
 fn ones(bits: &Block, bytes: usize) -> u64 {
-    bits[..bytes].chunks_exact(8).map(|word| u64::from(u64::from_le_bytes(word.try_into().expect("8 bytes")).count_ones())).sum()
+    let (words, rest) = bits[..bytes].as_chunks::<8>();
+    debug_assert!(rest.is_empty(), "a page is whole words");
+    words.iter().map(|&word| u64::from(u64::from_le_bytes(word).count_ones())).sum()
 }
 
 impl Bitmap {
@@ -321,7 +323,7 @@ impl Bitmap {
     }
 
     /// The first page at or past `page` that is there.
-    fn next_page(&self, page: u64) -> Option<u64> {
+    pub(crate) fn next_page(&self, page: u64) -> Option<u64> {
         let (key, at) = table_of(page);
         for (&t, table) in self.tables.range(key..) {
             let from = if t == key { at } else { 0 };

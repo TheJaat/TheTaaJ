@@ -1197,13 +1197,14 @@ pub const fn map9_groups(chunks: usize) -> usize {
 pub const MAX_BLOCKS26: u64 = 1 << 51;
 
 /// The most blocks this code makes, grows or mounts a volume of
-/// `version` to. Version 26's limit is MAX_BLOCKS26, but a free map past
-/// MAX_BLOCKS17 is JAMA (docs/design/taajfs-pools.md), which this code
-/// does not write yet: so 26 stays at MAX_BLOCKS17 until it does. A
-/// slot of 26 that says more is valid - the newest is chosen as ever -
-/// and the volume is not mounted (`Volume::mount`).
+/// `version` to: what its free map reaches - version 26's, JAMA
+/// (`jama`), MAX_BLOCKS26. A slot that says more is not mounted
+/// (`Volume::mount`), nor checked: no map, Bitmap or walk is sized by
+/// a number the disk says past it.
 pub const fn max_blocks(version: u32) -> u64 {
-    if version >= VERSION_LIMITS {
+    if version >= VERSION_BIG {
+        MAX_BLOCKS26
+    } else if version >= VERSION_LIMITS {
         MAX_BLOCKS17
     } else if version >= VERSION_CHECKSUMS {
         MAX_BLOCKS8
@@ -2612,6 +2613,98 @@ impl Inode {
         }
         block
     }
+}
+
+/// A walk down a version-8 file's index (fs-pool-1): its index blocks,
+/// the runs of data pointers each holds, and the holes - one index
+/// block at a time, depth first, so its memory is the depth's few
+/// blocks of pointers, never a list of the whole file (a sparse file of
+/// 50 TiB would be some 200 GiB of one). The data blocks under a hole
+/// in the index are one `Hole`, however many.
+///
+/// Its user reads each index block `next` names (`Piece::Index`), its
+/// own way, and gives back its first `entries` pointers (`enter`)
+/// before the next call. The inode is taken as its fields say: its
+/// user checks first that its depth, count and pointers agree.
+pub struct IndexWalk {
+    count: u64,
+    /// Index blocks entered and not yet done, the deepest last.
+    frames: Vec<IndexFrame>,
+    /// The index block named last, to be entered: its height and the
+    /// first data block under it.
+    named: Option<(u32, u64)>,
+}
+
+struct IndexFrame {
+    pointers: Vec<(u64, u32)>,
+    next: usize,
+    /// 0: data pointers; above, pointers to index blocks of the height
+    /// below.
+    height: u32,
+    /// The data block the first pointer starts at.
+    first: u64,
+}
+
+/// What an IndexWalk meets next.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Piece {
+    /// An index block, to be read and entered with its first `entries`
+    /// pointers (those past them are not the file's).
+    Index { pointer: (u64, u32), entries: usize },
+    /// Data pointers, holes among them (0), the first for data block
+    /// `first`.
+    Data { first: u64, pointers: Vec<(u64, u32)> },
+    /// `count` data blocks from `first` under a hole of the index.
+    Hole { first: u64, count: u64 },
+}
+
+impl IndexWalk {
+    pub fn new(inode: &Inode) -> IndexWalk {
+        let pointers = inode.blocks.iter().copied().zip(inode.checks.iter().copied().chain(core::iter::repeat(0))).collect();
+        IndexWalk { count: inode.block_count, frames: alloc::vec![IndexFrame { pointers, next: 0, height: u32::from(inode.depth), first: 0 }], named: None }
+    }
+
+    /// The pointers of the index block `next` named last.
+    pub fn enter(&mut self, pointers: Vec<(u64, u32)>) {
+        let (height, first) = self.named.take().expect("an index block named");
+        self.frames.push(IndexFrame { pointers, next: 0, height, first });
+    }
+}
+
+impl Iterator for IndexWalk {
+    type Item = Piece;
+
+    /// The next piece of the file, in order; None after the last.
+    fn next(&mut self) -> Option<Piece> {
+        assert!(self.named.is_none(), "an index block named and not entered");
+        let per = INDEX8_POINTERS as u64;
+        loop {
+            let frame = self.frames.last_mut()?;
+            if frame.height == 0 {
+                let frame = self.frames.pop().expect("there");
+                return Some(Piece::Data { first: frame.first, pointers: frame.pointers });
+            }
+            let Some(&pointer) = frame.pointers.get(frame.next) else {
+                self.frames.pop();
+                continue;
+            };
+            let span = per.pow(frame.height);
+            let first = frame.first + frame.next as u64 * span;
+            frame.next += 1;
+            let left = self.count.saturating_sub(first);
+            if left == 0 {
+                continue;
+            }
+            if pointer.0 == 0 {
+                return Some(Piece::Hole { first, count: left.min(span) });
+            }
+            let below = per.pow(frame.height - 1);
+            let entries = left.div_ceil(below).min(per) as usize;
+            self.named = Some((frame.height - 1, first));
+            return Some(Piece::Index { pointer, entries });
+        }
+    }
+
 }
 
 // ---- attributes (version 10) ---------------------------------------

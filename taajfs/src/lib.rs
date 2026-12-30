@@ -2,6 +2,8 @@
 //! underneath.
 //!
 //!   format  - the on-disk structures, bytes <-> values; no I/O
+//!   jama    - version 26's free map past about 10.6 TiB: a radix tree
+//!             of bitmap leaves with holes and counts (fs-pool-1)
 //!   device  - where blocks come from: the BlockDevice trait, and a disk
 //!             in memory for tests (which can pretend to lose power)
 //!   volume  - mount, read, and copy-on-write changes
@@ -37,6 +39,7 @@ pub mod cache;
 pub mod check;
 pub mod device;
 pub mod format;
+pub mod jama;
 pub mod lz4;
 pub mod names;
 pub mod partition;
@@ -56,5 +59,5 @@ pub use cache::Cache;
 pub(crate) fn covering() -> bool {
     std::env::var_os("TAAJ_COVERAGE").is_some()
 }
-pub use device::{discard_pieces, BlockDevice, CachingDisk, DeviceError, MemDevice};
+pub use device::{discard_pieces, BlockDevice, CachingDisk, DeviceError, MemDevice, SparseCachingDisk};
 pub use volume::{format as format_volume, format17 as format_volume17, format26 as format_volume26, format8 as format_volume8, format_encrypted, format_encrypted_with, Error, FileInfo, HeldVersion, Metadata, Scrub, ScrubCounts, Trim, View, Volume, WipeBegun, Wiped, Reseal};

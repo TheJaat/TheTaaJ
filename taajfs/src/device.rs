@@ -9,11 +9,12 @@
 //! Implementations: a disk in memory, here, for tests; an image file, in
 //! the host tool; virtio disk requests, in TheTaaJ's file service.
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::format::{block_check, empty_block, Block};
+use crate::format::{block_check, empty_block, Block, BLOCK_SIZE};
 
 /// What a device reports when a block cannot be read or written: what
 /// failed, and a number the device chose (an OS error code, a disk
@@ -558,6 +559,93 @@ impl BlockDevice for CachingDisk {
         }
         self.flushes += 1;
         Ok(())
+    }
+}
+
+/// `CachingDisk` over a sparse medium (fs-pool-1): blocks in a map, a
+/// block never written reading as zeros, so a test may cut the power on
+/// a volume of 20 TiB, or 8 EiB, in a few MiB of memory
+/// (docs/design/taajfs-pools.md, Part 5, test 5). `total` is how many
+/// blocks the disk has; a test that grows a volume makes it more first.
+/// A block written as zeros is dropped from the map, as it reads the
+/// same.
+pub struct SparseCachingDisk {
+    pub blocks: BTreeMap<u64, Block>,
+    pub total: u64,
+    /// Writes answered but not yet on the medium, oldest first.
+    pub cached: Vec<(u64, Block)>,
+    /// As CachingDisk's: requests (writes and flushes) until the power
+    /// goes.
+    pub requests_left: Option<usize>,
+    pub flushes: usize,
+}
+
+impl SparseCachingDisk {
+    pub fn new(blocks: BTreeMap<u64, Block>, total: u64, requests_left: Option<usize>) -> SparseCachingDisk {
+        SparseCachingDisk { blocks, total, cached: Vec::new(), requests_left, flushes: 0 }
+    }
+
+    /// One more request, if the power holds.
+    fn request(&mut self) -> Result<(), DeviceError> {
+        if let Some(left) = self.requests_left.as_mut() {
+            if *left == 0 {
+                return Err(DeviceError::new("simulated power loss"));
+            }
+            *left -= 1;
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, number: u64, block: Block) {
+        if block.iter().all(|&b| b == 0) {
+            self.blocks.remove(&number);
+        } else {
+            self.blocks.insert(number, block);
+        }
+    }
+
+    /// The power goes, as `CachingDisk::lose_power`: of the cached
+    /// writes, those `landed` says yes to reached the medium.
+    pub fn lose_power(&mut self, mut landed: impl FnMut(u64) -> bool) {
+        for (number, block) in core::mem::take(&mut self.cached) {
+            if landed(number) {
+                self.put(number, block);
+            }
+        }
+        self.requests_left = None;
+    }
+}
+
+impl BlockDevice for SparseCachingDisk {
+    fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
+        if number >= self.total {
+            return Err(DeviceError::new("read past the end"));
+        }
+        let newest = self.cached.iter().rev().find(|(n, _)| *n == number).map(|(_, block)| block);
+        *buffer = newest.or_else(|| self.blocks.get(&number)).copied().unwrap_or([0; BLOCK_SIZE]);
+        Ok(())
+    }
+
+    fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
+        self.request()?;
+        if number >= self.total {
+            return Err(DeviceError::new("write past the end"));
+        }
+        self.cached.push((number, *buffer));
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        self.request()?;
+        for (number, block) in core::mem::take(&mut self.cached) {
+            self.put(number, block);
+        }
+        self.flushes += 1;
+        Ok(())
+    }
+
+    fn blocks(&mut self) -> Option<u64> {
+        Some(self.total)
     }
 }
 

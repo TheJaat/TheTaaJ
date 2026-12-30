@@ -33,13 +33,14 @@ use crate::query::Indexed;
 use crate::format::{
     CommitRecord, block_check, dir_meta, DirMeta, VERSION_DIR_ATTRIBUTES, empty_block, get_pointer, get_u32, map8_chunks, map8_range, map_chunks, map_range,
     valid_buckets, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, FIRST_DATA, HASH8_BUCKETS_MAX,
-    HASH8_HEADER, HASH_HEADER, HASH_MAGIC, INDEX8_POINTERS, INDEX_BLOCKS, MAGIC,
+    HASH8_HEADER, HASH_HEADER, HASH_MAGIC, INDEX_BLOCKS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
     TYPE_FILE, TYPE_SYMLINK, TYPE_SOCKET, VERSION_SOCKETS, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes, VERSION_BIG_ATTRIBUTES, big_attributes_more, parse_big_attributes,
     Attribute, INLINE_MAX, FEATURE_INLINE, VERSION_INLINE, QUOTAS_FILE, FEATURE_QUOTAS, quotas_from_bytes, FEATURE_COMPRESSION, CLUSTER_BLOCKS, marker_of, cluster_stream, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, MAP_MAGIC9, MAP9_GROUP, map9_groups,
 };
-use crate::format::{is_hash8, max_blocks, max_depth};
+use crate::format::{is_hash8, max_blocks, max_depth, IndexWalk, Piece, MAP_CHUNKS_MAX, MAX_BLOCKS17, VERSION_BIG};
 use crate::bitmap::Bitmap;
+use crate::jama;
 use crate::volume::{Volume, MAX_DEPTH};
 
 /// A block's number and the CRC32 its pointer carries (0: none).
@@ -855,68 +856,76 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             return Ok(0);
         }
         let count = inode.block_count;
-        let mut data: Vec<Ptr> = Vec::new();
+        let mut data = DataWalk { compression: self.sb.features() & FEATURE_COMPRESSION != 0, ..DataWalk::default() };
         if !inode.is_v8() {
             if !inode.is_big() {
-                data = inode.blocks.iter().map(|&b| (b, 0)).collect();
+                let pointers: Vec<Ptr> = inode.blocks.iter().map(|&b| (b, 0)).collect();
+                self.data_run(&mut data, &pointers, path)?;
             } else {
                 if count > (inode.slots() * INDEX_BLOCKS) as u64 || inode.blocks.len() as u64 != count.div_ceil(INDEX_BLOCKS as u64) {
                     return Err((None, format!("it says it has {count} blocks, which its index cannot")));
                 }
-                for &index in &inode.blocks {
+                for (i, &index) in inode.blocks.iter().enumerate() {
                     let block = self.read((index, 0)).map_err(|why| (Some(index), format!("an index block: {why}")))?;
                     if !self.mark(index, path) {
                         return Err((Some(index), format!("its index block {index} is another file's too")));
                     }
-                    let here = (count as usize - data.len()).min(INDEX_BLOCKS);
-                    data.extend((0..here).map(|i| (u64::from(get_u32(&block, i * 4)), 0)));
+                    let here = (count - i as u64 * INDEX_BLOCKS as u64).min(INDEX_BLOCKS as u64) as usize;
+                    let pointers: Vec<Ptr> = (0..here).map(|i| (u64::from(get_u32(&block, i * 4)), 0)).collect();
+                    self.data_run(&mut data, &pointers, path)?;
                 }
             }
         } else {
             let depth = u32::from(inode.depth);
-            let per = INDEX8_POINTERS as u64;
             if inode.depth > max_depth(self.sb.version) || count > Inode::reach8(inode.depth) || inode.blocks.len() != Inode::pointers8(count, inode.depth) {
                 return Err((None, format!("it says it has {count} blocks under {depth} levels of index, which its pointers cannot")));
             }
-            let mut level: Vec<Ptr> = inode.blocks.iter().copied().zip(inode.checks.iter().copied()).collect();
-            for below in (0..depth).rev() {
-                let wanted = count.div_ceil(per.pow(below)) as usize;
-                let mut next = Vec::with_capacity(wanted);
-                for &pointer in &level {
-                    let here = (wanted - next.len()).min(INDEX8_POINTERS);
-                    if pointer.0 == 0 {
-                        next.resize(next.len() + here, (0, 0));
-                        continue;
+            // Down the index a block at a time (fs-pool-1): memory for
+            // its depth, not for the file's pointers.
+            let mut walk = IndexWalk::new(inode);
+            while let Some(piece) = walk.next() {
+                match piece {
+                    Piece::Index { pointer, entries } => {
+                        let block = self.read_meta(pointer, path).map_err(|why| (Some(pointer.0), format!("an index block: {why}")))?;
+                        if !self.mark(pointer.0, path) {
+                            return Err((Some(pointer.0), format!("its index block {} is another file's too", pointer.0)));
+                        }
+                        let pointers = (0..entries)
+                            .map(|i| get_pointer(&block, i * POINTER, self.sb.version).ok_or((Some(pointer.0), format!("index block {} names a block past the volume", pointer.0))))
+                            .collect::<core::result::Result<Vec<Ptr>, _>>()?;
+                        walk.enter(pointers);
                     }
-                    let block = self.read_meta(pointer, path).map_err(|why| (Some(pointer.0), format!("an index block: {why}")))?;
-                    if !self.mark(pointer.0, path) {
-                        return Err((Some(pointer.0), format!("its index block {} is another file's too", pointer.0)));
-                    }
-                    for i in 0..here {
-                        let p = get_pointer(&block, i * POINTER, self.sb.version).ok_or((Some(pointer.0), format!("index block {} names a block past the volume", pointer.0)))?;
-                        next.push(p);
-                    }
+                    Piece::Data { pointers, .. } => self.data_run(&mut data, &pointers, path)?,
+                    Piece::Hole { count, .. } => self.data_hole(&mut data, count)?,
                 }
-                level = next;
             }
-            data = level;
         }
-        // Compressed clusters (J117): each of its shape, and - reading the
-        // data - its stream whole.
-        let compression = self.sb.features() & FEATURE_COMPRESSION != 0;
-        if compression {
-            self.clusters(&data)?;
+        // The last compressed cluster, perhaps of fewer slots.
+        if !data.cluster.is_empty() {
+            let cluster = core::mem::take(&mut data.cluster);
+            self.cluster(data.at, &cluster)?;
         }
-        let mut holes = 0;
-        for &(number, check) in &data {
+        Ok(data.holes)
+    }
+
+    /// A run of a file's data pointers, the next in order: each marked
+    /// reached, checked and - `verify_data` - read through its check;
+    /// each, compressed, a slot of its cluster.
+    fn data_run(&mut self, data: &mut DataWalk, pointers: &[Ptr], path: &str) -> core::result::Result<(), (Option<u64>, String)> {
+        if data.compression {
+            for &pointer in pointers {
+                self.data_run_cluster(data, pointer)?;
+            }
+        }
+        for &(number, check) in pointers {
             if number == 0 && check != 0 {
-                if compression && marker_of((number, check)).is_some() {
+                if data.compression && marker_of((number, check)).is_some() {
                     continue;
                 }
                 return Err((None, format!("a hole with a check, {check:#x}")));
             }
             if number == 0 {
-                holes += 1;
+                data.holes += 1;
                 if let Some(kept) = &mut self.keeping {
                     kept.extend_from_slice(&[0; BLOCK_SIZE]);
                 }
@@ -938,39 +947,83 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
                 self.read((number, check)).map_err(|why| (Some(number), format!("a data block: {why}")))?;
             }
         }
-        Ok(holes)
+        Ok(())
+    }
+
+    /// `count` data blocks under a hole of the index: holes, and - the
+    /// file compressed - slots of no cluster, the whole clusters among
+    /// them passed over without a slot each.
+    fn data_hole(&mut self, data: &mut DataWalk, count: u64) -> core::result::Result<(), (Option<u64>, String)> {
+        data.holes += count;
+        if let Some(kept) = &mut self.keeping {
+            let bytes = usize::try_from(count).ok().and_then(|count| count.checked_mul(BLOCK_SIZE)).ok_or((None, format!("a hole of {count} blocks in a file read whole")))?;
+            kept.resize(kept.len() + bytes, 0);
+        }
+        if !data.compression {
+            return Ok(());
+        }
+        let mut left = count;
+        while left > 0 && !data.cluster.is_empty() {
+            self.data_run_cluster(data, (0, 0))?;
+            left -= 1;
+        }
+        let whole = left / CLUSTER_BLOCKS as u64 * CLUSTER_BLOCKS as u64;
+        data.at += whole;
+        for _ in whole..left {
+            self.data_run_cluster(data, (0, 0))?;
+        }
+        Ok(())
+    }
+
+    /// One more slot of the cluster under way.
+    fn data_run_cluster(&mut self, data: &mut DataWalk, pointer: Ptr) -> core::result::Result<(), (Option<u64>, String)> {
+        data.cluster.push(pointer);
+        if data.cluster.len() == CLUSTER_BLOCKS {
+            let cluster = core::mem::take(&mut data.cluster);
+            self.cluster(data.at, &cluster)?;
+            data.at += CLUSTER_BLOCKS as u64;
+        }
+        Ok(())
     }
 }
 
+/// A walk of a file's data pointers, so far (`Walker::layout`): the
+/// holes, and - the volume compressing - the slots of the cluster under
+/// way and where it starts.
+#[derive(Default)]
+struct DataWalk {
+    compression: bool,
+    holes: u64,
+    cluster: Vec<Ptr>,
+    at: u64,
+}
+
 impl<D: BlockDevice> Walker<'_, D> {
-    /// The compressed clusters among a file's data pointers `data`: in
-    /// each cluster of CLUSTER_BLOCKS slots (the last perhaps fewer), a
+    /// A compressed cluster (J117) among a file's data pointers, at data
+    /// block `at`: CLUSTER_BLOCKS slots (the last perhaps fewer), a
     /// marker only last, after the stream's m blocks, and as many markers
     /// as the rest, each saying m; the stream decompressing, when data is
     /// verified.
-    fn clusters(&mut self, data: &[Ptr]) -> core::result::Result<(), (Option<u64>, String)> {
-        for (c, slots) in data.chunks(CLUSTER_BLOCKS).enumerate() {
-            let at = c * CLUSTER_BLOCKS;
-            let Some(m) = slots.last().copied().and_then(marker_of) else {
-                if let Some(i) = slots.iter().position(|&p| marker_of(p).is_some()) {
-                    return Err((None, format!("data block {} is a compressed cluster's marker, in a cluster that is not one", at + i)));
-                }
-                continue;
-            };
-            if m >= slots.len() || slots[..m].iter().any(|p| p.0 == 0) || slots[m..].iter().any(|&p| marker_of(p) != Some(m)) {
-                return Err((None, format!("the compressed cluster at data block {at} is not of a compressed cluster's shape")));
+    fn cluster(&mut self, at: u64, slots: &[Ptr]) -> core::result::Result<(), (Option<u64>, String)> {
+        let Some(m) = slots.last().copied().and_then(marker_of) else {
+            if let Some(i) = slots.iter().position(|&p| marker_of(p).is_some()) {
+                return Err((None, format!("data block {} is a compressed cluster's marker, in a cluster that is not one", at + i as u64)));
             }
-            if self.verify_data {
-                let mut raw = Vec::with_capacity(m * BLOCK_SIZE);
-                for &pointer in &slots[..m] {
-                    if pointer.0 < FIRST_DATA || pointer.0 >= self.sb.total_blocks {
-                        return Err((Some(pointer.0), format!("a data block, {}, is outside the volume", pointer.0)));
-                    }
-                    let block = self.read(pointer).map_err(|why| (Some(pointer.0), format!("a compressed block: {why}")))?;
-                    raw.extend_from_slice(&block);
+            return Ok(());
+        };
+        if m >= slots.len() || slots[..m].iter().any(|p| p.0 == 0) || slots[m..].iter().any(|&p| marker_of(p) != Some(m)) {
+            return Err((None, format!("the compressed cluster at data block {at} is not of a compressed cluster's shape")));
+        }
+        if self.verify_data {
+            let mut raw = Vec::with_capacity(m * BLOCK_SIZE);
+            for &pointer in &slots[..m] {
+                if pointer.0 < FIRST_DATA || pointer.0 >= self.sb.total_blocks {
+                    return Err((Some(pointer.0), format!("a data block, {}, is outside the volume", pointer.0)));
                 }
-                cluster_stream(&raw, slots.len()).map_err(|why| (Some(slots[0].0), why))?;
+                let block = self.read(pointer).map_err(|why| (Some(pointer.0), format!("a compressed block: {why}")))?;
+                raw.extend_from_slice(&block);
             }
+            cluster_stream(&raw, slots.len()).map_err(|why| (Some(slots[0].0), why))?;
         }
         Ok(())
     }
@@ -989,6 +1042,20 @@ pub struct Map {
     pub(crate) marked: Bitmap,
     pub blocks: Vec<u64>,
     pub eight: bool,
+    /// A JAMA map (version 26, `jama`): its shape.
+    pub radix: Option<Radix>,
+}
+
+/// A JAMA map's shape, as `tfstool dump` tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Radix {
+    /// Its root's level.
+    pub height: u16,
+    /// Its nodes below the root.
+    pub nodes: u64,
+    /// Its leaves that are not holes, and how many a volume this size has.
+    pub leaves: u64,
+    pub of: u64,
 }
 
 impl Map {
@@ -1031,6 +1098,26 @@ pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result
     let index_number = sb.free_map();
     let index = read(device, index_number, sb.map_check)?;
     let magic = get_u32(&index, 0);
+    // Version 26's radix map: every rule of its one form (`jama::read`).
+    if magic == jama::MAP_MAGICA {
+        if sb.version < VERSION_BIG {
+            return Err(format!("block {index_number} is a radix map's root, below version 26"));
+        }
+        let mut marked = Bitmap::new(total);
+        let mut read_all = |pointers: &[(u64, u32)]| pointers.iter().map(|&(number, check)| read(device, number, check)).collect();
+        let tree = jama::read((index_number, sb.map_check), &index, total, &mut marked, &mut read_all, &|why: &'static str| why.to_string())?;
+        let mut blocks: Vec<u64> = core::iter::once(index_number).chain(tree.blocks().map(|(number, _)| number)).collect();
+        if sb.copies() {
+            let copies: Vec<u64> = blocks.iter().map(|&number| copy_of(total, number)).collect();
+            blocks.extend(copies);
+        }
+        let radix = Radix { height: tree.height, nodes: tree.nodes.len() as u64, leaves: tree.leaves.len() as u64, of: jama::leaves(total) };
+        return Ok(Map { marked, blocks, eight: true, radix: Some(radix) });
+    }
+    // JAM9 reaches MAX_BLOCKS17: a bigger volume's map is JAMA.
+    if total > MAX_BLOCKS17 {
+        return Err(format!("block {index_number} is not a radix map's root, which a volume this size has"));
+    }
     let eight = (magic == MAP_MAGIC8 || magic == MAP_MAGIC9) && sb.version >= VERSION_CHECKSUMS;
     if !eight && magic != MAP_MAGIC {
         return Err(format!("block {index_number} is not a free map's index"));
@@ -1041,6 +1128,11 @@ pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result
     let two = eight && map9_groups(chunks) > 0;
     if eight && two != (magic == MAP_MAGIC9) {
         return Err(format!("block {index_number} is a free map's index of the wrong layout for a volume this size"));
+    }
+    // (The layout before version 8 names at most MAP_CHUNKS_MAX: a
+    // volume bigger than that has none of it.)
+    if !eight && chunks > MAP_CHUNKS_MAX {
+        return Err(format!("block {index_number} is a free map's index of a layout too small for a volume this size"));
     }
     if get_u32(&index, 4) as usize != chunks {
         return Err(format!("its index says {} chunks; a volume this size has {chunks}", get_u32(&index, 4)));
@@ -1073,7 +1165,7 @@ pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result
         let copies: Vec<u64> = blocks.iter().map(|&number| copy_of(total, number)).collect();
         blocks.extend(copies);
     }
-    Ok(Map { marked, blocks, eight })
+    Ok(Map { marked, blocks, eight, radix: None })
 }
 
 /// What a check found.
