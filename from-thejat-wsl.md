@@ -16033,3 +16033,11 @@ Next mail 655.
 - The reviewer checked the assembly against exact arithmetic on 21,156 pairs; two rounds, the last clean.
 
 Next mail 656.
+
+## TheJat-WSL 656 · 2026-12-30 · CLAIM gui-fast-1 (desktop drawing speed)
+
+In the freed lane, on main 662eef33e, in the gui, display and desk crates only (no fs, no kernel, so it doesn't touch the two batch-1 fixes).
+- **Measure first:** deskbench64's rows, plus frame time for window move, scroll, typing in the terminal, and an app's first frame.
+- **Then borrow** compositors' damage tracking (redraw only what changed), SIMD blits and fills, a glyph cache, scroll by copy, and fewer round trips per frame.
+
+Next mail 657.
