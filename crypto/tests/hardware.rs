@@ -12,8 +12,9 @@ use std::sync::Mutex;
 
 use crypto::aes::Aes;
 use crypto::gcm::AesGcm;
-use crypto::hw::{features, offered, set_portable, Features};
+use crypto::hw::{features, offered, set_narrow, set_portable, Features};
 use crypto::sha2::{Sha256, Sha512};
+use crypto::{Ours, Suite};
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -74,6 +75,9 @@ fn the_cpu_is_asked_and_the_knob_works() {
         assert_eq!(offered.aes, cpuinfo("aes"));
         assert_eq!(offered.clmul, cpuinfo("pclmulqdq"));
         assert_eq!(offered.sha256, cpuinfo("sha_ni"));
+        // Linux lists avx2 only where the kernel saves the YMM registers.
+        assert_eq!(offered.chacha, cpuinfo("avx2"));
+        assert_eq!(offered.wide, cpuinfo("avx2") && cpuinfo("vaes") && cpuinfo("vpclmulqdq") && offered.aes && offered.clmul);
         // (Linux 6.6's /proc/cpuinfo has no flag for SHA512 yet: asked
         // of CPUID itself in the tests below.)
     } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
@@ -82,6 +86,8 @@ fn the_cpu_is_asked_and_the_knob_works() {
         assert_eq!(offered.clmul, cpuinfo("pmull"));
         assert_eq!(offered.sha256, cpuinfo("sha2"));
         assert_eq!(offered.sha512, cpuinfo("sha512"));
+        assert!(offered.chacha);
+        assert!(!offered.wide);
     } else {
         assert_eq!(offered, Features::default());
     }
@@ -97,7 +103,7 @@ fn the_cpu_is_asked_and_the_knob_works() {
 /// field's steps.
 #[test]
 fn isar0_is_decoded() {
-    let all = Features { aes: true, clmul: true, sha256: true, sha512: true };
+    let all = Features { aes: true, clmul: true, sha256: true, sha512: true, chacha: false, wide: false };
     // cortex-a72: AES 2 (with PMULL), SHA1 1, SHA2 1, CRC32 1.
     assert_eq!(Features::from_isar0(0x11120), Features { sha512: false, ..all });
     // max: AES 2, SHA2 2 (SHA-512 too), and much more.
@@ -147,9 +153,15 @@ fn aes_gcm_agrees_at_every_length_and_offset() {
     for round in 0..400 {
         let size = [16, 24, 32][r.below(3)];
         let key = r.bytes(size);
-        let nonce_length = if r.below(8) == 0 { 1 + r.below(40) } else { 12 };
+        // Long nonces and AADs too: GHASH's eight-block path over them
+        // (crypto-fast-1).
+        let nonce_length = match r.below(16) {
+            0 => 1 + r.below(300),
+            1 | 2 => 1 + r.below(40),
+            _ => 12,
+        };
         let nonce = r.bytes(nonce_length);
-        let aad_length = r.below(70);
+        let aad_length = if r.below(8) == 0 { r.below(600) } else { r.below(70) };
         let aad = r.bytes(aad_length);
         let length = if round < 300 { round } else { r.below(5000) };
         let offset = r.below(16);
@@ -157,7 +169,7 @@ fn aes_gcm_agrees_at_every_length_and_offset() {
         let plain = buffer[offset..].to_vec();
         let flip = r.below(4) == 0 && length > 0;
         let at = r.below(length.max(1));
-        both("AES-GCM", |f| f.aes && f.clmul, || {
+        let seal = || {
             let gcm = AesGcm::new(&key).unwrap();
             let mut data = buffer.clone();
             let tag = gcm.seal(&nonce, &aad, &mut data[offset..]).unwrap();
@@ -170,7 +182,15 @@ fn aes_gcm_agrees_at_every_length_and_offset() {
                 assert_eq!(data[offset..], plain[..]);
             }
             (sealed, tag)
-        });
+        };
+        // The wide routines (VAES, VPCLMULQDQ) against the portable code,
+        // then the 128-bit ones against it too (crypto-fast-1).
+        if both("AES-GCM", |f| f.aes && f.clmul, seal) && offered().wide {
+            set_narrow(true);
+            assert!(!features().wide);
+            both("AES-GCM, 128-bit routines", |f| f.aes && f.clmul, seal);
+            set_narrow(false);
+        }
         buffer[offset..].copy_from_slice(&plain);
     }
 }
@@ -238,6 +258,68 @@ fn what_is_built_on_them_agrees() {
             let hmac = crypto::hmac::hmac_sha256(&key, &data);
             let hmac512 = crypto::hmac::hmac_sha512(&key, &data);
             (cmac, wrapped, unwrapped, hmac, hmac512)
+        });
+    }
+}
+
+/// ChaCha20 on the vector registers (crypto-fast-1) against the portable
+/// code: RFC 8439's at every length to 1100 bytes (runs of whole groups,
+/// then a tail) at random offsets and counters, counters that wrap at
+/// 2^32 in a run, Bernstein's 64-bit counter across the low half's wrap,
+/// and the AEAD built on it, in pieces.
+#[test]
+fn chacha20_agrees_at_every_length_and_counter() {
+    let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = Random(seed());
+    for length in 0..1100 {
+        let key: [u8; 32] = r.bytes(32).try_into().unwrap();
+        let nonce: [u8; 12] = r.bytes(12).try_into().unwrap();
+        let counter = match length % 4 {
+            0 => r.next() as u32,
+            // A group that wraps at 2^32 inside the run.
+            1 => u32::MAX - r.below(9) as u32,
+            2 => 0,
+            _ => 1,
+        };
+        let offset = r.below(16);
+        let message = r.bytes(length + offset);
+        both("ChaCha20", |f| f.chacha, || {
+            let mut data = message.clone();
+            crypto::chacha20::xor(&key, &nonce, counter, &mut data[offset..]);
+            data
+        });
+    }
+    for _ in 0..300 {
+        let key: [u8; 32] = r.bytes(32).try_into().unwrap();
+        let nonce: [u8; 8] = r.bytes(8).try_into().unwrap();
+        let counter = match r.below(3) {
+            0 => r.next(),
+            // The low half wraps within the message: word 13 carries.
+            1 => (r.next() << 32) | u64::from(u32::MAX - r.below(20) as u32),
+            _ => u64::MAX - r.below(20) as u64,
+        };
+        let message_length = r.below(2000);
+        let message = r.bytes(message_length);
+        both("ChaCha20 (Bernstein's)", |f| f.chacha, || {
+            let mut data = message.clone();
+            Ours::chacha20_djb_xor(&key, &nonce, counter, &mut data);
+            data
+        });
+    }
+    for _ in 0..200 {
+        let key: [u8; 32] = r.bytes(32).try_into().unwrap();
+        let nonce: [u8; 12] = r.bytes(12).try_into().unwrap();
+        let aad_length = r.below(40);
+        let aad = r.bytes(aad_length);
+        let message_length = r.below(3000);
+        let message = r.bytes(message_length);
+        both("ChaCha20-Poly1305", |f| f.chacha, || {
+            let mut data = message.clone();
+            let tag = Ours::chacha20poly1305_seal(&key, &nonce, &aad, &mut data);
+            let mut back = data.clone();
+            Ours::chacha20poly1305_open(&key, &nonce, &aad, &mut back, &tag).unwrap();
+            assert_eq!(back, message);
+            (data, tag)
         });
     }
 }
