@@ -213,6 +213,20 @@ static int small_files(const char *dir, int durable, const char *create_name)
     return 0;
 }
 
+/* Whatever of the small* loops' files is left, and their directory, gone:
+ * after a loop, or a failed one (an unlink of what is not there fails
+ * quietly). */
+static void small_clear(const char *dir)
+{
+    char name[512];
+    for (int n = 0; n < SMALL_COUNT; n++) {
+        small_name(name, sizeof name, dir, n);
+        unlink(name);
+    }
+    snprintf(name, sizeof name, "%s/tb-small", dir);
+    rmdir(name);
+}
+
 /* The SMALL_COUNT files small_files makes with fsync, nothing timed: the
  * small* loops' files. */
 static int small_make(const char *dir)
@@ -232,6 +246,7 @@ static int small_make(const char *dir)
             close(fd);
         if (!ok) {
             failed("small make");
+            small_clear(dir);
             return 1;
         }
     }
@@ -449,7 +464,7 @@ static int loop(const char *what, const char *dir, int seconds)
         if (small_make(dir))
             return 1;
     } else if (strcmp(what, "create") && strcmp(what, "unlink")) {
-        printf("taajbench loop: WHAT is append, bigwrite, bigread, create, stat, read, readall, pread, unlink, smallstat, smallread or smallunlink\n");
+        printf("taajbench loop: WHAT is append, bigwrite, bigread, create, stat, read, readall, pread, unlink, smallstat, smallread, smallreadsplit or smallunlink\n");
         return 1;
     }
     if (!strcmp(what, "pread")) {
@@ -543,6 +558,8 @@ static int loop(const char *what, const char *dir, int seconds)
                     close(reading);
                 unlink(file);
                 unlink(name);
+                if (small)
+                    small_clear(dir);
                 return 1;
             }
         }
@@ -553,17 +570,8 @@ static int loop(const char *what, const char *dir, int seconds)
     if (reading >= 0)
         close(reading);
     unlink(name);
-    if (small) {
-        /* What the last round left. */
-        for (long n = count % SMALL_COUNT; what[5] == 'u' && n < SMALL_COUNT && n > 0; n++) {
-            small_name(file, sizeof file, dir, (int)n);
-            unlink(file);
-        }
-        if (what[5] != 'u')
-            small_remove(dir, NULL);
-        snprintf(file, sizeof file, "%s/tb-small", dir);
-        rmdir(file);
-    }
+    if (small)
+        small_clear(dir);
     at -= skipped;
     printf("taajbench: loop %s %ld in %.0f ms: %.2f us each\n", what, count, (at - start) / 1e3, (at - start) / (double)count);
     if (split)

@@ -349,12 +349,6 @@ impl<D: BlockDevice> DiskStore<D> {
         }
     }
 
-    /// `work` done on the tree `path` is in, given the path in that tree
-    /// (j114-rest-1): the live tree's, or a clone's - inside
-    /// `Volume::in_clone`, so what it reads is the clone's and what it
-    /// changes goes to the clone, one commit as any change. `.clones`
-    /// itself is no tree: NotPermitted (what it may answer, each caller
-    /// says first).
     /// STAT's answer from what `Volume::metadata` found at `path` (a
     /// path `check_directory` took, not `.clones`).
     fn stat_all_of(&mut self, path: &str, meta: &taajfs::Metadata) -> crate::StatAll {
@@ -380,6 +374,12 @@ impl<D: BlockDevice> DiskStore<D> {
         }
     }
 
+    /// `work` done on the tree `path` is in, given the path in that tree
+    /// (j114-rest-1): the live tree's, or a clone's - inside
+    /// `Volume::in_clone`, so what it reads is the clone's and what it
+    /// changes goes to the clone, one commit as any change. `.clones`
+    /// itself is no tree: NotPermitted (what it may answer, each caller
+    /// says first).
     fn on<T>(&mut self, path: &str, mut work: impl FnMut(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
         let mut once = |volume: &mut Volume<D>| match place(path) {
             Place::Live(path) => Some(work(volume, path)),

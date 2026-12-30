@@ -1637,6 +1637,31 @@ fn stat_all_parts<S: Store + ?Sized>(store: &mut S, path: &str, follow: bool) ->
     Ok(StatAll { kind, size, stamp, time, meta, file })
 }
 
+/// unlink's and rmdir's checks (fs-small-1), for a REMOVE whose number
+/// is `number`: with REMOVE_FILE, `name` must not be a directory; with
+/// REMOVE_DIRECTORY, it must be one - what `name` is itself, a symbolic
+/// link a link - looked at in the same request as its removal. Both:
+/// BadRequest. What it is, if it was looked at (neither: it was not).
+/// Every REMOVE that removes goes through it - `answer_request`'s and
+/// `Nodes::remove`, the service's own.
+pub(crate) fn remove_checked<S: Store + ?Sized>(store: &mut S, name: &str, number: u64) -> Result<Option<Kind>, Status> {
+    let only = number & (protocol::REMOVE_FILE | protocol::REMOVE_DIRECTORY);
+    if only == protocol::REMOVE_FILE | protocol::REMOVE_DIRECTORY {
+        return Err(Status::BadRequest);
+    }
+    if only == 0 {
+        return Ok(None);
+    }
+    let kind = store.stat(name)?.0;
+    if only == protocol::REMOVE_FILE && kind == Kind::Directory {
+        return Err(Status::IsDirectory);
+    }
+    if only == protocol::REMOVE_DIRECTORY && kind != Kind::Directory {
+        return Err(Status::NotDirectory);
+    }
+    Ok(Some(kind))
+}
+
 /// `Store::stat_first` as two requests' work: `stat_all`, then - for a
 /// plain file of 1 to `out.len()` bytes - `read` of all of it.
 pub(crate) fn stat_then_read<S: Store + ?Sized>(store: &mut S, path: &str, out: &mut [u8]) -> Result<(StatAll, Option<usize>), Status> {
@@ -2810,22 +2835,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         protocol::TRUNCATE => store.truncate(name, request.number).map(|()| 0),
         protocol::REMOVE if request.number == protocol::REMOVE_WIPED => remove_wiped(store, name, out),
         protocol::REMOVE => {
-            // unlink's and rmdir's checks (fs-small-1): what `name` is
-            // itself - a symbolic link a link - looked at in the same
-            // request as its removal.
-            let only = request.number & (protocol::REMOVE_FILE | protocol::REMOVE_DIRECTORY);
-            if only == protocol::REMOVE_FILE | protocol::REMOVE_DIRECTORY {
-                return Err(Status::BadRequest);
-            }
-            if only != 0 {
-                let directory = store.stat(name)?.0 == Kind::Directory;
-                if only == protocol::REMOVE_FILE && directory {
-                    return Err(Status::IsDirectory);
-                }
-                if only == protocol::REMOVE_DIRECTORY && !directory {
-                    return Err(Status::NotDirectory);
-                }
-            }
+            remove_checked(store, name, request.number)?;
             store.remove(name).map(|()| 0)
         }
         protocol::STAT => {

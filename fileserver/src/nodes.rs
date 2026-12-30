@@ -615,7 +615,7 @@ impl Nodes {
         let request = *request;
         match request.op {
             protocol::REMOVE if request.number == protocol::REMOVE_WIPED => self.remove_wiped(store, &path, out),
-            protocol::REMOVE => self.remove(store, &path).map(|()| 0),
+            protocol::REMOVE => self.remove(store, &path, request.number).map(|()| 0),
             protocol::RENAME => self.rename(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             protocol::LINK => crate::link_node(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             // A file's removal or replacement is the service's business
@@ -1216,9 +1216,15 @@ impl Nodes {
     }
 
     /// REMOVE `path`: a file nobody has open, or an empty directory, at
-    /// once; a file that is open, once its last node closes.
-    fn remove(&mut self, store: &mut impl Store, path: &str) -> Result<(), Status> {
-        if store.stat(path)?.0 == Kind::File && self.file_open(path) {
+    /// once; a file that is open, once its last node closes. `number`,
+    /// the request's: unlink's and rmdir's checks first
+    /// (`crate::remove_checked`), before an open file is set aside.
+    fn remove(&mut self, store: &mut impl Store, path: &str, number: u64) -> Result<(), Status> {
+        let kind = match crate::remove_checked(store, path, number)? {
+            Some(kind) => kind,
+            None => store.stat(path)?.0,
+        };
+        if kind == Kind::File && self.file_open(path) {
             // If it cannot be set aside (no room for REMOVED), it is
             // removed anyway - its nodes then find nothing - rather than
             // refusing a removal for something the caller cannot see.
@@ -1512,6 +1518,36 @@ mod tests {
         fn make_directory(&mut self, n: &str) -> Result<(), Status> { self.0.make_directory(n) }
         fn stamp(&mut self, n: &str) -> Result<u64, Status> { self.0.stamp(n) }
         fn touch(&mut self, n: &str) -> Result<(), Status> { self.0.touch(n) }
+    }
+
+    /// fs-small-1: unlink's and rmdir's checks in the service's own
+    /// REMOVE (a review found them only in `answer_request`, which the
+    /// service does not use for REMOVE): nothing of the wrong kind
+    /// removed - an open file not set aside by rmdir - on the disk and in
+    /// memory.
+    #[test]
+    fn the_services_remove_checks_the_kind_asked() {
+        fn check(store: &mut impl Store) {
+            let mut nodes = Nodes::new(store);
+            let (nodes, file, directory) = (&mut nodes, protocol::REMOVE_FILE, protocol::REMOVE_DIRECTORY);
+            assert_eq!(write(nodes, store, ROOT, "f", b"x"), Status::Ok);
+            assert_eq!(ask(nodes, store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+            assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "d", file, &[]).0, Status::IsDirectory);
+            assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "f", directory, &[]).0, Status::NotDirectory);
+            assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "f", file | directory, &[]).0, Status::BadRequest);
+            assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "none", file, &[]).0, Status::NotFound);
+            let open = open_node(nodes, store, ROOT, "f", open::READ).unwrap();
+            assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "f", directory, &[]).0, Status::NotDirectory);
+            assert_eq!(store.stat("f").map(|(kind, _)| kind), Ok(Kind::File), "an open file not set aside by rmdir");
+            assert_eq!(store.stat("d").map(|(kind, _)| kind), Ok(Kind::Directory), "still there");
+            assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "f", file, &[]).0, Status::Ok, "unlink of an open file");
+            assert_eq!(store.stat("f"), Err(Status::NotFound));
+            nodes.close(store, open);
+            assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "d", directory, &[]).0, Status::Ok);
+            assert_eq!(store.stat("d"), Err(Status::NotFound));
+        }
+        check(&mut disk());
+        check(&mut RamStore::new());
     }
 
     /// fs-small-1: an open reads the file's bytes only when FIRST asks
