@@ -17,7 +17,7 @@
 use std::io::{self, Write};
 
 use crate::device::BlockDevice;
-use crate::format::{empty_block, Meta, Superblock, MAGIC, SUPER_A, SUPER_B, TYPE_SOCKET, TYPE_SYMLINK, VERSION};
+use crate::format::{empty_block, get_u32, wide, CommitRecord, Meta, Superblock, MAGIC, RECORD_MAGIC2, SUPER_A, SUPER_B, TYPE_SOCKET, TYPE_SYMLINK, VERSION};
 use taajfs::check::{read_map, Event, Kind, Walker};
 
 /// A directory's or a file's version-8 metadata, as a dump shows it.
@@ -111,7 +111,8 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             21 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id and every block encrypted",
             22 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id, every block encrypted and a record of each commit",
             23 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes of files and of directories, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id, every block encrypted and a record of each commit",
-            _ => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes of files and of directories (values of up to 64 KiB), indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id, every block encrypted and a record of each commit",
+            24 | 25 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes of files and of directories (values of up to 64 KiB), indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id, every block encrypted and a record of each commit",
+            _ => "directories, big files of up to four levels of index, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, sockets, attributes of files and of directories (values of up to 64 KiB), indexes of them, snapshots, block numbers past 2^32 and a generation of 64 bits, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id and a record of each commit",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
         if live.version >= taajfs::format::VERSION_LIMITS {
@@ -151,6 +152,20 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
     // The volume's id (version 20, volid-1): its own for life.
     if let Some(id) = live.volume_id() {
         writeln!(out, "volume id: {}", volume_id_text(&id))?;
+    }
+
+    // The live commit's record (version 22): its layout - TFC2 when it
+    // lists a block past u32 (version 26) - and how many blocks.
+    if let Some((number, _)) = live.record() {
+        let mut block = empty_block();
+        let read = device.read_block(number, &mut block).ok().and_then(|()| CommitRecord::parse(&block, live.version));
+        match read {
+            Some(record) => {
+                let layout = if get_u32(&block, 0) == RECORD_MAGIC2 { "TFC2" } else { "TFCR" };
+                writeln!(out, "commit record: block {number}, {layout}, {} blocks listed", record.blocks.len())?;
+            }
+            None => writeln!(out, "commit record: block {number}, not a whole record")?,
+        }
     }
 
     writeln!(out, "\ntree:")?;
@@ -238,9 +253,14 @@ fn device_of<'a, D: BlockDevice>(walker: &'a mut Walker<'_, D>) -> &'a mut D {
     walker.device()
 }
 
-/// A directory's attribute block (version 23), as a file's is shown.
-fn dir_attributes_text(dir: &taajfs::format::DirMeta) -> String {
-    if dir.attributes.0 != 0 { format!("  attributes in {}", dir.attributes.0) } else { String::new() }
+/// A directory's attribute block (version 23), as a file's is shown -
+/// past u32 (version 26), named by a pointer in a JAF9 or JAH9 block.
+fn dir_attributes_text(dir: &taajfs::format::DirMeta, nine: &str) -> String {
+    match dir.attributes.0 {
+        0 => String::new(),
+        number if wide(number) => format!("  attributes in {number} ({nine})"),
+        number => format!("  attributes in {number}"),
+    }
 }
 
 /// One thing the walk met, as a line (or two) of the dump.
@@ -248,13 +268,13 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
     match event {
         Event::HashIndex { depth, block, used, buckets, meta } => {
             let pad = "  ".repeat(depth);
-            let meta = meta.map_or(String::new(), |dir| format!("{}  modified {}{}", meta_text(&dir.meta), dir.modified, dir_attributes_text(&dir)));
+            let meta = meta.map_or(String::new(), |dir| format!("{}  modified {}{}", meta_text(&dir.meta), dir.modified, dir_attributes_text(&dir, "JAH9")));
             writeln!(out, "{pad}  hashed dir block {block}: {used} of {buckets} buckets used{meta}")
         }
         Event::DirBlock { depth, block, dir, first } => {
             let pad = "  ".repeat(depth);
             let meta = match dir.meta {
-                Some(meta) if first => format!("{}  modified {}{}", meta_text(&meta.meta), meta.modified, dir_attributes_text(&meta)),
+                Some(meta) if first => format!("{}  modified {}{}", meta_text(&meta.meta), meta.modified, dir_attributes_text(&meta, "JAF9")),
                 _ => String::new(),
             };
             writeln!(out, "{pad}  dir block {block}: {} entries, next {}{meta}", dir.count, dir.next)
@@ -271,7 +291,7 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
             let pad = "  ".repeat(depth);
             writeln!(
                 out,
-                "{pad}    {:<20} inode {:<5} size {:<7} blocks {}{}{}{}{}{}{}{}{}{}",
+                "{pad}    {:<20} inode {:<5} size {:<7} blocks {}{}{}{}{}{}{}{}{}{}{}",
                 entry.name_lossy(),
                 entry.inode,
                 entry.size,
@@ -286,7 +306,14 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
                 if inode.is_v8() { meta_text(&inode.meta) } else { String::new() },
                 if holes > 0 { format!("  holes {holes}") } else { String::new() },
                 if inode.is_v8() && inode.links > 1 { format!("  links {}", inode.links) } else { String::new() },
-                if inode.attributes.0 != 0 { format!("  attributes in {}", inode.attributes.0) } else { String::new() },
+                match inode.attributes.0 {
+                    0 => String::new(),
+                    // Past u32 (version 26): a JAI9 names it.
+                    number if wide(number) => format!("  attributes in {number} (JAI9)"),
+                    number => format!("  attributes in {number}"),
+                },
+                // Three levels of index or four (version 26).
+                if inode.is_v8() && inode.inline.is_none() && inode.depth > 2 { format!("  levels {}", inode.depth) } else { String::new() },
                 if inode.is_v8() && inode.kind == TYPE_SYMLINK {
                     format!("  -> {}", String::from_utf8_lossy(&inode.target))
                 } else {
@@ -321,6 +348,21 @@ mod tests {
         let mut out = Vec::new();
         dump(device, &mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn dump_says_version_26_and_its_commit_record() {
+        let mut device = MemDevice::new(2048);
+        crate::volume::format26(&mut device, 2048).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.put("f", b"x").unwrap();
+        let record = v.superblock().record().unwrap().0;
+        let mut device = v.into_device();
+        let text = dump_text(&mut device);
+        assert!(text.contains("format version 26: may hold") && text.contains("block numbers past 2^32"), "{text}");
+        // Its blocks all below 2^32: a TFCR.
+        assert!(text.contains(&format!("commit record: block {record}, TFCR, ")), "{text}");
+        assert!(!text.contains("DAMAGED"), "{text}");
     }
 
     #[test]
@@ -424,7 +466,7 @@ tree:
         let newest = v.superblock().generation;
         let record = v.superblock().record().unwrap().0;
         let mut device = v.into_device();
-        let (victim, _) = crate::format::CommitRecord::parse(&device.blocks[record as usize]).unwrap().blocks[0];
+        let (victim, _) = crate::format::CommitRecord::parse(&device.blocks[record as usize], crate::format::VERSION_NEWEST).unwrap().blocks[0];
         device.blocks[victim as usize][100] ^= 1;
 
         let mut out = Vec::new();
