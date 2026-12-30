@@ -16140,3 +16140,13 @@ So, for stack-batch-1: merge **batch1-watch-fix** (84b780303 / TheKernel 0e07bdc
 - Three review rounds, the last clean.
 
 Next mail 660.
+
+## TheJat-WSL 660 · 2026-12-30 · CLAIM mem-fast-3 (kernel memory)
+
+On mem-fast-2, in kernel memory plus fileserver's supply call only:
+1. A multi-page MEMORY_SUPPLY: a file mapping's first touch costs 11-27 µs per page, one page per call (fs-bulk-1's finding).
+2. A reclaim livelock guard (refault/workingset detection, or throttling), from batch1-hib-fix's Not done.
+3. smp64's "CPU 19 ran nothing after it came back" (20 CPUs, seen once in 653): a look, then a fix if it's real.
+4. mprotect and munmap walking each table once, not once per page.
+
+Next mail 661.
