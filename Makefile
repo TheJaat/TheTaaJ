@@ -4074,6 +4074,17 @@ ifeq ($(HAVE_CC),yes)
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/mem.o $(LIBC_DIR)/target/host/mem_test.o \
 	    -o $(LIBC_DIR)/target/host/mem-test
 	$(LIBC_DIR)/target/host/mem-test
+	@# mem-fast-2: mmap.c's list of mappings and its index, its kernel
+	@# calls and its lock the test's own (mmap_test.c says how).
+	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include -DTAAJ_MMAP_TEST \
+	    -c $(LIBC_DIR)/c/mmap.c -o $(LIBC_DIR)/target/host/mmap.o
+	objcopy $(foreach name,mmap munmap mprotect msync madvise posix_madvise __clear_cache,--redefine-sym $(name)=taaj_$(name)) \
+	    --redefine-sym pthread_mutex_lock=test_mutex_lock --redefine-sym pthread_mutex_unlock=test_mutex_unlock \
+	    --redefine-sym pthread_once=test_once $(LIBC_DIR)/target/host/mmap.o
+	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/mmap_test.c -o $(LIBC_DIR)/target/host/mmap_test.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/mmap.o $(LIBC_DIR)/target/host/mmap_test.o \
+	    -o $(LIBC_DIR)/target/host/mmap-test
+	$(LIBC_DIR)/target/host/mmap-test
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
 	    -c $(LIBC_DIR)/c/math.c -o $(LIBC_DIR)/target/host/math.o
 	{ $(LLVM_NM) --defined-only --extern-only -j $(LIBC_DIR)/target/host/math.o | grep -v '^__\(asan\|ubsan\|odr\)'; \

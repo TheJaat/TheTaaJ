@@ -76,6 +76,7 @@ qemu-system-x86_64 -accel kvm -cpu host -m 2G -smp 2 -display none -no-reboot
 | mem_touch_read | mem_touch read instead of written: what a read of untouched memory costs (Linux maps its zero page) |
 | mem_file_touch | a 16 MiB file, written, fsynced and read whole once, mapped private read-only: one byte read in each 4 KiB page, the second of two mappings (fault-around maps a fault's neighbours on Linux) |
 | mmap_munmap | mmap and munmap of 1 MiB anonymous, never touched |
+| mmap_munmap_many | the same while 2000 other mappings of a page each are there, read-only and writable in turn (Linux merges neighbours alike): what finding room and keeping the record cost with many |
 | munmap_touched, mprotect_touched | munmap, and mprotect to read-only and back, of 1 MiB all touched, while a second thread spins on the other CPU in the same process: each change must reach its TLB (a shootdown) |
 | malloc_small, malloc_small_2t | malloc(64) and free in a loop, one thread, then two threads at once: ns a pair |
 | malloc_mixed | 2000 blocks of 16-1024 bytes made, then freed in another order, over and over: ns a block |

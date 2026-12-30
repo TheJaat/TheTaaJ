@@ -20,6 +20,9 @@
  *   taajbench exit                returns at once: what spawn starts
  *   taajbench pong                echoes bytes stdin -> stdout: the
  *                                 other process of the ping-pong
+ *   taajbench mapspin SECONDS     mmap and munmap 1 MiB, untouched, for
+ *                                 SECONDS: for `profile` to watch
+ *                                 (mem-fast-2), no result
  *
  * The measurements:
  *   small_create     COUNT files of 4 KiB: open(O_CREAT|O_TRUNC), write,
@@ -56,6 +59,11 @@
  *                    one byte read in each 4 KiB page - ns a page
  *                    (mem-fast-1: fault-around maps a fault's neighbours)
  *   mmap_munmap      mmap and munmap of 1 MiB anonymous, untouched - us
+ *   mmap_munmap_many the same with MANY_MAPS other mappings there, one
+ *                    page each, read-only and writable in turn (so that
+ *                    Linux keeps them apart, as it does not neighbours
+ *                    alike): what finding room and the record cost
+ *                    with many - us
  *   munmap_touched   munmap of 1 MiB anonymous, all of it touched, while
  *                    a second thread runs on the other CPU (its TLB to
  *                    be told) - us
@@ -142,6 +150,7 @@ extern char **environ;
 #define FILE_MAP_MIB 16
 #define MAP_ROUNDS 2000
 #define SHOOT_ROUNDS 500
+#define MANY_MAPS 2000
 #define MALLOCS 1000000
 #define MIXED_BLOCKS 2000
 #define MIXED_ROUNDS 200
@@ -792,6 +801,36 @@ static int map_costs(void)
     }
     result("mmap_munmap", (now_us() - start) / MAP_ROUNDS, "us");
 
+    static char *many[MANY_MAPS];
+    for (int n = 0; n < MANY_MAPS; n++) {
+        int protection = n % 2 ? PROT_READ : PROT_READ | PROT_WRITE;
+        many[n] = mmap(NULL, PAGE, protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (many[n] == MAP_FAILED) {
+            failed("mmap");
+            while (n--)
+                munmap(many[n], PAGE);
+            return 1;
+        }
+    }
+    start = now_us();
+    int cut = 0;
+    for (int n = 0; n < MAP_ROUNDS; n++) {
+        char *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (map == MAP_FAILED) {
+            failed("mmap");
+            cut = 1;
+            break;
+        }
+        munmap(map, size);
+    }
+    /* No number from a loop cut short. */
+    if (!cut)
+        result("mmap_munmap_many", (now_us() - start) / MAP_ROUNDS, "us");
+    for (int n = 0; n < MANY_MAPS; n++)
+        munmap(many[n], PAGE);
+    if (cut)
+        return 1;
+
     pthread_t other;
     atomic_store(&spinning, 1);
     if (pthread_create(&other, NULL, spinner, NULL)) {
@@ -828,6 +867,24 @@ static int map_costs(void)
         return 1;
     result("munmap_touched", unmapping / SHOOT_ROUNDS, "us");
     result("mprotect_touched", protecting / (2.0 * SHOOT_ROUNDS), "us");
+    return 0;
+}
+
+/* mapspin: mmap_munmap's loop for `seconds`, to profile it. */
+static int map_spin(double seconds)
+{
+    size_t size = (size_t)1 << 20;
+    double end = now_us() + seconds * 1e6;
+    while (now_us() < end) {
+        for (int n = 0; n < MAP_ROUNDS; n++) {
+            char *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (map == MAP_FAILED) {
+                failed("mmap");
+                return 1;
+            }
+            munmap(map, size);
+        }
+    }
     return 0;
 }
 
@@ -1486,6 +1543,8 @@ int main(int argc, char **argv)
         bad = spawn();
     else if (!strcmp(what, "mem"))
         bad = mem(argc > 2 ? argv[2] : NULL);
+    else if (!strcmp(what, "mapspin") && argc > 2)
+        bad = map_spin(atof(argv[2]));
     else if (!strcmp(what, "switch"))
         bad = switching();
     else if (!strcmp(what, "syscall"))
@@ -1500,7 +1559,7 @@ int main(int argc, char **argv)
         bad |= files(argv[2]);
         bad |= net(argv[3], atoi(argv[4]));
     } else {
-        printf("usage: taajbench all DIR HOST PORT | files DIR | spawn | mem [DIR] | switch | syscall | net HOST PORT | loop WHAT DIR SECONDS\n");
+        printf("usage: taajbench all DIR HOST PORT | files DIR | spawn | mem [DIR] | mapspin SECONDS | switch | syscall | net HOST PORT | loop WHAT DIR SECONDS\n");
         return 2;
     }
     bad |= bad_values != 0;

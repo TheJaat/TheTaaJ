@@ -4047,6 +4047,20 @@ static void say_rt_order(const char *what, int count)
     printf("\n");
 }
 
+/* mem-fast-2: malloc and free on threads that are not the C library's
+ * (the taaj crate's, as posix_spawn's forwarding thread: no record of
+ * their own), two at once and this thread too. Before, such a thread
+ * used the main thread's cache, unlocked. */
+int __taaj_test_foreign_malloc(int rounds);
+
+static void foreign_mallocs(void)
+{
+    int wrong = __taaj_test_foreign_malloc(200000);
+    if (wrong != 0)
+        printf("clib: foreign_mallocs: %d wrong\n", wrong);
+    check(wrong == 0, "malloc and free on two threads not the C library's and the main thread at once");
+}
+
 /* sigqueue-2 (MaK-WSL's mail 512, finding 2's new line): real-time
  * signals out of order, two ways. */
 static void signal_queues_fourth(void)
@@ -8145,6 +8159,7 @@ int main(int argc, char **argv)
     signal_queues_again();
     signal_queues_third();
     signal_queues_fourth();
+    foreign_mallocs();
     child_infos();
     big_reads();
     for_python();
