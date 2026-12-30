@@ -223,7 +223,12 @@ fn main() -> i64 {
                 return 3;
             }
             taaj::sleep(2000);
-            grab(100)
+            // 64 MiB: the two it waits for held all there was, so any
+            // big share proves theirs came back. It was 100, nearly all
+            // one program can have on the test's 256 MiB machine (101 on
+            // main in stack-batch-2's measure, then 99 - and 96 with the
+            // batch's bigger programs and kernel): no margin left.
+            grab(64)
         }
         _ => {
             eprintln!("usage: memuser quiet MIB | memuser grab [FILE] | memuser back FILE | memuser hold | memuser call MIB | memuser touch");
