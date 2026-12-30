@@ -160,6 +160,9 @@ impl Shown {
 /// made at the first such character, for the cells' scale.
 static mut GLYPHS: Option<Glyphs> = None;
 
+/// The bitmap font's cells drawn, kept (gui-fast-1): `cells`.
+static mut CELLS: gui::cells::Cells = gui::cells::Cells::new();
+
 /// The file service the fonts on the disk are read through (K117): the
 /// read-only one init gives the terminal, taken by the first `glyphs`.
 static mut FONT_FILES: Option<taaj::files::Files> = None;
@@ -731,6 +734,19 @@ fn cell(surface: &mut Surface, place: &Place, colours: &Colours, grid: Option<&G
     // The line under the glyph is the terminal's own cursor only; the
     // other shapes are drawn over the cell below.
     let line = cursor == Some(CursorShape::Default);
+    // A cell of the bitmap font with no cursor in it (gui-fast-1): drawn
+    // once for its character, look and colours, then copied
+    // (`gui::cells`). Its pixels are all its own: the glyph, bold and
+    // italic and the underline stay inside it. Not the TrueType face,
+    // whose glyphs may reach past their cell, nor a character beyond
+    // ASCII, whose font may be read from the disk later.
+    let kept = (cursor.is_none() && matches!(place.face, Face::Bitmap) && (' '..='~').contains(&c)).then(|| gui::cells::Key { c, attr: attr.0, ink, paper });
+    if let Some(key) = &kept {
+        let cells = cells(place);
+        if cells.draw(surface, key, x0 as i32, y0 as i32) {
+            return;
+        }
+    }
     surface.fill(Rect::new(x0 as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32), paper);
     // Beyond ASCII (K43) - and everything, in the TrueType face (K272):
     // a TrueType glyph, bold and italic made from it; the bitmap font's
@@ -754,6 +770,19 @@ fn cell(surface: &mut Surface, place: &Place, colours: &Colours, grid: Option<&G
     if let Some(shape @ (CursorShape::Underline | CursorShape::Bar)) = cursor {
         cursor_line(surface, place, x0, y0, shape == CursorShape::Bar, ink);
     }
+    if let Some(key) = &kept {
+        cells(place).keep(surface, key, x0 as i32, y0 as i32);
+    }
+}
+
+/// The cells drawn (gui-fast-1, `gui::cells`): kept for `place`'s cell
+/// size - another size (zoomed, another scale) starts them again.
+fn cells(place: &Place) -> &'static mut gui::cells::Cells {
+    // SAFETY: the only reference to CELLS is made here, and each lives
+    // only as long as one call of `cell` uses it; one thread.
+    let cells = unsafe { &mut *(&raw mut CELLS) };
+    cells.size(place.cell_width as u32, place.cell_height as u32);
+    cells
 }
 
 /// An underline or a bar cursor (DECSCUSR 3-6, term-27) over the cell at

@@ -116,7 +116,7 @@ static inline size_t display_pointer_encode(unsigned char *out, size_t room, uin
     return at;
 }
 
-/* The desktop benchmark: one composition and a drag, timed. Nothing follows - but `display bench compose` sends one byte more, 1 (BENCH_COMPOSE): the composition benchmark instead (k229-measure-1), each frame timed at this screen's size; the IDL has no optional field, so it is not listed. Or (k229-blend-2) 2 (BENCH_TEXTURES_OFF) or 3 (BENCH_TEXTURES_ON): windows' memory no longer kept as the GPU's textures, or every window's kept so (by default only translucent windows are) - `display bench textures off|on`. Handles: none. Its length, or 0 if it does not fit. */
+/* The desktop benchmark: one composition and a drag, timed. Nothing follows - but `display bench compose` sends one byte more, 1 (BENCH_COMPOSE): the composition benchmark instead (k229-measure-1), each frame timed at this screen's size; the IDL has no optional field, so it is not listed. Or (k229-blend-2) 2 (BENCH_TEXTURES_OFF) or 3 (BENCH_TEXTURES_ON): windows' memory no longer kept as the GPU's textures, or every window's kept so (by default only translucent windows are) - `display bench textures off|on`. Or (gui-fast-1) 4 (gui::protocol::BENCH_FRAMES): the frames the display draws watched, each timed, and each new window to its first frame; sent again, what was seen said - `display bench frames`. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t display_bench_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;

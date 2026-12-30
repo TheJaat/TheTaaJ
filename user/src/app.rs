@@ -109,7 +109,7 @@ impl App {
     pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open(title, width, height)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None })
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None }.settled())
     }
 
     /// Asks the user for a file to open (K279), under `title`: the
@@ -164,7 +164,38 @@ impl App {
     pub fn open_on(server: crate::Handle, title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open_on(server, title, width, height, crate::window::OPEN_WAIT)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None })
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None }.settled())
+    }
+
+    /// The settings the display tells a window right after its opening
+    /// (high contrast, the light theme, subpixel text) taken before the
+    /// program draws (gui-fast-1): its first frame is already in them,
+    /// not a frame in the dark theme first and then another. Only what
+    /// is already there, or comes until about 0.3 ms have passed, is
+    /// read (a busy CPU can make it longer), and every
+    /// event it makes is kept for `next`, in order, the `Theme` ones too.
+    fn settled(mut self) -> App {
+        // The display sends them one by one after `Opened`, from another
+        // CPU perhaps: looked for during a short moment (0.3 ms, a small
+        // part of a frame), not only once, so that one still on its way
+        // is not missed.
+        let until = crate::monotonic_ns() + 300_000;
+        // `next_or` hands out `pending` first, so the events go to a list
+        // of their own, and `pending` (empty once it times out) after.
+        let mut taken = Vec::new();
+        // At most so many looks, should the clock never move.
+        let mut looks = 0;
+        while taken.len() < 16 && looks < 1000 {
+            looks += 1;
+            match self.next_or(&[], Some(crate::ticks())) {
+                Next::Event(event) => taken.push(event),
+                Next::Timeout if crate::monotonic_ns() < until => crate::yield_now(),
+                Next::Ready(_) | Next::Timeout | Next::Failed(_) => break,
+            }
+        }
+        taken.append(&mut self.pending);
+        self.pending = taken;
+        self
     }
 
     /// The glyphs as subpixel text was last told (K231, m8-small-1):

@@ -951,6 +951,20 @@ The order of the `if`s matters: the small boxes are tested before the title bar 
                                       └──────────────────────────┘
 ```
 
+**What a frame costs (gui-fast-1).** The work a frame does is kept to what changed, as in other compositors:
+
+- **The desk is pixels, made once.** The generated wallpaper is a gradient with two glows and a dither. It was worked out pixel by pixel in every composition (about 5 ns a pixel, 10 ms of a 14 ms whole 1920 x 1080 frame). Now `Backdrop` draws it, or the user's picture, once into its own memory (`desk`) and copies rows from there. It is made again when the picture, the theme or the desk's size changes.
+- **The top window's shortcut covers its grip too.** A terminal's last line lies under its resize grip, so it was composed from the desk up. Now the content is copied and the grip drawn over it, as the full composition draws it.
+- **Shadows** are mixed a row at a time (`Surface::shade`), not one pixel at a time through `get`, `mix` and `put`.
+- **Translucent windows** are blended eight pixels at a time with AVX2 where the CPU has it (a runtime CPUID and XGETBV check), else four with SSE2 or NEON. Every way gives the same bits (`mix_bytes`).
+- **The terminal keeps its cells.** A cell of the bitmap font, with no cursor in it, is drawn once for its character, look and colours, then copied (`gui::cells`). The TrueType glyphs were already kept. Finding one now takes one look (`Glyphs::places`), not a search through up to 512.
+- **The editor scrolls by moving pixels.** When its view moves, the rows' pixels move as far as the text did and only the rows that differ are drawn. It tells them apart by a fingerprint of each row, as the terminal does (`edit`'s `print`, `scroll_rows`). A key that changes nothing, such as a key's code told before its bytes or a key let go, sends no damage.
+- **A first frame in the right theme.** The display tells a new window high contrast, the light theme and subpixel text right after `Opened`. `taaj::app` now reads those before the program draws (`App::settled`, looking for about 0.3 ms), so the first frame is not drawn dark and then again.
+
+Already there: damage per window and for the screen; one composition a tick for what windows drew (display-frame-1); frame requests answered once a frame (window-frames-1); a virtio GPU sent only the damaged rectangles (gpu-2).
+
+`display bench frames` watches the frames: each drawn batch timed from its damage taken to the screen flushed. On a second `display bench frames` it says the median, the 99th percentile and how many took longer than a 60 Hz frame. While it watches, each new window is timed to its program's first frame on the screen, and also from the menu's start if the menu started it. `display keys N` also times keys sent to a program's window, up to that window's next frame on the screen. `make guibench64-test` runs these: a terminal scrolling 20,000 lines, an editor paged, typed into and scrolled, and calc started from the menu.
+
 ### Why this way
 
 | Decision | Chosen | Rejected, and why |

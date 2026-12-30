@@ -48,6 +48,7 @@ pub mod animation;
 pub mod apps;
 pub mod calc;
 pub mod canvas;
+pub mod cells;
 pub mod chooser;
 pub mod compose;
 pub mod choosers;

@@ -65,6 +65,14 @@ pub const LAUNCH_MAX: usize = 56;
 /// The largest window, either way, in pixels.
 pub const SIZE_MAX: u32 = 2048;
 
+/// After the display's BENCH (`abi::display::BENCH`, whose other
+/// bytes 1 to 3 are `abi::display::BENCH_COMPOSE` and the textures'):
+/// the frames watched (gui-fast-1, `display bench frames`), or, sent
+/// again, no longer watched and what they cost said. Kept here, where
+/// the shell and the display both reach it, not in the kernel's `abi`
+/// crate (idl/display.idl says it with the others).
+pub const BENCH_FRAMES: u8 = 4;
+
 /// On the server's channel: open a window.
 pub const OPEN: u8 = 1;
 

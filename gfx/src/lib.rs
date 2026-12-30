@@ -315,6 +315,22 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// `move_up`'s other way (gui-fast-1: an editor's view scrolled
+    /// back): each row of the part of `rect` on the surface takes the
+    /// pixels of the row `by` above it, the top `by` rows keeping what
+    /// they had. Nothing if `by` is not less than the part's height.
+    pub fn move_down(&mut self, rect: Rect, by: u32) {
+        let area = rect.clip(&self.bounds());
+        if area.is_empty() || by >= area.height {
+            return;
+        }
+        let (x, width) = (area.x as usize, area.width as usize);
+        for y in (area.y as usize + by as usize..area.y as usize + area.height as usize).rev() {
+            let from = (y - by as usize) * self.stride + x;
+            self.pixels.copy_within(from..from + width, y * self.stride + x);
+        }
+    }
+
     /// Fills the part of `rect` that is on the surface.
     pub fn fill(&mut self, rect: Rect, pixel: u32) {
         let area = rect.clip(&self.bounds());
@@ -380,6 +396,27 @@ impl<'a> Surface<'a> {
                 for (under, &over) in under.iter_mut().zip(line) {
                     *under = format.mix(*under, over, alpha);
                 }
+            }
+        }
+    }
+
+    /// Each pixel of `rect` on the surface mixed towards `colour` by
+    /// `alpha(x, y)` of 255, as `Format::mix` mixes; 0 leaves it as it
+    /// is. A window's shadow (K231): it was a `get`, a `mix` with its
+    /// three divisions and a `put` a pixel; here a row's pixels are
+    /// reached once, and an XRGB8888 screen's mixed as `mix_bytes` does,
+    /// bit for bit the same (gui-fast-1).
+    pub fn shade(&mut self, rect: Rect, colour: u32, format: &Format, alpha: impl Fn(i32, i32) -> u8) {
+        let area = rect.clip(&self.bounds());
+        let bytes = format.bytes();
+        for y in area.y..area.y + area.height as i32 {
+            let row = self.row(area.x, y, area.width);
+            for (n, pixel) in row.iter_mut().enumerate() {
+                let a = alpha(area.x + n as i32, y);
+                if a == 0 {
+                    continue;
+                }
+                *pixel = if bytes && a != 255 { mix_bytes(*pixel, colour, a) } else { format.mix(*pixel, colour, a) };
             }
         }
     }
@@ -743,6 +780,9 @@ fn mix_row(under: &mut [u32], over: &[u32], alpha: u8) {
 
 /// The instructions `blend` mixes with, four pixels at a time: "SSE2",
 /// "NEON", or "none" where every pixel goes through `mix_bytes`.
+///
+/// On x86-64 the blend takes AVX2 where the CPU has it (gui-fast-1):
+/// `mix_simd` says which this CPU uses.
 pub const MIX_SIMD: &str = if cfg!(all(target_arch = "x86_64", target_feature = "sse2")) {
     "SSE2"
 } else if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
@@ -750,6 +790,16 @@ pub const MIX_SIMD: &str = if cfg!(all(target_arch = "x86_64", target_feature = 
 } else {
     "none"
 };
+
+/// The instructions `blend` mixes with on this CPU: "AVX2" where an
+/// x86-64 has it, else `MIX_SIMD`.
+pub fn mix_simd() -> &'static str {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if simd::avx2() {
+        return "AVX2";
+    }
+    MIX_SIMD
+}
 
 /// `mix_row` checked against `mix_bytes` on the machine it runs on
 /// (k229-2): every alpha, with rows of 16 pixels of scattered values,
@@ -795,8 +845,103 @@ pub fn mix_check() -> (u32, u32) {
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod simd {
     use core::arch::x86_64::*;
+    use core::sync::atomic::{AtomicU8, Ordering};
 
+    /// Eight pixels at a time where the CPU has AVX2 and the system
+    /// saves its registers (gui-fast-1), else four (SSE2). The same
+    /// arithmetic in each 128-bit half; a row's last 4 to 7 pixels go
+    /// through SSE2.
     pub(crate) fn mix_row(under: &mut [u32], over: &[u32], alpha: u8) -> usize {
+        if !avx2() {
+            return mix_row_sse2(under, over, alpha);
+        }
+        // SAFETY: `avx2` found AVX2 on this CPU, and the system saving
+        // its registers.
+        let done = unsafe { mix_row_avx2(under, over, alpha) };
+        done + mix_row_sse2(&mut under[done..], &over[done.min(over.len())..], alpha)
+    }
+
+    /// AVX2's, if the CPU has it (CPUID leaf 7 EBX bit 5) with AVX and
+    /// OSXSAVE (leaf 1 ECX bits 28 and 27) and the system saves the YMM
+    /// registers (XCR0's SSE and AVX bits): asked once, then kept.
+    pub(crate) fn avx2() -> bool {
+        static ASKED: AtomicU8 = AtomicU8::new(0);
+        match ASKED.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let yes = detect();
+                ASKED.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+                yes
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn detect() -> bool {
+        #[allow(unused_unsafe)]
+        // SAFETY: every x86_64 CPU has CPUID, and leaves 0 and 1.
+        let (highest, leaf1) = unsafe { (__cpuid(0).eax, __cpuid(1)) };
+        let avx = (1 << 27) | (1 << 28);
+        if highest < 7 || leaf1.ecx & avx != avx {
+            return false;
+        }
+        #[allow(unused_unsafe)]
+        // SAFETY: leaf 7 is there: leaf 0 said so.
+        let leaf7 = unsafe { __cpuid_count(7, 0) };
+        if leaf7.ebx & (1 << 5) == 0 {
+            return false;
+        }
+        let (xcr0, _high): (u32, u32);
+        // SAFETY: OSXSAVE is set (above), so XGETBV with ECX = 0 is
+        // allowed at any privilege; it reads, and changes nothing.
+        unsafe { core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") xcr0, out("edx") _high, options(nomem, nostack, preserves_flags)) };
+        xcr0 & 0b110 == 0b110
+    }
+
+    /// `mix_row`'s eight at a time: how many it did, a multiple of 8.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have AVX2, and the system must save its registers
+    /// (`avx2`).
+    #[target_feature(enable = "avx2")]
+    unsafe fn mix_row_avx2(under: &mut [u32], over: &[u32], alpha: u8) -> usize {
+        let count = under.len().min(over.len()) & !7;
+        let zero = _mm256_setzero_si256();
+        let a = _mm256_set1_epi16(i16::from(alpha));
+        let b = _mm256_set1_epi16(255 - i16::from(alpha));
+        let half = _mm256_set1_epi16(128);
+        let colours = _mm256_set1_epi32(0x00FF_FFFF);
+        let mut i = 0;
+        while i < count {
+            // SAFETY: pixels i..i + 8, with i + 8 <= count, no more than
+            // either slice's length; unaligned loads and stores.
+            unsafe {
+                let u = _mm256_loadu_si256(under.as_ptr().add(i).cast());
+                let o = _mm256_loadu_si256(over.as_ptr().add(i).cast());
+                // unpack and pack work within each 128-bit half, so each
+                // pixel comes back where it was.
+                let low = mix16(_mm256_unpacklo_epi8(u, zero), _mm256_unpacklo_epi8(o, zero), a, b, half);
+                let high = mix16(_mm256_unpackhi_epi8(u, zero), _mm256_unpackhi_epi8(o, zero), a, b, half);
+                let mixed = _mm256_and_si256(_mm256_packus_epi16(low, high), colours);
+                _mm256_storeu_si256(under.as_mut_ptr().add(i).cast(), mixed);
+            }
+            i += 8;
+        }
+        count
+    }
+
+    /// Sixteen channels in 16-bit lanes, as `mix8`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn mix16(under: __m256i, over: __m256i, a: __m256i, b: __m256i, half: __m256i) -> __m256i {
+        let t = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(over, a), _mm256_mullo_epi16(under, b)), half);
+        _mm256_srli_epi16::<8>(_mm256_add_epi16(t, _mm256_srli_epi16::<8>(t)))
+    }
+
+    pub(crate) fn mix_row_sse2(under: &mut [u32], over: &[u32], alpha: u8) -> usize {
         let count = under.len().min(over.len()) & !3;
         // SAFETY: SSE2 is on for this build (the module's cfg), so these
         // instructions exist. Each load and store is unaligned
@@ -963,6 +1108,76 @@ mod tests {
         // last few (256 / 18 pixels a row: a multiple of four).
         if cfg!(any(all(target_arch = "x86_64", target_feature = "sse2"), all(target_arch = "aarch64", target_feature = "neon"))) {
             assert_eq!(simd_did, 254 * 256 * (over.len() & !3));
+        }
+    }
+
+    #[test]
+    fn a_shade_is_mix_a_pixel_at_a_time_cut_to_the_surface() {
+        // gui-fast-1: `shade` against the get, mix, put it replaced -
+        // on XRGB8888 (`mix_bytes`) and on RGB565 (`mix`), a rectangle
+        // reaching off the surface, alphas 0 to 255 across it.
+        let rgb565 = Format { red_size: 5, red_shift: 11, green_size: 6, green_shift: 5, blue_size: 5, blue_shift: 0 };
+        for format in [Format::XRGB8888, rgb565] {
+            let mut pixels = canvas(12, 16);
+            let mut want = pixels.clone();
+            let alpha = |x: i32, y: i32| ((x * 37 + y * 101) & 0xFF) as u8;
+            let rect = Rect::new(-3, 2, 14, 20);
+            Surface::new(&mut pixels, 16, 12, 16).unwrap().shade(rect, 0x0012_3456, &format, alpha);
+            let mut slow = Surface::new(&mut want, 16, 12, 16).unwrap();
+            let area = rect.clip(&slow.bounds());
+            for y in area.y..area.y + area.height as i32 {
+                for x in area.x..area.x + area.width as i32 {
+                    let a = alpha(x, y);
+                    if a != 0 {
+                        let under = slow.get(x, y).unwrap();
+                        slow.put(x, y, format.mix(under, 0x0012_3456, a));
+                    }
+                }
+            }
+            assert_eq!(pixels, want);
+        }
+    }
+
+    #[test]
+    fn moving_down_is_moving_up_the_other_way() {
+        // A part cut by the surface's bottom and left edges, moved down 3
+        // rows: each row has the one 3 above it, the top 3 kept, nothing
+        // outside the part touched.
+        let (width, height, stride) = (10u32, 8u32, 12usize);
+        let mut pixels = canvas(height, stride);
+        let before = pixels.clone();
+        let rect = Rect::new(-2, 2, 7, 9);
+        Surface::new(&mut pixels, width, height, stride).unwrap().move_down(rect, 3);
+        for y in 0..height as usize {
+            for x in 0..stride {
+                let inside = x < 5 && (2..8).contains(&y);
+                let want = if inside && y >= 5 { before[(y - 3) * stride + x] } else { before[y * stride + x] };
+                assert_eq!(pixels[y * stride + x], want, "({x}, {y})");
+            }
+        }
+        // As far as the part is high, or further: nothing.
+        let mut same = before.clone();
+        Surface::new(&mut same, width, height, stride).unwrap().move_down(rect, 6);
+        assert_eq!(same, before);
+    }
+
+    /// The SSE2 path alone (gui-fast-1): on a CPU with AVX2 `mix_row`
+    /// leaves it only a row's last few pixels.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn mixing_four_at_a_time_without_avx2_is_mix_bytes_for_every_value() {
+        let step = if cfg!(debug_assertions) { 15 } else { 1 };
+        let over: Vec<u32> = (0..256u32).step_by(step).map(|o| 0xAB00_0000 | o | o << 8 | (255 - o) << 16).collect();
+        for alpha in 1..255u8 {
+            for u in (0..256u32).step_by(step) {
+                let under: Vec<u32> = over.iter().map(|_| 0x5500_0000 | u | (255 - u) << 8 | u << 16).collect();
+                let want = mixed_one_by_one(&under, &over, alpha);
+                let mut pixels = under.clone();
+                let done = simd::mix_row_sse2(&mut pixels, &over, alpha);
+                assert_eq!(done, over.len() & !3);
+                assert_eq!(&pixels[..done], &want[..done], "alpha {alpha}, under {u}");
+                assert_eq!(&pixels[done..], &under[done..]);
+            }
         }
     }
 

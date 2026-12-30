@@ -2008,6 +2008,14 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
+                // The frames watched (gui-fast-1): what each frame the
+                // display draws costs, until asked again.
+                _ if rest.trim() == "bench frames" => match self.screen {
+                    Some(screen) => {
+                        let _ = taaj::send(screen, &[abi::display::BENCH, gui::protocol::BENCH_FRAMES], &[]);
+                    }
+                    None => self.write(b"no display\n"),
+                },
                 // Windows' memory as the GPU's textures (k229-blend-2),
                 // off and on again: the CPU's picture against the GPU's.
                 _ if rest.trim() == "bench textures off" || rest.trim() == "bench textures on" => match self.screen {
@@ -2248,7 +2256,7 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display bench textures off|on, display keys COUNT, display layout NAME, display theme light|dark, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display bench frames, display bench textures off|on, display keys COUNT, display layout NAME, display theme light|dark, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),

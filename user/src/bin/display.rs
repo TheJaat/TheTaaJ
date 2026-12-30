@@ -149,6 +149,21 @@ struct KeyTimes {
     /// How long each measured key took, in ns.
     took: [u64; abi::display::KEYS_MAX as usize],
     done: usize,
+    /// Keys a program's window was told (gui-fast-1): an editor typed
+    /// into or scrolled. Each from its arrival here to the end of the
+    /// composition that holds the next damage of the window it went to
+    /// - what the program drew for it - said every `wanted` keys, until
+    /// the next `display keys`. The keys of one window at a time: one
+    /// that goes to another starts the wait again.
+    window: Id,
+    window_arrived: [u64; KEYS_WAITING],
+    window_waiting: usize,
+    /// That window's damage came in this batch, after keys went to it.
+    window_drew: bool,
+    window_took: [u64; abi::display::KEYS_MAX as usize],
+    window_done: usize,
+    /// How many keys to a window make one line; 0 when none is timed.
+    window_wanted: usize,
 }
 
 /// Keys waiting for their echo at once, at most: more are not timed.
@@ -156,12 +171,27 @@ const KEYS_WAITING: usize = 64;
 
 impl KeyTimes {
     const fn new() -> KeyTimes {
-        KeyTimes { wanted: 0, arrived: [0; KEYS_WAITING], waiting: 0, echoed: 0, took: [0; abi::display::KEYS_MAX as usize], done: 0 }
+        KeyTimes {
+            wanted: 0,
+            arrived: [0; KEYS_WAITING],
+            waiting: 0,
+            echoed: 0,
+            took: [0; abi::display::KEYS_MAX as usize],
+            done: 0,
+            window: 0,
+            window_arrived: [0; KEYS_WAITING],
+            window_waiting: 0,
+            window_drew: false,
+            window_took: [0; abi::display::KEYS_MAX as usize],
+            window_done: 0,
+            window_wanted: 0,
+        }
     }
 
     fn start(&mut self, count: u32) {
         *self = KeyTimes::new();
         self.wanted = (count as usize).min(self.took.len());
+        self.window_wanted = self.wanted;
         println!("[display] key to screen: timing the next {} keys", self.wanted);
     }
 
@@ -179,6 +209,31 @@ impl KeyTimes {
         }
     }
 
+    /// A key pressed (or repeated) went to window `id`, not the
+    /// terminal's.
+    fn window_key(&mut self, id: Id) {
+        if self.window_wanted == 0 || id == 0 {
+            return;
+        }
+        if self.window != id {
+            self.window = id;
+            self.window_waiting = 0;
+            self.window_drew = false;
+        }
+        if self.window_waiting < KEYS_WAITING {
+            self.window_arrived[self.window_waiting] = taaj::monotonic_ns();
+            self.window_waiting += 1;
+        }
+    }
+
+    /// Window `id` sent damage: what it drew for the keys it was told,
+    /// if they wait.
+    fn window_damage(&mut self, id: Id) {
+        if self.window_waiting > 0 && id == self.window {
+            self.window_drew = true;
+        }
+    }
+
     /// The terminal wrote `count` characters, its next damage draws.
     fn wrote(&mut self, count: u32) {
         if self.waiting > 0 {
@@ -189,6 +244,7 @@ impl KeyTimes {
     /// A batch's composition has just ended. If it held the terminal's
     /// damage (`drawn`), what the terminal said it wrote is on the screen.
     fn shown(&mut self, drawn: bool) {
+        self.window_shown();
         if !drawn {
             return;
         }
@@ -215,6 +271,140 @@ impl KeyTimes {
                 took[took.len() - 1] / 1000
             );
             self.wanted = 0;
+        }
+    }
+}
+
+impl KeyTimes {
+    /// A batch's composition has just ended: the keys whose window's
+    /// damage it held are on the screen.
+    fn window_shown(&mut self) {
+        if !core::mem::take(&mut self.window_drew) || self.window_wanted == 0 {
+            return;
+        }
+        let now = taaj::monotonic_ns();
+        // Every key waiting counted: one past a line's last starts the
+        // next line.
+        for k in 0..self.window_waiting {
+            self.window_took[self.window_done] = now.saturating_sub(self.window_arrived[k]);
+            self.window_done += 1;
+            if self.window_done == self.window_wanted {
+                let took = &mut self.window_took[..self.window_done];
+                took.sort_unstable();
+                println!(
+                    "[display] key to a window's frame: {} keys to window {}, median {} us, worst {} us",
+                    took.len(),
+                    self.window,
+                    took[took.len() / 2] / 1000,
+                    took[took.len() - 1] / 1000
+                );
+                self.window_done = 0;
+            }
+        }
+        self.window_waiting = 0;
+    }
+}
+
+/// The frames watched (gui-fast-1, `display bench frames`, said again
+/// to end): every batch that drew the screen while it was on, timed from
+/// its damage taken to the screen flushed - what a frame costs the
+/// display, a scrolling terminal's or a dragged window's, as the main
+/// loop draws it - and how many took longer than a 60 Hz screen's frame
+/// (16.7 ms), the frames a user sees dropped. Meanwhile each window that
+/// opens is timed to its program's first frame on the screen: from its
+/// window's opening, and from the menu's start of it if the menu
+/// started it.
+#[derive(Default)]
+struct Watch {
+    on: bool,
+    started: u64,
+    /// Each drawn batch's cost, in ns, and the pixels it composed.
+    costs: Vec<u64>,
+    pixels: u64,
+    /// The menu's last start: when, and the program's name.
+    launched: Option<(u64, String)>,
+    /// Windows opened and not yet drawn by their program: the window,
+    /// when it opened, and when the menu started it.
+    opening: Vec<(Id, u64, Option<(u64, String)>)>,
+    /// Those whose program's first damage came in this batch.
+    first: Vec<(Id, u64, Option<(u64, String)>)>,
+}
+
+/// A 60 Hz screen's frame, in ns.
+const FRAME_60HZ: u64 = 16_666_667;
+
+impl Watch {
+    /// `display bench frames`: on, or off and what was seen said.
+    fn toggle(&mut self) {
+        if !self.on {
+            *self = Watch { on: true, started: taaj::monotonic_ns(), ..Watch::default() };
+            println!("[display] frames: watching");
+            return;
+        }
+        self.on = false;
+        let elapsed = taaj::monotonic_ns().saturating_sub(self.started).max(1);
+        let count = self.costs.len();
+        let over = self.costs.iter().filter(|&&cost| cost > FRAME_60HZ).count();
+        self.costs.sort_unstable();
+        let at = |p: usize| self.costs.get((count.saturating_sub(1) * p) / 100).copied().unwrap_or(0) / 1000;
+        println!(
+            "[display] frames: {count} drawn in {} ms ({} a second), each: median {} us, p99 {} us, worst {} us, {} pixels composed on average; {over} longer than a 60 Hz frame",
+            elapsed / 1_000_000,
+            count as u64 * 1_000_000_000 / elapsed,
+            at(50),
+            at(99),
+            at(100),
+            self.pixels / (count as u64).max(1),
+        );
+        self.opening.clear();
+        self.launched = None;
+    }
+
+    /// A drawn batch: what it cost, what it composed.
+    fn frame(&mut self, cost: u64, pixels: u64) {
+        if self.on && self.costs.len() < 100_000 {
+            self.costs.push(cost);
+            self.pixels += pixels;
+        }
+    }
+
+    /// The menu started `name`.
+    fn launch(&mut self, name: &str) {
+        if self.on {
+            self.launched = Some((taaj::monotonic_ns(), String::from(name)));
+        }
+    }
+
+    /// Window `id` opened.
+    fn opened(&mut self, id: Id) {
+        if self.on && self.opening.len() < 16 {
+            self.opening.push((id, taaj::monotonic_ns(), self.launched.take()));
+        }
+    }
+
+    /// Window `id`'s program sent damage.
+    fn damage(&mut self, id: Id) {
+        if let Some(at) = self.opening.iter().position(|o| o.0 == id) {
+            self.first.push(self.opening.swap_remove(at));
+        }
+    }
+
+    /// A batch's composition has just ended: the first frames it held
+    /// are on the screen.
+    fn shown(&mut self) {
+        if self.first.is_empty() {
+            return;
+        }
+        let now = taaj::monotonic_ns();
+        for (id, opened, launched) in self.first.drain(..) {
+            match launched {
+                Some((at, name)) => println!(
+                    "[display] frames: window {id}'s first frame on the screen {} us after it opened, {} us after the menu started {name}",
+                    now.saturating_sub(opened) / 1000,
+                    now.saturating_sub(at) / 1000
+                ),
+                None => println!("[display] frames: window {id}'s first frame on the screen {} us after it opened", now.saturating_sub(opened) / 1000),
+            }
         }
     }
 }
@@ -931,8 +1121,19 @@ struct Backdrop {
     /// The desk's width: the wallpaper covers it, band to foot.
     width: u32,
     /// The desktop's picture (K231), if a program gave one. High
-    /// contrast wins over it: the plain black desk stays.
+    /// contrast wins over it: the plain black desk stays. Changed only
+    /// through `set_wall`, which lets the desk's pixels go.
     wall: Option<Wall>,
+    /// The desk as drawn (gui-fast-1): the wallpaper - the picture, or
+    /// the generated one, or both - made once in pixels for the rows
+    /// from the band's end down, and copied from then on. Before, every
+    /// composition worked out each desk pixel again (`Wallpaper::rgb`, a
+    /// few multiplications a channel, or the picture's placement a
+    /// pixel at a time): ~5 ns a pixel, 10 of a whole 1920x1080 frame's
+    /// 14 ms. A copy is ~0.15 ns. Made again when the picture, the
+    /// theme or the desk's size changes (the size it was made for kept
+    /// with it); none if its memory cannot be had - then drawn as before.
+    desk: Option<(u32, u32, u32, Pixels)>,
 }
 
 /// The hold's name for the wallpaper (K204): not "window.", so that
@@ -985,11 +1186,51 @@ impl Backdrop {
     fn make_wallpaper(&mut self) {
         let shade = if self.light { look::Shade::Light } else { look::Shade::Dark };
         self.wallpaper = look::Wallpaper::new(self.width, self.height, shade);
+        self.desk = None;
+    }
+
+    /// The desktop's picture now (None: the generated wallpaper); the
+    /// desk's pixels made again from it.
+    fn set_wall(&mut self, wall: Option<Wall>) {
+        self.wall = wall;
+        self.desk = None;
     }
 
     /// Draws the part of the desktop inside `area` (screen coordinates)
-    /// on `region`, whose (0, 0) is `area`'s corner.
-    fn draw(&self, region: &mut Surface, area: Rect) {
+    /// on `region`, whose (0, 0) is `area`'s corner: the band and the
+    /// plain desk of high contrast filled, the wallpaper copied from the
+    /// desk's pixels (`desk`), made first if they are not.
+    fn draw(&mut self, region: &mut Surface, area: Rect) {
+        let rows = self.height.saturating_sub(self.band_end);
+        if self.contrast || rows == 0 || self.width == 0 {
+            return self.paint(region, area);
+        }
+        let size = (self.width, self.height, self.band_end);
+        if self.desk.as_ref().is_none_or(|(w, h, b, _)| (*w, *h, *b) != size) {
+            self.desk = None;
+            if let Some(mut pixels) = Pixels::new(self.width, rows) {
+                self.paint(&mut pixels.surface(), Rect::new(0, self.band_end as i32, self.width, rows));
+                self.desk = Some((size.0, size.1, size.2, pixels));
+            }
+        }
+        let Some((_, _, _, pixels)) = &self.desk else {
+            return self.paint(region, area);
+        };
+        // The band's rows filled; below them, the desk's rows copied.
+        let band_rows = (self.band_end as i32 - area.y).clamp(0, area.height as i32) as u32;
+        if band_rows > 0 {
+            self.paint(region, Rect::new(area.x, area.y, area.width, band_rows));
+        }
+        if band_rows < area.height {
+            let top = area.y + band_rows as i32;
+            let from = Rect::new(area.x, top - self.band_end as i32, area.width, area.height - band_rows);
+            region.copy(&pixels.image(), from, 0, band_rows as i32);
+        }
+    }
+
+    /// `draw` working out every pixel: the desk's pixels are made by it,
+    /// and it draws the band and high contrast's plain desk.
+    fn paint(&self, region: &mut Surface, area: Rect) {
         // The wallpaper from the band's end down - the user's picture, or
         // the generated one; the band, and the plain black desk in high
         // contrast, as ever.
@@ -1625,6 +1866,8 @@ struct Server {
     /// The GPU's blits this frame's plans asked for (`gpu_plan`).
     planned: core::cell::Cell<usize>,
     key_times: KeyTimes,
+    /// `display bench frames` (gui-fast-1).
+    watch: Watch,
     /// The modifier keys held now, from the drivers' KEY messages (K42).
     modifiers: u8,
     /// A window is being moved or resized by keys (K127, the window
@@ -2540,8 +2783,15 @@ impl Server {
         } else {
             core::mem::take(&mut self.key_window[index])
         };
-        if let Some(client) = self.client(to) {
-            client.send_key(Event::KeyCode { code, down, modifiers: self.modifiers });
+        let sent = match self.client(to) {
+            Some(client) => {
+                client.send_key(Event::KeyCode { code, down, modifiers: self.modifiers });
+                true
+            }
+            None => false,
+        };
+        if sent && down && Some(to) != self.terminal {
+            self.key_times.window_key(to);
         }
         let Some(bytes) = bytes else { return };
         // To the window with the focus - the terminal's too (K115),
@@ -4745,6 +4995,7 @@ impl Server {
         // A console program (ui-polish-1): its name after '+', which the
         // shell starts in a new terminal (abi::stream::launched_in_terminal).
         let asked = if in_terminal { format!("+{name}") } else { name.clone() };
+        self.watch.launch(&name);
         match self.terminal.and_then(|id| self.client(id)) {
             Some(terminal) => {
                 terminal.send(Event::Launch(asked.as_bytes()));
@@ -5461,6 +5712,7 @@ impl Server {
             client.send(Event::Reader(true));
         }
         self.clients[slot] = Some(client);
+        self.watch.opened(id);
         // The door it came through is its for its whole life
         // (chooser-session-2): which chooser its choices go to.
         self.routes.opened(id, door);
@@ -5669,6 +5921,8 @@ impl Server {
                 if self.terminal == Some(id) {
                     self.terminal_drew = true;
                 }
+                self.key_times.window_damage(id);
+                self.watch.damage(id);
             }
             Some(Request::Wrote(count)) => {
                 if self.terminal == Some(id) {
@@ -6531,7 +6785,7 @@ impl Server {
     fn take_wall(&mut self, memory: Handle, width: u32, height: u32, fit: Fit, xrgb: bool, from: &str) {
         if (width, height) == (0, 0) {
             let _ = taaj::close(memory);
-            self.backdrop.wall = None;
+            self.backdrop.set_wall(None);
             if let Some(hold) = &self.hold {
                 hold.forget(WALLPAPER_KEPT);
             }
@@ -6555,7 +6809,7 @@ impl Server {
                 return;
             };
             // The old one unmapped and closed (Wall's drop).
-            self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height, fit, xrgb });
+            self.backdrop.set_wall(Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height, fit, xrgb }));
             // The fit said for `wallpaper`'s only: a window's is always
             // filled, and its line is as it was (gui64-test reads it).
             let fit = if xrgb { format!(" ({})", fit.word()) } else { String::new() };
@@ -6672,7 +6926,7 @@ impl Server {
             println!("[display] the kept wallpaper cannot be used: let go");
             return;
         };
-        self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height, fit, xrgb });
+        self.backdrop.set_wall(Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height, fit, xrgb }));
         println!("[display] wallpaper {width}x{height}, {}, kept across the restart", fit.word());
         let screen = self.desktop.screen();
         self.damage.add(screen);
@@ -7993,18 +8247,31 @@ impl Server {
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
             match top {
-                // (Not where its grip is drawn over the content, K40; not
-                // when what is behind it shows through, K231.)
-                Some(window) if window.content.clip(&area) == area && window.grip().is_none_or(|grip| grip.clip(&area).is_empty()) && (window.opacity == 255 || *contrast) && animations.frame(window.id, now).is_none_or(|frame| frame.fade.is_none()) => {
+                // (Not when what is behind it shows through, K231.) Its
+                // grip (K40) drawn over the content after, as the full
+                // composition draws it: a terminal's bottom line, where
+                // the grip is, was composed from the desk up (gui-fast-1).
+                // Its pixels, as they are now, must cover the area too: while
+                // a resize waits for the program, they are the old size.
+                Some(window) if window.content.clip(&area) == area && content_of(window.id).is_some_and(|image| image.bounds().offset(window.content.x, window.content.y).clip(&area) == area) && (window.opacity == 255 || *contrast) && animations.frame(window.id, now).is_none_or(|frame| frame.fade.is_none()) => {
+                    let grip = window.grip().is_some_and(|grip| !grip.clip(&area).is_empty());
                     if let Some(image) = content_of(window.id) {
                         match plan.content_of(window.id) {
                             Some(keep) => {
                                 for k in keep {
                                     let (mut part, at) = region.region(k.offset(-area.x, -area.y));
                                     part.copy(&image, image.bounds(), window.content.x - area.x - at.x, window.content.y - area.y - at.y);
+                                    if grip {
+                                        draw_grip(&mut part, &window, theme, -area.x - at.x, -area.y - at.y);
+                                    }
                                 }
                             }
-                            None => region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y),
+                            None => {
+                                region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y);
+                                if grip {
+                                    draw_grip(&mut region, &window, theme, -area.x, -area.y);
+                                }
+                            }
                         }
                     }
                 }
@@ -8316,18 +8583,7 @@ fn draw_shadow(surface: &mut Surface, frame: Rect, format: &Format, dx: i32, dy:
     let f = frame.offset(dx, dy);
     let black = format.pixel(0, 0, 0);
     for band in gui::compose::shadow_bands(f) {
-        let band = band.clip(&surface.bounds());
-        for y in band.y..band.y + band.height as i32 {
-            for x in band.x..band.x + band.width as i32 {
-                let alpha = gui::compose::shadow_alpha(f, x, y);
-                if alpha == 0 {
-                    continue;
-                }
-                if let Some(under) = surface.get(x, y) {
-                    surface.put(x, y, format.mix(under, black, alpha));
-                }
-            }
-        }
+        surface.shade(band, black, format, |x, y| gui::compose::shadow_alpha(f, x, y));
     }
 }
 
@@ -9054,6 +9310,7 @@ fn main() -> i64 {
         light: false,
         width,
         wall: None,
+        desk: None,
     };
 
     // Where the terminal's window goes: worked out from the screen's
@@ -9108,6 +9365,7 @@ fn main() -> i64 {
         damage: Damage::default(),
         planned: core::cell::Cell::new(0),
         key_times: KeyTimes::new(),
+        watch: Watch::default(),
         modifiers: 0,
         key_mode: false,
         keyboard: Keyboard::new(),
@@ -9239,7 +9497,7 @@ fn main() -> i64 {
     // check every value, but only on the host's CPU: this line is how an
     // AArch64 boot shows that NEON mixes as `mix_bytes` does.
     let (checked, wrong) = gfx::mix_check();
-    println!("[display] the blend's SIMD: {}, {wrong} of {checked} checked pixels differ from one at a time", gfx::MIX_SIMD);
+    println!("[display] the blend's SIMD: {}, {wrong} of {checked} checked pixels differ from one at a time", gfx::mix_simd());
     if layout.monitors().len() > 1 {
         print!("[display] {} monitors:", layout.monitors().len());
         for m in layout.monitors() {
@@ -9801,6 +10059,9 @@ fn main() -> i64 {
         // Whether this batch drew the screen: the windows' frame requests
         // waiting are answered by it (window-frames-1).
         let mut drew = false;
+        // When its drawing started, and the pixels it composed, for
+        // `display bench frames` (gui-fast-1).
+        let (mut frame_started, mut frame_pixels) = (0u64, 0u64);
         // The windows the GPU drew in it (k229-compose-1).
         let mut blitted: Vec<Id> = Vec::new();
         // The screen off (K244): nothing drawn; waking draws it all.
@@ -9808,6 +10069,10 @@ fn main() -> i64 {
             batch.moved = false;
         } else if !damage.is_empty() || batch.moved {
             drew = true;
+            if server.watch.on {
+                frame_started = taaj::monotonic_ns();
+                frame_pixels = damage.rects().iter().map(|r| r.clip(&server.desktop.screen())).map(|r| u64::from(r.width) * u64::from(r.height)).sum();
+            }
             server.drawn_tick = now;
             server.frames += 1;
             server.screen.hide_arrow(&mut mouse.arrow);
@@ -9864,6 +10129,9 @@ fn main() -> i64 {
         // serial the GPU's driver answers once it is on the screen, if
         // the GPU drew windows in it (k229-compose-1).
         let presented = server.screen.flush();
+        if drew && server.watch.on {
+            server.watch.frame(taaj::monotonic_ns().saturating_sub(frame_started), frame_pixels);
+        }
         // The windows that asked when their frame is shown, told: those
         // this batch drew, and those whose time has come (`gui::frames`).
         // A window the GPU drew waits for the driver's word (`Held`).
@@ -9888,6 +10156,7 @@ fn main() -> i64 {
         // for the next tick.
         if !hold {
             server.key_times.shown(core::mem::take(&mut server.terminal_drew));
+            server.watch.shown();
         }
         if batch.bench {
             server.bench(&mut mouse, pings);
@@ -10300,6 +10569,7 @@ impl Server {
             [abi::display::BENCH, abi::display::BENCH_COMPOSE] => batch.compose_bench = true,
             [abi::display::BENCH, abi::display::BENCH_TEXTURES_OFF] => self.set_textures(false),
             [abi::display::BENCH, abi::display::BENCH_TEXTURES_ON] => self.set_textures(true),
+            [abi::display::BENCH, gui::protocol::BENCH_FRAMES] => self.watch.toggle(),
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1, true),
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
