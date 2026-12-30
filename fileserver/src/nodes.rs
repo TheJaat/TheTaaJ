@@ -2225,6 +2225,10 @@ mod tests {
         }
         assert!(!protocol::follows_last(protocol::OPEN, open::READ | open::NOFOLLOW));
         assert!(protocol::follows_last(protocol::OPEN, open::READ));
+        // STAT_FOLLOW is a bit: with STAT_SYNC too, still followed.
+        assert!(protocol::follows_last(protocol::STAT, protocol::STAT_FOLLOW | protocol::STAT_SYNC));
+        assert!(!protocol::follows_last(protocol::STAT, protocol::STAT_SYNC));
+        assert!(!protocol::follows_last(protocol::STAT, 0));
         let length = Request::new(protocol::OPEN, "alias/f", open::READ | open::NOFOLLOW).encode(&mut message).unwrap();
         let (n, node) = nodes.open(&mut store, ROOT, &message[..length], &mut reply);
         assert!(node.is_none());

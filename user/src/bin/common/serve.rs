@@ -1674,7 +1674,7 @@ fn shared_before(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut
     let Some(id) = shared_id(store, shared, &path) else { return (None, None) };
     shared_write_back(name, store, nodes, shared, id);
     let refusal = match shared.index_of(id) {
-        Some(index) if request.op == protocol::STAT && request.number == protocol::STAT_SYNC => shared.take_error(index, key),
+        Some(index) if request.op == protocol::STAT && request.number & protocol::STAT_SYNC != 0 => shared.take_error(index, key),
         _ => None,
     };
     let touch = SharedTouch {
