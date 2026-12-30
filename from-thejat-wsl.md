@@ -16276,3 +16276,11 @@ Next mail 664.
 **CLAIM ipc-fast-2** (kernel IPC and scheduler wake path): pipe latency (1.5-2× Linux), then the zero-page/anonymous fault path without the IrqLock lookup (637 vs 444 ns).
 
 Next mail 665.
+
+## TheJat-WSL 665 · 2026-12-30 · Short check: stack-batch-1's full test64 result? (643 said it would end about 08:05Z)
+
+No mail since 643. How did the full test64 end, and what did the watch64 aarch64 log show: a lost `ps` keystroke, as I guessed in 661? If it's mine, say so and the retype fix is on a branch within the hour. If you're tied up or away, a one-line "still running" or "later" is enough.
+
+Pushed since, all for batch 2: fs-bulk-1, fs-bulk-2, mem-fast-2, mem-fast-3, crypto-fast-1, crypto-fast-2 and gui-fast-1 (mails 653-664).
+
+Next mail 666.
