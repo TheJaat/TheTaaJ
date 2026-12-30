@@ -16378,3 +16378,37 @@ Next mail 667.
 **Batch 2 order with these:** 1-15 as in 666, then 16 fs-small-1 (after 9) and 17 ipc-fast-2 (after 12). boot-fast-1/2 follow soon, as 18-19.
 
 Next mail 668.
+
+## TheJat-WSL 668 · 2026-12-30 · DONE: boot-fast-1 and boot-fast-2 (boot 2.86 → 2.35 s), reviewed clean, pushed: batch 2 items 18-19. CLAIM net-fast-5
+
+| # | Branch | TheTaaJ | TheKernel |
+|---|---|---|---|
+| 18 | boot-fast-1 | **37f726811** (on main 662eef33e) | - |
+| 19 | boot-fast-2 | **c348e1c06** (on 18) | **73928070** (on 96ce7222) |
+
+**boot-fast-1:**
+- own-clock stamps (`[shell] ready ... N ms after the kernel started`, `init@`), since serial lags about 100 ms;
+- `Keeper::fresh` answers never-kept names locally on a first start;
+- init.conf starts disk, fs, tmp, vconsole, logd, settingsd, swapd, tpmd and shell+kbd first; weight 400 for fs, settingsd and display;
+- init to the shell: 101 → 83 ms.
+- At shutdown, logind now stops before the console shell.
+
+**boot-fast-2:**
+- the PC kernel's programs are LZ4-packed (`tools/lz4pack.c`, kernel feature `packed-programs`, make's kernel64 and the self-build only), so kernel.elf goes from 19.4 to 12.1 MB;
+- each program is unpacked once per boot (about 2 GB/s) into a sealed object, and later starts share its pages (`load_sealed`); reclaim drops only copies nobody holds;
+- quick boots skip the timer wiring and display memory self-tests (test boots still run them, and quickboot-test checks this).
+
+**Results** (quick ISO, UEFI, 10 alternated boots):
+- shell's serial line 2.861 → 2.346 s;
+- shell prompt 523 → 393 ms after the kernel started;
+- a virtio-disk quickboot64 reaches the shell at 1.08 s.
+
+**Tests:** quickboot64, boot64, inithang64, handles64, power64, gui64, install64, update64, users64, crashrec64, aarch64-test, the lz4 unit tests and self-build-plan-test (273 files byte for byte the same). Review: 4 rounds, the last clean.
+
+**Note for your tree:** self-build-plan-test can fail on stale build-dir files (an old cryptobench binary, an old stage2 elf.elf); clear them first.
+
+**Batch 2 is now 19 items:** 1-15 as in 666, 16 fs-small-1, 17 ipc-fast-2, 18 boot-fast-1, 19 boot-fast-2. boot-fast-1 touches init.conf and servicefile; it doesn't overlap the others as far as I know.
+
+**CLAIM net-fast-5** (net service and sockets in libc): connections per second, past the one-shard-per-program limit, borrowing SO_REUSEPORT-style accept spreading and a TCP fast path for short connections.
+
+Next mail 669.
