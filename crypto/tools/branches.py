@@ -50,6 +50,21 @@ TARGETS = ["x86_64-unknown-none", "aarch64-unknown-none-softfloat"]
 # The functions that touch secrets, by a piece of their mangled name.
 FUNCTIONS = {
     "x25519::x25519": "6x255196x25519",
+    # crypto-fast-2: the ladder on four 64-bit words (MULX, ADX), its
+    # field's add, sub, fold and wholly-reduced bytes; Poly1305's table
+    # of r's powers and the conversions to and from 26-bit limbs.
+    "x25519 wide::x25519": "4wide6x25519",
+    "x25519 wide Fe::to_bytes": "4wideNtB2_2Fe8to_bytes",
+    "x25519 wide Fe::add": "4wideNtB2_2Fe3add",
+    "x25519 wide Fe::sub": "4wideNtB2_2Fe3sub",
+    "x25519 wide Fe::mul_small": "4wideNtB2_2Fe9mul_small",
+    "x25519 wide Fe::invert": "4wideNtB2_2Fe6invert",
+    "x25519 wide fold": "4wide4fold",
+    "Poly1305::vector_table": "Poly130512vector_table",
+    "poly1305 multiply": "8poly13058multiply",
+    "poly1305 reduce_fully": "8poly130512reduce_fully",
+    "poly1305 limbs26": "8poly13057limbs26",
+    "poly1305 from_limbs26": "8poly130512from_limbs26",
     # crypto-fast-1: Ed25519's fixed-base multiplication and its table
     # lookups (Point::multiply, a bit at a time, is the tests' now), the
     # chains that replaced Fe::pow, Barrett's reduction mod L.
@@ -142,7 +157,9 @@ FUNCTIONS = {
 # branches should count blocks and rounds.
 HW_ASM = ["taaj_hw_aes_encrypt", "taaj_hw_aes_decrypt", "taaj_hw_clmul", "taaj_hw_sha256", "taaj_hw_sha512",
           # crypto-fast-1's.
-          "taaj_hw_chacha20", "taaj_hw_ghash", "taaj_hw_aes_ctr32", "taaj_hw_ghash_wide", "taaj_hw_aes_ctr32_wide", "taaj_hw_aes_subword"]
+          "taaj_hw_chacha20", "taaj_hw_ghash", "taaj_hw_aes_ctr32", "taaj_hw_ghash_wide", "taaj_hw_aes_ctr32_wide", "taaj_hw_aes_subword",
+          # crypto-fast-2's.
+          "taaj_hw_poly1305", "taaj_hw_fe64_mul", "taaj_hw_fe64_sqr"]
 
 # mlkem-native's (mlkem-2) functions that touch secrets, by their names
 # after taaj_mlkem_ (crypto/c/mlkem_config.h's prefix); the C on both

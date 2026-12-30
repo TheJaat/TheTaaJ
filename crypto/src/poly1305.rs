@@ -24,6 +24,11 @@ pub struct Poly1305 {
     pad: [u64; 2],
     block: [u8; 16],
     filled: usize,
+    /// r's powers for the vector routine (`vector_table`), made the
+    /// first time a long run of blocks comes; `has_table` says so.
+    table: [u64; 80],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    has_table: bool,
 }
 
 fn le64(bytes: &[u8]) -> u64 {
@@ -35,12 +40,80 @@ impl Poly1305 {
         // r is "clamped": some of its bits always 0, as the RFC says.
         let r0 = le64(&key[0..8]) & 0x0fff_fffc_0fff_ffff;
         let r1 = le64(&key[8..16]) & 0x0fff_fffc_0fff_fffc;
-        Poly1305 { r: [r0, r1], s1: r1 + (r1 >> 2), h: [0; 3], pad: [le64(&key[16..24]), le64(&key[24..32])], block: [0; 16], filled: 0 }
+        Poly1305 {
+            r: [r0, r1],
+            s1: r1 + (r1 >> 2),
+            h: [0; 3],
+            pad: [le64(&key[16..24]), le64(&key[24..32])],
+            block: [0; 16],
+            filled: 0,
+            table: [0; 80],
+            has_table: false,
+        }
+    }
+
+    /// The vector routine's table (hw::poly1305_blocks, crypto-fast-2):
+    /// r^4 in five 26-bit limbs, each in all four 64-bit lanes, then 5
+    /// times limbs 1 to 4 (what folds back from 2^130); the same for the
+    /// last product, whose lanes - blocks 0, 2, 1, 3 of a group, as the
+    /// routine's unpack leaves them - take r^4, r^2, r^3 and r; then the
+    /// 26-bit mask and 2^24 in all four lanes. Powers wholly reduced, so
+    /// each limb is below 2^26.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    fn vector_table(&mut self) {
+        let [r0, r1] = self.r;
+        let mut power = [[0u64; 5]; 4];
+        let mut x = [r0, r1, 0];
+        for (k, limbs) in power.iter_mut().enumerate() {
+            if k > 0 {
+                x = multiply(x, r0, r1, self.s1);
+            }
+            *limbs = limbs26(reduce_fully(x));
+        }
+        crate::ct::wipe_words(&mut x);
+        let t = &mut self.table;
+        for lane in 0..4 {
+            for k in 0..5 {
+                t[4 * k + lane] = power[3][k];
+            }
+            for k in 1..5 {
+                t[20 + 4 * (k - 1) + lane] = 5 * power[3][k];
+            }
+            // (Indexed in place: no copy of a power to wipe.)
+            let last = [3, 1, 2, 0][lane];
+            for k in 0..5 {
+                t[36 + 4 * k + lane] = power[last][k];
+            }
+            for k in 1..5 {
+                t[56 + 4 * (k - 1) + lane] = 5 * power[last][k];
+            }
+            t[72 + lane] = (1 << 26) - 1;
+            t[76 + lane] = 1 << 24;
+        }
+        for limbs in power.iter_mut() {
+            crate::ct::wipe_words(limbs);
+        }
+        self.has_table = true;
     }
 
     /// h = (h + block + high 2^128) * r, mod 2^130 - 5 (not wholly
     /// reduced: h2 stays below 8), for each 16-byte block of `blocks`.
-    fn blocks(&mut self, blocks: &[u8], high: u64) {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    fn blocks(&mut self, mut blocks: &[u8], high: u64) {
+        // Long runs of whole blocks four at a time on the vector
+        // registers (AVX2; crypto-fast-2), the same sums.
+        #[cfg(target_arch = "x86_64")]
+        if high == 1 && blocks.len() >= VECTOR_FROM && crate::hw::poly1305() {
+            if !self.has_table {
+                self.vector_table();
+            }
+            let run = blocks.len() & !63;
+            let mut limbs = limbs26(self.h);
+            crate::hw::poly1305_blocks(&self.table, &mut limbs, &blocks[..run]);
+            self.h = from_limbs26(limbs);
+            crate::ct::wipe_words(&mut limbs);
+            blocks = &blocks[run..];
+        }
         let [r0, r1] = self.r;
         let s1 = self.s1;
         let [mut h0, mut h1, mut h2] = self.h;
@@ -130,7 +203,60 @@ impl Drop for Poly1305 {
         crate::ct::wipe_words(&mut self.h);
         crate::ct::wipe_words(&mut self.pad);
         crate::ct::wipe(&mut self.block);
+        // Only if made: most messages are short, and never make it.
+        if self.has_table {
+            crate::ct::wipe_words(&mut self.table);
+        }
     }
+}
+
+/// From how many bytes a run of blocks goes to the vector routine: below
+/// it, making the table (three products) costs more than it saves.
+#[cfg(target_arch = "x86_64")]
+const VECTOR_FROM: usize = 256;
+
+/// h * r mod 2^130 - 5, not wholly reduced (h2 at most 4 after), as
+/// `blocks` multiplies.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn multiply(h: [u64; 3], r0: u64, r1: u64, s1: u64) -> [u64; 3] {
+    let m = |a: u64, b: u64| u128::from(a) * u128::from(b);
+    let [h0, h1, h2] = h;
+    let d0 = m(h0, r0) + m(h1, s1);
+    let d1 = m(h0, r1) + m(h1, r0) + u128::from(h2 * s1) + (d0 >> 64);
+    let d2 = h2 * r0 + (d1 >> 64) as u64;
+    let c = (d2 >> 2) + (d2 & !3);
+    let (sum0, c0) = (d0 as u64).overflowing_add(c);
+    let (sum1, c1) = (d1 as u64).overflowing_add(u64::from(c0));
+    [sum0, sum1, (d2 & 3) + u64::from(c1)]
+}
+
+/// h below 2p, wholly reduced (below p): h + 5 reaches 2^130 when h is
+/// at least p, and is then h - p in its low 130 bits; chosen with a mask.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn reduce_fully(h: [u64; 3]) -> [u64; 3] {
+    let (g0, c0) = h[0].overflowing_add(5);
+    let (g1, c1) = h[1].overflowing_add(u64::from(c0));
+    let g2 = h[2] + u64::from(c1);
+    let take = crate::ct::mask64(g2 >> 2);
+    [(h[0] & !take) | (g0 & take), (h[1] & !take) | (g1 & take), (h[2] & !take) | (g2 & 3 & take)]
+}
+
+/// h (below 2^131) in five 26-bit limbs, the top one below 2^27.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn limbs26(h: [u64; 3]) -> [u64; 5] {
+    const M: u64 = (1 << 26) - 1;
+    [h[0] & M, (h[0] >> 26) & M, ((h[0] >> 52) | (h[1] << 12)) & M, (h[1] >> 14) & M, (h[1] >> 40) | (h[2] << 24)]
+}
+
+/// Five limbs (each below 2^32) back into h0 + h1 2^64 + h2 2^128, what
+/// is past 2^130 folded back in (times 5): h2 at most 4 after.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn from_limbs26(l: [u64; 5]) -> [u64; 3] {
+    let low = u128::from(l[0]) + (u128::from(l[1]) << 26) + (u128::from(l[2]) << 52) + (u128::from(l[3]) << 78);
+    let (sum, carry) = low.overflowing_add(u128::from(l[4]) << 104);
+    let h2 = (l[4] >> 24) + u64::from(carry);
+    let (sum, carry) = sum.overflowing_add(u128::from((h2 >> 2) * 5));
+    [sum as u64, (sum >> 64) as u64, (h2 & 3) + u64::from(carry)]
 }
 
 /// The tag of `data` under the one-time `key`.
