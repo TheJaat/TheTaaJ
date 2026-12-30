@@ -41,7 +41,8 @@
 # memcmp, bcmp and strlen are libc.so's own C (libc/c/mem.c), exported;
 # in libc.so's copy of the Rust half the support library's are made
 # local, since a hidden definition would hide the C one too (the most
-# constraining visibility wins). libc.a and libc_nonshared.a keep theirs.
+# constraining visibility wins). libc_nonshared.a keeps theirs, and so
+# does libc.a but on x86-64, whose libc.a has mem.c's (mem-fast-1).
 #
 # A program is linked -pie -z now with user.ld, as a static PIE is, but
 # with libc_nonshared.a and libc.so in place of libc.a: imaged links it

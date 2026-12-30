@@ -5,7 +5,7 @@ script for TheTaaJ's sh (selfbuild-2, J97 step 2).
 TheTaaJ's make is pdpmake, and the Makefile is GNU make's. So the host
 writes the build out as plain commands, from the Makefile's own
 variables (make selfbuild-libc-scripts writes SPEC: TAAJ_CFLAGS, the
-parts of libc/c, LIBC_RUST_PRIVATE, TAAJ_LDFLAGS, C_PROGRAMS, each word
+parts of libc/c, LIBC_RUST_PRIVATE (x86-64's _X86), TAAJ_LDFLAGS, C_PROGRAMS, each word
 as the recipe's shell sees it), so the script says what libc64 and
 cprogs64 do, and cannot drift from them:
 
@@ -155,6 +155,10 @@ def main():
             extra = spec["musl-flags"]
         elif part.startswith("libm/ld128/"):
             extra = spec["ld128-flags"]
+        elif part == "mem":
+            # x86-64's memcpy family (LIBC_MEM_X86): its loops must not be
+            # made calls to themselves, as libc64 compiles it.
+            extra = ["-fno-builtin"]
         obj = f"{out}/lib/{part}.o"
         objects.append(obj)
         made_files.append(("c-object", obj))

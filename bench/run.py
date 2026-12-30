@@ -4,7 +4,7 @@
 
     usage: bench/run.py taaj|linux --iso ISO --disk DISK --out JSON
                         [--boots N] [--runs N] [--smp N] [--memory SIZE]
-                        [--cpu MODEL] [--accel kvm|tcg] [--work DIR]
+                        [--cpu MODEL] [--accel kvm|tcg] [--work DIR] [--what all|mem]
 
 Both systems get the same machine (machine_args below): the same QEMU,
 accelerator, CPU model, CPUs, memory, screen, CD drive, a raw disk as
@@ -482,8 +482,8 @@ def main():
     parser.add_argument("--work", default=None)
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--boots-only", action="store_true", help="only the boots, no benchmark runs")
-    parser.add_argument("--what", choices=["all", "files"], default="all",
-                        help="the benchmark's part: all (the table), or only the file rows (write-batch-1)")
+    parser.add_argument("--what", choices=["all", "files", "mem"], default="all",
+                        help="the runs' part: all (the table), only the file rows (write-batch-1), or only the memory rows (mem-fast-1; no desktop bench)")
     parser.add_argument("--ignore-pid", type=int, action="append", default=[],
                         help="a QEMU not to wait for (one left running, idle, that will never end): "
                              "recorded in the results")
@@ -575,10 +575,10 @@ def measure(args, system, work, disk, server, port, out):
     try:
         system.boot(machine, args.timeout)
         out["guest"] = system.setup(machine)
-        if args.what == "files":
-            command = "taajbench files %s" % system.bench_dir
-        else:
+        if args.what == "all":
             command = "taajbench all %s 10.0.2.2 %d" % (system.bench_dir, port)
+        else:
+            command = "taajbench %s %s" % (args.what, system.bench_dir)
         own = {server.pid, machine.qemu.pid}
         for n in range(args.runs + 1):
             text = quiet(own, lambda: system.run(machine, command, r"^taajbench: done " + args.what, args.timeout))
