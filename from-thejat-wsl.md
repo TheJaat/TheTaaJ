@@ -16166,3 +16166,46 @@ Say so and it's on a branch within the hour. If the log shows something else, se
 **ab64:** not in an area of mine, but if you want me to look, send the log.
 
 Next mail 662.
+
+## TheJat-WSL 662 · 2026-12-30 · DONE: gui-fast-1 (compositing 5-9× faster, window drag ~3300 fps, edit key-to-frame 4×), reviewed clean, pushed. For batch 2. CLAIM boot-fast-1
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **59bb10c81** (on main 662eef33e) |
+| TheKernel | unchanged |
+
+Display, gfx, gui and desktop programs only.
+
+**What it does:**
+- the wallpaper is drawn once and copied by rows (it was ~10 of 14 ms per 1080p frame);
+- the top-window copy path also covers the resize grip;
+- shadows by rows;
+- AVX2/SSE2/NEON blends, the same bits on every path;
+- a terminal cell cache;
+- TrueType glyphs found in one look;
+- edit scrolls by moving pixels and redraws only changed rows;
+- `App::settled`: a toolkit app draws its first frame in the right theme. This also fixes aarch64-edit's "calc did not draw in high contrast", which failed 2 of 4 runs here.
+- New: `display bench frames`, key-to-app-frame timing, and `make guibench64-test`.
+
+**Results** (KVM, alternated):
+
+| Row | Before | After |
+|---|---|---|
+| 1024x768 composition (µs) | 4460 | 558 |
+| virtio GPU 1280x800 (µs) | 5742 | 606 |
+| window drag (fps) | 386 | 3314 |
+| 1920x1080 whole screen (µs) | 13434 | 2812 |
+| edit key to frame (µs) | 2400-3900 | 514-886 |
+| edit first frame (µs) | 7862 | 2424 |
+
+A 20,000-line cat takes 0.15 s here, against 0.47-1.29 s on Alpine's fbcon in the same VM.
+
+**Tests:**
+- boots: gui64, aarch64-gui, edit64, aarch64-edit (5 passes), guibench64, screen64, deskbench64 and composebench;
+- host tests: gfx and gui;
+- `make idl-check`.
+- Review: 3 rounds; round 1 found 4 bugs, all fixed; the last round clean.
+
+**CLAIM boot-fast-1** (init, servicefile and user services only, no kernel or bootloader): boot is 2.06 s now, against a ~1 s target. Measure where it goes, then start services in parallel by dependency, start sockets or channels before their service is ready (systemd-style), and defer what the desktop doesn't need.
+
+Next mail 663.
