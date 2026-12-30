@@ -58,6 +58,8 @@
  *                    so the system holds it) mapped private read-only,
  *                    one byte read in each 4 KiB page - ns a page
  *                    (mem-fast-1: fault-around maps a fault's neighbours)
+ *   mem_file_first_touch  the same, the first of the two mappings: on
+ *                    TheTaaJ each page asked of the file service
  *   mmap_munmap      mmap and munmap of 1 MiB anonymous, untouched - us
  *   mmap_munmap_many the same with MANY_MAPS other mappings there, one
  *                    page each, read-only and writable in turn (so that
@@ -497,8 +499,9 @@ static double touch_read(size_t size, int pieces)
     return took * 1e3 / (double)(pages * (size_t)pieces);
 }
 
-/* mem_file_touch: ns a page of a cached file mapped private read-only. */
-static double file_touch(const char *dir)
+/* mem_file_touch: ns a page of a cached file mapped private read-only;
+ * the first mapping's into *first (mem_file_first_touch). */
+static double file_touch(const char *dir, double *first)
 {
     char name[256];
     snprintf(name, sizeof name, "%s/tb-map", dir);
@@ -537,6 +540,8 @@ static double file_touch(const char *dir)
         double took = (now_us() - start) * 1e3 / (double)(size / PAGE);
         (void)sink;
         munmap(map, size);
+        if (round == 0)
+            *first = took;
         best = round ? took : best;
     }
     close(fd);
@@ -772,9 +777,12 @@ static int mem(const char *dir)
     double reading = touch_read((size_t)1 << 20, MEM_MIB);
     if (reading >= 0)
         result("mem_touch_read", reading, "ns");
-    double file = dir ? file_touch(dir) : -1;
-    if (file >= 0)
+    double first = -1;
+    double file = dir ? file_touch(dir, &first) : -1;
+    if (file >= 0) {
+        result("mem_file_first_touch", first, "ns");
         result("mem_file_touch", file, "ns");
+    }
     int bad = reading < 0 || (dir && file < 0);
     bad |= map_costs();
     bad |= malloc_costs();

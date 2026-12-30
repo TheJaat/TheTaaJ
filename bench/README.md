@@ -74,6 +74,7 @@ qemu-system-x86_64 -accel kvm -cpu host -m 2G -smp 2 -display none -no-reboot
 | mem_touch | 256 mappings of 1 MiB, anonymous, one byte written in each 4 KiB page: a 4 KiB first-touch fault each (Linux: MADV_NOHUGEPAGE) |
 | mem_touch_big | one 256 MiB mapping touched the same way, big pages allowed (Linux: MADV_HUGEPAGE), per 4 KiB page |
 | mem_touch_read | mem_touch read instead of written: what a read of untouched memory costs (Linux maps its zero page) |
+| mem_file_first_touch | mem_file_touch's first mapping: on TheTaaJ each page asked of the file service and supplied (read-ahead of 32 pages, in one call), on Linux the page cache's pages mapped |
 | mem_file_touch | a 16 MiB file, written, fsynced and read whole once, mapped private read-only: one byte read in each 4 KiB page, the second of two mappings (fault-around maps a fault's neighbours on Linux) |
 | mmap_munmap | mmap and munmap of 1 MiB anonymous, never touched |
 | mmap_munmap_many | the same while 2000 other mappings of a page each are there, read-only and writable in turn (Linux merges neighbours alike): what finding room and keeping the record cost with many |

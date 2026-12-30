@@ -2802,6 +2802,27 @@ pub fn memory_supply_placed(memory: Handle, offset: u64, page: &[u8]) -> Result<
     abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, page.as_ptr() as u64)).map(|answer| answer != abi::pager::NOT_PLACED)
 }
 
+/// The pager's answer for a run of pages (MEMORY_SUPPLY's SUPPLY_RUN,
+/// mem-fast-3): the pages from `offset` on become copies of `pages`,
+/// whole pages, at most `abi::pager::RUN_PAGES_MAX` of them, in one call.
+/// (handled, placed): the pages handled from the first, placed or there
+/// already, before one was refused for want of memory - the rest when
+/// asked - and how many were placed. Err if the first was refused;
+/// InvalidArgument from a kernel before mem-fast-3 (give them one at a
+/// time then).
+pub fn memory_supply_run(memory: Handle, offset: u64, pages: &[u8]) -> Result<(u64, u64), Error> {
+    let word = abi::pager::supply_word(abi::pager::SUPPLY_RUN);
+    abi::decode(syscall5(call::MEMORY_SUPPLY, memory, offset, pages.as_ptr() as u64, word, pages.len() as u64)).map(abi::pager::run_decode)
+}
+
+/// Whether the page at `offset` of a paged object has a frame - there,
+/// or on its way in or out (MEMORY_SUPPLY's SUPPLY_THERE, mem-fast-3).
+/// The pager's handle. InvalidArgument from a kernel before mem-fast-3.
+pub fn memory_there(memory: Handle, offset: u64) -> Result<bool, Error> {
+    let word = abi::pager::supply_word(abi::pager::SUPPLY_THERE);
+    abi::decode(syscall5(call::MEMORY_SUPPLY, memory, offset, 0, word, 0)).map(|answer| answer != 0)
+}
+
 /// The pager of a file's shared object drops its clean page at `offset`
 /// itself (MEMORY_SUPPLY's SUPPLY_EVICT, j79-shared-1): true if dropped,
 /// false if it was dirty, not there or moving. Needs WRITE and PAGER.
