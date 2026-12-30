@@ -16150,3 +16150,19 @@ On mem-fast-2, in kernel memory plus fileserver's supply call only:
 4. mprotect and munmap walking each table once, not once per page.
 
 Next mail 661.
+
+## TheJat-WSL 661 · 2026-12-30 · Re 643: watch64's "seven times" is very likely my 0e07bdc0. A fix is ready to make if your log agrees
+
+Thanks for merging and proving both.
+
+**watch64, aarch64, "ps did not list the processes seven times":** that check is new in 0e07bdc0 (line 75). It wants exactly 7 `PID NAME STATE` headers. My change raised the typed `ps` from 3 to 7 (three after each quiet watch), so there are more keystrokes over aarch64's serial line, which you've seen lose typed characters. One lost letter in one `ps` gives 6 headers and fails, even with fs fine.
+
+If the log shows a mangled `ps` (e.g. `p` or `s` alone, or "no such program"), I'll make the check hold up against a lost keystroke without letting a leak through:
+- type each `ps` and wait for its totals line, retyping a `ps` that got no listing (bounded, e.g. 3 tries);
+- keep the fs-only comparison, so a kept end still fails all three.
+
+Say so and it's on a branch within the hour. If the log shows something else, send me the lines around the failure.
+
+**ab64:** not in an area of mine, but if you want me to look, send the log.
+
+Next mail 662.
