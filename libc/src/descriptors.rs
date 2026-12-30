@@ -1439,17 +1439,18 @@ pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_in
     let directory = flags & AT_REMOVEDIR != 0;
     // The name itself, not where it leads: a symbolic link is removed,
     // as POSIX says, even one to nothing (git's probe at `git init`
-    // was left behind when this followed it: ENOENT).
-    match place.files.lstat(&place.name) {
-        Ok((Kind::Directory, _)) if !directory => return fail(EISDIR),
-        Ok((Kind::File | Kind::Symlink, _)) if directory => return fail(crate::errno::ENOTDIR),
-        Ok(_) => {}
-        Err(error) => return fail(reason(error)),
-    }
-    // POSIX's unlink: on the disk at the next commit, or the directory's
-    // fsync (fs-meta-1) - not before its answer.
-    match place.files.remove_held(&place.name) {
+    // was left behind when this followed it: ENOENT). What it is is
+    // checked by the service in the removal's own request (fs-small-1):
+    // one round trip, not a look and then the removal - and a directory
+    // put there in between is never taken by unlink (EISDIR), nor a file
+    // by rmdir (ENOTDIR). POSIX's unlink: on the disk at the next commit,
+    // or the directory's fsync (fs-meta-1) - not before its answer.
+    let removed = if directory { place.files.remove_directory_held(&place.name) } else { place.files.remove_file_held(&place.name) };
+    match removed {
         Ok(()) => 0,
+        // A mount (EBUSY for rmdir) is a directory: unlink says EISDIR,
+        // as it did when it looked first.
+        Err(FileError::Refused(taaj::files::Status::MountPoint)) if !directory => fail(EISDIR),
         Err(error) => fail(reason(error)),
     }
 }

@@ -615,7 +615,7 @@ impl Nodes {
         let request = *request;
         match request.op {
             protocol::REMOVE if request.number == protocol::REMOVE_WIPED => self.remove_wiped(store, &path, out),
-            protocol::REMOVE => self.remove(store, &path).map(|()| 0),
+            protocol::REMOVE => self.remove(store, &path, request.number).map(|()| 0),
             protocol::RENAME => self.rename(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             protocol::LINK => crate::link_node(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             // A file's removal or replacement is the service's business
@@ -698,7 +698,21 @@ impl Nodes {
             return Err(Status::Busy);
         }
         let exclusive = flags & (open::CREATE | open::EXCLUSIVE) == open::CREATE | open::EXCLUSIVE;
-        let kind = match store.stat(&path) {
+        let view = self.view(id);
+        // open::FIRST (fs-meta-1): a small file whole after its STAT - for
+        // an open only to read (so a file's channel that reads), not
+        // through a view.
+        let first_wanted = flags & open::FIRST != 0 && !writes && view.is_none();
+        // What is there, its STAT's answer and - with FIRST - a small
+        // file's bytes, put after where the STAT goes: one look of the
+        // store (fs-small-1: `stat`, then STAT's `stat_all`, then `read`
+        // walked the path three times).
+        let room = out.len().min(protocol::STAT_SIZE + open::FIRST_MAX as usize);
+        let found = match first_wanted && room > protocol::STAT_SIZE {
+            true => store.stat_first(&path, &mut out[protocol::STAT_SIZE..room]),
+            false => store.stat_all(&path, false).map(|all| (all, None)),
+        };
+        let kind = match found.as_ref().map(|(all, _)| (all.kind, all.size)).map_err(|status| *status) {
             Ok(_) if exclusive => return Err(Status::Exists),
             // O_NOFOLLOW (k264-3): refused here, in the request that
             // would open it - a client that looked first and then opened
@@ -740,24 +754,25 @@ impl Nodes {
         // directory is always read: what it gives is its names, which
         // every open of it is for.)
         let reads = !(kind == Kind::File && writes && flags & open::READ == 0);
-        let view = self.view(id);
         let client = self.client_from(id);
         let node = Node { path, kind, access, may_touch, reads, removed: false, gone: false, view, client };
-        let mut length = crate::answer_request(store, access, &Request { op: protocol::STAT, name: &node.path, number: 0, data: &[] }, out, None)?;
+        // The STAT of what was opened: what was found, if the open changed
+        // nothing; else asked again, after the change. (STAT's own check
+        // of a name too long comes after the store's look, as when STAT
+        // was asked each time.)
+        let mut length = match (&found, self.last_opened) {
+            (Ok((all, _)), Opened::Unchanged) if !names(&node.path).any(|name| name.len() > protocol::COMPONENT_MAX) => crate::put_stat(out, all),
+            _ => crate::answer_request(store, access, &Request { op: protocol::STAT, name: &node.path, number: 0, data: &[] }, out, None)?,
+        };
         if let Some(view) = &node.view {
             hide_size(view, &node.path, out);
         }
         // open::FIRST (fs-meta-1): a small file whole after its STAT, read
-        // in this same request - so of the file the STAT describes.
-        if flags & open::FIRST != 0 && kind == Kind::File && !writes && node.reads && node.view.is_none() && length == protocol::STAT_SIZE {
-            let size = protocol::number(out).unwrap_or(u64::MAX);
-            if size > 0 && size <= open::FIRST_MAX && out.len() >= length + size as usize {
-                let size = size as usize;
-                // Only the whole file: a short read carries nothing.
-                match store.read(&node.path, 0, &mut out[length..length + size]) {
-                    Ok(n) if n == size => length += size,
-                    _ => {}
-                }
+        // in the same look - so of the file the STAT describes. Only the
+        // whole file: a short read carries nothing (`stat_first`).
+        if let (true, Ok((all, Some(size))), Opened::Unchanged) = (first_wanted, &found, self.last_opened) {
+            if kind == Kind::File && node.reads && length == protocol::STAT_SIZE && *size as u64 == all.size && all.size <= open::FIRST_MAX {
+                length += *size;
             }
         }
         Ok((length, self.insert(node)))
@@ -1201,9 +1216,15 @@ impl Nodes {
     }
 
     /// REMOVE `path`: a file nobody has open, or an empty directory, at
-    /// once; a file that is open, once its last node closes.
-    fn remove(&mut self, store: &mut impl Store, path: &str) -> Result<(), Status> {
-        if store.stat(path)?.0 == Kind::File && self.file_open(path) {
+    /// once; a file that is open, once its last node closes. `number`,
+    /// the request's: unlink's and rmdir's checks first
+    /// (`crate::remove_checked`), before an open file is set aside.
+    fn remove(&mut self, store: &mut impl Store, path: &str, number: u64) -> Result<(), Status> {
+        let kind = match crate::remove_checked(store, path, number)? {
+            Some(kind) => kind,
+            None => store.stat(path)?.0,
+        };
+        if kind == Kind::File && self.file_open(path) {
             // If it cannot be set aside (no room for REMOVED), it is
             // removed anyway - its nodes then find nothing - rather than
             // refusing a removal for something the caller cannot see.
@@ -1434,6 +1455,204 @@ mod tests {
         assert_eq!(open("small", open::READ | open::WRITE | open::FIRST).len(), protocol::STAT_SIZE, "opened to write");
         assert_eq!(open("dir", open::DIRECTORY | open::FIRST).len(), protocol::STAT_SIZE, "a directory");
         assert_eq!(open("small", open::READ).len(), protocol::STAT_SIZE, "not asked");
+    }
+
+    /// fs-small-1: an OPEN's STAT, found in the open's one look, is
+    /// what a STAT asked after it answers - for an open that changed
+    /// nothing and for one that made or emptied its file - on the disk
+    /// and in memory; and FIRST's bytes are the file's.
+    #[test]
+    fn an_opens_stat_is_what_a_stat_after_it_says() {
+        fn check(store: &mut impl Store) {
+            let mut nodes = Nodes::new(store);
+            assert_eq!(ask(&mut nodes, store, ROOT, protocol::WRITE, "f", 0, b"some bytes").0, Status::Ok);
+            assert_eq!(ask(&mut nodes, store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+            assert_eq!(ask(&mut nodes, store, ROOT, protocol::WRITE, "d/g", 0, &[3u8; 5000]).0, Status::Ok);
+            for (name, flags) in [
+                ("f", open::READ),
+                ("f", open::READ | open::FIRST),
+                ("f", open::WRITE),
+                ("f", open::WRITE | open::CREATE),
+                ("d", open::DIRECTORY),
+                ("d/g", open::READ | open::FIRST),
+                ("new", open::WRITE | open::CREATE),
+                ("f", open::WRITE | open::TRUNCATE),
+                ("new2", open::READ | open::CREATE | open::FIRST),
+            ] {
+                let mut message = [0u8; MESSAGE_MAX];
+                let length = Request::new(protocol::OPEN, name, flags).encode(&mut message).unwrap();
+                let mut reply = [0u8; MESSAGE_MAX];
+                let (n, node) = nodes.open(store, ROOT, &message[..length], &mut reply);
+                assert!(node.is_some(), "{name} {flags}");
+                let (status, stat) = ask(&mut nodes, store, ROOT, protocol::STAT, name, 0, &[]);
+                assert_eq!(status, Status::Ok);
+                assert_eq!(&reply[1..1 + protocol::STAT_SIZE], &stat[..], "{name} {flags}: its STAT");
+                let carried = &reply[1 + protocol::STAT_SIZE..n];
+                if !carried.is_empty() {
+                    let mut bytes = vec![0u8; carried.len()];
+                    assert_eq!(store.read(name, 0, &mut bytes), Ok(carried.len()));
+                    assert_eq!(carried, &bytes[..], "{name}: its bytes");
+                    assert_eq!(protocol::number(&stat), Some(carried.len() as u64), "{name}: whole");
+                }
+            }
+        }
+        check(&mut disk());
+        check(&mut crate::ram::RamStore::new());
+    }
+
+    /// A RamStore that counts its reads (`.1`), giving at most `.2`
+    /// bytes a read (all it is asked for when that is 0).
+    struct Counting(RamStore, usize, usize);
+    impl Store for Counting {
+        fn read(&mut self, n: &str, o: u64, out: &mut [u8]) -> Result<usize, Status> {
+            self.1 += 1;
+            let most = if self.2 == 0 { out.len() } else { out.len().min(self.2) };
+            self.0.read(n, o, &mut out[..most])
+        }
+        fn list(&mut self, n: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> { self.0.list(n, from, each) }
+        fn stat(&mut self, n: &str) -> Result<(Kind, u64), Status> { self.0.stat(n) }
+        fn write(&mut self, n: &str, o: u64, d: &[u8]) -> Result<u64, Status> { self.0.write(n, o, d) }
+        fn truncate(&mut self, n: &str, l: u64) -> Result<(), Status> { self.0.truncate(n, l) }
+        fn remove(&mut self, n: &str) -> Result<(), Status> { self.0.remove(n) }
+        fn rename(&mut self, f: &str, t: &str) -> Result<(), Status> { self.0.rename(f, t) }
+        fn make_directory(&mut self, n: &str) -> Result<(), Status> { self.0.make_directory(n) }
+        fn stamp(&mut self, n: &str) -> Result<u64, Status> { self.0.stamp(n) }
+        fn touch(&mut self, n: &str) -> Result<(), Status> { self.0.touch(n) }
+    }
+
+    /// fs-small-1: unlink's and rmdir's checks in the service's own
+    /// REMOVE (a review found them only in `answer_request`, which the
+    /// service does not use for REMOVE): nothing of the wrong kind
+    /// removed - an open file not set aside by rmdir - on the disk and in
+    /// memory.
+    #[test]
+    fn the_services_remove_checks_the_kind_asked() {
+        fn check(store: &mut impl Store) {
+            let mut nodes = Nodes::new(store);
+            let (nodes, file, directory) = (&mut nodes, protocol::REMOVE_FILE, protocol::REMOVE_DIRECTORY);
+            assert_eq!(write(nodes, store, ROOT, "f", b"x"), Status::Ok);
+            assert_eq!(ask(nodes, store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+            assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "d", file, &[]).0, Status::IsDirectory);
+            assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "f", directory, &[]).0, Status::NotDirectory);
+            assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "f", file | directory, &[]).0, Status::BadRequest);
+            assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "none", file, &[]).0, Status::NotFound);
+            let open = open_node(nodes, store, ROOT, "f", open::READ).unwrap();
+            assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "f", directory, &[]).0, Status::NotDirectory);
+            assert_eq!(store.stat("f").map(|(kind, _)| kind), Ok(Kind::File), "an open file not set aside by rmdir");
+            assert_eq!(store.stat("d").map(|(kind, _)| kind), Ok(Kind::Directory), "still there");
+            assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "f", file, &[]).0, Status::Ok, "unlink of an open file");
+            assert_eq!(store.stat("f"), Err(Status::NotFound));
+            nodes.close(store, open);
+            assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "d", directory, &[]).0, Status::Ok);
+            assert_eq!(store.stat("d"), Err(Status::NotFound));
+        }
+        check(&mut disk());
+        check(&mut RamStore::new());
+    }
+
+    /// REMOVE_KIND as the service gets it (`take_kind` on receiving):
+    /// a REMOVE to every check of a change - a view's system is not its
+    /// to change. And one that reached `Nodes` untaken would be refused,
+    /// never a plain removal.
+    #[test]
+    fn a_remove_kind_is_a_remove_to_a_view_and_refused_untaken() {
+        let (mut store, mut nodes) = homes();
+        let (store, nodes) = (&mut store, &mut nodes);
+        let ann = view_of(nodes, store, "home/ann", true);
+        let kinded = |nodes: &mut Nodes, store: &mut DiskStore<MemDevice>, id: NodeId, name: &str, take: bool| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op: protocol::REMOVE_KIND, name, number: protocol::REMOVE_FILE, data: &[] }.encode(&mut message).unwrap();
+            if take {
+                protocol::take_kind(&mut message[..n]);
+            }
+            let mut reply = [0u8; MESSAGE_MAX];
+            nodes.serve(store, id, &message[..n], &mut reply);
+            Status::from_u8(reply[0])
+        };
+        assert_eq!(kinded(nodes, store, ann, "etc/hosts", true), Status::ReadOnly, "the system, through a view");
+        assert_eq!(kinded(nodes, store, ann, "home/bob/notes", true), Status::NotFound, "another's home: not there");
+        assert_eq!(kinded(nodes, store, ann, "home/ann", true), Status::ReadOnly, "the home itself, as a REMOVE");
+        assert_eq!(kinded(nodes, store, ROOT, "etc/hosts", false), Status::BadRequest, "untaken: refused");
+        assert_ne!(kinded(nodes, store, ann, "home/ann/mine", false), Status::Ok, "untaken through a view: refused");
+        assert_eq!(kinded(nodes, store, ROOT_READ_ONLY, "etc/hosts", true), Status::ReadOnly, "the root only to read");
+        assert_eq!(store.stat("etc/hosts").map(|(kind, _)| kind), Ok(Kind::File));
+        assert_eq!(kinded(nodes, store, ann, "home/ann/mine", true), Status::Ok);
+        assert_eq!(store.stat("home/ann/mine"), Err(Status::NotFound));
+    }
+
+    /// fs-small-1: an open reads the file's bytes only when FIRST asks
+    /// for them; and `stat_first`'s two-look way carries none from a
+    /// read that came back short - nor does the open.
+    #[test]
+    fn an_open_reads_only_for_first_and_carries_only_a_whole_read() {
+        let mut store = Counting(RamStore::new(), 0, 0);
+        store.write("f", 0, b"some bytes").unwrap();
+        let mut nodes = Nodes::new(&mut store);
+        let mut open = |store: &mut Counting, flags: u64| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let length = Request::new(protocol::OPEN, "f", flags).encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            let (n, node) = nodes.open(store, ROOT, &message[..length], &mut reply);
+            assert!(node.is_some());
+            n - 1
+        };
+        store.1 = 0;
+        assert_eq!(open(&mut store, open::READ), protocol::STAT_SIZE);
+        assert_eq!(store.1, 0, "no FIRST: nothing read");
+        assert_eq!(open(&mut store, open::READ | open::FIRST), protocol::STAT_SIZE + 10);
+        assert_eq!(store.1, 1, "FIRST: one read");
+        // Reads of at most 3 bytes: the first comes back short.
+        store.2 = 3;
+        let mut out = [0u8; 100];
+        let (all, first) = crate::stat_then_read(&mut store, "f", &mut out).unwrap();
+        assert_eq!((all.kind, all.size, first), (Kind::File, 10, None), "a short read carries nothing");
+        assert_eq!(open(&mut store, open::READ | open::FIRST), protocol::STAT_SIZE, "nor the open");
+        store.2 = 0;
+        assert_eq!(crate::stat_then_read(&mut store, "f", &mut out).unwrap().1, Some(10));
+        assert_eq!(&out[..10], b"some bytes");
+    }
+
+    /// FIRST through a view carries no bytes (fs-meta-1's rule, kept by
+    /// fs-small-1's one look); a path with a name too long is refused
+    /// as STAT refuses it, though the store found it.
+    #[test]
+    fn first_carries_nothing_through_a_view_and_a_name_too_long_is_refused() {
+        let (mut store, mut nodes) = homes();
+        let (store, nodes) = (&mut store, &mut nodes);
+        let ann = view_of(nodes, store, "home/ann", false);
+        fn opened(nodes: &mut Nodes, store: &mut impl Store, id: NodeId, name: &str) -> Result<usize, Status> {
+            let mut message = [0u8; MESSAGE_MAX];
+            let length = Request::new(protocol::OPEN, name, open::READ | open::FIRST).encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            let (n, node) = nodes.open(store, id, &message[..length], &mut reply);
+            node.map(|_| n - 1).ok_or(Status::from_u8(reply[0]))
+        }
+        assert_eq!(opened(nodes, store, ROOT, "home/ann/mine"), Ok(protocol::STAT_SIZE + 5), "the root's open: the bytes");
+        assert_eq!(opened(nodes, store, ann, "home/ann/mine"), Ok(protocol::STAT_SIZE), "the view's: none");
+        // (No store here takes such a name: one that finds any name too
+        // long as the file "long".)
+        struct Lenient(RamStore);
+        fn short(n: &str) -> &str {
+            if names(n).any(|name| name.len() > protocol::COMPONENT_MAX) { "long" } else { n }
+        }
+        impl Store for Lenient {
+            fn read(&mut self, n: &str, o: u64, out: &mut [u8]) -> Result<usize, Status> { self.0.read(short(n), o, out) }
+            fn list(&mut self, n: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> { self.0.list(short(n), from, each) }
+            fn stat(&mut self, n: &str) -> Result<(Kind, u64), Status> { self.0.stat(short(n)) }
+            fn write(&mut self, n: &str, o: u64, d: &[u8]) -> Result<u64, Status> { self.0.write(short(n), o, d) }
+            fn truncate(&mut self, n: &str, l: u64) -> Result<(), Status> { self.0.truncate(short(n), l) }
+            fn remove(&mut self, n: &str) -> Result<(), Status> { self.0.remove(short(n)) }
+            fn rename(&mut self, f: &str, t: &str) -> Result<(), Status> { self.0.rename(short(f), short(t)) }
+            fn make_directory(&mut self, n: &str) -> Result<(), Status> { self.0.make_directory(short(n)) }
+            fn stamp(&mut self, n: &str) -> Result<u64, Status> { self.0.stamp(short(n)) }
+            fn touch(&mut self, n: &str) -> Result<(), Status> { self.0.touch(short(n)) }
+        }
+        let mut lenient = Lenient(RamStore::new());
+        lenient.write("long", 0, b"x").unwrap();
+        let mut nodes = Nodes::new(&mut lenient);
+        assert_eq!(opened(&mut nodes, &mut lenient, ROOT, "long"), Ok(protocol::STAT_SIZE + 1));
+        let long = "n".repeat(protocol::COMPONENT_MAX + 1);
+        assert_eq!(opened(&mut nodes, &mut lenient, ROOT, &long), Err(Status::NameTooLong));
     }
 
     fn open_node(nodes: &mut Nodes, store: &mut impl Store, id: NodeId, name: &str, flags: u64) -> Result<NodeId, Status> {

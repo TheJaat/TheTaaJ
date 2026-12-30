@@ -2554,6 +2554,16 @@ static void unlinking_links(void)
     check(lstat("cliblink", &st) == 0 && S_ISLNK(st.st_mode) && stat("clibdir", &st) == 0 && S_ISDIR(st.st_mode),
           "and nothing was removed");
     check(unlink("cliblink") == 0 && lstat("cliblink", &st) == -1 && stat("clibdir", &st) == 0, "unlink takes the link, not the directory");
+    /* The kind is checked in the removal's own request (fs-small-1):
+     * the same errors as when unlink looked first, nothing removed. */
+    errno = 0;
+    check(unlink("clibdir") == -1 && errno == EISDIR && stat("clibdir", &st) == 0 && S_ISDIR(st.st_mode), "unlink of a directory: EISDIR, still there");
+    errno = 0;
+    check(rmdir("clibkept") == -1 && errno == ENOTDIR && stat("clibkept", &st) == 0 && st.st_size == 4, "rmdir of a file: ENOTDIR, still there");
+    errno = 0;
+    check(unlink("clibnowhere") == -1 && errno == ENOENT && rmdir("clibnowhere") == -1 && errno == ENOENT, "neither of nothing: ENOENT");
+    errno = 0;
+    check(unlink("clibkept/x") == -1 && errno == ENOTDIR, "through a file: ENOTDIR");
     check(rmdir("clibdir") == 0 && unlink("clibkept") == 0, "the directory and the file are gone again");
 }
 

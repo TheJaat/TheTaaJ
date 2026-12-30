@@ -170,7 +170,7 @@ pub fn judge(message: &[u8]) -> Commit {
 /// is judged as before the log: Now.
 pub fn judge_logged(message: &[u8], logged: bool) -> Commit {
     match judge(message) {
-        Commit::Now if logged && Request::decode(message).is_some_and(|request| request.op == protocol::REMOVE && request.number == 0) => Commit::Defer,
+        Commit::Now if logged && Request::decode(message).is_some_and(|request| request.op == protocol::REMOVE && protocol::remove_held(request.number)) => Commit::Defer,
         commit => commit,
     }
 }
@@ -363,6 +363,10 @@ mod tests {
         assert_eq!(judge_logged(&message(protocol::REMOVE, "x", 0), false), Commit::Now);
         assert_eq!(judge_logged(&message(protocol::REMOVE, "x", protocol::REMOVE_WIPED), true), Commit::Now, "a wipe commits");
         assert_eq!(judge_logged(&message(protocol::REMOVE, "x", protocol::REMOVE_COMMIT), true), Commit::Now, "asked on the disk first: an ordering step");
+        assert_eq!(judge_logged(&message(protocol::REMOVE, "x", protocol::REMOVE_FILE), true), Commit::Defer, "unlink's, held");
+        assert_eq!(judge_logged(&message(protocol::REMOVE, "x", protocol::REMOVE_DIRECTORY), true), Commit::Defer, "rmdir's, held");
+        assert_eq!(judge_logged(&message(protocol::REMOVE, "x", protocol::REMOVE_FILE | protocol::REMOVE_COMMIT), true), Commit::Now);
+        assert_eq!(judge_logged(&message(protocol::REMOVE, "x", protocol::REMOVE_FILE), false), Commit::Now, "no log");
         for op in [protocol::RENAME, protocol::MKDIR, protocol::LINK, protocol::CHMOD] {
             assert_eq!(judge_logged(&message(op, "x", 0), true), Commit::Now, "op {op}");
         }

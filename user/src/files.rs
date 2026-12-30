@@ -247,12 +247,30 @@ pub struct Files {
     /// another channel later; at most MAPS_REFUSED_MAX are kept. Each
     /// `Files` has its own, as `windows`.
     maps_refused: Mutex<Vec<(Handle, u64)>>,
+    /// The channels whose service is from before REMOVE_KIND - it
+    /// refused one (fs-small-1) - and until when (`monotonic_ns`) that is
+    /// believed: unlink and rmdir there look and then remove, as before,
+    /// without a refused round trip first. For KIND_REFUSED_FOR only, as
+    /// the service may be started again from a newer build; at most
+    /// KIND_REFUSED_MAX. A handle closed and given to another channel
+    /// later only costs that channel the slower way. Only tried, never
+    /// waited for: unlink is called from signal handlers, and a handler
+    /// that found it held by the thread it stopped would wait forever
+    /// (a held one: not known, asked as REMOVE_KIND; not kept). Shared by
+    /// the `Files` moved from this one, as `root` is (libc's *at calls
+    /// make one each call, `beside`).
+    kind_refused: Arc<Mutex<Vec<(Handle, u64)>>>,
 }
 
 /// How long a refused MAP is remembered for its channel (`Files::map`).
 const MAPS_REFUSED_FOR: u64 = 10_000_000_000;
 /// The most channels remembered at once: the oldest goes first.
 const MAPS_REFUSED_MAX: usize = 8;
+/// How long a REMOVE_KIND refused is remembered for its channel
+/// (`Files::remove_kind`).
+const KIND_REFUSED_FOR: u64 = 10_000_000_000;
+/// How many channels `kind_refused` keeps: the oldest goes first.
+const KIND_REFUSED_MAX: usize = 8;
 
 /// Path requests made the old way on `requests` before a private root
 /// is opened (j115-13): a `Files` made for one or two requests - libc's
@@ -539,6 +557,7 @@ fn private_root_takes(op: u8, number: u64) -> bool {
         | protocol::WRITE
         | protocol::TRUNCATE
         | protocol::REMOVE
+        | protocol::REMOVE_KIND
         | protocol::STAT
         | protocol::MKDIR
         | protocol::RENAME
@@ -637,6 +656,7 @@ impl Files {
             root: PrivateRoot::new(),
             socket_twin: Arc::new(SocketTwin { slot: Mutex::new(None), plain: AtomicBool::new(false) }),
             maps_refused: Mutex::new(Vec::new()),
+            kind_refused: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -695,7 +715,7 @@ impl Files {
     /// `directory` (a name, resolved from where names are taken now):
     /// chdir.
     pub fn moved_to(&self, directory: &str) -> Files {
-        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, confined: self.confined, root: Arc::clone(&self.root), socket_twin: Arc::clone(&self.socket_twin), ..Files::new(self.requests) }
+        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, confined: self.confined, root: Arc::clone(&self.root), socket_twin: Arc::clone(&self.socket_twin), kind_refused: Arc::clone(&self.kind_refused), ..Files::new(self.requests) }
     }
 
     /// The same, with `directory` - an open directory - seen at `at`
@@ -2175,6 +2195,62 @@ impl Files {
     /// answer) for a program that orders other steps after it.
     pub fn remove_held(&self, name: &str) -> Result<(), FileError> {
         self.remove_with(name, 0)
+    }
+
+    /// `remove_held`, only if `name` itself is not a directory (a
+    /// symbolic link is removed as itself): IsDirectory if it is, and
+    /// nothing removed - checked by the service in the same request
+    /// (fs-small-1, protocol::REMOVE_KIND with REMOVE_FILE); by a look
+    /// first on a service from before it. libc's unlink.
+    pub fn remove_file_held(&self, name: &str) -> Result<(), FileError> {
+        self.remove_kind(name, protocol::REMOVE_FILE)
+    }
+
+    /// `remove_held`, only if `name` is a directory: NotDirectory if not
+    /// (protocol::REMOVE_KIND with REMOVE_DIRECTORY). libc's rmdir.
+    pub fn remove_directory_held(&self, name: &str) -> Result<(), FileError> {
+        self.remove_kind(name, protocol::REMOVE_DIRECTORY)
+    }
+
+    /// REMOVE_KIND with `kind`, or - on a service from before it, which
+    /// refuses it - an lstat and a plain REMOVE (`fileserver::remove_kinded`).
+    /// Which service: the channel the name's way starts on.
+    fn remove_kind(&self, name: &str, kind: u64) -> Result<(), FileError> {
+        let (way, _, mount) = self.route(name);
+        if mount {
+            return Err(FileError::Refused(Status::MountPoint));
+        }
+        let channel = way.channel;
+        let now = crate::monotonic_ns();
+        let before = self.kind_refused.try_lock().is_some_and(|mut refused| {
+            refused.retain(|&(_, until)| until > now);
+            refused.iter().any(|&(refusing, _)| refusing == channel)
+        });
+        let (answered, from_before) = fileserver::remove_kinded(
+            kind,
+            before,
+            || {
+                let mut reply = MessageBuffer::zeroed();
+                self.call(protocol::REMOVE_KIND, name, kind, &[], &mut reply).map(|_| ())
+            },
+            || self.lstat(name).map(|(found, _)| found),
+            || self.remove_with(name, 0),
+            |error| match error {
+                FileError::Refused(status) => Some(*status),
+                _ => None,
+            },
+            FileError::Refused,
+        );
+        if from_before && !before {
+            if let Some(mut refused) = self.kind_refused.try_lock() {
+                refused.retain(|&(refusing, _)| refusing != channel);
+                if refused.len() >= KIND_REFUSED_MAX {
+                    refused.remove(0);
+                }
+                refused.push((channel, now.saturating_add(KIND_REFUSED_FOR)));
+            }
+        }
+        answered
     }
 
     fn remove_with(&self, name: &str, number: u64) -> Result<(), FileError> {

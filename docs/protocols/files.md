@@ -73,7 +73,7 @@ Handles, in order: answer.
 
 ## Remove (request 69)
 
-`name` removed; a directory only if empty. `number` 0: where the service keeps an intent log (fs-meta-1), held as a plain write is - answered before its commit, on the disk within 50 ms or at the next fsync or other change (POSIX's unlink); `number` 2 (REMOVE_COMMIT): on the disk before its answer, for a program that orders other steps after it (a service from before commits every Remove before its answer). `number` 1 (k184-wipe-1, `rm --wipe`, for key material): a file - not a directory (IsDirectory), not one open (Busy), not through a user's view (NotPermitted: it writes over the whole free space, as Trim's wipe) - removed and its bytes wiped: the removal and a record that a wipe of the free space is owed go to the disk in one commit, the wipe is stepped between requests, and a crash leaves it owed to the next mount. Answered 0x57495045 ("WIPE", u64 LE) then a byte: 0 the wipe under way, 1 the same but another name or a snapshot still reaches the bytes, 2 removed only (an encrypted volume's free blocks hold nothing readable). A service from before this removes and answers nothing: not wiped. NotSupported where there is no disk of TaajFS's.
+`name` removed; a directory only if empty. `number` 0: where the service keeps an intent log (fs-meta-1), held as a plain write is - answered before its commit, on the disk within 50 ms or at the next fsync or other change (POSIX's unlink); `number` 2 (REMOVE_COMMIT): on the disk before its answer, for a program that orders other steps after it (a service from before commits every Remove before its answer); bits 4 (REMOVE_FILE) and 8 (REMOVE_DIRECTORY), as RemoveKind's below - which is how a client asks them: a service from before fs-small-1 ignores them here. `number` 1 (k184-wipe-1, `rm --wipe`, for key material): a file - not a directory (IsDirectory), not one open (Busy), not through a user's view (NotPermitted: it writes over the whole free space, as Trim's wipe) - removed and its bytes wiped: the removal and a record that a wipe of the free space is owed go to the disk in one commit, the wipe is stepped between requests, and a crash leaves it owed to the next mount. Answered 0x57495045 ("WIPE", u64 LE) then a byte: 0 the wipe under way, 1 the same but another name or a snapshot still reaches the bytes, 2 removed only (an encrypted volume's free blocks hold nothing readable). A service from before this removes and answers nothing: not wiped. NotSupported where there is no disk of TaajFS's.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -741,6 +741,19 @@ What changed where (J115, j115-rest-1, an addition to version 3): asked only in 
 | Byte | Field | Type |
 |---|---|---|
 | 0 | (what it is) | u8 = 121 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## RemoveKind (request 122)
+
+Remove with unlink's or rmdir's check (fs-small-1, an addition to version 3), laid out as Remove and served as Remove with its `number`: bit 4 (REMOVE_FILE) only if `name` itself - a symbolic link as itself - is not a directory, IsDirectory and nothing removed if it is; bit 8 (REMOVE_DIRECTORY) only if it is one, NotDirectory if not; one of the two, with bit 2 (REMOVE_COMMIT) or without - neither, both, or any other bit is BadRequest. Checked in the same request as the removal, so a directory put there between a look and the removal is never taken by unlink. A request of its own, not Remove's bits alone, so that a service from before refuses it (BadRequest) rather than removing a directory unlink was asked: a client then looks (Stat) and removes (Remove) as before, and remembers the channel for a while. Not through a ring (BadRequest there).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 122 |
 | 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
