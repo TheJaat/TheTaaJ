@@ -169,6 +169,63 @@ As TcpListen; connections, from machines of either kind, arrive as Connection6.
 
 Handles, in order: answer, listener.
 
+## TcpConnectRinged (request 24)
+
+As TcpConnect, with fewer hops (net-fast-4): answered BoundRinged when made - the port here, and the connection's rings, memory of STREAM_RING_MEMORY bytes that the program maps and uses at once, following grown rings (as having answered StreamRingsTaken 2); nothing about them comes on `connection`. Answered Bound with no handle when there was no memory for rings (the stream in messages), or Status.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 24 |
+| 1 | to | u32 |
+| 5 | port | u16 |
+
+Handles, in order: answer, connection.
+
+## TcpConnect6Ringed (request 25)
+
+As TcpConnectRinged, to an address of either kind.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 25 |
+| 1 | to_first | u64 |
+| 9 | to_last | u64 |
+| 17 | port | u16 |
+
+Handles, in order: answer, connection.
+
+## TcpListenRinged (request 26)
+
+As TcpListen, but on `listener` the program asks with AcceptMany, and each connection comes as ConnectionRinged (or as Connection, in messages, with no memory for rings).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 26 |
+| 1 | port | u16 |
+
+Handles, in order: answer, listener.
+
+## TcpListen6Ringed (request 27)
+
+As TcpListenRinged, the connections as ConnectionRinged6 (or Connection6).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 27 |
+| 1 | port | u16 |
+
+Handles, in order: answer, listener.
+
+## TcpConnector (request 28)
+
+A channel straight to one of the service's shards' threads (net-fast-4): TcpConnectRinged and TcpConnect6Ringed sent there are served by it, answered as on "net". Answered Connector, or Status. A service before it answers BAD_REQUEST.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 28 |
+
+Handles, in order: answer.
+
 ## Info6 (request 14)
 
 IPv6's side of Info: answered Described6.
@@ -296,6 +353,27 @@ What UdpBind, TcpListen and TcpConnect are answered: OK and the port here.
 |---|---|---|
 | 0 | status | u8 |
 | 1 | port | u16 |
+
+## BoundRinged (a reply)
+
+What TcpConnectRinged is answered (net-fast-4): OK, the port here, and the connection's rings.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | port | u16 |
+
+Handles, in order: rings.
+
+## Connector (a reply)
+
+What TcpConnector is answered: OK and the channel to a shard's thread.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+
+Handles, in order: connector.
 
 ## Described (a reply)
 
@@ -496,6 +574,38 @@ On a listener's channel, to the program: a connection made, who it is with, and 
 | 4 | port | u16 |
 
 Handles, in order: connection.
+
+## AcceptMany (a reply)
+
+On a ringed listener's channel, from the program (net-fast-4): `count` more connections will be taken (1 to ACCEPT_AHEAD_MAX). `accept` is always 1 (LISTENER_ACCEPT).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | accept | u8 |
+| 1 | count | u8 |
+
+## ConnectionRinged (a reply)
+
+On a ringed listener's channel, to the program (net-fast-4): as Connection, with the connection's rings.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | address | u32 |
+| 4 | port | u16 |
+
+Handles, in order: connection, rings.
+
+## ConnectionRinged6 (a reply)
+
+On a ringed IPv6 listener's channel, to the program: as Connection6, with the connection's rings.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | address_first | u64 |
+| 8 | address_last | u64 |
+| 16 | port | u16 |
+
+Handles, in order: connection, rings.
 
 ## StreamData (a reply)
 

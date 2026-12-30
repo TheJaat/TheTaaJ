@@ -487,6 +487,39 @@ fn a_request_that_died_twice_with_the_service_is_refused() {
 }
 
 #[test]
+fn a_request_that_kills_the_service_on_another_way_in_is_guarded_the_same() {
+    // net-fast-4: the network service's requests come on its request
+    // channels (the control thread) and on each shard's connector; both
+    // go through `guarded`, so a connect that kills the service on the
+    // connector is counted and refused there as on the old way.
+    use crate::crashes::{guarded, hash, Crashes, REFUSED_AFTER, WORDS};
+    let mut memory = [0u64; WORDS];
+    let poison: &[u8] = &[24, 10, 0, 2, 2, 0x90, 0x1F];
+    let mut served = 0;
+    for deaths in 1..=REFUSED_AFTER {
+        let (mut record, died) = Crashes::open(&mut memory);
+        assert_eq!(died.map(|(_, deaths)| deaths), (deaths > 1).then_some(deaths - 1));
+        // A request on the control thread's way, served: nothing counted.
+        assert_eq!(guarded(Some(&mut record), &[1], || 7), Ok(7));
+        // The connector's: the service dies serving it (here, a panic
+        // caught where the process would end), the request in the record.
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| guarded(Some(&mut record), poison, || -> u32 { panic!("dies serving it") })));
+        assert!(died.is_err());
+    }
+    let (mut record, died) = Crashes::open(&mut memory);
+    assert_eq!(died, Some((hash(poison), REFUSED_AFTER)));
+    // Refused from then on, unserved - whichever way it comes.
+    assert_eq!(guarded(Some(&mut record), poison, || served += 1), Err(REFUSED_AFTER));
+    assert_eq!(served, 0);
+    // The others still served, and leave nothing in hand.
+    assert_eq!(guarded(Some(&mut record), &[24, 10, 0, 2, 2, 0x91, 0x1F], || served += 1), Ok(()));
+    assert_eq!(served, 1);
+    assert_eq!(crate::crashes::in_hand(&memory), None);
+    // No record (a service started without one): served.
+    assert_eq!(guarded(None, poison, || 3), Ok(3));
+}
+
+#[test]
 fn a_service_stopped_with_a_request_in_hand_did_not_die_of_it() {
     use crate::crashes::{forgive, hash, stopped, Crashes, REFUSED_AFTER, WORDS};
     let mut memory = [0u64; WORDS];
