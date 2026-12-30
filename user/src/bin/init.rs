@@ -5597,16 +5597,18 @@ fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[
     // for an asker with a reply channel of its own - the process handle,
     // with DEBUG, goes back there and nowhere else, so that the asker is
     // who holds the right over what it started, and can let it go.
+    // Each refusal below closes the group too: on a bound channel it is
+    // init's own copy, made above - kept, any session could fill init's
+    // table with them (review, code round 1).
     if run.stopped() && apart.0.is_none() {
         close(passed);
-        if let Some(image) = image {
-            close(&[image]);
-        }
+        close(image.iter().chain(&asked_group).copied().collect::<Vec<_>>().as_slice());
         reply(b"error: a program started stopped needs a reply channel of its own", &[]);
         return;
     }
     if run.what() == BUILT_IN && !RUNNABLE.contains(&run.name) {
         close(passed);
+        close(image.iter().chain(&asked_group).copied().collect::<Vec<_>>().as_slice());
         reply(b"error: no such program, on the disk or built in", &[]);
         return;
     }

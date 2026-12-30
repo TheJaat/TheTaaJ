@@ -157,9 +157,11 @@ fn sessions() -> i64 {
         Ok((1, 0)) if told[0] == ABANDONED => log!("the session's chooser was told: abandoned"),
         other => log!("the session's chooser was told: {other:?}"),
     }
+    // The session's windows end with it (login-screen-1): this one is
+    // closed by the display, so nothing more is chosen through it.
     let _ = app.choose_open("after the end");
     match answer(&mut app) {
-        Some((Status::Refused, None)) => log!("after its session ended: refused"),
+        None => log!("after its session ended: its window closed with it"),
         other => {
             log!("after its session ended: {:?}", other.map(|(s, _)| s));
             return 1;

@@ -7236,7 +7236,8 @@ impl Server {
     /// closed (a save waiting for Done is removed by the chooser), the
     /// chooser's window for it closed. Its door, chooser channel and hold
     /// closed: its chooser sees its requests end, and exits. Its windows
-    /// stay, but their choices are refused from now on.
+    /// are closed with it (login-screen-1), its clipboard and notices
+    /// dropped.
     fn end_session(&mut self, id: SessionId) {
         let Some((session, _)) = self.routes.end(id) else { return };
         self.shut_doors.retain(|&s| s != id);
@@ -8630,18 +8631,32 @@ impl Server {
         self.refresh_power();
     }
 
+    /// One message to the log-in on the log-in screen's channel. False
+    /// only when the log-in's end is closed: a full queue (the log-in
+    /// busy) is said and the message dropped, the screen kept - the
+    /// log-in tells again what to show (review, code round 1).
+    fn greeter_send(channel: Handle, bytes: &[u8]) -> bool {
+        match taaj::send(channel, bytes, &[]) {
+            Err(Error::PeerClosed) => false,
+            Err(error) => {
+                println!("[display] the log-in screen: a message to the log-in not sent ({error:?})");
+                true
+            }
+            Ok(()) => true,
+        }
+    }
+
     /// Hello to the log-in: say what to ask.
     fn greeter_hello(&mut self) {
         let Some(channel) = self.greeter_channel else { return };
         let mut message = [0u8; 1];
-        let sent = gui::protocol::GreetIn::Hello.encode(&mut message).is_some_and(|n| taaj::send(channel, &message[..n], &[]).is_ok());
+        let sent = gui::protocol::GreetIn::Hello.encode(&mut message).is_none_or(|n| Self::greeter_send(channel, &message[..n]));
         if !sent {
             self.greeter_gone();
         }
     }
 
-    /// The log-in screen's channel closed, or could not be written to
-    /// (login-screen-1): forgotten. With a session on, the desktop stays
+    /// The log-in screen's channel closed (login-screen-1): forgotten. With a session on, the desktop stays
     /// covered (the log-in stopped: a new one takes over); with none,
     /// the log-in screen goes - what was there before shows again.
     fn greeter_gone(&mut self) {
@@ -8726,10 +8741,10 @@ impl Server {
             let Some(channel) = self.greeter_channel else { return self.greeter_gone() };
             let mut message = [0u8; GreetIn::MAX];
             let mut name = self.greeter.take_name();
-            let mut sent = GreetIn::Name(&name).encode(&mut message).is_some_and(|n| taaj::send(channel, &message[..n], &[]).is_ok());
+            let mut sent = GreetIn::Name(&name).encode(&mut message).is_none_or(|n| Self::greeter_send(channel, &message[..n]));
             if outcome == Greeted::Password && sent {
                 let mut password = self.greeter.take_password();
-                sent = GreetIn::Password(&password).encode(&mut message).is_some_and(|n| taaj::send(channel, &message[..n], &[]).is_ok());
+                sent = GreetIn::Password(&password).encode(&mut message).is_none_or(|n| Self::greeter_send(channel, &message[..n]));
                 gui::greeter::wipe(&mut password);
             }
             gui::greeter::wipe(&mut name);
@@ -8775,7 +8790,7 @@ impl Server {
         self.greeter_shown_owed = false;
         let Some(channel) = self.greeter_channel else { return };
         let mut message = [0u8; 1];
-        let sent = gui::protocol::GreetIn::Shown.encode(&mut message).is_some_and(|n| taaj::send(channel, &message[..n], &[]).is_ok());
+        let sent = gui::protocol::GreetIn::Shown.encode(&mut message).is_none_or(|n| Self::greeter_send(channel, &message[..n]));
         if !sent {
             self.greeter_gone();
         }

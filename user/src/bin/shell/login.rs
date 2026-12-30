@@ -231,7 +231,13 @@ impl Drop for SessionGroup<'_> {
         // once - the backstop for a start that failed half way.
         let mut left = Shell::end_group(self.group);
         while left > 0 {
-            println!("[login] WARNING: {left} processes of a session still counted after they were killed - asked again");
+            if left == u64::MAX {
+                // Cannot be sealed (said by end_group): asked again a
+                // second later, not at once (review, code round 4).
+                taaj::sleep(abi::TICKS_PER_SECOND);
+            } else {
+                println!("[login] WARNING: {left} processes of a session still counted after they were killed - asked again");
+            }
             left = Shell::end_group(self.group);
         }
         let _ = taaj::close(self.group);
@@ -270,7 +276,7 @@ impl Greet {
     /// it came (`ready`). Anything else that comes first is dropped.
     fn hello(&mut self, deadline: u64) -> bool {
         while !self.ready {
-            let mut message = [0u8; gui::protocol::GreetIn::MAX];
+            let mut message = [0u8; abi::MESSAGE_MAX as usize];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
             match taaj::receive_until(self.channel, &mut message, &mut handles, deadline) {
                 Ok((n, count)) => {
@@ -322,7 +328,9 @@ impl Greet {
     /// Hello is answered here: what is shown, told again.
     fn read(&mut self, deadline: u64) -> Result<Greeted, Gone> {
         use gui::protocol::GreetIn;
-        let mut message = [0u8; GreetIn::MAX];
+        // The kernel's largest message: anything the screen sends is
+        // taken off, never left queued to be found again at every read.
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let got = taaj::receive_until(self.channel, &mut message, &mut handles, deadline);
         let (n, count) = match got {
@@ -492,12 +500,24 @@ impl Shell {
     /// Fail closed (review round 4): "not answered" is asked again, never
     /// taken for "nothing kept"; and the group is sealed and killed until
     /// it counts none before the record is forgotten and anyone asked.
-    fn end_left_session(&self, hold: Option<&taaj::hold::Hold>) {
-        let Some(hold) = hold else { return };
+    ///
+    /// True if the shell is ending meanwhile (it was waiting, no one let
+    /// in): the log-in ends too.
+    fn end_left_session(&self, hold: Option<&taaj::hold::Hold>) -> bool {
+        let Some(hold) = hold else { return false };
         let (data, handles) = loop {
             match hold.take_answered(SESSION_KEPT) {
                 Ok(Some(kept)) => break kept,
-                Ok(None) => return,
+                Ok(None) => return false,
+                // With no user made (and the disk open) no session can have
+                // been left: first boot never waits on a hold that does not
+                // answer (review, code round 3).
+                // (The disk asked after the list: an answer then that it
+                // is open is the one that counts - review, code round 4.)
+                Err(error) if matches!(self.users_start(), Start::Open) && self.disk_state() != lock::STATE_LOCKED => {
+                    println!("[login] the hold did not answer ({error:?}); no user is made, so no session was left");
+                    return false;
+                }
                 Err(error) => {
                     println!("[login] the hold did not answer ({error:?}): a session left running is looked for again");
                     taaj::sleep(abi::TICKS_PER_SECOND);
@@ -505,14 +525,35 @@ impl Shell {
             }
         };
         let number = data.get(..4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_le_bytes);
-        for handle in handles {
+        // A record without its group (a full table at a keep or a take)
+        // cannot be ended: never taken for ended - the next user waits
+        // (review, code round 3).
+        let wait_for_the_end = |why: &str| {
+            println!("[login] WARNING: a session left running {why}: no one is let in");
+            while !signals::ending() {
+                taaj::sleep(10 * abi::TICKS_PER_SECOND);
+            }
+        };
+        if handles.is_empty() {
+            close_all(handles);
+            wait_for_the_end("is recorded without its group");
+            return true;
+        }
+        for &handle in &handles {
             let mut still = Self::end_group(handle);
+            // A group that cannot be sealed: asked again it fails again
+            // (review, code round 4) - waited out, as one not recorded.
+            if still == u64::MAX {
+                close_all(handles);
+                wait_for_the_end("cannot be sealed");
+                return true;
+            }
             while still > 0 {
                 println!("[login] WARNING: {still} processes of a session left running still counted after they were killed - asked again");
                 still = Self::end_group(handle);
             }
-            let _ = taaj::close(handle);
         }
+        close_all(handles);
         hold.forget(SESSION_KEPT);
         // What it left typed at pane 0 is nobody's, nor what it set there.
         self.drop_typed();
@@ -522,18 +563,24 @@ impl Shell {
             None => println!("[login] a session left running by the log-in before this one ended: every process of it"),
         }
         self.screen_only(b"\x1b[3J\x1b[2J\x1b[H");
+        false
     }
 
     /// `group` (with KILL) sealed and every process in it ended: SEAL
     /// asked until it counts none, a tick apart, GROUP_END_LOOKS times at
-    /// most. How many it still counted (0 but for a fault).
+    /// most. How many it still counted (0 but for a fault); a group that
+    /// cannot be sealed (not a group, or no KILL) is never taken for an
+    /// empty one: u64::MAX, and said (review, code round 3).
     fn end_group(group: Handle) -> u64 {
         let mut left = 0;
         for _ in 0..GROUP_END_LOOKS {
             match taaj::job_terminal_seal(group) {
                 Ok(0) => return 0,
                 Ok(n) => left = n,
-                Err(_) => return left,
+                Err(error) => {
+                    println!("[login] WARNING: a session's group could not be sealed ({error:?})");
+                    return u64::MAX;
+                }
             }
             taaj::sleep(1);
         }
@@ -820,7 +867,9 @@ impl Shell {
         // The log-in's hold (K146, login-screen-1): a session a log-in
         // before this one left running is ended first.
         let hold = taaj::hold::Hold::find();
-        self.end_left_session(hold.as_ref());
+        if self.end_left_session(hold.as_ref()) {
+            return true;
+        }
         // The log-in screen, opened when there is someone to ask for: a
         // locked disk, or users made - never on a first boot with none.
         let mut greet: Option<Greet> = None;
@@ -1109,8 +1158,49 @@ impl Shell {
         // (The hold keeps copies of its own.) Not kept, the session is
         // not started (review round 4: fail closed) - a crash would leave
         // it running with nobody to end it.
+        // Kept means sent: a keep only owed (init's queue full) is
+        // waited for, and one still owed after SESSION_PATIENCE_TICKS is
+        // taken back - a crash before it went would leave no record
+        // (review, code round 1).
+        // No hold at all: no record can be made - not started either.
+        if hold.is_none() {
+            let why = "the log-in has no hold to record it in";
+            println!("[login] user {}'s session: {why}", user.number);
+            close_all(ring.into_iter().chain([starts, control, group]));
+            say!(self, "login: the session could not be made: {why}\n");
+            Self::greet_show(greet, Shown::Busy(alloc::format!("The session could not be started: {why}.")));
+            taaj::sleep(2 * abi::TICKS_PER_SECOND);
+            let _ = self.mark_session(None);
+            return;
+        }
         if let Some(hold) = hold {
-            if !hold.keep_checked(SESSION_KEPT, &user.number.to_le_bytes(), &[group]) {
+            let recorded = hold.keep_checked(SESSION_KEPT, &user.number.to_le_bytes(), &[group]) && {
+                let until = taaj::ticks() + SESSION_PATIENCE_TICKS;
+                loop {
+                    hold.flush_owed();
+                    // No longer owed is sent or failed (init's end gone):
+                    // what init keeps says which - the record, with the
+                    // session's own group in it (review, code rounds 2
+                    // and 3: a full table keeps a record without it).
+                    if !hold.owes(SESSION_KEPT) {
+                        break match hold.take_answered(SESSION_KEPT) {
+                            Ok(Some((_, kept))) => {
+                                let same = matches!(kept[..], [copy] if taaj::job_terminal_within(copy, group) == Ok(true) && taaj::job_terminal_within(group, copy) == Ok(true));
+                                close_all(kept);
+                                same
+                            }
+                            _ => false,
+                        };
+                    }
+                    if taaj::ticks() >= until {
+                        break false;
+                    }
+                    taaj::sleep(1);
+                }
+            };
+            if !recorded {
+                // Whatever is owed or kept of it, taken back.
+                hold.forget(SESSION_KEPT);
                 let why = "its group could not be kept in the hold";
                 println!("[login] user {}'s session: {why}", user.number);
                 close_all(ring.into_iter().chain([starts, control, group]));
@@ -1419,9 +1509,14 @@ impl Shell {
     #[allow(clippy::too_many_arguments)]
     fn log_off(&self, user: &User, asked: bool, session: &mut SessionGroup, hold: Option<Handle>, greet: &mut Option<Greet>, watch_chooser: &mut bool, ring: Option<Handle>) {
         use users::logoff::{Do, LogOff};
+        // The display's end of the hold, until it is found closed: a
+        // closed end is ready at every wait, and waited on again it would
+        // starve the deadlines (review, code round 1). Not ours to close.
+        let mut hold = hold;
         let now_ms = || taaj::monotonic_ns() / 1_000_000;
         let (mut off, mut todo) = LogOff::start(asked, now_ms());
         let mut left: u32 = 0;
+        let mut seal_failed_said = false;
         loop {
             let mut next = Vec::new();
             for step in todo.drain(..) {
@@ -1457,12 +1552,22 @@ impl Shell {
                         next.extend(off.counted(left, now));
                     }
                     Do::KillAll => {
-                        // An error (no such call: never on this kernel)
-                        // counts as none, and the session's drop seals
-                        // it again.
-                        left = taaj::job_terminal_seal(session.group).map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
+                        // An error (a group that cannot be sealed: never
+                        // the log-in's own) is never taken for none: the
+                        // kill is asked again, and the next user waits.
+                        left = match taaj::job_terminal_seal(session.group) {
+                            Ok(n) => u32::try_from(n).unwrap_or(u32::MAX),
+                            Err(error) => {
+                                if !seal_failed_said {
+                                    seal_failed_said = true;
+                                    println!("[login] WARNING: user {}'s session's group could not be sealed ({error:?}) - asked again", user.number);
+                                }
+                                u32::MAX
+                            }
+                        };
                         next.extend(off.counted(left, now_ms()));
                     }
+                    Do::Stuck { left: u32::MAX } => println!("[login] WARNING: user {}'s session: its group could not be sealed - the next log-in waits", user.number),
                     Do::Stuck { left } => println!("[login] WARNING: user {}'s session: {left} processes still counted after they were killed - the next log-in waits", user.number),
                     Do::Finished => println!("[login] user {}'s session: every process of it ended", user.number),
                 }
@@ -1491,16 +1596,20 @@ impl Shell {
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
             match taaj::object_wait_until(&waits, until) {
                 Ok(Some(at)) if Some(at) == hold_at => {
-                    let hold = hold.unwrap_or(0);
-                    match taaj::receive(hold, &mut answer, &mut handles) {
+                    let end = hold.unwrap_or(0);
+                    match taaj::receive(end, &mut answer, &mut handles) {
                         Ok((n, count)) => {
                             close_all(handles[..count].iter().copied());
                             if answer[..n] == [gui::protocol::SESSION_WINDOWS_GONE] {
                                 todo = off.windows_gone(now);
                             }
                         }
-                        // The display gone: no window to wait for.
-                        Err(_) => todo = off.windows_gone(now),
+                        // The display gone: no window to wait for, and its
+                        // end not waited on again.
+                        Err(_) => {
+                            hold = None;
+                            todo = off.windows_gone(now);
+                        }
                     }
                 }
                 Ok(Some(at)) if Some(at) == control_at => {
@@ -1521,6 +1630,11 @@ impl Shell {
                     }
                 }
                 _ => todo = off.tick(now_ms(), left),
+            }
+            // A channel ready again and again never holds a deadline
+            // back: once it has passed, the time's step is taken too.
+            if todo.is_empty() && now_ms() >= due {
+                todo = off.tick(now_ms(), left);
             }
         }
     }
