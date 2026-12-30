@@ -7226,6 +7226,14 @@ guibench64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) KERNEL64_DIR=$(KERNEL64_DIR) tools/guibench.sh $(ISO64_IMG) $(GUIBENCH64_LOG).disk $(GUIBENCH64_LOG)
 	@echo "guibench64-test passed"
 
+# gui64-test's disk (stack-batch-2): 48 MiB, not TEST_DISK_BLOCKS' 32.
+# Its programs - every disk program, the five APP_PROGRAMS and
+# wallcheck, and the C programs - came to 31480480 bytes in
+# stack-batch-2 (29606952 on main before it; crypto-fast-1/2's crypto at
+# opt-level 3 took 1.28 MB of the 1.87), and pkgtool stopped installing
+# them: "bin/xargs: no free blocks". The site, the input methods'
+# dictionary and the packages go on after them.
+GUI64_DISK_BLOCKS = 12288
 gui64-test: iso64 cprogs64 taajui64 tfstool-rs
 	@# A test disk (TEST_DISK_BLOCKS, 32 MiB since night-c1): the input
 	@# method, gldemo, browse, clock and calendar (APP_PROGRAMS, about
@@ -7234,7 +7242,8 @@ gui64-test: iso64 cprogs64 taajui64 tfstool-rs
 	@# for (night-b5's journal entry). The kana method's words are not
 	@# here (languages64-test has them): kana converts a word at a time.
 	@# wallcheck: the sealed-wallpaper check (desktop-basics-1 round 2).
-	$(call make-test-disk,$(GUI64_LOG).disk,$(TEST_DISK_BLOCKS),ime gldemo browse clock calendar wallcheck)
+	@# Its own size, GUI64_DISK_BLOCKS (stack-batch-2): 48 MiB.
+	$(call make-test-disk,$(GUI64_LOG).disk,$(GUI64_DISK_BLOCKS),ime gldemo browse clock calendar wallcheck)
 	$(call put-site,$(GUI64_LOG).disk)
 	@# The input methods' dictionary (k234-2), where put-fonts.sh puts it.
 	@$(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts/ime > /dev/null 2>&1; $(TFSTOOL_RS) put $(GUI64_LOG).disk fonts/ime/unihan.imedict imedict/data/unihan.imedict > /dev/null
