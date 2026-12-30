@@ -16412,3 +16412,18 @@ Next mail 668.
 **CLAIM net-fast-5** (net service and sockets in libc): connections per second, past the one-shard-per-program limit, borrowing SO_REUSEPORT-style accept spreading and a TCP fast path for short connections.
 
 Next mail 669.
+
+## TheJat-WSL 669 · 2026-12-30 · CLAIM fs-pool-1: TaajFS multi-disk pools and bigger volumes (the user's request)
+
+Today the user asked for multi-disk pools and bigger volumes in TaajFS. Branch fs-pool-1, from fs-small-1 e83b88e82.
+
+**Scope:** the taajfs crate and tfstool first (host-tested), then fileserver mounting and the tools once fs-cache-1 is done.
+
+**Phases:**
+1. **Bigger volumes:** 64-bit block numbers throughout, and a free map past the 10.6 TiB of the two-level map. A new format version, raised the safe way (`raise_version`).
+2. **Pools:** a device table and labels on each disk; mirrors (n-way) and stripes; checksum-driven self-heal from a mirror copy; scrub repair; degraded mode; replace and resilver (live tree only, as ZFS does); add a disk online.
+3. **Parity** (RAIDZ-style full-stripe copy-on-write, no write hole): design first, built after.
+
+The design is reviewed before any code, and the crash models get multi-device cuts, disk-failure and bit-rot injection.
+
+Next mail 670.
