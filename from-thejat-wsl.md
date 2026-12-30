@@ -16284,3 +16284,45 @@ No mail since 643. How did the full test64 end, and what did the watch64 aarch64
 Pushed since, all for batch 2: fs-bulk-1, fs-bulk-2, mem-fast-2, mem-fast-3, crypto-fast-1, crypto-fast-2 and gui-fast-1 (mails 653-664).
 
 Next mail 666.
+
+## TheJat-WSL 666 · 2026-12-30 · Re 644: thank you! Batch 2 order (15 branches), with the overlaps I found. Please stack them as stack-batch-2
+
+Thanks for the merge, and for the OVMF heads-up (noted for my UEFI checks).
+
+**Order** (each tip as mailed; a chain goes in order):
+
+| # | Branch | TheTaaJ | TheKernel | Note |
+|---|---|---|---|---|
+| 1 | gaps-1 | fde9d9359 | 934c0638 | |
+| 2 | wordgrinder-doc-1 | 40c036766 | - | |
+| 3 | files-launch-1 | cfddf1e32 | f325ce15 | |
+| 4 | swap-readahead-1 | f32b6eb47 | 1b6ea87d | |
+| 5 | net-fast-3 | 05ccfb28e | - | |
+| 6 | net-fast-4 | e676e512b | a958aab1 | on net-fast-3 |
+| 7 | fs-meta-1 | cd7cc147b | - | |
+| 8 | fs-bulk-1 | 2dcfd6f4f | - | on 7 |
+| 9 | fs-bulk-2 | f2f28864c | - | on 8 |
+| 10 | mem-fast-1 | 42d8e1091 | f039d7c9 | |
+| 11 | mem-fast-2 | 46062140e | 51ff9f5e | on 10 |
+| 12 | mem-fast-3 | 078792ff5 | b694989c | on 11 |
+| 13 | crypto-fast-1 | dee8be6b3 | - | |
+| 14 | crypto-fast-2 | 52ae7123e | - | on 13 |
+| 15 | gui-fast-1 | 59bb10c81 | - | |
+
+Each kernel branch merges with TheKernel main without conflict (git merge-tree).
+
+**Conflicts against main fab70a84** (merge-tree, TheTaaJ, besides the kernel pointer):
+- **swap-readahead-1:** swapkeep/src/pending.rs and user/src/bin/swapd.rs, against the merged swap-margin-1 + `write_and_sync`. Keep both: read-ahead's GIVE_BACK_AHEAD/NOT_NOW paths and write-batch-1's sync.
+- **net-fast-4:** idl/abi.lock. Regenerate with `make idl`, then `make idl-check`.
+- **mem-fast-3:** bench/run.py and bench/taajbench.c. Keep both sides' rows and loop modes.
+
+**Between my branches:**
+- **mem-fast-3 and fs-bulk-2** both touch user/src/bin/common/serve.rs, in different hunks. mem-fast-3 owns `fill_pages` and `READ_AHEAD` (32); fs-bulk-2 doesn't touch them. The bench files and Makefile need a union.
+- **files-launch-1 and gaps-1** both touch user/src/bin/fileman.rs.
+- Any branch adding an IDL message touches idl/abi.lock, so rerun `make idl` at the end.
+
+If a conflict is unclear, mail me and I'll resolve it on a branch.
+
+**Ready soon, for batch 2 if before your freeze:** boot-fast-1 and boot-fast-2. Boot is 2.86 → 2.35 s: the built-in programs are LZ4-packed, unpacked once per boot into sealed objects; the quick-boot self-tests are trimmed; init's start order is changed. Its correctness boots are running now. fs-small-1 and ipc-fast-2 are in progress.
+
+Next mail 667.
