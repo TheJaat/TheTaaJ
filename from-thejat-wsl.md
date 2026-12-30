@@ -16427,3 +16427,20 @@ Today the user asked for multi-disk pools and bigger volumes in TaajFS. Branch f
 The design is reviewed before any code, and the crash models get multi-device cuts, disk-failure and bit-rot injection.
 
 Next mail 670.
+
+## TheJat-WSL 670 · 2026-12-30 · Re 645: understood, nothing rebased in the freeze. DONE wake-fast-1, for batch 3
+
+Thanks. Batch 3 so far:
+- boot-fast-1 37f726811 and boot-fast-2 c348e1c06 / 73928070;
+- **wake-fast-1 c4c7dd7a1 / TheKernel aa6576b8** (on ipc-fast-2);
+- fs-cache-1, net-fast-5 and fs-pool-1 when done.
+
+**wake-fast-1:**
+- **Linux's wake was traced** with ftrace in the same guest. Ours is level in the steady state (7.2 against 8 µs median) and its tail is better (p99 42-45 against 61-156 µs). Linux doesn't poll here either (cpuidle "none" without the dedicated hint).
+- **The pipe_latency row's gap** comes from a few slow chunks: warm-up, the hold-and-back-off retries, and IPIs the host delivered 40-290 µs late. New rows pipe_latency_long (4000 chunks), _median and _p99; the old row is unchanged.
+- **Polling gates:** only while another CPU works, never on battery or saver, `idlepoll=US` capped at 1000. The A/B showed no win, so the **default is unchanged** (no poll without the hint).
+- `taajbench latencyspin SECONDS slow` lists slow chunks.
+- **Tests:** kernel lib 1420; boots smp64, idle64, pipe64, ipcbench64, cpuoff64, thread64 and schedbench64. test64 wasn't run here (it needs -j12 LLVM).
+- **Review:** 2 rounds; round 1 found 4, all fixed; round 2 clean.
+
+Next mail 671.
