@@ -1730,6 +1730,10 @@ struct Server {
     /// (a press, a release) sends it first, so the program sees the moves
     /// and the buttons in the order they came.
     hover: Option<(Id, i32, i32)>,
+    /// When the last OPEN_PATH_BURST windows' OpenPaths were asked of
+    /// the shell (files-launch-1), the oldest first: another only once
+    /// the oldest is a second old.
+    open_paths: [u64; OPEN_PATH_BURST],
     /// The panel menu's search (K233): what was typed while it is open,
     /// and the row chosen. Cleared when the menu opens - not when it
     /// closes, because the window manager closes it before it says which
@@ -1893,6 +1897,10 @@ fn program_name(id: u32) -> String {
 
 /// The next program door's number, `[next u32 LE]` (k125-lock-1).
 const PROGRAM_NUMBERS: &str = "program-numbers";
+/// The most windows' OpenPaths asked of the shell in any second
+/// (files-launch-1): a user opening files one after another asks fewer;
+/// a program asking in a loop is held to four programs a second.
+const OPEN_PATH_BURST: usize = 4;
 /// The lock (k125-lock-1): `Trusted::kept`, so that a display started
 /// again - after a crash, or one a program caused - comes back locked.
 const LOCK_KEPT: &str = "lock";
@@ -5730,6 +5738,27 @@ impl Server {
                     self.leave_fullscreen("its program asked");
                 }
             }
+            // A file or folder to open as the desk opens one
+            // (files-launch-1: Files' Open): asked of the terminal's
+            // shell, which starts the program for its kind with that
+            // program's own manifest's rights. Only from a program whose
+            // manifest says `opens`, from the window with the focus - the
+            // user working in it - and not more than OPEN_PATH_BURST in a
+            // second: a program cannot fill the screen with them.
+            Some(Request::OpenPath(path)) => {
+                let now = taaj::ticks();
+                if !self.programs.may_ask_open(id) {
+                    println!("[display] window {id} asked to open {path}: refused - its program's manifest does not say opens");
+                } else if self.desktop.focus() != Some(id) {
+                    println!("[display] window {id} asked to open {path} without the focus: refused");
+                } else if self.open_paths[0] != 0 && now < self.open_paths[0].saturating_add(abi::TICKS_PER_SECOND) {
+                    println!("[display] window {id} asked to open {path}: refused - {OPEN_PATH_BURST} in the last second already");
+                } else if self.ask_shell(path) {
+                    self.open_paths.rotate_left(1);
+                    self.open_paths[OPEN_PATH_BURST - 1] = now.max(1);
+                    println!("[display] window {id} asked to open {path}: asked of the terminal's shell");
+                }
+            }
             // An input method's window (K234): one at a time.
             Some(Request::InputMethod) => match self.ime.filter(|&ime| ime != id && self.client(ime).is_some()) {
                 Some(other) => println!("[display] window {id} wants to be the input method: window {other} is"),
@@ -8462,13 +8491,16 @@ impl Server {
             return;
         };
         let fullscreen = permits & gui::protocol::PERMIT_FULLSCREEN != 0;
-        match self.programs.add(channel, fullscreen) {
+        let opens = permits & gui::protocol::PERMIT_OPENS != 0;
+        match self.programs.add(channel, permits) {
             Ok(id) => {
                 if let Some(hold) = &self.hold {
-                    hold.keep(&program_name(id), &[u8::from(fullscreen)], &[channel]);
+                    // Its permissions as PROGRAM's byte: 0 or 1 as before
+                    // files-launch-1 (full screen), 2 for `opens`.
+                    hold.keep(&program_name(id), &[permits], &[channel]);
                     hold.keep(PROGRAM_NUMBERS, &self.programs.next_number().to_le_bytes(), &[]);
                 }
-                println!("[display] program door {id}: at most {} windows, may cover the screen: {}", self.window_limit, if fullscreen { "yes" } else { "no" });
+                println!("[display] program door {id}: at most {} windows, may cover the screen: {}{}", self.window_limit, if fullscreen { "yes" } else { "no" }, if opens { ", may ask to open files" } else { "" });
             }
             Err(_) => {
                 let _ = taaj::close(channel);
@@ -8504,7 +8536,7 @@ impl Server {
             let Some((data, handles)) = hold.take(&name) else { continue };
             let id = name.strip_prefix("program.").and_then(|n| n.parse::<u32>().ok());
             match (id, data.as_slice(), handles.as_slice()) {
-                (Some(id), &[flag], &[channel]) if flag <= 1 && self.programs.restore(id, channel, flag == 1).is_ok() => {
+                (Some(id), &[permits], &[channel]) if gui::protocol::program_door(&[gui::protocol::PROGRAM, permits]).is_some() && self.programs.restore(id, channel, permits).is_ok() => {
                     println!("[display] program door {id} kept across the restart");
                 }
                 _ => {
@@ -9149,6 +9181,7 @@ fn main() -> i64 {
         pointer_at: (width as i32 / 2, height as i32 / 2),
         settings: Vec::new(),
         hover: None,
+        open_paths: [0; OPEN_PATH_BURST],
         search: gui::launcher::Search::new(),
         // The system's entries until the menu first opens (K275): the
         // window manager is told their count now, the packages' when it

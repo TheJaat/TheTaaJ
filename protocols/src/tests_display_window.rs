@@ -137,7 +137,7 @@ fn display_messages_the_shell_writes() {
 
 #[test]
 fn window_requests_are_gui_s() {
-    let cases: [(gp::Request, window::Request); 43] = [
+    let cases: [(gp::Request, window::Request); 44] = [
         (gp::Request::Damage(Rect::new(4, 5, 100, 30)), window::Request::Damage(window::Damage { x: 4, y: 5, width: 100, height: 30 })),
         (gp::Request::Damage(Rect::new(0, 2048, 2048, 0)), window::Request::Damage(window::Damage { x: 0, y: 2048, width: 2048, height: 0 })),
         (gp::Request::Title(b"counter: 3"), window::Request::Title(window::Title { title: b"counter: 3" })),
@@ -180,6 +180,8 @@ fn window_requests_are_gui_s() {
         // Full screen (K125, k125-lock-1).
         (gp::Request::Fullscreen(true), window::Request::Fullscreen(window::Fullscreen { on: 1 })),
         (gp::Request::Fullscreen(false), window::Request::Fullscreen(window::Fullscreen { on: 0 })),
+        // A path opened through the desk (files-launch-1).
+        (gp::Request::OpenPath("/0open/a.png"), window::Request::OpenPath(window::OpenPath { path: b"/0open/a.png" })),
         // Popups and dialogs (k233-popup-1, K233).
         (
             gp::Request::Popup(gp::PopupAsk { kind: gui::popup::Kind::Menu, edge: gui::popup::Edge::Below, x: -4, y: 20, anchor_width: 100, anchor_height: 0, width: 120, height: 80, title: b"File" }),
@@ -222,6 +224,7 @@ fn window_requests_are_gui_s() {
             window::Request::Fullscreen(m) => m.encode(out),
             window::Request::ChooseKinds(m) => m.encode(out),
             window::Request::Popup(m) => m.encode(out),
+            window::Request::OpenPath(m) => m.encode(out),
             window::Request::Version(m) => m.encode(out),
         });
         assert_eq!(described_bytes, real_bytes, "{real:?}");
@@ -339,6 +342,8 @@ fn chooser_messages_are_gui_s() {
 fn lock_and_program_doors_are_gui_s() {
     let program = window::Program { kind: gp::PROGRAM, permits: gp::PERMIT_FULLSCREEN };
     assert_eq!(gp::program_door(&generated(|o| program.encode(o))), Some(gp::PERMIT_FULLSCREEN));
+    let program = window::Program { kind: gp::PROGRAM, permits: gp::PERMIT_FULLSCREEN | gp::PERMIT_OPENS };
+    assert_eq!(gp::program_door(&generated(|o| program.encode(o))), Some(gp::PERMIT_FULLSCREEN | gp::PERMIT_OPENS));
     assert_eq!(window::Program::HANDLES, 1);
     assert!(gp::is_checker(&generated(|o| window::Checker { kind: gp::CHECKER }.encode(o))));
     assert_eq!(window::Checker::HANDLES, 1);

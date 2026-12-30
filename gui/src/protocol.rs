@@ -254,12 +254,16 @@ pub const PROGRAM: u8 = 5;
 /// PROGRAM's permission: its windows may cover the whole screen when the
 /// program asks (`Request::Fullscreen`) - its manifest says `fullscreen`.
 pub const PERMIT_FULLSCREEN: u8 = 1;
+/// PROGRAM's permission (files-launch-1): its windows may ask the desk
+/// to open a file or folder (`Request::OpenPath`) - its manifest says
+/// `opens`.
+pub const PERMIT_OPENS: u8 = 2;
 
 /// PROGRAM's permissions, if `bytes` is a PROGRAM message - none other
 /// than those known.
 pub fn program_door(bytes: &[u8]) -> Option<u8> {
     match bytes {
-        [PROGRAM, permits] if permits & !PERMIT_FULLSCREEN == 0 => Some(*permits),
+        [PROGRAM, permits] if permits & !(PERMIT_FULLSCREEN | PERMIT_OPENS) == 0 => Some(*permits),
         _ => None,
     }
 }
@@ -869,6 +873,8 @@ const FULLSCREEN: u8 = 23;
 pub(crate) const CHOOSE_KINDS: u8 = 30;
 // k233-popup-1 (K233, mail 543).
 const POPUP: u8 = 24;
+// files-launch-1: after CHOOSE_KINDS's 30, 25-29 still K233's.
+const OPEN_PATH: u8 = 31;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -1013,6 +1019,15 @@ pub enum Request<'a> {
     /// answer, `Event::Opened` or `Refused`, comes on the new channel.
     /// Window request 24.
     Popup(PopupAsk<'a>),
+    /// Open this file or folder as the desk opens one (files-launch-1):
+    /// the display asks the terminal's shell, which starts the program
+    /// that opens its kind (`launcher::opener`) with the path as its one
+    /// argument and that program's own manifest's rights - never the
+    /// asking program's. Only if the program's manifest says `opens`
+    /// (`PERMIT_OPENS`) and while the window has the focus; an absolute
+    /// path, as `open_path_valid` says. Nothing answers it.
+    /// Window request 31.
+    OpenPath(&'a str),
 }
 
 /// What `Request::Popup` asks (k233-popup-1): what kind
@@ -1049,6 +1064,16 @@ impl PopupAsk<'_> {
 /// `chooser::TITLE_MAX` bytes; for a save a plain name, for an open none.
 fn choose_valid(save: bool, title: &str, name: &str) -> bool {
     title.len() <= crate::chooser::TITLE_MAX && if save { crate::chooser::plain_name(name) } else { name.is_empty() }
+}
+
+/// A path `Request::OpenPath` carries (files-launch-1): the rule of a
+/// path the desk asks the shell to open (abi::stream::launched_path) -
+/// absolute, not the root alone, at most LAUNCH_MAX bytes, printable
+/// ASCII with no blank, quote or backslash - so that it fits the
+/// terminal's LAUNCH message and the shell takes it as a path.
+pub fn open_path_valid(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() > 1 && bytes.len() <= LAUNCH_MAX && bytes[0] == b'/' && bytes.iter().all(|&b| b.is_ascii_graphic() && b != b'\'' && b != b'"' && b != b'\\')
 }
 
 /// A wallpaper's sides as `Request::Wallpaper` takes them: both 0 (none),
@@ -1165,6 +1190,13 @@ impl<'a> Request<'a> {
                 writer.byte(FULLSCREEN)?;
                 writer.byte(u8::from(on))?;
             }
+            Request::OpenPath(path) => {
+                if !open_path_valid(path) {
+                    return None;
+                }
+                writer.byte(OPEN_PATH)?;
+                writer.bytes(path.as_bytes())?;
+            }
             Request::Done(kept) => {
                 writer.byte(DONE)?;
                 writer.byte(u8::from(kept))?;
@@ -1273,6 +1305,7 @@ impl<'a> Request<'a> {
             }
             (DROPS, 1) if rest[0] <= 1 => Some(Request::Drops(rest[0] == 1)),
             (FULLSCREEN, 1) if rest[0] <= 1 => Some(Request::Fullscreen(rest[0] == 1)),
+            (OPEN_PATH, 2..=LAUNCH_MAX) => core::str::from_utf8(rest).ok().filter(|path| open_path_valid(path)).map(Request::OpenPath),
             (POPUP, 18..) => {
                 let side = |at: usize| u32::from(u16::from_le_bytes([rest[at], rest[at + 1]]));
                 let ask = PopupAsk {
@@ -1321,7 +1354,9 @@ mod tests {
         // PROGRAM: its permissions, none unknown.
         assert_eq!(program_door(&[PROGRAM, 0]), Some(0));
         assert_eq!(program_door(&[PROGRAM, PERMIT_FULLSCREEN]), Some(PERMIT_FULLSCREEN));
-        assert_eq!(program_door(&[PROGRAM, 2]), None, "a permission nobody knows");
+        assert_eq!(program_door(&[PROGRAM, PERMIT_OPENS]), Some(PERMIT_OPENS));
+        assert_eq!(program_door(&[PROGRAM, PERMIT_FULLSCREEN | PERMIT_OPENS]), Some(3));
+        assert_eq!(program_door(&[PROGRAM, 4]), None, "a permission nobody knows");
         assert_eq!(program_door(&[PROGRAM]), None);
         assert_eq!(program_door(&[PROGRAM, 0, 0]), None);
         assert_eq!(program_door(&[SESSION, 0]), None);
@@ -1541,9 +1576,26 @@ mod tests {
     }
 
     #[test]
+    fn an_open_path_is_an_absolute_path_the_shell_takes_as_one() {
+        let mut out = [0u8; 64];
+        let longest = alloc::format!("/{}", "a".repeat(LAUNCH_MAX - 1));
+        assert!(open_path_valid(&longest));
+        let n = Request::OpenPath(&longest).encode(&mut out).unwrap();
+        assert_eq!(Request::decode(&out[..n]), Some(Request::OpenPath(&longest)));
+        let too_long = alloc::format!("/{}", "a".repeat(LAUNCH_MAX));
+        for bad in ["", "/", "a/b", "view", "/a b", "/a'b", "/a\"b", "/a\\b", "/a\nb", "!poweroff", "+top", "/caf\u{e9}", too_long.as_str()] {
+            assert!(!open_path_valid(bad), "{bad:?}");
+            assert_eq!(Request::OpenPath(bad).encode(&mut out), None, "{bad:?}");
+            let mut raw = alloc::vec![OPEN_PATH];
+            raw.extend_from_slice(bad.as_bytes());
+            assert_eq!(Request::decode(&raw), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255), Request::Choose { save: true, title: "Save the picture", name: "pic.png", kinds: "" }, Request::Choose { save: false, title: "", name: "", kinds: "" }, Request::Choose { save: true, title: "Save", name: "pic", kinds: "png" }, Request::Choose { save: false, title: "Open a picture", name: "", kinds: "png,jpg,jpeg" }, Request::Done(true), Request::Done(false), Request::Frame(0), Request::Frame(u32::MAX), Request::Buffer(0), Request::Buffer(7), Request::Scaled(1), Request::Scaled(3), Request::DragFile { writable: false, name: "notes.txt" }, Request::DragFile { writable: true, name: "a b" }, Request::Drops(true), Request::Drops(false), Request::Fullscreen(true), Request::Fullscreen(false)] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255), Request::Choose { save: true, title: "Save the picture", name: "pic.png", kinds: "" }, Request::Choose { save: false, title: "", name: "", kinds: "" }, Request::Choose { save: true, title: "Save", name: "pic", kinds: "png" }, Request::Choose { save: false, title: "Open a picture", name: "", kinds: "png,jpg,jpeg" }, Request::Done(true), Request::Done(false), Request::Frame(0), Request::Frame(u32::MAX), Request::Buffer(0), Request::Buffer(7), Request::Scaled(1), Request::Scaled(3), Request::DragFile { writable: false, name: "notes.txt" }, Request::DragFile { writable: true, name: "a b" }, Request::Drops(true), Request::Drops(false), Request::Fullscreen(true), Request::Fullscreen(false), Request::OpenPath("/0films/clip.avi"), Request::OpenPath("/a")] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }

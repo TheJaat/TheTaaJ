@@ -179,10 +179,15 @@ include!("../../manifests/list.rs");
 /// registry's). None if it has none, or one the shell cannot read. With
 /// them "swap", for its heap (swap-default-1), unless the manifest says
 /// `swap no`.
-/// Whether program `name`'s built-in manifest lets its windows cover the
-/// screen when it asks (K125, k125-lock-1: `fullscreen`).
-fn manifest_fullscreen(name: &str) -> bool {
-    MANIFESTS.iter().find(|&&(program, _)| program == name).is_some_and(|&(_, text)| servicefile::fullscreen(text))
+/// The display's permissions program `name`'s built-in manifest gives its
+/// door (PROGRAM's): its windows may cover the screen when it asks (K125,
+/// k125-lock-1: `fullscreen`), and may ask the desk to open a file or
+/// folder (files-launch-1: `opens`).
+fn manifest_permits(name: &str) -> u8 {
+    let Some(&(_, text)) = MANIFESTS.iter().find(|&&(program, _)| program == name) else { return 0 };
+    let fullscreen = if servicefile::fullscreen(text) { gui::protocol::PERMIT_FULLSCREEN } else { 0 };
+    let opens = if servicefile::opens(text) { gui::protocol::PERMIT_OPENS } else { 0 };
+    fullscreen | opens
 }
 
 fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
@@ -3329,12 +3334,14 @@ impl Shell {
     /// was read, the size or the hash no longer matches the list, and the
     /// program is not signed - the check fails closed.
     ///
-    /// And whether its windows may cover the screen (k125-lock-1): only
-    /// as the system's own manifest, signed or with nothing checked,
-    /// says - never a developer's list (K106), which names names only.
-    fn signed_manifest(&self, name: &str, image: Handle) -> (Vec<(&'static str, &'static str)>, bool) {
+    /// And its door's permissions (`manifest_permits`): whether its
+    /// windows may cover the screen (k125-lock-1) or ask the desk to open
+    /// files (files-launch-1) - only as the system's own manifest, signed
+    /// or with nothing checked, says - never a developer's list (K106),
+    /// which names names only.
+    fn signed_manifest(&self, name: &str, image: Handle) -> (Vec<(&'static str, &'static str)>, u8) {
         let path = self.program_path(name);
-        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return (Vec::new(), false) };
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return (Vec::new(), 0) };
         // Loaded again whenever anything it reads changed - /bin/signed,
         // the policy, a trusted key added or removed - or when that
         // cannot be told (no fingerprint): never an old answer kept.
@@ -3343,7 +3350,7 @@ impl Shell {
         if print.is_none() || cached.as_ref().is_none_or(|(was, _)| Some(*was) != print) {
             *cached = Some((print.unwrap_or(0), taaj::signed::Trust::load(files, "")));
         }
-        let Some((_, trust)) = cached.as_ref() else { return (Vec::new(), false) };
+        let Some((_, trust)) = cached.as_ref() else { return (Vec::new(), 0) };
         let size = files.size(&path).unwrap_or(0);
         // A package's program (J99, j99-system-1): in /system, given
         // what its package's manifest grants if its bytes are the ones
@@ -3357,12 +3364,12 @@ impl Shell {
                 // j99-system-1 in stack-night-1): a package is not the
                 // system, as a developer's list is not - the user's
                 // Super+F still makes its window cover the screen.
-                return (uses, false);
+                return (uses, 0);
             }
             taaj::signed::Packaged::Unsigned(why) => {
                 println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                 tell!(self, "{name}: not signed ({why}): started with no names\n");
-                return (Vec::new(), false);
+                return (Vec::new(), 0);
             }
         }
         // A program a user built (K106's rest, k106-dev-1): in a home's
@@ -3380,12 +3387,12 @@ impl Shell {
                 taaj::signed::Developer::Signed(uses) => {
                     let mut uses = servicefile::code_checked(uses, true, image_dynamic(image));
                     with_swap(&mut uses);
-                    return (uses, false);
+                    return (uses, 0);
                 }
                 taaj::signed::Developer::Unsigned(why) => {
                     println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                     tell!(self, "{name}: not signed ({why}): started with no names\n");
-                    return (Vec::new(), false);
+                    return (Vec::new(), 0);
                 }
             }
         }
@@ -3394,12 +3401,12 @@ impl Shell {
             // a trusted key signed - never on a disk with no key - and,
             // to use, only to a dynamic one (servicefile::code_checked).
             // Full screen (k125-lock-1) as its manifest says, either way.
-            taaj::signed::Answer::Signed => (servicefile::code_checked(manifest(name), true, image_dynamic(image)), manifest_fullscreen(name)),
-            taaj::signed::Answer::NotChecked => (servicefile::code_checked(manifest(name), false, false), manifest_fullscreen(name)),
+            taaj::signed::Answer::Signed => (servicefile::code_checked(manifest(name), true, image_dynamic(image)), manifest_permits(name)),
+            taaj::signed::Answer::NotChecked => (servicefile::code_checked(manifest(name), false, false), manifest_permits(name)),
             taaj::signed::Answer::Unsigned(why) => {
                 println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                 tell!(self, "{name}: not signed ({why}): started with no names\n");
-                (Vec::new(), false)
+                (Vec::new(), 0)
             }
         }
     }
@@ -3415,16 +3422,16 @@ impl Shell {
 
     /// A program's own door to the display (k125-lock-1): a channel whose
     /// receiving end goes to the display with PROGRAM (its permission to
-    /// cover the screen, `fullscreen`), on the session door only init's
+    /// cover the screen, `fullscreen`; to ask the desk to open files,
+    /// `opens` - `manifest_permits`), on the session door only init's
     /// shell holds; the sending end, send-only, is the program's
     /// `windows`. None if the display could not be told.
-    fn program_door(&self, fullscreen: bool) -> Option<Handle> {
+    fn program_door(&self, permits: u8) -> Option<Handle> {
         let sessions = self.services.lookup("windows.sessions").ok()?;
         let Ok((theirs, ours)) = taaj::channel_create() else {
             let _ = taaj::close(sessions);
             return None;
         };
-        let permits = if fullscreen { gui::protocol::PERMIT_FULLSCREEN } else { 0 };
         let told = taaj::send(sessions, &[gui::protocol::PROGRAM, permits], &[theirs]);
         let _ = taaj::close(sessions);
         if told.is_err() {
@@ -3939,9 +3946,9 @@ impl Shell {
         // nothing - 89 MB for clang in /bin at every `with files clang`
         // (clang-manifest-1) - and said "started with no names" of a
         // program started with names.
-        let (from_manifest, may_cover) = match image {
+        let (from_manifest, permits) = match image {
             Some(image) if matches!(grant, Grant::Usual | Grant::UsualLooking | Grant::Checking) => self.signed_manifest(name, image),
-            _ => (Vec::new(), false),
+            _ => (Vec::new(), 0),
         };
         let looking: Vec<(&str, &str)> = match grant {
             Grant::UsualLooking => servicefile::looking_only(&from_manifest),
@@ -4037,7 +4044,7 @@ impl Shell {
             // display's table full): the shared `windows`, as before.
             names if names.contains(&("windows", "windows")) && matches!(grant, Grant::Usual | Grant::UsualLooking) && self.program_door_maker() => {
                 let others: Vec<(&str, &str)> = names.iter().copied().filter(|&given| given != ("windows", "windows")).collect();
-                let given = |names: &[(&str, &str)]| match self.program_door(may_cover) {
+                let given = |names: &[(&str, &str)]| match self.program_door(permits) {
                     Some(door) => self.services.give(&label(name), &[("windows", door)], names),
                     None => self.services.narrow(&label(name), &[names, &[("windows", "windows")]].concat()),
                 };
