@@ -380,6 +380,13 @@ impl Locks {
     /// (to be answered Ok), and those of `node` that end unanswered (their
     /// reply channels to be closed). Before the node leaves `nodes`.
     pub fn release(&mut self, nodes: &Nodes, store: &mut impl Store, node: NodeId) -> (Vec<u64>, Vec<u64>) {
+        // No lock held and none waited for (fs-small-1): nothing to let
+        // go, and no file to look up - each close walked its path for
+        // `files` before.
+        if self.held.is_empty() && self.waiting.is_empty() {
+            self.keys.retain(|(on, _)| *on != node);
+            return (Vec::new(), Vec::new());
+        }
         let files = self.files(nodes, store, &[node]);
         let had = self.held.len();
         // What it held through this channel, and - POSIX's rule - every

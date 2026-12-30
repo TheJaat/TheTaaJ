@@ -355,6 +355,31 @@ impl<D: BlockDevice> DiskStore<D> {
     /// changes goes to the clone, one commit as any change. `.clones`
     /// itself is no tree: NotPermitted (what it may answer, each caller
     /// says first).
+    /// STAT's answer from what `Volume::metadata` found at `path` (a
+    /// path `check_directory` took, not `.clones`).
+    fn stat_all_of(&mut self, path: &str, meta: &taajfs::Metadata) -> crate::StatAll {
+        let kind = kind_of(meta.kind);
+        let directory = kind == Kind::Directory;
+        // Which file, from the same walk (`Volume::metadata`'s number):
+        // what `identity` says, without walking the path again.
+        let file = if meta.number == 0 { 0 } else { self.numbered(path, meta.number) };
+        crate::StatAll {
+            file,
+            kind,
+            size: meta.size,
+            stamp: if directory { 0 } else { meta.stamp },
+            time: if directory { 0 } else { meta.modified },
+            meta: protocol::FileMeta {
+                owner: meta.owner,
+                group: meta.group,
+                mode: u32::from(meta.mode),
+                changed: meta.changed,
+                accessed: meta.accessed,
+                links: u32::from(meta.links),
+            },
+        }
+    }
+
     fn on<T>(&mut self, path: &str, mut work: impl FnMut(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
         let mut once = |volume: &mut Volume<D>| match place(path) {
             Place::Live(path) => Some(work(volume, path)),
@@ -578,29 +603,22 @@ impl<D: BlockDevice> Store for DiskStore<D> {
             return Ok(crate::StatAll { kind: Kind::Directory, size: 0, stamp: 0, time: 0, meta: CLONES_META, file: 0 });
         }
         let meta = self.on(path, |v, path| v.metadata(path))?;
-        let kind = kind_of(meta.kind);
-        if kind == Kind::Symlink && follow {
+        if kind_of(meta.kind) == Kind::Symlink && follow {
             return Err(Status::Link);
         }
-        let directory = kind == Kind::Directory;
-        // Which file, from the same walk (`Volume::metadata`'s number):
-        // what `identity` says, without walking the path again.
-        let file = if meta.number == 0 { 0 } else { self.numbered(path, meta.number) };
-        Ok(crate::StatAll {
-            file,
-            kind,
-            size: meta.size,
-            stamp: if directory { 0 } else { meta.stamp },
-            time: if directory { 0 } else { meta.modified },
-            meta: protocol::FileMeta {
-                owner: meta.owner,
-                group: meta.group,
-                mode: u32::from(meta.mode),
-                changed: meta.changed,
-                accessed: meta.accessed,
-                links: u32::from(meta.links),
-            },
-        })
+        Ok(self.stat_all_of(path, &meta))
+    }
+
+    /// `stat_all` and the file's bytes from the same walk (fs-small-1,
+    /// `Volume::metadata_and_first`). A path `read` would refuse (the
+    /// root, a name not valid as a file's) and `.clones` go as two looks,
+    /// as before: so the bytes are only ever what `read` gives.
+    fn stat_first(&mut self, path: &str, out: &mut [u8]) -> Result<(crate::StatAll, Option<usize>), Status> {
+        if check(path).is_err() || place(path) == Place::Clones {
+            return crate::stat_then_read(self, path, out);
+        }
+        let (meta, first) = self.on(path, |v, path| v.metadata_and_first(path, out))?;
+        Ok((self.stat_all_of(path, &meta), first))
     }
 
     /// TaajFS keeps them (version 8, J76); an older layout reads as
@@ -1301,6 +1319,53 @@ pub(crate) mod tests {
         let mut device = MemDevice::new(BLOCKS);
         format_volume(&mut device, BLOCKS).unwrap();
         DiskStore::mount(device).unwrap()
+    }
+
+    /// fs-small-1: `stat_first`'s one walk says exactly what `stat_all`
+    /// then `read` say - of every kind of name, in the live tree and a
+    /// clone - and reads a file only whole, only if it fits.
+    #[test]
+    fn stat_first_is_stat_all_then_a_whole_read() {
+        let mut store = fresh();
+        store.write("small", 0, b"hello").unwrap();
+        store.write("page", 0, &[7u8; 4096]).unwrap();
+        store.write("big", 0, &[8u8; 4097]).unwrap();
+        store.write("empty", 0, &[]).unwrap();
+        store.make_directory("d").unwrap();
+        store.write("d/inner", 0, b"in").unwrap();
+        store.symlink("link", b"small").unwrap();
+        store.write("named", 0, b"two names").unwrap();
+        crate::link_node(&mut store, "named", "other").unwrap();
+        store.snapshot_take("s").unwrap();
+        store.clone_make("s", "c").unwrap();
+        let names = [
+            "small", "page", "big", "empty", "d", "d/inner", "link", "named", "other", "none", "small/x", "d/none", "", "bad\0name",
+            ".clones", ".clones/c", ".clones/c/small", ".clones/c/d/inner", ".clones/none/small",
+        ];
+        for room in [4096usize, 5, 4, 0] {
+            for name in names {
+                let mut one = vec![0u8; room];
+                let mut two = vec![0u8; room];
+                let first = store.stat_first(name, &mut one);
+                let then = crate::stat_then_read(&mut store, name, &mut two);
+                assert_eq!(first, then, "{name} in {room}");
+                assert_eq!(one, two, "{name} in {room}: the same bytes");
+                if let Ok((all, Some(n))) = first {
+                    assert_eq!(n as u64, all.size, "{name}: whole");
+                    let mut read = vec![0u8; n];
+                    assert_eq!(store.read(name, 0, &mut read), Ok(n));
+                    assert_eq!(&one[..n], &read[..], "{name}: the file's bytes");
+                }
+            }
+        }
+        let mut out = [0u8; 4096];
+        assert_eq!(store.stat_first("small", &mut out).unwrap().1, Some(5));
+        assert_eq!(store.stat_first("page", &mut out).unwrap().1, Some(4096));
+        assert_eq!(store.stat_first("big", &mut out).unwrap().1, None, "too big");
+        assert_eq!(store.stat_first("empty", &mut out).unwrap().1, None, "nothing to carry");
+        assert_eq!(store.stat_first("link", &mut out).unwrap().0.kind, Kind::Symlink, "a link is itself");
+        assert_eq!(store.stat_first("link", &mut out).unwrap().1, None);
+        assert_eq!(store.stat_first(".clones/c/small", &mut out).unwrap().1, Some(5), "in a clone");
     }
 
     /// Each entry of `directory` as LIST_IDS lists it: name and file.

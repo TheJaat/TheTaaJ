@@ -2149,6 +2149,20 @@ impl Files {
         self.remove_with(name, 0)
     }
 
+    /// `remove_held`, only if `name` itself is not a directory (a
+    /// symbolic link is removed as itself): IsDirectory if it is, and
+    /// nothing removed - checked by the service in the same request
+    /// (fs-small-1, protocol::REMOVE_FILE). libc's unlink.
+    pub fn remove_file_held(&self, name: &str) -> Result<(), FileError> {
+        self.remove_with(name, protocol::REMOVE_FILE)
+    }
+
+    /// `remove_held`, only if `name` is a directory: NotDirectory if not
+    /// (protocol::REMOVE_DIRECTORY). libc's rmdir.
+    pub fn remove_directory_held(&self, name: &str) -> Result<(), FileError> {
+        self.remove_with(name, protocol::REMOVE_DIRECTORY)
+    }
+
     fn remove_with(&self, name: &str, number: u64) -> Result<(), FileError> {
         let (_, _, mount) = self.route(name);
         if mount {

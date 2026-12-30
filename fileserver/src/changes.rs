@@ -608,6 +608,10 @@ impl<S: Store> Store for Marked<S> {
     fn stat_all(&mut self, path: &str, follow: bool) -> Result<StatAll, Status> {
         self.inner.stat_all(path, follow)
     }
+    // A read: nothing marked, as `read` and `stat_all` mark nothing.
+    fn stat_first(&mut self, path: &str, out: &mut [u8]) -> Result<(StatAll, Option<usize>), Status> {
+        self.inner.stat_first(path, out)
+    }
     fn set_mode(&mut self, path: &str, mode: u16) -> Result<(), Status> {
         self.mark(path);
         let held = self.inner.holds_changes();

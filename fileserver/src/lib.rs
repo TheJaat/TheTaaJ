@@ -591,6 +591,25 @@ pub mod protocol {
     /// directory's fsync. A file service from before treats it as a plain
     /// removal, committed at once.
     pub const REMOVE_COMMIT: u64 = 2;
+    /// REMOVE's `number` bit 4 (fs-small-1): only if `name` is not a
+    /// directory - IsDirectory if it is, nothing removed: unlink's
+    /// check, made in the same request as the removal, so a directory put
+    /// there between a look and the removal is never taken. A symbolic
+    /// link is itself, as unlink says. With REMOVE_COMMIT or without; not
+    /// with REMOVE_DIRECTORY (BadRequest), nor with REMOVE_WIPED (which
+    /// is the number 1 alone, a file only already).
+    pub const REMOVE_FILE: u64 = 4;
+    /// REMOVE's `number` bit 8 (fs-small-1): only if `name` is a
+    /// directory - NotDirectory if not, nothing removed: rmdir's check,
+    /// as REMOVE_FILE's.
+    pub const REMOVE_DIRECTORY: u64 = 8;
+    /// Whether REMOVE's `number` asks the removal held where the service
+    /// keeps an intent log (`writeback::judge_logged`): no bit but
+    /// REMOVE_FILE or REMOVE_DIRECTORY - not on the disk first
+    /// (REMOVE_COMMIT), not wiped (REMOVE_WIPED).
+    pub fn remove_held(number: u64) -> bool {
+        number & !(REMOVE_FILE | REMOVE_DIRECTORY) == 0
+    }
     /// Removed; the wipe owed, under way.
     pub const WIPE_OWED: u8 = 0;
     /// Removed and the wipe owed, but another name of the file or a
@@ -1604,6 +1623,35 @@ pub fn put_stat(out: &mut [u8], all: &StatAll) -> usize {
     protocol::STAT_SIZE
 }
 
+/// `Store::stat_all` from the store's single looks: `stat`, `stamp`,
+/// `time`, `metadata` and `identity`, in that order, as STAT made them.
+fn stat_all_parts<S: Store + ?Sized>(store: &mut S, path: &str, follow: bool) -> Result<StatAll, Status> {
+    let (kind, size) = store.stat(path)?;
+    if kind == Kind::Symlink && follow {
+        return Err(Status::Link);
+    }
+    let stamp = store.stamp(path)?;
+    let time = store.time(path)?;
+    let meta = store.metadata(path)?;
+    let file = store.identity(path).unwrap_or(0);
+    Ok(StatAll { kind, size, stamp, time, meta, file })
+}
+
+/// `Store::stat_first` as two requests' work: `stat_all`, then - for a
+/// plain file of 1 to `out.len()` bytes - `read` of all of it.
+pub(crate) fn stat_then_read<S: Store + ?Sized>(store: &mut S, path: &str, out: &mut [u8]) -> Result<(StatAll, Option<usize>), Status> {
+    let all = store.stat_all(path, false)?;
+    if all.kind != Kind::File || all.size == 0 || all.size > out.len() as u64 {
+        return Ok((all, None));
+    }
+    let size = all.size as usize;
+    let first = match store.read(path, 0, &mut out[..size]) {
+        Ok(n) if n == size => Some(n),
+        _ => None,
+    };
+    Ok((all, first))
+}
+
 /// What a STAT answers (`Store::stat_all`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatAll {
@@ -1742,16 +1790,19 @@ pub trait Store {
     /// one look says the same with one (`DiskStore`: one path walk, not
     /// four - smallfiles-2, J115).
     fn stat_all(&mut self, path: &str, follow: bool) -> Result<StatAll, Status> {
-        let (kind, size) = self.stat(path)?;
-        if kind == Kind::Symlink && follow {
-            return Err(Status::Link);
-        }
-        let stamp = self.stamp(path)?;
-        let time = self.time(path)?;
-        let meta = self.metadata(path)?;
-        let file = self.identity(path).unwrap_or(0);
-        Ok(StatAll { kind, size, stamp, time, meta, file })
+        stat_all_parts(self, path, follow)
     }
+    /// STAT's answer for `path` itself (`stat_all` not following a last
+    /// symbolic link), and for a plain file of 1 to `out.len()` bytes its
+    /// whole contents read into `out`: Some of its size, None if it was
+    /// not read whole (or is not such a file) - OPEN with open::FIRST
+    /// (fs-small-1). A store that can find both with one look says the
+    /// same with one (`DiskStore`: one path walk, not two).
+    fn stat_first(&mut self, path: &str, out: &mut [u8]) -> Result<(StatAll, Option<usize>), Status> {
+        stat_then_read(self, path, out)
+    }
+    /// What `stat_all` asks of every store that has no one look of its
+    /// own: here only as `stat_all`'s parts.
     /// Sets the mode (CHMOD). A store that keeps none: yes, forgotten -
     /// a program that sets a mode on /tmp should not fail for it.
     fn set_mode(&mut self, path: &str, _mode: u16) -> Result<(), Status> {
@@ -2758,7 +2809,25 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         protocol::WRITE_WHOLE => Ok(put_number(out, store.write_whole(name, request.data)?)),
         protocol::TRUNCATE => store.truncate(name, request.number).map(|()| 0),
         protocol::REMOVE if request.number == protocol::REMOVE_WIPED => remove_wiped(store, name, out),
-        protocol::REMOVE => store.remove(name).map(|()| 0),
+        protocol::REMOVE => {
+            // unlink's and rmdir's checks (fs-small-1): what `name` is
+            // itself - a symbolic link a link - looked at in the same
+            // request as its removal.
+            let only = request.number & (protocol::REMOVE_FILE | protocol::REMOVE_DIRECTORY);
+            if only == protocol::REMOVE_FILE | protocol::REMOVE_DIRECTORY {
+                return Err(Status::BadRequest);
+            }
+            if only != 0 {
+                let directory = store.stat(name)?.0 == Kind::Directory;
+                if only == protocol::REMOVE_FILE && directory {
+                    return Err(Status::IsDirectory);
+                }
+                if only == protocol::REMOVE_DIRECTORY && !directory {
+                    return Err(Status::NotDirectory);
+                }
+            }
+            store.remove(name).map(|()| 0)
+        }
         protocol::STAT => {
             // `stat`, not `lstat`: the client follows the link (J77).
             let all = store.stat_all(name, request.number & protocol::STAT_FOLLOW != 0)?;
@@ -3219,6 +3288,67 @@ mod tests {
         let mut device = MemDevice::new(256);
         format_volume(&mut device, 256).unwrap();
         writes_from_memory(&mut DiskStore::mount(device).unwrap());
+    }
+
+    /// fs-small-1: REMOVE_FILE and REMOVE_DIRECTORY look at what the name
+    /// is in the removal's own request: the wrong kind is refused and
+    /// nothing removed; the right one removed as a plain REMOVE would.
+    fn removes_only_the_kind_asked(store: &mut impl Store, links: bool) {
+        let rw = Access::ReadWrite;
+        let remove = |store: &mut _, name: &str, number: u64| ask_number(store, rw, protocol::REMOVE, name, number, &[]).0;
+        assert_eq!(ask(store, rw, protocol::MKDIR, "d", &[]).0, Status::Ok);
+        assert_eq!(ask(store, rw, protocol::WRITE, "f", b"x").0, Status::Ok);
+        assert_eq!(ask(store, rw, protocol::WRITE, "d/g", b"y").0, Status::Ok);
+        let file = protocol::REMOVE_FILE;
+        let directory = protocol::REMOVE_DIRECTORY;
+        assert_eq!(remove(store, "d", file), Status::IsDirectory, "unlink of a directory");
+        assert_eq!(remove(store, "d", file | protocol::REMOVE_COMMIT), Status::IsDirectory);
+        assert_eq!(remove(store, "f", directory), Status::NotDirectory, "rmdir of a file");
+        assert_eq!(remove(store, "f", file | directory), Status::BadRequest, "both");
+        assert_eq!(remove(store, "none", file), Status::NotFound);
+        assert_eq!(remove(store, "none", directory), Status::NotFound);
+        assert_eq!(remove(store, "f/x", file), store.stat("f/x").map(|_| ()).unwrap_err(), "through a file: as a look says");
+        assert_eq!(ask(store, rw, STAT, "d", &[]).0, Status::Ok, "the directory still there");
+        assert_eq!(ask(store, rw, STAT, "f", &[]).0, Status::Ok, "the file still there");
+        assert_eq!(remove(store, "d", directory), Status::NotEmpty, "a directory with a file in it, as ever");
+        assert_eq!(ask_number(store, Access::ReadOnly, protocol::REMOVE, "d/g", file, &[]).0, Status::ReadOnly);
+        assert_eq!(remove(store, "d/g", file), Status::Ok);
+        assert_eq!(remove(store, "d", directory | protocol::REMOVE_COMMIT), Status::Ok);
+        assert_eq!(remove(store, "f", file), Status::Ok);
+        assert_eq!(ask(store, rw, STAT, "f", &[]).0, Status::NotFound);
+        assert_eq!(ask(store, rw, STAT, "d", &[]).0, Status::NotFound);
+        if links {
+            // A symbolic link is itself: unlink's, even one to a
+            // directory; never rmdir's.
+            assert_eq!(ask(store, rw, protocol::MKDIR, "e", &[]).0, Status::Ok);
+            assert_eq!(ask(store, rw, protocol::SYMLINK, "l", b"e").0, Status::Ok);
+            assert_eq!(remove(store, "l", directory), Status::NotDirectory);
+            assert_eq!(remove(store, "l", file), Status::Ok);
+            assert_eq!(ask(store, rw, STAT, "e", &[]).0, Status::Ok, "what it led to stays");
+        }
+    }
+
+    #[test]
+    fn removes_only_the_kind_asked_in_memory() {
+        removes_only_the_kind_asked(&mut RamStore::new(), false);
+    }
+
+    #[test]
+    fn removes_only_the_kind_asked_on_disk() {
+        let mut device = MemDevice::new(256);
+        format_volume(&mut device, 256).unwrap();
+        removes_only_the_kind_asked(&mut DiskStore::mount(device).unwrap(), true);
+    }
+
+    #[test]
+    fn only_plain_and_kind_checked_removals_may_be_held() {
+        assert!(protocol::remove_held(0));
+        assert!(protocol::remove_held(protocol::REMOVE_FILE));
+        assert!(protocol::remove_held(protocol::REMOVE_DIRECTORY));
+        assert!(!protocol::remove_held(protocol::REMOVE_COMMIT));
+        assert!(!protocol::remove_held(protocol::REMOVE_COMMIT | protocol::REMOVE_FILE));
+        assert!(!protocol::remove_held(protocol::REMOVE_WIPED));
+        assert!(!protocol::remove_held(16));
     }
 
     #[test]

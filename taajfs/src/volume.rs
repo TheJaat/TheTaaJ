@@ -7418,6 +7418,42 @@ impl<D: BlockDevice> Volume<D> {
                 ((entry.inode, entry.check), entry.kind, number)
             }
         };
+        self.metadata_at(pointer, kind, number)
+    }
+
+    /// `metadata` of `path`, and - for a plain file of 1 to `out.len()`
+    /// bytes - the whole file read into `out` (Some of its size; None if
+    /// it was not read whole): one walk of the path for both, where
+    /// `metadata` then `lookup` and `read_at` walked it twice
+    /// (fs-small-1: the file service's OPEN with FIRST). The read is
+    /// `read_at`'s, of the file the metadata describes.
+    pub fn metadata_and_first(&mut self, path: &str, out: &mut [u8]) -> Result<(Metadata, Option<usize>)> {
+        let root = self.root();
+        let names = components(path)?;
+        let Some((leaf, dirs)) = names.split_last() else {
+            return Ok((self.metadata_in_tree(root, path)?, None));
+        };
+        let firsts = self.descend_from(root, dirs)?;
+        let named = self.find_in(firsts[dirs.len()], leaf)?.ok_or(Error::NotFound)?;
+        let number = if named.kind == TYPE_LINKED { named.inode } else { 0 };
+        let entry = self.resolve(root, named)?;
+        let found = self.metadata_at((entry.inode, entry.check), entry.kind, number)?;
+        let size = found.size;
+        if entry.kind != TYPE_FILE || size == 0 || size > out.len() as u64 {
+            return Ok((found, None));
+        }
+        let size = size as usize;
+        let file = FileInfo::from(&entry).in_directory(dirs);
+        let first = match self.read_at(&file, 0, &mut out[..size]) {
+            Ok(n) if n == size => Some(n),
+            _ => None,
+        };
+        Ok((found, first))
+    }
+
+    /// What the file or directory at `pointer` (of `kind`) is, `number`
+    /// its name's (`metadata`).
+    fn metadata_at(&self, pointer: Ptr, kind: u32, number: u32) -> Result<Metadata> {
         // The number is the name's, not the block's: set on what the
         // cache keeps by block (`NameCache`) as it is handed out, never
         // kept with it.

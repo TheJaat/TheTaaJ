@@ -250,7 +250,9 @@ impl Log {
         head.extend_from_slice(&path_length.to_le_bytes());
         head.extend_from_slice(&data_length.to_le_bytes());
         head.extend_from_slice(path.as_bytes());
-        if !self.memory.write(at, &head) || !self.memory.write(at + head.len() as u64, data) {
+        // No bytes (a REMOVE's, a TRUNCATE's): no second write - a system
+        // call each in the service (fs-small-1).
+        if !self.memory.write(at, &head) || !(data.is_empty() || self.memory.write(at + head.len() as u64, data)) {
             // As a header that cannot be written: unreadable, if it can be.
             self.broken = true;
             let _ = self.memory.write(0, &[0u8; 8]);
