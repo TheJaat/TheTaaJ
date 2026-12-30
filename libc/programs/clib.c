@@ -1004,6 +1004,45 @@ static void shared_reads(void)
     check(unlink(name) == 0 && unlink("shared-link") == 0 && unlink("shared-empty") == 0, "shared reads: the files removed");
 }
 
+/* fs-meta-1: a writer's stat answered from its own writes' answers, and
+ * a small file read whole from its open's answer - each still the truth
+ * after a rename, another writer, a size at the limit and past it. */
+static void meta_answers(void)
+{
+    struct stat st, fst;
+    int w = open("meta-a", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(w >= 0 && write(w, "0123456789", 10) == 10 && stat("meta-a", &st) == 0 && st.st_size == 10, "meta: a writer's stat after its write");
+    check(write(w, "abcde", 5) == 5 && stat("meta-a", &st) == 0 && st.st_size == 15, "meta: and after its next");
+    check(fstat(w, &fst) == 0 && fst.st_mtime == st.st_mtime && fst.st_ino == st.st_ino, "meta: the same time and file as fstat says");
+    check(rename("meta-a", "meta-b") == 0 && write(w, "XYZWV", 5) == 5, "meta: renamed while open, written again");
+    check(stat("meta-a", &st) == -1 && errno == ENOENT, "meta: the old name is gone");
+    check(stat("meta-b", &st) == 0 && st.st_size == 20, "meta: the new name has every write");
+    int other = open("meta-b", O_WRONLY | O_APPEND);
+    check(other >= 0 && write(other, "!", 1) == 1 && stat("meta-b", &st) == 0 && st.st_size == 21, "meta: another writer's write is seen");
+    check(write(w, "q", 1) == 1 && stat("meta-b", &st) == 0 && st.st_size == 21, "meta: a write in place keeps the size");
+    if (other >= 0)
+        close(other);
+    if (w >= 0)
+        close(w);
+
+    static char page[4097], got[4097];
+    for (size_t i = 0; i < sizeof page; i++)
+        page[i] = (char)('a' + i % 23);
+    for (size_t size = 4095; size <= 4097; size++) {
+        int f = open("meta-page", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        check(f >= 0 && write(f, page, size) == (ssize_t)size && close(f) == 0, "meta: a file near a page written");
+        int r = open("meta-page", O_RDONLY);
+        memset(got, 0, sizeof got);
+        check(r >= 0 && read(r, got, sizeof got) == (ssize_t)size && memcmp(got, page, size) == 0 && read(r, got, 1) == 0, "meta: read whole, then its end");
+        int c = open("meta-page", O_WRONLY);
+        check(c >= 0 && pwrite(c, "#", 1, 7) == 1 && close(c) == 0, "meta: changed through another descriptor");
+        check(pread(r, got, 2, 7) == 2 && got[0] == '#', "meta: the change is seen by the open reader");
+        if (r >= 0)
+            close(r);
+    }
+    check(unlink("meta-b") == 0 && unlink("meta-page") == 0, "meta: the files removed");
+}
+
 /* ---- what C++'s library needs ---- */
 
 static int constructed;
@@ -8075,6 +8114,7 @@ int main(int argc, char **argv)
     timers();
     files();
     shared_reads();
+    meta_answers();
     attributes();
     unlinking_links();
     queries();

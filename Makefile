@@ -909,7 +909,11 @@ EXPECT_ASKOFF = ^askoff: init said: error: switching off is not asked on this ch
 EXPECT_KEEPER = ^init is starting again;\[init\] asked to start again: ending;\[keeper\] init ended \(code 0\) - starting it again;\[init\] started again: taking back what the last one kept;\[init\] adopted, still running: registry .*shell;^shell running
 # An open file and a watch outlive the file service (K146): it dies, is
 # started again, takes them back from its hold, and serves them.
-EXPECT_SURVIVE = ^survive: the file service died, and was started again;\[fs\] taken back from the last one: [1-9][0-9]* open files and directories, [1-9][0-9]* watches;^survive: the open file was read through the same handle: kept;^survive: 100 open files renamed at once were kept as they became: kept;^survive: the open files moved before it were kept as they became: kept;^survive: the watch heard of survive/new
+# boot64-test's only (etc/fs-hold-removes on its disk, fs-meta-1): survive's
+# removal, held, made again from the intent log after the file service's
+# crash.
+EXPECT_HELD_REMOVE = \[fs\] a removal held however little is free \(etc/fs-hold-removes is there\);\[fs\] made again from the last one's intent log: [1-9][0-9]* changes it answered, [1-9][0-9]* of them removals
+EXPECT_SURVIVE = ^survive: the file service died, and was started again;\[fs\] made again from the last one's intent log: [1-9][0-9]* changes it answered, [0-9]* of them removals;\[fs\] taken back from the last one: [1-9][0-9]* open files and directories, [1-9][0-9]* watches;^survive: a file written just before it was as answered, and one removed was gone: kept;^survive: the open file was read through the same handle: kept;^survive: 100 open files renamed at once were kept as they became: kept;^survive: the open files moved before it were kept as they became: kept;^survive: the watch heard of survive/new
 # The machine's settings (K150), set, read and listed; and the audit log
 # (K113): init's stopping dev when asked, and the names setting was given.
 EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.zone=utc;^utc\s*$$;^time.zone=utc;\[audit\] ready;^[0-9]+ [0-9]+ init: stopped dev, when asked;^[0-9]+ [0-9]+ registry: shell gave setting: settings=settings.change settings.admin swap\s*$$
@@ -2416,8 +2420,13 @@ boot64-test boot64-uefi-test intremap64-test: CPRIMES_LIMIT = $(CPRIMES_LIMIT_X8
 boot64-test: iso64 cprogs64 tfstool-rs | smp64-test
 	@echo "Booting the 64-bit kernel headless via BIOS (serial log: $(SERIAL64_LOG))..."
 	$(call make-test-disk,$(SERIAL64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
+	@# A removal held as unlink's is however little is free (fs-meta-1):
+	@# survive's is then made again from the intent log after the file
+	@# service's crash - the one boot that does, as no test disk has the
+	@# 64 MiB free a held removal otherwise needs.
+	@printf 'test\n' > $(SERIAL64_LOG).disk.hold && $(TFSTOOL_RS) put $(SERIAL64_LOG).disk etc/fs-hold-removes $(SERIAL64_LOG).disk.hold > /dev/null && rm -f $(SERIAL64_LOG).disk.hold
 	@DISK=$(SERIAL64_LOG).disk KEYS="$(TEST_KEYS)" $(KERNEL64_DIR)/scripts/qemu-boot.sh $(ISO64_IMG) $(SERIAL64_LOG)
-	@DISK=$(SERIAL64_LOG).disk TFSTOOL=$(TFSTOOL_RS) CWORDS_HOST=$(CWORDS_HOST) CWORDS_TAAJ=$(C_BIN)/cwords CPRIMES_HOST=$(CPRIMES_HOST) CPRIMES_LIMIT=$(CPRIMES_LIMIT) TYPED="$(TEST_TYPED)" EXPECT="$(TEST_EXPECT)" SCREEN_MAX_INK=700 CHECK_REFINE=1 \
+	@DISK=$(SERIAL64_LOG).disk TFSTOOL=$(TFSTOOL_RS) CWORDS_HOST=$(CWORDS_HOST) CWORDS_TAAJ=$(C_BIN)/cwords CPRIMES_HOST=$(CPRIMES_HOST) CPRIMES_LIMIT=$(CPRIMES_LIMIT) TYPED="$(TEST_TYPED)" EXPECT="$(TEST_EXPECT);$(EXPECT_HELD_REMOVE)" SCREEN_MAX_INK=700 CHECK_REFINE=1 \
 	    $(KERNEL64_DIR)/scripts/check-boot.sh $(SERIAL64_LOG) BIOS
 	@echo "boot64-test passed"
 

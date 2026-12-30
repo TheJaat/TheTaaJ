@@ -1162,6 +1162,15 @@ impl Shared {
         let page_size = self.page;
         let file = &mut self.files[index];
         let mut bytes = alloc::vec![0u8; page_size as usize];
+        // A page taken is the kernel's no more: its write marked in the
+        // intent log (fs-meta-1) before any is taken, so a service that
+        // dies between the two leaves the log dirty - owed, never lost
+        // unsaid.
+        if let Some(generation) = store.committed_generation() {
+            if let Some(log) = store.intents() {
+                log.dirty(generation);
+            }
+        }
         let mut from = 0;
         while from < file.pages {
             let (take, sent) = kernel.take_dirty(file.object, from * page_size, &mut bytes);

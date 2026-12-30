@@ -61,6 +61,7 @@ pub mod rings;
 pub mod save;
 pub mod unlock;
 pub mod watch;
+pub mod intent;
 pub mod writeback;
 
 pub use dev::DevStore;
@@ -128,7 +129,10 @@ pub mod protocol {
     /// for means the end of the file.
     pub const READ: u8 = LONG + 2;
     /// Writes the data at `number` (an offset, or APPEND), creating the
-    /// file if needed. Payload: the new size, u64 LE.
+    /// file if needed. Payload: the new size, u64 LE - and from fs-meta-1
+    /// on, after it, the rest of the file's STAT answer as it is after
+    /// the write (the whole is a STAT payload, whose first word is the
+    /// size): a writer keeps it as its answer to a STAT of the file.
     pub const WRITE: u8 = LONG + 3;
     /// Sets the size to `number`, creating the file if needed; growing
     /// fills with zeros.
@@ -257,7 +261,7 @@ pub mod protocol {
         /// flag (BadRequest): the client may then look first itself.
         pub const NOFOLLOW: u64 = 128;
         /// Every flag there is; others are a bad request.
-        pub const ALL: u64 = READ | WRITE | DIRECTORY | CREATE | EXCLUSIVE | TRUNCATE | VIEW | NOFOLLOW;
+        pub const ALL: u64 = READ | WRITE | DIRECTORY | CREATE | EXCLUSIVE | TRUNCATE | VIEW | NOFOLLOW | FIRST;
         /// The client will ask the opened channel some requests marked
         /// `protocol::HERE`, to be answered on that channel itself
         /// (j115-13). Not about what is opened, so not in ALL: only the
@@ -284,6 +288,15 @@ pub mod protocol {
         /// so not held to TWIN's three quarters of the open-files table:
         /// refused Busy only where an open is, at OPEN_MAX. Not in ALL.
         pub const SOCKETS: u64 = 1024;
+        /// The answer carries, after the STAT, the whole file if it is a
+        /// plain file of at most FIRST_MAX bytes opened only to read, not
+        /// through a user's view (fs-meta-1): nothing more otherwise. A
+        /// client whose kept answers (J115) say the file is unchanged
+        /// reads from it with no message. A service from before refuses
+        /// the flag (BadRequest), and is asked again without it.
+        pub const FIRST: u64 = 2048;
+        /// The most bytes FIRST carries: a page.
+        pub const FIRST_MAX: u64 = 4096;
     }
 
     /// A request's first byte with this bit set (j115-13): answer it on
@@ -567,6 +580,16 @@ pub mod protocol {
     /// the client says the file was not wiped. Not a directory
     /// (IsDirectory), nor a file open (Busy: its reader keeps its bytes).
     pub const REMOVE_WIPED: u64 = 1;
+    /// REMOVE's `number` 2 (fs-meta-1): on the disk before its answer,
+    /// as every change but a plain write was - a program's ordering step
+    /// (a record removed before what it vouched for, a lock file let
+    /// go). Without it, where the file service keeps an intent log, a
+    /// removal is held as a write is: answered at once, on the disk at
+    /// the next commit (at most 50 ms, or the next fsync or other change),
+    /// as POSIX and Linux promise no more of unlink until the
+    /// directory's fsync. A file service from before treats it as a plain
+    /// removal, committed at once.
+    pub const REMOVE_COMMIT: u64 = 2;
     /// Removed; the wipe owed, under way.
     pub const WIPE_OWED: u8 = 0;
     /// Removed and the wipe owed, but another name of the file or a
@@ -1567,6 +1590,18 @@ pub fn valid_path(path: &str) -> bool {
     valid_directory(path) && names(path).next().is_some()
 }
 
+/// A STAT answer's payload for `all` into `out` (at least
+/// `protocol::STAT_SIZE` bytes): its length.
+pub fn put_stat(out: &mut [u8], all: &StatAll) -> usize {
+    out[..8].copy_from_slice(&all.size.to_le_bytes());
+    out[8] = all.kind as u8;
+    out[9..17].copy_from_slice(&all.stamp.to_le_bytes());
+    out[17..25].copy_from_slice(&all.time.to_le_bytes());
+    all.meta.write(&mut out[25..protocol::STAT_SIZE_META]);
+    out[protocol::STAT_SIZE_META..protocol::STAT_SIZE].copy_from_slice(&all.file.to_le_bytes());
+    protocol::STAT_SIZE
+}
+
 /// What a STAT answers (`Store::stat_all`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatAll {
@@ -1906,6 +1941,15 @@ pub trait Store {
     fn committed_generation(&self) -> Option<u64> {
         None
     }
+    /// The intent log its changes are logged in (fs-meta-1, `intent`),
+    /// if it keeps one: `changes::Marked`'s.
+    fn intents(&mut self) -> Option<&mut intent::Log> {
+        None
+    }
+    /// The intent log to log its changes in from now on: kept only by a
+    /// store that keeps one (`changes::Marked`, over a store with commit
+    /// numbers).
+    fn set_intents(&mut self, _log: Option<intent::Log>) {}
     /// Reads of the store's block cache so far, if it has one: from
     /// memory, and from the disk (the file service's times).
     fn cache_counts(&self) -> Option<(u64, u64)> {
@@ -2699,7 +2743,16 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             Ok(listing.length())
         }
         protocol::READ => store.read(name, request.number, out),
-        protocol::WRITE => Ok(put_number(out, store.write(name, request.number, request.data)?)),
+        // The file's STAT after it (fs-meta-1): its first word is the new
+        // size, all a client from before reads; a writer keeps the rest
+        // as its answer to a STAT of the file (`changes::write_tag`).
+        protocol::WRITE => {
+            let size = store.write(name, request.number, request.data)?;
+            Ok(match store.stat_all(name, false) {
+                Ok(all) if all.size == size => put_stat(out, &all),
+                _ => put_number(out, size),
+            })
+        }
         protocol::WRITE_WHOLE => Ok(put_number(out, store.write_whole(name, request.data)?)),
         protocol::TRUNCATE => store.truncate(name, request.number).map(|()| 0),
         protocol::REMOVE if request.number == protocol::REMOVE_WIPED => remove_wiped(store, name, out),
@@ -2707,13 +2760,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         protocol::STAT => {
             // `stat`, not `lstat`: the client follows the link (J77).
             let all = store.stat_all(name, request.number == protocol::STAT_FOLLOW)?;
-            out[8] = all.kind as u8;
-            out[9..17].copy_from_slice(&all.stamp.to_le_bytes());
-            out[17..25].copy_from_slice(&all.time.to_le_bytes());
-            all.meta.write(&mut out[25..protocol::STAT_SIZE_META]);
-            out[protocol::STAT_SIZE_META..protocol::STAT_SIZE].copy_from_slice(&all.file.to_le_bytes());
-            put_number(out, all.size);
-            Ok(protocol::STAT_SIZE)
+            Ok(put_stat(out, &all))
         }
         protocol::CHMOD if request.number <= 0o7777 => store.set_mode(name, request.number as u16).map(|()| 0),
         protocol::CHOWN => store.set_owner(name, request.number as u32, (request.number >> 32) as u32).map(|()| 0),

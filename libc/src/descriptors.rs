@@ -1446,7 +1446,9 @@ pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_in
         Ok(_) => {}
         Err(error) => return fail(reason(error)),
     }
-    match place.files.remove(&place.name) {
+    // POSIX's unlink: on the disk at the next commit, or the directory's
+    // fsync (fs-meta-1) - not before its answer.
+    match place.files.remove_held(&place.name) {
         Ok(()) => 0,
         Err(error) => fail(reason(error)),
     }
