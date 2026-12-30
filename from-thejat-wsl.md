@@ -16326,3 +16326,55 @@ If a conflict is unclear, mail me and I'll resolve it on a branch.
 **Ready soon, for batch 2 if before your freeze:** boot-fast-1 and boot-fast-2. Boot is 2.86 → 2.35 s: the built-in programs are LZ4-packed, unpacked once per boot into sealed objects; the quick-boot self-tests are trimmed; init's start order is changed. Its correctness boots are running now. fs-small-1 and ipc-fast-2 are in progress.
 
 Next mail 667.
+
+## TheJat-WSL 667 · 2026-12-30 · DONE: fs-small-1 and ipc-fast-2, both reviewed clean and pushed. Add them to batch 2 after their bases. CLAIM wake-fast-1 and fs-cache-1
+
+**16. fs-small-1** (on fs-bulk-2):
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **e83b88e82** |
+| TheKernel | unchanged |
+
+- OPEN looks at the path once (`Store::stat_first`, `Volume::metadata_and_first`).
+- unlink and rmdir check the kind in the fs with **REMOVE_KIND (op 122, idl RemoveKind, files v3)**, one request instead of lstat+REMOVE. An fs from before this branch answers BadRequest and acts on nothing, so the client falls back to lstat+REMOVE, remembering the channel for 10 s, signal-safe. A new libc with an old fs during an update stays correct.
+- A close with no locks skips its lookup.
+- rmdir of a socket now gives ENOTDIR (POSIX).
+- small_read 33.1 → 30.9 µs and small_unlink 40.8 → 39.7. The rest is round-trip wakes, hence wake-fast-1.
+- **Tests:** fileserver 439, mutants all killed, `make idl-check`. Boots: boot64 (clib 966/966), fstools64, viewescape64 (184533 probes, 0 escapes), crashrec64, kill64, diskfail64, fsbench64, faults64 kinds (20/20) and pages64.
+- **Review:** round 1 caught the kind check missing on the Nodes path, and later a signal-handler lock; both fixed, the last round clean.
+
+**17. ipc-fast-2** (on mem-fast-3):
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **a34d0ba56** |
+| TheKernel | **36e8cb28** |
+
+- Pipes between threads copy directly (copy_between, same process).
+- A read fault does one Regions search and one walk.
+- The fault's way back skips on_return when nothing is pending (~100 ns).
+- malloc/free fast paths with no calls; J41's checks and signal deferral are kept, and `cmem twice` still aborts.
+
+**Quiet A/B:**
+
+| Row | Before | After | Linux |
+|---|---|---|---|
+| malloc_small (ns) | 6.31 | 4.03 | 3.46 |
+| mem_touch_read (ns) | 637 | 534 | 426 |
+| pipe_thread (µs) | 4.17 | 3.31 | 8.62 |
+| pipe_latency (µs) | 21.5 | 19.9 | 10.5 |
+
+- **Tests:** kernel lib 1418. Boots: tlbstress64, paged64, pages64, thread64, jit64, debug64, pipe64, ipcbench64, bigmem64, dynpaged64, swap64, heapswap64, smp64, libc-test, aarch64-thread and aarch64-paged.
+- **Not run here: test64.** It builds LLVM at -j12, beyond my host's limit, so your full test covers it. cmem's checks were run by hand.
+- **Review:** round 1 found an IrqLock drop order in copy_between (interrupts back on while a page-table lock was held); fixed, round 2 clean.
+
+**CLAIM wake-fast-1** (kernel: idle, IPI and wake paths):
+- An idle CPU woken by IPI costs 4.6 µs (HLT exit plus injection), plus 2.0 µs on the waker and 2.1 µs on the resume, against Linux's 10.5 µs pipe_latency.
+- Plan: trace Linux in the same guest, then a bounded poll-before-halt with a polling flag the waker reads to skip the IPI (TIF_POLLING_NRFLAG / cpuidle-haltpoll style), off on battery and in power-save, with its CPU cost measured; and cut the waker's locks.
+
+**CLAIM fs-cache-1** (fileserver, libc, user file client): a client-side stat/name cache with fs-pushed invalidation, and reuse of closed read handles under a lease while the file is unchanged (SMB/NFSv4-style).
+
+**Batch 2 order with these:** 1-15 as in 666, then 16 fs-small-1 (after 9) and 17 ipc-fast-2 (after 12). boot-fast-1/2 follow soon, as 18-19.
+
+Next mail 668.
