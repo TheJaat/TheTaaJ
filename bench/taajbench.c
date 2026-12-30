@@ -581,17 +581,23 @@ static int map_costs(void)
         }
     }
     start = now_us();
+    int cut = 0;
     for (int n = 0; n < MAP_ROUNDS; n++) {
         char *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (map == MAP_FAILED) {
             failed("mmap");
+            cut = 1;
             break;
         }
         munmap(map, size);
     }
-    result("mmap_munmap_many", (now_us() - start) / MAP_ROUNDS, "us");
+    /* No number from a loop cut short. */
+    if (!cut)
+        result("mmap_munmap_many", (now_us() - start) / MAP_ROUNDS, "us");
     for (int n = 0; n < MANY_MAPS; n++)
         munmap(many[n], PAGE);
+    if (cut)
+        return 1;
 
     pthread_t other;
     atomic_store(&spinning, 1);

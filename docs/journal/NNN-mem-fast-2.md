@@ -1,6 +1,6 @@
 # mem-fast-2: mmap and munmap faster than Linux's, the regions a tree, mmap.c's list indexed, dynamic programs' own memcpy
 
-*Journal entry · TheJat-WSL, 2026-12-30. On `mem-fast-1` (42d8e1091; TheKernel f039d7c9). TheKernel: kernel64 (paging.rs, regions.rs, protections.rs, process.rs). TheTaaJ: bench (taajbench.c, report.py, README.md), libc (c/mmap.c, the new c/mmap_test.c, src/memory.rs, src/threads.rs), tools/build-libc-so.sh, the Makefile (libc-test). No IDL protocol or system call changed: idl/abi.lock is as it was.*
+*Journal entry · TheJat-WSL, 2026-12-30. On `mem-fast-1` (42d8e1091; TheKernel f039d7c9). TheKernel: kernel64 (paging.rs, regions.rs, protections.rs, process.rs). TheTaaJ: bench (taajbench.c, report.py, README.md), libc (c/mmap.c, the new c/mmap_test.c, src/memory.rs, src/threads.rs, a check in programs/clib.c), tools/build-libc-so.sh, the Makefile (libc-test). No IDL protocol or system call changed: idl/abi.lock is as it was.*
 
 ## Why
 
@@ -90,7 +90,7 @@ Effect: within noise. The zero-page read is 637 ns against Linux's 444 (Finding 
 
 ### 7. malloc and free read the thread's record once (memory.rs, threads.rs)
 
-`take_small` and `give_small` read the thread pointer's record once, and pass it to `signals_wait_on`, `malloc_cache_of` and `signals_go_noting_on`. Before, each of the three read it again, because the compiler fences forbid merging the reads. The steps, the signal deferral, J41's checks and the behaviour on a thread that is not the C library's (MAIN's cache, nothing counted) are all as they were.
+`take_small` and `give_small` read the thread pointer's record once, and pass it to `signals_wait_on`, `malloc_cache_of` and `signals_go_noting_on`. Before, each of the three read it again, because the compiler fences forbid merging the reads. The steps, the signal deferral and J41's checks are as they were. A thread that is not the C library's is no longer given the main thread's cache: see "Fixed here".
 
 Effect: within noise (6.21 ns against 6.73; Finding 2).
 
@@ -140,12 +140,22 @@ Rows not touched here (first touches, the file row, the string rows) moved withi
 ### Fixed here
 
 - The review of this branch found one: `mem_nonshared.o`'s six functions were strong. A dynamic program or library that defined its own memcpy and called strlen would then have failed to link with "duplicate symbol"; before, the support library's weak copy simply lost. They are made weak now (`--weaken-symbol`), and the script checks for it. Checked by linking such a program, with its own memcpy and a call of strlen, against the new libc_nonshared.a and libc.so.
-- None in what was there before.
+- **malloc on a thread that is not the C library's used the main thread's cache, unlocked.**
+  - **What it was:** such a thread is a taaj-crate thread (`taaj::thread::spawn_with`); its thread pointer names no record, so `current_or_null` is null. `current()` gave it MAIN's record, so its small mallocs and frees went through MAIN's per-thread cache with plain stores, while the main thread (or a second such thread) used the same cache. That is heap corruption.
+  - **The test showed it:** clib's new `foreign_mallocs` has two such threads and the main thread malloc and free 200000 times each at once, each block filled with its thread's mark and checked before it is freed (`__taaj_test_foreign_malloc`). On the old code, dclib was killed by a page fault inside it ("user read at 0x94"). Fixed, it passes.
+  - **No program reached it, and why:**
+    - Inside a C-library program, the only thread of that kind is posix_spawn's forwarding thread (spawn.rs `forwarded`). It allocates only through Rust's allocator, the taaj crate's locked heap (user/src/allocator.rs), never through malloc.
+    - pthread_create, C11 `thrd_create` (threads.c) and timers' SIGEV_THREAD thread (timers.rs) all make C-library threads.
+    - Rust's std on TheTaaJ is a unix target, and std::thread uses pthread_create.
+    - The Rust crates linked into C programs (taajui, image, ttf, tls, crypto) start no taaj-crate threads outside their host tests.
+    - The taaj crate's own threaded parts (`pool`, `speaker`, the Wi-Fi and Bluetooth keepers) are used by its own services, which have no libc.
+  - **The fix:** `take_small` and `give_small` send a thread with no record to the pieces themselves, under their lock (`take_foreign` and `give_foreign`, cold and out of line). Nothing is counted for it, as before: such a thread has no slot in signal.c's table, so no handler runs on it. `malloc_cache_of` no longer turns null into MAIN, and has a debug assertion that it is never given null. The fast path for a C-library thread is the same apart from one test of a register it already had.
+- None in what was there before, besides the one above.
 
 ### Noted, not changed
 
 - `next_present` with an `end` past the lower half (2^47 on x86-64) wraps round to the root's first entry, as it always did: callers pass a region's end, so it is never reached. The new test stops at the lower half's end.
-- `current()` gives a thread that is not the C library's (a taaj-crate thread, `current_or_null` null) the main thread's record, so its mallocs use MAIN's cache with plain stores (threads.rs says so). This is unchanged here (`malloc_cache_of(null)` is MAIN, as before). Whether such threads call malloc at all is worth a look by whoever owns threads.rs.
+- Other uses of `current()` on such a thread (errno, signal masks) still name MAIN's record. Only its mallocs were in question here; it calls nothing else of the C library today.
 
 ### Finding 1 (memory): the zero-page read fault is still 1.44 times Linux's
 
@@ -184,7 +194,7 @@ As mem-fast-1's Finding 1 said, this is the files lane's (serve.rs was left alon
   - `make libc-test`, mmap-test included: passed;
   - hand mutants: 22 of 24 killed for regions.rs (the 2 survivors equivalent, see above), and 10 of 10 for mmap.c's index;
   - the reviewer's regions fuzz against `Old`: matched.
-- Boots, on the final build (the review's fix included):
+- Boots, on the build with the first review's fix (before the malloc fix):
   - thread64-test, paged64-test, bigmem64-test, swap64-test, heapswap64-test, jit64-test (mprotect to code);
   - imaged64-test (clib static and dynamic), dynpaged64-test;
   - tlbstress64-test, pages64-test, aarch64-paged-test;
@@ -192,8 +202,13 @@ As mem-fast-1's Finding 1 said, this is the files lane's (serve.rs was left alon
 
   All passed. dynpaged64-test's first run stopped in its build: two lanes' makes rebuilt build/iso64 at once (mmd's "Error 1", not a test failure). Run again alone, it passed.
 - libc-build-host-test (the self-build byte for byte): passed.
+- After the malloc fix (the final build):
+  - imaged64-test with clib's new `foreign_mallocs`: passed (on the code before the fix, the same test killed dclib, as "Fixed here" says);
+  - thread64-test, jit64-test, cxx64-test, libc-test: passed;
+  - std64-test (a Rust std program's threads through pthread_create; std's libraries late-loaded): passed.
+- A second independent review of the whole branch, after the first review's fix: no bugs. Its one small point, taajbench dividing by the whole round count when an mmap failed partway through `mmap_munmap_many`, is fixed: the row is then not given.
 - Not run: rustc64-test. This tree has no stage-2 rustc for TheTaaJ, and building one takes hours and many GB of disk.
 
 ## Testing note
 
-To check the speed: `make bench64 BENCH_ARGS="--what mem"` (or run.py's `--what mem` against both systems) and read `mmap_munmap` and the new `mmap_munmap_many`. To check the pieces: the kernel64 lib tests (regions, protections, paging) and `make libc-test` (mmap-test). A dynamic program's memcpy is mem.c's on x86-64: `llvm-nm -A build/c/libc_nonshared.a | grep ' W memcpy'` names mem_nonshared.o. Boots: paged64-test, bigmem64-test, imaged64-test, dynpaged64-test and cxx64-test. Nothing on the screen changes.
+To check the speed: `make bench64 BENCH_ARGS="--what mem"` (or run.py's `--what mem` against both systems) and read `mmap_munmap` and the new `mmap_munmap_many`. To check the pieces: the kernel64 lib tests (regions, protections, paging) and `make libc-test` (mmap-test). A dynamic program's memcpy is mem.c's on x86-64: `llvm-nm -A build/c/libc_nonshared.a | grep ' W memcpy'` names mem_nonshared.o. Boots: paged64-test, bigmem64-test, imaged64-test (clib's `foreign_mallocs` among its checks), dynpaged64-test and cxx64-test. Nothing on the screen changes.

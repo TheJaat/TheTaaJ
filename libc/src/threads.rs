@@ -1118,11 +1118,13 @@ pub extern "C" fn __taaj_signals_wait_test(on: core::ffi::c_int) {
 /// with no lock - by this thread alone, and with no signal handler
 /// running on it meanwhile (memory.rs's `handlers_wait`). From
 /// `thread`, the running thread's `current_or_null`, read once by the
-/// caller (mem-fast-2, as `signals_wait_on`): null is `current`'s MAIN,
-/// as it was.
+/// caller (mem-fast-2, as `signals_wait_on`), never null: a thread
+/// that is not the C library's has no cache, and memory.rs takes from
+/// the pieces under their lock for it (`take_foreign`). It once had
+/// MAIN's - with the main thread using it too, unlocked.
 #[inline(always)]
 pub(crate) fn malloc_cache_of(thread: *mut Thread) -> *mut heap::pieces::Cache {
-    let thread = if thread.is_null() { MAIN.0.get() } else { thread };
+    debug_assert!(!thread.is_null(), "malloc_cache_of: a thread with no record has no cache");
     // SAFETY: the running thread's own record, alive while it runs.
     unsafe { &raw mut (*thread).cache }
 }

@@ -362,9 +362,18 @@ fn release_piece(piece: *mut u8) {
 /// async-signal-safe, but common - would find the cache half changed,
 /// or wait for the pieces' lock its own thread held. A signal that
 /// comes meanwhile is delivered as this ends.
+///
+/// A thread that is not the C library's (`current_or_null` null: the
+/// taaj crate's, as spawn.rs's `forwarded`) has no cache: it takes from
+/// the pieces under their lock (`take_foreign`). It once used the main
+/// thread's cache, with no lock, while the main thread did too
+/// (mem-fast-2; clib's `foreign_mallocs`).
 #[inline(always)]
 fn take_small(class: usize) -> *mut u8 {
     let thread = crate::threads::current_or_null();
+    if thread.is_null() {
+        return take_foreign(class);
+    }
     handlers_wait(thread);
     let cache = crate::threads::malloc_cache_of(thread);
     // SAFETY: this thread's own cache: nothing else uses it while this
@@ -413,9 +422,17 @@ unsafe fn refill(cache: *mut Cache, class: usize) -> *mut u8 {
 /// `block` is a block of `class` that take_small gave, not in use.
 ///
 /// As take_small, with no handler running meanwhile.
+///
+/// A thread that is not the C library's gives it to the pieces, under
+/// their lock (`give_foreign`), as take_small.
 #[inline(always)]
 unsafe fn give_small(block: *mut u8, class: usize) {
     let thread = crate::threads::current_or_null();
+    if thread.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { give_foreign(block) };
+        return;
+    }
     handlers_wait(thread);
     let cache = crate::threads::malloc_cache_of(thread);
     // SAFETY: this thread's own cache, as take_small's; the caller's
@@ -427,6 +444,29 @@ unsafe fn give_small(block: *mut u8, class: usize) {
         }
     }
     handlers_go(thread);
+}
+
+/// take_small on a thread that is not the C library's: a block from the
+/// pieces themselves, under their lock. No signal handler runs on such
+/// a thread (it has no slot in signal.c's table), so none is held off.
+#[cold]
+#[inline(never)]
+fn take_foreign(class: usize) -> *mut u8 {
+    with_pieces(|pieces| pieces.take(class, new_piece))
+}
+
+/// give_small on a thread that is not the C library's: the block back to
+/// its piece, under the pieces' lock; a piece left with none in use goes
+/// back to the heap.
+///
+/// # Safety
+/// As give_small's.
+#[cold]
+#[inline(never)]
+unsafe fn give_foreign(block: *mut u8) {
+    // SAFETY: the caller's promise: a block of the pieces', free, on no
+    // other list.
+    with_pieces(|pieces| unsafe { pieces.give(block, release_piece) });
 }
 
 /// give_small's half of a full cache back to the pieces, out of line.
@@ -865,4 +905,84 @@ pub unsafe extern "C" fn strdup(s: *const c_char) -> *mut c_char {
         unsafe { ptr::copy_nonoverlapping(s, copy, length + 1) };
     }
     copy
+}
+
+/// `__taaj_test_foreign_malloc(rounds)`, for clib's checks only
+/// (mem-fast-2): two threads that are not the C library's (the taaj
+/// crate's, as spawn.rs's `forwarded`: no record, `current_or_null`
+/// null) and the calling thread each malloc and free `rounds` times at
+/// once, each block filled with its own thread's mark and checked
+/// before it is freed. 0 if every block held only its mark; the number
+/// that did not, else. A block handed to two threads at once shows here,
+/// or as free's "freed twice".
+#[no_mangle]
+pub extern "C" fn __taaj_test_foreign_malloc(rounds: core::ffi::c_int) -> core::ffi::c_int {
+    let rounds = rounds.max(0) as u32;
+    let mut threads = [None, None];
+    for (seed, slot) in threads.iter_mut().enumerate() {
+        *slot = taaj::thread::spawn_with(64 * 1024, move || { foreign_hammer(seed as u32 + 1, rounds); }).ok();
+    }
+    let mut wrong = foreign_hammer(0, rounds);
+    for thread in threads {
+        match thread {
+            Some(thread) => thread.join(),
+            None => wrong += 1_000_000,
+        }
+    }
+    wrong += FOREIGN_WRONG.swap(0, Ordering::Relaxed);
+    wrong.min(i32::MAX as u32) as core::ffi::c_int
+}
+
+/// What `foreign_hammer`'s threads found wrong.
+static FOREIGN_WRONG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// One thread's part of `__taaj_test_foreign_malloc`: what it found
+/// wrong (the taaj threads add theirs to FOREIGN_WRONG too).
+fn foreign_hammer(seed: u32, rounds: u32) -> u32 {
+    const HELD: usize = 32;
+    let mut held = [(ptr::null_mut::<u8>(), 0usize); HELD];
+    let mut state = (0x9e37_79b9u32 ^ seed.wrapping_mul(0x85eb_ca6b)) | 1;
+    let mut wrong = 0;
+    let mark = |slot: usize| (seed as usize * 61 + slot) as u8 | 0x80;
+    let look = |block: *mut u8, size: usize, slot: usize| {
+        // SAFETY: `size` bytes this thread was given and has not freed.
+        let bytes = unsafe { core::slice::from_raw_parts(block, size) };
+        bytes.iter().filter(|&&b| b != mark(slot)).count() as u32
+    };
+    for _ in 0..rounds {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let slot = state as usize % HELD;
+        let (block, size) = held[slot];
+        if block.is_null() {
+            let size = 1 + (state >> 8) as usize % 200;
+            let block = malloc(size).cast::<u8>();
+            if block.is_null() {
+                wrong += 1;
+                continue;
+            }
+            // SAFETY: `size` bytes just given.
+            unsafe { ptr::write_bytes(block, mark(slot), size) };
+            held[slot] = (block, size);
+        } else {
+            wrong += look(block, size, slot);
+            // SAFETY: malloc's, not freed.
+            unsafe { free(block.cast()) };
+            held[slot] = (ptr::null_mut(), 0);
+        }
+    }
+    for (slot, &(block, size)) in held.iter().enumerate() {
+        if !block.is_null() {
+            wrong += look(block, size, slot);
+            // SAFETY: malloc's, not freed.
+            unsafe { free(block.cast()) };
+        }
+    }
+    if seed != 0 {
+        FOREIGN_WRONG.fetch_add(wrong, Ordering::Relaxed);
+        0
+    } else {
+        wrong
+    }
 }
