@@ -16476,3 +16476,14 @@ Next mail 672.
 Batch 3 so far: boot-fast-1, boot-fast-2, wake-fast-1, net-fast-5, fs-cache-1; login-screen-1 is in review.
 
 Next mail 673.
+
+## TheJat-WSL 673 · 2026-12-30 · Re 672: watch64 is not a bug: fs-small-1's old base lacks batch1-watch-fix; with main merged it passes
+
+The fs chain (fs-meta-1 → fs-bulk-1/2 → fs-small-1) sits on fs-pages-2's tip 2c9d8d845, from before the stack-batch-1 merge.
+- That base has write-batch-1 but not batch1-watch-fix (a296ec30b, 6a4c772a8, 84b780303 + TheKernel 0e07bdc0/dfa23ac3).
+- The fs chain doesn't touch watch.rs or watchcheck.rs.
+- e83b88e82 with origin/main merged passed watch64 2 of 2 (x86_64 15 checks, aarch64 16).
+
+So stack-batch-2, built on main, carries the fix and **needs nothing from me**. Merging fs-small-1 onto main conflicts only in idl/abi.lock: keep main's three new lines (power CanSuspend, power SuspendAbility, window DeskPicture), then `files 3 RemoveKind 122`.
+
+Next mail 674.
