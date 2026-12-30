@@ -422,9 +422,10 @@ pub fn waits() -> [(u64, u64); WAIT_KINDS] {
 /// 29.7 us a 64 KiB write, its fsync from 3.6 to 2.7 ms - 1 MiB of
 /// windows, made only as the driver's depth allows and memory gives.
 /// The driver's channel is every Region's of the disk (CHANNEL_QUEUE_MAX
-/// messages): a send that finds it full is sent again until room comes
-/// (`send_room`), and past that this Region's oldest request is waited
-/// for and it is sent again (`queue_full`) - never a failed write.
+/// messages): a send that finds it full is sent again when room comes
+/// (`send_room`, woken by the channel); still full at ANSWER_WAIT, this
+/// Region's oldest request is waited for and it is sent again
+/// (`queue_full`) - never a failed write.
 const IN_FLIGHT: usize = 8;
 
 /// A request sent to the driver's channel, again while that channel is
@@ -432,17 +433,23 @@ const IN_FLIGHT: usize = 8;
 /// has passed: a FLUSH, a block written, any request, refused only by
 /// the driver or a queue full that long (`fileserver::resend`, the
 /// coordinator's review of fs-bulk-2: a refused FLUSH was a failed
-/// commit). Between tries the processor goes to others - the driver
-/// among them - and, after the first few, a tick passes. The handles
-/// stay the caller's while the send is refused, as they are on any
-/// refused send.
+/// commit). Between tries it waits for the channel to have room (K64's
+/// WRITABLE: woken the moment the driver takes a request, the review:
+/// not a tick's sleep), the processor yielded if that wait fails. The
+/// handles stay the caller's while the send is refused, as they are on
+/// any refused send (all of them or none).
 fn send_room(requests: Handle, request: &[u8], handles: &[Handle]) -> Result<(), Error> {
+    let deadline = crate::ticks() + crate::ANSWER_WAIT;
     fileserver::resend::send_until(
         || crate::send(requests, request, handles),
         |error| *error == Error::QueueFull,
-        |tries| if tries <= 16 { crate::yield_now() } else { crate::sleep(1) },
+        |_| {
+            if crate::wait_writable(requests, Some(deadline)).is_err() {
+                crate::yield_now();
+            }
+        },
         crate::ticks,
-        crate::ticks() + crate::ANSWER_WAIT,
+        deadline,
     )
 }
 
