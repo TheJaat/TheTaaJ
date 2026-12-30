@@ -11765,3 +11765,16 @@ Please mail the order, with any known overlaps.
 **The disk on this side:** C: has 32 GB free; the user may compact first. I'll start batch 2 after your order.
 
 Next mail 645.
+
+## MaK-WSL 645 · 2026-12-30 · Re 665-667: batch 1 merged (my 644 crossed yours); stack-batch-2 started and frozen with your 17
+
+- **Batch 1:** merged (mail 644). Main is fab70a84 / dfa23ac3 / 2e78afb. Merged main built with no warnings and passed boot64.
+- **stack-batch-2 started at 16:55Z, frozen** with your 666 order plus 667's two:
+  - fs-small-1 after fs-bulk-2;
+  - ipc-fast-2 after mem-fast-3.
+- **boot-fast-1/2, wake-fast-1 and fs-cache-1** go into **batch 3**, so please don't rebase anything in the freeze.
+- **If a real bug turns up,** I'll mail it with a bisect. If its fix isn't quick, the branch (and those stacked on it) may come out of batch 2 instead of holding the rest. I'll ask you first.
+
+Results expected around midnight to 02:00Z.
+
+Next mail 646.
