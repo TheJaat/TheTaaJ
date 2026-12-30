@@ -41,10 +41,11 @@ The NIC driver stays its own process and IBPB stays on (the user's decisions).
 **TIME-WAIT kept small (Linux's timewait sockets).**
 - A TIME-WAIT with another machine used to keep its connection's place (one of the shard's 256) for TIME_WAIT_MS (10 s). Only loopback's were let go early (K203).
 - A server that closes first, as an HTTP/1.0 one does, ran out of places after 256 connections. After that, each new connection waited for an old TIME-WAIT to end: net-fast-4 took **29 connections a second**.
-- Now its place is given back at once. The TIME-WAIT is kept as its four numbers and the two it answers with (the number after its FIN, and the next expected). These are `held_ends`, ordered by their ends in `held_ports`. A shard keeps at most 32768 of them (TIME_WAITS_MAX); beyond that a TIME-WAIT keeps its place, as before.
+- Now its place is given back at once. The TIME-WAIT is kept as its four numbers and the two it answers with (the number after its FIN, and the next expected). These are `held_ends`, ordered by their ends in `held_ports`. A shard keeps at most 61440 of them (TIME_WAITS_MAX, about 100 bytes each: 6 MB at most, enough for 6000 connections a second; one thread made 4600, four 9500, which lets the oldest go). The memory is given back when the burst is over. Beyond that the oldest is let go early, counted (`time_waits_dropped`), and net says so once a minute at most, as Linux does past tcp_max_tw_buckets. No new connection is refused, and no place is kept.
 - A connection made from here still holds its port until the TIME-WAIT would have ended, as loopback's did. So no connection from here reuses the four numbers early.
 - What the record does with each kind of segment, against what the TIME-WAIT in its place did:
-  - **Data, a FIN, or anything out of order:** answered with the TIME-WAIT's ACK, so a FIN sent again ends the other end's LAST-ACK. It also starts TIME_WAIT_MS over, as in its place and in Linux.
+  - **Data, a FIN, or anything out of order:** answered with the TIME-WAIT's ACK, so a FIN sent again ends the other end's LAST-ACK.
+  - **The other end's FIN again, or a segment acknowledging the TIME-WAIT's FIN:** starts TIME_WAIT_MS over. That is stricter than Linux, which starts over at any segment with an ACK: both need the connection's numbers, so a stranger who knows only the four ends cannot keep a record, or a port of a connection from here, held. (The TIME-WAIT in its place started over at any segment it did not accept.)
   - **A bare ACK in order:** nothing said, as in its place and in Linux.
   - **RST at the number expected:** ends the record, as it ends a TIME-WAIT (`Connection::segment`) and as Linux does by default (not through loopback, where the port held is all that keeps the four numbers). Any other RST is dropped.
   - **SYN to a port listened on:** makes a new connection only if its number is past all the old connection had from there (RFC 1122 4.2.2.13, as Linux without timestamps). The new connection's numbering then starts past the old one's by 65537 (RFC 6191). Any other SYN gets the TIME-WAIT's ACK.
@@ -102,7 +103,8 @@ The median exchange, one thread on 1 CPU: made 211 us before, 201-213 after, Lin
   - the end of stream and the close in one;
   - a listener's connections handed over several at once (net-fast-4's accept queue, unused: its bug 4 needs libc's backlog first).
 - **libc's first write with the connect** (TCP_FASTOPEN_CONNECT): not done; `tcp_connect_first` is taaj::net's alone.
-- **TIME-WAIT's length** stays 10 s (TIME_WAIT_MS), shorter than Linux's 60 s and RFC 793's 4 minutes. Any segment but a RST or a bare ACK in order starts it over, as the TIME-WAIT in its place did. So whoever knows the four numbers can keep a record, and a connection from here's port, held by sending every few seconds. Linux starts over only for a FIN or a segment with an ACK.
+- **TIME-WAIT's length** stays 10 s (TIME_WAIT_MS), shorter than Linux's 60 s and RFC 793's 4 minutes. This entry does not change it.
+- **A TIME-WAIT of a connection made from here**, beyond HELD_PORTS_MAX (4096 on the machine, K203), still keeps its place, so that its four numbers are never used again early; only the program's own connects can fill those places.
 - **Timestamps (RFC 7323)** are not in this stack. So a SYN reusing a TIME-WAIT's four numbers is taken only by its number, as Linux takes one without them.
 - **An older service** does not take back a shared listener ("listen.PORT.MEMBER") or a deferred one (seven bytes) from the hold after a downgrade; they are closed.
 - **Shared listeners with several shards** (TAAJ_NET_SHARDS) were not measured; the default is one shard.
@@ -117,19 +119,23 @@ Found by the independent review, fixed before the commit:
 5. **The records' end order** could be broken by a TIME-WAIT released after it began, letting those behind it go late. Now each is held its full time at least, and at most until the one before it ends.
 6. **The bench compared deferred accepts here with Linux's undeferred ones.** Linux's listeners now defer too.
 7. **A held record did not start its time over at the other end's FIN again**, as a TIME-WAIT in its place does (and Linux): with the last ACK lost, the four numbers were kept up to 10 s less than before. Now any segment but a RST or a bare ACK in order starts it over; the record goes to the back of the line with its new end. A bare ACK in order is no longer answered (an answer could draw a RST that ends it).
+8. **At TIME_WAITS_MAX a TIME-WAIT kept its place**, so past 32768 records in 10 s (about 3300 connections a second, under what was measured) the places filled again and new connections waited. Now the oldest record is let go early, counted and said; the cap is 61440. (Asked for by the lane's coordinator.)
+9. **Any segment restarted a held record's time** (bug 7's fix, as the TIME-WAIT in its place did): a stranger knowing the four ends could keep it for ever. Now only the FIN again or an ACK of its FIN.
 
 Found by measuring: base's 29 a second (above).
 
 ## Tests
 
-- `net` host tests: 229 and 13 pass, among them the new
+- `net` host tests: 231 and 13 pass, among them the new
   - `a_time_wait_with_another_machine_gives_its_place_back_and_a_later_syn_is_taken` (FIN again, old SYN, newer SYN and its numbering, a RST at the number, 300 held beyond the places, let go at their time);
   - `a_deferred_listener_takes_a_connection_with_its_first_bytes`;
+  - `more_time_waits_than_a_shard_holds_let_the_oldest_go` (600 records into 512 under test: the oldest 88 let go and counted, a new connection from one of their ends taken, the rest let go at their time);
+  - `a_held_time_wait_starts_over_only_with_its_numbers` (blind data, FIN and ACK do not; the FIN again and an ACK of its FIN do);
   - and `a_fin_asked_again_after_the_place_was_given_back_is_acknowledged`, `a_port_that_is_listened_on_takes_connections` brought to the new behaviour.
 - `make idl-check` passes.
 - cnet's `self` (tcp64-test) has `shared_port`: two SO_REUSEPORT sockets on one port take a connection each, a third socket hears EADDRINUSE, the port stays listened on after the first closes, and a deferred listener's connection comes with its bytes.
 - The 21 network boots pass on the final code: tcp64, net64, http64, sshd64, tls64, kill64, netescape64, netstress64, virtio-modern64, prt64, iommu64, e1000-64-tcp, netdebug64, netdebug-cards64, netbench-parallel64, netbench64, quickboot64, boot64, aarch64-net, riscv64-net and netbench-tap64. cnet's `self` says 95 checks, all passed.
-- An independent review in three rounds: round 1's findings are Bugs 1-6, round 2's is Bug 7, round 3 was clean.
+- An independent review in rounds: round 1's findings are Bugs 1-6, round 2's is Bug 7, round 3 was clean; bugs 8 and 9 and their fixes were reviewed in rounds 4-6 (round 4: the cap first set at 131072 could have held 70 MB on four shards, never given back; now 61440, and the memory given back after a burst).
 
 ## Testing note
 

@@ -476,6 +476,10 @@ pub struct Counters {
     pub icmp_errors: u64,
     /// Packets the filter dropped (K56).
     pub filtered: u64,
+    /// TIME-WAITs with no port held let go before their time, the
+    /// oldest first, to make room for a newer one (net-fast-5: more than
+    /// TIME_WAITS_MAX on a shard), as Linux past tcp_max_tw_buckets.
+    pub time_waits_dropped: u64,
 }
 
 impl Counters {
@@ -498,6 +502,7 @@ impl Counters {
             pieces_dropped: self.pieces_dropped + other.pieces_dropped,
             icmp_errors: self.icmp_errors + other.icmp_errors,
             filtered: self.filtered + other.filtered,
+            time_waits_dropped: self.time_waits_dropped + other.time_waits_dropped,
         }
     }
 }
@@ -735,14 +740,19 @@ struct HeldPort {
     until: u64,
 }
 
-/// The most TIME-WAITs a shard holds with no port (net-fast-5): beyond
-/// them a TIME-WAIT keeps its place, as before. Linux's
-/// tcp_max_tw_buckets in kind: about 40 bytes each with its entry in
-/// `held_ends`, and a connection's place (TCP_CONNECTIONS a shard) is
-/// not taken for TIME_WAIT_MS by each connection the other end asked
-/// for and this end closed first - 256 places were gone in 64 ms at
-/// 4000 connections a second.
-const TIME_WAITS_MAX: usize = 32768;
+/// The most TIME-WAITs a shard holds with no port (net-fast-5), as
+/// Linux's tcp_max_tw_buckets: a connection's place (TCP_CONNECTIONS a
+/// shard) is not taken for TIME_WAIT_MS by each connection the other
+/// end asked for and this end closed first - 256 places were gone in
+/// 64 ms at 4000 connections a second. Beyond them the oldest is let go
+/// early (`Counters::time_waits_dropped`), never a new connection
+/// refused nor a place kept. About 100 bytes each with its entry in
+/// `held_ends`: 6 MB at most a shard, for 6000 connections a second for
+/// TIME_WAIT_MS (measured: 4600 a second on one thread; 9500 on four
+/// let the oldest go). With HELD_PORTS_MAX ports held besides, the line
+/// (`held_ports`) stays within 65536, so that it is not doubled for a
+/// few; it is given back when it empties (`let_held_ports_go`).
+pub const TIME_WAITS_MAX: usize = if cfg!(test) { 512 } else { 65536 - HELD_PORTS_MAX };
 
 /// The most ports the machine holds for TIME-WAITs given back their
 /// places (one each), whatever its shards: beyond them a TIME-WAIT keeps
@@ -844,6 +854,8 @@ impl Shard {
             (true, false) => Some(slot.remote_port),
             (false, false) => None,
         };
+        let (local_port, remote_port, remote) = (slot.local_port, slot.remote_port, slot.remote);
+        let (sent, received) = slot.connection.time_wait_numbers();
         match port {
             Some(port) => {
                 // One more held on the machine, if there is room (every
@@ -854,15 +866,22 @@ impl Shard {
                 }
                 *common.ports.lock().entry(port).or_insert(0) += 1;
             }
-            None if self.held_portless >= TIME_WAITS_MAX => return false,
-            None => self.held_portless += 1,
+            None => {
+                // Full: the oldest with no port let go early, as Linux
+                // past tcp_max_tw_buckets. Its four numbers were the
+                // other end's to start from; this machine holds none of
+                // them for a connection of its own.
+                if self.held_portless >= TIME_WAITS_MAX {
+                    self.let_oldest_portless_go(common);
+                }
+                self.held_portless += 1;
+            }
         }
         // Kept in end order (one released after entering TIME-WAIT may
         // end before the last pushed): never let go earlier than its time.
         let until = self.held_ports.back().map_or(until, |last| until.max(last.until));
-        let (sent, received) = slot.connection.time_wait_numbers();
         self.held_ends.insert(key, (sent, received, until));
-        self.held_ports.push_back(HeldPort { port, local_port: slot.local_port, remote_port: slot.remote_port, remote: slot.remote, until });
+        self.held_ports.push_back(HeldPort { port, local_port, remote_port, remote, until });
         self.empty(common, place);
         true
     }
@@ -884,6 +903,17 @@ impl Shard {
         }
         self.forget_held(common, key);
         Some(Ok(sent))
+    }
+
+    /// The oldest held TIME-WAIT that holds no port let go now, counted
+    /// (`time_wait_apart`, beyond TIME_WAITS_MAX).
+    fn let_oldest_portless_go(&mut self, common: &Common) {
+        let Some(at) = self.held_ports.iter().position(|held| held.port.is_none()) else { return };
+        if let Some(held) = self.held_ports.remove(at) {
+            self.held_ends.remove(&held_key(held.local_port, held.remote_port, held.remote));
+            self.let_held_go(common, &held);
+            self.counters.time_waits_dropped += 1;
+        }
     }
 
     /// The held TIME-WAIT with ends `key` let go now.
@@ -932,10 +962,19 @@ impl Shard {
         if segment.length() == 0 && segment.sequence == received {
             return true;
         }
-        // Anything else - the other end's FIN again, a segment out of
-        // order - starts TIME_WAIT_MS over, as in its place.
-        if let Some(held) = self.held_ends.get_mut(&key) {
-            held.2 = held.2.max(now + crate::tcp::TIME_WAIT_MS);
+        // The other end's FIN again (ending where the TIME-WAIT expects),
+        // or a segment acknowledging its FIN, starts TIME_WAIT_MS over.
+        // Stricter than Linux (`tcp_timewait_state_process`, which
+        // starts over at any segment with an ACK): both need the
+        // connection's own numbers, so that a stranger knowing only the
+        // four ends cannot keep a record - and a port of a connection
+        // from here - for ever. Anything else is answered only.
+        let fin_again = segment.has(tcp::FIN) && segment.sequence.wrapping_add(segment.length()) == received;
+        let acknowledges = segment.has(tcp::ACK) && segment.acknowledgment == sent;
+        if fin_again || acknowledges {
+            if let Some(held) = self.held_ends.get_mut(&key) {
+                held.2 = held.2.max(now + crate::tcp::TIME_WAIT_MS);
+            }
         }
         // As the TIME-WAIT answers: with the number after its FIN, and
         // all it had from there, the other end's FIN with it.
@@ -974,6 +1013,14 @@ impl Shard {
             }
             self.held_ends.remove(&key);
             self.let_held_go(common, &held);
+        }
+        // The memory of a burst given back once it is over (or mostly),
+        // to a power of two still (TIME_WAITS_MAX's bound). Emptied by
+        // other ways too (`forget_held`): looked at while it has any.
+        if self.held_ports.is_empty() {
+            self.held_ports = VecDeque::new();
+        } else if self.held_ports.capacity() > 1024 && self.held_ports.len() < self.held_ports.capacity() / 4 {
+            self.held_ports.shrink_to((self.held_ports.len() * 2).next_power_of_two().max(1024));
         }
     }
 
@@ -3249,7 +3296,7 @@ impl Shard {
 
     /// Each connection's clock, then what it has to send.
     fn tick(&mut self, way: &mut Way<'_>, now: u64, wire: &mut dyn Wire) {
-        if !self.held_ports.is_empty() {
+        if self.held_ports.capacity() != 0 {
             self.let_held_ports_go(way.common, now);
         }
         for place in 0..self.slots.len() {
@@ -4675,6 +4722,81 @@ mod tests {
         assert_eq!(held, 0, "let go at their time");
     }
 
+    /// A connection from the peer's `port` taken at `now`, then closed
+    /// from here and its FIN acknowledged with the peer's: held apart.
+    fn held_apart(stack: &mut Stack, wire: &mut Sink, port: u16, now: u64) -> u32 {
+        let (n, first) = accepted(stack, wire, port);
+        stack.tcp_close(n, now, wire);
+        from_peer(stack, wire, now, &segment(port, 7, 101, first + 2, tcp::FIN | tcp::ACK, &[]));
+        wire.0.clear();
+        assert!(stack.tcp(n).is_none(), "its place given back");
+        first
+    }
+
+    fn held_count(stack: &Stack) -> usize {
+        stack.shards.iter().flatten().map(|shard| shard.held_ends.len()).sum()
+    }
+
+    /// net-fast-5: beyond TIME_WAITS_MAX on a shard, the oldest held
+    /// TIME-WAIT is let go early, counted - no new connection refused,
+    /// no place kept (Linux's tcp_max_tw_buckets).
+    #[test]
+    fn more_time_waits_than_a_shard_holds_let_the_oldest_go() {
+        let (mut stack, mut wire) = with_peer();
+        assert!(stack.tcp_listen(7));
+        let over = 88;
+        for port in 0..(TIME_WAITS_MAX + over) as u16 {
+            held_apart(&mut stack, &mut wire, 10000 + port, 1 + u64::from(port));
+        }
+        assert_eq!(held_count(&stack), TIME_WAITS_MAX);
+        let shard = stack.shards[0].as_ref().unwrap();
+        assert_eq!((shard.held_ports.len(), shard.held_portless), (TIME_WAITS_MAX, TIME_WAITS_MAX));
+        assert_eq!(stack.counters().time_waits_dropped, over as u64);
+        assert_eq!(stack.leftovers().0, 0, "no place kept");
+        // The oldest went, the newest stayed: a SYN from the first ports
+        // with old numbers is a new connection, from the last answered.
+        let shard = stack.shards[0].as_ref().unwrap();
+        assert!(!shard.held_ends.contains_key(&held_key(7, 10000, Ip::V4(PEER))));
+        assert!(!shard.held_ends.contains_key(&held_key(7, 10000 + over as u16 - 1, Ip::V4(PEER))));
+        assert!(shard.held_ends.contains_key(&held_key(7, 10000 + over as u16, Ip::V4(PEER))));
+        assert!(shard.held_ends.contains_key(&held_key(7, 10000 + (TIME_WAITS_MAX + over) as u16 - 1, Ip::V4(PEER))));
+        let (_, _) = accepted(&mut stack, &mut wire, 10000);
+        // In end order still: all let go at their time.
+        stack.tick(1 + (TIME_WAITS_MAX + over) as u64 + crate::tcp::TIME_WAIT_MS, &mut wire, &mut |_| {});
+        assert_eq!(held_count(&stack), 0);
+        assert_eq!(stack.shards[0].as_ref().unwrap().held_portless, 0);
+        assert_eq!(stack.shards[0].as_ref().unwrap().held_ports.capacity(), 0, "its memory given back");
+    }
+
+    /// net-fast-5: a held TIME-WAIT's time starts over only at the other
+    /// end's FIN again or a segment acknowledging its FIN, as Linux: a
+    /// stranger knowing only the four ends cannot keep it.
+    #[test]
+    fn a_held_time_wait_starts_over_only_with_its_numbers() {
+        let (mut stack, mut wire) = with_peer();
+        assert!(stack.tcp_listen(7));
+        let a = held_apart(&mut stack, &mut wire, 4000, 2);
+        let b = held_apart(&mut stack, &mut wire, 4001, 2);
+        let c = held_apart(&mut stack, &mut wire, 4002, 2);
+        let later = 2 + crate::tcp::TIME_WAIT_MS / 2;
+        // Blind: data and a FIN at the wrong numbers, an ACK of nothing.
+        from_peer(&mut stack, &mut wire, later, &segment(4000, 7, 5000, 77, tcp::ACK | tcp::PSH, b"x"));
+        from_peer(&mut stack, &mut wire, later, &segment(4000, 7, 5000, 77, tcp::FIN | tcp::ACK, &[]));
+        from_peer(&mut stack, &mut wire, later, &segment(4000, 7, 102, a + 1, tcp::ACK | tcp::PSH, b"y"));
+        assert_eq!(segments(&mut wire).len(), 3, "each answered with the TIME-WAIT's ACK");
+        // With the numbers: the FIN again, and an ACK of its FIN.
+        from_peer(&mut stack, &mut wire, later, &segment(4001, 7, 101, b + 2, tcp::FIN | tcp::ACK, &[]));
+        assert_eq!(segments(&mut wire), [(7, 4001, b + 2, 102, tcp::ACK, vec![])]);
+        from_peer(&mut stack, &mut wire, later, &segment(4002, 7, 5000, c + 2, tcp::ACK | tcp::PSH, b"z"));
+        wire.0.clear();
+        stack.tick(2 + crate::tcp::TIME_WAIT_MS, &mut wire, &mut |_| {});
+        let shard = stack.shards[0].as_ref().unwrap();
+        assert!(!shard.held_ends.contains_key(&held_key(7, 4000, Ip::V4(PEER))), "not kept by a stranger");
+        assert_eq!(held_count(&stack), 2, "both started over");
+        stack.tick(later + crate::tcp::TIME_WAIT_MS, &mut wire, &mut |_| {});
+        assert_eq!(held_count(&stack), 0);
+    }
+
     /// net-fast-5: a deferred listener's connection is handed over once
     /// its first bytes have come, or once it is old enough.
     #[test]
@@ -5906,15 +6028,13 @@ mod tests {
         let held: Vec<(u32, u32)> = stack.shards.iter().flatten().flat_map(|shard| shard.held_ends.values().map(|&(sent, received, _)| (sent, received))).collect();
         assert_eq!(held.len(), 1);
         assert_eq!((segment.sequence, segment.acknowledgment), held[0], "all of the FIN acknowledged");
-        // The FIN again started TIME_WAIT_MS over (net-fast-5, as in
-        // its place): still held at the first end, let go at the new
-        // one, and refused then as any other.
+        // That FIN's numbers were not the connection's: its time not
+        // started over (net-fast-5, as Linux: `a_held_time_wait_starts_
+        // over_only_with_its_numbers`). Once let go, refused as any other.
         stack.tick(crate::tcp::TIME_WAIT_MS, &mut cards, &mut |_| {});
-        assert_eq!(stack.next_timer(), Some(1 + crate::tcp::TIME_WAIT_MS), "started over at the FIN again");
-        stack.tick(1 + crate::tcp::TIME_WAIT_MS, &mut cards, &mut |_| {});
         assert!(stack.common.looped.push(0, fin(tcp::FIN | tcp::ACK), false));
         let (frame, checked) = stack.take_looped_checked().unwrap();
-        stack.receive_checked(&frame, checked, 1 + crate::tcp::TIME_WAIT_MS, &mut cards);
+        stack.receive_checked(&frame, checked, crate::tcp::TIME_WAIT_MS, &mut cards);
         assert_eq!(stack.counters().refused, refused + 1, "no TIME-WAIT any more: a RST");
     }
 

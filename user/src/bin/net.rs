@@ -898,6 +898,9 @@ struct Service {
     /// look again.
     link_up: [bool; CARDS_MAX],
     link_look: u64,
+    /// TIME-WAITs let go early (`Counters::time_waits_dropped`) as
+    /// last said, and the tick it was said at: once a minute at most.
+    time_waits_said: (u64, u64),
     /// What each card's INFO said it does itself (K58's OFFLOAD_ bits):
     /// its offloads told the stack again when its driver is replaced,
     /// as large segments go only through the rings (K228 step 2).
@@ -972,6 +975,10 @@ impl Service {
 
 /// How often the card's link is looked at (K32): a second.
 const LINK_LOOK: u64 = 100;
+
+/// How often the TIME-WAITs let go early are said at most (ticks: a
+/// minute).
+const TIME_WAITS_SAID_EVERY: u64 = 60_000 / MS_PER_TICK;
 /// Cards at most (K57): "nic", "nic.2", a USB adapter (net-usb-1) and
 /// a Wi-Fi station (k218-sim-1) - net::stack's INTERFACES_MAX.
 const CARDS_MAX: usize = 4;
@@ -1468,6 +1475,22 @@ impl Service {
         stack.into_iter().chain(pings).chain(time).chain([self.link_look]).min().unwrap_or(u64::MAX)
     }
 
+    /// TIME-WAITs let go before their time since last said, said - once
+    /// a minute at most (net-fast-5; Linux's "time wait bucket table
+    /// overflow"): more connections closed from here than a shard holds
+    /// TIME-WAITs for (`stack::TIME_WAITS_MAX`) in TIME_WAIT_MS.
+    fn say_time_waits_dropped(&mut self, now: u64) {
+        let (said, at) = self.time_waits_said;
+        if at != 0 && now < at + TIME_WAITS_SAID_EVERY {
+            return;
+        }
+        let dropped = self.stack.counters().time_waits_dropped;
+        if dropped > said {
+            println!("[net] {} TIME-WAITs let go early: more than {} at once on a shard", dropped - said, net::stack::TIME_WAITS_MAX);
+            self.time_waits_said = (dropped, now);
+        }
+    }
+
     /// Each card's link, looked at once a second (K32): said when it
     /// goes down - a cable pulled, a switch off - and when it comes back;
     /// and then DHCP asked again, since the network at the other end may
@@ -1477,6 +1500,7 @@ impl Service {
             return;
         }
         self.link_look = now + LINK_LOOK;
+        self.say_time_waits_dropped(now);
         let cards = card.lock().len();
         for on in 0..cards.min(frames.len()) {
             if self.hot_slots.contains(&Some(on)) || frames[on].is_none() {
@@ -3148,6 +3172,7 @@ fn main() -> i64 {
         loss: 0,
         dice: taaj::ticks() | 1,
         link_look: taaj::ticks() + LINK_LOOK,
+        time_waits_said: (0, 0),
         groups_told: None,
         said6: alloc::vec::Vec::new(),
         registry,
