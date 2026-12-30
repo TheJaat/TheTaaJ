@@ -115,8 +115,26 @@ kernel64::memory::workingset, host-tested:
 | malloc_small (ns) | 5.97 | 7.00 | 3.63 | 1.93 |
 
 - mprotect and munmap of a touched 1 MiB are now faster than Linux's: 0.56 and 0.52 times.
-- The two mmap_munmap rows and malloc_small did not change in code: mmap of an untouched range never reaches a table of entries, and malloc is the library's alone. They moved by as much as malloc_small did, the session's noise (other lanes' boots ran between the two runs; the bench waited for them). mem-fast-2's own final run had 1.21 for mmap_munmap_many.
-- The first run of the final build (before the review's fixes, which do not touch these paths) had mem_file_first_touch 2230, mprotect 8.95 and munmap 14.6.
+- The two mmap_munmap rows and malloc_small looked slower in that run; they run no code this branch changed (an untouched range's munmap finds no present page, `next_page`, and never reaches a table of entries; malloc is the library's alone). A quiet A/B settled it, below.
+
+### A quiet A/B
+
+mem-fast-2's and this branch's final bench images, alternated a boot each, 5 boots a side, 5 runs a boot, `bench/run.py --what mem` under the perf lock, KVM, the host's load under 0.6 throughout (the other lanes' boots paused). Medians of the 4 runs after each boot's first (20 a side), with min and max:
+
+| Row | mem-fast-2 | mem-fast-3 | Change |
+|---|---|---|---|
+| mmap_munmap (us) | 0.999 (0.966-1.098) | 0.986 (0.970-1.048) | -1% |
+| mmap_munmap_many (us) | 1.141 (1.108-1.241) | 1.187 (1.110-1.237) | +4%, the same range |
+| munmap_touched (us) | 19.29 (18.70-20.38) | 11.66 (11.17-13.19) | -40% |
+| mprotect_touched (us) | 22.57 (21.94-22.99) | 6.96 (6.32-8.24) | -69% |
+| mem_touch (ns) | 1061 | 1064 | 0 |
+| malloc_small (ns) | 5.94 | 5.97 | 0 |
+| mem_file_touch (ns) | 208 | 204 | -2% |
+| mem_file_first_touch (ns) | (no row) | 2228 (2068-2534) | |
+
+- The bench's 13% and 25% for the mmap_munmap rows were the loaded host: on a quiet one they are -1% and +4%, inside each other's ranges (the minimums 1.108 and 1.110).
+- The file service asked for exactly 128 pages of 4096 in each of mem-fast-3's boots, against 1308 to 2170 in mem-fast-2's.
+- bench/run.py links its work directory's system.iso only when there is none: an A/B must use a work directory a boot (a first try in one directory ran mem-fast-2's image every time).
 
 ## Bugs
 
@@ -142,7 +160,6 @@ The reviewer also compared `rewrite_leaves`'s entries with unmap plus map, raw, 
 
 - **A page given once, then dropped (clean, by reclaim), is read back one page a FILL.** The file service's read-ahead stops at pages it gave once, and its `given` marks are never cleared. It was so before; a FILL for such a page now also costs a SUPPLY_THERE.
 - **i686 PAE: a 64-bit entry is written as two 32-bit stores.** A walker on another CPU could see a torn entry in mid-change. The old clear-then-map wrote the same way, so this is not a regression. An atomic 64-bit store for wide entries on 32-bit x86 would close it.
-- **mmap_munmap_many measured 1.43 us against 1.14 before.** The code it runs did not change, and malloc_small (library code alone) moved as much; an A/B on a quiet host would settle it.
 - **The file mapping's first read is still 100 times Linux's.** The rest is the file service's read path (fs-bulk-2), and a fault a page where Linux maps the page cache's pages.
 
 ## Tests (only what ran)
@@ -154,7 +171,7 @@ The reviewer also compared `rewrite_leaves`'s entries with unmap plus map, raw, 
 - Boots on the final build: the Testing note.
 - heapswap thrash with the guard switched off (a temporary build): THRASHED, as said above.
 - smp loops: 25 runs, as said above.
-- Bench: the table above.
+- Bench: the tables above (the run, and the quiet A/B).
 - An independent review in two rounds: the bugs above, all fixed; the second round's kernel fixes checked correct.
 
 ## Testing note
