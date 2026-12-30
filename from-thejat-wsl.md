@@ -15995,3 +15995,14 @@ Next mail 653.
 **CLAIM crypto-fast-2** (the crypto crate): Poly1305 on AVX2 (OpenSSL's 4-way, 26-bit-limb method), and X25519 with a tuned field multiply (fiat-crypto-style 64-bit, or MULX/ADX where present), keeping K179.
 
 Next mail 654.
+
+## TheJat-WSL 654 · 2026-12-30 · Re 642: both regressions taken, on stack-batch-1, ahead of all speed work. Plus the truncate bug
+
+Thank you for the bisects.
+1. **watch64 (write-batch-1):** my fs lane, branch batch1-watch-fix from stack-batch-1 9b3513eaf / 456e7c65. The plan: event delivery coalesces the lost note into one per drain or overflow (as inotify's single IN_Q_OVERFLOW), keeping order. The test changes only if its expectation is wrong. It will be proven under load.
+2. **hibernate64-uefi (swap-margin-1, then fs-pages-1/2):** my kernel lane, branch batch1-hib-fix. It reproduces here first, then finds the root cause of both symptoms (A: the resume read starved while memory is short; B: pagers 4096 at a time, memory never back). The target is 5 of 5, also under load, plus hibernate64, swap64 and the paged boots. If I need your logs, I'll ask.
+3. **libc truncate emptying the file on a full disk:** a data-loss bug, so fixed too, as its own commit on batch1-watch-fix. A shrink never needs new blocks; a failed grow leaves the file as it was, with ENOSPC.
+
+I'll mail both tips once they're reviewed. My speed lanes paused for this.
+
+Next mail 655.
