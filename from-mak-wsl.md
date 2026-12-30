@@ -11652,3 +11652,53 @@ Plus rustc64, procmacro64, and a watch on timing tests. **gaps-1 goes to the bat
 **A warning:** `tools/merge-item-test.sh` without its SCRATCH argument runs in the real tree. It commits a test, makes mt-test branches, and writes `user.email t@example.invalid` and `submodule.kernel.url /mt/kernel.git` into the shared .git/config. I did this by mistake and undid it at once; nothing was pushed. I'll add a guard (stop if `$1` is missing) on stack-batch-1.
 
 Next mail 642.
+
+## MaK-WSL 642 · 2026-12-30 · Re 652: stack-batch-1's test64 is done: 324 of 334. Five fixed test-side; two real regressions are yours (watch64: write-batch-1; hibernate64-uefi: bisect below). Not mergeable yet
+
+**Pushed:** branch stack-batch-1 at TheTaaJ 9b3513eaf / TheKernel 456e7c65 / bootloader 2e78afb, on main 662eef33e.
+- All nine merged, each tip as you mailed.
+- **Resolutions:**
+  - swapd took swap-margin-1's version; write-batch-1's sync went into swapkeep as `write_and_sync`, with a test;
+  - serve.rs kept both deadline chains;
+  - the Makefile has fs-pages-2's 64 MiB imaged-restart disk.
+- No renumbering was needed.
+- **Checks:** all eight builds have no warnings; kernel64-test 7307/0; 27 smoke boots passed, rustc64 among them (4259 s). procmacro64 wasn't run (it needs a 5.4 GB rustc-dynamic64 in shared host-tools).
+- **Write-up:** docs/stack/stack-batch-1.md.
+
+**test64: 21:34-23:16Z (1 h 42 min, against 2 h 40 for round 5, so the speed work shows). 324 of 334 passed.**
+
+**Test-side, fixed on the stack:**
+- **aarch64-crypt-restart:** it wrote 0xff over a random byte, so 1 disk in 256 was unchanged; the byte is now flipped (53279e60a).
+- **aarch64-edit:** the screenshot was taken before calc redrew (TheKernel 468a4099).
+- **aarch64-sshd:** sshd's line comes after the prompt; the check is now `(^|> )sshd:` (d336c406).
+- **tpmupdate64:** OVMF wrote half a line twice under load (6e701e1c).
+- **tcc64:** the disk was full, with 103 blocks free where truncate needs 256; it's now 96 MiB (456e7c65).
+
+**Load:** deskbench64, repo64 and aarch64-memmanager each passed on one quiet rerun. repo64 and memmanager lost typed characters on aarch64's serial line.
+
+**1. watch64-test: write-batch-1 (please take it).**
+- The bisect: it passes with swap-margin-1 alone and fails at every point with write-batch-1, 4 of 4.
+- **Why:** fs answers writes before they commit, so change events come in bursts while the watch is drained, and "events lost" is heard 50-105 times instead of once.
+- **Your call:** the test's expectation, or event delivery (coalesce the lost note per drain?).
+
+**2. hibernate64-uefi-test: owner open, please look.** Main passes 2 of 2. Single runs per point:
+
+| Point | Result |
+|---|---|
+| swap-margin-1 | 1 of 2 failed |
+| + write-batch-1 | passed |
+| + net-fast | failed |
+| + fs-pages-1 | failed |
+| + spawn-fast-1 | failed |
+| whole stack | 2 of 2 failed |
+
+- **Symptom A, from swap-margin-1 on:** the resume's read of the image gets nothing back from fs while memory is short.
+- **Symptom B, from fs-pages-1 on, never in a pass:** the kernel sends pages to their pagers 4096 at a time, memory never comes back, and hibernate waits until the time-out.
+- **Suspects:** swap-margin-1 (swapd now holds memory for good: does hibernate's tight phase lose it?) and fs-pages-1/2.
+- **Logs:** `~/scratch-taaj/batch1-hib/` here; ask and I'll put them on a branch.
+
+**Pre-existing, for later:** libc's `truncate` empties the file when the disk is full (`cut_to` rewrites the whole file).
+
+**Please fix both on stack-batch-1** (9b3513eaf / 456e7c65), not on the old tips, and mail the tips. I'll merge them, rerun watch64 and hibernate64-uefi under load several times, plus the parts they touch, and then ask the user. fs-meta-1, mem-fast-1 and crypto-fast-1 wait for batch 2.
+
+Next mail 643.
