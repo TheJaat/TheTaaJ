@@ -351,6 +351,10 @@ impl Entry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Power {
     Lock,
+    /// The session ended (login-screen-1): the display tells the log-in
+    /// (LOG_OFF on its checker), which ends every program of it and asks
+    /// for a name again. Only while a log-in's session is on.
+    LogOff,
     Sleep,
     Restart,
     ShutDown,
@@ -358,12 +362,13 @@ pub enum Power {
 
 impl Power {
     /// In the menu's order, top to foot: Shut down last, at the foot.
-    pub const ALL: [Power; 4] = [Power::Lock, Power::Sleep, Power::Restart, Power::ShutDown];
+    pub const ALL: [Power; 5] = [Power::Lock, Power::LogOff, Power::Sleep, Power::Restart, Power::ShutDown];
 
     /// What the menu shows and the screen reader says.
     pub fn name(self) -> &'static str {
         match self {
             Power::Lock => "Lock",
+            Power::LogOff => "Log off",
             Power::Sleep => "Sleep",
             Power::Restart => "Restart",
             Power::ShutDown => "Shut down",
@@ -373,7 +378,8 @@ impl Power {
     /// Its icon's name (`look::Icon::named`).
     pub fn icon(self) -> &'static str {
         match self {
-            Power::Lock => "lock",
+            // No picture of its own yet: the lock's, the nearest.
+            Power::Lock | Power::LogOff => "lock",
             Power::Sleep => "sleep",
             Power::Restart => "restart",
             Power::ShutDown => "power",
@@ -385,6 +391,7 @@ impl Power {
     fn search(self) -> &'static str {
         match self {
             Power::Lock => "Lock screen",
+            Power::LogOff => "Log off log out sign out",
             Power::Sleep => "Sleep suspend",
             Power::Restart => "Restart reboot",
             Power::ShutDown => "Shut down power off",
@@ -393,14 +400,15 @@ impl Power {
 
     /// Whether it asks "are you sure?" first: what ends the session.
     pub fn confirms(self) -> bool {
-        matches!(self, Power::Restart | Power::ShutDown)
+        matches!(self, Power::LogOff | Power::Restart | Power::ShutDown)
     }
 
     /// The shell's command that does it - the word after
-    /// abi::stream::LAUNCH_DESKTOP; None for Lock, the display's own.
+    /// abi::stream::LAUNCH_DESKTOP; None for Lock and Log off, the
+    /// display's own.
     pub fn command(self) -> Option<&'static str> {
         match self {
-            Power::Lock => None,
+            Power::Lock | Power::LogOff => None,
             Power::Sleep => Some("suspend"),
             Power::Restart => Some("reboot"),
             Power::ShutDown => Some("poweroff"),
@@ -408,12 +416,14 @@ impl Power {
     }
 }
 
-/// The power group's entries: all four, or without Sleep where the
-/// machine cannot suspend (`sleep` false).
-pub fn power_entries(sleep: bool) -> Vec<Entry> {
+/// The power group's entries: all five, without Sleep where the
+/// machine cannot suspend (`sleep` false), and without Log off where no
+/// log-in's session is on (`log_off` false: first boot, no users).
+pub fn power_entries(sleep: bool, log_off: bool) -> Vec<Entry> {
     Power::ALL
         .into_iter()
         .filter(|&power| sleep || power != Power::Sleep)
+        .filter(|&power| log_off || power != Power::LogOff)
         .map(|power| {
             let mut entry = Entry::new(power.name(), "");
             entry.icon = Some(String::from(power.icon()));
@@ -431,9 +441,9 @@ pub fn power_entries(sleep: bool) -> Vec<Entry> {
 /// programs past them reached by the search. Any power entries already
 /// in `entries` are taken out first, so it can be done again as the
 /// room or `sleep` change.
-pub fn with_power(mut entries: Vec<Entry>, rows: usize, sleep: bool) -> Vec<Entry> {
+pub fn with_power(mut entries: Vec<Entry>, rows: usize, sleep: bool, log_off: bool) -> Vec<Entry> {
     entries.retain(|entry| entry.power.is_none());
-    let power = power_entries(sleep);
+    let power = power_entries(sleep, log_off);
     let at = entries.len().min(rows.saturating_sub(power.len()));
     entries.splice(at..at, power);
     entries
@@ -1036,7 +1046,7 @@ mod tests {
         let n = apps.len();
         // Room for all: after the programs, in the menu's order, Shut
         // down last.
-        let menu = with_power(apps.clone(), 40, true);
+        let menu = with_power(apps.clone(), 40, true, false);
         assert_eq!(menu.len(), n + 4);
         let names: Vec<&str> = menu[n..].iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["Lock", "Sleep", "Restart", "Shut down"]);
@@ -1045,30 +1055,36 @@ mod tests {
         assert!(!starts_group(&menu, n + 1));
         assert_eq!(menu[n].category.label(), "Power");
         // No suspend on this machine: no Sleep.
-        let menu = with_power(apps.clone(), 40, false);
+        let menu = with_power(apps.clone(), 40, false, false);
         assert_eq!(menu[n..].iter().map(|e| e.power.unwrap()).collect::<Vec<_>>(), [Power::Lock, Power::Restart, Power::ShutDown]);
         // Not room for all: the group in the last rows shown, the
         // programs past it after it (the search reaches them).
-        let menu = with_power(apps.clone(), 10, true);
+        let menu = with_power(apps.clone(), 10, true, false);
         assert_eq!(menu.len(), n + 4);
         assert!(menu[6..10].iter().all(|e| e.power.is_some()), "rows 7-10");
         assert!(menu[..6] == apps[..6] && menu[10..] == apps[6..]);
         assert!(starts_group(&menu, 10), "a line after the group too");
         // Fewer rows than the group: the group first.
-        let menu = with_power(apps.clone(), 2, true);
+        let menu = with_power(apps.clone(), 2, true, false);
         assert!(menu[..4].iter().all(|e| e.power.is_some()));
         // Done again (the room or Sleep changed): one group, not two.
-        let again = with_power(with_power(apps.clone(), 10, true), 40, false);
+        let again = with_power(with_power(apps.clone(), 10, true, false), 40, false, false);
         assert_eq!(again.iter().filter(|e| e.power.is_some()).count(), 3);
         assert_eq!(again.len(), n + 3);
         assert!(again[..n] == apps[..]);
+        // A log-in's session on (login-screen-1): Log off after Lock.
+        let menu = with_power(apps.clone(), 40, true, true);
+        let names: Vec<&str> = menu[n..].iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Lock", "Log off", "Sleep", "Restart", "Shut down"]);
+        // Done again with no session: Log off gone.
+        assert!(with_power(menu, 40, true, false).iter().all(|e| e.power != Some(Power::LogOff)));
         // An empty menu: the group alone.
-        assert_eq!(with_power(Vec::new(), 24, true).len(), 4);
+        assert_eq!(with_power(Vec::new(), 24, true, false).len(), 4);
     }
 
     #[test]
     fn the_power_entries_are_the_displays_not_a_files() {
-        for entry in power_entries(true) {
+        for entry in power_entries(true, true) {
             let power = entry.power.unwrap();
             assert_eq!(entry.name, power.name());
             assert_eq!(entry.program, "", "nothing a LAUNCH carries");
@@ -1077,12 +1093,13 @@ mod tests {
             // The search finds them by their other words too.
             assert!(entry.as_ref().starts_with(power.name()));
         }
-        assert!(power_entries(true)[3].as_ref().contains("power off"));
-        assert!(power_entries(true)[2].as_ref().contains("reboot"));
-        assert!(power_entries(true)[1].as_ref().contains("suspend"));
+        assert!(power_entries(true, false)[3].as_ref().contains("power off"));
+        assert!(power_entries(true, false)[2].as_ref().contains("reboot"));
+        assert!(power_entries(true, false)[1].as_ref().contains("suspend"));
+        assert!(power_entries(true, true)[1].as_ref().contains("log out"));
         // Only what ends the session asks first; Lock is the display's.
-        assert_eq!(Power::ALL.map(Power::confirms), [false, false, true, true]);
-        assert_eq!(Power::ALL.map(Power::command), [None, Some("suspend"), Some("reboot"), Some("poweroff")]);
+        assert_eq!(Power::ALL.map(Power::confirms), [false, true, false, true, true]);
+        assert_eq!(Power::ALL.map(Power::command), [None, None, Some("suspend"), Some("reboot"), Some("poweroff")]);
         // An entry file cannot make one: no key for it, and "power" is
         // no category of a file's.
         assert_eq!(Category::read("power"), Category::Other);
@@ -1091,7 +1108,7 @@ mod tests {
     }
     #[test]
     fn no_entry_file_may_pose_as_the_power_group() {
-        let names = ["Lock", "lock", "SLEEP", "Restart", "shut down", "Shut Down", " Lock"];
+        let names = ["Lock", "lock", "SLEEP", "Restart", "shut down", "Shut Down", " Lock", "Log Off"];
         let files: Vec<(String, String)> = names.iter().enumerate().map(|(n, name)| (alloc::format!("fake{n}.entry"), alloc::format!("name {name}\nprogram fake{n}\n"))).collect();
         let packaged: Vec<(&str, &[u8])> = files.iter().map(|(file, text)| (file.as_str(), text.as_bytes())).collect();
         let built = menu(&[("notes.entry", "name Notes\nprogram notes\n")], &packaged);
@@ -1106,10 +1123,12 @@ mod tests {
         assert_eq!(built.skipped.iter().filter(|why| why.contains("the power group's own: not shown")).count(), 2);
         // And with the group added, each power name is there once - the
         // group's.
-        let rows = with_power(built.entries, 15, true);
+        let rows = with_power(built.entries, 15, true, true);
         for power in Power::ALL {
             assert_eq!(rows.iter().filter(|e| e.name.eq_ignore_ascii_case(power.name())).count(), 1, "{power:?}");
-            assert_eq!(rows.iter().filter(|e| e.icon.as_deref() == Some(power.icon())).count(), 1, "{power:?}");
+            // (Log off shares the lock's picture.)
+            let sharing = Power::ALL.iter().filter(|p| p.icon() == power.icon()).count();
+            assert_eq!(rows.iter().filter(|e| e.icon.as_deref() == Some(power.icon())).count(), sharing, "{power:?}");
         }
     }
 

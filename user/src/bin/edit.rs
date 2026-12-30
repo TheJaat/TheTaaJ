@@ -842,7 +842,18 @@ fn run(edit: &mut Edit, bounds: Rect, theme: Theme) -> i64 {
     // Dialogs drawn so far: each one's line says which it is.
     let mut dialogs = 0;
     let mut buffer = [0u8; MESSAGE];
+    // Whether the display was told the text has unsaved changes
+    // (login-screen-1, `Request::Unsaved`): its question before Log off
+    // counts this window.
+    let mut said_unsaved = false;
     loop {
+        // Said before each wait, whenever it changed: an edit made it
+        // unsaved, a save (or an undo back to it) saved.
+        let modified = edit.editor.modified();
+        if modified != said_unsaved {
+            edit.window.unsaved(modified);
+            said_unsaved = modified;
+        }
         let event = match edit.window.event(&mut buffer) {
             Ok(event) => event,
             Err(_) => {

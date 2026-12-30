@@ -21,6 +21,8 @@
 //! - `screen`: how much a screen of many pixels is scaled (K124).
 //! - `widgets`: the toolkit (K118) - layout, a text field, a list and its
 //!   scroll bar, a form that moves the focus, a dialog.
+//! - `greeter`: the log-in screen (K108, login-screen-1): a name and a
+//!   password asked for the log-in, which alone checks them.
 //! - `trusted`: the key that always reaches the system, and the screen
 //!   lock (K125).
 //! - `ui` (feature `c`): libtaajui, the toolkit for C programs
@@ -73,6 +75,7 @@ pub mod text;
 pub mod theme;
 pub mod toolkit;
 pub mod trusted;
+pub mod greeter;
 // libtaajui's core and C names (K275, k275-capi-1): only with the `c`
 // feature, which only the taajui crate turns on - libc and the Rust
 // programs never carry its #[no_mangle] names.

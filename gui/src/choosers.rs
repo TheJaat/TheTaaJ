@@ -169,6 +169,14 @@ impl<H: Copy + Eq> Routes<H> {
         self.windows.iter().filter(|&&(_, came)| came == door).count()
     }
 
+    /// The windows that came through `door` and are open, oldest first
+    /// (login-screen-1: a session's, each asked to close at its log off,
+    /// and closed by the display when the session ends). A session's are
+    /// still known after it ended (`end`), until each closes.
+    pub fn windows_of(&self, door: Door) -> Vec<Id> {
+        self.windows.iter().filter(|&&(_, came)| came == door).map(|&(w, _)| w).collect()
+    }
+
     /// The sessions registered and not ended.
     pub fn sessions(&self) -> &[Session<H>] {
         &self.sessions
@@ -556,6 +564,13 @@ mod tests {
         assert_eq!(routes.route(2), Route::Session { session: b, chooser: 31 });
         // Ending twice does nothing.
         assert!(routes.end(a).is_none());
+        // Its windows still known by their door (login-screen-1: the
+        // display closes them), B's apart; gone as each closes.
+        assert_eq!(routes.windows_of(Door::Session(a)), vec![1]);
+        assert_eq!(routes.windows_of(Door::Session(b)), vec![2]);
+        routes.closed(1);
+        assert!(routes.windows_of(Door::Session(a)).is_empty());
+        assert!(routes.windows_of(Door::Machine).is_empty());
     }
 
     #[test]

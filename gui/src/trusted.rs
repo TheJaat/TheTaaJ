@@ -45,8 +45,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// The longest passphrase, in bytes.
-pub const PASSPHRASE_MAX: usize = 64;
+/// The longest passphrase, in bytes: as long as the log-in takes
+/// (login-screen-1: it was 64, and a user with a longer password could
+/// log in but never open their lock).
+pub const PASSPHRASE_MAX: usize = crate::greeter::TYPED_MAX;
 
 /// The wait after the first wrong guess, and the longest, in ms: as
 /// `users::Logins` waits at the log-in.
@@ -113,6 +115,9 @@ pub enum Outcome {
     /// locked (`set_checker(false)`), and the lock had no passphrase of
     /// its own: open - what is behind it is the log-in's prompt.
     Ended,
+    /// O on the system's screen with a session on (login-screen-1): the
+    /// server tells the log-in (LOG_OFF); the screen went.
+    LogOff,
 }
 
 /// The log-in's answer about a password (k125-lock-1).
@@ -165,7 +170,7 @@ impl Trusted {
         Trusted {
             screen: Screen::None,
             typed: Vec::with_capacity(PASSPHRASE_MAX),
-            pending: Vec::new(),
+            pending: Vec::with_capacity(PASSPHRASE_MAX),
             first: None,
             lock: None,
             salt,
@@ -278,11 +283,12 @@ impl Trusted {
     }
 
     /// The text the screen shows: its heading, and the line under it - a
-    /// passphrase as one '*' a byte.
+    /// passphrase as one '*' a character.
     pub fn lines(&self) -> (&'static str, String) {
-        let stars = || "*".repeat(self.typed.len());
+        let stars = || "*".repeat(self.typed.iter().filter(|&&b| b & 0xC0 != 0x80).count());
         match self.screen {
             Screen::None => ("", String::new()),
+            Screen::Menu if self.checker => ("TheTaaJ - the system's own screen", String::from("L: lock the screen    O: log off    Escape: back to the windows")),
             Screen::Menu => ("TheTaaJ - the system's own screen", String::from("L: lock the screen    Escape: back to the windows")),
             Screen::Choosing { again: false } => ("Choose a passphrase for the lock, then Enter", stars()),
             Screen::Choosing { again: true } => ("The same passphrase again, then Enter", stars()),
@@ -315,6 +321,12 @@ impl Trusted {
                 self.screen = Screen::None;
                 Outcome::Gone
             }
+            // Log off (login-screen-1): only with a log-in's session on -
+            // the log-in is the one told (its checker).
+            (Screen::Menu, b'o' | b'O') if self.checker => {
+                self.screen = Screen::None;
+                Outcome::LogOff
+            }
             (Screen::Menu, _) => Outcome::Nothing,
             // Escape while choosing: back to the menu; while locked, what
             // was typed goes.
@@ -329,16 +341,40 @@ impl Trusted {
                 Outcome::Changed
             }
             (_, 0x08 | 0x7F) => {
-                if let Some(last) = self.typed.last_mut() {
+                // A character of more than one byte goes whole.
+                while let Some(last) = self.typed.last_mut() {
+                    let first = *last & 0xC0 != 0x80;
                     // SAFETY: a valid byte of the vector.
                     unsafe { core::ptr::write_volatile(last, 0) };
+                    self.typed.pop();
+                    if first {
+                        break;
+                    }
                 }
-                self.typed.pop();
                 Outcome::Changed
             }
             (_, b'\n' | b'\r') => self.enter(now),
-            (_, byte) if byte >= 0x20 && self.typed.len() < PASSPHRASE_MAX => {
+            (_, byte) if (0x20..0x80).contains(&byte) && self.typed.len() < PASSPHRASE_MAX => {
                 self.typed.push(byte);
+                Outcome::Changed
+            }
+            _ => Outcome::Nothing,
+        }
+    }
+
+    /// A key's text (the terminal's bytes for it): one byte as `key`;
+    /// a character of more than one byte (UTF-8: an accented letter, any
+    /// script's) typed into the passphrase whole, if it fits - never cut
+    /// in two at PASSPHRASE_MAX. Anything else (an arrow's sequence, a
+    /// control character) does nothing.
+    pub fn text(&mut self, text: &[u8], now: u64) -> Outcome {
+        if let &[byte] = text {
+            return self.key(byte, now);
+        }
+        let one_character = core::str::from_utf8(text).ok().filter(|t| t.chars().count() == 1 && !t.chars().any(char::is_control));
+        match (self.screen, one_character) {
+            (Screen::Choosing { .. } | Screen::Locked, Some(_)) if self.typed.len() + text.len() <= PASSPHRASE_MAX => {
+                self.typed.extend_from_slice(text);
                 Outcome::Changed
             }
             _ => Outcome::Nothing,
@@ -904,6 +940,62 @@ mod tests {
         assert_eq!(t.waiting(17_000), None);
         assert_eq!(typed_at(&mut t, b"right\n", 17_000), Outcome::Unlocked);
         assert_eq!((t.wrong, t.waiting(17_000)), (0, None), "the right one forgets the count");
+    }
+
+    #[test]
+    fn a_long_password_in_any_script_opens_the_lock() {
+        // login-screen-1: the lock takes what the log-in takes - a
+        // character's whole text, up to 256 bytes - or a user who logs in
+        // with such a password could never open their lock.
+        let mut t = Trusted::new([3; 16], hash);
+        t.set_checker(true);
+        assert_eq!(t.lock_now(), Outcome::Locked);
+        // 50 two-byte letters: 100 bytes, 50 characters.
+        let password = "\u{e9}".repeat(50);
+        assert_eq!(password.len(), 100);
+        for c in password.chars() {
+            let mut one = [0u8; 4];
+            assert_eq!(t.text(c.encode_utf8(&mut one).as_bytes(), 0), Outcome::Changed);
+        }
+        assert_eq!(t.lines().1, "*".repeat(50), "a star a character");
+        // Backspace takes a whole character; typed again, as it was.
+        assert_eq!(t.key(0x7F, 0), Outcome::Changed);
+        assert_eq!(t.lines().1.len(), 49);
+        assert_eq!(t.text("\u{e9}".as_bytes(), 0), Outcome::Changed);
+        assert_eq!(t.text(b"\n", 0), Outcome::Check);
+        let sent = t.take_check();
+        assert_eq!(sent, password.as_bytes(), "every byte to the log-in");
+        let mut message = [0u8; 1 + PASSPHRASE_MAX];
+        let n = crate::protocol::CheckAsk { password: &sent }.encode(&mut message).expect("fits the checker's question");
+        assert_eq!(crate::protocol::CheckAsk::decode(&message[..n]).map(|ask| ask.password), Some(password.as_bytes()));
+        assert_eq!(t.checked(Check::Right, 1), Outcome::Unlocked);
+        // Up to PASSPHRASE_MAX bytes, and a character never cut in two.
+        t.lock_now();
+        for _ in 0..PASSPHRASE_MAX - 1 {
+            t.text(b"a", 0);
+        }
+        assert_eq!(t.text("\u{e9}".as_bytes(), 0), Outcome::Nothing, "one byte of room: not half a letter");
+        assert_eq!(t.text(b"b", 0), Outcome::Changed);
+        assert_eq!(t.text(b"c", 0), Outcome::Nothing, "full: no more");
+        assert_eq!(t.lines().1.len(), PASSPHRASE_MAX);
+        // An arrow's sequence, a control character: nothing.
+        assert_eq!(t.text(b"\x1b[A", 0), Outcome::Nothing);
+        assert_eq!(t.text("\u{85}".as_bytes(), 0), Outcome::Nothing);
+    }
+
+    #[test]
+    fn o_logs_off_only_with_a_session_on() {
+        let mut t = Trusted::new([3; 16], hash);
+        t.attention();
+        assert_eq!(t.key(b'o', 0), Outcome::Nothing, "no session: O is nothing");
+        assert!(!t.lines().1.contains("log off"));
+        t.set_checker(true);
+        assert!(t.lines().1.contains("O: log off"));
+        assert_eq!(t.key(b'O', 0), Outcome::LogOff);
+        assert!(!t.active(), "the screen went");
+        // Locked, O is part of the password, never a log off.
+        t.lock_now();
+        assert_eq!(t.key(b'o', 0), Outcome::Changed);
     }
 
     #[test]

@@ -528,6 +528,16 @@ impl Window {
         }
     }
 
+    /// The window holds unsaved work (true), or none now (false) -
+    /// login-screen-1: the display counts it in the question before Log
+    /// off. Said when it changes; every window starts with none.
+    pub fn unsaved(&self, on: bool) {
+        let mut message = [0u8; 4];
+        if let Some(n) = Request::Unsaved(on).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
     /// A file dragged (desktop-k232-1, K233), with the drag of its path
     /// `drag` started, or alone: `file` - a channel to that file only, a
     /// copy this program made of its own (`files::File::share`) - and its

@@ -97,6 +97,7 @@ use gui::choosers::{Door, Refusal, Route, Routes, SessionId, SESSIONS_MAX};
 use gui::popup::{Kind as PopupKind, Popup, Popups};
 use gui::protocol::{Event, Notice, Open, PopupAsk, Request, SessionAnswer};
 use gui::limits::{Asked, Programs};
+use gui::greeter::{Greeter, Outcome as Greeted};
 use gui::trusted::{Check, Outcome as Trusted_, Screen as TrustedScreen, Trusted};
 use gui::wm::{Decision, Report as WmReport, Shortcut, MESSAGE_MAX as WM_MESSAGE_MAX};
 use gui::apps::Power as MenuPower;
@@ -1232,8 +1233,8 @@ const _: () = assert!(WM_HELD >= 3 * WINDOWS_MAX + 2 + 8);
 /// subpixel text's (m8-small-1, `desktop.text`), two more: 24. The
 /// system's text's face (ui-polish-1, `desktop.chrome-font`): 26.
 /// `desktop.*` (desktop-basics-1: the icons' order, the kept
-/// wallpaper): 28.
-const FIXED: usize = 6 + 2 * 9 + 1 + 1 + 1 + 1;
+/// wallpaper): 28. The log-in screen's channel (login-screen-1): 29.
+const FIXED: usize = 6 + 2 * 9 + 1 + 1 + 1 + 1 + 1;
 /// Each user's session's waits (K279, chooser-session-2): its door, its
 /// hold (closed: the session ended) and its chooser's requests (closed:
 /// its chooser ended, review point 3).
@@ -1687,6 +1688,27 @@ struct Server {
     /// lock (k125-lock-1, `gui::protocol::CHECKER`): while a session
     /// lives. None: the lock's own passphrase, as before users.
     checker: Option<Handle>,
+    /// The log-in screen (login-screen-1, `gui::greeter`): one of the
+    /// system's screens, over everything - the lock too - while shown.
+    greeter: Greeter,
+    /// The log-in's channel for it (`gui::protocol::GREETER`), while a
+    /// log-in that asks on the screen is there. None: no log-in screen
+    /// (first boot, no users; the text prompt), everything as before.
+    greeter_channel: Option<Handle>,
+    /// SHOWN owed to the log-in: an ASK came, and is to be said once it
+    /// is drawn (`greeter_drawn`).
+    greeter_shown_owed: bool,
+    /// The windows that said they hold unsaved work (`Request::Unsaved`):
+    /// counted in the question before Log off.
+    unsaved: Vec<Id>,
+    /// Sessions whose log-in asked every window to close
+    /// (SESSION_CLOSE_WINDOWS), told SESSION_WINDOWS_GONE once none is
+    /// left.
+    closing: Vec<SessionId>,
+    /// The session whose program set the desktop's picture last
+    /// (DESK_PICTURE through its door): the drawn wallpaper is put back
+    /// when it ends. None: the machine's, or none set.
+    desk_picture_by: Option<SessionId>,
     /// The programs' own doors (k125-lock-1): their windows counted
     /// against `window_limit`, and whether each may cover the screen.
     programs: Programs<Handle>,
@@ -1898,6 +1920,10 @@ const PROGRAM_NUMBERS: &str = "program-numbers";
 const LOCK_KEPT: &str = "lock";
 /// The log-in's checker (k125-lock-1), its channel.
 const CHECKER_KEPT: &str = "checker";
+/// The log-in's channel for the log-in screen (login-screen-1): a
+/// display started again takes it back, comes up covered, and says
+/// Hello.
+const GREETER_KEPT: &str = "greeter";
 /// The low battery's warning given (power-watch-1), `[0 or 1]`: a
 /// display started again does not warn of the same low battery twice.
 const POWER_WARNED: &str = "power-warned";
@@ -2279,6 +2305,11 @@ impl Server {
             self.say(&format!("Keyboard layout {}.", to.name()));
             let clock = self.desktop.clock();
             self.damage.add(clock);
+            // The log-in screen shows it too (login-screen-1).
+            if self.greeter.shown() {
+                let screen = self.desktop.screen();
+                self.damage.add(screen);
+            }
         }
         self.latches_now();
     }
@@ -2471,7 +2502,7 @@ impl Server {
         if bit == gui::protocol::SUPER {
             if down && !repeat {
                 self.super_alone = true;
-            } else if !down && core::mem::take(&mut self.super_alone) && !self.trusted.active() {
+            } else if !down && core::mem::take(&mut self.super_alone) && !self.system_screen() {
                 // The release still goes on to the window that heard the
                 // press, so that it doesn't think Super is held.
                 println!("[display] Super alone: the menu");
@@ -2578,6 +2609,14 @@ impl Server {
         let pressed = down && !repeat;
         let held = |bits: u8| self.modifiers & (CONTROL | ALT) == bits;
         // Ctrl+Alt+Delete: always the system's, whatever has the focus.
+        if pressed && held(CONTROL | ALT) && code == KEY_DELETE && self.greeter.shown() {
+            // Over the log-in screen (login-screen-1): what was typed is
+            // forgotten - there is nothing behind it to go back to.
+            println!("[display] Ctrl+Alt+Delete: the log-in screen, what was typed forgotten");
+            let outcome = self.greeter.attention();
+            self.greeted(outcome, None, false);
+            return true;
+        }
         if pressed && held(CONTROL | ALT) && code == KEY_DELETE {
             println!("[display] Ctrl+Alt+Delete: the system's own screen");
             // A window covering the screen is left (k125-lock-1): what
@@ -2594,15 +2633,23 @@ impl Server {
             self.set_reader(!self.reader);
             return true;
         }
+        // The log-in screen (login-screen-1): every key its.
+        if self.greeter.shown() {
+            if down {
+                self.greeter_key(code, bytes);
+            }
+            return true;
+        }
         if self.trusted.active() {
-            // Its keys: a key's one byte (an arrow's three are not one).
-            if let (true, Some(&[byte])) = (down, bytes) {
+            // Its keys: a key's whole text - a character of any script
+            // (login-screen-1); an arrow's sequence does nothing.
+            if let (true, Some(text)) = (down, bytes) {
                 // L on the system's screen may lock: kept first, as every
                 // lock is (power-watch-1).
-                let outcome = if self.trusted.screen() == TrustedScreen::Menu && matches!(byte, b'l' | b'L') {
-                    self.lock_kept_first(|t| t.key(byte, now_ms()))
+                let outcome = if self.trusted.screen() == TrustedScreen::Menu && matches!(text, b"l" | b"L") {
+                    self.lock_kept_first(|t| t.text(text, now_ms()))
                 } else {
-                    self.trusted.key(byte, now_ms())
+                    self.trusted.text(text, now_ms())
                 };
                 self.trusted_said(outcome);
             }
@@ -2926,12 +2973,15 @@ impl Server {
             Trusted_::Check => "the password goes to the log-in to be checked",
             Trusted_::NoAnswer => "the log-in did not answer: still locked",
             Trusted_::Ended => "the session ended: the lock is open on the log-in",
+            Trusted_::LogOff => "log off",
         };
         // What was typed, to the log-in (k125-lock-1) - then wiped. No
         // log-in to send it to: no answer, still locked.
         if outcome == Trusted_::Check {
             let mut typed = self.trusted.take_check();
             let mut message = [0u8; 1 + gui::trusted::PASSPHRASE_MAX];
+            // (`PASSPHRASE_MAX` is the log-in's TYPED_MAX since
+            // login-screen-1: any password it takes fits.)
             let sent = match (self.checker, gui::protocol::CheckAsk { password: &typed }.encode(&mut message)) {
                 (Some(checker), Some(n)) => taaj::send(checker, &message[..n], &[]).is_ok(),
                 _ => false,
@@ -2944,6 +2994,7 @@ impl Server {
             if !sent {
                 let outcome = self.trusted.set_checker(false);
                 self.checker_gone();
+                self.cover_if_session_ended();
                 return self.trusted_said(outcome);
             }
         }
@@ -2952,6 +3003,15 @@ impl Server {
         // display that stops after keeping it has said so already.
         if matches!(outcome, Trusted_::Locked | Trusted_::Set) {
             self.tell_locked();
+        }
+        // O on the system's screen (login-screen-1): as the menu's Log off
+        // - asked first if a window holds unsaved work, else at once.
+        if outcome == Trusted_::LogOff {
+            if self.unsaved.is_empty() {
+                self.send_log_off();
+            } else {
+                self.open_confirm(MenuPower::LogOff);
+            }
         }
         if let Trusted_::Wait(ms) = outcome {
             println!("[display] the system's screen: {said} - {} s left", ms.div_ceil(1000));
@@ -3223,6 +3283,14 @@ impl Server {
         // for one left later typing shifted in gui64-test).
         let outcome = self.trusted.tick(now_ms());
         self.trusted_said(outcome);
+        // The log-in screen (login-screen-1): an answer given up on; a
+        // wait's countdown drawn again each second.
+        let outcome = self.greeter.tick(now_ms());
+        self.greeted(outcome, None, outcome != Greeted::Nothing);
+        if self.greeter.waiting(now_ms()).is_some() {
+            let screen = self.desktop.screen();
+            self.damage.add(screen);
+        }
         if self.trusted.locked() && self.trusted.waiting(now_ms()).is_none() && core::mem::take(&mut self.lock_wait_shown) {
             println!("[display] the system's screen: the wait after a wrong one is over");
             let screen = self.desktop.screen();
@@ -3340,6 +3408,11 @@ impl Server {
     /// one started again comes back locked. `trusted_said` keeps it again
     /// after, as every change.
     fn lock_kept_first(&mut self, lock: impl FnOnce(&mut Trusted) -> Trusted_) -> Trusted_ {
+        // The log-in screen is a lock already (login-screen-1): nothing
+        // locks over it.
+        if self.greeter.shown() {
+            return Trusted_::Nothing;
+        }
         let hold = &self.hold;
         self.trusted.locking(
             &mut |_, bytes| {
@@ -3898,7 +3971,14 @@ impl Server {
         let ms = now_ms();
         let to_ticks = |at: u64| now + at.saturating_sub(ms).div_ceil(1000 / abi::TICKS_PER_SECOND);
         let lock = self.trusted.waiting(ms).map(|left| to_ticks(ms + left)).unwrap_or(u64::MAX).min(self.trusted.check_due().map_or(u64::MAX, to_ticks));
-        notice.min(now + to_minute).min(blank).min(lock)
+        // The log-in screen's (login-screen-1): its countdown's next
+        // second, and an answer given up on.
+        let second = |left: u64| match left % 1000 {
+            0 => 1000,
+            part => part,
+        };
+        let greeter = self.greeter.waiting(ms).map(|left| to_ticks(ms + second(left))).unwrap_or(u64::MAX).min(self.greeter.answer_due().map_or(u64::MAX, to_ticks));
+        notice.min(now + to_minute).min(blank).min(lock).min(greeter)
     }
 
     /// The screen off (K244): black, drawn over everything - all a
@@ -4733,6 +4813,12 @@ impl Server {
         if let Some(power) = self.menu.get(usize::from(entry)).and_then(|entry| entry.power) {
             return self.power_chosen(power);
         }
+        // No session on behind the log-in screen (login-screen-1): pane
+        // 0's shell is the log-in's, never to be asked to start anything.
+        if self.launches_refused() {
+            println!("[display] menu: nothing started - no session is on");
+            return;
+        }
         // A path to open (the samples' folder): asked of the shell, which
         // opens it as a Ctrl+clicked path.
         if let Some(path) = self.menu.get(usize::from(entry)).and_then(|entry| entry.open.clone()) {
@@ -4763,6 +4849,10 @@ impl Server {
     /// own word, or a path (desktop-basics-1). False, and said, with no
     /// terminal to ask.
     fn ask_shell(&self, asked: &str) -> bool {
+        if self.launches_refused() {
+            println!("[display] {asked} - not asked: no session is on");
+            return false;
+        }
         match self.terminal.and_then(|id| self.client(id)) {
             Some(_) if asked.is_empty() || asked.len() > gui::protocol::LAUNCH_MAX => {
                 println!("[display] {asked} - too long to ask of the terminal's shell");
@@ -4802,7 +4892,8 @@ impl Server {
         } else {
             self.ask_can_suspend();
         }
-        gui::apps::with_power(entries, self.desktop.menu_room(), self.can_sleep)
+        // Log off only while the log-in can be told (its checker).
+        gui::apps::with_power(entries, self.desktop.menu_room(), self.can_sleep, self.checker.is_some())
     }
 
     /// Asks power whether this machine can suspend (desktop-basics-1), for
@@ -4854,6 +4945,9 @@ impl Server {
     /// The shell asked to do `power` (`poweroff`, `reboot`, `suspend`):
     /// the same path and rights as the command typed.
     fn do_power(&mut self, power: MenuPower) {
+        if power == MenuPower::LogOff {
+            return self.send_log_off();
+        }
         let Some(command) = power.command() else { return };
         if self.ask_shell(&format!("!{command}")) {
             println!("[display] menu: {} - {command} asked of the terminal's shell", power.name());
@@ -4871,8 +4965,8 @@ impl Server {
         self.end_popups(ended);
         self.close_desk_menu();
         let windows = self.desktop.stack().count();
-        let ask = Confirm::new(power, windows);
-        println!("[display] the question: {} ({windows} window{} open)", ask.title(), if windows == 1 { "" } else { "s" });
+        let ask = Confirm::new(power, windows).with_unsaved(self.unsaved.len());
+        println!("[display] the question: {} ({windows} window{} open, {} with unsaved work)", ask.title(), if windows == 1 { "" } else { "s" }, ask.unsaved);
         self.damage.add(ask.layout(self.desktop.screen()).panel);
         self.say(&ask.spoken());
         self.confirm = Some(ask);
@@ -5696,6 +5790,16 @@ impl Server {
                 }
                 println!("[display] window {id} {} dropped files", if on { "takes" } else { "no longer takes" });
             }
+            // Work not saved in it, or none now (login-screen-1): counted
+            // in the question before Log off.
+            Some(Request::Unsaved(on)) => {
+                let was = self.unsaved.contains(&id);
+                if on && !was {
+                    self.unsaved.push(id);
+                } else if !on && was {
+                    self.unsaved.retain(|&w| w != id);
+                }
+            }
             // A file asked for (K279): passed to the chooser.
             Some(Request::Choose { save, title, name, kinds }) => self.choose(id, save, title, name, kinds),
             Some(Request::Done(kept)) => self.choice_done(id, kept),
@@ -6025,7 +6129,7 @@ impl Server {
     /// over the GPU's picture by the driver with blending. Before this
     /// step the GPU's picture covered both.
     fn gpu_pieces(&self, id: Id, area: Rect, magnified: bool) -> Option<Vec<(Rect, Vec<gui::compose::Shade>)>> {
-        if (self.zoom > 1) != magnified || self.trusted.active() || self.blanker.blank() || !self.screen.gpu_composes() {
+        if (self.zoom > 1) != magnified || self.system_screen() || self.blanker.blank() || !self.screen.gpu_composes() {
             return None;
         }
         let client = self.clients.iter().flatten().find(|c| c.id == id)?;
@@ -6513,7 +6617,7 @@ impl Server {
     /// DESK_PICTURE (desktop-basics-1): the desktop's picture without a
     /// window - `wallpaper`'s, on any door a window may be opened
     /// through - checked as a window's is.
-    fn desk_picture(&mut self, message: &[u8], handles: &[Handle]) {
+    fn desk_picture(&mut self, message: &[u8], handles: &[Handle], door: Door) {
         let (Some(picture), &[memory]) = (gui::protocol::DeskPicture::decode(message), handles) else {
             for &handle in handles {
                 let _ = taaj::close(handle);
@@ -6522,6 +6626,11 @@ impl Server {
             return;
         };
         self.take_wall(memory, picture.width, picture.height, picture.fit, true, "wallpaper");
+        // Whose it is (login-screen-1): a session's goes with it.
+        self.desk_picture_by = match door {
+            Door::Session(id) => Some(id),
+            Door::Machine => None,
+        };
     }
 
     /// `memory`, `width` x `height` pixels - or, (0, 0), none: the drawn
@@ -7138,7 +7247,30 @@ impl Server {
             let _ = taaj::close(handle);
         }
         self.end_choices(Door::Session(id), "its session ended");
-        println!("[display] session {id} ended");
+        self.closing.retain(|&s| s != id);
+        // Nothing of it left for the next user (login-screen-1): every
+        // window it still has closed - a program that would not close
+        // its own is ended by its log-in, and its window goes here -
+        // the clipboard emptied, the notifications dropped, and the
+        // drawn wallpaper back if it set the desktop's picture.
+        let windows = self.routes.windows_of(Door::Session(id));
+        for window in &windows {
+            if let Some(slot) = self.clients.iter().position(|c| c.as_ref().is_some_and(|c| c.id == *window)) {
+                self.close(slot);
+            }
+        }
+        self.drop_shared();
+        if self.desk_picture_by == Some(id) {
+            self.desk_picture_by = None;
+            self.backdrop.wall = None;
+            if let Some(hold) = &self.hold {
+                hold.forget(WALLPAPER_KEPT);
+            }
+            let screen = self.desktop.screen();
+            self.damage.add(screen);
+            println!("[display] session {id}: its desktop picture taken away");
+        }
+        println!("[display] session {id} ended: {} window{} closed, the clipboard emptied", windows.len(), if windows.len() == 1 { "" } else { "s" });
     }
 
     /// Every choice routed through `door` ended (its session, or its
@@ -7172,6 +7304,8 @@ impl Server {
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         match taaj::receive(hold_end, &mut message, &mut handles) {
             Ok((n, 1)) if gui::protocol::is_session_chooser(&message[..n]) => self.session_chooser_again(id, hold_end, handles[0]),
+            // Its log off (login-screen-1): every window asked to close.
+            Ok((n, 0)) if message[..n] == [gui::protocol::SESSION_CLOSE_WINDOWS] => self.close_session_windows(id),
             Ok((_, given)) => {
                 for &handle in &handles[..given] {
                     let _ = taaj::close(handle);
@@ -7266,7 +7400,14 @@ impl Server {
         }
         // Its door forgotten with it: a later window of the same number
         // is not this one's (chooser-session-2).
+        let door = self.routes.door(client.id);
         self.routes.closed(client.id);
+        self.unsaved.retain(|&w| w != client.id);
+        // Its session's last, asked to close at its log off
+        // (login-screen-1): the log-in told.
+        if let Some(Door::Session(session)) = door {
+            self.windows_gone_if_none(session);
+        }
         // Counted no more against its program (k125-lock-1); and if it
         // covered the screen, the desktop is shown again.
         self.programs.closed(client.id);
@@ -7973,6 +8114,11 @@ impl Server {
         // not cover the area - so it is all drawn, the shadow with it.
         let top = self.desktop.stack().rev().find(|window| !window.hidden() && !window.outer().clip(&area).is_empty()).copied().filter(|_| !over);
         let notice_rects: [Rect; NOTICES] = core::array::from_fn(|n| self.notice_rect(n));
+        // The log-in screen over everything, the lock too (login-screen-1).
+        if self.greeter.shown() {
+            self.compose_greeter(area);
+            return;
+        }
         if self.trusted.active() {
             self.compose_trusted(area);
             return;
@@ -8363,8 +8509,307 @@ impl Server {
                 region.text(x - area.x, middle + 50 - area.y, text.as_bytes(), TEXT_SCALE, theme.title_focused);
             }
         }
+        // Magnified (login-screen-1): shown from the whole of `back`,
+        // after (`present_zoomed`).
+        if self.zoom > 1 {
+            return;
+        }
         let back = self.back.image();
         self.screen.present(&back, area);
+    }
+
+    /// The log-in screen (login-screen-1), over everything: as the
+    /// system's own screen is drawn, its lines in the middle - heading,
+    /// fields, note, countdown - and the keyboard layout under them.
+    fn compose_greeter(&mut self, area: Rect) {
+        let screen = self.desktop.screen();
+        let mut lines = self.greeter.lines(now_ms());
+        lines.push(String::new());
+        lines.push(format!("Keyboard: {} - Alt+Shift changes it", self.keyboard.active_layout().name()));
+        {
+            let Server { back, backdrop, theme, .. } = self;
+            let mut back = back.surface();
+            let (mut region, area) = back.region(area);
+            region.fill(Rect::new(0, 0, area.width, area.height), backdrop.navy);
+            let band = Rect::new(0, 0, screen.width, backdrop.band_end);
+            if !band.clip(&area).is_empty() {
+                region.fill(band.offset(-area.x, -area.y), backdrop.band);
+                region.text(backdrop.title_x - area.x, backdrop.title_y - area.y, b"TheTaaJ", backdrop.title_scale, backdrop.band_text);
+            }
+            let cell = ((GLYPH_WIDTH + 1) * TEXT_SCALE) as i32;
+            let step = 40;
+            let top = (screen.height / 2) as i32 - step * lines.len() as i32 / 2;
+            for (n, line) in lines.iter().enumerate() {
+                // The pixel font has ASCII only: any other character one
+                // '?' (a name in another script shown as typed, by count).
+                let text: Vec<u8> = line.chars().map(|c| if c.is_ascii() { c as u8 } else { b'?' }).collect();
+                let width = text.len() as i32 * cell;
+                let x = (screen.width as i32 - width) / 2;
+                region.text(x - area.x, top + step * n as i32 - area.y, &text, TEXT_SCALE, theme.title_focused);
+            }
+        }
+        if self.zoom > 1 {
+            return;
+        }
+        let back = self.back.image();
+        self.screen.present(&back, area);
+    }
+}
+
+impl Server {
+    /// Whether one of the system's screens is up - Ctrl+Alt+Delete's,
+    /// the lock, or the log-in screen (login-screen-1): every key to it,
+    /// the pointer to nobody, nothing of the windows shown.
+    fn system_screen(&self) -> bool {
+        self.trusted.active() || self.greeter.shown()
+    }
+
+    /// Whether a log-in's session is on (login-screen-1): its checker, or
+    /// a session registered on the session door.
+    fn session_on(&self) -> bool {
+        self.checker.is_some() || !self.routes.sessions().is_empty()
+    }
+
+    /// Whether the menu may ask pane 0's shell for anything
+    /// (login-screen-1): not while a log-in that asks on the screen is
+    /// there with no session on - that shell is the log-in's own.
+    fn launches_refused(&self) -> bool {
+        self.greeter_channel.is_some() && !self.session_on()
+    }
+
+    /// LOG_OFF to the log-in, on its checker (login-screen-1): the menu's
+    /// Log off after its question, or O on the system's screen. No
+    /// checker: nothing (the menu has no Log off then).
+    fn send_log_off(&mut self) {
+        let Some(checker) = self.checker else {
+            println!("[display] Log off: no log-in to tell");
+            return;
+        };
+        match taaj::send(checker, &[gui::protocol::LOG_OFF], &[]) {
+            Ok(()) => {
+                println!("[display] Log off: the log-in told");
+                self.say("logging off");
+            }
+            Err(error) => println!("[display] Log off: the log-in could not be told ({error:?})"),
+        }
+    }
+
+    /// The session's checker closed, or the log-in's screen channel
+    /// (login-screen-1): with a log-in that asks on the screen, the
+    /// desktop is covered - the log-in screen, busy - never shown with
+    /// nobody's session behind it. Without one, as before (the lock opens
+    /// on the log-in's prompt).
+    fn cover_if_session_ended(&mut self) {
+        if self.greeter_channel.is_some() && !self.greeter.shown() {
+            let outcome = self.greeter.busy("The log-in stopped.");
+            println!("[display] the log-in screen: covering - the session's log-in went");
+            self.greeted(outcome, None, true);
+        }
+    }
+
+    /// GREETER from the log-in (login-screen-1): its channel takes the
+    /// place of any before it, kept with init, and Hello said on it at
+    /// once. Taken whenever it comes: a log-in that stopped waiting for
+    /// the Hello waits on the screen and the terminal together.
+    fn take_greeter(&mut self, handles: &[Handle]) {
+        let &[channel] = handles else {
+            for &handle in handles {
+                let _ = taaj::close(handle);
+            }
+            println!("[display] a log-in screen's channel refused: not one handle");
+            return;
+        };
+        if let Some(old) = self.greeter_channel.replace(channel) {
+            let _ = taaj::close(old);
+        }
+        if let Some(hold) = &self.hold {
+            hold.keep(GREETER_KEPT, &[], &[channel]);
+        }
+        println!("[display] the log-in screen's channel taken: the log-in asks on the screen");
+        self.greeter_hello();
+        self.refresh_power();
+    }
+
+    /// Hello to the log-in: say what to ask.
+    fn greeter_hello(&mut self) {
+        let Some(channel) = self.greeter_channel else { return };
+        let mut message = [0u8; 1];
+        let sent = gui::protocol::GreetIn::Hello.encode(&mut message).is_some_and(|n| taaj::send(channel, &message[..n], &[]).is_ok());
+        if !sent {
+            self.greeter_gone();
+        }
+    }
+
+    /// The log-in screen's channel closed, or could not be written to
+    /// (login-screen-1): forgotten. With a session on, the desktop stays
+    /// covered (the log-in stopped: a new one takes over); with none,
+    /// the log-in screen goes - what was there before shows again.
+    fn greeter_gone(&mut self) {
+        if let Some(old) = self.greeter_channel.take() {
+            let _ = taaj::close(old);
+        }
+        if let Some(hold) = &self.hold {
+            hold.forget(GREETER_KEPT);
+        }
+        self.greeter_shown_owed = false;
+        if self.session_on() {
+            let outcome = self.greeter.busy("The log-in stopped.");
+            println!("[display] the log-in screen's channel closed during a session: covered");
+            self.greeted(outcome, None, true);
+        } else {
+            let outcome = self.greeter.hide();
+            println!("[display] the log-in screen's channel closed: the log-in screen goes");
+            self.greeted(outcome, None, false);
+        }
+    }
+
+    /// Something on the log-in screen's channel: what to show, or its end.
+    fn greeter_message(&mut self) {
+        use gui::protocol::GreetOut;
+        let Some(channel) = self.greeter_channel else { return };
+        let mut message = [0u8; GreetOut::MAX];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let (n, given) = match taaj::receive(channel, &mut message, &mut handles) {
+            Ok(got) => got,
+            Err(Error::PeerClosed) => return self.greeter_gone(),
+            // Longer than any GreetOut (the buffer is its MAX): read and
+            // dropped, as anything else not known.
+            Err(error) => {
+                println!("[display] the log-in screen: a message not read ({error:?}) dropped");
+                let _ = drop_message(channel);
+                return;
+            }
+        };
+        for &handle in &handles[..given] {
+            let _ = taaj::close(handle);
+        }
+        let note_before = String::from(self.greeter.note());
+        let now = now_ms();
+        let outcome = match GreetOut::decode(&message[..n]) {
+            Some(GreetOut::Ask { field, note }) => {
+                println!("[display] the log-in screen: asking for the {}", if field == gui::greeter::Field::Name { "name" } else { "password" });
+                self.greeter_shown_owed = true;
+                self.greeter.ask(field, note)
+            }
+            Some(GreetOut::Wait { ms, note }) => {
+                println!("[display] the log-in screen: waiting {} s", u64::from(ms).div_ceil(1000));
+                self.greeter.wait(u64::from(ms), note, now)
+            }
+            Some(GreetOut::Busy { note }) => {
+                println!("[display] the log-in screen: busy");
+                self.greeter.busy(note)
+            }
+            Some(GreetOut::Hide) => {
+                println!("[display] the log-in screen: gone - the session is on");
+                self.greeter.hide()
+            }
+            None => {
+                println!("[display] the log-in screen: a message that is not one dropped");
+                return;
+            }
+        };
+        let note_changed = self.greeter.note() != note_before;
+        self.greeted(outcome, None, note_changed);
+    }
+
+    /// A key at the log-in screen (login-screen-1): its whole text (Tab
+    /// by its code: Shift+Tab is the same move with two fields). What
+    /// Enter sends goes to the log-in, and every copy is wiped.
+    fn greeter_key(&mut self, code: u16, bytes: Option<&[u8]>) {
+        use gui::protocol::GreetIn;
+        let now = now_ms();
+        let tab: &[u8] = b"\t";
+        let text = if code == KEY_TAB { Some(tab) } else { bytes };
+        let Some(text) = text else { return };
+        let outcome = self.greeter.text(text, now);
+        if matches!(outcome, Greeted::Name | Greeted::Password) {
+            let Some(channel) = self.greeter_channel else { return self.greeter_gone() };
+            let mut message = [0u8; GreetIn::MAX];
+            let mut name = self.greeter.take_name();
+            let mut sent = GreetIn::Name(&name).encode(&mut message).is_some_and(|n| taaj::send(channel, &message[..n], &[]).is_ok());
+            if outcome == Greeted::Password && sent {
+                let mut password = self.greeter.take_password();
+                sent = GreetIn::Password(&password).encode(&mut message).is_some_and(|n| taaj::send(channel, &message[..n], &[]).is_ok());
+                gui::greeter::wipe(&mut password);
+            }
+            gui::greeter::wipe(&mut name);
+            for byte in message.iter_mut() {
+                // SAFETY: valid bytes of ours; volatile so the wipe stays.
+                unsafe { core::ptr::write_volatile(byte, 0) };
+            }
+            if !sent {
+                return self.greeter_gone();
+            }
+            // Never what was typed: that a name or password went.
+            println!("[display] the log-in screen: {} sent to the log-in", if outcome == Greeted::Name { "a name" } else { "a name and a password" });
+        }
+        self.greeted(outcome, Some(text), false);
+    }
+
+    /// What the log-in screen did: drawn again, and said (K127) - never a
+    /// byte of a password (`Greeter::spoken_text`).
+    fn greeted(&mut self, outcome: Greeted, text: Option<&[u8]>, note_changed: bool) {
+        if outcome == Greeted::Nothing && !note_changed {
+            return;
+        }
+        // Up over everything: the desk's menu, the power group's question
+        // and a window covering the screen out of its way, as for the
+        // system's screen.
+        if self.greeter.shown() {
+            self.drop_overlays("the log-in screen");
+            self.leave_fullscreen("the log-in screen");
+        }
+        let said = self.greeter.spoken_text(outcome, text, note_changed);
+        self.say(&said);
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
+    /// After a batch was drawn (login-screen-1): SHOWN to the log-in once
+    /// for the ASK now on the screen - the line a test waits for is
+    /// written then, so no key is typed before the field takes keys.
+    fn greeter_drawn(&mut self) {
+        if !self.greeter_shown_owed || self.greeter.state() != gui::greeter::State::Asking {
+            return;
+        }
+        self.greeter_shown_owed = false;
+        let Some(channel) = self.greeter_channel else { return };
+        let mut message = [0u8; 1];
+        let sent = gui::protocol::GreetIn::Shown.encode(&mut message).is_some_and(|n| taaj::send(channel, &message[..n], &[]).is_ok());
+        if !sent {
+            self.greeter_gone();
+        }
+    }
+
+    /// SESSION_CLOSE_WINDOWS on session `id`'s hold (login-screen-1):
+    /// every window it opened asked to close, as its close box would -
+    /// a program with unsaved work asks first. SESSION_WINDOWS_GONE once
+    /// none is left (now, if it has none).
+    fn close_session_windows(&mut self, id: SessionId) {
+        let windows: Vec<Id> = self.routes.windows_of(Door::Session(id)).into_iter().filter(|&w| self.popups.get(w).is_none()).collect();
+        println!("[display] session {id}: logging off - its {} window{} asked to close", windows.len(), if windows.len() == 1 { "" } else { "s" });
+        if !self.closing.contains(&id) {
+            self.closing.push(id);
+        }
+        for window in windows {
+            if let Some(client) = self.client(window) {
+                client.send(Event::Close);
+            }
+        }
+        self.windows_gone_if_none(id);
+    }
+
+    /// Session `id`, asked to close its windows, has none left: its
+    /// log-in told (SESSION_WINDOWS_GONE), once.
+    fn windows_gone_if_none(&mut self, id: SessionId) {
+        if !self.closing.contains(&id) || self.routes.count(Door::Session(id)) > 0 {
+            return;
+        }
+        self.closing.retain(|&s| s != id);
+        if let Some(session) = self.routes.sessions().iter().find(|s| s.id == id) {
+            let _ = taaj::send(session.hold, &[gui::protocol::SESSION_WINDOWS_GONE], &[]);
+            println!("[display] session {id}: no window left - its log-in told");
+        }
     }
 }
 
@@ -8388,6 +8833,8 @@ impl Server {
         }
         self.trusted.set_checker(true);
         println!("[display] the lock now opens with the password of the session's user, checked by the log-in");
+        // The menu's Log off, now that the log-in can be told.
+        self.refresh_power();
     }
 
     /// The checker closed - the session ended, or the log-in went - or
@@ -8398,6 +8845,28 @@ impl Server {
         }
         if let Some(hold) = &self.hold {
             hold.forget(CHECKER_KEPT);
+        }
+        // The session the check was for is over (login-screen-1, review
+        // round 4): what it copied and was told is nobody's now - an
+        // administrator's session on the machine's door has no session
+        // of the display's whose end would drop them.
+        self.drop_shared();
+        // No log-in to tell: no Log off in the menu.
+        self.refresh_power();
+    }
+
+    /// The clipboard emptied and the notices dropped: a session's,
+    /// never the next one's.
+    fn drop_shared(&mut self) {
+        if let Some(old) = self.clipboard.take() {
+            let _ = taaj::close(old.memory);
+        }
+        if !self.notices.is_empty() {
+            self.notices.clear();
+            for n in 0..NOTICES {
+                let rect = self.notice_rect(n);
+                self.damage.add(rect);
+            }
         }
     }
 
@@ -8437,6 +8906,7 @@ impl Server {
             Err(_) => {
                 println!("[display] the log-in's checker closed: its session ended");
                 self.checker_gone();
+                self.cover_if_session_ended();
                 let outcome = self.trusted.set_checker(false);
                 self.trusted_said(outcome);
             }
@@ -8527,6 +8997,24 @@ impl Server {
             }
         });
         self.checker = checker;
+        // The log-in screen's channel (login-screen-1): a log-in is
+        // there - the display comes back covered, before anything is
+        // drawn, and says Hello (below) so the log-in says what to ask.
+        if let Some((_, handles)) = hold.take(GREETER_KEPT) {
+            match handles.as_slice() {
+                &[channel] => {
+                    self.greeter_channel = Some(channel);
+                    hold.keep(GREETER_KEPT, &[], &[channel]);
+                    self.greeter.busy("");
+                }
+                _ => {
+                    for handle in handles {
+                        let _ = taaj::close(handle);
+                    }
+                    hold.forget(GREETER_KEPT);
+                }
+            }
+        }
         if let Some((data, handles)) = hold.take(LOCK_KEPT) {
             for handle in handles {
                 let _ = taaj::close(handle);
@@ -8543,6 +9031,10 @@ impl Server {
         self.hold = Some(hold);
         if let Some(hold) = &self.hold {
             hold.keep(LOCK_KEPT, &self.trusted.kept(), &[]);
+        }
+        if self.greeter_channel.is_some() {
+            println!("[display] the log-in screen's channel kept across the restart: covered until the log-in says");
+            self.greeter_hello();
         }
     }
 
@@ -8578,7 +9070,7 @@ impl Server {
         let title = String::from(core::str::from_utf8(title.as_bytes()).unwrap_or("?"));
         let permitted = self.programs.may_fullscreen(id) && self.desktop.focus() == Some(id);
         let Some(client) = self.client(id) else { return };
-        if !gui::limits::may_cover(asked, permitted) || self.terminal == Some(id) || client.chooser || self.trusted.active() {
+        if !gui::limits::may_cover(asked, permitted) || self.terminal == Some(id) || client.chooser || self.system_screen() {
             client.send(Event::Fullscreen(gui::protocol::FULL_REFUSED));
             println!("[display] window {id} \"{title}\": full screen refused - its program may not (the user's Super+F, or `fullscreen` in its manifest)");
             return;
@@ -8749,7 +9241,7 @@ impl Server {
         if self.popups.is_empty() {
             return;
         }
-        let ended = if self.trusted.active() {
+        let ended = if self.system_screen() {
             self.popups.end_all(gui::popup::PARENT)
         } else {
             let root = self.popups.root();
@@ -8782,7 +9274,7 @@ impl Server {
         if !taaj::memory_size(memory).is_ok_and(|size| size >= ask.bytes()) {
             return refuse("the memory is smaller than the window");
         }
-        if self.trusted.active() {
+        if self.system_screen() {
             return refuse("the system's screen is up");
         }
         // Counted as its parent's: the same door, program and limits.
@@ -9124,6 +9616,12 @@ fn main() -> i64 {
         last_buttons: 0,
         trusted: Trusted::new(salt(), |input| crypto::sha2::sha256(input)),
         checker: None,
+        greeter: Greeter::new(),
+        greeter_channel: None,
+        greeter_shown_owed: false,
+        unsaved: Vec::new(),
+        closing: Vec::new(),
+        desk_picture_by: None,
         programs: Programs::default(),
         popups: Popups::new(),
         window_limit: gui::limits::PROGRAM_DEFAULT,
@@ -9310,6 +9808,8 @@ fn main() -> i64 {
         Checker,
         LimitSetting,
         Program(u32),
+        /// The log-in screen's channel (login-screen-1).
+        Greeter,
     }
     loop {
         // First, between batches, whoever asks if this loop is turning.
@@ -9400,6 +9900,9 @@ fn main() -> i64 {
         }
         if let Some(channel) = server.checker {
             wait_on(channel, From::Checker);
+        }
+        if let Some(channel) = server.greeter_channel {
+            wait_on(channel, From::Greeter);
         }
         if let Some(watched) = &server.limit_setting {
             for channel in watched.waits() {
@@ -9534,7 +10037,7 @@ fn main() -> i64 {
                         // The desktop's picture without a window
                         // (desktop-basics-1): `wallpaper`'s.
                         Ok((n, given)) if !on_link && gui::protocol::DeskPicture::decode(&message[..n]).is_some() => {
-                            server.desk_picture(&message[..n], &handles[..given]);
+                            server.desk_picture(&message[..n], &handles[..given], Door::Machine);
                         }
                         Ok((n, given)) => {
                             server.open(&message[..n], &handles[..given], on_link, Door::Machine, None, None);
@@ -9567,11 +10070,16 @@ fn main() -> i64 {
                             server.take_checker(&handles[..given]);
                             break;
                         }
+                        // The log-in screen's channel (login-screen-1).
+                        Ok((n, given)) if gui::protocol::is_greeter(&message[..n]) => {
+                            server.take_greeter(&handles[..given]);
+                            break;
+                        }
                         Ok((_, given)) => {
                             for &handle in &handles[..given] {
                                 let _ = taaj::close(handle);
                             }
-                            println!("[display] the session door: a message that is not SESSION, PROGRAM or CHECKER dropped");
+                            println!("[display] the session door: a message that is not SESSION, PROGRAM, CHECKER or GREETER dropped");
                         }
                         // init keeps its far end, so this is not to be;
                         // not waited on again rather than woken for ever.
@@ -9652,7 +10160,7 @@ fn main() -> i64 {
                     match taaj::receive(door, &mut message, &mut handles) {
                         Ok((n, 0)) => server.notice(&message[..n]),
                         Ok((n, given)) if gui::protocol::is_session(&message[..n]) => server.register_session(Door::Session(id), &handles[..given]),
-                        Ok((n, given)) if gui::protocol::DeskPicture::decode(&message[..n]).is_some() => server.desk_picture(&message[..n], &handles[..given]),
+                        Ok((n, given)) if gui::protocol::DeskPicture::decode(&message[..n]).is_some() => server.desk_picture(&message[..n], &handles[..given], Door::Session(id)),
                         Ok((n, given)) => {
                             server.open(&message[..n], &handles[..given], false, Door::Session(id), None, None);
                             break;
@@ -9676,6 +10184,12 @@ fn main() -> i64 {
                         break;
                     }
                 }
+                From::Greeter => {
+                    server.greeter_message();
+                    if server.greeter_channel.is_none() {
+                        break;
+                    }
+                }
                 From::LimitSetting => server.limit_setting_event(waited[ready]),
                 // A program's own door (k125-lock-1): as the machine's,
                 // its windows counted against its limit.
@@ -9687,7 +10201,7 @@ fn main() -> i64 {
                         Ok((n, given)) if gui::protocol::is_session(&message[..n]) => {
                             server.refuse_session(&handles[..given], gui::protocol::SESSION_NOT_REGISTRATION);
                         }
-                        Ok((n, given)) if gui::protocol::DeskPicture::decode(&message[..n]).is_some() => server.desk_picture(&message[..n], &handles[..given]),
+                        Ok((n, given)) if gui::protocol::DeskPicture::decode(&message[..n]).is_some() => server.desk_picture(&message[..n], &handles[..given], Door::Machine),
                         Ok((n, given)) => {
                             server.open(&message[..n], &handles[..given], false, Door::Machine, Some(id), None);
                             break;
@@ -9838,13 +10352,18 @@ fn main() -> i64 {
                 server.compose_with(*rect, &plan);
                 composed.push(plan);
             }
-            if server.zoom > 1 && !server.trusted.active() {
+            if server.zoom > 1 {
                 // The magnifier (K127): the whole view again, as the
-                // pointer moves it.
+                // pointer moves it - the system's screens too
+                // (login-screen-1), the lock's and the log-in's, which
+                // are the back buffer's alone.
                 server.present_zoomed(&mut mouse);
                 // Its GPU windows drawn by the GPU, at the view's scale
-                // (k229-blend-1): not their stale memory.
-                blitted.extend(server.gpu_magnified());
+                // (k229-blend-1): not their stale memory. Never over a
+                // system's screen: no window shows there.
+                if !server.system_screen() {
+                    blitted.extend(server.gpu_magnified());
+                }
             } else if drawn || batch.moved {
                 server.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
             }
@@ -9864,6 +10383,12 @@ fn main() -> i64 {
         // serial the GPU's driver answers once it is on the screen, if
         // the GPU drew windows in it (k229-compose-1).
         let presented = server.screen.flush();
+        // The log-in screen's ASK on the screen now (login-screen-1):
+        // SHOWN to the log-in. (The screen off: shown at the first key,
+        // which wakes it - said now all the same.)
+        if drew || server.blanker.blank() {
+            server.greeter_drawn();
+        }
         // The windows that asked when their frame is shown, told: those
         // this batch drew, and those whose time has come (`gui::frames`).
         // A window the GPU drew waits for the driver's word (`Held`).
@@ -10010,8 +10535,9 @@ impl Server {
             self.damage.add(old);
             self.damage.add(new);
         }
-        // The system's screen up (K125): the pointer is nobody's.
-        if self.trusted.active() {
+        // The system's screen up (K125), or the log-in's
+        // (login-screen-1): the pointer is nobody's.
+        if self.system_screen() {
             return;
         }
         // A chain of menus open (k233-popup-1): theirs, or nobody's.

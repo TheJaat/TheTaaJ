@@ -224,13 +224,23 @@ pub struct Confirm {
     pub power: Power,
     /// How many windows are open: their unsaved work would be lost.
     pub windows: usize,
+    /// How many of them said their work is not saved (login-screen-1,
+    /// `protocol::Request::Unsaved`).
+    pub unsaved: usize,
     /// Whether the action's button has the focus (else Cancel's).
     yes: bool,
 }
 
 impl Confirm {
     pub fn new(power: Power, windows: usize) -> Confirm {
-        Confirm { power, windows, yes: true }
+        Confirm { power, windows, unsaved: 0, yes: true }
+    }
+
+    /// The same, with `unsaved` of the windows holding unsaved work
+    /// (never more than are open).
+    pub fn with_unsaved(mut self, unsaved: usize) -> Confirm {
+        self.unsaved = unsaved.min(self.windows);
+        self
     }
 
     /// Whether the action's button has the focus.
@@ -243,16 +253,19 @@ impl Confirm {
         match self.power {
             Power::Restart => "Restart the computer?",
             Power::ShutDown => "Shut down the computer?",
+            Power::LogOff => "Log off?",
             Power::Lock | Power::Sleep => "Are you sure?",
         }
     }
 
     /// The line under it: the windows open, which are closed.
     pub fn detail(&self) -> String {
-        match self.windows {
-            0 => String::from("No windows are open."),
-            1 => String::from("1 window is open: work not saved in it is lost."),
-            n => format!("{n} windows are open: work not saved in them is lost."),
+        match (self.windows, self.unsaved) {
+            (0, _) => String::from("No windows are open."),
+            (1, 1) => String::from("1 window is open: it has unsaved work."),
+            (1, _) => String::from("1 window is open: work not saved in it is lost."),
+            (n, 0) => format!("{n} windows are open: work not saved in them is lost."),
+            (n, m) => format!("{n} windows are open: {m} with unsaved work."),
         }
     }
 
@@ -465,9 +478,9 @@ mod tests {
         let room = QUESTION_WIDTH - 2 * MARGIN;
         for face in [crate::look::Face::Bitmap, crate::look::Face::TrueType] {
             let mut chrome = crate::look::Chrome::new(face);
-            for power in [Power::Restart, Power::ShutDown] {
-                for windows in [0, 1, 2, 16, 999] {
-                    let ask = Confirm::new(power, windows);
+            for power in [Power::LogOff, Power::Restart, Power::ShutDown] {
+                for (windows, unsaved) in [(0, 0), (1, 0), (1, 1), (2, 0), (2, 1), (16, 16), (999, 999)] {
+                    let ask = Confirm::new(power, windows).with_unsaved(unsaved);
                     let (first, second) = ask.detail_lines();
                     for line in [ask.title(), first.as_str(), second.as_deref().unwrap_or("")] {
                         assert!(chrome.width(line) <= room, "{line:?} {face:?}");
@@ -477,6 +490,12 @@ mod tests {
             }
         }
         assert_eq!(Confirm::new(Power::Restart, 0).title(), "Restart the computer?");
+        // Log off (login-screen-1): how many hold unsaved work.
+        let off = Confirm::new(Power::LogOff, 3).with_unsaved(2);
+        assert_eq!((off.title(), off.detail().as_str()), ("Log off?", "3 windows are open: 2 with unsaved work."));
+        assert_eq!(Confirm::new(Power::LogOff, 1).with_unsaved(1).detail(), "1 window is open: it has unsaved work.");
+        assert_eq!(Confirm::new(Power::LogOff, 1).with_unsaved(5).unsaved, 1, "never more than are open");
+        assert_eq!(off.action(), "Log off");
         assert!(ask.spoken().contains("Enter: shut down") && ask.spoken().contains("Escape: cancel"));
         // The action has the focus: Enter does it.
         assert!(ask.yes_focused());

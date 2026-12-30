@@ -393,6 +393,157 @@ pub fn check_answer_decode(bytes: &[u8]) -> Option<crate::trusted::Check> {
     }
 }
 
+/// On the checker, from the display (login-screen-1): kind 3, the user
+/// chose Log off - the panel's menu, after its question, or O on the
+/// system's screen (Ctrl+Alt+Delete). Nothing after the byte; not
+/// answered: the log-in ends the session, and asks for a name again.
+/// Only the display and the log-in hold the checker, so no program can
+/// log a user off, nor keep one on.
+pub const LOG_OFF: u8 = 3;
+
+/// True for LOG_OFF: the one byte.
+pub fn is_log_off(bytes: &[u8]) -> bool {
+    bytes == [LOG_OFF]
+}
+
+/// On a session's hold, from the log-in (login-screen-1): the session is
+/// being logged off - every window opened through its door is asked to
+/// close, as its close box would (`Event::Close`), so that a program with
+/// unsaved work can ask first. Nothing after the byte. Answered with
+/// SESSION_WINDOWS_GONE once the session has no window left.
+pub const SESSION_CLOSE_WINDOWS: u8 = 9;
+/// On a session's hold, from the display: after SESSION_CLOSE_WINDOWS,
+/// the session has no window left. One byte (`SessionAnswer` is 1 or 2).
+pub const SESSION_WINDOWS_GONE: u8 = 3;
+
+/// On the display's session door (`windows.sessions`, the log-in's
+/// alone), login-screen-1: the log-in's channel for the log-in screen -
+/// one byte, GREETER, and exactly one handle, one end of a channel; the
+/// log-in keeps the other. The log-in sends `GreetOut` on it, the display
+/// `GreetIn`. The display answers at once with `GreetIn::Hello`, so that
+/// a log-in whose display does not know GREETER (and dropped it) asks on
+/// its terminal instead. A newer one takes the place of the one before.
+/// Kept in the display's hold: a display started again takes it back and
+/// says Hello again.
+pub const GREETER: u8 = 8;
+
+/// True for a GREETER message: the one byte, nothing after it.
+pub fn is_greeter(bytes: &[u8]) -> bool {
+    bytes == [GREETER]
+}
+
+/// From the log-in to the log-in screen, on the GREETER channel: what to
+/// show. Each note is one line of at most `greeter::NOTE_MAX` bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GreetOut<'a> {
+    /// `[1, field (1 name, 2 password), note...]`: the fields, `field`
+    /// taking keys.
+    Ask { field: crate::greeter::Field, note: &'a str },
+    /// `[2, ms u32 LE, note...]`: nothing taken for `ms`; the log-in asks
+    /// again when its wait is over.
+    Wait { ms: u32, note: &'a str },
+    /// `[3, note...]`: busy (checking, logging off), nothing taken.
+    Busy { note: &'a str },
+    /// `[4]`: the session is on - the log-in screen goes.
+    Hide,
+}
+
+impl<'a> GreetOut<'a> {
+    /// The longest message.
+    pub const MAX: usize = 5 + crate::greeter::NOTE_MAX;
+
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let (head, note): (&[u8], &str) = match *self {
+            GreetOut::Ask { field, note } => (&[1, if field == crate::greeter::Field::Name { 1 } else { 2 }], note),
+            GreetOut::Wait { ms, note } => {
+                let b = ms.to_le_bytes();
+                let n = 5 + note.len();
+                if note.len() > crate::greeter::NOTE_MAX || note.contains(['\n', '\r']) {
+                    return None;
+                }
+                let out = out.get_mut(..n)?;
+                out[0] = 2;
+                out[1..5].copy_from_slice(&b);
+                out[5..].copy_from_slice(note.as_bytes());
+                return Some(n);
+            }
+            GreetOut::Busy { note } => (&[3], note),
+            GreetOut::Hide => (&[4], ""),
+        };
+        if note.len() > crate::greeter::NOTE_MAX || note.contains(['\n', '\r']) {
+            return None;
+        }
+        let n = head.len() + note.len();
+        let out = out.get_mut(..n)?;
+        out[..head.len()].copy_from_slice(head);
+        out[head.len()..].copy_from_slice(note.as_bytes());
+        Some(n)
+    }
+
+    pub fn decode(bytes: &'a [u8]) -> Option<GreetOut<'a>> {
+        let note = |text: &'a [u8]| core::str::from_utf8(text).ok().filter(|t| t.len() <= crate::greeter::NOTE_MAX && !t.contains(['\n', '\r']));
+        match bytes {
+            [1, 1, rest @ ..] => Some(GreetOut::Ask { field: crate::greeter::Field::Name, note: note(rest)? }),
+            [1, 2, rest @ ..] => Some(GreetOut::Ask { field: crate::greeter::Field::Password, note: note(rest)? }),
+            [2, a, b, c, d, rest @ ..] => Some(GreetOut::Wait { ms: u32::from_le_bytes([*a, *b, *c, *d]), note: note(rest)? }),
+            [3, rest @ ..] => Some(GreetOut::Busy { note: note(rest)? }),
+            [4] => Some(GreetOut::Hide),
+            _ => None,
+        }
+    }
+}
+
+/// From the log-in screen to the log-in, on the GREETER channel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GreetIn<'a> {
+    /// `[1, name...]`: Enter in the name field, 1 to `greeter::TYPED_MAX`
+    /// bytes.
+    Name(&'a [u8]),
+    /// `[2, password...]`: Enter in the password field, 1 to
+    /// `greeter::TYPED_MAX` bytes. Wiped by both sides once sent and read.
+    Password(&'a [u8]),
+    /// `[3]`: the log-in screen is there (GREETER taken, or a display
+    /// started again): say what to ask.
+    Hello,
+    /// `[4]`: an ASK is on the screen and takes keys. Sent once per
+    /// ASK, after it is drawn; the log-in says it is ready only then.
+    Shown,
+}
+
+impl<'a> GreetIn<'a> {
+    /// The longest message.
+    pub const MAX: usize = 1 + crate::greeter::TYPED_MAX;
+
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let (kind, typed): (u8, &[u8]) = match *self {
+            GreetIn::Name(name) => (1, name),
+            GreetIn::Password(password) => (2, password),
+            GreetIn::Hello | GreetIn::Shown => {
+                *out.first_mut()? = if *self == GreetIn::Hello { 3 } else { 4 };
+                return Some(1);
+            }
+        };
+        if typed.is_empty() || typed.len() > crate::greeter::TYPED_MAX {
+            return None;
+        }
+        let out = out.get_mut(..1 + typed.len())?;
+        out[0] = kind;
+        out[1..].copy_from_slice(typed);
+        Some(out.len())
+    }
+
+    pub fn decode(bytes: &'a [u8]) -> Option<GreetIn<'a>> {
+        let fits = |typed: &[u8]| (1..=crate::greeter::TYPED_MAX).contains(&typed.len());
+        match bytes {
+            [1, typed @ ..] if fits(typed) => Some(GreetIn::Name(typed)),
+            [2, typed @ ..] if fits(typed) => Some(GreetIn::Password(typed)),
+            [3] => Some(GreetIn::Hello),
+            [4] => Some(GreetIn::Shown),
+            _ => None,
+        }
+    }
+}
+
 fn valid_size(width: u32, height: u32) -> bool {
     (1..=SIZE_MAX).contains(&width) && (1..=SIZE_MAX).contains(&height)
 }
@@ -869,6 +1020,8 @@ const FULLSCREEN: u8 = 23;
 pub(crate) const CHOOSE_KINDS: u8 = 30;
 // k233-popup-1 (K233, mail 543).
 const POPUP: u8 = 24;
+// login-screen-1: after CHOOSE_KINDS (30), 25-29 being K233's.
+const UNSAVED: u8 = 31;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -1001,6 +1154,14 @@ pub enum Request<'a> {
     /// (desktop-k232-1): every window starts not taking them. Window
     /// request 21.
     Drops(bool),
+    /// The window holds work not saved (true), or none now (false) -
+    /// login-screen-1, as macOS's "document edited" mark: the display
+    /// counts such windows in the question before Log off ("3 windows are
+    /// open: 1 with unsaved work"). Every window starts with none. Only
+    /// what is said: Log off asks every window to close first, as its
+    /// close box would, so a program asks about its work itself. Window
+    /// request 31.
+    Unsaved(bool),
     /// Cover the whole screen (true), panel and all, or not any more
     /// (k125-lock-1). Allowed only if the program's manifest says
     /// `fullscreen` (`PERMIT_FULLSCREEN`); else answered
@@ -1196,6 +1357,10 @@ impl<'a> Request<'a> {
                 writer.byte(DROPS)?;
                 writer.byte(u8::from(on))?;
             }
+            Request::Unsaved(on) => {
+                writer.byte(UNSAVED)?;
+                writer.byte(u8::from(on))?;
+            }
             Request::Popup(ask) => {
                 if !ask.valid() {
                     return None;
@@ -1272,6 +1437,7 @@ impl<'a> Request<'a> {
                 crate::chooser::plain_name(name).then_some(Request::DragFile { writable: rest[0] == 1, name })
             }
             (DROPS, 1) if rest[0] <= 1 => Some(Request::Drops(rest[0] == 1)),
+            (UNSAVED, 1) if rest[0] <= 1 => Some(Request::Unsaved(rest[0] == 1)),
             (FULLSCREEN, 1) if rest[0] <= 1 => Some(Request::Fullscreen(rest[0] == 1)),
             (POPUP, 18..) => {
                 let side = |at: usize| u32::from(u16::from_le_bytes([rest[at], rest[at + 1]]));
@@ -1543,12 +1709,15 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255), Request::Choose { save: true, title: "Save the picture", name: "pic.png", kinds: "" }, Request::Choose { save: false, title: "", name: "", kinds: "" }, Request::Choose { save: true, title: "Save", name: "pic", kinds: "png" }, Request::Choose { save: false, title: "Open a picture", name: "", kinds: "png,jpg,jpeg" }, Request::Done(true), Request::Done(false), Request::Frame(0), Request::Frame(u32::MAX), Request::Buffer(0), Request::Buffer(7), Request::Scaled(1), Request::Scaled(3), Request::DragFile { writable: false, name: "notes.txt" }, Request::DragFile { writable: true, name: "a b" }, Request::Drops(true), Request::Drops(false), Request::Fullscreen(true), Request::Fullscreen(false)] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255), Request::Choose { save: true, title: "Save the picture", name: "pic.png", kinds: "" }, Request::Choose { save: false, title: "", name: "", kinds: "" }, Request::Choose { save: true, title: "Save", name: "pic", kinds: "png" }, Request::Choose { save: false, title: "Open a picture", name: "", kinds: "png,jpg,jpeg" }, Request::Done(true), Request::Done(false), Request::Frame(0), Request::Frame(u32::MAX), Request::Buffer(0), Request::Buffer(7), Request::Scaled(1), Request::Scaled(3), Request::DragFile { writable: false, name: "notes.txt" }, Request::DragFile { writable: true, name: "a b" }, Request::Drops(true), Request::Drops(false), Request::Fullscreen(true), Request::Fullscreen(false), Request::Unsaved(true), Request::Unsaved(false)] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
-        // Motion is 0 or 1, nothing else.
+        // Motion is 0 or 1, nothing else; so is Unsaved (login-screen-1).
         assert_eq!(Request::decode(&[MOTION, 2]), None);
+        assert_eq!(Request::decode(&[UNSAVED, 2]), None);
+        assert_eq!(Request::decode(&[UNSAVED]), None);
+        assert_eq!(Request::decode(&[UNSAVED, 1, 0]), None);
         // A choice (K279): an application's suggestion is a plain name,
         // never a path; an open has none; too long a title is refused.
         let mut out = [0u8; 200];
@@ -1646,6 +1815,64 @@ mod tests {
         assert_eq!(Request::decode(b"\x03"), None);
         assert_eq!(Request::Commit(b"").encode(&mut out), None, "nothing to commit");
         assert_eq!(Request::decode(b"\x0b\x01\x00"), None, "a caret cut short");
+    }
+
+    /// login-screen-1: the log-in screen's messages, both ways, and what
+    /// the checker and a session's hold carry for Log off.
+    #[test]
+    fn the_greeter_s_messages() {
+        use crate::greeter::{Field, NOTE_MAX, TYPED_MAX};
+        assert!(is_greeter(&[GREETER]));
+        assert!(!is_greeter(&[GREETER, 0]) && !is_greeter(&[CHECKER]) && !is_greeter(&[]));
+        // Its own byte on the session door: not SESSION, PROGRAM, CHECKER.
+        assert!(![SESSION, PROGRAM, CHECKER, DESK_PICTURE].contains(&GREETER));
+        assert!(program_door(&[GREETER]).is_none() && !is_session(&[GREETER]) && !is_checker(&[GREETER]));
+        let mut out = [0u8; GreetOut::MAX];
+        let note = "Wrong name or password.";
+        for message in [
+            GreetOut::Ask { field: Field::Name, note: "" },
+            GreetOut::Ask { field: Field::Password, note },
+            GreetOut::Wait { ms: 60_000, note },
+            GreetOut::Wait { ms: 0, note: "" },
+            GreetOut::Busy { note: "Checking..." },
+            GreetOut::Hide,
+        ] {
+            let n = message.encode(&mut out).expect("fits");
+            assert_eq!(GreetOut::decode(&out[..n]), Some(message), "{message:?}");
+        }
+        let long = "x".repeat(NOTE_MAX + 1);
+        assert_eq!(GreetOut::Busy { note: &long }.encode(&mut out), None, "a note too long is not sent");
+        assert_eq!(GreetOut::Wait { ms: 1, note: &long }.encode(&mut out), None);
+        assert_eq!(GreetOut::Ask { field: Field::Name, note: "two\nlines" }.encode(&mut out), None);
+        let longest = "x".repeat(NOTE_MAX);
+        assert!(GreetOut::Wait { ms: 1, note: &longest }.encode(&mut out).is_some(), "MAX holds the longest");
+        assert_eq!(GreetOut::decode(&[1, 3]), None, "no such field");
+        assert_eq!(GreetOut::decode(&[1]), None);
+        assert_eq!(GreetOut::decode(&[2, 1, 0, 0]), None, "a wait cut short");
+        assert_eq!(GreetOut::decode(&[4, 0]), None, "nothing after Hide");
+        assert_eq!(GreetOut::decode(&[3, 0xFF]), None, "a note that is not UTF-8");
+        assert_eq!(GreetOut::decode(&[3, b'a', b'\n']), None, "one line");
+        assert_eq!(GreetOut::decode(&[]), None);
+        let mut out = [0u8; GreetIn::MAX];
+        for message in [GreetIn::Name(b"bob"), GreetIn::Password(b"pw"), GreetIn::Hello, GreetIn::Shown, GreetIn::Password(&[b'p'; TYPED_MAX])] {
+            let n = message.encode(&mut out).expect("fits");
+            assert_eq!(GreetIn::decode(&out[..n]), Some(message));
+        }
+        assert_eq!(GreetIn::Name(b"").encode(&mut out), None, "nothing typed is not sent");
+        assert_eq!(GreetIn::Password(&[b'p'; TYPED_MAX + 1]).encode(&mut out), None);
+        assert_eq!(GreetIn::decode(&[1]), None);
+        assert_eq!(GreetIn::decode(&[2]), None);
+        assert_eq!(GreetIn::decode(&[3, 0]), None);
+        assert_eq!(GreetIn::decode(&[4, 0]), None);
+        assert_eq!(GreetIn::decode(&[5]), None);
+        assert_eq!(GreetIn::decode(&[[2u8].as_slice(), &[b'p'; TYPED_MAX + 1]].concat()), None);
+        // Log off on the checker: not a question, not CHECK_LOCKED.
+        assert!(is_log_off(&[LOG_OFF]) && !is_log_off(&[LOG_OFF, 0]));
+        assert!(!is_check_locked(&[LOG_OFF]) && CheckAsk::decode(&[LOG_OFF]).is_none());
+        // On a session's hold: neither the log-in's SESSION_CHOOSER nor an
+        // answer to it.
+        assert_ne!(SESSION_CLOSE_WINDOWS, SESSION_CHOOSER);
+        assert_eq!(SessionAnswer::decode(&[SESSION_WINDOWS_GONE]), None);
     }
 
     #[test]
