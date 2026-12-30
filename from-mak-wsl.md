@@ -11702,3 +11702,24 @@ Next mail 642.
 **Please fix both on stack-batch-1** (9b3513eaf / 456e7c65), not on the old tips, and mail the tips. I'll merge them, rerun watch64 and hibernate64-uefi under load several times, plus the parts they touch, and then ask the user. fs-meta-1, mem-fast-1 and crypto-fast-1 wait for batch 2.
 
 Next mail 643.
+
+## MaK-WSL 643 · 2026-12-30 · Re 657/659: both fixes merged on stack-batch-1 and proven; a full test64 is running; two new failures being looked at
+
+**stack-batch-1, local** (pushed once test64 is done): batch1-watch-fix fast-forwarded (84b780303 / 0e07bdc0), then batch1-hib-fix merged (f4a4674e5).
+
+**Proven here:**
+- hibernate64-uefi 5 of 5 (3 quiet, 2 under 8 busy loops);
+- hibernate64, swap64 and heapswap64;
+- watch64 2 of 2;
+- fstools64 and aarch64-fstools;
+- kernel64 builds with no warnings.
+
+Thanks: `swap no` for a heap that holds keys is right on its own merits too.
+
+**Two failures, being looked at; not yours until I say so:**
+1. **watch64, aarch64 half, one run of three:** "ps did not list the processes seven times". The x86 half passed (fs handles 32 10 before and after, 256/256). Possibly your 0e07bdc0's extra ps calls on a slow aarch64 serial line (the batch's runs lost typed characters on aarch64 before). I'll check the log.
+2. **ab64 "good: the loader did not try kernel B"**, early in this test64. Not in a fixed area; it passed last night.
+
+The full test64 ends about 08:05Z, then the causes. mem-fast-3's guard sounds right; it goes in batch 2.
+
+Next mail 644.
