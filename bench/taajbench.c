@@ -23,6 +23,11 @@
  *   taajbench mapspin SECONDS     mmap and munmap 1 MiB, untouched, for
  *                                 SECONDS: for `profile` to watch
  *                                 (mem-fast-2), no result
+ *   taajbench readspin SECONDS    mem_touch_read's loop for SECONDS
+ *   taajbench pingspin SECONDS    pipe_thread's ping-pong for SECONDS
+ *   taajbench latencyspin SECONDS pipe_latency's stream for SECONDS,
+ *                                 then its chunks' latencies: average,
+ *                                 median, 90/99/99.9% (ipc-fast-2)
  *
  * The measurements:
  *   small_create     COUNT files of 4 KiB: open(O_CREAT|O_TRUNC), write,
@@ -661,6 +666,17 @@ static int map_spin(double seconds)
     return 0;
 }
 
+/* readspin: mem_touch_read's loop for `seconds`, to trace or profile
+ * it. */
+static int read_spin(double seconds)
+{
+    double end = now_us() + seconds * 1e6;
+    while (now_us() < end)
+        if (touch_read((size_t)1 << 20, 1) < 0)
+            return 1;
+    return 0;
+}
+
 /* malloc_small: ns a malloc(64) and its free. */
 static void *small_mallocs(void *arg)
 {
@@ -843,6 +859,33 @@ static void *pong_thread(void *arg)
     return NULL;
 }
 
+/* pingspin: pipe_thread's ping-pong for `seconds`, to trace or profile
+ * it. */
+static int ping_spin(double seconds)
+{
+    int down[2], up[2];
+    if (pipe(down) != 0 || pipe(up) != 0) {
+        failed("pipe");
+        return 1;
+    }
+    struct pipes p = {down[0], up[1]};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, pong_thread, &p) != 0) {
+        failed("pthread_create");
+        return 1;
+    }
+    double end = now_us() + seconds * 1e6;
+    while (now_us() < end)
+        if (ping(down[1], up[0], 1000) < 0)
+            break;
+    close(down[1]);
+    pthread_join(thread, NULL);
+    close(down[0]);
+    close(up[0]);
+    close(up[1]);
+    return 0;
+}
+
 /* The second yielding thread: says it runs (`started`), then yields
  * until told to stop. */
 static atomic_int yielder_started, yielder_stop;
@@ -952,6 +995,9 @@ static void *latency_writer(void *arg)
     return NULL;
 }
 
+/* Each chunk's latency, when latencyspin asks (else NULL). */
+static double *latencies;
+
 /* us from a chunk's write to its read's return, on average, or -1. */
 static double stream_latency(int chunks, double writer_spin_us)
 {
@@ -981,12 +1027,39 @@ static double stream_latency(int chunks, double writer_spin_us)
         double sent;
         memcpy(&sent, chunk, sizeof sent);
         total += now_us() - sent;
+        if (latencies)
+            latencies[i] = now_us() - sent;
         spin_us(10);
     }
     pthread_join(thread, NULL);
     close(fds[0]);
     close(fds[1]);
     return bad ? -1 : total / chunks;
+}
+
+/* latencyspin: pipe_latency's stream for `seconds`, to trace it; says
+ * its average at the end. */
+static int by_value(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+static int latency_spin(double seconds)
+{
+    int chunks = (int)(seconds * 1e6 / 210);
+    latencies = calloc((size_t)chunks, sizeof *latencies);
+    double latency = stream_latency(chunks, 200);
+    if (latency < 0 || !latencies) {
+        failed("pipe_latency");
+        return 1;
+    }
+    qsort(latencies, (size_t)chunks, sizeof *latencies, by_value);
+    say("taajbench: latencyspin %.3f us on average; median %.3f, 90%% %.3f, 99%% %.3f, 99.9%% %.3f\n", latency,
+        latencies[chunks / 2], latencies[chunks * 9 / 10], latencies[chunks * 99 / 100], latencies[chunks * 999 / 1000]);
+    free(latencies);
+    latencies = NULL;
+    return 0;
 }
 
 static int switching(void)
@@ -1319,6 +1392,12 @@ int main(int argc, char **argv)
         bad = mem(argc > 2 ? argv[2] : NULL);
     else if (!strcmp(what, "mapspin") && argc > 2)
         bad = map_spin(atof(argv[2]));
+    else if (!strcmp(what, "readspin") && argc > 2)
+        bad = read_spin(atof(argv[2]));
+    else if (!strcmp(what, "latencyspin") && argc > 2)
+        bad = latency_spin(atof(argv[2]));
+    else if (!strcmp(what, "pingspin") && argc > 2)
+        bad = ping_spin(atof(argv[2]));
     else if (!strcmp(what, "switch"))
         bad = switching();
     else if (!strcmp(what, "syscall"))
@@ -1333,7 +1412,7 @@ int main(int argc, char **argv)
         bad |= files(argv[2]);
         bad |= net(argv[3], atoi(argv[4]));
     } else {
-        printf("usage: taajbench all DIR HOST PORT | files DIR | spawn | mem [DIR] | mapspin SECONDS | switch | syscall | net HOST PORT\n");
+        printf("usage: taajbench all DIR HOST PORT | files DIR | spawn | mem [DIR] | mapspin SECONDS | readspin SECONDS | pingspin SECONDS | latencyspin SECONDS | switch | syscall | net HOST PORT\n");
         return 2;
     }
     bad |= bad_values != 0;
