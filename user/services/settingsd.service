@@ -8,6 +8,10 @@
 # settings.admin, and gives it on only in an administrator's session.
 # Its grant is the 4th (startup handle 3), after the files.
 # Its heap is never swapped (K292, the M5 review):
+# Four times a service's share of the CPU while others are busy too
+# (boot-fast-1): the terminal's first frame waits for its answer (the
+# kept zoom). It is idle nearly always, so it costs nothing then.
+weight 400
 swap no power, whose heap is never swapped, asks it - also while it suspends or hibernates
 grant settings.in receive
 grant settings.change.in receive

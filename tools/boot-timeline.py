@@ -189,6 +189,13 @@ def self_tests(stamped):
 
 
 INIT_TIMES = re.compile(r"\[init\] start times, ms since boot:(.*)")
+# The moments a program stamps with the system's own clock (boot-fast-1):
+# the serial line's stamps come late by what waits ahead in it - on a
+# boot of 10 KB of services' lines, a tenth of a second.
+OWN_CLOCK = [
+    ("desktop", re.compile(r"^\[display\] painted .*; (\d+\.\d+) ms after the kernel started")),
+    ("shell", re.compile(r"^\[shell\] ready .*; (\d+\.\d+) ms after the kernel started")),
+]
 STAMPED = re.compile(r"^\s*(\d+\.\d+)  (.*)$")
 
 
@@ -220,6 +227,36 @@ def init_times(stamped):
     return []
 
 
+def own_clock(stamped):
+    """{name: ms after the kernel's start}, by the system's own clock: init's
+    start and its launches' end (its start times line), the desktop's
+    first frame and the shell's prompt (their own lines)."""
+    found = {}
+    for _, line in stamped:
+        times = INIT_TIMES.search(line)
+        if times and "init" not in found:
+            for word in times.group(1).split():
+                name, _, ms = word.rpartition("@")
+                try:
+                    at = float(ms)
+                except ValueError:
+                    continue
+                if name == "init":
+                    found["init"] = at
+                elif name == "end":
+                    found["launched"] = at
+                elif "first launch" not in found:
+                    found["first launch"] = at
+        for name, pattern in OWN_CLOCK:
+            hit = pattern.search(line)
+            if hit and name not in found:
+                found[name] = float(hit.group(1))
+    return found
+
+
+OWN_ORDER = ["init", "first launch", "launched", "desktop", "shell"]
+
+
 def chart_rows(stamped):
     """The chart: [(label, start s, length s)] on QEMU's time; a length
     of 0 is a moment."""
@@ -232,7 +269,12 @@ def chart_rows(stamped):
         if done is not None:
             rows.append(("kernel", kernel, done - kernel))
         for name, start, end in init_times(stamped):
-            rows.append(("init starts " + name, kernel + start / 1000, (end - start) / 1000))
+            label = "init's own start" if name == "init" else "init starts " + name
+            rows.append((label, kernel + start / 1000, (end - start) / 1000))
+        own = own_clock(stamped)
+        for name in ("desktop", "shell"):
+            if name in own:
+                rows.append((name + ", its own clock", kernel + own[name] / 1000, 0.0))
     for name in ("desktop", "services", "shell"):
         if name in found:
             rows.append((name, found[name], 0.0))
@@ -286,6 +328,12 @@ SAMPLE = """\
   2.300  [shell] ready - type a command (try help)
 """
 
+OWN_SAMPLE = [
+    (1.9, "[init] start times, ms since boot: init@700.5 registry@760.0 fs@790.5 end@950.0"),
+    (2.0, "[display] painted the 1280x800 screen from ring 3 (framebuffer at 0x1000); 980.2 ms after the kernel started"),
+    (2.3, "[shell] ready - type a command (try help); 1001.0 ms after the kernel started"),
+]
+
 
 def self_test():
     """The parts that need no QEMU, on a made-up boot."""
@@ -310,6 +358,10 @@ def self_test():
     assert len(lines) == len(rows) and "#" in lines[0] and lines[-1].rstrip().endswith("|")
     picture = svg_chart(rows)
     assert picture.startswith("<svg") and picture.count("<rect") == 1 + 6, picture
+    # The system's own clock: init's start, its launches, the desktop, the shell.
+    assert own_clock(OWN_SAMPLE) == {"init": 700.5, "first launch": 760.0, "launched": 950.0, "desktop": 980.2, "shell": 1001.0}, own_clock(OWN_SAMPLE)
+    assert own_clock(stamped) == {"first launch": 760.0, "launched": 950.0}, own_clock(stamped)
+    assert init_times(OWN_SAMPLE)[0] == ("init", 700.5, 760.0)
     print("boot-timeline: self-test passed")
     return 0
 
@@ -397,6 +449,17 @@ def main():
             print("  %-10s %7.3f s%s" % (name, statistics.median(times),
                                        "  (%s)" % ", ".join("%.2f" % t for t in times)
                                        if len(times) > 1 else ""))
+    # The same by the system's own clock (boot-fast-1): ms after the
+    # kernel's start, with no serial line in between.
+    own = [own_clock(stamped) for stamped, _ in runs]
+    if any(own):
+        print("by the system's own clock (ms after the kernel's start):")
+        for name in OWN_ORDER:
+            times = [o[name] for o in own if name in o]
+            if times:
+                print("  %-12s %7.1f ms%s" % (name, statistics.median(times),
+                                            "  (%s)" % ", ".join("%.1f" % t for t in times)
+                                            if len(times) > 1 else ""))
     ended = all(done for _, done in runs)
     if not ended:
         print("(limit or end: '%s' not seen in every boot)" % args.until)

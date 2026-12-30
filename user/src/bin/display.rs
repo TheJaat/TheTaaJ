@@ -9233,7 +9233,9 @@ fn main() -> i64 {
     server.watch_power();
     // The window limit as kept (k125-lock-1).
     server.ask_window_limit(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
-    println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
+    // When, by the system's own clock (boot-fast-1), as the shell's ready.
+    let tenths = taaj::monotonic_ns() / 100_000;
+    println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p}); {}.{} ms after the kernel started", fb.width, fb.height, tenths / 10, tenths % 10);
     // The blend's SIMD path checked against the scalar one on this CPU,
     // once (k229-2; 16,256 pixels, tens of microseconds). The host tests
     // check every value, but only on the host's CPU: this line is how an

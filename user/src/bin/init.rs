@@ -870,6 +870,14 @@ struct Keeper {
     /// keeper's refusal for good was said; said again only after a KEEP
     /// or FORGET has gone through (`try_kept`).
     refused_said: core::cell::Cell<bool>,
+    /// On a first start (no init ran before this one, so keeper holds
+    /// nothing): every name kept since, the only ones a TAKE can find
+    /// (boot-fast-1). A TAKE of any other is answered "nothing kept"
+    /// here, without asking keeper: the start's hundred channels, each
+    /// asked for first in case an earlier init kept it, cost a round
+    /// trip each. None when an init ran before, or keeper did not
+    /// answer, and after the first starts: every TAKE asks.
+    fresh: core::cell::RefCell<Option<alloc::collections::BTreeSet<alloc::string::String>>>,
 }
 
 /// How long, in all, a pass of init's loop lets its KEEPs and FORGETs
@@ -1001,6 +1009,9 @@ impl Keeper {
     /// Without a keeper nothing was ever kept: Ok(None).
     fn take_answered(&self, name: &str) -> Result<Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>)>, ()> {
         let Some(channel) = self.channel else { return Ok(None) };
+        if self.fresh.borrow().as_ref().is_some_and(|kept| !kept.contains(name)) {
+            return Ok(None);
+        }
         let mut request = alloc::vec![abi::keeper::TAKE, u8::try_from(name.len()).map_err(|_| ())?];
         request.extend_from_slice(name.as_bytes());
         // Not ahead of a KEEP or FORGET still waiting: its answer would be
@@ -1026,6 +1037,9 @@ impl Keeper {
     fn keep(&self, name: &str, data: &[u8], handles: &[Handle]) {
         let Some(channel) = self.channel else { return };
         let Ok(length) = u8::try_from(name.len()) else { return };
+        if let Some(kept) = self.fresh.borrow_mut().as_mut() {
+            kept.insert(alloc::string::String::from(name));
+        }
         let mut request = alloc::vec![abi::keeper::KEEP, length];
         request.extend_from_slice(name.as_bytes());
         request.extend_from_slice(data);
@@ -2261,6 +2275,9 @@ fn restart_gpu(launcher: Handle, driver: &mut GpuDriver) -> bool {
 }
 
 fn main() -> i64 {
+    // When init began (boot-fast-1), for the start times line: what the
+    // kernel took before it, and init's own work before its first launch.
+    let init_started = taaj::monotonic_ns();
     // init's heap is never swapped (swap-default-1): it starts the
     // registry and swapd, so a lookup of "swap" would wait on what it
     // has not started yet.
@@ -2299,12 +2316,19 @@ fn main() -> i64 {
     #[cfg(not(target_arch = "x86_64"))]
     const KEEPER_AT: u64 = 5;
     // Its start is one pass: its sends share one budget (`new_pass`).
-    let keeper = Keeper { channel: taaj::startup_handle(KEEPER_AT), room_spent: core::cell::Cell::new(0), stalled: core::cell::Cell::new(false), waiting: core::cell::RefCell::new(servicefile::backlog::Backlog::new()), refused_said: core::cell::Cell::new(false) };
+    let keeper = Keeper { channel: taaj::startup_handle(KEEPER_AT), room_spent: core::cell::Cell::new(0), stalled: core::cell::Cell::new(false), waiting: core::cell::RefCell::new(servicefile::backlog::Backlog::new()), refused_said: core::cell::Cell::new(false), fresh: core::cell::RefCell::new(None) };
     // An init ran before this one: its services are adopted, not started.
-    let recovering = keeper.take(abi::keeper::STARTED).is_some();
+    let started_before = keeper.take_answered(abi::keeper::STARTED);
+    let recovering = matches!(started_before, Ok(Some(_)));
     if recovering {
         println!("[init] started again: taking back what the last one kept");
     } else {
+        // Nothing kept before this - keeper said so, not merely did not
+        // answer: TAKEs answered here until the first starts are done
+        // (boot-fast-1).
+        if started_before.is_ok() {
+            *keeper.fresh.borrow_mut() = Some(alloc::collections::BTreeSet::new());
+        }
         keeper.keep(abi::keeper::STARTED, &[], &[]);
     }
     let Ok((keys_out, keys_in)) = keeper.pair("keys.out") else { return 2 };
@@ -4006,8 +4030,9 @@ fn main() -> i64 {
     // began, in ms since the system started - one clock read per launch,
     // and one at the end; a launch's length is the gap to the next.
     // Printed once, after the first starts; restarts add to it unseen.
-    let times = core::cell::RefCell::new(Buffer::<768>::new());
+    let times = core::cell::RefCell::new(Buffer::<1024>::new());
     let _ = write!(times.borrow_mut(), "[init] start times, ms since boot:");
+    let _ = write!(times.borrow_mut(), " init@{}.{}", init_started / 1_000_000, init_started / 100_000 % 10);
     let stamp = |name: &str| {
         let tenths = taaj::monotonic_ns() / 100_000;
         let _ = write!(times.borrow_mut(), " {name}@{}.{}", tenths / 10, tenths % 10);
@@ -4114,9 +4139,8 @@ fn main() -> i64 {
         let process = match (service.name, isa_bridge) {
             // igfx is told the PCH (`pch=DDDD`), on an arguments channel
             // before its grants (abi::startup::ARGUMENTS).
-            // At the default weight: igfx.service says none (no service
-            // file has a `weight` yet); one that did would need
-            // start_with_arguments to take it.
+            // At the default weight: igfx.service says none; one that
+            // did would need start_with_arguments to take it.
             ("igfx", Some(id)) => start_with_arguments(launcher, service.program, &service.grants, &alloc::format!("pch={id:04x}"), service.argument)?,
             // Its startup argument: where its names are, for its heap
             // (NAMES_AT, k286-2).
@@ -4489,6 +4513,10 @@ fn main() -> i64 {
     }
     println!("{}; supervising", core::str::from_utf8(line.as_bytes()).unwrap_or("?"));
     stamp("end");
+    // The first starts done: every TAKE asks keeper again, and the names
+    // kept are no longer counted (the holds' names grow with the windows
+    // and sockets ever opened).
+    *keeper.fresh.borrow_mut() = None;
     println!("{}", core::str::from_utf8(times.borrow().as_bytes()).unwrap_or("?"));
     if recovering {
         // As long as the line above: at 128 it lost the last names of a

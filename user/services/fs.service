@@ -1,6 +1,12 @@
 # The file service: the disk's files.
 # Its heap is never swapped (swap-default-1, K208's default):
 swap no swapd writes /var/swap through it: a page of fs's heap swapped out could only come back through fs
+# Four times a service's share of the CPU while others are busy too
+# (boot-fast-1): at the start every service is, and the file service is
+# on the way to the first frame (the settings, the shell's history) and
+# to most of what follows; its answers are other programs' waits. As
+# systemd's StartupCPUWeight, but kept: it serves everyone, always.
+weight 400
 grant files.in receive
 grant files.look.in receive
 grant names send

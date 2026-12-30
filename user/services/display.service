@@ -1,6 +1,10 @@
 # The screen: the windows, the pointer, and the terminal's text.
 when framebuffer
 unless serial-terminal
+# Four times a service's share of the CPU while others are busy too
+# (boot-fast-1): the desktop's frames, ahead of a busy service - as the
+# foreground's boost on other desktops.
+weight 400
 # The screen's memory, its messages, pings, the drivers' keys, the
 # windows to open, the link to the terminal (K115), and the window
 # manager's two channels.

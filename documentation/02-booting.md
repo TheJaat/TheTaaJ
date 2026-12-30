@@ -1787,6 +1787,18 @@ the boot as a chart (start and length in s; init's launches by its own clock):
 
 (The numbers above are the self-test's made-up boot, not a measurement.)
 
+**By the system's own clock (boot-fast-1).** Serial stamps arrive late. The 8250 costs a VM exit per byte, and a boot writes about 19 KB, so the shell's line reached the host about 0.1 s after the shell printed it. Three moments now carry the system's own time:
+- init's start (`init@` first in the start times line);
+- the desktop's first frame (`[display] painted ...; N ms after the kernel started`);
+- the shell's prompt (`[shell] ready ...; N ms after the kernel started`).
+
+`boot-timeline.py` prints them under "by the system's own clock", and `--chart` adds "init's own start" and the two moments as rows.
+
+They showed where user space waits on a boot with `selftest=quick`:
+- init's own start took 16 ms. Most of it was asking keeper for channels an earlier init might have kept, one round trip each. On a first start nothing can be kept, so init answers those TAKEs itself (`Keeper::fresh`) until its first starts are done.
+- The terminal's first frame waits for settingsd (its kept zoom and panes). settingsd waits for the file service's mount. And the shell waits for the file service (its private roots, its history). So the disk, the file service, the log service, settingsd, swapd and the shell are now started before the screen's driver and the other services that read the disk at their start. Their requests are then first in the file service's queue.
+- The CPUs are busy the whole time: the 8250 alone costs about a VM exit per byte. So the file service, settingsd and the display have `weight 400`, four times a service's share while others are busy. This is systemd's StartupCPUWeight, but kept.
+
 **On AArch64** (entry 294), the kernel gets no `TaajBootInfo`, only a **device tree**: a data structure describing the hardware, which every AArch64 kernel reads. A command line goes where every AArch64 kernel looks for one, the tree's `/chosen` node, property `bootargs`. The AArch64 loader uses the same `menu.h`:
 
 `bootloader/src/boot/uefi/aarch64.c:1-22`

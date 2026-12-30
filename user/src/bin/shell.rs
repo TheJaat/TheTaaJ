@@ -6878,7 +6878,10 @@ fn main() -> i64 {
             }
         }
     } else {
-        println!("[shell] ready - type a command (try help)");
+        // When, by the system's own clock (boot-fast-1): the serial
+        // line's own stamps come late by what waits ahead in it.
+        let tenths = taaj::monotonic_ns() / 100_000;
+        println!("[shell] ready - type a command (try help); {}.{} ms after the kernel started", tenths / 10, tenths % 10);
         shell.tell_installed();
         shell.start_wallpaper(true);
     }
