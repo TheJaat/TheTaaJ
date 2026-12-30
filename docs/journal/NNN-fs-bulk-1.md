@@ -67,7 +67,12 @@ The bigwrite loop's step times, 20 s each, under the perf lock:
   - the client makes a memory object for every write. Keeping one safely needs one per destination service (Bugs 2);
   - Region sends 128 KiB pieces, 4 in flight;
   - no streaming write-behind: a big sequential write is held up to the 50 ms window or 16 MiB.
-- **The mapping's first read (8.6 times Linux) is not done.** A private mapping is answered with a paged object that the map cache keeps (`insert_paged`). Why round 2 of the mem bench's "file mapping, first read" still refetches is not yet measured; the row lives on mem-fast-1, not merged here.
+- **The mapping's first read (8.6 times Linux): measured, not changed.** mem-fast-1's `mem_file_touch` maps a 16 MiB file private twice and times the second mapping. Its journal guessed that the paged object goes with its mapping. On this branch it does not: a temporary `maptouch` mode (each round timed apart) and counters in `fill_pages` (both taken out again) showed it, on one boot each, the host loaded (load 10 to 14):
+  - round 0, the first mapping: 11 to 27 us a page; rounds 1 to 3: 160 to 450 ns a page. With `taajbench mem` run first (memory pressure), the same: 11 us, then 300 to 360 ns;
+  - the FILLs and pages read ahead together came to the file's 4096 pages plus the asks made again (below), over all the rounds. So the map cache kept the object (`insert_paged`), and the later rounds asked for nothing. Their cost is the kernel's fault for a page already there, one fault a page here; mem-fast-1's fault-around (TheKernel f039d7c9, not on this branch) is aimed at that;
+  - the first mapping's cost is the pager: 4580 to 5175 `memory_supply` calls of one page each, 24 to 31 ms of the 45 to 50 ms (5 to 7 us a call), and 7.6 to 10 ms of reads. 484 to 1079 FILLs asked again for a page already given: the toucher reaches the next page while the service is still supplying the rest of the batch. A MEMORY_SUPPLY of several pages in one call (one copy-in, one `make_room`, one lock) would take most of both. That is the kernel's system call path (spawn-fast-1's), so it is not done here;
+  - why mem-fast-1's second round still made FILLs is not known; it needs mem-fast-1's kernel to be measured.
+  - Linux on the host, the same program: 190 ns a page in the first round, 130 to 140 ns after it.
 - **Step 4 (TaajFS block reservation at fault time) is not done.**
 - **rm's check after the sync** cannot tell a lost removal from a name made again by another program meanwhile; it says both.
 
