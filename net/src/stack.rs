@@ -135,11 +135,15 @@ const ACK_EVERY: usize = 2;
 /// way held a connection through a card to 16 KiB a round trip. The
 /// receive side 1 MiB (net-fast-2; 256 KiB before), the most a window
 /// scale lets `Connection::new` take: on a tap TCP in went from 1.5 to
-/// 1.6 GB/s (with the program's ring the limit then). Only a limit:
-/// the buffer starts at 16 KiB and doubles as data waits in it, and
-/// gives the memory back once idle (`tcp::Ring`), as Linux grows a
-/// connection's receive buffer only as it is used.
-pub const TCP_BUFFERS: Buffers = Buffers { send: 256 * 1024, receive: 1024 * 1024 };
+/// 1.6 GB/s (with the program's ring the limit then). The send side 1
+/// MiB too (net-fast-3; 256 KiB before): on a tap with 2 CPUs TCP out
+/// went from 1.4-2.4 to 2.5-2.9 GB/s, and to 3.8-4.0 with the service
+/// sending a program's records together. Only a limit: the buffer
+/// starts at 16 KiB and doubles as data waits in it, and gives the
+/// memory back once idle (`tcp::Ring`), as Linux grows a connection's
+/// buffers only as they are used - though a connection to a slow
+/// reader may hold its whole 1 MiB to send, four times what it could.
+pub const TCP_BUFFERS: Buffers = Buffers { send: 1024 * 1024, receive: 1024 * 1024 };
 /// The longest TCP segment over IPv6 (K36): a frame less the two
 /// headers, IPv6's being 40 bytes.
 pub const MSS6: u16 = (FRAME_MAX - INNER6_AT - tcp::HEADER) as u16;
@@ -2779,6 +2783,23 @@ impl Stack {
         taken
     }
 
+    /// As `tcp_write_with`, but nothing sent yet (net-fast-3): what is
+    /// written goes out at the next `tcp_flush`, or with what is
+    /// written or arrives after it - so that records written one after
+    /// another go out as whole segments, not one segment each (Linux's
+    /// corking of a write until a segment's worth is there).
+    pub fn tcp_write_held(&mut self, n: usize, count: usize, fill: &mut dyn FnMut(&mut [u8], &mut [u8])) -> usize {
+        let Some((shard, place, _)) = self.tcp_mut(n) else { return 0 };
+        shard.slots[place].as_mut().map_or(0, |slot| slot.connection.write_with(count, fill))
+    }
+
+    /// Sends what connection `n` has to send now (after `tcp_write_held`).
+    pub fn tcp_flush(&mut self, n: usize, now: u64, wire: &mut dyn Wire) {
+        if let Some((shard, place, mut way)) = self.tcp_mut(n) {
+            shard.flush(&mut way, place, now, wire);
+        }
+    }
+
     /// How many bytes `tcp_write` would take now on connection `n`.
     pub fn tcp_writable(&self, n: usize) -> usize {
         self.tcp(n).map_or(0, Connection::writable)
@@ -4531,6 +4552,28 @@ mod tests {
         assert_eq!(stack.receive(&ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_TCP, &damaged), 0, &mut wire), Received::Dropped(Why::BadChecksum));
         assert!(wire.0.is_empty());
         assert_eq!((stack.counters().refused, stack.counters().segments_in, stack.counters().bad), (2, 3, 1));
+    }
+
+    /// net-fast-3: what is written held goes out at the flush, records
+    /// together in one segment.
+    #[test]
+    fn writes_held_go_out_together_at_the_flush() {
+        let (mut stack, mut wire) = with_peer();
+        assert!(stack.tcp_listen(7));
+        let (n, first) = accepted(&mut stack, &mut wire, 4000);
+        let fill = |text: &'static [u8]| move |one: &mut [u8], two: &mut [u8]| {
+            one.copy_from_slice(&text[..one.len()]);
+            two.copy_from_slice(&text[one.len()..one.len() + two.len()]);
+        };
+        assert_eq!(stack.tcp_write_held(n, 6, &mut fill(b"hello ")), 6);
+        assert_eq!(stack.tcp_write_held(n, 8, &mut fill(b"yourself")), 8);
+        assert!(segments(&mut wire).is_empty(), "held: nothing sent yet");
+        stack.tcp_flush(n, 6, &mut wire);
+        assert_eq!(segments(&mut wire), [(7, 4000, first + 1, 101, tcp::ACK | tcp::PSH, b"hello yourself".to_vec())]);
+        // No connection there: nothing taken, nothing sent.
+        assert_eq!(stack.tcp_write_held(n + 1, 3, &mut fill(b"bad")), 0);
+        stack.tcp_flush(n + 1, 6, &mut wire);
+        assert!(segments(&mut wire).is_empty());
     }
 
     #[test]
