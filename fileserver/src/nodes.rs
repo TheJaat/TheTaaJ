@@ -1573,6 +1573,8 @@ mod tests {
         assert_eq!(kinded(nodes, store, ann, "home/bob/notes", true), Status::NotFound, "another's home: not there");
         assert_eq!(kinded(nodes, store, ann, "home/ann", true), Status::ReadOnly, "the home itself, as a REMOVE");
         assert_eq!(kinded(nodes, store, ROOT, "etc/hosts", false), Status::BadRequest, "untaken: refused");
+        assert_ne!(kinded(nodes, store, ann, "home/ann/mine", false), Status::Ok, "untaken through a view: refused");
+        assert_eq!(kinded(nodes, store, ROOT_READ_ONLY, "etc/hosts", true), Status::ReadOnly, "the root only to read");
         assert_eq!(store.stat("etc/hosts").map(|(kind, _)| kind), Ok(Kind::File));
         assert_eq!(kinded(nodes, store, ann, "home/ann/mine", true), Status::Ok);
         assert_eq!(store.stat("home/ann/mine"), Err(Status::NotFound));

@@ -248,19 +248,28 @@ pub struct Files {
     /// `Files` has its own, as `windows`.
     maps_refused: Mutex<Vec<(Handle, u64)>>,
     /// The channels whose service is from before REMOVE_KIND - it
-    /// refused one (fs-small-1): unlink and rmdir there look and then
-    /// remove, as before, without a refused round trip first. At most
-    /// KIND_REFUSED_MAX; a handle closed and given to another channel
-    /// later only costs that channel the slower way. Each `Files` has its
-    /// own, as `windows`.
-    kind_refused: Mutex<Vec<Handle>>,
+    /// refused one (fs-small-1) - and until when (`monotonic_ns`) that is
+    /// believed: unlink and rmdir there look and then remove, as before,
+    /// without a refused round trip first. For KIND_REFUSED_FOR only, as
+    /// the service may be started again from a newer build; at most
+    /// KIND_REFUSED_MAX. A handle closed and given to another channel
+    /// later only costs that channel the slower way. Only tried, never
+    /// waited for: unlink is called from signal handlers, and a handler
+    /// that found it held by the thread it stopped would wait forever
+    /// (a held one: not known, asked as REMOVE_KIND; not kept). Shared by
+    /// the `Files` moved from this one, as `root` is (libc's *at calls
+    /// make one each call, `beside`).
+    kind_refused: Arc<Mutex<Vec<(Handle, u64)>>>,
 }
 
 /// How long a refused MAP is remembered for its channel (`Files::map`).
 const MAPS_REFUSED_FOR: u64 = 10_000_000_000;
 /// The most channels remembered at once: the oldest goes first.
 const MAPS_REFUSED_MAX: usize = 8;
-/// How many channels `kind_refused` keeps.
+/// How long a REMOVE_KIND refused is remembered for its channel
+/// (`Files::remove_kind`).
+const KIND_REFUSED_FOR: u64 = 10_000_000_000;
+/// How many channels `kind_refused` keeps: the oldest goes first.
 const KIND_REFUSED_MAX: usize = 8;
 
 /// Path requests made the old way on `requests` before a private root
@@ -647,7 +656,7 @@ impl Files {
             root: PrivateRoot::new(),
             socket_twin: Arc::new(SocketTwin { slot: Mutex::new(None), plain: AtomicBool::new(false) }),
             maps_refused: Mutex::new(Vec::new()),
-            kind_refused: Mutex::new(Vec::new()),
+            kind_refused: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -706,7 +715,7 @@ impl Files {
     /// `directory` (a name, resolved from where names are taken now):
     /// chdir.
     pub fn moved_to(&self, directory: &str) -> Files {
-        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, confined: self.confined, root: Arc::clone(&self.root), socket_twin: Arc::clone(&self.socket_twin), ..Files::new(self.requests) }
+        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, confined: self.confined, root: Arc::clone(&self.root), socket_twin: Arc::clone(&self.socket_twin), kind_refused: Arc::clone(&self.kind_refused), ..Files::new(self.requests) }
     }
 
     /// The same, with `directory` - an open directory - seen at `at`
@@ -2184,7 +2193,11 @@ impl Files {
             return Err(FileError::Refused(Status::MountPoint));
         }
         let channel = way.channel;
-        let before = self.kind_refused.lock().contains(&channel);
+        let now = crate::monotonic_ns();
+        let before = self.kind_refused.try_lock().is_some_and(|mut refused| {
+            refused.retain(|&(_, until)| until > now);
+            refused.iter().any(|&(refusing, _)| refusing == channel)
+        });
         let (answered, from_before) = fileserver::remove_kinded(
             kind,
             before,
@@ -2201,11 +2214,13 @@ impl Files {
             FileError::Refused,
         );
         if from_before && !before {
-            let mut refused = self.kind_refused.lock();
-            if refused.len() >= KIND_REFUSED_MAX {
-                refused.remove(0);
+            if let Some(mut refused) = self.kind_refused.try_lock() {
+                refused.retain(|&(refusing, _)| refusing != channel);
+                if refused.len() >= KIND_REFUSED_MAX {
+                    refused.remove(0);
+                }
+                refused.push((channel, now.saturating_add(KIND_REFUSED_FOR)));
             }
-            refused.push(channel);
         }
         answered
     }

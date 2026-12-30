@@ -615,9 +615,10 @@ pub mod protocol {
     /// Not through a ring (BadRequest there, as any request not listed).
     pub const REMOVE_KIND: u8 = LONG + 58;
     /// A REMOVE_KIND `message` made the REMOVE it asks, in place: its
-    /// byte REMOVE's, and - if its `number` has neither REMOVE_FILE nor
-    /// REMOVE_DIRECTORY, which a REMOVE_KIND always carries - both, which
-    /// is refused (BadRequest) rather than removing as a plain REMOVE.
+    /// byte REMOVE's, and - if its `number` is not one kind
+    /// (REMOVE_FILE or REMOVE_DIRECTORY), with REMOVE_COMMIT or without,
+    /// which is all a REMOVE_KIND may carry - both kinds, which is
+    /// refused (BadRequest) rather than removing as something else.
     /// Any other message is left as it is. The service calls it on each
     /// message it receives, after `take_here`: everything after sees a
     /// REMOVE, which every check of a change (read-only channels, views,
@@ -632,7 +633,7 @@ pub mod protocol {
         if let Some(bytes) = message.get_mut(at..at + 8) {
             let number = u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
             let kinds = REMOVE_FILE | REMOVE_DIRECTORY;
-            if number & kinds == 0 {
+            if number & kinds == 0 || number & !(kinds | REMOVE_COMMIT) != 0 {
                 bytes.copy_from_slice(&(number | kinds).to_le_bytes());
             }
         }
@@ -3454,6 +3455,18 @@ mod tests {
         let both = protocol::REMOVE_FILE | protocol::REMOVE_DIRECTORY;
         assert_eq!(taken(encoded(protocol::REMOVE_KIND, 0)), encoded(protocol::REMOVE, both), "neither: both, refused");
         assert_eq!(taken(encoded(protocol::REMOVE_KIND, protocol::REMOVE_COMMIT)), encoded(protocol::REMOVE, protocol::REMOVE_COMMIT | both));
+        // Any other bit - REMOVE_WIPED's too: refused, not served as it.
+        for stray in [protocol::REMOVE_WIPED, 16, 1 << 63] {
+            let number = protocol::REMOVE_FILE | stray;
+            assert_eq!(taken(encoded(protocol::REMOVE_KIND, number)), encoded(protocol::REMOVE, number | both), "{number}");
+        }
+        // Marked to be answered in place: the mark, then the kind.
+        let mut marked = encoded(protocol::REMOVE_KIND, protocol::REMOVE_FILE);
+        marked[0] |= protocol::HERE;
+        assert!(protocol::take_here(&mut marked[..1]));
+        assert_eq!(taken(marked), encoded(protocol::REMOVE, protocol::REMOVE_FILE));
+        // A name's length past the end: only the byte.
+        assert_eq!(taken(vec![protocol::REMOVE_KIND, 200, 0, b'a']), vec![protocol::REMOVE, 200, 0, b'a']);
         for other in [encoded(protocol::REMOVE, 0), encoded(protocol::REMOVE, protocol::REMOVE_FILE), encoded(protocol::STAT, 0), Vec::new()] {
             assert_eq!(taken(other.clone()), other);
         }
