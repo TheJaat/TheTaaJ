@@ -3827,7 +3827,9 @@ impl Shell {
         // Nor windows.sessions (K279, k279-door-1): the display's session
         // door is the log-in's alone too - registering sessions is not an
         // administrator's program's business.
-        listed.retain(|name| name != "keys" && name != "display" && name != "files.unlock" && name != "windows.sessions");
+        // Nor init.bind (login-screen-1): binding sessions' start
+        // channels is the log-in's alone.
+        listed.retain(|name| name != "keys" && name != "display" && name != "files.unlock" && name != "windows.sessions" && name != "init.bind");
         listed
     }
 
@@ -4159,10 +4161,21 @@ impl Shell {
         // every program inside its group reads, would stop that shell's
         // prompt in its own window.
         let job_group = self.job_group.get().filter(|_| !matches!(grant, Grant::Terminal | Grant::Shell));
-        if let Some(copy) = job_group.and_then(|group| taaj::duplicate(group, taaj::rights::DUPLICATE | taaj::rights::TRANSFER).ok()) {
-            handles[count] = copy;
-            count += 1;
-            flags |= abi::startup::GROUP as u16;
+        if let Some(group) = job_group {
+            match taaj::duplicate(group, taaj::rights::DUPLICATE | taaj::rights::TRANSFER) {
+                Ok(copy) => {
+                    handles[count] = copy;
+                    count += 1;
+                    flags |= abi::startup::GROUP as u16;
+                }
+                // Never started outside the group it is meant for (a
+                // session's, login-screen-1's review round 4): refused.
+                Err(error) => {
+                    close_all(handles[..count].iter().copied().chain([answer, theirs]));
+                    tell!(self, "run: {name}: its group could not be passed on: {error:?}\n");
+                    return None;
+                }
+            }
         }
         handles[count] = theirs; // the answer's, always last
         count += 1;

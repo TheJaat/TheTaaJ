@@ -145,6 +145,449 @@ impl Drop for Secret {
     }
 }
 
+/// The log-in screen (login-screen-1, docs/design/login-screen.md): the
+/// display's own system screen, which the log-in tells what to ask on a
+/// channel of its own (GREETER on the session door, which only this
+/// shell holds) and which sends back what was typed. The display holds
+/// nothing of a user's; the password is checked here, as on the terminal.
+/// Closed when dropped: the display takes the screen down.
+struct Greet {
+    channel: Handle,
+    /// Its Hello came: the display shows it when asked. Until then the
+    /// log-in asks on the terminal, and looks for the Hello at each try.
+    ready: bool,
+    /// What it was last told to show: told again when the display says
+    /// Hello (a display started again comes back covered, and asks).
+    shown: Shown,
+}
+
+/// What the log-in screen shows (`Greet::show`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Shown {
+    Ask(gui::greeter::Field, String),
+    Busy(String),
+    Hidden,
+}
+
+/// One thing from the log-in screen (`Greet::read`).
+enum Greeted {
+    Name(Secret),
+    Password(Secret),
+    /// An ASK is on the screen and takes keys.
+    Shown,
+    /// Nothing by the deadline, or nothing that counts.
+    Nothing,
+}
+
+/// The log-in screen's channel closed: the display is gone for good (one
+/// started again takes the channel back from its hold, and keeps it).
+struct Gone;
+
+/// How the session ended (`Shell::session`'s loop).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ended {
+    /// The session's shell ended (`exit`), or the shell is ending.
+    Itself,
+    /// Log off chosen at the display (LOG_OFF on the CHECKER).
+    LogOff,
+}
+
+/// Under this name in the log-in's hold (K146), for the session's life:
+/// the session's group, with KILL, and the user's number - so that a
+/// log-in started again after a crash ends a session left running
+/// (`Shell::end_left_session`), and so does init if it gives up on the
+/// shell (it seals and kills the group kept under this name in a hold it
+/// lets go of, init.rs's SESSION_HELD).
+const SESSION_KEPT: &str = "session";
+
+/// How many times a group is sealed and killed, a tick apart, before
+/// its processes still counted are said and left (the kernel ends a
+/// killed process the next time it would run: a few looks are enough).
+const GROUP_END_LOOKS: u32 = 100;
+
+/// A session's group and its start channel (login-screen-1, `session`):
+/// whatever way the session ends - a log off, or a start that failed half
+/// way - the group is sealed and every process in it ended, the bound
+/// channel's ends closed (init seals it when its control end closes),
+/// the hold's record of it forgotten, and the log-in's job group put
+/// back, when this is dropped.
+struct SessionGroup<'a> {
+    group: Handle,
+    /// Init's channel bound to the group, until the session's names take
+    /// it (Give).
+    starts: Option<Handle>,
+    /// Its control end (SEAL).
+    control: Option<Handle>,
+    hold: Option<&'a taaj::hold::Hold>,
+    job_group: &'a core::cell::Cell<Option<Handle>>,
+    was: Option<Handle>,
+}
+
+impl Drop for SessionGroup<'_> {
+    fn drop(&mut self) {
+        self.job_group.set(self.was);
+        close_all(self.starts.take().into_iter().chain(self.control.take()));
+        // Ended already after a log off (none counted): once more, at
+        // once - the backstop for a start that failed half way.
+        let mut left = Shell::end_group(self.group);
+        while left > 0 {
+            println!("[login] WARNING: {left} processes of a session still counted after they were killed - asked again");
+            left = Shell::end_group(self.group);
+        }
+        let _ = taaj::close(self.group);
+        if let Some(hold) = self.hold {
+            hold.forget(SESSION_KEPT);
+        }
+    }
+}
+
+/// How long pane 0's keys must be quiet before what was typed there is
+/// taken as all dropped (`drop_typed`): 0.2 s.
+const TYPED_QUIET: u64 = abi::TICKS_PER_SECOND / 5;
+
+/// How long init's answer to BIND is waited for.
+const BIND_PATIENCE_TICKS: u64 = 10 * abi::TICKS_PER_SECOND;
+
+impl Drop for Greet {
+    fn drop(&mut self) {
+        let _ = taaj::close(self.channel);
+    }
+}
+
+impl Greet {
+    /// `note` cut to what the screen takes: one line of at most
+    /// `greeter::NOTE_MAX` bytes, whole characters.
+    fn note(note: &str) -> &str {
+        let line = note.lines().next().unwrap_or("");
+        let mut end = line.len().min(gui::greeter::NOTE_MAX);
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        &line[..end]
+    }
+
+    /// Waits until `deadline` (ticks) for the display's Hello; true once
+    /// it came (`ready`). Anything else that comes first is dropped.
+    fn hello(&mut self, deadline: u64) -> bool {
+        while !self.ready {
+            let mut message = [0u8; gui::protocol::GreetIn::MAX];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            match taaj::receive_until(self.channel, &mut message, &mut handles, deadline) {
+                Ok((n, count)) => {
+                    close_all(handles[..count].iter().copied());
+                    self.ready = gui::protocol::GreetIn::decode(&message[..n]) == Some(gui::protocol::GreetIn::Hello);
+                    crypto::ct::wipe(&mut message);
+                }
+                Err(_) => break,
+            }
+        }
+        self.ready
+    }
+
+    /// Shows `shown`; Err if the display is gone.
+    fn show(&mut self, shown: Shown) -> Result<(), Gone> {
+        self.shown = shown;
+        self.send_shown()
+    }
+
+    fn send_shown(&self) -> Result<(), Gone> {
+        use gui::protocol::GreetOut;
+        let out = match &self.shown {
+            Shown::Ask(field, note) => GreetOut::Ask { field: *field, note: Self::note(note) },
+            Shown::Busy(note) => GreetOut::Busy { note: Self::note(note) },
+            Shown::Hidden => GreetOut::Hide,
+        };
+        self.send(out)
+    }
+
+    /// A wait shown (nothing taken for `ms`): not kept as what is shown -
+    /// the log-in asks again when it is over.
+    fn wait(&self, ms: u64, note: &str) -> Result<(), Gone> {
+        self.send(gui::protocol::GreetOut::Wait { ms: u32::try_from(ms).unwrap_or(u32::MAX), note: Self::note(note) })
+    }
+
+    fn send(&self, out: gui::protocol::GreetOut) -> Result<(), Gone> {
+        let mut bytes = [0u8; gui::protocol::GreetOut::MAX];
+        let Some(n) = out.encode(&mut bytes) else { return Ok(()) };
+        match taaj::send(self.channel, &bytes[..n], &[]) {
+            Err(Error::PeerClosed) => Err(Gone),
+            // A full queue: the display is behind; what it shows next is
+            // told again at its next Hello or ask.
+            _ => Ok(()),
+        }
+    }
+
+    /// One message from the screen, waited for until `deadline` (ticks).
+    /// What was typed is copied into a Secret and the message wiped.
+    /// Hello is answered here: what is shown, told again.
+    fn read(&mut self, deadline: u64) -> Result<Greeted, Gone> {
+        use gui::protocol::GreetIn;
+        let mut message = [0u8; GreetIn::MAX];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let got = taaj::receive_until(self.channel, &mut message, &mut handles, deadline);
+        let (n, count) = match got {
+            Ok(received) => received,
+            Err(Error::PeerClosed) => return Err(Gone),
+            Err(_) => return Ok(Greeted::Nothing),
+        };
+        close_all(handles[..count].iter().copied());
+        let secret = |typed: &[u8]| {
+            core::str::from_utf8(typed).ok().map(|text| {
+                let mut secret = Secret::new();
+                secret.0.push_str(text); // at most TYPED_MAX: no new room
+                secret
+            })
+        };
+        let greeted = match GreetIn::decode(&message[..n]) {
+            Some(GreetIn::Name(typed)) => secret(typed).map_or(Greeted::Nothing, Greeted::Name),
+            Some(GreetIn::Password(typed)) => secret(typed).map_or(Greeted::Nothing, Greeted::Password),
+            Some(GreetIn::Shown) => Greeted::Shown,
+            Some(GreetIn::Hello) => {
+                self.ready = true;
+                self.send_shown()?;
+                Greeted::Nothing
+            }
+            None => Greeted::Nothing,
+        };
+        crypto::ct::wipe(&mut message);
+        Ok(greeted)
+    }
+
+    /// A name and a password typed at the screen, `note` under its
+    /// fields; `ready`, the log's line once it takes keys (the tests wait
+    /// for it before they type). None: the shell is ending. A NAME that
+    /// comes while the password is asked (the screen sends the name again
+    /// just before the password) is taken silently, as the name to check.
+    fn read_both(&mut self, note: &str, ready: &str) -> Result<Option<(Secret, Secret)>, Gone> {
+        use gui::greeter::Field;
+        self.show(Shown::Ask(Field::Name, String::from(note)))?;
+        let mut name: Option<Secret> = None;
+        let mut said = false;
+        loop {
+            if signals::ending() {
+                return Ok(None);
+            }
+            match self.read(taaj::ticks() + abi::TICKS_PER_SECOND)? {
+                Greeted::Shown if !said => {
+                    said = true;
+                    match name {
+                        None => println!("{ready}"),
+                        Some(_) => println!("[login] asking for the password"),
+                    }
+                }
+                Greeted::Name(typed) if !typed.is_empty() => {
+                    let first = name.is_none();
+                    name = Some(typed);
+                    if first {
+                        said = false;
+                        self.show(Shown::Ask(Field::Password, String::new()))?;
+                    }
+                }
+                Greeted::Password(password) => match name.take() {
+                    Some(name) => return Ok(Some((name, password))),
+                    None => {
+                        said = false;
+                        self.show(Shown::Ask(Field::Name, String::new()))?;
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Shell {
+    /// The log-in screen (login-screen-1): GREETER sent on the display's
+    /// session door, and its Hello waited for (SESSION_PATIENCE_TICKS).
+    /// None - asked on the terminal, as before - with no display, one that
+    /// does not know GREETER (it closes what it does not know), or none
+    /// answering in time.
+    fn greeter(&self) -> Option<Greet> {
+        let have = self.services.list().unwrap_or_default();
+        if !have.iter().any(|name| name == "windows.sessions") {
+            return None;
+        }
+        let sessions = self.services.lookup("windows.sessions").ok()?;
+        let Ok((ours, theirs)) = taaj::channel_create() else {
+            let _ = taaj::close(sessions);
+            return None;
+        };
+        let told = taaj::send(sessions, &[gui::protocol::GREETER], &[theirs]);
+        let _ = taaj::close(sessions);
+        if told.is_err() {
+            close_all([ours, theirs]);
+            return None;
+        }
+        let mut greet = Greet { channel: ours, shown: Shown::Hidden, ready: false };
+        if greet.hello(taaj::ticks() + SESSION_PATIENCE_TICKS) {
+            println!("[login] the log-in screen is the display's");
+        } else {
+            // Kept: a display that starts late takes it then, and shows
+            // nothing until it is asked; the next try at a log-in looks
+            // for its Hello (review round 3: never a screen that takes
+            // every key while the log-in reads the terminal).
+            println!("[login] no log-in screen yet: asking on the terminal");
+        }
+        Some(greet)
+    }
+
+    /// A name and a password (login-screen-1): from the log-in screen if
+    /// there is one, `note` under its fields - else typed on this
+    /// terminal, as before. `ready` is the log's line once they can be
+    /// typed. None: start again (Ctrl+C, an empty name, the screen gone,
+    /// the shell ending).
+    fn read_log_in(&self, greet: &mut Option<Greet>, note: &str, ready: &str) -> Option<(Secret, Secret)> {
+        if let Some(screen) = greet.as_mut() {
+            screen.hello(taaj::ticks());
+        }
+        if let Some(screen) = greet.as_mut().filter(|screen| screen.ready) {
+            // Behind the screen, pane 0 shows where the log-in is.
+            self.screen_only(b"\nTheTaaJ login: ");
+            match screen.read_both(note, ready) {
+                Ok(typed) => return typed,
+                Err(Gone) => {
+                    println!("[login] the log-in screen is gone: asking on the terminal");
+                    *greet = None;
+                }
+            }
+        }
+        // Nothing typed before the prompt is taken as the name (review
+        // round 4): a key left from a session ended is nobody's.
+        self.drop_typed();
+        self.screen_only(b"\nTheTaaJ login: ");
+        println!("{ready}");
+        let name = self.read_typed(true)?;
+        if name.is_empty() {
+            return None;
+        }
+        println!("[login] asking for the password");
+        self.screen_only(b"Password: ");
+        let password = self.read_typed(false)?;
+        Some((name, password))
+    }
+
+    /// A wait shown on the log-in screen, if there is one.
+    fn greet_wait(greet: &mut Option<Greet>, ms: u64, note: &str) {
+        if let Some(screen) = greet.as_ref().filter(|screen| screen.ready) {
+            if screen.wait(ms, note).is_err() {
+                *greet = None;
+            }
+        }
+    }
+
+    /// Told to the log-in screen, if there is one; a screen gone is let go.
+    fn greet_show(greet: &mut Option<Greet>, shown: Shown) {
+        if let Some(screen) = greet.as_mut().filter(|screen| screen.ready) {
+            if screen.show(shown).is_err() {
+                *greet = None;
+            }
+        }
+    }
+
+    /// A session a log-in before this one left running (it crashed, and
+    /// init started this one): its group, kept in the hold, sealed and
+    /// every process in it ended, before anyone is asked to log in - and
+    /// pane 0, which showed it, cleared with its scrollback.
+    ///
+    /// Fail closed (review round 4): "not answered" is asked again, never
+    /// taken for "nothing kept"; and the group is sealed and killed until
+    /// it counts none before the record is forgotten and anyone asked.
+    fn end_left_session(&self, hold: Option<&taaj::hold::Hold>) {
+        let Some(hold) = hold else { return };
+        let (data, handles) = loop {
+            match hold.take_answered(SESSION_KEPT) {
+                Ok(Some(kept)) => break kept,
+                Ok(None) => return,
+                Err(error) => {
+                    println!("[login] the hold did not answer ({error:?}): a session left running is looked for again");
+                    taaj::sleep(abi::TICKS_PER_SECOND);
+                }
+            }
+        };
+        let number = data.get(..4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_le_bytes);
+        for handle in handles {
+            let mut still = Self::end_group(handle);
+            while still > 0 {
+                println!("[login] WARNING: {still} processes of a session left running still counted after they were killed - asked again");
+                still = Self::end_group(handle);
+            }
+            let _ = taaj::close(handle);
+        }
+        hold.forget(SESSION_KEPT);
+        // What it left typed at pane 0 is nobody's, nor what it set there.
+        self.drop_typed();
+        self.screen_only(b"\x1bc");
+        match number {
+            Some(number) => println!("[login] user {number}'s session, left running by the log-in before this one, ended: every process of it"),
+            None => println!("[login] a session left running by the log-in before this one ended: every process of it"),
+        }
+        self.screen_only(b"\x1b[3J\x1b[2J\x1b[H");
+    }
+
+    /// `group` (with KILL) sealed and every process in it ended: SEAL
+    /// asked until it counts none, a tick apart, GROUP_END_LOOKS times at
+    /// most. How many it still counted (0 but for a fault).
+    fn end_group(group: Handle) -> u64 {
+        let mut left = 0;
+        for _ in 0..GROUP_END_LOOKS {
+            match taaj::job_terminal_seal(group) {
+                Ok(0) => return 0,
+                Ok(n) => left = n,
+                Err(_) => return left,
+            }
+            taaj::sleep(1);
+        }
+        left
+    }
+
+    /// The session's start channel (login-screen-1, abi::init::BIND on
+    /// "init.bind", the log-in's alone): init's channel bound to `group` - every program the session starts
+    /// on it goes in the group - and its control end, on which SEAL ends
+    /// it. Or why not: the session is then not started (fail closed).
+    fn bind_starts(&self, group: Handle) -> Result<(Handle, Handle), &'static str> {
+        let init = self.services.lookup("init.bind").map_err(|_| "no init.bind to start the session's programs on")?;
+        let Ok(copy) = taaj::duplicate(group, taaj::rights::DUPLICATE | taaj::rights::TRANSFER) else {
+            let _ = taaj::close(init);
+            return Err("the session's group could not be copied");
+        };
+        let Ok((answer, theirs)) = taaj::channel_create() else {
+            close_all([copy, init]);
+            return Err("no channel for init's answer");
+        };
+        let sent = taaj::send(init, abi::init::BIND, &[copy, theirs]);
+        let _ = taaj::close(init);
+        if sent.is_err() {
+            close_all([copy, theirs, answer]);
+            return Err("init did not take the session's start channel");
+        }
+        let mut reply = [0u8; 64];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let got = taaj::receive_until(answer, &mut reply, &mut handles, taaj::ticks() + BIND_PATIENCE_TICKS);
+        let _ = taaj::close(answer);
+        match got {
+            Ok((n, 2)) if &reply[..n] == abi::init::BOUND => Ok((handles[0], handles[1])),
+            Ok((_, count)) => {
+                close_all(handles[..count].iter().copied());
+                Err("init refused the session's start channel")
+            }
+            Err(_) => Err("init did not answer for the session's start channel"),
+        }
+    }
+
+    /// The user's key ring locked now, at a log off (login-screen-1): not
+    /// left to the last channel's closing, which a copy a program handed
+    /// elsewhere could hold off. On `channel`, the log-in's own copy.
+    fn lock_ring_now(user: u32, channel: Option<Handle>) {
+        let Some(channel) = channel else { return };
+        let on = taaj::keyring::Keyring::on(channel);
+        match on.lock() {
+            Ok(()) => println!("[login] user {user}'s key ring locked: logging off"),
+            Err(error) => println!("[login] WARNING: user {user}'s key ring was not locked at the log off: {}", error.describe()),
+        }
+        let _ = on.into_channel();
+    }
+}
+
 impl Shell {
     /// A file of the user list, as `users::start` wants it - "/etc/users"
     /// and its kin, from the root's channel to change files.
@@ -323,22 +766,16 @@ impl Shell {
     /// The disk locked: a name and a password asked for and sent to the
     /// file service, until one opens it (Some, with what was typed) or the
     /// shell is ending (None). A refused one waits, longer each time.
-    fn unlock_disk(&self, wait_ms: &mut u64) -> Option<(Secret, Secret)> {
+    fn unlock_disk(&self, wait_ms: &mut u64, greet: &mut Option<Greet>) -> Option<(Secret, Secret)> {
         loop {
             if signals::ending() {
                 return None;
             }
             self.set_mode(abi::display::MODE_SIGNALS);
-            self.screen_only(b"\nTheTaaJ login: ");
-            println!("[login] the disk is locked - asking for a name");
-            let Some(name) = self.read_typed(true) else { continue };
-            if name.is_empty() {
-                continue;
-            }
-            println!("[login] asking for the password");
-            self.screen_only(b"Password: ");
-            let Some(password) = self.read_typed(false) else { continue };
+            // Asked at the log-in screen if there is one (login-screen-1).
+            let Some((name, password)) = self.read_log_in(greet, "", "[login] the disk is locked - asking for a name") else { continue };
             self.screen_only(b"\n");
+            Self::greet_show(greet, Shown::Busy(String::from("Checking...")));
             let status = self.lock_with_password("files.unlock", false, &name, &password);
             match status {
                 lock::OK => {
@@ -352,10 +789,12 @@ impl Shell {
                 lock::WRONG | lock::BAD => {
                     println!("[login] the disk refused the log-in; the next try in {} ms", *wait_ms);
                     say!(self, "Wrong name or password. Try again in {} s.\n", wait_ms.div_ceil(1000));
+                    Self::greet_wait(greet, *wait_ms, "Wrong name or password.");
                 }
                 other => {
                     println!("[login] the disk could not be unlocked: {}", lock::describe(other));
                     say!(self, "The disk could not be unlocked: {}.\n", lock::describe(other));
+                    Self::greet_wait(greet, *wait_ms, &alloc::format!("The disk could not be unlocked: {}.", lock::describe(other)));
                 }
             }
             drop(password); // wiped (Secret)
@@ -378,9 +817,22 @@ impl Shell {
         let mut logins = Logins::new(users::NEW_PARAMS);
         let mut first = true;
         let mut wait_ms = UNLOCK_WAIT_MS;
+        // The log-in's hold (K146, login-screen-1): a session a log-in
+        // before this one left running is ended first.
+        let hold = taaj::hold::Hold::find();
+        self.end_left_session(hold.as_ref());
+        // The log-in screen, opened when there is someone to ask for: a
+        // locked disk, or users made - never on a first boot with none.
+        let mut greet: Option<Greet> = None;
+        let mut greet_tried = false;
         loop {
-            let unlocked = if self.disk_state() == lock::STATE_LOCKED {
-                match self.unlock_disk(&mut wait_ms) {
+            let locked = self.disk_state() == lock::STATE_LOCKED;
+            let unlocked = if locked {
+                if !greet_tried {
+                    greet_tried = true;
+                    greet = self.greeter();
+                }
+                match self.unlock_disk(&mut wait_ms, &mut greet) {
                     Some(typed) => Some(typed),
                     None => return true,
                 }
@@ -397,6 +849,10 @@ impl Shell {
                 Start::Open => continue,
                 Start::Damaged => {
                     println!("[login] the user list is damaged, and its previous version too: no log-in can be checked, and none is skipped");
+                    if !greet_tried {
+                        greet = self.greeter();
+                    }
+                    Self::greet_show(&mut greet, Shown::Busy(String::from("The list of users is damaged: no one can log in until it is mended.")));
                     self.write(b"\nThe list of users (/etc/users) is damaged, and so is its previous version.\nNo one can log in until it is mended: start the PC's recovery entry and put a good list back.\n");
                     // Never a prompt with everything: wait for the end.
                     while !signals::ending() {
@@ -407,6 +863,10 @@ impl Shell {
                 Start::Login { users, from_old } => (users, from_old),
             };
             first = false;
+            if !greet_tried {
+                greet_tried = true;
+                greet = self.greeter();
+            }
             if from_old {
                 println!("[login] the user list is damaged or gone: its previous version is used");
                 self.write(b"(The list of users was damaged: its previous version is used. An administrator should check it.)\n");
@@ -416,19 +876,13 @@ impl Shell {
                 Some(typed) => typed,
                 None => {
                     self.set_mode(abi::display::MODE_SIGNALS);
-                    self.hibernated_waits(&users);
-                    self.screen_only(b"\nTheTaaJ login: ");
-                    println!("[login] ready - asking for a name");
-                    let Some(name) = self.read_typed(true) else { continue };
-                    if name.is_empty() {
-                        continue;
-                    }
-                    println!("[login] asking for the password");
-                    self.screen_only(b"Password: ");
-                    let Some(password) = self.read_typed(false) else { continue };
-                    (name, password)
+                    let note = self.hibernated_waits(&users);
+                    let note = if from_old { String::from("The list of users was damaged: its previous version is used.") } else { note };
+                    let Some(typed) = self.read_log_in(&mut greet, &note, "[login] ready - asking for a name") else { continue };
+                    typed
                 }
             };
+            Self::greet_show(&mut greet, Shown::Busy(String::from("Checking...")));
             let now = taaj::monotonic_ns() / 1_000_000;
             let mut attempt = logins.attempt(&users, &name, password.as_bytes(), now);
             // The slot decides a log-in that unlocked the disk (point 4):
@@ -500,7 +954,7 @@ impl Shell {
                             Attempt::Refused { wait } | Attempt::Wait(wait) => gui::trusted::Check::Wrong { wait_ms: wait },
                         }
                     };
-                    self.session(user, ring, &mut check);
+                    self.session(user, ring, &mut check, &mut greet, hold.as_ref());
                     if let Some(held) = keyed {
                         self.user_key_take(user, held);
                     }
@@ -512,6 +966,7 @@ impl Shell {
                 Attempt::Refused { wait } | Attempt::Wait(wait) => {
                     println!("[login] refused; the next try in {} ms", wait);
                     say!(self, "Wrong name or password. Try again in {} s.\n", wait.div_ceil(1000));
+                    Self::greet_wait(&mut greet, wait, "Wrong name or password.");
                     taaj::sleep(wait * abi::TICKS_PER_SECOND / 1000);
                 }
             }
@@ -525,16 +980,19 @@ impl Shell {
     /// Read again at every prompt: once resumed, the image is put aside
     /// and nothing more is said. A user no longer in the list is not
     /// named (hibernate removes their image: their ring is retired).
-    fn hibernated_waits(&self, users: &[User]) {
-        let Some(files) = self.files.as_ref() else { return };
+    /// What is said, for the log-in screen's note (login-screen-1), or
+    /// nothing.
+    fn hibernated_waits(&self, users: &[User]) -> String {
+        let Some(files) = self.files.as_ref() else { return String::new() };
         let mut first = Vec::new();
         if files.read_from(HIBERNATE_IMAGE, 0, |piece| first.extend_from_slice(piece)).is_err() {
-            return;
+            return String::new();
         }
-        let Some(number) = devices::hibernate::waits_for(&first) else { return };
-        let Some(user) = users.iter().find(|user| user.number == number) else { return };
+        let Some(number) = devices::hibernate::waits_for(&first) else { return String::new() };
+        let Some(user) = users.iter().find(|user| user.number == number) else { return String::new() };
         println!("[login] a hibernated session waits for user {number}'s log-in");
         say!(self, "\nA hibernated session is waiting: it is resumed when {} logs in.", user.name);
+        alloc::format!("A hibernated session is waiting: it is resumed when {} logs in.", user.name)
     }
 
     /// The user's own key ring (users-4, TheJat-WSL's): keyd's Session,
@@ -581,7 +1039,14 @@ impl Shell {
     /// `check` says whether a password is the user's (k125-lock-1): the
     /// display's screen lock asks it, on a channel given to the display
     /// for the session's life (`lock_checker`).
-    fn session(&self, user: &User, ring: Option<Handle>, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check) {
+    ///
+    /// The session is a group of processes (login-screen-1), started
+    /// through init's channel bound to it, and ended by a log off -
+    /// chosen at the display (LOG_OFF), or its shell ending - which ends
+    /// every process in it. `greet`, the log-in screen, is hidden while
+    /// the session is on, and covers everything again before anything of
+    /// it ends.
+    fn session(&self, user: &User, ring: Option<Handle>, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check, greet: &mut Option<Greet>, hold: Option<&taaj::hold::Hold>) {
         // An administrator's ring (K245, k220-k245-1): kept open by the
         // log-in for as long as their session lasts, not given to it (it
         // has keyring.admin among every name already), and closed when
@@ -610,6 +1075,57 @@ impl Shell {
                 return;
             }
         }
+        // The session's group (login-screen-1): every program of the
+        // session goes in it - its shell, its chooser, and all they start
+        // (startup::GROUP: no program leaves its group by starting
+        // another; the session's `init` is init's channel bound to it) -
+        // and a log off seals it and ends every process in it. Made beside
+        // the log-in, never around it; the log-in alone holds it with KILL.
+        // Not made, or not bound, the session is not started (fail closed).
+        let made = taaj::sched_group_create(None).map_err(|_| "no group of processes for it").and_then(|group| match self.bind_starts(group) {
+            Ok(bound) => Ok((group, bound)),
+            Err(why) => {
+                let _ = taaj::close(group);
+                Err(why)
+            }
+        });
+        let (group, (starts, control)) = match made {
+            Ok(made) => made,
+            Err(why) => {
+                println!("[login] user {}'s session: {why}", user.number);
+                if let Some(ring) = ring {
+                    let _ = taaj::close(ring);
+                }
+                say!(self, "login: the session could not be made: {why}\n");
+                Self::greet_show(greet, Shown::Busy(alloc::format!("The session could not be started: {why}.")));
+                taaj::sleep(2 * abi::TICKS_PER_SECOND);
+                let _ = self.mark_session(None);
+                return;
+            }
+        };
+        // Kept in the hold for the session's life, before anything is
+        // started in it: a log-in started again after a crash ends it
+        // (`end_left_session`), as init does if it gives up on this shell.
+        // (The hold keeps copies of its own.) Not kept, the session is
+        // not started (review round 4: fail closed) - a crash would leave
+        // it running with nobody to end it.
+        if let Some(hold) = hold {
+            if !hold.keep_checked(SESSION_KEPT, &user.number.to_le_bytes(), &[group]) {
+                let why = "its group could not be kept in the hold";
+                println!("[login] user {}'s session: {why}", user.number);
+                close_all(ring.into_iter().chain([starts, control, group]));
+                say!(self, "login: the session could not be made: {why}\n");
+                Self::greet_show(greet, Shown::Busy(alloc::format!("The session could not be started: {why}.")));
+                taaj::sleep(2 * abi::TICKS_PER_SECOND);
+                let _ = self.mark_session(None);
+                return;
+            }
+        }
+        // Every program the log-in starts for the session from here on
+        // goes in the group (the shell's start passes its job's group);
+        // and whatever way this ends, the group is sealed and ended, and
+        // the hold forgets it (`SessionGroup`'s drop).
+        let mut session_group = SessionGroup { group, starts: Some(starts), control: Some(control), hold, job_group: &self.job_group, was: self.job_group.replace(Some(group)) };
         // A session's own door and file chooser (K279,
         // chooser-session-2): its windows' choices go to a chooser of its
         // own, never the machine's. A user's holds only their view; not
@@ -665,20 +1181,22 @@ impl Shell {
                 let _ = taaj::close(ring);
             }
             // Every name, as an extra terminal's shell - with its own
-            // door as `windows` when it has one (k279-chooser-1).
-            match door.as_ref().map(|d| self.admin_names(user, d.door)) {
-                None => Grant::Shell,
-                Some(Ok(names)) => {
+            // door as `windows` when it has one (k279-chooser-1), and
+            // always the start channel bound to its group as `init`
+            // (login-screen-1): by Give, never Grant::Shell, which holds
+            // init's own channel. Not made, the session is not started:
+            // the bound channel went with the Give, whatever it answered.
+            match self.admin_names(user, door.as_ref().map(|d| d.door), session_group.starts.take()) {
+                Ok(names) => {
                     self.given.set(Some(names));
                     Grant::Given
                 }
-                // Not made: the session ended at the display, and the
-                // administrator goes on with the machine's door and
-                // chooser, as when it is not registered (above).
-                Some(Err(why)) => {
-                    println!("[login] user {}'s session: {why}; it keeps the machine's door and file chooser", user.number);
-                    end_door(door.take());
-                    Grant::Shell
+                Err(why) => {
+                    println!("[login] user {}'s session: {why}", user.number);
+                    say!(self, "login: the session could not be made: {why}\n");
+                    end_door(door);
+                    let _ = self.mark_session(None);
+                    return;
                 }
             }
         } else {
@@ -687,7 +1205,7 @@ impl Shell {
                 println!("[login] user {}'s key ring: no copy for the log-in - the screen lock will not lock it", user.number);
             }
             locked_ring = LockedRing::new(user.number, own);
-            match self.user_names(user, ring, door.as_ref().map(|d| d.door)) {
+            match self.user_names(user, ring, door.as_ref().map(|d| d.door), session_group.starts.take()) {
                 Ok(names) => {
                     self.given.set(Some(names));
                     Grant::Given
@@ -717,6 +1235,9 @@ impl Shell {
         } else if let Err(why) = self.make_home(user) {
             println!("[login] user {}'s home: {why}", user.number);
         }
+        // Nothing typed before the session is the session's (review round
+        // 3): dropped before its shell reads pane 0's keys.
+        self.drop_typed();
         let screen = Self::delegate(self.screen);
         let started = match screen {
             Some(screen) => self.start("shell", &[], None, grant, Output::Channel(screen), Stdin { channel: Some(keys_theirs), keyboard: false }),
@@ -736,6 +1257,8 @@ impl Shell {
             let _ = self.mark_session(None);
             return self.screen_only(b"login: the session's shell did not start\n");
         };
+        // The session is on: the log-in screen goes (login-screen-1).
+        Self::greet_show(greet, Shown::Hidden);
         // Their own volume on (K237, small-audio-1).
         self.session_volume(user, true);
         // Kept with the extra terminals: a SIGTERM to this shell ends it
@@ -759,6 +1282,7 @@ impl Shell {
             (Some(_), Some(_)) => self.power_hold(user),
             _ => None,
         };
+        let mut ended = Ended::Itself;
         loop {
             if signals::ending() {
                 self.end_children();
@@ -791,6 +1315,12 @@ impl Shell {
                 waits.push(channel);
                 waits.len() - 1
             });
+            // The log-in screen (login-screen-1): a display started again
+            // says Hello, and is told the session is on (HIDE).
+            let greet_at = greet.as_ref().map(|screen| {
+                waits.push(screen.channel);
+                waits.len() - 1
+            });
             match taaj::object_wait_until(&waits, taaj::ticks() + abi::TICKS_PER_SECOND) {
                 Ok(Some(0)) | Err(_) => break,
                 Ok(Some(at)) if Some(at) == chooser_at => {
@@ -808,7 +1338,8 @@ impl Shell {
                     }
                 }
                 Ok(Some(at)) if Some(at) == checker_at => {
-                    if !self.lock_check(checker.unwrap_or(0), check, &mut locked_ring, &mut power) {
+                    let mut log_off = false;
+                    if !self.lock_check(checker.unwrap_or(0), check, &mut locked_ring, &mut power, &mut log_off) {
                         if let Some(channel) = checker.take() {
                             let _ = taaj::close(channel);
                         }
@@ -818,6 +1349,18 @@ impl Shell {
                             let _ = taaj::close(channel);
                         }
                         println!("[login] user {}'s session: the display's lock let go of its check", user.number);
+                    }
+                    if log_off {
+                        ended = Ended::LogOff;
+                        break;
+                    }
+                }
+                Ok(Some(at)) if Some(at) == greet_at => {
+                    // Anything typed there now is nobody's: dropped (wiped).
+                    if let Some(screen) = greet.as_mut() {
+                        if screen.read(taaj::ticks()).is_err() {
+                            *greet = None;
+                        }
                     }
                 }
                 Ok(Some(_)) => match taaj::receive(self.keys, &mut message, &mut handles) {
@@ -831,6 +1374,15 @@ impl Shell {
                 Ok(None) => {}
             }
         }
+        // ---- Log off (login-screen-1; users::logoff decides the order) ----
+        // Chosen at the display, or the session's shell ended (`exit`)
+        // with a door: its programs are asked to close their windows
+        // first, as their close boxes would - an editor asks about unsaved
+        // work (review round 3: `exit` never kills an unsaved document
+        // without that question). The shell itself ending goes straight on.
+        let asked = door.is_some() && !signals::ending();
+        println!("[login] user {}'s session: logging off{}", user.number, if ended == Ended::LogOff { " (asked at the display)" } else { "" });
+        self.log_off(user, asked, &mut session_group, door.as_ref().map(|d| d.hold), greet, &mut watch_chooser, locked_ring.channel.or(_held.0));
         let _ = taaj::close(keys_ours);
         if let Some(channel) = checker {
             let _ = taaj::close(channel);
@@ -841,15 +1393,157 @@ impl Shell {
         self.let_go_of_ended_terminals();
         // The volume they left kept as theirs, the machine's back.
         self.session_volume(user, false);
-        // The session's hold closed: the display ends the session - its
-        // open choices cancelled, its windows' later ones refused - and
-        // lets go of its chooser.
+        // The session's hold closed: the display ends the session - closes
+        // every window it still has, empties the clipboard, drops its
+        // notices - and lets go of its chooser.
         end_door(door);
         if let Err(why) = self.mark_session(None) {
             println!("[login] after user {}'s session: {why}", user.number);
         }
-        // What the session left on the screen is the session's.
-        self.screen_only(b"\x1b[2J\x1b[H");
+        // What the session left on the screen is the session's: its
+        // scrollback too. And what it left typed - keys passed on late, a
+        // half line in the terminal - is nobody's: dropped, never the next
+        // session's (login-screen-1, review round 3).
+        // A full reset (ESC c): its colours, modes and title too.
+        self.screen_only(b"\x1bc\x1b[3J\x1b[2J\x1b[H");
+        self.drop_typed();
+        drop(session_group);
+    }
+
+    /// The session ended (login-screen-1): `users::logoff`'s steps, in
+    /// order - its windows asked to close (`asked`), the log-in screen up
+    /// over everything, init's bound start channel sealed, the ring
+    /// locked, SIGTERM to the group, then the group sealed and every
+    /// process in it killed until it counts none. Never returns while a
+    /// process of the session is counted: the next user is not asked in.
+    #[allow(clippy::too_many_arguments)]
+    fn log_off(&self, user: &User, asked: bool, session: &mut SessionGroup, hold: Option<Handle>, greet: &mut Option<Greet>, watch_chooser: &mut bool, ring: Option<Handle>) {
+        use users::logoff::{Do, LogOff};
+        let now_ms = || taaj::monotonic_ns() / 1_000_000;
+        let (mut off, mut todo) = LogOff::start(asked, now_ms());
+        let mut left: u32 = 0;
+        loop {
+            let mut next = Vec::new();
+            for step in todo.drain(..) {
+                let now = now_ms();
+                match step {
+                    Do::CloseWindows => {
+                        let told = hold.is_some_and(|hold| taaj::send(hold, &[gui::protocol::SESSION_CLOSE_WINDOWS], &[]).is_ok());
+                        if !told {
+                            next.extend(off.windows_gone(now));
+                        }
+                    }
+                    Do::Cover => {
+                        *watch_chooser = false;
+                        Self::greet_show(greet, Shown::Busy(String::from("Logging off...")));
+                    }
+                    Do::SealStarts => {
+                        let sent = session.control.is_some_and(|control| taaj::send(control, abi::init::SEAL, &[]).is_ok());
+                        // Not sent: init seals the channel when its
+                        // control end closes - closed now.
+                        if !sent {
+                            if let Some(control) = session.control.take() {
+                                let _ = taaj::close(control);
+                            }
+                            next.extend(off.sealed(now));
+                        }
+                    }
+                    Do::LockRing => Self::lock_ring_now(user.number, ring),
+                    Do::Term => {
+                        let _ = taaj::job_terminal_signal(session.group, abi::signal::SIGTERM);
+                    }
+                    Do::Count => {
+                        left = taaj::job_terminal_count(session.group).map_or(left, |n| u32::try_from(n).unwrap_or(u32::MAX));
+                        next.extend(off.counted(left, now));
+                    }
+                    Do::KillAll => {
+                        // An error (no such call: never on this kernel)
+                        // counts as none, and the session's drop seals
+                        // it again.
+                        left = taaj::job_terminal_seal(session.group).map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
+                        next.extend(off.counted(left, now_ms()));
+                    }
+                    Do::Stuck { left } => println!("[login] WARNING: user {}'s session: {left} processes still counted after they were killed - the next log-in waits", user.number),
+                    Do::Finished => println!("[login] user {}'s session: every process of it ended", user.number),
+                }
+            }
+            if !next.is_empty() {
+                todo = next;
+                continue;
+            }
+            let now = now_ms();
+            let Some(due) = off.due(now) else { break };
+            let until = taaj::ticks() + due.saturating_sub(now).div_ceil(1000 / abi::TICKS_PER_SECOND).max(1);
+            let mut waits: Vec<Handle> = Vec::new();
+            let hold_at = hold.map(|hold| {
+                waits.push(hold);
+                waits.len() - 1
+            });
+            let control_at = session.control.map(|control| {
+                waits.push(control);
+                waits.len() - 1
+            });
+            let greet_at = greet.as_ref().map(|screen| {
+                waits.push(screen.channel);
+                waits.len() - 1
+            });
+            let mut answer = [0u8; 16];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            match taaj::object_wait_until(&waits, until) {
+                Ok(Some(at)) if Some(at) == hold_at => {
+                    let hold = hold.unwrap_or(0);
+                    match taaj::receive(hold, &mut answer, &mut handles) {
+                        Ok((n, count)) => {
+                            close_all(handles[..count].iter().copied());
+                            if answer[..n] == [gui::protocol::SESSION_WINDOWS_GONE] {
+                                todo = off.windows_gone(now);
+                            }
+                        }
+                        // The display gone: no window to wait for.
+                        Err(_) => todo = off.windows_gone(now),
+                    }
+                }
+                Ok(Some(at)) if Some(at) == control_at => {
+                    let control = session.control.take().unwrap_or(0);
+                    if let Ok((_, count)) = taaj::receive(control, &mut answer, &mut handles) {
+                        close_all(handles[..count].iter().copied());
+                    }
+                    // SEALED, or init gone: either way nothing more is
+                    // started on it.
+                    let _ = taaj::close(control);
+                    todo = off.sealed(now);
+                }
+                Ok(Some(at)) if Some(at) == greet_at => {
+                    if let Some(screen) = greet.as_mut() {
+                        if screen.read(taaj::ticks()).is_err() {
+                            *greet = None;
+                        }
+                    }
+                }
+                _ => todo = off.tick(now_ms(), left),
+            }
+        }
+    }
+
+    /// What was typed at pane 0 and not taken (login-screen-1): a half
+    /// line in the terminal - flushed to the keys' channel by leaving the
+    /// line mode - and every key waiting there, dropped and wiped. Done
+    /// after a session, and before the next one's shell is started.
+    ///
+    /// The terminal hands the half line over after the mode change, on
+    /// its own time: keys are dropped until none has come for
+    /// TYPED_QUIET ticks (review round 4).
+    fn drop_typed(&self) {
+        self.set_mode(abi::display::MODE_SIGNALS);
+        let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        while matches!(taaj::object_wait_until(&[self.keys], taaj::ticks() + TYPED_QUIET), Ok(Some(0))) {
+            match taaj::receive(self.keys, &mut message, &mut handles) {
+                Ok((_, count)) => close_all(handles[..count].iter().copied()),
+                Err(_) => break,
+            }
+        }
+        crypto::ct::wipe(&mut message);
     }
 
     /// The screen lock's check for `user`'s session (K125, k125-lock-1):
@@ -895,7 +1589,10 @@ impl Shell {
     /// answer to a check that a suspend came during is not taken: the
     /// display is told "not checked" (CheckWrong with no wait of the
     /// log-in's), the ring stays locked, and a new check is needed.
-    fn lock_check(&self, checker: Handle, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check, ring: &mut LockedRing, power: &mut Option<Handle>) -> bool {
+    ///
+    /// LOG_OFF (login-screen-1), the user's Log off at the display, sets
+    /// `log_off`.
+    fn lock_check(&self, checker: Handle, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check, ring: &mut LockedRing, power: &mut Option<Handle>, log_off: &mut bool) -> bool {
         use gui::trusted::{Check, RingEvent};
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -905,6 +1602,10 @@ impl Shell {
             Err(_) => return true,
         };
         close_all(handles[..given].iter().copied());
+        if gui::protocol::is_log_off(&message[..n]) {
+            *log_off = true;
+            return true;
+        }
         if gui::protocol::is_check_locked(&message[..n]) {
             self.ring_event(ring, RingEvent::ScreenLocked, None);
             return true;
@@ -1494,19 +2195,25 @@ impl Shell {
     /// USER_NAMES this shell has (users-2's Give) - with their key ring
     /// (users-4) as `keyring` and their session's own door as `windows`.
     /// The channel, or why not.
-    fn user_names(&self, user: &User, ring: Option<Handle>, door: Option<Handle>) -> Result<Handle, &'static str> {
+    ///
+    /// `init`: the start channel bound to the session's group
+    /// (login-screen-1), the session's `init` in place of init's own -
+    /// taken whatever happens.
+    fn user_names(&self, user: &User, ring: Option<Handle>, door: Option<Handle>, init: Option<Handle>) -> Result<Handle, &'static str> {
         // Their key ring (users-4) is the session's "keyring"; closed if
         // the session is not made.
         let close_ring = || {
-            if let Some(ring) = ring {
-                let _ = taaj::close(ring);
-            }
+            close_all(ring.into_iter().chain(init));
+        };
+        let Some(init) = init else {
+            close_ring();
+            return Err("no start channel for it");
         };
         let Some(files) = self.files.as_ref() else {
             close_ring();
             return Err("no file service");
         };
-        let mut extra: Vec<(&str, Handle)> = Vec::new();
+        let mut extra: Vec<(&str, Handle)> = alloc::vec![("init", init)];
         if let Some(ring) = ring {
             extra.push(("keyring", ring));
         }
@@ -1523,8 +2230,9 @@ impl Shell {
             }
             None => {}
         }
-        // Never the machine's door for a user's session.
-        let wanted: Vec<&str> = USER_NAMES.iter().copied().filter(|&name| name != "windows").collect();
+        // Never the machine's door for a user's session, nor init's own
+        // channel (login-screen-1: the bound one is its `init`).
+        let wanted: Vec<&str> = USER_NAMES.iter().copied().filter(|&name| name != "windows" && name != "init").collect();
         // The label is a registry name (lower case, digits, '.', '-'):
         // "session of user 1001" was refused before it was sent
         // (users64-test's third run).
@@ -1540,11 +2248,26 @@ impl Shell {
     /// so its programs' windows are the session's, and their choices go
     /// to its own chooser. The registry's Give, as a user's are; it takes
     /// the copy of the door whatever it answers.
-    fn admin_names(&self, user: &User, door: Handle) -> Result<Handle, &'static str> {
-        let copy = taaj::duplicate(door, taaj::rights::SEND | taaj::rights::DUPLICATE | taaj::rights::TRANSFER).map_err(|_| "the session's door could not be copied")?;
+    ///
+    /// `door` None (no display): the machine's `windows`, as before.
+    /// `init`: the start channel bound to the session's group
+    /// (login-screen-1), its `init` in place of init's own - taken
+    /// whatever happens.
+    fn admin_names(&self, user: &User, door: Option<Handle>, init: Option<Handle>) -> Result<Handle, &'static str> {
+        let init = init.ok_or("no start channel for it")?;
+        let mut extra = alloc::vec![("init", init)];
+        if let Some(door) = door {
+            match taaj::duplicate(door, taaj::rights::SEND | taaj::rights::DUPLICATE | taaj::rights::TRANSFER) {
+                Ok(copy) => extra.push(("windows", copy)),
+                Err(_) => {
+                    let _ = taaj::close(init);
+                    return Err("the session's door could not be copied");
+                }
+            }
+        }
         let listed = self.shell_names();
-        let names: Vec<(&str, &str)> = listed.iter().map(String::as_str).filter(|&name| name != "windows").map(|name| (name, name)).collect();
-        self.services.give(&alloc::format!("session-{}", user.number), &[("windows", copy)], &names).map_err(|_| "the registry did not make its names")
+        let names: Vec<(&str, &str)> = listed.iter().map(String::as_str).filter(|&name| name != "init" && (door.is_none() || name != "windows")).map(|name| (name, name)).collect();
+        self.services.give(&alloc::format!("session-{}", user.number), &extra, &names).map_err(|_| "the registry did not make its names")
     }
 
     /// `useradd [--admin] NAME`, `userdel NAME`, `passwd NAME`, `users`:
