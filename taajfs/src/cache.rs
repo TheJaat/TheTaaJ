@@ -665,20 +665,18 @@ fn write_held<D: BlockDevice>(device: &mut D, held: &[(u32, &Block)], durable: b
     if held.is_empty() {
         return Ok(());
     }
-    let size = core::mem::size_of::<Block>();
-    let mut runs: Vec<(u32, Vec<u8>)> = Vec::new();
+    // Runs of neighbouring blocks, each the blocks where they lie: the
+    // device copies them once, to where they go (fs-bulk-1), not first
+    // into buffers of their own here.
+    let mut runs: Vec<(u32, Vec<&Block>)> = Vec::new();
     for &(number, data) in held {
         match runs.last_mut() {
-            Some((first, bytes)) if *first as usize + bytes.len() / size == number as usize && bytes.len() / size < RUN_MAX => bytes.extend_from_slice(&data[..]),
-            _ => runs.push((number, data.to_vec())),
+            Some((first, blocks)) if *first as usize + blocks.len() == number as usize && blocks.len() < RUN_MAX => blocks.push(data),
+            _ => runs.push((number, alloc::vec![data])),
         }
     }
-    let views: Vec<(u32, &[u8])> = runs.iter().map(|(first, bytes)| (*first, &bytes[..])).collect();
-    if durable {
-        device.write_runs_durable(&views)
-    } else {
-        device.write_runs(&views)
-    }
+    let views: Vec<(u32, &[&Block])> = runs.iter().map(|(first, blocks)| (*first, &blocks[..])).collect();
+    device.write_block_runs(&views, durable)
 }
 
 /// How many times a miss reads the device again when a block was put in

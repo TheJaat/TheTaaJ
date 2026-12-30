@@ -498,7 +498,6 @@ impl Region {
     /// `write_runs`' work (J78), each piece a WRITE_MANY - or with `fua`
     /// a WRITE_MANY_FUA (j115-commit-2, `write_runs_durable`).
     fn send_runs(&mut self, runs: &[(u32, &[u8])], fua: bool) -> Result<(), taajfs::DeviceError> {
-        let _wait = Wait::start(Wait::WRITE);
         const BLOCK: usize = taajfs::format::BLOCK_SIZE;
         let per = self.window.sectors() as usize / BLOCK_SECTORS as usize * BLOCK;
         if per == 0 {
@@ -511,14 +510,45 @@ impl Region {
                 return Err(taajfs::DeviceError::new("a run that is not whole blocks"));
             }
             for (n, part) in buffer.chunks(per).enumerate() {
-                let start = self.first_sector(first + (n * per / BLOCK) as u32)?;
-                let sectors = (part.len() / block::SECTOR) as u64;
-                if start + sectors > self.start + self.sectors {
-                    return Err(taajfs::DeviceError::new("block past the end of the disk"));
-                }
-                pieces.push((start, part));
+                let start = self.piece_start(first + (n * per / BLOCK) as u32, part.len() / BLOCK)?;
+                pieces.push((start, Piece::Bytes(part)));
             }
         }
+        self.send_pieces(pieces, fua)
+    }
+
+    /// `send_runs` for runs given as the blocks themselves
+    /// (`write_block_runs`, fs-bulk-1): each block copied straight into
+    /// the window its piece goes in - the one copy of its bytes here.
+    fn send_block_runs(&mut self, runs: &[(u32, &[&taajfs::format::Block])], fua: bool) -> Result<(), taajfs::DeviceError> {
+        let per = self.window.sectors() as usize / BLOCK_SECTORS as usize;
+        if per == 0 {
+            return Err(taajfs::DeviceError::new("a window smaller than a block"));
+        }
+        let mut pieces = alloc::vec::Vec::new();
+        for &(first, blocks) in runs {
+            for (n, part) in blocks.chunks(per).enumerate() {
+                let start = self.piece_start(first + (n * per) as u32, part.len())?;
+                pieces.push((start, Piece::Blocks(part)));
+            }
+        }
+        self.send_pieces(pieces, fua)
+    }
+
+    /// The first sector of `blocks` blocks from block `first`, if they
+    /// are all on the region.
+    fn piece_start(&self, first: u32, blocks: usize) -> Result<u64, taajfs::DeviceError> {
+        let start = self.first_sector(first)?;
+        if start + blocks as u64 * BLOCK_SECTORS > self.start + self.sectors {
+            return Err(taajfs::DeviceError::new("block past the end of the disk"));
+        }
+        Ok(start)
+    }
+
+    /// The pieces - each no longer than a window, checked - written with
+    /// several in flight at once, as `write_runs` says.
+    fn send_pieces(&mut self, pieces: alloc::vec::Vec<(u64, Piece<'_>)>, fua: bool) -> Result<(), taajfs::DeviceError> {
+        let _wait = Wait::start(Wait::WRITE);
         let windows = self.windows_at_once();
         let mut out: alloc::collections::VecDeque<(usize, Pending)> = alloc::collections::VecDeque::new();
         let mut failed = None;
@@ -535,9 +565,9 @@ impl Region {
                     window
                 }
             };
-            let target = self.window_mut(window);
-            target.bytes()[..part.len()].copy_from_slice(part);
-            let sectors = (part.len() / block::SECTOR) as u32;
+            let target = self.window_mut(window).bytes();
+            let length = part.fill(target);
+            let sectors = (length / block::SECTOR) as u32;
             let sent = if fua {
                 self.disk.send_write_many_fua(self.window_ref(window), start, sectors)
             } else {
@@ -588,6 +618,32 @@ impl Region {
             }
         }
         Ok(())
+    }
+}
+
+/// A piece of a write, as it is given: bytes side by side, or blocks
+/// wherever each lies (`send_pieces`).
+enum Piece<'a> {
+    Bytes(&'a [u8]),
+    Blocks(&'a [&'a taajfs::format::Block]),
+}
+
+impl Piece<'_> {
+    /// Copied to the start of `window`: how many bytes.
+    fn fill(&self, window: &mut [u8]) -> usize {
+        match self {
+            Piece::Bytes(bytes) => {
+                window[..bytes.len()].copy_from_slice(bytes);
+                bytes.len()
+            }
+            Piece::Blocks(blocks) => {
+                const BLOCK: usize = taajfs::format::BLOCK_SIZE;
+                for (n, block) in blocks.iter().enumerate() {
+                    window[n * BLOCK..(n + 1) * BLOCK].copy_from_slice(&block[..]);
+                }
+                blocks.len() * BLOCK
+            }
+        }
     }
 }
 
@@ -764,6 +820,31 @@ impl taajfs::BlockDevice for Region {
             Err(error) => {
                 // Some may have landed and some not: a FLUSH before the
                 // next durable write, whatever it is.
+                self.unflushed = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// `write_runs` or `write_runs_durable`, the blocks copied from where
+    /// they lie straight into the windows (fs-bulk-1): the same requests,
+    /// the same order and the same FUA rule, with no buffer of the run's
+    /// size made first.
+    fn write_block_runs(&mut self, runs: &[(u32, &[&taajfs::format::Block])], durable: bool) -> Result<(), taajfs::DeviceError> {
+        if !durable || self.unflushed || !self.takes_fua() {
+            self.unflushed = true;
+            self.send_block_runs(runs, false)?;
+            return if durable { self.flush() } else { Ok(()) };
+        }
+        match self.send_block_runs(runs, true) {
+            Ok(()) => Ok(()),
+            Err(error) if error.code == Some(i64::from(block::UNSUPPORTED)) => {
+                self.fua = Some(false);
+                self.unflushed = true;
+                self.send_block_runs(runs, false)?;
+                self.flush()
+            }
+            Err(error) => {
                 self.unflushed = true;
                 Err(error)
             }
