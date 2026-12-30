@@ -21596,5 +21596,39 @@ mod tests {
         let mut v = Arc::try_unwrap(volume).ok().expect("the readers are done").into_inner().unwrap();
         v.check_against_walk("readers beside a writer").unwrap();
     }
+
+    /// `metadata_and_first` (fs-small-1) answers what `metadata` answers,
+    /// and a plain file of 1 to `out.len()` bytes read whole - the
+    /// root, a directory, an empty file, one longer than `out`, a hard
+    /// link's second name and a name that is not there each as
+    /// `metadata` and `read_at` say. (stack-batch-2: the function had no
+    /// host test of its own, and taajfs fell under its coverage floor.)
+    #[test]
+    fn metadata_and_first_is_metadata_and_the_whole_small_file() {
+        let mut v = fresh();
+        v.raise_version(VERSION_LINKS).unwrap();
+        v.make_directory("d").unwrap();
+        v.put("d/small", &pattern(100, 7)).unwrap();
+        v.put("d/big", &pattern(5000, 9)).unwrap();
+        v.create("d/empty").unwrap();
+        v.link("d/small", "again").unwrap();
+        let mut out = [0u8; 4096];
+        for path in ["", "d", "d/empty", "d/big"] {
+            let said = v.metadata(path).unwrap();
+            assert_eq!(v.metadata_and_first(path, &mut out).unwrap(), (said, None), "{path:?}: its metadata, nothing read");
+        }
+        for path in ["d/small", "again"] {
+            let said = v.metadata(path).unwrap();
+            out.fill(0);
+            assert_eq!(v.metadata_and_first(path, &mut out).unwrap(), (said, Some(100)), "{path:?}");
+            assert_eq!(&out[..100], &pattern(100, 7)[..], "{path:?}: the file's bytes");
+        }
+        // Exactly the room it has: read; a byte more than the room: not.
+        let mut exact = [0u8; 100];
+        assert_eq!(v.metadata_and_first("d/small", &mut exact).unwrap().1, Some(100));
+        assert_eq!(v.metadata_and_first("d/small", &mut exact[..99]).unwrap().1, None);
+        assert!(matches!(v.metadata_and_first("d/none", &mut out), Err(Error::NotFound)));
+        assert!(matches!(v.metadata_and_first("none/small", &mut out), Err(Error::NotFound)));
+    }
 }
 
