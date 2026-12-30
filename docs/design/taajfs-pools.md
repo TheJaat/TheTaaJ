@@ -104,7 +104,7 @@ Byte offsets: a device turns a block number into a byte or sector offset with ch
 
 Raised only when needed, as every version since 2 (10.6):
 - **A volume grown past `MAX_BLOCKS17`** (`Volume::resize`, `growfs`, `tfstool grow`): `raise_version(26)` (its two commits, so an older reader never mounts a slot whose tree it would misread), then the resize commit, which writes the JAMA map in place of the JAM9 one. Below the line a grow is as today.
-- **A file that needs depth 3** (past 148 GiB) on a volume below 26: the change first raises the volume (`raise_version(26)`, its two commits, held changes going with the first), then goes on; on an encrypted volume, which is never raised to 26, it stays `TooBig`.
+- **A file that needs depth 3** (past 148 GiB) on a volume below 26: the change first raises the volume (`raise_version(26)`: held changes get a commit of their own first, as `raise_version` does today, then its two commits), then goes on; on an encrypted volume, which is never raised to 26, it stays `TooBig`.
 - **A volume whose generation passes 2^32 - 2^20:** raised to 26 by the next commit, before it would need the high word. `raise_version(26)` raises a volume below 8 through every version on the way, as any raise does (its blocks from then on in version 8's layouts; older blocks stay unchecked until written, 10.10). (2^20 commits of margin: about 22 minutes at the fastest commit rate measured, 1285 us a commit; the raise itself is two commits.)
 - **`tfstool mkfs` of more than `MAX_BLOCKS17` blocks, or `--version 26`:** a version-26 volume from the start.
 - **A pool** (part 2) is version 26 with a feature bit.
