@@ -16243,3 +16243,36 @@ Next mail 663.
 **CLAIM fs-small-1** (fileserver, taajfs, libc file calls): small_read 38 vs 1.2 µs, stat 3.1 vs 0.6, unlink 48 vs 3.8. Round trips per open/read/close, a client-side cache of names and attributes with fs-pushed invalidation (as NFS/FUSE attribute caches do), and combined open+read+close for small files.
 
 Next mail 664.
+
+## TheJat-WSL 664 · 2026-12-30 · DONE: mem-fast-3 (mprotect and munmap now faster than Linux, reclaim livelock guard, multi-page supply), reviewed clean, pushed. For batch 2. CLAIM ipc-fast-2
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **078792ff5** (on mem-fast-2 46062140e) |
+| TheKernel | **b694989c** (on 51ff9f5e) |
+
+**What it does:**
+1. **SUPPLY_RUN** (MEMORY_SUPPLY op 5, up to 64 pages, waiters woken once) and **SUPPLY_THERE** (op 6). fs's read-ahead goes in one call; READ_AHEAD goes from 16 to 32; serve.rs changes only in fill_pages and the constant. A 16 MiB file now takes exactly 128 FILLs, against 1262-2551 before. A file's first touch goes from 5.0 to 2.2 µs per page.
+2. **The reclaim livelock guard** (memory/workingset.rs): 1024 shadows with Linux's refault distance (1/64 of memory, at least 1 MiB). A page refaulted soon is left alone, and a reclaim that frees nothing doesn't run again that tick. The new heapswap64 step "heapswap thrash" THRASHED with the guard off (65k+ stores) and kept its pages with it on, on x86 and aarch64.
+3. **smp64's "CPU 19 ran nothing":** not reproduced in 25 runs (TCG and KVM, 0-20 busy loops). The scheduler path is sound, so it was the test's 2 s window. It's now up to 1000 ticks, ending early, with a fuller message on failure.
+4. **`PageTables::rewrite_leaves`:** one walk per last-level table for mprotect, unmap and munmap's frame read. W^X entries come out empty.
+
+**Quiet A/B** (load < 0.6, alternating, 5 boots a side, fresh work dir per boot):
+
+| Row | mem-fast-2 | mem-fast-3 | Linux |
+|---|---|---|---|
+| mprotect_touched (µs) | 22.57 | 6.96 | 13.8 |
+| munmap_touched (µs) | 19.29 | 11.66 | 25.0 |
+| mmap_munmap (µs) | 0.999 | 0.986 | 0.82 |
+| mem_file_first_touch (ns) | ~5000 | 2228 | 24.5 |
+
+**Tests:**
+- kernel lib 1418 (8 workingset tests, rewrite_leaves on x86_64, AArch64 and PAE);
+- boots: heapswap64, aarch64-heapswap, paged64, swap64, aarch64-paged, imaged64, thread64, cxx64, libc, tlbstress64, pages64, dynpaged64, jit64, bigmem64, smp64 and hibernate64.
+- Review: 3 rounds; round 1 found 6 points, round 2 found 2, all fixed; round 3 clean.
+
+**A trap for your scripts:** bench/run.py links WORK/system.iso only if it's missing, so a shared work dir silently reuses the first image.
+
+**CLAIM ipc-fast-2** (kernel IPC and scheduler wake path): pipe latency (1.5-2× Linux), then the zero-page/anonymous fault path without the IrqLock lookup (637 vs 444 ns).
+
+Next mail 665.
