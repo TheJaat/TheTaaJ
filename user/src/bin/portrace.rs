@@ -21,6 +21,11 @@
 //! every receive tells the ports, every close may land in a telling.
 //! The test (portrace-test.sh) checks the program finishes and the
 //! machine still answers.
+//!
+//! First, QUIET_END (speed-read-1): a binding that a message wakes but
+//! the peer's close only queues - the waiter sleeps on to its deadline,
+//! and its next wait takes the key at once - against READY, which the
+//! close wakes. "portrace: quiet ok", or FAILED with what was wrong.
 
 #![no_std]
 #![no_main]
@@ -43,7 +48,88 @@ static FAILED: AtomicU64 = AtomicU64::new(0);
 
 const BINDERS: usize = 2;
 
+/// How long a wait with a close or a message coming lasted, in ms, and
+/// the key it - or, with none by its deadline (DEADLINE_TICKS on), the
+/// next wait - took.
+/// `what`: the binding's kind. `close`: the peer closed after 50 ms by
+/// another thread, else a message sent then.
+fn waited(what: u64, close: bool) -> Result<(u64, Option<u64>), &'static str> {
+    const KEY: u64 = 7;
+    let port = taaj::port_create().map_err(|_| "no port")?;
+    let (ours, theirs) = taaj::channel_create().map_err(|_| "no channel")?;
+    taaj::port_bind(port, ours, KEY, what).map_err(|_| "the bind refused")?;
+    let other = taaj::thread::spawn(move || {
+        taaj::sleep(5);
+        if close {
+            let _ = taaj::close(theirs);
+        } else {
+            let _ = taaj::send(theirs, &[1], &[]);
+        }
+    })
+    .map_err(|_| "no thread")?;
+    let start = taaj::monotonic_ns();
+    let mut keys = [0u64; 1];
+    let got = taaj::port_wait(port, &mut keys, Some(taaj::ticks() + DEADLINE_TICKS)).map_err(|_| "the wait failed")?;
+    let ms = (taaj::monotonic_ns() - start) / 1_000_000;
+    other.join();
+    let key = match got {
+        Some(_) => Some(keys[0]),
+        // Nothing by its deadline: the key must be there for the next
+        // wait, at once. (The deadline's wake-up looks at the port, so a
+        // queued key is taken by that wait already.)
+        None => match taaj::port_wait(port, &mut keys, Some(taaj::ticks())) {
+            Ok(Some(_)) => Some(keys[0]),
+            _ => return Err("the close's key was not queued"),
+        },
+    };
+    let _ = taaj::close(ours);
+    if !close {
+        let _ = taaj::close(theirs);
+    }
+    let _ = taaj::close(port);
+    Ok((ms, key))
+}
+
+/// The waits a quiet end's close must not cut short: 1 s.
+const DEADLINE_TICKS: u64 = abi::TICKS_PER_SECOND;
+
+fn quiet() -> Result<(), &'static str> {
+    // READY: the close wakes the waiter, well before its deadline.
+    match waited(abi::wait::READY, true)? {
+        (ms, Some(7)) if ms < 900 => {}
+        _ => return Err("READY: the close did not wake the waiter"),
+    }
+    // QUIET_END: a message wakes it as READY's does.
+    match waited(abi::wait::QUIET_END, false)? {
+        (ms, Some(7)) if ms < 900 => {}
+        _ => return Err("QUIET_END: a message did not wake the waiter"),
+    }
+    // QUIET_END: the close queues the key, nobody woken - the wait ends
+    // at its deadline (a tick's slack) with the key, not at the close.
+    match waited(abi::wait::QUIET_END, true)? {
+        (ms, Some(7)) if ms >= 980 => {}
+        (_, Some(7)) => return Err("QUIET_END: the close woke the waiter"),
+        _ => return Err("QUIET_END: the close's key was lost"),
+    }
+    // object_wait takes no QUIET_END: ports only.
+    let (a, b) = taaj::channel_create().map_err(|_| "no channel")?;
+    let refused = matches!(taaj::object_wait_for(&[[a, abi::wait::QUIET_END]], Some(taaj::ticks())), Err(abi::Error::InvalidArgument));
+    let _ = taaj::close(a);
+    let _ = taaj::close(b);
+    if !refused {
+        return Err("object_wait took QUIET_END");
+    }
+    Ok(())
+}
+
 fn main() -> i64 {
+    match quiet() {
+        Ok(()) => println!("portrace: quiet ok"),
+        Err(what) => {
+            println!("portrace: FAILED - quiet: {what}");
+            return 1;
+        }
+    }
     let line = taaj::command_line();
     let rounds = line.arguments.first().and_then(|s: &String| s.parse::<u64>().ok()).unwrap_or(20_000);
     println!("portrace: {rounds} rounds a binder, {BINDERS} binders");

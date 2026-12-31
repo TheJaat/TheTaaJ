@@ -1805,6 +1805,13 @@ struct Service<'a, S: Store> {
     /// of the service before lost (`writeback::LOST_HOLD`): their next
     /// fsync is answered DiskError, once.
     lost: alloc::collections::BTreeSet<u64>,
+    /// The open nodes (numbers in the port's keys) that asked something
+    /// whose end matters to others - a lock, a mapping, a ring: their
+    /// channels are bound READY, never QUIET_END (`bind_node`).
+    loud: alloc::collections::BTreeSet<u64>,
+    /// The last thing served was an open node's close (speed-read-1): the
+    /// group goes on to the next queued key.
+    closed_last: bool,
     /// Until this tick nothing is held (`WRITE_THROUGH_AFTER_DROP`).
     write_through_until: u64,
     /// `writeback::HELD_MARK` is kept in the hold for the writes held
@@ -2267,6 +2274,30 @@ fn bind(channel: Handle, key: u64) {
     let _ = taaj::port_bind(port(), channel, key, abi::wait::READY);
 }
 
+/// Whether the kernel takes QUIET_END (speed-read-1): one from before
+/// refuses it (InvalidArgument), and every node is bound READY then.
+static QUIET_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Whether open node `node` (`id` in the port's keys) may be bound
+/// QUIET_END (speed-read-1): opened so (`Node::ends_quietly`) and not
+/// made loud since (`nodes::asks_loud`, `Service::loud`).
+fn quiet_node(nodes: &Nodes, loud: &alloc::collections::BTreeSet<u64>, node: NodeId, id: u64) -> bool {
+    !loud.contains(&id) && nodes.get(node).is_some_and(fileserver::nodes::Node::ends_quietly)
+}
+
+/// Open node `node`'s channel bound (again) under its key: QUIET_END if
+/// it may be (`quiet_node`) and the kernel takes it, else READY.
+fn bind_node(nodes: &Nodes, loud: &alloc::collections::BTreeSet<u64>, channel: Handle, node: NodeId, id: u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if QUIET_TAKEN.load(Relaxed) && quiet_node(nodes, loud, node, id) {
+        match taaj::port_bind(port(), channel, NODE | id, abi::wait::QUIET_END) {
+            Err(Error::InvalidArgument) => QUIET_TAKEN.store(false, Relaxed),
+            _ => return,
+        }
+    }
+    bind(channel, NODE | id);
+}
+
 /// Serves `store` until nobody holds the other end of `requests`: the
 /// root, open to change; `look`, if given, the root open to read only.
 /// `name` is how this service signs what it prints. Returns the exit
@@ -2354,6 +2385,8 @@ pub fn serve_extra<'a, S: Store>(
         removes_floor,
         unsaved: fileserver::writeback::Unsaved::new(),
         lost: alloc::collections::BTreeSet::new(),
+        loud: alloc::collections::BTreeSet::new(),
+        closed_last: false,
         write_through_until: 0,
         marked: None,
         store,
@@ -2491,7 +2524,11 @@ pub fn serve_extra<'a, S: Store>(
                     }
                     keep_node(hold, &mut service.owed, id, &bytes, channel);
                     service.opened.push((channel, node, id));
-                    bind(channel, NODE | id);
+                    // What the service before let it ask - a mapping kept
+                    // in the hold - is not known here: READY, as before
+                    // speed-read-1.
+                    service.loud.insert(id);
+                    bind_node(&service.nodes, &service.loud, channel, node, id);
                     nodes_back += 1;
                 }
                 (node, _) => {
@@ -2890,6 +2927,7 @@ pub fn serve_extra<'a, S: Store>(
         service.must_commit = false;
         service.made = false;
         service.wrote = false;
+        service.closed_last = false;
         let mut stall = None;
         let mut end = None;
         let mut served = 0;
@@ -2918,7 +2956,14 @@ pub fn serve_extra<'a, S: Store>(
             // (the default; not with etc/fs-no-defer). A change, or a file made while they may
             // not, looks - smallfiles-3.)
             let commits = service.must_commit || (service.made && !service.defer);
-            if !commits || !service.store.holds_changes() {
+            // A close served (speed-read-1): the next queued key taken in
+            // this group too. Closes of nodes bound QUIET_END wait in the
+            // port's queue until a wake, then come together: all of them
+            // taken in this one wake, not one a turn of the loop - whose
+            // top would keep the rest, aged, in the hold (one KEEP, then
+            // a FORGET, each).
+            let closed = core::mem::take(&mut service.closed_last);
+            if !closed && (!commits || !service.store.holds_changes()) {
                 break;
             }
             // The next in the group: a ready ring's turn, the port's next
@@ -3905,7 +3950,10 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         _ => service.opened.iter().any(|&(c, _, _)| c == channel),
     };
     if stays {
-        bind(channel, key);
+        match service.opened.iter().find(|&&(c, _, _)| c == channel) {
+            Some(&(_, node, id)) if from >= 2 => bind_node(&service.nodes, &service.loud, channel, node, id),
+            _ => bind(channel, key),
+        }
     }
     service.times.lap(AFTER);
     served
@@ -4012,6 +4060,8 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         // Every handle to an open file closed: the client is done with it.
         Err(Error::PeerClosed) => {
             let (channel, node, id) = service.opened.remove(from - 2);
+            service.loud.remove(&id);
+            service.closed_last = true;
             // The files it held mapped shared (j79-shared-1): written back,
             // and let go if nobody else holds them.
             let lingers = !service.shared.is_empty() && shared_released(name, store, nodes, &mut service.shared, id, node, service.maps.may_keep());
@@ -4047,6 +4097,11 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // The open file's number in the port's keys (none on a root): each
     // open file is told of a write-back error once (the fifth review).
     let key = (from >= 2).then(|| service.opened[from - 2].2);
+    // What makes its close matter to others: bound READY from now on
+    // (`quiet_node`), when it is bound again after this request.
+    if let Some(id) = key.filter(|_| fileserver::nodes::asks_loud(&message[..n])) {
+        service.loud.insert(id);
+    }
     let (touch, sync_refused) = shared_before(name, store, nodes, &mut service.shared, node, key, &message[..n]);
     // A write of this open file the service before could not commit
     // (write-batch-1): told at its next fsync, once - after a shared
@@ -4297,7 +4352,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                     service.young.opened(id, taaj::ticks());
                 }
                 service.opened.push((handles[1], opened, id));
-                bind(handles[1], NODE | id);
+                bind_node(nodes, &service.loud, handles[1], opened, id);
                 // A file mapped shared: its errors counted for this open
                 // from now (the fifth review, as errseq).
                 if !service.shared.is_empty() {

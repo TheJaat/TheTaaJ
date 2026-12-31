@@ -187,6 +187,30 @@ pub struct Node {
     pub client: u64,
 }
 
+impl Node {
+    /// Whether its channel may be bound QUIET_END (speed-read-1): its
+    /// client's close then queues its key at the service's port without
+    /// running the service at once, and the node is closed at the next
+    /// wake - before any request that comes after the close, which is
+    /// queued after it. Only where nothing but the service's own answers
+    /// can tell whether it is closed yet: a file or a directory opened
+    /// only to read - nothing written through it, nothing for its close
+    /// to commit. (What it asks can make it matter after all: `asks_loud`.)
+    pub fn ends_quietly(&self) -> bool {
+        self.access == Access::ReadOnly && matches!(self.kind, Kind::File | Kind::Directory)
+    }
+}
+
+/// Whether a request on an open node's channel makes its close matter
+/// to others (speed-read-1): a lock (FLOCK, LOCK - its close lets other
+/// clients' waits have theirs), a mapping (MAP, SHM_* - its close writes
+/// and lets go of shared pages) or a ring (RING - its close ends the
+/// ring's requests). From then on its channel is bound READY: its close
+/// is served at once, as before.
+pub fn asks_loud(message: &[u8]) -> bool {
+    crate::locks::Locks::asks(message) || matches!(message.first(), Some(&(protocol::MAP | protocol::RING | protocol::SHM_OPEN | protocol::SHM_SIZE | protocol::SHM_UNLINK)))
+}
+
 /// Every node the service has open.
 pub struct Nodes {
     slots: Vec<Option<Node>>,
@@ -1455,6 +1479,44 @@ mod tests {
         assert_eq!(open("small", open::READ | open::WRITE | open::FIRST).len(), protocol::STAT_SIZE, "opened to write");
         assert_eq!(open("dir", open::DIRECTORY | open::FIRST).len(), protocol::STAT_SIZE, "a directory");
         assert_eq!(open("small", open::READ).len(), protocol::STAT_SIZE, "not asked");
+    }
+
+    /// speed-read-1: only a file or a directory opened only to read ends
+    /// quietly; and a lock, a mapping or a ring asked makes any node loud.
+    #[test]
+    fn only_what_is_opened_to_read_ends_quietly() {
+        let mut store = RamStore::new();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::WRITE, "file", 0, b"x").0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "dir", 0, &[]).0, Status::Ok);
+        let mut open = |name: &str, flags: u64| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let length = Request::new(protocol::OPEN, name, flags).encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            let (_, node) = nodes.open(&mut store, ROOT, &message[..length], &mut reply);
+            nodes.get(node.expect("opened")).expect("open").ends_quietly()
+        };
+        assert!(open("file", open::READ));
+        assert!(open("file", open::READ | open::FIRST | open::NOFOLLOW));
+        assert!(open("dir", open::DIRECTORY));
+        assert!(!open("file", open::WRITE), "written through");
+        assert!(!open("file", open::READ | open::WRITE));
+        assert!(!open("file", open::READ | open::TRUNCATE | open::WRITE));
+        assert!(!open("dir", open::DIRECTORY | open::WRITE), "a directory open to change");
+        assert!(!nodes.get(ROOT).unwrap().ends_quietly(), "the root, open to change");
+        assert!(nodes.get(ROOT_READ_ONLY).unwrap().ends_quietly(), "only what is opened from it: never bound as a node");
+        let asked = |op: u8| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let length = Request::new(op, "", 0).encode(&mut message).unwrap();
+            asks_loud(&message[..length])
+        };
+        for op in [protocol::FLOCK, protocol::LOCK, protocol::MAP, protocol::RING, protocol::SHM_OPEN, protocol::SHM_SIZE, protocol::SHM_UNLINK] {
+            assert!(asked(op), "{op}");
+        }
+        for op in [protocol::READ, protocol::STAT, protocol::LIST, protocol::WRITE, protocol::TOUCH] {
+            assert!(!asked(op), "{op}");
+        }
+        assert!(!asks_loud(&[]));
     }
 
     /// fs-small-1: an OPEN's STAT, found in the open's one look, is
