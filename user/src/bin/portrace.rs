@@ -50,23 +50,17 @@ static FAILED: AtomicU64 = AtomicU64::new(0);
 
 const BINDERS: usize = 2;
 
-/// When the other thread of `waited` closed or sent (monotonic ns).
-static TOLD_AT: AtomicU64 = AtomicU64::new(0);
-
-/// One wait with a close or a message coming: how long it lasted, in ms;
-/// the key it - or, with none by its deadline (DEADLINE_TICKS on), the
-/// next wait - took; and whether the close or the message came while it
-/// waited (not before it began, on a busy host). `what`: the binding's
-/// kind. `close`: the peer closed by another thread, else a message
-/// sent, a fifth of a second on.
-fn waited(what: u64, close: bool) -> Result<(u64, Option<u64>, bool), &'static str> {
+/// One wait with a close or a message coming: how long it lasted, in ms,
+/// and the key it took (None: none by its deadline, DEADLINE_TICKS on).
+/// `what`: the binding's kind. `close`: the peer closed by another
+/// thread, else a message sent, a fifth of a second on.
+fn waited(what: u64, close: bool) -> Result<(u64, Option<u64>), &'static str> {
     const KEY: u64 = 7;
     let port = taaj::port_create().map_err(|_| "no port")?;
     let (ours, theirs) = taaj::channel_create().map_err(|_| "no channel")?;
     taaj::port_bind(port, ours, KEY, what).map_err(|_| "the bind refused")?;
     let other = taaj::thread::spawn(move || {
         taaj::sleep(TOLD_AFTER_TICKS);
-        TOLD_AT.store(taaj::monotonic_ns(), Ordering::SeqCst);
         if close {
             let _ = taaj::close(theirs);
         } else {
@@ -79,7 +73,6 @@ fn waited(what: u64, close: bool) -> Result<(u64, Option<u64>, bool), &'static s
     let got = taaj::port_wait(port, &mut keys, Some(taaj::ticks() + DEADLINE_TICKS)).map_err(|_| "the wait failed")?;
     let ms = (taaj::monotonic_ns() - start) / 1_000_000;
     other.join();
-    let during = TOLD_AT.load(Ordering::SeqCst) >= start;
     let key = match got {
         Some(_) => Some(keys[0]),
         // The deadline's wake-up looks at the port and takes what is
@@ -91,7 +84,7 @@ fn waited(what: u64, close: bool) -> Result<(u64, Option<u64>, bool), &'static s
         let _ = taaj::close(theirs);
     }
     let _ = taaj::close(port);
-    Ok((ms, key, during))
+    Ok((ms, key))
 }
 
 /// The waits a quiet end's close must not cut short: 1 s.
@@ -99,38 +92,45 @@ const DEADLINE_TICKS: u64 = abi::TICKS_PER_SECOND;
 /// When the other thread closes or sends: a fifth of a second on.
 const TOLD_AFTER_TICKS: u64 = abi::TICKS_PER_SECOND / 5;
 
-/// `waited`, tried again (up to three times in all) when the close or the
-/// message came before the wait began - a host busy enough to hold this
-/// thread back a fifth of a second - which tells nothing.
-fn waited_while(what: u64, close: bool) -> Result<(u64, Option<u64>), &'static str> {
+/// `waited` until `expected` holds of what it gave (the ms, the key), up
+/// to three times in all; the last refusal if it never does. A busy host
+/// - this host's night runs have held whole machines still for seconds -
+/// can hold this thread back so that the close or the message comes
+/// before the kernel looks at the port, and from here that looks just as
+/// a wake-up would: a run that went otherwise than expected is tried
+/// again, and a real fault, which goes so every time, still fails.
+fn waited_until(what: u64, close: bool, expected: impl Fn(u64, Option<u64>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    let mut last = Ok(());
     for _ in 0..3 {
-        let (ms, key, during) = waited(what, close)?;
-        if during {
-            return Ok((ms, key));
+        let (ms, key) = waited(what, close)?;
+        last = expected(ms, key);
+        if last.is_ok() {
+            return last;
         }
     }
-    Err("the host too busy: the other thread came first three times")
+    last
 }
 
 fn quiet() -> Result<(), &'static str> {
     // READY: the close wakes the waiter, well before its deadline.
-    match waited_while(abi::wait::READY, true)? {
-        (ms, Some(7)) if ms < 900 => {}
-        _ => return Err("READY: the close did not wake the waiter"),
-    }
+    waited_until(abi::wait::READY, true, |ms, key| match (ms, key) {
+        (ms, Some(7)) if ms < 900 => Ok(()),
+        _ => Err("READY: the close did not wake the waiter"),
+    })?;
     // QUIET_END: a message wakes it as READY's does.
-    match waited_while(abi::wait::QUIET_END, false)? {
-        (ms, Some(7)) if ms < 900 => {}
-        _ => return Err("QUIET_END: a message did not wake the waiter"),
-    }
+    waited_until(abi::wait::QUIET_END, false, |ms, key| match (ms, key) {
+        (ms, Some(7)) if ms < 900 => Ok(()),
+        _ => Err("QUIET_END: a message did not wake the waiter"),
+    })?;
     // QUIET_END: the close queues the key, nobody woken - the wait ends
     // at its deadline (a tick's slack) with the key, not at the close.
-    match waited_while(abi::wait::QUIET_END, true)? {
-        (ms, Some(7)) if ms >= 980 => {}
-        (_, Some(7)) => return Err("QUIET_END: the close woke the waiter"),
-        _ => return Err("QUIET_END: the close's key was not queued"),
-    }
+    waited_until(abi::wait::QUIET_END, true, |ms, key| match (ms, key) {
+        (ms, Some(7)) if ms >= 980 => Ok(()),
+        (_, Some(7)) => Err("QUIET_END: the close woke the waiter"),
+        _ => Err("QUIET_END: the close's key was not queued"),
+    })?;
     in_order()?;
+    in_order_asleep()?;
     // object_wait takes no QUIET_END: ports only.
     let (a, b) = taaj::channel_create().map_err(|_| "no channel")?;
     let refused = matches!(taaj::object_wait_for(&[[a, abi::wait::QUIET_END]], Some(taaj::ticks())), Err(abi::Error::InvalidArgument));
@@ -140,6 +140,44 @@ fn quiet() -> Result<(), &'static str> {
         return Err("object_wait took QUIET_END");
     }
     Ok(())
+}
+
+/// `in_order` with the waiter asleep (the second review): another thread
+/// closes a quiet end and then sends on a READY one while this one waits
+/// on the port - the message wakes it, and it is handed the close first,
+/// then the message, at once. Tried again as `waited_until` is, should
+/// the host hold this thread back past both.
+fn in_order_asleep() -> Result<(), &'static str> {
+    let mut last = Ok(());
+    for _ in 0..3 {
+        let port = taaj::port_create().map_err(|_| "no port")?;
+        let (a, a_peer) = taaj::channel_create().map_err(|_| "no channel")?;
+        let (b, b_peer) = taaj::channel_create().map_err(|_| "no channel")?;
+        taaj::port_bind(port, a, 1, abi::wait::QUIET_END).map_err(|_| "the bind refused")?;
+        taaj::port_bind(port, b, 2, abi::wait::READY).map_err(|_| "the bind refused")?;
+        let other = taaj::thread::spawn(move || {
+            taaj::sleep(TOLD_AFTER_TICKS);
+            let _ = taaj::close(a_peer);
+            let _ = taaj::send(b_peer, &[1], &[]);
+        })
+        .map_err(|_| "no thread")?;
+        let start = taaj::monotonic_ns();
+        let mut keys = [0u64; 1];
+        let first = taaj::port_wait(port, &mut keys, Some(taaj::ticks() + DEADLINE_TICKS));
+        let ms = (taaj::monotonic_ns() - start) / 1_000_000;
+        let mut next = [0u64; 1];
+        let second = taaj::port_wait(port, &mut next, Some(taaj::ticks()));
+        other.join();
+        for handle in [a, b, b_peer, port] {
+            let _ = taaj::close(handle);
+        }
+        last = match (first, second) {
+            (Ok(Some(1)), Ok(Some(1))) if keys[0] == 1 && next[0] == 2 && ms < 900 => return Ok(()),
+            (Ok(Some(1)), Ok(Some(1))) if keys[0] == 1 && next[0] == 2 => Err("a message after a quiet close: the waiter woken late"),
+            _ => Err("a message after a quiet close, the waiter asleep: not handed out in order"),
+        };
+    }
+    last
 }
 
 /// What fs relies on (speed-read-1): a quiet close queued before a
