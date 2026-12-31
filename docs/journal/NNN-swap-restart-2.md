@@ -1,4 +1,4 @@
-# swap-restart-2: swapd writes its pages through an open file, which a restarted file service owes an error
+# swap-restart-2: writes made durable across a restart of the file service - swapd through an open file the next service owes an error, writers by path by a lost-writes epoch
 
 ## Why
 
@@ -62,13 +62,37 @@ An independent reviewer was given the code and the note. It found the design sou
 - **swapd**: opens /var/swap (`open::READ | open::WRITE`) after making it at its start and keeps the `File` (`Keeper::swap`); `write` goes through `write_through` with `File::write_at` and `File::sync`. `gone` stays every `Unreachable` (no sync after such a write); `closed` is `Unreachable(PeerClosed)` only. A DiskError from the sync, with every write of the round taken, goes to `sync_refused`, and its first time is said: `[swapd] a sync was refused after its writes were taken - a file service started again says so of writes it lost: N pages kept, written again`. FILL, read-ahead and the volume's room still go by path.
 - **The file service's start** (`user/src/bin/common/serve.rs`): when anything is owed (the mark owes, a LOST_HOLD was found, or init did not say), LOST_HOLD is kept as `LOST_ALL` before the first open node is taken back under its new number; `keep_lost` narrows it afterwards, as before.
 
+### Part 2: writes by path (the second commit)
+
+Asked for after part 1's design: the smaller form of (a), so that callers writing by path can tell too.
+
+- **The lost-writes epoch.** Every answer to a STAT_SYNC carries, after its Described, the service's epoch (u64; `writeback::SYNC_EPOCH`, `put_sync_epoch`; fileserver's STAT in `lib.rs`). It is the same across restarts that lost nothing, and new - the starting process's number, which only grows in a boot - when a start finds writes answered and lost (`writeback::start_owes`: a HELD_MARK that owes by the disk's number, any LOST_HOLD, or init not saying). It is kept in init's hold (`EPOCH_HOLD`).
+- **Decided before the start commits anything** (`epoch_at_start` in serve.rs, before the intent log's replay and `Nodes::new`): those commits move the disk past the mark's number, and a start that died after them left the next one nothing to go by (the review, round 1). A mark that owes with no LOST_HOLD is also kept as LOST_ALL there, which the take-back does not read as the last one's and narrows (or lets go) once it knows (round 2).
+- **An epoch that cannot be kept** (init's queue full): writes are answered after their commit (`defer` off), syncs say no epoch, LOST_HOLD is never let go (kept empty instead) and the mark is not let go; the loop tries the keeps again each turn, then holds writes again (`EPOCH_UNKEPT`).
+- **A failed commit with only path writes** now leaves LOST_HOLD, empty (`leave_lost_writes`): before, nothing told the next service writes were lost when no open file had them.
+- **A service with no hold** says its own process number: each start a new epoch.
+- **Mixed versions.** An old client reads the Described and stops (every STAT parser reads by offsets). A new client of an old service gets no epoch on either side and does what it did. One side with an epoch and the other without counts as a change.
+- **The client**: `Files::sync_epoch(path)`, `Files::sync_stat(path)` (STAT_SYNC with STAT_FOLLOW: the service that holds what a link names), and `Files::durably(path, write)` over `writeback::durably`: a sync of the file's directory, the writes, a sync again; the writes made again if the epochs differ, or if a request was cut off (Unreachable), up to three tries, then DiskError.
+- **Adopted**: keyd's records; the login code's /etc/users, users.old and users.made (read first, the same on every try); auditd (each record written at the trail's end as a STAT_SYNC said it at the first try - an append made twice would repeat a record); logd's crash reports and `latest`.
+- **libc `syncfs`**: EIO if the root service's epoch moved since the program's last sync or syncfs (Linux's syncfs reports a file system's write-back error the same way, once a file). `sync()` only notes the first epoch.
+- **idl**: `Stat`'s comment says it (an addition to version 3); `make idl` regenerated `protocols/src/files.rs`, `protocols/include/taaj/files.h` and `docs/protocols/files.md` (comments only); `make idl-check` passes.
+- **Write-then-rename saves** are not covered by the rename's commit across a restart: the rename is committed with the writes only when one service does both. A service that dies holding the new file's writes, with an intent log that cannot make them again, leaves the next one to rename whatever the disk has (the old temporary file, a short one, or none: NotFound). Against a power cut the rename's commit covers them, as before. They are listed below, not changed.
+
 ## Not done
 
-- **Path-based write-then-sync callers** keep the hole when the intent log does not hold the window: keyd, auditd, the login code's /etc/users, logd's crash reports, libc `syncfs`, rm's directory sync, and any write-then-rename save. The second commit of this branch takes them on (below, "Part 2").
+- **Path-based write-then-sync callers**: taken on by the second commit (Part 2, below).
 - **Reads by path, writes by handle.** If /var/swap were removed or replaced while swapd runs, its writes go to the old file and FILLs read the new path. Nothing removes it today; before this branch a path write would have made a new empty file there, which was as wrong. Reading through the same handle would close it.
 - **Two restarts in a row** that each owe swapd's file are judged a failing disk at the second: the waiting pages go back to their programs and new swap is refused until a write succeeds or the volume says it has room (K288). No page is lost. Telling the two apart needs a status of its own for the owed error, which libc would still have to say as EIO.
 - **swapd's sorting of a round's error** (the `write_failed` and `sync_failed` cells, `may_pass` first) has no host test: swapd is a program, not a library. Read by both reviewers.
 - **`Unreachable(PeerClosed)` is also what `wait_here` says** when a kept channel's request died with the old process. swapd then lets go of a file the next service still had. Its round is kept and written again through a new file: costs a reopen, loses nothing.
+
+- **Part 2 left**:
+  - Write-then-rename saves by path (settingsd, edit and paint saves, pkg's records, init's enabled list; `rename` from 61 sources): each would wrap its write and rename in `Files::durably`. Not changed here.
+  - logd's system log lines are appended between its syncs and not kept to be written again: a restart that loses them loses those lines (the crash reports are durable).
+  - libc `syncfs` notes the epoch at a program's first sync or syncfs, not at each open (Linux samples per open file): a program whose only syncfs comes after a loss is not told. The epoch is also one per program, not per descriptor.
+  - rm's `sync_following` of a directory and pkgboot's `sync("")` still go as before.
+  - The start's epoch logic in serve.rs has no host test (the request loop is a program's); `start_owes`, `epoch_from` and `durably` have.
+  - An epoch moves on some restarts that lost nothing (a LOST_HOLD left by a lost node closed without an fsync; a crash whose intent log then makes everything again): one write made again, or a syncfs EIO too many, never one too few.
 
 ## Bugs
 
@@ -76,6 +100,16 @@ An independent reviewer was given the code and the note. It found the design sou
 2. **Found by the design's review: a timeout dropped the file**, and the next round's writes went on a new channel while the old one might still serve a late write of the same place. Fixed: only a closed channel lets the file go.
 3. **Found by the code review: `sync_refused` outlived its pages.** Set by one restart, never cleared if the pages it kept were dropped or given back before a round was written whole; a later, unrelated restart was then judged a failing disk. Fixed: `nothing_waits` clears it.
 4. Mine, in the first test run: the late-answer test expected a new file where the round had kept the old one (the test's error, not the code's).
+
+Part 2, all found by the independent review (three rounds) and fixed before the commit:
+
+5. **The epoch was decided after the start's own commits** (the intent log's replay, `Nodes::new`): a start that died after them left a stale mark and no record, and the next start said the old epoch - a client's write lost with the same epoch before and after. Now decided and kept first.
+6. **An epoch that could not be kept left the old one in the hold**, while LOST_HOLD was narrowed or forgotten at the next told fsync and the mark went stale: the start after said the old epoch again. Now: writes through, no epoch said, LOST_HOLD never let go, the mark kept, the keeps tried again each turn.
+7. **`durably` probed the directory without following a link it ends in**: a parent that is a link to another service synced the wrong one, and Ok came back with nothing committed. Now STAT_SYNC with STAT_FOLLOW.
+8. **auditd took the trail's end before the first sync**: a record held and lost in between left a gap of zeros. Now taken from a STAT_SYNC at the first try.
+9. **A request cut off by the restart** (Unreachable) ended `durably` at once - in the very case it is for. Now a try spent.
+10. **Round 2: the start's own LOST_ALL was read back by the take-back** as the last one's: every open file was owed an error after a crash whose intent log made everything again, and again at every later start. Now the take-back knows it is this start's, and narrows or lets it go.
+11. **Round 2: the mark was let go while the epoch was not kept**, and **the retry wrote LOST_ALL over the exact list**. Round 3: **the retry could leave a LOST_ALL nothing narrowed**, and **the empty record outlived a late keep**. All fixed: the retry keeps the exact list, and `keep_lost` tidies once the epoch is kept.
 
 ## Tests
 
@@ -88,12 +122,21 @@ Host (`cd swapkeep && cargo test --release`, under `systemd-run ... MemoryMax=3G
 
 Hand mutants, 9, all killed: the file kept on a closed channel; let go on any error; opened with nothing waiting; a new file every round; `write_and_sync`'s gone check removed; a failed sync letting pages go; `sync_refused` always passing, always lasting, not cleared by a whole round. (`cargo mutants` is not installed here.) An equivalent one, noted: `gone` given to `write_and_sync` as never - a write on a closed channel is followed by a sync on the same closed channel, which fails too, so nothing is let go.
 
+Part 2, host (`cd fileserver && cargo test --release`): 460 lib tests pass, 5 new in `writeback`:
+- `written_durably_it_is_on_the_disk_or_said_lost_whatever_restarts`: file services one after another, written by path, a restart before each request of `durably` (and a second one after it, one or three requests later) that loses what was held with a new epoch, or whose intent log makes it all again with the same; services with an epoch and from before. Every Ok is on the disk (a death after it loses nothing); one restart, or two in successive tries, always ends in Ok; restarts without end give up after DURABLY_TRIES; a cut-off request is a try spent.
+- `an_epoch_on_one_side_only_is_a_change`, `the_epoch_follows_a_sync_answer_only`, `a_start_keeps_the_epoch_unless_it_found_writes_lost` (with `start_owes`: a current mark, one committed past, a LOST_HOLD even empty, init not saying).
+- `python3 tools/coverage.py fileserver swapkeep`: 90.9% (floor 88) and 99.1%.
+- `make idl-check` passes.
+
 ## Testing note
 
 Boots, x86_64, on the final build of part 1, one at a time: `swap64-test` (fs killed under `swapcheck 160`: `taken back from the last one: 9 open files ...`, every page as written), `pagerrestart64-test`, `heapswap64-test`, `swaplimit64-test`, `faults64 FAULTS_KINDS=service FAULTS_RUNS=10` (10 of 10 recovered; the services it chose did not include fs), `fstools64-test`. All passed.
+
+Part 2, x86_64, on the final build of both parts, one at a time, all passed: `swap64-test`, `pagerrestart64-test`, `heapswap64-test`, `swaplimit64-test`, `faults64 FAULTS_KINDS=service FAULTS_RUNS=20 SOAK_SEED=2` (20 of 20 recovered; run 15 killed fs after 77 acked writes), `fstools64-test`, `users64-test` (the users file written through `durably`), `user-keys64-test`, `keyring64-test` (keyd's records), `log64-test`. `users64-test` also passed on the build before the review's round-2 fixes.
 
 By hand, on a disk from `make run64`:
 
 | Type | You should see |
 |---|---|
+| `useradd bob` (as the administrator), then `service kill fs` at once, then `users` | bob is listed: the users file was written again if the killed service had lost it |
 | `swapcheck 160 &`, then while it runs `service kill fs` | `[init] fs ended ... restarting it`, maybe `[swapd] a sync was refused after its writes were taken ...` once, then `swapcheck: ... every page as written` |

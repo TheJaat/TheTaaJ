@@ -2919,7 +2919,11 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         protocol::STAT => {
             // `stat`, not `lstat`: the client follows the link (J77).
             let all = store.stat_all(name, request.number & protocol::STAT_FOLLOW != 0)?;
-            Ok(put_stat(out, &all))
+            let n = put_stat(out, &all);
+            // A sync's answer says the service's lost-writes epoch after
+            // it (swap-restart-2, `writeback::durably`).
+            let epoch = writeback::SYNC_EPOCH.load(core::sync::atomic::Ordering::Relaxed);
+            Ok(n + writeback::put_sync_epoch(&mut out[n..], request.number, epoch))
         }
         protocol::CHMOD if request.number <= 0o7777 => store.set_mode(name, request.number as u16).map(|()| 0),
         protocol::CHOWN => store.set_owner(name, request.number as u32, (request.number >> 32) as u32).map(|()| 0),

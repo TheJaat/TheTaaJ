@@ -1673,8 +1673,29 @@ pub extern "C" fn sync() {
         let _ = file.lock().file.stat();
     }
     if let Some(root) = taaj::file_service() {
-        let _ = root.sync("");
+        // The first epoch seen, for syncfs's report (swap-restart-2) -
+        // only the first: a change is syncfs's to tell, as Linux's sync
+        // leaves a file system's error to it.
+        if let Ok(Some(epoch)) = root.sync_epoch("") {
+            let _ = SEEN_EPOCH.compare_exchange(0, epoch, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed);
+        }
     }
+}
+
+/// The root file service's lost-writes epoch this program last saw in a
+/// sync's answer (swap-restart-2; 0: none yet, or a service that says
+/// none).
+static SEEN_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Whether the epoch a sync said differs from the one this program saw
+/// last - a file service between lost writes it had answered, anyone's -
+/// and it noted as seen. The first one seen is no change: there is
+/// nothing before it to compare (Linux samples at open; here, at the
+/// first sync or syncfs).
+fn epoch_changed(epoch: Option<u64>) -> bool {
+    let Some(epoch) = epoch else { return false };
+    let before = SEEN_EPOCH.swap(epoch, core::sync::atomic::Ordering::Relaxed);
+    before != 0 && before != epoch
 }
 
 /// `fdatasync(fd)`: as fsync - a commit puts the file's bytes and what
@@ -1690,15 +1711,19 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int {
 /// file's own next fsync (Linux's syncfs leaves it too). The only file
 /// service that holds writes is the root's (TaajFS); the others commit
 /// each change as they answer it. EBADF for a descriptor not open; EIO
-/// if the commit failed.
+/// if the commit failed - or, as Linux's syncfs reports a file system's
+/// write-back error, if a file service started since this program's last
+/// sync or syncfs lost writes it had answered (swap-restart-2: its
+/// lost-writes epoch moved): told once, at the next syncfs.
 #[no_mangle]
 pub extern "C" fn syncfs(fd: c_int) -> c_int {
     let open = with(|state| usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).is_some_and(Option::is_some));
     if !open {
         return fail(EBADF);
     }
-    match taaj::file_service().map(|root| root.sync("")) {
+    match taaj::file_service().map(|root| root.sync_epoch("")) {
         Some(Err(_)) => fail(EIO),
+        Some(Ok(epoch)) if epoch_changed(epoch) => fail(EIO),
         _ => 0,
     }
 }

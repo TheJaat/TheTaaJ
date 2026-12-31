@@ -1953,17 +1953,38 @@ impl Shell {
             say!(self, "users: /etc/private: {why}: nothing changed\n");
             return Err(());
         }
-        if let Read::Text(now) = self.read_users_file(&alloc::format!("/{}", users::USERS)) {
-            files.write(&alloc::format!("/{}", users::OLD), now.as_bytes()).map_err(|error| failed("/etc/users.old", error))?;
-        }
-        files.write(&alloc::format!("/{}", users::USERS), users::format(users).as_bytes()).map_err(|error| failed("/etc/users", error))?;
+        // Read before anything is written: what goes to users.old, and
+        // whether users.made is there - the same each time the writes are
+        // made again below.
+        let now = match self.read_users_file(&alloc::format!("/{}", users::USERS)) {
+            Read::Text(now) => Some(now),
+            _ => None,
+        };
         let made = alloc::format!("/{}", users::MADE);
-        if self.read_users_file(&made) == Read::Missing {
-            files.write(&made, b"users were made: a lost or damaged /etc/users never starts without a log-in\n").map_err(|error| failed("/etc/users.made", error))?;
-        }
+        let make_made = self.read_users_file(&made) == Read::Missing;
+        let text = users::format(users);
         // On the disk before "from the next start" is said (write-batch-1:
-        // a write is answered before its commit).
-        files.sync(&alloc::format!("/{}", users::USERS)).map_err(|error| failed("/etc/users", error))?;
+        // a write is answered before its commit), and written again if a
+        // file service between lost them (swap-restart-2: a sync alone,
+        // answered by the next service, said nothing of that).
+        // Which file a failure was of: the sync's are /etc/users'.
+        let what = core::cell::Cell::new("/etc/users");
+        files
+            .durably(&alloc::format!("/{}", users::USERS), || {
+                if let Some(now) = &now {
+                    what.set("/etc/users.old");
+                    files.write(&alloc::format!("/{}", users::OLD), now.as_bytes())?;
+                }
+                what.set("/etc/users");
+                files.write(&alloc::format!("/{}", users::USERS), text.as_bytes())?;
+                if make_made {
+                    what.set("/etc/users.made");
+                    files.write(&made, b"users were made: a lost or damaged /etc/users never starts without a log-in\n")?;
+                }
+                what.set("/etc/users");
+                Ok(())
+            })
+            .map_err(|error| failed(what.get(), error))?;
         Ok(())
     }
 }

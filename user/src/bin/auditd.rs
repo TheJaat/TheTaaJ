@@ -75,8 +75,29 @@ fn main() -> i64 {
                 // Each record on the disk before the next is taken
                 // (write-batch-1: an append is answered before its commit;
                 // a trail that loses its last records to a power cut is
-                // the trail an intruder wants).
-                if files.append(FILE, line.as_bytes()).and_then(|_| files.sync(FILE)).is_err() && number == 0 {
+                // the trail an intruder wants) - and written again if a
+                // file service between lost it (swap-restart-2,
+                // `Files::durably`). At the end the trail had before, not
+                // appended: written again, an append that had been kept
+                // after all would be there twice. auditd is the trail's
+                // only writer.
+                // The end taken at the first try, after its first sync:
+                // what an earlier record left held is on the disk or gone
+                // by then, so no gap is written past the end.
+                let at = core::cell::Cell::new(None);
+                let written = files.durably(FILE, || {
+                    let end = match at.get() {
+                        Some(end) => end,
+                        None => match files.sync_stat(FILE) {
+                            Ok((size, _)) => size,
+                            Err(taaj::files::FileError::Refused(taaj::files::Status::NotFound)) => 0,
+                            Err(error) => return Err(error),
+                        },
+                    };
+                    at.set(Some(end));
+                    files.write_from(FILE, end, line.as_bytes())
+                });
+                if written.is_err() && number == 0 {
                     println!("[audit] could not write /{FILE}: keeping the records in memory only");
                 }
             }

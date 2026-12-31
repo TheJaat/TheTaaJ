@@ -344,6 +344,97 @@ pub fn is_sync(message: &[u8]) -> bool {
     Request::decode(message).is_some_and(|request| request.op == protocol::STAT && request.number & protocol::STAT_SYNC != 0)
 }
 
+/// The hold's record of the service's lost-writes epoch (swap-restart-2):
+/// a u64, the process number of the last start that found writes lost.
+pub const EPOCH_HOLD: &str = "lost-epoch";
+
+/// This service's lost-writes epoch, said after the Described in every
+/// answer to a STAT_SYNC (`put_sync_epoch`); 0 says none (a service that
+/// commits each change before it answers, or one whose epoch could not
+/// be kept for the next one). Set once at the start, before anything is
+/// answered.
+pub static SYNC_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The lost-writes epoch a service starts with (swap-restart-2): its own
+/// process number `me` - new, and greater than any before it in this
+/// boot - if its start found writes answered and lost (`owes`: a mark
+/// that owes, a LOST_HOLD, or init not saying), or none was kept; else
+/// the one kept, unchanged: a restart that lost nothing (a clean stop,
+/// an intent log that made everything again) is not a change a client
+/// must write again for.
+pub fn epoch_from(owes: bool, kept: Option<&[u8]>, me: u64) -> u64 {
+    match kept.and_then(|bytes| <[u8; 8]>::try_from(bytes).ok()).map(u64::from_le_bytes) {
+        Some(epoch) if !owes && epoch != 0 => epoch,
+        _ => me,
+    }
+}
+
+/// Whether a start found writes answered and lost, for its epoch
+/// (swap-restart-2): asked before anything the start does commits.
+/// `mark`: HELD_MARK's bytes, None if none was kept, Err if init did not
+/// say; `lost`: whether a LOST_HOLD was kept (empty or not), Err if init
+/// did not say; `generation`: the disk's last commit now. A mark that
+/// owes by its number (`mark_owes`), any LOST_HOLD, or either not said:
+/// lost. (The intent log may make those writes again; a new epoch then
+/// costs the clients one write more, never a loss.)
+pub fn start_owes<E>(mark: Result<Option<&[u8]>, E>, lost: Result<bool, E>, generation: Option<u64>) -> bool {
+    let marked = match mark {
+        Ok(Some(bytes)) => mark_owes(bytes, generation),
+        Ok(None) => false,
+        Err(_) => true,
+    };
+    marked || lost.unwrap_or(true)
+}
+
+/// The epoch put after a STAT answer's `n` bytes in `out`, if the request's
+/// `number` asks STAT_SYNC and there is one (`epoch` not 0): how many
+/// bytes more. A client from before reads the Described and stops.
+pub fn put_sync_epoch(out: &mut [u8], number: u64, epoch: u64) -> usize {
+    if number & protocol::STAT_SYNC == 0 || epoch == 0 || out.len() < 8 {
+        return 0;
+    }
+    out[..8].copy_from_slice(&epoch.to_le_bytes());
+    8
+}
+
+/// The epoch a STAT_SYNC's answer `payload` says; None from a service
+/// before swap-restart-2, or one with none.
+pub fn sync_epoch(payload: &[u8]) -> Option<u64> {
+    let bytes = payload.get(protocol::STAT_SIZE..protocol::STAT_SIZE + 8)?;
+    Some(u64::from_le_bytes(bytes.try_into().ok()?)).filter(|&epoch| epoch != 0)
+}
+
+/// How many times `durably` writes before it gives up.
+pub const DURABLY_TRIES: usize = 3;
+
+/// Writes by path made durable across a restart of the file service
+/// (swap-restart-2): `probe()` - a STAT_SYNC, everything held committed,
+/// and the epoch it said - then `write()`, then `probe()` again. The same
+/// epoch both times: what was written is on the disk. A different one,
+/// or one side with none and the other with one: a service between lost
+/// writes it had answered, maybe these - written again, up to
+/// DURABLY_TRIES times, then `lost` returned. None both times: a service
+/// from before swap-restart-2, or one that says none (it answers writes
+/// after their commit, or its epoch is not kept yet) - nothing to redo.
+/// An error `passing` says of (the service gone or not answering: a
+/// restart cut the request off) is a try spent and the writes made
+/// again; at the last try it is returned. Any other error is returned at
+/// once. `write` must be safe to repeat: whole files, or bytes at a
+/// place, not appends.
+pub fn durably<T, E>(mut probe: impl FnMut() -> Result<Option<u64>, E>, mut write: impl FnMut() -> Result<T, E>, passing: impl Fn(&E) -> bool, lost: E) -> Result<T, E> {
+    let mut last = lost;
+    for _ in 0..DURABLY_TRIES {
+        let round = probe().and_then(|before| write().and_then(|done| probe().map(|after| (before == after).then_some(done))));
+        match round {
+            Ok(Some(done)) => return Ok(done),
+            Ok(None) => {}
+            Err(error) if passing(&error) => last = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,6 +546,177 @@ mod tests {
         assert!(mark_owes(&mark_bytes(41), Some(40)), "the disk fell back past it: lost");
         assert!(mark_owes(&[], Some(41)), "a mark of another shape: owed");
         assert!(mark_owes(&mark_bytes(41), None), "a store with no number: owed");
+    }
+
+    #[test]
+    fn a_start_keeps_the_epoch_unless_it_found_writes_lost() {
+        let kept = 41u64.to_le_bytes();
+        assert_eq!(epoch_from(false, Some(&kept), 90), 41, "nothing lost: the same epoch");
+        assert_eq!(epoch_from(true, Some(&kept), 90), 90, "writes lost: a new one");
+        assert_eq!(epoch_from(false, None, 90), 90, "none kept: its own");
+        assert_eq!(epoch_from(false, Some(&[1, 2, 3]), 90), 90, "of another shape: its own");
+        assert_eq!(epoch_from(false, Some(&0u64.to_le_bytes()), 90), 90, "0 is none");
+        // What owes: asked before the start's own commits.
+        let mark = mark_bytes(41);
+        assert!(start_owes::<()>(Ok(Some(&mark)), Ok(false), Some(41)), "a current mark");
+        assert!(!start_owes::<()>(Ok(Some(&mark)), Ok(false), Some(42)), "a mark committed past");
+        assert!(start_owes::<()>(Ok(None), Ok(true), Some(42)), "a LOST_HOLD, even empty");
+        assert!(!start_owes::<()>(Ok(None), Ok(false), Some(42)), "nothing: the same epoch");
+        assert!(start_owes(Err(()), Ok(false), Some(42)), "the mark not said");
+        assert!(start_owes(Ok(None), Err(()), Some(42)), "LOST_HOLD not said");
+    }
+
+    #[test]
+    fn the_epoch_follows_a_sync_answer_only() {
+        let mut out = [0u8; protocol::STAT_SIZE + 16];
+        assert_eq!(put_sync_epoch(&mut out[protocol::STAT_SIZE..], protocol::STAT_SYNC, 77), 8);
+        assert_eq!(sync_epoch(&out[..protocol::STAT_SIZE + 8]), Some(77));
+        assert_eq!(sync_epoch(&out[..protocol::STAT_SIZE]), None, "a service from before: none");
+        assert_eq!(sync_epoch(&out[..protocol::STAT_SIZE + 7]), None, "cut short: none");
+        assert_eq!(put_sync_epoch(&mut out[protocol::STAT_SIZE..], protocol::STAT_FOLLOW, 77), 0, "a plain STAT: nothing");
+        assert_eq!(put_sync_epoch(&mut out[protocol::STAT_SIZE..], protocol::STAT_SYNC, 0), 0, "no epoch: nothing");
+        assert_eq!(put_sync_epoch(&mut out[..4], protocol::STAT_SYNC, 77), 0, "no room: nothing");
+        out[protocol::STAT_SIZE..protocol::STAT_SIZE + 8].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(sync_epoch(&out[..protocol::STAT_SIZE + 8]), None, "0 is none");
+    }
+
+    /// File services one after another, written by path: a write is
+    /// answered before its commit, a probe (STAT_SYNC) commits and says
+    /// the epoch. A restart before request `at` - losing what was held
+    /// (a new epoch), or with its intent log making it all again (the
+    /// same) - or a service from before (no epoch, loses nothing it
+    /// answered: it commits first).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Start {
+        Lost,
+        Replayed,
+    }
+
+    struct PathServices {
+        committed: Option<u8>,
+        held: Option<u8>,
+        epoch: Option<u64>,
+        next: u64,
+        calls: usize,
+        restarts: Vec<(usize, Start)>,
+    }
+
+    impl PathServices {
+        fn new(epoch: Option<u64>, restarts: Vec<(usize, Start)>) -> PathServices {
+            PathServices { committed: None, held: None, epoch, next: 100, calls: 0, restarts }
+        }
+
+        fn restart(&mut self, how: Start) {
+            match how {
+                Start::Lost => {
+                    self.held = None;
+                    self.next += 1;
+                    self.epoch = self.epoch.map(|_| self.next);
+                }
+                Start::Replayed => self.committed = self.held.take().or(self.committed),
+            }
+        }
+
+        fn request(&mut self) {
+            self.calls += 1;
+            for (at, how) in self.restarts.clone() {
+                if at == self.calls {
+                    self.restart(how);
+                }
+            }
+        }
+
+        fn write(&mut self, n: u8) -> Result<(), &'static str> {
+            self.request();
+            if self.epoch.is_some() {
+                self.held = Some(n);
+            } else {
+                self.committed = Some(n);
+            }
+            Ok(())
+        }
+
+        fn probe(&mut self) -> Result<Option<u64>, &'static str> {
+            self.request();
+            if let Some(n) = self.held.take() {
+                self.committed = Some(n);
+            }
+            Ok(self.epoch)
+        }
+    }
+
+    #[test]
+    fn written_durably_it_is_on_the_disk_or_said_lost_whatever_restarts() {
+        let mut cases = 0;
+        for epoch in [Some(7), None] {
+            for first in 1..=6 {
+                for second in [None, Some(first + 1), Some(first + 3)] {
+                    for how in [Start::Lost, Start::Replayed] {
+                        let mut restarts = vec![(first, how)];
+                        if let Some(second) = second {
+                            restarts.push((second, Start::Lost));
+                        }
+                        let services = core::cell::RefCell::new(PathServices::new(epoch, restarts));
+                        let done = durably(|| services.borrow_mut().probe(), || services.borrow_mut().write(5), |e| *e == "gone", "lost");
+                        let mut s = services.into_inner();
+                        // One restart, or two of which the second comes in
+                            // the next try: written within the tries.
+                            if second.is_none() || second == Some(first + 1) {
+                                assert!(done.is_ok(), "gave up too soon: {epoch:?} {first} {second:?} {how:?}");
+                            }
+                            match done {
+                            Ok(()) => {
+                                // On the disk: a death now loses nothing.
+                                s.restart(Start::Lost);
+                                assert_eq!(s.committed, Some(5), "said written and lost: {epoch:?} {first} {second:?} {how:?}");
+                            }
+                            Err(e) => assert_eq!(e, "lost"),
+                            }
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 2 * 6 * 3 * 2, "every case run");
+        // Restarts that lose writes again and again: said lost, not
+        // looped for ever.
+        let services = core::cell::RefCell::new(PathServices::new(Some(7), (1..40).map(|at| (at, Start::Lost)).collect()));
+        assert_eq!(durably(|| services.borrow_mut().probe(), || services.borrow_mut().write(5), |e| *e == "gone", "lost"), Err("lost"));
+        assert_eq!(services.borrow().calls, 3 * DURABLY_TRIES);
+        // No restart: one write, two probes.
+        let services = core::cell::RefCell::new(PathServices::new(Some(7), Vec::new()));
+        assert_eq!(durably(|| services.borrow_mut().probe(), || services.borrow_mut().write(5), |e| *e == "gone", "lost"), Ok(()));
+        assert_eq!(services.borrow().calls, 3);
+        // A request a restart cut off: a try spent, written again.
+        let mut calls = 0;
+        assert_eq!(
+            durably(
+                || Ok::<_, &str>(Some(7)),
+                || {
+                    calls += 1;
+                    if calls == 1 { Err("gone") } else { Ok(()) }
+                },
+                |e| *e == "gone",
+                "lost"
+            ),
+            Ok(())
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(durably(|| Ok::<_, &str>(Some(7)), || Err::<(), &str>("gone"), |e| *e == "gone", "lost"), Err("gone"), "the last try's error");
+        // Another error from either is returned as it is.
+        assert_eq!(durably(|| Err::<Option<u64>, &str>("probe"), || Ok(()), |e| *e == "gone", "lost"), Err("probe"));
+        assert_eq!(durably(|| Ok(Some(1)), || Err::<(), &str>("write"), |e| *e == "gone", "lost"), Err("write"));
+    }
+
+    /// A service between that lost writes and has no epoch (its own could
+    /// not be kept): one side with an epoch, the other without, is taken
+    /// as a change.
+    #[test]
+    fn an_epoch_on_one_side_only_is_a_change() {
+        let mut answers = [Some(7), None, Some(7), Some(7)].into_iter();
+        let mut writes = 0;
+        assert_eq!(durably(|| Ok::<_, &str>(answers.next().unwrap()), || { writes += 1; Ok(()) }, |e| *e == "gone", "lost"), Ok(()));
+        assert_eq!(writes, 2, "written again");
     }
 
     #[test]

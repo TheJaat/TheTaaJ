@@ -278,9 +278,12 @@ impl Storage for Disk {
     /// On the disk when it returns (write-batch-1: the file service
     /// answers a plain write before its commit): a ring, a key kept, the
     /// TPM's staged copies before the counter moves - each is a promise.
-    /// Few and small, so the sync costs nothing worth saving.
+    /// Few and small, so the syncs cost nothing worth saving. Written
+    /// again if a file service between lost it (swap-restart-2,
+    /// `Files::durably`): a sync alone, answered by the next service,
+    /// said nothing of a write the last one held and lost.
     fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
-        self.0.write(path, bytes).and_then(|_| self.0.sync(path)).map(|_| ()).map_err(|_| Error::Storage)
+        self.0.durably(path, || self.0.write(path, bytes)).map(|_| ()).map_err(|_| Error::Storage)
     }
 
     fn remove(&mut self, path: &str) -> Result<(), Error> {

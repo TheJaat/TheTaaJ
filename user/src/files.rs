@@ -1563,6 +1563,44 @@ impl Files {
         self.call(protocol::STAT, path, protocol::STAT_SYNC, &[], &mut reply).map(|_| ())
     }
 
+    /// `sync`, and the lost-writes epoch the service said in its answer
+    /// (swap-restart-2, `fileserver::writeback::sync_epoch`): None from a
+    /// service before, or one that commits each change as it answers.
+    pub fn sync_epoch(&self, path: &str) -> Result<Option<u64>, FileError> {
+        self.sync_stat(path).map(|(_, epoch)| epoch)
+    }
+
+    /// `sync_epoch`, and the size of what `path` names, from the same
+    /// answer: asked of the service, never of the answers kept (J115).
+    pub fn sync_stat(&self, path: &str) -> Result<(u64, Option<u64>), FileError> {
+        let mut reply = MessageBuffer::zeroed();
+        // A symbolic link the path ends in followed: the service asked is
+        // the one that holds what it names (as `sync_following`).
+        let n = self.call(protocol::STAT, path, protocol::STAT_SYNC | protocol::STAT_FOLLOW, &[], &mut reply)?;
+        let (_, size) = protocol::stat(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))?;
+        Ok((size, fileserver::writeback::sync_epoch(&reply[1..=n])))
+    }
+
+    /// Writes by path, on the disk when this returns - even across a
+    /// restart of the file service (swap-restart-2): `write` between two
+    /// syncs of the directory `path` is in, made again if the epochs they
+    /// said differ - a service between lost writes it had answered
+    /// (`fileserver::writeback::durably`), up to DURABLY_TRIES times, then
+    /// DiskError. `sync` alone after path writes cannot tell: a restart
+    /// between them, the next service answers the sync, and the writes
+    /// the last one held are gone without a word. `write` must be safe
+    /// to repeat: whole files (`write`), bytes at a place (`write_from`),
+    /// not `append`. A service from before says no epoch, and this is
+    /// `write` then `sync`, as before.
+    pub fn durably<T>(&self, path: &str, write: impl FnMut() -> Result<T, FileError>) -> Result<T, FileError> {
+        // `path` resolved from the root, and its directory asked by a path
+        // from the root too ("" the root itself).
+        let whole = self.path(path);
+        let mut directory = String::from("/");
+        directory.push_str(whole.rsplit_once('/').map_or("", |(directory, _)| directory));
+        fileserver::writeback::durably(|| self.sync_epoch(&directory), write, |error| matches!(error, FileError::Unreachable(_)), FileError::Refused(Status::DiskError))
+    }
+
     /// `sync`, a symbolic link the path ends in followed (fs-bulk-1): the
     /// service that serves what it names is the one asked - rm's sync of
     /// the directory it removed in, reached through a link to another

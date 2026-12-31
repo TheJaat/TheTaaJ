@@ -531,10 +531,16 @@ fn main() -> i64 {
             // tried again if the disk is not there yet.
             // Synced (write-batch-1: a write is answered before its
             // commit) - a report is what a crash leaves.
-            let written = files.write(path, report.as_bytes()).is_ok();
+            // Written again if a file service between lost it
+            // (swap-restart-2, `Files::durably`).
+            let written = files
+                .durably(path, || {
+                    files.write(path, report.as_bytes())?;
+                    let _ = files.write(LATEST, report.as_bytes());
+                    Ok(())
+                })
+                .is_ok();
             if written {
-                let _ = files.write(LATEST, report.as_bytes());
-                let _ = files.sync(path);
                 // Said once it is on the disk: the boot tests wait for
                 // this before counting channels with `ps` - a write still
                 // under way holds one open (TheTaaJ K75's entry 171, bug 4).

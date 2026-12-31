@@ -86,7 +86,7 @@ Handles, in order: answer.
 
 ## Stat (request 70)
 
-What `name` is: a Described. `number` 1 (STAT_FOLLOW) follows a symbolic link it ends in.
+What `name` is: a Described. `number` 1 (STAT_FOLLOW) follows a symbolic link it ends in. `number` 2 (STAT_SYNC, write-batch-1): everything the service holds committed first. From swap-restart-2 (an addition to version 3) a STAT_SYNC's Described is followed by the service's lost-writes epoch, u64 LE: the same until a start of the service finds writes it had answered lost, then new (greater). A client that wrote by path compares the epochs of the syncs before and after its writes, and writes again if they differ. None (only the Described) from a service before, or one that commits each change as it answers.
 
 | Byte | Field | Type |
 |---|---|---|

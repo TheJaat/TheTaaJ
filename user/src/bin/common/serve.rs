@@ -1827,6 +1827,9 @@ struct Service<'a, S: Store> {
     /// scattered blocks, gone with its arena (block-arena-1). A write is
     /// held only on a store that says it may (`Store::defers_writes`).
     defer: bool,
+    /// `defer` as the start chose it: put back once a lost-writes epoch
+    /// not kept at the start is (swap-restart-2, `EPOCH_UNKEPT`).
+    defer_wanted: bool,
     /// The room a held REMOVE needs free (`removes_held`): 0 with
     /// HOLD_REMOVES_FILE.
     removes_floor: u64,
@@ -2347,6 +2350,12 @@ pub fn serve_extra<'a, S: Store>(
     // `Nodes::new` lets go of files removed while open, each a commit of
     // its own, past which neither HELD_MARK nor the log could be read.
     let start_generation = store.committed_generation();
+    // The lost-writes epoch (swap-restart-2), decided and kept before
+    // anything here commits: the intent log's replay and `Nodes::new`
+    // move the disk past HELD_MARK's number, after which a start that
+    // died here would leave the next one nothing that says writes were
+    // lost (the review of swap-restart-2).
+    let early = taaj::hold::Hold::find().map(|hold| epoch_at_start(store, name, &hold, start_generation));
     let log_left = taaj::hold::Hold::find().map_or(LogLeft::Unknown, |hold| intents_taken_back(store, name, &hold));
     let mut nodes = Nodes::new(store);
     nodes.test_requests = test_requests;
@@ -2382,7 +2391,9 @@ pub fn serve_extra<'a, S: Store>(
         made: false,
         wrote: false,
         removed_held: false,
-        defer,
+        // Not while the lost-writes epoch is not kept (swap-restart-2).
+        defer: defer && !EPOCH_UNKEPT.load(core::sync::atomic::Ordering::Relaxed),
+        defer_wanted: defer,
         removes_floor,
         unsaved: fileserver::writeback::Unsaved::new(),
         lost: alloc::collections::BTreeSet::new(),
@@ -2477,9 +2488,14 @@ pub fn serve_extra<'a, S: Store>(
         // "nothing kept": asked again, and in the end taken as the worst -
         // every open file owed (`unknown`).
         let mut unknown = false;
+        // A LOST_HOLD found at all, empty or not: the last one lost writes
+        // (an empty one: only writes by path, no open file to tell -
+        // swap-restart-2, for the epoch below).
+        let mut lost_found = false;
         let lost_before = match taken_retrying(hold, fileserver::writeback::LOST_HOLD) {
             Ok(Some((bytes, handles))) => {
                 close_all(&handles);
+                lost_found = true;
                 fileserver::writeback::lost_from_bytes(&bytes)
             }
             Ok(None) => alloc::collections::BTreeSet::new(),
@@ -2487,6 +2503,15 @@ pub fn serve_extra<'a, S: Store>(
                 unknown = true;
                 alloc::collections::BTreeSet::new()
             }
+        };
+        // This start's own LOST_ALL (`epoch_at_start`), not the last
+        // one's: nothing owed by it here.
+        let early_lost_all = early.is_some_and(|(_, _, kept)| kept);
+        let lost_before = if early_lost_all {
+            lost_found = false;
+            alloc::collections::BTreeSet::new()
+        } else {
+            lost_before
         };
         // The service before ended with writes answered and held, and no
         // commit since: any open file may have lost one
@@ -2519,9 +2544,11 @@ pub fn serve_extra<'a, S: Store>(
         // that the commits made at this start (the intent log's, the
         // files removed while open) had made stale - the owed errors
         // lost. Too many owed after such a death, never too few.
-        if crashed_holding || !lost_before.is_empty() {
+        if crashed_holding || lost_found {
             let all = fileserver::writeback::LOST_ALL.to_le_bytes();
-            if !sent_retrying(|| hold.try_keep(fileserver::writeback::LOST_HOLD, &all, &[])) {
+            if sent_retrying(|| hold.try_keep(fileserver::writeback::LOST_HOLD, &all, &[])) {
+                LOST_ALL_OWED.store(false, core::sync::atomic::Ordering::Relaxed);
+            } else {
                 println!("[{name}] the files owed a lost write's error could not be kept before they were taken back");
             }
         }
@@ -2635,11 +2662,23 @@ pub fn serve_extra<'a, S: Store>(
         if nodes_back + watches_back + lives_back + ports_back + lost > 0 {
             println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches, {lives_back} live queries, {ports_back} sockets' ports; {lost} gone");
         }
-        let kept = if !lost_before.is_empty() || crashed_holding { keep_lost(service.name, service.hold.as_ref(), &service.lost) } else { true };
+        // (And this start's own LOST_ALL narrowed - let go if nothing is
+        // owed - once the take-back knows.)
+        let kept = if lost_found || crashed_holding || early_lost_all {
+            let kept = keep_lost(service.name, service.hold.as_ref(), &service.lost);
+            if kept {
+                LOST_ALL_OWED.store(false, core::sync::atomic::Ordering::Relaxed);
+            }
+            kept
+        } else {
+            true
+        };
         // The owed kept by this service's numbers first, then the mark let
         // go - only then: a crash between leaves both, which owe the same
         // files; LOST not kept, the mark stays, and owes every open file.
-        if had_mark && kept {
+        // Not while this start's epoch is not kept (the second review): the
+        // mark may be all that tells the next start writes were lost.
+        if had_mark && kept && !EPOCH_UNKEPT.load(core::sync::atomic::Ordering::Relaxed) {
             if let Some(hold) = service.hold.as_ref() {
                 if !sent_retrying(|| hold.try_forget(fileserver::writeback::HELD_MARK)) {
                     println!("[{name}] the last one's mark of held writes could not be let go: a crash before this one's first commit would tell its files again");
@@ -2659,6 +2698,12 @@ pub fn serve_extra<'a, S: Store>(
                 back.attached, back.gone, back.ended
             );
         }
+    }
+    // No hold: nothing lives through a restart, nor a record of the
+    // epoch - each start is a new one, its own process number
+    // (swap-restart-2).
+    if service.hold.is_none() && service.store.defers_writes() {
+        fileserver::writeback::SYNC_EPOCH.store(taaj::process_id(), core::sync::atomic::Ordering::Relaxed);
     }
     // The power watch (fs-suspend-1), kept in the hold as open files
     // are: a service started again takes back the one it held suspends
@@ -2781,6 +2826,33 @@ pub fn serve_extra<'a, S: Store>(
                         None
                     }
                 };
+            }
+        }
+        // A lost-writes epoch the start could not keep, tried again
+        // (swap-restart-2): once kept, writes are held again and syncs
+        // say it.
+        if EPOCH_UNKEPT.load(core::sync::atomic::Ordering::Relaxed) {
+            if let (Some(hold), Some((epoch, _, _))) = (service.hold.as_ref(), early) {
+                // The take-back has run: what is owed is known, so the
+                // record is its exact list (empty: writes were lost, no
+                // file owed), not "every open file" (the third review).
+                let owed_ids: Vec<u64> = service.lost.iter().copied().collect();
+                let lost_kept = !LOST_ALL_OWED.load(core::sync::atomic::Ordering::Relaxed)
+                    || hold.try_keep(fileserver::writeback::LOST_HOLD, &fileserver::writeback::lost_to_bytes(&owed_ids), &[]).is_ok();
+                if lost_kept {
+                    LOST_ALL_OWED.store(false, core::sync::atomic::Ordering::Relaxed);
+                }
+                if lost_kept && hold.try_keep(fileserver::writeback::EPOCH_HOLD, &epoch.to_le_bytes(), &[]).is_ok() {
+                    EPOCH_UNKEPT.store(false, core::sync::atomic::Ordering::Relaxed);
+                    service.defer = service.defer_wanted;
+                    if service.store.defers_writes() {
+                        fileserver::writeback::SYNC_EPOCH.store(epoch, core::sync::atomic::Ordering::Relaxed);
+                    }
+                    // The empty record kept meanwhile let go now that the
+                    // epoch is kept (or the exact list kept).
+                    keep_lost(service.name, service.hold.as_ref(), &service.lost);
+                    println!("[{name}] the lost-writes epoch is kept now: writes held again");
+                }
             }
         }
         // Keeps init's queue had no room for, sent again when their time
@@ -3565,7 +3637,10 @@ fn keep_lost(name: &str, hold: Option<&taaj::hold::Hold>, lost: &alloc::collecti
     let Some(hold) = hold else { return true };
     let ids: Vec<u64> = lost.iter().copied().collect();
     let sent = sent_retrying(|| {
-        if ids.is_empty() {
+        // While this start's epoch is not kept (swap-restart-2), a record
+        // stays, empty, never forgotten: the next start must find that
+        // writes were lost, and make a new epoch.
+        if ids.is_empty() && !EPOCH_UNKEPT.load(core::sync::atomic::Ordering::Relaxed) {
             hold.try_forget(fileserver::writeback::LOST_HOLD)
         } else {
             hold.try_keep(fileserver::writeback::LOST_HOLD, &fileserver::writeback::lost_to_bytes(&ids), &[])
@@ -3575,6 +3650,67 @@ fn keep_lost(name: &str, hold: Option<&taaj::hold::Hold>, lost: &alloc::collecti
         println!("[{name}] the files owed a lost write's error could not be kept for a next service");
     }
     sent
+}
+
+/// Whether this start's lost-writes epoch could not be kept yet
+/// (swap-restart-2, `epoch_at_start`): until it is, writes are answered
+/// after their commit, syncs say no epoch, and LOST_HOLD is never let go.
+static EPOCH_UNKEPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// LOST_HOLD's "every open file" that `epoch_at_start` could not keep,
+/// owed with the epoch.
+static LOST_ALL_OWED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// This start's lost-writes epoch (swap-restart-2): a new one - this
+/// process's number - if the last one ended with writes answered and
+/// lost (HELD_MARK owing by the disk's number before anything here
+/// commits, or LOST_HOLD there, or init not saying), else the one kept;
+/// kept in the hold for the next start, and set to be said in syncs'
+/// answers (a store that defers writes only). A HELD_MARK that owes with
+/// no LOST_HOLD is made LOST_HOLD's "every open file" too, before the
+/// commits of this start make the mark stale. Returns the epoch, and
+/// whether it and that record were kept (if not - init's queue full -
+/// `EPOCH_UNKEPT` is set and the request loop tries again), and whether
+/// this start kept that LOST_ALL itself: the take-back must not read it
+/// as the last one's, which would owe every open file an error where the
+/// intent log made everything again (the second review).
+fn epoch_at_start<S: Store>(store: &S, name: &str, hold: &taaj::hold::Hold, start_generation: Option<u64>) -> (u64, bool, bool) {
+    let taken = |what: &str| match taken_retrying(hold, what) {
+        Ok(Some((bytes, handles))) => {
+            close_all(&handles);
+            Ok(Some(bytes))
+        }
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
+    let mark = taken(fileserver::writeback::HELD_MARK);
+    let lost = taken(fileserver::writeback::LOST_HOLD);
+    let kept = taken(fileserver::writeback::EPOCH_HOLD);
+    let owes = fileserver::writeback::start_owes(mark.as_ref().map(Option::as_deref), lost.as_ref().map(Option::is_some), start_generation);
+    let mut done = true;
+    let mut kept_lost_all = false;
+    if owes && matches!(lost, Ok(None)) {
+        if sent_retrying(|| hold.try_keep(fileserver::writeback::LOST_HOLD, &fileserver::writeback::LOST_ALL.to_le_bytes(), &[])) {
+            kept_lost_all = true;
+        } else {
+            LOST_ALL_OWED.store(true, core::sync::atomic::Ordering::Relaxed);
+            done = false;
+        }
+    }
+    let kept = kept.ok().flatten();
+    let epoch = fileserver::writeback::epoch_from(owes || kept.is_none(), kept.as_deref(), taaj::process_id());
+    if kept.as_deref() != Some(&epoch.to_le_bytes()[..]) {
+        done &= sent_retrying(|| hold.try_keep(fileserver::writeback::EPOCH_HOLD, &epoch.to_le_bytes(), &[]));
+    }
+    if done {
+        if store.defers_writes() {
+            fileserver::writeback::SYNC_EPOCH.store(epoch, core::sync::atomic::Ordering::Relaxed);
+        }
+    } else {
+        EPOCH_UNKEPT.store(true, core::sync::atomic::Ordering::Relaxed);
+        println!("[{name}] the lost-writes epoch could not be kept yet: writes answered after their commit, and syncs say no epoch, until it is");
+    }
+    (epoch, done, kept_lost_all)
 }
 
 /// DiskError if `message` is an fsync (STAT with STAT_SYNC) on open node
@@ -3615,7 +3751,10 @@ fn leave_lost_writes<S: Store>(service: &mut Service<'_, S>) {
     lost.dedup();
     println!("[{}] writes answered and held are lost with the commit: {} open files will be told at their next fsync", service.name, lost.len());
     if let Some(hold) = service.hold.as_ref() {
-        if !lost.is_empty() && !sent_retrying(|| hold.try_keep(fileserver::writeback::LOST_HOLD, &fileserver::writeback::lost_to_bytes(&lost), &[])) {
+        // Kept even with no open file to tell (swap-restart-2): the next
+        // service then knows writes were lost, and moves its epoch for
+        // the clients that wrote by path.
+        if !sent_retrying(|| hold.try_keep(fileserver::writeback::LOST_HOLD, &fileserver::writeback::lost_to_bytes(&lost), &[])) {
             println!("[{}] the lost writes could not be left for the next service: their files will not be told", service.name);
         } else if service.marked.is_some() && sent_retrying(|| hold.try_forget(fileserver::writeback::HELD_MARK)) {
             // Which ones is known now: not every open file.

@@ -151,7 +151,7 @@ static inline size_t files_remove_encode(unsigned char *out, size_t room, const 
     return at;
 }
 
-/* What `name` is: a Described. `number` 1 (STAT_FOLLOW) follows a symbolic link it ends in. Handles: answer. Its length, or 0 if it does not fit. */
+/* What `name` is: a Described. `number` 1 (STAT_FOLLOW) follows a symbolic link it ends in. `number` 2 (STAT_SYNC, write-batch-1): everything the service holds committed first. From swap-restart-2 (an addition to version 3) a STAT_SYNC's Described is followed by the service's lost-writes epoch, u64 LE: the same until a start of the service finds writes it had answered lost, then new (greater). A client that wrote by path compares the epochs of the syncs before and after its writes, and writes again if they differ. None (only the Described) from a service before, or one that commits each change as it answers. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_stat_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
