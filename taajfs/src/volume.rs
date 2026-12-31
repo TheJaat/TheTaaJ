@@ -22796,9 +22796,12 @@ mod tests {
         }
         let volume = Arc::new(RwLock::new(v));
         let done = Arc::new(AtomicBool::new(false));
+        // Reads so far, all readers': the writer goes on past its rounds
+        // until there is one (below).
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut readers = Vec::new();
         for t in 0..4usize {
-            let (volume, done) = (volume.clone(), done.clone());
+            let (volume, done, seen) = (volume.clone(), done.clone(), seen.clone());
             readers.push(std::thread::spawn(move || {
                 let mut last = [0u64; FILES];
                 let mut reads = 0;
@@ -22814,13 +22817,21 @@ mod tests {
                         assert!(round >= last[n], "file {n} went back from version {} to {round}", last[n]);
                         last[n] = round;
                         reads += 1;
+                        seen.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 reads
             }));
         }
+        // The rounds, and on (at most a minute more) until a reader has
+        // read: on a loaded host - stack-night-5's confirmation test64,
+        // under coverage's 10 rounds - the writer ended them before any
+        // reader ran, and `reads > 0` failed with nothing proved wrong.
         let rounds = if crate::covering() { 10 } else { 60 };
-        for round in 1..=rounds {
+        let started = std::time::Instant::now();
+        let mut round = 0;
+        while round < rounds || (seen.load(Ordering::Relaxed) == 0 && started.elapsed() < std::time::Duration::from_secs(60)) {
+            round += 1;
             let mut v = volume.write().unwrap();
             // Some rounds held and committed as one, as the service's
             // groups are.

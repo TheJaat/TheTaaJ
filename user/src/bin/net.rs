@@ -183,6 +183,17 @@ struct StreamRings {
     /// The program has gone: what its ring holds is still sent, and
     /// then the connection closed. (Its channel is closed.)
     gone: bool,
+    /// Bytes through the rings, both ways: at STREAM_GROW_AFTER they
+    /// grow (net-fast-2).
+    moved: u64,
+    /// Grown, given up on, or a program that does not follow grown
+    /// rings: never (again).
+    grown: bool,
+    /// The grown memory's mapping and its ring of what is to be sent,
+    /// read once the program's MOVED is read from the first one; then
+    /// `base`, the first memory, is unmapped and this becomes it.
+    grown_base: Option<*mut u8>,
+    grown_from: Option<ring::Consumer>,
 }
 
 // SAFETY: the mapping `base` points at is this service's, kept until the
@@ -218,7 +229,53 @@ impl StreamRings {
             return None;
         };
         let carry = alloc::vec![0u8; protocol::STREAM_RECORD_MAX].into_boxed_slice();
-        Some(StreamRings { base, to_program, from_program, carry, at: 0, end: 0, gone: false })
+        // `grown` true until the program says it follows grown rings.
+        Some(StreamRings { base, to_program, from_program, carry, at: 0, end: 0, gone: false, moved: 0, grown: true, grown_base: None, grown_from: None })
+    }
+
+    /// Bigger rings for a busy connection (net-fast-2; abi::net's
+    /// STREAM_GROW_AFTER): sent on `channel`, then the MOVED record as
+    /// the last in the first ring of what arrived, and what arrives
+    /// next written in the grown one. Tried when the first ring has
+    /// room for MOVED and the channel for the message - looked at
+    /// before any memory is made, so that a program that keeps its
+    /// channel full costs a look a pass, not memory made and zeroed -
+    /// then once: if anything fails, the first rings go on.
+    fn grow(&mut self, channel: Handle) {
+        if self.to_program.fits(0) != Ok(true) || taaj::wait_writable(channel, Some(0)) != Ok(true) {
+            return;
+        }
+        self.grown = true;
+        let Ok(memory) = taaj::memory_create(protocol::STREAM_GROWN_MEMORY as u64) else { return };
+        let Ok(base) = taaj::memory_map(memory, true) else {
+            let _ = taaj::close(memory);
+            return;
+        };
+        // SAFETY: as `offer`'s, for STREAM_GROWN_MEMORY bytes and the
+        // grown rings' places (abi::net's sums, checked in taaj::net).
+        let rings = unsafe {
+            ring::Producer::new(base.add(protocol::STREAM_GROWN_IN), protocol::STREAM_GROWN_IN_CAPACITY)
+                .zip(ring::Consumer::new(base.add(protocol::STREAM_GROWN_OUT), protocol::STREAM_GROWN_OUT_CAPACITY))
+        };
+        let sent = match rings {
+            Some(_) => taaj::send(channel, &[protocol::STREAM_RINGS], &[memory]),
+            None => Err(Error::InvalidArgument),
+        };
+        // (A failed send closed nothing.)
+        let Some((to_program, from_program)) = rings.filter(|_| sent.is_ok()) else {
+            let _ = taaj::close(memory);
+            let _ = taaj::memory_unmap(base);
+            return;
+        };
+        // It fits (looked at above; only this thread writes the ring).
+        let _ = self.to_program.push(protocol::STREAM_RECORD_MOVED, &[]);
+        let wake = self.to_program.wake_needed();
+        self.to_program = to_program;
+        self.grown_base = Some(base);
+        self.grown_from = Some(from_program);
+        if wake {
+            let _ = taaj::send(channel, &[protocol::STREAM_READY], &[]);
+        }
     }
 
     /// Passes on what the program wrote, while connection `n` has room
@@ -238,16 +295,54 @@ impl StreamRings {
             if stream.shut {
                 return Ok(true);
             }
-            let next = self.from_program.next(&mut self.carry);
-            if self.from_program.room_needed() && !self.gone {
+            // Data straight from the program's ring into the connection's
+            // buffer when it has room for the whole record (net-fast-1:
+            // one copy, not two through `carry`); else, or for what did
+            // not go in, into `carry`, as before. Either way the record
+            // is copied once from the ring, never read there twice.
+            let carry = &mut self.carry;
+            let moved = &mut self.moved;
+            let next = self.from_program.next_in_place(carry.len(), |tag, record| {
+                if tag != protocol::STREAM_RECORD_DATA {
+                    return (tag, 0);
+                }
+                let length = record.len();
+                *moved += length as u64;
+                let taken = if length <= stack.tcp_writable(n) {
+                    stack.tcp_write_with(
+                        n,
+                        length,
+                        &mut |first, second| {
+                            record.copy_to(0, first);
+                            record.copy_to(first.len(), second);
+                        },
+                        ms,
+                        wire,
+                    )
+                } else {
+                    0
+                };
+                (tag, record.copy_to(taken, carry))
+            });
+            if self.from_program.room_needed_half() && !self.gone {
                 let _ = taaj::send(channel, &[protocol::STREAM_ROOM], &[]);
             }
             match next {
-                Ok(Some((protocol::STREAM_RECORD_DATA, length))) => (self.at, self.end) = (0, length),
+                Ok(Some((protocol::STREAM_RECORD_DATA, carried))) => (self.at, self.end) = (0, carried),
                 Ok(Some((protocol::STREAM_RECORD_END, _))) => {
                     stream.shut = true;
                     stack.tcp_shutdown(n, ms, wire);
                 }
+                // The program's last record in the first ring (net-fast-2):
+                // on in the grown one, the first memory let go. Without
+                // grown rings sent, the program is wrong.
+                Ok(Some((protocol::STREAM_RECORD_MOVED, _))) => match (self.grown_from.take(), self.grown_base.take()) {
+                    (Some(from_program), Some(base)) => {
+                        self.from_program = from_program;
+                        let _ = taaj::memory_unmap(core::mem::replace(&mut self.base, base));
+                    }
+                    _ => return Err(()),
+                },
                 Ok(Some(_)) => {}
                 // All read: the program rings when it writes more - or,
                 // if it has gone, nothing more will come.
@@ -263,17 +358,30 @@ impl StreamRings {
     /// if the ring is full (the program says when it has read some); Err
     /// if the program's position in it is wrong.
     fn send_in(&mut self, stack: &mut Stack, wire: &mut Card<'_>, n: usize, stream: &mut Stream, channel: Handle, record: &mut [u8], ms: u64) -> Result<bool, ()> {
+        // Not once either way has ended: the program would never read
+        // the MOVED after its END, nor the service the program's after
+        // the program's own END (`send_out` stops at `shut`).
+        if !self.grown && self.moved >= protocol::STREAM_GROW_AFTER && !self.gone && !stream.end_told && !stream.shut {
+            self.grow(channel);
+        }
         let mut pushed = false;
         let mut room = Ok(true);
         loop {
-            let count = stack.tcp_peek(n, record);
+            // Straight from the connection's buffer into the ring, in
+            // its two pieces if it wraps (net-fast-1: no copy into
+            // `record` first). A record is at most `record`'s length.
+            let (first, second) = stack.tcp_peek_parts(n, record.len());
+            let count = first.len() + second.len();
             let finished = count == 0 && !stream.end_told && stack.tcp(n).is_some_and(|connection| connection.finished());
             if count == 0 && !finished {
                 break;
             }
-            let (tag, bytes) = if count > 0 { (protocol::STREAM_RECORD_DATA, &record[..count]) } else { (protocol::STREAM_RECORD_END, &record[..0]) };
-            match self.to_program.push(tag, &[bytes]) {
-                Ok(()) if count > 0 => stack.tcp_consume(n, count, ms, wire),
+            let tag = if count > 0 { protocol::STREAM_RECORD_DATA } else { protocol::STREAM_RECORD_END };
+            match self.to_program.push(tag, &[first, second]) {
+                Ok(()) if count > 0 => {
+                    self.moved += count as u64;
+                    stack.tcp_consume(n, count, ms, wire)
+                }
                 Ok(()) => stream.end_told = true,
                 // Room came meanwhile: again.
                 Err(ring::Error::Full) if !self.to_program.wait_room() => continue,
@@ -300,6 +408,9 @@ impl StreamRings {
 impl Drop for StreamRings {
     fn drop(&mut self) {
         let _ = taaj::memory_unmap(self.base);
+        if let Some(base) = self.grown_base {
+            let _ = taaj::memory_unmap(base);
+        }
     }
 }
 
@@ -1365,7 +1476,7 @@ impl Service {
         // The driver answered: it takes LISTEN now. Once; if it does not,
         // it is gone again, which its INFO's answer will say.
         let key = self.stack.rss_key();
-        let listened = card.lock()[on].listen_rings(&TYPES, SHARDS, SHARDS, (SHARDS > 1).then_some(&key)).ok();
+        let listened = card.lock()[on].listen_rings(&TYPES, SHARDS, SHARDS, (SHARDS > 1).then_some(&key), true).ok();
         let (listened, sends, receives) = listened.map_or((None, alloc::vec::Vec::new(), alloc::vec::Vec::new()), |l| (Some(l.frames), l.sends, l.receives));
         frames[on] = listened;
         card.set_sends(on, sends);
@@ -1923,7 +2034,14 @@ impl ShardThread {
                         self.stack.tcp_shutdown(n, now * MS_PER_TICK, &mut wire);
                     }
                     // The program's answer to the rings (K210).
-                    ([protocol::STREAM_RINGS, 1], Ringed::Offered) => stream.ringed = Ringed::Yes,
+                    ([protocol::STREAM_RINGS, taken @ (1 | 2)], Ringed::Offered) => {
+                        stream.ringed = Ringed::Yes;
+                        // 2: it follows grown rings (net-fast-2); one
+                        // that says 1 keeps the first for good.
+                        if let Some(rings) = self.rings[n].as_mut() {
+                            rings.grown = *taken == 1;
+                        }
+                    }
                     ([protocol::STREAM_RINGS, _], Ringed::Offered) => {
                         stream.ringed = Ringed::No;
                         self.rings[n] = None;
@@ -2530,7 +2648,7 @@ const _: () = assert!(net::ports::PORTS_FOR_ALL == protocol::PORTS_FOR_ALL);
 /// its shard's queue pair by `key` (RSS) when there are several.
 fn listen(card: &mut Nic, key: &[u8; net::stack::RSS_KEY]) -> Listened {
     loop {
-        if let Ok(listened) = card.listen_rings(&TYPES, SHARDS, SHARDS, (SHARDS > 1).then_some(key)) {
+        if let Ok(listened) = card.listen_rings(&TYPES, SHARDS, SHARDS, (SHARDS > 1).then_some(key), true) {
             if listened.steered {
                 println!("[net] the card steers each connection to its shard's queue pair (RSS)");
             }
@@ -2875,7 +2993,12 @@ fn main() -> i64 {
         // (The USB adapter's next look, unless an answer is awaited: that
         // comes through the port.)
         let usb_next = hot.iter().map(|one| if one.asked.is_some() { u64::MAX } else { one.next }).min().unwrap_or(u64::MAX);
-        let deadline = if service.stack.has_looped() || !asleep { now } else { service.next_timer().min(usb_next) };
+        // And the keeps and forgets init had no room for (keeper-leak-1).
+        if let Some(hold) = service.shared.hold.as_ref().filter(|hold| hold.owed_deadline().is_some_and(|when| now >= when)) {
+            hold.flush_owed();
+        }
+        let forgets = service.shared.hold.as_ref().and_then(Hold::owed_deadline).unwrap_or(u64::MAX);
+        let deadline = if service.stack.has_looped() || !asleep { now } else { service.next_timer().min(usb_next).min(forgets) };
         let waited = taaj::port_wait(port, &mut keys, Some(deadline));
         for f in frames.iter().flatten() {
             f.awake();

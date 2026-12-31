@@ -45,6 +45,8 @@ struct State {
     segmenting: bool,
     /// Every received frame's status and errors, as the card wrote them.
     rx_status: Vec<(u8, u8)>,
+    /// Writes to the receive tail (net-fast-1: once a look).
+    rdt_writes: u32,
 }
 
 /// The Internet checksum of `data` (the simulator's own).
@@ -344,6 +346,7 @@ impl Bus for Sim {
                 s.registers.insert(reg::IMS, mask);
             }
             reg::RDT => {
+                s.rdt_writes += 1;
                 let (_, count) = s.ring(reg::RDBAL, reg::RDBAH, reg::RDLEN);
                 assert!((value as usize) < count, "a receive tail past the ring");
                 s.registers.insert(reg::RDT, value);
@@ -487,10 +490,11 @@ fn frames_are_received_in_order_and_buffers_go_back() {
 fn a_full_ring_loses_frames_until_the_driver_looks() {
     let sim = sim();
     let mut card = start(&sim).unwrap();
-    for n in 0..40u8 {
-        sim.0.borrow_mut().arrive(&frame(MAC, 100, n));
+    let arriving = RX_DESCRIPTORS + 9;
+    for n in 0..arriving {
+        sim.0.borrow_mut().arrive(&frame(MAC, 100, n as u8));
     }
-    assert_eq!(sim.0.borrow().missed, 40 - (RX_DESCRIPTORS as u32 - 1), "one descriptor is always the driver's");
+    assert_eq!(sim.0.borrow().missed as usize, arriving - (RX_DESCRIPTORS - 1), "one descriptor is always the driver's");
     let got = received(&mut card);
     assert_eq!(got.len(), RX_DESCRIPTORS - 1);
     assert_eq!(got[0], Some(frame(MAC, 100, 0)));
@@ -686,7 +690,8 @@ fn the_card_cuts_a_segment_into_frames() {
         assert!(card.send_offloaded(&segment, Offload { checksum_start: 34, checksum_offset: 16, segment: 1460 }));
         sent += 1;
     }
-    assert_eq!(sent, 1, "one longest frame, and then not another");
+    // (TX_DESCRIPTORS - 1) free at first: as many longest frames as fit.
+    assert_eq!(sent, (TX_DESCRIPTORS - 1) / MOST_PER_FRAME, "as many longest frames as fit, and then not another");
 }
 
 #[test]
@@ -911,4 +916,112 @@ fn interrupts_are_throttled_as_linux_does_and_by_the_option() {
         assert_eq!(s.register(reg::msix::eitr(entry)), 488, "entry {entry}'s EITR");
     }
     assert_eq!(reg::msix::eitr(4), 0x00F8);
+}
+
+#[test]
+fn batched_sends_tell_the_card_once_a_batch() {
+    // net-fast-1: with batch_sends, TDT is written by kick, by a full
+    // ring, or every TELL_AFTER frames - never left unwritten.
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    card.batch_sends();
+    for n in 0..5u8 {
+        assert!(card.send(&frame([0xFF; 6], 60, n)));
+    }
+    assert!(sim.0.borrow().wire.is_empty(), "not told yet");
+    assert_eq!(sim.0.borrow().register(reg::TDT), 0);
+    card.kick();
+    assert_eq!(sim.0.borrow().wire.len(), 5, "told once, all five sent");
+    assert_eq!(sim.0.borrow().register(reg::TDT), 5);
+    card.kick();
+    assert_eq!(sim.0.borrow().wire.len(), 5, "nothing more to tell");
+    // TELL_AFTER frames: told without a kick.
+    for n in 0..TELL_AFTER {
+        assert!(card.send(&frame([0xFF; 6], 60, n as u8)));
+    }
+    assert_eq!(sim.0.borrow().wire.len(), 5 + TELL_AFTER);
+    // A full ring: told before it says so.
+    sim.0.borrow_mut().hold_transmit = true;
+    let mut more = 0;
+    while !card.transmit_full() {
+        assert!(card.send(&frame([0xFF; 6], 60, 7)));
+        more += 1;
+    }
+    assert_eq!(sim.0.borrow().register(reg::TDT) as usize, (5 + TELL_AFTER + more) % TX_DESCRIPTORS, "every frame told");
+    sim.0.borrow_mut().hold_transmit = false;
+    sim.0.borrow_mut().transmit();
+    assert_eq!(sim.0.borrow().wire.len(), 5 + TELL_AFTER + more);
+    // Not asked for: told of each, as before.
+    let sim = self::sim();
+    let mut card = start(&sim).unwrap();
+    assert!(card.send(&frame([0xFF; 6], 60, 1)));
+    assert_eq!(sim.0.borrow().wire.len(), 1);
+}
+
+#[test]
+fn the_receive_tail_is_written_once_a_look() {
+    // net-fast-1: one RDT write for every frame taken in one call, to
+    // the last descriptor given back.
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    let writes = sim.0.borrow().rdt_writes;
+    for n in 0..20u8 {
+        sim.0.borrow_mut().arrive(&frame(MAC, 100, n));
+    }
+    assert_eq!(received(&mut card).len(), 20);
+    assert_eq!(sim.0.borrow().rdt_writes, writes + 1);
+    assert_eq!(sim.0.borrow().register(reg::RDT), 19);
+    assert!(received(&mut card).is_empty());
+    assert_eq!(sim.0.borrow().rdt_writes, writes + 1, "nothing taken, nothing written");
+}
+
+#[test]
+fn receive_buffers_are_given_back_in_batches_when_asked() {
+    // net-fast-1, `give_back_in_batches`: RDT written once RX_TELL_AFTER
+    // buffers are untold, to the last given back - never more held back.
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    card.give_back_in_batches();
+    let writes = sim.0.borrow().rdt_writes;
+    let tail = sim.0.borrow().register(reg::RDT);
+    let mut sent = 0u8;
+    for _ in 0..RX_TELL_AFTER - 1 {
+        sim.0.borrow_mut().arrive(&frame(MAC, 100, sent));
+        sent += 1;
+        assert_eq!(received(&mut card).len(), 1);
+    }
+    assert_eq!(sim.0.borrow().rdt_writes, writes, "fewer than RX_TELL_AFTER: not yet");
+    assert_eq!(sim.0.borrow().register(reg::RDT), tail);
+    sim.0.borrow_mut().arrive(&frame(MAC, 100, sent));
+    assert_eq!(received(&mut card).len(), 1);
+    assert_eq!(sim.0.borrow().rdt_writes, writes + 1);
+    assert_eq!(sim.0.borrow().register(reg::RDT) as usize, RX_TELL_AFTER - 1);
+    // A whole ring's worth, round its end, all arrive: the card is never
+    // short of more than RX_TELL_AFTER buffers.
+    for n in 0..3 * RX_DESCRIPTORS {
+        sim.0.borrow_mut().arrive(&frame(MAC, 100, n as u8));
+        assert_eq!(received(&mut card).len(), 1, "frame {n}");
+    }
+}
+
+#[test]
+fn a_queue_vector_is_answered_without_reading_its_cause() {
+    // net-fast-1: on an MSI-X vector of the queues alone, ICR is not
+    // read (EIAC cleared those causes); the mask is let again. Without
+    // MSI-X it is the ordinary answer.
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    card.enable_msix(0, 1, 2);
+    let mask = sim.0.borrow().register(reg::IMS);
+    sim.0.borrow_mut().registers.insert(reg::IMS, 0);
+    sim.0.borrow_mut().registers.insert(reg::ICR, reg::msix::OTHER);
+    card.queue_interrupt_seen();
+    assert_eq!(sim.0.borrow().register(reg::IMS), mask);
+    assert_eq!(sim.0.borrow().register(reg::ICR), reg::msix::OTHER, "not read: the other vector's cause is left for it");
+    let sim = self::sim();
+    let mut card = start(&sim).unwrap();
+    card.enable_interrupts();
+    sim.0.borrow_mut().registers.insert(reg::ICR, reg::INT_RXT0);
+    card.queue_interrupt_seen();
+    assert_eq!(sim.0.borrow().register(reg::ICR), 0, "MSI: read, as before");
 }

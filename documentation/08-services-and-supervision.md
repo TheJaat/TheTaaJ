@@ -373,7 +373,7 @@ Where it stops: a guard could press the button and go back to sleep. A service l
 
 The convention is one constant in the ABI and one library function:
 
-`kernel/abi/src/lib.rs:2786-2791`
+`kernel/abi/src/lib.rs:5543-5548`
 ```rust
 /// A ping: the one message a service's ping channel carries - this
 /// byte, and one handle, a channel to answer on. The answer is one

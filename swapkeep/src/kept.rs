@@ -23,9 +23,18 @@
 //! `max`, which would stop and start again with every page.
 
 /// The most bytes of pages swapd keeps in its memory before it stops
-/// reading: far past a batch's (64 pages), so a working disk never meets
-/// it.
-pub const MAX_BYTES: u64 = 16 << 20;
+/// reading: four batches, so a working disk, written at one
+/// (`order::BATCHES_WAITING`), never meets it.
+///
+/// It was 16 MiB (mail 492), taken as the pages came, by a list that
+/// doubled. swapd now takes it all at its start (`pending::Waiting`,
+/// swap-margin-1), so it costs the machine always, and 16 MiB was a
+/// twelfth of a 192 MiB one. Keeping more does not keep the machine
+/// going while the file service restarts: each page kept is the memory
+/// the program had in it, taken by a service, which does not wait where
+/// programs do; stopped sooner, the kernel finds the pager's channels
+/// full and the programs swapping wait for it (reclaim held up).
+pub const MAX_BYTES: u64 = 1 << 20;
 
 /// `MAX_BYTES` in pages of `page_size`: at least four batches of
 /// `batch` pages (64 KiB pages: 256).

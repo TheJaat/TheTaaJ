@@ -344,7 +344,7 @@ Before journal entry 30, TheTaaJ had drifted into the Windows design by accident
 
 **The list travels with a zero after each argument.** This is in `abi`, the crate of agreements between the kernel and programs:
 
-`kernel/abi/src/lib.rs:1807-1817`
+`kernel/abi/src/lib.rs:3705-3715`
 ```rust
     /// The arguments in `bytes`, in order. Bytes after the last zero -
     /// an argument that was cut off - are not one.
@@ -495,7 +495,7 @@ Standard output is a mail slot in the program's door. The program pushes its let
 
 Entry 31 made the three streams **channels** a program is handed at start. A channel carries messages, not a stream, so there is an agreement for carrying one on the other, in `abi`:
 
-`kernel/abi/src/lib.rs:1648-1654`
+`kernel/abi/src/lib.rs:3385-3396`
 ```rust
 pub mod stream {
     /// The same byte as display::TEXT: text for the screen is a stream.
@@ -1506,7 +1506,7 @@ const _: () = assert!(core::mem::size_of::<Grid>() as u64 <= abi::display::KEPT_
 
 **The size question** carries its own answer channel. The asker creates a channel, sends `SIZE` with the sending end attached as a handle, and waits on the receiving end (the shell waits one second, `stty size`; C's `ioctl(TIOCGWINSZ)` does the same, section 12). The answer is five bytes:
 
-`kernel/abi/src/lib.rs:2480-2484`
+`kernel/abi/src/lib.rs:5117-5121`
 ```rust
     /// A terminal's answer to SIZE.
     pub fn size_answer(columns: u16, rows: u16) -> [u8; SIZE_ANSWER] {
@@ -1579,7 +1579,7 @@ Before journal entry 203 the shell edited every line: it was sent every key, sho
 
 The mode is one byte with the same three bits as termios:
 
-`kernel/abi/src/lib.rs:1679-1684`
+`kernel/abi/src/lib.rs:5152-5158`
 ```rust
     pub const MODE: u8 = 12;
     pub const MODE_CANONICAL: u8 = 1;

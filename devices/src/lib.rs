@@ -264,9 +264,9 @@ pub const NIC_DMA_PAGES: u64 = (2 * 0x8000 + (256 + 256) * 2048) / 4096;
 pub const VCONSOLE_DMA_PAGES: u64 = 2 + (virtio::console::SLOTS * virtio::console::SLOT_SIZE / 4096) as u64;
 
 /// e1000's and the I219's DMA memory (K5): two descriptor rings (a page
-/// each), 32 receive and 16 transmit buffers of 2048 bytes
-/// (e1000/src/lib.rs, `layout`).
-pub const E1000_DMA_PAGES: u64 = 2 + (32 + 16) / 2;
+/// each), and a buffer of 2048 bytes for each descriptor
+/// (e1000/src/lib.rs, `layout`): 256 each way since net-fast-1.
+pub const E1000_DMA_PAGES: u64 = e1000::layout::NEEDED.div_ceil(e1000::layout::PAGE) as u64;
 
 /// rtl8168's (K6): its rings and buffers (rtl8168/src/lib.rs, `layout`).
 pub const RTL8168_DMA_PAGES: u64 = rtl8168::layout::NEEDED.div_ceil(rtl8168::layout::PAGE) as u64;

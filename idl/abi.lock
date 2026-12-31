@@ -1078,3 +1078,6 @@ imaged 5 Image 3 index:u8 global:u8 &image
 imaged 5 Reserve 4 low:i64 high:i64
 imaged 5 LoadFile 5 version:u16 flags:u16 count:u8 length:u16 name:text &answer &images &library
 files 3 RemoveKind 122 name:text16 number:u64 data:bytes &answer
+power 2 CanSuspend 18 &answer
+power 2 SuspendAbility reply can:u8
+window 1 DeskPicture reply kind:u8 width:u32 height:u32 fit:u8 &memory

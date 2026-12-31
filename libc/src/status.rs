@@ -963,9 +963,13 @@ pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
 }
 
 /// Makes the file at `path` (from the root) exactly `length` bytes:
-/// cut short, or with zeros added. The service can replace a file's
-/// contents and write at an offset, but not cut one, so a shorter file
-/// is read up to `length` and written again.
+/// cut short, or with zeros added - one TRUNCATE (`Files::truncate`),
+/// as ftruncate's. Before (batch1-watch-fix, MaK's find) a shorter file
+/// was read and written again whole - emptied first - so on a full disk
+/// truncate left it empty: data lost. Now nothing of it is rewritten. A
+/// shorter size needs no new room for its data (TaajFS spends its
+/// removal spare on it, as on a removal); a longer one that does not fit
+/// is refused (ENOSPC) and the file is as it was.
 fn cut_to(files: &taaj::files::Files, path: &str, length: u64) -> Result<(), c_int> {
     let size = match files.stat(path).map_err(reason)? {
         (Kind::File, size) => size,
@@ -975,27 +979,12 @@ fn cut_to(files: &taaj::files::Files, path: &str, length: u64) -> Result<(), c_i
         // A socket's name holds no bytes: as Linux's truncate says.
         (Kind::Socket, _) => return Err(EINVAL),
     };
-    if length > size {
-        // One zero at the new end: a write past the end leaves zeros in
-        // between (as the descriptors' lseek says).
-        files.write_from(path, length - 1, &[0]).map_err(reason)?;
-        return Ok(());
-    }
     if length == size {
         return Ok(());
     }
-    let mut kept = Vec::with_capacity(usize::try_from(length).map_err(|_| EFBIG)?);
-    while (kept.len() as u64) < length {
-        let want = (length - kept.len() as u64) as usize;
-        let got = files
-            .read_from(path, kept.len() as u64, |piece| kept.extend_from_slice(&piece[..piece.len().min(want)]))
-            .map_err(reason)?;
-        if got == 0 {
-            break;
-        }
-    }
-    files.write(path, &kept).map_err(reason)?;
-    Ok(())
+    // Looked at first (above): TRUNCATE makes a file that is not there,
+    // and truncate says ENOENT.
+    files.truncate(path, length).map_err(reason)
 }
 
 /// `truncate(path, length)`: the file becomes `length` bytes long.

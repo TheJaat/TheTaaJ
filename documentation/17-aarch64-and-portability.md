@@ -1418,7 +1418,7 @@ A wall of numbered sockets. The building plan says where every socket is, but to
 
 The identification is in the `virtio` crate and takes *a way to read a register* instead of an address, so it can be tested with an array on the host:
 
-`virtio/src/lib.rs:159-176`
+`virtio/src/lib.rs:181-198`
 ```rust
     /// Reads what is at one place, through `read` (a register offset in,
     /// its value out). The order matters: nothing but the magic number
@@ -1948,7 +1948,7 @@ Writing the date 2026-12-07 as "07122026" in one country and "20261207" in anoth
 
 Entry 232 (K163) looked for every native-order read in the kernel, `abi`, the crates, the drivers and libc. The device tree was already read big-endian on purpose (`from_be_bytes` in the device tree section). What was wrong was all in drivers' shared memory: virtio's modern rings, the block request header, NVMe's and xHCI's structures. The virtio queue now knows which order its device uses (a legacy virtio device uses the guest's own order; a modern one is little-endian). Its accessors:
 
-`virtio/src/lib.rs:673-683`
+`virtio/src/lib.rs:973-983`
 ```rust
     fn write16(&mut self, offset: usize, value: u16) {
         let value = if self.little_endian { value.to_le() } else { value };
