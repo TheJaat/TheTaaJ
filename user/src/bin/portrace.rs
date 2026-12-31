@@ -70,20 +70,17 @@ fn waited(what: u64, close: bool) -> Result<(u64, Option<u64>), &'static str> {
     .map_err(|_| "no thread")?;
     let start = taaj::monotonic_ns();
     let mut keys = [0u64; 1];
-    let got = taaj::port_wait(port, &mut keys, Some(taaj::ticks() + DEADLINE_TICKS)).map_err(|_| "the wait failed")?;
+    let got = taaj::port_wait(port, &mut keys, Some(taaj::ticks() + DEADLINE_TICKS));
     let ms = (taaj::monotonic_ns() - start) / 1_000_000;
     other.join();
-    let key = match got {
-        Some(_) => Some(keys[0]),
-        // The deadline's wake-up looks at the port and takes what is
-        // queued: nothing means nothing was.
-        None => None,
-    };
     let _ = taaj::close(ours);
     if !close {
         let _ = taaj::close(theirs);
     }
     let _ = taaj::close(port);
+    // The deadline's wake-up looks at the port and takes what is queued:
+    // nothing means nothing was.
+    let key = got.map_err(|_| "the wait failed")?.map(|_| keys[0]);
     Ok((ms, key))
 }
 
@@ -143,10 +140,11 @@ fn quiet() -> Result<(), &'static str> {
 }
 
 /// `in_order` with the waiter asleep (the second review): another thread
-/// closes a quiet end and then sends on a READY one while this one waits
-/// on the port - the message wakes it, and it is handed the close first,
-/// then the message, at once. Tried again as `waited_until` is, should
-/// the host hold this thread back past both.
+/// closes a quiet end, and a fifth of a second later sends on a READY
+/// one, while this one waits on the port - the message, not the close,
+/// wakes it (two fifths of a second on, not one), and it is handed the
+/// close first, then the message, at once. Tried again as `waited_until`
+/// is, should the host hold the other thread back past the deadline.
 fn in_order_asleep() -> Result<(), &'static str> {
     let mut last = Ok(());
     for _ in 0..3 {
@@ -158,6 +156,7 @@ fn in_order_asleep() -> Result<(), &'static str> {
         let other = taaj::thread::spawn(move || {
             taaj::sleep(TOLD_AFTER_TICKS);
             let _ = taaj::close(a_peer);
+            taaj::sleep(TOLD_AFTER_TICKS);
             let _ = taaj::send(b_peer, &[1], &[]);
         })
         .map_err(|_| "no thread")?;
@@ -172,7 +171,9 @@ fn in_order_asleep() -> Result<(), &'static str> {
             let _ = taaj::close(handle);
         }
         last = match (first, second) {
-            (Ok(Some(1)), Ok(Some(1))) if keys[0] == 1 && next[0] == 2 && ms < 900 => return Ok(()),
+            // Two fifths of a second less two ticks: woken by the message.
+            (Ok(Some(1)), Ok(Some(1))) if keys[0] == 1 && next[0] == 2 && (380..900).contains(&ms) => return Ok(()),
+            (Ok(Some(1)), _) if keys[0] == 1 && ms < 380 => Err("a quiet close woke the waiter"),
             (Ok(Some(1)), Ok(Some(1))) if keys[0] == 1 && next[0] == 2 => Err("a message after a quiet close: the waiter woken late"),
             _ => Err("a message after a quiet close, the waiter asleep: not handed out in order"),
         };
