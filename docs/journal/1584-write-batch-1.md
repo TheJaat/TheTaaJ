@@ -130,6 +130,25 @@ Not changed here; what the timing points show:
 - ~~A big held commit costs TaajFS's own work, about 7 us a block.~~ Round 2: the garbage blocks are no longer written and the per-write work no longer grows with the file.
 - Removals and renames are still committed at once (above; round 2 says why).
 
+## Fix after stack-batch-2's test
+
+Found while reviewing stack-batch-2's merge of swap-readahead-1 into `swapkeep::pending` (batch2-swap-fix-1, on stack-batch-2 f2be8f14a). The merge itself was right; the hole was this entry's own, carried into swapkeep by stack-batch-1. `Waiting::write_and_sync` synced only when every write of a round succeeded. When a write failed after others in the round had been written, those others were let go with no sync. Their only copies were then in a file service that answers a write before it commits it, and a file service that died before its commit lost them.
+
+The rule now: a page leaves the waiting set only after a sync that covers its write has succeeded.
+- A write that fails after others is followed by the sync of what was written. If the sync succeeds those pages go; if it fails, every page of the round is kept. The write's error is returned either way, since swapd judges the disk by it.
+- A write that fails because the file service may be gone (swapd: `FileError::Unreachable`) is not followed by a sync, and the whole round is kept. The writes before it may have died with that service, and a sync would reach the next service, which never had them, and succeed. The reviewer found this case in the first round.
+- swapd's caller was checked: on an error it keeps what is waiting, or gives it back to its objects (`give_back`, only pages the kernel takes). No path drops a page because a write failed.
+
+Tests (swapkeep, 31):
+- a write refused after others, then a sync that succeeds, then the file service dying;
+- the same with a sync that fails, or with the service gone;
+- a write the service died at;
+- a random model of pushes, drops and rounds against a file service whose writes and syncs fail now and then and which dies now and then, inside a round or between rounds, losing what it had not committed. After every step, every place's latest bytes are either still waiting or committed.
+
+Hand-made mutants were each caught: the old condition (sync only with no failed write), no sync at all, the sync's error put before the write's, the `gone` check removed, and the `written = 0` on a failed sync removed.
+
+Known, not done: a file service that restarts inside a round in which every write succeeds. The writes before the restart die uncommitted, the later writes and the sync reach the new service, and nothing says so. The same goes for a refusal from the new service (Busy while it starts), which is followed by a sync that it answers. Closing either needs the sync to say which service answered (a generation), or swapd to write through an open file, which the next service owes an error (errseq).
+
 ## Testing note
 
 Host tests (all under `systemd-run ... MemoryMax=3G`):
