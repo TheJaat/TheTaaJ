@@ -3776,7 +3776,7 @@ fs-pool-1 phase 2a added the pool device (the design: `docs/design/taajfs-pools.
 - **Reads and self-healing:** a mirror's 1 MiB region is read from one side in turn, so a long read streams from all of them; a read error goes to the next side. A read through a pointer that does not match its CRC tries the other good sides, then those being rebuilt. The pool never writes a side on its own: `read_checked_heal` says which sides gave other bytes, and the volume, in the same call and only if the block is the committed tree's and nothing since wrote it (the guard its copies' mend has), calls `mend_sides`. Reads from `&mut` entry points heal; a `View`'s reads do not. The cache carries checks down on a pool: it keeps only blocks that matched, and lets go of bytes it read plainly that turn out not to match.
 - **On the host:** `tfstool mkpool OUT --mirror A B` (or `--mirror A B --mirror C D`, a stripe of mirrors, or `--stripe A B C`) makes a pool on existing sparse images and writes OUT, a pool file holding `pool:A,B`. Every command takes OUT, or `pool:A,B` itself, wherever it takes an image; `--degraded` mounts one with a member missing, and `tfstool pool status OUT` prints its members.
 
-`taajfs/src/pool.rs:1213-1228`
+`taajfs/src/pool.rs:1230-1245`
 
 ```rust
     fn whole(&self, ok: impl Fn(usize) -> bool) -> bool {

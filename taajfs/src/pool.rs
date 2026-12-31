@@ -771,9 +771,11 @@ impl<M: BlockDevice> Pool<M> {
         let mut others = 0;
         for mut device in devices {
             let mut slots = [None, None];
+            let mut unread = None;
             for (index, number) in [SUPER_A, SUPER_B].into_iter().enumerate() {
                 let mut block = empty_block();
-                if device.read_block(number, &mut block).is_err() {
+                if let Err(error) = device.read_block(number, &mut block) {
+                    unread = Some((number, error));
                     continue;
                 }
                 if let Some((sb, label)) = parse_slot(&block) {
@@ -783,6 +785,14 @@ impl<M: BlockDevice> Pool<M> {
             if slots.iter().all(Option::is_none) {
                 others += 1;
                 continue;
+            }
+            // A slot block of a member that does not read: its generation
+            // unknown, so the floor may miss it and a commit take its
+            // number again. Refused; leaving the device out mounts the
+            // pool without it.
+            if let Some((number, error)) = unread {
+                let id = slots.iter().flatten().next().map(|s| s.label.member).unwrap_or_default();
+                return Err(format!("member {}: its slot block {number} cannot be read ({error}): refused (leave the device out to assemble without it)", id_text(&id)));
             }
             let member = Member { device, id: [0; ID_SIZE], slots, failed: false, dirty: false, counts: Counts::default() };
             found.push(member);
@@ -810,6 +820,14 @@ impl<M: BlockDevice> Pool<M> {
         found.retain(|m| m.slots.iter().any(Option::is_some));
         for member in &mut found {
             member.id = member.newest().label.member;
+            // A slot naming another member (blocks copied by hand): none
+            // of this device's.
+            let id = member.id;
+            for slot in &mut member.slots {
+                if slot.as_ref().is_some_and(|s| s.label.member != id) {
+                    *slot = None;
+                }
+            }
         }
         for (a, one) in found.iter().enumerate() {
             if let Some(b) = found[a + 1..].iter().position(|other| other.id == one.id) {
@@ -887,9 +905,8 @@ impl<M: BlockDevice> Pool<M> {
                 // tore on every member that held it (the slot it goes to is
                 // P_G's). Told by G's own labels: a holder whose state in G
                 // did not change in G (`since` below G) was written in P_G
-                // too, in a written state; one new in G, or brought back by
-                // it (JOINING, or RESILVERING since G), was not. (Not in
-                // the design's step 2, which assumes a copy of P_G.)
+                // too, in a good state; one new in G (JOINING) was not, and
+                // a holder being rebuilt is no holder (above).
                 None => holders.iter().any(|h| {
                     let own = h.label.own();
                     matches!(own.state, MemberState::Online | MemberState::Outgoing) && own.since < g
@@ -989,7 +1006,7 @@ impl<M: BlockDevice> Pool<M> {
     /// label (a JOINING one only if its group is ONLINE in G), plain ones -
     /// a block whose check is 0 - only from members G's configuration
     /// lists as ONLINE or OUTGOING, that say so themselves, and that hold
-    /// G or P_G. (The design's "written in G's or P_G's" is narrowed: a
+    /// G or P_G. (Narrower than "written in G's or P_G's": a
     /// block with no check is told from garbage by nothing, so neither a
     /// side being rebuilt nor one G marks FAULTED - failed in G's step 1,
     /// so maybe without G's blocks - gives it: never less safe.)
@@ -1555,7 +1572,12 @@ impl<M: BlockDevice> Pool<M> {
                     id[7] |= 0x80;
                 }
             }
-            next.lineage.insert(0, Epoch { id, start: generation });
+            // Its start: one past the commit it is built on, not this
+            // commit's own number - the floor may have put that higher,
+            // and a slot of a generation between (a member left out that
+            // holds a commit the pool here never got) must be judged as
+            // after the branch, not before it (step 5).
+            next.lineage.insert(0, Epoch { id, start: self.committed + 1 });
             next.lineage.truncate(LINEAGE);
         }
         next
@@ -1736,7 +1758,7 @@ impl<M: BlockDevice> Pool<M> {
                 // (None such: both its slots passed over - a disk that
                 // said a flush held when it did not. Current by step 4,
                 // and nothing of a world of its own to judge.)
-                match member.slots.iter().flatten().filter(passed_over).max_by_key(|s| s.sb.generation) {
+                match member.slots.iter().flatten().filter(|s| !rebuilding(s)).filter(passed_over).max_by_key(|s| s.sb.generation) {
                     Some(judged) => judged,
                     None => continue,
                 }

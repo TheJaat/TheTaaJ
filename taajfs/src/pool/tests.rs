@@ -1763,9 +1763,12 @@ fn a_device_left_out_for_its_size_still_raises_the_floor() {
     v.put("k", b"degraded").unwrap();
     assert!(v.superblock().generation > m + 1, "the floor saw B's slot");
     let a = disks_of(v).remove(0);
+    // B back at its size, holding the commit the pool without it never
+    // got: no number taken twice (no "different slots of one
+    // generation"), and a side that went its own way - refused.
     b.size = 640;
-    let mut v = try_mount(vec![a, b], false).unwrap();
-    assert_eq!(contents(&mut v, "k"), b"degraded");
+    let why = refusal(vec![a, b], false);
+    assert!(why.contains("split brain") && !why.contains("different slots"), "{why}");
 }
 
 #[test]
@@ -1793,4 +1796,92 @@ fn a_commit_that_landed_on_a_side_being_rebuilt_alone_is_never_mounted() {
         v.put("z", b"goes on").unwrap();
         assert_eq!(state_of(&config_of(&v), 1), MemberState::Resilvering);
     }
+}
+
+#[test]
+fn a_member_being_rebuilt_is_not_judged_by_its_slot_of_a_commit_that_landed_on_it_alone() {
+    // B back (MISSING at m); its first commit back lands on B alone.
+    let disks = made(MIRROR2, 640);
+    let mut a = try_mount(vec![disks[0].clone()], true).unwrap();
+    a.put("f", b"while b was away").unwrap();
+    let a0 = disks_of(a).remove(0);
+    let v = mount(vec![a0, disks[1].clone()]);
+    let m = v.superblock().generation;
+    let before = disks_of(v);
+    let mut v = mount(before.clone());
+    v.put("g", b"cut").unwrap();
+    let after = disks_of(v);
+    let x = index_above(&after[1], m);
+    let mut a = after[0].clone();
+    a.blocks.insert(x, Box::new(before[0].medium(x)));
+    let b = after[1].clone();
+    // A goes on alone twice: B's slot of that number stays, below P.
+    let mut alone = try_mount(vec![a], false).unwrap();
+    alone.put("h0", b"without b").unwrap();
+    alone.put("h1", b"without b").unwrap();
+    let a = disks_of(alone).remove(0);
+    // Together: B made RESILVERING; that commit lands on A alone.
+    let v = mount(vec![a, b]);
+    let r = v.superblock().generation;
+    let before = disks_of(v);
+    let mut v = mount(before.clone());
+    v.put("k", b"b missed this slot").unwrap();
+    let after = disks_of(v);
+    let y = index_above(&after[0], r);
+    let mut b = after[1].clone();
+    b.blocks.insert(y, Box::new(before[1].medium(y)));
+    let mut v = try_mount(vec![after[0].clone(), b], false).unwrap();
+    assert_eq!(v.superblock().generation, r + 1);
+    assert_eq!(contents(&mut v, "k"), b"b missed this slot");
+    v.put("z", b"goes on").unwrap();
+    assert_eq!(state_of(&config_of(&v), 1), MemberState::Resilvering);
+}
+
+#[test]
+fn a_member_left_out_holding_a_commit_the_pool_never_got_is_refused_even_past_a_raised_floor() {
+    // A and B good, C stale and made RESILVERING.
+    let mut v = mount(made(MIRROR3, 640));
+    v.put("f", b"one").unwrap();
+    let old = disks_of(v);
+    let mut v = mount(old.clone());
+    v.put("f", b"two").unwrap();
+    v.put("f", b"three").unwrap();
+    let ab = disks_of(v);
+    let mut v = mount(vec![ab[0].clone(), ab[1].clone(), old[2].clone()]);
+    v.put("g", b"x").unwrap();
+    let g = v.superblock().generation;
+    let before = disks_of(v);
+    // Commit G+1 lands on A and C, not on B.
+    let mut v = mount(before.clone());
+    v.put("h", b"on a and c").unwrap();
+    let after = disks_of(v);
+    let x = index_above(&after[0], g);
+    let mut b = after[1].clone();
+    b.blocks.insert(x, Box::new(before[1].medium(x)));
+    let (a, c) = (after[0].clone(), after[2].clone());
+    // B and C without A: G mounted (C's slot is no state), the floor
+    // past G+1; the pool goes on.
+    let mut v = try_mount(vec![b, c], true).unwrap();
+    assert_eq!(v.superblock().generation, g);
+    v.put("k", b"without a").unwrap();
+    assert_eq!(v.superblock().generation, g + 2);
+    let bc = disks_of(v);
+    // A, holding G+1, which the pool never got: refused, not rebuilt.
+    let why = refusal(vec![a, bc[0].clone(), bc[1].clone()], false);
+    assert!(why.contains("split brain"), "{why}");
+}
+
+#[test]
+fn a_member_whose_slot_block_does_not_read_is_refused_and_the_pool_mounts_without_it() {
+    let mut v = mount(made(MIRROR2, 640));
+    v.put("f", b"one").unwrap();
+    let mut disks = disks_of(v);
+    disks[1].bad_reads.insert(SUPER_B);
+    let why = match Pool::assemble(disks.clone(), options(false)) {
+        Ok(_) => panic!("assembled"),
+        Err(why) => why,
+    };
+    assert!(why.contains("cannot be read"), "{why}");
+    let mut v = try_mount(vec![disks[0].clone()], true).unwrap();
+    assert_eq!(contents(&mut v, "f"), b"one");
 }
