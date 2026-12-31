@@ -1,0 +1,27 @@
+# taaj.dfa - libpng's build options for TheTaaJ (ports/libpng, webkit-1),
+# added to scripts/pnglibconf.dfa's by tools/build-libpng.sh (libpng's
+# own way: DFA_XTRA). Everything else is upstream's default, as in
+# scripts/pnglibconf.h.prebuilt.
+#
+# The readers of chunks no browser uses are not built: a PNG that has
+# them is read, the chunks taken as unknown ones: skipped, or handed to
+# a user-chunk callback where one is set (WebKit's ignores them, and
+# libpng's limits on a chunk's size still hold). WebKit reads the
+# image, its palette and transparency, and its colour (gAMA, cHRM, sRGB,
+# iCCP, cICP), and takes APNG's chunks through the user-chunk callback.
+# The text chunks (tEXt, and zTXt and iTXt, which are inflated), the
+# suggested palettes (sPLT), the histogram (hIST), calibration (pCAL),
+# physical scale (sCAL), time (tIME) and offset (oFFs) are never looked
+# at. Writing them stays: no input is parsed, and Skia's PNG encoder
+# calls png_set_text (SkPngEncoderImpl.cpp), which needs the writer.
+
+option READ_TEXT off
+option READ_tEXt off
+option READ_zTXt off
+option READ_iTXt off
+option READ_sPLT off
+option READ_hIST off
+option READ_pCAL off
+option READ_sCAL off
+option READ_tIME off
+option READ_oFFs off

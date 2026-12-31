@@ -1,0 +1,13 @@
+--- a/contrib/libtests/pngvalid.c
++++ b/contrib/libtests/pngvalid.c
+@@ -5467,7 +5467,9 @@
+    png_read_end(pp, pi);
+ }
+ 
+-#ifdef PNG_TEXT_SUPPORTED
++/* TheTaaJ (ports/libpng): the text written is only read back, and so
++ * only checked, where libpng reads text chunks. */
++#ifdef PNG_READ_TEXT_SUPPORTED
+ static void
+ standard_check_text(png_const_structp pp, png_const_textp tp,
+    png_const_charp keyword, png_const_charp text)

@@ -1,0 +1,68 @@
+libpng 1.6.59 - the PNG reference library, by Glenn Randers-Pehrson,
+Cosmin Truta and the libpng contributors. Licence: the PNG Reference
+Library License version 2 (its LICENSE), permissive. Its PngSuite test
+images are by Willem van Schaik, free to use (contrib/pngsuite/README).
+
+  from     https://download.sourceforge.net/libpng/libpng-1.6.59.tar.xz
+           sha256 d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389
+           (the latest 1.6 release on 2026-12-31; libpng publishes no
+           signature for the .xz. png.h and pngrutil.c in it were
+           compared with the v1.6.59 tag of github.com/pnggroup/libpng:
+           the same)
+
+Used by WebKit: its PNG image decoder (the progressive reader, APNG's
+chunks through the user-chunk callback), and Skia's PNG encoder behind
+a canvas's image/png (docs/design/webkit.md, section 2). zlib is
+ports/zlib's.
+
+tools/build-libpng.sh downloads the release into host-tools/, checks
+it, makes pnglibconf.h libpng's own way (scripts/pnglibconf.dfa with
+taaj.dfa added, through awk and the C preprocessor, as
+scripts/pnglibconf.mak does) and compiles the fifteen library files
+into build/libpng/ARCH/lib/libpng.a, with png.h, pngconf.h and
+pnglibconf.h in include/. No configure script or CMake. No CPU-specific
+code (PNG_ARM_NEON_OPT=0 on AArch64).
+
+taaj.dfa: upstream's defaults, but the readers of the chunks no browser
+uses are not built - text (tEXt, zTXt, iTXt: two of them inflated),
+sPLT, hIST, pCAL, sCAL, tIME and oFFs. A PNG with them is read; they
+are taken as unknown chunks: skipped, or handed to a user-chunk
+callback where one is set (WebKit's ignores them). Writing them stays (no input is parsed,
+and Skia's encoder calls png_set_text). The script compares the
+pnglibconf.h it makes with upstream's default
+(scripts/pnglibconf.h.prebuilt) and stops unless the only differences
+are those readers and zlib's version.
+
+The library is not patched. pngvalid-taaj.patch changes one line of
+upstream's test program, contrib/libtests/pngvalid.c: its check of the
+text it wrote, read back, is built where libpng reads text
+(PNG_READ_TEXT_SUPPORTED) instead of where it has text at all
+(PNG_TEXT_SUPPORTED). With the readers out, the text is skipped and the
+check would fail. pngtest.c is not used: it needs those readers, and
+builds to an empty test without them.
+
+The test (ports/libpng/libpng-test.c, make libpng64-test and
+libpng-aarch64-test, `with programs`), with pngtest.png and nine
+PngSuite pairs on the disk:
+- upstream's pngvalid and pngunknown, linked in, run upstream's
+  fourteen pngvalid tests and seven pngunknown tests (tests/pngvalid-*,
+  tests/pngunknown-*, --strict), each in a copy of the program started
+  for it, since they keep state in globals. pngvalid covers every
+  colour type and depth written and read, sequentially, progressively
+  and interlaced, and every transform and gamma path; pngunknown each
+  of pngtest.png's chunks kept, dropped or handed on as asked, the
+  chunks taken out among them (it learns which from libpng's macros);
+- each PngSuite image read sequentially, and its interlaced twin fed
+  to the progressive reader 61 bytes at a time, give the same RGBA
+  pixels; the 8-bit twins the same again through the simplified API
+  (the twins carry no gAMA, the plain images gAMA 1.0, so only the
+  low-level readers, which apply no gamma, can compare a pair);
+- an image written by the simplified writer, and one written
+  interlaced by the low-level writer and read back progressively,
+  come back exactly;
+- pngtest.png's tEXt, tIME, pCAL, sCAL and oFFs are not read; its sBIT
+  and gAMA are. With a user-chunk callback set as WebKit sets one,
+  those chunks go to it, the known ones do not, and the image reads;
+- a changed CRC (the data whole), a file cut in half and a width past the
+  limit (its IHDR's CRC made again; the same with the true width reads)
+  are refused through the error handler.

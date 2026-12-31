@@ -51,7 +51,21 @@ for file in "$@"; do
     "$TFSTOOL" put "$DISK" "$(basename "$file")" "$file" > /dev/null || fail "cannot put $file on the disk"
 done
 
-steps="$(keys "echo == $NAME ==") ret ~ $(keys "with $WITH $NAME") ret ~~"
+# MINUTES (the environment's PORT_TEST_MINUTES, default 10) is how long
+# the program may take, and only these waits set it: the boot scripts'
+# own limit (120 s below) is for a kernel silent before its idle line.
+# The shell's "~~" waits 90 seconds at most; then waits of 90 for the
+# program's last line make up the rest, each over at once when the line
+# is there.
+MINUTES=${PORT_TEST_MINUTES:-10}
+case $MINUTES in '' | 0* | *[!0-9]*) echo "port-boot-test: PORT_TEST_MINUTES is a number of minutes, not $MINUTES"; exit 2 ;; esac
+wait_end=
+waits=$(( (MINUTES * 60 + 89) / 90 ))
+while [ "$waits" -gt 1 ]; do
+    wait_end="$wait_end see~~:port-test-end,$NAME"
+    waits=$((waits - 1))
+done
+steps="$(keys "echo == $NAME ==") ret ~ $(keys "with $WITH $NAME") ret ~~$wait_end"
 steps="$steps $(keys 'echo == end ==') ret ~ $(keys 'echo done') ret ~"
 
 echo "Booting $ARCH for $NAME (log: $LOG)..."

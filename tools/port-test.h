@@ -6,7 +6,8 @@
  *                      "NAME: FAILED file:line: CONDITION"
  *   port_done()        prints "NAME: N checks, all passed" and gives 0,
  *                      or "NAME: F of N checks FAILED" and gives 1:
- *                      main returns it
+ *                      main returns it; then "port-test-end NAME",
+ *                      which tools/port-boot-test.sh waits for
  *
  * Output is unbuffered, so what was checked before a crash is in the
  * log. */
@@ -35,9 +36,11 @@ static void port_start(void) {
 static int port_done(void) {
     if (port_failed) {
         printf("%s: %d of %d checks FAILED\n", PORT_TEST, port_failed, port_checks);
+        printf("port-test-end %s\n", PORT_TEST);
         return 1;
     }
     printf("%s: %d checks, all passed\n", PORT_TEST, port_checks);
+    printf("port-test-end %s\n", PORT_TEST);
     return 0;
 }
 

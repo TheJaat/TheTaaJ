@@ -7632,14 +7632,17 @@ docread-fuzz:
 # the test program (ports/NAME/NAME-test.c) in a boot with the files
 # and nothing else (tools/port-boot-test.sh).
 #
-# $(call webkit-port,NAME,PREREQUISITES,A64-PREREQUISITES,TEST-FILES,WITH)
+# $(call webkit-port,NAME,PREREQUISITES,A64-PREREQUISITES,TEST-FILES,WITH,MINUTES)
 # makes NAME64, NAME-aarch64, NAME64-test and NAME-aarch64-test;
 # PREREQUISITES are other ports' NAME64 targets (and A64-PREREQUISITES
 # their NAME-aarch64), whose build directories the script finds beside
 # its own; TEST-FILES, paths in the port's build directory for that
 # machine (build/NAME/ARCH), are put on the test disk beside the
 # program; WITH is `programs` for a test that starts programs (the
-# shell's `with programs`), else empty: `with files`.
+# shell's `with programs`), else empty: `with files`; MINUTES how
+# long the test program may run (default 10; PORT_TEST_MINUTES given to
+# make overrides it): emulated, as AArch64 always is and x86-64 without
+# KVM, some take longer.
 define webkit-port
 .PHONY: $(1)64 $(1)-aarch64 $(1)64-test $(1)-aarch64-test
 $(1)64: libc64 $(2)
@@ -7658,7 +7661,7 @@ $(1)64-test: iso64 $(1)64 tfstool-rs
 ifneq ($$(HAVE_CC),yes)
 	@echo "FAIL: $(1) needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
-	@TFSTOOL=$$(TFSTOOL_RS) sh tools/port-boot-test.sh x86_64 $$(ISO64_IMG) $$(BUILD_DIR)/$(1)64.log.disk $$(BUILD_DIR)/$(1)64.log \
+	@TFSTOOL=$$(TFSTOOL_RS) PORT_TEST_MINUTES=$$(or $$(PORT_TEST_MINUTES),$(6),10) sh tools/port-boot-test.sh x86_64 $$(ISO64_IMG) $$(BUILD_DIR)/$(1)64.log.disk $$(BUILD_DIR)/$(1)64.log \
 	    $$(KERNEL64_DIR)/scripts $$(BUILD_DIR)/$(1)/x86_64/$(1)-test ports/$(1)/$(1)-test.c $$(or $(5),files) $$(addprefix $$(BUILD_DIR)/$(1)/x86_64/,$(4))
 	@echo "$(1)64-test passed"
 $(1)-aarch64-test: kernel-aarch64 user-aarch64 $(1)-aarch64 tfstool-rs
@@ -7666,7 +7669,7 @@ ifneq ($$(HAVE_CC),yes)
 	@echo "FAIL: $(1) needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 	@mkdir -p $$(BUILD_DIR)/aarch64
-	@TFSTOOL=$$(TFSTOOL_RS) sh tools/port-boot-test.sh aarch64 $$(KERNEL_A64_IMAGE) $$(BUILD_DIR)/aarch64/$(1).log.disk $$(BUILD_DIR)/aarch64/$(1).log \
+	@TFSTOOL=$$(TFSTOOL_RS) PORT_TEST_MINUTES=$$(or $$(PORT_TEST_MINUTES),$(6),10) sh tools/port-boot-test.sh aarch64 $$(KERNEL_A64_IMAGE) $$(BUILD_DIR)/aarch64/$(1).log.disk $$(BUILD_DIR)/aarch64/$(1).log \
 	    $$(KERNEL64_DIR)/scripts $$(BUILD_DIR)/$(1)/aarch64/$(1)-test ports/$(1)/$(1)-test.c $$(or $(5),files) $$(addprefix $$(BUILD_DIR)/$(1)/aarch64/,$(4))
 	@echo "$(1)-aarch64-test passed"
 endef
@@ -7676,6 +7679,11 @@ $(eval $(call webkit-port,sqlite,,,,programs))
 # libjpeg-turbo 3.2.2 (ports/libjpeg-turbo): JPEG, decoded and encoded;
 # upstream's test image and ICC profile go on the test disk.
 $(eval $(call webkit-port,libjpeg-turbo,,,src/testimages/testorig.jpg src/testimages/test1.icc src/testimages/testimgari.jpg src/testimages/testimgint.jpg))
+# libpng 1.6.59 (ports/libpng): PNG, decoded and encoded, on zlib
+# (ports/zlib); upstream's pngtest.png and PngSuite pairs on the test disk.
+LIBPNG_TEST_FILES = src/pngtest.png $(foreach name,basn0g08 basn0g16 basn2c08 basn2c16 basn3p08 basn4a08 basn4a16 basn6a08 basn6a16,src/contrib/pngsuite/$(name).png src/contrib/pngsuite/i$(name).png)
+# Emulated (AArch64), upstream's pngvalid takes about nine minutes.
+$(eval $(call webkit-port,libpng,zlib64,zlib-aarch64,$$(LIBPNG_TEST_FILES),programs,20))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of

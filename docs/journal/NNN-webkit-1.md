@@ -59,7 +59,7 @@ On 2026-12-29 the user made K235's step 2 WebKit's WPE port, after the speed wor
 5. **Unnamed objects in a program with no file service** are not checked in a boot. The code never asks the service for them (`shm.rs`: an empty name never calls `files()`).
 6. `adopt` needs one free handle beyond the record's for the copy it keeps. In a table one handle short of full, a received descriptor is dropped with MSG_CTRUNC rather than refused with EMFILE.
 7. `recvmsg` gives the record's descriptors packed in order. With an entry refused and a control buffer too short, the receiver gets the first k taken, not the first k entries. MSG_CTRUNC says so either way.
-8. The ports (phase 1, step 5 of the lane) are under way: see "The library ports" below for those done. Still to come: libpng, libwebp, brotli, FreeType, HarfBuzz, ICU, then GLib and the rest.
+8. The ports (phase 1, step 5 of the lane) are under way: see "The library ports" below for those done. Still to come: libwebp, brotli, FreeType, HarfBuzz, ICU, then GLib and the rest.
 
 ## The library ports
 
@@ -100,6 +100,21 @@ Each port is a release downloaded once into `host-tools/` and checked against it
   - a non-JPEG, a header cut short and a file cut in half handled through the error handler.
 - **Sizes:** libjpeg.a 0.87 MB (x86_64), 0.70 MB (aarch64).
 - **Reviews:** two rounds, the second clean. The first found a crash on a failure path of the test, CMake checks that compiled but never linked (now they link with libc.a), and the host's CFLAGS able to reach CMake.
+
+### libpng 1.6.59
+
+- **Built:** the fifteen library files, no configure script or CMake, on ports/zlib. `pnglibconf.h` made libpng's own way (`scripts/pnglibconf.dfa` plus `ports/libpng/taaj.dfa`, through awk and the preprocessor). No CPU-specific code.
+- **Readers left out** (`taaj.dfa`): text (tEXt, zTXt, iTXt, two of them inflated), sPLT, hIST, pCAL, sCAL, tIME, oFFs. No browser uses them. A PNG with them still reads: they are skipped, or handed to a user-chunk callback where one is set (WebKit's ignores them). The writers stay, since Skia's encoder calls `png_set_text`. The build compares the result with upstream's `pnglibconf.h.prebuilt`. It stops unless the only differences are those readers and zlib's version.
+- **Patch:** none to the library. One line of upstream's test program `pngvalid.c` (`ports/libpng/pngvalid-taaj.patch`): its check of the text it wrote is built where libpng reads text, not wherever it has text. Upstream's `pngtest.c` is not used: it needs the readers left out, and compiles to an empty test returning 0 without them.
+- **The test** (35 checks, x86_64 and aarch64, `with programs`):
+  - upstream's fourteen pngvalid tests and seven pngunknown tests (`tests/pngvalid-*`, `tests/pngunknown-*`, `--strict`), each in a copy of the program started for it. Together they cover every colour type and depth written and read (sequentially, progressively, interlaced), every transform and gamma path, and each chunk kept, dropped or handed on;
+  - nine PngSuite images read sequentially, and their interlaced twins fed to the progressive reader 61 bytes at a time: the same pixels. The 8-bit twins also through the simplified API;
+  - the simplified writer, and an interlaced low-level write read back progressively: exact;
+  - pngtest.png's left-out chunks not read, its sBIT and gAMA read. With WebKit's user-chunk setup, the left-out chunks reach the callback and the image still reads;
+  - a changed CRC (the data whole), a file cut in half and a width past the limit refused through the error handler.
+- **Sizes:** libpng.a 0.32 MB (x86_64), 0.30 MB (aarch64).
+- **Shared parts changed:** `port_done` prints `port-test-end NAME`, and `port-boot-test.sh` waits for that line. The `webkit-port` template's sixth argument, MINUTES (default 10), sets how long it waits. pngvalid takes about nine minutes on emulated AArch64, so libpng's is 20.
+- **Reviews:** three rounds, the third clean. The first found that the CRC check would have passed without CRC checking (the changed byte also broke zlib's Adler-32). It also found the left-out chunks' path through a user-chunk callback untested, and the configuration checked against two lists instead of upstream's default.
 
 ## Bugs
 
