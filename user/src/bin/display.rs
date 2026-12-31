@@ -1133,8 +1133,30 @@ struct Backdrop {
     /// 14 ms. A copy is ~0.15 ns. Made again when the picture, the
     /// theme or the desk's size changes (the size it was made for kept
     /// with it); none if its memory cannot be had - then drawn as before.
+    /// Let go while memory runs low (`let_desk_go`, batch2-gui-fix-1).
     desk: Option<(u32, u32, u32, Pixels)>,
+    /// The kernel's memory-pressure signal (K86), if it could be had:
+    /// waited on while the desk's pixels are kept, which are a cache -
+    /// 3.9 MiB at 1280x800, 7.9 at 1920x1080 - let go when it is ready
+    /// (batch2-gui-fix-1). Kept for good, they were in every
+    /// hibernation's snapshot and beside it, and on hibernate64-uefi-
+    /// test's 254 MiB machine that was past the margin about half the
+    /// time (stack-batch-2).
+    pressure: Option<Handle>,
+    /// When memory was last seen low after the desk's pixels were let
+    /// go, in ns since the boot (0: never let go): not made again for
+    /// DESK_REST_NS after, so a machine near its low line does not make
+    /// and let go 4 MiB over and over.
+    low_at: u64,
 }
+
+/// How long memory must not be seen low before the desk's pixels are
+/// made again after they were let go (batch2-gui-fix-1): the desk is
+/// worked out a pixel at a time meanwhile, as before gui-fast-1 - the
+/// same pixels, so nothing on the screen changes either way. At most
+/// one 4 MiB make in this time, however near its low line a machine
+/// stays.
+const DESK_REST_NS: u64 = 30_000_000_000;
 
 /// The hold's name for the wallpaper (K204): not "window.", so that
 /// `restore_windows` never takes it for a window.
@@ -1196,6 +1218,45 @@ impl Backdrop {
         self.desk = None;
     }
 
+    /// The pressure signal to wait on: only while the desk's pixels are
+    /// kept - it stays ready while memory is low, and with nothing left
+    /// to give back a wait on it would never sleep.
+    fn pressure_wait(&self) -> Option<Handle> {
+        self.pressure.filter(|_| self.desk.is_some())
+    }
+
+    /// Memory runs low (the pressure signal, batch2-gui-fix-1): the
+    /// desk's pixels given back to the machine, and not made again for
+    /// DESK_REST_NS - nor while memory stays low.
+    fn let_desk_go(&mut self) {
+        self.low_at = taaj::monotonic_ns().max(1);
+        if let Some((width, _, _, pixels)) = self.desk.take() {
+            let kib = u64::from(width) * u64::from(pixels.height) * 4 >> 10;
+            drop(pixels);
+            println!("[display] memory runs low: the desk's pixels ({kib} KiB) given back, drawn a pixel at a time until there is room again");
+        }
+    }
+
+    /// After the desk's pixels were let go: whether memory is low now,
+    /// a look without waiting - and if so, the rest starts again from
+    /// now. Looked at as the display wakes for anything, and before the
+    /// pixels are made, so they are made only after memory has not been
+    /// seen low for DESK_REST_NS (not while a hibernation writes its
+    /// image, which keeps it low).
+    fn note_pressure(&mut self) -> bool {
+        let low = self.pressure.is_some_and(|pressure| matches!(taaj::poll(&[pressure]), Ok(Some(_))));
+        if low {
+            self.low_at = taaj::monotonic_ns().max(1);
+        }
+        low
+    }
+
+    /// Whether the desk's pixels may be made now: memory not low, and
+    /// not seen low within DESK_REST_NS.
+    fn room_for_desk(&mut self) -> bool {
+        !self.note_pressure() && (self.low_at == 0 || taaj::monotonic_ns().saturating_sub(self.low_at) >= DESK_REST_NS)
+    }
+
     /// Draws the part of the desktop inside `area` (screen coordinates)
     /// on `region`, whose (0, 0) is `area`'s corner: the band and the
     /// plain desk of high contrast filled, the wallpaper copied from the
@@ -1208,7 +1269,8 @@ impl Backdrop {
         let size = (self.width, self.height, self.band_end);
         if self.desk.as_ref().is_none_or(|(w, h, b, _)| (*w, *h, *b) != size) {
             self.desk = None;
-            if let Some(mut pixels) = Pixels::new(self.width, rows) {
+            let made = if self.room_for_desk() { Pixels::new(self.width, rows) } else { None };
+            if let Some(mut pixels) = made {
                 self.paint(&mut pixels.surface(), Rect::new(0, self.band_end as i32, self.width, rows));
                 self.desk = Some((size.0, size.1, size.2, pixels));
             }
@@ -1473,8 +1535,9 @@ const _: () = assert!(WM_HELD >= 3 * WINDOWS_MAX + 2 + 8);
 /// subpixel text's (m8-small-1, `desktop.text`), two more: 24. The
 /// system's text's face (ui-polish-1, `desktop.chrome-font`): 26.
 /// `desktop.*` (desktop-basics-1: the icons' order, the kept
-/// wallpaper): 28.
-const FIXED: usize = 6 + 2 * 9 + 1 + 1 + 1 + 1;
+/// wallpaper): 28. The memory-pressure signal while the desk's pixels
+/// are kept (batch2-gui-fix-1): 29.
+const FIXED: usize = 6 + 2 * 9 + 1 + 1 + 1 + 1 + 1;
 /// Each user's session's waits (K279, chooser-session-2): its door, its
 /// hold (closed: the session ended) and its chooser's requests (closed:
 /// its chooser ended, review point 3).
@@ -9350,6 +9413,9 @@ fn main() -> i64 {
         width,
         wall: None,
         desk: None,
+        // Any program may wait on it (K86): no grant.
+        pressure: taaj::memory_pressure().ok(),
+        low_at: 0,
     };
 
     // Where the terminal's window goes: worked out from the screen's
@@ -9608,6 +9674,8 @@ fn main() -> i64 {
         Checker,
         LimitSetting,
         Program(u32),
+        /// Memory runs low (K86), while the desk's pixels are kept.
+        Pressure,
     }
     loop {
         // First, between batches, whoever asks if this loop is turning.
@@ -9716,6 +9784,10 @@ fn main() -> i64 {
                 wait_on(session.chooser, From::SessionChooser(session.id));
             }
         }
+        // Last: what is ready before it is taken first.
+        if let Some(pressure) = server.backdrop.pressure_wait() {
+            wait_on(pressure, From::Pressure);
+        }
         let waited = &waited[..count];
         // Key events a window had no room for, again; while any are held,
         // the next tick is looked at too (K?-lost-key).
@@ -9784,6 +9856,11 @@ fn main() -> i64 {
                     return 5;
                 }
             }
+        }
+        // The desk's pixels let go for memory: whether it is still low
+        // (a look, no wait) - the rest before they are made again.
+        if server.backdrop.low_at != 0 && server.backdrop.desk.is_none() {
+            server.backdrop.note_pressure();
         }
         // Everything already waiting, up to BATCH, before any drawing.
         let mut taken = 0;
@@ -9999,6 +10076,13 @@ fn main() -> i64 {
                 }
                 From::SessionChooser(id) => {
                     server.session_chooser(id, waited[ready]);
+                    break;
+                }
+                // Memory runs low: the desk's pixels given back. The
+                // signal stays ready, and is not waited on again while
+                // they are not kept: this batch ends here.
+                From::Pressure => {
+                    server.backdrop.let_desk_go();
                     break;
                 }
                 // The file chooser, about one choice (K279).
