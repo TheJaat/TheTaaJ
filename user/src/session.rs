@@ -14,6 +14,23 @@ use crate::files::{open, FileError, Files, Status};
 use crate::services::Services;
 use crate::{println, Handle};
 
+/// Asked on "init.power" (login-followups-1) with one handle, a channel
+/// for the answer: how many sessions over SSH are open - logind's, each
+/// a start channel bound on "init.bind.remote". Answered there
+/// `REMOTE_SESSIONS_ANSWER` and the count in decimal. The log-in asks it
+/// for the question before Restart or Shut down, which ends them too.
+pub const REMOTE_SESSIONS_ASK: &[u8] = b"sessions";
+pub const REMOTE_SESSIONS_ANSWER: &[u8] = b"sessions ";
+
+/// The count in an answer to REMOTE_SESSIONS_ASK; None if it is not one.
+pub fn remote_sessions_read(answer: &[u8]) -> Option<u32> {
+    let digits = answer.strip_prefix(REMOTE_SESSIONS_ANSWER)?;
+    if digits.is_empty() || digits.len() > 9 || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    core::str::from_utf8(digits).ok()?.parse().ok()
+}
+
 /// Names only an administrator's session is given, never a user's -
 /// at the console (login.rs's USER_NAMES) or over SSH (logind's
 /// REMOTE_NAMES): each list is checked against this one when it is

@@ -1207,6 +1207,10 @@ impl Keyd {
                 }
                 reply.push(OK);
             }
+            // login-followups-1: the session over - answered here, and its
+            // channel then let go of by the loop (`drop_session`), which
+            // locks the ring if it was the user's last session.
+            Some(protocol::Request::Leave(_)) if matches!(scope, Scope::User(_)) => reply.push(OK),
             Some(protocol::Request::Session(protocol::Session { user, password })) if admin => {
                 match key_channel {
                     Some(channel) => {
@@ -2862,6 +2866,9 @@ fn main() -> i64 {
                 }
             };
             reply.clear();
+            // Leave on a session's channel (login-followups-1): that
+            // session let go of once it is answered.
+            let leave = session && matches!(protocol::Request::decode(&message[..length]), Some(protocol::Request::Leave(_)));
             let mut answer = handles[..given].first().copied();
             if answer.is_some() {
                 match which {
@@ -2892,6 +2899,11 @@ fn main() -> i64 {
                 let _ = taaj::close(answer);
             }
             crypto::ct::wipe(&mut reply);
+            if leave {
+                println!("[keyd] a session of user {} left their ring", keyd.sessions.get(slot).and_then(Option::as_ref).map_or(0, |held| held.user));
+                keyd.drop_session(slot);
+                continue;
+            }
             // The request channels and a key still held: listen again.
             match which {
                 REQUESTS | ADMIN | HIBERNATE | VOLUMES | HOST | BLUETOOTH | KERNELS | WIFI => keyd.bind(channel, which),

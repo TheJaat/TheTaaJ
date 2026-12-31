@@ -3,7 +3,7 @@
 # "login.remote" (idl/login.idl) whose session a connection may start,
 # with the client's signed proof; logind checks it again itself, the key
 # against etc/ssh/authorized/NAME, and starts the user's shell or command
-# through init with that user's names - their view of the disk, their
+# through a start channel bound to the session's group, with that user's names - their view of the disk, their
 # /tmp, and init, imaged, net, dev and settings (U3: a shell only). So
 # sshd holds none of what makes a session: the root's files, the tmp
 # service's root, registry.give.
@@ -14,7 +14,9 @@ grant names send
 # packages (users-system-1): /system for a session over SSH - REMOTE_NAMES
 # names it, but a session gets only what logind has, and the registry left
 # it out without a word (sshusers64, m4-all-1's night test).
-uses files tmp init imaged net dev settings packages
+# init (login-followups-1): not init's own channel - a session's `init`
+# is the start channel bound to its group, from init.bind.remote below.
+uses files tmp imaged net dev settings packages
 # A user's session's names are made by the registry's GIVE (users-2), as
 # the console's log-in makes them.
 uses registry.give
@@ -22,6 +24,21 @@ uses registry.give
 # ring is unlocked, its Session with a password typed on the session's
 # terminal, and VolumeKey for the file service - as the console's log-in.
 uses keyring.admin
+# Each session over SSH a sealed group (login-followups-1), as the
+# console's: its own start channel, bound to the group on
+# "init.bind.remote" - logind's alone, never passed on, with a count of
+# its own so that sessions over SSH never take the console's - which
+# logind seals when the session ends, then the group is sealed and every
+# process in it ended. Each group is kept in the hold as "session.ID" for
+# the session's life, so a logind started again after a crash ends what
+# its sessions left running, and init does if it gives up on logind.
+uses init.bind.remote
+grant crashes read write
+grant hold send receive
+# Stopped (shutdown, `service stop logind`): every session over SSH ended
+# as when it hangs up - SIGTERM, then 2 s, then the group killed - within
+# this grace.
+stop after 5
 # "login.remote": in the registry, but only a program whose names list it
 # can reach it - the machine's sshd (sshd.service, sshd-4); no manifest
 # may list it (servicefile's tests check both).

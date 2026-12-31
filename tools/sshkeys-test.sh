@@ -9,6 +9,8 @@
 # The disk is a test disk made on the host with `mkfs --encrypt=users
 # --user-keys` as ann's (TFSTOOL_USER, TFSTOOL_PASSWORD_FILE: her slot
 # the first), as user-keys64-test's. TFSTOOL is the host's tfstool.
+# CSTAY (login-followups-1): libc/programs/cstay, put on as bin/cstay
+# (signed by the Makefile).
 #
 #   first   a fresh machine: the disk has no /etc/init/enabled, so no
 #           sshd (sshd-boot-1). ann's password unlocks the disk; useradd
@@ -33,8 +35,22 @@
 #             ssh -tt ann@         "Password for ann's files:" - a wrong
 #                                  one, then hers; her shell; cat x reads
 #                                  WORDS (tools/sshusers-drive.py) session 3
-#           ada logs in, `service disable sshd` (stopped now, off at
-#           boot), and powers off.
+#           ann logs in at the PC again (login-followups-1: each session
+#           over SSH a sealed group of its own), and from here:
+#             ssh ann@ cstay       a program that ignores SIGTERM and a
+#                                  child of it in a process group of its
+#                                  own, left running            session 4
+#           ann logs out at the PC: her ring stays unlocked - session 4
+#           holds it (keyd's Leave, not a lock) -
+#             ssh ann@ cat x       her sealed file read          session 5
+#             ssh ann@ 'cstay & sleep 3; echo started'
+#                                  sh exits with cstay still running:
+#                                  ended with it                 session 6
+#           then this host's ssh of session 4 is killed (a disconnect):
+#           logind ends everything session 4 started - cstay and its
+#           child too - and her ring locks, its last session gone.
+#           ada logs in: `ps` shows no cstay; `service disable sshd`
+#           (stopped now, off at boot), and powers off.
 #   third   ada's log-in opens the disk; init reads /etc/init/enabled:
 #           no sshd is started, nothing listens; `service status sshd`
 #           says it is stopped and off at boot; poweroff.
@@ -46,6 +62,7 @@ set -u
 IMAGE=$1
 DISK=$2
 LOG=$3
+CSTAY=${4:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 SCRIPTS=$ROOT/kernel/kernel64/scripts
@@ -61,6 +78,8 @@ for tool in ssh ssh-keygen; do
     command -v "$tool" > /dev/null 2>&1 || { echo "sshkeys-test: no $tool on this host: skipped"; exit 0; }
 done
 [ -f "$DISK" ] || fail "no test disk at $DISK"
+[ -f "$CSTAY" ] || fail "no cstay to put on the disk (the fourth argument)"
+"$TFSTOOL" put "$DISK" bin/cstay "$CSTAY" > /dev/null || fail "cannot put cstay on the disk"
 
 keys() {
     python3 -I "$SCRIPTS/key-names.py" "$1" || fail "no keys for: $1"
@@ -154,6 +173,35 @@ until_said() {
     python3 -I "$HERE/sshusers-drive.py" "$WORK/pty.out" ann --password "$WRONG" "$ANN" --read x "$WORDS" \
         ssh -tt $OPTIONS -i "$WORK/ann" ann@127.0.0.1
     echo $? > "$WORK/pty.code"
+    # 4 (login-followups-1): cstay left running over SSH, its ssh in the
+    # background, while ann is at the PC again.
+    until_said '^ann-again$' 600 || exit 1
+    # shellcheck disable=SC2086
+    ssh $OPTIONS -i "$WORK/ann" ann@127.0.0.1 /bin/cstay < /dev/null > "$WORK/stay.out" 2> "$WORK/stay.err" &
+    stay=$!
+    waited=0
+    until grep -aq '^cstay: child [0-9]* stays' "$WORK/stay.out" 2>/dev/null; do
+        [ $waited -ge 240 ] && exit 1
+        sleep 0.5
+        waited=$((waited + 1))
+    done
+    touch "$WORK/staying"
+    # 5: ann logged out at the PC (her second session there ended): her
+    # ring still unlocked for session 4, so a command reads her file.
+    waited=0
+    until [ "$(tr -d '\r' < "$LOG.second" | grep -ac "^\[login\] user 1001's session: every process of it ended$")" -ge 2 ]; do
+        [ $waited -ge 600 ] && exit 1
+        sleep 0.5
+        waited=$((waited + 1))
+    done
+    login held 'cat x'
+    # 6: sh exits, cstay still running in the background: ended with it
+    # (while session 4 still holds her ring: her files are keyed).
+    login exited 'cstay & sleep 3; echo started'
+    # Session 4's connection dropped: everything of it ended.
+    kill "$stay"
+    wait "$stay" 2> /dev/null
+    until_said "^\[logind\] user 1001's session 4: every process of it ended$" 600 || exit 1
     touch "$WORK/done"
 ) &
 peer=$!
@@ -164,8 +212,11 @@ see~~:ring,is,locked:,waiting \
 $(line "echo $RING > ring") $(line 'keyring unlock < ring') see~~:keyring:,unlocked $(line 'rm ring') \
 see~~:listening,on,port,22,for $(keys 'exit') ret \
 $(logs_in ann $ANN) $SESSION $(line "echo $WORDS > /home/ann/x") $(line 'echo ann-at-the-pc') \
-see~~:session,1,ended $(keys 'exit') ret \
-see~~:session,3,ended $(logs_in ada $ADA) $SESSION $(line 'service disable sshd') see~~:off,at,every,boot \
+see~~:session,1:,every,process,of,it,ended $(keys 'exit') ret \
+see~~:session,3,ended $(logs_in ann $ANN) $SESSION $(line 'echo ann-again') \
+see~~:session,4:,in,a,sealed,group pause pause pause $(keys 'exit') ret \
+see~~:session,4:,every,process,of,it,ended \
+$(logs_in ada $ADA) $SESSION $(line 'echo ada-looks') $(line 'ps') $(line 'service disable sshd') see~~:off,at,every,boot \
 $(keys 'poweroff') ret" \
     "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG.second" 400 > /dev/null 2> "$LOG.second.err"
 waited=0
@@ -209,6 +260,33 @@ fi
 has "$LOG.second" "^\[logind\] user 1001's password: wrong" "logind did not log the wrong password"
 has "$LOG.second" "^\[logind\] user 1001's key ring unlocked by the password typed" "ann's ring was not unlocked by her password over SSH"
 has "$LOG.second" "^\[logind\] user 1001's session 3 ended" "logind did not end ann's shell"
+# 4-6 (login-followups-1): each session over SSH a sealed group.
+[ -f "$WORK/staying" ] || fail "cstay did not start over SSH (session 4): $(head -c 300 "$WORK/stay.err")"
+has "$LOG.second" "^\[logind\] user 1001's session 4: in a sealed group of its own$" "logind did not start session 4 in a sealed group"
+# ann's second log-out at the PC let go of her ring, which stayed
+# unlocked: session 4 held it.
+SECOND=$(text "$LOG.second" | sed -n '/^ann-again$/,$p')
+echo "$SECOND" | grep -aEq "^\[login\] user 1001's key ring let go of: logging off" || fail "ann's log-out at the PC did not let go of her ring"
+echo "$SECOND" | sed -n "/^\[login\] user 1001's key ring let go of/,/^\[logind\] user 1001 from .*session 5/p" | grep -aq "^\[keyd\] user 1001's ring locked" \
+    && fail "ann's ring was locked when she logged out at the PC, while session 4 over SSH held it"
+code held 0 "ann's command after her log-out at the PC, with session 4 open, did not run"
+grep -aEq "^$WORDS\$" "$WORK/held.out" || fail "ann's sealed file was not read while session 4 held her ring: $(head -c 300 "$WORK/held.err")"
+# Session 4 dropped: sealed, SIGTERM, then everything killed - cstay,
+# which ignores it, and its child in a process group of its own.
+echo "$SECOND" | grep -aEq "^\[logind\] user 1001's session 4: ending every process of it \(its connection went\)$" || fail "logind did not end session 4 when its connection went"
+echo "$SECOND" | grep -aEq "^\[logind\] user 1001's key ring let go of by session 4" || fail "session 4 did not let go of ann's ring"
+echo "$SECOND" | grep -aEq "^\[keyd\] user 1001's ring locked: their last session let go of it" || fail "ann's ring was not locked when her last session (4, over SSH) ended"
+echo "$SECOND" | grep -aEq 'still counted after they were killed' && fail "a process of a session over SSH outlived its kill"
+# 6: sh exited with cstay in the background: both ended.
+code exited 0 "the session whose sh left cstay running did not end with status 0"
+grep -aq '^started$' "$WORK/exited.out" || fail "session 6's command did not run: $(head -c 300 "$WORK/exited.err")"
+echo "$SECOND" | grep -aEq "^\[logind\] user 1001's session 6: ending every process of it \(its program ended\)$" || fail "logind did not end what session 6 left running"
+# ada's ps: nothing of ann's sessions runs on.
+ADAS=$(echo "$SECOND" | sed -n '/^ada-looks$/,$p')
+[ -n "$ADAS" ] || fail "ada did not look (ps)"
+echo "$ADAS" | grep -aEq '^ *PID +NAME +STATE' || fail "ada's ps listed no processes (it could not look)"
+echo "$ADAS" | grep -aEq ' logind ' || fail "ada's ps did not list every process (no logind in it)"
+echo "$ADAS" | grep -aEq '\bcstay\b' && fail "cstay ran on after its session over SSH ended"
 
 # The third boot (sshd-boot-1): kept off - no sshd started, nothing on
 # port 22. ada's log-in opens the disk; init's read comes after it.
@@ -229,5 +307,5 @@ if "$TFSTOOL" get "$DISK" home/ann/x > "$WORK/host" 2>&1; then
     fail "the disk's own key opened ann's file"
 fi
 grep -aqF "$WORDS" "$WORK/host" && fail "ann's words came out with the disk's own key"
-echo "sshkeys: sshd off on a fresh disk, kept on by service enable (started at the next boot with no service start), kept off by service disable; ann's sealed home over SSH - read with her ring unlocked at the PC, LOCKED for a command once she logged out, her password asked over ssh -tt (a wrong one refused), then read; sshd waited for the system ring, then listened on port 22 with keyd's host key"
+echo "sshkeys: sshd off on a fresh disk, kept on by service enable (started at the next boot with no service start), kept off by service disable; ann's sealed home over SSH - read with her ring unlocked at the PC, LOCKED for a command once she logged out, her password asked over ssh -tt (a wrong one refused), then read; sshd waited for the system ring, then listened on port 22 with keyd's host key; each session over SSH a sealed group - cstay and its child ended with their session's connection, cstay left by an exiting sh ended with it, ann's ring kept unlocked by her open session over SSH after her log-out at the PC and locked when it ended"
 exit 0

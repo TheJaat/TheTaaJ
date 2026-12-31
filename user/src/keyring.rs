@@ -335,6 +335,15 @@ impl Keyring {
         ask(self.channel, &message[..length], None).map(|_| ())
     }
 
+    /// On a user's session channel (login-followups-1): the session is
+    /// over. keyd closes this session channel - every copy of it - and
+    /// locks the ring if it was the user's last session.
+    pub fn leave(&self) -> Result<(), KeyError> {
+        let mut message = [0u8; 4];
+        let length = protocol::Leave.encode(&mut message).unwrap_or(1);
+        ask(self.channel, &message[..length], None).map(|_| ())
+    }
+
     /// keyring.admin's (k182-3): the unlocked system ring's master key
     /// kept a second time, sealed to the TPM's PCRs 0, 7 and 9.
     pub fn tpm_seal(&self) -> Result<(), KeyError> {

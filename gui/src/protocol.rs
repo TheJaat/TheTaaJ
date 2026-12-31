@@ -406,6 +406,52 @@ pub fn is_log_off(bytes: &[u8]) -> bool {
     bytes == [LOG_OFF]
 }
 
+/// On the checker, from the display (login-followups-1): kind 4, the
+/// user chose Shut down, or kind 5 Restart - the panel's menu, after its
+/// question. Nothing after the byte; not answered. The log-in logs the
+/// session off as for LOG_OFF (its windows asked to close first, the
+/// grace for unsaved work), then asks init to switch the machine off or
+/// restart it - with its own init.power, which no session holds.
+pub const SHUT_DOWN: u8 = 4;
+pub const RESTART: u8 = 5;
+
+/// What SHUT_DOWN or RESTART asks: `Some(true)` switched off,
+/// `Some(false)` restarted; None for anything else.
+pub fn power_asked(bytes: &[u8]) -> Option<bool> {
+    match bytes {
+        [SHUT_DOWN] => Some(true),
+        [RESTART] => Some(false),
+        _ => None,
+    }
+}
+
+/// On the checker, from the display (login-followups-1): kind 6, how
+/// many sessions over SSH are open - asked before the menu's question
+/// for Restart or Shut down, which ends them too. Nothing after the
+/// byte. Answered `[3, count u32 LE]` (`others_answer_encode`), u32::MAX
+/// if the log-in could not find out.
+pub const OTHERS: u8 = 6;
+
+/// True for OTHERS: the one byte.
+pub fn is_others(bytes: &[u8]) -> bool {
+    bytes == [OTHERS]
+}
+
+/// The log-in's answer to OTHERS: `[3, count u32 LE]`.
+pub fn others_answer_encode(count: u32, out: &mut [u8; 5]) -> usize {
+    out[0] = 3;
+    out[1..5].copy_from_slice(&count.to_le_bytes());
+    5
+}
+
+/// The answer to OTHERS read: None for anything else.
+pub fn others_answer_decode(bytes: &[u8]) -> Option<u32> {
+    match bytes {
+        [3, a, b, c, d] => Some(u32::from_le_bytes([*a, *b, *c, *d])),
+        _ => None,
+    }
+}
+
 /// On a session's hold, from the log-in (login-screen-1): the session is
 /// being logged off - every window opened through its door is asked to
 /// close, as its close box would (`Event::Close`), so that a program with
@@ -446,6 +492,10 @@ pub enum GreetOut<'a> {
     Busy { note: &'a str },
     /// `[4]`: the session is on - the log-in screen goes.
     Hide,
+    /// `[5, power (1 restart, 2 shut down), note...]` (login-followups-1):
+    /// the question before Restart or Shut down, the answer to POWER not
+    /// confirmed; `note` says what else it ends (sessions over SSH).
+    Confirm { power: crate::greeter::Power, note: &'a str },
 }
 
 impl<'a> GreetOut<'a> {
@@ -469,6 +519,7 @@ impl<'a> GreetOut<'a> {
             }
             GreetOut::Busy { note } => (&[3], note),
             GreetOut::Hide => (&[4], ""),
+            GreetOut::Confirm { power, note } => (if power == crate::greeter::Power::Restart { &[5, 1] } else { &[5, 2] }, note),
         };
         if note.len() > crate::greeter::NOTE_MAX || note.contains(['\n', '\r']) {
             return None;
@@ -488,6 +539,7 @@ impl<'a> GreetOut<'a> {
             [2, a, b, c, d, rest @ ..] => Some(GreetOut::Wait { ms: u32::from_le_bytes([*a, *b, *c, *d]), note: note(rest)? }),
             [3, rest @ ..] => Some(GreetOut::Busy { note: note(rest)? }),
             [4] => Some(GreetOut::Hide),
+            [5, power, rest @ ..] => Some(GreetOut::Confirm { power: crate::greeter::Power::from_code(*power)?, note: note(rest)? }),
             _ => None,
         }
     }
@@ -508,6 +560,11 @@ pub enum GreetIn<'a> {
     /// `[4]`: an ASK is on the screen and takes keys. Sent once per
     /// ASK, after it is drawn; the log-in says it is ready only then.
     Shown,
+    /// `[5, power (1 restart, 2 shut down), confirmed (0 or 1)]`
+    /// (login-followups-1): a power button chosen - not confirmed, the
+    /// log-in answers with its question (`GreetOut::Confirm`); confirmed,
+    /// it does it. Taken only while no session is on.
+    Power { power: crate::greeter::Power, confirmed: bool },
 }
 
 impl<'a> GreetIn<'a> {
@@ -521,6 +578,11 @@ impl<'a> GreetIn<'a> {
             GreetIn::Hello | GreetIn::Shown => {
                 *out.first_mut()? = if *self == GreetIn::Hello { 3 } else { 4 };
                 return Some(1);
+            }
+            GreetIn::Power { power, confirmed } => {
+                let out = out.get_mut(..3)?;
+                out.copy_from_slice(&[5, power.code(), u8::from(confirmed)]);
+                return Some(3);
             }
         };
         if typed.is_empty() || typed.len() > crate::greeter::TYPED_MAX {
@@ -539,6 +601,7 @@ impl<'a> GreetIn<'a> {
             [2, typed @ ..] if fits(typed) => Some(GreetIn::Password(typed)),
             [3] => Some(GreetIn::Hello),
             [4] => Some(GreetIn::Shown),
+            [5, power, confirmed @ (0 | 1)] => Some(GreetIn::Power { power: crate::greeter::Power::from_code(*power)?, confirmed: *confirmed == 1 }),
             _ => None,
         }
     }
@@ -1836,6 +1899,8 @@ mod tests {
             GreetOut::Wait { ms: 0, note: "" },
             GreetOut::Busy { note: "Checking..." },
             GreetOut::Hide,
+            GreetOut::Confirm { power: crate::greeter::Power::ShutDown, note: "1 session over SSH is ended too." },
+            GreetOut::Confirm { power: crate::greeter::Power::Restart, note: "" },
         ] {
             let n = message.encode(&mut out).expect("fits");
             assert_eq!(GreetOut::decode(&out[..n]), Some(message), "{message:?}");
@@ -1854,13 +1919,38 @@ mod tests {
         assert_eq!(GreetOut::decode(&[3, b'a', b'\n']), None, "one line");
         assert_eq!(GreetOut::decode(&[]), None);
         let mut out = [0u8; GreetIn::MAX];
-        for message in [GreetIn::Name(b"bob"), GreetIn::Password(b"pw"), GreetIn::Hello, GreetIn::Shown, GreetIn::Password(&[b'p'; TYPED_MAX])] {
+        assert_eq!(GreetOut::decode(&[5, 3]), None, "no such power button");
+        assert_eq!(GreetOut::decode(&[5]), None);
+        use crate::greeter::Power;
+        for message in [
+            GreetIn::Name(b"bob"),
+            GreetIn::Password(b"pw"),
+            GreetIn::Hello,
+            GreetIn::Shown,
+            GreetIn::Password(&[b'p'; TYPED_MAX]),
+            GreetIn::Power { power: Power::Restart, confirmed: false },
+            GreetIn::Power { power: Power::ShutDown, confirmed: true },
+        ] {
             let n = message.encode(&mut out).expect("fits");
             assert_eq!(GreetIn::decode(&out[..n]), Some(message));
         }
         assert_eq!(GreetIn::Name(b"").encode(&mut out), None, "nothing typed is not sent");
         assert_eq!(GreetIn::Password(&[b'p'; TYPED_MAX + 1]).encode(&mut out), None);
         assert_eq!(GreetIn::decode(&[1]), None);
+        assert_eq!(GreetIn::decode(&[5, 2, 2]), None, "confirmed is 0 or 1");
+        assert_eq!(GreetIn::decode(&[5, 0, 1]), None, "no such power button");
+        assert_eq!(GreetIn::decode(&[5, 2]), None);
+        assert_eq!(GreetIn::decode(&[5, 2, 1, 0]), None);
+        // On the checker (login-followups-1): Shut down, Restart, OTHERS
+        // and its answer - each apart from the lock's messages.
+        assert_eq!((power_asked(&[SHUT_DOWN]), power_asked(&[RESTART]), power_asked(&[LOG_OFF]), power_asked(&[SHUT_DOWN, 0])), (Some(true), Some(false), None, None));
+        assert!(is_others(&[OTHERS]) && !is_others(&[OTHERS, 0]));
+        assert!(![1, CHECK_LOCKED, LOG_OFF].contains(&SHUT_DOWN) && ![1, CHECK_LOCKED, LOG_OFF, SHUT_DOWN].contains(&RESTART) && ![1, CHECK_LOCKED, LOG_OFF, SHUT_DOWN, RESTART].contains(&OTHERS));
+        let mut five = [0u8; 5];
+        let n = others_answer_encode(7, &mut five);
+        assert_eq!(others_answer_decode(&five[..n]), Some(7));
+        assert_eq!(check_answer_decode(&five[..n]), None, "never taken for a check's answer");
+        assert_eq!(others_answer_decode(&[3, 0, 0]), None);
         assert_eq!(GreetIn::decode(&[2]), None);
         assert_eq!(GreetIn::decode(&[3, 0]), None);
         assert_eq!(GreetIn::decode(&[4, 0]), None);

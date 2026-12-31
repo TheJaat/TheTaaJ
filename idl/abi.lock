@@ -1082,3 +1082,43 @@ power 2 SuspendAbility reply can:u8
 window 1 DeskPicture reply kind:u8 width:u32 height:u32 fit:u8 &memory
 display 1 Forget 35 &answer
 display 1 Forgotten reply kind:u8 done:u8
+keyring 16 Version 0 version:u16 &answer
+keyring 16 Ping 1 &answer
+keyring 16 Make 2 kind:u8 name:text &answer &key
+keyring 16 Open 3 name:text &answer &key
+keyring 16 List 4 &answer
+keyring 16 Forget 5 name:text &answer
+keyring 16 Unlock 6 passphrase:bytes &answer
+keyring 16 Lock 7 &answer
+keyring 16 State 8 &answer
+keyring 16 Hibernate 9 salt:bytes8 &answer
+keyring 16 HibernateUser 31 salt:bytes8 user:u32 &answer
+keyring 16 WaitUser 32 user:u32 &answer
+keyring 16 Seal 16 aad:bytes8 data:bytes &answer
+keyring 16 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 16 Sign 18 data:bytes &answer
+keyring 16 Public 19 &answer
+keyring 16 Derive 20 kind:u8 context:bytes &answer &key
+keyring 16 Describe 21 &answer
+keyring 16 SignBlock 22 context:text8 digest:bytes &answer
+keyring 16 Import 23 kind:u8 name:text8 secret:bytes &answer
+keyring 16 Session 25 user:u32 password:bytes &answer &ring
+keyring 16 Rewrap 26 user:u32 password:bytes &answer
+keyring 16 Retire 27 user:u32 &answer
+keyring 16 TpmSeal 28 &answer
+keyring 16 TpmForget 29 &answer
+keyring 16 TpmUnlock 30 &answer
+keyring 16 VolumeKey 33 user:u32 volume:bytes8 &answer
+keyring 16 WrapVolume 34 volume:bytes8 master:bytes8 &answer
+keyring 16 UnwrapVolume 35 volume:bytes8 wrapped:bytes8 &answer
+keyring 16 Join 36 user:u32 &answer &ring
+keyring 16 Fresh 37 h:bytes &answer
+keyring 16 SignMemory 38 length:u64 &answer &memory
+keyring 16 TpmNext 39 kernel:bytes &answer
+keyring 16 KernelUp 40 slot:u8 kernel:bytes &answer
+keyring 16 KernelBack 41 slot:u8 kernel:bytes &answer
+keyring 16 TpmForgetNext 42 &answer
+keyring 16 KernelSettle 43 slot:u8 kernel:bytes &answer
+keyring 16 Leave 44 &answer
+keyring 16 WaitUnlocked 24 name:text8 &answer
+keyring 16 Answer reply status:u8 data:bytes

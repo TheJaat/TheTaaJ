@@ -218,6 +218,19 @@ pub struct Layout {
     pub no: Rect,
 }
 
+/// What the question before Restart or Shut down says of `count`
+/// sessions over SSH, which it ends too (login-followups-1): nothing for
+/// none; u32::MAX, not known, says they end too. The log-in screen's
+/// question says the same.
+pub fn others_said(count: u32) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some(String::from("1 session over SSH ends too.")),
+        u32::MAX => Some(String::from("Sessions over SSH end too.")),
+        n => Some(format!("{n} sessions over SSH end too.")),
+    }
+}
+
 /// "Are you sure?" before Restart or Shut down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Confirm {
@@ -227,13 +240,43 @@ pub struct Confirm {
     /// How many of them said their work is not saved (login-screen-1,
     /// `protocol::Request::Unsaved`).
     pub unsaved: usize,
+    /// How many sessions over SSH are open (login-followups-1), which
+    /// Restart and Shut down end too: the log-in's answer to OTHERS;
+    /// u32::MAX if it could not say; None if not asked (Log off ends only
+    /// this session).
+    pub others: Option<u32>,
     /// Whether the action's button has the focus (else Cancel's).
     yes: bool,
 }
 
 impl Confirm {
     pub fn new(power: Power, windows: usize) -> Confirm {
-        Confirm { power, windows, unsaved: 0, yes: true }
+        Confirm { power, windows, unsaved: 0, others: None, yes: true }
+    }
+
+    /// The same, with `others` sessions over SSH open (u32::MAX: not
+    /// known), which it ends too.
+    pub fn with_others(mut self, others: u32) -> Confirm {
+        self.others = Some(others);
+        self
+    }
+
+    /// What it says of the sessions over SSH it ends, if anything: none
+    /// open, or not asked, says nothing.
+    pub fn others_line(&self) -> Option<String> {
+        others_said(self.others?)
+    }
+
+    /// The windows as one short line, beside the line of the sessions
+    /// over SSH (`detail_lines`).
+    fn windows_short(&self) -> String {
+        match (self.windows, self.unsaved) {
+            (0, _) => String::from("No windows are open."),
+            (1, 1) => String::from("1 window open, unsaved."),
+            (1, _) => String::from("1 window is open."),
+            (n, 0) => format!("{n} windows are open."),
+            (n, m) => format!("{n} windows open, {m} unsaved."),
+        }
     }
 
     /// The same, with `unsaved` of the windows holding unsaved work
@@ -271,7 +314,13 @@ impl Confirm {
 
     /// The detail as the box shows it: a line or two, split after its
     /// colon - one line is too long for the box in the pixel font.
+    ///
+    /// With sessions over SSH to end (login-followups-1): the windows on
+    /// the first line, shorter, and those sessions on the second.
     pub fn detail_lines(&self) -> (String, Option<String>) {
+        if let Some(others) = self.others_line() {
+            return (self.windows_short(), Some(others));
+        }
         let detail = self.detail();
         match detail.split_once(": ") {
             Some((first, rest)) => (format!("{first}:"), Some(String::from(rest))),
@@ -286,7 +335,10 @@ impl Confirm {
 
     /// What the screen reader says as it comes up.
     pub fn spoken(&self) -> String {
-        format!("{} {} Enter: {}. Escape: cancel.", self.title(), self.detail(), self.action().to_ascii_lowercase())
+        match self.others_line() {
+            Some(others) => format!("{} {} {others} Enter: {}. Escape: cancel.", self.title(), self.detail(), self.action().to_ascii_lowercase()),
+            None => format!("{} {} Enter: {}. Escape: cancel.", self.title(), self.detail(), self.action().to_ascii_lowercase()),
+        }
     }
 
     /// What the screen reader says of the focused button.
@@ -480,11 +532,18 @@ mod tests {
             let mut chrome = crate::look::Chrome::new(face);
             for power in [Power::LogOff, Power::Restart, Power::ShutDown] {
                 for (windows, unsaved) in [(0, 0), (1, 0), (1, 1), (2, 0), (2, 1), (16, 16), (999, 999)] {
-                    let ask = Confirm::new(power, windows).with_unsaved(unsaved);
-                    let (first, second) = ask.detail_lines();
-                    for line in [ask.title(), first.as_str(), second.as_deref().unwrap_or("")] {
-                        assert!(chrome.width(line) <= room, "{line:?} {face:?}");
+                    for others in [None, Some(0), Some(1), Some(999), Some(u32::MAX)] {
+                        let ask = Confirm::new(power, windows).with_unsaved(unsaved);
+                        let ask = match others {
+                            Some(n) => ask.with_others(n),
+                            None => ask,
+                        };
+                        let (first, second) = ask.detail_lines();
+                        for line in [ask.title(), first.as_str(), second.as_deref().unwrap_or("")] {
+                            assert!(chrome.width(line) <= room, "{line:?} {face:?}");
+                        }
                     }
+                    let ask = Confirm::new(power, windows).with_unsaved(unsaved);
                     assert!(chrome.width(ask.action()) + 12 <= BUTTON_WIDTH, "{:?} {face:?}", ask.action());
                 }
             }
@@ -496,6 +555,15 @@ mod tests {
         assert_eq!(Confirm::new(Power::LogOff, 1).with_unsaved(1).detail(), "1 window is open: it has unsaved work.");
         assert_eq!(Confirm::new(Power::LogOff, 1).with_unsaved(5).unsaved, 1, "never more than are open");
         assert_eq!(off.action(), "Log off");
+        // Sessions over SSH (login-followups-1): said on the second line,
+        // the windows shortened on the first; none open says nothing.
+        let down = Confirm::new(Power::ShutDown, 2).with_unsaved(1).with_others(2);
+        assert_eq!(down.detail_lines(), (String::from("2 windows open, 1 unsaved."), Some(String::from("2 sessions over SSH end too."))));
+        assert!(down.spoken().contains("2 sessions over SSH end too. Enter: shut down"), "{}", down.spoken());
+        assert_eq!(Confirm::new(Power::Restart, 0).with_others(1).detail_lines(), (String::from("No windows are open."), Some(String::from("1 session over SSH ends too."))));
+        assert_eq!(Confirm::new(Power::Restart, 3).with_others(0).detail_lines(), Confirm::new(Power::Restart, 3).detail_lines());
+        assert_eq!(Confirm::new(Power::Restart, 1).with_others(u32::MAX).others_line().as_deref(), Some("Sessions over SSH end too."));
+        assert_eq!(Confirm::new(Power::Restart, 1).others_line(), None, "not asked: nothing said");
         assert!(ask.spoken().contains("Enter: shut down") && ask.spoken().contains("Escape: cancel"));
         // The action has the focus: Enter does it.
         assert!(ask.yes_focused());

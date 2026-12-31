@@ -18,13 +18,24 @@
 //!                                                 if it was not sent): busy
 //!   busy/waiting: no key does anything; the log-in's next `ask` ends it
 //!   hide: the session is on - every byte typed wiped
+//!
+//!   Restart, Shut down (login-followups-1): two buttons after the fields
+//!     ─Enter─▶ POWER asked of the log-in ─▶ its CONFIRM: the question
+//!     (and how many sessions over SSH it ends) ─Enter─▶ POWER,
+//!     confirmed: busy. Escape: the button again
 //! ```
 //!
-//! Keyboard only: Tab and Shift+Tab move between the fields (with two,
-//! they are the same move), Enter goes on,
+//! Keyboard only: Tab moves on - the name, the password, Restart, Shut
+//! down, and round - and Shift+Tab back; Enter goes on,
 //! Escape empties the field, Backspace deletes. What is typed is kept in
 //! room taken once, so it never moves and leaves no copy behind, and is
 //! wiped (zeros written) whenever it is let go of.
+//!
+//! The buttons are GDM's and the Windows logon's: anyone at the keyboard
+//! may restart or switch off the machine before logging in, as they may
+//! with its power button. The display only asks: the log-in, which holds
+//! init.power, words the question - only it can ask init how many
+//! sessions over SSH would end - and does it.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -39,12 +50,66 @@ pub const NOTE_MAX: usize = 200;
 /// ms - Argon2id at 64 MiB, or an encrypted disk's unlock in the file
 /// service, some seconds under emulation (as `trusted::CHECK_PATIENCE_MS`).
 pub const ANSWER_PATIENCE_MS: u64 = 90_000;
+/// How long after the question for Restart or Shut down comes up Enter is
+/// not taken as its answer (login-followups-1): the Enter that asked it,
+/// held, repeats - and must never answer it too. A fresh press after it
+/// does.
+pub const CONFIRM_SETTLE_MS: u64 = 500;
 
 /// Which field takes the keys.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
     Name,
     Password,
+}
+
+/// The log-in screen's power buttons (login-followups-1), in their order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Power {
+    Restart,
+    ShutDown,
+}
+
+impl Power {
+    /// Its button's label, and what the screen reader says of it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Power::Restart => "Restart",
+            Power::ShutDown => "Shut down",
+        }
+    }
+
+    /// The question before it.
+    pub fn question(self) -> &'static str {
+        match self {
+            Power::Restart => "Restart the computer?",
+            Power::ShutDown => "Shut down the computer?",
+        }
+    }
+
+    /// What is shown while it is done.
+    pub fn busy(self) -> &'static str {
+        match self {
+            Power::Restart => "Restarting...",
+            Power::ShutDown => "Shutting down...",
+        }
+    }
+
+    /// Its byte in the messages: 1 restart, 2 shut down.
+    pub fn code(self) -> u8 {
+        match self {
+            Power::Restart => 1,
+            Power::ShutDown => 2,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Power> {
+        match code {
+            1 => Some(Power::Restart),
+            2 => Some(Power::ShutDown),
+            _ => None,
+        }
+    }
 }
 
 /// What the greeter shows.
@@ -60,6 +125,9 @@ pub enum State {
     /// `since` is when, for `ANSWER_PATIENCE_MS`; None when the log-in
     /// itself said busy (it says when it is done).
     Busy { since: Option<u64> },
+    /// The log-in's question before `power` (login-followups-1): Enter
+    /// does it, Escape goes back to its button.
+    Confirming { power: Power },
 }
 
 /// What a key or a message did, for the server to draw, say and send.
@@ -83,6 +151,11 @@ pub enum Outcome {
     Shown,
     /// It went: the windows.
     Gone,
+    /// Enter on a power button (login-followups-1): POWER, not
+    /// confirmed, to the log-in, which answers with its question.
+    PowerAsked(Power),
+    /// Enter at the question: POWER, confirmed, to the log-in.
+    PowerChosen(Power),
 }
 
 /// The greeter's state.
@@ -94,6 +167,12 @@ pub struct Greeter {
     password: Vec<u8>,
     /// What the log-in said under the fields.
     note: String,
+    /// The power button with the focus (login-followups-1), if one has;
+    /// else `field` takes the keys.
+    button: Option<Power>,
+    /// When the question for Restart or Shut down came up (ms): Enter is
+    /// not its answer before CONFIRM_SETTLE_MS more.
+    confirm_at: u64,
 }
 
 /// Zeros over every byte `bytes` holds, then empty: written so that the
@@ -124,7 +203,12 @@ impl Default for Greeter {
 
 impl Greeter {
     pub fn new() -> Greeter {
-        Greeter { state: State::Hidden, field: Field::Name, name: Vec::with_capacity(TYPED_MAX), password: Vec::with_capacity(TYPED_MAX), note: String::new() }
+        Greeter { state: State::Hidden, field: Field::Name, name: Vec::with_capacity(TYPED_MAX), password: Vec::with_capacity(TYPED_MAX), note: String::new(), button: None, confirm_at: 0 }
+    }
+
+    /// The power button with the focus, if one has it (login-followups-1).
+    pub fn button(&self) -> Option<Power> {
+        self.button
     }
 
     pub fn state(&self) -> State {
@@ -165,7 +249,8 @@ impl Greeter {
     ///
     /// A field that is taking keys already is not emptied (the log-in's
     /// answer to a display started again, or to SHOWN, may come while
-    /// someone types): what is being typed into it is kept.
+    /// someone types): what is being typed into it is kept - and so is
+    /// the focus on a power button reached from it by Tab.
     pub fn ask(&mut self, field: Field, note: &str) -> Outcome {
         let typing = self.state == State::Asking && self.field == field;
         let outcome = self.appear();
@@ -173,6 +258,9 @@ impl Greeter {
             _ if typing => {}
             Field::Name => self.wipe_both(),
             Field::Password => wipe(&mut self.password),
+        }
+        if !typing {
+            self.button = None;
         }
         self.field = field;
         self.note = note_of(note);
@@ -187,6 +275,7 @@ impl Greeter {
         let outcome = self.appear();
         self.wipe_both();
         self.field = Field::Name;
+        self.button = None;
         self.note = note_of(note);
         self.state = State::Waiting { until: now.saturating_add(ms) };
         outcome
@@ -198,6 +287,7 @@ impl Greeter {
     pub fn busy(&mut self, note: &str) -> Outcome {
         let outcome = self.appear();
         self.wipe_both();
+        self.button = None;
         self.note = note_of(note);
         self.state = State::Busy { since: None };
         outcome
@@ -208,6 +298,7 @@ impl Greeter {
         self.wipe_both();
         self.note.clear();
         self.field = Field::Name;
+        self.button = None;
         match core::mem::replace(&mut self.state, State::Hidden) {
             State::Hidden => Outcome::Nothing,
             _ => Outcome::Gone,
@@ -216,13 +307,56 @@ impl Greeter {
 
     /// Ctrl+Alt+Delete over it: what was typed is forgotten, the name
     /// field takes the keys. There is nothing behind it to go back to.
+    /// The question before Restart or Shut down is put away too.
     pub fn attention(&mut self) -> Outcome {
-        if self.state != State::Asking {
+        if !matches!(self.state, State::Asking | State::Confirming { .. }) {
             return Outcome::Nothing;
         }
         self.wipe_both();
         self.field = Field::Name;
+        self.button = None;
+        if matches!(self.state, State::Confirming { .. }) {
+            self.note.clear();
+        }
+        self.state = State::Asking;
         Outcome::Changed
+    }
+
+    /// The log-in's question before `power` (login-followups-1), its
+    /// answer to POWER not confirmed: `note` says what it ends (sessions
+    /// over SSH). Taken only while that button has the focus - a question
+    /// that comes after the focus moved on is dropped.
+    pub fn confirm(&mut self, power: Power, note: &str, now: u64) -> Outcome {
+        if self.state != State::Asking || self.button != Some(power) {
+            return Outcome::Nothing;
+        }
+        self.confirm_at = now;
+        self.note = note_of(note);
+        self.state = State::Confirming { power };
+        Outcome::Changed
+    }
+
+    /// Tab (`back`: Shift+Tab): the focus to the next stop - the name,
+    /// the password, Restart, Shut down, and round - or the one before.
+    pub fn tab(&mut self, back: bool) -> Outcome {
+        if self.state != State::Asking {
+            return Outcome::Nothing;
+        }
+        // The stops in order: 0 name, 1 password, 2 Restart, 3 Shut down.
+        let at = match (self.button, self.field) {
+            (Some(Power::Restart), _) => 2,
+            (Some(Power::ShutDown), _) => 3,
+            (None, Field::Name) => 0,
+            (None, Field::Password) => 1,
+        };
+        let next = if back { (at + 3) % 4 } else { (at + 1) % 4 };
+        match next {
+            0 => (self.button, self.field) = (None, Field::Name),
+            1 => (self.button, self.field) = (None, Field::Password),
+            2 => self.button = Some(Power::Restart),
+            _ => self.button = Some(Power::ShutDown),
+        }
+        Outcome::Moved
     }
 
     /// The seconds left of a wait, if one is on at `now` (ms).
@@ -263,17 +397,40 @@ impl Greeter {
     /// (ms). With two fields, Tab and Shift+Tab are the same move: the
     /// caller passes either as Tab.
     pub fn key(&mut self, byte: u8, now: u64) -> Outcome {
+        // The question before Restart or Shut down: Enter does it, Escape
+        // puts it away; nothing else.
+        if let State::Confirming { power } = self.state {
+            return match byte {
+                // Too soon: the asking Enter's own repeat, not an answer.
+                b'\n' | b'\r' if now < self.confirm_at.saturating_add(CONFIRM_SETTLE_MS) => Outcome::Nothing,
+                b'\n' | b'\r' => {
+                    self.state = State::Busy { since: Some(now) };
+                    self.note = String::from(power.busy());
+                    self.button = None;
+                    Outcome::PowerChosen(power)
+                }
+                0x1B => {
+                    self.state = State::Asking;
+                    self.note.clear();
+                    Outcome::Changed
+                }
+                _ => Outcome::Nothing,
+            };
+        }
         if self.state != State::Asking {
             return Outcome::Nothing;
         }
+        // A power button with the focus: Enter asks the log-in, Tab moves
+        // on, and nothing else does anything (nothing is typed into it).
+        if let Some(power) = self.button {
+            return match byte {
+                b'\t' => self.tab(false),
+                b'\n' | b'\r' => Outcome::PowerAsked(power),
+                _ => Outcome::Nothing,
+            };
+        }
         match byte {
-            b'\t' => {
-                self.field = match self.field {
-                    Field::Name => Field::Password,
-                    Field::Password => Field::Name,
-                };
-                Outcome::Moved
-            }
+            b'\t' => self.tab(false),
             0x1B => {
                 let typed = self.typed_mut();
                 if typed.is_empty() {
@@ -323,7 +480,7 @@ impl Greeter {
         if let &[byte] = text {
             return self.key(byte, now);
         }
-        if self.state != State::Asking {
+        if self.state != State::Asking || self.button.is_some() {
             return Outcome::Nothing;
         }
         let one_character = core::str::from_utf8(text).is_ok_and(|t| t.chars().count() == 1 && !t.chars().any(char::is_control));
@@ -391,8 +548,10 @@ impl Greeter {
     }
 
     /// The lines the greeter shows, top to bottom: its heading; the two
-    /// fields (with a mark at the one taking keys) - or, waiting or busy,
-    /// none; the note; and the countdown of a wait at `now`.
+    /// fields (with a mark at the one taking keys) and the power buttons
+    /// (the focused one in brackets) - or, waiting or busy, none; or the
+    /// question before Restart or Shut down; the note; and the countdown
+    /// of a wait at `now`.
     pub fn lines(&self, now: u64) -> Vec<String> {
         let mut lines = Vec::new();
         if self.state == State::Hidden {
@@ -400,13 +559,22 @@ impl Greeter {
         }
         lines.push(String::from("Log in to TheTaaJ"));
         if self.state == State::Asking {
-            let mark = |field: Field| if self.field == field { "> " } else { "  " };
-            let caret = |field: Field| if self.field == field { "_" } else { "" };
+            let on = |field: Field| self.button.is_none() && self.field == field;
+            let mark = |field: Field| if on(field) { "> " } else { "  " };
+            let caret = |field: Field| if on(field) { "_" } else { "" };
             lines.push(alloc::format!("{}Name:     {}{}", mark(Field::Name), self.name_shown(), caret(Field::Name)));
             lines.push(alloc::format!("{}Password: {}{}", mark(Field::Password), self.password_shown(), caret(Field::Password)));
+            let button = |power: Power| if self.button == Some(power) { alloc::format!("[ {} ]", power.name()) } else { alloc::format!("  {}  ", power.name()) };
+            lines.push(alloc::format!("{}   {}", button(Power::Restart), button(Power::ShutDown)));
+        }
+        if let State::Confirming { power } = self.state {
+            lines.push(String::from(power.question()));
         }
         if !self.note.is_empty() {
             lines.push(self.note.clone());
+        }
+        if let State::Confirming { power } = self.state {
+            lines.push(alloc::format!("Enter: {}. Escape: cancel.", power.name().to_ascii_lowercase()));
         }
         if let Some(left) = self.waiting(now) {
             lines.push(alloc::format!("Try again in {} s.", left.div_ceil(1000)));
@@ -434,14 +602,34 @@ impl Greeter {
         let mut said = String::new();
         let mut add = |text: &str| {
             if !text.is_empty() {
-                if !said.is_empty() {
+                if said.ends_with(['.', '?', '!']) {
+                    said.push(' ');
+                } else if !said.is_empty() {
                     said.push_str(". ");
                 }
                 said.push_str(text);
             }
         };
+        if let State::Confirming { power } = self.state {
+            // The question came.
+            if outcome == Outcome::Changed {
+                add(power.question());
+                add(&self.note);
+                add(&alloc::format!("Enter: {}. Escape: cancel", power.name().to_ascii_lowercase()));
+            }
+            return said;
+        }
         match outcome {
-            Outcome::Nothing => {}
+            Outcome::Nothing | Outcome::PowerAsked(_) => {}
+            Outcome::PowerChosen(power) => add(power.busy()),
+            Outcome::Moved if self.state == State::Asking && self.button.is_some() => {
+                add(&alloc::format!("{} button", self.button.map_or("", Power::name)));
+            }
+            // Escape at the question: back at its button.
+            Outcome::Changed if self.state == State::Asking && self.button.is_some() => {
+                add("cancelled");
+                add(&alloc::format!("{} button", self.button.map_or("", Power::name)));
+            }
             Outcome::Shown => {
                 add("Log in to TheTaaJ");
                 if self.state == State::Asking {
@@ -732,5 +920,98 @@ mod tests {
         let lines = g.lines(0);
         assert_eq!(lines[1], "  Name:     ann");
         assert_eq!(lines[2], "> Password: **_");
+    }
+
+    #[test]
+    fn tab_reaches_the_power_buttons_and_back() {
+        let mut g = Greeter::new();
+        g.ask(Field::Name, "");
+        typed(&mut g, "bob");
+        assert_eq!(g.tab(false), Outcome::Moved);
+        assert_eq!((g.button(), g.field()), (None, Field::Password));
+        assert_eq!(g.key(b'\t', 0), Outcome::Moved);
+        assert_eq!(g.button(), Some(Power::Restart));
+        assert_eq!(g.spoken(Outcome::Moved, None, false), "Restart button");
+        assert_eq!(g.tab(false), Outcome::Moved);
+        assert_eq!(g.button(), Some(Power::ShutDown));
+        assert!(g.lines(0).iter().any(|l| l == "  Restart     [ Shut down ]"), "{:?}", g.lines(0));
+        assert_eq!(g.tab(false), Outcome::Moved);
+        assert_eq!((g.button(), g.field()), (None, Field::Name), "round to the name");
+        assert_eq!(g.tab(true), Outcome::Moved);
+        assert_eq!(g.button(), Some(Power::ShutDown), "Shift+Tab goes back");
+        assert_eq!(g.tab(true), Outcome::Moved);
+        assert_eq!(g.button(), Some(Power::Restart));
+        // Nothing is typed into a button; what the fields hold stays.
+        assert_eq!(g.key(b'x', 0), Outcome::Nothing);
+        assert_eq!(g.text("\u{e9}".as_bytes(), 0), Outcome::Nothing);
+        assert_eq!(g.key(0x7F, 0), Outcome::Nothing);
+        assert_eq!(g.name_shown(), "bob");
+        // The log-in asking for the field again keeps the focus there.
+        assert_eq!(g.ask(Field::Name, ""), Outcome::Changed);
+        assert_eq!(g.button(), Some(Power::Restart));
+        assert_eq!(g.name_shown(), "bob");
+    }
+
+    #[test]
+    fn a_power_button_asks_the_log_in_then_its_question() {
+        let mut g = Greeter::new();
+        g.ask(Field::Name, "");
+        g.tab(true);
+        assert_eq!(g.button(), Some(Power::ShutDown));
+        assert_eq!(g.key(b'\n', 0), Outcome::PowerAsked(Power::ShutDown), "nothing done yet: the log-in asks first");
+        assert_eq!(g.state(), State::Asking);
+        // A question for the other button is not taken.
+        assert_eq!(g.confirm(Power::Restart, "x", 0), Outcome::Nothing);
+        let o = g.confirm(Power::ShutDown, "2 sessions over SSH are ended too.", 0);
+        assert_eq!(o, Outcome::Changed);
+        assert_eq!(g.state(), State::Confirming { power: Power::ShutDown });
+        assert_eq!(g.lines(0), ["Log in to TheTaaJ", "Shut down the computer?", "2 sessions over SSH are ended too.", "Enter: shut down. Escape: cancel."]);
+        assert_eq!(g.spoken(o, None, true), "Shut down the computer? 2 sessions over SSH are ended too. Enter: shut down. Escape: cancel");
+        assert_eq!(g.key(b'a', 0), Outcome::Nothing);
+        assert_eq!(g.tab(false), Outcome::Nothing);
+        // Escape: back at the button, nothing done.
+        let o = g.key(0x1B, 0);
+        assert_eq!(o, Outcome::Changed);
+        assert_eq!((g.state(), g.button(), g.note()), (State::Asking, Some(Power::ShutDown), ""));
+        assert_eq!(g.spoken(o, Some(0x1B), true), "cancelled. Shut down button");
+        // Asked again, and Enter: chosen, busy until the log-in says.
+        g.key(b'\r', 0);
+        g.confirm(Power::ShutDown, "", 1000);
+        // The asking Enter held: its repeats are no answer.
+        assert_eq!(g.key(b'\r', 1000), Outcome::Nothing, "a repeat at once");
+        assert_eq!(g.key(b'\r', 1000 + CONFIRM_SETTLE_MS - 1), Outcome::Nothing, "a repeat before the settle");
+        assert!(matches!(g.state(), State::Confirming { .. }));
+        let t = 1000 + CONFIRM_SETTLE_MS;
+        let o = g.key(b'\r', t);
+        assert_eq!(o, Outcome::PowerChosen(Power::ShutDown));
+        assert_eq!(g.state(), State::Busy { since: Some(t) });
+        assert_eq!(g.spoken(o, None, false), "Shutting down...");
+        assert_eq!(g.key(b'\r', t + 1), Outcome::Nothing, "once");
+        // The log-in silent: the fields again.
+        assert_eq!(g.tick(t + ANSWER_PATIENCE_MS), Outcome::NoAnswer);
+        assert_eq!(g.button(), None);
+    }
+
+    #[test]
+    fn the_question_goes_with_ctrl_alt_delete_and_a_new_ask() {
+        let mut g = Greeter::new();
+        g.ask(Field::Name, "");
+        typed(&mut g, "ann");
+        g.tab(false);
+        g.tab(false);
+        g.key(b'\n', 0);
+        g.confirm(Power::Restart, "", 0);
+        assert_eq!(g.attention(), Outcome::Changed);
+        assert_eq!((g.state(), g.button(), g.field(), g.name_shown().as_str(), g.note()), (State::Asking, None, Field::Name, "", ""));
+        g.tab(true);
+        g.tab(true);
+        g.key(b'\n', 0);
+        g.confirm(Power::Restart, "", 0);
+        // The log-in asks anew (a wait over, a display started again):
+        // the question goes, the name field takes the keys.
+        g.wait(1000, "The computer could not be restarted.", 0);
+        assert_eq!(g.button(), None);
+        g.ask(Field::Name, "");
+        assert_eq!((g.state(), g.button()), (State::Asking, None));
     }
 }

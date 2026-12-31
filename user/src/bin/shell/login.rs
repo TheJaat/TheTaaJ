@@ -175,6 +175,9 @@ enum Greeted {
     Password(Secret),
     /// An ASK is on the screen and takes keys.
     Shown,
+    /// A power button chosen (login-followups-1): not confirmed, the
+    /// question is asked; confirmed, it is done.
+    Power { power: gui::greeter::Power, confirmed: bool },
     /// Nothing by the deadline, or nothing that counts.
     Nothing,
 }
@@ -182,6 +185,23 @@ enum Greeted {
 /// The log-in screen's channel closed: the display is gone for good (one
 /// started again takes the channel back from its hold, and keeps it).
 struct Gone;
+
+/// What the log-in screen gave (`Greet::read_both`).
+enum Typed {
+    /// A name and a password.
+    LogIn(Secret, Secret),
+    /// Restart or Shut down, chosen and confirmed (login-followups-1).
+    Power(gui::greeter::Power),
+}
+
+/// The ends a log off reads besides the session's own (`Shell::log_off`):
+/// the display's end of the session's hold, the checker, and the log-in's
+/// copy of the user's key ring channel.
+struct LogOffEnds {
+    hold: Option<Handle>,
+    checker: Option<Handle>,
+    ring: Option<Handle>,
+}
 
 /// How the session ended (`Shell::session`'s loop).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -257,6 +277,10 @@ const FORGET_PATIENCE_TICKS: u64 = 5 * abi::TICKS_PER_SECOND;
 
 /// How long init's answer to BIND is waited for.
 const BIND_PATIENCE_TICKS: u64 = 10 * abi::TICKS_PER_SECOND;
+
+/// How long the log-in screen says that init could not restart or switch
+/// off the machine (login-followups-1), before it asks for a name again.
+const POWER_REFUSED_MS: u64 = 5000;
 
 impl Drop for Greet {
     fn drop(&mut self) {
@@ -354,6 +378,7 @@ impl Greet {
             Some(GreetIn::Name(typed)) => secret(typed).map_or(Greeted::Nothing, Greeted::Name),
             Some(GreetIn::Password(typed)) => secret(typed).map_or(Greeted::Nothing, Greeted::Password),
             Some(GreetIn::Shown) => Greeted::Shown,
+            Some(GreetIn::Power { power, confirmed }) => Greeted::Power { power, confirmed },
             Some(GreetIn::Hello) => {
                 self.ready = true;
                 self.send_shown()?;
@@ -370,11 +395,20 @@ impl Greet {
     /// for it before they type). None: the shell is ending. A NAME that
     /// comes while the password is asked (the screen sends the name again
     /// just before the password) is taken silently, as the name to check.
-    fn read_both(&mut self, note: &str, ready: &str) -> Result<Option<(Secret, Secret)>, Gone> {
+    ///
+    /// A power button (login-followups-1): not confirmed, its question is
+    /// sent, saying how many sessions over SSH it ends (`others`, asked
+    /// of init then); confirmed, it is given back to be done.
+    fn read_both(&mut self, note: &str, ready: &str, others: &dyn Fn() -> u32) -> Result<Option<Typed>, Gone> {
         use gui::greeter::Field;
         self.show(Shown::Ask(Field::Name, String::from(note)))?;
         let mut name: Option<Secret> = None;
         let mut said = false;
+        // The question this log-in put for Restart or Shut down
+        // (login-followups-1): a confirmed POWER is taken only as its
+        // answer - never one that was not asked, nor for the other
+        // button, nor after the fields were asked again.
+        let mut asked: Option<gui::greeter::Power> = None;
         loop {
             if signals::ending() {
                 return Ok(None);
@@ -392,13 +426,27 @@ impl Greet {
                     name = Some(typed);
                     if first {
                         said = false;
+                        asked = None;
                         self.show(Shown::Ask(Field::Password, String::new()))?;
                     }
                 }
+                Greeted::Power { power, confirmed: true } if asked == Some(power) => return Ok(Some(Typed::Power(power))),
+                // Unconfirmed, or confirmed without this log-in's question:
+                // the question (asked again).
+                Greeted::Power { power, confirmed } => {
+                    if confirmed {
+                        println!("[login] the log-in screen: {} confirmed with no question put - asked first", power.name());
+                    }
+                    let said = gui::deskmenu::others_said(others()).unwrap_or_default();
+                    println!("[login] the log-in screen: {} chosen - asked first", power.name());
+                    self.send(gui::protocol::GreetOut::Confirm { power, note: Self::note(&said) })?;
+                    asked = Some(power);
+                }
                 Greeted::Password(password) => match name.take() {
-                    Some(name) => return Ok(Some((name, password))),
+                    Some(name) => return Ok(Some(Typed::LogIn(name, password))),
                     None => {
                         said = false;
+                        asked = None;
                         self.show(Shown::Ask(Field::Name, String::new()))?;
                     }
                 },
@@ -455,8 +503,14 @@ impl Shell {
         if let Some(screen) = greet.as_mut().filter(|screen| screen.ready) {
             // Behind the screen, pane 0 shows where the log-in is.
             self.screen_only(b"\nTheTaaJ login: ");
-            match screen.read_both(note, ready) {
-                Ok(typed) => return typed,
+            let others = || self.remote_sessions();
+            match screen.read_both(note, ready, &others) {
+                Ok(Some(Typed::LogIn(name, password))) => return Some((name, password)),
+                Ok(Some(Typed::Power(power))) => {
+                    self.power_now(power == gui::greeter::Power::ShutDown, greet);
+                    return None;
+                }
+                Ok(None) => return None,
                 Err(Gone) => {
                     println!("[login] the log-in screen is gone: asking on the terminal");
                     *greet = None;
@@ -626,17 +680,99 @@ impl Shell {
         }
     }
 
-    /// The user's key ring locked now, at a log off (login-screen-1): not
-    /// left to the last channel's closing, which a copy a program handed
-    /// elsewhere could hold off. On `channel`, the log-in's own copy.
-    fn lock_ring_now(user: u32, channel: Option<Handle>) {
+    /// The session's hold on the user's key ring ended now, at a log off
+    /// (login-screen-1; login-followups-1): not left to the last channel's
+    /// closing, which a copy a program handed elsewhere could hold off.
+    /// keyd's Leave on `channel`, the log-in's own copy: keyd closes that
+    /// session's channel - every copy of it, wherever it went - and locks
+    /// the ring if no other session of the user holds it (one over SSH
+    /// keeps it unlocked: it locks when the last of them ends).
+    fn leave_ring_now(user: u32, channel: Option<Handle>) {
         let Some(channel) = channel else { return };
         let on = taaj::keyring::Keyring::on(channel);
-        match on.lock() {
-            Ok(()) => println!("[login] user {user}'s key ring locked: logging off"),
-            Err(error) => println!("[login] WARNING: user {user}'s key ring was not locked at the log off: {}", error.describe()),
+        match on.leave() {
+            Ok(()) => println!("[login] user {user}'s key ring let go of: logging off (locked unless another session of theirs holds it)"),
+            Err(error) => println!("[login] WARNING: user {user}'s key ring was not let go of at the log off: {}", error.describe()),
         }
         let _ = on.into_channel();
+    }
+
+    /// How many sessions over SSH are open (login-followups-1), asked of
+    /// init (taaj::session::REMOTE_SESSIONS_ASK on init.power, answered
+    /// on a channel of its own): u32::MAX if init could not be asked or
+    /// did not answer in half a second.
+    fn remote_sessions(&self) -> u32 {
+        let Some(power) = self.power else { return u32::MAX };
+        let Ok((ours, theirs)) = taaj::channel_create() else { return u32::MAX };
+        if taaj::send(power, taaj::session::REMOTE_SESSIONS_ASK, &[theirs]).is_err() {
+            close_all([ours, theirs]);
+            return u32::MAX;
+        }
+        let mut answer = [0u8; 32];
+        let got = taaj::receive_until(ours, &mut answer, &mut [], taaj::ticks() + abi::TICKS_PER_SECOND / 2);
+        let _ = taaj::close(ours);
+        match got {
+            Ok((n, _)) => taaj::session::remote_sessions_read(&answer[..n]).unwrap_or(u32::MAX),
+            Err(_) => u32::MAX,
+        }
+    }
+
+    /// Restart or Shut down (login-followups-1), chosen at the log-in
+    /// screen or in a session that has been logged off: init asked on
+    /// init.power, as `poweroff` and `reboot` ask - it stops every
+    /// service, this shell among them, so this returns only if init says
+    /// it cannot (said on the log-in screen for a while), or the shell is
+    /// ending. Every session over SSH ends with logind's stop.
+    fn power_now(&self, off: bool, greet: &mut Option<Greet>) {
+        let what = if off { "shutting down" } else { "restarting" };
+        Self::greet_show(greet, Shown::Busy(String::from(if off { "Shutting down..." } else { "Restarting..." })));
+        self.screen_only(if off { b"\nSwitching off...\n" } else { b"\nResetting...\n" });
+        println!("[login] {what}: init asked");
+        let refused = |why: &str, greet: &mut Option<Greet>| {
+            println!("[login] {what}: refused - {why}");
+            let note = alloc::format!("The computer could not be {}: {why}", if off { "shut down" } else { "restarted" });
+            Self::greet_wait(greet, POWER_REFUSED_MS, &note);
+            taaj::sleep(POWER_REFUSED_MS * abi::TICKS_PER_SECOND / 1000);
+        };
+        let Some(power) = self.power else { return refused("init cannot be reached", greet) };
+        let ask = if off { abi::power::ASK_OFF } else { abi::power::ASK_RESET };
+        // init.power's answers are shared by all who hold it: what waits
+        // there now (an answer to someone's `lid` or `battery`) is no
+        // answer to this, so it is let go of first.
+        let mut reply = [0u8; 128];
+        let mut handles = [0 as Handle; abi::MESSAGE_HANDLES_MAX as usize];
+        while matches!(taaj::poll(&[power]), Ok(Some(_))) {
+            match taaj::receive(power, &mut reply, &mut handles) {
+                Ok((_, count)) => close_all(handles[..count].iter().copied()),
+                Err(_) => break,
+            }
+        }
+        if taaj::send(power, ask, &[]).is_err() {
+            return refused("init cannot be reached", greet);
+        }
+        // init answers only if it cannot ("error: WHY"); meanwhile it
+        // stops the services, this shell among them (SIGTERM first). Any
+        // other answer is someone else's, and let go of.
+        loop {
+            match taaj::object_wait_until(&[power], taaj::ticks() + 10) {
+                Ok(Some(_)) => {
+                    let why = match taaj::receive(power, &mut reply, &mut handles) {
+                        Ok((n, count)) => {
+                            close_all(handles[..count].iter().copied());
+                            match reply[..n].strip_prefix(b"error: ") {
+                                Some(why) => String::from(core::str::from_utf8(why).unwrap_or("no reason given")),
+                                None => continue,
+                            }
+                        }
+                        Err(_) => String::from("init went away"),
+                    };
+                    return refused(&why, greet);
+                }
+                Ok(None) if signals::ending() => return,
+                Ok(None) => {}
+                Err(_) => return refused("init cannot be reached", greet),
+            }
+        }
     }
 }
 
@@ -1008,13 +1144,22 @@ impl Shell {
                             Attempt::Refused { wait } | Attempt::Wait(wait) => gui::trusted::Check::Wrong { wait_ms: wait },
                         }
                     };
-                    self.session(user, ring, &mut check, &mut greet, hold.as_ref());
+                    // Restart or Shut down chosen in the session
+                    // (login-followups-1): done once it is logged off.
+                    let mut power_after = None;
+                    self.session(user, ring, &mut check, &mut greet, hold.as_ref(), &mut power_after);
                     if let Some(held) = keyed {
                         self.user_key_take(user, held);
                     }
                     println!("[login] user {}'s session ended", user.number);
                     if signals::ending() {
                         return true;
+                    }
+                    if let Some(off) = power_after {
+                        self.power_now(off, &mut greet);
+                        if signals::ending() {
+                            return true;
+                        }
                     }
                 }
                 Attempt::Refused { wait } | Attempt::Wait(wait) => {
@@ -1100,7 +1245,12 @@ impl Shell {
     /// every process in it. `greet`, the log-in screen, is hidden while
     /// the session is on, and covers everything again before anything of
     /// it ends.
-    fn session(&self, user: &User, ring: Option<Handle>, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check, greet: &mut Option<Greet>, hold: Option<&taaj::hold::Hold>) {
+    ///
+    /// `power_after` (login-followups-1): set to Shut down (`Some(true)`)
+    /// or Restart (`Some(false)`) if the user chose one at the display -
+    /// the session is logged off as for Log off, and the caller then asks
+    /// init.
+    fn session(&self, user: &User, ring: Option<Handle>, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check, greet: &mut Option<Greet>, hold: Option<&taaj::hold::Hold>, power_after: &mut Option<bool>) {
         // An administrator's ring (K245, k220-k245-1): kept open by the
         // log-in for as long as their session lasts, not given to it (it
         // has keyring.admin among every name already), and closed when
@@ -1434,7 +1584,7 @@ impl Shell {
                 }
                 Ok(Some(at)) if Some(at) == checker_at => {
                     let mut log_off = false;
-                    if !self.lock_check(checker.unwrap_or(0), check, &mut locked_ring, &mut power, &mut log_off) {
+                    if !self.lock_check(checker.unwrap_or(0), check, &mut locked_ring, &mut power, &mut log_off, power_after) {
                         if let Some(channel) = checker.take() {
                             let _ = taaj::close(channel);
                         }
@@ -1476,8 +1626,15 @@ impl Shell {
         // work (review round 3: `exit` never kills an unsaved document
         // without that question). The shell itself ending goes straight on.
         let asked = door.is_some() && !signals::ending();
-        println!("[login] user {}'s session: logging off{}", user.number, if ended == Ended::LogOff { " (asked at the display)" } else { "" });
-        self.log_off(user, asked, &mut session_group, door.as_ref().map(|d| d.hold), greet, &mut watch_chooser, locked_ring.channel.or(_held.0));
+        let why = match (ended, *power_after) {
+            (Ended::LogOff, Some(true)) => " (Shut down asked at the display)",
+            (Ended::LogOff, Some(false)) => " (Restart asked at the display)",
+            (Ended::LogOff, None) => " (asked at the display)",
+            (Ended::Itself, _) => "",
+        };
+        println!("[login] user {}'s session: logging off{why}", user.number);
+        let ends = LogOffEnds { hold: door.as_ref().map(|d| d.hold), checker, ring: locked_ring.channel.or(_held.0) };
+        self.log_off(user, asked, &mut session_group, ends, greet, &mut watch_chooser, power_after);
         let _ = taaj::close(keys_ours);
         if let Some(channel) = checker {
             let _ = taaj::close(channel);
@@ -1568,13 +1725,18 @@ impl Shell {
     /// locked, SIGTERM to the group, then the group sealed and every
     /// process in it killed until it counts none. Never returns while a
     /// process of the session is counted: the next user is not asked in.
-    #[allow(clippy::too_many_arguments)]
-    fn log_off(&self, user: &User, asked: bool, session: &mut SessionGroup, hold: Option<Handle>, greet: &mut Option<Greet>, watch_chooser: &mut bool, ring: Option<Handle>) {
+    ///
+    /// The checker is read meanwhile (login-followups-1): Restart or Shut
+    /// down chosen during the windows' grace is done after it
+    /// (`power_after`), and the count of sessions over SSH answered; a
+    /// password for the lock is dropped, wiped, unanswered.
+    fn log_off(&self, user: &User, asked: bool, session: &mut SessionGroup, ends: LogOffEnds, greet: &mut Option<Greet>, watch_chooser: &mut bool, power_after: &mut Option<bool>) {
         use users::logoff::{Do, LogOff};
         // The display's end of the hold, until it is found closed: a
         // closed end is ready at every wait, and waited on again it would
         // starve the deadlines (review, code round 1). Not ours to close.
-        let mut hold = hold;
+        // The checker likewise (the caller closes it).
+        let LogOffEnds { mut hold, mut checker, ring } = ends;
         let now_ms = || taaj::monotonic_ns() / 1_000_000;
         let (mut off, mut todo) = LogOff::start(asked, now_ms());
         let mut left: u32 = 0;
@@ -1605,7 +1767,7 @@ impl Shell {
                             next.extend(off.sealed(now));
                         }
                     }
-                    Do::LockRing => Self::lock_ring_now(user.number, ring),
+                    Do::LockRing => Self::leave_ring_now(user.number, ring),
                     Do::Term => {
                         let _ = taaj::job_terminal_signal(session.group, abi::signal::SIGTERM);
                     }
@@ -1654,6 +1816,10 @@ impl Shell {
                 waits.push(screen.channel);
                 waits.len() - 1
             });
+            let checker_at = checker.map(|channel| {
+                waits.push(channel);
+                waits.len() - 1
+            });
             let mut answer = [0u8; 16];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
             match taaj::object_wait_until(&waits, until) {
@@ -1689,6 +1855,11 @@ impl Shell {
                         if screen.read(taaj::ticks()).is_err() {
                             *greet = None;
                         }
+                    }
+                }
+                Ok(Some(at)) if Some(at) == checker_at => {
+                    if !self.checker_during_log_off(checker.unwrap_or(0), power_after) {
+                        checker = None;
                     }
                 }
                 _ => todo = off.tick(now_ms(), left),
@@ -1767,8 +1938,11 @@ impl Shell {
     /// log-in's), the ring stays locked, and a new check is needed.
     ///
     /// LOG_OFF (login-screen-1), the user's Log off at the display, sets
-    /// `log_off`.
-    fn lock_check(&self, checker: Handle, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check, ring: &mut LockedRing, power: &mut Option<Handle>, log_off: &mut bool) -> bool {
+    /// `log_off`; SHUT_DOWN and RESTART (login-followups-1) set it too,
+    /// and `power_after`; OTHERS is answered with the count of sessions
+    /// over SSH.
+    #[allow(clippy::too_many_arguments)]
+    fn lock_check(&self, checker: Handle, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check, ring: &mut LockedRing, power: &mut Option<Handle>, log_off: &mut bool, power_after: &mut Option<bool>) -> bool {
         use gui::trusted::{Check, RingEvent};
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -1780,6 +1954,15 @@ impl Shell {
         close_all(handles[..given].iter().copied());
         if gui::protocol::is_log_off(&message[..n]) {
             *log_off = true;
+            return true;
+        }
+        if let Some(off) = gui::protocol::power_asked(&message[..n]) {
+            *log_off = true;
+            *power_after = Some(off);
+            return true;
+        }
+        if gui::protocol::is_others(&message[..n]) {
+            self.answer_others(checker);
             return true;
         }
         if gui::protocol::is_check_locked(&message[..n]) {
@@ -1825,6 +2008,40 @@ impl Shell {
         // A suspend that came during keyd's unlock: the ring locked again.
         self.power_pending(power, ring);
         sent
+    }
+
+    /// The count of sessions over SSH, to the display on the checker
+    /// (login-followups-1): the answer to OTHERS.
+    fn answer_others(&self, checker: Handle) {
+        let count = self.remote_sessions();
+        let mut out = [0u8; 5];
+        let length = gui::protocol::others_answer_encode(count, &mut out);
+        let _ = taaj::send(checker, &out[..length], &[]);
+    }
+
+    /// One message on the checker during a log off (login-followups-1):
+    /// Restart or Shut down chosen in the windows' grace sets
+    /// `power_after` (the last one chosen counts); OTHERS answered; the
+    /// rest - a lock's password among it - dropped and wiped, unanswered.
+    /// False once the display let go of the checker.
+    fn checker_during_log_off(&self, checker: Handle, power_after: &mut Option<bool>) -> bool {
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let (n, given) = match taaj::receive(checker, &mut message, &mut handles) {
+            Ok(received) => received,
+            // Closed, or a read that fails (it would fail again at once,
+            // and the log off would spin on it): no longer waited on.
+            Err(_) => return false,
+        };
+        close_all(handles[..given].iter().copied());
+        if let Some(off) = gui::protocol::power_asked(&message[..n]) {
+            println!("[login] {} asked at the display while logging off: done after it", if off { "Shut down" } else { "Restart" });
+            *power_after = Some(off);
+        } else if gui::protocol::is_others(&message[..n]) {
+            self.answer_others(checker);
+        }
+        Self::wipe(&mut message);
+        true
     }
 
     /// The power watch's messages already waiting, each taken now

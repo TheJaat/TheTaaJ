@@ -1817,6 +1817,16 @@ struct Server {
     desk_menu: Option<DeskMenu>,
     /// The question before Restart or Shut down, up (desktop-basics-1).
     confirm: Option<Confirm>,
+    /// Restart or Shut down chosen in a session's menu, the question not
+    /// up yet (login-followups-1): the log-in was asked how many sessions
+    /// over SSH it would end too (OTHERS on the checker); the question
+    /// comes with its answer, or without one by the deadline (ms).
+    others_asked: Option<(MenuPower, u64)>,
+    /// The question that came up on its own after the count above
+    /// (login-followups-1): its Yes not taken before this (ms) - keys and
+    /// presses went to the windows meanwhile, and an Enter typed into one
+    /// as it appears must not answer it.
+    confirm_settles: u64,
     /// The desk's icons by name (`deskmenu::ORDER_SETTING`), not as the
     /// menu lists them.
     icons_by_name: bool,
@@ -1924,6 +1934,10 @@ const CHECKER_KEPT: &str = "checker";
 /// display started again takes it back, comes up covered, and says
 /// Hello.
 const GREETER_KEPT: &str = "greeter";
+/// How long the log-in's count of sessions over SSH is waited for before
+/// the question for Restart or Shut down (login-followups-1) comes
+/// without it.
+const OTHERS_PATIENCE_MS: u64 = 1000;
 /// The low battery's warning given (power-watch-1), `[0 or 1]`: a
 /// display started again does not warn of the same low battery twice.
 const POWER_WARNED: &str = "power-warned";
@@ -2635,7 +2649,12 @@ impl Server {
         }
         // The log-in screen (login-screen-1): every key its.
         if self.greeter.shown() {
-            if down {
+            // A held key's repeats only type into a field
+            // (login-followups-1): never Enter or Tab, nor anything while
+            // a power button has the focus or its question is up - a held
+            // Enter must not ask the question and answer it too.
+            let typing = self.greeter.state() == gui::greeter::State::Asking && self.greeter.button().is_none() && !matches!(code, KEY_ENTER | KEY_KEYPAD_ENTER | KEY_TAB);
+            if pressed || (down && typing) {
                 self.greeter_key(code, bytes);
             }
             return true;
@@ -3010,7 +3029,7 @@ impl Server {
             if self.unsaved.is_empty() {
                 self.send_log_off();
             } else {
-                self.open_confirm(MenuPower::LogOff);
+                self.open_confirm(MenuPower::LogOff, None);
             }
         }
         if let Trusted_::Wait(ms) = outcome {
@@ -3287,6 +3306,14 @@ impl Server {
         // wait's countdown drawn again each second.
         let outcome = self.greeter.tick(now_ms());
         self.greeted(outcome, None, outcome != Greeted::Nothing);
+        // The log-in silent about the sessions over SSH: the question all
+        // the same, saying they end too if there are any.
+        if let Some((power, until)) = self.others_asked {
+            if now_ms() >= until {
+                println!("[display] the log-in did not say how many sessions over SSH are open");
+                self.others_answered(power, u32::MAX);
+            }
+        }
         if self.greeter.waiting(now_ms()).is_some() {
             let screen = self.desktop.screen();
             self.damage.add(screen);
@@ -3978,7 +4005,10 @@ impl Server {
             part => part,
         };
         let greeter = self.greeter.waiting(ms).map(|left| to_ticks(ms + second(left))).unwrap_or(u64::MAX).min(self.greeter.answer_due().map_or(u64::MAX, to_ticks));
-        notice.min(now + to_minute).min(blank).min(lock).min(greeter)
+        // The question before Restart or Shut down, waiting on the
+        // log-in's count of sessions over SSH (login-followups-1).
+        let others = self.others_asked.map_or(u64::MAX, |(_, until)| to_ticks(until));
+        notice.min(now + to_minute).min(blank).min(lock).min(greeter).min(others)
     }
 
     /// The screen off (K244): black, drawn over everything - all a
@@ -4937,9 +4967,39 @@ impl Server {
                 let outcome = self.trusted.lock_now();
                 self.trusted_said(outcome);
             }
-            power if power.confirms() => self.open_confirm(power),
+            // In a log-in's session (login-followups-1): the log-in is
+            // asked first how many sessions over SSH are open, which
+            // Restart and Shut down end too - the question says so.
+            power @ (MenuPower::Restart | MenuPower::ShutDown) if self.checker.is_some() => self.ask_others(power),
+            power if power.confirms() => self.open_confirm(power, None),
             power => self.do_power(power),
         }
+    }
+
+    /// The count of sessions over SSH came, or its wait ran out
+    /// (login-followups-1): the question - unless one of the system's
+    /// screens came up meanwhile (a lock, the log-in screen), under which
+    /// no question is put: chosen again after it, it is asked again.
+    fn others_answered(&mut self, power: MenuPower, count: u32) {
+        if self.system_screen() {
+            self.others_asked = None;
+            println!("[display] the question for {}: not shown - the system's screen came up", power.name());
+            return;
+        }
+        self.open_confirm(power, Some(count));
+        self.confirm_settles = now_ms() + gui::greeter::CONFIRM_SETTLE_MS;
+    }
+
+    /// OTHERS to the log-in on its checker (login-followups-1), before
+    /// the question for `power`: its answer opens the question
+    /// (`checker_message`), or OTHERS_PATIENCE_MS without one does.
+    fn ask_others(&mut self, power: MenuPower) {
+        let asked = self.checker.is_some_and(|checker| taaj::send(checker, &[gui::protocol::OTHERS], &[]).is_ok());
+        if !asked {
+            return self.open_confirm(power, Some(u32::MAX));
+        }
+        self.close_desk_menu();
+        self.others_asked = Some((power, now_ms() + OTHERS_PATIENCE_MS));
     }
 
     /// The shell asked to do `power` (`poweroff`, `reboot`, `suspend`):
@@ -4947,6 +5007,25 @@ impl Server {
     fn do_power(&mut self, power: MenuPower) {
         if power == MenuPower::LogOff {
             return self.send_log_off();
+        }
+        // In a log-in's session (login-followups-1): the log-in logs it
+        // off - its windows asked to close, the grace for unsaved work -
+        // and then asks init itself. The session's own shell holds no
+        // init.power (a user's), or would switch off under the session's
+        // windows without asking them (an administrator's).
+        if let (Some(checker), MenuPower::Restart | MenuPower::ShutDown) = (self.checker, power) {
+            let byte = if power == MenuPower::ShutDown { gui::protocol::SHUT_DOWN } else { gui::protocol::RESTART };
+            match taaj::send(checker, &[byte], &[]) {
+                Ok(()) => {
+                    println!("[display] menu: {} - the log-in told", power.name());
+                    self.say(power.name());
+                }
+                Err(error) => {
+                    println!("[display] menu: {} - the log-in could not be told ({error:?})", power.name());
+                    self.say("the log-in could not be told");
+                }
+            }
+            return;
         }
         let Some(command) = power.command() else { return };
         if self.ask_shell(&format!("!{command}")) {
@@ -4959,14 +5038,27 @@ impl Server {
 
     /// The question before `power` (desktop-basics-1), over everything:
     /// how many windows are open, the action's button focused.
-    fn open_confirm(&mut self, power: MenuPower) {
+    /// `others`: the sessions over SSH it ends too (login-followups-1),
+    /// as the log-in counted them; None if not asked.
+    fn open_confirm(&mut self, power: MenuPower, others: Option<u32>) {
+        self.others_asked = None;
+        self.confirm_settles = 0;
         self.leave_fullscreen("the power group's question");
         let ended = self.popups.end_all(gui::popup::PARENT);
         self.end_popups(ended);
         self.close_desk_menu();
         let windows = self.desktop.stack().count();
         let ask = Confirm::new(power, windows).with_unsaved(self.unsaved.len());
-        println!("[display] the question: {} ({windows} window{} open, {} with unsaved work)", ask.title(), if windows == 1 { "" } else { "s" }, ask.unsaved);
+        let ask = match others {
+            Some(others) => ask.with_others(others),
+            None => ask,
+        };
+        let ssh = match others {
+            Some(u32::MAX) => String::from(", sessions over SSH not counted"),
+            Some(n) => format!(", {n} session{} over SSH", if n == 1 { "" } else { "s" }),
+            None => String::new(),
+        };
+        println!("[display] the question: {} ({windows} window{} open, {} with unsaved work{ssh})", ask.title(), if windows == 1 { "" } else { "s" }, ask.unsaved);
         self.damage.add(ask.layout(self.desktop.screen()).panel);
         self.say(&ask.spoken());
         self.confirm = Some(ask);
@@ -4981,6 +5073,11 @@ impl Server {
             MenuAnswer::Moved => {
                 self.damage.add(panel);
                 self.say(ask.focused_label());
+            }
+            // Too soon after it came up by itself: a key or press meant for
+            // a window, not its answer.
+            MenuAnswer::Chosen(_) if now_ms() < self.confirm_settles => {
+                println!("[display] the question: {} - a yes as it came up, not taken", ask.title());
             }
             MenuAnswer::Chosen(power) => {
                 self.confirm = None;
@@ -8718,6 +8815,15 @@ impl Server {
                 println!("[display] the log-in screen: gone - the session is on");
                 self.greeter.hide()
             }
+            Some(GreetOut::Confirm { power, note }) => {
+                let outcome = self.greeter.confirm(power, note, now_ms());
+                if outcome == Greeted::Nothing {
+                    println!("[display] the log-in screen: the question for {} dropped - its button no longer has the focus", power.name());
+                } else {
+                    println!("[display] the log-in screen: the question - {}", power.question());
+                }
+                outcome
+            }
             None => {
                 println!("[display] the log-in screen: a message that is not one dropped");
                 return;
@@ -8734,9 +8840,27 @@ impl Server {
         use gui::protocol::GreetIn;
         let now = now_ms();
         let tab: &[u8] = b"\t";
-        let text = if code == KEY_TAB { Some(tab) } else { bytes };
-        let Some(text) = text else { return };
-        let outcome = self.greeter.text(text, now);
+        // Tab and Shift+Tab by the key's code: four stops now, the power
+        // buttons among them (login-followups-1), so back is not forward.
+        let outcome = if code == KEY_TAB {
+            self.greeter.tab(self.modifiers & gui::protocol::SHIFT != 0)
+        } else {
+            match bytes {
+                Some(text) => self.greeter.text(text, now),
+                None => return,
+            }
+        };
+        let text = if code == KEY_TAB { tab } else { bytes.unwrap_or(tab) };
+        if let Greeted::PowerAsked(power) | Greeted::PowerChosen(power) = outcome {
+            let confirmed = matches!(outcome, Greeted::PowerChosen(_));
+            let Some(channel) = self.greeter_channel else { return self.greeter_gone() };
+            let mut message = [0u8; GreetIn::MAX];
+            let sent = GreetIn::Power { power, confirmed }.encode(&mut message).is_none_or(|n| Self::greeter_send(channel, &message[..n]));
+            if !sent {
+                return self.greeter_gone();
+            }
+            println!("[display] the log-in screen: {} {} the log-in", power.name(), if confirmed { "chosen - told" } else { "- the question asked of" });
+        }
         if matches!(outcome, Greeted::Name | Greeted::Password) {
             let Some(channel) = self.greeter_channel else { return self.greeter_gone() };
             let mut message = [0u8; GreetIn::MAX];
@@ -8906,6 +9030,15 @@ impl Server {
             Ok((n, given)) => {
                 for &handle in &handles[..given] {
                     let _ = taaj::close(handle);
+                }
+                // The count of sessions over SSH (login-followups-1),
+                // asked before the question for Restart or Shut down.
+                if let Some(count) = gui::protocol::others_answer_decode(&message[..n]) {
+                    match self.others_asked {
+                        Some((power, _)) => self.others_answered(power, count),
+                        None => println!("[display] the checker: a count of sessions over SSH not asked for (late) dropped"),
+                    }
+                    return;
                 }
                 match gui::protocol::check_answer_decode(&message[..n]) {
                     Some(answer) => {
@@ -9683,6 +9816,8 @@ fn main() -> i64 {
         suspend_asks: 0,
         desk_menu: None,
         confirm: None,
+        others_asked: None,
+        confirm_settles: 0,
         icons_by_name: false,
         desk_setting: None,
         wallpaper_due: None,

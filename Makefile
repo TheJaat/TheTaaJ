@@ -6641,7 +6641,11 @@ sshkeys64-test: export TFSTOOL_PASSWORD_FILE = $(SSHKEYS64_LOG).pw
 sshkeys64-test: iso64 cprogs64 tfstool-rs
 	@printf 'sesame-ann-7\n' > $(SSHKEYS64_LOG).pw
 	$(call make-test-disk,$(SSHKEYS64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),,--encrypt=users --user-keys)
-	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) sh tools/sshkeys-test.sh $(ISO64_IMG) $(SSHKEYS64_LOG).disk $(SSHKEYS64_LOG)
+	@# cstay (login-followups-1): left running over SSH, its session's end ends it.
+	@clang $(TAAJ_CFLAGS) -c $(LIBC_DIR)/programs/cstay.c -o $(C_BIN)/cstay.o
+	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/cstay.o $(LIBC_A) -o $(C_BIN)/cstay
+	$(call sign-disk-for,$(SSHKEYS64_LOG).disk,cstay=$(C_BIN)/cstay)
+	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) sh tools/sshkeys-test.sh $(ISO64_IMG) $(SSHKEYS64_LOG).disk $(SSHKEYS64_LOG) $(C_BIN)/cstay
 	@rm -f $(SSHKEYS64_LOG).pw
 	@echo "sshkeys64-test passed"
 

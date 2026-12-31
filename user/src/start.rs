@@ -400,7 +400,11 @@ fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, argumen
     let mut sent = crate::call_reply(init, &message[..size], &handles, mine, &mut answer, &mut process, None);
     // init's end gone, nothing sent: the init kept has ended - asked once
     // more of the one started in its place. The handles are still ours.
-    if let Err(crate::CallReplyError { error: crate::Error::PeerClosed, sent: false }) = sent {
+    // Never for a session's start (login-followups-1): its init is the
+    // caller's own - a start channel bound to the session's group - and
+    // the one kept is this program's, which would start the session's
+    // program outside that group.
+    if session.is_none() && matches!(sent, Err(crate::CallReplyError { error: crate::Error::PeerClosed, sent: false })) {
         if let Some(again) = kept_again(Kept::Init, init) {
             sent = crate::call_reply(again, &message[..size], &handles, mine, &mut answer, &mut process, None);
         }

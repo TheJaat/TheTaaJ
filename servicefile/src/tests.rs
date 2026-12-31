@@ -267,6 +267,11 @@ fn the_files_init_is_built_with_are_right() {
             "{name} uses keyring.host: only sshd and the machine's shell may"
         );
         assert!(*name == "sshd" || !read.when_asked, "{name} is started only when asked: say why here first");
+        // init.bind (login-screen-1): the log-in's alone; init.bind.remote
+        // (login-followups-1): logind's alone. Either, held elsewhere, could
+        // take the bound channels its owner needs to seal each session.
+        assert!(*name == "shell" || !read.uses.contains(&"init.bind"), "{name} uses init.bind: only the log-in (the machine's shell) may");
+        assert!(*name == "logind" || !read.uses.contains(&"init.bind.remote"), "{name} uses init.bind.remote: only logind may");
         // `session` (j102-pkg-1): the machine's shell alone - a service
         // marked so can end in an update's grace without the start
         // failing, so none but a console session may say it.

@@ -3126,6 +3126,11 @@ fn main() -> i64 {
     // that no other holder of "init" (an SSH session's, say) can take the
     // BOUND_MAX there are.
     let Ok((bind_requests, bind_requests_out)) = keeper.pair("bind.requests") else { return 2 };
+    // "init.bind.remote" (login-followups-1): the same, for logind's
+    // sessions over SSH - a channel and a count of its own, so that
+    // sessions over SSH can never take the bound channels the console's
+    // log-in needs, nor it theirs.
+    let Ok((remote_bind_requests, remote_bind_requests_out)) = keeper.pair("bind.remote.requests") else { return 2 };
     // "init.services" (K144): the services listed, stopped and started -
     // a channel apart, which the shell gives the `service` program only.
     let Ok((services_in, services_out)) = keeper.pair("services.in") else { return 2 };
@@ -3453,7 +3458,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 188] = [
+    let named: [(&str, Handle); 189] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -3468,6 +3473,7 @@ fn main() -> i64 {
         ("shell.requests", shell_requests),
         ("carry.requests", carry_requests_out),
         ("bind.requests", bind_requests_out),
+        ("bind.remote.requests", remote_bind_requests_out),
         ("services.out", services_out),
         ("off.out", off_out),
         ("watch.out", watch_out),
@@ -4592,8 +4598,11 @@ fn main() -> i64 {
     // "init.bind"'s requests, served on a thread of their own: each BIND
     // is quick, and its channel is then served on a thread of its own
     // (`serve_bound`) - nothing for init's loop to watch.
-    if taaj::thread::spawn_with(CARRY_STACK, move || serve_binds(launcher, carry, bind_requests)).is_err() {
+    if taaj::thread::spawn_with(CARRY_STACK, move || serve_binds(launcher, carry, bind_requests, abi::init::BOUND_MAX, None)).is_err() {
         println!("[init] no thread for init.bind: no session can be logged in to");
+    }
+    if taaj::thread::spawn_with(CARRY_STACK, move || serve_binds(launcher, carry, remote_bind_requests, REMOTE_BOUND_MAX, Some(&REMOTE_BOUND))).is_err() {
+        println!("[init] no thread for init.bind.remote: nobody can log in over SSH");
     }
     // A terminal given up on before it ever ran (its file wrong, or not
     // on this machine) where it should be the screen: as at any other
@@ -4936,8 +4945,20 @@ fn main() -> i64 {
             let mut asked = [0u8; abi::MESSAGE_MAX as usize];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
             let Ok((n, count)) = taaj::receive(off_in, &mut asked, &mut handles) else { continue };
+            // How many sessions over SSH are open (login-followups-1):
+            // answered on the channel it brought, never on init.power's
+            // own - whose answers any holder of it may read first.
+            if &asked[..n] == taaj::session::REMOTE_SESSIONS_ASK {
+                if let [answer_to] = handles[..count] {
+                    let said = alloc::format!("sessions {}", REMOTE_BOUND.load(core::sync::atomic::Ordering::Acquire));
+                    let _ = taaj::send(answer_to, said.as_bytes(), &[]);
+                }
+            }
             for &handle in &handles[..count] {
                 let _ = taaj::close(handle);
+            }
+            if &asked[..n] == taaj::session::REMOTE_SESSIONS_ASK {
+                continue;
             }
             // `lid [ACTION]` (lid-1): the lid's setting is power's - passed
             // on, and its answer passed back (below, on power's channel).
@@ -5365,10 +5386,27 @@ fn join_finished(threads: &mut Vec<taaj::thread::JoinHandle>) {
     }
 }
 
+/// How many ticks a BIND that finds every channel bound waits for one
+/// whose session has just been sealed to finish (`bind`).
+const BIND_FULL_LOOKS: u32 = 10;
+
+/// The most start channels bound at once on "init.bind.remote"
+/// (login-followups-1): logind's sessions over SSH, of which it allows 16
+/// in all (users::remote's U6), each served on a thread of init's own.
+const REMOTE_BOUND_MAX: usize = 16;
+
+/// How many start channels "init.bind.remote" has bound and still serves
+/// (login-followups-1): the sessions over SSH open, each until logind
+/// seals its channel - what init.power's `sessions` answers.
+static REMOTE_BOUND: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 /// "init.bind"'s requests (login-screen-1), on a thread of their own for
 /// init's life: each a BIND (`bind`); anything else let go of,
-/// unanswered. Only the log-in holds the name.
-fn serve_binds(launcher: Handle, carry: Carry, requests: Handle) {
+/// unanswered. Only the log-in holds the name. And "init.bind.remote"'s
+/// (login-followups-1), logind's alone, on another such thread: at most
+/// `most` bound at once on each, and `live`, if given, kept to the
+/// number still served.
+fn serve_binds(launcher: Handle, carry: Carry, requests: Handle, most: usize, live: Option<&'static core::sync::atomic::AtomicUsize>) {
     let mut bound: Vec<taaj::thread::JoinHandle> = Vec::new();
     // Room for any message: one that did not fit would stay at the head
     // of the queue for ever.
@@ -5378,7 +5416,7 @@ fn serve_binds(launcher: Handle, carry: Carry, requests: Handle) {
         let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else { return };
         join_finished(&mut bound);
         if &message[..n] == abi::init::BIND {
-            bind(launcher, carry, &handles[..count], &mut bound);
+            bind(launcher, carry, &handles[..count], &mut bound, most, live);
         } else {
             for &handle in &handles[..count] {
                 let _ = taaj::close(handle);
@@ -5391,7 +5429,7 @@ fn serve_binds(launcher: Handle, carry: Carry, requests: Handle) {
 /// reply channel. A start channel bound to the group, and its control
 /// channel, made and sent back, the channel served on a thread of its
 /// own (`serve_bound`), listed in `bound` (BOUND_MAX at most).
-fn bind(launcher: Handle, carry: Carry, handles: &[Handle], bound: &mut Vec<taaj::thread::JoinHandle>) {
+fn bind(launcher: Handle, carry: Carry, handles: &[Handle], bound: &mut Vec<taaj::thread::JoinHandle>, most: usize, live: Option<&'static core::sync::atomic::AtomicUsize>) {
     let close = |handles: &[Handle]| {
         for &handle in handles {
             let _ = taaj::close(handle);
@@ -5406,7 +5444,18 @@ fn bind(launcher: Handle, carry: Carry, handles: &[Handle], bound: &mut Vec<taaj
         let _ = taaj::send(reply, why, &[]);
         close(&[group, reply]);
     };
-    if bound.len() >= abi::init::BOUND_MAX {
+    // Full: a thread that has just answered SEALED may not have returned
+    // yet (login-followups-1: logind counts a session out after SEALED,
+    // and may bind the next at once) - a few ticks for it, on this
+    // thread of its own, before refusing.
+    for _ in 0..BIND_FULL_LOOKS {
+        if bound.len() < most {
+            break;
+        }
+        taaj::sleep(1);
+        join_finished(bound);
+    }
+    if bound.len() >= most {
         return refuse(b"error: no channel can be bound now");
     }
     // A group, or nothing bound (WITHIN answers WrongType for anything else).
@@ -5428,9 +5477,22 @@ fn bind(launcher: Handle, carry: Carry, handles: &[Handle], bound: &mut Vec<taaj
     };
     // Served before it is handed over: a thread that cannot be had is
     // said, and nothing is bound.
-    match taaj::thread::spawn_with(CARRY_STACK, move || serve_bound(launcher, carry, group, starts, control)) {
+    // Counted from before its thread runs until the thread is done.
+    if let Some(live) = live {
+        live.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    }
+    let served = move || {
+        serve_bound(launcher, carry, group, starts, control);
+        if let Some(live) = live {
+            live.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+        }
+    };
+    match taaj::thread::spawn_with(CARRY_STACK, served) {
         Ok(thread) => bound.push(thread),
         Err(_) => {
+            if let Some(live) = live {
+                live.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+            }
             close(&[starts, starts_out, control, control_out]);
             return refuse(b"error: no thread to serve it on");
         }
@@ -6133,21 +6195,35 @@ fn let_go_of_hold(keeper: &Keeper, service: &str, hold: Option<Handle>) {
             }
         }
     }
+    end_held_sessions(keeper, service);
     for held in keeper.list(&alloc::format!("held.{service}.")) {
-        // A session kept there (login-screen-1: the log-in keeps its
-        // session's group, with KILL, as "session" in its hold from before
-        // anything is started in it until it counts none) is sealed and
-        // its processes ended: it must not run on with nobody to log it
-        // off. Only that entry: what other services keep is let go of.
-        if held == alloc::format!("held.{service}.{SESSION_HELD}") {
+        keeper.forget(&held);
+    }
+}
+
+/// The sessions `service` keeps in its hold, sealed and every process in
+/// them ended, their entries forgotten - the rest of its hold left as it
+/// is (login-followups-1). A session kept there (login-screen-1: the
+/// log-in keeps its session's group, with KILL, as "session" in its hold
+/// from before anything is started in it until it counts none; logind
+/// each session over SSH as "session.ID") must not run on with nobody to
+/// end it: when init gives up on the service (`let_go_of_hold`), and when
+/// it was stopped when asked - a logind that could not end its sessions
+/// within its stop grace (killed while it waited on a password) would
+/// otherwise leave them running, with their rings, until a logind
+/// started again.
+fn end_held_sessions(keeper: &Keeper, service: &str) {
+    let session = alloc::format!("held.{service}.{SESSION_HELD}");
+    for held in keeper.list(&alloc::format!("held.{service}.")) {
+        if held == session || held.strip_prefix(session.as_str()).is_some_and(|rest| rest.starts_with('.')) {
             if let Some((_, handles)) = keeper.take(&held) {
                 for handle in handles {
                     end_group(service, handle);
                     let _ = taaj::close(handle);
                 }
             }
+            keeper.forget(&held);
         }
-        keeper.forget(&held);
     }
 }
 
@@ -6743,6 +6819,7 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
             } else {
                 if running {
                     let ended = stop_service(service);
+                    end_held_sessions(keeper, service.name);
                     service.stopped = true;
                     println!("[init] stopped {}, when asked{}", service.name, if ended { "" } else { " (it did not end within 2 s)" });
                     audit(&alloc::format!("init: stopped {}, when asked", service.name));
@@ -6818,6 +6895,7 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
                     },
                     (false, true) => {
                         let ended = stop_service(service);
+                        end_held_sessions(keeper, service.name);
                         service.stopped = true;
                         println!("[init] stopped {}, when asked{}", service.name, if ended { "" } else { " (it did not end within 2 s)" });
                         audit(&alloc::format!("init: stopped {}, when asked", service.name));
