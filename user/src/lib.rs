@@ -3080,6 +3080,15 @@ pub fn memory_size(memory: Handle) -> Result<u64, Error> {
     abi::decode(syscall(call::MEMORY_SIZE, memory, 0, 0))
 }
 
+/// What a memory object is and its size (MEMORY_INFO, webkit-1):
+/// `(abi::memory_info kind, bytes)`. Only `abi::memory_info::PLAIN` is
+/// safe to map from a program not trusted: a paged object's touches wait
+/// on its pager. PLAIN is not sealed: the sender may still write it, so
+/// copy before checking. UnknownCall from a kernel older than webkit-1.
+pub fn memory_info(memory: Handle) -> Result<(u64, u64), Error> {
+    abi::decode(syscall(call::MEMORY_INFO, memory, 0, 0)).map(|word| (abi::memory_info::kind(word), abi::memory_info::size(word)))
+}
+
 /// Whether the pages of both memory objects are counted against one
 /// account - one process's (K290, MEMORY_SAME_ACCOUNT): swapd's budget
 /// per process. Both handles need WRITE (AccessDenied without, mail

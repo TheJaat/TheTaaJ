@@ -62,6 +62,18 @@ fn main() -> i64 {
             return 2;
         }
     };
+    // MEMORY_INFO (webkit-1): this object is PAGED, a fresh one PLAIN,
+    // each its size; a channel is no memory.
+    let plain = taaj::memory_create(3 * page);
+    let infos = (taaj::memory_info(memory), plain.map(taaj::memory_info), taaj::memory_info(ask));
+    if let Ok(plain) = plain {
+        let _ = taaj::close(plain);
+    }
+    if infos != (Ok((abi::memory_info::PAGED, PAGES * page)), Ok(Ok((abi::memory_info::PLAIN, 3 * page))), Err(taaj::Error::WrongType)) {
+        println!("pagecheck: memory_info wrong: {infos:?}");
+        return 10;
+    }
+    println!("pagecheck: memory_info: paged, plain and a channel told apart");
     let Ok(serving) = taaj::thread::spawn(move || {
         let mut message = vec![0u8; abi::pager::HEADER + page as usize];
         let mut bytes = vec![0u8; page as usize];
