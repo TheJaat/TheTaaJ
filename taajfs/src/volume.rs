@@ -63,7 +63,7 @@ use crate::format::{
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
     hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES, VERSION_LIMITS, FEATURE_COPIES,
     OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks, VERSION_QUOTAS, FEATURE_QUOTAS, QUOTAS_FILE, WIPE_OWED_FILE, RESEAL_OWED_FILE, Quota,
-    FEATURE_COMPRESSION, FEATURE_INLINE, VERSION_INLINE, FEATURE_VOLUME_ID, VERSION_VOLUME_ID, VOLUME_ID_SIZE, FEATURE_ENCRYPTED, FEATURE_USER_KEYS, VERSION_ENCRYPTED, INLINE_MAX, INLINE_DEPTH, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
+    FEATURE_COMPRESSION, FEATURE_POOL, FEATURE_INLINE, VERSION_INLINE, FEATURE_VOLUME_ID, VERSION_VOLUME_ID, VOLUME_ID_SIZE, FEATURE_ENCRYPTED, FEATURE_USER_KEYS, VERSION_ENCRYPTED, INLINE_MAX, INLINE_DEPTH, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
     quotas_from_bytes, quotas_to_bytes,
     VERSION_BIG, MAX_FILE_SIZE26, INLINE_MAX9, max_depth, wide, wide_from, is_dir8, is_hash8, dir_meta_fits, to_disk, from_disk,
 };
@@ -726,7 +726,9 @@ pub fn format_encrypted_with<D: BlockDevice>(device: &mut D, total_blocks: u64, 
 /// hold (an encrypted volume's, `seal::SEAL_FAILED`) is a checksum error,
 /// as a CRC32 that does not is.
 fn sealed_error(number: u64, error: DeviceError) -> Error {
-    if error.what == crate::seal::SEAL_FAILED {
+    // A pool's block no side may give before the mount has chosen (fs-pool-1,
+    // mount step 2) is a mismatch too: the mount may fall back over it.
+    if error.what == crate::seal::SEAL_FAILED || error.what == crate::pool::NO_SIDE.what {
         Error::Checksum(number)
     } else if error.what == crate::seal::KEY_ABSENT {
         Error::Locked
@@ -762,7 +764,21 @@ pub fn format26<D: BlockDevice>(device: &mut D, total_blocks: u64) -> Result<()>
     format_as(device, total_blocks, VERSION_BIG)
 }
 
+/// An empty volume of version 26 on a pool (fs-pool-1, `pool::Pool::create`):
+/// as `format26`, its superblock saying FEATURE_POOL and the pool's id as
+/// its volume id. Its two slot writes are the pool's first commit.
+pub fn format_pool<D: BlockDevice>(device: &mut D, total_blocks: u64, pool: [u8; VOLUME_ID_SIZE]) -> Result<()> {
+    if !device.is_pool() || pool == [0; VOLUME_ID_SIZE] {
+        return Err(Error::Corrupt(String::from("a pool's volume is made on the pool, with its id")));
+    }
+    format_with(device, total_blocks, VERSION_BIG, FEATURE_POOL | FEATURE_VOLUME_ID, pool)
+}
+
 fn format_as<D: BlockDevice>(device: &mut D, total_blocks: u64, version: u32) -> Result<()> {
+    format_with(device, total_blocks, version, 0, [0; VOLUME_ID_SIZE])
+}
+
+fn format_with<D: BlockDevice>(device: &mut D, total_blocks: u64, version: u32, features: u32, volume_id: [u8; VOLUME_ID_SIZE]) -> Result<()> {
     if !(8..=max_blocks(version)).contains(&total_blocks) {
         return Err(Error::BadSize);
     }
@@ -772,7 +788,8 @@ fn format_as<D: BlockDevice>(device: &mut D, total_blocks: u64, version: u32) ->
     // (The root and the size named after `new`, which seals as version 1:
     // a version-26 root may be past u32 on the disk, and its size past
     // u32 too, which version 1 cannot say.)
-    let sb = Superblock { version, total_blocks, root_dir: FIRST_DATA, root_check: block_check(&root), ..Superblock::new(8, 1, 0) };
+    let mut sb = Superblock { version, total_blocks, root_dir: FIRST_DATA, root_check: block_check(&root), volume_id, ..Superblock::new(8, 1, 0) };
+    sb.features_word = features;
     device.write_block(SUPER_A, &sb.sealed().to_block())?;
     device.write_block(SUPER_B, &empty_block())?;
     device.flush()?;
@@ -1308,6 +1325,15 @@ pub struct View<'a, D: BlockDevice> {
     root: Ptr,
 }
 
+/// A view gone: reads with `&mut` heal again once none is alive.
+impl<D: BlockDevice> Drop for View<'_, D> {
+    fn drop(&mut self) {
+        if self.volume.pool {
+            self.volume.views.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
 impl<D: BlockDevice> View<'_, D> {
     /// The root directory's block and check: `Volume::view_at` (crate
     /// only) gives a view of the same tree again.
@@ -1439,6 +1465,21 @@ impl<D: BlockDevice> DevCell<D> {
             return self.read_medium_shared(number, block);
         }
         self.with_mut(|device| device.read_medium(number, block))
+    }
+
+    fn read_checked_heal(&self, number: u64, block: &mut Block, check: u32) -> core::result::Result<crate::device::Heal, DeviceError> {
+        if D::SHARED {
+            return self.read_checked_heal_shared(number, block, check);
+        }
+        self.with_mut(|device| device.read_checked_heal(number, block, check))
+    }
+
+    /// A pool's sides mended with a block's good bytes (fs-pool-1).
+    fn mend_sides(&self, number: u64, block: &Block, sides: crate::device::Sides) -> core::result::Result<(), DeviceError> {
+        if D::SHARED {
+            return self.mend_sides_shared(number, block, sides);
+        }
+        self.with_mut(|device| device.mend_sides(number, block, sides))
     }
 
     /// `mend`'s write: metadata, sealed with the volume's key.
@@ -1655,6 +1696,23 @@ pub struct Volume<D: BlockDevice> {
     /// by the last commit - if there is one (taajfs-fallback-1): where a
     /// map made again from the tree looks for bad sectors it kept out.
     on_disk: Option<Bitmap>,
+    /// Whether the volume is a pool's (fs-pool-1, FEATURE_POOL): its device
+    /// a `pool::Pool`, its commits keeping the feature and no record, its
+    /// generations above the device's floor, its reads healing sides.
+    pool: bool,
+    /// The `View`s alive (fs-pool-1): a read while one is is a view's - a
+    /// `&mut` entry point cannot run beside it - and heals nothing
+    /// (`heal_mode`).
+    views: core::sync::atomic::AtomicUsize,
+}
+
+/// Whether a read may mend a pool's sides (fs-pool-1, taajfs-pools.md part
+/// 2): `Yes` from the volume's `&mut` entry points, whose pointers are the
+/// tree's as it is now; `No` from a `View`'s, whose tree may be older.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealMode {
+    Yes,
+    No,
 }
 
 /// How many commits before 2^32 a volume below version 26 is raised to
@@ -1869,8 +1927,31 @@ impl<D: BlockDevice> Volume<D> {
                 }
             }
         };
+        volume.tell_mounted()?;
         volume.load_quotas()?;
         Ok(volume)
+    }
+
+    /// The device told which generation was mounted (fs-pool-1, mount step
+    /// 3), before anything is written: a pool takes that generation's
+    /// configuration, judges its members, and restores the slot rule. Its
+    /// refusal - a split brain, a member missing - in words.
+    fn tell_mounted(&mut self) -> Result<()> {
+        match self.device.mounted(self.sb.generation) {
+            Ok(()) => Ok(()),
+            Err(crate::device::Refusal::Device(error)) => Err(Error::Device(error)),
+            Err(crate::device::Refusal::Refused(why)) => Err(Error::Corrupt(why)),
+        }
+    }
+
+    /// Whether this read may mend a pool's sides (`HealMode`): no `View`
+    /// is alive.
+    fn heal_mode(&self) -> HealMode {
+        if self.views.load(core::sync::atomic::Ordering::Acquire) == 0 {
+            HealMode::Yes
+        } else {
+            HealMode::No
+        }
     }
 
     /// `mount` with no falling back (taajfs-fallback-1): the newest
@@ -1893,6 +1974,9 @@ impl<D: BlockDevice> Volume<D> {
             && Superblock::parse(&block).generation > volume.sb.generation;
         if newer {
             return Err((volume.into_device(), Error::Corrupt(String::from("the newest superblock's commit did not land whole: an older state, not taken without a password"))));
+        }
+        if let Err(error) = volume.tell_mounted() {
+            return Err((volume.into_device(), error));
         }
         match volume.load_quotas() {
             Ok(()) => Ok(volume),
@@ -2084,6 +2168,8 @@ impl<D: BlockDevice> Volume<D> {
             fallen_back: unread,
             kept_out,
             on_disk: None,
+            pool: false,
+            views: core::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
             #[cfg(test)]
@@ -2094,6 +2180,16 @@ impl<D: BlockDevice> Volume<D> {
         volume.copies = volume.sb.copies();
         volume.compression = volume.sb.features() & FEATURE_COMPRESSION != 0;
         volume.inline = volume.sb.features() & FEATURE_INLINE != 0;
+        // A pool's volume only on the pool (fs-pool-1): a member's slot
+        // mounted alone would write one side of it.
+        volume.pool = volume.sb.features() & FEATURE_POOL != 0;
+        if volume.pool != volume.device.is_pool() {
+            let why = match volume.sb.volume_id() {
+                Some(id) if volume.pool => format!("a member of pool {}: mount the pool", crate::pool::id_text(&id)),
+                _ => String::from("a pool's device holds a volume that is not a pool's"),
+            };
+            return Err((volume.into_device(), Error::Corrupt(why)));
+        }
         Ok(volume)
     }
 
@@ -2446,6 +2542,11 @@ impl<D: BlockDevice> Volume<D> {
     /// below was moved, 4 KiB at a time, three times more). What `block`
     /// holds after an error is no block to use.
     fn read_checked_into(&self, (number, check): Ptr, block: &mut Block) -> Result<()> {
+        // A pool (fs-pool-1): the device reads every side it must, and
+        // says which to mend - a read with `&mut` mends them now.
+        if self.pool && check != 0 && self.heal_mode() == HealMode::Yes {
+            return self.read_healing(number, check, block);
+        }
         let primary = if check == 0 {
             self.device.read_block(number, block).map_err(|e| sealed_error(number, e))
         } else {
@@ -2506,6 +2607,69 @@ impl<D: BlockDevice> Volume<D> {
         // read with `&self` only: held in the cache as any write, J78).
         if self.device.mend(number, block).is_ok() {
             self.mended.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Block `number` read through its pointer's `check` on a pool, with
+    /// `&mut` (`HealMode::Yes`, fs-pool-1, taajfs-pools.md part 2): the
+    /// sides that gave other bytes before one that matched are mended now,
+    /// in the call that read it - no commit can come between - if the
+    /// guard holds (`mend_sides`).
+    fn read_healing(&self, number: u64, check: u32, block: &mut Block) -> Result<()> {
+        match self.device.read_checked_heal(number, block, check) {
+            Ok(heal) if heal.matched => {
+                if heal.sides != 0 {
+                    self.mend_sides(number, block, heal.sides);
+                }
+                Ok(())
+            }
+            Ok(_) => Err(Error::Checksum(number)),
+            Err(error) => Err(sealed_error(number, error)),
+        }
+    }
+
+    /// A pool's `sides` written with block `number`'s good bytes (fs-pool-1):
+    /// the guard of `mend`, which the copies' mend has - a block the
+    /// committed tree uses, that nothing since the last commit was handed
+    /// or written. With the volume's rule that a read with `&mut` follows
+    /// pointers from the tree as it is now, and keeps none across a commit,
+    /// the pointer is the current one, and so are the bytes. A device that
+    /// will not (not mounted yet, a side failing) is left as it is: the
+    /// next read finds the good side again.
+    fn mend_sides(&self, number: u64, block: &Block, sides: crate::device::Sides) {
+        let ours = self.used.get(number) == Some(true);
+        if !self.mending || !ours || self.written.contains_key(&number) || self.fresh.contains(&number) {
+            return;
+        }
+        if self.device.mend_sides(number, block, sides).is_ok() {
+            self.mended.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// A pool's data blocks from `first` on, read again one by one from
+    /// `bad` - the first that did not match - each through its check
+    /// (fs-pool-1, taajfs-pools.md part 2, the data path): another side
+    /// for each, mended as `read_healing` mends with `&mut`; the rest of
+    /// the run, already read, summed for the next that does not match.
+    fn reread_data(&self, first: u64, target: &mut [u8], checks: &[u32], mut bad: usize) -> Result<()> {
+        loop {
+            let number = first + bad as u64;
+            let block: &mut Block = (&mut target[bad * BLOCK_SIZE..(bad + 1) * BLOCK_SIZE]).try_into().expect("a block");
+            if self.heal_mode() == HealMode::Yes {
+                self.read_healing(number, checks[bad], block)?;
+            } else {
+                match self.device.read_checked_block(number, block, checks[bad]) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(Error::Checksum(number)),
+                    Err(error) => return Err(sealed_error(number, error)),
+                }
+            }
+            // The rest of the run is in hand: the next that does not match.
+            let next = bad + 1;
+            match crate::device::first_mismatch(&target[next * BLOCK_SIZE..], &checks[next..]) {
+                None => return Ok(()),
+                Some(n) => bad = next + n,
+            }
         }
     }
 
@@ -4769,6 +4933,11 @@ impl<D: BlockDevice> Volume<D> {
         if self.encrypted() {
             return Err(Error::Encrypted("its volume id binds every block's seal: it is not changed"));
         }
+        // A pool's volume id is its pool id, in every member's label
+        // (fs-pool-1): not changed in this lane.
+        if self.pool {
+            return Err(Error::Corrupt(String::from("a pool's volume id is its pool id: it is not changed")));
+        }
         self.giving_id = true;
         let result = (|| {
             self.allow_checksums()?;
@@ -5717,9 +5886,10 @@ impl<D: BlockDevice> Volume<D> {
         // is exhausted too (a volume that may be raised was raised long
         // before, `big_first_use`; an encrypted one stops here). From 26
         // it is a u64.
+        // On a pool (fs-pool-1) above the device's floor too: generations
+        // are never used twice, after a fallback or a failed flush either.
         let generation = self
-            .sb
-            .generation
+            .last_generation()
             .checked_add(1)
             .filter(|&next| version >= VERSION_BIG || u32::try_from(next).is_ok())
             .ok_or_else(|| Error::Corrupt("generation counter exhausted".to_string()))?;
@@ -5746,7 +5916,10 @@ impl<D: BlockDevice> Volume<D> {
         // would pass a whole commit over for what its copy mends, or take
         // a commit with one block of a pair missing for a whole one. Such
         // a volume chose safety over speed: its commits flush twice.
-        let recording = version >= VERSION_RECORD && !self.encrypted() && !self.copies;
+        // Nor on a pool (fs-pool-1): a record checked through a mirror holds
+        // when one side holds a block, so a cut could leave a committed
+        // block on one side only - two flushes there, on every member.
+        let recording = version >= VERSION_RECORD && !self.encrypted() && !self.copies && !self.pool;
         self.next_record = None;
         if recording {
             self.next_record = Some(self.spending(Spending::Commit, |v| v.allocate())?);
@@ -5800,6 +5973,10 @@ impl<D: BlockDevice> Volume<D> {
                 features |= FEATURE_USER_KEYS;
             }
             features &= !FEATURE_RECORD;
+            // A pool's every commit says so (fs-pool-1).
+            if self.pool {
+                features |= FEATURE_POOL;
+            }
         }
         // The record: every block this commit wrote that its map keeps
         // used, with what was written there - if they fit in one block.
@@ -6557,7 +6734,17 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The stamp the next commit gives what it changes: its generation.
     fn next_stamp(&self) -> u64 {
-        self.sb.generation + 1
+        self.last_generation() + 1
+    }
+
+    /// The generation the next commit is one past: the superblock's, or on
+    /// a pool the higher of it and the device's floor (fs-pool-1).
+    fn last_generation(&self) -> u64 {
+        if self.pool {
+            self.sb.generation.max(self.device.generation_floor())
+        } else {
+            self.sb.generation
+        }
     }
 
     /// Makes both superblock slots say at least `version`, before the
@@ -6641,6 +6828,11 @@ impl<D: BlockDevice> Volume<D> {
     pub fn allow_copies(&mut self) -> Result<()> {
         if self.copies {
             return Ok(());
+        }
+        // A pool's redundancy is its mirrors (fs-pool-1): a copy could land
+        // on its block's column, and the resilver does not walk copies.
+        if self.pool {
+            return Err(Error::Corrupt(String::from("a pool keeps no copies of its metadata: its mirrors are its redundancy")));
         }
         // (Raised straight to 16 by the one commit: a volume too full
         // for the copies is left as it was, version and all - but for one
@@ -9848,6 +10040,7 @@ impl<D: BlockDevice> Volume<D> {
                 // match this check before answers without summing them.
                 match self.device.read_checked_blocks(first, &mut run[..], &[check]) {
                     Ok(None) => {}
+                    Ok(Some(_)) if self.pool => self.reread_data(first, &mut run[..], &[check], 0)?,
                     Ok(Some(_)) => return Err(Error::Checksum(number)),
                     Err(error) => return Err(sealed_error(first, error)),
                 }
@@ -9874,6 +10067,7 @@ impl<D: BlockDevice> Volume<D> {
             checks.extend(pieces[piece..end].iter().map(|&((_, check), ..)| check));
             let read = match self.device.read_checked_blocks(first, target, &checks) {
                 Ok(None) => Ok(()),
+                Ok(Some(n)) if self.pool => self.reread_data(first, target, &checks, n),
                 Ok(Some(n)) => Err(Error::Checksum(pieces[piece + n].0 .0)),
                 Err(error) => Err(sealed_error(first, error)),
             };
@@ -9916,6 +10110,10 @@ impl<D: BlockDevice> Volume<D> {
         // Views are how readers come: the yield hook first (sync.rs's
         // rule), or their waits spin out whole time slices.
         assert!(crate::sync::yield_set(), "a View before taajfs::sync::set_yield");
+        // Counted on a pool only, the one reader of the count.
+        if self.pool {
+            self.views.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        }
         View { volume: self, root }
     }
 
@@ -11190,6 +11388,9 @@ impl<D: BlockDevice> Volume<D> {
     /// tree (`repairing`).
     pub(crate) fn open_for_repair(device: D, slot: u64, reached: &Bitmap, newest: u64) -> core::result::Result<Volume<D>, (D, Error)> {
         let mut volume = Self::open(device, Some(slot))?;
+        if let Err(error) = volume.tell_mounted() {
+            return Err((volume.into_device(), error));
+        }
         if volume.sb.free_map() == 0 || volume.read_free_map().is_err() {
             volume.map = None;
             volume.used = Bitmap::new(volume.sb.total_blocks);

@@ -258,13 +258,18 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             return Err(format!("block {number} is outside the volume"));
         }
         let mut block = empty_block();
-        self.device.read_block(number, &mut block).map_err(|e| format!("block {number} cannot be read: {e}"))?;
-        if check != 0 {
-            if block_check(&block) != check {
-                return Err(format!("block {number} is not what was written (its checksum does not match)"));
-            }
-            self.checked += 1;
+        if check == 0 {
+            self.device.read_block(number, &mut block).map_err(|e| format!("block {number} cannot be read: {e}"))?;
+            return Ok(block);
         }
+        // Through the device's check (fs-pool-1): a pool reads another side
+        // when one does not match; a plain device sums the block as this
+        // did.
+        let good = self.device.read_checked_block(number, &mut block, check).map_err(|e| format!("block {number} cannot be read: {e}"))?;
+        if !good {
+            return Err(format!("block {number} is not what was written (its checksum does not match)"));
+        }
+        self.checked += 1;
         Ok(block)
     }
 
@@ -1099,8 +1104,14 @@ pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result
             return Err(format!("block {number} is outside the volume"));
         }
         let mut block = empty_block();
-        device.read_block(number, &mut block).map_err(|e| format!("block {number} cannot be read: {e}"))?;
-        if check != 0 && block_check(&block) != check {
+        // Through the device's check (fs-pool-1): a pool reads another
+        // side when one does not match; a plain device sums the block.
+        let good = if check == 0 {
+            device.read_block(number, &mut block).map(|()| true)
+        } else {
+            device.read_checked_block(number, &mut block, check)
+        };
+        if !good.map_err(|e| format!("block {number} cannot be read: {e}"))? {
             return Err(format!("block {number} is not what was written (its checksum does not match)"));
         }
         Ok(block)
@@ -1340,16 +1351,38 @@ struct Watched<'a, D: BlockDevice> {
     unread: Option<String>,
 }
 
-impl<D: BlockDevice> BlockDevice for Watched<'_, D> {
-    fn read_block(&mut self, number: u64, buffer: &mut Block) -> core::result::Result<(), crate::device::DeviceError> {
-        let result = self.inner.read_block(number, buffer);
+impl<D: BlockDevice> Watched<'_, D> {
+    fn watch<T>(&mut self, number: u64, result: core::result::Result<T, crate::device::DeviceError>) -> core::result::Result<T, crate::device::DeviceError> {
         if let Err(error) = &result {
-            // A seal that does not hold is damage, as a checksum is.
-            if error.what != crate::seal::SEAL_FAILED && self.unread.is_none() {
+            // A seal that does not hold is damage, as a checksum is; so is
+            // a pool's block no side may give before the mount (fs-pool-1),
+            // as `Volume::mount` takes it.
+            let damage = error.what == crate::seal::SEAL_FAILED || error.what == crate::pool::NO_SIDE.what;
+            if !damage && self.unread.is_none() {
                 self.unread = Some(format!("block {number} cannot be read: {error}"));
             }
         }
         result
+    }
+}
+
+impl<D: BlockDevice> BlockDevice for Watched<'_, D> {
+    fn read_block(&mut self, number: u64, buffer: &mut Block) -> core::result::Result<(), crate::device::DeviceError> {
+        let result = self.inner.read_block(number, buffer);
+        self.watch(number, result)
+    }
+    // Checked reads go to the device's own (fs-pool-1: a pool's fail over
+    // to another side, as `Volume::mount`'s do); on any other device the
+    // same as the defaults.
+    fn read_checked_block(&mut self, number: u64, buffer: &mut Block, check: u32) -> core::result::Result<bool, crate::device::DeviceError> {
+        let result = self.inner.read_checked_block(number, buffer, check);
+        self.watch(number, result)
+    }
+    fn read_checked_blocks(&mut self, first: u64, buffer: &mut [u8], checks: &[u32]) -> core::result::Result<Option<usize>, crate::device::DeviceError> {
+        // (The run's first block named: which of them did not read, the
+        // device does not say.)
+        let result = self.inner.read_checked_blocks(first, buffer, checks);
+        self.watch(first, result)
     }
     fn write_block(&mut self, _: u64, _: &Block) -> core::result::Result<(), crate::device::DeviceError> {
         Err(crate::device::DeviceError::new("a check writes nothing"))

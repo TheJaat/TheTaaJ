@@ -141,7 +141,7 @@ use core::alloc::Layout;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use crate::device::{BlockDevice, DeviceError};
+use crate::device::{BlockDevice, DeviceError, Heal, Refusal, Sides};
 use crate::format::{block_check, Block, BLOCK_SIZE};
 use crate::sync::{Guard, Lock};
 
@@ -713,6 +713,13 @@ pub struct Cache<D: BlockDevice> {
     misses: AtomicU64,
     /// Checked reads answered by a check kept, nothing summed.
     sums_saved: AtomicU64,
+    /// Whether the device is a pool (fs-pool-1, taajfs-pools.md part 2,
+    /// "The block cache"): checks are carried down - a checked miss asks
+    /// the device with its check, so that it may read another side; a run
+    /// read with checks keeps only the blocks that matched; and clean
+    /// bytes held unverified that do not match are dropped and asked for
+    /// again. On any other device none of it: as before.
+    pool: bool,
     /// Every shard's arena (after `shards`: dropped after them).
     _memory: Memory,
     #[cfg(test)]
@@ -750,6 +757,7 @@ impl<D: BlockDevice> Cache<D> {
         assert!(shards.is_power_of_two() && shards <= capacity, "shards: a power of two, at most the capacity");
         let data_share = data_share.min(capacity);
         let memory = Memory::new(capacity);
+        let pool = device.is_pool();
         let mut first = 0;
         let shards = (0..shards)
             .map(|n| {
@@ -768,6 +776,7 @@ impl<D: BlockDevice> Cache<D> {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             sums_saved: AtomicU64::new(0),
+            pool,
             _memory: memory,
             #[cfg(test)]
             between: None,
@@ -996,6 +1005,111 @@ impl<D: BlockDevice> Cache<D> {
         }
     }
 
+    /// A checked read of block `number` on a pool (fs-pool-1): from memory
+    /// if what is kept matches `check` (a check kept for it answers without
+    /// a sum); clean bytes kept unverified that do not match are let go
+    /// and the device asked again - never a block held to be written,
+    /// whose mismatch is the answer. A miss asks the device with the check
+    /// (`read_checked_heal` with `heal`, else `read_checked_block`), and
+    /// keeps the bytes only if they matched, verified.
+    fn fetch_checked(&self, number: u64, buffer: &mut Block, check: u32, heal: bool) -> Result<Heal, DeviceError> {
+        let shard = self.shard(number);
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let writes = {
+                let mut held = shard.lock();
+                if let Some(slot) = held.touch(number) {
+                    *buffer = *held.arena.get(slot);
+                    self.hits.fetch_add(1, Relaxed);
+                    let entry = &held.blocks[&number];
+                    let (generation, checked, dirty) = (entry.generation, entry.checked, entry.dirty);
+                    drop(held);
+                    if checked == Some(check) {
+                        self.sums_saved.fetch_add(1, Relaxed);
+                        return Ok(Heal { matched: true, sides: 0 });
+                    }
+                    if block_check(buffer) == check {
+                        self.record(number, generation, check);
+                        return Ok(Heal { matched: true, sides: 0 });
+                    }
+                    if dirty || tries >= FETCH_TRIES {
+                        return Ok(Heal { matched: false, sides: 0 });
+                    }
+                    // Read plainly from one side, perhaps a bad one: let go
+                    // (if still those bytes), and the device asked.
+                    let mut held = shard.lock();
+                    if held.blocks.get(&number).is_some_and(|entry| entry.generation == generation && !entry.dirty) {
+                        held.forget(number);
+                    }
+                    continue;
+                }
+                held.writes
+            };
+            let found = {
+                let mut device = self.device.lock();
+                if heal {
+                    device.read_checked_heal(number, buffer, check)?
+                } else {
+                    Heal { matched: device.read_checked_block(number, buffer, check)?, sides: 0 }
+                }
+            };
+            self.misses.fetch_add(1, Relaxed);
+            #[cfg(test)]
+            if let Some(missed) = &self.missed {
+                missed(self, number);
+            }
+            let mut held = shard.lock();
+            if let Some(entry) = held.blocks.get(&number) {
+                // Kept meanwhile: its copy, the one the cache gives - judged.
+                let kept = *held.arena.get(entry.slot);
+                let (generation, checked, dirty) = (entry.generation, entry.checked, entry.dirty);
+                drop(held);
+                let matched = checked == Some(check) || block_check(&kept) == check;
+                if matched {
+                    *buffer = kept;
+                    if checked != Some(check) {
+                        self.record(number, generation, check);
+                    }
+                    // The kept copy is the answer: it matched, whatever the
+                    // device gave this reader.
+                    return Ok(Heal { matched: true, sides: if found.matched { found.sides } else { 0 } });
+                }
+                if dirty || !found.matched {
+                    // Held to be written: its mismatch is the answer.
+                    *buffer = kept;
+                    return Ok(Heal { matched: false, sides: 0 });
+                }
+                // Read plainly by another reader from a bad side: let go
+                // (if still those bytes); what the device gave matched.
+                let mut held = shard.lock();
+                if held.blocks.get(&number).is_some_and(|entry| entry.generation == generation && !entry.dirty) {
+                    held.forget(number);
+                }
+                drop(held);
+                if tries < FETCH_TRIES {
+                    continue;
+                }
+                return Ok(found);
+            }
+            if held.writes != writes {
+                // As `fetch`: put here to be written and let go meanwhile.
+                if tries < FETCH_TRIES {
+                    continue;
+                }
+                return Ok(found);
+            }
+            if found.matched {
+                let generation = self.next_generation();
+                held.remember(number, buffer, false, generation, &self.device)?;
+                if let Some(entry) = held.blocks.get_mut(&number) {
+                    entry.checked = Some(check);
+                }
+            }
+            return Ok(found);
+        }
+    }
+
     /// A match of `check`, summed outside the lock on a copy of block
     /// `number` taken when its entry was of `generation`, kept on the
     /// entry - only if it still is: else its bytes are not the ones
@@ -1026,6 +1140,13 @@ impl<D: BlockDevice> Cache<D> {
         if checks.is_some() {
             kept.resize(count, None);
         }
+        // On a pool, whether each block found kept was held to be written:
+        // clean ones that do not match are let go (fs-pool-1).
+        let carry = self.pool && checks.is_some();
+        let mut dirty: Vec<bool> = Vec::new();
+        if carry {
+            dirty.resize(count, false);
+        }
         let mut writes: Vec<u64> = Vec::new();
         let mut n = 0;
         while n < count {
@@ -1037,6 +1158,9 @@ impl<D: BlockDevice> Cache<D> {
                     if checks.is_some() {
                         let entry = &held.blocks[&(first + n as u64)];
                         kept[n] = Some((entry.generation, entry.checked));
+                        if carry {
+                            dirty[n] = entry.dirty;
+                        }
                     }
                     n += 1;
                     continue;
@@ -1055,7 +1179,18 @@ impl<D: BlockDevice> Cache<D> {
                 writes.push(held.writes);
                 end += 1;
             }
-            self.device.lock().read_blocks(first + n as u64, &mut buffer[n * size..end * size])?;
+            // On a pool, through the device's checks: the blocks before the
+            // first it says does not match did (fs-pool-1).
+            let matched_below = match checks {
+                Some(checks) if carry => match self.device.lock().read_checked_blocks(first + n as u64, &mut buffer[n * size..end * size], &checks[n..end])? {
+                    None => end,
+                    Some(bad) => n + bad,
+                },
+                _ => {
+                    self.device.lock().read_blocks(first + n as u64, &mut buffer[n * size..end * size])?;
+                    n
+                }
+            };
             self.misses.fetch_add((end - n) as u64, Relaxed);
             #[cfg(test)]
             if let Some(missed) = &self.missed {
@@ -1071,6 +1206,9 @@ impl<D: BlockDevice> Cache<D> {
                     bytes.copy_from_slice(&held.arena.get(entry.slot)[..]);
                     if checks.is_some() {
                         kept[k] = Some((entry.generation, entry.checked));
+                        if carry {
+                            dirty[k] = entry.dirty;
+                        }
                     }
                     continue;
                 }
@@ -1092,9 +1230,23 @@ impl<D: BlockDevice> Cache<D> {
                 if !keep {
                     continue;
                 }
+                // On a pool only a block that matched is kept, verified.
+                let mut verified = None;
+                if let (true, Some(checks)) = (carry, checks) {
+                    let check = checks[k];
+                    if check != 0 && k >= matched_below && (k == matched_below || block_check(bytes) != check) {
+                        continue;
+                    }
+                    verified = (check != 0).then_some(check);
+                }
                 let generation = self.next_generation();
                 if held.keep_data(number, bytes, generation) && checks.is_some() {
-                    kept[k] = Some((generation, None));
+                    if let Some(check) = verified {
+                        if let Some(entry) = held.blocks.get_mut(&number) {
+                            entry.checked = Some(check);
+                        }
+                    }
+                    kept[k] = Some((generation, verified));
                 }
             }
             n = end;
@@ -1113,6 +1265,17 @@ impl<D: BlockDevice> Cache<D> {
             }
             if block_check(&buffer[n * size..(n + 1) * size]) != check {
                 bad.get_or_insert(n);
+                // On a pool, clean bytes held unverified that do not match
+                // were read plainly from one side: let go, so the read
+                // again asks the device (fs-pool-1).
+                if let (true, Some((generation, _))) = (carry, kept) {
+                    if !dirty[n] {
+                        let mut held = self.shard(first + n as u64).lock();
+                        if held.blocks.get(&(first + n as u64)).is_some_and(|entry| entry.generation == generation && !entry.dirty) {
+                            held.forget(first + n as u64);
+                        }
+                    }
+                }
                 continue;
             }
             if let Some((generation, _)) = kept {
@@ -1137,6 +1300,9 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     /// bytes (`record`). A block not here is read from the device and
     /// kept, as `read_block` does.
     fn read_checked_block_shared(&self, number: u64, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
+        if self.pool {
+            return Ok(self.fetch_checked(number, buffer, check, false)?.matched);
+        }
         let kept = self.fetch(number, buffer)?;
         if kept.is_some_and(|(_, checked)| checked == Some(check)) {
             self.sums_saved.fetch_add(1, Relaxed);
@@ -1196,6 +1362,21 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         self.device.lock().read_medium(number, buffer)
     }
 
+    /// On a pool, a miss asks the device, which says the sides to mend
+    /// (fs-pool-1); the good bytes are kept, verified.
+    fn read_checked_heal_shared(&self, number: u64, buffer: &mut Block, check: u32) -> Result<Heal, DeviceError> {
+        if self.pool {
+            return self.fetch_checked(number, buffer, check, true);
+        }
+        Ok(Heal { matched: self.read_checked_block_shared(number, buffer, check)?, sides: 0 })
+    }
+
+    /// Straight to the device, not held as a write (fs-pool-1): the bytes
+    /// are the committed tree's, and those this cache keeps already.
+    fn mend_sides_shared(&self, number: u64, buffer: &Block, sides: Sides) -> Result<(), DeviceError> {
+        self.device.lock().mend_sides(number, buffer, sides)
+    }
+
     /// Held, as a write: sealed with the volume's key when it goes.
     fn mend_shared(&self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
         self.device.lock().key_block(number, 0);
@@ -1221,6 +1402,31 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
 
     fn read_checked_block(&mut self, number: u64, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
         self.read_checked_block_shared(number, buffer, check)
+    }
+
+    fn read_checked_heal(&mut self, number: u64, buffer: &mut Block, check: u32) -> Result<Heal, DeviceError> {
+        self.read_checked_heal_shared(number, buffer, check)
+    }
+
+    fn mend_sides(&mut self, number: u64, buffer: &Block, sides: Sides) -> Result<(), DeviceError> {
+        self.device.get_mut().mend_sides(number, buffer, sides)
+    }
+
+    fn is_pool(&self) -> bool {
+        self.pool
+    }
+
+    fn generation_floor(&self) -> u64 {
+        if self.pool {
+            self.device.lock().generation_floor()
+        } else {
+            0
+        }
+    }
+
+    /// Nothing is held to be written before a mount: the device's own.
+    fn mounted(&mut self, generation: u64) -> Result<(), Refusal> {
+        self.device.get_mut().mounted(generation)
     }
 
     /// Held, as `write_block`, with its check kept: read back, it is not

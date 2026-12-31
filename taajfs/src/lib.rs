@@ -65,7 +65,7 @@ pub(crate) fn covering() -> bool {
     std::env::var_os("TAAJ_COVERAGE").is_some()
 }
 pub use device::{discard_pieces, BlockDevice, CachingDisk, DeviceError, Heal, MemDevice, Refusal, Sides, SparseCachingDisk};
-pub use volume::{format as format_volume, format17 as format_volume17, format26 as format_volume26, format8 as format_volume8, format_encrypted, format_encrypted_with, Error, FileInfo, HeldVersion, Metadata, Scrub, ScrubCounts, Trim, View, Volume, WipeBegun, Wiped, Reseal};
+pub use volume::{format as format_volume, format17 as format_volume17, format26 as format_volume26, format8 as format_volume8, format_pool, format_encrypted, format_encrypted_with, Error, FileInfo, HeldVersion, Metadata, Scrub, ScrubCounts, Trim, View, Volume, WipeBegun, Wiped, Reseal};
 
 /// The test build's allocator (fs-pool-1): the system's, counting the
 /// bytes each thread has in use and the most it had since a mark, so a
