@@ -281,6 +281,18 @@ pub trait BlockDevice {
         false
     }
 
+    /// The change of a pool's members that its public change checked and
+    /// staged, made (`apply`) or dropped (fs-pool-1, phase 3:
+    /// `Volume::pool_change` commits the changes it holds between the two,
+    /// only once the change is known to be taken). For `pool add`, the
+    /// volume's size after commit B and whether commit A is to be made.
+    /// The default, a device with no pool below it, refuses: a wrapper that
+    /// does not pass this down would otherwise lose the change unseen.
+    fn pool_staged(&mut self, apply: bool) -> Result<Option<(u64, bool)>, alloc::string::String> {
+        let _ = apply;
+        Err(alloc::string::String::from("the device holds no pool to change"))
+    }
+
     /// Every block written so far, on the medium - not only in the
     /// device's cache, where a power cut would lose it, or let a later
     /// write land before an earlier one. A disk answers a write as soon

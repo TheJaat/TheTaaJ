@@ -607,6 +607,12 @@ pub struct Options {
     pub pool: Option<[u8; ID_SIZE]>,
     /// Random bytes, for a new epoch's id.
     pub random: fn(&mut [u8]),
+    /// Take a new device that holds something else - another pool's
+    /// member, a volume, a partition table, a file system - and write
+    /// over it (fs-pool-1, phase 3: `--force`). Never on its own: without
+    /// it such a device is refused, naming what is on it, before anything
+    /// is written (`foreign_contents`).
+    pub overwrite: bool,
 }
 
 /// What a pool answers before the volume has said which generation it
@@ -688,6 +694,9 @@ pub struct Counts {
     /// Blocks a scrub found bad on it and on every other side that may be
     /// a source: lost, not mended.
     pub lost: u64,
+    /// Reads it answered with an error (fs-pool-1, phase 3): a disk gone
+    /// for a moment, never counted as damage.
+    pub read_errors: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -798,6 +807,41 @@ pub struct Pool<M: BlockDevice> {
     /// Devices set aside by `import_only`: not judged, taken back as new
     /// disks by the mount if listed.
     aside: Vec<usize>,
+    /// What happened worth a line in the log since the last `take_events`
+    /// (fs-pool-1, phase 3): a block mended on a side, a side that could
+    /// not be read, a member failed. At most EVENTS_MAX kept; the rest
+    /// counted in `events_dropped`.
+    events: Vec<String>,
+    events_dropped: u64,
+    /// A change of the members checked and waiting to be made
+    /// (`apply_staged`): the public changes only check and stage, so that
+    /// `Volume::pool_change` commits the changes it holds only once the
+    /// change is known to be taken - a refused change has no side effect
+    /// (fs-pool-1, phase 3).
+    staged: Option<Staged<M>>,
+}
+
+/// The most events a pool keeps for the log between two `take_events`.
+pub const EVENTS_MAX: usize = 64;
+
+/// Where `pool add`'s group goes, and each device's blocks and the
+/// highest generation of the pool's it holds (`Pool::plan_add`).
+struct AddPlan {
+    first: u64,
+    column_blocks: u64,
+    end: u64,
+    vetted: Vec<(u64, u64)>,
+}
+
+/// A change of the members checked and waiting for `Pool::apply_staged`.
+enum Staged<M> {
+    Replace { old: [u8; ID_SIZE], device: M, id: [u8; ID_SIZE] },
+    Attach { existing: [u8; ID_SIZE], device: M, id: [u8; ID_SIZE] },
+    Detach([u8; ID_SIZE]),
+    Offline([u8; ID_SIZE]),
+    Online([u8; ID_SIZE], bool),
+    Add { devices: Vec<M>, ids: Vec<[u8; ID_SIZE]>, columns: u16, sides: u16, unit: u32 },
+    FinishAdd(Vec<M>),
 }
 
 fn bit(member: usize) -> Sides {
@@ -1086,6 +1130,9 @@ impl<M: BlockDevice> Pool<M> {
             built_on: 0,
             converting: false,
             aside: Vec::new(),
+            events: Vec::new(),
+            events_dropped: 0,
+            staged: None,
         };
         pool.base = pool.config.clone();
         for member in aside {
@@ -1177,6 +1224,12 @@ impl<M: BlockDevice> Pool<M> {
         let mut least = u64::MAX;
         for (n, mut device) in devices.into_iter().enumerate() {
             let blocks = device.blocks().ok_or_else(|| format!("device {n} cannot say how many blocks it holds"))?;
+            if !options.overwrite {
+                // (No pool yet: any pool's slots are foreign here.)
+                if let Some(what) = foreign_contents(&mut device, &[0; ID_SIZE]).map_err(|e| format!("device {n}: {e}"))? {
+                    return Err(format!("device {n} holds {what}: not written over without --force"));
+                }
+            }
             least = least.min(blocks);
             found.push((device, blocks));
         }
@@ -1229,6 +1282,9 @@ impl<M: BlockDevice> Pool<M> {
             built_on: 0,
             converting: false,
             aside: Vec::new(),
+            events: Vec::new(),
+            events_dropped: 0,
+            staged: None,
         };
         made.map_devices();
         Ok(made)
@@ -1255,6 +1311,24 @@ impl<M: BlockDevice> Pool<M> {
     /// missing.
     pub fn notes(&self) -> &[String] {
         &self.notes
+    }
+
+    /// The lines for the log since the last call (fs-pool-1, phase 3):
+    /// blocks mended, sides that could not be read, members failed - and,
+    /// last, how many more there were than it kept.
+    pub fn take_events(&mut self) -> Vec<String> {
+        let mut events = core::mem::take(&mut self.events);
+        if self.events_dropped > 0 {
+            events.push(format!("and {} more of the same kinds, not kept", self.events_dropped));
+            self.events_dropped = 0;
+        }
+        events
+    }
+
+    /// Whether the next changes may take a device that holds something
+    /// else (`Options::overwrite`): set for one request, then cleared.
+    pub fn set_overwrite(&mut self, overwrite: bool) {
+        self.options.overwrite = overwrite;
     }
 
     /// Where member `member` holds logical block `logical`: the block
@@ -1396,10 +1470,23 @@ impl<M: BlockDevice> Pool<M> {
     /// Member `i`'s device failed: never touched again in this mount.
     fn fail(&mut self, i: usize) {
         if let Some(d) = self.device_of[i] {
+            if !self.members[d].failed {
+                let id = self.members[d].id;
+                self.event(format!("member {} failed: neither written nor read again until the pool is assembled again", id_text(&id)));
+            }
             self.members[d].failed = true;
             self.members[d].dirty = false;
         }
         self.refresh_roles();
+    }
+
+    /// A line for the log (`take_events`), kept if there is room.
+    fn event(&mut self, line: String) {
+        if self.events.len() < EVENTS_MAX {
+            self.events.push(line);
+        } else {
+            self.events_dropped += 1;
+        }
     }
 
     // ---- where a block is ---------------------------------------------
@@ -1489,7 +1576,10 @@ impl<M: BlockDevice> Pool<M> {
                         done = true;
                         break;
                     }
-                    Err(e) => error = e,
+                    Err(e) => {
+                        member.counts.read_errors += 1;
+                        error = e;
+                    }
                 }
             }
             if !done {
@@ -1525,7 +1615,10 @@ impl<M: BlockDevice> Pool<M> {
                 Ok(()) if block_check(buffer) == check => return Ok(Heal { matched: true, sides: if rebuilt { 0 } else { sides } }),
                 Ok(()) => member.counts.checksum += 1,
                 Err(e) => {
+                    member.counts.read_errors += 1;
+                    let id = member.id;
                     error.get_or_insert(e);
+                    self.event(format!("block {logical}: member {} could not be read ({e}): not counted as damage", id_text(&id)));
                 }
             }
             if !rebuilt {
@@ -1859,9 +1952,13 @@ impl<M: BlockDevice> Pool<M> {
                 Ok(()) => {
                     member.dirty = true;
                     member.counts.mends += 1;
+                    let id = member.id;
+                    self.event(format!("block {logical} mended on member {} from a good side, as it was read", id_text(&id)));
                 }
                 Err(e) => {
                     error.get_or_insert(e);
+                    let id = self.config.members[i].id;
+                    self.event(format!("block {logical}: the mend of member {} failed ({e})", id_text(&id)));
                     self.fail(i);
                 }
             }
@@ -2204,7 +2301,11 @@ impl<M: BlockDevice> Pool<M> {
             let member = self.device(i);
             member.counts.reads += 1;
             let mut block = alloc::boxed::Box::new(empty_block());
-            reads.push(member.device.read_block(piece.offset, &mut block).map(|()| block));
+            let read = member.device.read_block(piece.offset, &mut block).map(|()| block);
+            if read.is_err() {
+                member.counts.read_errors += 1;
+            }
+            reads.push(read);
         }
         let mut found = Scrubbed::default();
         let write_to: Vec<usize> = if check != 0 {
@@ -2271,8 +2372,14 @@ impl<M: BlockDevice> Pool<M> {
                     member.counts.mends += 1;
                     member.counts.writes += 1;
                     found.mended += 1;
+                    let id = member.id;
+                    self.event(format!("block {logical} mended on member {} by the scrub", id_text(&id)));
                 }
-                Err(_) => self.fail(i),
+                Err(e) => {
+                    let id = self.config.members[i].id;
+                    self.event(format!("block {logical}: the scrub's mend of member {} failed ({e})", id_text(&id)));
+                    self.fail(i);
+                }
             }
         }
         Ok(found)
@@ -2384,6 +2491,56 @@ fn pool_slots_of<M: BlockDevice>(device: &mut M, pool: &[u8; ID_SIZE]) -> Result
     Ok((highest, newest.map(|(_, id)| id)))
 }
 
+/// What a device given as a new member holds that is not this pool's
+/// (fs-pool-1, phase 3), if anything: a member of another pool, a TaajFS
+/// volume, a partition table or boot sector, an ext2/3/4 volume - said in
+/// words, for the refusal that names it. A blank device, or one whose
+/// slots are this pool's own (a former member, a member of a group being
+/// added), holds nothing foreign. A device whose first blocks cannot be
+/// read is refused for that.
+pub fn foreign_contents<M: BlockDevice>(device: &mut M, pool: &[u8; ID_SIZE]) -> Result<Option<String>, String> {
+    let mut found = None;
+    let mut ours = false;
+    let mut first = empty_block();
+    for number in [SUPER_A, SUPER_B] {
+        let mut block = empty_block();
+        device.read_block(number, &mut block).map_err(|e| format!("its block {number} cannot be read ({e})"))?;
+        if number == SUPER_A {
+            first = block;
+        }
+        if let Some((_, label)) = parse_slot(&block) {
+            if &label.pool == pool {
+                ours = true;
+            } else {
+                found.get_or_insert_with(|| format!("a member of another pool, {}", id_text(&label.pool)));
+            }
+        } else if Superblock::block_is_valid(&block) {
+            let sb = Superblock::parse(&block);
+            match sb.volume_id() {
+                // A slot of this pool's whose label did not land (a cut):
+                // its own, as a former member's.
+                Some(id) if &id == pool && sb.features() & FEATURE_POOL != 0 => ours = true,
+                Some(id) => {
+                    found.get_or_insert_with(|| format!("a TaajFS volume (volume id {})", id_text(&id)));
+                }
+                None => {
+                    found.get_or_insert_with(|| String::from("a TaajFS volume"));
+                }
+            }
+        }
+    }
+    if found.is_none() && !ours {
+        if &first[512..520] == b"EFI PART" {
+            found = Some(String::from("a GPT partition table"));
+        } else if first[510] == 0x55 && first[511] == 0xAA {
+            found = Some(String::from("a partition table or a boot sector (MBR, FAT, exFAT or NTFS)"));
+        } else if u16::from_le_bytes([first[1080], first[1081]]) == 0xEF53 {
+            found = Some(String::from("an ext2, ext3 or ext4 volume"));
+        }
+    }
+    Ok(found)
+}
+
 impl<M: BlockDevice> Pool<M> {
     /// Whether the pool takes a change of its members now: mounted, no
     /// commit failed, no slot write waiting for its flush, not being made
@@ -2427,10 +2584,23 @@ impl<M: BlockDevice> Pool<M> {
         if let Some(named) = named.filter(|named| self.config.member(named).is_some() || self.members.iter().any(|m| &m.id == named)) {
             return Err(format!("the new device says it is member {} of this pool already (a disk copied block for block?)", id_text(&named)));
         }
+        self.vet_contents(device)?;
         if self.config.members.len() + more >= MAX_MEMBERS {
             return Err(format!("a pool lists at most {MAX_MEMBERS} members"));
         }
         Ok((blocks, highest))
+    }
+
+    /// A new device refused if it holds something not this pool's, unless
+    /// `Options::overwrite` (phase 3: no silent wipe).
+    fn vet_contents(&self, device: &mut M) -> Result<(), String> {
+        if self.options.overwrite {
+            return Ok(());
+        }
+        match foreign_contents(device, &self.pool).map_err(|e| format!("the new device: {e}"))? {
+            Some(what) => Err(format!("the new device holds {what}: not written over without --force")),
+            None => Ok(()),
+        }
     }
 
     /// A vetted device taken: the floor raised past every slot of the
@@ -2463,6 +2633,178 @@ impl<M: BlockDevice> Pool<M> {
         self.column(usize::from(entry.group), entry.column).any(|k| k != i && self.roles[k] == Role::Good && self.now_state(k) == MemberState::Online)
     }
 
+    // ---- changes of the members: checked, staged, applied ---------------
+    //
+    // Each public change only checks and stages (fs-pool-1, phase 3):
+    // `Volume::pool_change` stages it, commits the changes it holds only
+    // if it was taken, and then has it made (`apply_staged`). A refused
+    // change has no side effect: nothing committed, nothing written, no
+    // device taken.
+
+    /// `pool replace OLD NEW` (part 2), checked and staged: see `do_replace`.
+    pub fn replace(&mut self, old: &[u8; ID_SIZE], mut device: M, id: [u8; ID_SIZE]) -> Result<(), String> {
+        self.check_replace(old, &mut device, id)?;
+        self.staged = Some(Staged::Replace { old: *old, device, id });
+        Ok(())
+    }
+
+    /// `pool attach EXISTING NEW`, checked and staged: see `do_attach`.
+    pub fn attach(&mut self, existing: &[u8; ID_SIZE], mut device: M, id: [u8; ID_SIZE]) -> Result<(), String> {
+        self.check_attach(existing, &mut device, id)?;
+        self.staged = Some(Staged::Attach { existing: *existing, device, id });
+        Ok(())
+    }
+
+    /// `pool detach MEMBER`, checked and staged: see `do_detach`.
+    pub fn detach(&mut self, member: &[u8; ID_SIZE]) -> Result<(), String> {
+        self.check_detach(member)?;
+        self.staged = Some(Staged::Detach(*member));
+        Ok(())
+    }
+
+    /// `pool offline MEMBER`, checked and staged: see `do_offline`.
+    pub fn offline(&mut self, member: &[u8; ID_SIZE]) -> Result<(), String> {
+        self.check_offline(member)?;
+        self.staged = Some(Staged::Offline(*member));
+        Ok(())
+    }
+
+    /// `pool online MEMBER [--discard]`, checked and staged: see `do_online`.
+    pub fn online(&mut self, member: &[u8; ID_SIZE], discard: bool) -> Result<(), String> {
+        self.check_online(member, discard)?;
+        self.staged = Some(Staged::Online(*member, discard));
+        Ok(())
+    }
+
+    /// `pool add`, a new group, checked and staged: see `do_add`. The
+    /// volume's size after commit B.
+    pub fn add(&mut self, mut devices: Vec<M>, ids: &[[u8; ID_SIZE]], columns: u16, sides: u16, unit: u32) -> Result<u64, String> {
+        let end = self.plan_add(&mut devices, ids, columns, sides, unit)?.end;
+        self.staged = Some(Staged::Add { devices, ids: ids.to_vec(), columns, sides, unit });
+        Ok(end)
+    }
+
+    /// `pool add` given the EMPTY group's devices again, checked and
+    /// staged: see `do_finish_add`. The volume's size after commit B, and
+    /// whether commit A is to be made again as things are now (the answer
+    /// `apply_staged` gives is the one that counts).
+    pub fn finish_add(&mut self, mut devices: Vec<M>) -> Result<(u64, bool), String> {
+        let (end, planned) = self.plan_finish(&mut devices)?;
+        let g = self.config.groups.iter().position(|g| g.state == GroupState::Empty).expect("planned");
+        let again = !planned.is_empty() || self.column_all(g).any(|i| self.device_of[i].is_some_and(|d| self.members[d].at != self.committed));
+        self.staged = Some(Staged::FinishAdd(devices));
+        Ok((end, again))
+    }
+
+    /// Whether a change is staged.
+    pub fn has_staged(&self) -> bool {
+        self.staged.is_some()
+    }
+
+    /// The staged change dropped, not made: the devices it held given
+    /// back to nobody (closed).
+    pub fn drop_staged(&mut self) {
+        self.staged = None;
+    }
+
+    /// The staged change made - checked again first, as the pool is now
+    /// (the commit of the held changes may have failed a member). Nothing
+    /// staged: nothing done. For `pool add`: the volume's size after
+    /// commit B, and whether commit A is to be made.
+    pub fn apply_staged(&mut self) -> Result<Option<(u64, bool)>, String> {
+        match self.staged.take() {
+            None => Ok(None),
+            Some(Staged::Replace { old, device, id }) => self.do_replace(&old, device, id).map(|()| None),
+            Some(Staged::Attach { existing, device, id }) => self.do_attach(&existing, device, id).map(|()| None),
+            Some(Staged::Detach(member)) => self.do_detach(&member).map(|()| None),
+            Some(Staged::Offline(member)) => self.do_offline(&member).map(|()| None),
+            Some(Staged::Online(member, discard)) => self.do_online(&member, discard).map(|()| None),
+            Some(Staged::Add { devices, ids, columns, sides, unit }) => self.do_add(devices, &ids, columns, sides, unit).map(|end| Some((end, true))),
+            Some(Staged::FinishAdd(devices)) => self.do_finish_add(devices).map(Some),
+        }
+    }
+
+    /// The checks of `do_replace`, nothing changed.
+    fn check_replace(&self, old: &[u8; ID_SIZE], device: &mut M, id: [u8; ID_SIZE]) -> Result<(), String> {
+        self.ready()?;
+        let i = self.listed(old)?;
+        let entry = self.config.members[i];
+        let group = self.config.groups[usize::from(entry.group)];
+        match self.now_state(i) {
+            MemberState::Joining => return Err(String::from("a member of a group not yet in use is not replaced: `pool add` finishes the group")),
+            MemberState::Outgoing => return Err(format!("member {} is being replaced already", id_text(old))),
+            MemberState::Resilvering => return Err(format!("member {} is being rebuilt, and holds nothing to replace: detach it, and attach the new disk", id_text(old))),
+            _ => {}
+        }
+        self.vet_device(device, id, group.start + group.column_blocks, 0).map(|_| ())
+    }
+
+    /// The checks of `do_attach`, nothing changed.
+    fn check_attach(&self, existing: &[u8; ID_SIZE], device: &mut M, id: [u8; ID_SIZE]) -> Result<(), String> {
+        self.ready()?;
+        let i = self.listed(existing)?;
+        let group = self.config.groups[usize::from(self.config.members[i].group)];
+        if group.state != GroupState::Online {
+            return Err(String::from("a side is attached only to a group in use"));
+        }
+        self.vet_device(device, id, group.start + group.column_blocks, 0).map(|_| ())
+    }
+
+    /// The checks of `do_detach`, nothing changed.
+    fn check_detach(&self, member: &[u8; ID_SIZE]) -> Result<(), String> {
+        self.ready()?;
+        let i = self.listed(member)?;
+        if self.config.members[i].state == MemberState::Joining {
+            return Err(String::from("a member of a group not yet in use is not detached"));
+        }
+        // (A member that is no source - a target given up, one gone -
+        // while OLD is OUTGOING: OLD holds every block, and is ONLINE again
+        // in the same commit once no target is left, `do_detach`.)
+        let entry = self.config.members[i];
+        let gives_up = !matches!(self.now_state(i), MemberState::Online | MemberState::Outgoing)
+            && self.column(usize::from(entry.group), entry.column).any(|k| k != i && self.roles[k] == Role::Good && self.now_state(k) == MemberState::Outgoing);
+        if !self.keeps_online(i) && !gives_up {
+            return Err(format!("member {}'s column keeps no other ONLINE side: not detached", id_text(member)));
+        }
+        Ok(())
+    }
+
+    /// The checks of `do_offline`, nothing changed.
+    fn check_offline(&self, member: &[u8; ID_SIZE]) -> Result<(), String> {
+        self.ready()?;
+        let i = self.listed(member)?;
+        if self.config.members[i].state == MemberState::Joining {
+            return Err(String::from("a member of a group not yet in use is not taken offline"));
+        }
+        if self.now_state(i) != MemberState::Offline && !self.keeps_online(i) {
+            return Err(format!("member {}'s column keeps no other ONLINE side: not taken offline", id_text(member)));
+        }
+        Ok(())
+    }
+
+    /// The checks of `do_online`, nothing changed.
+    fn check_online(&self, member: &[u8; ID_SIZE], discard: bool) -> Result<(), String> {
+        self.ready()?;
+        let i = self.listed(member)?;
+        let state = self.now_state(i);
+        if !matches!(state, MemberState::Faulted | MemberState::Missing | MemberState::Offline) {
+            return Err(format!("member {} is {}: only a FAULTED, MISSING or OFFLINE member is brought online", id_text(member), state.name()));
+        }
+        let d = self.members.iter().enumerate().position(|(d, m)| &m.id == member && !self.aside.contains(&d)).ok_or_else(|| format!("member {} is not here: give its device", id_text(member)))?;
+        if self.members[d].failed {
+            return Err(format!("member {} failed in this mount: assemble the pool again first", id_text(member)));
+        }
+        if !discard {
+            let newest = self.members[d].slots.iter().flatten().filter(|s| !rebuilding(s)).max_by_key(|s| s.sb.generation);
+            match newest.map(|s| (judge(&s.label, &self.config), s.sb.generation)) {
+                Some((Verdict::Diverged, g)) => return Err(format!("member {} holds generation {g}, written where the pool did not go: refused (`pool import --only` chooses a side; `--discard` takes it as a new disk)", id_text(member))),
+                Some((Verdict::Unplaced, _)) => return Err(format!("member {} is older than the pool's lineage: `--discard` takes it back as a new disk", id_text(member))),
+                Some((Verdict::Fine, _)) | None => {}
+            }
+        }
+        Ok(())
+    }
+
     /// `pool replace OLD NEW` (part 2): NEW in OLD's column as RESILVERING,
     /// OLD OUTGOING - or, gone (FAULTED, MISSING, OFFLINE, or failed in
     /// this mount), left as it is and marked as the one replaced
@@ -2470,7 +2812,7 @@ impl<M: BlockDevice> Pool<M> {
     /// commit that ends it removes OLD. NEW needs at least the column's
     /// blocks after the group's start; the pool one free member entry. The
     /// change goes with the volume's next commit (`Volume::pool_change`).
-    pub fn replace(&mut self, old: &[u8; ID_SIZE], device: M, id: [u8; ID_SIZE]) -> Result<(), String> {
+    fn do_replace(&mut self, old: &[u8; ID_SIZE], device: M, id: [u8; ID_SIZE]) -> Result<(), String> {
         self.ready()?;
         let i = self.listed(old)?;
         let entry = self.config.members[i];
@@ -2494,7 +2836,7 @@ impl<M: BlockDevice> Pool<M> {
     /// `pool attach EXISTING NEW` (part 2): a side added to EXISTING's
     /// column as RESILVERING (a one-device pool made a mirror, a mirror
     /// made wider). NEW needs the group's start plus its columns' blocks.
-    pub fn attach(&mut self, existing: &[u8; ID_SIZE], device: M, id: [u8; ID_SIZE]) -> Result<(), String> {
+    fn do_attach(&mut self, existing: &[u8; ID_SIZE], device: M, id: [u8; ID_SIZE]) -> Result<(), String> {
         self.ready()?;
         let i = self.listed(existing)?;
         let entry = self.config.members[i];
@@ -2511,8 +2853,8 @@ impl<M: BlockDevice> Pool<M> {
     /// keeps another side that is ONLINE; its slot blocks cleared (best
     /// effort) once the commit is acknowledged, so it cannot be mounted
     /// alone later as an old state of the pool.
-    pub fn detach(&mut self, member: &[u8; ID_SIZE]) -> Result<(), String> {
-        self.ready()?;
+    fn do_detach(&mut self, member: &[u8; ID_SIZE]) -> Result<(), String> {
+        self.check_detach(member)?;
         let i = self.listed(member)?;
         if self.config.members[i].state == MemberState::Joining {
             return Err(String::from("a member of a group not yet in use is not detached"));
@@ -2548,8 +2890,8 @@ impl<M: BlockDevice> Pool<M> {
     /// `pool offline MEMBER` (part 2): taken out by the user - neither
     /// written nor read - only if its column keeps another side that is
     /// ONLINE; refused before anything is written otherwise.
-    pub fn offline(&mut self, member: &[u8; ID_SIZE]) -> Result<(), String> {
-        self.ready()?;
+    fn do_offline(&mut self, member: &[u8; ID_SIZE]) -> Result<(), String> {
+        self.check_offline(member)?;
         let i = self.listed(member)?;
         if self.config.members[i].state == MemberState::Joining {
             return Err(String::from("a member of a group not yet in use is not taken offline"));
@@ -2578,8 +2920,8 @@ impl<M: BlockDevice> Pool<M> {
     /// as a new disk, whatever its slots say: the resilver writes all of
     /// it. A device failed in this mount waits for the pool to be
     /// assembled again.
-    pub fn online(&mut self, member: &[u8; ID_SIZE], discard: bool) -> Result<(), String> {
-        self.ready()?;
+    fn do_online(&mut self, member: &[u8; ID_SIZE], discard: bool) -> Result<(), String> {
+        self.check_online(member, discard)?;
         let i = self.listed(member)?;
         let state = self.now_state(i);
         if !matches!(state, MemberState::Faulted | MemberState::Missing | MemberState::Offline) {
@@ -2618,51 +2960,11 @@ impl<M: BlockDevice> Pool<M> {
     /// Refused while a group is EMPTY (`finish_add` finishes it), past 16
     /// groups or 64 members. Commit B (`Volume::pool_add`) then grows the
     /// volume over it. The volume's size after commit B.
-    pub fn add(&mut self, devices: Vec<M>, ids: &[[u8; ID_SIZE]], columns: u16, sides: u16, unit: u32) -> Result<u64, String> {
-        self.ready()?;
-        if self.config.groups.iter().any(|g| g.state == GroupState::Empty) {
-            return Err(String::from("a group added before is not yet in use: `pool add` with its devices finishes it first"));
-        }
-        if columns == 0 || sides == 0 || devices.len() != usize::from(columns) * usize::from(sides) || ids.len() != devices.len() {
-            return Err(String::from("a group is made of columns of the same number of sides, a device and an id each"));
-        }
-        if self.config.groups.len() >= MAX_GROUPS {
-            return Err(format!("a pool lists at most {MAX_GROUPS} groups"));
-        }
-        if self.config.members.len() + devices.len() > MAX_MEMBERS {
-            return Err(format!("a pool lists at most {MAX_MEMBERS} members"));
-        }
-        if !unit.is_power_of_two() || unit > UNIT_MAX {
-            return Err(format!("the stripe unit is a power of two from 1 to {UNIT_MAX} blocks"));
-        }
-        if ids.iter().enumerate().any(|(n, id)| ids[..n].contains(id)) {
-            return Err(String::from("each new member needs an id of its own"));
-        }
-        let mut sized = Vec::with_capacity(devices.len());
-        let mut least = u64::MAX;
-        for (n, mut device) in devices.into_iter().enumerate() {
-            let blocks = device.blocks().ok_or_else(|| format!("device {n} cannot say how many blocks it holds"))?;
-            least = least.min(blocks);
-            sized.push(device);
-        }
-        let mut column_blocks = least.checked_sub(START).filter(|&c| c > 0).ok_or_else(|| format!("each device needs more than {START} blocks"))?;
-        if columns >= 2 {
-            column_blocks -= column_blocks % u64::from(unit);
-        }
-        let first = self.config.groups.last().map_or(FIRST_DATA, Group::end);
-        let end = column_blocks.checked_mul(u64::from(columns)).and_then(|size| first.checked_add(size)).filter(|&end| end <= MAX_BLOCKS26 && column_blocks > 0);
-        let Some(end) = end else {
-            return Err(String::from("the devices are too small, or the volume would pass 8 EiB"));
-        };
-        // Every device checked before any is taken (and wiped).
-        let mut vetted = Vec::with_capacity(sized.len());
-        for (n, mut device) in sized.into_iter().enumerate() {
-            let (blocks, highest) = self.vet_device(&mut device, ids[n], START + column_blocks, n).map_err(|why| format!("device {n}: {why}"))?;
-            vetted.push((device, blocks, highest));
-        }
+    fn do_add(&mut self, mut devices: Vec<M>, ids: &[[u8; ID_SIZE]], columns: u16, sides: u16, unit: u32) -> Result<u64, String> {
+        let AddPlan { first, column_blocks, end, vetted } = self.plan_add(&mut devices, ids, columns, sides, unit)?;
         let floor = self.floor;
         let mut taken = Vec::with_capacity(vetted.len());
-        for (n, (device, blocks, highest)) in vetted.into_iter().enumerate() {
+        for (n, (device, (blocks, highest))) in devices.into_iter().zip(vetted).enumerate() {
             match self.adopt(device, ids[n], highest) {
                 Ok(d) => taken.push((d, blocks)),
                 Err(why) => {
@@ -2685,6 +2987,49 @@ impl<M: BlockDevice> Pool<M> {
         Ok(end)
     }
 
+    /// The checks of `do_add` and where its group goes, nothing changed:
+    /// every device checked before any is taken (and wiped).
+    fn plan_add(&self, devices: &mut [M], ids: &[[u8; ID_SIZE]], columns: u16, sides: u16, unit: u32) -> Result<AddPlan, String> {
+        self.ready()?;
+        if self.config.groups.iter().any(|g| g.state == GroupState::Empty) {
+            return Err(String::from("a group added before is not yet in use: `pool add` with its devices finishes it first"));
+        }
+        if columns == 0 || sides == 0 || devices.len() != usize::from(columns) * usize::from(sides) || ids.len() != devices.len() {
+            return Err(String::from("a group is made of columns of the same number of sides, a device and an id each"));
+        }
+        if self.config.groups.len() >= MAX_GROUPS {
+            return Err(format!("a pool lists at most {MAX_GROUPS} groups"));
+        }
+        if self.config.members.len() + devices.len() > MAX_MEMBERS {
+            return Err(format!("a pool lists at most {MAX_MEMBERS} members"));
+        }
+        if !unit.is_power_of_two() || unit > UNIT_MAX {
+            return Err(format!("the stripe unit is a power of two from 1 to {UNIT_MAX} blocks"));
+        }
+        if ids.iter().enumerate().any(|(n, id)| ids[..n].contains(id)) {
+            return Err(String::from("each new member needs an id of its own"));
+        }
+        let mut least = u64::MAX;
+        for (n, device) in devices.iter_mut().enumerate() {
+            let blocks = device.blocks().ok_or_else(|| format!("device {n} cannot say how many blocks it holds"))?;
+            least = least.min(blocks);
+        }
+        let mut column_blocks = least.checked_sub(START).filter(|&c| c > 0).ok_or_else(|| format!("each device needs more than {START} blocks"))?;
+        if columns >= 2 {
+            column_blocks -= column_blocks % u64::from(unit);
+        }
+        let first = self.config.groups.last().map_or(FIRST_DATA, Group::end);
+        let end = column_blocks.checked_mul(u64::from(columns)).and_then(|size| first.checked_add(size)).filter(|&end| end <= MAX_BLOCKS26 && column_blocks > 0);
+        let Some(end) = end else {
+            return Err(String::from("the devices are too small, or the volume would pass 8 EiB"));
+        };
+        let mut vetted = Vec::with_capacity(devices.len());
+        for (n, device) in devices.iter_mut().enumerate() {
+            vetted.push(self.vet_device(device, ids[n], START + column_blocks, n).map_err(|why| format!("device {n}: {why}"))?);
+        }
+        Ok(AddPlan { first, column_blocks, end, vetted })
+    }
+
     /// `pool add` given the devices of the EMPTY group again (part 2):
     /// each device given that a JOINING member of it names is that member;
     /// one whose slots name no member the pool lists (none, or a former
@@ -2693,46 +3038,10 @@ impl<M: BlockDevice> Pool<M> {
     /// JOINING member must be here and not failed. The volume's size after
     /// commit B, and whether commit A must be made again first: a JOINING
     /// member that does not hold the committed generation's slot.
-    pub fn finish_add(&mut self, devices: Vec<M>) -> Result<(u64, bool), String> {
-        self.ready()?;
-        let Some(g) = self.config.groups.iter().position(|g| g.state == GroupState::Empty) else {
-            return Err(String::from("no group is waiting to be finished"));
-        };
-        let group = self.config.groups[g];
-        // Every device placed and checked before anything changes.
-        let joining = |i: usize, s: &Self| usize::from(s.config.members[i].group) == g && s.config.members[i].state == MemberState::Joining;
-        let mut planned: Vec<(M, usize, u64, u64)> = Vec::new();
-        for (n, mut device) in devices.into_iter().enumerate() {
-            let blocks = device.blocks().ok_or_else(|| format!("device {n} cannot say how many blocks it holds"))?;
-            let (highest, named) = pool_slots_of(&mut device, &self.pool).map_err(|e| format!("device {n}: {e}"))?;
-            let free = |i: usize, s: &Self, planned: &[(M, usize, u64, u64)]| joining(i, s) && s.device_of[i].is_none() && !planned.iter().any(|p| p.1 == i);
-            let listed = named.and_then(|id| self.config.member(&id));
-            let place = match listed {
-                Some(i) if free(i, self, &planned) && self.members.iter().any(|m| m.id == self.config.members[i].id) => {
-                    return Err(format!("device {n} is member {}, whose device was given already (set aside by `import --only`)", id_text(&self.config.members[i].id)));
-                }
-                Some(i) if free(i, self, &planned) => i,
-                Some(i) if joining(i, self) => return Err(format!("device {n} is member {} of the group, which is here already", id_text(&self.config.members[i].id))),
-                Some(_) => return Err(format!("device {n} is a member of the pool already")),
-                None if named.is_some_and(|id| self.members.iter().any(|m| m.id == id)) => return Err(format!("device {n} left the pool in this mount: assemble it again first")),
-                None => match (0..self.config.members.len()).find(|&i| free(i, self, &planned)) {
-                    Some(i) => i,
-                    None => return Err(format!("device {n}: every member of the group is here")),
-                },
-            };
-            if blocks < group.start + group.column_blocks {
-                return Err(format!("device {n} holds {blocks} blocks; the group needs {}", group.start + group.column_blocks));
-            }
-            planned.push((device, place, blocks, highest));
-        }
-        for i in self.column_all(g).collect::<Vec<_>>() {
-            if self.device_of[i].is_none() && !planned.iter().any(|p| p.1 == i) {
-                return Err(format!("member {} of the group is not here: give its device", id_text(&self.config.members[i].id)));
-            }
-            if self.device_of[i].is_some_and(|d| self.members[d].failed) {
-                return Err(format!("member {} of the group failed in this mount: assemble the pool again", id_text(&self.config.members[i].id)));
-            }
-        }
+    fn do_finish_add(&mut self, mut devices: Vec<M>) -> Result<(u64, bool), String> {
+        let (end, places) = self.plan_finish(&mut devices)?;
+        let g = self.config.groups.iter().position(|g| g.state == GroupState::Empty).expect("planned");
+        let mut planned: Vec<(M, usize, u64, u64)> = devices.into_iter().zip(places).map(|(device, (place, blocks, highest))| (device, place, blocks, highest)).collect();
         // Every device's slots wiped first (all or none placed): a blank's,
         // a reused disk's, and a member's own - a slot of commit A it holds
         // is written again (`again`), and one of another world's (a device
@@ -2749,7 +3058,56 @@ impl<M: BlockDevice> Pool<M> {
         }
         self.refresh_roles();
         let again = self.column_all(g).any(|i| self.device_of[i].is_some_and(|d| self.members[d].at != self.committed));
-        Ok((group.end(), again))
+        Ok((end, again))
+    }
+
+    /// The checks of `do_finish_add`, nothing changed: the EMPTY group's
+    /// end, and for each device given, the member it is to be, its blocks
+    /// and the highest generation of the pool's it holds - every device
+    /// placed and checked before anything changes.
+    fn plan_finish(&self, devices: &mut [M]) -> Result<(u64, Vec<(usize, u64, u64)>), String> {
+        self.ready()?;
+        let Some(g) = self.config.groups.iter().position(|g| g.state == GroupState::Empty) else {
+            return Err(String::from("no group is waiting to be finished"));
+        };
+        let group = self.config.groups[g];
+        let joining = |i: usize, s: &Self| usize::from(s.config.members[i].group) == g && s.config.members[i].state == MemberState::Joining;
+        let mut planned: Vec<(usize, u64, u64)> = Vec::new();
+        for (n, device) in devices.iter_mut().enumerate() {
+            let blocks = device.blocks().ok_or_else(|| format!("device {n} cannot say how many blocks it holds"))?;
+            let (highest, named) = pool_slots_of(device, &self.pool).map_err(|e| format!("device {n}: {e}"))?;
+            let free = |i: usize, s: &Self, planned: &[(usize, u64, u64)]| joining(i, s) && s.device_of[i].is_none() && !planned.iter().any(|p| p.0 == i);
+            let listed = named.and_then(|id| self.config.member(&id));
+            let place = match listed {
+                Some(i) if free(i, self, &planned) && self.members.iter().any(|m| m.id == self.config.members[i].id) => {
+                    return Err(format!("device {n} is member {}, whose device was given already (set aside by `import --only`)", id_text(&self.config.members[i].id)));
+                }
+                Some(i) if free(i, self, &planned) => i,
+                Some(i) if joining(i, self) => return Err(format!("device {n} is member {} of the group, which is here already", id_text(&self.config.members[i].id))),
+                Some(_) => return Err(format!("device {n} is a member of the pool already")),
+                None if named.is_some_and(|id| self.members.iter().any(|m| m.id == id)) => return Err(format!("device {n} left the pool in this mount: assemble it again first")),
+                None => match (0..self.config.members.len()).find(|&i| free(i, self, &planned)) {
+                    Some(i) => {
+                        self.vet_contents(device).map_err(|why| format!("device {n}: {why}"))?;
+                        i
+                    }
+                    None => return Err(format!("device {n}: every member of the group is here")),
+                },
+            };
+            if blocks < group.start + group.column_blocks {
+                return Err(format!("device {n} holds {blocks} blocks; the group needs {}", group.start + group.column_blocks));
+            }
+            planned.push((place, blocks, highest));
+        }
+        for i in self.column_all(g) {
+            if self.device_of[i].is_none() && !planned.iter().any(|p| p.0 == i) {
+                return Err(format!("member {} of the group is not here: give its device", id_text(&self.config.members[i].id)));
+            }
+            if self.device_of[i].is_some_and(|d| self.members[d].failed) {
+                return Err(format!("member {} of the group failed in this mount: assemble the pool again", id_text(&self.config.members[i].id)));
+            }
+        }
+        Ok((group.end(), planned))
     }
 
     /// Whether every JOINING member of the groups the volume would grow
@@ -2847,6 +3205,9 @@ impl<M: BlockDevice> Pool<M> {
             built_on: 0,
             converting: true,
             aside: Vec::new(),
+            events: Vec::new(),
+            events_dropped: 0,
+            staged: None,
         };
         pool.map_devices();
         Ok(pool)
@@ -3160,6 +3521,15 @@ impl<M: BlockDevice> BlockDevice for Pool<M> {
 
     fn resilver_done(&mut self, stamp: u64) -> bool {
         self.finish_resilver(stamp)
+    }
+
+    fn pool_staged(&mut self, apply: bool) -> Result<Option<(u64, bool)>, String> {
+        if apply {
+            self.apply_staged()
+        } else {
+            self.drop_staged();
+            Ok(None)
+        }
     }
 
     fn makes_pool(&self) -> bool {

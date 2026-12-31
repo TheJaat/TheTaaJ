@@ -3642,13 +3642,32 @@ impl<D: BlockDevice> Volume<D> {
     /// next walk that starts after that commit (`scrub_whole`). Refused by
     /// the pool: its words, nothing written. A commit that fails ends the
     /// pool's mount (its words too): assemble it again.
+    ///
+    /// `change` only checks and stages (the pool's public changes do;
+    /// fs-pool-1, phase 3): the held changes are committed only once it
+    /// was taken, and the staged change is made after that commit
+    /// (`BlockDevice::pool_staged`), checked again as the pool is then. A
+    /// refused change has no side effect: nothing committed, nothing
+    /// written. (One the commit of the held changes turned into a refusal -
+    /// a member failed in it - is refused after that commit, which was
+    /// owed anyway.)
     pub fn pool_change<T>(&mut self, change: impl FnOnce(&mut D) -> core::result::Result<T, String>) -> core::result::Result<T, String> {
         if !self.pool {
             return Err(String::from("the volume is not a pool"));
         }
         self.not_in_clone().map_err(|e| format!("{e}"))?;
-        self.commit_held_first().map_err(|e| format!("{e}"))?;
-        let value = change(&mut self.device)?;
+        let value = match change(&mut self.device) {
+            Ok(value) => value,
+            Err(why) => {
+                let _ = self.device.pool_staged(false);
+                return Err(why);
+            }
+        };
+        if let Err(error) = self.commit_held_first() {
+            let _ = self.device.pool_staged(false);
+            return Err(format!("{error}"));
+        }
+        self.device.pool_staged(true)?;
         // (A commit that fails without ending the mount - full - leaves
         // the change to the next commit of this mount: said so.)
         self.commit_unchanged().map_err(|e| format!("the commit failed: {e} (the change waits for the next commit of this mount)"))?;
@@ -3669,8 +3688,16 @@ impl<D: BlockDevice> Volume<D> {
             return Err(String::from("the volume is not a pool"));
         }
         self.not_in_clone().map_err(|e| format!("{e}"))?;
-        self.commit_held_first().map_err(|e| format!("{e}"))?;
-        let (total, commit_a) = change(&mut self.device)?;
+        // Checked and staged first, as for `pool_change`.
+        if let Err(why) = change(&mut self.device) {
+            let _ = self.device.pool_staged(false);
+            return Err(why);
+        }
+        if let Err(error) = self.commit_held_first() {
+            let _ = self.device.pool_staged(false);
+            return Err(format!("{error}"));
+        }
+        let (total, commit_a) = self.device.pool_staged(true)?.ok_or_else(|| String::from("no group was staged to be added"))?;
         if commit_a {
             self.commit_unchanged().map_err(|e| format!("commit A failed: {e}"))?;
         }

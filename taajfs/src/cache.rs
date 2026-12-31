@@ -1453,6 +1453,10 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         self.device.get_mut().resilver_done(stamp)
     }
 
+    fn pool_staged(&mut self, apply: bool) -> Result<Option<(u64, bool)>, alloc::string::String> {
+        self.device.get_mut().pool_staged(apply)
+    }
+
     fn makes_pool(&self) -> bool {
         self.pool && self.device.lock().makes_pool()
     }

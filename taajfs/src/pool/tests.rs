@@ -154,7 +154,7 @@ fn random(bytes: &mut [u8]) {
 }
 
 fn options(degraded: bool) -> Options {
-    Options { degraded, pool: None, random }
+    Options { degraded, pool: None, random, overwrite: false }
 }
 
 const POOL_ID: [u8; 16] = *b"pool-of-the-test";
@@ -2399,6 +2399,7 @@ fn caps_and_sizes_are_refused_before_anything_is_written() {
     // refused.
     for n in 0..62u8 {
         pool.attach(&member_id(0), Disk::new(1024), [n + 1; 16]).unwrap();
+        pool.apply_staged().unwrap();
     }
     assert_eq!(pool.config.members.len(), 64);
     assert!(pool.attach(&member_id(0), Disk::new(1024), new_id(1)).unwrap_err().contains("at most 64"));
@@ -3193,4 +3194,137 @@ fn an_outgoing_member_pulled_during_its_replace_is_removed_with_the_resilver() {
     assert!(resilver(&mut v, 3).resilvered());
     assert_eq!(state_by(&pool_config(&v), &member_id(1)), None, "OLD removed");
     files_of(&mut v, &files, "after");
+}
+
+// ---- phase 3: refusals without side effects, no silent wipe, the log ------
+
+#[test]
+fn a_refused_change_commits_nothing_the_volume_held() {
+    let (mut v, _) = mirror_with_files();
+    v.hold();
+    v.put("held", b"held, not yet committed").unwrap();
+    let generation = v.superblock().generation;
+    // Refused for each reason a change can be, the held change still held.
+    assert!(v.pool_change(|c| c.device_mut().replace(&member_id(1), Disk::new(500), new_id(1))).unwrap_err().contains("blocks"));
+    assert!(v.pool_change(|c| c.device_mut().offline(&new_id(9))).unwrap_err().contains("not in the pool"));
+    assert!(v.pool_change(|c| c.device_mut().detach(&new_id(9))).unwrap_err().contains("not in the pool"));
+    assert!(v.pool_change(|c| c.device_mut().online(&member_id(1), false)).unwrap_err().contains("only a FAULTED"));
+    assert!(v.pool_add(|c| Ok((c.device_mut().add(vec![Disk::new(100)], &[new_id(2)], 1, 1, 64)?, true))).unwrap_err().contains("more than"));
+    assert!(v.pool_add(|c| c.device_mut().finish_add(Vec::new())).unwrap_err().contains("no group"));
+    assert_eq!(v.superblock().generation, generation, "a refusal commits nothing");
+    assert!(!v.device().device().has_staged(), "nothing left staged");
+    // Taken: the held change committed first, then the change.
+    v.pool_change(|c| c.device_mut().attach(&member_id(0), Disk::new(1024), new_id(1))).unwrap();
+    assert!(v.superblock().generation >= generation + 2, "the held changes' commit, then the change's");
+    assert_eq!(state_by(&pool_config(&v), &new_id(1)), Some(MemberState::Resilvering));
+    assert!(resilver(&mut v, 3).resilvered());
+    assert_eq!(contents(&mut v, "held"), b"held, not yet committed");
+}
+
+/// A disk holding a plain TaajFS volume with a file.
+fn disk_with_a_volume(blocks: u64) -> Disk {
+    let mut disk = Disk::new(blocks);
+    crate::volume::format(&mut disk, 600).unwrap();
+    let mut v = Volume::mount(disk).unwrap();
+    v.put("precious", b"data").unwrap();
+    v.into_device()
+}
+
+#[test]
+fn a_new_device_holding_something_else_is_refused_unless_forced() {
+    let other_pool = {
+        let ids: Vec<[u8; 16]> = (0..2).map(|n| new_id(40 + n as u8)).collect();
+        let mut pool = Pool::create(vec![Disk::new(1024), Disk::new(1024)], 1, 2, 64, None, *b"another-pool-id!", &ids, options(false)).unwrap();
+        let total = pool.total();
+        format_pool(&mut pool, total, *b"another-pool-id!").unwrap();
+        pool.into_devices().remove(0)
+    };
+    let mut gpt = Disk::new(1024);
+    let mut block = empty_block();
+    block[512..520].copy_from_slice(b"EFI PART");
+    gpt.write_block(0, &block).unwrap();
+    let mut mbr = Disk::new(1024);
+    let mut block = empty_block();
+    block[510] = 0x55;
+    block[511] = 0xAA;
+    mbr.write_block(0, &block).unwrap();
+    let mut ext = Disk::new(1024);
+    let mut block = empty_block();
+    block[1080..1082].copy_from_slice(&0xEF53u16.to_le_bytes());
+    ext.write_block(0, &block).unwrap();
+    let cases = [(disk_with_a_volume(1024), "a TaajFS volume"), (other_pool, "a member of another pool"), (gpt, "a GPT partition table"), (mbr, "a partition table or a boot sector"), (ext, "an ext2, ext3 or ext4 volume")];
+    let (mut v, files) = mirror_with_files();
+    let generation = v.superblock().generation;
+    for (disk, what) in cases.iter().cloned() {
+        let why = v.pool_change(|c| c.device_mut().attach(&member_id(0), disk.clone(), new_id(1))).unwrap_err();
+        assert!(why.contains(what) && why.contains("--force"), "{what}: {why}");
+        let why = v.pool_change(|c| c.device_mut().replace(&member_id(1), disk.clone(), new_id(1))).unwrap_err();
+        assert!(why.contains(what), "{what}: {why}");
+        let why = v.pool_add(|c| Ok((c.device_mut().add(vec![disk.clone()], &[new_id(1)], 1, 1, 64)?, true))).unwrap_err();
+        assert!(why.contains(what), "{what}: {why}");
+        // Nor a pool made on it.
+        let why = Pool::create(vec![disk.clone(), Disk::new(1024)], 1, 2, 64, None, *b"a-third-pool-id!", &[new_id(50), new_id(51)], options(false)).err().unwrap();
+        assert!(why.contains(what), "{what}: {why}");
+        // Nothing written to it.
+        let mut copy = disk;
+        for number in [0, 1] {
+            let mut was = empty_block();
+            cases.iter().find(|c| c.1 == what).unwrap().0.clone().read_block(number, &mut was).unwrap();
+            let mut now = empty_block();
+            copy.read_block(number, &mut now).unwrap();
+            assert!(was[..] == now[..], "{what}: written");
+        }
+    }
+    assert_eq!(v.superblock().generation, generation, "refusals commit nothing");
+    // Forced: taken, and written over.
+    v.device_mut().device_mut().set_overwrite(true);
+    v.pool_change(|c| c.device_mut().attach(&member_id(0), disk_with_a_volume(1024), new_id(1))).unwrap();
+    v.device_mut().device_mut().set_overwrite(false);
+    assert!(resilver(&mut v, 3).resilvered());
+    files_of(&mut v, &files, "after the forced attach");
+    let forced = Pool::create(vec![disk_with_a_volume(1024), Disk::new(1024)], 1, 2, 64, None, *b"a-third-pool-id!", &[new_id(50), new_id(51)], Options { overwrite: true, ..options(false) });
+    assert!(forced.is_ok());
+}
+
+#[test]
+fn a_mend_as_read_and_a_side_that_cannot_be_read_are_told_for_the_log() {
+    let (mut v, files) = mirror_with_files();
+    v.commit_held().ok();
+    let big = reached(&mut *v.device_mut());
+    v.device_mut().cache_drop();
+    let pool = v.device_mut().device_mut();
+    pool.take_events();
+    // Every block of the tree rotted on side A: read through the volume,
+    // each is mended from B and said.
+    let d = pool.device_of[0].unwrap();
+    for &logical in &big {
+        let offset = pool.place_of(logical, &member_id(0)).unwrap();
+        pool.members[d].device.rot(offset);
+    }
+    files_of(&mut v, &files, "read with A rotted");
+    let events = v.device_mut().device_mut().take_events();
+    assert!(events.iter().any(|e| e.contains("mended on member") && e.contains(&id_text(&member_id(0)))), "{events:?}");
+    let counts = v.device().device().members[d].counts;
+    assert!(counts.checksum > 0 && counts.read_errors == 0, "{counts:?}");
+    // A side that cannot be read: an error counted, never damage.
+    v.device_mut().cache_drop();
+    let pool = v.device_mut().device_mut();
+    let e = pool.device_of[1].unwrap();
+    for &logical in &big {
+        let offset = pool.place_of(logical, &member_id(1)).unwrap();
+        pool.members[e].device.bad_reads.insert(offset);
+    }
+    let checksum_before = pool.members[e].counts.checksum;
+    files_of(&mut v, &files, "read with B unreadable");
+    let pool = v.device_mut().device_mut();
+    assert_eq!(pool.members[e].counts.checksum, checksum_before, "a read error is no damage");
+    let events = pool.take_events();
+    assert!(events.is_empty() || events.iter().all(|e| !e.contains("mended on member new")), "{events:?}");
+    // Past EVENTS_MAX: the rest counted.
+    for n in 0..(EVENTS_MAX as u64 + 5) {
+        pool.event(format!("event {n}"));
+    }
+    let events = pool.take_events();
+    assert_eq!(events.len(), EVENTS_MAX + 1);
+    assert!(events.last().unwrap().contains("and 5 more"));
 }
