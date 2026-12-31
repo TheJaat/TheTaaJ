@@ -70,6 +70,11 @@ pub(crate) struct Bitmap {
     blank: Arc<Block>,
     /// How many blocks: bits. Those past it are always 0.
     len: u64,
+    /// How many pages are there, the sum of the tables' `present`: kept
+    /// as pages come and go, so `pages_there` - which every allocation
+    /// asks, through the reserve of a JAMA map - costs no visit of the
+    /// tables (about 1,600 of them at 100 TiB used).
+    present: u64,
     /// Every block below it is in use. Where a search from the start
     /// begins: the first free block of a half-full terabyte is 16 MiB of
     /// bits away, and every block given out was searched for from there.
@@ -93,6 +98,22 @@ struct RunMark {
     mark: u64,
 }
 
+// The test build's count of walks over the whole page directory
+// (`every_table`): an allocation must make none, whatever the
+// volume's size (`whole_walks`). Each thread has its own, as tests run
+// in threads.
+#[cfg(test)]
+std::thread_local! {
+    static WHOLE_WALKS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// The test build: how many walks over a whole page directory this
+/// thread has made.
+#[cfg(test)]
+pub(crate) fn whole_walks() -> u64 {
+    WHOLE_WALKS.get()
+}
+
 /// How many searches' lessons are kept: a commit's stretch, a file's
 /// data from the start, and a file's data from where it ends.
 const RUN_MARKS: usize = 4;
@@ -103,7 +124,7 @@ impl PartialEq for Bitmap {
         // the same pages, each the same.
         self.len == other.len
             && self.tables.len() == other.tables.len()
-            && self.tables.iter().zip(&other.tables).all(|((t, a), (u, b))| {
+            && self.every_table().zip(other.every_table()).all(|((t, a), (u, b))| {
                 t == u && (Arc::ptr_eq(a, b) || a.pages.iter().zip(&b.pages).all(|pair| match pair {
                     (Some(a), Some(b)) => same(a, b),
                     (None, None) => true,
@@ -167,6 +188,7 @@ impl Bitmap {
             tables: BTreeMap::new(),
             blank: Arc::new(empty_block()),
             len,
+            present: 0,
             full_below: Cell::new(0),
             runs: Cell::new([RunMark::default(); RUN_MARKS]),
             next_mark: Cell::new(0),
@@ -212,6 +234,7 @@ impl Bitmap {
         if table.pages[at].is_none() {
             table.pages[at] = Some(self.blank.clone());
             table.present += 1;
+            self.present += 1;
         }
         let bits = table.pages[at].as_mut().expect("just put there");
         Arc::make_mut(bits)[(bit / 8) as usize] ^= 1 << (bit % 8);
@@ -224,6 +247,7 @@ impl Bitmap {
             if table.counts[at] == 0 {
                 table.pages[at] = None;
                 table.present -= 1;
+                self.present -= 1;
                 if table.present == 0 {
                     self.tables.remove(&key);
                 }
@@ -445,6 +469,7 @@ impl Bitmap {
         let mut map = Bitmap::new(len);
         let pages = Bitmap::pages_of(len);
         map.tables = self.tables.range(..pages.div_ceil(TABLE as u64)).map(|(&t, table)| (t, table.clone())).collect();
+        map.present = map.tables.values().map(|table| u64::from(table.present)).sum();
         // What the last page, and the pages after it in its table, held
         // past the new end.
         if pages > 0 {
@@ -476,7 +501,7 @@ impl Bitmap {
 
     /// How many blocks are in use.
     pub(crate) fn count(&self) -> u64 {
-        self.tables.values().map(|table| table.used).sum()
+        self.every_table().map(|(_, table)| table.used).sum()
     }
 
     /// How many blocks from `from` up to `to` (not included) are in use:
@@ -515,12 +540,29 @@ impl Bitmap {
 
     /// The pages that are there - those with a block in use - in order.
     pub(crate) fn pages(&self) -> impl Iterator<Item = u64> + '_ {
-        self.tables.iter().flat_map(|(&t, table)| table.pages.iter().enumerate().filter(|(_, p)| p.is_some()).map(move |(at, _)| t * TABLE as u64 + at as u64))
+        self.every_table().flat_map(|(&t, table)| table.pages.iter().enumerate().filter(|(_, p)| p.is_some()).map(move |(at, _)| t * TABLE as u64 + at as u64))
     }
 
-    /// How many pages are there: the map's memory, a block each.
+    /// How many pages are there: the map's memory, a block each. Kept
+    /// as they come and go (`present`): no visit of the tables.
     pub(crate) fn pages_there(&self) -> u64 {
-        self.tables.values().map(|table| u64::from(table.present)).sum()
+        self.present
+    }
+
+    /// The test build: the pages there, counted table by table - what
+    /// `present` must always be.
+    #[cfg(test)]
+    pub(crate) fn pages_counted(&self) -> u64 {
+        self.every_table().map(|(_, table)| u64::from(table.present)).sum()
+    }
+
+    /// Every table of the page directory, in order: the one way the
+    /// whole directory is walked, counted in the test build
+    /// (`whole_walks`).
+    fn every_table(&self) -> alloc::collections::btree_map::Iter<'_, u64, Arc<Table>> {
+        #[cfg(test)]
+        WHOLE_WALKS.set(WHOLE_WALKS.get() + 1);
+        self.tables.iter()
     }
 
     /// How many tables the page directory has.
@@ -549,8 +591,14 @@ impl Bitmap {
         table.counts[at] = u16::try_from(used).expect("a page's bits fit a u16");
         table.pages[at] = (used > 0).then_some(bits);
         match (was, used > 0) {
-            (false, true) => table.present += 1,
-            (true, false) => table.present -= 1,
+            (false, true) => {
+                table.present += 1;
+                self.present += 1;
+            }
+            (true, false) => {
+                table.present -= 1;
+                self.present -= 1;
+            }
             _ => {}
         }
         if table.present == 0 {
@@ -1072,5 +1120,55 @@ mod tests {
         let small = copy.resized(1 << 40);
         assert_eq!((small.count(), small.pages_there()), (4, 2));
         assert_eq!(small.get(1 << 40), None);
+    }
+
+    #[test]
+    fn the_pages_kept_count_is_the_tables_and_costs_no_walk() {
+        // Every way a page comes or goes - a bit set or cleared, a page
+        // put whole or emptied, a map added, shrunk or grown - against a
+        // count table by table, at random across many tables.
+        let len = 1u64 << 51;
+        let mut state = 0x9a9e_u64;
+        let mut map = Bitmap::new(len);
+        for round in 0..2000 {
+            let n = match round % 3 {
+                0 => random(&mut state) % len,
+                1 => random(&mut state) % (FIRST_BITS + 4 * PAGE_BITS),
+                _ => (random(&mut state) % 3000) * PAGE_BITS * TABLE as u64 / 3 + random(&mut state) % 9,
+            };
+            let n = n.min(len - 1);
+            map.set(n, !random(&mut state).is_multiple_of(4));
+            if round % 97 == 0 {
+                let page = page_of(n).0;
+                let mut bits = empty_block();
+                if random(&mut state).is_multiple_of(2) {
+                    bits[1] = 0x81;
+                }
+                map.set_page(page, Arc::new(bits)).unwrap();
+            }
+            assert_eq!(map.pages_there(), map.pages_counted(), "round {round}");
+        }
+        let mut sum = Bitmap::new(len);
+        sum.set(3, true);
+        sum.add(&map);
+        assert_eq!(sum.pages_there(), sum.pages_counted());
+        for to in [1 << 40, FIRST_BITS + PAGE_BITS + 5, 9, len] {
+            let cut = map.resized(to);
+            assert_eq!(cut.pages_there(), cut.pages_counted(), "resized to {to}");
+        }
+        // Asked of a map with thousands of tables, it walks none of them
+        // (a count of them does).
+        for t in 0..2000 {
+            map.set(t * PAGE_BITS * TABLE as u64 + 7, true);
+        }
+        assert_eq!(map.pages_there(), map.pages_counted());
+        assert!(map.tables_there() > 1000, "{} tables", map.tables_there());
+        let walks = whole_walks();
+        for _ in 0..1000 {
+            core::hint::black_box(map.pages_there());
+        }
+        assert_eq!(whole_walks(), walks);
+        map.pages_counted();
+        assert_eq!(whole_walks(), walks + 1);
     }
 }
