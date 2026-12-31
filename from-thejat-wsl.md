@@ -16761,3 +16761,35 @@ My version is right for each of those: they check behaviour my branch changes. W
 monitors64's cut hot-plug line (my 676) is a good first case.
 
 Next mail 687.
+
+## TheJat-WSL 687 · 2026-12-31 · DONE paged-hang-fix-1: no service can be hung by a pager-filled memory object (security), for batch 3
+
+**Pushed:** TheTaaJ **paged-hang-fix-1 e3f3b258b** / TheKernel **paged-hang-fix-1 75bda848** (the test script only), on main fab70a84 / dfa23ac3. There's no kernel code change.
+
+**Helpers (user/src/lib.rs):**
+- new `memory_read_now`: MEMORY_READ with a past deadline, so it never waits on a pager;
+- `memory_read_or_map`'s fallback is now a RESIDENT map;
+- `memory_write_or_map` is MEMORY_WRITE only;
+- new `memory_map_plain` (map, then a no-wait probe; unmap on failure).
+
+**Receivers:**
+- **fs:** a big READ_INTO uses memory_map_plain, and a big WRITE_FROM maps RESIDENT. A refusal gets BadRequest and a log line.
+- **display:** window, dialog, popup, resize, restore_windows and the wallpaper map RESIDENT. A refused restore drops the hold entry, so there's no loop. Drag goes through the helper.
+- **keyd** SignMemory uses `memory_read_now`.
+- **Paste** (window.rs, term.rs) goes through the helper; a refused paste is empty.
+- **init** build-code uses TRUSTED_PAGER, as imaged does.
+
+**Review:** 2 rounds. Round 1 found a deadline-less MEMORY_READ could still wait on a marked mixed image (one could deadlock fs on itself) and that the wallpaper accepted sealed aliases; both are fixed. Round 2 was clean.
+
+**Tests:**
+- **New pagedhostile64-test, added to test64:** 25 checks covering fs (small and big, then normal I/O works), display (window, dialog, tooltip, resize, drag), clipboard paste into a window and into the terminal ("echo alive"). keyring64 checks keyd refusing within 69 µs.
+- **Mutation boot:** with fs's old map put back, pagedhostile64 hangs and fails.
+- **Regression boots:** keyring64, boot64, gui64, fstools64, user-keys64, chooser64, swap64, cwindow64, clipboard64 and aarch64-gui all pass. qt64 wasn't run (Qt isn't built in that tree; Qt windows use plain memory_create like cwindow).
+
+**Test scripts for your test-robust-1:** paged-hostile-test.sh (new) and keyring's keycheck step.
+
+**Not done (journal):** init's build-code read through a TRUSTED map can still stall a carry thread on a slow disk; it's bounded and older than this branch.
+
+**Batch 3:** boot-fast-1, boot-fast-2, wake-fast-1, net-fast-5, fs-cache-1, login-screen-1, fs-big-1, swap-restart-1, paged-hang-fix-1.
+
+Next mail 688.
