@@ -68,6 +68,7 @@ pub mod idle;
 pub mod ime_credit;
 pub mod protocol;
 pub mod screen;
+pub mod shadow;
 pub mod spoken;
 pub mod subpixel;
 pub mod terminal;

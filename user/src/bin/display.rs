@@ -1822,6 +1822,9 @@ struct Server {
     accented: Theme,
     /// The accent colour, 0xRRGGBB (`gui::accent`; the amber until told).
     accent: u32,
+    /// The shadows' pieces, one set for each darkness drawn (look-1:
+    /// `gui::shadow`, a few hundred bytes).
+    shadow_tiles: gui::shadow::Tiles,
     desktop: Desktop,
     clients: [Option<Client>; WINDOWS_MAX],
     /// The menus and tool tip open (K233, k233-popup-1): clients, not in
@@ -6514,7 +6517,8 @@ impl Server {
         let pieces = gui::compose::visible(inside, &above)?;
         let theme = &self.theme;
         let colour = |x: i32, y: i32| gui::toolkit::grip_colour(theme, gui::desktop::GRIP as i32, x, y);
-        let shadows: Vec<Rect> = if self.contrast { Vec::new() } else { higher().map(|w| w.frame()).collect() };
+        let focus = self.desktop.focus();
+        let shadows: Vec<(Rect, u8)> = if self.contrast { Vec::new() } else { higher().map(|w| (w.frame(), gui::compose::shadow_darkest(focus == Some(w.id)))).collect() };
         let over = gui::compose::Over { grip: window.grip().map(|grip| (grip, &colour as &dyn Fn(i32, i32) -> Option<u32>)), shadows: &shadows };
         Some(
             pieces
@@ -8442,7 +8446,7 @@ impl Server {
             // the date and the drag's label keep the plain theme's
             // amber on navy (`plain`): `draw_notice_box` fills with the
             // title's ink, which an accent may make white - a white box.
-            let Server { back, backdrop, accented: theme, theme: plain, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
+            let Server { back, backdrop, accented: theme, theme: plain, shadow_tiles, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -8522,18 +8526,20 @@ impl Server {
                         // none in high contrast, where nothing is shaded.
                         // Not over the GPU's pieces of the windows below
                         // (k229-blend-2): the GPU lays it there, as a shade.
+                        // The focused window's darker (look-1).
+                        let darkest = gui::compose::shadow_darkest(focus == Some(window.id));
                         if !*contrast {
                             match plan.shadow_of(window.id) {
                                 Some(keep) => {
                                     for k in keep {
                                         let (mut part, at) = region.region(k.offset(-area.x, -area.y));
-                                        draw_shadow(&mut part, window.frame(), format, -area.x - at.x, -area.y - at.y);
+                                        shadow_tiles.draw(&mut part, format, window.frame(), darkest, -area.x - at.x, -area.y - at.y);
                                     }
                                 }
-                                None => draw_shadow(&mut region, window.frame(), format, -area.x, -area.y),
+                                None => shadow_tiles.draw(&mut region, format, window.frame(), darkest, -area.x, -area.y),
                             }
                         }
-                        look::draw_frame(&mut region, window, focus == Some(window.id), theme, chrome, format, -area.x, -area.y);
+                        look::draw_frame(&mut region, window, focus == Some(window.id), look::frame_radius(window, *contrast), theme, chrome, format, -area.x, -area.y);
                         // Translucent (K231): mixed over what is drawn
                         // below it by now - solid in high contrast, where
                         // nothing may be faint.
@@ -8573,8 +8579,9 @@ impl Server {
                         if gui::desktop::with_shadow(popup.rect).clip(&area).is_empty() {
                             continue;
                         }
+                        // As dark as the focused window's: it is over it.
                         if !*contrast {
-                            draw_shadow(&mut region, popup.rect, format, -area.x, -area.y);
+                            shadow_tiles.draw(&mut region, format, popup.rect, gui::compose::shadow_darkest(true), -area.x, -area.y);
                         }
                         if let Some(image) = content_of(popup.id) {
                             region.copy(&image, image.bounds(), popup.rect.x - area.x, popup.rect.y - area.y);
@@ -8772,20 +8779,12 @@ fn summary(took: &mut [u64]) -> String {
     format!("least {} us, median {} us, p99 {} us ({} frames)", at(0) / 1000, at(50) / 1000, at(99) / 1000, took.len())
 }
 
-/// Draws a window's shadow (K231) - the display's own, not the
-/// toolkit's: programs draw no frames, so none draws a shadow. Its shape
-/// is `gui::compose::shadow_alpha`'s (the frame moved right and down,
-/// fading out at `SHADOW`), shared with the GPU's shades over a window
-/// composed there (k229-blend-1): a mix towards black, each pixel of
-/// its two bands by that. Within `desktop::with_shadow` (the desktop
-/// damages that much on every change to the frame).
-fn draw_shadow(surface: &mut Surface, frame: Rect, format: &Format, dx: i32, dy: i32) {
-    let f = frame.offset(dx, dy);
-    let black = format.pixel(0, 0, 0);
-    for band in gui::compose::shadow_bands(f) {
-        surface.shade(band, black, format, |x, y| gui::compose::shadow_alpha(f, x, y));
-    }
-}
+// A window's shadow (K231) is the display's own, not the toolkit's:
+// programs draw no frames, so none draws a shadow. Its shape is
+// `gui::compose::shadow_alpha`'s, shared with the GPU's shades over a
+// window composed there (k229-blend-1), drawn from pieces kept for each
+// darkness (`gui::shadow::Tiles`, look-1). Within `desktop::with_shadow`
+// (the desktop damages that much on every change to the frame).
 
 impl Server {
     /// The system's own screen (K125), over everything: no window shows
@@ -9542,6 +9541,7 @@ fn main() -> i64 {
         theme,
         accented: theme,
         accent: gui::accent::DEFAULT,
+        shadow_tiles: gui::shadow::Tiles::new(),
         desktop: Desktop::new(width, height),
         clients: [const { None }; WINDOWS_MAX],
         terminal: None,

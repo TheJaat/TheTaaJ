@@ -421,6 +421,28 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// Each pixel of `rect` on the surface mixed towards black by one
+    /// `alpha` of 255 (look-1: the long straight parts of a window's
+    /// shadow) - bit for bit `shade(rect, 0, format, |_, _| alpha)`, but
+    /// an XRGB8888 screen's rows through `mix_row` against a row of
+    /// black: four or eight pixels at a time where the CPU has the
+    /// instructions (`simd`).
+    pub fn darken(&mut self, rect: Rect, format: &Format, alpha: u8) {
+        if alpha == 0 {
+            return;
+        }
+        if !format.bytes() || alpha == 255 {
+            return self.shade(rect, 0, format, |_, _| alpha);
+        }
+        const BLACK: [u32; 64] = [0; 64];
+        let area = rect.clip(&self.bounds());
+        for y in area.y..area.y + area.height as i32 {
+            for piece in self.row(area.x, y, area.width).chunks_mut(BLACK.len()) {
+                mix_row(piece, &BLACK[..piece.len()], alpha);
+            }
+        }
+    }
+
     /// `from`, a rectangle of `source`, enlarged `scale` times (K124):
     /// each of its pixels becomes a `scale` x `scale` square of this
     /// surface, (x, y) of the source landing at (x * scale, y * scale).
@@ -1230,6 +1252,31 @@ mod tests {
                 }
             }
             assert_eq!(pixels, want);
+        }
+    }
+
+    #[test]
+    fn a_darkening_is_a_shade_of_black_in_every_way() {
+        // look-1: `darken` against `shade` with one alpha - XRGB8888
+        // through each way `mix_row` has (rows longer than its 64-pixel
+        // pieces, and not a multiple of 4 or 8), RGB565 and the two ends
+        // through `shade` itself - a rectangle reaching off the surface.
+        let rgb565 = Format { red_size: 5, red_shift: 11, green_size: 6, green_shift: 5, blue_size: 5, blue_shift: 0 };
+        let mut asks = vec![Ask::Scalar, Ask::Four];
+        if simd::way() != Way::Four {
+            asks.push(Ask::Widest);
+        }
+        for ask in asks {
+            for format in [Format::XRGB8888, rgb565] {
+                for alpha in [0u8, 1, 64, 96, 127, 200, 254, 255] {
+                    let mut pixels = canvas(9, 150);
+                    let mut want = pixels.clone();
+                    let rect = Rect::new(-5, 2, 147, 20);
+                    with_way(ask, || Surface::new(&mut pixels, 150, 9, 150).unwrap().darken(rect, &format, alpha));
+                    Surface::new(&mut want, 150, 9, 150).unwrap().shade(rect, 0, &format, |_, _| alpha);
+                    assert_eq!(pixels, want, "{ask:?}, alpha {alpha}");
+                }
+            }
         }
     }
 

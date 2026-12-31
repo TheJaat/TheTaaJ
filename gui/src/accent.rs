@@ -186,14 +186,18 @@ pub fn under(ink: u32, base: u32) -> u32 {
 /// (WCAG 1.4.11: 3:1), with the same little room as `AA`.
 const SEEN: u32 = 305;
 
-/// `accent` as a focus ring or a caret drawn on each of `backs` (a
-/// window, the panel, the menu): itself where it is at least 3:1 against
-/// all of them, else moved away from them - towards white on dark
-/// ones, towards black on light ones - until it is.
+/// `accent` as a focus ring or a caret drawn on each of `backs` (the
+/// window, a button, the panel, its focused task, the menu, its lit
+/// row): itself where it is at least 3:1 against all of them, else moved
+/// away from them - towards white on dark ones, towards black on light
+/// ones - until it is. Backs both dark and light (high contrast's black
+/// and yellow) may have no such shade one way: the other way is tried,
+/// and if neither reaches all of them, the end of the first way.
 pub fn seen(accent: u32, backs: &[u32]) -> u32 {
     let dark = backs.iter().map(|&back| luminance(back)).max().unwrap_or(0) < luminance(0x777777);
-    let away = if dark { WHITE } else { BLACK };
-    (0..=255).map(|share| towards(accent, away, share)).find(|&c| backs.iter().all(|&back| ratio(c, back) >= SEEN)).unwrap_or(away)
+    let (first, second) = if dark { (WHITE, BLACK) } else { (BLACK, WHITE) };
+    let along = |away: u32| (0..=255).map(move |share| towards(accent, away, share)).find(|&c| backs.iter().all(|&back| ratio(c, back) >= SEEN));
+    along(first).or_else(|| along(second)).unwrap_or(first)
 }
 
 #[cfg(test)]
@@ -329,5 +333,39 @@ mod tests {
         for grey in 0x70..0x80u32 {
             check(grey * 0x010101);
         }
+    }
+
+    #[test]
+    fn any_accent_s_focus_ring_is_seen_on_both_themes() {
+        // look-1: `seen` over a sweep of the colour cube, against the six
+        // colours a mark lies on in the dark and the light theme.
+        let dark = [0x283044, 0x405880, 0x0E1528, 0x2A385A, 0x141C30, 0x2C3C62];
+        let light = [0xF2F0EA, 0xDCE4F0, 0xF6F4EE, 0xD6DEEC, 0xFAF8F4, 0xDCE6F4];
+        // (The themes' own: `Theme::dark` and `Theme::light`'s panel, button,
+        // band, band_active, menu, menu_lit.)
+        let steps: alloc::vec::Vec<u32> = (0..=255).step_by(16).chain([255]).collect();
+        for backs in [dark, light] {
+            for &r in &steps {
+                for &g in &steps {
+                    for &b in &steps {
+                        let accent = r << 16 | g << 8 | b;
+                        let c = seen(accent, &backs);
+                        for back in backs {
+                            assert!(ratio(c, back) >= 300, "#{accent:06x} on #{back:06x}: #{c:06x}");
+                        }
+                    }
+                }
+            }
+        }
+        // Black and yellow (high contrast's): a light grey, too light on
+        // the yellow, is darkened until it is seen on both.
+        let mixed = [0x000000, 0xFFFF00];
+        let c = seen(0xC0C0C0, &mixed);
+        assert!(mixed.iter().all(|&back| ratio(c, back) >= 300), "#{c:06x}");
+        // Backs no colour is 3:1 against all of (black, white and the
+        // grey between): neither way reaches it - the first way's end.
+        assert_eq!(seen(0x2B6CB0, &[0x000000, 0xFFFFFF, 0x777777]), BLACK);
+        // Nothing at all: the accent itself.
+        assert_eq!(seen(0x2B6CB0, &[]), 0x2B6CB0);
     }
 }

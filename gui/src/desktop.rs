@@ -2018,17 +2018,23 @@ impl Desktop {
         }
     }
 
-    /// Gives a window the focus: both title bars change colour.
+    /// Gives a window the focus: both frames change colour - the title
+    /// bar, and the edge round the content - and both shadows their
+    /// darkness (look-1: `compose::shadow_darkest`). Each window's frame
+    /// and shadow drawn again (`with_shadow`; its content is copied, not
+    /// asked of the program): `Damage` would join the edges' thin strips
+    /// into that anyway, and a focus change mostly comes with a raise,
+    /// which draws the window whole.
     fn give_focus(&mut self, id: Id, response: &mut Response) {
         if self.focus == Some(id) {
             return;
         }
         let from = self.focus;
-        if let Some(old) = from.and_then(|old| self.window(old)) {
-            response.damage.add(old.title_bar());
+        if let Some(old) = from.and_then(|old| self.window(old)).filter(|window| !window.hidden()) {
+            response.damage.add(with_shadow(old.frame()));
         }
-        if let Some(new) = self.window(id) {
-            response.damage.add(new.title_bar());
+        if let Some(new) = self.window(id).filter(|window| !window.hidden()) {
+            response.damage.add(with_shadow(new.frame()));
         }
         // The task bar shows which window has the focus (K40).
         response.damage.add(self.task_bar());
@@ -3049,9 +3055,11 @@ mod tests {
         assert_eq!(down.deliver, Some((back, 120 - content.x, 200 - content.y, LEFT)));
         assert_eq!(down.focus, Some((Some(front), back)));
         assert_eq!(d.stack().last().unwrap().id, back);
-        // All of it drawn again (it is on top now), and both title bars.
-        assert!(down.damage.rects().contains(&d.window(back).unwrap().outer()));
-        assert!(down.damage.rects().contains(&d.window(front).unwrap().title_bar()));
+        // All of it drawn again (it is on top now), and the other's
+        // frame and shadow (look-1: its edge and shadow are lighter now).
+        let covered = |rect: Rect| down.damage.rects().iter().any(|had| had.clip(&rect) == rect);
+        assert!(covered(d.window(back).unwrap().outer()));
+        assert!(covered(with_shadow(d.window(front).unwrap().frame())));
         // The release goes to it too.
         assert_eq!(up.deliver, Some((back, 120 - content.x, 200 - content.y, 0)));
         assert_eq!(up.focus, None);
