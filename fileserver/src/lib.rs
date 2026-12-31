@@ -2275,6 +2275,11 @@ pub trait Store {
     fn pool_step(&mut self) -> alloc::vec::Vec<alloc::string::String> {
         alloc::vec::Vec::new()
     }
+    /// Whether the volume is on a pool whose mount is over (a commit it
+    /// failed): it takes no commit again until assembled again.
+    fn pool_ended(&mut self) -> bool {
+        false
+    }
     /// The quotas (QUOTA_GET): `owner`'s, or every owner's. NotSupported
     /// where none are kept.
     fn quotas(&mut self, _owner: Option<u32>) -> Result<alloc::vec::Vec<(u32, [u64; 4])>, Status> {
@@ -2512,6 +2517,17 @@ pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: 
         Err(status) => (status, alloc::vec::Vec::new()),
     };
     reply[0] = status as u8;
+    // A long answer (a pool's status with many members) cut to the
+    // message, its end marked.
+    let room = reply.len() - 1;
+    let payload = if payload.len() > room {
+        let mut cut = payload;
+        cut.truncate(room - 4);
+        cut.extend_from_slice(b"\n...");
+        cut
+    } else {
+        payload
+    };
     reply[1..1 + payload.len()].copy_from_slice(&payload);
     Some(1 + payload.len())
 }

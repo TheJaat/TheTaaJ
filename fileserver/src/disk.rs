@@ -1035,6 +1035,13 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.scrub.is_none() && self.pool.as_mut().is_some_and(|p| p.owed(&mut self.volume))
     }
 
+    fn pool_ended(&mut self) -> bool {
+        match self.pool.as_mut() {
+            Some(ops) => ops.ended(&mut self.volume),
+            None => false,
+        }
+    }
+
     fn pool_step(&mut self) -> Vec<String> {
         if self.scrub.is_some() || self.resting.is_some_and(|resting| resting()) {
             return Vec::new();

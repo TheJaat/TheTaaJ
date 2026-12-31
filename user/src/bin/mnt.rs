@@ -934,7 +934,10 @@ impl OtherDisks {
             return None;
         }
         let mounted = self.arrive_plain(n, handle, files, keyring);
-        self.claims.borrow_mut().plain[n] = mounted.is_some();
+        // (/mnt itself stays claimed: it is mounted, not here.)
+        if self.base != Some(n) {
+            self.claims.borrow_mut().plain[n] = mounted.is_some();
+        }
         mounted
     }
 

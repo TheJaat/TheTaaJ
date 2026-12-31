@@ -99,6 +99,8 @@ pub trait PoolOps<D: BlockDevice> {
     fn step(&mut self, volume: &mut Volume<D>) -> Vec<String>;
     /// Whether a walk runs (the store's own SCRUB waits for it).
     fn walking(&self) -> bool;
+    /// Whether the pool's mount is over (a commit failed).
+    fn ended(&mut self, volume: &mut Volume<D>) -> bool;
 }
 
 /// The walk under way.
@@ -123,11 +125,16 @@ pub struct PoolAdmin<M: BlockDevice> {
     pause_until: u64,
     /// The last walk's end, said in the status.
     last: Option<String>,
+    /// Every member the pool has listed while this runs: a device given
+    /// and not taken is let go, one the pool held never (a removed
+    /// member's slots are cleared commits later, by the pool, which
+    /// keeps its device: no other owner may have it meanwhile).
+    held: Vec<[u8; ID_SIZE]>,
 }
 
 impl<M: BlockDevice> PoolAdmin<M> {
     pub fn new(disks: Box<dyn Disks<M>>, pool: [u8; ID_SIZE]) -> PoolAdmin<M> {
-        PoolAdmin { disks, pool, walk: None, scrub_asked: false, pause_until: 0, last: None }
+        PoolAdmin { disks, pool, walk: None, scrub_asked: false, pause_until: 0, last: None, held: Vec::new() }
     }
 
     /// A member named by its id (32 hex digits) or by its device's name.
@@ -139,8 +146,12 @@ impl<M: BlockDevice> PoolAdmin<M> {
     }
 
     fn settle(&mut self, pool: &Pool<M>) {
-        let ids: Vec<[u8; ID_SIZE]> = pool.config().members.iter().map(|m| m.id).collect();
-        self.disks.listed(&self.pool, &ids);
+        for member in &pool.config().members {
+            if !self.held.contains(&member.id) {
+                self.held.push(member.id);
+            }
+        }
+        self.disks.listed(&self.pool, &self.held);
     }
 
     fn status(&self, volume: &mut Volume<Cache<Pool<M>>>) -> String {
@@ -246,8 +257,16 @@ impl<M: BlockDevice> PoolOps<Cache<Pool<M>>> for PoolAdmin<M> {
             }
             REPLACE | ATTACH | DETACH | OFFLINE | ONLINE | ADD => {
                 volume.device_mut().device_mut().set_overwrite(number & FORCE != 0);
+                let before = volume.device_mut().device_mut().config().clone();
                 let done = self.change(volume, number, data);
                 let pool = volume.device_mut().device_mut();
+                // Made, and the commit after it failed: not "refused" -
+                // the change is the pool's, and lands with the next commit.
+                let done = match done {
+                    Err(why) if *pool.config() != before && pool.ended() => Ok(format!("made, but the commit after it failed ({why}) and the pool's mount is over: whether it landed, mnt's next start says")),
+                    Err(why) if *pool.config() != before => Ok(format!("made, but the commit after it failed ({why}): it lands with the next commit")),
+                    done => done,
+                };
                 pool.set_overwrite(false);
                 pool.drop_staged();
                 // Devices given and not taken (refused), or left (a
@@ -280,6 +299,10 @@ impl<M: BlockDevice> PoolOps<Cache<Pool<M>>> for PoolAdmin<M> {
 
     fn walking(&self) -> bool {
         self.walk.is_some()
+    }
+
+    fn ended(&mut self, volume: &mut Volume<Cache<Pool<M>>>) -> bool {
+        volume.device_mut().device_mut().ended()
     }
 
     fn step(&mut self, volume: &mut Volume<Cache<Pool<M>>>) -> Vec<String> {

@@ -479,11 +479,13 @@ impl<K: Sticks> Store for Mounts<K> {
                 self.drop_slot(slot);
             }
         }
-        // A pool whose commit failed: its mount is over (the pool takes no
-        // commit again until assembled again) - dropped, the others served.
+        // A pool whose commit failed and whose mount is over (the pool
+        // takes no commit again until assembled again): dropped, the
+        // others served. One whose commit failed for another reason (no
+        // room) stays, as a disk's volume does.
         let mut i = 0;
         while i < self.pools.len() {
-            if self.pools[i].1.commit_held().is_err() {
+            if self.pools[i].1.commit_held().is_err() && self.pools[i].1.pool_ended() {
                 let (name, _) = self.pools.remove(i);
                 self.sticks.pool_dropped(&name);
             } else {
@@ -1111,6 +1113,7 @@ mod tests {
     struct TestPool {
         files: RamStore,
         fail: Rc<core::cell::Cell<bool>>,
+        ended: Rc<core::cell::Cell<bool>>,
     }
 
     impl Store for TestPool {
@@ -1148,7 +1151,13 @@ mod tests {
             if self.fail.get() { Err(Status::DiskError) } else { Ok(()) }
         }
         fn pool_request(&mut self, path: &str, number: u64, _data: &[u8]) -> Result<Vec<u8>, Status> {
+            if number == 99 {
+                return Ok(alloc::vec![b'x'; 3 * MESSAGE_MAX]);
+            }
             Ok(alloc::format!("{path}:{number}").into_bytes())
+        }
+        fn pool_ended(&mut self) -> bool {
+            self.ended.get()
         }
     }
 
@@ -1157,7 +1166,8 @@ mod tests {
         let world = Rc::new(RefCell::new(World::default()));
         let mut m = Mounts::new(Box::new(RamStore::new()), TestSticks(world));
         let fail = Rc::new(core::cell::Cell::new(false));
-        assert!(m.add_pool(String::from("tank"), Box::new(TestPool { files: RamStore::new(), fail: fail.clone() })).is_ok());
+        let ended = Rc::new(core::cell::Cell::new(false));
+        assert!(m.add_pool(String::from("tank"), Box::new(TestPool { files: RamStore::new(), fail: fail.clone(), ended: ended.clone() })).is_ok());
         // Not a stick's or a disk's name, nor one taken.
         assert!(m.add_pool(String::from("disk.2"), Box::new(RamStore::new())).is_err());
         assert!(m.add_pool(String::from("tank"), Box::new(RamStore::new())).is_err());
@@ -1177,8 +1187,20 @@ mod tests {
         assert_eq!(m.pool_request("tank", 5, &[]).unwrap(), b":5");
         assert_eq!(m.pool_request("tank/sub", 0, &[]).unwrap(), b"sub:0");
         assert_eq!(m.pool_request("nothere", 0, &[]), Err(Status::NotFound));
-        // A commit that fails: the pool's mount is over, the rest served.
+        // An answer longer than a message: cut, its end marked.
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = Request::new(protocol::POOL, "tank", 99).encode(&mut message).unwrap();
+        let mut reply = [0u8; MESSAGE_MAX];
+        let length = crate::serve_admin(&mut m, crate::Access::ReadWrite, true, &message[..n], &mut reply).unwrap();
+        assert_eq!(length, MESSAGE_MAX);
+        assert_eq!(reply[0], Status::Ok as u8);
+        assert!(reply[..length].ends_with(b"\n..."));
+        // A commit that fails with the pool's mount going on (no room):
+        // kept. Then one that ends it: dropped, the rest served.
         fail.set(true);
+        assert!(m.commit_held().is_ok());
+        assert_eq!(m.pool_names().len(), 1);
+        ended.set(true);
         assert!(m.commit_held().is_ok());
         assert!(m.pool_names().is_empty());
         assert_eq!(m.pool_request("tank", 0, &[]), Err(Status::NotFound));

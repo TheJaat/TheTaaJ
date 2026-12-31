@@ -164,7 +164,9 @@ fn a_replace_by_disk_names_is_rebuilt_in_the_background_and_said() {
     assert!(lines.iter().any(|l| l.contains("resilver done") && l.contains("ONLINE")), "{lines:?}");
     let text = status_text(&mut store);
     assert!(!text.contains("RESILVERING") && !text.contains(&id_text(&member(2))), "{text}");
-    assert!(shelf.borrow().let_go.contains(&String::from("b")), "OLD's disk let go");
+    // OLD's disk kept: the pool clears its slots commits later, and no
+    // other owner may take it meanwhile.
+    assert!(!shelf.borrow().let_go.contains(&String::from("b")), "OLD's disk kept");
     let mut out = [0u8; 64];
     let n = store.read("file", 0, &mut out).unwrap();
     assert_eq!(&out[..n], b"kept on both sides");

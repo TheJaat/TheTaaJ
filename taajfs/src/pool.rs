@@ -1632,16 +1632,25 @@ impl<M: BlockDevice> Pool<M> {
             member.counts.reads += 1;
             match member.device.read_block(piece.offset, buffer) {
                 Ok(()) if block_check(buffer) == check => return Ok(Heal { matched: true, sides: if rebuilt { 0 } else { sides } }),
-                Ok(()) => member.counts.checksum += 1,
+                Ok(()) => {
+                    member.counts.checksum += 1;
+                    // Other bytes: mended once a side gives the block. (A
+                    // side that gave an error is not: no damage seen.)
+                    if !rebuilt {
+                        sides |= bit(i);
+                    }
+                }
                 Err(e) => {
                     member.counts.read_errors += 1;
-                    let id = member.id;
+                    let (id, count) = (member.id, member.counts.read_errors);
                     error.get_or_insert(e);
-                    self.event(format!("block {logical}: member {} could not be read ({e}): not counted as damage", id_text(&id)));
+                    // Said at the 1st, 2nd, 4th, 8th ... error of a member:
+                    // a disk failing under load does not flood the log
+                    // (pool status counts them all).
+                    if count.is_power_of_two() {
+                        self.event(format!("block {logical}: member {} could not be read ({e}): not counted as damage ({count} read errors on it so far)", id_text(&id)));
+                    }
                 }
-            }
-            if !rebuilt {
-                sides |= bit(i);
             }
         }
         match error {

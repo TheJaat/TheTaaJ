@@ -249,7 +249,7 @@ fn read_lines(files: Option<&Files>) -> Vec<Line> {
             _ => None,
         };
         match parsed {
-            Some((id, name, degraded)) if valid_name(name) => out.push(Line { id, name: String::from(name), degraded }),
+            Some((id, name, degraded)) if valid_name(name) && !out.iter().any(|l: &Line| l.name == name || l.id == id) => out.push(Line { id, name: String::from(name), degraded }),
             _ => println!("[mnt] /{POOLS_FILE} line {}: not `ID NAME [degraded]` with a name of its own: skipped", n + 1),
         }
     }
@@ -282,13 +282,15 @@ pub fn start(shelf: &Rc<Shelf>, files: Option<&Files>) -> (Vec<(String, Box<dyn 
             }
         }
     }
-    // A disk whole and a partition of it both saying a pool: the whole
-    // disk's slots are the partition table's sectors, not a member - the
-    // partitions are taken.
+    // A disk with TaajFS partitions: its own blocks 0 and 1 are the
+    // partition table's sectors, and a pool's slot read there is an old
+    // one (a disk partitioned after it was a member) - never a member,
+    // for any pool, or two pools would own the same sectors.
+    let partitioned: Vec<usize> = shelf.places().iter().filter(|p| p.part.is_some()).map(|p| p.disk).collect();
     for (_, places) in found.iter_mut() {
-        let partitioned: Vec<usize> = places.iter().filter(|p| p.part.is_some()).map(|p| p.disk).collect();
         places.retain(|p| p.part.is_some() || !partitioned.contains(&p.disk));
     }
+    found.retain(|(_, places)| !places.is_empty());
     let lines = read_lines(files);
     let mut mounted = Vec::new();
     let mut refused = Vec::new();
@@ -296,8 +298,14 @@ pub fn start(shelf: &Rc<Shelf>, files: Option<&Files>) -> (Vec<(String, Box<dyn 
     for (id, places) in found {
         let line = lines.iter().find(|l| l.id == id).cloned().unwrap_or_else(|| {
             unnamed += 1;
-            let name = if unnamed == 1 { String::from("pool") } else { format!("pool.{unnamed}") };
-            Line { id, name, degraded: false }
+            // A name no line of /etc/mnt/pools gives.
+            loop {
+                let name = if unnamed == 1 { String::from("pool") } else { format!("pool.{unnamed}") };
+                if !lines.iter().any(|l| l.name == name) {
+                    break Line { id, name, degraded: false };
+                }
+                unnamed += 1;
+            }
         });
         let said: Vec<String> = places.iter().map(Place::name).collect();
         println!("[mnt] pool {} ({}): members found on {}", id_text(&id), line.name, said.join(", "));
@@ -317,6 +325,10 @@ pub fn start(shelf: &Rc<Shelf>, files: Option<&Files>) -> (Vec<(String, Box<dyn 
 /// the members `only` names, for `pool import --only`), mounted: its
 /// store, or why not. Each device it holds claimed.
 fn mount(shelf: &Rc<Shelf>, line: &Line, places: &[Place], only: Option<&[[u8; ID_SIZE]]>) -> Result<Box<dyn Store>, String> {
+    // (Claimed by another pool meanwhile: not taken twice.)
+    if let Some(place) = places.iter().find(|p| shelf.claims.borrow().pools.iter().any(|(held, _, _)| held.overlaps(p))) {
+        return Err(format!("{} is held by another pool", place.name()));
+    }
     let mut devices = Vec::with_capacity(places.len());
     for place in places {
         devices.push(shelf.region(*place)?);
