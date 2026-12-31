@@ -447,6 +447,13 @@ struct Shell {
     redirection: RefCell<Redirection>,
     /// Everything the shell has running: see `Job`.
     jobs: RefCell<Vec<Job>>,
+    /// Programs a path opened at once (`open_clicked`) while `attend` had
+    /// `jobs` borrowed - a desk's, menu's or Files' open, or a
+    /// Ctrl+click, arriving with the keys: made jobs by `take_opened` at
+    /// its next look at the list. Borrowing `jobs` there again panicked
+    /// and the shell was started again, losing its jobs and variables
+    /// (stack-batch-2).
+    opened: RefCell<Vec<(String, &'static str, Handle, Option<JobGroup>)>>,
     /// The group of processes the line being run starts its programs in
     /// (K100, sched-20): one per job, made beside the shell in its
     /// session's group, so a job of many busy programs gets one share,
@@ -4500,8 +4507,11 @@ impl Shell {
                 }
             }
             // The list is borrowed for one turn of the loop. Nothing
-            // called below looks at it: they are given the job.
+            // called below looks at it: they are given the job. (A path
+            // opened at once while it is - `open_clicked` - waits in
+            // `opened`, taken here and after the keys that brought it.)
             let mut jobs = self.jobs.borrow_mut();
+            self.take_opened(&mut jobs);
             for job in jobs.iter_mut() {
                 self.settle(job);
             }
@@ -4766,7 +4776,9 @@ impl Shell {
                     // program started at once (no line: edit-3).
                     // And a new tab's or pane's shell (K271), started at once.
                     Ok((n, _)) if is_marked(&input[..n]) => {
-                        let Some(line) = self.marked_line(&input[..n]) else {
+                        let marked = self.marked_line(&input[..n]);
+                        self.take_opened(&mut jobs);
+                        let Some(line) = marked else {
                             // Moved at the prompt (term-20): no key, but
                             // the prompt is to be drawn again.
                             if until == Until::Key && self.moved_at_start.get() {
@@ -6591,10 +6603,22 @@ impl Shell {
         println!("[shell] the terminal asked to open {path}: {program} started, its arguments {arguments:?}");
         // A job, as `&` makes one: `jobs` lists it, its end is said.
         let text = core::iter::once(program).chain(arguments.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
-        let mut jobs = self.jobs.borrow_mut();
-        let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
-        tell!(self, "[{number}] {text}\n");
-        jobs.push(Job::new(number, text, alloc::vec![String::from(program)], alloc::vec![process], None, None, None, Vec::new(), group));
+        self.opened.borrow_mut().push((text, program, process, group));
+        // At the prompt's line editor nothing has the list; inside
+        // `attend` it is borrowed, and the job is added there.
+        if let Ok(mut jobs) = self.jobs.try_borrow_mut() {
+            self.take_opened(&mut jobs);
+        }
+    }
+
+    /// The programs `open_clicked` started, each made a job as `&` makes
+    /// one - its number the next free, said as `[N] program path`.
+    fn take_opened(&self, jobs: &mut Vec<Job>) {
+        for (text, program, process, group) in self.opened.borrow_mut().drain(..) {
+            let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
+            tell!(self, "[{number}] {text}\n");
+            jobs.push(Job::new(number, text, alloc::vec![String::from(program)], alloc::vec![process], None, None, None, Vec::new(), group));
+        }
     }
 
     /// The two clocks `time` reads: the ticks since boot, and the work
@@ -6755,6 +6779,7 @@ fn main() -> i64 {
         directory: RefCell::new(String::new()),
         redirection: RefCell::new(Redirection::default()),
         jobs: RefCell::new(Vec::new()),
+        opened: RefCell::new(Vec::new()),
         failed: Cell::new(false),
         job_group: Cell::new(None),
         tostop: Cell::new(false),
