@@ -153,6 +153,8 @@ pub enum Disk {
     Plain(FileDevice),
     /// The volume opened, and the name of the key slot that opened it.
     Sealed(Box<Sealed<FileDevice, HostCrypto>>, String),
+    /// A pool's volume, on its members' images (fs-pool-1, `pool:a,b`).
+    Pool(Box<taajfs::Pool<FileDevice>>),
 }
 
 impl Disk {
@@ -200,21 +202,30 @@ impl Disk {
         match self {
             Disk::Plain(device) => taajfs::seal::check_user_slots(device, &mut HostCrypto),
             Disk::Sealed(sealed, _) => sealed.check_user_slots(),
+            Disk::Pool(_) => None,
         }
     }
 
     /// The name of the key slot the key file opened.
     pub fn opened_by(&self) -> Option<&str> {
         match self {
-            Disk::Plain(_) => None,
+            Disk::Plain(_) | Disk::Pool(_) => None,
             Disk::Sealed(_, name) => Some(name),
         }
     }
 
     pub fn sealed(&mut self) -> Option<&mut Sealed<FileDevice, HostCrypto>> {
         match self {
-            Disk::Plain(_) => None,
+            Disk::Plain(_) | Disk::Pool(_) => None,
             Disk::Sealed(s, _) => Some(s),
+        }
+    }
+
+    /// The pool, if the volume is one's.
+    pub fn pool(&mut self) -> Option<&mut taajfs::Pool<FileDevice>> {
+        match self {
+            Disk::Pool(pool) => Some(pool),
+            _ => None,
         }
     }
 }
@@ -224,6 +235,7 @@ macro_rules! each {
         match $self {
             Disk::Plain($d) => $e,
             Disk::Sealed($d, _) => $e,
+            Disk::Pool($d) => $e,
         }
     };
 }
@@ -257,6 +269,7 @@ impl BlockDevice for Disk {
         match self {
             Disk::Plain(d) => d.blocks(),
             Disk::Sealed(d, _) => BlockDevice::blocks(&mut **d),
+            Disk::Pool(d) => d.blocks(),
         }
     }
     fn read_medium(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
@@ -269,6 +282,7 @@ impl BlockDevice for Disk {
         match self {
             Disk::Plain(d) => d.shrinks_to(),
             Disk::Sealed(d, _) => d.shrinks_to(),
+            Disk::Pool(d) => d.shrinks_to(),
         }
     }
     fn shrink_own(&mut self, total: u64) -> Result<(), DeviceError> {
@@ -288,6 +302,35 @@ impl BlockDevice for Disk {
     }
     fn check_own_slots(&mut self) -> Option<taajfs::seal::SlotsReport> {
         each!(self, d => d.check_own_slots())
+    }
+    // A pool's own (fs-pool-1): its checked reads fail over and say which
+    // sides to mend; the volume tells it which generation it mounted.
+    fn read_checked_block(&mut self, number: u64, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
+        each!(self, d => d.read_checked_block(number, buffer, check))
+    }
+    fn read_checked_blocks(&mut self, first: u64, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
+        each!(self, d => d.read_checked_blocks(first, buffer, checks))
+    }
+    fn write_runs_durable(&mut self, runs: &[(u64, &[u8])]) -> Result<(), DeviceError> {
+        each!(self, d => d.write_runs_durable(runs))
+    }
+    fn write_block_runs(&mut self, runs: &[(u64, &[&Block])], durable: bool) -> Result<(), DeviceError> {
+        each!(self, d => d.write_block_runs(runs, durable))
+    }
+    fn read_checked_heal(&mut self, number: u64, buffer: &mut Block, check: u32) -> Result<taajfs::Heal, DeviceError> {
+        each!(self, d => d.read_checked_heal(number, buffer, check))
+    }
+    fn mend_sides(&mut self, number: u64, buffer: &Block, sides: taajfs::Sides) -> Result<(), DeviceError> {
+        each!(self, d => d.mend_sides(number, buffer, sides))
+    }
+    fn is_pool(&self) -> bool {
+        matches!(self, Disk::Pool(_))
+    }
+    fn generation_floor(&self) -> u64 {
+        each!(self, d => d.generation_floor())
+    }
+    fn mounted(&mut self, generation: u64) -> Result<(), taajfs::Refusal> {
+        each!(self, d => d.mounted(generation))
     }
 }
 

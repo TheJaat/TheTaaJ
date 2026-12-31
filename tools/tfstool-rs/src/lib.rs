@@ -7,6 +7,7 @@
 //!   device  - an image file as a block device
 //!   dump    - an independent reader that reports what is on disk
 //!   fsck    - the whole volume checked, and repaired (taajfs::check)
+//!   pool    - pools on member images: `pool:a,b`, mkpool (fs-pool-1)
 //!   sealed  - encrypted volumes: the key file, keyd's wrapping (K184)
 //!   repro   - the reproducible mode: fixed clock, seeded ids (repro-2)
 //!   random  - random bytes: /dev/urandom, or getrandom on TheTaaJ
@@ -17,6 +18,7 @@
 pub mod device;
 pub mod dump;
 pub mod fsck;
+pub mod pool;
 pub mod random;
 pub mod repro;
 pub mod sealed;

@@ -45,6 +45,10 @@
 //!   tfstool snapshot <image> clone <snapshot> <name>   a writable clone of a snapshot (snap-2)
 //!   tfstool snapshot <image> clones | delete-clone <name>
 //!   tfstool snapshot <image> in <clone> put <name> <file> | get <name> | ls [dir] | rm <name> | mkdir <name>
+//!   tfstool mkpool <out> --mirror A B [--mirror C D ...] | --stripe A B ... [--unit BLOCKS] [--blocks N]
+//!                                             a pool on the images A B ... (fs-pool-1), its volume made;
+//!                                             <out> a pool file naming them
+//!   tfstool pool status <pool>                the pool's groups and members, as assembled
 //!   tfstool gpt   <disk> <image> [esp]        a GPT disk whose TaajFS partition holds the volume (after an EFI system partition holding esp, a FAT image)
 //!   tfstool bios  <disk> <mbr> <stage1> <stage2>  that GPT disk made to boot by BIOS too: the loader's boot code in the gap before its first partition (K134)
 //!
@@ -52,6 +56,11 @@
 //! the same image from the same inputs - SOURCE_DATE_EPOCH for every
 //! time written, a volume id not given made from the image's file name
 //! (or `--volume-id-seed`), a GPT disk's GUIDs from its contents.
+//!
+//! A pool (fs-pool-1) is given wherever an image is, as
+//! `pool:a.img,b.img` (its members found by their labels, in any order)
+//! or as the pool file `mkpool` wrote. `--degraded` before the command
+//! mounts it with an ONLINE member missing.
 //!
 //! `--key-file FILE` before the command: the 32-byte key an encrypted
 //! volume's key slot is wrapped under (K184, src/sealed.rs). Every
@@ -116,6 +125,10 @@ usage: tfstool [--key-file FILE] <command> ...   FILE: the 32-byte key of an enc
        tfstool snapshot <image> rollback <snapshot> [--keep NAME | --no-keep]   the live tree kept (snap-2)
        tfstool snapshot <image> clone <snapshot> <name> | clones | delete-clone <name>
        tfstool snapshot <image> in <clone> put <name> <file> | get <name> | ls [dir] | rm <name> | mkdir <name>
+       tfstool mkpool <out> --mirror A B [--mirror C D ...] | --stripe A B ... [--unit BLOCKS] [--blocks N]
+                                           a pool on the images (which exist, sparse), <out> naming it
+       tfstool pool status <pool>          <pool>: pool:a.img,b.img,... or mkpool's <out>, wherever an
+                                           image is taken; [--degraded] before the command: a member missing
        tfstool gpt   <disk> <image> [esp]
        tfstool bios  <disk> <mbr> <stage1> <stage2>";
 
@@ -148,6 +161,14 @@ fn main() -> ExitCode {
 /// matches the exact shape of the arguments and names the pieces. A
 /// wrong number of arguments simply matches no arm and gets the usage.
 fn run(args: &[&str]) -> Result<ExitCode, String> {
+    // A pool mounted with an ONLINE member missing (fs-pool-1): only when
+    // asked, each run; and in any place among the global options.
+    DEGRADED.with(|d| d.set(false));
+    let mut args = args;
+    while let ["--degraded", rest @ ..] = args {
+        DEGRADED.with(|d| d.set(true));
+        args = rest;
+    }
     let args = match args {
         ["--key-file", path, rest @ ..] => {
             let key = sealed::read_key_file(path)?;
@@ -162,6 +183,11 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
         }
         _ => args,
     };
+    let mut args = args;
+    while let ["--degraded", rest @ ..] = args {
+        DEGRADED.with(|d| d.set(true));
+        args = rest;
+    }
     match args {
         ["mkfs", image, options @ ..] if options.first().is_none_or(|o| o.starts_with("--")) => {
             let (encrypt, options) = encrypt_option(options);
@@ -182,6 +208,27 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             mkfs(image, blocks, volume_id_option(&options, image)?, encrypt, user_keys, big)
         }
 
+        ["mkpool", out, options @ ..] => {
+            let shape = tfstool::pool::parse_shape(options)?;
+            let id = if mode().reproducible() { repro::volume_id_from_seed(repro::seed_of_image(out)) } else { random_volume_id()? };
+            let status = tfstool::pool::mkpool(out, &shape, id, mode().reproducible())?;
+            print!("{status}");
+            println!("mkpool: {out} names the pool");
+            Ok(ExitCode::SUCCESS)
+        }
+        // A pool is never encrypted: a key given with one is a mistake.
+        [_, image, ..] if key().is_some() && tfstool::pool::members(image).is_some() => Err(String::from("--key-file given, but a pool is not encrypted")),
+        ["pool", "status", image] => {
+            let names = tfstool::pool::members(image).ok_or_else(|| format!("pool: {image} is not a pool (pool:a.img,b.img, or a pool file)"))?;
+            let pool = tfstool::pool::assemble(&names, true, degraded())?;
+            print!("{}", pool.status());
+            Ok(ExitCode::SUCCESS)
+        }
+
+        // A pool's id is its members' too: not changed (fs-pool-1).
+        ["clone-id", image, ..] if tfstool::pool::members(image).is_some() => Err(String::from("clone-id: a pool's volume id is its members' pool id: not changed")),
+        ["grow" | "shrink", image, _] if tfstool::pool::members(image).is_some() => Err(format!("{}: a pool is not resized (its size is its groups')", args[0])),
+
         ["clone-id", image, given @ ..] if given.len() <= 1 => {
             // Random even in the reproducible mode: clone-id is asked for
             // to make a copy differ from its original (volid-1), and no
@@ -200,9 +247,19 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
+        // A pool's member alone: its blocks are a part of a volume.
+        ["dump" | "fsck", image, ..] if tfstool::pool::members(image).is_none() && pool_member(image) => {
+            Err(format!("{}: {image} is a member of a pool: give the pool (pool:a.img,b.img, or its pool file)", args[0]))
+        }
         ["dump", image] => {
-            let file = File::open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
-            let mut disk = Disk::open(FileDevice::new(file), key().as_ref())?;
+            let mut disk = match tfstool::pool::members(image) {
+                // A pool: its members read, nothing written.
+                Some(names) => Disk::Pool(Box::new(tfstool::pool::assemble(&names, true, degraded())?)),
+                None => {
+                    let file = File::open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
+                    Disk::open(FileDevice::new(file), key().as_ref())?
+                }
+            };
             let healthy = dump(&mut disk, &mut io::stdout().lock())
                 .map_err(|e| format!("dump: {e}"))?;
             Ok(if healthy {
@@ -486,6 +543,11 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
 /// upgrading; a volume in a partition is found as the other commands
 /// find it.
 fn fsck(image: &str, repair: bool, upgrade: bool) -> Result<ExitCode, String> {
+    if let Some(names) = tfstool::pool::members(image) {
+        let device = Disk::Pool(Box::new(tfstool::pool::assemble(&names, !(repair || upgrade), degraded())?));
+        let (_, status) = tfstool::fsck::fsck_with(device, None, repair, upgrade, &mut io::stdout().lock()).map_err(|e| format!("fsck: {e}"))?;
+        return Ok(ExitCode::from(status));
+    }
     let file = OpenOptions::new()
         .read(true)
         .write(repair || upgrade)
@@ -754,6 +816,12 @@ thread_local! {
     /// The reproducible mode or not (repro-2): main sets it from the
     /// environment; a test sets its own, each on its thread.
     static MODE: std::cell::Cell<Mode> = const { std::cell::Cell::new(Mode::Ordinary) };
+    /// `--degraded`: a pool mounted with a member missing (fs-pool-1).
+    static DEGRADED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn degraded() -> bool {
+    DEGRADED.with(|d| d.get())
 }
 
 fn key() -> Option<[u8; 32]> {
@@ -778,6 +846,20 @@ fn damage_block(image: &str, number: u64) -> Result<(), String> {
     file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(&mut byte)).map_err(|e| format!("cannot read {image}: {e}"))?;
     byte[0] ^= 0x40;
     file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(&byte)).and_then(|_| file.sync_all()).map_err(|e| format!("cannot write {image}: {e}"))
+}
+
+/// Whether the image holds a pool's member (fs-pool-1, FEATURE_POOL), by
+/// its superblocks.
+fn pool_member(image: &str) -> bool {
+    let Ok(file) = File::open(image) else { return false };
+    let Ok((mut device, _)) = FileDevice::find(file) else { return false };
+    (0..2).any(|slot| {
+        let mut block = tfstool::format::empty_block();
+        use taajfs::BlockDevice;
+        device.read_block(slot, &mut block).is_ok()
+            && tfstool::format::Superblock::block_is_valid(&block)
+            && tfstool::format::Superblock::parse(&block).features() & tfstool::format::FEATURE_POOL != 0
+    })
 }
 
 fn encrypted(image: &str) -> bool {
@@ -1049,6 +1131,12 @@ fn resize(image: &str, blocks: u64, grow: bool) -> Result<ExitCode, String> {
 }
 
 fn open(image: &str) -> Result<Volume<Disk>, String> {
+    if let Some(names) = tfstool::pool::members(image) {
+        let device = Disk::Pool(Box::new(tfstool::pool::assemble(&names, false, degraded())?));
+        let mut volume = Volume::mount(device).map_err(|e| format!("mount: {e}"))?;
+        volume.set_clock(tool_time);
+        return Ok(volume);
+    }
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1731,6 +1819,133 @@ mod tests {
         // Still a disk the tool finds its volume on.
         assert_eq!(open(&d1.0).unwrap().volume_id(), Some(repro::volume_id_from_seed("v")));
         MODE.with(|m| m.set(Mode::Ordinary));
+    }
+}
+
+/// Pools on member images (fs-pool-1): sparse files in the build
+/// directory, removed when the test ends.
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    /// A file in the worktree's build/, removed when dropped.
+    struct Scratch(String);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    /// A sparse member image of `blocks` blocks.
+    fn member(name: &str, blocks: u64) -> Scratch {
+        let scratch = scratch(name);
+        File::create(&scratch.0).unwrap().set_len(blocks * BLOCK_SIZE as u64).unwrap();
+        scratch
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build");
+        fs::create_dir_all(dir).unwrap();
+        Scratch(format!("{dir}/tfstool-pool-{}-{name}", std::process::id()))
+    }
+
+    fn get(image: &str, name: &str) -> Vec<u8> {
+        let mut v = open(image).unwrap();
+        let file = v.lookup(name).unwrap();
+        v.read_all(&file).unwrap()
+    }
+
+    #[test]
+    fn mkpool_makes_a_mirror_that_takes_files_and_checks_clean_from_its_members_in_any_order() {
+        DEGRADED.with(|d| d.set(false));
+        let (a, b, out, file) = (member("m-a", 2048), member("m-b", 3000), scratch("m.pool"), scratch("m-file"));
+        let data: Vec<u8> = (0..300_000u32).map(|n| (n * 7 % 251) as u8).collect();
+        fs::write(&file.0, &data).unwrap();
+        assert_eq!(run(&["mkpool", &out.0, "--mirror", &a.0, &b.0]).unwrap(), ExitCode::SUCCESS);
+        assert!(fs::read_to_string(&out.0).unwrap().starts_with("pool:"));
+        assert_eq!(run(&["put", &out.0, "f", &file.0]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(get(&out.0, "f"), data);
+        // Its size: 2 + the smaller member's room after block 256.
+        assert_eq!(open(&out.0).unwrap().superblock().total_blocks, 2 + 2048 - 256);
+        let reversed = format!("pool:{},{}", b.0, a.0);
+        assert_eq!(get(&reversed, "f"), data);
+        assert_eq!(run(&["fsck", &reversed]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run(&["dump", &out.0]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run(&["pool", "status", &out.0]).unwrap(), ExitCode::SUCCESS);
+        // The images stay sparse: a few MiB at most.
+        use std::os::unix::fs::MetadataExt;
+        assert!(fs::metadata(&b.0).unwrap().blocks() * 512 < 4 << 20);
+        // A member alone is not a volume; with --degraded it is the pool.
+        let alone = format!("pool:{}", a.0);
+        assert!(run(&["ls", &a.0]).unwrap_err().contains("a member of pool"));
+        assert!(run(&["ls", &alone]).unwrap_err().contains("degraded"));
+        assert_eq!(run(&["--degraded", "ls", &alone]).unwrap(), ExitCode::SUCCESS);
+        DEGRADED.with(|d| d.set(true));
+        assert_eq!(get(&alone, "f"), data);
+        DEGRADED.with(|d| d.set(false));
+        // The pool file names its members in full: it means the same
+        // from any directory.
+        let text = fs::read_to_string(&out.0).unwrap();
+        assert!(text.trim_end().strip_prefix("pool:").unwrap().split(',').all(|n| n.starts_with('/')), "{text}");
+    }
+
+    #[test]
+    fn mkpool_makes_stripes_and_stripes_of_mirrors_cut_to_whole_units() {
+        DEGRADED.with(|d| d.set(false));
+        let images: Vec<Scratch> = (0..4).map(|n| member(&format!("s-{n}"), 1000 + n * 10)).collect();
+        let out = scratch("s.pool");
+        let data: Vec<u8> = (0..100_000u32).map(|n| (n % 253) as u8).collect();
+        let file = scratch("s-file");
+        fs::write(&file.0, &data).unwrap();
+        assert_eq!(run(&["mkpool", &out.0, "--stripe", &images[0].0, &images[1].0, &images[2].0, "--unit", "16"]).unwrap(), ExitCode::SUCCESS);
+        // C: (1000 - 256) rounded down to 16.
+        assert_eq!(open(&out.0).unwrap().superblock().total_blocks, 2 + 3 * 736);
+        assert_eq!(run(&["put", &out.0, "f", &file.0]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(get(&out.0, "f"), data);
+        assert_eq!(run(&["fsck", &out.0]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run(&["mkpool", &out.0, "--mirror", &images[0].0, &images[1].0, "--mirror", &images[2].0, &images[3].0, "--blocks", "500"]).unwrap(), ExitCode::SUCCESS);
+        // --blocks caps C: (500 - 2) / 2 = 249, down to 64's: 192.
+        assert_eq!(open(&out.0).unwrap().superblock().total_blocks, 2 + 2 * 192);
+        assert_eq!(run(&["put", &out.0, "f", &file.0]).unwrap(), ExitCode::SUCCESS);
+        let shuffled = format!("pool:{},{},{},{}", images[3].0, images[0].0, images[2].0, images[1].0);
+        assert_eq!(get(&shuffled, "f"), data);
+        assert_eq!(run(&["fsck", &shuffled]).unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn what_a_pool_cannot_do_is_refused() {
+        DEGRADED.with(|d| d.set(false));
+        let (a, b, out) = (member("r-a", 1024), member("r-b", 1024), scratch("r.pool"));
+        assert!(run(&["mkpool", &out.0, "--mirror", &a.0]).is_err());
+        assert!(run(&["mkpool", &out.0, "--mirror", &a.0, &a.0]).is_err());
+        assert!(run(&["mkpool", &out.0, "--stripe", &a.0, &b.0, "--mirror", &a.0, &b.0]).is_err());
+        assert!(run(&["mkpool", &out.0, "--mirror", &a.0, &b.0, "--unit", "3"]).is_err());
+        assert!(run(&["mkpool", &out.0, "--mirror", &a.0, "nowhere.img"]).is_err());
+        // One file under two names; the pool file one of the members.
+        let dotted = a.0.replace("/build/", "/build/./");
+        assert!(run(&["mkpool", &out.0, "--mirror", &a.0, &dotted]).unwrap_err().contains("twice"));
+        assert!(run(&["mkpool", &a.0, "--mirror", &a.0, &b.0]).unwrap_err().contains("one of the members"));
+        assert_eq!(run(&["mkpool", &out.0, "--mirror", &a.0, &b.0]).unwrap(), ExitCode::SUCCESS);
+        assert!(run(&["grow", &out.0, "5000"]).unwrap_err().contains("not resized"));
+        assert!(run(&["shrink", &out.0, "500"]).unwrap_err().contains("not resized"));
+        assert!(run(&["clone-id", &out.0]).unwrap_err().contains("pool id"));
+        assert!(run(&["copies", &out.0]).is_err());
+        // A member alone is not checked or dumped as a volume.
+        assert!(run(&["fsck", &a.0]).unwrap_err().contains("member of a pool"));
+        assert!(run(&["dump", &b.0]).unwrap_err().contains("member of a pool"));
+        // Still whole.
+        assert_eq!(run(&["fsck", &out.0]).unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn pool_files_parse_as_the_design_writes_them() {
+        assert_eq!(tfstool::pool::members("pool:a.img,b.img"), Some(vec!["a.img".to_string(), "b.img".to_string()]));
+        assert_eq!(tfstool::pool::members("plain.img"), None);
+        let shape = tfstool::pool::parse_shape(&["--mirror", "a", "b", "--mirror", "c", "d", "--unit", "8", "--blocks", "99"]).unwrap();
+        assert_eq!(shape, tfstool::pool::Shape { columns: vec![vec!["a".into(), "b".into()], vec!["c".into(), "d".into()]], unit: 8, most: Some(99) });
+        assert!(tfstool::pool::parse_shape(&["--mirror", "a", "b", "--mirror", "c"]).is_err());
+        assert!(tfstool::pool::parse_shape(&[]).is_err());
     }
 }
 

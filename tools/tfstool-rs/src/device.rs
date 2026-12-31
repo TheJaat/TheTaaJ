@@ -16,13 +16,27 @@ pub struct FileDevice {
     /// Where the volume starts in the file, in bytes: 0, or a TaajFS
     /// partition's start (an image made for a USB stick).
     start: u64,
+    /// Its size in blocks, said by `blocks`: a pool's member's
+    /// (`FileDevice::member`, fs-pool-1). None for every other image, as
+    /// before: a volume's image says nothing of its own size.
+    size: Option<u64>,
 }
+
+/// A block whose place in the file does not fit 64 bits.
+const PAST_ANY_FILE: DeviceError = DeviceError::new("a block past what a file can hold");
 
 impl FileDevice {
     /// Takes ownership of `file`. When the FileDevice is dropped, the
     /// file is closed with it - no `fclose` to forget on an error path.
     pub fn new(file: File) -> FileDevice {
-        FileDevice { file, start: 0 }
+        FileDevice { file, start: 0, size: None }
+    }
+
+    /// A pool's member (fs-pool-1): the whole file, its blocks counted by
+    /// its length (whole blocks: a tail shorter than one is not used).
+    pub fn member(file: File) -> io::Result<FileDevice> {
+        let length = file.metadata()?.len();
+        Ok(FileDevice { file, start: 0, size: Some(length / BLOCK_SIZE as u64) })
     }
 
     /// The volume in the file's TaajFS partition, if it has a partition
@@ -38,12 +52,13 @@ impl FileDevice {
             file.seek(SeekFrom::Start(lba * SECTOR)).is_ok() && file.read_exact(out).is_ok()
         });
         let start = partition.map_or(0, |(first, _)| first * taajfs::partition::SECTOR as u64);
-        Ok((FileDevice { file, start }, partition.map(|(first, _)| first)))
+        Ok((FileDevice { file, start, size: None }, partition.map(|(first, _)| first)))
     }
 
-    fn byte_offset(&self, number: u64) -> u64 {
-        // (Saturating: a number past the image is a seek that fails.)
-        self.start.saturating_add(number.saturating_mul(BLOCK_SIZE as u64))
+    /// Block `number`'s place in the file, in bytes: none past 64 bits
+    /// (fs-pool-1: checked, never a place cut short).
+    fn byte_offset(&self, number: u64) -> Result<u64, DeviceError> {
+        number.checked_mul(BLOCK_SIZE as u64).and_then(|bytes| bytes.checked_add(self.start)).ok_or(PAST_ANY_FILE)
     }
 }
 
@@ -57,7 +72,7 @@ impl BlockDevice for FileDevice {
     /// is what an unwritten part of a fresh image looks like.
     fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         let error = device_error("reading the image");
-        self.file.seek(SeekFrom::Start(self.byte_offset(number))).map_err(&error)?;
+        self.file.seek(SeekFrom::Start(self.byte_offset(number)?)).map_err(&error)?;
 
         let mut filled = 0;
         while filled < BLOCK_SIZE {
@@ -74,7 +89,7 @@ impl BlockDevice for FileDevice {
 
     fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
         let error = device_error("writing the image");
-        self.file.seek(SeekFrom::Start(self.byte_offset(number))).map_err(&error)?;
+        self.file.seek(SeekFrom::Start(self.byte_offset(number)?)).map_err(&error)?;
         // `write_all` keeps writing until every byte is out or an error
         // occurs - a short write cannot slip through unnoticed.
         self.file.write_all(buffer).map_err(&error)
@@ -96,9 +111,14 @@ impl BlockDevice for FileDevice {
     /// zeros). Elsewhere, or where the host's file system cannot, an
     /// error - which the volume takes as "not done", nothing more.
     fn discard(&mut self, first: u64, count: u64) -> Result<(), DeviceError> {
-        let offset = self.byte_offset(first);
-        let length = count * BLOCK_SIZE as u64;
+        let offset = self.byte_offset(first)?;
+        let length = count.checked_mul(BLOCK_SIZE as u64).ok_or(PAST_ANY_FILE)?;
         punch_hole(&self.file, offset, length).map_err(device_error("punching a hole in the image"))
+    }
+
+    /// A pool's member's size; for any other image none, the default.
+    fn blocks(&mut self) -> Option<u64> {
+        self.size
     }
 }
 
