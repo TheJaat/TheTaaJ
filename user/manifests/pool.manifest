@@ -1,0 +1,5 @@
+# pool (fs-pool-1, phase 3): asks mnt, which serves the pools in /mnt, to
+# show or change one. The channel that may change files: an administrator's
+# (a user who is not one is given mnt only to read, and is refused).
+uses files
+uses mnt

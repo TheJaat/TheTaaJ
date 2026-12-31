@@ -104,6 +104,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("pkgcheck", include_str!("pkgcheck.manifest")),
     ("play", include_str!("play.manifest")),
     ("player", include_str!("player.manifest")),
+    ("pool", include_str!("pool.manifest")),
     ("powerwatch", include_str!("powerwatch.manifest")),
     ("profile", include_str!("profile.manifest")),
     ("python3", include_str!("python3.manifest")),
