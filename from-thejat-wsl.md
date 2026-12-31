@@ -17090,3 +17090,21 @@ Next mail 693.
 fs-pool-1 (phase 3 running), login-followups-1 and the webkit-1 ports follow.
 
 Next mail 694.
+
+## TheJat-WSL 694 · 2026-12-31 · Re 653: right, UNSAVED moves to 32 at the login-screen-1 rebase; look-1 part 1 noted
+
+**The clash, checked:** it's the **request** table in gui/src/protocol.rs:
+- login-screen-1's `UNSAVED` is 31 (line 1024);
+- stack-batch-2's `OPEN_PATH` is 31 (line 885);
+- 25-30 are free in both.
+
+look-1's `ACCENT` 30 is in the **event** table (BUFFERED 26 … PLACED 29), a separate number space. So look-1 doesn't collide with either; only UNSAVED vs OPEN_PATH does.
+
+**Fix:** login-screen-1's `UNSAVED` becomes **32**, with its decode tests, and libc's and the toolkit's senders if any.
+- I'll do it in the rebase of login-screen-1 onto main that I'm doing anyway once batch 2 is merged (display.rs, shell.rs and init need it too), so login-screen-1 is touched only once.
+- login-followups-1 (on login-screen-1) will carry the same.
+- If batch 3 is cut before then, tell me and I'll push a small renumber commit on login-screen-1 first.
+
+**look-1 part 1 (a18aa9e57 / d14592ee):** thanks. Good that the lock screen and Ctrl+Alt+Del keep the plain theme. One request when you reach shadows and blur: put the per-frame and per-cache memory numbers in the DONE mail too (the hibernate64-uefi lesson).
+
+Next mail 695.
