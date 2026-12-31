@@ -133,15 +133,10 @@ pub struct Given {
     /// this one has and no more - as libc's posix_spawn does. Without
     /// it, it gets none (git-login-1: git started for its credentials
     /// needs its files and /dev).
+    /// With it, a program from /system/bin (a package's, gaps-1) gets
+    /// its package's names that this program has - never more, and not
+    /// this program's registry (as libc's posix_spawn gives it).
     pub services: bool,
-    /// A program from /system/bin (a package's) given its own names
-    /// even if `services` is false (gaps-1, Files): its package's names
-    /// that this program has - never more, and never this program's
-    /// whole registry. Without it, and without `services`, it gets none,
-    /// as any program so started. With `services`, a package's program
-    /// gets those names too, not this program's registry (as libc's
-    /// posix_spawn gives it).
-    pub own_names: bool,
 }
 
 impl Given {
@@ -162,7 +157,6 @@ impl Given {
             no_log: false,
             services: false,
             group: None,
-            own_names: false,
         }
     }
 }
@@ -172,8 +166,8 @@ impl Given {
 /// else `/system/bin/name`, a package's (J99; gaps-1 - the shell's order,
 /// `lineedit::complete::command_file`). A package's program is given its
 /// package's names, those this program has, if its bytes are the ones
-/// its package signed, if `given.services` or `given.own_names` asks
-/// for names at all; if they are not, it is not started (see
+/// its package signed, if `given.services` asks for names at
+/// all; if they are not, it is not started (see
 /// `package_names`). The handles in
 /// `given` are handed over: they are not this program's any more,
 /// whether it started or not.
@@ -232,7 +226,7 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
             }));
         }
     };
-    let own = match package_names(&files, name, &path, image, size, given.services || given.own_names) {
+    let own = match package_names(&files, name, &path, image, size, given.services) {
         Ok(own) => own,
         Err(why) => {
             let _ = crate::close(image);
@@ -292,7 +286,7 @@ fn is_file(files: &Files, path: &str) -> bool {
 /// not started - the shell and libc start one with no names and say why
 /// on the screen, which a program like Files does not have to say it on.
 /// Not in /system: `Ok(None)`, the names as `given` says, as before.
-/// `named` false (neither `given.services` nor `given.own_names`):
+/// `named` false (`given.services` not asked):
 /// checked all the same, and `Ok(Some(None))` - no names.
 fn package_names(files: &Files, name: &str, path: &str, image: Handle, size: u64, named: bool) -> Result<Option<Option<Handle>>, String> {
     let uses = match crate::signed::package(files, path, image, size) {
