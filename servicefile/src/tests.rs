@@ -272,6 +272,11 @@ fn the_files_init_is_built_with_are_right() {
         // take the bound channels its owner needs to seal each session.
         assert!(*name == "shell" || !read.uses.contains(&"init.bind"), "{name} uses init.bind: only the log-in (the machine's shell) may");
         assert!(*name == "logind" || !read.uses.contains(&"init.bind.remote"), "{name} uses init.bind.remote: only logind may");
+        // Nor their requests' ends handed to any service by a grant: init
+        // alone reads them.
+        for requests in ["bind.requests", "bind.remote.requests"] {
+            assert!(read.grants.iter().all(|grant| grant.handle != requests), "{name} is granted {requests}: init alone reads it");
+        }
         // `session` (j102-pkg-1): the machine's shell alone - a service
         // marked so can end in an update's grace without the start
         // failing, so none but a console session may say it.

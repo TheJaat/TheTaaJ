@@ -178,6 +178,9 @@ enum Greeted {
     /// A power button chosen (login-followups-1): not confirmed, the
     /// question is asked; confirmed, it is done.
     Power { power: gui::greeter::Power, confirmed: bool },
+    /// The display said Hello again (started again): told what is shown;
+    /// no question of the log-in's is on its screen any more.
+    Hello,
     /// Nothing by the deadline, or nothing that counts.
     Nothing,
 }
@@ -382,7 +385,7 @@ impl Greet {
             Some(GreetIn::Hello) => {
                 self.ready = true;
                 self.send_shown()?;
-                Greeted::Nothing
+                Greeted::Hello
             }
             None => Greeted::Nothing,
         };
@@ -430,6 +433,9 @@ impl Greet {
                         self.show(Shown::Ask(Field::Password, String::new()))?;
                     }
                 }
+                // A display started again shows the fields, not the
+                // question: a confirm from it answers nothing put.
+                Greeted::Hello => asked = None,
                 Greeted::Power { power, confirmed: true } if asked == Some(power) => return Ok(Some(Typed::Power(power))),
                 // Unconfirmed, or confirmed without this log-in's question:
                 // the question (asked again).

@@ -36,9 +36,10 @@ uses init.bind.remote
 grant crashes read write
 grant hold send receive
 # Stopped (shutdown, `service stop logind`): every session over SSH ended
-# as when it hangs up - SIGTERM, then 2 s, then the group killed - within
-# this grace.
-stop after 5
+# as when it hangs up - SEAL (2 s at most), SIGTERM, then 2 s, then the
+# group killed - within this grace, with room to spare. Past it, init
+# kills logind and ends the sessions its hold kept itself.
+stop after 8
 # "login.remote": in the registry, but only a program whose names list it
 # can reach it - the machine's sshd (sshd.service, sshd-4); no manifest
 # may list it (servicefile's tests check both).

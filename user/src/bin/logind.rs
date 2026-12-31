@@ -154,6 +154,9 @@ const BIND_PATIENCE: u64 = 10 * abi::TICKS_PER_SECOND;
 /// "session.ID". init seals and ends the groups kept under it if it gives
 /// up on logind (init.rs's SESSION_HELD).
 const SESSION_KEPT: &str = "session.";
+/// How many ticks `end_group` asks the kernel to kill a sealed group
+/// again before it gives up (as init's own end_group).
+const GROUP_END_LOOKS: u32 = 100;
 /// How many times a hold that does not answer is asked about sessions a
 /// logind before left (a second apart) before logind gives up and ends.
 const LEFT_TRIES: u32 = 30;
@@ -263,7 +266,7 @@ fn now_ms() -> u64 {
 /// that cannot be sealed (not one, or no KILL), never taken for empty.
 fn end_group(group: Handle) -> bool {
     let mut said = false;
-    loop {
+    for _ in 0..GROUP_END_LOOKS {
         match taaj::job_terminal_seal(group) {
             Ok(0) => return true,
             Ok(left) => {
@@ -278,6 +281,11 @@ fn end_group(group: Handle) -> bool {
             }
         }
     }
+    // Never taken for ended: the caller keeps its record (a session not
+    // begun stays in the hold for the next logind or init's give-up; a
+    // session left by a logind before keeps this one from serving).
+    println!("[logind] WARNING: a session's group still counts processes after {GROUP_END_LOOKS} ticks of kills - given up on here");
+    false
 }
 
 /// A user, by name, for the log: their number, or "an unknown name".
@@ -1080,16 +1088,18 @@ fn main() -> i64 {
             println!("[logind] stopped: no session over SSH left");
             return 0;
         }
-        // The requests (none taken once stopping), then each session's
-        // process, channel and start channel's control end while sealing.
+        // Each session's process, channel and start channel's control end
+        // while sealing - first, so that a flood of requests never keeps
+        // a session's end waiting (the wait answers the first ready) -
+        // then the requests (none taken once stopping).
         let mut waits: Vec<Handle> = Vec::new();
-        if !stopping {
-            waits.push(requests);
-        }
         for live in &logind.live {
             waits.extend(live.process);
             waits.extend(live.channel.filter(|_| live.off.is_none()));
             waits.extend(live.control.filter(|_| live.off.is_some()));
+        }
+        if !stopping {
+            waits.push(requests);
         }
         let now = now_ms();
         let due = logind.live.iter().filter_map(|live| live.off.as_ref().and_then(|(off, _)| off.due(now))).min();
@@ -1135,6 +1145,8 @@ fn main() -> i64 {
                     return 2;
                 }
             }
+            // The sessions' ends go on between requests too.
+            logind.tick();
             continue;
         }
         let woken = waits[index];
