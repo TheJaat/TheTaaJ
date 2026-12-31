@@ -7684,6 +7684,9 @@ $(eval $(call webkit-port,libjpeg-turbo,,,src/testimages/testorig.jpg src/testim
 LIBPNG_TEST_FILES = src/pngtest.png $(foreach name,basn0g08 basn0g16 basn2c08 basn2c16 basn3p08 basn4a08 basn4a16 basn6a08 basn6a16,src/contrib/pngsuite/$(name).png src/contrib/pngsuite/i$(name).png)
 # Emulated (AArch64), upstream's pngvalid takes about nine minutes.
 $(eval $(call webkit-port,libpng,zlib64,zlib-aarch64,$$(LIBPNG_TEST_FILES),programs,20))
+# libwebp 1.6.0 (ports/libwebp): WebP, still and animated; upstream's
+# test image and its decoded reference on the test disk.
+$(eval $(call webkit-port,libwebp,,,src/examples/test.webp src/examples/test_ref.ppm))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of

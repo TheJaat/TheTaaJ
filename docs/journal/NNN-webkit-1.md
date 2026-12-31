@@ -59,7 +59,7 @@ On 2026-12-29 the user made K235's step 2 WebKit's WPE port, after the speed wor
 5. **Unnamed objects in a program with no file service** are not checked in a boot. The code never asks the service for them (`shm.rs`: an empty name never calls `files()`).
 6. `adopt` needs one free handle beyond the record's for the copy it keeps. In a table one handle short of full, a received descriptor is dropped with MSG_CTRUNC rather than refused with EMFILE.
 7. `recvmsg` gives the record's descriptors packed in order. With an entry refused and a control buffer too short, the receiver gets the first k taken, not the first k entries. MSG_CTRUNC says so either way.
-8. The ports (phase 1, step 5 of the lane) are under way: see "The library ports" below for those done. Still to come: libwebp, brotli, FreeType, HarfBuzz, ICU, then GLib and the rest.
+8. The ports (phase 1, step 5 of the lane) are under way: see "The library ports" below for those done. Still to come: brotli, FreeType, HarfBuzz, ICU, then GLib and the rest.
 
 ## The library ports
 
@@ -115,6 +115,20 @@ Each port is a release downloaded once into `host-tools/` and checked against it
 - **Sizes:** libpng.a 0.32 MB (x86_64), 0.30 MB (aarch64).
 - **Shared parts changed:** `port_done` prints `port-test-end NAME`, and `port-boot-test.sh` waits for that line. The `webkit-port` template's sixth argument, MINUTES (default 10), sets how long it waits. pngvalid takes about nine minutes on emulated AArch64, so libpng's is 20.
 - **Reviews:** three rounds, the third clean. The first found that the CRC check would have passed without CRC checking (the changed byte also broke zlib's Adler-32). It also found the left-out chunks' path through a user-chunk callback untested, and the configuration checked against two lists instead of upstream's default.
+
+### libwebp 1.6.0
+
+- **Built:** by its own CMake files, at TheTaaJ's -O2. The release's signature was checked against the WebP signing key. Static; upstream's SIMD on (C with intrinsics: SSE2, SSE4.1 and AVX2 by cpuid on x86-64, Neon on AArch64); threads on. The muxer is on, because Skia's WebP encoder (on in WPE, behind a canvas's image/webp) links it. No tools or extras. The script stops if CMake did not find threads or the machine's SIMD. No patches.
+- **libsharpyuv in libwebp.a:** the encoder calls libsharpyuv. Upstream says so only in its pkg-config file, and WebKit's FindWebP links the libraries by name, so libsharpyuv's objects also go into libwebp.a. The test links without libsharpyuv.a.
+- **The test** (79 checks, x86_64 with QEMU's default CPU and with TAAJ_CPU=max, and aarch64):
+  - upstream's test.webp decodes to the MD5 sums of upstream's portable C code (its Y, U and V planes and its RGB pixels), worked out on the host with the SIMD code switched off, so every SIMD path is checked against plain C. The pixels are within 1 of upstream's test_ref.ppm, whose rounding is older than the current code;
+  - the same pixels with filtering on a second thread, incrementally as WebKit feeds data, and through WebPIAppend;
+  - lossless and lossy round trips;
+  - an animated file built chunk by chunk and read back by the demuxer: canvas, loop count, background, ICC profile, each frame's place, time, disposal, blending and pixels; also read part-way, as a file still arriving;
+  - WebP written as Skia writes it (lossy with an ICC profile through WebPMux; an animation through WebPAnimEncoder), read back;
+  - broken, cut and oversized files refused, including the canvas area limit exactly.
+- **Sizes:** libwebp.a 0.93 MB, libwebpmux.a 0.05 MB, libwebpdemux.a 0.01 MB (x86_64); 0.69, 0.05 and 0.01 MB (aarch64).
+- **Reviews:** three rounds, the third clean. The first found that WPE's Skia encoder needs the muxer, which the first build left out; WebKit's configure would have failed. The second found libsharpyuv unreachable through FindWebP (a link failure later) and a canvas check that would pass without the area limit.
 
 ## Bugs
 

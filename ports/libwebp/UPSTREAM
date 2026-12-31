@@ -1,0 +1,77 @@
+libwebp 1.6.0 - Google's WebP codec library and its demuxer. Licence:
+BSD 3-clause (its COPYING), with the patent grant in its PATENTS.
+
+  from     https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz
+           sha256 e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
+           (the latest release on 2026-12-31; its .asc signature checked
+           good against the WebP release signing key, fingerprint
+           6B0E 6B70 976D E303 EDF2 F601 F9C3 D6BD B823 2B5D)
+
+Used by WebKit: its WebP image decoder (WEBPImageDecoder.cpp:
+WebPDemuxPartial for still and animated files, the incremental decoder
+WebPINewDecoder/WebPIUpdate for each frame), and Skia's WebP encoder
+behind a canvas's toDataURL/toBlob("image/webp") (USE_SKIA_ENCODERS,
+on in WPE: SkWebpEncoderImpl.cpp, the encoder and WebPMux for the ICC
+profile; it also links WebPAnimEncoder, which WebKit does not call).
+WebKit's CMake (FindWebP) wants libwebp and libwebpdemux, Skia's
+WebP::mux, each found by name, without pkg-config.
+
+tools/build-libwebp.sh builds the release unchanged by its own CMake
+files (the host's CMake and Ninja, tools/port-common.sh's toolchain
+file) at TheTaaJ's -O2, into build/libwebp/ARCH: lib/libwebp.a,
+libwebpdemux.a, libwebpmux.a, libsharpyuv.a and include/webp/.
+libsharpyuv's objects are also put into libwebp.a: its encoder calls
+SharpYuvConvert, upstream says so only in libwebp.pc, and FindWebP
+links libwebp.a alone. Switches:
+- static only;
+- SIMD on, as upstream's default: C with intrinsics, no assembler.
+  x86-64: SSE2 always, SSE4.1 and AVX2 where cpuid says the CPU has
+  them (AVX2 also needs the AVX state on in XCR0, which TheTaaJ's
+  kernel turns on and saves with XSAVES). AArch64: Neon always;
+- threads on, as upstream's default (a lossy image's filtering on a
+  second thread when the caller asks; WebKit and Skia do not);
+- the muxer (libwebpmux) on, for Skia; no tools, no extras.
+The script stops if CMake did not find threads or the ARCH's SIMD.
+libwebp.a holds the decoder and the encoder (one library upstream); a
+program that calls only one links only that (--gc-sections).
+
+No patches.
+
+The test (ports/libwebp/libwebp-test.c, make libwebp64-test and
+libwebp-aarch64-test), with upstream's examples/test.webp and
+test_ref.ppm on the disk:
+- test.webp's Y, U and V planes and its RGB pixels have the MD5 sums
+  of upstream's portable C code. Those sums were worked out on the
+  host from this release, built with WEBP_DSP_OMIT_C_CODE=0 and its
+  SIMD switched off at run time (VP8GetCPUInfo = NULL); the host's
+  SSE2/AVX2 build gives the same. On TheTaaJ they hold for QEMU's
+  default x86-64 CPU (SSE2 only), for TAAJ_CPU=max (SSE4.1, AVX2) and
+  for AArch64's Neon. The RGB pixels are also within 1 of test_ref.ppm:
+  doc/tools.md says "exactly", but the YUV to RGB rounding has changed
+  since that file was made (13265 of its 49152 bytes differ by 1);
+- the same pixels with the filtering on a second thread, through the
+  incremental decoder fed the file in growing pieces as WebKit feeds
+  it (rows before the end), and through WebPIAppend;
+- a picture with alpha encoded losslessly comes back exactly, and
+  encoded lossy at quality 90 comes back above 30 dB PSNR with its
+  alpha exact;
+- an animated file is built chunk by chunk: VP8X, ICCP, ANIM, then a
+  lossless frame and a lossy one. The demuxer reads back the canvas,
+  loop count, background, each frame's place, duration, disposal,
+  blending and pixels, and the ICC profile.
+  Read in part, as a file still arriving: the first frame is complete
+  and the second is not given out until all of it is there. libwebp's
+  demuxer adds an animation frame only once its whole ANMF chunk is
+  there.
+  A frame moved past the canvas is refused;
+- written as Skia writes WebP: a still image encoded lossy as Skia's
+  default (preset, quality 80, method 3, from YUV) with an ICC profile
+  put in by WebPMux without copies; and a two-frame animation by
+  WebPAnimEncoder. The demuxer and WebPAnimDecoder read back the
+  profile, the image, the frames and their times. The test links
+  without libsharpyuv.a, as WebKit will;
+- refused, never a crash: a cut file (and incrementally, suspended
+  with only some rows), text in RIFF and VP8 headers, a RIFF size past
+  the end, a broken VP8 start code, and a 65536 x 65536 canvas in a file
+  still arriving (the area limit, 2^32 pixels: 65536 x 65535 is a
+  header parsed, waiting for frames).
