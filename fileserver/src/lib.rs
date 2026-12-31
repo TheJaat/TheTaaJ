@@ -2271,6 +2271,12 @@ pub trait Store {
     fn pool_owed(&mut self) -> bool {
         false
     }
+    /// Milliseconds until a pool's walk now paused is owed, if one is:
+    /// the service's wait gives up then (an idle pool is not woken by
+    /// anything else).
+    fn pool_due_ms(&mut self) -> Option<u64> {
+        None
+    }
     /// One step of a pool's walk, if owed: the lines for the log.
     fn pool_step(&mut self) -> alloc::vec::Vec<alloc::string::String> {
         alloc::vec::Vec::new()

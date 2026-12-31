@@ -125,6 +125,8 @@ fn mount(devices: Vec<MemDevice>, degraded: bool) -> Store_ {
 fn rebuilt_idle(store: &mut Store_, why: &str) {
     let text = status_text(store);
     assert!(text.contains("RESILVERING"), "{why}: {text}");
+    // Being rebuilt, its change not yet committed: the case at hand.
+    assert_eq!(store.device_mut().device_mut().resilver_stamp(), Some(u64::MAX), "{why}");
     assert!(store.pool_owed(), "{why}: the resilver is owed on an idle pool");
     let lines = walk(store);
     assert!(lines.iter().any(|l| l.starts_with("resilver started")), "{why}: {lines:?}");
@@ -152,7 +154,7 @@ fn rw() -> Access {
     Access::ReadWrite
 }
 
-fn status_text(store: &mut Store_) -> String {
+fn status_text<S: Store>(store: &mut S) -> String {
     let (status, text) = ask(store, rw(), true, STATUS, &[]);
     assert_eq!(status, protocol::Status::Ok);
     String::from_utf8(text).unwrap()
@@ -429,8 +431,11 @@ fn a_change_whose_commit_failed_is_rebuilt_after_a_pause_never_in_a_tight_loop()
     for _ in 0..100 {
         assert!(!store.pool_owed(), "no walk again before the pause is over");
     }
+    // The service's wait is told when to wake for it.
+    assert_eq!(store.pool_due_ms(), Some(RETRY_MS));
     now.set(RETRY_MS - 1);
     assert!(!store.pool_owed());
+    assert_eq!(store.pool_due_ms(), Some(1));
     // The pause over: tried again (still failing: paused again).
     now.set(RETRY_MS);
     assert!(store.pool_owed());
@@ -448,6 +453,7 @@ fn a_change_whose_commit_failed_is_rebuilt_after_a_pause_never_in_a_tight_loop()
         lines.extend(store.pool_step());
     }
     assert!(lines.iter().any(|l| l.contains("resilver done") && l.contains("ONLINE")), "{lines:?}");
+    assert_eq!(store.pool_due_ms(), None, "nothing waits");
     let pool = store.device_mut().device_mut();
     let config = pool.config().clone();
     assert!(config.member(&member(2)).is_none(), "B replaced");
@@ -457,16 +463,57 @@ fn a_change_whose_commit_failed_is_rebuilt_after_a_pause_never_in_a_tight_loop()
 }
 
 #[test]
-fn a_disk_with_nobody_behind_it_is_absent_one_whose_driver_ended_unreadable() {
-    assert_eq!(disk_seen(DiskAnswer::Size, false), None);
-    assert_eq!(disk_seen(DiskAnswer::Size, true), None);
-    // Nothing in the drive, or a channel closed before the disk ever
-    // answered (init's for a missing disk, a SATA port with none).
-    assert_eq!(disk_seen(DiskAnswer::NoMedium, false), Some(DiskSeen::Absent));
-    assert_eq!(disk_seen(DiskAnswer::NoMedium, true), Some(DiskSeen::Absent));
-    assert_eq!(disk_seen(DiskAnswer::Closed, false), Some(DiskSeen::Absent));
-    // A driver that answered, now gone: its member is unreadable.
-    assert_eq!(disk_seen(DiskAnswer::Closed, true), Some(DiskSeen::Unreadable));
-    assert_eq!(disk_seen(DiskAnswer::Failed, false), Some(DiskSeen::Unreadable));
-    assert_eq!(disk_seen(DiskAnswer::Failed, true), Some(DiskSeen::Unreadable));
+fn a_disk_with_nobody_behind_it_is_absent_one_that_did_not_say_unreadable() {
+    assert_eq!(disk_seen(DiskAnswer::Size), None);
+    // Nothing in the drive, or a channel closed (init's for a missing
+    // disk, a SATA port with none): nobody there.
+    assert_eq!(disk_seen(DiskAnswer::NoMedium), Some(DiskSeen::Absent));
+    assert_eq!(disk_seen(DiskAnswer::Closed), Some(DiskSeen::Absent));
+    // A driver there that did not say: a member there is not known.
+    assert_eq!(disk_seen(DiskAnswer::Failed), Some(DiskSeen::Unreadable));
+}
+
+#[test]
+fn a_walk_under_way_when_a_changes_commit_fails_is_started_again_through_that_commit() {
+    let fail = Rc::new(core::cell::Cell::new(false));
+    let now = Rc::new(core::cell::Cell::new(0));
+    // Enough blocks for a walk of several steps; mounted again, so the
+    // commit below reads what it needs.
+    let mut filled = mount(mirror_devices(), false);
+    let big: Vec<u8> = (0..200 * 4096u32).map(|n| (n % 251) as u8).collect();
+    filled.write("big", 0, &big).unwrap();
+    filled.commit_held().unwrap();
+    let devices: Vec<Flaky> = filled.into_device().into_device().into_devices().into_iter().map(|mem| Flaky { mem, fail: fail.clone() }).collect();
+    let pool = Pool::assemble(devices, options()).unwrap();
+    let mut store = DiskStore::mount(Cache::new(pool, 64)).unwrap();
+    store.set_pool(Box::new(PoolAdmin::new(Box::new(FlakyDisks { spare: Some(Flaky { mem: MemDevice::new(1024), fail: Rc::default() }), now: now.clone() }), POOL_ID)));
+    ask(&mut store, rw(), true, SCRUB, &[]);
+    let first = store.pool_step();
+    assert!(first.iter().any(|l| l.starts_with("scrub started")), "{first:?}");
+    // Mid-walk: B replaced by C, its commit failing (the stamp u64::MAX).
+    fail.set(true);
+    store.device_mut().cache_drop();
+    let (_, answer) = ask(&mut store, rw(), true, REPLACE, &protocol::text8s(&["b", "c"]));
+    let words = String::from_utf8_lossy(&answer[1..]).into_owned();
+    assert!(words.contains("made, but the commit after it failed"), "{words}");
+    assert_eq!(store.device_mut().device_mut().resilver_stamp(), Some(u64::MAX));
+    // The walk is stopped and started again, its start committing first:
+    // that fails too, a pause - the scrub asked for kept.
+    let lines = store.pool_step();
+    assert!(lines.iter().any(|l| l.starts_with("the walk could not start") && l.contains("again in a minute")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains(" done")), "{lines:?}");
+    assert!(!store.pool_owed());
+    assert!(status_text(&mut store).contains("scrub asked for: waiting to start"));
+    fail.set(false);
+    now.set(RETRY_MS);
+    let mut lines = Vec::new();
+    for _ in 0..10_000 {
+        if !store.pool_owed() {
+            break;
+        }
+        lines.extend(store.pool_step());
+    }
+    // The scrub (asked for) runs, and its end makes C ONLINE.
+    assert!(lines.iter().any(|l| l.contains("scrub done") && l.contains("ONLINE")), "{lines:?}");
+    assert_eq!(store.device_mut().device_mut().resilver_stamp(), None);
 }

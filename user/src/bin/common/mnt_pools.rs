@@ -23,7 +23,7 @@ use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 
 use fileserver::mounts::{mount_name, DISKS, STICKS};
 use fileserver::pool::{disk_seen, DiskAnswer, DiskSeen, Disks, PoolAdmin};
@@ -102,25 +102,17 @@ impl Claims {
 pub struct Shelf {
     pub handles: [Option<Handle>; DISKS],
     pub claims: Rc<RefCell<Claims>>,
-    /// Each disk that has said its size in this run: a driver was there
-    /// (`fileserver::pool::disk_seen`).
-    answered: Cell<[bool; DISKS]>,
 }
 
 impl Shelf {
     pub fn new(handles: [Option<Handle>; DISKS], claims: Rc<RefCell<Claims>>) -> Shelf {
-        Shelf { handles, claims, answered: Cell::new([false; DISKS]) }
+        Shelf { handles, claims }
     }
 
-    /// Disk `n`'s size asked: (sectors, how it answered).
-    fn info(&self, n: usize, disk: &Disk) -> (Option<u64>, DiskAnswer) {
+    /// A disk's size asked: (sectors, how it answered).
+    fn info(disk: &Disk) -> (Option<u64>, DiskAnswer) {
         match disk.info() {
-            Ok((sectors, _)) => {
-                let mut answered = self.answered.get();
-                answered[n] = true;
-                self.answered.set(answered);
-                (Some(sectors), DiskAnswer::Size)
-            }
+            Ok((sectors, _)) => (Some(sectors), DiskAnswer::Size),
             Err(DiskError::Refused(abi::block::NO_MEDIUM)) => (None, DiskAnswer::NoMedium),
             Err(DiskError::Unreachable(taaj::Error::PeerClosed)) => (None, DiskAnswer::Closed),
             Err(_) => (None, DiskAnswer::Failed),
@@ -132,7 +124,7 @@ impl Shelf {
     fn extent(&self, place: Place) -> Option<(Handle, u64, u64)> {
         let handle = self.handles[place.disk]?;
         let disk = Disk::new(handle);
-        let sectors = self.info(place.disk, &disk).0?;
+        let sectors = Shelf::info(&disk).0?;
         match place.part {
             None => Some((handle, 0, sectors)),
             Some(part) => {
@@ -160,21 +152,16 @@ impl Shelf {
         for (n, handle) in self.handles.iter().enumerate() {
             let Some(handle) = *handle else { continue };
             let disk = Disk::new(handle);
-            let before = self.answered.get()[n];
-            let (sectors, answer) = self.info(n, &disk);
+            let (sectors, answer) = Shelf::info(&disk);
             let name = Place { disk: n, part: None }.name();
-            match (sectors, disk_seen(answer, before)) {
+            match (sectors, disk_seen(answer)) {
                 (Some(sectors), _) => {
                     out.push(Place { disk: n, part: None });
                     let parts = taajfs::partition::taajfs_partitions(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
                     out.extend((1..=parts.len()).map(|part| Place { disk: n, part: Some(part) }));
                 }
                 (None, Some(DiskSeen::Absent)) if answer == DiskAnswer::NoMedium => println!("[mnt] {name}: no medium in it - no pool's member there"),
-                (None, Some(DiskSeen::Absent)) => println!("[mnt] {name}: nobody behind it (its channel is closed: no disk there) - no pool's member there"),
-                (None, _) if answer == DiskAnswer::Closed => {
-                    println!("[mnt] {name}: its driver answered before and is gone - a pool's member there is not known");
-                    silent.push(n);
-                }
+                (None, Some(DiskSeen::Absent)) => println!("[mnt] {name}: nobody behind it (its channel is closed: no disk there, or a driver that ended before it answered) - no pool's member there"),
                 (None, _) => {
                     println!("[mnt] {name}: its driver did not say its size - a pool's member there is not known");
                     silent.push(n);
@@ -362,7 +349,7 @@ pub fn start(shelf: &Rc<Shelf>, files: Option<&Files>) -> (Vec<(String, Box<dyn 
     // is mounted degraded while one is, or a passing error would choose
     // the side (and the floor not count that member).
     if !unreadable.is_empty() && lines.iter().any(|l| l.degraded) {
-        println!("[mnt] no pool mounted degraded: a disk's slot blocks could not be read (above)");
+        println!("[mnt] no pool mounted degraded: a disk that may hold a member could not be read (above)");
         for line in lines.iter_mut() {
             line.degraded = false;
         }

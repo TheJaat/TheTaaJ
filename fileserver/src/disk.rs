@@ -1035,6 +1035,13 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.scrub.is_none() && self.pool.as_mut().is_some_and(|p| p.owed(&mut self.volume))
     }
 
+    fn pool_due_ms(&mut self) -> Option<u64> {
+        match self.pool.as_mut() {
+            Some(ops) if self.scrub.is_none() => ops.due_in_ms(&mut self.volume),
+            _ => None,
+        }
+    }
+
     fn pool_ended(&mut self) -> bool {
         match self.pool.as_mut() {
             Some(ops) => ops.ended(&mut self.volume),

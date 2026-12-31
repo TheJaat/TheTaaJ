@@ -95,6 +95,10 @@ pub trait PoolOps<D: BlockDevice> {
     /// (With `&mut`: the pool is reached without the block cache's lock,
     /// which a reader may hold.)
     fn owed(&mut self, volume: &mut Volume<D>) -> bool;
+    /// Milliseconds until a walk now paused (`RETRY_MS`) is owed - for
+    /// the service's wait, which has no other reason to wake for it on
+    /// an idle pool. None if none waits for a pause.
+    fn due_in_ms(&mut self, volume: &mut Volume<D>) -> Option<u64>;
     /// One step of the walk, if one is owed; the lines for the log.
     fn step(&mut self, volume: &mut Volume<D>) -> Vec<String>;
     /// Whether a walk runs (the store's own SCRUB waits for it).
@@ -297,6 +301,15 @@ impl<M: BlockDevice> PoolOps<Cache<Pool<M>>> for PoolAdmin<M> {
         self.walk.is_some() || ((self.scrub_asked || rebuilding) && self.disks.now_ms() >= self.pause_until)
     }
 
+    fn due_in_ms(&mut self, volume: &mut Volume<Cache<Pool<M>>>) -> Option<u64> {
+        let pool: &Pool<M> = volume.device_mut().device_mut();
+        if self.walk.is_some() || pool.ended() || !(self.scrub_asked || pool.resilver_stamp().is_some()) {
+            return None;
+        }
+        let now = self.disks.now_ms();
+        (now < self.pause_until).then(|| self.pause_until - now)
+    }
+
     fn walking(&self) -> bool {
         self.walk.is_some()
     }
@@ -308,10 +321,20 @@ impl<M: BlockDevice> PoolOps<Cache<Pool<M>>> for PoolAdmin<M> {
     fn step(&mut self, volume: &mut Volume<Cache<Pool<M>>>) -> Vec<String> {
         let mut lines = Vec::new();
         let now = self.disks.now_ms();
-        let (ended, rebuilding) = {
+        let (ended, stamp) = {
             let pool: &Pool<M> = volume.device_mut().device_mut();
-            (pool.ended(), pool.resilver_stamp().is_some())
+            (pool.ended(), pool.resilver_stamp())
         };
+        let rebuilding = stamp.is_some();
+        // A change made during the walk whose commit failed (the stamp
+        // u64::MAX): this walk could not end with its targets ONLINE.
+        // Stopped, and started again below - whose start commits first.
+        if stamp == Some(u64::MAX) {
+            if let Some(walk) = self.walk.take() {
+                volume.scrub_stop();
+                self.scrub_asked |= walk.asked;
+            }
+        }
         // A member being rebuilt whose change has not committed yet (one
         // found back, or stale, at the mount; a device an import took back;
         // a change whose commit failed without ending the mount):
@@ -327,7 +350,12 @@ impl<M: BlockDevice> PoolOps<Cache<Pool<M>>> for PoolAdmin<M> {
                         self.walk = Some(Walk { scrub, asked, began: now, told: 0, steps: 0 });
                     }
                     Err(error) => {
-                        lines.push(format!("the walk could not start: {error}; again in a minute"));
+                        let pool: &Pool<M> = volume.device_mut().device_mut();
+                        if pool.ended() {
+                            lines.push(format!("the walk could not start: {error}; the pool's mount is over"));
+                        } else {
+                            lines.push(format!("the walk could not start: {error}; again in a minute"));
+                        }
                         self.pause_until = now + RETRY_MS;
                     }
                 }
@@ -428,23 +456,26 @@ pub enum DiskSeen {
     Unreadable,
 }
 
-/// A disk's answer judged (taajfs-pools.md part 4). The registry proves
-/// only that the name exists - init registers every installer's name
-/// whether a disk is behind it or not - and a channel closed looks the
-/// same whoever closed it: init for a missing disk, a SATA driver for a
-/// port with no disk, or a driver that ended. So a closed channel is
-/// Absent only while the disk has never answered in this run
-/// (`answered_before`): one that did had a driver, now gone, and its
-/// member is unreadable. (At mnt's first ask, a driver that ended before
-/// it - one that failed at its own start - is not told from no disk; a
-/// disk pulled out is no different to the pool, and `degraded` is the
-/// administrator's word that the pool goes on without what is not there.)
-pub fn disk_seen(answer: DiskAnswer, answered_before: bool) -> Option<DiskSeen> {
+/// A disk's answer judged at mnt's start (taajfs-pools.md part 4): a
+/// closed channel, or no medium, is nobody there; any other failure is a
+/// driver there that did not say, and may hide a member.
+///
+/// What is provable: the registry proves only that the name exists -
+/// init registers every installer's name whether a disk is behind it or
+/// not - and a channel closed looks the same whoever closed it: init for
+/// a missing disk, a SATA driver for a port with no disk, or a driver
+/// that ended (started once, unwatched, never again). mnt's look at the
+/// start is its first ask of each disk, so nothing it has seen tells a
+/// driver that failed at its own start from no disk. That one is taken
+/// as absent, as a disk pulled out is: `degraded` is the administrator's
+/// word that the pool goes on without what is not there. (Proving more
+/// needs init and the SATA driver to answer "no disk" on an empty name
+/// instead of closing it; a closed channel would then be a driver gone.)
+pub fn disk_seen(answer: DiskAnswer) -> Option<DiskSeen> {
     match answer {
         DiskAnswer::Size => None,
-        DiskAnswer::NoMedium => Some(DiskSeen::Absent),
-        DiskAnswer::Closed if !answered_before => Some(DiskSeen::Absent),
-        DiskAnswer::Closed | DiskAnswer::Failed => Some(DiskSeen::Unreadable),
+        DiskAnswer::NoMedium | DiskAnswer::Closed => Some(DiskSeen::Absent),
+        DiskAnswer::Failed => Some(DiskSeen::Unreadable),
     }
 }
 

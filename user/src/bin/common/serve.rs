@@ -2810,7 +2810,10 @@ pub fn serve_extra<'a, S: Store>(
             return CANNOT_WRITE;
         }
         let rings_ready = any_ready.then(taaj::ticks);
-        let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).chain(linger).chain(idle).chain(rings_ready).chain(service.owed.deadline()).chain(service.young.deadline()).min();
+        // A pool's walk paused (a minute after a failure): woken for it,
+        // or an idle pool would never be rebuilt.
+        let pool_due = service.store.pool_due_ms().map(|ms| taaj::ticks() + (ms * abi::TICKS_PER_SECOND).div_ceil(1000));
+        let until = wait.into_iter().chain(pool_due).chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).chain(linger).chain(idle).chain(rings_ready).chain(service.owed.deadline()).chain(service.young.deadline()).min();
         // A ready ring's turn, once the port has had EVENTS_PER_RING
         // while it waited (the review: served only when the port had
         // nothing, a ring starved while other clients kept it busy).

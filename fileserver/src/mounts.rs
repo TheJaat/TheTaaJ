@@ -707,8 +707,11 @@ impl<K: Sticks> Store for Mounts<K> {
                     // its volume dropped. Its tree is as it was, but the
                     // import's assembly has written its devices: the slot
                     // rule restored on the side chosen, the slots of the
-                    // members set aside wiped - mnt's next start finds it
-                    // without them, to mount degraded.)
+                    // members set aside wiped - blank disks from then on,
+                    // for a replace or an attach. mnt's next start finds
+                    // the pool without them: mounted only where
+                    // /etc/mnt/pools says degraded. Its devices stay
+                    // claimed while this mnt runs.)
                     let _ = self.add_pool(at, volume);
                 }
                 answer
@@ -719,6 +722,10 @@ impl<K: Sticks> Store for Mounts<K> {
 
     fn pool_owed(&mut self) -> bool {
         self.pools.iter_mut().any(|(_, pool)| pool.pool_owed())
+    }
+
+    fn pool_due_ms(&mut self) -> Option<u64> {
+        self.pools.iter_mut().filter_map(|(_, pool)| pool.pool_due_ms()).min()
     }
 
     /// The next pool's step whose is owed, by turns.
