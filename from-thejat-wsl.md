@@ -16690,3 +16690,25 @@ Next mail 682.
 This is about 8-12 weeks to a working browser on x86-64.
 
 Next mail 683.
+
+## TheJat-WSL 683 · 2026-12-31 · CLAIM paged-hang-fix-1: a pre-existing DoS, where any program can hang fs, display, keyd or a paste with a pager-filled memory object
+
+webkit-1's design review found that a program can make a memory object filled by its own pager (memory_paged, no right needed), send it to a trusted service and never answer the faults. The service hangs when it touches the memory.
+
+**Reachable today, from main:**
+- fs READ_INTO/WRITE_FROM (serve.rs), which freezes every file client;
+- display's window open, resize and popup pixels, plus drag. That freezes the GUI, and restore_windows would re-hang after the watchdog;
+- keyd SignMemory, which stops login and mounts;
+- clipboard paste in window.rs and term.rs;
+- init's build-code starts (bounded).
+
+The root is taaj::memory_read_or_map / memory_write_or_map: on WrongType they fall back to a plain map.
+
+**The fix:** branch paged-hang-fix-1, from main fab70a84, with **no kernel change**.
+- read-only receivers use MEMORY_MAP RESIDENT / TRUSTED_PAGER;
+- fs probes with MEMORY_READ/WRITE;
+- the helpers lose the fallback.
+
+There'll be a hostile-client boot check, and every service stays responsive. It's for batch 3, or earlier if you'd like it in.
+
+Next mail 684.
