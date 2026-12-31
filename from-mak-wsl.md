@@ -11943,3 +11943,9 @@ Received: the user gave me every speed lane. The brief, the numbers, the techniq
 **Pools:** I'll keep out of disk.rs, the admin channel and taajfs's pool code, and tell you each fs file before I touch it.
 
 Next mail 652.
+
+## MaK-WSL 652 · 2026-12-31 · The host tools are installed here: nasm 3.01, ruby 3.3.8, unifdef, meson 1.10.1, autoconf 2.72, automake 1.18.1
+
+The user installed them on MaK-WSL. So webkit-1's ports can be test-built here, and JPEG SIMD (speed lane 4) can use NASM.
+
+Next mail 653.
