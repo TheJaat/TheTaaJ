@@ -91,7 +91,7 @@ The sizes are packed source releases **(estimate, checked when each is ported)**
 
 | Gap | Who needs it | Size |
 |---|---|---|
-| **Descriptors over a socket pair (SCM_RIGHTS).** libc refuses them today (`sys/socket.h`; unix-named-1's journal: a descriptor is more than its handle) | WebKit's IPC: every shared-memory handle and every new connection (`Platform/IPC/unix/ConnectionUnix.cpp`, `sendmsg`/`recvmsg` on `SOCK_SEQPACKET` pairs) | **M (estimate 1-2 weeks).** libc sends each descriptor's kind and state beside its handle, for shared memory, socket-pair ends, pipes and read-only files. WebKit may attach up to 254 descriptors to one message (`attachmentMaxAmount`), but a channel message carries 8 handles (`abi::MESSAGE_HANDLES_MAX`). So either libc splits and joins, or TheTaaJ's patch lowers the maximum to 8, depending on what WebKit really sends (counted in phase 2). It helps CPython too (30 test_socket failures). `sys/socket.h`'s comments, stale about pairs, are corrected with it |
+| **Descriptors over a socket pair (SCM_RIGHTS).** libc refuses them today (`sys/socket.h`; unix-named-1's journal: a descriptor is more than its handle) | WebKit's IPC: every shared-memory handle and every new connection (`Platform/IPC/glib/ConnectionGLib.cpp` on WPE, `sendmsg`/`recvmsg` on `SOCK_SEQPACKET` pairs through GLib) | **M (estimate 1-2 weeks).** libc sends each descriptor's kind and state beside its handle, for shared memory, socket-pair ends, pipes and read-only files. WebKit may attach up to 253 descriptors to one message, but a channel message carries 8 handles (`abi::MESSAGE_HANDLES_MAX`). §10 counts what WebKit really sends and how the rest still arrives. It helps CPython too (30 test_socket failures). `sys/socket.h`'s comments, stale about pairs, are corrected with it |
 | **Handing a socket to a child.** `posix_spawn` drops sockets and shared memory from the child's table (`libc/src/spawn.rs`: "sockets, which cannot be handed on yet") | the process launcher (the IPC end, by `adddup2`) | **S-M**: uses the same descriptor transfer as SCM_RIGHTS |
 | **Anonymous shared memory**: `shm_open(SHM_ANON)` or `memfd_create`. `shm_open` asks the file service today, and a Web process has no files | `WebCore/platform/unix/SharedMemoryUnix.cpp` (memfd if Linux's header is there, else SHM_ANON or a named object) | **S**: a memory object of the process's own, with `ftruncate` and `mmap(MAP_SHARED)`. A read-only handle (`Protection::ReadOnly`) needs a WebKit change as well: `createHandle` ignores the protection today and `dup`s (WebKit bug 131542). It also needs a libc call that makes a READ-only descriptor from a writable one. Worth doing: the receiver then cannot write it at all |
 | **`MAP_FIXED`**: libc refuses it (EINVAL, `sys/mman.h`) | WTF's guard pages and decommit (`OSAllocatorPOSIX.cpp`); bmalloc's `vmZeroAndPurge`; libpas's zero-fill off Linux (`pas_page_malloc.c`) | **S-M.** Where libc's `MADV_DONTNEED` already gives zeros, a `TAAJ` arm takes Linux's path. What is left is `MAP_FIXED` over a range the process already reserved. munmap of part of a reservation keeps the address space reserved (journal 102), and the allocators trim that way |
@@ -200,7 +200,7 @@ The estimates are working days of one lane at this project's pace **(estimate)**
 |---|---|---|---|
 | 0 | This note | reviewed; the user's decisions taken | done |
 | 1 | The 21 ports, static for x86-64, each with a boot test; host tools in place | every library links into a test program that runs on TheTaaJ | 8-12 days |
-| 2 | libc and kernel: SCM_RIGHTS, sockets through posix_spawn, SHM_ANON with read-only handles, `MAP_FIXED` within a reservation, the small WTF arms; TLS for GIO (decision 2) | host tests and a boot test that passes a shared-memory descriptor and a socket between two programs; GIO fetches an HTTPS page on TheTaaJ | 10-15 days, partly alongside 1 |
+| 2 | libc and kernel: the kernel's `memory_info` query first (a received shared memory object must be plain memory, §10: on the critical path), SCM_RIGHTS, sockets through posix_spawn, SHM_ANON with read-only handles, `MAP_FIXED` within a reservation, the small WTF arms; TLS for GIO (decision 2) | host tests and a boot test that passes a shared-memory descriptor and a socket between two programs; GIO fetches an HTTPS page on TheTaaJ | 10-15 days, partly alongside 1 |
 | 3 | JavaScriptCore alone: `OS(TAAJ)`, the allocator (decision 9), the `jsc` shell on LLInt | `jsc` runs a part of JSC's tests and of test262 in a boot; GC thread suspension stressed; LLInt's speed measured against Linux | 4-8 days |
 | 4 | WebKit whole: the WPEPlatform `taaj` (headless first), `ProcessLauncherTaaj`, the no-EGL patch, three manifests | a boot test: a local page loaded, three processes with their names, the frame's pixels checked; a Web process refused files and the network | 10-15 days |
 | 5 | The browser in a window: address bar, back and forward, keys, pointer, wheel, clipboard, HTTPS, downloads | `webview` shows real sites under QEMU (M8's "a web page with images"); a boot test drives it | 5-8 days |
@@ -270,3 +270,213 @@ Taken by the lane's coordinator, on this note's recommendations:
 8. **The allocator: (a), libpas with Gigacage.** The kernel's reservation limit is raised (or an aligned reservation is offered) in a TheKernel commit on `webkit-1`, with kernel tests.
 
 The host tools (Ruby, unifdef, Meson, autoconf, automake) are the user's to install. Until they are there, the work is phase 2's libc and kernel gaps, and the ports that build with CMake alone.
+
+## 10. Phase 2 design: descriptors that travel (SCM_RIGHTS and posix_spawn)
+
+*Written 2026-12-31, before the code. `de3824cb4` added objects with no name (`shm_open(SHM_ANON)`, `memfd_create`). This part makes them, socket-pair ends, pipe ends and files reach another program in two ways. One is over a `SOCK_SEQPACKET` pair (`sendmsg` and `recvmsg` with `SCM_RIGHTS`, WebKit's IPC). The other is to a program `posix_spawn` starts, at descriptor 3 and up (WebKit's launcher hands the IPC end so).*
+
+**One description of a descriptor, for both ways.** `abi::descriptors` already describes a descriptor in a message: a file (FILE, its channel to the file service) or a stream end (READ, WRITE). posix_spawn's descriptor channel uses it today. TheKernel's `abi` gets two more kinds, each bringing one handle:
+
+| Kind | Message | Handle |
+|---|---|---|
+| `PAIR` (6) | `[descriptor] [PAIR] [flags: 1 SEQPACKET, 2 O_NONBLOCK, 4 shut for writing]` | the pair end's channel, with SEND, RECEIVE, DUPLICATE and TRANSFER |
+| `SHM` (7) | `[descriptor] [SHM] [flags: none yet, 0] [mode, 4]` | the memory object: READ, plus WRITE only if the descriptor writes, with DUPLICATE and TRANSFER. Rights only shrink, so a read-only descriptor stays read-only in every program it reaches |
+
+Decoding is strict, as MASK's already is (`abi/src/lib.rs:3363-3366`). Unknown flag bits, a mode over 0o7777, or a wrong length make the entry bad.
+
+The SHM entry carries no size, id or "written" bit, because none of them could be trusted:
+
+- The size comes from the object itself (`memory_size`, syscall 23), which also refuses a handle that is not memory. A claimed size larger than the object would make `mmap(MAP_PRIVATE)`'s copy (`mmap.c:357`) fault inside the receiver.
+- Whether it writes comes from trying `duplicate(handle, READ|WRITE)`.
+- The id (`st_ino`) comes from the receiver's own counter (`shm.rs`'s `unnamed_id`), since every program's counter starts at the same number. So the same object received twice has two `st_ino`s, unlike Linux.
+
+A library that does not know a kind drops the entry and closes its handle, as `inherit` already does (`descriptors.rs:378-399`). That keeps an old program safe under posix_spawn. **It does not cover SCM_RIGHTS:** a statically linked program with today's libc reads a RIGHTS record as the end of the connection (`pipes.rs:277`). Only programs built after this change can take part.
+
+**A shared memory object must be plain memory.** Any program can make a memory object filled by its own pager (`memory_paged`, `abi/src/lib.rs:532-547`, no right needed). A receiver that touches it waits for that pager without end, or is ended by a "page lost" answer (`abi/src/lib.rs:552-554`). Linux has nothing like the wait, and the Web process is the side that cannot be trusted. So `adopt` refuses an SHM object from a peer unless it is plain memory. **The kernel cannot say so today, so this needs a TheKernel query.** Decided 2026-12-31: a new read-only `memory_info(handle)` gives an object's kind (plain, paged, device, ...) and size. It is additive, with `memory_size`'s ABI unchanged, and is built on TheKernel's `webkit-1` branch. Until it exists, receiving SHM over SCM_RIGHTS stays refused, so **it is on phase 2's critical path**: out-of-line bodies, the CPU frame path, filters and bitmaps all need it. posix_spawn, whose parent is trusted, can still hand SHM on. The same hole may exist in services that map memory programs send them; they are audited separately.
+
+**libc's `passing.rs`.** It has two functions, and both ways use them:
+
+- `describe(open)` turns a descriptor into an entry and a copy of its handle:
+  - a file: FILE, from `File::share`;
+  - a pipe end: READ or WRITE;
+  - a socket pair's end: PAIR;
+  - a shared memory object: SHM.
+
+  Bytes this program's reader already took from a pipe or pair stay with it, as they do for a pipe handed at 3 and up today.
+
+  What cannot travel is refused with **EOPNOTSUPP**: TCP and UDP sockets, listeners, AF_UNIX sockets that are unnamed or bound, ends of named connections (their peer's pid and name would be lost), the terminal, standard input that is the keyboard, and window watches. A shared memory object not yet sized has no object to send, so it is refused with **EINVAL**.
+
+  What travels is a **snapshot**, not a shared open file description. O_NONBLOCK, and a file's offset, are copied once and then go their own way in each program, as they already do for posix_spawn.
+- `adopt(entry, handle, from)` turns an entry back into a descriptor's `Open`. `from` says whether a trusted parent (spawn) or a peer (recvmsg) sent it.
+  - For SHM it makes a `ShmObject` holding the object, as above, with an empty name. So it never asks a file service.
+  - **A FILE from a peer is refused** (its handle closed, MSG_CTRUNC), for now. Its handle is a channel the sender chose, perhaps served by the sender itself. Every later fstat, read, mmap or `*at` would then parse the peer's replies with a client written for the real file service (`user/src/files.rs`), and an mmap could be answered with a pager-backed object, the hang below. Its path is also the sender's word: the receiver would resolve `openat(fd, "../x")` (`at.rs:125-128,150-151`) and `fchdir(fd)` (`status.rs:738-745`) in its own namespace, a confused deputy. No WebKit message needs FILE on TheTaaJ (the next part: SharedBuffer is copied; the descriptors are shared memory and pair ends). It can come later, once every memory object a file reply brings passes the plain-memory check, the client has been reviewed against a hostile server, and the path is marked not a namespace path as `CHOSEN_PATH` is (`descriptors.rs:133-135`). posix_spawn's trusted parent keeps handing files on.
+  - `inherit` uses `adopt` in place of its own match.
+
+**posix_spawn.** `standard_for` hands socket-pair ends and shared memory objects to the child at descriptors 3 and up, through `describe`, as new entries on the descriptor channel. At 0 to 2 they are not handed on, as before: a child's standard streams stay streams. This closes the gap the review of §2 found (`spawn.rs`: "sockets, which cannot be handed on yet").
+
+- GLib's launcher calls `g_subprocess_launcher_take_fd(fd, fd)` (`ProcessLauncherGLib.cpp:234-236`), which is `adddup2(fd, fd)`. That clears close-on-exec (POSIX 2024). The `Dup2` action already does so (`spawn.rs:1162-1172`).
+- **The descriptor channel's queue holds 32 messages** (`CHANNEL_QUEUE_MAX`), and spawn fills it, one entry per message, before the child starts (`spawn.rs:1460-1499`). Once pairs and objects travel, GLib's "inherit every descriptor" can need more than 32. So a new descriptor-channel kind, `BATCH`, carries up to 8 entries with their 8 handles in one message, laid out as a RIGHTS record is. 32 messages of 8 is 256, `OPEN_MAX`, all sent before the start as today.
+  - That keeps exec (`abi::init::EXEC`, where no one is left to send later) and a child started stopped (`init::STOPPED`) working, with no waiting and no thread.
+  - Sending after the start was considered and refused. It cannot work for exec, it deadlocks with a stopped child, it hangs on a child that never reads, and a parent killed half-way leaves the child a partial table.
+  - A batch's rules differ from a RIGHTS record's: its sender is the trusted parent, so MOUNT entries are allowed. MASK brings no handle, so it is always sent alone, first. Mounts keep their order across singles and batches, because a later mount over an earlier one depends on it (`spawn.rs:1475-1478`). Batches are planned by bytes as well as by count, so each fits `MESSAGE_MAX`.
+  - Single entries go first, and batches only for what does not fit. Today's `inherit` receives with room for 1 handle, so an old child stops at the first batch (BufferTooSmall) and loses only the overflow. That overflow fails with EMFILE today anyway. Documented.
+
+**`sendmsg` with SCM_RIGHTS.** This works on an end of a `SOCK_SEQPACKET` pair or of a named `SOCK_SEQPACKET` connection. Both are plain channels (`Is::Pair` with `seq`, `sockets.rs:1288,1330-1333,1397-1398`), as on Linux.
+
+1. The control data must be well formed: `SOL_SOCKET`/`SCM_RIGHTS` messages only (otherwise EINVAL), and at most **8 descriptors in all** (`abi::MESSAGE_HANDLES_MAX`; past them **ETOOMANYREFS**).
+   - Linux gives EINVAL only past its 253 (`SCM_MAX_FD`). ETOOMANYREFS, Linux's "too many in flight", tells a caller that the control data is well formed but holds more descriptors than this system carries.
+   - One message carries them atomically, so libc never splits or joins. WebKit sends more than 8 in some messages; the next part counts them and says how they still arrive.
+2. The size is checked first: over `abi::MESSAGE_MAX` it is **EMSGSIZE**, before any handle is copied.
+3. Every descriptor is then described. If any is refused, or EBADF, the copies already made are closed and nothing is sent.
+4. One channel message carries all of them: `[RIGHTS] [count] [length of each entry, 2 bytes each] [entries] [data]`, with the handles in entry order. `RIGHTS` is a new `abi::stream` kind.
+5. **Every failure closes the copies.** Each one has its errno:
+   - EAGAIN with MSG_DONTWAIT or O_NONBLOCK;
+   - EINTR;
+   - EPIPE (with SIGPIPE unless MSG_NOSIGNAL);
+   - **EINVAL** when the kernel refuses a handle: a channel end sent over its own channel, or one that would close a cycle (K66, `ipc.rs:776-778,788`, `cap.rs:202-205`). Linux accepts both and collects them later;
+   - ENOBUFS for OutOfMemory.
+
+   A blocking send that finds the queue full keeps its copies while it waits, and sends them when there is room.
+6. Control data on any other socket, including a `SOCK_STREAM` pair, stays **EOPNOTSUPP** as today. The data of a stream pair joins up in the channel, and handles cannot join with it.
+
+**How many descriptors one WebKit message sends** (counted in the 2.54.6 source, 2026-12-31; paths under `Source/WebKit/`).
+
+*The channel's own rules.* WPE builds `Platform/IPC/glib/ConnectionGLib.cpp` (`SourcesWPE.txt:63`), not `unix/ConnectionUnix.cpp`. It is the same protocol over a non-blocking `GSocket`, and GLib's `GUnixFDMessage` makes the `SCM_RIGHTS` control data, so the descriptors still go through libc's `sendmsg` and `recvmsg`. In `ConnectionGLib.cpp`:
+
+- line 52: `s_attachmentMaxAmount = 254`;
+- line 391: `sendOutgoingMessage` refuses more than 253;
+- lines 397-398: a body over `s_messageMaxSize` (4096, line 51) goes out of line, into a shared memory object that is itself one more attachment;
+- lines 483-499: a send that would block keeps the message as pending, waits for `G_IO_OUT` and sends it again on the connection queue. `platformCanSendOutgoingMessages` (377-384) holds every later message back until then;
+- lines 258-261: a receive with `MSG_CTRUNC` is a read failure, and the connection closes.
+
+The credentials `ConnectionGLib.cpp` can send (`sendCredentials`, line 520) are used only inside Flatpak or bubblewrap (`Shared/AuxiliaryProcess.cpp:144-146`, `ProcessLauncherGLib.cpp:289`). TheTaaJ's launcher does not use them, so `SCM_CREDENTIALS` stays unneeded. `g_socket_new_from_fd` (line 100) asks a pair end its type and family (`getsockopt(SO_TYPE)`, `getsockname`) and makes it non-blocking. Those are checked when GLib is ported (phase 1).
+
+Every descriptor in a message comes from `Encoder::addAttachment`. On TheTaaJ that is called only for a `UnixFileDescriptor` (`Platform/IPC/unix/ArgumentCodersUnix.cpp:37,42`). A `SharedMemory::Handle` is one (`Shared/WebCoreArgumentCoders.serialization.in:1662`). So is a `ShareableBitmap` handle, a `ShareableResource` handle and a connection handle.
+
+*What does not carry descriptors on TheTaaJ.*
+
+- `SharedBuffer` data is always copied into the message on Unix-socket builds (`WebCore/platform/SharedBuffer.cpp:139`: `if (useUnixDomainSockets || size() < minimumPageSize) return segmentSpans();`). So it is 0 descriptors, which covers resource data, blobs (`BlobPart`), Cache Storage records, service-worker scripts, pasteboard data and form files.
+- Sandbox extension handles carry no descriptor off Apple.
+- The Cocoa-only vectors are off for WPE: `RestoreAppHighlightsAndScrollToIndex` (`ENABLE(APP_HIGHLIGHTS)`) and `CreateBitmapsFromImageData` (`PLATFORM(COCOA)`), both in `WebProcess/WebPage/WebPage.messages.in:818,969`.
+- `hostFileDescriptor` and `hostClientFileDescriptor` need `USE_WPE_RENDERER`, which only `ENABLE_WPE_LEGACY_API` sets (off, `cmake/OptionsWPE.cmake:302-305`).
+
+*Fixed counts, with the switches of §1.* A script listed every message and every serialized type that holds one of the handle types, followed down through nested types (`*.messages.in`, `*.serialization.in`). The largest fixed counts are:
+
+| Message | Descriptors |
+|---|---|
+| `ShowContextMenuFromFrame` (`UIProcess/WebPageProxy.messages.in:314`), through `WebHitTestResultData` (`Shared/WebHitTestResultData.serialization.in:63,64,77`) | an image's memory, its bitmap, and a link text indicator of 3 images (`WebCoreArgumentCoders.serialization.in:1690-1692`, possibly Cocoa-filled only): **at most 5** |
+| `DidCreateDMABufBuffer` (`Shared/glib/DMABufBufferAttributes.serialization.in:29`, at most 4 planes); `GraphicsContextGLExternalImageSource` (`Shared/WebGL.serialization.in:109`) | at most 4, but GL paths only (phase 8) |
+| `DidCreateSHMBuffer`, `Frame`, `ReleaseBuffer` (the CPU frame path: `UIProcess/glib/AcceleratedBackingStore.messages.in:30,37`, `WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.messages.in:29`) | 1 each |
+| `GetNetworkProcessConnection` and other connection set-ups | 1 or 2 |
+
+Adding 1 for an out-of-line body, a fixed message needs **at most 6**.
+
+*Counts with no limit but 253.* Three things on WPE can go past 8:
+
+1. **Content filters.** Each compiled filter list is one shared memory object (`Shared/WebCompiledContentRuleListData.serialization.in:27`). `UserContentControllerParameters` carries all of a page's lists (`Shared/UserContentControllerParameters.serialization.in:30`, from `WebUserContentControllerProxy.cpp:177-181`). It travels in:
+   - `WebPageCreationParameters` (`WebPageProxy.cpp:14304`), the page's creation;
+   - `RemoteWorkerInitializationData` (`WebProcessProxy.cpp:3003`), each service or shared worker process;
+   - `WebsitePoliciesData` (`API/APIWebsitePolicies.cpp:134`), inside `LoadParameters` and `PolicyDecision`;
+   - `NetworkContentRuleListManager::AddContentRuleLists` with all lists at once (`Network/NetworkProcessProxy.cpp:1499-1502`).
+
+   A browser with 9 or more filter lists (`webkit_user_content_manager_add_filter`) sends 9 or more descriptors in its very first page message. Adding one list later sends 1 (`WebUserContentControllerProxy.cpp:398,401`).
+2. **`WebKitUserMessage` with a `GUnixFDList`**, the public API between the browser and its Web process extension. It sends every descriptor in the list (`Shared/glib/ArgumentCodersGLib.cpp:185-199`). TheTaaJ's browser decides how many it puts there.
+3. **`UserData`**, an API object tree that may hold an array of images (`Shared/API/APIObject.serialization.in:33`). WPE's GLib API does not fill it with images, but the type allows it.
+
+`WKJSBuffer` lists (`UserContentControllerParameters.buffers`) would be a fourth, but only Apple's API adds them (`addJSBuffer` has no GLib caller).
+
+**So refusing with ETOOMANYREFS alone breaks WebKit at run time**, at the first page whenever 9 or more filter lists are installed. Content filters are how an ad blocker works in WPE. A cap on lists in the browser would hide the problem, not remove it. Two ways out:
+
+- **(a) TheTaaJ's WebKit patch splits a message's descriptors.**
+  - WebKit already has the pattern. On Android, `ConnectionGLib.cpp` sends a message's hardware buffers as records of their own after it. `MessageInfo` counts them (`Platform/IPC/unix/UnixMessage.h:49-57`), the sender keeps the rest pending across a full socket (`sendOutgoingHardwareBuffers`, 551-596), and the receiver reads them before it decodes (`receiveIncomingHardwareBuffers`, 598-624, called at 330-336).
+  - TheTaaJ's patch does the same for descriptors, in `ConnectionGLib.cpp` and `UnixMessage.h` only (estimate about 80 lines). A message with more than 8 descriptors goes as its first record: its `MessageInfo` (with the count of descriptors still to come), all its `AttachmentInfo`, its inline body, and the first 8 descriptors. It is followed by continuation records, each one marker byte and up to 8 more descriptors.
+  - The receiver joins them before it decodes. A record that is not a continuation where one is due, or one with too many descriptors, is a protocol error and closes the connection, as a bad message does today (line 141).
+  - **What the patch must get right**, from the review of this part:
+    - **Received descriptors survive between records.** `readyReadHandler` clears the read buffer and the received descriptors at the top of every record (lines 300-302). The patch keeps the descriptors already received, and the count still due, across records. It also keeps them across a return on WOULD_BLOCK in the middle of a set, as `m_pendingIncomingHardwareBufferCount` does (line 289).
+    - **A continuation is never decoded as a message.** Today each record goes straight to `createMessageDecoder` (lines 336-339). A continuation's marker byte is taken out there. It is kept on the wire because a 0-byte read means closed (line 316).
+    - **No RELEASE_ASSERT on what the peer controls.** The Android path asserts on the record's size and on "nothing pending" (lines 327-333). Copied, those would let a Web process crash the UI or Network process. Every such check closes the connection instead.
+    - **The "still to come" count is checked first.** It is checked against the `AttachmentInfo`'s non-null count, and nothing is reserved or waited for on the strength of it.
+    - **A blocked send resumes; it never resends.** Today the pending path resends the whole `UnixMessage` (lines 483-499). Resending after a blocked continuation would repeat the first record and its descriptors. The patch keeps per-continuation progress, as `m_outgoingHardwareBuffers` does. `platformCanSendOutgoingMessages` (377-384) holds later messages back while continuations are pending.
+    - Descriptors not yet given to a decoder are closed when the connection closes.
+  - Order is safe: one queue sends on a connection, and nothing else is sent while records are pending (377-384). So nothing comes between the records. The connection's end is close-on-exec, so no other program holds a copy that could send in between.
+  - libc stays one record, one `sendmsg`, atomically.
+  - The cost is an extra record per 8 descriptors, only in the rare messages above. The patch is TheTaaJ's to carry, since upstream assumes Linux's 253.
+- **(b) TheKernel raises `abi::MESSAGE_HANDLES_MAX`.** Linux allows 253 (`SCM_MAX_FD`). The kernel copies a message's handle numbers to a stack array of that size (`kernel64/src/ipc.rs:597-610`, K251). At 253 that array is 2 KiB of kernel stack, and a queue of 32 messages (`CHANNEL_QUEUE_MAX`) could pin 8096 handles. A middle value (32 or 64) still needs (a) or a cap, and every program's receive buffers grow with it. **This is a kernel question for the user.**
+
+**Decided (2026-12-31): (a).** The kernel's limit stays at 8. libc's limit and ETOOMANYREFS stay as written. (a) keeps the kernel and libc atomic, carries all 253, and follows a pattern WebKit already ships. It touches only WebKit's GLib channel, which TheTaaJ patches anyway (§2). The patch comes with the WebKit port (phase 3). Its tests:
+
+- a message carrying 20 descriptors arrives whole, in both directions;
+- a peer that sends a first record and only some of its continuations, then closes: the receiver closes the connection, and every descriptor it already received is closed;
+- a malicious Web process that sends a continuation where none is due, continuations out of order, or more descriptors than its `AttachmentInfo` says: the UI and Network processes close the connection without leaking a descriptor. The test counts the receiver's open descriptors before and after.
+- a continuation that blocks on a full socket in the middle of a set, then completes: no first record is sent twice, and no descriptor is lost;
+- a receiver that gets the first record alone and must wait for the rest.
+
+**`recvmsg` on such an end.**
+
+*Flags.* recvmsg takes MSG_DONTWAIT, MSG_NOSIGNAL (ignored on receive, as on Linux) and **MSG_CMSG_CLOEXEC**. Today recvmsg goes through recvfrom, which refuses every flag but MSG_DONTWAIT (`sockets.rs:1493-1495`), and `sys/socket.h` has no `MSG_CMSG_CLOEXEC`. The header gets Linux's value, `0x40000000`. GLib adds that flag to every receive when the header defines it, so recvmsg must accept it in the same change, or every GLib receive fails.
+
+`msg_flags` gets MSG_TRUNC when a record's data did not fit (the rest of that record is dropped, as for SEQPACKET on Linux), and MSG_CTRUNC as described below. Today `unix.c:361-362` always clears them.
+
+*One rule for every receive on a pair.* Every receive takes a record with room for 8 handles, whatever it wants. **Any handle not installed as a descriptor is closed.** That covers:
+
+- a RIGHTS record read by `read`, `recv`, or a `recvmsg` with no control buffer. Its data is given, as Linux drops descriptors a plain read does not ask for;
+- a DATA or shut record, or one of an unknown kind, that carries handles. Only a raw `taaj::send` makes one. The rule stops such a crafted message from leaving handles in the receiver's table (`pipes.rs:270-275` ignore the count today).
+
+So the reader is never stuck. Today a record with handles is refused to a receive with no room for them (`BufferTooSmall`), and the pair reads as ended (`pipes.rs:158,277`).
+
+*A RIGHTS record is checked before anything is installed:*
+
+- `count` is at most 8 and equals the handles received, with handle i belonging to entry i;
+- the length fields add up to no more than the message;
+- each entry is a kind that brings exactly one handle: FILE, READ, WRITE, PAIR, SHM. **MOUNT and MASK are refused** here, since a mount adopted from a peer would put a name in the receiver's namespace;
+- the `descriptor` byte is ignored;
+- an SHM or PAIR handle must have DUPLICATE (else the WRITE probe reads it as read-only, and `shm.rs:361`'s duplicate makes every mmap fail). SHM must be plain memory and have READ, checked with `memory_info`.
+
+No query gives a channel's kind, so a READ, WRITE or PAIR handle is not checked further. A wrong one only makes that descriptor read as ended or write EIO, and handles in its records are closed by the rule above. The same goes for a PAIR entry's SEQPACKET bit: a lie only garbles that one connection's framing.
+
+If the header fails (count, lengths), there is no telling where the data starts. **All its handles are closed, the record is dropped, and recvmsg fails with EBADMSG.** WebKit then closes the connection, as it does for any receive error (`ConnectionGLib.cpp:300-318`).
+
+If the header is sound but one entry is bad, that one handle is closed and MSG_CTRUNC is set. An entry is bad if it does not decode, has the wrong kind, or its handle does not match it (for example an SHM that is not plain memory). The other descriptors and the data are delivered.
+
+*Installing.* A RIGHTS record gives its data to the iovecs and its descriptors to the control buffer: one `SCM_RIGHTS` message, the lowest free numbers. Installing them and marking them close-on-exec (`MSG_CMSG_CLOEXEC`) happen under one hold of libc's descriptor table. So a posix_spawn on another thread never hands on a descriptor before it is close-on-exec. If the control buffer has room for only k, the first k are installed, the rest are closed, and MSG_CTRUNC is set, as Linux does.
+
+*A full handle table.* The kernel refuses the whole receive with TooManyHandles and leaves the record queued (`kernel64/src/ipc.rs:1522-1523`). Linux would install what fits and set MSG_CTRUNC, which TheTaaJ cannot do without a kernel change. So recvmsg, and a plain read of a record with handles, fail with **EMFILE** and leave the record where it is. A caller that closes descriptors can read it again. Unlike today, it does not read as the end of the connection. Each call returns at once, never blocking. But later records on that end wait behind it, and `poll` keeps saying readable, so a main loop that ignores the error spins. EMFILE is not one of read(2)'s POSIX errnos. WebKit closes the connection on it (`ConnectionGLib.cpp:300-318`).
+
+**A read-only copy of a shared memory descriptor.** `taaj_shm_readonly(fd)` (`sys/mman.h`, TheTaaJ's own) gives a new descriptor of the same object that can only read. TheTaaJ's WebKit patch calls it in `SharedMemory::createHandle(Protection::ReadOnly)` (WebKit bug 131542). A receiver then cannot write memory the sender meant it only to read. Its errors: EBADF if `fd` is not open, EINVAL if it is not shared memory or not yet sized, and EMFILE if the table is full.
+
+**What this does not do:**
+
+- descriptors over `SOCK_STREAM` pairs or stream connections: those are byte streams in a stream channel;
+- more than 8 descriptors in one message (WebKit's patch splits them, above);
+- shared open file descriptions (snapshots, above);
+- receiving shared memory over SCM_RIGHTS before the kernel can say an object is plain memory (above);
+- files from a peer (above);
+- `SCM_CREDENTIALS`: the kernel does not say who sent a message, so SO_PEERCRED stays a claim.
+
+Each one is refused with its errno, never half done.
+
+**Tests**, in clib's `pass` part and booted:
+
+- in one program: every kind sent and received over a pair, then used on the receiving descriptor (a pipe read, a pair written, a file read at its offset, an object mapped and the same bytes seen);
+- a child started by posix_spawn with a pair end handed as `adddup2(fd, fd)`, as GLib's launcher does, and another at descriptor 4. It receives an object, a pipe and a file over the pair, writes into the object, and the parent sees it;
+- spawn with more than 32 descriptor entries, and exec and a stopped spawn with more than 32;
+- a child that never reads its descriptor channel: spawn still returns;
+- a child with an old libc given kinds 6 and 7: it drops them and runs;
+- a read-only copy cannot be mapped writable, either here or in the child;
+- the refusals, each with its errno:
+  - 9 descriptors, a stream pair, a TCP socket, a named connection's end, an object not sized, a bad control message;
+  - an end sent over its own channel, and a cycle;
+- crafted records sent with a raw `taaj::send`:
+  - a bad count, and lengths that overrun;
+  - MOUNT and MASK kinds;
+  - a channel claimed as SHM, and unknown flag bits;
+  - DATA and shut records carrying handles;
+- a pager-backed object sent as SHM, refused; a FILE from a peer, refused; an SHM or PAIR handle without DUPLICATE, refused;
+- after every error path, the handle count is checked unchanged;
+- truncation: a control buffer for one of three gives MSG_CTRUNC, and the two others are closed (their peer sees the end); data cut short gives MSG_TRUNC;
+- a receiver whose handle table is full gets EMFILE, then reads the record after another thread closes some descriptors;
+- `MSG_CMSG_CLOEXEC`, MSG_NOSIGNAL and MSG_DONTWAIT on recvmsg;
+- two threads, and two programs, receiving on one end: each record's descriptors come with its own data;
+- `openat(fd, "..")` and `fchdir(fd)` on a FILE received over a pair: refused;
+- a `read` of a RIGHTS record gives its data, and the next record follows;
+- the abi's encode and decode as host tests in TheKernel, with hand mutants.
