@@ -684,7 +684,10 @@ const MACHINE: &[u8] = b"ppc64le";
 const MACHINE: &[u8] = b"armv7l";
 #[cfg(target_arch = "riscv32")]
 const MACHINE: &[u8] = b"riscv32";
-#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86", target_arch = "s390x", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64", target_arch = "arm", target_arch = "riscv32")))]
+/// Linux's name for it, as `uname -m` there says (K170, k170-loong-1).
+#[cfg(target_arch = "loongarch64")]
+const MACHINE: &[u8] = b"loongarch64";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86", target_arch = "s390x", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64", target_arch = "arm", target_arch = "riscv32", target_arch = "loongarch64")))]
 const MACHINE: &[u8] = b"x86_64";
 
 /// `uname(out)`: what system this is (see sys/utsname.h). LLVM asks it

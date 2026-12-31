@@ -15,12 +15,13 @@
  * (ports/tcc/lib/lib-arm64.c), whose notice follows and is kept, as it
  * asks. One function is added at the end: __unordtf2, which clang calls
  * to ask whether either of two numbers is a NaN. RISC-V 64's long double
- * is the same binary128, done in software the same way (K169). On x86_64, long double
+ * is the same binary128, done in software the same way (K169), and
+ * so is LoongArch64's (lp64d, K170). On x86_64, long double
  * is the x87 FPU's 80-bit type, which the CPU does itself, and this
  * file compiles to nothing.
  */
 
-#if defined(__aarch64__) || defined(__riscv) || defined(__s390x__) || defined(__mips64) || (defined(__sparc__) && defined(__arch64__))
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch64) || defined(__s390x__) || defined(__mips64) || (defined(__sparc__) && defined(__arch64__))
 
 /* TCC's code is kept as it is written, so two of the warnings this
  * library is otherwise built to fail on are off for it: braces left
