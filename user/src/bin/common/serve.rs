@@ -2511,6 +2511,20 @@ pub fn serve_extra<'a, S: Store>(
         if not_told {
             println!("[{name}] init did not say what the last one left held: every open file is told an error at its next fsync");
         }
+        // What is owed kept as "every open file" before the first node is
+        // taken back under a new number (swap-restart-1, from the review
+        // of its design): until `keep_lost` below keeps the exact list by
+        // this service's numbers, a death here left LOST_HOLD naming the
+        // old numbers, which the next one no longer finds, and a mark
+        // that the commits made at this start (the intent log's, the
+        // files removed while open) had made stale - the owed errors
+        // lost. Too many owed after such a death, never too few.
+        if crashed_holding || !lost_before.is_empty() {
+            let all = fileserver::writeback::LOST_ALL.to_le_bytes();
+            if !sent_retrying(|| hold.try_keep(fileserver::writeback::LOST_HOLD, &all, &[])) {
+                println!("[{name}] the files owed a lost write's error could not be kept before they were taken back");
+            }
+        }
         for name in nodes_held {
             let taken = hold.take(&name);
             forget_held(hold, &mut service.owed, &name);

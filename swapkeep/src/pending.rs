@@ -195,6 +195,54 @@ impl Waiting {
         self.keep(|i, _| i >= written);
         failed.map_or(Ok(()), Err)
     }
+
+    /// As `write_and_sync`, every write of the round and its sync made
+    /// through one open file (swap-restart-1): `file`, or one `open`
+    /// makes now if none is kept. A file service that restarts keeps an
+    /// open file's channel in init's hold and owes it an error at its
+    /// next sync for the writes the service before answered and never
+    /// committed (write-batch-1's errseq), or, for a file it did not
+    /// keep, closes the channel, so every request on it after fails.
+    /// Either way the round fails and is kept, where by path the later
+    /// writes and the sync went to the next service and passed.
+    ///
+    /// An error `gone` says of (swapd: the file service unreachable) at
+    /// a write is followed by no sync, as in `write_and_sync`. An error
+    /// `closed` says of (swapd: the file's channel closed - the service
+    /// that had it ended, and the next did not keep it), from a write or
+    /// the sync, lets the file go: the next round opens another. Not for
+    /// a write that timed out: the service may still serve it, and a
+    /// newer write of the same place on another channel could be served
+    /// before it (the review of the design). A round is never written
+    /// through two files, so a file opened on the next service never
+    /// covers the last one's writes.
+    /// An open that fails is the round's error, nothing written. Nothing
+    /// waiting: nothing opened or asked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_through<F, E>(
+        &mut self,
+        page_size: u64,
+        file: &mut Option<F>,
+        open: impl FnOnce() -> Result<F, E>,
+        go_on: impl FnMut() -> bool,
+        mut write: impl FnMut(&F, u64, &[u8]) -> Result<(), E>,
+        sync: impl FnOnce(&F) -> Result<(), E>,
+        gone: impl Fn(&E) -> bool,
+        closed: impl Fn(&E) -> bool,
+    ) -> Result<(), E> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let through = match file.take() {
+            Some(through) => through,
+            None => open()?,
+        };
+        let result = self.write_and_sync(page_size, go_on, |at, bytes| write(&through, at, bytes), || sync(&through), &gone);
+        if !result.as_ref().is_err_and(closed) {
+            *file = Some(through);
+        }
+        result
+    }
 }
 
 #[cfg(test)]
@@ -559,6 +607,397 @@ mod tests {
                 after_a_death(&w, &dead, &model);
                 same_memory(&w, p, d, r);
             }
+        }
+    }
+
+    /// The errors of a file service reached through an open file
+    /// (swap-restart-1): gone (the channel closed, or no answer), busy (a
+    /// service starting), a disk error (or the error owed).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Fault {
+        Gone,
+        /// No answer in time: gone for the round, the file kept.
+        Late,
+        Busy,
+        Disk,
+    }
+
+    /// How a file service restarts in the model.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Restart {
+        /// Died holding: what it answered and had not committed is lost;
+        /// the open files kept in init's hold are served again by the
+        /// next one and each owed an error at its next sync - every one,
+        /// whether it had lost a write or not, as the mark says.
+        Kept,
+        /// As `Kept`, but the open files were not in the hold (young, or
+        /// a keep owed): their channels closed with the old one.
+        Closed,
+        /// Its intent log made again all it answered: nothing lost,
+        /// nothing owed.
+        Replayed,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Open {
+        Live,
+        Owed,
+        Closed,
+    }
+
+    /// File services one after another, as swapd meets them through its
+    /// open file: each answers writes before committing them; a restart
+    /// (`Restart`) loses what was not committed, and keeps or closes
+    /// every open file; the next answers its first `busy` requests Busy
+    /// while it starts. `at` restarts it before the request of that
+    /// number (counting every open, write and sync from 1).
+    #[derive(Default)]
+    struct Services {
+        committed: BTreeMap<u64, u8>,
+        written: BTreeMap<u64, u8>,
+        files: Vec<Open>,
+        busy: u32,
+        calls: usize,
+        at: Option<(usize, Restart, u32)>,
+        /// Refuse the request of this number as a disk error.
+        refuse: Option<usize>,
+        /// The request of this number not answered in time: a write done
+        /// all the same (served late), a sync not.
+        late: Option<usize>,
+    }
+
+    impl Services {
+        fn restart(&mut self, how: Restart, busy: u32) {
+            if how == Restart::Replayed {
+                self.committed.append(&mut self.written);
+            }
+            self.written.clear();
+            for file in self.files.iter_mut() {
+                *file = match (how, *file) {
+                    (_, Open::Closed) | (Restart::Closed, _) => Open::Closed,
+                    (Restart::Kept, _) => Open::Owed,
+                    (_, kept) => kept,
+                };
+            }
+            self.busy = busy;
+        }
+
+        /// The next request: a restart before it if one is due here, then
+        /// Busy while the service starts, or a disk error if asked.
+        fn request(&mut self) -> Result<(), Fault> {
+            self.calls += 1;
+            if let Some((at, how, busy)) = self.at {
+                if at == self.calls {
+                    self.restart(how, busy);
+                }
+            }
+            if self.refuse == Some(self.calls) {
+                return Err(Fault::Disk);
+            }
+            if self.busy > 0 {
+                self.busy -= 1;
+                return Err(Fault::Busy);
+            }
+            Ok(())
+        }
+
+        /// A request on open file `file`: gone if its channel is closed,
+        /// before or by a restart now.
+        fn on(&mut self, file: usize) -> Result<(), Fault> {
+            let answer = self.request();
+            if self.files[file] == Open::Closed {
+                return Err(Fault::Gone);
+            }
+            answer
+        }
+
+        fn open(&mut self) -> Result<usize, Fault> {
+            self.request()?;
+            self.files.push(Open::Live);
+            Ok(self.files.len() - 1)
+        }
+
+        fn write(&mut self, file: usize, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+            self.on(file)?;
+            for (k, b) in bytes.chunks(SIZE).enumerate() {
+                assert!(b.iter().all(|&x| x == b[0]), "a page's bytes mixed");
+                self.written.insert(at + k as u64 * PAGE, b[0]);
+            }
+            if self.late == Some(self.calls) {
+                return Err(Fault::Late);
+            }
+            Ok(())
+        }
+
+        fn sync(&mut self, file: usize) -> Result<(), Fault> {
+            self.on(file)?;
+            if self.late == Some(self.calls) {
+                return Err(Fault::Late);
+            }
+            match self.files[file] {
+                Open::Closed => unreachable!("answered on a closed file"),
+                Open::Owed => {
+                    self.files[file] = Open::Live;
+                    Err(Fault::Disk)
+                }
+                Open::Live => {
+                    self.committed.append(&mut self.written);
+                    Ok(())
+                }
+            }
+        }
+
+        /// What a FILL would find if the service died now: each place's
+        /// latest bytes waiting, or committed.
+        fn holds_every_page(&self, w: &Waiting, places: &BTreeMap<u64, u8>) {
+            for (&at, &n) in places {
+                assert_eq!(w.latest(at).map(|b| b[0]).or(self.committed.get(&at).copied()), Some(n), "place {at} lost");
+            }
+        }
+    }
+
+    /// One round through `write_through`, against `services`.
+    fn round_through(w: &mut Waiting, file: &mut Option<usize>, services: &mut Services, go_on: impl FnMut() -> bool) -> Result<(), Fault> {
+        let cell = core::cell::RefCell::new(services);
+        w.write_through(
+            PAGE,
+            file,
+            || cell.borrow_mut().open(),
+            go_on,
+            |&f, at, bytes| cell.borrow_mut().write(f, at, bytes),
+            |&f| cell.borrow_mut().sync(f),
+            |error| matches!(error, Fault::Gone | Fault::Late),
+            |error| *error == Fault::Gone,
+        )
+    }
+
+    fn places_of(pairs: &[(u64, u8)]) -> BTreeMap<u64, u8> {
+        pairs.iter().map(|&(at, n)| (at * PAGE, n)).collect()
+    }
+
+    /// A restart before each request of a round - each kind, with and
+    /// without Busy after it - then rounds with no fault until nothing
+    /// waits: after every round, no place's latest bytes are lost, and at
+    /// the end the file holds them all (swap-restart-1).
+    #[test]
+    fn a_restart_at_any_point_of_a_round_loses_no_page() {
+        let pairs = [(1, 1), (2, 2), (5, 3), (7, 4), (2, 5), (9, 6)];
+        let places = places_of(&pairs);
+        let mut cases = 0;
+        for run in [1, 2] {
+            for how in [Restart::Kept, Restart::Closed, Restart::Replayed] {
+                for busy in [0, 1, 3] {
+                    // Requests in a faultless round: an open, the writes,
+                    // a sync - at most 8 here; one past them restarts
+                    // between rounds.
+                    for (at, cut) in (1..=9).flat_map(|at| [(at, usize::MAX), (at, 1), (at, 2)]) {
+                        let mut w = Waiting::new(8, SIZE, run);
+                        for &(p, n) in &pairs {
+                            w.push(p * PAGE, &page(n));
+                        }
+                        let mut services = Services { at: Some((at, how, busy)), ..Services::default() };
+                        let mut file = None;
+                        let mut rounds = 0;
+                        // The first round cut after `cut` writes (none:
+                        // all), as `go_on` cuts swapd's.
+                        let mut first = true;
+                        while !w.is_empty() {
+                            let mut left = if first { cut } else { usize::MAX };
+                            first = false;
+                            let _ = round_through(&mut w, &mut file, &mut services, move || {
+                                left = left.wrapping_sub(1);
+                                left != usize::MAX
+                            });
+                            services.holds_every_page(&w, &places);
+                            rounds += 1;
+                            assert!(rounds < 12, "never written: {how:?} at {at}, busy {busy}, cut {cut}");
+                        }
+                        // And a death after the last round loses nothing.
+                        services.restart(Restart::Closed, 0);
+                        services.holds_every_page(&w, &places);
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 2 * 3 * 3 * 9 * 3, "every case run");
+    }
+
+    /// The model catches the hole this branch closes: the same rounds by
+    /// path, every request to whichever service is there and no error
+    /// owed, lose pages when the service dies holding.
+    #[test]
+    fn by_path_the_model_loses_pages_across_a_restart() {
+        let pairs = [(1, 1), (2, 2), (5, 3), (7, 4)];
+        let places = places_of(&pairs);
+        let mut lost = 0;
+        for at in 1..=5 {
+            let mut w = Waiting::new(8, SIZE, 1);
+            for &(p, n) in &pairs {
+                w.push(p * PAGE, &page(n));
+            }
+            let mut services = Services { at: Some((at, Restart::Kept, 0)), ..Services::default() };
+            services.files.push(Open::Live);
+            let cell = core::cell::RefCell::new(&mut services);
+            let _ = w.write_and_sync(
+                PAGE,
+                || true,
+                |at, bytes| {
+                    let mut s = cell.borrow_mut();
+                    s.files[0] = Open::Live;
+                    s.write(0, at, bytes)
+                },
+                || {
+                    let mut s = cell.borrow_mut();
+                    s.request()?;
+                    s.files[0] = Open::Live;
+                    let s = &mut *s;
+                    s.committed.append(&mut s.written);
+                    Ok(())
+                },
+                |error| *error == Fault::Gone,
+            );
+            if places.iter().any(|(&p, &n)| w.latest(p).map(|b| b[0]).or(services.committed.get(&p).copied()) != Some(n)) {
+                lost += 1;
+            }
+        }
+        assert!(lost > 0, "the model would not have shown the hole");
+    }
+
+    #[test]
+    fn a_round_keeps_its_file_and_lets_it_go_only_when_gone() {
+        let mut w = Waiting::new(8, SIZE, 1);
+        let mut services = Services::default();
+        let mut file = None;
+        // Nothing waiting: nothing opened.
+        assert_eq!(round_through(&mut w, &mut file, &mut services, || true), Ok(()));
+        assert_eq!((file, services.calls), (None, 0));
+        // Opened once, kept for the next round.
+        w.push(PAGE, &page(1));
+        assert_eq!(round_through(&mut w, &mut file, &mut services, || true), Ok(()));
+        assert_eq!(file, Some(0));
+        w.push(2 * PAGE, &page(2));
+        assert_eq!(round_through(&mut w, &mut file, &mut services, || true), Ok(()));
+        assert_eq!((file, services.files.len()), (Some(0), 1), "the same file");
+        // An open refused: the round's error, nothing written or kept.
+        let mut fresh = Services { busy: 1, ..Services::default() };
+        let mut none = None;
+        w.push(3 * PAGE, &page(3));
+        assert_eq!(round_through(&mut w, &mut none, &mut fresh, || true), Err(Fault::Busy));
+        assert_eq!((none, w.len(), fresh.written.len()), (None, 1, 0));
+        // A refusal (busy, a disk error, the error owed) keeps the file.
+        let mut owed = Services::default();
+        let mut file = None;
+        assert_eq!(round_through(&mut w, &mut file, &mut owed, || true), Ok(()));
+        w.push(4 * PAGE, &page(4));
+        owed.restart(Restart::Kept, 0);
+        owed.written.insert(99, 9);
+        owed.restart(Restart::Kept, 0);
+        assert_eq!(round_through(&mut w, &mut file, &mut owed, || true), Err(Fault::Disk), "the error owed, at the sync");
+        assert_eq!((file, w.len()), (Some(0), 1), "the file kept, the page waits");
+        assert_eq!(round_through(&mut w, &mut file, &mut owed, || true), Ok(()), "told once");
+        assert!(w.is_empty());
+        // No answer in time, at a write or the sync: the round kept, the
+        // file too (it is not known to be gone).
+        for late in [1, 2] {
+            w.push(6 * PAGE, &page(6));
+            assert_eq!(round_through(&mut w, &mut file, &mut owed, || true), Ok(()));
+            let before = file.expect("a file kept");
+            w.push(6 * PAGE, &page(7));
+            owed.late = Some(owed.calls + late);
+            assert_eq!(round_through(&mut w, &mut file, &mut owed, || true), Err(Fault::Late));
+            assert_eq!((file, w.len()), (Some(before), 1), "kept; the page waits");
+            owed.late = None;
+            assert_eq!(round_through(&mut w, &mut file, &mut owed, || true), Ok(()));
+            assert_eq!(owed.committed.get(&(6 * PAGE)), Some(&7));
+        }
+        // Gone at a write, or at the sync: let go, and the next round
+        // opens another.
+        for at_sync in [false, true] {
+            w.push(5 * PAGE, &page(5));
+            owed.restart(Restart::Closed, 0);
+            if at_sync {
+                // Closed after the write was answered.
+                owed.at = Some((owed.calls + 2, Restart::Closed, 0));
+                file = Some(owed.files.len());
+                owed.files.push(Open::Live);
+            }
+            assert_eq!(round_through(&mut w, &mut file, &mut owed, || true), Err(Fault::Gone));
+            assert_eq!((file, w.len()), (None, 1), "let go; the page waits");
+            owed.at = None;
+            assert_eq!(round_through(&mut w, &mut file, &mut owed, || true), Ok(()));
+            assert_eq!(file, Some(owed.files.len() - 1), "a new one");
+            assert!(w.is_empty());
+        }
+    }
+
+    /// Random pushes, drops, restarts of every kind at random requests,
+    /// and refusals, through `write_through`: no place's latest bytes are
+    /// ever lost, nor memory taken (swap-restart-1).
+    #[test]
+    fn against_restarting_file_services_no_page_is_lost() {
+        let mut seed = 0x51f1_5ee5_d00d_cafeu64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..300 {
+            let most = 1 + next(24) as usize;
+            let mut w = Waiting::new(most, SIZE, 1 + next(6) as usize);
+            let (p, d, r) = (w.pages.capacity(), w.data.capacity(), w.run.capacity());
+            let mut services = Services::default();
+            let mut file = None;
+            let mut model: BTreeMap<u64, u8> = BTreeMap::new();
+            let mut stamp = 0u8;
+            for _ in 0..200 {
+                match next(6) {
+                    0 | 1 if w.len() < most => {
+                        let at = next(12) * PAGE;
+                        stamp = stamp.wrapping_add(1);
+                        w.push(at, &page(stamp));
+                        model.insert(at, stamp);
+                    }
+                    2 => {
+                        let at = next(12) * PAGE;
+                        w.keep(|_, page| page.at != at);
+                        services.committed.remove(&at);
+                        services.written.remove(&at);
+                        model.remove(&at);
+                    }
+                    3 => {
+                        let how = [Restart::Kept, Restart::Closed, Restart::Replayed][next(3) as usize];
+                        services.restart(how, next(3) as u32);
+                    }
+                    _ => {
+                        let how = [Restart::Kept, Restart::Closed, Restart::Replayed][next(3) as usize];
+                        services.at = (next(2) == 0).then(|| (services.calls + 1 + next(6) as usize, how, next(3) as u32));
+                        services.refuse = (next(4) == 0).then(|| services.calls + 1 + next(6) as usize);
+                        services.late = (next(4) == 0).then(|| services.calls + 1 + next(6) as usize);
+                        let mut runs = next(5) as usize;
+                        let go_on = move || {
+                            runs = runs.wrapping_sub(1);
+                            runs != usize::MAX
+                        };
+                        let _ = round_through(&mut w, &mut file, &mut services, go_on);
+                        services.at = None;
+                        services.refuse = None;
+                        services.late = None;
+                    }
+                }
+                services.holds_every_page(&w, &model);
+                same_memory(&w, p, d, r);
+            }
+            // With no more faults, everything is written in the end.
+            services.busy = 0;
+            for _ in 0..4 {
+                let _ = round_through(&mut w, &mut file, &mut services, || true);
+            }
+            assert!(w.is_empty(), "left waiting with a working service");
+            services.restart(Restart::Closed, 0);
+            assert_eq!(services.committed.iter().filter(|(at, _)| model.contains_key(at)).count(), model.len());
+            services.holds_every_page(&w, &model);
         }
     }
 

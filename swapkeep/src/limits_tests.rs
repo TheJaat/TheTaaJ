@@ -184,6 +184,31 @@ fn a_passing_failure_is_tried_again_and_takes_pieces() {
     assert!(!disk.wants_timer() && disk.writes_now());
 }
 
+/// A sync refused after every write of its round was answered: the
+/// error a restarted file service owes the open file (swap-restart-1) is
+/// passing once, and a second before a round is written whole is the
+/// disk's.
+#[test]
+fn a_refused_sync_passes_once_until_a_round_is_written_whole() {
+    let mut disk = Disk::default();
+    assert_eq!(disk.sync_refused(), Wrote::Passing);
+    assert_eq!(disk.wrote(Wrote::Passing), Then { say_failing: true, ..Then::default() });
+    assert!(disk.takes_pieces() && !disk.refusing());
+    // Refused again: the disk.
+    assert_eq!(disk.sync_refused(), Wrote::Lasting);
+    assert_eq!(disk.sync_refused(), Wrote::Lasting, "and after");
+    // A round written whole: the next refusal passes once again.
+    disk.wrote(Wrote::All);
+    assert_eq!(disk.sync_refused(), Wrote::Passing);
+    // Other failures between do not forget the first refusal.
+    disk.wrote(Wrote::Passing);
+    disk.wrote(Wrote::Lasting);
+    assert_eq!(disk.sync_refused(), Wrote::Lasting);
+    // Nothing waiting any more (dropped, given back): forgotten too.
+    disk.nothing_waits(None);
+    assert_eq!(disk.sync_refused(), Wrote::Passing);
+}
+
 #[test]
 fn a_full_disk_gives_back_takes_no_piece_and_ends_when_written_or_freed() {
     let mut disk = Disk::default();

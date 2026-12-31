@@ -75,7 +75,7 @@ use alloc::vec::Vec;
 use crypto::{Chosen, Suite};
 use protocols::swap;
 use swapkeep::pending::Waiting;
-use taaj::files::{FileError, Files, ReadWindow, Status};
+use taaj::files::{open, File, FileError, Files, ReadWindow, Status};
 use taaj::{println, Handle};
 
 taaj::program!(main);
@@ -597,6 +597,14 @@ struct Keeper {
     /// again under the cap (`Kept::room`) - not for a give-back or a
     /// drop, which stay at half (mail 492).
     took: bool,
+    /// The file, open, that every round of writes and its sync go
+    /// through (swap-restart-1, `Waiting::write_through`): a file service
+    /// started again keeps it and owes it an error for the writes the
+    /// last one answered and never committed, or closes it - by path the
+    /// later writes and the sync reached the next service and passed.
+    /// Opened at the start; let go when the file service is found gone,
+    /// and opened again at the next round. None until then.
+    swap: Option<File>,
     /// Read-ahead (swap-readahead-1): a FILL's page and up to
     /// `swapkeep::AHEAD_MOST` after it, read in one READ_INTO_AT through
     /// `window` into `ahead`.
@@ -810,28 +818,49 @@ impl Keeper {
         let files = &self.files;
         let before = self.pending.len();
         let wrote = core::cell::Cell::new(self.wrote_this_turn);
+        let (write_failed, sync_failed) = (core::cell::Cell::new(false), core::cell::Cell::new(false));
         // Synced before the bytes are let go (write-batch-1;
         // `write_and_sync`), in each slice `until` allows (swap-margin-1
-        // round 2; joined in stack-batch-2).
-        let result = self.pending.write_and_sync(
+        // round 2; joined in stack-batch-2), the writes and the sync
+        // through one open file (swap-restart-1).
+        let result = self.pending.write_through(
             self.page_size,
+            &mut self.swap,
+            || files.open(FILE, open::READ | open::WRITE),
             || !wrote.get() || taaj::ticks() < until,
-            |at, run| {
+            |file, at, run| {
                 wrote.set(true);
-                files.write_from(FILE, at, run).map(|_| ())
+                file.write_at(at, run).map(|_| ()).inspect_err(|_| write_failed.set(true))
             },
-            || files.sync(FILE),
+            |file| file.sync().inspect_err(|_| sync_failed.set(true)),
             // The file service dead or not answering: what it had of this
             // round may have died with it, uncommitted - no sync, which
             // the next service would answer, and every page kept
             // (batch2-swap-fix-1).
             |error| matches!(error, FileError::Unreachable(_)),
+            // Its channel closed: the service that had it ended and the
+            // next did not keep it - let go, and another opened next
+            // round (swap-restart-1). Not for a timeout, nor a memory
+            // object that could not be made for a long write: the file
+            // is still there, and a write it took late stays ordered
+            // before the next on the same channel.
+            |error| matches!(error, FileError::Unreachable(taaj::Error::PeerClosed)),
         );
         self.wrote_this_turn = wrote.get();
         self.took |= self.pending.len() < before;
         let (wrote, error) = match result {
             Ok(()) => (swapkeep::disk::Wrote::All, None),
             Err(error) if may_pass(error) => (swapkeep::disk::Wrote::Passing, Some(error)),
+            // Every write taken and the sync refused: the error a file
+            // service started again owes the open file is passing once
+            // (`Disk::sync_refused`, swap-restart-1).
+            Err(error @ FileError::Refused(Status::DiskError)) if sync_failed.get() && !write_failed.get() => {
+                let judged = self.disk.sync_refused();
+                if judged == swapkeep::disk::Wrote::Passing {
+                    println!("[swapd] a sync was refused after its writes were taken - a file service started again says so of writes it lost: {} pages kept, written again", self.pending.len());
+                }
+                (judged, Some(error))
+            }
             Err(error) => (swapkeep::disk::Wrote::Lasting, Some(error)),
         };
         let then = self.disk.wrote(wrote);
@@ -984,6 +1013,10 @@ fn main() -> i64 {
         println!("[swapd] cannot make /{FILE}: no swap");
         return 2;
     }
+    // Written through this (swap-restart-1). Opened now, not at the
+    // first write: boot64's first `ps` sees the channel already, as its
+    // last does. Not opened now, it is at the first write.
+    let swap = files.open(FILE, open::READ | open::WRITE).ok();
     // The key (K183): no swap without one - pages are never written as
     // they are.
     let Some(sealer) = Sealer::new() else {
@@ -1029,6 +1062,7 @@ fn main() -> i64 {
         turn_until: 0,
         wrote_this_turn: false,
         took: false,
+        swap,
         ahead: Ahead { on: true, worked: false, buffer: vec![0u8; ((1 + swapkeep::AHEAD_MOST) * page_size) as usize], window: ahead_window(page_size), taken: 0 },
     };
     println!("[swapd] ready: memory swapped to /{FILE}, up to {} MiB, each page encrypted with a key made at boot", limit >> 20);
