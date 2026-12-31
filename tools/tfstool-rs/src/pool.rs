@@ -66,9 +66,25 @@ fn epoch_random(out: &mut [u8]) {
     random::fill(out).expect("the system's random bytes");
 }
 
+thread_local! {
+    /// `--force` (fs-pool-1, phase 3): a new image that holds something
+    /// else - a volume, another pool's member, a partition table - is
+    /// written over. Never on its own.
+    static FORCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether images that hold something else may be written over, this run.
+pub fn set_force(force: bool) {
+    FORCE.with(|f| f.set(force));
+}
+
+pub fn force() -> bool {
+    FORCE.with(|f| f.get())
+}
+
 /// The options a pool is assembled or made with.
 pub fn options(degraded: bool) -> Options {
-    Options { degraded, pool: None, random: epoch_random }
+    Options { degraded, pool: None, random: epoch_random, overwrite: force() }
 }
 
 /// The pool on the member images `names`, assembled (part 2's mount,

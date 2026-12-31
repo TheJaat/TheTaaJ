@@ -138,6 +138,8 @@ usage: tfstool [--key-file FILE] <command> ...   FILE: the 32-byte key of an enc
                                            a new group (or the EMPTY one finished, given its images)
        tfstool pool scrub <pool>           every block read on every side, mended; a resilver finished
        tfstool pool import --only <member>... <pool>   a split brain settled: the others overwritten
+                                           [--force] before the command: a new image that holds a volume,
+                                           another pool's member or a partition table written over
        tfstool damage <pool> --member <member> <name>   a byte of one side's copy of the file's inode
        tfstool copies <image> --off        the copies of the metadata dropped
        tfstool gpt   <disk> <image> [esp]
@@ -175,10 +177,17 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
     // A pool mounted with an ONLINE member missing (fs-pool-1): only when
     // asked, each run; and in any place among the global options.
     DEGRADED.with(|d| d.set(false));
+    tfstool::pool::set_force(false);
     let mut args = args;
-    while let ["--degraded", rest @ ..] = args {
-        DEGRADED.with(|d| d.set(true));
-        args = rest;
+    loop {
+        match args {
+            ["--degraded", ..] => DEGRADED.with(|d| d.set(true)),
+            // A new image holding something else written over (fs-pool-1,
+            // phase 3): only when asked, each run.
+            ["--force", ..] => tfstool::pool::set_force(true),
+            _ => break,
+        }
+        args = &args[1..];
     }
     let args = match args {
         ["--key-file", path, rest @ ..] => {
@@ -195,9 +204,13 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
         _ => args,
     };
     let mut args = args;
-    while let ["--degraded", rest @ ..] = args {
-        DEGRADED.with(|d| d.set(true));
-        args = rest;
+    loop {
+        match args {
+            ["--degraded", ..] => DEGRADED.with(|d| d.set(true)),
+            ["--force", ..] => tfstool::pool::set_force(true),
+            _ => break,
+        }
+        args = &args[1..];
     }
     match args {
         ["mkfs", image, options @ ..] if options.first().is_none_or(|o| o.starts_with("--")) => {
@@ -1405,6 +1418,14 @@ fn pool_convert(image: &str, new: &str) -> Result<ExitCode, String> {
             return Err(format!("pool attach: {image} holds its volume in a partition: not made a pool here"));
         }
     }
+    // NEW checked before anything is written, the volume id included: one
+    // that holds something else is written over only with --force.
+    if !tfstool::pool::force() {
+        let mut device = tfstool::pool::open_new(new, &[image.to_string()])?;
+        if let Some(what) = taajfs::pool::foreign_contents(&mut device, &[0; 16]).map_err(|e| format!("pool attach: {new}: {e}"))? {
+            return Err(format!("pool attach: {new} holds {what}: not written over without --force"));
+        }
+    }
     let reproducible = mode().reproducible();
     let mut v = open(image)?;
     if v.superblock().copies() {
@@ -2275,7 +2296,11 @@ mod pool_tests {
         assert_eq!(run(&["put", &out.0, "f", &file.0]).unwrap(), ExitCode::SUCCESS);
         assert_eq!(get(&out.0, "f"), data);
         assert_eq!(run(&["fsck", &out.0]).unwrap(), ExitCode::SUCCESS);
-        assert_eq!(run(&["mkpool", &out.0, "--mirror", &images[0].0, &images[1].0, "--mirror", &images[2].0, &images[3].0, "--blocks", "500"]).unwrap(), ExitCode::SUCCESS);
+        // The images hold the stripe now: a new pool on them refused,
+        // naming it, unless --force.
+        let why = run(&["mkpool", &out.0, "--mirror", &images[0].0, &images[1].0, "--mirror", &images[2].0, &images[3].0, "--blocks", "500"]).unwrap_err();
+        assert!(why.contains("a member of another pool") && why.contains("--force"), "{why}");
+        assert_eq!(run(&["--force", "mkpool", &out.0, "--mirror", &images[0].0, &images[1].0, "--mirror", &images[2].0, &images[3].0, "--blocks", "500"]).unwrap(), ExitCode::SUCCESS);
         // --blocks caps C: (500 - 2) / 2 = 249, down to 64's: 192.
         assert_eq!(open(&out.0).unwrap().superblock().total_blocks, 2 + 2 * 192);
         assert_eq!(run(&["put", &out.0, "f", &file.0]).unwrap(), ExitCode::SUCCESS);
@@ -2443,6 +2468,35 @@ mod pool_tests {
         DEGRADED.with(|d| d.set(true));
         assert_eq!(get(&format!("pool:{}", b.0), "w"), b"A's world");
         DEGRADED.with(|d| d.set(false));
+    }
+
+    #[test]
+    fn a_new_image_holding_a_volume_is_refused_unless_forced() {
+        DEGRADED.with(|d| d.set(false));
+        let (a, b) = (member("f-a", 1024), member("f-b", 1024));
+        let out = scratch("f.pool");
+        assert_eq!(run(&["mkpool", &out.0, "--mirror", &a.0, &b.0]).unwrap(), ExitCode::SUCCESS);
+        let plain = scratch("f-plain");
+        run(&["mkfs", &plain.0, "1024"]).unwrap();
+        let file = scratch("f-file");
+        fs::write(&file.0, b"precious").unwrap();
+        run(&["put", &plain.0, "precious", &file.0]).unwrap();
+        let before = fs::read(&plain.0).unwrap();
+        for words in [vec!["pool", "attach", &out.0, &a.0, &plain.0], vec!["pool", "replace", &out.0, &b.0, &plain.0], vec!["pool", "add", &out.0, &plain.0]] {
+            let why = run(&words).unwrap_err();
+            assert!(why.contains("a TaajFS volume") && why.contains("--force"), "{words:?}: {why}");
+            assert_eq!(fs::read(&plain.0).unwrap(), before, "{words:?}: written");
+            assert!(!fs::read_to_string(&out.0).unwrap().contains("f-plain"), "{words:?}: named in the pool file");
+        }
+        // A volume on one image made a mirror: NEW checked before anything.
+        let single = scratch("f-single");
+        run(&["mkfs", &single.0, "1024"]).unwrap();
+        let single_before = fs::read(&single.0).unwrap();
+        let why = run(&["pool", "attach", &single.0, &plain.0]).unwrap_err();
+        assert!(why.contains("a TaajFS volume"), "{why}");
+        assert_eq!(fs::read(&single.0).unwrap(), single_before, "the volume changed by a refused attach");
+        assert_eq!(run(&["--force", "pool", "attach", &out.0, &a.0, &plain.0]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run(&["fsck", &out.0]).unwrap(), ExitCode::SUCCESS);
     }
 
     #[test]

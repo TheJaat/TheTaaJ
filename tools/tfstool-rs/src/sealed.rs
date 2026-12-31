@@ -341,6 +341,9 @@ impl BlockDevice for Disk {
     fn resilver_done(&mut self, stamp: u64) -> bool {
         each!(self, d => d.resilver_done(stamp))
     }
+    fn pool_staged(&mut self, apply: bool) -> Result<Option<(u64, bool)>, String> {
+        each!(self, d => d.pool_staged(apply))
+    }
     fn makes_pool(&self) -> bool {
         each!(self, d => d.makes_pool())
     }
