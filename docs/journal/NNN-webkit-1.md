@@ -271,6 +271,21 @@ From the last review rounds:
 
 Fontconfig 2.19's fccache.c uses `timercmp`, which `sys/time.h` lacked. The header now has timerisset, timerclear, timercmp, timeradd and timersub, as glibc and musl define them. clib checks each: the comparison in the same second and across seconds with every operator, a carry, a borrow, and a result below zero. boot64-test (clib 1118 checks) and conformance64-test passed. One independent review found nothing blocking.
 
+### DejaVu Sans Mono's four faces, whole, in /fonts/mono
+
+WebKit's monospace comes through Fontconfig, and /fonts had only the
+terminal's faces of DejaVu Sans Mono: the regular one is built into the
+kernel's image, and the bold and oblique ones on the disk are cut to
+the terminal's characters. So Fontconfig gave monospace the cut Bold.
+fonts/mono now holds the four faces whole, as Ubuntu's fonts-dejavu-mono
+2.37-8build1 ships them (each file's MD5 the package's own; SHA-256 in
+fonts/README.txt), with DejaVu's licence. tools/put-fonts.sh puts them
+in /fonts/mono, a directory of its own like /fonts/sans and
+/fonts/serif, so the terminal and the toolkit, which read only /fonts'
+own files, are unchanged. 1.2 MB: on the 24 MiB NetSurf disk the fonts
+now take 2408 of its 6144 blocks (tfstool fsck), and the languages disk
+keeps about 1600 of its 12288 free.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.

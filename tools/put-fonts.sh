@@ -25,10 +25,13 @@ done
 # /fonts/sans and DejaVu Serif and Serif Bold in /fonts/serif, whole, as
 # fonts-dejavu-core and fonts-dejavu-extra 2.37 ship them
 # (fonts/README.txt) - for programs that ask for a family, NetSurf
-# first (libc's taaj_fonts_load_family). In directories of their own,
-# so that the terminal and the toolkit, which look only at /fonts' own
-# files, are not changed by them. DejaVu's licence goes with each.
-for family in sans serif; do
+# first (libc's taaj_fonts_load_family). DejaVu Sans Mono's four faces,
+# whole, in /fonts/mono (webkit-1: WebKit's monospace, through
+# Fontconfig; the terminal's own faces at the top of /fonts are cut to
+# its characters). In directories of their own, so that the terminal
+# and the toolkit, which look only at /fonts' own files, are not changed
+# by them. DejaVu's licence goes with each.
+for family in sans serif mono; do
     "$TFSTOOL" mkdir "$DISK" "fonts/$family" > /dev/null 2>&1
     for font in "$HERE"/fonts/"$family"/*.ttf; do
         name=$(basename "$font")
@@ -62,4 +65,4 @@ for file in unihan.imedict LICENSE-unicode ipadic.imewords LICENSE-ipadic; do
     "$TFSTOOL" rm "$DISK" "fonts/ime/$file" > /dev/null 2>&1
     "$TFSTOOL" put "$DISK" "fonts/ime/$file" "$from" > /dev/null || { echo "put-fonts: cannot put $file on $DISK"; exit 1; }
 done
-echo "put-fonts: $count fonts in /fonts (/fonts/sans and /fonts/serif with them), the input methods' dictionary in /fonts/ime"
+echo "put-fonts: $count fonts in /fonts (/fonts/sans, /fonts/serif and /fonts/mono with them), the input methods' dictionary in /fonts/ime"

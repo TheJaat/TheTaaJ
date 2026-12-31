@@ -89,5 +89,23 @@ directory with them. Their SHA-256:
   serif/DejaVuSerif-Bold.ttf      356668 bytes, from fonts-dejavu-core
       3f704f75238454f68a8202e5098cb0687887480dd63d3dc20b34bdbdfa9d9f3f
 
+DejaVu Sans Mono's four faces (webkit-1) - fonts/mono/*.ttf, 1.2 MB, put
+by tools/put-fonts.sh in /fonts/mono: whole and unchanged, for WebKit's
+monospace through Fontconfig (ports/fontconfig/fonts.conf; the
+terminal's faces at the top of /fonts are cut to its characters, and
+Fontconfig is told to pass them over). Copied from Ubuntu's
+fonts-dejavu-mono 2.37-8build1 (/usr/share/fonts/truetype/dejavu), each
+file's MD5 the one the package's own list gives. Licence:
+LICENSE-DejaVu.txt, put in the directory with them. Their SHA-256:
+
+  mono/DejaVuSansMono.ttf             343140 bytes
+      a54dca07c76d6289e717e75e0a58c0128f6d7269ef3faf76417c9d7d3bba37ab
+  mono/DejaVuSansMono-Bold.ttf        334268 bytes
+      2d67eed9b325ee2e69f906ce4f3f6264d5105230a13352c8494daad4f17b12c8
+  mono/DejaVuSansMono-Oblique.ttf     253448 bytes
+      a033f17e7e42934146337ab2858f7bae5e10c59708d810f1fca0bc81dd543cae
+  mono/DejaVuSansMono-BoldOblique.ttf 254960 bytes
+      3e19ce950e77f59d5d3607c4a4ed6a5152933f88937a4e0e7586ee5d5319aa5c
+
 DejaVu Serif's italic faces are left out (they are fonts-dejavu-extra's
 too, 0.7 MB): its italic is made from the regular and bold faces.
