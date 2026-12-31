@@ -1121,7 +1121,7 @@ fn unlisted(disk: &Disk, id: [u8; 16], side: u16, state: MemberState, raise: u64
     for index in [SUPER_A, SUPER_B] {
         let block = copy.medium(index);
         let Some((mut sb, mut label)) = parse_slot(&block) else { continue };
-        label.config.members.push(MemberEntry { id, since: sb.generation + raise, blocks: 640, group: 0, column: 0, side, state });
+        label.config.members.push(MemberEntry { id, since: sb.generation + raise, blocks: 640, group: 0, column: 0, side, state, replaced: false });
         label.member = id;
         if raise > 0 {
             label.previous = sb.generation;
@@ -1902,4 +1902,1295 @@ fn a_member_being_rebuilt_is_no_source_of_an_older_slot_of_its_own() {
     let after = disks_of(v);
     // A alone, even degraded: its older slot is no tree to mount.
     assert!(try_mount(vec![after[0].clone()], true).is_err());
+}
+
+// ---- phase 2b: scrub, resilver, the members' changes ----------------------
+
+type CachedVolume = Volume<crate::Cache<Pool<Disk>>>;
+
+fn new_id(n: u8) -> [u8; 16] {
+    let mut id = *b"new-member-00000";
+    id[15] = n;
+    id
+}
+
+fn pool_config(v: &CachedVolume) -> Config {
+    v.device().device().config().clone()
+}
+
+fn state_by(config: &Config, id: &[u8; 16]) -> Option<MemberState> {
+    config.member(id).map(|i| config.members[i].state)
+}
+
+/// Walks until no member is being rebuilt (each walk that waits run
+/// again), at most `walks`: the last walk.
+fn resilver<D: BlockDevice>(v: &mut Volume<D>, walks: usize) -> crate::Scrub {
+    for _ in 0..walks {
+        let scrub = v.scrub_whole().unwrap();
+        if v.device().resilver_stamp().is_none() {
+            return scrub;
+        }
+    }
+    panic!("still being rebuilt after {walks} walks");
+}
+
+/// The disks as a volume on them sees them: every file named read whole.
+fn files_of(v: &mut CachedVolume, names: &[(&str, Vec<u8>)], said: &str) {
+    for (name, data) in names {
+        assert_eq!(&contents(v, name), data, "{said}: {name}");
+    }
+}
+
+/// A mirror of two cached, with a few files - data in index blocks too.
+fn mirror_with_files() -> (CachedVolume, Vec<(&'static str, Vec<u8>)>) {
+    let mut v = mount_cached(made(MIRROR2, 1024), false).unwrap();
+    let files = vec![("small", b"small file".to_vec()), ("big", pattern(60 * BLOCK_SIZE + 5, 7)), ("mid", pattern(9 * BLOCK_SIZE, 3))];
+    v.make_directory("dir").unwrap();
+    for (name, data) in &files {
+        v.put(name, data).unwrap();
+    }
+    v.put("dir/inner", b"inside").unwrap();
+    (v, files)
+}
+
+/// Blocks in use by the tree (from `check`), as logical numbers past the
+/// slots.
+fn reached<D: BlockDevice>(device: &mut D) -> Vec<u64> {
+    let report = crate::check::check(device).unwrap();
+    (FIRST_DATA..report.total).filter(|&n| report.reached.get(n) == Some(true)).collect()
+}
+
+#[test]
+fn a_scrub_on_a_pool_mends_bit_rot_on_each_side_and_a_second_finds_nothing() {
+    for shape in [MIRROR2, RAID10, MIRROR3] {
+        let mut v = mount_cached(made(shape, 1024), false).unwrap();
+        let data = pattern(70 * BLOCK_SIZE, 9);
+        v.put("f", &data).unwrap();
+        v.make_directory("d").unwrap();
+        v.put("d/g", b"in a directory").unwrap();
+        // A copy's worth of the map and the tree's blocks, data and all.
+        let used = reached(&mut *v.device_mut());
+        v.device_mut().cache_drop();
+        let sides = usize::from(shape.sides);
+        let mut rotted = 0;
+        {
+            let pool = v.device_mut().device_mut();
+            for (n, &logical) in used.iter().enumerate() {
+                let piece = pool.locate(logical, 1).unwrap();
+                let members: Vec<usize> = pool.column(piece.group, piece.column).collect();
+                // Each block bad on one side, the sides taking turns.
+                let side = members[n % sides];
+                let d = pool.device_of[side].unwrap();
+                pool.members[d].device.rot(piece.offset);
+                rotted += 1;
+            }
+        }
+        let scrub = v.scrub_whole().unwrap();
+        let counts = scrub.counts();
+        assert_eq!((counts.mended, counts.lost, counts.errors), (rotted, 0, 0), "{shape:?}: {counts:?}");
+        assert!(!scrub.waits() && !scrub.resilvered());
+        let again = v.scrub_whole().unwrap().counts();
+        assert_eq!((again.mended, again.lost), (0, 0), "{shape:?}: a second scrub");
+        assert_eq!(again.pairs, counts.pairs, "{shape:?}: every block visited each time");
+        assert_eq!(contents(&mut v, "f"), data);
+        // Every side whole now: each alone mounts and reads it all.
+        if sides >= 2 {
+            let disks = cached_disks(v);
+            for side in 0..sides {
+                let alone: Vec<Disk> = disks.iter().enumerate().filter(|(n, _)| n % sides == side).map(|(_, d)| d.clone()).collect();
+                let mut alone = mount_cached(alone, true).unwrap();
+                assert_eq!(contents(&mut alone, "f"), data, "{shape:?}: side {side} alone");
+                clean(&mut alone.into_device(), "a side alone after the scrub");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_scrub_visits_every_block_the_tree_and_the_map_use_and_no_other() {
+    let (mut v, _) = mirror_with_files();
+    v.snapshot("snap").unwrap();
+    v.put("after-snap", &pattern(3 * BLOCK_SIZE, 1)).unwrap();
+    let in_use = crate::check::check(&mut *v.device_mut()).unwrap().in_use;
+    let scrub = v.scrub_whole().unwrap();
+    // The tree's blocks (data and snapshots included) and the map's own,
+    // the slots left out: each scrubbed once.
+    assert_eq!(scrub.counts().pairs, in_use - 2, "{:?}", scrub.counts());
+}
+
+#[test]
+fn the_same_block_bad_on_every_side_is_lost_never_mended_from_garbage() {
+    let (mut v, _) = mirror_with_files();
+    let file = v.lookup("mid").unwrap();
+    let inode = v.read_inode((file.inode, file.check)).unwrap();
+    let data_block = inode.blocks[2];
+    v.device_mut().cache_drop();
+    let offset = data_block - 2 + START;
+    for m in &mut v.device_mut().device_mut().members {
+        m.device.rot(offset);
+    }
+    let scrub = v.scrub_whole().unwrap();
+    assert_eq!((scrub.counts().lost, scrub.counts().mended), (1, 0));
+    assert!(matches!(v.read_all(&file), Err(Error::Checksum(_))));
+}
+
+#[test]
+fn a_device_error_in_a_scrub_is_never_damage() {
+    let (mut v, files) = mirror_with_files();
+    let file = v.lookup("mid").unwrap();
+    let inode = v.read_inode((file.inode, file.check)).unwrap();
+    let offset = inode.blocks[1] - 2 + START;
+    v.device_mut().cache_drop();
+    // Side 0 does not read it: side 1's bytes written over it.
+    v.device_mut().device_mut().members[0].device.bad_reads.insert(offset);
+    let scrub = v.scrub_whole().unwrap();
+    assert_eq!((scrub.counts().mended, scrub.counts().lost, scrub.counts().errors), (1, 0, 0), "{:?}", scrub.counts());
+    // Neither side reads it: an error, not a loss.
+    v.device_mut().device_mut().members[1].device.bad_reads.insert(offset);
+    let scrub = v.scrub_whole().unwrap();
+    assert_eq!((scrub.counts().lost, scrub.counts().errors), (0, 1), "{:?}", scrub.counts());
+    for m in &mut v.device_mut().device_mut().members {
+        m.device.bad_reads.clear();
+    }
+    v.device_mut().cache_drop();
+    files_of(&mut v, &files, "after the errors");
+}
+
+#[test]
+fn a_block_whose_crc_is_zero_is_scrubbed_byte_for_byte_and_resilvered() {
+    let zero = crc_zero_block(5);
+    let mut data = pattern(3 * BLOCK_SIZE, 2);
+    data[BLOCK_SIZE..2 * BLOCK_SIZE].copy_from_slice(&zero);
+    let mut v = mount_cached(made(MIRROR2, 640), false).unwrap();
+    v.put("z", &data).unwrap();
+    let file = v.lookup("z").unwrap();
+    let inode = v.read_inode((file.inode, file.check)).unwrap();
+    assert_eq!(inode.checks[1], 0, "stored with a check of 0");
+    let offset = inode.blocks[1] - 2 + START;
+    // Sides equal: nothing.
+    let scrub = v.scrub_whole().unwrap();
+    assert_eq!((scrub.counts().unknown, scrub.counts().mended), (0, 0));
+    // Sides differ: unknown, and neither written.
+    v.device_mut().cache_drop();
+    v.device_mut().device_mut().members[1].device.rot(offset);
+    let rotten = v.device_mut().device_mut().members[1].device.medium(offset);
+    let scrub = v.scrub_whole().unwrap();
+    assert_eq!((scrub.counts().unknown, scrub.counts().mended), (1, 0));
+    assert_eq!(v.device_mut().device_mut().members[1].device.medium(offset), rotten);
+    // Resilvered: a new side gets a good side's bytes.
+    let disk = Disk::new(640);
+    v.pool_change(|c| c.device_mut().attach(&member_id(0), disk, new_id(1))).unwrap();
+    let scrub = resilver(&mut v, 3);
+    assert!(scrub.resilvered());
+    let pool = v.device_mut().device_mut();
+    let d = pool.members.iter().position(|m| m.id == new_id(1)).unwrap();
+    assert_eq!(pool.members[d].device.medium(offset)[..], zero[..]);
+}
+
+#[test]
+fn a_replace_resilvers_the_new_member_and_removes_the_old() {
+    let (mut v, files) = mirror_with_files();
+    let new = Disk::new(1100);
+    v.pool_change(|c| c.device_mut().replace(&member_id(1), new, new_id(1))).unwrap();
+    let config = pool_config(&v);
+    assert_eq!(state_by(&config, &member_id(1)), Some(MemberState::Outgoing));
+    assert_eq!(state_by(&config, &new_id(1)), Some(MemberState::Resilvering));
+    v.put("during", b"written to all three").unwrap();
+    let scrub = resilver(&mut v, 3);
+    assert!(scrub.resilvered());
+    let config = pool_config(&v);
+    assert_eq!(state_by(&config, &member_id(1)), None, "OLD removed");
+    assert_eq!(state_by(&config, &new_id(1)), Some(MemberState::Online));
+    // OLD's slots are kept until the next commit is acknowledged (a copy
+    // of P_G, should that commit's slot tear everywhere); then cleared.
+    assert!(v.device().device().clears_waiting());
+    v.put("next", b"commit").unwrap();
+    let disks = cached_disks(v);
+    // OLD's slots cleared: no former member left to report.
+    assert!(parse_slot(&disks[1].medium(SUPER_A)).is_none() && parse_slot(&disks[1].medium(SUPER_B)).is_none());
+    // NEW alone holds everything.
+    let mut alone = mount_cached(vec![disks[2].clone()], true).unwrap();
+    files_of(&mut alone, &files, "NEW alone");
+    assert_eq!(contents(&mut alone, "during"), b"written to all three");
+    clean(&mut alone.into_device(), "NEW alone");
+    // Both: a scrub mends nothing.
+    let mut v = mount_cached(vec![disks[0].clone(), disks[2].clone()], false).unwrap();
+    let again = v.scrub_whole().unwrap();
+    assert_eq!((again.counts().mended, again.counts().lost), (0, 0));
+}
+
+#[test]
+fn a_replace_of_a_member_gone_names_it_and_removes_it_with_the_resilver() {
+    let (v, files) = mirror_with_files();
+    let disks = cached_disks(v);
+    // B gone: the pool mounted degraded marks it MISSING.
+    let mut v = mount_cached(vec![disks[0].clone()], true).unwrap();
+    v.put("alone", b"a").unwrap();
+    assert_eq!(state_by(&pool_config(&v), &member_id(1)), Some(MemberState::Missing));
+    v.pool_change(|c| c.device_mut().replace(&member_id(1), Disk::new(1024), new_id(1))).unwrap();
+    let config = pool_config(&v);
+    let old = config.member(&member_id(1)).unwrap();
+    assert!(config.members[old].replaced, "OLD marked as the one NEW replaces");
+    assert!(resilver(&mut v, 3).resilvered());
+    assert_eq!(state_by(&pool_config(&v), &member_id(1)), None);
+    let disks = cached_disks(v);
+    let mut alone = mount_cached(vec![disks[1].clone()], true).unwrap();
+    files_of(&mut alone, &files, "NEW alone");
+}
+
+#[test]
+fn a_replace_after_changes_written_back_early_to_the_old_sides_reaches_new() {
+    // A cache so small the held changes are written back before the
+    // replace: to A and B only. The replace commits them first.
+    let pool = Pool::assemble(made(MIRROR2, 1024), options(false)).unwrap();
+    let mut v = Volume::mount(crate::Cache::new(pool, 8)).unwrap();
+    v.hold();
+    let mut files = Vec::new();
+    for n in 0..6u8 {
+        let name = ["h0", "h1", "h2", "h3", "h4", "h5"][usize::from(n)];
+        let data = pattern(5 * BLOCK_SIZE + usize::from(n), n);
+        v.put(name, &data).unwrap();
+        files.push((name, data));
+    }
+    let writes_before = v.device().device().members[0].counts.writes;
+    assert!(writes_before > 0, "written back early");
+    v.pool_change(|c| c.device_mut().replace(&member_id(1), Disk::new(1024), new_id(1))).unwrap();
+    v.commit_held().unwrap();
+    assert!(resilver(&mut v, 3).resilvered());
+    let disks: Vec<Disk> = v.into_device().into_device().into_devices();
+    let mut alone = mount_cached(vec![disks[2].clone()], true).unwrap();
+    files_of(&mut alone, &files, "NEW alone");
+    clean(&mut alone.into_device(), "NEW alone");
+}
+
+#[test]
+fn a_read_error_on_the_only_source_keeps_the_target_resilvering_and_old() {
+    let (mut v, files) = mirror_with_files();
+    v.pool_change(|c| c.device_mut().replace(&member_id(1), Disk::new(1024), new_id(1))).unwrap();
+    let file = v.lookup("big").unwrap();
+    let inode = v.read_inode((file.inode, file.check)).unwrap();
+    // A block in use, half way through the tree: both sources fail to
+    // read it.
+    let offset = {
+        let used = reached(&mut *v.device_mut());
+        used[used.len() / 2] - 2 + START
+    };
+    let _ = inode;
+    v.device_mut().cache_drop();
+    for d in 0..2 {
+        v.device_mut().device_mut().members[d].device.bad_reads.insert(offset);
+    }
+    let scrub = v.scrub_whole().unwrap();
+    assert!(scrub.waits() && !scrub.resilvered(), "{:?}", scrub.counts());
+    let config = pool_config(&v);
+    assert_eq!(state_by(&config, &new_id(1)), Some(MemberState::Resilvering));
+    assert_eq!(state_by(&config, &member_id(1)), Some(MemberState::Outgoing));
+    // The error gone: the walk run again finishes it.
+    for d in 0..2 {
+        v.device_mut().device_mut().members[d].device.bad_reads.clear();
+    }
+    assert!(resilver(&mut v, 3).resilvered());
+    let disks = cached_disks(v);
+    let mut alone = mount_cached(vec![disks[2].clone()], true).unwrap();
+    files_of(&mut alone, &files, "NEW alone");
+}
+
+#[test]
+fn a_member_made_resilvering_during_a_walk_restarts_it_from_nothing() {
+    // A replace during another target's resilver.
+    let (mut v, files) = mirror_with_files();
+    v.pool_change(|c| c.device_mut().attach(&member_id(0), Disk::new(1024), new_id(1))).unwrap();
+    let mut scrub = v.scrub_start().unwrap();
+    for _ in 0..3 {
+        assert!(!v.scrub_step(&mut scrub, 4).unwrap());
+    }
+    v.pool_change(|c| c.device_mut().replace(&member_id(1), Disk::new(1024), new_id(2))).unwrap();
+    while !v.scrub_step(&mut scrub, 64).unwrap() {}
+    assert!(scrub.resilvered(), "{:?}", scrub.counts());
+    let config = pool_config(&v);
+    assert_eq!(config.members.len(), 3);
+    assert!([member_id(0), new_id(1), new_id(2)].iter().all(|id| state_by(&config, id) == Some(MemberState::Online)));
+    // An attach during a data scrub.
+    let mut scrub = v.scrub_start().unwrap();
+    for _ in 0..3 {
+        assert!(!v.scrub_step(&mut scrub, 4).unwrap());
+    }
+    v.pool_change(|c| c.device_mut().attach(&member_id(0), Disk::new(1024), new_id(3))).unwrap();
+    while !v.scrub_step(&mut scrub, 64).unwrap() {}
+    assert!(scrub.resilvered());
+    assert_eq!(state_by(&pool_config(&v), &new_id(3)), Some(MemberState::Online));
+    let again = v.scrub_whole().unwrap();
+    assert_eq!((again.counts().mended, again.counts().lost), (0, 0));
+    // Each new side alone holds it all.
+    let disks = cached_disks(v);
+    for n in [2, 3, 4] {
+        let mut alone = mount_cached(vec![disks[n].clone()], true).unwrap();
+        files_of(&mut alone, &files, &format!("device {n} alone"));
+    }
+}
+
+#[test]
+fn attach_and_detach_keep_a_column_whole_and_clear_what_leaves() {
+    let (mut v, files) = mirror_with_files();
+    // Too small: refused, nothing written.
+    let generation = v.superblock().generation;
+    assert!(v.pool_change(|c| c.device_mut().attach(&member_id(0), Disk::new(300), new_id(1))).unwrap_err().contains("blocks"));
+    assert_eq!(v.superblock().generation, generation);
+    v.pool_change(|c| c.device_mut().attach(&member_id(0), Disk::new(1024), new_id(1))).unwrap();
+    // A side being rebuilt is no ONLINE side: B is still needed by A? No -
+    // A keeps... detach A and B would leave only the target: refused.
+    v.pool_change(|c| c.device_mut().detach(&member_id(0))).unwrap();
+    assert!(v.pool_change(|c| c.device_mut().detach(&member_id(1))).unwrap_err().contains("no other ONLINE"));
+    assert!(resilver(&mut v, 3).resilvered());
+    v.pool_change(|c| c.device_mut().detach(&member_id(1))).unwrap();
+    let config = pool_config(&v);
+    assert_eq!(config.members.len(), 1);
+    v.put("next", b"clears what left").unwrap();
+    let disks = cached_disks(v);
+    for gone in [0, 1] {
+        assert!(parse_slot(&disks[gone].medium(SUPER_A)).is_none() && parse_slot(&disks[gone].medium(SUPER_B)).is_none(), "device {gone} cleared");
+    }
+    let mut v = mount_cached(vec![disks[2].clone()], false).unwrap();
+    files_of(&mut v, &files, "the last side");
+    // The detached devices given too: no pool slot, left out.
+    let v = mount_cached(disks.clone(), false).unwrap();
+    assert!(v.device().device().notes().iter().any(|n| n.contains("hold no slot")));
+}
+
+#[test]
+fn offline_and_online_take_a_side_out_and_back_through_a_resilver() {
+    let (mut v, files) = mirror_with_files();
+    v.pool_change(|c| c.device_mut().offline(&member_id(1))).unwrap();
+    assert!(v.pool_change(|c| c.device_mut().offline(&member_id(0))).unwrap_err().contains("no other ONLINE"));
+    v.put("while-offline", b"only on A").unwrap();
+    let disks = cached_disks(v);
+    // OFFLINE stays so across mounts, present or not, and needs no
+    // `degraded`.
+    let mut v = mount_cached(disks.clone(), false).unwrap();
+    v.put("again", b"x").unwrap();
+    assert_eq!(state_by(&pool_config(&v), &member_id(1)), Some(MemberState::Offline));
+    let floor = v.device().device().floor;
+    v.pool_change(|c| c.device_mut().online(&member_id(1), false)).unwrap();
+    assert!(v.device().device().floor >= floor);
+    assert_eq!(state_by(&pool_config(&v), &member_id(1)), Some(MemberState::Resilvering));
+    assert!(resilver(&mut v, 3).resilvered());
+    assert_eq!(state_by(&pool_config(&v), &member_id(1)), Some(MemberState::Online));
+    let disks = cached_disks(v);
+    let mut alone = mount_cached(vec![disks[1].clone()], true).unwrap();
+    files_of(&mut alone, &files, "B alone");
+    assert_eq!(contents(&mut alone, "while-offline"), b"only on A");
+}
+
+#[test]
+fn a_faulted_member_stays_faulted_at_every_mount_until_online() {
+    let (mut v, _) = mirror_with_files();
+    v.device_mut().device_mut().members[1].device.fail_from = Some(0);
+    v.put("x", b"B fails").unwrap();
+    let disks: Vec<Disk> = cached_disks(v).into_iter().map(Disk::fresh).collect();
+    let mut v = mount_cached(disks, false).unwrap();
+    v.put("y", b"B present, FAULTED").unwrap();
+    assert_eq!(state_by(&pool_config(&v), &member_id(1)), Some(MemberState::Faulted));
+    v.pool_change(|c| c.device_mut().online(&member_id(1), false)).unwrap();
+    assert!(resilver(&mut v, 3).resilvered());
+    assert_eq!(state_by(&pool_config(&v), &member_id(1)), Some(MemberState::Online));
+    let again = v.scrub_whole().unwrap();
+    assert_eq!((again.counts().mended, again.counts().lost), (0, 0));
+}
+
+#[test]
+fn a_split_brain_is_settled_by_import_only_the_others_taken_as_new_disks() {
+    let (v, _) = mirror_with_files();
+    let disks = cached_disks(v);
+    let mut a = mount_cached(vec![disks[0].clone()], true).unwrap();
+    a.put("side", b"A's world").unwrap();
+    let mut b = mount_cached(vec![disks[1].clone()], true).unwrap();
+    b.put("side", b"B's world").unwrap();
+    let both = vec![cached_disks(a).remove(0), cached_disks(b).remove(0)];
+    let why = match mount_cached(both.clone(), false) {
+        Ok(_) => panic!("mounted a split brain"),
+        Err(why) => why,
+    };
+    assert!(why.contains("split brain"), "{why}");
+    // A chosen: B overwritten.
+    let pool = Pool::import_only(both, options(false), &[member_id(0)]).unwrap();
+    let mut v = Volume::mount(cached(pool)).unwrap();
+    assert_eq!(contents(&mut v, "side"), b"A's world");
+    v.put("settled", b"y").unwrap();
+    assert_eq!(state_by(&pool_config(&v), &member_id(1)), Some(MemberState::Resilvering));
+    assert!(resilver(&mut v, 3).resilvered());
+    let disks = cached_disks(v);
+    let mut v = mount_cached(disks.clone(), false).unwrap();
+    assert_eq!(contents(&mut v, "side"), b"A's world");
+    let mut alone = mount_cached(vec![disks[1].clone()], true).unwrap();
+    assert_eq!(contents(&mut alone, "side"), b"A's world");
+}
+
+#[test]
+fn a_member_older_than_the_lineage_is_left_untouched_until_online_discard() {
+    let disks = made(MIRROR3, 1024);
+    let gone = disks[2].clone();
+    let mut v = mount_cached(vec![disks[0].clone(), disks[1].clone()], true).unwrap();
+    v.put("f", b"without C").unwrap();
+    // Eight changes of the members written, and more: C's epoch drops out
+    // of the lineage.
+    for n in 0..5u8 {
+        v.pool_change(|c| c.device_mut().attach(&member_id(0), Disk::new(1024), new_id(n))).unwrap();
+        v.pool_change(|c| c.device_mut().detach(&new_id(n))).unwrap();
+    }
+    assert_eq!(pool_config(&v).lineage.len(), LINEAGE);
+    let mut disks = cached_disks(v);
+    disks.truncate(2);
+    // C given with the others: the pool mounts, C left untouched,
+    // reported.
+    let mut v = mount_cached(vec![disks[0].clone(), disks[1].clone(), gone.clone()], false).unwrap();
+    assert!(v.device().device().notes().iter().any(|n| n.contains("older than the pool's lineage")), "{:?}", v.device().device().notes());
+    v.put("g", b"C untouched").unwrap();
+    let c = v.device().device().members.iter().find(|m| m.id == member_id(2)).unwrap().device.clone();
+    assert_eq!(c.blocks, gone.blocks, "C untouched");
+    // `online` without --discard refused; with it, C is a new disk.
+    assert!(v.pool_change(|c| c.device_mut().online(&member_id(2), false)).unwrap_err().contains("--discard"));
+    v.pool_change(|c| c.device_mut().online(&member_id(2), true)).unwrap();
+    assert!(resilver(&mut v, 3).resilvered());
+    assert_eq!(state_by(&pool_config(&v), &member_id(2)), Some(MemberState::Online));
+}
+
+#[test]
+fn pool_online_of_a_member_that_diverged_is_refused() {
+    let (mut v, _) = mirror_with_files();
+    let before = cached_disks({
+        v.put("x", b"both").unwrap();
+        v
+    });
+    // B fails in A's next commit: FAULTED there. B, as it was, goes on
+    // alone in a world of its own.
+    let mut v = mount_cached(before.clone(), false).unwrap();
+    v.device_mut().device_mut().members[1].device.fail_from = Some(0);
+    v.put("a", b"A without B").unwrap();
+    // (Two more: A's slot of the generation B's world takes next is
+    // written over, so the two are not compared as one generation.)
+    v.put("a2", b"A on").unwrap();
+    v.put("a3", b"A on").unwrap();
+    let a = cached_disks(v).remove(0);
+    let mut b = mount_cached(vec![before[1].clone()], true).unwrap();
+    b.put("b", b"B apart").unwrap();
+    let b = cached_disks(b).remove(0);
+    // A FAULTED member is not judged at the mount; `online` judges it.
+    let mut v = mount_cached(vec![a, b], false).unwrap();
+    assert_eq!(state_by(&pool_config(&v), &member_id(1)), Some(MemberState::Faulted));
+    let why = v.pool_change(|c| c.device_mut().online(&member_id(1), false)).unwrap_err();
+    assert!(why.contains("where the pool did not go"), "{why}");
+    // As a new disk it may come back.
+    v.pool_change(|c| c.device_mut().online(&member_id(1), true)).unwrap();
+    assert!(resilver(&mut v, 3).resilvered());
+    assert_eq!(contents(&mut v, "a"), b"A without B");
+    assert!(matches!(v.lookup("b"), Err(Error::NotFound)));
+}
+
+#[test]
+fn caps_and_sizes_are_refused_before_anything_is_written() {
+    let (mut v, _) = mirror_with_files();
+    let generation = v.superblock().generation;
+    assert!(v.pool_change(|c| c.device_mut().replace(&member_id(1), Disk::new(500), new_id(1))).unwrap_err().contains("blocks"));
+    assert!(v.pool_change(|c| c.device_mut().replace(&new_id(9), Disk::new(1024), new_id(1))).unwrap_err().contains("not in the pool"));
+    assert!(v.pool_change(|c| c.device_mut().replace(&member_id(1), Disk::new(1024), member_id(0))).is_err());
+    assert_eq!(v.superblock().generation, generation, "refusals write nothing");
+    let pool = v.device_mut().device_mut();
+    // Up to 64 members listed: the 65th - an attach's, a replace's NEW -
+    // refused.
+    for n in 0..62u8 {
+        pool.attach(&member_id(0), Disk::new(1024), [n + 1; 16]).unwrap();
+    }
+    assert_eq!(pool.config.members.len(), 64);
+    assert!(pool.attach(&member_id(0), Disk::new(1024), new_id(1)).unwrap_err().contains("at most 64"));
+    assert!(pool.replace(&member_id(1), Disk::new(1024), new_id(1)).unwrap_err().contains("at most 64"));
+    // Up to 16 groups: a 17th refused.
+    let mut pool = mounted_pool(MIRROR2, 1024);
+    let group = pool.config.groups[0];
+    for _ in 0..15 {
+        pool.config.groups.push(group);
+    }
+    let why = pool.add(vec![Disk::new(1024)], &[new_id(1)], 1, 1, 64).unwrap_err();
+    assert!(why.contains("at most 16"), "{why}");
+}
+
+#[test]
+fn a_pool_opened_to_read_is_judged_as_a_mount_would_judge_it() {
+    let (v, _) = mirror_with_files();
+    let disks = cached_disks(v);
+    let mut pool = Pool::assemble(vec![disks[0].clone()], options(false)).unwrap();
+    assert!(pool.inspect().unwrap_err().contains("not found"));
+    let mut pool = Pool::assemble(vec![disks[0].clone()], options(true)).unwrap();
+    pool.inspect().unwrap();
+    assert!(pool.notes().iter().any(|n| n.contains("degraded")));
+    // Left as assembled: the volume still mounts on it.
+    let mut v = Volume::mount(cached(pool)).unwrap();
+    assert_eq!(contents(&mut v, "small"), b"small file");
+}
+
+#[test]
+fn a_device_whose_two_slot_blocks_do_not_read_is_refused_as_unreadable() {
+    let (v, _) = mirror_with_files();
+    let mut disks = cached_disks(v);
+    disks[1].bad_reads.extend([SUPER_A, SUPER_B]);
+    let why = match Pool::assemble(disks, options(false)) {
+        Ok(_) => panic!("assembled"),
+        Err(why) => why,
+    };
+    assert!(why.contains("unreadable"), "{why}");
+}
+
+// ---- phase 2b: crash models of the members' changes -----------------------
+
+/// A disk as a new member of a pool whose disks share `power`.
+fn new_disk(blocks: u64, power: &Power) -> Disk {
+    let mut disk = Disk::new(blocks);
+    disk.power = power.clone();
+    disk
+}
+
+/// Whether `disk` holds a valid slot of a pool.
+fn has_pool_slot(disk: &Disk) -> bool {
+    parse_slot(&disk.medium(SUPER_A)).is_some() || parse_slot(&disk.medium(SUPER_B)).is_some()
+}
+
+/// The disks the workload's steps 0 and 1 were committed on: a mirror of
+/// two, cached.
+fn base_with_steps(shape: Shape, blocks: u64) -> Vec<Disk> {
+    let mut v = mount_cached(made(shape, blocks), false).unwrap();
+    step(&mut v, 0).unwrap();
+    step(&mut v, 1).unwrap();
+    cached_disks(v)
+}
+
+/// What a crash model of the members' changes runs: on a cached volume,
+/// pushing the state after each step it commits. New disks share `power`.
+type MemberWork = fn(&mut CachedVolume, &Power, &mut Vec<State>) -> Result<(), String>;
+
+/// What follows a cut: the volume mounted on what landed brought to its
+/// end (a resilver run whole, a group added finished), with the disks
+/// that hold no slot of the pool.
+type MemberFinish = fn(&mut CachedVolume, Vec<Disk>);
+
+fn run_members(disks: Vec<Disk>, power: &Power, work: MemberWork) -> (Vec<Disk>, Vec<State>, Option<usize>) {
+    let mut disks = disks;
+    for disk in &mut disks {
+        disk.power = power.clone();
+    }
+    let template = disks.clone();
+    let mut v = match mount_cached(disks, false) {
+        Ok(v) => v,
+        Err(_) => return (template, Vec::new(), Some(0)),
+    };
+    let mut states = vec![state(&mut v)];
+    let failed = work(&mut v, power, &mut states).err().map(|_| states.len() - 1);
+    (cached_disks(v), states, failed)
+}
+
+/// Each member the configuration says is ONLINE that mounts alone
+/// (degraded) holds the volume whole, `found` (one-column mirrors). What
+/// is never allowed: a target marked ONLINE without all its blocks.
+/// After a finished resilver and a commit, `strict`: each must mount.
+fn online_alone(v: &CachedVolume, found: &State, strict: bool, said: &str) {
+    let pool = v.device().device();
+    let config = pool.config();
+    assert!(config.groups.len() == 1 && config.groups[0].columns == 1, "{said}: one-column mirrors only");
+    for (i, entry) in config.members.iter().enumerate() {
+        if entry.state != MemberState::Online {
+            continue;
+        }
+        let Some(d) = pool.device_of[i] else { continue };
+        let disk = pool.members[d].device.clone();
+        // Refused is safe (a member whose own slots still say it is being
+        // rebuilt, the commit that made it ONLINE not yet landed on it);
+        // mounted, it must hold everything.
+        let mut alone = match mount_cached(vec![disk], true) {
+            Ok(alone) => alone,
+            Err(_) if !strict => continue,
+            Err(e) => panic!("{said}: ONLINE member {} alone: no mount: {e}", id_text(&entry.id)),
+        };
+        assert_eq!(&state(&mut alone), found, "{said}: ONLINE member {} alone", id_text(&entry.id));
+        clean(&mut alone.into_device(), &format!("{said}: ONLINE member {} alone", id_text(&entry.id)));
+    }
+}
+
+/// `work` cut at every request it makes, under every landing model: each
+/// time the pool mounts on what landed with a state a step made, every
+/// ONLINE member holding it whole (if `mirror`), `finish` brings it to
+/// its end, and a commit after mounts again, clean. The number of cuts.
+fn member_cuts(base: Vec<Disk>, work: MemberWork, finish: MemberFinish, mirror: bool, said: &str) -> usize {
+    let power = Power::default();
+    let (_, full, failed) = run_members(base.clone(), &power, work);
+    assert_eq!(failed, None, "{said}: the work runs whole");
+    let requests = power.made.get();
+    let mut count = 0;
+    for cut in 0..requests {
+        for (name, landing) in LANDINGS {
+            let said = format!("{said}: cut at request {cut} of {requests}, {name}");
+            let power = Power { left: Rc::new(Cell::new(Some(cut))), made: Rc::default() };
+            let (disks, states, failed) = run_members(base.clone(), &power, work);
+            assert_eq!(states[..], full[..states.len()], "{said}: the work's own states");
+            let allowed: Vec<State> = match failed {
+                Some(n) => full[n..(n + 2).min(full.len())].to_vec(),
+                None => vec![full[full.len() - 1].clone()],
+            };
+            let disks: Vec<Disk> = disks
+                .into_iter()
+                .enumerate()
+                .map(|(member, mut disk)| {
+                    disk.lose_power(|number| landing(member, number, cut as u64));
+                    disk.fresh()
+                })
+                .collect();
+            let (pooled, blank): (Vec<Disk>, Vec<Disk>) = disks.into_iter().partition(has_pool_slot);
+            let mut v = mount_cached(pooled, false).unwrap_or_else(|e| panic!("{said}: no mount: {e}"));
+            let found = state(&mut v);
+            assert!(allowed.contains(&found), "{said}: a state no commit made: {found:?}");
+            if mirror {
+                online_alone(&v, &found, false, &said);
+            }
+            finish(&mut v, blank);
+            assert_eq!(state(&mut v), found, "{said}: finished");
+            v.put("after", b"the cut").unwrap_or_else(|e| panic!("{said}: no commit after: {e}"));
+            let config = pool_config(&v);
+            assert!(config.members.iter().all(|m| m.state == MemberState::Online), "{said}: {config:?}");
+            assert!(config.groups.iter().all(|g| g.state == GroupState::Online), "{said}: {config:?}");
+            let disks = cached_disks(v);
+            let mut v = mount_cached(disks, false).unwrap_or_else(|e| panic!("{said}: no mount after: {e}"));
+            assert_eq!(state(&mut v), found, "{said}");
+            assert_eq!(contents(&mut v, "after"), b"the cut", "{said}");
+            if mirror {
+                online_alone(&v, &found, true, &said);
+            }
+            clean(&mut v.into_device(), &said);
+            count += 1;
+        }
+    }
+    count
+}
+
+/// A walk run to its end, the workload's steps from `next` committed
+/// between its steps, walks started again until no member is rebuilt.
+fn resilver_with_steps(v: &mut CachedVolume, states: &mut Vec<State>, mut next: usize) -> Result<(), String> {
+    let e = |e: Error| format!("{e}");
+    let mut scrub = v.scrub_start().map_err(e)?;
+    let mut walks = 0;
+    loop {
+        let done = v.scrub_step(&mut scrub, 8).map_err(e)?;
+        if next < STEPS {
+            step(v, next).map_err(e)?;
+            states.push(state(v));
+            next += 1;
+        }
+        if done {
+            if v.device().resilver_stamp().is_none() {
+                return Ok(());
+            }
+            walks += 1;
+            assert!(walks < 8, "the resilver never ends");
+            scrub = v.scrub_start().map_err(e)?;
+        }
+    }
+}
+
+/// After a cut: a new member whose device got no slot of the pool (the
+/// commit that took it landed on the others alone) replaced by that
+/// device, as a new disk; the members being rebuilt rebuilt.
+fn finish_resilver(v: &mut CachedVolume, mut blank: Vec<Disk>) {
+    let config = pool_config(v);
+    let device_of = v.device().device().device_of.clone();
+    let gone = config.members.iter().enumerate().filter(|&(i, m)| device_of[i].is_none() && matches!(m.state, MemberState::Missing | MemberState::Resilvering));
+    for (n, (_, entry)) in gone.enumerate() {
+        // Given up (detached), and the device attached again as a new disk.
+        v.pool_change(|c| c.device_mut().detach(&entry.id)).unwrap();
+        let disk = blank.pop().unwrap_or_else(|| Disk::new(640));
+        v.pool_change(|c| c.device_mut().attach(&member_id(0), disk, new_id(20 + n as u8))).unwrap();
+    }
+    if v.device().resilver_stamp().is_some() {
+        resilver(v, 4);
+    }
+}
+
+#[test]
+fn a_resilver_cut_at_every_request_with_commits_between_never_marks_a_target_online_too_early() {
+    let work: MemberWork = |v, power, states| {
+        let new = new_disk(640, power);
+        v.pool_change(|c| c.device_mut().replace(&member_id(1), new, new_id(1)))?;
+        resilver_with_steps(v, states, 2)
+    };
+    let count = member_cuts(base_with_steps(MIRROR2, 640), work, finish_resilver, true, "replace and resilver");
+    eprintln!("replace and resilver: {count} cuts");
+}
+
+#[test]
+fn an_attach_cut_at_every_request_and_after_ordinary_commits_leaves_a_committed_state() {
+    let work: MemberWork = |v, power, states| {
+        let new = new_disk(640, power);
+        v.pool_change(|c| c.device_mut().attach(&member_id(0), new, new_id(1)))?;
+        step(v, 2).map_err(|e| format!("{e}"))?;
+        states.push(state(v));
+        resilver_with_steps(v, states, 3)
+    };
+    let count = member_cuts(base_with_steps(MIRROR2, 640), work, finish_resilver, true, "attach");
+    eprintln!("attach and resilver: {count} cuts");
+}
+
+#[test]
+fn a_detach_and_an_online_cut_at_every_request_leave_a_committed_state() {
+    let work: MemberWork = |v, _, states| {
+        v.pool_change(|c| c.device_mut().offline(&member_id(1)))?;
+        step(v, 2).map_err(|e| format!("{e}"))?;
+        states.push(state(v));
+        v.pool_change(|c| c.device_mut().online(&member_id(1), false))?;
+        resilver_with_steps(v, states, 3)?;
+        v.pool_change(|c| c.device_mut().detach(&member_id(2)))
+    };
+    let count = member_cuts(base_with_steps(MIRROR3, 640), work, finish_detach, true, "offline, online, detach");
+    eprintln!("offline, online, detach: {count} cuts");
+}
+
+/// After a cut: an OFFLINE member brought back, rebuilt; one being
+/// detached gone.
+fn finish_detach(v: &mut CachedVolume, blank: Vec<Disk>) {
+    if state_by(&pool_config(v), &member_id(1)) == Some(MemberState::Offline) {
+        v.pool_change(|c| c.device_mut().online(&member_id(1), false)).unwrap();
+    }
+    finish_resilver(v, blank);
+    if pool_config(v).member(&member_id(2)).is_some() {
+        v.pool_change(|c| c.device_mut().detach(&member_id(2))).unwrap();
+    }
+}
+
+#[test]
+fn a_group_added_cut_at_every_request_of_commits_a_and_b_is_empty_or_online() {
+    let work: MemberWork = |v, power, states| {
+        let disks = vec![new_disk(640, power), new_disk(640, power)];
+        v.pool_add(|c| {
+            let end = c.device_mut().add(disks, &[new_id(1), new_id(2)], 1, 2, 64)?;
+            Ok((end, true))
+        })?;
+        for n in 2..4 {
+            step(v, n).map_err(|e| format!("{e}"))?;
+            states.push(state(v));
+        }
+        Ok(())
+    };
+    let finish: MemberFinish = |v, blank| {
+        let config = pool_config(v);
+        let total = if config.groups.len() == 1 {
+            let mut disks = blank;
+            disks.resize_with(2, || Disk::new(640));
+            v.pool_add(|c| Ok((c.device_mut().add(disks, &[new_id(1), new_id(2)], 1, 2, 64)?, true))).unwrap()
+        } else if config.groups[1].state == GroupState::Empty {
+            let device_of = v.device().device().device_of.clone();
+            let absent = (0..config.members.len()).filter(|&i| config.members[i].state == MemberState::Joining && device_of[i].is_none()).count();
+            let mut disks = blank;
+            disks.resize_with(absent, || Disk::new(640));
+            disks.truncate(absent);
+            v.pool_add(|c| c.device_mut().finish_add(disks)).unwrap()
+        } else {
+            v.superblock().total_blocks
+        };
+        assert_eq!(total, v.superblock().total_blocks);
+        assert_eq!(total, 2 * (640 - START) + FIRST_DATA);
+    };
+    let count = member_cuts(base_with_steps(MIRROR2, 640), work, finish, false, "pool add");
+    eprintln!("pool add, commits A and B: {count} cuts");
+}
+
+#[test]
+fn a_group_added_takes_writes_once_online_and_each_side_of_each_group_holds_its_part() {
+    let mut v = mount_cached(made(MIRROR2, 640), false).unwrap();
+    v.put("before", b"on the first group").unwrap();
+    let total = v.pool_add(|c| Ok((c.device_mut().add(vec![Disk::new(700), Disk::new(640)], &[new_id(1), new_id(2)], 1, 2, 64)?, true))).unwrap();
+    assert_eq!(total, 2 * (640 - START) + FIRST_DATA);
+    assert_eq!(v.superblock().total_blocks, total);
+    let config = pool_config(&v);
+    assert_eq!(config.groups[1].state, GroupState::Online);
+    assert!(config.members.iter().all(|m| m.state == MemberState::Online));
+    // Filled past the first group.
+    let big = pattern(500 * BLOCK_SIZE, 5);
+    v.put("big", &big).unwrap();
+    let disks = cached_disks(v);
+    assert!(disks[2].blocks.keys().any(|&b| b >= START + 64), "the new group took data");
+    // One side of each group: degraded, whole.
+    let mut v = mount_cached(vec![disks[0].clone(), disks[3].clone()], true).unwrap();
+    assert_eq!(contents(&mut v, "big"), big);
+    assert_eq!(contents(&mut v, "before"), b"on the first group");
+    clean(&mut v.into_device(), "one side of each group");
+    // A scrub of the whole: nothing to mend.
+    let mut v = mount_cached(disks, false).unwrap();
+    let scrub = v.scrub_whole().unwrap();
+    assert_eq!((scrub.counts().mended, scrub.counts().lost), (0, 0));
+}
+
+#[test]
+fn a_second_add_while_a_group_is_empty_is_refused_and_the_same_command_finishes_it() {
+    let mut v = mount_cached(made(MIRROR2, 640), false).unwrap();
+    v.put("f", b"one").unwrap();
+    // A mirror group with a failed side: commit B fails, the group stays EMPTY.
+    let mut new = vec![Disk::new(640), Disk::new(640)];
+    // (After its slots are wiped, when it is taken: three requests.)
+    new[1].fail_from = Some(3);
+    let total = v.superblock().total_blocks;
+    let why = v.pool_add(|c| Ok((c.device_mut().add(new, &[new_id(3), new_id(4)], 1, 2, 64)?, true))).unwrap_err();
+    assert!(why.contains("commit"), "{why}");
+    let disks: Vec<Disk> = cached_disks(v).into_iter().map(Disk::fresh).collect();
+    // The failed side got no slot: given again, it is left out at the
+    // mount (a JOINING member of an EMPTY group is not needed) and given
+    // to the same command.
+    let (pooled, blank): (Vec<Disk>, Vec<Disk>) = disks.into_iter().partition(has_pool_slot);
+    assert_eq!(blank.len(), 1);
+    let mut v = mount_cached(pooled, false).unwrap();
+    assert_eq!(v.superblock().total_blocks, total, "the size unchanged");
+    let config = pool_config(&v);
+    assert_eq!(config.groups.len(), 2);
+    assert_eq!(config.groups[1].state, GroupState::Empty);
+    // Another group: refused while one is EMPTY.
+    let why = v.pool_add(|c| Ok((c.device_mut().add(vec![Disk::new(640)], &[new_id(5)], 1, 1, 64)?, true))).unwrap_err();
+    assert!(why.contains("not yet in use"), "{why}");
+    // The same command finishes it.
+    let end = v.pool_add(|c| c.device_mut().finish_add(blank)).unwrap();
+    assert_eq!(v.superblock().total_blocks, end);
+    assert_eq!(pool_config(&v).groups[1].state, GroupState::Online);
+    v.put("g", &pattern(500 * BLOCK_SIZE, 1)).unwrap();
+    let mut v = mount_cached(cached_disks(v), false).unwrap();
+    assert_eq!(contents(&mut v, "g"), pattern(500 * BLOCK_SIZE, 1));
+    clean(&mut v.into_device(), "a group finished");
+}
+
+#[test]
+fn an_empty_group_missing_a_member_is_finished_with_a_blank_device_in_its_place() {
+    let mut v = mount_cached(made(MIRROR2, 640), false).unwrap();
+    let mut new = vec![Disk::new(640), Disk::new(640)];
+    // (After its slots are wiped, when it is taken: three requests.)
+    new[1].fail_from = Some(3);
+    v.pool_add(|c| Ok((c.device_mut().add(new, &[new_id(1), new_id(2)], 1, 2, 64)?, true))).unwrap_err();
+    // The failed device thrown away; the rest mount (a JOINING member of an
+    // EMPTY group is not needed for the mount).
+    let disks: Vec<Disk> = cached_disks(v).into_iter().take(3).map(Disk::fresh).collect();
+    let mut v = mount_cached(disks, false).unwrap();
+    let why = v.pool_add(|c| c.device_mut().finish_add(Vec::new())).unwrap_err();
+    assert!(why.contains("not here"), "{why}");
+    let end = v.pool_add(|c| c.device_mut().finish_add(vec![Disk::new(640)])).unwrap();
+    assert_eq!(v.superblock().total_blocks, end);
+    assert_eq!(pool_config(&v).groups[1].state, GroupState::Online);
+}
+
+// ---- one device made a pool ----------------------------------------------
+
+/// A plain volume of version 8 with a volume id and files, on one disk.
+fn plain_with_files(blocks: u64) -> (Disk, Vec<(&'static str, Vec<u8>)>) {
+    let mut disk = Disk::new(blocks);
+    crate::volume::format8(&mut disk, blocks).unwrap();
+    let mut v = Volume::mount(disk).unwrap();
+    v.set_volume_id(POOL_ID).unwrap();
+    let files = vec![("a", b"plain".to_vec()), ("big", pattern(70 * BLOCK_SIZE, 4))];
+    for (name, data) in &files {
+        v.put(name, data).unwrap();
+    }
+    (v.into_device(), files)
+}
+
+#[test]
+fn a_volume_on_one_device_is_made_a_pool_and_mirrored_each_side_whole() {
+    let (disk, files) = plain_with_files(900);
+    let pool = Pool::convert(disk, member_id(0), options(false)).unwrap();
+    let mut v = Volume::mount(cached(pool)).unwrap();
+    files_of(&mut v, &files, "mounted for the conversion");
+    v.make_pool().unwrap();
+    assert!(v.superblock().features() & FEATURE_POOL != 0);
+    assert_eq!(v.superblock().version, crate::format::VERSION_BIG);
+    v.pool_change(|c| c.device_mut().attach(&member_id(0), Disk::new(900), new_id(1))).unwrap();
+    assert!(resilver(&mut v, 3).resilvered());
+    let disks = cached_disks(v);
+    // Its block n is logical n: the group starts at 2.
+    let mut v = mount_cached(disks.clone(), false).unwrap();
+    files_of(&mut v, &files, "a mirror of two");
+    assert_eq!(v.device().device().config().groups[0].start, FIRST_DATA);
+    for (side, disk) in disks.iter().enumerate() {
+        let mut alone = mount_cached(vec![disk.clone()], true).unwrap();
+        files_of(&mut alone, &files, &format!("side {side} alone"));
+        clean(&mut alone.into_device(), "side alone");
+    }
+    // A plain mount of the old device is refused: it is a member.
+    assert!(Volume::mount(disks[0].clone()).is_err());
+}
+
+#[test]
+fn conversion_is_refused_without_an_id_with_copies_and_for_a_member() {
+    let mut disk = Disk::new(600);
+    crate::volume::format8(&mut disk, 600).unwrap();
+    assert!(Pool::convert(disk.clone(), member_id(0), options(false)).err().unwrap().contains("volume id"));
+    let mut v = Volume::mount(disk).unwrap();
+    v.set_volume_id(POOL_ID).unwrap();
+    v.allow_copies().unwrap();
+    v.put("f", b"x").unwrap();
+    let disk = v.into_device();
+    let pool = Pool::convert(disk, member_id(0), options(false)).unwrap();
+    let mut v = Volume::mount(cached(pool)).unwrap();
+    assert!(v.make_pool().is_err(), "copies: refused");
+    let member = made(MIRROR2, 600).remove(0);
+    assert!(Pool::convert(member, member_id(0), options(false)).err().unwrap().contains("member"));
+}
+
+#[test]
+fn a_conversion_cut_at_every_request_leaves_the_plain_volume_or_the_pool() {
+    let (disk, files) = plain_with_files(640);
+    let full = Power::default();
+    let run = |power: &Power| -> (Vec<Disk>, Result<(), String>) {
+        let mut disk = disk.clone();
+        disk.power = power.clone();
+        let pool = Pool::convert(disk, member_id(0), options(false)).unwrap();
+        let mut v = match Volume::mount(cached(pool)) {
+            Ok(v) => v,
+            Err(e) => panic!("{e}"),
+        };
+        let result = (|| {
+            v.make_pool().map_err(|e| format!("{e}"))?;
+            let new = new_disk(640, power);
+            v.pool_change(|c| c.device_mut().attach(&member_id(0), new, new_id(1)))?;
+            let scrub = v.scrub_whole().map_err(|e| format!("{e}"))?;
+            if scrub.resilvered() {
+                Ok(())
+            } else {
+                Err(String::from("not resilvered"))
+            }
+        })();
+        (cached_disks(v), result)
+    };
+    let (_, result) = run(&full);
+    result.unwrap();
+    let requests = full.made.get();
+    let mut count = 0;
+    for cut in 0..requests {
+        for (name, landing) in LANDINGS {
+            let said = format!("conversion: cut at request {cut} of {requests}, {name}");
+            let power = Power { left: Rc::new(Cell::new(Some(cut))), made: Rc::default() };
+            // (A cut in the last commit's slot write to the new member
+            // alone leaves that commit acknowledged: the member FAULTED.)
+            let (disks, _) = run(&power);
+            let mut disks: Vec<Disk> = disks
+                .into_iter()
+                .enumerate()
+                .map(|(member, mut disk)| {
+                    disk.lose_power(|number| landing(member, number, cut as u64));
+                    disk.fresh()
+                })
+                .collect();
+            let first = disks.remove(0);
+            if has_pool_slot(&first) {
+                let mut given = vec![first];
+                given.extend(disks.into_iter().filter(has_pool_slot));
+                let mut v = mount_cached(given, false).unwrap_or_else(|e| panic!("{said}: no mount: {e}"));
+                files_of(&mut v, &files, &said);
+                finish_resilver(&mut v, Vec::new());
+                v.put("after", b"the cut").unwrap();
+                let mut v = mount_cached(cached_disks(v), false).unwrap();
+                files_of(&mut v, &files, &said);
+                clean(&mut v.into_device(), &said);
+            } else {
+                let mut v = Volume::mount(first).unwrap_or_else(|e| panic!("{said}: the plain volume: no mount: {e}"));
+                for (name, data) in &files {
+                    assert_eq!(&contents(&mut v, name), data, "{said}: {name}");
+                }
+                clean(&mut v.into_device(), &said);
+            }
+            count += 1;
+        }
+    }
+    eprintln!("conversion: {count} cuts");
+}
+
+#[test]
+fn trim_on_a_pool_reaches_every_side_and_a_member_being_rebuilt() {
+    let (mut v, _) = mirror_with_files();
+    v.delete("big").unwrap();
+    v.put("x", b"a commit after").unwrap();
+    v.pool_change(|c| c.device_mut().attach(&member_id(0), Disk::new(1024), new_id(1))).unwrap();
+    for m in &mut v.device_mut().device_mut().members {
+        m.device.discarded.clear();
+    }
+    let told = v.trim().unwrap();
+    assert!(told > 0);
+    let pool = v.device_mut().device_mut();
+    for m in &pool.members {
+        assert!(!m.device.discarded.is_empty(), "member {} told", id_text(&m.id));
+        assert!(m.device.discarded.iter().all(|&(first, _)| first >= START), "never the slots or labels");
+    }
+}
+
+#[test]
+fn a_pool_whose_last_commit_changed_its_members_mounts_the_previous_when_that_slot_is_bad() {
+    let (mut v, files) = mirror_with_files();
+    // G attaches a third member; G's slot is then made bad on the old
+    // members, so only P_G is offered.
+    v.pool_change(|c| c.device_mut().attach(&member_id(0), Disk::new(1024), new_id(1))).unwrap();
+    let g = v.superblock().generation;
+    let mut disks = cached_disks(v);
+    // The root is unchanged by a members' commit: G's slot made bad on
+    // the old members instead, so G is not offered.
+    for disk in &mut disks[..2] {
+        let at = if parse_slot(&disk.medium(SUPER_A)).is_some_and(|(sb, _)| sb.generation == g) { SUPER_A } else { SUPER_B };
+        let mut block = disk.medium(at);
+        block[40] ^= 1;
+        disk.blocks.insert(at, Box::new(block));
+    }
+    // Given all three: C, whose only slot is G's, raises the floor.
+    let mut v = mount_cached(disks, false).unwrap();
+    assert!(v.superblock().generation < g);
+    files_of(&mut v, &files, "the previous generation");
+    v.put("on", b"past the floor").unwrap();
+    assert!(v.superblock().generation > g, "a generation is never used twice");
+}
+
+#[test]
+fn a_converted_volume_keeps_its_last_block_and_a_hundred_commits_keep_the_pool_feature() {
+    // 901 blocks: not a multiple of 64.
+    let (disk, files) = plain_with_files(901);
+    let pool = Pool::convert(disk, member_id(0), options(false)).unwrap();
+    assert_eq!(pool.total(), 901);
+    let mut v = Volume::mount(cached(pool)).unwrap();
+    v.make_pool().unwrap();
+    let mut block = empty_block();
+    v.device_mut().read_block(900, &mut block).unwrap();
+    for n in 0..100u32 {
+        v.put("n", &n.to_le_bytes()).unwrap();
+        let features = v.superblock().features();
+        assert!(features & FEATURE_POOL != 0 && features & FEATURE_RECORD == 0, "commit {n}");
+    }
+    let disks = cached_disks(v);
+    let mut v = mount_cached(disks, false).unwrap();
+    files_of(&mut v, &files, "after a hundred commits");
+    assert_eq!(v.superblock().total_blocks, 901);
+}
+
+#[test]
+fn a_volume_with_records_is_made_a_pool_its_records_cleared_and_every_cut_mounts() {
+    let (disk, files) = plain_with_files(700);
+    let mut v = Volume::mount(disk).unwrap();
+    v.set_record_raise(true);
+    v.put("recorded", b"in a record").unwrap();
+    v.put("again", b"two").unwrap();
+    assert!(v.superblock().features() & FEATURE_RECORD != 0, "records on");
+    let disk = v.into_device();
+    let mut files = files;
+    files.push(("recorded", b"in a record".to_vec()));
+    let power = Power::default();
+    let run = |power: &Power| {
+        let mut disk = disk.clone();
+        disk.power = power.clone();
+        let pool = Pool::convert(disk, member_id(0), options(false)).unwrap();
+        let mut v = Volume::mount(cached(pool)).unwrap();
+        let _ = v.make_pool();
+        cached_disks(v).remove(0)
+    };
+    let full = run(&power);
+    let requests = power.made.get();
+    let mut v = mount_cached(vec![full], false).unwrap();
+    assert!(v.superblock().features() & FEATURE_RECORD == 0);
+    files_of(&mut v, &files, "made a pool");
+    let mut count = 0;
+    for cut in 0..requests {
+        for (name, landing) in LANDINGS {
+            let said = format!("records made a pool: cut at request {cut} of {requests}, {name}");
+            let power = Power { left: Rc::new(Cell::new(Some(cut))), made: Rc::default() };
+            let mut disk = run(&power);
+            disk.lose_power(|number| landing(0, number, cut as u64));
+            let disk = disk.fresh();
+            if has_pool_slot(&disk) {
+                let mut v = mount_cached(vec![disk], false).unwrap_or_else(|e| panic!("{said}: {e}"));
+                files_of(&mut v, &files, &said);
+                v.put("after", b"x").unwrap();
+                clean(&mut v.into_device(), &said);
+            } else {
+                let mut v = Volume::mount(disk).unwrap_or_else(|e| panic!("{said}: the plain volume: {e}"));
+                for (name, data) in &files {
+                    assert_eq!(&contents(&mut v, name), data, "{said}: {name}");
+                }
+            }
+            count += 1;
+        }
+    }
+    eprintln!("records made a pool: {count} cuts");
+}
+
+#[test]
+fn a_held_file_is_resilvered_though_commits_come_in_the_middle_of_the_walk() {
+    let (mut v, _) = mirror_with_files();
+    let data = pattern(40 * BLOCK_SIZE + 9, 21);
+    v.put("held", &data).unwrap();
+    let id = v.hold_file("held").unwrap();
+    // No tree reaches it now: only the hold.
+    v.delete("held").unwrap();
+    v.pool_change(|c| c.device_mut().replace(&member_id(1), Disk::new(1100), new_id(1))).unwrap();
+    let mut scrub = v.scrub_start().unwrap();
+    let mut n = 0u32;
+    while !v.scrub_step(&mut scrub, 2).unwrap() {
+        if n < 40 {
+            v.put("between", &n.to_le_bytes()).unwrap();
+        }
+        n += 1;
+    }
+    assert!(scrub.resilvered(), "{:?}", scrub.counts());
+    assert_eq!(state_by(&pool_config(&v), &member_id(1)), None, "OLD removed");
+    // A's every block unreadable: the held file comes from NEW alone.
+    v.device_mut().cache_drop();
+    let pool = v.device_mut().device_mut();
+    let a = pool.members.iter().position(|m| m.id == member_id(0)).unwrap();
+    let all: Vec<u64> = (START..1024).collect();
+    pool.members[a].device.bad_reads.extend(all);
+    let mut back = vec![0u8; data.len()];
+    assert_eq!(v.read_held(id, 0, &mut back).unwrap(), data.len());
+    assert_eq!(back, data);
+}
+
+#[test]
+fn a_device_taken_as_new_is_never_judged_by_its_old_slots_after_one_commit() {
+    // `import --only`, one commit, a remount.
+    let (v, _) = mirror_with_files();
+    let disks = cached_disks(v);
+    let mut a = mount_cached(vec![disks[0].clone()], true).unwrap();
+    a.put("side", b"A's world").unwrap();
+    let mut b = mount_cached(vec![disks[1].clone()], true).unwrap();
+    b.put("side", b"B's world").unwrap();
+    let both = vec![cached_disks(a).remove(0), cached_disks(b).remove(0)];
+    let pool = Pool::import_only(both, options(false), &[member_id(0)]).unwrap();
+    let mut v = Volume::mount(cached(pool)).unwrap();
+    v.put("one", b"commit").unwrap();
+    let mut v = mount_cached(cached_disks(v), false).unwrap_or_else(|e| panic!("after import and one commit: {e}"));
+    assert_eq!(state_by(&pool_config(&v), &member_id(1)), Some(MemberState::Resilvering));
+    assert!(resilver(&mut v, 3).resilvered());
+    assert_eq!(contents(&mut v, "side"), b"A's world");
+    // `online --discard`, one commit, a remount.
+    let disks = made(MIRROR3, 1024);
+    let gone = disks[2].clone();
+    let mut v = mount_cached(vec![disks[0].clone(), disks[1].clone()], true).unwrap();
+    for n in 0..5u8 {
+        v.pool_change(|c| c.device_mut().attach(&member_id(0), Disk::new(1024), new_id(n))).unwrap();
+        v.pool_change(|c| c.device_mut().detach(&new_id(n))).unwrap();
+    }
+    let mut disks = cached_disks(v);
+    disks.truncate(2);
+    disks.push(gone);
+    let mut v = mount_cached(disks, false).unwrap();
+    v.pool_change(|c| c.device_mut().online(&member_id(2), true)).unwrap();
+    let mut v = mount_cached(cached_disks(v), false).unwrap_or_else(|e| panic!("after --discard and one commit: {e}"));
+    v.put("x", b"y").unwrap();
+    assert_eq!(state_by(&pool_config(&v), &member_id(2)), Some(MemberState::Resilvering), "the discard holds");
+    assert!(resilver(&mut v, 3).resilvered());
+}
+
+#[test]
+fn a_resilver_removes_only_the_member_its_target_replaces() {
+    let (v, _) = mirror_with_files();
+    let disks = cached_disks(v);
+    // B absent: mounted degraded, and the first commit is an attach.
+    let mut v = mount_cached(vec![disks[0].clone()], true).unwrap();
+    v.pool_change(|c| c.device_mut().attach(&member_id(0), Disk::new(1024), new_id(1))).unwrap();
+    let config = pool_config(&v);
+    assert_eq!(state_by(&config, &member_id(1)), Some(MemberState::Missing));
+    assert!(resilver(&mut v, 3).resilvered());
+    assert_eq!(state_by(&pool_config(&v), &member_id(1)), Some(MemberState::Missing), "B is no one's to remove");
+    // A replace of it does remove it.
+    v.pool_change(|c| c.device_mut().replace(&member_id(1), Disk::new(1024), new_id(2))).unwrap();
+    assert!(resilver(&mut v, 3).resilvered());
+    assert_eq!(state_by(&pool_config(&v), &member_id(1)), None);
+}
+
+#[test]
+fn a_detach_whose_remaining_side_fails_fails_and_the_side_stays_attached() {
+    let (mut v, files) = mirror_with_files();
+    let made_so_far = v.device().device().members[1].device.power.made.get();
+    v.device_mut().device_mut().members[1].device.fail_from = Some(made_so_far);
+    let why = v.pool_change(|c| c.device_mut().detach(&member_id(0))).unwrap_err();
+    assert!(why.contains("commit"), "{why}");
+    let disks: Vec<Disk> = cached_disks(v).into_iter().map(Disk::fresh).collect();
+    let mut v = mount_cached(disks, false).unwrap();
+    assert_eq!(state_by(&pool_config(&v), &member_id(0)), Some(MemberState::Online));
+    assert_eq!(pool_config(&v).members.len(), 2);
+    files_of(&mut v, &files, "after the failed detach");
+}
+
+#[test]
+fn conversion_is_refused_for_a_volume_with_unchecked_pointers() {
+    let mut disk = Disk::new(600);
+    crate::volume::format(&mut disk, 600).unwrap();
+    let mut v = Volume::mount(disk).unwrap();
+    v.put("old", &pattern(3 * BLOCK_SIZE, 1)).unwrap();
+    v.set_volume_id(POOL_ID).unwrap();
+    let disk = v.into_device();
+    let why = Pool::convert(disk, member_id(0), options(false)).err().unwrap();
+    assert!(why.contains("no check"), "{why}");
+}
+
+#[test]
+fn a_replace_on_a_pool_of_one_cut_at_every_request_mounts_also_when_the_next_slot_tears() {
+    // A pool of one member replaced: the resilver's last commit leaves
+    // NEW alone, `since` that commit; a tear of the next slot write on it
+    // must leave a mountable pool (OLD's slot of P_G is kept until then).
+    // The replace's own commit makes OLD OUTGOING: a tear of the next one
+    // on both must too.
+    let one = Shape { columns: 1, sides: 1, unit: 64 };
+    let work: MemberWork = |v, power, states| {
+        let new = new_disk(640, power);
+        v.pool_change(|c| c.device_mut().replace(&member_id(0), new, new_id(1)))?;
+        resilver_with_steps(v, states, 2)?;
+        for n in 5..STEPS {
+            step(v, n).map_err(|e| format!("{e}"))?;
+            states.push(state(v));
+        }
+        Ok(())
+    };
+    let count = member_cuts(base_with_steps(one, 640), work, finish_resilver, true, "replace on a pool of one");
+    eprintln!("replace on a pool of one: {count} cuts");
+}
+
+#[test]
+fn a_pool_of_one_replaced_mounts_from_new_alone_after_any_cut_of_the_next_commit() {
+    let one = Shape { columns: 1, sides: 1, unit: 64 };
+    let mut v = mount_cached(base_with_steps(one, 640), false).unwrap();
+    v.pool_change(|c| c.device_mut().replace(&member_id(0), Disk::new(640), new_id(1))).unwrap();
+    assert!(resilver(&mut v, 3).resilvered());
+    let want = state(&mut v);
+    // OLD unplugged: NEW alone, its `since` the commit that removed OLD.
+    let new = cached_disks(v).remove(1);
+    let run = |power: &Power| {
+        let mut disk = new.clone();
+        disk.power = power.clone();
+        let mut v = mount_cached(vec![disk], false).unwrap();
+        let _ = step(&mut v, 2);
+        cached_disks(v).remove(0)
+    };
+    let full = Power::default();
+    let after = state(&mut mount_cached(vec![run(&full)], false).unwrap());
+    let mut count = 0;
+    for cut in 0..full.made.get() {
+        for (name, landing) in LANDINGS {
+            let power = Power { left: Rc::new(Cell::new(Some(cut))), made: Rc::default() };
+            let mut disk = run(&power);
+            disk.lose_power(|number| landing(0, number, cut as u64));
+            let mut v = mount_cached(vec![disk.fresh()], false).unwrap_or_else(|e| panic!("cut {cut}, {name}: {e}"));
+            let found = state(&mut v);
+            assert!(found == want || found == after, "cut {cut}, {name}: a state no commit made");
+            count += 1;
+        }
+    }
+    eprintln!("a pool of one, NEW alone: {count} cuts");
+}
+
+#[test]
+fn an_outgoing_member_pulled_during_its_replace_is_removed_with_the_resilver() {
+    let (mut v, files) = mirror_with_files();
+    v.pool_change(|c| c.device_mut().replace(&member_id(1), Disk::new(1024), new_id(1))).unwrap();
+    let disks = cached_disks(v);
+    // B pulled: the next mount has A and NEW (degraded: B was a source).
+    let mut v = mount_cached(vec![disks[0].clone(), disks[2].clone()], true).unwrap();
+    v.put("x", b"without B").unwrap();
+    let config = pool_config(&v);
+    let b = config.member(&member_id(1)).unwrap();
+    assert_eq!(config.members[b].state, MemberState::Missing);
+    assert!(config.members[b].replaced);
+    assert!(resilver(&mut v, 3).resilvered());
+    assert_eq!(state_by(&pool_config(&v), &member_id(1)), None, "OLD removed");
+    files_of(&mut v, &files, "after");
 }

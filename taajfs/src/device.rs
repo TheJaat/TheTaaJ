@@ -67,6 +67,31 @@ pub struct Heal {
     pub sides: Sides,
 }
 
+/// What a pool's scrub of one block found and did (`scrub_block`,
+/// fs-pool-1, docs/design/taajfs-pools.md part 2, "Scrub, resilver,
+/// replace"): every side of its column read below any cache, the bytes of
+/// a matching ONLINE or OUTGOING side written to each side that did not
+/// match. The default, a device with no sides: `read_checked_block`'s
+/// answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Scrubbed {
+    /// The bytes given are the ones the check names (for a check of 0:
+    /// a good side's, read).
+    pub matched: bool,
+    /// Sides written with the good bytes.
+    pub mended: u64,
+    /// Every side that may be a source was read and none matched: lost on
+    /// every side, as `check` reports a lost block.
+    pub lost: bool,
+    /// A block whose check is 0 (unknown) whose good sides differ: none of
+    /// them believed over another, none written.
+    pub unknown: bool,
+    /// A side needed writing - one that did not match, or a side being
+    /// rebuilt - but the volume's guard said no (`mend` false), so it was
+    /// not: a resilver is not finished by this walk.
+    pub refused: bool,
+}
+
 /// Why a device would not take the generation a volume mounted
 /// (`BlockDevice::mounted`): its own error, or a refusal in words - a
 /// pool's split brain, a member missing without `degraded`, a column
@@ -164,6 +189,14 @@ pub trait BlockDevice {
         false
     }
 
+    /// Whether this pool is a volume on one device being made one
+    /// (fs-pool-1, `pool::Pool::convert`): its slots plain superblocks
+    /// until its first commit, which a volume mounted on it makes as a
+    /// pool's. False, the default.
+    fn makes_pool(&self) -> bool {
+        false
+    }
+
     /// The least generation a commit may take, less one (fs-pool-1): the
     /// highest generation any slot carrying the pool's id holds on any of
     /// its devices, and every generation the pool has written or tried to
@@ -205,6 +238,47 @@ pub trait BlockDevice {
     fn mend_sides(&mut self, number: u64, buffer: &Block, sides: Sides) -> Result<(), DeviceError> {
         let _ = (number, buffer, sides);
         Err(NO_SIDES)
+    }
+
+    /// Block `number` scrubbed through its pointer's `check` (fs-pool-1,
+    /// the pool's scrub and resilver): a pool reads every ONLINE, OUTGOING
+    /// and RESILVERING side of its column below any cache and, if `mend`
+    /// (the volume's guard: the pointer is the committed tree's, and
+    /// nothing since was handed or written there), writes the bytes of a
+    /// matching ONLINE or OUTGOING side to every side that did not match.
+    /// The good bytes are left in `buffer`. An error only when no side
+    /// matched and a side that may be a source gave one (a disk gone for a
+    /// moment is not damage). The default, a device with no sides:
+    /// `read_checked_block`'s answer, nothing written.
+    fn scrub_block(&mut self, number: u64, buffer: &mut Block, check: u32, mend: bool) -> Result<Scrubbed, DeviceError> {
+        let _ = mend;
+        let matched = if check == 0 {
+            self.read_block(number, buffer)?;
+            true
+        } else {
+            self.read_checked_block(number, buffer, check)?
+        };
+        Ok(Scrubbed { matched, lost: !matched, ..Scrubbed::default() })
+    }
+
+    /// Whether a pool's members are being rebuilt (fs-pool-1, the
+    /// resilver): None if no member is RESILVERING; else the generation of
+    /// the commit that made the last of them so - a walk that ends having
+    /// started at or after it, with no marks, rebuilt them all - or
+    /// u64::MAX while a member made RESILVERING waits for its commit. The
+    /// default: None.
+    fn resilver_stamp(&self) -> Option<u64> {
+        None
+    }
+
+    /// A walk that started with no marks at or after the commit `stamp`
+    /// names ended (fs-pool-1): the members being rebuilt are ONLINE from
+    /// the next commit, and the OUTGOING members they replace leave the
+    /// configuration. Whether anything changed (false if the stamp is no
+    /// longer the device's). The default: nothing.
+    fn resilver_done(&mut self, stamp: u64) -> bool {
+        let _ = stamp;
+        false
     }
 
     /// Every block written so far, on the medium - not only in the
@@ -831,11 +905,21 @@ impl<D: BlockDevice> BlockDevice for Look<D> {
     fn generation_floor(&self) -> u64 {
         self.0.generation_floor()
     }
+    fn makes_pool(&self) -> bool {
+        self.0.makes_pool()
+    }
     fn read_checked_heal(&mut self, number: u64, buffer: &mut Block, check: u32) -> Result<Heal, DeviceError> {
         self.0.read_checked_heal(number, buffer, check)
     }
     fn mend_sides(&mut self, _: u64, _: &Block, _: Sides) -> Result<(), DeviceError> {
         Err(LOOK_ONLY)
+    }
+    /// Read on every side, nothing written.
+    fn scrub_block(&mut self, number: u64, buffer: &mut Block, check: u32, _: bool) -> Result<Scrubbed, DeviceError> {
+        self.0.scrub_block(number, buffer, check, false)
+    }
+    fn resilver_stamp(&self) -> Option<u64> {
+        self.0.resilver_stamp()
     }
     /// Nothing was written: nothing to wait for.
     fn flush(&mut self) -> Result<(), DeviceError> {

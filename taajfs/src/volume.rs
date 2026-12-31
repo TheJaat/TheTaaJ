@@ -850,6 +850,10 @@ pub struct ScrubCounts {
     /// under a parent that carries none - that differ: neither can be
     /// believed over the other, so neither is written.
     pub unknown: u64,
+    /// On a pool (fs-pool-1): blocks no side could be read of, for a
+    /// device's error - not damage, and nothing below them visited, so a
+    /// resilver is not finished by this walk.
+    pub errors: u64,
 }
 
 /// A scrub under way (`Volume::scrub_start`, `scrub_step`; scrub-steps-1):
@@ -880,6 +884,26 @@ pub struct Scrub {
     deepest: usize,
     /// The blocks the last step read, pairs counted twice.
     last_reads: usize,
+    /// A pool's walk (fs-pool-1, taajfs-pools.md part 2, "Scrub, resilver,
+    /// replace"): every block the tree reaches, data and the free map's
+    /// own included, each read on every side (`BlockDevice::scrub_block`).
+    pool: bool,
+    /// The pool's members being rebuilt when the walk last started from
+    /// nothing (`BlockDevice::resilver_stamp`): another, and the walk
+    /// starts again from nothing - a member made RESILVERING while it ran
+    /// gets every block, not only those after.
+    stamp: Option<u64>,
+    /// The generation the walk last started from nothing at.
+    since: u64,
+    /// A block not scrubbed for a device's error, or a side it had to
+    /// write that the volume's guard did not let it: the members being
+    /// rebuilt stay so, and another walk is needed.
+    retry: bool,
+    /// Whether the walk's end made the members being rebuilt ONLINE.
+    resilvered: bool,
+    /// The files held for programs (J29) when the walk last started at the
+    /// root: walked as trees are; another set, and the walk starts again.
+    holds: Vec<u64>,
 }
 
 /// One thing a scrub still has to visit.
@@ -902,6 +926,8 @@ enum Visit {
     Attributes { block: Ptr, first: bool },
     /// Every block under `number` visited: it is finished.
     Finish { number: u64 },
+    /// A file's data block, on a pool (fs-pool-1): read on every side.
+    Data { block: Ptr },
 }
 
 /// What the volume tells a scrub under way of each commit: the blocks it
@@ -932,6 +958,19 @@ impl Scrub {
     /// How many blocks the last step read.
     pub fn last_reads(&self) -> usize {
         self.last_reads
+    }
+
+    /// On a pool: whether the walk's end made the members being rebuilt
+    /// ONLINE (fs-pool-1, the resilver).
+    pub fn resilvered(&self) -> bool {
+        self.resilvered
+    }
+
+    /// On a pool: whether members being rebuilt wait for another walk - a
+    /// block this one could not scrub for a device's error, or a side it
+    /// could not write.
+    pub fn waits(&self) -> bool {
+        self.retry
     }
 }
 
@@ -2183,6 +2222,11 @@ impl<D: BlockDevice> Volume<D> {
         // A pool's volume only on the pool (fs-pool-1): a member's slot
         // mounted alone would write one side of it.
         volume.pool = volume.sb.features() & FEATURE_POOL != 0;
+        // A volume on one device being made a pool (`pool::Pool::convert`):
+        // its commits from now on are the pool's.
+        if !volume.pool && volume.device.makes_pool() && volume.sb.volume_id().is_some() {
+            volume.pool = true;
+        }
         if volume.pool != volume.device.is_pool() {
             let why = match volume.sb.volume_id() {
                 Some(id) if volume.pool => format!("a member of pool {}: mount the pool", crate::pool::id_text(&id)),
@@ -3517,8 +3561,15 @@ impl<D: BlockDevice> Volume<D> {
     /// one (`scrub_step`). NoCopies on a volume whose blocks have none.
     /// Nothing is read yet: the walk is the steps' (scrub-steps-1).
     pub fn scrub_start(&mut self) -> Result<Scrub> {
-        if !self.sb.copies() {
+        if !self.sb.copies() && !self.pool {
             return Err(Error::NoCopies);
+        }
+        // A pool's member made RESILVERING waits for its commit (a stale
+        // member found at the mount): made now, so the walk can rebuild it.
+        if self.pool && self.device.resilver_stamp() == Some(u64::MAX) {
+            self.not_in_clone()?;
+            self.commit_held_first()?;
+            self.commit_unchanged()?;
         }
         self.scrub_log = Some(ScrubLog::default());
         let total = self.sb.total_blocks;
@@ -3532,9 +3583,128 @@ impl<D: BlockDevice> Volume<D> {
             counts: ScrubCounts::default(),
             deepest: 0,
             last_reads: 0,
+            pool: self.pool,
+            stamp: self.device.resilver_stamp(),
+            since: self.sb.generation,
+            retry: false,
+            resilvered: false,
+            holds: Vec::new(),
         };
-        scrub.stack.push(Visit::Dir { first: self.committed_root(), depth: 0, snapshots: false });
+        self.scrub_roots(&mut scrub);
         Ok(scrub)
+    }
+
+    /// The walk's roots on its stack: the committed tree, and on a pool
+    /// the files held for programs (J29), which no tree reaches.
+    fn scrub_roots(&self, scrub: &mut Scrub) {
+        scrub.stack.push(Visit::Dir { first: self.committed_root(), depth: 0, snapshots: false });
+        if scrub.pool {
+            scrub.holds = self.holds.iter().map(|h| h.id).collect();
+            for held in &self.holds {
+                scrub.stack.push(Visit::Inode { inode: (held.file.inode, held.file.check) });
+            }
+        }
+    }
+
+    /// A pool's walk started again from nothing (fs-pool-1): no marks, at
+    /// the committed root - a member made RESILVERING since it began, or
+    /// one no longer so.
+    fn scrub_restart(&mut self, scrub: &mut Scrub) {
+        self.scrub_log = Some(ScrubLog::default());
+        scrub.total = self.sb.total_blocks;
+        scrub.done = Bitmap::new(scrub.total);
+        scrub.finished = Bitmap::new(scrub.total);
+        scrub.stack.clear();
+        scrub.map_next = None;
+        scrub.generation = self.sb.generation;
+        scrub.since = self.sb.generation;
+        scrub.stamp = self.device.resilver_stamp();
+        scrub.retry = false;
+        self.scrub_roots(scrub);
+    }
+
+    /// The tree as it is now committed again, unchanged (fs-pool-1): what
+    /// writes a pool's configuration being written into every label.
+    fn commit_unchanged(&mut self) -> Result<()> {
+        let version = self.sb.version;
+        self.commit_as(self.committed_root(), version)
+    }
+
+    // ---- a pool's members (fs-pool-1, phase 2b) ----------------------
+
+    /// A change of a pool's members (taajfs-pools.md part 2: `Pool::replace`,
+    /// `attach`, `detach`, `offline`, `online`): the changes held so far
+    /// committed first (`commit_held_first` - so no block given out before
+    /// a member was written is committed after it, unseen by it), then
+    /// `change` on the device (the pool, or the cache over it), then a
+    /// commit of the tree unchanged that writes the new configuration in
+    /// every member's label. A member made RESILVERING is rebuilt by the
+    /// next walk that starts after that commit (`scrub_whole`). Refused by
+    /// the pool: its words, nothing written. A commit that fails ends the
+    /// pool's mount (its words too): assemble it again.
+    pub fn pool_change<T>(&mut self, change: impl FnOnce(&mut D) -> core::result::Result<T, String>) -> core::result::Result<T, String> {
+        if !self.pool {
+            return Err(String::from("the volume is not a pool"));
+        }
+        self.not_in_clone().map_err(|e| format!("{e}"))?;
+        self.commit_held_first().map_err(|e| format!("{e}"))?;
+        let value = change(&mut self.device)?;
+        // (A commit that fails without ending the mount - full - leaves
+        // the change to the next commit of this mount: said so.)
+        self.commit_unchanged().map_err(|e| format!("the commit failed: {e} (the change waits for the next commit of this mount)"))?;
+        Ok(value)
+    }
+
+    /// `pool add` (taajfs-pools.md part 2, "Adding room"): `change` on the
+    /// device adds the group, EMPTY (`Pool::add`), or finds the EMPTY one
+    /// given again (`Pool::finish_add`), and says the volume's size after
+    /// it and whether commit A is to be made (a new group, or a JOINING
+    /// member without the last commit's slot). Commit A, the tree and the
+    /// size unchanged; then commit B, `resize` to the new size, in whose
+    /// slot blocks the group is ONLINE (its state derived from the size).
+    /// A cut leaves the group EMPTY or ONLINE; `pool add` with the same
+    /// devices finishes an EMPTY one. The volume's size after.
+    pub fn pool_add(&mut self, change: impl FnOnce(&mut D) -> core::result::Result<(u64, bool), String>) -> core::result::Result<u64, String> {
+        if !self.pool {
+            return Err(String::from("the volume is not a pool"));
+        }
+        self.not_in_clone().map_err(|e| format!("{e}"))?;
+        self.commit_held_first().map_err(|e| format!("{e}"))?;
+        let (total, commit_a) = change(&mut self.device)?;
+        if commit_a {
+            self.commit_unchanged().map_err(|e| format!("commit A failed: {e}"))?;
+        }
+        self.resize(total).map_err(|e| format!("commit B failed (the group stays EMPTY; `pool add` with the same devices finishes it): {e}"))?;
+        Ok(total)
+    }
+
+    /// A volume on one device made a pool (taajfs-pools.md part 2, "One
+    /// device made a pool"; `pool::Pool::convert`, offline): mounted on the
+    /// pool `convert` made of its device, its tree committed twice
+    /// unchanged as version 26 with FEATURE_POOL - once into each slot,
+    /// with labels, records off - so no slot is left that code without
+    /// pools would mount as a plain volume, as `raise_version` does. A cut
+    /// between leaves the first slot a pool's and the other the plain
+    /// volume's, the same tree. Refused unless the device is being made a
+    /// pool, and for a volume without an id, encrypted, or with copies
+    /// (`drop_copies` first).
+    pub fn make_pool(&mut self) -> Result<()> {
+        if !self.device.makes_pool() || !self.pool {
+            return Err(Error::Corrupt(String::from("the volume is not on a device being made a pool")));
+        }
+        if self.encrypted() {
+            return Err(Error::Encrypted("not made a pool: a pool is not encrypted in this lane"));
+        }
+        if self.copies || self.sb.volume_id().is_none() || self.sb.version < VERSION_CHECKSUMS {
+            return Err(Error::Corrupt(String::from("a volume is made a pool only with a volume id, version 8's checks, and no copies")));
+        }
+        self.not_in_clone()?;
+        self.commit_held_first()?;
+        let version = self.sb.version.max(VERSION_BIG);
+        self.commit_as(self.committed_root(), version)?;
+        self.commit_as(self.committed_root(), version)?;
+        self.lowest = version;
+        Ok(())
     }
 
     /// The scrub ended - done, failed or given up: commits stop telling
@@ -3559,12 +3729,24 @@ impl<D: BlockDevice> Volume<D> {
     /// place: nothing that points to the block changes, and a power cut
     /// while writing leaves the other one of the pair whole.
     pub fn scrub_step(&mut self, scrub: &mut Scrub, budget: usize) -> Result<bool> {
-        if !self.sb.copies() {
+        if !self.sb.copies() && !self.pool {
             self.scrub_log = None;
             return Err(Error::NoCopies);
         }
-        if self.sb.generation != scrub.generation {
+        if scrub.pool && self.device.resilver_stamp() != scrub.stamp {
+            // Members being rebuilt that the walk did not start with (or
+            // no longer the same): from nothing again, so that none is
+            // marked ONLINE by a walk that started before it was written.
+            self.scrub_restart(scrub);
+        } else if self.sb.generation != scrub.generation {
             self.scrub_since_commit(scrub);
+        } else if scrub.pool && !self.holds.iter().map(|h| h.id).eq(scrub.holds.iter().copied()) {
+            // A file held or let go since: the walk goes again from its
+            // roots (a block a hold let go may be given out again before
+            // any commit), keeping what it marked.
+            scrub.stack.clear();
+            scrub.map_next = None;
+            self.scrub_roots(scrub);
         }
         let mut wrote = false;
         // The budget is of pairs read, the step's own work; reads to go
@@ -3582,7 +3764,8 @@ impl<D: BlockDevice> Volume<D> {
         // the commit that wrote them names them.
         let mut map_done = false;
         if scrub.stack.is_empty() && paired(scrub) < budget && spent < reads_most {
-            let map: Vec<Ptr> = match self.map.as_ref().filter(|map| map.copies) {
+            // (A pool's map has no copies, and is scrubbed whole.)
+            let map: Vec<Ptr> = match self.map.as_ref().filter(|map| map.copies || scrub.pool) {
                 Some(map) => core::iter::once((map.index, self.sb.map_check)).chain(map.pointers()).collect(),
                 None => Vec::new(),
             };
@@ -3609,8 +3792,54 @@ impl<D: BlockDevice> Volume<D> {
                 scrub.counts.mended += mended;
                 scrub.counts.lost += lost;
             }
+            if scrub.pool {
+                self.scrub_resilvered(scrub)?;
+            }
         }
         Ok(done)
+    }
+
+    /// A pool's walk ended (fs-pool-1, taajfs-pools.md part 2): if it
+    /// started from nothing at or after the commit that made the last
+    /// member being rebuilt RESILVERING, and every block was scrubbed, a
+    /// commit with the tree unchanged marks them ONLINE (and removes the
+    /// OUTGOING members they replace). Else they stay RESILVERING, and
+    /// another walk is needed (`Scrub::waits`). Held changes are committed
+    /// first: their blocks went to those members too.
+    fn scrub_resilvered(&mut self, scrub: &mut Scrub) -> Result<()> {
+        let Some(stamp) = scrub.stamp.filter(|&s| s != u64::MAX && s <= scrub.since) else {
+            return Ok(());
+        };
+        if scrub.retry || self.device.resilver_stamp() != Some(stamp) {
+            scrub.retry = true;
+            return Ok(());
+        }
+        self.commit_held_first()?;
+        if self.device.resilver_stamp() != Some(stamp) || !self.device.resilver_done(stamp) {
+            scrub.retry = true;
+            return Ok(());
+        }
+        self.commit_unchanged()?;
+        scrub.resilvered = true;
+        Ok(())
+    }
+
+    /// A scrub on a pool run to its end (fs-pool-1: `tfstool pool scrub`,
+    /// and what follows a replace, an attach or an online): the walk's
+    /// counts, whether it made the members being rebuilt ONLINE, and
+    /// whether they wait for another walk.
+    pub fn scrub_whole(&mut self) -> Result<Scrub> {
+        let mut scrub = self.scrub_start()?;
+        loop {
+            match self.scrub_step(&mut scrub, 256) {
+                Ok(true) => return Ok(scrub),
+                Ok(false) => {}
+                Err(error) => {
+                    self.scrub_stop();
+                    return Err(error);
+                }
+            }
+        }
     }
 
     /// After a commit: the blocks freed cleared from the marks (all of
@@ -3640,7 +3869,12 @@ impl<D: BlockDevice> Volume<D> {
         }
         scrub.stack.clear();
         scrub.map_next = None;
-        scrub.stack.push(Visit::Dir { first: self.committed_root(), depth: 0, snapshots: false });
+        if scrub.pool {
+            // The held files too (J29): no tree reaches them.
+            self.scrub_roots(scrub);
+        } else {
+            scrub.stack.push(Visit::Dir { first: self.committed_root(), depth: 0, snapshots: false });
+        }
         scrub.generation = self.sb.generation;
     }
 
@@ -3653,10 +3887,59 @@ impl<D: BlockDevice> Volume<D> {
             return Ok((None, 0));
         }
         if scrub.done.get(number) == Some(true) {
-            return Ok((self.read_checked((number, check)).ok(), 1));
+            return Ok(match self.read_checked((number, check)) {
+                Ok(block) => (Some(block), 1),
+                Err(error) => {
+                    // (On a pool, a device's error leaves what is below it
+                    // unvisited: not a whole walk.)
+                    if scrub.pool && !damage(&error) {
+                        scrub.counts.errors += 1;
+                        scrub.retry = true;
+                    }
+                    (None, 1)
+                }
+            });
         }
         scrub.done.set(number, true);
+        if scrub.pool {
+            return Ok((self.scrub_sides(scrub, number, check, wrote), 2));
+        }
         Ok((self.scrub_pair(scrub, number, check, wrote)?, 2))
+    }
+
+    /// Block `number` scrubbed on every side of a pool (fs-pool-1): the
+    /// device reads each and writes a matching good side's bytes to those
+    /// that differ - if the guard of `mend_sides` holds, which for a block
+    /// the walk reached through the tree as it is now it does. Its good
+    /// bytes, or None if lost or not read (a device's error: counted, and
+    /// the walk not whole).
+    fn scrub_sides(&mut self, scrub: &mut Scrub, number: u64, check: u32, wrote: &mut bool) -> Option<Block> {
+        let mend = self.mending && self.used.get(number) == Some(true) && !self.written.contains_key(&number) && !self.fresh.contains(&number);
+        let mut block = empty_block();
+        scrub.counts.pairs += 1;
+        match self.device.scrub_block(number, &mut block, check, mend) {
+            Ok(found) => {
+                if found.mended > 0 {
+                    scrub.counts.mended += 1;
+                    *wrote = true;
+                }
+                if found.unknown {
+                    scrub.counts.unknown += 1;
+                }
+                if found.refused {
+                    scrub.retry = true;
+                }
+                if found.lost {
+                    scrub.counts.lost += 1;
+                }
+                found.matched.then_some(block)
+            }
+            Err(_) => {
+                scrub.counts.errors += 1;
+                scrub.retry = true;
+                None
+            }
+        }
     }
 
     /// Block `number` read from the medium with its copy, counted, and the
@@ -3708,6 +3991,7 @@ impl<D: BlockDevice> Volume<D> {
                 scrub.finished.set(number, true);
                 Ok(0)
             }
+            Visit::Data { block } => Ok(self.scrub_block(scrub, block, wrote)?.1),
             Visit::Dir { first, depth, snapshots } => {
                 if depth > MAX_DEPTH + 1 || finished(scrub, first.0) {
                     return Ok(0);
@@ -3756,7 +4040,12 @@ impl<D: BlockDevice> Volume<D> {
                 // A file's index blocks (version 8): those its pointers
                 // name, a level above its data or two. A symbolic link and
                 // an inline file have none; data blocks have no copy.
-                if inode.is_v8() && inode.kind == TYPE_FILE && inode.inline.is_none() && (1..=max_depth(self.sb.version)).contains(&inode.depth) {
+                if scrub.pool && inode.is_v8() && inode.kind == TYPE_FILE && inode.inline.is_none() && inode.depth == 0 {
+                    // A pool's scrub reads data too: the inode's own.
+                    for (&number, &check) in inode.blocks.iter().zip(&inode.checks).filter(|(&n, _)| n != 0) {
+                        scrub.stack.push(Visit::Data { block: (number, check) });
+                    }
+                } else if inode.is_v8() && inode.kind == TYPE_FILE && inode.inline.is_none() && (1..=max_depth(self.sb.version)).contains(&inode.depth) {
                     for (&number, &check) in inode.blocks.iter().zip(&inode.checks).filter(|(&n, _)| n != 0) {
                         scrub.stack.push(Visit::Index { block: (number, check), level: inode.depth });
                     }
@@ -3772,11 +4061,20 @@ impl<D: BlockDevice> Volume<D> {
                     return Ok(0);
                 }
                 let (block, reads) = self.scrub_block(scrub, pointer, wrote)?;
-                if let (Some(block), 2..) = (block, level) {
+                if let (Some(block), 2..) = (&block, level) {
                     scrub.stack.push(Visit::Finish { number: pointer.0 });
                     for at in 0..INDEX8_POINTERS {
-                        if let Some(child) = get_pointer(&block, at * POINTER, self.sb.version).filter(|p| p.0 != 0) {
+                        if let Some(child) = get_pointer(block, at * POINTER, self.sb.version).filter(|p| p.0 != 0) {
                             scrub.stack.push(Visit::Index { block: child, level: level - 1 });
+                        }
+                    }
+                } else if let (Some(block), true) = (&block, scrub.pool && level == 1 && self.sb.version >= VERSION_CHECKSUMS) {
+                    // A pool's scrub reads data too: the pointers of an
+                    // index block a level above it.
+                    scrub.stack.push(Visit::Finish { number: pointer.0 });
+                    for at in 0..INDEX8_POINTERS {
+                        if let Some(child) = get_pointer(block, at * POINTER, self.sb.version).filter(|p| p.0 != 0) {
+                            scrub.stack.push(Visit::Data { block: child });
                         }
                     }
                 } else {

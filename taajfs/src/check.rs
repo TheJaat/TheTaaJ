@@ -141,6 +141,9 @@ pub struct Walker<'d, D: BlockDevice> {
     pub links: u64,
     /// Blocks whose check was verified, and found as written.
     pub checked: u64,
+    /// Pointers that carry no check (a block an older version wrote), data
+    /// ones included: what a volume made a pool may not hold (fs-pool-1).
+    pub unchecked: u64,
     /// The newest time an inode holds.
     pub newest: u64,
     /// Blocks whose owner is wanted (`owners`), and who it is.
@@ -200,6 +203,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             directories: 0,
             links: 0,
             checked: 0,
+            unchecked: 0,
             newest: 0,
             wanted: BTreeSet::new(),
             owners: BTreeMap::new(),
@@ -259,6 +263,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         }
         let mut block = empty_block();
         if check == 0 {
+            self.unchecked += 1;
             self.device.read_block(number, &mut block).map_err(|e| format!("block {number} cannot be read: {e}"))?;
             return Ok(block);
         }
@@ -945,6 +950,9 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             if !self.mark(number, path) {
                 return Err((Some(number), format!("a data block, {number}, is another file's too")));
             }
+            if check == 0 && self.keeping.is_none() {
+                self.unchecked += 1;
+            }
             if self.keeping.is_some() {
                 let block = self.read((number, check)).map_err(|why| (Some(number), format!("a data block: {why}")))?;
                 self.keeping.as_mut().expect("keeping").extend_from_slice(&block);
@@ -1201,6 +1209,10 @@ pub struct Report {
     pub directories: u64,
     pub links: u64,
     pub checked: u64,
+    /// Pointers of the live tree that carry no check, data ones included
+    /// (blocks an older version wrote, `fsck --upgrade` gives them one):
+    /// a volume is made a pool only with none (fs-pool-1).
+    pub unchecked: u64,
     /// Blocks in use: the tree's, the superblocks, the map's own.
     pub in_use: u64,
     pub newest: u64,
@@ -1511,7 +1523,7 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
     let mut walker = Walker::new(device, sb);
     let whole = walker.walk((sb.root_dir, sb.root_check), &mut |_| {});
     let mut problems = core::mem::take(&mut walker.problems);
-    let (files, directories, links, checked, newest) = (walker.files, walker.directories, walker.links, walker.checked, walker.newest);
+    let (files, directories, links, checked, unchecked, newest) = (walker.files, walker.directories, walker.links, walker.checked, walker.unchecked, walker.newest);
     let mut reached = core::mem::replace(&mut walker.reached, Bitmap::new(0));
     let quotas = sb.features() & FEATURE_QUOTAS != 0;
     // The quotas (J117) against the walk's count - unless damage hid
@@ -1632,6 +1644,7 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
         directories,
         links,
         checked,
+        unchecked,
         in_use,
         newest,
         reached,

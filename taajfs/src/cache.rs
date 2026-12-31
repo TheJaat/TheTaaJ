@@ -141,7 +141,7 @@ use core::alloc::Layout;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use crate::device::{BlockDevice, DeviceError, Heal, Refusal, Sides};
+use crate::device::{BlockDevice, DeviceError, Heal, Refusal, Scrubbed, Sides};
 use crate::format::{block_check, Block, BLOCK_SIZE};
 use crate::sync::{Guard, Lock};
 
@@ -1033,8 +1033,18 @@ impl<D: BlockDevice> Cache<D> {
                         self.record(number, generation, check);
                         return Ok(Heal { matched: true, sides: 0 });
                     }
-                    if dirty || tries >= FETCH_TRIES {
+                    if dirty {
                         return Ok(Heal { matched: false, sides: 0 });
+                    }
+                    if tries >= FETCH_TRIES {
+                        // Other readers kept putting plainly read bytes of a
+                        // bad side back meanwhile (fs-pool-1, 2b: they could
+                        // make this read answer a mismatch the device does
+                        // not have): the device asked through the check, its
+                        // answer given and not kept.
+                        let mut device = self.device.lock();
+                        self.misses.fetch_add(1, Relaxed);
+                        return if heal { device.read_checked_heal(number, buffer, check) } else { Ok(Heal { matched: device.read_checked_block(number, buffer, check)?, sides: 0 }) };
                     }
                     // Read plainly from one side, perhaps a bad one: let go
                     // (if still those bytes), and the device asked.
@@ -1410,6 +1420,41 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
 
     fn mend_sides(&mut self, number: u64, buffer: &Block, sides: Sides) -> Result<(), DeviceError> {
         self.device.get_mut().mend_sides(number, buffer, sides)
+    }
+
+    /// Straight to the device, below what this cache keeps (fs-pool-1: a
+    /// scrub reads every side of the medium). Bytes kept clean that are
+    /// not the good ones it found - read plainly from a bad side - are let
+    /// go; a block held to be written is never the committed tree's, so
+    /// never scrubbed.
+    fn scrub_block(&mut self, number: u64, buffer: &mut Block, check: u32, mend: bool) -> Result<Scrubbed, DeviceError> {
+        let found = self.device.get_mut().scrub_block(number, buffer, check, mend)?;
+        if found.matched {
+            let shard = self.shard(number);
+            let mut held = shard.lock();
+            if let Some(entry) = held.blocks.get(&number) {
+                if !entry.dirty && held.arena.get(entry.slot)[..] != buffer[..] {
+                    held.forget(number);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn resilver_stamp(&self) -> Option<u64> {
+        if self.pool {
+            self.device.lock().resilver_stamp()
+        } else {
+            None
+        }
+    }
+
+    fn resilver_done(&mut self, stamp: u64) -> bool {
+        self.device.get_mut().resilver_done(stamp)
+    }
+
+    fn makes_pool(&self) -> bool {
+        self.pool && self.device.lock().makes_pool()
     }
 
     fn is_pool(&self) -> bool {

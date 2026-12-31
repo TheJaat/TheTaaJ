@@ -46,11 +46,15 @@
 //! one - writes the good bytes back to them (`read_checked_heal`,
 //! `mend_sides`). The pool never writes a side on its own decision.
 //!
-//! What this module does not do yet (phase 2b): the scrub and resilver
-//! walks, replace, attach, detach, offline, online, `pool add`, and a
-//! volume made a pool. Their states are in the format and in the choice
-//! of sides already: RESILVERING members are written and read last,
-//! OUTGOING ones are written and read, JOINING ones are written.
+//! Phase 2b: `scrub_block` reads a block on every side and mends those
+//! that differ (the volume's walk calls it under its guard, and the same
+//! walk rebuilds members being RESILVERING: `resilver_stamp`,
+//! `resilver_done`); `replace`, `attach`, `detach`, `offline`, `online`
+//! change the members, each in one commit of the tree unchanged
+//! (`Volume::pool_change`); `add` and `finish_add` a group, in two
+//! (`Volume::pool_add`); `convert` makes a volume on one device a pool
+//! (`Volume::make_pool`); `import_only` settles a split brain; `inspect`
+//! judges a pool opened to read as a mount would.
 
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -58,7 +62,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::device::{BlockDevice, DeviceError, Heal, Refusal, Sides};
+use crate::device::{BlockDevice, DeviceError, Heal, Refusal, Scrubbed, Sides};
 use crate::format::{
     block_check, empty_block, get_u32, get_u64, put_u32, put_u64, Block, Superblock, BLOCK_SIZE, FEATURE_POOL, FEATURE_VOLUME_ID, FIRST_DATA, MAX_BLOCKS26,
     SUPER_A, SUPER_B, VERSION_BIG, VOLUME_ID_SIZE,
@@ -226,6 +230,10 @@ pub struct MemberEntry {
     pub column: u16,
     pub side: u16,
     pub state: MemberState,
+    /// A FAULTED, MISSING or OFFLINE member a replace's NEW takes the
+    /// place of (fs-pool-1): removed by the commit that makes NEW ONLINE.
+    /// Byte 39 of its record, 1; else 0.
+    pub replaced: bool,
 }
 
 /// An epoch of the lineage: a random id, and the generation of its first
@@ -339,6 +347,7 @@ impl Label {
             put_u16(block, at + 34, member.column);
             put_u16(block, at + 36, member.side);
             block[at + 38] = member.state as u8;
+            block[at + 39] = u8::from(member.replaced);
         }
         let crc = block_check(&block[LABEL_AT..LABEL_CRC_AT]);
         put_u32(block, LABEL_CRC_AT, crc);
@@ -495,9 +504,10 @@ impl Label {
                 column: get_u16(block, at + 34),
                 side: get_u16(block, at + 36),
                 state: MemberState::from_byte(block[at + 38]).ok_or("a member state not known")?,
+                replaced: bytes[39] == 1,
             };
-            if bytes[39] != 0 {
-                return Err("a spare byte of a member is not zero");
+            if bytes[39] > 1 || (entry.replaced && !matches!(entry.state, MemberState::Faulted | MemberState::Missing | MemberState::Offline)) {
+                return Err("a member's replaced mark is not 0, or not 1 on a FAULTED, MISSING or OFFLINE member");
             }
             if entry.id == [0; ID_SIZE] {
                 return Err("a member with no id");
@@ -618,6 +628,10 @@ const OUTSIDE: DeviceError = DeviceError::new("a block outside the pool's groups
 const OFFSET_OVERFLOW: DeviceError = DeviceError::new("a block's place on its member does not fit 64 bits");
 const NO_SHRINK: DeviceError = DeviceError::new("a pool is not made smaller");
 const NO_GROW: DeviceError = DeviceError::new("a pool grows only by a group of its own");
+/// Commit B asked for while a JOINING member of the group is not here,
+/// failed, or does not hold the committed generation's slot: refused
+/// before anything is written (part 2, "Adding room").
+pub const JOINING_NOT_READY: DeviceError = DeviceError::new("a member of the group being added is not here, failed, or holds no slot of the last commit: the group stays EMPTY");
 
 /// A valid slot found on a device at assembly.
 struct Seen {
@@ -638,6 +652,10 @@ struct Member<M> {
     failed: bool,
     /// Written since its last flush (or durable write).
     dirty: bool,
+    /// The generation of the newest slot it is known to hold: its newest
+    /// valid one at assembly, then each slot of the pool's that landed on
+    /// it (0: none of this pool's).
+    at: u64,
     counts: Counts,
 }
 
@@ -667,6 +685,9 @@ pub struct Counts {
     pub checksum: u64,
     /// Blocks written to it with a matching side's bytes.
     pub mends: u64,
+    /// Blocks a scrub found bad on it and on every other side that may be
+    /// a source: lost, not mended.
+    pub lost: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -749,6 +770,34 @@ pub struct Pool<M: BlockDevice> {
     /// What assembly and the mount found worth saying: devices ignored,
     /// members missing.
     notes: Vec<String>,
+    /// The configuration last acknowledged (G's before the mount, then
+    /// M's): what `config`, the configuration being written, is compared
+    /// with - a member whose state differs, or that is new, gets `since`
+    /// this commit; a change of the members written begins an epoch.
+    base: Config,
+    /// Members whose `since` the next commit sets though their state does
+    /// not change: a gone member that a replace names as the one it
+    /// replaces (its `since` then equals NEW's, `resilver_done`).
+    /// Devices that leave the configuration with the next commit (a
+    /// detach, a replace finished): their slot blocks cleared, best
+    /// effort, so that none is taken later for an old state of the pool -
+    /// once the commit after that one is acknowledged (`clear_next`):
+    /// until then their slot of the commit before the one that left them
+    /// out is a copy of P_G for the mount, if the next slot write tears on
+    /// every member that stays (part 2, step 2's "no copy of P_G").
+    clear_after: Vec<usize>,
+    /// Devices left out by the last acknowledged commit, cleared when the
+    /// next one is acknowledged.
+    clear_next: Vec<usize>,
+    /// The generation the committed one was built on (its label's
+    /// previous): the only other one a repair may reopen (`mounted`).
+    built_on: u64,
+    /// A volume on one device being made a pool (`Pool::convert`): its
+    /// slots are plain superblocks until the first commit.
+    converting: bool,
+    /// Devices set aside by `import_only`: not judged, taken back as new
+    /// disks by the mount if listed.
+    aside: Vec<usize>,
 }
 
 fn bit(member: usize) -> Sides {
@@ -767,34 +816,66 @@ impl<M: BlockDevice> Pool<M> {
     /// chosen, two devices with one member id, two valid slots of one
     /// generation that differ. Nothing is written.
     pub fn assemble(devices: Vec<M>, options: Options) -> Result<Pool<M>, String> {
+        Self::assemble_with(devices, options, None)
+    }
+
+    /// The pool on `devices` as `assemble` finds it, but from the members
+    /// `only` names alone (`pool import --only`, part 2, mount step 5: a
+    /// split brain settled by choosing a side). Every other device of the
+    /// pool still raises the floor, and is neither compared nor judged:
+    /// the mount takes each the chosen configuration lists back as a new
+    /// disk, RESILVERING from its first commit and overwritten (`pool
+    /// online --discard`); one it does not list is ignored. Each member
+    /// named must be among the devices.
+    pub fn import_only(devices: Vec<M>, options: Options, only: &[[u8; ID_SIZE]]) -> Result<Pool<M>, String> {
+        if only.is_empty() {
+            return Err(String::from("import --only names the members to keep"));
+        }
+        Self::assemble_with(devices, options, Some(only))
+    }
+
+    fn assemble_with(devices: Vec<M>, options: Options, only: Option<&[[u8; ID_SIZE]]>) -> Result<Pool<M>, String> {
         let mut found: Vec<Member<M>> = Vec::new();
         let mut others = 0;
+        let mut devices_seen = 0usize;
         for mut device in devices {
             let mut slots = [None, None];
             let mut unread = None;
+            let mut unreadable = 0;
             for (index, number) in [SUPER_A, SUPER_B].into_iter().enumerate() {
                 let mut block = empty_block();
                 if let Err(error) = device.read_block(number, &mut block) {
                     unread = Some((number, error));
+                    unreadable += 1;
                     continue;
                 }
                 if let Some((sb, label)) = parse_slot(&block) {
                     slots[index] = Some(Seen { block: alloc::boxed::Box::new(block), sb, label });
                 }
             }
-            if slots.iter().all(Option::is_none) {
-                others += 1;
-                continue;
+            // Neither slot block reads: whether it is a member, and of
+            // what generation, is unknown - the floor may miss it, as for
+            // one slot that does not read below. Refused, as that is
+            // (fs-pool-1, 2b): not passed over as "not a pool's".
+            if unreadable == 2 {
+                let (_, error) = unread.expect("a read failed");
+                return Err(format!("device {}: neither of its slot blocks can be read ({error}): a member unreadable, refused (leave the device out to assemble without it)", devices_seen));
             }
-            // A slot block of a member that does not read: its generation
-            // unknown, so the floor may miss it and a commit take its
-            // number again. Refused; leaving the device out mounts the
-            // pool without it.
+            devices_seen += 1;
+            // A slot block that does not read: its generation unknown, so
+            // the floor may miss it and a commit take its number again -
+            // also when the other is no slot of a pool (the unread one may
+            // be). Refused; leaving the device out mounts the pool without
+            // it.
             if let Some((number, error)) = unread {
                 let id = slots.iter().flatten().next().map(|s| s.label.member).unwrap_or_default();
                 return Err(format!("member {}: its slot block {number} cannot be read ({error}): refused (leave the device out to assemble without it)", id_text(&id)));
             }
-            let member = Member { device, id: [0; ID_SIZE], slots, failed: false, dirty: false, counts: Counts::default() };
+            if slots.iter().all(Option::is_none) {
+                others += 1;
+                continue;
+            }
+            let member = Member { device, id: [0; ID_SIZE], slots, failed: false, dirty: false, at: 0, counts: Counts::default() };
             found.push(member);
         }
         let pools: BTreeSet<[u8; ID_SIZE]> = found.iter().map(|m| m.newest().label.pool).collect();
@@ -852,7 +933,20 @@ impl<M: BlockDevice> Pool<M> {
             }
             kept.push(member);
         }
-        let found = kept;
+        let mut found = kept;
+        for member in &mut found {
+            member.at = member.newest().sb.generation;
+        }
+        // `import --only`: the others set aside, compared with nothing.
+        let mut aside = Vec::new();
+        if let Some(only) = only {
+            if let Some(missing) = only.iter().find(|id| !found.iter().any(|m| &m.id == *id)) {
+                return Err(format!("member {} is not among the devices given", id_text(missing)));
+            }
+            let (chosen, rest): (Vec<Member<M>>, Vec<Member<M>>) = found.into_iter().partition(|m| only.contains(&m.id));
+            found = chosen;
+            aside = rest;
+        }
         if others > 0 {
             notes.push(format!("{others} device(s) given hold no slot of a pool, and are left out"));
         }
@@ -898,20 +992,26 @@ impl<M: BlockDevice> Pool<M> {
                 newest = Some(g);
                 break;
             }
-            let landed = match compared.iter().find(|(_, s)| s.sb.generation == previous) {
-                Some(&(_, before)) => holders.iter().any(|h| {
+            // P_G's configuration: every slot of one commit holds the same,
+            // so one set aside (a slot that says its member is being
+            // rebuilt - such as the one a target made ONLINE by G holds of
+            // P_G) still says it, if no other is here.
+            let before = compared.iter().map(|&(_, s)| s).chain(found.iter().flat_map(|m| m.slots.iter().flatten()).filter(|s| s.label.own().state != MemberState::Joining)).find(|s| s.sb.generation == previous);
+            let landed = match before {
+                Some(before) => holders.iter().any(|h| {
                     before.label.config.member(&h.label.member).is_some_and(|i| matches!(before.label.config.members[i].state, MemberState::Online | MemberState::Resilvering | MemberState::Outgoing))
                 }),
                 // No copy of P_G anywhere: the next commit's slot write
                 // tore on every member that held it (the slot it goes to is
-                // P_G's). Told by G's own labels: a holder whose state in G
-                // did not change in G (`since` below G) was written in P_G
-                // too, in a good state; one new in G (JOINING) was not, and
-                // a holder being rebuilt is no holder (above).
-                None => holders.iter().any(|h| {
-                    let own = h.label.own();
-                    matches!(own.state, MemberState::Online | MemberState::Outgoing) && own.since < g
-                }),
+                // P_G's). Told by G's own labels: a holder ONLINE or OUTGOING
+                // in G was written in P_G too, whatever its `since` - ONLINE
+                // is entered only from a written state (RESILVERING at a
+                // resilver's end, JOINING at commit B, OUTGOING when a
+                // replace is given up), OUTGOING only from ONLINE - and any
+                // slot of G exists only once G's tree is on every written
+                // member. A member new in G is RESILVERING or JOINING, and
+                // neither holds for G (above).
+                None => holders.iter().any(|h| matches!(h.label.own().state, MemberState::Online | MemberState::Outgoing)),
             };
             if landed {
                 newest = Some(g);
@@ -980,7 +1080,18 @@ impl<M: BlockDevice> Pool<M> {
             slot: None,
             grown: 0,
             notes,
+            base: Config { groups: Vec::new(), members: Vec::new(), lineage: Vec::new() },
+            clear_after: Vec::new(),
+            clear_next: Vec::new(),
+            built_on: 0,
+            converting: false,
+            aside: Vec::new(),
         };
+        pool.base = pool.config.clone();
+        for member in aside {
+            pool.aside.push(pool.members.len());
+            pool.members.push(member);
+        }
         pool.grown = pool.config.online_blocks();
         pool.map_devices();
         pool.early_sides();
@@ -1002,7 +1113,7 @@ impl<M: BlockDevice> Pool<M> {
 
     /// For each of the configuration's members, the device that is it.
     fn map_devices(&mut self) {
-        self.device_of = self.config.members.iter().map(|entry| self.members.iter().position(|m| m.id == entry.id)).collect();
+        self.device_of = self.config.members.iter().map(|entry| self.members.iter().enumerate().position(|(d, m)| m.id == entry.id && !self.aside.contains(&d))).collect();
         self.pending = vec![None; self.config.members.len()];
         self.refresh_roles();
     }
@@ -1085,13 +1196,13 @@ impl<M: BlockDevice> Pool<M> {
         let members: Vec<MemberEntry> = found
             .iter()
             .enumerate()
-            .map(|(n, (_, blocks))| MemberEntry { id: ids[n], since: 0, blocks: *blocks, group: 0, column: (n / usize::from(sides)) as u16, side: (n % usize::from(sides)) as u16, state: MemberState::Online })
+            .map(|(n, (_, blocks))| MemberEntry { id: ids[n], since: 0, blocks: *blocks, group: 0, column: (n / usize::from(sides)) as u16, side: (n % usize::from(sides)) as u16, state: MemberState::Online, replaced: false })
             .collect();
         let config = Config { groups: vec![group], members, lineage: Vec::new() };
         let members = found
             .into_iter()
             .enumerate()
-            .map(|(n, (device, _))| Member { device, id: ids[n], slots: [None, None], failed: false, dirty: false, counts: Counts::default() })
+            .map(|(n, (device, _))| Member { device, id: ids[n], slots: [None, None], failed: false, dirty: false, at: 0, counts: Counts::default() })
             .collect();
         let mut made = Pool {
             members,
@@ -1112,6 +1223,12 @@ impl<M: BlockDevice> Pool<M> {
             slot: None,
             grown: total,
             notes: Vec::new(),
+            base: Config { groups: Vec::new(), members: Vec::new(), lineage: Vec::new() },
+            clear_after: Vec::new(),
+            clear_next: Vec::new(),
+            built_on: 0,
+            converting: false,
+            aside: Vec::new(),
         };
         made.map_devices();
         Ok(made)
@@ -1138,6 +1255,15 @@ impl<M: BlockDevice> Pool<M> {
     /// missing.
     pub fn notes(&self) -> &[String] {
         &self.notes
+    }
+
+    /// Where member `member` holds logical block `logical`: the block
+    /// number on its device, if it is a side of the column holding it
+    /// (`tfstool damage --member`, a test by hand).
+    pub fn place_of(&self, logical: u64, member: &[u8; ID_SIZE]) -> Option<u64> {
+        let piece = self.locate(logical, 1).ok()?;
+        let i = self.config.member(member)?;
+        self.column(piece.group, piece.column).any(|j| j == i).then_some(piece.offset)
     }
 
     /// The devices, handed back (a test's look at what landed).
@@ -1173,7 +1299,7 @@ impl<M: BlockDevice> Pool<M> {
                     Some(d) if self.members[d].failed => String::from("failed in this mount"),
                     Some(d) => {
                         let c = self.members[d].counts;
-                        format!("{} reads, {} writes, {} checksum, {} mended", c.reads, c.writes, c.checksum, c.mends)
+                        format!("{} reads, {} writes, {} checksum, {} mended, {} lost", c.reads, c.writes, c.checksum, c.mends, c.lost)
                     }
                 };
                 out.push_str(&format!("    column {} side {}: member {} {} (since {}): {here}\n", entry.column, entry.side, id_text(&entry.id), state.name(), entry.since));
@@ -1196,10 +1322,15 @@ impl<M: BlockDevice> Pool<M> {
     fn now_state(&self, i: usize) -> MemberState {
         let state = self.pending[i].unwrap_or(self.config.members[i].state);
         if self.failed(i) && state.written() && state != MemberState::Joining {
-            MemberState::Faulted
-        } else {
-            state
+            return MemberState::Faulted;
         }
+        // A JOINING member of a group the volume grew over (commit B): a
+        // good side for the step rules from then on, ONLINE in the label
+        // only if the commit's size reaches the group (`next_config`).
+        if state == MemberState::Joining && !self.failed(i) && self.counted_online(&self.config.groups[usize::from(self.config.members[i].group)]) {
+            return MemberState::Online;
+        }
+        state
     }
 
     fn refresh_roles(&mut self) {
@@ -1238,7 +1369,7 @@ impl<M: BlockDevice> Pool<M> {
             if !self.counted_online(group) {
                 continue;
             }
-            if group.state == GroupState::Empty && self.column_all(g).any(|i| self.failed(i)) {
+            if group.state == GroupState::Empty && self.column_all(g).any(|i| self.failed(i) || self.device_of[i].is_none()) {
                 return false;
             }
             for column in 0..group.columns {
@@ -1546,24 +1677,36 @@ impl<M: BlockDevice> Pool<M> {
     /// written differ from the commit before.
     fn next_config(&self, generation: u64, total: u64) -> Config {
         let mut next = self.config.clone();
-        for i in 0..next.members.len() {
-            let state = self.now_state(i);
-            if state != next.members[i].state || self.committed == 0 {
-                next.members[i].state = state;
-                next.members[i].since = generation;
-            }
-        }
         for g in 0..next.groups.len() {
             let online = next.groups[g].end() <= total;
             next.groups[g].state = if online { GroupState::Online } else { GroupState::Empty };
-            if online {
-                for member in next.members.iter_mut().filter(|m| usize::from(m.group) == g && m.state == MemberState::Joining) {
-                    member.state = MemberState::Online;
-                    member.since = generation;
-                }
+        }
+        for i in 0..next.members.len() {
+            let mut state = self.now_state(i);
+            let group = next.groups[usize::from(next.members[i].group)];
+            // A group's state is derived from the size (part 2, "Adding
+            // room"): its members JOINING exactly while it is EMPTY.
+            if group.state == GroupState::Empty && state.written() {
+                state = MemberState::Joining;
+            } else if group.state == GroupState::Online && state == MemberState::Joining {
+                state = MemberState::Online;
+            }
+            let before = self.base.member(&next.members[i].id).map(|b| self.base.members[b].state);
+            next.members[i].state = state;
+            // (A replaced mark only on a member that is gone: one brought
+            // back is a side again.)
+            let gone = matches!(state, MemberState::Faulted | MemberState::Missing | MemberState::Offline);
+            next.members[i].replaced &= gone;
+            // OLD gone during its own replace (pulled, failed, taken
+            // offline): still the one NEW replaces.
+            if gone && (before == Some(MemberState::Outgoing) || self.config.members[i].state == MemberState::Outgoing || self.pending[i] == Some(MemberState::Outgoing)) {
+                next.members[i].replaced = true;
+            }
+            if before != Some(state) || self.committed == 0 {
+                next.members[i].since = generation;
             }
         }
-        let before = if self.committed == 0 { BTreeSet::new() } else { self.config.written_set() };
+        let before = if self.committed == 0 { BTreeSet::new() } else { self.base.written_set() };
         if next.written_set() != before {
             let mut id = [0u8; 8];
             let mut tries = 0u32;
@@ -1619,7 +1762,11 @@ impl<M: BlockDevice> Pool<M> {
             if self.roles[i] == Role::None || !config.members[i].state.written() {
                 continue;
             }
-            let label = Label { generation: sb.generation, previous: self.committed, pool: self.pool, member: config.members[i].id, config: config.clone() };
+            // (A volume being made a pool: its first commit says previous
+            // generation 0, as the first slot `mkpool` writes - no slot of
+            // the pool's is older.)
+            let previous = if self.converting { 0 } else { self.committed };
+            let label = Label { generation: sb.generation, previous, pool: self.pool, member: config.members[i].id, config: config.clone() };
             label.put(&mut base);
             let member = self.device(i);
             member.counts.writes += 1;
@@ -1663,11 +1810,34 @@ impl<M: BlockDevice> Pool<M> {
         }
         // Acknowledged. Members failed in it stay failed: FAULTED in the
         // next commit's labels.
+        for &i in &landed {
+            if let Some(d) = self.device_of[i] {
+                self.members[d].at = slot.generation;
+            }
+        }
+        self.built_on = if self.converting { 0 } else { self.committed };
         self.config = slot.config;
+        self.base = self.config.clone();
         self.committed = slot.generation;
+        self.converting = false;
         self.pending = vec![None; self.config.members.len()];
         self.offered[slot.index] = Some(slot.block);
         self.refresh_roles();
+        // Devices that left with the commit before it: their slots
+        // cleared, best effort - a cut before leaves them a former member,
+        // ignored at assembly. Those that left with it wait for the next.
+        let leaving = core::mem::take(&mut self.clear_after);
+        for d in core::mem::replace(&mut self.clear_next, leaving) {
+            if self.device_of.contains(&Some(d)) {
+                continue;
+            }
+            let member = &mut self.members[d];
+            let blank = empty_block();
+            let cleared = member.device.write_block(SUPER_A, &blank).and_then(|()| member.device.write_block(SUPER_B, &blank)).and_then(|()| member.device.flush());
+            if cleared.is_err() {
+                self.notes.push(format!("device {} left the pool, but its slot blocks could not be cleared: it is a former member", id_text(&member.id)));
+            }
+        }
         Ok(())
     }
 
@@ -1702,8 +1872,10 @@ impl<M: BlockDevice> Pool<M> {
     // ---- the mount ------------------------------------------------------
 
     /// Mount steps 3 to 10 for generation `generation`, which the volume
-    /// mounted: see `BlockDevice::mounted`.
-    fn mount(&mut self, generation: u64) -> Result<(), Refusal> {
+    /// mounted: see `BlockDevice::mounted`. With `dry`, steps 3 to 9 only,
+    /// for a report (`inspect`): the pool is left as assembled, nothing
+    /// written, what the mount would say added to the notes.
+    fn mount(&mut self, generation: u64, dry: bool) -> Result<(), Refusal> {
         if self.phase != Phase::Assembled {
             return Err(Refusal::Refused(String::from("the pool was told twice which generation was mounted")));
         }
@@ -1717,18 +1889,56 @@ impl<M: BlockDevice> Pool<M> {
         let index = (0..2)
             .find(|&n| self.offered[n].as_ref().is_some_and(|b| Superblock::parse(&b[..LABEL_AT]).generation == generation))
             .ok_or_else(|| Refusal::Refused(format!("generation {generation} was not offered")))?;
-        let label = self
-            .members
-            .iter()
-            .find_map(|m| m.slots[index].as_ref().filter(|s| s.sb.generation == generation && s.label.own().state != MemberState::Joining && !rebuilding(s)))
-            .ok_or_else(|| Refusal::Refused(format!("no slot of generation {generation} to take the configuration from")))?
-            .label
-            .clone();
-        let config = label.config.clone();
-        let previous = label.previous;
+        let (config, previous) = if self.converting {
+            // A volume being made a pool (`Pool::convert`): its slots are
+            // plain superblocks, with no configuration but the one made.
+            (self.config.clone(), 0)
+        } else {
+            let label = self
+                .members
+                .iter()
+                .enumerate()
+                .filter(|(d, _)| !self.aside.contains(d))
+                .find_map(|(_, m)| m.slots[index].as_ref().filter(|s| s.sb.generation == generation && s.label.own().state != MemberState::Joining && !rebuilding(s)))
+                .ok_or_else(|| Refusal::Refused(format!("no slot of generation {generation} to take the configuration from")))?
+                .label
+                .clone();
+            (label.config.clone(), label.previous)
+        };
+        // A dry run leaves the pool as assembly made it.
+        let kept = dry.then(|| (self.config.clone(), self.base.clone(), self.committed, self.built_on, self.device_of.clone(), self.pending.clone(), self.grown));
         self.config = config.clone();
+        // (Being made a pool: nothing acknowledged yet - its first commit
+        // gives every member its `since` and begins the first epoch.)
+        self.base = if self.converting { Config { groups: Vec::new(), members: Vec::new(), lineage: Vec::new() } } else { config.clone() };
         self.committed = generation;
+        self.built_on = previous;
         self.map_devices();
+        let judged = self.judge_members(generation, previous, &config);
+        let result = judged.and_then(|(current, unplaced)| {
+            if dry {
+                return Ok(());
+            }
+            self.grown = self.offered_superblock(index).map_or(config.online_blocks(), |sb| sb.total_blocks);
+            self.refresh_roles();
+            self.restore(index, generation, previous, &config, &current, &unplaced)
+        });
+        if let Some((config, base, committed, built_on, device_of, pending, grown)) = kept {
+            (self.config, self.base, self.committed, self.built_on, self.device_of, self.pending, self.grown) = (config, base, committed, built_on, device_of, pending, grown);
+            self.refresh_roles();
+            return result;
+        }
+        result?;
+        self.phase = Phase::Mounted;
+        Ok(())
+    }
+
+    /// Mount steps 4 to 9 against M's `config` (built on `previous`):
+    /// each member current, stale or absent; a split brain refused; enough
+    /// to read; degraded only if asked; what the first commit makes of
+    /// each (`pending`). Which members are current, and which could not be
+    /// placed.
+    fn judge_members(&mut self, generation: u64, previous: u64, config: &Config) -> Result<(Vec<bool>, Vec<bool>), Refusal> {
         // Step 4: each member listed, present and current (holding M, P,
         // or a generation above P: one a mount passed over), present and
         // stale, or absent. Step 5: split brain, by the lineage.
@@ -1738,6 +1948,10 @@ impl<M: BlockDevice> Pool<M> {
         for (i, entry) in config.members.iter().enumerate() {
             let Some(d) = self.device_of[i] else { continue };
             let member = &self.members[d];
+            if self.converting {
+                current[i] = true;
+                continue;
+            }
             // (By its slots other than RESILVERING ones: a slot that says
             // it is being rebuilt - the commit that made it stale or
             // brought it back landed on it alone - holds no tree.)
@@ -1776,9 +1990,13 @@ impl<M: BlockDevice> Pool<M> {
                     None => continue,
                 }
             };
-            match judge(&judged.label, &config) {
+            match judge(&judged.label, config) {
                 Verdict::Fine => {}
-                Verdict::Diverged => refused.push(format!("member {} (its generation {} was written where the pool did not go, or was passed over by a mount that fell back)", id_text(&entry.id), judged.sb.generation)),
+                Verdict::Diverged => refused.push(format!(
+                    "member {} (its generation {} was written where the pool did not go, or was passed over by a mount that fell back: `pool import --only` naming the others keeps them, and takes it back as a new disk)",
+                    id_text(&entry.id),
+                    judged.sb.generation
+                )),
                 Verdict::Unplaced => {
                     unplaced[i] = true;
                     current[i] = false;
@@ -1789,8 +2007,8 @@ impl<M: BlockDevice> Pool<M> {
         // Devices the configuration does not list: added by a commit that
         // did not land (they name themselves JOINING or RESILVERING), or
         // former members - ignored - or a side that went on alone: refused.
-        for member in &self.members {
-            if config.member(&member.id).is_some() {
+        for (d, member) in self.members.iter().enumerate() {
+            if config.member(&member.id).is_some() || self.aside.contains(&d) {
                 continue;
             }
             let newest = member.newest();
@@ -1799,7 +2017,7 @@ impl<M: BlockDevice> Pool<M> {
                 self.notes.push(format!("device {}, added by a commit that did not land, is ignored", id_text(&member.id)));
                 continue;
             }
-            match judge(&newest.label, &config) {
+            match judge(&newest.label, config) {
                 Verdict::Diverged => refused.push(format!("device {} (no longer a member, but its generation {} was written where the pool did not go)", id_text(&member.id), newest.sb.generation)),
                 _ => self.notes.push(format!("device {}, a former member, is ignored", id_text(&member.id))),
             }
@@ -1807,13 +2025,28 @@ impl<M: BlockDevice> Pool<M> {
         if !refused.is_empty() {
             return Err(Refusal::Refused(format!("a split brain: {} - changed apart from the pool as generation {generation} has it; refused (`pool import --only` chooses a side)", refused.join("; "))));
         }
+        // `import --only`: each device set aside that the chosen
+        // configuration lists is taken back as a new disk - RESILVERING
+        // from the first commit, overwritten, never a source before.
+        let mut taken = vec![false; config.members.len()];
+        for &d in &self.aside {
+            let id = self.members[d].id;
+            match config.member(&id) {
+                Some(i) if config.members[i].state != MemberState::Joining => {
+                    self.device_of[i] = Some(d);
+                    taken[i] = true;
+                    self.notes.push(format!("member {} was not chosen: taken back as a new disk, overwritten by the resilver", id_text(&id)));
+                }
+                _ => self.notes.push(format!("device {} was not chosen and is no member the chosen side lists: ignored", id_text(&id))),
+            }
+        }
         // Step 6: enough to read.
         for (g, group) in config.groups.iter().enumerate() {
             if group.state != GroupState::Online {
                 continue;
             }
             for column in 0..group.columns {
-                let readable = self.column(g, column).any(|i| self.device_of[i].is_some() && current[i] && !unplaced[i] && config.members[i].state.good());
+                let readable = self.column(g, column).any(|i| self.device_of[i].is_some() && current[i] && !unplaced[i] && !taken[i] && config.members[i].state.good());
                 if !readable {
                     return Err(Refusal::Refused(format!("group {g}, column {column} has no current member to read from: not enough of the pool is here to mount it")));
                 }
@@ -1832,30 +2065,50 @@ impl<M: BlockDevice> Pool<M> {
         for (i, entry) in config.members.iter().enumerate() {
             let here = self.device_of[i].is_some() && !unplaced[i];
             self.pending[i] = match entry.state {
+                _ if taken[i] => Some(MemberState::Resilvering),
                 MemberState::Online | MemberState::Outgoing | MemberState::Resilvering if !here => Some(MemberState::Missing),
                 MemberState::Online | MemberState::Outgoing if !current[i] => Some(MemberState::Resilvering),
                 MemberState::Missing if here => Some(MemberState::Resilvering),
                 _ => None,
             };
+            if taken[i] {
+                current[i] = false;
+            }
             if unplaced[i] {
                 // Untouched: no role until `pool online --discard`.
                 self.device_of[i] = None;
             }
         }
-        self.grown = self.offered_superblock(index).map_or(config.online_blocks(), |sb| sb.total_blocks);
-        self.refresh_roles();
-        // Step 10: the slot rule restored before any write - M's slot block
-        // to every current member (and every one RESILVERING in M) whose
-        // slot `index` does not hold M - and flushed.
+        Ok((current, unplaced))
+    }
+
+    /// Step 10: the slot rule restored before any write - M's slot block
+    /// to every current member (and every one RESILVERING in M) whose
+    /// slot `index` does not hold M - and flushed.
+    fn restore(&mut self, index: usize, generation: u64, previous: u64, config: &Config, current: &[bool], unplaced: &[bool]) -> Result<(), Refusal> {
+        if self.converting {
+            return Ok(());
+        }
         let base = self.offered[index].clone().ok_or_else(|| Refusal::Refused(format!("generation {generation} was not offered")))?;
         let mut error = None;
         let mut restored = Vec::new();
         for (i, entry) in config.members.iter().enumerate() {
             let Some(d) = self.device_of[i] else { continue };
-            let wanted = (matches!(entry.state, MemberState::Online | MemberState::Outgoing | MemberState::Joining) && current[i]) || entry.state == MemberState::Resilvering;
+            let taken = self.pending[i] == Some(MemberState::Resilvering) && self.aside.contains(&d);
+            if taken && self.members[d].slots.iter().any(Option::is_some) {
+                // Not chosen by `import --only`: a new disk, its slots
+                // wiped before any write, never judged by them again.
+                if let Err(e) = wipe_slots(&mut self.members[d].device) {
+                    error.get_or_insert(e);
+                    self.fail(i);
+                    continue;
+                }
+                self.members[d].slots = [None, None];
+            }
+            let wanted = !unplaced[i] && !taken && ((matches!(entry.state, MemberState::Online | MemberState::Outgoing | MemberState::Joining) && current[i]) || entry.state == MemberState::Resilvering);
             // (M's own slot: a slot of M's number with other bytes is one
             // set aside, and is written over.)
-            let holds = self.members[d].slots[index].as_ref().is_some_and(|s| s.sb.generation == generation && s.block[..LABEL_AT] == base[..LABEL_AT] && s.label.config == config);
+            let holds = self.members[d].slots[index].as_ref().is_some_and(|s| s.sb.generation == generation && s.block[..LABEL_AT] == base[..LABEL_AT] && s.label.config == *config);
             if !wanted || holds {
                 continue;
             }
@@ -1876,7 +2129,10 @@ impl<M: BlockDevice> Pool<M> {
             let member = self.device(i);
             match member.device.flush() {
                 // What it holds now, as assembly would have read it.
-                Ok(()) => member.slots[index] = Some(seen),
+                Ok(()) => {
+                    member.at = generation;
+                    member.slots[index] = Some(seen);
+                }
                 Err(e) => {
                     error.get_or_insert(e);
                     self.fail(i);
@@ -1888,12 +2144,730 @@ impl<M: BlockDevice> Pool<M> {
             self.end(error);
             return Err(Refusal::Device(error));
         }
-        self.phase = Phase::Mounted;
         Ok(())
+    }
+
+    /// The mount's judgement of the newest generation offered (G), for a
+    /// report that writes nothing (`tfstool fsck`, `dump`, `pool status`
+    /// on a pool opened to read): split brain, degraded, stale members -
+    /// what `mounted` would refuse, or note. The pool stays as assembled.
+    pub fn inspect(&mut self) -> Result<(), String> {
+        if self.phase != Phase::Assembled {
+            return Ok(());
+        }
+        match self.mount(self.newest, true) {
+            Ok(()) => Ok(()),
+            Err(Refusal::Refused(why)) => Err(why),
+            Err(Refusal::Device(error)) => Err(format!("{error}")),
+        }
     }
 
     fn offered_superblock(&self, index: usize) -> Option<Superblock> {
         self.offered[index].as_deref().map(|block| Superblock::parse(&block[..]))
+    }
+
+    /// The index of the offered slot that holds the committed generation.
+    fn committed_index(&self) -> usize {
+        (0..2).find(|&n| self.offered_superblock(n).is_some_and(|sb| sb.generation == self.committed)).unwrap_or(0)
+    }
+}
+
+// ---- scrub and resilver (phase 2b) ---------------------------------------
+
+impl<M: BlockDevice> Pool<M> {
+    /// Block `logical` scrubbed (`BlockDevice::scrub_block`; part 2,
+    /// "Scrub, resilver, replace"): every ONLINE, OUTGOING and RESILVERING
+    /// side of its column read from its member, below any cache. With a
+    /// check: the first good side (ONLINE or OUTGOING) that matches is the
+    /// source, written - if `mend` - to every side that gave other bytes or
+    /// an error; a block matched only on a side being rebuilt is given, and
+    /// written nowhere; no match, an error if a good side gave one (not
+    /// damage), else lost. With a check of 0 (unknown): the good sides
+    /// compared byte for byte, `unknown` if they differ (none of them
+    /// written), and the first one's bytes written to each side being
+    /// rebuilt that differs. A side whose write fails is failed for the
+    /// mount, as for any write.
+    fn scrub(&mut self, logical: u64, buffer: &mut Block, check: u32, mend: bool) -> Result<Scrubbed, DeviceError> {
+        if logical < FIRST_DATA {
+            // The slots are each member's own, written by every commit.
+            self.read_plain(logical, &mut buffer[..])?;
+            return Ok(Scrubbed { matched: check == 0 || block_check(buffer) == check, ..Scrubbed::default() });
+        }
+        if self.phase == Phase::Assembled {
+            return Err(NOT_MOUNTED);
+        }
+        let piece = self.locate(logical, 1)?;
+        let sides: Vec<usize> = self.column(piece.group, piece.column).filter(|&i| matches!(self.roles[i], Role::Good | Role::Resilvering)).collect();
+        let good: Vec<bool> = sides.iter().map(|&i| self.roles[i] == Role::Good).collect();
+        let mut reads: Vec<Result<alloc::boxed::Box<Block>, DeviceError>> = Vec::with_capacity(sides.len());
+        for &i in &sides {
+            let member = self.device(i);
+            member.counts.reads += 1;
+            let mut block = alloc::boxed::Box::new(empty_block());
+            reads.push(member.device.read_block(piece.offset, &mut block).map(|()| block));
+        }
+        let mut found = Scrubbed::default();
+        let write_to: Vec<usize> = if check != 0 {
+            let matches: Vec<bool> = reads.iter().map(|read| read.as_ref().is_ok_and(|b| block_check(&b[..]) == check)).collect();
+            for (n, read) in reads.iter().enumerate() {
+                if read.is_ok() && !matches[n] {
+                    self.device(sides[n]).counts.checksum += 1;
+                }
+            }
+            let source = (0..sides.len()).find(|&n| good[n] && matches[n]);
+            let Some(source) = source else {
+                if let Some(n) = (0..sides.len()).find(|&n| !good[n] && matches[n]) {
+                    // Matched only on a side being rebuilt: given, never
+                    // another side's source.
+                    *buffer = **reads[n].as_ref().expect("it matched");
+                    found.matched = true;
+                    return Ok(found);
+                }
+                if let Some(error) = (0..sides.len()).filter(|&n| good[n]).find_map(|n| reads[n].as_ref().err().copied()) {
+                    return Err(error);
+                }
+                if !good.contains(&true) {
+                    return Err(NO_GOOD_SIDE);
+                }
+                // Every good side read, none matched: lost everywhere.
+                found.lost = true;
+                for n in (0..sides.len()).filter(|&n| good[n]) {
+                    self.device(sides[n]).counts.lost += 1;
+                }
+                if let Some(n) = (0..sides.len()).find(|&n| good[n]) {
+                    *buffer = **reads[n].as_ref().expect("read");
+                }
+                return Ok(found);
+            };
+            *buffer = **reads[source].as_ref().expect("it matched");
+            found.matched = true;
+            (0..sides.len()).filter(|&n| !matches[n]).map(|n| sides[n]).collect()
+        } else {
+            // A current ONLINE side first (part 2: "from a current ONLINE
+            // side, which every commit writes"), else an OUTGOING one.
+            let first = (0..sides.len()).find(|&n| good[n] && reads[n].is_ok() && self.now_state(sides[n]) == MemberState::Online).or_else(|| (0..sides.len()).find(|&n| good[n] && reads[n].is_ok()));
+            let Some(first) = first else {
+                return Err((0..sides.len()).filter(|&n| good[n]).find_map(|n| reads[n].as_ref().err().copied()).unwrap_or(NO_GOOD_SIDE));
+            };
+            *buffer = **reads[first].as_ref().expect("read");
+            found.matched = true;
+            found.unknown = (0..sides.len()).any(|n| good[n] && reads[n].as_ref().is_ok_and(|b| b[..] != buffer[..]));
+            // Only the sides being rebuilt are written: nothing tells a
+            // good side's bytes from garbage without a check.
+            (0..sides.len()).filter(|&n| !good[n] && reads[n].as_ref().map_or(true, |b| b[..] != buffer[..])).map(|n| sides[n]).collect()
+        };
+        if write_to.is_empty() {
+            return Ok(found);
+        }
+        if !mend || self.phase != Phase::Mounted || self.slot.is_some() {
+            found.refused = true;
+            return Ok(found);
+        }
+        for i in write_to {
+            let member = self.device(i);
+            match member.device.write_block(piece.offset, buffer) {
+                Ok(()) => {
+                    member.dirty = true;
+                    member.counts.mends += 1;
+                    member.counts.writes += 1;
+                    found.mended += 1;
+                }
+                Err(_) => self.fail(i),
+            }
+        }
+        Ok(found)
+    }
+
+    /// The members being rebuilt (`BlockDevice::resilver_stamp`): present,
+    /// not failed, RESILVERING in the configuration being written. None if
+    /// there are none; u64::MAX while one of them is not yet RESILVERING in
+    /// the configuration last acknowledged; else the newest `since` of
+    /// theirs - the commit that made the last of them so.
+    fn stamp(&self) -> Option<u64> {
+        if self.phase != Phase::Mounted {
+            return None;
+        }
+        let mut stamp = None;
+        for (i, entry) in self.config.members.iter().enumerate() {
+            if self.roles[i] != Role::Resilvering {
+                continue;
+            }
+            let acked = self.base.member(&entry.id).map(|b| self.base.members[b]);
+            let since = match acked {
+                Some(b) if b.state == MemberState::Resilvering && self.pending[i].is_none() && entry.state == MemberState::Resilvering => b.since,
+                _ => u64::MAX,
+            };
+            stamp = Some(stamp.map_or(since, |s: u64| s.max(since)));
+        }
+        stamp
+    }
+
+    /// A walk that rebuilt the members being rebuilt ended
+    /// (`BlockDevice::resilver_done`): each ONLINE from the next commit;
+    /// in each of their columns, the OUTGOING members, and the gone
+    /// members a replace named (FAULTED, MISSING or OFFLINE, marked
+    /// `replaced`), leave the configuration with it, their slot blocks
+    /// cleared once the commit after it is acknowledged.
+    fn finish_resilver(&mut self, stamp: u64) -> bool {
+        if stamp == u64::MAX || self.stamp() != Some(stamp) || self.slot.is_some() {
+            return false;
+        }
+        let targets: Vec<usize> = (0..self.config.members.len()).filter(|&i| self.roles[i] == Role::Resilvering).collect();
+        let mut leaving = Vec::new();
+        for &t in &targets {
+            self.pending[t] = Some(MemberState::Online);
+            let entry = self.config.members[t];
+            for i in self.column(usize::from(entry.group), entry.column).collect::<Vec<_>>() {
+                let state = self.now_state(i);
+                let replaced = matches!(state, MemberState::Faulted | MemberState::Missing | MemberState::Offline) && self.config.members[i].replaced;
+                if (state == MemberState::Outgoing || replaced) && !leaving.contains(&i) {
+                    leaving.push(i);
+                }
+            }
+        }
+        leaving.sort_unstable();
+        for &i in leaving.iter().rev() {
+            self.remove_member(i);
+        }
+        self.refresh_roles();
+        true
+    }
+
+    /// Member `i` taken out of the configuration being written; its
+    /// device, if present, to have its slots cleared once the commit that
+    /// leaves it out is acknowledged.
+    fn remove_member(&mut self, i: usize) {
+        if let Some(d) = self.device_of[i] {
+            if !self.members[d].failed {
+                self.clear_after.push(d);
+            }
+        }
+        self.config.members.remove(i);
+        self.device_of.remove(i);
+        self.pending.remove(i);
+        self.roles.remove(i);
+    }
+}
+
+// ---- managing the pool (phase 2b) ----------------------------------------
+
+/// Both slot blocks of `device` written with zeros and flushed: a device
+/// taken as a new disk (a reused one, `online --discard`, one `import
+/// --only` did not choose) keeps no slot of the pool's that a later mount
+/// would judge it by - the commit that takes it writes one slot index
+/// only. Its generations raised the floor before.
+fn wipe_slots<M: BlockDevice>(device: &mut M) -> Result<(), DeviceError> {
+    let zero = empty_block();
+    device.write_block(SUPER_A, &zero)?;
+    device.write_block(SUPER_B, &zero)?;
+    device.flush()
+}
+
+/// What a device to be written for the first time holds of the pool
+/// `pool`: the highest generation of its valid slots carrying the pool's
+/// id, and the member its newest such slot names.
+fn pool_slots_of<M: BlockDevice>(device: &mut M, pool: &[u8; ID_SIZE]) -> Result<(u64, Option<[u8; ID_SIZE]>), String> {
+    let mut highest = 0;
+    let mut newest: Option<(u64, [u8; ID_SIZE])> = None;
+    for number in [SUPER_A, SUPER_B] {
+        let mut block = empty_block();
+        device.read_block(number, &mut block).map_err(|e| format!("its slot block {number} cannot be read ({e})"))?;
+        if let Some((sb, label)) = parse_slot(&block) {
+            if &label.pool == pool {
+                highest = highest.max(sb.generation);
+                if newest.is_none_or(|(g, _)| sb.generation > g) {
+                    newest = Some((sb.generation, label.member));
+                }
+            }
+        }
+    }
+    Ok((highest, newest.map(|(_, id)| id)))
+}
+
+impl<M: BlockDevice> Pool<M> {
+    /// Whether the pool takes a change of its members now: mounted, no
+    /// commit failed, no slot write waiting for its flush, not being made
+    /// a pool from one device.
+    fn ready(&self) -> Result<(), String> {
+        match self.phase {
+            Phase::Assembled => Err(String::from("the pool is not mounted")),
+            Phase::Ended(error) => Err(format!("a commit failed ({error}): assemble the pool again")),
+            Phase::Mounted if self.slot.is_some() || self.converting => Err(String::from("a commit is under way")),
+            Phase::Mounted => Ok(()),
+        }
+    }
+
+    /// The configuration's member with `id`.
+    fn listed(&self, id: &[u8; ID_SIZE]) -> Result<usize, String> {
+        self.config.member(id).ok_or_else(|| format!("member {} is not in the pool", id_text(id)))
+    }
+
+    /// A new device for a place in group `g` (part 2: "A device that starts
+    /// being written"): big enough for the group's columns, no member of
+    /// this pool already (by its slots), with an id of its own. The floor
+    /// raised to every generation of the pool's it holds. Its index among
+    /// the devices.
+    fn take_device(&mut self, mut device: M, id: [u8; ID_SIZE], need: u64) -> Result<(usize, u64), String> {
+        let (blocks, highest) = self.vet_device(&mut device, id, need, 0)?;
+        self.adopt(device, id, highest).map(|d| (d, blocks))
+    }
+
+    /// The checks of `take_device`, nothing changed: the device's blocks,
+    /// and the highest generation of the pool's it holds. `more`: the
+    /// members to be added with it.
+    fn vet_device(&self, device: &mut M, id: [u8; ID_SIZE], need: u64, more: usize) -> Result<(u64, u64), String> {
+        if id == [0; ID_SIZE] || self.config.member(&id).is_some() || self.members.iter().any(|m| m.id == id) {
+            return Err(String::from("the new member needs an id of its own, not zero"));
+        }
+        let blocks = device.blocks().ok_or_else(|| String::from("the new device cannot say how many blocks it holds"))?;
+        if blocks < need {
+            return Err(format!("the new device holds {blocks} blocks; the place needs {need} (its group's start and columns)"));
+        }
+        let (highest, named) = pool_slots_of(device, &self.pool).map_err(|e| format!("the new device: {e}"))?;
+        if let Some(named) = named.filter(|named| self.config.member(named).is_some() || self.members.iter().any(|m| &m.id == named)) {
+            return Err(format!("the new device says it is member {} of this pool already (a disk copied block for block?)", id_text(&named)));
+        }
+        if self.config.members.len() + more >= MAX_MEMBERS {
+            return Err(format!("a pool lists at most {MAX_MEMBERS} members"));
+        }
+        Ok((blocks, highest))
+    }
+
+    /// A vetted device taken: the floor raised past every slot of the
+    /// pool's it holds - an old slot on a reused disk can never be the
+    /// newest at the next mount - and its slots wiped, so that none is
+    /// ever judged as the new member's (the commit that takes it writes
+    /// one slot index only). Its index among the devices.
+    fn adopt(&mut self, mut device: M, id: [u8; ID_SIZE], highest: u64) -> Result<usize, String> {
+        wipe_slots(&mut device).map_err(|e| format!("the new device's slot blocks cannot be written ({e})"))?;
+        self.floor = self.floor.max(highest);
+        self.members.push(Member { device, id, slots: [None, None], failed: false, dirty: false, at: 0, counts: Counts::default() });
+        Ok(self.members.len() - 1)
+    }
+
+    /// A new member entry in group `g`, column `column`, side the next
+    /// free one, on device `d` - in the configuration being written.
+    fn push_member(&mut self, d: usize, id: [u8; ID_SIZE], blocks: u64, g: usize, column: u16, state: MemberState) {
+        let side = (0..=u16::MAX).find(|&s| !self.config.members.iter().any(|m| usize::from(m.group) == g && m.column == column && m.side == s)).expect("a free side");
+        self.config.members.push(MemberEntry { id, since: 0, blocks, group: g as u16, column, side, state, replaced: false });
+        self.device_of.push(Some(d));
+        self.pending.push(None);
+        self.refresh_roles();
+    }
+
+    /// Whether the column of member `i` keeps another side that is ONLINE
+    /// in the configuration being written and present (a side being
+    /// rebuilt does not count).
+    fn keeps_online(&self, i: usize) -> bool {
+        let entry = self.config.members[i];
+        self.column(usize::from(entry.group), entry.column).any(|k| k != i && self.roles[k] == Role::Good && self.now_state(k) == MemberState::Online)
+    }
+
+    /// `pool replace OLD NEW` (part 2): NEW in OLD's column as RESILVERING,
+    /// OLD OUTGOING - or, gone (FAULTED, MISSING, OFFLINE, or failed in
+    /// this mount), left as it is and marked as the one replaced
+    /// (`MemberEntry::replaced`). The resilver fills NEW; the
+    /// commit that ends it removes OLD. NEW needs at least the column's
+    /// blocks after the group's start; the pool one free member entry. The
+    /// change goes with the volume's next commit (`Volume::pool_change`).
+    pub fn replace(&mut self, old: &[u8; ID_SIZE], device: M, id: [u8; ID_SIZE]) -> Result<(), String> {
+        self.ready()?;
+        let i = self.listed(old)?;
+        let entry = self.config.members[i];
+        let group = self.config.groups[usize::from(entry.group)];
+        match self.now_state(i) {
+            MemberState::Joining => return Err(String::from("a member of a group not yet in use is not replaced: `pool add` finishes the group")),
+            MemberState::Outgoing => return Err(format!("member {} is being replaced already", id_text(old))),
+            MemberState::Resilvering => return Err(format!("member {} is being rebuilt, and holds nothing to replace: detach it, and attach the new disk", id_text(old))),
+            _ => {}
+        }
+        let (d, blocks) = self.take_device(device, id, group.start + group.column_blocks)?;
+        if self.roles[i] == Role::Good {
+            self.pending[i] = Some(MemberState::Outgoing);
+        } else {
+            self.config.members[i].replaced = true;
+        }
+        self.push_member(d, id, blocks, usize::from(entry.group), entry.column, MemberState::Resilvering);
+        Ok(())
+    }
+
+    /// `pool attach EXISTING NEW` (part 2): a side added to EXISTING's
+    /// column as RESILVERING (a one-device pool made a mirror, a mirror
+    /// made wider). NEW needs the group's start plus its columns' blocks.
+    pub fn attach(&mut self, existing: &[u8; ID_SIZE], device: M, id: [u8; ID_SIZE]) -> Result<(), String> {
+        self.ready()?;
+        let i = self.listed(existing)?;
+        let entry = self.config.members[i];
+        let group = self.config.groups[usize::from(entry.group)];
+        if group.state != GroupState::Online {
+            return Err(String::from("a side is attached only to a group in use"));
+        }
+        let (d, blocks) = self.take_device(device, id, group.start + group.column_blocks)?;
+        self.push_member(d, id, blocks, usize::from(entry.group), entry.column, MemberState::Resilvering);
+        Ok(())
+    }
+
+    /// `pool detach MEMBER` (part 2): a side removed, only if its column
+    /// keeps another side that is ONLINE; its slot blocks cleared (best
+    /// effort) once the commit is acknowledged, so it cannot be mounted
+    /// alone later as an old state of the pool.
+    pub fn detach(&mut self, member: &[u8; ID_SIZE]) -> Result<(), String> {
+        self.ready()?;
+        let i = self.listed(member)?;
+        if self.config.members[i].state == MemberState::Joining {
+            return Err(String::from("a member of a group not yet in use is not detached"));
+        }
+        // (A member that is no source - a target given up, one gone -
+        // while OLD is OUTGOING: OLD holds every block, and is ONLINE again
+        // in the same commit once no target is left, below.)
+        let entry = self.config.members[i];
+        let gives_up = !matches!(self.now_state(i), MemberState::Online | MemberState::Outgoing)
+            && self.column(usize::from(entry.group), entry.column).any(|k| k != i && self.roles[k] == Role::Good && self.now_state(k) == MemberState::Outgoing);
+        if !self.keeps_online(i) && !gives_up {
+            return Err(format!("member {}'s column keeps no other ONLINE side: not detached", id_text(member)));
+        }
+        let (group, column) = (self.config.members[i].group, self.config.members[i].column);
+        self.remove_member(i);
+        // A replace given up (its NEW detached, the last target of the
+        // column): OLD, written and read all along, is ONLINE again.
+        let place = |s: &Self, j: usize| s.config.members[j].group == group && s.config.members[j].column == column;
+        if !(0..self.config.members.len()).any(|j| place(self, j) && self.now_state(j) == MemberState::Resilvering) {
+            for j in 0..self.config.members.len() {
+                if place(self, j) && self.now_state(j) == MemberState::Outgoing && self.roles[j] == Role::Good {
+                    self.pending[j] = Some(MemberState::Online);
+                }
+                if place(self, j) {
+                    self.config.members[j].replaced = false;
+                }
+            }
+        }
+        self.refresh_roles();
+        Ok(())
+    }
+
+    /// `pool offline MEMBER` (part 2): taken out by the user - neither
+    /// written nor read - only if its column keeps another side that is
+    /// ONLINE; refused before anything is written otherwise.
+    pub fn offline(&mut self, member: &[u8; ID_SIZE]) -> Result<(), String> {
+        self.ready()?;
+        let i = self.listed(member)?;
+        if self.config.members[i].state == MemberState::Joining {
+            return Err(String::from("a member of a group not yet in use is not taken offline"));
+        }
+        if self.now_state(i) == MemberState::Offline {
+            return Ok(());
+        }
+        if !self.keeps_online(i) {
+            return Err(format!("member {}'s column keeps no other ONLINE side: not taken offline", id_text(member)));
+        }
+        // OLD taken out during its own replace: still the one NEW
+        // replaces, removed with the resilver's end.
+        if self.now_state(i) == MemberState::Outgoing {
+            self.config.members[i].replaced = true;
+        }
+        self.pending[i] = Some(MemberState::Offline);
+        self.refresh_roles();
+        Ok(())
+    }
+
+    /// `pool online MEMBER [--discard]` (part 2): a FAULTED, MISSING or
+    /// OFFLINE member that is here made RESILVERING, after mount step 5's
+    /// check against the lineage as it is now - one that diverged is
+    /// refused, one older than the lineage needs `discard` - and the floor
+    /// raised to its newest label's generation. With `discard` it is taken
+    /// as a new disk, whatever its slots say: the resilver writes all of
+    /// it. A device failed in this mount waits for the pool to be
+    /// assembled again.
+    pub fn online(&mut self, member: &[u8; ID_SIZE], discard: bool) -> Result<(), String> {
+        self.ready()?;
+        let i = self.listed(member)?;
+        let state = self.now_state(i);
+        if !matches!(state, MemberState::Faulted | MemberState::Missing | MemberState::Offline) {
+            return Err(format!("member {} is {}: only a FAULTED, MISSING or OFFLINE member is brought online", id_text(member), state.name()));
+        }
+        let d = self.members.iter().enumerate().position(|(d, m)| &m.id == member && !self.aside.contains(&d)).ok_or_else(|| format!("member {} is not here: give its device", id_text(member)))?;
+        if self.members[d].failed {
+            return Err(format!("member {} failed in this mount: assemble the pool again first", id_text(member)));
+        }
+        let newest = self.members[d].slots.iter().flatten().filter(|s| !rebuilding(s)).max_by_key(|s| s.sb.generation);
+        let highest = self.members[d].slots.iter().flatten().map(|s| s.sb.generation).max().unwrap_or(0);
+        if !discard {
+            match newest.map(|s| (judge(&s.label, &self.config), s.sb.generation)) {
+                Some((Verdict::Diverged, g)) => return Err(format!("member {} holds generation {g}, written where the pool did not go: refused (`pool import --only` chooses a side; `--discard` takes it as a new disk)", id_text(member))),
+                Some((Verdict::Unplaced, _)) => return Err(format!("member {} is older than the pool's lineage: `--discard` takes it back as a new disk", id_text(member))),
+                Some((Verdict::Fine, _)) | None => {}
+            }
+        }
+        self.floor = self.floor.max(highest);
+        if discard {
+            // A new disk: its old slots wiped, never judged again (the
+            // first commit writes one of the two slot indexes only).
+            wipe_slots(&mut self.members[d].device).map_err(|e| format!("member {}'s slot blocks cannot be written ({e})", id_text(member)))?;
+            self.members[d].slots = [None, None];
+        }
+        self.device_of[i] = Some(d);
+        self.pending[i] = Some(MemberState::Resilvering);
+        self.refresh_roles();
+        Ok(())
+    }
+
+    /// `pool add` (part 2, "Adding room"), commit A's change: a new group
+    /// of `columns` columns, each a mirror of `sides` of the devices
+    /// (column k is devices k x sides onwards), EMPTY, its members JOINING,
+    /// laid out after the last group; the tree and the size unchanged.
+    /// Refused while a group is EMPTY (`finish_add` finishes it), past 16
+    /// groups or 64 members. Commit B (`Volume::pool_add`) then grows the
+    /// volume over it. The volume's size after commit B.
+    pub fn add(&mut self, devices: Vec<M>, ids: &[[u8; ID_SIZE]], columns: u16, sides: u16, unit: u32) -> Result<u64, String> {
+        self.ready()?;
+        if self.config.groups.iter().any(|g| g.state == GroupState::Empty) {
+            return Err(String::from("a group added before is not yet in use: `pool add` with its devices finishes it first"));
+        }
+        if columns == 0 || sides == 0 || devices.len() != usize::from(columns) * usize::from(sides) || ids.len() != devices.len() {
+            return Err(String::from("a group is made of columns of the same number of sides, a device and an id each"));
+        }
+        if self.config.groups.len() >= MAX_GROUPS {
+            return Err(format!("a pool lists at most {MAX_GROUPS} groups"));
+        }
+        if self.config.members.len() + devices.len() > MAX_MEMBERS {
+            return Err(format!("a pool lists at most {MAX_MEMBERS} members"));
+        }
+        if !unit.is_power_of_two() || unit > UNIT_MAX {
+            return Err(format!("the stripe unit is a power of two from 1 to {UNIT_MAX} blocks"));
+        }
+        if ids.iter().enumerate().any(|(n, id)| ids[..n].contains(id)) {
+            return Err(String::from("each new member needs an id of its own"));
+        }
+        let mut sized = Vec::with_capacity(devices.len());
+        let mut least = u64::MAX;
+        for (n, mut device) in devices.into_iter().enumerate() {
+            let blocks = device.blocks().ok_or_else(|| format!("device {n} cannot say how many blocks it holds"))?;
+            least = least.min(blocks);
+            sized.push(device);
+        }
+        let mut column_blocks = least.checked_sub(START).filter(|&c| c > 0).ok_or_else(|| format!("each device needs more than {START} blocks"))?;
+        if columns >= 2 {
+            column_blocks -= column_blocks % u64::from(unit);
+        }
+        let first = self.config.groups.last().map_or(FIRST_DATA, Group::end);
+        let end = column_blocks.checked_mul(u64::from(columns)).and_then(|size| first.checked_add(size)).filter(|&end| end <= MAX_BLOCKS26 && column_blocks > 0);
+        let Some(end) = end else {
+            return Err(String::from("the devices are too small, or the volume would pass 8 EiB"));
+        };
+        // Every device checked before any is taken (and wiped).
+        let mut vetted = Vec::with_capacity(sized.len());
+        for (n, mut device) in sized.into_iter().enumerate() {
+            let (blocks, highest) = self.vet_device(&mut device, ids[n], START + column_blocks, n).map_err(|why| format!("device {n}: {why}"))?;
+            vetted.push((device, blocks, highest));
+        }
+        let floor = self.floor;
+        let mut taken = Vec::with_capacity(vetted.len());
+        for (n, (device, blocks, highest)) in vetted.into_iter().enumerate() {
+            match self.adopt(device, ids[n], highest) {
+                Ok(d) => taken.push((d, blocks)),
+                Err(why) => {
+                    // What was taken given back (wiped already: a blank
+                    // disk the user gave to be written).
+                    for _ in 0..taken.len() {
+                        self.members.pop();
+                    }
+                    self.floor = floor;
+                    return Err(format!("device {n}: {why}"));
+                }
+            }
+        }
+        let g = self.config.groups.len();
+        self.config.groups.push(Group { first, column_blocks, start: START, unit, columns, sides, state: GroupState::Empty });
+        for (n, (d, blocks)) in taken.into_iter().enumerate() {
+            let column = (n / usize::from(sides)) as u16;
+            self.push_member(d, ids[n], blocks, g, column, MemberState::Joining);
+        }
+        Ok(end)
+    }
+
+    /// `pool add` given the devices of the EMPTY group again (part 2):
+    /// each device given that a JOINING member of it names is that member;
+    /// one whose slots name no member the pool lists (none, or a former
+    /// member's, which are wiped) takes the place of a JOINING member that
+    /// is not here (it holds nothing: the group is EMPTY). Then every
+    /// JOINING member must be here and not failed. The volume's size after
+    /// commit B, and whether commit A must be made again first: a JOINING
+    /// member that does not hold the committed generation's slot.
+    pub fn finish_add(&mut self, devices: Vec<M>) -> Result<(u64, bool), String> {
+        self.ready()?;
+        let Some(g) = self.config.groups.iter().position(|g| g.state == GroupState::Empty) else {
+            return Err(String::from("no group is waiting to be finished"));
+        };
+        let group = self.config.groups[g];
+        // Every device placed and checked before anything changes.
+        let joining = |i: usize, s: &Self| usize::from(s.config.members[i].group) == g && s.config.members[i].state == MemberState::Joining;
+        let mut planned: Vec<(M, usize, u64, u64)> = Vec::new();
+        for (n, mut device) in devices.into_iter().enumerate() {
+            let blocks = device.blocks().ok_or_else(|| format!("device {n} cannot say how many blocks it holds"))?;
+            let (highest, named) = pool_slots_of(&mut device, &self.pool).map_err(|e| format!("device {n}: {e}"))?;
+            let free = |i: usize, s: &Self, planned: &[(M, usize, u64, u64)]| joining(i, s) && s.device_of[i].is_none() && !planned.iter().any(|p| p.1 == i);
+            let listed = named.and_then(|id| self.config.member(&id));
+            let place = match listed {
+                Some(i) if free(i, self, &planned) && self.members.iter().any(|m| m.id == self.config.members[i].id) => {
+                    return Err(format!("device {n} is member {}, whose device was given already (set aside by `import --only`)", id_text(&self.config.members[i].id)));
+                }
+                Some(i) if free(i, self, &planned) => i,
+                Some(i) if joining(i, self) => return Err(format!("device {n} is member {} of the group, which is here already", id_text(&self.config.members[i].id))),
+                Some(_) => return Err(format!("device {n} is a member of the pool already")),
+                None if named.is_some_and(|id| self.members.iter().any(|m| m.id == id)) => return Err(format!("device {n} left the pool in this mount: assemble it again first")),
+                None => match (0..self.config.members.len()).find(|&i| free(i, self, &planned)) {
+                    Some(i) => i,
+                    None => return Err(format!("device {n}: every member of the group is here")),
+                },
+            };
+            if blocks < group.start + group.column_blocks {
+                return Err(format!("device {n} holds {blocks} blocks; the group needs {}", group.start + group.column_blocks));
+            }
+            planned.push((device, place, blocks, highest));
+        }
+        for i in self.column_all(g).collect::<Vec<_>>() {
+            if self.device_of[i].is_none() && !planned.iter().any(|p| p.1 == i) {
+                return Err(format!("member {} of the group is not here: give its device", id_text(&self.config.members[i].id)));
+            }
+            if self.device_of[i].is_some_and(|d| self.members[d].failed) {
+                return Err(format!("member {} of the group failed in this mount: assemble the pool again", id_text(&self.config.members[i].id)));
+            }
+        }
+        // Every device's slots wiped first (all or none placed): a blank's,
+        // a reused disk's, and a member's own - a slot of commit A it holds
+        // is written again (`again`), and one of another world's (a device
+        // `import --only` did not choose) is never judged as its.
+        for (n, planned) in planned.iter_mut().enumerate() {
+            wipe_slots(&mut planned.0).map_err(|e| format!("device {n}: its slot blocks cannot be written ({e})"))?;
+        }
+        for (device, place, blocks, highest) in planned {
+            self.floor = self.floor.max(highest);
+            let id = self.config.members[place].id;
+            self.config.members[place].blocks = blocks;
+            self.members.push(Member { device, id, slots: [None, None], failed: false, dirty: false, at: 0, counts: Counts::default() });
+            self.device_of[place] = Some(self.members.len() - 1);
+        }
+        self.refresh_roles();
+        let again = self.column_all(g).any(|i| self.device_of[i].is_some_and(|d| self.members[d].at != self.committed));
+        Ok((group.end(), again))
+    }
+
+    /// Whether every JOINING member of the groups the volume would grow
+    /// over to `total` is here, not failed, and holds the committed
+    /// generation's slot (commit B's precondition, part 2).
+    fn joining_ready(&self, total: u64) -> Result<(), DeviceError> {
+        for (g, group) in self.config.groups.iter().enumerate() {
+            if group.state != GroupState::Empty || group.end() > total {
+                continue;
+            }
+            for i in self.column_all(g) {
+                match self.device_of[i] {
+                    Some(d) if !self.members[d].failed && self.members[d].at == self.committed => {}
+                    _ => return Err(JOINING_NOT_READY),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---- one device made a pool ------------------------------------------
+
+    /// A volume on one device made a one-column, one-side pool in place
+    /// (part 2, "One device made a pool"; `tfstool pool attach IMAGE NEW`,
+    /// offline): its group starting at block 2 with C exactly the volume's
+    /// blocks less 2, so its block n is logical n, the last included. The
+    /// device's two slots are plain superblocks, offered as they are: the
+    /// volume mounts on the pool as on the device, and its next two
+    /// commits (`Volume::make_pool`) write them again as the pool's, with
+    /// labels - the first saying previous generation 0, as the first slot
+    /// `mkpool` writes. The volume must have a volume id (the pool's id),
+    /// be of version 26 or be raised to it by those commits, have no
+    /// copies and not be encrypted.
+    pub fn convert(mut device: M, member: [u8; ID_SIZE], options: Options) -> Result<Pool<M>, String> {
+        if member == [0; ID_SIZE] {
+            return Err(String::from("the member needs an id, not zero"));
+        }
+        let mut supers: [Option<(Superblock, alloc::boxed::Box<Block>)>; 2] = [None, None];
+        for (index, number) in [SUPER_A, SUPER_B].into_iter().enumerate() {
+            let mut block = empty_block();
+            device.read_block(number, &mut block).map_err(|e| format!("its slot block {number} cannot be read ({e})"))?;
+            if Superblock::block_is_valid(&block) {
+                supers[index] = Some((Superblock::parse(&block), superblock_only(&block)));
+            }
+        }
+        let newest = supers.iter().flatten().max_by_key(|(sb, _)| sb.generation).map(|(sb, _)| *sb).ok_or_else(|| String::from("no valid superblock on the device"))?;
+        if supers.iter().flatten().any(|(sb, _)| sb.features() & FEATURE_POOL != 0) {
+            return Err(String::from("the device is a pool's member already"));
+        }
+        let pool = newest.volume_id().ok_or_else(|| String::from("the volume has no volume id: give it one first"))?;
+        if supers.iter().flatten().any(|(sb, _)| sb.volume_id() != Some(pool)) {
+            return Err(String::from("the device's two slots name different volume ids: commit once more first"));
+        }
+        let total = newest.total_blocks;
+        let blocks = device.blocks().ok_or_else(|| String::from("the device cannot say how many blocks it holds"))?;
+        if blocks < total || total <= FIRST_DATA {
+            return Err(format!("the device holds {blocks} blocks, less than its volume's {total}"));
+        }
+        // Every pointer carries a check (part 2, "A pool holds no
+        // unchecked pointer"): the pool's scrub and resilver walk by them.
+        let report = crate::check::check(&mut device).map_err(|e| format!("the volume cannot be checked: {e}"))?;
+        if !report.is_clean() {
+            return Err(String::from("the volume is not clean: check and repair it first"));
+        }
+        if report.unchecked > 0 {
+            return Err(format!("{} pointers of the volume carry no check: upgrade it first (`fsck --upgrade`)", report.unchecked));
+        }
+        let floor = supers.iter().flatten().map(|(sb, _)| sb.generation).max().unwrap_or(0);
+        let group = Group { first: FIRST_DATA, column_blocks: total - FIRST_DATA, start: FIRST_DATA, unit: UNIT, columns: 1, sides: 1, state: GroupState::Online };
+        let config = Config { groups: vec![group], members: vec![MemberEntry { id: member, since: 0, blocks, group: 0, column: 0, side: 0, state: MemberState::Online, replaced: false }], lineage: Vec::new() };
+        let offered = [supers[0].take().map(|(_, b)| b), supers[1].take().map(|(_, b)| b)];
+        let older = offered.iter().flatten().map(|b| Superblock::parse(&b[..LABEL_AT]).generation).filter(|&g| g != newest.generation).max();
+        let mut pool = Pool {
+            members: vec![Member { device, id: member, slots: [None, None], failed: false, dirty: false, at: 0, counts: Counts::default() }],
+            pool,
+            options,
+            phase: Phase::Assembled,
+            floor,
+            config: config.clone(),
+            committed: 0,
+            device_of: Vec::new(),
+            pending: Vec::new(),
+            roles: Vec::new(),
+            offered,
+            newest: newest.generation,
+            before: older,
+            early_checked: vec![vec![vec![0]]],
+            early_plain: vec![vec![vec![0]]],
+            slot: None,
+            grown: total,
+            notes: Vec::new(),
+            base: Config { groups: Vec::new(), members: Vec::new(), lineage: Vec::new() },
+            clear_after: Vec::new(),
+            clear_next: Vec::new(),
+            built_on: 0,
+            converting: true,
+            aside: Vec::new(),
+        };
+        pool.map_devices();
+        Ok(pool)
+    }
+
+    /// Whether member `id` of the configuration has its device here.
+    pub fn is_here(&self, id: &[u8; ID_SIZE]) -> bool {
+        self.config.member(id).is_some_and(|i| self.device_of[i].is_some())
+    }
+
+    /// Whether devices that left the pool wait for the next commit to have
+    /// their slot blocks cleared (`tfstool` makes one more, with the tree
+    /// unchanged, before it ends).
+    pub fn clears_waiting(&self) -> bool {
+        !self.clear_next.is_empty()
+    }
+
+    /// Whether this pool is a volume on one device being made one: its
+    /// slots plain superblocks until the first commit (`convert`).
+    pub fn converting(&self) -> bool {
+        self.converting
     }
 }
 
@@ -2131,11 +3105,22 @@ impl<M: BlockDevice> BlockDevice for Pool<M> {
         if self.phase != Phase::Assembled {
             return match self.phase {
                 Phase::Mounted if generation == self.committed => Ok(()),
+                // A repair round that takes the other slot's tree (the
+                // live one's root does not read): the commit the last was
+                // built on, whose slot every member written in both holds
+                // (fs-pool-1, 2b). The next commit is built on it, over
+                // the slot of the one passed over; the configuration being
+                // written stays the pool's.
+                Phase::Mounted if self.slot.is_none() && self.built_on != 0 && generation == self.built_on && self.offered_superblock(1 - self.committed_index()).is_some_and(|sb| sb.generation == generation) => {
+                    self.committed = generation;
+                    self.built_on = 0;
+                    Ok(())
+                }
                 Phase::Ended(error) => Err(Refusal::Device(error)),
                 _ => Err(Refusal::Refused(format!("the pool is mounted at generation {}, not {generation}", self.committed))),
             };
         }
-        let result = self.mount(generation);
+        let result = self.mount(generation, false);
         if result.is_err() {
             self.end(NOT_MOUNTED);
         }
@@ -2159,8 +3144,26 @@ impl<M: BlockDevice> BlockDevice for Pool<M> {
         if reach.is_none() || total < self.config.online_blocks() {
             return Err(NO_GROW);
         }
+        self.joining_ready(total)?;
         self.grown = self.grown.max(total);
+        self.refresh_roles();
         Ok(())
+    }
+
+    fn scrub_block(&mut self, number: u64, buffer: &mut Block, check: u32, mend: bool) -> Result<Scrubbed, DeviceError> {
+        self.scrub(number, buffer, check, mend)
+    }
+
+    fn resilver_stamp(&self) -> Option<u64> {
+        self.stamp()
+    }
+
+    fn resilver_done(&mut self, stamp: u64) -> bool {
+        self.finish_resilver(stamp)
+    }
+
+    fn makes_pool(&self) -> bool {
+        self.converting
     }
 }
 
