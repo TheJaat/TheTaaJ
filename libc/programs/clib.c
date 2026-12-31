@@ -795,6 +795,26 @@ static void clocks_and_dates(void)
     check(first >= 0 && time(&stored) >= first && stored >= first, "time");
     struct timeval tv;
     check(gettimeofday(&tv, NULL) == 0 && tv.tv_sec >= first && tv.tv_usec >= 0 && tv.tv_usec < 1000000, "gettimeofday");
+    /* sys/time.h's BSD macros. */
+    struct timeval early = {5, 999999}, late = {6, 1}, same = {6, 1}, sum, difference;
+    check(timercmp(&early, &late, <) && timercmp(&late, &early, >) && timercmp(&late, &same, ==) &&
+              timercmp(&early, &late, !=) && timercmp(&late, &same, <=) && timercmp(&late, &same, >=) &&
+              !timercmp(&late, &same, <) && !timercmp(&early, &late, >=),
+          "timercmp: seconds first, then microseconds, with each operator");
+    struct timeval a = {1, 500000}, b = {1, 600000};
+    check(timercmp(&a, &b, <) && !timercmp(&b, &a, <), "timercmp: the same second");
+    timeradd(&early, &late, &sum);
+    check(sum.tv_sec == 12 && sum.tv_usec == 0, "timeradd: a carry into the seconds");
+    timeradd(&a, &a, &sum);
+    check(sum.tv_sec == 3 && sum.tv_usec == 0, "timeradd: exactly a second carried");
+    timersub(&late, &early, &difference);
+    check(difference.tv_sec == 0 && difference.tv_usec == 2, "timersub: a borrow from the seconds");
+    timersub(&early, &late, &difference);
+    check(difference.tv_sec == -1 && difference.tv_usec == 999998, "timersub: below zero, tv_usec still 0..999999");
+    struct timeval unset = {0, 0}, tiny = {0, 1};
+    check(timerisset(&a) && !timerisset(&unset) && timerisset(&tiny), "timerisset");
+    timerclear(&a);
+    check(a.tv_sec == 0 && a.tv_usec == 0 && !timerisset(&a), "timerclear");
     struct timeb tb;
     memset(&tb, 0x55, sizeof tb);
     check(ftime(&tb) == 0 && tb.time >= first && tb.time <= time(NULL) && tb.millitm < 1000 && tb.timezone == 0 &&

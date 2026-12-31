@@ -267,6 +267,10 @@ From the last review rounds:
 - build-libxml2.sh copies its test data through a tar file instead of a pipe. sh has no pipefail, so the pipe hid a failure of the sending tar.
 - Both boots passed again on x86_64 and aarch64 with identical counts (HarfBuzz 606, libxml2 163). One independent review found nothing blocking.
 
+### libc: the BSD timeval macros
+
+Fontconfig 2.19's fccache.c uses `timercmp`, which `sys/time.h` lacked. The header now has timerisset, timerclear, timercmp, timeradd and timersub, as glibc and musl define them. clib checks each: the comparison in the same second and across seconds with every operator, a carry, a borrow, and a result below zero. boot64-test (clib 1118 checks) and conformance64-test passed. One independent review found nothing blocking.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.
