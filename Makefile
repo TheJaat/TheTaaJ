@@ -7632,7 +7632,7 @@ docread-fuzz:
 # the test program (ports/NAME/NAME-test.c) in a boot with the files
 # and nothing else (tools/port-boot-test.sh).
 #
-# $(call webkit-port,NAME,PREREQUISITES,A64-PREREQUISITES,TEST-FILES,WITH,MINUTES)
+# $(call webkit-port,NAME,PREREQUISITES,A64-PREREQUISITES,TEST-FILES,WITH,MINUTES,LANGUAGE)
 # makes NAME64, NAME-aarch64, NAME64-test and NAME-aarch64-test;
 # PREREQUISITES are other ports' NAME64 targets (and A64-PREREQUISITES
 # their NAME-aarch64), whose build directories the script finds beside
@@ -7642,18 +7642,21 @@ docread-fuzz:
 # shell's `with programs`), else empty: `with files`; MINUTES how
 # long the test program may run (default 10; PORT_TEST_MINUTES given to
 # make overrides it): emulated, as AArch64 always is and x86-64 without
-# KVM, some take longer.
+# KVM, some take longer. LANGUAGE is `c++` for a port in C++: C++'s
+# library is built first, and the script gets the C++ flags in its
+# environment as well (PORT_CXXFLAGS, PORT_CXX_LDFLAGS, PORT_LIBCXX_A;
+# tools/port-common.sh's port_cxx_args); empty for C.
 define webkit-port
 .PHONY: $(1)64 $(1)-aarch64 $(1)64-test $(1)-aarch64-test
-$(1)64: libc64 $(2)
+$(1)64: libc64 $(2) $(if $(7),cxx64)
 ifeq ($$(HAVE_CC),yes)
-	@tools/build-$(1).sh x86_64 $$(BUILD_DIR)/$(1)/x86_64 "$$(TAAJ_CFLAGS)" "$$(TAAJ_LDFLAGS)" $$(LIBC_A)
+	@$(if $(7),PORT_CXXFLAGS="$$(TAAJ_CXXFLAGS)" PORT_CXX_LDFLAGS="$$(TAAJ_CXX_LDFLAGS)" PORT_LIBCXX_A=$$(CXX_X86_DIR)/libc++.a) tools/build-$(1).sh x86_64 $$(BUILD_DIR)/$(1)/x86_64 "$$(TAAJ_CFLAGS)" "$$(TAAJ_LDFLAGS)" $$(LIBC_A)
 else
 	@echo "Clang or lld not found: no $(1) (sudo apt install clang lld)"
 endif
-$(1)-aarch64: cprogs-aarch64 $(3)
+$(1)-aarch64: cprogs-aarch64 $(3) $(if $(7),cxx-aarch64)
 ifeq ($$(HAVE_CC),yes)
-	@tools/build-$(1).sh aarch64 $$(BUILD_DIR)/$(1)/aarch64 "$$(TAAJ_A64_CFLAGS)" "$$(TAAJ_A64_LDFLAGS)" $$(C_A64_BIN)/libc.a
+	@$(if $(7),PORT_CXXFLAGS="$$(TAAJ_A64_CXXFLAGS)" PORT_CXX_LDFLAGS="$$(TAAJ_A64_CXX_LDFLAGS)" PORT_LIBCXX_A=$$(CXX_A64_DIR)/libc++.a) tools/build-$(1).sh aarch64 $$(BUILD_DIR)/$(1)/aarch64 "$$(TAAJ_A64_CFLAGS)" "$$(TAAJ_A64_LDFLAGS)" $$(C_A64_BIN)/libc.a
 else
 	@echo "Clang or lld not found: no $(1) for AArch64 (sudo apt install clang lld)"
 endif
@@ -7701,6 +7704,12 @@ $(eval $(call webkit-port,brotli,,,$$(BROTLI_TEST_FILES)))
 # release on the test disk.
 FREETYPE_TEST_FILES = DejaVuSans.ttf testdata/RedHatText-Regular.woff testdata/RedHatText-Regular.woff2 testdata/FoxitSerif.pfb
 $(eval $(call webkit-port,freetype,libpng64 brotli64,libpng-aarch64 brotli-aarch64,$$(FREETYPE_TEST_FILES)))
+# ICU 79.1 (ports/icu): collation, breaking, normalization, IDNA, the
+# converters WebKit opens and JavaScriptCore's Intl, in C++; its data
+# (every locale, ports/icu/data-filter.json) is one file, made on the
+# host, which goes on the test disk. Emulated (AArch64), the test's
+# dictionary breaks and collation take a while.
+$(eval $(call webkit-port,icu,,,icudt79l.dat,,20,c++))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of

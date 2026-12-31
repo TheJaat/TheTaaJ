@@ -1,0 +1,185 @@
+ICU 79.1 - International Components for Unicode for C/C++ (ICU4C), by
+the Unicode Consortium and the ICU project. Licence: the Unicode
+License V3 (its LICENSE), which also carries the licences of what ICU
+includes - the break dictionaries (Thai, Lao, Khmer, Burmese, Chinese
+and Japanese), double-conversion's BSD licence, the time zone data's
+public-domain notice and others. LICENSE goes whole with anything that
+ships ICU or its data.
+
+  from     https://github.com/unicode-org/icu/releases/download/release-79.1/icu4c-79.1-sources.tgz
+           sha256 06fa63ecb521048f8082f12ad988f6b678d90cbd88aafce24cbc94902b191d99
+  and      https://github.com/unicode-org/icu/releases/download/release-79.1/icu4c-79.1-data.zip
+           sha256 b3a430009bb5fab77b1a4b98fab85cc8f887e26d4e4166121724298ae14d7224
+           (the data's sources, for a filtered data build; the latest
+           release on 2026-12-31, of 2026-10-22: Unicode 18.0, CLDR 49.
+           Both detached signatures, .asc, are good: the ICU Release
+           Robot's EdDSA key, fingerprint
+           E52F 0787 7A58 05F9 AF4A B0AC D46C 5610 D06E 7001, from the
+           KEYS file of github.com/unicode-org/icu, checked with a
+           scratch GnuPG home)
+
+Used by WebKit (OptionsWPE.cmake: find_package(ICU 70.1 REQUIRED
+COMPONENTS data i18n uc), CMake's FindICU, given these libraries):
+converters (TextCodecICU's encodings; and EncodingTables.cpp builds
+the tables of WebKit's own CJK decoders - JIS X 0208 and 0212, Big5,
+EUC-KR, GB18030 - from ICU's EUC-JP, Big-5, windows-949 and gb18030
+converters at run time, stopping the process if a count is off),
+break iterators (line breaking with CSS line-break's strict and loose,
+word and character boundaries, Intl.Segmenter), collation (sorting,
+Intl.Collator) and string search (find in page), normalization, IDNA
+(UTS 46, the URL parser), charset detection, bidi, scripts and sets,
+and JavaScriptCore's Intl (dates, calendars, time zones, numbers,
+plural rules, lists, relative times, display names). WebKit uses none
+of transliteration, spoof checking, StringPrep, character names or
+regular expressions. HarfBuzz's ICU part (hb-icu) uses the character
+properties and NFC compiled into libicuuc, no data.
+
+tools/build-icu.sh builds:
+1. on the host, once for both machines (build/icu/host): the release by
+   its own configure and make, with the host's compilers, and its data
+   sources in place of the prebuilt data, so that ICU's data build takes
+   ports/icu/data-filter.json. The result is the data file, icudt79l.dat
+   (archive packaging: little-endian, ASCII, the same for x86-64 and
+   AArch64), 27.9 MB. The script then lists what the file holds and
+   fails if anything the filter leaves out is there, if any of a sample
+   of what WebKit and Intl need is not, if the converters are not
+   exactly the filter's list, or if an item needs one that is missing
+   (an extension converter without its base table).
+2. for TheTaaJ (build/icu/ARCH): libicuuc.a, libicui18n.a and
+   libicudata.a (ICU's stub: the data is the file), compiled from the
+   release's own source lists (common/, i18n/, stubdata/ sources.txt)
+   by a build.ninja the script writes, with TheTaaJ's C++ flags
+   (TAAJ_CXXFLAGS, C++17 as ICU's configure asks), and the defines ICU's
+   makefiles give a static build (U_COMMON_IMPLEMENTATION or
+   U_I18N_IMPLEMENTATION, U_STATIC_IMPLEMENTATION,
+   U_ATTRIBUTE_DEPRECATED=). No configure runs for TheTaaJ: its
+   compilers name no system, and ICU treats it as U_PF_UNKNOWN, a POSIX
+   system, which suits (nl_langinfo, tzset with timezone and tzname,
+   mmap, gettimeofday and pthreads are all in TheTaaJ's C library).
+   One difference: as U_PF_UNKNOWN, ICU takes the system's time zone
+   only from TZ, and only when it is a zone name (Europe/Berlin), not
+   from a POSIX TZ string or a /share/zoneinfo path, which TheTaaJ's C
+   library also takes; for those, ICU guesses from tzname and the
+   offset. With no TZ both say UTC. WebKit's processes are to be given
+   TZ as a zone name (or call ucal_setDefaultTimeZone), so that Intl
+   and Date show the zone the C library uses.
+   Also include/unicode/ (both libraries' public headers) and
+   lib/pkgconfig/icu-uc.pc and icu-i18n.pc for Meson's
+   dependency('icu-uc') (HarfBuzz), with the static libraries by path.
+
+The data (decision 11 of docs/design/webkit.md section 9: every locale
+kept). data-filter.json, subtractive, leaves out:
+- transliteration, character names (unames), StringPrep profiles and
+  confusables: WebKit uses none of them;
+- the optional break models, the LSTM models and the Japanese phrase
+  model (brkitr_lstm, brkitr_adaboost). ICU's default build has neither,
+  so these two lines change nothing today; they say what is meant if
+  that default changes. The dictionaries (Thai, Lao, Khmer, Burmese,
+  Chinese and Japanese) stay: ICU's word and line breaking for those
+  scripts uses them;
+- every conversion table but the ones WebKit opens: TextCodecICU's
+  ISO-8859-2, 4, 5, 10, 13, 14 and 15, KOI8-R, macintosh, windows-1250,
+  1251, 1254, 1256 and 1258, x-mac-cyrillic, x-mac-greek,
+  x-mac-centraleurroman, x-mac-turkish and EUC-TW; EncodingTables' EUC-JP,
+  Big-5, windows-949 and gb18030; and the base tables windows-949 and
+  windows-950 extend (ibm-1363, ibm-1373). The algorithmic converters
+  (UTF-8, UTF-16, UTF-32, Latin-1, US-ASCII and others) are code, and
+  stay. ISO-8859-16 is not in ICU's default data either: TextCodecICU
+  then finds no converter for it, as on Linux. Shift_JIS, ISO-2022-JP,
+  EUC-KR, windows-1252 and the other single-byte encodings are WebKit's
+  own decoders (TextCodecCJK, TextCodecSingleByte); ICU's ISO-2022
+  converters, which need tables left out here, are refused.
+Rule-based number formats (rbnf) stay: spelled-out numbers and the
+algorithmic numbering systems (Hebrew, Armenian, Roman and others) that
+Intl and CSS counters reach. The full default data is 33.6 MB.
+
+The data is one file in the package, mapped read-only and given to ICU
+before any other call (docs/design/webkit.md section 6):
+    u_setDataDirectory("");
+    u_setTimeZoneFilesDirectory("", &status);
+    udata_setCommonData(mapping, &status);
+    udata_setFileAccess(UDATA_NO_FILES, &status);
+Each line matters. ICU reads two directories from the environment:
+ICU_DATA's, where a lookup that misses in the common data maps another
+icudt79l.dat as more common data, whatever the file access mode, and
+ICU_TIMEZONE_FILES_DIR's, tried for the time zone data before the
+access mode is looked at; both are made empty first. UDATA_NO_FILES
+then stops individual data files (a planted .res or .icu) being read.
+With all four, the mapped file is the only data of ICU's own,
+whatever the environment says (a caller naming a package path of
+its own would still read files; WebKit names none). WebKit's
+processes are to do exactly this; the test does, with both variables
+set.
+
+Two choices of TheTaaJ's, and no patch:
+- U_CHARSET_IS_UTF8 is 1: TheTaaJ's text is UTF-8, as Linux's (where
+  ICU's platform.h already says 1; U_PF_UNKNOWN gets 0). The script
+  changes that one line of the release's platform.h, after checking it
+  is where expected, so ICU and every program on it see the same value.
+- U_ENABLE_DYLOAD is 0 for ICU's own compiles: no dlopen (only the
+  plugin loader would use it, and plugins are off, UCONFIG_ENABLE_PLUGINS
+  0 as released).
+
+The test (ports/icu/icu-test.c, in C on ICU's C interface; make
+icu64-test and icu-aarch64-test), with icudt79l.dat on the disk:
+- the version (79.1, Unicode 18.0) and what is compiled in, before any
+  data: properties, scripts, bidi classes, case mapping (German sharp s,
+  Turkish dotted I, final sigma folding) and NFC;
+- the data: what is not ICU data (zeros, a broken magic, the wrong byte
+  order) is refused by udata_setCommonData; then the mapped file is
+  taken; a valid data file written beside the program is read with the
+  default access and refused under UDATA_NO_FILES, which the rest runs
+  under; character names, transliteration and StringPrep are not there;
+  emoji properties (uemoji.icu) are;
+- locales: tags, likely subtags, minimizing, canonical names, the
+  number of locales; on TheTaaJ, its defaults: en_US_POSIX and UTC;
+- collation: English and Canadian French (backward accents) on
+  cote/coté/côte/côté, German and Swedish ä, the phonebook order, Chinese
+  pinyin and stroke orders, Japanese kana and kanji, Thai's prevowels,
+  strengths, numeric order, upper case first, alternate shifted given
+  as Intl gives it (en-u-ka-shifted), the root sort key of "abc" byte
+  for byte, German find-in-page at primary strength; bad rules
+  refused, a thousand resets, strings of 20 000 characters;
+- breaking: grapheme clusters (combining marks, flags, a ZWJ family,
+  Hangul jamo, CR LF), words, lines (URLs, hyphens, quotes, numbers),
+  Japanese lb=strict and lb=loose before small kana, sentences with and
+  without English's suppressions (Mr.); the Thai, Lao, Khmer, Burmese,
+  Chinese and Japanese dictionaries on known text; 38 000 characters of
+  Thai; bad break rules refused, and chained rules;
+- normalization: NFD, NFC (Hangul, the Angstrom sign), NFKC, NFKD and
+  NFKC_Casefold, quick checks, and canonical reordering of 4 000 marks
+  in two classes; IDNA as WebKit's URL parser opens it (UTS 46 with
+  bidi and CONTEXTJ checks, nontransitional): German, Japanese, Russian,
+  full-width and Arabic names to Punycode, Punycode back, and nine
+  errors (label and name too long, empty label, CONTEXTJ, a bad ACE
+  label, leading hyphen and mark, bidi, a disallowed character);
+- formats, in English, German and Japanese and more: date skeletons and
+  styles, New York in summer and winter, Kolkata, Berlin; the Hebrew
+  and Japanese calendars, Thai's Buddhist year, Arabic digits and
+  marks; numbers in six locales (grouping, Indian lakhs, French narrow
+  spaces, Arabic and Thai digits), currencies, compact forms, percents,
+  units, scientific, a 401-digit number, an exponent too large refused,
+  spell-out in English and German, parsing; plural rules (English,
+  Arabic's six forms, Russian, Japanese, Polish, Welsh), lists (and,
+  or), relative times in four languages, display names;
+- converters: each of WebKit's names, both ways, with bytes checked
+  against the encodings' published tables; UTF-8, UTF-16 and Latin-1;
+  malformed UTF-8 replaced maximal part by part, or stopped at; lone
+  surrogates replaced; converters the filter left out refused; 200
+  random inputs through each converter, the output always well-formed
+  UTF-16, and its hash pinned (the same on both machines and the host);
+  charset detection of UTF-8 and EUC-JP text; and EncodingTables.cpp's
+  loops over EUC-JP (JIS X 0208 and 0212), Big-5, windows-949 and
+  gb18030, with the counts WebKit stops on (7724 with its 388 extras,
+  6067, 17048, no replacement character in GB18030) and a hash of each
+  table, pinned;
+- four threads collating, formatting and breaking at once;
+- a counting allocator under everything (u_setMemoryFunctions): no
+  block is left after u_cleanup but the 5 u_cleanup itself makes and
+  loses (ICU 79.1: flushing the cached date symbols asks for the root
+  locale after the locale cache's cleanup has run; WebKit never calls
+  u_cleanup).
+The known answers are ICU's with this data, worked out on the host from
+the same release (build/icu/host's libraries) under AddressSanitizer and
+UBSan; the converters' bytes were checked against Python's codecs too,
+an independent set of tables.

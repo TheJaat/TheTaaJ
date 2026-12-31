@@ -38,6 +38,17 @@
 #       prints another port's build directory for this machine, beside
 #       OUT (build/NAME/ARCH), and fails unless that port is built there
 #       (its .taaj-stamp): the Makefile builds it first.
+#   port_cxx_args
+#       for a C++ port (the Makefile's webkit-port with `c++`, which
+#       gives the environment PORT_CXXFLAGS, PORT_CXX_LDFLAGS and
+#       PORT_LIBCXX_A: TAAJ_CXXFLAGS, TAAJ_CXX_LDFLAGS and the C++
+#       port's libc++.a, or AArch64's): sets CXXFLAGS (absolute, and
+#       plain as CFLAGS is), TEST_CXXFLAGS (every warning, as errors),
+#       CXX_LDFLAGS (absolute) and LIBCXX_A (absolute). A C++ program is
+#       linked as TheTaaJ's C++ programs are (user/cxx.ld), not as PIE.
+#   port_cxx_link PROGRAM OBJECTS-AND-LIBRARIES...
+#       a TheTaaJ C++ program (or a C program on a C++ library),
+#       linked with CXX_LDFLAGS, then LIBCXX_A and LIBC_A last.
 #
 # Every port keeps its release, hash, licence and patch in
 # ports/NAME/UPSTREAM.
@@ -168,4 +179,24 @@ port_sibling() {
     sibling=$(dirname "$(dirname "$OUT")")/$1/$ARCH
     [ -f "$sibling/.taaj-stamp" ] || port_fail "$1 is not built at $sibling (make $1 for $ARCH first)"
     echo "$sibling"
+}
+
+port_cxx_args() {
+    [ -n "${PORT_CXXFLAGS:-}" ] && [ -n "${PORT_CXX_LDFLAGS:-}" ] && [ -n "${PORT_LIBCXX_A:-}" ] \
+        || port_fail "a C++ port: PORT_CXXFLAGS, PORT_CXX_LDFLAGS and PORT_LIBCXX_A come from the Makefile (webkit-port with c++)"
+    TEST_CXXFLAGS=$(port_absolute "$PORT_CXXFLAGS")
+    CXXFLAGS=$(port_plain "$TEST_CXXFLAGS")
+    CXX_LDFLAGS=$(port_absolute "$PORT_CXX_LDFLAGS")
+    [ -f "$PORT_LIBCXX_A" ] || port_fail "no C++ library at $PORT_LIBCXX_A"
+    LIBCXX_A=$(cd "$(dirname "$PORT_LIBCXX_A")" && pwd)/$(basename "$PORT_LIBCXX_A")
+}
+
+port_cxx_link() {
+    program=$1
+    shift
+    if [ ! -f "$program" ] || [ -n "$(find "$@" "$LIBCXX_A" "$LIBC_A" -newer "$program")" ]; then
+        echo "  LD      $(basename "$program") ($ARCH)"
+        ld.lld $CXX_LDFLAGS "$@" "$LIBCXX_A" "$LIBC_A" -o "$program.new" || port_fail "$(basename "$program") did not link"
+        mv "$program.new" "$program"
+    fi
 }

@@ -10,7 +10,8 @@
 # kernel64/scripts (qemu-boot.sh, aarch64-boot.sh, key-names.py);
 # PROGRAM the test program, put on the disk under its own name; SOURCE
 # its C file; WITH is `files` or `programs`; each FILE is put on the
-# disk beside it (its data).
+# disk beside it (its data) - a directory's files each, by name (not the
+# directory itself, nor anything below it).
 #
 # TheTaaJ runs `with WITH PROGRAM` in the disk's top directory - the
 # files, read and written, and with `programs` the right to start
@@ -45,10 +46,26 @@ keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 [ -f "$PROGRAM" ] || fail "no $PROGRAM: build it first"
 # No earlier run's log can be read as this one's.
 rm -f "$DISK" "$LOG"
-"$TFSTOOL" mkfs "$DISK" 4096 > /dev/null && truncate -s 32M "$DISK" || fail "cannot make the disk"
+# The volume: 4096 blocks of 4 KiB (16 MiB), or more when the files need
+# it (ICU's data is 27 MB): their blocks, each file's rounded up, a
+# quarter again for the volume's own, and 1024 for what the program
+# writes. The image is 32 MiB, or the volume's size if larger.
+blocks=$(find "$PROGRAM" "$@" -maxdepth 1 -type f -exec stat -c %s {} + | awk '{ n += int(($1 + 4095) / 4096) } END { print n + 0 }')
+blocks=$(( blocks + blocks / 4 + 1024 ))
+[ "$blocks" -gt 4096 ] || blocks=4096
+size=$(( blocks * 4096 ))
+[ "$size" -gt 33554432 ] || size=33554432
+"$TFSTOOL" mkfs "$DISK" "$blocks" > /dev/null && truncate -s "$size" "$DISK" || fail "cannot make the disk"
 "$TFSTOOL" put "$DISK" "$NAME" "$PROGRAM" > /dev/null || fail "cannot put $NAME on the disk"
 for file in "$@"; do
-    "$TFSTOOL" put "$DISK" "$(basename "$file")" "$file" > /dev/null || fail "cannot put $file on the disk"
+    if [ -d "$file" ]; then
+        for inside in "$file"/*; do
+            [ -f "$inside" ] || continue
+            "$TFSTOOL" put "$DISK" "$(basename "$inside")" "$inside" > /dev/null || fail "cannot put $inside on the disk"
+        done
+    else
+        "$TFSTOOL" put "$DISK" "$(basename "$file")" "$file" > /dev/null || fail "cannot put $file on the disk"
+    fi
 done
 
 # MINUTES (the environment's PORT_TEST_MINUTES, default 10) is how long

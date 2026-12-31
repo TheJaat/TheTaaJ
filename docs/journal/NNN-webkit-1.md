@@ -59,7 +59,7 @@ On 2026-12-29 the user made K235's step 2 WebKit's WPE port, after the speed wor
 5. **Unnamed objects in a program with no file service** are not checked in a boot. The code never asks the service for them (`shm.rs`: an empty name never calls `files()`).
 6. `adopt` needs one free handle beyond the record's for the copy it keeps. In a table one handle short of full, a received descriptor is dropped with MSG_CTRUNC rather than refused with EMFILE.
 7. `recvmsg` gives the record's descriptors packed in order. With an entry refused and a control buffer too short, the receiver gets the first k taken, not the first k entries. MSG_CTRUNC says so either way.
-8. The ports (phase 1, step 5 of the lane) are under way: see "The library ports" below for those done. Still to come: FreeType, HarfBuzz, ICU, then GLib and the rest.
+8. The ports (phase 1, step 5 of the lane) are under way: see "The library ports" below for those done. Still to come: HarfBuzz, libxml2, Fontconfig, then GLib and the rest.
 
 ## The library ports
 
@@ -67,7 +67,7 @@ Each port is a release downloaded once into `host-tools/` and checked against it
 - `tools/port-common.sh`: arguments, the checked download, compiling, archiving, linking, and a CMake toolchain file whose checks link real programs with TheTaaJ's C library;
 - `tools/port-boot-test.sh`: the port's test program in a boot, `with files` (or `with programs`), counting its checks;
 - `tools/port-test.h` (`check`) and `tools/port-md5.h` (MD5, for upstream's known answers);
-- the Makefile's `webkit-port` template: NAME64, NAME-aarch64, NAME64-test and NAME-aarch64-test.
+- the Makefile's `webkit-port` template: NAME64, NAME-aarch64, NAME64-test and NAME-aarch64-test; with `c++`, C++'s library is built first and the script gets TheTaaJ's C++ flags (`port_cxx_args`, `port_cxx_link`).
 
 ### SQLite 3.55.0
 
@@ -160,6 +160,32 @@ Each port is a release downloaded once into `host-tools/` and checked against it
   - a counting allocator: nothing is left at the end, nothing is refused, and the peak is about 2 MB.
 - **Sizes:** libfreetype.a 1.06 MB (x86_64), 0.98 MB (aarch64), which holds the unused drivers' objects too; programs do not link those. The test program is 2.2 MB.
 - **Reviews:** three rounds, the third clean. The first found VARC reachable and unmentioned, the pkg-config file that the Meson ports need, two refusal probes that could not fail, a WOFF2 writer that broke the specification's known-tag rule, made fonts that were not clean, and gaps in the coverage (the tables HarfBuzz reads, COLR, collections, the SVG hooks). The second found a face closed after a failed open in the collection check. All were fixed or written down.
+
+### ICU 79.1
+
+- **Built:** in two parts, from the signed release (the ICU Release Robot's key) and its separate data archive.
+  - On the host, ICU's own configure and makefiles build the tools and the data, through ICU's data filter (`ports/icu/data-filter.json`). The script then checks the package: icupkg must report nothing missing, nothing left out may be in it, the items WebKit needs must be there, and the converters must be exactly the filter's list.
+  - For TheTaaJ, the script writes a build.ninja for libicuuc, libicui18n and an empty libicudata. ICU treats TheTaaJ as U_PF_UNKNOWN, a POSIX system, and there is no patch. The one change is a line of the release's platform.h: U_CHARSET_IS_UTF8 is 1, as on Linux, so ICU and its users see the same value. Plugins (U_ENABLE_DYLOAD) are off.
+  - `icu-uc.pc` and `icu-i18n.pc` are kept for HarfBuzz's Meson build.
+- **The data** (decision 11 of §9): every locale is kept, in one 27.9 MB file (33.6 MB in full). It leaves out what WebKit never uses: transliteration, character names, StringPrep, spoof checking, and the optional LSTM and phrase models. The converters are limited to the ones WebKit opens (TextCodecICU's encodings and EncodingTables' four), plus the base tables two of them extend.
+- **Loading:** the file is mapped read-only and given to `udata_setCommonData`. Before that, ICU's data and time zone directories are set empty, because ICU would otherwise map more data from ICU_DATA's directory and ICU_TIMEZONE_FILES_DIR's. File access is then turned off (`UDATA_NO_FILES`). WebKit's processes are to do the same (UPSTREAM; design §6).
+- **Time zones:** ICU takes the zone only from TZ, and only as a zone name. WebKit's processes are to get TZ in that form.
+- **The test** (261 checks, x86_64 and aarch64):
+  - the version, Unicode 18, the default converter UTF-8, and the defaults on TheTaaJ (en_US_POSIX, UTC);
+  - the data file: what is not ICU data is refused, a planted file is read before UDATA_NO_FILES and refused after it, and the items left out really are absent;
+  - locales;
+  - collation in ten languages, sort keys, and string search;
+  - breaking, with pinned boundaries for Thai, Lao, Khmer, Burmese and Japanese (dictionaries), CSS's strict and loose line breaking, and sentences;
+  - normalization and IDNA (UTS 46, as WebKit's URL parser opens it), including the error cases;
+  - dates in four calendars, numbers, spellout, plurals, lists, relative times and display names, in several locales;
+  - every converter WebKit opens, both ways, against bytes also checked with Python's codecs. EncodingTables.cpp's loops over EUC-JP, Big-5, windows-949 and gb18030 produce the counts WebKit stops on (7724, 6067, 17048, no U+FFFD), with each table's hash pinned. Random input stays well formed, with its hash pinned;
+  - four threads at once;
+  - a counting allocator: after u_cleanup, nothing is left except the 5 blocks ICU 79.1's own cleanup makes and loses.
+- **Sizes (x86_64):** libicuuc.a 4.5 MB, libicui18n.a 9.2 MB, the test program 3.8 MB.
+- **Reviews:** two rounds, the second clean.
+  - The first found that UDATA_NO_FILES alone still let ICU_DATA and ICU_TIMEZONE_FILES_DIR add data (shown with a full .dat), and that the test missed EncodingTables' table counts, which are WebKit's real crash condition.
+  - It also found the time zone limitation, the disk sizing of directories in port-boot-test.sh, the host lock released before the data was copied, and small test and comment errors.
+  - All were fixed. The second round corrected two comments.
 
 ## Bugs
 

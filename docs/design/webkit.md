@@ -182,7 +182,7 @@ WebKit runs separate processes. On TheTaaJ each is a program with its own manife
 - **Everything can link statically.** libWebKit is linked into three static programs instead of one `libWPEWebKit-2.0.so`, as Qt is (journal qt-1). The row's order puts K216's shared libraries first ("solid before"). Static first departs from that, and decision 3 asks.
 - **Sizes (estimate):**
   - Stripped: Web process ~80-100 MB, Network process ~50-70 MB, UI program ~60-80 MB, so ~200-250 MB on disk.
-  - ICU's data is ~30 MB (~12 MB once cut). Linked into each program it would be three copies. It is better as one file in the package, opened read-only and mapped (`udata_setCommonData` from a mapping).
+  - ICU's data is ~34 MB in full and 28 MB as built (every locale kept, decision 11). Linked into each program it would be three copies. It is better as one file in the package, opened read-only and mapped (`udata_setCommonData` from a mapping), with ICU's data and time zone directories set empty first and file access off (`UDATA_NO_FILES`), so that nothing in the environment adds data (`ports/icu/UPSTREAM`).
   - With a shared `libWPEWebKit.so` (K216: imaged links ahead of time; `libc++.so` exists) the total is ~100 MB once, plus three small programs.
 - **Memory (estimate):** ~60-150 MB for a Web process with an ordinary page, ~30-50 MB for the Network process. Read-only code pages are shared between processes of one program file (J29), so the many Web processes share their code.
 - **Licence.** Parts of WebCore and JSC are LGPL 2.1, and so are GLib, libsoup, libgcrypt and libtasn1. Linked statically, a shipped browser must come with its objects or source for relinking, as `ports/qt/UPSTREAM` says for Qt. A shared WebKit makes this simpler.
@@ -273,6 +273,8 @@ The user's decisions of 2026-12-31, on the library ports:
 
 9. **libxml2 is ported, minimal; XSLT is not.** WebKit is built with `ENABLE_XSLT=OFF` and libxslt is not ported: XSLT is rarely used on the web and has a poor security record. libxml2 (a current stable release, at least WPE's 2.9.13) is built without HTTP, FTP, Python bindings or the legacy API, and without catalogs unless WebKit needs them.
 10. **ICU comes before HarfBuzz**, so HarfBuzz is built with its ICU component, as `OptionsWPE.cmake` asks (`HarfBuzz COMPONENTS ICU`). The order is FreeType, ICU, HarfBuzz, libxml2, Fontconfig, then GLib and the rest.
+11. **ICU keeps every locale.** Its data is one file of about 28 MB: all locales, with transliteration, character names, StringPrep, confusables and the optional break models (LSTM, the Japanese phrase model) left out, and the converters limited to the ones WebKit opens (`ports/icu/data-filter.json`). Web compatibility and `Intl` in every language matter more than the size.
+12. **FreeType's VARC stays off** (variable composite glyphs, `TT_CONFIG_OPTION_VARC`), as the FreeType port has it, until the code has had a release or two of fuzzing.
 
 The host tools (Ruby, unifdef, Meson, autoconf, automake) are the user's to install. Until they are there, the work is phase 2's libc and kernel gaps, and the ports that build with CMake alone.
 
