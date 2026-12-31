@@ -1616,18 +1616,37 @@ impl Files {
     /// TooBig - then renamed over `path`. The temporary file is removed
     /// if the save fails.
     pub fn save_whole(&self, path: &str, temporary: &str, bytes: &[u8]) -> Result<(), FileError> {
-        let saved = self.durably_renamed(
-            path,
+        self.save_whole_passing(path, temporary, bytes, |error| matches!(error, FileError::Unreachable(_)))
+    }
+
+    /// `save_whole`, with which errors are a try spent (`passing`) said by
+    /// the caller: init's, whose main loop waits on it, tries again only
+    /// when an epoch moved - never after a request that was not answered
+    /// in time, which would multiply its wait.
+    pub fn save_whole_passing(&self, path: &str, temporary: &str, bytes: &[u8], passing: impl Fn(&FileError) -> bool) -> Result<(), FileError> {
+        let directory = self.directory_of(path);
+        let saved = fileserver::writeback::durably_renamed(
+            || self.sync_epoch(&directory),
             || match self.write(temporary, bytes)? {
                 written if written == bytes.len() as u64 => Ok(()),
                 _ => Err(FileError::Refused(Status::TooBig)),
             },
             || self.rename(temporary, path),
+            passing,
+            FileError::Refused(Status::DiskError),
         );
         if saved.is_err() {
             let _ = self.remove(temporary);
         }
         saved
+    }
+
+    /// The lost-writes epoch of the file service that holds `path`'s
+    /// directory, after a sync of it (`sync_epoch`): what a save that
+    /// cannot be made again compares before and after (the chooser's,
+    /// durable-saves-1).
+    pub fn directory_epoch(&self, path: &str) -> Result<Option<u64>, FileError> {
+        self.sync_epoch(&self.directory_of(path))
     }
 
     /// A save beside a file (`fileserver::save`: edit's and paint's

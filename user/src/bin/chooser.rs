@@ -124,6 +124,10 @@ struct Saving {
     /// application was given a copy of and wrote through: synced before
     /// the rename (durable-saves-1, `end_save`).
     file: File,
+    /// The lost-writes epoch of TARGET's file service, asked (after a
+    /// sync) before the file was handed out: None if it could not be.
+    /// Compared at the end, whoever synced the file meanwhile.
+    epoch: Option<Option<u64>>,
 }
 
 /// A path as the log shows it, from the root.
@@ -363,6 +367,14 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
                 } else {
                     (files.open(&path, open::READ), None)
                 };
+                // The epoch before the application writes (durable-saves-1):
+                // one that cannot be asked refuses the pick, as a file that
+                // cannot be opened - never handed out to be thrown away.
+                let epoch = place.as_ref().map(|place| files.directory_epoch(&place.target));
+                let opened = match &epoch {
+                    Some(Err(error)) => Err(*error),
+                    _ => opened,
+                };
                 let handle = opened.and_then(|file| if file.kind() == Kind::File { file.share().map(|handle| (handle, file)) } else { Err(taaj::files::FileError::Refused(taaj::files::Status::IsDirectory)) });
                 match handle {
                     Ok((handle, file)) => {
@@ -371,7 +383,7 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
                         *last = String::from(chooser::parent(&path));
                         log!("choice {number}: picked {}", shown(&path));
                         answer(channel, Status::Picked, &name, Some(handle));
-                        return place.map(|place| Saving { number, channel, path, place, file });
+                        return place.map(|place| Saving { number, channel, path, place, file, epoch: epoch.and_then(Result::ok) });
                     }
                     // Not opened (not readable, not writable, a link to
                     // nothing, a folder): said in the window, and the
@@ -396,28 +408,40 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
 /// the old file's mode and attributes given to it first, then renamed
 /// over it (fileserver::save); otherwise removed.
 ///
-/// Kept, it is synced first through the chooser's own handle to it
-/// (durable-saves-1): the application's writes went through a copy of
-/// that open file, so a file service that restarted and lost some of
-/// them owes it an error at its next sync (write-batch-1's errseq), and
-/// one that did not keep it closed its channel. Either way it is removed,
-/// not renamed: a restart never puts a short file over TARGET.
+/// Kept, it is made durable first (durable-saves-1): synced through the
+/// chooser's own handle to it (the application wrote through a copy of
+/// that open file: a service that kept it and lost some of its writes
+/// owes it an error, one that did not keep it closed its channel), the
+/// old file's mode and attributes put on it, and the epoch of its file
+/// service asked again. Any error, or an epoch other than the one asked
+/// before the file was handed out - whoever was told of a loss
+/// meanwhile - and it is removed, not renamed: a restart never puts a
+/// short file over TARGET.
 fn end_save(files: &Files, saving: Saving, message: Option<&[u8]>) {
     let place = &saving.place;
     let ending = match chooser::ending(message) {
-        Ending::Rename => match saving.file.sync() {
-            Ok(()) => Ending::Rename,
-            Err(error) => {
-                log!("choice {}: {} not saved: its writes could not be kept on the disk ({})", saving.number, shown(&saving.path), error.describe());
-                save::give_up(&mut &*files, place);
-                let _ = taaj::close(saving.channel);
-                return;
+        Ending::Rename => {
+            let kept = saving.file.sync().and_then(|()| save::carry_over(&mut &*files, place)).and_then(|()| files.directory_epoch(&place.target));
+            match (kept, saving.epoch) {
+                (Ok(after), Some(before)) if after == before => Ending::Rename,
+                (kept, _) => {
+                    let why = match kept {
+                        Err(error) => error.describe(),
+                        Ok(_) => "a file service started again in between, and lost writes",
+                    };
+                    log!("choice {}: {} not saved: its writes could not be kept on the disk ({why})", saving.number, shown(&saving.path));
+                    save::give_up(&mut &*files, place);
+                    let _ = taaj::close(saving.channel);
+                    return;
+                }
             }
-        },
+        }
         ending => ending,
     };
     match ending {
-        Ending::Rename => match save::put_in_place(&mut &*files, place) {
+        // The mode and attributes are on it already, committed: only the
+        // rename (committed at once) is left.
+        Ending::Rename => match files.rename(&place.saving, &place.target).inspect_err(|_| save::give_up(&mut &*files, place)) {
             Ok(()) if place.target.trim_start_matches('/') == saving.path => log!("choice {}: {} saved", saving.number, shown(&saving.path)),
             Ok(()) => log!("choice {}: {} saved (through the link, to {})", saving.number, shown(&saving.path), shown(&place.target)),
             Err(error) => log!("choice {}: {} not saved: {}", saving.number, shown(&saving.path), error.describe()),

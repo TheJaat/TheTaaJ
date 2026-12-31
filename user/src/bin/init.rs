@@ -5683,9 +5683,23 @@ const TRUST_PATIENCE: u64 = 5 * TICKS_PER_SECOND;
 /// How much of a build-code start's file is read for its ELF header and
 /// program headers (durable-saves-1): they come first, in its first page.
 const CODE_HEAD_MAX: u64 = 64 * 1024;
+/// The most read for program headers that end past CODE_HEAD_MAX.
+const CODE_HEADERS_MAX: u64 = 1024 * 1024;
 /// The largest dynamic section read to see whether it names a library;
 /// a larger one counts as dynamic, and imaged decides.
-const CODE_SECTION_MAX: u64 = 64 * 1024;
+const CODE_SECTION_MAX: u64 = 1024 * 1024;
+
+/// Where an ELF file's program headers end, by its header in `head`
+/// (phoff + phentsize * phnum); None if `head` is not one's start.
+fn headers_end(head: &[u8]) -> Option<u64> {
+    if head.len() < 64 || head[..4] != *b"\x7fELF" {
+        return None;
+    }
+    let offset = u64::from_le_bytes(head[32..40].try_into().ok()?);
+    let size = u64::from(u16::from_le_bytes([head[54], head[55]]));
+    let count = u64::from(u16::from_le_bytes([head[56], head[57]]));
+    offset.checked_add(size.checked_mul(count)?)
+}
 
 /// A start that asked for build-code (abi::init::CARRY_CODE): `file` is
 /// the program's sealed file (never an image, which init could not check
@@ -5741,14 +5755,27 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
         let _ = taaj::close(file);
         Err(alloc::format!("error: {} cannot be read: {}", run.name, taaj::signed::read_refusal(error)))
     };
-    // (Nothing to read is Ok: MEMORY_READ takes no empty copy.)
-    let read = |at: u64, out: &mut [u8]| match out.is_empty() {
-        true => Ok(()),
-        false => taaj::memory_read_until(file, at, out, taaj::signed::read_deadline(taaj::monotonic_ns())),
+    // MEMORY_COPY_MAX at a time, each piece its own deadline (nothing to
+    // read is Ok: MEMORY_READ takes no empty copy).
+    let read = |at: u64, out: &mut [u8]| {
+        for (n, piece) in out.chunks_mut(abi::MEMORY_COPY_MAX as usize).enumerate() {
+            taaj::memory_read_until(file, at + (n as u64) * abi::MEMORY_COPY_MAX, piece, taaj::signed::read_deadline(taaj::monotonic_ns()))?;
+        }
+        Ok::<(), Error>(())
     };
     let mut head = alloc::vec![0u8; length.min(CODE_HEAD_MAX) as usize];
     if let Err(error) = read(0, &mut head) {
         return refuse(file, error);
+    }
+    // Program headers said to end past what was read (never so for a
+    // linker's output: they follow the ELF header): read up to their end
+    // if it is in the file and within CODE_HEADERS_MAX, as the whole file
+    // was before (the review).
+    if let Some(end) = headers_end(&head).filter(|&end| end > head.len() as u64 && end <= length && end <= CODE_HEADERS_MAX) {
+        head = alloc::vec![0u8; end as usize];
+        if let Err(error) = read(0, &mut head) {
+            return refuse(file, error);
+        }
     }
     let fits = match size {
         // `fits`: the object ends within the size's last page, so what is
@@ -6092,9 +6119,11 @@ fn keep_enabled(files: Handle, name: &str, on: bool) -> Result<(), alloc::string
     // Synced, and renamed only if no file service between lost its writes
     // (durable-saves-1): a restart never renames a short copy over the
     // list; Ok means the new list is on the disk.
-    files.save_whole(FILE, NEW_FILE, new.as_bytes()).map_err(|error| match error {
+    // Tried again only when an epoch moved, never after an answer that
+    // did not come in time: init's loop waits on this (the review).
+    files.save_whole_passing(FILE, NEW_FILE, new.as_bytes(), |_| false).map_err(|error| match error {
         FileError::Refused(Status::TooBig) => alloc::format!("/{NEW_FILE} was not written whole"),
-        error => alloc::format!("/{FILE} could not be replaced: {}", error.describe()),
+        error => alloc::format!("/{NEW_FILE} could not be written, or /{FILE} replaced: {}", error.describe()),
     })
 }
 
