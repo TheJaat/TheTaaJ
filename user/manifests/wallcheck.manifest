@@ -1,0 +1,4 @@
+# wallcheck: the display's wallpaper checks (desktop-basics-1 round 2,
+# gui-test.sh). It gives the display wallpapers whose memory is not
+# sealed, then one that is; it has no files.
+uses windows

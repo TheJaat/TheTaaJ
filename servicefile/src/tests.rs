@@ -1023,6 +1023,66 @@ fn a_places_fact_is_its_kind_and_number() {
     assert_eq!(fails("when usb1\n").what, "no such fact");
 }
 
+#[test]
+fn looking_only_gives_read_only_names_and_nothing_else() {
+    let wallpaper = manifest(include_str!("../../user/manifests/wallpaper.manifest")).unwrap();
+    let names: Vec<(&'static str, &'static str)> = wallpaper.iter().map(|&(given, from)| (given, from)).collect();
+    let looking = looking_only(&names);
+    for (_, from) in &looking {
+        assert!(!["files", "tmp", "mnt", "settings.change"].contains(from), "{from} is not read-only");
+    }
+    assert!(looking.contains(&("settings", "settings")), "{looking:?}");
+    assert!(looking.contains(&("files", "files.look")), "{looking:?}");
+    // Each mapping, and the names that may change a thing left out.
+    let asked: [(&'static str, &'static str); 12] = [
+        ("files", "files"),
+        ("tmp", "tmp"),
+        ("mnt", "mnt"),
+        ("settings", "settings.change"),
+        ("windows", "windows"),
+        ("packages", "packages"),
+        SWAP_NAME,
+        ("disk", "disk"),
+        ("init", "init"),
+        ("writer", "files"),
+        ("admin", "settings.admin"),
+        ("unlock", "files.unlock"),
+    ];
+    assert_eq!(
+        looking_only(&asked),
+        [
+            ("files", "files.look"),
+            ("tmp", "tmp.look"),
+            ("mnt", "mnt.look"),
+            ("settings", "settings"),
+            ("windows", "windows"),
+            ("packages", "packages"),
+            SWAP_NAME,
+            ("writer", "files.look"),
+        ]
+    );
+    // Read-only already: as it was.
+    assert_eq!(looking_only(&[("files", "files.look"), ("settings", "settings")]), [("files", "files.look"), ("settings", "settings")]);
+    assert_eq!(looking_only(&[("tmp", "tmp.look"), ("mnt", "mnt.look"), ("files", "files.look")]), [("tmp", "tmp.look"), ("mnt", "mnt.look"), ("files", "files.look")]);
+    // Every name LOOKING gives is a read-only one.
+    for (_, look) in LOOKING {
+        assert!(look.ends_with(".look") || ["settings", "windows", "packages", "swap"].contains(&look), "{look}");
+    }
+}
+
+#[test]
+fn checking_only_gives_the_files_to_read_and_nothing_else() {
+    let wallpaper = manifest(include_str!("../../user/manifests/wallpaper.manifest")).unwrap();
+    let names: Vec<(&'static str, &'static str)> = wallpaper.iter().map(|&(given, from)| (given, from)).collect();
+    assert_eq!(checking_only(&names), [("files", "files.look"), ("tmp", "tmp.look"), ("mnt", "mnt.look")]);
+    let asked: [(&'static str, &'static str); 9] =
+        [("files", "files"), ("tmp", "tmp"), ("mnt", "mnt.look"), ("windows", "windows"), ("settings", "settings.change"), ("settings", "settings"), ("packages", "packages"), SWAP_NAME, ("disk", "disk")];
+    assert_eq!(checking_only(&asked), [("files", "files.look"), ("tmp", "tmp.look"), ("mnt", "mnt.look")]);
+    for (_, look) in CHECKING {
+        assert!(look.ends_with(".look"), "{look}");
+    }
+}
+
 /// fs-pages-1: a long request is hashed a word at a time past its first
 /// bytes; the hash still tells requests apart by every byte and by their
 /// length, and short ones are hashed as before.

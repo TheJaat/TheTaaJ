@@ -240,7 +240,7 @@ Where it stops: a hotel can cancel a guest card remotely. A TheTaaJ handle canno
 
 The rights are bits:
 
-`kernel/abi/src/lib.rs:1399-1422`
+`kernel/abi/src/lib.rs:4124-4162`
 ```rust
 /// What a handle permits. A right, once removed, cannot be added back:
 /// duplicates and transfers keep or narrow rights, never widen them.
@@ -443,7 +443,7 @@ Look at the return type of `send`: on failure it gives the message *back* inside
 
 The limits are in the ABI crate, shared by the kernel and every program:
 
-`kernel/abi/src/lib.rs:2159-2173`
+`kernel/abi/src/lib.rs:4164-4354`
 ```rust
 /// Most bytes in one message: 16 KiB (K63, TheTaaJ ipc-3; 1 KiB before).
 /// A file read, a stream's piece, a pipe's write go in one message of up

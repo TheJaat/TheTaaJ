@@ -154,6 +154,8 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("vkspin", include_str!("vkspin.manifest")),
     ("volume", include_str!("volume.manifest")),
     ("vplay", include_str!("vplay.manifest")),
+    ("wallcheck", include_str!("wallcheck.manifest")),
+    ("wallpaper", include_str!("wallpaper.manifest")),
     ("wc", include_str!("wc.manifest")),
     ("wifi", include_str!("wifi.manifest")),
     ("wordgrinder", include_str!("wordgrinder.manifest")),

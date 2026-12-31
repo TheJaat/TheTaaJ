@@ -3242,7 +3242,7 @@ mod tests {
         }
         let mut sink = Sink(Vec::new());
         let mut watchers = crate::watch::Watchers::new();
-        let watcher = Watcher { channel: 1, path: String::from("home"), directory: true, key: 2, overflowed: false, view: Some(view) };
+        let watcher = Watcher { channel: 1, path: String::from("home"), directory: true, key: 2, overflowed: false, told_overflowed: false, full: false, view: Some(view) };
         let kept = Watcher::restore(&mut store, &watcher.to_bytes(), 1, 2).unwrap();
         assert_eq!(kept.view.as_deref().map(View::describe), Some("home/ann"), "kept in the hold with its view");
         watchers.add(kept, &mut sink);

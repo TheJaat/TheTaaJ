@@ -116,6 +116,10 @@ fn run(files: &Files) -> Result<usize, String> {
     // lets "lost" through here, ahead of them (full-1217's watch64 on
     // x86, once the answer woke this program on the service's CPU,
     // sched-30). Either way it comes once, and before the next change.
+    // Nothing of a tell is sent after its OVERFLOWED (batch1-watch-fix:
+    // the look again it asks for covers the rest of the tell): if it was
+    // still owed, it goes out with wcheck/z's own events, which it
+    // covers - z is seen by looking again, as a watcher does.
     for n in 0..200 {
         c.ok("writing wcheck/y again and again", c.files.write("wcheck/y", format!("{n}").as_bytes()))?;
     }
@@ -137,12 +141,17 @@ fn run(files: &Files) -> Result<usize, String> {
     c.ok("writing wcheck/z", c.files.write("wcheck/z", b"after"))?;
     if lost_heard == 0 {
         c.hears(&dir, Event::Overflowed)?;
+        match c.files.stat("wcheck/z") {
+            Ok((taaj::files::Kind::File, 5)) => c.passed += 1,
+            other => return Err(format!("looking again after OVERFLOWED, wcheck/z is {other:?}, not a file of 5 bytes")),
+        }
+        c.quiet(&dir, "OVERFLOWED owed, sent with z's own events")?;
     } else {
         c.passed += 1;
+        c.hears(&dir, Event::Made(name("z")))?;
+        c.hears(&dir, Event::Changed(name("z")))?;
+        c.quiet(&dir, "a file made whole, Made and Changed")?;
     }
-    c.hears(&dir, Event::Made(name("z")))?;
-    c.hears(&dir, Event::Changed(name("z")))?;
-    c.quiet(&dir, "a file made whole, Made and Changed")?;
 
     // Closing a watch ends it: changes go on, and the service with them.
     drop(dir);

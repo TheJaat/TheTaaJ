@@ -472,6 +472,36 @@ impl Trusted {
         out
     }
 
+    /// `kept`'s bytes as they will be once locked, if it can lock now
+    /// without asking anything (a passphrase chosen, or the log-in
+    /// checks) and is not locked already; None otherwise.
+    pub fn kept_as_locked(&self) -> Option<[u8; 50]> {
+        if self.locked() || !self.can_lock() {
+            return None;
+        }
+        let mut out = self.kept();
+        out[0] = 1;
+        Some(out)
+    }
+
+    /// A lock made crash-safe (power-watch-1): `keep` is handed what a
+    /// display started again needs to come back locked - and only then
+    /// does `lock` (`lock_now`, `lock_if_chosen`, L on the system's
+    /// screen) change anything. A display that stops anywhere after the
+    /// decision to lock comes back locked: before, it could stop between
+    /// locking and keeping, and the machine went to sleep and woke with
+    /// the windows showing. Nothing is kept when it cannot lock without
+    /// asking (`lock` then changes the screen at most, never the lock),
+    /// nor when it is locked already. An unlock is kept after it changes
+    /// the state (`kept`, by the caller): a stop between leaves the lock
+    /// kept - closed, never open.
+    pub fn locking(&mut self, keep: &mut dyn FnMut(&Trusted, &[u8; 50]), lock: impl FnOnce(&mut Trusted) -> Outcome) -> Outcome {
+        if let Some(bytes) = self.kept_as_locked() {
+            keep(self, &bytes);
+        }
+        lock(self)
+    }
+
     /// `kept`'s bytes taken back: locked if it was. Anything not 50 bytes
     /// brings back no passphrase - but locked, if the first byte is not
     /// 0, whatever else is wrong: a damaged record fails closed.
@@ -1282,5 +1312,55 @@ mod tests {
         said.known(Some(true));
         assert!(!said.lock_missed());
         assert_eq!(said.on(RingEvent::Woke), RingAction::Nothing);
+    }
+
+    /// power-watch-1: the lock is kept before it is made - `keep` sees
+    /// the screen still unlocked and is handed the bytes the lock will
+    /// keep; a display started again from them is locked, with the same
+    /// passphrase. Nothing kept when it cannot lock, or is locked.
+    #[test]
+    fn a_lock_is_kept_before_it_is_made() {
+        let mut t = Trusted::new([5; 16], hash);
+        let mut seen: Vec<(bool, [u8; 50])> = Vec::new();
+        // No passphrase, no check: L asks for one, nothing kept.
+        t.attention();
+        assert_eq!(t.locking(&mut |t, bytes| seen.push((t.locked(), *bytes)), |t| t.key(b'l', 0)), Outcome::Changed);
+        assert!(seen.is_empty(), "kept though it could not lock");
+        for &b in b"abc\nabc\n" {
+            t.key(b, 0);
+        }
+        assert!(t.locked());
+        assert_eq!(t.locking(&mut |t, bytes| seen.push((t.locked(), *bytes)), Trusted::lock_now), Outcome::Nothing);
+        assert!(seen.is_empty(), "kept though locked already");
+        for &b in b"abc\n" {
+            t.key(b, 0);
+        }
+        assert!(!t.locked());
+        // Each way to lock: kept first, while unlocked, as it is kept after.
+        for way in 0..3 {
+            seen.clear();
+            let outcome = match way {
+                0 => t.locking(&mut |t, bytes| seen.push((t.locked(), *bytes)), Trusted::lock_now),
+                1 => t.locking(&mut |t, bytes| seen.push((t.locked(), *bytes)), Trusted::lock_if_chosen),
+                _ => {
+                    t.attention();
+                    t.locking(&mut |t, bytes| seen.push((t.locked(), *bytes)), |t| t.key(b'L', 0))
+                }
+            };
+            assert_eq!(outcome, Outcome::Locked, "way {way}");
+            assert_eq!(seen.len(), 1, "way {way}: kept once");
+            assert!(!seen[0].0, "way {way}: kept after the lock was made");
+            assert_eq!(seen[0].1, t.kept(), "way {way}: kept other than the lock keeps");
+            let mut again = Trusted::new([9; 16], hash);
+            assert!(again.restore(&seen[0].1, false), "way {way}: a display started from it is not locked");
+            for &b in b"abc\n" {
+                again.key(b, 0);
+            }
+            assert!(!again.locked(), "way {way}: the passphrase kept does not open it");
+            for &b in b"abc\n" {
+                t.key(b, 0);
+            }
+            assert!(!t.locked());
+        }
     }
 }

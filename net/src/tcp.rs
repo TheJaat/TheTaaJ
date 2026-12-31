@@ -291,17 +291,47 @@ impl Ring {
 
     /// Adds as much of `data` as there is room for; how much.
     fn push(&mut self, data: &[u8]) -> usize {
-        let mut count = data.len().min(self.free());
+        self.push_with(data.len(), &mut |first, second| {
+            first.copy_from_slice(&data[..first.len()]);
+            second.copy_from_slice(&data[first.len()..first.len() + second.len()]);
+        })
+    }
+
+    /// Adds `count` bytes, or as many as there is room for, which `fill`
+    /// writes in place: the two pieces of the ring they take, in order
+    /// (the second empty unless they wrap). How many. (net-fast-1: the
+    /// bytes written once, from where they are, not first into a buffer
+    /// of the caller's.)
+    fn push_with(&mut self, count: usize, fill: &mut dyn FnMut(&mut [u8], &mut [u8])) -> usize {
+        let mut count = count.min(self.free());
         if !self.reserve(self.length + count) {
             count = count.min(self.free());
+        }
+        if count == 0 {
+            return 0;
         }
         let size = self.bytes.len();
         let end = (self.start + self.length) % size;
         let first = count.min(size - end);
-        self.bytes[end..end + first].copy_from_slice(&data[..first]);
-        self.bytes[..count - first].copy_from_slice(&data[first..count]);
+        let (head, tail) = self.bytes.split_at_mut(end);
+        fill(&mut tail[..first], &mut head[..count - first]);
         self.length += count;
         count
+    }
+
+    /// The first `most` bytes held at most, without taking them: the two
+    /// pieces of the ring they are in, in order (the second empty unless
+    /// they wrap). (net-fast-1: copied once, by the caller, to where
+    /// they go.)
+    fn parts(&self, most: usize) -> (&[u8], &[u8]) {
+        let count = most.min(self.length);
+        let size = self.bytes.len();
+        if size == 0 {
+            return (&[], &[]);
+        }
+        let from = self.start % size;
+        let first = count.min(size - from);
+        (&self.bytes[from..from + first], &self.bytes[..count - first])
     }
 
     /// Copies to `out` from `offset` bytes after the start, without
@@ -705,6 +735,23 @@ impl Connection {
     /// Copies what has arrived to `out` without taking it; how much.
     pub fn peek(&self, out: &mut [u8]) -> usize {
         self.receive.copy_out(0, out)
+    }
+
+    /// What has arrived, `most` bytes at most, without taking it: in two
+    /// pieces, the second empty unless the bytes wrap round the buffer
+    /// (net-fast-1: `peek` without its copy).
+    pub fn peek_parts(&self, most: usize) -> (&[u8], &[u8]) {
+        self.receive.parts(most)
+    }
+
+    /// As `write`, `count` bytes at most, which `fill` writes in place
+    /// into the two pieces of the send buffer they take (net-fast-1:
+    /// `write` without the caller's buffer). How many.
+    pub fn write_with(&mut self, count: usize, fill: &mut dyn FnMut(&mut [u8], &mut [u8])) -> usize {
+        if self.writable() == 0 {
+            return 0;
+        }
+        self.send.push_with(count, fill)
     }
 
     /// Takes `count` bytes that `peek` showed: there is room for that
@@ -1751,6 +1798,47 @@ mod tests {
         assert_eq!(ring.copy_out(9, &mut out), 0);
         ring.consume(100);
         assert_eq!((ring.length, ring.free()), (0, 8));
+    }
+
+    #[test]
+    fn a_ring_shows_and_takes_its_bytes_in_two_pieces_round_its_end() {
+        // net-fast-1: `parts` and `push_with`, the copy-free `copy_out`
+        // and `push`, give the same bytes in the same order.
+        let mut ring = Ring::new(8);
+        assert_eq!(ring.parts(8), (&b""[..], &b""[..]));
+        assert_eq!(ring.push(b"abcdef"), 6);
+        ring.consume(4);
+        let taken = ring.push_with(10, &mut |first, second| {
+            assert_eq!((first.len(), second.len()), (2, 4), "to the end, then from the start");
+            first.copy_from_slice(b"gh");
+            second.copy_from_slice(b"ijkl");
+        });
+        assert_eq!(taken, 6, "only what there is room for");
+        assert_eq!(ring.parts(100), (&b"efgh"[..], &b"ijkl"[..]));
+        assert_eq!(ring.parts(3), (&b"efg"[..], &b""[..]));
+        assert_eq!(ring.parts(6), (&b"efgh"[..], &b"ij"[..]));
+        let mut called = false;
+        assert_eq!(ring.push_with(5, &mut |_, _| called = true), 0);
+        assert!(!called, "nothing to write: not asked");
+        ring.consume(5);
+        assert_eq!(ring.parts(8), (&b"jkl"[..], &b""[..]));
+    }
+
+    #[test]
+    fn written_in_place_is_sent_as_written() {
+        let (mut client, mut server) = pair();
+        assert_eq!(
+            client.write_with(5, &mut |first, second| {
+                first.copy_from_slice(&b"hello"[..first.len()]);
+                second.copy_from_slice(&b"hello"[first.len()..]);
+            }),
+            5
+        );
+        settle(&mut client, &mut server, 0);
+        assert_eq!(server.peek_parts(100), (&b"hello"[..], &b""[..]));
+        assert_eq!(server.peek_parts(2), (&b"he"[..], &b""[..]));
+        let mut reader = plain(A, Buffers::default());
+        assert_eq!(reader.write_with(5, &mut |_, _| panic!("not before the connection is made")), 0);
     }
 
     #[test]

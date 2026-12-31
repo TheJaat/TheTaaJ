@@ -136,7 +136,7 @@ Program to server: `on` 1 - send this window every move of the pointer over its 
 
 ## Wallpaper (request 13)
 
-Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither.
+Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes, sealed: one that is not sealed and cannot be sealed by the server is refused), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -317,6 +317,19 @@ Log-in to server, on a session's hold (K279, k279-restart-1): kind 4 (SESSION_CH
 | 0 | kind | u8 |
 
 Handles, in order: channel.
+
+## DeskPicture (a reply)
+
+Program to server, on "windows" or any door a window may be opened through (desktop-basics-1): kind 7 (DESK_PICTURE), the desktop's picture without a window - `wallpaper`'s - of width x height pixels (both 1 to SIZE_MAX, or both 0 for none: the drawn wallpaper again), laid as `fit` says (0 fill, 1 fit, 2 centre), in XRGB8888. Exactly one handle: a sealed memory object of at least width x height x 4 bytes (one not sealed, or that cannot be sealed, is refused, as Wallpaper's is). Not answered; refused: the handle closed, and why logged.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | width | u32 |
+| 5 | height | u32 |
+| 9 | fit | u8 |
+
+Handles, in order: memory.
 
 ## Program (a reply)
 
@@ -513,7 +526,7 @@ Server to program: kind 12 (CUT), as Copy, and the program takes the selection o
 
 ## Launch (a reply)
 
-Server to program, to the terminal only: kind 13 (LAUNCH), the name of a program to start, 1 to TITLE_MAX bytes.
+Server to program, to the terminal only: kind 13 (LAUNCH), the name of a program to start, or (desktop-basics-1) a path to open or a desktop command, 1 to LAUNCH_MAX (56) bytes - what fits a 64-byte stream message after abi::stream::LAUNCH's 8 bytes.
 
 | Byte | Field | Type |
 |---|---|---|

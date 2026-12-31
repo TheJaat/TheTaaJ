@@ -157,10 +157,28 @@ impl nic_service::Card for Intel {
         self.0.transmit_full()
     }
 
+    /// The frames of the batch told to the card at once: one TDT write
+    /// (net-fast-1).
+    fn kick(&mut self) {
+        self.0.kick();
+    }
+
     fn interrupt_seen(&mut self) {
         // Reading the cause is the answer; what the cause was does not
         // matter - the service looks at both rings after every interrupt.
         let _ = self.0.interrupt_seen();
+    }
+
+    /// Line n is MSI-X entry n. An entry of its own for receive or for
+    /// transmit, not shared with the rest (the link): its causes cleared
+    /// themselves, and ICR is not read (net-fast-1).
+    fn interrupt_seen_on(&mut self, line: usize) {
+        match self.3.interrupts {
+            Interrupts::Msix(receive, transmit, other) if (line == usize::from(receive) || line == usize::from(transmit)) && line != usize::from(other) => self.0.queue_interrupt_seen(),
+            _ => {
+                let _ = self.0.interrupt_seen();
+            }
+        }
     }
 
     /// K83 (m7-power-1): put to sleep when the driver ends - stopped
@@ -291,6 +309,13 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, lines: &[Handle],
         (true, false) => Interrupts::Msi,
         (false, _) => Interrupts::Polled,
     };
+    // TDT once a batch, RDT once 16 buffers are given back (net-fast-1):
+    // nic_service calls `kick` after each batch and before it waits.
+    // (Send interrupts stay on: asked for only while the ring was full,
+    // a reply took a quarter longer on QEMU's 82574L, for no more
+    // throughput - measured.)
+    card.batch_sends();
+    card.give_back_in_batches();
     interrupts.enable(&mut card, rate);
     let segments = model.is_some_and(|name| name != "82543GC");
     if segments {

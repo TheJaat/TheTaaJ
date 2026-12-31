@@ -142,8 +142,24 @@ pub trait Card {
     /// True if the card has no room for another frame - and then, if it
     /// interrupts, it has been asked to say when it has.
     fn transmit_full(&mut self) -> bool;
+
+    /// Tells the card of the frames sent since the last time, if it was
+    /// not told of each as it went (net-fast-1: virtio's doorbell, once
+    /// a batch). Called after each batch of frames and before every
+    /// wait - a card never waited for with frames it was not told of; a
+    /// card that finds itself full in `transmit_full` tells itself. A
+    /// card told of each frame as it is sent (the default) has nothing
+    /// to do.
+    fn kick(&mut self) {}
     /// After an interrupt: tells the card it was seen.
     fn interrupt_seen(&mut self);
+    /// After an interrupt on line `line` (its place among the lines the
+    /// service was given): as `interrupt_seen`, unless the card can do
+    /// with less for that line (net-fast-1: e1000's queue vectors).
+    fn interrupt_seen_on(&mut self, line: usize) {
+        let _ = line;
+        self.interrupt_seen();
+    }
     /// Why the card will send nothing more, if it will not
     /// (virtio-reset-1): asked only once it has kept every transmit
     /// buffer for GONE_WRONG_AFTER, and then at most that often - a
@@ -248,8 +264,10 @@ struct Rings {
 
 impl Rings {
     /// The rings in `memory`, mapped and said taken (RING_TAKEN) - or
-    /// None, and the memory and `bells` let go, if it is not RING_MEMORY
-    /// bytes of fresh rings. `bells`: a doorbell channel for each further
+    /// None, and the memory and `bells` let go, if it is not fresh rings
+    /// of a size a client may ask (RING_CAPACITY_AT: RING_CAPACITY, or
+    /// RING_CAPACITY_LARGE, net-fast-2), in memory big enough for them
+    /// and the further rings. `bells`: a doorbell channel for each further
     /// ring of frames received the client asked for (K228); the card
     /// asked to steer over them if the client said so (`steer`). Only the
     /// first `receiving` taken (k228-rest-1's review: `receivable`) - the
@@ -260,39 +278,57 @@ impl Rings {
     /// for all.
     fn take(who: Handle, memory: Handle, bells: &[Handle], receiving: usize, steer: &mut dyn FnMut(&[u8; nic::RSS_KEY], usize) -> bool) -> Option<Rings> {
         let size = crate::memory_size(memory).unwrap_or(0);
-        let big_enough = size >= nic::RING_MEMORY as u64 && bells.len() <= nic::RING_RECEIVES_MAX;
-        // The further rings (K203 step 5, K228): as many as fit whole -
-        // the receive rings, one a bell, last; those to send before them,
-        // RING_SENDS_MAX at most.
-        let whole = size.saturating_sub(nic::RING_MEMORY as u64) / nic::RING_SEND_SIZE as u64;
-        let asked = whole.checked_sub(bells.len() as u64);
-        let more = asked.unwrap_or(0).min(nic::RING_SENDS_MAX as u64) as usize;
-        let base = if big_enough && asked.is_some() { crate::memory_map(memory, true).ok() } else { None };
-        let Some(base) = base else {
+        let refuse = |base: Option<*mut u8>| {
+            if let Some(base) = base {
+                let _ = crate::memory_unmap(base);
+            }
             let _ = crate::close(memory);
             for &bell in bells {
                 let _ = crate::close(bell);
             }
-            return None;
+            None
         };
-        let asked = asked.unwrap_or(0) as usize;
-        // SAFETY: the mapping is RING_MEMORY bytes or more (its size,
-        // above), page-aligned, and kept until `release`. RING_TAKEN_AT
+        let base = if size >= nic::RING_MEMORY as u64 && bells.len() <= nic::RING_RECEIVES_MAX { crate::memory_map(memory, true).ok() } else { None };
+        let Some(base) = base else {
+            return refuse(None);
+        };
+        // The rings' size, as asked (net-fast-2): read once, and the
+        // layout from this copy - the client may change the word.
+        // SAFETY: the mapping is RING_MEMORY bytes or more, page-aligned;
+        // RING_CAPACITY_AT is 4-aligned, inside the header, and both
+        // sides reach that word only atomically.
+        let asked_capacity = unsafe { &*(base.add(nic::RING_CAPACITY_AT) as *const AtomicU32) }.load(Ordering::Acquire) as usize;
+        let (capacity, said_taken) = match asked_capacity {
+            0 => (nic::RING_CAPACITY, nic::RING_TAKEN),
+            nic::RING_CAPACITY_LARGE => (nic::RING_CAPACITY_LARGE, nic::RING_TAKEN_LARGE),
+            _ => return refuse(Some(base)),
+        };
+        // The further rings (K203 step 5, K228): as many as fit whole -
+        // the receive rings, one a bell, last; those to send before them,
+        // RING_SENDS_MAX at most.
+        let whole = size.checked_sub(nic::ring_memory(capacity) as u64).map(|over| over / nic::ring_size(capacity) as u64);
+        let Some(asked) = whole.and_then(|whole| whole.checked_sub(bells.len() as u64)) else {
+            return refuse(Some(base));
+        };
+        let more = asked.min(nic::RING_SENDS_MAX as u64) as usize;
+        let asked = asked as usize;
+        // SAFETY: the mapping is `ring_memory(capacity)` bytes or more
+        // (its size, above), page-aligned, and kept until `release`. RING_TAKEN_AT
         // is 4-aligned, and both sides reach that word only atomically.
         let taken = unsafe { &*(base.add(nic::RING_TAKEN_AT) as *const AtomicU32) };
         // SAFETY: as RING_TAKEN_AT's: 4-aligned, inside, only atomic.
         let sends_taken = unsafe { &*(base.add(nic::RING_SENDS_AT) as *const AtomicU32) };
-        // SAFETY: each further ring's `ring::size(RING_CAPACITY)` bytes at
-        // `ring_send_at(k)` (64-aligned) lie inside the mapping, for k
+        // SAFETY: each further ring's `ring::size(capacity)` bytes at
+        // `ring_send_at_of(capacity, k)` (64-aligned) lie inside the mapping, for k
         // below `more` (from its size, above); this driver is their one
         // consumer, as for RING_OUT.
-        let sends: Option<alloc::vec::Vec<Consumer>> = (0..more).map(|k| unsafe { Consumer::new(base.add(nic::ring_send_at(k)), nic::RING_CAPACITY) }).collect();
+        let sends: Option<alloc::vec::Vec<Consumer>> = (0..more).map(|k| unsafe { Consumer::new(base.add(nic::ring_send_at_of(capacity, k)), capacity) }).collect();
         // SAFETY: each further ring of frames received at
-        // `ring_receive_at(asked, j)` (64-aligned) lies inside the mapping
+        // `ring_receive_at_of(capacity, asked, j)` (64-aligned) lies inside the mapping
         // for j below the bells' count (`whole` counted them in, above);
         // this driver is its one producer.
         let receives: Option<alloc::vec::Vec<Producer>> =
-            (0..receiving.min(bells.len())).map(|j| unsafe { Producer::new(base.add(nic::ring_receive_at(asked, j)), nic::RING_CAPACITY) }).collect();
+            (0..receiving.min(bells.len())).map(|j| unsafe { Producer::new(base.add(nic::ring_receive_at_of(capacity, asked, j)), capacity) }).collect();
         // SAFETY: as RING_TAKEN_AT's: 4-aligned words inside the header,
         // only atomic.
         let (receives_taken, steer_asked, steered) = unsafe {
@@ -302,14 +338,14 @@ impl Rings {
                 &*(base.add(nic::RING_STEERED_AT) as *const AtomicU32),
             )
         };
-        // SAFETY: RING_IN and RING_OUT are 64-aligned, and each ring's
-        // `ring::size(RING_CAPACITY)` bytes lie inside the mapping (the
-        // layout's sums, RING_MEMORY at most). This driver is the one
+        // SAFETY: RING_IN and `ring_out(capacity)` are 64-aligned, and
+        // each ring's `ring::size(capacity)` bytes lie inside the mapping
+        // (the layout's sums, `ring_memory(capacity)` at most). This driver is the one
         // producer of the frames in, and the one consumer of those out:
         // the client's channel is its own, and a second LISTEN_RING
         // brings another memory object.
         let rings = unsafe {
-            Producer::new(base.add(nic::RING_IN), nic::RING_CAPACITY).zip(Consumer::new(base.add(nic::RING_OUT), nic::RING_CAPACITY))
+            Producer::new(base.add(nic::RING_IN), capacity).zip(Consumer::new(base.add(nic::ring_out(capacity)), capacity))
         };
         match rings {
             // Fresh: never taken before (a client's mistake, or a test).
@@ -334,17 +370,10 @@ impl Rings {
                 sends_taken.store(sends.len() as u32, Ordering::Release);
                 receives_taken.store(receives.len() as u32, Ordering::Release);
                 steered.store(u32::from(steering), Ordering::Release);
-                taken.store(nic::RING_TAKEN, Ordering::Release);
+                taken.store(said_taken, Ordering::Release);
                 Some(Rings { who, memory, base, frames_in, frames_out, sends, receives })
             }
-            _ => {
-                let _ = crate::memory_unmap(base);
-                let _ = crate::close(memory);
-                for &bell in bells {
-                    let _ = crate::close(bell);
-                }
-                None
-            }
+            _ => refuse(Some(base)),
         }
     }
 
@@ -380,10 +409,26 @@ struct Service {
     /// The longest frame the card hands over: FRAME_MAX, or JOINED_MAX
     /// for a card that joins segments (K228 step 3, OFFLOAD_JOINED).
     longest: usize,
+    /// One connection's TCP segments joined as they come (net-fast-1:
+    /// GRO, `net::gro`), for a listener on the rings; taken out while it
+    /// hands frames on (it is always put back). And the queue pair the
+    /// frame it holds came in on.
+    joiner: Option<::net::gro::Joiner>,
+    joining_pair: usize,
 }
 
-// A joined frame fits one record of a listener's ring (K228 step 3).
+/// The most data one joined frame holds (net-fast-1). TCP's windows on
+/// QEMU's own network are 64 KiB (its stack takes no window scale), and
+/// a join holds its acknowledgment back until it is let go: joins of a
+/// whole window let the sender send once a window. About a quarter of
+/// one keeps it sending, as Linux's acknowledgments come there (one
+/// every 10 or 11 segments, measured).
+const JOIN_LIMIT: usize = 16 * 1024;
+
+// A joined frame fits one record of a listener's ring (K228 step 3), and
+// the frames `net::gro` joins are no longer than a card's (net-fast-1).
 const _: () = assert!(ring::record_max(nic::RING_CAPACITY) >= nic::JOINED_MAX);
+const _: () = assert!(::net::gro::JOINED_MAX == nic::JOINED_MAX);
 
 /// Sends one whole frame a client gave, from its pieces or its ring.
 /// True if it was the frame the driver is to die in (K82, CRASH): it is
@@ -523,7 +568,7 @@ impl Service {
         match frame {
             Some(frame) if (nic::FRAME_MIN..=self.longest).contains(&frame.len()) => {
                 if nic::for_us(frame, address) || frame.get(..nic::ADDRESS).is_some_and(|to| self.groups.iter().any(|group| to == group)) {
-                    self.pass_on(frame, checked, pair);
+                    self.join_or_pass(frame, checked, pair);
                 } else {
                     self.stats.not_ours += 1;
                 }
@@ -531,6 +576,48 @@ impl Service {
             // Not a frame at all: nothing to pass on.
             _ => self.stats.dropped += 1,
         }
+    }
+
+    /// A frame for this machine: through the joiner (net-fast-1) while
+    /// IPv4's listener takes its frames through rings - where a joined
+    /// frame fits one record - else passed on as it came. Either way
+    /// after whatever the joiner held: frames go on in the order they
+    /// came, from every pair.
+    fn join_or_pass(&mut self, frame: &[u8], checked: bool, pair: usize) {
+        let joins = self.joiner.is_some() && self.ipv4_on_rings();
+        if !joins || pair != self.joining_pair {
+            self.let_go();
+        }
+        if !joins {
+            self.pass_on(frame, checked, pair);
+            return;
+        }
+        let Some(mut joiner) = self.joiner.take() else { return };
+        self.joining_pair = pair;
+        joiner.feed(frame, checked, &mut |frame, checked| self.pass_on(frame, checked, pair));
+        self.joiner = Some(joiner);
+    }
+
+    /// Whatever the joiner holds, passed on (net-fast-1): at the end of
+    /// each batch from the card, so that no frame waits for the next.
+    fn let_go(&mut self) {
+        let Some(mut joiner) = self.joiner.take() else { return };
+        if joiner.holding() {
+            let pair = self.joining_pair;
+            joiner.flush(&mut |frame, checked| self.pass_on(frame, checked, pair));
+        }
+        self.joiner = Some(joiner);
+    }
+
+    /// Frames the joiner has made of several so far.
+    fn joined(&self) -> u64 {
+        self.joiner.as_ref().map_or(0, |joiner| joiner.joined)
+    }
+
+    /// Whether the listener for IPv4 takes its frames through rings.
+    fn ipv4_on_rings(&mut self) -> bool {
+        let Some(who) = self.listeners.find(0x0800).map(|listener| listener.who) else { return false };
+        self.rings.iter().flatten().any(|rings| rings.who == who)
     }
 
     /// Sends `frame` to whoever listens for frames of its type - its
@@ -828,6 +915,8 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
         crash_in: 0,
         groups: alloc::vec::Vec::new(),
         longest: if card.offloads() & nic::OFFLOAD_JOINED != 0 { nic::JOINED_MAX } else { nic::FRAME_MAX },
+        joiner: Some(::net::gro::Joiner::with_limit(JOIN_LIMIT)),
+        joining_pair: 0,
     };
     let address = card.address();
     // On the heap (MaK-WSL's bug 13): 32 KiB off the service's stack.
@@ -846,6 +935,8 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
     let mut idle = devices::runtime_pm::Idle::new(card.idle_after(), crate::ticks());
     let mut seen = 0u64;
     let mut link = false;
+    // Said once, at the first joined frame (net-fast-1).
+    let mut joins_said = false;
     loop {
         // Asleep, with a frame to send in a client's ring: woken first.
         if idle.asleep() && service.rings_pending() {
@@ -859,11 +950,24 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
             // in, send buffers back. Before waiting again the card must
             // have been looked at *after* the interrupt was answered.
             card.receive_pairs(&mut |frame, checked, pair| service.arrived(frame, checked, pair, &address));
+            service.let_go();
+            if !joins_said && service.joined() > 0 {
+                joins_said = true;
+                println!("[{name}] joining TCP segments that arrive together, up to {} bytes of data (GRO)", JOIN_LIMIT);
+            }
             card.take_sent();
             // And what the clients with rings have to send (K54).
             if service.send_from_rings(card) {
+                // The frames before the one it dies in told to the card,
+                // as each was before net-fast-1: they may still go out.
+                card.kick();
                 die_mid_send(name);
             }
+            // Every frame sent since the last wait - from the rings just
+            // now, or through messages after it - told to the card, once
+            // (net-fast-1): before it may be put to sleep, asked whether
+            // it is full, or waited for.
+            card.kick();
             if idle.enabled() {
                 let now = crate::ticks();
                 let count = service.stats.received.wrapping_add(service.stats.sent);
@@ -954,7 +1058,7 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
                 }
                 // (Asleep: another device's, on a shared pin.)
                 if !idle.asleep() {
-                    card.interrupt_seen();
+                    card.interrupt_seen_on(n);
                 }
                 continue;
             }

@@ -13,15 +13,56 @@
 /// Adds `data` to a running sum. An odd last byte counts as the high
 /// half of a word whose low half is zero - so only the last piece of
 /// several may have an odd length.
-pub fn add(mut sum: u32, data: &[u8]) -> u32 {
-    let (words, rest) = data.as_chunks::<2>();
-    for word in words {
-        sum += u32::from(u16::from_be_bytes(*word));
-    }
-    if let [last] = rest {
-        sum += u32::from(*last) << 8;
+///
+/// The sum returned is the ones' complement sum of what went in - equal
+/// to the plain sum of the 16-bit words modulo 0xFFFF, and 0 only if
+/// every word was - which is all `finish` reads (net-fast-1). It is not
+/// the plain sum itself: the bytes are added four at a time, as
+/// little-endian 32-bit numbers into 64-bit sums (no carry is lost: a
+/// sum takes 2^32 of them), and the result folded to 16 bits and its two
+/// bytes swapped - the sum is the same whichever order the bytes of
+/// every word are read in, swapped (RFC 1071 2(B)), and 2^16 is 1 modulo
+/// 0xFFFF, so a 32-bit word counts as its two halves (RFC 1071 2(C),
+/// 4.1). The words two at a time cost about a cycle each, which made
+/// the sums a large part of the network service's time (net-fast-1).
+pub fn add(sum: u32, data: &[u8]) -> u32 {
+    let even = data.len() & !1;
+    let mut sum = sum + u32::from(sum_even(&data[..even]));
+    if let Some(&last) = data.get(even) {
+        sum += u32::from(last) << 8;
     }
     sum
+}
+
+/// The ones' complement sum of `data` (of even length) as big-endian
+/// 16-bit words, folded to 16 bits: 0 only if every word is 0.
+fn sum_even(data: &[u8]) -> u16 {
+    let (blocks, rest) = data.as_chunks::<32>();
+    let (mut a, mut b) = (0u64, 0u64);
+    for block in blocks {
+        let (words, _) = block.as_chunks::<4>();
+        a += u64::from(u32::from_le_bytes(words[0])) + u64::from(u32::from_le_bytes(words[1]));
+        b += u64::from(u32::from_le_bytes(words[2])) + u64::from(u32::from_le_bytes(words[3]));
+        a += u64::from(u32::from_le_bytes(words[4])) + u64::from(u32::from_le_bytes(words[5]));
+        b += u64::from(u32::from_le_bytes(words[6])) + u64::from(u32::from_le_bytes(words[7]));
+    }
+    let (words, rest) = rest.as_chunks::<4>();
+    for word in words {
+        a += u64::from(u32::from_le_bytes(*word));
+    }
+    let (pairs, _) = rest.as_chunks::<2>();
+    for pair in pairs {
+        b += u64::from(u16::from_le_bytes(*pair));
+    }
+    // Each word is below 2^32 and `a` and `b` take a quarter of the
+    // bytes' count of words at most, so neither overflows for any slice
+    // under 16 GiB. Folded with the carries added back in, as `finish`
+    // does: a sum that was not 0 never becomes 0.
+    let mut s = (a & 0xFFFF_FFFF) + (a >> 32) + (b & 0xFFFF_FFFF) + (b >> 32);
+    while s >> 16 != 0 {
+        s = (s & 0xFFFF) + (s >> 16);
+    }
+    (s as u16).swap_bytes()
 }
 
 /// Folds the carries back in and inverts: the checksum to put in a
@@ -75,5 +116,77 @@ mod tests {
         assert_eq!(of(&[0xFF; 4000]), 0);
         assert_eq!(of(&[0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x01]), !1);
         assert_eq!(of(&[]), 0xFFFF);
+    }
+
+    /// RFC 1071's sum as written: two bytes at a time (the code before
+    /// net-fast-1), to check the fast one against.
+    fn plain(sum: u32, data: &[u8]) -> u32 {
+        let (words, rest) = data.as_chunks::<2>();
+        let mut sum = u64::from(sum);
+        for word in words {
+            sum += u64::from(u16::from_be_bytes(*word));
+        }
+        if let [last] = rest {
+            sum += u64::from(*last) << 8;
+        }
+        while sum >> 32 != 0 {
+            sum = (sum & 0xFFFF_FFFF) + (sum >> 32);
+        }
+        sum as u32
+    }
+
+    /// A small generator, so that the cases are the same every run.
+    fn bytes(seed: &mut u64, n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                *seed ^= *seed << 13;
+                *seed ^= *seed >> 7;
+                *seed ^= *seed << 17;
+                (*seed >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_same_sum_as_two_bytes_at_a_time() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15;
+        let data = bytes(&mut seed, 70_000);
+        // Every length to past two blocks, from every start in a
+        // block (unaligned loads), and long ones: a 64 KiB segment.
+        for start in 0..33 {
+            for length in 0..100 {
+                let piece = &data[start..start + length];
+                assert_eq!(of(piece), finish(plain(0, piece)), "start {start}, length {length}");
+            }
+        }
+        for length in [1459, 1460, 1480, 2048, 9000, 65_535, 65_536, 69_000] {
+            let piece = &data[1..1 + length];
+            assert_eq!(of(piece), finish(plain(0, piece)), "length {length}");
+            // A running sum carried in, as the pseudo-header's is.
+            assert_eq!(finish(add(0x2_1234, piece)), finish(plain(0x2_1234, piece)), "length {length}, carried");
+        }
+        // Words that sum past 32 bits in one 64-bit sum: all ones.
+        let ones = [0xFFu8; 65_536];
+        assert_eq!(of(&ones), finish(plain(0, &ones)));
+        assert_eq!(of(&ones[..65_535]), finish(plain(0, &ones[..65_535])));
+    }
+
+    #[test]
+    fn zero_only_from_zeroes() {
+        // The one thing besides the sum's value modulo 0xFFFF that
+        // `finish` can tell: all zero words (0xFFFF), or a sum that is
+        // 0xFFFF's multiple (0). The fast sum must keep them apart.
+        for n in [0usize, 2, 8, 32, 64, 1460] {
+            assert_eq!(of(&vec![0; n]), 0xFFFF, "{n} zeroes");
+        }
+        let mut words = vec![0u8; 64];
+        words[63] = 0xFF;
+        words[62] = 0xFF;
+        assert_eq!(of(&words), 0, "one word of 0xFFFF");
+        words[0] = 0x00;
+        words[1] = 0x01;
+        words[2] = 0xFF;
+        words[3] = 0xFE;
+        assert_eq!(of(&words), 0, "0x0001 + 0xFFFE + 0xFFFF");
     }
 }

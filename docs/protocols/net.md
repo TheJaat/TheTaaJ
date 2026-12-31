@@ -525,7 +525,7 @@ On a connection's channel, to the program, and the last there: the connection fa
 
 ## StreamRings (a reply)
 
-On a connection's channel, to the program, the first there if any (K210): the stream's rings, memory of STREAM_RING_MEMORY bytes. `what` is always 4 (STREAM_RINGS).
+On a connection's channel, to the program, the first there if any (K210): the stream's rings, memory of STREAM_RING_MEMORY bytes. Sent again, to a program that answered 2, with grown rings of STREAM_GROWN_MEMORY bytes, before the STREAM_RECORD_MOVED record that says to take them (net-fast-2). `what` is always 4 (STREAM_RINGS).
 
 | Byte | Field | Type |
 |---|---|---|
@@ -535,7 +535,7 @@ Handles, in order: memory.
 
 ## StreamRingsTaken (a reply)
 
-On a connection's channel, from the program, its first (K210): 1 if it took the rings, 0 if it keeps to messages. `what` is always 4 (STREAM_RINGS).
+On a connection's channel, from the program, its first (K210): 1 if it took the rings, 2 if it took them and follows grown ones (net-fast-2), 0 if it keeps to messages. `what` is always 4 (STREAM_RINGS).
 
 | Byte | Field | Type |
 |---|---|---|

@@ -171,7 +171,7 @@
 
 **For the user:**
 1. Integer scales first, half steps (1.5) only if asked: right?
-2. The default scale from the monitor's inches (a 27-inch 2560x1440 at 1, a 13-inch laptop at 2) rather than from pixels alone: right? **Answered (the user, 2026-12-25): yes - the EDID's physical size; about 2x above ~170 dpi, 1x below; 1x when the EDID gives no size; `display scale` by hand still overrides it, per monitor. Built in desktop-k232-2 (journal `NNN-desktop-k232-2.md`): 2 from 170 dpi, 3 from 300, a monitor's part of the desktop never under 1024x600 by it; screens nothing tells the size of keep the size rule.**
+2. The default scale from the monitor's inches (a 27-inch 2560x1440 at 1, a 13-inch laptop at 2) rather than from pixels alone: right? **Answered (the user, 2026-12-25): yes - the EDID's physical size; about 2x above ~170 dpi, 1x below; 1x when the EDID gives no size; `display scale` by hand still overrides it, per monitor. Built in desktop-k232-2 (journal `1395-desktop-k232-2.md`): 2 from 170 dpi, 3 from 300, a monitor's part of the desktop never under 1024x600 by it; screens nothing tells the size of keep the size rule.**
 3. One panel on the primary monitor, or a panel on each?
 4. Edge swipes on touchscreens: wanted, and which?
 5. Sharp text costs the CPU on big screens (**(guess)** ~1.5x a whole frame at 2560x1440): build step 5 before K229's GPU composition, or after it?

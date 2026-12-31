@@ -45,6 +45,7 @@ fn word(kind: u8) -> &'static str {
         abi::power::EVENT_SUSPENDING => "suspending",
         abi::power::EVENT_WOKE => "woke",
         abi::power::EVENT_THERMAL => "thermal",
+        abi::power::EVENT_CHARGING => "charging",
         _ => "other",
     }
 }

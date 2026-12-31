@@ -1938,6 +1938,48 @@ pub(crate) mod tests {
         assert_eq!(contents(&mut remount(s), "keep"), b"safe");
     }
 
+    /// Fills the volume with 4 KiB pieces of `name` until one is refused.
+    fn fill(s: &mut DiskStore<MemDevice>, name: &str) {
+        let mut at = s.size(name).unwrap_or(0);
+        while s.write(name, at, &[9; 4096]).is_ok() {
+            at += 4096;
+        }
+    }
+
+    /// truncate on a full disk (batch1-watch-fix, MaK's find: libc's
+    /// truncate rewrote the file and a full disk left it empty). What
+    /// libc now asks - one TRUNCATE - cuts a file short on a full volume
+    /// with its first bytes kept; a growth that does not fit is refused
+    /// with the file as it was, and one that fits (holes) keeps them.
+    #[test]
+    fn a_truncate_on_a_full_disk_never_loses_what_it_keeps() {
+        let mut s = fresh();
+        let data: Vec<u8> = (0..40_000u32).map(|n| (n * 7 + n / 251) as u8).collect();
+        s.write("keep", 0, &data).unwrap();
+        fill(&mut s, "filler");
+        assert_eq!(s.write("more", 0, &[1; 4096]), Err(Status::Full), "full");
+        s.truncate("keep", 10_000).unwrap();
+        assert_eq!(contents(&mut s, "keep"), &data[..10_000], "cut short, its first bytes kept");
+        fill(&mut s, "filler");
+        let grown = s.truncate("keep", 200 << 10);
+        match grown {
+            Err(status) => {
+                assert_eq!(status, Status::Full, "a growth refused for room");
+                assert_eq!(contents(&mut s, "keep"), &data[..10_000], "refused: as it was");
+            }
+            Ok(()) => {
+                let got = contents(&mut s, "keep");
+                assert_eq!((got.len(), &got[..10_000]), (200 << 10, &data[..10_000]), "grown with holes: kept");
+                assert!(got[10_000..].iter().all(|&b| b == 0));
+                s.truncate("keep", 10_000).unwrap();
+            }
+        }
+        // To nothing, and the bytes back after a remount.
+        s.truncate("keep", 3).unwrap();
+        let mut s = remount(s);
+        assert_eq!(contents(&mut s, "keep"), &data[..3]);
+    }
+
     #[test]
     fn a_rename_replaces_a_file_on_a_disk() {
         let mut s = fresh();

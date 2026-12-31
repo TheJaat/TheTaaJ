@@ -113,7 +113,7 @@ impl Version {
 
 /// This process's priority now, as the kernel records it in an object it
 /// makes.
-fn priority() -> Option<u64> {
+pub fn priority() -> Option<u64> {
     crate::sched_get(abi::sched::PROCESS, 0, abi::sched::PRIORITY).ok()
 }
 
@@ -140,6 +140,11 @@ pub struct Images {
     /// (k212-shared-images-1; libc's `__taaj_spawn_images_shared`).
     shared: u64,
     namespace: Option<Weak<Files>>,
+    /// Programs from packages found to be the bytes their package signed
+    /// (spawn-fast-1, `pkg::verified`): kept by that digest, beside the
+    /// images kept by path above. The two share TOTAL and the room's
+    /// eighth.
+    verified: pkg::verified::Verified<Handle>,
 }
 
 impl Default for Images {
@@ -150,7 +155,7 @@ impl Default for Images {
 
 impl Images {
     pub const fn new() -> Images {
-        Images { entries: Vec::new(), bytes: 0, clock: 0, generation: 0, hits: 0, shared: 0, namespace: None }
+        Images { entries: Vec::new(), bytes: 0, clock: 0, generation: 0, hits: 0, shared: 0, namespace: None, verified: pkg::verified::Verified::new() }
     }
 
     /// Lets every kept image go (the caller's namespace was replaced, or
@@ -158,6 +163,9 @@ impl Images {
     pub fn clear(&mut self) {
         for image in self.entries.drain(..) {
             let _ = crate::close(image.memory);
+        }
+        for handle in self.verified.clear() {
+            let _ = crate::close(handle);
         }
         self.bytes = 0;
         self.generation += 1;
@@ -188,6 +196,58 @@ impl Images {
     /// (k212-shared-images-1).
     pub fn shared(&self) -> u64 {
         self.shared
+    }
+
+    /// How many starts of a package's program were handed an image kept
+    /// as checked (spawn-fast-1), and how many such images are kept.
+    pub fn signed_hits(&self) -> (u64, usize) {
+        (self.verified.hits(), self.verified.held().0)
+    }
+
+    /// A new handle to the image of `path`, a package's program, kept
+    /// because it hashed to `digest` - the SHA-256 /system says its
+    /// package signs for it now (`taaj::signed::grants_of`, asked just
+    /// before) - made at `priority` (`priority`, asked before too), and
+    /// its size. None if none is; one kept for `path` under another
+    /// digest or priority is let go: the file changed.
+    ///
+    /// The object is sealed, so its bytes are the ones that were hashed
+    /// for as long as it lives (J58): handed out, it needs no hash again
+    /// (`taaj::signed::package_names`). A handle table full: None, and
+    /// the file is read and hashed as before.
+    pub fn signed_lookup(&mut self, path: &str, digest: &[u8; 32], priority: Option<u64>) -> Option<(Handle, u64)> {
+        match self.verified.lookup(path, digest, priority) {
+            pkg::verified::Lookup::Hit(handle, size) => crate::duplicate(handle, GIVEN).ok().map(|given| (given, size)),
+            pkg::verified::Lookup::Miss { stale } => {
+                if let Some(handle) = stale {
+                    let _ = crate::close(handle);
+                }
+                None
+            }
+        }
+    }
+
+    /// Keeps a copy of `memory` - read here (never the file service's:
+    /// `image_with`'s "Not kept here"), sealed, and just found by
+    /// `taaj::signed::package_with` to hash to `digest` over `size` bytes
+    /// - for `path`, made at `priority`, if it may be (`pkg::verified`'s
+    /// bounds; `room` as `keep`'s). `memory` stays the caller's either
+    /// way.
+    pub fn signed_keep(&mut self, path: &str, digest: [u8; 32], size: u64, priority: Option<u64>, memory: Handle, room: u64) {
+        // What the images kept by path hold already is taken off both
+        // bounds: the two together stay within TOTAL and the eighth. An
+        // image both keep (read here from a TaajFS volume) is counted in
+        // each - one object, so the bound is tighter than it need be,
+        // never looser.
+        let room = room.saturating_sub(self.bytes.saturating_mul(8)).min(TOTAL.saturating_sub(self.bytes).saturating_mul(8));
+        let Ok(copy) = crate::duplicate(memory, GIVEN) else { return };
+        let (kept, gone) = self.verified.keep(path, digest, size, priority, copy, room);
+        for handle in gone {
+            let _ = crate::close(handle);
+        }
+        if !kept {
+            let _ = crate::close(copy);
+        }
     }
 
     /// Whether an image of `path` is kept, of whatever version: only then
@@ -227,7 +287,13 @@ impl Images {
         if let Some(at) = self.entries.iter().position(|image| image.path == path) {
             self.forget(at);
         }
-        let most = TOTAL.min(room / 8);
+        // Less what the checked programs hold (spawn-fast-1): the two
+        // together stay within TOTAL and the eighth.
+        let most = TOTAL.min(room / 8).saturating_sub(self.verified.held().1);
+        if version.size > most {
+            let _ = crate::close(given);
+            return memory;
+        }
         while !self.entries.is_empty() && (self.entries.len() >= ENTRIES || self.bytes + version.size > most) {
             let oldest = self.entries.iter().enumerate().min_by_key(|(_, image)| image.used).map_or(0, |(at, _)| at);
             self.forget(oldest);
@@ -324,6 +390,13 @@ const SHARED_MAX: u64 = SHARED_PIECES * fileserver::protocol::MAP_MAX - 1;
 /// spawner lives - a busy shell could fill it, and every other spawner
 /// would then be answered Busy.
 pub fn image_with(cache: &Mutex<Images>, files: &Files, path: &str, shared: bool) -> Result<(Handle, u64), ImageError> {
+    image_from(cache, files, path, shared).map(|(memory, size, _)| (memory, size))
+}
+
+/// `image_with`, saying too whether the image is the file service's
+/// (true) - a composition of its pages, never kept by a spawner (above)
+/// - rather than kept or read here (false).
+pub fn image_from(cache: &Mutex<Images>, files: &Files, path: &str, shared: bool) -> Result<(Handle, u64, bool), ImageError> {
     let (kind, size, stamp, time) = files.stat_timed(path).map_err(ImageError::Stat)?;
     if kind != Kind::File {
         return Err(ImageError::NotFile);
@@ -340,7 +413,7 @@ pub fn image_with(cache: &Mutex<Images>, files: &Files, path: &str, shared: bool
         let known = version(volume());
         asked = Some(known);
         if let Some(memory) = cache.lock().lookup(path, known) {
-            return Ok((memory, size));
+            return Ok((memory, size, false));
         }
     }
     // The file service's, paged (J29 part 2): a file past one MAP, in one
@@ -351,7 +424,7 @@ pub fn image_with(cache: &Mutex<Images>, files: &Files, path: &str, shared: bool
         match paged_image(files, path, size) {
             Ok(memory) => {
                 cache.lock().shared += 1;
-                return Ok((memory, size));
+                return Ok((memory, size, true));
             }
             Err(Shared::Changed(got)) => return Err(ImageError::Read(Ok(got))),
             Err(Shared::Unreachable(error)) => return Err(ImageError::Read(Err(error))),
@@ -363,7 +436,7 @@ pub fn image_with(cache: &Mutex<Images>, files: &Files, path: &str, shared: bool
         match shared_image(files, path, size, stamp) {
             Ok(memory) => {
                 cache.lock().shared += 1;
-                return Ok((memory, size));
+                return Ok((memory, size, true));
             }
             // Another size than STAT's: the file changed meanwhile. Said
             // as a read that brought another size is.
@@ -380,7 +453,7 @@ pub fn image_with(cache: &Mutex<Images>, files: &Files, path: &str, shared: bool
         None => version(volume()),
     };
     let generation = cache.lock().generation;
-    read_image(cache, files, path, version, generation)
+    read_image(cache, files, path, version, generation).map(|(memory, size)| (memory, size, false))
 }
 
 /// Why the file service's image was not had.

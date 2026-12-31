@@ -971,7 +971,7 @@ It stops being accurate in how they end: in TheTaaJ, if any one person calls `ex
 
 The calls, from the ABI crate (`kernel/abi/src/lib.rs`): THREAD_CREATE is 26, THREAD_EXIT 27, THREAD_POINTER 28, FUTEX_WAIT 29, FUTEX_WAKE 30. A process may have at most 64 threads:
 
-`kernel/abi/src/lib.rs:1380-1384`
+`kernel/abi/src/lib.rs:3047-3051`
 ```rust
 /// The most threads one process may have at once (THREAD_CREATE says
 /// `OutOfMemory` past it). Each has a kernel stack of 60 KiB, which
