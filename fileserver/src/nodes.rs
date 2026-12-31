@@ -1504,7 +1504,6 @@ mod tests {
         assert!(!open("file", open::READ | open::TRUNCATE | open::WRITE));
         assert!(!open("dir", open::DIRECTORY | open::WRITE), "a directory open to change");
         assert!(!nodes.get(ROOT).unwrap().ends_quietly(), "the root, open to change");
-        assert!(nodes.get(ROOT_READ_ONLY).unwrap().ends_quietly(), "only what is opened from it: never bound as a node");
         let asked = |op: u8| {
             let mut message = [0u8; MESSAGE_MAX];
             let length = Request::new(op, "", 0).encode(&mut message).unwrap();

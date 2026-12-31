@@ -1807,7 +1807,7 @@ struct Service<'a, S: Store> {
     lost: alloc::collections::BTreeSet<u64>,
     /// The open nodes (numbers in the port's keys) that asked something
     /// whose end matters to others - a lock, a mapping, a ring: their
-    /// channels are bound READY, never QUIET_END (`bind_node`).
+    /// channels are bound READY, never QUIET_END (`bind_open`).
     loud: alloc::collections::BTreeSet<u64>,
     /// The last thing served was an open node's close (speed-read-1): the
     /// group goes on to the next queued key.
@@ -2287,7 +2287,7 @@ fn quiet_node(nodes: &Nodes, loud: &alloc::collections::BTreeSet<u64>, node: Nod
 
 /// Open node `node`'s channel bound (again) under its key: QUIET_END if
 /// it may be (`quiet_node`) and the kernel takes it, else READY.
-fn bind_node(nodes: &Nodes, loud: &alloc::collections::BTreeSet<u64>, channel: Handle, node: NodeId, id: u64) {
+fn bind_open(nodes: &Nodes, loud: &alloc::collections::BTreeSet<u64>, channel: Handle, node: NodeId, id: u64) {
     use core::sync::atomic::Ordering::Relaxed;
     if QUIET_TAKEN.load(Relaxed) && quiet_node(nodes, loud, node, id) {
         match taaj::port_bind(port(), channel, NODE | id, abi::wait::QUIET_END) {
@@ -2528,7 +2528,7 @@ pub fn serve_extra<'a, S: Store>(
                     // in the hold - is not known here: READY, as before
                     // speed-read-1.
                     service.loud.insert(id);
-                    bind_node(&service.nodes, &service.loud, channel, node, id);
+                    bind_open(&service.nodes, &service.loud, channel, node, id);
                     nodes_back += 1;
                 }
                 (node, _) => {
@@ -3944,15 +3944,15 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         crashes.end();
     }
     // Still there: bound again, for its next request.
-    let stays = match from {
-        0 => !matches!(served, Served::End | Served::Fail(_)),
-        1 => service.look.is_some(),
-        _ => service.opened.iter().any(|&(c, _, _)| c == channel),
-    };
-    if stays {
-        match service.opened.iter().find(|&&(c, _, _)| c == channel) {
-            Some(&(_, node, id)) if from >= 2 => bind_node(&service.nodes, &service.loud, channel, node, id),
-            _ => bind(channel, key),
+    // An open node's channel as `bind_open` says (speed-read-1).
+    match from {
+        0 if !matches!(served, Served::End | Served::Fail(_)) => bind(channel, key),
+        1 if service.look.is_some() => bind(channel, key),
+        0 | 1 => {}
+        _ => {
+            if let Some(&(_, node, id)) = service.opened.iter().find(|&&(c, _, _)| c == channel) {
+                bind_open(&service.nodes, &service.loud, channel, node, id);
+            }
         }
     }
     service.times.lap(AFTER);
@@ -4060,8 +4060,12 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         // Every handle to an open file closed: the client is done with it.
         Err(Error::PeerClosed) => {
             let (channel, node, id) = service.opened.remove(from - 2);
+            // Only closes bound QUIET_END wait for a wake and come in
+            // numbers: after one of them the group looks at the port
+            // again (`closed_last`) - a system call that a loud close,
+            // which woke this service itself, need not pay.
+            service.closed_last = QUIET_TAKEN.load(core::sync::atomic::Ordering::Relaxed) && quiet_node(nodes, &service.loud, node, id);
             service.loud.remove(&id);
-            service.closed_last = true;
             // The files it held mapped shared (j79-shared-1): written back,
             // and let go if nobody else holds them.
             let lingers = !service.shared.is_empty() && shared_released(name, store, nodes, &mut service.shared, id, node, service.maps.may_keep());
@@ -4352,7 +4356,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                     service.young.opened(id, taaj::ticks());
                 }
                 service.opened.push((handles[1], opened, id));
-                bind_node(nodes, &service.loud, handles[1], opened, id);
+                bind_open(nodes, &service.loud, handles[1], opened, id);
                 // A file mapped shared: its errors counted for this open
                 // from now (the fifth review, as errseq).
                 if !service.shared.is_empty() {
