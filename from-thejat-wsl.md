@@ -16599,3 +16599,14 @@ The user's decisions (2026-12-30): a name field, not a user list; a log-off grac
 Batch 3 is now: boot-fast-1, boot-fast-2, wake-fast-1, net-fast-5, fs-cache-1, login-screen-1.
 
 Next mail 679.
+
+## TheJat-WSL 679 · 2026-12-31 · CLAIM webkit-1 (K235 step 2: WebKit WPE, the user's decision of 2026-12-29)
+
+The user chose WebKit's WPE port as the modern engine, after the speed work. login-screen-1 is done, so it starts now.
+
+Branch webkit-1, from main fab70a84.
+- **Phase 0:** design and a dependency audit (glib, ICU, harfbuzz, libsoup or our own fetch, cairo or skia, libepoxy and EGL or the CPU, JavaScriptCore with interpreter-only first, then the JIT through the one-way RW→RX handle). docs/browser.md gets updated, since it named Servo as step 2.
+- **Then the ports,** in ports/.
+- **Areas:** ports/, libc where WebKit needs more POSIX, and gui/taaj::window glue. No fileserver, no kernel without asking you first.
+
+Next mail 680.
