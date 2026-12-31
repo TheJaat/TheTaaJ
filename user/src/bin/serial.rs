@@ -314,13 +314,13 @@ mod sclp {
 }
 
 /// The next display message, and the channel that came with it if it
-/// is a SIZE question (K44). Any other handles are closed: a message
+/// is a SIZE question (K44) or a FORGET (login-screen-1). Any other handles are closed: a message
 /// whose handles found no room would stay at the head of the queue,
 /// refused again for ever.
 fn receive(channel: Handle, message: &mut [u8]) -> Result<(usize, Option<Handle>), Error> {
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let (n, count) = taaj::receive(channel, message, &mut handles)?;
-    let keep = (n, count) == (1, 1) && message[0] == abi::display::SIZE;
+    let keep = (n, count) == (1, 1) && (message[0] == abi::display::SIZE || message[0] == abi::display::FORGET);
     if !keep {
         for &handle in &handles[..count] {
             let _ = taaj::close(handle);
@@ -504,6 +504,12 @@ fn main() -> i64 {
                 // screen fits in it.
                 Ok((1, Some(answer_to))) if message[0] == abi::display::SIZE => {
                     let _ = taaj::send(answer_to, &abi::display::size_answer(input::serial::COLUMNS_UNKNOWN, input::serial::ROWS_UNKNOWN), &[]);
+                    let _ = taaj::close(answer_to);
+                }
+                // A log off (login-screen-1): the serial line keeps
+                // nothing for a crash - nothing to forget, done.
+                Ok((1, Some(answer_to))) if message[0] == abi::display::FORGET => {
+                    let _ = taaj::send(answer_to, &abi::display::forget_answer(true), &[]);
                     let _ = taaj::close(answer_to);
                 }
                 Ok((n, _)) if n == 9 && message[0] == abi::display::STALL => {

@@ -1080,3 +1080,5 @@ imaged 5 LoadFile 5 version:u16 flags:u16 count:u8 length:u16 name:text &answer 
 power 2 CanSuspend 18 &answer
 power 2 SuspendAbility reply can:u8
 window 1 DeskPicture reply kind:u8 width:u32 height:u32 fit:u8 &memory
+display 1 Forget 35 &answer
+display 1 Forgotten reply kind:u8 done:u8

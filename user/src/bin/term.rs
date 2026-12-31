@@ -1577,6 +1577,15 @@ impl History {
 }
 
 impl Kept {
+    /// Every other pane's slot zeroed (login-screen-1, FORGET), not only
+    /// no longer counted.
+    fn wipe_slots(&mut self) {
+        // The mark first: a crash in the middle leaves nothing to trust.
+        self.store[..4].fill(0);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.store[KEPT_HEADER + KEPT_TYPED..].fill(0);
+    }
+
     fn slot_size(&self) -> usize {
         (self.store.len() - KEPT_HEADER - KEPT_TYPED) / KEPT_SLOTS
     }
@@ -2368,6 +2377,9 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     // Panes put back before the wait below (k271-crash-1): the window is
     // drawn again at once, not when something next comes.
     let mut repaint_now = false;
+    // A FORGET asked on the first pane (login-screen-1): its answer's
+    // channel, done once that pane's message is handled.
+    let mut forget_to: Option<Handle> = None;
     loop {
         // Kept panes whose shells were taken back from init
         // (k271-crash-1): put back in their order, each once the panes
@@ -2745,6 +2757,20 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                     [abi::display::DIRECTORY, path @ ..] => {
                         *directory = abi::stream::directory_of(path).map(String::from);
                     }
+                    // A log off (login-screen-1, abi::display::FORGET):
+                    // the first pane's only - the log-in's. Done below,
+                    // with every pane at hand.
+                    [abi::display::FORGET] => {
+                        if let [answer_to] = *handles {
+                            if p == 0 && forget_to.is_none() {
+                                taken_handles = true;
+                                forget_to = Some(answer_to);
+                            } else {
+                                println!("[term] window {}: pane {p} asked to forget the session: refused (the first pane's only)", window.id());
+                                let _ = taaj::send(answer_to, &abi::display::forget_answer(false), &[]);
+                            }
+                        }
+                    }
                     [abi::display::CRASH_TERMINAL] => {
                         println!("[term] asked to crash");
                         panic!("the terminal was asked to crash (a test)");
@@ -2767,6 +2793,115 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                     for &handle in handles {
                         let _ = taaj::close(handle);
                     }
+                }
+                // The session ended (login-screen-1): nothing of it left
+                // for a terminal started after a crash to put back. Every
+                // other pane closed (their shells are the session's, and
+                // ended with it); the first pane's screen and history
+                // cleared again (the log-in's reset came first, on this
+                // channel), its half-typed line and its directory
+                // dropped; shells left with init that no pane names let
+                // go of; and the kept memory written at once - its header
+                // then names no other pane, and each other pane's room is
+                // marked empty (`History::let_go`). That memory is init's
+                // own object: written is kept. Not while a crash's panes
+                // or the kept layout are still coming back: not done, and
+                // the log-in asks again.
+                if let Some(answer_to) = forget_to.take() {
+                    // What is still coming is the ended session's too (a
+                    // crash's panes being put back, the kept layout's
+                    // panes asked of a first shell that is the log-in's,
+                    // a split asked): given up, never waited for - the
+                    // log-in would wait for ever (review of FORGET, H2).
+                    for want in core::mem::take(&mut wanted) {
+                        if let Want::Restore(Some((text, keys, id))) = want {
+                            let _ = taaj::close(text);
+                            let _ = taaj::close(keys);
+                            if let Some(shells_now) = shells.as_ref() {
+                                shells_now.forget(id);
+                            }
+                        }
+                    }
+                    (restoring, laying, layout) = (0, 0, None);
+                    if kept.is_none() {
+                        kept = kept_panes.take();
+                    }
+                    for closing in (1..panes.len()).rev() {
+                        let_go(&panes[closing], shells.as_ref());
+                        close_pane(&mut panes, &mut tabs, &mut current, &mut focus, closing);
+                    }
+                    if let Some(shells_now) = shells.as_ref() {
+                        for id in core::mem::take(&mut orphans) {
+                            if let Some((text, keys)) = shells_now.take(id) {
+                                let _ = taaj::close(text);
+                                let _ = taaj::close(keys);
+                            }
+                            shells_now.forget(id);
+                        }
+                    }
+                    let first = &mut panes[0];
+                    first.grid.write_all(b"\x1bc\x1b[3J\x1b[2J\x1b[H", &mut |_| {});
+                    first.view = View::default();
+                    first.selection = Selection::default();
+                    first.search = None;
+                    first.title = None;
+                    first.directory = None;
+                    first.link = None;
+                    set_link_bar(&mut first.link_bar, &mut first.shown, &first.place, None);
+                    // Its line discipline new: no half line, no keys kept
+                    // for a read, the default special characters - only
+                    // its mode stays (the log-in's). And keys held for the
+                    // log-in's queue, dropped: the session typed them.
+                    let mode = first.discipline.mode();
+                    first.discipline = Discipline::new();
+                    first.discipline.set_mode(mode, &mut |_| {});
+                    first.keys = Held::new();
+                    first.kept_changed = true;
+                    link_shown = None;
+                    // The screen reader stays on (its being Some is "on"):
+                    // only the text it had not said yet is dropped.
+                    if spoken.is_some() {
+                        spoken = Some(Spoken::new());
+                    }
+                    // A press held in a pane now closed points nowhere.
+                    pointer = Pointer::default();
+                    on_link = false;
+                    relayout(&place, &mut panes, &tabs);
+                    repaint = true;
+                    // The machine-wide settings the console keeps for its
+                    // next start: one pane, no directory - told before the
+                    // answer (review of FORGET, M1).
+                    if link.is_some() {
+                        if let Some(one) = gui::terminal::layout_setting(&[Node::Pane(0)], 0, abi::settings::VALUE_MAX) {
+                            set_setting(gui::terminal::LAYOUT_SETTING, &one);
+                            layout_kept = Some(one);
+                        }
+                        for pane in 0..PANES_MAX.max(directories_kept.len()) {
+                            set_setting(&gui::terminal::directory_setting(pane), "");
+                        }
+                        directories_kept = alloc::vec![None; panes.len()];
+                    }
+                    let done = match kept.as_mut() {
+                        Some(kept) => {
+                            // The other panes' slots wiped, not only no
+                            // longer counted (defence in depth).
+                            kept.wipe_slots();
+                            let written = kept.save(&panes, &tabs, current, shells.as_ref().map(|shells| &shells.hold));
+                            if written {
+                                panes.iter_mut().for_each(|pane| pane.kept_changed = false);
+                                kept_shape = (panes.len(), current, tabs.clone());
+                                kept_saved = taaj::ticks();
+                                kept_dirty = false;
+                            }
+                            written
+                        }
+                        // Nothing kept for a crash (no kept memory):
+                        // nothing to forget there.
+                        None => true,
+                    };
+                    println!("[term] window {}: the session's text forgotten: {}", window.id(), if done { "written down" } else { "not written - asked again" });
+                    let _ = taaj::send(answer_to, &abi::display::forget_answer(done), &[]);
+                    let _ = taaj::close(answer_to);
                 }
             } else {
                 let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];

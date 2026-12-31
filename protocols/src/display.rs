@@ -18,6 +18,7 @@ pub const OP_KEY: u8 = 7;
 pub const OP_LAYOUT: u8 = 8;
 pub const OP_CRASH_TERMINAL: u8 = 9;
 pub const OP_SIZE: u8 = 10;
+pub const OP_FORGET: u8 = 35;
 pub const OP_DEAF: u8 = 11;
 pub const OP_MODE: u8 = 12;
 pub const OP_READ: u8 = 13;
@@ -386,6 +387,33 @@ impl Size {
             return None;
         }
         (at == message.len()).then_some(Size)
+    }
+}
+
+/// To the terminal, on its first pane only (login-screen-1): at a log off, everything it keeps for a crash of the session just ended forgotten - every other pane closed, the first pane's screen, history and half-typed line cleared, what init keeps written again at once - answered Forgotten on the handle once it is written.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Forget;
+
+impl Forget {
+    pub const OP: u8 = 35;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Forget)
     }
 }
 
@@ -880,6 +908,33 @@ impl Scale {
     }
 }
 
+/// The terminal's answer to Forget: `kind` is FORGET (35) again, then 1 done or 0 not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Forgotten {
+    pub kind: u8,
+    pub done: u8,
+}
+
+impl Forgotten {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.done)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let done = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Forgotten { kind, done })
+    }
+}
+
 /// The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeAnswer {
@@ -924,6 +979,7 @@ pub enum Request<'a> {
     Layout(Layout<'a>),
     CrashTerminal(CrashTerminal),
     Size(Size),
+    Forget(Forget),
     Deaf(Deaf),
     Mode(Mode),
     Read(Read),
@@ -958,6 +1014,7 @@ impl<'a> Request<'a> {
             Layout::OP => Layout::decode(message).map(Request::Layout),
             CrashTerminal::OP => CrashTerminal::decode(message).map(Request::CrashTerminal),
             Size::OP => Size::decode(message).map(Request::Size),
+            Forget::OP => Forget::decode(message).map(Request::Forget),
             Deaf::OP => Deaf::decode(message).map(Request::Deaf),
             Mode::OP => Mode::decode(message).map(Request::Mode),
             Read::OP => Read::decode(message).map(Request::Read),
@@ -1040,6 +1097,11 @@ mod written_tests {
         assert_eq!(Size::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Size(sent)));
         assert_eq!(Size::decode(&out[..n + 1]), None);
+        let sent = Forget;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Forget::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Forget(sent)));
+        assert_eq!(Forget::decode(&out[..n + 1]), None);
         let sent = Deaf { ticks: 0x1234_5678_9abc_def0 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Deaf::decode(&out[..n]), Some(sent));
@@ -1122,6 +1184,10 @@ mod written_tests {
         assert_eq!(Scale::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Scale(sent)));
         assert_eq!(Scale::decode(&out[..n + 1]), None);
+        let sent = Forgotten { kind: 7, done: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Forgotten::decode(&out[..n]), Some(sent));
+        assert_eq!(Forgotten::decode(&out[..n + 1]), None);
         let sent = SizeAnswer { kind: 7, columns: 0x1234, rows: 0x1234 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SizeAnswer::decode(&out[..n]), Some(sent));

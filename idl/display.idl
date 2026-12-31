@@ -53,6 +53,10 @@ request CrashTerminal 9
 request Size 10
     handle answer
 
+# To the terminal, on its first pane only (login-screen-1): at a log off, everything it keeps for a crash of the session just ended forgotten - every other pane closed, the first pane's screen, history and half-typed line cleared, what init keeps written again at once - answered Forgotten on the handle once it is written.
+request Forget 35
+    handle answer
+
 # A test: the display reads no messages for this many ticks (at most STALL_MAX), but answers init's pings.
 request Deaf 11
     ticks: u64
@@ -123,6 +127,11 @@ request Chosen 27
 request Scale 32
     output: u8
     scale: u8
+
+# The terminal's answer to Forget: `kind` is FORGET (35) again, then 1 done or 0 not.
+reply Forgotten
+    kind: u8
+    done: u8
 
 # The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 reply SizeAnswer

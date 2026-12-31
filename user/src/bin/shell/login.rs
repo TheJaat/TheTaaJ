@@ -251,6 +251,10 @@ impl Drop for SessionGroup<'_> {
 /// taken as all dropped (`drop_typed`): 0.2 s.
 const TYPED_QUIET: u64 = abi::TICKS_PER_SECOND / 5;
 
+/// How long the terminal's answer to FORGET is waited for, each time
+/// it is asked (`forget_terminal`).
+const FORGET_PATIENCE_TICKS: u64 = 5 * abi::TICKS_PER_SECOND;
+
 /// How long init's answer to BIND is waited for.
 const BIND_PATIENCE_TICKS: u64 = 10 * abi::TICKS_PER_SECOND;
 
@@ -563,7 +567,8 @@ impl Shell {
             None => println!("[login] a session left running by the log-in before this one ended: every process of it"),
         }
         self.screen_only(b"\x1b[3J\x1b[2J\x1b[H");
-        false
+        // What the terminal kept of it for a crash, forgotten too.
+        !self.forget_terminal()
     }
 
     /// `group` (with KILL) sealed and every process in it ended: SEAL
@@ -1497,7 +1502,64 @@ impl Shell {
         // A full reset (ESC c): its colours, modes and title too.
         self.screen_only(b"\x1bc\x1b[3J\x1b[2J\x1b[H");
         self.drop_typed();
+        // And what the terminal keeps for a crash: forgotten, and written
+        // so, before anyone is asked in (the coordinator's order: no
+        // window of 2 s in which a crash brought it back).
+        self.forget_terminal();
         drop(session_group);
+    }
+
+    /// What the terminal keeps of the session just ended, for a crash of
+    /// its own (login-screen-1, abi::display::FORGET): forgotten - its
+    /// other panes closed, pane 0's screen, history and half line
+    /// cleared - and written down, answered done. Asked again a second
+    /// apart until it is, with no one let in meanwhile (fail closed): a
+    /// terminal started again meanwhile is asked too. True once done, or
+    /// with no terminal (the serial line keeps nothing); false only if
+    /// the shell is ending. After the screen's reset and `drop_typed`,
+    /// on the same channel, so the terminal has both first.
+    fn forget_terminal(&self) -> bool {
+        let Some(screen) = self.screen else { return true };
+        loop {
+            let why = match taaj::channel_create() {
+                Ok((answer_to, answers)) => {
+                    let why = match taaj::send(screen, &[abi::display::FORGET], &[answer_to]) {
+                        // The screen's reading end closed: init gave up on
+                        // the terminal, and wiped what it kept first -
+                        // nothing can come back (init.rs, `term_gone`).
+                        Err(Error::PeerClosed) => {
+                            close_all([answer_to, answers]);
+                            println!("[login] the terminal was given up on, its kept text gone: nothing to forget");
+                            return true;
+                        }
+                        Err(error) => {
+                            let _ = taaj::close(answer_to);
+                            alloc::format!("not sent: {error:?}")
+                        }
+                        Ok(()) => {
+                            let mut answer = [0u8; 2];
+                            match taaj::receive_until(answers, &mut answer, &mut [], taaj::ticks() + FORGET_PATIENCE_TICKS) {
+                                Ok((2, _)) if answer == abi::display::forget_answer(true) => {
+                                    let _ = taaj::close(answers);
+                                    println!("[login] the terminal forgot the session's text: written down");
+                                    return true;
+                                }
+                                Ok(_) => String::from("not done"),
+                                Err(error) => alloc::format!("no answer: {error:?}"),
+                            }
+                        }
+                    };
+                    let _ = taaj::close(answers);
+                    why
+                }
+                Err(error) => alloc::format!("{error:?}"),
+            };
+            println!("[login] WARNING: the terminal did not forget the session's text ({why}): asked again, no one is let in");
+            if signals::ending() {
+                return false;
+            }
+            taaj::sleep(abi::TICKS_PER_SECOND);
+        }
     }
 
     /// The session ended (login-screen-1): `users::logoff`'s steps, in

@@ -4161,12 +4161,18 @@ fn main() -> i64 {
                 match taaj::send(channel, &info, attached) {
                     Err(Error::QueueFull) if taaj::ticks() - started < 200 => taaj::yield_now(),
                     sent => {
-                        if sent.is_err() {
+                        if let Err(error) = sent {
                             if let Some(copy) = flushes {
                                 let _ = taaj::close(copy);
                             }
+                            // Started, but never told its screen: ended,
+                            // not left running unwatched with its grants
+                            // (review of login-screen-1).
+                            let _ = taaj::kill(process);
+                            let _ = taaj::close(process);
+                            return Err(error);
                         }
-                        break sent?;
+                        break;
                     }
                 }
             }
@@ -4389,6 +4395,9 @@ fn main() -> i64 {
             println!("[init] could not start {}: {error:?}", service.name);
             service.given_up = true;
             seal_for(service);
+            if service.name == "term" {
+                term_gone(&keeper, screen_text, (term_text_tx, term_text_rx), service.hold);
+            }
         }
     };
     // A service started again, after its last process ended. With no
@@ -4420,6 +4429,9 @@ fn main() -> i64 {
                 service.given_up = true;
                 seal_for(service);
                 let_go_of_hold(&keeper, service.name, service.hold);
+                if service.name == "term" {
+                    term_gone(&keeper, screen_text, (term_text_tx, term_text_rx), service.hold);
+                }
             }
         }
         if let Some(watch) = service.watch.as_mut() {
@@ -4583,13 +4595,27 @@ fn main() -> i64 {
     if taaj::thread::spawn_with(CARRY_STACK, move || serve_binds(launcher, carry, bind_requests)).is_err() {
         println!("[init] no thread for init.bind: no session can be logged in to");
     }
+    // A terminal given up on before it ever ran (its file wrong, or not
+    // on this machine) where it should be the screen: as at any other
+    // give-up (login-screen-1).
+    if let Some(term) = services.iter().find(|service| service.name == "term" && service.given_up).filter(|_| has_terminal) {
+        term_gone(&keeper, screen_text, (term_text_tx, term_text_rx), term.hold);
+    }
     let mut carrying = Threads::default();
+    let term_at = services.iter().position(|service| service.name == "term");
     // When the watchdog next had something to do, as last reckoned.
     let mut due = u64::MAX;
     let mut alive_at = 0;
     // Whose hold is listed first (keeper-leak-1).
     let mut hold_turns = servicefile::backlog::Turns::new();
     loop {
+        // The terminal given up on by any way at all - a restart asked
+        // that could not start it, say - and not on its way back: as at a
+        // give-up (login-screen-1). Looked at each pass, so no path is
+        // missed; `term_gone` runs once.
+        if let Some(at) = term_at.filter(|&at| has_terminal && services[at].given_up && services[at].again_at.is_none()) {
+            term_gone(&keeper, screen_text, (term_text_tx, term_text_rx), services[at].hold);
+        }
         // This pass's sends to keeper share one wait for room (hold-rekeep-1).
         keeper.new_pass();
         // keeper's watchdog, for init itself.
@@ -5175,6 +5201,15 @@ fn main() -> i64 {
             // with files in memory, as it does with no disk at all. (A
             // controller with no disk on it, say: an AHCI controller
             // whose only drive is the CD.)
+            // The terminal (login-screen-1): nothing it kept for a crash
+            // may come back - its kept text wiped, and the shell's screen
+            // closed at its reading end, so a log-in asking it to forget
+            // a session (abi::display::FORGET) is told at once that no
+            // terminal will come: there is nothing left to forget. Not
+            // started again, as a disk driver given up on.
+            if service.name == "term" {
+                term_gone(&keeper, screen_text, (term_text_tx, term_text_rx), service.hold);
+            }
             if service.name == disk_driver {
                 // The reading ends were the driver's, given up on here:
                 // it is not started again, so not granted them again.
@@ -6021,6 +6056,48 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
     Ok((image, code))
 }
 
+/// Whether `term_gone` has run (login-screen-1): the terminal is not
+/// started again, by anyone, until the next boot.
+static TERM_GONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The terminal given up on (login-screen-1), however: at a start that
+/// failed, a restart that failed, or too many ends. Nothing it kept for
+/// a crash may come back, and no log-in may wait for it for ever. Its
+/// kept text (`screen.text`, the first pane's grid and the other panes'
+/// slots) is wiped and let go of, here and in keeper, and its hold let
+/// go of; and the shell's
+/// screen (`term.text`) is closed at its reading end, so a log-in asking
+/// the terminal to forget a session (abi::display::FORGET) is told at
+/// once that none will come - nothing is left to forget. Not started
+/// again until the next boot, as a disk driver given up on. Once.
+fn term_gone(keeper: &Keeper, screen_text: Handle, (text_tx, text_rx): (Handle, Handle), hold: Option<Handle>) {
+    if TERM_GONE.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    // Its hold too (the other panes' shells and history rooms), on every
+    // way here - not only at too many ends (review, round 5).
+    let_go_of_hold(keeper, "term", hold);
+    let mut wiped = screen_text == 0;
+    if screen_text != 0 {
+        if let Ok(kept) = taaj::memory_map(screen_text, true) {
+            // SAFETY: the mapping just made, KEPT_SIZE bytes, writable,
+            // ours until unmapped below; the terminal that wrote it has
+            // ended, and it is the only one granted it.
+            unsafe { core::ptr::write_bytes(kept, 0, abi::display::KEPT_SIZE as usize) };
+            let _ = taaj::memory_unmap(kept);
+            wiped = true;
+        }
+        // Let go of either way: with keeper's copy and this one closed,
+        // the object - and whatever is in it - is gone.
+        keeper.forget("screen.text");
+        let _ = taaj::close(screen_text);
+    }
+    if text_rx != 0 {
+        let _unused = keeper.close_end("term.text.tx", (text_tx, text_rx), 1);
+    }
+    println!("[init] term given up on: its kept text {}, the shell's screen closed", if wiped { "wiped and let go of" } else { "let go of" });
+}
+
 /// Switches the machine off, or resets it (abi::power::OFF, RESET):
 /// first the services are stopped, in an order that leaves the disk
 /// whole, then `power` is asked. Returns only if that did not work -
@@ -6640,6 +6717,19 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
             let running = matches!(state(service), "running" | "waiting-for-memory" | "restarting");
             if op != START && (matches!(service.file.name, "registry" | "shell") || service.file.stays) {
                 let _ = write!(text, "{} cannot be stopped: the system runs on it", service.name);
+                REFUSED
+            } else if op != STOP && service.file.name == "term" && TERM_GONE.load(core::sync::atomic::Ordering::Relaxed) {
+                // Its kept text let go of, its screen's reading end closed
+                // and its grants with it: started with them, it would be
+                // handed whatever now has those numbers.
+                let _ = write!(text, "{} was given up on: it is not started again until the next boot", service.name);
+                REFUSED
+            } else if op == STOP && service.file.name == "term" {
+                // (login-screen-1) The log-in asks it to forget each
+                // session ended, and lets no one in until it has: a
+                // terminal stopped would keep everyone out. Restarted, it
+                // comes back; given up on, `term_gone` answers for it.
+                let _ = write!(text, "{} cannot be stopped: the log-in's screen runs on it (restart it instead)", service.name);
                 REFUSED
             } else if service.absent && op != STOP {
                 let _ = write!(text, "{} is not on this machine", service.name);

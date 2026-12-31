@@ -120,6 +120,16 @@ To the terminal: its size, answered SizeAnswer on the handle.
 
 Handles, in order: answer.
 
+## Forget (request 35)
+
+To the terminal, on its first pane only (login-screen-1): at a log off, everything it keeps for a crash of the session just ended forgotten - every other pane closed, the first pane's screen, history and half-typed line cleared, what init keeps written again at once - answered Forgotten on the handle once it is written.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 35 |
+
+Handles, in order: answer.
+
 ## Deaf (request 11)
 
 A test: the display reads no messages for this many ticks (at most STALL_MAX), but answers init's pings.
@@ -275,6 +285,15 @@ A monitor's scale (K232, desktop-k232-1): `output` 0 to 3 (the GPU's scanout ord
 | 0 | (what it is) | u8 = 32 |
 | 1 | output | u8 |
 | 2 | scale | u8 |
+
+## Forgotten (a reply)
+
+The terminal's answer to Forget: `kind` is FORGET (35) again, then 1 done or 0 not.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | done | u8 |
 
 ## SizeAnswer (a reply)
 

@@ -17,6 +17,7 @@
 #define DISPLAY_OP_LAYOUT 8
 #define DISPLAY_OP_CRASH_TERMINAL 9
 #define DISPLAY_OP_SIZE 10
+#define DISPLAY_OP_FORGET 35
 #define DISPLAY_OP_DEAF 11
 #define DISPLAY_OP_MODE 12
 #define DISPLAY_OP_READ 13
@@ -174,6 +175,15 @@ static inline size_t display_size_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 10))
+        return 0;
+    return at;
+}
+
+/* To the terminal, on its first pane only (login-screen-1): at a log off, everything it keeps for a crash of the session just ended forgotten - every other pane closed, the first pane's screen, history and half-typed line cleared, what init keeps written again at once - answered Forgotten on the handle once it is written. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t display_forget_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 35))
         return 0;
     return at;
 }
@@ -359,6 +369,17 @@ static inline size_t display_scale_encode(unsigned char *out, size_t room, uint8
     if (!taaj_put_u8(out, room, &at, output))
         return 0;
     if (!taaj_put_u8(out, room, &at, scale))
+        return 0;
+    return at;
+}
+
+/* The terminal's answer to Forget: `kind` is FORGET (35) again, then 1 done or 0 not. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_forgotten_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t done)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, done))
         return 0;
     return at;
 }
