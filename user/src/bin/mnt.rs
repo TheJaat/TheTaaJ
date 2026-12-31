@@ -1242,34 +1242,36 @@ fn main() -> i64 {
     // TaajFS disks' big files paged (MAP_PAGED), as fs's are.
     serve::clean_right("mnt", registry.and(taaj::startup_handle(6)), registry.is_some());
     let keyring: Option<&'static Keyring> = services.as_ref().and_then(|services| services.lookup("keyring.volumes").ok()).map(|handle| &*Box::leak(Box::new(Keyring::on(handle))));
-    // The other disks', at /mnt itself: the first with a volume, looked
-    // for once (they are there from the boot, or not at all).
-    let mut base: Option<Box<dyn Store>> = None;
-    let mut base_disk = None;
+    // The other disks, looked for once (they are there from the boot, or
+    // not at all).
     let mut disks = [None; DISKS];
     if let Some(services) = &services {
         for (n, name) in OTHER_DISKS.into_iter().enumerate() {
             match services.lookup(name) {
-                Ok(disk) => {
-                    disks[n] = Some(disk);
-                    if base.is_none() {
-                        base = open(name, disk, "/mnt", false, false, files, keyring).map(|(store, _)| store);
-                        base_disk = base.is_some().then_some(n);
-                    }
-                }
+                Ok(disk) => disks[n] = Some(disk),
                 Err(ServiceError::NotFound) => {}
                 Err(error) => println!("[mnt] cannot ask for {name}: {}", error.describe()),
             }
         }
     }
-    // The pools on the other disks (fs-pool-1, phase 3), assembled now:
-    // their disks are then not mounted alone.
+    // The pools on them (fs-pool-1, phase 3), assembled first: a disk a
+    // pool holds is then neither /mnt itself nor mounted alone.
     let claims = alloc::rc::Rc::new(core::cell::RefCell::new(pools::Claims::default()));
+    let shelf = alloc::rc::Rc::new(pools::Shelf { handles: disks, claims: claims.clone() });
+    let (found_pools, refused_pools) = pools::start(&shelf, files);
+    // At /mnt itself: the first other disk with a volume.
+    let mut base: Option<Box<dyn Store>> = None;
+    let mut base_disk = None;
+    for (n, name) in OTHER_DISKS.into_iter().enumerate() {
+        let Some(disk) = disks[n] else { continue };
+        if base.is_none() && !claims.borrow().pooled(n) {
+            base = open(name, disk, "/mnt", false, false, files, keyring).map(|(store, _)| store);
+            base_disk = base.is_some().then_some(n);
+        }
+    }
     if let Some(n) = base_disk {
         claims.borrow_mut().plain[n] = true;
     }
-    let shelf = alloc::rc::Rc::new(pools::Shelf { handles: disks, claims: claims.clone() });
-    let (found_pools, refused_pools) = pools::start(&shelf, files);
     let base = base.unwrap_or_else(|| {
         println!("[mnt] no FAT, exFAT, ext4 or NTFS volume, nor encrypted TaajFS one with its key, on another disk: /mnt is empty but for USB sticks and installed disks");
         Box::new(Nothing { root: true })

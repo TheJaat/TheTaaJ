@@ -81,12 +81,16 @@ pub struct Claims {
     pub pools: Vec<(Place, [u8; ID_SIZE], [u8; ID_SIZE])>,
     /// Disks mounted as plain volumes (at /mnt/disk.N, or /mnt itself).
     pub plain: [bool; DISKS],
+    /// The devices of pools refused at start: waiting for `pool import`,
+    /// not mounted alone.
+    pub waiting: Vec<Place>,
 }
 
 impl Claims {
-    /// Whether any pool holds a device on disk `n`.
+    /// Whether any pool holds a device on disk `n`, or one refused at
+    /// start waits on it.
     pub fn pooled(&self, n: usize) -> bool {
-        self.pools.iter().any(|(place, _, _)| place.disk == n)
+        self.pools.iter().any(|(place, _, _)| place.disk == n) || self.waiting.iter().any(|place| place.disk == n)
     }
 }
 
@@ -169,6 +173,9 @@ impl Disks<Region> for PoolDisks {
             let claims = self.shelf.claims.borrow();
             if claims.plain[place.disk] {
                 return Err(format!("{name}: its disk is mounted as a volume of its own"));
+            }
+            if claims.waiting.iter().any(|p| p.overlaps(&place)) {
+                return Err(format!("{name}: a device of a pool not mounted at mnt's start (`pool import` takes it)"));
             }
             if let Some((held, other, member)) = claims.pools.iter().find(|(p, _, _)| p.overlaps(&place)) {
                 return Err(if other == pool {
@@ -298,6 +305,7 @@ pub fn start(shelf: &Rc<Shelf>, files: Option<&Files>) -> (Vec<(String, Box<dyn 
             Ok(store) => mounted.push((line.name.clone(), store)),
             Err(why) => {
                 println!("[mnt] pool {} ({}): not mounted: {why}", id_text(&id), line.name);
+                shelf.claims.borrow_mut().waiting.extend(places.iter().copied());
                 refused.push(Refused { id, name: line.name.clone(), places });
             }
         }
@@ -328,6 +336,10 @@ fn mount(shelf: &Rc<Shelf>, line: &Line, places: &[Place], only: Option<&[[u8; I
     for note in pool.notes() {
         println!("[mnt] pool {}: {note}", line.name);
     }
+    // Claimed: the devices its configuration lists (one an import left
+    // out is not the pool's).
+    let listed: Vec<[u8; ID_SIZE]> = pool.config().members.iter().map(|m| m.id).collect();
+    members.retain(|(_, member)| listed.contains(member));
     let mut store = DiskStore::mount(Cache::new(pool, CACHE_BLOCKS)).map_err(|e| format!("its volume did not mount: {e}"))?;
     store.set_clock(taaj::realtime_ns);
     {
@@ -373,7 +385,8 @@ pub fn import(shelf: &Rc<Shelf>, refused: &mut Vec<Refused>, name: &str, data: &
     let line = Line { id: refused[at].id, name: String::from(name), degraded: true };
     match mount(shelf, &line, &refused[at].places, Some(&only)) {
         Ok(store) => {
-            refused.remove(at);
+            let gone = refused.remove(at);
+            shelf.claims.borrow_mut().waiting.retain(|place| !gone.places.contains(place));
             Some((answer(fileserver::pool::DONE, &format!("imported from the side named; the other members are taken back as new disks, rebuilt in the background")), Some((String::from(name), store))))
         }
         Err(why) => Some((answer(fileserver::pool::REFUSED, &why), None)),
