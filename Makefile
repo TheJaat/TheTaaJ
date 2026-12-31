@@ -10131,7 +10131,7 @@ aarch64-shm-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 # memory objects handed to a child by posix_spawn.
 PASS64_LOG   = $(BUILD_DIR)/pass64.log
 PASS_A64_LOG = $(BUILD_DIR)/aarch64/pass.log
-PASS_PARTS   = passing_spawn passing_round many_handed
+PASS_PARTS   = passing_spawn passing_round many_handed passing_rights passing_rights_spawn
 pass64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh x86_64 $(ISO64_IMG) $(PASS64_LOG).disk $(PASS64_LOG) $(KERNEL64_DIR)/scripts $(C_BIN)/clib pass $(PASS_PARTS)
 	@echo "pass64-test passed"

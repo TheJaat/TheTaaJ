@@ -29,7 +29,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::ffi::c_int;
 
-use abi::descriptors::Entry;
+use abi::descriptors::{Entry, SET_MAX};
+use abi::stream::Rights;
 use taaj::rights::{DUPLICATE, READ, RECEIVE, SEND, TRANSFER, WRITE};
 use taaj::Handle;
 
@@ -58,6 +59,11 @@ impl Drop for Copied {
     fn drop(&mut self) {
         let _ = taaj::close(self.0);
     }
+}
+
+/// `handle` as a copy this library made: closed if it is dropped unsent.
+pub(crate) fn copied(handle: Handle) -> Copied {
+    Copied(handle)
 }
 
 /// What a descriptor is, as an entry says it, with no number yet.
@@ -181,8 +187,14 @@ pub(crate) fn adopt(entry: &Entry<'_>, handle: Handle, from: From) -> Result<Ope
             let file = taaj::files::File::from_handle(handle).map_err(|_| Refused::Bad)?;
             return Ok(Open::File(shared(File::new(file, String::from(path), offset, flags))));
         }
-        Entry::Read { .. } => return Ok(Open::PipeRead(Arc::new(crate::pipes::Reader::new(handle)))),
-        Entry::Write { .. } => return Ok(Open::PipeWrite(Arc::new(crate::pipes::Writer::new(handle)))),
+        // The parent's stream end is kept as it came (it copied it with
+        // what an end needs). A peer's is kept as a copy with exactly
+        // those rights, as a PAIR is: its handle may lack DUPLICATE, and
+        // then could not be handed on (EIO) - now it is refused here.
+        Entry::Read { .. } if from == From::Parent => return Ok(Open::PipeRead(Arc::new(crate::pipes::Reader::new(handle)))),
+        Entry::Write { .. } if from == From::Parent => return Ok(Open::PipeWrite(Arc::new(crate::pipes::Writer::new(handle)))),
+        Entry::Read { .. } => copy(handle, RECEIVE | DUPLICATE | TRANSFER).map(|end| Open::PipeRead(Arc::new(crate::pipes::Reader::new(end.release())))).map_err(refused),
+        Entry::Write { .. } => copy(handle, SEND | DUPLICATE | TRANSFER).map(|end| Open::PipeWrite(Arc::new(crate::pipes::Writer::new(end.release())))).map_err(refused),
         // A pair's end has every right a pair's end uses, DUPLICATE
         // among them (else it could not be handed on, nor polled with a
         // copy): kept as a copy with exactly those.
@@ -223,4 +235,108 @@ fn adopt_shm(object: Handle, mode: u32) -> Result<Open, Refused> {
         Err(code) => return Err(Refused::Short(code)),
     };
     Ok(crate::shm::adopted(copied.release(), writes, size, mode))
+}
+
+/// The handles one receive on a pipe or a pair brought (design webkit.md
+/// §10: every receive has room for a message's most, SET_MAX): each is
+/// closed when this goes unless it was taken - so a record read without
+/// asking for its descriptors, or one that is no RIGHTS record, never
+/// leaves a handle in this program's table.
+pub(crate) struct Arrivals {
+    handles: [Handle; SET_MAX],
+    /// How many came: handles[..count].
+    count: usize,
+    /// Which of them were taken (bit i: handles[i]).
+    taken: u8,
+}
+
+const _: () = assert!(SET_MAX <= u8::BITS as usize);
+
+impl Arrivals {
+    pub(crate) fn new() -> Arrivals {
+        Arrivals { handles: [0; SET_MAX], count: 0, taken: 0 }
+    }
+
+    /// The room a receive writes the handles into.
+    pub(crate) fn room(&mut self) -> &mut [Handle] {
+        &mut self.handles
+    }
+
+    /// The receive brought `count` handles (at most SET_MAX: the kernel
+    /// writes no more than the room).
+    pub(crate) fn came(&mut self, count: usize) {
+        self.count = count.min(SET_MAX);
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Handle `index`, now the caller's to close or keep; None if there
+    /// is no such handle or it was taken.
+    fn take(&mut self, index: usize) -> Option<Handle> {
+        if index >= self.count || self.taken & (1 << index) != 0 {
+            return None;
+        }
+        self.taken |= 1 << index;
+        Some(self.handles[index])
+    }
+}
+
+impl Drop for Arrivals {
+    fn drop(&mut self) {
+        for index in 0..self.count {
+            if let Some(handle) = self.take(index) {
+                let _ = taaj::close(handle);
+            }
+        }
+    }
+}
+
+/// The descriptors a RIGHTS record brought from a peer, adopted, in the
+/// record's order (each not yet given a number); `refused` if any of its
+/// entries was not taken (MSG_CTRUNC).
+pub(crate) struct Adopted {
+    pub(crate) opens: [Option<Open>; SET_MAX],
+    pub(crate) refused: bool,
+}
+
+impl Adopted {
+    pub(crate) fn new() -> Adopted {
+        Adopted { opens: core::array::from_fn(|_| None), refused: false }
+    }
+
+    /// Each of `rights`' entries with its handle from `arrivals` - the
+    /// record's head already checked (`Rights::decode`: as many entries
+    /// as handles) - adopted from the peer (`adopt`, `From::Peer`). An
+    /// entry that does not decode, may not come in a record (MOUNT,
+    /// MASK), or that `adopt` refuses for any reason - a FILE, memory
+    /// that is not plain, a handle without the rights its kind needs,
+    /// or no room for the copy it keeps - has its handle closed, and
+    /// `refused` says so; the others are kept, in order and packed: a
+    /// control buffer with room for k gets the first k taken, not the
+    /// first k entries (MSG_CTRUNC says some were not given either way).
+    pub(crate) fn take(&mut self, rights: &Rights<'_>, arrivals: &mut Arrivals) {
+        let mut kept = 0;
+        for (index, entry) in rights.entries().enumerate() {
+            let Some(handle) = arrivals.take(index) else {
+                self.refused = true;
+                continue;
+            };
+            let adopted = match entry {
+                Some(entry) => adopt(&entry, handle, From::Peer).ok(),
+                None => {
+                    let _ = taaj::close(handle);
+                    None
+                }
+            };
+            match adopted {
+                Some(open) if kept < SET_MAX => {
+                    self.opens[kept] = Some(open);
+                    kept += 1;
+                }
+                _ => self.refused = true,
+            }
+        }
+    }
 }

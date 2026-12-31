@@ -140,6 +140,16 @@ const MSG_DONTWAIT: c_int = 0x40;
 /// SIGPIPE (k264-2) - what servers ask so that one client gone
 /// cannot end them.
 const MSG_NOSIGNAL: c_int = 0x4000;
+/// recvmsg's flag (Linux's, webkit-1): the descriptors a message brings
+/// are close-on-exec, made so as they are numbered. GLib asks it of
+/// every receive once sys/socket.h defines it.
+const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
+/// What recvmsg says in msg_flags: the record had more data than fitted
+/// (the rest dropped) ...
+const MSG_TRUNC: c_int = 0x20;
+/// ... and it brought descriptors that are not given (no room in the
+/// control buffer or the table, or refused: design webkit.md §10).
+const MSG_CTRUNC: c_int = 0x8;
 /// The size of a struct sockaddr_in (netinet/in.h), and of a struct
 /// sockaddr_in6.
 const SOCKADDR_IN: usize = 16;
@@ -543,10 +553,9 @@ fn pair_read(end: &Reader, out: &mut [u8], dont_wait: bool) -> Result<usize, c_i
         return Ok(0);
     }
     if dont_wait {
-        end.read_now(out).ok_or(EAGAIN)
+        end.read_now(out)
     } else {
-        // -1 only for EINTR: a handler without SA_RESTART (eintr-1).
-        usize::try_from(end.read(out)).map_err(|_| EINTR)
+        end.read(out)
     }
 }
 
@@ -581,9 +590,10 @@ fn pair_write(channel: Handle, bytes: &[u8], dont_wait: bool) -> Result<usize, c
 
 /// A read from a SOCK_SEQPACKET pair's end (unix-named-1): one record,
 /// what does not fit in `out` dropped - or, `dont_wait`, EAGAIN for none
-/// there now; 0 at the end.
+/// there now; 0 at the end. Descriptors a record brings are closed
+/// (`Reader::read_record`): only recvmsg asks for them.
 fn record_read(end: &Reader, out: &mut [u8], dont_wait: bool) -> Result<usize, c_int> {
-    end.read_record(out, dont_wait)
+    end.read_record(out, dont_wait, None).map(|record| record.length)
 }
 
 /// A write on a SOCK_SEQPACKET pair's end (unix-named-1): `bytes` as one
@@ -1603,6 +1613,255 @@ pub unsafe extern "C" fn recv(fd: c_int, buffer: *mut c_void, count: usize, flag
     unsafe { recvfrom(fd, buffer, count, flags, core::ptr::null_mut(), core::ptr::null_mut()) }
 }
 
+/// `__taaj_sendmsg(fd, buffer, count, flags, address, length, fds,
+/// fd_count, bad)` (for unix.c's sendmsg, which has checked the control
+/// data - SOL_SOCKET and SCM_RIGHTS only, each well formed: else `bad`
+/// is its errno, EINVAL or EFAULT - and gathered the bytes and the
+/// descriptors; webkit-1, design webkit.md §10): a record
+/// of `count` bytes carrying the `fd_count` descriptors, on a
+/// SOCK_SEQPACKET pair's end or a named SOCK_SEQPACKET connection's.
+/// One message carries them all, atomically: all of it is sent, or none.
+///
+/// Control data on any other socket - a SOCK_STREAM pair's data joins
+/// up in its channel, and handles cannot join with it - EOPNOTSUPP,
+/// well formed or not (as before; a program that tries IP_PKTINFO falls
+/// back on it); then `bad`; with an address, EISCONN (as sendto on a pair). More than SET_MAX
+/// descriptors (8: a message's handles), ETOOMANYREFS - Linux's "too
+/// many in flight": the control data is well formed, but this system
+/// carries no more in one message. Past one message, EMSGSIZE, before
+/// any handle is copied where the bytes alone say so. A descriptor that
+/// is not open, EBADF; one that cannot travel, `passing::describe`'s
+/// errno (EOPNOTSUPP, or EINVAL for an object not sized): nothing sent.
+/// No descriptors (an SCM_RIGHTS with none), a plain record.
+///
+/// Every failure closes the copies made: EAGAIN with MSG_DONTWAIT or
+/// O_NONBLOCK and the queue full; EINTR; EPIPE (SIGPIPE unless
+/// MSG_NOSIGNAL); EINVAL when the kernel refuses a handle - a channel's
+/// end sent over its own channel, or one that would close a cycle (K66;
+/// Linux takes both and collects them later); ENOBUFS for no memory. A
+/// blocking send finding the queue full keeps its copies while it waits
+/// for room, and sends them then.
+///
+/// # Safety
+/// `buffer` points to `count` readable bytes; `address` is null or
+/// points to `length` readable bytes (only whether there is one
+/// matters: a pair is connected); `fds` points to `fd_count` ints (none
+/// is read when there are more than SET_MAX).
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_sendmsg(
+    fd: c_int,
+    buffer: *const c_void,
+    count: usize,
+    flags: c_int,
+    address: *const c_void,
+    _length: c_uint,
+    fds: *const c_int,
+    fd_count: usize,
+    bad: c_int,
+) -> isize {
+    if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
+        return fail(EOPNOTSUPP);
+    }
+    if (buffer.is_null() && count > 0) || (fds.is_null() && fd_count > 0) {
+        return fail(EFAULT);
+    }
+    let socket = match socket_of(fd) {
+        Ok(socket) => socket,
+        Err(code) => return fail(code),
+    };
+    let Some(pair) = pair_of(&socket).filter(|pair| pair.seq) else { return fail(EOPNOTSUPP) };
+    if bad != 0 {
+        return fail(bad);
+    }
+    if !address.is_null() {
+        return fail(EISCONN);
+    }
+    if fd_count > abi::descriptors::SET_MAX {
+        return fail(ETOOMANYREFS);
+    }
+    // SAFETY: the caller's promise of `count` bytes and `fd_count` ints.
+    let (bytes, fds) = unsafe {
+        (
+            if count == 0 { &[][..] } else { core::slice::from_raw_parts(buffer.cast::<u8>(), count) },
+            if fd_count == 0 { &[][..] } else { core::slice::from_raw_parts(fds, fd_count) },
+        )
+    };
+    let dont_wait = pair.nonblocking || flags & MSG_DONTWAIT != 0;
+    let sent = if fds.is_empty() { pair.write(bytes, dont_wait) } else { send_rights(&pair, bytes, fds, dont_wait) };
+    match sent {
+        Ok(count) => count as isize,
+        Err(EPIPE) => crate::descriptors::broken_pipe(flags & MSG_NOSIGNAL == 0),
+        Err(code) => fail(code),
+    }
+}
+
+/// A RIGHTS record of `bytes` and `fds` on a SOCK_SEQPACKET pair's end
+/// (`__taaj_sendmsg`, which has checked there are 1 to SET_MAX).
+fn send_rights(pair: &PairEnd, bytes: &[u8], fds: &[c_int], dont_wait: bool) -> Result<usize, c_int> {
+    use abi::stream::Rights;
+    if pair.shut {
+        return Err(EPIPE);
+    }
+    // The least such a record takes - its kind, its count, and each
+    // entry's length and two bytes at least - before any handle is
+    // copied; the whole, once each is described, below.
+    if 2 + 4 * fds.len() + bytes.len() > abi::MESSAGE_MAX as usize {
+        return Err(EMSGSIZE);
+    }
+    // What each descriptor is, taken under the table's lock; described
+    // with it let go (`describe` takes each one's own lock, and may ask
+    // the file service).
+    let opens = with(|state| {
+        fds.iter()
+            .map(|&fd| usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref).cloned().ok_or(EBADF))
+            .collect::<Result<alloc::vec::Vec<Open>, c_int>>()
+    })?;
+    // A refusal drops the copies made so far: closed (`Copied`).
+    let described = opens.iter().map(crate::passing::describe).collect::<Result<alloc::vec::Vec<_>, c_int>>()?;
+    drop(opens);
+    let entries: alloc::vec::Vec<_> = described.iter().map(|described| described.entry(0)).collect();
+    let length = Rights::length(&entries, bytes.len());
+    if length > abi::MESSAGE_MAX as usize {
+        return Err(EMSGSIZE);
+    }
+    let mut message = alloc::vec![0u8; length];
+    // Never None: it fits, and describe makes only kinds a record takes.
+    Rights::encode(&entries, bytes, &mut message).ok_or(EINVAL)?;
+    drop(entries);
+    let handles: alloc::vec::Vec<Handle> = described.iter().map(|described| described.handle.handle()).collect();
+    let channel = pair.end.channel.0;
+    let unless = crate::interrupt::Unless::restartable();
+    loop {
+        match taaj::send(channel, &message, &handles) {
+            Ok(()) => {
+                // They went with the message: no longer this program's.
+                for described in described {
+                    described.handle.release();
+                }
+                return Ok(bytes.len());
+            }
+            Err(Error::QueueFull) if dont_wait => return Err(EAGAIN),
+            Err(Error::QueueFull) => {
+                if unless.wait(&[[channel, abi::wait::WRITABLE]], None) == Err(Error::Interrupted) {
+                    return Err(EINTR);
+                }
+            }
+            Err(Error::PeerClosed) => return Err(EPIPE),
+            Err(Error::InvalidArgument) => return Err(EINVAL),
+            Err(Error::OutOfMemory) => return Err(ENOBUFS),
+            Err(_) => return Err(EIO),
+        }
+    }
+}
+
+/// `__taaj_recvmsg(fd, buffer, count, flags, address, length, fds, room,
+/// received, said)` (for unix.c's recvmsg, which spreads the bytes over
+/// the iovecs and writes the control data; webkit-1, design webkit.md
+/// §10): what recvfrom gives - into `buffer`, at most `count` bytes - and
+/// on a SOCK_SEQPACKET pair's end one record's descriptors too, numbered
+/// into `fds` (at most `room`: what the control buffer holds), how many
+/// in `received`; MSG_TRUNC and MSG_CTRUNC in `said`.
+///
+/// Flags: MSG_DONTWAIT; MSG_NOSIGNAL (nothing on a receive, as on
+/// Linux); MSG_CMSG_CLOEXEC - the descriptors are close-on-exec, marked
+/// so under the same hold of the table that numbers them, so a
+/// posix_spawn on another thread never hands one on before. Any other
+/// flag: EOPNOTSUPP, as recvfrom.
+///
+/// The descriptors take the lowest free numbers. Those that do not fit
+/// - in `room`, or in the table (OPEN_MAX: Linux's rule for a full
+/// table too) - are closed, as are those the record's entries could not
+/// give (`passing::Adopted`), and MSG_CTRUNC says so. Its data longer
+/// than `count`: the rest dropped, MSG_TRUNC. A record whose head is not
+/// sound: EBADMSG, dropped. This program's handle table too full for
+/// the record's handles: EMFILE, and the record stays to be read again
+/// (`Reader::read_record`).
+///
+/// # Safety
+/// `buffer` points to `count` writable bytes; `address` and `length` as
+/// recvfrom's; `fds` to `room` writable ints; `received` and `said` are
+/// writable.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_recvmsg(
+    fd: c_int,
+    buffer: *mut c_void,
+    count: usize,
+    flags: c_int,
+    address: *mut c_void,
+    length: *mut c_uint,
+    fds: *mut c_int,
+    room: usize,
+    received: *mut usize,
+    said: *mut c_int,
+) -> isize {
+    // SAFETY: the caller's promise.
+    unsafe {
+        received.write(0);
+        said.write(0);
+    }
+    if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_CMSG_CLOEXEC) != 0 {
+        return fail(EOPNOTSUPP);
+    }
+    if buffer.is_null() && count > 0 {
+        return fail(EFAULT);
+    }
+    let socket = match socket_of(fd) {
+        Ok(socket) => socket,
+        Err(code) => return fail(code),
+    };
+    let Some(pair) = pair_of(&socket) else {
+        drop(socket);
+        // SAFETY: the caller's promise, passed on.
+        return unsafe { recvfrom(fd, buffer, count, flags & MSG_DONTWAIT, address, length) };
+    };
+    // Its peer has no name (recvfrom's rule).
+    if !length.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { length.write(0) };
+    }
+    // SAFETY: the caller's promise of `count` bytes.
+    let out = if count == 0 { &mut [][..] } else { unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) } };
+    let dont_wait = pair.nonblocking || flags & MSG_DONTWAIT != 0;
+    if !pair.seq {
+        // A stream carries no descriptors: a raw send's are closed.
+        return pair_read(&pair.end, out, dont_wait).map_or_else(fail, |count| count as isize);
+    }
+    let mut adopted = crate::passing::Adopted::new();
+    let record = match pair.end.read_record(out, dont_wait, Some(&mut adopted)) {
+        Ok(record) => record,
+        Err(code) => return fail(code),
+    };
+    let room = room.min(abi::descriptors::SET_MAX);
+    let cloexec = flags & MSG_CMSG_CLOEXEC != 0;
+    let mut numbers = [0 as c_int; abi::descriptors::SET_MAX];
+    let given = with(|state| {
+        let mut given = 0;
+        for open in adopted.opens.iter_mut().filter(|open| open.is_some()) {
+            if given == room {
+                break;
+            }
+            let Some(slot) = state.free_slot() else { break };
+            state.table[slot] = open.take();
+            state.set_cloexec(slot, cloexec);
+            numbers[given] = slot as c_int;
+            given += 1;
+        }
+        given
+    });
+    // Any not given is closed with `adopted`, the table's lock let go.
+    let cut = adopted.refused || adopted.opens.iter().any(Option::is_some);
+    drop(adopted);
+    // SAFETY: the caller's promise of `room` ints, and the two words.
+    unsafe {
+        if given > 0 {
+            core::ptr::copy_nonoverlapping(numbers.as_ptr(), fds, given);
+        }
+        received.write(given);
+        said.write(if record.truncated { MSG_TRUNC } else { 0 } | if cut { MSG_CTRUNC } else { 0 });
+    }
+    record.length as isize
+}
+
 /// `shutdown(fd, how)`: SHUT_WR (or SHUT_RDWR) - nothing more will be
 /// written; the other side reads to the end. SHUT_RD changes nothing
 /// here: what arrives is kept until it is read or the socket closed.
@@ -1971,4 +2230,127 @@ pub unsafe extern "C" fn socketpair(domain: c_int, kind: c_int, protocol: c_int,
             fail(EMFILE)
         }
     }
+}
+
+/// For tests only (clib's pass checks, webkit-1, design webkit.md §10):
+/// `length` bytes at `bytes` sent as one message, as they are and never
+/// waiting, on the channel of the socket pair's end `fd`, with `count`
+/// handles (at most SET_MAX) - records a library never makes, to see a
+/// receiver refuse them. Handle i is: for `sources[i]` a descriptor, a
+/// copy of its own handle (a pair's or a pipe's channel, a sized memory
+/// object) with exactly `rights[i]` (taaj's rights bits); for -1, a new
+/// plain memory object of a page; for -2, a new memory object of a page
+/// filled by a pager, its pager gone at once. 0 if sent; -1 with EBADF,
+/// EINVAL (no such source, too many) or the send's errno (EAGAIN,
+/// EPIPE, EIO) - and the copies closed.
+///
+/// # Safety
+/// `bytes` points to `length` readable bytes; `sources` and `rights` to
+/// `count` ints each.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_test_send_raw(fd: c_int, bytes: *const u8, length: usize, sources: *const c_int, rights: *const c_uint, count: usize) -> c_int {
+    use crate::passing::Copied;
+    if count > abi::descriptors::SET_MAX {
+        return fail(EINVAL);
+    }
+    // SAFETY: the caller's promise.
+    let (bytes, sources, rights) = unsafe {
+        (
+            core::slice::from_raw_parts(bytes, length),
+            if count == 0 { &[][..] } else { core::slice::from_raw_parts(sources, count) },
+            if count == 0 { &[][..] } else { core::slice::from_raw_parts(rights, count) },
+        )
+    };
+    let pair = match socket_of(fd).map(|socket| pair_of(&socket)) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return fail(EINVAL),
+        Err(code) => return fail(code),
+    };
+    let page = taaj::page_size();
+    let mut copies: alloc::vec::Vec<Copied> = alloc::vec::Vec::new();
+    for (&source, &right) in sources.iter().zip(rights) {
+        // A new object, as a copy with exactly `right`.
+        let restricted = |object: Result<Handle, c_int>| {
+            object.and_then(|object| {
+                let copy = taaj::duplicate(object, right).map_err(|_| EINVAL);
+                let _ = taaj::close(object);
+                copy
+            })
+        };
+        let made = match source {
+            -1 => restricted(taaj::memory_create(page).map_err(|_| ENOMEM)),
+            -2 => restricted(taaj::channel_create().map_err(|_| EMFILE).and_then(|(pager, other)| {
+                let object = taaj::memory_paged(page, pager, 0, false).map_err(|_| ENOMEM);
+                let _ = taaj::close(pager);
+                let _ = taaj::close(other);
+                object
+            })),
+            _ => {
+                let open = with(|state| usize::try_from(source).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref).cloned());
+                let handle = match &open {
+                    Some(Open::Socket(socket)) => pair_of(socket).map(|pair| pair.end.channel.0),
+                    Some(Open::PipeRead(end)) => Some(end.channel.0),
+                    Some(Open::PipeWrite(end)) => Some(end.channel.0),
+                    Some(Open::Shm(shm)) => shm.lock().object,
+                    _ => None,
+                };
+                // `open` holds the handle open while it is copied.
+                match handle {
+                    Some(handle) => taaj::duplicate(handle, right).map_err(|_| EINVAL),
+                    None => Err(if open.is_none() { EBADF } else { EINVAL }),
+                }
+            }
+        };
+        match made {
+            Ok(handle) => copies.push(crate::passing::copied(handle)),
+            Err(code) => return fail(code),
+        }
+    }
+    let handles: alloc::vec::Vec<Handle> = copies.iter().map(Copied::handle).collect();
+    match taaj::send(pair.end.channel.0, bytes, &handles) {
+        Ok(()) => {
+            for copy in copies {
+                copy.release();
+            }
+            0
+        }
+        Err(Error::QueueFull) => fail(EAGAIN),
+        Err(Error::PeerClosed) => fail(EPIPE),
+        Err(_) => fail(EIO),
+    }
+}
+
+/// For tests only (clib's pass checks, webkit-1): `leave` 1 or more
+/// fills this program's handle table up to `leave - 1` free handles
+/// with copies of a memory object, kept here, and says how many it made;
+/// 0 closes them all, and says how many it closed. So a receive meets a
+/// full table (EMFILE, the record kept) without a thousand descriptors.
+#[no_mangle]
+pub extern "C" fn __taaj_test_fill_handles(leave: c_int) -> c_int {
+    static FILLED: taaj::sync::Mutex<alloc::vec::Vec<Handle>> = taaj::sync::Mutex::new(alloc::vec::Vec::new());
+    let mut filled = FILLED.lock();
+    if leave <= 0 {
+        let closed = filled.len();
+        for handle in filled.drain(..) {
+            let _ = taaj::close(handle);
+        }
+        return closed as c_int;
+    }
+    let Ok(object) = taaj::memory_create(taaj::page_size()) else { return fail(ENOMEM) };
+    filled.push(object);
+    // Room for the copies' numbers first: no allocation once full.
+    filled.reserve(abi::HANDLES_MAX);
+    let mut made = 1;
+    while let Ok(copy) = taaj::duplicate(object, taaj::rights::READ) {
+        filled.push(copy);
+        made += 1;
+    }
+    // Full: as many given back as were asked to be left, less one.
+    for _ in 1..leave {
+        if let Some(handle) = filled.pop() {
+            let _ = taaj::close(handle);
+            made -= 1;
+        }
+    }
+    made
 }

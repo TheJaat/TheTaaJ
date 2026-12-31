@@ -403,3 +403,60 @@ pub unsafe extern "C" fn __taaj_shm_object(fd: c_int, handle: *mut u64, size: *m
 pub extern "C" fn __taaj_shm_map(handle: u64, writable: c_int) -> *mut core::ffi::c_void {
     taaj::memory_map(handle, writable != 0).map_or(core::ptr::null_mut(), |start| start.cast())
 }
+
+/// `taaj_shm_readonly(fd)` (sys/mman.h, TheTaaJ's own; webkit-1, design
+/// webkit.md §10): a new descriptor of `fd`'s object that can only read
+/// - its own copy of the object with READ alone (and DUPLICATE and
+/// TRANSFER, to be handed on), so no program it reaches can map it
+/// writable: rights only shrink. The same name and id (fstat's st_ino),
+/// size and mode. Close-on-exec: it is made to be sent (WebKit's
+/// `SharedMemory::createHandle(Protection::ReadOnly)`), and a program
+/// started meanwhile must not get it; the lowest free number. EBADF if
+/// `fd` is not open; EINVAL if it is no shared memory object, or not yet
+/// sized (no object to copy) - or the file service's reason for a named
+/// one it could not give; EMFILE with the table (or the handles) full.
+#[no_mangle]
+pub extern "C" fn taaj_shm_readonly(fd: c_int) -> c_int {
+    use taaj::rights::{DUPLICATE, READ, TRANSFER};
+    let found = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
+        Some(Open::Shm(shm)) => Ok(shm.clone()),
+        Some(_) => Err(EINVAL),
+        None => Err(EBADF),
+    });
+    let shm = match found {
+        Ok(shm) => shm,
+        Err(code) => return fail(code),
+    };
+    // With only the object's own lock held: a named one not sized here
+    // may ask the file service.
+    let made = {
+        let mut shm = shm.lock();
+        object(&mut shm).map_err(|code| if code == ENXIO { EINVAL } else { code }).and_then(|object| {
+            taaj::duplicate(object, READ | DUPLICATE | TRANSFER).map_err(|error| match error {
+                taaj::Error::TooManyHandles => EMFILE,
+                taaj::Error::OutOfMemory => ENOMEM,
+                _ => EIO,
+            })
+        }).map(|copy| ShmObject { name: shm.name.clone(), writes: false, id: shm.id, object: Some(copy), size: shm.size, mode: shm.mode })
+    };
+    let open = match made {
+        Ok(object) => Open::Shm(shared(object)),
+        Err(code) => return fail(code),
+    };
+    let placed = with(|state| match state.free_slot() {
+        Some(slot) => {
+            state.table[slot] = Some(open);
+            state.set_cloexec(slot, true);
+            Ok(slot as c_int)
+        }
+        // Closed once the table's lock is let go.
+        None => Err(open),
+    });
+    match placed {
+        Ok(fd) => fd,
+        Err(open) => {
+            drop(open);
+            fail(EMFILE)
+        }
+    }
+}

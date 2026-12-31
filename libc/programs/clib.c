@@ -4639,7 +4639,7 @@ static void for_cmake(void)
     second->cmsg_len = CMSG_LEN(sizeof(int));
     check(CMSG_NXTHDR(&message, second) == NULL, "CMSG_NXTHDR after the last: NULL");
     errno = 0;
-    check(sendmsg(-1, &message, 0) == -1 && errno == EOPNOTSUPP, "sendmsg with control data: EOPNOTSUPP");
+    check(sendmsg(-1, &message, 0) == -1 && errno == EBADF, "sendmsg with control data on no descriptor: EBADF (webkit-1: it carries descriptors now)");
 }
 
 /* ---- socketpair (k264-4) ---- */
@@ -6682,6 +6682,808 @@ static void passing_spawn(void)
     passing_round(self, 1);
 }
 
+/* webkit-1 (design webkit.md §10): descriptors sent over a
+ * SOCK_SEQPACKET pair with sendmsg's SCM_RIGHTS. */
+
+/* libc's hooks for these checks (libc/src/sockets.rs): a message sent
+ * as it is, with handles made from descriptors (-1 a plain memory
+ * object, -2 a pager's), each with exactly its rights; and the handle
+ * table filled to leave - 1 free handles (0: given back). */
+int __taaj_test_send_raw(int fd, const void *bytes, size_t length, const int *sources, const unsigned *rights, size_t count);
+int __taaj_test_fill_handles(int leave);
+
+/* taaj's rights bits, as a raw send gives them. */
+enum { R_SEND = 1, R_RECEIVE = 2, R_DUPLICATE = 4, R_TRANSFER = 8, R_READ = 16, R_WRITE = 32 };
+#define R_PAIR (R_SEND | R_RECEIVE | R_DUPLICATE | R_TRANSFER)
+#define R_SHM (R_READ | R_WRITE | R_DUPLICATE | R_TRANSFER)
+
+/* sendmsg of `length` bytes with `count` descriptors (up to 16) as one
+ * SCM_RIGHTS message. */
+static ssize_t send_fds(int socket, const char *data, size_t length, const int *fds, int count, int flags)
+{
+    struct iovec part = {(void *)data, length};
+    union {
+        struct cmsghdr header;
+        char bytes[CMSG_SPACE(16 * sizeof(int))];
+    } control;
+    memset(&control, 0, sizeof control);
+    struct msghdr message;
+    memset(&message, 0, sizeof message);
+    message.msg_iov = &part;
+    message.msg_iovlen = 1;
+    if (count > 0) {
+        message.msg_control = control.bytes;
+        message.msg_controllen = CMSG_SPACE(count * sizeof(int));
+        struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN(count * sizeof(int));
+        memcpy(CMSG_DATA(header), fds, count * sizeof(int));
+    }
+    return sendmsg(socket, &message, flags);
+}
+
+/* recvmsg into data[size] with a control buffer of CMSG_LEN(room ints)
+ * (none for 0): the descriptors in fds and *count, msg_flags in *flags. */
+static ssize_t recv_fds(int socket, char *data, size_t size, int *fds, int room, int *count, int *flags, int recv_flags)
+{
+    struct iovec part = {data, size};
+    union {
+        struct cmsghdr header;
+        char bytes[CMSG_SPACE(8 * sizeof(int))];
+    } control;
+    memset(&control, 0, sizeof control);
+    struct msghdr message;
+    memset(&message, 0, sizeof message);
+    message.msg_iov = &part;
+    message.msg_iovlen = 1;
+    if (room > 0) {
+        message.msg_control = control.bytes;
+        message.msg_controllen = CMSG_LEN(room * sizeof(int));
+    }
+    message.msg_flags = -1;
+    ssize_t got = recvmsg(socket, &message, recv_flags);
+    *count = 0;
+    *flags = message.msg_flags;
+    if (got >= 0)
+        for (struct cmsghdr *header = CMSG_FIRSTHDR(&message); header; header = CMSG_NXTHDR(&message, header))
+            if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS) {
+                int here = (int)((header->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+                memcpy(fds + *count, CMSG_DATA(header), here * sizeof(int));
+                *count += here;
+            }
+    return got;
+}
+
+/* Whether the other end of `end`'s pair is closed everywhere - in this
+ * program, in any message, in any program: a recv that does not wait
+ * sees the end. The probe for a handle left behind (the kernel counts
+ * no handles a program could ask about). */
+static int ended(int end)
+{
+    char byte;
+    return recv(end, &byte, 1, MSG_DONTWAIT) == 0;
+}
+
+/* A fresh SOCK_SEQPACKET pair for a probe: ends[1] is sent, ends[0]
+ * kept to see it gone. */
+static int probe_pair(int ends[2])
+{
+    return socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends) == 0;
+}
+
+/* A crafted record (a raw send) carrying a probe pair's end with
+ * `rights`: whether the receiver took the data `want` (length bytes,
+ * or none for -1: the record is no data, or refused whole with
+ * `error`), gave no descriptor and said `flags`, and left no copy of
+ * the end. */
+static int crafted(int ends[2], const unsigned char *record, size_t length, unsigned rights, const char *want, int error, int want_flags)
+{
+    int probe[2];
+    if (!probe_pair(probe))
+        return 0;
+    int sources[1] = {probe[1]};
+    unsigned right[1] = {rights};
+    int sent = __taaj_test_send_raw(ends[0], record, length, sources, right, 1) == 0;
+    close(probe[1]);
+    char data[64] = {0};
+    int fds[8], count = -1, flags = 0;
+    errno = 0;
+    ssize_t got = recv_fds(ends[1], data, sizeof data, fds, 8, &count, &flags, MSG_DONTWAIT);
+    int ok = sent && count == 0;
+    if (want == NULL)
+        ok = ok && got == -1 && errno == error;
+    else
+        ok = ok && got == (ssize_t)strlen(want) && memcmp(data, want, strlen(want)) == 0 && flags == want_flags;
+    ok = ok && ended(probe[0]);
+    close(probe[0]);
+    for (int n = 0; n < count; n++)
+        close(fds[n]);
+    return ok;
+}
+
+/* Two threads receiving on one end (passing_rights): each record's
+ * descriptor is a memory object holding the number its data says. */
+struct rights_reader {
+    int end;
+    int records;
+    int wrong;
+};
+
+static void *rights_reader(void *argument)
+{
+    struct rights_reader *reader = argument;
+    long page = getpagesize();
+    for (int n = 0; n < reader->records; n++) {
+        char data[16] = {0};
+        int fds[8], count = 0, flags = 0;
+        ssize_t got = recv_fds(reader->end, data, sizeof data - 1, fds, 8, &count, &flags, 0);
+        int *seen = got > 0 && count == 1 ? mmap(NULL, (size_t)page, PROT_READ, MAP_SHARED, fds[0], 0) : MAP_FAILED;
+        if (seen == MAP_FAILED || *seen != atoi(data) || flags != 0)
+            reader->wrong++;
+        if (seen != MAP_FAILED)
+            munmap(seen, (size_t)page);
+        for (int k = 0; k < count; k++)
+            close(fds[k]);
+    }
+    return NULL;
+}
+
+/* A sized memory object holding `number` at its start: its descriptor. */
+static int numbered_object(int number)
+{
+    long page = getpagesize();
+    int fd = memfd_create("numbered", MFD_CLOEXEC);
+    int *at = fd >= 0 && ftruncate(fd, page) == 0 ? mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    if (at == MAP_FAILED) {
+        if (fd >= 0)
+            close(fd);
+        return -1;
+    }
+    *at = number;
+    munmap(at, (size_t)page);
+    return fd;
+}
+
+static void passing_rights(void)
+{
+    long page = getpagesize();
+    int p[2] = {-1, -1}, q[2] = {-1, -1}, pp[2] = {-1, -1};
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, p) == 0, "rights: a SOCK_SEQPACKET pair");
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, q) == 0 && pipe(pp) == 0, "rights: another pair, and a pipe");
+    int memory = memfd_create("rights", MFD_CLOEXEC);
+    char *shared = memory >= 0 && ftruncate(memory, page) == 0 ? mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, memory, 0) : MAP_FAILED;
+    check(shared != MAP_FAILED, "rights: a memory object sized and mapped");
+    if (p[0] < 0 || q[0] < 0 || pp[0] < 0 || shared == MAP_FAILED)
+        return;
+    strcpy(shared, "sent");
+    fcntl(q[1], F_SETFL, O_NONBLOCK);
+
+    /* Every kind that travels, received with MSG_CMSG_CLOEXEC, used. */
+    int sent[3] = {pp[0], q[1], memory};
+    check(send_fds(p[0], "hello", 5, sent, 3, 0) == 5, "rights: a pipe's end, a pair's end and an object sent with 5 bytes");
+    char data[64] = {0};
+    struct iovec part = {data, sizeof data};
+    union {
+        struct cmsghdr header;
+        char bytes[CMSG_SPACE(8 * sizeof(int))];
+    } control;
+    struct msghdr message;
+    memset(&message, 0, sizeof message);
+    message.msg_iov = &part;
+    message.msg_iovlen = 1;
+    message.msg_control = control.bytes;
+    message.msg_controllen = sizeof control.bytes;
+    ssize_t got = recvmsg(p[1], &message, MSG_CMSG_CLOEXEC);
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    int fds[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    int whole = got == 5 && memcmp(data, "hello", 5) == 0 && message.msg_flags == 0 && message.msg_controllen == CMSG_SPACE(3 * sizeof(int)) &&
+                header != NULL && header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS && header->cmsg_len == CMSG_LEN(3 * sizeof(int)) &&
+                CMSG_NXTHDR(&message, header) == NULL;
+    if (whole)
+        memcpy(fds, CMSG_DATA(header), 3 * sizeof(int));
+    check(whole, "rights: the 5 bytes and one SCM_RIGHTS message of 3 descriptors received");
+    int cloexec = 1;
+    for (int n = 0; n < 3; n++)
+        cloexec &= fds[n] >= 0 && (fcntl(fds[n], F_GETFD) & FD_CLOEXEC) != 0;
+    check(cloexec, "rights: MSG_CMSG_CLOEXEC made all three close-on-exec");
+    char got_bytes[8] = {0};
+    check(write(pp[1], "pipe", 4) == 4 && read(fds[0], got_bytes, sizeof got_bytes) == 4 && memcmp(got_bytes, "pipe", 4) == 0, "rights: the pipe's end received reads the pipe");
+    memset(got_bytes, 0, sizeof got_bytes);
+    check((fcntl(fds[1], F_GETFL) & O_NONBLOCK) && send(fds[1], "pair", 4, 0) == 4 && recv(q[0], got_bytes, sizeof got_bytes, 0) == 4 &&
+              memcmp(got_bytes, "pair", 4) == 0,
+          "rights: the pair's end received writes to its peer, non-blocking as it was sent");
+    struct stat st;
+    char *seen = fstat(fds[2], &st) == 0 && st.st_size == page ? mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, fds[2], 0) : MAP_FAILED;
+    check(seen != MAP_FAILED && strcmp(seen, "sent") == 0, "rights: the object received, its size the object's, mapped: the same bytes");
+    if (seen != MAP_FAILED) {
+        strcpy(seen + 100, "back");
+        munmap(seen, (size_t)page);
+    }
+    check(strcmp(shared + 100, "back") == 0, "rights: what was written through it is seen here");
+    /* The copy holds the pair: ours closed, it still writes; closed
+     * too, the peer sees the end - nothing else holds one. */
+    close(q[1]);
+    q[1] = -1;
+    check(send(fds[1], "still", 5, 0) == 5 && recv(q[0], got_bytes, sizeof got_bytes, 0) == 5, "rights: the end received outlives the one sent");
+    close(fds[1]);
+    check(ended(q[0]), "rights: and once closed, the pair ended - no copy left anywhere");
+    close(fds[0]);
+    close(fds[2]);
+    /* Without MSG_CMSG_CLOEXEC: not close-on-exec. */
+    int count = 0, flags = 0;
+    check(send_fds(p[0], "x", 1, &memory, 1, 0) == 1 && recv_fds(p[1], data, sizeof data, fds, 8, &count, &flags, 0) == 1 && count == 1 &&
+              !(fcntl(fds[0], F_GETFD) & FD_CLOEXEC),
+          "rights: without MSG_CMSG_CLOEXEC a descriptor received is not close-on-exec");
+    if (count == 1)
+        close(fds[0]);
+
+    /* A file from a peer is refused: its data comes, MSG_CTRUNC. */
+    int file = open("/tmp/clib-rights.txt", O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    check(file >= 0 && write(file, "file", 4) == 4, "rights: a file");
+    check(file >= 0 && send_fds(p[0], "f", 1, &file, 1, 0) == 1 && recv_fds(p[1], data, sizeof data, fds, 8, &count, &flags, 0) == 1 && count == 0 &&
+              flags == MSG_CTRUNC,
+          "rights: a file from a peer refused - its data given, MSG_CTRUNC");
+
+    /* The sender's refusals; a probe pair's end goes first in each, so a
+     * copy made and not closed would be seen. */
+    int probe[2], nine[9];
+    for (int n = 0; n < 9; n++)
+        nine[n] = memory;
+    errno = 0;
+    check(send_fds(p[0], "9", 1, nine, 9, 0) == -1 && errno == ETOOMANYREFS, "rights: 9 descriptors: ETOOMANYREFS");
+    int stream[2] = {-1, -1};
+    errno = 0;
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, stream) == 0 && send_fds(stream[0], "s", 1, &memory, 1, 0) == -1 && errno == EOPNOTSUPP,
+          "rights: on a SOCK_STREAM pair: EOPNOTSUPP");
+    int tcp = socket(AF_INET, SOCK_STREAM, 0);
+    errno = 0;
+    check(tcp < 0 || (send_fds(tcp, "t", 1, &memory, 1, 0) == -1 && errno == EOPNOTSUPP), "rights: on a TCP socket: EOPNOTSUPP");
+    errno = 0;
+    check(tcp < 0 || (send_fds(p[0], "t", 1, &tcp, 1, 0) == -1 && errno == EOPNOTSUPP), "rights: a TCP socket sent: EOPNOTSUPP");
+    int unsized = memfd_create("unsized", MFD_CLOEXEC);
+    int unnamed = socket(AF_UNIX, SOCK_STREAM, 0);
+    int refusals[][2] = {{unnamed, EOPNOTSUPP}, {unsized, EINVAL}, {p[0], EINVAL}, {p[1], EINVAL}};
+    int refused = 0;
+    for (size_t n = 0; n < sizeof refusals / sizeof refusals[0]; n++) {
+        if (!probe_pair(probe))
+            continue;
+        int two[2] = {probe[1], refusals[n][0]};
+        errno = 0;
+        int said = send_fds(p[0], "r", 1, two, 2, 0) == -1 ? errno : 0;
+        close(probe[1]);
+        if (said == refusals[n][1] && ended(probe[0]))
+            refused++;
+        else
+            printf("clib: rights refusal %d said %d\n", (int)n, said);
+        close(probe[0]);
+    }
+    check(refused == 4, "rights: an unnamed AF_UNIX socket (EOPNOTSUPP), an object not sized, a pair's end over its own pair (EINVAL) - the copies made closed");
+    int closed = dup(memory);
+    close(closed);
+    errno = 0;
+    check(send_fds(p[0], "b", 1, &closed, 1, 0) == -1 && errno == EBADF, "rights: a descriptor not open: EBADF");
+    /* Control data not well formed: EINVAL. */
+    union {
+        struct cmsghdr header;
+        char bytes[CMSG_SPACE(sizeof(int))];
+    } bad;
+    int bad_said = 0;
+    for (int kind = 0; kind < 3; kind++) {
+        memset(&bad, 0, sizeof bad);
+        bad.header.cmsg_level = kind == 0 ? SOL_SOCKET + 1 : SOL_SOCKET;
+        bad.header.cmsg_type = kind == 1 ? SCM_RIGHTS + 1 : SCM_RIGHTS;
+        bad.header.cmsg_len = kind == 2 ? sizeof bad.bytes + 1 : CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(&bad.header), &memory, sizeof(int));
+        struct iovec one = {"c", 1};
+        struct msghdr bad_message;
+        memset(&bad_message, 0, sizeof bad_message);
+        bad_message.msg_iov = &one;
+        bad_message.msg_iovlen = 1;
+        bad_message.msg_control = bad.bytes;
+        bad_message.msg_controllen = sizeof bad.bytes;
+        errno = 0;
+        bad_said += sendmsg(p[0], &bad_message, 0) == -1 && errno == EINVAL;
+    }
+    check(bad_said == 3, "rights: control data of another level, another type, or longer than the buffer: EINVAL");
+    /* On any other socket, control data well formed or not: EOPNOTSUPP. */
+    memset(&bad, 0, sizeof bad);
+    bad.header.cmsg_level = SOL_SOCKET + 1;
+    bad.header.cmsg_len = CMSG_LEN(sizeof(int));
+    struct iovec bad_one = {"c", 1};
+    struct msghdr bad_stream;
+    memset(&bad_stream, 0, sizeof bad_stream);
+    bad_stream.msg_iov = &bad_one;
+    bad_stream.msg_iovlen = 1;
+    bad_stream.msg_control = bad.bytes;
+    bad_stream.msg_controllen = sizeof bad.bytes;
+    errno = 0;
+    check(stream[0] >= 0 && sendmsg(stream[0], &bad_stream, 0) == -1 && errno == EOPNOTSUPP, "rights: control data not well formed on a SOCK_STREAM pair: EOPNOTSUPP");
+    /* taaj_shm_readonly's refusals. */
+    errno = 0;
+    int ro_bad = taaj_shm_readonly(closed) == -1 && errno == EBADF;
+    errno = 0;
+    ro_bad += taaj_shm_readonly(p[0]) == -1 && errno == EINVAL;
+    errno = 0;
+    ro_bad += taaj_shm_readonly(unsized) == -1 && errno == EINVAL;
+    check(ro_bad == 3, "rights: taaj_shm_readonly of no descriptor (EBADF), of a socket, of an object not sized (EINVAL)");
+    int ro = taaj_shm_readonly(memory);
+    errno = 0;
+    check(ro >= 0 && ftruncate(ro, page) == -1 && errno == EINVAL && fstat(ro, &st) == 0 && st.st_size == page, "rights: a read-only copy cannot be sized, and says the object's size");
+    count = 0;
+    check(ro >= 0 && send_fds(p[0], "r", 1, &ro, 1, 0) == 1 && recv_fds(p[1], data, sizeof data, fds, 8, &count, &flags, 0) == 1 && count == 1 &&
+              (fcntl(fds[0], F_GETFL) & O_ACCMODE) == O_RDONLY && mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0) == MAP_FAILED,
+          "rights: a read-only copy received is read-only: rights only shrink");
+    for (int n = 0; n < count; n++)
+        close(fds[n]);
+    /* Its object itself has no WRITE: a copy with WRITE is refused. */
+    int ro_source[1] = {ro};
+    unsigned ro_rights[1] = {R_SHM};
+    errno = 0;
+    check(ro >= 0 && __taaj_test_send_raw(p[0], "x", 1, ro_source, ro_rights, 1) == -1 && errno == EINVAL, "rights: a read-only copy's object cannot be copied with WRITE");
+    if (ro >= 0)
+        close(ro);
+    /* Past one message: EMSGSIZE. */
+    static char big[16380];
+    errno = 0;
+    check(send_fds(p[0], big, sizeof big, &memory, 1, 0) == -1 && errno == EMSGSIZE, "rights: past one message: EMSGSIZE");
+    /* A channel's end that would close a cycle: EINVAL. Y's end in X's
+     * queue; then X's end sent over Y. */
+    int x[2] = {-1, -1}, y[2] = {-1, -1};
+    int cycle = socketpair(AF_UNIX, SOCK_SEQPACKET, 0, x) == 0 && socketpair(AF_UNIX, SOCK_SEQPACKET, 0, y) == 0 && send_fds(x[0], "y", 1, &y[1], 1, 0) == 1;
+    errno = 0;
+    check(cycle && send_fds(y[0], "x", 1, &x[1], 1, 0) == -1 && errno == EINVAL, "rights: an end that would close a cycle: EINVAL");
+    if (cycle && recv_fds(x[1], data, sizeof data, fds, 8, &count, &flags, MSG_DONTWAIT) == 1)
+        for (int n = 0; n < count; n++)
+            close(fds[n]);
+    /* The peer gone: EPIPE (MSG_NOSIGNAL: no SIGPIPE), the copy closed. */
+    int gone[2] = {-1, -1};
+    int piped = socketpair(AF_UNIX, SOCK_SEQPACKET, 0, gone) == 0 && probe_pair(probe);
+    if (piped)
+        close(gone[1]);
+    errno = 0;
+    check(piped && send_fds(gone[0], "e", 1, &probe[1], 1, MSG_NOSIGNAL) == -1 && errno == EPIPE && close(probe[1]) == 0 && ended(probe[0]),
+          "rights: the peer gone: EPIPE, the copy closed");
+    if (piped) {
+        close(probe[0]);
+        close(gone[0]);
+    }
+    /* The queue full: EAGAIN with MSG_DONTWAIT, the copy closed. */
+    int full[2] = {-1, -1};
+    int filled = socketpair(AF_UNIX, SOCK_SEQPACKET, 0, full) == 0 && probe_pair(probe);
+    while (filled && send(full[0], "q", 1, MSG_DONTWAIT) == 1)
+        ;
+    errno = 0;
+    check(filled && send_fds(full[0], "a", 1, &probe[1], 1, MSG_DONTWAIT) == -1 && errno == EAGAIN && close(probe[1]) == 0 && ended(probe[0]),
+          "rights: the queue full, MSG_DONTWAIT: EAGAIN, the copy closed");
+    if (filled) {
+        close(probe[0]);
+        close(full[0]);
+        close(full[1]);
+    }
+    /* A named SOCK_SEQPACKET connection carries them; its ends travel
+     * not. */
+    const char *path = "/tmp/clib-rights.sock";
+    unlink(path);
+    struct sockaddr_un address;
+    socklen_t address_length = unix_address(&address, path);
+    int listener = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    int named = listener >= 0 && bind(listener, (struct sockaddr *)&address, address_length) == 0 && listen(listener, 1) == 0;
+    int connected = named ? unix_connect(path, SOCK_SEQPACKET) : -1;
+    int accepted = connected >= 0 ? accept(listener, NULL, NULL) : -1;
+    check(accepted >= 0 && send_fds(connected, "n", 1, &memory, 1, 0) == 1 && recv_fds(accepted, data, sizeof data, fds, 8, &count, &flags, 0) == 1 &&
+              count == 1 && flags == 0,
+          "rights: a named SOCK_SEQPACKET connection carries a descriptor");
+    if (accepted >= 0 && count == 1)
+        close(fds[0]);
+    errno = 0;
+    check(accepted >= 0 && send_fds(p[0], "c", 1, &accepted, 1, 0) == -1 && errno == EOPNOTSUPP, "rights: a named connection's end: EOPNOTSUPP");
+
+    /* Crafted records (a raw send), each with a probe pair's end. */
+    static const unsigned char bad_count[] = {0x52, 2, 3, 0, 3, 0, 0, 6, 1, 0, 6, 1};
+    static const unsigned char overrun[] = {0x52, 1, 50, 0, 0, 6, 1};
+    static const unsigned char mount[] = {0x52, 1, 4, 0, 0, 4, '/', 'x', 'm'};
+    static const unsigned char mask[] = {0x52, 1, 4, 0, 0, 5, 0x12, 0, 'k'};
+    static const unsigned char as_shm[] = {0x52, 1, 7, 0, 0, 7, 0, 0x80, 1, 0, 0, 's'};
+    static const unsigned char unknown_flag[] = {0x52, 1, 3, 0, 0, 6, 8, 'u'};
+    static const unsigned char pair_entry[] = {0x52, 1, 3, 0, 0, 6, 1, 'p'};
+    static const unsigned char data_record[] = {2, 'd'};
+    static const unsigned char read_entry[] = {0x52, 1, 2, 0, 0, 2, 'w'};
+    static const unsigned char other_kind[] = {0x99, 'z'};
+    check(crafted(p, bad_count, sizeof bad_count, R_PAIR, NULL, EBADMSG, 0), "rights: a record counting 2 with 1 handle: EBADMSG, the handle closed");
+    check(crafted(p, overrun, sizeof overrun, R_PAIR, NULL, EBADMSG, 0), "rights: lengths past the record: EBADMSG, the handle closed");
+    check(send(p[0], "next", 4, 0) == 4 && recv(p[1], data, sizeof data, MSG_DONTWAIT) == 4 && memcmp(data, "next", 4) == 0, "rights: the record after a bad one is read");
+    check(crafted(p, mount, sizeof mount, R_PAIR, "m", 0, MSG_CTRUNC), "rights: a MOUNT entry refused, MSG_CTRUNC, the data given");
+    check(crafted(p, mask, sizeof mask, R_PAIR, "k", 0, MSG_CTRUNC), "rights: a MASK entry refused");
+    check(crafted(p, as_shm, sizeof as_shm, R_PAIR, "s", 0, MSG_CTRUNC), "rights: a channel claimed as SHM refused");
+    check(crafted(p, unknown_flag, sizeof unknown_flag, R_PAIR, "u", 0, MSG_CTRUNC), "rights: a PAIR with an unknown flag bit refused");
+    check(crafted(p, pair_entry, sizeof pair_entry, R_SEND | R_RECEIVE | R_TRANSFER, "p", 0, MSG_CTRUNC), "rights: a PAIR without DUPLICATE refused");
+    check(crafted(p, read_entry, sizeof read_entry, R_RECEIVE | R_TRANSFER, "w", 0, MSG_CTRUNC), "rights: a READ end without DUPLICATE refused");
+    check(crafted(p, data_record, sizeof data_record, R_PAIR, "d", 0, 0), "rights: a DATA record carrying a handle: its data, the handle closed");
+    /* A record of a kind not known, carrying a handle: passed over, the
+     * handle closed, the next record read. */
+    int other_ok = probe_pair(probe);
+    int other_source[1] = {other_ok ? probe[1] : -1};
+    unsigned other_rights[1] = {R_PAIR};
+    other_ok = other_ok && __taaj_test_send_raw(p[0], other_kind, sizeof other_kind, other_source, other_rights, 1) == 0 && send(p[0], "after", 5, 0) == 5;
+    if (other_ok)
+        close(probe[1]);
+    memset(data, 0, sizeof data);
+    check(other_ok && recv_fds(p[1], data, sizeof data, fds, 8, &count, &flags, MSG_DONTWAIT) == 5 && memcmp(data, "after", 5) == 0 && count == 0 && ended(probe[0]),
+          "rights: a record of an unknown kind carrying a handle passed over, the handle closed");
+    if (other_ok)
+        close(probe[0]);
+    /* A shut record carrying a handle: the end, the handle closed. */
+    int shut[2] = {-1, -1};
+    int shut_ok = socketpair(AF_UNIX, SOCK_SEQPACKET, 0, shut) == 0 && probe_pair(probe);
+    static const unsigned char shut_record[] = {0x53};
+    int shut_source[1] = {shut_ok ? probe[1] : -1};
+    unsigned shut_rights[1] = {R_PAIR};
+    shut_ok = shut_ok && __taaj_test_send_raw(shut[0], shut_record, 1, shut_source, shut_rights, 1) == 0;
+    if (shut_ok)
+        close(probe[1]);
+    check(shut_ok && recv(shut[1], data, sizeof data, MSG_DONTWAIT) == 0 && ended(probe[0]), "rights: a shut record carrying a handle: the end, the handle closed");
+    if (shut_ok) {
+        close(probe[0]);
+        close(shut[0]);
+        close(shut[1]);
+    }
+    /* Memory: a pager's refused; plain memory taken, read-only with READ
+     * alone; none without DUPLICATE. */
+    static const unsigned char shm_entry[] = {0x52, 1, 7, 0, 0, 7, 0, 0x80, 1, 0, 0, 'o'};
+    int kinds[][2] = {{-2, R_SHM}, {-1, R_SHM}, {-1, R_READ | R_DUPLICATE | R_TRANSFER}, {-1, R_READ | R_WRITE | R_TRANSFER}};
+    int want_count[] = {0, 1, 1, 0};
+    int want_access[] = {-1, O_RDWR, O_RDONLY, -1};
+    int memory_ok = 0;
+    for (int n = 0; n < 4; n++) {
+        int source[1] = {kinds[n][0]};
+        unsigned right[1] = {(unsigned)kinds[n][1]};
+        int raw = __taaj_test_send_raw(p[0], shm_entry, sizeof shm_entry, source, right, 1);
+        count = -1;
+        got = recv_fds(p[1], data, sizeof data, fds, 8, &count, &flags, MSG_DONTWAIT);
+        int ok = raw == 0 && got == 1 && data[0] == 'o' && count == want_count[n] && flags == (count == 0 ? MSG_CTRUNC : 0);
+        if (ok && count == 1) {
+            char *map = mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
+            ok = (fcntl(fds[0], F_GETFL) & O_ACCMODE) == want_access[n] && fstat(fds[0], &st) == 0 && st.st_size == page &&
+                 (map != MAP_FAILED) == (want_access[n] == O_RDWR);
+            if (map != MAP_FAILED)
+                munmap(map, (size_t)page);
+        }
+        for (int k = 0; k < count; k++)
+            close(fds[k]);
+        memory_ok += ok;
+        if (!ok)
+            printf("clib: rights memory %d: raw %d got %d count %d flags %x\n", n, raw, (int)got, count, flags);
+    }
+    check(memory_ok == 4, "rights: a pager's object refused; plain memory taken, read-only with READ alone; none without DUPLICATE");
+    /* A RIGHTS record read by read(): its data, the descriptor closed,
+     * and the next record follows. */
+    int read_ok = probe_pair(probe) && send_fds(p[0], "plain", 5, &probe[1], 1, 0) == 5 && send(p[0], "then", 4, 0) == 4;
+    if (read_ok)
+        close(probe[1]);
+    memset(data, 0, sizeof data);
+    read_ok = read_ok && read(p[1], data, sizeof data) == 5 && memcmp(data, "plain", 5) == 0 && ended(probe[0]);
+    memset(data, 0, sizeof data);
+    check(read_ok && read(p[1], data, sizeof data) == 4 && memcmp(data, "then", 4) == 0, "rights: read() of a record with a descriptor: its data, the descriptor closed, then the next");
+    if (read_ok)
+        close(probe[0]);
+
+    /* Truncation: room for one of three - one given, two closed,
+     * MSG_CTRUNC; data cut short, MSG_TRUNC. */
+    int r[3][2];
+    int made = probe_pair(r[0]) && probe_pair(r[1]) && probe_pair(r[2]);
+    int three[3] = {r[0][1], r[1][1], r[2][1]};
+    count = -1;
+    got = made && send_fds(p[0], "abc", 3, three, 3, 0) == 3 ? recv_fds(p[1], data, 2, fds, 1, &count, &flags, 0) : -1;
+    if (made)
+        for (int n = 0; n < 3; n++)
+            close(r[n][1]);
+    check(got == 2 && memcmp(data, "ab", 2) == 0 && count == 1 && flags == (MSG_TRUNC | MSG_CTRUNC), "rights: room for one of three: one given, MSG_CTRUNC; data cut, MSG_TRUNC");
+    check(made && count == 1 && send(fds[0], "1", 1, 0) == 1 && recv(r[0][0], data, sizeof data, 0) == 1 && ended(r[1][0]) && ended(r[2][0]),
+          "rights: the one given is the first; the two others closed");
+    if (count == 1) {
+        close(fds[0]);
+        check(ended(r[0][0]), "rights: and the first ended once closed");
+    }
+    if (made)
+        for (int n = 0; n < 3; n++)
+            close(r[n][0]);
+    /* No control buffer: the descriptor closed, MSG_CTRUNC. */
+    int none_ok = probe_pair(probe) && send_fds(p[0], "n", 1, &probe[1], 1, 0) == 1;
+    if (none_ok)
+        close(probe[1]);
+    check(none_ok && recv_fds(p[1], data, sizeof data, fds, 0, &count, &flags, 0) == 1 && count == 0 && flags == MSG_CTRUNC && ended(probe[0]),
+          "rights: recvmsg with no control buffer: MSG_CTRUNC, the descriptor closed");
+    if (none_ok)
+        close(probe[0]);
+
+    /* A full handle table: EMFILE, the record kept (and poll says it
+     * is there); read again once handles are free. */
+    int table_ok = send_fds(p[0], "full", 4, &memory, 1, 0) == 4;
+    int filling = table_ok ? __taaj_test_fill_handles(1) : 0;
+    errno = 0;
+    int first = recv_fds(p[1], data, sizeof data, fds, 8, &count, &flags, 0) == -1 && errno == EMFILE;
+    struct pollfd readable = {p[1], POLLIN, 0};
+    int polled = poll(&readable, 1, 0) == 1 && (readable.revents & POLLIN);
+    errno = 0;
+    int again = read(p[1], data, sizeof data) == -1 && errno == EMFILE;
+    int freed = __taaj_test_fill_handles(0);
+    check(table_ok && filling > 0 && freed == filling && first && polled && again, "rights: a full handle table: EMFILE from recvmsg and read, poll says readable");
+    memset(data, 0, sizeof data);
+    check(recv_fds(p[1], data, sizeof data, fds, 8, &count, &flags, 0) == 4 && memcmp(data, "full", 4) == 0 && count == 1, "rights: the record read whole once handles are free");
+    for (int n = 0; n < count; n++)
+        close(fds[n]);
+
+    /* A stream (a SOCK_STREAM pair's end, read as a pipe's) carries no
+     * descriptors: one a raw send put there is closed. With the table
+     * full, EMFILE and the message kept - not the end. */
+    int streamed[2] = {-1, -1};
+    int stream_ok = socketpair(AF_UNIX, SOCK_STREAM, 0, streamed) == 0 && probe_pair(probe);
+    static const unsigned char stream_data[] = {2, 's'};
+    int stream_source[1] = {stream_ok ? probe[1] : -1};
+    unsigned stream_rights[1] = {R_PAIR};
+    stream_ok = stream_ok && __taaj_test_send_raw(streamed[0], stream_data, sizeof stream_data, stream_source, stream_rights, 1) == 0;
+    if (stream_ok)
+        close(probe[1]);
+    filling = stream_ok ? __taaj_test_fill_handles(1) : 0;
+    errno = 0;
+    first = read(streamed[1], data, sizeof data) == -1 && errno == EMFILE;
+    freed = __taaj_test_fill_handles(0);
+    check(stream_ok && filling > 0 && freed == filling && first, "rights: a stream's message with a handle, the table full: EMFILE");
+    check(stream_ok && read(streamed[1], data, sizeof data) == 1 && data[0] == 's' && ended(probe[0]), "rights: then its data, the handle closed");
+    if (stream_ok)
+        close(probe[0]);
+    for (int n = 0; n < 2; n++)
+        if (streamed[n] >= 0)
+            close(streamed[n]);
+
+    /* recvmsg's flags: MSG_DONTWAIT (EAGAIN), MSG_NOSIGNAL, and no other. */
+    errno = 0;
+    check(recv_fds(p[1], data, sizeof data, fds, 8, &count, &flags, MSG_DONTWAIT) == -1 && errno == EAGAIN, "rights: recvmsg MSG_DONTWAIT with nothing there: EAGAIN");
+    check(send_fds(p[0], "w", 1, &memory, 1, 0) == 1 && recv_fds(p[1], data, sizeof data, fds, 8, &count, &flags, MSG_NOSIGNAL | MSG_CMSG_CLOEXEC) == 1 && count == 1,
+          "rights: recvmsg takes MSG_NOSIGNAL and MSG_CMSG_CLOEXEC together");
+    for (int n = 0; n < count; n++)
+        close(fds[n]);
+    errno = 0;
+    check(recv_fds(p[1], data, sizeof data, fds, 8, &count, &flags, MSG_PEEK) == -1 && errno == EOPNOTSUPP, "rights: recvmsg MSG_PEEK: EOPNOTSUPP");
+
+    /* Two threads receiving on one end: each record's descriptor comes
+     * with its own data. */
+    struct rights_reader readers[2] = {{p[1], 20, 0}, {p[1], 20, 0}};
+    pthread_t threads[2];
+    int started = pthread_create(&threads[0], NULL, rights_reader, &readers[0]) == 0;
+    started += pthread_create(&threads[1], NULL, rights_reader, &readers[1]) == 0;
+    int sent_ok = started == 2;
+    for (int n = 0; sent_ok && n < 40; n++) {
+        int object = numbered_object(n);
+        char number[16];
+        int length = snprintf(number, sizeof number, "%d", n);
+        sent_ok = object >= 0 && send_fds(p[0], number, (size_t)length, &object, 1, 0) == length;
+        if (object >= 0)
+            close(object);
+    }
+    /* Fewer sent than the readers wait for: the pair ended for them, so
+     * the joins below never wait for ever. */
+    if (!sent_ok)
+        shutdown(p[0], SHUT_WR);
+    if (started == 2) {
+        pthread_join(threads[0], NULL);
+        pthread_join(threads[1], NULL);
+    }
+    check(sent_ok && readers[0].wrong == 0 && readers[1].wrong == 0, "rights: two threads receiving on one end: each record's descriptor with its data");
+
+    unlink(path);
+    unlink("/tmp/clib-rights.txt");
+    munmap(shared, (size_t)page);
+    int opened[] = {p[0], p[1], q[0], q[1], pp[0], pp[1], memory, file, stream[0], stream[1], tcp, unsized, unnamed, x[0], x[1], y[0], y[1], listener, connected, accepted};
+    for (size_t n = 0; n < sizeof opened / sizeof opened[0]; n++)
+        if (opened[n] >= 0)
+            close(opened[n]);
+}
+
+/* `clib rights-child END SHARED` (passing_rights_spawn, webkit-1): END
+ * a SOCK_SEQPACKET pair's end handed as adddup2(fd, fd), GLib's
+ * launcher's way; SHARED a copy of the end the parent also receives
+ * on, handed at 4. Over END it receives a memory object (writes into
+ * it), a pipe's write end (writes to it), a file (refused: MSG_CTRUNC),
+ * and a read-only copy of an object (cannot be made writable); then it
+ * reads numbered records on SHARED, as the parent does, until "stop".
+ * It answers "done COUNT" on END. The number of the first thing not as
+ * it should be, or 0. */
+static int rights_child(char **argv)
+{
+    int end = atoi(argv[0]), shared_end = atoi(argv[1]);
+    long page = getpagesize();
+    char data[64] = {0};
+    int fds[8], count = 0, flags = 0;
+    ssize_t first = recv_fds(end, data, sizeof data, fds, 8, &count, &flags, MSG_CMSG_CLOEXEC);
+    if (first != 3 || memcmp(data, "obj", 3) != 0 || count != 1 || flags != 0) {
+        fprintf(stderr, "clib: rights-child: the first record: got %d, %d descriptors, flags %x, errno %d\n", (int)first, count, flags, errno);
+        return 2;
+    }
+    char *object = mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
+    if (object == MAP_FAILED || strcmp(object, "from the parent") != 0)
+        return 3;
+    strcpy(object + 100, "from the child");
+    munmap(object, (size_t)page);
+    close(fds[0]);
+    if (recv_fds(end, data, sizeof data, fds, 8, &count, &flags, 0) != 4 || memcmp(data, "pipe", 4) != 0 || count != 1 || flags != 0)
+        return 4;
+    if (write(fds[0], "piped", 5) != 5)
+        return 5;
+    close(fds[0]);
+    if (recv_fds(end, data, sizeof data, fds, 8, &count, &flags, 0) != 4 || memcmp(data, "file", 4) != 0 || count != 0 || flags != MSG_CTRUNC)
+        return 6;
+    if (recv_fds(end, data, sizeof data, fds, 8, &count, &flags, 0) != 2 || memcmp(data, "ro", 2) != 0 || count != 1 || flags != 0)
+        return 7;
+    errno = 0;
+    if ((fcntl(fds[0], F_GETFL) & O_ACCMODE) != O_RDONLY || mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0) != MAP_FAILED)
+        return 8;
+    errno = 0;
+    if (ftruncate(fds[0], page) != -1 || errno != EINVAL)
+        return 9;
+    char *readable = mmap(NULL, (size_t)page, PROT_READ, MAP_SHARED, fds[0], 0);
+    if (readable == MAP_FAILED || strcmp(readable, "read only") != 0)
+        return 10;
+    munmap(readable, (size_t)page);
+    close(fds[0]);
+    int read_count = 0;
+    for (;;) {
+        memset(data, 0, sizeof data);
+        ssize_t got = recv_fds(shared_end, data, sizeof data - 1, fds, 8, &count, &flags, 0);
+        if (got == 4 && memcmp(data, "stop", 4) == 0 && count == 0)
+            break;
+        int *seen = got > 0 && count == 1 && flags == 0 ? mmap(NULL, (size_t)page, PROT_READ, MAP_SHARED, fds[0], 0) : MAP_FAILED;
+        int right = seen != MAP_FAILED && *seen == atoi(data);
+        if (seen != MAP_FAILED)
+            munmap(seen, (size_t)page);
+        for (int n = 0; n < count; n++)
+            close(fds[n]);
+        if (!right)
+            return 11;
+        read_count++;
+    }
+    int length = snprintf(data, sizeof data, "done %d", read_count);
+    return send(end, data, (size_t)length, 0) == length ? 0 : 12;
+}
+
+/* Descriptors sent to a child posix_spawn started (webkit-1): the pair's
+ * end handed as adddup2(fd, fd), another at 4; what it receives works
+ * there, what it writes is seen here; a read-only copy stays read-only
+ * there; and two programs receiving on one end each get every record's
+ * descriptor with its own data. */
+static void passing_rights_spawn(void)
+{
+    char self[PATH_MAX];
+    ssize_t named_length = readlink("/proc/self/exe", self, sizeof self - 1);
+    check(named_length > 0, "rights spawn: /proc/self/exe");
+    if (named_length <= 0)
+        return;
+    self[named_length] = '\0';
+    long page = getpagesize();
+    int talk[2] = {-1, -1}, both[2] = {-1, -1}, pp[2] = {-1, -1};
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, talk) == 0 && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, both) == 0 &&
+              pipe2(pp, O_CLOEXEC) == 0,
+          "rights spawn: two pairs and a pipe, close-on-exec");
+    int memory = memfd_create("child", MFD_CLOEXEC);
+    char *shared = memory >= 0 && ftruncate(memory, page) == 0 ? mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, memory, 0) : MAP_FAILED;
+    int other = memfd_create("readonly", MFD_CLOEXEC);
+    char *writable = other >= 0 && ftruncate(other, page) == 0 ? mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, other, 0) : MAP_FAILED;
+    check(shared != MAP_FAILED && writable != MAP_FAILED, "rights spawn: two memory objects");
+    if (talk[0] < 0 || both[0] < 0 || pp[0] < 0 || shared == MAP_FAILED || writable == MAP_FAILED)
+        return;
+    strcpy(shared, "from the parent");
+    strcpy(writable, "read only");
+    int readonly = taaj_shm_readonly(other);
+    check(readonly >= 0 && (fcntl(readonly, F_GETFD) & FD_CLOEXEC) && (fcntl(readonly, F_GETFL) & O_ACCMODE) == O_RDONLY,
+          "rights spawn: a read-only copy, close-on-exec");
+    errno = 0;
+    check(readonly >= 0 && mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, readonly, 0) == MAP_FAILED,
+          "rights spawn: the read-only copy cannot be mapped writable here");
+    char *through = readonly >= 0 ? mmap(NULL, (size_t)page, PROT_READ, MAP_SHARED, readonly, 0) : MAP_FAILED;
+    check(through != MAP_FAILED && strcmp(through, "read only") == 0, "rights spawn: it maps to read, the same object");
+    if (through != MAP_FAILED)
+        munmap(through, (size_t)page);
+    int file = open("/tmp/clib-rights-child.txt", O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    /* The end handed as itself must not be 4, where the other goes. */
+    int moved = fcntl(talk[1], F_DUPFD_CLOEXEC, 5);
+    close(talk[1]);
+    talk[1] = moved;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, talk[1], talk[1]);
+    posix_spawn_file_actions_adddup2(&actions, both[1], 4);
+    char end_number[12];
+    snprintf(end_number, sizeof end_number, "%d", talk[1]);
+    char *argv[] = {self, "rights-child", end_number, "4", NULL};
+    pid_t child = -1;
+    int error = posix_spawn(&child, self, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    check(error == 0, "rights spawn: a child given a pair's end by adddup2(fd, fd) and a receiving end at 4");
+    if (error != 0)
+        return;
+    close(talk[1]);
+    talk[1] = -1;
+    /* MSG_NOSIGNAL: a child that failed and ended must not end us. */
+    int first_two = send_fds(talk[0], "obj", 3, &memory, 1, MSG_NOSIGNAL) == 3 && send_fds(talk[0], "pipe", 4, &pp[1], 1, MSG_NOSIGNAL) == 4;
+    check(first_two, "rights spawn: an object and a pipe's end sent to it");
+    int setup = first_two && file >= 0 && send_fds(talk[0], "file", 4, &file, 1, MSG_NOSIGNAL) == 4;
+    check(setup, "rights spawn: a file sent to it");
+    int sent_readonly = readonly >= 0 && send_fds(talk[0], "ro", 2, &readonly, 1, MSG_NOSIGNAL) == 2;
+    check(sent_readonly, "rights spawn: the read-only copy sent to it");
+    setup = setup && sent_readonly;
+    close(pp[1]);
+    pp[1] = -1;
+    /* Two programs receiving on one end: 40 numbered records, then a
+     * "stop" for each reader. */
+    struct rights_reader reader = {both[1], 0, 0};
+    int sent_ok = 1;
+    for (int n = 0; sent_ok && n < 40; n++) {
+        int object = numbered_object(n);
+        char number[16];
+        int length = snprintf(number, sizeof number, "%d", n);
+        sent_ok = object >= 0 && send_fds(both[0], number, (size_t)length, &object, 1, MSG_NOSIGNAL) == length;
+        if (object >= 0)
+            close(object);
+        /* Read here too, a record at a time, while the child reads. */
+        if (sent_ok && n % 2 == 1) {
+            char data[16] = {0};
+            int fds[8], count = 0, flags = 0;
+            ssize_t got = recv_fds(both[1], data, sizeof data - 1, fds, 8, &count, &flags, MSG_DONTWAIT);
+            if (got > 0) {
+                int *seen = count == 1 && flags == 0 ? mmap(NULL, (size_t)page, PROT_READ, MAP_SHARED, fds[0], 0) : MAP_FAILED;
+                reader.records++;
+                if (seen == MAP_FAILED || *seen != atoi(data))
+                    reader.wrong++;
+                if (seen != MAP_FAILED)
+                    munmap(seen, (size_t)page);
+            }
+            for (int k = 0; k < count; k++)
+                close(fds[k]);
+        }
+    }
+    sent_ok = sent_ok && send(both[0], "stop", 4, MSG_NOSIGNAL) == 4;
+    check(sent_ok, "rights spawn: 40 numbered records and a stop sent on the shared end");
+    /* A child waiting for a record never sent is ended: the recv below
+     * then sees the end rather than waiting for ever. */
+    if (!setup || !sent_ok)
+        kill(child, SIGKILL);
+    char said[32] = {0};
+    check(recv(talk[0], said, sizeof said - 1, 0) > 5 && strncmp(said, "done ", 5) == 0, "rights spawn: the child said done");
+    /* What is left after the child stopped is ours. */
+    for (;;) {
+        char data[16] = {0};
+        int fds[8], count = 0, flags = 0;
+        ssize_t got = recv_fds(both[1], data, sizeof data - 1, fds, 8, &count, &flags, MSG_DONTWAIT);
+        if (got <= 0)
+            break;
+        int *seen = count == 1 && flags == 0 ? mmap(NULL, (size_t)page, PROT_READ, MAP_SHARED, fds[0], 0) : MAP_FAILED;
+        reader.records++;
+        if (seen == MAP_FAILED || *seen != atoi(data))
+            reader.wrong++;
+        if (seen != MAP_FAILED)
+            munmap(seen, (size_t)page);
+        for (int k = 0; k < count; k++)
+            close(fds[k]);
+    }
+    int status = -1;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, "rights spawn: the child found everything as sent");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        printf("clib: rights-child said %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    check(reader.wrong == 0 && reader.records + atoi(said + 5) == 40, "rights spawn: two programs on one end: every record once, each descriptor with its data");
+    check(strcmp(shared + 100, "from the child") == 0, "rights spawn: what the child wrote into the object is seen here");
+    char piped[8] = {0};
+    check(read(pp[0], piped, sizeof piped) == 5 && memcmp(piped, "piped", 5) == 0, "rights spawn: what the child wrote to the pipe's end is read here");
+    check(read(pp[0], piped, sizeof piped) == 0, "rights spawn: and the pipe ends - the child's copy went with it");
+    unlink("/tmp/clib-rights-child.txt");
+    munmap(shared, (size_t)page);
+    munmap(writable, (size_t)page);
+    int opened[] = {talk[0], both[0], both[1], pp[0], memory, other, readonly, file};
+    for (size_t n = 0; n < sizeof opened / sizeof opened[0]; n++)
+        if (opened[n] >= 0)
+            close(opened[n]);
+}
+
 /* `clib share-child PATH`: maps the file shared, writable, writes "from
  * the child" at byte 100 and ends - without msync or munmap: what it
  * wrote must reach the file all the same (j79-shared-1). */
@@ -8420,6 +9222,8 @@ int main(int argc, char **argv)
         return sem_child(argv[2]);
     if (argc > 2 && strcmp(argv[1], "unix-listener") == 0)
         return unix_listener_child(argv[2]);
+    if (argc > 3 && strcmp(argv[1], "rights-child") == 0)
+        return rights_child(argv + 2);
     if (argc > 8 && strcmp(argv[1], "pass-child") == 0)
         return pass_child(argv + 2);
     if (argc > 8 && strcmp(argv[1], "pass-exec") == 0) {
@@ -8479,6 +9283,8 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "pass") == 0) {
         passing_spawn();
         many_handed();
+        passing_rights();
+        passing_rights_spawn();
         if (failures == 0)
             printf("pass: %d checks, all passed\n", checks);
         else
@@ -8551,6 +9357,8 @@ int main(int argc, char **argv)
     shared_memory();
     unnamed_shared_memory();
     passing_spawn();
+    passing_rights();
+    passing_rights_spawn();
     shared_mappings();
     for_lldb();
     vector_registers();

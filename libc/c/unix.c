@@ -315,22 +315,74 @@ static long message_length(const struct msghdr *message)
     return (long)total;
 }
 
+/* libc/src/sockets.rs: a record carrying descriptors, sent; one
+ * received with its descriptors numbered (webkit-1, design webkit.md
+ * §10). */
+ssize_t __taaj_sendmsg(int socket, const void *buffer, size_t count, int flags, const void *address,
+                       socklen_t length, const int *fds, size_t fd_count, int bad);
+ssize_t __taaj_recvmsg(int socket, void *buffer, size_t count, int flags, void *address, socklen_t *length,
+                       int *fds, size_t room, size_t *received, int *said);
+
+/* The most descriptors one message carries (abi::MESSAGE_HANDLES_MAX). */
+#define RIGHTS_MAX 8
+
+/* The descriptors of a message's control data, SCM_RIGHTS's, in fds (up
+ * to RIGHTS_MAX of them) and how many in all in *count - past RIGHTS_MAX
+ * too, so that sockets.rs says ETOOMANYREFS. 0, or EINVAL for control
+ * data that is not well formed: a header past the buffer's end or
+ * shorter than itself, or one that is not SOL_SOCKET's SCM_RIGHTS (no
+ * credentials: the kernel does not say who sent a message). Bytes after
+ * the last header too few for one are not looked at, as on Linux. */
+static int rights_of(const struct msghdr *message, int fds[RIGHTS_MAX], size_t *count)
+{
+    *count = 0;
+    if (message->msg_control == NULL)
+        return EFAULT;
+    const unsigned char *control = message->msg_control;
+    size_t at = 0;
+    while (message->msg_controllen - at >= sizeof(struct cmsghdr)) {
+        struct cmsghdr header;
+        memcpy(&header, control + at, sizeof header);
+        if (header.cmsg_len < CMSG_LEN(0) || header.cmsg_len > message->msg_controllen - at)
+            return EINVAL;
+        if (header.cmsg_level != SOL_SOCKET || header.cmsg_type != SCM_RIGHTS)
+            return EINVAL;
+        size_t here = (header.cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t i = 0; i < here; i++, (*count)++)
+            if (*count < RIGHTS_MAX)
+                memcpy(&fds[*count], control + at + CMSG_LEN(0) + i * sizeof(int), sizeof(int));
+        size_t step = CMSG_ALIGN(header.cmsg_len);
+        if (step > message->msg_controllen - at)
+            break;
+        at += step;
+    }
+    return 0;
+}
+
 /* sendto with the bytes gathered from the iovecs: one datagram, or one
- * write to a stream. Control data cannot be carried (EOPNOTSUPP). */
+ * write to a stream. With control data - SCM_RIGHTS, on a
+ * SOCK_SEQPACKET pair's end - one record carrying the descriptors
+ * (sockets.rs's __taaj_sendmsg); control data on any other socket is
+ * EOPNOTSUPP, even when it is not well formed (sockets.rs decides which:
+ * `bad`, rights_of's errno, says only on a SOCK_SEQPACKET pair's end). */
 ssize_t sendmsg(int socket, const struct msghdr *message, int flags)
 {
-    if (message->msg_controllen != 0) {
-        errno = EOPNOTSUPP;
-        return -1;
-    }
     long total = message_length(message);
     if (total < 0 || message->msg_iovlen > IOV_MAX) {
         errno = EINVAL;
         return -1;
     }
-    if (message->msg_iovlen == 1)
-        return sendto(socket, message->msg_iov[0].iov_base, message->msg_iov[0].iov_len, flags,
-                      message->msg_name, message->msg_namelen);
+    int fds[RIGHTS_MAX];
+    size_t fd_count = 0;
+    int rights = message->msg_controllen != 0;
+    int bad = rights ? rights_of(message, fds, &fd_count) : 0;
+    if (message->msg_iovlen <= 1) {
+        const void *bytes = message->msg_iovlen ? message->msg_iov[0].iov_base : "";
+        size_t count = message->msg_iovlen ? message->msg_iov[0].iov_len : 0;
+        if (rights)
+            return __taaj_sendmsg(socket, bytes, count, flags, message->msg_name, message->msg_namelen, fds, fd_count, bad);
+        return sendto(socket, bytes, count, flags, message->msg_name, message->msg_namelen);
+    }
     char *all = malloc(total ? (size_t)total : 1);
     if (all == NULL) {
         errno = ENOMEM;
@@ -342,14 +394,21 @@ ssize_t sendmsg(int socket, const struct msghdr *message, int flags)
             memcpy(all + at, message->msg_iov[i].iov_base, message->msg_iov[i].iov_len);
         at += message->msg_iov[i].iov_len;
     }
-    ssize_t sent = sendto(socket, all, (size_t)total, flags, message->msg_name, message->msg_namelen);
+    ssize_t sent = rights ? __taaj_sendmsg(socket, all, (size_t)total, flags, message->msg_name, message->msg_namelen, fds, fd_count, bad)
+                          : sendto(socket, all, (size_t)total, flags, message->msg_name, message->msg_namelen);
+    int error = errno;
     free(all);
+    errno = error;
     return sent;
 }
 
-/* recvfrom into one buffer, then spread over the iovecs in turn; never
- * any control data (msg_controllen 0). A datagram longer than the
- * iovecs is cut, and MSG_TRUNC said in msg_flags. */
+/* recvfrom into one buffer, then spread over the iovecs in turn. On a
+ * SOCK_SEQPACKET pair's end, one record and its descriptors, given as
+ * one SCM_RIGHTS message in the control buffer - as many as it holds
+ * (Linux's count: what follows a struct cmsghdr), the rest closed and
+ * MSG_CTRUNC said; msg_controllen then the bytes used, 0 for none. A
+ * record longer than the iovecs is cut, MSG_TRUNC. Flags: MSG_DONTWAIT,
+ * MSG_NOSIGNAL (nothing on a receive) and MSG_CMSG_CLOEXEC. */
 ssize_t recvmsg(int socket, struct msghdr *message, int flags)
 {
     long total = message_length(message);
@@ -357,28 +416,58 @@ ssize_t recvmsg(int socket, struct msghdr *message, int flags)
         errno = EINVAL;
         return -1;
     }
-    socklen_t *name_length = message->msg_name ? &message->msg_namelen : NULL;
-    message->msg_controllen = 0;
-    message->msg_flags = 0;
-    if (message->msg_iovlen == 1)
-        return recvfrom(socket, message->msg_iov[0].iov_base, message->msg_iov[0].iov_len, flags,
-                        message->msg_name, name_length);
-    char *all = malloc(total ? (size_t)total : 1);
-    if (all == NULL) {
-        errno = ENOMEM;
+    if (message->msg_control == NULL && message->msg_controllen != 0) {
+        errno = EFAULT;
         return -1;
     }
-    ssize_t got = recvfrom(socket, all, (size_t)total, flags, message->msg_name, name_length);
-    size_t at = 0;
-    for (size_t i = 0; got > 0 && i < message->msg_iovlen && at < (size_t)got; i++) {
-        size_t part = message->msg_iov[i].iov_len;
-        if (part > (size_t)got - at)
-            part = (size_t)got - at;
-        if (part)
-            memcpy(message->msg_iov[i].iov_base, all + at, part);
-        at += part;
+    size_t room = 0;
+    if (message->msg_controllen > sizeof(struct cmsghdr))
+        room = (message->msg_controllen - sizeof(struct cmsghdr)) / sizeof(int);
+    if (room > RIGHTS_MAX)
+        room = RIGHTS_MAX;
+    socklen_t *name_length = message->msg_name ? &message->msg_namelen : NULL;
+    int fds[RIGHTS_MAX];
+    size_t received = 0;
+    int said = 0;
+    ssize_t got;
+    char *all = NULL;
+    if (message->msg_iovlen <= 1) {
+        void *bytes = message->msg_iovlen ? message->msg_iov[0].iov_base : NULL;
+        size_t count = message->msg_iovlen ? message->msg_iov[0].iov_len : 0;
+        got = __taaj_recvmsg(socket, bytes, count, flags, message->msg_name, name_length, fds, room, &received, &said);
+    } else {
+        all = malloc(total ? (size_t)total : 1);
+        if (all == NULL) {
+            errno = ENOMEM;
+            return -1;
+        }
+        got = __taaj_recvmsg(socket, all, (size_t)total, flags, message->msg_name, name_length, fds, room, &received, &said);
+        size_t at = 0;
+        for (size_t i = 0; got > 0 && i < message->msg_iovlen && at < (size_t)got; i++) {
+            size_t part = message->msg_iov[i].iov_len;
+            if (part > (size_t)got - at)
+                part = (size_t)got - at;
+            if (part)
+                memcpy(message->msg_iov[i].iov_base, all + at, part);
+            at += part;
+        }
+        int error = errno;
+        free(all);
+        errno = error;
     }
-    free(all);
+    if (got < 0)
+        return got;
+    message->msg_flags = said;
+    if (received == 0) {
+        message->msg_controllen = 0;
+        return got;
+    }
+    struct cmsghdr header = {.cmsg_len = CMSG_LEN(received * sizeof(int)), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS};
+    unsigned char *control = message->msg_control;
+    memcpy(control, &header, sizeof header);
+    memcpy(control + CMSG_LEN(0), fds, received * sizeof(int));
+    size_t used = CMSG_SPACE(received * sizeof(int));
+    message->msg_controllen = used < message->msg_controllen ? used : message->msg_controllen;
     return got;
 }
 

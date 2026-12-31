@@ -113,6 +113,15 @@
  * asked. It lives while a descriptor or a mapping of it does. As for a
  * named object, read and write are EBADF and lseek ESPIPE: it is mapped.
  *
+ * taaj_shm_readonly(fd) (TheTaaJ's own, webkit-1): a new descriptor of
+ * the same object that can only read - O_RDONLY, refused a writable
+ * MAP_SHARED mapping (EACCES) and ftruncate (EINVAL), and so in every
+ * program it is handed to (posix_spawn, sendmsg's SCM_RIGHTS), since
+ * rights only shrink. Close-on-exec, the lowest free number. EBADF if
+ * fd is not open, EINVAL if it is no shared memory object or not yet
+ * sized, EMFILE with the table full. WebKit's read-only shared memory
+ * handles are made with it.
+ *
  * munmap with a mapping's start and its whole length gives it back,
  * address space and every page. Asked for part of one, it gives that
  * part's memory back and puts it out of reach (a touch faults, as on
@@ -192,6 +201,7 @@ int shm_unlink(const char *name);
 #define SHM_ANON ((char *)1)
 #define MFD_CLOEXEC 0x0001U
 int memfd_create(const char *name, unsigned int flags);
+int taaj_shm_readonly(int fd);
 
 #ifdef __cplusplus
 }
