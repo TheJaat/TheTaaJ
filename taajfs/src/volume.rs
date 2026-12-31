@@ -36,6 +36,7 @@
 //! true. A pointer of an older layout carries none (0), and its block is
 //! read unchecked until a change writes it again.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -1103,6 +1104,63 @@ enum Reach<'a> {
     Meta(u64),
     Data(&'a [Ptr]),
     Hole(u64),
+}
+
+/// Where a file's new data pointers go, given in order (fs-pool-1): a
+/// version-8 index built as they come (`Volume::index_sink`), or -
+/// below version 8 - a list, written in the older layout by
+/// `write_inode` (a file there is at most MAX_FILE_SIZE). The index
+/// holds the index block being filled at each height and the inode's
+/// own pointers, the depth's few blocks of them, never a list of the
+/// whole file: a sparse file of 50 TiB is no 200 GiB of pointers, and a
+/// hole given whole is one pointer at the highest height it covers.
+/// Index blocks of the inode replaced (`reuse`) are kept where they are
+/// the same, byte for byte (write-batch-1).
+struct FileSink {
+    /// The file's data blocks, and how many have been given.
+    count: u64,
+    given: u64,
+    /// The first data block given as a hole (block 0), if any.
+    first_hole: Option<u64>,
+    /// Below version 8: the list.
+    list: Option<Vec<Ptr>>,
+    depth: u16,
+    /// levels[k]: the pointers of the index block of height k + 1
+    /// being filled (k below `depth`); levels[depth]: the inode's own.
+    levels: Vec<Vec<Ptr>>,
+    /// The inode replaced, whose index blocks may be kept, and its index
+    /// blocks last read (`index_pointer`). (Boxed, and only for an inode
+    /// replaced: a sink is moved by value, and 16 KiB of blocks in it
+    /// made a small file's put 4% slower.)
+    reuse: Option<Box<(Inode, IndexCache)>>,
+}
+
+/// A file's data pointers as a change starts from them (fs-pool-1): its
+/// inode, its pointers looked up one at a time (`Volume::old_at`) or
+/// walked (`Volume::sink_spliced`), never listed whole - or, for a file
+/// kept in its inode, its bytes written out to blocks (a block of zeros
+/// a hole), as a change that leaves it bigger than an inode holds takes
+/// them. None of either: no file (`count` 0).
+struct OldFile {
+    inode: Option<Inode>,
+    out: Vec<Ptr>,
+    count: u64,
+    /// The index blocks last read, once one is (boxed, as `FileSink`'s).
+    cache: Option<Box<IndexCache>>,
+}
+
+impl OldFile {
+    /// No file: no blocks.
+    fn none() -> OldFile {
+        OldFile { inode: None, out: Vec::new(), count: 0, cache: None }
+    }
+}
+
+/// The places of cluster `c` (J117) in a file of `count` blocks: as
+/// `cluster_range`, in u64 (a file may pass what `usize` holds).
+fn cluster_places(c: u64, count: u64) -> core::ops::Range<u64> {
+    let per = CLUSTER_BLOCKS as u64;
+    c.saturating_mul(per).min(count)..c.saturating_add(1).saturating_mul(per).min(count)
 }
 
 /// The version-8 index block holding `pointers` (at most
@@ -3207,10 +3265,13 @@ impl<D: BlockDevice> Volume<D> {
                 return named;
             }
             if magic == MAP_MAGIC9 {
-                // Two levels: the groups, and the chunks they name.
+                // Two levels: the groups, and the chunks they name - each
+                // group block read once, however many groups name it (a
+                // map not believed is read through no check).
+                let mut read = BTreeSet::new();
                 for group in 0..map9_groups(chunks) {
                     let number = get_pointer(&block, 16 + POINTER * group, self.sb.version).map_or(0, |p| p.0);
-                    if !inside(number) {
+                    if !inside(number) || !read.insert(number) {
                         continue;
                     }
                     named.push(number);
@@ -4863,16 +4924,6 @@ impl<D: BlockDevice> Volume<D> {
         Ok(blocks)
     }
 
-    /// The data blocks of the file of `inode`, for a change that leaves
-    /// it bigger than an inode holds: an inline file's bytes written out
-    /// to blocks first (a block of zeros a hole), others' as they are.
-    fn file_blocks_out(&mut self, inode: &Inode, key: u16) -> Result<Vec<Ptr>> {
-        match &inode.inline {
-            Some(data) => self.blocks_of(data, key),
-            None => self.file_blocks(inode),
-        }
-    }
-
     /// The first `length` bytes of the file `file`, zeros past its end
     /// (inline-1: what a file kept in its inode starts from).
     fn file_head(&mut self, file: &FileInfo, length: u64) -> Result<Vec<u8>> {
@@ -4952,59 +5003,66 @@ impl<D: BlockDevice> Volume<D> {
         Ok(out)
     }
 
-    /// `data` written at `offset` into a file whose data blocks are
-    /// `blocks`, on a volume that allows compression: cluster by cluster.
-    /// A cluster neither compressed nor to be is written block by block,
-    /// as anywhere else; one that is, or is to be, is read whole,
-    /// changed, and written again whole. So is a compressed cluster at
-    /// the old end that the file now grows past: its markers stay last
-    /// in it, which is how it is known.
-    fn write_clusters(&mut self, blocks: &mut Vec<Ptr>, offset: u64, data: &[u8], compress: bool, key: u16) -> Result<()> {
+    /// `data` written at `offset` into the file `old`, on a volume that
+    /// allows compression: cluster by cluster. A cluster neither
+    /// compressed nor to be is written block by block, as anywhere else;
+    /// one that is, or is to be, is read whole, changed, and written
+    /// again whole. So is a compressed cluster at the old end that the
+    /// file now grows past: its markers stay last in it, which is how it
+    /// is known. The pointers of the clusters it touched, in order of
+    /// place (`sink_spliced` puts them in the file): as many as the data
+    /// covers, and a cluster more - the file's own looked up one at a
+    /// time, never listed whole.
+    fn write_clusters(&mut self, old: &mut OldFile, offset: u64, data: &[u8], compress: bool, key: u16) -> Result<Vec<(u64, Ptr)>> {
         if data.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let block = BLOCK_SIZE as u64;
+        let per = CLUSTER_BLOCKS as u64;
         let end = offset + data.len() as u64;
-        let old_count = blocks.len();
-        let new_count = old_count.max(end.div_ceil(block) as usize);
-        let first = (offset / block) as usize / CLUSTER_BLOCKS;
-        let last = ((end - 1) / block) as usize / CLUSTER_BLOCKS;
-        let mut touched: BTreeSet<usize> = (first..=last).collect();
+        let old_count = old.count;
+        let new_count = old_count.max(end.div_ceil(block));
+        let first = offset / block / per;
+        let last = (end - 1) / block / per;
+        let mut touched: BTreeSet<u64> = (first..=last).collect();
         if new_count > old_count && old_count > 0 {
-            let c = (old_count - 1) / CLUSTER_BLOCKS;
-            if compressed_in(&blocks[cluster_range(c, old_count)]).is_some() {
+            let c = (old_count - 1) / per;
+            if compressed_in(&self.old_cluster(old, c)?).is_some() {
                 touched.insert(c);
             }
         }
-        blocks.resize(new_count, (0, 0));
+        let mut changes = Vec::new();
         for c in touched {
-            let old_range = cluster_range(c, old_count);
-            let range = cluster_range(c, new_count);
-            let was = compressed_in(&blocks[old_range.clone()]);
-            let from = (range.start * BLOCK_SIZE) as u64;
-            let (start, stop) = (offset.max(from), end.min((range.end * BLOCK_SIZE) as u64));
+            let range = cluster_places(c, new_count);
+            // Its slots as the file has them, holes past its old end.
+            let mut slots = self.old_cluster(old, c)?;
+            let had = slots.len();
+            slots.resize((range.end - range.start) as usize, (0, 0));
+            let was = compressed_in(&slots[..had]);
+            let from = range.start * block;
+            let (start, stop) = (offset.max(from), end.min(range.end * block));
             if was.is_none() && !compress {
-                for i in range {
-                    let at = (i * BLOCK_SIZE) as u64;
+                for (i, slot) in slots.iter_mut().enumerate() {
+                    let at = (range.start + i as u64) * block;
                     let (s, e) = (start.max(at), stop.min(at + block));
                     if s >= e {
                         continue;
                     }
-                    let mut new = if blocks[i].0 != 0 { self.read_checked(blocks[i])? } else { empty_block() };
+                    let mut new = if slot.0 != 0 { self.read_checked(*slot)? } else { empty_block() };
                     new[(s - at) as usize..(e - at) as usize].copy_from_slice(&data[(s - offset) as usize..(e - offset) as usize]);
-                    blocks[i] = self.write_data(&new, key)?;
+                    *slot = self.write_data(&new, key)?;
                 }
-                continue;
+            } else {
+                let mut bytes = self.cluster_bytes(&slots[..had])?;
+                bytes.resize(slots.len() * BLOCK_SIZE, 0);
+                if start < stop {
+                    bytes[(start - from) as usize..(stop - from) as usize].copy_from_slice(&data[(start - offset) as usize..(stop - offset) as usize]);
+                }
+                slots = self.store_cluster(&bytes, compress, key)?;
             }
-            let mut bytes = self.cluster_bytes(&blocks[old_range])?;
-            bytes.resize(range.len() * BLOCK_SIZE, 0);
-            if start < stop {
-                bytes[(start - from) as usize..(stop - from) as usize].copy_from_slice(&data[(start - offset) as usize..(stop - offset) as usize]);
-            }
-            let new = self.store_cluster(&bytes, compress, key)?;
-            blocks[range].copy_from_slice(&new);
+            changes.extend(slots.into_iter().enumerate().map(|(i, slot)| (range.start + i as u64, slot)));
         }
-        Ok(())
+        Ok(changes)
     }
 
     /// Whether the superblock says quotas.
@@ -5526,7 +5584,14 @@ impl<D: BlockDevice> Volume<D> {
             at = next;
         }
         trim.older = older;
-        result?;
+        // Failed partway, the batches done stay done and counted: the
+        // next step starts at the batch that failed, so none is counted
+        // twice (the blocks of that batch zeroed before the error are
+        // zeroed again, and counted then).
+        if let Err(error) = result {
+            trim.next = at;
+            return Err(error);
+        }
         trim.next = end;
         Ok(end >= total)
     }
@@ -7109,7 +7174,9 @@ impl<D: BlockDevice> Volume<D> {
     /// Every data block of a file, in order, with its check (0 where
     /// the layout carries none): the inode's own list for a small file,
     /// or what its index blocks hold for a big one. A list of the whole
-    /// file, for a change that writes one: a walk takes `walk_file`.
+    /// file, for tests: a change streams it (`sink_spliced`), a walk takes
+    /// `walk_file`.
+    #[cfg(test)]
     fn file_blocks(&mut self, inode: &Inode) -> Result<Vec<Ptr>> {
         Ok(self.file_layout(inode)?.1)
     }
@@ -7122,9 +7189,18 @@ impl<D: BlockDevice> Volume<D> {
     /// the file's size. A symbolic link and an inline file have no data
     /// blocks.
     fn walk_file(&mut self, inode: &Inode, visit: &mut dyn FnMut(&mut Self, Reach) -> Result<()>) -> Result<()> {
+        self.walk_file_to(inode, u64::MAX, visit)
+    }
+
+    /// The same, up to data block `limit` (not included): the data
+    /// pointers past it are not told, and no index block wholly past it
+    /// is read - what a cut or a change that keeps the file's first
+    /// blocks walks.
+    fn walk_file_to(&mut self, inode: &Inode, limit: u64, visit: &mut dyn FnMut(&mut Self, Reach) -> Result<()>) -> Result<()> {
         if !inode.is_v8() {
             if !inode.is_big() {
-                let pointers: Vec<Ptr> = inode.blocks.iter().map(|&b| (b, 0)).collect();
+                let here = usize::try_from(limit).map_or(inode.blocks.len(), |limit| limit.min(inode.blocks.len()));
+                let pointers: Vec<Ptr> = inode.blocks[..here].iter().map(|&b| (b, 0)).collect();
                 return visit(self, Reach::Data(&pointers));
             }
             let count = inode.block_count;
@@ -7132,10 +7208,13 @@ impl<D: BlockDevice> Volume<D> {
                 return Err(Error::Corrupt(format!("a file says it has {count} blocks")));
             }
             for (i, &index) in inode.blocks.iter().enumerate() {
+                let first = i as u64 * INDEX_BLOCKS as u64;
+                if first >= limit {
+                    break;
+                }
                 visit(self, Reach::Meta(index))?;
                 let block = self.read_index((index, 0))?;
-                let first = i as u64 * INDEX_BLOCKS as u64;
-                let here = (count - first).min(INDEX_BLOCKS as u64) as usize;
+                let here = (count - first).min(limit - first).min(INDEX_BLOCKS as u64) as usize;
                 let pointers: Vec<Ptr> = (0..here).map(|i| (u64::from(get_u32(&block, i * 4)), 0)).collect();
                 visit(self, Reach::Data(&pointers))?;
             }
@@ -7155,15 +7234,27 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::Corrupt(format!("a file says it has {count} blocks under {} levels of index", inode.depth)));
         }
         let mut walk = IndexWalk::new(inode);
-        while let Some(piece) = walk.next() {
+        // The data blocks told so far: the pieces come in order.
+        let mut told = 0;
+        while told < limit {
+            let Some(piece) = walk.next() else { break };
             match piece {
                 Piece::Index { pointer, entries } => {
                     visit(self, Reach::Meta(pointer.0))?;
                     let block = self.read_index(pointer)?;
                     walk.enter(index8_pointers(pointer.0, &block, entries, self.sb.version)?);
                 }
-                Piece::Data { pointers, .. } => visit(self, Reach::Data(&pointers))?,
-                Piece::Hole { count, .. } => visit(self, Reach::Hole(count))?,
+                Piece::Data { first, pointers } => {
+                    // (Below `limit`, so a place within the run: a usize.)
+                    let here = pointers.len().min((limit - first).try_into().unwrap_or(usize::MAX));
+                    visit(self, Reach::Data(&pointers[..here]))?;
+                    told = first + here as u64;
+                }
+                Piece::Hole { first, count } => {
+                    let here = count.min(limit - first);
+                    visit(self, Reach::Hole(here))?;
+                    told = first + here;
+                }
             }
         }
         Ok(())
@@ -7171,8 +7262,9 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The blocks of a file: its metadata blocks (attribute and index
     /// blocks, as `walk_file` meets them), and its data blocks in order,
-    /// each with its check, holes as (0, 0). Lists of the whole file: for
-    /// a change that writes it all again, and for tests.
+    /// each with its check, holes as (0, 0). Lists of the whole file, for
+    /// tests.
+    #[cfg(test)]
     fn file_layout(&mut self, inode: &Inode) -> Result<(Vec<u64>, Vec<Ptr>)> {
         let (mut index, mut data) = (Vec::new(), Vec::new());
         self.walk_file(inode, &mut |_, reach| {
@@ -7189,32 +7281,341 @@ impl<D: BlockDevice> Volume<D> {
         Ok((index, data))
     }
 
-    /// The index blocks of a version-8 inode by height, the inode's own
-    /// pointers first (its `depth`'s) and those that name data blocks
-    /// last (height 1) - what `write_inode8_from` may keep.
-    fn index_levels(&self, inode: &Inode) -> Result<Vec<Vec<Ptr>>> {
-        let count = inode.block_count;
-        let depth = u32::from(inode.depth);
-        let per = INDEX8_POINTERS as u64;
-        if inode.depth > max_depth(self.sb.version) || count > Inode::reach8(inode.depth) || inode.blocks.len() != Inode::pointers8(count, inode.depth) || inode.checks.len() != inode.blocks.len() {
-            return Err(Error::Corrupt(format!("a file says it has {count} blocks under {depth} levels of index")));
+    // ---- a file's new pointers, streamed (fs-pool-1) ------------------
+
+    /// Where the pointers of a file of `count` data blocks, written now
+    /// in place of `old` (or new), go: a list below version 8, else a
+    /// version-8 index (`index_sink`) that keeps the index blocks of
+    /// `old` where they are the same - not while the tree takes copies on
+    /// or off, nor under a ceiling (a shrink), nor repairing: there every
+    /// block is written again (`write_inode8`'s rule).
+    fn file_sink(&self, count: u64, old: Option<&Inode>) -> Result<FileSink> {
+        if !self.checksumming() {
+            // (No room kept ahead: `count` is what an inode says, and the
+            // walk that gives the pointers is what checks it.)
+            return Ok(FileSink { count, given: 0, first_hole: None, list: Some(Vec::new()), depth: 0, levels: Vec::new(), reuse: None });
         }
-        let mut levels: Vec<Vec<Ptr>> = vec![inode.blocks.iter().copied().zip(inode.checks.iter().copied()).collect()];
-        for below in (1..depth).rev() {
-            let wanted = count.div_ceil(per.pow(below)) as usize;
-            let mut next = Vec::with_capacity(wanted);
-            for &pointer in levels.last().expect("one at least") {
-                let here = (wanted - next.len()).min(INDEX8_POINTERS);
-                if pointer.0 == 0 {
-                    next.resize(next.len() + here, (0, 0));
-                    continue;
-                }
-                let block = self.read_index(pointer)?;
-                next.extend(index8_pointers(pointer.0, &block, here, self.sb.version)?);
+        let reuse = old.filter(|inode| inode.inline.is_none() && inode.kind != TYPE_SYMLINK && self.copies == self.sb.copies() && !self.repairing && self.ceiling == u64::MAX);
+        self.index_sink(count, reuse)
+    }
+
+    /// A version-8 index for a file of `count` data blocks, of as many
+    /// levels as it needs (`depth8`), keeping each index block of `reuse`
+    /// whose pointers are the same, byte for byte. Deeper than the
+    /// volume's version allows (version 26's levels three and four): its
+    /// caller raises it first (`allow_depth`), so a file that still needs
+    /// more - on an encrypted volume - is refused before anything is
+    /// written.
+    fn index_sink(&self, count: u64, reuse: Option<&Inode>) -> Result<FileSink> {
+        let depth = self.depth8(count);
+        if depth > max_depth(self.sb.version) {
+            return Err(Error::TooBig);
+        }
+        // Its index blocks kept only where they are of the same depth, and
+        // the inode holds together (a damaged one is replaced all the
+        // same, `write_file`: none of its blocks kept, not an error).
+        let reuse = reuse.filter(|inode| {
+            inode.is_v8() && inode.depth == depth && depth > 0 && inode.block_count <= Inode::reach8(inode.depth) && inode.blocks.len() == Inode::pointers8(inode.block_count, inode.depth) && inode.checks.len() == inode.blocks.len()
+        });
+        Ok(FileSink {
+            count,
+            given: 0,
+            first_hole: None,
+            list: None,
+            depth,
+            levels: vec![Vec::new(); usize::from(depth) + 1],
+            reuse: reuse.map(|inode| Box::new((inode.clone(), [None, None, None, None]))),
+        })
+    }
+
+    /// The next data pointers of the file `sink` builds, each with its
+    /// check (`data_check_of`).
+    fn sink_data(&mut self, sink: &mut FileSink, pointers: &[Ptr]) -> Result<()> {
+        if pointers.len() as u64 > sink.count - sink.given {
+            return Err(Error::Corrupt(format!("more than the {} data blocks a file was to have", sink.count)));
+        }
+        for &(number, known) in pointers {
+            let pointer = (number, self.data_check_of(number, known));
+            if number == 0 && sink.first_hole.is_none() {
+                sink.first_hole = Some(sink.given);
             }
-            levels.push(next);
+            sink.given += 1;
+            match &mut sink.list {
+                Some(list) => list.push(pointer),
+                None => {
+                    sink.levels[0].push(pointer);
+                    if sink.depth > 0 && sink.levels[0].len() == INDEX8_POINTERS {
+                        self.sink_flush(sink, 0)?;
+                    }
+                }
+            }
         }
-        Ok(levels)
+        Ok(())
+    }
+
+    /// The next `count` data blocks of the file `sink` builds, holes: on
+    /// a volume of version 8, however many they are, a pointer for each
+    /// index block or level they cover whole, and at most an index
+    /// block's worth at each height besides; below version 8, where there
+    /// are no holes, real blocks of zeros (`gap_block`).
+    fn sink_holes(&mut self, sink: &mut FileSink, mut count: u64) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        if count > sink.count - sink.given {
+            return Err(Error::Corrupt(format!("more than the {} data blocks a file was to have", sink.count)));
+        }
+        if let Some(list) = &mut sink.list {
+            for _ in 0..count {
+                let gap = self.gap_block()?;
+                list.push(gap);
+            }
+            sink.given += count;
+            return Ok(());
+        }
+        sink.first_hole.get_or_insert(sink.given);
+        let per = INDEX8_POINTERS as u64;
+        let depth = usize::from(sink.depth);
+        while count > 0 {
+            // The highest level a hole can go in now: every level below it
+            // empty (so the place is at the start of one of its pointers),
+            // and the hole covers that pointer's span - or reaches the
+            // file's end, where the last pointer covers less.
+            let ends = sink.given + count == sink.count;
+            let mut k = 0;
+            while k < depth && sink.levels[k].is_empty() && (per.pow(k as u32 + 1) <= count || ends) {
+                k += 1;
+            }
+            let covers = per.pow(k as u32).min(count);
+            sink.levels[k].push((0, 0));
+            sink.given += covers;
+            count -= covers;
+            if k < depth && sink.levels[k].len() == INDEX8_POINTERS {
+                self.sink_flush(sink, k)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The index block of height `k + 1` that `sink` filled, done: a hole
+    /// if it names nothing, the replaced inode's block there if that is
+    /// the same, byte for byte, else written - its pointer onto the level
+    /// above, and that done in turn if it is full.
+    fn sink_flush(&mut self, sink: &mut FileSink, k: usize) -> Result<()> {
+        let mut k = k;
+        loop {
+            let entries = core::mem::take(&mut sink.levels[k]);
+            // Which of its height it is: the one the last data block given
+            // is under (it is done when full, or at the file's end).
+            let at = (sink.given - 1) / (INDEX8_POINTERS as u64).pow(k as u32 + 1);
+            // An index block of nothing but holes is a hole itself.
+            let pointer = if entries.iter().all(|&p| p == (0, 0)) {
+                (0, 0)
+            } else {
+                let block = index8_block(&entries);
+                match self.kept_index(sink, k as u32 + 1, at, &block)? {
+                    Some(pointer) => pointer,
+                    None => self.write_meta(&block)?,
+                }
+            };
+            sink.levels[k + 1].push(pointer);
+            if k + 1 == usize::from(sink.depth) || sink.levels[k + 1].len() < INDEX8_POINTERS {
+                return Ok(());
+            }
+            k += 1;
+        }
+    }
+
+    /// The pointer to index block `at` of `height` of the inode `sink`
+    /// replaces, if that block holds `block` byte for byte: kept. (Its
+    /// check: the one carried, else the bytes', just found the same.) A
+    /// damaged one is not kept, and is no error.
+    fn kept_index(&self, sink: &mut FileSink, height: u32, at: u64, block: &Block) -> Result<Option<Ptr>> {
+        let Some(reuse) = sink.reuse.as_deref_mut() else { return Ok(None) };
+        let (inode, cache) = (&reuse.0, &mut reuse.1);
+        let was = match self.index_pointer(inode, height, at, cache) {
+            Ok(Some(was)) if was.0 != 0 => was,
+            Ok(_) => return Ok(None),
+            Err(error) if damage(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !self.read_index(was).is_ok_and(|before| before == *block) {
+            return Ok(None);
+        }
+        Ok(Some((was.0, match self.check_of(was.0, was.1) {
+            0 => block_check(block),
+            check => check,
+        })))
+    }
+
+    /// The inode of the file `sink` built, every data block given: of
+    /// `size` bytes and `kind`, in place of `old` (`write_inode`): on a
+    /// volume of version 8 with `old`'s owner, group, mode, names and
+    /// attributes, changed now (`write_inode8`).
+    fn sink_inode(&mut self, mut sink: FileSink, size: u64, kind: u32, old: Option<&Inode>) -> Result<Ptr> {
+        if sink.given != sink.count {
+            return Err(Error::Corrupt(format!("{} of the {} data blocks a file was to have", sink.given, sink.count)));
+        }
+        if let Some(list) = sink.list.take() {
+            return self.write_inode(size, kind, list, old);
+        }
+        let time = self.time_now();
+        let stamp = self.next_stamp();
+        let old = old.filter(|inode| inode.is_v8());
+        let mut meta = old.map_or(Meta { key: self.new_file_key, ..Meta::new(MODE_FILE) }, |inode| inode.meta);
+        meta.changed = time;
+        let links = old.map_or(1, |inode| inode.links);
+        let attributes = old.map_or((0, 0), |inode| inode.attributes);
+        self.index_inode(sink, size, kind, meta, stamp, time, links, attributes)
+    }
+
+    /// The version-8 inode of the file `sink` built (`index_sink`), with
+    /// the metadata, stamp, time, link count and attribute block given:
+    /// the index blocks it holds part of, done, then the inode.
+    #[allow(clippy::too_many_arguments)]
+    fn index_inode(&mut self, mut sink: FileSink, size: u64, kind: u32, meta: Meta, stamp: u64, time: u64, links: u16, attributes: Ptr) -> Result<Ptr> {
+        if sink.list.is_some() || sink.given != sink.count {
+            return Err(Error::Corrupt(format!("{} of the {} data blocks a file was to have", sink.given, sink.count)));
+        }
+        for k in 0..usize::from(sink.depth) {
+            if !sink.levels[k].is_empty() {
+                self.sink_flush(&mut sink, k)?;
+            }
+        }
+        let top = core::mem::take(&mut sink.levels[usize::from(sink.depth)]);
+        if top.len() != Inode::pointers8(sink.count, sink.depth) {
+            return Err(Error::Corrupt(format!("a file of {} blocks built with {} pointers in its inode", sink.count, top.len())));
+        }
+        let inode = Inode { links, attributes, ..Inode::new8(size, kind, sink.count, sink.depth, top, meta, stamp, time) };
+        self.write_meta(&inode.to_block())
+    }
+
+    /// The pointers of a file as a change starts from them: `inode`'s,
+    /// or (none) no file's (`OldFile`). A file kept in its inode has its
+    /// bytes written out to blocks, sealed with `key`.
+    fn old_file(&mut self, inode: Option<&Inode>, key: u16) -> Result<OldFile> {
+        let Some(inode) = inode else { return Ok(OldFile::none()) };
+        if let Some(data) = &inode.inline {
+            let out = self.blocks_of(data, key)?;
+            return Ok(OldFile { inode: None, count: out.len() as u64, out, cache: None });
+        }
+        let count = if inode.is_big() { inode.block_count } else { inode.blocks.len() as u64 };
+        Ok(OldFile { inode: Some(inode.clone()), out: Vec::new(), count, cache: None })
+    }
+
+    /// Data block `n` of `old`, with its check: None past its end.
+    fn old_at(&self, old: &mut OldFile, n: u64) -> Result<Option<Ptr>> {
+        if n >= old.count {
+            return Ok(None);
+        }
+        match &old.inode {
+            // (A file without index blocks reads none.)
+            Some(inode) if !inode.is_big() => self.data_pointer(inode, n, &mut [None, None, None, None]),
+            Some(inode) => self.data_pointer(inode, n, old.cache.get_or_insert_with(|| Box::new([None, None, None, None]))),
+            None => Ok(usize::try_from(n).ok().and_then(|n| old.out.get(n)).copied()),
+        }
+    }
+
+    /// The pointers of `old`'s cluster `c` (J117), as many as it has.
+    fn old_cluster(&self, old: &mut OldFile, c: u64) -> Result<Vec<Ptr>> {
+        let mut slots = Vec::with_capacity(CLUSTER_BLOCKS);
+        for n in cluster_places(c, old.count) {
+            slots.push(self.old_at(old, n)?.ok_or_else(|| Error::Corrupt(format!("a file has no data block {n} of its {}", old.count)))?);
+        }
+        Ok(slots)
+    }
+
+    /// Gives `sink` its file's every data pointer, in order: those of
+    /// `old` below `keep` (at most its count), walked an index block at
+    /// a time; holes past it; and in place of either, each of `changes`
+    /// (place, pointer: in order of place, each once, all inside the
+    /// file) - what the change wrote, so the memory is that and the
+    /// index's depth, not the file's size.
+    fn sink_spliced(&mut self, sink: &mut FileSink, old: &OldFile, keep: u64, changes: &[(u64, Ptr)]) -> Result<()> {
+        if sink.given != 0 || keep > old.count || keep > sink.count || changes.windows(2).any(|pair| pair[0].0 >= pair[1].0) || changes.last().is_some_and(|last| last.0 >= sink.count) {
+            return Err(Error::Corrupt(String::from("a file's changes are not in order inside it")));
+        }
+        let mut next = 0;
+        if keep > 0 {
+            match &old.inode {
+                None => {
+                    let out = usize::try_from(keep).ok().and_then(|keep| old.out.get(..keep)).ok_or_else(|| Error::Corrupt(String::from("a file's blocks miscounted")))?;
+                    self.sink_run(sink, out, 0, changes, &mut next)?;
+                }
+                Some(inode) => {
+                    let mut told = 0u64;
+                    self.walk_file_to(inode, keep, &mut |v, reach| {
+                        match reach {
+                            Reach::Meta(_) => {}
+                            Reach::Data(pointers) => {
+                                v.sink_run(sink, pointers, told, changes, &mut next)?;
+                                told += pointers.len() as u64;
+                            }
+                            Reach::Hole(count) => {
+                                v.sink_hole_run(sink, told, count, changes, &mut next)?;
+                                told += count;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    if told != keep {
+                        return Err(Error::Corrupt(format!("a file walked to {told} of the {keep} blocks it says")));
+                    }
+                }
+            }
+        }
+        self.sink_hole_run(sink, keep, sink.count - keep, changes, &mut next)
+    }
+
+    /// The rest of `sink`'s file, from what it was given so far: holes,
+    /// and in place of them each of `changes` (in order of place, each
+    /// once, all inside what is left).
+    fn sink_rest(&mut self, sink: &mut FileSink, changes: &[(u64, Ptr)]) -> Result<()> {
+        if changes.windows(2).any(|pair| pair[0].0 >= pair[1].0) || changes.first().is_some_and(|first| first.0 < sink.given) || changes.last().is_some_and(|last| last.0 >= sink.count) {
+            return Err(Error::Corrupt(String::from("a file's changes are not in order inside it")));
+        }
+        self.sink_hole_run(sink, sink.given, sink.count - sink.given, changes, &mut 0)
+    }
+
+    /// `pointers`, a run of the file from place `first`, onto `sink`,
+    /// each of `changes` from `next` on that falls in it in its place.
+    fn sink_run(&mut self, sink: &mut FileSink, pointers: &[Ptr], first: u64, changes: &[(u64, Ptr)], next: &mut usize) -> Result<()> {
+        let mut i = 0;
+        while i < pointers.len() {
+            let place = first + i as u64;
+            match changes.get(*next) {
+                Some(&(at, pointer)) if at == place => {
+                    self.sink_data(sink, &[pointer])?;
+                    *next += 1;
+                    i += 1;
+                }
+                // (Changes are in order, so none is before `place`.)
+                Some(&(at, _)) if at < first + pointers.len() as u64 => {
+                    let stop = (at - first) as usize;
+                    self.sink_data(sink, &pointers[i..stop])?;
+                    i = stop;
+                }
+                _ => {
+                    self.sink_data(sink, &pointers[i..])?;
+                    i = pointers.len();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `count` holes of the file from place `first` onto `sink`, each of
+    /// `changes` from `next` on that falls among them in its place.
+    fn sink_hole_run(&mut self, sink: &mut FileSink, first: u64, count: u64, changes: &[(u64, Ptr)], next: &mut usize) -> Result<()> {
+        let end = first + count;
+        let mut at = first;
+        while let Some(&(place, pointer)) = changes.get(*next).filter(|change| change.0 < end) {
+            self.sink_holes(sink, place - at)?;
+            self.sink_data(sink, &[pointer])?;
+            at = place + 1;
+            *next += 1;
+        }
+        self.sink_holes(sink, end - at)
     }
 
     /// Data block `n` of a file, with its check, without reading every
@@ -7372,91 +7773,30 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// A version-8 inode: each data block named with its check, through
-    /// as many levels of index blocks as it needs (`depth8`), written
-    /// from the bottom up so each knows the checks of the level below.
+    /// as many levels of index blocks as it needs (`depth8`), each
+    /// written once its pointers are all given (`FileSink`), so it knows
+    /// the checks of the level below.
     /// It keeps the owner, group and mode of the inode it replaces, and
     /// how many names it has (J109) and its attributes (J111), if that
     /// was one of version 8; and it changed now.
     fn write_inode8(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, old: Option<&Inode>) -> Result<Ptr> {
-        let time = self.time_now();
-        let stamp = self.next_stamp();
-        let old = old.filter(|inode| inode.is_v8());
-        let mut meta = old.map_or(Meta { key: self.new_file_key, ..Meta::new(MODE_FILE) }, |inode| inode.meta);
-        meta.changed = time;
-        let links = old.map_or(1, |inode| inode.links);
-        let attributes = old.map_or((0, 0), |inode| inode.attributes);
         // The index blocks of the inode it replaces, where they are the
-        // same, kept (write-batch-1): an append changes the last one, not
-        // every one - a held append to a 100 MiB file wrote fifty new
-        // index blocks, and their copies, for each 4 KiB. Not while the
-        // tree takes copies on or off, nor under a ceiling (a shrink),
-        // nor repairing: there every block is written again.
-        let reuse = old.filter(|inode| inode.inline.is_none() && inode.kind != TYPE_SYMLINK && self.copies == self.sb.copies() && !self.repairing && self.ceiling == u64::MAX);
-        self.write_inode8_from(size, kind, blocks, meta, stamp, time, links, attributes, reuse)
-    }
-
-    /// The same, with the metadata, stamp, time, link count and
-    /// attribute block given.
-    #[allow(clippy::too_many_arguments)]
-    fn write_inode8_as(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, meta: Meta, stamp: u64, time: u64, links: u16, attributes: Ptr) -> Result<Ptr> {
-        self.write_inode8_from(size, kind, blocks, meta, stamp, time, links, attributes, None)
+        // same, kept (write-batch-1, `file_sink`): an append changes the
+        // last one, not every one - a held append to a 100 MiB file wrote
+        // fifty new index blocks, and their copies, for each 4 KiB.
+        let mut sink = self.file_sink(blocks.len() as u64, old)?;
+        self.sink_data(&mut sink, &blocks)?;
+        self.sink_inode(sink, size, kind, old)
     }
 
     /// The same, keeping each index block of `reuse` (the inode replaced)
-    /// whose pointers are the same, byte for byte.
+    /// whose pointers are the same, byte for byte: `blocks`, a list in
+    /// memory already, given to a version-8 index (`index_sink`).
     #[allow(clippy::too_many_arguments)]
     fn write_inode8_from(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, meta: Meta, stamp: u64, time: u64, links: u16, attributes: Ptr, reuse: Option<&Inode>) -> Result<Ptr> {
-        let count = blocks.len();
-        let depth = self.depth8(count as u64);
-        // Deeper than the volume's version allows (version 26's levels
-        // three and four): its caller raises it first (`allow_depth`), so
-        // a file that still needs more - on an encrypted volume - is
-        // refused before anything is written.
-        if depth > max_depth(self.sb.version) {
-            return Err(Error::TooBig);
-        }
-        let mut level = Vec::with_capacity(count);
-        for (number, known) in blocks {
-            level.push((number, self.data_check_of(number, known)));
-        }
-        let old = match reuse {
-            // A damaged old file is replaced all the same (`write_file`):
-            // its index blocks are then not kept, not an error.
-            Some(inode) if inode.is_v8() && inode.depth == depth && depth > 0 => match self.index_levels(inode) {
-                Ok(levels) => levels,
-                Err(error) if damage(&error) => Vec::new(),
-                Err(error) => return Err(error),
-            },
-            _ => Vec::new(),
-        };
-        for height in 1..=depth {
-            let olds = old.get((depth - height) as usize);
-            let mut up = Vec::with_capacity(level.len().div_ceil(INDEX8_POINTERS));
-            for (i, chunk) in level.chunks(INDEX8_POINTERS).enumerate() {
-                // An index block of nothing but holes is a hole itself.
-                if chunk.iter().all(|p| p.0 == 0) {
-                    up.push((0, 0));
-                    continue;
-                }
-                let block = index8_block(chunk);
-                let kept = match olds.and_then(|olds| olds.get(i)) {
-                    // (Its check: the one carried, else the bytes', just
-                    // found the same as `block`.)
-                    Some(&was) if was.0 != 0 && self.read_index(was).is_ok_and(|before| before == block) => Some((was.0, match self.check_of(was.0, was.1) {
-                        0 => block_check(&block),
-                        check => check,
-                    })),
-                    _ => None,
-                };
-                up.push(match kept {
-                    Some(pointer) => pointer,
-                    None => self.write_meta(&block)?,
-                });
-            }
-            level = up;
-        }
-        let inode = Inode { links, attributes, ..Inode::new8(size, kind, count as u64, depth, level, meta, stamp, time) };
-        self.write_meta(&inode.to_block())
+        let mut sink = self.index_sink(blocks.len() as u64, reuse)?;
+        self.sink_data(&mut sink, &blocks)?;
+        self.index_inode(sink, size, kind, meta, stamp, time, links, attributes)
     }
 
     /// Runs a change. If it fails partway, the blocks it allocated were
@@ -8307,9 +8647,12 @@ impl<D: BlockDevice> Volume<D> {
         if inode.is_v8() {
             return self.write_meta(&Inode { meta, time: modified, ..inode }.to_block());
         }
-        let blocks = self.file_blocks(&inode)?;
-        // (An inode of an older layout has one name.)
-        self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, modified, 1, inode.attributes)
+        // Its pointers streamed into a version-8 index (fs-pool-1). (An
+        // inode of an older layout has one name.)
+        let old = self.old_file(Some(&inode), 0)?;
+        let mut sink = self.index_sink(old.count, None)?;
+        self.sink_spliced(&mut sink, &old, old.count, &[])?;
+        self.index_inode(sink, inode.size, inode.kind, meta, inode.stamp, modified, 1, inode.attributes)
     }
 
     // ---- attributes (J111) ---------------------------------------------
@@ -8993,20 +9336,26 @@ impl<D: BlockDevice> Volume<D> {
     /// it was read written anew and the rest as `inode` has them (none:
     /// a tree new in memory): its entry.
     fn write_tree(&mut self, name: &str, tree: &mut Tree, inode: Option<&Inode>) -> Result<DirEntry> {
-        let count = tree.node_count() as usize;
-        let mut blocks = match inode {
-            Some(inode) => self.file_blocks(inode)?,
-            None => Vec::new(),
-        };
-        blocks.resize(count, (0, 0));
+        let count = u64::from(tree.node_count());
+        let mut written: BTreeMap<u64, Ptr> = BTreeMap::new();
         for (number, block) in tree.written() {
-            blocks[number as usize] = self.write_new(&block)?;
+            let number = u64::from(number);
+            if number >= count {
+                return Err(Error::Corrupt(format!("index tree {name} wrote node {number} of its {count}")));
+            }
+            written.insert(number, self.write_new(&block)?);
         }
-        if let Some(at) = blocks.iter().position(|b| b.0 == 0) {
+        let written: Vec<(u64, Ptr)> = written.into_iter().collect();
+        // The rest as the file has them, streamed from its index
+        // (fs-pool-1); none may be missing.
+        let old = self.old_file(inode, 0)?;
+        let mut sink = self.file_sink(count, inode)?;
+        self.sink_spliced(&mut sink, &old, old.count.min(count), &written)?;
+        if let Some(at) = sink.first_hole {
             return Err(Error::Corrupt(format!("index tree {name} has a node {at} never written")));
         }
-        let size = (count * BLOCK_SIZE) as u64;
-        let new = self.write_inode(size, TYPE_FILE, blocks, inode)?;
+        let size = count.checked_mul(BLOCK_SIZE as u64).ok_or(Error::TooBig)?;
+        let new = self.sink_inode(sink, size, TYPE_FILE, inode)?;
         Ok(DirEntry::new(name, new.0, size, TYPE_FILE).checked(new.1))
     }
 
@@ -9617,14 +9966,21 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::IsSocket);
         }
         let inode = self.read_inode((file.inode, file.check))?;
-        let blocks = self.file_blocks(&inode)?;
-        if blocks.len() > self.direct_slots() {
+        let count = if inode.inline.is_some() { 0 } else { self.old_file(Some(&inode), 0)?.count };
+        if count > self.direct_slots() as u64 {
             self.allow_big_files()?;
         }
         self.change(|v| {
             let new_inode = match &inode.inline {
                 Some(data) => v.write_inline(data, Some(&inode))?,
-                None => v.write_inode(file.size, inode.kind, blocks, Some(&inode))?,
+                // Its pointers streamed from its index into the new one
+                // (fs-pool-1), never listed whole.
+                None => {
+                    let old = v.old_file(Some(&inode), 0)?;
+                    let mut sink = v.file_sink(old.count, Some(&inode))?;
+                    v.sink_spliced(&mut sink, &old, old.count, &[])?;
+                    v.sink_inode(sink, file.size, inode.kind, Some(&inode))?
+                }
             };
             let entry = DirEntry::new(&file.name, new_inode.0, file.size, TYPE_FILE).checked(new_inode.1);
             let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
@@ -9843,23 +10199,29 @@ impl<D: BlockDevice> Volume<D> {
                 v.commit(root)?;
                 return Ok(data.len());
             }
-            let mut blocks = v.file_blocks_out(&inode, key)?;
+            // The file's pointers looked up where the write needs them,
+            // never listed whole (fs-pool-1): an inline file's bytes
+            // written out to blocks first.
+            let mut old = v.old_file(Some(&inode), key)?;
+            let old_count = old.count;
             let mut done = 0;
             // The blocks written in one stretch, looked for first just
             // past the file's block before them (alloc-runs-1): a file
             // that grows a write at a time stays in one piece where it
             // can.
-            // (This way takes the file's whole list: a block of it past
-            // what `usize` holds is past any list.)
-            let first = usize::try_from(offset / BLOCK_SIZE as u64).map_err(|_| Error::TooBig)?;
-            let want = end.div_ceil(BLOCK_SIZE as u64) - first as u64;
-            let goal = first.checked_sub(1).and_then(|before| blocks.get(before)).map_or(0, |&(number, _)| if number == 0 { 0 } else { number + 1 });
+            let first = offset / BLOCK_SIZE as u64;
+            let want = end.div_ceil(BLOCK_SIZE as u64) - first;
+            let before = match first.checked_sub(1) {
+                Some(n) => v.old_at(&mut old, n)?,
+                None => None,
+            };
+            let goal = before.map_or(0, |(number, _)| if number == 0 { 0 } else { number + 1 });
             // A write at the end of a file with data asks for room to
             // grow into, as long as the file is (8 blocks at least): a
             // file that grows a piece at a time then moves to new room
             // less often. Not a file's first write: a small file stays
             // where the lowest free blocks are, as written before.
-            let ahead = if first >= blocks.len() && !blocks.is_empty() { (blocks.len() as u64).clamp(8, RUN_MOST) } else { 0 };
+            let ahead = if first >= old_count && old_count > 0 { old_count.clamp(8, RUN_MOST) } else { 0 };
             // A write that starts in a block the file has (a tail filled
             // in, a change in the middle) writes that block again
             // somewhere new, and the place after the block before it is
@@ -9867,54 +10229,65 @@ impl<D: BlockDevice> Volume<D> {
             // There the lowest free block does better, as before - it is
             // often one the last commit freed beside the file (measured:
             // 100 small appends, 26 pieces that way, 100 with a stretch).
-            let rewrites = blocks.get(first).is_some_and(|&(number, _)| number != 0);
+            let rewrites = v.old_at(&mut old, first)?.is_some_and(|(number, _)| number != 0);
             let want = if rewrites { 0 } else { want };
+            // What the write puts in the file, by place: the data's
+            // blocks (and below version 8 a gap's, `gap_block`).
+            let mut changes: Vec<(u64, Ptr)> = Vec::new();
             v.with_data_run(goal, want, ahead, |v| {
                 // A volume that may hold compressed clusters: written a
                 // cluster at a time (J117).
                 if v.compression {
                     let compress = v.wants_compression(&inode)?;
-                    v.write_clusters(&mut blocks, offset, data, compress, key)?;
+                    changes = v.write_clusters(&mut old, offset, data, compress, key)?;
                     done = data.len();
                 }
 
+                // The file's blocks as the write goes on.
+                let mut count = old_count;
                 while done < data.len() {
                     let at = offset + done as u64;
-                    let index = (at / BLOCK_SIZE as u64) as usize;
+                    let index = at / BLOCK_SIZE as u64;
                     let within = (at % BLOCK_SIZE as u64) as usize;
                     let chunk = (BLOCK_SIZE - within).min(data.len() - done);
 
                     // Start from the old contents, so the bytes of the block
                     // this write does not touch survive...
-                    let mut block = match blocks.get(index) {
-                        Some(&old) if old.0 != 0 => v.read_checked(old)?,
+                    let mut block = match v.old_at(&mut old, index)? {
+                        Some(was) if was.0 != 0 => v.read_checked(was)?,
                         _ => empty_block(),
                     };
                     block[within..within + chunk].copy_from_slice(&data[done..done + chunk]);
 
                     // ...and write the result somewhere NEW. The old block is
                     // untouched: the committed tree still points at it.
-                    let new = v.write_data(&block, key)?;
+                    changes.push((index, v.write_data(&block, key)?));
 
-                    if index < blocks.len() {
-                        blocks[index] = new;
-                    } else {
+                    if index >= count {
                         // A write past the end can leave a gap: holes on a
-                        // volume of version 8, else real zeroed blocks
-                        // (`gap_block`).
-                        let gap_start = blocks.len();
-                        blocks.resize(index + 1, (0, 0));
-                        blocks[index] = new;
-                        for slot in gap_start..index {
-                            blocks[slot] = v.gap_block()?;
+                        // volume of version 8 (nothing to do here: the sink
+                        // gives them, however far - not a step a block),
+                        // else real zeroed blocks (`gap_block`), written
+                        // after the block, as before.
+                        if !v.checksumming() {
+                            for slot in count..index {
+                                let gap = v.gap_block()?;
+                                changes.push((slot, gap));
+                            }
                         }
+                        count = index + 1;
                     }
                     done += chunk;
                 }
                 Ok(())
             })?;
-
-            let new_inode = v.write_inode(new_size, inode.kind, blocks, Some(&inode))?;
+            // (In order of place: a gap's blocks were written after the
+            // block past them.)
+            changes.sort_unstable_by_key(|change| change.0);
+            let new_count = if data.is_empty() { old_count } else { old_count.max(end.div_ceil(BLOCK_SIZE as u64)) };
+            let mut sink = v.file_sink(new_count, Some(&inode))?;
+            v.sink_spliced(&mut sink, &old, old_count, &changes)?;
+            let new_inode = v.sink_inode(sink, new_size, inode.kind, Some(&inode))?;
 
             // `file.name` came from the disk, so it is already in its
             // stored form. (C passes the caller's name here, and a
@@ -10010,7 +10383,7 @@ impl<D: BlockDevice> Volume<D> {
                 }
                 entries.truncate((below - c * per).min(per) as usize);
                 // An index block of nothing but holes is a hole itself.
-                let pointer = if entries.iter().all(|p| p.0 == 0) { (0, 0) } else { self.write_meta(&index8_block(&entries))? };
+                let pointer = if entries.iter().all(|&p| p == (0, 0)) { (0, 0) } else { self.write_meta(&index8_block(&entries))? };
                 up.push((c, pointer));
             }
             changes = up;
@@ -10122,34 +10495,38 @@ impl<D: BlockDevice> Volume<D> {
                 let root = v.rewrite_path(&dirs, name, Some(entry))?;
                 return v.commit(root);
             }
-            // (A list of the whole file: one past what `usize` holds is
-            // too big for it.)
-            let slots = usize::try_from(count).map_err(|_| Error::TooBig)?;
-            let mut blocks = Vec::with_capacity(slots);
+            // The file's pointers streamed to its index (fs-pool-1): the
+            // blocks before `offset`'s holes - however many, a pointer for
+            // each level they cover whole - then the data's own, so a
+            // file far bigger than the volume's free space costs what its
+            // data does.
+            let mut sink = v.file_sink(count, old.as_ref())?;
+            let lead = (offset / BLOCK_SIZE as u64).min(count);
             // The data in one stretch of free blocks, if one is there
-            // (alloc-runs-1): the blocks before `offset` are holes.
-            let want = count - (offset / BLOCK_SIZE as u64).min(count);
-            v.with_data_run(0, want, 0, |v| {
+            // (alloc-runs-1).
+            let written = v.with_data_run(0, count - lead, 0, |v| {
                 if compress {
-                    v.write_clusters(&mut blocks, offset, data, true, key)?;
-                    blocks.resize(slots, (0, 0));
+                    return v.write_clusters(&mut OldFile::none(), offset, data, true, key);
                 }
-                for i in blocks.len() as u64..count {
+                // Below version 8 the blocks before `offset` are real
+                // blocks of zeros, written first, as they always were.
+                v.sink_holes(&mut sink, lead)?;
+                let mut blocks = Vec::with_capacity(usize::try_from(count - lead).map_err(|_| Error::TooBig)?);
+                for i in lead..count {
                     let (from, to) = (i * BLOCK_SIZE as u64, (i + 1) * BLOCK_SIZE as u64);
-                    if to <= offset {
-                        blocks.push(v.gap_block()?);
-                        continue;
-                    }
                     // The part of `data` in this block.
                     let (start, stop) = (from.max(offset), to.min(end));
                     let mut block = empty_block();
                     block[(start - from) as usize..(stop - from) as usize].copy_from_slice(&data[(start - offset) as usize..(stop - offset) as usize]);
-                    blocks.push(v.write_data(&block, key)?);
+                    blocks.push((i, v.write_data(&block, key)?));
                 }
-                Ok(())
+                Ok(blocks)
             })?;
-
-            let inode = v.write_file_inode(end, blocks, old.as_ref(), key)?;
+            v.sink_rest(&mut sink, &written)?;
+            v.new_file_key = key;
+            let inode = v.sink_inode(sink, end, TYPE_FILE, old.as_ref());
+            v.new_file_key = 0;
+            let inode = inode?;
             let entry = DirEntry::new(name, inode.0, end, TYPE_FILE).checked(inode.1);
             let root = v.rewrite_path(&dirs, name, Some(entry))?;
             v.commit(root)
@@ -10176,13 +10553,11 @@ impl<D: BlockDevice> Volume<D> {
         if file.kind == TYPE_SOCKET {
             return Err(Error::IsSocket);
         }
-        // (A cut or a growth writes the file's whole list: one past what
-        // `usize` holds is too big for it.)
-        let count = usize::try_from(length.div_ceil(BLOCK_SIZE as u64)).map_err(|_| Error::TooBig)?;
-        if count > self.direct_slots() {
+        let count = length.div_ceil(BLOCK_SIZE as u64);
+        if count > self.direct_slots() as u64 {
             self.allow_big_files()?;
         }
-        self.allow_depth(length.div_ceil(BLOCK_SIZE as u64))?;
+        self.allow_depth(count)?;
         // Made shorter, it gives room back: it may use what a full
         // volume keeps for that.
         let spending = if length < file.size { Spending::Removal } else { Spending::Change };
@@ -10200,44 +10575,55 @@ impl<D: BlockDevice> Volume<D> {
                 let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
                 return v.commit(root);
             }
-            let mut blocks = v.file_blocks_out(&inode, key)?;
+            // What it keeps streamed from its index, never listed whole
+            // (fs-pool-1): only what the cut or the growth changes is
+            // looked up and written - an inline file's bytes written out
+            // to blocks first.
+            let mut old = v.old_file(Some(&inode), key)?;
+            let old_count = old.count;
+            // What the change puts in the file, by place.
+            let mut changes: BTreeMap<u64, Ptr> = BTreeMap::new();
             // A compressed cluster (J117) the cut falls in, or the file
             // grows past the end of: read whole, cut, written again.
-            let old_count = blocks.len();
-            let mut cluster = None;
+            let mut cluster = false;
             let reaching = if count <= old_count { count.checked_sub(1) } else { old_count.checked_sub(1) };
-            if let Some(c) = reaching.map(|n| n / CLUSTER_BLOCKS).filter(|_| v.compression) {
-                let old_range = cluster_range(c, old_count);
-                if compressed_in(&blocks[old_range.clone()]).is_some() {
-                    let range = cluster_range(c, count);
-                    let mut bytes = v.cluster_bytes(&blocks[old_range])?;
-                    bytes.resize(range.len() * BLOCK_SIZE, 0);
-                    let keep = (length - (range.start * BLOCK_SIZE) as u64).min(bytes.len() as u64) as usize;
+            if let Some(c) = reaching.map(|n| n / CLUSTER_BLOCKS as u64).filter(|_| v.compression) {
+                let slots = v.old_cluster(&mut old, c)?;
+                if compressed_in(&slots).is_some() {
+                    let range = cluster_places(c, count);
+                    let mut bytes = v.cluster_bytes(&slots)?;
+                    bytes.resize((range.end - range.start) as usize * BLOCK_SIZE, 0);
+                    let keep = (length - range.start * BLOCK_SIZE as u64).min(bytes.len() as u64) as usize;
                     bytes[keep..].fill(0);
                     let compress = v.wants_compression(&inode)?;
-                    cluster = Some((range, v.store_cluster(&bytes, compress, key)?));
+                    let stored = v.store_cluster(&bytes, compress, key)?;
+                    changes.extend(range.zip(stored));
+                    cluster = true;
                 }
             }
-            blocks.truncate(count);
             // A cut inside a block: the bytes after it are zeroed, in a
             // new copy of the block - past a file's end there are only
             // zeros, which a file grown again later reads.
             let tail = (length % BLOCK_SIZE as u64) as usize;
-            if length < file.size && tail != 0 && cluster.is_none() {
-                if let Some(&last) = blocks.get(count - 1).filter(|p| p.0 != 0) {
+            if length < file.size && tail != 0 && !cluster {
+                if let Some(last) = v.old_at(&mut old, count - 1)?.filter(|p| p.0 != 0) {
                     let mut block = v.read_checked(last)?;
                     block[tail..].fill(0);
-                    blocks[count - 1] = v.write_data(&block, key)?;
+                    changes.insert(count - 1, v.write_data(&block, key)?);
                 }
             }
-            while blocks.len() < count {
-                let gap = v.gap_block()?;
-                blocks.push(gap);
+            // Grown: holes on a volume of version 8; below it real blocks
+            // of zeros (`gap_block`), written after the tail, as before.
+            if !v.checksumming() {
+                for slot in old_count..count {
+                    let gap = v.gap_block()?;
+                    changes.insert(slot, gap);
+                }
             }
-            if let Some((range, slots)) = cluster {
-                blocks[range].copy_from_slice(&slots);
-            }
-            let new_inode = v.write_inode(length, inode.kind, blocks, Some(&inode))?;
+            let changes: Vec<(u64, Ptr)> = changes.into_iter().collect();
+            let mut sink = v.file_sink(count, Some(&inode))?;
+            v.sink_spliced(&mut sink, &old, old_count.min(count), &changes)?;
+            let new_inode = v.sink_inode(sink, length, inode.kind, Some(&inode))?;
             let entry = DirEntry::new(&file.name, new_inode.0, length, TYPE_FILE).checked(new_inode.1);
             let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
             v.commit(root)
@@ -10999,10 +11385,6 @@ impl<D: BlockDevice> Volume<D> {
                 TYPE_DIR => self.upgrade_directory((entry.inode, entry.check), depth + 1, done)?,
                 TYPE_FILE => {
                     let inode = self.read_inode((entry.inode, entry.check))?;
-                    let mut blocks = self.file_blocks(&inode)?;
-                    for block in blocks.iter_mut().filter(|b| b.0 != 0 && b.1 == 0) {
-                        block.1 = block_check(&self.read(block.0)?);
-                    }
                     let meta = if inode.is_v8() { inode.meta } else { Meta { changed: inode.time, ..Meta::new(MODE_FILE) } };
                     let links = if inode.is_v8() { inode.links } else { 1 };
                     // Its attribute block too, where blocks get copies
@@ -11016,7 +11398,24 @@ impl<D: BlockDevice> Volume<D> {
                     if inode.inline.is_some() {
                         self.write_meta(&Inode { attributes, ..inode }.to_block())?
                     } else {
-                        self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, inode.time, links, attributes)?
+                        // Its pointers walked an index block at a time into
+                        // its new index (fs-pool-1), never listed whole: a
+                        // hole stays one, and a data block without a check
+                        // is read once to be summed.
+                        let count = self.old_file(Some(&inode), 0)?.count;
+                        let mut sink = self.index_sink(count, None)?;
+                        self.walk_file(&inode, &mut |v, reach| match reach {
+                            Reach::Meta(_) => Ok(()),
+                            Reach::Data(pointers) => {
+                                let mut run = pointers.to_vec();
+                                for block in run.iter_mut().filter(|b| b.0 != 0 && b.1 == 0) {
+                                    block.1 = block_check(&v.read(block.0)?);
+                                }
+                                v.sink_data(&mut sink, &run)
+                            }
+                            Reach::Hole(count) => v.sink_holes(&mut sink, count),
+                        })?;
+                        self.index_inode(sink, inode.size, inode.kind, meta, inode.stamp, inode.time, links, attributes)?
                     }
                 }
                 // A name of a file in the inode table (J109): a number,
@@ -18629,6 +19028,45 @@ mod tests {
     }
 
     #[test]
+    fn a_wipe_step_that_fails_partway_counts_and_zeroes_no_batch_twice() {
+        // Free blocks in more runs than a batch (RUNS_BATCH), and the disk
+        // failing in the last batch: the batches before it stay counted
+        // and the next step starts at the one that failed, so the wipe
+        // counts each free block once, as one that never failed does
+        // (fs-pool-1).
+        let total = 16384;
+        let mut device = MemDevice::new(total);
+        format8(&mut device, total).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        for n in 0..2400 {
+            v.put(&format!("f{n}"), &bytes(BLOCK_SIZE, n as u8 | 1)).unwrap();
+        }
+        for n in (0..2400).step_by(2) {
+            v.delete(&format!("f{n}")).unwrap();
+        }
+        let wiped = |v: &mut Volume<MemDevice>, fail: Option<usize>| {
+            let mut wipe = v.wipe_start().unwrap();
+            let held: BTreeSet<u64> = v.freed.iter().copied().collect();
+            let (_, next) = v.free_runs(FIRST_DATA, total, wipe.older.as_ref(), &held);
+            assert!(next < total, "more than one batch");
+            v.device.writes_left = fail;
+            assert!(v.trim_step(&mut wipe, total).is_err() == fail.is_some());
+            let (told, next) = (wipe.told, wipe.next);
+            v.device.writes_left = None;
+            while !v.trim_step(&mut wipe, total).unwrap() {}
+            (told, next, wipe.told)
+        };
+        let blocks = v.into_device().blocks;
+        let (_, _, whole) = wiped(&mut Volume::mount(MemDevice { blocks: blocks.clone(), writes_left: None }).unwrap(), None);
+        // (One step wrote `whole` blocks: the disk fails ten before the
+        // end, in the free stretch after every file.)
+        let mut failing = Volume::mount(MemDevice { blocks, writes_left: None }).unwrap();
+        let (before, next, after) = wiped(&mut failing, Some(usize::try_from(whole).unwrap() - 10));
+        assert!(before > 0 && (FIRST_DATA..total).contains(&next), "{before} told before the failure, from {next}");
+        assert_eq!(after, whole, "each free block counted once");
+    }
+
+    #[test]
     fn a_wipe_in_steps_with_commits_between_writes_over_no_block_a_tree_needs() {
         let mut v = checked();
         v.put("keep", &bytes(5 * BLOCK_SIZE, 1)).unwrap();
@@ -19248,6 +19686,34 @@ mod tests {
             let want = &model[offset..(offset + len).min(model.len())];
             assert!(&buffer[..got] == want, "{what}: {len} bytes at {offset}");
         }
+    }
+
+    #[test]
+    fn an_index_block_of_nothing_but_a_cluster_s_markers_is_kept_not_made_a_hole() {
+        // 343 blocks: the last cluster (slots 336..343) compresses to a
+        // block or two, so slots 341 and 342 - all of the second index
+        // block - are its markers, (0, mark). Taken for holes (block 0),
+        // the index block was a hole and the cluster's compressed bytes
+        // read back as the file's (fs-pool-1).
+        let mut v = checked();
+        v.create("c").unwrap();
+        compressed(&mut v, "c");
+        let mut model = compressible(343 * BLOCK_SIZE - 10, 3);
+        v.write_at("c", 0, &model).unwrap();
+        same(&mut v, "c", &model, "written");
+        let file = v.lookup("c").unwrap();
+        let inode = v.read_inode((file.inode, file.check)).unwrap();
+        assert_eq!((inode.depth, inode.blocks.len()), (1, 2));
+        assert_ne!(inode.blocks[1], 0, "the markers' index block written");
+        // A byte of the last cluster written again (the slow write: the
+        // fast one is not for a compressing volume), and put.
+        model[341 * BLOCK_SIZE + 5] ^= 0x55;
+        v.write_at("c", 341 * BLOCK_SIZE as u64 + 5, &model[341 * BLOCK_SIZE + 5..341 * BLOCK_SIZE + 6]).unwrap();
+        same(&mut v, "c", &model, "a byte of the last cluster changed");
+        v.put("c", &model).unwrap();
+        same(&mut v, "c", &model, "put");
+        let report = crate::check::check(v.device_mut()).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
     }
 
     #[test]
@@ -22426,6 +22892,27 @@ mod tests {
         v
     }
 
+    #[test]
+    fn a_write_of_a_byte_far_past_a_small_file_s_end_takes_no_step_a_block_of_the_gap() {
+        // 2^41 blocks past a file of one: the gap is holes, given whole
+        // by the sink, with no step for each of its blocks (a loop that
+        // did nothing for each was one only an optimizing build dropped)
+        // (fs-pool-1). (A file reaches no further than its volume.)
+        let mut v = sparse26(1 << 42);
+        v.put("f", b"one").unwrap();
+        let far = (1u64 << 41) * BLOCK_SIZE as u64 + 5;
+        let started = std::time::Instant::now();
+        v.write_at("f", far, b"x").unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+        assert_eq!(v.metadata("f").unwrap().size, far + 1);
+        let file = v.lookup("f").unwrap();
+        let mut buffer = [0xEE; 8];
+        assert_eq!(v.read_at(&file, far - 4, &mut buffer).unwrap(), 5);
+        assert_eq!(&buffer[..5], b"\0\0\0\0x");
+        assert_eq!(v.read_at(&file, 0, &mut buffer[..3]).unwrap(), 3);
+        assert_eq!(&buffer[..3], b"one");
+    }
+
     /// The same on a sparse disk (`Sparse`).
     fn sparse26(total: u64) -> Volume<Sparse> {
         let mut device = Sparse { blocks: Default::default(), total };
@@ -22825,6 +23312,175 @@ mod tests {
         v.delete("f").unwrap();
         let v = clean_of(v);
         assert!(v.used.count() < used - 20, "its blocks freed");
+    }
+
+    /// The most memory a change of a sparse file past 2^32 blocks may
+    /// take (`heap`): a list of its pointers would be 64 GiB.
+    const SPARSE_MOST: u64 = 4 << 20;
+
+    /// `change`, on a volume holding a sparse file past 2^32 blocks, held
+    /// to SPARSE_MOST of memory, and to a disk of the blocks really
+    /// written and a map of a few pages.
+    fn bounded(v: &mut Volume<Sparse>, what: &str, change: &mut dyn FnMut(&mut Volume<Sparse>)) {
+        let mark = crate::heap::mark();
+        change(v);
+        let most = crate::heap::most_since(mark);
+        assert!(most < SPARSE_MOST, "{what}: {most} bytes at most");
+        assert!(v.device.blocks.len() < 2000, "{what}: {} blocks on the disk", v.device.blocks.len());
+        assert!(v.used.pages_there() <= 6, "{what}: {} pages of the map", v.used.pages_there());
+    }
+
+    #[test]
+    fn a_sparse_file_past_2_to_the_32_blocks_is_cut_written_put_copied_and_resized_in_bounded_memory() {
+        // Files of more than 2^32 blocks, a few ranges written and the rest
+        // holes, through every change that writes a file again whole: a
+        // write that takes one from no index to three levels, and writes
+        // under compression (`write_at`'s slow way); a growth and cuts
+        // (`truncate`), one inside a compressed cluster; a put far past its
+        // start; a touch; copies turned on, which writes every file again;
+        // and a resize with them. Each is held to SPARSE_MOST of memory
+        // (`bounded`). The volume: 32 TiB, on a sparse disk of 64.
+        let total = 1u64 << 33;
+        let mut device = Sparse { blocks: Default::default(), total: 2 * total };
+        format26(&mut device, total).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        let far = (1u64 << 32) + 7;
+        let at = |block: u64| block * BLOCK_SIZE as u64;
+        let middle = 1u64 << 31;
+        bounded(&mut v, "a put", &mut |v| v.put("f", &pattern(5 * BLOCK_SIZE, 1)).unwrap());
+        bounded(&mut v, "a write from no index to three levels", &mut |v| assert_eq!(v.write_at("f", at(far) + 5, b"far").unwrap(), 3));
+        assert_eq!((inode26(&mut v, "f").depth, inode26(&mut v, "f").block_count), (3, far + 1));
+        bounded(&mut v, "a write in the middle", &mut |v| assert_eq!(v.write_at("f", at(middle) + 1, b"middle").unwrap(), 6));
+        bounded(&mut v, "a growth", &mut |v| v.truncate("f", at(far + 1000) + 9).unwrap());
+        assert_eq!(inode26(&mut v, "f").block_count, far + 1001);
+        assert_eq!(read_range(&mut v, "f", at(far) + 4, 5), b"\0far\0");
+        bounded(&mut v, "a cut inside a written block", &mut |v| v.truncate("f", at(middle) + 4).unwrap());
+        bounded(&mut v, "a put far past its start", &mut |v| v.put_at("g", at(far) + 2, b"put far").unwrap());
+        bounded(&mut v, "a touch", &mut |v| v.touch("f").unwrap());
+        // Compression (J117): every write the slow way, a cluster at a
+        // time; g's first cluster compressed, then cut inside.
+        v.allow_compression().unwrap();
+        v.set_attribute("g", Attribute::new(COMPRESS_ATTRIBUTE, crate::format::attribute_type::RAW, b"")).unwrap();
+        bounded(&mut v, "a compressed write", &mut |v| assert_eq!(v.write_at("g", at(2), &[7; 3 * BLOCK_SIZE]).unwrap(), 3 * BLOCK_SIZE));
+        assert!(compressed_in(&cluster_of(&mut v, "g", 0)).is_some(), "g's first cluster compressed");
+        bounded(&mut v, "a write past the end, compressed", &mut |v| assert_eq!(v.write_at("g", at(far + 20), b"end").unwrap(), 3));
+        bounded(&mut v, "a write the slow way", &mut |v| assert_eq!(v.write_at("f", 3, b"!").unwrap(), 1));
+        bounded(&mut v, "a cut inside a compressed cluster", &mut |v| v.truncate("g", at(3) + 100).unwrap());
+        // Copies on: every file and directory written again with its
+        // copies, its pointers streamed (`upgrade_directory`); then a
+        // resize, which drops them and makes them again.
+        bounded(&mut v, "copies on", &mut |v| v.allow_copies().unwrap());
+        bounded(&mut v, "a resize with copies", &mut |v| v.resize(total + (1 << 20)).unwrap());
+        let mut v = clean_of(v);
+        assert_eq!(v.superblock().total_blocks, total + (1 << 20));
+        let f = v.lookup("f").unwrap();
+        assert_eq!(f.size, at(middle) + 4);
+        let mut start = pattern(5 * BLOCK_SIZE, 1);
+        start[3] = b'!';
+        assert_eq!(read_range(&mut v, "f", 0, 5 * BLOCK_SIZE), start);
+        assert_eq!(read_range(&mut v, "f", at(middle), 4), b"\0mid");
+        assert_eq!(read_range(&mut v, "f", at(middle) / 2, 8), [0; 8], "a hole");
+        let g = v.lookup("g").unwrap();
+        assert_eq!(g.size, at(3) + 100);
+        let mut kept = vec![0; 2 * BLOCK_SIZE];
+        kept.extend_from_slice(&[7; BLOCK_SIZE + 100]);
+        assert_eq!(read_range(&mut v, "g", 0, kept.len()), kept);
+        // One past u32 kept through copies and the resize.
+        bounded(&mut v, "a put far past its start, copies on", &mut |v| v.put_at("h", at(far) + 1, b"kept far").unwrap());
+        let mut v = clean_of(v);
+        assert_eq!(inode26(&mut v, "h").block_count, far + 1);
+        assert_eq!(read_range(&mut v, "h", at(far), 9), b"\0kept far");
+        bounded(&mut v, "a hold", &mut |v| {
+            let id = v.hold_file("h").unwrap();
+            assert!(v.held_blocks() < 20, "the blocks it uses, not its holes");
+            v.release_hold(id);
+        });
+        let used = v.used.count();
+        bounded(&mut v, "a removal", &mut |v| v.delete("h").unwrap());
+        assert!(v.used.count() < used, "its blocks freed");
+    }
+
+    #[test]
+    fn a_file_s_index_built_as_its_pointers_come_is_the_list_s() {
+        // Runs of data pointers and holes at random - holes that start and
+        // end anywhere, across index blocks and whole levels - given to an
+        // index of every depth (the test's small reaches put a file of a
+        // few blocks at four levels), against the list of them: the file
+        // walked back is the list, no index block of nothing but holes is
+        // written, and built again in place of itself, every index block is
+        // kept.
+        let mut v = sparse26(1 << 24);
+        (v.depths, v.deeper) = ((2, 4), (8, 16));
+        let mut state = 0x51ce_u64;
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % below
+        };
+        let per = INDEX8_POINTERS as u64;
+        for round in 0..60 {
+            let count = match round % 4 {
+                0 => 1 + random(20),
+                1 => 1 + random(3 * per),
+                2 => 1 + random(per * per + 2 * per),
+                _ => per * per * (1 + random(3)) + random(3) * per + random(2),
+            };
+            let mut list: Vec<Ptr> = Vec::new();
+            let mut sink = v.index_sink(count, None).unwrap();
+            while (list.len() as u64) < count {
+                let left = count - list.len() as u64;
+                let longest = if random(3) == 0 { 3 * per * per } else { per + 7 };
+                let run = 1 + random(left.min(longest));
+                if random(3) == 0 {
+                    let pointers: Vec<Ptr> = (0..run).map(|i| if random(9) == 0 { (0, 0) } else { ((1 << 23) + (list.len() as u64 + i) % 5000, 1) }).collect();
+                    v.sink_data(&mut sink, &pointers).unwrap();
+                    list.extend(pointers);
+                } else {
+                    v.sink_holes(&mut sink, run).unwrap();
+                    list.resize(list.len() + run as usize, (0, 0));
+                }
+            }
+            let meta = Meta::new(MODE_FILE);
+            let built = v.index_inode(sink, count * BLOCK_SIZE as u64, TYPE_FILE, meta, 1, 2, 1, (0, 0)).unwrap();
+            let inode = v.read_inode(built).unwrap();
+            assert_eq!(inode.depth, v.depth8(count), "round {round}");
+            let (index, data) = v.file_layout(&inode).unwrap();
+            assert!(data == list, "round {round}: {count} blocks");
+            for &number in &index {
+                let block = v.read(number).unwrap();
+                assert!((0..per as usize).any(|i| get_pointer(&block, i * POINTER, VERSION_BIG).is_some_and(|p| p.0 != 0)), "round {round}: an index block of holes written");
+            }
+            // In place of itself: every index block kept.
+            let mut again = v.index_sink(count, Some(&inode)).unwrap();
+            let old = v.old_file(Some(&inode), 0).unwrap();
+            v.sink_spliced(&mut again, &old, count, &[]).unwrap();
+            let rebuilt = v.index_inode(again, count * BLOCK_SIZE as u64, TYPE_FILE, meta, 1, 2, 1, (0, 0)).unwrap();
+            let rebuilt = v.read_inode(rebuilt).unwrap();
+            assert_eq!(v.file_layout(&rebuilt).unwrap().0, index, "round {round}: index blocks kept");
+        }
+        // More than the file was to have, either way, is refused.
+        let mut sink = v.index_sink(5, None).unwrap();
+        v.sink_holes(&mut sink, 4).unwrap();
+        assert!(v.sink_data(&mut sink, &[(FIRST_DATA, 1), (FIRST_DATA, 1)]).is_err());
+        assert!(v.sink_holes(&mut sink, 2).is_err());
+        assert!(v.index_inode(sink, 5, TYPE_FILE, Meta::new(MODE_FILE), 1, 2, 1, (0, 0)).is_err(), "one short");
+    }
+
+    /// `length` bytes of `path` from `offset`.
+    fn read_range<D: BlockDevice>(v: &mut Volume<D>, path: &str, offset: u64, length: usize) -> Vec<u8> {
+        let file = v.lookup(path).unwrap();
+        let mut buffer = vec![0xAA; length];
+        assert_eq!(v.read_at(&file, offset, &mut buffer).unwrap(), length);
+        buffer
+    }
+
+    /// The slots of cluster `c` of `path`.
+    fn cluster_of<D: BlockDevice>(v: &mut Volume<D>, path: &str, c: u64) -> Vec<Ptr> {
+        let file = v.lookup(path).unwrap();
+        let inode = v.read_inode((file.inode, file.check)).unwrap();
+        let mut old = v.old_file(Some(&inode), 0).unwrap();
+        v.old_cluster(&mut old, c).unwrap()
     }
 
     #[test]
@@ -23322,6 +23978,67 @@ mod tests {
             let device = v.into_device();
             assert!(device.blocks.len() < 200, "{} blocks on the disk", device.blocks.len());
         }
+    }
+
+    #[test]
+    fn an_allocation_on_a_jama_map_used_in_thousands_of_tables_walks_none_of_them() {
+        // Something used in 2,000 tables of the map's page directory (64
+        // GiB of the volume each, 128 TiB apart in all): each allocation's
+        // reserve asks the pages there (`jama::worst`), which the map
+        // keeps as they come and go - no walk of the tables, which would
+        // be 2,000 visits an allocation here, and some 1,600 at 100 TiB
+        // used.
+        let total = 1u64 << 36;
+        let mut v = big26(total, total);
+        let table = 32768 * 512;
+        for t in 0..2000u64 {
+            if v.used.set(crate::format::INLINE8_BITS as u64 + t * table + 3, true) {
+                v.used_count += 1;
+            }
+        }
+        assert!(v.used.tables_there() >= 2000);
+        let walks = crate::bitmap::whole_walks();
+        for _ in 0..1000 {
+            v.allocate().unwrap();
+        }
+        assert_eq!(crate::bitmap::whole_walks(), walks, "no table walked");
+        assert_eq!(v.used.pages_there(), v.used.pages_counted());
+        assert_eq!(v.reserve(Spending::Removal), jama::worst(v.used.pages_there(), jama::leaves(total)));
+    }
+
+    #[test]
+    fn a_damaged_index_file_that_says_2_to_the_40_blocks_takes_check_no_memory_for_them() {
+        // The names map's inode written over (with a check that holds) by
+        // one of 2^40 blocks, all holes: the check reads the indexes'
+        // files whole, and would take 4 PiB of zeros for it. A file read
+        // whole is written without holes: the file is damaged, and the
+        // check's memory stays small.
+        let mut v = sparse26(1 << 20);
+        v.make_index("rating", crate::format::attribute_type::INT32).unwrap();
+        v.put("a", b"one").unwrap();
+        let count = 1u64 << 40;
+        let depth = 4;
+        let size = count * BLOCK_SIZE as u64;
+        v.change(|v| {
+            let names = v.find(&[INDEX_DIR], NAMES_FILE)?.ok_or(Error::NotFound)?;
+            let inode = v.read_inode((names.inode, names.check))?;
+            let damaged = Inode::new8(size, TYPE_FILE, count, depth, vec![(0, 0); Inode::pointers8(count, depth)], inode.meta, inode.stamp, inode.time);
+            let written = v.write_meta(&damaged.to_block())?;
+            let entry = DirEntry::new(NAMES_FILE, written.0, size, TYPE_FILE).checked(written.1);
+            let root = v.rewrite_path_from(v.root(), &[INDEX_DIR], NAMES_FILE, Some(entry))?;
+            v.commit(root)
+        })
+        .unwrap();
+        let mut device = v.into_device();
+        let mark = crate::heap::mark();
+        let report = crate::check::check(&mut device).unwrap();
+        let most = crate::heap::most_since(mark);
+        assert!(most < 16 << 20, "{most} bytes at most");
+        assert!(
+            report.problems.iter().any(|p| p.kind == crate::check::Kind::Damaged && p.what.contains("in a file read whole, which is written without holes")),
+            "{:?}",
+            report.problems
+        );
     }
 
     #[test]
