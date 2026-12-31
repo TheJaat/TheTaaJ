@@ -332,6 +332,18 @@ impl BlockDevice for Disk {
     fn mounted(&mut self, generation: u64) -> Result<(), taajfs::Refusal> {
         each!(self, d => d.mounted(generation))
     }
+    fn scrub_block(&mut self, number: u64, buffer: &mut Block, check: u32, mend: bool) -> Result<taajfs::Scrubbed, DeviceError> {
+        each!(self, d => d.scrub_block(number, buffer, check, mend))
+    }
+    fn resilver_stamp(&self) -> Option<u64> {
+        each!(self, d => d.resilver_stamp())
+    }
+    fn resilver_done(&mut self, stamp: u64) -> bool {
+        each!(self, d => d.resilver_done(stamp))
+    }
+    fn makes_pool(&self) -> bool {
+        each!(self, d => d.makes_pool())
+    }
 }
 
 impl KeySlots for Disk {

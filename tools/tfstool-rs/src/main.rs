@@ -129,6 +129,17 @@ usage: tfstool [--key-file FILE] <command> ...   FILE: the 32-byte key of an enc
                                            a pool on the images (which exist, sparse), <out> naming it
        tfstool pool status <pool>          <pool>: pool:a.img,b.img,... or mkpool's <out>, wherever an
                                            image is taken; [--degraded] before the command: a member missing
+       tfstool pool replace <pool> <old> <new>   a member (its id, or its image) replaced by a new image
+       tfstool pool attach <pool> <member> <new>   a side added to the member's column
+       tfstool pool attach <image> <new>   a volume on one image made a mirror of two (offline)
+       tfstool pool detach <pool> <member>       a side removed (its column keeps an ONLINE one)
+       tfstool pool offline|online <pool> <member> [--discard]   a side taken out, or back
+       tfstool pool add <pool> <image> | --mirror A B ... | --stripe A B ... [--unit BLOCKS]
+                                           a new group (or the EMPTY one finished, given its images)
+       tfstool pool scrub <pool>           every block read on every side, mended; a resilver finished
+       tfstool pool import --only <member>... <pool>   a split brain settled: the others overwritten
+       tfstool damage <pool> --member <member> <name>   a byte of one side's copy of the file's inode
+       tfstool copies <image> --off        the copies of the metadata dropped
        tfstool gpt   <disk> <image> [esp]
        tfstool bios  <disk> <mbr> <stage1> <stage2>";
 
@@ -220,8 +231,35 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
         [_, image, ..] if key().is_some() && tfstool::pool::members(image).is_some() => Err(String::from("--key-file given, but a pool is not encrypted")),
         ["pool", "status", image] => {
             let names = tfstool::pool::members(image).ok_or_else(|| format!("pool: {image} is not a pool (pool:a.img,b.img, or a pool file)"))?;
-            let pool = tfstool::pool::assemble(&names, true, degraded())?;
+            let mut pool = tfstool::pool::assemble(&names, true, degraded())?;
+            // Judged as a mount would judge it, nothing written.
+            let judged = pool.inspect();
             print!("{}", pool.status());
+            for note in pool.notes() {
+                println!("note: {note}");
+            }
+            match judged {
+                Ok(()) => Ok(ExitCode::SUCCESS),
+                Err(why) => {
+                    println!("pool: not mountable: {why}");
+                    Ok(ExitCode::FAILURE)
+                }
+            }
+        }
+
+        ["pool", "import", "--only", rest @ ..] if rest.len() >= 2 => pool_import(rest[rest.len() - 1], &rest[..rest.len() - 1]),
+        ["pool", "attach", image, new] if tfstool::pool::members(image).is_none() => pool_convert(image, new),
+        ["pool", command @ ("replace" | "attach" | "detach" | "offline" | "online" | "add" | "scrub"), image, rest @ ..] => pool_command(command, image, rest),
+        ["damage", image, "--member", member, name] => damage_member(image, member, name),
+        ["copies", image, "--off"] => {
+            let mut v = open(image)?;
+            if !v.superblock().copies() {
+                println!("copies: none to drop");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let free = v.free_blocks();
+            v.drop_copies().map_err(|e| format!("copies: {e}"))?;
+            println!("copies: dropped; version {} ({} blocks given back)", v.superblock().version, v.free_blocks() - free);
             Ok(ExitCode::SUCCESS)
         }
 
@@ -253,8 +291,10 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
         }
         ["dump", image] => {
             let mut disk = match tfstool::pool::members(image) {
-                // A pool: its members read, nothing written.
-                Some(names) => Disk::Pool(Box::new(tfstool::pool::assemble(&names, true, degraded())?)),
+                // A pool: its members read, nothing written; judged as a
+                // mount would judge it (a split brain is not reported as
+                // one side's tree).
+                Some(names) => Disk::Pool(Box::new(inspected(&names)?)),
                 None => {
                     let file = File::open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
                     Disk::open(FileDevice::new(file), key().as_ref())?
@@ -544,7 +584,8 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
 /// find it.
 fn fsck(image: &str, repair: bool, upgrade: bool) -> Result<ExitCode, String> {
     if let Some(names) = tfstool::pool::members(image) {
-        let device = Disk::Pool(Box::new(tfstool::pool::assemble(&names, !(repair || upgrade), degraded())?));
+        let pool = if repair || upgrade { tfstool::pool::assemble(&names, false, degraded())? } else { inspected(&names)? };
+        let device = Disk::Pool(Box::new(pool));
         let (_, status) = tfstool::fsck::fsck_with(device, None, repair, upgrade, &mut io::stdout().lock()).map_err(|e| format!("fsck: {e}"))?;
         return Ok(ExitCode::from(status));
     }
@@ -1127,6 +1168,336 @@ fn resize(image: &str, blocks: u64, grow: bool) -> Result<ExitCode, String> {
         File::options().write(true).open(image).and_then(|f| f.set_len(end * BLOCK_SIZE as u64)).map_err(|e| format!("{command}: {e}"))?;
     }
     println!("{command}: {old} -> {blocks} blocks; version {}; {} free", v.superblock().version, v.free_blocks());
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A pool assembled to be read (`fsck`, `dump`): judged as a mount would
+/// judge it - a split brain, a degraded pool without `--degraded`, refused
+/// as the mount refuses them - and nothing written.
+fn inspected(names: &[String]) -> Result<taajfs::Pool<FileDevice>, String> {
+    let mut pool = tfstool::pool::assemble(names, true, degraded())?;
+    pool.inspect().map_err(|why| format!("pool: {why}"))?;
+    Ok(pool)
+}
+
+/// A pool's volume mounted to be changed, its id and its images.
+type OpenPool = (Volume<Disk>, [u8; 16], Vec<String>);
+
+/// The pool's volume, mounted to be changed, its id and its images.
+fn open_pool(image: &str) -> Result<OpenPool, String> {
+    let names = tfstool::pool::members(image).ok_or_else(|| format!("pool: {image} is not a pool (pool:a.img,b.img, or a pool file)"))?;
+    let mut v = open(image)?;
+    let id = v.device_mut().pool().map(|p| p.id()).ok_or("pool: not a pool")?;
+    Ok((v, id, names))
+}
+
+/// The members being rebuilt rebuilt: walks run until none is (each walk
+/// after a change of them starts from nothing), at most four. What to
+/// tell.
+fn resilver_all(v: &mut Volume<Disk>) -> Result<String, String> {
+    let mut said = String::new();
+    for _ in 0..4 {
+        let scrub = v.scrub_whole().map_err(|e| format!("pool: scrub: {e}"))?;
+        let c = scrub.counts();
+        said = format!("scrub: {} blocks read on every side, {} mended, {} lost, {} unknown, {} not read", c.pairs, c.mended, c.lost, c.unknown, c.errors);
+        if scrub.resilvered() {
+            said.push_str("; the members being rebuilt are ONLINE");
+        }
+        if taajfs::BlockDevice::resilver_stamp(v.device()).is_none() {
+            return Ok(said);
+        }
+        if scrub.waits() && c.errors > 0 {
+            return Err(format!("{said}; members are still being rebuilt (blocks not read): run `tfstool pool scrub` again"));
+        }
+    }
+    Err(format!("{said}; members are still being rebuilt: run `tfstool pool scrub` again"))
+}
+
+/// `tfstool pool replace|attach|detach|offline|online|add|scrub POOL ...`
+/// (fs-pool-1, taajfs-pools.md parts 2 and 4): each change one commit of
+/// the tree unchanged (two for `add`); then a member made RESILVERING is
+/// rebuilt before the command ends. A new image is put in the pool file
+/// before the change's commit (so a cut leaves it named), and an image
+/// the pool let go is taken out after.
+fn pool_command(command: &str, image: &str, rest: &[&str]) -> Result<ExitCode, String> {
+    let (mut v, pool_id, names) = open_pool(image)?;
+    let named = |text: &str| tfstool::pool::member_named(text, &pool_id);
+    let reproducible = mode().reproducible();
+    let mut added: Vec<String> = Vec::new();
+    let told = (|| -> Result<String, String> {
+    Ok(match (command, rest) {
+        ("replace", [old, new]) => {
+            let old = named(old)?;
+            let id = tfstool::pool::new_member_id(new, reproducible)?;
+            let device = tfstool::pool::open_new(new, &names)?;
+            added.push(new.to_string());
+            name_with(image, &names, &added)?;
+            v.pool_change(|d| d.pool().ok_or("not a pool")?.replace(&old, device, id)).map_err(|e| format!("pool replace: {e}"))?;
+            format!("pool replace: {new} is member {} in its place, being rebuilt", volume_id_text(&id))
+        }
+        ("attach", [existing, new]) => {
+            let existing = named(existing)?;
+            let id = tfstool::pool::new_member_id(new, reproducible)?;
+            let device = tfstool::pool::open_new(new, &names)?;
+            added.push(new.to_string());
+            name_with(image, &names, &added)?;
+            v.pool_change(|d| d.pool().ok_or("not a pool")?.attach(&existing, device, id)).map_err(|e| format!("pool attach: {e}"))?;
+            format!("pool attach: {new} is member {}, being rebuilt", volume_id_text(&id))
+        }
+        ("detach", [member]) => {
+            let member = named(member)?;
+            v.pool_change(|d| d.pool().ok_or("not a pool")?.detach(&member)).map_err(|e| format!("pool detach: {e}"))?;
+            format!("pool detach: member {} removed", volume_id_text(&member))
+        }
+        ("offline", [member]) => {
+            let member = named(member)?;
+            v.pool_change(|d| d.pool().ok_or("not a pool")?.offline(&member)).map_err(|e| format!("pool offline: {e}"))?;
+            format!("pool offline: member {} taken out", volume_id_text(&member))
+        }
+        ("online", [member, flags @ ..]) if flags.iter().all(|f| *f == "--discard") => {
+            let member = named(member)?;
+            let discard = !flags.is_empty();
+            v.pool_change(|d| d.pool().ok_or("not a pool")?.online(&member, discard)).map_err(|e| format!("pool online: {e}"))?;
+            format!("pool online: member {} back, being rebuilt", volume_id_text(&member))
+        }
+        ("add", options) if !options.is_empty() => {
+            let (columns, unit) = if options[0].starts_with("--") {
+                let shape = tfstool::pool::parse_shape(options).map_err(|e| e.replacen("mkpool", "pool add", 1))?;
+                if shape.most.is_some() {
+                    return Err(String::from("pool add: --blocks is not taken (a group is as big as its devices)"));
+                }
+                (shape.columns, shape.unit)
+            } else {
+                match options {
+                    [one] => (vec![vec![one.to_string()]], taajfs::pool::UNIT),
+                    [one, "--unit", unit] => (vec![vec![one.to_string()]], unit.parse::<u32>().map_err(|_| format!("pool add: --unit '{unit}' is not a number"))?),
+                    _ => return Err(USAGE.to_string()),
+                }
+            };
+            let images: Vec<String> = columns.iter().flatten().cloned().collect();
+            // One file named twice, or the pool file itself: refused
+            // before anything is written (two members on one file).
+            let mut seen = Vec::with_capacity(images.len());
+            for new in &images {
+                let full = fs::canonicalize(new).map_err(|e| format!("pool add: cannot open {new} (make it first, sparse: truncate -s SIZE {new}): {e}"))?;
+                if seen.contains(&full) || fs::canonicalize(image).is_ok_and(|own| own == full) {
+                    return Err(format!("pool add: {new} named twice, or the pool file"));
+                }
+                seen.push(full);
+            }
+            let (k, n) = (u16::try_from(columns.len()).map_err(|_| "pool add: too many columns")?, u16::try_from(columns[0].len()).map_err(|_| "pool add: too many sides")?);
+            let waiting = v.device_mut().pool().is_some_and(|p| p.config().groups.iter().any(|g| g.state == taajfs::pool::GroupState::Empty));
+            // Assembled as a member already: not given twice.
+            let listed = |name: &str, v: &mut Volume<Disk>| {
+                tfstool::pool::label_of(name).is_some_and(|(pool, member)| pool == pool_id && v.device_mut().pool().is_some_and(|p| p.is_here(&member)))
+            };
+            let mut devices = Vec::with_capacity(images.len());
+            let mut ids = Vec::with_capacity(images.len());
+            for new in &images {
+                if waiting {
+                    // The EMPTY group's images given again: one assembled
+                    // as its member already is not given twice; the others
+                    // (named in the pool file by the first try, perhaps)
+                    // are opened.
+                    if listed(new, &mut v) {
+                        continue;
+                    }
+                    let file = OpenOptions::new().read(true).write(true).open(new).map_err(|e| format!("pool add: cannot open {new}: {e}"))?;
+                    devices.push(FileDevice::member(file).map_err(|e| format!("pool add: cannot read {new}: {e}"))?);
+                } else {
+                    devices.push(tfstool::pool::open_new(new, &names)?);
+                    ids.push(tfstool::pool::new_member_id(new, reproducible)?);
+                }
+                if !names.iter().any(|m| fs::canonicalize(m).is_ok_and(|full| fs::canonicalize(new).is_ok_and(|other| other == full))) {
+                    added.push(new.to_string());
+                }
+            }
+            name_with(image, &names, &added)?;
+            let total = v
+                .pool_add(|d| {
+                    let pool = d.pool().ok_or("not a pool")?;
+                    if waiting {
+                        // The EMPTY group finished: its devices given again.
+                        pool.finish_add(devices)
+                    } else {
+                        Ok((pool.add(devices, &ids, k, n, unit)?, true))
+                    }
+                })
+                .map_err(|e| format!("pool add: {e}"))?;
+            format!("pool add: the volume is {total} blocks")
+        }
+        ("scrub", []) => String::from("pool scrub:"),
+        _ => return Err(USAGE.to_string()),
+    })
+    })();
+    let told = match told {
+        Ok(told) => told,
+        Err(why) => {
+            // Refused, or its commit failed: the pool file names what
+            // may hold the pool's slots - not a new image that got none.
+            if !added.is_empty() {
+                drop(v);
+                let mut all = names.clone();
+                all.extend(added.iter().cloned());
+                if let Ok(said) = tfstool::pool::rename(image, &tfstool::pool::still_members(&all, &pool_id)) {
+                    return Err(format!("{why}\n{said}"));
+                }
+            }
+            return Err(why);
+        }
+    };
+    println!("{told}");
+    let mut resilvered = resilver_all(&mut v);
+    // Devices that left wait for one more commit to have their slots
+    // cleared (the slot of the commit before keeps a copy for the mount
+    // until then): made now, the tree unchanged.
+    if resilvered.is_ok() && v.device_mut().pool().is_some_and(|p| p.clears_waiting()) {
+        if let Err(why) = v.pool_change(|_| Ok(())) {
+            resilvered = Err(format!("pool: the commit that clears what left failed: {why}"));
+        }
+    }
+    let mut all = names.clone();
+    all.extend(added);
+    drop(v);
+    // The images the pool still holds named (a replaced or detached one's
+    // slots were cleared), whatever the walk said.
+    let kept = tfstool::pool::still_members(&all, &pool_id);
+    if kept.len() != names.len() || !added_named(&names, &kept) {
+        println!("{}", tfstool::pool::rename(image, &kept)?);
+    }
+    println!("{}", resilvered?);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Whether `kept` names exactly the images `names` does.
+fn added_named(names: &[String], kept: &[String]) -> bool {
+    let full = |n: &String| fs::canonicalize(n).map_or_else(|_| n.clone(), |p| p.to_string_lossy().into_owned());
+    names.iter().map(full).all(|n| kept.contains(&n))
+}
+
+/// The pool file naming the new images too, before the commit that takes
+/// them: a cut then leaves every image that may hold a slot named.
+fn name_with(image: &str, names: &[String], added: &[String]) -> Result<(), String> {
+    if image.starts_with(tfstool::pool::PREFIX) {
+        return Ok(());
+    }
+    let mut all = names.to_vec();
+    all.extend(added.iter().cloned());
+    tfstool::pool::rename(image, &all).map(|_| ())
+}
+
+/// `tfstool pool attach IMAGE NEW` on a volume on one image (part 2, "One
+/// device made a pool"): offline, the image unmounted. Refused for copies
+/// (`copies --off` first), an unchecked pointer (`fsck --upgrade` first),
+/// a volume that is not clean, encrypted, or in a partition. A volume id
+/// given first if it has none; then the volume made a one-device pool
+/// (two commits, version 26 with FEATURE_POOL), NEW attached, rebuilt.
+fn pool_convert(image: &str, new: &str) -> Result<ExitCode, String> {
+    if pool_member(image) {
+        return Err(format!("pool attach: {image} is a member of a pool: give the pool and a member"));
+    }
+    if encrypted(image) {
+        return Err(format!("pool attach: {image} is encrypted: a pool is not, in this lane"));
+    }
+    {
+        let file = File::open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
+        if FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?.1.is_some() {
+            return Err(format!("pool attach: {image} holds its volume in a partition: not made a pool here"));
+        }
+    }
+    let reproducible = mode().reproducible();
+    let mut v = open(image)?;
+    if v.superblock().copies() {
+        return Err(format!("pool attach: {image} keeps copies of its metadata; a pool does not: `tfstool copies {image} --off` first"));
+    }
+    let report = taajfs::check::check(v.device_mut()).map_err(|e| format!("pool attach: not checkable: {e}"))?;
+    if !report.is_clean() {
+        return Err(format!("pool attach: {image} is not clean: `tfstool fsck {image}` first"));
+    }
+    if report.unchecked > 0 {
+        return Err(format!("pool attach: {} pointers in {image} carry no check: `tfstool fsck {image} --upgrade` first", report.unchecked));
+    }
+    if v.volume_id().is_none() {
+        let id = if reproducible { repro::volume_id_from_seed(repro::seed_of_image(image)) } else { random_volume_id()? };
+        v.set_volume_id(id).map_err(|e| format!("pool attach: a volume id: {e}"))?;
+        println!("pool attach: {image} given volume id {}", volume_id_text(&id));
+    }
+    drop(v);
+    let member = tfstool::pool::new_member_id(image, reproducible)?;
+    let id = tfstool::pool::new_member_id(new, reproducible)?;
+    let device = tfstool::pool::open_new(new, &[image.to_string()])?;
+    let file = OpenOptions::new().read(true).write(true).open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
+    let old = FileDevice::member(file).map_err(|e| format!("cannot read {image}: {e}"))?;
+    let pool = taajfs::Pool::convert(old, member, tfstool::pool::options(false)).map_err(|e| format!("pool attach: {e}"))?;
+    let mut v = Volume::mount(Disk::Pool(Box::new(pool))).map_err(|e| format!("mount: {e}"))?;
+    v.make_pool().map_err(|e| format!("pool attach: {e}"))?;
+    println!("pool attach: {image} is a pool of one, member {}", volume_id_text(&member));
+    // Named before the commit that takes NEW.
+    println!("{}", tfstool::pool::rename("pool:", &[image.to_string(), new.to_string()])?);
+    v.pool_change(|d| d.pool().ok_or("not a pool")?.attach(&member, device, id)).map_err(|e| format!("pool attach: {e}"))?;
+    println!("pool attach: {new} is member {}, being rebuilt", volume_id_text(&id));
+    let said = resilver_all(&mut v)?;
+    println!("{said}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `tfstool pool import --only MEMBER... POOL` (part 2, step 5): a split
+/// brain settled - the members named assemble as the pool; every other
+/// image's slots are compared with nothing, and those the pool lists are
+/// taken back as new disks and rebuilt (what they held apart is lost).
+fn pool_import(image: &str, only: &[&str]) -> Result<ExitCode, String> {
+    let names = tfstool::pool::members(image).ok_or_else(|| format!("pool: {image} is not a pool (pool:a.img,b.img, or a pool file)"))?;
+    let pool_id = names.iter().find_map(|n| tfstool::pool::label_of(n)).map(|(pool, _)| pool).ok_or("pool import: no image holds a slot of a pool")?;
+    let chosen: Vec<[u8; 16]> = only.iter().map(|m| tfstool::pool::member_named(m, &pool_id)).collect::<Result<_, _>>()?;
+    let mut devices = Vec::with_capacity(names.len());
+    for name in &names {
+        let file = OpenOptions::new().read(true).write(true).open(name).map_err(|e| format!("cannot open {name}: {e}"))?;
+        devices.push(FileDevice::member(file).map_err(|e| format!("cannot read {name}: {e}"))?);
+    }
+    let pool = taajfs::Pool::import_only(devices, tfstool::pool::options(degraded()), &chosen).map_err(|e| format!("pool import: {e}"))?;
+    let mut v = Volume::mount(Disk::Pool(Box::new(pool))).map_err(|e| format!("mount: {e}"))?;
+    // The choice committed: the others' slots written over by the pool's.
+    v.pool_change(|_| Ok(())).map_err(|e| format!("pool import: {e}"))?;
+    println!("pool import: the pool is the side of {}", only.join(", "));
+    let resilvered = resilver_all(&mut v);
+    // The images the chosen side does not list hold another world's
+    // slots: no longer named (every later assembly would refuse them).
+    let listed: Vec<[u8; 16]> = v.device_mut().pool().map(|p| p.config().members.iter().map(|m| m.id).collect()).unwrap_or_default();
+    let here_ids: Vec<[u8; 16]> = v.device_mut().pool().map(|p| listed.iter().copied().filter(|id| p.is_here(id)).collect()).unwrap_or_default();
+    drop(v);
+    // (One the chosen side lists as JOINING but that was set aside holds
+    // the other world's slots too: dropped, and given again to `pool add`,
+    // which wipes it.)
+    let here: Vec<[u8; 16]> = listed.iter().copied().filter(|id| here_ids.contains(id)).collect();
+    let kept: Vec<String> = names.iter().filter(|n| File::open(n).is_err() || tfstool::pool::label_of(n).is_some_and(|(pool, member)| pool == pool_id && here.contains(&member))).cloned().collect();
+    if kept.len() != names.len() {
+        println!("{}", tfstool::pool::rename(image, &kept)?);
+    }
+    println!("{}", resilvered?);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `tfstool damage POOL --member M NAME` (part 4): one byte of the file's
+/// inode block flipped on member M's copy alone, on its image - for a
+/// test by hand of a scrub or a read that mends it from another side.
+fn damage_member(image: &str, member: &str, name: &str) -> Result<ExitCode, String> {
+    let names = tfstool::pool::members(image).ok_or_else(|| format!("damage: {image} is not a pool"))?;
+    let (block, place, target) = {
+        let mut v = open(image)?;
+        let pool_id = v.device_mut().pool().map(|p| p.id()).ok_or("damage: not a pool")?;
+        let member = tfstool::pool::member_named(member, &pool_id)?;
+        let block = v.lookup(name).map_err(|e| format!("damage: {name}: {e}"))?.inode;
+        let place = v.device_mut().pool().and_then(|p| p.place_of(block, &member)).ok_or_else(|| format!("damage: member {} holds no copy of block {block}", volume_id_text(&member)))?;
+        let target = names.iter().find(|n| tfstool::pool::label_of(n).is_some_and(|(p, m)| p == pool_id && m == member)).cloned().ok_or("damage: no image given is that member")?;
+        (block, place, target)
+    };
+    let mut file = OpenOptions::new().read(true).write(true).open(&target).map_err(|e| format!("cannot open {target}: {e}"))?;
+    let at = place * BLOCK_SIZE as u64 + 100;
+    let mut byte = [0u8; 1];
+    file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(&mut byte)).map_err(|e| format!("cannot read {target}: {e}"))?;
+    byte[0] ^= 0x40;
+    file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(&byte)).and_then(|_| file.sync_all()).map_err(|e| format!("cannot write {target}: {e}"))?;
+    println!("damage: {name}'s block {block} damaged on {target} (its block {place}); the other sides kept - read the file, or `pool scrub`, to mend it");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1935,6 +2306,173 @@ mod pool_tests {
         assert!(run(&["fsck", &a.0]).unwrap_err().contains("member of a pool"));
         assert!(run(&["dump", &b.0]).unwrap_err().contains("member of a pool"));
         // Still whole.
+        assert_eq!(run(&["fsck", &out.0]).unwrap(), ExitCode::SUCCESS);
+    }
+
+    /// A command that must succeed.
+    fn must(args: &[&str]) {
+        assert_eq!(run(args).unwrap(), ExitCode::SUCCESS, "{args:?}");
+    }
+
+    fn status_text(image: &str) -> String {
+        let names = tfstool::pool::members(image).unwrap();
+        let mut pool = tfstool::pool::assemble(&names, true, false).unwrap();
+        pool.inspect().unwrap();
+        pool.status()
+    }
+
+    #[test]
+    fn damage_scrub_replace_and_status_round_trip_on_a_mirror() {
+        DEGRADED.with(|d| d.set(false));
+        let (a, b, c, out, file) = (member("rt-a", 2048), member("rt-b", 2048), member("rt-c", 2100), scratch("rt.pool"), scratch("rt-file"));
+        let data: Vec<u8> = (0..200_000u32).map(|n| (n * 13 % 247) as u8).collect();
+        fs::write(&file.0, &data).unwrap();
+        must(&["mkpool", &out.0, "--mirror", &a.0, &b.0]);
+        must(&["put", &out.0, "f", &file.0]);
+        // One side's copy of f's inode damaged: the read mends it, or the
+        // scrub does.
+        must(&["damage", &out.0, "--member", &a.0, "f"]);
+        assert!(run(&["damage", &out.0, "--member", "00", "f"]).is_err());
+        must(&["pool", "scrub", &out.0]);
+        let mut v = open(&out.0).unwrap();
+        let again = v.scrub_whole().unwrap();
+        assert_eq!((again.counts().mended, again.counts().lost), (0, 0));
+        drop(v);
+        // B replaced by C: the pool file names A and C after.
+        let before = status_text(&out.0);
+        must(&["pool", "replace", &out.0, &b.0, &c.0]);
+        let names = tfstool::pool::members(&out.0).unwrap();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names.iter().any(|n| n.ends_with("rt-c")) && !names.iter().any(|n| n.ends_with("rt-b")), "{names:?}");
+        assert!(tfstool::pool::label_of(&b.0).is_none(), "OLD's slots cleared");
+        assert_ne!(status_text(&out.0), before);
+        assert_eq!(get(&out.0, "f"), data);
+        assert_eq!(run(&["fsck", &out.0]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run(&["pool", "status", &out.0]).unwrap(), ExitCode::SUCCESS);
+        // C alone holds it all.
+        DEGRADED.with(|d| d.set(true));
+        assert_eq!(get(&format!("pool:{}", c.0), "f"), data);
+        DEGRADED.with(|d| d.set(false));
+        // Refused: a NEW too small, an image of the pool, a member unknown.
+        let small = member("rt-small", 300);
+        assert!(run(&["pool", "replace", &out.0, &a.0, &small.0]).is_err());
+        assert!(run(&["pool", "attach", &out.0, &a.0, &c.0]).unwrap_err().contains("already"));
+        assert!(run(&["pool", "detach", &out.0, "00112233445566778899aabbccddeeff"]).is_err());
+    }
+
+    #[test]
+    fn attach_detach_offline_online_and_add_round_trip() {
+        DEGRADED.with(|d| d.set(false));
+        let images: Vec<Scratch> = (0..5).map(|n| member(&format!("ad-{n}"), 1500)).collect();
+        let (out, file) = (scratch("ad.pool"), scratch("ad-file"));
+        let data: Vec<u8> = (0..150_000u32).map(|n| (n % 241) as u8).collect();
+        fs::write(&file.0, &data).unwrap();
+        must(&["mkpool", &out.0, "--mirror", &images[0].0, &images[1].0]);
+        must(&["put", &out.0, "f", &file.0]);
+        must(&["pool", "attach", &out.0, &images[0].0, &images[2].0]);
+        assert_eq!(tfstool::pool::members(&out.0).unwrap().len(), 3);
+        must(&["pool", "detach", &out.0, &images[0].0]);
+        assert_eq!(tfstool::pool::members(&out.0).unwrap().len(), 2);
+        must(&["pool", "offline", &out.0, &images[1].0]);
+        assert!(status_text(&out.0).contains("OFFLINE"), "{}", status_text(&out.0));
+        assert!(run(&["pool", "offline", &out.0, &images[2].0]).is_err(), "the last ONLINE side");
+        must(&["put", &out.0, "g", &file.0]);
+        must(&["pool", "online", &out.0, &images[1].0]);
+        assert!(!status_text(&out.0).contains("OFFLINE"));
+        // A group added: the volume grows over it.
+        let total = open(&out.0).unwrap().superblock().total_blocks;
+        must(&["pool", "add", &out.0, "--mirror", &images[3].0, &images[4].0]);
+        assert_eq!(open(&out.0).unwrap().superblock().total_blocks, total + 1500 - 256);
+        assert_eq!(tfstool::pool::members(&out.0).unwrap().len(), 4);
+        assert!(run(&["pool", "add", &out.0, "--blocks", "9"]).is_err());
+        assert_eq!(get(&out.0, "f"), data);
+        assert_eq!(get(&out.0, "g"), data);
+        assert_eq!(run(&["fsck", &out.0]).unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn a_volume_on_one_image_is_made_a_mirror_by_attach() {
+        DEGRADED.with(|d| d.set(false));
+        let (plain, new, file) = (scratch("cv-plain"), member("cv-new", 1200), scratch("cv-file"));
+        let data: Vec<u8> = (0..120_000u32).map(|n| (n * 3 % 239) as u8).collect();
+        fs::write(&file.0, &data).unwrap();
+        must(&["mkfs", &plain.0, "1000"]);
+        must(&["put", &plain.0, "f", &file.0]);
+        match run(&["pool", "attach", &plain.0, &new.0]) {
+            Ok(_) => {}
+            // A volume whose pointers lack checks, or that keeps copies:
+            // told what to run first.
+            Err(why) if why.contains("--upgrade") => {
+                must(&["fsck", &plain.0, "--upgrade"]);
+                must(&["pool", "attach", &plain.0, &new.0]);
+            }
+            Err(why) if why.contains("--off") => {
+                must(&["copies", &plain.0, "--off"]);
+                must(&["pool", "attach", &plain.0, &new.0]);
+            }
+            Err(why) => panic!("{why}"),
+        }
+        let pool = format!("pool:{},{}", plain.0, new.0);
+        assert_eq!(get(&pool, "f"), data);
+        assert_eq!(run(&["fsck", &pool]).unwrap(), ExitCode::SUCCESS);
+        assert!(run(&["ls", &plain.0]).unwrap_err().contains("a member of pool"));
+        DEGRADED.with(|d| d.set(true));
+        assert_eq!(get(&format!("pool:{}", new.0), "f"), data);
+        DEGRADED.with(|d| d.set(false));
+        // Made twice: refused, a member.
+        assert!(run(&["pool", "attach", &plain.0, &new.0]).is_err());
+    }
+
+    #[test]
+    fn a_split_brain_is_reported_without_a_mount_and_settled_by_import_only() {
+        DEGRADED.with(|d| d.set(false));
+        let (a, b, out, one, two) = (member("sb-a", 1024), member("sb-b", 1024), scratch("sb.pool"), scratch("sb-one"), scratch("sb-two"));
+        fs::write(&one.0, b"A's world").unwrap();
+        fs::write(&two.0, b"B's world").unwrap();
+        must(&["mkpool", &out.0, "--mirror", &a.0, &b.0]);
+        must(&["--degraded", "put", &format!("pool:{}", a.0), "w", &one.0]);
+        must(&["--degraded", "put", &format!("pool:{}", b.0), "w", &two.0]);
+        // Read-only reports refuse it as the mount does.
+        assert!(run(&["fsck", &out.0]).unwrap_err().contains("split brain"));
+        assert!(run(&["dump", &out.0]).unwrap_err().contains("split brain"));
+        assert!(run(&["pool", "status", &out.0]).unwrap_err().contains("split brain"));
+        assert!(run(&["ls", &out.0]).unwrap_err().contains("split brain"));
+        must(&["pool", "import", "--only", &a.0, &out.0]);
+        assert_eq!(get(&out.0, "w"), b"A's world");
+        assert_eq!(run(&["fsck", &out.0]).unwrap(), ExitCode::SUCCESS);
+        DEGRADED.with(|d| d.set(true));
+        assert_eq!(get(&format!("pool:{}", b.0), "w"), b"A's world");
+        DEGRADED.with(|d| d.set(false));
+    }
+
+    #[test]
+    fn pool_add_finishes_an_empty_group_and_refuses_one_image_twice() {
+        DEGRADED.with(|d| d.set(false));
+        let images: Vec<Scratch> = (0..4).map(|n| member(&format!("fe-{n}"), 1200)).collect();
+        let out = scratch("fe.pool");
+        must(&["mkpool", &out.0, "--mirror", &images[0].0, &images[1].0]);
+        assert!(run(&["pool", "add", &out.0, "--stripe", &images[2].0, &images[2].0]).unwrap_err().contains("twice"));
+        assert!(run(&["pool", "add", &out.0, &out.0]).is_err());
+        assert_eq!(tfstool::pool::members(&out.0).unwrap().len(), 2, "nothing named after a refusal");
+        // Commit A alone (as if commit B was cut): the group EMPTY, its
+        // images named in the pool file.
+        let total = {
+            let mut v = open(&out.0).unwrap();
+            let total = v.superblock().total_blocks;
+            let devices: Vec<FileDevice> = images[2..].iter().map(|i| FileDevice::member(OpenOptions::new().read(true).write(true).open(&i.0).unwrap()).unwrap()).collect();
+            v.pool_change(|d| d.pool().unwrap().add(devices, &[[7; 16], [8; 16]], 1, 2, 64).map(|_| ())).unwrap();
+            total
+        };
+        let mut all = tfstool::pool::members(&out.0).unwrap();
+        all.extend(images[2..].iter().map(|i| i.0.clone()));
+        tfstool::pool::rename(&out.0, &all).unwrap();
+        assert!(status_text(&out.0).contains("EMPTY"), "{}", status_text(&out.0));
+        assert_eq!(open(&out.0).unwrap().superblock().total_blocks, total);
+        // The same command finishes it.
+        must(&["pool", "add", &out.0, "--mirror", &images[2].0, &images[3].0]);
+        assert_eq!(open(&out.0).unwrap().superblock().total_blocks, total + 1200 - 256);
+        assert!(!status_text(&out.0).contains("EMPTY"));
+        assert_eq!(tfstool::pool::members(&out.0).unwrap().len(), 4);
         assert_eq!(run(&["fsck", &out.0]).unwrap(), ExitCode::SUCCESS);
     }
 

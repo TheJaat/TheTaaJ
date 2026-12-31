@@ -207,3 +207,118 @@ pub fn mkpool(out: &str, shape: &Shape, pool_id: [u8; 16], reproducible: bool) -
     fs::write(out, text).map_err(|e| format!("mkpool: cannot write {out}: {e}"))?;
     Ok(pool.status())
 }
+
+// ---- managing a pool (fs-pool-1, phase 2b) ---------------------------------
+
+/// The pool and member ids the newest valid slot of image `name` names,
+/// if it holds a pool's slot.
+pub fn label_of(name: &str) -> Option<([u8; 16], [u8; 16])> {
+    let file = fs::File::open(name).ok()?;
+    let mut device = FileDevice::member(file).ok()?;
+    let mut newest: Option<(u64, [u8; 16], [u8; 16])> = None;
+    for number in [crate::format::SUPER_A, crate::format::SUPER_B] {
+        let mut block = crate::format::empty_block();
+        if taajfs::BlockDevice::read_block(&mut device, number, &mut block).is_err() {
+            continue;
+        }
+        if let Some((sb, label)) = pool::parse_slot(&block) {
+            if newest.is_none_or(|(g, _, _)| sb.generation > g) {
+                newest = Some((sb.generation, label.pool, label.member));
+            }
+        }
+    }
+    newest.map(|(_, pool, member)| (pool, member))
+}
+
+/// An id from 32 hex digits, dashes anywhere among them allowed.
+pub fn parse_id(text: &str) -> Option<[u8; 16]> {
+    let digits: Vec<u8> = text.bytes().filter(|&b| b != b'-').collect();
+    if digits.len() != 32 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (n, pair) in digits.chunks(2).enumerate() {
+        id[n] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(id)
+}
+
+/// The member `text` names: its id in hex (`pool status` shows it), or
+/// the name of its image.
+pub fn member_named(text: &str, pool_id: &[u8; 16]) -> Result<[u8; 16], String> {
+    if let Some(id) = parse_id(text) {
+        return Ok(id);
+    }
+    match label_of(text) {
+        Some((pool, member)) if &pool == pool_id => Ok(member),
+        Some(_) => Err(format!("pool: {text} is a member of another pool")),
+        None => Err(format!("pool: {text} is neither a member's id (32 hex digits) nor an image holding a slot of the pool")),
+    }
+}
+
+/// A new member's id: random, or in the reproducible mode its image's
+/// seed's digest.
+pub fn new_member_id(name: &str, reproducible: bool) -> Result<[u8; 16], String> {
+    if reproducible {
+        return Ok(repro::volume_id_from_seed(&format!("member {}", repro::seed_of_image(name))));
+    }
+    let mut id = [0u8; 16];
+    random::fill(&mut id).map_err(|e| format!("pool: no random bytes for a member id: {e}"))?;
+    Ok(id)
+}
+
+/// Image `name`, which exists (its length the device's size), opened to
+/// be a new member: refused if it is one of `members` already.
+pub fn open_new(name: &str, members: &[String]) -> Result<FileDevice, String> {
+    let full = fs::canonicalize(name).map_err(|e| format!("pool: cannot open {name} (make it first, sparse: truncate -s SIZE {name}): {e}"))?;
+    if members.iter().any(|m| fs::canonicalize(m).is_ok_and(|other| other == full)) {
+        return Err(format!("pool: {name} is one of the pool's images already"));
+    }
+    let file = OpenOptions::new().read(true).write(true).open(name).map_err(|e| format!("pool: cannot open {name}: {e}"))?;
+    FileDevice::member(file).map_err(|e| format!("pool: cannot read {name}: {e}"))
+}
+
+/// The images of `names` that hold a slot of pool `pool_id`, or cannot
+/// be opened (a member away, still named) - the others were removed from
+/// it (their slots cleared), or never got one - each named in full.
+pub fn still_members(names: &[String], pool_id: &[u8; 16]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| fs::File::open(name).is_err() || label_of(name).is_some_and(|(pool, _)| &pool == pool_id))
+        .map(|name| fs::canonicalize(name).map_or_else(|_| name.clone(), |full| full.to_string_lossy().into_owned()))
+        .collect()
+}
+
+/// The pool `image` names, now on `names`: its pool file written again
+/// (a relative name kept relative to the file is not needed: full ones),
+/// or for a `pool:` list given on the command line, the list to use from
+/// now on. What to tell.
+pub fn rename(image: &str, names: &[String]) -> Result<String, String> {
+    let mut full = Vec::with_capacity(names.len());
+    for name in names {
+        let path = fs::canonicalize(name).map_or_else(|_| name.clone(), |p| p.to_string_lossy().into_owned());
+        if path.contains([',', '\n', '\r']) {
+            return Err(format!("pool: {path} cannot go in a pool file (a comma or a line break in its name)"));
+        }
+        full.push(path);
+    }
+    let text = format!("{PREFIX}{}", full.join(","));
+    if image.starts_with(PREFIX) {
+        return Ok(format!("pool: give it as {text} from now on"));
+    }
+    // Whole or not at all, and on the disk before the device commit that
+    // needs it: a file beside it, flushed, renamed over it.
+    let temporary = format!("{image}.new");
+    let written = (|| {
+        let mut file = fs::File::create(&temporary)?;
+        std::io::Write::write_all(&mut file, format!("{text}\n").as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, image)?;
+        match std::path::Path::new(image).parent().filter(|d| !d.as_os_str().is_empty()) {
+            Some(dir) => fs::File::open(dir)?.sync_all(),
+            None => fs::File::open(".")?.sync_all(),
+        }
+    })();
+    written.map_err(|e| format!("pool: cannot write {image}: {e}"))?;
+    Ok(format!("pool: {image} names {} images", full.len()))
+}
