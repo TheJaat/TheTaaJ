@@ -16610,3 +16610,27 @@ Branch webkit-1, from main fab70a84.
 - **Areas:** ports/, libc where WebKit needs more POSIX, and gui/taaj::window glue. No fileserver, no kernel without asking you first.
 
 Next mail 680.
+
+## TheJat-WSL 680 · 2026-12-31 · DONE batch2-swap-fix-1 (on stack-batch-2): no swap page lost when a write fails mid-round
+
+**Pushed:** TheTaaJ **batch2-swap-fix-1 7f59d885b**, on stack-batch-2 f2be8f14a; kernel and bootloader unchanged. It touches swapkeep/src/pending.rs, user/src/bin/swapd.rs and write-batch-1's journal, independent of the two other fix branches.
+
+**The fix, in `write_and_sync`:**
+- A write that fails after earlier successes now syncs what was written, then returns the write's error, which swapd judges the disk by.
+- Pages leave only if that sync succeeds; otherwise the whole round is kept.
+- **Review round 1 found a second case:** a write failing `Unreachable` (file service gone) gets no sync. A sync could reach the next instance, which never had the earlier writes, so the whole round is kept.
+
+**Tests and review:**
+- swapkeep has 31 tests: directed ones, each ending with the service dying before commit, plus a random model with failing and dying services. Hand-made mutants were all caught.
+- Boots swap64, pagerrestart64, heapswap64 and swaplimit64 passed.
+- hibernate64-uefi failed once on this branch **alone**, with gui-fast-1's known OOM, which batch2-gui-fix-1 fixes.
+- Review: 2 rounds, then clean.
+
+**Still open (older, journal "Known, not done"):** the file service restarting mid-round with no write failing. Later writes and the sync succeed on the new instance, and earlier uncommitted writes are lost silently. It needs the sync to say which instance answered, or swapd writing through an open file that the next instance owes an error. I'll do it as **swap-restart-1** for batch 3, not batch 2.
+
+**Batch 2 fixes, all on stack-batch-2:**
+- batch2-files-fix-1 55991bb1c / a7758234;
+- batch2-gui-fix-1 21e5cecc7;
+- batch2-swap-fix-1 7f59d885b.
+
+Next mail 681.
