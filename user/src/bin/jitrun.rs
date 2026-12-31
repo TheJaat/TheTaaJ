@@ -48,6 +48,12 @@ fn write_return(at: *mut u8, value: u8) -> Option<usize> {
         let li = 0x0000_0513u32 | (u32::from(value) << 20);
         let [a, b, c, d] = li.to_le_bytes();
         &[a, b, c, d, 0x67, 0x80, 0x00, 0x00]
+    } else if cfg!(target_arch = "loongarch64") {
+        // ori $a0, $zero, VALUE; jirl $zero, $ra, 0 (`ret`).
+        let ori = 0x0380_0004u32 | (u32::from(value) << 10);
+        let [a, b, c, d] = ori.to_le_bytes();
+        let [e, f, g, h] = 0x4C00_0020u32.to_le_bytes();
+        &[a, b, c, d, e, f, g, h]
     } else if cfg!(target_arch = "powerpc64") {
         // li r3, VALUE; blr - words in the CPU's byte order (ELFv2:
         // a function's address is its first instruction).

@@ -56,9 +56,9 @@ use taaj::{println, Error, Handle};
 
 taaj::program!(main);
 
-#[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64", target_arch = "powerpc64")))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "mips64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64", target_arch = "powerpc64")))]
 use pl011::Port;
-#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "x86", target_arch = "sparc64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "mips64", target_arch = "x86", target_arch = "sparc64"))]
 use ns16550::Port;
 #[cfg(any(target_arch = "s390x", target_arch = "powerpc64"))]
 use sclp::Port;
@@ -69,8 +69,13 @@ use sclp::Port;
 /// SPARC64's sun4u (k173-5) the EBus's 16550 at 0x3f8 of its 8 KiB page.
 /// MIPS64 has two boards (k173-8): `registers_at` chooses.
 /// (None on the 32-bit PC, s390x and PowerPC64: ports, or a handle.)
-#[cfg(not(any(target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x", target_arch = "powerpc64")))]
+#[cfg(not(any(target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x", target_arch = "powerpc64", target_arch = "loongarch64")))]
 const REGISTERS_AT: usize = 0;
+/// LoongArch64's `virt` (K170, k170-loong-1): the 16550 at 0x1fe001e0,
+/// 0x1e0 of its page - where the Loongson-3 chips have theirs, as
+/// MIPS64's loongson3-virt below.
+#[cfg(target_arch = "loongarch64")]
+const REGISTERS_AT: usize = 0x1E0;
 #[cfg(any(target_arch = "mips64", target_arch = "sparc64"))]
 const REGISTERS_AT: usize = 0x3F8;
 
@@ -103,7 +108,7 @@ const RETRY_WAIT: u64 = 1;
 const INTERRUPTS_SAID: u32 = 8;
 
 /// An Arm PL011 (AArch64's QEMU machine).
-#[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64", target_arch = "powerpc64")))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "mips64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64", target_arch = "powerpc64")))]
 mod pl011 {
     // The PL011's registers, as byte offsets; each 32 bits.
     const DATA: usize = 0x00;
@@ -173,7 +178,7 @@ mod pl011 {
 /// driver (its ISA IRQ 4 is the line init hands on). Malta's (MIPS64,
 /// k173-4) is RISC-V's kind: the PC's COM1, its registers in memory
 /// through the board's ISA window.
-#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "x86", target_arch = "sparc64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "mips64", target_arch = "x86", target_arch = "sparc64"))]
 mod ns16550 {
     /// Received data (read), the interrupts let in, the modem's
     /// outputs, the line's status.
@@ -191,10 +196,10 @@ mod ns16550 {
     /// Line status: a byte is waiting.
     const DATA_READY: u8 = 1 << 0;
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64"))]
     pub struct Port(*mut u8);
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64"))]
     impl Port {
         pub fn new(registers: *mut u8) -> Port {
             Port(registers)

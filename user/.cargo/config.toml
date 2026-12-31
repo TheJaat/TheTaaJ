@@ -163,6 +163,25 @@ rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096"
 [target.riscv64gc-unknown-none-elf.compiler-rt]
 rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
 
+# LoongArch64 (K170, k170-loong-1), asked for by name (`make
+# user-loongarch64`): Rust's loongarch64-unknown-none, ready-made but
+# not installed (core and alloc from rust-src, as for every target
+# here). Hard float, lp64d - doubles in fa0-fa7 - with no LSX or LASX
+# vectors (the target's "-lsx"): the kernel keeps f0-f31, fcc0-7 and
+# fcsr0 for every program thread (arch/loongarch64/context.rs, by
+# EUEN.FPE), not the vector registers. The link as RISC-V's: a static
+# PIE (R_LARCH_RELATIVE in .rela.dyn), 4 KiB pages in the file,
+# segments 64 KiB apart (LoongArch's pages are 4 KiB to 16 KiB and
+# larger: one layout loads on all of them).
+[target.loongarch64-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/loongarch64", "-C", "link-arg=-Tuser/user.ld"]
+
+# compiler_builtins's build script's output for LoongArch64 (read from
+# its run/stdout for 1.100.0's library before the override): RISC-V
+# 64's lines - no mem_unaligned.
+[target.loongarch64-unknown-none.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
+
 # PowerPC64 little-endian (K171, k171-1), asked for by name (`make
 # user-ppc64le`): a target of TheTaaJ's own, ../targets/
 # powerpc64le-unknown-none.json - powerpc64le-unknown-linux-gnu's spec

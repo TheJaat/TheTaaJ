@@ -32,6 +32,15 @@ fn main() -> i64 {
     unsafe {
         core::arch::asm!("csrci sstatus, 2")
     };
+    // SAFETY: none - this is meant to fault. LoongArch64 (K170): the
+    // CSRs are the kernel's, so clearing CRMD.IE (bit 2) with `csrxchg`
+    // at privilege level 3 is an instruction privilege error. The two
+    // registers are named, not the compiler's choice: `csrxchg` with
+    // $r0 or $r1 as its mask is a different instruction (csrrd, csrwr).
+    #[cfg(target_arch = "loongarch64")]
+    unsafe {
+        core::arch::asm!("csrxchg $t1, $t0, 0", in("$t0") 4u64, inout("$t1") 0u64 => _)
+    };
     // SAFETY: none - this is meant to fault: CP0 is the kernel's
     // (Status.CU0 clear), so `mtc0` in user mode is "coprocessor
     // unusable" on MIPS64.

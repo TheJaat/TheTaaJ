@@ -52,12 +52,12 @@ pub fn asked() -> bool {
 /// rest as by default). False where there is no entry for this CPU (a
 /// TERM then ends the program at once, as before) or the kernel refused.
 pub fn catch() -> bool {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
     {
         let entry = taaj_stop_entry as *const () as usize as u64;
         crate::signal_setup(entry, abi::signal::bit(abi::signal::SIGTERM), 0, 0).is_ok()
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
     {
         false
     }
@@ -129,7 +129,7 @@ fn waited(mut once: impl FnMut() -> Result<Option<usize>, Error>) -> Result<Wait
 /// it runs between any two instructions of the program. Reached only
 /// from a CPU's entry below; a CPU without one (i686, K175; PowerPC64,
 /// k171-1: built, no kernel yet) has `catch` answer false instead.
-#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")), allow(dead_code))]
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")), allow(dead_code))]
 extern "C" fn on_term() {
     ASKED.store(true, Ordering::SeqCst);
     for slot in &SERVING {
@@ -316,7 +316,130 @@ core::arch::global_asm!(
     back = const abi::call::SIGNAL_RETURN,
 );
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+// LoongArch64 (K170, k170-loong-1), lp64d as RISC-V's: f0-f31, the
+// eight condition flags fcc0-7 (a byte each) and fcsr0 (272 bytes: the
+// registers at 0, fcsr0 at 256, the flags from 264). s1 keeps the
+// context across the call, as on RISC-V; `bstrins.d` with $zero clears
+// the stack pointer's low four bits (16-byte alignment). The first FP
+// instruction of a thread that never used the FPU traps once, and the
+// kernel turns it on, zeroed (arch/loongarch64/context.rs).
+#[cfg(target_arch = "loongarch64")]
+core::arch::global_asm!(
+    ".global taaj_stop_entry",
+    "taaj_stop_entry:",
+    "move $s1, $a1",
+    "bstrins.d $sp, $zero, 3, 0",
+    "addi.d $sp, $sp, -272",
+    "fst.d $f0, $sp, 0",
+    "fst.d $f1, $sp, 8",
+    "fst.d $f2, $sp, 16",
+    "fst.d $f3, $sp, 24",
+    "fst.d $f4, $sp, 32",
+    "fst.d $f5, $sp, 40",
+    "fst.d $f6, $sp, 48",
+    "fst.d $f7, $sp, 56",
+    "fst.d $f8, $sp, 64",
+    "fst.d $f9, $sp, 72",
+    "fst.d $f10, $sp, 80",
+    "fst.d $f11, $sp, 88",
+    "fst.d $f12, $sp, 96",
+    "fst.d $f13, $sp, 104",
+    "fst.d $f14, $sp, 112",
+    "fst.d $f15, $sp, 120",
+    "fst.d $f16, $sp, 128",
+    "fst.d $f17, $sp, 136",
+    "fst.d $f18, $sp, 144",
+    "fst.d $f19, $sp, 152",
+    "fst.d $f20, $sp, 160",
+    "fst.d $f21, $sp, 168",
+    "fst.d $f22, $sp, 176",
+    "fst.d $f23, $sp, 184",
+    "fst.d $f24, $sp, 192",
+    "fst.d $f25, $sp, 200",
+    "fst.d $f26, $sp, 208",
+    "fst.d $f27, $sp, 216",
+    "fst.d $f28, $sp, 224",
+    "fst.d $f29, $sp, 232",
+    "fst.d $f30, $sp, 240",
+    "fst.d $f31, $sp, 248",
+    "movfcsr2gr $t0, $fcsr0",
+    "st.d $t0, $sp, 256",
+    "movcf2gr $t0, $fcc0",
+    "st.b $t0, $sp, 264",
+    "movcf2gr $t0, $fcc1",
+    "st.b $t0, $sp, 265",
+    "movcf2gr $t0, $fcc2",
+    "st.b $t0, $sp, 266",
+    "movcf2gr $t0, $fcc3",
+    "st.b $t0, $sp, 267",
+    "movcf2gr $t0, $fcc4",
+    "st.b $t0, $sp, 268",
+    "movcf2gr $t0, $fcc5",
+    "st.b $t0, $sp, 269",
+    "movcf2gr $t0, $fcc6",
+    "st.b $t0, $sp, 270",
+    "movcf2gr $t0, $fcc7",
+    "st.b $t0, $sp, 271",
+    "bl {on_term}",
+    "ld.bu $t0, $sp, 264",
+    "movgr2cf $fcc0, $t0",
+    "ld.bu $t0, $sp, 265",
+    "movgr2cf $fcc1, $t0",
+    "ld.bu $t0, $sp, 266",
+    "movgr2cf $fcc2, $t0",
+    "ld.bu $t0, $sp, 267",
+    "movgr2cf $fcc3, $t0",
+    "ld.bu $t0, $sp, 268",
+    "movgr2cf $fcc4, $t0",
+    "ld.bu $t0, $sp, 269",
+    "movgr2cf $fcc5, $t0",
+    "ld.bu $t0, $sp, 270",
+    "movgr2cf $fcc6, $t0",
+    "ld.bu $t0, $sp, 271",
+    "movgr2cf $fcc7, $t0",
+    "ld.d $t0, $sp, 256",
+    "movgr2fcsr $fcsr0, $t0",
+    "fld.d $f0, $sp, 0",
+    "fld.d $f1, $sp, 8",
+    "fld.d $f2, $sp, 16",
+    "fld.d $f3, $sp, 24",
+    "fld.d $f4, $sp, 32",
+    "fld.d $f5, $sp, 40",
+    "fld.d $f6, $sp, 48",
+    "fld.d $f7, $sp, 56",
+    "fld.d $f8, $sp, 64",
+    "fld.d $f9, $sp, 72",
+    "fld.d $f10, $sp, 80",
+    "fld.d $f11, $sp, 88",
+    "fld.d $f12, $sp, 96",
+    "fld.d $f13, $sp, 104",
+    "fld.d $f14, $sp, 112",
+    "fld.d $f15, $sp, 120",
+    "fld.d $f16, $sp, 128",
+    "fld.d $f17, $sp, 136",
+    "fld.d $f18, $sp, 144",
+    "fld.d $f19, $sp, 152",
+    "fld.d $f20, $sp, 160",
+    "fld.d $f21, $sp, 168",
+    "fld.d $f22, $sp, 176",
+    "fld.d $f23, $sp, 184",
+    "fld.d $f24, $sp, 192",
+    "fld.d $f25, $sp, 200",
+    "fld.d $f26, $sp, 208",
+    "fld.d $f27, $sp, 216",
+    "fld.d $f28, $sp, 224",
+    "fld.d $f29, $sp, 232",
+    "fld.d $f30, $sp, 240",
+    "fld.d $f31, $sp, 248",
+    "move $a0, $s1",
+    "ori $a7, $zero, {back}",
+    "syscall 0",
+    "break 0",
+    on_term = sym on_term,
+    back = const abi::call::SIGNAL_RETURN,
+);
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
 extern "C" {
     fn taaj_stop_entry();
 }

@@ -14,8 +14,13 @@ taaj::program!(main);
 /// PowerPC64 (K171): radix's quadrant 3, where the image is in the
 /// direct map at its physical address (4 MiB) - an address a program can
 /// name, whose pages are the kernel's alone (privileged).
-#[cfg(all(target_pointer_width = "64", not(target_arch = "powerpc64")))]
+#[cfg(all(target_pointer_width = "64", not(any(target_arch = "powerpc64", target_arch = "loongarch64"))))]
 const KERNEL_CODE: usize = 0xFFFF_FFFF_8010_0000;
+/// LoongArch64 (K170): the image's first page, in the kernel's window
+/// (loongarch64.rs's KERNEL_WINDOW + TEXT_OFFSET) - mapped by the
+/// kernel's own tables at privilege level 0 only.
+#[cfg(target_arch = "loongarch64")]
+const KERNEL_CODE: usize = 0xFFFF_FFFF_8020_0000;
 #[cfg(target_arch = "powerpc64")]
 const KERNEL_CODE: usize = 0xC000_0000_0040_0000;
 #[cfg(all(target_pointer_width = "32", not(any(target_arch = "arm", target_arch = "riscv32"))))]
