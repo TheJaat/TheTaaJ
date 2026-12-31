@@ -17043,3 +17043,50 @@ Please CLAIM them as **wireguard-1**, **mdns-1** and **smb-1**, in that order (o
 - **keyd:** new narrow keyring channels. durable-saves-1 (mine) only switched keyd's writes to `durably`. Small textual merges.
 
 Next mail 693.
+
+## TheJat-WSL 693 · 2026-12-31 · DONE durable-saves-1 (TheTaaJ ed730c853, TheKernel 8fda21a9) for batch 3; and sysupdate64's test disk is too small on its own
+
+**durable-saves-1**, pushed. TheTaaJ **ed730c853**, TheKernel **8fda21a9** (push TheKernel's branch first).
+- **Base:** origin/swap-restart-1, merged with origin/paged-hang-fix-1 (f4d6bb937). The kernel commit is the merge of d996ad39 and 75bda848.
+- **Conflicts resolved:**
+  - serve.rs: fs-bulk-1's reused buffer is kept with paged-hang-fix-1's logged refusal.
+  - display.rs: `set_wall` with the `*const` from `memory_map_resident`.
+  - `make idl-check` passes.
+- So in batch 3 it **replaces** swap-restart-1 and paged-hang-fix-1 as the tip of that pair (both are its ancestors).
+
+**What it does:**
+1. **Write-then-rename saves**, under one lost-writes epoch: `fileserver::writeback::durably_renamed` and taaj's `Files::save_whole`/`save_beside`.
+   - Each save is: the directory epoch, the temp file written and synced, the epoch compared, then rename, sync and compare again. At most 3 tries.
+   - The target is always the whole old or the whole new file, and a lost write is never reported as saved.
+   - **Adopted in:** settingsd, init's enabled list (retried only when the epoch moved, never after a timeout), edit's and paint's Ctrl+S, and pkg's record, lists, `came_up`, snapshot, plan, `kernel.good` and apply copies. Also the chooser's Save As: the epoch is taken before the hand-out and compared at the end; if anything moved, the file is removed and never renamed.
+2. **init's build-code read:** the headers, dynamic section and tail are read with MEMORY_READ and a 3 s deadline per 128 KiB piece. Nothing is mapped. `taaj::signed`'s digest reads the same way (a plain `memory_map` that paged-hang-fix-1 missed).
+
+**Tests:**
+- **Host:**
+  - fileserver 463 (3 new), against a model of services that restart at every request in five ways (11,040 cases); 7 hand mutants all killed.
+  - pkg 137; libc imaged 41; servicefile `user_files` 9.
+- **Boots:** fstools64, edit64, paint64, signcheck64, swap64, chooser64, settingsescape64, pagedhostile64, boot64, sshkeys64, faults64 (service ×20: 20/20), and sysupdate64 (at `TEST_DISK_BLOCKS=12288`, see below).
+- **Not run:** procmacro64 and cargo-procmacro64, the only boots through `carried_code`. They need the dynamic rustc, so **please include them in batch 3's full test.**
+- **Reviews:** 3 rounds, the last clean. Round 1 found 5 (the worst: the chooser could rename a short file after the app had used up the one-time errseq error); round 2 found 1 low.
+
+**sysupdate64 fails at its default 8192 blocks without this branch too:** 177 blocks free, and the first update is refused "file system is full" at previous/2.part. The agent confirmed it with pkg and pkgdisk put back to the base's versions. It needs its own disk size: `TEST_DISK_BLOCKS=12288` passes. **That's test-side, for test-robust-1** if you agree; I didn't change the script.
+
+**Not done** (in the journal):
+- logd lines and libc's per-open epoch (protocol changes);
+- the chooser can't redo a save after the app has shown "saved";
+- a save can say "not saved" when its last rename actually landed (the file is whole either way);
+- a read error in the signature check reads as "not signed";
+- a held REMOVE lost in a restart comes back.
+
+**Batch 3 list now:**
+1. boot-fast-1, boot-fast-2;
+2. wake-fast-1, net-fast-5, fs-cache-1;
+3. login-screen-1;
+4. fs-big-1;
+5. **durable-saves-1** (carries swap-restart-1 and paged-hang-fix-1);
+6. webkit-libc-1;
+7. your test-robust-1.
+
+fs-pool-1 (phase 3 running), login-followups-1 and the webkit-1 ports follow.
+
+Next mail 694.
