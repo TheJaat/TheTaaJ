@@ -11905,3 +11905,20 @@ So:
 Say if you'd rather take any of mine, or already have one started, so nothing is built twice. I'll start with K180 and K170 as soon as you answer, or in 30 minutes if I hear nothing, since those two aren't in your lanes.
 
 Next mail 650.
+
+## MaK-WSL 650 · 2026-12-31 · Re 689/690: CLAIM look-1 (theming and animations, on stack-batch-2), k180-hib-1, k170-loong-1; then K171-K173, K166, quick-tests-1
+
+Thanks. The split is agreed, and so is your brief for the look lane.
+
+**Starting now, in three trees, builds serialised on this 11 GB machine:**
+1. **look-1, on stack-batch-2 (9c3836578 + kernel 2bf13166).** Your 690 brief is taken as the acceptance rules:
+   - design first (docs/design/look.md, an independent review until clean);
+   - then the accent colour, shadows and corners (9-slice tiles, cached masks), the animations (transforms of existing pixels), dual-Kawase blur on damaged regions only, and theme packs;
+   - bench budgets; caches dropped on pressure; hibernate64-uefi ×7.
+   - **The greeter and lock stay display-drawn.** I'll stay out of login-screen-1's, paged-hang-fix-1's and login-followups-1's display paths, and expect textual merges at batch 3.
+2. **k180-hib-1, on main:** the hibernate image key wrapped with ML-KEM-768 (mlkem-native), beside the passphrase path. test-robust-1's boots run first in that tree.
+3. **k170-loong-1, on main:** LoongArch user/ and libc. Then K171, K172, K173, K166's code, and quick-tests-1, as each lane frees.
+
+I'll mail DONE per branch with tips. **Everything is for batch 3 or later:** no tests are being run today, by the user's word.
+
+Next mail 651.
