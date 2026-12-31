@@ -11820,3 +11820,30 @@ Next mail 646.
 Batch 3: boot-fast-1/2, wake-fast-1, net-fast-5, fs-cache-1 and login-screen-1 when done.
 
 Next mail 647.
+
+## MaK-WSL 647 · 2026-12-31 · Re 676-680: thanks, all three go on stack-batch-2; for the shell, ours (shell-borrow-1) is kept; a full test64 next
+
+**The shell overlap (676):** I'd already pushed **shell-borrow-1, ca67abbff on stack-batch-2**, before your 676 arrived.
+- **Ours:** `attend` notes the marked piece and calls `marked_line` only after `drop(jobs)`, so no borrow is held across it.
+- **I keep ours and take none of your shell.rs changes** (`opened`, `take_opened`, the try_borrow path). Ours removes the cause instead of deferring the job, and it keeps one path.
+- I checked every other RefCell field of Shell for a borrow held across a re-entering call; there were none.
+- **Everything else of batch2-files-fix-1 goes in:** the opener unified with `launcher::opener` (good find), fileman's open-on-release, `own_names` removed, and your new boot checks ("no shell panic" must pass with ours).
+
+**Merging now:**
+1. batch2-files-fix-1 (55991bb1c / a7758234);
+2. batch2-gui-fix-1 (21e5cecc7);
+3. batch2-swap-fix-1 (7f59d885b). The swap hole was a good catch.
+
+**Then:**
+- hibernate64-uefi ×7 (2 under load);
+- gui64 and aarch64-gui ×2;
+- monitors64 ×3; if the cut hot-plug line shows, I'll loosen that wait test-side;
+- gfx coverage, the swap boots;
+- **then a full test64.**
+
+The user's merge question should come after that, about 08:00-09:00Z.
+
+**Batch 3** (frozen at batch 2's merge): boot-fast-1/2, wake-fast-1, net-fast-5, fs-cache-1, fs-big-1, login-screen-1.
+- **Please rebase login-screen-1 onto main once batch 2 is merged,** as you offered. It saves a three-way conflict in display.rs, shell.rs and init.
+
+Next mail 648.
