@@ -1,0 +1,89 @@
+PCRE2 10.50 - Perl-compatible regular expressions, by Philip Hazel,
+Nicholas Wilson, Zoltan Herczeg and the PCRE2 contributors. Licence:
+BSD-3-Clause WITH PCRE2-exception (LICENCE.md): the notice and
+disclaimer go with every copy in source or binary form. The exception
+lifts the binary-redistribution condition from a package B that
+includes a package A including PCRE2, unless B uses PCRE2
+independently; GLib (A) carries the notice in any case, and the
+credits page that ships with WebKit carries it too, the safe reading
+for a static link. The JIT's own 2-clause BSD licence does not
+apply: the JIT is not built. Upstream's test data is in the public
+domain.
+
+  from     https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.50/pcre2-10.50.tar.bz2
+           sha256 7fab184d17d8f24f52deb4eb3782af7484541913cbc75295c5d292b1cf9e1a1d
+           (the latest release on 2026-12-31: dated 2026-12-14 in its
+           source, published on GitHub 2026-12-15. Its
+           signature, pcre2-10.50.tar.bz2.sig, was checked with gpg in a
+           scratch home: a good signature by subkey
+           BACF71F10404D5761C09D392021DE40BFB63B406 of Nicholas Wilson's
+           key A95536204A3BB489715231282A98E77EB6F24CA8, the key the
+           release's own SECURITY.md (and the repository's) names for
+           releases from 10.45. tools/build-pcre2.sh checks the
+           SHA-256 every time)
+
+Used by GLib (2.90's meson.build requires libpcre2-8 >= 10.32): GRegex
+(glib/gregex.c) is the only user, and GLib cannot be built without it.
+It compiles with pcre2_compile in a compile context of its own
+(pcre2_set_newline, pcre2_set_bsr), always with PCRE2_UCP and, unless
+the caller asks for raw bytes, PCRE2_UTF; it matches with pcre2_match
+or pcre2_dfa_match (G_REGEX_MATCH_PARTIAL_* as PCRE2_PARTIAL_*), reads
+names and groups (pcre2_pattern_info, pcre2_substring_number_from_name)
+and sets no limits of its own. With G_REGEX_OPTIMIZE it calls
+pcre2_jit_compile and, on PCRE2_ERROR_JIT_BADOPTION, goes on with the
+interpreter. WebKit's own regular expressions (Yarr) are its own and
+use none of this.
+
+tools/build-pcre2.sh builds the release by its own Meson files (the
+host's Meson and Ninja, tools/port-common.sh's cross file), release
+build, static, into build/pcre2/ARCH: lib/libpcre2-8.a, include/pcre2.h
+and lib/pkgconfig/libpcre2-8.pc. 8-bit code units only (GLib's), with
+Unicode and UTF-8, LF newlines and link size 2. Off:
+- the JIT, never: it writes machine code at run time, and TheTaaJ
+  gives that only through the jit handle, one way (RW then RX), to a
+  program whose manifest asks for it (docs/design/webkit.md, the user's
+  JIT rule). GRegex needs none. The script requires config.h to define
+  exactly the expected list (no SUPPORT_JIT) and no compile to name
+  SUPPORT_JIT;
+- the 16- and 32-bit libraries, pcre2grep, zlib, bzip2, readline,
+  libedit, valgrind, the fuzzers, symbol versions.
+The limits are upstream's defaults (match 10 000 000, depth 10 000 000,
+heap 20 000 000 KiB, nesting 250); GRegex sets none, so its patterns
+run under these. The POSIX wrapper (libpcre2-posix) is built for
+upstream's test programs only, and not kept. No patch.
+
+The boot test (ports/pcre2/pcre2-test.c, `make pcre264-test` and
+`make pcre2-aarch64-test`; 199 checks, the same on both machines) runs:
+- upstream's suite as its RunTest gives it to this build: pcre2test,
+  built for TheTaaJ, on tests 1, 2 (with its error texts), 4-10, 14-16,
+  18-22 (21 also with -dfa) and 24-27, each output equal to upstream's
+  expected output byte for byte; pcre2test -unittest, its heap test,
+  a missing file refused; and pcre2posix_test. Not run: test 3 (a
+  French locale, which TheTaaJ lacks), 11-13 (the 16- and 32-bit
+  libraries), 17 (the JIT), 23 (\C disabled), 28-29 (EBCDIC), and
+  RunTest's test 0 (its output is not checked; its -S stack test
+  neither);
+- the build: pcre2_config's JIT 0, Unicode, LF, link size, the limits,
+  the version; pcre2_jit_compile refusing with JIT_BADOPTION;
+- known answers through GRegex's calls: Unicode properties, \w and \d
+  with and without UCP, caseless sigma and the Kelvin sign, . and \X
+  on characters and clusters, named groups, CRLF and ANY newlines,
+  hard and soft partial matching, DFA matching, global substitution
+  and a buffer too small, a compile error's code, place and message;
+- hostile input: (a+)+$ stopped by a match limit and by the build's
+  default, a recursion stopped by the depth and the heap limits and
+  by the depth limit in the DFA, a DFA workspace too small refused and a large
+  enough one matching, nesting past 250 and past a context's limit, a
+  pattern past a context's length limit; every UTF-8 error class in
+  subjects and patterns (truncated, bad continuation bytes, five- and
+  six-byte forms, past U+10FFFF, surrogates, overlong forms, lone
+  continuation bytes, 0xFE and 0xFF) with its place, the boundary
+  characters valid, a start offset inside a character refused; 6000
+  patterns changed at random from 16 seeds, compiled with and without
+  UTF and caseless, each matched normally and by DFA under limits
+  (2557 compiled, 3443 refused, 305 matched, pinned from the host);
+- four threads matching one compiled pattern at once;
+- every allocation counted (over a thousand): none left at the end.
+The same program, with AddressSanitizer and UBSan on the host against
+a host build of the same release and options, passed; with an expected
+output changed, or pcre2posix_test missing, it fails.

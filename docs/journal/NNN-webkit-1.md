@@ -309,6 +309,27 @@ keeps about 1600 of its 12288 free.
   - Round 3, on those additions, found that the targeted changes moving a structure off its alignment were refused by upstream's own checks (the shifted offsets fell out of bounds or lost their encoding bit), so the alignment hunk was untested. Now the font array is copied whole to a misaligned place, right in every other way; on the host, reverting the alignment hunk alone, or the object hunk alone, fails the check (the first with UBSan reporting the misaligned read).
   - Round 4, on that fix, had nothing blocking (a bound on the copied array was added as it suggested).
 
+### PCRE2 10.50
+
+- **Why:** GLib cannot be built without PCRE2 (GRegex, its only user). WebKit's own regular expressions are Yarr's, not these.
+- **Checked:** the release's signature, by Nicholas Wilson's key, the key the release's SECURITY.md names (gpg in a scratch home), and its SHA-256, which the script checks every time.
+- **Built:** by its own Meson files, static, 8-bit only, with Unicode and UTF-8, LF newlines and upstream's limits (GRegex sets none). The script requires exactly the expected list of definitions in config.h, and no compile defining SUPPORT_JIT.
+- **The JIT is never built:** it writes machine code at run time, which TheTaaJ allows only through the jit handle, one way, to programs that ask for it. GRegex calls pcre2_jit_compile only for G_REGEX_OPTIMIZE, and on PCRE2_ERROR_JIT_BADOPTION goes on with the interpreter. The test checks that answer.
+- **The test** (199 checks, x86_64 and aarch64):
+  - upstream's suite as RunTest gives it to this build: pcre2test, built for TheTaaJ, on 21 test inputs (test 21 also with -dfa), each output equal to upstream's byte for byte; pcre2test -unittest and its heap test; pcre2posix_test;
+  - known answers through GRegex's calls;
+  - each limit stopping catastrophic backtracking and deep recursion;
+  - every UTF-8 error class in subjects and patterns, at its place;
+  - 6000 patterns changed at random, matched normally and by DFA under limits (the counts pinned, the same on both machines);
+  - four threads on one pattern;
+  - every allocation counted, none left.
+  The same program passed on the host with AddressSanitizer and UBSan.
+- **Not run:** test 3 (it needs a French locale, which TheTaaJ lacks), and the tests for the 16- and 32-bit libraries, the JIT, \C disabled and EBCDIC.
+- **Sizes:** libpcre2-8.a 0.59 MB (x86_64); the test program 0.84 MB.
+- **Reviews:** two rounds.
+  - Round 1 found nothing blocking. It noted: the DFA check's failure came from PCRE2's own workspace, not the caller's; the leak check could not fail if nothing was counted; config.h still carried pcre2grep's JIT setting; and a comment, the licence note and the release date were inaccurate. All were fixed.
+  - Round 2, on those fixes, found nothing blocking. It measured that PCRE2's DFA recurses on the C stack, one level per character for a recursive pattern, bounded only by the depth limit (about 2 MB of stack for 4000 levels; GRegex sets no limit, so upstream's 10 000 000 applies). The test now sets a depth limit for that case and expects DEPTHLIMIT, so it no longer depends on the stack's size.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.

@@ -7725,6 +7725,11 @@ $(eval $(call webkit-port,libxml2,,,testdata,,20))
 # no cache written at run time. The fonts as /fonts has them, the
 # configuration and upstream's test fonts (testdata/) on the test disk.
 $(eval $(call webkit-port,fontconfig,freetype64,freetype-aarch64,testdata,,20))
+# PCRE2 10.50 (ports/pcre2): GLib's GRegex, 8-bit with Unicode, its JIT
+# never built; upstream's pcre2test and pcre2posix_test (built for
+# TheTaaJ) with RunTest's inputs and expected outputs (testdata/) on the
+# test disk, run by the test program.
+$(eval $(call webkit-port,pcre2,,,testdata,programs,20))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of
