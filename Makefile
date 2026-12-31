@@ -6378,7 +6378,8 @@ mnt64-test: iso64 cprogs64 tfstool-rs exfatmake
 # /mnt/pool, degraded only when /etc/mnt/pools asks, a member replaced and
 # rebuilt, rotted blocks mended as read and by a scrub, a disk holding a
 # partition table refused; a stripe of two mirrors on four GPT
-# partitions; only an administrator answered. Six boots; the pool's
+# partitions; only an administrator answered; a member back at the
+# mount rebuilt on an idle pool. Seven boots; the pool's
 # disks sparse, in build/, removed after.
 POOL64_LOG = $(BUILD_DIR)/pool64.log
 .PHONY: pool64-test

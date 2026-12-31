@@ -704,7 +704,11 @@ impl<K: Sticks> Store for Mounts<K> {
             Some((answer, mounted)) => {
                 if let Some((at, volume)) = mounted {
                     // (A name taken meanwhile: the pool is not mounted, and
-                    // its volume dropped - nothing was changed on it.)
+                    // its volume dropped. Its tree is as it was, but the
+                    // import's assembly has written its devices: the slot
+                    // rule restored on the side chosen, the slots of the
+                    // members set aside wiped - mnt's next start finds it
+                    // without them, to mount degraded.)
                     let _ = self.add_pool(at, volume);
                 }
                 answer

@@ -293,7 +293,7 @@ impl<M: BlockDevice> PoolOps<Cache<Pool<M>>> for PoolAdmin<M> {
         if pool.ended() {
             return false;
         }
-        let rebuilding = rebuild_due(pool);
+        let rebuilding = pool.resilver_stamp().is_some();
         self.walk.is_some() || ((self.scrub_asked || rebuilding) && self.disks.now_ms() >= self.pause_until)
     }
 
@@ -310,8 +310,13 @@ impl<M: BlockDevice> PoolOps<Cache<Pool<M>>> for PoolAdmin<M> {
         let now = self.disks.now_ms();
         let (ended, rebuilding) = {
             let pool: &Pool<M> = volume.device_mut().device_mut();
-            (pool.ended(), rebuild_due(pool))
+            (pool.ended(), pool.resilver_stamp().is_some())
         };
+        // A member being rebuilt whose change has not committed yet (one
+        // found back, or stale, at the mount; a device an import took back;
+        // a change whose commit failed without ending the mount):
+        // `scrub_start` commits it first. If that commit fails, the walk
+        // waits RETRY_MS - never started again at once.
         if self.walk.is_none() && !ended && now >= self.pause_until {
             if self.scrub_asked || rebuilding {
                 match volume.scrub_start() {
@@ -387,14 +392,6 @@ fn percent<D: BlockDevice>(volume: &Volume<D>, scrub: &Scrub) -> u64 {
 }
 
 /// A member id written as 32 hex digits.
-/// Whether a resilver is due: a member being rebuilt whose change has
-/// committed. (A change made whose commit has not landed - one that
-/// failed for room - stamps no walk: one started then could not end
-/// with its targets ONLINE, and would start again at once.)
-fn rebuild_due<M: BlockDevice>(pool: &Pool<M>) -> bool {
-    pool.resilver_stamp().is_some_and(|stamp| stamp != u64::MAX)
-}
-
 pub fn parse_id(text: &str) -> Option<[u8; ID_SIZE]> {
     if text.len() != 2 * ID_SIZE || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -404,6 +401,51 @@ pub fn parse_id(text: &str) -> Option<[u8; ID_SIZE]> {
         *byte = u8::from_str_radix(&text[2 * n..2 * n + 2], 16).ok()?;
     }
     Some(id)
+}
+
+/// How a disk answered when the pools' search asked its size (mnt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskAnswer {
+    /// Its size: its places are read for members.
+    Size,
+    /// Nothing in the drive.
+    NoMedium,
+    /// Its channel closed: nobody receives on it.
+    Closed,
+    /// Any other failure: a driver there that did not say.
+    Failed,
+}
+
+/// What a disk that gave no size is to the pools' search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskSeen {
+    /// Nobody there: no member, said in the log. No degraded mount is
+    /// held back for it.
+    Absent,
+    /// A device that may hold a member and could not be read: no pool is
+    /// mounted degraded meanwhile (a passing error must not choose the
+    /// side, nor the floor miss that member).
+    Unreadable,
+}
+
+/// A disk's answer judged (taajfs-pools.md part 4). The registry proves
+/// only that the name exists - init registers every installer's name
+/// whether a disk is behind it or not - and a channel closed looks the
+/// same whoever closed it: init for a missing disk, a SATA driver for a
+/// port with no disk, or a driver that ended. So a closed channel is
+/// Absent only while the disk has never answered in this run
+/// (`answered_before`): one that did had a driver, now gone, and its
+/// member is unreadable. (At mnt's first ask, a driver that ended before
+/// it - one that failed at its own start - is not told from no disk; a
+/// disk pulled out is no different to the pool, and `degraded` is the
+/// administrator's word that the pool goes on without what is not there.)
+pub fn disk_seen(answer: DiskAnswer, answered_before: bool) -> Option<DiskSeen> {
+    match answer {
+        DiskAnswer::Size => None,
+        DiskAnswer::NoMedium => Some(DiskSeen::Absent),
+        DiskAnswer::Closed if !answered_before => Some(DiskSeen::Absent),
+        DiskAnswer::Closed | DiskAnswer::Failed => Some(DiskSeen::Unreadable),
+    }
 }
 
 /// ADD's `data`: the shape, then the devices' names.

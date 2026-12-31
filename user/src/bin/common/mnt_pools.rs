@@ -23,10 +23,10 @@ use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use fileserver::mounts::{mount_name, DISKS, STICKS};
-use fileserver::pool::{Disks, PoolAdmin};
+use fileserver::pool::{disk_seen, DiskAnswer, DiskSeen, Disks, PoolAdmin};
 use fileserver::{DiskStore, Store};
 use taaj::disk::{Disk, DiskError, Region, Window};
 use taaj::files::Files;
@@ -102,15 +102,37 @@ impl Claims {
 pub struct Shelf {
     pub handles: [Option<Handle>; DISKS],
     pub claims: Rc<RefCell<Claims>>,
+    /// Each disk that has said its size in this run: a driver was there
+    /// (`fileserver::pool::disk_seen`).
+    answered: Cell<[bool; DISKS]>,
 }
 
 impl Shelf {
+    pub fn new(handles: [Option<Handle>; DISKS], claims: Rc<RefCell<Claims>>) -> Shelf {
+        Shelf { handles, claims, answered: Cell::new([false; DISKS]) }
+    }
+
+    /// Disk `n`'s size asked: (sectors, how it answered).
+    fn info(&self, n: usize, disk: &Disk) -> (Option<u64>, DiskAnswer) {
+        match disk.info() {
+            Ok((sectors, _)) => {
+                let mut answered = self.answered.get();
+                answered[n] = true;
+                self.answered.set(answered);
+                (Some(sectors), DiskAnswer::Size)
+            }
+            Err(DiskError::Refused(abi::block::NO_MEDIUM)) => (None, DiskAnswer::NoMedium),
+            Err(DiskError::Unreachable(taaj::Error::PeerClosed)) => (None, DiskAnswer::Closed),
+            Err(_) => (None, DiskAnswer::Failed),
+        }
+    }
+
     /// Where on its disk `place` is: (first sector, sectors). None if the
     /// disk or the partition is not there.
     fn extent(&self, place: Place) -> Option<(Handle, u64, u64)> {
         let handle = self.handles[place.disk]?;
         let disk = Disk::new(handle);
-        let (sectors, _) = disk.info().ok()?;
+        let sectors = self.info(place.disk, &disk).0?;
         match place.part {
             None => Some((handle, 0, sectors)),
             Some(part) => {
@@ -128,32 +150,36 @@ impl Shelf {
         Ok(Region::new(Disk::new(handle), window, start, count))
     }
 
-    /// Every place on the disks that may hold a pool's member: each disk
-    /// whole, and each of its TaajFS partitions.
-    fn places(&self) -> Vec<Place> {
-        self.places_said().0
-    }
-
-    /// As `places`, and the disks whose driver did not say their size.
-    fn places_said(&self) -> (Vec<Place>, Vec<usize>) {
+    /// Every place on the disks that may hold a pool's member - each disk
+    /// whole, and each of its TaajFS partitions - and the disks that did
+    /// not say their size and may hold one (`disk_seen`). A disk with
+    /// nobody behind it is said, and is neither.
+    fn places(&self) -> (Vec<Place>, Vec<usize>) {
         let mut out = Vec::new();
         let mut silent = Vec::new();
         for (n, handle) in self.handles.iter().enumerate() {
             let Some(handle) = *handle else { continue };
             let disk = Disk::new(handle);
-            let sectors = match disk.info() {
-                Ok((sectors, _)) => sectors,
-                // Nobody there (no disk on that name, its channel closed
-                // from the start; or nothing in the drive): no member.
-                Err(DiskError::Refused(abi::block::NO_MEDIUM)) | Err(DiskError::Unreachable(taaj::Error::PeerClosed)) => continue,
-                Err(_) => {
-                    silent.push(n);
-                    continue;
+            let before = self.answered.get()[n];
+            let (sectors, answer) = self.info(n, &disk);
+            let name = Place { disk: n, part: None }.name();
+            match (sectors, disk_seen(answer, before)) {
+                (Some(sectors), _) => {
+                    out.push(Place { disk: n, part: None });
+                    let parts = taajfs::partition::taajfs_partitions(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
+                    out.extend((1..=parts.len()).map(|part| Place { disk: n, part: Some(part) }));
                 }
-            };
-            out.push(Place { disk: n, part: None });
-            let parts = taajfs::partition::taajfs_partitions(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
-            out.extend((1..=parts.len()).map(|part| Place { disk: n, part: Some(part) }));
+                (None, Some(DiskSeen::Absent)) if answer == DiskAnswer::NoMedium => println!("[mnt] {name}: no medium in it - no pool's member there"),
+                (None, Some(DiskSeen::Absent)) => println!("[mnt] {name}: nobody behind it (its channel is closed: no disk there) - no pool's member there"),
+                (None, _) if answer == DiskAnswer::Closed => {
+                    println!("[mnt] {name}: its driver answered before and is gone - a pool's member there is not known");
+                    silent.push(n);
+                }
+                (None, _) => {
+                    println!("[mnt] {name}: its driver did not say its size - a pool's member there is not known");
+                    silent.push(n);
+                }
+            }
         }
         (out, silent)
     }
@@ -218,7 +244,9 @@ impl Disks<Region> for PoolDisks {
 
     fn member_of(&mut self, name: &str, pool: &[u8; ID_SIZE]) -> Option<[u8; ID_SIZE]> {
         let place = Place::parse(name)?;
-        if let Some((_, _, member)) = self.shelf.claims.borrow().pools.iter().find(|(p, owner, _)| *p == place && owner == pool) {
+        // (A device claimed UNKNOWN - its slot did not read at the mount -
+        // is no member by its claim: its slot is read again.)
+        if let Some((_, _, member)) = self.shelf.claims.borrow().pools.iter().find(|(p, owner, member)| *p == place && owner == pool && *member != UNKNOWN) {
             return Some(*member);
         }
         let mut region = self.shelf.region(place).ok()?;
@@ -300,12 +328,13 @@ pub fn start(shelf: &Rc<Shelf>, files: Option<&Files>) -> (Vec<(String, Box<dyn 
     // Every place read once: which pool's member it is.
     let mut found: Vec<([u8; ID_SIZE], Vec<Place>)> = Vec::new();
     let mut unreadable = Vec::new();
-    let (places, silent) = shelf.places_said();
-    for n in silent {
-        let place = Place { disk: n, part: None };
-        println!("[mnt] {}: its driver did not say its size - a pool's member there is not known", place.name());
-        unreadable.push(place);
-    }
+    let (places, silent) = shelf.places();
+    unreadable.extend(silent.into_iter().map(|n| Place { disk: n, part: None }));
+    // A disk with TaajFS partitions: its own blocks 0 and 1 are the
+    // partition table's sectors, and a pool's slot read there is an old
+    // one (a disk partitioned after it was a member) - never a member,
+    // for any pool, or two pools would own the same sectors.
+    let partitioned: Vec<usize> = places.iter().filter(|p| p.part.is_some()).map(|p| p.disk).collect();
     for place in places {
         let Ok(mut region) = shelf.region(place) else {
             println!("[mnt] {}: not reached - a pool's member there is not known", place.name());
@@ -324,11 +353,6 @@ pub fn start(shelf: &Rc<Shelf>, files: Option<&Files>) -> (Vec<(String, Box<dyn 
             }
         }
     }
-    // A disk with TaajFS partitions: its own blocks 0 and 1 are the
-    // partition table's sectors, and a pool's slot read there is an old
-    // one (a disk partitioned after it was a member) - never a member,
-    // for any pool, or two pools would own the same sectors.
-    let partitioned: Vec<usize> = shelf.places().iter().filter(|p| p.part.is_some()).map(|p| p.disk).collect();
     for (_, places) in found.iter_mut() {
         places.retain(|p| p.part.is_some() || !partitioned.contains(&p.disk));
     }

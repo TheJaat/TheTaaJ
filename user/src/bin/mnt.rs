@@ -1274,7 +1274,7 @@ fn main() -> i64 {
     // The pools on them (fs-pool-1, phase 3), assembled first: a disk a
     // pool holds is then neither /mnt itself nor mounted alone.
     let claims = alloc::rc::Rc::new(core::cell::RefCell::new(pools::Claims::default()));
-    let shelf = alloc::rc::Rc::new(pools::Shelf { handles: disks, claims: claims.clone() });
+    let shelf = alloc::rc::Rc::new(pools::Shelf::new(disks, claims.clone()));
     let (found_pools, refused_pools) = pools::start(&shelf, files);
     // At /mnt itself: the first other disk with a volume.
     let mut base: Option<Box<dyn Store>> = None;

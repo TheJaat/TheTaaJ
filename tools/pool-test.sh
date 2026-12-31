@@ -2,7 +2,7 @@
 # pool-test.sh - TaajFS pools in the running system (fs-pool-1, phase 3;
 # docs/design/taajfs-pools.md part 4): mnt assembles a pool from the
 # disks beside the system's by their labels, serves it at /mnt/pool, and
-# the pool program asks it to show, scrub and change it. Six boots of one
+# the pool program asks it to show, scrub and change it. Seven boots of one
 # machine on one system disk (a test disk, make-test-disk), the pool's
 # disks made here by tfstool, sparse, in build/:
 #
@@ -16,6 +16,8 @@
 #   3. /etc/mnt/pools says "ID pool degraded": mounted degraded; the files
 #      read, one written; B replaced by a blank disk C (pool replace), C
 #      rebuilt in the background, ONLINE; a scrub finds nothing.
+#   3b. C away for a commit (tfstool writes A alone), then given back:
+#      rebuilt at once on the idle pool, nothing typed before it is ONLINE.
 #   4. blocks of a file rotted on A (here, between boots): read through a
 #      copy (cp), each read from A mended from C as it is read, said in
 #      the log; a scrub mends the rest. Here A's blocks are whole again,
@@ -63,7 +65,7 @@ P1=$LOG.p1.img
 P2=$LOG.p2.img
 POOL=$LOG.pool
 clean() {
-    rm -f "$A" "$B" "$C" "$D" "$D.before" "$P1" "$P2" "$POOL" "$LOG".m?.img "$LOG.stripe" "$LOG.payload" "$LOG.hello" "$LOG.pools" "$LOG.got"
+    rm -f "$A" "$B" "$C" "$D" "$D.before" "$P1" "$P2" "$POOL" "$LOG".m?.img "$LOG.stripe" "$LOG.payload" "$LOG.hello" "$LOG.pools" "$LOG.got" "$LOG.away"
 }
 clean
 
@@ -181,6 +183,29 @@ cp "$C" "$LOG.got" && "$TFSTOOL" --degraded get "pool:$LOG.got" degraded.txt > /
 rm -f "$LOG.got" "$B"
 echo "pool: 3. mounted degraded when asked; a member replaced by a blank disk, rebuilt, a scrub clean"
 
+# 3b. C away for a commit (here, A alone): C MISSING in A's slots. Then
+# both given, and nothing typed until the resilver is done: C, back at
+# the mount, is rebuilt on an idle pool - no write commits its change.
+printf 'written while C was away\n' > "$LOG.away"
+"$TFSTOOL" --degraded put "pool:$A" away.txt "$LOG.away" > /dev/null 2>&1 || fail "tfstool could not write A alone"
+"$TFSTOOL" --degraded pool status "pool:$A" > "$LOG.status" 2>&1
+grep -aEq 'member [0-9a-f]{32} MISSING' "$LOG.status" || { cat "$LOG.status"; fail "C is not MISSING in A's slots"; }
+L3B=$LOG.back
+boot "$L3B" 200 "$READY see~~:resilver,done $(line 'pool status') $(line 'cat /mnt/pool/away.txt') $(line 'echo == end ==')" "$A" "$C"
+has "$L3B" '^== end ==' "the steps did not all run"
+has "$L3B" "\[mnt\] ready: pool $ID at /mnt/pool" "mnt did not mount the mirror with C back"
+has "$L3B" '\[mnt\] pool pool: resilver started' "no resilver started on the idle pool"
+has "$L3B" '\[mnt\] pool pool: resilver done: .*the members rebuilt are ONLINE' "C back was not rebuilt on the idle pool"
+# (The pool program's status lines begin "pool ID:", mnt's "[mnt] ".)
+text "$L3B" | sed -n '1,/resilver done/p' | grep -aEq "^pool $ID: generation|^written while" && fail "$L3B: a command ran before the resilver was done"
+text "$L3B" | sed -n '/resilver done/,$p' | grep -aEq 'column 0 side [0-9]+: member [0-9a-f]{32} on disk\.2 ONLINE' || fail "$L3B: pool status after the rebuild did not show C (disk.2) ONLINE"
+text "$L3B" | sed -n '/resilver done/,$p' | grep -aEq 'RESILVERING|MISSING' && fail "$L3B: a member still being rebuilt or missing after the rebuild"
+has "$L3B" '^written while C was away' "the file written while C was away was not read"
+"$TFSTOOL" fsck "$POOL" > "$LOG.fsck" 2>&1 || { cat "$LOG.fsck"; fail "tfstool fsck finds the mirror damaged after C's rebuild"; }
+cp "$C" "$LOG.got" && [ "$("$TFSTOOL" --degraded get "pool:$LOG.got" away.txt)" = "written while C was away" ] || fail "C alone does not hold what was written while it was away"
+rm -f "$LOG.got" "$LOG.away"
+echo "pool: 3b. a member back at the mount rebuilt on an idle pool, ONLINE with nothing written"
+
 # 4. A's copy of the payload rotted here: one block in 16 zeroed. Each
 # found on A by its bytes (the volume stores the file as it is).
 python3 -I -c '
@@ -284,7 +309,7 @@ text "$L6" | sed -n '1,/^== bob ==/p' | grep -aEq "^pool $S_ID: generation" && f
 hasnt "$L6" '\[mnt\] pool tank: scrub started' "bob's scrub was started"
 echo "pool: 6. a user who is not an administrator refused, the pool's files his to read; an administrator answered"
 
-for log in "$L1" "$L2" "$L3" "$L4" "$L5" "$L6"; do
+for log in "$L1" "$L2" "$L3" "$L3B" "$L4" "$L5" "$L6"; do
     hasnt "$log" 'panicked|FAILED' "something failed"
 done
 clean

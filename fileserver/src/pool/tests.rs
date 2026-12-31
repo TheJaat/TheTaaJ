@@ -86,6 +86,11 @@ fn mirror(spares: Vec<(&str, MemDevice)>) -> (Store_, Rc<RefCell<Shelf>>) {
     let mut store = DiskStore::mount(Cache::new(pool, 64)).unwrap();
     store.write("file", 0, b"kept on both sides").unwrap();
     store.commit_held().unwrap();
+    served(store, spares)
+}
+
+/// `store` given its POOL, "a" and "b" holding members 1 and 2.
+fn served(mut store: Store_, spares: Vec<(&str, MemDevice)>) -> (Store_, Rc<RefCell<Shelf>>) {
     let shelf = Rc::new(RefCell::new(Shelf::default()));
     {
         let mut s = shelf.borrow_mut();
@@ -99,7 +104,40 @@ fn mirror(spares: Vec<(&str, MemDevice)>) -> (Store_, Rc<RefCell<Shelf>>) {
     (store, shelf)
 }
 
-fn ask(store: &mut Store_, access: Access, root: bool, number: u64, data: &[u8]) -> (protocol::Status, Vec<u8>) {
+/// The mirror's two devices, unmounted, after `write` on a mount of it.
+fn mirror_devices() -> Vec<MemDevice> {
+    let (store, _) = mirror(vec![]);
+    store.into_device().into_device().into_devices()
+}
+
+fn copy(device: &MemDevice) -> MemDevice {
+    MemDevice { blocks: device.blocks.clone(), writes_left: None }
+}
+
+/// `devices` assembled (`degraded` allowed) and mounted, as mnt does.
+fn mount(devices: Vec<MemDevice>, degraded: bool) -> Store_ {
+    let pool = Pool::assemble(devices, Options { degraded, ..options() }).unwrap();
+    DiskStore::mount(Cache::new(pool, 64)).unwrap()
+}
+
+/// The pool left idle - no request, no write - stepped until nothing is
+/// owed: the member being rebuilt is rebuilt by the walk alone, ONLINE.
+fn rebuilt_idle(store: &mut Store_, why: &str) {
+    let text = status_text(store);
+    assert!(text.contains("RESILVERING"), "{why}: {text}");
+    assert!(store.pool_owed(), "{why}: the resilver is owed on an idle pool");
+    let lines = walk(store);
+    assert!(lines.iter().any(|l| l.starts_with("resilver started")), "{why}: {lines:?}");
+    assert!(lines.iter().any(|l| l.contains("resilver done") && l.contains("ONLINE")), "{why}: {lines:?}");
+    let text = status_text(store);
+    assert!(!text.contains("RESILVERING") && !text.contains("MISSING"), "{why}: {text}");
+    assert_eq!(text.matches("ONLINE (since").count(), 2, "{why}: {text}");
+    let mut out = [0u8; 64];
+    let n = store.read("file", 0, &mut out).unwrap();
+    assert_eq!(&out[..n], b"kept on both sides", "{why}");
+}
+
+fn ask<S: Store>(store: &mut S, access: Access, root: bool, number: u64, data: &[u8]) -> (protocol::Status, Vec<u8>) {
     let mut message = [0u8; MESSAGE_MAX];
     let mut request = Request::new(protocol::POOL, "", number);
     request.data = data;
@@ -254,3 +292,181 @@ fn a_scrub_runs_in_the_background_mends_a_bad_side_and_says_so() {
     assert!(lines.iter().any(|l| l.contains("scrub done") && !l.contains(" 0 mended")), "{lines:?}");
 }
 
+
+#[test]
+fn a_member_back_at_the_mount_is_rebuilt_on_an_idle_pool() {
+    let devices = mirror_devices();
+    let b = copy(&devices[1]);
+    // A alone, degraded, a commit: B MISSING.
+    let mut alone = mount(vec![copy(&devices[0])], true);
+    alone.write("away", 0, b"written while B was away").unwrap();
+    alone.commit_held().unwrap();
+    let a = alone.into_device().into_device().into_devices().remove(0);
+    // B back: RESILVERING from the first commit - and no write comes.
+    let (mut store, _) = served(mount(vec![a, b], false), vec![]);
+    let before = store_generation(&mut store);
+    rebuilt_idle(&mut store, "a member back at the mount");
+    assert!(store_generation(&mut store) > before, "the walk's own commits");
+    let mut out = [0u8; 64];
+    let n = store.read("away", 0, &mut out).unwrap();
+    assert_eq!(&out[..n], b"written while B was away");
+}
+
+#[test]
+fn a_stale_member_is_rebuilt_on_an_idle_pool() {
+    let devices = mirror_devices();
+    let stale = copy(&devices[1]);
+    let mut both = mount(devices, false);
+    // Two commits past B's copy (one past is P, still current).
+    for words in [&b"after B's copy"[..], b"and again"] {
+        both.write("later", 0, words).unwrap();
+        both.commit_held().unwrap();
+    }
+    let a = both.into_device().into_device().into_devices().remove(0);
+    let (mut store, _) = served(mount(vec![a, stale], false), vec![]);
+    rebuilt_idle(&mut store, "a stale member");
+}
+
+#[test]
+fn a_device_an_import_took_back_is_rebuilt_on_an_idle_pool() {
+    let devices = mirror_devices();
+    // A split brain: each side alone, a commit of its own.
+    let mut a = mount(vec![copy(&devices[0])], true);
+    a.write("side", 0, b"A's world").unwrap();
+    a.commit_held().unwrap();
+    let mut b = mount(vec![copy(&devices[1])], true);
+    b.write("side", 0, b"B's world").unwrap();
+    b.commit_held().unwrap();
+    let both = vec![a.into_device().into_device().into_devices().remove(0), b.into_device().into_device().into_devices().remove(0)];
+    // A chosen (as mnt's `pool import --only`): B taken back as a new disk.
+    let pool = Pool::import_only(both, Options { degraded: true, ..options() }, &[member(1)]).unwrap();
+    let (mut store, _) = served(DiskStore::mount(Cache::new(pool, 64)).unwrap(), vec![]);
+    rebuilt_idle(&mut store, "a device an import took back");
+    let mut out = [0u8; 64];
+    let n = store.read("side", 0, &mut out).unwrap();
+    assert_eq!(&out[..n], b"A's world");
+}
+
+
+/// A disk in memory whose reads past its slot blocks fail while `fail`
+/// says so: a commit that needs a read then fails before it writes, and
+/// the pool's mount goes on (as one refused for room).
+struct Flaky {
+    mem: MemDevice,
+    fail: Rc<core::cell::Cell<bool>>,
+}
+
+impl BlockDevice for Flaky {
+    fn read_block(&mut self, number: u64, buffer: &mut taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+        if self.fail.get() && number >= 2 {
+            return Err(taajfs::DeviceError::new("a read refused by the test"));
+        }
+        self.mem.read_block(number, buffer)
+    }
+    fn write_block(&mut self, number: u64, buffer: &taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+        self.mem.write_block(number, buffer)
+    }
+    fn flush(&mut self) -> Result<(), taajfs::DeviceError> {
+        self.mem.flush()
+    }
+    fn blocks(&mut self) -> Option<u64> {
+        self.mem.blocks()
+    }
+}
+
+/// One spare disk "c", and a clock the test moves.
+struct FlakyDisks {
+    spare: Option<Flaky>,
+    now: Rc<core::cell::Cell<u64>>,
+}
+
+impl Disks<Flaky> for FlakyDisks {
+    fn open(&mut self, name: &str, _pool: &[u8; 16], _id: &[u8; 16]) -> Result<Flaky, String> {
+        match (name, self.spare.take()) {
+            ("c", Some(device)) => Ok(device),
+            _ => Err(format!("{name}: no such disk, or in use")),
+        }
+    }
+    fn member_of(&mut self, name: &str, _pool: &[u8; 16]) -> Option<[u8; 16]> {
+        (name == "b").then_some(member(2))
+    }
+    fn name_of(&self, _pool: &[u8; 16], _id: &[u8; 16]) -> Option<String> {
+        None
+    }
+    fn listed(&mut self, _pool: &[u8; 16], _ids: &[[u8; 16]]) {}
+    fn new_id(&mut self) -> [u8; 16] {
+        *b"new-member-0000c"
+    }
+    fn now_ms(&self) -> u64 {
+        self.now.get()
+    }
+}
+
+#[test]
+fn a_change_whose_commit_failed_is_rebuilt_after_a_pause_never_in_a_tight_loop() {
+    let fail = Rc::new(core::cell::Cell::new(false));
+    let now = Rc::new(core::cell::Cell::new(0));
+    let flaky = |mem: MemDevice| Flaky { mem, fail: fail.clone() };
+    let devices: Vec<Flaky> = mirror_devices().into_iter().map(flaky).collect();
+    let pool = Pool::assemble(devices, options()).unwrap();
+    let mut store = DiskStore::mount(Cache::new(pool, 64)).unwrap();
+    store.set_pool(Box::new(PoolAdmin::new(Box::new(FlakyDisks { spare: Some(Flaky { mem: MemDevice::new(1024), fail: Rc::default() }), now: now.clone() }), POOL_ID)));
+    // B replaced by C (whose reads do not fail); the commit after it
+    // fails, the mount goes on: the change stands made, its commit not
+    // landed.
+    fail.set(true);
+    store.device_mut().cache_drop();
+    let (status, answer) = ask(&mut store, rw(), true, REPLACE, &protocol::text8s(&["b", "c"]));
+    let words = String::from_utf8_lossy(&answer[1..]).into_owned();
+    assert_eq!((status, answer[0]), (protocol::Status::Ok, DONE), "{words}");
+    assert!(words.contains("made, but the commit after it failed") && words.contains("lands with the next commit"), "{words}");
+    assert!(!store.device_mut().device_mut().ended());
+    // The walk's start commits it first; that fails too: a pause, and
+    // nothing owed meanwhile however often the service looks.
+    assert!(store.pool_owed());
+    let lines = store.pool_step();
+    assert!(lines.iter().any(|l| l.starts_with("the walk could not start")), "{lines:?}");
+    for _ in 0..100 {
+        assert!(!store.pool_owed(), "no walk again before the pause is over");
+    }
+    now.set(RETRY_MS - 1);
+    assert!(!store.pool_owed());
+    // The pause over: tried again (still failing: paused again).
+    now.set(RETRY_MS);
+    assert!(store.pool_owed());
+    let lines = store.pool_step();
+    assert!(lines.iter().any(|l| l.starts_with("the walk could not start")), "{lines:?}");
+    assert!(!store.pool_owed());
+    // The reads come back: after the pause, the commit lands, C is rebuilt.
+    fail.set(false);
+    now.set(2 * RETRY_MS);
+    let mut lines = Vec::new();
+    for _ in 0..10_000 {
+        if !store.pool_owed() {
+            break;
+        }
+        lines.extend(store.pool_step());
+    }
+    assert!(lines.iter().any(|l| l.contains("resilver done") && l.contains("ONLINE")), "{lines:?}");
+    let pool = store.device_mut().device_mut();
+    let config = pool.config().clone();
+    assert!(config.member(&member(2)).is_none(), "B replaced");
+    let c = config.member(b"new-member-0000c").unwrap();
+    assert_eq!(config.members[c].state, MemberState::Online);
+    assert_eq!(pool.resilver_stamp(), None);
+}
+
+#[test]
+fn a_disk_with_nobody_behind_it_is_absent_one_whose_driver_ended_unreadable() {
+    assert_eq!(disk_seen(DiskAnswer::Size, false), None);
+    assert_eq!(disk_seen(DiskAnswer::Size, true), None);
+    // Nothing in the drive, or a channel closed before the disk ever
+    // answered (init's for a missing disk, a SATA port with none).
+    assert_eq!(disk_seen(DiskAnswer::NoMedium, false), Some(DiskSeen::Absent));
+    assert_eq!(disk_seen(DiskAnswer::NoMedium, true), Some(DiskSeen::Absent));
+    assert_eq!(disk_seen(DiskAnswer::Closed, false), Some(DiskSeen::Absent));
+    // A driver that answered, now gone: its member is unreadable.
+    assert_eq!(disk_seen(DiskAnswer::Closed, true), Some(DiskSeen::Unreadable));
+    assert_eq!(disk_seen(DiskAnswer::Failed, false), Some(DiskSeen::Unreadable));
+    assert_eq!(disk_seen(DiskAnswer::Failed, true), Some(DiskSeen::Unreadable));
+}
