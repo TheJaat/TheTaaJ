@@ -56,6 +56,19 @@
 //! again after a resume - so a record's nonce, its place, is never used
 //! twice under one key. Images of versions 2 to 4 are not resumed
 //! (`old_version` says what they are).
+//!
+//! Version 8 (k180-hib-1, K180's hibernate part): a user's image made
+//! while their ring is locked with their screen. keyd keeps no key then,
+//! only the public halves of an X25519 and an ML-KEM-768 key pair made
+//! from its K_lock (keyring::HeldHibernate); `hibernate` seals the
+//! image's K to them, and the header's page carries what opens it with
+//! the private halves - the ephemeral X25519 public key, then ML-KEM's
+//! ciphertext (`LOCK` bytes at `LOCK_AT`, after salt2), covered by the
+//! header's tag and the resume words' seal. K is
+//! keyring::hibernate_unseal's, from K_lock again (the ring unlocked by
+//! the password) and these bytes; the image's key is HKDF(K, salt2) as
+//! for 5 to 7. Otherwise version 7: byte 52 says 3, bytes 54 to 58 the
+//! user. Images of versions 5 to 7 are read as before.
 
 /// The page size images are made with (x86: the only snapshots).
 pub const PAGE: usize = 4096;
@@ -66,6 +79,9 @@ pub const VERSION: u32 = 5;
 pub const VERSION_KEYRING: u32 = 6;
 /// A user's ring's image (k245-user-1; 4 before salt2).
 pub const VERSION_USER: u32 = 7;
+/// A user's ring's image made while it was locked with their screen,
+/// its K sealed to the lock's public halves (k180-hib-1).
+pub const VERSION_USER_LOCK: u32 = 8;
 /// The versions before salt2: not resumed (`old_version`).
 pub const OLD_VERSIONS: [u32; 3] = [2, 3, 4];
 /// keyd's HKDF label for the hibernate key: HKDF's info is this, then
@@ -119,6 +135,12 @@ pub const HEADER: usize = PAGE;
 const HEADER_USED: usize = 64;
 /// salt2's place in the header's page, after the resume words' tag.
 const SALT2_AT: usize = RESUME_AT + RESUME_BYTES + TAG;
+/// What a version 8 header carries for its K (k180-hib-1): the
+/// ephemeral X25519 public key (32 bytes), then ML-KEM-768's ciphertext
+/// (1088) - keyring::LOCK_SEALED, which `hibernate` checks is the same.
+pub const LOCK: usize = 32 + 1088;
+/// Its place in the header's page, after salt2.
+const LOCK_AT: usize = SALT2_AT + 16;
 pub const TAG: usize = 16;
 /// A record's bytes.
 pub const RECORD: usize = 8 + PAGE + TAG;
@@ -138,6 +160,10 @@ pub struct Header {
     /// This image's own salt for its key (keyd-lock-1, MaK's salt2):
     /// the image's key is HKDF-SHA256(K, salt2) - `image_info`.
     pub salt2: [u8; 16],
+    /// What its K was sealed to the lock's public halves with
+    /// (k180-hib-1, version 8): only a user's image has it - for any
+    /// other source it is neither written nor covered nor read.
+    pub lock: Option<[u8; LOCK]>,
 }
 
 /// What seals and opens (ChaCha20-Poly1305, keyed, in the program;
@@ -193,16 +219,31 @@ impl Header {
     }
 
     /// What the header's tag and the resume words' cover: the body,
-    /// salt2, and for a keyring image the label too.
-    fn covered(&self) -> ([u8; HEADER_USED + 16 + LABEL.len()], usize) {
-        let mut a = [0u8; HEADER_USED + 16 + LABEL.len()];
+    /// salt2, for a keyring image the label too, and for version 8 what
+    /// its K was sealed with (`lock`).
+    fn covered(&self) -> ([u8; HEADER_USED + 16 + LABEL.len() + LOCK], usize) {
+        let mut a = [0u8; HEADER_USED + 16 + LABEL.len() + LOCK];
         a[..HEADER_USED].copy_from_slice(&self.body());
         a[HEADER_USED..HEADER_USED + 16].copy_from_slice(&self.salt2);
-        if self.source.from_keyring() {
-            a[HEADER_USED + 16..].copy_from_slice(LABEL);
-            (a, a.len())
-        } else {
-            (a, HEADER_USED + 16)
+        if !self.source.from_keyring() {
+            return (a, HEADER_USED + 16);
+        }
+        let labelled = HEADER_USED + 16 + LABEL.len();
+        a[HEADER_USED + 16..labelled].copy_from_slice(LABEL);
+        match self.sealed_lock() {
+            Some(lock) => {
+                a[labelled..].copy_from_slice(lock);
+                (a, a.len())
+            }
+            None => (a, labelled),
+        }
+    }
+
+    /// `lock`, if this header is one that carries it: a user's image.
+    fn sealed_lock(&self) -> Option<&[u8; LOCK]> {
+        match self.source {
+            Source::User(_) => self.lock.as_ref(),
+            _ => None,
         }
     }
 
@@ -218,6 +259,7 @@ impl Header {
         match self.source {
             Source::Passphrase => VERSION,
             Source::Keyring => VERSION_KEYRING,
+            Source::User(_) if self.lock.is_some() => VERSION_USER_LOCK,
             Source::User(_) => VERSION_USER,
         }
     }
@@ -252,6 +294,9 @@ impl Header {
         out[RESUME_AT..RESUME_AT + RESUME_BYTES].copy_from_slice(&words);
         out[RESUME_AT + RESUME_BYTES..RESUME_AT + RESUME_BYTES + TAG].copy_from_slice(&tag);
         out[SALT2_AT..SALT2_AT + 16].copy_from_slice(&self.salt2);
+        if let Some(lock) = self.sealed_lock() {
+            out[LOCK_AT..LOCK_AT + LOCK].copy_from_slice(lock);
+        }
         out
     }
 
@@ -282,7 +327,7 @@ impl Header {
         Some(match (word(8), b[52], b[53]) {
             (VERSION, _, _) => Source::Passphrase,
             (VERSION_KEYRING, 2, LABEL_VERSION) => Source::Keyring,
-            (VERSION_USER, 3, LABEL_VERSION) => Source::User(word(54)),
+            (VERSION_USER | VERSION_USER_LOCK, 3, LABEL_VERSION) => Source::User(word(54)),
             _ => return None,
         })
     }
@@ -295,7 +340,12 @@ impl Header {
         let long = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
         let source = Self::peek_source(b)?;
         let salt2 = bytes.get(SALT2_AT..SALT2_AT + 16)?.try_into().unwrap();
-        Some(Header { salt: b[12..28].try_into().unwrap(), memory_kib: word(28), passes: word(32), count: long(36), frames: long(44), source, salt2 })
+        // Version 8's sealed K (k180-hib-1): its bytes must be there.
+        let lock = match word(8) {
+            VERSION_USER_LOCK => Some(bytes.get(LOCK_AT..LOCK_AT + LOCK)?.try_into().unwrap()),
+            _ => None,
+        };
+        Some(Header { salt: b[12..28].try_into().unwrap(), memory_kib: word(28), passes: word(32), count: long(36), frames: long(44), source, salt2, lock })
     }
 
     /// Its tag checked with the key made from it: a wrong passphrase,
@@ -481,7 +531,7 @@ mod tests {
     }
 
     fn image_salted(key: u8, salt: [u8; 16], frames: &[u64]) -> (Header, Vec<u8>) {
-        let header = Header { salt, memory_kib: 8192, passes: 1, count: frames.len() as u64, frames: 1 << 16, source: Source::Passphrase, salt2: [6; 16] };
+        let header = Header { salt, memory_kib: 8192, passes: 1, count: frames.len() as u64, frames: 1 << 16, source: Source::Passphrase, salt2: [6; 16], lock: None };
         let mut file = header.encode(&Toy(key)).to_vec();
         for (i, &f) in frames.iter().enumerate() {
             let page = [f as u8; PAGE];
@@ -627,7 +677,7 @@ mod tests {
     #[test]
     fn a_users_image_names_them_and_opens_only_with_their_ring() {
         // k245-user-1: version 4, user 1001's ring.
-        let header = Header { salt: [4; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source: Source::User(1001), salt2: [6; 16] };
+        let header = Header { salt: [4; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source: Source::User(1001), salt2: [6; 16], lock: None };
         let words = [1, 2, 3, 4, 5, 6, 7, 8];
         let bytes = header.encode_resume(&Toy(7), &words);
         assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), VERSION_USER);
@@ -673,7 +723,7 @@ mod tests {
 
     #[test]
     fn a_keyring_image_says_so_and_is_never_opened_with_a_passphrase() {
-        let header = Header { salt: [3; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source: Source::Keyring, salt2: [6; 16] };
+        let header = Header { salt: [3; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source: Source::Keyring, salt2: [6; 16], lock: None };
         let words = [9, 8, 7, 6, 5, 4, 3, 2];
         let bytes = header.encode_resume(&Toy(5), &words);
         assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), VERSION_KEYRING);
@@ -726,7 +776,7 @@ mod tests {
     #[test]
     fn an_image_carries_its_own_salt2_and_older_images_are_refused() {
         for (source, version) in [(Source::Passphrase, VERSION), (Source::Keyring, VERSION_KEYRING), (Source::User(1001), VERSION_USER)] {
-            let header = Header { salt: [3; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source, salt2: [0x5c; 16] };
+            let header = Header { salt: [3; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source, salt2: [0x5c; 16], lock: None };
             let words = [1, 2, 3, 4, 5, 6, 7, 8];
             let bytes = header.encode_resume(&Toy(5), &words);
             assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), version);
@@ -758,9 +808,76 @@ mod tests {
         info
     }
 
+    /// k180-hib-1: a user's image made while their screen was locked
+    /// (version 8) carries what its K was sealed with, after salt2, and
+    /// it is covered as the rest: changed anywhere, cut off, or the
+    /// version made 7 (or a 7 made 8), and the tag fails or it is no
+    /// image. Only a user's image carries it.
+    #[test]
+    fn a_locked_users_image_carries_its_sealed_k_covered_by_the_tag() {
+        let lock: [u8; LOCK] = core::array::from_fn(|i| (i * 7 + 1) as u8);
+        let header = Header { salt: [4; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source: Source::User(1001), salt2: [6; 16], lock: Some(lock) };
+        let words = [1, 2, 3, 4, 5, 6, 7, 8];
+        let bytes = header.encode_resume(&Toy(7), &words);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), VERSION_USER_LOCK);
+        assert_eq!((bytes[52], bytes[53]), (3, LABEL_VERSION));
+        assert_eq!(&bytes[LOCK_AT..LOCK_AT + LOCK], &lock[..]);
+        assert!(LOCK_AT + LOCK <= HEADER && LOCK_AT >= SALT2_AT + 16, "in the header's page, after salt2");
+        let read = Header::peek(&bytes).unwrap();
+        assert_eq!(read, header);
+        assert!(read.verify(&bytes, &Toy(7)) && read.resume(&bytes, &Toy(7)) == Some(words));
+        assert_eq!(&read.image_info()[..], alloc_info(VERSION_USER_LOCK).as_slice());
+        assert_eq!(waits_for(&bytes), Some(1001), "the log-in still says whose");
+        assert!(read.opens_with(Source::User(1001)) && !read.opens_with(Source::User(1002)));
+        // Any byte of it changed: read with the change, refused by the tag
+        // and the resume words' seal.
+        for at in 0..LOCK {
+            let mut changed = bytes;
+            changed[LOCK_AT + at] ^= 0x10;
+            let as_changed = Header::peek(&changed).unwrap();
+            assert_ne!(as_changed.lock, Some(lock));
+            assert!(!as_changed.verify(&changed, &Toy(7)) && as_changed.resume(&changed, &Toy(7)).is_none(), "byte {at}");
+        }
+        // Cut before its end: no image.
+        assert_eq!(Header::peek(&bytes[..LOCK_AT + LOCK - 1]), None);
+        assert!(Header::peek(&bytes[..LOCK_AT + LOCK]).is_some());
+        // Made to say version 7: read without it, and the tag fails.
+        let mut seven = bytes;
+        seven[8..12].copy_from_slice(&VERSION_USER.to_le_bytes());
+        let as_seven = Header::peek(&seven).unwrap();
+        assert_eq!(as_seven.lock, None);
+        assert!(!as_seven.verify(&seven, &Toy(7)));
+        // A version 7 image made to say 8: the zeros after salt2 read as
+        // its sealed K, and the tag fails.
+        let plain = Header { lock: None, ..header };
+        let mut eight = plain.encode(&Toy(7));
+        assert_eq!(u32::from_le_bytes(eight[8..12].try_into().unwrap()), VERSION_USER);
+        assert!(eight[LOCK_AT..LOCK_AT + LOCK].iter().all(|&b| b == 0), "nothing written there for 7");
+        eight[8..12].copy_from_slice(&VERSION_USER_LOCK.to_le_bytes());
+        let as_eight = Header::peek(&eight).unwrap();
+        assert_eq!(as_eight.lock, Some([0; LOCK]));
+        assert!(!as_eight.verify(&eight, &Toy(7)));
+        // Version 8 with another source byte: no image.
+        let mut odd = bytes;
+        odd[52] = 2;
+        assert_eq!(Header::peek(&odd), None);
+        // A lock on a passphrase's or the system ring's header: not theirs
+        // to carry - the version, the bytes and the tag are as without it.
+        for source in [Source::Passphrase, Source::Keyring] {
+            let with = Header { source, ..header };
+            let without = Header { source, lock: None, ..header };
+            assert_eq!(with.encode_resume(&Toy(7), &words), without.encode_resume(&Toy(7), &words), "{source:?}");
+            assert_eq!(with.image_info(), without.image_info());
+        }
+        // Its records: sealed and opened as any other.
+        let mut record = [0u8; RECORD];
+        seal_record(&header, 0, 77, &[0x5a; PAGE], &Toy(7), &mut record);
+        assert_eq!(open_record(0, &read, &mut record, &Toy(7), None), Ok(77));
+    }
+
     #[test]
     fn the_log_in_is_told_whose_image_waits() {
-        let header = Header { salt: [3; 16], memory_kib: 0, passes: 0, count: 1, frames: 1000, source: Source::User(1000), salt2: [4; 16] };
+        let header = Header { salt: [3; 16], memory_kib: 0, passes: 0, count: 1, frames: 1000, source: Source::User(1000), salt2: [4; 16], lock: None };
         let bytes = header.encode(&Toy(2));
         assert_eq!(waits_for(&bytes), Some(1000));
         assert_eq!(waits_for(&bytes[..HEADER_USED]), Some(1000), "the header's first bytes are enough");
@@ -789,7 +906,7 @@ mod tests {
 
     #[test]
     fn frames_must_be_in_order_and_in_the_machine() {
-        let header = Header { salt: [0; 16], memory_kib: 8, passes: 1, count: 2, frames: 1000, source: Source::Passphrase, salt2: [6; 16] };
+        let header = Header { salt: [0; 16], memory_kib: 8, passes: 1, count: 2, frames: 1000, source: Source::Passphrase, salt2: [6; 16], lock: None };
         let mut r = [0u8; RECORD];
         seal_record(&header, 1, 500, &[0; PAGE], &Toy(1), &mut r);
         assert_eq!(open_record(1, &header, &mut r.clone(), &Toy(1), Some(500)), Err(Bad::Frame));

@@ -21,6 +21,15 @@
 //! image, waits for that user's log-in (keyd's WaitUser) before it asks
 //! for the key: another user's log-in never opens it.
 //!
+//! While the user's screen is locked (k180-hib-1, K180's hibernate
+//! part) keyd holds no key for this: only the public halves of an X25519
+//! and an ML-KEM-768 key pair made from K_lock, its key for a salt of its
+//! own. The image's K is sealed to both (keyring::hibernate_seal_to; image
+//! version 8), and the resume, with the ring unlocked by the password,
+//! gets K_lock from keyd and opens K from the header
+//! (keyring::hibernate_unseal). Both halves: a quantum computer could
+//! solve X25519, not ML-KEM.
+//!
 //! The image is sealed as K183's swap is - ChaCha20-Poly1305 through
 //! `crypto::Chosen`, real secrets' suite (K180: ours, which gives the
 //! audited library's bytes, so an image made before opens after) - but
@@ -42,7 +51,7 @@ extern crate alloc;
 
 use crypto::argon2::Params;
 use crypto::{Chosen, Suite};
-use devices::hibernate::{self, Header, NotResumed, Sealer, HEADER, PAGE, RECORD};
+use devices::hibernate::{self, Header, NotResumed, Sealer, HEADER, LOCK, PAGE, RECORD};
 use taaj::{eprintln, println};
 
 taaj::program!(main);
@@ -55,6 +64,8 @@ const MEMORY_KIB: u32 = 8 * 1024;
 const PASSES: u32 = 1;
 /// Records written at a time.
 const BATCH: usize = 16;
+// The header's room for a sealed K is what keyring seals (k180-hib-1).
+const _: () = assert!(LOCK == keyring::LOCK_SEALED);
 
 struct Key([u8; 32]);
 
@@ -196,19 +207,29 @@ fn main() -> i64 {
     }
 }
 
+/// Where K came from, for the header (k180-hib-1): the salt it is for
+/// and, for an image of a ring locked with its screen, what K was sealed
+/// to the lock's public halves with.
+struct Got {
+    salt: [u8; 16],
+    lock: Option<[u8; LOCK]>,
+}
+
 /// K, from keyd: its answer to Hibernate for the header's salt
 /// (keyd-hibernate-1), put in `key`, and the salt it is for. The answer
 /// channel is closed after, and the answer's bytes wiped; K is said
 /// nowhere.
 ///
 /// While the user's ring is locked with their screen (keyd-lock-1's
-/// review, point 5) keyd answers a key it kept at the lock for a salt of
-/// its own, with that salt: taken only when an image is being written
-/// (`writing`), which then carries keyd's salt in its header - the
-/// resume, with the ring unlocked by the password, derives the same K
-/// from it. Each image's own key comes from K and its salt2
-/// (`image_key`), so the same K for every image of one lock is safe.
-fn keyring_key(keyring: taaj::Handle, header: &Header, writing: bool, key: &mut Key) -> Result<[u8; 16], &'static str> {
+/// review, point 5) keyd answers the public halves it kept at the lock
+/// for a salt of its own, with that salt (k180-hib-1): taken only when
+/// an image is being written (`writing`), whose K is then sealed to them
+/// here, with 64 fresh random bytes (keyring::hibernate_seal_to) - its
+/// header carries keyd's salt and what K was sealed with (version 8).
+/// The resume, with the ring unlocked by the password, gets K_lock for
+/// that salt and opens K from the header (keyring::hibernate_unseal).
+/// Each image's own key comes from K and its salt2 (`image_key`).
+fn keyring_key(keyring: taaj::Handle, header: &Header, writing: bool, key: &mut Key) -> Result<Got, &'static str> {
     use protocols::keyring as protocol;
     let mut request = [0u8; 2 + 16 + 4];
     // The system ring's (version 3) or the user's own (version 4,
@@ -223,17 +244,28 @@ fn keyring_key(keyring: taaj::Handle, header: &Header, writing: bool, key: &mut 
         let _ = taaj::close(answer);
         return Err("keyd cannot be asked (keyring.hibernate)");
     }
-    let mut reply = [0u8; 64];
+    // A status byte, then a key (32) or the lock's salt and public halves.
+    let mut reply = [0u8; 1 + keyring::HELD_ANSWER];
     let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + 3000);
     let _ = taaj::close(answer);
+    // keyd's key: K itself, or K_lock for a version 8 image's resume.
+    // Wiped where it lies (Key's Drop, never moved) as this returns.
+    let mut from_keyd = Key([0; 32]);
     let result = match got {
-        Ok((n, _)) if n > 1 && reply[0] == 0 => match keyring::hibernate_answer(&reply[1..n], &header.salt, writing, &mut key.0) {
-            Some(salt) => {
-                if salt != header.salt {
-                    println!("hibernate: the user's ring is locked with their screen: the key keyd kept at the lock, for its salt");
+        Ok((n, _)) if n > 1 && reply[0] == 0 => match keyring::hibernate_answer(&reply[1..n], writing, &mut from_keyd.0) {
+            Some(keyring::HibernateAnswer::Key) => {
+                match &header.lock {
+                    // A version 8 image's resume: K opened with K_lock.
+                    Some(lock) => keyring::hibernate_unseal::<Chosen>(&from_keyd.0, lock, &mut key.0),
+                    None => key.0.copy_from_slice(&from_keyd.0),
                 }
-                Ok(salt)
+                Ok(Got { salt: header.salt, lock: header.lock })
             }
+            // Only a user's image carries a sealed K (devices::hibernate's
+            // `sealed_lock`): sealed for any other, it would be written
+            // with a K recorded nowhere - an image that never opens.
+            Some(keyring::HibernateAnswer::SealTo { salt, x25519, mlkem }) if matches!(header.source, hibernate::Source::User(_)) => seal_to(salt, &x25519, &mlkem, key),
+            Some(keyring::HibernateAnswer::SealTo { .. }) => Err("keyd's answer is not a key"),
             None => Err("keyd's answer is not a key"),
         },
         // keyring::Ring::system_hibernate_key's refusal: a user's ring
@@ -242,7 +274,7 @@ fn keyring_key(keyring: taaj::Handle, header: &Header, writing: bool, key: &mut 
             Err("a user's session is open and /var/session does not name them: not sealed with the system ring, which any log-in would resume")
         }
         Ok((n, _)) if n >= 1 && reply[0] == 9 => Err(match header.source {
-            hibernate::Source::User(_) => "the user's ring is locked (they are not logged in, or it was locked with no key kept for this)",
+            hibernate::Source::User(_) => "the user's ring is locked (they are not logged in, or it was locked with no public keys kept for this)",
             _ => "the keyring is locked",
         }),
         Ok(_) => Err("keyd refused"),
@@ -252,13 +284,37 @@ fn keyring_key(keyring: taaj::Handle, header: &Header, writing: bool, key: &mut 
     result
 }
 
+/// K for an image written while the user's ring is locked with their
+/// screen (k180-hib-1): sealed to the public halves keyd kept at the
+/// lock, put in `key`; the header's salt (keyd's) and sealed K returned.
+/// The random bytes are wiped here, the rest of the secrets in
+/// keyring::hibernate_seal_to.
+fn seal_to(salt: [u8; 16], x25519: &[u8; 32], mlkem: &[u8; crypto::mlkem::EK], key: &mut Key) -> Result<Got, &'static str> {
+    let mut random = [0u8; 64];
+    if taaj::random(&mut random).is_err() {
+        // Whatever part of it was filled, wiped too.
+        crypto::ct::wipe(&mut random);
+        return Err("no random numbers to seal the key to the lock's public keys");
+    }
+    let mut lock = [0u8; LOCK];
+    let sealed = keyring::hibernate_seal_to::<Chosen>(x25519, mlkem, &random, &mut key.0, &mut lock);
+    crypto::ct::wipe(&mut random);
+    match sealed {
+        Ok(()) => {
+            println!("hibernate: the user's ring is locked with their screen: the image's key is sealed to the public keys keyd kept at the lock (X25519 and ML-KEM-768)");
+            Ok(Got { salt, lock: Some(lock) })
+        }
+        Err(_) => Err("keyd's public keys for the lock are not keys"),
+    }
+}
+
 /// K for `header`, from where `secret` says, put in `key`; and the salt
 /// it is for - another than the header's only from keyd, and only
-/// `writing`.
-fn key_for(secret: &Secret, header: &Header, writing: bool, key: &mut Key) -> Result<[u8; 16], &'static str> {
+/// `writing` - with what K was sealed with, if it was (`Got`).
+fn key_for(secret: &Secret, header: &Header, writing: bool, key: &mut Key) -> Result<Got, &'static str> {
     match *secret {
         Secret::Passphrase(passphrase) => match self::key(passphrase, header, key) {
-            true => Ok(header.salt),
+            true => Ok(Got { salt: header.salt, lock: None }),
             false => Err("the key could not be made"),
         },
         Secret::Keyring(keyring) => keyring_key(keyring, header, writing, key),
@@ -402,7 +458,7 @@ fn image(given: &Given, secret: &Secret) -> i64 {
             }
         },
     };
-    let mut header = Header { salt, memory_kib, passes, count, frames, source, salt2 };
+    let mut header = Header { salt, memory_kib, passes, count, frames, source, salt2, lock: None };
     let mut resume = [0u64; hibernate::RESUME_WORDS];
     resume.copy_from_slice(&words[6..6 + hibernate::RESUME_WORDS]);
     // K, then the image's own key from it and salt2: each wiped when
@@ -410,9 +466,12 @@ fn image(given: &Given, secret: &Secret) -> i64 {
     // handed back by value, which would leave copies.
     let mut k = Key([0; 32]);
     match key_for(secret, &header, true, &mut k) {
-        // keyd's salt, for a key it kept at a screen lock: K's, in the
-        // header for the resume.
-        Ok(salt) => header.salt = salt,
+        // keyd's salt, for public keys it kept at a screen lock: K_lock's,
+        // in the header for the resume, with K sealed to them (version 8).
+        Ok(got) => {
+            header.salt = got.salt;
+            header.lock = got.lock;
+        }
         Err(why) => {
             eprintln!("hibernate: no key for the image: {why}");
             return 1;
