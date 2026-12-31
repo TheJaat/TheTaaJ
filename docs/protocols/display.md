@@ -287,6 +287,15 @@ The accent colour (look-1): red, green and blue - the focused window's title bar
 | 2 | green | u8 |
 | 3 | blue | u8 |
 
+## Transparency (request 38)
+
+Transparency (look-1): 1 on, 0 off - the panel and the start menu frosted glass, windows' own opacity shown; off, all solid. High contrast turns it off whatever it says. Kept by settingsd as desktop.transparency. (37 is look-1's Shape; provisional.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 38 |
+| 1 | on | u8 |
+
 ## SizeAnswer (a reply)
 
 The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.

@@ -36,6 +36,7 @@ pub const OP_TOUCH: u8 = 26;
 pub const OP_CHOSEN: u8 = 27;
 pub const OP_SCALE: u8 = 32;
 pub const OP_ACCENT: u8 = 36;
+pub const OP_TRANSPARENCY: u8 = 38;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -916,6 +917,35 @@ impl Accent {
     }
 }
 
+/// Transparency (look-1): 1 on, 0 off - the panel and the start menu frosted glass, windows' own opacity shown; off, all solid. High contrast turns it off whatever it says. Kept by settingsd as desktop.transparency. (37 is look-1's Shape; provisional.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transparency {
+    pub on: u8,
+}
+
+impl Transparency {
+    pub const OP: u8 = 38;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.on)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let on = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Transparency { on })
+    }
+}
+
 /// The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeAnswer {
@@ -978,6 +1008,7 @@ pub enum Request<'a> {
     Chosen(Chosen<'a>),
     Scale(Scale),
     Accent(Accent),
+    Transparency(Transparency),
 }
 
 impl<'a> Request<'a> {
@@ -1013,6 +1044,7 @@ impl<'a> Request<'a> {
             Chosen::OP => Chosen::decode(message).map(Request::Chosen),
             Scale::OP => Scale::decode(message).map(Request::Scale),
             Accent::OP => Accent::decode(message).map(Request::Accent),
+            Transparency::OP => Transparency::decode(message).map(Request::Transparency),
             _ => None,
         }
     }
@@ -1165,6 +1197,11 @@ mod written_tests {
         assert_eq!(Accent::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Accent(sent)));
         assert_eq!(Accent::decode(&out[..n + 1]), None);
+        let sent = Transparency { on: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Transparency::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Transparency(sent)));
+        assert_eq!(Transparency::decode(&out[..n + 1]), None);
         let sent = SizeAnswer { kind: 7, columns: 0x1234, rows: 0x1234 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SizeAnswer::decode(&out[..n]), Some(sent));

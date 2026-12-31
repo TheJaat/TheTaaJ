@@ -1093,4 +1093,5 @@ net 1 ConnectionRinged reply address:u32 port:u16 &connection &rings
 net 1 ConnectionRinged6 reply address_first:u64 address_last:u64 port:u16 &connection &rings
 files 3 RemoveKind 122 name:text16 number:u64 data:bytes &answer
 display 1 Accent 36 red:u8 green:u8 blue:u8
+display 1 Transparency 38 on:u8
 window 1 Accent reply kind:u8 red:u8 green:u8 blue:u8

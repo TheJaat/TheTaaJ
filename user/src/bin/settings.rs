@@ -276,6 +276,9 @@ enum Part {
     Appearance,
     Accent(usize),
     Custom,
+    /// The Appearance page's transparency button: what a click asks
+    /// for (the other of what is kept).
+    Transparency(bool),
 }
 
 /// The settings: a row each, "About this system", and the status line
@@ -622,7 +625,7 @@ fn appearance_text(kept: &Result<Option<String>, &'static str>) -> String {
 /// The Appearance page (look-1, docs/design/look.md): the accent kept,
 /// the palette in two rows of four, a custom colour (#rrggbb) and "Use",
 /// "Back", and its status line (the last widget).
-fn appearance(bounds: gfx::Rect, kept: &Result<Option<String>, &'static str>) -> (Form, Vec<Part>) {
+fn appearance(bounds: gfx::Rect, kept: &Result<Option<String>, &'static str>, transparent: bool) -> (Form, Vec<Part>) {
     let parts = column(inset(bounds, 16), &[Size::Fixed(24), Size::Fixed(33), Size::Fixed(33), Size::Fixed(33), Size::Fixed(24), Size::Fill(1), Size::Fixed(28), Size::Fixed(24)], 12);
     let mut widgets = Vec::new();
     let mut what = Vec::new();
@@ -645,12 +648,22 @@ fn appearance(bounds: gfx::Rect, kept: &Result<Option<String>, &'static str>) ->
     what.push(Part::Custom);
     widgets.push(Widget::Label { rect: parts[4], text: String::from("Custom: # and six hex digits, as #3a7bd5") });
     what.push(Part::Text);
-    let back = row(parts[6], &[Size::Fill(1), Size::Fixed(100)], 8);
-    widgets.push(Widget::Button(Button::new(back[1], b"Back")));
+    // Transparency (look-1): the button says what it is now; a click
+    // turns it the other way.
+    let back = row(parts[6], &[Size::Fixed(220), Size::Fill(1), Size::Fixed(100)], 8);
+    widgets.push(Widget::Button(Button::new(back[0], if transparent { b"Transparency: on" } else { b"Transparency: off" })));
+    what.push(Part::Transparency(!transparent));
+    widgets.push(Widget::Button(Button::new(back[2], b"Back")));
     what.push(Part::Back);
     widgets.push(Widget::Label { rect: parts[7], text: String::from("Title bars, the start button, focus and selections") });
     what.push(Part::Text);
     (Form::new(widgets), what)
+}
+
+/// Transparency as kept (look-1): on unless settingsd says off -
+/// the display's default, and what it does with a value it refuses.
+fn kept_transparency() -> bool {
+    !matches!(kept_value(gui::blur::SETTING), Ok(Some(text)) if gui::blur::read(&text) == Ok(false))
 }
 
 /// The custom colour typed on the Appearance page, kept in settingsd if
@@ -1199,7 +1212,7 @@ fn main() -> i64 {
                     }
                     Part::Appearance => {
                         let kept = kept_value(gui::accent::SETTING);
-                        (form, what) = appearance(app.bounds(), &kept);
+                        (form, what) = appearance(app.bounds(), &kept, kept_transparency());
                         let text = appearance_text(&kept);
                         log!("appearance: {text}");
                         app.say(&text);
@@ -1223,6 +1236,20 @@ fn main() -> i64 {
                         let said = use_custom(&form, &what);
                         log!("{said}");
                         show_accent(&mut form, &said);
+                        app.say(&said);
+                    }
+                    // Asked of the display, which keeps it; the page
+                    // drawn again with the button the other way.
+                    Part::Transparency(on) => {
+                        app.window.setting(abi::display::TRANSPARENCY, u8::from(on));
+                        let word = if on { "on" } else { "off" };
+                        log!("asked: transparency {word}");
+                        let kept = kept_value(gui::accent::SETTING);
+                        (form, what) = appearance(app.bounds(), &kept, on);
+                        let said = alloc::format!("Transparency: {word}");
+                        if let Some(Widget::Label { text, .. }) = form.widgets.last_mut() {
+                            text.clone_from(&said);
+                        }
                         app.say(&said);
                     }
                     Part::Picture(_) | Part::Fit(_) => {

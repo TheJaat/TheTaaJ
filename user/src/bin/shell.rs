@@ -2110,6 +2110,17 @@ impl Shell {
                     (_, None) => self.write(b"no display\n"),
                     _ => self.write(b"usage: display accent amber|blue|teal|green|purple|pink|red|graphite|#rrggbb\n"),
                 },
+                // Transparency (look-1): the panel and the start menu
+                // frosted glass, windows' opacity shown - or all solid;
+                // kept by the display.
+                _ if rest == "transparency" || rest.starts_with("transparency ") => match (rest["transparency".len()..].trim(), self.screen) {
+                    (word @ ("on" | "off"), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::TRANSPARENCY, u8::from(word == "on")], &[]);
+                        say!(self, "display: transparency {word}\n");
+                    }
+                    (_, None) => self.write(b"no display\n"),
+                    _ => self.write(b"usage: display transparency on|off\n"),
+                },
                 // Subpixel text (K231, m8-small-1): grey, or for an
                 // LCD's RGB or BGR stripes - every window's text, and
                 // kept by settingsd (`desktop.text`).
@@ -2274,7 +2285,7 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display bench frames, display bench textures off|on, display keys COUNT, display layout NAME, display theme light|dark, display accent NAME|#rrggbb, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display bench frames, display bench textures off|on, display keys COUNT, display layout NAME, display theme light|dark, display accent NAME|#rrggbb, display transparency on|off, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),

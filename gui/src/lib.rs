@@ -46,6 +46,7 @@ extern crate alloc;
 
 pub mod accent;
 pub mod animation;
+pub mod blur;
 pub mod apps;
 pub mod calc;
 pub mod canvas;

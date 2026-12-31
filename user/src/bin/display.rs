@@ -1143,6 +1143,26 @@ struct Backdrop {
     /// test's 254 MiB machine that was past the margin about half the
     /// time (stack-batch-2).
     pressure: Option<Handle>,
+    /// The panel frosted (look-1, docs/design/look.md §4): the opacity
+    /// of the band's colour over the blurred wallpaper, or None - solid
+    /// (transparency off, high contrast, a format not of bytes).
+    glass: Option<u8>,
+    /// The frosted band as drawn, its rows above the line: the desk's
+    /// first rows - the wallpaper just below the panel, moved up -
+    /// blurred once, the band's colour laid over at `glass`; with the
+    /// band's colours and the opacity it was made for. Copied each frame
+    /// as the solid band was filled (1920 x 40 x 4 B = 300 KiB). Made
+    /// with the desk's pixels and let go with them (memory pressure):
+    /// until they are made again the band is drawn solid. None inside:
+    /// tried for these and the memory was not there - not tried again
+    /// at every frame, only when the desk or the colours change.
+    frost: Option<((u32, u32, u8), Option<Pixels>)>,
+    /// Whether the band was last drawn whole frosted (look-1): when the
+    /// glass comes or goes - made, let go under memory pressure, turned
+    /// off - the composition takes the whole band (`band_turned`), not
+    /// only what is damaged, or the panel would show solid patches in
+    /// glass, or glass in a solid band.
+    drawn_frosted: bool,
     /// When memory was last seen low after the desk's pixels were let
     /// go, in ns since the boot (0: never let go): not made again for
     /// DESK_REST_NS after, so a machine near its low line does not make
@@ -1209,6 +1229,7 @@ impl Backdrop {
         let shade = if self.light { look::Shade::Light } else { look::Shade::Dark };
         self.wallpaper = look::Wallpaper::new(self.width, self.height, shade);
         self.desk = None;
+        self.frost = None;
     }
 
     /// The desktop's picture now (None: the generated wallpaper); the
@@ -1216,6 +1237,7 @@ impl Backdrop {
     fn set_wall(&mut self, wall: Option<Wall>) {
         self.wall = wall;
         self.desk = None;
+        self.frost = None;
     }
 
     /// The pressure signal to wait on: only while the desk's pixels are
@@ -1230,6 +1252,8 @@ impl Backdrop {
     /// DESK_REST_NS - nor while memory stays low.
     fn let_desk_go(&mut self) {
         self.low_at = taaj::monotonic_ns().max(1);
+        // The frosted band too (look-1): drawn solid meanwhile.
+        self.frost = None;
         if let Some((width, _, _, pixels)) = self.desk.take() {
             let kib = u64::from(width) * u64::from(pixels.height) * 4 >> 10;
             drop(pixels);
@@ -1266,6 +1290,51 @@ impl Backdrop {
         if self.contrast || rows == 0 || self.width == 0 {
             return self.paint(region, area);
         }
+        self.prepare();
+        let Some((_, _, _, pixels)) = &self.desk else {
+            return self.paint(region, area);
+        };
+        // The band's rows filled - or copied, frosted (look-1); below
+        // them, the desk's rows copied.
+        let band_rows = (self.band_end as i32 - area.y).clamp(0, area.height as i32) as u32;
+        if band_rows > 0 {
+            match self.frost.as_ref().and_then(|(_, frost)| frost.as_ref()).filter(|_| self.glass.is_some()) {
+                Some(frost) => region.copy(&frost.image(), Rect::new(area.x, area.y, area.width, band_rows), 0, 0),
+                None => self.paint(region, Rect::new(area.x, area.y, area.width, band_rows)),
+            }
+        }
+        if band_rows < area.height {
+            let top = area.y + band_rows as i32;
+            let from = Rect::new(area.x, top - self.band_end as i32, area.width, area.height - band_rows);
+            region.copy(&pixels.image(), from, 0, band_rows as i32);
+        }
+    }
+
+    /// Whether the band is drawn frosted now (after `prepare`).
+    fn frosted(&self) -> bool {
+        !self.contrast && self.glass.is_some() && self.desk.is_some() && self.frost.as_ref().is_some_and(|(_, frost)| frost.is_some())
+    }
+
+    /// Before a composition of `area` (look-1): the desk's pixels and
+    /// the glass made if they may be, and `area` grown to the whole band
+    /// if it reaches into the band and the band's glass came or went
+    /// since the band was last drawn whole.
+    fn band_turned(&mut self, area: Rect) -> Rect {
+        if !self.contrast && self.height > self.band_end && self.width > 0 {
+            self.prepare();
+        }
+        let frosted = self.frosted();
+        if area.y >= self.band_end as i32 || frosted == self.drawn_frosted {
+            return area;
+        }
+        self.drawn_frosted = frosted;
+        area.union(&Rect::new(0, 0, self.width, self.band_end))
+    }
+
+    /// The desk's pixels made if they are not (and there is room), and
+    /// the band's glass for them; the glass let go when it is off.
+    fn prepare(&mut self) {
+        let rows = self.height.saturating_sub(self.band_end);
         let size = (self.width, self.height, self.band_end);
         if self.desk.as_ref().is_none_or(|(w, h, b, _)| (*w, *h, *b) != size) {
             self.desk = None;
@@ -1274,19 +1343,40 @@ impl Backdrop {
                 self.paint(&mut pixels.surface(), Rect::new(0, self.band_end as i32, self.width, rows));
                 self.desk = Some((size.0, size.1, size.2, pixels));
             }
+            self.frost = None;
         }
-        let Some((_, _, _, pixels)) = &self.desk else {
-            return self.paint(region, area);
+        if self.glass.is_none() {
+            self.frost = None;
+        } else if self.desk.is_some() && self.glass.is_some_and(|glass| self.frost.as_ref().is_none_or(|(made, _)| *made != (self.band, self.band_line, glass))) {
+            self.make_frost();
+        }
+    }
+
+    /// The frosted band made (look-1): the desk's first rows copied,
+    /// blurred, the band's colour laid over at `glass`, then the line
+    /// along its foot. Solid if the memory is not there (and not tried
+    /// again for these colours and this desk).
+    fn make_frost(&mut self) {
+        self.frost = None;
+        let (Some(glass), Some((_, _, _, desk))) = (self.glass, self.desk.as_ref()) else { return };
+        let made = (self.band, self.band_line, glass);
+        self.frost = Some((made, None));
+        let above = self.band_end.saturating_sub(1);
+        if above == 0 || self.band_end > self.height {
+            return;
+        }
+        let Some(mut pixels) = Pixels::new(self.width, self.band_end) else { return };
+        let frosted = {
+            let mut surface = pixels.surface();
+            surface.copy(&desk.image(), Rect::new(0, 0, self.width, above.min(desk.height)), 0, 0);
+            // Made once: its buffers given back at once.
+            let frosted = gui::blur::frost(&mut surface, Rect::new(0, 0, self.width, above), self.band, glass, &self.format, &mut gui::blur::Pool::default());
+            surface.fill(Rect::new(0, above as i32, self.width, 1), self.band_line);
+            frosted
         };
-        // The band's rows filled; below them, the desk's rows copied.
-        let band_rows = (self.band_end as i32 - area.y).clamp(0, area.height as i32) as u32;
-        if band_rows > 0 {
-            self.paint(region, Rect::new(area.x, area.y, area.width, band_rows));
-        }
-        if band_rows < area.height {
-            let top = area.y + band_rows as i32;
-            let from = Rect::new(area.x, top - self.band_end as i32, area.width, area.height - band_rows);
-            region.copy(&pixels.image(), from, 0, band_rows as i32);
+        if frosted {
+            println!("[display] the panel frosted: {}x{}, its colour at {glass} of 255 over the blurred wallpaper", self.width, above);
+            self.frost = Some((made, Some(pixels)));
         }
     }
 
@@ -1822,11 +1912,25 @@ struct Server {
     accented: Theme,
     /// The accent colour, 0xRRGGBB (`gui::accent`; the amber until told).
     accent: u32,
+    /// Transparency (look-1, `gui::blur`): the panel and the start menu
+    /// frosted, windows' own opacity shown. On until settingsd or the
+    /// user says otherwise; high contrast turns it off whatever it is.
+    transparency: bool,
+    /// The frosted glass's opacities, the panel's and the menu's: the
+    /// least that keeps their texts AA over anything (`least_opacity`),
+    /// worked out when the theme changes (`band_colours`).
+    glass: (u8, u8),
+    /// Transparency in settingsd (`desktop.transparency`), as the accent.
+    transparency_setting: Option<taaj::settings::Watched>,
     /// The frame a window had before the window manager's last
     /// `Decision::Place` (look-1): the start of a morph, if a resize
     /// follows that makes it fill a part of the screen or leave one.
     /// Kept for the next decision only (`decided`).
     placed_from: Option<(Id, Rect)>,
+    /// The blur's buffers while the start menu is open and frosted
+    /// (look-1, `gui::blur::Pool`): let go when it closes and when
+    /// memory runs low.
+    blur_pool: gui::blur::Pool,
     /// What `fading` keeps for the menu and for the newest notification
     /// (look-1): while a fade runs, empty otherwise.
     fade_kept: [FadeKept; 2],
@@ -4225,6 +4329,11 @@ impl Server {
                 println!("[display] the accent: settingsd asked again ({} watched, read back)", gui::accent::SETTING);
             }
         }
+        if let Some(watched) = self.transparency_setting.as_mut() {
+            if watched.retry(now) {
+                println!("[display] transparency: settingsd asked again ({} watched, read back)", gui::blur::SETTING);
+            }
+        }
         if let Some(watched) = self.limit_setting.as_mut() {
             watched.retry(now);
         }
@@ -4475,6 +4584,86 @@ impl Server {
             Some((Err(why), text)) => println!("[display] the accent: {text:?} refused ({why:?}): kept as it is"),
             None => {}
         }
+    }
+
+    /// Transparency on or off (look-1, `gui::blur`): the panel's and the
+    /// start menu's glass, and windows' own opacity, everywhere drawn
+    /// (`compose_with`, `present_sharp`, `gpu_opacity` - `solid`). Kept
+    /// when the user asked (`keep`), as the accent.
+    fn set_transparency(&mut self, on: bool, keep: bool) {
+        if keep {
+            if let Some(watched) = self.transparency_setting.as_mut() {
+                watched.forget_read();
+                if !watched.set(&format!("{}={}", gui::blur::SETTING, if on { "on" } else { "off" })) {
+                    println!("[display] transparency: settingsd did not take it - not kept");
+                }
+            }
+        }
+        if self.transparency == on {
+            return;
+        }
+        self.transparency = on;
+        self.band_colours();
+        println!("[display] transparency {}{}", if on { "on" } else { "off" }, if on && self.contrast { " (high contrast keeps it off)" } else { "" });
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
+    /// Asks settingsd for transparency as kept, and to be told when it
+    /// changes - as `ask_accent`.
+    fn ask_transparency(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] transparency: no settings to keep it in");
+            return;
+        };
+        let name = gui::blur::SETTING;
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            println!("[display] transparency: asked settingsd ({name})");
+        }
+        self.transparency_setting = Some(watched);
+    }
+
+    /// Something from settingsd for transparency: kept, changed (Settings'
+    /// Appearance page asks the display, which writes it), none kept (on
+    /// stays), or refused - left as it is, and said.
+    fn transparency_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.transparency_setting.as_mut() else { return };
+        let read = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some((gui::blur::read(&text), text)),
+            taaj::settings::Event::Changed(text) => gui::blur::changed(&text).map(|read| (read, text)),
+            taaj::settings::Event::Gone => {
+                println!("[display] transparency: settingsd went - looking again");
+                None
+            }
+            taaj::settings::Event::Value(None) | taaj::settings::Event::Nothing => None,
+        };
+        match read {
+            Some((Ok(on), _)) => self.set_transparency(on, false),
+            Some((Err(why), text)) => println!("[display] transparency: {text:?} refused ({why:?}): kept as it is"),
+            None => {}
+        }
+    }
+
+    /// Whether windows are drawn solid whatever their opacity (look-1):
+    /// high contrast, or transparency off.
+    fn solid(&self) -> bool {
+        self.contrast || !self.transparency
+    }
+
+    /// Whether the start menu is frosted (look-1): transparency on, not
+    /// high contrast, a format of bytes - and no window composed by the
+    /// GPU, whose pixels the back buffer has a hole for (the menu is
+    /// then solid, as the design says; the menu's blur is taken from
+    /// the back buffer).
+    ///
+    /// Solid too while the desk's pixels are let go (memory runs low,
+    /// `Backdrop::let_desk_go`): a frosted menu takes ~3 MiB of buffers
+    /// (`blur_pool`), given back then and not taken again until the
+    /// desk is made again.
+    fn menu_frosted(&self) -> bool {
+        !self.solid() && self.format.bytes() && self.backdrop.desk.is_some() && !self.clients.iter().flatten().any(|client| matches!(client.gpu, OnGpu::Yes { .. } | OnGpu::Memory { .. }))
     }
 
     /// `display zoom N` (K127): the desktop round the pointer, N times
@@ -4866,13 +5055,14 @@ impl Server {
             over.push(self.drag_rect(drag.label.len(), self.pointer_at));
         }
         over.extend(self.popup_rects());
-        let Server { screen, clients, desktop, animations, contrast, .. } = self;
+        let solid_all = self.solid();
+        let Server { screen, clients, desktop, animations, .. } = self;
         let windows: Vec<&gui::desktop::Window> = desktop.stack().filter(|w| !w.hidden()).collect();
         let layout = screen.layout;
         let mut pieces = Vec::new();
         for (n, window) in windows.iter().enumerate() {
             let Some(client) = clients.iter().flatten().find(|c| c.id == window.id && c.scale > 1) else { continue };
-            let solid = window.opacity == 255 || *contrast;
+            let solid = window.opacity == 255 || solid_all;
             if !solid || animations.frame(window.id, now).is_some_and(|frame| frame.fade.is_some()) {
                 continue;
             }
@@ -5025,6 +5215,19 @@ impl Server {
         self.backdrop.band = self.theme.band;
         self.backdrop.band_line = self.theme.band_line;
         self.backdrop.band_text = self.theme.band_text;
+        // The glass's opacities (look-1): from the theme's colours as
+        // 0xRRGGBB, whatever the screen's format.
+        let rgb = Theme::chosen(Format::XRGB8888, self.contrast, self.light);
+        self.glass = (gui::blur::least_opacity(rgb.band, &[rgb.band_text, rgb.band_muted]), gui::blur::least_opacity(rgb.menu, &[rgb.menu_text, rgb.menu_muted]));
+        // The band drawn again when its glass changes (at the start too:
+        // the first frame was drawn before this, solid) - the rest of the
+        // band would otherwise stay as it was until something damaged it.
+        let glass = (!self.solid() && self.format.bytes()).then_some(self.glass.0);
+        if self.backdrop.glass != glass {
+            self.backdrop.glass = glass;
+            let band = Rect::new(0, 0, self.desktop.screen().width, self.backdrop.band_end);
+            self.damage.add(band);
+        }
     }
 
     /// None of the desktop's icons chosen any more (a window took the
@@ -6584,7 +6787,7 @@ impl Server {
     /// `compose` draws it (K231): its opacity, a share of it while it
     /// fades in, and solid in high contrast.
     fn gpu_opacity(&self, window: &gui::desktop::Window) -> u8 {
-        if self.contrast {
+        if self.solid() {
             return 255;
         }
         match self.animations.frame(window.id, self.animated_at).and_then(|frame| frame.fade) {
@@ -7983,6 +8186,10 @@ impl Server {
                 } else {
                     self.animations.stop_fade(Faded::Menu);
                 }
+                // Its blur's buffers let go when it closes (look-1).
+                if !open {
+                    self.blur_pool = gui::blur::Pool::default();
+                }
                 // Over the windows: their popups end (k233-popup-1).
                 if open {
                     let ended = self.popups.end_all(gui::popup::PARENT);
@@ -8488,9 +8695,14 @@ impl Server {
     /// (k229-blend-2): in each of its pieces a window's content and grip
     /// and the shadows of the windows above it.
     fn compose_with(&mut self, rect: Rect, plan: &Plan) {
-        let area = rect.clip(&self.desktop.screen());
+        let mut area = rect.clip(&self.desktop.screen());
         if area.is_empty() {
             return;
+        }
+        // The band all frosted or all solid (look-1): drawn whole when
+        // its glass came or went.
+        if !self.trusted.active() && self.fullscreen.is_none() {
+            area = self.backdrop.band_turned(area).clip(&self.desktop.screen());
         }
         let focus = self.desktop.focus();
         // The top window that reaches into the area: if its content
@@ -8533,7 +8745,8 @@ impl Server {
             // the date and the drag's label keep the plain theme's
             // amber on navy (`plain`): `draw_notice_box` fills with the
             // title's ink, which an accent may make white - a white box.
-            let Server { back, backdrop, accented: theme, theme: plain, shadow_tiles, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, fade_kept, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
+            let (solid, frost_menu) = (self.solid(), self.menu_frosted());
+            let Server { back, backdrop, accented: theme, theme: plain, shadow_tiles, desktop, clients, notices, glyphs, format, clock_minute, contrast, glass, blur_pool, search, animations, fade_kept, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -8544,7 +8757,7 @@ impl Server {
                 // the grip is, was composed from the desk up (gui-fast-1).
                 // Its pixels, as they are now, must cover the area too: while
                 // a resize waits for the program, they are the old size.
-                Some(window) if window.content.clip(&area) == area && content_of(window.id).is_some_and(|image| image.bounds().offset(window.content.x, window.content.y).clip(&area) == area) && (window.opacity == 255 || *contrast) && animations.frame(window.id, now).is_none_or(|frame| frame.fade.is_none()) => {
+                Some(window) if window.content.clip(&area) == area && content_of(window.id).is_some_and(|image| image.bounds().offset(window.content.x, window.content.y).clip(&area) == area) && (window.opacity == 255 || solid) && animations.frame(window.id, now).is_none_or(|frame| frame.fade.is_none()) => {
                     let grip = window.grip().is_some_and(|grip| !grip.clip(&area).is_empty());
                     if let Some(image) = content_of(window.id) {
                         match plan.content_of(window.id) {
@@ -8632,7 +8845,7 @@ impl Server {
                         // nothing may be faint.
                         // Fading in (K231): a share of that, growing.
                         if let Some(image) = content_of(window.id) {
-                            let opacity = if *contrast { 255 } else { window.opacity };
+                            let opacity = if solid { 255 } else { window.opacity };
                             let opacity = match animations.frame(window.id, now).and_then(|frame| frame.fade) {
                                 Some(share) => (u32::from(opacity) * share / animation::ONE) as u8,
                                 None => opacity,
@@ -8761,7 +8974,14 @@ impl Server {
                         };
                         fading(&mut region, desktop.menu_area().offset(-area.x, -area.y), share, format, &mut fade_kept[0], key, (area.x, area.y), |region| {
                             let whole = desktop.menu_area().offset(-area.x, -area.y);
-                            region.fill(whole, theme.menu);
+                            // Frosted glass (look-1): what lies under it
+                            // blurred, the menu's colour over it at the
+                            // least opacity that keeps its text AA; the
+                            // whole menu is in the area (the damage is
+                            // grown to it), so the blur is of all of it.
+                            if !(frost_menu && gui::blur::frost(region, whole, theme.menu, glass.1, format, blur_pool)) {
+                                region.fill(whole, theme.menu);
+                            }
                             look::outline(region, whole, 1, theme.menu_line);
                             let found = search.results(menu);
                             let chosen = search.selected(found.len());
@@ -9713,6 +9933,9 @@ fn main() -> i64 {
         desk: None,
         // Any program may wait on it (K86): no grant.
         pressure: taaj::memory_pressure().ok(),
+        glass: None,
+        frost: None,
+        drawn_frosted: false,
         low_at: 0,
     };
 
@@ -9735,9 +9958,13 @@ fn main() -> i64 {
         theme,
         accented: theme,
         accent: gui::accent::DEFAULT,
+        transparency: true,
+        glass: (255, 255),
+        transparency_setting: None,
         shadow_tiles: gui::shadow::Tiles::new(),
         placed_from: None,
         fade_kept: Default::default(),
+        blur_pool: gui::blur::Pool::default(),
         desktop: Desktop::new(width, height),
         clients: [const { None }; WINDOWS_MAX],
         terminal: None,
@@ -9889,6 +10116,9 @@ fn main() -> i64 {
     // what settingsd keeps - the user's last choice, across boots - wins.
     server.ask_theme(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_accent(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_transparency(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    // The glass's opacities for the theme as it starts (look-1).
+    server.band_colours();
     server.ask_chrome(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_desk_settings(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_can_suspend();
@@ -9963,6 +10193,7 @@ fn main() -> i64 {
         Power,
         ThemeSetting,
         AccentSetting,
+        TransparencySetting,
         AccessSetting,
         SubpixelSetting,
         ChromeSetting,
@@ -10040,6 +10271,11 @@ fn main() -> i64 {
         if let Some(watched) = &server.accent_setting {
             for channel in watched.waits() {
                 wait_on(channel, From::AccentSetting);
+            }
+        }
+        if let Some(watched) = &server.transparency_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::TransparencySetting);
             }
         }
         if let Some(watched) = &server.access_setting {
@@ -10131,6 +10367,7 @@ fn main() -> i64 {
         let due = server.volume_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.theme_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.accent_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.transparency_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.access_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.subpixel_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.chrome_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
@@ -10298,6 +10535,7 @@ fn main() -> i64 {
                 // The theme, as kept or as changed (K231, theme-2).
                 From::ThemeSetting => server.theme_setting_event(waited[ready]),
                 From::AccentSetting => server.accent_setting_event(waited[ready]),
+                From::TransparencySetting => server.transparency_setting_event(waited[ready]),
                 // Sticky, slow, bounce and mouse keys, as kept or as
                 // changed (K127, k127-settings-1).
                 From::AccessSetting => server.access_setting_event(waited[ready]),
@@ -10396,6 +10634,8 @@ fn main() -> i64 {
                 // they are not kept: this batch ends here.
                 From::Pressure => {
                     server.backdrop.let_desk_go();
+                    // And the menu's blur's buffers (look-1).
+                    server.blur_pool = gui::blur::Pool::default();
                     break;
                 }
                 // The file chooser, about one choice (K279).
@@ -10421,7 +10661,7 @@ fn main() -> i64 {
                     }
                     None => continue,
                 },
-                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION | abi::display::STICKY_KEYS | abi::display::SLOW_KEYS | abi::display::BOUNCE_KEYS | abi::display::MOUSE_KEYS | abi::display::SUBPIXEL | abi::display::MOUSE_KEYS_SPEED => {
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION | abi::display::STICKY_KEYS | abi::display::SLOW_KEYS | abi::display::BOUNCE_KEYS | abi::display::MOUSE_KEYS | abi::display::SUBPIXEL | abi::display::MOUSE_KEYS_SPEED | abi::display::TRANSPARENCY => {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
@@ -10503,6 +10743,23 @@ fn main() -> i64 {
         if !hold {
             for r in core::mem::take(&mut server.screen.redo) {
                 server.damage.add(r);
+            }
+        }
+        // The frosted menu (look-1) is blurred from what lies under it:
+        // any damage that meets it takes in all of it, so it is composed
+        // whole (`Damage` only joins, never splits) - its blur never
+        // made of a part, with a seam where the part ended.
+        // `Damage::add` joins the cheapest pair when it holds four, and a
+        // join of two rectangles round the menu may cut through it: so
+        // until no rectangle meets part of the menu only, each such is
+        // grown to take it all in (bounded: each round grows one, and
+        // there are four at most).
+        if server.desktop.menu_open() && server.menu_frosted() {
+            let menu = server.desktop.menu_area();
+            for _ in 0..16 {
+                let partial = server.damage.rects().iter().copied().find(|rect| !rect.clip(&menu).is_empty() && rect.clip(&menu) != menu);
+                let Some(rect) = partial else { break };
+                server.damage.add(rect.union(&menu));
             }
         }
         let damage = if hold { Damage::default() } else { core::mem::take(&mut server.damage) };
@@ -11024,6 +11281,7 @@ impl Server {
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1, true),
             [abi::display::ACCENT, red, green, blue] => self.set_accent(gui::accent::from_bytes([red, green, blue]), true),
+            [abi::display::TRANSPARENCY, on] if on <= 1 => self.set_transparency(on == 1, true),
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
             [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), None, mouse),
             // A monitor's scale (desktop-k232-1): `display scale N OUTPUT`.

@@ -846,6 +846,28 @@ fn mix_row(under: &mut [u32], over: &[u32], alpha: u8) {
     }
 }
 
+/// The rounded mean of each of the four bytes of `a` and `b`,
+/// (a + b + 1) / 2 a byte at a time - what SSE2's `pavgb`, AVX2's
+/// `vpavgb` and NEON's `urhadd` do (look-1's blur, `gui::blur`).
+pub fn avg_bytes(a: u32, b: u32) -> u32 {
+    // (a | b) - ((a ^ b) >> 1) per byte: the rounded-up mean with no
+    // carry from one byte into the next (the shifted bit masked off).
+    (a | b).wrapping_sub(((a ^ b) >> 1) & 0x7F7F_7F7F)
+}
+
+/// Each pixel of `out` the `avg_bytes` of the same pixels of `a` and `b`
+/// (look-1's blur): sixteen bytes at a time with SSE2 or NEON, 32 with
+/// AVX2 - the same bytes either way, the tests check every way. As far
+/// as the shortest of the three.
+pub fn avg_row(out: &mut [u32], a: &[u32], b: &[u32]) {
+    let count = out.len().min(a.len()).min(b.len());
+    let (out, a, b) = (&mut out[..count], &a[..count], &b[..count]);
+    let done = simd::avg_row(simd::way(), out, a, b);
+    for ((out, &a), &b) in out[done..].iter_mut().zip(&a[done..]).zip(&b[done..]) {
+        *out = avg_bytes(a, b);
+    }
+}
+
 /// Which instructions `mix_row` mixes with (batch2-gui-fix-1): one
 /// pixel at a time, four (SSE2 or NEON), or eight (AVX2, only with the
 /// proof that this CPU has it). `simd::way` chooses the widest the CPU
@@ -973,6 +995,58 @@ mod simd {
                 done + mix_row_sse2(&mut under[done..], &over[done.min(over.len())..], alpha)
             }
         }
+    }
+
+    /// `avg_row`'s way: how many it did, a multiple of four; all three
+    /// slices are one length.
+    pub(crate) fn avg_row(way: Way, out: &mut [u32], a: &[u32], b: &[u32]) -> usize {
+        match way {
+            Way::Scalar => 0,
+            Way::Four => avg_row_sse2(out, a, b),
+            Way::Avx2(HasAvx2(())) => {
+                // SAFETY: a `HasAvx2` is made only where `avx2` found
+                // AVX2 on this CPU, and the system saving its registers.
+                let done = unsafe { avg_row_avx2(out, a, b) };
+                done + avg_row_sse2(&mut out[done..], &a[done..], &b[done..])
+            }
+        }
+    }
+
+    fn avg_row_sse2(out: &mut [u32], a: &[u32], b: &[u32]) -> usize {
+        let count = out.len() & !3;
+        // SAFETY: SSE2 is on for this build (the module's cfg). Each
+        // unaligned load and store covers pixels i..i + 4, with
+        // i + 4 <= count <= each slice's length (the caller's one).
+        unsafe {
+            let mut i = 0;
+            while i < count {
+                let x = _mm_loadu_si128(a.as_ptr().add(i).cast());
+                let y = _mm_loadu_si128(b.as_ptr().add(i).cast());
+                _mm_storeu_si128(out.as_mut_ptr().add(i).cast(), _mm_avg_epu8(x, y));
+                i += 4;
+            }
+        }
+        count
+    }
+
+    /// # Safety
+    ///
+    /// The CPU must have AVX2, and the system must save its registers.
+    #[target_feature(enable = "avx2")]
+    unsafe fn avg_row_avx2(out: &mut [u32], a: &[u32], b: &[u32]) -> usize {
+        let count = out.len() & !7;
+        let mut i = 0;
+        while i < count {
+            // SAFETY: AVX2 is there (the caller's promise); each
+            // unaligned load and store covers pixels i..i + 8 <= count.
+            unsafe {
+                let x = _mm256_loadu_si256(a.as_ptr().add(i).cast());
+                let y = _mm256_loadu_si256(b.as_ptr().add(i).cast());
+                _mm256_storeu_si256(out.as_mut_ptr().add(i).cast(), _mm256_avg_epu8(x, y));
+            }
+            i += 8;
+        }
+        count
     }
 
     /// AVX2's, if the CPU has it: asked once (`detect`), then kept.
@@ -1165,6 +1239,28 @@ mod simd {
         count
     }
 
+    /// `avg_row`'s way: how many it did, a multiple of four; all three
+    /// slices are one length.
+    pub(crate) fn avg_row(way: Way, out: &mut [u32], a: &[u32], b: &[u32]) -> usize {
+        if way == Way::Scalar {
+            return 0;
+        }
+        let count = out.len() & !3;
+        // SAFETY: NEON is on for this build. Each load and store covers
+        // pixels i..i + 4 <= count <= each slice's length; `vld1q_u8`
+        // and `vst1q_u8` need no alignment.
+        unsafe {
+            let mut i = 0;
+            while i < count {
+                let x = vld1q_u8(a.as_ptr().add(i).cast());
+                let y = vld1q_u8(b.as_ptr().add(i).cast());
+                vst1q_u8(out.as_mut_ptr().add(i).cast(), vrhaddq_u8(x, y));
+                i += 4;
+            }
+        }
+        count
+    }
+
     /// Eight channel bytes mixed and rounded as `mix_bytes` does.
     #[inline(always)]
     fn mix8(under: uint8x8_t, over: uint8x8_t, a: uint8x8_t, b: uint8x8_t, half: uint16x8_t) -> uint8x8_t {
@@ -1187,6 +1283,10 @@ mod simd {
     }
 
     pub(crate) fn mix_row(_way: Way, _under: &mut [u32], _over: &[u32], _alpha: u8) -> usize {
+        0
+    }
+
+    pub(crate) fn avg_row(_way: Way, _out: &mut [u32], _a: &[u32], _b: &[u32]) -> usize {
         0
     }
 }
@@ -1298,6 +1398,41 @@ mod tests {
                 }
             }
             assert_eq!(pixels, want);
+        }
+    }
+
+    #[test]
+    fn a_mean_of_rows_is_each_byte_s_rounded_mean_in_every_way() {
+        for (a, b) in [(0u32, 0u32), (0xFFFF_FFFF, 0), (0x0102_0304, 0x0403_0201), (0x00FF_00FF, 0x0001_0001), (0x8080_8080, 0x7F7F_7F7F)] {
+            let want = (0..4).fold(0u32, |out, k| {
+                let (x, y) = ((a >> (8 * k)) & 0xFF, (b >> (8 * k)) & 0xFF);
+                out | ((x + y + 1) / 2) << (8 * k)
+            });
+            assert_eq!((avg_bytes(a, b), avg_bytes(b, a)), (want, want), "{a:08x} {b:08x}");
+        }
+        // Every pair of byte values, and rows of each length to 40 (the
+        // SIMD widths and their rests), each way.
+        let values: Vec<u32> = (0..256u32).map(|v| v * 0x0101_0101 ^ 0x00FF_0000).collect();
+        let exact = |a: u32, b: u32| (0..4).fold(0u32, |w, s| w | ((((a >> (8 * s)) & 0xFF) + ((b >> (8 * s)) & 0xFF) + 1) / 2) << (8 * s));
+        for ask in [Ask::Scalar, Ask::Four, Ask::Widest] {
+            with_way(ask, || {
+                for &x in values.iter().step_by(if cfg!(debug_assertions) { 5 } else { 1 }) {
+                    let a: Vec<u32> = (0..256u32).map(|k| x.rotate_left(k % 32)).collect();
+                    let mut out = vec![0u32; 256];
+                    avg_row(&mut out, &a, &values);
+                    for k in 0..256 {
+                        assert_eq!(out[k], exact(a[k], values[k]), "{ask:?} {k}");
+                    }
+                }
+                for length in 0..40usize {
+                    let a: Vec<u32> = (0..length as u32).map(|k| k.wrapping_mul(0x9E37_79B9)).collect();
+                    let b: Vec<u32> = (0..length as u32 + 3).map(|k| k.wrapping_mul(0x85EB_CA6B)).collect();
+                    let mut out = vec![7u32; length + 1];
+                    avg_row(&mut out, &a, &b);
+                    assert!((0..length).all(|k| out[k] == avg_bytes(a[k], b[k])), "{ask:?} {length}");
+                    assert_eq!(out[length], 7, "as far as the shortest");
+                }
+            });
         }
     }
 
