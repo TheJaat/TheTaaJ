@@ -59,7 +59,7 @@ On 2026-12-29 the user made K235's step 2 WebKit's WPE port, after the speed wor
 5. **Unnamed objects in a program with no file service** are not checked in a boot. The code never asks the service for them (`shm.rs`: an empty name never calls `files()`).
 6. `adopt` needs one free handle beyond the record's for the copy it keeps. In a table one handle short of full, a received descriptor is dropped with MSG_CTRUNC rather than refused with EMFILE.
 7. `recvmsg` gives the record's descriptors packed in order. With an entry refused and a control buffer too short, the receiver gets the first k taken, not the first k entries. MSG_CTRUNC says so either way.
-8. The ports (phase 1, step 5 of the lane) are under way: see "The library ports" below for those done. Still to come: brotli, FreeType, HarfBuzz, ICU, then GLib and the rest.
+8. The ports (phase 1, step 5 of the lane) are under way: see "The library ports" below for those done. Still to come: FreeType, HarfBuzz, ICU, then GLib and the rest.
 
 ## The library ports
 
@@ -129,6 +129,16 @@ Each port is a release downloaded once into `host-tools/` and checked against it
   - broken, cut and oversized files refused, including the canvas area limit exactly.
 - **Sizes:** libwebp.a 0.93 MB, libwebpmux.a 0.05 MB, libwebpdemux.a 0.01 MB (x86_64); 0.69, 0.05 and 0.01 MB (aarch64).
 - **Reviews:** three rounds, the third clean. The first found that WPE's Skia encoder needs the muxer, which the first build left out; WebKit's configure would have failed. The second found libsharpyuv unreachable through FindWebP (a link failure later) and a canvas check that would pass without the area limit.
+
+### Brotli 1.2.1
+
+- **Built:** by its own CMake files, at TheTaaJ's -O2, from GitHub's archive of the v1.2.1 tag. Brotli signs nothing, so the SHA-256 pins the download. This release fixes an out-of-bounds write (its CVE is in the changelog). Static; no command-line tool. The encoder is built for the test; WOFF2 (through FreeType) and libsoup link only the decoder. No patches. One later upstream fix is not in 1.2.1: an overflow check on attached dictionaries totalling over 2 GiB. Neither user attaches dictionaries, so it waits for the next release.
+- **The test** (28 checks, x86_64 and aarch64), with upstream's test files from the release's testdata.txz on the disk:
+  - all 45 compressed files decode to their originals: in one call into exactly the size (refused with one byte less), as a stream through small buffers, and the small files a byte at a time;
+  - round trips at every quality and at both window extremes, and the streaming encoder with flushes. What a flush has written decodes on its own to all the text given so far (a page still loading). A stream declaring a 2^30 window is refused unless the decoder allows large windows;
+  - a cut stream asks for more input. Each of 201 changed bytes is refused or decodes to other bytes, in one call and as a stream, never past the buffer. The counts are pinned and held on both machines.
+- **Sizes:** libbrotlidec.a 0.06 MB and libbrotlicommon.a 0.14 MB (x86_64); 0.05 and 0.14 MB (aarch64). libbrotlicommon is mostly the built-in dictionary.
+- **Reviews:** three rounds. The first found checks weaker than claimed: buffers one byte larger than "exactly", flushed parts never decoded alone, and changed bytes tried only in one call. It also found the pkg-config files that FreeType's and libsoup's builds would look for; those ports must be pointed at build/brotli/ARCH instead.
 
 ## Bugs
 

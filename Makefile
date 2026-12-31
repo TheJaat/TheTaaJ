@@ -7687,6 +7687,14 @@ $(eval $(call webkit-port,libpng,zlib64,zlib-aarch64,$$(LIBPNG_TEST_FILES),progr
 # libwebp 1.6.0 (ports/libwebp): WebP, still and animated; upstream's
 # test image and its decoded reference on the test disk.
 $(eval $(call webkit-port,libwebp,,,src/examples/test.webp src/examples/test_ref.ppm))
+# Brotli 1.2.1 (ports/brotli): the "br" content encoding and WOFF2 fonts;
+# upstream's test files (each file, its .compressed and, for empty and x,
+# their numbered encodings) on the test disk.
+BROTLI_TEST_NAMES = 10x10y 64x alice29.txt asyoulik.txt backward65536 compressed_file compressed_repeated cp1251-utf16le cp852-utf8 empty lcet10.txt mapsdatazrh monkey plrabn12.txt quickfox quickfox_repeated random_org_10k.bin ukkonooa x xyzzy zeros zerosukkanooa
+BROTLI_TEST_FILES = $(foreach name,$(BROTLI_TEST_NAMES),testdata/$(name) testdata/$(name).compressed) \
+    $(foreach n,00 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18,testdata/empty.compressed.$(n)) \
+    $(foreach n,00 01 02 03,testdata/x.compressed.$(n))
+$(eval $(call webkit-port,brotli,,,$$(BROTLI_TEST_FILES)))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of

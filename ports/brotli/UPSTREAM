@@ -1,0 +1,64 @@
+Brotli 1.2.1 - Google's Brotli compression library (RFC 7932). Licence:
+MIT (its LICENSE).
+
+  from     https://github.com/google/brotli/archive/refs/tags/v1.2.1.tar.gz
+           sha256 98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f
+           (GitHub's archive of the v1.2.1 tag, commit db24a98a; the
+           latest release on 2026-12-31, published 2026-10-21 with a
+           fix for an out-of-bounds write, its CVE in the release notes.
+           Brotli publishes no signed source tarball and the tag and
+           commit are not signed: the hash pins this download)
+  and      https://github.com/google/brotli/releases/download/v1.2.1/testdata.txz
+           sha256 00a4375c03b7cf6bdb71ecb9ad6bec847f23affd52f27e75270efaf720219589
+           (upstream's test files, the release's asset; only the test
+           reads them)
+
+Not in 1.2.1: upstream's later fix 4792c8e4 (2026-04-08, issue 1438),
+an overflow check on the total size of attached compound dictionaries
+(BrotliDecoderAttachDictionary, more than 2 GiB of raw dictionaries).
+Neither WOFF2 nor libsoup attaches a dictionary, so it is not
+backported; it comes with the next release.
+
+Used by WebKit: FreeType's WOFF2 support (ports/freetype, next, is built with
+Brotli, so WebKit needs no libwoff2: OptionsWPE.cmake, WOFF2Checks),
+and libsoup's "br" content encoding (its SoupBrotliDecompressor, a
+stream decoder).
+
+tools/build-brotli.sh builds the release unchanged by its own CMake
+files (the host's CMake and Ninja, tools/port-common.sh's toolchain
+file) at TheTaaJ's -O2, into build/brotli/ARCH: lib/libbrotlicommon.a,
+libbrotlidec.a, libbrotlienc.a and include/brotli/. Static only; no
+brotli command, so none of upstream's tests (they run that command).
+The encoder is built for the test; WebKit and libsoup link only the
+decoder (--gc-sections). The test files are taken out of testdata.txz
+into build/brotli/ARCH/testdata (tests/testdata only, less the two
+files the test does not read). The pkg-config files are removed:
+FreeType's and libsoup's builds find Brotli through pkg-config, so
+their ports must be given build/brotli/ARCH's include and lib
+directories themselves (FreeType with FT_CONFIG_OPTION_USE_BROTLI;
+without it WOFF2 would be quietly missing).
+
+No patches.
+
+The test (ports/brotli/brotli-test.c, make brotli64-test and
+brotli-aarch64-test), with upstream's test files on the disk (all but
+bb.binast, 12 MB, and random_chunks, which has no compressed form):
+- each of the 45 compressed files decodes to its original, as
+  upstream's tests check through the command: in one call (WOFF2's
+  way) into exactly the size, and refused with one byte less; as a
+  stream (libsoup's way), fed 1009 bytes at a time through a 523-byte
+  buffer; and, for the files up to 4 KB, a byte in and a byte out at a
+  time;
+- files compressed here decode back: every quality from 0 to 11, the
+  smallest and largest windows, binary and zero-filled data, nothing
+  at all; the streaming encoder with flushes, and what a flush had
+  written decodes as it is to all the text given by then (a page
+  still loading); and quality 11 makes text small (under 36 % of
+  alice29.txt). A stream declaring a 2^30 window decodes only when the
+  decoder allows large windows, and otherwise fails with
+  BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS;
+- a stream cut in half asks for more input and is not finished; each
+  of 201 bytes changed in turn is refused (159) or decodes to other
+  bytes (42), in one call and as a stream, never the original and
+  never past the buffer (exact-size buffers, a guard byte); bytes
+  after a stream's end are left unread.
