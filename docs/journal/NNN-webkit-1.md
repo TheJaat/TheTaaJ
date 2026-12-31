@@ -140,6 +140,27 @@ Each port is a release downloaded once into `host-tools/` and checked against it
 - **Sizes:** libbrotlidec.a 0.06 MB and libbrotlicommon.a 0.14 MB (x86_64); 0.05 and 0.14 MB (aarch64). libbrotlicommon is mostly the built-in dictionary.
 - **Reviews:** three rounds. The first found checks weaker than claimed: buffers one byte larger than "exactly", flushed parts never decoded alone, and changed bytes tried only in one call. It also found the pkg-config files that FreeType's and libsoup's builds would look for; those ports must be pointed at build/brotli/ARCH instead.
 
+### FreeType 2.15.0
+
+- **Built:** by its own CMake files from the signed release (Werner Lemberg's key), with zlib, libpng and Brotli each required and given by path; the host's pkg-config is kept out. WebKit then uses FreeType's own WOFF2 reader (`WOFF2Checks.cmake`) and needs no libwoff2. No bzip2, HarfBuzz or HVF. Three choices cut parsers a hostile web font could reach, with no patch to FreeType's code:
+  - `ports/freetype/ftmodule.h` registers only the TrueType and OpenType drivers and what they use. Left out: Type 1, CID, Type 42, PFR, FNT, PCF, BDF, HVF and the SDF renderers;
+  - Mac resource-fork fonts are off;
+  - VARC, 2.15.0's newest code (about 3,800 lines, derived with LLMs, its CHANGES says), is off.
+- `freetype2.pc` is kept for the Meson ports, with zlib, libpng and Brotli named by path.
+- **The test** (130 checks, x86_64 and aarch64):
+  - the version, options and module list. Type 1, Type 42 and BDF files are refused. Skia's OT-SVG hooks are accepted.
+  - fonts written by the test, checked against their geometry:
+    - a TrueType square, and the same square in CFF, bare, in an OpenType wrapper and in a collection;
+    - a weight axis (gvar) that widens the square by the axis's delta;
+    - a COLR/CPAL layer in its palette colour;
+    - an sbix PNG glyph that comes back premultiplied.
+  - DejaVu Sans, the CFF font hidden in pdf.js's FoxitSerif.pfb, and Red Hat Text: names, metrics, the character map, kerning, and twelve render styles each, pinned by MD5 sums computed on the host from the same release (ASan and UBSan).
+  - DejaVu Sans written by the test as WOFF and WOFF2 gives the same tables and pixels as the TTF. Red Hat Text's transformed WOFF2 gives the same as its WOFF.
+  - hostile input: cut fonts; changed bytes in every file; changed bytes inside the WOFF2's decompressed tables, compressed again. The counts are pinned and hold on both machines.
+  - a counting allocator: nothing is left at the end, nothing is refused, and the peak is about 2 MB.
+- **Sizes:** libfreetype.a 1.06 MB (x86_64), 0.98 MB (aarch64), which holds the unused drivers' objects too; programs do not link those. The test program is 2.2 MB.
+- **Reviews:** three rounds, the third clean. The first found VARC reachable and unmentioned, the pkg-config file that the Meson ports need, two refusal probes that could not fail, a WOFF2 writer that broke the specification's known-tag rule, made fonts that were not clean, and gaps in the coverage (the tables HarfBuzz reads, COLR, collections, the SVG hooks). The second found a face closed after a failed open in the collection check. All were fixed or written down.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.

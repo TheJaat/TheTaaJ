@@ -1,0 +1,120 @@
+FreeType 2.15.0 - the FreeType font engine, by David Turner, Robert
+Wilhelm, Werner Lemberg and the FreeType contributors. Licence: the
+FreeType License (docs/FTL.TXT; FreeType is dual-licensed, FTL or GPLv2,
+and TheTaaJ takes the FTL, BSD-style). The FTL asks that a product's
+documentation credit "the FreeType Project (www.freetype.org)": the
+credits page that ships with WebKit must say so.
+
+  from     https://download.savannah.gnu.org/releases/freetype/freetype-2.15.0.tar.xz
+           sha256 93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5
+           (the latest release on 2026-12-31, of 2026-10-12, with fixes
+           for problems found by fuzzing, CVE-2026-95512 among them. Its
+           detached signature, freetype-2.15.0.tar.xz.sig, is good:
+           Werner Lemberg's key, fingerprint
+           E306 7470 7856 409F F194 8010 BE6C 3AAC 63AD 8E3F, checked with
+           a scratch GnuPG home)
+
+Used by WebKit: Skia draws every glyph through it (SkFontHost_FreeType:
+outlines, hinting, colour glyphs - COLR, sbix and CBDT bitmaps through
+PNG, OT-SVG documents Skia renders itself - and variable fonts), and
+Fontconfig reads the system's fonts with it. WOFF2 web fonts too:
+OptionsWPE.cmake's WOFF2Checks uses FreeType's own WOFF2 reader when
+ftoption.h defines FT_CONFIG_OPTION_USE_BROTLI, and then needs no
+libwoff2. zlib is ports/zlib's, libpng and Brotli the ports beside this
+one.
+
+tools/build-freetype.sh builds the release by its own CMake files (the
+host's CMake and Ninja, tools/port-common.sh's toolchain file) at
+TheTaaJ's -O2, into build/freetype/ARCH: lib/libfreetype.a and
+include/freetype2/. Static only. zlib, PNG and Brotli are each required
+(FT_REQUIRE_*), and given by path, never looked for: the host's
+pkg-config is kept out. No bzip2 (only PCF fonts use it), no HarfBuzz
+(HarfBuzz is built on FreeType; WebKit shapes with HarfBuzz itself), no
+Apple HVF. The script reads the build's ftoption.h back: USE_ZLIB,
+SYSTEM_ZLIB, USE_PNG, USE_BROTLI and SVG on; USE_BZIP2, USE_HARFBUZZ,
+HVF, MAC_FONTS and VARC off. FT_CONFIG_OPTION_SUBPIXEL_RENDERING stays
+off, as released: LCD rendering is FreeType's Harmony method, and
+Skia's FT_Library_SetLcdFilter call gets Unimplemented_Feature, which
+it expects. lib/pkgconfig/freetype2.pc is kept, for HarfBuzz's and
+Fontconfig's Meson builds (dependency('freetype2')); the static
+build's Requires (zlib, libpng, libbrotlidec, whose ports keep no .pc
+files) is replaced by those static libraries, named by path in Libs.
+The CMake package files are not kept: WebKit's and Skia's
+find_package(Freetype) are given include/freetype2 and libfreetype.a
+with libpng.a, libbrotlidec.a, libbrotlicommon.a and libz.a after it.
+
+Three choices of TheTaaJ's, no patch to FreeType's code. FreeType tries
+every registered driver on any font it is given, so each driver is a
+parser a hostile web font can reach:
+- ports/freetype/ftmodule.h (put where the build finds it before the
+  release's own, and installed in its place) registers only what
+  TrueType and OpenType fonts need: the truetype, cff and sfnt drivers
+  (glyf, CFF and CFF2 outlines; WOFF and WOFF2), psaux, psnames and
+  pshinter, the auto-hinter, the smooth and monochrome rasterizers and
+  OT-SVG. Left out: Type 1, CID, Type 42, PFR, Windows FNT, PCF, BDF,
+  HVF and the SDF renderers - no browser takes those formats from a
+  page (CSS's @font-face formats are TrueType, OpenType, WOFF and
+  WOFF2; pdf.js turns PDFs' Type 1 fonts into OpenType itself), and
+  TheTaaJ ships none. Their objects are still compiled; nothing refers
+  to them, so nothing links them.
+- FT_CONFIG_OPTION_MAC_FONTS is off (one line of the release's
+  ftoption.h, changed and checked by the script before CMake copies
+  it): no Mac resource-fork, dfont or MacBinary parsing, and no guessing
+  of other file names for a font's resource fork.
+- TT_CONFIG_OPTION_VARC is off (the same way): no variable composite
+  glyphs (the VARC table, new in ISO OFF edition 5, which 2.15.0's
+  CHANGES says can make CJK variable fonts up to 90% smaller). It is
+  2.15.0's newest code, about 3,800 lines (src/truetype/ttvarc.c),
+  which that CHANGES entry says was derived with LLMs, then tuned by
+  hand. It can come back once the code has had a release or two of
+  fuzzing. The other edition-5 tables (65536 glyphs and more: GLYF,
+  LOCA, MAXP, HHEA, HMTX, GVAR, DMAP) have no switch and stay.
+
+The test (ports/freetype/freetype-test.c, make freetype64-test and
+freetype-aarch64-test), with fonts/sans/DejaVuSans.ttf and three fonts
+taken out of WebKit's release (host-tools/wpewebkit-2.54.6.tar.xz,
+sha256 4f13364740c9fb2d406fb838f5d0369cfc7e9e8037fee5f42b3c7283ac36ffcb,
+the file docs/design/webkit.md section 1 names) on the disk: Red Hat
+Text Regular as WOFF and WOFF2 (from its documentation; SIL OFL 1.1)
+and FoxitSerif.pfb (pdf.js's; PDFium's BSD-style licence, in the
+release's Source/ThirdParty/pdfjs/web/standard_fonts/LICENSE_FOXIT),
+which is a bare CFF font despite its name:
+- the version; the options, at compile time; exactly the modules
+  ftmodule.h registers; Type 1, Type 42 and BDF files refused as
+  unknown formats (a FreeType with every driver - the host's 2.13 - gives
+  other errors for the same bytes); Skia's OT-SVG renderer hooks accepted;
+- fonts written by the test, with answers from geometry, not from
+  FreeType: a TrueType square (clockwise, with name and post tables and
+  head's checksum adjustment), the same square in CFF (bare, and in an
+  OpenType wrapper), each rendered unhinted at four sizes to exactly
+  the coverage its sides give, and both in a collection (its faces by
+  index, and the index past them refused); a COLR version 0 layer
+  with its CPAL palette, rendered in the palette's colour; the TrueType square with a weight axis
+  (fvar, gvar) widening by the delta the axis gives, by design and by
+  normalised coordinates, clamped past the axis's end; an sbix colour
+  glyph whose PNG the test writes with libpng, coming back as those
+  pixels premultiplied (and grey without FT_LOAD_COLOR);
+- DejaVu Sans (by path and from memory), the CFF font and Red Hat Text:
+  names, metrics, the character map, kerning, and twelve renders each
+  (bytecode-hinted, unhinted, auto-hinted, light, monochrome, LCD, at
+  64 and 300 pixels, rotated, synthetic bold and oblique, stroked)
+  against MD5 sums worked out on the host from the same release with
+  the same modules and options, under AddressSanitizer and UBSan.
+  DejaVu Sans written by the test as WOFF (zlib) and WOFF2 (Brotli,
+  null transforms, known tags by index) gives the TTF's tables
+  (FT_Load_Sfnt_Table, as HarfBuzz reads them) and renders exactly as
+  the TTF; Red Hat Text's WOFF2, whose glyf and loca are transformed,
+  gives its WOFF's other tables and renders exactly as its WOFF;
+- hostile input: the TTF cut at 63 lengths; 256 changed bytes in each
+  of the TTF, the WOFF, the WOFF2 and the CFF font; 400 changed bytes
+  inside the WOFF2's decompressed tables, compressed again (the
+  transformed-glyf reconstruction); sizes no font has. Each is refused
+  or opens and renders without harm, and the counts are pinned
+  (the same on both machines);
+- a counting allocator under the whole test: nothing is left after
+  FT_Done_Library, no allocation is refused, the peak stays small.
+
+Not tested here: COLR version 1 paint graphs, CBDT/CBLC bitmaps (the
+same PNG reader as sbix), cmap format 14 variation sequences, and
+HVAR/avar in variable fonts. No such font is at hand; WebKit's own
+tests reach them once it runs.

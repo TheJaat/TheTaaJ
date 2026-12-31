@@ -34,6 +34,10 @@
 #   port_cmake ARGUMENTS...
 #       the host's CMake without CFLAGS, CXXFLAGS, CPPFLAGS or LDFLAGS in
 #       its environment (CMake would add them to every compile).
+#   port_sibling NAME
+#       prints another port's build directory for this machine, beside
+#       OUT (build/NAME/ARCH), and fails unless that port is built there
+#       (its .taaj-stamp): the Makefile builds it first.
 #
 # Every port keeps its release, hash, licence and patch in
 # ports/NAME/UPSTREAM.
@@ -158,4 +162,10 @@ port_cmake_toolchain() {
         echo "set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)"
     } > "$1.new"
     if cmp -s "$1.new" "$1"; then rm -f "$1.new"; else mv "$1.new" "$1"; fi
+}
+
+port_sibling() {
+    sibling=$(dirname "$(dirname "$OUT")")/$1/$ARCH
+    [ -f "$sibling/.taaj-stamp" ] || port_fail "$1 is not built at $sibling (make $1 for $ARCH first)"
+    echo "$sibling"
 }

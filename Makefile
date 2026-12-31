@@ -7695,6 +7695,12 @@ BROTLI_TEST_FILES = $(foreach name,$(BROTLI_TEST_NAMES),testdata/$(name) testdat
     $(foreach n,00 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18,testdata/empty.compressed.$(n)) \
     $(foreach n,00 01 02 03,testdata/x.compressed.$(n))
 $(eval $(call webkit-port,brotli,,,$$(BROTLI_TEST_FILES)))
+# FreeType 2.15.0 (ports/freetype): every glyph Skia draws, WOFF and WOFF2
+# web fonts among them, on zlib, libpng and Brotli; only the TrueType and
+# OpenType drivers. TheTaaJ's DejaVu Sans and three fonts from WebKit's
+# release on the test disk.
+FREETYPE_TEST_FILES = DejaVuSans.ttf testdata/RedHatText-Regular.woff testdata/RedHatText-Regular.woff2 testdata/FoxitSerif.pfb
+$(eval $(call webkit-port,freetype,libpng64 brotli64,libpng-aarch64 brotli-aarch64,$$(FREETYPE_TEST_FILES)))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of
