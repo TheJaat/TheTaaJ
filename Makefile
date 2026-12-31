@@ -7045,6 +7045,18 @@ endif
 # Names of 255 bytes on TheTaaJ (J118, names255-2): the file protocol's
 # version 2 through libc (clong, built for this test alone: not on every
 # disk) and the shell, the disk read back on the host.
+# pagedhostile64-test (paged-hang-fix-1): memory a pager of the
+# client's own fills, its pager never answering, handed to the file
+# service (READ_INTO, WRITE_FROM, small and big), the display (a window,
+# a dialog, a resize, a drag, a copy) and pasted into a window and the
+# terminal: each refuses it and answers the next request
+# (paged-hostile-test.sh).
+PAGEDHOSTILE64_LOG = $(BUILD_DIR)/pagedhostile64.log
+.PHONY: pagedhostile64-test
+pagedhostile64-test: iso64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/paged-hostile-test.sh $(ISO64_IMG) $(PAGEDHOSTILE64_LOG).disk $(PAGEDHOSTILE64_LOG) $(USER_BIN)/pagedhostile
+	@echo "pagedhostile64-test passed"
+
 # cwindow64-test (c-window-1, K235's step 2): a window from C - libc's
 # taaj/window.h through cwindow (libc/programs/cwindow.c, built for this
 # test alone), opened, drawn, resized and closed on the desktop; both
@@ -11532,6 +11544,7 @@ TEST64_PARTS = \
 	paths-check \
 	cwindow64-test \
 	clipboard64-test \
+	pagedhostile64-test \
 	netsurf64-test \
 	netsurf-window64-test \
 	netsurf-web64-test \

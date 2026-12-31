@@ -2619,8 +2619,14 @@ fn copied(memory: Handle, length: u64) -> Result<Vec<u8>, (u8, &'static [u8])> {
         return Err((REFUSED, b"no room in keyd for a copy that long"));
     }
     copy.resize(length as usize, 0);
+    // MEMORY_READ alone, never waiting on a pager (paged-hang-fix-1,
+    // `memory_read_now`): plain memory, copied from its frames. A paged
+    // object is refused (WrongType, or TimedOut for a page not in
+    // memory), never mapped - its maker could leave a touch of it
+    // waiting for ever, and keyd with it (and every login and mount
+    // after). taaj_kernel_sign hands keyd plain memory.
     for (n, piece) in copy.chunks_mut(abi::MEMORY_COPY_MAX as usize).enumerate() {
-        if taaj::memory_read_or_map(memory, n as u64 * abi::MEMORY_COPY_MAX, piece).is_err() {
+        if taaj::memory_read_now(memory, n as u64 * abi::MEMORY_COPY_MAX, piece).is_err() {
             return Err((REFUSED, b"not a memory object keyd may read"));
         }
     }

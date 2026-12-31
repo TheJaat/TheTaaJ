@@ -376,6 +376,30 @@ fn kernel_key_checks(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     let again = admin.open("kernel.keycheck").expect("the kernel key opened again");
     checks.check(again.sign_memory(memory, SIZE as u64).ok() == Some(signature), "opened again on keyring.admin, it signs the same");
 
+    // A paged object of keycheck's own, its pager never answering
+    // (paged-hang-fix-1): keyd refuses it at once, never touching it -
+    // a mapping of it would have stopped keyd for ever - and signs plain
+    // memory again after.
+    let page = taaj::page_size();
+    let paged = taaj::channel_create().ok().and_then(|(pager, pager_theirs)| {
+        let made = taaj::memory_paged_flags(4 * page, pager_theirs, 1, abi::pager::SWAP).ok();
+        let _ = taaj::close(pager_theirs);
+        made.map(|paged| (paged, pager))
+    });
+    match paged {
+        Some((paged, pager)) => {
+            let started = taaj::monotonic_ns();
+            let answer = key.sign_memory(paged, 1000);
+            let took = (taaj::monotonic_ns() - started) / 1000;
+            println!("[keycheck] SignMemory of a paged object of its own: answered in {took} us");
+            checks.check(refused(answer, REFUSED), "SignMemory of a paged object its maker never serves: REFUSED");
+            checks.check(key.sign_memory(memory, 1000).ok() == key.sign(&data[..1000]).ok(), "and keyd signs plain memory again after it");
+            let _ = taaj::close(paged);
+            let _ = taaj::close(pager);
+        }
+        None => checks.check(false, "a paged object of keycheck's own made"),
+    }
+
     // The object changed while keyd is asked: one byte flipped between
     // two values, again and again, by another thread. A signature must
     // verify for one of the two messages - never for neither, which a

@@ -1,0 +1,5 @@
+# pagedhostile (paged-hang-fix-1): a client handing the file service and
+# the display memory its own pager never fills - files, and "windows",
+# as any windowed program that keeps files has.
+uses files
+uses windows

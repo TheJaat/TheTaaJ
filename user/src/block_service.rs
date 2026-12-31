@@ -143,15 +143,17 @@ fn transfer(device: &mut impl Device, write: bool, sector: u64, count: u32) -> u
 /// mapping of the client's whole window made and taken away again - a
 /// 4 KiB write lent a 128 KiB window, and its unmap flushed 32 pages,
 /// 9.6 µs of a request (journal memrw-1). An object the call does not
-/// take (a paged one, WrongType): mapped, copied and unmapped, as
-/// before. BAD_REQUEST if neither works (the handle lacks READ, say).
+/// take but no pager fills (a device's): mapped, copied and unmapped; a
+/// paged one is refused, never mapped (paged-hang-fix-1). BAD_REQUEST
+/// if neither works (the handle lacks READ, say).
 fn copy_from_lent(lent: Handle, into: &mut [u8]) -> Result<(), u8> {
     crate::memory_read_or_map(lent, 0, into).map_err(|_| block::BAD_REQUEST)
 }
 
 /// `from` copied into the start of the client's memory object `lent` (a
-/// read's data): by MEMORY_WRITE, else mapped writable, as
-/// `copy_from_lent`. BAD_REQUEST if the handle lacks WRITE.
+/// read's data): by MEMORY_WRITE alone (paged-hang-fix-1: an object it
+/// refuses, a paged one, is never mapped). BAD_REQUEST if the handle
+/// lacks WRITE, or for such an object.
 fn copy_to_lent(lent: Handle, from: &[u8]) -> Result<(), u8> {
     crate::memory_write_or_map(lent, 0, from).map_err(|_| block::BAD_REQUEST)
 }
