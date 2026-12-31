@@ -124,6 +124,12 @@ request Scale 32
     output: u8
     scale: u8
 
+# The accent colour (look-1): red, green and blue - the focused window's title bar and edge, the start button, every window's focus ring and selection (each program told, window event Accent). Any colour; high contrast, when on, wins. Kept by settingsd as desktop.accent. (35 is login-screen-1's Forget; provisional.)
+request Accent 36
+    red: u8
+    green: u8
+    blue: u8
+
 # The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 reply SizeAnswer
     kind: u8

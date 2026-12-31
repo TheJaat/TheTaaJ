@@ -313,7 +313,7 @@ impl FileMan {
                 let (Some((x, y)), Some(picture)) = (list.icon_place(n), &self.icons[icon_of(name, *dir)]) else { continue };
                 let under = match list.selected() == Some(n) {
                     true if focused => theme.title_focused,
-                    true => theme.title_unfocused,
+                    true => theme.selection_unfocused,
                     false => theme.panel,
                 };
                 draw_picture(&mut surface, &format, x, y + 2, picture, under);

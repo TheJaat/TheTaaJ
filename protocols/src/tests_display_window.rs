@@ -305,6 +305,8 @@ fn window_events_are_gui_s() {
     check(gp::Event::PopupDone(gui::popup::OUTSIDE), &|o| window::PopupDone { kind: 28, why: 1 }.encode(o));
     check(gp::Event::PopupDone(gui::popup::REPLACED), &|o| window::PopupDone { kind: 28, why: 3 }.encode(o));
     check(gp::Event::Placed { x: -12, y: 300 }, &|o| window::Placed { kind: 29, x: -12i32 as u32, y: 300 }.encode(o));
+    // look-1: the accent colour (30), red, green, blue.
+    check(gp::Event::Accent(0x2B6CB0), &|o| window::Accent { kind: 30, red: 0x2B, green: 0x6C, blue: 0xB0 }.encode(o));
     // And back: what the server sends reads as the described reply.
     let n = gp::Event::Wheel { x: -5, y: 300, clicks: -2 }.encode(&mut out).unwrap();
     assert_eq!(window::Wheel::decode(&out[..n]), Some(window::Wheel { kind: 8, x: -5i32 as u32, y: 300, clicks: 0xFE }));

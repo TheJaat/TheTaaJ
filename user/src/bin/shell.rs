@@ -2097,6 +2097,19 @@ impl Shell {
                     (_, None) => self.write(b"no display\n"),
                     _ => self.write(b"usage: display theme light|dark\n"),
                 },
+                // The accent colour (look-1): a palette name or #rrggbb -
+                // the display's frames and panel, and every window's
+                // program told (`Event::Accent`); kept by the display.
+                _ if rest == "accent" || rest.starts_with("accent ") => match (gui::accent::read(rest["accent".len()..].trim()), self.screen) {
+                    (Ok(rgb), Some(screen)) => {
+                        let [red, green, blue] = gui::accent::bytes(rgb);
+                        let _ = taaj::send(screen, &[abi::display::ACCENT, red, green, blue], &[]);
+                        let value = gui::accent::value(rgb);
+                        say!(self, "display: the accent {}\n", core::str::from_utf8(&value).unwrap_or("?"));
+                    }
+                    (_, None) => self.write(b"no display\n"),
+                    _ => self.write(b"usage: display accent amber|blue|teal|green|purple|pink|red|graphite|#rrggbb\n"),
+                },
                 // Subpixel text (K231, m8-small-1): grey, or for an
                 // LCD's RGB or BGR stripes - every window's text, and
                 // kept by settingsd (`desktop.text`).
@@ -2261,7 +2274,7 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display bench frames, display bench textures off|on, display keys COUNT, display layout NAME, display theme light|dark, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display bench frames, display bench textures off|on, display keys COUNT, display layout NAME, display theme light|dark, display accent NAME|#rrggbb, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),

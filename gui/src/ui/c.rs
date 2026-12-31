@@ -806,7 +806,10 @@ pub unsafe extern "C" fn taaj_ui_theme_color(widget: *mut c_void, role: c_int, r
     if rgb.is_null() {
         return Error::Invalid.code();
     }
-    match on_widget(widget, |state, handle| theme_rgb(state.looks_of(handle)?, role)) {
+    match on_widget(widget, |state, handle| {
+        let (looks, accent) = state.look_of(handle)?;
+        theme_rgb_accented(looks, accent, role)
+    }) {
         Ok(colour) => {
             // Safety: not NULL, and writable, as the caller promises.
             unsafe { rgb.write(colour) };

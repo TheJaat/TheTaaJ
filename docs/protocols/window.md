@@ -613,6 +613,17 @@ Server to program: kind 25 (SUBPIXEL, m8-small-1, K231), draw text 0 in grey, 1 
 | 0 | kind | u8 |
 | 1 | way | u8 |
 
+## Accent (a reply)
+
+Server to program: kind 30 (ACCENT, look-1), the accent colour - red, green, blue: the colour of a focus ring, a selection, anything the program marks as the system's (toolkit::Role::Accent, Focus, Selection; Theme::accented). Sent to every window when it changes, and to a new one after Opened while it is not the default amber (E8A838); to every kept window, amber too, after the display restarts. High contrast, when on, still wins. A program that does not know it stays amber. (29 is PLACED; provisional.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | red | u8 |
+| 2 | green | u8 |
+| 3 | blue | u8 |
+
 ## PopupDone (a reply)
 
 Server to program, on a popup's channel: kind 28 (POPUP_DONE, k233-popup-1) - the popup ended: `why` 1 a press outside its chain, 2 its parent changed (closed, moved, resized, put away, lost the focus; the screens changed, a system screen came up), 3 another took its place. It is off the screen already; the server closes its end of the channel next.

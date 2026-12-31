@@ -443,6 +443,8 @@ const FULLSCREEN_STATE: u8 = 27;
 // k233-popup-1 (K233, mail 543).
 const POPUP_DONE: u8 = 28;
 const PLACED: u8 = 29;
+// look-1: the accent colour (29 is PLACED; provisional, checked at merge).
+const ACCENT: u8 = 30;
 
 /// `Event::Fullscreen`'s values (k125-lock-1).
 pub const FULL_OFF: u8 = 0;
@@ -538,6 +540,14 @@ pub enum Event<'a> {
     /// is not grey. A program that does not know it draws grey. Window
     /// event 25 (22-24 are MaK-WSL's Shown, Scale and Dropped).
     Subpixel(crate::subpixel::Subpixel),
+    /// The accent colour, 0xRRGGBB (look-1, `gui::accent`): the program
+    /// draws its focus ring, selection and other accented parts in it -
+    /// `Theme::chosen_accented`; high contrast, when on, still wins. Sent
+    /// as `Light` is: to every window when it changes, and to a new one
+    /// after `Opened` while it is not the default amber; to every kept
+    /// window, amber too, after the display restarts. A program that
+    /// does not know it stays amber. Window event 30.
+    Accent(u32),
     /// To the input method's window only (K234, `Request::InputMethod`):
     /// it was turned on (Ctrl+Space) - the keys meant for the window
     /// with the focus come to it now - or off.
@@ -698,6 +708,10 @@ impl<'a> Event<'a> {
                 writer.byte(SUBPIXEL)?;
                 writer.byte(way.byte())?;
             }
+            Event::Accent(rgb) => {
+                writer.byte(ACCENT)?;
+                writer.bytes(&crate::accent::bytes(rgb))?;
+            }
             Event::InputMethod(on) => {
                 writer.byte(INPUT_METHOD_ON)?;
                 writer.byte(u8::from(on))?;
@@ -807,6 +821,7 @@ impl<'a> Event<'a> {
             (READER, 1) if rest[0] <= 1 => Some(Event::Reader(rest[0] == 1)),
             (LIGHT, 1) if rest[0] <= 1 => Some(Event::Light(rest[0] == 1)),
             (SUBPIXEL, 1) => crate::subpixel::Subpixel::from_byte(rest[0]).ok().map(Event::Subpixel),
+            (ACCENT, 3) => Some(Event::Accent(crate::accent::from_bytes([rest[0], rest[1], rest[2]]))),
             (INPUT_METHOD_ON, 1) if rest[0] <= 1 => Some(Event::InputMethod(rest[0] == 1)),
             (REDRAW, 0) => Some(Event::Redraw),
             (BUFFERED, 1) if rest[0] <= 3 => Some(Event::Buffered(rest[0])),
@@ -1509,6 +1524,9 @@ mod tests {
             Event::Subpixel(crate::subpixel::Subpixel::Grey),
             Event::Subpixel(crate::subpixel::Subpixel::Rgb),
             Event::Subpixel(crate::subpixel::Subpixel::Bgr),
+            Event::Accent(0x2B6CB0),
+            Event::Accent(0),
+            Event::Accent(0xFFFFFF),
             Event::InputMethod(true),
             Event::InputMethod(false),
             Event::Redraw,

@@ -276,6 +276,17 @@ A monitor's scale (K232, desktop-k232-1): `output` 0 to 3 (the GPU's scanout ord
 | 1 | output | u8 |
 | 2 | scale | u8 |
 
+## Accent (request 36)
+
+The accent colour (look-1): red, green and blue - the focused window's title bar and edge, the start button, every window's focus ring and selection (each program told, window event Accent). Any colour; high contrast, when on, wins. Kept by settingsd as desktop.accent. (35 is login-screen-1's Forget; provisional.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 36 |
+| 1 | red | u8 |
+| 2 | green | u8 |
+| 3 | blue | u8 |
+
 ## SizeAnswer (a reply)
 
 The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.

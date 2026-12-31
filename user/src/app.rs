@@ -96,6 +96,9 @@ pub struct App {
     /// What the screen reader was last given of the form (`read`).
     read_last: Option<String>,
     pending: Vec<AppEvent>,
+    /// The accent colour, 0xRRGGBB, as last told (look-1,
+    /// `Event::Accent`): `theme` is made with it.
+    accent: u32,
     /// How text is drawn, as last told (K231, m8-small-1): put on the
     /// glyphs before each draw, as they may be made (by the widgets, or
     /// the program's own with the disk's fonts) after the display said.
@@ -109,7 +112,7 @@ impl App {
     pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open(title, width, height)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None }.settled())
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None, accent: gui::accent::DEFAULT }.settled())
     }
 
     /// Asks the user for a file to open (K279), under `title`: the
@@ -164,7 +167,13 @@ impl App {
     pub fn open_on(server: crate::Handle, title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open_on(server, title, width, height, crate::window::OPEN_WAIT)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None }.settled())
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None, accent: gui::accent::DEFAULT }.settled())
+    }
+
+    /// The theme for what the program was told: its looks and the
+    /// accent (high contrast wins over the accent).
+    fn themed(&self) -> Theme {
+        Theme::chosen_accented(self.format, self.looks.contrast, self.looks.light, self.accent)
     }
 
     /// The settings the display tells a window right after its opening
@@ -373,13 +382,14 @@ impl App {
             // each window it took back every setting): nothing to draw.
             Event::Contrast(on) if on == self.looks.contrast => {}
             Event::Light(on) if on == self.looks.light => {}
+            Event::Accent(rgb) if rgb == self.accent => {}
             Event::Redraw => {
                 let _ = crate::debug_write(b"[app] asked to draw again\n");
                 return Some(AppEvent::Theme);
             }
             Event::Contrast(on) => {
                 self.looks.contrast = on;
-                self.theme = Theme::of(self.format, self.looks);
+                self.theme = self.themed();
                 // For the record, in the kernel's log (its standard
                 // output is a terminal a test does not read).
                 let _ = crate::debug_write(if on { b"[app] high contrast on\n" } else { b"[app] high contrast off\n" });
@@ -387,8 +397,14 @@ impl App {
             }
             Event::Light(on) => {
                 self.looks.light = on;
-                self.theme = Theme::of(self.format, self.looks);
+                self.theme = self.themed();
                 let _ = crate::debug_write(if on { b"[app] light theme on\n" } else { b"[app] light theme off\n" });
+                return Some(AppEvent::Theme);
+            }
+            Event::Accent(rgb) => {
+                self.accent = rgb;
+                self.theme = self.themed();
+                let _ = crate::debug_write(alloc::format!("[app] accent {}\n", core::str::from_utf8(&gui::accent::value(rgb)).unwrap_or("?")).as_bytes());
                 return Some(AppEvent::Theme);
             }
             Event::Reader(on) => {

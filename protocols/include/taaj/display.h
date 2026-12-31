@@ -34,6 +34,7 @@
 #define DISPLAY_OP_TOUCH 26
 #define DISPLAY_OP_CHOSEN 27
 #define DISPLAY_OP_SCALE 32
+#define DISPLAY_OP_ACCENT 36
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t display_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -359,6 +360,21 @@ static inline size_t display_scale_encode(unsigned char *out, size_t room, uint8
     if (!taaj_put_u8(out, room, &at, output))
         return 0;
     if (!taaj_put_u8(out, room, &at, scale))
+        return 0;
+    return at;
+}
+
+/* The accent colour (look-1): red, green and blue - the focused window's title bar and edge, the start button, every window's focus ring and selection (each program told, window event Accent). Any colour; high contrast, when on, wins. Kept by settingsd as desktop.accent. (35 is login-screen-1's Forget; provisional.) Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_accent_encode(unsigned char *out, size_t room, uint8_t red, uint8_t green, uint8_t blue)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 36))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, red))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, green))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, blue))
         return 0;
     return at;
 }

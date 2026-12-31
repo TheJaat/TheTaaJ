@@ -1536,8 +1536,9 @@ const _: () = assert!(WM_HELD >= 3 * WINDOWS_MAX + 2 + 8);
 /// system's text's face (ui-polish-1, `desktop.chrome-font`): 26.
 /// `desktop.*` (desktop-basics-1: the icons' order, the kept
 /// wallpaper): 28. The memory-pressure signal while the desk's pixels
-/// are kept (batch2-gui-fix-1): 29.
-const FIXED: usize = 6 + 2 * 9 + 1 + 1 + 1 + 1 + 1;
+/// are kept (batch2-gui-fix-1): 29. The accent colour's (look-1,
+/// `desktop.accent`), two more: 31.
+const FIXED: usize = 6 + 2 * 10 + 1 + 1 + 1 + 1 + 1;
 /// Each user's session's waits (K279, chooser-session-2): its door, its
 /// hold (closed: the session ended) and its chooser's requests (closed:
 /// its chooser ended, review point 3).
@@ -1812,7 +1813,15 @@ struct Server {
     screen: Screen,
     back: Pixels,
     backdrop: Backdrop,
+    /// The theme without the accent (look-1): what the system's own
+    /// screens (`compose_trusted`) are drawn in, so that the lock and the
+    /// log-in never follow a user's choice.
     theme: Theme,
+    /// The theme with the accent colour (look-1): everything else - the
+    /// frames, the panel, the menus (the notices keep `theme`).
+    accented: Theme,
+    /// The accent colour, 0xRRGGBB (`gui::accent`; the amber until told).
+    accent: u32,
     desktop: Desktop,
     clients: [Option<Client>; WINDOWS_MAX],
     /// The menus and tool tip open (K233, k233-popup-1): clients, not in
@@ -1904,6 +1913,10 @@ struct Server {
     /// display shows the theme it has (the session kept across a
     /// restart, or dark), so a boot may show dark for a moment.
     theme_setting: Option<taaj::settings::Watched>,
+    /// The accent colour in settingsd (`desktop.accent`, look-1), the
+    /// same way: read and watched, never waited for; amber until it
+    /// answers. Settings' Appearance page writes it there.
+    accent_setting: Option<taaj::settings::Watched>,
     /// Sticky, slow, bounce and mouse keys in settingsd (K127,
     /// k127-settings-1: `desktop.access`, `input::access_kept`), the same
     /// way: read and watched, written whenever the user turns one on or
@@ -4175,6 +4188,11 @@ impl Server {
                 println!("[display] the theme: settingsd asked again ({} watched, read back)", gui::theme::SETTING);
             }
         }
+        if let Some(watched) = self.accent_setting.as_mut() {
+            if watched.retry(now) {
+                println!("[display] the accent: settingsd asked again ({} watched, read back)", gui::accent::SETTING);
+            }
+        }
         if let Some(watched) = self.limit_setting.as_mut() {
             watched.retry(now);
         }
@@ -4316,6 +4334,7 @@ impl Server {
         self.light = on;
         self.keep_session();
         self.theme = Theme::chosen(self.format, self.contrast, on);
+        self.accented = Theme::chosen_accented(self.format, self.contrast, on, self.accent);
         self.backdrop.light = on;
         self.backdrop.make_wallpaper();
         self.band_colours();
@@ -4335,6 +4354,7 @@ impl Server {
         self.keep_session();
         let format = self.format;
         self.theme = Theme::chosen(format, on, self.light);
+        self.accented = Theme::chosen_accented(format, on, self.light, self.accent);
         self.backdrop.navy = if on { format.pixel(0, 0, 0) } else { format.pixel(0x10, 0x18, 0x30) };
         self.backdrop.contrast = on;
         self.band_colours();
@@ -4352,6 +4372,77 @@ impl Server {
         println!("[display] high contrast told to {told} windows");
         let screen = self.desktop.screen();
         self.damage.add(screen);
+    }
+
+    /// The accent colour (look-1, `gui::accent`): the frames, the panel
+    /// and the menus drawn in it - not the system's own screens, which
+    /// keep `theme` - and every window's program told, as for the light
+    /// theme. High contrast, when on, still wins (`chosen_accented`).
+    /// Kept in settingsd when a window or the shell asked (`keep`), not
+    /// when settingsd said it - as `set_light`, before the early return.
+    fn set_accent(&mut self, rgb: u32, keep: bool) {
+        let rgb = rgb & 0x00FF_FFFF;
+        let value = gui::accent::value(rgb);
+        let value = core::str::from_utf8(&value).unwrap_or("?");
+        if keep {
+            if let Some(watched) = self.accent_setting.as_mut() {
+                watched.forget_read();
+                if !watched.set(&format!("{}={value}", gui::accent::SETTING)) {
+                    println!("[display] the accent: settingsd did not take it - not kept");
+                }
+            }
+        }
+        if self.accent == rgb {
+            return;
+        }
+        self.accent = rgb;
+        self.accented = Theme::chosen_accented(self.format, self.contrast, self.light, rgb);
+        let mut told = 0;
+        for client in self.clients.iter().flatten() {
+            client.send(Event::Accent(rgb));
+            told += 1;
+        }
+        println!("[display] accent {value} ({}), told to {told} windows", gui::accent::name(rgb).unwrap_or("custom"));
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
+    /// Asks settingsd for the accent as kept (look-1), and to be told
+    /// when it changes - as `ask_theme`.
+    fn ask_accent(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] the accent: no settings to keep it in");
+            return;
+        };
+        let name = gui::accent::SETTING;
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            println!("[display] the accent: asked settingsd ({name})");
+        }
+        self.accent_setting = Some(watched);
+    }
+
+    /// Something from settingsd for the accent: kept, changed (Settings'
+    /// Appearance page writes it), none kept (amber stays), or refused as
+    /// untrusted text - the accent left as it is, and said.
+    fn accent_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.accent_setting.as_mut() else { return };
+        let read = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some((gui::accent::read(&text), text)),
+            taaj::settings::Event::Value(None) => None,
+            taaj::settings::Event::Changed(text) => gui::accent::changed(&text).map(|read| (read, text)),
+            taaj::settings::Event::Gone => {
+                println!("[display] the accent: settingsd went - looking again");
+                None
+            }
+            taaj::settings::Event::Nothing => None,
+        };
+        match read {
+            Some((Ok(rgb), _)) => self.set_accent(rgb, false),
+            Some((Err(why), text)) => println!("[display] the accent: {text:?} refused ({why:?}): kept as it is"),
+            None => {}
+        }
     }
 
     /// `display zoom N` (K127): the desktop round the pointer, N times
@@ -5786,6 +5877,10 @@ impl Server {
         if self.subpixel != gui::subpixel::Subpixel::Grey {
             client.send(Event::Subpixel(self.subpixel));
         }
+        // And the accent colour (look-1), if one is chosen.
+        if self.accent != gui::accent::DEFAULT {
+            client.send(Event::Accent(self.accent));
+        }
         if self.reader {
             client.send(Event::Reader(true));
         }
@@ -7198,6 +7293,7 @@ impl Server {
             client.send(Event::Contrast(self.contrast));
             client.send(Event::Light(self.light));
             client.send(Event::Subpixel(self.subpixel));
+            client.send(Event::Accent(self.accent));
             client.send(Event::Reader(self.reader));
             client.send(Event::Redraw);
             self.clients[slot] = Some(client);
@@ -8341,7 +8437,12 @@ impl Server {
         let shown_layout = self.keyboard.shown_layout();
         let date = self.date_rect().map(|rect| (rect, Self::date_text()));
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
+            // The accented theme (look-1): everything here is the
+            // desktop's own, none of it a system screen. The notices,
+            // the date and the drag's label keep the plain theme's
+            // amber on navy (`plain`): `draw_notice_box` fills with the
+            // title's ink, which an accent may make white - a white box.
+            let Server { back, backdrop, accented: theme, theme: plain, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -8483,7 +8584,7 @@ impl Server {
                     // under the menu and the notices.
                     for outline in animations.outlines(now) {
                         for band in animation::outline_bands(outline) {
-                            region.fill(band.offset(-area.x, -area.y), theme.title_focused);
+                            region.fill(band.offset(-area.x, -area.y), theme.focus);
                         }
                     }
                     // The clock (K119), in the band: the hour and minute,
@@ -8614,7 +8715,7 @@ impl Server {
                         if rect.clip(&area).is_empty() {
                             continue;
                         }
-                        draw_notice_box(&mut region, rect, theme, -area.x, -area.y);
+                        draw_notice_box(&mut region, rect, plain, -area.x, -area.y);
                         if glyphs.is_none() {
                             *glyphs = Glyphs::new(TEXT_SCALE as usize);
                             if let Some(made) = glyphs.as_mut() {
@@ -8629,17 +8730,17 @@ impl Server {
                         // the display is given no file service, so it never
                         // waits for the disk while it draws - a notice in
                         // Chinese or an Indian script shows boxes.
-                        gui::widgets::text_line(&mut region, x, y, text, fits, theme.title_focused, glyphs, format);
+                        gui::widgets::text_line(&mut region, x, y, text, fits, plain.title_focused, glyphs, format);
                     }
                     // The date under the clock (ui-polish-1).
                     if let Some((rect, text)) = date.as_ref().filter(|(rect, _)| !rect.clip(&area).is_empty()) {
-                        draw_notice_box(&mut region, *rect, theme, -area.x, -area.y);
+                        draw_notice_box(&mut region, *rect, plain, -area.x, -area.y);
                         let y = rect.y + (rect.height as i32 - chrome.height() as i32) / 2;
-                        chrome.draw(&mut region, format, rect.x + 10 - area.x, y - area.y, text, theme.title_focused);
+                        chrome.draw(&mut region, format, rect.x + 10 - area.x, y - area.y, text, plain.title_focused);
                     }
                     if let Some((rect, label)) = drag_label.as_ref().filter(|(rect, _)| !rect.clip(&area).is_empty()) {
-                        draw_notice_box(&mut region, *rect, theme, -area.x, -area.y);
-                        region.text(rect.x + 8 - area.x, rect.y + 5 - area.y, label, TEXT_SCALE, theme.title_focused);
+                        draw_notice_box(&mut region, *rect, plain, -area.x, -area.y);
+                        region.text(rect.x + 8 - area.x, rect.y + 5 - area.y, label, TEXT_SCALE, plain.title_focused);
                     }
                 }
             }
@@ -9239,6 +9340,10 @@ impl Server {
         if self.subpixel != gui::subpixel::Subpixel::Grey {
             client.send(Event::Subpixel(self.subpixel));
         }
+        // And the accent colour (look-1), if one is chosen.
+        if self.accent != gui::accent::DEFAULT {
+            client.send(Event::Accent(self.accent));
+        }
         if self.reader {
             client.send(Event::Reader(true));
         }
@@ -9435,6 +9540,8 @@ fn main() -> i64 {
         back,
         backdrop,
         theme,
+        accented: theme,
+        accent: gui::accent::DEFAULT,
         desktop: Desktop::new(width, height),
         clients: [const { None }; WINDOWS_MAX],
         terminal: None,
@@ -9461,6 +9568,7 @@ fn main() -> i64 {
         volume_setting: None,
         volume: None,
         theme_setting: None,
+        accent_setting: None,
         access_setting: None,
         subpixel_setting: None,
         access_echoes: input::access_kept::Echoes::new(),
@@ -9584,6 +9692,7 @@ fn main() -> i64 {
     // The theme as kept (theme-2): after the session's restore, so that
     // what settingsd keeps - the user's last choice, across boots - wins.
     server.ask_theme(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_accent(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_chrome(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_desk_settings(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_can_suspend();
@@ -9657,6 +9766,7 @@ fn main() -> i64 {
         VolumeSetting,
         Power,
         ThemeSetting,
+        AccentSetting,
         AccessSetting,
         SubpixelSetting,
         ChromeSetting,
@@ -9729,6 +9839,11 @@ fn main() -> i64 {
         if let Some(watched) = &server.theme_setting {
             for channel in watched.waits() {
                 wait_on(channel, From::ThemeSetting);
+            }
+        }
+        if let Some(watched) = &server.accent_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::AccentSetting);
             }
         }
         if let Some(watched) = &server.access_setting {
@@ -9819,6 +9934,7 @@ fn main() -> i64 {
         let due = server.limit_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.volume_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.theme_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.accent_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.access_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.subpixel_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.chrome_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
@@ -9985,6 +10101,7 @@ fn main() -> i64 {
                 }
                 // The theme, as kept or as changed (K231, theme-2).
                 From::ThemeSetting => server.theme_setting_event(waited[ready]),
+                From::AccentSetting => server.accent_setting_event(waited[ready]),
                 // Sticky, slow, bounce and mouse keys, as kept or as
                 // changed (K127, k127-settings-1).
                 From::AccessSetting => server.access_setting_event(waited[ready]),
@@ -10112,6 +10229,16 @@ fn main() -> i64 {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
+                // The accent colour (look-1): from a window (`search`'s
+                // "accent blue"), one byte - the palette's place.
+                abi::display::ACCENT => match gui::accent::PALETTE.get(usize::from(value)) {
+                    Some(&(_, rgb)) => {
+                        let [red, green, blue] = gui::accent::bytes(rgb);
+                        message[..4].copy_from_slice(&[kind, red, green, blue]);
+                        4
+                    }
+                    None => continue,
+                },
                 // The screen off when idle (K244): minutes, 0 never.
                 abi::display::BLANK => {
                     println!("[display] a window asked for a setting: {kind} {value}");
@@ -10696,6 +10823,7 @@ impl Server {
             [abi::display::BENCH, gui::protocol::BENCH_FRAMES] => self.watch.toggle(),
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1, true),
+            [abi::display::ACCENT, red, green, blue] => self.set_accent(gui::accent::from_bytes([red, green, blue]), true),
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
             [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), None, mouse),
             // A monitor's scale (desktop-k232-1): `display scale N OUTPUT`.

@@ -761,6 +761,21 @@ static inline size_t window_subpixel_encode(unsigned char *out, size_t room, uin
     return at;
 }
 
+/* Server to program: kind 30 (ACCENT, look-1), the accent colour - red, green, blue: the colour of a focus ring, a selection, anything the program marks as the system's (toolkit::Role::Accent, Focus, Selection; Theme::accented). Sent to every window when it changes, and to a new one after Opened while it is not the default amber (E8A838); to every kept window, amber too, after the display restarts. High contrast, when on, still wins. A program that does not know it stays amber. (29 is PLACED; provisional.) Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_accent_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t red, uint8_t green, uint8_t blue)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, red))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, green))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, blue))
+        return 0;
+    return at;
+}
+
 /* Server to program, on a popup's channel: kind 28 (POPUP_DONE, k233-popup-1) - the popup ended: `why` 1 a press outside its chain, 2 its parent changed (closed, moved, resized, put away, lost the focus; the screens changed, a system screen came up), 3 another took its place. It is off the screen already; the server closes its end of the channel next. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t window_popup_done_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t why)
 {

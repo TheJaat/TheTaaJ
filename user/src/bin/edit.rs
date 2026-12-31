@@ -153,6 +153,9 @@ macro_rules! log {
 struct Edit {
     /// What `theme` was made from (K127, K231).
     looks: Looks,
+    /// The accent colour as last told (look-1): the selection and the
+    /// caret in it.
+    accent: u32,
     window: Window,
     theme: Theme,
     /// The TrueType fonts, for characters beyond ASCII (K43), with the
@@ -875,6 +878,7 @@ fn main() -> i64 {
     };
     let mut edit = Edit {
         looks: Looks::default(),
+        accent: gui::accent::DEFAULT,
         window,
         theme,
         glyphs,
@@ -1030,10 +1034,20 @@ fn run(edit: &mut Edit, bounds: Rect, theme: Theme) -> i64 {
                 } else {
                     edit.looks.light = on;
                 }
-                edit.theme = Theme::of(format, edit.looks);
+                edit.theme = Theme::chosen_accented(format, edit.looks.contrast, edit.looks.light, edit.accent);
                 edit.window.surface().fill(Rect::new(0, 0, WIDTH, HEIGHT), edit.theme.panel);
                 edit.whole = true;
                 log!("{} {}", if matches!(event, Event::Contrast(_)) { "high contrast" } else { "light theme" }, if on { "on" } else { "off" });
+            }
+            // The accent colour (look-1): drawn again in it, as for a
+            // change of theme.
+            Event::Accent(rgb) => {
+                let format = edit.window.format();
+                edit.accent = rgb;
+                edit.theme = Theme::chosen_accented(format, edit.looks.contrast, edit.looks.light, rgb);
+                edit.window.surface().fill(Rect::new(0, 0, WIDTH, HEIGHT), edit.theme.panel);
+                edit.whole = true;
+                log!("accent {}", core::str::from_utf8(&gui::accent::value(rgb)).unwrap_or("?"));
             }
             // Subpixel text (K231, m8-small-1): the glyphs drawn the new
             // way, the text drawn again.

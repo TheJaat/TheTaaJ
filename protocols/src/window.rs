@@ -1848,6 +1848,39 @@ impl Subpixel {
     }
 }
 
+/// Server to program: kind 30 (ACCENT, look-1), the accent colour - red, green, blue: the colour of a focus ring, a selection, anything the program marks as the system's (toolkit::Role::Accent, Focus, Selection; Theme::accented). Sent to every window when it changes, and to a new one after Opened while it is not the default amber (E8A838); to every kept window, amber too, after the display restarts. High contrast, when on, still wins. A program that does not know it stays amber. (29 is PLACED; provisional.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Accent {
+    pub kind: u8,
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+}
+
+impl Accent {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.red)?;
+        put_u8(out, &mut at, self.green)?;
+        put_u8(out, &mut at, self.blue)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let red = get_u8(message, &mut at)?;
+        let green = get_u8(message, &mut at)?;
+        let blue = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Accent { kind, red, green, blue })
+    }
+}
+
 /// Server to program, on a popup's channel: kind 28 (POPUP_DONE, k233-popup-1) - the popup ended: `why` 1 a press outside its chain, 2 its parent changed (closed, moved, resized, put away, lost the focus; the screens changed, a system screen came up), 3 another took its place. It is off the screen already; the server closes its end of the channel next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PopupDone {
@@ -2416,6 +2449,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Subpixel::decode(&out[..n]), Some(sent));
         assert_eq!(Subpixel::decode(&out[..n + 1]), None);
+        let sent = Accent { kind: 7, red: 7, green: 7, blue: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Accent::decode(&out[..n]), Some(sent));
+        assert_eq!(Accent::decode(&out[..n + 1]), None);
         let sent = PopupDone { kind: 7, why: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(PopupDone::decode(&out[..n]), Some(sent));

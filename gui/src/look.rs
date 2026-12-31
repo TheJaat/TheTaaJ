@@ -1224,7 +1224,7 @@ pub fn draw_task(surface: &mut Surface, format: &Format, rect: Rect, title: &str
     if task.attention && !task.focused {
         surface.fill(foot, theme.close);
     } else if task.focused {
-        surface.fill(foot, theme.title_focused);
+        surface.fill(foot, theme.focus);
     } else if task.minimised {
         surface.fill(Rect::new(foot.x + foot.width as i32 / 3, foot.y + 1, foot.width / 3, 2), theme.band_muted);
     }
@@ -1344,7 +1344,7 @@ pub fn draw_menu_row(surface: &mut Surface, format: &Format, rect: Rect, row: &R
     if row.lit {
         let lit = Rect::new(rect.x + 4, rect.y + 2, rect.width.saturating_sub(8), rect.height.saturating_sub(4));
         fill_round(surface, format, lit, 4, theme.menu_lit);
-        surface.fill(Rect::new(lit.x, lit.y + 4, 3, lit.height.saturating_sub(8)), theme.title_focused);
+        surface.fill(Rect::new(lit.x, lit.y + 4, 3, lit.height.saturating_sub(8)), theme.focus);
     }
     let mut x = rect.x + 12;
     if let Some(icon) = row.icon {
@@ -1377,11 +1377,12 @@ pub fn draw_desk_menu(surface: &mut Surface, format: &Format, menu: &crate::desk
 }
 
 /// A button of the power group's question: rounded, its label in the
-/// middle; the focused one in the focus colour, with a ring.
+/// middle; the focused one's face the accent (its ink on it), with a
+/// ring in `focus`.
 fn draw_question_button(surface: &mut Surface, format: &Format, rect: Rect, label: &str, focused: bool, theme: &Theme, chrome: &mut Chrome) {
     fill_round(surface, format, rect, 4, if focused { theme.title_focused } else { theme.button });
     if focused {
-        outline(surface, Rect::new(rect.x - 2, rect.y - 2, rect.width + 4, rect.height + 4), 1, theme.title_focused);
+        outline(surface, Rect::new(rect.x - 2, rect.y - 2, rect.width + 4, rect.height + 4), 1, theme.focus);
     } else {
         outline(surface, rect, 1, theme.button_edge);
     }
@@ -1389,7 +1390,9 @@ fn draw_question_button(surface: &mut Surface, format: &Format, rect: Rect, labe
     let width = chrome.width(&shown);
     let x = rect.x + (rect.width.saturating_sub(width) / 2) as i32;
     let y = rect.y + (rect.height.saturating_sub(chrome.height()) / 2) as i32;
-    chrome.draw(surface, format, x, y, &shown, if focused { theme.menu_lit_text } else { theme.button_text });
+    // The focused face is the accent: its own ink (look-1; the menu's
+    // lit text was cream on the amber, 1.9:1).
+    chrome.draw(surface, format, x, y, &shown, if focused { theme.title_text } else { theme.button_text });
 }
 
 /// The power group's question (desktop-basics-1) at `layout`: a box in
@@ -1398,7 +1401,7 @@ pub fn draw_question(surface: &mut Surface, format: &Format, ask: &crate::deskme
     let panel = layout.panel.offset(dx, dy);
     surface.fill(panel, theme.menu);
     outline(surface, panel, 1, theme.menu_line);
-    surface.fill(Rect::new(panel.x, panel.y, panel.width, 3), theme.title_focused);
+    surface.fill(Rect::new(panel.x, panel.y, panel.width, 3), theme.focus);
     let margin = crate::deskmenu::MARGIN as i32;
     let room = panel.width.saturating_sub(2 * crate::deskmenu::MARGIN);
     let line = chrome.height() as i32 + 8;
@@ -1628,7 +1631,7 @@ pub fn draw_desk_icon(surface: &mut Surface, format: &Format, cell: Rect, label:
             }
         }
         // Two pixels: the mix alone barely shows on high contrast's black.
-        outline(surface, lit, 2, theme.title_focused);
+        outline(surface, lit, 2, theme.focus);
     }
     icon.draw(surface, format, picture.x, picture.y, true);
     let x = line.x + (line.width.saturating_sub(width) / 2) as i32;
