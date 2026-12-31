@@ -4499,9 +4499,16 @@ impl Shell {
                     Some(_) => {}
                 }
             }
-            // The list is borrowed for one turn of the loop. Nothing
-            // called below looks at it: they are given the job.
+            // The list is borrowed for the turn of the loop, up to the
+            // end of the match on what woke the wait. Nothing called
+            // while it is held may look at it: they are given the job.
+            // What does look at it - a marked piece of keys, whose
+            // `marked_line` starts a program and lists it as a job
+            // (`open_clicked`) - is only noted in the match and done
+            // after it, the borrow dropped (shell-borrow-1: every desk
+            // open panicked "RefCell already borrowed").
             let mut jobs = self.jobs.borrow_mut();
+            let mut marked: Option<usize> = None;
             for job in jobs.iter_mut() {
                 self.settle(job);
             }
@@ -4765,24 +4772,8 @@ impl Shell {
                     // A path Ctrl+clicked in the terminal (K274): its
                     // program started at once (no line: edit-3).
                     // And a new tab's or pane's shell (K271), started at once.
-                    Ok((n, _)) if is_marked(&input[..n]) => {
-                        let Some(line) = self.marked_line(&input[..n]) else {
-                            // Moved at the prompt (term-20): no key, but
-                            // the prompt is to be drawn again.
-                            if until == Until::Key && self.moved_at_start.get() {
-                                return Ok(Attended::Key(0));
-                            }
-                            continue;
-                        };
-                        if until == Until::Key && line.len() <= input.len() {
-                            input[..line.len()].copy_from_slice(line.as_bytes());
-                            return Ok(Attended::Key(line.len()));
-                        }
-                        let mut typed = self.typed_ahead.borrow_mut();
-                        if typed.len() < TYPED_AHEAD_MAX {
-                            typed.push_back(line.into_bytes());
-                        }
-                    }
+                    // Done below, after the match: `jobs` must not be held.
+                    Ok((n, _)) if is_marked(&input[..n]) => marked = Some(n),
                     Ok((n, _)) if until == Until::Key => return Ok(Attended::Key(n)),
                     // The terminal has shown "^C" (and dropped the line
                     // being typed): nothing to show here.
@@ -4857,6 +4848,29 @@ impl Shell {
                         }
                     }
                 },
+            }
+            // The marked piece, with the list let go of first: its
+            // program, started at once (the panel's or the desk's open,
+            // a Ctrl+clicked path), is pushed onto `jobs` by
+            // `open_clicked`, and the next turn's borrow watches it.
+            drop(jobs);
+            if let Some(n) = marked {
+                let Some(line) = self.marked_line(&input[..n]) else {
+                    // Moved at the prompt (term-20): no key, but
+                    // the prompt is to be drawn again.
+                    if until == Until::Key && self.moved_at_start.get() {
+                        return Ok(Attended::Key(0));
+                    }
+                    continue;
+                };
+                if until == Until::Key && line.len() <= input.len() {
+                    input[..line.len()].copy_from_slice(line.as_bytes());
+                    return Ok(Attended::Key(line.len()));
+                }
+                let mut typed = self.typed_ahead.borrow_mut();
+                if typed.len() < TYPED_AHEAD_MAX {
+                    typed.push_back(line.into_bytes());
+                }
             }
         }
     }
