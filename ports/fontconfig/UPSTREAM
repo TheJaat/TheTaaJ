@@ -1,0 +1,196 @@
+Fontconfig 2.19.0 - the font configuration and matching library, by
+Keith Packard, Behdad Esfahbod, Akira Tagoh and the Fontconfig authors.
+Licence: HPND-style (its COPYING, with the notices of the files it
+lists), permissive; no GPL in what is built. The credits page that ships
+with WebKit must carry its COPYING, and expat's (below).
+
+  from     https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.19.0/fontconfig-2.19.0.tar.xz
+           sha256 726aa8ef573c08ae3a721ed537dea45070bd23f531b369a5b65034f4e3553227
+           (the latest release on 2026-12-31, of 2026-12-27, linked
+           from the project's release page; the SHA-256 is the one in
+           fontconfig-2.19.0.tar.xz.sha256sum beside it. Fontconfig
+           signs no releases; tools/build-fontconfig.sh checks the hash
+           every time. Its NEWS lists 30 fixes, among them cache stubs
+           refused when loaded, cmap walks stopped at the end of
+           Unicode, legacy .uuid files validated, and ties in sorting
+           made deterministic)
+
+  with     expat 2.11.0 (ports/expat: the release, SHA-256 and
+           expat_config.h that docread uses), built by the same script
+           into libexpat.a. MIT.
+
+Used by WebKit (WPE 2.54.6 asks for Fontconfig 2.13 or newer: Skia's
+CMakeLists.txt links Fontconfig::Fontconfig): Skia's
+SkFontMgr_fontconfig (FontCacheSkia.cpp makes it with
+FcConfigReference(NULL)) matches every CSS family and style
+(onMatchFamilyStyle: FcConfigSubstitute, FcDefaultSubstitute, FcFontMatch,
+and the match taken only if its family is one of the pattern's strong
+families), lists the families, and opens the files; WebKit's
+SkiaSystemFallbackFontCache finds the font for text no listed family
+draws (FcFontSort for the locale, untrimmed, then the font whose charset
+misses fewest of the cluster's characters).
+
+tools/build-fontconfig.sh builds the release by its own Meson files (the
+host's Meson, Ninja, gperf and Python; tools/port-common.sh's cross
+file), release build, static, into build/fontconfig/ARCH:
+lib/libfontconfig.a, lib/libexpat.a, include/fontconfig (fontconfig.h,
+fcfreetype.h, fcprivate.h), include/expat.h and expat_external.h,
+lib/pkgconfig/fontconfig.pc and expat.pc. FreeType is the port beside
+it, found by its freetype2.pc only; subprojects/ is removed and Meson
+may fetch nothing (--wrap-mode=nofallback; the log is checked for a
+subproject run). Settings: expat as the XML parser; FreeType as the
+indexer (Fontations, Rust's, off); no translations, no iconv, no
+documentation, tests or tools, no cache made at install. The script
+reads meson-config.h back and requires exactly the expected list of
+definitions (among them no statfs: TheTaaJ's libc has statvfs only,
+which Fontconfig uses to decide whether a file system may be mapped),
+and TheTaaJ's paths.
+
+Why expat and not libxml2: Fontconfig's libxml2 backend gives libxml2
+SAX1 callbacks (startElement), which libxml2 calls only when its SAX1
+interface is built, and the libxml2 port has it off (docs/design/webkit.md
+section 9, decision 14). That backend also never ends the parse: it
+pushes the whole file, with terminate set only when the file is empty.
+Expat is upstream's default and the path its tests run. Its
+billion-laughs protection is on (DTDs parsed). Fontconfig sets no
+external entity handler, so expat reads no external entity (the test
+checks that a file's contents never arrive).
+
+TheTaaJ's paths and configuration (ports/fontconfig/fonts.conf, not
+upstream's conf.d):
+- the configuration is /fonts/fontconfig/fonts.conf (FONTCONFIG_PATH).
+  It is inside /fonts because a Web process may read /fonts and nothing
+  else of the system (docs/design/webkit.md section 3), and must read
+  it. Rejectfont globs keep /fonts/fontconfig out of the fonts, and the
+  terminal's faces of DejaVu Sans Mono at the top of /fonts (cut to its
+  characters: /fonts/mono has the family's four faces whole) and the
+  input methods' dictionaries in /fonts/ime (else every program opens
+  each as a font);
+- the fonts: /fonts, as tools/put-fonts.sh puts them (with its mono/,
+  sans/ and serif/ below it), and the user's ~/.local/share/fonts (none
+  without a HOME). Not the xdg prefix: it would add $XDG_DATA_DIRS'
+  /usr/share/fonts and /usr/local/share/fonts as well. The user's own
+  configuration files are not read;
+- the generic families: serif is DejaVu Serif; sans-serif, system-ui,
+  cursive, fantasy, math and emoji are DejaVu Sans; monospace is DejaVu
+  Sans Mono. An unknown family falls back to sans-serif (upstream's
+  49-sansserif rule). Each generic family then lists the scripts' Noto
+  fonts, for fallback. cursive, fantasy, math and emoji get DejaVu Sans
+  by aliases of their own, not only through sans-serif: Skia takes a
+  match only if its family is among the pattern's strong families, and
+  sans-serif, appended after them, is weak.
+
+The cache: the only cache directory is the system's,
+/fonts/fontconfig/cache, which no program may write: so no cache is
+written at run time. (Fontconfig writes a cache wherever it may - it
+makes the directory, a CACHEDIR.TAG, and chmods it to 0755 - so this
+rests on the file system's rights: only the system, building its image,
+may write /fonts.) Today the directory does not exist, so every program
+reads the fonts themselves when Fontconfig starts. Why not upstream's
+per-user writable cache (~/.cache/fontconfig):
+- a Web process has no writable file at all (section 3), so it could
+  never use one and would read the fonts every time anyway;
+- Fontconfig maps a cache file and trusts what it holds: it checks the
+  structure (offsets, types; with the patch below, alignment and
+  object numbers too) but not the contents. A changed string or number
+  in a cache that still holds together is taken as it is: in the test,
+  4 of 120 changed caches changed which font answered. A cache that
+  every program of the user can write lets one compromised program
+  steer what the others draw, and feeds them data they map. A cache
+  only the system writes is as trusted as the fonts.
+What it costs: each process that starts Fontconfig reads the fonts'
+tables, 16 ms on x86_64 (KVM) and about 260 ms on aarch64 (emulated) for
+the test's 21 fonts, against 1 and 20 ms from a cache. If that is too
+slow for WebKit's processes, the system's image gets a cache made when
+the image is built (design section 2: "made at build time and read-only
+on the disk"), which programs then read and never write.
+
+ports/fontconfig/fontconfig.patch:
+- src/fcinit.c: no cache directory in the user's home is added, either
+  by the fallback configuration (used when fonts.conf cannot be read)
+  or when a configuration names no cache directory: only FC_CACHEDIR,
+  the system's. And the fallback configuration reads nothing of XDG's:
+  upstream's adds XDG_DATA_DIRS' fonts and includes the user's
+  fontconfig/conf.d and fonts.conf, which could name a writable cache
+  directory; now it has the system's fonts, the user's own
+  (~/.local/share/fonts, as fonts.conf) and the system's configuration
+  directory. TheTaaJ's own fonts.conf names its one cache directory,
+  and no configuration of the user's is read; a configuration that
+  named <cachedir prefix="xdg"> would still get one, so fonts.conf is
+  the only configuration;
+- src/fccache.c: every process would otherwise print an error on
+  finding no writable cache directory, which is how TheTaaJ runs. Now
+  that is printed only when the cache is debugged (FC_DEBUG). And
+  FcCacheOffsetsValid, which checks a cache before it is used, now also
+  refuses a structure not at a multiple of sizeof (FcAlign) from the
+  cache's start (where Fontconfig's writer puts each one: read there it
+  was misaligned - undefined, a fault on strict machines), and a
+  pattern whose objects are not numbers from 1 in rising order (a
+  negative one indexed FcObjectToMatcher's table far out of bounds: the
+  test's changed caches crashed it on the host). The cache's time is
+  put together unsigned (from 2^31 up, the signed shift overflowed);
+- src/fccharset.c: an empty character set's null numbers are not given
+  to memcmp (undefined, even for no bytes);
+- meson.build: Meson 1.10 is enough. The release asks for 1.11 but
+  uses nothing newer than 1.10: with the minimum lowered, Meson warns of
+  no newer feature.
+
+For upstream (reported from here when TheTaaJ reports upstream bugs;
+found by the test, on the host with AddressSanitizer and UBSan):
+- FcCacheOffsetsValid: no alignment check; negative pattern objects
+  taken (an out-of-bounds read in FcObjectToMatcher, a crash); the
+  fixes above;
+- FcCacheGetChecksum: (int64_t)checksum_hi << 32 overflows;
+- FcCharSetFreezeBase: memcmp with null pointers for an empty set;
+- FcMakeDirectory cannot make a directory directly below /:
+  FcStrDirname("/cache") is "", not "/", and access("") fails (the test
+  puts its writable cache one level down; TheTaaJ's own is not below /);
+- a leak: FcParseFamily's string (FcExprCreateString) is lost when a
+  broken configuration is refused part way (12 to 41 bytes a time). Not
+  fixed here: WebKit parses one configuration, once, at start; on the
+  follow-ups list.
+
+TheTaaJ's libc gained the BSD timeval macros for this port (sys/time.h:
+timercmp and the rest, in their own commit, with clib's checks).
+
+The boot test (ports/fontconfig/fontconfig-test.c, `make
+fontconfig64-test` and `make fontconfig-aarch64-test`) runs, on both
+machines, with the same answers:
+- the configuration: the shipped fonts.conf, its paths made the
+  test's, finds the disk's 21 fonts and nothing else, never the
+  terminal's cut faces; one cache directory, which cannot be made, and
+  nothing written (no cache, CACHEDIR.TAG or .uuid);
+- the patch's paths: a configuration naming no cache directory, and
+  the fallback for a missing one, with a HOME and XDG directories
+  offering their own configuration, fonts and cache: the system's
+  cache directory alone, no XDG font directory, no file of the user's
+  read, nothing written;
+- Skia's queries, copied from SkFontMgr_fontconfig.cpp (is_weak and
+  remove_weak, cross-checked against FcPatternGetWithBinding; the style
+  ranges; the strong-family rule) and SkiaSystemFallbackFontCache.cpp:
+  known answers for the generic families (serif, sans-serif, monospace
+  in four faces, system-ui, cursive, fantasy, math, emoji), families by
+  name, unknown ones, every weight, width and slant; fallback for CJK
+  (zh-CN, ja-JP, ko, none and empty locales), Arabic, Hebrew, the
+  Indian scripts, Thai, emoji (und-Zsye) and characters no font has;
+  each generic family's sorted list starting with its own font;
+- the cache, written where it may be: built, then read, the same
+  answers; each of its 4 files taken by Fontconfig's checks when read
+  straight from the file; 120 changed caches (bytes flipped, cut,
+  grown), each still giving a configuration; and in each file, alone,
+  the changes the patch refuses, none loaded, each file loading again
+  after: the font array copied whole to a place 4 bytes off its
+  alignment (right in every other way: upstream takes it), objects -1
+  and 0, two objects swapped (each check fails with its hunk reverted);
+- hostile configurations: 13 refused (syntax, billion laughs, entity
+  loops, undefined entities, wrong doctype, ...); an external entity
+  never read; include loops; 100000 nested elements refused; 1 MB
+  names; 20000 aliases; odd numbers; 600 changed copies of fonts.conf,
+  87 taken;
+- hostile fonts: upstream's odd test fonts; 1000 changed copies of
+  DejaVu Sans through FreeType and FcFreeTypeQueryFace (637 queried,
+  632 with characters); 42 hostile files scanned as a directory (37
+  fonts);
+- four threads matching at once, 25 rounds each, every answer right;
+- 20 of upstream's own tests (test/test-*.c, main renamed), all passed.
+800 checks, all passed, on x86_64 and aarch64.

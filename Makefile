@@ -7720,6 +7720,11 @@ $(eval $(call webkit-port,harfbuzz,icu64,icu-aarch64,testdata,,30,c++))
 # tests and expected results (testdata/, kept as directories) on the
 # test disk, run by upstream's runtest.c.
 $(eval $(call webkit-port,libxml2,,,testdata,,20))
+# Fontconfig 2.19.0 (ports/fontconfig): which font draws which text, on
+# FreeType and expat 2.11.0 (built with it); TheTaaJ's own fonts.conf,
+# no cache written at run time. The fonts as /fonts has them, the
+# configuration and upstream's test fonts (testdata/) on the test disk.
+$(eval $(call webkit-port,fontconfig,freetype64,freetype-aarch64,testdata,,20))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of

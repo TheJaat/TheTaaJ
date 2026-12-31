@@ -302,6 +302,9 @@ To test when WebKit is built and run (from the library ports' reviews, 2026-12-3
 - **libxml2, xmlStopParser from a callback** (stopParsing): stop in startElementNs, push another chunk, free.
 - **libxml2, WebKit's loader and output:** its entity loader's "" refusal (an empty entity, not a load error); its writeFunc returning 0 (XML_ERR_INTERNAL_ERROR past 4000 pending bytes: nothing is ever saved through it).
 - **libxml2, upstream's testparser, testchar and testdict inside a block count:** they run unchanged, before the counting sections; their leaks are upstream's own tests' to find.
+- **Fontconfig, the link:** CMake's FindFontconfig imports libfontconfig.a alone; WebKit's link must add libexpat.a and FreeType (fontconfig.pc's Requires).
+- **Fontconfig, Skia's FontAccessible:** Skia opens each match's file with FreeType before taking it; the port test checks only that the file can be read.
+- **Fontconfig, WebKit's fallback on real pages:** SkiaSystemFallbackFontCache's clusters (CJK with Latin, emoji with ZWJ, scripts with marks) as WebKit cuts them, and its cache per locale; the port test runs the same queries on chosen clusters.
 
 ### WebKit patch list
 
@@ -310,6 +313,7 @@ Bugs in WebKit's use of these libraries, to fix in the WebKit port:
 1. **Runs in a script with no direction of its own are read as glyphs.** For Old Hungarian, Old Italic, Runic, Tifinagh (`HB_DIRECTION_INVALID`), when ComplexTextControllerSkia gives the run the script's own direction, HarfBuzz refuses to shape it and the buffer still holds characters; hb_shape returns nothing and WebKit checks nothing after it. Fix: give such runs the run's own direction (or check the buffer's direction, or its content type GLYPHS after shaping, and fall back).
 2. **The font functions race on first use.** harfBuzzFontFunctions() keeps them in a plain static pointer made on first use, with no lock: threads shaping first at once race. Fix: a function-local static (thread-safe initialisation) or std::call_once.
 3. **The XHTML entity forms lack a terminating NUL.** getXHTMLEntity writes the '&' and '<' forms (character references) into its shared entity without a NUL, and libxml2 2.15 reads an entity's content to its NUL, not its length: "&LT;&AMP;" reads "<&;". Fix: write the NUL (copy the form's length plus one).
+4. **The fallback leaks a character set when no font set was made.** SkiaSystemFallbackFontCache::fontForCharacters returns at `if (!fontSetCache) return nullptr;` without FcCharSetDestroy(charSet); the null is kept in m_cache for the locale, so every later fallback for that locale leaks one (when FcFontSort finds no fonts). Fix: destroy the set before that return.
 
 The host tools (Ruby, unifdef, Meson, autoconf, automake) are the user's to install. Until they are there, the work is phase 2's libc and kernel gaps, and the ports that build with CMake alone.
 
