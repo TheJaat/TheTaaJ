@@ -6284,6 +6284,103 @@ static void shared_memory(void)
     shm_identity(name, page);
 }
 
+/* Shared memory with no name (webkit-1): shm_open(SHM_ANON) and
+ * memfd_create - the program's own object, made when ftruncate sizes
+ * it, no file service asked. */
+static void unnamed_shared_memory(void)
+{
+    long page = getpagesize();
+    errno = 0;
+    check(shm_open(SHM_ANON, O_RDONLY, 0600) < 0 && errno == EINVAL, "shm_open(SHM_ANON, O_RDONLY): EINVAL");
+    int fd = shm_open(SHM_ANON, O_RDWR | O_CREAT, 0640);
+    check(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC), "shm_open(SHM_ANON, O_RDWR) gives a descriptor, close-on-exec");
+    if (fd < 0)
+        return;
+    check((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR, "an unnamed object is read and written");
+    errno = 0;
+    check(mmap(NULL, (size_t)page, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED && errno == ENXIO,
+          "mmap of an unnamed object not sized yet: ENXIO");
+    struct stat st;
+    check(fstat(fd, &st) == 0 && st.st_size == 0 && (st.st_mode & 0777) == 0640, "fstat of an unnamed object not sized: 0 bytes, its mode");
+    check(ftruncate(fd, 3 * page) == 0, "ftruncate sizes an unnamed object");
+    check(ftruncate(fd, 3 * page) == 0, "ftruncate to the same size again");
+    errno = 0;
+    check(ftruncate(fd, page) != 0 && errno == ENOTSUP, "ftruncate of an unnamed object to another size: ENOTSUP");
+    struct stat again;
+    check(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 3 * page, "fstat of an unnamed object: its size");
+    errno = 0;
+    check(mmap(NULL, (size_t)page, PROT_READ, MAP_SHARED, fd, (off_t)page) == MAP_FAILED && errno == EINVAL,
+          "mmap of an unnamed object from past its start: EINVAL");
+    errno = 0;
+    check(mmap(NULL, (size_t)(4 * page), PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED && errno == ENXIO,
+          "mmap of more than an unnamed object: ENXIO");
+    char *first = mmap(NULL, (size_t)(3 * page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    check(first != MAP_FAILED, "mmap MAP_SHARED of an unnamed object");
+    int copy = dup(fd);
+    check(copy >= 0 && fstat(copy, &again) == 0 && again.st_ino == st.st_ino, "a dup of an unnamed object is the same object");
+    close(fd);
+    char *second = copy >= 0 ? mmap(NULL, (size_t)(3 * page), PROT_READ, MAP_SHARED, copy, 0) : MAP_FAILED;
+    check(second != MAP_FAILED, "a second mapping through the dup");
+    if (first != MAP_FAILED && second != MAP_FAILED) {
+        check(second[0] == 0 && second[3 * page - 1] == 0, "an unnamed object starts zeroed");
+        strcpy(first + page, "unnamed");
+        check(strcmp(second + page, "unnamed") == 0, "a write through one mapping of an unnamed object is seen in the other");
+    }
+    if (second != MAP_FAILED)
+        munmap(second, (size_t)(3 * page));
+    if (copy >= 0)
+        close(copy);
+    if (first != MAP_FAILED) {
+        check(strcmp(first + page, "unnamed") == 0, "a mapping outlives the unnamed object's descriptors");
+        munmap(first, (size_t)(3 * page));
+    }
+    int other = shm_open(SHM_ANON, O_RDWR, 0600);
+    check(other >= 0 && fstat(other, &again) == 0 && again.st_ino != st.st_ino, "each SHM_ANON is a new object");
+    if (other >= 0) {
+        char *theirs = ftruncate(other, 3 * page) == 0 ? mmap(NULL, (size_t)(3 * page), PROT_READ, MAP_SHARED, other, 0) : MAP_FAILED;
+        check(theirs != MAP_FAILED && theirs[page] == 0, "a new SHM_ANON has its own memory, not the last one's bytes");
+        if (theirs != MAP_FAILED)
+            munmap(theirs, (size_t)(3 * page));
+        close(other);
+    }
+
+    errno = 0;
+    check(memfd_create(NULL, 0) < 0 && errno == EFAULT, "memfd_create with no name: EFAULT");
+    errno = 0;
+    check(shm_unlink(SHM_ANON) != 0 && errno == EINVAL, "shm_unlink(SHM_ANON): EINVAL");
+    errno = 0;
+    check(memfd_create("clib", 2 /* MFD_ALLOW_SEALING */) < 0 && errno == EINVAL, "memfd_create asked for sealing: EINVAL");
+    char longname[251];
+    memset(longname, 'n', 250);
+    longname[250] = '\0';
+    errno = 0;
+    check(memfd_create(longname, 0) < 0 && errno == EINVAL, "memfd_create with a name over 249 bytes: EINVAL");
+    longname[249] = '\0';
+    int plain = memfd_create(longname, 0);
+    check(plain >= 0 && !(fcntl(plain, F_GETFD) & FD_CLOEXEC), "memfd_create with a 249-byte name, not close-on-exec");
+    if (plain >= 0)
+        close(plain);
+    int mfd = memfd_create("clib", MFD_CLOEXEC);
+    check(mfd >= 0 && (fcntl(mfd, F_GETFD) & FD_CLOEXEC), "memfd_create(MFD_CLOEXEC): close-on-exec");
+    if (mfd < 0)
+        return;
+    check(ftruncate(mfd, 100) == 0, "ftruncate sizes a memfd");
+    char *bytes = mmap(NULL, 100, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+    check(bytes != MAP_FAILED, "mmap of a memfd");
+    if (bytes != MAP_FAILED) {
+        bytes[99] = 'z';
+        char *privately = mmap(NULL, 100, PROT_READ | PROT_WRITE, MAP_PRIVATE, mfd, 0);
+        check(privately != MAP_FAILED && privately[99] == 'z', "mmap MAP_PRIVATE of a memfd: a copy of its bytes");
+        if (privately != MAP_FAILED) {
+            privately[99] = 'y';
+            check(bytes[99] == 'z', "a write to the private copy of a memfd is not shared");
+            munmap(privately, 100);
+        }
+        munmap(bytes, 100);
+    }
+    close(mfd);
+}
+
 /* `clib share-child PATH`: maps the file shared, writable, writes "from
  * the child" at byte 100 and ends - without msync or munmap: what it
  * wrote must reach the file all the same (j79-shared-1). */
@@ -8053,6 +8150,16 @@ int main(int argc, char **argv)
         printf("clib pairs: %d checks, %d failed\n", checks, failures);
         return failures != 0;
     }
+    /* webkit-1: the shared memory checks alone (tools/clib-part-test.sh). */
+    if (argc > 1 && strcmp(argv[1], "shm") == 0) {
+        shared_memory();
+        unnamed_shared_memory();
+        if (failures == 0)
+            printf("shm: %d checks, all passed\n", checks);
+        else
+            printf("shm: %d of %d checks failed\n", failures, checks);
+        return failures != 0;
+    }
     /* eintr-1: the EINTR checks alone (tools/eintr-test.sh). */
     if (argc > 1 && strcmp(argv[1], "eintr") == 0) {
         interrupted_calls();
@@ -8117,6 +8224,7 @@ int main(int argc, char **argv)
     shared_readers();
     big_records();
     shared_memory();
+    unnamed_shared_memory();
     shared_mappings();
     for_lldb();
     vector_registers();

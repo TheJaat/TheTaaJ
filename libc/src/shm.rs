@@ -29,6 +29,23 @@
 //!   - mode is kept as given (no umask), and never checked: the channel
 //!     is the permission;
 //!   - 256 names at most in all (ENFILE past them), and 64 MiB.
+//!
+//! **Objects with no name** (webkit-1): `shm_open(SHM_ANON, O_RDWR, mode)`
+//! (FreeBSD's; close-on-exec, as POSIX says of shm_open) and
+//! `memfd_create(name, flags)` (Linux's) give an object of this
+//! program's own, made by the kernel when it is sized - no file service
+//! is asked, so a program with no files has them. Its size is set once
+//! (`ftruncate`; the object is made then, at that size, up to
+//! abi::MEMORY_MAX as the program's memory allows - not the file
+//! service's 64 MiB, and no name counts against its 256), mmap maps it
+//! from its start, and it lives as long as a descriptor or a mapping of
+//! it. `memfd_create`'s name is only checked (Linux keeps it for /proc);
+//! MFD_CLOEXEC is the only flag - sealing (MFD_ALLOW_SEALING) is not
+//! offered: EINVAL. As for a named object, read and write are EBADF and
+//! lseek ESPIPE: it is mapped, not written. It does not leave this
+//! program yet: posix_spawn does not hand it on, and descriptors do not
+//! go over sockets (SCM_RIGHTS) - WebKit's use, which webkit-1 adds
+//! next.
 
 use alloc::string::String;
 use core::ffi::{c_char, c_int, CStr};
@@ -47,9 +64,28 @@ const O_RDWR: c_int = 2;
 const O_CREAT: c_int = 0o100;
 const O_EXCL: c_int = 0o200;
 
+/// `SHM_ANON` as sys/mman.h says it: FreeBSD's `(char *)1`.
+const SHM_ANON: usize = 1;
+/// memfd_create's flags (Linux's numbers).
+const MFD_CLOEXEC: u32 = 1;
+/// The longest name memfd_create takes, as Linux: 249 bytes ("memfd:"
+/// and the name fit NAME_MAX).
+const MFD_NAME_MAX: usize = 249;
+
+/// The ids of objects with no name: from the top down (below u64::MAX,
+/// which is `(ino_t)-1`), so that one is never a file service's (which
+/// count up from 1) - fstat's st_ino tells two apart, and two
+/// descriptors of one object say one id.
+static NEXT_UNNAMED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX - 1);
+
+fn unnamed_id() -> u64 {
+    NEXT_UNNAMED.fetch_sub(1, core::sync::atomic::Ordering::Relaxed)
+}
+
 /// What a descriptor shm_open gave stands for, shared with its `dup`s.
 pub(crate) struct ShmObject {
-    /// The name in /shm, without the '/'.
+    /// The name in /shm, without the '/'; empty for an object with no
+    /// name (SHM_ANON, memfd_create), which no file service knows.
     pub(crate) name: String,
     /// Opened O_RDWR.
     pub(crate) writes: bool,
@@ -117,6 +153,12 @@ pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: u32) 
         O_RDWR => true,
         _ => return fail(EINVAL),
     };
+    if name as usize == SHM_ANON {
+        // FreeBSD: an object nobody else can open is only of use to
+        // write - O_RDONLY is EINVAL. O_CREAT and O_EXCL change nothing;
+        // close-on-exec, as POSIX and FreeBSD give shm_open's.
+        return if writes { unnamed(mode, true) } else { fail(EINVAL) };
+    }
     let name = match name_of(name) {
         Ok(name) => name,
         Err(code) => return fail(code),
@@ -149,6 +191,43 @@ pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: u32) 
     })
 }
 
+/// A descriptor for a new object with no name, not sized yet; EMFILE
+/// with the table full.
+fn unnamed(mode: u32, cloexec: bool) -> c_int {
+    let open = Open::Shm(shared(ShmObject { name: String::new(), writes: true, id: unnamed_id(), object: None, size: 0, mode: mode & 0o7777 }));
+    with(|state| match state.free_slot() {
+        Some(slot) => {
+            state.table[slot] = Some(open);
+            state.set_cloexec(slot, cloexec);
+            slot as c_int
+        }
+        None => fail(EMFILE),
+    })
+}
+
+/// `memfd_create(name, flags)` (Linux's): a descriptor for a new object
+/// with no name, read and written, sized by ftruncate - as
+/// shm_open(SHM_ANON), but close-on-exec only with MFD_CLOEXEC. `name`
+/// null is EFAULT (Linux's), over 249 bytes EINVAL; `flags` MFD_CLOEXEC
+/// or none (EINVAL otherwise: no sealing, no huge pages).
+///
+/// # Safety
+/// `name` is null or a string ending in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn memfd_create(name: *const c_char, flags: u32) -> c_int {
+    if name.is_null() {
+        return fail(EFAULT);
+    }
+    if flags & !MFD_CLOEXEC != 0 {
+        return fail(EINVAL);
+    }
+    // SAFETY: the caller's string, ending in a zero byte (checked not null).
+    if unsafe { CStr::from_ptr(name) }.to_bytes().len() > MFD_NAME_MAX {
+        return fail(EINVAL);
+    }
+    unnamed(0o600, flags & MFD_CLOEXEC != 0)
+}
+
 /// `shm_unlink(name)`: the name gone; every descriptor and mapping of
 /// the object keeps it.
 ///
@@ -156,6 +235,10 @@ pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: u32) 
 /// `name` is null or a string ending in a zero byte.
 #[no_mangle]
 pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
+    // SHM_ANON is no name to remove (and no string to read).
+    if name as usize == SHM_ANON {
+        return fail(EINVAL);
+    }
     let result = name_of(name).and_then(|name| files().and_then(|files| files.shm_unlink(&name).map_err(shm_reason)));
     match result {
         Ok(()) => 0,
@@ -171,6 +254,10 @@ pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
 fn object(shm: &mut ShmObject) -> Result<Handle, c_int> {
     if let Some(object) = shm.object {
         return Ok(object);
+    }
+    // One with no name has its object from its ftruncate only.
+    if shm.name.is_empty() {
+        return Err(ENXIO);
     }
     let files = files()?;
     let opened = match files.shm_open(&shm.name, if shm.writes { SHM_WRITE } else { 0 }, 0) {
@@ -202,6 +289,20 @@ pub(crate) fn truncate(shm: &Shared<ShmObject>, length: u64) -> c_int {
     // Asking for none is asking for nothing.
     if length == 0 {
         return 0;
+    }
+    if shm.name.is_empty() {
+        // The kernel makes it, zeroed, at once. Past the largest object
+        // (abi::MEMORY_MAX) is EINVAL; past the program's memory, ENOMEM.
+        return match taaj::memory_create(length) {
+            Ok(object) => {
+                shm.object = Some(object);
+                shm.size = length;
+                0
+            }
+            Err(taaj::Error::InvalidArgument) => fail(EINVAL),
+            Err(taaj::Error::TooManyHandles) => fail(EMFILE),
+            Err(_) => fail(ENOMEM),
+        };
     }
     let made = files().and_then(|files| {
         files.shm_size(&shm.name, shm.id, length).map_err(|error| match error {

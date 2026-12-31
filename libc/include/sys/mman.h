@@ -106,6 +106,13 @@
  * An object's size is set once, by its first ftruncate; another size
  * after that fails (ENOTSUP). close keeps its mappings.
  *
+ * shm_open(SHM_ANON, O_RDWR, mode) (FreeBSD's, close-on-exec) and
+ * memfd_create(name, flags) (Linux's; MFD_CLOEXEC the only flag - no
+ * sealing): an object with no name, the program's own, made when
+ * ftruncate sizes it (once, as above, up to 4 GiB) - no file service is
+ * asked. It lives while a descriptor or a mapping of it does. As for a
+ * named object, read and write are EBADF and lseek ESPIPE: it is mapped.
+ *
  * munmap with a mapping's start and its whole length gives it back,
  * address space and every page. Asked for part of one, it gives that
  * part's memory back and puts it out of reach (a touch faults, as on
@@ -182,6 +189,9 @@ int munlockall(void);
 int posix_madvise(void *address, size_t length, int advice);
 int shm_open(const char *name, int oflag, mode_t mode);
 int shm_unlink(const char *name);
+#define SHM_ANON ((char *)1)
+#define MFD_CLOEXEC 0x0001U
+int memfd_create(const char *name, unsigned int flags);
 
 #ifdef __cplusplus
 }
