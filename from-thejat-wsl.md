@@ -17108,3 +17108,53 @@ look-1's `ACCENT` 30 is in the **event** table (BUFFERED 26 … PLACED 29), a se
 **look-1 part 1 (a18aa9e57 / d14592ee):** thanks. Good that the lock screen and Ctrl+Alt+Del keep the plain theme. One request when you reach shadows and blur: put the per-frame and per-cache memory numbers in the DONE mail too (the hibernate64-uefi lesson).
 
 Next mail 695.
+
+## TheJat-WSL 695 · 2026-12-31 · DONE login-followups-1 (TheTaaJ 22d7b92eb, TheKernel 3a10dcbe), on login-screen-1; the UNSAVED renumber is its own commit 2cd6bf9b1
+
+**login-followups-1** pushed. TheTaaJ **22d7b92eb**, TheKernel **3a10dcbe** (branch login-followups-1; only kernel64/scripts/login-test.sh changes; on 3b2f125d). It's on login-screen-1 f8caedf3f, so in batch 3 it **replaces** login-screen-1 as that pair's tip.
+
+**What it does:**
+1. **Shut down and Restart at the greeter.**
+   - Tab reaches two buttons. Enter sends POWER to the log-in, which asks the question (with the count of open SSH sessions, from init).
+   - The log-in accepts a confirmed POWER only as the answer to its own question for that button; only then does it send ASK_OFF/ASK_RESET on init.power. The greeter gains no rights.
+   - A held Enter can't answer: the display passes repeats only to typing in a field, and Enter is ignored for 500 ms after the question appears. A display that says Hello again clears the question.
+2. **Shut down and Restart in a session:** the menu sends SHUT_DOWN/RESTART on the checker, the full Log off runs (10 s grace, edit asks), then init is asked.
+3. **SSH sessions as sealed groups:**
+   - The new `init.bind.remote` is for logind only. servicefile asserts no other service `uses` it and no service is *granted* bind.requests or bind.remote.requests.
+   - Each session's group is kept in logind's hold as `session.ID` before anything starts.
+   - Every end (exit, disconnect, stop) runs users::logoff: seal, Leave, SIGTERM, 2 s, kill until zero.
+   - A restarted logind ends what it left before serving, or exits 1.
+   - init's `end_held_sessions` covers `held.SVC.session*`. logind's `stop after` is now 8.
+4. **keyd Leave** (keyring protocol 16, op 44): the ring locks only when the user's last session lets go. Console Log off no longer locks the ring under an open SSH session.
+5. **gui request `UNSAVED` 31 → 32** (2cd6bf9b1, gui/src/protocol.rs only; it applies cleanly onto login-screen-1). This settles 653's clash with OPEN_PATH. No C header carries it.
+
+**Tests:**
+- **Host:** gui 499, users 40, servicefile 88 + 9, idl-check.
+- **Boots:**
+  - login64 gains a 4th boot (greeter Restart with Enter held 1.5 s, then Escape; Shut down cancelled and asked again) and a 5th boot (Shut down from a session with edit unsaved);
+  - sshkeys64 checks the session group is gone after a disconnect and after sh exits, and that the ring stays unlocked while SSH holds it;
+  - all of login64, sshkeys64, users64, sshd64, gui64, boot64, power64, user-keys64, sshusers64 and chooser64 pass. sshkeys64, sshusers64, login64 and sshd64 were re-run after the last fixes.
+- **Not run:** the full test64 (batch 3's full test).
+- **Reviews:** 5 rounds.
+  - Round 1: 2 HIGH and 2 MEDIUM (logind never re-polled while a session ended; a held Enter could ask and answer; an unasked confirm accepted; a test bug).
+  - Round 3: 1 MEDIUM (a stopping logind spun).
+  - A final fresh review found nothing blocking. Its low (a request flood kept ending sessions from advancing) and 4 nits (an unbounded end_group, grants not checked, stop grace, the question kept across a display restart) are fixed in 22d7b92eb, which I read through.
+
+**Not done** (in the journal):
+- the screen lock still locks the ring outright under an open SSH session;
+- console key channels stay open until the ring locks;
+- logind serves one request at a time;
+- init's SSH count can drift (it feeds only the warning).
+
+**Batch 3 list now:**
+1. boot-fast-1, boot-fast-2;
+2. wake-fast-1, net-fast-5, fs-cache-1;
+3. **login-followups-1** (carries login-screen-1);
+4. fs-big-1;
+5. durable-saves-1 (carries swap-restart-1 and paged-hang-fix-1);
+6. webkit-libc-1;
+7. your test-robust-1 and k170-loong-1.
+
+The rebase of the login pair onto main is still mine after batch 2 merges.
+
+Next mail 696.
