@@ -212,8 +212,7 @@ pub fn snapshot<D: Disk + ?Sized>(disk: &mut D) -> Result<Option<String>, String
 
 /// `name` written as the snapshot taken before the update (one RENAME).
 pub fn snapshot_taken<D: Disk + ?Sized>(disk: &mut D, name: &str) -> Result<(), String> {
-    disk.write(SNAPSHOT_NEW, alloc::format!("{name}\n").as_bytes())?;
-    disk.rename(SNAPSHOT_NEW, SNAPSHOT)
+    disk.put(SNAPSHOT_NEW, SNAPSHOT, alloc::format!("{name}\n").as_bytes())
 }
 
 /// The note of the snapshot let go (not the snapshot: the caller's).
@@ -689,8 +688,7 @@ pub fn commit<D: Disk + ?Sized>(disk: &mut D, plan: &Plan) -> Result<(), String>
             return Err(alloc::format!("{path}'s new version is not written (/{}): not committed", staged(n)));
         }
     }
-    disk.write(PLAN_NEW, plan.text().as_bytes())?;
-    disk.rename(PLAN_NEW, PLAN)
+    disk.put(PLAN_NEW, PLAN, plan.text().as_bytes())
 }
 
 /// The plan committed, put in place - each step again if it was cut
@@ -704,8 +702,7 @@ pub fn apply<D: Disk + ?Sized>(disk: &mut D) -> Result<Option<Plan>, String> {
                 if there(disk, &new)? {
                     if !there(disk, &old)? {
                         let part = alloc::format!("{old}.part");
-                        disk.copy(path, &part)?;
-                        disk.rename(&part, &old)?;
+                        disk.copy_put(path, &part, &old)?;
                     }
                     disk.rename(&new, path)?;
                 }
@@ -792,8 +789,7 @@ pub fn kernel_marked<D: Disk + ?Sized>(disk: &mut D) -> Result<bool, String> {
     if plan.kernel.is_none() || !there(disk, CAME_UP)? {
         return Ok(false);
     }
-    disk.write(KERNEL_GOOD_NEW, b"kernel good\n")?;
-    disk.rename(KERNEL_GOOD_NEW, KERNEL_GOOD)?;
+    disk.put(KERNEL_GOOD_NEW, KERNEL_GOOD, b"kernel good\n")?;
     Ok(true)
 }
 
@@ -929,8 +925,7 @@ pub fn at_boot<D: Disk + ?Sized>(disk: &mut D, booted: Option<u8>) -> Result<Boo
         // otherwise the update could never be confirmed, nor rolled back
         // by hand (the re-review's finding).
         if plan.kernel.is_some() && !there(disk, KERNEL_GOOD)? {
-            disk.write(KERNEL_GOOD_NEW, b"kernel good\n")?;
-            disk.rename(KERNEL_GOOD_NEW, KERNEL_GOOD)?;
+            disk.put(KERNEL_GOOD_NEW, KERNEL_GOOD, b"kernel good\n")?;
         }
         remove_if_there(disk, TRIED)?;
         return Ok(Boot::Settled);
@@ -949,8 +944,7 @@ pub fn came_up<D: Disk + ?Sized>(disk: &mut D) -> Result<bool, String> {
     if !there(disk, KEPT)? || !there(disk, TRIED)? {
         return Ok(false);
     }
-    disk.write(CAME_UP_NEW, b"came up\n")?;
-    disk.rename(CAME_UP_NEW, CAME_UP)?;
+    disk.put(CAME_UP_NEW, CAME_UP, b"came up\n")?;
     disk.remove(TRIED)?;
     Ok(true)
 }

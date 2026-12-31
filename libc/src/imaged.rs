@@ -67,8 +67,20 @@ pub const NOT_NOW: u32 = 3;
 /// A PT_DYNAMIC that is not wholly in the file counts as dynamic: imaged
 /// then says what is wrong with it.
 pub fn dynamic(file: &[u8]) -> Option<bool> {
+    dynamic_by(file, |offset, size| needs_a_library(file, offset, size))
+}
+
+/// `dynamic`, for a reader that has only the file's first bytes in
+/// `head` (init's build-code check, durable-saves-1: read with a
+/// deadline, never mapped): the ELF header and the program headers are
+/// read from `head` (None if they are not wholly in it), and whether a
+/// PT_DYNAMIC at `offset`, `size` bytes, names a library is `needs`'s -
+/// `needs_a_library` on the whole file for `dynamic`, so the two cannot
+/// differ.
+pub fn dynamic_by(head: &[u8], mut needs: impl FnMut(u64, u64) -> bool) -> Option<bool> {
     const PT_DYNAMIC: u32 = 2;
     const PT_INTERP: u32 = 3;
+    let file = head;
     if file.len() < 64 || file[..4] != *b"\x7fELF" || file[4] != 2 || file[5] != 1 {
         return None;
     }
@@ -91,7 +103,7 @@ pub fn dynamic(file: &[u8]) -> Option<bool> {
         let kind = u32::from_le_bytes(file[header..header + 4].try_into().ok()?);
         let offset = u64::from_le_bytes(file[header + 8..header + 16].try_into().ok()?);
         let file_size = u64::from_le_bytes(file[header + 32..header + 40].try_into().ok()?);
-        if kind == PT_INTERP || (kind == PT_DYNAMIC && needs_a_library(file, offset, file_size)) {
+        if kind == PT_INTERP || (kind == PT_DYNAMIC && needs(offset, file_size)) {
             return Some(true);
         }
     }
@@ -101,12 +113,18 @@ pub fn dynamic(file: &[u8]) -> Option<bool> {
 /// Whether the dynamic section at `offset`, `size` bytes of it, names a
 /// library - or cannot be read, being past the end of the file.
 fn needs_a_library(file: &[u8], offset: u64, size: u64) -> bool {
-    const DT_NULL: u64 = 0;
-    const DT_NEEDED: u64 = 1;
     let section = usize::try_from(offset).ok().zip(usize::try_from(size).ok());
     let Some(entries) = section.and_then(|(at, size)| file.get(at..at.checked_add(size)?)) else {
         return size > 0;
     };
+    names_a_library(entries)
+}
+
+/// Whether a dynamic section's `entries` name a library (DT_NEEDED
+/// before DT_NULL).
+pub fn names_a_library(entries: &[u8]) -> bool {
+    const DT_NULL: u64 = 0;
+    const DT_NEEDED: u64 = 1;
     // Each entry is a tag and a value, 8 bytes each; DT_NULL ends them.
     entries
         .chunks_exact(16)
@@ -815,7 +833,14 @@ pub trait Ask {
 /// A static program, or one that is no ELF file libc can read, asks
 /// nothing: the file goes to init as it always has.
 pub fn decide<'a, A: Ask>(asker: &mut A, file: &[u8], path: &str, reason: &'a mut [u8; REASON_MAX]) -> Start<'a, A::Handle> {
-    if dynamic(file) != Some(true) {
+    decide_linked(asker, dynamic(file), path, reason)
+}
+
+/// `decide`, with what `dynamic` says of the file already known
+/// (`linked`): init's build-code check, which reads the file's first
+/// bytes with a deadline and never has it whole (durable-saves-1).
+pub fn decide_linked<'a, A: Ask>(asker: &mut A, linked: Option<bool>, path: &str, reason: &'a mut [u8; REASON_MAX]) -> Start<'a, A::Handle> {
+    if linked != Some(true) {
         return Start::File;
     }
     let mut request = [0u8; 7 + PATH_MAX];
@@ -1242,6 +1267,32 @@ mod tests {
         // Cut short: not known, so imaged is asked, and says why.
         let cut = with_dynamic(&pie);
         assert_eq!(dynamic(&cut[..cut.len() - 1]), Some(true));
+    }
+
+    /// init's build-code check (durable-saves-1): the headers from the
+    /// file's first bytes, the dynamic section read apart - the same
+    /// answers as `dynamic` on the whole file, and the section asked
+    /// for where the header says it is.
+    #[test]
+    fn the_headers_and_the_section_read_apart_say_what_the_whole_file_says() {
+        let pie = [(0x6fff_fffb, 0x0800_0001), (21, 0), (7, 0x40_6b88), (8, 816), (0, 0), (1, 5)];
+        for file in [with_dynamic(&pie), with_dynamic(&[(7, 1), (1, 5), (0, 0)]), elf(&[(1, 0x1000), (3, 0x20)]), elf(&[(1, 0x1000)]), elf(&[])] {
+            let headers = (64 + 56 * usize::from(u16::from_le_bytes([file[56], file[57]]))).min(file.len());
+            let mut asked = Vec::new();
+            let apart = dynamic_by(&file[..headers], |offset, size| {
+                asked.push((offset, size));
+                let (at, size) = (offset as usize, size as usize);
+                names_a_library(&file[at..at + size])
+            });
+            assert_eq!(apart, dynamic(&file), "{file:?}");
+            for (offset, size) in asked {
+                assert!(offset as usize >= headers && offset as usize + size as usize <= file.len(), "the section where it is");
+            }
+        }
+        // Headers not wholly in what was read: not known.
+        let file = with_dynamic(&pie);
+        assert_eq!(dynamic_by(&file[..64 + 55], |_, _| panic!("not asked")), None);
+        assert!(!names_a_library(&[]) && names_a_library(&[1, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]));
     }
 
     #[test]

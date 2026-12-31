@@ -270,10 +270,9 @@ impl Paint {
         let bytes = self.encode();
         // Beside it first, then renamed over it in one step: a crash at
         // any point leaves either the old picture or the new one under
-        // FILE, never neither. That holds because (a) every write is
-        // committed - the disk's cache flushed - before the file service
-        // answers it (libc's fsync says so: there is nothing left to
-        // flush), and (b) TaajFS's rename replaces a file by a file in one
+        // FILE, never neither. That holds because (a) the rename commits
+        // the writes the file service holds with it (write-batch-1), and
+        // (b) TaajFS's rename replaces a file by a file in one
         // commit (Volume::rename; tests `a_rename_replaces_what_unix_lets_it`
         // and the file server's `a_rename_replaces_a_file_on_a_disk`). FAT
         // and /tmp replace too, though FAT promises nothing across a
@@ -285,14 +284,13 @@ impl Paint {
         // would leave a plain file where the link was - and the old
         // file's mode and attributes put on the new one before the
         // rename. A failed step removes FILE.saving.
+        //
+        // And across a restart of the file service (durable-saves-1,
+        // `Files::save_beside`): FILE.saving is synced and renamed only if
+        // no service between lost its writes - a restart never renames a
+        // short picture over FILE - and "saved" means it is on the disk.
         let mut beside = files;
-        let done = save::place(&mut beside, &self.name).and_then(|place| match files.write(&place.saving, &bytes) {
-            Ok(_) => save::put_in_place(&mut beside, &place),
-            Err(error) => {
-                save::give_up(&mut beside, &place);
-                Err(error)
-            }
-        });
+        let done = save::place(&mut beside, &self.name).and_then(|place| files.save_beside(&place, || files.write(&place.saving, &bytes).map(|_| ())));
         match done {
             Ok(()) => {
                 self.canvas.saved();

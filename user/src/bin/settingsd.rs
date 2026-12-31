@@ -38,19 +38,16 @@ const NEW_FILE: &str = "etc/settings.new";
 /// The settings written whole or not at all (term-13): to NEW_FILE,
 /// then renamed over FILE - a rename replaces a file in one commit
 /// (TaajFS's, as POSIX's) - so a crash or a full disk mid-write leaves
-/// the settings as they were, never half of them. A NEW_FILE left by
-/// such a crash is written over the next time.
+/// the settings as they were, never half of them. And across a restart
+/// of the file service (durable-saves-1, `Files::save_whole`): NEW_FILE
+/// is synced and renamed only if no service between lost its writes, so
+/// a restart never renames a short copy over the settings; Ok means the
+/// new settings are on the disk. A NEW_FILE left by a crash is written
+/// over the next time.
 fn save(files: &Files, text: &[u8]) -> Result<(), &'static str> {
-    match files.write(NEW_FILE, text) {
-        Ok(written) if written == text.len() as u64 => {}
-        _ => {
-            let _ = files.remove(NEW_FILE);
-            return Err("the new copy was not written");
-        }
-    }
-    files.rename(NEW_FILE, FILE).map_err(|_| {
-        let _ = files.remove(NEW_FILE);
-        "the new copy could not replace it"
+    files.save_whole(FILE, NEW_FILE, text).map_err(|error| match error {
+        taaj::files::FileError::Refused(fileserver::protocol::Status::DiskError) => "the new copy could not be kept on the disk",
+        _ => "the new copy was not written, or could not replace it",
     })
 }
 

@@ -67,6 +67,22 @@ pub trait Disk {
         let bytes = self.read(from)?.ok_or_else(|| alloc::format!("/{from} is not there to be copied"))?;
         self.write(to, &bytes)
     }
+    /// `bytes` put in place at `path`: written whole under `new` (beside
+    /// it), then RENAMEd over `path` - the old file or the new one, never
+    /// a part. A disk that can make it durable across a restart of its
+    /// file service does (pkgdisk's, through `Files::durably_renamed`,
+    /// durable-saves-1): `new` synced, and renamed only if no service
+    /// between lost its writes.
+    fn put(&mut self, new: &str, path: &str, bytes: &[u8]) -> Result<(), String> {
+        self.write(new, bytes)?;
+        self.rename(new, path)
+    }
+    /// `from` copied whole to `part`, then RENAMEd to `to`: `put`, for a
+    /// copy.
+    fn copy_put(&mut self, from: &str, part: &str, to: &str) -> Result<(), String> {
+        self.copy(from, part)?;
+        self.rename(part, to)
+    }
 }
 
 /// The list at `path`: None if there is no file.
@@ -90,11 +106,9 @@ pub fn switch<D: Disk + ?Sized>(disk: &mut D, new: &Active, keep: bool) -> Resul
     }
     if keep && disk.read(PREVIOUS)?.is_none() {
         let old = read(disk, LIST)?.unwrap_or_default();
-        disk.write(PREVIOUS_NEW, old.text().as_bytes())?;
-        disk.rename(PREVIOUS_NEW, PREVIOUS)?;
+        disk.put(PREVIOUS_NEW, PREVIOUS, old.text().as_bytes())?;
     }
-    disk.write(LIST_NEW, new.text().as_bytes())?;
-    disk.rename(LIST_NEW, LIST)
+    disk.put(LIST_NEW, LIST, new.text().as_bytes())
 }
 
 /// The set kept put back in use. Returns it.
@@ -225,8 +239,7 @@ pub fn came_up<D: Disk + ?Sized>(disk: &mut D) -> Result<bool, String> {
         return Ok(false);
     }
     let Some(tried) = disk.read(TRIED)? else { return Ok(false) };
-    disk.write(CAME_UP_NEW, &tried)?;
-    disk.rename(CAME_UP_NEW, CAME_UP)?;
+    disk.put(CAME_UP_NEW, CAME_UP, &tried)?;
     disk.remove(TRIED)?;
     Ok(true)
 }

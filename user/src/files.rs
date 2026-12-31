@@ -1593,12 +1593,76 @@ impl Files {
     /// not `append`. A service from before says no epoch, and this is
     /// `write` then `sync`, as before.
     pub fn durably<T>(&self, path: &str, write: impl FnMut() -> Result<T, FileError>) -> Result<T, FileError> {
-        // `path` resolved from the root, and its directory asked by a path
-        // from the root too ("" the root itself).
+        let directory = self.directory_of(path);
+        fileserver::writeback::durably(|| self.sync_epoch(&directory), write, |error| matches!(error, FileError::Unreachable(_)), FileError::Refused(Status::DiskError))
+    }
+
+    /// A write-then-rename save of `path`, durable across a restart of the
+    /// file service (durable-saves-1, `fileserver::writeback::
+    /// durably_renamed`): `write` makes the temporary file whole (from
+    /// empty: it may be made again), `rename` puts it over `path`. The
+    /// temporary file is synced, and renamed only if no service between
+    /// lost writes, so `path` is always the old whole file or the new
+    /// whole one; Ok means the new one is on the disk. The temporary file
+    /// must be in `path`'s directory. On an error the caller removes it,
+    /// as before.
+    pub fn durably_renamed<T>(&self, path: &str, write: impl FnMut() -> Result<T, FileError>, rename: impl FnMut() -> Result<(), FileError>) -> Result<T, FileError> {
+        let directory = self.directory_of(path);
+        fileserver::writeback::durably_renamed(|| self.sync_epoch(&directory), write, rename, |error| matches!(error, FileError::Unreachable(_)), FileError::Refused(Status::DiskError))
+    }
+
+    /// `bytes` as the whole of `path`, through `temporary` beside it
+    /// (`durably_renamed`): written, all of it - a short write is
+    /// TooBig - then renamed over `path`. The temporary file is removed
+    /// if the save fails.
+    pub fn save_whole(&self, path: &str, temporary: &str, bytes: &[u8]) -> Result<(), FileError> {
+        let saved = self.durably_renamed(
+            path,
+            || match self.write(temporary, bytes)? {
+                written if written == bytes.len() as u64 => Ok(()),
+                _ => Err(FileError::Refused(Status::TooBig)),
+            },
+            || self.rename(temporary, path),
+        );
+        if saved.is_err() {
+            let _ = self.remove(temporary);
+        }
+        saved
+    }
+
+    /// A save beside a file (`fileserver::save`: edit's and paint's
+    /// Ctrl+S), durable across a restart of the file service
+    /// (`durably_renamed`): `write` makes `place.saving` whole, the old
+    /// file's mode and attributes are put on it (`save::carry_over`), and
+    /// it is renamed over `place.target`. If the save fails, the `.saving`
+    /// file is removed and the target is the old whole file - or, if the
+    /// last try's rename was made before its epoch moved, the new one.
+    pub fn save_beside<T>(&self, place: &fileserver::save::Place, mut write: impl FnMut() -> Result<T, FileError>) -> Result<T, FileError> {
+        let mut beside = self;
+        let saved = self.durably_renamed(
+            &place.target,
+            || {
+                let done = write()?;
+                let mut beside = self;
+                fileserver::save::carry_over(&mut beside, place)?;
+                Ok(done)
+            },
+            || self.rename(&place.saving, &place.target),
+        );
+        if saved.is_err() {
+            fileserver::save::give_up(&mut beside, place);
+        }
+        saved
+    }
+
+    /// The directory `path` is in: `path` resolved from the root, and its
+    /// directory as a path from the root too ("/" the root itself) - what
+    /// `durably`'s and `durably_renamed`'s syncs ask.
+    fn directory_of(&self, path: &str) -> String {
         let whole = self.path(path);
         let mut directory = String::from("/");
         directory.push_str(whole.rsplit_once('/').map_or("", |(directory, _)| directory));
-        fileserver::writeback::durably(|| self.sync_epoch(&directory), write, |error| matches!(error, FileError::Unreachable(_)), FileError::Refused(Status::DiskError))
+        directory
     }
 
     /// `sync`, a symbolic link the path ends in followed (fs-bulk-1): the

@@ -576,14 +576,12 @@ impl Edit {
         // attributes put on the new one before the rename: the same three
         // calls as paint's save (fileserver::save, chooser-1's bug 7),
         // one copy of the logic. A failed step removes the .saving file.
+        // And across a restart of the file service (durable-saves-1,
+        // `Files::save_beside`): the .saving file is synced and renamed
+        // only if no service between lost its writes - never a short one
+        // over FILE - and "saved" means the new text is on the disk.
         let mut beside = files;
-        let done = save::place(&mut beside, &self.name).and_then(|place| match files.write(&place.saving, text.as_bytes()) {
-            Ok(size) => save::put_in_place(&mut beside, &place).map(|()| size),
-            Err(error) => {
-                save::give_up(&mut beside, &place);
-                Err(error)
-            }
-        });
+        let done = save::place(&mut beside, &self.name).and_then(|place| files.save_beside(&place, || files.write(&place.saving, text.as_bytes())));
         match done {
             Ok(size) => {
                 self.editor.saved();

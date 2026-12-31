@@ -565,18 +565,47 @@ impl Trust {
     }
 }
 
-/// The SHA-256 of the first `size` bytes of the sealed object `image`.
+/// The SHA-256 of the first `size` bytes of the sealed object `image`,
+/// read with MEMORY_READ and a deadline (durable-saves-1, as imaged reads
+/// a program: loader-safe-1), MEMORY_COPY_MAX at a time, each piece's
+/// deadline READ_STALL_NS from when it is asked - never mapped. A disk
+/// that stalls, a page its file service cannot give (a bad block) or an
+/// object a program pages itself is an error, never a wait without end
+/// or a fault that ends the checker (init's build-code check, the shell).
 fn digest(image: Handle, size: u64) -> Result<[u8; 32], &'static str> {
-    let length = usize::try_from(size).map_err(|_| "too big to check")?;
     if crate::memory_size(image).map_or(true, |have| have < size) {
         return Err("its image is smaller than the program");
     }
-    let at = crate::memory_map(image, false).map_err(|_| "its image could not be mapped to be checked")?;
-    // SAFETY: a read-only mapping of at least `size` bytes (checked
-    // above), of a sealed object nobody can write, unmapped below and
-    // not used after.
-    let bytes = unsafe { core::slice::from_raw_parts(at, length) };
-    let digest = crypto::sha2::sha256(bytes);
-    let _ = crate::memory_unmap(at);
-    Ok(digest)
+    let mut hash = crypto::sha2::Sha256::new();
+    let mut piece = alloc::vec![0u8; abi::MEMORY_COPY_MAX as usize];
+    let mut at = 0u64;
+    while at < size {
+        let n = (size - at).min(abi::MEMORY_COPY_MAX) as usize;
+        crate::memory_read_until(image, at, &mut piece[..n], read_deadline(crate::monotonic_ns())).map_err(|error| read_refusal(error))?;
+        hash.update(&piece[..n]);
+        at += n as u64;
+    }
+    Ok(hash.finish())
+}
+
+/// How long one piece of a program's file is waited for (imaged's
+/// COPY_STALL_NS): a disk that brings less than 128 KiB in 3 s has
+/// stopped.
+pub const READ_STALL_NS: u64 = 3_000_000_000;
+
+/// The deadline for a piece read at `now` (ns of `monotonic_ns`): never
+/// 0, MEMORY_READ's "no deadline".
+pub fn read_deadline(now: u64) -> u64 {
+    now.saturating_add(READ_STALL_NS).max(1)
+}
+
+/// Why a program's file could not be read, by MEMORY_READ's error.
+pub fn read_refusal(error: crate::Error) -> &'static str {
+    match error {
+        crate::Error::TimedOut => "its file did not come from its disk in time: the disk stopped answering",
+        crate::Error::BadAddress => "a page of its file could not be read from its disk (a bad block, or a damaged disk)",
+        crate::Error::WrongType => "its file is paged by a program, not a file service",
+        crate::Error::OutOfMemory => "no memory to read its file now",
+        _ => "its file could not be read",
+    }
 }

@@ -92,7 +92,7 @@ use gui::text::Key;
 use gui::toolkit::{text_height, TEXT_SCALE};
 use taaj::app::{App, AppEvent};
 use fileserver::save;
-use taaj::files::{open, Files, Kind};
+use taaj::files::{open, File, Files, Kind};
 use taaj::{Buffer, Handle};
 
 taaj::program!(main);
@@ -120,6 +120,10 @@ struct Saving {
     channel: Handle,
     path: String,
     place: save::Place,
+    /// The chooser's own handle to TARGET.saving - the same open file the
+    /// application was given a copy of and wrote through: synced before
+    /// the rename (durable-saves-1, `end_save`).
+    file: File,
 }
 
 /// A path as the log shows it, from the root.
@@ -359,15 +363,15 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
                 } else {
                     (files.open(&path, open::READ), None)
                 };
-                let handle = opened.and_then(|file| if file.kind() == Kind::File { file.share() } else { Err(taaj::files::FileError::Refused(taaj::files::Status::IsDirectory)) });
+                let handle = opened.and_then(|file| if file.kind() == Kind::File { file.share().map(|handle| (handle, file)) } else { Err(taaj::files::FileError::Refused(taaj::files::Status::IsDirectory)) });
                 match handle {
-                    Ok(handle) => {
+                    Ok((handle, file)) => {
                         // The folder last used: only a pick that was
                         // given (a failed one leaves it).
                         *last = String::from(chooser::parent(&path));
                         log!("choice {number}: picked {}", shown(&path));
                         answer(channel, Status::Picked, &name, Some(handle));
-                        return place.map(|place| Saving { number, channel, path, place });
+                        return place.map(|place| Saving { number, channel, path, place, file });
                     }
                     // Not opened (not readable, not writable, a link to
                     // nothing, a folder): said in the window, and the
@@ -391,9 +395,28 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
 /// A save's end: TARGET.saving put in place of TARGET only when kept -
 /// the old file's mode and attributes given to it first, then renamed
 /// over it (fileserver::save); otherwise removed.
+///
+/// Kept, it is synced first through the chooser's own handle to it
+/// (durable-saves-1): the application's writes went through a copy of
+/// that open file, so a file service that restarted and lost some of
+/// them owes it an error at its next sync (write-batch-1's errseq), and
+/// one that did not keep it closed its channel. Either way it is removed,
+/// not renamed: a restart never puts a short file over TARGET.
 fn end_save(files: &Files, saving: Saving, message: Option<&[u8]>) {
     let place = &saving.place;
-    match chooser::ending(message) {
+    let ending = match chooser::ending(message) {
+        Ending::Rename => match saving.file.sync() {
+            Ok(()) => Ending::Rename,
+            Err(error) => {
+                log!("choice {}: {} not saved: its writes could not be kept on the disk ({})", saving.number, shown(&saving.path), error.describe());
+                save::give_up(&mut &*files, place);
+                let _ = taaj::close(saving.channel);
+                return;
+            }
+        },
+        ending => ending,
+    };
+    match ending {
         Ending::Rename => match save::put_in_place(&mut &*files, place) {
             Ok(()) if place.target.trim_start_matches('/') == saving.path => log!("choice {}: {} saved", saving.number, shown(&saving.path)),
             Ok(()) => log!("choice {}: {} saved (through the link, to {})", saving.number, shown(&saving.path), shown(&place.target)),

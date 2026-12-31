@@ -116,8 +116,7 @@ pub fn write<D: Disk + ?Sized>(disk: &mut D, record: &Record) -> Result<(), Stri
     if !record.writable() {
         return Err(String::from("an update record with a value of more than one line"));
     }
-    disk.write(RECORD_NEW, record.text().as_bytes())?;
-    disk.rename(RECORD_NEW, RECORD)
+    disk.put(RECORD_NEW, RECORD, record.text().as_bytes())
 }
 
 /// The record removed, and a copy cut off before its RENAME.

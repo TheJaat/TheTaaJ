@@ -5680,6 +5680,13 @@ struct Carry {
 /// does not answer signs nothing.
 const TRUST_PATIENCE: u64 = 5 * TICKS_PER_SECOND;
 
+/// How much of a build-code start's file is read for its ELF header and
+/// program headers (durable-saves-1): they come first, in its first page.
+const CODE_HEAD_MAX: u64 = 64 * 1024;
+/// The largest dynamic section read to see whether it names a library;
+/// a larger one counts as dynamic, and imaged decides.
+const CODE_SECTION_MAX: u64 = 64 * 1024;
+
 /// A start that asked for build-code (abi::init::CARRY_CODE): `file` is
 /// the program's sealed file (never an image, which init could not check
 /// against /bin/signed). init's four checks (`imaged_decide::code_refusal`)
@@ -5700,7 +5707,7 @@ const TRUST_PATIENCE: u64 = 5 * TICKS_PER_SECOND;
 /// to pass on) if handed. Err: the reply, the start refused (imaged
 /// refused the program) - `file` let go of either way it is not started.
 fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bool) -> Result<(Handle, Option<Handle>), alloc::string::String> {
-    use imaged_decide::{code_arguments_refusal, code_refusal, decide, dynamic, object_fits, Answer, Ask, Escaped, Start, CARRIED_TO, CODE_NAME, PATIENCE_TICKS, REASON_MAX};
+    use imaged_decide::{code_arguments_refusal, code_refusal, decide_linked, object_fits, Answer, Ask, Escaped, Start, CARRIED_TO, CODE_NAME, PATIENCE_TICKS, REASON_MAX};
     let program = CARRIED_TO.iter().find(|&&(what, _)| what == CODE_NAME).map_or("", |&(_, to)| to);
     let asked = run.carries_code();
     // Started as the path whose signature is checked (the fourth
@@ -5722,19 +5729,60 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
     let fits = size.is_none_or(|size| object_fits(have, size, taaj::page_size()));
     let signed = fits && size.is_some_and(|size| matches!(taaj::signed::Trust::load(&files, "/").check(program, file, size), taaj::signed::Answer::Signed));
     let length = if fits { have } else { size.map_or(have, |size| size.min(have)) };
-    // Only what is in memory or a file service's clean pager gives
-    // (TRUSTED_PAGER, paged-hang-fix-1), as imaged maps it: a paged
-    // object the asker serves itself would leave this thread waiting on
-    // it for ever - refused, never touched.
-    let Ok(address) = taaj::memory_map_trusted(file) else {
+    // Read, never mapped (durable-saves-1, as imaged reads a program:
+    // loader-safe-1): MEMORY_READ with a deadline - TimedOut for a disk
+    // that stalls, BadAddress for a page its file service cannot give,
+    // WrongType for an object the asker pages itself - so a start whose
+    // file cannot be read is refused, never a carry thread stalled with
+    // its disk, nor init ended by a fault. The ELF header and program
+    // headers from its first CODE_HEAD_MAX bytes, a dynamic section the
+    // same way (`dynamic_by`), and the zero tail past the bytes hashed.
+    let refuse = |file: Handle, error: Error| {
         let _ = taaj::close(file);
-        return Err(alloc::format!("error: {} cannot be read", run.name));
+        Err(alloc::format!("error: {} cannot be read: {}", run.name, taaj::signed::read_refusal(error)))
     };
-    // SAFETY: a read-only mapping of `length` bytes at most of the
-    // object's, unmapped below after its last use.
-    let bytes = unsafe { core::slice::from_raw_parts(address, length as usize) };
-    let fits = fits && size.is_none_or(|size| bytes.get(size as usize..).is_some_and(|rest| rest.iter().all(|&byte| byte == 0)));
-    let linked = dynamic(bytes);
+    // (Nothing to read is Ok: MEMORY_READ takes no empty copy.)
+    let read = |at: u64, out: &mut [u8]| match out.is_empty() {
+        true => Ok(()),
+        false => taaj::memory_read_until(file, at, out, taaj::signed::read_deadline(taaj::monotonic_ns())),
+    };
+    let mut head = alloc::vec![0u8; length.min(CODE_HEAD_MAX) as usize];
+    if let Err(error) = read(0, &mut head) {
+        return refuse(file, error);
+    }
+    let fits = match size {
+        // `fits`: the object ends within the size's last page, so what is
+        // past the size is that page's rest at most.
+        Some(size) if fits => {
+            let mut tail = alloc::vec![0u8; (length - size) as usize];
+            if let Err(error) = read(size, &mut tail) {
+                return refuse(file, error);
+            }
+            tail.iter().all(|&byte| byte == 0)
+        }
+        Some(_) => false,
+        None => fits,
+    };
+    let mut unread = None;
+    let linked = imaged_decide::dynamic_by(&head, |offset, section| {
+        // Not wholly in the file: dynamic, as `dynamic` says (imaged then
+        // says what is wrong with it); too big to read here, too.
+        let inside = offset.checked_add(section).is_some_and(|end| end <= length);
+        if !inside || section > CODE_SECTION_MAX {
+            return section > 0;
+        }
+        let mut entries = alloc::vec![0u8; section as usize];
+        match read(offset, &mut entries) {
+            Ok(()) => imaged_decide::names_a_library(&entries),
+            Err(error) => {
+                unread = Some(error);
+                true
+            }
+        }
+    });
+    if let Some(error) = unread {
+        return refuse(file, error);
+    }
     let refusal = code_refusal(on_carried, asked, named, fits, signed, linked, code_arguments_refusal(abi::arguments::decode(run.parts().0)));
     // imaged asked on init's own channel to it, for this object.
     struct Imaged {
@@ -5795,8 +5843,7 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
     }
     let path = run.file.trim_start_matches('/');
     let mut reason = [0u8; REASON_MAX];
-    let start = decide(&mut Imaged { file, imaged: carry.imaged }, bytes, path, &mut reason);
-    let _ = taaj::memory_unmap(address.cast_mut());
+    let start = decide_linked(&mut Imaged { file, imaged: carry.imaged }, linked, path, &mut reason);
     let image = match start {
         Start::File => file,
         Start::Image(image) => {
@@ -6017,7 +6064,8 @@ const KEEP_PATIENCE: u64 = 2 * TICKS_PER_SECOND;
 /// /etc/init/enabled with `name` turned on or off (sshd-boot-1): read,
 /// changed (servicefile::enabled::with keeps every other line), written
 /// to a new file and renamed over the old - whole or not at all, as
-/// settingsd's settings. Why it could not be, if it could not.
+/// settingsd's settings, across a file service's restart too
+/// (`Files::save_whole`). Why it could not be, if it could not.
 fn keep_enabled(files: Handle, name: &str, on: bool) -> Result<(), alloc::string::String> {
     use servicefile::enabled::{with, DIRECTORY, FILE, NEW_FILE, SIZE_MAX};
     use taaj::files::{FileError, Files, Status};
@@ -6041,20 +6089,12 @@ fn keep_enabled(files: Handle, name: &str, on: bool) -> Result<(), alloc::string
     // /etc is there on any disk made by the tools; etc/init perhaps not.
     let _ = files.make_directory("etc");
     let _ = files.make_directory(DIRECTORY);
-    match files.write(NEW_FILE, new.as_bytes()) {
-        Ok(written) if written == new.len() as u64 => {}
-        Ok(_) => {
-            let _ = files.remove(NEW_FILE);
-            return Err(alloc::format!("/{NEW_FILE} was not written whole"));
-        }
-        Err(error) => {
-            let _ = files.remove(NEW_FILE);
-            return Err(alloc::format!("/{NEW_FILE} could not be written: {}", error.describe()));
-        }
-    }
-    files.rename(NEW_FILE, FILE).map_err(|error| {
-        let _ = files.remove(NEW_FILE);
-        alloc::format!("/{FILE} could not be replaced: {}", error.describe())
+    // Synced, and renamed only if no file service between lost its writes
+    // (durable-saves-1): a restart never renames a short copy over the
+    // list; Ok means the new list is on the disk.
+    files.save_whole(FILE, NEW_FILE, new.as_bytes()).map_err(|error| match error {
+        FileError::Refused(Status::TooBig) => alloc::format!("/{NEW_FILE} was not written whole"),
+        error => alloc::format!("/{FILE} could not be replaced: {}", error.describe()),
     })
 }
 

@@ -68,17 +68,23 @@ pub fn place<S: Beside>(files: &mut S, name: &str) -> Result<Place, S::Error> {
 /// file), then renamed over it. If any step fails, the `.saving` file is
 /// removed and the target is as it was.
 pub fn put_in_place<S: Beside>(files: &mut S, place: &Place) -> Result<(), S::Error> {
-    let done = (|| {
-        if let Some(mode) = files.mode(&place.target) {
-            files.set_mode(&place.saving, mode)?;
-            files.copy_attributes(&place.target, &place.saving)?;
-        }
-        files.rename(&place.saving, &place.target)
-    })();
+    let done = carry_over(files, place).and_then(|()| files.rename(&place.saving, &place.target));
     if done.is_err() {
         let _ = files.remove(&place.saving);
     }
     done
+}
+
+/// The old file's mode and attributes put on the `.saving` file, if
+/// there is an old file: `put_in_place`'s first step, and the end of a
+/// durable save's write (`taaj::files::Files::save_beside`,
+/// durable-saves-1), which renames only once the epoch says it may.
+pub fn carry_over<S: Beside>(files: &mut S, place: &Place) -> Result<(), S::Error> {
+    if let Some(mode) = files.mode(&place.target) {
+        files.set_mode(&place.saving, mode)?;
+        files.copy_attributes(&place.target, &place.saving)?;
+    }
+    Ok(())
 }
 
 /// Why `clear_stale` left the `.saving` name as it was: the save is

@@ -131,7 +131,7 @@ mod https;
 
 #[path = "common/pkgdisk.rs"]
 mod pkgdisk;
-use pkgdisk::{at_root, OnDisk};
+use pkgdisk::{at_root, Failed, OnDisk};
 
 taaj::program!(main);
 
@@ -187,28 +187,6 @@ fn needs_met(files: &Files, list: &Active, added: &[Header]) -> Result<(), Strin
             Err(alloc::format!("{} needs {}{wanted}{have}", why.package, why.needs))
         }
     }
-}
-
-/// `from` copied to `to`, a megabyte a request (as `cp` copies).
-fn copy(files: &Files, from: &str, to: &str) -> Result<(), String> {
-    files.write(to, &[]).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
-    let mut held: Vec<u8> = Vec::new();
-    let mut written: Result<u64, FileError> = Ok(0);
-    files
-        .read(from, |piece| {
-            if written.is_ok() {
-                held.extend_from_slice(piece);
-                if held.len() >= protocol::WRITE_FROM_MAX {
-                    written = files.append(to, &held);
-                    held.clear();
-                }
-            }
-        })
-        .map_err(|error| alloc::format!("{from}: {}", error.describe()))?;
-    if written.is_ok() && !held.is_empty() {
-        written = files.append(to, &held);
-    }
-    written.map(|_| ()).map_err(|error| alloc::format!("{to}: {}", error.describe()))
 }
 
 fn list(files: &Files) -> Result<(), String> {
@@ -277,8 +255,8 @@ fn add(files: &Files, paths: &[String], listed: Option<&[Listed]>, keep: bool) -
     for (path, header) in &added {
         let to = at_root(&active::file(&header.name, header.version));
         let part = alloc::format!("{to}.part");
-        copy(files, path, &part)?;
-        files.rename(&part, &to).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
+        // Renamed only once whole on the disk (durable-saves-1).
+        pkgdisk::put_copy(files, path, &part, &to)?;
     }
     put_in_use(files, &list, keep)?;
     for (_, header) in &added {
@@ -306,14 +284,18 @@ fn remove(files: &Files, names: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `bytes` as the whole of `path`: written beside it, then in its place.
+/// `bytes` as the whole of `path`: written beside it, then in its place
+/// - renamed only once whole on the disk, Ok only once `path` is, across
+/// a restart of the file service too (durable-saves-1, `pkgdisk::put_by`).
 fn put_whole(files: &Files, path: &str, bytes: &[u8]) -> Result<(), String> {
     let part = alloc::format!("{path}.part");
-    files.write(&part, &[]).map_err(|error| alloc::format!("{part}: {}", error.describe()))?;
-    for piece in bytes.chunks(protocol::WRITE_FROM_MAX) {
-        files.append(&part, piece).map_err(|error| alloc::format!("{part}: {}", error.describe()))?;
-    }
-    files.rename(&part, path).map_err(|error| alloc::format!("{path}: {}", error.describe()))
+    pkgdisk::put_by(files, &part, path, || {
+        files.write(&part, &[]).map_err(|error| Failed::At(part.clone(), error))?;
+        for piece in bytes.chunks(protocol::WRITE_FROM_MAX) {
+            files.append(&part, piece).map_err(|error| Failed::At(part.clone(), error))?;
+        }
+        Ok(())
+    })
 }
 
 /// A file of the machine's, read whole if it is at most `max` bytes.
@@ -751,21 +733,21 @@ fn make_directories(files: &Files, directory: &str) -> Result<(), String> {
 /// piece at a time: their SHA-256 must be the one its signed table
 /// says - the package is read again here, and could have changed since
 /// it was checked.
-fn copy_out(files: &Files, package: &str, file: &pkg::stream::File, to: &str) -> Result<(), String> {
-    let from = files.open(package, open::READ).map_err(|error| alloc::format!("{package}: {}", error.describe()))?;
-    files.write(to, &[]).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
+fn copy_out(files: &Files, package: &str, file: &pkg::stream::File, to: &str) -> Result<(), Failed> {
+    let from = files.open(package, open::READ).map_err(|error| Failed::At(String::from(package), error))?;
+    files.write(to, &[]).map_err(|error| Failed::At(String::from(to), error))?;
     let mut hash = crypto::sha2::Sha256::new();
     let mut piece = alloc::vec![0u8; protocol::WRITE_FROM_MAX.min(protocol::READ_MAX)];
     let mut done = 0u64;
     while done < file.size {
         let want = usize::try_from(file.size - done).map_or(piece.len(), |left| left.min(piece.len()));
-        packagefile::read_exactly(&from, file.offset + done, &mut piece[..want]).map_err(|why| alloc::format!("{package}: {why}"))?;
+        packagefile::read_exactly(&from, file.offset + done, &mut piece[..want]).map_err(|why| Failed::Why(alloc::format!("{package}: {why}")))?;
         hash.update(&piece[..want]);
-        files.append(to, &piece[..want]).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
+        files.append(to, &piece[..want]).map_err(|error| Failed::At(String::from(to), error))?;
         done += want as u64;
     }
     if hash.finish() != file.hash {
-        return Err(alloc::format!("{package}: {} changed since it was checked", file.path));
+        return Err(Failed::Why(alloc::format!("{package}: {} changed since it was checked", file.path)));
     }
     let _ = files.set_mode(to, u32::from(file.mode));
     Ok(())
@@ -1057,8 +1039,8 @@ fn stage_and_commit(files: &Files, plan: &system::Plan, fetched: &[Fetched]) -> 
             .iter()
             .find_map(|one| one.package.files.iter().find(|file| file.path == *path).map(|file| (one, file)))
             .ok_or_else(|| alloc::format!("no package has /{path}"))?;
-        copy_out(files, &one.path, file, &part)?;
-        files.rename(&part, &to).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
+        // Renamed only once whole on the disk (durable-saves-1).
+        pkgdisk::put_by(files, &part, &to, || copy_out(files, &one.path, file, &part))?;
     }
     system::commit(&mut OnDisk(files), plan)
 }

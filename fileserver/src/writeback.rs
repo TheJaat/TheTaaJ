@@ -435,6 +435,59 @@ pub fn durably<T, E>(mut probe: impl FnMut() -> Result<Option<u64>, E>, mut writ
     Err(last)
 }
 
+/// A write-then-rename save made durable across a restart of the file
+/// service (durable-saves-1): the temporary file written whole, then
+/// renamed over the target, so that the target is always the old whole
+/// file or the new whole one - never a short or empty one a restart left
+/// - and Ok means the new one is on the disk. Each try:
+///
+/// 1. `probe()` - everything held committed; its epoch.
+/// 2. `write()` - the temporary file, from empty (safe to repeat).
+/// 3. `probe()` - the temporary file committed. Another epoch: a service
+///    between lost answered writes, maybe these, and the rename is **not
+///    made** - the next service would rename whatever its disk has over
+///    the target. The try is spent, the whole save made again.
+/// 4. `rename()` - the temporary file, whole on the disk, over the target.
+/// 5. `probe()` - another epoch than step 1's: made again (the rename made
+///    or not, the target is whole either way).
+///
+/// The same epoch all three times: Ok, with what `write` said. An error
+/// `passing` says of (a request a restart cut off) is a try spent; at
+/// the last try it is returned. Any other error is returned at once (the
+/// caller removes the temporary file). After DURABLY_TRIES tries, `lost`.
+/// No epoch on any side (a service from before swap-restart-2, or one
+/// that commits each change as it answers): write, sync, rename, sync.
+pub fn durably_renamed<T, E>(
+    mut probe: impl FnMut() -> Result<Option<u64>, E>,
+    mut write: impl FnMut() -> Result<T, E>,
+    mut rename: impl FnMut() -> Result<(), E>,
+    passing: impl Fn(&E) -> bool,
+    lost: E,
+) -> Result<T, E> {
+    let mut last = lost;
+    for _ in 0..DURABLY_TRIES {
+        match renamed_once(&mut probe, &mut write, &mut rename) {
+            Ok(Some(done)) => return Ok(done),
+            Ok(None) => {}
+            Err(error) if passing(&error) => last = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last)
+}
+
+/// One try of `durably_renamed`: Some if it was made with one epoch
+/// throughout, None if the epoch moved (made again).
+fn renamed_once<T, E>(probe: &mut impl FnMut() -> Result<Option<u64>, E>, write: &mut impl FnMut() -> Result<T, E>, rename: &mut impl FnMut() -> Result<(), E>) -> Result<Option<T>, E> {
+    let before = probe()?;
+    let done = write()?;
+    if probe()? != before {
+        return Ok(None);
+    }
+    rename()?;
+    Ok((probe()? == before).then_some(done))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -739,5 +792,272 @@ mod tests {
         assert_eq!(held_node_id(&crate::held::node_name(9)), Some(9));
         assert_eq!(held_node_id("watch.42"), None);
         assert_eq!(held_node_id("node.x"), None);
+    }
+
+    /// How a file service ends under a save (durable-saves-1's model).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Ends {
+        /// Before the request: what was held lost, a new epoch.
+        Lost,
+        /// Before the request: its intent log makes all it held again.
+        Replayed,
+        /// Before the request, lost, and the next service has no epoch
+        /// it can keep (it commits each change as it answers).
+        Unkept,
+        /// The request cut off before it was served: lost, "gone".
+        CutBefore,
+        /// The request served, then the service lost what it held before
+        /// it answered: "gone".
+        CutAfter,
+    }
+
+    const OLD: &[u8] = b"old settings";
+    const NEW: &[u8] = b"the new settings, whole";
+    const TARGET: &str = "etc/settings";
+    const TEMPORARY: &str = "etc/settings.new";
+
+    #[derive(Clone, Debug)]
+    enum Held {
+        Empty(&'static str),
+        Append(&'static str, Vec<u8>),
+    }
+
+    /// File services one after another, by path, as the real one: a write
+    /// is held, answered before its commit; a STAT_SYNC commits all held
+    /// and says the epoch; a RENAME commits all held and itself at once.
+    struct SaveServices {
+        committed: alloc::collections::BTreeMap<&'static str, Vec<u8>>,
+        held: Vec<Held>,
+        epoch: Option<u64>,
+        next: u64,
+        calls: usize,
+        renames: usize,
+        ends: Vec<(usize, Ends)>,
+    }
+
+    impl SaveServices {
+        fn new(epoch: Option<u64>, ends: Vec<(usize, Ends)>) -> SaveServices {
+            let mut committed = alloc::collections::BTreeMap::new();
+            committed.insert(TARGET, OLD.to_vec());
+            SaveServices { committed, held: Vec::new(), epoch, next: 100, calls: 0, renames: 0, ends }
+        }
+
+        fn apply(files: &mut alloc::collections::BTreeMap<&'static str, Vec<u8>>, held: &Held) {
+            match held {
+                Held::Empty(name) => {
+                    files.insert(name, Vec::new());
+                }
+                Held::Append(name, bytes) => files.entry(name).or_default().extend_from_slice(bytes),
+            }
+        }
+
+        /// What a reader sees now: the disk with what is held on it.
+        fn seen(&self) -> alloc::collections::BTreeMap<&'static str, Vec<u8>> {
+            let mut files = self.committed.clone();
+            for held in &self.held {
+                Self::apply(&mut files, held);
+            }
+            files
+        }
+
+        fn commit(&mut self) {
+            for held in core::mem::take(&mut self.held) {
+                Self::apply(&mut self.committed, &held);
+            }
+        }
+
+        fn end(&mut self, how: Ends) {
+            match how {
+                Ends::Replayed => self.commit(),
+                Ends::Unkept => {
+                    self.held.clear();
+                    self.epoch = None;
+                }
+                Ends::Lost | Ends::CutBefore | Ends::CutAfter => {
+                    self.held.clear();
+                    self.next += 1;
+                    self.epoch = self.epoch.map(|_| self.next);
+                }
+            }
+            self.whole();
+        }
+
+        /// The save's promise, after every step: the target - on the disk
+        /// and as a reader sees it - is the old whole file or the new one.
+        fn whole(&self) {
+            for (what, files) in [("on the disk", self.committed.clone()), ("seen", self.seen())] {
+                let target = files.get(TARGET).map(Vec::as_slice);
+                assert!(target == Some(OLD) || target == Some(NEW), "the target {what} is {target:?}");
+            }
+        }
+
+        /// A request, `serve` its effect: Err("gone") if a service's end
+        /// cut it off.
+        fn request<T>(&mut self, serve: impl FnOnce(&mut Self) -> Result<T, &'static str>) -> Result<T, &'static str> {
+            self.calls += 1;
+            let now: Vec<Ends> = self.ends.iter().filter(|(at, _)| *at == self.calls).map(|&(_, how)| how).collect();
+            for &how in &now {
+                if how != Ends::CutAfter {
+                    self.end(how);
+                }
+            }
+            if now.contains(&Ends::CutBefore) {
+                return Err("gone");
+            }
+            let served = serve(self);
+            self.whole();
+            if now.contains(&Ends::CutAfter) {
+                self.end(Ends::CutAfter);
+                return served.and(Err("gone"));
+            }
+            served
+        }
+
+        fn hold(&mut self, held: Held) {
+            self.held.push(held);
+            if self.epoch.is_none() {
+                self.commit();
+            }
+        }
+
+        fn probe(&mut self) -> Result<Option<u64>, &'static str> {
+            self.request(|s| {
+                s.commit();
+                Ok(s.epoch)
+            })
+        }
+
+        /// The temporary file written whole, in pieces (pkg's put_whole):
+        /// emptied, then appended to - a short file whenever cut.
+        fn write(&mut self) -> Result<usize, &'static str> {
+            self.request(|s| Ok(s.hold(Held::Empty(TEMPORARY))))?;
+            for piece in NEW.chunks(8) {
+                self.request(|s| Ok(s.hold(Held::Append(TEMPORARY, piece.to_vec()))))?;
+            }
+            Ok(NEW.len())
+        }
+
+        fn rename(&mut self) -> Result<(), &'static str> {
+            self.request(|s| {
+                s.commit();
+                let file = s.committed.remove(TEMPORARY).ok_or("not found")?;
+                s.committed.insert(TARGET, file);
+                s.renames += 1;
+                Ok(())
+            })
+        }
+    }
+
+    fn save(services: &core::cell::RefCell<SaveServices>) -> Result<usize, &'static str> {
+        durably_renamed(|| services.borrow_mut().probe(), || services.borrow_mut().write(), || services.borrow_mut().rename(), |e| *e == "gone", "lost")
+    }
+
+    /// Requests in one try of the model's save: three probes, the
+    /// temporary file emptied and written in three pieces, the rename.
+    const TRY_CALLS: usize = 3 + 1 + 3 + 1;
+
+    #[test]
+    fn a_save_leaves_the_old_file_or_the_new_one_whatever_restarts() {
+        const HOWS: [Ends; 5] = [Ends::Lost, Ends::Replayed, Ends::Unkept, Ends::CutBefore, Ends::CutAfter];
+        let mut cases = 0;
+        for epoch in [Some(7), None] {
+            for first in 1..=DURABLY_TRIES * TRY_CALLS {
+                for how in HOWS {
+                    let mut seconds = alloc::vec![None];
+                    for second in first..=first + TRY_CALLS {
+                        for again in HOWS {
+                            seconds.push(Some((second, again)));
+                        }
+                    }
+                    for second in seconds {
+                        let mut ends = alloc::vec![(first, how)];
+                        ends.extend(second);
+                        let services = core::cell::RefCell::new(SaveServices::new(epoch, ends.clone()));
+                        let done = save(&services);
+                        let mut s = services.into_inner();
+                        // At most two restarts spoil two tries: the
+                        // third is whole.
+                        assert_eq!(done, Ok(NEW.len()), "{epoch:?} {ends:?}");
+                        // On the disk: an end now loses nothing.
+                        s.end(Ends::Lost);
+                        assert_eq!(s.committed.get(TARGET).map(Vec::as_slice), Some(NEW), "said saved and lost: {epoch:?} {ends:?}");
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 2 * DURABLY_TRIES * TRY_CALLS * 5 * (1 + (TRY_CALLS + 1) * 5), "every case run");
+    }
+
+    /// A file service that restarts at every request, losing what it
+    /// held: never renamed, said lost after DURABLY_TRIES, the old file
+    /// whole; and one cut off at every request: its error.
+    #[test]
+    fn a_service_that_restarts_at_every_request_keeps_the_old_file() {
+        for how in [Ends::Lost, Ends::Unkept, Ends::CutBefore, Ends::CutAfter] {
+            let services = core::cell::RefCell::new(SaveServices::new(Some(7), (1..200).map(|at| (at, how)).collect()));
+            let done = save(&services);
+            let s = services.into_inner();
+            match how {
+                Ends::Lost => {
+                    assert_eq!(done, Err("lost"));
+                    assert_eq!(s.calls, DURABLY_TRIES * (1 + 4 + 1), "each try stops before its rename");
+                }
+                // The first end leaves no epoch; then nothing moves.
+                Ends::Unkept => assert_eq!(done, Ok(NEW.len())),
+                _ => assert_eq!(done, Err("gone"), "{how:?}"),
+            }
+            if how != Ends::Unkept {
+                assert_eq!(s.renames, 0, "{how:?}: nothing renamed");
+                assert_eq!(s.committed.get(TARGET).map(Vec::as_slice), Some(OLD));
+            }
+        }
+    }
+
+    /// The steps in order, once, with nothing restarting; a temporary
+    /// file lost under an unchanged epoch could only be a service's bug,
+    /// and its rename's error is returned as it is.
+    #[test]
+    fn a_quiet_save_is_three_syncs_a_write_and_a_rename() {
+        let services = core::cell::RefCell::new(SaveServices::new(Some(7), Vec::new()));
+        assert_eq!(save(&services), Ok(NEW.len()));
+        let s = services.into_inner();
+        assert_eq!((s.calls, s.renames), (TRY_CALLS, 1));
+        assert!(s.held.is_empty() && !s.committed.contains_key(TEMPORARY));
+        // The order: probe, write, probe, rename, probe.
+        let steps = core::cell::RefCell::new(Vec::new());
+        let mut epochs = [Some(1), Some(1), Some(1)].into_iter();
+        let done = durably_renamed(
+            || {
+                steps.borrow_mut().push('p');
+                Ok::<_, &str>(epochs.next().unwrap())
+            },
+            || {
+                steps.borrow_mut().push('w');
+                Ok(())
+            },
+            || {
+                steps.borrow_mut().push('r');
+                Ok(())
+            },
+            |e| *e == "gone",
+            "lost",
+        );
+        assert_eq!(done, Ok(()));
+        assert_eq!(steps.into_inner(), ['p', 'w', 'p', 'r', 'p']);
+        // An epoch moved after the rename: made again, then Ok.
+        let mut epochs = [Some(1), Some(1), Some(2), Some(2), Some(2), Some(2)].into_iter();
+        let mut renames = 0;
+        let done = durably_renamed(|| Ok::<_, &str>(epochs.next().unwrap()), || Ok(()), || Ok(renames += 1), |e| *e == "gone", "lost");
+        assert_eq!((done, renames), (Ok(()), 2));
+        // Other errors at once.
+        assert_eq!(durably_renamed(|| Ok(Some(1)), || Ok(()), || Err::<(), &str>("not found"), |e| *e == "gone", "lost"), Err("not found"));
+        assert_eq!(durably_renamed(|| Ok(Some(1)), || Err::<(), &str>("full"), || Ok(()), |e| *e == "gone", "lost"), Err("full"));
+        assert_eq!(durably_renamed(|| Err::<Option<u64>, &str>("probe"), || Ok(()), || Ok(()), |e| *e == "gone", "lost"), Err("probe"));
+        // One side with an epoch, the other without: a change.
+        let mut epochs = [Some(7), None, None, None, None].into_iter();
+        let mut renames = 0;
+        let done = durably_renamed(|| Ok::<_, &str>(epochs.next().unwrap()), || Ok(()), || Ok(renames += 1), |e| *e == "gone", "lost");
+        assert_eq!((done, renames), (Ok(()), 1), "not renamed in the try whose epoch moved");
     }
 }
