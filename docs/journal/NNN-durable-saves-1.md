@@ -91,3 +91,20 @@ Host:
 - `cd servicefile && cargo test --release --test user_files`: 9 pass. `make idl-check` passes.
 
 ## Testing note
+
+x86_64, one boot at a time, on TheJat-WSL:
+- On the first build: `fstools64-test`, `edit64-test` (its save through `save_beside`), `paint64-test`, `chooser64-test`, `settingsescape64-test` (settingsd's saves), `signcheck64-test` (the digest read with deadlines), `pagedhostile64-test`, `swap64-test`, `boot64-test`: all passed.
+- On the build with the reviews' fixes: `chooser64-test` (twice, the second on the final chooser), `sshkeys64-test` (init's `keep_enabled`: `service enable sshd`), `faults64 FAULTS_KINDS=service FAULTS_RUNS=20` (20 of 20 recovered; run 17 killed fs after 77 acked writes), `sysupdate64-test TEST_DISK_BLOCKS=12288` (pkg's records, lists, staged files and copies through `put`, `copy_put` and `put_by`, ten boots with cuts and rollbacks), and on the final build `pagedhostile64-test`, `settingsescape64-test`, `boot64-test`.
+
+**sysupdate64-test fails at the default 8192 blocks, before this branch too**: the disk mounts with 177 blocks free, and the first update's copy of the old `ls` (previous/2.part) is refused "the file system is full". The same failure with this branch's pkg and pkgdisk put back to the merge's (a run on purpose, to tell); with 12288 blocks it passes. The programs on a test disk have outgrown 8192 blocks for this test; its disk wants a size of its own (`make-test-disk`'s second argument). Not changed here.
+
+Not run: `procmacro64-test` and `cargo-procmacro64-test`, the only boots that start a program on carried.build-code (init's `carried_code`): they need the dynamic rustc (`make rustc-dynamic64`), not built in this tree. The full test should run them: a refusal "error: rustc cannot be read: ..." there would mean the deadline reads fail on a good file.
+
+By hand, on a disk from `make run64`:
+
+| Type | You should see |
+|---|---|
+| `display contrast on` (kept by settingsd), then at once `service kill fs`, then `cat /etc/settings` | the setting there, the file whole |
+| `edit note`, type a line, Ctrl+S, then `service kill fs` and `cat note` | the line, or the old text if edit said "not saved" - never an empty or cut file |
+| `service enable sshd`, then `cat /etc/init/enabled` | sshd listed |
+
