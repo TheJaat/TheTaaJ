@@ -821,6 +821,11 @@ impl Keeper {
                 files.write_from(FILE, at, run).map(|_| ())
             },
             || files.sync(FILE),
+            // The file service dead or not answering: what it had of this
+            // round may have died with it, uncommitted - no sync, which
+            // the next service would answer, and every page kept
+            // (batch2-swap-fix-1).
+            |error| matches!(error, FileError::Unreachable(_)),
         );
         self.wrote_this_turn = wrote.get();
         self.took |= self.pending.len() < before;
