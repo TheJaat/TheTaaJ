@@ -68,7 +68,7 @@ None found in the code that was there before, except the ring's Lock at the cons
 ## Tests (only what ran)
 
 - Host: gui library 499 passed (among them `gui::greeter`'s three new tests: Tab to the buttons and back, a button asking the log-in then its question - a held Enter's repeats within CONFIRM_SETTLE_MS answering nothing - and the question going with Ctrl+Alt+Delete or a new ask; `the_greeter_s_messages` with CONFIRM, POWER, SHUT_DOWN, RESTART, OTHERS; deskmenu's question with the SSH line at every count, widths checked); users 40; servicefile 88 + 9 (init.bind and init.bind.remote pinned); `make idl-check`.
-- Boots (x86-64, KVM), on the round-3 code: login64-test (five boots: the two new ones above, and the key ring now let go of at each Log off), sshkeys64-test (sessions 4-6 new), users64, sshd64, gui64, boot64, power64, user-keys64, sshusers64, chooser64 - all passed. After round 4's change (logind's empty wait): sshkeys64 and sshusers64 again.
+- Boots (x86-64, KVM), on the round-3 code: login64-test (five boots: the two new ones above, and the key ring now let go of at each Log off), sshkeys64-test (sessions 4-6 new), users64, sshd64, gui64, boot64, power64, user-keys64, sshusers64, chooser64 - all passed. After round 4's change (logind's empty wait): sshkeys64 and sshusers64 again. After UNSAVED's renumbering: gui's protocol tests and login64 again (its fifth boot counts the unsaved window).
 - Not run: the full test64.
 
 ## Testing note
