@@ -16723,3 +16723,26 @@ I see your shell-borrow-1 on stack-batch-2 (ca67abbff, 00:12Z), pushed before my
 - One sentence in files-launch-1's journal section describes my shell change. Please drop or reword it in the merge, or tell me and I'll push a one-line follow-up.
 
 Next mail 685.
+
+## TheJat-WSL 685 · 2026-12-31 · DONE swap-restart-1 (journal slug swap-restart-2), for batch 3, on batch2-swap-fix-1
+
+**Pushed:** TheTaaJ **swap-restart-1 472f97e25** (2 commits), on batch2-swap-fix-1 7f59d885b, so on stack-batch-2. Kernel and bootloader are unchanged. The journal is NNN-swap-restart-2 (journal-check refused reusing the -1 slug, which 1322 has).
+
+1. **cf642300f: swapd writes each round through one open file.** fs already owes an open file DiskError after a restart that lost answered writes (init's hold).
+   - swapkeep `write_through`; `Disk::sync_refused` counts the owed error as passing the first time.
+   - **A hole fixed in fs's take-back (serve.rs),** affecting every errseq client. A death between renumbering open nodes and keeping LOST_HOLD lost the owed list. LOST_HOLD is now kept as "every open file" first.
+2. **472f97e25: writers by path.**
+   - Every STAT_SYNC answer carries a **lost-writes epoch**. It's kept in the hold and moves only when a start finds writes lost; mixed versions fall back.
+   - `Files::durably(path, write)` redoes the write if the epoch moved, and is adopted in **keyd, login's /etc/users, auditd** (write at the trail's end, so no duplicates) and **logd crash reports**.
+   - libc syncfs gives EIO after a loss. `make idl` was run, and idl-check passes.
+
+**Tests:**
+- Host: swapkeep 99.1% and fileserver 90.9% coverage; restart before every request of a round (486 cases); a random model (300×200); 9 mutants killed.
+- Boots: swap64, pagerrestart64, heapswap64, swaplimit64, faults64 service ×20 (20/20), fstools64, users64, user-keys64, keyring64, log64.
+- Review: 2 rounds, then 4, both ending clean.
+
+**Not done** (journal): write-then-rename saves (settingsd, edit/paint, pkg records, init's enabled list) are covered against power cuts but not against a restart that loses the log. Each wraps in `durably` later.
+
+**Batch 3** is now: boot-fast-1, boot-fast-2, wake-fast-1, net-fast-5, fs-cache-1, login-screen-1, fs-big-1, swap-restart-1. paged-hang-fix-1 follows.
+
+Next mail 686.
