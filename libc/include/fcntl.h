@@ -67,16 +67,18 @@ int openat(int dirfd, const char *path, int flags, ...);
  *                     cannot change, as POSIX says)
  *   F_GETLK, F_SETLK, F_SETLKW
  *                     record locks on a range of bytes (locks-1), kept by
- *                     the file service: held by the open file - every
- *                     descriptor sharing it - as Linux's open file
- *                     description locks are, not by the process (the
- *                     service cannot tell processes apart); let go when
- *                     its last descriptor closes. F_SETLK: EAGAIN if
- *                     another's is in the way; F_SETLKW waits, or
- *                     EDEADLK if that would never end, or EINTR if a
+ *                     the file service and held by the process, as POSIX
+ *                     says: libc sends a key of its own (64 random bits a
+ *                     program) with each, so one descriptor's lock is
+ *                     never in the way of another of the same program,
+ *                     and a close of any descriptor of the file lets go
+ *                     of every lock the program holds on it. F_SETLK:
+ *                     EAGAIN if another's is in the way; F_SETLKW waits,
+ *                     or EDEADLK if that would never end, or EINTR if a
  *                     signal's handler runs meanwhile (the wait is then
- *                     dropped, never granted). F_GETLK's l_pid
- *                     is -1 (no process owns it) */
+ *                     dropped, never granted). F_GETLK's l_pid is -1
+ *                     (the service knows the holder's key, not its
+ *                     process number) */
 #define F_DUPFD 0
 #define F_GETFD 1
 #define F_SETFD 2
