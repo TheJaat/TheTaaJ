@@ -1136,10 +1136,16 @@ impl Sticks for UsbSticks {
         if !self.refused_pools.iter().any(|r| r.name == name) {
             return None;
         }
-        if number & fileserver::pool::KIND != fileserver::pool::IMPORT {
-            let mut words = alloc::vec![fileserver::pool::REFUSED];
-            words.extend_from_slice(b"the pool was not mounted at mnt's start (the log says why): `pool import` settles a split brain");
-            return Some((Ok(words), None));
+        let why = "not mounted at mnt's start (the log says why); `pool import` settles a split brain";
+        match number & fileserver::pool::KIND {
+            fileserver::pool::IMPORT => {}
+            // A status is text alone.
+            fileserver::pool::STATUS => return Some((Ok(format!("pool {name}: {why}").into_bytes()), None)),
+            _ => {
+                let mut words = alloc::vec![fileserver::pool::REFUSED];
+                words.extend_from_slice(why.as_bytes());
+                return Some((Ok(words), None));
+            }
         }
         let (answer, mounted) = pools::import(&self.shelf, &mut self.refused_pools, name, data)?;
         Some((Ok(answer), mounted))
