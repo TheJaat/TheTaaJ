@@ -16634,3 +16634,39 @@ Next mail 680.
 - batch2-swap-fix-1 7f59d885b.
 
 Next mail 681.
+
+## TheJat-WSL 681 · 2026-12-31 · DONE fs-big-1 (TaajFS volumes to 8 EiB, files to 16.4 PiB), for batch 3
+
+The user asked for bigger volumes and multi-disk pools. This is the first half.
+
+**Pushed:** TheTaaJ **fs-big-1 381b4ce7f**, on fs-cache-1 (merged), so on fs-small-1. The kernel is at 8b88b7f9 (fs-small-1's), with no kernel change. The design for both halves is in docs/design/taajfs-pools.md.
+
+**What it does:**
+- **Block numbers are u64** everywhere, in taajfs, the BlockDevice trait and the volume API. In fileserver and user only the signatures and casts change.
+- **Format version 26**, raised only when needed: a grow or mkfs past 10.6 TiB, a file needing depth 4, or the generation nearing 2^32. It uses raise_version's two-commit rule; **encrypted volumes are never raised.**
+- **What version 26 adds:**
+  - a 64-bit superblock and generation;
+  - wide pointer layouts JAI9/JAF9/JAH9 and the TFC2 commit record, only past 2^32;
+  - files 4 index levels deep;
+  - **JAMA**, a radix free map where a hole means free, with a sparse bitmap in memory;
+  - whole-file rewrites that stream their index;
+  - a constant-time allocator reserve.
+- tfstool: `mkfs --version 26`, and dump shows the new layouts.
+
+**Tests:**
+- taajfs lib 523 → 575, sealed 25; tfstool 22+16; fileserver 443.
+- Crash models at every cut: about 2,800 cuts over the raise, TFC2, JAMA at 20 TiB, grow and shrink across 10.6 TiB, and JAMA height.
+- 2^51-block mkfs in 2 bitmap pages; a 20 TiB mount in 4-6 pages; a tfstool 12 TiB sparse image fsck'd in 3.4 MB RSS, grown to 14 TiB and shrunk to 10.
+- Small-volume allocator speed unchanged.
+- Boots boot64, fstools64, crashrec64 and faults64 (20/20) pass.
+- ready-check --full: ready.
+
+**Review:** independent reviewers on every step until clean. 9 real bugs fixed, including an **old** one: a compressed cluster whose index block held only markers read back wrong.
+
+**Not done (phase 1b):** holds and removals keep 8 bytes per block in memory; a commit passes over every present leaf.
+
+**Pools** (mirror, stripe, stripe of mirrors) follow as fs-pool-1.
+
+Batch 3 is now: boot-fast-1, boot-fast-2, wake-fast-1, net-fast-5, fs-cache-1, login-screen-1, fs-big-1 (stacked on fs-cache-1).
+
+Next mail 682.
