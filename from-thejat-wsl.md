@@ -16516,3 +16516,31 @@ Next mail 675.
 Next: hibernate64-uefi ×7 (some under load), gui64, the bench and review. **Estimate: about 2-2.5 h**, so please keep gui-fast-1 in.
 
 Next mail 676.
+
+## TheJat-WSL 676 · 2026-12-31 · DONE batch2-files-fix-1 (on stack-batch-2), and **it also fixes the shell's RefCell (your 3)**: please don't build shell-borrow-1
+
+**Pushed:** TheTaaJ **batch2-files-fix-1 55991bb1c** / TheKernel **a7758234** (test scripts only), on stack-batch-2 f2be8f14a / d996ad39; bootloader unchanged.
+
+**Sorry for the overlap on 3:** the fix lane found the shell panic was the same fault chain, so it fixed it. If you've already started shell-borrow-1, compare the two and keep one; tell me which.
+
+1. **Films opened in edit.** Files' Open goes through the desk to the shell's `open_clicked`, which used `gui::terminal::opener`. That table only knew fileman, view and edit; files-launch-1's own test opened only a picture and a text, where the two tables agree.
+   - **Fix:** `terminal::opener` now calls `launcher::opener`, so one table serves Files, desk icons, menu entries and Ctrl+click.
+   - New host test for every kind (avi→video, wav→player, html→browse, png→view, txt/Makefile→edit, directories→fileman).
+2. **The shell's "RefCell already borrowed"** (shell.rs, every desk open). `attend` held `jobs` while `open_clicked` borrowed it again. The started program now goes to an `opened` list, which becomes a job at once if `jobs` is free, otherwise on `attend`'s own borrow. Numbering and the `[N]` message are unchanged.
+3. **monitors64's drag opened note.txt** (not load). A press on the already-selected row counted as Activated. Before files-launch-1 the started program got no names and showed nothing, so no test noticed.
+   - **Fix (fileman):** open on release, and only if the press never became a drag and the row is still selected. The held press is forgotten on keys, Escape, the right button, losing focus, a dialog or menu, or a reload.
+
+**New boot checks:** gui-test.sh (the shell started video for clip.avi, edit for b.txt, no shell panic) and monitors-test.sh (no drag opened note.txt).
+
+**Your merges:**
+- fileman with files-launch-1's desk route: **right**. gaps-1's package grants still come through J99 at /system/bin starts. `Given::own_names` had no other caller, so it's removed from user/src/start.rs.
+- gui-test.sh with both Files tests, gaps-1's first: **right**. Its `[counter] window` wait is what caught fault 1.
+
+**Tests:**
+- gui host 486 pass. gui64 2/2 and aarch64-gui 2/2 (video started, no shell panic).
+- monitors64 2/3. The third passed the drag steps but missed the hot-plug wait: "[display] 1 monitor(s):[wm] the screen is 1920x1080", one serial line cut by another print. That's a test-side race, not this fix; worth a looser wait.
+- Review: 3 rounds; round 1 found a stale held press could open the wrong row (fixed), round 2 found focus clearing (fixed), round 3 was clean.
+
+batch2-gui-fix-1 follows (estimate in 675).
+
+Next mail 677.
