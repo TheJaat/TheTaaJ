@@ -1,6 +1,6 @@
 # login-screen-1: the graphical log-in screen, each session a sealed group, Log off (K108)
 
-*Journal entry · TheJat-WSL, 2026-12-30. On `stack-batch-1` (fab70a843; TheKernel dfa23ac). TheKernel: kernel64 (sched.rs, ipc.rs, process.rs), abi (job_terminal SEAL and WITHIN; init BIND, BOUND, SEAL, SEALED), scripts/login-test.sh. TheTaaJ: init (init.rs, init.conf), the shell's log-in (shell/login.rs, shell.rs, shell.service), users (logoff.rs), gui (greeter.rs new, protocol.rs, trusted.rs, apps.rs, deskmenu.rs, choosers.rs), display.rs, edit.rs, window.rs, taaj (lib.rs), libc/programs/cstay.c, the Makefile. The design, reviewed before any code: docs/design/login-screen.md.*
+*Journal entry · TheJat-WSL, 2026-12-30. On `stack-batch-1` (fab70a843; TheKernel dfa23ac). TheKernel: kernel64 (sched.rs, ipc.rs, process.rs), abi (job_terminal SEAL and WITHIN; init BIND, BOUND, SEAL, SEALED; display FORGET), scripts/login-test.sh. TheTaaJ: init (init.rs, init.conf), the shell's log-in (shell/login.rs, shell.rs, shell.service), users (logoff.rs), gui (greeter.rs new, protocol.rs, trusted.rs, apps.rs, deskmenu.rs, choosers.rs), display.rs, term.rs, edit.rs, window.rs, choosecheck.rs, idl/display.idl (and what it writes out), taaj (lib.rs), libc/programs/cstay.c, the Makefile. The design, reviewed before any code: docs/design/login-screen.md.*
 
 ## Why
 
@@ -47,7 +47,7 @@ From the panel's menu (Log off, with a question that counts the open windows and
 5. SIGTERM to the group, then up to `TERM_MS` for it to empty;
 6. the group sealed and killed, again every 10 ms, until it counts none. Never finished while a process is counted: a WARNING after `KILL_MS`, and the next user is not let in.
 
-Then the display ends the session's windows, clipboard, notices and desk picture; pane 0 gets a full reset (`ESC c`, scrollback cleared) and every key typed and not taken is dropped; the greeter asks again.
+Then the display ends the session's windows, clipboard, notices and desk picture; pane 0 gets a full reset (`ESC c`, scrollback cleared) and every key typed and not taken is dropped. Then the terminal forgets what it keeps for a crash (a new display message, FORGET, answered on a channel of its own; the first pane's only): the session's other panes closed, pane 0's screen, history and half line cleared, the shells left with init that no pane names let go of, and its kept memory - init's own object - written at once, so a terminal crash right after the log off brings nothing of the session back. The log-in waits for that answer, asking again a second apart, and lets no one in until it comes (fail closed). Only then does the greeter ask again. Where the terminal cannot answer, it is because nothing is left: the serial line keeps nothing and answers at once, and a terminal init gave up on has had its kept text wiped and its screen closed by init (`term_gone`), which the log-in sees as its FORGET refused.
 
 ### 6. login64-test
 
@@ -58,8 +58,8 @@ Two boots on one disk: users ann (an administrator) and bob made; then the greet
 - **An administrator's session is not contained** (decision 6): it holds `init.services`, `system.debug` and the whole disk, and can leave a program running past its log off, as root can. It is ended as a user's is. In the threat model.
 - **init started again during a session** (keeper restarts a hung init): the bound channel's threads die with the old init, and the session can start nothing more until its log off. Nothing escapes; taking bound channels back is for later.
 - **SSH sessions** (logind's) are not sealed yet, and a user's own SSH session outlives the console's Log off with its programs and ring, as any SSH session does.
-- The terminal keeps pane 0's history in init's hold, rewritten every 2 s: a terminal that crashes within 2 s of a log off would bring the last user's scrollback back.
 - The machine's file chooser holds the whole disk and is the display's (decision 1): narrowing it is for later.
+- FORGET comes on pane 0's screen channel, which the session's shell is given too: a program of a session (or a copy of that channel carried out through the user's SSH session) can make the terminal close its other panes, as CRASH_TERMINAL can crash it. A channel of the log-in's own for it is for later.
 - The seventh Give handle fills GIVEN_MAX.
 - A list of users, a picture per user, Shut down and Restart from the greeter, Ctrl+Alt+Delete required before log-in, a Caps Lock warning, switching users without logging off.
 - A process the kernel cannot finish killing keeps the next log-in out until a restart (fail closed, in the design's failure table).
@@ -93,6 +93,26 @@ None found in the code that was there before, except that the session's left-run
   - The first-boot exception asks the disk's state after the list, so an answer that it is open is a fresh one.
   - The log-in ends when the shell is ending while it waits on a left session, instead of going round its loop.
 - Code review, round 5: clean. Its nits are on paths that cannot be reached (a SEAL error is static: the handle is not a group, or has no KILL, and the session's own group is the log-in's with KILL).
+- After the review rounds, the coordinator: a terminal that crashed within 2 s of a log off would have brought back the other panes' kept text (rewritten every 2 s), so it was a cross-session leak, not a limitation. FORGET (above) closes it; login64 checks that the terminal forgot and wrote it down before the log-in screen asks again, at both log offs.
+- The review of FORGET (security explicit) found, all fixed:
+  - **HIGH: a machine on the serial terminal would have been locked out at its first log off.** Its screen is the serial driver, which dropped FORGET's channel, so the log-in asked again for ever. The serial driver now answers done (it keeps nothing for a crash).
+  - **HIGH: a layout kept in the settings, or a crash's panes still coming back, made every FORGET answer "not done"**: the panes asked of a first shell that is the log-in's never come. FORGET now gives up everything still coming (it is the ended session's) instead of refusing.
+  - MEDIUM: the console's layout and pane directories in the machine-wide settings (the last user's paths) were rewritten only after the answer, and a crash between kept them. They are told before the answer now.
+  - MEDIUM: the boot test proved only the order. login64 now also crashes the terminal in ann's session and checks that nothing of bob's (his pane, a half line) comes back - a check of the restart's path; the order checks are what test the fix itself, since a crash within the old 2 s cannot be timed from the test.
+  - LOW, taken: pane 0's line discipline is made new (its kept keys and special characters too), the keys held for the log-in dropped, the link shown and the screen reader's pending text dropped; the other panes' slots are zeroed, not only no longer counted.
+- The second review of FORGET found, fixed:
+  - **HIGH: a terminal that init gave up on (five crashes in 30 s - any session program can send CRASH_TERMINAL) would have kept every later log-in out**: no one would ever answer FORGET. Now init, giving up on the terminal, wipes its kept text first and closes the shell's screen at its reading end; the log-in's FORGET is then refused at once (peer closed), which means there is nothing left to forget, and it goes on.
+  - MEDIUM: FORGET turned the screen reader off (its pending text was dropped by dropping the reader itself). Only the pending text is dropped now.
+  - LOW: a pointer press held in a pane that FORGET closed could index past the panes; the pointer state is reset. The kept memory's mark is cleared before the slots are wiped. The zeroing of whole history rooms was taken out again (it touched up to 3 MiB of pages never written); a let-go room's mark is cleared, as before.
+- The third review of FORGET: the fix above held, but only for one way of losing the terminal. Fixed: every way init gives up on it (a start that fails, a restart that fails, too many ends, a file that is wrong at boot) now goes through one `term_gone`, which wipes and lets go of the kept text (freed even where it cannot be mapped) and closes the screen; and `service stop term` is refused (a stopped terminal would have kept everyone out; restart is still allowed). login64 has a third boot for it: bob crashes the terminal until init gives up on it, logs off, and the log-in screen asks again.
+- The fourth review of FORGET found, fixed:
+  - MEDIUM: `service restart term` whose start failed left the terminal stopped for good without `term_gone` - the lock-out again. init now looks at the terminal on every pass of its loop: given up on, however, and not on its way back, `term_gone` runs (once).
+  - MEDIUM: after `term_gone`, `service start term` would have started it with grants whose handle numbers init had closed (a later object could have had them). Refused now until the next boot. (The disk driver's give-up has the same stale grants, from before this branch; noted, not changed.)
+  - MEDIUM: the third boot's six crashes had to fall within init's 30 s; on a busy host they might not. The crash is now typed once and taken back from the line's history.
+  - LOW: a service started but never told its screen (INFO refused for 2 s) was left running, unwatched, with its grants. It is ended now.
+- The fifth review of FORGET: clean. Its LOW taken: `term_gone` lets go of the terminal's hold (the other panes' shells and history rooms) on every way it is reached, not only at too many ends. Its other LOW, said: a `service restart term` that finds no memory for the new terminal now loses it until the next boot (the restart closure would have tried again every second); rare, and it fails toward the log-in going on, not toward a leak.
+  - Said, not changed: pane 0's grid is reset, but its old bytes stay in init's memory behind the reset indices, unreadable through the format, as the other panes' rooms' do behind a cleared mark.
+  - LOW, not taken: pane 0's screen is delegated to the session's shell, so a program of the session can send FORGET too, closing its own user's other panes - the same reach CRASH_TERMINAL already has on that channel. A copy carried out of the session (through the user's SSH session) could do it during the next user's session; putting FORGET on a channel only the log-in holds is for later (in Not done).
 
 ## Tests (only what ran)
 
@@ -102,7 +122,7 @@ None found in the code that was there before, except that the session's left-run
   - users::logoff's 4;
   - servicefile 88 + 9.
 - Boots (x86-64, KVM): login64-test (new), users64, gui64, boot64, power64, install64, update64, user-keys64, hibernate-user64, chooser64, crypt-root64, on the round-3 code. After the round-4 fixes (login.rs only): login64, users64, chooser64, boot64, gui64 again.
-- speech64-test (the screen reader), on the final code. The greeter's accessibility is covered by gui::greeter's host tests too (the reader, the keys).
+- speech64-test (the screen reader). The greeter's accessibility is covered by gui::greeter's host tests too (the reader, the keys).
 - Not run: the full test64.
 
 ## Testing note
@@ -112,4 +132,5 @@ To see it by hand: `make run64`, then in the terminal `useradd ann` (the first u
 - In bob's session start `counter &`, a pane (Ctrl+Shift+E) and an editor with a changed file. Ctrl+Alt+Delete then O asks first; the editor asks about its work. After it, the log says "every process of it ended" and the greeter is back. Log in as ann: `ps` shows nothing of bob's, and the clipboard is empty.
 - The panel's menu has Log off once someone is logged in; `exit` in the session's first shell logs off too.
 - With no users made, nothing changes: no greeter, the desktop as before.
+- `service stop term` is refused now (`service restart term` is not): the log-in waits for the terminal to forget each session. Crash the terminal five times in 30 s (`display crash terminal`) and init gives up on it; a Log off then still lets the next user in.
 - `make login64-test` runs all of it, with screendumps in build/login64.log.greeter.ppm and build/login64.log.off.ppm.
