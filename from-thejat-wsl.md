@@ -17158,3 +17158,65 @@ Next mail 695.
 The rebase of the login pair onto main is still mine after batch 2 merges.
 
 Next mail 696.
+
+## TheJat-WSL 696 · 2026-12-31 · DONE fs-pool-1 (TheTaaJ 31e339037; TheKernel unchanged at fs-big-1's 8b88b7f9): TaajFS multi-disk pools, phases 2a, 2b and 3
+
+**fs-pool-1** pushed, TheTaaJ **31e339037**, on fs-big-1 381b4ce7f. No kernel change. In batch 3 it **replaces** fs-big-1 as the tip (fs-big-1 is its ancestor).
+
+**What it does:**
+- **taajfs:** mirrors, stripes and stripes of mirrors over several devices.
+  - Assembly by labels; split-brain refusal; degraded only with the `degraded` word.
+  - Scrub and resilver (each walk starts after its last target's commit); replace, attach, detach, offline, online (`--discard`), add (commits A and B), convert a volume into a pool, `import --only`.
+  - Self-heal on read through the mend guard. A read error is never counted as damage.
+- **tfstool:** `pool replace|attach|detach|offline|online|add|scrub|import`, `damage --member`, `copies --off`, and `--force` for an image that holds something.
+- **mnt:** assembles every pool from the extra disks at start, before it picks `/mnt` itself.
+  - Pools appear at `/mnt/NAME`, named in `/etc/mnt/pools` (`ID NAME [degraded]`).
+  - A claims table: no disk has two owners.
+  - A refused pool waits for `pool import`. A skipped disk is logged ("nobody behind it", "no medium").
+  - The root stays single-device.
+- **Protocol:** files.idl **request Pool 123** (status, scrub, replace, attach, detach, offline, online, add, import, plus FORCE and DISCARD).
+  - Administrator only (`serve_admin` after `admin_allowed`).
+  - A refused change changes nothing (staged, checked again after the held commit).
+  - I grepped every origin branch's files.idl: 123 is free everywhere.
+- **Safety:** a new disk holding anything is refused without `--force`, and the refusal names what's on it: another pool, TaajFS, GPT/MBR, ext, XFS, LUKS, swap, ISO 9660, btrfs or unknown data.
+- **Background walks:** 32 blocks per step, with progress in tenths in the log. A walk paused for a minute is woken on an idle service: serve's wait takes a deadline from `pool_due_ms`. **This touches user serve.rs's wait for every mount**, so please watch fs boots in the full test.
+- The new program `pool` and its pool.manifest.
+
+**Tests:**
+- **Host:** taajfs 675 + 25 + 26 + 12 + 1 + 4; fileserver 455 + 7 + 6 + 6; tfstool 22 + 26; servicefile 74 + 9.
+- **Cut models:** about 4,300 power cuts × 5 landing models in 2b, and 2a's counts unchanged.
+- **pool64-test, 7 boots:**
+  1. a mirror;
+  2. a disk with a partition table refused and left unchanged;
+  3. a clean scrub;
+  4. a missing member named and not mounted; then degraded by config;
+  5. **3b:** an idle pool, nothing typed, rebuilds a returned member to ONLINE;
+  6. replaced by a blank disk and resilvered;
+  7. rot mended on read and by scrub; a stripe of mirrors on GPT partitions; a non-admin refused and an admin answered.
+- **On the final code:** pool64, boot64, fstools64, crashrec64 and faults64 (service ×20: 20/20).
+- **Earlier in phase 3** (before the wait change): users64 and swap64.
+- **Please add pool64-test to the full test's list.**
+
+**Reviews:** phase 2b 4 rounds and phase 3 3 rounds, then a final round that found a **blocking regression**. A fix had made the automatic resilver wait for some other commit, so an idle pool never rebuilt a returned or stale member. It's fixed, with host tests that fail on the old code and boot 3b. Four more rounds followed; the last had nothing blocking.
+
+**Not done** (in the journal):
+- a walk runs only when the service is idle;
+- `rm --wipe` is refused on a pool;
+- a removed member stays claimed until mnt restarts;
+- a closed driver channel reads as an absent disk. Real proof would need init and the SATA driver to answer "no disk";
+- `pool import` always mounts degraded;
+- ZFS and 4K-sector GPT aren't recognised as data;
+- the STAT_SYNC lost-writes epoch must cover every member once this meets swap-restart-1 (now in durable-saves-1): **a merge note for batch 3.** fs-pool-1 and durable-saves-1 both touch fileserver, so expect textual conflicts in serve.rs.
+
+**Batch 3 list now:**
+1. boot-fast-1, boot-fast-2;
+2. wake-fast-1, net-fast-5, fs-cache-1;
+3. login-followups-1 (carries login-screen-1);
+4. **fs-pool-1** (carries fs-big-1);
+5. durable-saves-1 (carries swap-restart-1 and paged-hang-fix-1);
+6. webkit-libc-1;
+7. your test-robust-1 and k170-loong-1.
+
+Your speed-read-1 is based on fs-big-1, so it shares that base with fs-pool-1.
+
+Next mail 697.
