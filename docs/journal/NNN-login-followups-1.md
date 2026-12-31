@@ -30,7 +30,11 @@ The panel's menu's Restart and Shut down, in a log-in's session, go to the log-i
 
 keyd's new **Leave** (keyring protocol 16, request 44): the session channel it comes on is counted out, as its closing would, and the user's ring is locked if it was their last. The console's log off used keyd's Lock, which locked the ring outright under an SSH session of the same user (whose next key then failed); it now uses Leave, and so does each SSH session's end. The user's ring locks when their last session, console or SSH, lets go - in either order.
 
-### 5. The administrator's limit, said
+### 5. UNSAVED is window request 32
+
+login-screen-1's UNSAVED took window request 31, which stack-batch-2's OPEN_PATH takes in the same table: it is 32 now (events 30 and 31 are look-1's, in the other table). Every sender goes through `gui::protocol::Request::Unsaved` (edit, through taaj's window); no C header carries it. A test pins it on the wire. Its own commit, to go onto login-screen-1 at its rebase.
+
+### 6. The administrator's limit, said
 
 docs/design/login-screen.md's decision 6 and threat model: an administrator can always leave programs running past their log off (`init.services`, `system.debug`, the whole disk), as root can; by design, not a gap.
 
