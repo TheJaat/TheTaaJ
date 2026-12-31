@@ -86,7 +86,7 @@ use abi::rights::{READ, TRANSFER};
 use abi::FramebufferInfo;
 use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
-use gui::animation::{self, Animations, Kind};
+use gui::animation::{self, Animations, Faded, Kind};
 use gui::desktop::{Damage, Desktop, Id, Part, Power, PowerEvent, Response, BORDER, LEFT, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::frames::{self, Outcome};
 use gui::gesture::{self, Gestures, Pointing};
@@ -1822,6 +1822,14 @@ struct Server {
     accented: Theme,
     /// The accent colour, 0xRRGGBB (`gui::accent`; the amber until told).
     accent: u32,
+    /// The frame a window had before the window manager's last
+    /// `Decision::Place` (look-1): the start of a morph, if a resize
+    /// follows that makes it fill a part of the screen or leave one.
+    /// Kept for the next decision only (`decided`).
+    placed_from: Option<(Id, Rect)>,
+    /// What `fading` keeps for the menu and for the newest notification
+    /// (look-1): while a fade runs, empty otherwise.
+    fade_kept: [FadeKept; 2],
     /// The shadows' pieces, one set for each darkness drawn (look-1:
     /// `gui::shadow`, a few hundred bytes).
     shadow_tiles: gui::shadow::Tiles,
@@ -3424,6 +3432,13 @@ impl Server {
             self.notices.remove(0);
         }
         self.notices.push((String::from(text), taaj::ticks() + NOTICE_TICKS));
+        // The newest fading in (look-1). Its damage is all the
+        // notices' room, not its own slot: if an older one ends during
+        // the fade, the newest moves up, and is drawn there each frame.
+        if self.animating() {
+            let area = self.notice_area();
+            self.animations.start_fade(Faded::Notices, area, taaj::monotonic_ns());
+        }
         println!("[display] notification: {text}");
         self.say(&format!("Notification: {text}"));
         let area = self.notice_area();
@@ -3620,8 +3635,22 @@ impl Server {
             Kind::Open => (frame, frame),
             Kind::Minimise => (frame, button),
             Kind::Restore => (button, frame),
+            // `morph` gives both ends.
+            Kind::Morph => (frame, frame),
         };
         if let Some(old) = self.animations.start(id, kind, taaj::monotonic_ns(), from, to) {
+            self.damage.add(old);
+        }
+    }
+
+    /// Window `id` maximised, snapped or put back (look-1): an outline
+    /// from `from` to `to`, if windows are animated. Its place is
+    /// already the new one; its size comes when its program answers.
+    fn morph(&mut self, id: Id, from: Rect, to: Rect) {
+        if !self.animating() || from == to {
+            return;
+        }
+        if let Some(old) = self.animations.start(id, Kind::Morph, taaj::monotonic_ns(), from, to) {
             self.damage.add(old);
         }
     }
@@ -4823,7 +4852,7 @@ impl Server {
             return;
         }
         let now = self.animated_at;
-        let mut over: Vec<Rect> = self.animations.outlines(now).collect();
+        let mut over: Vec<Rect> = self.animations.over(now).collect();
         if self.desktop.menu_open() {
             over.push(self.desktop.menu_area());
         }
@@ -6502,7 +6531,7 @@ impl Server {
         if let Some(drag) = self.drag.as_ref() {
             above.push(self.drag_rect(drag.label.len(), self.pointer_at));
         }
-        above.extend(self.animations.outlines(self.animated_at));
+        above.extend(self.animations.over(self.animated_at));
         above.extend(self.popup_rects());
         if let Some(arrow) = self.screen.arrow_rect() {
             above.push(arrow);
@@ -7700,6 +7729,35 @@ impl Server {
     /// Closes a program's window: its handles, its mapping, its place.
     fn close(&mut self, slot: usize) {
         let Some(client) = self.clients[slot].take() else { return };
+        // Its ghost (look-1), made first - its pixels are let go below:
+        // its frame and content as they were, fading
+        // and shrinking for a moment where it was. Not for a popup (it
+        // closes at once, as menus do), a window not shown, one whose
+        // pixels the GPU holds (`OnGpu::Yes`: no current image here), nor
+        // when windows are not animated; none if the memory is not there.
+        // Only the top window's: a ghost is drawn over every window, so
+        // one closing behind others (a program ending itself) would show
+        // over those in front. Not a full-screen one: its ghost would be
+        // its framed self at its desktop place, never seen so.
+        let top = self.desktop.stack().filter(|window| !window.hidden()).last().map(|window| window.id);
+        let fullscreen = self.fullscreen.is_some_and(|(id, _, _)| id == client.id);
+        if client.placed.is_none() && self.animating() && !matches!(client.gpu, OnGpu::Yes { .. }) && top == Some(client.id) && !fullscreen {
+            if let Some(window) = self.desktop.window(client.id).filter(|window| !window.hidden()).copied() {
+                let frame = window.frame();
+                let focused = self.desktop.focus() == Some(client.id);
+                let Server { animations, accented: theme, chrome, format, .. } = self;
+                let image = client.shown();
+                let made = animations.ghost(frame, taaj::monotonic_ns(), |pixels| {
+                    let Some(mut surface) = Surface::new(pixels, frame.width, frame.height, frame.width as usize) else { return };
+                    // Square: its corners would otherwise be black.
+                    look::draw_frame(&mut surface, &window, focused, 0, theme, chrome, format, -frame.x, -frame.y);
+                    surface.copy(&image, image.bounds(), window.content.x - frame.x, window.content.y - frame.y);
+                });
+                if let Some(number) = made {
+                    println!("[display] window {} closing: ghost {number}, {}x{}", client.id, frame.width, frame.height);
+                }
+            }
+        }
         // Its GPU pixels let go (k229-compose-1): out of the driver's
         // compositor's context.
         if client.gpu != OnGpu::No {
@@ -7798,6 +7856,12 @@ impl Server {
     /// on this server's copy of the desktop: the same `Response` - damage,
     /// focus, a delivery, a close - as when this server decided itself.
     fn decided(&mut self, decision: Decision) {
+        // The frame before a place, for the decision straight after it
+        // only (look-1): the manager's maximise, snap and putting back
+        // send their Resize next. A place with no resize (a move, or a
+        // maximise whose size did not change) leaves nothing behind for
+        // a later key resize to morph from.
+        let placed_from = self.placed_from.take();
         let response = match decision {
             // A new manager: told the screen as it is - its size, every
             // window bottom first, where it is, and the focus.
@@ -7851,6 +7915,10 @@ impl Server {
             // Where a window is, and whether it is put away, kept as it
             // changes (K204) - not at each step of a drag: at its end.
             Decision::Place { id, x, y } => {
+                // Where it was (look-1): a resize that follows may be a
+                // maximise, a snap or a putting back - `Decision::Resize`
+                // morphs from here.
+                self.placed_from = self.desktop.window(id).map(|window| (id, window.frame()));
                 let response = self.desktop.place(id, x, y);
                 self.keep_window(id);
                 // On another monitor, maybe (desktop-k232-1): its scale.
@@ -7908,6 +7976,13 @@ impl Server {
             Decision::TaskList { open } => self.show_task_list(open),
             Decision::Menu { open } => {
                 println!("[display] menu {}", if open { "opened" } else { "closed" });
+                // Fading in (look-1); closed, at once.
+                if open && self.animating() {
+                    let area = self.desktop.menu_area();
+                    self.animations.start_fade(Faded::Menu, area, taaj::monotonic_ns());
+                } else {
+                    self.animations.stop_fade(Faded::Menu);
+                }
                 // Over the windows: their popups end (k233-popup-1).
                 if open {
                     let ended = self.popups.end_all(gui::popup::PARENT);
@@ -7982,6 +8057,18 @@ impl Server {
             // Its program is asked to draw at that size (K40); the window
             // takes it when the program answers (`resized`).
             Decision::Resize { id, width, height } => {
+                // Maximised, snapped or put back (look-1): the manager
+                // placed it, then asks this size - an outline from the
+                // frame before the place to the one this size makes, if
+                // either fills a part of the screen (a key resize or a
+                // place of a new window does not).
+                let before = placed_from.filter(|&(placed, _)| placed == id).map(|(_, frame)| frame);
+                if let (Some(from), Some(at)) = (before, self.desktop.window(id).map(|window| window.frame())) {
+                    let to = Rect::new(at.x, at.y, width + 2 * BORDER, height + TITLE_HEIGHT + 2 * BORDER);
+                    if self.desktop.fills(from) || self.desktop.fills(to) {
+                        self.morph(id, from, to);
+                    }
+                }
                 // At its scale (desktop-k232-1): the manager's size is
                 // the desktop's.
                 let told = self.clients.iter().flatten().find(|client| client.id == id).map(|client| client.scale_told);
@@ -8414,7 +8501,7 @@ impl Server {
         let drag_label = self.drag.as_ref().map(|drag| (self.drag_rect(drag.label.len(), self.pointer_at), drag.label.clone()));
         // The animations' outlines (K231), over the windows too.
         let now = self.animated_at;
-        let over = self.animations.outlines(now).any(|outline| !outline.clip(&area).is_empty())
+        let over = self.animations.over(now).any(|outline| !outline.clip(&area).is_empty())
             || (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
             || (self.desktop.task_list_open() && !self.desktop.task_list_area().clip(&area).is_empty())
             || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty())
@@ -8446,7 +8533,7 @@ impl Server {
             // the date and the drag's label keep the plain theme's
             // amber on navy (`plain`): `draw_notice_box` fills with the
             // title's ink, which an accent may make white - a white box.
-            let Server { back, backdrop, accented: theme, theme: plain, shadow_tiles, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
+            let Server { back, backdrop, accented: theme, theme: plain, shadow_tiles, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, fade_kept, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -8539,7 +8626,7 @@ impl Server {
                                 None => shadow_tiles.draw(&mut region, format, window.frame(), darkest, -area.x, -area.y),
                             }
                         }
-                        look::draw_frame(&mut region, window, focus == Some(window.id), look::frame_radius(window, *contrast), theme, chrome, format, -area.x, -area.y);
+                        look::draw_frame(&mut region, window, focus == Some(window.id), look::frame_radius(desktop.fills(window.frame()), *contrast), theme, chrome, format, -area.x, -area.y);
                         // Translucent (K231): mixed over what is drawn
                         // below it by now - solid in high contrast, where
                         // nothing may be faint.
@@ -8585,6 +8672,17 @@ impl Server {
                         }
                         if let Some(image) = content_of(popup.id) {
                             region.copy(&image, image.bounds(), popup.rect.x - area.x, popup.rect.y - area.y);
+                        }
+                    }
+                    // Closed windows' ghosts (look-1), fading and
+                    // shrinking where they were: over the windows, under
+                    // the outlines, the menu and the notices.
+                    for (ghost, at, alpha) in animations.ghosts(now) {
+                        if at.clip(&area).is_empty() {
+                            continue;
+                        }
+                        if let Some(image) = Image::new(&ghost.pixels, ghost.frame.width, ghost.frame.height, ghost.frame.width as usize) {
+                            region.blend_scaled(&image, image.bounds(), at.offset(-area.x, -area.y), alpha, format);
                         }
                     }
                     // The animations' outlines (K231): over the windows,
@@ -8655,39 +8753,47 @@ impl Server {
                     // under the pointer) lit; a line and the group's name
                     // above each group's first when nothing is typed.
                     if desktop.menu_open() && !desktop.menu_area().clip(&area).is_empty() {
-                        let whole = desktop.menu_area().offset(-area.x, -area.y);
-                        region.fill(whole, theme.menu);
-                        look::outline(&mut region, whole, 1, theme.menu_line);
-                        let found = search.results(menu);
-                        let chosen = search.selected(found.len());
-                        let query = search.query();
-                        for (n, entry) in desktop.menu() {
-                            if entry.clip(&area).is_empty() {
-                                continue;
+                        // Fading in (look-1) for a moment after it opens.
+                        let share = animations.fade(Faded::Menu, now);
+                        let key = || {
+                            let shown = (desktop.menu_area(), search.selected(search.results(menu).len()), *menu_hover, menu.len(), theme.menu, theme.menu_lit);
+                            fade_key(&[search.query(), format!("{shown:?}").as_bytes()])
+                        };
+                        fading(&mut region, desktop.menu_area().offset(-area.x, -area.y), share, format, &mut fade_kept[0], key, (area.x, area.y), |region| {
+                            let whole = desktop.menu_area().offset(-area.x, -area.y);
+                            region.fill(whole, theme.menu);
+                            look::outline(region, whole, 1, theme.menu_line);
+                            let found = search.results(menu);
+                            let chosen = search.selected(found.len());
+                            let query = search.query();
+                            for (n, entry) in desktop.menu() {
+                                if entry.clip(&area).is_empty() {
+                                    continue;
+                                }
+                                if let Some(&program) = found.get(n) {
+                                    let item = &menu[program];
+                                    let icon = icons.get(entry_icon(item), look::MENU_ICON);
+                                    let group = (query.is_empty() && gui::apps::starts_group(menu, program)).then(|| item.category.label());
+                                    let row = look::Row { label: &item.name, icon: Some(icon), digit: (n < 9).then_some(n as u8 + 1), lit: n == chosen || *menu_hover == Some(n), group };
+                                    look::draw_menu_row(region, format, entry, &row, theme, chrome, -area.x, -area.y);
+                                }
                             }
-                            if let Some(&program) = found.get(n) {
-                                let item = &menu[program];
-                                let icon = icons.get(entry_icon(item), look::MENU_ICON);
-                                let group = (query.is_empty() && gui::apps::starts_group(menu, program)).then(|| item.category.label());
-                                let row = look::Row { label: &item.name, icon: Some(icon), digit: (n < 9).then_some(n as u8 + 1), lit: n == chosen || *menu_hover == Some(n), group };
-                                look::draw_menu_row(&mut region, format, entry, &row, theme, chrome, -area.x, -area.y);
+                            // The search line: what was typed, or that typing
+                            // searches.
+                            let line = desktop.menu_search();
+                            if !line.clip(&area).is_empty() {
+                                let field = Rect::new(line.x + 8, line.y + 8, line.width.saturating_sub(16), line.height.saturating_sub(14)).offset(-area.x, -area.y);
+                                look::fill_round(region, format, field, 4, theme.menu_lit);
+                                let (text, ink) = if query.is_empty() {
+                                    (String::from("Type to search"), theme.menu_muted)
+                                } else {
+                                    (format!("{}_", String::from_utf8_lossy(query)), theme.menu_lit_text)
+                                };
+                                let shown = chrome.fit(&text, field.width.saturating_sub(16));
+                                let y = field.y + (field.height as i32 - chrome.height() as i32) / 2;
+                                chrome.draw(region, format, field.x + 8, y, &shown, ink);
                             }
-                        }
-                        // The search line: what was typed, or that typing
-                        // searches.
-                        let line = desktop.menu_search();
-                        if !line.clip(&area).is_empty() {
-                            let field = Rect::new(line.x + 8, line.y + 8, line.width.saturating_sub(16), line.height.saturating_sub(14)).offset(-area.x, -area.y);
-                            look::fill_round(&mut region, format, field, 4, theme.menu_lit);
-                            let (text, ink) = if query.is_empty() {
-                                (String::from("Type to search"), theme.menu_muted)
-                            } else {
-                                (format!("{}_", String::from_utf8_lossy(query)), theme.menu_lit_text)
-                            };
-                            let shown = chrome.fit(&text, field.width.saturating_sub(16));
-                            let y = field.y + (field.height as i32 - chrome.height() as i32) / 2;
-                            chrome.draw(&mut region, format, field.x + 8, y, &shown, ink);
-                        }
+                        });
                     }
                     // The list behind "+N" (many-windows-2), over the
                     // windows: each row as a task bar button, the chosen
@@ -8718,11 +8824,16 @@ impl Server {
                     }
                     // The notifications (K126), over everything, newest
                     // last - their text beyond ASCII too, in DejaVu.
-                    for ((text, _), rect) in notices.iter().zip(notice_rects) {
+                    let newest = notices.len().saturating_sub(1);
+                    for (n, ((text, _), rect)) in notices.iter().zip(notice_rects).enumerate() {
                         if rect.clip(&area).is_empty() {
                             continue;
                         }
-                        draw_notice_box(&mut region, rect, plain, -area.x, -area.y);
+                        // The newest fading in (look-1).
+                        let share = if n == newest { animations.fade(Faded::Notices, now) } else { None };
+                        let key = || fade_key(&[text.as_bytes(), format!("{rect:?}").as_bytes()]);
+                        fading(&mut region, rect.offset(-area.x, -area.y), share, format, &mut fade_kept[1], key, (area.x, area.y), |region| {
+                        draw_notice_box(region, rect, plain, -area.x, -area.y);
                         if glyphs.is_none() {
                             *glyphs = Glyphs::new(TEXT_SCALE as usize);
                             if let Some(made) = glyphs.as_mut() {
@@ -8737,7 +8848,8 @@ impl Server {
                         // the display is given no file service, so it never
                         // waits for the disk while it draws - a notice in
                         // Chinese or an Indian script shows boxes.
-                        gui::widgets::text_line(&mut region, x, y, text, fits, plain.title_focused, glyphs, format);
+                        gui::widgets::text_line(region, x, y, text, fits, plain.title_focused, glyphs, format);
+                        });
                     }
                     // The date under the clock (ui-polish-1).
                     if let Some((rect, text)) = date.as_ref().filter(|(rect, _)| !rect.clip(&area).is_empty()) {
@@ -8785,6 +8897,88 @@ fn summary(took: &mut [u64]) -> String {
 // window composed there (k229-blend-1), drawn from pieces kept for each
 // darkness (`gui::shadow::Tiles`, look-1). Within `desktop::with_shadow`
 // (the desktop damages that much on every change to the frame).
+
+/// What `fading` keeps while a fade runs (look-1): the pixels under
+/// the part fading in, and what was drawn there with the key it was
+/// drawn for. Kept from frame to frame - asked afresh each frame, a
+/// 300x500 menu's 600 KiB mapped, faulted in and given back, the menu's
+/// frames took up to 4 ms in gui64-test, the budget being 2 - and let
+/// go when no fade runs (`Animations::fading`).
+#[derive(Default)]
+struct FadeKept {
+    under: Vec<u32>,
+    drawn: Vec<u32>,
+    /// What `drawn` holds: the caller's key for what it draws, and the
+    /// part's place on the screen. None: nothing yet.
+    key: Option<(u64, Rect)>,
+}
+
+impl FadeKept {
+    /// `count` pixels in `pixels`, asked only if it has fewer: false if
+    /// the memory is not there.
+    fn room(pixels: &mut Vec<u32>, count: usize) -> bool {
+        if pixels.len() < count {
+            pixels.clear();
+            if pixels.try_reserve_exact(count).is_err() {
+                return false;
+            }
+            pixels.resize(count, 0);
+        }
+        true
+    }
+}
+
+/// A key for what a fading part shows (FNV-1a over its pieces): drawn
+/// again only when it changes - a letter typed in the menu's search,
+/// the pointer on another row.
+fn fade_key(pieces: &[&[u8]]) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
+    for piece in pieces {
+        for &byte in piece.iter().chain(&[0xFF]) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
+        }
+    }
+    hash
+}
+
+/// Draws with `draw` on `region`, and where something fades in (look-1),
+/// `part` of it - the menu, a notification - laid over what was there
+/// before at `share` of 255: what was under it is kept first and laid
+/// back over at the rest. Drawn whole when `share` is None, or if the
+/// memory to keep it is not there.
+///
+/// While the fade runs what `draw` drew is kept with `key` (what it
+/// shows) and the part's place on the screen (`at`, the region's own
+/// place): the next frames copy it instead of drawing it all again,
+/// unless the key or the place changed. `draw` must draw inside `part`
+/// only.
+#[allow(clippy::too_many_arguments)]
+fn fading(region: &mut Surface, part: Rect, share: Option<u8>, format: &Format, kept: &mut FadeKept, key: impl FnOnce() -> u64, at: (i32, i32), draw: impl FnOnce(&mut Surface)) {
+    let part = part.clip(&region.bounds());
+    let Some(share) = share.filter(|_| !part.is_empty()) else { return draw(region) };
+    let count = part.width as usize * part.height as usize;
+    if !FadeKept::room(&mut kept.under, count) || !FadeKept::room(&mut kept.drawn, count) {
+        kept.key = None;
+        return draw(region);
+    }
+    if let Some(mut keep) = Surface::new(&mut kept.under[..count], part.width, part.height, part.width as usize) {
+        keep.copy(&region.image(), part, 0, 0);
+    }
+    let wanted = (key(), part.offset(at.0, at.1));
+    match Image::new(&kept.drawn[..count], part.width, part.height, part.width as usize).filter(|_| kept.key == Some(wanted)) {
+        Some(drawn) => region.copy(&drawn, drawn.bounds(), part.x, part.y),
+        None => {
+            draw(region);
+            if let Some(mut keep) = Surface::new(&mut kept.drawn[..count], part.width, part.height, part.width as usize) {
+                keep.copy(&region.image(), part, 0, 0);
+                kept.key = Some(wanted);
+            }
+        }
+    }
+    if let Some(image) = Image::new(&kept.under[..count], part.width, part.height, part.width as usize) {
+        region.blend(&image, image.bounds(), part.x, part.y, 255 - share, format);
+    }
+}
 
 impl Server {
     /// The system's own screen (K125), over everything: no window shows
@@ -9542,6 +9736,8 @@ fn main() -> i64 {
         accented: theme,
         accent: gui::accent::DEFAULT,
         shadow_tiles: gui::shadow::Tiles::new(),
+        placed_from: None,
+        fade_kept: Default::default(),
         desktop: Desktop::new(width, height),
         clients: [const { None }; WINDOWS_MAX],
         terminal: None,
@@ -10268,6 +10464,10 @@ fn main() -> i64 {
             animations.advance(now, |id| desktop.window(id).filter(|window| !window.hidden()).map(|window| window.content), &mut |rect| damage.add(rect));
             now
         });
+        // The pixels kept under a fade (look-1) let go once none runs.
+        if !server.animations.fading() && server.fade_kept.iter().any(|kept| kept.under.capacity() > 0 || kept.drawn.capacity() > 0) {
+            server.fade_kept = Default::default();
+        }
         // At most one composition a tick for what the windows drew
         // (display-frame-1). A terminal printing a long output sends
         // damage after every few lines, and on one CPU the display woke

@@ -421,6 +421,52 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// `from`, a rectangle of `source`, laid on `to` of this surface at
+    /// `alpha` of 255, stretched or shrunk to it (look-1: a closed
+    /// window's ghost, shrinking as it fades): each pixel of `to` takes
+    /// the source pixel its place falls on (nearest, in 16.16 fixed-point
+    /// steps, no division a pixel), mixed as `blend` mixes - a row's
+    /// pixels gathered, then `mix_row`'s four or eight at a time. `to`
+    /// is cut to the surface, `from` to `source` - and what is left of
+    /// `from` is what is stretched over the whole of `to`.
+    pub fn blend_scaled(&mut self, source: &Image, from: Rect, to: Rect, alpha: u8, format: &Format) {
+        let from = from.clip(&source.bounds());
+        let area = to.clip(&self.bounds());
+        if alpha == 0 || from.is_empty() || area.is_empty() {
+            return;
+        }
+        // Source steps per destination pixel, 16.16; the pixel's centre.
+        let step_x = (u64::from(from.width) << 16) / u64::from(to.width);
+        let step_y = (u64::from(from.height) << 16) / u64::from(to.height);
+        let source_at = |d: i64, step: u64, size: u32| (((d as u64) * step + step / 2) >> 16).min(u64::from(size) - 1) as usize;
+        let bytes = format.bytes();
+        let mut line = [0u32; WIDE];
+        for y in area.y..area.y + area.height as i32 {
+            let sy = from.y as usize + source_at(i64::from(y - to.y), step_y, from.height);
+            let row = &source.pixels[sy * source.stride..];
+            let mut x = area.x;
+            while x < area.x + area.width as i32 {
+                let count = ((area.x + area.width as i32 - x) as usize).min(WIDE);
+                for (n, pixel) in line[..count].iter_mut().enumerate() {
+                    *pixel = row[from.x as usize + source_at(i64::from(x + n as i32 - to.x), step_x, from.width)];
+                }
+                let under = self.row(x, y, count as u32);
+                if alpha == 255 {
+                    // Whole (a ghost's first frame): a copy, as `mix`
+                    // gives `over` at 255 in any format.
+                    under.copy_from_slice(&line[..count]);
+                } else if bytes {
+                    mix_row(under, &line[..count], alpha);
+                } else {
+                    for (under, &over) in under.iter_mut().zip(&line[..count]) {
+                        *under = format.mix(*under, over, alpha);
+                    }
+                }
+                x += count as i32;
+            }
+        }
+    }
+
     /// Each pixel of `rect` on the surface mixed towards black by one
     /// `alpha` of 255 (look-1: the long straight parts of a window's
     /// shadow) - bit for bit `shade(rect, 0, format, |_, _| alpha)`, but
@@ -1252,6 +1298,63 @@ mod tests {
                 }
             }
             assert_eq!(pixels, want);
+        }
+    }
+
+    #[test]
+    fn a_scaled_blend_takes_the_nearest_pixel_in_every_way() {
+        // look-1: `blend_scaled` against the same worked out a pixel at a
+        // time - shrunk (a ghost at 90%), the same size, stretched; cut
+        // by the surface; XRGB8888 through each way of `mix_row`, rows
+        // wider than WIDE, RGB565, alphas 0 to 255.
+        let rgb565 = Format { red_size: 5, red_shift: 11, green_size: 6, green_shift: 5, blue_size: 5, blue_shift: 0 };
+        let source: Vec<u32> = (0..1200u32 * 6).map(|n| n.wrapping_mul(0x9E37_79B9) & 0x00FF_FFFF).collect();
+        let image = Image::new(&source, 1200, 6, 1200).unwrap();
+        let mut asks = vec![Ask::Scalar, Ask::Four];
+        if simd::way() != Way::Four {
+            asks.push(Ask::Widest);
+        }
+        let cases = [
+            (Rect::new(0, 0, 100, 6), Rect::new(5, 0, 90, 5)),
+            (Rect::new(10, 1, 50, 4), Rect::new(-7, -1, 50, 4)),
+            (Rect::new(0, 0, 30, 3), Rect::new(3, 2, 77, 9)),
+            (Rect::new(0, 0, 1200, 6), Rect::new(-40, 1, 1180, 6)),
+            (Rect::new(1190, 4, 40, 40), Rect::new(0, 0, 9, 9)),
+        ];
+        for ask in asks {
+            for format in [Format::XRGB8888, rgb565] {
+                for alpha in [0u8, 1, 128, 230, 255] {
+                    for (from, to) in cases {
+                        let mut pixels = canvas(12, 1200);
+                        let mut want = pixels.clone();
+                        with_way(ask, || Surface::new(&mut pixels, 1200, 12, 1200).unwrap().blend_scaled(&image, from, to, alpha, &format));
+                        let from = from.clip(&image.bounds());
+                        let mut slow = Surface::new(&mut want, 1200, 12, 1200).unwrap();
+                        let area = to.clip(&slow.bounds());
+                        if alpha != 0 && !from.is_empty() {
+                            for y in area.y..area.y + area.height as i32 {
+                                for x in area.x..area.x + area.width as i32 {
+                                    // The source pixel under the destination
+                                    // pixel's centre, in 16.16 steps - within a
+                                    // pixel of the exact one (checked).
+                                    let near = |d: i32, size: u32, onto: u32| {
+                                        let step = (u64::from(size) << 16) / u64::from(onto);
+                                        let fixed = ((d as u64 * step + step / 2) >> 16).min(u64::from(size) - 1);
+                                        let exact = ((2 * d + 1) as u64 * u64::from(size)) / (2 * u64::from(onto));
+                                        assert!(fixed.abs_diff(exact.min(u64::from(size) - 1)) <= 1);
+                                        fixed
+                                    };
+                                    let (sx, sy) = (near(x - to.x, from.width, to.width), near(y - to.y, from.height, to.height));
+                                    let over = source[(from.y as usize + sy as usize) * 1200 + from.x as usize + sx as usize];
+                                    let under = slow.get(x, y).unwrap();
+                                    slow.put(x, y, format.mix(under, over, alpha));
+                                }
+                            }
+                        }
+                        assert_eq!(pixels, want, "{ask:?}, {from:?} to {to:?}, alpha {alpha}");
+                    }
+                }
+            }
         }
     }
 

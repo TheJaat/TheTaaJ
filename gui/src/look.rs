@@ -1145,11 +1145,11 @@ fn inner_cover(radius: u32, i: u32, j: u32) -> u8 {
     corner_cover(radius - 1, i - 1, j - 1)
 }
 
-/// How round `window`'s top corners are drawn: square when it fills the
-/// screen or half of it (maximised or snapped) and in high contrast,
-/// where nothing is mixed.
-pub fn frame_radius(window: &Window, contrast: bool) -> u32 {
-    if contrast || window.maximised.is_some() {
+/// How round a window's top corners are drawn: square when it fills a
+/// part of the screen (`fills`: maximised or snapped,
+/// `Desktop::fills`) and in high contrast, where nothing is mixed.
+pub fn frame_radius(fills: bool, contrast: bool) -> u32 {
+    if contrast || fills {
         0
     } else {
         FRAME_RADIUS
@@ -2034,13 +2034,11 @@ mod tests {
         let square = draw(0, &mut chrome);
         assert_eq!(at(&square, frame.x, frame.y), t.frame_focused);
         assert!((frame.x..frame.x + frame.width as i32).all(|x| at(&square, x, frame.y + 1) != behind));
-        // Which windows get which: square when maximised or in high
-        // contrast.
-        assert_eq!(frame_radius(&window, false), FRAME_RADIUS);
-        assert_eq!(frame_radius(&window, true), 0);
-        let mut big = window;
-        big.maximised = Some((0, 0, 10, 10));
-        assert_eq!(frame_radius(&big, false), 0);
+        // Which windows get which: square when filling a part of the
+        // screen or in high contrast.
+        assert_eq!(frame_radius(false, false), FRAME_RADIUS);
+        assert_eq!(frame_radius(false, true), 0);
+        assert_eq!(frame_radius(true, false), 0);
     }
 
     #[test]

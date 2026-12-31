@@ -1,6 +1,8 @@
 //! The windows' animations (K231): a window opening fades its content in;
 //! one minimised leaves an outline that shrinks into its task bar button;
-//! one restored grows an outline from the button and fades its content in.
+//! one restored grows an outline from the button and fades its content in;
+//! one maximised, snapped or put back has an outline morph from where it
+//! was to where it goes (look-1, docs/design/look.md §3).
 //!
 //! The rules (the coordinator's, 2026-12-10):
 //! - **Only drawing:** the window is where it will be, and takes keys and
@@ -24,6 +26,8 @@ use gfx::Rect;
 
 /// How long an animation lasts.
 pub const DURATION: u64 = 150_000_000;
+/// A morph's (look-1): the outline crosses more of the screen.
+pub const MORPH_DURATION: u64 = 200_000_000;
 
 /// How many may run at once: more (a script minimising every window) and
 /// the oldest is ended, its window simply shown as it is now.
@@ -44,6 +48,20 @@ pub enum Kind {
     /// Brought back: an outline from the button to its frame, and its
     /// content fades in.
     Restore,
+    /// Maximised, snapped, or put back from either (look-1): an outline
+    /// from the old frame to the new, MORPH_DURATION. The window is at
+    /// its new place from the first moment, as always.
+    Morph,
+}
+
+impl Kind {
+    /// How long it lasts.
+    pub fn duration(self) -> u64 {
+        match self {
+            Kind::Morph => MORPH_DURATION,
+            _ => DURATION,
+        }
+    }
 }
 
 /// One animation of one window.
@@ -93,7 +111,8 @@ impl Animation {
     /// Progress at `now`, eased; None once it has ended.
     fn progress(&self, now: u64) -> Option<u32> {
         let gone = now.saturating_sub(self.start);
-        (gone < DURATION).then(|| ease_out((gone * u64::from(ONE) / DURATION) as u32))
+        let duration = self.kind.duration();
+        (gone < duration).then(|| ease_out((gone * u64::from(ONE) / duration) as u32))
     }
 
     /// What it draws at `now`; None once it has ended.
@@ -101,7 +120,7 @@ impl Animation {
         let p = self.progress(now)?;
         Some(match self.kind {
             Kind::Open => Frame { fade: Some(p), outline: None },
-            Kind::Minimise | Kind::Restore => Frame {
+            Kind::Minimise | Kind::Restore | Kind::Morph => Frame {
                 fade: (self.kind == Kind::Restore).then_some(p),
                 outline: Some(between(self.from, self.to, p)),
             },
@@ -122,10 +141,78 @@ pub fn outline_bands(rect: Rect) -> [Rect; 4] {
     ]
 }
 
+/// Ease-in cubic: slow at first, gone quickly - what the eye reads as
+/// something leaving (look-1's close). `t` and the answer 0..=ONE.
+pub fn ease_in(t: u32) -> u32 {
+    let t = u64::from(t.min(ONE));
+    (t * t * t / (u64::from(ONE) * u64::from(ONE))) as u32
+}
+
+/// How small a closing window's ghost ends, in parts of ONE: 90%.
+pub const GHOST_END: u32 = ONE * 9 / 10;
+/// How many ghosts at once, and how many bytes all of them may hold
+/// (look-1's caches: a 1920x1080 window is 8 MiB). A close past either
+/// simply has no ghost - a window filling a 4K screen (33 MiB) never
+/// has one.
+pub const GHOSTS_MAX: usize = 2;
+pub const GHOSTS_BYTES_MAX: usize = 16 << 20;
+
+/// A closed window's last picture (look-1, docs/design/look.md §3): its
+/// frame and content as they were, kept by the display for DURATION,
+/// drawn fading and shrinking about its centre. The window itself is
+/// gone at once - its clicks and keys go elsewhere; this only draws.
+pub struct Ghost {
+    /// Where the window's frame was.
+    pub frame: Rect,
+    /// Its pixels, `frame`'s size, a row after another.
+    pub pixels: alloc::vec::Vec<u32>,
+    start: u64,
+    /// Its own number (a window's `Id` is used again by the next window).
+    pub number: u32,
+}
+
+/// Where a ghost of `frame` started at `start` is drawn at `now`, and at
+/// what opacity: shrinking to GHOST_END about its centre and fading to
+/// nothing, eased in, over DURATION. None once over.
+pub fn ghost_at(frame: Rect, start: u64, now: u64) -> Option<(Rect, u8)> {
+    let gone = now.saturating_sub(start);
+    if gone >= DURATION {
+        return None;
+    }
+    let p = ease_in((gone * u64::from(ONE) / DURATION) as u32);
+    let size = |full: u32| ((u64::from(full) * u64::from(ONE - (ONE - GHOST_END) * p / ONE)) / u64::from(ONE)).max(1) as u32;
+    let (width, height) = (size(frame.width), size(frame.height));
+    let at = Rect::new(frame.x + (frame.width.saturating_sub(width) / 2) as i32, frame.y + (frame.height.saturating_sub(height) / 2) as i32, width, height);
+    Some((at, (255 * (ONE - p) / ONE) as u8))
+}
+
+/// How long a menu or a notification takes to fade in (look-1).
+pub const FADE: u64 = 100_000_000;
+
+/// What fades in (look-1): the start menu, the notifications.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Faded {
+    Menu,
+    Notices,
+}
+
+/// How opaque something fading in since `start` is at `now`, of 255,
+/// eased out over FADE; None once it is whole.
+pub fn fade_in(start: u64, now: u64) -> Option<u8> {
+    let gone = now.saturating_sub(start);
+    (gone < FADE).then(|| (255 * ease_out((gone * u64::from(ONE) / FADE) as u32) / ONE) as u8)
+}
+
 /// The animations running, and what their frames cost (for the log).
 #[derive(Default)]
 pub struct Animations {
+    /// What is fading in: what, where, since when (look-1).
+    fades: alloc::vec::Vec<(Faded, Rect, u64)>,
     running: alloc::vec::Vec<Animation>,
+    /// Closed windows' ghosts (look-1).
+    ghosts: alloc::vec::Vec<Ghost>,
+    /// The next ghost's number.
+    ghost_number: u32,
     /// Frames drawn while any ran, and those the 10 ms tick would have
     /// drawn but the display was too busy for - skipped, not caught up.
     pub frames: u32,
@@ -141,15 +228,22 @@ impl Animations {
     /// Starts `kind` for window `id` at `now`. An animation of the same
     /// window already running ends (its outline left to be drawn over:
     /// the returned rectangle). The outline goes from `from` to `to`.
-    pub fn start(&mut self, id: Id, kind: Kind, now: u64, from: Rect, to: Rect) -> Option<Rect> {
-        let old = self.stop(id);
-        if self.running.is_empty() {
+    /// A run of animations begins at `now` if none of any sort - moves,
+    /// ghosts, fades - is running: what the log tells of it counted
+    /// from here.
+    fn begin(&mut self, now: u64) {
+        if self.is_empty() {
             self.since = now;
             self.frames = 0;
             self.skipped = 0;
             self.longest = 0;
             self.total = 0;
         }
+    }
+
+    pub fn start(&mut self, id: Id, kind: Kind, now: u64, from: Rect, to: Rect) -> Option<Rect> {
+        let old = self.stop(id);
+        self.begin(now);
         let mut gone = None;
         if self.running.len() == ANIMATIONS_MAX {
             gone = self.running.remove(0).drawn;
@@ -168,13 +262,75 @@ impl Animations {
         self.running.remove(at).drawn
     }
 
-    /// Ends them all: every rectangle to draw over.
+    /// Ends them all: every rectangle to draw over (the ghosts' too).
     pub fn stop_all(&mut self) -> alloc::vec::Vec<Rect> {
-        self.running.drain(..).filter_map(|animation| animation.drawn).collect()
+        let mut over: alloc::vec::Vec<Rect> = self.running.drain(..).filter_map(|animation| animation.drawn).collect();
+        over.extend(self.ghosts.drain(..).map(|ghost| ghost.frame));
+        over.extend(self.fades.drain(..).map(|(_, area, _)| area));
+        over
     }
 
     pub fn is_empty(&self) -> bool {
-        self.running.is_empty()
+        self.running.is_empty() && self.ghosts.is_empty() && self.fades.is_empty()
+    }
+
+    /// `what`, at `area`, starts fading in at `now` (look-1): again from
+    /// nothing if it was already.
+    pub fn start_fade(&mut self, what: Faded, area: Rect, now: u64) {
+        self.begin(now);
+        self.fades.retain(|&(had, _, _)| had != what);
+        self.fades.push((what, area, now));
+    }
+
+    /// `what` is gone (the menu closed): its fade ends, nothing to draw
+    /// over that its going does not.
+    pub fn stop_fade(&mut self, what: Faded) {
+        self.fades.retain(|&(had, _, _)| had != what);
+    }
+
+    /// Whether anything is fading in.
+    pub fn fading(&self) -> bool {
+        !self.fades.is_empty()
+    }
+
+    /// How opaque `what` is drawn at `now`: Some while it fades in.
+    pub fn fade(&self, what: Faded, now: u64) -> Option<u8> {
+        self.fades.iter().find(|&&(had, _, _)| had == what).and_then(|&(_, _, start)| fade_in(start, now))
+    }
+
+    /// A ghost of a window closing at `now` (look-1): its frame, and
+    /// `draw`, which fills the pixels given (`frame`'s size, zeroed) with
+    /// the window as it was. None - and no ghost - if GHOSTS_MAX are
+    /// running, the bytes would pass GHOSTS_BYTES_MAX, or the memory is
+    /// not there (asked with `try_reserve`: a close never fails for it).
+    /// Its number, if made.
+    pub fn ghost(&mut self, frame: Rect, now: u64, draw: impl FnOnce(&mut [u32])) -> Option<u32> {
+        let count = frame.width as usize * frame.height as usize;
+        let held: usize = self.ghosts.iter().map(|ghost| ghost.pixels.len() * 4).sum();
+        if count == 0 || self.ghosts.len() >= GHOSTS_MAX || held + count * 4 > GHOSTS_BYTES_MAX {
+            return None;
+        }
+        let mut pixels = alloc::vec::Vec::new();
+        pixels.try_reserve_exact(count).ok()?;
+        pixels.resize(count, 0);
+        draw(&mut pixels);
+        self.begin(now);
+        self.ghost_number = self.ghost_number.wrapping_add(1);
+        self.ghosts.push(Ghost { frame, pixels, start: now, number: self.ghost_number });
+        Some(self.ghost_number)
+    }
+
+    /// The ghosts to draw at `now`, bottom first: each, where it is
+    /// drawn and at what opacity.
+    pub fn ghosts(&self, now: u64) -> impl Iterator<Item = (&Ghost, Rect, u8)> + '_ {
+        self.ghosts.iter().filter_map(move |ghost| ghost_at(ghost.frame, ghost.start, now).map(|(at, alpha)| (ghost, at, alpha)))
+    }
+
+    /// What lies over the windows at `now`: the outlines and the ghosts'
+    /// frames - where the composition must draw everything, not copy a
+    /// window's content alone, and where the GPU draws no window.
+    pub fn over(&self, now: u64) -> impl Iterator<Item = Rect> + '_ {
+        self.outlines(now).chain(self.ghosts(now).map(|(ghost, _, _)| ghost.frame))
     }
 
     /// Window `id`'s frame at `now`, if it is animated.
@@ -194,6 +350,18 @@ impl Animations {
     /// the log.
     pub fn advance(&mut self, now: u64, content: impl Fn(Id) -> Option<Rect>, damage: &mut impl FnMut(Rect)) -> alloc::vec::Vec<(Id, Kind)> {
         let mut ended = alloc::vec::Vec::new();
+        // A ghost's frame drawn again each frame (it shrinks inside it),
+        // and once more when it is over - then dropped, its memory given
+        // back.
+        self.ghosts.retain(|ghost| {
+            damage(ghost.frame);
+            ghost_at(ghost.frame, ghost.start, now).is_some()
+        });
+        // A fade's area each frame, and once more when it is whole.
+        self.fades.retain(|&(_, area, start)| {
+            damage(area);
+            fade_in(start, now).is_some()
+        });
         self.running.retain_mut(|animation| {
             let frame = animation.at(now);
             if let Some(old) = animation.drawn.take() {
@@ -285,6 +453,107 @@ pub fn changed_reduce_motion(text: &str) -> Option<Result<bool, Refused>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_fades_in_and_ends_whole() {
+        assert_eq!(fade_in(1_000, 1_000), Some(0));
+        let half = fade_in(1_000, 1_000 + FADE / 2).unwrap();
+        assert!(half > 128 && half < 255, "eased out: {half}");
+        assert_eq!(fade_in(1_000, 1_000 + FADE), None);
+        let mut animations = Animations::default();
+        let menu = Rect::new(0, 40, 300, 500);
+        animations.start_fade(Faded::Menu, menu, 1_000);
+        assert!(!animations.is_empty());
+        assert_eq!(animations.fade(Faded::Menu, 1_000), Some(0));
+        assert_eq!(animations.fade(Faded::Notices, 1_000), None);
+        // Started again: from nothing, once.
+        animations.start_fade(Faded::Menu, menu, 2_000);
+        assert_eq!(animations.fade(Faded::Menu, 2_000), Some(0));
+        let mut damaged = alloc::vec::Vec::new();
+        animations.advance(2_000 + FADE / 2, |_| None, &mut |rect| damaged.push(rect));
+        assert_eq!(damaged, [menu]);
+        damaged.clear();
+        animations.advance(2_000 + FADE, |_| None, &mut |rect| damaged.push(rect));
+        assert_eq!(damaged, [menu], "drawn whole once more");
+        assert!(animations.is_empty());
+        // Closed while fading: gone.
+        assert!(!animations.fading());
+        animations.start_fade(Faded::Notices, menu, 0);
+        assert!(animations.fading());
+        animations.stop_fade(Faded::Notices);
+        assert!(animations.is_empty() && !animations.fading());
+    }
+
+    #[test]
+    fn a_ghost_shrinks_and_fades_and_is_let_go() {
+        let frame = Rect::new(100, 100, 400, 300);
+        // At the start: whole, opaque; then smaller about the centre and
+        // fainter; at DURATION, gone.
+        assert_eq!(ghost_at(frame, 1_000, 1_000), Some((frame, 255)));
+        let (half, alpha) = ghost_at(frame, 1_000, 1_000 + DURATION / 2).unwrap();
+        assert!(half.width < 400 && half.width > 360 && alpha < 255 && alpha > 128, "{half:?} {alpha}");
+        // About its centre (to the half pixel an odd difference leaves).
+        assert!((half.x * 2 + half.width as i32 - (frame.x * 2 + 400)).abs() <= 1 && (half.y * 2 + half.height as i32 - (frame.y * 2 + 300)).abs() <= 1, "{half:?}");
+        let (end, faint) = ghost_at(frame, 1_000, 1_000 + DURATION - 1).unwrap();
+        assert!(end.width >= 360 && end.width <= 362 && faint <= 2, "{end:?} {faint}");
+        assert_eq!(ghost_at(frame, 1_000, 1_000 + DURATION), None);
+        assert_eq!(ghost_at(Rect::new(0, 0, 1, 1), 0, DURATION - 1).unwrap().0.width, 1, "never nothing");
+        assert_eq!((ease_in(0), ease_in(ONE), ease_in(ONE * 2)), (0, ONE, ONE));
+
+        let mut animations = Animations::default();
+        let one = animations.ghost(frame, 1_000, |pixels| pixels.fill(7)).unwrap();
+        assert!(!animations.is_empty());
+        let drawn: alloc::vec::Vec<_> = animations.ghosts(1_000).collect();
+        assert_eq!(drawn.len(), 1);
+        assert_eq!((drawn[0].0.number, drawn[0].1, drawn[0].2, drawn[0].0.pixels[5]), (one, frame, 255, 7));
+        assert_eq!(animations.over(1_000).collect::<alloc::vec::Vec<_>>(), [frame]);
+        // Two at most, and never past the bytes; none of nothing.
+        assert!(animations.ghost(Rect::new(0, 0, 10, 10), 1_000, |_| {}).is_some());
+        assert_eq!(animations.ghost(Rect::new(0, 0, 10, 10), 1_000, |_| {}), None, "GHOSTS_MAX");
+        let mut big = Animations::default();
+        assert_eq!(big.ghost(Rect::new(0, 0, 4096, 2048), 0, |_| unreachable!()), None, "past GHOSTS_BYTES_MAX");
+        assert_eq!(big.ghost(Rect::new(0, 0, 0, 10), 0, |_| unreachable!()), None);
+        // Each frame its frame drawn again; dropped when over.
+        let mut damaged = alloc::vec::Vec::new();
+        animations.advance(1_000 + DURATION / 2, |_| None, &mut |rect| damaged.push(rect));
+        assert_eq!(damaged, [frame, Rect::new(0, 0, 10, 10)]);
+        damaged.clear();
+        animations.advance(1_000 + DURATION, |_| None, &mut |rect| damaged.push(rect));
+        assert_eq!(damaged, [frame, Rect::new(0, 0, 10, 10)], "drawn over once more");
+        assert!(animations.is_empty());
+        // Stopping all gives back where they were.
+        animations.ghost(frame, 5, |_| {});
+        assert_eq!(animations.stop_all(), [frame]);
+        assert!(animations.is_empty());
+    }
+
+    #[test]
+    fn a_morph_moves_an_outline_from_the_old_frame_to_the_new() {
+        let mut animations = Animations::default();
+        let (from, to) = (Rect::new(100, 100, 300, 200), Rect::new(0, 40, 1024, 728));
+        assert_eq!(animations.start(5, Kind::Morph, 1_000, from, to), None);
+        let at = |t: u64| animations.frame(5, 1_000 + t);
+        // No fade: the window is drawn as it is; the outline from the old
+        // frame to the new, eased, over MORPH_DURATION.
+        assert_eq!(at(0), Some(Frame { fade: None, outline: Some(from) }));
+        let half = at(MORPH_DURATION / 2).unwrap().outline.unwrap();
+        assert_eq!(half, between(from, to, ease_out(ONE / 2)));
+        assert!(half.width > from.width && half.width < to.width);
+        // Still running past the others' DURATION; over at its own.
+        assert!(at(DURATION + 1).is_some());
+        assert_eq!(at(MORPH_DURATION), None);
+        assert_eq!(Kind::Morph.duration(), MORPH_DURATION);
+        assert_eq!(Kind::Open.duration(), DURATION);
+        // Its frames damage the outline where it was and where it is,
+        // never the content (it does not fade).
+        let mut damaged = alloc::vec::Vec::new();
+        animations.advance(1_000 + MORPH_DURATION / 2, |_| Some(Rect::new(9, 9, 9, 9)), &mut |rect| damaged.push(rect));
+        assert_eq!(damaged, [half]);
+        damaged.clear();
+        assert_eq!(animations.advance(1_000 + MORPH_DURATION, |_| None, &mut |rect| damaged.push(rect)), [(5, Kind::Morph)]);
+        assert_eq!(damaged, [half], "its last outline drawn over");
+        assert!(animations.is_empty());
+    }
 
     #[test]
     fn a_kept_reduce_motion_is_read_whatever_the_file_holds() {

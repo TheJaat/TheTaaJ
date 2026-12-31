@@ -380,8 +380,11 @@ impl Snap {
     }
 
     pub fn from_index(n: u8) -> Option<Snap> {
-        [Snap::Left, Snap::Right, Snap::TopLeft, Snap::TopRight, Snap::BottomLeft, Snap::BottomRight, Snap::Full].get(usize::from(n)).copied()
+        Snap::ALL.get(usize::from(n)).copied()
     }
+
+    /// Every place, in their numbers' order.
+    pub const ALL: [Snap; 7] = [Snap::Left, Snap::Right, Snap::TopLeft, Snap::TopRight, Snap::BottomLeft, Snap::BottomRight, Snap::Full];
 }
 
 /// The left button: the one that raises, drags and closes.
@@ -1812,6 +1815,20 @@ impl Desktop {
         let content_width = width.saturating_sub(2 * BORDER).max(MIN_WIDTH);
         let content_height = height.saturating_sub(TITLE_HEIGHT + 2 * BORDER).max(MIN_HEIGHT);
         (x, y, content_width, content_height)
+    }
+
+    /// Whether a window with this frame fills a part of the screen
+    /// (look-1): its whole room below the panel, a half or a quarter, as
+    /// snapping or the maximise box puts it. The display's own copy of a
+    /// window is placed and sized by the window manager's decisions, not
+    /// told that it is maximised: this is how it knows - its corners
+    /// square (`look::frame_radius`), its going there or back animated.
+    pub fn fills(&self, frame: Rect) -> bool {
+        let frame_of = |(x, y, width, height): (i32, i32, u32, u32)| Rect::new(x, y, width + 2 * BORDER, height + TITLE_HEIGHT + 2 * BORDER);
+        // The maximise box's place: the room from the screen's left edge
+        // (`toggle_maximise`), as Full's from the screen's own x.
+        let (_, top, width, height) = self.snap_place(Snap::Full);
+        frame_of((0, top, width, height)) == frame || Snap::ALL.iter().any(|&snap| frame_of(self.snap_place(snap)) == frame)
     }
 
     /// Snaps a window (K233): moved to the half or quarter, its program
@@ -3256,8 +3273,17 @@ mod tests {
         let r = d.pointer(0, 400, 0);
         assert_eq!(r.moved, Some((counter, 0, top)));
         assert_eq!(r.resize, Some((counter, 510, room - TITLE_HEIGHT - 2)));
-        // Its program answers with that size.
+        // Its program answers with that size: it fills the left half
+        // (look-1), where before it did not.
+        assert!(!d.fills(d.window(counter).unwrap().frame()));
         d.set_size(counter, 510, room - TITLE_HEIGHT - 2);
+        assert!(d.fills(d.window(counter).unwrap().frame()));
+        for snap in Snap::ALL {
+            let (x, y, width, height) = d.snap_place(snap);
+            assert!(d.fills(Rect::new(x, y, width + 2 * BORDER, height + TITLE_HEIGHT + 2 * BORDER)), "{snap:?}");
+            assert!(!d.fills(Rect::new(x + 1, y, width + 2 * BORDER, height + TITLE_HEIGHT + 2 * BORDER)), "{snap:?} moved");
+            assert_eq!(Snap::from_index(snap.index()), Some(snap));
+        }
         // Where it was when the drag began is not kept - where it was
         // dragged to, the moment before it snapped, is: its maximise
         // box puts it back there, at its old size.
