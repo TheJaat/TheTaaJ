@@ -101,11 +101,16 @@ LC_ALL=C sort -o "$OUT/.taaj-headers" "$OUT/.taaj-headers"
     sha256sum "$LIBC_A" "$LIBCXX_A"; } > "$OUT/.taaj-stamp-input" || port_fail "cannot read what the build depends on"
 stamp=$(sha256sum < "$OUT/.taaj-stamp-input" | cut -d' ' -f1)
 rm -f "$OUT/.taaj-stamp-input" "$OUT/.taaj-headers"
-# The test disk's files as built (names and sizes, without TheTaaJ's two
-# fonts, copied below every time): a tree partly deleted is built again.
+# The test disk's files as built (each entry's type and name, and each
+# file's SHA-256; without TheTaaJ's two fonts, copied below every time):
+# a tree partly deleted or changed is built again. No directory sizes,
+# which change on tmpfs and btrfs as files come and go. Its output goes
+# to a file, whose sort fails the script if find or sha256sum did.
 testdata_list() {
-    (cd "$OUT/testdata" 2> /dev/null && find . ! -path ./DejaVuSans.ttf ! -path ./NotoSansDevanagari-Regular.ttf \
-        -printf '%y %P %s\n' | LC_ALL=C sort)
+    (cd "$OUT/testdata" 2> /dev/null &&
+        find . -mindepth 1 ! -path ./DejaVuSans.ttf ! -path ./NotoSansDevanagari-Regular.ttf \
+            \( -type f -exec sha256sum {} + -o -printf '%y %P\n' \)) > "$OUT/.taaj-testdata-list" &&
+        LC_ALL=C sort "$OUT/.taaj-testdata-list"
 }
 if [ ! -f "$OUT/.taaj-stamp" ] || [ "$(cat "$OUT/.taaj-stamp")" != "$stamp" ] || [ ! -f "$OUT/.taaj-testdata" ] ||
     [ "$(testdata_list)" != "$(cat "$OUT/.taaj-testdata")" ]; then

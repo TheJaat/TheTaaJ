@@ -138,9 +138,11 @@ if [ ! -f "$OUT/.taaj-stamp" ] || [ "$(cat "$OUT/.taaj-stamp")" != "$stamp" ]; t
     (cd "$SRC" && find test result -maxdepth 1 -type f && find test/SVG test/URI test/namespaces test/errors \
         test/errors10 test/recurse result/SVG result/URI result/namespaces result/noent result/errors \
         result/errors10 -type f) > "$OUT/testdata.list" || port_fail "the release lacks a test directory"
-    (cd "$SRC" && tar -cf - -T "$OUT/testdata.list") | (cd "$OUT/testdata" && tar -xf -) \
-        || port_fail "cannot copy the tests"
-    rm -f "$OUT/testdata.list"
+    # Through a file, not a pipe: sh has no pipefail, and a pipe would
+    # hide the sending tar's failure.
+    tar -C "$SRC" -cf "$OUT/testdata.tar" -T "$OUT/testdata.list" || port_fail "cannot copy the tests"
+    tar -C "$OUT/testdata" -xf "$OUT/testdata.tar" || port_fail "cannot copy the tests"
+    rm -f "$OUT/testdata.list" "$OUT/testdata.tar"
     # test/xhtml1 and test/xhtmlcomp apart, in xhtml/: their serialized
     # results are libxml2's XHTML serializer's (xmlsave.c, compiled only
     # with HTML), which this build does not have (WebKit never

@@ -2806,7 +2806,7 @@ static void threads(void) {
         if (started[i])
             pthread_join(thread[i], NULL);
     /* The shared faces' answers, now from the main thread alone. */
-    char alone[2][1024];
+    char alone[2][1024] = {{0}}; /* read below even after a failed shape */
     for (int f = 0; f < 2; f++) {
         check(shared_shape(shared[f], shared_texts[f], alone[f], sizeof alone[f]) && strcmp(alone[f], shared_expected[f]) == 0);
         if (strcmp(alone[f], shared_expected[f]) != 0)

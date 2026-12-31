@@ -259,6 +259,14 @@ Each port is a release downloaded once into `host-tools/` and checked against it
   - Round 2 found the XHTML entity checks on a path WebKit's fragments never take, the entityDecl imitation incomplete, and asked for more of WebKit's own paths. The pinned "<&;" finding went to §9's WebKit patch list, and the test now checks only libxml2's handling. The test and UPSTREAM state that the entityDecl hold-back is not imitated. Per-thread error state was added to the thread test, and the nits about the port's code were fixed. The WebKit paths went to §9's integration test list under decision 15.
   - Round 3, under decision 15's bounded question, had nothing blocking.
 
+### Follow-ups to the ports so far
+
+From the last review rounds:
+- harfbuzz-test.c's thread test now zeroes its main-thread answers before shaping. A failed shape used to leave them unread garbage that the checks then read.
+- build-harfbuzz.sh's check that the test tree is as built now records each file's SHA-256 and each other entry's type and name. It used to record directory sizes, which change on tmpfs and btrfs when the two fonts are copied in after it, so every run rebuilt there.
+- build-libxml2.sh copies its test data through a tar file instead of a pipe. sh has no pipefail, so the pipe hid a failure of the sending tar.
+- Both boots passed again on x86_64 and aarch64 with identical counts (HarfBuzz 606, libxml2 163). One independent review found nothing blocking.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.
