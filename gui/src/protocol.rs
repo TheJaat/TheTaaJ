@@ -1083,8 +1083,9 @@ const FULLSCREEN: u8 = 23;
 pub(crate) const CHOOSE_KINDS: u8 = 30;
 // k233-popup-1 (K233, mail 543).
 const POPUP: u8 = 24;
-// login-screen-1: after CHOOSE_KINDS (30), 25-29 being K233's.
-const UNSAVED: u8 = 31;
+// login-screen-1: after CHOOSE_KINDS (30), 25-29 being K233's; 32, not
+// 31, which stack-batch-2's OPEN_PATH takes (login-followups-1).
+const UNSAVED: u8 = 32;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -1223,7 +1224,7 @@ pub enum Request<'a> {
     /// open: 1 with unsaved work"). Every window starts with none. Only
     /// what is said: Log off asks every window to close first, as its
     /// close box would, so a program asks about its work itself. Window
-    /// request 31.
+    /// request 32.
     Unsaved(bool),
     /// Cover the whole screen (true), panel and all, or not any more
     /// (k125-lock-1). Allowed only if the program's manifest says
@@ -1778,6 +1779,12 @@ mod tests {
         }
         // Motion is 0 or 1, nothing else; so is Unsaved (login-screen-1).
         assert_eq!(Request::decode(&[MOTION, 2]), None);
+        // Its number on the wire: 32 (31 is OPEN_PATH's).
+        assert_eq!(UNSAVED, 32);
+        assert_eq!(Request::decode(&[32, 1]), Some(Request::Unsaved(true)));
+        assert_eq!(Request::decode(&[32, 0]), Some(Request::Unsaved(false)));
+        let mut wire = [0u8; 4];
+        assert_eq!(Request::Unsaved(true).encode(&mut wire).map(|n| &wire[..n]), Some(&[32u8, 1][..]));
         assert_eq!(Request::decode(&[UNSAVED, 2]), None);
         assert_eq!(Request::decode(&[UNSAVED]), None);
         assert_eq!(Request::decode(&[UNSAVED, 1, 0]), None);
