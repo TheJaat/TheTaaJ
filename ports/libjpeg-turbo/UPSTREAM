@@ -1,0 +1,44 @@
+libjpeg-turbo 3.2.2 - the JPEG codec with the libjpeg API, by
+D. R. Commander and the libjpeg-turbo contributors, from the
+Independent JPEG Group's libjpeg. Licences (its LICENSE.md): the IJG
+License, the Modified (3-clause) BSD License and the zlib License - all
+permissive, no GPL in what is built.
+
+  from     https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2/libjpeg-turbo-3.2.2.tar.gz
+           sha256 6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a
+           (release 3.2.2, 2026-12-17: the latest stable release on
+           2026-12-31; its .sig checked with gpg against the project's
+           signing key, fingerprint
+           0338 C8D8 D9FD A62C F9C4 21BD 7EC2 DBB6 F4DB F434: good)
+
+Used by WebKit: its JPEG image decoder, and the encoder behind a
+canvas's toDataURL('image/jpeg') (docs/design/webkit.md, section 2).
+tools/build-libjpeg-turbo.sh downloads the release into host-tools/,
+checks it, and builds it with its own CMake files (the host's CMake and
+Ninja, a TheTaaJ toolchain file from tools/port-common.sh) into
+build/libjpeg-turbo/ARCH: lib/libjpeg.a and include/ (jpeglib.h,
+jconfig.h, jmorecfg.h, jerror.h). The libjpeg 6.2 API, as WebKit
+expects. No patches.
+
+Switches (the script explains each): static only; no SIMD (plain C
+first - the x86-64 code needs NASM, AArch64's Neon is a step of its
+own); no TurboJPEG API (WebKit does not use it; it carries its own file
+loaders); no arithmetic encoding (decoding stays on, upstream's
+default); no tools, tests or fuzz targets.
+
+The test (ports/libjpeg-turbo/libjpeg-turbo-test.c, make
+libjpeg-turbo64-test and libjpeg-turbo-aarch64-test), with upstream's
+testorig.jpg, testimgari.jpg, testimgint.jpg and test1.icc on the disk:
+upstream's example.c, linked in with its main renamed, compresses its
+made-up image at quality 95 and decompresses testorig.jpg, and both
+outputs have upstream's known MD5 sums (its CMakeLists.txt,
+MD5_JPEG_EXAMPLE_COMPRESS and MD5_PPM_EXAMPLE_DECOMPRESS); testorig.jpg
+decoded from memory to RGB, RGBA and BGRA gives the same pixels, opaque,
+and scaled by 1/2, 1/4 and 1/8 the promised sizes; baseline and
+progressive encodings of one image decode to the same pixels, the
+progressive one also scan by scan in buffered-image mode; an ICC profile
+written reads back the same; the arithmetic-coded image decodes as its
+Huffman-coded twin, and arithmetic encoding is refused
+(JERR_ARITH_NOTIMPL); a file that is not a JPEG, and one cut inside its
+header, fail through the error handler; one cut in half decodes with a
+warning.

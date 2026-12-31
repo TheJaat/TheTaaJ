@@ -87,6 +87,20 @@ Each port is a release downloaded once into `host-tools/` and checked against it
 - **Sizes:** libsqlite3.a 1.6 MB (x86_64), 1.5 MB (aarch64).
 - **Reviews:** three rounds, the third clean. The second and third were on the seed, the two-program test and checks that could not fail.
 
+### libjpeg-turbo 3.2.2
+
+- **Built:** by its own CMake files (the host's CMake and Ninja, `port_cmake_toolchain`), at TheTaaJ's -O2. Static; no SIMD (plain C first); no TurboJPEG API; no arithmetic encoding (decoding stays on); no tools, tests or fuzz targets. The release's signature checked against the project's key. No patches.
+- **The test** (34 checks, x86_64 and aarch64):
+  - upstream's `example.c`, linked in, compresses at quality 95 and decompresses `testorig.jpg`; both outputs match upstream's known MD5 sums;
+  - RGB, RGBA and BGRA decodes from memory agree; scaled decodes have the promised sizes;
+  - baseline and progressive encodings decode to the same pixels;
+  - the progressive one also through a source that suspends, 512 bytes arriving at a time, in buffered-image mode (WebKit's progressive display): more than one picture, the last the whole image;
+  - an ICC profile round trip;
+  - an arithmetic-coded image decodes as its Huffman twin, and arithmetic encoding is refused;
+  - a non-JPEG, a header cut short and a file cut in half handled through the error handler.
+- **Sizes:** libjpeg.a 0.87 MB (x86_64), 0.70 MB (aarch64).
+- **Reviews:** two rounds, the second clean. The first found a crash on a failure path of the test, CMake checks that compiled but never linked (now they link with libc.a), and the host's CFLAGS able to reach CMake.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.

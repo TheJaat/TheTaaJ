@@ -7673,6 +7673,9 @@ endef
 
 # SQLite 3.55.0 (ports/sqlite): WebKit's storage, libsoup's cookie jar.
 $(eval $(call webkit-port,sqlite,,,,programs))
+# libjpeg-turbo 3.2.2 (ports/libjpeg-turbo): JPEG, decoded and encoded;
+# upstream's test image and ICC profile go on the test disk.
+$(eval $(call webkit-port,libjpeg-turbo,,,src/testimages/testorig.jpg src/testimages/test1.icc src/testimages/testimgari.jpg src/testimages/testimgint.jpg))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of
