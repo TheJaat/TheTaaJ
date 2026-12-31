@@ -85,6 +85,61 @@ No boots and no builds: batch 2's test64 was running on this machine. `~/scratch
 5. **debug-test's second `regs`, `cont` and `stop`** did not wait. Fixed: `next:`.
 6. **Found while auditing, left:** none.
 
+## Tests
+
+Booted on MaK-WSL (KVM for x86_64; AArch64, RISC-V and i686 emulated) on 2026-12-31, after this tree's first build (`make kernel64`'s ISO, `cprogs64`, `user64`, `tfstool-rs`, `tpm-legacy`, then `kernel-aarch64 user-aarch64 cprogs-aarch64 kernel-i686 i686-disk kernel-riscv64 riscv64-disk`), each target once, one at a time, under the test and build locks (other agents' builds and boots were waiting on the same locks, so the times below include waits):
+
+| Target | Result | Wall time |
+|---|---|---|
+| `tpmupdate64-test` | passed | 1719s |
+| `keyringtpm64-test` | passed | 421s |
+| `keyring64-test` | passed | 664s |
+| `aarch64-keyring-test` | passed | 1088s |
+| `aarch64-netdebug-test` | passed | 572s |
+| `riscv64-netdebug-test` | passed | 275s |
+| `i686-test` | passed | 382s |
+| `aarch64-sound-test` | passed | 358s |
+| `escape64-test` | passed | 198s |
+| `aarch64-escape-test` | passed | 28s |
+| `fuzz64-test` | passed | 160s |
+| `aarch64-fuzz-test` | passed | 549s |
+| `keyescape64-test` | passed | 518s |
+| `aarch64-keyescape-test` | passed | 1143s |
+| `netescape64-test` | passed | 239s |
+| `aarch64-netescape-test` | passed | 235s |
+| `portrace64-test` | passed | 283s |
+| `aarch64-portrace-test` | passed | 263s |
+| `race64-test` | passed | 250s |
+| `aarch64-race-test` | passed | 110s |
+| `raceescape64-test` | passed | 262s |
+| `aarch64-raceescape-test` | passed | 62s |
+| `settingsescape64-test` | passed | 24s |
+| `aarch64-settingsescape-test` | passed | 25s |
+| `viewescape64-test` | passed | 21s |
+| `aarch64-viewescape-test` | passed | 85s |
+| `udpdrain64-test` | passed | 40s |
+| `aarch64-udpdrain-test` | passed | 231s |
+| `sysrq64-test` | passed | 26s |
+| `handles64-test` | passed | 38s |
+| `aarch64-handles-test` | passed | 196s |
+| `route64-test` | passed | 76s |
+| `aarch64-route-test` | passed | 37s |
+| `imaged64-test` | passed | 308s |
+| `aarch64-imaged-test` | passed | 292s |
+| `netinfo64-test` | passed | 282s |
+| `aarch64-netinfo-test` | passed | 206s |
+| `pagerrestart64-test` | passed | 229s |
+| `power64-test` | passed | 49s |
+| `aarch64-power-test` | passed | 59s |
+| `signcheck64-test` | passed | 524s |
+| `stall64-test` | passed | 86s |
+| `aarch64-stall-test` | passed | 1399s |
+| `thread64-test` | passed | 112s |
+| `aarch64-thread-test` | passed | 90s |
+| `debug64-test` | passed | 648s |
+
+**46 of 46 passed**, every one the first time: no failure to compare against the old checks, and nothing to fix. The AArch64 part of `sysrq-test.sh` ran inside `sysrq64-test` (it boots both when qemu-system-aarch64 is here). These boots did not hit the case for the ten escape tests' shared check: no `[shell] ran "echo still here"` with text before it in any of their logs; the AArch64 logs did carry three cut service lines of the kind this item is about - `esc[keyd] ready: ...` (aarch64-netescape), `dra[net] this machine is ...` (aarch64-udpdrain), `wi[power] a watcher added` (aarch64-viewescape) - none under a check in those targets. The cut, prompted and doubled forms are the offline proof's.
+
 ## Testing note
 
 ```
@@ -103,4 +158,4 @@ make pagerrestart64-test power64-test aarch64-power-test signcheck64-test
 make stall64-test aarch64-stall-test thread64-test aarch64-thread-test debug64-test
 ```
 
-Not run here: no boot or build was allowed (batch 2's test64 on this machine). The proof above is offline; each target above must pass once before the merge, best in test64.
+Each target above passed once on 2026-12-31 (Tests); test64 runs them all again.
