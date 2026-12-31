@@ -230,6 +230,35 @@ Each port is a release downloaded once into `host-tools/` and checked against it
   - Round 4 found a false "behind a lock" comment, Runic and Tifinagh missing, wrong wording about hb_shape's answer, context options read unlike hb-shape, the shared faces without known answers, and asked for more of WebKit's own paths. The bugs in the port's code were fixed, and language tags added. The WebKit paths went to §9's lists under decision 15.
   - Round 5, under decision 15's bounded question, had nothing blocking.
 
+### libxml2 2.15.4
+
+- **Built:** by its own Meson files, with Meson's `minimum` set and only push, output and threads on (§9, decision 14), plus the tree that SAX2 always brings. This is what WebKit's XML parser uses with XSLT off.
+  - Off: HTML, XPath, XPointer, XInclude, the ISO-8859-2 to -16 decoders, HTTP, FTP, catalogs, the legacy API, iconv, ICU and zlib. WebKit decodes text to UTF-16 itself and loads every resource itself.
+  - The script reads xmlversion.h back as a compiler sees it, and requires exactly OUTPUT, PUSH, THREAD and TREE.
+  - `GIT_CEILING_DIRECTORIES` stops Meson's `git describe` from adding this repository's commit to the library's version string. The script checks that the version string has nothing extra.
+- **The test** (163 checks, x86_64 and aarch64):
+  - the version, and xmlHasFeature for 4 parts on and 30 off;
+  - upstream's runtest.c, unchanged, on the release's test/ and result/ for the parts built: 995 tests, 0 errors, 0 leaks. The two XHTML files' serializer tests are left out, because their expected output needs HTML;
+  - by runtest.c's own functions: its error cases (with no options, entity substitution and old XML 1.0), which it keeps behind validation but which need none, and the two XHTML files' SAX2 callbacks: 94 tests, 0 errors, 0 leaks. One error case declares ISO-8859-5, which is not built in, and is left off;
+  - upstream's testrecurse (49 tests: entity loops caught, a huge document not taken for one), testparser, testchar and testdict, unchanged, each passing;
+  - documents parsed as WebKit parses them (push in UTF-16 in pieces from 1 to 100000 bytes), compared with known answers, and again with SAX callbacks like WebKit's, the callbacks compared. Entity declarations are libxml2's own: WebKit's entityDecl hold-back is not imitated;
+  - fragments as WebKit's appendFragmentSource parses them (xmlParseContent with its callbacks), WebKit's answer and callbacks compared: well formed and not, entities, entities a getEntity callback makes up (as WebKit's XHTML entities, each ended with a NUL), 2000 deep accepted and 3000 refused;
+  - the billion laughs, quadratic blowup, general and parameter entity loops and nesting past the limit, each stopped under WebKit's NOENT and HUGE, pushed and from memory;
+  - external loads, pushed as WebKit pushes: libxml2's own loader reads a local file, which is why WebKit's loader stands in front. A refusing loader stops a general and a parameter entity, input callbacks serve their names, and an entity in ISO-8859-2 is refused. There is no HTTP or FTP in the build at all;
+  - output callbacks, and a write that fails failing the save;
+  - encodings: the built-in ones decoded, and the others (ISO-8859-2, Shift_JIS, EUC-KR) refused;
+  - malformed UTF-16 (lone surrogates, a swapped pair, one in an attribute, an odd byte) refused whatever the pieces; as fragments, after WebKit's own conversion to UTF-8;
+  - 1200 changed documents pushed in random pieces, and each parsed as fragments (counts pinned);
+  - four threads, each finding its own last error after a broken document of its own;
+  - libxml2's counting allocator: no section leaves a block.
+- **The test's scope** (§9, decision 15): libxml2's own behaviour only. WebKit's entityDecl, error handlers, XHTML entity path in documents, parseAttributes, stopParsing and loader sentinel are on §9's WebKit integration test list.
+- **Found for the WebKit port** (§9's WebKit patch list): WebKit's getXHTMLEntity writes the '&' and '<' forms of its shared entity without a terminating NUL, and libxml2 2.15 reads an entity's content to its NUL, not its length: "&LT;&AMP;" in an XHTML document reads "<&;". The WebKit port must end those forms with a NUL. The port test no longer imitates this (moved to the list after round 2).
+- **Sizes:** libxml2.a 0.59 MB (x86_64), 0.58 MB (aarch64); the test program 0.83 MB (x86_64).
+- **Reviews:** three rounds.
+  - Round 1 found 6 gaps and 7 nits: a failing-write check that could not fail, no fragment path, the error cases off, upstream's programs unrun, no malformed UTF-16, and the XHTML SAX2 tests dropped. All were fixed.
+  - Round 2 found the XHTML entity checks on a path WebKit's fragments never take, the entityDecl imitation incomplete, and asked for more of WebKit's own paths. The pinned "<&;" finding went to §9's WebKit patch list, and the test now checks only libxml2's handling. The test and UPSTREAM state that the entityDecl hold-back is not imitated. Per-thread error state was added to the thread test, and the nits about the port's code were fixed. The WebKit paths went to §9's integration test list under decision 15.
+  - Round 3, under decision 15's bounded question, had nothing blocking.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.

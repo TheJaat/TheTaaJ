@@ -279,6 +279,7 @@ The user's decisions of 2026-12-31, on the library ports:
 On the library ports (2026-12-31), taken by the lane's coordinator except where marked as the user's:
 
 13. **HarfBuzz is built without hb-ft**: WPE 2.54.6 draws text through Skia only (`PlatformWPE.cmake` takes `platform/Skia.cmake`, never `FreeType.cmake`), and Skia gives HarfBuzz its metrics through WebKit's own font functions. With FreeType's VARC off (decision 12), HarfBuzz's VARC is compiled out too (`HB_NO_VAR_COMPOSITES`). **AAT shaping (morx, kerx, ankr, trak) stays on** (the user's decision, 2026-12-31), as in upstream's and WebKit's Linux builds: fonts with only AAT tables keep their ligatures and kerning. Its tables are among the hostile test's targets (`ports/harfbuzz/UPSTREAM`).
+14. **libxml2 has only push, output and threads** (with the tree SAX2 always brings): what `XMLDocumentParserLibxml2.cpp`, `XMLDocumentParserScope.cpp` and `XMLErrors.cpp` use with XSLT off. No HTML, XPath, XPointer, XInclude, ISO-8859-2 to -16 decoders, HTTP, FTP, catalogs, legacy API, iconv, ICU or zlib (`ports/libxml2/UPSTREAM`). Encrypted media on GStreamer (`InitDataRegistry.cpp`), off now, would need XPath if it is ever turned on.
 15. **What a library port's own test covers.** A port's test proves the library is built right on TheTaaJ and is robust: upstream's test suites, known answers, identical results on x86_64 and aarch64, hostile input through the library's public API, threads, and checks that can actually fail. WebKit's own calling code (its font functions, its entity callbacks, its error handlers, its XHTML entity path, its subpixel path) is tested when WebKit itself is built and run: it goes on the integration test list below, which becomes WebKit's boot test. Port tests do not imitate WebKit further than they already do. Bugs found in WebKit's use of a library go on the patch list below, to be fixed in the WebKit port itself.
 
 ### WebKit integration test list
@@ -293,6 +294,14 @@ To test when WebKit is built and run (from the library ports' reviews, 2026-12-3
 - **HarfBuzz, UTF-16 in every form** (upstream's test-buffer.c cases: context, lone surrogates): WebKit adds every run as UTF-16 with context. The port test pushes random UTF-16 with lone surrogates and context; test-buffer.c needs GLib.
 - **HarfBuzz, the 16 disabled text-rendering tests:** upstream disables them itself (its DISABLED file: non-Unicode cmaps, rounding differences, under investigation); pinning their results would pin upstream's open questions.
 - **HarfBuzz, language tags from pages:** HarfBuzz keeps every distinct tag in a list it never frees, so a page can grow it. The port test gives it hostile and many tags; how many a page can hand WebKit is WebKit's question.
+- **libxml2, XHTML entities in a document:** WebKit sets its XHTML flag only from the external subset, which xmlParseContent never calls, so its entity path is live in documents with an XHTML public id, not in fragments: content and attribute values (`title='&nbsp;&LT;&AMP;x'`).
+- **libxml2, WebKit's SAX mode on the entity attacks:** laughs, quadratic blowup, loops, nesting and the hostile corpus through WebKit's callbacks (ctxt->node NULL, an entity parsed again per reference), with its entityDecl hold-back and its own expansion limit.
+- **libxml2, an undeclared entity in an XHTML document:** a warning (XML_WAR_UNDECLARED_ENTITY), wellFormed stays 1, the reference vanishes.
+- **libxml2, WebKit's error handlers:** sax->error and sax->warning, no serror and no context handler (in 2.15 a context handler wins), DTD errors through ctxt->vctxt.error.
+- **libxml2, parseAttributes** (every `<?xml-stylesheet?>`): a push parser given one UTF-16 chunk with terminate set, SAX startElementNs only, and nested inside the outer parser's instruction callback.
+- **libxml2, xmlStopParser from a callback** (stopParsing): stop in startElementNs, push another chunk, free.
+- **libxml2, WebKit's loader and output:** its entity loader's "" refusal (an empty entity, not a load error); its writeFunc returning 0 (XML_ERR_INTERNAL_ERROR past 4000 pending bytes: nothing is ever saved through it).
+- **libxml2, upstream's testparser, testchar and testdict inside a block count:** they run unchanged, before the counting sections; their leaks are upstream's own tests' to find.
 
 ### WebKit patch list
 
@@ -300,6 +309,7 @@ Bugs in WebKit's use of these libraries, to fix in the WebKit port:
 
 1. **Runs in a script with no direction of its own are read as glyphs.** For Old Hungarian, Old Italic, Runic, Tifinagh (`HB_DIRECTION_INVALID`), when ComplexTextControllerSkia gives the run the script's own direction, HarfBuzz refuses to shape it and the buffer still holds characters; hb_shape returns nothing and WebKit checks nothing after it. Fix: give such runs the run's own direction (or check the buffer's direction, or its content type GLYPHS after shaping, and fall back).
 2. **The font functions race on first use.** harfBuzzFontFunctions() keeps them in a plain static pointer made on first use, with no lock: threads shaping first at once race. Fix: a function-local static (thread-safe initialisation) or std::call_once.
+3. **The XHTML entity forms lack a terminating NUL.** getXHTMLEntity writes the '&' and '<' forms (character references) into its shared entity without a NUL, and libxml2 2.15 reads an entity's content to its NUL, not its length: "&LT;&AMP;" reads "<&;". Fix: write the NUL (copy the form's length plus one).
 
 The host tools (Ruby, unifdef, Meson, autoconf, automake) are the user's to install. Until they are there, the work is phase 2's libc and kernel gaps, and the ports that build with CMake alone.
 

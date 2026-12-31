@@ -1,0 +1,144 @@
+libxml2 2.15.4 - the XML C parser and toolkit of the GNOME project, by
+Daniel Veillard and the libxml2 contributors. Licence: MIT (Copyright);
+dict.c (Daniel Veillard) and list.c (Gary Pennington and Daniel
+Veillard) are under an ISC-style licence of their own, in their heads.
+Both ask that the copyright notice and permission notice go with every
+copy: the credits page that ships with WebKit must carry them.
+
+  from     https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz
+           sha256 98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821
+           (the latest stable release on 2026-12-31, of 2026-09-01, with
+           the security fixes NEWS lists. GNOME signs no releases; the
+           SHA-256 is the one in GNOME's libxml2-2.15.4.sha256sum beside
+           the tarball, and tools/build-libxml2.sh checks it every time)
+
+Used by WebKit (WPE asks for libxml2 2.9.13 or newer, OptionsWPE.cmake):
+XMLDocumentParserLibxml2.cpp parses XHTML, SVG and other XML documents
+- pages, XMLHttpRequest's responseXML, DOMParser - with a push parser
+(xmlCreatePushParserCtxt, xmlParseChunk) on SAX2 callbacks of its own,
+the text decoded to UTF-16 by WebKit first (xmlSwitchEncoding), with
+XML_PARSE_NOENT | XML_PARSE_HUGE; fragments through a memory parser on
+UTF-8 (appendFragmentSource: xmlCreateMemoryParserCtxt with its
+callbacks copied in, XML_PARSE_NODICT added, xmlParseContent, no
+document; its answer is "well formed, or no error recorded"). In an
+XHTML document its getEntity hands libxml2 HTML's named references
+through one static entity it rewrites for each name. It puts its own
+external entity loader and input callbacks in front of libxml2's,
+which allow only same-origin loads through WebKit's own loader (an
+external entity's bytes go to libxml2 as they came, so libxml2 decodes
+them: one in ISO-8859-2 or Shift_JIS is refused), and registers output
+callbacks that write nothing. XMLDocumentParserScope.cpp sets the
+external entity loader per parse (the error functions only with XSLT);
+XMLErrors.cpp calls nothing of libxml2's. XSLT is off (docs/design/webkit.md, section 9, decision 9):
+libxslt is not ported, and nothing of WebKit's calls XPath or the HTML
+parser then (InitDataRegistry.cpp's XPath is for encrypted media on
+GStreamer, also off).
+
+tools/build-libxml2.sh builds the release by its own Meson files (the
+host's Meson and Ninja, tools/port-common.sh's cross file), release
+build, static, into build/libxml2/ARCH: lib/libxml2.a,
+include/libxml2/libxml and lib/pkgconfig/libxml-2.0.pc. With Meson's
+`minimum` set, only push, output (xmlRegisterOutputCallbacks needs it)
+and threads are on, with the tree that SAX2 always brings. Off: HTML,
+XPath, XPointer, XInclude, the ISO-8859-2 to -16 decoders (UTF-8,
+UTF-16, ISO-8859-1, windows-1252 and US-ASCII are always there; WebKit
+decodes everything else itself), HTTP and FTP (libxml2 fetches nothing),
+catalogs, the legacy API, iconv, ICU, zlib, modules, SAX1, the reader and
+writer, validation, C14N, schemas, Relax-NG, Schematron, regular
+expressions, patterns, debugging, readline, Python and the
+documentation. The script reads the generated xmlversion.h back as a
+compiler sees it and requires its LIBXML_*_ENABLED to be exactly
+OUTPUT, PUSH, THREAD and TREE, and LIBXML_VERSION_EXTRA empty: the
+release lies inside this repository, and Meson's `git describe` would
+otherwise add this repository's commit to xmlParserVersion
+(GIT_CEILING_DIRECTORIES keeps git inside the build). Only libxml2.a is
+built (the programs and the test modules, one of them shared, are not
+for TheTaaJ). No patch.
+
+The boot test (ports/libxml2/libxml2-test.c, `make libxml264-test` and
+`make libxml2-aarch64-test`) runs, on both machines:
+- the library's version and xmlHasFeature: yes to the four parts on, no
+  to the 30 others;
+- upstream's own runner, runtest.c unchanged (ports/libxml2/
+  runtest-main.c renames its main and reads its counts), compiled as
+  upstream compiles it, against the release's test/ and result/
+  directories for the parts this build has: XML from files, from memory,
+  pushed and pushed at every boundary, with and without entity
+  substitution, namespaces, SAX2, URIs and SVG, each output compared with
+  upstream's and checked for leaks by libxml2's counting allocator: 995
+  tests, 0 errors, 0 leaks. test/xhtml1 and test/xhtmlcomp are kept
+  apart on the disk (xhtml/): their serialized output is the XHTML
+  serializer's, which xmlsave.c compiles only with HTML on. Then, by
+  runtest.c's own functions (runtest-main.c): its error cases
+  (test/errors and test/errors10, with no options, entity substitution
+  and old XML 1.0), which runtest.c keeps behind validation but which
+  need none, and the two XHTML files' SAX2 callbacks with and without
+  substitution: 94 tests, 0 errors, 0 leaks (test/errors/759398.xml is
+  left off: it declares ISO-8859-5, which is not built in);
+- upstream's test programs, unchanged, mains renamed: testrecurse
+  (entity loops caught, non-loops and a huge document and DTD not taken
+  for loops; 49 tests, through testrecurse-main.c), testparser,
+  testchar and testdict, each passing;
+- documents parsed as WebKit parses them (push in UTF-16 in pieces of
+  1 to 100000 bytes), the trees serialized and compared with known
+  answers, and the same from memory in UTF-8 as a second look;
+  documents not well formed refused; the document again with SAX
+  callbacks like WebKit's (the encoding switched to UTF-16 before every
+  chunk, a getEntity, an external-subset XHTML check), the callbacks
+  compared. Entity declarations go to libxml2's own xmlSAX2EntityDecl:
+  WebKit's entityDecl, which holds back internal general entities with
+  an '&' until their first use, counts their references against a
+  limit of its own and skips names already declared, is NOT imitated;
+  the entity attacks below test libxml2's own limits;
+- fragments as WebKit's appendFragmentSource parses them, the callbacks
+  and WebKit's answer compared: several roots, text, references,
+  namespaces, comments, instructions and CDATA; an undeclared entity
+  refused, and entities a getEntity callback makes up as WebKit's does
+  for XHTML (nbsp, copy, and '&' and '<' as character references, each
+  ended with a NUL), parsed by libxml2 as it parses any entity's
+  content (the test sets the XHTML flag by hand: WebKit's own fragment
+  parser never sets it); not well
+  formed (mismatched, unclosed, stray end tag, duplicate attribute, a
+  control character); an XML declaration or a document type in content
+  refused; 2000 deep accepted and 3000 refused. (WebKit writes its
+  shared XHTML entity's '&' and '<' forms without a terminating NUL,
+  and libxml2 2.15 reads an entity's content to its NUL, not its
+  length: "&LT;&AMP;" would read "<&;". That is WebKit's bug, on the
+  WebKit patch list in docs/design/webkit.md section 9, and is not
+  tested here);
+- entity attacks under WebKit's options: the billion laughs, quadratic
+  blowup (64 KiB times 20000), entity loops (general and parameter),
+  nesting past the limit, each stopped with libxml2's error, pushed and
+  from memory; a thousand ordinary references expanded;
+- external loads, pushed as WebKit pushes: libxml2's default loader
+  reads a local file (why WebKit's own loader stands in front); a
+  refusing loader, as WebKit's, stops a general and a parameter entity;
+  input callbacks serve their names; an entity in ISO-8859-2 refused.
+  (There is no HTTP or FTP in the build at all: xmlHasFeature says so);
+- output callbacks: a document saved through them, byte for byte; a
+  write callback that fails fails the save, and the output is closed;
+- encodings: UTF-8, UTF-16 both ways with BOMs, ISO-8859-1 and
+  windows-1252 decoded; ISO-8859-2, Shift_JIS, EUC-KR and an unknown name
+  refused, not guessed; malformed UTF-8 an error;
+- malformed UTF-16, as a page's script can hand WebKit (lone high and
+  low surrogates, a swapped pair, a high surrogate last, one in an
+  attribute), pushed in pieces of 1 and 3 bytes: refused as invalid
+  encoding whatever the pieces; the same as fragments, where WebKit
+  first makes each lone surrogate U+FFFD; an odd byte at the end;
+- hostile input: 1200 documents with random bytes changed, pushed in
+  random pieces with WebKit's options (70 well formed, 1130 refused),
+  and each parsed as a fragment, whole and after its document type
+  (45 accepted, 2355 refused), pinned;
+- four threads parsing at once, each also pushing a broken document of
+  its own and finding its own last error (xmlGetLastError is per
+  thread), the main thread's kept through theirs;
+- every section leaves no block of libxml2's allocator behind.
+A host build of the release with the same options and ASan and UBSan
+(clang) gives the same counts with no report.
+Not imitated: WebKit's own calling code beyond what is above (its
+entityDecl hold-back, its error handlers through sax->error and
+sax->warning, its XHTML entity path in documents, parseAttributes for
+<?xml-stylesheet?>, xmlStopParser from its callbacks, its entity
+loader's empty-entity refusal, its output callbacks' write that saves
+nothing). That is tested when WebKit itself is built and run, by the
+WebKit integration test list (docs/design/webkit.md section 9).

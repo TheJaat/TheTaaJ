@@ -7714,6 +7714,12 @@ $(eval $(call webkit-port,icu,,,icudt79l.dat,,20,c++))
 # upstream's shaping tests and their fonts, its fuzzing corpus and its
 # MATH test font (testdata/, kept as directories) on the test disk.
 $(eval $(call webkit-port,harfbuzz,icu64,icu-aarch64,testdata,,30,c++))
+# libxml2 2.15.4 (ports/libxml2): WebKit's XML parsing, minimal (push,
+# output and threads only; no HTML, XPath, HTTP, catalogs, iconv or
+# legacy; XSLT is off, libxslt not ported); upstream's regression
+# tests and expected results (testdata/, kept as directories) on the
+# test disk, run by upstream's runtest.c.
+$(eval $(call webkit-port,libxml2,,,testdata,,20))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of
