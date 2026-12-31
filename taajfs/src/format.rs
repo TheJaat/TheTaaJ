@@ -245,7 +245,15 @@ pub const FEATURE_QUOTAS: u32 = 2;
 /// for them (COMPRESS_ATTRIBUTE).
 pub const FEATURE_COMPRESSION: u32 = 4;
 /// The features this code knows: a volume saying any other is refused.
-pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE | FEATURE_VOLUME_ID | FEATURE_ENCRYPTED | FEATURE_USER_SLOTS | FEATURE_USER_KEYS | FEATURE_RECORD;
+pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE | FEATURE_VOLUME_ID | FEATURE_ENCRYPTED | FEATURE_USER_SLOTS | FEATURE_USER_KEYS | FEATURE_RECORD | FEATURE_POOL;
+/// A version-26 feature (fs-pool-1, docs/design/taajfs-pools.md part 2):
+/// the volume is a pool's, on several devices, and each slot block holds
+/// a member's label after the superblock's sector (`pool.rs`). Only with
+/// FEATURE_VOLUME_ID (the pool's id), never with FEATURE_RECORD,
+/// FEATURE_COPIES or FEATURE_ENCRYPTED. Code of 26 that does not know it
+/// refuses the volume by its features; this code refuses a member's
+/// superblock mounted on its own, as a plain volume.
+pub const FEATURE_POOL: u32 = 512;
 /// A version-22 feature (j115-3): this superblock's commit has a record
 /// (`CommitRecord`) at the pointer after the crypto header
 /// (`RECORD_AT`). The slot is mounted only if every block the record
@@ -273,12 +281,15 @@ pub const FEATURE_INLINE: u32 = 8;
 
 /// The features a volume of `version` may say.
 pub const fn features_of(version: u32) -> u32 {
-    if version >= VERSION_RECORD {
+    if version >= VERSION_BIG {
         FEATURES_KNOWN
+    } else if version >= VERSION_RECORD {
+        // (Pools are of 26 only: a slot of 22 to 25 saying one is invalid.)
+        FEATURES_KNOWN & !FEATURE_POOL
     } else if version >= VERSION_ENCRYPTED {
-        FEATURES_KNOWN & !FEATURE_RECORD
+        FEATURES_KNOWN & !FEATURE_RECORD & !FEATURE_POOL
     } else if version >= VERSION_VOLUME_ID {
-        FEATURES_KNOWN & !FEATURE_ENCRYPTED & !FEATURE_USER_SLOTS & !FEATURE_USER_KEYS & !FEATURE_RECORD
+        FEATURES_KNOWN & !FEATURE_ENCRYPTED & !FEATURE_USER_SLOTS & !FEATURE_USER_KEYS & !FEATURE_RECORD & !FEATURE_POOL
     } else if version >= VERSION_INLINE {
         FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE
     } else if version >= VERSION_QUOTAS {
@@ -1762,6 +1773,9 @@ impl Superblock {
             && (self.features() & FEATURE_USER_SLOTS == 0 || self.features() & FEATURE_ENCRYPTED != 0)
             // So do user keys (K184): seals are what carry them.
             && (self.features() & FEATURE_USER_KEYS == 0 || self.features() & FEATURE_ENCRYPTED != 0)
+            // A pool (fs-pool-1) is named by its volume id, and keeps no
+            // records, no copies and no seals (taajfs-pools.md part 2).
+            && (self.features() & FEATURE_POOL == 0 || self.features() & (FEATURE_VOLUME_ID | FEATURE_RECORD | FEATURE_COPIES | FEATURE_ENCRYPTED) == FEATURE_VOLUME_ID)
             && self.checksum == self.compute_checksum()
     }
 }

@@ -46,6 +46,43 @@ impl core::error::Error for DeviceError {}
 /// `SHARED` says so first).
 const NOT_SHARED: DeviceError = DeviceError::new("this device has no reads through a shared reference");
 
+/// What a device with no sides answers to `mend_sides` (it is never asked:
+/// `read_checked_heal` gives it none to mend).
+const NO_SIDES: DeviceError = DeviceError::new("this device has no sides to mend");
+
+/// Which sides of a pool's column (fs-pool-1, `pool.rs`): a bit for each
+/// member, by its place in the pool's configuration (at most 64 members).
+/// Only ever used in the call that got it: a side set is never kept.
+pub type Sides = u64;
+
+/// What a checked read that may heal found (`read_checked_heal`, fs-pool-1,
+/// docs/design/taajfs-pools.md part 2): whether the bytes given are the
+/// ones the check names, and the sides that gave other bytes, or an error,
+/// before a side that matched - to be written again with the good bytes
+/// (`mend_sides`) if the volume's guard says the pointer is the current
+/// one. A device with no sides says none: `read_checked_block`'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Heal {
+    pub matched: bool,
+    pub sides: Sides,
+}
+
+/// Why a device would not take the generation a volume mounted
+/// (`BlockDevice::mounted`): its own error, or a refusal in words - a
+/// pool's split brain, a member missing without `degraded`, a column
+/// with no side to read (taajfs-pools.md part 2, "Mount").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    Device(DeviceError),
+    Refused(alloc::string::String),
+}
+
+impl From<DeviceError> for Refusal {
+    fn from(error: DeviceError) -> Refusal {
+        Refusal::Device(error)
+    }
+}
+
 pub trait BlockDevice {
     /// Whether the `*_shared` reads below are this device's own (J78):
     /// reads through `&self`, which several threads may make at once
@@ -103,8 +140,72 @@ pub trait BlockDevice {
         Err(NOT_SHARED)
     }
 
+    /// `read_checked_heal`, through `&self` (only where `SHARED`): a
+    /// device that keeps blocks reaches the one under it under its lock.
+    fn read_checked_heal_shared(&self, number: u64, buffer: &mut Block, check: u32) -> Result<Heal, DeviceError> {
+        Ok(Heal { matched: self.read_checked_block_shared(number, buffer, check)?, sides: 0 })
+    }
+
+    /// `mend_sides`, through `&self` (only where `SHARED`).
+    fn mend_sides_shared(&self, number: u64, buffer: &Block, sides: Sides) -> Result<(), DeviceError> {
+        let _ = (number, buffer, sides);
+        Err(NOT_SHARED)
+    }
+
     fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError>;
     fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError>;
+
+    /// Whether this device is a pool (fs-pool-1, `pool.rs`): its slot
+    /// blocks carry labels, a checked read looks at another side when one
+    /// does not match, and a volume on it mends sides through
+    /// `read_checked_heal` and `mend_sides`. A volume whose superblock
+    /// says FEATURE_POOL is mounted only on one. False, the default.
+    fn is_pool(&self) -> bool {
+        false
+    }
+
+    /// The least generation a commit may take, less one (fs-pool-1): the
+    /// highest generation any slot carrying the pool's id holds on any of
+    /// its devices, and every generation the pool has written or tried to
+    /// write in a slot block since - so that no two states ever share a
+    /// generation, after a fallback or a failed final flush either. The
+    /// volume's next generation is one past the higher of this and its
+    /// own. 0, the default: the volume's own is the only one.
+    fn generation_floor(&self) -> u64 {
+        0
+    }
+
+    /// The volume chose the slot of `generation` and mounted it
+    /// (fs-pool-1, mount step 3): a pool takes that generation's
+    /// configuration, judges its members by it, and writes that slot to
+    /// every current member that lacks it (the slot rule) before it takes
+    /// any write. Called once, before the volume writes anything. Ok, the
+    /// default: a device with no slots of its own.
+    fn mounted(&mut self, generation: u64) -> Result<(), Refusal> {
+        let _ = generation;
+        Ok(())
+    }
+
+    /// `read_checked_block`, saying which sides gave other bytes (or an
+    /// error) before one matched (fs-pool-1): a pool reads the side its
+    /// rotation chooses, then each other current side, then the sides
+    /// being rebuilt; the volume mends the sides named, at once, if its
+    /// guard holds (`mend_sides`). A side that matched only while being
+    /// rebuilt names none: its bytes are never another side's source. The
+    /// default: `read_checked_block`'s answer, and no sides.
+    fn read_checked_heal(&mut self, number: u64, buffer: &mut Block, check: u32) -> Result<Heal, DeviceError> {
+        Ok(Heal { matched: self.read_checked_block(number, buffer, check)?, sides: 0 })
+    }
+
+    /// Block `number`'s good bytes - the ones its current pointer's check
+    /// names, as `read_checked_heal` just gave them - written to exactly
+    /// `sides` (fs-pool-1). Not held in a cache as a write: the bytes are
+    /// the committed tree's, so no order matters. A device with no sides
+    /// refuses, the default.
+    fn mend_sides(&mut self, number: u64, buffer: &Block, sides: Sides) -> Result<(), DeviceError> {
+        let _ = (number, buffer, sides);
+        Err(NO_SIDES)
+    }
 
     /// Every block written so far, on the medium - not only in the
     /// device's cache, where a power cut would lose it, or let a later
@@ -708,10 +809,32 @@ impl<D: BlockDevice> BlockDevice for Look<D> {
     fn mend_shared(&self, _: u64, _: &Block) -> Result<(), DeviceError> {
         Err(LOOK_ONLY)
     }
+    fn read_checked_heal_shared(&self, number: u64, buffer: &mut Block, check: u32) -> Result<Heal, DeviceError> {
+        self.0.read_checked_heal_shared(number, buffer, check)
+    }
+    fn mend_sides_shared(&self, _: u64, _: &Block, _: Sides) -> Result<(), DeviceError> {
+        Err(LOOK_ONLY)
+    }
     fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         self.0.read_block(number, buffer)
     }
     fn write_block(&mut self, _: u64, _: &Block) -> Result<(), DeviceError> {
+        Err(LOOK_ONLY)
+    }
+    /// A pool looked at is read as one: its checked reads go to another
+    /// side when one does not match. It is never told a generation was
+    /// mounted (`mounted`, the default here): that would write the slot
+    /// rule's slots, and nothing is written.
+    fn is_pool(&self) -> bool {
+        self.0.is_pool()
+    }
+    fn generation_floor(&self) -> u64 {
+        self.0.generation_floor()
+    }
+    fn read_checked_heal(&mut self, number: u64, buffer: &mut Block, check: u32) -> Result<Heal, DeviceError> {
+        self.0.read_checked_heal(number, buffer, check)
+    }
+    fn mend_sides(&mut self, _: u64, _: &Block, _: Sides) -> Result<(), DeviceError> {
         Err(LOOK_ONLY)
     }
     /// Nothing was written: nothing to wait for.

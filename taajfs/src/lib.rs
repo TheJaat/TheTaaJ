@@ -12,6 +12,9 @@
 //!   query   - the query language of J112: parsed, matched and planned
 //!   btree   - an index as a B+tree of its file's blocks (version 12)
 //!   names   - the names map as such a tree, by directory (version 13)
+//!   pool    - one volume on several devices (fs-pool-1): mirrors,
+//!             stripes and stripes of mirrors, each member's label in
+//!             its slot blocks, the commit across them, assembly
 //!   seal    - an encrypted volume's device (version 21, K184): every
 //!             block sealed, the seals in a tree up to the superblock
 //!   boot_state - an installed disk's kernels A and B (K132): boot.state
@@ -43,6 +46,7 @@ pub mod jama;
 pub mod lz4;
 pub mod names;
 pub mod partition;
+pub mod pool;
 pub mod query;
 pub mod seal;
 pub mod slots;
@@ -50,6 +54,7 @@ pub mod sync;
 pub mod volume;
 
 pub use cache::Cache;
+pub use pool::Pool;
 
 /// Whether the tests run under `tools/coverage.py`, which sets
 /// TAAJ_COVERAGE (taajfs-cov-speed-1): there, the longest tests run
@@ -59,7 +64,7 @@ pub use cache::Cache;
 pub(crate) fn covering() -> bool {
     std::env::var_os("TAAJ_COVERAGE").is_some()
 }
-pub use device::{discard_pieces, BlockDevice, CachingDisk, DeviceError, MemDevice, SparseCachingDisk};
+pub use device::{discard_pieces, BlockDevice, CachingDisk, DeviceError, Heal, MemDevice, Refusal, Sides, SparseCachingDisk};
 pub use volume::{format as format_volume, format17 as format_volume17, format26 as format_volume26, format8 as format_volume8, format_encrypted, format_encrypted_with, Error, FileInfo, HeldVersion, Metadata, Scrub, ScrubCounts, Trim, View, Volume, WipeBegun, Wiped, Reseal};
 
 /// The test build's allocator (fs-pool-1): the system's, counting the
