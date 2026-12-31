@@ -378,7 +378,7 @@ impl<M: BlockDevice> PoolOps<Cache<Pool<M>>> for PoolAdmin<M> {
                     let mut said = format!("{what} done: {} blocks read, {} mended, {} lost, {} unknown, {} not read (a device's error); {} steps in {} ms", c.pairs, c.mended, c.lost, c.unknown, c.errors, walk.steps + 1, now.saturating_sub(walk.began));
                     if walk.scrub.resilvered() {
                         said.push_str("; the members rebuilt are ONLINE");
-                    } else if walk.scrub.waits() {
+                    } else if walk.scrub.waits() && volume.device_mut().device_mut().resilver_stamp().is_some() {
                         said.push_str("; members are still being rebuilt: the next walk in a minute");
                         self.pause_until = now + RETRY_MS;
                     }
@@ -389,6 +389,8 @@ impl<M: BlockDevice> PoolOps<Cache<Pool<M>>> for PoolAdmin<M> {
                 }
                 Err(error) => {
                     volume.scrub_stop();
+                    // A scrub asked for goes again too, not only a resilver.
+                    self.scrub_asked |= walk.asked;
                     let said = format!("the walk stopped: {error}; again in a minute");
                     lines.push(said.clone());
                     self.last = Some(said);

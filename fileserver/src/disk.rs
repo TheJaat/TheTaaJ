@@ -1030,9 +1030,10 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         ops.request(&mut self.volume, number, data)
     }
 
-    /// Not while the store's own SCRUB walks (one walk at a time).
+    /// Not while the store's own SCRUB walks (one walk at a time), nor
+    /// while resting (`pool_step` takes none then).
     fn pool_owed(&mut self) -> bool {
-        self.scrub.is_none() && self.pool.as_mut().is_some_and(|p| p.owed(&mut self.volume))
+        self.scrub.is_none() && !self.resting.is_some_and(|resting| resting()) && self.pool.as_mut().is_some_and(|p| p.owed(&mut self.volume))
     }
 
     fn pool_due_ms(&mut self) -> Option<u64> {

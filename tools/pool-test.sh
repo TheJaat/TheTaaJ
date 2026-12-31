@@ -65,7 +65,7 @@ P1=$LOG.p1.img
 P2=$LOG.p2.img
 POOL=$LOG.pool
 clean() {
-    rm -f "$A" "$B" "$C" "$D" "$D.before" "$P1" "$P2" "$POOL" "$LOG".m?.img "$LOG.stripe" "$LOG.payload" "$LOG.hello" "$LOG.pools" "$LOG.got" "$LOG.away"
+    rm -f "$A" "$B" "$C" "$D" "$D.before" "$P1" "$P2" "$POOL" "$LOG".m?.img "$LOG.stripe" "$LOG.payload" "$LOG.hello" "$LOG.pools" "$LOG.got" "$LOG.away" "$LOG.status" "$LOG.fsck"
 }
 clean
 

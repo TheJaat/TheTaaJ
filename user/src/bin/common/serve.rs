@@ -2842,7 +2842,9 @@ pub fn serve_extra<'a, S: Store>(
                 // committed volume, as before smallfiles-3 (night-b5's
                 // merge). (Or a wake to look for power again, at the top
                 // of the loop: fs-suspend-1, night-b13's merge.)
-                if run_duties(&mut service, name, &mut deferred, wait.is_some()).is_err() {
+                // (A pool's walk whose pause ended counts as a step owed.)
+                let step_owed = wait.is_some() || pool_due.is_some_and(|when| taaj::ticks() >= when);
+                if run_duties(&mut service, name, &mut deferred, step_owed).is_err() {
                     return CANNOT_WRITE;
                 }
                 // Its pages written while nothing else comes: committed
