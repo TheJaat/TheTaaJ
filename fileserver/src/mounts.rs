@@ -441,6 +441,11 @@ impl<K: Sticks> Store for Mounts<K> {
     /// On the base or a stick mounted to be written: its owed wipe is
     /// stepped with the others' (`owed_wipe_step`).
     fn remove_wiped(&mut self, name: &str) -> Result<u8, Status> {
+        // Not on a pool: its owed wipe is not stepped here (a removal
+        // promised wiped and never wiped).
+        if self.pools.iter().any(|(pool, _)| pool == first(name).0) {
+            return Err(Status::NotSupported);
+        }
         self.on(name, true, |s, rest| s.remove_wiped(rest))
     }
 
@@ -1187,6 +1192,8 @@ mod tests {
         assert_eq!(m.pool_request("tank", 5, &[]).unwrap(), b":5");
         assert_eq!(m.pool_request("tank/sub", 0, &[]).unwrap(), b"sub:0");
         assert_eq!(m.pool_request("nothere", 0, &[]), Err(Status::NotFound));
+        // A removal promised wiped: not on a pool (its wipe is not stepped).
+        assert_eq!(m.remove_wiped("tank/f"), Err(Status::NotSupported));
         // An answer longer than a message: cut, its end marked.
         let mut message = [0u8; MESSAGE_MAX];
         let n = Request::new(protocol::POOL, "tank", 99).encode(&mut message).unwrap();

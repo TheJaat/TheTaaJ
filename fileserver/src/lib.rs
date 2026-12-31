@@ -2522,7 +2522,12 @@ pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: 
     let room = reply.len() - 1;
     let payload = if payload.len() > room {
         let mut cut = payload;
-        cut.truncate(room - 4);
+        // (On a character's boundary, where the answer is text.)
+        let mut end = room - 4;
+        while end > 0 && cut[end] & 0xC0 == 0x80 {
+            end -= 1;
+        }
+        cut.truncate(end);
         cut.extend_from_slice(b"\n...");
         cut
     } else {

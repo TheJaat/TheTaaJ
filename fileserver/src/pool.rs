@@ -257,14 +257,14 @@ impl<M: BlockDevice> PoolOps<Cache<Pool<M>>> for PoolAdmin<M> {
             }
             REPLACE | ATTACH | DETACH | OFFLINE | ONLINE | ADD => {
                 volume.device_mut().device_mut().set_overwrite(number & FORCE != 0);
-                let before = volume.device_mut().device_mut().config().clone();
+                let before = volume.device_mut().device_mut().applied();
                 let done = self.change(volume, number, data);
                 let pool = volume.device_mut().device_mut();
                 // Made, and the commit after it failed: not "refused" -
                 // the change is the pool's, and lands with the next commit.
                 let done = match done {
-                    Err(why) if *pool.config() != before && pool.ended() => Ok(format!("made, but the commit after it failed ({why}) and the pool's mount is over: whether it landed, mnt's next start says")),
-                    Err(why) if *pool.config() != before => Ok(format!("made, but the commit after it failed ({why}): it lands with the next commit")),
+                    Err(why) if pool.applied() != before && pool.ended() => Ok(format!("made, but the commit after it failed ({why}) and the pool's mount is over: whether it landed, mnt's next start says")),
+                    Err(why) if pool.applied() != before => Ok(format!("made, but the commit after it failed ({why}): it lands with the next commit")),
                     done => done,
                 };
                 pool.set_overwrite(false);

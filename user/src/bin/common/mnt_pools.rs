@@ -142,19 +142,26 @@ impl Shelf {
 
 /// The pool and member whose slot `device` holds, newest first.
 fn slot_of(device: &mut Region) -> Option<([u8; ID_SIZE], [u8; ID_SIZE], u64)> {
+    slot_read(device).ok().flatten()
+}
+
+/// As `slot_of`; Err if neither slot block could be read.
+fn slot_read(device: &mut Region) -> Result<Option<([u8; ID_SIZE], [u8; ID_SIZE], u64)>, ()> {
     let mut best: Option<([u8; ID_SIZE], [u8; ID_SIZE], u64)> = None;
+    let mut read = false;
     for number in [taajfs::format::SUPER_A, taajfs::format::SUPER_B] {
         let mut block = taajfs::format::empty_block();
         if device.read_block(number, &mut block).is_err() {
             continue;
         }
+        read = true;
         if let Some((sb, label)) = parse_slot(&block) {
             if best.is_none_or(|(_, _, g)| sb.generation > g) {
                 best = Some((label.pool, label.member, sb.generation));
             }
         }
     }
-    best
+    if read { Ok(best) } else { Err(()) }
 }
 
 fn random(out: &mut [u8]) {
@@ -273,9 +280,15 @@ pub struct Refused {
 pub fn start(shelf: &Rc<Shelf>, files: Option<&Files>) -> (Vec<(String, Box<dyn Store>)>, Vec<Refused>) {
     // Every place read once: which pool's member it is.
     let mut found: Vec<([u8; ID_SIZE], Vec<Place>)> = Vec::new();
+    let mut unreadable = Vec::new();
     for place in shelf.places() {
         let Ok(mut region) = shelf.region(place) else { continue };
-        if let Some((pool, _, _)) = slot_of(&mut region) {
+        let Ok(slot) = slot_read(&mut region) else {
+            println!("[mnt] {}: neither of its slot blocks can be read - a pool's member there is not known", place.name());
+            unreadable.push(place);
+            continue;
+        };
+        if let Some((pool, _, _)) = slot {
             match found.iter_mut().find(|(id, _)| *id == pool) {
                 Some((_, places)) => places.push(place),
                 None => found.push((pool, alloc::vec![place])),
@@ -291,7 +304,16 @@ pub fn start(shelf: &Rc<Shelf>, files: Option<&Files>) -> (Vec<(String, Box<dyn 
         places.retain(|p| p.part.is_some() || !partitioned.contains(&p.disk));
     }
     found.retain(|(_, places)| !places.is_empty());
-    let lines = read_lines(files);
+    let mut lines = read_lines(files);
+    // A device that could not be read may be any pool's member: no pool
+    // is mounted degraded while one is, or a passing error would choose
+    // the side (and the floor not count that member).
+    if !unreadable.is_empty() && lines.iter().any(|l| l.degraded) {
+        println!("[mnt] no pool mounted degraded: a disk's slot blocks could not be read (above)");
+        for line in lines.iter_mut() {
+            line.degraded = false;
+        }
+    }
     let mut mounted = Vec::new();
     let mut refused = Vec::new();
     let mut unnamed = 0;

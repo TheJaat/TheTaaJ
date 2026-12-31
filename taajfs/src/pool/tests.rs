@@ -3252,7 +3252,29 @@ fn a_new_device_holding_something_else_is_refused_unless_forced() {
     let mut block = empty_block();
     block[1080..1082].copy_from_slice(&0xEF53u16.to_le_bytes());
     ext.write_block(0, &block).unwrap();
-    let cases = [(disk_with_a_volume(1024), "a TaajFS volume"), (other_pool, "a member of another pool"), (gpt, "a GPT partition table"), (mbr, "a partition table or a boot sector"), (ext, "an ext2, ext3 or ext4 volume")];
+    let at = |number: u64, offset: usize, bytes: &[u8]| {
+        let mut disk = Disk::new(1024);
+        let mut block = empty_block();
+        block[offset..offset + bytes.len()].copy_from_slice(bytes);
+        disk.write_block(number, &block).unwrap();
+        disk
+    };
+    let cases = [
+        (disk_with_a_volume(1024), "a TaajFS volume"),
+        (other_pool, "a member of another pool"),
+        (gpt, "a GPT partition table"),
+        (mbr, "a partition table or a boot sector"),
+        (ext, "an ext2, ext3 or ext4 volume"),
+        (at(0, 0, b"XFSB"), "an XFS volume"),
+        (at(0, 0, b"LUKS\xba\xbe"), "a LUKS encrypted volume"),
+        (at(0, 4086, b"SWAPSPACE2"), "a swap area"),
+        (at(8, 1, b"CD001"), "an ISO 9660 volume"),
+        (at(16, 64, b"_BHRfS_M"), "a btrfs volume"),
+        (at(1, 100, b"x"), "not blank"),
+    ];
+    // (Bytes in block 16 alone: refused too.)
+    assert!(foreign_contents(&mut at(16, 7, b"x"), b"pool-of-the-fs!!").unwrap().is_some_and(|what| what.contains("not blank")));
+    assert!(foreign_contents(&mut Disk::new(1024), b"pool-of-the-fs!!").unwrap().is_none(), "a blank disk holds nothing");
     let (mut v, files) = mirror_with_files();
     let generation = v.superblock().generation;
     for (disk, what) in cases.iter().cloned() {

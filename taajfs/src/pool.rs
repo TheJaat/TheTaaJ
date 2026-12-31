@@ -819,6 +819,9 @@ pub struct Pool<M: BlockDevice> {
     /// change is known to be taken - a refused change has no side effect
     /// (fs-pool-1, phase 3).
     staged: Option<Staged<M>>,
+    /// Staged changes applied so far (`apply_staged`): whether a change
+    /// was made, told apart from one refused, whatever came after.
+    applied: u64,
 }
 
 /// The most events a pool keeps for the log between two `take_events`.
@@ -1133,6 +1136,7 @@ impl<M: BlockDevice> Pool<M> {
             events: Vec::new(),
             events_dropped: 0,
             staged: None,
+            applied: 0,
         };
         pool.base = pool.config.clone();
         for member in aside {
@@ -1285,6 +1289,7 @@ impl<M: BlockDevice> Pool<M> {
             events: Vec::new(),
             events_dropped: 0,
             staged: None,
+            applied: 0,
         };
         made.map_devices();
         Ok(made)
@@ -1611,7 +1616,7 @@ impl<M: BlockDevice> Pool<M> {
 
     /// Block `logical` through its check (part 2, "Checked reads"): each
     /// side in `read_order` until one matches. The sides that gave other
-    /// bytes or an error before it, unless the one that matched is being
+    /// bytes before it (not those that gave an error: no damage seen), unless the one that matched is being
     /// rebuilt (its bytes are never another side's source). No match: a
     /// device error if a side gave one (a disk gone for a moment is not
     /// damage), else a mismatch - as for a block no side may give before
@@ -2526,8 +2531,9 @@ fn pool_slots_of<M: BlockDevice>(device: &mut M, pool: &[u8; ID_SIZE]) -> Result
 
 /// What a device given as a new member holds that is not this pool's
 /// (fs-pool-1, phase 3), if anything: a member of another pool, a TaajFS
-/// volume, a partition table or boot sector, an ext2/3/4 volume - said in
-/// words, for the refusal that names it. A blank device, or one whose
+/// volume, a partition table or boot sector, an ext2/3/4, XFS, LUKS,
+/// swap, ISO 9660 or btrfs volume, or any bytes not zero in blocks 0, 1,
+/// 8 and 16 - said in words, for the refusal that names it. A blank device, or one whose
 /// slots are this pool's own (a former member, a member of a group being
 /// added), holds nothing foreign. A device whose first blocks cannot be
 /// read is refused for that.
@@ -2563,13 +2569,46 @@ pub fn foreign_contents<M: BlockDevice>(device: &mut M, pool: &[u8; ID_SIZE]) ->
         }
     }
     if found.is_none() && !ours {
-        if &first[512..520] == b"EFI PART" {
-            found = Some(String::from("a GPT partition table"));
-        } else if first[510] == 0x55 && first[511] == 0xAA {
-            found = Some(String::from("a partition table or a boot sector (MBR, FAT, exFAT or NTFS)"));
-        } else if u16::from_le_bytes([first[1080], first[1081]]) == 0xEF53 {
-            found = Some(String::from("an ext2, ext3 or ext4 volume"));
+        let mut second = empty_block();
+        device.read_block(SUPER_B, &mut second).map_err(|e| format!("its block {SUPER_B} cannot be read ({e})"))?;
+        // Blocks 8 and 16 (an ISO 9660 volume's descriptors at 32 KiB, a
+        // btrfs superblock at 64 KiB), where the device has them.
+        let mut far = [None, None];
+        let size = device.blocks();
+        for (n, number) in [8u64, 16].into_iter().enumerate() {
+            if size.is_some_and(|size| number >= size) {
+                continue;
+            }
+            let mut block = empty_block();
+            match device.read_block(number, &mut block) {
+                Ok(()) => far[n] = Some(block),
+                // (A device that cannot say its size may be that small.)
+                Err(_) if size.is_none() => {}
+                Err(e) => return Err(format!("its block {number} cannot be read ({e})")),
+            }
         }
+        found = if &first[512..520] == b"EFI PART" {
+            Some(String::from("a GPT partition table"))
+        } else if first[510] == 0x55 && first[511] == 0xAA {
+            Some(String::from("a partition table or a boot sector (MBR, FAT, exFAT or NTFS)"))
+        } else if u16::from_le_bytes([first[1080], first[1081]]) == 0xEF53 {
+            Some(String::from("an ext2, ext3 or ext4 volume"))
+        } else if &first[..4] == b"XFSB" {
+            Some(String::from("an XFS volume"))
+        } else if &first[..6] == b"LUKS\xba\xbe" {
+            Some(String::from("a LUKS encrypted volume"))
+        } else if &first[4086..4096] == b"SWAPSPACE2" {
+            Some(String::from("a swap area"))
+        } else if far[0].as_ref().is_some_and(|b| &b[1..6] == b"CD001") {
+            Some(String::from("an ISO 9660 volume"))
+        } else if far[1].as_ref().is_some_and(|b| &b[64..72] == b"_BHRfS_M") {
+            Some(String::from("a btrfs volume"))
+        } else if first.iter().chain(second.iter()).chain(far.iter().flatten().flat_map(|b| b.iter())).any(|&byte| byte != 0) {
+            // Not blank, and nothing known: never taken as blank.
+            Some(String::from("data in its first blocks of a kind not known here (not blank)"))
+        } else {
+            None
+        };
     }
     Ok(found)
 }
@@ -2745,6 +2784,19 @@ impl<M: BlockDevice> Pool<M> {
     /// staged: nothing done. For `pool add`: the volume's size after
     /// commit B, and whether commit A is to be made.
     pub fn apply_staged(&mut self) -> Result<Option<(u64, bool)>, String> {
+        let done = self.apply_staged_now();
+        if done.is_ok() {
+            self.applied += 1;
+        }
+        done
+    }
+
+    /// How many staged changes were applied (`apply_staged`).
+    pub fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    fn apply_staged_now(&mut self) -> Result<Option<(u64, bool)>, String> {
         match self.staged.take() {
             None => Ok(None),
             Some(Staged::Replace { old, device, id }) => self.do_replace(&old, device, id).map(|()| None),
@@ -3241,6 +3293,7 @@ impl<M: BlockDevice> Pool<M> {
             events: Vec::new(),
             events_dropped: 0,
             staged: None,
+            applied: 0,
         };
         pool.map_devices();
         Ok(pool)

@@ -4689,9 +4689,6 @@ fn owed_wipe_step<S: Store>(service: &mut Service<S>) {
     }
 }
 
-/// One file of a home being sealed with its user's key (k184-wipe-1,
-/// begun by the log-in's USER_KEY_SET on a home made before per-user
-/// keys), if one is: requests are answered between its steps.
 /// One step of a pool's walk (fs-pool-1, phase 3: a scrub, a resilver),
 /// taken only when no request waits - a busy service's requests come
 /// first - and its lines for the log: progress, mends, members failed.
@@ -4701,6 +4698,9 @@ fn pool_step<S: Store>(service: &mut Service<S>) {
     }
 }
 
+/// One file of a home being sealed with its user's key (k184-wipe-1,
+/// begun by the log-in's USER_KEY_SET on a home made before per-user
+/// keys), if one is: requests are answered between its steps.
 fn reseal_step<S: Store>(service: &mut Service<S>) {
     match service.store.reseal_step() {
         None => {}
