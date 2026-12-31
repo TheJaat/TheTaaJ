@@ -3106,6 +3106,19 @@ pub fn memory_read_until(memory: Handle, offset: u64, buffer: &mut [u8], deadlin
     abi::decode(syscall5(call::MEMORY_READ, memory, offset, buffer.as_mut_ptr() as u64, buffer.len() as u64, deadline.max(1))).map(|_| ())
 }
 
+/// `memory_read` that never waits on a pager (paged-hang-fix-1): with a
+/// deadline already gone, plain memory is read as by `memory_read`, a
+/// page a pager gives is read only if it is in memory now - never asked
+/// for (TimedOut otherwise) - and a paged object whose pager is not a
+/// file service's is WrongType, as before. Without a deadline MEMORY_READ
+/// reads a mixed image imaged marked through its pieces' pagers, waiting
+/// for as long as they take: a file service reading a client's copy of
+/// one of its own images would wait on itself. For a service reading
+/// what a client handed it.
+pub fn memory_read_now(memory: Handle, offset: u64, buffer: &mut [u8]) -> Result<(), Error> {
+    memory_read_until(memory, offset, buffer, 1)
+}
+
 /// `bytes` copied into the memory object at `offset` (memrw-1,
 /// MEMORY_WRITE): needs WRITE, and the object not sealed; as
 /// `memory_read` otherwise.
@@ -3113,17 +3126,29 @@ pub fn memory_write(memory: Handle, offset: u64, bytes: &[u8]) -> Result<(), Err
     abi::decode(syscall5(call::MEMORY_WRITE, memory, offset, bytes.as_ptr() as u64, bytes.len() as u64, 0)).map(|_| ())
 }
 
-/// `buffer.len()` bytes of `memory` from `offset`, by MEMORY_READ - no
-/// mapping made, so no page flushed when it would be taken away again
-/// (memrw-2, K281) - or, for an object the call does not take (a paged
-/// one, a device's: WrongType), mapped read-only, copied and unmapped.
-/// For a service that takes a client's memory for one request and needs
-/// a copy of it (a paste's text, a drag's): what `block_service` does
-/// for a disk write. At most `abi::MEMORY_COPY_MAX` bytes, as the call.
-/// InvalidArgument past the object's end; the call's or the map's error
-/// otherwise.
+/// `buffer.len()` bytes of `memory` from `offset`, by MEMORY_READ that
+/// never waits on a pager (`memory_read_now`) - no mapping made, so no
+/// page flushed when it would be taken away again (memrw-2, K281) - or,
+/// for an object the call does not take but no
+/// pager gives a page of (not RAM of its own: a device's, a composed
+/// one), mapped RESIDENT, copied and unmapped. For a service that takes
+/// a client's memory for one request and needs a copy of it (a paste's
+/// text, a drag's): what `block_service` does for a disk write. At most
+/// `abi::MEMORY_COPY_MAX` bytes, as the call. InvalidArgument past the
+/// object's end; the call's or the map's error otherwise.
+///
+/// A paged object is never mapped (paged-hang-fix-1): anyone may make
+/// one (MEMORY_PAGED) and never answer its faults, and a touch of a
+/// mapping of it would wait on that program for ever, or end the reader
+/// with a page lost. Before, this mapped it and touched it. Now one whose
+/// pager is not a file service's is WrongType; a file service's object
+/// (an alias of one, a file's shared object) or a mixed image imaged
+/// marked gives its bytes only if every page asked for is in memory -
+/// TimedOut otherwise, and BadAddress for a page lost: never a wait, and
+/// never the end of the reader. No sender of a paste, a drag or a write
+/// hands one over; whether one is taken depends on what is in memory.
 pub fn memory_read_or_map(memory: Handle, offset: u64, buffer: &mut [u8]) -> Result<(), Error> {
-    match memory_read(memory, offset, buffer) {
+    match memory_read_now(memory, offset, buffer) {
         Err(Error::WrongType) => {}
         done => return done,
     }
@@ -3131,33 +3156,46 @@ pub fn memory_read_or_map(memory: Handle, offset: u64, buffer: &mut [u8]) -> Res
     if memory_size(memory)? < end {
         return Err(Error::InvalidArgument);
     }
-    let base = memory_map(memory, false)?;
+    let base = memory_map_resident(memory)?;
     // SAFETY: a read-only mapping of the whole object, at least `end`
-    // bytes (checked above), until the unmap below; `buffer` is ours.
+    // bytes (checked above), no page of which a pager gives (RESIDENT),
+    // until the unmap below; `buffer` is ours.
     unsafe { base.add(offset as usize).copy_to_nonoverlapping(buffer.as_mut_ptr(), buffer.len()) };
-    let _ = memory_unmap(base);
+    let _ = memory_unmap(base.cast_mut());
     Ok(())
 }
 
-/// `bytes` into `memory` at `offset`: MEMORY_WRITE, or mapped writable,
-/// copied and unmapped for an object the call does not take - as
-/// `memory_read_or_map`, the other way. Needs WRITE and the object not
-/// sealed, whichever way it goes.
+/// `bytes` into `memory` at `offset`: MEMORY_WRITE alone, now
+/// (paged-hang-fix-1). Needs WRITE and the object not sealed. WrongType
+/// for an object the call does not take - a paged one above all: it was
+/// mapped writable and written before, which a pager that never answers
+/// a fault turned into a reader stopped for ever. No other object the
+/// call refuses can be told apart from a paged one without mapping it,
+/// so none is mapped. At most `abi::MEMORY_COPY_MAX` bytes.
 pub fn memory_write_or_map(memory: Handle, offset: u64, bytes: &[u8]) -> Result<(), Error> {
-    match memory_write(memory, offset, bytes) {
-        Err(Error::WrongType) => {}
-        done => return done,
+    memory_write(memory, offset, bytes)
+}
+
+/// Maps `memory` - writable if asked - only if it is plain memory of its
+/// own (paged-hang-fix-1): for a service writing a client's object it
+/// was lent (a READ_INTO's big transfer), which no MEMORY_MAP mode can
+/// ask for writable. Mapped first - a mixed object is refused there, and
+/// nothing is touched - then a one-byte MEMORY_READ with no deadline,
+/// which for any object but a mixed one never waits: WrongType at once
+/// for every paged object (a file service's and an alias of one too:
+/// with no deadline it reads none, where `memory_read_now` would read a
+/// page of one that is in memory) and for a device's. If that
+/// fails, the mapping is taken away again before the error is returned:
+/// nothing stays mapped, and no page of it was touched. An object's kind
+/// never changes, so what the read saw is what is mapped.
+pub fn memory_map_plain(memory: Handle, writable: bool) -> Result<*mut u8, Error> {
+    let base = memory_map(memory, writable)?;
+    let mut probe = [0u8; 1];
+    if let Err(error) = memory_read(memory, 0, &mut probe) {
+        let _ = memory_unmap(base);
+        return Err(error);
     }
-    let end = offset.checked_add(bytes.len() as u64).ok_or(Error::InvalidArgument)?;
-    if memory_size(memory)? < end {
-        return Err(Error::InvalidArgument);
-    }
-    let base = memory_map(memory, true)?;
-    // SAFETY: a writable mapping of the whole object, at least `end`
-    // bytes (checked above), until the unmap below.
-    unsafe { base.add(offset as usize).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-    let _ = memory_unmap(base);
-    Ok(())
+    Ok(base)
 }
 
 /// Removes a mapping, or reserved memory, given where it starts. Its

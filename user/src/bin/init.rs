@@ -5722,7 +5722,11 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
     let fits = size.is_none_or(|size| object_fits(have, size, taaj::page_size()));
     let signed = fits && size.is_some_and(|size| matches!(taaj::signed::Trust::load(&files, "/").check(program, file, size), taaj::signed::Answer::Signed));
     let length = if fits { have } else { size.map_or(have, |size| size.min(have)) };
-    let Ok(address) = taaj::memory_map(file, false) else {
+    // Only what is in memory or a file service's clean pager gives
+    // (TRUSTED_PAGER, paged-hang-fix-1), as imaged maps it: a paged
+    // object the asker serves itself would leave this thread waiting on
+    // it for ever - refused, never touched.
+    let Ok(address) = taaj::memory_map_trusted(file) else {
         let _ = taaj::close(file);
         return Err(alloc::format!("error: {} cannot be read", run.name));
     };
@@ -5792,7 +5796,7 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
     let path = run.file.trim_start_matches('/');
     let mut reason = [0u8; REASON_MAX];
     let start = decide(&mut Imaged { file, imaged: carry.imaged }, bytes, path, &mut reason);
-    let _ = taaj::memory_unmap(address);
+    let _ = taaj::memory_unmap(address.cast_mut());
     let image = match start {
         Start::File => file,
         Start::Image(image) => {

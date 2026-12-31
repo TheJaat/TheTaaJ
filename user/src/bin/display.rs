@@ -5421,8 +5421,11 @@ impl Server {
             return refuse(&why);
         }
         let Some(slot) = self.clients.iter().position(Option::is_none) else { return refuse("no room for another window") };
-        let pixels = match taaj::memory_map(memory, false) {
-            Ok(pixels) => pixels.cast::<u32>().cast_const(),
+        // Nothing a pager gives (RESIDENT, paged-hang-fix-1): a paged
+        // object, whose maker may never answer a fault, would stop the
+        // display at its first touch - refused, never touched.
+        let pixels = match taaj::memory_map_resident(memory) {
+            Ok(pixels) => pixels.cast::<u32>(),
             Err(_) => return refuse("the window's memory cannot be read"),
         };
         // The terminal's window goes where the terminal goes. Its close
@@ -6287,7 +6290,8 @@ impl Server {
         let (logical_width, logical_height) = gui::screen::logical_of((width, height), scale);
         let shrunk = if scale > 1 { Pixels::new(logical_width, logical_height) } else { None };
         let room = scale == 1 || shrunk.is_some();
-        let pixels = (big_enough && room && logical_width <= screen.width && logical_height <= screen.height).then(|| taaj::memory_map(memory, false).ok()).flatten();
+        // Nothing a pager gives (RESIDENT, paged-hang-fix-1), as at open.
+        let pixels = (big_enough && room && logical_width <= screen.width && logical_height <= screen.height).then(|| taaj::memory_map_resident(memory).ok()).flatten();
         let Some(pixels) = pixels else {
             let _ = taaj::close(memory);
             println!("[display] window {id}: its new pixels cannot be used");
@@ -6295,7 +6299,7 @@ impl Server {
         };
         let _ = taaj::memory_unmap(client.pixels.cast_mut().cast());
         let _ = taaj::close(client.memory);
-        client.pixels = pixels.cast::<u32>().cast_const();
+        client.pixels = pixels.cast::<u32>();
         client.memory = memory;
         // Its old memory's texture let go (k229-blend-2): the new memory
         // is kept anew, at its new size, by `adopt_windows`.
@@ -6369,7 +6373,9 @@ impl Server {
             [_] if self.pressed != Some(id) => "no press of the user's is held in it",
             [_] if self.drag.is_some() => "a drag is under way already",
             [memory] if !fits(memory) => "its text does not fit",
-            [_] => "its text has a control character, which a terminal would take as a key",
+            // (Or its memory could not be read: a paged object is
+            // refused, never mapped - paged-hang-fix-1.)
+            [_] => "its text cannot be read, or has a control character, which a terminal would take as a key",
             _ => "it brought no text",
         };
         for &handle in handles {
@@ -6549,13 +6555,17 @@ impl Server {
                 println!("[display] {from}: its wallpaper's memory is not sealed, refused");
                 return;
             }
-            let Some(pixels) = big_enough.then(|| taaj::memory_map(memory, false).ok()).flatten() else {
+            // Nothing a pager gives (RESIDENT, paged-hang-fix-1): a sealed
+            // alias of a file service's object would leave the display
+            // waiting on that service's disk, and a page it cannot give
+            // would end the display - again at each start, from the hold.
+            let Some(pixels) = big_enough.then(|| taaj::memory_map_resident(memory).ok()).flatten() else {
                 let _ = taaj::close(memory);
                 println!("[display] {from}: its wallpaper's pixels cannot be used");
                 return;
             };
             // The old one unmapped and closed (Wall's drop).
-            self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height, fit, xrgb });
+            self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>(), width, height, fit, xrgb });
             // The fit said for `wallpaper`'s only: a window's is always
             // filled, and its line is as it was (gui64-test reads it).
             let fit = if xrgb { format!(" ({})", fit.word()) } else { String::new() };
@@ -6660,7 +6670,8 @@ impl Server {
                     && taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(width) * u64::from(height) * 4)
                     && taaj::memory_seal(memory).is_ok() =>
             {
-                taaj::memory_map(memory, false).ok().map(|pixels| (width, height, memory, pixels, fit, xrgb))
+                // RESIDENT (paged-hang-fix-1), as `take_wall` maps it.
+                taaj::memory_map_resident(memory).ok().map(|pixels| (width, height, memory, pixels, fit, xrgb))
             }
             _ => None,
         };
@@ -6672,7 +6683,7 @@ impl Server {
             println!("[display] the kept wallpaper cannot be used: let go");
             return;
         };
-        self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height, fit, xrgb });
+        self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>(), width, height, fit, xrgb });
         println!("[display] wallpaper {width}x{height}, {}, kept across the restart", fit.word());
         let screen = self.desktop.screen();
         self.damage.add(screen);
@@ -6813,11 +6824,14 @@ impl Server {
                 give_up(hold, &handles);
                 continue;
             }
-            let Ok(pixels) = taaj::memory_map(memory, false) else {
+            // RESIDENT (paged-hang-fix-1), as at open: a window's memory
+            // a pager gives is let go with its window, never touched - a
+            // display started again would stop at it again, each time.
+            let Ok(pixels) = taaj::memory_map_resident(memory) else {
                 give_up(hold, &handles);
                 continue;
             };
-            let pixels = pixels.cast::<u32>().cast_const();
+            let pixels = pixels.cast::<u32>();
             let Ok(_) = self.desktop.open_as(id, title, width, height, closable, Some((x, y))) else {
                 let _ = taaj::memory_unmap(pixels.cast_mut().cast());
                 give_up(hold, &handles);
@@ -8853,8 +8867,11 @@ impl Server {
         if scale > 1 && shrunk.is_none() {
             return refuse("no room for another window");
         }
-        let pixels = match taaj::memory_map(memory, false) {
-            Ok(pixels) => pixels.cast::<u32>().cast_const(),
+        // Nothing a pager gives (RESIDENT, paged-hang-fix-1): a paged
+        // object, whose maker may never answer a fault, would stop the
+        // display at its first touch - refused, never touched.
+        let pixels = match taaj::memory_map_resident(memory) {
+            Ok(pixels) => pixels.cast::<u32>(),
             Err(_) => return refuse("the window's memory cannot be read"),
         };
         let id = self.desktop.reserve_id();

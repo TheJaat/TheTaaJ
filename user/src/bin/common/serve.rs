@@ -70,7 +70,11 @@ impl fileserver::IntoMemory for Lent {
     fn read_into(&mut self, store: &mut impl Store, name: &str, offset: u64, start: usize, end: usize) -> Result<usize, Status> {
         let length = end.checked_sub(start).filter(|_| end <= self.size).ok_or(Status::BadRequest)?;
         if length > COPY_MAX {
-            let base = match taaj::memory_map(self.memory, true) {
+            // Plain memory only (paged-hang-fix-1): a paged object -
+            // anyone may make one and never answer its faults - would
+            // stop this service, and every client of it, at the first
+            // byte written. Refused, never touched: BadRequest.
+            let base = match taaj::memory_map_plain(self.memory, true) {
                 Ok(base) => base,
                 Err(error) => {
                     println!("[fs] a READ_INTO's {} bytes could not be mapped: {error:?}", self.size);
@@ -96,8 +100,9 @@ impl fileserver::IntoMemory for Lent {
             return Ok(0);
         }
         // A client's object the call does not take (a paged one) is
-        // mapped by memory_write_or_map; one it may not write (lent
-        // without WRITE) is refused - the file's bytes never reach it.
+        // refused, never mapped (paged-hang-fix-1: its pager could stop
+        // this service); so is one it may not write (lent without
+        // WRITE) - the file's bytes never reach it.
         taaj::memory_write_or_map(self.memory, start as u64, &self.buffer[..n]).map_err(|error| {
             println!("[fs] a READ_INTO's {n} bytes could not be copied: {error:?}");
             not_written(error)
@@ -123,7 +128,15 @@ impl fileserver::FromMemory for Lent {
             let base = match self.mapped {
                 Some(base) => base,
                 None => {
-                    let base = taaj::memory_map(self.memory, false).ok()?;
+                    // Nothing a pager gives (RESIDENT, paged-hang-fix-1):
+                    // a paged object is refused, not touched.
+                    let base = match taaj::memory_map_resident(self.memory) {
+                        Ok(base) => base.cast_mut(),
+                        Err(error) => {
+                            println!("[fs] a WRITE_FROM's {} bytes could not be mapped: {error:?}", self.size);
+                            return None;
+                        }
+                    };
                     self.mapped = Some(base);
                     base
                 }
@@ -136,8 +149,12 @@ impl fileserver::FromMemory for Lent {
         self.buffer.clear();
         self.buffer.resize(length, 0);
         // An empty write copies nothing (MEMORY_READ takes no empty copy).
+        // A paged object is refused (paged-hang-fix-1), not mapped.
         if length > 0 {
-            taaj::memory_read_or_map(self.memory, start as u64, &mut self.buffer).ok()?;
+            if let Err(error) = taaj::memory_read_or_map(self.memory, start as u64, &mut self.buffer) {
+                println!("[fs] a WRITE_FROM's {length} bytes could not be copied: {error:?}");
+                return None;
+            }
         }
         Some(&self.buffer)
     }
