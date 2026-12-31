@@ -2393,6 +2393,9 @@ impl<M: BlockDevice> Pool<M> {
             return Ok(found);
         }
         for i in write_to {
+            // A side being rebuilt is filled, not mended: its blocks are
+            // counted, not each said (a resilver would say every block).
+            let rebuilt = self.roles[i] == Role::Resilvering;
             let member = self.device(i);
             match member.device.write_block(piece.offset, buffer) {
                 Ok(()) => {
@@ -2401,7 +2404,9 @@ impl<M: BlockDevice> Pool<M> {
                     member.counts.writes += 1;
                     found.mended += 1;
                     let id = member.id;
-                    self.event(format!("block {logical} mended on member {} by the scrub", id_text(&id)));
+                    if !rebuilt {
+                        self.event(format!("block {logical} mended on member {} by the scrub", id_text(&id)));
+                    }
                 }
                 Err(e) => {
                     let id = self.config.members[i].id;
