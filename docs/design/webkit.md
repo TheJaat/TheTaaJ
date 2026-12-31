@@ -39,7 +39,7 @@
 | **`ENABLE_SAMPLING_PROFILER`** | It defaults ON on x86-64 and ARM64 whatever the JIT is, and it reads a stopped thread's program counter from `mcontext` (`SamplingProfiler.cpp`, `MachineContext.h`). TheTaaJ has no `<ucontext.h>` yet |
 | `USE_ATK`, `ENABLE_SPEECH_SYNTHESIS` (Flite), `ENABLE_SPELLCHECK` (Enchant), `USE_LIBHYPHEN`, `USE_LCMS`, `USE_AVIF`, `USE_JPEGXL`, `ENABLE_GAMEPAD` | Libraries not ported. Each can come back as a port of its own |
 | `ENABLE_JOURNALD_LOG`, `USE_LIBBACKTRACE`, `USE_SYSPROF_CAPTURE`, `ENABLE_BUBBLEWRAP_SANDBOX` (off by itself off Linux), `ENABLE_REMOTE_INSPECTOR` | These are Linux facilities, or a debugging port into the Web process. Capabilities are the sandbox (§3) |
-| `ENABLE_INTROSPECTION`, `ENABLE_DOCUMENTATION`, `ENABLE_WEBDRIVER`, `ENABLE_MINIBROWSER`, `ENABLE_WPE_QT_API`, `ENABLE_XSLT` (back once libxslt is ported) | Build tools, or not needed for a first browser |
+| `ENABLE_INTROSPECTION`, `ENABLE_DOCUMENTATION`, `ENABLE_WEBDRIVER`, `ENABLE_MINIBROWSER`, `ENABLE_WPE_QT_API`, `ENABLE_XSLT` (off for good: §9, decision 9) | Build tools, or not needed for a first browser |
 
 | On | Notes |
 |---|---|
@@ -69,8 +69,8 @@ The sizes are packed source releases **(estimate, checked when each is ported)**
 | HarfBuzz ≥ 2.7.4 with ICU | required | no (only Qt's copy) | ~18 MB, mostly tests | MIT | - |
 | FreeType ≥ 2.10.2 | required | no (only Qt's copy) | ~2.6 MB | FTL or GPL 2 | with brotli (WOFF2), zlib, libpng |
 | Fontconfig ≥ 2.13 | required (Skia, WebCore) | no | ~1.4 MB | MIT-style | expat (ported), FreeType. Its configuration names `/fonts`, `/fonts/sans`, `/fonts/serif`; its cache is made at build time and read-only on the disk |
-| libxml2 ≥ 2.9.13 | required | no | ~2.4 MB | MIT | - |
-| libxslt | for `ENABLE_XSLT` | no | ~1.6 MB | MIT | later |
+| libxml2 ≥ 2.9.13 | required | no | ~2.4 MB | MIT | built minimal: no HTTP, FTP, Python, legacy API, or catalogs unless WebKit needs them (§9, decision 9) |
+| libxslt | for `ENABLE_XSLT` | not ported | ~1.6 MB | MIT | not needed: XSLT is off (§9, decision 9) |
 | SQLite 3 | required (storage, libsoup) | no (CPython builds in its own copy) | ~2.7 MB | public domain | `fcntl` locks. WebKit opens its databases in WAL mode (`SQLiteDatabase.cpp`), whose `-shm` file is a writable `MAP_SHARED` mapping. libc keeps such a mapping coherent only for files on the system disk (`sys/mman.h`), so the profile must live there; one process uses it |
 | libjpeg-turbo | required | no | ~2.3 MB | IJG, BSD-3, zlib | plain C first, NASM SIMD later |
 | libpng | required | no (only Qt's copy) | ~1 MB | libpng | - |
@@ -268,6 +268,11 @@ Taken by the lane's coordinator, on this note's recommendations:
 6. **The UI program carries `net`** for the Network process alone, by the init-checked mechanism `carries build-code` uses, with a security review of its own.
 7. **NetSurf stays** as the small browser with no JavaScript.
 8. **The allocator: (a), libpas with Gigacage.** The kernel's reservation limit is raised (or an aligned reservation is offered) in a TheKernel commit on `webkit-1`, with kernel tests.
+
+The user's decisions of 2026-12-31, on the library ports:
+
+9. **libxml2 is ported, minimal; XSLT is not.** WebKit is built with `ENABLE_XSLT=OFF` and libxslt is not ported: XSLT is rarely used on the web and has a poor security record. libxml2 (a current stable release, at least WPE's 2.9.13) is built without HTTP, FTP, Python bindings or the legacy API, and without catalogs unless WebKit needs them.
+10. **ICU comes before HarfBuzz**, so HarfBuzz is built with its ICU component, as `OptionsWPE.cmake` asks (`HarfBuzz COMPONENTS ICU`). The order is FreeType, ICU, HarfBuzz, libxml2, Fontconfig, then GLib and the rest.
 
 The host tools (Ruby, unifdef, Meson, autoconf, automake) are the user's to install. Until they are there, the work is phase 2's libc and kernel gaps, and the ports that build with CMake alone.
 
