@@ -1,0 +1,111 @@
+# webkit-1 (K235 step 2): WebKit WPE's design, and phase 2's library and kernel gaps - unnamed shared memory, memory_info, descriptors that travel through posix_spawn and over SOCK_SEQPACKET pairs
+
+*Journal entry · TheJat-WSL, 2026-12-31 (K235). Branch webkit-1. TheTaaJ: `docs/design/webkit.md`, `docs/browser.md`, `libc/src/{passing,shm,spawn,descriptors,pipes,sockets,interrupt}.rs`, `libc/c/unix.c`, `libc/c/unix_test.c`, `libc/include/sys/{socket,mman}.h`, `libc/programs/clib.c`, `user/src/lib.rs` (memory_info), `user/src/bin/pagecheck.rs`, `tools/clib-part-test.sh`, `Makefile`. TheKernel (webkit-1): `abi` (MEMORY_INFO, descriptors PAIR, SHM, BATCH, Plan, stream RIGHTS), `kernel64` (memory_info).*
+
+## Why
+
+On 2026-12-29 the user made K235's step 2 WebKit's WPE port, after the speed work. Phase 0 is the design and the audit of what WebKit needs. Phase 2 is the C library and kernel gaps WebKit meets before any of its code builds:
+
+- **Shared memory with no name.** WebKit's `SharedMemoryUnix` makes objects with `memfd_create` or `shm_open(SHM_ANON)`, and the Web process must work without files.
+- **Descriptors that travel.** WebKit's processes talk over `SOCK_SEQPACKET` pairs and send shared memory objects and pair ends with `sendmsg`'s `SCM_RIGHTS`. The launcher hands the IPC end to a child through `posix_spawn` at descriptor 3 and up. TheTaaJ handed neither sockets nor objects on, and `sendmsg` refused any control data.
+- **The receiver must not trust the sender.** The Web process is the side that cannot be trusted. A memory object filled by its own pager would make every touch in the UI process wait on it, perhaps for ever. The kernel could not tell plain memory from paged memory, so TheKernel gained `memory_info`.
+
+## What changed
+
+1. **The design** (`docs/design/webkit.md`). It covers WPE 2.54.6, built static with CMake and Ninja; 21 library ports; the three programs and their manifests; JSC on LLInt, since the JIT cannot run under the one-way code rule; the CPU graphics path; sizes, phases and risks. §9 records the user's decisions of 2026-12-31: LLInt only, our own GIO TLS backend with no certificate exceptions, and `-j4` builds under a cap. §10 is the written spec for descriptors that travel. It includes a count, from WebKit's source, of how many descriptors one message sends, and the decision that WebKit's own patch splits more than 8 across records, so the kernel's limit stays at 8.
+2. **`shm_open(SHM_ANON)` and `memfd_create`** (de3824cb4). The program's own object, made by the kernel when `ftruncate` sizes it. No file service is asked.
+3. **MEMORY_INFO (118)** (TheKernel d627e824, TheTaaJ 16889e10d). It reports an object's kind (PLAIN, PAGED, MIXED, DEVICE, DMA) and its size. It is read-only, needs no right, and is additive: MEMORY_SIZE is unchanged.
+4. **The ABI** (TheKernel 9d90ba4f, e6f36e83). New descriptor kinds:
+   - PAIR (6) and SHM (7), strictly decoded;
+   - BATCH (8): up to 8 entries in one message on the descriptor channel;
+   - `stream::RIGHTS` (0x52): a record of entries, then data.
+
+   `descriptors::Plan` fits up to 256 of a parent's descriptors into the channel's 32 messages.
+5. **`libc/src/passing.rs`** (76f0883eb). One description of a descriptor, used both ways:
+   - `describe` turns a file, a pipe end, a socket pair's end or a sized object into an entry and a copy of its handle. What cannot travel is EOPNOTSUPP; an object not yet sized is EINVAL.
+   - `adopt` turns an entry back into a descriptor and says who sent it. From a peer it refuses:
+     - a FILE: its channel and path are the sender's word;
+     - MOUNT and MASK;
+     - memory that is not plain;
+     - a handle without the rights its kind needs.
+
+     It keeps pair ends, a peer's pipe ends and objects as copies with exactly the rights they need.
+   - `posix_spawn` and exec hand pair ends and objects on at descriptor 3 and up.
+6. **BATCH** (a38df49d8). Up to 256 descriptors reach a spawned, exec'd or stopped child, all sent before it starts. More than that is EMFILE.
+7. **`sendmsg` and `recvmsg` with `SCM_RIGHTS`, and `taaj_shm_readonly`** (12bdca2fd).
+   - Up to 8 descriptors go in one record, all or nothing, on a SOCK_SEQPACKET pair's end or a named SOCK_SEQPACKET connection's.
+   - Sender errors:
+     - more than 8: ETOOMANYREFS;
+     - past one message: EMSGSIZE;
+     - a descriptor not open: EBADF;
+     - control data not well formed: EINVAL;
+     - control data on any other socket: EOPNOTSUPP;
+     - a handle the kernel refuses (an end over its own channel, a cycle): EINVAL;
+     - no memory: ENOBUFS.
+
+     Every failure closes the copies already made.
+   - recvmsg takes MSG_DONTWAIT, MSG_NOSIGNAL and MSG_CMSG_CLOEXEC (`0x40000000`, now in `sys/socket.h`). Descriptors are numbered and marked close-on-exec under one hold of the table.
+   - What the control buffer or the table has no room for, or what was refused, is closed and MSG_CTRUNC is set. Data cut short sets MSG_TRUNC. A record whose head is not sound is dropped: EBADMSG.
+   - Every receive on a pipe or a pair has room for 8 handles and closes those it does not install. A crafted record can neither leave a handle behind nor read as the end of the stream.
+   - A full handle table gives EMFILE, from recvmsg and from read, with the record kept queued.
+   - `taaj_shm_readonly(fd)` gives a close-on-exec descriptor whose handle has READ alone.
+
+## Not done
+
+1. **WebKit's patch that splits more than 8 descriptors across records** (§10, decision (a)). It comes with the WebKit port (phase 3). Until then, a WebKit message with more than 8 descriptors fails with ETOOMANYREFS. That happens with 9 or more content-filter lists.
+2. **Files from a peer** are refused (MSG_CTRUNC). They can come later, once every memory object a file reply brings passes the plain-memory check and the file client has been reviewed against a hostile server (§10).
+3. **No kernel handle count.** No test can ask how many handles a program holds. The leak checks use "pair ended" probes instead: a probe pair's end goes into every failing send and every crafted record, and its peer must then see the end. Memory objects have no such probe; their copies are closed by the same code paths the probes cover.
+4. **A child with an old library given kinds 6 and 7** is not boot-checked. By reading, it drops each entry and closes its handle (`inherit` before 76f0883eb), and it stops at the first BATCH with BufferTooSmall, losing only the overflow.
+5. **Unnamed objects in a program with no file service** are not checked in a boot. The code never asks the service for them (`shm.rs`: an empty name never calls `files()`).
+6. `adopt` needs one free handle beyond the record's for the copy it keeps. In a table one handle short of full, a received descriptor is dropped with MSG_CTRUNC rather than refused with EMFILE.
+7. `recvmsg` gives the record's descriptors packed in order. With an entry refused and a control buffer too short, the receiver gets the first k taken, not the first k entries. MSG_CTRUNC says so either way.
+8. The ports (phase 1, step 5 of the lane: SQLite, libjpeg-turbo, libpng, libwebp, brotli, FreeType, HarfBuzz, ICU, then GLib and the rest) are not started on this branch.
+
+## Bugs
+
+1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.
+2. **A full handle table read as the end of the connection** (fixed in 12bdca2fd). It now gives EMFILE, with the record kept for a later read.
+3. **In this branch's review rounds:**
+   - Control data that is not well formed, on a socket that is not a SEQPACKET pair, said EINVAL where it said EOPNOTSUPP before. It says EOPNOTSUPP again.
+   - A peer's pipe end was kept with whatever rights it came with, and could not then be handed on (EIO). It is now copied with exactly an end's rights, and one without DUPLICATE is refused.
+   - Two clib checks could hang on a setup failure. They now end the readers or the child.
+4. **An older clib check** expected EOPNOTSUPP from sendmsg with control data on descriptor -1. It is EBADF now, as on Linux, since sendmsg looks at the socket first.
+
+## Tests
+
+- libc-test: unix's 359 checks, among them the control data unix.c reads and writes, with sockets.rs's halves played on the host.
+- TheKernel abi host tests (9d90ba4f, e6f36e83): kinds, batches, records, crafted heads and entries, plans for every count to 256, and 200 000 random messages. 28 hand mutants, all caught.
+- clib's pass part (pass64-test, aarch64-pass-test), 142 checks:
+  - passing_spawn and passing_round: by spawn and by exec;
+  - many_handed: 200 descriptors, including to a stopped child and through exec;
+  - passing_rights:
+    - every kind sent and used;
+    - each refusal, with probes;
+    - crafted records through the test-only `__taaj_test_send_raw`: bad counts, overruns, MOUNT, MASK, a channel claimed as SHM, unknown flags, a pager's object, SHM, PAIR and READ without DUPLICATE, DATA, shut and unknown records carrying handles;
+    - truncation;
+    - a full table, through `__taaj_test_fill_handles`;
+    - recvmsg's flags;
+    - two threads on one end;
+    - taaj_shm_readonly's refusals, and its copy read-only after a send;
+  - passing_rights_spawn: a child given its end by `adddup2(fd, fd)` receives an object, a pipe end, a refused file and a read-only copy; two programs receive on one end.
+- Hand mutants in boots, this branch's libc: 3 (de3824cb4), 8 (76f0883eb), 3 (a38df49d8) and 24 (12bdca2fd), all caught but one. The survivor removes the EMSGSIZE check made before any copy; the exact check after describing still catches the same messages.
+- shm64-test, swap64-test (pagecheck), conformance64-test and boot64-test after each commit.
+- Independent reviews: the design in three rounds; every commit until a round was clean (two for 12bdca2fd).
+
+## The goals
+
+| Goal | Kept? How |
+|---|---|
+| Secure | A peer's descriptors are checked before any is installed: no files, no mounts, no paged memory, exact rights; rights only shrink, so a read-only copy stays read-only everywhere; crafted records leave no handle behind |
+| Fast | One record, one message, one system call per send or receive; no thread or wait in spawn |
+| Reliable | A full table is EMFILE, not the end; every error path closes its copies, checked with probes |
+| Small kernel | One read-only query (MEMORY_INFO); the rest is the ABI's encoding and libc |
+
+## Testing note
+
+This branch's final build, on TheJat-WSL, 2026-12-31, all passed:
+- pass64-test (142 checks), aarch64-pass-test;
+- conformance64-test, boot64-test, shm64-test;
+- libc-test.
+
+For the full test: pass64-test and aarch64-pass-test. A pass-part failure naming "pair ended" or "the copy closed" means a handle left behind on an error path. A hang in the pass part is a receive or a send waiting for a record that never came. Look at the "two threads" and "two programs" checks first.
