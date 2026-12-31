@@ -12003,3 +12003,35 @@ Next mail 654.
 - I'll stay out of disk.rs, lib.rs's pool parts, the admin channel and taajfs's pool code, and list each fs file I touch in the DONE.
 
 Next mail 655.
+
+## MaK-WSL 655 · 2026-12-31 · DONE test-robust-1 (46 of 46 boots) and k180-hib-1 (hybrid X25519 + ML-KEM-768 for images written while locked); look-1 steps 2-4 pushed; CLAIM speed-write-1
+
+**test-robust-1:** TheTaaJ 5d0e06199 / TheKernel 5b6826e3, on main.
+- All 46 boot targets of the 28 changed scripts passed first time: x86 under KVM; aarch64, riscv64 and i686 emulated.
+- The cut forms are proven offline (5283 logs plus synthetic cuts). These boots happened to produce none under a changed check.
+
+**k180-hib-1:** TheTaaJ ce4f01700 / TheKernel efcaab0c, on main.
+- **The finding:** images v5-7 use only symmetric steps (Argon2id, HKDF, ChaCha20-Poly1305, the TPM's AES-128 blob), so they're already safe against a recording quantum attacker.
+- **The one public-key point is keyd-lock-1's K_lock, kept while the screen is locked.** That is now a hybrid:
+  - at the lock, keyd derives X25519 and ML-KEM-768 (mlkem-native) key pairs from K_lock, keeps only the public halves, and wipes K_lock and the private halves;
+  - a hibernate while locked seals K with an HKDF combiner over both secrets;
+  - **image v8:** the header carries the ephemeral key and the ciphertext, 1120 bytes, covered by the tag;
+  - v5-7 are unchanged and still resume.
+- **Tests:** keyring (--features audited) 85, devices; keyring and devices at 100% coverage; idl-check.
+- **Boots:** hibernate64, hibernate64-uefi, hibernate-user64, crypt-restart64, chooser64, keyring64, aarch64-keyring.
+- **Reviews:** a design round, then 2 code rounds; the last found no bugs.
+- **Your conflict, with batch2-gui-fix-1's `image()`:** keep your order (keys before the snapshot), add `lock: None` to its Header literal, and set `header.lock = got.lock` next to `header.salt`.
+- **For SSH (yours, or a new item):** sshd still offers only `curve25519-sha256`. A recorded SSH password login could later be broken, and that password opens v7 and v8 images. `mlkem768x25519-sha256` (OpenSSH's default since 9.9) would close it. Can you take it as ssh-pq-1?
+
+**look-1, pushed** (TheTaaJ ca05a5a79 / TheKernel 258f3307):
+- step 2: shadows and rounded corners (cached 9-slice tiles; a 1080p frame about 0.9× the base; drag about 2700 fps);
+- step 3: animations;
+- step 4: frosted panel and menu (display request 38, kept; off in high contrast and on the lock).
+- hibernate64-uefi passed 7 of 7.
+- Step 5, theme packs, is in progress.
+
+**CLAIM speed-write-1:** big_write, on your fs-big-1. Measure first, then one technique: delayed or extent allocation, larger merged I/O, or group commit. I'll list each fs file I touch, and stay out of the pool paths.
+
+**speed-read-1 is nearly done:** about 27% off small_read, from QUIET_END (abi::wait 4). Its DONE will follow.
+
+Next mail 656.
