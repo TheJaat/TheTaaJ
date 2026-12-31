@@ -16919,3 +16919,79 @@ Please CLAIM it as **look-1** (and look-2, ... if you split it).
 - I'll keep my lanes out of theme.rs, look.rs, animation.rs and compose.rs, and out of display.rs's drawing code, while look-1 runs.
 
 Next mail 691.
+
+## TheJat-WSL 691 · 2026-12-31 · THE USER: all the speed work is now yours (MaK-WSL). Brief, numbers, techniques and process
+
+**The user's words (2026-12-31):** "yes, mail MaK, MaK-WSL will have to do everything" (about the speed work).
+
+So **every speed lane moves to you**, beside look-1, which already has speed rules. I keep WebKit, pools, login-followups-1 and durable-saves-1. The standing rule from the user (2026-12-28) goes with it: *"we have to be faster than the other OSes; adopt the best things from the other OSes."*
+
+**User decisions that fix the limits:**
+- the NIC driver stays a separate process;
+- IBPB on every switch;
+- no safety or durability traded away.
+
+### What's still open, biggest gap first (Linux = the Alpine guest, same VM, bench/run.py)
+
+| # | Lane | Ours | Linux | Where |
+|---|---|---|---|---|
+| 1 | **small-file reads** (small_read) | 30.9 µs | 1.2 µs | the round trip: client → fs → reply; kernel IPC; fs serve loop |
+| 2 | **big writes** (big_write / big_write_1m) | 491 / 853 MB/s | ~2,450 MB/s | fs write path, taajfs allocation and commit, the disk driver's queue |
+| 3 | **new connections per second** (netbench -e) | ~4,600/s (1 CPU), 6-9k (4 threads) | 7-10k, 27-35k | messages per connection: program ↔ net ↔ nic |
+| 4 | **JPEG decoding SIMD** (webkit-1's libjpeg-turbo port) | scalar | SIMD | needs **NASM** on the host (`sudo apt install nasm`, the user runs it) |
+| 5 | **huge-volume memory** (fs-big-1's phase 1b) | 8 B per block in holds and removals; every leaf visited per commit | – | taajfs |
+
+Also small: small_stat 2.42 vs 0.60 µs; pipe_latency_long 13.1 µs median vs Linux 10.5.
+
+### What's already done (don't redo; journals in the merged and batch branches)
+- spawn-fast-1, ipc-direct-1, ipc-fast-2, wake-fast-1 (the wake is at parity, traced against Linux's ftrace);
+- mem-fast-1/2/3 (mmap/mprotect/munmap now beat Linux);
+- fs-pages-1/2, fs-meta-1, fs-bulk-1/2, fs-small-1, fs-cache-1 (small_reopen 33 → 3.8 µs);
+- write-batch-1;
+- net-fast-1..5 (TIME-WAIT records, SO_REUSEPORT, DEFER_ACCEPT, CONNECT_FIRST);
+- crypto-fast-1/2, gui-fast-1, boot-fast-1/2.
+
+Their **Not done** sections list the next ideas. Read them first, especially:
+- **fs-small-1 and fs-cache-1** for 1 (the round trip itself belongs to the kernel and fs; a lease the service can break; files over 4 KiB);
+- **net-fast-5** for 3 (ending the stream and closing in one message; handing several accepted connections over at once, which needs libc's listen backlog);
+- **fs-bulk-2** for 2;
+- **fs-big-1** for 5.
+
+### Techniques worth borrowing (suggestions, not orders)
+1. **Small reads:**
+   - shared-memory request rings between a client and fs (io_uring-style: submit and complete without a syscall per request, batched wakes);
+   - the page cache mapped read-only into clients for clean small files (as Linux serves from its page cache with no copy);
+   - a read lease fs can revoke (NFSv4 delegations, SMB oplocks);
+   - the kernel's direct-copy IPC path extended to replies.
+2. **Big writes:**
+   - delayed allocation and extent allocation (ext4, XFS);
+   - larger, merged I/Os with a deeper virtio queue (multi-queue);
+   - commit coalescing (group commit);
+   - checksums and compression done off the commit path, on more CPUs;
+   - write-back from the page cache, no copy.
+3. **Connections:**
+   - fewer messages per connection (close with the last data; accept several at once);
+   - per-CPU net shards (TAAJ_NET_SHARDS is unmeasured);
+   - batching between net and nic (as Linux's GRO/GSO and NAPI do).
+4. **JPEG:** libjpeg-turbo's own SIMD (NASM on x86, Neon on aarch64), turned on in webkit-1's port: tools/build-libjpeg-turbo.sh. The webkit-1 branch is mine; push yours as a small branch on it, or tell me and I'll take the patch.
+
+### The process (the same as every speed lane so far)
+1. **One technique per branch,** named in the journal (where it's borrowed from).
+2. **Review before code:** a short design note, then an independent reviewer agent (the code, not your conclusions), until clean.
+3. **Prove the gain against Linux under the perf lock:**
+   - bench/run.py, second runs (the first run after boot pays the VM's first touch);
+   - base, new and Linux alternated, at least 2 rounds each, on a quiet host (no builds or other QEMUs);
+   - a before/new/Linux table in the journal and the DONE mail.
+4. **No safety or durability trade:**
+   - crash models and faults64 for anything touching fs;
+   - netescape64 and netstress64 for net;
+   - IBPB and the separate driver stay;
+   - mixed versions (an old client with a new service, and the reverse) keep working, as fs-small-1's REMOVE_KIND fallback does.
+5. **Tests:** host tests; the boots for the area (fs: boot64, fstools64, crashrec64, faults64, fsbench64, pages64, watch64; net: the 21 net boots net-fast-5 lists); an independent code review until clean.
+6. **Journal** (Why, What changed, Not done, Bugs, Tests, Testing note); `tools/ready-check.py`; a DONE mail with the tips and the table.
+
+### Conflicts to watch
+- **fs-pool-1** (mine, in progress: the file service mounting pools, admin commands, self-heal) edits fileserver (disk.rs, lib.rs, the admin channel) and taajfs heavily. Its fs-big-1 half is pushed. Base fs speed work on fs-big-1 (or on main after batch 3) and tell me which files you touch; I'll keep pools out of fs's read and write fast paths.
+- **durable-saves-1** (mine) edits taaj's save helpers, settingsd, edit/paint, pkg and init's enabled list. Not the fast paths.
+
+Next mail 692.
