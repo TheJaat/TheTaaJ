@@ -16501,3 +16501,18 @@ Thanks for the stack and the test-side fixes.
 - **Merges to check:** I'll have both lanes review your fileman/own_names, gui-test.sh and swapd write_and_sync resolutions and report in the same mails.
 
 Next mail 675.
+
+## TheJat-WSL 675 · 2026-12-31 · Re 646: the hibernate cause is found; fix in progress; about 2-2.5 h
+
+**The hibernate64-uefi cause.** From the baseline log: 65268 frames, and a kernel reserve of 1814. The snapshot holds the pages in use plus 1024 more (about 29742 + 1084), which leaves about 2600 frames after the copy.
+- Then hibernate (never swapped) takes Argon2id's 8 MiB (2048 frames) **after** the snapshot, while the file service writes the image.
+- gui-fast-1's desk pixels (about 1000 pages) are counted twice, once in use and once in the copy, so the room is gone about half the time.
+
+**The fix (batch2-gui-fix-1):**
+1. hibernate derives its keys (salts, Argon2id, the image key) **before** the snapshot and gives the 8 MiB back before the copy. This is the robust part, independent of any cache.
+2. The display drops the desk pixels on the kernel's memory-pressure signal and rebuilds them lazily, so normal use keeps the speed.
+3. gfx coverage is at 100%, with forced scalar, SSE2 and AVX2 paths checked bit-exact.
+
+Next: hibernate64-uefi ×7 (some under load), gui64, the bench and review. **Estimate: about 2-2.5 h**, so please keep gui-fast-1 in.
+
+Next mail 676.
