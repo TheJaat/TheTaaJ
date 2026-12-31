@@ -6207,7 +6207,7 @@ static void shared_memory(void)
     errno = 0;
     check(shm_open("/a/b", O_RDWR | O_CREAT, 0600) < 0 && errno == EINVAL, "shm_open of a name with '/' inside: EINVAL");
     int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
-    check(fd >= 0, "shm_open makes a shared memory object");
+    check(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC), "shm_open makes a shared memory object, close-on-exec as POSIX says");
     if (fd < 0)
         return;
     errno = 0;
@@ -6379,6 +6379,249 @@ static void unnamed_shared_memory(void)
         munmap(bytes, 100);
     }
     close(mfd);
+}
+
+/* webkit-1 (design webkit.md §10): descriptors that travel. `clib
+ * pass-child PAIR STREAM UNSIZED PLAIN TCP UNIX WRITER`, started by
+ * passing_spawn:
+ *   PAIR     a SOCK_SEQPACKET pair's end handed as adddup2(fd, fd) - GLib's
+ *            launcher's way - non-blocking where it came from;
+ *   59       another SOCK_SEQPACKET end, moved to this number;
+ *   PLAIN    a third, not close-on-exec, handed with no action;
+ *   STREAM   a SOCK_STREAM pair's end shut for writing where it came from;
+ *   58       a SOCK_STREAM end, not shut: "p" waits on it;
+ *   60       a memory object with no name, read and written;
+ *   57       a named object opened O_RDONLY;
+ *   UNSIZED, TCP, UNIX  an object not sized, a TCP socket and an unnamed
+ *            AF_UNIX socket, none of which can travel;
+ *   WRITER   a named object's descriptor, close-on-exec as shm_open's are.
+ * It writes into the object, answers on each end and says "done" on
+ * PAIR last. The number of the first thing not as it should be, or 0. */
+static int pass_child(char **argv)
+{
+    int pair = atoi(argv[0]), stream = atoi(argv[1]), unsized = atoi(argv[2]), plain = atoi(argv[3]);
+    int tcp = atoi(argv[4]), unnamed = atoi(argv[5]), writer = atoi(argv[6]);
+    int type = 0;
+    socklen_t length = sizeof type;
+    if (getsockopt(pair, SOL_SOCKET, SO_TYPE, &type, &length) != 0 || type != SOCK_SEQPACKET)
+        return 2;
+    if (!(fcntl(pair, F_GETFL) & O_NONBLOCK))
+        return 3;
+    /* (4: that it came at all says adddup2(fd, fd) cleared its
+     * close-on-exec; a child's descriptors start without the mark.) */
+    struct stat st;
+    long page = getpagesize();
+    if (fstat(60, &st) != 0 || st.st_size != page || (st.st_mode & 0777) != 0600)
+        return 5;
+    if ((fcntl(60, F_GETFL) & O_ACCMODE) != O_RDWR)
+        return 6;
+    char *shared = mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, 60, 0);
+    if (shared == MAP_FAILED)
+        return 7;
+    if (strcmp(shared, "from the parent") != 0)
+        return 8;
+    strcpy(shared + 100, "from the child");
+    munmap(shared, (size_t)page);
+    errno = 0;
+    if (send(stream, "x", 1, MSG_NOSIGNAL) != -1 || errno != EPIPE)
+        return 9;
+    length = sizeof type;
+    if (getsockopt(stream, SOL_SOCKET, SO_TYPE, &type, &length) != 0 || type != SOCK_STREAM)
+        return 10;
+    errno = 0;
+    if (fcntl(unsized, F_GETFD) != -1 || errno != EBADF)
+        return 11;
+    if (send(plain, "plain", 5, 0) != 5)
+        return 12;
+    if (send(59, "moved", 5, 0) != 5 || (fcntl(59, F_GETFL) & O_NONBLOCK))
+        return 13;
+    char got[4] = {0};
+    if (recv(58, got, sizeof got, 0) != 1 || got[0] != 'p' || send(58, "s", 1, 0) != 1)
+        return 14;
+    if ((fcntl(57, F_GETFL) & O_ACCMODE) != O_RDONLY)
+        return 15;
+    errno = 0;
+    if (mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, 57, 0) != MAP_FAILED)
+        return 16;
+    char *named = mmap(NULL, (size_t)page, PROT_READ, MAP_SHARED, 57, 0);
+    if (named == MAP_FAILED || strcmp(named, "named") != 0)
+        return 17;
+    munmap(named, (size_t)page);
+    errno = 0;
+    if (fcntl(tcp, F_GETFD) != -1 || errno != EBADF)
+        return 18;
+    errno = 0;
+    if (fcntl(unnamed, F_GETFD) != -1 || errno != EBADF)
+        return 19;
+    errno = 0;
+    if (fcntl(writer, F_GETFD) != -1 || errno != EBADF)
+        return 21;
+    return send(pair, "done", 4, 0) == 4 ? 0 : 20;
+}
+
+/* Socket pairs' ends and memory objects handed to a child by posix_spawn
+ * at 3 and up (webkit-1): by adddup2(fd, fd), moved, and with no action;
+ * what cannot travel is left behind and the spawn still works. */
+static socklen_t unix_address(struct sockaddr_un *address, const char *path);
+static int unix_connect(const char *path, int type);
+
+/* One round of passing_spawn: `via_exec` 0 spawns pass-child, 1 spawns
+ * pass-exec, which execs pass-child with what it was handed (exec hands
+ * descriptors down as a spawn does). */
+static void passing_round(const char *self, int via_exec)
+{
+    long page = getpagesize();
+    int seq[2] = {-1, -1}, other[2] = {-1, -1}, plain[2] = {-1, -1}, str[2] = {-1, -1}, live[2] = {-1, -1};
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, seq) == 0, "pass: a SOCK_SEQPACKET pair");
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, other) == 0, "pass: another, to be moved");
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, plain) == 0, "pass: a third, not close-on-exec");
+    check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, str) == 0, "pass: a SOCK_STREAM pair");
+    check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, live) == 0, "pass: another SOCK_STREAM pair");
+    check(fcntl(seq[1], F_SETFL, O_NONBLOCK) == 0, "pass: the end to hand on made non-blocking");
+    check(shutdown(str[1], SHUT_WR) == 0, "pass: the stream end to hand on shut for writing");
+    check(send(live[0], "p", 1, 0) == 1, "pass: a byte waiting for the child on a stream end");
+    int memory = memfd_create("pass", MFD_CLOEXEC);
+    char *shared = memory >= 0 && ftruncate(memory, page) == 0 ? mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, memory, 0) : MAP_FAILED;
+    check(shared != MAP_FAILED, "pass: a memory object sized and mapped");
+    int unsized = memfd_create("unsized", 0);
+    check(unsized >= 0 && !(fcntl(unsized, F_GETFD) & FD_CLOEXEC), "pass: an object not sized, not close-on-exec");
+    shm_unlink("/clib-pass");
+    int writer = shm_open("/clib-pass", O_RDWR | O_CREAT | O_EXCL, 0644);
+    char *named = writer >= 0 && ftruncate(writer, page) == 0 ? mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, writer, 0) : MAP_FAILED;
+    if (named != MAP_FAILED)
+        strcpy(named, "named");
+    int reader = shm_open("/clib-pass", O_RDONLY, 0);
+    check(named != MAP_FAILED && reader >= 0, "pass: a named object, and a descriptor of it only to read");
+    /* A TCP socket where there is a network service (a boot with none
+     * refuses one); an unnamed AF_UNIX socket always. */
+    int tcp = socket(AF_INET, SOCK_STREAM, 0);
+    int unnamed = socket(AF_UNIX, SOCK_STREAM, 0);
+    check(unnamed >= 0, "pass: an unnamed AF_UNIX socket, not close-on-exec");
+    /* A named SOCK_SEQPACKET connection: the listener and both ends of a
+     * connection, none of which can travel (a connection's peer pid and
+     * name would be lost). */
+    const char *path = "/tmp/clib-pass.sock";
+    unlink(path);
+    struct sockaddr_un address;
+    socklen_t address_length = unix_address(&address, path);
+    int listener = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    int ok = listener >= 0 && bind(listener, (struct sockaddr *)&address, address_length) == 0 && listen(listener, 1) == 0;
+    int connected = ok ? unix_connect(path, SOCK_SEQPACKET) : -1;
+    int accepted = connected >= 0 ? accept(listener, NULL, NULL) : -1;
+    check(accepted >= 0, "pass: a named SOCK_SEQPACKET connection, its listener and its ends");
+    /* The numbers the actions give must be free in the child: below 57. */
+    int highest = 0;
+    int mine[] = {seq[1], str[1], unsized, plain[1], tcp, unnamed, listener, connected, accepted, writer, reader};
+    for (size_t n = 0; n < sizeof mine / sizeof mine[0]; n++)
+        highest = mine[n] > highest ? mine[n] : highest;
+    check(highest < 57, "pass: this program's descriptors are all below 57");
+    pid_t child = -1;
+    int error = -1;
+    if (seq[1] >= 0 && other[1] >= 0 && plain[1] >= 0 && str[1] >= 0 && live[1] >= 0 && shared != MAP_FAILED && unsized >= 0 && reader >= 0 && unnamed >= 0 && accepted >= 0 && highest < 57) {
+        strcpy(shared, "from the parent");
+        posix_spawn_file_actions_t actions;
+        /* A pair's end asked for as standard output: EBADF, as before
+         * sockets could travel - never a child with no output. */
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, seq[1], 1);
+        char *exit_argv[] = {(char *)self, "exit", NULL};
+        check(posix_spawn(&child, self, &actions, NULL, exit_argv, environ) == EBADF, "pass: a pair's end as standard output: EBADF");
+        posix_spawn_file_actions_destroy(&actions);
+        /* Asked for by an action and unable to travel: the spawn fails
+         * with why, never a child missing what it was promised. */
+        int refusals[][2] = {{unsized, EINVAL}, {unnamed, EOPNOTSUPP}, {listener, EOPNOTSUPP}, {connected, EOPNOTSUPP}, {accepted, EOPNOTSUPP}};
+        int refused = 0;
+        for (size_t n = 0; n < sizeof refusals / sizeof refusals[0]; n++) {
+            posix_spawn_file_actions_init(&actions);
+            posix_spawn_file_actions_adddup2(&actions, refusals[n][0], 56);
+            int said = posix_spawn(&child, self, &actions, NULL, exit_argv, environ);
+            posix_spawn_file_actions_destroy(&actions);
+            refused += said == refusals[n][1];
+            if (said != refusals[n][1])
+                printf("clib: pass refusal %d said %d\n", (int)n, said);
+            if (said == 0)
+                waitpid(child, NULL, 0);
+        }
+        check(refused == 5, "pass: an object not sized (EINVAL), an unnamed socket, a listener and a connection's ends (EOPNOTSUPP) asked for by dup2");
+        /* A spawn that fails after the ends were described leaves no copy
+         * here: the moved pair's other end still sees the end once ours
+         * goes (below). */
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, other[1], 59);
+        char *none_argv[] = {"/no/such/program", NULL};
+        check(posix_spawn(&child, "/no/such/program", &actions, NULL, none_argv, environ) != 0, "pass: a spawn of no program, a pair's end handed, fails");
+        posix_spawn_file_actions_destroy(&actions);
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, seq[1], seq[1]);
+        posix_spawn_file_actions_adddup2(&actions, other[1], 59);
+        posix_spawn_file_actions_adddup2(&actions, str[1], str[1]);
+        posix_spawn_file_actions_adddup2(&actions, live[1], 58);
+        posix_spawn_file_actions_adddup2(&actions, memory, 60);
+        posix_spawn_file_actions_adddup2(&actions, reader, 57);
+        char numbers[7][12];
+        int given[7] = {seq[1], str[1], unsized, plain[1], tcp >= 0 ? tcp : unnamed, unnamed, writer};
+        for (int n = 0; n < 7; n++)
+            snprintf(numbers[n], sizeof numbers[n], "%d", given[n]);
+        char *argv[] = {(char *)self, via_exec ? "pass-exec" : "pass-child", numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5], numbers[6], NULL};
+        error = posix_spawn(&child, self, &actions, NULL, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    check(error == 0, "pass: a child given pairs' ends and memory objects, with sockets left behind");
+    if (error == 0) {
+        check(fcntl(seq[1], F_GETFL) & O_NONBLOCK, "pass: the end is still non-blocking here");
+        /* Ours closed: a child that fails ends the pair, and the recv
+         * below sees the end rather than waiting for ever. */
+        close(seq[1]);
+        seq[1] = -1;
+        char got[8] = {0};
+        check(recv(seq[0], got, sizeof got, 0) == 4 && memcmp(got, "done", 4) == 0, "pass: the child said done on the pair end it was handed");
+        int status = -1;
+        check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, "pass: the child found everything as it was handed");
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            printf("clib: pass-child said %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        check(strcmp(shared + 100, "from the child") == 0, "pass: what the child wrote into the object is seen here");
+        memset(got, 0, sizeof got);
+        check(recv(plain[0], got, sizeof got, MSG_DONTWAIT) == 5 && memcmp(got, "plain", 5) == 0, "pass: an end handed with no action answered");
+        memset(got, 0, sizeof got);
+        check(recv(other[0], got, sizeof got, MSG_DONTWAIT) == 5 && memcmp(got, "moved", 5) == 0, "pass: an end moved to 59 answered");
+        check(recv(live[0], got, 1, MSG_DONTWAIT) == 1 && got[0] == 's', "pass: a stream end read and written in the child");
+        /* The child is gone: with our own ends closed, nothing else holds
+         * a copy - none was left behind here by the spawn. */
+        check(recv(seq[0], got, sizeof got, MSG_DONTWAIT) == 0, "pass: the pair ended once the child and we closed our ends");
+        close(other[1]);
+        other[1] = -1;
+        check(recv(other[0], got, sizeof got, MSG_DONTWAIT) == 0, "pass: the moved pair ended too");
+        close(live[1]);
+        live[1] = -1;
+        check(recv(live[0], got, sizeof got, MSG_DONTWAIT) == 0, "pass: and the stream pair");
+        close(plain[1]);
+        plain[1] = -1;
+        check(recv(plain[0], got, sizeof got, MSG_DONTWAIT) == 0, "pass: and the pair handed with no action");
+    }
+    unlink(path);
+    if (shared != MAP_FAILED)
+        munmap(shared, (size_t)page);
+    if (named != MAP_FAILED)
+        munmap(named, (size_t)page);
+    shm_unlink("/clib-pass");
+    int opened[] = {seq[0], seq[1], other[0], other[1], plain[0], plain[1], str[0], str[1], live[0], live[1], memory, unsized, writer, reader, tcp, unnamed, listener, connected, accepted};
+    for (size_t n = 0; n < sizeof opened / sizeof opened[0]; n++)
+        if (opened[n] >= 0)
+            close(opened[n]);
+}
+
+/* Socket pairs' ends and memory objects handed to a child at 3 and up
+ * (webkit-1), by posix_spawn and by exec. */
+static void passing_spawn(void)
+{
+    char self[PATH_MAX];
+    ssize_t named_length = readlink("/proc/self/exe", self, sizeof self - 1);
+    check(named_length > 0, "pass: /proc/self/exe");
+    if (named_length <= 0)
+        return;
+    self[named_length] = '\0';
+    passing_round(self, 0);
+    passing_round(self, 1);
 }
 
 /* `clib share-child PATH`: maps the file shared, writable, writes "from
@@ -8112,6 +8355,13 @@ int main(int argc, char **argv)
         return sem_child(argv[2]);
     if (argc > 2 && strcmp(argv[1], "unix-listener") == 0)
         return unix_listener_child(argv[2]);
+    if (argc > 8 && strcmp(argv[1], "pass-child") == 0)
+        return pass_child(argv + 2);
+    if (argc > 8 && strcmp(argv[1], "pass-exec") == 0) {
+        argv[1] = "pass-child";
+        execv(argv[0], argv);
+        return 30;
+    }
     if (argc > 1 && strcmp(argv[1], "stdio-child") == 0)
         return stdio_child();
     if (argc > 1 && strcmp(argv[1], "exit") == 0)
@@ -8158,6 +8408,15 @@ int main(int argc, char **argv)
             printf("shm: %d checks, all passed\n", checks);
         else
             printf("shm: %d of %d checks failed\n", failures, checks);
+        return failures != 0;
+    }
+    /* webkit-1: descriptors that travel, alone (tools/clib-part-test.sh). */
+    if (argc > 1 && strcmp(argv[1], "pass") == 0) {
+        passing_spawn();
+        if (failures == 0)
+            printf("pass: %d checks, all passed\n", checks);
+        else
+            printf("pass: %d of %d checks failed\n", failures, checks);
         return failures != 0;
     }
     /* eintr-1: the EINTR checks alone (tools/eintr-test.sh). */
@@ -8225,6 +8484,7 @@ int main(int argc, char **argv)
     big_records();
     shared_memory();
     unnamed_shared_memory();
+    passing_spawn();
     shared_mappings();
     for_lldb();
     vector_registers();

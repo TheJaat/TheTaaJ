@@ -94,7 +94,7 @@ use alloc::sync::Arc;
 use taaj::net::{Arrival, Connecting, Ip, Ipv4, Ipv6, NetError, TcpListener, TcpStream, UdpSocket};
 use taaj::{Error, Handle};
 
-use crate::descriptors::{fail, shared, with, Open, Shared, State};
+use crate::descriptors::{fail, with, Open, State};
 use crate::pipes::Reader;
 use crate::errno::*;
 
@@ -144,6 +144,31 @@ const MSG_NOSIGNAL: c_int = 0x4000;
 /// sockaddr_in6.
 const SOCKADDR_IN: usize = 16;
 const SOCKADDR_IN6: usize = 28;
+
+/// A socket as the descriptor table shares it (`Open::Socket`): its
+/// lock, and - outside the lock, fixed when it is made - whether it is
+/// an unnamed socket pair's end, the one kind that travels (webkit-1,
+/// passing.rs). So a spawn decides without waiting for the lock a TCP or
+/// UDP socket holds across a blocking call; a pair's end holds it only
+/// for a moment. (A socket made otherwise never becomes such an end: a
+/// connect or accept makes a named connection's.)
+pub(crate) struct SocketCell {
+    socket: taaj::sync::Mutex<Socket>,
+    pub(crate) travels: bool,
+}
+
+impl core::ops::Deref for SocketCell {
+    type Target = taaj::sync::Mutex<Socket>;
+    fn deref(&self) -> &Self::Target {
+        &self.socket
+    }
+}
+
+pub(crate) type SharedSocket = Arc<SocketCell>;
+
+fn shared_socket(socket: Socket, travels: bool) -> SharedSocket {
+    Arc::new(SocketCell { socket: taaj::sync::Mutex::new(socket), travels })
+}
 
 // Shared in the descriptor table (`Open::Socket`): one allocation per
 // socket, whichever kind it is, with its own lock - a thread waiting in
@@ -662,7 +687,7 @@ fn stream_send(stream: &mut TcpStream, bytes: &[u8]) -> Result<usize, c_int> {
 /// A socketpair's end and whether it is non-blocking, if `socket` is
 /// one: taken under its lock, used without - a read on it may wait, and
 /// a write from another thread must not wait for that (k264-4).
-fn pair_of(socket: &Shared<Socket>) -> Option<PairEnd> {
+fn pair_of(socket: &SharedSocket) -> Option<PairEnd> {
     let socket = socket.lock();
     match &socket.is {
         Is::Pair { end, shut } => Some(PairEnd { end: end.clone(), nonblocking: socket.nonblocking, shut: *shut, seq: socket.unix.seq }),
@@ -700,7 +725,7 @@ impl PairEnd {
 }
 
 /// `read` on a socket (descriptors.rs): a pair's with its lock let go.
-pub(crate) fn read(socket: &Shared<Socket>, out: &mut [u8]) -> isize {
+pub(crate) fn read(socket: &SharedSocket, out: &mut [u8]) -> isize {
     match pair_of(socket) {
         Some(pair) => pair.read(out, pair.nonblocking).map_or_else(fail, |count| count as isize),
         None => socket.lock().read(out),
@@ -711,7 +736,7 @@ pub(crate) fn read(socket: &Shared<Socket>, out: &mut [u8]) -> isize {
 /// non-blocking, what could be written without waiting - or why not; a pair's
 /// with its lock let go, and a connection being made waited for with
 /// it let go too (`send_made`). EPIPE is the caller's to say.
-pub(crate) fn write(socket: &Shared<Socket>, bytes: &[u8]) -> Result<usize, c_int> {
+pub(crate) fn write(socket: &SharedSocket, bytes: &[u8]) -> Result<usize, c_int> {
     match pair_of(socket) {
         Some(pair) => pair.write(bytes, pair.nonblocking),
         None => send_made(socket, bytes, None, None),
@@ -725,7 +750,7 @@ pub(crate) fn write(socket: &Shared<Socket>, bytes: &[u8]) -> Result<usize, c_in
 /// its name, or close it meanwhile. Without waiting (O_NONBLOCK, or
 /// `dont_wait`), EAGAIN while it is being made; a handler without
 /// SA_RESTART ends the wait, EINTR.
-fn send_made(socket: &Shared<Socket>, bytes: &[u8], dont_wait: Option<bool>, to: Option<(Ip, u16)>) -> Result<usize, c_int> {
+fn send_made(socket: &SharedSocket, bytes: &[u8], dont_wait: Option<bool>, to: Option<(Ip, u16)>) -> Result<usize, c_int> {
     let unless = crate::interrupt::Unless::restartable();
     loop {
         let answer = {
@@ -760,7 +785,7 @@ fn udp_bind(port: u16, six: bool) -> Result<UdpSocket, c_int> {
 
 /// The socket behind descriptor `fd`, or why there is none: taken out
 /// of the table, which is let go again before the socket is used.
-fn socket_of(fd: c_int) -> Result<Shared<Socket>, c_int> {
+fn socket_of(fd: c_int) -> Result<SharedSocket, c_int> {
     with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
         Some(Open::Socket(socket)) => Ok(socket.clone()),
         Some(_) => Err(ENOTSOCK),
@@ -886,7 +911,7 @@ pub extern "C" fn socket(family: c_int, kind: c_int, protocol: c_int) -> c_int {
             return fail(code);
         }
         let Some(slot) = state.free_slot() else { return fail(EMFILE) };
-        state.table[slot] = Some(Open::Socket(shared(Socket::new(Is::Fresh { port: 0, datagram }, nonblocking, six))));
+        state.table[slot] = Some(Open::Socket(shared_socket(Socket::new(Is::Fresh { port: 0, datagram }, nonblocking, six), false)));
         state.set_cloexec(slot, cloexec);
         slot as c_int
     })
@@ -903,7 +928,7 @@ fn unnamed(kind: c_int, protocol: c_int) -> c_int {
     };
     with(|state| {
         let Some(slot) = state.free_slot() else { return fail(EMFILE) };
-        state.table[slot] = Some(Open::Socket(shared(Socket::new(Is::Unnamed { kind }, nonblocking, false))));
+        state.table[slot] = Some(Open::Socket(shared_socket(Socket::new(Is::Unnamed { kind }, nonblocking, false), false)));
         state.set_cloexec(slot, cloexec);
         slot as c_int
     })
@@ -997,7 +1022,7 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
 /// on `answer` - then 0, or why not - or a handler without SA_RESTART has
 /// run: EINTR, and the connection goes on being made (connect again, or
 /// poll and SO_ERROR, say how it went).
-fn connect_wait(socket: &Shared<Socket>, answer: Handle) -> c_int {
+fn connect_wait(socket: &SharedSocket, answer: Handle) -> c_int {
     let unless = crate::interrupt::Unless::restartable();
     if unless.wait_ready(answer) == Err(Error::Interrupted) {
         return fail(EINTR);
@@ -1181,7 +1206,7 @@ pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_
     // leave it waiting.)
     with(|state| {
         let Some(slot) = state.free_slot() else { return fail(EMFILE) };
-        state.table[slot] = Some(Open::Socket(shared(Socket::new(Is::Connected { stream, shut: false }, false, six))));
+        state.table[slot] = Some(Open::Socket(shared_socket(Socket::new(Is::Connected { stream, shut: false }, false, six), false)));
         slot as c_int
     })
 }
@@ -1334,6 +1359,38 @@ unsafe fn unix_connect(socket: &mut Socket, address: *const c_void, length: c_ui
     Ok(())
 }
 
+/// For passing.rs's `describe` (webkit-1): a socket pair's end as a PAIR
+/// entry says it - its channel (the end's, not to be closed by the
+/// caller) and abi::descriptors' PAIR_* flags. EOPNOTSUPP for anything
+/// else: a TCP or UDP socket, a listener, an AF_UNIX socket unnamed or
+/// bound, and the end of a named connection, whose peer's pid and name
+/// would not go with it. Bytes - or the peer's end - this program's
+/// reader already took from the channel stay here: a copy handed on
+/// that waits for an end this program has read waits for ever, as a
+/// pipe's does (passing.rs's snapshot rule).
+pub(crate) fn pair_described(socket: &Socket) -> Result<(Handle, u8), c_int> {
+    use abi::descriptors::{PAIR_NONBLOCK, PAIR_SEQPACKET, PAIR_SHUT_WRITE};
+    match &socket.is {
+        Is::Pair { end, shut } if socket.unix.peer_pid.is_none() && socket.unix.peer.is_none() && socket.unix.local.is_none() => {
+            let flags = if socket.unix.seq { PAIR_SEQPACKET } else { 0 }
+                | if socket.nonblocking { PAIR_NONBLOCK } else { 0 }
+                | if *shut { PAIR_SHUT_WRITE } else { 0 };
+            Ok((end.channel.0, flags))
+        }
+        _ => Err(EOPNOTSUPP),
+    }
+}
+
+/// For passing.rs's `adopt` (webkit-1): a socket pair's end that came
+/// from another program, `flags` abi::descriptors' PAIR_* - an unnamed
+/// end, as socketpair's; `channel` the descriptor's to close.
+pub(crate) fn pair_adopted(channel: Handle, flags: u8) -> Open {
+    use abi::descriptors::{PAIR_NONBLOCK, PAIR_SEQPACKET, PAIR_SHUT_WRITE};
+    let mut socket = Socket::new(Is::Pair { end: Arc::new(Reader::for_pair(channel)), shut: flags & PAIR_SHUT_WRITE != 0 }, flags & PAIR_NONBLOCK != 0, false);
+    socket.unix.seq = flags & PAIR_SEQPACKET != 0;
+    Open::Socket(shared_socket(socket, true))
+}
+
 /// accept on a named AF_UNIX listener (unix-named-1): the next
 /// connection on its port, waited for with no lock held, as a TCP
 /// listener's; a new descriptor that is a pair's end, named as its
@@ -1343,7 +1400,7 @@ unsafe fn unix_connect(socket: &mut Socket, address: *const c_void, length: c_ui
 ///
 /// # Safety
 /// As `accept`'s.
-unsafe fn unix_accept(socket: &Shared<Socket>, address: *mut c_void, length: *mut c_uint) -> c_int {
+unsafe fn unix_accept(socket: &SharedSocket, address: *mut c_void, length: *mut c_uint) -> c_int {
     let unless = crate::interrupt::Unless::restartable();
     let (end, pid, kind, local) = loop {
         let (port, nonblocking) = {
@@ -1398,7 +1455,7 @@ unsafe fn unix_accept(socket: &Shared<Socket>, address: *mut c_void, length: *mu
     accepted.unix = Unix { local, peer: None, peer_pid: Some(pid), seq: kind == SOCK_SEQPACKET };
     with(|state| {
         let Some(slot) = state.free_slot() else { return fail(EMFILE) };
-        state.table[slot] = Some(Open::Socket(shared(accepted)));
+        state.table[slot] = Some(Open::Socket(shared_socket(accepted, false)));
         slot as c_int
     })
 }
@@ -1883,7 +1940,7 @@ pub unsafe extern "C" fn socketpair(domain: c_int, kind: c_int, protocol: c_int,
     let end = |handle| {
         let mut socket = Socket::new(Is::Pair { end: Arc::new(Reader::for_pair(handle)), shut: false }, nonblocking, false);
         socket.unix.seq = seq;
-        Open::Socket(shared(socket))
+        Open::Socket(shared_socket(socket, true))
     };
     let made = with(|state| {
         let Some(first) = state.free_slot() else {

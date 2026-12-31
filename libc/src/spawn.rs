@@ -1056,6 +1056,12 @@ enum Source {
     /// A file: its channel (with the descriptors that share it), the
     /// name it was opened by, the place, open's flags.
     File { file: crate::descriptors::SharedFile, offset: u64, flags: c_int },
+    /// A socket or a shared memory object (webkit-1): handed on at 3
+    /// and up as passing.rs describes it - a socket pair's end, an
+    /// object sized. `asked`: an action put it there (dup2); if it
+    /// cannot travel the spawn fails with why. Merely inherited, it is
+    /// dropped instead, as every socket and object was before.
+    Travels { open: crate::descriptors::Open, asked: bool },
 }
 
 /// One of the new program's descriptors beyond 0, 1 and 2, as it is
@@ -1069,6 +1075,9 @@ enum Given {
     /// A directory mounted in this program's namespace (J62): a copy of
     /// its channel, and where.
     Mount { handle: Handle, path: String },
+    /// A socket pair's end or a shared memory object (webkit-1), as
+    /// passing.rs describes it: its copy closed when this is dropped.
+    Passed(crate::passing::Described),
 }
 
 /// The new program's descriptors: its standard input, output and error,
@@ -1098,8 +1107,13 @@ impl Standard {
             let _ = taaj::close(handle);
         }
         for (_, given) in self.rest {
-            let (Given::Read(handle) | Given::Write(handle) | Given::File { handle, .. } | Given::Mount { handle, .. }) = given;
-            let _ = taaj::close(handle);
+            match given {
+                Given::Read(handle) | Given::Write(handle) | Given::File { handle, .. } | Given::Mount { handle, .. } => {
+                    let _ = taaj::close(handle);
+                }
+                // Its copy closed as it is dropped.
+                Given::Passed(_) => {}
+            }
         }
     }
 }
@@ -1114,8 +1128,12 @@ impl Standard {
 /// asked for, by an action, or when this program's 0 was redirected).
 /// Descriptors marked close-on-exec are there while the actions run -
 /// a dup2 from one is how a pipe this library made for itself (pipes.rs
-/// `private_pipe`) reaches the program - and are dropped after. So are
-/// sockets, which cannot be handed on yet.
+/// `private_pipe`) reaches the program - and are dropped after. A
+/// socket pair's end and a shared memory object go at 3 and up
+/// (webkit-1, passing.rs). One that cannot travel - another socket, an
+/// object not sized - fails the spawn with why when an action asks for
+/// it, and is dropped when merely inherited; at 0, 1 or 2, EBADF when an
+/// action puts one there, dropped when merely inherited.
 fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
     use crate::descriptors::Open;
     use taaj::rights::{DUPLICATE, RECEIVE, SEND, TRANSFER};
@@ -1141,14 +1159,15 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     };
                     Some(Source::File { file: shared.clone(), offset, flags })
                 }
+                // A socket or a shared memory object: at 3 and up, if
+                // it can travel (webkit-1, passing.rs).
+                Some(open @ (Open::Socket(_) | Open::Shm(_))) => Some(Source::Travels { open: open.clone(), asked: false }),
                 // The keyboard is not handed down, as standard input
                 // is not when it is the keyboard (above): a child has
-                // its own way to the keyboard and the screen. A shared
-                // memory object (J59) neither: the child opens the name
-                // again with shm_open.
-                // Nor a window's channel (taaj_window_fd): the window
-                // is this program's.
-                Some(Open::Socket(_) | Open::Terminal | Open::Shm(_) | Open::Watch(_)) | None => None,
+                // its own way to the keyboard and the screen. Nor a
+                // window's channel (taaj_window_fd): the window is this
+                // program's.
+                Some(Open::Terminal | Open::Watch(_)) | None => None,
             };
             if let Some(source) = source {
                 table.push((fd as c_int, source, state.is_cloexec(fd)));
@@ -1171,6 +1190,11 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     // This program's own input, which the table leaves
                     // out: given when asked for by number.
                     let source = match source {
+                        // A socket or an object is not handed on at 0, 1
+                        // or 2: asked for there, EBADF, as before it
+                        // could travel at all.
+                        Some(Source::Travels { .. }) if (0..=2).contains(to) => return Err(EBADF),
+                        Some(Source::Travels { open, .. }) => Source::Travels { open, asked: true },
                         Some(source) => source,
                         None if *from == 0 && matches!(state.table.first(), Some(Some(Open::Input))) => Source::Input,
                         None => return Err(EBADF),
@@ -1313,7 +1337,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     return forwarded(held, reader.channel.0, Some(reader.clone())).map(|handle| Some((handle, true))).map_err(|_| EPERM);
                 }
                 Source::Channel { handle, reads, .. } => (Some(*handle), *reads),
-                Source::File { .. } => return Ok(None),
+                Source::File { .. } | Source::Travels { .. } => return Ok(None),
             };
             // A standard handle this program was not given: the new one
             // does not get it either. One that cannot be handed on (a
@@ -1376,6 +1400,22 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                         }
                     }
                 }
+                // Described here, with no lock of the table held (a
+                // socket's or an object's own lock is taken). Asked for
+                // by an action and refused: the spawn fails with why
+                // (EOPNOTSUPP, EINVAL, the file service's reason for a
+                // named object), never half done. Merely inherited, it
+                // is dropped, as every socket and object was before -
+                // unless this library ran out of handles or memory
+                // making the copy, which fails the spawn as for a file.
+                (fd @ 3.., None, Source::Travels { open, asked }) => match crate::passing::describe(open) {
+                    Ok(described) => standard.rest.push((fd as u8, Given::Passed(described))),
+                    Err(code) if !*asked && code != crate::errno::EMFILE && code != ENOMEM => {}
+                    Err(code) => {
+                        standard.close();
+                        return Err(code);
+                    }
+                },
                 (_, None, _) => {}
             }
         }
@@ -1479,18 +1519,26 @@ fn descriptors_channel(rest: Vec<(u8, Given)>, mounts: Vec<(String, Handle)>, ma
     let mounts = mounts.into_iter().map(|(path, handle)| (0u8, Given::Mount { handle, path }));
     for (descriptor, given) in mounts.chain(rest) {
         let (entry, handle) = match &given {
-            Given::File { handle, path, offset, flags } => (Entry::File { descriptor, flags: *flags, offset: *offset, path }, Some(*handle)),
-            Given::Read(handle) => (Entry::Read { descriptor }, Some(*handle)),
-            Given::Write(handle) => (Entry::Write { descriptor }, Some(*handle)),
-            Given::Mount { handle, path } => (Entry::Mount { path }, Some(*handle)),
+            Given::File { handle, path, offset, flags } => (Entry::File { descriptor, flags: *flags, offset: *offset, path }, *handle),
+            Given::Read(handle) => (Entry::Read { descriptor }, *handle),
+            Given::Write(handle) => (Entry::Write { descriptor }, *handle),
+            Given::Mount { handle, path } => (Entry::Mount { path }, *handle),
+            Given::Passed(described) => (described.entry(descriptor), described.handle.handle()),
         };
         let sent = match (&channel, entry.encode(&mut message)) {
-            (Ok((tx, _)), Some(length)) if !failed => taaj::send(*tx, &message[..length], handle.as_slice()).is_ok(),
+            (Ok((tx, _)), Some(length)) if !failed => taaj::send(*tx, &message[..length], &[handle]).is_ok(),
             _ => false,
         };
-        if !sent {
-            failed = true;
-            if let Some(handle) = handle {
+        match given {
+            // Gone with the message: no longer ours to close.
+            Given::Passed(described) if sent => {
+                described.handle.release();
+            }
+            // Its copy closed as it is dropped.
+            Given::Passed(_) => failed = true,
+            _ if sent => {}
+            _ => {
+                failed = true;
                 let _ = taaj::close(handle);
             }
         }

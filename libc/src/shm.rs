@@ -182,8 +182,11 @@ pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: u32) 
     };
     let open = Open::Shm(shared(ShmObject { name, writes, id: opened.id, object: opened.object, size: opened.size, mode: opened.mode }));
     with(|state| match state.free_slot() {
+        // Close-on-exec, as POSIX gives shm_open's (webkit-1: it was not,
+        // which meant nothing while objects never went to a child).
         Some(slot) => {
             state.table[slot] = Some(open);
+            state.set_cloexec(slot, true);
             slot as c_int
         }
         // `open` dropped: its object's copy closed.
@@ -275,6 +278,26 @@ fn object(shm: &mut ShmObject) -> Result<Handle, c_int> {
     shm.object = Some(object);
     shm.size = opened.size;
     Ok(object)
+}
+
+/// For passing.rs's `describe`: the object (this descriptor's copy, not
+/// to be closed by the caller), whether the descriptor writes, and its
+/// mode. EINVAL while it has no object - not sized yet, named or not:
+/// there is nothing to send; the file service's reason for a named one
+/// it could not give.
+pub(crate) fn described(shm: &Shared<ShmObject>) -> Result<(Handle, bool, u32), c_int> {
+    let mut shm = shm.lock();
+    let object = object(&mut shm).map_err(|code| if code == ENXIO { EINVAL } else { code })?;
+    Ok((object, shm.writes, shm.mode))
+}
+
+/// For passing.rs's `adopt`: a descriptor of a memory object that came
+/// from another program, as one with no name - its own id (this
+/// program's counter: the same object received twice has two), `size`
+/// what the object says (whole pages), `object` the descriptor's to
+/// close.
+pub(crate) fn adopted(object: Handle, writes: bool, size: u64, mode: u32) -> Open {
+    Open::Shm(shared(ShmObject { name: String::new(), writes, id: unnamed_id(), object: Some(object), size, mode: mode & 0o7777 }))
 }
 
 /// ftruncate on a shm_open descriptor: its size, set once.

@@ -124,6 +124,7 @@ pub mod netdb;
 pub mod number;
 pub mod sockets;
 pub mod pipes;
+mod passing;
 pub mod poll;
 pub mod random;
 pub mod sched;

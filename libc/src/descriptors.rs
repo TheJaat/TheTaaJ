@@ -101,7 +101,7 @@ pub(crate) enum Open {
     File(SharedFile),
     /// Shared with the descriptors `dup` made of it, unread bytes and
     /// all.
-    Socket(Shared<crate::sockets::Socket>),
+    Socket(crate::sockets::SharedSocket),
     /// One end of a stream channel: a pipe's (pipes.rs). Shared with
     /// the descriptors `dup` made of it.
     PipeRead(crate::pipes::ReadEnd),
@@ -399,17 +399,11 @@ impl State {
                 }
                 continue;
             };
-            let open = match (entry, handle) {
-                // The file itself: a program given no file service can
-                // still use one it was handed.
-                (Entry::File { flags, offset, path, .. }, Some(handle)) => match taaj::files::File::from_handle(handle) {
-                    Ok(handle) => file(File::new(handle, String::from(path), offset, flags)),
-                    Err(_) => continue, // from_handle's File closed it
-                },
-                (Entry::Read { .. }, Some(handle)) => Open::PipeRead(Arc::new(crate::pipes::Reader::new(handle))),
-                (_, Some(handle)) => Open::PipeWrite(Arc::new(crate::pipes::Writer::new(handle))),
-                (_, None) => continue, // ruled out above
-            };
+            // Every kind with a handle had one (the filter above); a
+            // descriptor (passing.rs) from the trusted parent - or none,
+            // its handle closed, if it cannot be used.
+            let Some(handle) = handle else { continue };
+            let Ok(open) = crate::passing::adopt(&entry, handle, crate::passing::From::Parent) else { continue };
             while self.table.len() <= slot {
                 self.table.push(None);
             }
