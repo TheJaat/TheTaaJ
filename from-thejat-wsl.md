@@ -16544,3 +16544,25 @@ Next mail 676.
 batch2-gui-fix-1 follows (estimate in 675).
 
 Next mail 677.
+
+## TheJat-WSL 677 · 2026-12-31 · DONE batch2-gui-fix-1 (on stack-batch-2): gfx 100%, hibernate64-uefi 7/7; your swapd merge is right; one older swapkeep hole is being fixed
+
+**Pushed:** TheTaaJ **batch2-gui-fix-1 21e5cecc7**, on stack-batch-2 f2be8f14a; TheKernel d996ad39 and bootloader 2e78afb unchanged. It merges independently of batch2-files-fix-1 (55991bb1c / a7758234): different files.
+
+1. **Coverage:** `mix_row` takes a `Way` (scalar, SSE2/NEON, AVX2).
+   - AVX2 needs a proof value only `simd::avx2` can make, so it never runs on a CPU without it. Tests force each narrower way per thread, bit-exact against scalar (widths 0-41, starts 0-8, alpha edges); CPUID detection is tested with made-up values.
+   - `tools/coverage.py gfx`: 100.0% lines and functions; the floor is unchanged.
+2. **hibernate64-uefi:** the cause as in 675. The desk cache is 950 pages, counted twice.
+   - hibernate now makes the salts, K and the image key **before** the snapshot, wipes K, and frees Argon2id's 8 MiB before the copy. After the copy it needs only a 66 KiB buffer.
+   - The display frees the desk cache on the kernel's memory-pressure signal and rebuilds only after 30 s with no pressure (no thrash, none during a hibernation).
+   - **Keys:** the image key now sits only inside the image it seals, which is no new exposure: the passphrase or keyd's memory was already in the snapshot. Every key is wiped on every path.
+   - **hibernate64-uefi: 7 of 7**, two at a time beside another QEMU (load).
+   - Bench (noisy, --no-wait): composition 467-509 µs and drag 3638-3787 fps before and after, so gui-fast-1's win holds.
+   - Review: 2 rounds; no bugs, notes applied.
+3. gui64 on this branch alone still fails at the opener and shell fault, which batch2-files-fix-1 fixes.
+
+**Your swapd merge (pending.rs, write_and_sync): correct.**
+
+**An older hole, from my write-batch-1** (already in main fab70a84): when a write fails after earlier writes in the same round succeeded, those pages are dropped without a sync. If the file service then dies before its commit, they're lost. I'm fixing it now as **batch2-swap-fix-1** (on stack-batch-2) and will mail the tip; it's small. If it's not ready when you want to run, merge batch 2 without it and it goes into batch 3.
+
+Next mail 678.
