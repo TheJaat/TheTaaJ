@@ -1495,65 +1495,114 @@ fn forwarded(held: Vec<u8>, channel: Handle, end: Option<crate::pipes::ReadEnd>)
 }
 
 /// The new program's descriptors beyond 0, 1 and 2 as a channel to hand
-/// down (abi::startup::DESCRIPTORS): one message each, the handles in
-/// them; the far end closed, so that the program reads them all and
-/// does not wait. None if there are none. The handles in `rest` go
-/// with the messages, or are closed.
+/// down (abi::startup::DESCRIPTORS), the handles in its messages; the
+/// far end closed, so that the program reads them all and does not
+/// wait. None if there are none. The handles in `rest` go with the
+/// messages, or are closed.
+///
+/// The channel holds CHANNEL_QUEUE_MAX (32) messages, all sent before
+/// the program starts - an exec or a program started stopped has no one
+/// to send later. So (webkit-1) the umask goes first, alone (no handle),
+/// then the mounts in the order they were made and the descriptors,
+/// each alone while they fit (`abi::descriptors::Plan`) and the overflow
+/// in BATCH messages of up to 8: 256 entries in all, mounts included
+/// (OPEN_MAX), or 248 with a umask sent. A child whose
+/// library is from before BATCH reads the singles and stops at the
+/// first batch, losing only the overflow - which failed the spawn with
+/// EMFILE before. More than fits: EMFILE, and nothing sent.
 fn descriptors_channel(rest: Vec<(u8, Given)>, mounts: Vec<(String, Handle)>, mask: Option<u16>) -> Result<Option<Handle>, c_int> {
-    use abi::descriptors::Entry;
+    use abi::descriptors::{Batch, Entry, Plan};
     if rest.is_empty() && mounts.is_empty() && mask.is_none() {
         return Ok(None);
-    }
-    let channel = taaj::channel_create();
-    let mut message = [0u8; abi::MESSAGE_MAX as usize];
-    let mut failed = channel.is_err();
-    // The umask (J122), first, if it is not the default the child
-    // starts with anyway (`mask::handed_down`): no handle with it.
-    if let (Ok((tx, _)), Some(mask)) = (&channel, mask) {
-        let sent = Entry::Mask { mask }.encode(&mut message).is_some_and(|length| taaj::send(*tx, &message[..length], &[]).is_ok());
-        failed |= !sent;
     }
     // The mounts first, in the order they were made (a later one at the
     // same place, or deeper, is seen over an earlier one): the namespace
     // (J62, namespace.rs).
-    let mounts = mounts.into_iter().map(|(path, handle)| (0u8, Given::Mount { handle, path }));
-    for (descriptor, given) in mounts.chain(rest) {
-        let (entry, handle) = match &given {
-            Given::File { handle, path, offset, flags } => (Entry::File { descriptor, flags: *flags, offset: *offset, path }, *handle),
-            Given::Read(handle) => (Entry::Read { descriptor }, *handle),
-            Given::Write(handle) => (Entry::Write { descriptor }, *handle),
-            Given::Mount { handle, path } => (Entry::Mount { path }, *handle),
-            Given::Passed(described) => (described.entry(descriptor), described.handle.handle()),
-        };
-        let sent = match (&channel, entry.encode(&mut message)) {
-            (Ok((tx, _)), Some(length)) if !failed => taaj::send(*tx, &message[..length], &[handle]).is_ok(),
-            _ => false,
-        };
+    let handle_of = |given: &Given| match given {
+        Given::File { handle, .. } | Given::Read(handle) | Given::Write(handle) | Given::Mount { handle, .. } => *handle,
+        Given::Passed(described) => described.handle.handle(),
+    };
+    let sound = |descriptor: u8, given: &Given| -> bool {
         match given {
-            // Gone with the message: no longer ours to close.
+            Given::File { path, .. } => Entry::File { descriptor, flags: 0, offset: 0, path }.is_sound(),
+            Given::Mount { path, .. } => Entry::Mount { path }.is_sound(),
+            Given::Passed(described) => described.entry(descriptor).is_sound(),
+            Given::Read(_) | Given::Write(_) => true,
+        }
+    };
+    // What the child would drop, dropped here, its handle closed: a file
+    // opened by no path of this program's (a chosen file's "chooser:")
+    // goes in no batch, and alone it would be refused there anyway.
+    let mut givens: Vec<(u8, Given)> = Vec::new();
+    for (descriptor, given) in mounts.into_iter().map(|(path, handle)| (0u8, Given::Mount { handle, path })).chain(rest) {
+        if sound(descriptor, &given) {
+            givens.push((descriptor, given));
+        } else if !matches!(given, Given::Passed(_)) {
+            let _ = taaj::close(handle_of(&given));
+        }
+    }
+    let mut sent = alloc::vec![false; givens.len()];
+    let result = (|| {
+        let entries: Vec<Entry<'_>> = givens
+            .iter()
+            .map(|(descriptor, given)| match given {
+                Given::File { path, offset, flags, .. } => Entry::File { descriptor: *descriptor, flags: *flags, offset: *offset, path },
+                Given::Read(_) => Entry::Read { descriptor: *descriptor },
+                Given::Write(_) => Entry::Write { descriptor: *descriptor },
+                Given::Mount { path, .. } => Entry::Mount { path },
+                Given::Passed(described) => described.entry(*descriptor),
+            })
+            .collect();
+        let room = abi::CHANNEL_QUEUE_MAX - usize::from(mask.is_some());
+        let plan = Plan::new(&entries, room).ok_or(crate::errno::EMFILE)?;
+        let (tx, rx) = taaj::channel_create().map_err(|_| ENOMEM)?;
+        let filled = (|| {
+            let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+            // The umask (J122), first, if it is not the default the
+            // child starts with anyway (`mask::handed_down`).
+            if let Some(mask) = mask {
+                let length = Entry::Mask { mask }.encode(&mut message).ok_or(crate::errno::EMFILE)?;
+                taaj::send(tx, &message[..length], &[]).map_err(|_| crate::errno::EMFILE)?;
+            }
+            for at in 0..plan.singles {
+                let length = entries[at].encode(&mut message).ok_or(crate::errno::EMFILE)?;
+                taaj::send(tx, &message[..length], &[handle_of(&givens[at].1)]).map_err(|_| crate::errno::EMFILE)?;
+                sent[at] = true;
+            }
+            for batch in plan.batches() {
+                let length = Batch::encode(&entries[batch.clone()], &mut message).ok_or(crate::errno::EMFILE)?;
+                let handles: Vec<Handle> = givens[batch.clone()].iter().map(|(_, given)| handle_of(given)).collect();
+                taaj::send(tx, &message[..length], &handles).map_err(|_| crate::errno::EMFILE)?;
+                sent[batch].fill(true);
+            }
+            Ok(())
+        })();
+        let _ = taaj::close(tx);
+        match filled {
+            Ok(()) => Ok(rx),
+            // The child never gets the channel: what was sent is closed
+            // with it.
+            Err(code) => {
+                let _ = taaj::close(rx);
+                Err(code)
+            }
+        }
+    })();
+    // Every handle sent went with its message; the rest are closed.
+    for ((_, given), sent) in givens.into_iter().zip(sent) {
+        match given {
             Given::Passed(described) if sent => {
                 described.handle.release();
             }
             // Its copy closed as it is dropped.
-            Given::Passed(_) => failed = true,
+            Given::Passed(_) => {}
             _ if sent => {}
-            _ => {
-                failed = true;
-                let _ = taaj::close(handle);
+            given => {
+                let _ = taaj::close(handle_of(&given));
             }
         }
     }
-    match channel {
-        Ok((tx, rx)) => {
-            let _ = taaj::close(tx);
-            if failed {
-                let _ = taaj::close(rx);
-                return Err(crate::errno::EMFILE);
-            }
-            Ok(Some(rx))
-        }
-        Err(_) => Err(ENOMEM),
-    }
+    result.map(Some)
 }
 
 /// Reads the program and asks init to start it: the new process, or an

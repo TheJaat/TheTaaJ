@@ -6022,15 +6022,17 @@ static void masked_wait_race(void)
           "ppoll and pselect: a SIGUSR1 handled in the call ends it with EINTR, whenever it comes (400 rounds)");
 }
 
-/* Descriptors handed to a program it starts (open-max-1): each that is
- * not close-on-exec goes to the child as one message on a channel filled
- * before it starts, and a channel holds 32. A program may have 256
- * open, so with 40 to hand on posix_spawn says EMFILE - and costs the
- * parent none of them (what went were copies). Close-on-exec, they stay
- * here, and the start works. */
+/* Descriptors handed to a program it starts (open-max-1, webkit-1):
+ * each that is not close-on-exec goes to the child on a channel filled
+ * before it starts, which holds 32 messages - one descriptor each while
+ * they fit, the rest in batches of up to 8 (abi::descriptors::BATCH), so
+ * 200 reach the child whole: by posix_spawn, by a start stopped (the
+ * scheduling attributes), by exec, and to a program that never reads
+ * them. With 40 it said EMFILE before batches. Close-on-exec, they stay
+ * here. */
 static void many_handed(void)
 {
-    enum { MANY = 40 };
+    enum { MANY = 200 };
     char self[PATH_MAX];
     ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
     if (named <= 0) {
@@ -6041,20 +6043,76 @@ static void many_handed(void)
     int held[MANY], opened = 0;
     while (opened < MANY && (held[opened] = open(self, O_RDONLY)) >= 0)
         opened++;
-    check(opened == MANY, "40 descriptors open, not close-on-exec");
-    char *argv[] = {self, "exit", NULL};
+    check(opened == MANY, "200 descriptors open, not close-on-exec");
+    int mine = 0;
+    for (int fd = 3; fd < 256; fd++)
+        mine += fcntl(fd, F_GETFD) == 0;
+    /* The child says how many it has (`share-fds`, its exit status). */
+    char *argv[] = {self, "share-fds", NULL};
     pid_t child;
+    int status = -1;
     int error = posix_spawn(&child, self, NULL, NULL, argv, environ);
+    check(error == 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) >= MANY && WEXITSTATUS(status) <= mine,
+          "200 to hand on: the child has every one, past 32 in batches");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) < MANY)
+        printf("clib: many handed: error %d, the child had %d of %d\n", error, WIFEXITED(status) ? WEXITSTATUS(status) : -1, mine);
+    /* A umask not the default goes first, alone: one message fewer for
+     * the descriptors. */
+    mode_t old_mask = umask(077);
+    char *mask_argv[] = {self, "share-fds-077", NULL};
+    status = -1;
+    error = posix_spawn(&child, self, NULL, NULL, mask_argv, environ);
+    umask(old_mask);
+    check(error == 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) >= MANY && WEXITSTATUS(status) <= mine,
+          "200 to hand on with a umask before them: the umask and every one");
+    /* Started stopped (POSIX_SPAWN_SETSCHEDPARAM 0: given its priority
+     * before its first instruction): every message was sent before. */
+    posix_spawnattr_t stopped;
+    struct sched_param param = {0};
+    posix_spawnattr_init(&stopped);
+    posix_spawnattr_setflags(&stopped, POSIX_SPAWN_SETSCHEDPARAM);
+    posix_spawnattr_setschedparam(&stopped, &param);
+    status = -1;
+    error = posix_spawn(&child, self, NULL, &stopped, argv, environ);
+    posix_spawnattr_destroy(&stopped);
+    check(error == 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) >= MANY && WEXITSTATUS(status) <= mine,
+          "200 to a child started stopped: every one");
+    /* An exec hands them down the same way (`exec-share-fds`). */
+    char *exec_argv[] = {self, "exec-share-fds", NULL};
+    status = -1;
+    error = posix_spawn(&child, self, NULL, NULL, exec_argv, environ);
+    check(error == 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) >= MANY && WEXITSTATUS(status) <= mine,
+          "200 through an exec: every one");
+    /* A program with no C library never reads its descriptor channel:
+     * the spawn still returns, and the program runs. */
+    int note = open("/tmp/clib-many", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (note >= 0) {
+        write(note, "many handed: cat ran\n", 21);
+        close(note);
+    }
+    char *cat_argv[] = {"cat", "/tmp/clib-many", NULL};
+    status = -1;
+    error = posix_spawnp(&child, "cat", NULL, NULL, cat_argv, environ);
+    if (error == ENOENT) {
+        skip(1, "200 descriptors to a program that never reads them", "no cat on this disk");
+    } else {
+        check(error == 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "200 to a program that never reads them (cat, in Rust): it starts and ends");
+        if (error != 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            printf("clib: many handed: cat: error %d, status %#x\n", error, status);
+    }
+    unlink("/tmp/clib-many");
     int still = 0;
     for (int n = 0; n < opened; n++)
         still += fcntl(held[n], F_GETFD) == 0;
-    check(error == EMFILE && still == opened, "40 to hand on: posix_spawn says EMFILE, and all 40 are still here");
+    check(still == opened, "all 200 are still here");
     for (int n = 0; n < opened; n++)
         fcntl(held[n], F_SETFD, FD_CLOEXEC);
-    int status = -1;
-    error = posix_spawn(&child, self, NULL, NULL, argv, environ);
+    char *exit_argv[] = {self, "exit", NULL};
+    status = -1;
+    error = posix_spawn(&child, self, NULL, NULL, exit_argv, environ);
     check(error == 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
-          "the same 40 close-on-exec: the start works");
+          "the same 200 close-on-exec: the start works");
     while (opened > 0)
         close(held[--opened]);
 }
@@ -8349,6 +8407,13 @@ int main(int argc, char **argv)
         return share_close(argv[2]);
     if (argc > 1 && strcmp(argv[1], "share-fds") == 0)
         return share_fds();
+    if (argc > 1 && strcmp(argv[1], "share-fds-077") == 0)
+        return umask(0) == 077 ? share_fds() : 254;
+    if (argc > 1 && strcmp(argv[1], "exec-share-fds") == 0) {
+        argv[1] = "share-fds";
+        execv(argv[0], argv);
+        return 255;
+    }
     if (argc > 2 && strcmp(argv[1], "share-append") == 0)
         return write(1, argv[2], strlen(argv[2])) == (ssize_t)strlen(argv[2]) ? 0 : 2;
     if (argc > 2 && strcmp(argv[1], "sem-child") == 0)
@@ -8413,6 +8478,7 @@ int main(int argc, char **argv)
     /* webkit-1: descriptors that travel, alone (tools/clib-part-test.sh). */
     if (argc > 1 && strcmp(argv[1], "pass") == 0) {
         passing_spawn();
+        many_handed();
         if (failures == 0)
             printf("pass: %d checks, all passed\n", checks);
         else

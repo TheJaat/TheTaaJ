@@ -371,48 +371,76 @@ impl State {
     /// closed its end before this program started, so reading stops at
     /// the last message instead of waiting.
     fn inherit(&mut self) {
-        use abi::descriptors::Entry;
+        use abi::descriptors::{Batch, Entry, SET_MAX};
         let Some(channel) = taaj::descriptors() else { return };
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        let mut handles = [0u64; 1];
+        // Room for a BATCH's handles (webkit-1): a message with more
+        // than this library takes is still received, and its handles
+        // closed, rather than stopping the reading (BufferTooSmall).
+        let mut handles = [0u64; SET_MAX];
         let mut mounts = Vec::new();
         while let Ok((length, count)) = taaj::receive(channel, &mut message, &mut handles) {
-            let handle = (count == 1).then_some(handles[0]);
-            let entry = Entry::decode(&message[..length]).filter(|entry| entry.has_handle() == handle.is_some());
-            // The parent's umask (J122): this program's from the start.
-            if let Some(Entry::Mask { mask }) = entry {
-                crate::mask::set(u32::from(mask));
-                continue;
-            }
-            // One of the parent's mounts: kept for the namespace, below.
-            if let (Some(Entry::Mount { path }), Some(handle)) = (&entry, handle) {
-                if let Ok(directory) = taaj::files::File::from_handle(handle) {
-                    mounts.push((String::from(*path), directory));
+            let (message, handles) = (&message[..length], &handles[..count]);
+            // Up to SET_MAX entries in one message (webkit-1), each with
+            // its handle in order: each taken as if it came alone.
+            if let Some(batch) = Batch::decode(message, count) {
+                for (entry, &handle) in batch.entries().zip(handles) {
+                    self.take_handed(entry, Some(handle), &mut mounts);
                 }
                 continue;
             }
-            let slot = entry.as_ref().map(|entry| usize::from(entry.descriptor())).filter(|&slot| (2..OPEN_MAX).contains(&slot));
-            let (Some(entry), Some(slot)) = (entry, slot) else {
-                // Not one this library can use: dropped, its handle closed.
-                if let Some(handle) = handle {
-                    let _ = taaj::close(handle);
+            match *handles {
+                [] => self.take_handed(Entry::decode(message), None, &mut mounts),
+                [handle] => self.take_handed(Entry::decode(message), Some(handle), &mut mounts),
+                // Several handles and not a batch: nothing this library
+                // knows.
+                _ => {
+                    for &handle in handles {
+                        let _ = taaj::close(handle);
+                    }
                 }
-                continue;
-            };
-            // Every kind with a handle had one (the filter above); a
-            // descriptor (passing.rs) from the trusted parent - or none,
-            // its handle closed, if it cannot be used.
-            let Some(handle) = handle else { continue };
-            let Ok(open) = crate::passing::adopt(&entry, handle, crate::passing::From::Parent) else { continue };
-            while self.table.len() <= slot {
-                self.table.push(None);
             }
-            self.table[slot] = Some(open);
         }
         let _ = taaj::close(channel);
         if !mounts.is_empty() {
             self.namespace(mounts);
         }
+    }
+
+    /// One entry the parent handed down and its handle, if it came with
+    /// one (`inherit`): the umask, a mount kept in `mounts`, or a
+    /// descriptor. Anything this library cannot use is dropped, its
+    /// handle closed.
+    fn take_handed(&mut self, entry: Option<abi::descriptors::Entry<'_>>, handle: Option<taaj::Handle>, mounts: &mut Vec<(String, taaj::files::File)>) {
+        use abi::descriptors::Entry;
+        let entry = entry.filter(|entry| entry.has_handle() == handle.is_some());
+        // The parent's umask (J122): this program's from the start.
+        if let Some(Entry::Mask { mask }) = entry {
+            crate::mask::set(u32::from(mask));
+            return;
+        }
+        // One of the parent's mounts: kept for the namespace, below.
+        if let (Some(Entry::Mount { path }), Some(handle)) = (&entry, handle) {
+            if let Ok(directory) = taaj::files::File::from_handle(handle) {
+                mounts.push((String::from(*path), directory));
+            }
+            return;
+        }
+        let slot = entry.as_ref().map(|entry| usize::from(entry.descriptor())).filter(|&slot| (2..OPEN_MAX).contains(&slot));
+        let (Some(entry), Some(slot), Some(handle)) = (entry, slot, handle) else {
+            // Not one this library can use: dropped, its handle closed.
+            if let Some(handle) = handle {
+                let _ = taaj::close(handle);
+            }
+            return;
+        };
+        // A descriptor (passing.rs) from the trusted parent - or none,
+        // its handle closed, if it cannot be used.
+        let Ok(open) = crate::passing::adopt(&entry, handle, crate::passing::From::Parent) else { return };
+        while self.table.len() <= slot {
+            self.table.push(None);
+        }
+        self.table[slot] = Some(open);
     }
 
     /// The parent's namespace (J62), its mounts in the order they were
