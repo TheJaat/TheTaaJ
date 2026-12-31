@@ -2145,3 +2145,6 @@ impl<M: BlockDevice> Pool<M> {
         self.write_runs_of(runs, true)
     }
 }
+
+#[cfg(test)]
+mod tests;
