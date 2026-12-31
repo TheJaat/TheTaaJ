@@ -102,13 +102,21 @@ Phase 3's review, round 3 (nothing blocking; the should-fix items were taken):
 - **Only one kind of passing error was guarded.** A disk whose driver did not say its size, or a place that could not be reached, was skipped without a word, so a degraded mount could still choose the side. Fix: both are said in the log and count as unreadable.
 - **A device the pool assembled could go unclaimed** when its slot did not read at mnt's own look but did for the pool. Fix: every place given to a pool is claimed, a member not known included.
 - **`OtherDisks::left` cleared the claim on the disk at `/mnt`.** Fix: the base's claim is kept there too.
-- **A resilver could walk again and again** while a change stood made but its commit had failed for room (the stamp is `u64::MAX`, so no walk could end with its targets ONLINE). Fix: no automatic walk starts until that commit lands.
+- **A resilver could walk again and again** while a change stood made but its commit had failed for room (the stamp is `u64::MAX`, so no walk could end with its targets ONLINE). The fix taken then (no automatic walk until that commit lands) was wrong, and the final review took it back (below).
 - **The scrub writes a good side that gave a read error** from the good side, and counts it mended. This was not taken: phase 2b chose it so that the disk remaps a sector it could not read (as ZFS does), and `a_device_error_in_a_scrub_is_never_damage` holds it. It is never counted as lost or as damage. A read leaves such a side to the scrub.
 
 Found by pool64-test's boots:
 - **The resilver said every block it wrote** ("mended by the scrub", 648 lines for a 2.5 MiB volume). Fix: blocks written to a side being rebuilt are counted, not said.
 - **Round 3's "unreadable" guard refused a degraded pool because of a third disk that was not there.** A disk name with nobody behind it has its channel closed from the start, and its `info` failed, so it counted as a disk whose slots could not be read. Fix: a closed channel and "no medium" mean nobody is there, and count as no member.
 - **The host tests' lock on the cache's device:** a test helper held `Cache::device()`'s guard while calling into the store and spun forever. Fix: status and the walk's checks reach the pool through `&mut`, never the lock a reader may hold.
+
+Phase 3's final review (three rounds; the last with nothing blocking):
+- **(blocking) A member being rebuilt was never rebuilt on an idle pool.** Round 3's fix made a resilver due only once the member's RESILVERING was committed. That is not yet so after the mount finds a MISSING member back, or a stale one, or an `import --only` takes a device back, and only `scrub_start` made that first commit; `commit_held` makes none when nothing is held. On an idle or read-only pool the only good copy stayed single. Fix: a walk is owed whenever a member is being rebuilt; `scrub_start` commits first, and a start whose commit fails waits a minute. Tests: a member back at the mount, a stale member and an import's device, each rebuilt on a pool that stays idle; a change whose commit failed retried after the pause, never at once; pool64-test boot 3b.
+- **A walk paused for a minute was never woken on an idle mnt.** The serve loop's wait had no deadline for it, so "again in a minute" waited for the next request. Fix: `Store::pool_due_ms` is a deadline of the wait, and that wake commits the files made first, as any step owed does.
+- **A walk under way when a change's commit failed walked whole** to an end that could not mark the member ONLINE. Fix: it is stopped and started again through `scrub_start`, a scrub asked for kept. A scrub asked for whose walk stopped for an error is asked for again after the pause, as the log says.
+- **A disk whose channel is closed counted as nobody there without a word.** Fix: each such disk is said in the log ("nobody behind it", "no medium"). Nothing mnt can see proves more: the registry proves only that the name exists, init closes a missing disk's channel as a driver that ended would, and mnt's look is its first ask (`fileserver::pool::disk_seen` says why; init answering "no disk" instead of closing would prove it).
+- **`pool detach` of a device claimed UNKNOWN answered "member 000...0 is not in the pool"**, and `pool add --finish` could have taken that id. Fix: such a claim is no member; the slot is read again, else the disk is named as no member.
+- Smaller: mnt's start read the disks' places twice; `parse_id` lost its doc; "again in a minute" said when the pool's mount was over; "members still being rebuilt" said when none were; the degraded veto named only slot blocks; `pool_owed` ignored a resting store; mounts.rs's comment on a dropped import said nothing was changed, though the import had written its devices.
 
 ## Tests
 
@@ -120,24 +128,27 @@ Found by pool64-test's boots:
   - phase 2b: cuts at every request of a replace and its resilver, an attach, offline/online/detach, both commits of `pool add`, and a conversion.
 
   Phase 3's new tests: a refused change commits nothing the volume held; a new device holding something is refused unless forced; a mend as read and a side that cannot be read are told for the log.
-- **fileserver** (`cargo test --release`): 449 unit tests, plus 7, 6 and 6. Among them:
+- **fileserver** (`cargo test --release`): 455 unit tests, plus 7, 6 and 6. Among them:
   - only a root channel that may change files is answered;
   - a replace by disk names is rebuilt in the background and said, and OLD's disk is kept;
   - a refused change says why, commits nothing and lets the disk go;
   - a disk holding a volume is taken only with FORCE;
   - a background scrub mends a rotted side and says so;
+  - a member back at the mount, a stale member and a device an import took back, each rebuilt on a pool left idle (no request, no write), their RESILVERING not yet committed when the walk is owed;
+  - a change whose commit failed (reads refused by the test) retried after the pause, never at once, the service's wait told when; a walk under way when such a commit fails started again through that commit, the scrub asked for kept;
+  - a disk with nobody behind it is absent, one that did not say its size unreadable (`disk_seen`);
   - Mounts routes a pool by name, cuts a long answer, keeps a pool whose commit failed for room and drops one that ended.
 - **tfstool**: 22 library tests and 26 binary tests, among them: mkpool refuses reused images unless `--force`, and a new image holding a volume is refused unless forced.
 - **servicefile**: 74 and 9 tests, after the manifest change.
 - **make idl, make idl-check**: clean.
-- **pool64-test**: six boots, all passed (see the testing note).
+- **pool64-test**: seven boots, all passed (see the testing note). Boot 3b: C away for a commit (tfstool writes A alone), then both given and nothing typed until the resilver is done - C rebuilt on the idle pool, ONLINE.
 
 ## Testing note
 
-- **Boots, all passed:**
-  - pool64-test (six boots) and boot64-test, on the last code commit (9216c3659);
-  - fstools64-test, crashrec64-test, users64-test and swap64-test, on the commit before it plus round 3's fixes. The one round-3 change to the scrub was taken back afterwards, so those boots ran that line in a form the branch no longer has; it touches pools only;
-  - faults64 with the service kind: 20 of 20 runs recovered, on the same build.
+- **Boots, all passed, on the last code commit (b26f95ec8, after the final review):**
+  - pool64-test (seven boots), boot64-test, fstools64-test and crashrec64-test;
+  - faults64 with the service kind: 20 of 20 runs recovered.
+  - Before the final review, users64-test and swap64-test passed on phase 3 with round 3's fixes; the final review changed the serve loop only where a pool owes a step (no store but a pool's does), so they were not run again.
 - **What to look at:**
   - mnt's log at start: each pool, the disks its members are on, its status;
   - `pool status /mnt/pool`;
