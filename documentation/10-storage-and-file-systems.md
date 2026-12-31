@@ -3755,6 +3755,70 @@ pub const FANOUT: usize = 203;
 
 ---
 
+## 10.43 Pools: one volume on several disks
+
+### The idea
+
+A volume on one disk is lost with the disk, and is as big and as fast as that disk. A pool puts one volume on several: a **mirror** keeps every block on two or more disks, a **stripe** spreads blocks over several for room and speed, and a **stripe of mirrors** does both. The volume above it is unchanged: its block numbers become *logical*, and the pool turns each into a place on its members by arithmetic. Each member's two slot blocks carry the superblock and a **label** saying who the member is and what the pool looks like, so a change of members commits in the same write as the tree it goes with.
+
+### An analogy
+
+A library that keeps its catalogue in several branches. Every branch's copy of the catalogue page says the date it was printed and which branches hold the books. A new edition is printed only after the books are on the shelves of at least one branch for every shelf number, and a branch whose truck broke down is written off in the next edition's list. On a morning after a storm the librarians compare the dates: the newest edition that the previous edition's list vouches for is the catalogue; a branch whose page names an edition nobody else knows went its own way, and is not let back in by itself.
+
+### How TheTaaJ does it
+
+fs-pool-1 phase 2a added the pool device (the design: `docs/design/taajfs-pools.md`, Part 2).
+- **The label:** bytes 512 to 4096 of each slot block (`taajfs/src/pool.rs`): magic `TFPL`, label version 1, the generation (the superblock's), the generation it was built on, the pool id (the volume id: a pool needs one), the member's id and place, a lineage of the pool's last eight **epochs**, up to 16 groups at byte 712 and 64 members at byte 1480, a CRC32 at 4092. A label that breaks any rule - a count, a place, a state that disagrees with the size, a spare byte not zero - makes its slot invalid, and the member's other slot is used, as for a torn superblock. `FEATURE_POOL` (512) is of version 26 only, and refuses records, copies and encryption.
+- **The mapping:** a group is K columns of n sides with a stripe unit S (64 blocks unless made otherwise), from block 256 of each member. Logical block L of a group: unit = (L - first) / S, column = unit mod K, offset = 256 + (unit / K) x S + (L - first) mod S, on every side of that column. Logical 0 and 1 are each member's own slots. A group not yet in use (EMPTY) is not counted in `blocks()`.
+- **The commit:** the volume's commit is unchanged - flush, superblock, flush - and the pool does a step at each. A write is answered Ok when a good side of every column it touched took it; a member whose write or flush fails is not written or read again until the pool is assembled again, and the next commit's labels say FAULTED. The flush before the superblock goes on only if every column keeps a good side; the superblock is written, with each member's label, to every member that is written; the last flush is acknowledged only if every column keeps a good side whose slot write and flush landed. A commit that fails ends the mount. A durable run (the cache's write with its flush) flushes every member holding writes, not only those it carries blocks for.
+- **Generations:** the pool keeps a floor, the highest generation of any valid slot it saw or wrote, and the volume's next commit is one past the floor (`BlockDevice::generation_floor`), so a fallback or a retry never uses a number twice.
+- **Assembly and the mount:** `Pool::assemble` reads every device's slots, refuses two devices with one member id and two different slots of one generation (naming a split brain when their lineages differ), and finds G, the highest generation that landed: not one held only by members its previous generation does not list as written, nor one held only by sides being rebuilt (a commit is acknowledged only once a good side of every column holds it). It offers the volume G and, at the other slot, only the generation G was built on. Before the volume chooses, blocks come only from members that may give them, and a block none may give is a checksum mismatch, so the volume's fallback works. The volume then calls `mounted(M)`: the pool takes M's configuration, judges each member by the lineage (a member written in an epoch the pool does not know, or after the pool went on without it, refuses the mount and is named), refuses a mount that needs `degraded`, and writes M's slot block to every current member lacking it, then flushes, before it takes any write.
+- **Reads and self-healing:** a mirror's 1 MiB region is read from one side in turn, so a long read streams from all of them; a read error goes to the next side. A read through a pointer that does not match its CRC tries the other good sides, then those being rebuilt. The pool never writes a side on its own: `read_checked_heal` says which sides gave other bytes, and the volume, in the same call and only if the block is the committed tree's and nothing since wrote it (the guard its copies' mend has), calls `mend_sides`. Reads from `&mut` entry points heal; a `View`'s reads do not. The cache carries checks down on a pool: it keeps only blocks that matched, and lets go of bytes it read plainly that turn out not to match.
+- **On the host:** `tfstool mkpool OUT --mirror A B` (or `--mirror A B --mirror C D`, a stripe of mirrors, or `--stripe A B C`) makes a pool on existing sparse images and writes OUT, a pool file holding `pool:A,B`. Every command takes OUT, or `pool:A,B` itself, wherever it takes an image; `--degraded` mounts one with a member missing, and `tfstool pool status OUT` prints its members.
+
+`taajfs/src/pool.rs:1213-1228`
+
+```rust
+    fn whole(&self, ok: impl Fn(usize) -> bool) -> bool {
+        for (g, group) in self.config.groups.iter().enumerate() {
+            if !self.counted_online(group) {
+                continue;
+            }
+            if group.state == GroupState::Empty && self.column_all(g).any(|i| self.failed(i)) {
+                return false;
+            }
+            for column in 0..group.columns {
+                if !self.column(g, column).any(|i| self.roles[i] == Role::Good && ok(i)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+```
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where a block lives | Fixed groups, logical numbers mapped by arithmetic | Device and offset in every pointer (ZFS): a new pointer layout in every block; a chunk tree (Btrfs): a second copy-on-write tree to keep crash-safe |
+| The label | In the slot block, after the superblock | A label block of its own: a change of members would need its own crash-safe update |
+| Healing | The volume mends, under its guard | The pool mending on a mismatch: a pointer may be older than the last commit, and its block given to other data since |
+| Records on a pool | None: two flushes a commit | Version 22's one-flush record: checked through a mirror it holds when one side holds a block |
+| Split brain | Epochs in a lineage, judged at mount | Generations alone: two worlds that each made one commit have the same number |
+| A failed commit | The mount ends | Retrying in the same mount: the cache forgot the blocks that failed, so a retry would commit a tree missing them |
+
+### See it work
+
+`cargo test` in `taajfs/` (the `pool::tests` module) cuts the power at every request of seven commits on a mirror of two and of three, a stripe of two and of three and a 2x2 stripe of mirrors, each member keeping its own part of what it held (nothing, everything, alternate members, whole blocks or single sectors at random), then mounts, checks and commits again, and mounts each side alone; does the same with the volume straight on the pool (no cache: the slot torn on every member at once), on a one-device pool and on degraded mirrors; fails a member at every request of the same commits; rots blocks on one side and reads them whole; mounts degraded, brings a member back (also after its first commit back landed on it alone and the pool went on without it), refuses two kinds of split brain; checks a pool with rot on one side and repairs nothing; and tears a slot block in all 256 ways. `tfstool mkpool m.pool --mirror a.img b.img`, then `tfstool put m.pool f FILE`, `tfstool fsck pool:b.img,a.img` and `tfstool pool status m.pool`.
+
+### Read more
+
+- `docs/design/taajfs-pools.md`, Part 2: pools; Part 4: the tools; Part 5: the pool tests
+- 10.4 (the commit), 10.34 (copies) and 10.40 (records): what a pool keeps of them, and why it keeps neither copies nor records
+
+---
+
 ## Summary
 
 - A disk is numbered sectors; TaajFS uses 4 KiB blocks through the `BlockDevice` trait, so the same code runs on a real disk, an image file and a disk in memory.
@@ -3766,6 +3830,7 @@ pub const FANOUT: usize = 203;
 - Twenty format versions, each raised in both superblock slots before the first new thing is written, so old readers refuse rather than corrupt: directories, big files, stamps, long names, times, free map and hashed directories, checksums and metadata and symbolic links, hard links, attributes, indexes, index trees, names trees, indexes of a file's own fields, snapshots, copies of metadata, longer names and bigger volumes, quotas and compression, small files in their inodes, and a volume id.
 - Freed blocks are told to the device (TRIM) one commit later, once no slot's tree needs them.
 - Past about 10.6 TiB the free map is a JAMA tree whose empty regions are holes, so volumes up to 8 EiB take memory and map blocks only for what they hold.
+- A pool puts one volume on several disks - mirrors, stripes, stripes of mirrors - each member's label in its slot blocks; a commit lands only if every column keeps a good side, a mount finds the newest commit that landed and refuses a split brain, and a read that meets a bad side heals it through the volume.
 - Attributes can be indexed, and a query on a directory is answered from the indexes, never by walking the tree. An index is a B+tree, so a change writes a few of its blocks; the names map is one too, kept a directory at a time, so renaming a directory changes two records. A file's own name, size and time can be indexed too.
 - A live query stays open and is told, after each commit, which files started or stopped matching.
 - Directories form a tree; a change copies the path from the leaf to the root and is still one commit.
@@ -3822,6 +3887,7 @@ pub const FANOUT: usize = 203;
 - **Node**: the file service's record of one open file or directory, one per channel.
 - **Path copying**: giving every directory from a changed leaf up to the root a new copy.
 - **Pointer (version 8)**: a block number plus the CRC32 of that block, 12 bytes.
+- **Pool**: one volume on several disks, its members described by the labels in their slot blocks (10.43); a **mirror** keeps every block on each of its sides, a **stripe** spreads blocks over its columns.
 - **Raise (a version)**: committing the unchanged tree twice as the new version, once per slot.
 - **Sector**: the disk's own unit, 512 bytes.
 - **Sealed memory object**: one that no handle can ever write.
