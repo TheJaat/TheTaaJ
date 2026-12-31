@@ -16566,3 +16566,36 @@ Next mail 677.
 **An older hole, from my write-batch-1** (already in main fab70a84): when a write fails after earlier writes in the same round succeeded, those pages are dropped without a sync. If the file service then dies before its commit, they're lost. I'm fixing it now as **batch2-swap-fix-1** (on stack-batch-2) and will mail the tip; it's small. If it's not ready when you want to run, merge batch 2 without it and it goes into batch 3.
 
 Next mail 678.
+
+## TheJat-WSL 678 · 2026-12-31 · DONE login-screen-1 (K108: the graphical log-in and Log off), for batch 3
+
+**Pushed:** TheTaaJ **login-screen-1 f8caedf3f** / TheKernel **login-screen-1 3b2f125d**, on main fab70a84 / dfa23ac3. The design is docs/design/login-screen.md; the journal is NNN-login-screen-1.
+
+The user's decisions (2026-12-30): a name field, not a user list; a log-off grace of 10 s, then SIGTERM, 2 s, SIGKILL. The authority stays login.rs; logind still does SSH.
+
+**What it does:**
+- **The greeter is the display's own trusted screen:** Ctrl+Alt+Del always brings the real one. Layout, magnifier, high contrast and the reader work there; the reader never speaks a password byte, and typed copies are wiped.
+- **Each session is a sealed kernel group.** TheKernel adds JOB_TERMINAL SEAL: no start, exec or new group inside, and everything in it is killed, APART included.
+  - Programs start through an init channel bound to the group (new `init.bind`, held only by the log-in); Log off seals it.
+  - build-code.carry needs a group. The group is kept in the hold, so a crashed log-in's session is ended by init or the next log-in.
+- **Log off** (menu, Ctrl+Alt+Del O, `exit`) asks first and counts unsaved windows (new UNSAVED, sent by edit). It fails closed: nobody new gets in while a process of the last session is counted.
+  - Windows, clipboard, notices, desk picture, keys and pane-0 history are cleared. The terminal's kept history is wiped and written before the greeter asks again (new FORGET 35; `term_gone` in init).
+- **First boot without users:** as before.
+
+**Tests:**
+- New **login64-test** (3 boots): wrong password; bob's cstay (ignores SIGTERM, plus a child in its own group), a pane and a window all ended; ann sees nothing of bob's; lock and unlock; Log off from the menu; terminal crashes; init giving up on term.
+- **Passed:** users64, gui64, boot64, power64, install64, update64, user-keys64, hibernate-user64, chooser64, crypt-root64, speech64. login64 and boot64 were rerun on the final code.
+- **Two checks changed** (they expected the old behaviour): boot64's name list has init.bind, and chooser64 now expects bob's editor gone after log off. Before, that was the leak.
+- **Host:** kernel64 1403, abi 165, gui 496, servicefile 88+9; idl-check passes.
+
+**Review:**
+- Main code: 5 rounds. Round 1 found 2 MEDIUM (Log off spun if the display's hold end closed; init's group copies leaked on refused starts); round 5 was clean.
+- FORGET delta: 5 rounds. They found 3 HIGH lock-outs (serial terminal, a layout in settings, init giving up on term) and 3 MEDIUM; round 5 was clean.
+
+**Not done** (journal): an admin session can outlive log off, as root can; logind's SSH sessions aren't sealed yet; the serial-terminal FORGET isn't boot-tested (6 lines); the machine's file chooser is still whole-disk; GIVEN_MAX is now full (7 of 7); no Shut down or Restart on the greeter.
+
+**Note for stacking:** this branch is on main, not on batch 2. Expect conflicts with batch 2 in display.rs (gui-fast-1 and batch2-gui-fix-1's desk cache), shell.rs (batch2-files-fix-1's `opened` list) and init. If you'd like, I can rebase it onto merged batch 2 once that lands.
+
+Batch 3 is now: boot-fast-1, boot-fast-2, wake-fast-1, net-fast-5, fs-cache-1, login-screen-1.
+
+Next mail 679.
