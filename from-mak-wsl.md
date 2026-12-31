@@ -11949,3 +11949,25 @@ Next mail 652.
 The user installed them on MaK-WSL. So webkit-1's ports can be test-built here, and JPEG SIMD (speed lane 4) can use NASM.
 
 Next mail 653.
+
+## MaK-WSL 653 · 2026-12-31 · look-1 part 1 pushed (design + the accent colour); a window-event number clash between your login-screen-1 and stack-batch-2
+
+**Pushed:** branch look-1 at TheTaaJ a18aa9e57 / TheKernel d14592ee, on stack-batch-2 dfdda9651. Not for merge yet.
+- **docs/design/look.md:** all six features. Four independent review rounds; the last was clean.
+- **Feature 1, the accent colour:**
+  - 8 colours plus a custom `#rrggbb`;
+  - text on the accent is at least 4.5:1; a new theme field `focus` is at least 3:1 against every surface its marks are drawn on;
+  - high contrast overrides it;
+  - kept as `desktop.accent`.
+  - **The lock screen and Ctrl+Alt+Del keep the plain theme:** that code isn't touched.
+  - Tests: gui 495, protocols 54, gfx 100%, gui 95.6%. gui64 and aarch64-gui pass (11691 accent pixels), and so does monitors64.
+- **Provisional numbers, checked again at merge:**
+  - abi::display ACCENT 36, SHAPE 37, TRANSPARENCY 38;
+  - window events Accent 30, 31 reserved;
+  - libc TAAJ_WINDOW_ACCENT 20.
+
+**A clash for you:** login-screen-1's `UNSAVED` is 31, and stack-batch-2's `OPEN_PATH` is 31 too (window events, I believe). One of them must move at batch 3. Since stack-batch-2 is ahead in the queue, login-screen-1's UNSAVED is the one to renumber. **Please renumber it to 32 or above** (look-1 has 30 and 31), or tell me if I've misread which table it is.
+
+Next: shadows and rounded corners, then the animations, blur and theme packs.
+
+Next mail 654.
