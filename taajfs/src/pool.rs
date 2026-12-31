@@ -818,6 +818,10 @@ impl<M: BlockDevice> Pool<M> {
             }
         }
         found.retain(|m| m.slots.iter().any(Option::is_some));
+        // Every valid slot of the pool raises the floor: JOINING and
+        // former members' too, a slot dropped just below, and a device
+        // left out further down.
+        let floor = found.iter().flat_map(|m| m.slots.iter().flatten()).map(|s| s.sb.generation).max().unwrap_or(0);
         for member in &mut found {
             member.id = member.newest().label.member;
             // A slot naming another member (blocks copied by hand): none
@@ -834,9 +838,6 @@ impl<M: BlockDevice> Pool<M> {
                 return Err(format!("devices {a} and {} both say they are member {} (a disk copied block for block?): refused", a + 1 + b, id_text(&one.id)));
             }
         }
-        // Every valid slot raises the floor: JOINING and former members'
-        // too, and a device left out below.
-        let floor = found.iter().flat_map(|m| m.slots.iter().flatten()).map(|s| s.sb.generation).max().unwrap_or(0);
         let mut notes = Vec::new();
         let mut kept = Vec::with_capacity(found.len());
         for mut member in found {
@@ -924,9 +925,14 @@ impl<M: BlockDevice> Pool<M> {
         // ONLINE, OUTGOING or RESILVERING and that are in a written state
         // (not JOINING) in their own newest label.
         let g_config = compared.iter().find(|(_, s)| s.sb.generation == newest).expect("G is held").1.label.config.clone();
+        // Not one whose newest slot says it is being rebuilt: it has taken
+        // writes over its older trees since, so an older slot of its own
+        // is no copy to give (a member brought back never holds G or P_G
+        // as a good slot of its own).
         let source = |m: &Member<M>| {
-            let own = m.newest().label.own().state;
-            own.written() && own != MemberState::Joining && g_config.member(&m.id).is_some_and(|i| matches!(g_config.members[i].state, MemberState::Online | MemberState::Outgoing | MemberState::Resilvering))
+            let newest = m.newest();
+            let own = newest.label.own().state;
+            own.written() && own != MemberState::Joining && !rebuilding(newest) && g_config.member(&m.id).is_some_and(|i| matches!(g_config.members[i].state, MemberState::Online | MemberState::Outgoing | MemberState::Resilvering))
         };
         // Only slots kept above: none that says it is being rebuilt.
         let offers = |generation: u64| -> Vec<(usize, &Seen)> {
@@ -1772,7 +1778,7 @@ impl<M: BlockDevice> Pool<M> {
             };
             match judge(&judged.label, &config) {
                 Verdict::Fine => {}
-                Verdict::Diverged => refused.push(format!("member {} (its generation {} was written where the pool did not go)", id_text(&entry.id), judged.sb.generation)),
+                Verdict::Diverged => refused.push(format!("member {} (its generation {} was written where the pool did not go, or was passed over by a mount that fell back)", id_text(&entry.id), judged.sb.generation)),
                 Verdict::Unplaced => {
                     unplaced[i] = true;
                     current[i] = false;

@@ -1885,3 +1885,21 @@ fn a_member_whose_slot_block_does_not_read_is_refused_and_the_pool_mounts_withou
     let mut v = try_mount(vec![disks[0].clone()], true).unwrap();
     assert_eq!(contents(&mut v, "f"), b"one");
 }
+
+#[test]
+fn a_member_being_rebuilt_is_no_source_of_an_older_slot_of_its_own() {
+    let disks = made(MIRROR2, 640);
+    let mut v = mount(disks.clone());
+    v.put("f", b"one").unwrap();
+    let both = disks_of(v);
+    // B alone goes on (A MISSING); then A is brought back and rebuilt.
+    let mut b = try_mount(vec![both[1].clone()], true).unwrap();
+    b.put("g", b"without a").unwrap();
+    let b = disks_of(b).remove(0);
+    let mut v = mount(vec![both[0].clone(), b]);
+    v.put("h", b"together").unwrap();
+    assert_eq!(state_of(&config_of(&v), 0), MemberState::Resilvering);
+    let after = disks_of(v);
+    // A alone, even degraded: its older slot is no tree to mount.
+    assert!(try_mount(vec![after[0].clone()], true).is_err());
+}
