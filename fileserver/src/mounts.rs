@@ -78,12 +78,24 @@ pub trait Sticks {
     fn present(&mut self, slot: usize) -> bool;
     /// The stick in `slot` is gone: its mount was dropped.
     fn left(&mut self, _slot: usize) {}
+    /// A POOL request (fs-pool-1, phase 3) for `name`, which is no mount:
+    /// a pool refused at start (IMPORT settles a split brain). The answer,
+    /// and the pool mounted by it, to be mounted at its name. None: no
+    /// such pool.
+    fn pool_request(&mut self, _name: &str, _number: u64, _data: &[u8]) -> Option<(Result<Vec<u8>, Status>, Option<(String, Box<dyn Store>)>)> {
+        None
+    }
+    /// A pool's mount was dropped: a commit on it failed, and it is over
+    /// until it is assembled again.
+    fn pool_dropped(&mut self, _name: &str) {}
 }
 
 /// Where a path goes.
 enum Target<'a> {
     Base,
     Stick(usize, &'a str),
+    /// A pool's mount (fs-pool-1, phase 3), by its place in `pools`.
+    Pool(usize, &'a str),
     /// A stick's mount point, its stick pulled out.
     Empty,
 }
@@ -98,6 +110,12 @@ pub struct Mounts<K: Sticks> {
     /// Whose owed wipe (k184-rest-4) takes the next step: 0 the base,
     /// 1 + a slot a stick's - in turn, so each gets to its end.
     owed_turn: usize,
+    /// The pools (fs-pool-1, phase 3), mounted at the names mnt gave them:
+    /// assembled at start, there while mnt runs - or until a commit on one
+    /// fails, which ends its mount.
+    pools: Vec<(String, Box<dyn Store>)>,
+    /// Whose walk (a pool's scrub or resilver) takes the next step.
+    pool_turn: usize,
 }
 
 fn first(path: &str) -> (&str, &str) {
@@ -110,7 +128,22 @@ fn first(path: &str) -> (&str, &str) {
 
 impl<K: Sticks> Mounts<K> {
     pub fn new(base: Box<dyn Store>, sticks: K) -> Mounts<K> {
-        Mounts { base, sticks, slots: Default::default(), emptied: [false; SLOTS], owed_turn: 0 }
+        Mounts { base, sticks, slots: Default::default(), emptied: [false; SLOTS], owed_turn: 0, pools: Vec::new(), pool_turn: 0 }
+    }
+
+    /// A pool's volume mounted at `name` (not a stick's or a disk's name,
+    /// nor another pool's: refused).
+    pub fn add_pool(&mut self, name: String, volume: Box<dyn Store>) -> Result<(), Box<dyn Store>> {
+        if name.is_empty() || name.contains('/') || slot_of(&name).is_some() || self.pools.iter().any(|(n, _)| *n == name) {
+            return Err(volume);
+        }
+        self.pools.push((name, volume));
+        Ok(())
+    }
+
+    /// The pools' mount names.
+    pub fn pool_names(&self) -> Vec<String> {
+        self.pools.iter().map(|(name, _)| name.clone()).collect()
     }
 
     /// The slots mounted now.
@@ -153,6 +186,9 @@ impl<K: Sticks> Mounts<K> {
 
     fn target<'a>(&mut self, path: &'a str) -> Target<'a> {
         let (name, rest) = first(path);
+        if let Some(i) = self.pools.iter().position(|(n, _)| n == name) {
+            return Target::Pool(i, rest);
+        }
         match slot_of(name) {
             Some(slot) => {
                 self.look(slot, false);
@@ -175,6 +211,12 @@ impl<K: Sticks> Mounts<K> {
         match self.target(path) {
             Target::Base => f(self.base.as_mut(), path),
             Target::Empty => Err(Status::NoMedium),
+            Target::Pool(i, rest) => {
+                if change && rest.is_empty() {
+                    return Err(Status::MountPoint);
+                }
+                f(self.pools[i].1.as_mut(), rest)
+            }
             Target::Stick(slot, rest) => {
                 let mounted = self.slots[slot].as_mut().expect("target() mounted it");
                 if change && mounted.read_only {
@@ -208,6 +250,12 @@ impl<K: Sticks> Mounts<K> {
         let a = match self.target(from) {
             Target::Base => None,
             Target::Empty => return Err(Status::NoMedium),
+            Target::Pool(i, rest) => {
+                if rest.is_empty() {
+                    return Err(Status::MountPoint);
+                }
+                Some(SLOTS + i)
+            }
             Target::Stick(slot, rest) => {
                 if rest.is_empty() {
                     return Err(Status::MountPoint);
@@ -218,6 +266,12 @@ impl<K: Sticks> Mounts<K> {
         let b = match self.target(to) {
             Target::Base => None,
             Target::Empty => return Err(Status::NoMedium),
+            Target::Pool(i, rest) => {
+                if rest.is_empty() {
+                    return Err(Status::MountPoint);
+                }
+                Some(SLOTS + i)
+            }
             Target::Stick(slot, rest) => {
                 if rest.is_empty() {
                     return Err(Status::MountPoint);
@@ -261,8 +315,9 @@ impl<K: Sticks> Store for Mounts<K> {
             true
         })?;
         let mounted = self.mounted();
-        names.retain(|(name, _, _)| slot_of(name).is_none_or(|slot| !mounted.contains(&slot)));
+        names.retain(|(name, _, _)| slot_of(name).is_none_or(|slot| !mounted.contains(&slot)) && !self.pools.iter().any(|(n, _)| n == name));
         names.extend(mounted.iter().map(|&slot| (mount_name(slot), Kind::Directory, 0)));
+        names.extend(self.pools.iter().map(|(name, _)| (name.clone(), Kind::Directory, 0)));
         for (name, kind, size) in names.iter().skip(from) {
             if !each(name, *kind, *size) {
                 break;
@@ -298,7 +353,7 @@ impl<K: Sticks> Store for Mounts<K> {
     fn metadata(&mut self, path: &str) -> Result<FileMeta, Status> {
         let read_only = match self.target(path) {
             Target::Stick(slot, _) => self.slots[slot].as_ref().is_some_and(|m| m.read_only),
-            Target::Base | Target::Empty => false,
+            Target::Base | Target::Empty | Target::Pool(..) => false,
         };
         let mut meta = self.on(path, false, |s, rest| s.metadata(rest))?;
         if read_only {
@@ -353,6 +408,11 @@ impl<K: Sticks> Store for Mounts<K> {
         match self.target(path) {
             Target::Base => self.base.find_link(path, last),
             Target::Empty => None,
+            Target::Pool(i, rest) => {
+                let at = path.len() - rest.len();
+                let (length, target) = self.pools[i].1.find_link(rest, last)?;
+                Some((at + length, target))
+            }
             Target::Stick(slot, rest) => {
                 // Where in `path` the stick's own path starts.
                 let at = path.len() - rest.len();
@@ -403,6 +463,9 @@ impl<K: Sticks> Store for Mounts<K> {
         for mounted in self.slots.iter_mut().flatten() {
             mounted.volume.hold();
         }
+        for (_, pool) in &mut self.pools {
+            pool.hold();
+        }
     }
 
     /// Every volume's held changes on its disk. A stick that cannot - it
@@ -414,6 +477,17 @@ impl<K: Sticks> Store for Mounts<K> {
             let Some(mounted) = self.slots[slot].as_mut() else { continue };
             if mounted.volume.commit_held().is_err() && !self.sticks.present(slot) {
                 self.drop_slot(slot);
+            }
+        }
+        // A pool whose commit failed: its mount is over (the pool takes no
+        // commit again until assembled again) - dropped, the others served.
+        let mut i = 0;
+        while i < self.pools.len() {
+            if self.pools[i].1.commit_held().is_err() {
+                let (name, _) = self.pools.remove(i);
+                self.sticks.pool_dropped(&name);
+            } else {
+                i += 1;
             }
         }
         base
@@ -602,7 +676,49 @@ impl<K: Sticks> Store for Mounts<K> {
                 first.get_or_insert(status);
             }
         }
+        for (_, pool) in &mut self.pools {
+            if let Err(status) = pool.sync() {
+                first.get_or_insert(status);
+            }
+        }
         first.map_or(Ok(()), Err)
+    }
+
+    /// POOL (fs-pool-1, phase 3): to the pool mounted at the path's first
+    /// name - or, for a name that is no mount, to mnt, which may keep a
+    /// pool refused at start there (IMPORT), and mounts it if the answer
+    /// assembled it.
+    fn pool_request(&mut self, path: &str, number: u64, data: &[u8]) -> Result<Vec<u8>, Status> {
+        let (name, rest) = first(path);
+        if let Some(i) = self.pools.iter().position(|(n, _)| n == name) {
+            return self.pools[i].1.pool_request(rest, number, data);
+        }
+        match self.sticks.pool_request(name, number, data) {
+            Some((answer, mounted)) => {
+                if let Some((at, volume)) = mounted {
+                    // (A name taken meanwhile: the pool is not mounted, and
+                    // its volume dropped - nothing was changed on it.)
+                    let _ = self.add_pool(at, volume);
+                }
+                answer
+            }
+            None => Err(Status::NotFound),
+        }
+    }
+
+    fn pool_owed(&mut self) -> bool {
+        self.pools.iter_mut().any(|(_, pool)| pool.pool_owed())
+    }
+
+    /// The next pool's step whose is owed, by turns.
+    fn pool_step(&mut self) -> Vec<String> {
+        let count = self.pools.len();
+        let Some(i) = (0..count).map(|n| (self.pool_turn + n) % count).find(|&i| self.pools[i].1.pool_owed()) else {
+            return Vec::new();
+        };
+        self.pool_turn = (i + 1) % count;
+        let name = self.pools[i].0.clone();
+        self.pools[i].1.pool_step().into_iter().map(|line| format!("pool {name}: {line}")).collect()
     }
 }
 
@@ -989,4 +1105,83 @@ mod tests {
         assert_eq!(Status::from_u8(28), Status::NoMedium);
         assert_eq!(Status::NoMedium as u8, 28, "26 and 27 are locks-1's WouldBlock and Deadlock");
     }
+
+    /// A pool's volume in a test: files in memory, POOL echoed, and a
+    /// commit that fails once `fail` is set.
+    struct TestPool {
+        files: RamStore,
+        fail: Rc<core::cell::Cell<bool>>,
+    }
+
+    impl Store for TestPool {
+        fn list(&mut self, d: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> {
+            self.files.list(d, from, each)
+        }
+        fn stat(&mut self, p: &str) -> Result<(Kind, u64), Status> {
+            self.files.stat(p)
+        }
+        fn stamp(&mut self, p: &str) -> Result<u64, Status> {
+            self.files.stamp(p)
+        }
+        fn touch(&mut self, p: &str) -> Result<(), Status> {
+            self.files.touch(p)
+        }
+        fn make_directory(&mut self, p: &str) -> Result<(), Status> {
+            self.files.make_directory(p)
+        }
+        fn read(&mut self, p: &str, o: u64, out: &mut [u8]) -> Result<usize, Status> {
+            self.files.read(p, o, out)
+        }
+        fn write(&mut self, p: &str, o: u64, d: &[u8]) -> Result<u64, Status> {
+            self.files.write(p, o, d)
+        }
+        fn truncate(&mut self, p: &str, l: u64) -> Result<(), Status> {
+            self.files.truncate(p, l)
+        }
+        fn remove(&mut self, p: &str) -> Result<(), Status> {
+            self.files.remove(p)
+        }
+        fn rename(&mut self, a: &str, b: &str) -> Result<(), Status> {
+            self.files.rename(a, b)
+        }
+        fn commit_held(&mut self) -> Result<(), Status> {
+            if self.fail.get() { Err(Status::DiskError) } else { Ok(()) }
+        }
+        fn pool_request(&mut self, path: &str, number: u64, _data: &[u8]) -> Result<Vec<u8>, Status> {
+            Ok(alloc::format!("{path}:{number}").into_bytes())
+        }
+    }
+
+    #[test]
+    fn a_pool_is_mounted_at_its_name_asked_by_its_path_and_dropped_when_a_commit_fails() {
+        let world = Rc::new(RefCell::new(World::default()));
+        let mut m = Mounts::new(Box::new(RamStore::new()), TestSticks(world));
+        let fail = Rc::new(core::cell::Cell::new(false));
+        assert!(m.add_pool(String::from("tank"), Box::new(TestPool { files: RamStore::new(), fail: fail.clone() })).is_ok());
+        // Not a stick's or a disk's name, nor one taken.
+        assert!(m.add_pool(String::from("disk.2"), Box::new(RamStore::new())).is_err());
+        assert!(m.add_pool(String::from("tank"), Box::new(RamStore::new())).is_err());
+        m.write("tank/f", 0, b"in the pool").unwrap();
+        let mut out = [0u8; 16];
+        let n = m.read("tank/f", 0, &mut out).unwrap();
+        assert_eq!(&out[..n], b"in the pool");
+        assert_eq!(m.write("tank", 0, b"x"), Err(Status::MountPoint));
+        assert_eq!(m.rename("tank/f", "g"), Err(Status::CrossMount));
+        let mut names = Vec::new();
+        m.list("", 0, &mut |name, _, _| {
+            names.push(String::from(name));
+            true
+        })
+        .unwrap();
+        assert!(names.contains(&String::from("tank")), "{names:?}");
+        assert_eq!(m.pool_request("tank", 5, &[]).unwrap(), b":5");
+        assert_eq!(m.pool_request("tank/sub", 0, &[]).unwrap(), b"sub:0");
+        assert_eq!(m.pool_request("nothere", 0, &[]), Err(Status::NotFound));
+        // A commit that fails: the pool's mount is over, the rest served.
+        fail.set(true);
+        assert!(m.commit_held().is_ok());
+        assert!(m.pool_names().is_empty());
+        assert_eq!(m.pool_request("tank", 0, &[]), Err(Status::NotFound));
+    }
+
 }

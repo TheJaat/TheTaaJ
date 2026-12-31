@@ -2763,7 +2763,7 @@ pub fn serve_extra<'a, S: Store>(
         }
         // A scrub under way (J116) goes on while nothing else is asked:
         // the wait gives up at once, and a step is taken.
-        let wait = (service.scrub.is_some() || service.trim.is_some() || service.store.owed_wipe() || service.store.reseal_owed()).then(taaj::ticks);
+        let wait = (service.scrub.is_some() || service.trim.is_some() || service.store.owed_wipe() || service.store.reseal_owed() || service.store.pool_owed()).then(taaj::ticks);
         // (The top of the loop is counted to the request before.)
         service.times.lap(TOP);
         if service.times.on && service.times.count + 1 >= TIMES_EVERY {
@@ -2858,6 +2858,7 @@ pub fn serve_extra<'a, S: Store>(
                 scrub_step(&mut service);
                 trim_step(&mut service);
                 reseal_step(&mut service);
+                pool_step(&mut service);
                 if idle.is_some_and(|when| taaj::ticks() >= when) {
                     idle_discards(&mut service);
                 }
@@ -4691,6 +4692,15 @@ fn owed_wipe_step<S: Store>(service: &mut Service<S>) {
 /// One file of a home being sealed with its user's key (k184-wipe-1,
 /// begun by the log-in's USER_KEY_SET on a home made before per-user
 /// keys), if one is: requests are answered between its steps.
+/// One step of a pool's walk (fs-pool-1, phase 3: a scrub, a resilver),
+/// taken only when no request waits - a busy service's requests come
+/// first - and its lines for the log: progress, mends, members failed.
+fn pool_step<S: Store>(service: &mut Service<S>) {
+    for line in service.store.pool_step() {
+        println!("[{}] {line}", service.name);
+    }
+}
+
 fn reseal_step<S: Store>(service: &mut Service<S>) {
     match service.store.reseal_step() {
         None => {}

@@ -1325,6 +1325,17 @@ impl<M: BlockDevice> Pool<M> {
         events
     }
 
+    /// Whether lines for the log wait (`take_events`).
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty() || self.events_dropped > 0
+    }
+
+    /// Whether the volume's commits fail now (a commit failed: the mount
+    /// is over until the pool is assembled again).
+    pub fn ended(&self) -> bool {
+        matches!(self.phase, Phase::Ended(_))
+    }
+
     /// Whether the next changes may take a device that holds something
     /// else (`Options::overwrite`): set for one request, then cleared.
     pub fn set_overwrite(&mut self, overwrite: bool) {
@@ -1353,6 +1364,12 @@ impl<M: BlockDevice> Pool<M> {
     /// The pool in words (`pool status`): its groups, and each member with
     /// its place, state, whether it is here and what it has done.
     pub fn status(&self) -> String {
+        self.status_named(&|_| None)
+    }
+
+    /// `status`, each member's device named by `name` where it can
+    /// (fs-pool-1, phase 3: the file service's disk names).
+    pub fn status_named(&self, name: &dyn Fn(&[u8; ID_SIZE]) -> Option<String>) -> String {
         let mut out = format!("pool {}: generation {}, {} blocks\n", id_text(&self.pool), self.committed, self.total());
         if let Phase::Ended(error) = self.phase {
             out.push_str(&format!("  a commit failed ({error}): assemble it again\n"));
@@ -1373,10 +1390,12 @@ impl<M: BlockDevice> Pool<M> {
                     Some(d) if self.members[d].failed => String::from("failed in this mount"),
                     Some(d) => {
                         let c = self.members[d].counts;
-                        format!("{} reads, {} writes, {} checksum, {} mended, {} lost", c.reads, c.writes, c.checksum, c.mends, c.lost)
+                        let errors = if c.read_errors > 0 { format!(", {} read errors", c.read_errors) } else { String::new() };
+                        format!("{} reads, {} writes, {} checksum, {} mended, {} lost{errors}", c.reads, c.writes, c.checksum, c.mends, c.lost)
                     }
                 };
-                out.push_str(&format!("    column {} side {}: member {} {} (since {}): {here}\n", entry.column, entry.side, id_text(&entry.id), state.name(), entry.since));
+                let device = name(&entry.id).map(|n| format!(" on {n}")).unwrap_or_default();
+                out.push_str(&format!("    column {} side {}: member {}{device} {} (since {}): {here}\n", entry.column, entry.side, id_text(&entry.id), state.name(), entry.since));
             }
         }
         for note in &self.notes {

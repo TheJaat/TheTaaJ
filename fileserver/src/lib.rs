@@ -49,6 +49,7 @@ pub mod shared;
 pub mod shm;
 pub mod sockets;
 pub mod mounts;
+pub mod pool;
 pub mod nodes;
 pub mod packages;
 pub mod pagerhold;
@@ -614,6 +615,12 @@ pub mod protocol {
     /// service serves it as that REMOVE (`take_kind`, on receiving it).
     /// Not through a ring (BadRequest there, as any request not listed).
     pub const REMOVE_KIND: u8 = LONG + 58;
+    /// A pool's administration (fs-pool-1, phase 3): `number`'s low byte
+    /// the kind (`crate::pool`: STATUS, SCRUB, REPLACE, ATTACH, DETACH,
+    /// OFFLINE, ONLINE, ADD, IMPORT), FORCE and DISCARD above it; `name`
+    /// the pool's mount point. Only on the root channel that may change
+    /// files, as TRIM and QUOTA_SET (`admin_allowed`).
+    pub const POOL: u8 = LONG + 59;
     /// A REMOVE_KIND `message` made the REMOVE it asks, in place: its
     /// byte REMOVE's, and - if its `number` is not one kind
     /// (REMOVE_FILE or REMOVE_DIRECTORY), with REMOVE_COMMIT or without,
@@ -2252,6 +2259,22 @@ pub trait Store {
     fn reseal_step(&mut self) -> Option<ResealStep> {
         None
     }
+    /// POOL (fs-pool-1, phase 3; `pool`): a kind - status, scrub, a change
+    /// of the members - on the pool the volume at `path` is on; the
+    /// answer's payload (`pool::DONE` or `pool::REFUSED` and words, for a
+    /// change). NotSupported where the volume is on no pool.
+    fn pool_request(&mut self, _path: &str, _number: u64, _data: &[u8]) -> Result<alloc::vec::Vec<u8>, Status> {
+        Err(Status::NotSupported)
+    }
+    /// Whether a pool's step is owed: its walk (a scrub asked for, a
+    /// member being rebuilt) or lines for the log.
+    fn pool_owed(&mut self) -> bool {
+        false
+    }
+    /// One step of a pool's walk, if owed: the lines for the log.
+    fn pool_step(&mut self) -> alloc::vec::Vec<alloc::string::String> {
+        alloc::vec::Vec::new()
+    }
     /// The quotas (QUOTA_GET): `owner`'s, or every owner's. NotSupported
     /// where none are kept.
     fn quotas(&mut self, _owner: Option<u32>) -> Result<alloc::vec::Vec<(u32, [u64; 4])>, Status> {
@@ -2377,13 +2400,16 @@ pub fn replaced_tree(access: Access, root: bool, message: &[u8]) -> Option<alloc
 /// `Store::trim_start`.)
 pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
     let op = *message.first()?;
-    if ![protocol::QUOTA_GET, protocol::QUOTA_SET, protocol::RESIZE, protocol::SNAPSHOT, protocol::CLONE, protocol::ROLLBACK, protocol::USER_KEY].contains(&op) {
+    if ![protocol::QUOTA_GET, protocol::QUOTA_SET, protocol::RESIZE, protocol::SNAPSHOT, protocol::CLONE, protocol::ROLLBACK, protocol::USER_KEY, protocol::POOL].contains(&op) {
         return None;
     }
     let answered = (|| -> Result<alloc::vec::Vec<u8>, Status> {
         let request = Request::decode(message).ok_or(Status::BadRequest)?;
         admin_allowed(access, root)?;
         match op {
+            protocol::POOL => {
+                store.pool_request(request.name, request.number, request.data)
+            }
             protocol::QUOTA_GET => {
                 let owner = match request.number {
                     protocol::ALL_OWNERS => None,

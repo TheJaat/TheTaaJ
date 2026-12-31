@@ -176,6 +176,13 @@ pub fn find_partition(disk_sectors: u64, mbr_type: u8, gpt_type: [u8; 16], read:
     partitions_of(disk_sectors, &[mbr_type], &[gpt_type], read).first().copied()
 }
 
+/// Every TaajFS partition on the disk (an MBR's of TAAJFS_TYPE, or if it
+/// has none a GPT's of TAAJFS_GUID), in the table's order: (first sector,
+/// sector count). Where a pool's members may be (fs-pool-1, phase 3).
+pub fn taajfs_partitions(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Vec<(u64, u64)> {
+    partitions_of(disk_sectors, &[TAAJFS_TYPE], &[TAAJFS_GUID], read)
+}
+
 /// The most partitions taken from one table: more than any disk made for
 /// files has, and a bound on what a table made to be long costs.
 const PARTITIONS_MAX: usize = 32;

@@ -65,11 +65,12 @@ pub const OP_DROP_CACHE: u8 = 119;
 pub const OP_RING: u8 = 120;
 pub const OP_CHANGES: u8 = 121;
 pub const OP_REMOVE_KIND: u8 = 122;
+pub const OP_POOL: u8 = 123;
 
 /// No request's first byte. A listener's connection message (SockConnect) begins with 255: HERE with this byte, which no request is given.
 pub const RESERVED: &[u8] = &[127];
 /// Every request's first byte.
-pub const OPS: &[u8] = &[0, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122];
+pub const OPS: &[u8] = &[0, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123];
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -2211,6 +2212,43 @@ impl<'a> RemoveKind<'a> {
     }
 }
 
+/// A pool's administration (fs-pool-1, phase 3, an addition to version 3): `name` the pool's mount point; `number`'s low byte the kind - 0 STATUS (an Answer of text: the groups, the members with their states and counts, the walk), 1 SCRUB (every block the tree reaches read on every side, a bad side mended, in the background; answered at once), 2 REPLACE (`data` text8s: the member, the new disk), 3 ATTACH (the member, the new disk), 4 DETACH, 5 OFFLINE, 6 ONLINE (text8: the member), 7 ADD (columns u16, sides u16, the stripe unit u32, then a text8 per disk; columns and sides 0 finish the EMPTY group), 8 IMPORT (text8s: the members of the side kept, for a pool refused at start for a split brain); bit 8 (FORCE) a new disk that holds something written over, bit 9 (DISCARD) ONLINE's member taken back as a new disk; any other bit BadRequest. A change is answered with a byte - 0 done, 1 refused (nothing changed) - and the words. A member is named by its id (32 hex digits) or its disk; a disk as /mnt names it (disk, disk.2, disk.2:1). Only on the root channel that may change files (ReadOnly on one for reading, NotPermitted on an opened file's), as QuotaSet; NotSupported for a volume on no pool.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pool<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> Pool<'a> {
+    pub const OP: u8 = 123;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Pool { name, number, data })
+    }
+}
+
 /// What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink, 31 Refused, 32 WrongType), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
@@ -2416,6 +2454,7 @@ pub enum Request<'a> {
     Ring(Ring<'a>),
     Changes(Changes<'a>),
     RemoveKind(RemoveKind<'a>),
+    Pool(Pool<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -2480,6 +2519,7 @@ impl<'a> Request<'a> {
             Ring::OP => Ring::decode(message).map(Request::Ring),
             Changes::OP => Changes::decode(message).map(Request::Changes),
             RemoveKind::OP => RemoveKind::decode(message).map(Request::RemoveKind),
+            Pool::OP => Pool::decode(message).map(Request::Pool),
             _ => None,
         }
     }
@@ -2725,6 +2765,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(RemoveKind::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::RemoveKind(sent)));
+        let sent = Pool { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Pool::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Pool(sent)));
         let sent = Answer { status: 7, payload: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

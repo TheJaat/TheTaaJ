@@ -760,6 +760,19 @@ Remove with unlink's or rmdir's check (fs-small-1, an addition to version 3), la
 
 Handles, in order: answer.
 
+## Pool (request 123)
+
+A pool's administration (fs-pool-1, phase 3, an addition to version 3): `name` the pool's mount point; `number`'s low byte the kind - 0 STATUS (an Answer of text: the groups, the members with their states and counts, the walk), 1 SCRUB (every block the tree reaches read on every side, a bad side mended, in the background; answered at once), 2 REPLACE (`data` text8s: the member, the new disk), 3 ATTACH (the member, the new disk), 4 DETACH, 5 OFFLINE, 6 ONLINE (text8: the member), 7 ADD (columns u16, sides u16, the stripe unit u32, then a text8 per disk; columns and sides 0 finish the EMPTY group), 8 IMPORT (text8s: the members of the side kept, for a pool refused at start for a split brain); bit 8 (FORCE) a new disk that holds something written over, bit 9 (DISCARD) ONLINE's member taken back as a new disk; any other bit BadRequest. A change is answered with a byte - 0 done, 1 refused (nothing changed) - and the words. A member is named by its id (32 hex digits) or its disk; a disk as /mnt names it (disk, disk.2, disk.2:1). Only on the root channel that may change files (ReadOnly on one for reading, NotPermitted on an opened file's), as QuotaSet; NotSupported for a volume on no pool.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 123 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink, 31 Refused, 32 WrongType), then what the request says.

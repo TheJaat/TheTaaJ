@@ -1259,6 +1259,8 @@ DISK_PROGRAMS += debugserver
 DISK_PROGRAMS += query index
 # The scrub (J116): a volume's metadata read with its copies, mended.
 DISK_PROGRAMS += scrub
+# Pools of disks managed while mounted (fs-pool-1, phase 3).
+DISK_PROGRAMS += pool
 # Encrypted volumes (K184): the boot test's program.
 DISK_PROGRAMS += tfscrypt
 DISK_PROGRAMS += snapcheck snap

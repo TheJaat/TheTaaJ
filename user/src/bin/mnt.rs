@@ -99,6 +99,10 @@ use taaj::{println, Handle};
 #[path = "common/serve.rs"]
 mod serve;
 
+// The pools on the disks (fs-pool-1, phase 3).
+#[path = "common/mnt_pools.rs"]
+mod pools;
+
 taaj::program!(main);
 
 const SECTOR: usize = abi::block::SECTOR;
@@ -916,11 +920,25 @@ struct OtherDisks {
     /// The superblocks of one that did not mount: said once, not at each
     /// listing.
     refused: [Option<Supers>; DISKS],
+    /// Who holds what of the disks (fs-pool-1, phase 3): a disk a pool
+    /// holds a device on is not mounted here; one mounted here is marked,
+    /// and given to no pool.
+    claims: alloc::rc::Rc<core::cell::RefCell<pools::Claims>>,
 }
 
 impl OtherDisks {
     fn arrive(&mut self, n: usize, files: Option<&'static Files>, keyring: Option<&'static Keyring>) -> Option<Mounted> {
         let handle = self.disks[n]?;
+        // A pool's: mounted as the pool, never alone.
+        if self.claims.borrow().pooled(n) {
+            return None;
+        }
+        let mounted = self.arrive_plain(n, handle, files, keyring);
+        self.claims.borrow_mut().plain[n] = mounted.is_some();
+        mounted
+    }
+
+    fn arrive_plain(&mut self, n: usize, handle: Handle, files: Option<&'static Files>, keyring: Option<&'static Keyring>) -> Option<Mounted> {
         let disk = Disk::new(handle);
         let Some((start, count, supers)) = installed(&disk) else {
             return self.arrive_sealed(n, handle, files, keyring);
@@ -1016,6 +1034,7 @@ impl OtherDisks {
         self.mounted[n] = None;
         self.written[n] = None;
         self.sealed[n] = false;
+        self.claims.borrow_mut().plain[n] = false;
         println!("[mnt] disk {}: gone, or installed over - no longer at /mnt/{}", n + 1, mount_name(STICKS + n));
     }
 }
@@ -1044,6 +1063,10 @@ struct UsbSticks {
     /// tfs-crypt-4).
     files: Option<&'static Files>,
     keyring: Option<&'static Keyring>,
+    /// The disks for the pools, and the pools refused at start (fs-pool-1,
+    /// phase 3): `pool import` takes one.
+    shelf: alloc::rc::Rc<pools::Shelf>,
+    refused_pools: Vec<pools::Refused>,
 }
 
 /// Whether the stick behind `handle` is there: its driver answers, and
@@ -1107,6 +1130,23 @@ impl Sticks for UsbSticks {
 
     fn present(&mut self, slot: usize) -> bool {
         if slot >= STICKS { self.others.present(slot - STICKS) } else { self.mounted[slot].is_some_and(in_drive) }
+    }
+
+    fn pool_request(&mut self, name: &str, number: u64, data: &[u8]) -> Option<(Result<Vec<u8>, fileserver::protocol::Status>, Option<(String, Box<dyn Store>)>)> {
+        if !self.refused_pools.iter().any(|r| r.name == name) {
+            return None;
+        }
+        if number & fileserver::pool::KIND != fileserver::pool::IMPORT {
+            let mut words = alloc::vec![fileserver::pool::REFUSED];
+            words.extend_from_slice(b"the pool was not mounted at mnt's start (the log says why): `pool import` settles a split brain");
+            return Some((Ok(words), None));
+        }
+        let (answer, mounted) = pools::import(&self.shelf, &mut self.refused_pools, name, data)?;
+        Some((Ok(answer), mounted))
+    }
+
+    fn pool_dropped(&mut self, name: &str) {
+        println!("[mnt] pool {name}: a commit failed - its mount is over, /mnt/{name} gone; mnt's next start assembles it again");
     }
 
     fn left(&mut self, slot: usize) {
@@ -1222,13 +1262,26 @@ fn main() -> i64 {
             }
         }
     }
+    // The pools on the other disks (fs-pool-1, phase 3), assembled now:
+    // their disks are then not mounted alone.
+    let claims = alloc::rc::Rc::new(core::cell::RefCell::new(pools::Claims::default()));
+    if let Some(n) = base_disk {
+        claims.borrow_mut().plain[n] = true;
+    }
+    let shelf = alloc::rc::Rc::new(pools::Shelf { handles: disks, claims: claims.clone() });
+    let (found_pools, refused_pools) = pools::start(&shelf, files);
     let base = base.unwrap_or_else(|| {
         println!("[mnt] no FAT, exFAT, ext4 or NTFS volume, nor encrypted TaajFS one with its key, on another disk: /mnt is empty but for USB sticks and installed disks");
         Box::new(Nothing { root: true })
     });
     // USB sticks, at /mnt/usb, /mnt/usb.2 ...: looked for as they are
     // asked for (mnt is a service; there is no "each run" to look in).
-    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, base: base_disk, sealed: [false; DISKS], mounted: [None; DISKS], written: [const { None }; DISKS], refused: [None; DISKS] }, files, keyring };
+    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, base: base_disk, sealed: [false; DISKS], mounted: [None; DISKS], written: [const { None }; DISKS], refused: [None; DISKS], claims }, files, keyring, shelf, refused_pools };
     let mut mounts = Mounts::new(base, sticks);
+    for (name, volume) in found_pools {
+        if mounts.add_pool(name.clone(), volume).is_err() {
+            println!("[mnt] pool at {name}: the name is taken - not mounted");
+        }
+    }
     serve::serve("mnt", &mut mounts, requests, look)
 }

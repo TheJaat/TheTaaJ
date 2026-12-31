@@ -101,6 +101,9 @@ pub struct DiskStore<D: BlockDevice> {
     /// number that tells its files from the live tree's and another
     /// clone's: a clone's inode table numbers its own files from 1 too.
     clone_ids: BTreeMap<String, u64>,
+    /// A volume on a pool (fs-pool-1, phase 3): its POOL requests and its
+    /// walk (`crate::pool`). None on any other device.
+    pool: Option<alloc::boxed::Box<dyn crate::pool::PoolOps<D>>>,
 }
 
 /// What a TaajFS error means to a client.
@@ -164,6 +167,10 @@ impl<D: BlockDevice> DiskStore<D> {
     /// The volume's version, for tests outside this file.
     pub(crate) fn version(&self) -> u32 {
         self.volume.superblock().version
+    }
+
+    pub(crate) fn device_mut(&mut self) -> &mut D {
+        self.volume.device_mut()
     }
 }
 
@@ -245,7 +252,7 @@ impl<D: BlockDevice> DiskStore<D> {
         };
         // A volume with no id (volid-1) gets one at its first change, from
         // the source the service gives (`set_volume_id_source`); not now.
-        DiskStore { volume, scrub: None, trim: None, owed, owed_failed, owed_steps: 0, resting: None, sessions: alloc::collections::BTreeMap::new(), reseals: Vec::new(), clone_ids: BTreeMap::new() }
+        DiskStore { volume, scrub: None, trim: None, owed, owed_failed, owed_steps: 0, resting: None, sessions: alloc::collections::BTreeMap::new(), reseals: Vec::new(), clone_ids: BTreeMap::new(), pool: None }
     }
 
     /// Where a volume without an id gets one, at its first change
@@ -293,6 +300,12 @@ impl<D: BlockDevice> DiskStore<D> {
 
     pub fn free_blocks(&self) -> u64 {
         self.volume.free_blocks()
+    }
+
+    /// The volume is on a pool (fs-pool-1, phase 3): `ops` answers its
+    /// POOL requests and steps its walk.
+    pub fn set_pool(&mut self, ops: alloc::boxed::Box<dyn crate::pool::PoolOps<D>>) {
+        self.pool = Some(ops);
     }
 
     /// The device changed - what it keeps of its own: K109's user slots
@@ -976,7 +989,8 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     /// One scrub at a time: a second one asked for while it runs is
     /// Busy.
     fn scrub_start(&mut self) -> Result<(), Status> {
-        if self.scrub.is_some() {
+        // (One walk of a volume at a time: a pool's own is under way.)
+        if self.scrub.is_some() || self.pool.as_ref().is_some_and(|p| p.walking()) {
             return Err(Status::Busy);
         }
         self.scrub = Some(self.changed()?.scrub_start().map_err(status)?);
@@ -1006,6 +1020,29 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn mended_on_reads(&self) -> u64 {
         self.volume.mended_on_reads()
+    }
+
+    fn pool_request(&mut self, _path: &str, number: u64, data: &[u8]) -> Result<Vec<u8>, Status> {
+        let ops = self.pool.as_mut().ok_or(Status::NotSupported)?;
+        if self.resting.is_some_and(|resting| resting()) {
+            return Err(Status::DiskError);
+        }
+        ops.request(&mut self.volume, number, data)
+    }
+
+    /// Not while the store's own SCRUB walks (one walk at a time).
+    fn pool_owed(&mut self) -> bool {
+        self.scrub.is_none() && self.pool.as_mut().is_some_and(|p| p.owed(&mut self.volume))
+    }
+
+    fn pool_step(&mut self) -> Vec<String> {
+        if self.scrub.is_some() || self.resting.is_some_and(|resting| resting()) {
+            return Vec::new();
+        }
+        match self.pool.as_mut() {
+            Some(ops) => ops.step(&mut self.volume),
+            None => Vec::new(),
+        }
     }
 
     /// One trim at a time; none on a disk that takes no discards (its

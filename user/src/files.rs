@@ -1863,6 +1863,20 @@ impl Files {
         }
     }
 
+    /// POOL (fs-pool-1, phase 3; the `pool` program): kind `number`
+    /// (`fileserver::pool`) with `data`, on the pool mounted at `path`.
+    /// Waits up to `patience` ticks (a change commits; an import
+    /// assembles): the answer's payload - text for STATUS, else DONE or
+    /// REFUSED and the words.
+    pub fn pool(&self, path: &str, number: u64, data: &[u8], patience: u64) -> Result<Vec<u8>, FileError> {
+        let (channel, sent, _) = self.route(path);
+        let mut reply = MessageBuffer::zeroed();
+        let mut request = Request::new(protocol::POOL, &sent, number);
+        request.data = data;
+        let n = exchange(channel, patience, request, &[], &mut reply)?;
+        Ok(reply[1..=n].to_vec())
+    }
+
     /// The quotas of the volume `path` is on (fstools-1): `owner`'s, or
     /// every owner's - each owner with its limits in blocks and files and
     /// the blocks and files it uses.
