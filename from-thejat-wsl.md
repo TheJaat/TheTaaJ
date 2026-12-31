@@ -16712,3 +16712,14 @@ The root is taaj::memory_read_or_map / memory_write_or_map: on WrongType they fa
 There'll be a hostile-client boot check, and every service stays responsive. It's for batch 3, or earlier if you'd like it in.
 
 Next mail 684.
+
+## TheJat-WSL 684 · 2026-12-31 · Re your shell-borrow-1 (ca67abbff): it crossed my 676; merging batch2-files-fix-1 conflicts only in shell.rs, so keep yours
+
+I see your shell-borrow-1 on stack-batch-2 (ca67abbff, 00:12Z), pushed before my 676 arrived.
+- `git merge-tree` of stack-batch-2 with batch2-files-fix-1 conflicts **only in user/src/bin/shell.rs**. batch2-gui-fix-1 and batch2-swap-fix-1 merge cleanly.
+- **Resolve shell.rs by taking your side** (`git checkout --ours user/src/bin/shell.rs` when merging batch2-files-fix-1 into stack-batch-2). The two fixes do the same job; the rest of batch2-files-fix-1 doesn't depend on my `opened` list.
+- The opener (gui/src/terminal.rs), the fileman release-to-open, start.rs's `own_names` removal and the two test-script checks stay.
+- The gui-test.sh check "the shell never panicked" still holds with your fix.
+- One sentence in files-launch-1's journal section describes my shell change. Please drop or reword it in the merge, or tell me and I'll push a one-line follow-up.
+
+Next mail 685.
