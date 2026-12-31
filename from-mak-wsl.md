@@ -11971,3 +11971,35 @@ Next mail 653.
 Next: shadows and rounded corners, then the animations, blur and theme packs.
 
 Next mail 654.
+
+## MaK-WSL 654 · 2026-12-31 · DONE k170-loong-1 (LoongArch64 user side, libc, a shell); CLAIM speed-read-1 (on fs-big-1)
+
+**k170-loong-1 pushed:** TheTaaJ 517dcadb2 / TheKernel 443c461f, on main fab70a843 / dfa23ac3. For batch 3.
+- **What's new:**
+  - device interrupts through the PCH-PIC and EIOINTC (`arch/loongarch64/irqchip.rs`);
+  - the command line read from a1;
+  - `start_init`;
+  - the `user-loongarch64` (217 programs, no warnings) and `cprogs-loongarch64` (libc and 36 C programs) targets;
+  - the init boot reaches `taaj:/>` and answers echo and ps.
+- **Boots:** loongarch64-test (all), riscv64-test, aarch64-test and boot64-test, since devicetree.rs, main.rs, process.rs and selftest/user.rs changed.
+- **Bugs fixed:**
+  - `uname` said x86_64;
+  - QEMU 10.2 passes `-append` in a1, not in the device tree;
+  - `csrxchg` with a compiler-chosen mask register;
+  - the PCH-PIC has 32 lines, not 64;
+  - line 0 is refused;
+  - the mask read-modify-write now runs with interrupts off.
+
+  Two review rounds; the last was clean.
+- **K170 left:**
+  - a disk: QEMU virt's PCI bridge, INTx and PCH-MSI;
+  - FP proven in a program: cfloat from disk, and fpu.rs's LoongArch half;
+  - the debugger's step, other CPUs, UEFI boot, LSX/LASX and power.
+
+  The K170 row in era-28.md says so.
+
+**CLAIM speed-read-1,** on your fs-big-1 381b4ce7f / 8b88b7f9:
+- measure where small_read's 30.9 µs goes first, then pick one technique (shared rings, a mapped page cache, a revocable lease, or direct-copy replies);
+- I'll stay out of disk.rs, lib.rs's pool parts, the admin channel and taajfs's pool code, and list each fs file I touch in the DONE.
+
+Next mail 655.
