@@ -187,6 +187,49 @@ Each port is a release downloaded once into `host-tools/` and checked against it
   - It also found the time zone limitation, the disk sizing of directories in port-boot-test.sh, the host lock released before the data was copied, and small test and comment errors.
   - All were fixed. The second round corrected two comments.
 
+### HarfBuzz 15.2.0
+
+- **Built:** by its own Meson files, through `port_meson_cross` (new in tools/port-common.sh: a cross file whose compiler wrapper links real programs with TheTaaJ's C library, every path and flag checked before it is written, the host's pkg-config kept out). It is static, with ICU as its own library and nothing fetched: the release's subproject wraps are removed before configuring, and the configure log must show no subproject run. Off: FreeType (hb-ft), subsetting, raster, vector, GPU, GLib, Cairo, Graphite, the Rust and kbts shapers, WebAssembly, the platform backends and the utilities (§9, decision 13).
+  - WPE 2.54.6 draws text only through Skia, which hands HarfBuzz its metrics through WebKit's own font functions. Nothing calls hb-ft.
+  - VARC is compiled out (`HB_NO_VAR_COMPOSITES`), as FreeType's is. AAT shaping stays (§9, decision 13).
+  - No floating-point contraction (`-ffp-contract=off`, as the C library): AArch64 has fused multiply-adds and x86_64's baseline does not, and positions must come out the same on both. The test is built with `-fsigned-char` for the same reason (upstream's test_font sums plain chars).
+  - The script compares config.h with an exact list of definitions, and checks that every compile carries `HB_NO_VAR_COMPOSITES` and `-ffp-contract=off`.
+- **The test** (606 checks, x86_64 and aarch64):
+  - first, from a cold start: four threads shaping at once, WebKit's way on their own faces and HarfBuzz's own on two faces all four share, every answer the known one (the shared faces' too);
+  - the version, hb-features.h's fifteen macros (only ICU set), the shapers, face loaders and font functions;
+  - hb-icu: script codes both ways, and ICU's Unicode functions against HarfBuzz's own on every code point;
+  - upstream's shaping test files that its meson.build runs, read and run as run-tests.py runs them with hb-shape (its directives, backends, options and the verify flags): in-house, all 97 files, 5661 runs pass and 153 are skipped; aots (every GSUB and GPOS lookup type and format), all 128 files, 276 pass; text-rendering-tests (AAT morx and kern, variations, CFF), the 78 files upstream runs, 437 pass. Exactly the numbers upstream's own run-tests.py gives with hb-shape of this release built as this one is. The second look without glyph names is never needed, so it is checked on its own;
+  - WebKit's way: SkiaHarfBuzzFont's sub-font with WebKit's font functions, on the font's bytes and table by table, shaped as ComplexTextControllerSkia shapes:
+    - UTF-16 with context, at cluster level CHARACTERS;
+    - ligatures, kerning on and off, Hebrew, Arabic and Devanagari;
+    - a variation selector, with and without Skia's colour flag, and WebKit's variation function asked directly under the flag; a tab and a soft hyphen;
+    - marks placed from WebKit's extents;
+    - the natural writing direction, CSS features (a font's kern=1 wins over kerning turned off, by WebKit's order), and a variable font at a design position set on the parent;
+    - a script with no direction of its own (Old Hungarian; Old Italic, Runic and Tifinagh are the others) in its natural direction: HarfBuzz refuses the run and leaves the buffer whole;
+    - font sizes 0, 0.01, 32767 and a million;
+    - each of WebKit's functions called, the calls pinned;
+  - OpenType MATH as OpenTypeMathData asks: upstream's test-ot-math.c answers, getMathVariants' paging (ten at a time, and smaller pages, up to a 13-part assembly), glyphs past the font's, a font without MATH, and getMirroredGlyph's shaping;
+  - hostile input:
+    - eleven fonts (variable TrueType and CFF2, AAT, kern, colour and MATH fonts among them) with bytes changed in the table directory or one of 19 tables (head and maxp among them), or cut short, 126 times each. Each is shaped WebKit's way (on the bytes and table by table, one font scaled again to a new size from 0 to a million for each text as WebKit's cached font is, under varied scripts, kerning and CSS features) and HarfBuzz's own, variable fonts at random coordinates, and every MATH query is asked of WebKit's face, variants paged as WebKit pages them;
+    - 1200 random UTF-16 strings under random scripts (four with no direction of their own), languages, directions (the script's own among them, refused when it has none), cluster levels and features;
+    - storms of marks, conjuncts and emoji;
+    - upstream's fuzzing corpus (542 files), run as hb-shape-fuzzer runs it, with upstream's own test_font, and WebKit's way;
+    - language tags as a page gives them: 64 KB long, non-ASCII, empty, lone separators, broken private-use forms, and thousands of distinct ones, through hb_language_from_string, the OpenType tag functions and shaping;
+    - every shape succeeds and every buffer is whole. The counts and a sum of the MATH answers are pinned, the same on both machines.
+- tools/port-boot-test.sh now puts a directory argument's whole tree on the test disk. It refuses links, devices, and names with a newline or a backslash, and sizes the disk for the directories' entries too. tools/port-common.sh's Meson functions refuse paths with white space (the compiler wrappers run them unquoted) and clear the compiler's include and library path variables.
+- Not tested: allocation failure. Upstream's fuzzers need a library built for it; the port tests the library as built.
+- **The test's scope** (§9, decision 15): the port's test proves the library is built right and is robust. WebKit's own calling code (AAT and collections through its font functions, its subpixel path and so on) is on §9's WebKit integration test list, to be tested when WebKit runs.
+- **Found for the WebKit port** (§9's WebKit patch list):
+  - For a run in its natural direction whose script has none (Old Hungarian, Old Italic, Runic, Tifinagh: `HB_DIRECTION_INVALID`), HarfBuzz refuses to shape and the buffer still holds characters. hb_shape returns nothing, and ComplexTextControllerSkia checks neither the direction nor the content type after it, so it reads the characters as glyph numbers. The WebKit port must give such runs the run's own direction.
+  - harfBuzzFontFunctions() makes WebKit's font functions on first use in a plain static pointer, with no lock: threads shaping first at once race. A function-local static or std::call_once mends it.
+- **Sizes:** libharfbuzz.a 3.8 MB (x86_64), 3.7 MB (aarch64); libharfbuzz-icu.a 7 KB. The test program is 2.5 MB.
+- **Reviews:** five rounds.
+  - Round 1 found gaps in the first test; all were fixed.
+  - Round 2 found 13: port-boot-test.sh walking ".", checks on colour and kerning that could not fail, the INVALID direction, the font sizes, the hostile path WebKit's way, head and maxp untouched, MATH paging, floating-point contraction and plain char signedness, and nits.
+  - Round 3 found 5 gaps (MATH asked of the blob face, not WebKit's; aots and text-rendering-tests unrun; the shared font never scaled again; no threads; allocation failure, now declared out of scope) and 10 nits. All were fixed.
+  - Round 4 found a false "behind a lock" comment, Runic and Tifinagh missing, wrong wording about hb_shape's answer, context options read unlike hb-shape, the shared faces without known answers, and asked for more of WebKit's own paths. The bugs in the port's code were fixed, and language tags added. The WebKit paths went to §9's lists under decision 15.
+  - Round 5, under decision 15's bounded question, had nothing blocking.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.

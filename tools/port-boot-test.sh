@@ -10,8 +10,9 @@
 # kernel64/scripts (qemu-boot.sh, aarch64-boot.sh, key-names.py);
 # PROGRAM the test program, put on the disk under its own name; SOURCE
 # its C file; WITH is `files` or `programs`; each FILE is put on the
-# disk beside it (its data) - a directory's files each, by name (not the
-# directory itself, nor anything below it).
+# disk beside it (its data) - for a directory, what is in it (not the
+# directory itself): its files by name, and its directories with
+# everything below them, as they are.
 #
 # TheTaaJ runs `with WITH PROGRAM` in the disk's top directory - the
 # files, read and written, and with `programs` the right to start
@@ -50,7 +51,15 @@ rm -f "$DISK" "$LOG"
 # it (ICU's data is 27 MB): their blocks, each file's rounded up, a
 # quarter again for the volume's own, and 1024 for what the program
 # writes. The image is 32 MiB, or the volume's size if larger.
-blocks=$(find "$PROGRAM" "$@" -maxdepth 1 -type f -exec stat -c %s {} + | awk '{ n += int(($1 + 4095) / 4096) } END { print n + 0 }')
+# A directory below costs a block, and its entries their names and 64
+# bytes each (more than taajfs's key and node overhead), rounded up per
+# directory. (With no FILE, find is never given an empty list: it would
+# search the current directory.)
+blocks=$( (find "$PROGRAM" "$@" -type f -exec stat -c %s {} +
+    if [ $# -gt 0 ]; then
+        find "$@" -mindepth 1 -type d -printf '1\n'
+        find "$@" -mindepth 1 -printf '%f\t%h\n' | awk -F '\t' '{ n[$2] += length($1) + 64 } END { for (d in n) print n[d] }'
+    fi) | awk '{ n += int(($1 + 4095) / 4096) } END { print n + 0 }')
 blocks=$(( blocks + blocks / 4 + 1024 ))
 [ "$blocks" -gt 4096 ] || blocks=4096
 size=$(( blocks * 4096 ))
@@ -59,10 +68,31 @@ size=$(( blocks * 4096 ))
 "$TFSTOOL" put "$DISK" "$NAME" "$PROGRAM" > /dev/null || fail "cannot put $NAME on the disk"
 for file in "$@"; do
     if [ -d "$file" ]; then
-        for inside in "$file"/*; do
-            [ -f "$inside" ] || continue
-            "$TFSTOOL" put "$DISK" "$(basename "$inside")" "$inside" > /dev/null || fail "cannot put $inside on the disk"
-        done
+        # Directories first, each after the one it is in (find's order),
+        # then the files. Anything else (a link, a device), or a name
+        # with a newline, a tab (the disk's size above splits on tabs) or
+        # a backslash, is refused. (One tfstool run per entry: slow for
+        # trees of thousands, fine for these.)
+        [ -z "$(cd "$file" && find . -mindepth 1 ! -type d ! -type f)" ] || fail "$file holds something not a file or directory"
+        tab=$(printf '\t')
+        [ "$(cd "$file" && find . -mindepth 1 \( -name '*
+*' -o -name "*$tab*" -o -name '*\\*' \) | wc -l)" = 0 ] || fail "$file holds a name with a newline, a tab or a backslash"
+        list=$(cd "$file" && find . -mindepth 1 \( -type d -printf 'd %P\n' \) -o \( -type f -printf 'f %P\n' \)) \
+            || fail "cannot list $file"
+        printf '%s\n' "$list" | while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            path=${entry#? }
+            case $entry in
+                d*) "$TFSTOOL" mkdir "$DISK" "$path" > /dev/null || fail "cannot make $path on the disk" ;;
+            esac
+        done || exit 1
+        printf '%s\n' "$list" | while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            path=${entry#? }
+            case $entry in
+                f*) "$TFSTOOL" put "$DISK" "$path" "$file/$path" > /dev/null || fail "cannot put $file/$path on the disk" ;;
+            esac
+        done || exit 1
     else
         "$TFSTOOL" put "$DISK" "$(basename "$file")" "$file" > /dev/null || fail "cannot put $file on the disk"
     fi

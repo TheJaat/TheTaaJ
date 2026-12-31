@@ -276,6 +276,31 @@ The user's decisions of 2026-12-31, on the library ports:
 11. **ICU keeps every locale.** Its data is one file of about 28 MB: all locales, with transliteration, character names, StringPrep, confusables and the optional break models (LSTM, the Japanese phrase model) left out, and the converters limited to the ones WebKit opens (`ports/icu/data-filter.json`). Web compatibility and `Intl` in every language matter more than the size.
 12. **FreeType's VARC stays off** (variable composite glyphs, `TT_CONFIG_OPTION_VARC`), as the FreeType port has it, until the code has had a release or two of fuzzing.
 
+On the library ports (2026-12-31), taken by the lane's coordinator except where marked as the user's:
+
+13. **HarfBuzz is built without hb-ft**: WPE 2.54.6 draws text through Skia only (`PlatformWPE.cmake` takes `platform/Skia.cmake`, never `FreeType.cmake`), and Skia gives HarfBuzz its metrics through WebKit's own font functions. With FreeType's VARC off (decision 12), HarfBuzz's VARC is compiled out too (`HB_NO_VAR_COMPOSITES`). **AAT shaping (morx, kerx, ankr, trak) stays on** (the user's decision, 2026-12-31), as in upstream's and WebKit's Linux builds: fonts with only AAT tables keep their ligatures and kerning. Its tables are among the hostile test's targets (`ports/harfbuzz/UPSTREAM`).
+15. **What a library port's own test covers.** A port's test proves the library is built right on TheTaaJ and is robust: upstream's test suites, known answers, identical results on x86_64 and aarch64, hostile input through the library's public API, threads, and checks that can actually fail. WebKit's own calling code (its font functions, its entity callbacks, its error handlers, its XHTML entity path, its subpixel path) is tested when WebKit itself is built and run: it goes on the integration test list below, which becomes WebKit's boot test. Port tests do not imitate WebKit further than they already do. Bugs found in WebKit's use of a library go on the patch list below, to be fixed in the WebKit port itself.
+
+### WebKit integration test list
+
+To test when WebKit is built and run (from the library ports' reviews, 2026-12-31). Each is WebKit's own code, or a library path only WebKit's code reaches:
+
+- **HarfBuzz, AAT through WebKit's font functions:** a trak font at two sizes (ptem), a morx font, a kerx/ankr font, on the bytes and table by table. The port test shapes these fonts by upstream's text-rendering tests and hostile changes; with WebKit's functions it is WebKit's path.
+- **HarfBuzz, the subpixel path:** WebKit skips SkScalarRoundToInt when the font is subpixel. Whether WPE turns subpixel on (FontRenderOptions) decides which path is live; only WebKit can say.
+- **HarfBuzz, font collections:** a .ttc at index 0, 1 and past its end, and a broken ttcf header, as Skia hands them to WebKit. The port test loads collections through upstream's shaping tests (--face-index); the indexes WebKit passes are Skia's.
+- **HarfBuzz, tables outside the hostile test's 19** (hmtx, vmtx, loca, CFF, CFF2, MVAR, VORG, COLR, feat, ltag): HarfBuzz reads them for its own metrics, which WebKit's font functions replace, or for queries WebKit does not make; upstream's fuzzing corpus, run by the port test, reaches them.
+- **HarfBuzz, a VARC font:** VARC is compiled out (every compile is checked for `HB_NO_VAR_COMPOSITES`); that its outlines and extents are ignored is a question for Skia's drawing, so WebKit's.
+- **HarfBuzz, UTF-16 in every form** (upstream's test-buffer.c cases: context, lone surrogates): WebKit adds every run as UTF-16 with context. The port test pushes random UTF-16 with lone surrogates and context; test-buffer.c needs GLib.
+- **HarfBuzz, the 16 disabled text-rendering tests:** upstream disables them itself (its DISABLED file: non-Unicode cmaps, rounding differences, under investigation); pinning their results would pin upstream's open questions.
+- **HarfBuzz, language tags from pages:** HarfBuzz keeps every distinct tag in a list it never frees, so a page can grow it. The port test gives it hostile and many tags; how many a page can hand WebKit is WebKit's question.
+
+### WebKit patch list
+
+Bugs in WebKit's use of these libraries, to fix in the WebKit port:
+
+1. **Runs in a script with no direction of its own are read as glyphs.** For Old Hungarian, Old Italic, Runic, Tifinagh (`HB_DIRECTION_INVALID`), when ComplexTextControllerSkia gives the run the script's own direction, HarfBuzz refuses to shape it and the buffer still holds characters; hb_shape returns nothing and WebKit checks nothing after it. Fix: give such runs the run's own direction (or check the buffer's direction, or its content type GLYPHS after shaping, and fall back).
+2. **The font functions race on first use.** harfBuzzFontFunctions() keeps them in a plain static pointer made on first use, with no lock: threads shaping first at once race. Fix: a function-local static (thread-safe initialisation) or std::call_once.
+
 The host tools (Ruby, unifdef, Meson, autoconf, automake) are the user's to install. Until they are there, the work is phase 2's libc and kernel gaps, and the ports that build with CMake alone.
 
 ## 10. Phase 2 design: descriptors that travel (SCM_RIGHTS and posix_spawn)

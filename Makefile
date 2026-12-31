@@ -7710,6 +7710,10 @@ $(eval $(call webkit-port,freetype,libpng64 brotli64,libpng-aarch64 brotli-aarch
 # host, which goes on the test disk. Emulated (AArch64), the test's
 # dictionary breaks and collation take a while.
 $(eval $(call webkit-port,icu,,,icudt79l.dat,,20,c++))
+# HarfBuzz 15.2.0 (ports/harfbuzz): text shaping, on ICU, in C++;
+# upstream's shaping tests and their fonts, its fuzzing corpus and its
+# MATH test font (testdata/, kept as directories) on the test disk.
+$(eval $(call webkit-port,harfbuzz,icu64,icu-aarch64,testdata,,30,c++))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of

@@ -50,6 +50,22 @@
 #       a TheTaaJ C++ program (or a C program on a C++ library),
 #       linked with CXX_LDFLAGS, then LIBCXX_A and LIBC_A last.
 #
+#   port_meson_cross FILE [PKG-CONFIG-DIR...]
+#       a Meson cross file for this machine: TheTaaJ's clang for C (and
+#       C++ after port_cxx_args) with CFLAGS (CXXFLAGS) and the prefix
+#       maps, through ports/mesa/taaj-cc (Mesa's, shared), which links
+#       with ld.lld and the C library (and libc++) by name, so Meson's
+#       checks link real programs and find missing what libc.a lacks.
+#       pkg-config looks only in the PKG-CONFIG-DIRs (other ports'
+#       lib/pkgconfig), never the host's; with none, Meson has no
+#       pkg-config. Every path and flag it writes is checked first: one
+#       with a quote, a backslash or a newline stops the build. Run
+#       Meson under port_meson (below).
+#   port_meson ARGUMENTS...
+#       the host's Meson without CFLAGS, CXXFLAGS, CPPFLAGS, LDFLAGS,
+#       PKG_CONFIG_PATH, PKG_CONFIG_LIBDIR, PKG_CONFIG_SYSROOT_DIR or
+#       DESTDIR in its environment.
+#
 # Every port keeps its release, hash, licence and patch in
 # ports/NAME/UPSTREAM.
 
@@ -199,4 +215,124 @@ port_cxx_link() {
         ld.lld $CXX_LDFLAGS "$@" "$LIBCXX_A" "$LIBC_A" -o "$program.new" || port_fail "$(basename "$program") did not link"
         mv "$program.new" "$program"
     fi
+}
+
+port_meson() {
+    env -u CC -u CXX -u AR -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u PKG_CONFIG_PATH -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_SYSROOT_DIR \
+        -u DESTDIR -u CPATH -u C_INCLUDE_PATH -u CPLUS_INCLUDE_PATH -u OBJC_INCLUDE_PATH -u LIBRARY_PATH \
+        "$(command -v meson)" "$@"
+}
+
+# (Their variables are pm_ ones: the scripts that call them share the
+# shell.)
+# Fails unless each argument can stand in single quotes, as a Meson
+# string and as a word of the compiler wrappers' shell: no quote,
+# backslash or newline (none of TheTaaJ's flags or paths has one), and
+# not empty. Run in the script's own shell, never in $(...), so that the
+# failure stops the script.
+port_meson_check() {
+    for pm_word in "$@"; do
+        case $pm_word in
+            '' | *"'"* | *'\'* | *'
+'*) port_fail "a word Meson's cross file cannot hold: '$pm_word'" ;;
+        esac
+    done
+}
+
+# As port_meson_check, and no white space either: for paths, which the
+# compiler wrappers' shell takes as one word each (ports/mesa/taaj-cc
+# runs them unquoted).
+port_meson_path() {
+    port_meson_check "$@"
+    for pm_word in "$@"; do
+        case $pm_word in
+            *[[:space:]]*) port_fail "a path with white space, which the compiler wrappers cannot run: '$pm_word'" ;;
+        esac
+    done
+}
+
+# STRING's words (split at white space, never globbed) as a Meson list's
+# strings: 'a', 'b'; checked by port_meson_check first.
+port_meson_strings() {
+    case $- in *f*) pm_noglob=yes ;; *) pm_noglob= ;; esac
+    set -f
+    pm_first=yes
+    for pm_word in $1; do
+        [ -n "$pm_first" ] || printf ', '
+        printf "'%s'" "$pm_word"
+        pm_first=
+    done
+    [ -n "$pm_noglob" ] || set +f
+}
+
+# STRING's words, checked by port_meson_check (never globbed).
+port_meson_check_words() {
+    case $- in *f*) pm_noglob=yes ;; *) pm_noglob= ;; esac
+    set -f
+    # shellcheck disable=SC2086
+    port_meson_check $1
+    [ -n "$pm_noglob" ] || set +f
+}
+
+port_meson_cross() {
+    pm_file=$1
+    shift
+    command -v meson > /dev/null || port_fail "no meson on the host (sudo apt install meson)"
+    for pm_tool in clang clang++ llvm-ar llvm-strip; do
+        command -v $pm_tool > /dev/null || port_fail "no $pm_tool on the host"
+    done
+    port_meson_path "$OUT" "$PORT_ROOT" "$LIBC_A" "$(command -v clang)" "$(command -v clang++)" "$(command -v llvm-ar)" \
+        "$(command -v llvm-strip)"
+    [ -z "${LIBCXX_A:-}" ] || port_meson_path "$LIBCXX_A"
+    port_meson_check_words "$LDFLAGS ${CXX_LDFLAGS:-} $CFLAGS ${CXXFLAGS:-} $MAP"
+    [ $# -eq 0 ] || port_meson_path "$@"
+    for pm_mode in c c++; do
+        {
+            echo "#!/bin/sh"
+            echo "# Made by tools/build-$PORT_NAME.sh: ports/mesa/taaj-cc for $ARCH."
+            echo "TAAJ_CLANG='$(command -v clang)' TAAJ_CLANGXX='$(command -v clang++)'"
+            echo "TAAJ_LDFLAGS='$LDFLAGS' TAAJ_CXX_LDFLAGS='${CXX_LDFLAGS:-}'"
+            echo "TAAJ_LIBCXX_A='${LIBCXX_A:-}' TAAJ_LIBC_A='$LIBC_A'"
+            echo "export TAAJ_CLANG TAAJ_CLANGXX TAAJ_LDFLAGS TAAJ_CXX_LDFLAGS TAAJ_LIBCXX_A TAAJ_LIBC_A"
+            echo "exec '$PORT_ROOT/ports/mesa/taaj-cc' $pm_mode \"\$@\""
+        } > "$OUT/taaj-cc-$pm_mode.new"
+        chmod +x "$OUT/taaj-cc-$pm_mode.new"
+        if cmp -s "$OUT/taaj-cc-$pm_mode.new" "$OUT/taaj-cc-$pm_mode"; then rm -f "$OUT/taaj-cc-$pm_mode.new"; else mv "$OUT/taaj-cc-$pm_mode.new" "$OUT/taaj-cc-$pm_mode"; fi
+    done
+    if [ $# -gt 0 ]; then
+        command -v pkg-config > /dev/null || port_fail "no pkg-config on the host (sudo apt install pkg-config)"
+        port_meson_path "$(command -v pkg-config)"
+        pm_pkg_config="'$(command -v pkg-config)'"
+        pm_pkg_dirs=
+        for pm_dir in "$@"; do
+            pm_pkg_dirs="$pm_pkg_dirs${pm_pkg_dirs:+, }'$pm_dir'"
+        done
+    else
+        pm_pkg_config="'false'"
+        pm_pkg_dirs=
+    fi
+    {
+        echo "# TheTaaJ ($ARCH), for $PORT_NAME's Meson build: tools/build-$PORT_NAME.sh writes this."
+        echo "[binaries]"
+        echo "c = ['$OUT/taaj-cc-c']"
+        [ -z "${CXXFLAGS:-}" ] || echo "cpp = ['$OUT/taaj-cc-c++']"
+        echo "ar = '$(command -v llvm-ar)'"
+        echo "strip = '$(command -v llvm-strip)'"
+        echo "pkg-config = $pm_pkg_config"
+        echo
+        echo "[built-in options]"
+        echo "c_args = [$(port_meson_strings "$CFLAGS $MAP")]"
+        [ -z "${CXXFLAGS:-}" ] || echo "cpp_args = [$(port_meson_strings "$CXXFLAGS $MAP")]"
+        echo
+        echo "[properties]"
+        echo "needs_exe_wrapper = true"
+        echo "pkg_config_libdir = [$pm_pkg_dirs]"
+        echo
+        echo "[host_machine]"
+        echo "system = 'taaj'"
+        echo "cpu_family = '$ARCH'"
+        echo "cpu = '$ARCH'"
+        echo "endian = 'little'"
+    } > "$pm_file.new"
+    if cmp -s "$pm_file.new" "$pm_file"; then rm -f "$pm_file.new"; else mv "$pm_file.new" "$pm_file"; fi
 }
