@@ -293,7 +293,7 @@ impl<M: BlockDevice> PoolOps<Cache<Pool<M>>> for PoolAdmin<M> {
         if pool.ended() {
             return false;
         }
-        let rebuilding = pool.resilver_stamp().is_some();
+        let rebuilding = rebuild_due(pool);
         self.walk.is_some() || ((self.scrub_asked || rebuilding) && self.disks.now_ms() >= self.pause_until)
     }
 
@@ -310,7 +310,7 @@ impl<M: BlockDevice> PoolOps<Cache<Pool<M>>> for PoolAdmin<M> {
         let now = self.disks.now_ms();
         let (ended, rebuilding) = {
             let pool: &Pool<M> = volume.device_mut().device_mut();
-            (pool.ended(), pool.resilver_stamp().is_some())
+            (pool.ended(), rebuild_due(pool))
         };
         if self.walk.is_none() && !ended && now >= self.pause_until {
             if self.scrub_asked || rebuilding {
@@ -387,6 +387,14 @@ fn percent<D: BlockDevice>(volume: &Volume<D>, scrub: &Scrub) -> u64 {
 }
 
 /// A member id written as 32 hex digits.
+/// Whether a resilver is due: a member being rebuilt whose change has
+/// committed. (A change made whose commit has not landed - one that
+/// failed for room - stamps no walk: one started then could not end
+/// with its targets ONLINE, and would start again at once.)
+fn rebuild_due<M: BlockDevice>(pool: &Pool<M>) -> bool {
+    pool.resilver_stamp().is_some_and(|stamp| stamp != u64::MAX)
+}
+
 pub fn parse_id(text: &str) -> Option<[u8; ID_SIZE]> {
     if text.len() != 2 * ID_SIZE || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;

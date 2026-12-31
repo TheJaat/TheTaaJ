@@ -924,13 +924,19 @@ struct OtherDisks {
     /// holds a device on is not mounted here; one mounted here is marked,
     /// and given to no pool.
     claims: alloc::rc::Rc<core::cell::RefCell<pools::Claims>>,
+    /// Whether "a pool holds it" was said for the disk.
+    said_pooled: [bool; DISKS],
 }
 
 impl OtherDisks {
     fn arrive(&mut self, n: usize, files: Option<&'static Files>, keyring: Option<&'static Keyring>) -> Option<Mounted> {
         let handle = self.disks[n]?;
-        // A pool's: mounted as the pool, never alone.
+        // A pool's: mounted as the pool, never alone (said once).
         if self.claims.borrow().pooled(n) {
+            if !self.said_pooled[n] {
+                self.said_pooled[n] = true;
+                println!("[mnt] disk {}: a pool holds a device on it - not mounted alone", n + 1);
+            }
             return None;
         }
         let mounted = self.arrive_plain(n, handle, files, keyring);
@@ -1037,7 +1043,9 @@ impl OtherDisks {
         self.mounted[n] = None;
         self.written[n] = None;
         self.sealed[n] = false;
-        self.claims.borrow_mut().plain[n] = false;
+        if self.base != Some(n) {
+            self.claims.borrow_mut().plain[n] = false;
+        }
         println!("[mnt] disk {}: gone, or installed over - no longer at /mnt/{}", n + 1, mount_name(STICKS + n));
     }
 }
@@ -1287,7 +1295,7 @@ fn main() -> i64 {
     });
     // USB sticks, at /mnt/usb, /mnt/usb.2 ...: looked for as they are
     // asked for (mnt is a service; there is no "each run" to look in).
-    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, base: base_disk, sealed: [false; DISKS], mounted: [None; DISKS], written: [const { None }; DISKS], refused: [None; DISKS], claims }, files, keyring, shelf, refused_pools };
+    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, base: base_disk, sealed: [false; DISKS], mounted: [None; DISKS], written: [const { None }; DISKS], refused: [None; DISKS], claims, said_pooled: [false; DISKS] }, files, keyring, shelf, refused_pools };
     let mut mounts = Mounts::new(base, sticks);
     for (name, volume) in found_pools {
         if mounts.add_pool(name.clone(), volume).is_err() {

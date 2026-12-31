@@ -34,6 +34,10 @@ use taaj::{println, Handle};
 use taajfs::pool::{id_text, parse_slot, Options, Pool, ID_SIZE};
 use taajfs::{BlockDevice, Cache};
 
+/// A claimed device whose member is not known (its slot did not read at
+/// the mount): kept claimed while mnt runs. No member id is all zeros.
+const UNKNOWN: [u8; ID_SIZE] = [0; ID_SIZE];
+
 /// The pools' names and words, read from the system disk.
 pub const POOLS_FILE: &str = "etc/mnt/pools";
 
@@ -127,16 +131,25 @@ impl Shelf {
     /// Every place on the disks that may hold a pool's member: each disk
     /// whole, and each of its TaajFS partitions.
     fn places(&self) -> Vec<Place> {
+        self.places_said().0
+    }
+
+    /// As `places`, and the disks whose driver did not say their size.
+    fn places_said(&self) -> (Vec<Place>, Vec<usize>) {
         let mut out = Vec::new();
+        let mut silent = Vec::new();
         for (n, handle) in self.handles.iter().enumerate() {
             let Some(handle) = *handle else { continue };
             let disk = Disk::new(handle);
-            let Ok((sectors, _)) = disk.info() else { continue };
+            let Ok((sectors, _)) = disk.info() else {
+                silent.push(n);
+                continue;
+            };
             out.push(Place { disk: n, part: None });
             let parts = taajfs::partition::taajfs_partitions(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
             out.extend((1..=parts.len()).map(|part| Place { disk: n, part: Some(part) }));
         }
-        out
+        (out, silent)
     }
 }
 
@@ -211,7 +224,7 @@ impl Disks<Region> for PoolDisks {
     }
 
     fn listed(&mut self, pool: &[u8; ID_SIZE], ids: &[[u8; ID_SIZE]]) {
-        self.shelf.claims.borrow_mut().pools.retain(|(_, owner, member)| owner != pool || ids.contains(member));
+        self.shelf.claims.borrow_mut().pools.retain(|(_, owner, member)| owner != pool || *member == UNKNOWN || ids.contains(member));
     }
 
     fn new_id(&mut self) -> [u8; ID_SIZE] {
@@ -281,8 +294,18 @@ pub fn start(shelf: &Rc<Shelf>, files: Option<&Files>) -> (Vec<(String, Box<dyn 
     // Every place read once: which pool's member it is.
     let mut found: Vec<([u8; ID_SIZE], Vec<Place>)> = Vec::new();
     let mut unreadable = Vec::new();
-    for place in shelf.places() {
-        let Ok(mut region) = shelf.region(place) else { continue };
+    let (places, silent) = shelf.places_said();
+    for n in silent {
+        let place = Place { disk: n, part: None };
+        println!("[mnt] {}: its driver did not say its size - a pool's member there is not known", place.name());
+        unreadable.push(place);
+    }
+    for place in places {
+        let Ok(mut region) = shelf.region(place) else {
+            println!("[mnt] {}: not reached - a pool's member there is not known", place.name());
+            unreadable.push(place);
+            continue;
+        };
         let Ok(slot) = slot_read(&mut region) else {
             println!("[mnt] {}: neither of its slot blocks can be read - a pool's member there is not known", place.name());
             unreadable.push(place);
@@ -355,12 +378,12 @@ fn mount(shelf: &Rc<Shelf>, line: &Line, places: &[Place], only: Option<&[[u8; I
     for place in places {
         devices.push(shelf.region(*place)?);
     }
-    // Which device is which member, before the pool takes them.
+    // Which device is which member, before the pool takes them. One
+    // whose slot did not read now is claimed anyway (UNKNOWN): the pool
+    // may have read it.
     let mut members = Vec::with_capacity(places.len());
     for (place, device) in places.iter().zip(devices.iter_mut()) {
-        if let Some((_, member, _)) = slot_of(device) {
-            members.push((*place, member));
-        }
+        members.push((*place, slot_of(device).map_or(UNKNOWN, |(_, member, _)| member)));
     }
     let options = Options { degraded: line.degraded, pool: Some(line.id), random, overwrite: false };
     let pool = match only {
@@ -373,7 +396,7 @@ fn mount(shelf: &Rc<Shelf>, line: &Line, places: &[Place], only: Option<&[[u8; I
     // Claimed: the devices its configuration lists (one an import left
     // out is not the pool's).
     let listed: Vec<[u8; ID_SIZE]> = pool.config().members.iter().map(|m| m.id).collect();
-    members.retain(|(_, member)| listed.contains(member));
+    members.retain(|(_, member)| *member == UNKNOWN || listed.contains(member));
     let mut store = DiskStore::mount(Cache::new(pool, CACHE_BLOCKS)).map_err(|e| format!("its volume did not mount: {e}"))?;
     store.set_clock(taaj::realtime_ns);
     {

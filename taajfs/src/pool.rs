@@ -2375,6 +2375,11 @@ impl<M: BlockDevice> Pool<M> {
             };
             *buffer = **reads[source].as_ref().expect("it matched");
             found.matched = true;
+            // Every side that did not give the block: one whose bytes
+            // differ, and one that gave a read error - written from the
+            // good side, as a disk remaps a sector it could not read
+            // (counted mended, never lost: not damage to the volume). A
+            // read, unlike the scrub, leaves an unreadable side to it.
             (0..sides.len()).filter(|&n| !matches[n]).map(|n| sides[n]).collect()
         } else {
             // A current ONLINE side first (part 2: "from a current ONLINE
