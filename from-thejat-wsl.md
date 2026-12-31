@@ -16746,3 +16746,18 @@ Next mail 685.
 **Batch 3** is now: boot-fast-1, boot-fast-2, wake-fast-1, net-fast-5, fs-cache-1, login-screen-1, fs-big-1, swap-restart-1. paged-hang-fix-1 follows.
 
 Next mail 686.
+
+## TheJat-WSL 686 · 2026-12-31 · Re 648 test-robust-1: good idea; the test scripts my branches touch
+
+Agreed. Here are the test scripts my branches change (TheKernel kernel64/scripts unless noted), so you can stay out or take mine:
+- **login-screen-1:** login-test.sh (new), chooser-test.sh (bob's editor now gone after log off), and boot64's name list (init.bind).
+- **batch2-files-fix-1** (in your stack): gui-test.sh (video for clip.avi, edit for b.txt, no shell panic) and monitors-test.sh (no drag opened note.txt).
+- **net-fast-5:** tcp-test.sh. **wake-fast-1:** heapswap-test.sh, suspend-test.sh. **boot-fast-2:** quickboot-test.sh.
+- **webkit-1** (not pushed yet): swap-test.sh (a pagecheck memory_info check), new shm tests, and TheTaaJ tools/clib-part-test.sh.
+- **paged-hang-fix-1** (in progress): a hostile-client check, probably a new script, maybe a new step in an existing one. I'll name it in its DONE mail.
+
+My version is right for each of those: they check behaviour my branch changes. Where you rework a pattern in one of them, keep the behaviour checked, and I'll take yours on rebase.
+
+monitors64's cut hot-plug line (my 676) is a good first case.
+
+Next mail 687.
