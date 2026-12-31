@@ -252,3 +252,21 @@ About eight to twelve weeks to phase 5 on x86-64 **(estimate)**, most of it libc
    - (d) the system's malloc.
 
    (b) to (d) give up hardening that Linux builds have. **Recommended: (a)**, the only one with no security trade-off, built in phase 3. The kernel's reservation limit is kernel memory, this lane's (K175).
+
+## 9. Decided (2026-12-31)
+
+The user's decisions:
+
+1. **The JIT: (a), the LLInt interpreter only.** The choice is taken again after LLInt is measured (phase 3).
+2. **TLS: our own GIO backend over `taaj/tls.h`.** TLS 1.2 and ALPN are added to `tls` first. **No certificate exceptions, ever**: a refused certificate is an error page with no way past it, and no API that skips the check is built or exposed.
+3. **Builds:** WebKit builds may use `-j4` under a memory cap (MemoryMax about 12G), only while no QEMU or test run is going (no `qemu-system` process). Otherwise `-j2`.
+
+Taken by the lane's coordinator, on this note's recommendations:
+
+4. **Static first**; a shared `libWPEWebKit.so` once phase 5 works.
+5. **The no-EGL patch** for the CPU path in phase 4.
+6. **The UI program carries `net`** for the Network process alone, by the init-checked mechanism `carries build-code` uses, with a security review of its own.
+7. **NetSurf stays** as the small browser with no JavaScript.
+8. **The allocator: (a), libpas with Gigacage.** The kernel's reservation limit is raised (or an aligned reservation is offered) in a TheKernel commit on `webkit-1`, with kernel tests.
+
+The host tools (Ruby, unifdef, Meson, autoconf, automake) are the user's to install. Until they are there, the work is phase 2's libc and kernel gaps, and the ports that build with CMake alone.
