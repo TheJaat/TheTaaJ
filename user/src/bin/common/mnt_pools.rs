@@ -28,7 +28,7 @@ use core::cell::RefCell;
 use fileserver::mounts::{mount_name, DISKS, STICKS};
 use fileserver::pool::{Disks, PoolAdmin};
 use fileserver::{DiskStore, Store};
-use taaj::disk::{Disk, Region, Window};
+use taaj::disk::{Disk, DiskError, Region, Window};
 use taaj::files::Files;
 use taaj::{println, Handle};
 use taajfs::pool::{id_text, parse_slot, Options, Pool, ID_SIZE};
@@ -141,9 +141,15 @@ impl Shelf {
         for (n, handle) in self.handles.iter().enumerate() {
             let Some(handle) = *handle else { continue };
             let disk = Disk::new(handle);
-            let Ok((sectors, _)) = disk.info() else {
-                silent.push(n);
-                continue;
+            let sectors = match disk.info() {
+                Ok((sectors, _)) => sectors,
+                // Nobody there (no disk on that name, its channel closed
+                // from the start; or nothing in the drive): no member.
+                Err(DiskError::Refused(abi::block::NO_MEDIUM)) | Err(DiskError::Unreachable(taaj::Error::PeerClosed)) => continue,
+                Err(_) => {
+                    silent.push(n);
+                    continue;
+                }
             };
             out.push(Place { disk: n, part: None });
             let parts = taajfs::partition::taajfs_partitions(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
