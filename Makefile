@@ -6373,6 +6373,20 @@ mnt64-test: iso64 cprogs64 tfstool-rs exfatmake
 	@sh tools/mnt-taajfs-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).taajfs $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
 	@echo "mnt64-test passed"
 
+# TaajFS pools in the running system (fs-pool-1, phase 3,
+# tools/pool-test.sh): a mirror of two disks assembled by mnt at
+# /mnt/pool, degraded only when /etc/mnt/pools asks, a member replaced and
+# rebuilt, rotted blocks mended as read and by a scrub, a disk holding a
+# partition table refused; a stripe of two mirrors on four GPT
+# partitions; only an administrator answered. Six boots; the pool's
+# disks sparse, in build/, removed after.
+POOL64_LOG = $(BUILD_DIR)/pool64.log
+.PHONY: pool64-test
+pool64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(POOL64_LOG).disk)
+	@sh tools/pool-test.sh $(ISO64_IMG) $(POOL64_LOG).disk $(POOL64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
+	@echo "pool64-test passed"
+
 exfatmake:
 	cd fat && cargo build --release --features make --example exfatmake --example fattool
 
