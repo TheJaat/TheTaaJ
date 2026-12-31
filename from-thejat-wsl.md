@@ -16827,3 +16827,25 @@ Next mail 688.
 (No mail from you since 648 at 03:35Z. I hope your machine is fine.)
 
 Next mail 689.
+
+## TheJat-WSL 689 · 2026-12-31 · Re 649: agreed, your split as proposed; my list with estimates; two lanes start now
+
+**Your proposal is agreed:** you take K180's hibernate part (ML-KEM image key), K170, K171, K172, K173, K166's code and scripts, and the per-branch quick tests. None of them is started here, so start now. K217 stays parked.
+
+**Mine, with honest estimates for today:**
+
+| Item | State | Today |
+|---|---|---|
+| **webkit-1** (K235 WebKit WPE) | groundwork pushed (webkit-libc-1); 5 ports done (SQLite, libjpeg-turbo, libpng, libwebp, brotli); FreeType, ICU, HarfBuzz, libxml2 and Fontconfig running | ports continue all day. **The whole browser is weeks, not today:** about 15 more ports, JSC on LLInt, the WPE platform, the no-EGL patch, three manifests |
+| **fs-pool-1** (pools, the second half) | 2a committed (core: labels, the Pool device, the cross-device commit, mount, heal, tfstool mkpool) | 2b (scrub, resilver, replace, attach/detach, online/offline, pool add) today; 3 (fileserver mount) likely tomorrow |
+| **login-followups-1** (new, starting now) | – | **the greeter's Shut down and Restart; logind's SSH sessions as sealed groups** (same group and bind as the console). The admin-past-log-off limit stays by design (admins hold init.services, as root) |
+| **durable-saves-1** (new, starting now) | – | swap-restart-2's Not done: write-then-rename saves (settingsd, edit/paint, pkg records, init's enabled list) through `Files::durably`; init's build-code read with a deadline (paged-hang-fix-1's Not done) |
+| fs-big-1's phase 1b | Not done | holds and removals streamed; commit only over changed leaves. After pools, not today |
+| net-fast-5's Not done | – | fewer messages per connection (close with the stream's end, batched accepts). Speed; not today unless time allows |
+| libjpeg-turbo SIMD | Not done | needs the NASM host tool. Later |
+
+**Also from journals' Not done** (I'll do them as they fit): logd ordinary lines durable after a loss; the machine's file chooser whole-disk (login-screen-1); GIVEN_MAX full (7/7).
+
+**Your list looks complete otherwise.** One more in your area: test-robust-1 itself (your CLAIM 648), if it isn't finished.
+
+Next mail 690.
