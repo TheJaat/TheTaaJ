@@ -2405,19 +2405,22 @@ mod tests {
         kept.keep("x", 0, 0, Status::DiskError, &[]);
         assert!(kept.slots.is_empty(), "no table of slots for nothing");
         assert!(kept.answer(t, "x", 0).is_none());
-        // A refusal for another path in the same slot leaves the kept one.
+        // A refusal for another path in the same set leaves the kept one.
         let file = stat_payload(Kind::File, 1);
         kept.keep("p", 3, 0, Status::Ok, &file);
-        let slot = Answers::slot("p", 3);
-        // Another path, asked by the same STAT number, in the same slot.
+        let set = Answers::set("p", 3);
+        // Other paths, asked by the same STAT number, in the same set (its
+        // WAYS: fs-big-1's sets, where main's test had one slot).
         let number = 3;
-        let other = (0..).map(|n| format!("q{n}")).find(|path| Answers::slot(path, number) == slot).expect("a path in its slot");
-        kept.keep(&other, number, 0, Status::DiskError, &[]);
+        let others: Vec<String> = (0..).map(|n| format!("q{n}")).filter(|path| Answers::set(path, number) == set).take(WAYS).collect();
+        kept.keep(&others[0], number, 0, Status::DiskError, &[]);
         assert!(kept.answer(t, "p", 3).is_some(), "another's refusal: what is kept stays");
-        // A newer answer for another path in the slot takes its place.
-        kept.keep(&other, number, 0, Status::NotFound, &[]);
+        // Newer answers for other paths, the set full: the oldest gives way.
+        for (at, other) in others.iter().enumerate() {
+            kept.keep(other, number, 1 + at as u64, Status::NotFound, &[]);
+        }
         assert!(kept.answer(t, "p", 3).is_none());
-        assert_eq!(kept.answer(t, &other, number), Some((Status::NotFound, &[][..])));
+        assert_eq!(kept.answer(t, &others[WAYS - 1], number), Some((Status::NotFound, &[][..])));
         // A file with no name (unlinked, still open) is kept: nothing else can change it.
         kept.keep("z", 0, 0, Status::Ok, &stat_payload(Kind::File, 0));
         assert!(kept.answer(t, "z", 0).is_some());
