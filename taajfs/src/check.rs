@@ -926,8 +926,8 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             }
             if number == 0 {
                 data.holes += 1;
-                if let Some(kept) = &mut self.keeping {
-                    kept.extend_from_slice(&[0; BLOCK_SIZE]);
+                if self.keeping.is_some() {
+                    self.keep_zeros(1)?;
                 }
                 continue;
             }
@@ -950,14 +950,24 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         Ok(())
     }
 
+    /// A hole of `count` blocks in a file read whole (`keeping`): damage.
+    /// The files read whole - the indexes (`write_tree`, which refuses a
+    /// node never written) and the quotas (`write_whole`, every block
+    /// written) - are written without holes, so a hole in one is not
+    /// something TaajFS wrote, and keeping its zeros would let a damaged
+    /// inode that says 2^40 blocks of holes take 4 PiB of memory: what a
+    /// file read whole holds is then each a block the walk reached.
+    fn keep_zeros(&mut self, count: u64) -> core::result::Result<(), (Option<u64>, String)> {
+        Err((None, format!("a hole of {count} blocks in a file read whole, which is written without holes")))
+    }
+
     /// `count` data blocks under a hole of the index: holes, and - the
     /// file compressed - slots of no cluster, the whole clusters among
     /// them passed over without a slot each.
     fn data_hole(&mut self, data: &mut DataWalk, count: u64) -> core::result::Result<(), (Option<u64>, String)> {
         data.holes += count;
-        if let Some(kept) = &mut self.keeping {
-            let bytes = usize::try_from(count).ok().and_then(|count| count.checked_mul(BLOCK_SIZE)).ok_or((None, format!("a hole of {count} blocks in a file read whole")))?;
-            kept.resize(kept.len() + bytes, 0);
+        if self.keeping.is_some() {
+            self.keep_zeros(count)?;
         }
         if !data.compression {
             return Ok(());

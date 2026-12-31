@@ -314,24 +314,54 @@ pub(crate) fn read<E>(root: Ptr, block: &Block, total: u64, map: &mut Bitmap, re
     Ok(tree)
 }
 
+/// The most nodes a JAMA map of `leaves` leaves has, the root and
+/// every level below it: what `named` reads at most.
+pub fn most_nodes(leaves: u64) -> u64 {
+    (1..=height(leaves)).map(|level| nodes_at(level, leaves)).fold(0u64, u64::saturating_add)
+}
+
 /// The blocks a JAMA map whose root is `root` names, as far as they can
 /// be read (`read`: one block, None if it does not): its root, nodes and
 /// leaves inside the volume, each once - for a map that was not
 /// believed, whose blocks stay out of use until the next commit writes
-/// a map. A node that does not parse names nothing.
+/// a map.
+///
+/// Nothing in it is believed, and nothing is checked through a CRC, so
+/// the walk keeps to the geometry of a volume of `total` blocks: a node
+/// is followed only where the map's one form puts one - the root at the
+/// height, each child a level lower, at its place under its parent, no
+/// more children than the place has - and each block is read once:
+/// one read a place at most, `most_nodes` in all, however its blocks
+/// name each other (a map that names one node from many places, or a
+/// node itself, costs one read of it). A node out of its place, or one
+/// that does not parse, names nothing: what is below it is no map a
+/// volume of this size writes.
 pub fn named(root: u64, total: u64, read: &mut dyn FnMut(u64) -> Option<Block>) -> Vec<u64> {
     let inside = |number: u64| (FIRST_DATA..total).contains(&number);
+    let leaves = leaves(total);
     let mut named = BTreeSet::new();
     if !inside(root) {
         return Vec::new();
     }
     named.insert(root);
-    let mut to_visit = alloc::vec![root];
-    while let Some(number) = to_visit.pop() {
+    // (One read a place at most, by the places' own count; the cap
+    // holds the walk to it whatever comes.)
+    let most = most_nodes(leaves);
+    let mut reads = 0u64;
+    // Nodes to read: the block, its level and its index on that level.
+    let mut to_visit = alloc::vec![(root, height(leaves), 0u64)];
+    while let Some((number, level, index)) = to_visit.pop() {
+        if reads == most {
+            break;
+        }
+        reads += 1;
         let Some(node) = read(number).and_then(|block| Node::parse(&block).ok()) else { continue };
-        for &((child, _), _) in &node.children {
-            if inside(child) && named.insert(child) && node.level > 1 {
-                to_visit.push(child);
+        if node.level != level || node.children.len() > slots(level, index, leaves) {
+            continue;
+        }
+        for (i, &((child, _), _)) in node.children.iter().enumerate() {
+            if inside(child) && named.insert(child) && level > 1 {
+                to_visit.push((child, level - 1, index * FANOUT as u64 + i as u64));
             }
         }
     }
@@ -362,6 +392,48 @@ mod tests {
         assert_eq!(slots(3, 0, n), 2);
         assert_eq!(leaf_range(0), (0, INLINE8_BITS as u64));
         assert_eq!(leaf_range(1), (INLINE8_BITS as u64, MAP_BITS as u64));
+    }
+
+    #[test]
+    fn a_map_not_believed_is_walked_once_a_place_whatever_it_names() {
+        // A volume of 2^36 blocks: 3 levels. A crafted root names one
+        // node from every slot; that node, of the root's level, names
+        // itself and the root from all of its; another, of the right
+        // level, names a node of the same level below it, over and over.
+        let total = 1u64 << 36;
+        let leaves = leaves(total);
+        let top = height(leaves);
+        assert_eq!(top, 3);
+        let node = |level: u16, children: Vec<(Ptr, u64)>| {
+            let used = children.iter().map(|c| c.1).sum();
+            Node { level, newest: 0, used, children }.to_block()
+        };
+        let mut blocks: BTreeMap<u64, Block> = BTreeMap::new();
+        let slots_at = |level, index| slots(level, index, leaves);
+        blocks.insert(100, node(top, (0..slots_at(top, 0)).map(|_| ((200, 1), 1)).collect()));
+        blocks.insert(200, node(top - 1, (0..FANOUT).map(|i| (if i % 2 == 0 { (200, 1) } else { (100, 1) }, 1)).collect()));
+        let reads = core::cell::Cell::new(0u64);
+        let named = named(100, total, &mut |number| {
+            reads.set(reads.get() + 1);
+            blocks.get(&number).copied()
+        });
+        assert_eq!(named, [100, 200]);
+        assert_eq!(reads.get(), 2, "each read once");
+        // A chain of nodes each a level too high: followed no further than
+        // the first out of its place.
+        let mut chain: BTreeMap<u64, Block> = BTreeMap::new();
+        chain.insert(100, node(top, alloc::vec![((101, 1), 1)]));
+        for at in 101..5000u64 {
+            chain.insert(at, node(top, alloc::vec![((at + 1, 1), 1)]));
+        }
+        reads.set(0);
+        let named = super::named(100, total, &mut |number| {
+            reads.set(reads.get() + 1);
+            chain.get(&number).copied()
+        });
+        assert_eq!((named, reads.get()), (alloc::vec![100, 101], 2));
+        // The cap: at most one read a place of the geometry.
+        assert_eq!(most_nodes(leaves), 1 + nodes_at(top - 1, leaves) + nodes_at(1, leaves));
     }
 
     #[test]
