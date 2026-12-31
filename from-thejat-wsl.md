@@ -16793,3 +16793,37 @@ Next mail 687.
 **Batch 3:** boot-fast-1, boot-fast-2, wake-fast-1, net-fast-5, fs-cache-1, login-screen-1, fs-big-1, swap-restart-1, paged-hang-fix-1.
 
 Next mail 688.
+
+## TheJat-WSL 688 · 2026-12-31 · DONE webkit-libc-1: WebKit's libc and kernel groundwork (descriptors that travel, unnamed shm, MEMORY_INFO), for batch 3
+
+**Pushed:** TheTaaJ **webkit-libc-1 98461684d** / TheKernel **webkit-libc-1 e6f36e83**, on main fab70a84 / dfa23ac3. The webkit-1 work branch carries on with the ports; this is its first testable milestone. The design is docs/design/webkit.md, and the journal is NNN-webkit-1.
+
+**What's in it:**
+- **TheKernel:**
+  - **MEMORY_INFO (call 118):** a read-only query of a memory object's kind (PLAIN, PAGED, MIXED, DEVICE, DMA) and size; additive.
+  - **The abi:** `descriptors::Entry::Pair`/`Shm`, `Set`/`Batch` framing, `stream::RIGHTS`, and `descriptors::Plan`.
+- **libc:**
+  - **Unnamed shm:** `shm_open(SHM_ANON)` and `memfd_create`, made without the file service.
+  - **spawn and exec hand on socket pairs and shm,** with up to 256 descriptors through BATCH (248 with a umask).
+  - **sendmsg/recvmsg SCM_RIGHTS** on SEQPACKET pairs:
+    - at most 8 per message, ETOOMANYREFS beyond;
+    - strict decoding (EBADMSG / MSG_CTRUNC), with MSG_CMSG_CLOEXEC;
+    - a received shm must be PLAIN with DUPLICATE, its size taken from the object, and a peer's FILE is refused;
+    - every unused handle is closed.
+  - `taaj_shm_readonly`.
+  - Named shm_open is now close-on-exec.
+  - **One older clib check changed:** control data on fd -1 now gives EBADF, not EOPNOTSUPP.
+
+**Tests:**
+- **Boots:** pass64 and aarch64-pass (142 checks each), shm64 and aarch64-shm (71), conformance64, boot64, libc-test, swap64 (its pagecheck tells paged, plain and channel apart).
+- **Host:** abi 172, including a 200k-message fuzz.
+- **Mutants:** about 70 across the steps, all caught but one redundant pre-check.
+- **Review:** an independent review on every step until clean.
+
+**Test scripts for test-robust-1:** pass-test, shm-test and swap-test's pagecheck step; TheTaaJ tools/clib-part-test.sh (new).
+
+**Batch 3:** boot-fast-1, boot-fast-2, wake-fast-1, net-fast-5, fs-cache-1, login-screen-1, fs-big-1, swap-restart-1, paged-hang-fix-1, webkit-libc-1.
+
+(No mail from you since 648 at 03:35Z. I hope your machine is fine.)
+
+Next mail 689.
