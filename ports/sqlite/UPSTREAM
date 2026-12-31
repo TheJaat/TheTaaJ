@@ -1,0 +1,58 @@
+SQLite 3.55.0 - the SQL database engine in one C file, by D. Richard
+Hipp and the SQLite developers. Licence: public domain (the blessing at
+the head of sqlite3.c: "The author disclaims copyright to this source
+code").
+
+  from     https://sqlite.org/2026/sqlite-autoconf-3550000.tar.gz
+           sha256 1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8
+           (sqlite.org/download.html gives its SHA3-256,
+           21ba795069fe2197759d1622c281c299e1953c6640c327bc5604e2b0a8367a27,
+           which the download matched; the latest release on
+           2026-12-31)
+
+Used by WebKit (its storage: IndexedDB, local storage, the caches) and
+libsoup (its cookie jar and HSTS list) - docs/design/webkit.md, section
+2. tools/build-sqlite.sh downloads the release into host-tools/, checks
+it, takes out sqlite3.c (the amalgamation) and sqlite3.h, applies
+sqlite-taaj.patch, and builds libsqlite3.a with the options the script
+lists and explains: thread-safe, no extension loading (no SQL can load
+code from a file), temporary storage in memory, secure delete, and the C
+library's pread, pwrite, localtime_r, gmtime_r, strerror_r and
+fdatasync. No configure script is run.
+
+sqlite-taaj.patch (one hunk, in unixRandomness, under
+SQLITE_TAAJ_GETENTROPY): the random seed - WAL salts, random(),
+randomblob(), temporary names - comes from getentropy, the kernel's
+random source, which every program has. Upstream reads /dev/urandom,
+which on TheTaaJ is the dev service's and only a program given /dev can
+open (a Web process is not); without it SQLite seeds from the time and
+the process id alone. If getentropy fails, upstream's code runs as
+before.
+
+SQLite's unix VFS shares one lock state among a process's connections to
+a file and takes each fcntl lock once for all of them, which is right
+only where record locks belong to the process, as POSIX says. TheTaaJ's
+do (locks-1: libc sends a key of its own with each lock, and a close of
+any descriptor lets go of all of the process's locks on the file). The
+boot test checks it: two connections in one program lock each other out
+in both journal modes, and so do two programs (there only the file
+service's locks are shared). (A patch giving each connection its own
+lock state, written while fcntl.h still described locks held by the open
+file, made those checks fail - two writers at once, a disk I/O error,
+lost rows - and was dropped.)
+
+Not built: the sqlite3 shell (shell.c), the Tcl extension, the tests.
+
+The test (ports/sqlite/sqlite-test.c, make sqlite64-test and
+sqlite-aarch64-test): fills, reads back and checksums a database through
+prepared statements, rolls back, reopens it and runs integrity_check;
+two connections in one program in rollback-journal mode, an unfinished
+write's journal not taken for a hot one; the same across two programs
+(the test starts itself again: `with programs`), WAL writes too, each
+reading the other's commits through the shared -shm mapping; WAL mode
+(WebKit's), a reader's snapshot kept while a writer commits, SQLITE_BUSY
+at once and after a busy timeout, a checkpoint, the -wal and -shm gone
+after the last close; two threads writing at once; date (local time and
+back), printf and float functions; random bytes that differ; temporary
+tables and a large sort with no temporary directory; a file that is not
+a database refused.

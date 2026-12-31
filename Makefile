@@ -7623,6 +7623,57 @@ docread-fuzz:
 	    if ls $(BUILD_DIR)/fuzz/crashes/docread/ | grep -q .; then echo "docread-fuzz: a crash (build/fuzz/crashes/docread/)"; exit 1; fi
 	@echo "docread-fuzz: no crash in $(DOCREAD_FUZZ_SECONDS) s"
 
+# WebKit's libraries (webkit-1, K235's library ports;
+# docs/design/webkit.md section 2): each a release downloaded once into
+# host-tools/ and checked against its SHA-256, built static for TheTaaJ
+# by tools/build-NAME.sh into build/NAME/ARCH ({include,lib}, and its
+# test program), with ports/NAME/UPSTREAM saying which release, its
+# licence and what was patched. NAME64-test and NAME-aarch64-test run
+# the test program (ports/NAME/NAME-test.c) in a boot with the files
+# and nothing else (tools/port-boot-test.sh).
+#
+# $(call webkit-port,NAME,PREREQUISITES,A64-PREREQUISITES,TEST-FILES,WITH)
+# makes NAME64, NAME-aarch64, NAME64-test and NAME-aarch64-test;
+# PREREQUISITES are other ports' NAME64 targets (and A64-PREREQUISITES
+# their NAME-aarch64), whose build directories the script finds beside
+# its own; TEST-FILES, paths in the port's build directory for that
+# machine (build/NAME/ARCH), are put on the test disk beside the
+# program; WITH is `programs` for a test that starts programs (the
+# shell's `with programs`), else empty: `with files`.
+define webkit-port
+.PHONY: $(1)64 $(1)-aarch64 $(1)64-test $(1)-aarch64-test
+$(1)64: libc64 $(2)
+ifeq ($$(HAVE_CC),yes)
+	@tools/build-$(1).sh x86_64 $$(BUILD_DIR)/$(1)/x86_64 "$$(TAAJ_CFLAGS)" "$$(TAAJ_LDFLAGS)" $$(LIBC_A)
+else
+	@echo "Clang or lld not found: no $(1) (sudo apt install clang lld)"
+endif
+$(1)-aarch64: cprogs-aarch64 $(3)
+ifeq ($$(HAVE_CC),yes)
+	@tools/build-$(1).sh aarch64 $$(BUILD_DIR)/$(1)/aarch64 "$$(TAAJ_A64_CFLAGS)" "$$(TAAJ_A64_LDFLAGS)" $$(C_A64_BIN)/libc.a
+else
+	@echo "Clang or lld not found: no $(1) for AArch64 (sudo apt install clang lld)"
+endif
+$(1)64-test: iso64 $(1)64 tfstool-rs
+ifneq ($$(HAVE_CC),yes)
+	@echo "FAIL: $(1) needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	@TFSTOOL=$$(TFSTOOL_RS) sh tools/port-boot-test.sh x86_64 $$(ISO64_IMG) $$(BUILD_DIR)/$(1)64.log.disk $$(BUILD_DIR)/$(1)64.log \
+	    $$(KERNEL64_DIR)/scripts $$(BUILD_DIR)/$(1)/x86_64/$(1)-test ports/$(1)/$(1)-test.c $$(or $(5),files) $$(addprefix $$(BUILD_DIR)/$(1)/x86_64/,$(4))
+	@echo "$(1)64-test passed"
+$(1)-aarch64-test: kernel-aarch64 user-aarch64 $(1)-aarch64 tfstool-rs
+ifneq ($$(HAVE_CC),yes)
+	@echo "FAIL: $(1) needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	@mkdir -p $$(BUILD_DIR)/aarch64
+	@TFSTOOL=$$(TFSTOOL_RS) sh tools/port-boot-test.sh aarch64 $$(KERNEL_A64_IMAGE) $$(BUILD_DIR)/aarch64/$(1).log.disk $$(BUILD_DIR)/aarch64/$(1).log \
+	    $$(KERNEL64_DIR)/scripts $$(BUILD_DIR)/$(1)/aarch64/$(1)-test ports/$(1)/$(1)-test.c $$(or $(5),files) $$(addprefix $$(BUILD_DIR)/$(1)/aarch64/,$(4))
+	@echo "$(1)-aarch64-test passed"
+endef
+
+# SQLite 3.55.0 (ports/sqlite): WebKit's storage, libsoup's cookie jar.
+$(eval $(call webkit-port,sqlite,,,,programs))
+
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of
 # it (ports/ffmpeg/UPSTREAM), and vplay, the player made of them, which

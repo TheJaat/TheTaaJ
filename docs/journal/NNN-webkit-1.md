@@ -59,7 +59,33 @@ On 2026-12-29 the user made K235's step 2 WebKit's WPE port, after the speed wor
 5. **Unnamed objects in a program with no file service** are not checked in a boot. The code never asks the service for them (`shm.rs`: an empty name never calls `files()`).
 6. `adopt` needs one free handle beyond the record's for the copy it keeps. In a table one handle short of full, a received descriptor is dropped with MSG_CTRUNC rather than refused with EMFILE.
 7. `recvmsg` gives the record's descriptors packed in order. With an entry refused and a control buffer too short, the receiver gets the first k taken, not the first k entries. MSG_CTRUNC says so either way.
-8. The ports (phase 1, step 5 of the lane: SQLite, libjpeg-turbo, libpng, libwebp, brotli, FreeType, HarfBuzz, ICU, then GLib and the rest) are not started on this branch.
+8. The ports (phase 1, step 5 of the lane) are under way: see "The library ports" below for those done. Still to come: libpng, libwebp, brotli, FreeType, HarfBuzz, ICU, then GLib and the rest.
+
+## The library ports
+
+Each port is a release downloaded once into `host-tools/` and checked against its SHA-256 every time, built static by `tools/build-NAME.sh` into `build/NAME/ARCH`, with `ports/NAME/UPSTREAM` saying which release, its licence and what was patched. The shared parts:
+- `tools/port-common.sh`: arguments, the checked download, compiling, archiving, linking, and a CMake toolchain file whose checks link real programs with TheTaaJ's C library;
+- `tools/port-boot-test.sh`: the port's test program in a boot, `with files` (or `with programs`), counting its checks;
+- `tools/port-test.h` (`check`) and `tools/port-md5.h` (MD5, for upstream's known answers);
+- the Makefile's `webkit-port` template: NAME64, NAME-aarch64, NAME64-test and NAME-aarch64-test.
+
+### SQLite 3.55.0
+
+- **Built:** the amalgamation, no configure script. Options: thread-safe; no extension loading; temporary storage in memory; secure delete; the C library's pread, pwrite, localtime_r, gmtime_r, strerror_r and fdatasync.
+- **One patch** (`ports/sqlite/sqlite-taaj.patch`): the random seed from `getentropy`. Upstream reads `/dev/urandom`, which only a program given `/dev` can open. Without it SQLite seeds from the time and the process id: WAL salts and `randomblob()` become guessable.
+- **Locks.** fcntl.h still said record locks belonged to the open file, as before locks-1. SQLite's unix VFS assumes the POSIX rule, so a first patch gave each connection its own lock state. The boot test then failed: two writers at once, a disk I/O error, lost rows. libc's code (`record_lock`) follows POSIX: the process's key goes with each lock. The patch was dropped, and fcntl.h corrected in its own commit (f91522b36).
+- **The test** (167 checks, x86_64 and aarch64):
+  - a database filled, checksummed, rolled back, reopened, integrity-checked;
+  - two connections in one program, and two programs (the test starts itself again), in rollback-journal mode and WAL;
+  - an unfinished write's journal not taken for a hot one;
+  - a reader's snapshot kept while a writer commits;
+  - commits seen through the shared `-shm` mapping across processes;
+  - busy timeouts, a checkpoint, two writing threads;
+  - dates, local time, printf, a full 64-byte seed;
+  - a large sort with no temporary directory;
+  - a file that is not a database refused.
+- **Sizes:** libsqlite3.a 1.6 MB (x86_64), 1.5 MB (aarch64).
+- **Reviews:** three rounds, the third clean. The second and third were on the seed, the two-program test and checks that could not fail.
 
 ## Bugs
 

@@ -1,0 +1,25 @@
+--- a/sqlite3.c
++++ b/sqlite3.c
+@@ -49051,6 +49051,22 @@
+   memset(zBuf, 0, nBuf);
+   randomnessPid = osGetpid(0);
+ #if !defined(SQLITE_TEST) && !defined(SQLITE_OMIT_RANDOMNESS)
++#ifdef SQLITE_TAAJ_GETENTROPY
++  /* TheTaaJ: the seed from getentropy, the kernel's random source, which
++  ** every program has. /dev/urandom is the dev service's, which only a
++  ** program given /dev can open (a Web process is not), and without it
++  ** the code below would seed from the time and the process id alone. */
++  {
++    int nDone = 0;
++    while( nDone<nBuf ){
++      int nPart = nBuf-nDone>256 ? 256 : nBuf-nDone;
++      if( getentropy(&zBuf[nDone], (size_t)nPart)!=0 ) break;
++      nDone += nPart;
++    }
++    if( nDone==nBuf ) return nBuf;
++    memset(zBuf, 0, nBuf);
++  }
++#endif
+   {
+     int fd, got;
+     fd = robust_open("/dev/urandom", O_RDONLY, 0);
