@@ -94,17 +94,56 @@ What we give up: share listing over DCE/RPC, and Kerberos (libsmb2 has it only w
    - Cause: `smb-server.sh` ran smbd with `--no-process-group`, so smbd stayed in the caller's process group. Told to stop by the script's trap, smbd ends its whole group, and that group was the test script's.
    - Fix: smbd makes a group of its own (the flag is gone).
    - Proof: the next run of the job went on past the host test to the build (the Tests section).
-6. **Found by design review 2, before any boot** (all fixed; the design's "Reviews" section lists each):
+6. **`smb` answered its usage to every command line.**
+   - Evidence: the first `smb64-test` boot printed `usage: smb mount ...` for `smb mount ...` and `smb list` alike (exit 2); nothing was mounted.
+   - Cause: `taaj::arguments()` gives the arguments without the program's name, and `smb` skipped the first one as if it were the name.
+   - Fix: it matches the arguments whole, as `wifi` does.
+   - Proof: the next boot (the Tests section).
+7. **Found by design review 2, before any boot** (all fixed; the design's "Reviews" section lists each):
    - `/mnt/smb` was missing from `MOUNTS`, and `smb` had no manifest: nothing would have worked.
    - One file request could chain many 8 s exchanges and hold the serve loop for minutes.
    - A junction on a share took the mount down.
    - A short write was reported whole.
    - A mount that went down kept its connection.
    - The boot test's wrong-password text could never match.
+8. **Found by code review 3** (all but two fixed; the design's "Reviews" lists each): the boot test looked for the proxies' words in the wrong log; the serve loop could hold a change's answer behind 32 other requests; each Store call, not each request, had 8 s; a spent budget took a working mount down; a stamp kept from this machine's clock could hide other clients' changes.
 
 ## Tests
 
-RESULTS
+All on MaK-WSL, 2027-01-01, under KVM.
+
+- **The crate** (`cd smb && cargo test --release`): 14 of 14 pass.
+  - The published SMB 3.1.1 exchange (the Open Specifications blog's appendix A.1): every pre-authentication hash, the signing key, and the last SESSION_SETUP reply's signature.
+  - The encryption blog's AES-128-GCM WRITE and READ, byte for byte.
+  - The SMB 3.0 KDF example.
+  - MS-NLMP's NTLMv2 values.
+  - Strict names.
+  - A scripted server, honest and lying:
+    - replies changed after and before signing;
+    - silence, a closed connection, a plain reply in an encrypted session, another MessageId, endless PENDING, a compound;
+    - no credits, a guest, no cipher, a bad mechListMIC, an unsigned last SESSION_SETUP;
+    - symbolic links and DFS, the session ended, a request's budget spent, names left out.
+  - 200,000 rounds of decoder fuzzing, and 3,000 sessions with a reply changed at random before signing.
+- **`crypto`** (`cargo test --features legacy --lib legacy`): RFC 1321's MD5 suite and RFC 2202's HMAC-MD5 cases pass.
+- **Interop, the crate against Samba** (`tools/smb-host-test.sh`): passes against smbd 4.23.6 (Ubuntu's 4.23.6+dfsg-1ubuntu2.8).
+  - Each cipher is offered alone and both together: AES-128-GCM and AES-256-GCM, signing AES-CMAC (Samba's choice).
+  - 300,000 bytes written, read back, listed, renamed and deleted.
+  - A wrong password is refused (LOGON_FAILURE), and an unknown share refused (BAD_NETWORK_NAME).
+  - The encryption-required share reports its encryption.
+- **The boot, `smb64-test`:** passed. TheTaaJ at 10.0.2.2, the same Samba, through QEMU's user network.
+  - The wrong password is refused: `smb: 10.0.2.2:PORT: the server refused the user or password (logon failure, 0xc000006d)`.
+  - The share is mounted and encrypted (AES-128-GCM), shown by `smb list`, and listed.
+  - A 4 MiB random file, read through the share onto the machine's disk, has the host's SHA-256. Copied within the share, the copy has it too.
+  - On the host after the boot: the written file, renamed, holds the machine's text; `mkdir` made its directory; `rm` removed its file.
+  - The encryption-required share is mounted and read.
+  - Through the cut proxy, the connection closes after 1 MiB: `cp` fails, `[smbfs] cut ... is down: the server closed the connection`, and the `ls` after it fails at once.
+  - Through the quiet proxy, the server goes silent after 1 MiB: `cp` fails after the request's 8 s, with `... is down: the server did not answer in time`.
+  - `smb list` says each mount's state and why.
+  - `smb unmount box` unmounts it, and `ls /mnt/smb` shows the rest.
+  - The last line ran: nothing hung.
+- **`servicefile`'s tests** (manifests and service files): pass. **`make idl-check`:** passes.
+- **The other boots:** NETESCAPE_BOOT64.
+- **Journal, marker and lanes checks:** CHECKS.
 
 ## The goals
 
@@ -114,4 +153,12 @@ RESULTS
 
 ## Testing note
 
-TESTING-NOTE
+**Samba for the interop tests, with no root** (MaK-WSL, Ubuntu 26.04): Ubuntu 26.04's .debs, kept in `~/opt/samba/debs`, were unpacked with `dpkg-deb -x` into `~/opt/samba/root`. The packages were samba, samba-libs, libwbclient0, samba-common, samba-common-bin, libldb2, libtalloc2, libtevent0t64, libtdb1, smbclient and libsmbclient0, all 4.23.6. Nothing is installed system-wide. `tools/smb-server.sh` sets `LD_LIBRARY_PATH` from `SAMBA_ROOT`. To undo: delete `~/opt/samba`. A machine with Samba installed (`apt install samba`) needs no `SAMBA_ROOT`.
+
+To run them:
+- `SAMBA_ROOT=~/opt/samba/root tools/smb-host-test.sh SCRATCH` runs the crate against Samba.
+- `SAMBA_ROOT=~/opt/samba/root make smb64-test` runs the boot.
+- Without an smbd, both say SKIPPED (the host test "passed over") and exit 0. So a pass means something only where smbd exists.
+- smbd runs as whoever runs the test, on a free high port of 127.0.0.1, in its own process group.
+
+For the full test: `smb64-test` is in `test64`. Run it with `SAMBA_ROOT` set, or where Samba is installed. A failure at "the wrong password" or "mounted" on another Samba version would be Samba's NEGOTIATE (Bug 2's kind); read `build/smb64.log.smbd` and `build/smb64.log.d/samba/log/`. The crate's own tests need nothing but cargo.

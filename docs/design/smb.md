@@ -120,9 +120,9 @@ What is given up is Kerberos, which libsmb2 would bring only if built with krb5 
   - Every **request** to smbfs has **8 s in all** (`Session::limit`), however many exchanges it takes (closing idle handles, a listing's QUERY_DIRECTORYs, a write's pieces): under the 10 s a client of the file protocol waits (ANSWER_WAIT), so the client hears "I/O error" rather than nothing, and the loop is never held longer. Each exchange also has 8 s of its own.
   - A mount whose exchanges took over 4 s three times in a row is marked down ("too slow").
   - The set-up (NEGOTIATE, two SESSION_SETUPs, TREE_CONNECT) has 30 s in all; the TCP connection before it is the network service's.
-  - After a timeout, a broken connection, a forged or malformed frame, or the server ending the session (NETWORK_SESSION_EXPIRED, USER_SESSION_DELETED, NETWORK_NAME_DELETED), the mount is down: its keys wiped and its connection closed.
-  - A reply that is authentic (signed or sealed) but whose body is refused (a CREATE reply with a bad length, say) fails that request only: the session stays up. It came from the server the keys prove, so it is that server's answer, and it is not believed. Every request to it fails at once with an I/O error, no waiting, until it is unmounted and mounted again.
-  - There is no automatic reconnect (Not done). A Windows server drops an idle session (15 minutes by default), and a suspend or hibernate breaks the connection. So a mount goes down then, and `smb list` says so. With a kept share, `smb mount NAME` unseals the password again rather than asking for it.
+  - After a timeout, a broken connection, a forged or malformed frame, or the server ending the session (NETWORK_SESSION_EXPIRED, USER_SESSION_DELETED, NETWORK_NAME_DELETED - believed even unsigned, as servers send them, since the session is lost either way), the mount is down: its keys wiped and its connection closed. Every request to it then fails at once with an I/O error, until it is unmounted and mounted again. A request whose 8 s ran out before an exchange began is refused (TimedOut) without taking the session down: nothing is in flight.
+  - A reply that is authentic (signed or sealed) but whose body is refused (a CREATE reply with a bad length, say) fails that request only: the session stays up. It came from the server the keys prove, so it is that server's answer, and it is not believed.
+  - There is no automatic reconnect (Not done). A Windows server drops an idle session (15 minutes by default), and a suspend or hibernate breaks the connection. So a mount goes down then, and `smb list` says so. (With kept passwords, step 2 and Not done, `smb mount NAME` would unseal the password rather than ask for it.)
 
 ## The pieces
 
@@ -194,7 +194,6 @@ Also:
 - **Links:** `read_link`, `find_link` and `symlink` stay at the Store's defaults (refused). The Store never says Symlink or Link, so a server can't point a client at a local file.
 - **The handle cache:**
   - At most 16 handles, opened with share access READ|WRITE|DELETE.
-  - A handle idle over 5 s is closed at the next request: the loop wakes only on messages, so there is no timer.
   - Every handle at or under a path is closed before that path is removed or renamed.
   - A timer thread wakes the loop every 2 s, so a handle idle over 5 s is closed even when nothing more is asked (a Windows server holds others' deletes of an open file as delete-pending).
 - **Stamps:** max(LastWriteTime, ChangeTime, the time of this service's own last change to that path). The last keeps a stamp moving when a server holds LastWriteTime back while a handle is open, as Windows does.
@@ -380,3 +379,21 @@ Not built until mdns-1 is on origin (Not done). Listing a server's shares (srvsv
   - the `legacy` feature's comment;
   - the design's wording (times, links, read-ahead, truncate).
   - Not done: the NTLM locals' wiping beyond the session key's.
+
+**Code review 3 (independent reviewer, the committed branch, 2027-01-01):** 1 blocker, 6 should-fix items, 8 nits.
+- **Blocker:** the boot test looked for the proxies' words in the machine's log; they are in the proxies' own logs. Fixed, and the quiet proxy is checked too.
+- **Should-fix:**
+  - The serve loop held a changing request's answer while it served up to 32 others (`holds_changes`'s default): smbfs says false now.
+  - Each Store call had its own 8 s: now one budget per client request, set at its first call and cleared in `between`.
+  - A budget spent before an exchange began took the mount down: now TimedOut, the session up.
+  - Stamps with this service's own time could hide other clients' changes: now kept only while smbfs holds the file open and while later than the server's.
+  - The boot test did not check the listings, the second `smb list` or the last `ls /mnt/smb`: it does now.
+  - Unit tests for the new rules (symbolic links, the session ended, the budget, the link closed, names left out): `what_ends_a_session_and_what_does_not`. A sign-only session against a real server stays Not done (Samba always encrypts).
+- **Nits:**
+  - A sync PENDING reply is refused.
+  - An unsigned "session deleted" takes the mount down with that reason.
+  - The handle cache compares paths without ASCII case.
+  - `sync` has one budget across shares.
+  - `touched` is recorded only after a rename succeeded.
+  - The design's leftovers (the timer line, the refused-body paragraph, kept passwords) are fixed.
+  - Not done: APPEND writes at the size last known to this service, so another client's appends in between can be overwritten (MS-SMB2's offset of all ones was not used); the skip of a test without smbd shows as SKIPPED in its output only.

@@ -286,6 +286,11 @@ enum Lie {
     BadMic,
     /// The last SESSION_SETUP reply unsigned.
     UnsignedSetup,
+    /// The nth reply this status (an ERROR body), signed or sealed as
+    /// the session is.
+    Answer(usize, u32),
+    /// The nth reply answered that many ms late (the clock moved on).
+    Late(usize, u64),
 }
 
 struct Fake {
@@ -304,6 +309,8 @@ struct Fake {
     signer: Option<Signer>,
     sealer: Option<Sealer>,
     now: u64,
+    /// Whether the client closed the connection (`Link::close`).
+    closed_by_client: bool,
     seed: u64,
     files: Vec<(String, Vec<u8>)>,
     opened: Vec<String>,
@@ -327,6 +334,7 @@ impl Fake {
             signer: None,
             sealer: None,
             now: 0,
+            closed_by_client: false,
             seed: 7,
             files: vec![("hello.txt".into(), b"hello, world\n".to_vec()), ("big.bin".into(), (0..200_000u32).map(|i| (i * 31 % 251) as u8).collect())],
             opened: Vec::new(),
@@ -736,6 +744,23 @@ impl Link for Fake {
                     }
                     continue;
                 }
+                Lie::Answer(m, code) if m == n => {
+                    let request = Header::decode(&{
+                        let mut r = message.clone();
+                        r[16] |= 1;
+                        r
+                    })
+                    .unwrap();
+                    let mut reply = Vec::new();
+                    Fake::reply_header(&request, code, 8).encode(&mut reply);
+                    reply.extend_from_slice(&Fake::error_body());
+                    if let Some(out) = self.frame(reply, true, n) {
+                        self.outbox.extend(wire::frame_prefix(out.len()));
+                        self.outbox.extend(out);
+                    }
+                    continue;
+                }
+                Lie::Late(m, ms) if m == n => self.now += ms,
                 _ => {}
             }
             let (reply, sign) = self.answer(&message);
@@ -765,6 +790,10 @@ impl Link for Fake {
     fn now(&mut self) -> u64 {
         self.now += 1;
         self.now
+    }
+
+    fn close(&mut self) {
+        self.closed_by_client = true;
     }
 
     fn random(&mut self, out: &mut [u8]) {
@@ -1070,4 +1099,47 @@ fn a_real_server() {
         assert!(session.server_encrypts && session.encrypted());
         session.end();
     }
+}
+
+/// review round 3's tests: what takes a session down, and what does not.
+#[test]
+fn what_ends_a_session_and_what_does_not() {
+    // A symbolic link or DFS referral: that request's answer; the
+    // session goes on.
+    for code in [status::STOPPED_ON_SYMLINK, status::PATH_NOT_COVERED] {
+        let mut session = Session::connect(Fake::new("secret", Lie::Answer(4, code)), &options("secret")).unwrap();
+        assert!(matches!(session.open("hello.txt", wire::access::READ_DATA, wire::FILE_OPEN, 0), Err(Error::Status(c)) if c == code));
+        assert!(session.down().is_none());
+        session.echo().unwrap();
+    }
+    // The server ending the session: down, said so, the link closed.
+    for code in [status::NETWORK_SESSION_EXPIRED, status::USER_SESSION_DELETED, status::NETWORK_NAME_DELETED] {
+        let mut session = Session::connect(Fake::new("secret", Lie::Answer(4, code)), &options("secret")).unwrap();
+        assert!(session.open("hello.txt", wire::access::READ_DATA, wire::FILE_OPEN, 0).is_err());
+        assert_eq!(session.down(), Some("the server ended the session"));
+        assert!(session.link().closed_by_client);
+        assert!(matches!(session.echo(), Err(Error::Down("the server ended the session"))));
+    }
+    // A request's budget spent: the next exchange is refused (TimedOut),
+    // but the stream is in step, so the session stays up.
+    let mut session = Session::connect(Fake::new("secret", Lie::Late(4, 5000)), &options("secret")).unwrap();
+    session.limit(1000);
+    let _ = session.open("hello.txt", wire::access::READ_DATA, wire::FILE_OPEN, 0);
+    assert!(matches!(session.echo(), Err(Error::TimedOut)));
+    assert!(session.down().is_none() && !session.link().closed_by_client);
+    session.unlimit();
+    session.echo().unwrap();
+    // A silent server: down, and the link closed.
+    let mut session = Session::connect(Fake::new("secret", Lie::Silent(4)), &options("secret")).unwrap();
+    assert!(session.echo().is_err());
+    assert!(session.link().closed_by_client);
+    // Names this client does not take are left out and counted.
+    let mut session = Session::connect(Fake::new("secret", Lie::None), &options("secret")).unwrap();
+    session.link().files.push(("bad:name".into(), b"x".to_vec()));
+    session.link().files.push(("also\u{9b}bad".into(), b"x".to_vec()));
+    let (root, _) = session.open("", wire::access::LIST_DIRECTORY, wire::FILE_OPEN, wire::FILE_DIRECTORY_FILE).unwrap();
+    let listed = session.list(&root).unwrap();
+    assert!(listed.iter().all(|entry| entry.name != "bad:name") && listed.iter().any(|entry| entry.name == "hello.txt"));
+    assert_eq!(session.skipped, 2);
+    assert!(session.down().is_none());
 }

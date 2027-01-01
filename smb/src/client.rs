@@ -338,13 +338,20 @@ impl<L: Link> Session<L> {
     /// `ms` in all: one deadline for the caller's whole request, however
     /// many exchanges it takes (a file service's request must be answered
     /// before its client gives up, and the loop serves others). An
-    /// exchange that runs out of it takes the session down.
+    /// exchange cut short by it takes the session down (its reply may
+    /// still come); one not yet begun is refused with TimedOut, and the
+    /// session stays up.
     pub fn limit(&mut self, ms: u64) {
         self.budget = self.link.now().saturating_add(ms);
     }
 
     pub fn unlimit(&mut self) {
         self.budget = u64::MAX;
+    }
+
+    /// Whether a `limit` is set.
+    pub fn limited(&self) -> bool {
+        self.budget != u64::MAX
     }
 
     /// Down, for `why`: the keys wiped and the connection closed.
@@ -414,8 +421,10 @@ impl<L: Link> Session<L> {
             return Err(Error::Down(why));
         }
         let started = self.link.now();
+        // The caller's request has used its time: this exchange is not
+        // begun. Nothing is in flight, so the session stays in step and
+        // up - a slow but working server is not lost for one long listing.
         if started >= self.budget {
-            self.go_down("the server did not answer in time");
             return Err(Error::TimedOut);
         }
         let result = self.exchange(command, &frame, keyed, started.saturating_add(wait).min(self.budget));
@@ -473,7 +482,13 @@ impl<L: Link> Session<L> {
             if header.command != command {
                 return Err(Error::Malformed("a reply to another command"));
             }
-            if header.status == status::PENDING && header.flags & flags::ASYNC_COMMAND != 0 {
+            if header.status == status::PENDING && header.flags & flags::ASYNC_COMMAND == 0 {
+                // An interim reply is async (MS-SMB2 3.3.4.2): a sync one
+                // would be taken as final, and the real reply, later, put
+                // the next exchange out of step.
+                return Err(Error::Malformed("a PENDING reply that is not async"));
+            }
+            if header.status == status::PENDING {
                 interim += 1;
                 if interim > INTERIM_MAX {
                     return Err(Error::Malformed("interim replies without end"));
@@ -482,6 +497,12 @@ impl<L: Link> Session<L> {
                 interim_credits += credits;
                 self.credits = (self.credits + credits).min(CREDITS_MAX);
                 continue;
+            }
+            // The server ended the session: it often says so plain (the
+            // keys are gone on its side). Nothing of such a reply is
+            // believed; the session is down either way, and this is why.
+            if keyed && !sealed && header.flags & flags::SIGNED == 0 && matches!(header.status, status::USER_SESSION_DELETED | status::NETWORK_SESSION_EXPIRED) {
+                return Err(Error::Down("the server ended the session"));
             }
             if keyed {
                 if self.encrypt {

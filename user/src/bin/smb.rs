@@ -224,7 +224,8 @@ fn main() -> i64 {
         return 1;
     };
     let mut request = [0u8; 256];
-    match words.get(1..).unwrap_or(&[]) {
+    // (The arguments, without the program's name: wifi's way.)
+    match &words[..] {
         ["mount", share, rest @ ..] => mount(service, share, rest),
         ["unmount", name] => match (Unmount { name }).encode(&mut request) {
             // The tree and session ended politely: a few seconds at most.

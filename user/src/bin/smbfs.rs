@@ -220,8 +220,14 @@ fn parent_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
+/// Whether two paths in a share name the same file: SMB servers fold
+/// case (ASCII's at least), so the handle cache and `let_go` do too.
+fn same(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
 fn under(path: &str, top: &str) -> bool {
-    top.is_empty() || path == top || (path.starts_with(top) && path.as_bytes().get(top.len()) == Some(&b'/'))
+    top.is_empty() || same(path, top) || (path.len() > top.len() && path.is_char_boundary(top.len()) && same(&path[..top.len()], top) && path.as_bytes()[top.len()] == b'/')
 }
 
 impl Share {
@@ -238,9 +244,22 @@ impl Share {
         self.touched.push((path.to_string(), now));
     }
 
-    fn stamp_of(&self, path: &str, info: &Info) -> u64 {
-        let own = self.touched.iter().find(|(p, _)| p == path).map_or(0, |(_, at)| *at);
-        info.last_write.max(info.change).max(own)
+    /// The stamp: the server's, or this service's own change if that is
+    /// later - only while it is (the server caught up: the entry goes)
+    /// and while this service still holds the file open (closed, the
+    /// server's LastWriteTime is the truth, and a clock of ours ahead of
+    /// the server's must not hide other clients' changes).
+    fn stamp_of(&mut self, path: &str, info: &Info) -> u64 {
+        let server = info.last_write.max(info.change);
+        let held = self.held.iter().any(|held| same(&held.path, path));
+        match self.touched.iter().position(|(p, _)| same(p, path)) {
+            Some(n) if held && self.touched[n].1 > server => self.touched[n].1,
+            Some(n) => {
+                self.touched.remove(n);
+                server
+            }
+            None => server,
+        }
     }
 
     fn check(&self) -> Result<(), Status> {
@@ -294,11 +313,11 @@ impl Share {
     /// then if it is not there).
     fn handle(&mut self, path: &str, write: bool) -> Result<usize, smb::Error> {
         let now = taaj::ticks();
-        if let Some(n) = self.held.iter().position(|held| held.path == path && (held.writable || !write)) {
+        if let Some(n) = self.held.iter().position(|held| same(&held.path, path) && (held.writable || !write)) {
             self.held[n].used = now;
             return Ok(n);
         }
-        if let Some(n) = self.held.iter().position(|held| held.path == path) {
+        if let Some(n) = self.held.iter().position(|held| same(&held.path, path)) {
             let held = self.held.swap_remove(n);
             let _ = self.session.close(&held.id);
         }
@@ -442,7 +461,12 @@ impl Shares {
         match self.place(path)? {
             Place::In(n, inside) => {
                 let share = &mut self.shares[n];
-                share.session.limit(REQUEST_MS);
+                // One budget for the client's whole request, however many
+                // Store calls it makes (stat then read, say): set at the
+                // first, cleared between requests (`Admin::between`).
+                if !share.session.limited() {
+                    share.session.limit(REQUEST_MS);
+                }
                 share.expire();
                 Ok((share, inside))
             }
@@ -450,9 +474,12 @@ impl Shares {
         }
     }
 
-    fn stamp_in(&self, path: &str, info: &Info) -> u64 {
+    fn stamp_in(&mut self, path: &str, info: &Info) -> u64 {
         match self.place(path) {
-            Ok(Place::In(n, inside)) => self.shares[n].stamp_of(inside, info),
+            Ok(Place::In(n, inside)) => {
+                let inside = inside.to_string();
+                self.shares[n].stamp_of(&inside, info)
+            }
             _ => info.last_write.max(info.change),
         }
     }
@@ -470,6 +497,13 @@ impl Shares {
 }
 
 impl Store for Shares {
+    /// Nothing to commit: each request is answered as soon as it is done,
+    /// never held back while the loop serves the others waiting (each up
+    /// to 8 s) to share a commit - that would put a client past its 10 s.
+    fn holds_changes(&self) -> bool {
+        false
+    }
+
     fn list(&mut self, directory: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> {
         match self.place(directory)? {
             Place::Root => {
@@ -611,21 +645,26 @@ impl Store for Shares {
             return Err(Status::ReadOnly);
         }
         let share = &mut self.shares[from_mount];
-        share.session.limit(REQUEST_MS);
+        if !share.session.limited() {
+            share.session.limit(REQUEST_MS);
+        }
         share.expire();
         share.let_go(from_in);
         share.let_go(to_in);
         let (id, _) = share.session.open(from_in, access::DELETE | access::READ_ATTRIBUTES, wire::FILE_OPEN, 0).map_err(|e| status_of(&e))?;
         let renamed = share.session.rename(&id, to_in);
         let _ = share.session.close(&id);
+        renamed.map_err(|e| status_of(&e))?;
         share.touched(to_in);
-        renamed.map_err(|e| status_of(&e))
+        Ok(())
     }
 
     fn sync(&mut self) -> Result<(), Status> {
         let mut result = Ok(());
+        // One request's time across every share, not 8 s each.
+        let up = self.shares.iter().filter(|share| share.session.down().is_none()).count().max(1) as u64;
         for share in self.shares.iter_mut().filter(|share| share.session.down().is_none()) {
-            share.session.limit(REQUEST_MS);
+            share.session.limit(REQUEST_MS / up);
             let ids: Vec<FileId> = share.held.iter().filter(|held| held.writable).map(|held| held.id).collect();
             for id in ids {
                 if let Err(error) = share.session.flush(&id) {
@@ -835,6 +874,9 @@ impl serve::Extra<Shares> for Admin {
     /// it answers DiskError from now on, until it is unmounted.
     fn between(&mut self, shares: &mut Shares) {
         for share in &mut shares.shares {
+            // The requests just served are answered: the next one has its
+            // own 8 s.
+            share.session.unlimit();
             if let (Some(why), false) = (share.session.down(), share.said_down) {
                 share.said_down = true;
                 share.held.clear();
