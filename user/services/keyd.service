@@ -43,6 +43,12 @@ grant keyring.wifi.in receive
 # - each increment asked again for up to 5.55 s while the TPM throttles
 # it - and between seals and unseals, answering no request meanwhile.
 grant keyd.ping.rx receive
+# The wireguard service's tunnels' keys (wireguard-1): handle 11. A kept
+# sealing key named wireguard.* opened or made, its use sealing and
+# unsealing alone, and the wait for the ring - for the wireguard
+# service, which seals each tunnel's private and preshared keys with
+# wireguard.keys and holds no other key.
+grant keyring.wireguard.in receive
 serves keyring keyring.out send
 serves keyring.admin keyring.admin.out send
 serves keyring.volumes keyring.volumes.out send
@@ -50,6 +56,7 @@ serves keyring.host keyring.host.out send
 serves keyring.bluetooth keyring.bluetooth.out send
 serves keyring.kernels keyring.kernels.out send
 serves keyring.wifi keyring.wifi.out send
+serves keyring.wireguard keyring.wireguard.out send
 # The longer patience: an unlock makes the master key with Argon2id (8
 # MiB, 3 passes), seconds on an emulated CPU, and answers nothing else
 # meanwhile.

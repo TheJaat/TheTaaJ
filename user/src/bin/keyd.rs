@@ -197,6 +197,9 @@ const WIFI: u64 = u64::MAX - 8;
 /// init's pings (fifth review of j102-kernel-1), on keyd.ping.rx: named
 /// before SESSION_BIT is asked for too. After keyring.wifi's (k218-wifi-1).
 const PINGS: u64 = u64::MAX - 9;
+/// keyring.wireguard's (wireguard-1), named before SESSION_BIT is asked
+/// for too.
+const WIREGUARD: u64 = u64::MAX - 10;
 /// How long a host key's signature is remembered for Fresh (keyhost-1,
 /// T4): 2 minutes, twice sshd's LOGIN_GRACE (a minute from the key
 /// exchange to the log-in), so a slow but real log-in is not refused.
@@ -398,6 +401,9 @@ enum Scope {
     /// keyring.wifi (k218-wifi-1): the system ring's `wifi.*` sealing
     /// keys, for wlan's kept networks alone.
     Wifi,
+    /// keyring.wireguard (wireguard-1): the system ring's `wireguard.*`
+    /// sealing keys, for the wireguard service's tunnels' keys alone.
+    Wireguard,
 }
 
 /// A user's ring (users-4) and what keyd keeps for it: how many session
@@ -445,6 +451,9 @@ struct Key {
     /// Opened or made on keyring.wifi (k218-wifi-1): the same as
     /// `bluetooth_only` (keyring's `wifi_key_refuses`).
     wifi_only: bool,
+    /// Opened or made on keyring.wireguard (wireguard-1): the same as
+    /// `bluetooth_only` (keyring's `wireguard_key_refuses`).
+    wireguard_only: bool,
     /// A kernel signing key (kernel-keyring-1): kept in the system ring by
     /// a `kernel.` name (keyring::signs_memory), opened or made on
     /// keyring.admin. Only such a key takes SignMemory.
@@ -645,7 +654,7 @@ impl Keyd {
     /// `scope` marks it: a key had on a narrow channel does there alone
     /// what that channel's keys do.
     fn add(&mut self, channel: Handle, kind: Kind, secret: Secret, origin: Origin, scope: Scope) -> Result<(), &'static str> {
-        let (volume_only, host_only, bluetooth_only, wifi_only) = (scope == Scope::Volumes, scope == Scope::Host, scope == Scope::Bluetooth, scope == Scope::Wifi);
+        let (volume_only, host_only, bluetooth_only, wifi_only, wireguard_only) = (scope == Scope::Volumes, scope == Scope::Host, scope == Scope::Bluetooth, scope == Scope::Wifi, scope == Scope::Wireguard);
         if origin == Origin::Moment && self.keys.iter().flatten().filter(|key| key.origin == Origin::Moment).count() >= MOMENT_MAX {
             let _ = taaj::close(channel);
             return Err("keyd holds as many keys for the moment as it may");
@@ -668,7 +677,7 @@ impl Keyd {
             let _ = taaj::close(channel);
             return Err("keyd cannot listen to another key's channel");
         }
-        self.keys[index] = Some(Key { channel, kind, secret, origin, generation, volume_only, host_only, bluetooth_only, wifi_only, memory_signer: false });
+        self.keys[index] = Some(Key { channel, kind, secret, origin, generation, volume_only, host_only, bluetooth_only, wifi_only, wireguard_only, memory_signer: false });
         Ok(())
     }
 
@@ -1032,6 +1041,18 @@ impl Keyd {
                 return false;
             }
         }
+        // keyring.wireguard (wireguard-1): the same, for a tunnel's key -
+        // a sealing key named wireguard.* (keyring's `wireguard_refuses`).
+        if scope == Scope::Wireguard {
+            if let Some(why) = keyring::wireguard_refuses(message) {
+                reply.push(REFUSED);
+                reply.extend_from_slice(why);
+                if let Some(channel) = key_channel {
+                    let _ = taaj::close(channel);
+                }
+                return false;
+            }
+        }
         match protocol::Request::decode(message) {
             Some(protocol::Request::Ping(_)) => reply.push(OK),
             Some(protocol::Request::Version(_)) => {
@@ -1128,7 +1149,7 @@ impl Keyd {
                 // signing key (k218-eap-1): Ed25519 or, since version 15
                 // (k218-eap-2), P-256.
                 let host = scope == Scope::Host;
-                let bluetooth = scope == Scope::Bluetooth || scope == Scope::Wifi;
+                let bluetooth = scope == Scope::Bluetooth || scope == Scope::Wifi || scope == Scope::Wireguard;
                 let wifi_signer = scope == Scope::Wifi && name.starts_with(keyring::WIFI_EAP_PREFIX);
                 let opened = opened.and_then(|(kind, secret, origin)| {
                     if wifi_signer && !keyring::wifi_signs(kind) || !wifi_signer && (((volumes || bluetooth) && kind != Kind::Seal) || (host && !keyring::host_key_allowed(name, kind))) {
@@ -1365,6 +1386,7 @@ impl Keyd {
                     Scope::Bluetooth => b"not a request on keyring.bluetooth",
                     Scope::Kernels => b"not a request on keyring.kernels",
                     Scope::Wifi => b"not a request on keyring.wifi",
+                    Scope::Wireguard => b"not a request on keyring.wireguard",
                 });
             }
             None => reply.push(REFUSED),
@@ -2413,7 +2435,7 @@ impl Keyd {
     /// A request on the channel of the key in slot `index`.
     fn use_key(&mut self, index: usize, message: &[u8], handles: &[Handle], reply: &mut Vec<u8>) {
         let Some(key) = self.keys[index].as_ref() else { return };
-        let (kind, origin, host_only, bluetooth_only, wifi_only) = (key.kind, key.origin, key.host_only, key.bluetooth_only, key.wifi_only);
+        let (kind, origin, host_only, bluetooth_only, wifi_only, wireguard_only) = (key.kind, key.origin, key.host_only, key.bluetooth_only, key.wifi_only, key.wireguard_only);
         let new_channel = handles.get(1).copied();
         // Opened on keyring.volumes (k184-rest-1): Unseal with a volume's
         // AAD, and Describe; nothing else, so mnt cannot open what else
@@ -2451,6 +2473,18 @@ impl Keyd {
         }
         if bluetooth_only {
             if let Some(why) = keyring::bluetooth_key_refuses(message) {
+                reply.push(REFUSED);
+                reply.extend_from_slice(why);
+                if let Some(channel) = new_channel {
+                    let _ = taaj::close(channel);
+                }
+                return;
+            }
+        }
+        // Had on keyring.wireguard (wireguard-1): Seal, Unseal and
+        // Describe, as on keyring.bluetooth.
+        if wireguard_only {
+            if let Some(why) = keyring::wireguard_key_refuses(message) {
                 reply.push(REFUSED);
                 reply.extend_from_slice(why);
                 if let Some(channel) = new_channel {
@@ -2523,7 +2557,7 @@ impl Keyd {
             Some(protocol::Request::SignBlock(protocol::SignBlock { context, digest })) if matches!(kind, Kind::Sign | Kind::SignHybrid) => {
                 keyring::sign_block::<Chosen>(&key.secret, kind, context.as_bytes(), digest, &mut TaajRandom)
             }
-            Some(protocol::Request::Describe(_)) if bluetooth_only || wifi_only => Ok([kind as u8].to_vec()),
+            Some(protocol::Request::Describe(_)) if bluetooth_only || wifi_only || wireguard_only => Ok([kind as u8].to_vec()),
             Some(protocol::Request::Describe(_)) => Ok([kind as u8, (origin != Origin::Moment) as u8].to_vec()),
             Some(protocol::Request::Derive(protocol::Derive { kind: wanted, context })) if kind == Kind::Derive && new_channel.is_some() => {
                 let derived = Kind::from_u8(wanted)
@@ -2693,6 +2727,12 @@ fn main() -> i64 {
     if let Some(channel) = wifi {
         keyd.bind(channel, WIFI);
     }
+    // keyring.wireguard (wireguard-1): handle 11, if keyd.service grants
+    // it (10 is init's pings).
+    let wireguard = taaj::startup_handle(11);
+    if let Some(channel) = wireguard {
+        keyd.bind(channel, WIREGUARD);
+    }
     let there = keyd.disk.read(keyring::RING_FILE).map(|ring| ring.is_some());
     // The TPM's copy (k182-3): tpmd asked for random bytes, the answer not
     // waited for - with no TPM nothing ever answers - and the copy
@@ -2771,7 +2811,7 @@ fn main() -> i64 {
                 continue;
             }
             let slot = (which & ((1 << INDEX_BITS) - 1)) as usize;
-            let session = which != REQUESTS && which != ADMIN && which != HIBERNATE && which != VOLUMES && which != HOST && which != BLUETOOTH && which != KERNELS && which != WIFI && which & SESSION_BIT != 0;
+            let session = which != REQUESTS && which != ADMIN && which != HIBERNATE && which != VOLUMES && which != HOST && which != BLUETOOTH && which != KERNELS && which != WIFI && which != WIREGUARD && which & SESSION_BIT != 0;
             let (channel, scope) = match which {
                 REQUESTS => (requests, Scope::Plain),
                 ADMIN => (admin, Scope::Admin),
@@ -2797,6 +2837,10 @@ fn main() -> i64 {
                 },
                 WIFI => match wifi {
                     Some(channel) => (channel, Scope::Wifi),
+                    None => continue,
+                },
+                WIREGUARD => match wireguard {
+                    Some(channel) => (channel, Scope::Wireguard),
                     None => continue,
                 },
                 // A user's session channel (users-4), if still the one.
@@ -2825,14 +2869,14 @@ fn main() -> i64 {
                 // keyring.volumes: every sender gone (init's and its
                 // clients'), it is not listened to again. Any other error
                 // is the request's, retried below as the others' are.
-                Err(taaj::Error::PeerClosed) if which == VOLUMES || which == HOST || which == BLUETOOTH || which == KERNELS || which == WIFI => continue,
+                Err(taaj::Error::PeerClosed) if which == VOLUMES || which == HOST || which == BLUETOOTH || which == KERNELS || which == WIFI || which == WIREGUARD => continue,
                 // A session's holder let go (it ended): the user's ring
                 // locked if it was their last.
                 Err(_) if session => {
                     keyd.drop_session(slot);
                     continue;
                 }
-                Err(_) if which != REQUESTS && which != ADMIN && which != VOLUMES && which != HOST && which != BLUETOOTH && which != KERNELS && which != WIFI => {
+                Err(_) if which != REQUESTS && which != ADMIN && which != VOLUMES && which != HOST && which != BLUETOOTH && which != KERNELS && which != WIFI && which != WIREGUARD => {
                     keyd.drop_key(slot);
                     continue;
                 }
@@ -2852,6 +2896,7 @@ fn main() -> i64 {
                             BLUETOOTH => "keyring.bluetooth",
                             KERNELS => "keyring.kernels",
                             WIFI => "keyring.wifi",
+                            WIREGUARD => "keyring.wireguard",
                             _ => "keyring",
                         };
                         println!("[keyd] a request on {on} could not be received: {error:?}");
@@ -2865,7 +2910,7 @@ fn main() -> i64 {
             let mut answer = handles[..given].first().copied();
             if answer.is_some() {
                 match which {
-                    _ if which == REQUESTS || which == ADMIN || which == VOLUMES || which == HOST || which == BLUETOOTH || which == KERNELS || which == WIFI || session => {
+                    _ if which == REQUESTS || which == ADMIN || which == VOLUMES || which == HOST || which == BLUETOOTH || which == KERNELS || which == WIFI || which == WIREGUARD || session => {
                         // Kept to be answered later (WaitUnlocked).
                         if keyd.request(scope, &message[..length], &handles[..given], &mut reply) {
                             answer = None;
@@ -2894,7 +2939,7 @@ fn main() -> i64 {
             crypto::ct::wipe(&mut reply);
             // The request channels and a key still held: listen again.
             match which {
-                REQUESTS | ADMIN | HIBERNATE | VOLUMES | HOST | BLUETOOTH | KERNELS | WIFI => keyd.bind(channel, which),
+                REQUESTS | ADMIN | HIBERNATE | VOLUMES | HOST | BLUETOOTH | KERNELS | WIFI | WIREGUARD => keyd.bind(channel, which),
                 _ if session => {
                     if keyd.sessions.get(slot).and_then(Option::as_ref).is_some_and(|held| SESSION_BIT | port_key(slot, held.generation) == which) {
                         keyd.bind(channel, which);

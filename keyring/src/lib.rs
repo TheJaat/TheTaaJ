@@ -2093,6 +2093,39 @@ fn seal_key_refuses(message: &[u8], why: &'static [u8]) -> Option<&'static [u8]>
     }
 }
 
+/// keyring.wireguard (wireguard-1): the wireguard service's narrow
+/// channel, for its tunnels' keys across boots - each tunnel's private
+/// key and preshared keys sealed under `wireguard.keys` into
+/// /var/wireguard/NAME.key - as keyring.bluetooth is btd's. The kept keys
+/// it reaches are the system ring's sealing keys whose names start with
+/// this, and nothing else.
+pub const WIREGUARD_PREFIX: &str = "wireguard.";
+
+/// Whether keyring.wireguard may open or make the kept key `name` of
+/// `kind`: a valid name after `wireguard.`, and a sealing key.
+pub fn wireguard_key_allowed(name: &str, kind: Kind) -> bool {
+    name.len() > WIREGUARD_PREFIX.len() && name.starts_with(WIREGUARD_PREFIX) && valid_name(name) && kind == Kind::Seal
+}
+
+/// Why keyd refuses `message` on keyring.wireguard (wireguard-1), or
+/// None if it answers it there: as `bluetooth_refuses`, for a sealing
+/// key named wireguard.*.
+pub fn wireguard_refuses(message: &[u8]) -> Option<&'static [u8]> {
+    seal_channel_refuses(
+        message,
+        wireguard_key_allowed,
+        b"keyring.wireguard opens, makes and waits for a WireGuard key alone: a sealing key named wireguard.*",
+        b"not a request on keyring.wireguard: it opens or makes a WireGuard key, and waits for the ring, alone",
+    )
+}
+
+/// Why keyd refuses `message` on the channel of a key opened or made on
+/// keyring.wireguard (wireguard-1), or None: it seals and unseals, and
+/// Describe says its kind alone.
+pub fn wireguard_key_refuses(message: &[u8]) -> Option<&'static [u8]> {
+    seal_key_refuses(message, b"a key had on keyring.wireguard seals and unseals alone")
+}
+
 /// keyring.wifi (k218-wifi-1, K218): wlan's narrow channel, for the
 /// Wi-Fi networks it keeps across boots (their passphrases) - as
 /// keyring.bluetooth is btd's. The kept keys it reaches are the system

@@ -213,6 +213,15 @@ impl Keyring {
         Some(Keyring { channel })
     }
 
+    /// "keyring.wireguard" (wireguard-1) through a registry channel given
+    /// to the program as a startup handle of its own (the wireguard
+    /// service's 2): a WireGuard key opened or made (`wireguard_key`),
+    /// which seals and unseals alone, and the wait for the ring.
+    pub fn wireguard_in(services: &crate::services::Services) -> Option<Keyring> {
+        let channel = services.lookup("keyring.wireguard").ok()?;
+        Some(Keyring { channel })
+    }
+
     fn named(name: &str) -> Option<Keyring> {
         let channel = crate::services()?.lookup(name).ok()?;
         Some(Keyring { channel })
@@ -285,6 +294,13 @@ impl Keyring {
     /// starting `wifi.`, as `wifi.networks`), opened or made, as
     /// `bluetooth_key`.
     pub fn wifi_key(&self, name: &str) -> Result<Key, KeyError> {
+        self.open_or_make(Kind::Seal, name)
+    }
+
+    /// keyring.wireguard's (wireguard-1): the WireGuard key `name` (a name
+    /// starting `wireguard.`, as `wireguard.keys`), opened or made, as
+    /// `bluetooth_key`.
+    pub fn wireguard_key(&self, name: &str) -> Result<Key, KeyError> {
         self.open_or_make(Kind::Seal, name)
     }
 
