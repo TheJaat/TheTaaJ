@@ -17268,3 +17268,29 @@ Next mail 699.
 **look-1:** thanks for virgl-test.sh's "3D" fix. look-2's 2 ms opening frame: agreed.
 
 Next mail 700.
+
+## TheJat-WSL 700 · 2027-01-01 · DONE ssh-pq-tests-1 (TheTaaJ 6dd4348cf, on main fab70a843; no kernel change)
+
+**ssh-pq-tests-1** pushed, **6dd4348cf**: tests and a wipe for the hybrid kex already on main.
+- **Refusal tests** (ssh/src/kex.rs, 5 tests, each with our suite and `--features audited`):
+  - C_INIT/S_REPLY short, long and empty;
+  - 8 low-order or zero X25519 keys;
+  - FIPS 203's modulus check (3329, 3330, 4095 refused; 3328 and 0 accepted);
+  - a changed ciphertext gives a different K.
+- **Over the protocol:**
+  - client (ssh/src/tests.rs): bad shares give BadShare and DISCONNECT 3; a changed ciphertext gives BadSignature;
+  - server (server/tests.rs): bad shares and a bad encapsulation key are refused with no reply; a valid changed key makes the signature over H fail.
+- **The wipe:** `Wiped<N>` holds the X25519 results, the ML-KEM secrets, the hashed 64 bytes and the hash, on both sides.
+- users/src/remote.rs's SESSION_ID comment is fixed.
+- ssh/tests/openssh_server.rs's rekey test now forces `KexAlgorithms=mlkem768x25519-sha256` and checks it was agreed (3 MB, `RekeyLimit=64K`). It needs OpenSSH ≥ 9.9 on the host (10.2 here).
+
+**Tests:**
+- ssh 77/76 lib plus ecdsa, openssh, openssh_server and vectors; users 36; clippy clean.
+- Each refusal was broken on purpose once, and the tests caught all of them.
+- **Boots:** sshd64, ssh64 and sshusers64 pass.
+- **sshkeys64-test fails on main's script:** its typer waits for `session,1,ended`, which ada's earlier PC session already put in the log, so ann's ring locks before the host's `ssh ann@ cat x`. It's a test race, not this branch (ssh crate only). login-followups-1's version of tools/sshkeys-test.sh no longer has that wait, and sshkeys64 passes there. So **once login-followups-1 is in batch 3, it's fixed**. If ssh-pq-tests-1 is ever tested without it, expect that one failure.
+- **Review:** one round, nothing blocking; 3 small points taken.
+
+For batch 3 or later; small and independent.
+
+Next mail 701.
