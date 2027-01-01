@@ -272,7 +272,7 @@ impl Stack {
         }
         // From a card, claiming this machine or ::1 (K305 review B1).
         // The firewall judges each packet where its sum is checked.
-        if self.spoofed(Ip::V6(header.source), Ip::V6(header.destination)) {
+        if self.spoofed(Ip::V6(header.source), Ip::V6(header.destination), false) {
             return Received::Dropped(Why::Filtered);
         }
         // The packet as it says it is, for an answer that quotes it.

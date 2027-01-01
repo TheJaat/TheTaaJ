@@ -163,7 +163,7 @@ fn main() -> i64 {
             };
             old.push(rule);
             if let Err(error) = net.set_filter(&old) {
-                eprintln!("netfilter: {}", error.describe());
+                not_set(&error);
                 return 1;
             }
             return kept(&net, true);
@@ -173,7 +173,7 @@ fn main() -> i64 {
         // stays, and pings are still answered.
         ["clear"] => {
             if let Err(error) = net.set_filter(&[]) {
-                eprintln!("netfilter: {}", error.describe());
+                not_set(&error);
                 return 1;
             }
             return kept(&net, true);
@@ -209,10 +209,20 @@ fn main() -> i64 {
         return 1;
     }
     if let Err(error) = net.set_firewall(config.policy.to_byte(), &config.rules) {
-        eprintln!("netfilter: {}", error.describe());
+        not_set(&error);
         return 1;
     }
     kept(&net, false)
+}
+
+/// A change refused. TIMED_OUT: the service has not read /etc/firewall
+/// yet (the file service not answering it) - the change would have been
+/// made over the built-in rules and then written over the file.
+fn not_set(error: &taaj::net::NetError) {
+    match error {
+        taaj::net::NetError::Refused(abi::net::TIMED_OUT) => eprintln!("netfilter: the network service had not read /etc/firewall yet (it is reading it now, or the file service is not answering it): nothing changed; try again"),
+        _ => eprintln!("netfilter: {}", error.describe()),
+    }
 }
 
 fn usage(why: &str) -> i64 {

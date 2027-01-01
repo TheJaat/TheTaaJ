@@ -586,6 +586,13 @@ struct Slot {
     /// Made from here (`tcp_connect`), not accepted: its port is the one
     /// a new connection could take again (`Shard::time_wait_apart`).
     from_here: bool,
+    /// Its firewall flow told that it is over (K305, `Firewall::ended`):
+    /// once, when the connection closed - not only when the slot is
+    /// freed, which waits for its program to let go (the sixth code
+    /// review: a RST the firewall could not take as exact, the peer's
+    /// data and its RST in one batch, left the flow established for as
+    /// long as the program kept the socket).
+    ended: bool,
 }
 
 /// What every connection reads and few things change (K203's split):
@@ -2267,10 +2274,11 @@ impl Stack {
             // For a shard another thread serves (K203 step 3): onto its
             // queue, whole - it is parsed again there, its sum checked
             // on that thread. Dropped if the queue is full, as a card
-            // drops what it has no room for.
+            // drops what it has no room for. With its origin (`own`, not
+            // `receiving_own`, reset above - the second code review).
             let mut copy = self.common.looped.buffer(s);
             copy.extend_from_slice(frame);
-            if !self.pass(s, Item::Frame { on, frame: copy, checked, looped: false, own: self.receiving_own }, wire) {
+            if !self.pass(s, Item::Frame { on, frame: copy, checked, looped: false, own }, wire) {
                 self.counters.undelivered += 1;
             }
             return Received::Handled;
@@ -2345,8 +2353,14 @@ impl Stack {
         if header.source == Ipv4::BROADCAST || header.source.0[0] >= 224 {
             return Received::Dropped(Why::Malformed);
         }
-        // From a card, claiming this machine or loopback (K305 review B1).
-        if self.spoofed(Ip::V4(header.source), Ip::V4(header.destination)) {
+        // From a card, claiming this machine or loopback (K305 review B1)
+        // - but for an ICMP error from 127/8: QEMU's own network sends
+        // "port unreachable" from 127.0.0.1 when the host's port is
+        // closed (found by ip64-test). Such an error (the kinds
+        // `firewall::is_error` reads) is judged as any card's, let in only
+        // if it quotes a flow of this machine's (`judge_icmp`).
+        let icmp_error = header.protocol == ipv4::PROTOCOL_ICMP && !header.fragment && matches!(payload.first(), Some(3 | 11 | 12));
+        if self.spoofed(Ip::V4(header.source), Ip::V4(header.destination), icmp_error) {
             return Received::Dropped(Why::Filtered);
         }
         if header.fragment {
@@ -3194,7 +3208,7 @@ impl Shard {
         if matches!(remote, Ip::V6(_)) {
             connection.set_mss_ours(MSS6);
         }
-        self.fill(way.common, place, Slot { connection, local_port, remote, remote_port, waiting: false, released: false, from_here: true });
+        self.fill(way.common, place, Slot { connection, local_port, remote, remote_port, waiting: false, released: false, from_here: true, ended: false });
         self.flush(way, place, now, wire);
     }
 
@@ -3288,11 +3302,16 @@ impl Shard {
             // sends it again.
             way.dispatch(&mut self.frame, &mut self.counters, queue, remote, ipv4::PROTOCOL_TCP, length, now, wire);
         }
-        if self.slots[place].as_ref().is_some_and(|slot| slot.connection.state() == State::Closed && (slot.released || slot.waiting)) {
-            // Its flow ends with it (K305 review S2).
-            if let (Some(slot), true) = (self.slots[place].as_ref(), way.tables.firewall.is_some()) {
-                way.common.firewall.ended(way.tables.source_for(slot.remote, None), slot.local_port, slot.remote, slot.remote_port, now);
+        // Its flow ends with it (K305 review S2), once, as it closes.
+        if let Some(slot) = self.slots[place].as_mut() {
+            if slot.connection.state() == State::Closed && !slot.ended {
+                slot.ended = true;
+                if way.tables.firewall.is_some() {
+                    way.common.firewall.ended(way.tables.source_for(slot.remote, None), slot.local_port, slot.remote, slot.remote_port, now);
+                }
             }
+        }
+        if self.slots[place].as_ref().is_some_and(|slot| slot.connection.state() == State::Closed && (slot.released || slot.waiting)) {
             self.empty(way.common, place);
         } else {
             self.time_wait_apart(way.common, way.tables, place);
@@ -3362,6 +3381,7 @@ impl Shard {
                         local_port: segment.destination_port,
                         remote: from,
                         remote_port: segment.source_port,
+                        ended: false,
                         waiting: true,
                         released: false,
                         from_here: false,
@@ -6527,6 +6547,29 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_that_fails_ends_its_flow_before_its_program_lets_go() {
+        // The sixth code review: a connection the stack gave up (here:
+        // never acknowledged) ends its firewall flow as it closes, not
+        // when its program lets the socket go - which may be never.
+        let (mut stack, mut wire) = walled(crate::firewall::Config::default_config());
+        let n = stack.tcp_connect(5000, PEER, 80, 0, &mut wire).unwrap();
+        let syn = segments(&mut wire);
+        from_peer(&mut stack, &mut wire, 1, &segment(80, 5000, 900, syn[0].2.wrapping_add(1), tcp::SYN | tcp::ACK, &[]));
+        assert_eq!(stack.tcp(n).map(|c| c.state()), Some(State::Established));
+        assert_eq!(stack.tcp_write(n, b"hello", 2, &mut wire), 5);
+        let mut now = 2;
+        while stack.tcp(n).is_some_and(|c| c.state() != State::Closed) && now < 3_600_000 {
+            now += 1000;
+            stack.tick(now, &mut wire, &mut |_| {});
+            wire.0.clear();
+        }
+        assert_eq!(stack.tcp(n).and_then(|c| c.failure()), Some(crate::tcp::Failure::TimedOut));
+        let flows = stack.firewall_flows(0, 10, now).0;
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].state_name(), "closed", "the program still holds the socket");
+    }
+
+    #[test]
     fn this_machine_to_itself_is_never_judged_but_its_pieces_from_a_card_are() {
         let closed = crate::firewall::Config::closed();
         let (mut stack, mut wire) = walled(closed);
@@ -6666,5 +6709,29 @@ mod tests {
             }
             assert_eq!(got, vec![(4001, 3000)], "to {to}");
         }
+    }
+
+    #[test]
+    fn an_icmp_error_from_127_is_judged_not_dropped() {
+        // K305, found by ip64-test: QEMU's own network answers a datagram
+        // to a closed port of the host's with "port unreachable" from
+        // 127.0.0.1. Let in when it quotes this machine's datagram; a
+        // ping from 127.0.0.1 off the wire is still a forgery.
+        let (mut stack, mut wire) = walled(crate::firewall::Config::default_config());
+        assert!(matches!(stack.send_udp(49153, GATEWAY, 58409, b"anyone", 0, &mut wire), Sent::Sent | Sent::Waiting));
+        let sent = datagram(OURS, GATEWAY, 49153, 58409, b"anyone");
+        let mut quoted = vec![0u8; 20 + sent.len()];
+        quoted[20..].copy_from_slice(&sent);
+        ipv4::write(&mut quoted, ipv4::PROTOCOL_UDP, OURS, GATEWAY, 64, sent.len());
+        let error = ip_frame(GATEWAY_MAC, LOOPBACK, OURS, ipv4::PROTOCOL_ICMP, &{
+            let mut message = vec![0u8; 8 + quoted.len()];
+            message[8..].copy_from_slice(&quoted);
+            icmp::write(&mut message, icmp::UNREACHABLE, icmp::CODE_PORT, [0; 4], quoted.len());
+            message
+        });
+        assert_ne!(stack.receive(&error, 1, &mut wire), Received::Dropped(Why::Filtered));
+        assert_eq!(stack.counters().icmp_errors, 1);
+        let ping = ip_frame(GATEWAY_MAC, LOOPBACK, OURS, ipv4::PROTOCOL_ICMP, &echo(icmp::ECHO_REQUEST, 1, 1, b"hi"));
+        assert_eq!(stack.receive(&ping, 1, &mut wire), Received::Dropped(Why::Filtered));
     }
 }

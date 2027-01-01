@@ -166,7 +166,9 @@ fn simultaneous_open() {
     assert_eq!(state_of(&firewall, 0), ["syn-sent2"]);
     assert_eq!(judge(tcp(Out, THERE, 5000, 6000, SYN | ACK, 100, 701, 0)), Verdict::Pass);
     assert_eq!(judge(tcp(In, THERE, 5000, 6000, SYN | ACK, 700, 101, 0)), Verdict::Pass);
-    assert_eq!(state_of(&firewall, 0), ["syn-received"]);
+    // Each SYN acknowledged by the other's SYN+ACK: over, as RFC 793's
+    // SYN-RECEIVED ends on an acceptable ACK (the fourth code review).
+    assert_eq!(state_of(&firewall, 0), ["established"]);
     assert_eq!(judge(tcp(In, THERE, 5000, 6000, ACK, 701, 101, 0)), Verdict::Pass);
     assert_eq!(state_of(&firewall, 0), ["established"]);
 }
@@ -266,8 +268,29 @@ fn a_flow_picked_up_from_this_side_only() {
     assert_eq!(state_of(&firewall, 0), ["established"]);
     assert_eq!(firewall.judge(&rules, &machine, &tcp(In, THERE, 40000, 80, ACK, 5000, 100, 10), 0), Verdict::Pass);
     // And its RST is judged by where our ACK said it is.
-    assert_eq!(firewall.judge(&rules, &machine, &tcp(In, THERE, 40000, 80, RST, 5000 + 3_000_000, 0, 0), 0), Verdict::Drop(Cause::Invalid));
+    // (No window scale known: the window is taken as up to 2^14 times
+    // its field, at most 2^30 - the sixth code review.)
+    assert_eq!(firewall.judge(&rules, &machine, &tcp(In, THERE, 40000, 80, RST, 5000 + 0x7000_0000, 0, 0), 0), Verdict::Drop(Cause::Invalid));
+    // In the window, not exact: to the stack, the flow as it was.
     assert_eq!(firewall.judge(&rules, &machine, &tcp(In, THERE, 40000, 80, RST, 5010, 0, 0), 0), Verdict::Pass);
+    assert_eq!(state_of(&firewall, 0), ["established"]);
+}
+
+/// The sixth code review: a flow picked up (no SYN seen, so no window
+/// scale known) takes the peer's real RST+ACK, though the window field
+/// of this machine's ACK was small (scaled, in truth).
+#[test]
+fn a_picked_up_flow_takes_the_real_rst_with_windows_scaled() {
+    let (firewall, rules, machine) = (Firewall::new(), no_rules(), Machine::new());
+    let mut ack = tcp(Out, THERE, 40000, 80, ACK, 100, 5000, 0);
+    if let Kind::Tcp(ref mut t) = ack.kind {
+        t.window = 502;
+    }
+    assert_eq!(firewall.judge(&rules, &machine, &ack, 0), Verdict::Pass);
+    assert_eq!(firewall.judge(&rules, &machine, &tcp(In, THERE, 40000, 80, ACK, 5000, 100, 1448), 0), Verdict::Pass);
+    assert_eq!(firewall.judge(&rules, &machine, &tcp(In, THERE, 40000, 80, RST | ACK, 6448, 100, 0), 0), Verdict::Pass);
+    // (Not exact to what this machine acknowledged: the stack judges it,
+    // and the flow ends with its connection, `ended`.)
 }
 
 #[test]
@@ -879,4 +902,247 @@ fn judge_cost() {
         assert_eq!(verdict, Verdict::Pass);
     }
     std::println!("judge_cost: {:.0} ns a segment", started.elapsed().as_nanos() as f64 / f64::from(SEGMENTS));
+}
+
+/// The second code review: the stack's answer to a SYN+ACK of a number
+/// it never sent (tcp.rs `Reset::Reply`: RST, no ACK) keeps its
+/// connection, and so the flow: the real answer then establishes it,
+/// and the server may speak first after a quiet while.
+#[test]
+fn a_reply_rst_from_here_keeps_the_handshake() {
+    let (firewall, rules, machine) = (Firewall::new(), no_rules(), Machine::new());
+    let j = |p: Packet, now: u64| firewall.judge(&rules, &machine, &p, now);
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, SYN, 100, 0, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(In, THERE, 40000, 80, SYN | ACK, 5000, 7777, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, RST, 7777, 0, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(In, THERE, 40000, 80, SYN | ACK, 900, 101, 0), 1), Verdict::Pass);
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, ACK, 101, 901, 0), 1), Verdict::Pass);
+    assert_eq!(state_of(&firewall, 1), ["established"]);
+    assert_eq!(j(tcp(In, THERE, 40000, 80, ACK, 901, 101, 100), 12_000), Verdict::Pass);
+    // An abort (RST+ACK) still ends it.
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, RST | ACK, 101, 1001, 0), 12_001), Verdict::Pass);
+    assert_eq!(state_of(&firewall, 12_001), ["closed"]);
+}
+
+/// The second code review: flows that are over are evicted like opening
+/// ones - forged SYNs to a port a rule opens but nobody listens on (each
+/// answered RST, each flow closed), or real connections made and reset
+/// one after another, cannot hold every place from outside.
+#[test]
+fn closed_flows_never_hold_the_table() {
+    let mut r = Rule::new(In, Action::Accept);
+    r.protocol = TCP;
+    r.port = Some((8000, 8000));
+    let rules = config(alloc::vec![r]);
+    let mut machine = Machine::new();
+    machine.tcp.push((22, Opened::Admin));
+    let firewall = Firewall::new();
+    for n in 0..4000u32 {
+        let from = Ipv4([198, 18, (n >> 8) as u8, n as u8]);
+        if firewall.judge(&rules, &machine, &tcp(In, from, 8000, 1024 + n as u16, SYN, n * 7, 0, 0), 0) == Verdict::Pass {
+            let _ = firewall.judge(&rules, &machine, &tcp(Out, from, 8000, 1024 + n as u16, RST | ACK, 0, n * 7 + 1, 0), 0);
+        }
+    }
+    assert_eq!(firewall.judge(&rules, &machine, &tcp(In, FAR, 22, 60000, SYN, 1, 0, 0), 5000), Verdict::Pass);
+    assert_eq!(firewall.counts().no_room, 0);
+
+    let firewall = Firewall::new();
+    for port in 1000..5000u16 {
+        if firewall.judge(&rules, &machine, &tcp(In, THERE, 22, port, SYN, 100, 0, 0), 0) == Verdict::Pass {
+            let _ = firewall.judge(&rules, &machine, &tcp(Out, THERE, 22, port, SYN | ACK, 900, 101, 0), 0);
+            let _ = firewall.judge(&rules, &machine, &tcp(In, THERE, 22, port, ACK, 101, 901, 0), 0);
+            let _ = firewall.judge(&rules, &machine, &tcp(In, THERE, 22, port, RST, 101, 0, 0), 0);
+        }
+    }
+    assert_eq!(firewall.judge(&rules, &machine, &tcp(In, FAR, 22, 60000, SYN, 1, 0, 0), 1000), Verdict::Pass);
+    assert_eq!(firewall.counts().no_room, 0);
+}
+
+/// The second code review: DHCP on two cards at once - each card's
+/// answers come in on it (the group flow is the interface's own).
+#[test]
+fn dhcp_on_two_cards_at_once() {
+    let (firewall, rules, machine) = (Firewall::new(), no_rules(), Machine::new());
+    let discover = |on: usize| Packet { direction: Out, on, protocol: UDP, local: Ip::V4(Ipv4::NONE), remote: Ip::V4(Ipv4::BROADCAST), local_port: 68, remote_port: 67, kind: Kind::Udp, group: true, hop255: true };
+    let offer = |on: usize| Packet { direction: In, on, protocol: UDP, local: Ip::V4(Ipv4::BROADCAST), remote: Ip::V4(Ipv4([10, 0, 2, 2])), local_port: 68, remote_port: 67, kind: Kind::Udp, group: true, hop255: false };
+    assert_eq!(firewall.judge(&rules, &machine, &discover(0), 0), Verdict::Pass);
+    assert_eq!(firewall.judge(&rules, &machine, &discover(1), 0), Verdict::Pass);
+    assert_eq!(firewall.judge(&rules, &machine, &offer(0), 10), Verdict::Pass);
+    assert_eq!(firewall.judge(&rules, &machine, &offer(1), 10), Verdict::Pass);
+    // A card that asked nothing gets nothing.
+    assert_ne!(firewall.judge(&rules, &machine, &offer(2), 10), Verdict::Pass);
+}
+
+/// The third code review: an ACK in of a number never sent, during the
+/// handshake in, does not establish the flow - the stack answers it RST
+/// (no ACK) and keeps its connection, and so the flow: the real ACK
+/// then establishes it, and it lives through a quiet while.
+#[test]
+fn a_wrong_ack_in_keeps_the_handshake() {
+    let (firewall, rules) = (Firewall::new(), no_rules());
+    let mut machine = Machine::new();
+    machine.tcp.push((22, Opened::Admin));
+    let j = |p: Packet, now: u64| firewall.judge(&rules, &machine, &p, now);
+    assert_eq!(j(tcp(In, THERE, 22, 50000, SYN, 100, 0, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(Out, THERE, 22, 50000, SYN | ACK, 900, 101, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(In, THERE, 22, 50000, ACK, 101, 5555, 0), 0), Verdict::Pass);
+    assert_eq!(state_of(&firewall, 0), ["syn-received"]);
+    assert_eq!(j(tcp(Out, THERE, 22, 50000, RST, 5555, 0, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(In, THERE, 22, 50000, ACK, 101, 901, 0), 1), Verdict::Pass);
+    assert_eq!(state_of(&firewall, 1), ["established"]);
+    assert_eq!(j(tcp(In, THERE, 22, 50000, ACK, 101, 901, 100), 12_000), Verdict::Pass);
+}
+
+/// The fourth code review: the handshake ends only when both SYNs are
+/// acknowledged - the stack's challenge ACK to a blind forger's ACK
+/// acknowledges the forger's SYN only, and leaves the flow opening
+/// (evictable, not established for days).
+#[test]
+fn a_challenge_ack_does_not_end_the_handshake() {
+    let (firewall, rules) = (Firewall::new(), no_rules());
+    let mut machine = Machine::new();
+    machine.tcp.push((22, Opened::Admin));
+    let j = |p: Packet, now: u64| firewall.judge(&rules, &machine, &p, now);
+    assert_eq!(j(tcp(In, FAR, 22, 50000, SYN, 100, 0, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(Out, FAR, 22, 50000, SYN | ACK, 900, 101, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(In, FAR, 22, 50000, ACK, 50, 12345, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(Out, FAR, 22, 50000, ACK, 901, 101, 0), 0), Verdict::Pass);
+    assert_eq!(state_of(&firewall, 0), ["syn-received"]);
+}
+
+/// The fourth code review: a forged SYN+ACK after the real one moves
+/// nothing - the ACK of the real one ends the handshake, and the
+/// connection lives through a quiet while.
+#[test]
+fn a_forged_synack_after_the_real_one_moves_nothing() {
+    let (firewall, rules, machine) = (Firewall::new(), no_rules(), Machine::new());
+    let j = |p: Packet, now: u64| firewall.judge(&rules, &machine, &p, now);
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, SYN, 100, 0, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(In, THERE, 40000, 80, SYN | ACK, 900, 101, 0), 0), Verdict::Pass);
+    let _ = j(tcp(In, THERE, 40000, 80, SYN | ACK, 2_000_000, 5, 0), 0);
+    let _ = j(tcp(In, THERE, 40000, 80, SYN, 3_000_000, 0, 0), 0);
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, ACK, 101, 901, 0), 0), Verdict::Pass);
+    assert_eq!(state_of(&firewall, 0), ["established"]);
+    assert_eq!(j(tcp(In, THERE, 40000, 80, ACK, 901, 101, 10), 31_000), Verdict::Pass);
+}
+
+/// The fourth code review: after a forged SYN+ACK (answered by the
+/// stack's RST, the connection kept), the server's real refusal - a
+/// RST+ACK of this machine's SYN - still comes in.
+#[test]
+fn the_real_refusal_after_a_forged_synack_comes_in() {
+    let (firewall, rules, machine) = (Firewall::new(), no_rules(), Machine::new());
+    let j = |p: Packet, now: u64| firewall.judge(&rules, &machine, &p, now);
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, SYN, 100, 0, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(In, THERE, 40000, 80, SYN | ACK, 2_000_000, 7777, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, RST, 7777, 0, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(In, THERE, 40000, 80, RST | ACK, 0, 101, 0), 1), Verdict::Pass);
+    assert_eq!(state_of(&firewall, 1), ["closed"]);
+}
+
+// The fifth code review's cases (blind forgers in the handshake and after it;
+// data on SYN and SYN+ACK), as the reviewer wrote them.
+#[test]
+fn fifth_review_stale_syn_acked_from_ack_before_synack() {
+    let (firewall, rules) = (Firewall::new(), no_rules());
+    let mut machine = Machine::new();
+    machine.tcp.push((22, Opened::Admin));
+    let j = |p: Packet, now: u64| firewall.judge(&rules, &machine, &p, now);
+    // Blind forger: SYN (the stack, backlog full, says nothing), then an ACK of anything.
+    assert_eq!(j(tcp(In, FAR, 22, 50000, SYN, 100, 0, 0), 0), Verdict::Pass);
+    let _ = j(tcp(In, FAR, 22, 50000, ACK, 101, 7777, 0), 0);
+    // the stack's "no connection" RST (no ACK)
+    let _ = j(tcp(Out, FAR, 22, 50000, RST, 7777, 0, 0), 0);
+    // later the SYN again, the stack answers
+    assert_eq!(j(tcp(In, FAR, 22, 50000, SYN, 100, 0, 0), 1), Verdict::Pass);
+    assert_eq!(j(tcp(Out, FAR, 22, 50000, SYN | ACK, 900, 101, 0), 1), Verdict::Pass);
+    assert_eq!(state_of(&firewall, 1), ["syn-received"], "no ACK of 901 ever came");
+}
+
+#[test]
+fn fifth_review_stale_syn_acked_from_synack_before_synack() {
+    let (firewall, rules) = (Firewall::new(), no_rules());
+    let mut machine = Machine::new();
+    machine.tcp.push((22, Opened::Admin));
+    let j = |p: Packet, now: u64| firewall.judge(&rules, &machine, &p, now);
+    assert_eq!(j(tcp(In, FAR, 22, 50000, SYN, 100, 0, 0), 0), Verdict::Pass);
+    let _ = j(tcp(In, FAR, 22, 50000, SYN | ACK, 100, 7777, 0), 0);
+    assert_eq!(j(tcp(Out, FAR, 22, 50000, SYN | ACK, 900, 101, 0), 1), Verdict::Pass);
+    assert_eq!(state_of(&firewall, 1), ["syn-received"], "no ACK of 901 ever came");
+}
+
+#[test]
+fn fifth_review_forged_synack_then_rst_breaks_connection_out() {
+    let (firewall, rules, machine) = (Firewall::new(), no_rules(), Machine::new());
+    let j = |p: Packet, now: u64| firewall.judge(&rules, &machine, &p, now);
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, SYN, 100, 0, 0), 0), Verdict::Pass);
+    // blind: SYN+ACK seq 5000, ack anything
+    let _ = j(tcp(In, THERE, 40000, 80, SYN | ACK, 5000, 12345, 0), 0);
+    let _ = j(tcp(Out, THERE, 40000, 80, RST, 12345, 0, 0), 0);
+    let _ = j(tcp(In, THERE, 40000, 80, RST, 5001, 0, 0), 0);
+    // the real handshake
+    let _ = j(tcp(In, THERE, 40000, 80, SYN | ACK, 900, 101, 0), 0);
+    let _ = j(tcp(Out, THERE, 40000, 80, ACK, 101, 901, 0), 0);
+    assert_eq!(j(tcp(In, THERE, 40000, 80, ACK, 901, 101, 10), 31_000), Verdict::Pass, "idle connection's data after 31 s");
+}
+
+#[test]
+fn fifth_review_forged_syn_then_rst_breaks_connection_in() {
+    let (firewall, rules) = (Firewall::new(), no_rules());
+    let mut machine = Machine::new();
+    machine.tcp.push((22, Opened::Admin));
+    let j = |p: Packet, now: u64| firewall.judge(&rules, &machine, &p, now);
+    assert_eq!(j(tcp(In, FAR, 22, 50000, SYN, 100, 0, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(Out, FAR, 22, 50000, SYN | ACK, 900, 101, 0), 0), Verdict::Pass);
+    let _ = j(tcp(In, FAR, 22, 50000, SYN, 5000, 0, 0), 0);
+    let _ = j(tcp(Out, FAR, 22, 50000, ACK, 901, 101, 0), 0); // stack's answer: where it is
+    let _ = j(tcp(In, FAR, 22, 50000, RST, 5001, 0, 0), 0);
+    let _ = j(tcp(In, FAR, 22, 50000, ACK, 101, 901, 0), 0);
+    assert_eq!(j(tcp(In, FAR, 22, 50000, ACK, 101, 901, 10), 31_000), Verdict::Pass, "idle connection's data after 31 s");
+}
+
+#[test]
+fn fifth_review_forged_data_then_rst_breaks_established() {
+    let (firewall, rules, machine) = (Firewall::new(), no_rules(), Machine::new());
+    let j = |p: Packet, now: u64| firewall.judge(&rules, &machine, &p, now);
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, SYN, 100, 0, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(In, THERE, 40000, 80, SYN | ACK, 900, 101, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, ACK, 101, 901, 0), 0), Verdict::Pass);
+    // blind: four forged segments a quarter of the space apart, then four RSTs
+    let mut closed = false;
+    for k in 0..4u32 {
+        let s = k.wrapping_mul(1 << 30);
+        let _ = j(tcp(In, THERE, 40000, 80, ACK, s, 0, 0), 0);
+        let _ = j(tcp(In, THERE, 40000, 80, ACK, s, 0, 1), 0);
+    }
+    for k in 0..4u32 {
+        let s = k.wrapping_mul(1 << 30).wrapping_add(1);
+        let _ = j(tcp(In, THERE, 40000, 80, RST, s, 0, 0), 0);
+        if state_of(&firewall, 0) == ["closed"] { closed = true; }
+    }
+    assert!(!closed);
+}
+
+#[test]
+fn fifth_review_tfo_out() {
+    let (firewall, rules, machine) = (Firewall::new(), no_rules(), Machine::new());
+    let j = |p: Packet, now: u64| firewall.judge(&rules, &machine, &p, now);
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, SYN, 100, 0, 10), 0), Verdict::Pass);
+    assert_eq!(j(tcp(In, THERE, 40000, 80, SYN | ACK, 900, 101, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, ACK, 101, 901, 10), 0), Verdict::Pass);
+    assert_eq!(j(tcp(In, THERE, 40000, 80, ACK, 901, 111, 0), 0), Verdict::Pass);
+    assert_eq!(state_of(&firewall, 0), ["established"]);
+}
+
+#[test]
+fn fifth_review_synack_with_data_acked_partly() {
+    let (firewall, rules, machine) = (Firewall::new(), no_rules(), Machine::new());
+    let j = |p: Packet, now: u64| firewall.judge(&rules, &machine, &p, now);
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, SYN, 100, 0, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(In, THERE, 40000, 80, SYN | ACK, 900, 101, 20), 0), Verdict::Pass);
+    // the stack takes the SYN, not the data (acks 901)
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, ACK, 101, 901, 0), 0), Verdict::Pass);
+    assert_eq!(j(tcp(In, THERE, 40000, 80, ACK, 901, 101, 20), 0), Verdict::Pass);
+    assert_eq!(j(tcp(Out, THERE, 40000, 80, ACK, 101, 921, 0), 0), Verdict::Pass);
+    assert_eq!(state_of(&firewall, 0), ["established"]);
 }

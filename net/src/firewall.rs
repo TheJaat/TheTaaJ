@@ -769,6 +769,24 @@ struct Side {
     fin: Option<u32>,
     /// Its FIN acknowledged by the other side.
     fin_acked: bool,
+    /// Its SYN acknowledged by the other side: the handshake is over
+    /// when both are (the fourth code review - an ACK from either side,
+    /// of anything, no longer ends it).
+    syn_acked: bool,
+    /// Its SYN acknowledged the other side's, so it is no blind forgery:
+    /// from then on a SYN of its in the handshake moves `end` only if it
+    /// acknowledges the same (a forged SYN+ACK after the real one).
+    syn_proven: bool,
+    /// The other side's: the number this machine last said it expects
+    /// of it (the highest acknowledgment sent from here). A RST from
+    /// outside is judged by it - the stack's own `receive_next` - and
+    /// not by `end`, which what comes from outside moves: forged
+    /// segments far apart, or a forged SYN in the handshake, once moved
+    /// it where a blind RST then closed a live connection's flow (the
+    /// fifth code review).
+    heard: Option<u32>,
+    /// A SYN of its seen: so whether windows are scaled is known.
+    synced: bool,
 }
 
 /// After, in TCP's numbers (a wraps past b).
@@ -781,16 +799,21 @@ fn after(a: u32, b: u32) -> bool {
 /// answers' (local and remote then all zeros, 4.3).
 type Key = [u8; 38];
 
-fn key(protocol: u8, local: Ip, local_port: u16, remote: Ip, remote_port: u16, group: bool) -> Key {
+/// `group`: the interface a group flow's datagram went out of - its
+/// answers come back there, and two cards asking for DHCP at once each
+/// need their own (the second code review: one flow for both, and the
+/// second card's OFFER was dropped).
+fn key(protocol: u8, local: Ip, local_port: u16, remote: Ip, remote_port: u16, group: Option<usize>) -> Key {
     let mut key = [0u8; 38];
     key[0] = protocol;
-    if !group {
+    if group.is_none() {
         key[1..17].copy_from_slice(&local.to_ipv6().0);
         key[19..35].copy_from_slice(&remote.to_ipv6().0);
     }
     key[17..19].copy_from_slice(&local_port.to_be_bytes());
     key[35..37].copy_from_slice(&remote_port.to_be_bytes());
-    key[37] = u8::from(group);
+    // (0: not a group flow; 1 + the interface: one.)
+    key[37] = group.map_or(0, |on| u8::try_from(on).unwrap_or(u8::MAX - 1).saturating_add(1));
     key
 }
 
@@ -839,8 +862,8 @@ impl Flow {
         on: 0,
         state: State::Group,
         expires: 0,
-        local: Side { known: false, end: 0, maxwin: 0, scale: None, fin: None, fin_acked: false },
-        remote: Side { known: false, end: 0, maxwin: 0, scale: None, fin: None, fin_acked: false },
+        local: Side { known: false, end: 0, maxwin: 0, scale: None, fin: None, fin_acked: false, syn_acked: false, syn_proven: false, heard: None, synced: false },
+        remote: Side { known: false, end: 0, maxwin: 0, scale: None, fin: None, fin_acked: false, syn_acked: false, syn_proven: false, heard: None, synced: false },
         packets: 0,
     };
 
@@ -848,8 +871,16 @@ impl Flow {
     /// established TCP connection - a datagram's flow from outside is
     /// earned by nothing (a forged source gets this machine's answer
     /// too), so it never holds its place against a new one (review B5).
+    /// Nor does a TCP flow that is over (LAST-ACK, TIME-WAIT, closed):
+    /// forged SYNs to a port a rule opens but nobody listens on each
+    /// leave a closed flow behind (the stack's RST), and 3072 of them
+    /// held every place from outside for their 10 s - sshd's SYN then
+    /// found no room (the second code review). Losing one costs only its
+    /// last late segments, dropped as invalid.
     fn evictable(&self) -> bool {
-        self.is_opening() || (self.from_outside && !matches!(self.state, State::Tcp(_)))
+        self.is_opening()
+            || (self.from_outside && !matches!(self.state, State::Tcp(_)))
+            || matches!(self.state, State::Tcp(TcpState::LastAck | TcpState::TimeWait | TcpState::Close))
     }
 
     fn is_opening(&self) -> bool {
@@ -1236,7 +1267,7 @@ impl Firewall {
             };
         }
         let group = packet.direction == Direction::Out && packet.group && packet.kind == Kind::Udp && answers_awaited(packet);
-        let exact = key(packet.protocol, packet.local, packet.local_port, packet.remote, packet.remote_port, group);
+        let exact = key(packet.protocol, packet.local, packet.local_port, packet.remote, packet.remote_port, group.then_some(packet.on));
         let hash = self.hash(&exact);
         let mut stripe = self.stripes[stripe_of(hash)].lock();
         let bucket = bucket_of(hash);
@@ -1425,7 +1456,7 @@ impl Firewall {
             ICMP | ICMP6 => (0, quoted.source_port),
             _ => (quoted.destination_port, quoted.source_port),
         };
-        let exact = key(protocol, quoted.source, local_port, quoted.destination, remote_port, false);
+        let exact = key(protocol, quoted.source, local_port, quoted.destination, remote_port, None);
         let hash = self.hash(&exact);
         let stripe = self.stripes[stripe_of(hash)].lock();
         stripe.find(bucket_of(hash), &exact).is_some_and(|at| stripe.flows[usize::from(at)].expires > now)
@@ -1439,7 +1470,7 @@ impl Firewall {
         if !host.on_link(packet.on, packet.remote) {
             return false;
         }
-        let wild = key(UDP, packet.local, packet.local_port, packet.remote, packet.remote_port, true);
+        let wild = key(UDP, packet.local, packet.local_port, packet.remote, packet.remote_port, Some(packet.on));
         let hash = self.hash(&wild);
         let stripe = self.stripes[stripe_of(hash)].lock();
         stripe.find(bucket_of(hash), &wild).is_some_and(|at| {
@@ -1467,7 +1498,7 @@ impl Firewall {
     /// on the way, then gone. So a flow never outlives its connection by
     /// the days an established one may wait.
     pub fn ended(&self, local: Ip, local_port: u16, remote: Ip, remote_port: u16, now: u64) {
-        let exact = key(TCP, local, local_port, remote, remote_port, false);
+        let exact = key(TCP, local, local_port, remote, remote_port, None);
         let hash = self.hash(&exact);
         let mut stripe = self.stripes[stripe_of(hash)].lock();
         if let Some(at) = stripe.find(bucket_of(hash), &exact) {
@@ -1475,6 +1506,8 @@ impl Firewall {
             if matches!(flow.state, State::Tcp(state) if state != TcpState::Close) {
                 flow.state = State::Tcp(TcpState::Close);
                 flow.expires = flow.expires.min(now + TCP_CLOSE);
+                // (Closed: evictable now.)
+                stripe.relist(at);
             }
         }
     }
@@ -1719,8 +1752,23 @@ fn tcp_step(flow: &mut Flow, from_here: bool, tcp: &Tcp) -> Step {
     let syn = flags & SYN != 0;
     let ack = flags & ACK != 0;
     let end = tcp.sequence.wrapping_add(tcp.length);
+    if from_here && ack && flow.remote.heard.is_none_or(|heard| !after(heard, tcp.acknowledgment)) {
+        flow.remote.heard = Some(tcp.acknowledgment);
+    }
 
     if flags & RST != 0 {
+        // A RST from here without ACK during the handshake is the stack's
+        // answer to a SYN+ACK or ACK of a number it never sent (tcp.rs,
+        // Reset::Reply), and the stack keeps its connection: so does the
+        // flow (the second code review - it was closed, and the real
+        // connection's flow expired after 10 s quiet). So does the stack's
+        // "no connection" to an ACK in the handshake (the same form): the
+        // flow then ends by its opening timeout, or is evicted. Every
+        // other RST from here ends it: an abort (RST+ACK), a refused SYN
+        // (RST+ACK), any RST after the handshake.
+        if from_here && flags & ACK == 0 && state.opening() {
+            return Step::Fits;
+        }
         if !from_here {
             if !rst_in_window(flow, state, tcp) {
                 return Step::Invalid;
@@ -1728,8 +1776,11 @@ fn tcp_step(flow: &mut Flow, from_here: bool, tcp: &Tcp) -> Step {
             // In the window but not the very number expected: the stack
             // answers it with a challenge ACK and keeps the connection
             // (RFC 5961, tcp.rs) - so the flow stays as it is (review B2).
-            let waiting_syn = matches!(state, TcpState::SynSent) && !flow.from_outside;
-            if !waiting_syn && tcp.sequence != flow.remote.end {
+            // (Or this machine's SYN still waiting after a forged SYN+ACK:
+            // a RST+ACK of it - the fourth code review.)
+            let waiting_syn = !flow.from_outside
+                && (matches!(state, TcpState::SynSent) || (state.opening() && flags & ACK != 0 && flow.local.known && tcp.acknowledgment == flow.local.end));
+            if !waiting_syn && Some(tcp.sequence) != flow.remote.heard {
                 return Step::Fits;
             }
         }
@@ -1742,10 +1793,25 @@ fn tcp_step(flow: &mut Flow, from_here: bool, tcp: &Tcp) -> Step {
     }
     let (me, other) = if from_here { (&mut flow.local, &mut flow.remote) } else { (&mut flow.remote, &mut flow.local) };
     if syn {
+        me.synced = true;
         me.scale = tcp.scale;
         // A SYN's window is never scaled.
         me.maxwin = me.maxwin.max(u32::from(tcp.window));
-        if !me.known || after(end, me.end) {
+        // In the handshake a SYN says where its side starts. Until one of
+        // its SYNs has acknowledged the other side's (`syn_proven`), the
+        // last one seen wins, so a forged SYN+ACK's number is put right by
+        // the real one (the third code review); after, only another that
+        // acknowledges the same is taken, so a forged one after the real
+        // one moves nothing (the fourth).
+        let proves = ack && other.known && tcp.acknowledgment == other.end;
+        if state.opening() {
+            if (!me.syn_proven || proves) && me.end != end {
+                me.end = end;
+                // (Acknowledged was another number: not this one.)
+                me.syn_acked = false;
+            }
+            me.syn_proven |= proves;
+        } else if !me.known || after(end, me.end) {
             me.end = end;
         }
         me.known = true;
@@ -1761,10 +1827,12 @@ fn tcp_step(flow: &mut Flow, from_here: bool, tcp: &Tcp) -> Step {
             // established connection is answered with an ACK, RFC 5961).
             _ => state,
         };
-        flow.state = State::Tcp(new);
         if ack {
-            note_ack(me, other, tcp);
+            note_ack(other, tcp, state.opening(), from_here);
         }
+        // (Simultaneous open: both SYN+ACKs may end it.)
+        let new = if new.opening() && me.syn_acked && other.syn_acked { TcpState::Established } else { new };
+        flow.state = State::Tcp(new);
         return Step::Fits;
     }
     // Not a SYN.
@@ -1778,7 +1846,7 @@ fn tcp_step(flow: &mut Flow, from_here: bool, tcp: &Tcp) -> Step {
     }
     me.known = true;
     if ack {
-        note_ack(me, other, tcp);
+        note_ack(other, tcp, state.opening(), from_here);
     }
     if flags & FIN != 0 && me.fin.is_none() {
         me.fin = Some(end);
@@ -1788,7 +1856,13 @@ fn tcp_step(flow: &mut Flow, from_here: bool, tcp: &Tcp) -> Step {
         other.fin_acked = true;
     }
     let mut new = state;
-    if ack && state == TcpState::SynRecv {
+    // Only when each side's SYN is acknowledged (`note_ack`): an ACK of
+    // a number never sent is answered by the stack with a RST it keeps
+    // its connection through (tcp.rs Reset::Reply) - established here,
+    // that RST would have closed the flow under a live connection (the
+    // third code review); and the stack's challenge ACK to a blind
+    // forger's ACK acknowledges only the forger's SYN (the fourth).
+    if state.opening() && flow_acked(me, other) {
         new = TcpState::Established;
     }
     // Closing: by the FINs seen and acknowledged.
@@ -1808,28 +1882,63 @@ fn tcp_step(flow: &mut Flow, from_here: bool, tcp: &Tcp) -> Step {
 
 /// An ACK from `me` tells where `other` is: the next number it expects
 /// of it (a flow picked up learns the other side's position so, 4.2).
-fn note_ack(me: &Side, other: &mut Side, tcp: &Tcp) {
-    let _ = me;
+///
+/// In the handshake, only while `other`'s own SYN is not yet seen: its
+/// SYN says where it is, and an ACK of a number never sent (answered by
+/// the stack with a RST, the connection kept) must not move it - the
+/// handshake's real ACK would then not be the one expected (the third
+/// code review).
+fn note_ack(other: &mut Side, tcp: &Tcp, opening: bool, from_here: bool) {
+    // Its SYN acknowledged. The other side's, by this machine: any ACK
+    // from here says the stack took its SYN (the stack never takes a
+    // second one in the handshake, and never acknowledges one it did not
+    // take). This machine's, from outside: only an ACK of exactly its
+    // SYN's number - never one learnt from outside (the fifth code
+    // review: a forger's ACK before the SYN+ACK once counted).
+    if from_here || (other.known && tcp.acknowledgment == other.end) {
+        other.syn_acked = true;
+    }
+    if opening && other.known {
+        return;
+    }
     if !other.known || after(tcp.acknowledgment, other.end) {
         other.end = tcp.acknowledgment;
         other.known = true;
     }
 }
 
+fn flow_acked(a: &Side, b: &Side) -> bool {
+    a.syn_acked && b.syn_acked
+}
+
 /// Whether a RST from the other side is in the window (4.2): while
 /// this machine's SYN waits, it must acknowledge the SYN (RFC 793);
-/// after, its number within this machine's largest window of where the
-/// other side has got to.
+/// after, its number within this machine's largest window of where this
+/// machine last said the other side has got to (`heard`).
 fn rst_in_window(flow: &Flow, state: TcpState, tcp: &Tcp) -> bool {
+    let acks_our_syn = tcp.flags & ACK != 0 && flow.local.known && tcp.acknowledgment == flow.local.end;
     if matches!(state, TcpState::SynSent) && !flow.from_outside {
-        return tcp.flags & ACK != 0 && flow.local.known && tcp.acknowledgment == flow.local.end;
+        return acks_our_syn;
     }
-    if !flow.remote.known {
-        return false;
+    // (This machine's SYN waiting, a forged SYN+ACK seen: the server's
+    // real refusal still acknowledges the SYN - the fourth code review.)
+    if state.opening() && !flow.from_outside && acks_our_syn {
+        return true;
     }
-    let window = flow.local.maxwin.max(1);
-    let low = flow.remote.end.wrapping_sub(window);
-    let high = flow.remote.end.wrapping_add(window);
+    // (Nothing acknowledged from here yet: no number to judge it by.)
+    let Some(heard) = flow.remote.heard else { return false };
+    // With no SYN seen (a flow picked up), whether windows are scaled
+    // is not known: the window may be up to 2^14 times what its field
+    // says, and is judged so, not dropped (the sixth code review: a
+    // picked-up flow's real RST+ACK dropped). Only the exact number
+    // closes the flow; the rest the stack answers with a challenge ACK.
+    let window = if flow.local.synced || flow.remote.synced {
+        flow.local.maxwin.max(1)
+    } else {
+        flow.local.maxwin.max(1).saturating_mul(1 << 14).min(1 << 30)
+    };
+    let low = heard.wrapping_sub(window);
+    let high = heard.wrapping_add(window);
     !after(low, tcp.sequence) && !after(tcp.sequence, high)
 }
 

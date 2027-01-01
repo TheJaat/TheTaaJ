@@ -113,7 +113,9 @@ impl Stack {
 
     /// A packet in, from a card, claiming this machine as its source, or
     /// 127/8 or ::1 at either end (review B1): never from a wire.
-    pub(super) fn spoofed(&self, source: Ip, destination: Ip) -> bool {
+    /// (`error_from_loopback`: an ICMPv4 error, which may come from 127/8
+    /// - QEMU's user network sends them so.)
+    pub(super) fn spoofed(&self, source: Ip, destination: Ip, error_from_loopback: bool) -> bool {
         if self.judging().is_none() {
             return false;
         }
@@ -125,7 +127,7 @@ impl Stack {
             Ip::V4(v4) => v4 != Ipv4::NONE && self.tables.interfaces.iter().any(|config| config.address == v4),
             Ip::V6(v6) => !v6.is_unspecified() && self.tables.is_mine6(v6),
         };
-        loopback(source) || loopback(destination) || own
+        (loopback(source) && !error_from_loopback) || loopback(destination) || own
     }
 
     /// Judges a packet in; Pass if the firewall is off or it is this
@@ -145,7 +147,16 @@ impl Stack {
         if self.receiving_passed {
             return None;
         }
-        let packet = firewall::read_transport(Direction::In, self.receiving_on, protocol, to, from, payload, group, hop_limit)?;
+        let packet = firewall::read_transport(Direction::In, self.receiving_on, protocol, to, from, payload, group, hop_limit);
+        // From 127/8 off a card, only an error that quotes one of this
+        // machine's flows (`spoofed` let it this far): one whose quote
+        // cannot be read would be "other ICMP", which `in accept icmp`
+        // lets in (the second code review).
+        let from_loopback = matches!(from, Ip::V4(v4) if v4.0[0] == 127) && !self.receiving_own;
+        if from_loopback && !packet.as_ref().is_some_and(|packet| matches!(packet.kind, firewall::Kind::Error(_))) {
+            return Some(Received::Dropped(Why::Filtered));
+        }
+        let packet = packet?;
         match self.judge_in(&packet, now) {
             Verdict::Pass => None,
             Verdict::Drop(_) | Verdict::Reject(_) => Some(Received::Dropped(Why::Filtered)),

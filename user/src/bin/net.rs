@@ -877,8 +877,8 @@ enum Wall {
     /// not answering: the built-in rules with `listeners closed` (review
     /// S9) are in force, and the file is looked for again at `next`.
     Waiting { next: u64 },
-    /// Read, found absent, or set by an administrator since: never read
-    /// again by this process.
+    /// Read, or found absent: never read again by this process. (The
+    /// rules are changed only from here on: `wall_ready`.)
     Settled,
 }
 
@@ -892,6 +892,8 @@ const WALL_GOOD: &str = "/etc/firewall.good";
 const WALL_FIRST_WAIT: u64 = 3 * abi::TICKS_PER_SECOND;
 const WALL_WAIT: u64 = abi::TICKS_PER_SECOND / 10;
 const WALL_AGAIN: u64 = 10 * abi::TICKS_PER_SECOND;
+/// The longest rules file taken.
+const WALL_LONGEST: usize = 64 * 1024;
 
 /// What reading one rules file came to.
 enum WallFile {
@@ -1177,37 +1179,43 @@ impl Service {
         self.said_closed.clear();
     }
 
-    /// An administrator changed the rules (K305): `/etc/firewall` is not
-    /// read over them later. Changed through K56's FilterSet (`old`),
-    /// which says nothing of the policy, before the file was read: the
-    /// listener policy is the built-in one from now on, not the waiting
-    /// `closed`. FirewallSet says its policy, and it is kept as it is.
-    fn wall_set_by_hand(&mut self, old: bool) {
-        if let (Wall::Waiting { .. }, true) = (self.wall, old) {
-            if let Some((mut config, _)) = self.stack.firewall() {
-                config.policy.listeners = net::firewall::Config::default_config().policy.listeners;
-                let _ = self.stack.set_firewall(config);
-            }
-        }
+    /// Whether `/etc/firewall` had been read (or found absent) before
+    /// this request (K305); if not, it is tried once more now, briefly.
+    /// A change asked while it was waited for was made from the rules a
+    /// FirewallGet gave before it was read - the built-in ones - and
+    /// netfilter would then write those over the administrator's file
+    /// (the second and third code reviews): refused, TIMED_OUT, nothing
+    /// changed and nothing written, even when this very try reads the
+    /// file - the client reads the rules again and asks again. The Gets
+    /// try first too, so that what they answer is the file's.
+    fn wall_ready(&mut self) -> bool {
         if let Wall::Waiting { .. } = self.wall {
-            println!("[net] firewall: rules set before {WALL_FILE} could be read: it is not read now");
+            self.wall = Wall::Waiting { next: 0 };
+            self.wall_read(WALL_WAIT, taaj::ticks());
+            return false;
         }
-        self.wall = Wall::Settled;
+        true
     }
 
     /// One rules file read and parsed.
     fn wall_file(&self, name: &str, patience: u64) -> WallFile {
         let Ok(files) = Services::new(self.registry).lookup("files.look") else { return WallFile::Unreachable };
         let mut text = alloc::vec::Vec::new();
+        let mut too_long = false;
         let read = taaj::files::Files::with_patience(files, patience).read(name, |piece| {
             // (More than 64 rules of the longest words cannot be taken
-            // anyway: the rest is not kept.)
-            if text.len() < 64 * 1024 {
+            // anyway: the rest is not kept - and the file is damaged, not
+            // read up to a rule cut in the middle, `port 2` of `port 22`:
+            // the second code review.)
+            if text.len() + piece.len() <= WALL_LONGEST {
                 text.extend_from_slice(piece);
+            } else {
+                too_long = true;
             }
         });
         let _ = taaj::close(files);
         match read {
+            Ok(_) if too_long => WallFile::Damaged(1, "longer than 64 KiB"),
             Ok(_) => match core::str::from_utf8(&text).map_err(|_| (1, "not text")).and_then(net::firewall::text::parse_file) {
                 Ok(config) => WallFile::Read(config),
                 Err((line, why)) => WallFile::Damaged(line, why),
@@ -2585,6 +2593,10 @@ impl Service {
                 }
             }
             ([protocol::FILTER_GET], &[reply]) => {
+                // (An administrator's only: a try waits up to 100 ms.)
+                if admin {
+                    let _ = self.wall_ready();
+                }
                 let mut message = [0u8; 1 + protocol::FILTER_RULES_MAX * protocol::FilterRule::SIZE];
                 let rules = self.stack.filter();
                 for (n, rule) in rules.iter().enumerate() {
@@ -2601,9 +2613,9 @@ impl Service {
                 let status = match decoded {
                     _ if !admin => protocol::NOT_ALLOWED,
                     None => protocol::BAD_REQUEST,
+                    _ if !self.wall_ready() => protocol::TIMED_OUT,
                     Some(rules) if self.stack.set_filter(&rules) => {
                         println!("[net] the filter has {} rules now", rules.len());
-                        self.wall_set_by_hand(true);
                         protocol::OK
                     }
                     Some(_) => protocol::NO_ROOM,
@@ -2620,6 +2632,8 @@ impl Service {
                     protocol::BAD_REQUEST
                 } else if rules.len() / protocol::FIREWALL_RULE_SIZE > protocol::FIREWALL_RULES_MAX {
                     protocol::NO_ROOM
+                } else if !self.wall_ready() {
+                    protocol::TIMED_OUT
                 } else {
                     let decoded: Option<alloc::vec::Vec<_>> = rules.as_chunks::<{ protocol::FIREWALL_RULE_SIZE }>().0.iter().map(|bytes| net::firewall::Rule::from_bytes(bytes)).collect();
                     match (net::firewall::Policy::from_byte(policy), decoded) {
@@ -2628,7 +2642,6 @@ impl Service {
                             match self.stack.set_firewall(net::firewall::Config { policy, rules }) {
                                 Ok(()) => {
                                     println!("[net] firewall: {count} rule{} now, listeners {}", if count == 1 { "" } else { "s" }, net::firewall::text::listeners_word(policy.listeners));
-                                    self.wall_set_by_hand(false);
                                     self.said_closed.clear();
                                     protocol::OK
                                 }
@@ -2641,6 +2654,9 @@ impl Service {
                 answer(reply, &[status]);
             }
             ([protocol::FIREWALL_GET], &[reply]) => {
+                if admin {
+                    let _ = self.wall_ready();
+                }
                 let mut message = alloc::vec![protocol::OK];
                 match self.stack.firewall() {
                     Some((config, hits)) => {
