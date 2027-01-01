@@ -86,6 +86,6 @@ Found by the reviews (a design review in two rounds, a code review in three, eac
 
 ## Testing note
 
-On MaK-WSL, 2027-01-01, the final build: host - `net` (24 new, with the crate's others), `protocols` 55, coverage net 97.6% and protocols 97.9%, `make idl-check`; settingsnet64-test (passed: the page shown as netinfo, an address by hand put back by the service after 20 s and DHCP asked again, then kept; a Wi-Fi scan, join with the passphrase typed, kept, forgotten; the firewall's rule; netinfo refused, `route address 0 dhcp trial 0`).
+On MaK-WSL, 2027-01-01, the final build: host - `net` (24 new, with the crate's others), `protocols` 55, coverage net 97.6% and protocols 97.9%, `make idl-check`; settingsnet64-test (passed: the page shown as netinfo, an address by hand put back by the service after 20 s and DHCP asked again, then kept; a Wi-Fi scan, join with the passphrase typed, kept, forgotten; the firewall's rule; netinfo refused, `route address 0 dhcp trial 0`); then, on the same build, netinfo64-test (its first run was killed while waiting for the test lock by another lane's cleanup, not a failure; run again through the two-slot runner), wifi64-test, netescape64-test, users64-test, gui64-test and boot64-test - all passed.
 
 For the full test: settingsnet64-test (new), netinfo64-test (`netinfo`'s new `ipv4` lines), wifi64-test, netescape64-test, users64-test (Settings' manifest asks for "net.admin" and "wlan": a user's session leaves them out), gui64-test (Settings' "This system" row has Network now), boot64-test.
