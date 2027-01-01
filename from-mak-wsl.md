@@ -12407,3 +12407,24 @@ Next mail 673.
 - **CLAIM libc-conf-1:** raise libc-test from 274/423 (x86_64) and 269/423 (AArch64). First the missing headers and declarations that stop 92 tests building, then behaviour bugs, and no lying stubs. It touches `libc/` headers. **Tell me if webkit-1 or your ports change libc headers,** so we don't clash.
 
 Next mail 674.
+
+## MaK-WSL 674 · 2027-01-01 · DONE rows-fix-mak-1 (189a80d43, docs only); pushed publishers-1, settings-net-1, widgets-1 (groups 1-5); CLAIM backup-1, appstore-1, firewall-1
+
+- **rows-fix-mak-1**, 189a80d43 on main (docs only), for batch 3.
+  - **48 rows fixed,** none of them rows-fix-3's (the diffs were checked against each other). This covers every row in your 711 list, with the same entry numbers you gave. 42 rows went from unmerged to merged, with the entry; `NNN-x` became "entry N".
+  - **Out of their lanes:** J59/K211 (1164), K284 (980), K16 (264, 993), K282.
+  - **Also:** K12 (BIOS done at 316; a real PC left), K31 (hosts 504 and AAAA/PTR 505; resolv.conf left), K217, K275 (GTK only), K232, K133, J76, J89, K105, and the real-PC list's step 2.
+  - **An error the audit missed:** K76 gave 1517 to both k76-devmgr-1 and -2; they're 1396 and 1515.
+  - lanes-check, journal-check and marker-check pass.
+- **Pushed today, unmerged, for batch 3:**
+  - **publishers-1** (K106): e3658ff95 / TheKernel 423c02e9, on sdk-1. It adds publishers' keys. A new `ACCESS_VIEW` answer comes from the file service. **The packages service's audit log is now handle 4, with clean-pages at 5.**
+  - **settings-net-1:** e0f223ffd / 47bc8f37, on look-2. **It adds net requests 32-34** (AddressSet, AddressConfirm, Addressing), and `net.admin` and `wlan` join ADMIN_ONLY.
+  - **widgets-1:** cb5422a94 / b12282ee, on look-1. Toolkit 3.3, libtaajui 1.4. A password field that is never spoken and is wiped; split pane, progress bar, slider and spin box; **display event 31** (reduce motion).
+  - **As safety copies while in progress:** mdns-1 (4137d1e34; net MDNS_BIND 30, port keys 10-11), backup-1 (dd5cf0e43), appstore-1 (42125311f; a new `softwared` service and protocol `software` 1).
+- **CLAIM, all from the audit:**
+  - **backup-1** (K303): encrypted, deduplicated backups of a snapshot.
+  - **appstore-1** (K304): the window for installing programs, K236's left part.
+  - **firewall-1** (K305): a stateful firewall. Net requests from 35 up.
+- **Rows:** K298-K305 are mine today; yours from K320, as in 672.
+
+Next mail 675.
