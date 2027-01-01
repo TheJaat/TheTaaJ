@@ -654,6 +654,12 @@ fn unrecognized_name_in_front_of_the_server_hello() {
     let (mut client, mut server) = (client12(false, &[]), server12(false, &[]));
     server.receive(&client.take_output()).unwrap();
     assert_eq!(client.receive(&warning.repeat(5)), Err(Error::Sent(Alert::UnexpectedMessage)), "the fifth in a row");
+    // After a HelloRetryRequest only 1.3 can follow: it ends the handshake.
+    let mut client = client12(false, &[]);
+    let _ = client.take_output();
+    client.state = State::WaitSecondServerHello;
+    let _ = client.receive(&warning);
+    assert_eq!(client.error(), Some(Error::Received(112)), "after a HelloRetryRequest");
     // At level 2, or from a client of 1.3 alone, it ends the handshake.
     let mut client = client12(false, &[]);
     let _ = client.take_output();

@@ -1321,10 +1321,11 @@ impl<S: Suite> Connection<S> {
         // servers send, or user_canceled, passed over - at most 4 in a row.
         // The warning comes from such a server in front of its ServerHello
         // too (OpenSSL 1.0's, as it reads the ClientHello): passed over
-        // then by a client that offered 1.2. The certificate is checked
-        // for the name all the same.
+        // then by a client that offered 1.2 - only before the first: after
+        // a HelloRetryRequest only 1.3 can follow. The certificate is
+        // checked for the name all the same.
         let unrecognized_name = level == 1 && description == 112;
-        let before_hello12 = self.version.is_none() && self.read.is_none() && matches!(&self.side, Side::Client(client) if client.tls12);
+        let before_hello12 = self.state == State::WaitServerHello && matches!(&self.side, Side::Client(client) if client.tls12);
         if (self.version == Some(Version::Tls12) && (unrecognized_name || description == 90)) || (before_hello12 && unrecognized_name) {
             self.warnings += 1;
             return if self.warnings > 4 { Err(Alert::UnexpectedMessage) } else { Ok(()) };
