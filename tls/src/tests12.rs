@@ -617,7 +617,7 @@ fn the_c_calls_over_tls12() {
         // refused, close_notify goes out, the words say why; reading goes on.
         (*tls).connection.blocks12 = BLOCKS_PER_KEY12 - 2;
         assert_eq!(taaj_tls_write(tls, [0u8; 17].as_ptr(), 17), -1);
-        assert_eq!(CStr::from_ptr(taaj_tls_error(tls)).to_bytes(), WORN_OUT.as_bytes());
+        assert_eq!(CStr::from_ptr(taaj_tls_error(tls)), WORN_OUT);
         assert_eq!(taaj_tls_certificate_refused(tls), 0);
         server.write(b"the reply").unwrap();
         pump(tls, &mut server);
@@ -625,9 +625,57 @@ fn the_c_calls_over_tls12() {
         let mut got = [0u8; 16];
         assert_eq!(taaj_tls_read(tls, got.as_mut_ptr(), got.len()), 9, "reading goes on");
         assert_eq!(taaj_tls_write(tls, b"x".as_ptr(), 1), -1);
-        // What was agreed stays, for as long as the connection.
+        // A fault after it is said in its place; what was said before is
+        // still there to read (it is static).
+        let before = taaj_tls_error(tls);
+        let junk = [23u8, 3, 3, 0, 30, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30];
+        assert_eq!(taaj_tls_receive(tls, junk.as_ptr(), junk.len()), -1);
+        assert!(CStr::from_ptr(taaj_tls_error(tls)).to_str().unwrap().starts_with("the connection was refused: "));
+        assert_eq!(CStr::from_ptr(before), WORN_OUT);
+        // What was agreed stays, for as long as the connection, ended or not.
         assert_eq!(taaj_tls_version(tls), TLS_1_2);
         assert_eq!(CStr::from_ptr(taaj_tls_alpn(tls)), c"h2");
         taaj_tls_free(tls);
     }
+}
+
+#[test]
+fn unrecognized_name_in_front_of_the_server_hello() {
+    // A client that offered 1.2 passes the warning over, at most 4 in a
+    // row, and the handshake goes on.
+    let warning = [ALERT, 3, 3, 0, 2, 1, 112];
+    let (mut client, mut server) = (client12(false, &[]), server12(false, &[]));
+    server.receive(&client.take_output()).unwrap();
+    let mut flight = warning.repeat(4);
+    flight.extend_from_slice(&server.take_output());
+    client.receive(&flight).unwrap();
+    assert_eq!(talk(&mut client, &mut server), (Ok(()), Ok(())));
+    assert!(client.is_connected());
+    let (mut client, mut server) = (client12(false, &[]), server12(false, &[]));
+    server.receive(&client.take_output()).unwrap();
+    assert_eq!(client.receive(&warning.repeat(5)), Err(Error::Sent(Alert::UnexpectedMessage)), "the fifth in a row");
+    // At level 2, or from a client of 1.3 alone, it ends the handshake.
+    let mut client = client12(false, &[]);
+    let _ = client.take_output();
+    let _ = client.receive(&[ALERT, 3, 3, 0, 2, 2, 112]);
+    assert_eq!(client.error(), Some(Error::Received(112)));
+    let config = ClientConfig { name: String::from("taaj.test"), trust: Trust::Anchors(Anchors::new(alloc::vec![certificate("root")]).unwrap()), now: NOW, random: [3; CLIENT_RANDOM] };
+    let mut client = Connection::<Ours>::client(config).unwrap();
+    let _ = client.take_output();
+    let _ = client.receive(&warning);
+    assert_eq!(client.error(), Some(Error::Received(112)), "1.3 alone: as before");
+}
+
+#[test]
+fn no_renegotiation_warning_after_close_notify() {
+    let (mut client, mut server) = connected12(&[], &[]);
+    server.seal(HANDSHAKE, &[HELLO_REQUEST, 0, 0, 0]).unwrap();
+    client.receive(&server.take_output()).unwrap();
+    assert!(!client.take_output().is_empty(), "the warning, while open");
+    client.close();
+    let _ = client.take_output();
+    server.seal(HANDSHAKE, &[HELLO_REQUEST, 0, 0, 0]).unwrap();
+    client.receive(&server.take_output()).unwrap();
+    assert!(client.take_output().is_empty(), "nothing sealed after close_notify");
+    assert!(client.error().is_none());
 }

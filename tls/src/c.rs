@@ -67,7 +67,9 @@ struct Agreed {
 
 /// `struct taaj_tls_options` (tls12-1): what a client offers beyond
 /// 1.3. Its first field is its size, so that a later version may add
-/// fields without breaking programs built before.
+/// fields without breaking programs built before. A field is only ever
+/// added at the end - never in the padding after `min_version`, which
+/// would not change the size, so that an older library would not see it.
 #[repr(C)]
 pub struct TaajTlsOptions {
     pub size: usize,
@@ -88,8 +90,9 @@ pub const TLS_1_3: c_int = 0x0304;
 
 /// What taaj_tls_error says once a TLS 1.2 connection's AES-GCM key has
 /// sealed all it may (docs/design/tls12.md): writing has ended, reading
-/// goes on.
-pub const WORN_OUT: &str = "closed: the connection's key has sealed all it may; a new connection is needed";
+/// goes on. Static, so that a fault after it (reading goes on) can be
+/// said in its place without freeing what a program may still hold.
+pub const WORN_OUT: &CStr = c"closed: the connection's key has sealed all it may; a new connection is needed";
 
 /// `options` as the crate's, or None if they are not ones allowed.
 /// NULL is none: TLS 1.3 alone, no ALPN.
@@ -126,7 +129,9 @@ unsafe fn client_options(options: *const TaajTlsOptions) -> Option<ClientOptions
     };
     let mut alpn = Vec::new();
     if options.alpn_count > 0 {
-        if options.alpn.is_null() {
+        // Each name takes at least 2 of the list's 2^16 - 3 bytes: a count
+        // past that is refused before any pointer is read.
+        if options.alpn.is_null() || options.alpn_count > (0xFFFF - 2) / 2 {
             return None;
         }
         // SAFETY: `alpn_count` pointers, as the caller says.
@@ -222,8 +227,6 @@ impl TaajTls {
         if self.message.is_empty() {
             if let Some(error) = self.connection.error() {
                 self.message = c_string(describe(error).as_bytes());
-            } else if self.connection.worn_out() {
-                self.message = c_string(WORN_OUT.as_bytes());
             }
         }
         if self.agreed.is_none() && self.connection.is_connected() {
@@ -457,6 +460,7 @@ pub unsafe extern "C" fn taaj_tls_error(tls: *const TaajTls) -> *const c_char {
     // SAFETY: NULL or a live connection.
     match unsafe { tls.as_ref() } {
         Some(tls) if !tls.message.is_empty() => tls.message.as_ptr().cast(),
+        Some(tls) if tls.connection.worn_out() => WORN_OUT.as_ptr(),
         _ => core::ptr::null(),
     }
 }

@@ -56,7 +56,8 @@ typedef struct taaj_tls taaj_tls;
  * speak 1.3 cannot make this client speak 1.2). Nothing else.
  * alpn, alpn_count: the application protocols offered (ALPN, RFC 7301),
  * in the program's order ("h2", "http/1.1"): each 1 to 255 bytes, none
- * twice; copied when the client is made. alpn_count 0: none offered. */
+ * twice; copied when the client is made. alpn_count 0: none offered.
+ * (Fields are only ever added at the end.) */
 struct taaj_tls_options {
     size_t size;
     int min_version;
@@ -121,10 +122,11 @@ int taaj_tls_write(taaj_tls *tls, const void *bytes, size_t length);
 int taaj_tls_peer_closed(const taaj_tls *tls);
 /* close_notify, for taaj_tls_output: nothing more will be written. */
 void taaj_tls_close(taaj_tls *tls);
-/* Why the connection ended with a fault, or stopped writing (the TLS
- * 1.2 key above), in words, or NULL while neither; valid until
- * taaj_tls_free. A certificate refused starts "the server's certificate
- * was refused: ". */
+/* Why the connection ended with a fault, or else why it stopped writing
+ * (the TLS 1.2 key above), in words, or NULL while neither; each string
+ * valid until taaj_tls_free, even once a fault is said in the place of
+ * the key's. A certificate refused starts "the server's certificate was
+ * refused: ". */
 const char *taaj_tls_error(const taaj_tls *tls);
 /* 1 if it ended because the server's certificate was refused (not
  * trusted, not for this host, not valid now, not of a kind read). */

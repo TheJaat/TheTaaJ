@@ -394,6 +394,9 @@ fn options_refused_and_options_of_none() {
     assert!(!made(&options(0, &[c"h2".as_ptr(), c"h2".as_ptr()])), "twice");
     assert!(!made(&options(0, &[c"h2".as_ptr(), ptr::null()])), "a NULL name");
     assert!(!made(&TaajTlsOptions { alpn: ptr::null(), ..options(0, &[c"h2".as_ptr()]) }), "names counted, none given");
+    let one = [c"h2".as_ptr()];
+    assert!(!made(&TaajTlsOptions { alpn_count: usize::MAX, ..options(0, &one) }), "a count no list has: refused before reading");
+    assert!(!made(&TaajTlsOptions { alpn_count: 0x8000, ..options(0, &one) }), "more names than ALPN holds");
     // Names past what ALPN's list holds (2^16 - 3 bytes encoded).
     let many: Vec<CString> = (0..300).map(|n| CString::new(format!("{n:0>250}")).unwrap()).collect();
     let pointers: Vec<_> = many.iter().map(|name| name.as_ptr()).collect();

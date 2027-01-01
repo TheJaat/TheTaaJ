@@ -1,8 +1,8 @@
-/* curl-taaj-tls-host.c - the two calls of taaj/tls.h that need the
+/* curl-taaj-tls-host.c - the calls of taaj/tls.h that need the
  * machine (libc/src/tls_trust.rs on TheTaaJ), for the host
  * (tools/curl-taaj-tls-test.sh, k261-tls-1): there the rest of taaj/tls.h
  * is the tls crate's C names (tls/src/c.rs, --features c), the same code
- * as TheTaaJ's C library has. These two do as tls_trust.rs does: every
+ * as TheTaaJ's C library has. These do as tls_trust.rs does: every
  * *.der file of a directory in byte order of the names, and a client with
  * the clock's time and the kernel's random bytes. */
 #define _GNU_SOURCE
@@ -58,14 +58,19 @@ int taaj_tls_trust_load(taaj_tls_trust *trust, const char *directory)
     return added;
 }
 
-taaj_tls *taaj_tls_client(const char *host, const taaj_tls_trust *trust)
+taaj_tls *taaj_tls_client_options(const char *host, const taaj_tls_trust *trust, const struct taaj_tls_options *options)
 {
     uint8_t random[TAAJ_TLS_RANDOM];
     taaj_tls *tls;
 
     if (getrandom(random, sizeof(random), 0) != (ssize_t)sizeof(random))
         return NULL;
-    tls = taaj_tls_client_with(host, trust, (int64_t)time(NULL), random);
+    tls = taaj_tls_client_options_with(host, trust, options, (int64_t)time(NULL), random);
     memset(random, 0, sizeof(random));
     return tls;
+}
+
+taaj_tls *taaj_tls_client(const char *host, const taaj_tls_trust *trust)
+{
+    return taaj_tls_client_options(host, trust, NULL);
 }

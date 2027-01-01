@@ -1271,6 +1271,11 @@ impl<S: Suite> Connection<S> {
         if self.version == Some(Version::Tls12) {
             return self.record12(header, body);
         }
+        // The warnings passed over in front of a ServerHello (`alert`)
+        // are counted in a row, as record12 counts them.
+        if header[0] != ALERT {
+            self.warnings = 0;
+        }
         // A handshake message begun goes on in the next record, with
         // nothing else between (5.1).
         let mid_message = !self.messages.is_empty();
@@ -1314,7 +1319,13 @@ impl<S: Suite> Connection<S> {
         let &[level, description] = content else { return Err(Alert::DecodeError) };
         // TLS 1.2 (tls12-1): a warning unrecognized_name, which misconfigured
         // servers send, or user_canceled, passed over - at most 4 in a row.
-        if self.version == Some(Version::Tls12) && ((level == 1 && description == 112) || description == 90) {
+        // The warning comes from such a server in front of its ServerHello
+        // too (OpenSSL 1.0's, as it reads the ClientHello): passed over
+        // then by a client that offered 1.2. The certificate is checked
+        // for the name all the same.
+        let unrecognized_name = level == 1 && description == 112;
+        let before_hello12 = self.version.is_none() && self.read.is_none() && matches!(&self.side, Side::Client(client) if client.tls12);
+        if (self.version == Some(Version::Tls12) && (unrecognized_name || description == 90)) || (before_hello12 && unrecognized_name) {
             self.warnings += 1;
             return if self.warnings > 4 { Err(Alert::UnexpectedMessage) } else { Ok(()) };
         }
@@ -1331,6 +1342,15 @@ impl<S: Suite> Connection<S> {
                 Ok(())
             }
         }
+    }
+
+    /// The warning no_renegotiation, sent - unless close_notify was:
+    /// nothing is sealed after it (RFC 5246 7.2.1).
+    fn refuse_renegotiation(&mut self) -> Result<(), Alert> {
+        if self.closed {
+            return Ok(());
+        }
+        self.send_alert(Alert::NoRenegotiation).map_err(|_| Alert::InternalError)
     }
 
     /// Handshake bytes: each whole message among them handled.
@@ -1384,11 +1404,11 @@ impl<S: Suite> Connection<S> {
                 if !body.is_empty() {
                     return Err(Alert::DecodeError);
                 }
-                self.send_alert(Alert::NoRenegotiation).map_err(|_| Alert::InternalError)?;
+                self.refuse_renegotiation()?;
                 Ok(false)
             }
             (State::Connected, CLIENT_HELLO) if self.version == Some(Version::Tls12) && matches!(self.side, Side::Server(_)) => {
-                self.send_alert(Alert::NoRenegotiation).map_err(|_| Alert::InternalError)?;
+                self.refuse_renegotiation()?;
                 Ok(false)
             }
             (State::WaitEncryptedExtensions, ENCRYPTED_EXTENSIONS) => {
