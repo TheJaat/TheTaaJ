@@ -1944,6 +1944,11 @@ struct ShardThread {
     /// Which listener's turn comes first in the next look for new
     /// connections (net-fast-5: a port's listeners take them in turn).
     accept_turn: usize,
+    /// Listeners (by slot) whose program's queue was full at the last
+    /// hand-over: looked at for room before a connection is taken for
+    /// them, so that it stays in the port's queue meanwhile rather than
+    /// being taken and let go - one a tick - while the program is slow.
+    full: [bool; LISTENERS],
     /// Its own: frames the driver had no room for, whether the driver
     /// seemed stuck, frames dropped on purpose (K35's test) and the dice.
     lost: u64,
@@ -2406,6 +2411,11 @@ impl ShardThread {
         let shared = Arc::clone(&self.shared);
         let mut listeners = shared.listeners.lock();
         let mut changed = [false; LISTENERS];
+        // Listeners whose program is there but could not be handed one
+        // (its queue full, or no room for the handles): passed over for
+        // the rest of this turn, so that one refusal does not abort every
+        // connection waiting for the port.
+        let mut refused = [false; LISTENERS];
         let start = self.accept_turn;
         self.accept_turn = (self.accept_turn + 1) % LISTENERS;
         let mut handed_any = true;
@@ -2414,8 +2424,19 @@ impl ShardThread {
             for turn in 0..LISTENERS {
                 let k = (start + turn) % LISTENERS;
                 let Some(listener) = listeners[k].as_mut() else { continue };
-                if listener.wanted == 0 {
+                if listener.wanted == 0 || refused[k] {
                     continue;
+                }
+                // Its queue full last time: taken only once it has room
+                // (a look, only then: not a cost of every hand-over).
+                if self.full[k] {
+                    if taaj::wait_writable(listener.channel, Some(0)) == Ok(true) {
+                        self.full[k] = false;
+                    } else {
+                        refused[k] = true;
+                        self.retry = Some(self.retry.map_or(now + 1, |retry| retry.min(now + 1)));
+                        continue;
+                    }
                 }
                 let taken = if listener.deferred {
                     let taken = self.stack.tcp_accept_deferred(listener.port, ms.saturating_sub(protocol::DEFER_MS));
@@ -2431,7 +2452,6 @@ impl ShardThread {
                 };
                 let Some((n, from, from_port)) = taken else { continue };
                 handed_any = true;
-                changed[k] = true;
                 // From an IPv6 machine, to a program listening for
                 // IPv4's alone: nobody here for it.
                 let message = match (listener.six, from) {
@@ -2485,13 +2505,41 @@ impl ShardThread {
                 });
                 match handed {
                     Ok(ours) => {
+                        // One fewer asked for: kept again, below.
+                        changed[k] = true;
+                        self.full[k] = false;
                         self.rings[n] = offered;
                         self.streams[n] = Some(Stream { channel: ours, connecting: None, shut: false, end_told: false, ringed, rings_in_answer: false });
                         self.firsts[n] = None;
                     }
-                    // Its program is not reading, or has gone (which
-                    // `listener` will notice): nobody to give it to.
-                    Err(_) => self.stack.tcp_abort(n, ms, &mut wire),
+                    // Not handed over: the connection is let go (it was
+                    // taken from the port's queue, and cannot go back).
+                    // Its program gone (which `listener` will notice):
+                    // nobody to give it to. Still there - its queue full,
+                    // no room for the handles, or no channel to be had
+                    // here: the one it asked for is still owed it, so
+                    // `wanted` is given back (else the program waits for
+                    // ever on an ask this service counts as served, and
+                    // the hold keeps that count), the listener is passed
+                    // over for the rest of this turn, and the thread
+                    // looks again next tick: nothing says when the
+                    // program's queue has room again, and the connections
+                    // still waiting for the port may bring no frame (a
+                    // client waiting for the server to speak first).
+                    // Gone, it takes no more: `wanted` 0, so that another
+                    // listener of the port (LISTENER_SHARE) takes them.
+                    Err(error) => {
+                        self.stack.tcp_abort(n, ms, &mut wire);
+                        refused[k] = true;
+                        self.full[k] = error == Error::QueueFull;
+                        if error == Error::PeerClosed {
+                            listener.wanted = 0;
+                            changed[k] = true;
+                        } else {
+                            listener.wanted += 1;
+                            self.retry = Some(self.retry.map_or(now + 1, |retry| retry.min(now + 1)));
+                        }
+                    }
                 }
             }
         }
@@ -3341,6 +3389,7 @@ fn main() -> i64 {
             record: alloc::vec![0u8; protocol::STREAM_RECORD_MAX].into_boxed_slice(),
             retry: None,
             accept_turn: 0,
+            full: [false; LISTENERS],
             lost: 0,
             stuck: false,
             loss: 0,

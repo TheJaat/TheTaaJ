@@ -121,6 +121,15 @@ Found by the independent review, fixed before the commit:
 7. **A held record did not start its time over at the other end's FIN again**, as a TIME-WAIT in its place does (and Linux): with the last ACK lost, the four numbers were kept up to 10 s less than before. Now any segment but a RST or a bare ACK in order starts it over; the record goes to the back of the line with its new end. A bare ACK in order is no longer answered (an answer could draw a RST that ends it).
 8. **At TIME_WAITS_MAX a TIME-WAIT kept its place**, so past 32768 records in 10 s (about 3300 connections a second, under what was measured) the places filled again and new connections waited. Now the oldest record is let go early, counted and said; the cap is 61440. (Asked for by the lane's coordinator.)
 9. **Any segment restarted a held record's time** (bug 7's fix, as the TIME-WAIT in its place did): a stranger knowing the four ends could keep it for ever. Now only the FIN again or an ACK of its FIN.
+10. **A failed hand-over did not give back the connection asked for** (found reviewing the merge). `pump` took one from a listener's `wanted` before sending the connection. When the send failed with the program still there (its listener's queue full, no room for the handles, or no channel to be had in net), the connection was let go and the count was not given back. The program waited for ever on an ask net counted as served, and the hold kept that count through a restart.
+    - Now, on any failure but the program gone (PeerClosed), `wanted` is given back, and the listener is passed over for the rest of the turn, so one refusal does not abort every connection waiting for the port.
+    - The shard's thread also looks again next tick. Nothing says when the program's queue has room again, and the connections waiting for the port may bring no frame: a client waiting for the server to speak first.
+    - After a full queue (QueueFull), the listener's channel is looked at for room before another connection is taken for it. Until there is room, the connections stay in the port's queue, or go to another listener of the port. They are not taken and let go one a tick while the program is slow. The look is made only then, so it costs nothing on an ordinary hand-over.
+    - The connection is still let go: it was already taken from the port's queue.
+    - With its program gone, a listener's `wanted` becomes 0, and it takes no more in that turn. Before, it went on taking, and aborting, up to its count of connections that another listener of the port could have had.
+    - The listener is kept again only when its count changed (a hand-over, or its program gone), not at every accept.
+    - Not host-testable: the branch is in net's `pump`, in the no_std user crate.
+    - Checked by net's host tests, `tcp64-test` and `netstress64-test`, and by an independent review in three rounds. Round 1: the look again next tick, and `wanted` 0 for a listener whose program is gone. Round 2: the look for room before taking, since the retry alone took and let go one connection a tick. Round 3: nothing blocking. tcp64 again (netsurvive 29 checks, all passed) and netstress64 pass on this code.
 
 Found by measuring: base's 29 a second (above).
 
@@ -172,7 +181,7 @@ Found by measuring: base's 29 a second (above).
   - *Blocking:* the shards went on handing connections over, and keeping their listeners, while and after the control thread settled. A decrement owed then was lost, leaving keeper one count too high, which could make step 7 flaky. Fixed by the listeners' lock (2).
   - The settle's first bound, ANSWER_WAIT (10 s), was past init's watchdog: now 1 s.
   - The OWED lock on every shard turn: now OWING first.
-  - Not taken: the host test does not exercise `settle_owed` (the user crate has no host tests). Also `pump`'s `wanted -= 1` is not undone when the hand-over's send fails: that is this branch's older code, left as it was and listed under Not done below.
+  - Not taken: the host test does not exercise `settle_owed` (the user crate has no host tests). Also `pump`'s `wanted -= 1` is not undone when the hand-over's send fails: this branch's older code. It was then fixed after the reviews, as Bug 10.
 - Round 2:
   - *Blocking:* `return 5` dropped the lock's guard before the process ended, so a shard could still keep in that gap. Fixed by forgetting the guard.
   - No deadlock: the order is always listeners, then OWED, and nothing under the listeners' lock waits on the control thread.
@@ -180,7 +189,6 @@ Found by measuring: base's 29 a second (above).
 - Round 3: nothing blocking.
 - Round 4: step 7's pacing: nothing blocking.
 
-**Not done (added).** A shard's failed hand-over (`Err` from the send in `pump`) does not give back the count it took from `wanted`. If the send fails while the program is still there (its queue full, say), the program waits on an ask net thinks it has served. This is older code from this branch.
 
 **Tests (after the merge).**
 - Host, `cargo test --release`:
