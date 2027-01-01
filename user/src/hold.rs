@@ -31,6 +31,16 @@ type Payload = (Vec<u8>, Vec<Handle>);
 /// finds it twice: its lock's keeps and the served tree's).
 static OWED: crate::sync::Mutex<Owed<Payload>> = crate::sync::Mutex::new(Owed::new());
 
+/// Whether anything is owed, as of the last change to OWED under its
+/// lock: read without the lock by `owed_deadline`, which net's threads
+/// ask every turn - the lock only when something is.
+static OWING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// OWING brought up to date; called under OWED's lock after a change.
+fn note_owing(owed: &Owed<Payload>) {
+    OWING.store(!owed.is_empty(), core::sync::atomic::Ordering::Release);
+}
+
 /// A keep refused for the owed list's bounds was said; said again once
 /// the list has emptied.
 static REFUSED_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -109,6 +119,7 @@ impl Hold {
         for (sent, payload) in owed.flush(crate::ticks(), |name, op| self.send_op(name, op)) {
             let_go(payload, sent);
         }
+        note_owing(owed);
         if owed.is_empty() {
             REFUSED_SAID.store(false, core::sync::atomic::Ordering::Relaxed);
         }
@@ -123,7 +134,34 @@ impl Hold {
 
     /// When the keeps and forgets owed are to be tried again, if any are.
     pub fn owed_deadline(&self) -> Option<u64> {
+        if !OWING.load(core::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         OWED.lock().deadline()
+    }
+
+    /// The keeps and forgets owed, all sent, waiting for room in init's
+    /// queue until tick `until`: for a service about to end on purpose
+    /// (net's RESTART, net-fast-5), whose owed list would end with it -
+    /// and the next one take back what was kept before the last changes
+    /// (a listener's connections asked for, too few: an accept that
+    /// never comes). Whether nothing is owed now. OWED's lock is let
+    /// go while it waits; a caller whose other threads may still keep
+    /// stops them first (net holds its listeners' lock), or what they
+    /// owe after this is lost with the process.
+    pub fn settle_owed(&self, until: u64) -> bool {
+        loop {
+            {
+                let mut owed = OWED.lock();
+                self.flush_locked(&mut owed);
+                if owed.is_empty() {
+                    return true;
+                }
+            }
+            if crate::ticks() >= until || !crate::wait_writable(self.channel, Some(until)).unwrap_or(false) {
+                return OWED.lock().is_empty();
+            }
+        }
     }
 
     /// `op` under `name`: sent at once if nothing is owed and init has
@@ -155,7 +193,9 @@ impl Hold {
             Op::Keep((_, copies)) => copies.len(),
             Op::Forget => 0,
         };
-        match owed.owe(name, op, handles, crate::ticks()) {
+        let owing = owed.owe(name, op, handles, crate::ticks());
+        note_owing(&owed);
+        match owing {
             Ok(replaced) => {
                 if let Some(payload) = replaced {
                     let_go(payload, false);

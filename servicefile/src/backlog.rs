@@ -713,4 +713,98 @@ mod tests {
         let listed: Vec<(&str, &Op<u32>)> = owed.iter().collect();
         assert_eq!(listed, [("watch.1", &Op::Forget), ("key", &Op::Keep(7))]);
     }
+
+    /// A service's keep or forget as `Hold::put` makes it: what is owed
+    /// tried first; sent at once only if nothing is owed and there is
+    /// room, else owed. Whether it was refused (the "could not be kept"
+    /// line).
+    fn put(owed: &mut Owed<u32>, keeper: &mut Keeper, name: &str, op: Op<u32>, now: u64) -> bool {
+        let offer = |keeper: &mut Keeper, name: &str, op: &Op<u32>| match op {
+            Op::Keep(value) => keeper.offer(&(true, String::from(name), *value)),
+            Op::Forget => keeper.offer(&(false, String::from(name), 0)),
+        };
+        owed.flush(now, |name, op| offer(keeper, name, op));
+        if owed.is_empty() && offer(keeper, name, &op) == Try::Sent {
+            return false;
+        }
+        let handles = usize::from(matches!(op, Op::Keep(_)));
+        owed.owe(name, op, handles, now).is_err()
+    }
+
+    /// net-fast-5's listeners under `netbench -e`: a port's two listeners
+    /// ("listen.P" and LISTENER_SHARE's "listen.P.1") each kept again at
+    /// every ask and every hand-over - thousands a second, with init's
+    /// queue (32 here) full most of the time. Through the owed list none
+    /// is refused, at most one is owed a listener, and what keeper ends
+    /// with is each listener's last count - also when the service ends
+    /// on purpose mid-burst and sends what it owes first (net's
+    /// `settle_owed`). Dropped when full (net-fast-5 before the merge),
+    /// keeper ends with an older count: the restart's accept never comes.
+    #[test]
+    fn a_listeners_keeps_at_every_take_end_with_its_last_count() {
+        let names = ["listen.7", "listen.7.1"];
+        for pace in [1, 2, 5, 40] {
+            for end_at in [None, Some(777)] {
+                let mut keeper = Keeper::new(32);
+                let mut owed: Owed<u32> = Owed::new();
+                let mut wanted = [0u32; 2];
+                let mut refused = 0;
+                let mut now = 0;
+                for take in 0..3000u32 {
+                    if end_at == Some(take) {
+                        break;
+                    }
+                    let n = (take % 2) as usize;
+                    // The program's ask, then the connection handed over.
+                    wanted[n] += 1;
+                    refused += usize::from(put(&mut owed, &mut keeper, names[n], Op::Keep(wanted[n]), now));
+                    wanted[n] -= 1;
+                    refused += usize::from(put(&mut owed, &mut keeper, names[n], Op::Keep(wanted[n]), now));
+                    if take % 3 == 0 {
+                        // One left asked for, now and then.
+                        wanted[n] += 1;
+                        refused += usize::from(put(&mut owed, &mut keeper, names[n], Op::Keep(wanted[n]), now));
+                    }
+                    assert!(owed.len() <= 2 && owed.handles() <= 2, "one owed a listener");
+                    if take % 4 == 0 {
+                        keeper.file(pace);
+                        now += 1;
+                    }
+                }
+                assert_eq!(refused, 0, "pace {pace}: no keep refused");
+                // The end (or the service's loop later): what is owed
+                // sent as keeper makes room.
+                let mut passes = 0;
+                while !owed.is_empty() || !keeper.queue.is_empty() {
+                    passes += 1;
+                    assert!(passes < 10_000, "never settled");
+                    owed.flush(now, |name, op| match op {
+                        Op::Keep(value) => keeper.offer(&(true, String::from(name), *value)),
+                        Op::Forget => keeper.offer(&(false, String::from(name), 0)),
+                    });
+                    keeper.file(pace);
+                    now += 1;
+                }
+                for (n, name) in names.iter().enumerate() {
+                    assert_eq!(keeper.kept.get(*name), Some(&wanted[n]), "pace {pace}, end {end_at:?}: {name}'s last count kept");
+                }
+            }
+        }
+        // The rule before: a keep that finds no room dropped.
+        let mut keeper = Keeper::new(32);
+        let mut wanted = 0;
+        for take in 0..3000u32 {
+            wanted += 1;
+            let _ = keeper.offer(&(true, String::from("listen.7"), wanted));
+            if take % 5 != 0 {
+                wanted -= 1;
+                let _ = keeper.offer(&(true, String::from("listen.7"), wanted));
+            }
+            if take % 4 == 0 {
+                keeper.file(1);
+            }
+        }
+        keeper.file(usize::MAX);
+        assert_ne!(keeper.kept.get("listen.7"), Some(&wanted), "dropped keeps leave an older count kept");
+    }
 }

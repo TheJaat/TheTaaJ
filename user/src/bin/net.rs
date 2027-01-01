@@ -939,6 +939,10 @@ fn keep_socket(hold: Option<&Hold>, socket: &Socket) {
     }
 }
 
+/// How long the keeps and forgets owed are waited for at a RESTART's
+/// end: a second.
+const SETTLE_WAIT: u64 = 100;
+
 /// Listener `listener` left in the hold (K59): under its port, whether
 /// it is IPv6's and how many connections its program will take, and its
 /// channel. Kept again whenever that number changes.
@@ -2083,7 +2087,22 @@ impl ShardThread {
             // while it is awake (as the control thread's): no wait then.
             let ringed = self.receives.iter().flatten().any(Frames::pending);
             let asleep = !ringed && self.receives.iter().flatten().fold(true, |all, f| f.sleep() && all);
-            let deadline = if self.stack.has_looped() || !asleep { now } else { timer.into_iter().chain(self.retry).min().unwrap_or(u64::MAX) };
+            // The keeps init had no room for (keeper-leak-1), at their
+            // time: this thread keeps its listeners as it hands their
+            // connections over (below), and the control thread may sleep
+            // long - a listener's last keep owed would wait for it, and
+            // be lost if the service died meanwhile.
+            let owed = match shared.hold.as_ref() {
+                Some(hold) => match hold.owed_deadline() {
+                    Some(when) if now >= when => {
+                        hold.flush_owed();
+                        hold.owed_deadline()
+                    }
+                    when => when,
+                },
+                None => None,
+            };
+            let deadline = if self.stack.has_looped() || !asleep { now } else { timer.into_iter().chain(self.retry).chain(owed).min().unwrap_or(u64::MAX) };
             let mut keys = [0u64; 1];
             let waited = taaj::port_wait(port, &mut keys, Some(deadline));
             for f in self.receives.iter().flatten() {
@@ -3556,7 +3575,26 @@ fn main() -> i64 {
             },
         }
         if service.ending {
+            // What is owed to the hold first (keeper-leak-1's list ends
+            // with this process): else the next service takes back a
+            // listener as it was before its last asks, and an accept
+            // asked for never comes. The listeners' lock held until the
+            // end: the shards' threads hand no more connections over, so
+            // no listener is kept again after the settle (a keep owed
+            // then would be lost with the process). Waited for up to
+            // SETTLE_WAIT, well inside init's patience with a silent
+            // service (this thread answers nothing meanwhile).
+            let shared = Arc::clone(&service.shared);
+            let _still = shared.listeners.lock();
+            let settled = shared.hold.as_ref().is_none_or(|hold| hold.settle_owed(taaj::ticks() + SETTLE_WAIT));
+            if !settled {
+                println!("[net] ending: init's queue stayed full, some keeps and forgets were not sent (the next service takes back what was kept before them)");
+            }
             println!("[net] asked to end (K59's test): its sockets and listeners are in its hold");
+            // Never let go: `return` drops main's locals before the
+            // process ends, and a shard's thread woken then could keep a
+            // listener - owed, and lost.
+            core::mem::forget(_still);
             return 5;
         }
     }

@@ -137,6 +137,69 @@ Found by measuring: base's 29 a second (above).
 - The 21 network boots pass on the final code: tcp64, net64, http64, sshd64, tls64, kill64, netescape64, netstress64, virtio-modern64, prt64, iommu64, e1000-64-tcp, netdebug64, netdebug-cards64, netbench-parallel64, netbench64, quickboot64, boot64, aarch64-net, riscv64-net and netbench-tap64. cnet's `self` says 95 checks, all passed.
 - An independent review in rounds: round 1's findings are Bugs 1-6, round 2's is Bug 7, round 3 was clean; bugs 8 and 9 and their fixes were reviewed in rounds 4-6 (round 4: the cap first set at 131072 could have held 70 MB on four shards, never given back; now 61440, and the memory given back after a burst).
 
+## Merged with main; keeps through the owed path
+
+*TheJat-WSL, 2027-01-01. origin/main (fab70a843, stack-batch-1) merged in: the branch was 82 commits behind, forked at ef3fe7d45. TheKernel: main's pointer (dfa23ac) merged into this branch's abi commit (c9b0db2f was not its ancestor). Also changed: `user/src/hold.rs` (`settle_owed`, OWING), `user/src/bin/net.rs`, `user/src/bin/netsurvive.rs` (step 7), `servicefile/src/backlog.rs` (a test).*
+
+**Why.** MaK-WSL's run of `netbench -e` on this branch printed "[hold] listen.PORT could not be kept: init's queue is full" about 1,700 times. net keeps a listener again at every ask for a connection and every hand-over, which is thousands a second under short exchanges. The branch's hold dropped a keep that found init's queue full, so keeper was left with an older count of connections asked for. After a restart, net took that count back, and an accept the program had asked for could wait for ever. Main's keeper-leak-1 owes such keeps, sends them in order and drops none.
+
+**Conflicts.**
+- `idl/abi.lock`: both sides appended lines: this branch's net ringed, connector, share and defer lines, and main's power and window lines. Both sets kept, then `make idl`; `make idl-check` passes.
+- `kernel`: the merged pointer above.
+- Everything else merged cleanly, among it main's owed-list flush in net's control loop and `servicefile/src/crashes.rs` (main's `hash` beside this branch's `guarded`).
+
+**The keeps.**
+- Every keep and forget net sends goes through `Hold::keep` or `Hold::forget`, and so through main's owed list (`put`, `flush_owed`, `owed_deadline`). That covers "listen.PORT", LISTENER_SHARE's "listen.PORT.MEMBER" (`held_as`), the deferred byte, "udp.PORT", and the forgets at a listener's close and in `take_back`. Nothing sends a raw KEEP or FORGET.
+- Keeps under one name replace each other while owed. So at most one keep a listener is owed, one handle each, far below KEEPS_MAX and HANDLES_OWED_MAX, and no keep is refused.
+- TIME-WAIT records are not kept in the hold: they live in the stack's memory.
+
+**What was added.**
+1. **The shards' threads flush what is owed at its time.** They keep their listeners as they hand connections over, while the control thread may sleep long. A keep owed by a shard waited for the control thread's next wake, and was lost if net died first. Each shard now flushes at `owed_deadline` and wakes for it. `owed_deadline` reads an atomic, OWING, before it takes the lock, so a turn with nothing owed takes no lock.
+2. **At a RESTART's end, net settles what it owes.** The owed list lives in the process and ends with it. `Hold::settle_owed` sends everything owed, waiting for room for up to SETTLE_WAIT (1 s, inside init's patience with a silent service). Before it, the control thread takes the listeners' lock and never lets it go (`mem::forget`). So no shard hands a connection over, or keeps a listener, after the settle, not even while main's locals are dropped. If init's queue stays full, net says so ("[net] ending: ... not sent").
+3. **netsurvive's step 7, a restart under load.**
+   - One thread makes loopback connections on a port with two shared, deferred listeners, writing a byte on each and taking it on either listener. That is two keeps a take.
+   - After 1 s, net is asked to end. The load goes on through the restart for 1 s more.
+   - Then each listener in turn must take a connection within two tries. A connection goes only to a listener net thinks has asked for one, so a listener whose kept count was too low never gets one.
+   - The load is paced at 10 connections a tick. Unpaced, it made 8700 in two seconds. Each connection made from here holds its port for its TIME-WAIT, so the ports ran out, and the check's connections were refused NO_ROOM (said by the check, found in a run here). That was the test's fault, not the listeners'.
+4. **Host test** `a_listeners_keeps_at_every_take_end_with_its_last_count` (servicefile).
+   - It models a port's two listeners kept at every ask and hand-over through `Hold::put`'s rule, against a keeper of 32 places that files 1 to 40 at a time. That is 3000 takes, some ended mid-burst.
+   - It checks that no keep is refused, that at most one is owed a listener, and that keeper ends with each listener's last count.
+   - The old rule (dropped when full) leaves an older count, and the test asserts that too.
+   - `settle_owed` and net's loops are in the no_std user crate, which has no host tests. They are covered by step 7 and the boots.
+
+**Review.** An independent reviewer read the merge and these changes, in three rounds.
+- Round 1:
+  - *Blocking:* the shards went on handing connections over, and keeping their listeners, while and after the control thread settled. A decrement owed then was lost, leaving keeper one count too high, which could make step 7 flaky. Fixed by the listeners' lock (2).
+  - The settle's first bound, ANSWER_WAIT (10 s), was past init's watchdog: now 1 s.
+  - The OWED lock on every shard turn: now OWING first.
+  - Not taken: the host test does not exercise `settle_owed` (the user crate has no host tests). Also `pump`'s `wanted -= 1` is not undone when the hand-over's send fails: that is this branch's older code, left as it was and listed under Not done below.
+- Round 2:
+  - *Blocking:* `return 5` dropped the lock's guard before the process ended, so a shard could still keep in that gap. Fixed by forgetting the guard.
+  - No deadlock: the order is always listeners, then OWED, and nothing under the listeners' lock waits on the control thread.
+  - Every change to the owed list updates OWING.
+- Round 3: nothing blocking.
+- Round 4: step 7's pacing: nothing blocking.
+
+**Not done (added).** A shard's failed hand-over (`Err` from the send in `pump`) does not give back the count it took from `wanted`. If the send fails while the program is still there (its queue full, say), the program waits on an ask net thinks it has served. This is older code from this branch.
+
+**Tests (after the merge).**
+- Host, `cargo test --release`:
+  - `net`: 231 and 13 pass.
+  - `servicefile`: 90 and 9 pass, with the new test.
+  - `users`: 36 pass.
+- `make idl-check` passes.
+- Boots, all passed, one at a time:
+  - tcp64, net64, http64, sshd64, tls64, kill64, netescape64, netstress64, virtio-modern64, prt64, iommu64, e1000-64-tcp, netdebug64, netdebug-cards64, netbench-parallel64, netbench64, quickboot64, boot64, aarch64-net and riscv64-net;
+  - tcp64 again on the final code, after step 7's pacing: netsurvive "29 checks, all passed", "1931 connections made and taken under load, the service restarted among them", and both listeners took a connection after it.
+  - No boot log has a "could not be kept" line.
+- **`netbench -e`** (`EXCHANGES=only make netbench-tap64`, vhost off and on, KVM, TAAJ_CPU=host, 1 CPU), on the final code:
+  - the four exchange lines, **zero "could not be kept" lines and no "[hold]" line at all**, against about 1,700 before the merge;
+  - with vhost off: made 4476 and 7023 a second, taken 4350 and 6058, as this entry measured before;
+  - a first run while the host was busy with other builds measured 800-3000 a second, with zero such lines too.
+- Not shown by a boot: how often init's queue was actually full. An owed keep is silent, and only a refused one is said.
+
 ## Testing note
 
 On TheTaaJ, `netbench -e 10.0.2.2 EXCHANGE PULL` against netbench-peer prints the four exchange lines; on the tap, `EXCHANGES=only tools/nettap/tap-bench.sh taaj|linux ...`. A C server sets SO_REUSEPORT before bind on each of its sockets for one port, and TCP_DEFER_ACCEPT on a listener whose clients speak first.
+
+After the merge: `make tcp64-test` runs netsurvive's step 7 (a restart of net under load, then each shared listener takes a connection); `EXCHANGES=only make netbench-tap64` should print no "could not be kept" line.
