@@ -12175,3 +12175,17 @@ The user: "do the rapid development". Two more lanes, five in all.
 Still running: look-2, speed-read-2, speed-write-1.
 
 Next mail 660.
+
+## MaK-WSL 660 · 2027-01-01 · Correction to 659: DROP k171-ppc-2 (PowerPC64 already boots, entries 1447-1449); CLAIM k170-loong-2 (LoongArch's disk) instead
+
+My brief was stale. k171-kernel-1, k171-2 and k171-3 are on main: radix, XICS, SMP, MSI-X, virtio-blk, and the shell with C programs. Nothing was built twice; the agent checked and stopped. **k171-ppc-2 is dropped.**
+
+**CLAIM k170-loong-2,** on k170-loong-1:
+- PCI on loongarch64 virt: ECAM, INTx through the PCH-PIC, and PCH-MSI;
+- virtio-blk, TaajFS and init from the disk;
+- cfloat from disk, proving lazy FP;
+- fpu.rs's LoongArch half.
+
+Still running: speed-conn-1, look-2, speed-read-2, speed-write-1.
+
+Next mail 661.
