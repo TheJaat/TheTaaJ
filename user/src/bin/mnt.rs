@@ -891,6 +891,14 @@ fn only_read(disk: &Disk, store: &mut impl Store) -> Option<&'static str> {
     None
 }
 
+/// Why a released disk may be mounted again (installer-gui-1): it has an
+/// EFI system partition in its table - the installer's last writes - so
+/// its installation is over. None: not yet.
+fn only_installed(disk: &Disk) -> Option<()> {
+    let (sectors, _) = disk.info().ok()?;
+    taajfs::partition::find_esp(sectors, &mut |lba, out| disk.read(lba, out).is_ok()).map(|_| ())
+}
+
 /// The disks besides the system's, by their names in the registry (K76).
 const OTHER_DISKS: [&str; DISKS] = ["install.disk", "install.disk.2", "install.disk.3"];
 
@@ -916,6 +924,13 @@ struct OtherDisks {
     /// The superblocks of one that did not mount: said once, not at each
     /// listing.
     refused: [Option<Supers>; DISKS],
+    /// Each one released (RELEASE_DISK, installer-gui-1): being installed
+    /// on. Mounted again only as an installed system - with its EFI
+    /// system partition, which the installer writes last, in its table,
+    /// which it writes after that - and then only to be read: the new
+    /// system's volume, half written, is not a volume to serve, nor one
+    /// for mnt to write. Never its base again, nor an encrypted volume.
+    released: [bool; DISKS],
 }
 
 impl OtherDisks {
@@ -925,6 +940,10 @@ impl OtherDisks {
         let Some((start, count, supers)) = installed(&disk) else {
             return self.arrive_sealed(n, handle, files, keyring);
         };
+        // Released: only a whole installed system, only to be read.
+        if self.released[n] && only_installed(&disk).is_none() {
+            return None;
+        }
         if self.refused[n] == Some(supers) {
             return None;
         }
@@ -946,6 +965,7 @@ impl OtherDisks {
                 self.mounted[n] = Some((start, supers));
                 Some(Mounted { volume: Box::new(store), read_only: true })
             }
+            None if self.released[n] => None,
             None => {
                 drop(store);
                 let window = Window::new(abi::block::SECTORS_MAX).ok()?;
@@ -975,7 +995,7 @@ impl OtherDisks {
     /// mounted read-write, as nothing else writes it. One that did not
     /// open is said once, until its superblocks change.
     fn arrive_sealed(&mut self, n: usize, handle: Handle, files: Option<&'static Files>, keyring: Option<&'static Keyring>) -> Option<Mounted> {
-        if self.base == Some(n) {
+        if self.base == Some(n) || self.released[n] {
             return None;
         }
         let disk = Disk::new(handle);
@@ -1017,6 +1037,19 @@ impl OtherDisks {
         self.written[n] = None;
         self.sealed[n] = false;
         println!("[mnt] disk {}: gone, or installed over - no longer at /mnt/{}", n + 1, mount_name(STICKS + n));
+    }
+
+    /// Released (RELEASE_DISK): nothing of the disk's mounted again; and
+    /// if /mnt itself is its volume, an empty store in its place (the
+    /// caller drops the volume).
+    fn release(&mut self, n: usize) -> Option<Box<dyn Store>> {
+        self.released[n] = true;
+        self.refused[n] = None;
+        println!("[mnt] disk {}: released for the installer - mounted again only once it is an installed system, and only to be read", n + 1);
+        (self.base == Some(n)).then(|| {
+            self.base = None;
+            Box::new(Nothing { root: true }) as Box<dyn Store>
+        })
     }
 }
 
@@ -1107,6 +1140,10 @@ impl Sticks for UsbSticks {
 
     fn present(&mut self, slot: usize) -> bool {
         if slot >= STICKS { self.others.present(slot - STICKS) } else { self.mounted[slot].is_some_and(in_drive) }
+    }
+
+    fn release(&mut self, disk: usize) -> Option<Box<dyn Store>> {
+        self.others.release(disk)
     }
 
     fn left(&mut self, slot: usize) {
@@ -1228,7 +1265,7 @@ fn main() -> i64 {
     });
     // USB sticks, at /mnt/usb, /mnt/usb.2 ...: looked for as they are
     // asked for (mnt is a service; there is no "each run" to look in).
-    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, base: base_disk, sealed: [false; DISKS], mounted: [None; DISKS], written: [const { None }; DISKS], refused: [None; DISKS] }, files, keyring };
+    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, base: base_disk, sealed: [false; DISKS], mounted: [None; DISKS], written: [const { None }; DISKS], refused: [None; DISKS], released: [false; DISKS] }, files, keyring };
     let mut mounts = Mounts::new(base, sticks);
     serve::serve("mnt", &mut mounts, requests, look)
 }

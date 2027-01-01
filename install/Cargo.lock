@@ -66,6 +66,7 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "devices",
+ "servicefile",
  "taajfs",
  "users",
 ]
@@ -81,6 +82,13 @@ version = "0.1.0"
 [[package]]
 name = "sdhci"
 version = "0.1.0"
+
+[[package]]
+name = "servicefile"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
 
 [[package]]
 name = "ssh"

@@ -62,16 +62,24 @@ pub enum Act {
     Write,
     /// Refuse: an encrypted install is the window's.
     NeedsWindow,
+    /// Refuse: `--erase-target` names its disk, even when there is one
+    /// (review round 1, R8: a second disk plugged in is not the one the
+    /// script meant).
+    NeedsDisk,
 }
 
 /// What `asked` (not a list) comes to.
 pub fn act(asked: &Asked) -> Act {
-    match (asked.erase, asked.plain) {
-        (false, _) => Act::Dry,
-        (true, true) => Act::Write,
-        (true, false) => Act::NeedsWindow,
+    match (asked.erase, asked.plain, asked.disk) {
+        (false, _, _) => Act::Dry,
+        (true, _, None) => Act::NeedsDisk,
+        (true, true, Some(_)) => Act::Write,
+        (true, false, Some(_)) => Act::NeedsWindow,
     }
 }
+
+/// The refusal of `--erase-target` without `--disk N`.
+pub const NEEDS_DISK: &str = "--erase-target needs the disk it erases: install --disk N --erase-target --plain (install --list shows them); nothing written";
 
 /// The refusal of an encrypted install on the command line.
 pub const NEEDS_WINDOW: &str = "an encrypted install makes its first user - run `installer` (the window), or give --plain for a disk that is not encrypted; nothing written";
@@ -191,9 +199,11 @@ mod tests {
         assert_eq!(act_of(&["--plain"]), Act::Dry);
         assert_eq!(act_of(&["--disk", "1"]), Act::Dry);
         // --erase-target alone, as before this step: now refused, not plain.
-        assert_eq!(act_of(&["--erase-target"]), Act::NeedsWindow);
         assert_eq!(act_of(&["--disk", "1", "--erase-target"]), Act::NeedsWindow);
         assert_eq!(act_of(&["--disk", "1", "--erase-target", "--plain"]), Act::Write);
+        // And always with its disk named (R8).
+        assert_eq!(act_of(&["--erase-target"]), Act::NeedsDisk);
+        assert_eq!(act_of(&["--erase-target", "--plain"]), Act::NeedsDisk);
     }
 
     #[test]

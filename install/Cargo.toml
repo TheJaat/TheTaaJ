@@ -12,6 +12,10 @@ taajfs = { path = "../taajfs" }
 crypto = { path = "../crypto" }
 # The installer's disks: how many, and their names.
 devices = { path = "../devices" }
+# The first user: the name's rule, the hash, the list's format.
+users = { path = "../users" }
+# What is not copied: the services kept on, the guarded settings.
+servicefile = { path = "../servicefile" }
 
 # Argon2id and the sealed volume's tests run many blocks: optimised.
 [profile.dev.package.crypto]

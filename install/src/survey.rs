@@ -21,7 +21,9 @@ use crate::SECTOR;
 /// A file system, as its marks say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fs {
-    TaajFs { encrypted: bool },
+    /// TaajFS; its volume id if it has one (version 20, volid-1): the
+    /// running system's is never installed over (review round 1, S3).
+    TaajFs { encrypted: bool, id: Option<[u8; 16]> },
     Fat,
     ExFat,
     Ntfs,
@@ -41,8 +43,8 @@ pub enum Fs {
 impl Fs {
     pub fn text(self) -> &'static str {
         match self {
-            Fs::TaajFs { encrypted: true } => "TaajFS, encrypted",
-            Fs::TaajFs { encrypted: false } => "TaajFS",
+            Fs::TaajFs { encrypted: true, .. } => "TaajFS, encrypted",
+            Fs::TaajFs { encrypted: false, .. } => "TaajFS",
             Fs::Fat => "FAT",
             Fs::ExFat => "exFAT",
             Fs::Ntfs => "NTFS (Windows)",
@@ -176,7 +178,8 @@ fn fs_at(first: u64, count: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) ->
     let magic = u32::from_le_bytes([s0[0], s0[1], s0[2], s0[3]]);
     if magic == taajfs::format::MAGIC {
         let features = u32::from_le_bytes([s0[28], s0[29], s0[30], s0[31]]);
-        return Fs::TaajFs { encrypted: features & taajfs::format::FEATURE_ENCRYPTED != 0 };
+        let id = taajfs::format::Superblock::parse(s0).volume_id();
+        return Fs::TaajFs { encrypted: features & taajfs::format::FEATURE_ENCRYPTED != 0, id };
     }
     if &s0[..6] == b"LUKS\xba\xbe" {
         return Fs::Luks;
@@ -259,6 +262,31 @@ impl Survey {
     pub fn holds_data(&self) -> bool {
         !self.blank && (self.whole.is_some() || self.table == TableKind::None || self.parts.iter().any(|p| p.fs != Fs::Empty))
     }
+
+    /// The volume ids of every TaajFS on it (S3: the running system's is
+    /// refused).
+    pub fn volume_ids(&self) -> Vec<[u8; 16]> {
+        self.whole.iter().chain(self.parts.iter().map(|p| &p.fs)).filter_map(|fs| if let Fs::TaajFs { id: Some(id), .. } = fs { Some(*id) } else { None }).collect()
+    }
+
+    /// Where each partition found starts, and how far its first 64 KiB
+    /// reach within it (B1: the erase zeroes them - a boot sector or
+    /// superblock past the first MiB would otherwise survive inside the
+    /// new TaajFS, and something that mounted it before could take it
+    /// for the same volume).
+    pub fn heads(&self) -> Vec<(u64, u64)> {
+        self.parts.iter().map(|p| (p.first, p.count.min(HEAD_SECTORS))).collect()
+    }
+}
+
+/// A partition's start the erase zeroes: 64 KiB.
+pub const HEAD_SECTORS: u64 = 128;
+
+impl Survey {
+    /// Whether the disk holds a TaajFS whose volume id is `id`.
+    pub fn holds_volume(&self, id: &[u8; 16]) -> bool {
+        self.volume_ids().iter().any(|v| v == id)
+    }
 }
 
 #[cfg(test)]
@@ -334,6 +362,29 @@ mod tests {
         assert_eq!(s.parts.iter().map(|p| p.fs).collect::<Vec<_>>(), [Fs::Empty, Fs::Unknown, Fs::Ntfs, Fs::BitLocker]);
         assert_eq!(s.lines()[2], "2. 16 KiB, Microsoft reserved, \"Microsoft reserved partition\"");
         assert!(s.holds_data());
+    }
+
+    /// S3: a TaajFS's volume id read from its superblock - a real one,
+    /// made and given an id by taajfs - and the partitions' heads.
+    #[test]
+    fn a_volume_s_id_is_found_and_each_partition_s_head() {
+        let mut device = taajfs::MemDevice::new(64);
+        taajfs::format_volume17(&mut device, 64).unwrap();
+        let mut volume = taajfs::Volume::mount(device).unwrap();
+        volume.set_volume_id([9; 16]).unwrap();
+        let mut block = [0u8; taajfs::format::BLOCK_SIZE];
+        taajfs::BlockDevice::read_block(volume.device_mut(), taajfs::format::SUPER_A, &mut block).unwrap();
+        let mut disk = vec![[0u8; SECTOR]; 16384];
+        gpt(&mut disk, &[(ESP_GUID, 2048, 4096, "EFI system partition"), (TAAJFS_GUID, 6144, 100, "TaajFS")]);
+        disk[6144].copy_from_slice(&block[..SECTOR]);
+        let s = on(&disk);
+        assert_eq!(s.parts[1].fs, Fs::TaajFs { encrypted: false, id: Some([9; 16]) });
+        assert!(s.holds_volume(&[9; 16]) && !s.holds_volume(&[8; 16]));
+        assert_eq!(s.heads(), [(2048, HEAD_SECTORS), (6144, 100)]);
+        // Without the volume-id feature (a version-17 volume's): none,
+        // whatever the bytes where an id would be.
+        disk[6144][28..32].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(on(&disk).volume_ids(), Vec::<[u8; 16]>::new());
     }
 
     #[test]

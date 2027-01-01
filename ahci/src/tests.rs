@@ -957,6 +957,16 @@ fn identify_answers_are_read_and_checked() {
     assert_eq!(id.commands(), (ata::READ_DMA_EXT, ata::WRITE_DMA_EXT, 65536));
     let id = answer(identify_data(1000, false, "X")).unwrap();
     assert_eq!((id.sectors, id.lba48, id.model()), (1000, false, "X"));
+    // The serial number (installer-gui-1), words 10-19, two characters
+    // a word, padded in front: trimmed; not text, empty.
+    let mut data = identify_data(1000, false, "X");
+    for (n, pair) in b"      WD-WX12AB345678".chunks(2).take(10).enumerate() {
+        data[20 + 2 * n] = pair[1];
+        data[20 + 2 * n + 1] = pair[0];
+    }
+    assert_eq!(answer(data.clone()).unwrap().serial(), "WD-WX12AB34567");
+    data[22] = 0x07;
+    assert_eq!(answer(data).unwrap().serial(), "");
     assert_eq!(id.commands(), (ata::READ_DMA, ata::WRITE_DMA, 256));
     // Word 83 counts only when it says it is filled in.
     let mut data = identify_data(1000, true, "X");

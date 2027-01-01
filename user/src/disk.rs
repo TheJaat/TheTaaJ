@@ -131,6 +131,18 @@ impl Disk {
         }
     }
 
+    /// What the disk says it is (block::IDENTITY, version 5): its model,
+    /// its serial number - printable ASCII, untrusted - and its logical
+    /// block size. None from a driver that does not say (virtio's blk, or
+    /// one older than version 5).
+    pub fn identity(&self) -> Option<(alloc::string::String, alloc::string::String, u32)> {
+        let mut reply = [0u8; REPLY_MAX];
+        let n = self.call(&[block::IDENTITY], &mut reply).ok()?;
+        let (model, serial, logical) = block::identity_parse(&reply[1..1 + n])?;
+        let text = |t: &[u8]| t.iter().filter(|b| (0x20..0x7F).contains(*b)).map(|&b| char::from(b)).collect::<alloc::string::String>();
+        Some((text(model), text(serial), logical))
+    }
+
     /// (sectors, read-only)
     pub fn info(&self) -> Result<(u64, bool), DiskError> {
         self.info_depth().map(|(sectors, read_only, _)| (sectors, read_only))

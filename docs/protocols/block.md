@@ -1,6 +1,6 @@
 # The `block` protocol
 
-*Version 4. Written by `tools/idl` from `idl/block.idl`.*
+*Version 5. Written by `tools/idl` from `idl/block.idl`.*
 
 The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 READ_ONLY, 4 BAD_REQUEST, 5 NO_MEDIUM, 6 UNSUPPORTED) and a payload.
 
@@ -150,6 +150,16 @@ Since version 4 (j115-commit-2): as WriteMany - the same fields and memory objec
 | 9 | count | u32 |
 
 Handles, in order: answer, memory.
+
+## Identity (request 14)
+
+Since version 5 (installer-gui-1): what the disk says it is, answered Answer - its payload the model's length (u8, at most 40) and bytes, the serial number's length and bytes, and the disk's own logical block size (u32): abi::block::identity_parse reads it. The texts are the disk's, printable ASCII or empty, and untrusted. UNSUPPORTED from a driver that knows nothing of its disk (virtio's blk). Its byte alone; on either channel.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 14 |
+
+Handles, in order: answer.
 
 ## Described (a reply)
 

@@ -640,6 +640,10 @@ pub struct Identity {
     model_length: usize,
     firmware: [u8; 8],
     firmware_length: usize,
+    /// Its serial number (words 10-19), empty if it is not text
+    /// (installer-gui-1: told to the installer, block::IDENTITY).
+    serial: [u8; 20],
+    serial_length: usize,
 }
 
 impl Identity {
@@ -654,6 +658,11 @@ impl Identity {
     /// The model name, as the disk spells it: "QEMU HARDDISK".
     pub fn model(&self) -> &str {
         core::str::from_utf8(&self.model[..self.model_length]).unwrap_or("?")
+    }
+
+    /// Its serial number, as the disk spells it: "QM00001" ("" if none).
+    pub fn serial(&self) -> &str {
+        core::str::from_utf8(&self.serial[..self.serial_length]).unwrap_or("")
     }
 
     /// Its firmware revision (words 23-26): "2.5+".
@@ -745,6 +754,23 @@ pub fn identify(data: &[u8; SECTOR]) -> Result<Identity, &'static str> {
         firmware = [0; 8];
     }
     let firmware_length = if firmware == [0; 8] { 0 } else { firmware_length };
+    // The serial number, as the model: words 10-19, padded (often in
+    // front, with spaces: trimmed there too). Not text: left empty.
+    let mut serial = [0u8; 20];
+    for n in 0..10 {
+        let [high, low] = word(10 + n).to_be_bytes();
+        serial[2 * n] = high;
+        serial[2 * n + 1] = low;
+    }
+    let start = serial.iter().position(|&b| b != b' ' && b != 0).unwrap_or(20);
+    let end = serial.iter().rposition(|&b| b != b' ' && b != 0).map_or(0, |n| n + 1);
+    let (serial, serial_length) = if start < end && serial[start..end].iter().all(printable) {
+        let mut kept = [0u8; 20];
+        kept[..end - start].copy_from_slice(&serial[start..end]);
+        (kept, end - start)
+    } else {
+        ([0; 20], 0)
+    };
     // HIPM and DIPM (ahci-alpm-1), as Linux's ata_id_has_hipm/dipm: a
     // word of 0 or all ones is not filled in.
     let filled = |w: u16| w != 0 && w != 0xFFFF;
@@ -759,7 +785,7 @@ pub fn identify(data: &[u8; SECTOR]) -> Result<Identity, &'static str> {
         rpm @ 0x0401..=0xFFFE => rpm,
         _ => 0,
     };
-    Ok(Identity { sectors, logical, lba48, queue_depth, trim, hipm, dipm, sata_capability: sata, rotation, model, model_length, firmware, firmware_length })
+    Ok(Identity { sectors, logical, lba48, queue_depth, trim, hipm, dipm, sata_capability: sata, rotation, model, model_length, firmware, firmware_length, serial, serial_length })
 }
 
 /// Link power management (ahci-alpm-1, K83): a SATA link idle long
@@ -1255,6 +1281,8 @@ impl<H: Hba> Disk<H> {
             model_length: 0,
             firmware: [0; 8],
             firmware_length: 0,
+            serial: [0; 20],
+            serial_length: 0,
         };
         let mut disk = Disk {
             hba,

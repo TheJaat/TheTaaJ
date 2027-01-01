@@ -1,0 +1,637 @@
+//! installer - TheTaaJ installed on another disk, in a window (K12,
+//! installer-gui-1): the disk chosen from a list that says what is on
+//! each, the first user made (an administrator, K108), the disk
+//! encrypted unless the person says otherwise (K109's k109-3), the
+//! erase confirmed by typing "erase disk N", then the progress and what
+//! to do to start the new system.
+//!
+//! The work is the engine's (`common/install_engine.rs`, the same as
+//! the `install` command's); the steps, and what each must have before
+//! the next, are `install::wizard::Wizard`'s (host-tested, fuzzed). This
+//! file only shows them and passes on what the person does:
+//!
+//! - Everything by keys: Tab and Shift+Tab move, Enter presses or goes
+//!   on, Escape goes back a step (closes from the first); nothing needs
+//!   the pointer.
+//! - The theme's colours (the toolkit draws everything) and the screen
+//!   reader: each step's title and text said when it opens, a refusal
+//!   said when it happens, the progress said at each phase.
+//! - Nothing is written before Install, which needs the phrase typed;
+//!   the window cannot be closed while the installation runs.
+//!
+//! The passwords wait for widgets-1's secret field (the design review's
+//! B2: never spoken, never copied, wiped): until it is merged the user
+//! step has the name only, and Next there is refused - the installer is
+//! not on the disks yet (Not done, the journal).
+//!
+//! Its manifest (`installer.manifest`): the windows, the disks to
+//! install on (only in an administrator's session, `ADMIN_ONLY`), the
+//! files to copy, and mnt (to let go of the disk).
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+use gui::toolkit::{text_width, Button};
+use gui::widgets::{column, inset, List, Form, FormEvent, Size, TextField, Widget};
+use gfx::Rect;
+use install::encryption::Protection;
+use install::wizard::{Refused, Step, Wizard};
+use taaj::app::{App, AppEvent};
+use taaj::sync::Mutex;
+use taaj::{eprintln, Buffer};
+
+#[allow(dead_code)]
+#[path = "common/install_engine.rs"]
+mod install_engine;
+
+use install_engine::{Failure, Phase, Setup, Target};
+
+taaj::program!(main);
+
+const WIDTH: u32 = 640;
+const HEIGHT: u32 = 460;
+/// Lines of text a step shows (labels, one line each).
+const LINES: usize = 9;
+/// The progress looked at this often while installing: 0.25 s.
+const POLL: u64 = 25;
+/// The longest name (`users::valid_name` takes 32).
+const NAME_MAX: usize = 32;
+
+/// A line in the kernel's log, "[installer] ...": what the boot test
+/// reads.
+macro_rules! log {
+    ($($arg:tt)*) => {{
+        let mut line = Buffer::<200>::new();
+        let _ = write!(line, "[installer] ");
+        let _ = writeln!(line, $($arg)*);
+        let _ = taaj::debug_write(line.as_bytes());
+    }};
+}
+
+/// What a button does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Action {
+    Next,
+    Back,
+    Encrypt,
+    Plain,
+    Acknowledge,
+    Install,
+    Close,
+}
+
+/// A disk in the list: the engine's target, what is on it, and why it
+/// may not be installed on.
+struct Listed {
+    target: Target,
+    survey: Vec<String>,
+    refusal: Option<String>,
+}
+
+/// What the installation thread says: its phase, then its end.
+struct Progress {
+    phase: Phase,
+    /// Some when it ended: the BIOS loader written too (Ok), or what
+    /// went wrong and what the disk was left as.
+    end: Option<Result<bool, String>>,
+}
+
+struct Installer {
+    app: App,
+    wizard: Wizard,
+    disks: Vec<Listed>,
+    /// No disk name was given to the program: not an administrator's
+    /// session (R7).
+    not_given: bool,
+    /// The files to copy from, until the installation takes them.
+    files: Option<taaj::files::Files>,
+    form: Form,
+    /// The form's buttons, by index.
+    buttons: Vec<(usize, Action)>,
+    list: Option<usize>,
+    name: Option<usize>,
+    phrase: Option<usize>,
+    /// What the person typed, kept across the steps' forms.
+    name_text: String,
+    phrase_text: String,
+    /// The last refusal or problem, shown under the step's text.
+    problem: Option<String>,
+    progress: Option<Arc<Mutex<Progress>>>,
+    /// The phase last shown and said.
+    shown: Option<Phase>,
+    /// The disk installed on, and its end, once it ended.
+    installed: Option<(usize, Result<bool, String>)>,
+}
+
+fn main() -> i64 {
+    let Some(files) = taaj::file_service() else {
+        eprintln!("installer: no files to install from");
+        return 1;
+    };
+    let app = match App::open(b"Install TheTaaJ", WIDTH, HEIGHT) {
+        Ok(app) => app,
+        Err(error) => {
+            eprintln!("installer: no window: {}", error.describe());
+            return 1;
+        }
+    };
+    // The keys of the password steps are US while they are typed (B3):
+    // chosen now, so the wizard knows it; the display's Alt+Shift
+    // switches nothing with US chosen.
+    app.window.setting(abi::display::LAYOUT, 0);
+    let found = install_engine::targets();
+    let system = install_engine::system_volume_id(&files);
+    let disks = found
+        .targets
+        .into_iter()
+        .map(|target| {
+            let survey = target.survey();
+            let refusal = target.refusal(system, &survey);
+            Listed { survey: survey.lines(), refusal, target }
+        })
+        .collect::<Vec<_>>();
+    for listed in &disks {
+        log!("{}{}", listed.target.title(), listed.refusal.as_deref().map(|why| alloc::format!(" - {why}")).unwrap_or_default());
+    }
+    let mut wizard = Wizard::new();
+    wizard.set_layout_us(true);
+    let mut installer = Installer {
+        app,
+        wizard,
+        disks,
+        not_given: found.not_given,
+        files: Some(files),
+        form: Form::new(Vec::new()),
+        buttons: Vec::new(),
+        list: None,
+        name: None,
+        phrase: None,
+        name_text: String::new(),
+        phrase_text: String::new(),
+        problem: None,
+        progress: None,
+        shown: None,
+        installed: None,
+    };
+    installer.build();
+    installer.say_step();
+    log!("window {} open, {} disks", installer.app.window.id(), installer.disks.len());
+    installer.run()
+}
+
+impl Installer {
+    fn run(&mut self) -> i64 {
+        loop {
+            let event = if self.progress.is_some() {
+                let event = self.app.next_until(taaj::ticks() + POLL);
+                self.poll();
+                match event {
+                    Some(event) => event,
+                    None => continue,
+                }
+            } else {
+                self.app.next()
+            };
+            let outcome = match event {
+                AppEvent::Key(key) => {
+                    let shift = self.app.shift;
+                    self.form.key(key, shift)
+                }
+                AppEvent::Pointer { x, y, buttons } => self.form.pointer(x, y, buttons),
+                AppEvent::Escape => {
+                    if self.back() {
+                        return 0;
+                    }
+                    FormEvent::Nothing
+                }
+                AppEvent::Close => {
+                    if self.wizard.may_close() {
+                        log!("closed at {:?}", self.wizard.step());
+                        return 0;
+                    }
+                    self.refused(Refused::Running);
+                    FormEvent::Nothing
+                }
+                AppEvent::Gone => return 2,
+                // The colours changed: all drawn again.
+                AppEvent::Theme => FormEvent::Redraw,
+                // Back on the window: US again for the password steps -
+                // another program may have changed the layout (Not done:
+                // a window is not told of a change).
+                AppEvent::Focus(true) => {
+                    self.app.window.setting(abi::display::LAYOUT, 0);
+                    FormEvent::Nothing
+                }
+                _ => FormEvent::Nothing,
+            };
+            if self.handle(outcome) == Some(Action::Close) {
+                return 0;
+            }
+        }
+    }
+
+    /// What the form said happened, done. Close, if the window is to end.
+    fn handle(&mut self, outcome: FormEvent) -> Option<Action> {
+        match outcome {
+            FormEvent::Clicked(index) => {
+                let action = self.buttons.iter().find(|(at, _)| *at == index).map(|(_, action)| *action)?;
+                return self.act(action);
+            }
+            // Enter in a field: the step's main button.
+            FormEvent::Submitted(index) if Some(index) == self.phrase => return self.act(Action::Install),
+            FormEvent::Submitted(_) | FormEvent::Activated(..) => return self.act(Action::Next),
+            FormEvent::Changed(index) => {
+                self.take_fields(index);
+                self.app.draw(&self.form);
+            }
+            FormEvent::Selected(index, row) if Some(index) == self.list => self.choose(row),
+            FormEvent::Nothing => return None,
+            _ => self.app.draw(&self.form),
+        }
+        self.app.read(&self.form);
+        None
+    }
+
+    fn act(&mut self, action: Action) -> Option<Action> {
+        self.problem = None;
+        match action {
+            Action::Next => match self.wizard.next() {
+                Ok(_) => self.moved(),
+                Err(refused) => self.refused(refused),
+            },
+            Action::Back => {
+                if self.back() {
+                    return Some(Action::Close);
+                }
+            }
+            Action::Encrypt => {
+                self.wizard.choose_encrypted();
+                self.rebuild();
+                self.app.say("Encrypted.");
+            }
+            Action::Plain => {
+                self.wizard.choose_plain();
+                self.rebuild();
+                self.app.say(PLAIN_WARNING);
+            }
+            Action::Acknowledge => {
+                self.wizard.acknowledge_plain();
+                log!("plain chosen and acknowledged");
+                self.rebuild();
+                self.app.say("A plain disk: acknowledged.");
+            }
+            Action::Install => self.install(),
+            Action::Close => {
+                if self.wizard.may_close() {
+                    log!("closed at {:?}", self.wizard.step());
+                    return Some(Action::Close);
+                }
+                self.refused(Refused::Running);
+            }
+        }
+        None
+    }
+
+    /// Back a step; true when that closes the window (back from the
+    /// first step: as Cancel).
+    fn back(&mut self) -> bool {
+        self.problem = None;
+        match self.wizard.back() {
+            Ok(Some(_)) => self.moved(),
+            Ok(None) => {
+                log!("closed at {:?}", self.wizard.step());
+                return true;
+            }
+            Err(refused) => self.refused(refused),
+        }
+        false
+    }
+
+    /// A step opened: its form, said.
+    fn moved(&mut self) {
+        log!("step: {}", self.wizard.step().title());
+        self.build();
+        // The list's first row chosen when the step opens with none: what
+        // is shown under it is what Next takes.
+        if self.wizard.step() == Step::Disk && self.wizard.disk().is_none() && !self.disks.is_empty() {
+            self.choose(0);
+        }
+        self.say_step();
+    }
+
+    fn rebuild(&mut self) {
+        let focus = self.form.focus();
+        self.build();
+        if let Some(focus) = focus {
+            self.form.set_focus(focus);
+        }
+        self.app.draw(&self.form);
+    }
+
+    fn refused(&mut self, refused: Refused) {
+        let number = self.wizard.disk().map_or(0, |identity| identity.number);
+        let text = refused.text(number);
+        log!("refused: {text}");
+        self.app.say(&text);
+        self.problem = Some(text);
+        self.rebuild();
+    }
+
+    fn say_step(&mut self) {
+        let mut said = String::from(self.wizard.step().title());
+        said.push_str(". ");
+        said.push_str(&self.text().replace('\n', " "));
+        self.app.say(&said);
+        self.app.read(&self.form);
+    }
+
+    /// A field's text, kept; the wizard told (the name's check).
+    fn take_fields(&mut self, index: usize) {
+        if Some(index) == self.name {
+            self.name_text = self.form.field(index).map(|field| field.text()).unwrap_or_default();
+            // The passwords are widgets-1's (B2): until then no user is
+            // complete, and Next here is refused.
+            self.wizard.set_user(None);
+        } else if Some(index) == self.phrase {
+            self.phrase_text = self.form.field(index).map(|field| field.text()).unwrap_or_default();
+        }
+    }
+
+    /// A row of the disk list selected: that disk chosen (read again,
+    /// for its identity).
+    fn choose(&mut self, row: usize) {
+        let Some(listed) = self.disks.get(row) else { return };
+        match listed.target.identity() {
+            Ok(identity) => {
+                let allowed = listed.refusal.is_none();
+                self.wizard.choose_disk(identity, allowed);
+            }
+            Err(why) => self.problem = Some(why),
+        }
+        self.rebuild();
+        self.app.read(&self.form);
+    }
+
+    /// Install: the phrase checked against the disk read again; the
+    /// wizard's start; the engine on a thread of its own.
+    fn install(&mut self) {
+        // The password: widgets-1's secret field's (B2), never a copy
+        // that is not wiped. Until it is merged there is none, the user
+        // step refuses Next, and Install is never reached with a user.
+        let Some(password) = self.password() else { return self.refused(Refused::User) };
+        let Some(identity) = self.wizard.disk().cloned() else { return self.refused(Refused::NoDisk) };
+        let Some(at) = self.disks.iter().position(|listed| listed.target.number == identity.number) else { return self.refused(Refused::NoDisk) };
+        let now = match self.disks[at].target.identity() {
+            Ok(now) => now,
+            Err(why) => {
+                self.problem = Some(why);
+                return self.rebuild();
+            }
+        };
+        if let Err(refused) = self.wizard.confirm(&self.phrase_text, &now) {
+            return self.refused(refused);
+        }
+        let start = match self.wizard.start() {
+            Ok(start) => start,
+            Err(refused) => return self.refused(refused),
+        };
+        let setup = Setup { protection: start.protection, user: Some((start.user, password)) };
+        let listed = self.disks.remove(at);
+        let Some(files) = self.files.take() else { return };
+        let number = listed.target.number;
+        let progress = Arc::new(Mutex::new(Progress { phase: Phase::Checking, end: None }));
+        let shared = progress.clone();
+        let confirmed = start.confirmed;
+        log!("installing on disk {number} ({})", if start.protection == Protection::Plain { "plain" } else { "encrypted" });
+        let work = move || {
+            let mut say = |phase: Phase| shared.lock().phase = phase;
+            let end = install_engine::run(&files, listed.target, confirmed, setup, &mut say).map_err(|failure: Failure| failure.text(number));
+            shared.lock().end = Some(end);
+        };
+        // A stack for Argon2id's and the copy's calls (their memory is
+        // the heap's): 256 KiB.
+        match taaj::thread::spawn_with(256 * 1024, work) {
+            Ok(_running) => {
+                self.progress = Some(progress);
+                self.installed = None;
+                self.moved();
+            }
+            Err(error) => {
+                // Nothing was written: the thread never ran.
+                self.wizard.finished(false);
+                self.installed = Some((number, Err(alloc::format!("The installation could not start ({error:?}). Nothing was written."))));
+                self.moved();
+            }
+        }
+    }
+
+    /// The thread's progress, shown; its end, taken.
+    fn poll(&mut self) {
+        let Some(progress) = &self.progress else { return };
+        let (phase, end) = {
+            let mut now = progress.lock();
+            (now.phase, now.end.take())
+        };
+        if self.shown != Some(phase) {
+            let first = self.shown.is_none_or(|shown| core::mem::discriminant(&shown) != core::mem::discriminant(&phase));
+            self.shown = Some(phase);
+            if first {
+                log!("{}", phase.text());
+                self.app.say(&phase.text());
+            }
+            self.rebuild();
+        }
+        if let Some(end) = end {
+            let number = self.wizard.disk().map_or(0, |identity| identity.number);
+            match &end {
+                Ok(bios) => log!("done: disk {number} starts TheTaaJ ({})", if *bios { "UEFI or BIOS" } else { "UEFI" }),
+                Err(why) => log!("failed: {why}"),
+            }
+            self.wizard.finished(end.is_ok());
+            self.installed = Some((number, end));
+            self.progress = None;
+            self.app.attention();
+            self.moved();
+        }
+    }
+
+    /// The password typed in the user step (widgets-1's secret field).
+    fn password(&self) -> Option<install_engine::Password> {
+        None
+    }
+
+    /// The step's text, as shown and said.
+    fn text(&self) -> String {
+        let number = self.wizard.disk().map_or(0, |identity| identity.number);
+        match self.wizard.step() {
+            Step::Welcome => String::from(
+                "This puts TheTaaJ on one of this computer's disks. Everything on the disk you choose is erased.\n\nYou choose the disk, make the first user (an administrator), and say whether the disk is encrypted - it is, unless you choose otherwise. Nothing is written until you type the confirmation.\n\nTab moves, Enter goes on, Escape goes back.",
+            ),
+            Step::Disk if self.disks.is_empty() => String::from(if self.not_given {
+                "No disk to install on. The installer sees the disks only in an administrator's session."
+            } else {
+                "No disk to install on: this computer has only the disk TheTaaJ runs from."
+            }),
+            Step::Disk => {
+                let mut text = String::from("Choose the disk to install on. Everything on it will be erased.");
+                if let Some(listed) = self.chosen() {
+                    text.push_str("\n\nOn it now:");
+                    for line in &listed.survey {
+                        text.push('\n');
+                        text.push_str(line);
+                    }
+                    if let Some(why) = &listed.refusal {
+                        text.push_str("\n\nIt cannot be installed on: ");
+                        text.push_str(why);
+                    }
+                }
+                text
+            }
+            Step::User => String::from(
+                "The first user: an administrator. Their name is letters, digits, - and _, starting with a lower-case letter.\n\nThe password (8 or more characters, typed twice) is typed with the US keyboard layout, which the installer has chosen: the disk's unlock at start reads US keys.",
+            ),
+            Step::Encryption if self.wizard.protection() == Protection::Plain => alloc::format!("{PLAIN_WARNING}\n\nPress \"I understand\" to install a plain disk, or \"Encrypt\"."),
+            Step::Encryption => String::from(
+                "The disk will be encrypted: it opens only with the first user's password, asked at each start. Without it, nothing on the disk can be read - there is no other way in, so do not lose it.\n\nAn old plain disk's data may still be readable in places the new system has not written over.",
+            ),
+            Step::Rehearse => String::from("Type the password once more, as you will at each start."),
+            Step::Confirm => {
+                let mut text = String::new();
+                if let Some(listed) = self.chosen() {
+                    text.push_str(&listed.target.title());
+                    if !listed.target.serial.is_empty() {
+                        text.push_str(", serial ");
+                        text.push_str(&listed.target.serial);
+                    }
+                    text.push_str(". On it now:");
+                    for line in &listed.survey {
+                        text.push('\n');
+                        text.push_str(line);
+                    }
+                }
+                let how = if self.wizard.plain() { "plain (not encrypted)" } else { "encrypted" };
+                text.push_str(&alloc::format!(
+                    "\n\nAll of it will be erased, and TheTaaJ installed, {how}, with the user {}. Type \"{}\" and press Enter.",
+                    self.wizard.user().unwrap_or("?"),
+                    install::confirm::phrase(number)
+                ));
+                text
+            }
+            Step::Installing => {
+                let phase = self.shown.unwrap_or(Phase::Checking);
+                alloc::format!("{}.\n\n{}% done. Do not switch the computer off; the window cannot be closed until the installation ends.", phase.text(), phase.permille() / 10)
+            }
+            Step::Done => alloc::format!(
+                "TheTaaJ is installed on disk {number}.\n\nTo start it: take out the stick or disc this system runs from, restart (the menu's Restart, or reboot in a terminal), and choose disk {number} in the computer's boot menu if it does not start by itself (often F12, F11, F8 or Escape at power-on): no boot entry was added.{}",
+                if self.wizard.plain() { "" } else { " At each start the disk asks for the password; then log in as the user you made." }
+            ),
+            Step::Failed => match &self.installed {
+                Some((_, Err(why))) => why.clone(),
+                _ => String::from("The installation did not finish."),
+            },
+        }
+    }
+
+    fn chosen(&self) -> Option<&Listed> {
+        let number = self.wizard.disk()?.number;
+        self.disks.iter().find(|listed| listed.target.number == number)
+    }
+
+    /// The step's form: its title, its text in lines, its widgets, the
+    /// problem, then its buttons.
+    fn build(&mut self) {
+        let step = self.wizard.step();
+        let inner = inset(self.app.bounds(), 16);
+        let columns = (inner.width / text_width(b"m").max(1)) as usize;
+        let row = gui::toolkit::text_height() + 6;
+        let mut widgets = Vec::new();
+        let mut buttons = Vec::new();
+        self.list = None;
+        self.name = None;
+        self.phrase = None;
+        let rows = column(inner, &[Size::Fixed(row), Size::Fill(1), Size::Fixed(row), Size::Fixed(32)], 8);
+        widgets.push(Widget::Label { rect: rows[0], text: String::from(step.title()) });
+        let body = rows[1];
+        let mut y = body.y;
+        let line = |y: &mut i32, widgets: &mut Vec<Widget>, text: String| {
+            widgets.push(Widget::Label { rect: Rect::new(body.x, *y, body.width, row), text });
+            *y += row as i32;
+        };
+        // The step's own widgets, at the top of the body.
+        match step {
+            Step::Disk if !self.disks.is_empty() => {
+                let height = row * (self.disks.len() as u32).clamp(1, 3) + 8;
+                let mut list = List::new(Rect::new(body.x, y, body.width, height));
+                list.set_items(self.disks.iter().map(|listed| listed.target.title()).collect());
+                self.list = Some(widgets.len());
+                widgets.push(Widget::List(list));
+                y += height as i32 + 8;
+            }
+            Step::User => {
+                line(&mut y, &mut widgets, String::from("Name:"));
+                let mut field = TextField::new(Rect::new(body.x, y, body.width / 2, 28), NAME_MAX);
+                field.set_text(&self.name_text);
+                self.name = Some(widgets.len());
+                widgets.push(Widget::Field(field));
+                y += 36;
+                line(&mut y, &mut widgets, String::from("Password, and again: (widgets-1's secret field, not merged yet)"));
+            }
+            Step::Confirm => {
+                line(&mut y, &mut widgets, alloc::format!("Type \"{}\":", install::confirm::phrase(self.wizard.disk().map_or(0, |identity| identity.number))));
+                let mut field = TextField::new(Rect::new(body.x, y, body.width / 2, 28), 24);
+                field.set_text(&self.phrase_text);
+                self.phrase = Some(widgets.len());
+                widgets.push(Widget::Field(field));
+                y += 36;
+            }
+            _ => {}
+        }
+        let room = ((body.y + body.height as i32 - y).max(0) as u32 / row) as usize;
+        for text in install::wrap(&self.text(), columns).into_iter().take(room.min(LINES + 8)) {
+            line(&mut y, &mut widgets, text);
+        }
+        widgets.push(Widget::Label { rect: rows[2], text: self.problem.clone().unwrap_or_default() });
+        // The buttons, left to right.
+        let actions: &[(Action, &'static [u8])] = match step {
+            Step::Welcome => &[(Action::Next, b"Next"), (Action::Close, b"Cancel")],
+            Step::Disk | Step::User | Step::Rehearse => &[(Action::Next, b"Next"), (Action::Back, b"Back")],
+            Step::Encryption if self.wizard.protection() == Protection::Plain => &[(Action::Encrypt, b"Encrypt"), (Action::Acknowledge, b"I understand: a plain disk"), (Action::Next, b"Next"), (Action::Back, b"Back")],
+            Step::Encryption => &[(Action::Next, b"Next"), (Action::Plain, b"Do not encrypt"), (Action::Back, b"Back")],
+            Step::Confirm => &[(Action::Install, b"Install"), (Action::Back, b"Back")],
+            Step::Installing => &[],
+            Step::Done | Step::Failed => &[(Action::Close, b"Close")],
+        };
+        let mut x = rows[3].x;
+        for &(action, label) in actions {
+            let width = (text_width(label) + 32).max(96);
+            buttons.push((widgets.len(), action));
+            widgets.push(Widget::Button(Button::new(Rect::new(x, rows[3].y, width, rows[3].height), label)));
+            x += width as i32 + 12;
+        }
+        let mut form = Form::new(widgets);
+        // The focus where the step is used: the list, the field, the
+        // first button.
+        if let Some(index) = self.list.or(self.name).or(self.phrase).or(buttons.first().map(|(index, _)| *index)) {
+            form.set_focus(index);
+        }
+        if let (Some(index), Some(chosen)) = (self.list, self.wizard.disk().map(|identity| identity.number)) {
+            if let (Some(Widget::List(list)), Some(row)) = (form.widgets.get_mut(index), self.disks.iter().position(|listed| listed.target.number == chosen)) {
+                for _ in 0..row {
+                    let _ = list.key(gui::text::Key::Down);
+                }
+            }
+        }
+        self.form = form;
+        self.buttons = buttons;
+        self.app.draw(&self.form);
+    }
+}
+
+const PLAIN_WARNING: &str = "Not encrypted: anyone who has this disk - a stolen computer, a disk taken out - can read everything on it, the users' files and passwords' hashes too.";

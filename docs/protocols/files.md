@@ -747,6 +747,19 @@ What changed where (J115, j115-rest-1, an addition to version 3): asked only in 
 
 Handles, in order: answer.
 
+## ReleaseDisk (request 124)
+
+Another disk's volumes let go (installer-gui-1, an addition to version 3; its number provisional until merged - 122 and 123 are other branches'): `name` "", `number` a disk besides the system's as init names them (1 install.disk, 2 install.disk.2, 3 install.disk.3). mnt drops every volume it mounted from that disk - /mnt itself if it is that disk's, /mnt/disk.N - its changes written first (errors passed over), then never written again - and while it runs mounts nothing from it but, once its installation is over (an EFI system partition in its table, the installer's last write), its TaajFS to be read. Ok once nothing of mnt's will write the disk (the installer asks it before its first write); Ok too for a disk mnt never mounted. BadRequest for a number not 1 to 3 or a name given, and from a service before it; ReadOnly on a channel that may not change files; NotPermitted through a user's view; NotSupported from a service that mounts no disks.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 124 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink, 31 Refused, 32 WrongType), then what the request says.

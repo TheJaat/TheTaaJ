@@ -63,6 +63,7 @@
 #define FILES_OP_DROP_CACHE 119
 #define FILES_OP_RING 120
 #define FILES_OP_CHANGES 121
+#define FILES_OP_RELEASE_DISK 124
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -905,6 +906,21 @@ static inline size_t files_changes_encode(unsigned char *out, size_t room, const
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 121))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* Another disk's volumes let go (installer-gui-1, an addition to version 3; its number provisional until merged - 122 and 123 are other branches'): `name` "", `number` a disk besides the system's as init names them (1 install.disk, 2 install.disk.2, 3 install.disk.3). mnt drops every volume it mounted from that disk - /mnt itself if it is that disk's, /mnt/disk.N - its changes written first (errors passed over), then never written again - and while it runs mounts nothing from it but, once its installation is over (an EFI system partition in its table, the installer's last write), its TaajFS to be read. Ok once nothing of mnt's will write the disk (the installer asks it before its first write); Ok too for a disk mnt never mounted. BadRequest for a number not 1 to 3 or a name given, and from a service before it; ReadOnly on a channel that may not change files; NotPermitted through a user's view; NotSupported from a service that mounts no disks. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_release_disk_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 124))
         return 0;
     if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;

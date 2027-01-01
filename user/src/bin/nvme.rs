@@ -300,6 +300,12 @@ impl Queued for Nvme {
         self.disk.controller.dataset_management.then(|| (self.disk.per_block(), u32::MAX))
     }
 
+    /// block::IDENTITY (installer-gui-1): the controller's model and
+    /// serial number, and the namespace's own block size.
+    fn identity(&self) -> Option<(&[u8], &[u8], u32)> {
+        Some((self.disk.controller.model().as_bytes(), self.disk.controller.serial().as_bytes(), self.disk.namespace.block_size))
+    }
+
     fn discard(&mut self, first: u64, count: u32) -> u8 {
         status("discard", first, count, self.disk.discard(first, count))
     }

@@ -74,9 +74,16 @@ pub struct Hash {
 impl Hash {
     /// `password`'s hash, with `salt` (random, from the caller) and `params`.
     pub fn new(password: &[u8], salt: [u8; SALT], params: Params) -> Hash {
+        Hash::try_new(password, salt, params).expect("parameters checked: at least 8 KiB a lane, a 16-byte salt")
+    }
+
+    /// As `new`, but None where Argon2id could not run - its memory not
+    /// to be had (installer-gui-1: the installer says so and writes
+    /// nothing, where `new` would end the program).
+    pub fn try_new(password: &[u8], salt: [u8; SALT], params: Params) -> Option<Hash> {
         let mut hash = [0u8; HASH];
-        crypto::argon2::argon2id(params, password, &salt, &[], &[], &mut hash).expect("parameters checked: at least 8 KiB a lane, a 16-byte salt");
-        Hash { passes: params.passes, memory: params.memory, lanes: params.lanes, salt, hash }
+        crypto::argon2::argon2id(params, password, &salt, &[], &[], &mut hash).ok()?;
+        Some(Hash { passes: params.passes, memory: params.memory, lanes: params.lanes, salt, hash })
     }
 
     pub fn params(&self) -> Params {
@@ -887,6 +894,10 @@ mod tests {
         assert_ne!(Hash::new(b"right", [7; SALT], Params { passes: 2, ..QUICK }).hash, hash.hash, "and the work");
         assert!(hash.outdated());
         assert!(!Hash { memory: NEW_PARAMS.memory, passes: NEW_PARAMS.passes, ..hash.clone() }.outdated());
+        // try_new (installer-gui-1): the same hash; None, not a panic,
+        // where Argon2id cannot run (here: parameters it refuses).
+        assert_eq!(Hash::try_new(b"right", [7; SALT], QUICK), Some(hash));
+        assert_eq!(Hash::try_new(b"right", [7; SALT], Params { memory: 0, ..QUICK }), None);
     }
 
     #[test]

@@ -586,6 +586,10 @@ pub fn apst_plan(option: ApstOption, quirk: Option<&'static Quirk>) -> ApstPlan 
 pub struct Controller {
     model: [u8; 40],
     model_length: usize,
+    /// Its serial number (bytes 4-23), empty if it is not text
+    /// (installer-gui-1: told to the installer, block::IDENTITY).
+    serial: [u8; 20],
+    serial_length: usize,
     /// The most data one command moves, as a power of two of the
     /// smallest page (MDTS); None: no limit.
     pub transfer_max: Option<u32>,
@@ -710,6 +714,11 @@ impl Controller {
     pub fn model(&self) -> &str {
         core::str::from_utf8(&self.model[..self.model_length]).unwrap_or("?")
     }
+
+    /// The serial number, as the controller spells it ("" if none).
+    pub fn serial(&self) -> &str {
+        core::str::from_utf8(&self.serial[..self.serial_length]).unwrap_or("")
+    }
 }
 
 /// The controller's IDENTIFY answer (CNS 1): model at bytes 24-63, the
@@ -717,6 +726,12 @@ impl Controller {
 /// commands it takes (ONCS) at 520.
 pub fn identify_controller(data: &[u8; 4096]) -> Result<Controller, &'static str> {
     let (model, model_length) = text(&data[24..64])?;
+    // The serial number: as the model, but a serial that is not text
+    // leaves it empty rather than refusing the controller.
+    let (serial, serial_length) = match text(&data[4..24]) {
+        Ok((bytes, length)) => (bytes[..20].try_into().unwrap_or([0; 20]), length.min(20)),
+        Err(_) => ([0; 20], 0),
+    };
     let namespaces = u32::from_le_bytes(data[516..520].try_into().unwrap_or([0; 4]));
     // The power states (nvme-apst-1): NPSS at 263, APSTA at 265, the
     // descriptors from 2048 - max power at 0-1, flags at 3 (bit 1: not
@@ -736,6 +751,8 @@ pub fn identify_controller(data: &[u8; 4096]) -> Result<Controller, &'static str
     Ok(Controller {
         model,
         model_length,
+        serial,
+        serial_length,
         transfer_max: (data[77] != 0).then_some(u32::from(data[77])),
         namespaces,
         vendor: u16::from_le_bytes([data[0], data[1]]),
@@ -1081,6 +1098,8 @@ impl<B: Bus> Disk<B> {
         let unknown_controller = Controller {
             model: [0; 40],
             model_length: 0,
+            serial: [0; 20],
+            serial_length: 0,
             transfer_max: None,
             namespaces: 0,
             vendor: 0,

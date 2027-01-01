@@ -12,9 +12,12 @@
 //!     its first and last MiB), checked again before the first write;
 //!   - [`confirm`]: the phrase that confirms erasing it, and the one
 //!     proof (`Confirmed`) the engine takes;
-//!   - still to come (the design's review, round 1): `account` (the first
-//!     user's name and password), `encryption`, `copy` (what is not
-//!     copied), `wizard` (the window's steps) and `secret`.
+//!   - [`account`]: the first user's name and password - the checks, the
+//!     strength, the rehearsal - and the files that make them a user;
+//!   - [`encryption`]: the new volume's keys, made before any write, and
+//!     the encrypted volume itself (k109-3);
+//!   - [`copy`]: what of the running system is not copied;
+//!   - [`wizard`]: the window's steps, and what may follow what.
 //!
 //! The writing is the engine's (user/src/bin/common/install_engine.rs),
 //! shared by `install` and `installer`.
@@ -23,11 +26,15 @@
 
 extern crate alloc;
 
+pub mod account;
 pub mod command;
 pub mod confirm;
+pub mod copy;
+pub mod encryption;
 pub mod identity;
 pub mod plan;
 pub mod survey;
+pub mod wizard;
 
 /// A sector's bytes: the block protocol's (abi::block::SECTOR).
 pub const SECTOR: usize = 512;
@@ -51,9 +58,74 @@ pub fn size_text(sectors: u64) -> alloc::string::String {
     alloc::format!("{bytes} bytes")
 }
 
+/// `text` cut into lines of at most `columns` characters, at spaces (a
+/// word longer than a line is cut where the line ends); a `\n` starts a
+/// new line, and an empty line between paragraphs is kept. The window's
+/// labels are one line each.
+pub fn wrap(text: &str, columns: usize) -> alloc::vec::Vec<alloc::string::String> {
+    use alloc::string::String;
+    let columns = columns.max(1);
+    let mut lines = alloc::vec::Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        let mut length = 0;
+        for word in paragraph.split(' ').filter(|word| !word.is_empty()) {
+            let mut word: alloc::vec::Vec<char> = word.chars().collect();
+            while !word.is_empty() {
+                let room = if length == 0 { columns } else { columns.saturating_sub(length + 1) };
+                if word.len() <= room {
+                    if length > 0 {
+                        line.push(' ');
+                        length += 1;
+                    }
+                    length += word.len();
+                    line.extend(word.drain(..));
+                } else if length > 0 {
+                    lines.push(core::mem::take(&mut line));
+                    length = 0;
+                } else {
+                    line.extend(word.drain(..columns));
+                    lines.push(core::mem::take(&mut line));
+                }
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_is_wrapped_at_spaces_and_never_past_the_line() {
+        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap("a\n\nb", 10), ["a", "", "b"]);
+        assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert_eq!(wrap("", 4), [""]);
+        // Fuzzed: every line fits, and the words come back in order.
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        for _ in 0..2000 {
+            let mut text = alloc::string::String::new();
+            for _ in 0..(seed % 60) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                text.push(match seed % 9 {
+                    0 | 1 => ' ',
+                    2 => 'é',
+                    _ => char::from(b'a' + (seed >> 8) as u8 % 26),
+                });
+            }
+            let columns = (seed >> 20) as usize % 12 + 1;
+            let lines = wrap(&text, columns);
+            assert!(lines.iter().all(|line| line.chars().count() <= columns), "{text:?} at {columns}: {lines:?}");
+            let joined: alloc::string::String = lines.concat().chars().filter(|c| *c != ' ').collect();
+            let original: alloc::string::String = text.chars().filter(|c| *c != ' ').collect();
+            assert_eq!(joined, original);
+        }
+    }
 
     #[test]
     fn sizes_read_as_people_read_them() {

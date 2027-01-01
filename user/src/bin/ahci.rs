@@ -399,6 +399,12 @@ impl Queued for Sata {
         self.disk.identity.trim.then_some((self.disk.logical() / ahci::SECTOR as u32, ahci::TRIM_SECTORS_MAX))
     }
 
+    /// block::IDENTITY (installer-gui-1): the disk's model and serial
+    /// number, and its own logical sector size.
+    fn identity(&self) -> Option<(&[u8], &[u8], u32)> {
+        Some((self.disk.identity.model().as_bytes(), self.disk.identity.serial().as_bytes(), self.disk.logical()))
+    }
+
     fn discard(&mut self, first: u64, count: u32) -> u8 {
         status(format_args!("discard of sector {first} (+{count})"), self.disk.discard(first, count))
     }

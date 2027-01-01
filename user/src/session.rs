@@ -31,7 +31,11 @@ use crate::{println, Handle};
 /// - `keyring.kernels` (j102-reseal-1): seals the keyring's TPM copy to a
 ///   kernel of the caller's choosing - with `kernels`, which writes the
 ///   boot partition, an administrator's.
-pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels"];
+/// - `install.disk`, `install.disk.2`, `install.disk.3` (installer-gui-1,
+///   review round 1's R7): the disks besides the system's, whole - what
+///   `install` and `installer` erase. A user with one could erase a disk
+///   or read what is on it, around every file's owner.
+pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels", "install.disk", "install.disk.2", "install.disk.3"];
 
 /// Whether `name` is one of `names` - a const fn, for the assertions
 /// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.

@@ -2041,6 +2041,18 @@ impl Files {
         protocol::number(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
     }
 
+    /// Asks mnt to let go of every volume it mounted from disk `disk`
+    /// (1 to 3: init's `install.disk`, `install.disk.2`, `install.disk.3`)
+    /// and mount none from it again but the installed system, to be read
+    /// (RELEASE_DISK, installer-gui-1): the
+    /// installer's first step before it writes the disk. Ok once nothing
+    /// of mnt's writes the disk. NotSupported from a service that mounts
+    /// no disks; BadRequest from one before it.
+    pub fn release_disk(&self, disk: u64) -> Result<(), FileError> {
+        let mut reply = MessageBuffer::zeroed();
+        exchange(self.requests, self.patience, Request::new(protocol::RELEASE_DISK, "", disk), &[], &mut reply).map(|_| ())
+    }
+
     /// Gives what `from` names the path `to` instead: a new name, a
     /// new directory, or both. A directory moves with all that is in
     /// it. What `to` already names is replaced, in the same commit, as

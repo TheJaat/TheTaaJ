@@ -666,6 +666,11 @@ impl<S: Store> Store for Marked<S> {
     fn cache_drop(&mut self) -> u64 {
         self.inner.cache_drop()
     }
+    // A disk's volumes let go: any path under /mnt may now name nothing.
+    fn release_disk(&mut self, disk: u64) -> Result<(), Status> {
+        self.mark_all();
+        self.inner.release_disk(disk)
+    }
     fn attributes(&mut self, path: &str) -> Result<alloc::vec::Vec<Attribute>, Status> {
         self.inner.attributes(path)
     }

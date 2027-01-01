@@ -64,11 +64,12 @@ pub const OP_SOCK_CONNECT: u8 = 118;
 pub const OP_DROP_CACHE: u8 = 119;
 pub const OP_RING: u8 = 120;
 pub const OP_CHANGES: u8 = 121;
+pub const OP_RELEASE_DISK: u8 = 124;
 
 /// No request's first byte. A listener's connection message (SockConnect) begins with 255: HERE with this byte, which no request is given.
 pub const RESERVED: &[u8] = &[127];
 /// Every request's first byte.
-pub const OPS: &[u8] = &[0, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 115, 116, 117, 118, 119, 120, 121];
+pub const OPS: &[u8] = &[0, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 115, 116, 117, 118, 119, 120, 121, 124];
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -2173,6 +2174,43 @@ impl<'a> Changes<'a> {
     }
 }
 
+/// Another disk's volumes let go (installer-gui-1, an addition to version 3; its number provisional until merged - 122 and 123 are other branches'): `name` "", `number` a disk besides the system's as init names them (1 install.disk, 2 install.disk.2, 3 install.disk.3). mnt drops every volume it mounted from that disk - /mnt itself if it is that disk's, /mnt/disk.N - its changes written first (errors passed over), then never written again - and while it runs mounts nothing from it but, once its installation is over (an EFI system partition in its table, the installer's last write), its TaajFS to be read. Ok once nothing of mnt's will write the disk (the installer asks it before its first write); Ok too for a disk mnt never mounted. BadRequest for a number not 1 to 3 or a name given, and from a service before it; ReadOnly on a channel that may not change files; NotPermitted through a user's view; NotSupported from a service that mounts no disks.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseDisk<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> ReleaseDisk<'a> {
+    pub const OP: u8 = 124;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(ReleaseDisk { name, number, data })
+    }
+}
+
 /// What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink, 31 Refused, 32 WrongType), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
@@ -2377,6 +2415,7 @@ pub enum Request<'a> {
     DropCache(DropCache<'a>),
     Ring(Ring<'a>),
     Changes(Changes<'a>),
+    ReleaseDisk(ReleaseDisk<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -2440,6 +2479,7 @@ impl<'a> Request<'a> {
             DropCache::OP => DropCache::decode(message).map(Request::DropCache),
             Ring::OP => Ring::decode(message).map(Request::Ring),
             Changes::OP => Changes::decode(message).map(Request::Changes),
+            ReleaseDisk::OP => ReleaseDisk::decode(message).map(Request::ReleaseDisk),
             _ => None,
         }
     }
@@ -2681,6 +2721,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Changes::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Changes(sent)));
+        let sent = ReleaseDisk { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ReleaseDisk::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::ReleaseDisk(sent)));
         let sent = Answer { status: 7, payload: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));
