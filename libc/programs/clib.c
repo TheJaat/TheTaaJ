@@ -90,6 +90,8 @@ extern uintptr_t __stack_chk_guard;
 #include <inttypes.h>
 #include <netdb.h>
 #include <sys/poll.h> /* the older name, for GLib */
+#include <sys/random.h>
+#include <taaj.h> /* box-allowlist-1 */
 
 static int checks;
 static int failures;
@@ -1071,6 +1073,188 @@ static void futexes_and_thread_peak(void)
         pthread_join(held[i], NULL);
     check(made == 3 && peak >= 4 && peak <= 64, "taaj_threads_peak: at least the 3 threads and the first, at most libc's 64");
     check(taaj_threads_peak() >= peak, "taaj_threads_peak: never goes down");
+}
+
+/* Random bytes the kernel could not give (webkit-1, from the
+ * JavaScriptCore review): getrandom and getentropy fail whole, never
+ * with some bytes, and arc4random, which cannot say it failed, ends the
+ * program rather than hand back bytes the kernel did not fill. A buffer
+ * whose last page is read-only is a failure every run can make. */
+
+/* `pages` pages, the last made read-only: NULL if that could not be. */
+static unsigned char *random_trap(size_t pages)
+{
+    size_t size = pages * 4096;
+    unsigned char *at = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (at == MAP_FAILED)
+        return NULL;
+    memset(at, 0x5a, size);
+    if (mprotect(at + size - 4096, 4096, PROT_READ) != 0) {
+        munmap(at, size);
+        return NULL;
+    }
+    return at;
+}
+
+/* `clib random-unfilled N`: arc4random_buf (N 0), arc4random_buf past a
+ * megabyte (1), each into a buffer whose last page is read-only. Never
+ * returns if the library is right. */
+static int random_unfilled(const char *which)
+{
+    size_t pages = strcmp(which, "1") == 0 ? (1 << 20) / 4096 + 1 : 2;
+    unsigned char *at = random_trap(pages);
+    if (at == NULL)
+        return 2;
+    arc4random_buf(at, pages * 4096);
+    return 0; /* the bytes were not all filled, and it returned */
+}
+
+static void random_failures(void)
+{
+    unsigned char *two = random_trap(2);
+    check(two != NULL, "random: a buffer whose second page is read-only");
+    if (two != NULL) {
+        errno = 0;
+        check(getrandom(two, 8192, 0) == -1 && errno == EFAULT, "random: getrandom into a read-only page: -1, EFAULT");
+        errno = 0;
+        check(getentropy(two + 8192 - 200, 200) == -1 && errno == EFAULT, "random: getentropy into a read-only page: -1, EFAULT");
+        check(getentropy(two + 4096 - 200, 200) == 0, "random: getentropy up to the read-only page: 0");
+        munmap(two, 8192);
+    }
+    /* Past RANDOM_MAX (a megabyte) the kernel is asked piece by piece:
+     * the second piece failing is still a failure, not a short count. */
+    size_t big = (1 << 20) + 4096;
+    unsigned char *mega = random_trap(big / 4096);
+    check(mega != NULL, "random: a megabyte and a page, the last read-only");
+    if (mega != NULL) {
+        errno = 0;
+        check(getrandom(mega, big, 0) == -1 && errno == EFAULT, "random: getrandom whose second piece fails: -1, EFAULT");
+        check(getrandom(mega, big - 4096, 0) == (ssize_t)(big - 4096), "random: getrandom of the megabyte before it: all");
+        munmap(mega, big);
+    }
+
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    check(named > 0, "random: /proc/self/exe");
+    if (named <= 0)
+        return;
+    self[named] = '\0';
+    static const char *const cases[] = {"0", "1"};
+    static const char *const what[] = {"random: arc4random_buf into a read-only page ends the program (SIGABRT)",
+                                       "random: arc4random_buf whose second piece fails ends the program (SIGABRT)"};
+    for (int n = 0; n < 2; n++) {
+        /* Its standard error (the reason) goes to a pipe, read here. */
+        int err[2];
+        if (pipe(err) != 0) {
+            check(0, what[n]);
+            continue;
+        }
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, err[1], 2);
+        char *argv[] = {self, "random-unfilled", (char *)cases[n], NULL};
+        pid_t child;
+        int status = -1;
+        int error = posix_spawn(&child, self, &actions, NULL, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+        close(err[1]);
+        char said[200];
+        size_t length = 0;
+        ssize_t got;
+        while (error == 0 && length + 1 < sizeof said && (got = read(err[0], said + length, sizeof said - 1 - length)) > 0)
+            length += (size_t)got;
+        said[length] = '\0';
+        close(err[0]);
+        if (error == 0 && waitpid(child, &status, 0) != child)
+            status = -1;
+        int ended = error == 0 && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+        check(ended && strstr(said, "arc4random: the buffer is not this program's writable memory") != NULL, what[n]);
+        if (!ended)
+            printf("clib: random-unfilled %s: error %d, status %#x, said \"%s\"\n", cases[n], error, status, said);
+    }
+    uint32_t x = arc4random(), y = arc4random();
+    unsigned char a[16] = {0}, b[16] = {0};
+    arc4random_buf(a, sizeof a);
+    arc4random_buf(b, sizeof b);
+    check(x != y || memcmp(a, b, sizeof a) != 0, "random: arc4random and arc4random_buf still give bytes after");
+}
+
+/* taaj_names_held, and a tree of its own that keeps only the names
+ * libc's BOX_KEEPS lists (box-allowlist-1: until then a program given
+ * a Root kept every name but a list of file services that missed /mnt's
+ * and /efi's - a way out of its tree). */
+static const char *const box_keeps[] = {"init", "imaged", "swap", "net", "jit"};
+
+static int held_in(const char *list, ssize_t length, const char *name)
+{
+    for (ssize_t at = 0; at < length; at += (ssize_t)strlen(list + at) + 1)
+        if (strcmp(list + at, name) == 0)
+            return 1;
+    return 0;
+}
+
+/* `clib held-boxed`, started in a tree of its own: 0 if every name it
+ * holds is one a box keeps and /mnt is not there, else which check
+ * failed. */
+static int held_boxed(void)
+{
+    char names[4096];
+    ssize_t n = taaj_names_held(names, sizeof names);
+    if (n < 0)
+        return 1;
+    for (ssize_t at = 0; at < n; at += (ssize_t)strlen(names + at) + 1) {
+        int kept = 0;
+        for (size_t i = 0; i < sizeof box_keeps / sizeof *box_keeps; i++)
+            kept |= strcmp(names + at, box_keeps[i]) == 0;
+        if (!kept) {
+            printf("clib: held-boxed: still holds %s\n", names + at);
+            return 2;
+        }
+    }
+    errno = 0;
+    if (access("/mnt", F_OK) == 0 || errno != ENOENT)
+        return 3;
+    return 0;
+}
+
+static void held(void)
+{
+    char names[4096];
+    ssize_t n = taaj_names_held(names, sizeof names);
+    check(n > 0 && names[n - 1] == '\0' && held_in(names, n, "files"), "held: taaj_names_held lists \"files\", each name ending in a zero byte");
+    errno = 0;
+    check(taaj_names_held(names, 1) == -1 && errno == ERANGE, "held: taaj_names_held with too little room: -1, ERANGE");
+    if (n > 0) {
+        printf("clib: held:");
+        for (ssize_t at = 0; at < n; at += (ssize_t)strlen(names + at) + 1)
+            printf(" %s", names + at);
+        printf("\n");
+    }
+    /* The starter holds mnt where the machine has a FAT volume; the
+     * box must not, whether it does or not - and tmp, proc, dev and
+     * packages it always holds. */
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    check(named > 0, "held: /proc/self/exe");
+    if (named <= 0)
+        return;
+    self[named] = '\0';
+    mkdir("/tmp/held-box", 0755);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addroot_np(&actions, "/tmp/held-box");
+    char *argv[] = {self, "held-boxed", NULL};
+    pid_t child;
+    int status = -1;
+    int error = posix_spawn(&child, self, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (error == 0 && waitpid(child, &status, 0) != child)
+        status = -1;
+    int fine = error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    check(fine, "held: a child in a tree of its own holds only init, imaged, swap, net, jit; no /mnt");
+    if (!fine)
+        printf("clib: held-boxed: error %d, status %#x\n", error, status);
+    rmdir("/tmp/held-box");
 }
 
 static void clocks_and_dates(void)
@@ -9556,6 +9740,21 @@ int main(int argc, char **argv)
         execv(argv[0], argv);
         return 30;
     }
+    if (argc > 2 && strcmp(argv[1], "random-unfilled") == 0)
+        return random_unfilled(argv[2]);
+    if (argc > 1 && strcmp(argv[1], "held-boxed") == 0)
+        return held_boxed();
+    /* tools/clib-part-test.sh with CLIB_FAT=1: clib started under a name
+     * whose manifest asks "mnt" (and "init"), so that `held` runs with a
+     * starter holding mnt - a box must still hold none. */
+    if (argc > 1 && strcmp(argv[1], "held-probe") == 0) {
+        held();
+        if (failures == 0)
+            printf("held-probe: %d checks, all passed\n", checks);
+        else
+            printf("held-probe: %d of %d checks failed\n", failures, checks);
+        return failures != 0;
+    }
     if (argc > 1 && strcmp(argv[1], "stdio-child") == 0)
         return stdio_child();
     if (argc > 1 && strcmp(argv[1], "exit") == 0)
@@ -9617,13 +9816,16 @@ int main(int argc, char **argv)
         return failures != 0;
     }
     /* webkit-1: what the library ports need of the C library, alone
-     * (tools/clib-part-test.sh). */
+     * (tools/clib-part-test.sh); and random-failsafe-1's random bytes
+     * that could not be had, box-allowlist-1's boxes. */
     if (argc > 1 && strcmp(argv[1], "ports") == 0) {
         message_catalogs();
         glib_gaps();
         intmax_arithmetic();
         futexes_and_thread_peak();
         named_sockets();
+        random_failures();
+        held();
         if (failures == 0)
             printf("ports: %d checks, all passed\n", checks);
         else
@@ -9651,6 +9853,8 @@ int main(int argc, char **argv)
     glib_gaps();
     intmax_arithmetic();
     futexes_and_thread_peak();
+    random_failures();
+    held();
     cpu_time();
     scheduling();
     timers();

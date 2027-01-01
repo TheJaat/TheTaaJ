@@ -198,7 +198,9 @@ fn random_bytes() -> *mut u8 {
         return made;
     }
     let mut bytes = Box::new([0u8; 16]);
-    let _ = taaj::random(&mut bytes[..]);
+    // Never zeros (what some libraries seed from): the program ends
+    // instead if the kernel cannot give them.
+    crate::random::fill_or_end(&mut bytes[..]);
     let bytes = Box::leak(bytes).as_mut_ptr();
     match RANDOM.compare_exchange(ptr::null_mut(), bytes, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => bytes,

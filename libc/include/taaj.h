@@ -2,6 +2,8 @@
 #ifndef _TAAJ_H
 #define _TAAJ_H
 
+#include <sys/types.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -24,6 +26,13 @@ int taaj_mount(const char *at, const char *directory, int flags);
 /* What is mounted at `at` is not any more. 0, or -1 and errno EINVAL
  * if nothing is mounted there. */
 int taaj_unmount(const char *at);
+
+/* The names of the services this program was given, each ending in a
+ * zero byte (box-allowlist-1: a program that must hold no more than it
+ * should checks it before it runs). Returns the bytes written (0: no
+ * names at all), or -1 and errno: ERANGE if `size` is too small, EIO if
+ * the registry did not answer. */
+ssize_t taaj_names_held(char *buffer, size_t size);
 
 #ifdef __cplusplus
 }
