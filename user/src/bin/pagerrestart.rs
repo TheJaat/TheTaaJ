@@ -15,6 +15,10 @@
 //! - Another, told no pager will come (MEMORY_ATTACH of no channel): the
 //!   same call fails at once. MEMORY_ATTACH while the pager is there is
 //!   refused (AccessDenied).
+//! - A file's shared object (`pager::FILE`, memattach-pager-1), its
+//!   pager gone: a program's handle (READ and WRITE, no PAGER) is refused
+//!   MEMORY_ATTACH and MEMORY_SUPPLY (AccessDenied); the pager's handle
+//!   attaches, and the program's touch asks it.
 //!
 //! Then the file service's (J29's paged programs): /bin/pagedprog
 //! copied three times and each copy started waiting - each a paged
@@ -170,6 +174,64 @@ fn own_pager() -> Result<(), String> {
     }
     println!("pagerrestart: told no pager will come, a page not there failed at once");
     close(&[object, other]);
+    file_pager(&bytes)
+}
+
+/// A file's shared object (`abi::pager::FILE`, memattach-pager-1), its
+/// pager gone: a program's handle to map it writable - READ and WRITE,
+/// never `rights::PAGER`, as the file service gives one - is refused
+/// MEMORY_ATTACH, with a channel or with none, as MEMORY_SUPPLY; the
+/// pager's own handle (PAGER) attaches, and a toucher of the program's
+/// mapping asks it, with its key.
+fn file_pager(bytes: &[u8]) -> Result<(), String> {
+    let page = taaj::page_size();
+    let (ask, pager) = taaj::channel_create().map_err(|e| alloc::format!("no channel: {e:?}"))?;
+    let file = taaj::memory_paged_flags(page, ask, 9, abi::pager::SWAP | abi::pager::FILE).map_err(|e| alloc::format!("no file object: {e:?}"))?;
+    close(&[ask]);
+    let Ok(mapper) = taaj::duplicate(file, taaj::rights::READ | taaj::rights::WRITE | taaj::rights::TRANSFER) else {
+        close(&[pager, file]);
+        return Err("no program's handle to the file object".into());
+    };
+    close(&[pager]);
+    let (ask, pager) = taaj::channel_create().map_err(|e| alloc::format!("no channel: {e:?}"))?;
+    let refused = [
+        ("MEMORY_ATTACH of a channel", taaj::memory_attach(mapper, Some(ask), 10)),
+        ("MEMORY_ATTACH of no channel", taaj::memory_attach(mapper, None, 0)),
+        ("MEMORY_SUPPLY", taaj::memory_supply(mapper, 0, bytes)),
+    ];
+    if let Some((what, said)) = refused.iter().find(|(_, said)| *said != Err(Error::AccessDenied)) {
+        close(&[ask, pager, mapper, file]);
+        return Err(alloc::format!("a file object's pager gone, a program's handle (WRITE, no PAGER): {what} said {said:?}, not AccessDenied"));
+    }
+    let attached = taaj::memory_attach(file, Some(ask), 11);
+    close(&[ask]);
+    if let Err(e) = attached {
+        close(&[pager, mapper, file]);
+        return Err(alloc::format!("the file object's pager handle (PAGER) not attached: {e:?}"));
+    }
+    let at = match taaj::memory_map(mapper, false) {
+        Ok(at) => at as usize,
+        Err(e) => {
+            close(&[pager, mapper, file]);
+            return Err(alloc::format!("the program's handle not mapped: {e:?}"));
+        }
+    };
+    TOUCHED.store(0, core::sync::atomic::Ordering::Release);
+    let toucher = taaj::thread::spawn(move || {
+        let read = read_by_call(at as *const u8, 16);
+        TOUCHED.store(if read.is_ok() { 1 } else { 2 }, core::sync::atomic::Ordering::Release);
+    })
+    .map_err(|e| alloc::format!("no thread: {e:?}"))?;
+    if fill(pager) != Some((11, 0)) {
+        return Err("the program's touch of the file object did not ask the attached pager (with its key)".into());
+    }
+    taaj::memory_supply(file, 0, bytes).map_err(|e| alloc::format!("the attached pager's page not taken: {e:?}"))?;
+    toucher.join();
+    if TOUCHED.load(core::sync::atomic::Ordering::Acquire) != 1 {
+        return Err("the program's call failed though the attached pager gave the page".into());
+    }
+    close(&[pager, mapper, file]);
+    println!("pagerrestart: a file object's pager gone, a program's handle (WRITE, no PAGER) was refused MEMORY_ATTACH and MEMORY_SUPPLY; the pager's handle attached and gave the page");
     Ok(())
 }
 

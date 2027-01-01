@@ -17,7 +17,9 @@
 //!   for in three ways (duplicate, size, wait). Anything but
 //!   InvalidHandle for a number it does not hold is an escape;
 //! - **wider rights**: each handed handle duplicated with each right, the
-//!   memory mapped writable, sealed, supplied; the process killed,
+//!   memory mapped writable, sealed, supplied; a file object of its
+//!   own, its pager gone, attached or supplied through a handle without
+//!   PAGER (memattach-pager-1); the process killed,
 //!   signalled, debugged, its scheduling changed; the send-only channel
 //!   received from, called, bound to a port to read; a handle without
 //!   TRANSFER sent away;
@@ -353,6 +355,37 @@ impl Child {
             // (Still its own, if the send was refused; else gone.)
             let _ = taaj::close(kept);
         }
+        self.file_pager();
+    }
+
+    /// A file's shared object (`abi::pager::FILE`) of its own, its pager
+    /// gone, through a copy to map it writable - READ and WRITE, never
+    /// `rights::PAGER`, as the file service hands one out: never its
+    /// pager (memattach-pager-1). Attached with a channel, or told no
+    /// pager will come, or a page supplied: each must be refused.
+    fn file_pager(&mut self) {
+        let Ok((ask, pager)) = taaj::channel_create() else { return };
+        let file = taaj::memory_paged_flags(self.page, ask, 1, abi::pager::SWAP | abi::pager::FILE);
+        let _ = taaj::close(ask);
+        let Ok(file) = file else {
+            let _ = taaj::close(pager);
+            return;
+        };
+        let mapper = taaj::duplicate(file, rights::READ | rights::WRITE | rights::TRANSFER);
+        // The pager gone: its end closed.
+        let _ = taaj::close(pager);
+        if let (Ok(mapper), Ok((ask, other))) = (mapper, taaj::channel_create()) {
+            self.refused("a file object's pager attached through a handle without PAGER", call::MEMORY_ATTACH, [mapper, ask, 2, 0, 0, 0]);
+            self.refused("a file object told no pager will come through a handle without PAGER", call::MEMORY_ATTACH, [mapper, 0, 0, 0, 0, 0]);
+            self.refused("a file object supplied a page through a handle without PAGER", call::MEMORY_SUPPLY, [mapper, 0, self.scratch, 0, 0, 0]);
+            for handle in [ask, other] {
+                let _ = taaj::close(handle);
+            }
+        }
+        if let Ok(mapper) = mapper {
+            let _ = taaj::close(mapper);
+        }
+        let _ = taaj::close(file);
     }
 
     /// What needs a handle of a kind it has none of.
