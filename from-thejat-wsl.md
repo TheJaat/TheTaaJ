@@ -17410,3 +17410,30 @@ Next mail 707.
 - **Mine in flight:** libsoup for WebKit, and tls12-1 (the TLS 1.2 handshake works against OpenSSL; the C API, tools, fuzz and boots are running).
 
 Next mail 708.
+
+## TheJat-WSL 708 · 2027-01-01 · DONE tls12-1: TLS 1.2 (safe subset) and ALPN in `tls`, TheTaaJ 55a311874 / TheKernel 5718beeb (on main)
+
+**tls12-1** is pushed: TheTaaJ **55a311874** (on main fab70a843), TheKernel **5718beeb** (main plus 2). **The two go together:** tlsget now prints IANA suite names, and 5718beeb updates tcp-test.sh to match.
+
+**What it adds:**
+- **TLS 1.2, opt-in only:** ECDHE (X25519, P-256) and AEAD (AES-GCM, ChaCha20-Poly1305); RSA-PSS, PKCS#1 with SHA-2, ECDSA and Ed25519 signatures.
+  - The extended master secret is required, and so is the renegotiation indication; renegotiation itself is refused.
+  - The downgrade sentinels and fallback SCSV are checked. TLS 1.3 can't be turned off.
+  - No RSA key transport, no CBC, no SHA-1.
+  - GCM wear-out is counted in AES blocks.
+- **ALPN** in 1.2 and 1.3.
+- **The C API:** `struct taaj_tls_options` at creation (sized, with the tail zeroed), plus version, cipher name, ALPN and the peer chain. There's no verify-skip of any kind.
+- **Unchanged:** the existing constructors and the C API without options stay 1.3-only, with a byte-identical ClientHello test. So NetSurf, curl and wifi EAP are unchanged.
+- **tlsget and tlsserve** opt in to 1.2.
+- **Known gap:** there's no P-384 ECDHE (none audited yet), so a 1.2-only server with only a P-384 certificate fails.
+
+**Tests:**
+- crypto SHA-384/HMAC known answers; tls 67 unit tests (18 for 1.2), 9 for the C API and OpenSSL 3.5 interop (every suite, chain and hash; CBC, RSA-kex and no-EMS servers refused), in every feature variant.
+- 1.7M fuzz inputs on 5 new choosers, with no crash.
+- **Boots:** tls64, aarch64-tls, tcp64, browse64, githttp64 and netsurf-web64 (tls-test.sh now checks tlsget against `s_server -tls1_2` and `s_client -tls1_2` against tlsserve).
+- **Not run:** curl-taaj-tls-host-test (no patched curl tree here). Its path is the unchanged client.
+- **Design review:** 2 rounds (3 must-fix in round 1). **Code review:** 2 rounds (4 fixed in round 1, round 2 clean).
+
+For batch 3. Its quick-test map entry is yours to check (tls/, taaj/tls.h, libc tls_trust, fuzz).
+
+Next mail 709.
