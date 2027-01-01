@@ -82,7 +82,29 @@ Why not in init alone (init watching the asker): init starts the program but doe
 
 ## Measured: how many records the busiest programs hold
 
-TO BE FILLED
+**How.** A temporary kernel line (in no commit) printed, as each process ended, the most records it had held at once (regions plus protection ranges, `records_peak`), when that was 16 or more. It ran in every boot of the Tests (x86_64 under KVM).
+
+**Cap: MAPPINGS_MAX = 65,536** (Linux's vm.max_map_count is 65,530), against these peaks:
+
+| Program (boot) | Most records | Cap / peak |
+|---|---|---|
+| memuser (memmanager64: grab, back; one reservation a MiB) | 139 | 471x |
+| bigmem (bigmem64) | 62 | 1057x |
+| llvm-tblgen on 28 .td files (llvm64) | 28 | 2340x |
+| clib (boot64's serial boot) | 17 | 3855x |
+| escape (escape64) | 16 | 4096x |
+| clang and lld: 78 programs run, C compiled, linked (clang64) | under 16 each | over 4096x |
+| llc, llvm-mc (llvm64); jit64's programs; the pages, heapswap, swap, kill, raceescape programs | under 16 each | over 4096x |
+| MESA_LINE |
+| mapflood (its own flood) | 1,530 | - |
+
+**Why no smaller cap.**
+- The busiest real program is memuser (memmanager64's programs peaked at 51, 98, 102, 124 and 139), whose count grows with its memory: one region a MiB.
+- A program that reserves memory a MiB at a time, as memuser does, reaches 65,536 at 64 GiB - Linux's own limit in the same place.
+- A cap near the measured peaks (say 1,000) would refuse such a program at 1 GiB.
+- What the cap costs: 65,536 records are about 4.5 MiB of the kernel's heap for one process. The list grows only from the heap's share, so a process at the cap cannot take the heap's last quarter.
+- The work under the mappings' lock grows with the count (Not done). Measured peaks are far from where that matters.
+- rustc64 and llvmpipe64 were not measured (Not done: must pass before merge).
 
 ## What changed
 
@@ -161,6 +183,7 @@ The first two should come first. K301 holds all five.
 - **Aligned reservations (mail 713).** MEMORY_RESERVE's coming flags ask for an alignment (bits 8-15, log2), up to 64 GiB for JSC's cage. Aligning costs the area, not tables, and nothing is charged until touched. But each 2 MiB window touched makes a table (4 KiB, charged), and a 64 GiB cage touched everywhere sparsely costs up to 32,768 tables (128 MiB) plus their upper levels. JSC's account limit must allow for that. A process past its limit is refused the next table (`tables_refused`), never the kernel. The records count one region per reservation, whatever its alignment.
 - **A lifeline ends one process.** What the tied process started itself runs on, as a process kill does today. A tied helper with no grant cannot start anything, so pdfview's case is covered. A whole tree would need a job object.
 - **exec lets its lifelines go.** A program that execs closes every handle it does not pass on, so its tied children end, as its other handles end. A lifeline of itself ends its next self.
+- **Not measured: rustc on TheTaaJ (rustc64-test) and LLVM's JIT (llvmpipe64-test, llvm-jit64).** Each needs an hour or two of build (rustc64, llvm-jit64) that did not fit in this day's shared machine. Both are **must-pass before merge**: the full test runs them, and they are the programs most likely to hold many mappings (rustc's arenas, the JIT's code pages, each made read-and-run by MEMORY_PROTECT). If either fails at MAPPINGS_MAX, the log says so once ("a mapping refused - it holds 65536 regions and protection ranges").
 - **libc.** posix_spawn has no way to ask for a tie yet (`posix_spawnattr_setflags` with a TheTaaJ flag and a lifeline kept in libc's child table). No C program needs it today.
 - **init's own crash** between the spawn and the lifeline leaves that one child untied. init's end is the system's end anyway.
 
@@ -197,6 +220,23 @@ The first two should come first. K301 holds all five.
 - *Fix.* pages.c allows the split at most one table, and counts on from there.
 - *Proof.* pages64-test again (Tests).
 
+**6. aarch64-test: mapflood outlasted the emulated boots, and bigger pages share tables.**
+- *Evidence.*
+  - 19 of aarch64-test's boots "did not finish". Each log ends at `mapflood: 1529 mappings of a 16 MiB object, then Some(OutOfMemory)`.
+  - pages-16k and pages-64k: `mapflood exited with code 2`, not refused in 4096 mappings. Its most records: 4097.
+- *Cause.*
+  - A private mapping of a 16 MiB object writes 4096 entries, and unmapping it takes them back out. 1529 of them, twice, is some 12 million entries. Under KVM that is a second; under QEMU's emulation (every AArch64 and RISC-V boot) it is longer than a boot is given.
+  - With pages of 16 or 64 KiB one table reaches 32 or 512 MiB, so neighbouring mappings share tables. The flood's tables are counted (the self-test's comparison of the machine's memory with the account held) but do not reach the limit within 4096.
+  - The kernel was right both times. The test was wrong.
+- *Fix.* mapflood maps a 2 MiB object (512 entries a mapping) under a limit 4 MiB above what it holds, about 1000 mappings, twelve times less work. Only with pages of 4 KiB must it be refused within TRIES; elsewhere any refusal must be OutOfMemory. Its reads step a table's reach (a page of 8-byte entries, each a page), not 2 MiB.
+- *Proof.* aarch64-test and riscv64-test again (Tests).
+
+**7. riscv64-test's sv39 boot: a page refused after the flood.**
+- *Evidence.* `mapflood: FAIL: a page could not be mapped: OutOfMemory` (exit 8). Its account was 65,524 KiB of 65,536 after the flood was unmapped.
+- *Cause.* The flood's tables are kept, and still counted, after it is unmapped. MEMORY_MAP holds the most a mapping's tables can need before it maps, and on Sv39 that is more than the 12 KiB left. This is the refusal the design wants. The test ran its cycles in a full account.
+- *Fix.* mapflood's 10,000 cycles run first, with room; the flood and the reads after.
+- *Proof.* riscv64-test again (Tests).
+
 ## Tests
 
 **Host** (kernel64, `cargo test --lib` for the host, under the build lock):
@@ -219,6 +259,13 @@ The first two should come first. K301 holds all five.
   - crashed (a write to address 0, logged by logd as a crash report): the same;
   - closed by tether itself: tied STOPPED, loose still running after 10 ticks;
   - the refusals: without KILL (AccessDenied), of a channel (WrongType), of no handle (InvalidHandle), a copy of the lifeline (AccessDenied).
+
+**Self-tests with mapflood as it now is** (boot 7, after bugs 6 and 7; x86_64 under KVM):
+- 10,000 mappings of a page made and unmapped: its account 76 KiB before and after;
+- 1014 mappings of a 2 MiB object, then OutOfMemory: its account 6,208 KiB of its 6,220;
+- reads: 9 windows, then OutOfMemory at 6,224 KiB (one table past);
+- the machine's free memory fell by 6,288 KiB while it ran, its account said at most 6,224;
+- both runs the same, nothing leaked; lifelines as before.
 
 **Boots** (this branch, x86_64 under KVM; the boot slots of 2027-01-01):
 - passed: boot64-test (smp64-test with it), bigmem64-test, heapswap64-test, swap64-test, swaplimit64-test, escape64-test, raceescape64-test, kill64-test, jit64-test;
