@@ -104,7 +104,7 @@ Measured under both locks (load average 1.2-1.7, other agents' builds paused), K
 | small_create (us, lower is better) | 465, 460, 457, 467 | 461, 462, 456, 447 | 366, 328, 297, 323 |
 | append_4k (us) | 32.6, 31.3, 31.8, 33.2 | 33.3, 34.6, 34.2, 34.2 | 0.9-1.2 |
 
-The bigwrite loop (us a 64 KiB write, alternated, 10 s each): base 109.1, 103.5, 106.8, 106.2; speed-write-1 100.1, 99.9, 97.6, 102.9 (**-5%**).
+The bigwrite loop (us a 64 KiB write, alternated, 10 s each): base 109.1, 103.5, 106.8, 106.2; speed-write-1 100.1, 99.9, 97.6, 102.9 (**-5%**). The final code (after the three reviews, 6c009100d), on a host that had become about twice as slow for both (04:12, load 0.4-1.1): base 245.2, 232.6, 259.3, 235.8; speed-write-1 221.3, 209.0, 238.5, 202.4 (-10%).
 
 small_create is unchanged within its noise. append_4k is slower: mean 34.1 us against 32.2 (+6%, four runs each). Its 4 KiB appends fill 1 MiB every ~250 writes within one 50 ms window, so write-behind sends their runs too, and each look and its requests cost more than the disk time an append's commit saves - an append's commit writes little. Not yet tuned (Not done): sending early only runs of a file's data, or only when the commit would write more than it does here. The gap to Linux stays: big_write_1m is now within 10-45% of it, big_write still ~2.9x slower. What is left is in Not done: the per-block work and the copies in the service, and the client's memory object per write.
 
@@ -118,4 +118,6 @@ small_create is unchanged within its noise. append_4k is slower: mean 34.1 us ag
 
 ## Testing note
 
-(To be written with the boots.)
+- **Host:** taajfs 585 tests and fileserver 460 (and their integration tests) pass; coverage taajfs 95.0% (floor 95), fileserver 90.7% (floor 88).
+- **Boots** (boot64, fstools64, crashrec64, diskfail64, kill64, fsbench64, pages64, watch64, swap64, hibernate64, faults64, aarch64-test) were started on 6c009100d and were still queued behind other trees' boots when this entry was written: their results are to be added here before the merge. aarch64-test's fault boots are known to fail on this base (the AArch64 Image past 16 MiB; stack-batch-2's TheKernel 380971ba fixes it, not ported here).
+- **What to look at:** big sequential writes (`taajbench big_write`, `big_write_1m`, a large `cp`), a power cut or `kill` of fs in the middle of one (the file is there whole or not at all, and everything committed before is there), and append_4k's small slowdown (Results).
