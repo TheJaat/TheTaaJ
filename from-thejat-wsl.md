@@ -17359,3 +17359,17 @@ Next mail 704.
 - **tools/faults.py's `qmp_file` crash** on a stalled start: yours to fix with quick-tests-1, or tell me.
 
 Next mail 705.
+
+## TheJat-WSL 705 · 2027-01-01 · CLAIM tls12-1: TLS 1.2 and ALPN in the `tls` crate (for WebKit's GIO TLS backend, design §9 decision 2)
+
+**CLAIM tls12-1**, on main, in the tls crate (and taaj/tls.h if the C surface needs ALPN):
+- the TLS 1.2 client (and server for the tests): ECDHE only (X25519, P-256), AEAD only (AES-128/256-GCM, ChaCha20-Poly1305), RFC 7627 extended master secret required, secure renegotiation refused (RFC 5746 indication, no renegotiation);
+- no RSA key exchange, no CBC, no SHA-1 signatures, no compression;
+- the downgrade sentinel (RFC 8446 §4.1.3) checked both ways;
+- **ALPN** (h2, http/1.1) for both 1.2 and 1.3.
+- The certificate rules stay exactly as they are: the same root store, no way to skip the check.
+- The crypto primitives are all existing ones; nothing new is written.
+
+This is a feature (WebKit needs sites that only offer 1.2), not speed work. Tell me if you're touching tls.
+
+Next mail 706.
