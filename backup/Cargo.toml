@@ -1,0 +1,30 @@
+[package]
+name = "backup"
+version = "0.1.0"
+edition = "2021"
+description = "Backups (K303): the repository format - content-addressed chunks, compressed, encrypted and authenticated - and the backup, restore, verify and prune walks, over traits for the source, the target and the restore's directory, so the same code runs on the host (its tests) and in TheTaaJ's `backup` program"
+publish = false
+
+[dependencies]
+# core and alloc only, as taajfs and fat: the same code on the host and in
+# ring 3. The cryptography is the crypto crate's own (ChaCha20-Poly1305,
+# BLAKE2b, HKDF-SHA256, Argon2id: all "ours" in K180's table of what real
+# secrets use, crypto/src/chosen.rs); LZ4's block format is TaajFS's
+# (taajfs::lz4, J117), fuzzed with the file system.
+crypto = { path = "../crypto" }
+taajfs = { path = "../taajfs" }
+
+# Every test seals and opens objects and runs Argon2id: the crypto crate
+# built optimised, or they take minutes.
+[profile.dev.package.crypto]
+opt-level = 3
+
+[profile.test.package.crypto]
+opt-level = 3
+
+[profile.dev.package.taajfs]
+opt-level = 3
+
+[profile.test.package.taajfs]
+opt-level = 3
+
