@@ -280,3 +280,17 @@ fn an_update_not_yet_kept_is_said_on_a_page() {
     c.admin = false;
     assert!(!c.page("chess").contains(&Line::Fact(String::from(NOT_YET_KEPT))), "a user changes nothing");
 }
+
+#[test]
+fn a_quiet_service_is_waited_for_from_its_last_word() {
+    // Counted from the last word: a long install that keeps talking is
+    // never cut off; one that says nothing for the limit is.
+    assert!(!gone_quiet(1000, 1000));
+    assert!(!gone_quiet(1000, 1000 + QUIET_SECONDS - 1));
+    assert!(gone_quiet(1000, 1000 + QUIET_SECONDS));
+    // Longer than the quietest step softwared has (an HTTPS fetch's 120 s).
+    assert!(QUIET_SECONDS > 2 * 120);
+    // A clock that went back is not a silence.
+    assert!(!gone_quiet(1000, 10));
+    assert!(QUIET.contains(&alloc::format!("{} minutes", QUIET_SECONDS / 60)));
+}

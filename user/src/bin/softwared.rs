@@ -376,6 +376,26 @@ fn serve(files: &Files, message: &[u8], channel: Option<Handle>) {
         return answer.last(BAD, "not a request of this protocol");
     };
     let bad = |answer: Answer| answer.last(BAD, "a name, version or SHA-256 not well formed");
+    // A request that waited in the queue (softwared busy with another, or
+    // stopped) while its window gave up - its wait for a word has an end,
+    // catalog::QUIET_SECONDS - is not carried out: nobody would be told
+    // of it. The first word says it started; its channel closed, it is
+    // dropped. (Once started, a change is finished whatever the window
+    // does: each is whole or not at all.)
+    if !matches!(request, proto::Request::Version(_)) && answer.channel.is_some() && !answer.send(PROGRESS, 0, 0, "started") {
+        println!("[softwared] the window gave up waiting: its request dropped, nothing done");
+        return;
+    }
+    let kind = match &request {
+        proto::Request::Version(_) => "Version",
+        proto::Request::Refresh(_) => "Refresh",
+        proto::Request::Install(_) => "Install",
+        proto::Request::Remove(_) => "Remove",
+        proto::Request::Update(_) => "Update",
+        proto::Request::Confirm(_) => "Confirm",
+        proto::Request::Rollback(_) => "Rollback",
+    };
+    println!("[softwared] started: {kind}");
     let done = match request {
         proto::Request::Version(_) => {
             if let Some(channel) = answer.channel.take() {

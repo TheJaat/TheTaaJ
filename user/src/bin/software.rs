@@ -154,6 +154,9 @@ struct Asked {
     quarter: u64,
     /// The wait for another change said once.
     waiting: bool,
+    /// The tick of softwared's last word (or of the request): the wait
+    /// ends catalog::QUIET_SECONDS after it, never sooner.
+    heard: u64,
 }
 
 struct Software {
@@ -643,13 +646,13 @@ impl Software {
         if taaj::send(admin, &out[..n], &[theirs]).is_err() {
             let _ = taaj::close(ours);
             let _ = taaj::close(theirs);
-            return self.set_status(String::from("The software service is not running"));
+            return self.set_status(String::from("The installer service is not running, or has too many requests; try again"));
         }
         let what = request.what();
         log!("asked softwared: {request:?}");
         self.app.say(what);
         self.set_status(alloc::format!("{what}..."));
-        self.asked = Some(Asked { answers: ours, what, step: String::new(), quarter: 0, waiting: false });
+        self.asked = Some(Asked { answers: ours, what, step: String::new(), quarter: 0, waiting: false, heard: taaj::ticks() });
     }
 
     /// softwared's answers, as many as are there.
@@ -660,6 +663,7 @@ impl Software {
         loop {
             match taaj::receive_until(asked.answers, &mut message, &mut handles, 0) {
                 Ok((n, _)) => {
+                    asked.heard = taaj::ticks();
                     let Some(answer) = proto::Answer::decode(&message[..n]) else { continue };
                     if answer.status == 1 {
                         let text = if answer.total > 0 { alloc::format!("{}: {} of {}", answer.text, catalog::size(answer.done), catalog::size(answer.total)) } else { String::from(answer.text) };
@@ -695,8 +699,29 @@ impl Software {
                     return self.finish(end);
                 }
                 Err(taaj::Error::TimedOut) => return,
-                Err(_) => return self.finish(String::from("The software service ended without an answer")),
+                // PeerClosed, with nothing left to read: softwared's end
+                // closed before its last answer - it ended mid-request
+                // (K236's review: the window waited for ever). Any other
+                // error is the same to the user: no answer will come.
+                Err(_) => return self.finish(String::from(catalog::STOPPED)),
             }
+        }
+    }
+
+    /// The tick the wait for softwared's next word ends at, if one is
+    /// awaited.
+    fn until(&self) -> Option<u64> {
+        self.asked.as_ref().map(|asked| asked.heard + catalog::QUIET_SECONDS * abi::TICKS_PER_SECOND)
+    }
+
+    /// The wait given up if softwared said nothing for QUIET_SECONDS. The
+    /// request is not undone: softwared drops it if it had not started
+    /// it, and finishes it (a change is whole or not at all) if it had.
+    fn quiet(&mut self) {
+        let Some(asked) = self.asked.as_ref() else { return };
+        let second = |tick: u64| tick / abi::TICKS_PER_SECOND;
+        if catalog::gone_quiet(second(asked.heard), second(taaj::ticks())) {
+            self.finish(String::from(catalog::QUIET));
         }
     }
 
@@ -846,14 +871,20 @@ fn main() -> i64 {
     software.show();
     loop {
         let extra: Vec<Handle> = software.asked.as_ref().map(|a| a.answers).into_iter().collect();
-        let event = match software.app.next_or(&extra, None) {
+        // Never a wait with no end while a request is out: the window
+        // goes on answering keys, and gives up on a silent softwared.
+        let event = match software.app.next_or(&extra, software.until()) {
             Next::Event(event) => event,
             Next::Ready(_) => {
                 software.answers();
                 software.show();
                 continue;
             }
-            Next::Timeout => continue,
+            Next::Timeout => {
+                software.quiet();
+                software.show();
+                continue;
+            }
             Next::Failed(_) => software.app.next(),
         };
         match event {

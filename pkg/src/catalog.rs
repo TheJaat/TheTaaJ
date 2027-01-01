@@ -131,6 +131,31 @@ impl Program<'_> {
 /// update's set is kept.
 pub const NOT_YET_KEPT: &str = "An update is not yet kept: Go back would undo this too";
 
+/// What the window says when softwared's end of a request's channel
+/// closed with no last answer: it ended (crashed, was killed or
+/// stopped) in the middle. init starts it again, so another try can
+/// work.
+pub const STOPPED: &str = "The installer service stopped before it finished; try again";
+
+/// How long the window waits with no word at all from softwared before
+/// it stops waiting. softwared says something at every step - each
+/// second of a wait for the lock, each part of a download - and its
+/// longest quiet step is one HTTPS fetch's patience (120 s, `https.rs`).
+/// So it is counted from the last word, never from the start: an
+/// install of any length that keeps talking is never cut off.
+pub const QUIET_SECONDS: u64 = 300;
+
+/// What the window says when softwared said nothing for QUIET_SECONDS.
+/// softwared may still be working (a change is never undone half way),
+/// so it is not called a failure.
+pub const QUIET: &str = "The installer service has said nothing for 5 minutes, so the window stopped waiting. It may still be working: look again later";
+
+/// Whether a request's wait is over for want of any word: `heard`, the
+/// second of softwared's last word (or of the request), `now` this one.
+pub fn gone_quiet(heard: u64, now: u64) -> bool {
+    now.saturating_sub(heard) >= QUIET_SECONDS
+}
+
 /// An update the Updates view lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Update {
