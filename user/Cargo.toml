@@ -69,6 +69,8 @@ protocols = { path = "../protocols" }
 ring = { path = "../ring" }
 taajfs = { path = "../taajfs" }
 fat = { path = "../fat" }
+# Backups (K303, backup-1): the repository format and its walks, for `backup`.
+backup = { path = "../backup" }
 ext4 = { path = "../ext4" }
 ntfs = { path = "../ntfs" }
 virtio = { path = "../virtio" }

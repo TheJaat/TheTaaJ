@@ -19,7 +19,10 @@ const FAST: Argon = Argon { memory: 64, passes: 1, lanes: 1 };
 const PASSWORD: &[u8] = b"correct horse";
 
 fn holder(boot: &str) -> Holder {
-    Holder { machine: "test".into(), pid: 7, boot: boot.into(), op: "test".into() }
+    // A boot token as a real one is (32 hex digits), and a boot that
+    // began after every time the tests' clock gives.
+    let token = format!("{:0>32}", boot.bytes().map(|b| format!("{b:02x}")).collect::<String>());
+    Holder { machine: "test".into(), pid: 7, boot: token, op: "test".into(), since: u64::MAX / 2 }
 }
 
 fn options() -> Options {
@@ -276,6 +279,15 @@ fn locks_keep_a_prune_from_a_run() {
     // Another machine's lock is never taken as stale by itself...
     let other = Holder { machine: "other".into(), ..holder("boot9") };
     assert!(matches!(b.lock(&mut env, LockKind::Exclusive, other, &mut notes), Err(Error::Locked(_))));
+    // Nor one of another boot token written after this boot began (the
+    // token file removed, or two processes racing to make it: code
+    // review 1, finding 1)...
+    let after = Holder { since: 1, ..holder("boot2") };
+    assert!(matches!(b.lock(&mut env, LockKind::Exclusive, after, &mut notes), Err(Error::Locked(_))));
+    // ...nor by a holder without a token.
+    let tokenless = Holder { boot: String::new(), ..holder("boot2") };
+    assert!(matches!(b.lock(&mut env, LockKind::Exclusive, tokenless, &mut notes), Err(Error::Locked(_))));
+    assert!(!notes.iter().any(|n| n.contains("stale")));
     // ...but this machine's from an earlier boot is.
     b.lock(&mut env, LockKind::Exclusive, holder("boot2"), &mut notes).unwrap();
     assert!(notes.iter().any(|n| n.contains("stale")));

@@ -129,7 +129,7 @@ fn main() {
         "run" => {
             let mut repo = Repository::open(Dir(repo_dir), &password).expect("open");
             let mut notes = vec![];
-            repo.lock(&mut env, LockKind::Exclusive, Holder { machine: "host".into(), pid: std::process::id() as u64, boot: "host".into(), op: "run".into() }, &mut notes).unwrap();
+            repo.lock(&mut env, LockKind::Exclusive, Holder { machine: "host".into(), pid: std::process::id() as u64, boot: String::new(), op: "run".into(), since: 0 }, &mut notes).unwrap();
             let options = Options { root: args[4].clone(), shown: args[4].clone(), patterns: vec![], default_excludes: true, skip: vec![], consistent: false, parent: None, machine: "host".into(), user: "me".into() };
             let report = run(&mut repo, &mut env, &mut Tree, &options, &mut |_| {}).expect("run");
             println!("{} {} files", backup::format::hex(&report.snapshot), report.counts.files);

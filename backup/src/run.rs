@@ -28,6 +28,9 @@ use crate::{join, Env, Error, Meta, Source, SourceKind, Target};
 /// How deep a tree may go (a path of 256 names is far past what the
 /// file protocol's paths hold).
 pub const DEPTH_MAX: usize = 64;
+
+/// The most attributes an entry holds (the format's count is a u16).
+pub const ATTRIBUTES_MAX: usize = 4096;
 /// How many times a file that changes while it is read is read.
 pub const READS_MAX: usize = 3;
 
@@ -165,6 +168,8 @@ pub fn run<T: Target, S: Source>(repo: &mut Repository<T>, env: &mut dyn Env, so
     if report.caches.len() > EXCLUDED_NAMED {
         excluded.push(format!("and {} more caches", report.caches.len() - EXCLUDED_NAMED));
     }
+    // The format counts them in a u16 (code review 1, finding 12).
+    excluded.truncate(u16::MAX as usize);
     let mut snapshot = Snapshot {
         started,
         finished: 0,
@@ -270,7 +275,9 @@ impl<T: Target, S: Source> Walk<'_, T, S> {
             return Ok(None);
         }
         let meta = self.source.meta(path).map_err(Fail::Source)?;
-        let old = parent.and_then(|tree| tree.entries.iter().find(|e| e.name == name));
+        // The parent's entries are in byte order: found by halves, not
+        // one by one (code review 1, finding 14).
+        let old = parent.and_then(|tree| tree.entries.binary_search_by(|e| e.name.as_bytes().cmp(name.as_bytes())).ok().map(|i| &tree.entries[i]));
         let what = match meta.kind {
             SourceKind::Directory => {
                 // Never the source's top: `entry` is only ever asked of
@@ -327,7 +334,19 @@ impl<T: Target, S: Source> Walk<'_, T, S> {
 
     fn attributes(&mut self, path: &str) -> Vec<Attribute> {
         match self.source.attributes(path) {
-            Ok(list) => list.into_iter().filter(|a| !a.name.is_empty() && a.name.len() <= format::NAME_MAX && a.value.len() <= format::ATTRIBUTE_MAX).collect(),
+            Ok(list) => {
+                // What a backup cannot hold is said, never dropped in
+                // silence (code review 1, findings 12 and 13).
+                let mut kept = Vec::new();
+                for a in list {
+                    if a.name.is_empty() || a.name.len() > format::NAME_MAX || a.name.contains('\0') || a.value.len() > format::ATTRIBUTE_MAX || kept.len() >= ATTRIBUTES_MAX {
+                        Self::problem(&mut self.report.failed, path, format!("failed: its attribute {:?} is more than a backup holds (names of 1 to 255 bytes, values to 64 KiB, {ATTRIBUTES_MAX} of them); its bytes are kept", a.name));
+                    } else {
+                        kept.push(a);
+                    }
+                }
+                kept
+            }
             Err(said) => {
                 Self::problem(&mut self.report.failed, path, format!("failed: its attributes could not be read ({said}); its bytes are kept"));
                 Vec::new()

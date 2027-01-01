@@ -1,0 +1,9 @@
+# backup (K303, backup-1): backups into a repository on any disk, and
+# restores. The file service (the sources it reads - a user's view, or the
+# administrator's whole volume - and snapshots, for the administrator),
+# /mnt (a repository on a stick or another disk), /tmp (the boot token its
+# locks carry; a repository there too). Nothing else: no network, no
+# devices, no keyring (docs/design/backup.md, "Least privilege").
+uses files
+uses mnt
+uses tmp

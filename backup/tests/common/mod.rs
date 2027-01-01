@@ -139,7 +139,7 @@ impl MemTarget {
         self.step()?;
         let mut state = self.0.borrow_mut();
         if state.read_only {
-            return Err(TargetError::new(TargetErrorKind::Other, "read only"));
+            return Err(TargetError::new(TargetErrorKind::ReadOnly, "read only"));
         }
         if !state.now.apply(&op) {
             return Err(TargetError::new(TargetErrorKind::NotFound, "not found"));

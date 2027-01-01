@@ -72,6 +72,10 @@ pub struct Holder {
     pub boot: String,
     /// What for ("run", "prune", "restore"...).
     pub op: String,
+    /// When this boot began (ns since 1970, by this machine's clock: the
+    /// time now less the time since boot); 0 if not known. Not written
+    /// in the lock: only what a holder compares others' locks with.
+    pub since: u64,
 }
 
 /// A lock file, as read.
@@ -108,19 +112,28 @@ impl Lock {
         };
         Some(Lock {
             kind,
-            holder: Holder { op: String::from(field("op")?), machine: String::from(field("machine")?), pid: field("pid")?.parse().ok()?, boot: String::from(field("boot")?) },
+            holder: Holder { op: String::from(field("op")?), machine: String::from(field("machine")?), pid: field("pid")?.parse().ok()?, boot: String::from(field("boot")?), since: 0 },
             time: field("time")?.parse().ok()?,
         })
     }
 
     /// Whether this lock is surely left by a process that is gone:
-    /// written by this machine in an earlier boot (the boot token is
-    /// random for each boot, not a time). Nothing else is taken as stale
-    /// by itself - not an old time, as another machine's clock may be
-    /// wrong, or a holder may have slept (hibernation): those take
-    /// `backup unlock` from a person (design review, finding 2).
+    /// written by this machine in an earlier boot. Two proofs, each
+    /// alone not enough (code review 1, finding 1):
+    ///   - its boot token is not ours, and both are real tokens (a
+    ///     holder that could not have one says "" and is never judged by
+    ///     it, nor judges others: a token is a file in /tmp, which a
+    ///     person can remove);
+    ///   - it was last written (every LOCK_REFRESH_NS while held) before
+    ///     this boot began, by this machine's clock - which a clock set
+    ///     forward after the lock was written could fake alone.
+    /// Nothing else is taken as stale by itself - not an old time on
+    /// another machine, whose clock may be wrong, or a holder that slept
+    /// (hibernation): those take `backup unlock` from a person (design
+    /// review, finding 2).
     pub fn stale(&self, us: &Holder) -> bool {
-        self.holder.machine == us.machine && self.holder.boot != us.boot
+        let token = |boot: &str| boot.len() == 32 && boot.bytes().all(|b| b.is_ascii_hexdigit());
+        self.holder.machine == us.machine && token(&self.holder.boot) && token(&us.boot) && self.holder.boot != us.boot && us.since != 0 && self.time < us.since
     }
 
     pub fn describe(&self, name: &str) -> String {
@@ -144,6 +157,10 @@ pub struct Repository<T: Target> {
     pending: Vec<(String, Id)>,
     pending_ids: BTreeSet<Id>,
     pending_bytes: usize,
+    /// Objects this process uses that it found in `data/` rather than
+    /// wrote: looked for again before a snapshot naming them is saved
+    /// (code review 1, finding 2).
+    reused: BTreeSet<Id>,
     /// This repository's lock, if one is held: its name, its kind, what
     /// it said, and when it was written.
     lock: Option<(String, Lock)>,
@@ -265,7 +282,7 @@ impl<T: Target> Repository<T> {
     }
 
     fn new(target: T, id: [u8; 16], keys: Keys, config: Config) -> Repository<T> {
-        Repository { target, id, keys, config, known: None, pending: Vec::new(), pending_ids: BTreeSet::new(), pending_bytes: 0, lock: None, new_bytes: 0, new_objects: 0 }
+        Repository { target, id, keys, config, known: None, pending: Vec::new(), pending_ids: BTreeSet::new(), pending_bytes: 0, reused: BTreeSet::new(), lock: None, new_bytes: 0, new_objects: 0 }
     }
 
     /// The repository in the target's directory, opened with `password`:
@@ -293,6 +310,7 @@ impl<T: Target> Repository<T> {
             files.push((u64::from(argon.memory) * u64::from(argon.passes), file));
         }
         files.sort_by_key(|(cost, _)| *cost);
+        let untried = files.len().saturating_sub(KEY_FILES_TRIED);
         files.truncate(KEY_FILES_TRIED);
         let mut tried = 0;
         for (_, file) in files {
@@ -311,6 +329,11 @@ impl<T: Target> Repository<T> {
         }
         if tried == 0 {
             return Err(Error::NotARepository(String::from("no key file here opens with a password (keys/ is empty or damaged)")));
+        }
+        if untried > 0 {
+            // Junk key files may be hiding the real one (code review 1,
+            // finding 16): said, not taken as a wrong password.
+            return Err(Error::Refused(format!("the password opens none of the {KEY_FILES_TRIED} cheapest key files; {untried} more were not tried (a repository holds few: remove the ones that are not yours from keys/)")));
         }
         Err(Error::WrongPassword)
     }
@@ -352,7 +375,14 @@ impl<T: Target> Repository<T> {
 
     /// Whether the object is in `data/` (or waiting to be).
     pub fn has(&mut self, id: &Id) -> Result<bool, Error> {
-        Ok(self.pending_ids.contains(id) || self.known()?.contains(id))
+        if self.pending_ids.contains(id) {
+            return Ok(true);
+        }
+        let there = self.known()?.contains(id);
+        if there {
+            self.reused.insert(*id);
+        }
+        Ok(there)
     }
 
     /// The object of `kind` with these bytes, stored unless it is there:
@@ -403,10 +433,13 @@ impl<T: Target> Repository<T> {
 
     fn put_pending(&mut self) -> Result<(), Error> {
         self.target.sync().map_err(at(DATA))?;
-        while let Some((temporary, id)) = self.pending.first().cloned() {
+        // Taken whole, not one `remove(0)` at a time: a batch of small
+        // objects is hundreds of thousands (code review 1, finding 8).
+        // On an error `flush` forgets the rest anyway; their temporaries
+        // go at the next clean_temporary.
+        for (temporary, id) in core::mem::take(&mut self.pending) {
             let path = object_path(&id);
             rename_into_place(&mut self.target, &temporary, &path)?;
-            self.pending.remove(0);
             if let Some(known) = &mut self.known {
                 known.insert(id);
             }
@@ -478,8 +511,32 @@ impl<T: Target> Repository<T> {
     pub fn save_snapshot(&mut self, env: &mut dyn Env, snapshot: &Snapshot) -> Result<Id, Error> {
         self.flush()?;
         self.check_lock()?;
-        let (id, sealed) = self.keys.seal(Kind::Snapshot, &format::encode_snapshot(snapshot));
+        // What this run took as there, looked for again: a prune whose
+        // lock was taken from it (`backup unlock`, or a lock wrongly
+        // taken as stale) may have removed some since. A snapshot that
+        // names a missing object is never written (code review 1,
+        // finding 2).
+        if !self.reused.is_empty() {
+            self.forget_known();
+            self.known()?;
+            let known = self.known.as_ref().expect("listed just now");
+            if let Some(gone) = self.reused.iter().find(|id| !known.contains(*id)) {
+                return Err(Error::Locked(format!("{} was removed while this backup ran (a prune, while its lock was gone?): this backup is not saved - run it again", object_path(gone))));
+            }
+        }
+        let encoded = format::encode_snapshot(snapshot);
+        if encoded.len() > format::PLAIN_MAX {
+            return Err(Error::Refused(String::from("the backup's record is larger than 16 MiB: too many problems or exclusions to keep")));
+        }
+        let (id, sealed) = self.keys.seal(Kind::Snapshot, &encoded);
+        // The lock looked at again last thing before, and once after
+        // (code review 2, finding 2): removed during the listing above, a
+        // prune may have started and missed this snapshot.
+        self.check_lock()?;
         put_durably(&mut self.target, env, SNAPSHOTS, &hex(&id), &sealed)?;
+        if self.check_lock().is_err() {
+            return Err(Error::Locked(format!("the backup {} is written, but this process's lock was removed while it was (`backup unlock`?): a prune may have removed what it uses - `backup verify` it", hex(&id))));
+        }
         Ok(id)
     }
 
@@ -494,7 +551,12 @@ impl<T: Target> Repository<T> {
     /// least), or "latest": the newest.
     pub fn find_snapshot(&mut self, prefix: &str) -> Result<Id, Error> {
         if prefix == "latest" {
-            let (good, _) = self.snapshots()?;
+            let (good, bad) = self.snapshots()?;
+            // An unreadable backup may be the newest: `latest` would
+            // quietly be an older one (code review 2, finding 4).
+            if let Some((id, _)) = bad.first() {
+                return Err(Error::Refused(format!("the backup {} cannot be read, and may be the newest: name the one you want by its id (`backup list`)", &hex(id)[..12])));
+            }
             return good.last().map(|(id, _)| *id).ok_or_else(|| Error::Refused(String::from("there are no backups in this repository")));
         }
         if prefix.len() < 4 {
@@ -533,6 +595,9 @@ impl<T: Target> Repository<T> {
     /// gone without: said in `notes`.
     pub fn lock(&mut self, env: &mut dyn Env, kind: LockKind, holder: Holder, notes: &mut Vec<String>) -> Result<(), Error> {
         let name = random_name(env);
+        // As the lock file will say it: check_lock compares what it
+        // reads back with this (code review 1, finding 17).
+        let holder = Holder { machine: one_line(&holder.machine), op: one_line(&holder.op), boot: one_line(&holder.boot), ..holder };
         let lock = Lock { kind, holder, time: env.now() };
         // Written beside and renamed into place (put_durably), never in
         // place: a lock torn by a power cut could not be read, and one
@@ -541,7 +606,8 @@ impl<T: Target> Repository<T> {
         // test a_backup_cut_off_anywhere_loses_nothing).
         if let Err(error) = put_durably(&mut self.target, env, LOCKS, &name, lock.encode().as_bytes()) {
             let _ = self.target.remove(&join(LOCKS, &name));
-            if kind == LockKind::Shared {
+            let read_only = matches!(&error, Error::Target { error, .. } if error.kind == TargetErrorKind::ReadOnly);
+            if kind == LockKind::Shared && read_only {
                 notes.push(format!("the repository could not be locked for reading ({}): going on without", error.describe()));
                 return Ok(());
             }
@@ -609,7 +675,8 @@ impl<T: Target> Repository<T> {
         let Some((name, lock)) = &self.lock else { return Ok(()) };
         let path = join(LOCKS, name);
         match self.target.read(&path, 4096) {
-            Ok(bytes) if Lock::decode(&bytes).as_ref() == Some(lock) => Ok(()),
+            // `since` is not in the file: only what is, compared.
+            Ok(bytes) if Lock::decode(&bytes).map(|read| Lock { holder: Holder { since: lock.holder.since, ..read.holder }, ..read }).as_ref() == Some(lock) => Ok(()),
             _ => {
                 self.lock = None;
                 Err(Error::Locked(format!("this process's lock ({path}) was removed while it worked: stopped, nothing more written")))
@@ -632,7 +699,9 @@ impl<T: Target> Repository<T> {
     /// Every lock removed (`backup unlock`): how many.
     pub fn remove_locks(&mut self) -> Result<usize, Error> {
         let mut removed = 0;
-        for (name, _) in self.locks()? {
+        // Every name in locks/, temporaries too: clean_temporary leaves
+        // locks/ alone, as another process's lock may be on its way in.
+        for name in self.target.list(LOCKS).map_err(at(LOCKS))? {
             let path = join(LOCKS, &name);
             self.target.remove(&path).map_err(at(&path))?;
             removed += 1;
@@ -651,7 +720,11 @@ impl<T: Target> Repository<T> {
             return Ok(0);
         }
         let waiting: BTreeSet<String> = self.pending.iter().map(|(path, _)| path.clone()).collect();
-        let mut directories: Vec<String> = alloc::vec![String::new(), String::from(KEYS), String::from(SNAPSHOTS), String::from(LOCKS)];
+        // Not locks/: a temporary there may be another process's lock on
+        // its way into place (a reader may start at any time); those are
+        // a few bytes each, removed by `backup unlock` (code review 1,
+        // finding 9).
+        let mut directories: Vec<String> = alloc::vec![String::new(), String::from(KEYS), String::from(SNAPSHOTS)];
         directories.extend((0..=255u8).map(|n| join(DATA, &hex(&[n]))));
         let mut removed = 0;
         for directory in directories {

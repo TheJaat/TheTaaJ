@@ -15,8 +15,8 @@ use alloc::vec::Vec;
 
 use crate::format::{hex, Content, Id, Kind, What};
 use crate::repo::{object_path, Repository};
-use crate::restore::budget;
-use crate::{join, Env, Error, Target};
+use crate::restore::{budget, each_chunk};
+use crate::{join, Damage, Env, Error, Target};
 
 pub const DAMAGED: &str = "damaged";
 
@@ -35,6 +35,11 @@ pub struct Report {
     pub bad_snapshots: Vec<(String, String)>,
     /// Objects moved to `damaged/`.
     pub moved: usize,
+    /// Of `bad`, those whose own bytes are wrong - what `--repair` may
+    /// move. Not a read that failed (a loose cable: the object may be
+    /// good), nor a good object named as another kind (code review 1,
+    /// finding 4).
+    pub rotten: Vec<String>,
 }
 
 impl Report {
@@ -129,57 +134,55 @@ pub fn verify<T: Target>(repo: &mut Repository<T>, env: &mut dyn Env, which: Opt
                     What::Directory { tree } => stack.push((tree, here)),
                     What::Symlink { .. } => {}
                     What::File { size, content } => {
-                        let ids = match content {
-                            Content::Direct(ids) => ids,
-                            Content::Lists(lists) => {
-                                let mut all = Vec::new();
-                                let mut ok = true;
-                                for list in lists {
-                                    match repo.load_list(&list) {
-                                        Ok(ids) => all.extend(ids),
-                                        Err(error) => {
-                                            note_bad(&mut report, &list, &error);
-                                            ok = false;
-                                        }
-                                    }
-                                }
-                                if !ok {
-                                    broken(&mut report, &short, &here, "the list of its chunks is damaged or missing");
-                                    continue;
-                                }
-                                all
-                            }
-                        };
-                        if !read_data {
-                            continue;
-                        }
+                        // One list of chunk ids held at a time, never all
+                        // of them (code review 1, finding 5).
                         let mut total = 0u64;
                         let mut bad = false;
-                        for chunk in ids {
-                            let result = match checked.get(&chunk) {
+                        let mut list_bad = false;
+                        let walked = each_chunk(repo, &content, &mut |repo, chunk| {
+                            if !read_data {
+                                return Ok(true);
+                            }
+                            let result = match checked.get(chunk) {
                                 Some(result) => result.clone(),
                                 None => {
-                                    let result = match repo.load(Kind::Chunk, &chunk) {
+                                    let result = match repo.load(Kind::Chunk, chunk) {
                                         Ok(plain) => {
                                             report.chunks += 1;
                                             report.bytes += plain.len() as u64;
                                             Ok(plain.len() as u64)
                                         }
                                         Err(error) => {
-                                            note_bad(&mut report, &chunk, &error);
+                                            note_bad(&mut report, chunk, &error);
                                             Err(error.describe())
                                         }
                                     };
-                                    checked.insert(chunk, result.clone());
+                                    checked.insert(*chunk, result.clone());
                                     result
                                 }
                             };
                             match result {
-                                Ok(n) => total += n,
+                                Ok(n) => total = total.saturating_add(n),
                                 Err(_) => bad = true,
                             }
+                            Ok(true)
+                        });
+                        if walked.is_err() {
+                            if let Content::Lists(lists) = &content {
+                                // Which list: the first that does not open.
+                                for list in lists {
+                                    if let Err(error) = repo.load_list(list) {
+                                        note_bad(&mut report, list, &error);
+                                        break;
+                                    }
+                                }
+                            }
+                            list_bad = true;
                         }
-                        if bad {
+                        if list_bad {
+                            broken(&mut report, &short, &here, "the list of its chunks is damaged or missing");
+                        } else if !read_data {
+                        } else if bad {
                             broken(&mut report, &short, &here, "a chunk of it is damaged or missing");
                         } else if total != size {
                             broken(&mut report, &short, &here, &format!("its chunks hold {total} bytes, the backup says {size}"));
@@ -190,7 +193,7 @@ pub fn verify<T: Target>(repo: &mut Repository<T>, env: &mut dyn Env, which: Opt
         }
     }
     if repair {
-        for (path, _) in report.bad.clone() {
+        for path in report.rotten.clone() {
             // Only objects that are there and bad; missing ones have
             // nothing to move.
             let Some(name) = path.strip_prefix("data/").map(|rest| rest.replace('/', "")) else { continue };
@@ -207,6 +210,9 @@ pub fn verify<T: Target>(repo: &mut Repository<T>, env: &mut dyn Env, which: Opt
 fn note_bad(report: &mut Report, id: &Id, error: &Error) {
     let path = object_path(id);
     if !report.bad.iter().any(|(p, _)| *p == path) {
+        if matches!(error, Error::Damaged { damage: Damage::Forged | Damage::Id | Damage::Compression | Damage::Length | Damage::Magic | Damage::Codec | Damage::Reserved, .. }) {
+            report.rotten.push(path.clone());
+        }
         report.bad.push((path, error.describe()));
     }
 }

@@ -47,8 +47,11 @@ pub struct Report {
     pub directories: u64,
     pub links: u64,
     pub bytes: u64,
-    /// Everything not restored exactly as it was backed up.
+    /// Everything not restored exactly as it was backed up: the first
+    /// FAILURES_KEPT.
     pub failures: Vec<Failure>,
+    /// And how many more.
+    pub failures_more: u64,
 }
 
 pub struct Options {
@@ -89,19 +92,52 @@ pub fn find<T: Target>(repo: &mut Repository<T>, root: &Id, path: &str) -> Resul
     Ok((found, tree))
 }
 
-/// A file's chunk ids, in order, its lists opened.
+/// The most chunk ids `chunk_ids` gathers (32 MiB of them: a file of
+/// about a TiB at the chunker's sizes). Restore and verify never gather
+/// them: `each_chunk` holds one list at a time.
+pub const CHUNK_IDS_MAX: usize = 1 << 20;
+
+/// A file's chunk ids, in order, its lists opened - at most
+/// CHUNK_IDS_MAX (a hostile backup's lists, each naming the same
+/// 131,072, would otherwise ask for terabytes: code review 1, finding 5).
 pub fn chunk_ids<T: Target>(repo: &mut Repository<T>, content: &Content) -> Result<Vec<Id>, Error> {
+    let mut ids = Vec::new();
+    each_chunk(repo, content, &mut |_, id| {
+        if ids.len() >= CHUNK_IDS_MAX {
+            return Err(Error::Refused(format!("a file of more than {CHUNK_IDS_MAX} chunks")));
+        }
+        ids.push(*id);
+        Ok(true)
+    })?;
+    Ok(ids)
+}
+
+/// `each` for every chunk id of a file, in order, until it says false:
+/// one list held at a time.
+pub fn each_chunk<T: Target>(repo: &mut Repository<T>, content: &Content, each: &mut dyn FnMut(&mut Repository<T>, &Id) -> Result<bool, Error>) -> Result<(), Error> {
     match content {
-        Content::Direct(ids) => Ok(ids.clone()),
-        Content::Lists(lists) => {
-            let mut ids = Vec::new();
-            for list in lists {
-                ids.extend(repo.load_list(list)?);
+        Content::Direct(ids) => {
+            for id in ids {
+                if !each(repo, id)? {
+                    break;
+                }
             }
-            Ok(ids)
+        }
+        Content::Lists(lists) => {
+            for list in lists {
+                for id in repo.load_list(list)? {
+                    if !each(repo, &id)? {
+                        return Ok(());
+                    }
+                }
+            }
         }
     }
+    Ok(())
 }
+
+/// The most failures a restore keeps, said one by one; the rest counted.
+pub const FAILURES_KEPT: usize = 1000;
 
 struct Restorer<'a, T: Target, S: Sink> {
     repo: &'a mut Repository<T>,
@@ -120,7 +156,11 @@ struct Restorer<'a, T: Target, S: Sink> {
 
 impl<T: Target, S: Sink> Restorer<'_, T, S> {
     fn fail(&mut self, path: &str, what: String) {
-        self.report.failures.push(Failure { path: String::from(path), what });
+        if self.report.failures.len() < FAILURES_KEPT {
+            self.report.failures.push(Failure { path: String::from(path), what });
+        } else {
+            self.report.failures_more += 1;
+        }
     }
 
     fn spend(&mut self) -> Result<(), Error> {
@@ -204,37 +244,47 @@ impl<T: Target, S: Sink> Restorer<'_, T, S> {
             self.fail(path, format!("not restored: it could not be made ({said})"));
             return Ok(false);
         }
-        let ids = match chunk_ids(self.repo, content) {
-            Ok(ids) => ids,
-            Err(error) if !matches!(error, Error::Damaged { .. } | Error::Target { .. }) => return Err(error),
-            Err(error) => {
-                let _ = self.sink.finish(0);
-                self.fail(path, format!("restored empty: the list of its chunks is damaged ({})", error.describe()));
-                return Ok(true);
-            }
-        };
+        // Chunk by chunk, one list of them held at a time; stopped at the
+        // first that cannot be had, or that goes past the size the
+        // backup says (code review 1, finding 5).
         let mut offset = 0u64;
-        for id in &ids {
-            let chunk = match self.repo.load(Kind::Chunk, id) {
+        let mut stopped: Option<String> = None;
+        let sink = &mut *self.sink;
+        let env = &mut *self.env;
+        let walked = each_chunk(self.repo, content, &mut |repo, id| {
+            let chunk = match repo.load(Kind::Chunk, id) {
                 Ok(chunk) => chunk,
                 Err(error) if !matches!(error, Error::Damaged { .. } | Error::Target { .. }) => return Err(error),
                 Err(error) => {
-                    let _ = self.sink.finish(offset);
-                    self.fail(path, format!("restored only its first {offset} of {size} bytes: {}", error.describe()));
-                    return Ok(true);
+                    stopped = Some(format!("restored only its first {offset} of {size} bytes: {}", error.describe()));
+                    return Ok(false);
                 }
             };
+            if offset.saturating_add(chunk.len() as u64) > size {
+                stopped = Some(format!("damaged: its chunks hold more than the {size} bytes the backup says; the first {offset} restored"));
+                return Ok(false);
+            }
             // A chunk of zeros is a hole where the store keeps them: not
             // written, the file made long enough at the end.
             if chunk.iter().any(|&b| b != 0) {
-                if let Err(said) = self.sink.write(offset, &chunk) {
-                    let _ = self.sink.finish(offset);
-                    self.fail(path, format!("restored only its first {offset} of {size} bytes: {said}"));
-                    return Ok(true);
+                if let Err(said) = sink.write(offset, &chunk) {
+                    stopped = Some(format!("restored only its first {offset} of {size} bytes: {said}"));
+                    return Ok(false);
                 }
             }
             offset += chunk.len() as u64;
-            self.repo.refresh_lock(self.env)?;
+            repo.refresh_lock(env)?;
+            Ok(true)
+        });
+        match walked {
+            Ok(()) => {}
+            Err(error) if !matches!(error, Error::Damaged { .. } | Error::Target { .. }) => return Err(error),
+            Err(error) => stopped = Some(format!("restored only its first {offset} of {size} bytes: the list of its chunks is damaged ({})", error.describe())),
+        }
+        if let Some(why) = stopped {
+            let _ = self.sink.finish(offset);
+            self.fail(path, why);
+            return Ok(true);
         }
         if let Err(said) = self.sink.finish(offset) {
             self.fail(path, format!("not completed: {said}"));

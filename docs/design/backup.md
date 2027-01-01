@@ -14,7 +14,7 @@ backup run REPO [SOURCE] [--exclude PAT]  a backup of SOURCE (default: the home)
 backup list REPO                          the backups, newest last
 backup ls REPO BACKUP [PATH]              what one holds
 backup restore REPO BACKUP [PATH] --to DIR      into a new (or empty) directory
-backup restore REPO BACKUP --over [--yes]       over the original, what was there kept
+backup restore REPO BACKUP --over DIR [--yes]   over DIR, where it came from; what was there kept
 backup compare REPO BACKUP DIR            a backup against a tree: same or what differs
 backup verify REPO [BACKUP] [--repair]    every chunk read, every MAC checked
 backup prune REPO --keep-last N --keep-daily N --keep-weekly N --keep-monthly N
@@ -126,7 +126,7 @@ What manifests cannot say yet is "read this tree, write that one": a manifest gr
 
 - **Into a new place** (`--to DIR`): DIR must not exist (it is made) or be empty. Everything is written through DIR's confined channel.
 - **One file or folder:** `restore REPO BACKUP PATH --to DIR` restores PATH (and all under it) as `DIR/LASTNAME`.
-- **Over the original** (`--over`), as `restore_over` in the crate does it (review, 3 and 10):
+- **Over the original** (`--over DIR`), as `restore_over` in the crate does it (review, 3 and 10). DIR is typed by the person and must be the backup's source exactly, as the file service resolves it; a backup's own word for where it came from is never enough (code review 1, finding 6):
   1. each top-level entry of the backup is restored **beside** the original, under `.backup-restore-TAG-N` (TAG: the time and random digits) - the same depth as its final place, so a file at the deepest depth the protocol allows still fits;
   2. if anything failed, it stops: nothing is swapped, and the staged copies stay to be looked at;
   3. else, for each top-level name: what the original has by that name is moved into `.before-restore-TAG/`, and the staged copy renamed into its place - two renames on one volume, each atomic; the name is checked again just before the second (RENAME replaces: a file made there in between would be lost).
@@ -180,13 +180,13 @@ What manifests cannot say yet is "read this tree, write that one": a manifest gr
 
 An interruption at any point leaves the earlier backups as they were (nothing of theirs is written or renamed), objects that nothing names yet (kept: the next run still reads the source to find the ids, but does not write those objects again; prune removes any left unused), and temporary files.
 
-**A damaged object is not reused for ever** (review, 5): a run trusts what is in `data/`. `verify` finds a damaged one and says which files it breaks; `verify --repair` moves each damaged object out of `data/` into `damaged/` (never deletes it), so the next run, not finding it, stores it again from the source - and the backups made after are whole again. (The old backups that used it stay broken: their bytes are gone.)
+**A damaged object is not reused for ever** (review, 5): a run trusts what is in `data/`. `verify` finds a damaged one and says which files it breaks; `verify --repair` moves each object whose own bytes are wrong (its tag, its id, its header) out of `data/` into `damaged/` (never deletes it) - not one that could not be read (a loose cable: it may be good), nor a good object named as another kind (code review 1, finding 4), so the next run, not finding it, stores it again from the source - and the backups made after are whole again. (The old backups that used it stay broken: their bytes are gone.)
 
 **A full target** (the file service's `Full`): the run removes the object it was writing and the ones waiting for their names, says `backup: the target is full (N MiB free): this backup is not made; the earlier ones are intact. Free space on it, or prune.`, and exits 1. No snapshot is written.
 
-**Locks** (`locks/`; review, 2): a run and a prune hold one exclusively; restore, verify and compare hold one shared. A process writes its lock, then lists the others, and if one conflicts it removes its own and stops (two at once both stop; never both go on). **Every holder** writes its lock again every 5 minutes, and first checks that it is still there as it wrote it: if not, it stops before writing anything more. A lock is **stale** - and removed by the next process, with a message - only if it was written by this machine in an earlier boot: each lock carries a random token made once per boot (in `/tmp`, which is memory, so each boot has its own), never a time. A lock of another machine, or an old one, is never taken as stale by itself, because clocks differ and a holder may have slept (hibernation): `backup unlock` removes it, when a person knows nothing is using the repository. Machine names are free text; two machines of the same name sharing one repository at once (a network share, not yet a target) must not happen.
+**Locks** (`locks/`; review, 2): a run and a prune hold one exclusively; restore, verify and compare hold one shared. A process writes its lock - beside, then renamed into place, so a lock is whole or not there (one torn by a power cut could not be read, and would stop every later run) - then lists the others, and if one conflicts it removes its own and stops (two at once both stop; never both go on). A holder writes its lock again when it is 5 minutes old, at the next step it takes (between files, objects or removals - one long file may take longer), and first checks that it is still there as it wrote it: if not, it stops before writing anything more. A prune also checks its lock before its first removal and every 64 after, whatever the time; and a run, before it writes its snapshot, lists `data/` again and refuses to write one that names an object it found there and is now gone (code review 1, finding 2). A lock is **stale** - and removed by the next process, with a message - only if it was written by this machine in an earlier boot, shown two ways that must both hold (code review 1, finding 1): its boot token - random, made once per boot in `/tmp`, which is memory - is not ours, both being real tokens (a process that could not make or read one uses none, and neither judges nor is judged); and it was last written before this boot began by this machine's clock (the time now less the time since boot). Either alone could be faked: the token file by a person removing it, the time by a clock set forward. A lock of another machine, or an old one, is never taken as stale by itself, because clocks differ and a holder may have slept (hibernation): `backup unlock` removes it, when a person knows nothing is using the repository. Machine names are free text; two machines of the same name sharing one repository at once (a network share, not yet a target) must not happen.
 
-**Leftover TaajFS snapshots:** a run that is cut off leaves its snapshot and clone (`bkp-` and 12 hex digits: the repository id's first 6 and the run's 6). The next administrator's run into the same repository deletes those of that repository, once its own lock is held (so no run of that repository is alive); another repository's are never touched (review, 7).
+**Leftover TaajFS snapshots:** a run that is cut off leaves its snapshot and clone (`bkp-` and 18 hex digits: the repository id's first 12 and the run's 6). The next administrator's run into the same repository deletes those of that repository, once its own lock is held (so no run of that repository is alive); another repository's are never touched (review, 7).
 
 ### 10. Scheduling
 
@@ -268,7 +268,7 @@ From the master key `M` (32 bytes) and the repository id `R` (16 bytes), with HK
 12  4   kind: 1 password (Argon2id); 2 keyring (reserved); others: skip the file
 16  16  the repository id (must be config's)
 kind 1:
-32  4   Argon2id memory, KiB (8 to 262144)
+32  4   Argon2id memory, KiB (8 x lanes to 262144; `backup init` makes none under 8192)
 36  4   passes (1 to 64)
 40  4   lanes (1 to 16)
 44  32  salt
@@ -345,7 +345,7 @@ then each entry:
 
 A file's bytes are its chunks' plain bytes, in order; their lengths add up to its size (a reader must not trust the size: it writes the chunks, and says the file is damaged if they do not add up). A chunk of only zero bytes may be restored as a hole. The top tree (a snapshot's) is the source directory itself, with no entry of its own.
 
-A reader must check: the entry count against the bytes left; every name (1 to 255 bytes of UTF-8, no `/`, no NUL, not `.` or `..`), in strictly increasing byte order (no name twice); the mode within 0o7777; no unknown flag, type or content form; every length before it is read.
+A reader must check: the entry count against the bytes left; every name (1 to 255 bytes of UTF-8, no `/`, no NUL, not `.` or `..`), in strictly increasing byte order (no name twice); the mode within 0o7777; no unknown flag, type or content form; flags only on a file; every attribute's name 1 to 255 bytes, no NUL; a link's target 1 to 4095 bytes, no NUL; every length before it is read. A restorer also drops the set-user and set-group bits where it restores files it did not make itself (the host reader does: a backup from elsewhere, restored as root).
 
 ### A list (kind 3)
 
@@ -404,7 +404,7 @@ An independent reviewer read this design before any code, in two rounds: **data 
 | 14 | per-user encrypted homes | decided and written (6) |
 | 15 | owners by number | written; names Not done (6) |
 | 16 | metadata set on a link lands on its target | never set on links (7) |
-| 17 | a tree shared under many names | the walk's budget from the authenticated counts (7) |
+| 17 | a tree shared under many names | the walk's budget from the authenticated counts (7). Code review 1 (finding 5): the counts are the writer's, so the budget catches damage, not a key holder - against one, memory is bounded instead (one list of chunk ids held at a time, a file stopped past its size, a restore's failures kept to 1000 and counted) and a hostile backup can make a restore long, not make it run out of memory |
 | 18 | what the repository shows | corrected; high bits for the chunker; padding Not done (4) |
 | 19 | a new password revokes nothing | written (4) |
 | 20 | hostile key files stall opening | at most 8 tried, cheapest first (4) |
@@ -413,3 +413,46 @@ An independent reviewer read this design before any code, in two rounds: **data 
 | 23 | `--if-older` with the stick never plugged in | a warning after 7 days (10) |
 | 24 | `/tmp` not in the manifest | added (6) |
 | 25 | the repository inside a clone | looked for there (6) |
+
+### Code review, round 1 (of the crate, the program and the reader)
+
+An independent reviewer read the code against this document: 18 findings, one blocker. Each, and what was done:
+
+| # | Finding | Answer |
+|---|---|---|
+| 1 | blocker: the fallback boot token made live locks look stale | stale needs a different real token and a lock written before this boot began; the token made by one process only, the others wait for it |
+| 2 | a prune went on removing with its lock gone; a run never looked again at what it reused | the prune checks its lock before the sweep and every 64 removals; a run lists `data/` again before its snapshot and refuses if a reused object is gone |
+| 3 | a write the file service took but could not commit is told only to a sync of that file | each object synced through its own handle before it is renamed into place; each restored file synced before it counts |
+| 4 | `--repair` moved objects on a read error | only objects whose own bytes are wrong |
+| 5 | a hostile backup could exhaust memory | lists held one at a time, a file stopped past its size, failures capped; the budget's claim corrected (17 above) |
+| 6 | `--over` trusted the backup's source | `--over DIR`, DIR typed and equal to the source |
+| 7 | a clock set back makes new backups the oldest | a run refuses while the clock is before the source's newest backup |
+| 8 | flushing a batch was quadratic | taken whole |
+| 9 | a reader went on without a lock on any write error; another's lock temporary could be cleaned | only on a read-only target; `locks/` temporaries left to `backup unlock` |
+| 10 | the Python reader's restore | sizes checked, unreadable backups and directories said and skipped, set-user/set-group bits dropped, exit 1 if anything is not exact |
+| 11 | the sweep could remove an object that still has a temporary beside it | Not done: only if directory sectors reach a FAT disk out of order (journal) |
+| 12, 13 | counts that overflow, attributes dropped in silence | refused or said as problems |
+| 14 | quadratic lookups in a run | the parent's entry found by halves |
+| 15 | the document, the code and the reader | agreed: this section, the key file's bound, the reader's checks |
+| 16 | junk key files could hide the real one | said, not taken as a wrong password |
+| 17 | a control character in the machine name stopped every run | the lock kept as the file says it |
+| 18 | small points | `--argon-memory` at least 8192; 48 bits of the repository's id in clone names; the rest in the code |
+
+### Code review, round 2 (of the fixes)
+
+The same reviewer: every round-1 fix held; no blocker; 12 smaller findings.
+
+| # | Finding | Answer |
+|---|---|---|
+| 1 | one backup dated in the future (a clock that jumped) stopped every later run | the refusal names it and says `backup forget ID` if its time is the wrong one |
+| 2 | the lock was looked at before the re-listing, not after | looked at again just before the snapshot is written, and once after (a removed lock then says: verify it) |
+| 3 | 256 held open files is a third of a file service's table | 32 |
+| 4 | `latest` skipped an unreadable, perhaps newer, backup in silence | refused while any backup cannot be read (both readers) |
+| 5 | the sweep looked at its lock every 64 removals | before each |
+| 6 | every restored file is synced alone: slow for many small files | Not done (journal): correctness first |
+| 7 | an object that does not decompress was never moved by `--repair` | it is |
+| 8 | a hostile backup of holes can keep a restore busy for ever | known: Ctrl-C ends it; memory stays bounded |
+| 9 | `compare` refuses a file of over a million chunks (about 1 TiB) | Not done (journal) |
+| 10 | a token file left empty (its maker killed between its two steps) makes every backup of that boot wait, then go on without a token | safe (no token: no lock judged); the wait is 50 ticks. Not done: made by rename (journal) |
+| 11 | "when this boot began" assumes the time since boot counts hibernation, and a clock stepped forward after boot moves it later | the second proof only: it matters only with the token file removed too |
+| 12 | the Python reader: a link that cannot be made stopped its restore | said, the rest restored |

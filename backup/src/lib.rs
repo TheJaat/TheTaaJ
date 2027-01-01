@@ -39,6 +39,10 @@ pub enum TargetErrorKind {
     Exists,
     /// No room on the disk.
     Full,
+    /// Not writable here: a read-only disk or no right to (what lets a
+    /// reader go on without a lock; nothing else does: code review 1,
+    /// finding 9).
+    ReadOnly,
     Other,
 }
 

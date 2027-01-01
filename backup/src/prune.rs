@@ -154,8 +154,12 @@ pub fn gc_after<T: Target>(repo: &mut Repository<T>, env: &mut dyn Env, forget: 
     //    and all they use. Any that cannot be read stops it all.
     let remaining: Vec<Id> = repo.snapshot_ids()?;
     let used = used(repo, env, &remaining)?;
-    // 4. Sweep.
+    // 4. Sweep - only while this process's lock is still there, looked
+    //    at before each removal, whatever the time (code review 1,
+    //    finding 2, and 2, finding 5: with the lock gone a run may have
+    //    started, and be using what is about to go).
     for id in listed.iter().filter(|id| !used.contains(*id)) {
+        repo.check_lock()?;
         let path = object_path(id);
         repo.target.remove(&path).map_err(|error| Error::Target { path: path.clone(), error })?;
         report.removed += 1;
