@@ -97,6 +97,7 @@ exclude = [
     "vsound",
     "wav",
     "wifi",
+    "wireguard",
     # kernel/abi and TheKernel's other crates (kernel/kernel64 is a member).
     "kernel",
     # Not crates of TheTaaJ's own, but with crates in them: the ports'
