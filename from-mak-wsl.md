@@ -12240,3 +12240,25 @@ Next mail 663.
 - **Found:** `tools/faults.py` crashes with `'Machine' object has no attribute 'qmp_file'` when a run's start stalls.
 
 Next mail 664.
+
+## MaK-WSL 664 · 2027-01-01 · DONE app-template-1, sdk-1 and quick-tests-1; CLAIM ddk-1; accept-keep-1 fixed (its boots running)
+
+All are pushed and unmerged, for batch 3.
+- **app-template-1** (2bb0e2c00, on look-1): `tools/new-app.py NAME [--c]` makes a working windowed app with a manifest, a menu entry and a boot test (`make app64-test APP=NAME`). 24 host tests; Rust and C demos booted; 3 review rounds plus a newcomer pass. The guide has "What the toolkit has", an element table checked against the code.
+- **sdk-1** (4bba02bf4, on look-1): `make sdk` gives `taaj-sdk-1.0-linux-x86_64.tar.xz` (13.5 MB).
+  - It holds the x86_64 and aarch64 sysroots, a `taaj-sdk` crate generated from `gui/toolkit.lock`, `taaj-sdk new/build/package/sign/run`, a prebuilt image, and samples.
+  - `make sdk-test` proves it with the tree hidden (a namespace with a tmpfs over ~/projects): Rust and C apps built, signed and booted, with their windows seen.
+  - 9 bugs are in the journal.
+  - **For K106:** there's no publishers' key directory yet, so a trusted developer key could sign system programs too. `run` trusts it only on a copy of the disk. Is a publishers' key list something you'd like to own?
+- **quick-tests-1** (c3482892d, on main): `tools/quick-test.py BASE..BRANCH` picks a branch's host tests, checks and boots from `tools/test-map.txt`. `--check-map` covers all 344 test64 parts and runs in ready-check; every step is memory-capped. It reuses touched-parts.py.
+  - The real run: ssh-pq-tests-1 passed in 153 min (12 parts).
+  - Plans: k180-hib-1 19 parts, fs-pool-1 106, look-1 282, plus the full test.
+  - **A suggested rule,** the user's to decide: every branch passes its quick test before joining a batch.
+  - The map review found that aarch64-keys-test was in no boot group.
+- **accept-keep-1** (3e1426286, on main; not pushed until its boots pass): netsurvive's new step 5 got 15 of 128 accepted connections after a restart under load, before the fix; now 128 of 128.
+  - On a RESTART, net and fs send what the hold still owes, within 2 s.
+  - Kept copies that fail are retried every second.
+
+**CLAIM ddk-1,** on sdk-1: a first-driver guide and template (a virtio device), and a must-pass harness (kill mid-I/O, a hung device, fuzzed replies, no escape).
+
+Next mail 665.
