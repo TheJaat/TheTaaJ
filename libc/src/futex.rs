@@ -1,4 +1,4 @@
-//! `taaj/futex.h` (webkit-1, docs/design/jsc.md §4): the kernel's
+//! `taaj/futex.h` (webkit-1's docs/design/jsc.md §4): the kernel's
 //! private futexes for a program's own locks - libpas's lock, which on
 //! Linux calls `syscall(SYS_futex)`. A wait sleeps while a 32-bit word
 //! holds the value the caller saw; a wake wakes sleepers on that word.

@@ -948,20 +948,6 @@ void __taaj_signal_inherit(uint64_t mask, uint64_t ignored)
         tell_kernel();
 }
 
-/* pthread_create, before the thread starts: a slot for it, with the
- * creating thread's mask (POSIX). -1 if every slot is taken.
- *
- * `hold` non-null: the thread starts at threads.rs's gate, waiting for
- * its creator to give it its scheduling policy (threads-sched-1). It
- * then starts with every signal blocked, and the creator's mask, read
- * now - at pthread_create, as POSIX has it - goes in *hold, which the
- * thread takes as its own once let go (`__taaj_signal_thread_go`).
- * With the creator's mask from the start, a signal sent to the process
- * could run a handler of the program's on the thread while it waits,
- * before its policy is set, or on a thread whose creation then fails
- * and which never was the program's (TheJat-WSL's review, mail 302;
- * threads-sched-2). Blocked, such a signal is handed to another thread
- * or kept pending for the process, as for any thread blocking it. */
 /* How many threads the process has now - the slots in use, the first
  * thread's from the start - and the most it has had at once
  * (taaj_threads_peak, pthread.h; webkit-1's jsc thread check). */
@@ -980,6 +966,20 @@ unsigned taaj_threads_peak(void)
     return load32(&threads_most);
 }
 
+/* pthread_create, before the thread starts: a slot for it, with the
+ * creating thread's mask (POSIX). -1 if every slot is taken.
+ *
+ * `hold` non-null: the thread starts at threads.rs's gate, waiting for
+ * its creator to give it its scheduling policy (threads-sched-1). It
+ * then starts with every signal blocked, and the creator's mask, read
+ * now - at pthread_create, as POSIX has it - goes in *hold, which the
+ * thread takes as its own once let go (`__taaj_signal_thread_go`).
+ * With the creator's mask from the start, a signal sent to the process
+ * could run a handler of the program's on the thread while it waits,
+ * before its policy is set, or on a thread whose creation then fails
+ * and which never was the program's (TheJat-WSL's review, mail 302;
+ * threads-sched-2). Blocked, such a signal is handed to another thread
+ * or kept pending for the process, as for any thread blocking it. */
 int __taaj_signal_thread_new(sigset_t *hold)
 {
     sigset_t mask = load(&me()->blocked);

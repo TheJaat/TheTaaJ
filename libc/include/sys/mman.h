@@ -165,7 +165,9 @@
  *                      code, constants or RELRO). 0, or -1 with EINVAL:
  *                      another protection, not whole pages, not such
  *                      memory, a freeze to more than a page already has,
- *                      or a kernel too old for it. Afterwards only
+ *                      one that would leave more than 16 separate
+ *                      frozen ranges of the program's data (the kernel
+ *                      keeps at most 16), or a kernel too old for it. Afterwards only
  *                      taaj_freeze again, with the same protection or
  *                      less (PROT_READ to PROT_NONE), is taken: mprotect
  *                      of a frozen page - to anything, PROT_EXEC too -

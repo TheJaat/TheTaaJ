@@ -986,7 +986,7 @@ static void intmax_arithmetic(void)
     check(sizeof(imaxdiv_t) == 2 * sizeof(intmax_t), "imaxdiv_t is two intmax_t");
 }
 
-/* taaj/futex.h and taaj_threads_peak (webkit-1, docs/design/jsc.md
+/* taaj/futex.h and taaj_threads_peak (webkit-1's docs/design/jsc.md
  * §4-5): libpas's lock on the kernel's private futexes, and the most
  * threads the process has had at once. */
 static unsigned futex_word;
