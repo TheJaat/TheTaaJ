@@ -34,8 +34,11 @@
 extern crate alloc;
 
 pub mod active;
+pub mod catalog;
+pub mod details;
 pub mod developer;
 pub mod fetch;
+pub mod grants;
 pub mod packaged;
 pub mod programs;
 pub mod repo;
