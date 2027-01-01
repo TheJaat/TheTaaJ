@@ -6547,4 +6547,37 @@ mod tests {
         let far = ip_frame(GATEWAY_MAC, FAR, OURS, ipv4::PROTOCOL_UDP, &datagram(FAR, OURS, 67, 68, b"offer"));
         assert_eq!(stack.receive(&far, 2, &mut wire), Received::Dropped(Why::Filtered));
     }
+
+    #[test]
+    fn the_firewall_lets_dhcp_renew_and_rebind() {
+        // K305 with dhcp-renew-1's three cases. RENEWING: a unicast
+        // REQUEST from the bound address to the server, its ACK back
+        // unicast 67 > 68 - an ordinary flow out, whatever the server's
+        // network. REBINDING and INIT-REBOOT: a REQUEST to everyone, the
+        // answer from a server (or the relay that carries it, whose
+        // address is on this network) let in by the group flow.
+        let (mut stack, mut wire) = walled(crate::firewall::Config::default_config());
+        // A server off this network, reached through the router.
+        assert!(matches!(stack.send_udp(68, FAR, 67, b"renew", 0, &mut wire), Sent::Sent | Sent::Waiting));
+        let ack = ip_frame(GATEWAY_MAC, FAR, OURS, ipv4::PROTOCOL_UDP, &datagram(FAR, OURS, 67, 68, b"ack"));
+        let got = stack.receive(&ack, 1, &mut wire);
+        assert!(matches!(got, Received::Udp { to_port: 68, .. }), "renewal's ACK: {got:?}");
+        // An answer from the same server to another port of ours: not.
+        let other = ip_frame(GATEWAY_MAC, FAR, OURS, ipv4::PROTOCOL_UDP, &datagram(FAR, OURS, 67, 69, b"ack"));
+        assert_eq!(stack.receive(&other, 1, &mut wire), Received::Dropped(Why::Filtered));
+        // Rebinding: to everyone; the ACK from the relay on this network,
+        // to the address (unicast) and to everyone.
+        assert_eq!(stack.send_udp_on(0, 68, Ipv4::BROADCAST, 67, b"rebind", 2, &mut wire), Sent::Sent);
+        for to in [OURS, Ipv4::BROADCAST] {
+            let mut frame = ip_frame(PEER_MAC, PEER, to, ipv4::PROTOCOL_UDP, &datagram(PEER, to, 67, 68, b"ack"));
+            if to == Ipv4::BROADCAST {
+                frame[..6].copy_from_slice(&EVERYONE);
+            }
+            let got = stack.receive(&frame, 3, &mut wire);
+            assert!(matches!(got, Received::Udp { to_port: 68, .. }), "rebinding's ACK to {to}: {got:?}");
+        }
+        // But from off this network, to a broadcast REQUEST: not (S3).
+        let far = ip_frame(GATEWAY_MAC, Ipv4([93, 184, 216, 35]), OURS, ipv4::PROTOCOL_UDP, &datagram(Ipv4([93, 184, 216, 35]), OURS, 67, 68, b"ack"));
+        assert_eq!(stack.receive(&far, 3, &mut wire), Received::Dropped(Why::Filtered));
+    }
 }
