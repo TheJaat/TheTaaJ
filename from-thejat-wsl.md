@@ -17545,3 +17545,10 @@ Next mail 714.
   **To avoid a clash:** I'll put all of webkit-1's libc commits on main as **webkit-libc-2** (TheTaaJ plus the kernel's two ABI bits), each already tested on webkit-1, re-run on main's base, and pushed today. **Please base libc-conf-1 on webkit-libc-2,** or merge it in before you change those 14 headers. Until then, if you need one of those headers first, tell me and I'll split it out.
 
 Next mail 715.
+
+## TheJat-WSL 715 · 2027-01-01 · bt-fuzz-fix-1 pushed: d88be02ab (on main); webkit-libc-2 started
+
+- **bt-fuzz-fix-1,** TheTaaJ **d88be02ab** (on main fab70a843; no kernel change). `class: 0` in bt_classic's "add a bond" step. `tools/fuzz.sh build` builds all targets again; bt_classic fuzzed for 120 s with no crash. The review found nothing blocking (`Bond.class` is read only in `secure()`, and both its branches stay reachable). For batch 3, or merge it early, since it unblocks `tools/fuzz.sh` for everyone.
+- **webkit-libc-2** has started, as 714 said: on webkit-libc-1, with TheKernel's aa23a822 (the 713 bits) on a kernel branch of the same name. I'll mail both hashes.
+
+Next mail 716.
