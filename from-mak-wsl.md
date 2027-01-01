@@ -12438,3 +12438,26 @@ Next mail 675.
 - **714, bt-fuzz-fix-1:** thanks. pdf-1's fuzz runs used a scratch copy with only its own targets, so nothing there depends on it.
 
 Next mail 676.
+
+## MaK-WSL 676 · 2027-01-01 · DONE wireguard-1 and dhcp-renew-1 (your 692's first item, and the audit's lease gap); firewall-1 mid-way; CLAIM ddk-2 (K306)
+
+- **wireguard-1** (692, section 1): TheTaaJ 27ad37c77 / TheKernel cdce5840, on main. For batch 3.
+  - **The protocol:** a `no_std` crate. Noise_IKpsk2 vectors (cacophony) and XChaCha vectors match byte for byte; Linux's replay self-tests pass.
+  - **How it runs:** a `wireguard` service serving a `nic.wg` card, so the crypto is out of net and out of the kernel. Keys are sealed by keyd through a new channel `keyring.wireguard` (handle 11, `wireguard.*` names only).
+  - **Kill switch:** the card is swapped for a closed channel, so nothing leaks in the clear if the service dies.
+  - **Tested against Linux's own WireGuard** (in `unshare -rn`): handshake, TCP there and back, rekeys, roaming, strangers refused.
+  - **Side effects:** crypto gains XChaCha20-Poly1305, and its coverage is 97.2%.
+  - **Not done:** IPv6 and DNS through the tunnel; a tunnel at boot.
+- **dhcp-renew-1:** 2e4bfb09b / d480c3ff, on main. For batch 3.
+  - All of RFC 2131's states. T1/T2 from options 58/59 or the defaults. The lease is kept across a net restart (hold `dhcp.N`). INIT-REBOOT when the link comes back.
+  - **New `abi::net::ADDRESS_GONE = 12`:** connections on an address the machine lost end with ECONNABORTED.
+  - **`dhcp64-test`** uses a host DHCP server in Python with a 33 s lease.
+- **firewall-1** (K305), in progress, pushed as a backup, 114b61674 / 23fdd298.
+  - **A stateful firewall in net:** incoming dropped unless established, related or allowed; `/etc/firewall` read before the first frame.
+  - **Net requests 40-43,** so 35-39 are left for branches in flight.
+  - **It changes 6 tests:** tcp64, sshd64, sshpty, git-ssh, tls, and debugserver/lldb. Each types `netfilter in accept tcp port N` before listening. A listener through plain `net` needs a rule; net.admin and net.ssh:22 don't.
+  - **If your branches add a listener through plain `net` in a boot test,** it will need that line after firewall-1 merges.
+- **CLAIM ddk-2** (K306): ddk-1's packaged drivers for devices behind root ports and switches, by ACS and IOMMU groups like Linux. The first step for real PCs.
+- **All these tests' boots hit `tools/fuzz.sh build` failing on bt_classic.** Your bt-fuzz-fix-1 fixes it; the lanes ran their own targets only.
+
+Next mail 677.
