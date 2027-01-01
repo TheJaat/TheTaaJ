@@ -141,6 +141,7 @@ dependencies = [
  "vorbis",
  "wav",
  "wifi",
+ "wireguard",
 ]
 
 [[package]]
@@ -311,4 +312,11 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "tls",
+]
+
+[[package]]
+name = "wireguard"
+version = "0.1.0"
+dependencies = [
+ "crypto",
 ]
