@@ -1936,6 +1936,9 @@ endif
 #                   boots - run it under the test lock (sdk/sdk-test.sh)
 #   make ddk-test   the DDK: the template driver through `taaj-sdk driver
 #                   test`, a broken one failed; three boots (sdk/ddk-test.sh)
+#   make ddk-topo-test  the template driver behind a root port, a switch, a
+#                   bridge to conventional PCI and in a multi-function
+#                   device; five boots (sdk/ddk-topo-test.sh)
 SDK_VERSION      = $(shell cat sdk/VERSION)
 SDK_DIR          = $(BUILD_DIR)/sdk
 SDK_TARBALL      = $(SDK_DIR)/taaj-sdk-$(SDK_VERSION)-linux-x86_64.tar.xz
@@ -1945,7 +1948,7 @@ SDK_DISK_BLOCKS  = 16384
 SDK_TOOLS_TARGET = $(CURDIR)/$(SDK_DIR)/tools-target
 # Outside the tree (sdk-test.sh hides ~/projects while it runs).
 SDK_TEST_SCRATCH ?= /var/tmp/taaj-sdk-test-$(shell id -u)
-.PHONY: sdk sdk-test ddk-test
+.PHONY: sdk sdk-test ddk-test ddk-topo-test
 sdk: iso64 cprogs64 taajui64 cprogs-aarch64 taajui-aarch64 tfstool-rs $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a $(CRYPTO_C_DIR)/aarch64/libtaaj_audited.a $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 ifneq ($(HAVE_CC),yes)
 	@echo "ERROR: the SDK needs clang and lld (sudo apt install clang lld)"; exit 1
@@ -1973,6 +1976,15 @@ sdk-test: sdk
 DDK_TEST_SCRATCH ?= /var/tmp/taaj-ddk-test-$(shell id -u)
 ddk-test: sdk
 	@sdk/ddk-test.sh $(SDK_TARBALL) $(DDK_TEST_SCRATCH)
+
+# Packaged drivers behind bridges (ddk-2, docs/design/ddk.md "Isolation
+# behind bridges"): the template driver behind a PCI Express root port
+# (the whole harness); behind a switch whose downstream port has no ACS
+# (QEMU's), behind a bridge to conventional PCI and in a multi-function
+# device without ACS (each refused, saying why). Five boots, one at a time: run it in a boot slot.
+DDK_TOPO_TEST_SCRATCH ?= /var/tmp/taaj-ddk-topo-test-$(shell id -u)
+ddk-topo-test: sdk
+	@sdk/ddk-topo-test.sh $(SDK_TARBALL) $(DDK_TOPO_TEST_SCRATCH)
 
 # libtaajui (K275, k275-capi-1): the window toolkit for C programs -
 # gui::ui's C names (gui/src/ui, libc/include/taaj/ui.h), a static
