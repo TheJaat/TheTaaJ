@@ -79,7 +79,10 @@
 //! the program's NAME (`uses files from files.look`: the files, to read
 //! only). A program without one is given nothing. `uses jit` (jit-1) lets
 //! the program make code at run time; jit is never given under another
-//! name, nor another name as jit. `uses build-code` (k261-macros-2) lets the program load a library that is no signed
+//! name, nor another name as jit; init neither (box-names-check-1). A
+//! manifest that says `uses init` - its program may start a box, which
+//! keeps its starter's `BOX_KEEPS` names as the starter holds them -
+//! gives each of those names only as itself. `uses build-code` (k261-macros-2) lets the program load a library that is no signed
 //! package's (rustc, its proc-macros). Since k261-cargo-2's second
 //! review build-code is no name: the shell asks init to start such a
 //! program with it (abi::init::CARRY_CODE), on `carried.build-code`'s
@@ -839,6 +842,8 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
     let mut uses = Vec::new();
     let mut swap_said = false;
     let mut full_said = false;
+    // The first line giving a name a box keeps from another service's.
+    let mut renamed_kept = None;
     for (line, words) in lines(text) {
         match words[..] {
             // A carried name (k261-cargo-1) is said with `carries`, and
@@ -859,7 +864,17 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
             ["uses", name, "from", other] if (name == BUILD_CODE_NAME) != (other == BUILD_CODE_NAME) => {
                 return Err(Error { line, what: "build-code is given only as itself: uses build-code" })
             }
-            ["uses", name, "from", other] => uses.push((name, other)),
+            // init (box-names-check-1) only under its own name, as jit:
+            // libc starts programs with "init", and a box keeps it.
+            ["uses", name, "from", other] if (name == INIT_NAME) != (other == INIT_NAME) => {
+                return Err(Error { line, what: "init is given only as itself: uses init" })
+            }
+            ["uses", name, "from", other] => {
+                if name != other && BOX_KEEPS.contains(&name) && renamed_kept.is_none() {
+                    renamed_kept = Some(line);
+                }
+                uses.push((name, other))
+            }
             ["uses", ..] => return Err(Error { line, what: "uses NAME, or uses NAME from OTHER" }),
             // k261-cargo-1, the user's choice for cargo: build-code held
             // to hand on to the programs it starts that may have it (the
@@ -883,6 +898,13 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
     if uses.iter().filter(|&&(_, from)| from == BUILD_CODE_NAME || from == CARRIED_BUILD_CODE).count() > 1 {
         return Err(Error { line: 0, what: "build-code is used or carried, once" });
     }
+    // A program that may start a box (it holds init) hands into it each
+    // BOX_KEEPS name as it holds it: so it holds each only as itself.
+    if let Some(line) = renamed_kept {
+        if uses.iter().any(|&(given, _)| given == INIT_NAME) {
+            return Err(Error { line, what: "with init, a name a box keeps is given only as itself" });
+        }
+    }
     Ok(uses)
 }
 
@@ -902,6 +924,21 @@ pub fn swaps(text: &str) -> bool {
 pub fn fullscreen(text: &str) -> bool {
     lines(text).any(|(_, words)| words[..] == ["fullscreen"])
 }
+
+/// init's name: the channel a program starts programs on (libc's
+/// posix_spawn), given only as itself (box-names-check-1).
+pub const INIT_NAME: &str = "init";
+
+/// The names a program in a tree of its own - a box, started with libc's
+/// `addroot_np` - keeps of its starter's: libc's own list, `BOX_KEEPS` in
+/// libc/src/spawn.rs (box-allowlist-1), which a test here reads to keep
+/// the two the same. libc matches them as the starter holds them, not by
+/// the service behind them: a starter given `uses net from net.admin`
+/// would hand net.admin into a box as "net". So a manifest that gives
+/// init gives each of these only as itself (`manifest`,
+/// box-names-check-1). Without init a program starts nothing, so it may
+/// be given `net` from `net.admin` (httpd, route, timesync...).
+pub const BOX_KEEPS: [&str; 5] = ["init", "imaged", "swap", "net", "jit"];
 
 /// The jit handle's name (jit-1): code made at run time - MEMORY_PROTECT's
 /// read and run, which libc's mprotect and mmap ask with PROT_EXEC. A

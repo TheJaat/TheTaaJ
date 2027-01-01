@@ -2048,7 +2048,10 @@ fn registry_label(name: &str) -> String {
 /// it: a program whose manifest says `uses net from net.admin` would
 /// hand net.admin's powers into a box as "net". None of the manifests
 /// that do so today (httpd, netfilter, route, timesync, tcpecho,
-/// udpecho, netsurvive) holds "init", so none can start a box.
+/// udpecho, netsurvive) holds "init", so none can start a box; and
+/// servicefile refuses a manifest that gives "init" with one of these
+/// names from another service's (box-names-check-1). Its `BOX_KEEPS` is
+/// this list, which a servicefile test reads from here: change both.
 pub(crate) const BOX_KEEPS: [&str; 5] = ["init", "imaged", "swap", "net", "jit"];
 
 /// Whether a program in a tree of its own may be given `name`

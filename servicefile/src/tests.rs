@@ -625,6 +625,59 @@ fn a_manifest_says_what_a_program_is_given() {
     assert_eq!(manifest("carries build-code\ncarries build-code\n").unwrap_err(), once);
 }
 
+/// box-names-check-1: a box keeps its starter's BOX_KEEPS names as the
+/// starter holds them, so a program that may start one (it holds init)
+/// holds each only as itself; init is given only as itself.
+#[test]
+fn a_program_that_starts_boxes_holds_their_names_as_themselves() {
+    let only = Error { line: 2, what: "init is given only as itself: uses init" };
+    assert_eq!(manifest("uses files\nuses init from init.services\n").unwrap_err(), only, "something else as init");
+    assert_eq!(manifest("uses files\nuses spawn from init\n").unwrap_err(), only, "init under another name");
+    assert_eq!(manifest("uses init from init\n").unwrap(), vec![("init", "init")]);
+    // Each kept name from another service's, with init before or after.
+    for kept in BOX_KEEPS {
+        if kept == INIT_NAME || kept == JIT_NAME {
+            continue; // init: its own rule, above; jit: a_manifest_says_what_a_program_is_given
+        }
+        let renamed = Error { line: 2, what: "with init, a name a box keeps is given only as itself" };
+        let text = std::format!("uses init\nuses {kept} from {kept}.admin\nuses files\n");
+        assert_eq!(manifest(&text).unwrap_err(), renamed, "{text}");
+        let text = std::format!("uses files\nuses {kept} from files\nuses init\n");
+        assert_eq!(manifest(&text).unwrap_err(), renamed, "{text}");
+        // The first such line is said.
+        let text = std::format!("# a\nuses {kept} from x\nuses net from net.admin\nuses init\n");
+        assert_eq!(manifest(&text).unwrap_err(), renamed, "{text}");
+        // As itself, said either way: given.
+        let text = std::format!("uses init\nuses {kept}\nuses {kept}2 from {kept}\n");
+        assert_eq!(manifest(&text).unwrap(), vec![("init", "init"), (kept, kept), (&*std::format!("{kept}2"), kept)], "{text}");
+        let text = std::format!("uses {kept} from {kept}\nuses init\n");
+        assert!(manifest(&text).is_ok(), "{text}");
+        // Without init a program starts no box: its manifest may.
+        let text = std::format!("uses {kept} from {kept}.admin\nuses files\n");
+        assert_eq!(manifest(&text).unwrap(), vec![(kept, &*std::format!("{kept}.admin")), ("files", "files")], "{text}");
+    }
+    // A name not kept may come from anywhere, init or not.
+    assert!(manifest("uses init\nuses files from files.look\nuses settings from settings.change\n").is_ok());
+    // init.services is not init.
+    assert!(manifest("uses init.services\nuses net from net.admin\n").is_ok());
+    assert!(!uses_jit("uses init\nuses jit\nuses net from net.admin\n"), "a manifest that cannot be read gives nothing");
+}
+
+/// servicefile's BOX_KEEPS is libc's (libc/src/spawn.rs), read from its
+/// source: the names a box keeps, in the same order.
+#[test]
+fn box_keeps_is_libcs() {
+    let spawn = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../libc/src/spawn.rs")).unwrap();
+    let mut found = spawn.lines().filter_map(|line| line.trim().strip_prefix("pub(crate) const BOX_KEEPS: "));
+    let line = found.next().expect("libc/src/spawn.rs has no `pub(crate) const BOX_KEEPS: `");
+    assert!(found.next().is_none(), "two BOX_KEEPS in libc/src/spawn.rs");
+    let (kind, list) = line.split_once(" = ").expect("BOX_KEEPS: TYPE = [...]");
+    assert_eq!(kind, std::format!("[&str; {}]", BOX_KEEPS.len()), "libc's BOX_KEEPS has another length");
+    let list = list.strip_prefix('[').and_then(|list| list.strip_suffix("];")).expect("libc's BOX_KEEPS on one line, [...];");
+    let names: Vec<&str> = list.split(',').map(|name| name.trim().strip_prefix('"').and_then(|name| name.strip_suffix('"')).expect("a quoted name")).collect();
+    assert_eq!(names, BOX_KEEPS, "libc's BOX_KEEPS (libc/src/spawn.rs) and servicefile's differ: change both");
+}
+
 /// swap-default-1: a heap may be swapped unless the file says why not,
 /// once.
 #[test]
