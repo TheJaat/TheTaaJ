@@ -322,8 +322,9 @@ void sync(void);
  * (libc/c/musl/crypt*.c, encrypt.c). */
 char *crypt(const char *key, const char *setting);
 /* encrypt only when asked for (_XOPEN_SOURCE, as glibc): a name many
- * programs give a function of their own - the one place this library
- * looks at a feature-test macro. */
+ * programs give a function of their own. With setkey (stdlib.h) and
+ * getdate (time.h), the only names this library hides behind a
+ * feature-test macro (libc-conf-1). */
 #if defined(_XOPEN_SOURCE) || defined(_GNU_SOURCE)
 void encrypt(char block[64], int decrypt);
 #endif

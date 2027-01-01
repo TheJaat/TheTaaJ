@@ -198,8 +198,8 @@ int aio_suspend(const struct aiocb *const list[], int count, const struct timesp
         errno = EAGAIN;
         return -1;
     }
-    for (;;)
-        pause(); /* -1 with EINTR when a signal's handler runs */
+    pause(); /* returns only when a signal's handler has run: EINTR */
+    return -1;
 }
 
 int lio_listio(int mode, struct aiocb *__restrict const list[], int count, struct sigevent *notification)
@@ -243,7 +243,10 @@ int lio_listio(int mode, struct aiocb *__restrict const list[], int count, struc
     }
     if (mode == LIO_NOWAIT)
         notify(notification);
-    if (failed) {
+    /* LIO_WAIT: EIO if any request failed (POSIX). LIO_NOWAIT: every
+     * request was taken, so 0 - its failures are aio_error's to say,
+     * as musl does; -1 would read as "nothing was queued". */
+    if (failed && mode == LIO_WAIT) {
         errno = EIO;
         return -1;
     }

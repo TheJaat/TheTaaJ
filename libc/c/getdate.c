@@ -51,14 +51,15 @@ struct tm *getdate(const char *text)
         getdate_err = 4;
         return NULL;
     }
-    char line[512];
+    char line[1024];
     struct tm got;
     int found = 0;
     while (fgets(line, sizeof line, file) != NULL) {
         size_t length = strcspn(line, "\n");
         if (line[length] != '\n' && !feof(file)) {
-            /* A template longer than the line buffer: not a template
-             * of ours, and not to be read in pieces - skipped whole. */
+            /* A template of 1023 bytes or more (the line buffer's
+             * room, a last line without a new line aside): not read in
+             * pieces - skipped whole. */
             int c;
             while ((c = getc(file)) != EOF && c != '\n')
                 ;

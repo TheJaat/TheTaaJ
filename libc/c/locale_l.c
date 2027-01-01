@@ -7,8 +7,9 @@
  * character takes: a byte's class and case (ASCII in both: a byte above
  * 0x7f is no letter in either), the order of strings (by their codes),
  * the messages (English) and strftime's names are the same in both. So
- * the locale passed changes nothing here. nl_langinfo_l, where the two
- * do differ (CODESET), is in locale.c. */
+ * the locale passed changes nothing here. nl_langinfo_l is in locale.c:
+ * CODESET, where the two differ, is the program's there too, since text
+ * is converted by the program's locale whatever object is used. */
 
 #include <ctype.h>
 #include <locale.h>

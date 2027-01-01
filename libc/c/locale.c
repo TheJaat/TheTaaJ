@@ -74,7 +74,8 @@ static int known(const char *name)
 
 /* The locale objects (POSIX 2008), libc++'s way to its locale: one for
  * each locale, as the two differ in LC_CTYPE (one byte a character, or
- * UTF-8) - what nl_langinfo_l's CODESET says. The *_l functions (and
+ * UTF-8) - kept in `utf8` for what the object is, though nothing reads
+ * it yet: nl_langinfo_l answers for the program (below). The *_l functions (and
  * musl's multibyte ones) use the program's LC_CTYPE, setlocale's: a
  * thread's uselocale does not change how it reads text (locale.h). The
  * objects are never changed or freed; every locale_t there is points to
