@@ -316,7 +316,11 @@ impl<T: Target, S: Source> Walk<'_, T, S> {
                 return Ok(None);
             }
         };
-        let attributes = self.attributes(path);
+        // A link's own attributes are not asked: the request follows it
+        // (to its target, or to nothing - the first boot test's
+        // "attributes could not be read" on every link), and a restore
+        // never sets anything on a link.
+        let attributes = if matches!(what, What::Symlink { .. }) { Vec::new() } else { self.attributes(path) };
         Ok(Some(Entry {
             name: String::from(name),
             mode: meta.mode & 0o7777,

@@ -40,6 +40,7 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 - Era 10 and 11 (sound and voice), apart from the two sound items in `devices`' last wave;
 - Era 30 (the assistant);
 - E6-E8 and J97, which come later or wait for the user.
+- K303 (backups, `backup-1`): built by MaK-WSL on 2027-01-01 at the user's yes after the OS audit, unmerged; its rest (timed runs, SMB and SFTP targets, the keyring) for the user to place.
 - J51 (test programs out of the kernel image): not needed if K130 comes - the user's decision (U7).
 - K186 (files after the disk driver is restarted), found by `ci` in entry 117: for the `services` lane to take into its table.
 - K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): taken by the `devices` lane, fixed on `devices-manager` (entry 260).

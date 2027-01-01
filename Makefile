@@ -1261,6 +1261,8 @@ DISK_PROGRAMS += scrub
 # Encrypted volumes (K184): the boot test's program.
 DISK_PROGRAMS += tfscrypt
 DISK_PROGRAMS += snapcheck snap
+# Backups and restores (K303, backup-1): backup64-test drives it.
+DISK_PROGRAMS += backup
 # TRIM, quotas and growth on TheTaaJ (fstools-1): fstrim, quota, growfs.
 DISK_PROGRAMS += fstrim quota growfs
 # Films in a window (K236, video-1): Motion JPEG AVI with PCM sound,
@@ -3815,6 +3817,7 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a $(IPADIC_WORDS)
 	cd net && cargo test
 	cd http && cargo test --features c
 	cd cookies && cargo test
+	cd backup && cargo test --release
 	cd gitwire && cargo test
 	cd mail && cargo test
 	cd gdbremote && cargo test
@@ -6818,6 +6821,27 @@ snapshot64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(SNAPSHOT64_LOG).disk)
 	@sh tools/snapshot-test.sh x86_64 $(ISO64_IMG) $(SNAPSHOT64_LOG).disk $(SNAPSHOT64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
 	@echo "snapshot64-test passed"
+
+# Backups and restores (K303, backup-1, tools/backup-test.sh): three boots
+# of one system disk - backups to a FAT disk, restored whole and alone and
+# compared, a power cut in the middle of a third, a chunk changed on the
+# disk found and mended, a restore over the original, a prune; then to an
+# ext4 disk - and the repositories read on this host by
+# tools/backup-read.py, written from the format's document alone. The PC
+# only: the AArch64 image's fault boots are over its 16 MiB (TheKernel
+# 380971ba on stack-batch-2 fixes that); `backup` is in both images.
+BACKUP64_LOG = $(BUILD_DIR)/backup64.log
+.PHONY: backup64-test backup-host-test
+backup64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(BACKUP64_LOG).disk,131072)
+	@sh tools/backup-test.sh $(ISO64_IMG) $(BACKUP64_LOG).disk $(BACKUP64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
+	@echo "backup64-test passed"
+
+# The backup crate's tests (in kernel64-test's list too), and a repository
+# written here by the crate read by tools/backup-read.py.
+backup-host-test:
+	cd backup && cargo test --release
+	@sh tools/backup-host-test.sh
 
 aarch64-snapshot-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -11584,6 +11608,7 @@ TEST64_PARTS = \
 	aarch64-tfscrypt-test \
 	snapshot64-test \
 	aarch64-snapshot-test \
+	backup64-test \
 	shrink64-test \
 	aarch64-shrink-test \
 	trimdisk64-test \
