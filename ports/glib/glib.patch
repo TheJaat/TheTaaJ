@@ -1,0 +1,695 @@
+ports/glib/glib.patch - GLib 2.90.3 for TheTaaJ (ports/glib/UPSTREAM;
+docs/design/webkit.md section 9, item 18). Every change but the last is
+under __TAAJ__, which tools/build-glib.sh defines for every compile:
+- gio/meson.build, gio/gnetworking.h.in: no resolv.h, arpa/nameser.h or
+  res_query checks on TheTaaJ, and gnetworking.h includes neither.
+- gio/gthreadedresolver.c: g_resolver_lookup_records (and so
+  g_resolver_lookup_service) gives G_IO_ERROR_NOT_SUPPORTED; no DNS
+  record parsing is compiled. Names and addresses still go through
+  getaddrinfo and getnameinfo.
+- gio/gunixmounts.c: no mount table - empty mount and mount-point lists,
+  no fstab, a timestamp of 0, no monitor events (no file monitored, no
+  poller started). Nothing is made up.
+- gio/gdbusaddress.c: no message bus address, ever - the session, system
+  and starter buses give G_IO_ERROR_NOT_SUPPORTED, and dbus-launch is
+  never run. Nothing connects to a bus.
+- gio/giomodule.c: no GIO module is loaded at run time; directories are
+  not scanned.
+- glib/glib-unix.c: g_unix_fd_query_path gives G_FILE_ERROR_NOSYS.
+- glib/gfileutils.c: g_file_test's G_FILE_TEST_IS_EXECUTABLE is
+  access(X_OK) for everyone: TheTaaJ's permission bits are kept, not
+  enforced (a file put on a disk is 0644), so the extra execute-bit
+  test GLib makes for root (getuid is 0 on TheTaaJ) would find no
+  program in any PATH.
+- glib/gtimezone.c: zone files are read from /share/zoneinfo, where
+  TheTaaJ keeps them (the C library's TZ reads the same), unless TZDIR
+  names another place.
+- glib/gspawn-posix.c: TheTaaJ has no fork, so every spawn takes the
+  posix_spawn path: the program searched for in PATH as the fork path's
+  child searches it (the envp's PATH, then the environment's, then
+  "/bin:/usr/bin:."; each element in turn, relative ones from the
+  working directory, which is not itself searched), a relative path
+  taken from the working directory, the working directory set by
+  posix_spawn_file_actions_addchdir, descriptors closed (when asked) up
+  to the highest target and then by addclosefrom_np, standard input
+  closed in the child unless it is to be inherited (the C library would
+  hand descriptor 0 on; the child then has its own console input, as
+  every TheTaaJ program not handed one, and needs no /dev/null), and
+  a child the caller does not reap (no G_SPAWN_DO_NOT_REAP_CHILD, where
+  the fork path forks twice) reaped by a child watch on GLib's worker
+  context. A child_setup function is
+  refused: it would need fork.
+- glib/gspawn-posix.c, for every system (an upstream bug): do_posix_spawn
+  returned 0 - success, its pid never set - when a source descriptor
+  could not be duplicated or a target was G_MAXINT. It now returns the
+  error (errno, or EINVAL).
+
+diff -ruN a/gio/gdbusaddress.c b/gio/gdbusaddress.c
+--- a/gio/gdbusaddress.c
++++ b/gio/gdbusaddress.c
+@@ -1070,7 +1070,7 @@
+ 
+ /* ---------------------------------------------------------------------------------------------------- */
+ 
+-#ifdef G_OS_UNIX
++#if defined(G_OS_UNIX) && !defined(__TAAJ__)
+ static gchar *
+ get_session_address_dbus_launch (GError **error)
+ {
+@@ -1290,6 +1290,19 @@
+ 
+   g_return_val_if_fail (error == NULL || *error == NULL, NULL);
+ 
++#if defined(__TAAJ__)
++  /* TheTaaJ has no message bus, session or system, and no environment
++   * variable names one: nothing connects to a bus. */
++  (void) has_elevated_privileges;
++  (void) s;
++  (void) starter_bus;
++  (void) local_error;
++  (void) cancellable;
++  g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
++                       "TheTaaJ has no D-Bus message bus");
++  return NULL;
++#endif
++
+   ret = NULL;
+   local_error = NULL;
+ 
+diff -ruN a/gio/giomodule.c b/gio/giomodule.c
+--- a/gio/giomodule.c
++++ b/gio/giomodule.c
+@@ -353,6 +353,13 @@
+   GIOModule *module = G_IO_MODULE (gmodule);
+   GError *error = NULL;
+ 
++#if defined(__TAAJ__)
++  /* No module is ever loaded from a file on TheTaaJ. */
++  (void) module;
++  (void) error;
++  return FALSE;
++#endif
++
+   if (!module->filename)
+     {
+       g_warning ("GIOModule path not set");
+@@ -487,6 +494,14 @@
+   time_t cache_time;
+   GHashTable *cache;
+ 
++#if defined(__TAAJ__)
++  /* No module directory is read on TheTaaJ (GIO_MODULE_DIR,
++   * GIO_EXTRA_MODULES or the caller's). */
++  (void) dirname;
++  (void) scope;
++  return;
++#endif
++
+   if (!g_module_supported ())
+     return;
+ 
+@@ -662,6 +677,12 @@
+   GDir        *dir;
+   GList *modules;
+ 
++#if defined(__TAAJ__)
++  (void) dirname;
++  (void) scope;
++  return NULL;
++#endif
++
+   if (!g_module_supported ())
+     return NULL;
+ 
+diff -ruN a/gio/gnetworking.h.in b/gio/gnetworking.h.in
+--- a/gio/gnetworking.h.in
++++ b/gio/gnetworking.h.in
+@@ -40,13 +40,13 @@
+ #include <netdb.h>
+ #include <netinet/in.h>
+ #include <netinet/tcp.h>
+-#include <resolv.h>
++@RESOLV_INCLUDE@
+ #include <sys/socket.h>
+ #include <sys/un.h>
+ #include <net/if.h>
+ 
+ #include <arpa/inet.h>
+-#include <arpa/nameser.h>
++@NAMESER_INCLUDE@
+ @NAMESER_COMPAT_INCLUDE@
+ 
+ #ifndef __GI_SCANNER__
+diff -ruN a/gio/gthreadedresolver.c b/gio/gthreadedresolver.c
+--- a/gio/gthreadedresolver.c
++++ b/gio/gthreadedresolver.c
+@@ -698,7 +698,7 @@
+ }
+ 
+ 
+-#if defined(G_OS_UNIX)
++#if defined(G_OS_UNIX) && !defined(__TAAJ__)
+ 
+ #if defined __BIONIC__ && !defined BIND_4_COMPAT
+ /* Copy from bionic/libc/private/arpa_nameser_compat.h
+@@ -1376,7 +1376,7 @@
+   g_list_free_full (records, (GDestroyNotify) g_variant_unref);
+ }
+ 
+-#if defined(G_OS_UNIX)
++#if defined(G_OS_UNIX) && !defined(__TAAJ__)
+ #ifdef __BIONIC__
+ #ifndef C_IN
+ #define C_IN 1
+@@ -1393,7 +1393,16 @@
+ {
+   GList *records;
+ 
+-#if defined(G_OS_UNIX)
++#if defined(__TAAJ__)
++  /* TheTaaJ has no DNS record lookups (SRV, MX, TXT, NS, SOA): its C
++   * library resolves names and addresses only (getaddrinfo, getnameinfo). */
++  (void) rrname;
++  (void) record_type;
++  (void) cancellable;
++  records = NULL;
++  g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
++                       "DNS record lookups are not supported on TheTaaJ");
++#elif defined(G_OS_UNIX)
+   gint len = 512;
+   gint herr;
+   GByteArray *answer;
+diff -ruN a/gio/gunixmounts.c b/gio/gunixmounts.c
+--- a/gio/gunixmounts.c
++++ b/gio/gunixmounts.c
+@@ -1106,6 +1106,37 @@
+   return NULL;
+ }
+ 
++/* TheTaaJ {{{2 */
++#elif defined (__TAAJ__)
++
++/* TheTaaJ has no mount table: a program sees the file systems it was
++ * given, and no list of them. The lists are empty, not made up. */
++static char *
++get_mtab_monitor_file (void)
++{
++  return NULL;
++}
++
++static GUnixMountEntry **
++_g_unix_mounts_get_from_file (const char *table_path,
++                              uint64_t   *time_read_out,
++                              size_t     *n_entries_out)
++{
++  (void) table_path;
++  if (time_read_out != NULL)
++    *time_read_out = 0;
++  if (n_entries_out != NULL)
++    *n_entries_out = 0;
++
++  return NULL;
++}
++
++static GList *
++_g_get_unix_mounts (void)
++{
++  return NULL;
++}
++
+ /* Common code {{{2 */
+ #else
+ #error No _g_get_unix_mounts() implementation for system
+@@ -1121,7 +1152,9 @@
+ static char *
+ get_fstab_file (void)
+ {
+-#ifdef HAVE_LIBMOUNT
++#if defined (__TAAJ__)
++  return NULL;
++#elif defined (HAVE_LIBMOUNT)
+   return (char *) mnt_get_fstab_path ();
+ #else
+ #if defined(HAVE_SYS_MNTCTL_H) && defined(HAVE_SYS_VMOUNT_H) && defined(HAVE_SYS_VFS_H)
+@@ -1720,6 +1753,29 @@
+   return NULL;
+ }
+ 
++/* TheTaaJ {{{2 */
++#elif defined (__TAAJ__)
++
++/* No fstab either (get_fstab_file gives NULL). */
++static GList *
++_g_get_unix_mount_points (void)
++{
++  return NULL;
++}
++
++static GUnixMountPoint **
++_g_unix_mount_points_get_from_file (const char *table_path,
++                                    uint64_t   *time_read_out,
++                                    size_t     *n_points_out)
++{
++  (void) table_path;
++  if (time_read_out != NULL)
++    *time_read_out = 0;
++  if (n_points_out != NULL)
++    *n_points_out = 0;
++  return NULL;
++}
++
+ /* Common code {{{2 */
+ #else
+ #error No g_get_mount_table() implementation for system
+@@ -1732,6 +1788,13 @@
+   struct stat buf;
+   guint64 timestamp = 0;
+ 
++#if defined (__TAAJ__)
++  /* The (empty) table never changes. */
++  (void) monitor_file;
++  (void) buf;
++  return timestamp;
++#endif
++
+   G_LOCK (proc_mounts_source);
+ 
+   monitor_file = get_mtab_monitor_file ();
+@@ -2441,6 +2504,12 @@
+ {
+   GFile *file;
+ 
++#if defined (__TAAJ__)
++  /* No table to watch, and no poller: a monitor never gets an event. */
++  (void) file;
++  return;
++#endif
++
+   if (get_fstab_file () != NULL)
+     {
+       file = g_file_new_for_path (get_fstab_file ());
+diff -ruN a/gio/meson.build b/gio/meson.build
+--- a/gio/meson.build
++++ b/gio/meson.build
+@@ -18,7 +18,13 @@
+ 
+ gnetworking_h_nameser_compat_include = ''
+ 
+-if host_system not in ['windows', 'android']
++# TheTaaJ has no DNS record interface (arpa/nameser.h, resolv.h,
++# res_query): g_resolver_lookup_records gives G_IO_ERROR_NOT_SUPPORTED
++# there (gthreadedresolver.c), and names are resolved by getaddrinfo.
++gnetworking_h_resolv_include = host_system == 'taaj' ? '' : '#include <resolv.h>'
++gnetworking_h_nameser_include = host_system == 'taaj' ? '' : '#include <arpa/nameser.h>'
++
++if host_system not in ['windows', 'android', 'taaj']
+   # Don't check for C_IN on Android since it does not define it in public
+   # headers, we define it ourselves wherever necessary
+   if not cc.compiles('''#include <sys/types.h>
+@@ -39,7 +45,7 @@
+ 
+ network_libs = [ ]
+ network_args = [ ]
+-if host_system != 'windows'
++if host_system not in ['windows', 'taaj']
+   # res_query()
+   res_query_test = '''#include <resolv.h>
+                       int main (int argc, char ** argv) {
+@@ -169,6 +175,8 @@
+ endif
+ 
+ gnetworking_h_conf.set('NAMESER_COMPAT_INCLUDE', gnetworking_h_nameser_compat_include)
++gnetworking_h_conf.set('RESOLV_INCLUDE', gnetworking_h_resolv_include)
++gnetworking_h_conf.set('NAMESER_INCLUDE', gnetworking_h_nameser_include)
+ 
+ gnetworking_h = configure_file(input : 'gnetworking.h.in',
+                                output : 'gnetworking.h',
+diff -ruN a/glib/gfileutils.c b/glib/gfileutils.c
+--- a/glib/gfileutils.c
++++ b/glib/gfileutils.c
+@@ -427,8 +427,12 @@
+   
+   if ((test & G_FILE_TEST_IS_EXECUTABLE) && (access (filename, X_OK) == 0))
+     {
++#ifdef __TAAJ__
++      return TRUE;
++#else
+       if (getuid () != 0)
+ 	return TRUE;
++#endif
+ 
+       /* For root, on some POSIX systems, access (filename, X_OK)
+        * will succeed even if no executable bits are set on the
+diff -ruN a/glib/glib-unix.c b/glib/glib-unix.c
+--- a/glib/glib-unix.c
++++ b/glib/glib-unix.c
+@@ -1006,6 +1006,13 @@
+   g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_NOSYS,
+                "g_unix_fd_query_path() not supported on HURD");
+   return NULL;
++#elif defined (__TAAJ__)
++  /* A descriptor on TheTaaJ carries no path: it may have been handed
++   * over by a program that never said where the file is. */
++  (void) fd;
++  g_set_error_literal (error, G_FILE_ERROR, G_FILE_ERROR_NOSYS,
++                       "g_unix_fd_query_path() not supported on TheTaaJ");
++  return NULL;
+ #else
+   #error "g_unix_fd_query_path() not supported on this platform"
+ #endif
+diff -ruN a/glib/gspawn-posix.c b/glib/gspawn-posix.c
+--- a/glib/gspawn-posix.c
++++ b/glib/gspawn-posix.c
+@@ -69,6 +69,9 @@
+ #include "gutils.h"
+ #include "glibintl.h"
+ #include "glib-unix.h"
++#ifdef __TAAJ__
++#include "glib-private.h"
++#endif
+ 
+ #if defined(__APPLE__) && defined(HAVE_LIBPROC_H)
+ #include <libproc.h>
+@@ -1020,7 +1023,9 @@
+                 gint        stderr_fd,
+                 const gint *source_fds,
+                 const gint *target_fds,
+-                gsize       n_fds)
++                gsize       n_fds,
++                gboolean    close_descriptors,
++                const gchar *working_directory)
+ {
+   pid_t pid;
+   gint *duped_source_fds = NULL;
+@@ -1086,7 +1091,20 @@
+       if (!g_slist_find (child_close, GINT_TO_POINTER (stdin_fd)))
+         child_close = g_slist_prepend (child_close, GINT_TO_POINTER (stdin_fd));
+     }
++#ifdef __TAAJ__
++  /* No standard input at all, rather than /dev/null: the C library
++   * would hand this program's descriptor 0 on (a pipe or a file), and a
++   * new program's namespace need not hold /dev/null. */
++  else if (!child_inherits_stdin)
++    {
++      r = posix_spawn_file_actions_addclose (&file_actions, 0);
++      if (r != 0)
++        goto out_close_fds;
++    }
++  else if (FALSE)
++#else
+   else if (!child_inherits_stdin)
++#endif
+     {
+       /* Keep process from blocking on a read of stdin */
+       gint read_null = safe_open ("/dev/null", O_RDONLY | O_CLOEXEC);
+@@ -1177,7 +1195,10 @@
+     max_target_fd = MAX (max_target_fd, target_fds[i]);
+ 
+   if (max_target_fd == G_MAXINT)
+-    goto out_close_fds;
++    {
++      r = EINVAL;
++      goto out_close_fds;
++    }
+ 
+   duped_source_fds = g_new (gint, n_fds);
+   for (i = 0; i < n_fds; i++)
+@@ -1186,7 +1207,10 @@
+     {
+       duped_source_fds[i] = dupfd_cloexec (source_fds[i], max_target_fd + 1);
+       if (duped_source_fds[i] < 0)
+-        goto out_close_fds;
++        {
++          r = errno;
++          goto out_close_fds;
++        }
+     }
+ 
+   for (i = 0; i < n_fds; i++)
+@@ -1211,6 +1235,43 @@
+         goto out_close_fds;
+     }
+ 
++#ifdef __TAAJ__
++  /* What the fork path does in the child: every descriptor from 3 up
++   * closed but the targets (the duplicated sources above them too, their
++   * dup2 done), and the working directory. */
++  if (close_descriptors)
++    {
++      gint fd;
++
++      for (fd = 3; fd <= max_target_fd; fd++)
++        {
++          gboolean is_target = FALSE;
++
++          for (i = 0; i < n_fds; i++)
++            if (target_fds[i] == fd)
++              is_target = TRUE;
++          if (!is_target)
++            {
++              r = posix_spawn_file_actions_addclose (&file_actions, fd);
++              if (r != 0)
++                goto out_close_fds;
++            }
++        }
++      r = posix_spawn_file_actions_addclosefrom_np (&file_actions, MAX (max_target_fd + 1, 3));
++      if (r != 0)
++        goto out_close_fds;
++    }
++  if (working_directory != NULL)
++    {
++      r = posix_spawn_file_actions_addchdir (&file_actions, working_directory);
++      if (r != 0)
++        goto out_close_fds;
++    }
++#else
++  (void) close_descriptors;
++  (void) working_directory;
++#endif
++
+   argv_pass = file_and_argv_zero ? argv + 1 : argv;
+   if (envp == NULL)
+     envp = (const gchar * const *) environ;
+@@ -1244,6 +1305,66 @@
+ }
+ #endif /* POSIX_SPAWN_AVAILABLE */
+ 
++#ifdef __TAAJ__
++/* PROGRAM in PATH, as the fork path's child searches it after its
++ * chdir: each element in turn (an empty one is "."), a relative element
++ * taken from the working directory, the first runnable file that is not
++ * a directory. The working directory itself is not searched unless PATH
++ * names it. The path found is absolute, or NULL. */
++static gchar *
++taaj_find_in_path (const gchar *program,
++                   const gchar *path,
++                   const gchar *working_directory)
++{
++  gchar *cwd = g_get_current_dir ();
++  gchar *base;
++  gchar **elements;
++  gchar *found = NULL;
++  gsize i;
++
++  if (working_directory == NULL)
++    base = g_strdup (cwd);
++  else if (g_path_is_absolute (working_directory))
++    base = g_strdup (working_directory);
++  else
++    base = g_build_filename (cwd, working_directory, NULL);
++  g_free (cwd);
++
++  elements = g_strsplit (path, G_SEARCHPATH_SEPARATOR_S, -1);
++  for (i = 0; elements[i] != NULL && found == NULL; i++)
++    {
++      const gchar *element = elements[i][0] != '\0' ? elements[i] : ".";
++      gchar *candidate;
++
++      if (g_path_is_absolute (element))
++        candidate = g_build_filename (element, program, NULL);
++      else
++        candidate = g_build_filename (base, element, program, NULL);
++      if (g_file_test (candidate, G_FILE_TEST_IS_EXECUTABLE) &&
++          !g_file_test (candidate, G_FILE_TEST_IS_DIR))
++        found = candidate;
++      else
++        g_free (candidate);
++    }
++  g_strfreev (elements);
++  g_free (base);
++  return found;
++}
++
++/* A child the caller will not wait for (no G_SPAWN_DO_NOT_REAP_CHILD),
++ * which the fork path leaves to init by forking twice: reaped here by a
++ * child watch on GLib's worker thread. */
++static void
++taaj_reap_child (GPid     pid,
++                 gint     wait_status,
++                 gpointer user_data)
++{
++  (void) wait_status;
++  (void) user_data;
++  g_spawn_close_pid (pid);
++}
++#endif
++
+ static gboolean
+ source_fds_collide_with_pipe (const GUnixPipe  *pipefd,
+                               const int        *source_fds,
+@@ -1338,6 +1459,123 @@
+ 
+   child_close_fds[n_child_close_fds++] = -1;
+ 
++#ifdef __TAAJ__
++  /* TheTaaJ has no fork: every program is started by posix_spawn, the
++   * fork path's work done by file actions (do_posix_spawn). A child
++   * setup function would run in the child before exec, so it cannot
++   * be had. A program to be found (working directory, or the search
++   * path from envp) is found here first, as the fork path would find
++   * it, and started by its path; a script is not started through
++   * /bin/sh (ENOEXEC is reported). */
++  {
++    gchar *found = NULL;
++    const gchar **spawn_argv = NULL;
++    gboolean spawn_file_and_argv_zero = file_and_argv_zero;
++    gboolean spawn_search_path = search_path;
++
++    if (child_setup != NULL)
++      {
++        g_set_error_literal (error, G_SPAWN_ERROR, G_SPAWN_ERROR_FAILED,
++                             "A child setup function is not supported on TheTaaJ (no fork)");
++        goto cleanup_and_fail;
++      }
++
++    if ((search_path || search_path_from_envp) && strchr (argv[0], '/') == NULL)
++      {
++        const gchar *path = NULL;
++        gsize n, count;
++
++        /* As the fork path chooses it. */
++        if (search_path_from_envp)
++          path = g_environ_getenv ((gchar **) envp, "PATH");
++        if (path == NULL && search_path)
++          path = g_getenv ("PATH");
++        if (path == NULL)
++          path = "/bin:/usr/bin:.";
++        found = taaj_find_in_path (argv[0], path, working_directory);
++        if (found == NULL)
++          {
++            g_set_error (error, G_SPAWN_ERROR, G_SPAWN_ERROR_NOENT,
++                         _("Failed to execute child process “%s” (%s)"), argv[0], g_strerror (ENOENT));
++            goto cleanup_and_fail;
++          }
++        /* Started by its path, its argv[0] kept. */
++        for (count = 0; argv[count] != NULL; count++)
++          ;
++        spawn_argv = g_new0 (const gchar *, count + 2);
++        spawn_argv[0] = found;
++        for (n = file_and_argv_zero ? 1 : 0; n < count; n++)
++          spawn_argv[n + (file_and_argv_zero ? 0 : 1)] = argv[n];
++        spawn_file_and_argv_zero = TRUE;
++        spawn_search_path = FALSE;
++      }
++    else if (working_directory != NULL && strchr (argv[0], '/') != NULL && !g_path_is_absolute (argv[0]))
++      {
++        /* A relative path names a file from the new working directory:
++         * made absolute, whenever the working directory is changed. */
++        gsize n, count;
++
++        if (g_path_is_absolute (working_directory))
++          found = g_build_filename (working_directory, argv[0], NULL);
++        else
++          {
++            gchar *cwd = g_get_current_dir ();
++
++            found = g_build_filename (cwd, working_directory, argv[0], NULL);
++            g_free (cwd);
++          }
++        for (count = 0; argv[count] != NULL; count++)
++          ;
++        spawn_argv = g_new0 (const gchar *, count + 2);
++        spawn_argv[0] = found;
++        for (n = file_and_argv_zero ? 1 : 0; n < count; n++)
++          spawn_argv[n + (file_and_argv_zero ? 0 : 1)] = argv[n];
++        spawn_file_and_argv_zero = TRUE;
++        spawn_search_path = FALSE;
++      }
++
++    status = do_posix_spawn (spawn_argv != NULL ? spawn_argv : argv,
++                             envp,
++                             spawn_search_path,
++                             stdout_to_null,
++                             stderr_to_null,
++                             child_inherits_stdin,
++                             spawn_file_and_argv_zero,
++                             &pid,
++                             child_close_fds,
++                             stdin_fd,
++                             stdout_fd,
++                             stderr_fd,
++                             source_fds,
++                             target_fds,
++                             n_fds,
++                             close_descriptors,
++                             working_directory);
++    g_free (spawn_argv);
++    g_free (found);
++    if (status != 0)
++      {
++        pid = -1;
++        g_set_error (error, G_SPAWN_ERROR, _g_spawn_exec_err_to_g_error (status),
++                     _("Failed to execute child process “%s” (%s)"), argv[0], g_strerror (status));
++        goto cleanup_and_fail;
++      }
++
++    if (intermediate_child)
++      {
++        GSource *source = g_child_watch_source_new (pid);
++
++        g_source_set_callback (source, G_SOURCE_FUNC (taaj_reap_child), NULL, NULL);
++        g_source_set_static_name (source, "GLib spawn reaper");
++        g_source_attach (source, g_get_worker_context ());
++        g_source_unref (source);
++      }
++    if (child_pid != NULL)
++      *child_pid = pid;
++    goto success;
++  }
++#endif
++
+ #ifdef POSIX_SPAWN_AVAILABLE
+   if (!intermediate_child && working_directory == NULL && !close_descriptors &&
+       !search_path_from_envp && child_setup == NULL)
+@@ -1360,7 +1598,9 @@
+                                stderr_fd,
+                                source_fds,
+                                target_fds,
+-                               n_fds);
++                               n_fds,
++                               FALSE,
++                               NULL);
+       if (status == 0)
+         goto success;
+ 
+diff -ruN a/glib/gtimezone.c b/glib/gtimezone.c
+--- a/glib/gtimezone.c
++++ b/glib/gtimezone.c
+@@ -558,6 +558,9 @@
+ static const gchar *
+ zone_info_base_dir (void)
+ {
++#ifdef __TAAJ__
++  return "/share/zoneinfo";
++#else
+   GStatBuf buf;
+ 
+   if (g_lstat ("/usr/share/zoneinfo", &buf) == 0 && S_ISDIR (buf.st_mode))
+@@ -569,6 +572,7 @@
+ 
+   /* need a better fallback case */
+   return "/usr/share/zoneinfo";
++#endif
+ }
+ 
+ static gchar *

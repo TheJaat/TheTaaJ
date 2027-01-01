@@ -1,0 +1,157 @@
+GLib 2.90.3 - GLib, GObject, GIO and GModule, by the GNOME project and
+its contributors. Licence: LGPL-2.1-or-later (COPYING,
+LICENSES/LGPL-2.1-or-later.txt). A static link is allowed on the
+LGPL's section 6 terms: the work that uses the library must be given in
+a form that can be linked again with a changed GLib (its object files,
+or its source). The credits page that ships with WebKit carries the
+notice; the copy of the licence goes with the test disk as
+testdata/LICENCE. Some of upstream's test programs are under other
+licences (LICENSES/: CC0-1.0, LGPL-2.1-only, MIT, the old GLib tests'
+licence); they are built only for the boot test, never shipped.
+
+  from     https://download.gnome.org/sources/glib/2.90/glib-2.90.3.tar.xz
+           sha256 03210c169b2e5f122fd7e12070c7423f4fbf9139cecdeb9c6a11ef4d46773574
+           (the latest stable release on 2026-12-31, published
+           2026-12-18; 2.91 is the unstable series. GNOME's tarballs
+           are not signed: the SHA-256 is the one download.gnome.org
+           publishes beside it, glib-2.90.3.sha256sum, fetched over
+           HTTPS. tools/build-glib.sh checks it every time)
+
+Used by WPE WebKit 2.54.6, which needs GLib 2.70.0 or newer
+(OptionsWPE.cmake: GLib with GioUnix, Thread and Module): WTF's run
+loop, threads and files, GObject for the public API, GIO for the
+network process's sockets, resolver, proxies, TLS hooks and files, and
+GModule for the injected bundle. libsoup 3 is written on GIO too.
+
+tools/build-glib.sh builds the release by its own Meson files (the
+host's Meson and Ninja, tools/port-common.sh's cross file, system
+`taaj`), release build, static, with -D__TAAJ__ for every compile
+(checked), on the PCRE2 and libffi ports and ports/zlib. Off:
+introspection, documentation, man pages, NLS, SELinux, xattr, libmount,
+dtrace, systemtap, sysprof, libelf, the fuzzers, tests and installed
+tests. No download: the wraps are removed and the configure log may
+name no subproject but gvdb, whose source the release carries. The
+script fails unless config.h has posix_spawn, pipe2, POSIX threads and
+statvfs, and has no resolver, libmount, SELinux, xattr, file-monitor
+backend, netlink, sysprof, dtrace or systemtap define; unless GModule
+uses dlopen; unless the libraries, pkg-config files and headers are
+installed; and if gnetworking.h includes resolv.h or arpa/nameser.h.
+libgirepository (GLib builds it whatever introspection says; GLib's
+only libffi closure maker) is removed after the install, and checked
+gone. Installed: OUT/lib/lib{glib,gobject,gio,gmodule,gthread}-2.0.a,
+their headers and pkg-config files. Sizes (x86_64): libglib-2.0.a
+2.4 MB, libgio-2.0.a 4.7 MB, libgobject-2.0.a 0.72 MB,
+libgmodule-2.0.a 18 KB.
+
+What TheTaaJ changes (ports/glib/glib.patch, all under __TAAJ__;
+docs/design/webkit.md section 9, item 18):
+- DNS records: g_resolver_lookup_records (SRV, MX, TXT, NS, SOA) and so
+  g_resolver_lookup_service give G_IO_ERROR_NOT_SUPPORTED; resolv.h,
+  arpa/nameser.h and res_query are not looked for. Neither WebKit nor
+  libsoup 3.8.2 starts a record lookup (WebKit's overriding and caching
+  resolvers only pass the call on). Names and addresses go through
+  getaddrinfo and getnameinfo as before.
+- Mounts: no mount table. Empty mount and mount-point lists, no fstab,
+  a timestamp of 0, no monitor events (nothing watched, no poller).
+  Filesystem information comes from statvfs alone; nothing is made up:
+  on a disk, its size and room; on /tmp, whose size the C library
+  cannot say (ENOSYS), G_IO_ERROR_NOT_SUPPORTED.
+- D-Bus: GIO cannot be built without GDBus, and WebKit cannot avoid it
+  (WTF's TimeZoneGLib always asks for a timedate1 proxy on the system
+  bus, and copes with none). So it is compiled, and every bus address is
+  refused with G_IO_ERROR_NOT_SUPPORTED ("TheTaaJ has no D-Bus message
+  bus"): the session and system buses, with or without
+  DBUS_SESSION_BUS_ADDRESS, and the starter bus when
+  DBUS_STARTER_BUS_TYPE names one (unset, upstream's
+  G_IO_ERROR_INVALID_ARGUMENT); dbus-launch is never run. Nothing connects
+  to a bus. A connection to an explicit address (g_dbus_connection_new_
+  for_address) is still possible for code that asks; WebKit's callers
+  all go through the bus lookups.
+- GIO modules: none loaded at run time; GIO_MODULE_DIR,
+  GIO_EXTRA_MODULES and the module directories are never read. GIO's
+  built-in defaults are used: GNetworkMonitorBase, the dummy proxy
+  resolver (direct://), the D-Bus power profile monitor (no bus, so no
+  power saving), no TLS backend
+  (WebKit's comes with glib-networking or its own, later), and polling
+  file monitors.
+- File monitoring: no backend, so a file is polled (GPollFileMonitor,
+  every 5 seconds) and a directory monitor is refused (G_IO_ERROR_FAILED,
+  "Unable to find default local file monitor type"), as upstream does
+  without a backend (not patched).
+  WebKit watches files only (FilePathWatcher on /etc/localtime,
+  FileMonitorGLib, the network cache's dump file).
+- g_unix_fd_query_path: G_FILE_ERROR_NOSYS (no way to ask a descriptor
+  its path).
+- Programs in PATH: g_file_test's G_FILE_TEST_IS_EXECUTABLE is
+  access(X_OK) for everyone. GLib asks root for an execute bit too;
+  getuid is 0 on TheTaaJ, and permission bits are kept but not enforced
+  (a file put on a disk is 0644), so g_find_program_in_path found
+  nothing.
+- Zone files: GTimeZone reads /share/zoneinfo, where TheTaaJ keeps them
+  (the C library's TZ reads the same), unless TZDIR names another place.
+- Spawning: TheTaaJ has no fork, so every g_spawn and GSubprocess goes
+  through posix_spawn: the program searched for in PATH as the fork
+  path's child searches it (each element in turn, relative ones from the
+  working directory, which is not itself searched), a relative path
+  taken from the working directory, the working directory by
+  posix_spawn_file_actions_addchdir, descriptors closed (when asked) up
+  to the highest target and then by addclosefrom_np, standard input
+  closed in the child unless it is to be inherited (the C library would
+  hand descriptor 0 on; the child then has its own console input, as
+  every TheTaaJ program not handed one, and needs no /dev/null), and a
+  child the caller does not reap reaped by a child watch on GLib's
+  worker context. That watch sets GLib's SIGCHLD handler while it lasts
+  (the fork path's double fork never did): a program with a SIGCHLD
+  handler of its own must not rely on it while GLib spawns.
+  G_SPAWN_STDIN_FROM_DEV_NULL gives the same closed standard input.
+  G_SPAWN_STDOUT_TO_DEV_NULL and G_SPAWN_STDERR_TO_DEV_NULL still open
+  /dev/null, as upstream does, and GLib aborts if the program's
+  namespace lacks it. WebKit's launcher asks for neither (only
+  Sandbox.cpp's bubblewrap probe in a container does). A child_setup
+  function is refused (G_SPAWN_ERROR_FAILED): it would need fork. A
+  working directory that cannot be entered gives G_SPAWN_ERROR_NOENT
+  or G_SPAWN_ERROR_NOTDIR (the posix_spawn error), not the fork path's
+  G_SPAWN_ERROR_CHDIR.
+- An upstream bug, fixed for every system: do_posix_spawn returned 0
+  (success, its pid never set) when a source descriptor could not be
+  duplicated, or a target was G_MAXINT. It returns the error now. For
+  upstream: report it.
+
+Not patched, and why:
+- GCredentials: GLib warns at build time that TheTaaJ has no support.
+  Only GDBus's authentication and GUnixCredentialsMessage use it, and
+  neither is used.
+- No XDG data directories are added: g_get_system_data_dirs gives
+  GLib's default (/usr/local/share, /usr/share) unless XDG_DATA_DIRS is
+  set; WebKit's four uses are listed in the design's follow-ups.
+
+The boot test (ports/glib/glib-test.c, `make glib64-test` and
+`make glib-aarch64-test`; the counts are the same on both machines):
+TheTaaJ's choices (records refused, no bus, no mounts, no modules, the
+built-in defaults, spawning); the functional list (main loop, a wake
+across threads, threads, GThreadPool, locks, GVariant with pinned
+bytes, GKeyFile, containers, GRegex, a GObject type with properties and
+a signal through the generic marshaller, GTask, GCancellable, GFile,
+sockets, GResolver through getaddrinfo); hostile input with pinned
+counts (GVariant in normal and fuzzed form and its text, GKeyFile,
+GMarkup, GRegex's catastrophic backtracking refused at PCRE2's match
+limit, GDateTime, UTF-8 and UTF-16, base64); then upstream's
+glib/tests and gobject/tests programs, each run by its absolute path
+with G_TEST_SRCDIR and G_TEST_BUILDDIR, each required to exit 0 with
+its pinned numbers of passed and skipped tests, with TMPDIR on the
+test disk (TaajFS keeps modes and links, which upstream's file tests
+look at; /tmp keeps neither). The paths TheTaaJ
+cannot run are skipped by name, each with its reason in glib-test.c
+(more than 63 threads, fork, a shell, a child signalling its parent,
+no user database, g_unix_fd_query_path, /dev/null's kind, the fork
+path's internal pipe, musl's iconv, glibc's strftime: 34 paths).
+thread-pool-slow, upstream's slow suite, is not run. On a failure the program's paths are run one by
+one and every failing one printed.
+
+On the host, the same release with the same patch and __TAAJ__, built
+with AddressSanitizer and UBSan, runs glib-test.c's own sections (all
+but the mount table and GIO's defaults, which are Linux's there): the
+pins were computed there and hold on TheTaaJ, but for one: GVariant
+texts with a subnormal double are refused by the host (glibc's strtod
+gives ERANGE) and accepted by TheTaaJ (its strtod gives ERANGE only for
+0 and infinity; C leaves it to the library).

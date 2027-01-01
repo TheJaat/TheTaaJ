@@ -7735,6 +7735,12 @@ $(eval $(call webkit-port,pcre2,,,testdata,programs,20))
 # refused in a program not given jit. Upstream's ffi_call tests, in one
 # program (testdata/ffi-calls), on the test disk.
 $(eval $(call webkit-port,libffi,,,testdata,programs,20))
+# GLib 2.90.3 (ports/glib): GLib, GObject, GIO and GModule, on PCRE2,
+# libffi and zlib; no D-Bus bus, no mount table, no DNS records and no
+# GIO modules on TheTaaJ (ports/glib/glib.patch). Upstream's glib/tests
+# and gobject/tests programs (built for TheTaaJ) with the files they
+# read (testdata/) on the test disk, run by the test program.
+$(eval $(call webkit-port,glib,pcre264 libffi64 zlib64,pcre2-aarch64 libffi-aarch64 zlib-aarch64,testdata,programs,120))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of
