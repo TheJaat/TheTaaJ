@@ -30,20 +30,11 @@ taaj::program!(main);
 
 const USAGE: &str = "usage: netfilter [drop FROM [tcp|udp|icmp] [PORT] | clear | loss PERCENT]";
 
-/// One rule, as `netfilter drop` takes it: "from 10.0.2.0/24 udp to port 53".
+/// One rule, as `netfilter drop` takes it: "from 10.0.2.0/24 udp to
+/// port 53" - the Settings app's Network page shows them so too
+/// (`net::page::rule`, settings-net-1).
 fn describe(rule: &FilterRule) -> String {
-    let mut text = if rule.prefix == 0 { String::from("from anywhere") } else { alloc::format!("from {}/{}", Ipv4(rule.address), rule.prefix) };
-    match rule.protocol {
-        0 => {}
-        1 => text.push_str(" icmp"),
-        6 => text.push_str(" tcp"),
-        17 => text.push_str(" udp"),
-        other => text.push_str(&alloc::format!(" protocol {other}")),
-    }
-    if rule.port != 0 {
-        text.push_str(&alloc::format!(" to port {}", rule.port));
-    }
-    text
+    net::page::rule(Ipv4(rule.address), rule.prefix, rule.protocol, rule.port)
 }
 
 /// `drop`'s words: FROM, then a protocol and a port, either or both.

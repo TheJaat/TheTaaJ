@@ -11,3 +11,12 @@ uses system
 # said "there is no sound card" and nothing was kept.
 uses audio
 uses settings from settings.change
+# Its Network page (settings-net-1): the network service to look at the
+# interfaces, addresses, routes and the filter's rules, as netinfo does;
+# "net.admin" to set an address by hand or DHCP's, as `route` does; and
+# the Wi-Fi station, as `wifi` does. Only an administrator's session has
+# net.admin and wlan (K108): in a user's session they are left out, as
+# everything the session lacks is, and the page is read-only.
+uses net
+uses net.admin
+uses wlan

@@ -35,6 +35,18 @@ impl NetError {
     }
 }
 
+/// Why `set_address` or `confirm_address` was refused, in their words
+/// (settings-net-1): their statuses mean other things than a socket's.
+pub fn address_refusal(error: NetError) -> &'static str {
+    match error {
+        NetError::Refused(net::NOT_ALLOWED) => "only an administrator can change the network (net.admin)",
+        NetError::Refused(net::BAD_REQUEST) => "the network service refused the setting (no such interface, or not an address a machine can have)",
+        NetError::Refused(net::IN_USE) => "a change is on trial there: keep it or go back first",
+        NetError::Refused(net::TIMED_OUT) => "the trial had ended: what was there before is back",
+        other => other.describe(),
+    }
+}
+
 /// Why a name has no address (`Net::resolve`, K31). In the order of how
 /// much each says: of two lookups' failures, the first in it is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -112,7 +124,7 @@ impl Drop for Net {
 
 const REPLY_MAX: usize = 1 + max(
     max(max(Info::SIZE + SHARDS_INFO, FILTER_MAX), INFO6_MAX),
-    max(max(net::HOSTS_ADDRESSES_MAX * 16, ::net::dns::NAME_MAX + 2), max(net::INTERFACES_MAX * net::Interface::SIZE, net::ROUTES_LINES_MAX * net::Route::SIZE)),
+    max(max(net::HOSTS_ADDRESSES_MAX * 16, ::net::dns::NAME_MAX + 2), max(max(net::INTERFACES_MAX * net::Interface::SIZE, net::ROUTES_LINES_MAX * net::Route::SIZE), net::INTERFACES_MAX * net::Addressing::SIZE)),
 );
 const INFO6_MAX: usize = 32 + net::INFO6_ADDRESSES_MAX * net::INFO6_ADDRESS;
 /// The most shards INFO's answer tells of (K203 step 3), after the Info:
@@ -394,6 +406,42 @@ impl Net {
         self.call(&request, None, 0, &mut reply).map(|_| ())
     }
 
+    /// How each interface has its address (settings-net-1), in
+    /// `interfaces`' order: by hand or DHCP's, a trial's seconds left,
+    /// its name server and its last lease.
+    pub fn addressing(&self) -> Result<alloc::vec::Vec<net::Addressing>, NetError> {
+        let mut reply = [0u8; REPLY_MAX];
+        let length = self.call(&[net::ADDRESSING], None, 0, &mut reply)?;
+        reply[1..1 + length].chunks(net::Addressing::SIZE).map(|bytes| net::Addressing::from_bytes(bytes).ok_or(NetError::Refused(net::BAD_REQUEST))).collect()
+    }
+
+    /// Interface `interface`'s address set by hand (`Some(manual)`) or
+    /// DHCP's again (None), on trial for `trial` seconds (0: for good).
+    /// Only for a program given "net.admin"; `address_refusal` says why
+    /// not. The service checks the setting again itself.
+    pub fn set_address(&self, interface: u8, manual: Option<::net::addressing::Manual>, trial: u16) -> Result<(), NetError> {
+        let mut request = [0u8; net::ADDRESS_SET_SIZE];
+        request[0] = net::ADDRESS_SET;
+        request[1] = interface;
+        request[2] = if manual.is_some() { net::ADDRESSING_MANUAL } else { net::ADDRESSING_DHCP };
+        if let Some(manual) = manual {
+            request[3..7].copy_from_slice(&manual.address.0);
+            request[7] = manual.prefix;
+            request[8..12].copy_from_slice(&manual.router.0);
+            request[12..16].copy_from_slice(&manual.name_server.0);
+        }
+        request[16..18].copy_from_slice(&trial.to_le_bytes());
+        let mut reply = [0u8; REPLY_MAX];
+        self.call(&request, None, 0, &mut reply).map(|_| ())
+    }
+
+    /// The trial on interface `interface` kept, or undone now. Only for
+    /// a program given "net.admin".
+    pub fn confirm_address(&self, interface: u8, keep: bool) -> Result<(), NetError> {
+        let mut reply = [0u8; REPLY_MAX];
+        self.call(&[net::ADDRESS_CONFIRM, interface, u8::from(keep)], None, 0, &mut reply).map(|_| ())
+    }
+
     /// The packet filter's rules (K56).
     pub fn filter(&self) -> Result<alloc::vec::Vec<net::FilterRule>, NetError> {
         let mut reply = [0u8; REPLY_MAX];
@@ -458,6 +506,27 @@ impl Net {
                 from.copy_from_slice(&reply[1..17]);
                 Ok(Pong { from: Ip::V6(Ipv6(from)), ttl: reply[17] })
             }
+            _ => Err(NetError::Refused(net::BAD_REQUEST)),
+        }
+    }
+
+    /// A ping to `to` sent, its answer not waited for (settings-net-1:
+    /// a window waits on it with its events): the channel it comes on,
+    /// read with `pong`. 56 bytes of data, as `ping`'s.
+    pub fn ping_start(&self, to: Ipv4, sequence: u16, wait: u32) -> Result<Handle, NetError> {
+        let (answer, theirs) = crate::channel_create().map_err(NetError::Unreachable)?;
+        if let Err(error) = crate::send(self.requests, &Ping { to: to.0, sequence, length: 56, wait }.to_bytes(), &[theirs]) {
+            let _ = (crate::close(answer), crate::close(theirs));
+            return Err(NetError::Unreachable(error));
+        }
+        Ok(answer)
+    }
+
+    /// `ping_start`'s answer, as it came: who answered, or why not.
+    pub fn pong(reply: &[u8]) -> Result<Pong, NetError> {
+        match reply {
+            [net::OK, a, b, c, d, ttl] => Ok(Pong { from: Ip::V4(Ipv4([*a, *b, *c, *d])), ttl: *ttl }),
+            [status, ..] if *status != net::OK => Err(NetError::Refused(*status)),
             _ => Err(NetError::Refused(net::BAD_REQUEST)),
         }
     }

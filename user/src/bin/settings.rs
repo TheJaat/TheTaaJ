@@ -239,6 +239,10 @@ macro_rules! log {
     }};
 }
 
+// The Network page (settings-net-1).
+#[path = "settings/network.rs"]
+mod network;
+
 /// The settings' labels' width: 15 characters of 12 pixels and a little
 /// ("Keyboard access", "Font: TrueType"). 170 cut "Keyboard access" to
 /// "Keyboard acces"; the Others row's nine buttons are still 26 wide.
@@ -279,6 +283,9 @@ enum Part {
     /// The Appearance page's transparency button: what a click asks
     /// for (the other of what is kept).
     Transparency(bool),
+    /// "Network" (settings-net-1), and a widget of its pages.
+    Network,
+    Net(network::Click),
 }
 
 /// The settings: a row each, "About this system", and the status line
@@ -331,10 +338,14 @@ fn settings(bounds: gfx::Rect, face: &Result<Option<Face>, &'static str>) -> (Fo
     what.push(Part::Wallpaper);
     widgets.push(Widget::Button(Button::new(places[2], b"Appearance")));
     what.push(Part::Appearance);
-    let places = row(parts[ROWS.len() + 4], &[Size::Fixed(LABEL), Size::Fill(1)], 8);
+    // "Network" (settings-net-1) beside "About this system": the rows
+    // stay as many, so the window fits the screens it fitted.
+    let places = row(parts[ROWS.len() + 4], &[Size::Fixed(LABEL), Size::Fill(2), Size::Fill(3)], 8);
     widgets.push(Widget::Label { rect: places[0], text: String::from("This system") });
     what.push(Part::Text);
-    widgets.push(Widget::Button(Button::new(places[1], b"About this system")));
+    widgets.push(Widget::Button(Button::new(places[1], b"Network")));
+    what.push(Part::Network);
+    widgets.push(Widget::Button(Button::new(places[2], b"About this system")));
     what.push(Part::About);
     widgets.push(Widget::Label { rect: parts[ROWS.len() + 5], text: String::from("Tab, Enter: from the keyboard") });
     what.push(Part::Text);
@@ -927,10 +938,14 @@ fn kept_text(value: (u8, bool), how: Kept) -> Option<String> {
 /// app-wait-1): a window message that makes no event, such as the
 /// screen reader turned on, no longer holds the answer back until the
 /// next event.
-fn next_or_answer(app: &mut App, keeping: &Keeping<(u8, bool)>, face: &Keeping<Face>) -> Option<AppEvent> {
+///
+/// `page`: what the Network page waits on (settings-net-1) - its
+/// answers, and when it next looks.
+fn next_or_answer(app: &mut App, keeping: &Keeping<(u8, bool)>, face: &Keeping<Face>, page: (Vec<Handle>, Option<u64>)) -> Option<AppEvent> {
     let out = [(keeping.answer, keeping.writes.due()), (face.answer, face.writes.due())];
-    let answers: Vec<Handle> = out.iter().filter_map(|&(answer, due)| due.and(answer)).collect();
-    let Some(due) = out.iter().filter_map(|&(answer, due)| answer.and(due)).min() else { return Some(app.next()) };
+    let mut answers: Vec<Handle> = out.iter().filter_map(|&(answer, due)| due.and(answer)).collect();
+    answers.extend(page.0);
+    let Some(due) = out.iter().filter_map(|&(answer, due)| answer.and(due)).chain(page.1).min() else { return Some(app.next()) };
     match app.next_or(&answers, Some(due)) {
         Next::Event(event) => Some(event),
         Next::Ready(_) | Next::Timeout => None,
@@ -1028,6 +1043,8 @@ fn main() -> i64 {
     let mut wall_now: Result<WallKept, &'static str> = Err("not read");
     let mut keeping = volume_keeping();
     let mut face_keeping = face_keeping();
+    // The Network page, while one of its views is shown (settings-net-1).
+    let mut network: Option<network::Page> = None;
     app.draw(&form);
     log!("window {} open, {}x{}", app.window.id(), WIDTH, app.bounds().height);
     loop {
@@ -1041,8 +1058,17 @@ fn main() -> i64 {
             }
             said_face_kept(&mut app, &mut form, face, how);
         }
-        let Some(event) = next_or_answer(&mut app, &keeping, &face_keeping) else { continue };
+        // The Network page's answers and looks (settings-net-1).
+        if let Some(page) = network.as_mut() {
+            if page.turn(&mut app, &mut form, &mut what) {
+                app.draw(&form);
+            }
+        }
+        let waits = network.as_ref().map_or((Vec::new(), None), network::Page::waits);
+        let Some(event) = next_or_answer(&mut app, &keeping, &face_keeping, waits) else { continue };
         let event = match event {
+            // The passphrase's keys are the page's own, never the field's.
+            AppEvent::Key(key) if network.as_mut().is_some_and(|page| page.key(key, &mut app, &mut form, &mut what)) => FormEvent::Redraw,
             AppEvent::Key(key) => {
                 let shift = app.shift;
                 form.key(key, shift)
@@ -1050,11 +1076,17 @@ fn main() -> i64 {
             AppEvent::Pointer { x, y, buttons } => form.pointer(x, y, buttons),
             AppEvent::Close | AppEvent::Escape => {
                 log!("closed");
+                if let Some(page) = network.take() {
+                    page.close();
+                }
                 drop(app);
                 finish_keeping(keeping, face_keeping);
                 return 0;
             }
             AppEvent::Gone => {
+                if let Some(page) = network.take() {
+                    page.close();
+                }
                 drop(app);
                 finish_keeping(keeping, face_keeping);
                 return 2;
@@ -1105,6 +1137,9 @@ fn main() -> i64 {
                     }
                     Part::Back => {
                         audio = None;
+                        if let Some(page) = network.take() {
+                            page.close();
+                        }
                         (form, what) = settings(app.bounds(), &face_now);
                         log!("back to the settings");
                     }
@@ -1278,7 +1313,31 @@ fn main() -> i64 {
                         }
                         app.say(&said);
                     }
+                    Part::Network => {
+                        let page = network.insert(network::Page::open());
+                        (form, what) = page.form(app.bounds());
+                        app.say(&page.opening());
+                    }
+                    Part::Net(click) => {
+                        if let Some(page) = network.as_mut() {
+                            page.click(click, &mut app, &mut form, &mut what);
+                        }
+                    }
                     Part::Text => {}
+                }
+                app.draw(&form);
+            }
+            // The Network page's lists and fields (settings-net-1).
+            FormEvent::Selected(index, at) | FormEvent::Activated(index, at) if matches!(what.get(index), Some(Part::Net(_))) => {
+                let activated = matches!(event, FormEvent::Activated(..));
+                if let (Some(page), Some(Part::Net(click))) = (network.as_mut(), what.get(index).copied()) {
+                    page.selected(click, at, activated, &mut app, &mut form, &mut what);
+                }
+                app.draw(&form);
+            }
+            FormEvent::Submitted(index) if matches!(what.get(index), Some(Part::Net(_))) => {
+                if let (Some(page), Some(Part::Net(click))) = (network.as_mut(), what.get(index).copied()) {
+                    page.click(click, &mut app, &mut form, &mut what);
                 }
                 app.draw(&form);
             }

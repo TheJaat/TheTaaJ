@@ -31,7 +31,11 @@ use crate::{println, Handle};
 /// - `keyring.kernels` (j102-reseal-1): seals the keyring's TPM copy to a
 ///   kernel of the caller's choosing - with `kernels`, which writes the
 ///   boot partition, an administrator's.
-pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels"];
+/// - `net.admin` and `wlan` (settings-net-1): the network's addresses,
+///   routes and filter; which Wi-Fi network the machine joins. Settings'
+///   Network page is read-only without them (K108: users see the system
+///   read-only); listed here so the assertions keep it so.
+pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels", "net.admin", "wlan"];
 
 /// Whether `name` is one of `names` - a const fn, for the assertions
 /// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.

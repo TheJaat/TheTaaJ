@@ -906,6 +906,40 @@ struct Service {
     hosts: Option<taaj::net::HostsFile>,
     /// Asked to end (RESTART, K59's test): after this turn.
     ending: bool,
+    /// Each interface's address by hand or DHCP's, its name server, its
+    /// last lease, and a trial's timer (settings-net-1: ADDRESS_SET).
+    addressing: net::addressing::Table<Before, CARDS_MAX>,
+    /// Interfaces whose address was made DHCP's again: DHCP to be asked,
+    /// at the loop's next turn (where the cards' frames are).
+    dhcp_due: [bool; CARDS_MAX],
+}
+
+/// What an interface had before a trial of another address
+/// (settings-net-1): put back by `put_back` if the trial is not kept.
+#[derive(Clone, Copy)]
+struct Before {
+    /// Its address and prefix, and the router its lease named.
+    config: Config,
+    /// The router an admin set (`route default`), if one was.
+    admin_gateway: Option<Ipv4>,
+    /// The machine's name server (the first interface's).
+    dns: Ipv4,
+}
+
+// The protocol's longest trial is the table's (settings-net-1).
+const _: () = assert!(protocol::TRIAL_MAX_SECONDS == net::addressing::TRIAL_MAX_SECONDS && protocol::INTERFACES_MAX == CARDS_MAX);
+// ADDRESSING's card: HOTPLUG's first is the USB adapter, its second the
+// Wi-Fi station.
+const _: () = assert!(HOTPLUGS == 2);
+
+/// ADDRESS_SET's and ADDRESS_CONFIRM's refusals, as statuses.
+fn addressing_status(refused: net::addressing::Refused) -> u8 {
+    match refused {
+        net::addressing::Refused::NotAllowed => protocol::NOT_ALLOWED,
+        net::addressing::Refused::Bad(_) => protocol::BAD_REQUEST,
+        net::addressing::Refused::Busy => protocol::IN_USE,
+        net::addressing::Refused::NoTrial => protocol::TIMED_OUT,
+    }
 }
 
 /// Socket `socket` left in the hold (K59): under its port, whether it is
@@ -1423,7 +1457,11 @@ impl Service {
         let stack = self.stack.next_timer().map(|ms| ms.div_ceil(MS_PER_TICK));
         let pings = self.pings.iter().flatten().map(|ping| ping.deadline).min();
         let time = self.time.map(|query| query.deadline).or(self.time_keep.map(|keep| keep.next));
-        stack.into_iter().chain(pings).chain(time).chain([self.link_look]).min().unwrap_or(u64::MAX)
+        // A trial's end (settings-net-1), in the table's milliseconds; and
+        // DHCP to ask at once.
+        let trial = self.addressing.next_end().map(|ms| ms.div_ceil(MS_PER_TICK));
+        let dhcp = self.dhcp_due.contains(&true).then_some(0);
+        stack.into_iter().chain(pings).chain(time).chain(trial).chain(dhcp).chain([self.link_look]).min().unwrap_or(u64::MAX)
     }
 
     /// Each card's link, looked at once a second (K32): said when it
@@ -1452,6 +1490,12 @@ impl Service {
                 println!("[net] the link is down{which}: nothing reaches the network until it is back");
                 continue;
             }
+            // An address set by hand (settings-net-1) is the admin's: no
+            // lease in its place.
+            if self.addressing.manual(on) {
+                println!("[net] the link is back{which}: its address is set by hand, no DHCP asked");
+                continue;
+            }
             println!("[net] the link is back{which}: asking DHCP again");
             let config = self.stack.interfaces()[on];
             let Some(listened) = frames[on].as_mut() else { continue };
@@ -1461,12 +1505,115 @@ impl Service {
                     if let Some(dns) = lease.dns.filter(|_| on == 0) {
                         self.dns = dns;
                     }
+                    self.addressing.leased(on, net::addressing::Lease { server: lease.server, seconds: lease.seconds }, lease.dns);
                     println!("[net] this machine is {}/{} again{which}, from {}, for {} s", lease.address, lease.prefix, lease.server, lease.seconds);
                     if self.stack.gateway_origin(on) == RouteOrigin::Admin {
                         println!("[net] the router an admin set, {}, is kept over the lease's ({})", self.stack.interfaces()[on].gateway, lease.router.unwrap_or(Ipv4::NONE));
                     }
                 }
                 None => println!("[net] no DHCP server answered: still {}/{}", config.address, config.prefix),
+            }
+        }
+    }
+
+    /// What interface `on` has now (settings-net-1), to put back if a
+    /// trial of another address is not kept. (An interface there is not:
+    /// the first's, never used - `set` refuses it.)
+    fn before(&self, on: usize) -> Before {
+        let interfaces = self.stack.interfaces();
+        let config = interfaces.get(on).copied().unwrap_or(Config { mac: [0; 6], address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE });
+        let admin_gateway = (self.stack.gateway_origin(on) == RouteOrigin::Admin).then_some(config.gateway);
+        Before { config: Config { gateway: self.stack.learned_gateway(on), ..config }, admin_gateway, dns: self.dns }
+    }
+
+    /// Interface `on`'s address set by hand: an admin's `route default`
+    /// let go - the router set here is the admin's choice now.
+    /// Connections from the old address end by themselves.
+    fn set_by_hand(&mut self, on: usize, manual: net::addressing::Manual) {
+        let mac = self.stack.interfaces()[on].mac;
+        let _ = self.stack.forget_gateway(on);
+        self.stack.set_interface(on, Config { mac, address: manual.address, prefix: manual.prefix, gateway: manual.router });
+        self.dhcp_due[on] = false;
+        if on == 0 {
+            self.dns = manual.name_server;
+        }
+    }
+
+    /// What interface `on` had before a trial, put back: its address,
+    /// its lease's router and an admin's, the name server.
+    fn put_back(&mut self, on: usize, before: Before) {
+        let _ = self.stack.forget_gateway(on);
+        self.stack.set_interface(on, before.config);
+        if let Some(gateway) = before.admin_gateway {
+            let _ = self.stack.set_gateway(on, gateway);
+        }
+        self.dhcp_due[on] = false;
+        if on == 0 {
+            self.dns = before.dns;
+        }
+    }
+
+    /// Interface `on`'s card gone, or another (or the same) in its
+    /// place: nothing of what was set by hand kept - nor the machine's
+    /// name server (the first interface's, on a machine whose network is
+    /// the hot card alone): set by hand or a lease's, it was the gone
+    /// card's network's. A new lease names the next.
+    fn forget_addressing(&mut self, on: usize) {
+        if on == 0 {
+            self.dns = Ipv4::NONE;
+        }
+        self.addressing.forget(on);
+        self.dhcp_due[on] = false;
+    }
+
+    /// After a trial undone (run out, or "undo"), back to DHCP's: DHCP is
+    /// asked again. Its lease was not renewed while the trial ran, and the
+    /// link may have gone and come back on another network meanwhile -
+    /// `link` and `hot_dhcp` ask nothing for an interface set by hand.
+    /// Until it answers the old lease's address stands, so nothing is cut.
+    fn undone(&mut self, on: usize, before: Before, why: &str) {
+        self.put_back(on, before);
+        let manual = self.addressing.manual(on);
+        println!("[net] interface {on}'s new address {why}: back to {}/{} ({})", before.config.address, before.config.prefix, if manual { "by hand" } else { "DHCP's" });
+        if !manual {
+            self.dhcp_due[on] = true;
+        }
+    }
+
+    /// Trials that ran out unconfirmed, undone; and DHCP asked for
+    /// interfaces made DHCP's again (settings-net-1).
+    fn addressing_tick(&mut self, card: &Cards, frames: &mut alloc::vec::Vec<Option<Frames>>, now: u64) {
+        while let Some((on, before)) = self.addressing.due(now * MS_PER_TICK) {
+            self.undone(on, before, "was not kept in time");
+        }
+        for on in 0..CARDS_MAX {
+            if !core::mem::take(&mut self.dhcp_due[on]) || on >= self.stack.interfaces().len() {
+                continue;
+            }
+            // A link down asks when it comes back (`link`, `hot_changed`);
+            // a card that comes and goes asks as it does.
+            if !self.link_up[on] {
+                println!("[net] interface {on}'s link is down: DHCP asked when it is back");
+                continue;
+            }
+            if let Some(which) = self.hot_slots.iter().position(|slot| *slot == Some(on)) {
+                self.hot_dhcp(which, on, card, frames);
+                continue;
+            }
+            let config = self.stack.interfaces()[on];
+            let Some(listened) = frames.get_mut(on).and_then(Option::as_mut) else { continue };
+            match self.ask_dhcp(card, on, listened) {
+                Some(lease) => {
+                    self.stack.set_interface(on, Config { mac: config.mac, address: lease.address, prefix: lease.prefix, gateway: lease.router.unwrap_or(Ipv4::NONE) });
+                    // As `link` and `hot_dhcp`: a lease naming none leaves
+                    // the name server as it was.
+                    if let Some(dns) = lease.dns.filter(|_| on == 0) {
+                        self.dns = dns;
+                    }
+                    self.addressing.leased(on, net::addressing::Lease { server: lease.server, seconds: lease.seconds }, lease.dns);
+                    println!("[net] interface {on} is {}/{} from DHCP again, from {}, for {} s", lease.address, lease.prefix, lease.server, lease.seconds);
+                }
+                None => println!("[net] no DHCP server answered on interface {on}: still {}/{}", config.address, config.prefix),
             }
         }
     }
@@ -1500,6 +1647,9 @@ impl Service {
                         card.set_sends(on, alloc::vec::Vec::new());
                         self.shared.hand_receives(on, alloc::vec::Vec::new());
                         self.stack.reset_interface(on, empty([0; 6]));
+                        // Nothing of the old card's kept: nor its address
+                        // set by hand, nor a trial (settings-net-1).
+                        self.forget_addressing(on);
                         self.groups_told = None;
                         println!("[net] the {what} has gone: its interface dropped");
                     }
@@ -1526,6 +1676,9 @@ impl Service {
             },
         };
         self.stack.reset_interface(on, empty(mac));
+        // The same adapter plugged in again too: what was set by hand for
+        // it is not kept (settings-net-1's Not done).
+        self.forget_addressing(on);
         let mut cards = card.lock();
         if on == cards.len() {
             cards.push(Nic::new(driver));
@@ -1568,6 +1721,11 @@ impl Service {
     /// address, network and router if a server answers.
     fn hot_dhcp(&mut self, which: usize, on: usize, card: &Cards, frames: &mut alloc::vec::Vec<Option<Frames>>) {
         let what = HOTPLUG[which].1;
+        // An address set by hand (settings-net-1): kept, no DHCP asked.
+        if self.addressing.manual(on) {
+            println!("[net] the {what}'s address is set by hand: no DHCP asked");
+            return;
+        }
         let Some(listened) = frames.get_mut(on).and_then(Option::as_mut) else { return };
         let mac = self.stack.interfaces()[on].mac;
         match self.ask_dhcp(card, on, listened) {
@@ -1577,6 +1735,7 @@ impl Service {
                 if let Some(dns) = lease.dns.filter(|_| on == 0) {
                     self.dns = dns;
                 }
+                self.addressing.leased(on, net::addressing::Lease { server: lease.server, seconds: lease.seconds }, lease.dns);
                 println!(
                     "[net] the {what} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} is {}/{}, from {}, for {} s, with its router at {}",
                     mac[0],
@@ -2744,6 +2903,86 @@ impl Service {
                 };
                 answer(reply, &[status]);
             }
+            // An interface's address by hand or DHCP's, maybe on trial
+            // (settings-net-1): `net::addressing` decides, here it is done.
+            (&[protocol::ADDRESS_SET, on, mode, a, b, c, d, prefix, e, f, g, h, i, j, k, l, low, high], &[reply]) => {
+                let on = usize::from(on);
+                let trial = u16::from_le_bytes([low, high]);
+                let wanted = match mode {
+                    protocol::ADDRESSING_DHCP => Some(net::addressing::Wanted::Dhcp),
+                    protocol::ADDRESSING_MANUAL => Some(net::addressing::Wanted::Manual(net::addressing::Manual { address: Ipv4([a, b, c, d]), prefix, router: Ipv4([e, f, g, h]), name_server: Ipv4([i, j, k, l]) })),
+                    _ => None,
+                };
+                let status = match wanted {
+                    // The right first, before anything is looked at.
+                    _ if !admin => protocol::NOT_ALLOWED,
+                    None => protocol::BAD_REQUEST,
+                    Some(wanted) => match self.addressing.set(admin, on, self.stack.interfaces().len(), wanted, trial, now * MS_PER_TICK, self.before(on)) {
+                        Ok(()) => {
+                            let on_trial = if trial > 0 { alloc::format!(", on trial for {trial} s") } else { alloc::string::String::new() };
+                            match wanted {
+                                net::addressing::Wanted::Manual(manual) => {
+                                    self.set_by_hand(on, manual);
+                                    println!("[net] interface {on} is {}/{} by hand, router {}, name server {}{on_trial}", manual.address, manual.prefix, manual.router, manual.name_server);
+                                }
+                                net::addressing::Wanted::Dhcp => {
+                                    // An admin's `route default` let go too:
+                                    // the lease's router is the one now (a
+                                    // lease on another network would leave
+                                    // it unreachable). A trial puts it back.
+                                    let _ = self.stack.forget_gateway(on);
+                                    self.dhcp_due[on] = true;
+                                    println!("[net] interface {on}'s address is DHCP's again: asking{on_trial}");
+                                }
+                            }
+                            protocol::OK
+                        }
+                        Err(refused) => addressing_status(refused),
+                    },
+                };
+                answer(reply, &[status]);
+            }
+            (&[protocol::ADDRESS_CONFIRM, on, keep], &[reply]) => {
+                let on = usize::from(on);
+                // A trial whose end has passed is not kept (TIMED_OUT),
+                // though not undone yet: `addressing_tick` undoes it at
+                // the loop's next turn, at once (`next_timer`).
+                // keep is 1 or 0; anything else is no answer to act on -
+                // refused before the trial is touched (the right first).
+                let asked = match keep {
+                    0 | 1 => self.addressing.confirm(admin, on, self.stack.interfaces().len(), keep == 1, now * MS_PER_TICK),
+                    _ if !admin => Err(net::addressing::Refused::NotAllowed),
+                    _ => Err(net::addressing::Refused::Bad(None)),
+                };
+                let status = match asked {
+                    Ok(None) => {
+                        println!("[net] interface {on}'s new address kept");
+                        protocol::OK
+                    }
+                    Ok(Some(before)) => {
+                        self.undone(on, before, "undone");
+                        protocol::OK
+                    }
+                    Err(refused) => addressing_status(refused),
+                };
+                answer(reply, &[status]);
+            }
+            ([protocol::ADDRESSING], &[reply]) => {
+                let mut message = alloc::vec![protocol::OK];
+                for on in 0..self.stack.interfaces().len() {
+                    let said = self.addressing.describe(on, now * MS_PER_TICK);
+                    let (lease_server, lease_seconds) = said.lease.map_or(([0; 4], 0), |lease| (lease.server.0, lease.seconds));
+                    let mode = if said.manual { protocol::ADDRESSING_MANUAL } else { protocol::ADDRESSING_DHCP };
+                    // HOTPLUG's order: the USB adapter, the Wi-Fi station.
+                    let card = match self.hot_slots.iter().position(|slot| *slot == Some(on)) {
+                        Some(0) => protocol::CARD_USB,
+                        Some(_) => protocol::CARD_WIFI,
+                        None => protocol::CARD_FIXED,
+                    };
+                    message.extend_from_slice(&protocol::Addressing { mode, card, trial_left: said.trial_left, name_server: said.name_server.0, lease_server, lease_seconds }.to_bytes());
+                }
+                answer(reply, &message);
+            }
             ([protocol::INFO6], &[reply]) => {
                 let mut message = [0u8; 1 + 32 + protocol::INFO6_ADDRESSES_MAX * protocol::INFO6_ADDRESS];
                 message[0] = protocol::OK;
@@ -3005,6 +3244,8 @@ fn main() -> i64 {
         hot_slots: [None; HOTPLUGS],
         hosts: None,
         ending: false,
+        addressing: net::addressing::Table::default(),
+        dhcp_due: [false; CARDS_MAX],
     };
 
     service.stack.seed(secret);
@@ -3038,6 +3279,9 @@ fn main() -> i64 {
         };
         service.stack.set_config(Config { mac, address, prefix, gateway });
         service.dns = lease.and_then(|lease| lease.dns).unwrap_or(Ipv4::NONE);
+        if let Some(lease) = lease {
+            service.addressing.leased(0, net::addressing::Lease { server: lease.server, seconds: lease.seconds }, lease.dns);
+        }
         // The network's time server, if DHCP named one (K156): the clock set
         // from it now.
         if let Some(server) = lease.and_then(|lease| lease.ntp) {
@@ -3089,6 +3333,7 @@ fn main() -> i64 {
             frames.push(Some(listened));
             if let Some(lease) = lease {
                 service.stack.set_interface(on, Config { mac: info.address, address: lease.address, prefix: lease.prefix, gateway: lease.router.unwrap_or(Ipv4::NONE) });
+                service.addressing.leased(on, net::addressing::Lease { server: lease.server, seconds: lease.seconds }, lease.dns);
             }
             let config = service.stack.interfaces()[on];
             let mac = info.address;
@@ -3182,6 +3427,7 @@ fn main() -> i64 {
     loop {
         let now = taaj::ticks();
         service.link(card, &mut frames, now);
+        service.addressing_tick(card, &mut frames, now);
         service.tick(card, now);
         service.sync6(card);
         service.time_tick(card, now);

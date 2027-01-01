@@ -36,6 +36,9 @@ pub const OP_ROUTES: u8 = 19;
 pub const OP_ROUTE_ADD: u8 = 20;
 pub const OP_ROUTE_REMOVE: u8 = 21;
 pub const OP_GATEWAY_SET: u8 = 22;
+pub const OP_ADDRESS_SET: u8 = 32;
+pub const OP_ADDRESS_CONFIRM: u8 = 33;
+pub const OP_ADDRESSING: u8 = 34;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -964,6 +967,116 @@ impl GatewaySet {
     }
 }
 
+/// net.admin's (settings-net-1): interface `interface`'s IPv4 from now on - set by hand (`mode` 1: `address`/`prefix`, the router `gateway` and the name server `dns`, 0.0.0.0 for none; the prefix 1 to 30, checked as net::addressing::Manual::check does) or DHCP's again (`mode` 0, the rest ignored: DHCP asked). A set address is kept over the link's coming back and a Wi-Fi network's joining: DHCP is not asked for it. With `trial` 1 to TRIAL_MAX_SECONDS (300), what was there before is put back by the service itself when the trial ends unless AddressConfirm keeps it - so a setting that cuts the machine off its network comes undone whoever asked; 0: for good at once. Answered Status: OK, NOT_ALLOWED, BAD_REQUEST (no such interface, a setting no machine can have, a trial too long), IN_USE (a trial is running on it). Not kept across a restart of the service or a boot.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddressSet {
+    pub interface: u8,
+    pub mode: u8,
+    pub address: u32,
+    pub prefix: u8,
+    pub gateway: u32,
+    pub dns: u32,
+    pub trial: u16,
+}
+
+impl AddressSet {
+    pub const OP: u8 = 32;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.interface)?;
+        put_u8(out, &mut at, self.mode)?;
+        put_u32(out, &mut at, self.address)?;
+        put_u8(out, &mut at, self.prefix)?;
+        put_u32(out, &mut at, self.gateway)?;
+        put_u32(out, &mut at, self.dns)?;
+        put_u16(out, &mut at, self.trial)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let interface = get_u8(message, &mut at)?;
+        let mode = get_u8(message, &mut at)?;
+        let address = get_u32(message, &mut at)?;
+        let prefix = get_u8(message, &mut at)?;
+        let gateway = get_u32(message, &mut at)?;
+        let dns = get_u32(message, &mut at)?;
+        let trial = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(AddressSet { interface, mode, address, prefix, gateway, dns, trial })
+    }
+}
+
+/// net.admin's (settings-net-1): the trial on interface `interface` kept (`keep` 1) or undone now (0). Undone, what was there is put back whole: a `route default` set on the interface while the trial ran goes with it. Answered Status: OK, NOT_ALLOWED, BAD_REQUEST (no such interface, `keep` not 0 or 1), TIMED_OUT (no trial is running: it ran out and what was there before is back, or there never was one).
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddressConfirm {
+    pub interface: u8,
+    pub keep: u8,
+}
+
+impl AddressConfirm {
+    pub const OP: u8 = 33;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.interface)?;
+        put_u8(out, &mut at, self.keep)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let interface = get_u8(message, &mut at)?;
+        let keep = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(AddressConfirm { interface, keep })
+    }
+}
+
+/// How each interface has its address (settings-net-1): answered AddressingDescribed.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Addressing;
+
+impl Addressing {
+    pub const OP: u8 = 34;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Addressing)
+    }
+}
+
 /// What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED, 11 NO_SUCH_ROUTE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
@@ -1316,6 +1429,33 @@ impl<'a> InterfacesDescribed<'a> {
         let status = get_u8(message, &mut at)?;
         let interfaces = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(InterfacesDescribed { status, interfaces })
+    }
+}
+
+/// What Addressing is answered: OK, then abi::net::Addressing::SIZE (16) bytes each, in Interfaces' order - the mode (0 DHCP, 1 by hand), the card (0 one found at start, 1 a USB adapter, 2 the Wi-Fi station), the seconds left of a trial (u16, 0 none), the name server (4: set by hand, or the lease's), and the last lease's server (4) and length in seconds (u32) - the lease's two all zeros when set by hand or none was had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddressingDescribed<'a> {
+    pub status: u8,
+    pub interfaces: &'a [u8],
+}
+
+impl<'a> AddressingDescribed<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_bytes(out, &mut at, self.interfaces)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let interfaces = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(AddressingDescribed { status, interfaces })
     }
 }
 
@@ -1961,6 +2101,9 @@ pub enum Request<'a> {
     RouteAdd(RouteAdd),
     RouteRemove(RouteRemove),
     GatewaySet(GatewaySet),
+    AddressSet(AddressSet),
+    AddressConfirm(AddressConfirm),
+    Addressing(Addressing),
 }
 
 impl<'a> Request<'a> {
@@ -1996,6 +2139,9 @@ impl<'a> Request<'a> {
             RouteAdd::OP => RouteAdd::decode(message).map(Request::RouteAdd),
             RouteRemove::OP => RouteRemove::decode(message).map(Request::RouteRemove),
             GatewaySet::OP => GatewaySet::decode(message).map(Request::GatewaySet),
+            AddressSet::OP => AddressSet::decode(message).map(Request::AddressSet),
+            AddressConfirm::OP => AddressConfirm::decode(message).map(Request::AddressConfirm),
+            Addressing::OP => Addressing::decode(message).map(Request::Addressing),
             _ => None,
         }
     }
@@ -2151,6 +2297,21 @@ mod written_tests {
         assert_eq!(GatewaySet::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::GatewaySet(sent)));
         assert_eq!(GatewaySet::decode(&out[..n + 1]), None);
+        let sent = AddressSet { interface: 7, mode: 7, address: 0x1234_5678, prefix: 7, gateway: 0x1234_5678, dns: 0x1234_5678, trial: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(AddressSet::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::AddressSet(sent)));
+        assert_eq!(AddressSet::decode(&out[..n + 1]), None);
+        let sent = AddressConfirm { interface: 7, keep: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(AddressConfirm::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::AddressConfirm(sent)));
+        assert_eq!(AddressConfirm::decode(&out[..n + 1]), None);
+        let sent = Addressing;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Addressing::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Addressing(sent)));
+        assert_eq!(Addressing::decode(&out[..n + 1]), None);
         let sent = Status { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Status::decode(&out[..n]), Some(sent));
@@ -2187,6 +2348,9 @@ mod written_tests {
         let sent = InterfacesDescribed { status: 7, interfaces: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(InterfacesDescribed::decode(&out[..n]), Some(sent));
+        let sent = AddressingDescribed { status: 7, interfaces: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(AddressingDescribed::decode(&out[..n]), Some(sent));
         let sent = RoutesDescribed { status: 7, routes: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(RoutesDescribed::decode(&out[..n]), Some(sent));

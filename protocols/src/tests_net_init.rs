@@ -334,3 +334,37 @@ fn the_route_requests_and_answers_are_abi_nets_own() {
     assert_eq!(hand::Interface::from_bytes(&card.to_bytes()[1..]), None);
     assert_eq!(hand::describe(hand::NO_SUCH_ROUTE), "no route is set for that network");
 }
+
+#[test]
+fn the_address_requests_and_answer_are_abi_nets_own() {
+    use abi::net as hand;
+    assert_eq!((net::OP_ADDRESS_SET, net::OP_ADDRESS_CONFIRM, net::OP_ADDRESSING), (hand::ADDRESS_SET, hand::ADDRESS_CONFIRM, hand::ADDRESSING));
+    // Net::set_address's bytes (user/src/net.rs): interface, mode, the
+    // address, prefix, router and name server, the trial's seconds.
+    let set = net::AddressSet { interface: 1, mode: hand::ADDRESSING_MANUAL, address: address([10, 0, 2, 50]), prefix: 24, gateway: address([10, 0, 2, 2]), dns: address([10, 0, 2, 3]), trial: 20 };
+    let bytes = written(|out| set.encode(out));
+    assert_eq!(bytes, [hand::ADDRESS_SET, 1, 1, 10, 0, 2, 50, 24, 10, 0, 2, 2, 10, 0, 2, 3, 20, 0]);
+    assert_eq!(bytes.len(), hand::ADDRESS_SET_SIZE);
+    let dhcp = net::AddressSet { interface: 0, mode: hand::ADDRESSING_DHCP, address: 0, prefix: 0, gateway: 0, dns: 0, trial: hand::TRIAL_MAX_SECONDS };
+    assert_eq!(written(|out| dhcp.encode(out)), [hand::ADDRESS_SET, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 44, 1]);
+    assert_eq!(written(|out| net::AddressConfirm { interface: 2, keep: 1 }.encode(out)), [hand::ADDRESS_CONFIRM, 2, 1]);
+    assert_eq!(written(|out| net::Addressing.encode(out)), [hand::ADDRESSING]);
+    // The answer: OK, then abi::net's records.
+    let one = hand::Addressing { mode: hand::ADDRESSING_DHCP, card: hand::CARD_FIXED, trial_left: 0, name_server: [10, 0, 2, 3], lease_server: [10, 0, 2, 2], lease_seconds: 86400 };
+    let two = hand::Addressing { mode: hand::ADDRESSING_MANUAL, card: hand::CARD_WIFI, trial_left: 17, name_server: [0; 4], lease_server: [0; 4], lease_seconds: 0 };
+    let mut message = std::vec![hand::OK];
+    message.extend_from_slice(&one.to_bytes());
+    message.extend_from_slice(&two.to_bytes());
+    let described = net::AddressingDescribed::decode(&message).unwrap();
+    assert_eq!(described.interfaces.len(), 2 * hand::Addressing::SIZE);
+    assert_eq!(hand::Addressing::from_bytes(&described.interfaces[..hand::Addressing::SIZE]), Some(one));
+    assert_eq!(hand::Addressing::from_bytes(&described.interfaces[hand::Addressing::SIZE..]), Some(two));
+    // Not one: a mode unknown, a record cut short.
+    let mut bad = two.to_bytes();
+    bad[0] = 2;
+    assert_eq!(hand::Addressing::from_bytes(&bad), None);
+    let mut bad = two.to_bytes();
+    bad[1] = 3;
+    assert_eq!(hand::Addressing::from_bytes(&bad), None);
+    assert_eq!(hand::Addressing::from_bytes(&two.to_bytes()[1..]), None);
+}

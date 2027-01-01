@@ -5755,6 +5755,20 @@ wifi64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/wifi-test.sh $(ISO64_DIR) $(WIFI64_LOG).disk $(WIFI64_LOG)
 	@echo "wifi64-test passed"
 
+# The Settings app's Network page (settings-net-1), from the keyboard,
+# on a wired card and the simulated Wi-Fi radio (`wifisim`): the
+# interfaces as netinfo shows them; an address set by hand on trial, put
+# back by the network service when not kept, then kept; a scan, a join
+# with the passphrase typed in the page, kept and forgotten; the
+# firewall's rules; netinfo refused a change (only "net"), route's
+# `address 0 dhcp` (kernel64/scripts/settings-net-test.sh).
+SETTINGSNET64_LOG = $(BUILD_DIR)/settingsnet64.log
+.PHONY: settingsnet64-test
+settingsnet64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SETTINGSNET64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/settings-net-test.sh $(ISO64_DIR) $(SETTINGSNET64_LOG).disk $(SETTINGSNET64_LOG)
+	@echo "settingsnet64-test passed"
+
 # Bluetooth LE keyboards end to end without a radio (bt-sim-1): the
 # kernel's `btsim` word starts btsim, a simulated radio with two LE
 # keyboards, in usbbt's place. `bt pair` with the passkey the keyboard
@@ -11599,6 +11613,7 @@ TEST64_PARTS = \
 	ehci64-test \
 	net-usb64-test \
 	bt-sim64-test \
+	settingsnet64-test \
 	manydev64-test \
 	inithang64-test \
 	stick64-test \
