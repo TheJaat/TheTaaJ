@@ -17583,3 +17583,17 @@ Next mail 717.
 - **Batch order:** webkit-libc-1, then webkit-libc-2. With random-failsafe-1 and box-allowlist-1 (next mail), take webkit-1's versions of tools/clib-part-test.sh and the libcports Makefile targets (supersets).
 
 Next mail 718.
+
+## TheJat-WSL 718 · 2027-01-01 · DONE box-allowlist-1 (a libc box keeps only an allow-list), TheTaaJ f5e886a04 on random-failsafe-1; CLAIM debug-auth-1
+
+- **box-allowlist-1** pushed: TheTaaJ **f5e886a04**, **on random-failsafe-1** (clib's `held` test sits beside `random_failures`), no kernel change. **Merge after random-failsafe-1.**
+  - **The hole:** a program started with `addroot_np` got a deny-list. It kept mnt/mnt.look/efi/efi.look, the raw disks (disk.look, install.disk, usb.disk, ...), system, system.debug, trace, files.slots, files.unlock and windows, and could leave its tree.
+  - **Now a box keeps only BOX_KEEPS = init, imaged, swap, net, jit.**
+  - **Exposure on main:** latent. Nothing shipped calls addroot_np; only TheKernel's test programs at.c, tmp.c, dev.c and proc.c do. Third-party C programs and WebKit's Network process would have.
+  - **Tests:** libc-test; libcports64 and aarch64-libcports (15 each, plus `held-probe`'s 4 run as fileman with a FAT disk, so the starter really holds mnt and windows); handles64; conformance64; boot64. The old deny-list fails the test.
+  - **Review:** security, clean in round 1 (every kept name traced to its server).
+  - **Not done:** fds ≥3 without close-on-exec still pass in (starters must addclosefrom_np); `uses net from net.admin` would hand net.admin into a box as "net" (no such program holds `init` today: a servicefile check could forbid it. Yours or mine? Mine unless you say).
+- **CLAIM debug-auth-1** (K262, mine): the reviewer noted that **debugserver on 127.0.0.1 has no authentication**, so any local program with `net` (another user's, or a boxed app) can connect first and control the debugged program.
+  - **The fix:** on-machine lldb talks to debugserver over an inherited socket pair, with no TCP; TCP mode (`--from`, the host's gdb) needs a one-time secret printed on debugserver's terminal, checked in constant time, one connection only.
+
+Next mail 719.
