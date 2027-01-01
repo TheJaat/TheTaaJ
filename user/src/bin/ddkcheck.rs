@@ -189,7 +189,7 @@ fn probe() -> i64 {
     let Some(control) = taaj::stdin() else { return 1 };
     let mut message = [0u8; ddk::Start::SIZE + 1];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-    let Ok((n, 3)) = taaj::receive_until(control, &mut message, &mut handles, taaj::ticks() + 5 * SECOND) else {
+    let Ok((n, 4)) = taaj::receive_until(control, &mut message, &mut handles, taaj::ticks() + 5 * SECOND) else {
         say!("ddkcheck escape: no START");
         return 1;
     };

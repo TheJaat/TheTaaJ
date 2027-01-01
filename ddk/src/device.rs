@@ -33,7 +33,7 @@ pub mod kinds {
 /// The lie the harness asked for (abi::ddk::LIES_*), for this process.
 static LIES: AtomicU8 = AtomicU8::new(ddk::LIES_NONE);
 
-/// The manager's channel (standard input), for the pings answered while
+/// The manager's channel (START's fourth handle), for the pings answered while
 /// the driver waits for its device too (`Interrupt::wait`).
 static CONTROL: AtomicU64 = AtomicU64::new(0);
 
@@ -104,14 +104,16 @@ impl Device {
     /// The START message, read from standard input (within 5 s of the
     /// start). Err says why not - the driver should say it and exit 1.
     pub fn take() -> Result<Device, &'static str> {
-        let control = taaj::stdin().ok_or("no standard input: not started by drivers")?;
-        CONTROL.store(control, Ordering::Relaxed);
+        let input = taaj::stdin().ok_or("no standard input: not started by drivers")?;
         let mut message = [0u8; ddk::Start::SIZE + 1];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let deadline = taaj::ticks() + 5 * abi::TICKS_PER_SECOND;
-        let (n, count) = taaj::receive_until(control, &mut message, &mut handles, deadline).map_err(|_| "no START message")?;
+        let (n, count) = taaj::receive_until(input, &mut message, &mut handles, deadline).map_err(|_| "no START message")?;
+        // Standard input is done with: it came with RECEIVE only, so the
+        // pings go on a channel of their own, START's fourth handle.
+        let _ = taaj::close(input);
         let start = ddk::Start::from_bytes(&message[..n]);
-        let (Some(start), 3) = (start, count) else {
+        let (Some(start), 4) = (start, count) else {
             for &handle in &handles[..count] {
                 let _ = taaj::close(handle);
             }
@@ -121,7 +123,8 @@ impl Device {
             return Err("a START of another DDK version");
         }
         LIES.store(start.lies, Ordering::Relaxed);
-        let (device, memory, requests) = (handles[0], handles[1], handles[2]);
+        let (device, memory, requests, control) = (handles[0], handles[1], handles[2], handles[3]);
+        CONTROL.store(control, Ordering::Relaxed);
         let size = taaj::memory_size(memory).map_err(|_| "its DMA memory is not memory")?.min(start.info.dma_size);
         let base = taaj::memory_map(memory, true).map_err(|_| "its DMA memory cannot be mapped")?;
         Ok(Device {

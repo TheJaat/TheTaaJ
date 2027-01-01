@@ -432,6 +432,17 @@ impl Manager {
             slot.start_at = Some(taaj::ticks() + SECOND);
             return;
         };
+        // The pings' channel, its end sent in START: standard input comes
+        // to a program with RECEIVE only (init), so a PONG on it never
+        // went (ddk-1's first full harness runs: every driver waiting out
+        // its device was stopped as hung), and an end cannot travel
+        // through its own channel.
+        let Ok((pinged, pinged_theirs)) = taaj::channel_create() else {
+            let _ = taaj::close(control);
+            let _ = taaj::close(input);
+            slot.start_at = Some(taaj::ticks() + SECOND);
+            return;
+        };
         // The probe gets a requests end of its own: it must not take
         // clients' requests.
         let probe_requests = if slot.escape { taaj::channel_create().ok() } else { None };
@@ -443,26 +454,23 @@ impl Manager {
             taaj::duplicate(slot.device, READ | TRANSFER),
             taaj::duplicate(memory, READ | WRITE | TRANSFER),
             taaj::duplicate(requests_end, RECEIVE | TRANSFER),
+            Ok(pinged_theirs),
         ];
         if let Some((tx, rx)) = probe_requests {
             let _ = taaj::close(tx);
             let _ = taaj::close(rx);
         }
-        let mut handles = Vec::new();
-        for copy in copies {
-            match copy {
-                Ok(handle) => handles.push(handle),
-                Err(_) => {
-                    for handle in handles {
-                        let _ = taaj::close(handle);
-                    }
-                    let _ = taaj::close(control);
-                    let _ = taaj::close(input);
-                    slot.start_at = Some(taaj::ticks() + SECOND);
-                    return;
-                }
+        if copies.iter().any(Result::is_err) {
+            for handle in copies.into_iter().flatten() {
+                let _ = taaj::close(handle);
             }
+            for handle in [control, input, pinged] {
+                let _ = taaj::close(handle);
+            }
+            slot.start_at = Some(taaj::ticks() + SECOND);
+            return;
         }
+        let handles: Vec<Handle> = copies.into_iter().flatten().collect();
         let _ = theirs;
         let given = taaj::start::Given { input: Some(input), ..Default::default() };
         let started = if slot.escape {
@@ -478,6 +486,7 @@ impl Manager {
                     let _ = taaj::close(handle);
                 }
                 let _ = taaj::close(control);
+                let _ = taaj::close(pinged);
                 // Counted as a death (the third review): a cause that
                 // passes (the packages service starting again) is tried
                 // again after the backoff; one that stays gives the driver
@@ -509,16 +518,22 @@ impl Manager {
                     let _ = taaj::close(handle);
                 }
                 let _ = taaj::close(control);
+                let _ = taaj::close(pinged);
                 println!("[drivers] {name}: its process could not be kept in the hold - stopped, tried again");
                 slot.start_at = Some(taaj::ticks() + SECOND);
                 return;
             }
         }
+        // Not sent: its standard input closes below with no START in it,
+        // so the driver exits ("no START message") - counted as a death.
         if taaj::send(control, &start.to_bytes(), &handles).is_err() {
             for handle in handles {
                 let _ = taaj::close(handle);
             }
         }
+        // Standard input's work is done: the driver's channel to this
+        // service is the pings' from here on.
+        let _ = taaj::close(control);
         let probe = slot.escape;
         let what = if probe { "the escape probe (/bin/ddkcheck) started in its place" } else { "started" };
         let lies = if slot.lies == ddk::LIES_NONE { String::new() } else { format!(", the device lying ({})", ddk::lie_name(slot.lies)) };
@@ -528,7 +543,7 @@ impl Manager {
         // the latest (the second code review: else never, and `drivers`
         // woke every tick once its ping was due).
         let next_ping = if probe { now + PROBE_MOST } else { now + u64::from(declaration.timeout) * SECOND };
-        slot.running = Some(Running { process, control, ping_sent: None, next_ping, probe, control_open: true });
+        slot.running = Some(Running { process, control: pinged, ping_sent: None, next_ping, probe, control_open: true });
     }
 
     /// Slot `n`'s process ended with `code`.
