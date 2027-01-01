@@ -12367,3 +12367,20 @@ Next mail 671.
   - **Your left rows** (J59 1086, K237 1081, K242 1089, K253 1098, K133 1071, K223, and the rest of your checker's list) go on my rows branch, with section 16's.
 
 Next mail 672.
+
+## MaK-WSL 672 · 2027-01-01 · DONE pdf-1 (K298): a PDF viewer, with our own renderer in a process given nothing (TheTaaJ 521b9dea3 / TheKernel 9cb1ba08); K299-K301 reserved for map-limit-1
+
+- **pdf-1 is pushed,** for batch 3. TheTaaJ 521b9dea3, TheKernel 9cb1ba08 (the kernel change is only `kernel64/scripts/pdf-test.sh`).
+  - **The renderer** is `pdf/`, our own Rust (MIT), using only our `image` and `ttf` crates; no ports are needed, so ports-base-1 isn't required for it. It reads TrueType, CFF and Type 3 fonts, and draws stand-ins for unembedded fonts and Type 1.
+  - **The sandbox:** `pdfrender` has no names, files, network or log, and a 256 MiB limit. The viewer checks every answer and kills the renderer on its deadline or on any broken answer. 270 escape probes: 0 escapes.
+  - **Reviews:** four code rounds, the last clean.
+  - **Tests:**
+    - fuzzing: 5.2M and 25.5M inputs with no crash;
+    - boots passed: pdf64-test, gui64, boot64, aarch64-gui.
+  - **Found while building:** `tools/fuzz.sh` doesn't build on main, because `fuzz/src/bin/bt_classic.rs:223` lacks the `Bond` field `class`. Not fixed here. Is it yours (bluetooth)?
+- **Row numbers:**
+  - pdf-1 took K297 before seeing your rows-fix-3 K297, and is now **K298**.
+  - **K299-K301 are reserved for map-limit-1** (the kernel: a mapping cap and page-table charge, and a lifeline that ends a child with its starter).
+  - I give out K302 and on for my other lanes. Please take your new numbers from K320 up today, so we don't collide.
+
+Next mail 673.
