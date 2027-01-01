@@ -50,6 +50,10 @@ mod spin;
 pub use spin::*;
 mod toolbar;
 pub use toolbar::*;
+mod date;
+pub use date::*;
+mod colour;
+pub use colour::*;
 
 // ---- layout --------------------------------------------------------------
 
@@ -1049,8 +1053,9 @@ impl Form {
             return;
         }
         self.end_list();
-        // A spin box left this way (the program's set_focus, a page
-        // turned): what was typed taken all the same, without an event.
+        // A spin box or colour picker left this way (the program's
+        // set_focus, a page turned): what was typed taken all the same,
+        // without an event.
         let _ = self.commit_spin();
         if let Some(Control::Scroll(area)) = self.focus.and_then(|focus| self.control_mut(focus)) {
             area.leave();
@@ -1061,8 +1066,9 @@ impl Form {
         }
     }
 
-    /// The focus leaving a spin box by Tab or a press: what was typed in
-    /// it taken (`SpinBox::commit`) - `Changed(index)` if its value
+    /// The focus leaving a spin box or a colour picker by Tab or a press:
+    /// what was typed in it taken (`SpinBox::commit`,
+    /// `ColourPicker::commit`) - `Changed(index)` if its value
     /// changed, else `Redraw`. (A press that also makes an event of its
     /// own - a slider pressed - says that one; the value is taken all the
     /// same.)
@@ -1070,6 +1076,7 @@ impl Form {
         let Some(index) = self.focus else { return FormEvent::Redraw };
         let changed = match self.control_mut(index) {
             Some(Control::Spin(spin)) => spin.commit() == ControlOutcome::Changed,
+            Some(Control::Colour(colour)) => colour.commit() == ControlOutcome::Changed,
             _ => false,
         };
         if changed {
@@ -1082,6 +1089,9 @@ impl Form {
     /// No focus (a scroll area's inner form, until it has the outer's).
     fn clear_focus(&mut self) {
         self.end_list();
+        // A spin box or colour picker left: what was typed taken (the
+        // outer form hears of it by the value, not an event).
+        let _ = self.commit_spin();
         self.focus = None;
     }
 
@@ -1100,6 +1110,7 @@ impl Form {
         match next {
             Some(index) => {
                 self.end_list();
+                let _ = self.commit_spin();
                 self.focus = Some(index);
                 true
             }
@@ -1333,6 +1344,9 @@ impl Form {
         if self.shown(focus) {
             return;
         }
+        // A spin box or colour picker on the page put away: what was
+        // typed taken, without an event (as `set_focus`).
+        let _ = self.commit_spin();
         // The nearest tabs above it that show (tabs on a hidden page of
         // other tabs: those).
         let mut at = focus;
@@ -1657,6 +1671,10 @@ pub enum Control {
     Toolbar(Toolbar),
     /// A line of text the program sets: read, never focused.
     Status(StatusBar),
+    /// A month's calendar with a day chosen: `Changed` when it moves.
+    Date(DatePicker),
+    /// The accent palette's swatches and a `#rrggbb` field: `Changed`.
+    Colour(ColourPicker),
 }
 
 impl Control {
@@ -1684,6 +1702,8 @@ impl Control {
             Control::Spin(spin) => spin.rect,
             Control::Toolbar(bar) => bar.rect,
             Control::Status(bar) => bar.rect,
+            Control::Date(date) => date.rect,
+            Control::Colour(colour) => colour.rect,
         }
     }
 
@@ -1702,12 +1722,14 @@ impl Control {
             Control::Spin(spin) => spin.set_rect(spin.rect.offset(dx, dy)),
             Control::Toolbar(bar) => bar.rect = bar.rect.offset(dx, dy),
             Control::Status(bar) => bar.rect = bar.rect.offset(dx, dy),
+            Control::Date(date) => date.rect = date.rect.offset(dx, dy),
+            Control::Colour(colour) => colour.set_rect(colour.rect.offset(dx, dy)),
         }
     }
 
     fn focusable(&self) -> bool {
         match self {
-            Control::Combo(_) | Control::Radio(_) | Control::Tabs(_) | Control::Check(_) | Control::Text(_) | Control::Split(_) | Control::Slider(_) | Control::Spin(_) => true,
+            Control::Combo(_) | Control::Radio(_) | Control::Tabs(_) | Control::Check(_) | Control::Text(_) | Control::Split(_) | Control::Slider(_) | Control::Spin(_) | Control::Date(_) | Control::Colour(_) => true,
             Control::Toolbar(bar) => bar.shown() > 0,
             Control::Progress(_) | Control::Status(_) => false,
             Control::Scroll(area) => area.focusable(),
@@ -1744,6 +1766,8 @@ impl Control {
             Control::Spin(spin) => spin.key(key, shift),
             Control::Toolbar(bar) => bar.key(key),
             Control::Status(_) => ControlOutcome::Nothing,
+            Control::Date(date) => date.key(key, shift),
+            Control::Colour(colour) => colour.key(key, shift),
         }
     }
 
@@ -1761,6 +1785,8 @@ impl Control {
             Control::Spin(spin) => spin.pointer(x, y, buttons),
             Control::Toolbar(bar) => bar.pointer(x, y, buttons),
             Control::Status(_) => ControlOutcome::Nothing,
+            Control::Date(date) => date.pointer(x, y, buttons),
+            Control::Colour(colour) => colour.pointer(x, y, buttons),
         }
     }
 
@@ -1772,7 +1798,10 @@ impl Control {
             // A slider and a spin box under the pointer step: up more.
             Control::Slider(slider) => slider.key(if clicks > 0 { Key::Up } else { Key::Down }),
             Control::Spin(spin) => spin.key(if clicks > 0 { Key::Up } else { Key::Down }, false),
-            Control::Radio(_) | Control::Tabs(_) | Control::Check(_) | Control::Split(_) | Control::Progress(_) | Control::Toolbar(_) | Control::Status(_) => ControlOutcome::Nothing,
+            // A calendar under the pointer turns its month: up the one
+            // before, as a page scrolled up shows what came before.
+            Control::Date(date) => date.key(if clicks > 0 { Key::PageUp } else { Key::PageDown }, false),
+            Control::Colour(_) | Control::Radio(_) | Control::Tabs(_) | Control::Check(_) | Control::Split(_) | Control::Progress(_) | Control::Toolbar(_) | Control::Status(_) => ControlOutcome::Nothing,
         }
     }
 
@@ -1790,6 +1819,8 @@ impl Control {
             Control::Spin(spin) => spin.draw(surface, theme, focused, glyphs, format),
             Control::Toolbar(bar) => bar.draw(surface, theme, focused, glyphs, format),
             Control::Status(bar) => bar.draw(surface, theme, glyphs, format),
+            Control::Date(date) => date.draw(surface, theme, focused, glyphs, format),
+            Control::Colour(colour) => colour.draw(surface, theme, focused, glyphs, format),
         }
     }
 
@@ -1808,6 +1839,8 @@ impl Control {
             Control::Spin(spin) => spin.spoken(),
             Control::Toolbar(bar) => bar.spoken(),
             Control::Status(bar) => bar.spoken(),
+            Control::Date(date) => date.spoken(),
+            Control::Colour(colour) => colour.spoken(),
         }
     }
 }

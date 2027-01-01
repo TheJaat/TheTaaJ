@@ -2878,3 +2878,109 @@ fn a_toolbar_clicks_by_keys_and_pointer_and_a_status_bar_is_said() {
     assert_eq!(taaj_ui_widget_has_focus(entry), 1);
     assert_eq!(taaj_ui_widget_grab_focus(narrow), Error::Kind.code());
 }
+
+#[test]
+fn a_date_picker_and_a_colour_picker_take_keys_presses_and_typing() {
+    let t = start();
+    let w = window(t.app, 320, 360);
+    let column = taaj_ui_box_new(t.app, 1, 4, 4);
+    let date = taaj_ui_datepicker_new(t.app, 2027, 2, 30);
+    let colour = taaj_ui_colorpicker_new(t.app, 0xFF12_3456);
+    let after = taaj_ui_entry_new(t.app, 4);
+    for widget in [date, colour, after] {
+        assert_eq!(taaj_ui_box_add(column, widget, 0), 0);
+    }
+    assert_eq!(taaj_ui_window_set_child(w, column), 0);
+    let mut seen: Seen = Vec::new();
+    for widget in [date, colour] {
+        taaj_ui_signal_connect(widget, Signal::Changed as c_int, Some(record), &mut seen as *mut Seen as *mut c_void);
+    }
+    settle(t.app);
+    let day = |widget: *mut c_void| {
+        let (mut y, mut m, mut d) = (0, 0, 0);
+        assert_eq!(unsafe { taaj_ui_datepicker_get(widget, &mut y, &mut m, &mut d) }, 0);
+        (y, m, d)
+    };
+    let rgb = |widget: *mut c_void| {
+        let mut rgb = 0u32;
+        assert_eq!(unsafe { taaj_ui_colorpicker_get(widget, &mut rgb) }, 0);
+        rgb
+    };
+    assert_eq!(day(date), (2027, 2, 28), "fitted");
+    assert_eq!(rgb(colour), 0x12_3456, "higher bits dropped");
+    assert_eq!(unsafe { taaj_ui_datepicker_get(date, null_mut(), &mut 0, &mut 0) }, Error::Invalid.code());
+    assert_eq!(unsafe { taaj_ui_colorpicker_get(colour, null_mut()) }, Error::Invalid.code());
+    assert_eq!(unsafe { taaj_ui_colorpicker_get(date, &mut 0) }, Error::Kind.code());
+    assert_eq!(taaj_ui_datepicker_set(colour, 1, 1, 1), Error::Kind.code());
+    // The date picker has the first focus: Right, Down, Page Down.
+    assert_eq!(taaj_ui_widget_has_focus(date), 1);
+    assert_eq!(spoken(date), "2027-02-28, Sunday, date picker");
+    typed(w, "\x1b[C");
+    settle(t.app);
+    assert_eq!(day(date), (2027, 3, 1));
+    typed(w, "\x1b[B\x1b[6~");
+    settle(t.app);
+    assert_eq!(day(date), (2027, 4, 8));
+    assert_eq!(seen.len(), 3);
+    let theme = Theme::new(Format::XRGB8888);
+    let hc = Theme::high_contrast(Format::XRGB8888);
+    // The chosen day ringed: April 2027 starts on a Thursday, so the 8th
+    // is the second week's Thursday. Found as the ring's colour in the
+    // grid, under the top two rows.
+    let (dx, dy, dw, _) = rect(date);
+    let (cw, week) = (dw / 7, text_height() + 8);
+    let (cell_x, cell_y) = (dx + (dw - 7 * cw) as i32 / 2 + 3 * cw as i32, dy + (2 * text_height() + 18) as i32 + week as i32);
+    let ring = |theme: &Theme| {
+        pixel(w, cell_x as u32, cell_y as u32) == theme.focus
+            && pixel(w, cell_x as u32 + 2, cell_y as u32 + 2) == theme.panel
+            && pixel(w, cell_x as u32 + 3, cell_y as u32 + 3) == theme.title_focused
+    };
+    assert!(ring(&theme), "the 8th ringed, a gap, the selection");
+    // A press on the arrow after: the month turns, the day kept.
+    click(w, dx + dw as i32 - 8, dy + 6);
+    settle(t.app);
+    assert_eq!(day(date), (2027, 5, 8));
+    // The wheel over it: the month before.
+    push(w, RawEvent::Wheel { x: dx + 20, y: dy + 60, clicks: 1 });
+    settle(t.app);
+    assert_eq!(day(date), (2027, 4, 8));
+    assert_eq!(seen.len(), 5);
+    assert_eq!(taaj_ui_datepicker_set(date, 2024, 2, 29), 0);
+    assert_eq!(day(date), (2024, 2, 29));
+    assert_eq!(seen.len(), 5, "the program's own set sends nothing");
+    // The colour picker: Tab, Right (the first swatch), typed and taken
+    // as the focus leaves.
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(colour), 1);
+    assert_eq!(spoken(colour), "#123456, colour picker");
+    typed(w, "\x1b[C\x1b[C");
+    settle(t.app);
+    assert_eq!(rgb(colour), 0x2B6CB0);
+    assert_eq!(spoken(colour), "#2b6cb0, blue, colour picker");
+    // Typed at once: in place of the colour shown.
+    typed(w, "80ff00\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(after), 1);
+    assert_eq!(rgb(colour), 0x80FF00, "taken as the focus left");
+    assert_eq!(seen.len(), 8);
+    // A press on a swatch: the last, graphite.
+    let (cx, cy, _, _) = rect(colour);
+    let side = text_height() + 10;
+    click(w, cx + 3 + 7 * (side as i32 + 8) + 4, cy + 3 + 4);
+    settle(t.app);
+    assert_eq!(rgb(colour), 0x5A6478);
+    assert_eq!(seen.len(), 9);
+    // Drawn: the swatch ringed in the accent's shade, the patch the colour.
+    assert_eq!(pixel(w, (cx + 7 * (side as i32 + 8)) as u32, cy as u32), theme.focus);
+    assert_eq!(taaj_ui_colorpicker_set(colour, 0xC0392B), 0);
+    assert_eq!(seen.len(), 9);
+    assert_eq!(spoken(colour), "#c0392b, red, colour picker");
+    // High contrast: the rings in its focus colour (the 8th of April
+    // chosen again).
+    assert_eq!(taaj_ui_datepicker_set(date, 2027, 4, 8), 0);
+    assert_eq!(taaj_ui_widget_grab_focus(date), 0);
+    push(w, RawEvent::Contrast(true));
+    settle(t.app);
+    assert!(ring(&hc), "the 8th ringed in high contrast");
+}

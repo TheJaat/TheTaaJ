@@ -134,6 +134,20 @@ widgets: CheckBox::pub fn new(rect: Rect, label: &str, checked: bool) -> CheckBo
 widgets: CheckBox::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome
 widgets: CheckBox::pub fn set_checked(&mut self, checked: bool)
 widgets: CheckBox::pub fn spoken(&self) -> String
+widgets: ColourPicker.pub rect: Rect
+widgets: ColourPicker::pub fn colour(&self) -> u32
+widgets: ColourPicker::pub fn commit(&mut self) -> ControlOutcome
+widgets: ColourPicker::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: ColourPicker::pub fn field_text(&self) -> String
+widgets: ColourPicker::pub fn key(&mut self, key: Key, shift: bool) -> ControlOutcome
+widgets: ColourPicker::pub fn new(rect: Rect, rgb: u32) -> ColourPicker
+widgets: ColourPicker::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome
+widgets: ColourPicker::pub fn set_colour(&mut self, rgb: u32)
+widgets: ColourPicker::pub fn set_rect(&mut self, rect: Rect)
+widgets: ColourPicker::pub fn size() -> (u32, u32)
+widgets: ColourPicker::pub fn spoken(&self) -> String
+widgets: ColourPicker::pub fn swatch(&self) -> Option<usize>
+widgets: ColourPicker::pub fn swatch_rect(&self, index: usize) -> Rect
 widgets: ComboBox.pub rect: Rect
 widgets: ComboBox::pub fn close(&mut self) -> bool
 widgets: ComboBox::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
@@ -155,7 +169,9 @@ widgets: ComboBox::pub fn set_rect(&mut self, rect: Rect)
 widgets: ComboBox::pub fn spoken(&self) -> String
 widgets: ComboBox::pub fn wheel(&mut self, clicks: i32) -> ControlOutcome
 widgets: Control.Check(CheckBox)
+widgets: Control.Colour(ColourPicker)
 widgets: Control.Combo(ComboBox)
+widgets: Control.Date(DatePicker)
 widgets: Control.Progress(ProgressBar)
 widgets: Control.Radio(RadioGroup)
 widgets: Control.Scroll(ScrollArea)
@@ -174,6 +190,17 @@ widgets: ControlOutcome.Inner(FormEvent)
 widgets: ControlOutcome.Nothing
 widgets: ControlOutcome.Redraw
 widgets: ControlOutcome.Selected(usize)
+widgets: DatePicker.pub rect: Rect
+widgets: DatePicker::pub fn arrow_rects(&self) -> (Rect, Rect)
+widgets: DatePicker::pub fn date(&self) -> (i32, u8, u8)
+widgets: DatePicker::pub fn day_at(&self, x: i32, y: i32) -> Option<u8>
+widgets: DatePicker::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: DatePicker::pub fn key(&mut self, key: Key, shift: bool) -> ControlOutcome
+widgets: DatePicker::pub fn new(rect: Rect, year: i32, month: i32, day: i32) -> DatePicker
+widgets: DatePicker::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome
+widgets: DatePicker::pub fn set_date(&mut self, year: i32, month: i32, day: i32)
+widgets: DatePicker::pub fn size() -> (u32, u32)
+widgets: DatePicker::pub fn spoken(&self) -> String
 widgets: Dialog.pub form: Form
 widgets: Dialog.pub message: String
 widgets: Dialog.pub rect: Rect
@@ -488,7 +515,9 @@ widgets: pub fn spacing_to_fit(height: u32, count: u32, fills: u32, fixed: u32, 
 widgets: pub fn text_laid_out(surface: &mut Surface, x: i32, y: i32, line: &crate::glyphs::Line, cells: usize, colour: &impl Fn(&crate::glyphs::Item) -> u32, glyphs: &mut Option<Glyphs>, format: &Format) -> u32
 widgets: pub fn text_line(surface: &mut Surface, x: i32, y: i32, text: &str, cells: usize, colour: u32, glyphs: &mut Option<Glyphs>, format: &Format) -> u32
 widgets: pub struct CheckBox
+widgets: pub struct ColourPicker
 widgets: pub struct ComboBox
+widgets: pub struct DatePicker
 widgets: pub struct Dialog
 widgets: pub struct Form
 widgets: pub struct Grid

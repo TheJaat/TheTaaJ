@@ -135,7 +135,8 @@ enum taaj_ui_signal {
                                   * button (event->index) */
     TAAJ_UI_SIGNAL_TOGGLED = 2,  /* check box: event->checked is the new state */
     TAAJ_UI_SIGNAL_CHANGED = 3,  /* entry, text view: the text changed; 1.4: a split pane's divider moved,
-                                  * a slider's or spin box's value */
+                                  * a slider's or spin box's value, a date picker's date, a colour
+                                  * picker's colour */
     TAAJ_UI_SIGNAL_ACTIVATE = 4, /* entry: Enter; list: a row chosen (event->index); 1.4: a menu
                                   * bar's, menu's or dialog's choice (event->index) */
     TAAJ_UI_SIGNAL_SELECTED = 5, /* list: the selected row moved (event->index); 1.4: a drop-down,
@@ -667,6 +668,42 @@ int taaj_ui_toolbar_append(taaj_ui_widget *toolbar, const char *label);
  * (taaj_ui_widget_get_spoken). Put it last in a column, not expanded. */
 taaj_ui_widget *taaj_ui_statusbar_new(taaj_ui_app *app);
 int taaj_ui_statusbar_set_text(taaj_ui_widget *statusbar, const char *text);
+
+/* A date picker (1.4): a month's calendar, weeks from Monday, with one
+ * day chosen - the month shown as 2027-01 between two arrows that turn
+ * it, dates as ISO's 2027-01-31 in every language. Years 1 to 9999 of the
+ * Gregorian calendar; a date given (_new, _set) is fitted - the year and
+ * month into their ranges, the day into the month (2027-02-30 is
+ * 2027-02-28). Keys: Left and Right a day, Up and Down a week, Page Up
+ * and Page Down a month (with Shift a year), Home and End the month's
+ * first and last day; a press on a day chooses it; the wheel turns the
+ * month. CHANGED when the user chose another day; _set sends nothing.
+ * _get puts the date in *year, *month (1 to 12), *day: 0, or
+ * TAAJ_UI_EINVAL if any is NULL. A screen reader hears "2027-01-31,
+ * Sunday, date picker". There is no time of day: put spin boxes beside
+ * it. */
+taaj_ui_widget *taaj_ui_datepicker_new(taaj_ui_app *app, int year, int month, int day);
+int taaj_ui_datepicker_get(taaj_ui_widget *picker, int *year, int *month, int *day);
+int taaj_ui_datepicker_set(taaj_ui_widget *picker, int year, int month, int day);
+
+/* A colour picker (1.4): the accent palette Settings offers, eight
+ * swatches (the chosen one ringed in the accent's focus shade), and under
+ * them the colour as #rrggbb, to type any other, beside a patch of it.
+ * Colours are 0xRRGGBB (higher bits dropped). Keys: Left and Right (Up
+ * and Down) choose the swatch before or after, Home and End the first and
+ * last; # or a hex digit starts typing, in place of the colour shown (a
+ * click on the field starts editing at the cursor) - Left, Right, Home and
+ * End then move in the field, Backspace and Delete edit. What is typed is
+ * taken at Enter or the focus leaving (as a spin box's): six hex digits,
+ * the # optional; anything else is dropped, as is what was typed when Up,
+ * Down or _set choose a colour. CHANGED when the colour changed; _set
+ * sends nothing; _get puts it in *rgb (TAAJ_UI_EINVAL for NULL). A screen
+ * reader hears "#2b6cb0, blue, colour picker", and "#2b6c, editing,
+ * colour picker" while typing. Give it its natural size: a swatch or the
+ * field that does not fit is neither drawn nor pressed. */
+taaj_ui_widget *taaj_ui_colorpicker_new(taaj_ui_app *app, uint32_t rgb);
+int taaj_ui_colorpicker_get(taaj_ui_widget *picker, uint32_t *rgb);
+int taaj_ui_colorpicker_set(taaj_ui_widget *picker, uint32_t rgb);
 
 /* A tooltip for any widget (NULL or "": none): shown, in a popup of the
  * display's under the widget, when the pointer has rested on it for 600

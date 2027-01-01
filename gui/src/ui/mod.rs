@@ -35,7 +35,7 @@ use crate::glyphs::Glyphs;
 use crate::text::{Key, Keys};
 use crate::toolkit::{text_height, Button, Looks, Metric, Press, Role, Theme};
 use crate::tooltip::Tooltips;
-use crate::widgets::{inset, text_line, ComboBox, ControlOutcome, Dialog, Menu, MenuBar, BarOutcome, ProgressBar, RadioGroup, Slider, SpinBox, SplitPane, StatusBar, Tabs, Toolbar, List, ListOutcome, TextField, FieldOutcome, CELL_WIDTH, DIVIDER, SCROLL_BAR};
+use crate::widgets::{inset, text_line, ColourPicker, ComboBox, ControlOutcome, DatePicker, Dialog, Menu, MenuBar, BarOutcome, ProgressBar, RadioGroup, Slider, SpinBox, SplitPane, StatusBar, Tabs, Toolbar, List, ListOutcome, TextField, FieldOutcome, CELL_WIDTH, DIVIDER, SCROLL_BAR};
 
 pub mod backend;
 pub mod c;
@@ -382,6 +382,10 @@ pub enum Kind {
     Toolbar(Toolbar),
     /// A status bar (1.4): a line of text, never focused.
     Status(StatusBar),
+    /// A date picker (1.4): a month's calendar, a day chosen.
+    Date(DatePicker),
+    /// A colour picker (1.4): the accent palette's swatches, `#rrggbb`.
+    Colour(ColourPicker),
 }
 
 /// The most buttons a toolbar holds (1.4).
@@ -441,7 +445,7 @@ impl Kind {
             Destroy => !matches!(self, Kind::Canvas(_)),
             Clicked => matches!(self, Kind::Button(_) | Kind::Toolbar(_)),
             Toggled => matches!(self, Kind::Check(_)),
-            Changed => matches!(self, Kind::Entry(_) | Kind::Text(_) | Kind::Split(_) | Kind::Slider(_) | Kind::Spin(_)),
+            Changed => matches!(self, Kind::Entry(_) | Kind::Text(_) | Kind::Split(_) | Kind::Slider(_) | Kind::Spin(_) | Kind::Date(_) | Kind::Colour(_)),
             Activate => matches!(self, Kind::Entry(_) | Kind::List(_) | Kind::MenuBar(_) | Kind::Menu(_) | Kind::Dialog(_)),
             Selected => matches!(self, Kind::List(_) | Kind::Combo(_) | Kind::Radio(_) | Kind::Tabs(_)),
             Draw | Pointer => matches!(self, Kind::Drawing(_)),
@@ -453,7 +457,7 @@ impl Kind {
     /// Takes the keyboard's focus.
     fn focusable(&self) -> bool {
         match self {
-            Kind::Button(_) | Kind::Entry(_) | Kind::Check(_) | Kind::List(_) | Kind::Text(_) | Kind::Combo(_) | Kind::Radio(_) | Kind::Tabs(_) | Kind::Split(_) | Kind::Slider(_) | Kind::Spin(_) => true,
+            Kind::Button(_) | Kind::Entry(_) | Kind::Check(_) | Kind::List(_) | Kind::Text(_) | Kind::Combo(_) | Kind::Radio(_) | Kind::Tabs(_) | Kind::Split(_) | Kind::Slider(_) | Kind::Spin(_) | Kind::Date(_) | Kind::Colour(_) => true,
             // A stop only with a button drawn, as in a Rust form: one too
             // narrow for any would take the focus and show no ring. Not
             // yet laid out (no width): a stop if it has a button - the
@@ -1297,6 +1301,8 @@ impl State {
             Kind::Progress(_) => (20 * CELL_WIDTH, line + 8),
             Kind::Toolbar(bar) => (bar.natural_width(), Toolbar::height()),
             Kind::Status(_) => (20 * CELL_WIDTH, StatusBar::height()),
+            Kind::Date(_) => DatePicker::size(),
+            Kind::Colour(_) => ColourPicker::size(),
             Kind::Slider(slider) if slider.is_vertical() => (24, 120),
             Kind::Slider(_) => (160, 24),
             Kind::Spin(_) => (8 * CELL_WIDTH + SPIN_BUTTONS + 8, line + 12),
@@ -1437,6 +1443,8 @@ impl State {
             Kind::Slider(slider) => slider.rect = rect,
             Kind::Toolbar(bar) => bar.rect = rect,
             Kind::Status(bar) => bar.rect = rect,
+            Kind::Date(date) => date.rect = rect,
+            Kind::Colour(colour) => colour.set_rect(rect),
             Kind::Spin(spin) => spin.set_rect(rect),
             // A new size: new pixels, and the program asked to draw them.
             Kind::Drawing(data) if data.size != (rect.width, rect.height) => {
@@ -1896,6 +1904,8 @@ impl State {
             Kind::Slider(slider) => control_outcome(slider.key(key), &mut events),
             Kind::Toolbar(bar) => control_outcome(bar.key(key), &mut events),
             Kind::Spin(spin) => control_outcome(spin.key(key, shift), &mut events),
+            Kind::Date(date) => control_outcome(date.key(key, shift), &mut events),
+            Kind::Colour(colour) => control_outcome(colour.key(key, shift), &mut events),
             Kind::Split(data) => {
                 let outcome = data.pane.key(key, shift);
                 // The user's place wins over one the program asked.
@@ -1949,15 +1959,18 @@ impl State {
         }
     }
 
-    /// The focus left `handle`: if a spin box, what was typed in it taken
-    /// (CHANGED if its value changed).
+    /// The focus left `handle`: if a spin box or a colour picker, what
+    /// was typed in it taken (CHANGED if its value changed).
     fn commit_spin(&mut self, handle: Handle) {
-        if let Ok(Object { kind: Kind::Spin(spin), .. }) = self.objects.get_mut(handle) {
-            if spin.commit() == ControlOutcome::Changed {
-                self.emit(handle, CEvent::new(Signal::Changed));
-            }
-            self.touch(handle);
+        let outcome = match self.objects.get_mut(handle) {
+            Ok(Object { kind: Kind::Spin(spin), .. }) => spin.commit(),
+            Ok(Object { kind: Kind::Colour(colour), .. }) => colour.commit(),
+            _ => return,
+        };
+        if outcome == ControlOutcome::Changed {
+            self.emit(handle, CEvent::new(Signal::Changed));
         }
+        self.touch(handle);
     }
 
     fn pointer(&mut self, window: Handle, x: i32, y: i32, buttons: u8) {
@@ -2074,6 +2087,12 @@ impl State {
             Kind::Spin(spin) => {
                 changed = control_outcome(spin.pointer(x, y, buttons), &mut events);
             }
+            Kind::Date(date) => {
+                changed = control_outcome(date.pointer(x, y, buttons), &mut events);
+            }
+            Kind::Colour(colour) => {
+                changed = control_outcome(colour.pointer(x, y, buttons), &mut events);
+            }
             Kind::Split(data) => {
                 let outcome = data.pane.pointer(x, y, buttons);
                 if outcome == ControlOutcome::Changed {
@@ -2147,12 +2166,14 @@ impl State {
                     data.offset = (i64::from(data.offset) - step).clamp(0, i64::from(most)) as u32;
                     true
                 }
-                // A slider or spin box under the pointer steps: up more.
-                Kind::Slider(_) | Kind::Spin(_) => {
+                // A slider or spin box under the pointer steps: up more;
+                // a calendar turns its month, up the one before.
+                Kind::Slider(_) | Kind::Spin(_) | Kind::Date(_) => {
                     let key = if clicks > 0 { Key::Up } else { Key::Down };
                     let outcome = match &mut object.kind {
                         Kind::Slider(slider) => slider.key(key),
                         Kind::Spin(spin) => spin.key(key, false),
+                        Kind::Date(date) => date.key(if clicks > 0 { Key::PageUp } else { Key::PageDown }, false),
                         _ => ControlOutcome::Nothing,
                     };
                     if outcome == ControlOutcome::Changed {
@@ -2914,6 +2935,8 @@ impl State {
             Kind::Toolbar(bar) => bar.spoken(),
             Kind::Status(bar) => bar.spoken(),
             Kind::Spin(spin) => spin.spoken(),
+            Kind::Date(date) => date.spoken(),
+            Kind::Colour(colour) => colour.spoken(),
             _ => return Err(Error::Kind),
         })
     }
@@ -3148,6 +3171,8 @@ fn draw(objects: &Objects, handle: Handle, surface: &mut Surface, look: &Look, g
         Kind::Toolbar(bar) => bar.draw(surface, theme, focused, glyphs, &look.format),
         Kind::Status(bar) => bar.draw(surface, theme, glyphs, &look.format),
         Kind::Spin(spin) => spin.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Date(date) => date.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Colour(colour) => colour.draw(surface, theme, focused, glyphs, &look.format),
         Kind::Split(data) => {
             for &child in data.children.iter().flatten() {
                 draw(objects, child, surface, look, glyphs, depth + 1);

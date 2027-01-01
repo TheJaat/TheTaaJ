@@ -1405,6 +1405,90 @@ pub unsafe extern "C" fn taaj_ui_statusbar_set_text(widget: *mut c_void, text: *
     }))
 }
 
+// ---- 1.4 (widgets-1): the date picker, the colour picker ----------------------------------
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_datepicker_new(app: *mut c_void, year: c_int, month: c_int, day: c_int) -> *mut c_void {
+    make(app, || Ok(Kind::Date(DatePicker::new(Rect::default(), year, month, day))))
+}
+
+/// The date chosen into `*year`, `*month` (1 to 12), `*day`.
+///
+/// # Safety
+/// Each is NULL or a writable int.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_datepicker_get(widget: *mut c_void, year: *mut c_int, month: *mut c_int, day: *mut c_int) -> c_int {
+    if year.is_null() || month.is_null() || day.is_null() {
+        return Error::Invalid.code();
+    }
+    let got = on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::Date(date) => Ok(date.date()),
+        _ => Err(Error::Kind),
+    });
+    match got {
+        Ok((y, m, d)) => {
+            // Safety: not NULL, writable as the caller promises.
+            unsafe {
+                *year = y;
+                *month = c_int::from(m);
+                *day = c_int::from(d);
+            }
+            0
+        }
+        Err(error) => error.code(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_datepicker_set(widget: *mut c_void, year: c_int, month: c_int, day: c_int) -> c_int {
+    code(on_kind(widget, |kind| match kind {
+        Kind::Date(date) => {
+            date.set_date(year, month, day);
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_colorpicker_new(app: *mut c_void, rgb: u32) -> *mut c_void {
+    make(app, || Ok(Kind::Colour(ColourPicker::new(Rect::default(), rgb))))
+}
+
+/// The colour into `*rgb`, as 0xRRGGBB.
+///
+/// # Safety
+/// `rgb` is NULL or a writable uint32_t.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_colorpicker_get(widget: *mut c_void, rgb: *mut u32) -> c_int {
+    if rgb.is_null() {
+        return Error::Invalid.code();
+    }
+    let got = on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::Colour(colour) => Ok(colour.colour()),
+        _ => Err(Error::Kind),
+    });
+    match got {
+        Ok(got) => {
+            // Safety: not NULL, writable as the caller promises.
+            unsafe { *rgb = got };
+            0
+        }
+        Err(error) => error.code(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_colorpicker_set(widget: *mut c_void, rgb: u32) -> c_int {
+    code(on_kind(widget, |kind| match kind {
+        Kind::Colour(colour) => {
+            colour.set_colour(rgb);
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
 // ---- 1.4 (widgets-1): menus, the menu bar, dialogs ----------------------------------------
 
 #[no_mangle]

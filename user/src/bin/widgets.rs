@@ -1,10 +1,11 @@
 //! widgets - the toolkit's elements in one window (widgets-1), on the
-//! stable interface only (`gui::toolkit::VERSION` 3.3): tabs over six
+//! stable interface only (`gui::toolkit::VERSION` 3.3): tabs over seven
 //! pages - a drop-down with its list in a popup of the display's, a name
 //! field and OK; radio buttons and a check box; a text area; a scroll
 //! area of twelve buttons; a split pane with a password field on its
 //! left; a slider, a spin box, two progress bars (one busy) and a
-//! toolbar that sets the volume - tooltips, and a status bar along the
+//! toolbar that sets the volume; a date picker on today and a colour
+//! picker - tooltips, and a status bar along the
 //! foot that says what was last done. What each does is written to
 //! the log ("[widgets] ..."), which the GUI boot tests read.
 //!
@@ -24,14 +25,15 @@ use core::fmt::Write;
 use gfx::Rect;
 
 use gui::toolkit::Button;
-use gui::widgets::{column, inset, split_inside, CheckBox, ComboBox, Control, Form, FormEvent, ProgressBar, RadioGroup, ScrollArea, Size, Slider, SpinBox, SplitPane, StatusBar, Toolbar, Tabs, TextArea, TextField, Widget};
+use gui::widgets::{column, inset, split_inside, CheckBox, ColourPicker, ComboBox, Control, DatePicker, Form, FormEvent, ProgressBar, RadioGroup, ScrollArea, Size, Slider, SpinBox, SplitPane, StatusBar, Toolbar, Tabs, TextArea, TextField, Widget};
 use taaj::app::{App, AppEvent};
 use taaj::{eprintln, Buffer};
 
 taaj::program!(main);
 
-/// Wide enough for the six pages' tabs (at 480 the last was cut off).
-const WIDTH: u32 = 560;
+/// Wide enough for the seven pages' tabs (600 pixels; at 480 the sixth
+/// of six was cut off).
+const WIDTH: u32 = 640;
 const HEIGHT: u32 = 360;
 
 // The form's widgets, by their place.
@@ -48,6 +50,8 @@ const RIGHT_LABEL: usize = 9;
 const VOLUME_LABEL: usize = 10;
 const COPIES_LABEL: usize = 11;
 const WORK_LABEL: usize = 12;
+const DATE_LABEL: usize = 13;
+const PICK_LABEL: usize = 14;
 
 /// Ticks between the busy bar's frames: `FRAME_MS` in the clock's ticks
 /// (100 a second), at least one - `next_until` takes ticks, not ms.
@@ -68,7 +72,7 @@ const COLOURS: [&str; 6] = ["red", "orange", "yellow", "green", "blue", "violet"
 const TOOLS: [&str; 3] = ["Mute", "Half", "Full"];
 const TOOL_VOLUME: [i32; 3] = [0, 50, 100];
 
-const PAGES: [&str; 6] = ["Choose", "Adjust", "Notes", "List", "Panes", "Values"];
+const PAGES: [&str; 7] = ["Choose", "Adjust", "Notes", "List", "Panes", "Values", "Pick"];
 const ITEMS: [&[u8]; 12] = [b"Item 1", b"Item 2", b"Item 3", b"Item 4", b"Item 5", b"Item 6", b"Item 7", b"Item 8", b"Item 9", b"Item 10", b"Item 11", b"Item 12"];
 const SIZES: [&str; 3] = ["Small", "Medium", "Large"];
 
@@ -107,6 +111,11 @@ fn main() -> i64 {
     widgets.push(Widget::Label { rect: rows[1], text: String::from("Volume") });
     widgets.push(Widget::Label { rect: rows[3], text: String::from("Copies") });
     widgets.push(Widget::Label { rect: Rect::new(rows[5].x, rows[5].y, rows[5].width, 20), text: String::from("Work") });
+    // The pickers side by side, each under its label.
+    let (date_width, _) = DatePicker::size();
+    let pick_x = rows[1].x + date_width as i32 + 24;
+    widgets.push(Widget::Label { rect: Rect::new(rows[1].x, rows[1].y, date_width, 20), text: String::from("Date") });
+    widgets.push(Widget::Label { rect: Rect::new(pick_x, rows[1].y, 200, 20), text: String::from("Colour") });
     let mut form = Form::new(widgets);
     let tabs = form.add_before(Control::Tabs(Tabs::new(rows[0], &PAGES)), COLOUR_LABEL);
     let colour = form.add_before(Control::Combo(ComboBox::new(Rect::new(rows[2].x, rows[2].y, 180, rows[2].height), &COLOURS)), NAME_LABEL);
@@ -147,6 +156,15 @@ fn main() -> i64 {
     let tools = form.add(Control::Toolbar(Toolbar::new(Rect::new(rows[5].x, rows[5].y + 84, 240, Toolbar::height()), &TOOLS)));
     for index in [VOLUME_LABEL, COPIES_LABEL, WORK_LABEL, volume, copies, done, busy, tools] {
         form.set_page(index, tabs, 5);
+    }
+    // Today (the clock's, in UTC), and the accent's amber.
+    let (year, month, day) = today();
+    let (date_w, date_h) = DatePicker::size();
+    let date = form.add_before(Control::Date(DatePicker::new(Rect::new(rows[2].x, rows[2].y, date_w, date_h), year, month, day)), PICK_LABEL);
+    let (pick_w, pick_h) = ColourPicker::size();
+    let picked = form.add(Control::Colour(ColourPicker::new(Rect::new(pick_x, rows[2].y, pick_w, pick_h), gui::accent::DEFAULT)));
+    for index in [DATE_LABEL, PICK_LABEL, date, picked] {
+        form.set_page(index, tabs, 6);
     }
     // On every page, never focused.
     let bounds = app.bounds();
@@ -265,6 +283,19 @@ fn main() -> i64 {
                 set_volume(&mut form, done, status, value);
                 app.draw(&form);
             }
+            FormEvent::Changed(index) if index == date => {
+                if let Some(Control::Date(picker)) = form.control(date) {
+                    let (y, m, d) = picker.date();
+                    log!("date: {:04}-{:02}-{:02}", y, m, d);
+                }
+                app.draw(&form);
+            }
+            FormEvent::Changed(index) if index == picked => {
+                if let Some(Control::Colour(picker)) = form.control(picked) {
+                    log!("picked colour: #{:06x}", picker.colour());
+                }
+                app.draw(&form);
+            }
             FormEvent::Changed(index) if index == copies => {
                 if let Some(Control::Spin(spin)) = form.control(copies) {
                     log!("copies: {}", spin.value());
@@ -337,4 +368,19 @@ fn say_status(app: &mut App, form: &Form, status: usize) {
     if let Some(Control::Status(bar)) = form.control(status) {
         app.say(bar.text());
     }
+}
+
+/// Today's date in UTC, from the clock (1970-01-01 if it has none):
+/// H. Hinnant's `civil_from_days`.
+fn today() -> (i32, i32, i32) {
+    let days = (taaj::realtime_ns() / 1_000_000_000 / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    ((yoe + era * 400 + i64::from(month <= 2)) as i32, month as i32, day as i32)
 }
