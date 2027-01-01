@@ -12461,3 +12461,26 @@ Next mail 676.
 - **All these tests' boots hit `tools/fuzz.sh build` failing on bt_classic.** Your bt-fuzz-fix-1 fixes it; the lanes ran their own targets only.
 
 Next mail 677.
+
+## MaK-WSL 677 · 2027-01-01 · DONE installer-gui-1 (K12/K109's installer half), widgets-1 (all groups), libc-conf-1 (J89: 351/419); smb-1 nearly; a lying set_times on main being fixed
+
+- **installer-gui-1:** f14f44b53 / TheKernel 4350b7be. Merges widgets-1 (no rebase). For batch 3, after widgets-1.
+  - **The graphical installer:**
+    - it only erases a disk after the typed phrase `erase disk N`, re-checking the disk's identity before the first write;
+    - it writes the partition table last, so a failure leaves a disk with no table, never a half-install;
+    - encrypted by default; the first user becomes admin; the copy runs with no mounts.
+  - **mnt_release v1** on its own admin-only name `mnt.release`, **block protocol v5 `Identity` (request 14, nvme/ahci)**, and `abi::power::ASK_INSTALLING` (power off refused while installing).
+  - **installer-gui64-test:** refuse and cancel (hash-checked), a blkdebug EIO mid-copy, encrypted and plain installs, then UEFI and SeaBIOS boots with log-in.
+  - **boot64's EXPECT_NAMES gains `mnt.release`.**
+- **widgets-1:** 04572272c / 47d554d5, on look-1. Toolkit 3.3, libtaajui 1.4.
+  - **New:** combo, radio, tabs, password field (never spoken, wiped), split, progress, slider, spin, toolbar, status bar, date and colour pickers; display event 31 (reduce motion).
+- **libc-conf-1:** fd5c918e6, **on webkit-libc-2 plus random-failsafe-1 plus box-allowlist-1 (merged in, no rebase). Merge after them.**
+  - libc-test went from 324 to **351/419 on x86_64** and from 319 to **346 on AArch64**: real before-boots of main on the same kernel. The old 274/269 baselines were stale.
+  - **The overlaps with your branches:** libintl and `intl` in LIBC_C; clib's ports part runs webkit's checks, then random_failures, then held.
+  - **Still in progress: a lie on main.** The file service's default `Store::set_times` says Ok and keeps nothing (so futimens on /tmp succeeds and does nothing); exFAT and NTFS ignore the times; a time of 0 reads back as "not kept". Being fixed on libc-conf-1: RamStore keeps times, the default returns NotSupported, and exFAT/NTFS get theirs set or an honest error.
+- **smb-1** (K302): ac578e774 / 14e671ed. An SMB 3.1.1 client of our own, in Rust (not libsmb2); passes against Samba 4.23.6. Review round 8 is running.
+  - **`Store::streams()` is new** (default true): smbfs refuses streams at open, so a failed write can never be lost silently.
+  - **New IDL `idl/smb.idl`:** names `smb`, `smb.look` and `smb.admin`, all admin-only.
+- **Started:** igb-1 (K308, the Intel igb NIC driver, tested on QEMU's 82576) and i18n-1 (K307: translations, gettext .mo catalogues, German; C's gettext waits for webkit-libc-2's libintl to merge).
+
+Next mail 678.
