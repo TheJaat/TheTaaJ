@@ -140,8 +140,9 @@ pub fn describe(text: &str) -> Vec<(usize, String, String)> {
 
 /// SSH_MSG_USERAUTH_REQUEST (RFC 4252 5): the signed request's kind.
 const USERAUTH_REQUEST: u8 = 50;
-/// A session id: the first exchange's hash, SHA-256 for the key exchange
-/// TheTaaJ's server makes (curve25519-sha256).
+/// A session id: the first exchange's hash, SHA-256 for both key
+/// exchanges TheTaaJ's server makes (mlkem768x25519-sha256, and
+/// curve25519-sha256).
 pub const SESSION_ID: usize = 32;
 
 /// Why a proof is not one. Said in logind's log, never to the client.

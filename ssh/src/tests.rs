@@ -7,7 +7,7 @@
 //! shares no code with this crate) and tests/openssh.rs's (sshd itself).
 
 use super::*;
-use crypto::mlkem::EK;
+use crypto::mlkem::{CT, EK};
 use crypto::Ours;
 use kex::Method;
 
@@ -40,11 +40,16 @@ struct Options {
     other_host_key_type: bool,
     /// Lines before its version line.
     preamble: &'static str,
+    /// Changes its share (S_REPLY): on the way, after it is signed; or,
+    /// with `change_signed`, before it is hashed and signed, its own K
+    /// kept (ssh-pq-tests-1).
+    change_share: Option<fn(&mut Vec<u8>)>,
+    change_signed: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { methods: "mlkem768x25519-sha256,curve25519-sha256", ciphers: "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com", strict: true, stray: false, wrong_reset: false, bad_signature: false, other_host_key_type: false, preamble: "" }
+        Options { methods: "mlkem768x25519-sha256,curve25519-sha256", ciphers: "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com", strict: true, stray: false, wrong_reset: false, bad_signature: false, other_host_key_type: false, preamble: "", change_share: None, change_signed: false }
     }
 }
 
@@ -168,6 +173,14 @@ impl Server {
             wire::mpint(&mut k, &k_cl);
             (x25519_public.to_vec(), k)
         };
+        let mut server_share = server_share;
+        let (change_share, change_signed) = (self.options.change_share, self.options.change_signed);
+        let change = |share: &mut Vec<u8>, signed: bool| {
+            if let Some(change) = change_share.filter(|_| change_signed == signed) {
+                change(share);
+            }
+        };
+        change(&mut server_share, true);
         let host_public = Ours::ed25519_public(&self.host_seed);
         let ecdsa_host = keys::P256Identity::new([0x21; 32], String::new()).expect("a P-256 key");
         let ecdsa_public = keys::PublicKey::P256(ecdsa_host.public);
@@ -192,6 +205,7 @@ impl Server {
             wire::string(&mut blob, &signature);
             blob
         };
+        change(&mut server_share, false);
         let mut reply = alloc::vec![KEX_ECDH_REPLY];
         wire::string(&mut reply, &host_blob);
         wire::string(&mut reply, &server_share);
@@ -473,6 +487,66 @@ fn refusals_end_it() {
 fn a_bad_host_signature_is_refused() {
     let error = connect(Options { bad_signature: true, ..Options::default() }, "echo hello").err();
     assert_eq!(error, Some(Error::BadSignature));
+}
+
+/// The first exchange, the server's hybrid share changed by `change` -
+/// on the way, or (`signed`) before the server hashed and signed it:
+/// the client's error, and the reason of the DISCONNECT it sent back.
+fn a_changed_reply(change: fn(&mut Vec<u8>), signed: bool) -> (Error, u32) {
+    let mut client = client("x", 1);
+    let mut server = Server::new(Options { change_share: Some(change), change_signed: signed, ..Options::default() });
+    client.receive(&server.take()).unwrap();
+    let packets = server.packets(&client.take_output());
+    server.reply(&packets[0], &packets[1]);
+    let error = client.receive(&server.take()).expect_err("the reply refused");
+    assert_eq!(client.host_key(), None, "no host key to trust");
+    let packets = server.packets(&client.take_output());
+    assert_eq!(packets.len(), 1, "DISCONNECT alone");
+    assert_eq!(packets[0][0], DISCONNECT);
+    assert_eq!(client.receive(b"more"), Err(error.clone()));
+    (error, Reader::new(&packets[0][1..]).u32().unwrap())
+}
+
+/// ssh-pq-tests-1: an S_REPLY of mlkem768x25519-sha256 that is not
+/// one (a byte short, a byte long, empty, an X25519 key of zero or of a
+/// low-order point) ends the exchange, the server told why.
+#[test]
+fn a_hybrid_reply_that_is_not_one_is_refused() {
+    let changes: [fn(&mut Vec<u8>); 5] = [
+        |share| {
+            share.pop();
+        },
+        |share| share.push(0),
+        |share| share.clear(),
+        |share| {
+            let at = share.len() - 32;
+            share[at..].fill(0);
+        },
+        |share| {
+            let at = share.len() - 32;
+            share[at..].fill(0);
+            share[at] = 1;
+        },
+    ];
+    for (at, change) in changes.into_iter().enumerate() {
+        for signed in [false, true] {
+            assert_eq!(a_changed_reply(change, signed), (Error::BadShare, KEY_EXCHANGE_FAILED), "change {at}, signed {signed}");
+        }
+    }
+}
+
+/// A changed ML-KEM ciphertext: the client's implicit rejection makes
+/// another K, never an error, so the host key's signature is not on
+/// the client's H. On the way, H differs in the share too; changed
+/// before signing, the share in H is the client's and K alone differs.
+#[test]
+fn a_changed_ciphertext_is_refused() {
+    let changes: [fn(&mut Vec<u8>); 2] = [|share| share[0] ^= 1, |share| share[CT / 2] ^= 0x80];
+    for change in changes {
+        for signed in [false, true] {
+            assert_eq!(a_changed_reply(change, signed), (Error::BadSignature, KEY_EXCHANGE_FAILED), "signed {signed}");
+        }
+    }
 }
 
 #[test]

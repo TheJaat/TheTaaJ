@@ -92,6 +92,8 @@ fn kept(path: &Path) -> HostKey {
 #[derive(Debug, Default)]
 struct Seen {
     user: Option<String>,
+    /// The key exchange method agreed.
+    method: Option<&'static str>,
     rekeys: u32,
     error: Option<String>,
     asked: u32,
@@ -221,6 +223,7 @@ fn serve<S: Suite>(listener: TcpListener, hosts: Vec<HostKey>, user: String, key
     }
     let _ = stream.write_all(&server.take_output());
     seen.user = server.user().map(String::from);
+    seen.method = server.negotiated().map(|n| n.method.name());
     seen.rekeys = server.rekeys();
     seen
 }
@@ -313,10 +316,13 @@ fn the_rest<S: Suite>(ssh: &Path, setup: &Setup) {
     assert_eq!(output.status.code(), Some(7));
     if std::env::var_os("SSHD1_VERBOSE").is_none() { assert_eq!(output.stderr, b"it failed\n"); }
 
-    // 3 MB through new key exchanges every 64 KiB, which the client asks for.
+    // 3 MB through new key exchanges every 64 KiB, which the client asks
+    // for - in the hybrid, named (ssh-pq-tests-1): not left to the
+    // client's default.
     let n = 3_000_000;
-    let (output, seen) = run::<S>(ssh, setup, &setup.user_key, &format!("count {n}"), b"", &["RekeyLimit=64K"]);
+    let (output, seen) = run::<S>(ssh, setup, &setup.user_key, &format!("count {n}"), b"", &["KexAlgorithms=mlkem768x25519-sha256", "RekeyLimit=64K"]);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(seen.method, Some("mlkem768x25519-sha256"));
     assert_eq!(output.stdout.len(), n);
     assert!(output.stdout.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8), "every byte as sent");
     if std::env::var_os("SSHD1_VERBOSE").is_some() { std::fs::write("/tmp/claude-1000/sshd1-client.log", &output.stderr).unwrap(); }

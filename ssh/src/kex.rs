@@ -267,6 +267,31 @@ fn agree(lists: &Lists, choose: impl Fn(&str, &str) -> Option<&'static str>, str
     Ok(Negotiated { method, out, into, strict, host_key, skip_guess })
 }
 
+/// Secret bytes on their way into K, wiped when dropped - on every
+/// path out, a refusal's included.
+struct Wiped<const N: usize>([u8; N]);
+
+impl<const N: usize> Drop for Wiped<N> {
+    fn drop(&mut self) {
+        ct::wipe(&mut self.0);
+    }
+}
+
+/// X25519's shared secret; BadShare for the all-zero one (a low-order
+/// point's, RFC 7748 6.1).
+fn x25519_shared<S: Suite>(secret: &[u8; 32], theirs: &[u8; 32]) -> Result<Wiped<32>, Error> {
+    S::x25519_shared(secret, theirs).map(Wiped).map_err(|_| Error::BadShare)
+}
+
+/// The hybrid's K onto `out`: SHA-256(K_mlkem || K_x25519), as a string.
+fn hybrid_k<S: Suite>(k_pq: &Wiped<32>, k_cl: &Wiped<32>, out: &mut Vec<u8>) {
+    let mut both = Wiped([0u8; 64]);
+    both.0[..32].copy_from_slice(&k_pq.0);
+    both.0[32..].copy_from_slice(&k_cl.0);
+    let hashed = Wiped(S::sha256(&both.0));
+    wire::string(out, &hashed.0);
+}
+
 /// The server's half of the exchange (sshd-1), from the client's Q_C:
 /// its Q_S, and K encoded as the hash takes it. `x25519` and `mlkem`
 /// are random. BadShare for a share of the wrong length, an ML-KEM key
@@ -277,9 +302,8 @@ pub fn server_share<S: Suite>(method: Method, theirs: &[u8], x25519: &[u8; 32], 
     match method {
         Method::Curve25519 => {
             let theirs: &[u8; 32] = theirs.try_into().map_err(|_| Error::BadShare)?;
-            let mut shared = S::x25519_shared(x25519, theirs).map_err(|_| Error::BadShare)?;
-            wire::mpint(&mut k, &shared);
-            ct::wipe(&mut shared);
+            let shared = x25519_shared::<S>(x25519, theirs)?;
+            wire::mpint(&mut k, &shared.0);
             Ok((public.to_vec(), k))
         }
         Method::MlKem768X25519 => {
@@ -289,18 +313,10 @@ pub fn server_share<S: Suite>(method: Method, theirs: &[u8], x25519: &[u8; 32], 
             let (ek, their_x25519) = theirs.split_at(EK);
             let ek: &[u8; EK] = ek.try_into().expect("EK bytes");
             let their_x25519: &[u8; 32] = their_x25519.try_into().expect("32 bytes");
-            let mut both = [0u8; 64];
-            both[32..].copy_from_slice(&S::x25519_shared(x25519, their_x25519).map_err(|_| Error::BadShare)?);
-            let (mut k_pq, ciphertext) = S::mlkem768_encapsulate(ek, mlkem).map_err(|_| {
-                ct::wipe(&mut both);
-                Error::BadShare
-            })?;
-            both[..32].copy_from_slice(&k_pq);
-            ct::wipe(&mut k_pq);
-            let mut hashed = S::sha256(&both);
-            ct::wipe(&mut both);
-            wire::string(&mut k, &hashed);
-            ct::wipe(&mut hashed);
+            let k_cl = x25519_shared::<S>(x25519, their_x25519)?;
+            // BadShare for a key failing FIPS 203's modulus check.
+            let (k_pq, ciphertext) = S::mlkem768_encapsulate(ek, mlkem).map(|(k_pq, ciphertext)| (Wiped(k_pq), ciphertext)).map_err(|_| Error::BadShare)?;
+            hybrid_k::<S>(&k_pq, &k_cl, &mut k);
             let mut share = ciphertext.to_vec();
             share.extend_from_slice(&public);
             Ok((share, k))
@@ -355,9 +371,8 @@ impl Ephemeral {
         match self {
             Ephemeral::Curve { secret, .. } => {
                 let theirs: &[u8; 32] = theirs.try_into().map_err(|_| Error::BadShare)?;
-                let mut k = S::x25519_shared(secret, theirs).map_err(|_| Error::BadShare)?;
-                wire::mpint(&mut out, &k);
-                ct::wipe(&mut k);
+                let k = x25519_shared::<S>(secret, theirs)?;
+                wire::mpint(&mut out, &k.0);
             }
             Ephemeral::Hybrid { decapsulation, secret, .. } => {
                 if theirs.len() != CT + 32 {
@@ -366,13 +381,12 @@ impl Ephemeral {
                 let (ciphertext, x25519) = theirs.split_at(CT);
                 let ciphertext: &[u8; CT] = ciphertext.try_into().expect("CT bytes");
                 let x25519: &[u8; 32] = x25519.try_into().expect("32 bytes");
-                let mut both = [0u8; 64];
-                both[32..].copy_from_slice(&S::x25519_shared(secret, x25519).map_err(|_| Error::BadShare)?);
-                both[..32].copy_from_slice(&S::mlkem768_decapsulate(decapsulation, ciphertext));
-                let mut k = S::sha256(&both);
-                ct::wipe(&mut both);
-                wire::string(&mut out, &k);
-                ct::wipe(&mut k);
+                let k_cl = x25519_shared::<S>(secret, x25519)?;
+                // Never an error: a ciphertext not made for our key gives
+                // the implicit rejection's secret, so K differs from the
+                // server's and its signature on H fails.
+                let k_pq = Wiped(S::mlkem768_decapsulate(decapsulation, ciphertext));
+                hybrid_k::<S>(&k_pq, &k_cl, &mut out);
             }
         }
         Ok(out)
@@ -510,6 +524,179 @@ mod tests {
         let mut longer = whole.clone();
         longer.push(0);
         assert_eq!(negotiate(&longer), Err(Error::Malformed));
+    }
+
+    use crypto::Ours;
+
+    /// `$test::<S>()` for our suite and, with the feature, the audited
+    /// libraries' (X25519 is theirs there; ML-KEM ours in both).
+    macro_rules! each_suite {
+        ($test:ident) => {
+            $test::<Ours>();
+            #[cfg(feature = "audited")]
+            $test::<crypto::Audited>();
+        };
+    }
+
+    /// A client's hybrid half, its C_INIT, the server's S_REPLY to it and
+    /// the server's K.
+    fn hybrid<S: Suite>() -> (Ephemeral, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let client = Ephemeral::new::<S>(Method::MlKem768X25519, [0x71; 32], &[0x72; 64]);
+        let init = client.share();
+        let (reply, k) = server_share::<S>(Method::MlKem768X25519, &init, &[0x73; 32], &[0x74; 32]).expect("a good C_INIT");
+        (client, init, reply, k)
+    }
+
+    /// `share` with its last 32 bytes (the X25519 key) `key`.
+    fn with_x25519(share: &[u8], key: &[u8; 32]) -> Vec<u8> {
+        let mut out = share[..share.len() - 32].to_vec();
+        out.extend_from_slice(key);
+        out
+    }
+
+    fn hex(text: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (at, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[2 * at..2 * at + 2], 16).unwrap();
+        }
+        out
+    }
+
+    /// X25519 keys whose result is all zeros whatever the secret (RFC
+    /// 7748 6.1; libsodium's list): zero, one, the two points of order
+    /// 8, p - 1, and p and p + 1 (zero and one, not reduced); and zero
+    /// with the top bit set, which X25519 masks away.
+    fn low_order() -> [[u8; 32]; 8] {
+        let mut top = [0u8; 32];
+        top[31] = 0x80;
+        [
+            [0; 32],
+            hex("0100000000000000000000000000000000000000000000000000000000000000"),
+            hex("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+            hex("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"),
+            hex("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+            hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+            hex("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+            top,
+        ]
+    }
+
+    #[test]
+    fn the_hybrid_agrees_with_itself() {
+        each_suite!(the_hybrid_agrees_with_itself_in);
+    }
+
+    fn the_hybrid_agrees_with_itself_in<S: Suite>() {
+        let (client, init, reply, k) = hybrid::<S>();
+        assert_eq!((init.len(), reply.len(), k.len()), (EK + 32, CT + 32, 4 + 32));
+        assert_eq!(client.shared::<S>(&reply), Ok(k));
+    }
+
+    /// C_INIT and S_REPLY one byte short, one byte long, and empty: each
+    /// side refuses the other's, in either method.
+    #[test]
+    fn shares_of_the_wrong_length_are_refused() {
+        each_suite!(shares_of_the_wrong_length_are_refused_in);
+    }
+
+    fn shares_of_the_wrong_length_are_refused_in<S: Suite>() {
+        let (client, init, reply, _) = hybrid::<S>();
+        let longer = |share: &[u8]| [share, &[0]].concat();
+        for wrong in [&init[..init.len() - 1], &longer(&init), &[]] {
+            assert_eq!(server_share::<S>(Method::MlKem768X25519, wrong, &[0x73; 32], &[0x74; 32]), Err(Error::BadShare), "C_INIT of {} bytes", wrong.len());
+        }
+        for wrong in [&reply[..reply.len() - 1], &longer(&reply), &[]] {
+            assert_eq!(client.shared::<S>(wrong), Err(Error::BadShare), "S_REPLY of {} bytes", wrong.len());
+        }
+        // A hybrid share to a curve25519 side, and a curve25519 one to
+        // a hybrid side.
+        assert_eq!(server_share::<S>(Method::Curve25519, &init, &[0x73; 32], &[0x74; 32]), Err(Error::BadShare));
+        assert_eq!(client.shared::<S>(&reply[CT..]), Err(Error::BadShare));
+        let curve = Ephemeral::new::<S>(Method::Curve25519, [0x75; 32], &[0; 64]);
+        let init = curve.share();
+        let (reply, k) = server_share::<S>(Method::Curve25519, &init, &[0x73; 32], &[0x74; 32]).unwrap();
+        assert_eq!(curve.shared::<S>(&reply), Ok(k));
+        for wrong in [&init[..31], &longer(&init), &[]] {
+            assert_eq!(server_share::<S>(Method::Curve25519, wrong, &[0x73; 32], &[0x74; 32]), Err(Error::BadShare));
+        }
+        for wrong in [&reply[..31], &longer(&reply), &[]] {
+            assert_eq!(curve.shared::<S>(wrong), Err(Error::BadShare));
+        }
+    }
+
+    /// An X25519 key that makes the all-zero secret, beside a good
+    /// ML-KEM half: refused by both sides, as curve25519-sha256 refuses
+    /// it. The ML-KEM half does not make up for it: the hybrid needs
+    /// both.
+    #[test]
+    fn low_order_x25519_keys_are_refused() {
+        each_suite!(low_order_x25519_keys_are_refused_in);
+    }
+
+    fn low_order_x25519_keys_are_refused_in<S: Suite>() {
+        let (client, init, reply, _) = hybrid::<S>();
+        let curve = Ephemeral::new::<S>(Method::Curve25519, [0x75; 32], &[0; 64]);
+        for key in low_order() {
+            assert_eq!(server_share::<S>(Method::MlKem768X25519, &with_x25519(&init, &key), &[0x73; 32], &[0x74; 32]), Err(Error::BadShare), "C_INIT with {key:02x?}");
+            assert_eq!(client.shared::<S>(&with_x25519(&reply, &key)), Err(Error::BadShare), "S_REPLY with {key:02x?}");
+            assert_eq!(server_share::<S>(Method::Curve25519, &key, &[0x73; 32], &[0x74; 32]), Err(Error::BadShare));
+            assert_eq!(curve.shared::<S>(&key), Err(Error::BadShare));
+        }
+    }
+
+    /// FIPS 203 7.2's modulus check: an encapsulation key with a
+    /// coefficient of q (3329) or more is refused, not encapsulated to -
+    /// the first coefficient and the last, whose 12 bits straddle bytes
+    /// differently. One just under q is a key.
+    #[test]
+    fn an_encapsulation_key_failing_the_modulus_check_is_refused() {
+        each_suite!(an_encapsulation_key_failing_the_modulus_check_is_refused_in);
+    }
+
+    fn an_encapsulation_key_failing_the_modulus_check_is_refused_in<S: Suite>() {
+        let (_, init, _, _) = hybrid::<S>();
+        let first = |c: u16| {
+            let mut share = init.clone();
+            share[0] = c as u8;
+            share[1] = (share[1] & 0xf0) | (c >> 8) as u8;
+            share
+        };
+        // Coefficient 255 of the third polynomial: the high nibble of
+        // byte 1150 and all of byte 1151.
+        let last = |c: u16| {
+            let mut share = init.clone();
+            let at = 2 * 384 + 127 * 3;
+            share[at + 1] = (share[at + 1] & 0x0f) | ((c & 0x0f) << 4) as u8;
+            share[at + 2] = (c >> 4) as u8;
+            share
+        };
+        for c in [3329, 3330, 4095] {
+            for share in [first(c), last(c)] {
+                assert_eq!(server_share::<S>(Method::MlKem768X25519, &share, &[0x73; 32], &[0x74; 32]), Err(Error::BadShare), "coefficient {c}");
+            }
+        }
+        for share in [first(3328), last(3328), first(0)] {
+            assert!(server_share::<S>(Method::MlKem768X25519, &share, &[0x73; 32], &[0x74; 32]).is_ok());
+        }
+    }
+
+    /// A ciphertext changed on the way: ML-KEM's implicit rejection
+    /// gives a secret, never an error - but not the server's, so K is
+    /// not the server's (and its signature on H fails: tests.rs).
+    #[test]
+    fn a_changed_ciphertext_gives_another_k() {
+        each_suite!(a_changed_ciphertext_gives_another_k_in);
+    }
+
+    fn a_changed_ciphertext_gives_another_k_in<S: Suite>() {
+        let (client, _, reply, k) = hybrid::<S>();
+        for at in [0, CT / 2, CT - 1] {
+            let mut changed = reply.clone();
+            changed[at] ^= 1;
+            let theirs = client.shared::<S>(&changed).expect("implicit rejection, not an error");
+            assert_ne!(theirs, k, "byte {at} changed");
+            assert_eq!(theirs.len(), k.len());
+        }
     }
 
     #[test]

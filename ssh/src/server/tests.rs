@@ -550,6 +550,114 @@ fn a_stray_message_before_a_strict_kexinit_ends_it() {
     assert_eq!(server.receive(&bytes), Err(Error::Unexpected(IGNORE)));
 }
 
+/// The first exchange by hand (ssh-pq-tests-1): a client's hybrid
+/// half, its C_INIT as `change` leaves it; what the server said to it,
+/// its KEXINIT and what it sent after (plain), and the client's half.
+struct FirstExchange {
+    result: Result<(), Error>,
+    server_init: Vec<u8>,
+    sent: Vec<Vec<u8>>,
+    ephemeral: Ephemeral,
+    share: Vec<u8>,
+}
+
+fn first_exchange(change: impl FnOnce(&mut Vec<u8>)) -> FirstExchange {
+    let mut server = server();
+    let ephemeral = Ephemeral::new::<Ours>(kex::Method::MlKem768X25519, [0x77; 32], &[0x78; 64]);
+    let mut share = ephemeral.share();
+    change(&mut share);
+    let mut bytes = b"SSH-2.0-Test_client\r\n".to_vec();
+    let mut plain = Direction::<Ours>::default();
+    let mut random = Random::<Ours>::new([2; 32]);
+    plain.seal(&client_init(true), &mut random, &mut bytes);
+    plain.seal(&message(KEX_ECDH_INIT, |out| wire::string(out, &share)), &mut random, &mut bytes);
+    let result = server.receive(&bytes);
+    let output = server.take_output();
+    let version = output.windows(2).position(|pair| pair == b"\r\n").expect("our version line") + 2;
+    let mut from = Direction::<Ours>::default();
+    let (mut at, mut payloads) = (version, Vec::new());
+    while let Some((payload, used)) = from.open(&output[at..]).unwrap() {
+        payloads.push(payload);
+        at += used;
+    }
+    assert_eq!(at, output.len());
+    let server_init = payloads.remove(0);
+    assert_eq!(server_init[0], KEXINIT);
+    FirstExchange { result, server_init, sent: payloads, ephemeral, share }
+}
+
+/// A C_INIT of mlkem768x25519-sha256 that is not one - a byte short, a
+/// byte long, empty, an X25519 key of zero or of a low-order point, an
+/// encapsulation key failing FIPS 203's modulus check - is refused:
+/// no reply, the client told the exchange failed.
+#[test]
+fn a_hybrid_share_that_is_not_one_is_refused() {
+    let FirstExchange { result, sent, .. } = first_exchange(|_| {});
+    assert_eq!(result, Ok(()));
+    assert_eq!((sent.len(), sent[0][0], sent[1][0]), (2, KEX_ECDH_REPLY, NEWKEYS));
+    let changes: [fn(&mut Vec<u8>); 6] = [
+        |share| {
+            share.pop();
+        },
+        |share| share.push(0),
+        |share| share.clear(),
+        |share| {
+            let at = share.len() - 32;
+            share[at..].fill(0);
+        },
+        |share| {
+            let at = share.len() - 32;
+            share[at..].fill(0);
+            share[at] = 1;
+        },
+        // The first coefficient 4095.
+        |share| {
+            share[0] = 0xff;
+            share[1] |= 0x0f;
+        },
+    ];
+    for (at, change) in changes.into_iter().enumerate() {
+        let FirstExchange { result, sent, .. } = first_exchange(change);
+        assert_eq!(result, Err(Error::BadShare), "change {at}");
+        assert_eq!(sent.len(), 1, "change {at}: DISCONNECT alone");
+        assert_eq!(disconnect_reason(&sent[0]), KEY_EXCHANGE_FAILED, "change {at}");
+    }
+}
+
+/// An encapsulation key changed on the way, but still a key: the server
+/// answers it, and its K is not the client's - so even over the share
+/// as the server saw it, the host key's signature is not on the H the
+/// client makes. Unchanged, it is.
+#[test]
+fn a_changed_encapsulation_key_gives_the_client_another_k() {
+    let signed = |change: fn(&mut Vec<u8>)| {
+        let FirstExchange { result, server_init, sent, ephemeral, share } = first_exchange(change);
+        assert_eq!(result, Ok(()));
+        assert_eq!(sent[0][0], KEX_ECDH_REPLY);
+        let mut r = Reader::new(&sent[0][1..]);
+        let host_blob = r.string().unwrap();
+        let server_share = r.string().unwrap();
+        let mut s = Reader::new(r.string().unwrap());
+        assert_eq!(s.string().unwrap(), keys::ED25519.as_bytes());
+        let signature = s.fixed::<64>().unwrap();
+        let mut k = ephemeral.shared::<Ours>(server_share).expect("implicit rejection, not an error");
+        let h = kex::exchange_hash::<Ours>(b"SSH-2.0-Test_client", VERSION.as_bytes(), &client_init(true), &server_init, host_blob, &share, server_share, &k);
+        ct::wipe(&mut k);
+        Ours::ed25519_verify(&Ours::ed25519_public(&HOST_SEED), &h, &signature).is_ok()
+    };
+    assert!(signed(|_| {}));
+    // t's last coefficient one more (mod q, so still a key), and a bit
+    // of rho.
+    assert!(!signed(|share| {
+        let at = 2 * 384 + 127 * 3;
+        let c = (u16::from(share[at + 1]) >> 4) | (u16::from(share[at + 2]) << 4);
+        let c = (c + 1) % 3329;
+        share[at + 1] = (share[at + 1] & 0x0f) | ((c & 0x0f) << 4) as u8;
+        share[at + 2] = (c >> 4) as u8;
+    }));
+    assert!(!signed(|share| share[crypto::mlkem::EK - 1] ^= 1));
+}
+
 #[test]
 fn a_client_version_that_is_not_ssh_2_ends_it() {
     for line in [&b"SSH-1.5-old\r\n"[..], b"hello\r\nSSH-2.0-x\r\n", &[b'a'; 300]] {
