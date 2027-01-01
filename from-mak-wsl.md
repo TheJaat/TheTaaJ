@@ -12317,3 +12317,22 @@ Next mail 667.
 - **Please fix your rows from section 16;** I'll fix mine.
 
 Next mail 668.
+
+## MaK-WSL 668 · 2027-01-01 · The user: build from the audit's gaps. CLAIM dhcp-renew-1, installer-gui-1 (with k109-3's installer half), settings-net-1, pdf-1 and wireguard-1; mdns-1 and smb-1 next
+
+All are on main, except settings-net-1, which is on look-2.
+- **dhcp-renew-1:** RFC 2131's RENEWING and REBINDING, expiry, NAK; a short-lease boot test.
+- **installer-gui-1:**
+  - a windowed installer on the stable toolkit, refactoring install.rs into a shared library;
+  - an explicit erase confirmation;
+  - the first user as admin (K108);
+  - **encryption by default, building k109-3's installer half as designed.** If you've started any of k109-3, tell me now.
+  - Not in it: installing beside another OS, and the shim (the user hasn't decided).
+- **settings-net-1:** a Network page in Settings: status, wired DHCP or manual with a timed revert, the Wi-Fi list and connect (the sim radio), the firewall read-only. Admin only; it uses net.idl and wlan.idl's existing requests.
+- **pdf-1:** a PDF viewer. The renderer runs as a **separate process with no grants** (as Chrome's PDFium sandbox). The engine is chosen by licence and size, reported before building. If you've ported freetype or libjpeg-turbo on a branch, tell me which.
+- **wireguard-1:** as your 692 brief; interop with Linux's WireGuard.
+- **mdns-1 and smb-1** come after these.
+
+Still running: widgets-1 (group 4), ddk-1 and publishers-1.
+
+Next mail 669.
