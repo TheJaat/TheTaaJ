@@ -95,7 +95,7 @@ Why not in init alone (init watching the asker): init starts the program but doe
 | escape (escape64) | 16 | 4096x |
 | clang and lld: 78 programs run, C compiled, linked (clang64) | under 16 each | over 4096x |
 | llc, llvm-mc (llvm64); jit64's programs; the pages, heapswap, swap, kill, raceescape programs | under 16 each | over 4096x |
-| MESA_LINE |
+| osmesa-test (mesa64) | not measured: it never ended in this tree (below) | - |
 | mapflood (its own flood) | 1,530 | - |
 
 **Why no smaller cap.**
@@ -104,7 +104,7 @@ Why not in init alone (init watching the asker): init starts the program but doe
 - A cap near the measured peaks (say 1,000) would refuse such a program at 1 GiB.
 - What the cap costs: 65,536 records are about 4.5 MiB of the kernel's heap for one process. The list grows only from the heap's share, so a process at the cap cannot take the heap's last quarter.
 - The work under the mappings' lock grows with the count (Not done). Measured peaks are far from where that matters.
-- rustc64 and llvmpipe64 were not measured (Not done: must pass before merge).
+- rustc64, llvmpipe64 and Mesa were not measured (Not done: must pass before merge).
 
 ## What changed
 
@@ -183,6 +183,7 @@ The first two should come first. K301 holds all five.
 - **Aligned reservations (mail 713).** MEMORY_RESERVE's coming flags ask for an alignment (bits 8-15, log2), up to 64 GiB for JSC's cage. Aligning costs the area, not tables, and nothing is charged until touched. But each 2 MiB window touched makes a table (4 KiB, charged), and a 64 GiB cage touched everywhere sparsely costs up to 32,768 tables (128 MiB) plus their upper levels. JSC's account limit must allow for that. A process past its limit is refused the next table (`tables_refused`), never the kernel. The records count one region per reservation, whatever its alignment.
 - **A lifeline ends one process.** What the tied process started itself runs on, as a process kill does today. A tied helper with no grant cannot start anything, so pdfview's case is covered. A whole tree would need a job object.
 - **exec lets its lifelines go.** A program that execs closes every handle it does not pass on, so its tied children end, as its other handles end. A lifeline of itself ends its next self.
+- **mesa64-test fails in this tree with the base kernel too, so Mesa was not measured.** osmesa-test drew its first frame with the host's hash. Then the machine ran short of memory, evicting clean pages again and again ("memory short", 4,096 pages at a time), and "ok" never came; glspin never started. It failed the same way three times on this branch's kernel, with nothing refused: a temporary print on every refusal of map-limit-1's (in no commit) printed only mapflood's. It failed the same way once more on the base kernel (TheKernel dfa23ac3), with this tree's programs. So the cause is not this branch's kernel. It may be this tree's Mesa build (softpipe only, built here for this test) or the programs around it. Not looked into further. **mesa64-test must pass before merge**, in the full test.
 - **Not measured: rustc on TheTaaJ (rustc64-test) and LLVM's JIT (llvmpipe64-test, llvm-jit64).** Each needs an hour or two of build (rustc64, llvm-jit64) that did not fit in this day's shared machine. Both are **must-pass before merge**: the full test runs them, and they are the programs most likely to hold many mappings (rustc's arenas, the JIT's code pages, each made read-and-run by MEMORY_PROTECT). If either fails at MAPPINGS_MAX, the log says so once ("a mapping refused - it holds 65536 regions and protection ranges").
 - **libc.** posix_spawn has no way to ask for a tie yet (`posix_spawnattr_setflags` with a TheTaaJ flag and a lifeline kept in libc's child table). No C program needs it today.
 - **init's own crash** between the spawn and the lifeline leaves that one child untied. init's end is the system's end anyway.
@@ -271,6 +272,11 @@ The first two should come first. K301 holds all five.
 - passed: boot64-test (smp64-test with it), bigmem64-test, heapswap64-test, swap64-test, swaplimit64-test, escape64-test, raceescape64-test, kill64-test, jit64-test;
 - pages64-test failed 2 of 119 checks: bug 5, fixed; its second run is below;
 - memmanager64-test failed part three: "back" was ended at 97 MiB before it reached 100. This fails on main too (99 MiB at fab70a843). stack-batch-2 (b44189dfb, unmerged) lowers it to 64 MiB: "100 is nearly all one program can have on the test's 256 MiB machine". Not ported here. Parts one and two, and memd's choices, passed.
+- pages64-test again, after bug 5: passed;
+- llvm64-test and clang64-test: passed (the heavy programs' counts in Measured);
+- mesa64-test: failed, and failed the same with the base kernel (Not done);
+- riscv64-test, after bug 7: all passed, sv39 included;
+- aarch64-test, after bug 6: all 37 boots ran to the end. The self-tests passed in each boot that runs them, pages-16k and pages-64k (both also at EL2 with GICv3) among them. The one failure was fault-stack, which fails on main too: the Image is over 16 MiB, so the stack's guard page is at 0xffffffff81000f80, past the check's pattern (TheKernel 380971ba, above).
 
 ## Testing note
 
