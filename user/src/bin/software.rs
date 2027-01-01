@@ -43,7 +43,7 @@ use core::fmt::Write;
 use gfx::Rect;
 use gui::text::Key;
 use gui::toolkit::{text_height, Button};
-use gui::widgets::{column, inset, row, Dialog, Form, FormEvent, List, Size, TextField, Widget};
+use gui::widgets::{column, inset, row, Dialog, Form, FormEvent, List, Size, TextField, Widget, CELL_WIDTH, SCROLL_BAR};
 use pkg::active::{self, Active};
 use pkg::catalog::{self, Catalog, Checked, Descriptions, Installed, Kept, Line};
 use pkg::details;
@@ -60,7 +60,7 @@ taaj::program!(main);
 
 macro_rules! log {
     ($($arg:tt)*) => {{
-        let mut line = Buffer::<800>::new();
+        let mut line = Buffer::<1400>::new();
         let _ = write!(line, "[software] ");
         let _ = writeln!(line, $($arg)*);
         let _ = taaj::debug_write(line.as_bytes());
@@ -148,8 +148,12 @@ impl Request {
 struct Asked {
     answers: Handle,
     what: &'static str,
-    /// The last quarter said to the screen reader.
+    /// The step whose quarters are said (a package's download), and the
+    /// last quarter said of it.
+    step: String,
     quarter: u64,
+    /// The wait for another change said once.
+    waiting: bool,
 }
 
 struct Software {
@@ -308,6 +312,12 @@ impl Software {
         self.form.field(FIELD).map(TextField::text).unwrap_or_default()
     }
 
+    /// How many characters a row of the list holds (a scroll bar's room
+    /// kept).
+    fn cells(&self) -> usize {
+        self.form.list(LIST).map_or(40, |list| (list.rect.width.saturating_sub(SCROLL_BAR + 12) / CELL_WIDTH) as usize)
+    }
+
     /// The list's rows and the view's buttons, for the view now.
     fn fill(&mut self) {
         let mut items: Vec<String> = Vec::new();
@@ -366,8 +376,12 @@ impl Software {
                         Some(_) => String::new(),
                         None => String::from(" - what it may use is not known"),
                     };
-                    items.push(alloc::format!("{} {} to {}{gains}", u.name, u.from, u.to));
-                    self.rows.push(Row::Program(u.name.clone()));
+                    // Wrapped as a page's lines are: what it gains is
+                    // the row's point.
+                    for piece in wrap(&alloc::format!("{} {} to {}{gains}", u.name, u.from, u.to), "", "  ", self.cells()) {
+                        items.push(piece);
+                        self.rows.push(Row::Program(u.name.clone()));
+                    }
                 }
                 if updates.is_empty() {
                     items.push(String::from("Everything installed is up to date with the list of programs"));
@@ -377,18 +391,24 @@ impl Software {
                 }
             }
             View::Page(name) => {
+                // Each line wrapped to the list's width: a permission
+                // line cut off at the edge would hide what it says (the
+                // first boot's screenshot).
+                let cells = self.cells();
                 for line in self.catalog.page(&name) {
-                    let (text, row) = match line {
-                        Line::Heading(text) => (text, Row::Line),
-                        Line::Fact(text) => (alloc::format!("  {text}"), Row::Line),
-                        Line::May(words) => (alloc::format!("  - {words}"), Row::Line),
+                    let (first, then, text) = match line {
+                        Line::Heading(text) => ("", "  ", text),
+                        Line::Fact(text) => ("  ", "    ", text),
+                        Line::May(words) => ("  - ", "    ", String::from(words)),
                         // The repository's words marked as theirs, not
                         // by indent alone: a line of theirs cannot pass
                         // for a permission line (code review round 1).
-                        Line::Theirs(text) => (alloc::format!("    | {text}"), Row::Line),
+                        Line::Theirs(text) => ("    | ", "    | ", text),
                     };
-                    items.push(text);
-                    self.rows.push(row);
+                    for piece in wrap(&text, first, then, cells) {
+                        items.push(piece);
+                        self.rows.push(Row::Line);
+                    }
                 }
                 if let Some(p) = self.catalog.program(&name) {
                     match (p.installed.is_some(), p.updatable(), p.listed.is_some()) {
@@ -406,7 +426,7 @@ impl Software {
             actions.retain(|a| *a == Action::Back);
         }
         let rows = items.join(" | ");
-        log!("list: {:?}: {} rows: {}", self.view, items.len(), cut(&rows, 600));
+        log!("list: {:?}: {} rows: {}", self.view, items.len(), cut(&rows, 1200));
         if let Some(list) = self.form.list_mut(LIST) {
             list.set_items(items);
             list.select_row(0);
@@ -422,7 +442,7 @@ impl Software {
         let height = text_height() + 16;
         let bottom = Rect::new(area.x + 12, area.y + area.height as i32 - height as i32 - 12, area.width - 24, height);
         let mut sizes = Vec::from([Size::Fill(1)]);
-        sizes.extend(actions.iter().map(|a| Size::Fixed((a.label().len() as u32 + 4) * text_height() / 2)));
+        sizes.extend(actions.iter().map(|a| Size::Fixed((a.label().len() as u32 + 2) * CELL_WIDTH)));
         let places = row(bottom, &sizes, 8);
         for (action, place) in actions.iter().zip(&places[1..]) {
             self.form.widgets.push(Widget::Button(Button::new(*place, action.label())));
@@ -460,7 +480,19 @@ impl Software {
         log!("view: {:?}", self.view);
         if let View::Page(name) = &self.view {
             // The permission lines, said as the page opens.
-            let may: Vec<String> = self.catalog.page(name).into_iter().filter_map(|line| if let Line::May(words) = line { Some(String::from(words)) } else { None }).collect();
+            // The section's every line - a failed check's or an update's
+            // "may also" too, not the permission lines alone (code review
+            // round 2) - up to the next heading.
+            let mut may: Vec<String> = Vec::new();
+            let mut within = false;
+            for line in self.catalog.page(name) {
+                match line {
+                    Line::Heading(text) => within = text == "What it may use",
+                    Line::May(words) if within => may.push(String::from(words)),
+                    Line::Fact(text) if within => may.push(text),
+                    _ => {}
+                }
+            }
             let said = alloc::format!("{name}. What it may use: {}", may.join(". "));
             log!("page {name}: {}", may.join("; "));
             self.app.say(&said);
@@ -615,7 +647,7 @@ impl Software {
         log!("asked softwared: {request:?}");
         self.app.say(what);
         self.set_status(alloc::format!("{what}..."));
-        self.asked = Some(Asked { answers: ours, what, quarter: 0 });
+        self.asked = Some(Asked { answers: ours, what, step: String::new(), quarter: 0, waiting: false });
     }
 
     /// softwared's answers, as many as are there.
@@ -630,8 +662,19 @@ impl Software {
                     if answer.status == 1 {
                         let text = if answer.total > 0 { alloc::format!("{}: {} of {}", answer.text, catalog::size(answer.done), catalog::size(answer.total)) } else { String::from(answer.text) };
                         let quarter = if answer.total > 0 { answer.done * 4 / answer.total } else { 0 };
-                        // Each package's download starts at 0 again: its
-                        // quarters said after the first, never "0%".
+                        // Each package's download its own quarters, said
+                        // after the first, never "0%" (code review round 2).
+                        if answer.total > 0 && asked.step != answer.text {
+                            asked.step = String::from(answer.text);
+                            asked.quarter = 0;
+                        }
+                        // A wait for another change (up to minutes) said
+                        // once, so a screen reader's user knows why nothing
+                        // moves.
+                        if answer.total == 0 && answer.text.starts_with("waiting for another change") && !asked.waiting {
+                            asked.waiting = true;
+                            self.app.say(answer.text);
+                        }
                         if quarter != asked.quarter && quarter > 0 && answer.total > 0 {
                             asked.quarter = quarter;
                             let said = alloc::format!("{}, {}: {}%", asked.what, answer.text, quarter * 25);
@@ -778,7 +821,10 @@ fn main() -> i64 {
     app.glyphs = taaj::fonts::toolkit_glyphs(&files, "software");
     let line = text_height() + 16;
     let parts = column(inset(app.bounds(), 12), &[Size::Fixed(line), Size::Fill(1), Size::Fixed(text_height() + 4), Size::Fixed(line)], 8);
-    let top = row(parts[0], &[Size::Fixed(9 * text_height() / 2), Size::Fixed(11 * text_height() / 2), Size::Fixed(12 * text_height() / 2), Size::Fixed(10 * text_height() / 2), Size::Fill(1)], 8);
+    // Each button as wide as its label and a cell either side (the first
+    // boot's screenshot: "Installed" was cut to "Installe").
+    let wide = |label: &str| Size::Fixed((label.len() as u32 + 2) * CELL_WIDTH);
+    let top = row(parts[0], &[wide("Browse"), wide("Updates"), wide("Installed"), wide("Refresh"), Size::Fill(1)], 8);
     let widgets = Vec::from([
         Widget::Button(Button::new(top[0], b"Browse")),
         Widget::Button(Button::new(top[1], b"Updates")),
@@ -870,4 +916,53 @@ fn cut(text: &str, max: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+/// `text` in rows of at most `cells` characters, broken between words
+/// where it can (a word longer than a row, a key's hex, anywhere): the
+/// first row after `first`, the rest after `then`.
+fn wrap(text: &str, first: &str, then: &str, cells: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::from(first);
+    let mut used = first.chars().count();
+    let mut fresh = true;
+    let whole = cells.saturating_sub(then.chars().count()).max(1);
+    for word in text.split(' ').filter(|w| !w.is_empty()) {
+        let mut word = word;
+        loop {
+            let length = word.chars().count();
+            let gap = usize::from(!fresh);
+            let room = cells.saturating_sub(used + gap);
+            if length <= room {
+                if !fresh {
+                    row.push(' ');
+                }
+                row.push_str(word);
+                used += gap + length;
+                fresh = false;
+                break;
+            }
+            // A word that fits a row of its own, or no room to start
+            // one here: the next row.
+            if !fresh && (length <= whole || room < 2) {
+                rows.push(core::mem::replace(&mut row, String::from(then)));
+                used = then.chars().count();
+                fresh = true;
+                continue;
+            }
+            // Longer than a row: as much as there is room for here.
+            let take = room.max(1);
+            let at = word.char_indices().nth(take).map_or(word.len(), |(i, _)| i);
+            if !fresh {
+                row.push(' ');
+            }
+            row.push_str(&word[..at]);
+            word = &word[at..];
+            rows.push(core::mem::replace(&mut row, String::from(then)));
+            used = then.chars().count();
+            fresh = true;
+        }
+    }
+    rows.push(row);
+    rows
 }
