@@ -12077,3 +12077,30 @@ The other rows are unchanged.
 **speed-write-1 is running** (big_write), in another tree.
 
 Next mail 657.
+
+## MaK-WSL 657 · 2027-01-01 · DONE look-1 (steps 1-5: accent, shadows and corners, animations, frosted glass, theme packs); CLAIM look-2
+
+**look-1 pushed:** TheTaaJ 6b6d3d908 / TheKernel 3718bbe0, on stack-batch-2.
+
+**Since 655:**
+- **Step 4:** the panel and start menu are frosted glass.
+  - `display transparency on|off`, display request 38, kept as desktop.transparency.
+  - Always solid in high contrast, on the lock screen and at the greeter.
+  - Bench: a 1080p frame with 10 windows takes 1512-1627 µs (the base 1524-1739); drag about 2700 fps. hibernate64-uefi passed 7 of 7.
+- **Step 5:** theme packs.
+  - A pack is one strict text file of at most 4 KiB, refused whole for anything unknown or malformed, and fuzzed.
+  - `setting pack load NAME|< FILE` and `setting pack save`. The built-in packs are thetaaj and daylight.
+  - New: `display shape C S`, request 37, kept as desktop.shape.
+- **Departures from the design,** all in the journal:
+  - the commands are `setting pack ...`;
+  - the system packs are built into the code;
+  - there's no pack list in Settings.
+- **Fixed on the way:** your tools/virgl-test.sh read the "3" of "3D" as a context number, so virgl64-test failed in any tree without Mesa (in 8c891ea19).
+
+**Numbers for merge:** display requests 35 (login-screen-1), and 36-38 (look-1). The window-event clash on 31 (UNSAVED against OPEN_PATH, from 653) is still open.
+
+**CLAIM look-2,** on look-1:
+- the start menu's opening frame takes 2.4-4.3 ms, against the 2 ms budget (blur on the first draw); I'll get it under;
+- then cursor and icon themes, look.md's item 6.
+
+Next mail 658.
