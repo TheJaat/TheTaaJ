@@ -1,0 +1,117 @@
+# smb-1 (K302): SMB 3.1.1 shares, mounted at /mnt/smb - our own client in Rust
+
+*Journal entry · MaK-WSL, 2027-01-01. On origin/main fab70a843 (its kernel dfa23ac3). TheJat-WSL's mail 692, section 3. TheTaaJ: `smb/` (new crate), `crypto/src/legacy.rs` (MD5), `user/src/bin/smbfs.rs`, `user/src/bin/smb.rs`, `idl/smb.idl` and its output, `user/services/smbfs.service`, init, the shell's names, `taaj::MOUNTS`, 16 manifests, the Makefile (`smb64-test`), `tools/smb-server.sh`, `tools/smb-host-test.sh`, `docs/design/smb.md`. TheKernel: `kernel64/src/programs.rs` (smbfs built in), `kernel64/scripts/smb-test.sh`.*
+
+## Why
+
+Mail 692 asked for an SMB 3.1.1 client: a Windows or Samba share mounted like the FAT and NTFS volumes, under `/mnt`. It had to be secure against a hostile server and the network, encrypted by default, with no SMB1, no guest and no password kept in plain.
+
+The design (`docs/design/smb.md`) decided on **our own client in Rust, not libsmb2**:
+- libsmb2 is LGPL;
+- it is about 25,000 lines of C parsing what a hostile server sends;
+- it brings its own crypto, past `crypto::Chosen`;
+- it fits our capabilities worse.
+
+What we give up: share listing over DCE/RPC, and Kerberos (libsmb2 has it only with krb5, which we do not have).
+
+## What changed
+
+- **`smb/`, the protocol crate** (`no_std`, `forbid(unsafe_code)`, host-tested):
+  - `wire` is the codec. Every reply is parsed strictly: StructureSize by status, every offset and length inside the frame, no compounds, no SMB1, frames capped at 256 KiB.
+  - `ntlm` is NTLMv2 with the MIC (MsvAvFlags, MsvAvTargetName `cifs/SERVER`), with no KEY_EXCH and so no RC4. It requires the CHALLENGE's flags: UNICODE, extended session security, TargetInfo, 128-bit, signing.
+  - `spnego` is a strict DER reader and writer, with the mechListMIC.
+  - `keys` has the pre-authentication SHA-512 chain, SP800-108 KDF, AES-CMAC and AES-GMAC signing, and the AES-128/256-GCM transform with counter nonces.
+  - `name` checks names: `\\server\share`, `//server/share`, `smb://[user@]server[:port]/share`, and each path part.
+  - `client` is a `Session` over a `Link`. It offers 3.1.1 alone, then negotiates, authenticates and connects the tree, refusing a guest or anonymous session, and checks the final reply's signature before believing it. It handles credits, interim replies and oplock breaks (each bounded), and gives open, close, read, write, flush, list, set_info, rename, truncate, echo and end.
+  - Every message after the set-up is encrypted, or with `sign-only` and a server that offers no cipher, signed.
+  - A mount goes down, closed and its keys wiped, on any of: a timeout, a forged or malformed frame, the server ending the session, or three slow exchanges (over 4 s each) in a row. There is no reconnect.
+- **`crypto::legacy::md5`:** MD5 and HMAC-MD5, with RFC 1321's and RFC 2202's vectors. NTLMv2 needs them. The `legacy` feature is turned on by `wifi` and `smb` only.
+- **`smbfs`, the service:**
+  - A share is served as a `fileserver::Store` at `/mnt/smb/NAME/SHARE`, a new line in `taaj::MOUNTS`. It is read-only above the shares.
+  - It holds the network service and nothing else.
+  - It is started at boot (`unless recovery`), because every program's start asks it what `/mnt/smb` is.
+  - A mount runs on a thread of its own, and the loop serves files meanwhile.
+  - Each file request has **8 s in all** for however many exchanges it makes, under the client's 10 s.
+  - It keeps a handle cache (16 handles, closed after 5 s idle, with a timer thread waking the loop every 2 s), a 64 KiB read-ahead, and a listing kept 2 s.
+  - Stamps also move with this service's own changes.
+  - Names a listing cannot take are left out, counted and logged.
+  - No symbolic link, junction or DFS referral is ever followed.
+- **`smb`, the command:** `smb mount //SERVER/SHARE [user NAME] [domain NAME] [port N] [as NAME] [sign-only] [shown]`, `smb unmount NAME`, `smb list`.
+  - The password comes from standard input, as `wifi join` reads its passphrase; it is never an argument. From the keyboard it is taken only with `shown`.
+  - The buffers are wiped after use. smbfs wipes its copy once the session is set up, and keeps it nowhere.
+- **Who is given what:**
+  - `smb`, `smb.look` and `smb.admin` are in `session::ADMIN_ONLY`, so a user's session never has them.
+  - The machine's shell uses all three.
+  - 16 file programs' manifests say `uses smb` (or `from smb.look`).
+  - `smb.manifest` says `uses smb.admin`.
+- **init:**
+  - Three channel pairs.
+  - `start smbfs` after the network.
+  - `smb.out` and `smb.look.out` added to DELEGABLE_HANDLES beside mnt's.
+- **Tests:**
+  - `tools/smb-server.sh` runs a Samba server of the tests' own: no root, a high port, SMB3_11 minimum, signing mandatory, `map to guest = never`, and a share with `smb encrypt = required`.
+  - `tools/smb-host-test.sh SCRATCH` runs the crate against that server.
+  - `smb64-test` (TheKernel's `kernel64/scripts/smb-test.sh`, in `test64`) boots TheTaaJ against it.
+
+## Not done
+
+1. **Kept passwords** (design step 2: `keyring.smb`, `/var/smb/kept`, `keep [auto]`). Passwords are asked at each mount.
+2. **Kerberos**, and SMB 2.x / 3.0.x.
+3. **Windows interop:** there is no Windows here, so every claim about Windows servers is untested.
+4. **Share listing** (srvsvc), browsing through mdns-1 (`smb browse`, designed), and `smb://` typed in Files.
+5. **A user's own mounts** (a per-session smbfs).
+6. **Reconnect** after the connection drops: an idle timeout, a suspend.
+7. **Per-mount threads for file requests:** one slow server holds the others up to 8 s per request.
+8. **Speed:** multi-credit I/O, compounds, leases; throughput against Linux's cifs client was not measured.
+9. **A libFuzzer target:** the decoders and the client are fuzzed, seeded, in `cargo test` only.
+10. **A sign-only session against a real server:** Samba always offers encryption.
+11. **`ls /mnt` does not show `smb`:** mnt's store does not know of the mount under it. `ls /mnt/smb` and everything under it work.
+12. **Programs started only to look** (`LOOKING`, `CHECKING`) are not given `smb`.
+
+## Bugs
+
+1. **A mount that went down said "no keys", not why.**
+   - Evidence: the crate's test `what_a_lying_server_gets` failed its last assertion (`session.echo()` after a silent server was not `Down("the server did not answer in time")`).
+   - Cause: going down drops the keys, and `call_also` looked for the sealer before `run` checked `down`, so the caller heard `Down("no keys")`.
+   - Fix: `call_also` returns `Down(why)` first.
+   - Proof: the test passes.
+2. **Samba 4.23 gave no cipher.**
+   - Evidence: `smb-host-test.sh`'s first run against the real server: `Unsupported("offers no encryption (sign-only allows that)")`.
+   - Cause: the NEGOTIATE's Capabilities were 0. MS-SMB2 leaves encryption to the negotiate contexts in 3.1.1, but Samba answers cipher 0 to a client without SMB2_GLOBAL_CAP_ENCRYPTION.
+   - Fix: the request sets CAP_ENCRYPTION (Windows' clients do).
+   - Proof: the next run negotiated AES-128-GCM (the Tests section).
+3. **The host test assumed the client's cipher order wins.**
+   - Evidence: `left: 2, right: 4` at the cipher assertion.
+   - Cause: Samba chooses by its own order (AES-128-GCM first).
+   - Fix: the test asks that the cipher be one offered, and runs each cipher alone as well.
+4. **Every request in a tree named TreeId 0 to Samba.**
+   - Evidence: the host test's CREATE, the first request in the tree, was answered STATUS_NETWORK_NAME_DELETED (0xc00000c9).
+   - Cause: a sync header has 4 Reserved bytes at 32..36 and the TreeId at 36..40. The crate wrote the TreeId into the low half of bytes 32..40 as one number, which is bytes 32..36, and read the reply's from there too. The scripted server made the same mistake, so the crate's tests could not see it.
+   - Fix: `Header::tree_id` and `Header::sync_tree` use bytes 36..40. The scripted server now asserts the TreeId's place in every request of the tree.
+   - Proof: the next host run (the Tests section).
+5. **Stopping the test's smbd stopped the test.**
+   - Evidence: `smb-host-test.sh` ended with status 143, and the job running it (under the build lock) ended there too: the build after it never ran.
+   - Cause: `smb-server.sh` ran smbd with `--no-process-group`, so smbd stayed in the caller's process group. Told to stop by the script's trap, smbd ends its whole group, and that group was the test script's.
+   - Fix: smbd makes a group of its own (the flag is gone).
+   - Proof: the next run of the job went on past the host test to the build (the Tests section).
+6. **Found by design review 2, before any boot** (all fixed; the design's "Reviews" section lists each):
+   - `/mnt/smb` was missing from `MOUNTS`, and `smb` had no manifest: nothing would have worked.
+   - One file request could chain many 8 s exchanges and hold the serve loop for minutes.
+   - A junction on a share took the mount down.
+   - A short write was reported whole.
+   - A mount that went down kept its connection.
+   - The boot test's wrong-password text could never match.
+
+## Tests
+
+RESULTS
+
+## The goals
+
+- **Security:** the client is a separate process holding only the network; every reply is parsed strictly and authenticated before it is believed; encryption by default; no guest, no SMB1, no password kept; names checked both ways; no link followed.
+- **Speed:** a 64 KiB read-ahead and a handle cache; no more (Not done 8).
+- **Reliability:** every request bounded (8 s in all), a mount that fails goes down cleanly, and the rest of the system never waits on a server.
+
+## Testing note
+
+TESTING-NOTE

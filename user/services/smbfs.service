@@ -1,0 +1,23 @@
+# SMB shares as files (smb-1, K302; docs/design/smb.md): /mnt/smb/NAME/
+# SHARE, each a share of a Windows or Samba server mounted by the `smb`
+# command on "smb.admin" - SMB 3.1.1 alone, NTLMv2, every message
+# encrypted (or, with `sign-only` and a server that cannot encrypt,
+# signed). It holds the network service and nothing else: no disk, no
+# files, no keyring - a broken smbfs reads and changes only the shares
+# it mounted, and a hostile server reaches no further than smbfs.
+#
+# Started at every boot, not when asked: every program's start asks it
+# what /mnt/smb is (taaj::MOUNTS), and a service not started would keep
+# each of them waiting its 10 s. With nothing mounted it answers from
+# memory. Not in a recovery start (K133): nor is the network.
+unless recovery
+# Its heap is never swapped (K292, the M5 review):
+swap no a mount's thread holds the share's password while its session is set up, and every mount holds its session's keys: a key in swap outlives the boot's key in a hibernate image (keyd's reason)
+grant smb.in receive
+grant smb.look.in receive
+grant names send
+grant smb.admin.in receive
+uses net
+serves smb smb.out send delegable
+serves smb.look smb.look.out send delegable
+serves smb.admin smb.admin.out send

@@ -1,18 +1,26 @@
-//! **Legacy cryptography, for one old protocol: MS-CHAPv2** (RFC 2759),
+//! **Legacy cryptography, for two old protocols: MS-CHAPv2** (RFC 2759),
 //! which Enterprise Wi-Fi's PEAP and EAP-TTLS still carry inside TLS
-//! (k218-auth-1). Only with the crate's `legacy` feature; only `wifi`
-//! turns it on. **Nothing new may use it.**
+//! (k218-auth-1), **and NTLMv2** (MS-NLMP), which SMB's authentication
+//! still needs where there is no Kerberos (smb-1, K302). Only with the
+//! crate's `legacy` feature; only `wifi` and `smb` turn it on. **Nothing
+//! new may use it.**
 //!
 //! - MD4 (RFC 1320) is broken: collisions by hand, preimages faster than
-//!   brute force. MS-CHAPv2 hashes the password with it (the "NT hash").
+//!   brute force. MS-CHAPv2 and NTLM hash the password with it (the "NT
+//!   hash").
+//! - MD5 (RFC 1321) is broken for collisions. NTLMv2 uses it only inside
+//!   HMAC (RFC 2104), where no attack on MD5's collisions reaches: the
+//!   proof of the password, the session key and the message checks
+//!   (MS-NLMP 3.3.2, 3.4.4.2). Nothing here hashes a signature with it.
 //! - DES (FIPS 46-3, withdrawn in 2005) has a 56-bit key: searched
 //!   whole in a day. MS-CHAPv2's answer is three DES encryptions under
 //!   pieces of the NT hash, so anyone who sees an exchange can find the
 //!   NT hash - which is why the exchange is only ever sent inside a TLS
 //!   tunnel to a server whose certificate was checked.
 //!
-//! Here: MD4, one-block DES encryption, and RFC 2759's functions. Each is
-//! known-answer tested (RFC 1320's suite, the classic DES vector, every
+//! Here: MD4, MD5 and HMAC-MD5, one-block DES encryption, and RFC 2759's
+//! functions. Each is known-answer tested (RFC 1320's and RFC 1321's
+//! suites, RFC 2202's HMAC-MD5 cases, the classic DES vector, every
 //! intermediate value of RFC 2759 9.2). DES's S-boxes are read by
 //! scanning all 64 entries, so that the NT hash's bits do not choose
 //! which memory is read.
@@ -83,6 +91,141 @@ pub mod md4 {
         state[2] = state[2].wrapping_add(c);
         state[3] = state[3].wrapping_add(d);
         crate::ct::wipe_value(&mut x, [0; 16]);
+    }
+}
+
+/// MD5 (RFC 1321), for HMAC-MD5 alone (NTLMv2, smb-1): `Md5` as a
+/// `crate::Hash`, so `crate::hmac::Hmac<Md5>` is HMAC-MD5 (RFC 2104).
+pub mod md5 {
+    /// MD5, a piece at a time.
+    #[derive(Clone)]
+    pub struct Md5 {
+        state: [u32; 4],
+        block: [u8; 64],
+        filled: usize,
+        length: u64,
+    }
+
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    // floor(abs(sin(i + 1)) * 2^32), RFC 1321 3.4.
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+
+    impl Md5 {
+        pub fn new() -> Md5 {
+            Md5 { state: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476], block: [0; 64], filled: 0, length: 0 }
+        }
+
+        pub fn update(&mut self, mut data: &[u8]) {
+            self.length = self.length.wrapping_add(data.len() as u64);
+            if self.filled > 0 {
+                let take = (64 - self.filled).min(data.len());
+                self.block[self.filled..self.filled + take].copy_from_slice(&data[..take]);
+                self.filled += take;
+                data = &data[take..];
+                if self.filled < 64 {
+                    return;
+                }
+                let block = self.block;
+                compress(&mut self.state, &block);
+                self.filled = 0;
+            }
+            let whole = data.len() / 64 * 64;
+            for block in data[..whole].chunks_exact(64) {
+                compress(&mut self.state, block);
+            }
+            let rest = &data[whole..];
+            self.block[..rest.len()].copy_from_slice(rest);
+            self.filled = rest.len();
+        }
+
+        pub fn finish(mut self) -> [u8; 16] {
+            let bits = self.length.wrapping_mul(8);
+            let mut tail = [0u8; 128];
+            tail[..self.filled].copy_from_slice(&self.block[..self.filled]);
+            tail[self.filled] = 0x80;
+            let end = if self.filled < 56 { 64 } else { 128 };
+            tail[end - 8..end].copy_from_slice(&bits.to_le_bytes());
+            for block in tail[..end].chunks_exact(64) {
+                compress(&mut self.state, block);
+            }
+            crate::ct::wipe(&mut tail);
+            crate::ct::wipe(&mut self.block);
+            let mut out = [0u8; 16];
+            for (piece, word) in out.chunks_exact_mut(4).zip(self.state) {
+                piece.copy_from_slice(&word.to_le_bytes());
+            }
+            crate::ct::wipe_value(&mut self.state, [0; 4]);
+            out
+        }
+    }
+
+    impl Default for Md5 {
+        fn default() -> Md5 {
+            Md5::new()
+        }
+    }
+
+    /// The MD5 hash of `data`.
+    pub fn md5(data: &[u8]) -> [u8; 16] {
+        let mut hash = Md5::new();
+        hash.update(data);
+        hash.finish()
+    }
+
+    /// HMAC-MD5 (RFC 2104) of `data` with `key`.
+    pub fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        crate::hmac::hmac::<Md5>(key, data, &mut out);
+        out
+    }
+
+    impl crate::Hash for Md5 {
+        const BLOCK: usize = 64;
+        const OUTPUT: usize = 16;
+        fn new() -> Self {
+            Md5::new()
+        }
+        fn update(&mut self, data: &[u8]) {
+            Md5::update(self, data)
+        }
+        fn finish_into(self, out: &mut [u8]) {
+            let mut digest = self.finish();
+            out.copy_from_slice(&digest[..out.len()]);
+            crate::ct::wipe(&mut digest);
+        }
+    }
+
+    fn compress(state: &mut [u32; 4], block: &[u8]) {
+        let mut m = [0u32; 16];
+        for (word, bytes) in m.iter_mut().zip(block.chunks_exact(4)) {
+            *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+        let [mut a, mut b, mut c, mut d] = *state;
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[i]));
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        crate::ct::wipe_value(&mut m, [0; 16]);
     }
 }
 
@@ -320,6 +463,45 @@ mod tests {
         // against the one-shot path's own pieces is in the suite above
         // (62 and 80); the padding's two-block case:
         assert_ne!(md4::md4(&[0u8; 55]), md4::md4(&[0u8; 56]));
+    }
+
+    #[test]
+    fn rfc_1321s_md5_suite() {
+        for (input, digest) in [
+            ("", "d41d8cd98f00b204e9800998ecf8427e"),
+            ("a", "0cc175b9c0f1b6a831c399e269772661"),
+            ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+            ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+            ("abcdefghijklmnopqrstuvwxyz", "c3fcd3d76192e4007dfb496cca67e13b"),
+            ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", "d174ab98d277d9f5a5611c2c9f419d9f"),
+            ("12345678901234567890123456789012345678901234567890123456789012345678901234567890", "57edf4a22be3c955ac49da2e2107b67a"),
+        ] {
+            assert_eq!(md5::md5(input.as_bytes()).to_vec(), hex(digest), "{input:?}");
+        }
+        // A piece at a time, split at every place, is the one-shot hash.
+        let data: Vec<u8> = (0..200u32).map(|i| (i * 7 + 3) as u8).collect();
+        for cut in 0..data.len() {
+            let mut hash = md5::Md5::new();
+            hash.update(&data[..cut]);
+            hash.update(&data[cut..]);
+            assert_eq!(hash.finish(), md5::md5(&data), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn rfc_2202s_hmac_md5_cases() {
+        let long_key = [0xaau8; 80];
+        for (key, data, tag) in [
+            (hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), b"Hi There".to_vec(), "9294727a3638bb1c13f48ef8158bfc9d"),
+            (b"Jefe".to_vec(), b"what do ya want for nothing?".to_vec(), "750c783e6ab0b503eaa86e310a5db738"),
+            (hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), [0xddu8; 50].to_vec(), "56be34521d144c88dbb8c733f0e8b3f6"),
+            (hex("0102030405060708090a0b0c0d0e0f10111213141516171819"), [0xcdu8; 50].to_vec(), "697eaf0aca3a3aea3a75164746ffaa79"),
+            (hex("0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"), b"Test With Truncation".to_vec(), "56461ef2342edc00f9bab995690efd4c"),
+            (long_key.to_vec(), b"Test Using Larger Than Block-Size Key - Hash Key First".to_vec(), "6b1ab7fe4bd7bf8f0b62e6ce61b9d0cd"),
+            (long_key.to_vec(), b"Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data".to_vec(), "6f630fad67cda0ee1fb1f562db3aa53e"),
+        ] {
+            assert_eq!(md5::hmac_md5(&key, &data).to_vec(), hex(tag));
+        }
     }
 
     #[test]

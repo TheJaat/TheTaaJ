@@ -31,7 +31,11 @@ use crate::{println, Handle};
 /// - `keyring.kernels` (j102-reseal-1): seals the keyring's TPM copy to a
 ///   kernel of the caller's choosing - with `kernels`, which writes the
 ///   boot partition, an administrator's.
-pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels"];
+/// - `smb`, `smb.look`, `smb.admin` (smb-1, K302): the SMB shares an
+///   administrator mounted, with the account and password they typed -
+///   another machine's files, reached as that account. A user mounting
+///   or reading them would act as someone else on that server.
+pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels", "smb", "smb.look", "smb.admin"];
 
 /// Whether `name` is one of `names` - a const fn, for the assertions
 /// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.

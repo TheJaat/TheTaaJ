@@ -1,0 +1,28 @@
+# SMB shares (smb-1, K302), served by smbfs on "smb.admin" (administrators' only): mounting a share of a Windows or Samba server at /mnt/smb/NAME/SHARE, unmounting it, and what is mounted. SMB 3.1.1 alone (never SMB1), NTLMv2 inside SPNEGO, every message after the session's set-up encrypted (AES-256-GCM or AES-128-GCM) or - only with the `sign-only` flag, for a server that cannot encrypt - signed; docs/design/smb.md. Answers are text, a line each; statuses: 0 OK, 1 NOT_FOUND (no such share on the server, or nothing mounted by that name), 2 WRONG_PASSWORD (the server refused the user or password), 3 FAILED (the reason is the text: the connection, a reply refused), 4 UNSUPPORTED (the server cannot give what is required: SMB 3.1.1, encryption, NTLMv2, a session that is not a guest's), 5 REFUSED (a bad name or request, or a mount of that name already), 6 BUSY (a mount is being made). The password is never said back or logged, and kept nowhere: wiped once the session is set up.
+protocol smb 1
+
+# Mounts `share` of `server` (a DNS name or an address, as typed), on `port` (0: 445), as `name` (empty: the server, IPv6's ':' made '-'), at /mnt/smb/NAME/SHARE, as `user` in `domain` (empty: the server's own accounts). `flags` 1: sign-only (a server that cannot encrypt is taken; one that can is still encrypted). Answered Answer once the share is mounted (OK, with a line saying the cipher and signing) or has failed - the connection (the network service's connect time), then at most 30 s for the set-up; files are served meanwhile.
+request Mount 1
+    server: text8
+    port: u16
+    share: text8
+    name: text8
+    user: text8
+    domain: text8
+    flags: u8
+    password: bytes secret
+    handle answer
+
+# Unmounts `name`: the tree and session ended (a courtesy, a few seconds at most), the connection closed. OK, or NOT_FOUND.
+request Unmount 2
+    name: text8
+    handle answer
+
+# What is mounted, a line each: the name, the server and port, the share, the user, the cipher and signing algorithm, and up or down (and why). Answered Answer.
+request Mounts 3
+    handle answer
+
+# What a request is answered: its status, and its text.
+reply Answer
+    status: u8
+    text: text

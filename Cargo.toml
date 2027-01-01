@@ -81,6 +81,7 @@ exclude = [
     "script",
     "sdhci",
     "servicefile",
+    "smb",
     "speech",
     "ssh",
     "swapkeep",

@@ -1,0 +1,4 @@
+# smb: SMB shares (smb-1, K302) from the shell - mount, unmount, list,
+# asked of smbfs. smb.admin is an administrator's alone (session.rs's
+# ADMIN_ONLY): a user's session is not given it, so `smb` there says so.
+uses smb.admin

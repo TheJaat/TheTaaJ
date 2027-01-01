@@ -3422,15 +3422,18 @@ pub fn file_service() -> Option<files::Files> {
 /// - /tmp (J64): another file service, its files in memory. Without
 ///   it, /tmp is whatever the disk has there.
 /// - /mnt (J67): the FAT volume on the disk, by the mnt service.
+/// - /mnt/smb (smb-1, K302): the SMB shares an administrator mounted,
+///   by smbfs - under /mnt's mount, which the deeper one wins.
 /// - /efi (j67-taajfs-1): the system disk's EFI system partition, by the
 ///   efi service - given to `kernels` and the machine's shell to change,
 ///   to ls and cat to read; no other program names it.
 /// - /dev (J65): the devices' service.
 /// - /system (J99): the packages in use, by the packages service.
 /// - /proc (J66): the kernel's numbers.
-pub const MOUNTS: [(&str, &str, &str); 6] = [
+pub const MOUNTS: [(&str, &str, &str); 7] = [
     ("/tmp", "tmp", "tmp.look"),
     ("/mnt", "mnt", "mnt.look"),
+    ("/mnt/smb", "smb", "smb.look"),
     ("/efi", "efi", "efi.look"),
     ("/dev", "dev", "dev"),
     ("/system", "packages", "packages"),

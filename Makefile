@@ -894,7 +894,7 @@ EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: argumen
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\]- running  forever sleep > flog;^\[3\]\+ running  forever yield;^\[3\] killed  forever yield;^\[2\] killed  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^\[[0-9]+\] forever sleep\s*$$;^\[[0-9]+\]\+ running  forever sleep\s*$$;\[shell\] fg: job [0-9]+ in the foreground;\[shell\] ctrl\+z: SIGTSTP to 1 program;\[shell\] job [0-9]+ stopped by SIGTSTP;^\[[0-9]+\]\+ stopped  forever sleep\s*$$;\[shell\] bg: job [0-9]+ continued \(SIGCONT\);^\[[0-9]+\]\+ forever sleep &;\[shell\] fg: job [0-9]+ over, no job in the foreground;^fg: no current job;^bg: no current job;^kill: no such job;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^\[[0-9]+\]\+ stopped  cat > ttinf\s*$$;\[shell\] job [0-9]+: asks for the keyboard in the background - stopped \(SIGTTIN, K45\);^\[[0-9]+\]\+ stopped \(wants input\)  cat > ttinf\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
 # EXPECT_NAMES: the names the shell may ask for, in shell.service's order
 # (gpu3d, after files.slots: k229-virgl-1's, added here by k229-blend-1).
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic nic.wlan net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host keyring.kernels packages screen.mode tpm.check bluetooth bluetooth.admin bluetooth.audio wlan power.watch imaged jit carried.build-code files.unlock files.slots gpu3d windows.sessions efi efi.look\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic nic.wlan net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host keyring.kernels packages screen.mode tpm.check bluetooth bluetooth.admin bluetooth.audio wlan power.watch imaged smb smb.look smb.admin jit carried.build-code files.unlock files.slots gpu3d windows.sessions efi efi.look\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;(^|> )dev stopped(\s*$$|\[);\[init\] started dev, when asked;(^|> )dev started(\s*$$|\[);^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -1292,6 +1292,8 @@ samples: $(SAMPLES_MADE)
 DISK_PROGRAMS += bt
 # Wi-Fi (K218, k218-sim-1): scan, join, leave, status - asked of wlan.
 DISK_PROGRAMS += wifi
+# SMB shares (smb-1, K302): mount, unmount, list - asked of smbfs.
+DISK_PROGRAMS += smb
 # The CPUs, online and off (K256): listed by anyone; taken offline or
 # brought back only with the power right.
 DISK_PROGRAMS += cpus
@@ -6532,6 +6534,22 @@ ssh64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/ssh-test.sh x86_64 $(ISO64_IMG) $(SSH64_LOG).disk $(SSH64_LOG)
 	@echo "ssh64-test passed"
 
+# SMB (smb-1, K302): smbfs and the `smb` command against a Samba server
+# of the test's own on this host (tools/smb-server.sh - no root, a free
+# port): a wrong password refused, a share mounted encrypted and listed,
+# a 4 MiB file read (its SHA-256 checked on the host) and written back,
+# a write, rename, mkdir and rm seen on the host, a share Samba requires
+# encryption on, and a server gone and a server silent mid-read - each a
+# clean error, nothing hung. Passed over where there is no smbd
+# (SAMBA_ROOT names an unpacked one: the smb-1 journal's testing note).
+# x86-64 only: the network boot tests' one machine.
+SMB64_LOG     = $(BUILD_DIR)/smb64.log
+.PHONY: smb64-test
+smb64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SMB64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/smb-test.sh $(ISO64_IMG) $(SMB64_LOG).disk $(SMB64_LOG)
+	@echo "smb64-test passed"
+
 aarch64-ssh-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -11567,6 +11585,7 @@ TEST64_PARTS = \
 	aarch64-ssh-test \
 	sshd64-test \
 	aarch64-sshd-test \
+	smb64-test \
 	hwcrypto64-test \
 	aarch64-hwcrypto-test \
 	ipv6-64-test \

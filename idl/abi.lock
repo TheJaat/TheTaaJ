@@ -1080,3 +1080,8 @@ imaged 5 LoadFile 5 version:u16 flags:u16 count:u8 length:u16 name:text &answer 
 power 2 CanSuspend 18 &answer
 power 2 SuspendAbility reply can:u8
 window 1 DeskPicture reply kind:u8 width:u32 height:u32 fit:u8 &memory
+smb 1 Version 0 version:u16 &answer
+smb 1 Mount 1 server:text8 port:u16 share:text8 name:text8 user:text8 domain:text8 flags:u8 password:bytes &answer
+smb 1 Unmount 2 name:text8 &answer
+smb 1 Mounts 3 &answer
+smb 1 Answer reply status:u8 text:text

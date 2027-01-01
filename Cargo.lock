@@ -289,6 +289,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "smb"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
 name = "speech"
 version = "0.1.0"
 
@@ -412,6 +419,7 @@ dependencies = [
  "script",
  "sdhci",
  "servicefile",
+ "smb",
  "speech",
  "ssh",
  "swapkeep",
