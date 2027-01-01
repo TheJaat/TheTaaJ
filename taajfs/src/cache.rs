@@ -162,6 +162,12 @@ struct Entry {
     /// time bytes are put in the entry, never used again - so a reader
     /// that summed a copy can tell they are still the ones here.
     generation: u64,
+    /// Sent to the device early (speed-write-1, `write_held_early`),
+    /// these very bytes, and still held: the commit's write passes it
+    /// over if the device says every early write was done
+    /// (`early_written`), and writes it again if not. Only ever so for
+    /// a held entry; new bytes put in it clear it.
+    early: bool,
 }
 
 /// Which order of use an entry is in (cache-data-1).
@@ -358,6 +364,16 @@ struct Shard {
     /// what it said last.
     room_left: u32,
     room_said: bool,
+    /// How many held entries are `Entry::early` (speed-write-1).
+    early: usize,
+    /// Blocks put here to be written since the last `write_held_early`
+    /// looked (speed-write-1): where it looks, not at every block held -
+    /// with 16 MiB held, a look at all of them after every 1 MiB cost
+    /// more than write-behind saved (the first measurement: 126 us a
+    /// 64 KiB write where the base took 110). Numbers only, maybe twice,
+    /// maybe no longer held: checked when looked at. Emptied when what
+    /// is held is written.
+    recent: Vec<u64>,
     clock: u64,
     /// Blocks put here to be written, counted (j78-cache-2): a miss
     /// notes it before it lets the shard go to read the device, and keeps
@@ -385,6 +401,8 @@ impl Shard {
             room: None,
             room_left: 0,
             room_said: true,
+            early: 0,
+            recent: Vec::new(),
             clock: 0,
             writes: 0,
         }
@@ -558,7 +576,7 @@ impl Shard {
         let block: &Block = data.try_into().expect("a block's bytes");
         self.arena.put(slot, block);
         self.clock += 1;
-        self.blocks.insert(number, Entry { slot, used: self.clock, dirty: false, checked: None, kind: Kind::Probation, generation });
+        self.blocks.insert(number, Entry { slot, used: self.clock, dirty: false, checked: None, kind: Kind::Probation, generation, early: false });
         self.probation.insert(self.clock, number);
         true
     }
@@ -580,6 +598,12 @@ impl Shard {
             entry.dirty |= dirty;
             entry.checked = None; // new bytes: not yet checked
             entry.generation = generation;
+            // New bytes: what was sent early is not them (the device
+            // writes these after it, `write_early`'s order).
+            if entry.early {
+                entry.early = false;
+                self.early -= 1;
+            }
             // A block of the data share written: an ordinary entry from
             // now, held as any write (the share holds only clean blocks).
             if entry.dirty {
@@ -590,6 +614,9 @@ impl Shard {
             self.order_of(now).insert(clock, number);
             if held {
                 self.held.insert(number);
+            }
+            if dirty {
+                self.recent.push(number);
             }
             return Ok(());
         }
@@ -610,10 +637,11 @@ impl Shard {
         // writing them all back makes sure of.)
         let slot = self.arena.take().ok_or_else(|| DeviceError::new("the block cache is full of blocks held to be written"))?;
         self.arena.put(slot, data);
-        self.blocks.insert(number, Entry { slot, used: clock, dirty, checked: None, kind: Kind::Meta, generation });
+        self.blocks.insert(number, Entry { slot, used: clock, dirty, checked: None, kind: Kind::Meta, generation, early: false });
         self.order.insert(clock, number);
         if dirty {
             self.held.insert(number);
+            self.recent.push(number);
         }
         Ok(())
     }
@@ -624,6 +652,9 @@ impl Shard {
     fn forget(&mut self, number: u64) -> Option<u32> {
         let entry = self.blocks.remove(&number)?;
         self.held.remove(&number);
+        if entry.early {
+            self.early -= 1;
+        }
         self.order_of(entry.kind).remove(&entry.used);
         self.arena.give(entry.slot);
         Some(entry.slot)
@@ -638,6 +669,7 @@ impl Shard {
             write_held(&mut *device.lock(), &held, false)
         };
         self.written(&numbers, written.is_ok());
+        self.recent.clear();
         written
     }
 
@@ -648,6 +680,10 @@ impl Shard {
             if ok {
                 if let Some(entry) = self.blocks.get_mut(&number) {
                     entry.dirty = false;
+                    if entry.early {
+                        entry.early = false;
+                        self.early -= 1;
+                    }
                 }
                 self.held.remove(&number);
             } else {
@@ -713,6 +749,9 @@ pub struct Cache<D: BlockDevice> {
     misses: AtomicU64,
     /// Checked reads answered by a check kept, nothing summed.
     sums_saved: AtomicU64,
+    /// Whether the device said it does not write early (speed-write-1):
+    /// then it is not asked again.
+    no_early: bool,
     /// Every shard's arena (after `shards`: dropped after them).
     _memory: Memory,
     #[cfg(test)]
@@ -768,6 +807,7 @@ impl<D: BlockDevice> Cache<D> {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             sums_saved: AtomicU64::new(0),
+            no_early: false,
             _memory: memory,
             #[cfg(test)]
             between: None,
@@ -922,24 +962,54 @@ impl<D: BlockDevice> Cache<D> {
     /// (`write_runs_durable`, j115-commit-2 - one request where a disk
     /// with Force Unit Access can, else the writes and then a flush); with
     /// nothing held, the device's flush all the same.
+    ///
+    /// Blocks sent early (speed-write-1, `write_held_early`) are first
+    /// waited for: if the device did every one (`early_written`), they
+    /// are written already and only the rest go now; if not, they go
+    /// again with the rest - they were held all along, their bytes
+    /// unchanged. Either way, they count as written only once the rest
+    /// are, and then as the rest do (with `durable`, flushed with them).
     fn write_back_as(&mut self, durable: bool) -> Result<(), DeviceError> {
         let Cache { device, shards, .. } = self;
+        // Always asked, even with nothing marked early: a failure the
+        // device noted for blocks since dropped or held anew is answered
+        // here, not left for a later commit to take as its own.
+        let early_done = device.get_mut().early_written().is_ok();
         let (numbers, written) = {
             let mut held: Vec<(u64, &Block)> = Vec::new();
+            let mut numbers: Vec<u64> = Vec::new();
             for shard in shards.iter_mut() {
                 let shard: &Shard = shard.get_mut();
-                held.extend(shard.held.iter().map(|&number| (number, shard.arena.get(shard.blocks[&number].slot))));
+                for &number in &shard.held {
+                    let entry = &shard.blocks[&number];
+                    numbers.push(number);
+                    if !(entry.early && early_done) {
+                        held.push((number, shard.arena.get(entry.slot)));
+                    }
+                }
             }
-            if held.is_empty() {
+            if numbers.is_empty() {
+                for shard in shards.iter_mut() {
+                    shard.get_mut().recent.clear();
+                }
                 return if durable { device.get_mut().flush() } else { Ok(()) };
             }
             held.sort_unstable_by_key(|&(number, _)| number);
-            let numbers: Vec<u64> = held.iter().map(|&(number, _)| number).collect();
-            (numbers, write_held(device.get_mut(), &held, durable))
+            let written = if held.is_empty() {
+                // Every one written early: they need only the flush.
+                if durable { device.get_mut().flush() } else { Ok(()) }
+            } else {
+                write_held(device.get_mut(), &held, durable)
+            };
+            (numbers, written)
         };
         let count = shards.len();
         for number in numbers {
             shards[shard_of(number, count)].get_mut().written(&[number], written.is_ok());
+        }
+        // Nothing held now: nothing for write-behind to look at.
+        for shard in shards.iter_mut() {
+            shard.get_mut().recent.clear();
         }
         written
     }
@@ -1313,6 +1383,104 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         }
         self.device.get_mut().drop_unwritten(numbers)
     }
+
+    /// Write-behind (speed-write-1; Linux's writeback of dirty pages and
+    /// FreeBSD's clustered write-behind, `cluster_write`, which sends a
+    /// run of a file's blocks as soon as it is whole): held blocks that
+    /// `fresh` lets go, in runs of neighbours, each cut to a whole
+    /// number of `least` (the rest waits for the blocks that follow it),
+    /// sent to the device without waiting. They stay held, marked
+    /// `early`: nothing is let go or counted written until the commit
+    /// (`write_back_as`) hears from the device that every early write was
+    /// done. A device that does not write early is not asked again.
+    fn write_held_early(&mut self, least: usize, fresh: &dyn Fn(u64) -> bool) -> usize {
+        if self.no_early {
+            return 0;
+        }
+        let least = least.max(1);
+        let Cache { device, shards, no_early, .. } = self;
+        let (sent, looked, result) = {
+            // Only the blocks held since the last look (`Shard::recent`),
+            // and the ones it left for lack of neighbours (put back below).
+            let mut unsent: Vec<(u64, &Block)> = Vec::new();
+            for shard in shards.iter_mut() {
+                let shard: &mut Shard = shard.get_mut();
+                let mut recent = core::mem::take(&mut shard.recent);
+                recent.sort_unstable();
+                recent.dedup();
+                let shard: &Shard = shard;
+                for number in recent {
+                    // (A block not `fresh` now stays so until the commit:
+                    // not looked at again.)
+                    if let Some(entry) = shard.blocks.get(&number) {
+                        if entry.dirty && !entry.early && fresh(number) {
+                            unsent.push((number, shard.arena.get(entry.slot)));
+                        }
+                    }
+                }
+            }
+            unsent.sort_unstable_by_key(|&(number, _)| number);
+            // Stretches of neighbours, each cut to whole `least`s, then in
+            // runs of RUN_MAX at most as `write_held`'s.
+            let mut runs: Vec<(u64, &[(u64, &Block)])> = Vec::new();
+            let mut start = 0;
+            while start < unsent.len() {
+                let mut end = start + 1;
+                while end < unsent.len() && unsent[end].0 == unsent[end - 1].0 + 1 {
+                    end += 1;
+                }
+                let whole = (end - start) / least * least;
+                for piece in unsent[start..start + whole].chunks(RUN_MAX) {
+                    runs.push((piece[0].0, piece));
+                }
+                start = end;
+            }
+            let blocks: Vec<Vec<&Block>> = runs.iter().map(|(_, piece)| piece.iter().map(|&(_, data)| data).collect()).collect();
+            let views: Vec<(u64, &[&Block])> = runs.iter().zip(&blocks).map(|((first, _), data)| (*first, &data[..])).collect();
+            let sent: Vec<u64> = runs.iter().flat_map(|(_, piece)| piece.iter().map(|&(number, _)| number)).collect();
+            let looked: Vec<u64> = unsent.iter().map(|&(number, _)| number).collect();
+            let result = if views.is_empty() { Ok(true) } else { device.get_mut().write_early(&views) };
+            (sent, looked, result)
+        };
+        let count = shards.len();
+        let sent = match result {
+            Ok(true) => sent,
+            Ok(false) => {
+                *no_early = true;
+                return 0;
+            }
+            // None marked: each is written at the commit as if never sent
+            // (after the device has waited for what was), or sent by a
+            // later look.
+            Err(_) => Vec::new(),
+        };
+        for &number in &sent {
+            let shard = shards[shard_of(number, count)].get_mut();
+            let entry = shard.blocks.get_mut(&number).expect("held");
+            entry.early = true;
+            shard.early += 1;
+        }
+        // What was looked at and not sent, for the next look: a tail
+        // waiting for the blocks that follow it. (`sent` is a sorted
+        // subset of `looked`.)
+        for number in looked {
+            if sent.binary_search(&number).is_err() {
+                shards[shard_of(number, count)].get_mut().recent.push(number);
+            }
+        }
+        sent.len()
+    }
+
+    fn cache_unsent(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| {
+                let shard = shard.lock();
+                shard.held.len() - shard.early
+            })
+            .sum()
+    }
+
     /// The blocks held only to be read again let go (those waiting to be
     /// written stay: they go to the device, sealed, at the next flush);
     /// then the device's own.
@@ -1590,6 +1758,57 @@ mod tests {
         for n in [3, 4, 5, 9, 12] {
             assert_eq!(cache.d().inner.blocks[n], filled(n as u8));
         }
+    }
+
+    /// speed-write-1: held runs sent early - only whole `least`s of
+    /// neighbours that `fresh` allows, the tail left to wait - stay held
+    /// until the flush, which writes only the rest; a block given new
+    /// bytes after it was sent is written again; one let go is not.
+    #[test]
+    fn held_runs_go_early_in_whole_runs_and_the_flush_writes_only_the_rest() {
+        use crate::device::EarlyDisk;
+        let mut cache = Cache::new(EarlyDisk::new(alloc::vec![empty_block(); 128], None), 128);
+        for n in (10..20).chain(21..80).chain([100]) {
+            cache.write_block(n, &filled(n as u8)).unwrap();
+        }
+        assert_eq!(cache.cache_unsent(), 70);
+        // 10..20 is too short, 20 is not fresh, 21..80 is 59 long: 21..53
+        // goes, 53..80 waits, and 100 alone waits.
+        assert_eq!(cache.write_held_early(32, &|n| n != 20), 32);
+        assert_eq!(cache.d().flying.iter().map(|(n, _)| *n).collect::<alloc::vec::Vec<_>>(), (21..53).collect::<alloc::vec::Vec<_>>());
+        assert_eq!((cache.held(), cache.cache_unsent(), cache.s().early), (70, 38, 32));
+        // Nothing more is whole yet.
+        assert_eq!(cache.write_held_early(32, &|n| n != 20), 0);
+        // New bytes for 30 after it went; 40 let go (freed before any
+        // commit used it).
+        cache.write_block(30, &filled(130)).unwrap();
+        cache.drop_unwritten(&[40]);
+        assert_eq!((cache.held(), cache.s().early), (69, 30));
+        cache.flush().unwrap();
+        assert_eq!((cache.held(), cache.s().early), (0, 0));
+        // The early ones were not written again; 30 was, with its new bytes.
+        let disk = cache.d();
+        assert_eq!(disk.sent_early, 32);
+        assert_eq!(disk.written, 69 - 30);
+        for n in (10..20).chain(21..80).chain([100]) {
+            // (40's early write landed all the same: a free block's.)
+            let want = if n == 30 { filled(130) } else { filled(n as u8) };
+            assert!(disk.inner.blocks[n as usize] == want, "block {n}");
+        }
+    }
+
+    /// speed-write-1: a device that does not write early is asked once.
+    #[test]
+    fn a_device_that_does_not_write_early_is_not_asked_again() {
+        let mut cache = Cache::new(MemDevice::new(64), 64);
+        for n in 0..40 {
+            cache.write_block(n, &filled(n as u8)).unwrap();
+        }
+        assert_eq!(cache.write_held_early(32, &|_| true), 0);
+        assert!(cache.no_early);
+        assert_eq!((cache.held(), cache.cache_unsent()), (40, 40));
+        cache.flush().unwrap();
+        assert_eq!(cache.held(), 0);
     }
 
     /// smallfiles-2: the index by last use evicts exactly what the scan

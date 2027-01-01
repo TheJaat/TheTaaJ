@@ -1486,6 +1486,15 @@ pub struct Volume<D: BlockDevice> {
     /// Blocks handed out since the last commit: the ones the new tree
     /// does not use are free again once it is committed.
     fresh: Vec<u64>,
+    /// The used map as it was before the last commit this mount made,
+    /// and as that commit left it (speed-write-1): every block the tree
+    /// in the other superblock slot reaches is marked in the first, every
+    /// block the last commit's tree (and a snapshot, a held file) reaches
+    /// in the second - so a block used now and in neither was handed out
+    /// since, and no superblock on the disk reaches it. None after a
+    /// mount or a failed commit - the other slot's tree not known - and
+    /// then nothing is written early until a commit lands.
+    early_guard: Option<(Bitmap, Bitmap)>,
     /// Changes are held for one commit (`hold`, `commit_held`).
     holding: bool,
     /// Which change is asking for blocks, and so how many it must leave
@@ -2039,6 +2048,7 @@ impl<D: BlockDevice> Volume<D> {
             mending: true,
             used_count: 0,
             fresh: Vec::new(),
+            early_guard: None,
             holding: false,
             spending: Spending::Change,
             data_run: None,
@@ -5148,6 +5158,42 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
+    /// Write-behind (speed-write-1): while changes are held, the blocks
+    /// they wrote that the cache above the device holds, in runs of
+    /// neighbours at least `least` long, sent to the disk now - ahead of
+    /// the commit, which then finds them written (`Cache::write_held_early`)
+    /// - so that the disk writes while the service serves what comes
+    /// next. How many blocks were sent.
+    ///
+    /// Only blocks handed out since the last commit (`fresh`) go: no
+    /// tree a mount could take - the last commit's, its slot's partner,
+    /// a snapshot's or a held file's - uses one, so whatever lands of
+    /// them before the commit, or of a commit that never comes, changes
+    /// nothing a mount reads: the same as the blocks a commit writes
+    /// before its superblock, which land in any order and any number
+    /// when the power goes (the crash models'). The superblock still
+    /// goes only after them and the flush (`commit_unforgetting`).
+    pub fn write_early(&mut self, least: usize) -> usize {
+        let Some((before, after)) = &self.early_guard else { return 0 };
+        if self.pending.is_none() || self.fresh.is_empty() {
+            return 0;
+        }
+        // Used now, and by neither tree a superblock names: handed out
+        // since the last commit (`fresh`, without a copy of it sorted at
+        // every call), and not a block the last commit freed - the other
+        // slot's tree's, which a mount that passes over the newer slot
+        // (its tree found damaged) takes (review of speed-write-1).
+        let used = &self.used;
+        let fresh = |number: u64| used.get(number) == Some(true) && before.get(number) == Some(false) && after.get(number) == Some(false);
+        self.device.write_held_early(least, &fresh)
+    }
+
+    /// How many blocks the cache above the device holds to be written
+    /// and has not sent early (speed-write-1): 0 with no cache.
+    pub fn unsent_blocks(&self) -> usize {
+        self.device.cache_unsent()
+    }
+
     /// Whether changes made since `hold` are waiting for `commit_held`.
     pub fn has_held_changes(&self) -> bool {
         self.pending.is_some()
@@ -5689,7 +5735,13 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     fn commit_now(&mut self, new_root: Ptr, version: u32) -> Result<()> {
+        // What was used before this commit: once it lands, the other slot
+        // names that tree, whose blocks this commit frees stay out of
+        // write-behind until the next commit (`write_early`). Not known
+        // after a failed commit (which slot names what): none then.
+        let before = self.used.clone();
         let result = self.commit_unforgetting(new_root, version);
+        self.early_guard = result.is_ok().then(|| (before, self.used.clone()));
         // The next commit's blocks in a stretch of their own (J115).
         self.meta_run = None;
         // A commit that failed may have put its superblock on the disk
@@ -11458,7 +11510,7 @@ impl<D: BlockDevice> Volume<D> {
 mod tests {
     use super::*;
     use crate::cache::Cache;
-    use crate::device::{CachingDisk, MemDevice};
+    use crate::device::{CachingDisk, EarlyDisk, MemDevice};
     use crate::format::{VERSION, RECORD_MAX, MAX_BLOCKS26};
 
     const TOTAL: u64 = 512;
@@ -12536,6 +12588,194 @@ mod tests {
                 cuts += 1;
             }
             assert!(cuts > 10, "only {cuts} cut points were tried");
+        }
+    }
+
+    // ---- write-behind (speed-write-1) ---------------------------------
+
+    /// A formatted disk's blocks, checksums on, with "old" in it.
+    fn early_base() -> Vec<Block> {
+        let mut base = MemDevice::new(TOTAL);
+        format(&mut base, TOTAL).unwrap();
+        let mut v = Volume::mount(base).unwrap();
+        v.allow_checksums().unwrap();
+        v.put("old", b"before").unwrap();
+        v.into_device().blocks
+    }
+
+    /// `data` written to "big" as the file service does a big write:
+    /// held, in pieces of 16 blocks, the runs sent early between them
+    /// (`write_early`, as the loop does after its answers). How many
+    /// blocks were sent early.
+    fn write_big_early<D: BlockDevice>(v: &mut Volume<D>, data: &[u8]) -> Result<usize> {
+        // A commit of this mount's first: until one, which tree the other
+        // slot names is not known, and nothing goes early.
+        if v.early_guard.is_none() {
+            v.put("warm", b"up")?;
+        }
+        v.hold();
+        v.put("big", b"")?;
+        let mut sent = 0;
+        for (n, piece) in data.chunks(16 * BLOCK_SIZE).enumerate() {
+            v.write_at("big", (n * 16 * BLOCK_SIZE) as u64, piece)?;
+            sent += v.write_early(32);
+        }
+        Ok(sent)
+    }
+
+    #[test]
+    fn held_runs_sent_early_are_not_written_again_by_the_commit() {
+        let data = pattern(96 * BLOCK_SIZE, 3);
+        let mut v = Volume::mount(Cache::new(EarlyDisk::new(early_base(), None), 256)).unwrap();
+        let sent = write_big_early(&mut v, &data).unwrap();
+        // Whole runs of 32 went as they filled: most of the file.
+        assert!(sent >= 64, "only {sent} blocks sent early");
+        assert_eq!(v.unsent_blocks() + sent, v.device().held(), "the rest held, unsent");
+        v.commit_held().unwrap();
+        assert_eq!(v.device().held(), 0, "nothing held after the commit");
+        assert_eq!(read(&mut v, "big"), data);
+        let disk = v.into_device().into_device();
+        // The commit wrote the rest - the tree, the map, the superblock,
+        // what was not whole - and none of the early ones again.
+        assert_eq!(disk.sent_early, sent);
+        assert!(disk.written < 96 - sent + 60, "{} written by the commit, {sent} early", disk.written);
+        let mut v = Volume::mount(disk.inner).unwrap();
+        assert_eq!(contents(&mut v, "big"), data);
+        assert_eq!(contents(&mut v, "old"), b"before");
+    }
+
+    #[test]
+    fn nothing_goes_early_before_this_mounts_first_commit() {
+        let mut v = Volume::mount(Cache::new(EarlyDisk::new(early_base(), None), 256)).unwrap();
+        v.hold();
+        v.put("big", &pattern(64 * BLOCK_SIZE, 9)).unwrap();
+        assert!(v.device().held() >= 64);
+        assert_eq!(v.write_early(32), 0, "the other slot's tree is not known yet");
+        v.commit_held().unwrap();
+    }
+
+    /// Review of speed-write-1: the blocks the last commit freed are the
+    /// other slot's tree's; a big write that is given them again does not
+    /// send them early, so a power cut before its commit leaves that tree
+    /// whole - the fallback of a mount that passes over the newer slot.
+    #[test]
+    fn blocks_the_last_commit_freed_are_not_sent_early() {
+        let gone = pattern(64 * BLOCK_SIZE, 10);
+        let data = pattern(128 * BLOCK_SIZE, 11);
+        let mut v = Volume::mount(Cache::new(EarlyDisk::new(early_base(), None), 512)).unwrap();
+        v.put("gone", &gone).unwrap();
+        v.delete("gone").unwrap();
+        let sent = write_big_early(&mut v, &data).unwrap();
+        assert!(sent >= 32, "the rest of the file still goes early ({sent})");
+        // The power goes before the commit, with every early write landed.
+        let slot = v.slot;
+        let mut disk = v.into_device().into_device();
+        disk.lose_power(|_| true);
+        let other = if slot == SUPER_A { SUPER_B } else { SUPER_A };
+        let Ok(mut older) = Volume::open(disk.inner, Some(other)) else { panic!("the other slot") };
+        assert_eq!(contents(&mut older, "gone"), gone, "the tree before the last commit, whole");
+    }
+
+    /// The same as the first, through a cache of many shards, as the file
+    /// service's.
+    #[test]
+    fn write_behind_through_a_sharded_cache() {
+        let data = pattern(96 * BLOCK_SIZE, 12);
+        let mut v = Volume::mount(Cache::with_shards(EarlyDisk::new(early_base(), None), 256, 128, 16)).unwrap();
+        let sent = write_big_early(&mut v, &data).unwrap();
+        assert!(sent >= 64, "only {sent} blocks sent early");
+        v.commit_held().unwrap();
+        let mut inner = v.into_device().into_device().inner;
+        inner.lose_power(|_| false);
+        let mut v = Volume::mount(inner).unwrap();
+        assert_eq!(contents(&mut v, "big"), data);
+    }
+
+    #[test]
+    fn a_failed_early_write_is_written_again_by_the_commit() {
+        let data = pattern(96 * BLOCK_SIZE, 4);
+        let mut device = EarlyDisk::new(early_base(), None);
+        device.fail_early = 5;
+        let mut v = Volume::mount(Cache::new(device, 256)).unwrap();
+        let sent = write_big_early(&mut v, &data).unwrap();
+        assert!(sent >= 64);
+        v.commit_held().unwrap();
+        let disk = v.into_device().into_device();
+        // Every block sent early went again: which failed was not known.
+        assert!(disk.written >= sent, "{} written by the commit, {sent} sent early", disk.written);
+        let mut inner = disk.inner;
+        inner.lose_power(|_| false);
+        let mut v = Volume::mount(inner).unwrap();
+        assert_eq!(contents(&mut v, "big"), data, "on the medium after the commit's flush");
+    }
+
+    #[test]
+    fn early_writes_of_a_block_written_again_are_not_taken_for_its_new_bytes() {
+        // The file written, its runs sent early, then written over while
+        // held: the commit must write the new bytes, not take the early
+        // write of the old ones as theirs.
+        let first = pattern(64 * BLOCK_SIZE, 5);
+        let second = pattern(64 * BLOCK_SIZE, 6);
+        let mut v = Volume::mount(Cache::new(EarlyDisk::new(early_base(), None), 512)).unwrap();
+        assert!(write_big_early(&mut v, &first).unwrap() >= 32);
+        for (n, piece) in second.chunks(16 * BLOCK_SIZE).enumerate() {
+            v.write_at("big", (n * 16 * BLOCK_SIZE) as u64, piece).unwrap();
+            v.write_early(32);
+        }
+        v.commit_held().unwrap();
+        let mut inner = v.into_device().into_device().inner;
+        inner.lose_power(|_| false);
+        let mut v = Volume::mount(inner).unwrap();
+        assert_eq!(contents(&mut v, "big"), second);
+    }
+
+    #[test]
+    fn nothing_is_sent_early_without_held_changes() {
+        let mut v = Volume::mount(Cache::new(EarlyDisk::new(early_base(), None), 256)).unwrap();
+        // Not holding: each change committed as it is made.
+        v.put("big", &pattern(64 * BLOCK_SIZE, 7)).unwrap();
+        assert_eq!(v.write_early(1), 0);
+        assert_eq!(v.into_device().into_device().sent_early, 0);
+    }
+
+    /// The crash model: the power goes after any number of requests -
+    /// early writes among them - and whatever of the disk's cache and
+    /// the writes in flight lands, the volume mounts as it was before
+    /// the held changes, or with all of them; never a block of "old"
+    /// or of the tree lost. A change that returned Ok, committed, is
+    /// there.
+    #[test]
+    fn a_power_cut_with_writes_sent_early_leaves_old_or_new_state() {
+        let base = early_base();
+        let data = pattern(80 * BLOCK_SIZE + 11, 8);
+        for landing in 0..3u64 {
+            let mut cuts = 0;
+            for requests_allowed in 0.. {
+                let mut v = Volume::mount(Cache::new(EarlyDisk::new(base.clone(), Some(requests_allowed)), 256)).unwrap();
+                let finished = write_big_early(&mut v, &data).is_ok() && v.commit_held().is_ok();
+                let mut disk = v.into_device().into_device();
+                let sent = disk.sent_early;
+                // All, none, or every other block of what was cached or
+                // in flight.
+                disk.lose_power(|n| match landing {
+                    0 => true,
+                    1 => false,
+                    _ => n % 2 == 0,
+                });
+                let mut v = Volume::mount(disk.inner).expect("volume must always mount");
+                assert_eq!(contents(&mut v, "old"), b"before", "after {requests_allowed} requests");
+                if finished {
+                    assert_eq!(contents(&mut v, "big"), data, "a commit that returned Ok was lost");
+                    assert!(sent >= 64, "the runs were sent early ({sent})");
+                    break;
+                }
+                match v.lookup("big") {
+                    Err(_) => {}
+                    Ok(_) => assert_eq!(contents(&mut v, "big"), data, "after {requests_allowed} requests: neither state"),
+                }
+                cuts += 1;
+            }
+            assert!(cuts > 50, "only {cuts} cut points were tried");
         }
     }
 

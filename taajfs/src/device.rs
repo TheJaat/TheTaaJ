@@ -158,6 +158,56 @@ pub trait BlockDevice {
     /// would only cost the disk's time. Layers between pass it on.
     fn drop_unwritten(&mut self, _numbers: &[u64]) {}
 
+    /// Write-behind (speed-write-1): `runs` - each its first block and
+    /// the blocks from there, in order of their numbers, none in two
+    /// runs - sent to be written, and not waited for: this returns once
+    /// the bytes are copied out of `runs`, while the disk still writes
+    /// them. Ok(true): every run was sent. Ok(false): this device does
+    /// not write early, and nothing was sent (the default; a layer that
+    /// changes the bytes on their way, as `Sealed` does, says so too).
+    /// An error: some may have been sent, and none is to be taken as
+    /// written.
+    ///
+    /// What the device promises, for the volume to rely on:
+    ///   - every other request waits until what was sent early is
+    ///     answered - reads, writes, discards and flushes alike - so a
+    ///     block is never read, written or discarded while an early write
+    ///     of it may still land; two early writes of one block, the same;
+    ///   - `flush` puts them on the medium with everything else: they are
+    ///     writes like any other once answered;
+    ///   - a failed one is never lost: `early_written` says so.
+    ///
+    /// A layer between the cache and the disk that passes this on passes
+    /// `early_written` on with it - else the cache would take a failed
+    /// early write for one done.
+    fn write_early(&mut self, _runs: &[(u64, &[&Block])]) -> Result<bool, DeviceError> {
+        Ok(false)
+    }
+
+    /// Every write sent early answered, waited for if need be: Ok if the
+    /// device did each one sent since the last time this was asked. An
+    /// error: at least one of them failed, or was not answered - which,
+    /// is not known, so none is to be taken as written.
+    fn early_written(&mut self) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    /// A cache above the device (`Cache`): its held blocks that `fresh`
+    /// says may go (speed-write-1: only blocks no committed tree uses),
+    /// in runs of neighbouring blocks at least `least` long, sent early
+    /// (`write_early`) and still held until the commit finds them
+    /// written. How many were sent: 0 for a device that is not a cache.
+    fn write_held_early(&mut self, _least: usize, _fresh: &dyn Fn(u64) -> bool) -> usize {
+        0
+    }
+
+    /// A cache's blocks held to be written and not yet sent early
+    /// (speed-write-1): what the next `write_held_early` could send. 0
+    /// for a device that is not a cache.
+    fn cache_unsent(&self) -> usize {
+        0
+    }
+
     /// Per-user keys (K184): `user`'s key loaded on the encrypted device
     /// below. False where there is none with per-user keys.
     fn load_user_key(&mut self, _user: u16, _key: &[u8; 32]) -> bool {
@@ -558,6 +608,107 @@ impl BlockDevice for CachingDisk {
             self.blocks[at(number)] = block;
         }
         self.flushes += 1;
+        Ok(())
+    }
+}
+
+/// A CachingDisk that writes early (speed-write-1), for tests: what
+/// `write_early` sends is in flight - neither in the disk's cache nor on
+/// the medium - until another request, or `early_written`, waits for it;
+/// then it is a write in the disk's cache like any other, and a power cut
+/// (`lose_power`) lands it or loses it as the test chooses. Each block
+/// sent is a request (`CachingDisk::requests_left`): the power can go in
+/// the middle of sending. `fail_early` of them are answered as failed,
+/// and never land; `early_written` says so.
+pub struct EarlyDisk {
+    pub inner: CachingDisk,
+    /// Sent early and not yet answered, oldest first.
+    pub flying: Vec<(u64, Block)>,
+    /// How many of the next blocks sent early fail.
+    pub fail_early: usize,
+    failed: bool,
+    /// Blocks sent early, and written the ordinary way, so far.
+    pub sent_early: usize,
+    pub written: usize,
+}
+
+impl EarlyDisk {
+    pub fn new(blocks: Vec<Block>, requests_left: Option<usize>) -> EarlyDisk {
+        EarlyDisk { inner: CachingDisk::new(blocks, requests_left), flying: Vec::new(), fail_early: 0, failed: false, sent_early: 0, written: 0 }
+    }
+
+    /// Every early write answered: in the disk's cache now.
+    fn settle(&mut self) {
+        let flying = core::mem::take(&mut self.flying);
+        self.inner.cached.extend(flying);
+    }
+
+    /// The power goes: the writes in flight are the disk's too, to land
+    /// or not as `landed` says (`CachingDisk::lose_power`).
+    pub fn lose_power(&mut self, landed: impl FnMut(u64) -> bool) {
+        self.settle();
+        self.inner.lose_power(landed);
+    }
+}
+
+impl BlockDevice for EarlyDisk {
+    fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
+        self.settle();
+        self.inner.read_block(number, buffer)
+    }
+
+    fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
+        self.settle();
+        self.written += 1;
+        self.inner.write_block(number, buffer)
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        self.settle();
+        self.inner.flush()
+    }
+
+    fn discard(&mut self, _first: u64, _count: u64) -> Result<(), DeviceError> {
+        self.settle();
+        Ok(())
+    }
+
+    fn write_early(&mut self, runs: &[(u64, &[&Block])]) -> Result<bool, DeviceError> {
+        for &(first, blocks) in runs {
+            for (n, block) in blocks.iter().enumerate() {
+                let number = first + n as u64;
+                // Two writes of a block are never in flight together: the
+                // first waited for (as `Region::write_early` does).
+                if self.flying.iter().any(|(flying, _)| *flying == number) {
+                    self.settle();
+                }
+                // Failing part way, as `Region` does: noted, for
+                // `early_written` to say.
+                if let Err(error) = self.inner.request() {
+                    self.failed = true;
+                    return Err(error);
+                }
+                if at(number) >= self.inner.blocks.len() {
+                    self.failed = true;
+                    return Err(DeviceError::new("write past the end"));
+                }
+                self.sent_early += 1;
+                if self.fail_early > 0 {
+                    self.fail_early -= 1;
+                    self.failed = true;
+                    continue;
+                }
+                self.flying.push((number, **block));
+            }
+        }
+        Ok(true)
+    }
+
+    fn early_written(&mut self) -> Result<(), DeviceError> {
+        self.settle();
+        if core::mem::replace(&mut self.failed, false) {
+            return Err(DeviceError::new("a write sent early failed"));
+        }
         Ok(())
     }
 }
