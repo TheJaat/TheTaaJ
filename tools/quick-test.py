@@ -1338,8 +1338,8 @@ def tree_head_check(tree, change):
 class Runner:
     """Runs the plan's steps; each a command in TREE, its output in a log."""
 
-    def __init__(self, tree, keep_going=False, call=None, clock=time.time, out=sys.stdout):
-        self.tree, self.keep_going, self.out, self.clock = tree, keep_going, out, clock
+    def __init__(self, tree, keep_going=False, call=None, clock=time.time, out=sys.stdout, now=time.time):
+        self.tree, self.keep_going, self.out, self.clock, self.now = tree, keep_going, out, clock, now
         self.dir = os.path.join(tree, "build", "quick-test")
         self.results = []
         self.call = call or self._call
@@ -1354,9 +1354,28 @@ class Runner:
         log = os.path.join(self.dir, re.sub(r"[^\w.-]", "_", name)[:80] + ".log")
         self.out.write(f"quick-test: {name} ...\n")
         self.out.flush()
-        start = self.clock()
+        # The time a step takes is from when it holds its locks: waiting
+        # for other agents' boots is not the part's time (the first real
+        # run's boot64-test "took" 19 minutes, most of them waiting).
+        for prefix in (BOOT_LOCK, BUILD_LOCK, CHECK_SCOPE):
+            if argv[:len(prefix)] == prefix:
+                argv = prefix + ["sh", "-c", 'echo "quick-test: locked at $(date +%s)"; exec "$@"', "quick-test"] + argv[len(prefix):]
+                break
+        start, wall = self.clock(), self.now()
         status = self.call(argv, log)
-        took = self.clock() - start
+        took, end = self.clock() - start, self.now()
+        locked = None
+        try:
+            with open(log, errors="replace") as f:
+                m = re.search(r"^quick-test: locked at (\d+)$", f.read(4096), re.M)
+            locked = int(m.group(1)) if m else None
+        except OSError:
+            pass
+        if locked and wall - 1 <= locked <= end + 1:
+            waited = locked - wall
+            took = max(0, end - locked)
+            if waited >= 60:
+                self.out.write(f"quick-test: {name}: waited {minutes(waited)} for the locks\n")
         self.results.append((name, status, took, log))
         self.out.write(f"quick-test: {name}: {'passed' if status == 0 else 'FAILED (status %d, log %s)' % (status, log)}"
                        f" in {minutes(took)}\n")
@@ -1835,6 +1854,16 @@ def self_test(scratch):
     check("a #[cfg(test)] module: its crate's host tests only", set(plan.host) == {"taajfs"}, plan.host)
     # A failed build stops the run even with --keep-going: the parts would
     # test the last build (-o).
+    def waits(argv, log):
+        with open(log, "w") as f:
+            f.write("quick-test: locked at 1100\n")   # started at 1000: it waited 100 s
+        return 0
+    wait_out = io.StringIO()
+    wr = Runner(os.path.join(work, "wait"), call=waits, clock=iter([0, 130]).__next__, out=wait_out,
+                now=iter([1000, 1130]).__next__)
+    wr.step("x64-test", BOOT_LOCK + ["make", "x64-test"])
+    check("a step's time is from when it held its locks; the wait is said",
+          wr.results[-1][2] == 30 and "waited 2 min" in wait_out.getvalue(), (wr.results, wait_out.getvalue()))
     check("a failed build stops --keep-going (and a failed part does not)",
           Runner(os.path.join(work, "brk"), keep_going=True, out=io.StringIO(), call=lambda a, l: 1).step("build: x", ["b"]) is False
           and Runner(os.path.join(work, "brk"), keep_going=True, out=io.StringIO(), call=lambda a, l: 1).step("x64-test", ["p"]) is True)
