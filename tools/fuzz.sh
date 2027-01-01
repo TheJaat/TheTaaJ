@@ -624,7 +624,7 @@ open(d + "/avps", "wb").write(bytes([0x80, 0, 0, 0, 26, 0xc0, 0, 0, 13, 0, 0, 1,
         # a ServerHello and a HelloRetryRequest for its client (0); a
         # ClientHello for its server (1); the server's flight in the
         # clear for it to seal (2); what comes after a handshake (3); the
-        # test chains and key files (4); extensions (5).
+        # test chains and key files (4); extensions (5); TLS 1.2's (6-10).
         python3 -I - "$ROOT/tls/tests/certs" "$2" <<'TLS' 2>/dev/null
 import struct, sys
 certs, out = sys.argv[1], sys.argv[2]
@@ -664,6 +664,23 @@ for name in ("leaf.der", "rsa-leaf.der", "ec-leaf.pk8.der", "ec-leaf.sec1.der", 
 for leaf, middle in (("leaf", "intermediate"), ("ec-leaf", "ec-intermediate"), ("rsa-leaf", "rsa-intermediate")):
     write("chain-" + leaf, bytes([4]) + b"".join(v16(der(n + ".der")) for n in (leaf, middle)))
 write("extensions", bytes([5]) + v16(client_ext))
+# TLS 1.2 (tls12-1): a 1.2 ServerHello (extended master secret,
+# renegotiation indication, ALPN) for the client offering 1.2 (6); a 1.2
+# ClientHello for the server taking it (7); what may follow the good
+# ServerKeyExchange (8); records after a good 1.2 handshake, each way
+# (9, 10): HelloRequest, warnings, application data, a ClientHello.
+ems_reneg = ext(23, b"") + ext(0xFF01, b"\x00")
+hello12 = msg(2, struct.pack(">H", 0x0303) + bytes([0x42]) * 32 + v8(session) + struct.pack(">HB", 0xC02B, 0)
+              + v16(ems_reneg + ext(16, v16(v8(b"h2")))))
+write("server-hello-12", bytes([6]) + pieces([rec(22, hello12)]))
+hello12_client = msg(1, struct.pack(">H", 0x0303) + bytes(32) + v8(b"") + v16(struct.pack(">HH", 0xC02B, 0xCCA9)) + v8(b"\x00")
+                     + v16(ext(10, v16(struct.pack(">HH", 0x1D, 0x17))) + ext(13, v16(struct.pack(">HH", 0x0807, 0x0403)))
+                           + ext(11, v8(b"\x00")) + ems_reneg + ext(16, v16(v8(b"h2") + v8(b"http/1.1")))))
+write("client-hello-12", bytes([7]) + pieces([rec(22, hello12_client)]))
+write("after-key-exchange-12", bytes([8]) + pieces([rec(22, msg(13, v8(b"\x40") + v16(b"\x08\x07") + v16(b""))), rec(22, msg(14, b"")), rec(20, b"\x01")]))
+after12 = [bytes([22]) + msg(0, b""), bytes([21, 1, 112]), bytes([23]) + b"hello", bytes([23]), bytes([21, 1, 0])]
+write("connected-12", bytes([9]) + pieces(after12))
+write("connected-12-server", bytes([10]) + pieces([bytes([22]) + hello12_client] + after12[1:]))
 TLS
         ;;
     pkg)
