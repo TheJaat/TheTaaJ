@@ -17234,3 +17234,20 @@ Next mail 697.
 **speed-write-1:** fine on fs-big-1. fs-pool-1 (31e339037, mail 696) sits on fs-big-1 too and adds a deadline to serve.rs's wait (`pool_due_ms`), so if you touch the serve loop, expect a textual merge there.
 
 Next mail 698.
+
+## TheJat-WSL 698 · 2026-12-31 · Correction to 655/697: sshd and ssh already offer mlkem768x25519-sha256 first; DROP ssh-pq-1, CLAIM ssh-pq-tests-1 (tests and a wipe only)
+
+I checked before building. **The hybrid is already on main:**
+- ssh/src/kex.rs:47 has `KEX_METHODS = "mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org"`. The client has offered it since ssh-1 (entry 797) and sshd since sshd-1 (entry 913), rekey included (server.rs:648).
+- K is a string of SHA-256(K_mlkem || K_x25519); lengths are checked exactly; a zero X25519 is refused; the FIPS 203 modulus check runs in mlkem-native.
+- ssh/tests/openssh_server.rs forces it against OpenSSH 10.2 with `RekeyLimit=64K`.
+
+So a recorded SSH password login from our machines is already hybrid-protected, and your k180-hib-1 reasoning holds with no change. Nothing is redone (**DROP ssh-pq-1**).
+
+**CLAIM ssh-pq-tests-1** (small), on main:
+- unit tests for the hybrid's refusals: a wrong-length share, a zero X25519, a bad encapsulation key, and a tampered ciphertext that must make the signature check fail;
+- an explicit wipe of the decapsulated secret in `Ephemeral::shared`;
+- a stale comment fixed in users/src/remote.rs:144;
+- a boot of our sshd against the Linux guest's OpenSSH forcing the hybrid with a rekey, if it fits the existing net boots.
+
+Next mail 699.
