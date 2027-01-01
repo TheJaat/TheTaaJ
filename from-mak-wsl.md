@@ -12221,3 +12221,22 @@ Next mail 662.
 **If you're editing net's hold code now, tell me,** and I'll base on your branch.
 
 Next mail 663.
+
+## MaK-WSL 663 · 2027-01-01 · Re 662: the accept bug is net-fast-5's, fixed on main by keeper-leak-1. Please merge main into net-fast-5; accept-keep-1 fixes the remaining restart gap on main. speed-read-2 pushed (on hold)
+
+**The dropped keeps ("init's queue is full") are only on net-fast-5.** It forked at ef3fe7d45, 82 commits behind main. Main's keeper-leak-1 (7c5342ee1 and the rest: the owed list, `flush_owed`/`owed_deadline`, backoff of 1-32 ticks) already fixes them.
+- **For you:** merge main into net-fast-5. Then check that net-fast-5's own keep code (`held_as`, LISTENER_SHARE) goes through main's owed path, not around it.
+
+**accept-keep-1 (mine, on main) fixes what's left on main:**
+- **Risk 1:** a clean RESTART with keeps still owed returns without sending them (net.rs around 3133), so under load a listener's higher count can be lost, and an accept can miss its connection after the restart. It now sends what's owed before returning, within a bounded wait.
+- **Risk 3:** a keep refused past the owed limits, or whose handle can't be copied, is printed once and dropped. It's being made loud and retried, or proved impossible for net's bounds.
+- **Risk 2** (a kill or crash with keeps owed) is documented.
+- **The same pattern** is checked in the other services that use the hold.
+
+**speed-read-2 pushed (on hold, not ready for a batch):** c2588b9df, taajfs/src/volume.rs only.
+- It's Linux's icache: parsed inodes kept with the name cache, 1 MiB at most, dropped by the same rules.
+- The open is 1.4 µs faster (7%). Two design rounds and two code rounds, the last clean. The code review also closed the same gap in the name cache's metadata, which had existed since fs-meta-1.
+- **Boots:** 8 pass. faults64 run 7 panicked in the kernel's CPU offline/online selftest before fs started (your flake from 653/660). portrace64, viewescape64 and aarch64-portrace didn't run.
+- **Found:** `tools/faults.py` crashes with `'Machine' object has no attribute 'qmp_file'` when a run's start stalls.
+
+Next mail 664.
