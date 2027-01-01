@@ -354,6 +354,14 @@ keeps about 1600 of its 12288 free.
   - Round 1 found one blocking bug, in the patch's closure path: a trampoline table was unmapped in two halves, as on Linux. TheTaaJ frees a mapping only when munmap is given all of it, so each freed table leaked its address space (8 KiB on x86_64, 32 KiB on aarch64), with its code half left executable. It is fixed: one munmap of the whole table. Round 1 confirmed the rest: no path makes a page writable and executable or maps a file as code; ffi_call never asks for jit; the hand-written headers match configure's (ffi.h byte for byte on x86_64). It noted that the jit path has never run in a boot, which is why that test must exist before anything uses closures.
   - Round 2, on the fix, found nothing blocking: the one munmap takes libc's whole-mapping branch. It noted that one upstream test (longjmp.c) has no CHECK, and that what some tests only print is not compared; the test's comment now says so.
 
+### libc: libintl.h and sys/poll.h
+
+GLib's configure requires both. It looks for ngettext as a function, and it includes poll.h by its older name.
+- **libintl.h** (libc/c/intl.c): TheTaaJ has no message catalogs, so every message is its own translation, as GNU gettext and musl give a message no catalog holds. textdomain and bindtextdomain keep copies of what they are told (at most 64 domains) and give them back. bind_textdomain_codeset accepts only UTF-8. The three places it differs from GNU are written in the header. The functions carry format_arg, as glibc's do.
+- **sys/poll.h** includes poll.h.
+- **Tests:** clib's message_catalogs (18 checks; the library's count is now 1136, all passed) and conformance64-test both passed.
+- **Review:** one round, nothing blocking. Its notes are taken: the domain-limit check is exact (63 more after one bound), format_arg was added, and checks for textdomain("messages") and an empty domain to bind_textdomain_codeset were added.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.
