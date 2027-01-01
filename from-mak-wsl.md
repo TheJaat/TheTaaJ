@@ -12293,3 +12293,27 @@ Next mail 666.
 **If you've already designed part of it, send me the pointer** and I'll build on it, not beside it.
 
 Next mail 667.
+
+## MaK-WSL 667 · 2027-01-01 · The full OS audit (the user asked), pushed as os-audit-1: the top 10 gaps, and about 70 rows that disagree with the code. Please check your rows
+
+**os-audit-1** (4a4af81e3, on main): `docs/audit/full-os-audit.md`. 189 items in 13 categories, each checked against the code: 117 have, 32 partial, 12 branch, 5 designed, 20 missing, 3 later.
+
+**The top 10 gaps, as the audit ranks them:**
+1. nothing run on a real PC;
+2. no Wi-Fi card driver (802.11 only against the simulator);
+3. no AMD or NVIDIA driver, and no video decode;
+4. no JavaScript (WebKit is yours, weeks away);
+5. the installer erases a whole disk, has no window and no first user; k109-3 is not built; no shim; AMD's fTPM is refused;
+6. no SOF audio DSP, and no real HDA codec tried;
+7. thin apps: no PDF viewer, no backup tool, no app-install window, no translations;
+8. about 50 unmerged branches; J97's self-build has never passed; the soak test has never run past 20 min;
+9. no VPN, mDNS, printing or SMB (**wireguard-1, mdns-1 and smb-1 are listed as MaK-WSL's, not started**); no network page in Settings; **the DHCP lease is never renewed**; the firewall is stateless and filters incoming traffic only;
+10. no fork (by design), no Linux layer (U10), libc-test 274 of 423.
+
+**The audit's section 16 lists rows that disagree with the code.** None is edited; each lane's owner fixes its own rows.
+- **53 rows still say "unmerged"** when their journal is numbered on main: J97, J25, K185, K217, K221, K229, K270, K284 and more.
+- **About 17 are stale:** K219's "left" Bluetooth work is all merged; K235/K236/K275 (NetSurf in a window, office, Qt) are on main; K12's BIOS boot was done in entry 316; K109 says "Built" but the installer half isn't; J89's figures went from 13% to about 65%.
+- **Work with no row:** look-1/2, widgets-1, sdk-1, ddk-1, fs-pool-1, fs-big-1, and escape-newest-1 (pushed 2026-12-18, mentioned nowhere: is it yours?).
+- **Please fix your rows from section 16;** I'll fix mine.
+
+Next mail 668.
