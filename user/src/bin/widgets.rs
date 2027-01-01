@@ -3,8 +3,9 @@
 //! pages - a drop-down with its list in a popup of the display's, a name
 //! field and OK; radio buttons and a check box; a text area; a scroll
 //! area of twelve buttons; a split pane with a password field on its
-//! left; a slider, a spin box and two progress bars, one busy - and
-//! tooltips. What each does is written to
+//! left; a slider, a spin box, two progress bars (one busy) and a
+//! toolbar that sets the volume - tooltips, and a status bar along the
+//! foot that says what was last done. What each does is written to
 //! the log ("[widgets] ..."), which the GUI boot tests read.
 //!
 //! `widgets` opens it. Tab moves between the elements; each answers its
@@ -23,7 +24,7 @@ use core::fmt::Write;
 use gfx::Rect;
 
 use gui::toolkit::Button;
-use gui::widgets::{column, inset, split_inside, CheckBox, ComboBox, Control, Form, FormEvent, ProgressBar, RadioGroup, ScrollArea, Size, Slider, SpinBox, SplitPane, Tabs, TextArea, TextField, Widget};
+use gui::widgets::{column, inset, split_inside, CheckBox, ComboBox, Control, Form, FormEvent, ProgressBar, RadioGroup, ScrollArea, Size, Slider, SpinBox, SplitPane, StatusBar, Toolbar, Tabs, TextArea, TextField, Widget};
 use taaj::app::{App, AppEvent};
 use taaj::{eprintln, Buffer};
 
@@ -63,6 +64,10 @@ macro_rules! log {
 }
 
 const COLOURS: [&str; 6] = ["red", "orange", "yellow", "green", "blue", "violet"];
+/// The toolbar's buttons and the volume each sets.
+const TOOLS: [&str; 3] = ["Mute", "Half", "Full"];
+const TOOL_VOLUME: [i32; 3] = [0, 50, 100];
+
 const PAGES: [&str; 6] = ["Choose", "Adjust", "Notes", "List", "Panes", "Values"];
 const ITEMS: [&[u8]; 12] = [b"Item 1", b"Item 2", b"Item 3", b"Item 4", b"Item 5", b"Item 6", b"Item 7", b"Item 8", b"Item 9", b"Item 10", b"Item 11", b"Item 12"];
 const SIZES: [&str; 3] = ["Small", "Medium", "Large"];
@@ -87,7 +92,8 @@ fn main() -> i64 {
     widgets.push(Widget::Label { rect: rows[1], text: String::from("Items") });
     // The panes: a split from the third row to the foot, a password field
     // on its left, a label on its right - laid out again as it moves.
-    let foot = app.bounds().height as i32 - 16;
+    // Above the status bar, which runs along the window's foot.
+    let foot = app.bounds().height as i32 - StatusBar::height() as i32 - 8;
     let room = Rect::new(rows[2].x, rows[2].y, rows[2].width, (foot - rows[2].y) as u32);
     let pane = SplitPane::new(room, true, room.width / 2, 80);
     let mut password = TextField::new(Rect::default(), 32);
@@ -137,8 +143,16 @@ fn main() -> i64 {
     let mut busy_bar = ProgressBar::new(Rect::new(rows[5].x, rows[5].y + 60, 240, 12));
     busy_bar.set_busy(true);
     let busy = form.add(Control::Progress(busy_bar));
-    for index in [VOLUME_LABEL, COPIES_LABEL, WORK_LABEL, volume, copies, done, busy] {
+    // A toolbar under the bars: the volume at a press.
+    let tools = form.add(Control::Toolbar(Toolbar::new(Rect::new(rows[5].x, rows[5].y + 84, 240, Toolbar::height()), &TOOLS)));
+    for index in [VOLUME_LABEL, COPIES_LABEL, WORK_LABEL, volume, copies, done, busy, tools] {
         form.set_page(index, tabs, 5);
+    }
+    // On every page, never focused.
+    let bounds = app.bounds();
+    let status = form.add(Control::Status(StatusBar::new(Rect::new(0, (bounds.height - StatusBar::height()) as i32, bounds.width, StatusBar::height()))));
+    if let Some(Control::Status(bar)) = form.control_mut(status) {
+        bar.set_text("Ready");
     }
     form.set_tooltip(size, "How big it is drawn");
     form.set_tooltip(NAME, "Your name, any length");
@@ -233,15 +247,22 @@ fn main() -> i64 {
                 }
                 app.draw(&form);
             }
+            FormEvent::Activated(index, button) if index == tools => {
+                let value = TOOL_VOLUME[button.min(TOOL_VOLUME.len() - 1)];
+                log!("toolbar: {}", TOOLS[button.min(TOOLS.len() - 1)]);
+                if let Some(Control::Slider(slider)) = form.control_mut(volume) {
+                    slider.set_value(value);
+                }
+                set_volume(&mut form, done, status, value);
+                say_status(&mut app, &form, status);
+                app.draw(&form);
+            }
             FormEvent::Changed(index) if index == volume => {
                 let value = match form.control(volume) {
                     Some(Control::Slider(slider)) => slider.value(),
                     _ => 0,
                 };
-                log!("volume: {}", value);
-                if let Some(Control::Progress(bar)) = form.control_mut(done) {
-                    bar.set(value as u32, 100);
-                }
+                set_volume(&mut form, done, status, value);
                 app.draw(&form);
             }
             FormEvent::Changed(index) if index == copies => {
@@ -295,5 +316,25 @@ fn lay_out_panes(widgets: &mut [Widget], pane: &SplitPane) {
     }
     if let Widget::Label { rect, .. } = &mut widgets[RIGHT_LABEL] {
         *rect = Rect::new(right.x, right.y, right.width, 20);
+    }
+}
+
+/// The volume logged, the work bar following it and the status bar saying
+/// it.
+fn set_volume(form: &mut Form, done: usize, status: usize, value: i32) {
+    log!("volume: {}", value);
+    if let Some(Control::Progress(bar)) = form.control_mut(done) {
+        bar.set(value as u32, 100);
+    }
+    if let Some(Control::Status(bar)) = form.control_mut(status) {
+        bar.set_text(&alloc::format!("Volume {value}"));
+    }
+}
+
+/// The status bar's text told to the screen reader (it is never focused,
+/// so the reader hears it only this way).
+fn say_status(app: &mut App, form: &Form, status: usize) {
+    if let Some(Control::Status(bar)) = form.control(status) {
+        app.say(bar.text());
     }
 }

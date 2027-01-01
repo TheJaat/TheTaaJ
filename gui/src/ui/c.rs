@@ -1359,6 +1359,52 @@ pub extern "C" fn taaj_ui_spin_set(widget: *mut c_void, value: c_int) -> c_int {
     }))
 }
 
+#[no_mangle]
+pub extern "C" fn taaj_ui_toolbar_new(app: *mut c_void) -> *mut c_void {
+    make(app, || Ok(Kind::Toolbar(Toolbar::new(Rect::default(), &[]))))
+}
+
+/// A button at the toolbar's end: its index (CLICKED's event->index).
+///
+/// # Safety
+/// `label` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_toolbar_append(widget: *mut c_void, label: *const c_char) -> c_int {
+    // Safety: as the caller promises. A button's label: a word or two.
+    let label = match unsafe { string(label, LABEL_MAX) } {
+        Ok(label) => label,
+        Err(error) => return error.code(),
+    };
+    number(on_kind(widget, |kind| match kind {
+        Kind::Toolbar(bar) if bar.labels().len() >= TOOLBAR_MAX => Err(Error::Range),
+        Kind::Toolbar(bar) => Ok(bar.push(&label) as i32),
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_statusbar_new(app: *mut c_void) -> *mut c_void {
+    make(app, || Ok(Kind::Status(StatusBar::new(Rect::default()))))
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_statusbar_set_text(widget: *mut c_void, text: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let text = match unsafe { string(text, TEXT_MAX) } {
+        Ok(text) => text,
+        Err(error) => return error.code(),
+    };
+    code(on_kind(widget, |kind| match kind {
+        Kind::Status(bar) => {
+            bar.set_text(&text);
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
 // ---- 1.4 (widgets-1): menus, the menu bar, dialogs ----------------------------------------
 
 #[no_mangle]

@@ -48,6 +48,8 @@ mod slider;
 pub use slider::*;
 mod spin;
 pub use spin::*;
+mod toolbar;
+pub use toolbar::*;
 
 // ---- layout --------------------------------------------------------------
 
@@ -238,7 +240,10 @@ pub struct Secret {
 
 impl Secret {
     /// Text made inside the toolkit (libtaajui's copy of a C string, a
-    /// paste) that may be a password's, zeroed when it goes.
+    /// paste) that may be a password's, zeroed when it goes. Only
+    /// libtaajui (the `c` feature) makes them: without it, it is left out
+    /// (no dead code in user/'s builds).
+    #[cfg(feature = "c")]
     pub(crate) fn wrap(text: String) -> Secret {
         Secret { text }
     }
@@ -1648,6 +1653,10 @@ pub enum Control {
     Slider(Slider),
     /// A whole number typed, or stepped by its buttons and the arrows.
     Spin(SpinBox),
+    /// A row of buttons, one stop of the Tab order: `Activated(button)`.
+    Toolbar(Toolbar),
+    /// A line of text the program sets: read, never focused.
+    Status(StatusBar),
 }
 
 impl Control {
@@ -1673,6 +1682,8 @@ impl Control {
             Control::Progress(bar) => bar.rect,
             Control::Slider(slider) => slider.rect,
             Control::Spin(spin) => spin.rect,
+            Control::Toolbar(bar) => bar.rect,
+            Control::Status(bar) => bar.rect,
         }
     }
 
@@ -1689,13 +1700,16 @@ impl Control {
             Control::Progress(bar) => bar.rect = bar.rect.offset(dx, dy),
             Control::Slider(slider) => slider.rect = slider.rect.offset(dx, dy),
             Control::Spin(spin) => spin.set_rect(spin.rect.offset(dx, dy)),
+            Control::Toolbar(bar) => bar.rect = bar.rect.offset(dx, dy),
+            Control::Status(bar) => bar.rect = bar.rect.offset(dx, dy),
         }
     }
 
     fn focusable(&self) -> bool {
         match self {
             Control::Combo(_) | Control::Radio(_) | Control::Tabs(_) | Control::Check(_) | Control::Text(_) | Control::Split(_) | Control::Slider(_) | Control::Spin(_) => true,
-            Control::Progress(_) => false,
+            Control::Toolbar(bar) => bar.shown() > 0,
+            Control::Progress(_) | Control::Status(_) => false,
             Control::Scroll(area) => area.focusable(),
         }
     }
@@ -1728,6 +1742,8 @@ impl Control {
             Control::Progress(_) => ControlOutcome::Nothing,
             Control::Slider(slider) => slider.key(key),
             Control::Spin(spin) => spin.key(key, shift),
+            Control::Toolbar(bar) => bar.key(key),
+            Control::Status(_) => ControlOutcome::Nothing,
         }
     }
 
@@ -1743,6 +1759,8 @@ impl Control {
             Control::Progress(_) => ControlOutcome::Nothing,
             Control::Slider(slider) => slider.pointer(x, y, buttons),
             Control::Spin(spin) => spin.pointer(x, y, buttons),
+            Control::Toolbar(bar) => bar.pointer(x, y, buttons),
+            Control::Status(_) => ControlOutcome::Nothing,
         }
     }
 
@@ -1754,7 +1772,7 @@ impl Control {
             // A slider and a spin box under the pointer step: up more.
             Control::Slider(slider) => slider.key(if clicks > 0 { Key::Up } else { Key::Down }),
             Control::Spin(spin) => spin.key(if clicks > 0 { Key::Up } else { Key::Down }, false),
-            Control::Radio(_) | Control::Tabs(_) | Control::Check(_) | Control::Split(_) | Control::Progress(_) => ControlOutcome::Nothing,
+            Control::Radio(_) | Control::Tabs(_) | Control::Check(_) | Control::Split(_) | Control::Progress(_) | Control::Toolbar(_) | Control::Status(_) => ControlOutcome::Nothing,
         }
     }
 
@@ -1770,6 +1788,8 @@ impl Control {
             Control::Progress(bar) => bar.draw(surface, theme, glyphs, format),
             Control::Slider(slider) => slider.draw(surface, theme, focused, glyphs, format),
             Control::Spin(spin) => spin.draw(surface, theme, focused, glyphs, format),
+            Control::Toolbar(bar) => bar.draw(surface, theme, focused, glyphs, format),
+            Control::Status(bar) => bar.draw(surface, theme, glyphs, format),
         }
     }
 
@@ -1786,6 +1806,8 @@ impl Control {
             Control::Progress(bar) => bar.spoken(),
             Control::Slider(slider) => slider.spoken(),
             Control::Spin(spin) => spin.spoken(),
+            Control::Toolbar(bar) => bar.spoken(),
+            Control::Status(bar) => bar.spoken(),
         }
     }
 }

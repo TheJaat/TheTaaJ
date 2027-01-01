@@ -162,8 +162,10 @@ widgets: Control.Scroll(ScrollArea)
 widgets: Control.Slider(Slider)
 widgets: Control.Spin(SpinBox)
 widgets: Control.Split(SplitPane)
+widgets: Control.Status(StatusBar)
 widgets: Control.Tabs(Tabs)
 widgets: Control.Text(TextArea)
+widgets: Control.Toolbar(Toolbar)
 widgets: Control::pub fn rect(&self) -> Rect
 widgets: Control::pub fn spoken(&self) -> String
 widgets: ControlOutcome.Activated(usize)
@@ -365,6 +367,13 @@ widgets: SplitPane::pub fn second(&self) -> Rect
 widgets: SplitPane::pub fn set_position(&mut self, at: u32) -> bool
 widgets: SplitPane::pub fn set_rect(&mut self, rect: Rect)
 widgets: SplitPane::pub fn spoken(&self) -> String
+widgets: StatusBar.pub rect: Rect
+widgets: StatusBar::pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: StatusBar::pub fn height() -> u32
+widgets: StatusBar::pub fn new(rect: Rect) -> StatusBar
+widgets: StatusBar::pub fn set_text(&mut self, text: &str)
+widgets: StatusBar::pub fn spoken(&self) -> String
+widgets: StatusBar::pub fn text(&self) -> &str
 widgets: Tabs.pub rect: Rect
 widgets: Tabs::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
 widgets: Tabs::pub fn height() -> u32
@@ -417,6 +426,19 @@ widgets: TextField::pub fn text(&self) -> String
 widgets: Tip.pub anchor: Rect
 widgets: Tip.pub index: usize
 widgets: Tip.pub text: &'a str
+widgets: Toolbar.pub rect: Rect
+widgets: Toolbar::pub fn button_rect(&self, index: usize) -> Option<Rect>
+widgets: Toolbar::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: Toolbar::pub fn height() -> u32
+widgets: Toolbar::pub fn key(&mut self, key: Key) -> ControlOutcome
+widgets: Toolbar::pub fn labels(&self) -> &[String]
+widgets: Toolbar::pub fn lit(&self) -> usize
+widgets: Toolbar::pub fn natural_width(&self) -> u32
+widgets: Toolbar::pub fn new(rect: Rect, labels: &[&str]) -> Toolbar
+widgets: Toolbar::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome
+widgets: Toolbar::pub fn push(&mut self, label: &str) -> usize
+widgets: Toolbar::pub fn shown(&self) -> usize
+widgets: Toolbar::pub fn spoken(&self) -> String
 widgets: Tree.pub list: List
 widgets: Tree::pub fn collapse(&mut self, node: usize) -> TreeOutcome
 widgets: Tree::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
@@ -481,7 +503,9 @@ widgets: pub struct Secret
 widgets: pub struct Slider
 widgets: pub struct SpinBox
 widgets: pub struct SplitPane
+widgets: pub struct StatusBar
 widgets: pub struct Tabs
 widgets: pub struct TextArea
 widgets: pub struct TextField
+widgets: pub struct Toolbar
 widgets: pub struct Tree

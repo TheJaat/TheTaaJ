@@ -2797,3 +2797,84 @@ fn a_slider_and_a_spin_box_take_keys_the_pointer_and_the_wheel() {
     settle(t.app);
     assert_eq!(get(upright, false), 1);
 }
+
+#[test]
+fn a_toolbar_clicks_by_keys_and_pointer_and_a_status_bar_is_said() {
+    let t = start();
+    let w = window(t.app, 300, 120);
+    let column = taaj_ui_box_new(t.app, 1, 0, 0);
+    let tools = taaj_ui_toolbar_new(t.app);
+    let middle = taaj_ui_entry_new(t.app, 4);
+    let status = taaj_ui_statusbar_new(t.app);
+    assert_eq!(taaj_ui_widget_grab_focus(tools), Error::Kind.code(), "empty: no stop");
+    for (n, label) in [c"New", c"Open", c"Save"].iter().enumerate() {
+        assert_eq!(unsafe { taaj_ui_toolbar_append(tools, label.as_ptr()) }, n as i32);
+    }
+    assert_eq!(unsafe { taaj_ui_toolbar_append(status, c"X".as_ptr()) }, Error::Kind.code());
+    assert_eq!(unsafe { taaj_ui_toolbar_append(tools, null_mut()) }, Error::Invalid.code());
+    assert_eq!(taaj_ui_box_add(column, tools, 0), 0);
+    assert_eq!(taaj_ui_box_add(column, middle, 1), 0);
+    assert_eq!(taaj_ui_box_add(column, status, 0), 0);
+    assert_eq!(taaj_ui_window_set_child(w, column), 0);
+    let mut seen: Seen = Vec::new();
+    taaj_ui_signal_connect(tools, Signal::Clicked as c_int, Some(record), &mut seen as *mut Seen as *mut c_void);
+    assert_eq!(taaj_ui_signal_connect(status, Signal::Clicked as c_int, Some(record), null_mut()), Error::Kind.code());
+    settle(t.app);
+    // The toolbar is the first stop: Right, Enter.
+    assert_eq!(taaj_ui_widget_has_focus(tools), 1);
+    assert_eq!(spoken(tools), "New, toolbar button, 1 of 3");
+    typed(w, "\x1b[C\r");
+    settle(t.app);
+    assert_eq!(seen.len(), 1);
+    assert_eq!((seen[0].0, seen[0].1), (Signal::Clicked as i32, 1));
+    // The lit button in the accent's focus shade; the status bar's line
+    // in the border colour, along the window's foot.
+    let theme = Theme::new(Format::XRGB8888);
+    let (_, ty, _, th) = rect(tools);
+    assert!((0..300).any(|x| pixel(w, x, (ty + 3) as u32) == theme.focus), "the lit button's ring");
+    let (sx, sy, sw, sh) = rect(status);
+    assert_eq!((sx, sw), (0, 300));
+    assert_eq!(sy as u32 + sh, 120, "at the foot");
+    assert_eq!(pixel(w, 10, sy as u32), theme.border);
+    assert!(th >= 20);
+    // A press on Save, let go there: clicked 2.
+    // Save's place: after New's and Open's buttons (their labels, 10
+    // pixels each side, 4 between).
+    let save_x = (4 + (3 * CELL_WIDTH + 24) + (4 * CELL_WIDTH + 24) + 5) as i32;
+    click(w, save_x, ty + 8);
+    settle(t.app);
+    assert_eq!(seen.len(), 2);
+    assert_eq!((seen[1].0, seen[1].1), (Signal::Clicked as i32, 2));
+    // Tab: the entry, then round past the status bar to the toolbar.
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(middle), 1);
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(tools), 1, "the status bar is no stop");
+    // The status bar's text: drawn and said.
+    assert_eq!(unsafe { taaj_ui_statusbar_set_text(status, c"Saved".as_ptr()) }, 0);
+    assert_eq!(unsafe { taaj_ui_statusbar_set_text(tools, c"x".as_ptr()) }, Error::Kind.code());
+    settle(t.app);
+    assert_eq!(spoken(status), "status: Saved");
+    let text = (0..300).flat_map(|x| (sy as u32 + 1..120).map(move |y| (x, y))).filter(|&(x, y)| pixel(w, x, y) == theme.text).count();
+    assert!(text > 10, "its text drawn");
+    // High contrast: the ring in its focus shade.
+    push(w, RawEvent::Contrast(true));
+    settle(t.app);
+    let hc = Theme::high_contrast(Format::XRGB8888);
+    assert!((0..300).any(|x| pixel(w, x, (ty + 3) as u32) == hc.focus));
+    // Too narrow for its first button: no stop, the focus moved on.
+    let w2 = window(t.app, 30, 80);
+    let row = taaj_ui_box_new(t.app, 1, 0, 0);
+    let narrow = taaj_ui_toolbar_new(t.app);
+    let entry = taaj_ui_entry_new(t.app, 4);
+    assert_eq!(unsafe { taaj_ui_toolbar_append(narrow, c"Settings".as_ptr()) }, 0);
+    assert_eq!(taaj_ui_box_add(row, narrow, 0), 0);
+    assert_eq!(taaj_ui_box_add(row, entry, 0), 0);
+    assert_eq!(taaj_ui_window_set_child(w2, row), 0);
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(narrow), 0);
+    assert_eq!(taaj_ui_widget_has_focus(entry), 1);
+    assert_eq!(taaj_ui_widget_grab_focus(narrow), Error::Kind.code());
+}

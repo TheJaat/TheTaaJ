@@ -35,7 +35,7 @@ use crate::glyphs::Glyphs;
 use crate::text::{Key, Keys};
 use crate::toolkit::{text_height, Button, Looks, Metric, Press, Role, Theme};
 use crate::tooltip::Tooltips;
-use crate::widgets::{inset, text_line, ComboBox, ControlOutcome, Dialog, Menu, MenuBar, BarOutcome, ProgressBar, RadioGroup, Slider, SpinBox, SplitPane, Tabs, List, ListOutcome, TextField, FieldOutcome, CELL_WIDTH, DIVIDER, SCROLL_BAR};
+use crate::widgets::{inset, text_line, ComboBox, ControlOutcome, Dialog, Menu, MenuBar, BarOutcome, ProgressBar, RadioGroup, Slider, SpinBox, SplitPane, StatusBar, Tabs, Toolbar, List, ListOutcome, TextField, FieldOutcome, CELL_WIDTH, DIVIDER, SCROLL_BAR};
 
 pub mod backend;
 pub mod c;
@@ -377,7 +377,15 @@ pub enum Kind {
     Slider(Slider),
     /// A spin box (1.4).
     Spin(SpinBox),
+    /// A toolbar (1.4): a row of buttons, one Tab stop; CLICKED with the
+    /// button's index.
+    Toolbar(Toolbar),
+    /// A status bar (1.4): a line of text, never focused.
+    Status(StatusBar),
 }
+
+/// The most buttons a toolbar holds (1.4).
+pub const TOOLBAR_MAX: usize = 32;
 
 /// A split pane's (1.4): the divider, the two sides' widgets.
 pub struct SplitData {
@@ -431,7 +439,7 @@ impl Kind {
         use Signal::*;
         match signal {
             Destroy => !matches!(self, Kind::Canvas(_)),
-            Clicked => matches!(self, Kind::Button(_)),
+            Clicked => matches!(self, Kind::Button(_) | Kind::Toolbar(_)),
             Toggled => matches!(self, Kind::Check(_)),
             Changed => matches!(self, Kind::Entry(_) | Kind::Text(_) | Kind::Split(_) | Kind::Slider(_) | Kind::Spin(_)),
             Activate => matches!(self, Kind::Entry(_) | Kind::List(_) | Kind::MenuBar(_) | Kind::Menu(_) | Kind::Dialog(_)),
@@ -446,6 +454,13 @@ impl Kind {
     fn focusable(&self) -> bool {
         match self {
             Kind::Button(_) | Kind::Entry(_) | Kind::Check(_) | Kind::List(_) | Kind::Text(_) | Kind::Combo(_) | Kind::Radio(_) | Kind::Tabs(_) | Kind::Split(_) | Kind::Slider(_) | Kind::Spin(_) => true,
+            // A stop only with a button drawn, as in a Rust form: one too
+            // narrow for any would take the focus and show no ring. Not
+            // yet laid out (no width): a stop if it has a button - the
+            // first focus is chosen as widgets are added, and `prepare`
+            // moves it on if the layout leaves none drawn.
+            Kind::Toolbar(bar) if bar.rect.width == 0 => !bar.labels().is_empty(),
+            Kind::Toolbar(bar) => bar.shown() > 0,
             Kind::Drawing(drawing) => drawing.focusable,
             _ => false,
         }
@@ -1280,6 +1295,8 @@ impl State {
                 if data.pane.is_side_by_side() { (along, across) } else { (across, along) }
             }
             Kind::Progress(_) => (20 * CELL_WIDTH, line + 8),
+            Kind::Toolbar(bar) => (bar.natural_width(), Toolbar::height()),
+            Kind::Status(_) => (20 * CELL_WIDTH, StatusBar::height()),
             Kind::Slider(slider) if slider.is_vertical() => (24, 120),
             Kind::Slider(_) => (160, 24),
             Kind::Spin(_) => (8 * CELL_WIDTH + SPIN_BUTTONS + 8, line + 12),
@@ -1418,6 +1435,8 @@ impl State {
             Kind::Text(view) => view.set_rect(rect),
             Kind::Progress(bar) => bar.rect = rect,
             Kind::Slider(slider) => slider.rect = rect,
+            Kind::Toolbar(bar) => bar.rect = rect,
+            Kind::Status(bar) => bar.rect = rect,
             Kind::Spin(spin) => spin.set_rect(rect),
             // A new size: new pixels, and the program asked to draw them.
             Kind::Drawing(data) if data.size != (rect.width, rect.height) => {
@@ -1875,6 +1894,7 @@ impl State {
             Kind::Radio(radio) => control_outcome(radio.key(key), &mut events),
             Kind::Tabs(data) => control_outcome(data.bar.key(key), &mut events),
             Kind::Slider(slider) => control_outcome(slider.key(key), &mut events),
+            Kind::Toolbar(bar) => control_outcome(bar.key(key), &mut events),
             Kind::Spin(spin) => control_outcome(spin.key(key, shift), &mut events),
             Kind::Split(data) => {
                 let outcome = data.pane.key(key, shift);
@@ -2048,6 +2068,9 @@ impl State {
             Kind::Slider(slider) => {
                 changed = control_outcome(slider.pointer(x, y, buttons), &mut events);
             }
+            Kind::Toolbar(bar) => {
+                changed = control_outcome(bar.pointer(x, y, buttons), &mut events);
+            }
             Kind::Spin(spin) => {
                 changed = control_outcome(spin.pointer(x, y, buttons), &mut events);
             }
@@ -2165,6 +2188,13 @@ impl State {
         let (width, height) = (data.width, data.height);
         let format = data.format;
         self.layout(window, Rect::new(0, 0, width, height));
+        // A focus the layout left no stop (a toolbar too narrow for any
+        // button): the window's first stop instead.
+        let focus = self.window_mut(window)?.focus;
+        if focus.is_some_and(|focus| self.objects.get(focus).is_ok_and(|o| !o.kind.focusable())) {
+            let first = self.focusable_in(window).first().copied();
+            self.window_mut(window)?.focus = first;
+        }
         let mut all = Vec::new();
         self.subtree(window, &mut all);
         let mut canvases = Vec::new();
@@ -2881,6 +2911,8 @@ impl State {
             Kind::Split(data) => data.pane.spoken(),
             Kind::Progress(bar) => bar.spoken(),
             Kind::Slider(slider) => slider.spoken(),
+            Kind::Toolbar(bar) => bar.spoken(),
+            Kind::Status(bar) => bar.spoken(),
             Kind::Spin(spin) => spin.spoken(),
             _ => return Err(Error::Kind),
         })
@@ -3113,6 +3145,8 @@ fn draw(objects: &Objects, handle: Handle, surface: &mut Surface, look: &Look, g
         Kind::Menu(_) | Kind::Dialog(_) => {}
         Kind::Progress(bar) => bar.draw(surface, theme, glyphs, &look.format),
         Kind::Slider(slider) => slider.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Toolbar(bar) => bar.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Status(bar) => bar.draw(surface, theme, glyphs, &look.format),
         Kind::Spin(spin) => spin.draw(surface, theme, focused, glyphs, &look.format),
         Kind::Split(data) => {
             for &child in data.children.iter().flatten() {

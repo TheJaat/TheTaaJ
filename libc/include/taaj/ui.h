@@ -131,7 +131,8 @@ int taaj_ui_app_destroy(taaj_ui_app *app);
 /* ---- Signals ------------------------------------------------------------ */
 
 enum taaj_ui_signal {
-    TAAJ_UI_SIGNAL_CLICKED = 1,  /* button: clicked, or Enter/space with the focus */
+    TAAJ_UI_SIGNAL_CLICKED = 1,  /* button: clicked, or Enter/space with the focus; 1.4: a toolbar's
+                                  * button (event->index) */
     TAAJ_UI_SIGNAL_TOGGLED = 2,  /* check box: event->checked is the new state */
     TAAJ_UI_SIGNAL_CHANGED = 3,  /* entry, text view: the text changed; 1.4: a split pane's divider moved,
                                   * a slider's or spin box's value */
@@ -645,6 +646,27 @@ int taaj_ui_slider_set(taaj_ui_widget *slider, int value);
 taaj_ui_widget *taaj_ui_spin_new(taaj_ui_app *app, int min, int max, int step);
 int taaj_ui_spin_get(taaj_ui_widget *spin, int *value);
 int taaj_ui_spin_set(taaj_ui_widget *spin, int value);
+
+/* A toolbar (1.4): a row of flat buttons, one stop of the Tab order once
+ * a button is drawn (an empty one, or one too narrow for its first
+ * button, is none: grab_focus says TAAJ_UI_EKIND).
+ * taaj_ui_toolbar_append answers the button's index, TAAJ_UI_ERANGE past
+ * 32 buttons or a label over 64 bytes, TAAJ_UI_EINVAL for NULL. Left and Right (round), Home and
+ * End move between its buttons, lit in the accent's focus shade; Enter
+ * or space presses the lit one; a press is a click where it is let go.
+ * CLICKED, with event->index the button's (taaj_ui_toolbar_append's answer).
+ * Buttons past its right end are neither drawn nor reached: give it the
+ * room (its natural width holds them all). A screen reader hears "Save,
+ * toolbar button, 3 of 4". */
+taaj_ui_widget *taaj_ui_toolbar_new(taaj_ui_app *app);
+int taaj_ui_toolbar_append(taaj_ui_widget *toolbar, const char *label);
+
+/* A status bar (1.4): a line of text under a line in the border colour,
+ * for the program to say what happened or what is so ("Saved", "Line 3");
+ * never focused, a screen reader hears "status: TEXT" when it is read
+ * (taaj_ui_widget_get_spoken). Put it last in a column, not expanded. */
+taaj_ui_widget *taaj_ui_statusbar_new(taaj_ui_app *app);
+int taaj_ui_statusbar_set_text(taaj_ui_widget *statusbar, const char *text);
 
 /* A tooltip for any widget (NULL or "": none): shown, in a popup of the
  * display's under the widget, when the pointer has rested on it for 600
