@@ -165,6 +165,9 @@ pub enum Failure {
     TimedOut,
     /// Nobody on the wire has the address (said by the stack).
     Unreachable,
+    /// This machine's address at its end is no longer this machine's: a
+    /// lease ended, or was renewed with another (dhcp-renew-1).
+    AddressGone,
 }
 
 /// A segment to send. The ports and the checksum are the stack's.
@@ -824,6 +827,14 @@ impl Connection {
             self.reset_owed = Some(Reset::Abort);
         }
         self.end();
+    }
+
+    /// The stack's: the address at this end is gone (dhcp-renew-1).
+    /// Over at once, nothing sent - nothing can go from that address.
+    pub fn address_gone(&mut self) {
+        if self.state != State::Closed {
+            self.fail(Failure::AddressGone);
+        }
     }
 
     /// The stack's: nobody on the wire has the other side's address.

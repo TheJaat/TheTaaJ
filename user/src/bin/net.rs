@@ -791,6 +791,12 @@ struct Service {
     time_keep: Option<TimeKeep>,
     /// The name server DHCP named (K30, for K31's lookups); NONE if none.
     dns: Ipv4,
+    /// Each interface's DHCP client (dhcp-renew-1), once a lease was
+    /// taken on it: renewing it at T1, rebinding at T2, dropping it at
+    /// its end and asking again, INIT-REBOOT when its link comes back.
+    /// None for an interface whose address is the fixed one or no
+    /// server's.
+    dhcp: [Option<dhcp::Client>; CARDS_MAX],
     sockets: [Option<Socket>; SOCKETS],
     /// What the threads share (K203 step 3): the cards, the listeners,
     /// the shards' doorbells. The connections' streams are their
@@ -861,6 +867,23 @@ fn keep_listener(hold: Option<&Hold>, listener: &Listener) {
     if let Some(hold) = hold {
         let [a, b, c, d] = listener.wanted.to_le_bytes();
         hold.keep(&alloc::format!("listen.{}", listener.port), &[u8::from(listener.six), a, b, c, d], &[listener.channel]);
+    }
+}
+
+/// A lease's length, as the log says it: "for N s", or "for ever".
+fn lasting(seconds: u32) -> alloc::string::String {
+    if seconds == dhcp::INFINITE {
+        alloc::string::String::from("for ever")
+    } else {
+        alloc::format!("for {seconds} s")
+    }
+}
+
+/// What is left of `lease`, taken at `start`, at `now` (ms).
+fn left(lease: &dhcp::Lease, start: u64, now: u64) -> alloc::string::String {
+    match dhcp::Times::of(lease, start).expiry {
+        u64::MAX => alloc::string::String::from("for ever"),
+        expiry => alloc::format!("{} s left", expiry.saturating_sub(now) / 1000),
     }
 }
 
@@ -1142,10 +1165,11 @@ impl Service {
 
     /// Asks the network for an address (K30): DISCOVER, up to three
     /// times half a second apart, until a server offers one; REQUEST it,
-    /// and its ACK is the lease. None if no server answered, or the
-    /// driver went.
+    /// and its ACK is the lease - with when its REQUEST first went (in
+    /// ms), which its times count from (dhcp-renew-1). None if no server
+    /// answered, or the driver went.
     /// DHCP on interface `on`'s card, its frames from `frames`.
-    fn ask_dhcp(&mut self, card: &Cards, on: usize, frames: &mut Frames) -> Option<dhcp::Lease> {
+    fn ask_dhcp(&mut self, card: &Cards, on: usize, frames: &mut Frames) -> Option<(dhcp::Lease, u64)> {
         let mac = self.stack.interfaces().get(on)?.mac;
         // Random (K29), so that another machine cannot answer first with
         // a lease of its own; else the clock and the card.
@@ -1158,6 +1182,7 @@ impl Service {
         // Room for a joined segment (K228 step 3), on the heap.
         let mut frame = alloc::vec![0u8; abi::nic::JOINED_MAX];
         let mut offered: Option<(Ipv4, Ipv4)> = None;
+        let mut requested: Option<u64> = None;
         let mut discovers = 0;
         for _ in 0..6 {
             let length = match offered {
@@ -1171,6 +1196,9 @@ impl Service {
                 Some((address, server)) => dhcp::request(&mut out, mac, xid, address, server),
             };
             let now = taaj::ticks();
+            if offered.is_some() {
+                requested.get_or_insert(now * MS_PER_TICK);
+            }
             {
                 let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice), bells: &self.shared.bells, own: usize::MAX };
                 self.stack.send_udp_on(on, dhcp::CLIENT_PORT, Ipv4::BROADCAST, dhcp::SERVER_PORT, &out[..length], now * MS_PER_TICK, &mut wire);
@@ -1192,9 +1220,10 @@ impl Service {
                         offered = Some((address, server));
                         break;
                     }
-                    (Some(dhcp::Reply::Ack(lease)), Some(_)) => return Some(lease),
+                    (Some(dhcp::Reply::Ack(lease)), Some(_)) => return Some((lease, requested.unwrap_or(now * MS_PER_TICK))),
                     (Some(dhcp::Reply::Nak), Some(_)) => {
                         offered = None;
+                        requested = None;
                         break;
                     }
                     _ => {}
@@ -1202,6 +1231,179 @@ impl Service {
             }
         }
         None
+    }
+
+    /// A lease taken on interface `on` at `start` (ms) - by `ask_dhcp`,
+    /// or kept from the last process (dhcp-renew-1): its address,
+    /// network and router the interface's (the router an admin chose
+    /// stays: K209), its name server the machine's if it is the first
+    /// interface's, and a client for it to keep it.
+    fn lease_taken(&mut self, on: usize, lease: dhcp::Lease, start: u64) {
+        let Some(&config) = self.stack.interfaces().get(on) else { return };
+        self.apply_lease(on, &lease);
+        let mut random = [0u8; 8];
+        let seed = match taaj::random(&mut random) {
+            Ok(()) => u64::from_le_bytes(random),
+            Err(_) => taaj::ticks().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from_le_bytes([config.mac[0], config.mac[1], config.mac[2], config.mac[3], config.mac[4], config.mac[5], 0, 0]),
+        };
+        self.dhcp[on] = Some(dhcp::Client::bound(config.mac, seed, lease, start));
+        self.keep_lease(on);
+    }
+
+    /// `lease`'s address, network and router on interface `on`, and its
+    /// name server the machine's if it is the first's; each address
+    /// that went with it is no longer this machine's - its connections'
+    /// shards looked at at once (`Stack::tick`: dhcp-renew-1).
+    fn apply_lease(&mut self, on: usize, lease: &dhcp::Lease) {
+        let Some(&config) = self.stack.interfaces().get(on) else { return };
+        let router = lease.router.unwrap_or(Ipv4::NONE);
+        if config.address != lease.address || config.prefix != lease.prefix || self.stack.learned_gateway(on) != router {
+            self.stack.set_interface(on, Config { mac: config.mac, address: lease.address, prefix: lease.prefix, gateway: router });
+        }
+        if let Some(dns) = lease.dns.filter(|_| on == 0) {
+            self.dns = dns;
+        }
+        // (Rung only for an address that was one: at the first lease the
+        // shards' threads are not there yet, and their next turn looks
+        // anyway.)
+        if config.address != lease.address && config.address != Ipv4::NONE {
+            self.shared.bells.iter().for_each(Bell::ring);
+        }
+    }
+
+    /// Interface `on`'s lease as its client has it, in the hold (dhcp-
+    /// renew-1): a service started again goes on with it (`kept_lease`).
+    /// Not the cards that come and go: their interfaces are given out
+    /// again when they come back. Kept again at each change - the owed
+    /// list keeps only the last of a name (`Hold::keep`).
+    fn keep_lease(&self, on: usize) {
+        let (Some(hold), Some(client)) = (self.shared.hold.as_ref(), self.dhcp.get(on).and_then(Option::as_ref)) else { return };
+        if self.hot_slots.contains(&Some(on)) {
+            return;
+        }
+        let Some(lease) = client.lease() else { return };
+        let mac = self.stack.interfaces()[on].mac;
+        hold.keep(&alloc::format!("dhcp.{on}"), &dhcp::keep(mac, lease, client.start()), &[]);
+    }
+
+    fn forget_lease(&self, on: usize) {
+        if let Some(hold) = self.shared.hold.as_ref() {
+            hold.forget(&alloc::format!("dhcp.{on}"));
+        }
+    }
+
+    /// The lease the last process kept for interface `on` (dhcp-renew-1),
+    /// if it is card `mac`'s and has time left: the lease and its start.
+    /// One whose time is over, or another card's, is let go.
+    fn kept_lease(&self, on: usize, mac: [u8; 6]) -> Option<(dhcp::Lease, u64)> {
+        let hold = self.shared.hold.as_ref()?;
+        let name = alloc::format!("dhcp.{on}");
+        let (bytes, handles) = hold.take(&name)?;
+        for handle in handles {
+            let _ = taaj::close(handle);
+        }
+        let now = taaj::ticks() * MS_PER_TICK;
+        match dhcp::kept(&bytes) {
+            Some((card, lease, start)) if card == mac && now < dhcp::Times::of(&lease, start).expiry => Some((lease, start)),
+            _ => {
+                hold.forget(&name);
+                None
+            }
+        }
+    }
+
+    /// Each lease's clock (dhcp-renew-1): what its client has to send,
+    /// and what it says has happened - a few rounds for each, so that a
+    /// lease over and the DISCOVER after it go together.
+    fn dhcp_tick(&mut self, card: &Cards, now: u64) {
+        let ms = now * MS_PER_TICK;
+        let mut out = [0u8; dhcp::MESSAGE_MAX];
+        for on in 0..CARDS_MAX {
+            for _ in 0..4 {
+                let Some(client) = self.dhcp[on].as_mut().filter(|client| client.deadline() <= ms) else { break };
+                let state = client.state();
+                let poll = client.poll(ms, &mut out);
+                if let Some(event) = poll.event {
+                    self.dhcp_event(on, state, event);
+                }
+                if let Some(send) = poll.send {
+                    let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice), bells: &self.shared.bells, own: usize::MAX };
+                    self.stack.send_udp_on(on, dhcp::CLIENT_PORT, send.to, dhcp::SERVER_PORT, &out[..send.length], ms, &mut wire);
+                }
+                if poll.event.is_none() && poll.send.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// A DHCP server's datagram for interface `on`'s client: what it
+    /// changes done, and what the client sends on it (the REQUEST for an
+    /// OFFER) sent at once.
+    fn dhcp_received(&mut self, on: usize, payload: &[u8], card: &Cards, now: u64) {
+        let Some(client) = self.dhcp.get_mut(on).and_then(Option::as_mut) else { return };
+        let state = client.state();
+        if let Some(event) = client.received(payload, now * MS_PER_TICK) {
+            self.dhcp_event(on, state, event);
+        }
+        self.dhcp_tick(card, now);
+    }
+
+    /// What interface `on`'s client said, in `state` (dhcp-renew-1): a
+    /// lease taken (renewed, rebound, kept over the link's coming back,
+    /// or a new one after the last was lost), lost, or kept unanswered.
+    fn dhcp_event(&mut self, on: usize, state: dhcp::State, event: dhcp::Event) {
+        let which = if self.stack.interfaces().len() > 1 { alloc::format!(" (card {})", on + 1) } else { alloc::string::String::new() };
+        match event {
+            dhcp::Event::Bound { lease, before } => {
+                self.apply_lease(on, &lease);
+                let renewed = matches!(state, dhcp::State::Renewing | dhcp::State::Rebinding);
+                match before {
+                    // Another address: the old one's connections are over.
+                    Some(before) if before.address != lease.address => println!(
+                        "[net] the lease gave another address{which}: {}/{} in place of {}, from {}, {}; connections on {} are over",
+                        lease.address,
+                        lease.prefix,
+                        before.address,
+                        lease.server,
+                        lasting(lease.seconds),
+                        before.address
+                    ),
+                    Some(_) if renewed => println!(
+                        "[net] the lease of {}{which} {} by {}: {}",
+                        lease.address,
+                        if state == dhcp::State::Renewing { "renewed" } else { "rebound" },
+                        lease.server,
+                        lasting(lease.seconds)
+                    ),
+                    // Kept over the link's coming back (K32), or taken
+                    // again after one was lost.
+                    _ => println!("[net] this machine is {}/{} again{which}, from {}, {}", lease.address, lease.prefix, lease.server, lasting(lease.seconds)),
+                }
+                if self.stack.gateway_origin(on) == RouteOrigin::Admin && !renewed {
+                    println!("[net] the router an admin set, {}, is kept over the lease's ({})", self.stack.interfaces()[on].gateway, lease.router.unwrap_or(Ipv4::NONE));
+                }
+                self.keep_lease(on);
+            }
+            dhcp::Event::Lost { lease, why } => {
+                // No address, so no network and no way out by its router
+                // (an admin's router is kept for the next lease, unused
+                // meanwhile); the name server was the lease's.
+                let mac = self.stack.interfaces()[on].mac;
+                self.stack.set_interface(on, Config { mac, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE });
+                if on == 0 {
+                    self.dns = Ipv4::NONE;
+                }
+                self.shared.bells.iter().for_each(Bell::ring);
+                self.forget_lease(on);
+                let how = match why {
+                    dhcp::Why::Expired => "ran out, no server having answered",
+                    dhcp::Why::Refused => "was refused by the server (a NAK)",
+                };
+                println!("[net] the lease of {}{which} {how}: its address, routes and name server dropped; asking for another", lease.address);
+            }
+            dhcp::Event::Kept(lease) => println!("[net] no DHCP server answered: still {}/{}", lease.address, lease.prefix),
+        }
     }
 
     /// A batch of frames is over (K228): the connections that took data
@@ -1226,6 +1428,13 @@ impl Service {
         }
         let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice), bells: &self.shared.bells, own: usize::MAX };
         match self.stack.receive_on(on, frame, checked, now * MS_PER_TICK, &mut wire) {
+            // A DHCP server's answer to this interface's client
+            // (dhcp-renew-1): to it, not to a program - and never "port
+            // unreachable". (With no client there, as before: a program
+            // net.admin let have port 68 gets it.)
+            Received::Udp { from: Ip::V4(_), from_port: dhcp::SERVER_PORT, to_port: dhcp::CLIENT_PORT, payload, .. } if self.dhcp.get(on).is_some_and(Option::is_some) => {
+                self.dhcp_received(on, payload, card, now);
+            }
             // The time server's answer (K156): the clock set, and whoever
             // asked told.
             Received::Udp { from, from_port, to_port: NTP_FROM, payload, .. }
@@ -1359,7 +1568,9 @@ impl Service {
         let stack = self.stack.next_timer().map(|ms| ms.div_ceil(MS_PER_TICK));
         let pings = self.pings.iter().flatten().map(|ping| ping.deadline).min();
         let time = self.time.map(|query| query.deadline).or(self.time_keep.map(|keep| keep.next));
-        stack.into_iter().chain(pings).chain(time).chain([self.link_look]).min().unwrap_or(u64::MAX)
+        // Each lease's next step (dhcp-renew-1), in ticks.
+        let leases = self.dhcp.iter().flatten().map(|client| client.deadline().div_ceil(MS_PER_TICK)).min();
+        stack.into_iter().chain(pings).chain(time).chain(leases).chain([self.link_look]).min().unwrap_or(u64::MAX)
     }
 
     /// Each card's link, looked at once a second (K32): said when it
@@ -1389,15 +1600,20 @@ impl Service {
                 continue;
             }
             println!("[net] the link is back{which}: asking DHCP again");
+            // A lease: asked to be kept (INIT-REBOOT, dhcp-renew-1) - or,
+            // with none left, asked for anew - by its client, without
+            // holding the loop up; `dhcp_event` says how it went.
+            if let Some(client) = self.dhcp[on].as_mut() {
+                client.link_up(now * MS_PER_TICK);
+                continue;
+            }
+            // The fixed address: a server may have come meanwhile.
             let config = self.stack.interfaces()[on];
             let Some(listened) = frames[on].as_mut() else { continue };
             match self.ask_dhcp(card, on, listened) {
-                Some(lease) => {
-                    self.stack.set_interface(on, Config { mac: config.mac, address: lease.address, prefix: lease.prefix, gateway: lease.router.unwrap_or(Ipv4::NONE) });
-                    if let Some(dns) = lease.dns.filter(|_| on == 0) {
-                        self.dns = dns;
-                    }
-                    println!("[net] this machine is {}/{} again{which}, from {}, for {} s", lease.address, lease.prefix, lease.server, lease.seconds);
+                Some((lease, start)) => {
+                    self.lease_taken(on, lease, start);
+                    println!("[net] this machine is {}/{} again{which}, from {}, {}", lease.address, lease.prefix, lease.server, lasting(lease.seconds));
                     if self.stack.gateway_origin(on) == RouteOrigin::Admin {
                         println!("[net] the router an admin set, {}, is kept over the lease's ({})", self.stack.interfaces()[on].gateway, lease.router.unwrap_or(Ipv4::NONE));
                     }
@@ -1436,6 +1652,7 @@ impl Service {
                         card.set_sends(on, alloc::vec::Vec::new());
                         self.shared.hand_receives(on, alloc::vec::Vec::new());
                         self.stack.reset_interface(on, empty([0; 6]));
+                        self.dhcp[on] = None;
                         self.groups_told = None;
                         println!("[net] the {what} has gone: its interface dropped");
                     }
@@ -1462,6 +1679,7 @@ impl Service {
             },
         };
         self.stack.reset_interface(on, empty(mac));
+        self.dhcp[on] = None;
         let mut cards = card.lock();
         if on == cards.len() {
             cards.push(Nic::new(driver));
@@ -1507,14 +1725,12 @@ impl Service {
         let Some(listened) = frames.get_mut(on).and_then(Option::as_mut) else { return };
         let mac = self.stack.interfaces()[on].mac;
         match self.ask_dhcp(card, on, listened) {
-            Some(lease) => {
-                self.stack.set_interface(on, Config { mac, address: lease.address, prefix: lease.prefix, gateway: lease.router.unwrap_or(Ipv4::NONE) });
-                // The first interface's name server, as for the first card.
-                if let Some(dns) = lease.dns.filter(|_| on == 0) {
-                    self.dns = dns;
-                }
+            Some((lease, start)) => {
+                // (The first interface's name server, as for the first
+                // card; the lease renewed as any other, dhcp-renew-1.)
+                self.lease_taken(on, lease, start);
                 println!(
-                    "[net] the {what} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} is {}/{}, from {}, for {} s, with its router at {}",
+                    "[net] the {what} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} is {}/{}, from {}, {}, with its router at {}",
                     mac[0],
                     mac[1],
                     mac[2],
@@ -1524,11 +1740,19 @@ impl Service {
                     lease.address,
                     lease.prefix,
                     lease.server,
-                    lease.seconds,
+                    lasting(lease.seconds),
                     lease.router.unwrap_or(Ipv4::NONE)
                 );
             }
-            None => println!("[net] no DHCP server answered on the {what}: it has no address"),
+            None => {
+                // A card that comes and goes asks afresh when its link is
+                // back (DISCOVER, not INIT-REBOOT): a Wi-Fi station may
+                // have joined another network. Unanswered, a lease it had
+                // is left to its client, which still renews it and drops
+                // it at its end (the second review of dhcp-renew-1); a
+                // card just come has no client (hot_changed).
+                println!("[net] no DHCP server answered on the {what}: it has no address");
+            }
         }
     }
 
@@ -2152,6 +2376,7 @@ impl ShardThread {
                 Failure::Reset => protocol::RESET,
                 Failure::TimedOut => protocol::TIMED_OUT,
                 Failure::Unreachable => protocol::UNREACHABLE,
+                Failure::AddressGone => protocol::ADDRESS_GONE,
             });
             if let Some(reply) = stream.connecting {
                 match state {
@@ -2737,6 +2962,7 @@ fn main() -> i64 {
         // No address until DHCP has said (K30): asked from 0.0.0.0.
         stack: Stack::with_shards(Config { mac, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE }, SHARDS),
         dns: Ipv4::NONE,
+        dhcp: [None, None, None, None],
         sockets: [None; SOCKETS],
         shared: Arc::clone(&shared),
         next_tcp_port: FIRST_FREE_PORT,
@@ -2794,12 +3020,28 @@ fn main() -> i64 {
     // a card to ask on.
     if let Some(described) = described {
         let Some(first) = frames[0].as_mut() else { return 3 };
-        let lease = service.ask_dhcp(card, 0, first);
-        let (address, prefix, gateway) = match lease {
-            Some(lease) => (lease.address, lease.prefix, lease.router.unwrap_or(Ipv4::NONE)),
-            None => (ADDRESS, PREFIX, GATEWAY),
+        // The last one's lease, if this service was started again and
+        // it has time left (dhcp-renew-1): gone on with, as the network
+        // knows it is this machine's; else the network asked.
+        let kept = service.kept_lease(0, mac);
+        let taken = match kept {
+            Some(kept) => Some(kept),
+            None => service.ask_dhcp(card, 0, first),
         };
-        service.stack.set_config(Config { mac, address, prefix, gateway });
+        let lease = taken.map(|(lease, _)| lease);
+        match taken {
+            Some((lease, start)) => {
+                service.lease_taken(0, lease, start);
+                // A kept lease is asked to be kept (INIT-REBOOT), as after
+                // the link came back: the card may be on another network
+                // by now (the review of dhcp-renew-1). Not waited for.
+                if let (Some(_), Some(client)) = (kept, service.dhcp[0].as_mut()) {
+                    client.link_up(taaj::ticks() * MS_PER_TICK);
+                }
+            }
+            None => service.stack.set_config(Config { mac, address: ADDRESS, prefix: PREFIX, gateway: GATEWAY }),
+        }
+        let (address, prefix, gateway) = (service.stack.config().address, service.stack.config().prefix, service.stack.config().gateway);
         service.dns = lease.and_then(|lease| lease.dns).unwrap_or(Ipv4::NONE);
         // The network's time server, if DHCP named one (K156): the clock set
         // from it now.
@@ -2817,14 +3059,20 @@ fn main() -> i64 {
             mac[5],
             if described.link_up { "" } else { " - the link is down" }
         );
-        match lease {
-            Some(lease) => println!(
-                "[net] the address is DHCP's, from {}, for {} s; the name server is {}",
+        match (lease, kept) {
+            (Some(lease), Some((_, start))) => println!(
+                "[net] the address is DHCP's, kept from the last one: from {}, {}; the name server is {}",
                 lease.server,
-                lease.seconds,
+                left(&lease, start, taaj::ticks() * MS_PER_TICK),
                 lease.dns.map_or(alloc::string::String::from("not named"), |dns| alloc::format!("{dns}"))
             ),
-            None => println!("[net] no DHCP server answered: the address is the fixed one"),
+            (Some(lease), None) => println!(
+                "[net] the address is DHCP's, from {}, {}; the name server is {}",
+                lease.server,
+                lasting(lease.seconds),
+                lease.dns.map_or(alloc::string::String::from("not named"), |dns| alloc::format!("{dns}"))
+            ),
+            (None, _) => println!("[net] no DHCP server answered: the address is the fixed one"),
         }
     }
     // A second card (K57), if init found one: a second network, its own
@@ -2848,10 +3096,18 @@ fn main() -> i64 {
             if let Some(offered) = service.offered.get_mut(on) {
                 *offered = info.offloads;
             }
-            let lease = service.ask_dhcp(card, on, &mut listened);
+            let kept = service.kept_lease(on, info.address);
+            let lease = match kept {
+                Some(kept) => Some(kept),
+                None => service.ask_dhcp(card, on, &mut listened),
+            };
             frames.push(Some(listened));
-            if let Some(lease) = lease {
-                service.stack.set_interface(on, Config { mac: info.address, address: lease.address, prefix: lease.prefix, gateway: lease.router.unwrap_or(Ipv4::NONE) });
+            if let Some((lease, start)) = lease {
+                service.lease_taken(on, lease, start);
+                // (Kept: asked to be kept, as the first card's.)
+                if let (Some(_), Some(client)) = (kept, service.dhcp[on].as_mut()) {
+                    client.link_up(taaj::ticks() * MS_PER_TICK);
+                }
             }
             let config = service.stack.interfaces()[on];
             let mac = info.address;
@@ -2933,6 +3189,7 @@ fn main() -> i64 {
     loop {
         let now = taaj::ticks();
         service.link(card, &mut frames, now);
+        service.dhcp_tick(card, now);
         service.tick(card, now);
         service.sync6(card);
         service.time_tick(card, now);
