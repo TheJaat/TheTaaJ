@@ -1681,9 +1681,10 @@ const INODES_KEPT_BYTES: usize = 1 << 20;
 /// about 700 bytes, whose bytes the block cache keeps already, in its
 /// inode's block - kept here too, they would be a second copy, and a few
 /// hundred of them would fill INODES_KEPT_BYTES; and a file whose inode
-/// lists more than about 65 blocks: one of about 65 to 340 blocks (260
-/// KiB to 1.3 MiB), whose read costs far more than its inode. (A bigger
-/// file's inode lists its index blocks, a few: kept.)
+/// lists more than a few dozen blocks (its lists' room grows by
+/// doubling, so the cut is at 32 or 64) up to about 340 - up to 1.3 MiB
+/// - whose read costs far more than its inode. (A bigger file's inode
+/// lists its index blocks, a few: kept.)
 const INODE_KEPT_MOST: usize = 1 << 10;
 
 /// An entry as `NameCache` keeps it: everything but its name, which
@@ -2781,14 +2782,30 @@ impl<D: BlockDevice> Volume<D> {
     /// the block's bytes (its number and CRC32), a block in use is never
     /// written, and what is kept under a block goes when it is freed. A
     /// pointer with no check is not kept.
+    ///
+    /// Nor is one to a block not in use (`in_use`): a reader holding a
+    /// `FileInfo` from before a commit - a re-seal's loop, a view of an
+    /// older root - may read an inode whose block the commit freed. Read,
+    /// it is what it was (the block not yet given out again), as before;
+    /// kept, it would outlive the block, since a block given out again
+    /// drops nothing (the review of speed-read-2).
     fn inode_kept(&self, pointer: Ptr) -> Result<Arc<Inode>> {
         let version = self.sb.version;
         if let Some(inode) = self.names.lock().inode(pointer, version) {
             return Ok(inode);
         }
         let inode = Arc::new(self.read_inode(pointer)?);
-        self.names.lock().put_inode(pointer, version, &inode);
+        if self.in_use(pointer.0) {
+            self.names.lock().put_inode(pointer, version, &inode);
+        }
         Ok(inode)
+    }
+
+    /// Whether block `number` is in use, as the free map in memory says:
+    /// only then is anything kept under it (`NameCache`). `&self` is
+    /// enough - the map changes only under `&mut`.
+    fn in_use(&self, number: u64) -> bool {
+        self.used.get(number) == Some(true)
     }
 
     /// How often a read found its file's inode kept, and did not
@@ -4465,9 +4482,12 @@ impl<D: BlockDevice> Volume<D> {
         self.mending = mending;
         let kept = self.names.get_mut();
         let (hits, misses) = (kept.hits, kept.misses);
+        let (inode_hits, inode_misses) = (kept.inode_hits, kept.inode_misses);
         *kept = names;
         kept.hits += hits;
         kept.misses += misses;
+        kept.inode_hits += inode_hits;
+        kept.inode_misses += inode_misses;
         result
     }
 
@@ -8645,8 +8665,11 @@ impl<D: BlockDevice> Volume<D> {
             let (meta, links) = if inode.is_v8() { (inode.meta, inode.links) } else { (Meta::new(MODE_FILE), 1) };
             Metadata::new(kind, inode.size, meta, inode.time, inode.stamp, links)
         };
-        // Kept under the block it came from, as `NameCache` says.
-        self.names.lock().put_metadata(pointer, found);
+        // Kept under the block it came from, as `NameCache` says - if it
+        // is in use (`inode_kept`: a pointer from before a commit).
+        if self.in_use(pointer.0) {
+            self.names.lock().put_metadata(pointer, found);
+        }
         Ok(Metadata { number, ..found })
     }
 
@@ -22520,10 +22543,14 @@ mod tests {
 
     /// What every kept inode rests on: its block is in use (a block freed
     /// took it with it), and the bytes counted are what is kept.
+    /// And the block on the device still has the check it is kept under:
+    /// a stale inode would only show in a read with a colliding CRC32,
+    /// which no test can make.
     fn kept_inodes_sound(v: &Volume<MemDevice>, what: &str) {
         let names = v.names.lock();
-        for &(block, _) in names.inodes.keys() {
+        for &(block, check) in names.inodes.keys() {
             assert_eq!(v.used.get(block), Some(true), "{what}: an inode kept under free block {block}");
+            assert_eq!(block_check(&v.device().blocks[block as usize]), check, "{what}: block {block} is not the bytes its inode was kept for");
         }
         let bytes: usize = names.inodes.values().map(|(_, inode)| inode_kept_bytes(inode)).sum();
         assert_eq!(names.inode_bytes, bytes, "{what}: the bytes counted");
@@ -22582,19 +22609,47 @@ mod tests {
     }
 
     #[test]
+    fn a_read_through_a_pointer_from_before_a_commit_keeps_nothing() {
+        let mut v = served();
+        v.put("a", b"one").unwrap();
+        let old = v.lookup("a").unwrap();
+        v.put("a", b"two, longer").unwrap();
+        assert!(!v.in_use(old.inode), "the rewrite did not free the old inode's block");
+        // Read as before: the block still holds what it did.
+        assert_eq!(v.read_all(&old).unwrap(), b"one");
+        assert!(!kept_under(&v, (old.inode, old.check)), "an inode kept under a free block");
+        v.metadata_at((old.inode, old.check), TYPE_FILE, 0).unwrap();
+        assert!(!v.names.lock().meta.contains_key(&(old.inode, old.check)), "metadata kept under a free block");
+        assert_eq!(read_whole(&mut v, "a"), b"two, longer");
+        kept_inodes_sound(&v, "read through an old pointer");
+    }
+
+    #[test]
     fn a_change_that_fails_forgets_the_inodes_of_what_it_took() {
         let mut v = served();
         v.put("a", b"one").unwrap();
         assert_eq!(read_whole(&mut v, "a"), b"one");
-        // A write past what the volume can hold fails without a commit:
-        // the blocks it took are free again, and nothing kept under one.
+        // Inside one change - a file written (held: no commit) and read
+        // before the change ends - an inode is kept under a block the
+        // change took; the change then fails, and gives back every block
+        // it took: nothing may stay kept under one. (The volume is left as
+        // a failed change inside a held group leaves it: only the cache is
+        // looked at after.)
         let total = v.sb.total_blocks as usize;
-        assert!(v.put("big", &vec![1u8; total * BLOCK_SIZE]).is_err());
-        let used = v.used.clone();
-        for &(block, _) in v.names.lock().inodes.keys() {
-            assert_eq!(used.get(block), Some(true), "an inode kept under free block {block}");
-        }
-        assert_eq!(read_whole(&mut v, "a"), b"one");
+        let mut taken = None;
+        v.hold();
+        let failed = v.change(|v| {
+            v.put("b", b"in the change")?;
+            let b = v.lookup("b")?;
+            assert_eq!(v.read_all(&b)?, b"in the change");
+            taken = Some((b.inode, b.check));
+            v.put("big", &vec![1u8; total * BLOCK_SIZE])
+        });
+        assert!(failed.is_err());
+        let taken = taken.expect("the change read its file");
+        assert!(!v.in_use(taken.0), "the failed change kept its blocks: not what is tested");
+        assert!(!kept_under(&v, taken), "an inode kept under a block the change gave back");
+        kept_inodes_sound(&v, "a change failed");
     }
 
     #[test]
@@ -22624,11 +22679,14 @@ mod tests {
         assert_eq!(v.read_held(id, 0, &mut buffer).unwrap(), 10);
         let a = v.lookup("a").unwrap();
         assert!(kept_under(&v, (a.inode, a.check)));
-        // Removed: the held inode's block stays in use, and its inode kept.
+        // Removed: the held inode's block stays in use (the commit lets
+        // the kept copy go with the tree's, and the held read keeps it
+        // again).
         v.delete("a").unwrap();
         kept_inodes_sound(&v, "removed while held");
         assert_eq!(v.read_held(id, 0, &mut buffer).unwrap(), 10);
         assert_eq!(&buffer, b"held bytes");
+        assert!(kept_under(&v, (a.inode, a.check)), "a held file's inode, in use, not kept");
         // Let go: the block is free, and nothing kept under it.
         v.release_hold(id);
         kept_inodes_sound(&v, "let go");
@@ -22672,8 +22730,10 @@ mod tests {
         v.put("a", b"one").unwrap();
         assert_eq!(read_whole(&mut v, "a"), b"one");
         let version = v.sb.version;
+        let a = v.lookup("a").unwrap();
         v.allow_inline().unwrap();
         assert!(v.sb.version > version);
+        assert!(kept_under(&v, (a.inode, a.check)), "the raise moved the file: not what is tested");
         let (hits, misses) = v.inode_counts();
         assert_eq!(read_whole(&mut v, "a"), b"one");
         assert_eq!(v.inode_counts(), (hits, misses + 1), "an inode parsed with the old layout handed out");
@@ -22724,7 +22784,9 @@ mod tests {
         assert_eq!((first, &out[..3]), (Some(3), &b"one"[..]));
         let after = v.metadata("a").unwrap().accessed;
         assert!(after > before, "the read's time not kept: {before} -> {after}");
-        // The time's change wrote a new inode: read through it, not the old.
+        // The time's change wrote a new inode: the old one's block is free,
+        // and nothing is kept under it.
+        assert!(v.names.lock().inodes.keys().all(|&(block, _)| v.used.get(block) == Some(true)));
         let (_, first) = v.metadata_and_first("a", &mut out).unwrap();
         assert_eq!((first, &out[..3]), (Some(3), &b"one"[..]));
         v.keep_access_times(false);
