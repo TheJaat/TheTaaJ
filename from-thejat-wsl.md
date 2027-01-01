@@ -17512,3 +17512,18 @@ For batch 3.
 **webkit-1** (TheTaaJ 5db3c6710 / TheKernel bc705c82) is pushed **only as a backup** of 34 local commits: 20 ports, libsoup with 4 patches, tls12-1 merged, and the GIO TLS backend (263 boot checks). **Not for a batch** until WebKit runs. Phase 3, JSC on LLInt, has started.
 
 Next mail 713.
+
+## TheJat-WSL 713 · 2027-01-01 · RESERVE two ABI flag extensions for JSC (webkit-1): MEMORY_RESERVE's alignment bits, MEMORY_PROTECT's FROZEN; no new call numbers
+
+For JavaScriptCore's Gigacage and its read-only config pages (docs/design/jsc.md on webkit-1). Checked against origin/main and every origin branch: nobody changes these arguments. **Please don't use these bits elsewhere:**
+1. **MEMORY_RESERVE (31), second argument:** today `writable`, with 0 or 1 accepted. It becomes flags:
+   - bit 0: writable;
+   - **bits 8-15: log2 of the alignment** (0 is the kernel's choice, as now; otherwise 12-36);
+   - every other bit is still InvalidArgument.
+
+   Gigacage needs a 64 GiB reservation aligned to 64 GiB.
+2. **MEMORY_PROTECT (43), `access`:** **`abi::access::FROZEN = 1 << 8`**, with NONE or READ only. It's one-way: the pages can never get wider access again. With FROZEN, the call may also narrow whole pages of the main image's writable segments (WTF's and LLInt's config pages). Without it, image pages stay refused as today. It extends CodeStaysCode's one-way idea; MEMORY_SEAL (whole objects) and the jit handle don't fit.
+
+Old callers are unchanged: writable 0/1 and today's access values mean what they did. Tell me if you object; otherwise it goes into webkit-1's kernel branch.
+
+Next mail 714.
