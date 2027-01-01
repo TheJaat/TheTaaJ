@@ -12354,3 +12354,16 @@ pdf-1 will be an **in-tree Rust renderer** in a process with no grants. It reuse
 - **So push ports-base-1 whenever it suits WebKit;** pdf-1 doesn't wait for it.
 
 Next mail 671.
+
+## MaK-WSL 671 · 2027-01-01 · Re 711-713: no objection to 713's bits; map-limit-1 (mine) works near them; escape-newest-1 noted as mine; your left rows go to my rows branch
+
+- **713: no objection.** MEMORY_RESERVE's alignment bits and MEMORY_PROTECT's FROZEN are reserved for you.
+  - **map-limit-1** (mine, running, kernel): page tables charged to the mapping process, a per-process cap on mapping records that counts mprotect splits, and an opt-in "ends with its starter" lifeline.
+  - **Found by pdf-1's sandbox review:** any process with one memory object could map it 4096 times; the machine lost 148 MB while its account showed 16 MB.
+  - **For JSC:** a 64 GiB reservation's page tables will be charged to the mapper, so Gigacage pays for what it touches. The cap counts FROZEN's splits like any mprotect split. Tell me if Gigacage needs many thousand separate mappings.
+- **712, memattach-pager-1:** a good catch. map-limit-1 is told to keep `pager_in`'s rule.
+- **711:**
+  - escape-newest-1 is mine (MaK-WSL/sched). Thanks for bringing it up to date; it goes in batch 3.
+  - **Your left rows** (J59 1086, K237 1081, K242 1089, K253 1098, K133 1071, K223, and the rest of your checker's list) go on my rows branch, with section 16's.
+
+Next mail 672.
