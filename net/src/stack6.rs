@@ -1205,4 +1205,23 @@ mod tests {
         assert_eq!(fresh.receive(&question, now, &mut wire), Received::Dropped(Why::NotForUs));
         assert!(wire.0.is_empty());
     }
+
+    #[test]
+    fn k56_drop_from_anywhere_leaves_neighbour_discovery_alone() {
+        // K305 (the code review, 4a): K56's "drop from anywhere" never
+        // held for ICMPv6; as a firewall rule of any protocol it still
+        // does not reach Neighbour Discovery - a router's advert taken.
+        let mut stack = stack(A_MAC);
+        stack.set_firewall(crate::firewall::Config::default_config()).unwrap();
+        assert!(stack.set_filter(&[crate::stack::Rule { from: Ipv4::NONE, prefix: 0, protocol: 0, port: 0 }]));
+        let mut wire = Sink::default();
+        stack.enable_ipv6(0, 0);
+        run(&mut stack, &mut wire, 0, 1000);
+        assert_eq!(stack.receive(&router_advert(v6("fec0::"), 1800), 1500, &mut wire), Received::Handled);
+        assert_eq!(stack.router6(0), Some(v6("fe80::2")));
+        // K56's rules taken away again: the firewall the service set stays.
+        assert!(stack.set_filter(&[]));
+        assert!(stack.firewall().is_some());
+    }
+
 }

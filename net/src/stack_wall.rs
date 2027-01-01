@@ -8,7 +8,9 @@
 //! card. Once on:
 //!   - a packet in is judged where the stack has checked its sum - TCP
 //!     on the thread that serves its connection, after `away` (judged
-//!     once, review S7), UDP and ICMP on the control path - and only if
+//!     once, review S7), UDP and ICMP on the control path (an ICMP error
+//!     about a connection another thread serves is judged there, not
+//!     again when handed over) - and only if
 //!     it came from a card or was put together from a card's pieces;
 //!     what this machine sent itself (`Route::Local`) never is;
 //!   - a packet out is judged in `Way::dispatch_written`, its flow made
@@ -61,6 +63,7 @@ impl Stack {
     pub fn set_firewall(&mut self, config: Config) -> Result<(), &'static str> {
         config.check()?;
         self.tables_mut().firewall = Some(Arc::new(RuleSet::new(config)));
+        self.walled = true;
         Ok(())
     }
 
@@ -138,6 +141,10 @@ impl Stack {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn judge_icmp<'a>(&mut self, protocol: u8, from: Ip, to: Ip, payload: &[u8], group: bool, hop_limit: u8, now: u64) -> Option<Received<'a>> {
         self.judging()?;
+        // Judged on the control path before it was handed over.
+        if self.receiving_passed {
+            return None;
+        }
         let packet = firewall::read_transport(Direction::In, self.receiving_on, protocol, to, from, payload, group, hop_limit)?;
         match self.judge_in(&packet, now) {
             Verdict::Pass => None,
@@ -204,9 +211,11 @@ impl Stack {
         if self.is_mine_ip(remote) {
             return true;
         }
+        // (As the SYN will go: from the address its shard sends from, out
+        // of the interface the routes say - the same flow.)
         let on = self.interface_for(remote).unwrap_or(0);
         let syn = firewall::Tcp { flags: firewall::SYN, sequence: first, acknowledgment: 0, window: 0, scale: None, length: 1 };
-        let packet = Packet { direction: Direction::Out, on, protocol: TCP, local: self.source_for(remote), remote, local_port, remote_port, kind: Kind::Tcp(syn), group: false, hop255: true };
+        let packet = Packet { direction: Direction::Out, on, protocol: TCP, local: self.tables.source_for(remote, None), remote, local_port, remote_port, kind: Kind::Tcp(syn), group: false, hop255: true };
         let host = StackHost { tables: &self.tables, common: &self.common };
         self.common.firewall.judge(set, &host, &packet, now) == Verdict::Pass
     }

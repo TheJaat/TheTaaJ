@@ -1178,14 +1178,18 @@ impl Service {
     }
 
     /// An administrator changed the rules (K305): `/etc/firewall` is not
-    /// read over them later. If it had not been read yet, the listener
-    /// policy is the built-in one from now on, not the waiting `closed`.
-    fn wall_set_by_hand(&mut self) {
-        if let Wall::Waiting { .. } = self.wall {
+    /// read over them later. Changed through K56's FilterSet (`old`),
+    /// which says nothing of the policy, before the file was read: the
+    /// listener policy is the built-in one from now on, not the waiting
+    /// `closed`. FirewallSet says its policy, and it is kept as it is.
+    fn wall_set_by_hand(&mut self, old: bool) {
+        if let (Wall::Waiting { .. }, true) = (self.wall, old) {
             if let Some((mut config, _)) = self.stack.firewall() {
                 config.policy.listeners = net::firewall::Config::default_config().policy.listeners;
                 let _ = self.stack.set_firewall(config);
             }
+        }
+        if let Wall::Waiting { .. } = self.wall {
             println!("[net] firewall: rules set before {WALL_FILE} could be read: it is not read now");
         }
         self.wall = Wall::Settled;
@@ -1286,10 +1290,12 @@ impl Service {
             let port = name.split_once('.').and_then(|(_, port)| port.parse::<u16>().ok()).filter(|&port| port != 0);
             let back = match (port, &data[..], &handles[..]) {
                 // (A record without who bound it is a service's from
-                // before K305: as if through "net", by number.)
+                // before K305: as if through "net", by number - or
+                // "net.admin", below 1024.)
                 (Some(port), &[six @ (0 | 1), ref how @ ..], &[channel]) if udp && how.len() <= 1 => {
                     let free = !self.sockets.iter().flatten().any(|socket| socket.port == port);
-                    let how = how.first().copied().unwrap_or(2);
+                    // (Below 1024 only through "net.admin" - K56.)
+                    let how = how.first().copied().unwrap_or(if port < 1024 { 3 } else { 2 });
                     match self.sockets.iter().position(Option::is_none).filter(|_| free) {
                         Some(slot) => {
                             let socket = Socket { port, channel, six: six == 1, admin: how & 1 != 0, numbered: how & 2 != 0 };
@@ -1308,7 +1314,10 @@ impl Service {
                     let slot = kept.iter().position(Option::is_none);
                     match slot.filter(|_| self.stack.tcp_port_free(port) && self.stack.tcp_listen(port)) {
                         Some(slot) => {
-                            let admin = admin.first() == Some(&1);
+                            // A record from before K305: a port below 1024
+                            // was listened on through "net.admin" or, 22,
+                            // "net.ssh" - reachable as before the restart.
+                            let admin = admin.first().map_or(port < 1024, |&admin| admin == 1);
                             self.stack.set_opened(net::firewall::TCP, port, admin, true);
                             let listener = Listener { port, channel, wanted: u32::from_le_bytes([a, b, c, d]), six: six == 1, admin };
                             kept[slot] = Some(listener);
@@ -2594,7 +2603,7 @@ impl Service {
                     None => protocol::BAD_REQUEST,
                     Some(rules) if self.stack.set_filter(&rules) => {
                         println!("[net] the filter has {} rules now", rules.len());
-                        self.wall_set_by_hand();
+                        self.wall_set_by_hand(true);
                         protocol::OK
                     }
                     Some(_) => protocol::NO_ROOM,
@@ -2619,7 +2628,7 @@ impl Service {
                             match self.stack.set_firewall(net::firewall::Config { policy, rules }) {
                                 Ok(()) => {
                                     println!("[net] firewall: {count} rule{} now, listeners {}", if count == 1 { "" } else { "s" }, net::firewall::text::listeners_word(policy.listeners));
-                                    self.wall_set_by_hand();
+                                    self.wall_set_by_hand(false);
                                     self.said_closed.clear();
                                     protocol::OK
                                 }
@@ -2635,7 +2644,15 @@ impl Service {
                 let mut message = alloc::vec![protocol::OK];
                 match self.stack.firewall() {
                     Some((config, hits)) => {
-                        message.push(config.policy.to_byte());
+                        // While /etc/firewall is not read yet, the policy in
+                        // force is the waiting `listeners closed` (S9); what
+                        // an administrator reads back and sets again is the
+                        // built-in one, not that.
+                        let mut policy = config.policy;
+                        if let Wall::Waiting { .. } = self.wall {
+                            policy.listeners = net::firewall::Config::default_config().policy.listeners;
+                        }
+                        message.push(policy.to_byte());
                         message.push(config.rules.len() as u8);
                         for rule in &config.rules {
                             message.extend_from_slice(&rule.to_bytes());

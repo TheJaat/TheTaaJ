@@ -860,3 +860,23 @@ fn counters_and_the_log_s_limit() {
     let _ = firewall.judge(&quiet, &machine, &tcp(In, THERE, 8080, 7000, SYN, 1, 0, 0), 100_000);
     assert!(firewall.take_log().is_empty());
 }
+
+/// The cost of one packet of a flow, judged (K305's measurement; run by
+/// hand: `cargo test --release --lib judge_cost -- --ignored
+/// --nocapture`): a connection's segments in, in order.
+#[test]
+#[ignore]
+fn judge_cost() {
+    let (firewall, rules, machine) = (Firewall::new(), config(Config::default_config().rules), Machine::new());
+    firewall.seed([1, 2]);
+    established(&firewall, &rules, &machine);
+    const SEGMENTS: u32 = 1_000_000;
+    let packets: Vec<Packet> = (0..1000).map(|k| tcp(In, THERE, 40000, 80, ACK, 901 + k * 1000, 101, 1000)).collect();
+    let started = std::time::Instant::now();
+    for k in 0..SEGMENTS {
+        // (The same thousand again and again: each in the window.)
+        let verdict = firewall.judge(&rules, &machine, &packets[(k % 1000) as usize], 1);
+        assert_eq!(verdict, Verdict::Pass);
+    }
+    std::println!("judge_cost: {:.0} ns a segment", started.elapsed().as_nanos() as f64 / f64::from(SEGMENTS));
+}

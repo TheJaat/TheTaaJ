@@ -28,7 +28,11 @@
 //!                                   protocol, to PORT here, dropped -
 //!                                   among the rules of this shape, which
 //!                                   stay first
-//!   netfilter clear                 no rules at all (the policy stays)
+//!   netfilter clear                 K56's rules (the leading ones of
+//!                                   its shape) taken away; the rest and
+//!                                   the policy stay
+//!   (after these two, `netfilter: N rules` counts K56's rules, as
+//!   before; after the new words, every rule)
 //!   netfilter loss PERCENT          a lossy network, for tests (K35):
 //!                                   that many frames in a hundred
 //!                                   dropped, each way
@@ -162,9 +166,18 @@ fn main() -> i64 {
                 eprintln!("netfilter: {}", error.describe());
                 return 1;
             }
-            return kept(&net);
+            return kept(&net, true);
         }
-        ["clear"] => config.rules.clear(),
+        // K56's: its rules taken away - the leading ones of its shape
+        // (FilterSet), the rest kept; so the built-in `in accept icmp`
+        // stays, and pings are still answered.
+        ["clear"] => {
+            if let Err(error) = net.set_filter(&[]) {
+                eprintln!("netfilter: {}", error.describe());
+                return 1;
+            }
+            return kept(&net, true);
+        }
         ["default"] => config = Config::default_config(),
         ["listeners", which] => match text::parse_listeners(which) {
             Ok(listeners) => config.policy.listeners = listeners,
@@ -199,7 +212,7 @@ fn main() -> i64 {
         eprintln!("netfilter: {}", error.describe());
         return 1;
     }
-    kept(&net)
+    kept(&net, false)
 }
 
 fn usage(why: &str) -> i64 {
@@ -210,10 +223,11 @@ fn usage(why: &str) -> i64 {
     2
 }
 
-/// After a change: how many rules there are now (K56's line), and the
-/// rules in force written to /etc/firewall - as the service says them,
-/// so that the file is what is in force.
-fn kept(net: &Net) -> i64 {
+/// After a change: how many rules there are now - K56's words (`old`)
+/// count K56's rules, as before K305; the rest every rule - and the rules
+/// in force written to /etc/firewall, as the service says them, so that
+/// the file is what is in force.
+fn kept(net: &Net, old: bool) -> i64 {
     let config = match net.firewall() {
         Ok((policy, rules, _)) => Config { policy: Policy::from_byte(policy).unwrap_or(Config::closed().policy), rules },
         Err(error) => {
@@ -221,7 +235,8 @@ fn kept(net: &Net) -> i64 {
             return 1;
         }
     };
-    println!("netfilter: {} rules", config.rules.len());
+    let count = if old { config.rules.iter().take_while(|rule| rule.is_old()).count() } else { config.rules.len() };
+    println!("netfilter: {count} rules");
     if let Err(why) = keep(&text::file(&config)) {
         println!("netfilter: in force, but not kept for the next start: {why}");
     }

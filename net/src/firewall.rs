@@ -1346,7 +1346,12 @@ impl Firewall {
         if !any {
             return None;
         }
-        let n = rules.config.rules.iter().position(|rule| rule.matches(packet))?;
+        // Neighbour Discovery is judged only by rules that name icmp6
+        // (review of the code, 4a): K56's "drop from anywhere" never held
+        // for ICMPv6, and a rule for any protocol would cut this machine
+        // off its IPv6 link.
+        let neighbourly = matches!(packet.kind, Kind::Neighbour);
+        let n = rules.config.rules.iter().position(|rule| (!neighbourly || rule.protocol == ICMP6) && rule.matches(packet))?;
         let rule = &rules.config.rules[n];
         rules.hits[n].fetch_add(1, Ordering::Relaxed);
         Some(match rule.action {

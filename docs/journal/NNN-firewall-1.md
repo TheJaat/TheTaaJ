@@ -43,7 +43,7 @@ The full OS audit (`os-audit-1`, `docs/audit/full-os-audit.md`, networking) foun
 
 ## Not done
 
-The firewall is **not yet in force**: nothing calls `net::firewall` yet. What remains, in order (the design's section 15 says which review finding each answers):
+Items 1-6 were this branch's order of work; 7-9 stay open.
 
 1. ~~The stack's part~~: done, above.
 2. ~~The service's part~~: done, above.
@@ -57,9 +57,16 @@ The firewall is **not yet in force**: nothing calls `net::firewall` yet. What re
 
 ## Bugs
 
+- **The code review's findings** (an independent reviewer, over the whole diff after item 5), each fixed with its host test where one could show it:
+  1. *A datagram of more than a frame sent to itself was dropped* (`stack.rs`, `piece`): its pieces came back as this machine's own, but the packet put together was queued as a card's, and `spoofed` dropped it (from 127.0.0.1 or its own address). *Fix:* a `Whole` remembers whether its pieces were its own, pieces of both kinds are never put together in one, and the whole goes on as its pieces came. *Proof:* `a_large_datagram_to_itself_passes_the_firewall` (3000 bytes to 127.0.0.1 and to its own address).
+  2. *FirewallSet before `/etc/firewall` was read lost its listener policy*: the service put the built-in `admin` over whatever was set (more open than asked, for `listeners closed`). *Fix:* only K56's FilterSet, which says no policy, gets the built-in one; and FirewallGet says the built-in policy while the file is waited for, so that netfilter never writes the waiting `closed` back as the administrator's.
+  3. *A listener or socket taken back from a service before K305* (K59's records without who made it) counted as plain "net": after an upgrade's restart the machine's sshd on 22 would have been closed from outside. *Fix:* such a record for a port below 1024 - only ever "net.admin"'s, or "net.ssh"'s 22 - is taken back as theirs.
+  4. *K56's compatibility:* (a) `netfilter drop any` (K56: from anywhere, any protocol) dropped Neighbour Discovery, which K56's filter never touched - the machine would have lost its IPv6 link; now Neighbour Discovery is judged only by rules that name icmp6 (`k56_drop_from_anywhere_leaves_neighbour_discovery_alone`). (b) FilterSet could take away K56-shaped rules FilterGet never showed (more than 16): refused now. (c) FilterSet could turn off a firewall the service had set, when the rules came out as "everything in": only a test's stack, whose firewall K56's rules alone put on, is turned off now.
+  5. *`netfilter clear` took the built-in `in accept icmp` away too* - pings unanswered after a command that meant "undo my drops". *Fix:* `clear` takes away K56's rules only (FilterSet), and `drop` and `clear` count K56's rules in `netfilter: N rules`, as before K305.
+  Also: a frame handed to another thread keeps its origin; an ICMP error about a connection another thread serves is judged once, on the control path, not again when handed over (rule counts doubled); `tcp_connect` asks the firewall with the address the SYN is sent from; `take_looped_checked` says it is not for a stack with its firewall on; the router in `firewall-test.sh` has a large receive buffer for the flood's answers. Not changed: a reject's limit is spent even when the stack then sends nothing (a RST, or to a group) - harmless, the answer only skipped.
 - **DHCP's first answer would have been dropped** (found by the host test `the_firewall_lets_dhcp_answer_before_there_is_an_address`, before any boot). *Evidence:* the server's OFFER, to everyone, judged `Drop(Policy)`. *Cause:* the group answer is let in only from the interface's own network (review S3), and `StackHost::on_link` said "no" for an interface with no address yet - which is every interface when DHCP first asks. *Fix:* an interface with no address has no outside: anything answering on it is on its link. *Proof:* the test passes; a datagram to port 68 from another network, once the address is set, is still dropped.
 
-None found in running code: nothing here runs on TheTaaJ yet. The review's findings against the design (section 15) are design corrections, not bugs: B2 (a RST in the window closed a flow the stack kept), B5 (flows nobody earned filled the table), S1 (the default SSH limit a denial-of-service lever), S3 (group answers opening any port), S4 (mDNS by a forgeable source) are fixed in `firewall.rs` and host-tested; the rest are open, above.
+The design review's findings against the design (section 15) are design corrections, not bugs: B2 (a RST in the window closed a flow the stack kept), B5 (flows nobody earned filled the table), S1 (the default SSH limit a denial-of-service lever), S3 (group answers opening any port), S4 (mDNS by a forgeable source) are fixed in `firewall.rs` and host-tested; the rest are open, above.
 
 ## Tests
 
@@ -69,4 +76,4 @@ None found in running code: nothing here runs on TheTaaJ yet. The review's findi
 
 ## Testing note
 
-On MaK-WSL, 2027-01-01: `net` host tests of the module (28 passed) and clippy; no boot test (nothing on TheTaaJ changed in behaviour).
+On MaK-WSL, 2027-01-01: `net` host tests (260 passed, two measurements ignored unless asked) and clippy; `make idl-check`; the boots below.

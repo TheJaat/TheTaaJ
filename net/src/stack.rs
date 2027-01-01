@@ -555,6 +555,10 @@ struct Whole {
     length: Option<usize>,
     /// The first piece's IP header, for the whole packet's.
     header: [u8; ipv4::HEADER],
+    /// Its pieces are this machine's own, sent to itself (K305): the
+    /// whole is too, and never judged. Pieces from a card and pieces of
+    /// its own are never put together in one.
+    own: bool,
 }
 
 impl Whole {
@@ -977,9 +981,10 @@ impl Loopback {
 
     /// A packet put together from pieces that came on interface `on`
     /// (K34), onto the control path's queue: counted as looped, judged as
-    /// from that card (K305 review B1).
-    fn push_whole(&self, queue: usize, frame: Vec<u8>, on: usize) -> bool {
-        self.put(queue, Item::Frame { on, frame, checked: false, looped: true, own: false })
+    /// from that card (K305 review B1) - unless its pieces were this
+    /// machine's own (`own`), sent to itself.
+    fn push_whole(&self, queue: usize, frame: Vec<u8>, on: usize, own: bool) -> bool {
+        self.put(queue, Item::Frame { on, frame, checked: false, looped: true, own })
     }
 
     /// `item` onto queue `queue`: false if it is a card's frame and the
@@ -1177,9 +1182,16 @@ pub struct Stack {
     wholes: Vec<Option<Whole>>,
     /// K228: frames are being received in a batch (`begin_batch`).
     batching: bool,
+    /// The firewall was set (`set_firewall`), not put on by K56's
+    /// `set_filter` alone: never turned off again.
+    walled: bool,
     /// The frame being received is this machine's own, sent to itself
     /// (K305: never judged), and the interface it came on.
     receiving_own: bool,
+    /// The frame being received was handed over by the control path
+    /// (`Received::Passed`): what it judged there - ICMP's errors about a
+    /// connection served here - is not judged again (K305).
+    receiving_passed: bool,
     receiving_on: usize,
 }
 
@@ -1401,7 +1413,9 @@ impl Stack {
             keys: ShardKeys::new(&[0; SECRET]),
             wholes: (0..WHOLES).map(|_| None).collect(),
             batching: false,
+            walled: false,
             receiving_own: false,
+            receiving_passed: false,
             receiving_on: 0,
         }
     }
@@ -1442,7 +1456,9 @@ impl Stack {
             keys: self.keys.clone(),
             wholes: Vec::new(),
             batching: false,
+            walled: false,
             receiving_own: false,
+            receiving_passed: false,
             receiving_on: 0,
         })
     }
@@ -1727,14 +1743,23 @@ impl Stack {
             None => Self::filter_only(Vec::new()),
         };
         let leading = config.rules.iter().take_while(|rule| rule.is_old()).count();
+        // More of them than FilterGet could show: a K56 program writing
+        // back what it read would take away rules it never saw.
+        if leading > RULES_MAX {
+            return false;
+        }
         config.rules.splice(..leading, old);
         // No rules left on a stack whose firewall was put on only for
-        // them: off again, as it was.
-        if config == Self::filter_only(Vec::new()) {
+        // them (a test's): off again, as it was. Never a firewall the
+        // service set (`set_firewall`).
+        if !self.walled && config == Self::filter_only(Vec::new()) {
             self.tables_mut().firewall = None;
             return true;
         }
-        self.set_firewall(config).is_ok()
+        config.check().is_ok() && {
+            self.tables_mut().firewall = Some(Arc::new(crate::firewall::RuleSet::new(config)));
+            true
+        }
     }
 
     /// What K56's rules alone amount to on a test's stack: `old`, then
@@ -2013,6 +2038,10 @@ impl Stack {
     /// pieces that came from a card (K34) is not: its sum is checked.
     /// (Only frames are on the queues of a stack that serves all its
     /// shards; anything else on them is a shard's stack's, `serve`.)
+    /// Not for a stack with its firewall on (K305): the frame's origin is
+    /// not given, and `receive_on` takes it as a card's - a packet this
+    /// machine sent itself would be judged, and dropped as a forgery.
+    /// The service takes them with `take_looped_from`.
     pub fn take_looped_checked(&mut self) -> Option<(Vec<u8>, bool)> {
         loop {
             let (_, item) = self.common.looped.pop(&|q| self.mine(q))?;
@@ -2229,6 +2258,8 @@ impl Stack {
         }
         let on = on.min(self.tables.interfaces.len() - 1);
         self.receiving_own = own;
+        // (Only a frame handed over is received uncounted: `serve`.)
+        self.receiving_passed = !count;
         self.receiving_on = on;
         let received = self.receive_inner(on, frame, checked, now, wire);
         self.receiving_own = false;
@@ -2239,7 +2270,7 @@ impl Stack {
             // drops what it has no room for.
             let mut copy = self.common.looped.buffer(s);
             copy.extend_from_slice(frame);
-            if !self.pass(s, Item::Frame { on, frame: copy, checked, looped: false, own: false }, wire) {
+            if !self.pass(s, Item::Frame { on, frame: copy, checked, looped: false, own: self.receiving_own }, wire) {
                 self.counters.undelivered += 1;
             }
             return Received::Handled;
@@ -2521,7 +2552,7 @@ impl Stack {
             return Received::Dropped(Why::Malformed);
         }
         let same = |whole: &Whole| {
-            whole.source == header.source && whole.destination == header.destination && whole.protocol == header.protocol && whole.identification == header.identification
+            whole.source == header.source && whole.destination == header.destination && whole.protocol == header.protocol && whole.identification == header.identification && whole.own == self.receiving_own
         };
         let n = match self.wholes.iter().position(|whole| whole.as_ref().is_some_and(same)) {
             Some(n) => n,
@@ -2546,6 +2577,7 @@ impl Stack {
                     have: alloc::vec![false; WHOLE_MAX.div_ceil(8)],
                     length: None,
                     header: [0; ipv4::HEADER],
+                    own: self.receiving_own,
                 });
                 n
             }
@@ -2583,7 +2615,7 @@ impl Stack {
         frame[IP_AT + 10..IP_AT + 12].copy_from_slice(&sum.to_be_bytes());
         frame[INNER_AT..].copy_from_slice(&whole.data[..length]);
         self.wholes[n] = None;
-        if !self.common.looped.push_whole(self.control_queue(), frame, self.receiving_on) {
+        if !self.common.looped.push_whole(self.control_queue(), frame, self.receiving_on, self.receiving_own) {
             return Received::Dropped(Why::Fragment);
         }
         self.counters.reassembled += 1;
@@ -6579,5 +6611,60 @@ mod tests {
         // But from off this network, to a broadcast REQUEST: not (S3).
         let far = ip_frame(GATEWAY_MAC, Ipv4([93, 184, 216, 35]), OURS, ipv4::PROTOCOL_UDP, &datagram(Ipv4([93, 184, 216, 35]), OURS, 67, 68, b"ack"));
         assert_eq!(stack.receive(&far, 3, &mut wire), Received::Dropped(Why::Filtered));
+    }
+
+    /// K305's cost per packet, measured on the host (run by hand:
+    /// `cargo test --release --lib firewall_cost -- --ignored
+    /// --nocapture`): 20 000 segments of 1000 bytes in order, into one
+    /// connection, each taken by its program - with the firewall off,
+    /// and on with the built-in rules (each segment matched against its
+    /// flow). The best of five runs of each.
+    #[test]
+    #[ignore]
+    fn firewall_cost() {
+        const SEGMENTS: usize = 20_000;
+        let run = |walled: bool| -> f64 {
+            let (mut stack, mut wire) = with_peer();
+            if walled {
+                stack.set_firewall(crate::firewall::Config::default_config()).unwrap();
+                stack.set_opened(crate::firewall::TCP, 7, true, true);
+            }
+            assert!(stack.tcp_listen(7));
+            let (n, first) = accepted(&mut stack, &mut wire, 4002);
+            let frames: Vec<Vec<u8>> = (0..SEGMENTS)
+                .map(|k| ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_TCP, &segment(4002, 7, 101 + (k * 1000) as u32, first.wrapping_add(1), tcp::ACK, &[7u8; 1000])))
+                .collect();
+            let started = std::time::Instant::now();
+            for frame in &frames {
+                stack.receive(frame, 1, &mut wire);
+                stack.tcp_consume(n, 1000, 1, &mut wire);
+                wire.0.clear();
+            }
+            started.elapsed().as_nanos() as f64 / SEGMENTS as f64
+        };
+        let best = |walled: bool| (0..5).map(|_| run(walled)).fold(f64::MAX, f64::min);
+        let (off, on) = (best(false), best(true));
+        std::println!("firewall_cost: {off:.0} ns a segment off, {on:.0} ns on: {:+.0} ns ({:+.1}%)", on - off, (on - off) / off * 100.0);
+    }
+
+    #[test]
+    fn a_large_datagram_to_itself_passes_the_firewall() {
+        // K305 (the code review, 1): a datagram to itself too long for a
+        // frame goes in pieces; put together, it is still this machine's
+        // own - never judged, never taken for a forgery.
+        let (mut stack, mut wire) = walled(crate::firewall::Config::default_config());
+        let payload = [5u8; 3000];
+        for to in [LOOPBACK, OURS] {
+            assert_eq!(stack.send_udp(4000, to, 4001, &payload, 0, &mut wire), Sent::Sent);
+            let mut got = Vec::new();
+            for _ in 0..8 {
+                while let Some(looped) = stack.take_looped_from() {
+                    if let Received::Udp { to_port, payload, .. } = stack.receive_looped(&looped, 1, &mut wire) {
+                        got.push((to_port, payload.len()));
+                    }
+                }
+            }
+            assert_eq!(got, vec![(4001, 3000)], "to {to}");
+        }
     }
 }
