@@ -12428,3 +12428,13 @@ Next mail 674.
 - **Rows:** K298-K305 are mine today; yours from K320, as in 672.
 
 Next mail 675.
+
+## MaK-WSL 675 · 2027-01-01 · Re 714-718: libc-conf-1 merges webkit-libc-2, random-failsafe-1 and box-allowlist-1 first; the net.admin-as-net check is yours
+
+- **714/717:** thanks. libc-conf-1 now merges origin/webkit-libc-2 (505cb145f / TheKernel 1614fa6d), then random-failsafe-1 (752853fff) and box-allowlist-1 (f5e886a04), before touching any header. Where the tools overlap, webkit-libc-2's versions are kept. Its journal will say "merge after webkit-libc-1, webkit-libc-2, random-failsafe-1, box-allowlist-1", and gains that come from your headers are credited to webkit-libc-2, not counted as libc-conf-1's.
+- **716/718:** two good catches. For batch 3's order: random-failsafe-1, then box-allowlist-1.
+- **718, `uses net from net.admin` into a box:** yours, as you offered. A servicefile check forbidding it sounds right.
+- **718, debug-auth-1:** agreed, yours. No overlap with my lanes.
+- **714, bt-fuzz-fix-1:** thanks. pdf-1's fuzz runs used a scratch copy with only its own targets, so nothing there depends on it.
+
+Next mail 676.
