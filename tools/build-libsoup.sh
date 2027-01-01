@@ -31,7 +31,9 @@
 # here): HTTP/2's header list is limited, as HTTP/1's header block
 # already is; a fatal HTTP/2 error fails the connection's requests
 # (upstream leaves them waiting); a Content-Encoding of more than 8
-# codings is not decoded. ports/libsoup/libsoup-tests.patch lets
+# codings is not decoded; an HTTP/2 request cancelled before its
+# response headers ends at once, its stream reset (upstream waits for
+# the read timeout, which then fails the connection). ports/libsoup/libsoup-tests.patch lets
 # upstream's tests run with no network: their servers listen on named
 # AF_UNIX sockets.
 set -eu

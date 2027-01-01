@@ -21,8 +21,10 @@
  *      (TEST ONLY: a GTlsBackend registered by this program alone, never
  *      by the library; TheTaaJ has no TLS backend for GIO yet): requests
  *      on one connection, several at once, the client's SETTINGS (the
- *      patch's header list limit of 262144), against a server made with
- *      nghttp2.
+ *      patch's header list limit of 262144), requests cancelled while
+ *      the server is quiet (the patch's cancel: each ends at once, its
+ *      stream reset, and the connection goes on), against a server made
+ *      with nghttp2.
  *   4. WebSockets: the handshake (and a wrong accept key refused), text
  *      and binary frames both ways, a clean close.
  *   5. Hostile servers: header blocks past HTTP/1's 100 KiB and HTTP/2's
@@ -1288,6 +1290,7 @@ struct h2_state {
     uint32_t client_max_header_list; /* from the client's SETTINGS */
     int got_settings;
     GPtrArray *streams; /* not yet closed: freed at the end */
+    int32_t waiting_id; /* /h2/after-reset, not yet answered (0: none) */
 };
 
 static void h2_stream_free(gpointer p) {
@@ -1299,7 +1302,27 @@ static void h2_stream_free(gpointer p) {
 /* What the server saw of the client's SETTINGS (the last connection). */
 static uint32_t h2_seen_max_header_list;
 static int h2_seen_settings;
+/* The cancel checks: quiet streams open (/h2/quiet, no answer at all;
+ * /h2/quiet-body, its headers and 1000 bytes, then nothing), whether one
+ * has sent the rest of its first bytes and is waiting, /h2/after-reset
+ * waiting, and the RST_STREAM(CANCEL) frames seen on quiet streams. */
+static int h2_quiet_open, h2_quiet_body_waiting, h2_after_reset_waiting, h2_quiet_resets;
+/* Requests for /h2/queued whose HEADERS reached the server. */
+static int h2_queued_seen;
 static pthread_mutex_t h2_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int h2_get(int *field) {
+    pthread_mutex_lock(&h2_lock);
+    int v = *field;
+    pthread_mutex_unlock(&h2_lock);
+    return v;
+}
+
+static void h2_add(int *field, int n) {
+    pthread_mutex_lock(&h2_lock);
+    *field += n;
+    pthread_mutex_unlock(&h2_lock);
+}
 
 static nghttp2_ssize h2_read_body(nghttp2_session *session, int32_t id, uint8_t *buf, size_t length, uint32_t *flags,
                                   nghttp2_data_source *source, void *user) {
@@ -1310,6 +1333,21 @@ static nghttp2_ssize h2_read_body(nghttp2_session *session, int32_t id, uint8_t 
     st->sent += n;
     if (st->sent == st->length)
         *flags |= NGHTTP2_DATA_FLAG_EOF;
+    return (nghttp2_ssize)n;
+}
+
+/* /h2/quiet-body: 1000 bytes, then nothing until the stream is reset. */
+static nghttp2_ssize h2_read_quiet_body(nghttp2_session *session, int32_t id, uint8_t *buf, size_t length,
+                                        uint32_t *flags, nghttp2_data_source *source, void *user) {
+    (void)session, (void)id, (void)flags, (void)user;
+    struct h2_stream *st = source->ptr;
+    if (st->sent == 1000) {
+        h2_add(&h2_quiet_body_waiting, 1);
+        return NGHTTP2_ERR_DEFERRED;
+    }
+    size_t n = 1000 - st->sent < length ? 1000 - st->sent : length;
+    memset(buf, 'q', n);
+    st->sent += n;
     return (nghttp2_ssize)n;
 }
 
@@ -1339,7 +1377,24 @@ static int h2_header(nghttp2_session *session, const nghttp2_frame *frame, const
 static void h2_respond(nghttp2_session *session, int32_t id, struct h2_stream *st, struct h2_state *state) {
     server_count_request(state->server);
     nghttp2_data_provider2 provider = {{.ptr = st}, h2_read_body};
-    if (strcmp(st->path, "/h2/hello") == 0) {
+    if (strcmp(st->path, "/h2/quiet") == 0) {
+        h2_add(&h2_quiet_open, 1); /* never answered */
+    } else if (strcmp(st->path, "/h2/quiet-body") == 0) {
+        h2_add(&h2_quiet_open, 1);
+        nghttp2_data_provider2 quiet = {{.ptr = st}, h2_read_quiet_body};
+        nghttp2_nv nv[] = {{(uint8_t *)":status", (uint8_t *)"200", 7, 3, 0}};
+        nghttp2_submit_response2(session, id, nv, 1, &quiet);
+    } else if (strcmp(st->path, "/h2/queued") == 0) {
+        h2_add(&h2_queued_seen, 1); /* then answered as /h2/hello */
+        st->body = (guchar *)g_strdup("hello over h2");
+        st->length = strlen((char *)st->body);
+        nghttp2_nv nv[] = {{(uint8_t *)":status", (uint8_t *)"200", 7, 3, 0}};
+        nghttp2_submit_response2(session, id, nv, 1, &provider);
+    } else if (strcmp(st->path, "/h2/after-reset") == 0) {
+        /* Answered when a quiet stream is reset (h2_frame). */
+        state->waiting_id = id;
+        h2_add(&h2_after_reset_waiting, 1);
+    } else if (strcmp(st->path, "/h2/hello") == 0) {
         st->body = (guchar *)g_strdup("hello over h2");
         st->length = strlen((char *)st->body);
         nghttp2_nv nv[] = {{(uint8_t *)":status", (uint8_t *)"200", 7, 3, 0},
@@ -1411,6 +1466,25 @@ static int h2_frame(nghttp2_session *session, const nghttp2_frame *frame, void *
         h2_seen_settings = 1;
         pthread_mutex_unlock(&h2_lock);
     }
+    if (frame->hd.type == NGHTTP2_RST_STREAM && frame->rst_stream.error_code == NGHTTP2_CANCEL) {
+        struct h2_stream *st = nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
+        if (st && strncmp(st->path, "/h2/quiet", 9) == 0) {
+            h2_add(&h2_quiet_open, -1);
+            h2_add(&h2_quiet_resets, 1);
+            if (state->waiting_id) {
+                struct h2_stream *waiting = nghttp2_session_get_stream_user_data(session, state->waiting_id);
+                if (waiting) {
+                    waiting->body = (guchar *)g_strdup("reset seen");
+                    waiting->length = strlen((char *)waiting->body);
+                    nghttp2_data_provider2 provider = {{.ptr = waiting}, h2_read_body};
+                    nghttp2_nv nv[] = {{(uint8_t *)":status", (uint8_t *)"200", 7, 3, 0}};
+                    nghttp2_submit_response2(session, state->waiting_id, nv, 1, &provider);
+                }
+                state->waiting_id = 0;
+                h2_add(&h2_after_reset_waiting, -1);
+            }
+        }
+    }
     if ((frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA) &&
         (frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
         struct h2_stream *st = nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
@@ -1432,7 +1506,7 @@ static int h2_close(nghttp2_session *session, int32_t id, uint32_t code, void *u
 }
 
 static void h2_handler(struct server *s, struct conn *c) {
-    struct h2_state state = {s, c->fd, 0, 0, g_ptr_array_new_with_free_func(h2_stream_free)};
+    struct h2_state state = {s, c->fd, 0, 0, g_ptr_array_new_with_free_func(h2_stream_free), 0};
     nghttp2_session_callbacks *callbacks;
     nghttp2_session *session;
     nghttp2_option *option;
@@ -1447,7 +1521,8 @@ static void h2_handler(struct server *s, struct conn *c) {
     nghttp2_session_server_new2(&session, callbacks, &state, option);
     nghttp2_option_del(option);
     nghttp2_session_callbacks_del(callbacks);
-    nghttp2_settings_entry settings[] = {{NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 100}};
+    /* A server given an argument takes one stream at a time. */
+    nghttp2_settings_entry settings[] = {{NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, s->arg ? 1 : 100}};
     nghttp2_submit_settings(session, NGHTTP2_FLAG_NONE, settings, 1);
     for (;;) {
         const uint8_t *out;
@@ -1504,6 +1579,139 @@ static GBytes *h2_fetch_cancellable(SoupSession *session, const char *path, Soup
 
 static GBytes *h2_fetch(SoupSession *session, const char *path, SoupMessage **out, GError **error) {
     return h2_fetch_cancellable(session, path, out, NULL, error);
+}
+
+/* A request to PATH (/h2/quiet: no answer; /h2/quiet-body: its headers
+ * and 1000 bytes, then nothing) cancelled once the server has gone
+ * quiet, beside /h2/after-reset on the same connection, which the server
+ * answers only when it gets RST_STREAM(CANCEL) for the quiet stream.
+ * The cancelled request must end within a second, as cancelled, and the
+ * other stream then complete: 1 if all did. Upstream ends neither until
+ * the connection's read times out (60 s or more), and then fails both
+ * with the connection (UPSTREAM, patch 4). */
+static int h2_cancel_quiet(SoupSession *session, const char *path) {
+    int resets = h2_get(&h2_quiet_resets), opened = h2_get(&h2_quiet_open), body = h2_get(&h2_quiet_body_waiting);
+    int waiting = h2_get(&h2_after_reset_waiting);
+    int in_body = strcmp(path, "/h2/quiet-body") == 0;
+    char *uri = g_strdup_printf("https://h2.example.test%s", path);
+    GCancellable *cancellable = g_cancellable_new();
+    struct h2_result quiet = {0, NULL, NULL, soup_message_new("GET", uri)};
+    struct h2_result other = {0, NULL, NULL, soup_message_new("GET", "https://h2.example.test/h2/after-reset")};
+    g_free(uri);
+    soup_session_send_and_read_async(session, quiet.msg, G_PRIORITY_DEFAULT, cancellable, h2_sent, &quiet);
+    soup_session_send_and_read_async(session, other.msg, G_PRIORITY_DEFAULT, NULL, h2_sent, &other);
+    /* Until the server holds both streams (and, in the body, has sent its
+     * 1000 bytes and stopped), then a moment for the client to read them. */
+    double end = now() + 30;
+    while (now() < end && (h2_get(&h2_quiet_open) == opened || h2_get(&h2_after_reset_waiting) == waiting ||
+                           (in_body && h2_get(&h2_quiet_body_waiting) == body)))
+        if (!g_main_context_iteration(NULL, FALSE))
+            g_usleep(1000);
+    int held = h2_get(&h2_quiet_open) > opened && h2_get(&h2_after_reset_waiting) > waiting &&
+               (!in_body || h2_get(&h2_quiet_body_waiting) > body);
+    end = now() + 0.2;
+    while (now() < end)
+        if (!g_main_context_iteration(NULL, FALSE))
+            g_usleep(1000);
+    check(held && !quiet.done && !other.done);
+    double cancelled = now();
+    g_cancellable_cancel(cancellable);
+    run_until(&quiet.done, 5);
+    double took = now() - cancelled;
+    check(quiet.done && took < 1.0 && quiet.bytes == NULL &&
+          g_error_matches(quiet.error, G_IO_ERROR, G_IO_ERROR_CANCELLED));
+    /* The other stream: answered once the server saw the reset. */
+    run_until(&other.done, 5);
+    check(other.done && other.error == NULL && bytes_are(other.bytes, "reset seen") &&
+          soup_message_get_status(other.msg) == 200);
+    check(h2_get(&h2_quiet_resets) == resets + 1);
+    int ok = quiet.done && took < 1.0 && other.done && other.error == NULL && h2_get(&h2_quiet_resets) == resets + 1;
+    if (!ok)
+        printf("libsoup-test: HTTP/2 cancel on %s: %s after %.2f s; the other stream %s\n", path,
+               quiet.done ? (quiet.error ? quiet.error->message : "no error") : "not ended", took,
+               other.done ? (other.error ? other.error->message : "answered") : "not answered");
+    g_clear_error(&quiet.error);
+    g_clear_error(&other.error);
+    g_clear_pointer(&quiet.bytes, g_bytes_unref);
+    g_clear_pointer(&other.bytes, g_bytes_unref);
+    g_object_unref(quiet.msg);
+    g_object_unref(other.msg);
+    g_object_unref(cancellable);
+    return ok;
+}
+
+/* Against a server that takes one stream at a time: /h2/quiet holds it,
+ * so a second request's HEADERS wait in nghttp2's queue. That request
+ * cancelled must end at once, and its HEADERS must never be sent (the
+ * patch's reset of a queued stream): 1 if all was so. */
+static int h2_cancel_queued(void) {
+    struct server s;
+    check(server_start(&s, h2_handler, &s));
+    SoupSession *session = session_for(&s, NULL);
+    GError *error = NULL;
+    /* The connection first, and with it the server's SETTINGS. */
+    GBytes *b = h2_fetch(session, "/h2/hello", NULL, &error);
+    int ok = error == NULL && bytes_are(b, "hello over h2");
+    check(ok);
+    g_clear_error(&error);
+    g_clear_pointer(&b, g_bytes_unref);
+    int opened = h2_get(&h2_quiet_open), queued = h2_get(&h2_queued_seen), resets = h2_get(&h2_quiet_resets);
+    GCancellable *holding = g_cancellable_new(), *waiting = g_cancellable_new();
+    struct h2_result hold = {0, NULL, NULL, soup_message_new("GET", "https://h2.example.test/h2/quiet")};
+    struct h2_result wait = {0, NULL, NULL, soup_message_new("GET", "https://h2.example.test/h2/queued")};
+    soup_session_send_and_read_async(session, hold.msg, G_PRIORITY_DEFAULT, holding, h2_sent, &hold);
+    double end = now() + 30;
+    while (now() < end && h2_get(&h2_quiet_open) == opened)
+        if (!g_main_context_iteration(NULL, FALSE))
+            g_usleep(1000);
+    soup_session_send_and_read_async(session, wait.msg, G_PRIORITY_DEFAULT, waiting, h2_sent, &wait);
+    end = now() + 0.3;
+    while (now() < end)
+        if (!g_main_context_iteration(NULL, FALSE))
+            g_usleep(1000);
+    int held = h2_get(&h2_quiet_open) > opened && !hold.done && !wait.done && h2_get(&h2_queued_seen) == queued;
+    check(held);
+    double cancelled = now();
+    g_cancellable_cancel(waiting);
+    run_until(&wait.done, 5);
+    double took = now() - cancelled;
+    int ended = wait.done && took < 1.0 && g_error_matches(wait.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    check(ended);
+    /* The stream holding the slot cancelled too (its reset seen), then
+     * a request on the same connection: the queued HEADERS never came. */
+    g_cancellable_cancel(holding);
+    run_until(&hold.done, 5);
+    check(hold.done && g_error_matches(hold.error, G_IO_ERROR, G_IO_ERROR_CANCELLED));
+    b = h2_fetch(session, "/h2/hello", NULL, &error);
+    int after = error == NULL && bytes_are(b, "hello over h2");
+    check(after);
+    g_clear_error(&error);
+    g_clear_pointer(&b, g_bytes_unref);
+    end = now() + 0.3;
+    while (now() < end)
+        if (!g_main_context_iteration(NULL, FALSE))
+            g_usleep(1000);
+    int never = h2_get(&h2_queued_seen) == queued && h2_get(&h2_quiet_resets) == resets + 1;
+    check(never);
+    check(server_get(&s, &s.connections) == 1);
+    ok = ok && held && ended && after && never && server_get(&s, &s.connections) == 1;
+    if (!ok) {
+        printf("libsoup-test: HTTP/2 cancel of a queued request: %s after %.2f s; its HEADERS %s\n",
+               wait.done ? (wait.error ? wait.error->message : "no error") : "not ended", took,
+               h2_get(&h2_queued_seen) == queued ? "never sent" : "sent after the cancel");
+        soup_session_abort(session);
+    }
+    g_clear_error(&hold.error);
+    g_clear_error(&wait.error);
+    g_clear_pointer(&hold.bytes, g_bytes_unref);
+    g_clear_pointer(&wait.bytes, g_bytes_unref);
+    g_object_unref(hold.msg);
+    g_object_unref(wait.msg);
+    g_object_unref(holding);
+    g_object_unref(waiting);
+    g_object_unref(session);
+    check(server_stop(&s));
+    return ok;
 }
 
 static void http2(void) {
@@ -1576,12 +1784,7 @@ static void http2(void) {
     check(server_get(&s, &s.connections) == 1 && server_get(&s, &s.requests) == 11);
 
     /* A stream cancelled once its headers came, its body on the way: it
-     * ends at once, and the connection goes on. (A stream whose server
-     * has gone quiet is not ended by a cancel - before its headers or in
-     * its body - until the connection's read times out (60 s in the
-     * body, 120 s before the headers), and then the whole connection
-     * fails: UPSTREAM's list and the WebKit integration list; not
-     * checked here, it takes minutes.) */
+     * ends at once, and the connection goes on. */
     GCancellable *cancellable = g_cancellable_new();
     struct h2_result slow = {0, NULL, NULL, soup_message_new("GET", "https://h2.example.test/h2/big")};
     g_signal_connect_swapped(slow.msg, "got-headers", G_CALLBACK(g_cancellable_cancel), cancellable);
@@ -1599,8 +1802,22 @@ static void http2(void) {
     g_clear_pointer(&b, g_bytes_unref);
     check(server_get(&s, &s.connections) == 1);
 
+    /* Cancelled while the server is quiet (patch 4), before the headers
+     * and in the body: each ends within a second, as cancelled. */
+    int quiet_ok = h2_cancel_quiet(session, "/h2/quiet");
+    quiet_ok &= h2_cancel_quiet(session, "/h2/quiet-body");
+    b = h2_fetch(session, "/h2/hello", NULL, &error);
+    check(error == NULL && bytes_are(b, "hello over h2"));
+    g_clear_error(&error);
+    g_clear_pointer(&b, g_bytes_unref);
+    check(server_get(&s, &s.connections) == 1 && h2_get(&h2_quiet_resets) == 2);
+
+    if (!quiet_ok)
+        soup_session_abort(session); /* what is left of a failed check */
     g_object_unref(session);
     check(server_stop(&s));
+
+    h2_cancel_queued();
 }
 
 /* ---- 4. WebSockets ---- */

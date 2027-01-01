@@ -64,6 +64,31 @@ ports/libsoup/libsoup.patch (__TAAJ__):
    and a body really gzipped 16000 times (1.27 MB) 1.5 GB and 4.2 s;
    with the patch 28 MB and under 0.01 s. (curl allows 5,
    CVE-2022-32206.)
+4. http2/soup-client-message-io-http2.c, run_until_read_async: the
+   task's cancellable is watched by a GCancellableSource on the
+   caller's thread-default context (where upstream's own status source
+   goes). Cancelling it returns the task as cancelled and finishes the
+   message, which resets its stream (RST_STREAM CANCEL); the connection
+   and its other streams go on. Upstream looks at the cancellable only
+   when data arrives or the connection fails: a request cancelled
+   before its response headers, while its server was quiet, ended only
+   at the connection's read timeout (120 s with the session's default
+   timeout), and that timeout then failed the connection and every
+   other stream on it. WebKit cancels loads on every navigation. The
+   source is destroyed once the task returns and with the message's
+   data.
+   And in finished: a request whose HEADERS nghttp2 still holds,
+   waiting for a stream slot (past the server's
+   SETTINGS_MAX_CONCURRENT_STREAMS; libsoup has no limit of its own),
+   has no stream yet, so upstream took it as closed and reset nothing,
+   and the HEADERS were still sent later: the request was made after
+   its cancel, even a POST, with its body. Now a RST_STREAM is
+   submitted for it too: nghttp2 then drops the queued HEADERS, and
+   nothing goes on the wire. For a stream that is gone, closing
+   (CLOSING) or never opened, nghttp2 1.72's RST_STREAM does nothing,
+   so the extra call never puts a reset on the wire for one.
+   No fix upstream: none in 3.8.2 or on main (2027-01-01), nor in an
+   open merge request.
 
 ports/libsoup/libsoup-tests.patch (tests/test-utils.c, __TAAJ__): a test
 program has no `net` right, not even loopback TCP. Every test server
@@ -117,8 +142,15 @@ and aarch64; see the file's head for every part):
    answers ALPN "h2" (a GTlsBackend registered by the test program,
    never by the library), against a server made with nghttp2: requests,
    1 MiB bodies, 404, eight requests at once on one connection, a
-   stream cancelled once its headers came, and the client's SETTINGS
-   (262144, patch 1).
+   stream cancelled once its headers came, the client's SETTINGS
+   (262144, patch 1), and requests cancelled while the server is quiet
+   (patch 4), before the headers and in the body: each ends as
+   cancelled within a second of the cancel, the server sees its
+   RST_STREAM(CANCEL), and a second request on the same connection,
+   which the server answers only once it has seen that reset, then
+   completes; one connection throughout. Against a server that takes
+   one stream at a time, a request waiting behind a quiet one is
+   cancelled: it ends at once, and its HEADERS never reach the server.
 4. WebSockets: the handshake, a text and a 100000-byte binary message
    echoed, a clean close (1000); a wrong Sec-WebSocket-Accept refused.
 5. Hostile servers: header blocks of 90000 (taken), 103000 and 4 MB
@@ -136,23 +168,26 @@ and aarch64; see the file's head for every part):
 On the host the same test ran with AddressSanitizer and UBSan (and
 LeakSanitizer) against a host build of the same release with both
 patches: all passed, nothing reported. Against the unpatched library
-the checks of all three patches fail (the 9 codings and 16000 codings,
+the checks of all four patches fail (the 9 codings and 16000 codings,
 the SETTINGS value, the 300 KiB header list passing, the CONTINUATION
-hang).
+hang, the quiet request cancelled before its headers); with the
+cancellable watched but no reset of a queued stream, the queued
+request's HEADERS reach the server after its cancel.
 
 For upstream (not patched here unless marked):
 1. HTTP/2 fatal errors leave requests waiting for ever (patch 2).
 2. HTTP/2: no SETTINGS_MAX_HEADER_LIST_SIZE (patch 1).
 3. Content-Encoding: no limit on the number of codings (patch 3).
-4. HTTP/2: a cancelled request whose server has gone quiet - before its
-   headers, or in its body - is not ended until the connection's read
-   times out (60 s for a body, 120 s before the headers, with the
-   session's default timeout), and then the whole connection fails,
-   with every other stream on it. The GTask of run_until_read_async
-   and the read source do not watch the cancellable; only arriving data
-   or the timeout run the state machine. A page's stalled subresource
-   cancelled on navigation would hold its connection this way (WebKit
-   integration list).
+4. HTTP/2: a request cancelled before its response headers, while its
+   server is quiet, is not ended until the connection's read times out
+   (120 s with the session's default timeout), and then the whole
+   connection fails, with every other stream on it: the GTask of
+   run_until_read_async does not watch its cancellable; only arriving
+   data or the timeout run the state machine (patch 4). A cancelled
+   request whose HEADERS wait in nghttp2's queue is sent all the same
+   (patch 4 too). In the body a cancel already works: GIO's read on
+   the body stream watches the cancellable, and closing the stream
+   resets it. The test checks both.
 5. HTTP/1 chunk sizes: "0x5" is taken as 5 (g_ascii_strtoull's base 16
    reads the prefix after the leading hex-digit check); RFC 9112 allows
    hex digits alone. The test pins it, so that a fix shows.

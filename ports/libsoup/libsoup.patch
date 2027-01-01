@@ -33,7 +33,68 @@
  			soup_header_free_list (encodings);
 --- a/libsoup/http2/soup-client-message-io-http2.c
 +++ b/libsoup/http2/soup-client-message-io-http2.c
-@@ -492,6 +492,16 @@
+@@ -119,6 +119,9 @@
+         gboolean can_be_restarted;
+         gboolean expect_continue;
+         GSource *check_status_idle_source;
++#ifdef __TAAJ__
++        GSource *cancelled_source;
++#endif
+ } SoupHTTP2MessageData;
+ 
+ static void soup_client_message_io_http2_finished (SoupClientMessageIO *iface, SoupMessage *msg);
+@@ -271,6 +274,20 @@
+         g_clear_pointer (&data->check_status_idle_source, g_source_unref);
+ }
+ 
++#ifdef __TAAJ__
++/* The source that watches the cancellable of run_until_read_async()'s
++ * task: gone once the task has returned. */
++static void
++soup_http2_message_data_destroy_cancelled_source (SoupHTTP2MessageData *data)
++{
++        if (!data->cancelled_source)
++                return;
++
++        g_source_destroy (data->cancelled_source);
++        g_clear_pointer (&data->cancelled_source, g_source_unref);
++}
++#endif
++
+ static void
+ soup_http2_message_data_check_status (SoupHTTP2MessageData *data)
+ {
+@@ -287,6 +304,9 @@
+         if (g_cancellable_set_error_if_cancelled (g_task_get_cancellable (task), &error)) {
+                 io->pending_io_messages = g_list_remove (io->pending_io_messages, data);
+                 data->task = NULL;
++#ifdef __TAAJ__
++                soup_http2_message_data_destroy_cancelled_source (data);
++#endif
+                 soup_client_message_io_http2_finished ((SoupClientMessageIO *)io, msg);
+                 g_task_return_error (task, error);
+                 g_object_unref (task);
+@@ -308,6 +328,9 @@
+                         soup_message_set_metrics_timestamp (data->msg, SOUP_MESSAGE_METRICS_RESPONSE_END);
+                 io->pending_io_messages = g_list_remove (io->pending_io_messages, data);
+                 data->task = NULL;
++#ifdef __TAAJ__
++                soup_http2_message_data_destroy_cancelled_source (data);
++#endif
+                 soup_client_message_io_http2_finished ((SoupClientMessageIO *)io, msg);
+ 
+                 g_task_return_error (task, error);
+@@ -323,6 +346,9 @@
+ 
+         io->pending_io_messages = g_list_remove (io->pending_io_messages, data);
+         data->task = NULL;
++#ifdef __TAAJ__
++        soup_http2_message_data_destroy_cancelled_source (data);
++#endif
+         g_task_return_boolean (task, TRUE);
+         g_object_unref (task);
+ }
+@@ -492,6 +518,16 @@
          g_warn_if_fail (io->in_callback == 0);
          ret = nghttp2_session_mem_recv (io->session, buffer, read);
          NGCHECK (ret);
@@ -50,7 +111,80 @@
          return ret > 0;
  }
  
-@@ -2205,6 +2215,16 @@
+@@ -1559,6 +1595,9 @@
+                 g_signal_handlers_disconnect_by_data (data->msg, data);
+ 
+         soup_http2_message_data_destroy_check_status_idle_source (data);
++#ifdef __TAAJ__
++        soup_http2_message_data_destroy_cancelled_source (data);
++#endif
+ 
+         data->msg = NULL;
+         data->metrics = NULL;
+@@ -1756,6 +1795,19 @@
+ 
+                 io_try_write (io, !io->async);
+         } else {
++#ifdef __TAAJ__
++                /* A request whose HEADERS nghttp2 still holds (past the
++                 * server's SETTINGS_MAX_CONCURRENT_STREAMS) has no stream
++                 * yet, so it looks closed, and its HEADERS would still be
++                 * sent: the request made after it was cancelled. A
++                 * RST_STREAM for it makes nghttp2 drop the queued HEADERS
++                 * (nothing goes on the wire); for a stream that is gone,
++                 * nghttp2 does nothing. */
++                if (!io->is_shutdown && data->stream_id != 0) {
++                        NGCHECK (nghttp2_submit_rst_stream (io->session, NGHTTP2_FLAG_NONE, data->stream_id, NGHTTP2_CANCEL));
++                        io_try_write (io, !io->async);
++                }
++#endif
+                 if (!g_hash_table_remove (io->messages, msg))
+                         g_warn_if_reached ();
+         }
+@@ -2036,6 +2088,20 @@
+         g_assert_not_reached ();
+ }
+ 
++#ifdef __TAAJ__
++static gboolean
++cancelled_source_cb (GCancellable         *cancellable,
++                     SoupHTTP2MessageData *data)
++{
++        g_clear_pointer (&data->cancelled_source, g_source_unref);
++        /* Returns the task as cancelled and finishes the message, which
++         * resets its stream (RST_STREAM CANCEL); the connection and its
++         * other streams go on. */
++        soup_http2_message_data_check_status (data);
++        return G_SOURCE_REMOVE;
++}
++#endif
++
+ static void
+ soup_client_message_io_http2_run_until_read_async (SoupClientMessageIO *iface,
+                                                    SoupMessage         *msg,
+@@ -2051,6 +2117,21 @@
+         g_task_set_source_tag (data->task, soup_client_message_io_http2_run_until_read_async);
+         g_task_set_priority (data->task, io_priority);
+         io->pending_io_messages = g_list_prepend (io->pending_io_messages, data);
++#ifdef __TAAJ__
++        /* Upstream looks at the cancellable only when data arrives or the
++         * connection fails: a request cancelled before its response
++         * headers while its server is quiet waited for the read timeout
++         * (120 s with the session's default timeout), which then failed
++         * the connection and every other stream on it. Watch it. */
++        soup_http2_message_data_destroy_cancelled_source (data);
++        if (cancellable) {
++                data->cancelled_source = g_cancellable_source_new (cancellable);
++                g_source_set_static_name (data->cancelled_source, "Soup HTTP/2 message cancelled source");
++                g_source_set_priority (data->cancelled_source, io_priority);
++                g_source_set_callback (data->cancelled_source, (GSourceFunc)cancelled_source_cb, data, NULL);
++                g_source_attach (data->cancelled_source, g_main_context_get_thread_default ());
++        }
++#endif
+         if (data->error)
+                 soup_http2_message_data_check_status (data);
+ }
+@@ -2205,6 +2286,16 @@
  }
  
  #define MAX_HEADER_TABLE_SIZE 65536 /* Match size used by Chromium/Firefox */
@@ -67,7 +201,7 @@
  
  SoupClientMessageIO *
  soup_client_message_io_http2_new (SoupConnection *conn)
-@@ -2226,6 +2246,9 @@
+@@ -2226,6 +2317,9 @@
                  { NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, stream_window_size },
                  { NGHTTP2_SETTINGS_HEADER_TABLE_SIZE, MAX_HEADER_TABLE_SIZE },
                  { NGHTTP2_SETTINGS_ENABLE_PUSH, 0 },
