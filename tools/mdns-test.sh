@@ -82,7 +82,11 @@ if [ -z "${MDNS_TEST_NS:-}" ]; then
         fail "no Avahi and ippeveprinter: AVAHI_ROOT must name Ubuntu's avahi-daemon, avahi-utils, libavahi-core7, libavahi-common3, libavahi-client3, libdaemon0 and cups-ipp-utils unpacked (dpkg-deb -x)"
     fi
     command -v dbus-daemon > /dev/null || fail "no dbus-daemon (the dbus-daemon package)"
-    rm -rf "$WORK" && mkdir -p "$WORK/spool" "$WORK/home" "$WORK/xdg" || fail "no work directory"
+    # The last run's log goes too: the helpers below act on what the log
+    # says (the ghost and flood steps, "announced: "), and read the old
+    # one until qemu-boot.sh began the new - twice they acted at once,
+    # before the machine had booted (journal NNN-mdns-1, bug 9).
+    rm -rf "$WORK" "$LOG" && mkdir -p "$WORK/spool" "$WORK/home" "$WORK/xdg" || fail "no work directory"
     # The documents printed, put on the test disk.
     printf '%%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%% mdns-test %s\ntrailer << /Root 1 0 R >>\n%%%%EOF\n' "$(date +%s)" > "$WORK/doc.pdf"
     cp "$ROOT/image/testdata/base420.jpg" "$WORK/photo.jpg" || fail "no test JPEG"
