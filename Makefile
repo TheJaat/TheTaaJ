@@ -7753,6 +7753,14 @@ $(eval $(call webkit-port,libgcrypt,,,testdata,programs,60))
 # only), their files, WebKit's WebCrypto.asn and Project Wycheproof's
 # DER keys (testdata/) on the test disk, run by the test program.
 $(eval $(call webkit-port,libtasn1,,,testdata,programs,20))
+# libepoxy 1.5.10 (ports/libepoxy): the GL and EGL dispatch WebKit is
+# built on (USE_LIBEPOXY), EGL only, with the EGL registry's
+# eglplatform.h and khrplatform.h; it can name only libEGL and the
+# OpenGL ES libraries, and in a static program loads none, so any GL
+# call aborts. Upstream's four tests that need no display and a copy of
+# the test program for the cases that must abort (testdata/) on the
+# test disk.
+$(eval $(call webkit-port,libepoxy,,,testdata,programs))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of

@@ -303,6 +303,10 @@ On the library ports (2026-12-31), taken by the lane's coordinator except where 
 20. **libtasn1 on TheTaaJ** (the lane's coordinator, 2027-01-01; `ports/libtasn1/UPSTREAM`, `ports/libtasn1/libtasn1.patch`):
     - **The library alone:** no tools, no documentation; the release's grammar parser, never made again.
     - **Strict decoding is made stricter where it was wrong:** a length cut off, an identifier's last arc cut short, and an empty SEQUENCE missing what it must hold are refused (for upstream). What strict decoding takes though DER would not (long lengths, an extra leading INTEGER byte, set unused bits) is left as upstream has it and pinned by the test.
+21. **libepoxy on TheTaaJ** (the lane's coordinator, 2027-01-01; `ports/libepoxy/UPSTREAM`, `ports/libepoxy/libepoxy.patch`):
+    - **EGL only:** built with EGL, without GLX or X11. The EGL registry's `eglplatform.h` and `khrplatform.h` (one commit, checked) are installed with it, `eglplatform.h` with a TheTaaJ arm; Mesa's EGL for TheTaaJ (K230) is built with the same types.
+    - **Only EGL and OpenGL ES libraries can ever load:** the patch names only libEGL.so.1, libGLESv1_CM.so.1 and libGLESv2.so.2, never a desktop OpenGL or GLX library (libGL, libOpenGL, libGLX). A desktop (EGL_OPENGL_API) context aborts with "TheTaaJ has none" at its first GL call, since glGetString, which every provider asks, would come from libGL; a call with EGL but no current context goes to OpenGL ES, never libGL. This matters once WebKit is shared (phase 5) and dlopen can load: then only Mesa's EGL and GLES libraries could.
+    - **In the static programs (decision 4) nothing loads:** the C library refuses every named dlopen, so epoxy_has_egl() is false and any GL or EGL call aborts naming the library it could not open, which is §5's "a missed path shows".
 
 ### WebKit integration test list
 
@@ -341,6 +345,7 @@ To test when WebKit is built and run (from the library ports' reviews, 2026-12-3
 - **libgcrypt, ECDH's derive:** gcry_pk_encrypt of the private scalar with the peer's public key, and 1.12.5's check of that key: an off-curve peer point is an OperationError.
 - **libtasn1, Web Crypto's key imports and exports:** importKey and exportKey in spki and pkcs8 for RSA, EC (P-256, P-384, P-521), Ed25519 and X25519 through PAL's tasn1 code, with the crypto/subtle LayoutTests; keys whose DER libtasn1 takes but DER would not (a long length, an extra leading INTEGER byte, set unused bits) and what WebKit then does with them.
 - **libffi, no jit in any WebKit process:** every WebKit process's manifest lacks `uses jit`, and a WebKit boot with GObject signals (the generic marshaller) works there: ffi_call only, closures refused. A WebKit build that ever links libgirepository, or calls ffi_closure_alloc, fails this item.
+- **libepoxy, no GL in the CPU path:** the no-EGL patch's boot (§5): every WebKit process runs pages with acceleration off and no GL library, and none ends on epoxy's "Couldn't open libEGL.so.1" (or libGLESv2's) abort. Every WebKit source is compiled with `__TAAJ__` defined (epoxy's `eglplatform.h` has only a TheTaaJ arm for TheTaaJ's compiler), and WebKit never sets `epoxy_resolver_failure_handler`.
 
 ### WebKit patch list
 

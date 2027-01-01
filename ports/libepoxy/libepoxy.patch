@@ -1,0 +1,73 @@
+diff -ruN a/include/EGL/eglplatform.h b/include/EGL/eglplatform.h
+--- a/include/EGL/eglplatform.h
++++ b/include/EGL/eglplatform.h
+@@ -139,6 +139,13 @@
+ typedef khronos_uintptr_t  EGLNativePixmapType;
+ typedef khronos_uintptr_t  EGLNativeWindowType;
+ 
++#elif defined(__TAAJ__)
++
++/* TheTaaJ (ports/libepoxy/UPSTREAM): the types of the __unix__ arm. */
++typedef void              *EGLNativeDisplayType;
++typedef khronos_uintptr_t  EGLNativePixmapType;
++typedef khronos_uintptr_t  EGLNativeWindowType;
++
+ #elif defined(__Fuchsia__)
+ 
+ typedef void              *EGLNativeDisplayType;
+diff -ruN a/src/dispatch_common.c b/src/dispatch_common.c
+--- a/src/dispatch_common.c
++++ b/src/dispatch_common.c
+@@ -164,7 +164,9 @@
+ #include <windows.h>
+ #else
+ #include <dlfcn.h>
++#ifndef __TAAJ__ /* nothing of it is used; TheTaaJ has no err.h */
+ #include <err.h>
++#endif
+ #include <pthread.h>
+ #endif
+ #include <string.h>
+@@ -188,6 +190,14 @@
+ #define GLES1_LIB "libGLES_CM.dll"
+ #define GLES2_LIB "libGLESv2.dll"
+ #define OPENGL_LIB "OPENGL32"
++#elif defined(__TAAJ__)
++/* TheTaaJ (ports/libepoxy/UPSTREAM): only the EGL and OpenGL ES
++ * libraries can ever be loaded - no GLX and no desktop OpenGL (libGL,
++ * libOpenGL): epoxy_load_gl refuses, and a call with no context to go
++ * by asks EGL and then OpenGL ES, never libGL. */
++#define EGL_LIB "libEGL.so.1"
++#define GLES1_LIB "libGLESv1_CM.so.1"
++#define GLES2_LIB "libGLESv2.so.2"
+ #else
+ #define GLVND_GLX_LIB "libGLX.so.1"
+ #define GLX_LIB "libGL.so.1"
+@@ -668,6 +678,9 @@
+ 
+ #if defined(_WIN32) || defined(__APPLE__)
+     get_dlopen_handle(&api.gl_handle, OPENGL_LIB, true, true);
++#elif defined(__TAAJ__)
++    fputs("Couldn't open a desktop OpenGL library: TheTaaJ has none (only EGL and OpenGL ES)\n", stderr);
++    abort();
+ #else
+ 
+     // Prefer GLX_LIB over OPENGL_LIB to maintain existing behavior.
+@@ -840,8 +853,17 @@
+     }
+ #endif /* PLATFORM_HAS_EGL */
+ 
++#if defined(__TAAJ__)
++    /* No EGL library: it is what is missing, so name it (and abort) as
++     * the calls that need one do. EGL with no current context of
++     * either kind: OpenGL ES, never desktop GL. */
++    if (!api.egl_handle)
++        get_dlopen_handle(&api.egl_handle, EGL_LIB, true, true);
++    return epoxy_gles2_dlsym(name);
++#else
+     /* Fall back to GLX */
+     return epoxy_gl_dlsym(name);
++#endif
+ }
+ 
+ void *

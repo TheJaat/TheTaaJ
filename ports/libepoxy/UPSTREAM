@@ -1,0 +1,162 @@
+libepoxy 1.5.10 - a GL, GLES and EGL function dispatch library, by
+Eric Anholt, Emmanuele Bassi and the contributors. Licence: MIT
+(COPYING), which goes with the test disk as testdata/COPYING and on
+WebKit's credits page. Its generated code is made from the Khronos
+registries it carries (registry/*.xml, Apache-2.0 or MIT, as their
+headers say).
+
+  from     https://download.gnome.org/sources/libepoxy/1.5/libepoxy-1.5.10.tar.xz
+           sha256 072cda4b59dd098bba8c2363a6247299db1fa89411dc221c8b81b8ee8192e623
+           (the latest release on 2027-01-01, of 2022-02-17; GitHub's
+           anholt/libepoxy tag 1.5.10 is the same release. GNOME's
+           tarballs are not signed and no signature is published for
+           this one: the SHA-256 is the one download.gnome.org
+           publishes beside it, libepoxy-1.5.10.sha256sum, fetched over
+           HTTPS on 2027-01-01. tools/build-libepoxy.sh checks it every
+           time)
+
+           With it, the two Khronos headers its epoxy/egl.h includes
+           (EGL/eglplatform.h, which includes KHR/khrplatform.h): the
+           release carries neither. From the EGL registry at commit
+           aa39a34729e6d20b0b982e279c351976a5c91075 (KhronosGroup/
+           EGL-Registry, 2026-11-23, the latest on 2027-01-01),
+           api/EGL/eglplatform.h (Apache-2.0)
+             sha256 25b5391655effcf363a38fa00c3154f356a3eab3d35dc067847875513cf1e441
+           api/KHR/khrplatform.h (MIT-style, its header)
+             sha256 7b1e01aaa7ad8f6fc34b5c7bdf79ebf5189bb09e2c4d2e79fc5d350623d11e83
+           fetched once into host-tools/egl-registry-<commit>/ and
+           checked every time. They are installed with epoxy (OUT/
+           include/EGL, OUT/include/KHR): WebKit includes only
+           epoxy's headers (USE(LIBEPOXY)), and Mesa's EGL for TheTaaJ
+           (K230) must be built with this eglplatform.h's types.
+
+Used by WPE WebKit 2.54.6: OptionsWPE.cmake requires Epoxy 1.5.4
+(find_package(Epoxy 1.5.4 REQUIRED)) and sets USE_LIBEPOXY. Its
+epoxy/gl.h and epoxy/egl.h are included by 42 of its sources (graphics/
+egl, coordinated graphics, WPEPlatform, Skia's GPU path). epoxy loads
+the GL and EGL libraries with dlopen at the first call that needs one,
+and every GL or EGL function is a pointer resolved on its first call.
+
+The build (tools/build-libepoxy.sh): the release's Meson files with
+the host's Meson and Ninja and tools/port-common.sh's cross file
+(system `taaj`), release build, static, -Degl=yes -Dglx=no -Dx11=false
+-Ddocs=false -Dtests=false, with -D__TAAJ__ for every compile (checked)
+and the Khronos headers' directory on the include path (so configure
+finds khrplatform.h; upstream's khronos_typedefs test needs it). The
+script fails unless config.h has EGL on, GLX and X11 off and
+khrplatform.h found; unless libepoxy.a, epoxy.pc (epoxy_has_egl=1,
+epoxy_has_glx=0), epoxy/gl.h and epoxy/egl.h are installed and
+epoxy/glx.h is not; unless libepoxy.a names libEGL.so.1,
+libGLESv1_CM.so.1 and libGLESv2.so.2 and no libGL, libOpenGL, libGLX,
+.dylib or .dll; and unless it has the epoxy_ calls below and no GLX
+ones. Installed: OUT/lib/libepoxy.a (1.6 MB x86_64, 2.0 MB aarch64:
+mostly the generated dispatch for every GL and EGL function),
+OUT/include/{epoxy,EGL,KHR}, OUT/lib/pkgconfig/epoxy.pc.
+
+What TheTaaJ changes (ports/libepoxy/libepoxy.patch, all under
+__TAAJ__; docs/design/webkit.md section 9, item 21):
+- src/dispatch_common.c, the library names: TheTaaJ's arm names only
+  libEGL.so.1, libGLESv1_CM.so.1 and libGLESv2.so.2. GLX_LIB,
+  GLVND_GLX_LIB and OPENGL_LIB are not defined, so no desktop OpenGL
+  library (libGL.so.1, libOpenGL.so.0) or GLX library (libGLX.so.1) can
+  ever be loaded, once WebKit is shared (phase 5) and dlopen can load
+  at all: only Mesa's EGL and OpenGL ES libraries (K230).
+- epoxy_load_gl, which loads the desktop library: it writes "Couldn't
+  open a desktop OpenGL library: TheTaaJ has none (only EGL and OpenGL
+  ES)" and aborts. So a desktop (EGL_OPENGL_API) context aborts at its
+  first GL call: every desktop provider asks glGetString for the
+  version, and glGetString, a GL 1.0 function, is taken from the
+  desktop library in such a context (the bootstrap's EGL_OPENGL_API
+  case, unchanged).
+- epoxy_get_bootstrap_proc_address (glGetString and glGetIntegerv, the
+  two functions epoxy itself uses to learn the context): upstream
+  ends at the desktop library when EGL gives no context it knows. On
+  TheTaaJ, with no EGL library it aborts naming libEGL.so.1 (as every
+  EGL call does), and with EGL but no current context of either API it
+  takes OpenGL ES's library, never libGL. (That branch, and the
+  bootstrap's GLES branches, cannot be reached in a static program and
+  are untested until a real EGL library exists, K230.)
+- eglplatform.h (the EGL registry's copy, put into the release's
+  include/ first): a TheTaaJ arm, the __unix__ arm's types
+  (EGLNativeDisplayType a pointer, the pixmap and window types
+  khronos_uintptr_t). TheTaaJ's compiler target defines no __unix__,
+  and without an arm the header stops with "Platform not recognized".
+  So every program including epoxy/egl.h is compiled with __TAAJ__
+  defined, as WebKit's build will be.
+- src/dispatch_common.c includes err.h, of which it uses nothing;
+  TheTaaJ's C library has none, so the include is left out.
+
+In the static programs of docs/design/webkit.md decision 4, TheTaaJ's
+C library refuses every named dlopen ("dlopen: this program is linked
+whole - it holds no shared objects, and cannot load one"). So epoxy
+loads nothing: epoxy_has_egl() is false, and any GL or EGL call aborts
+with "Couldn't open libEGL.so.1: dlopen: ..." (or libGLESv2.so.2's,
+libGLESv1_CM.so.1's, the desktop message above) - design section 5's
+"a missed path shows" for the no-EGL patch. The constructor that lets
+epoxy call dlopen at all (library_init, upstream's guard against
+dlopen from inside the dynamic linker) runs from .init_array in the
+static program: the test's first epoxy_has_egl() would abort otherwise.
+
+Not changed (for upstream, as notes):
+- Each function pointer is rewritten, unlocked, by whichever thread
+  calls it first (GEN_GLOBAL_REWRITE_PTR): threads resolving one
+  function at once store the same value, so it is a data race on a
+  pointer-sized, aligned store, not a wrong answer; the test's four
+  threads resolve one function at once.
+- epoxy_egl_version asserts that EGL_VERSION starts with two numbers
+  (assert stays on: Meson's release build keeps NDEBUG off); only an
+  EGL library can give that string, Mesa's on TheTaaJ.
+- A provider whose loader gives NULL (an eglGetProcAddress that knows
+  no such function) makes the resolver return NULL, and the call jumps
+  to it: a SIGSEGV, not an abort with a message. Only with a real EGL
+  library (K230).
+- A resolver that finds no provider prints them and aborts (unless the
+  program sets epoxy_resolver_failure_handler, which WebKit does not).
+
+The test (ports/libepoxy/libepoxy-test.c; 130 checks, the same on
+x86_64 and aarch64), in the boot with upstream's four display-free tests
+and a copy of itself, epoxy-child:
+- epoxy_has_egl() is false, without an abort, first, again, and at the
+  end;
+- the library names: the test program's own file holds libEGL.so.1,
+  libGLESv2.so.2 and libGLESv1_CM.so.1 as whole strings and none of
+  libGL.so.1, libOpenGL.so.0 or libGLX.so.1 anywhere (the six written
+  in the test encoded, under a key read at run time, so the test's own
+  copies cannot be found instead; a message only the library holds is
+  found too);
+- known answers on stand-ins put in epoxy's own pointers (as upstream's
+  gl_version test does): epoxy_extension_in_string (prefixes, suffixes,
+  empty and NULL lists); epoxy_gl_version, epoxy_glsl_version and
+  epoxy_is_desktop_gl for Mesa's GLES 3.2, GL 4.6 core and GLES 2.0
+  strings, the EGL context's client API winning over the string, no
+  string, GL 1.5 with and without GL_ARB_shading_language_100;
+  epoxy_has_gl_extension from the GL 2 string and from the GL 3 indexed
+  list (matched whole, the string not read); epoxy_egl_version and
+  epoxy_has_egl_extension, display and client extensions;
+- the dispatch tables, eglGetProcAddress's stand-in noting the names:
+  glGenVertexArrays in a GLES 3 context (libGLESv2 cannot be opened,
+  not fatal for GLES 3's functions, so eglGetProcAddress by its own
+  name), glBindVertexArray in a GLES 2 context with
+  GL_OES_vertex_array_object (asked for as glBindVertexArrayOES, never
+  the core name), glDispatchCompute in a desktop 4.6 context; each
+  asked for once, each call reaching the function given, epoxy's
+  pointer it afterwards (epoxy's table logic on stand-ins: with a real
+  desktop context glGetString itself would abort, above); four threads resolving and calling
+  glMemoryBarrier at once, every call counted;
+- what must abort, each in epoxy-child with its standard error kept:
+  eglGetCurrentDisplay and glGetString with no stand-ins ("Couldn't
+  open libEGL.so.1: " and the C library's refusal), glCreateShader in
+  a GLES 3 context (libGLESv2.so.2), glAlphaFuncx in a GLES 1.1 context
+  (libGLESv1_CM.so.1), glClear in a desktop context (the desktop
+  message), glClearDepth in a GLES context ("No provider of
+  glClearDepth found"), a GL_VERSION of "OpenGL ES 3" ("Unable to
+  interpret"): each ended by SIGABRT with exactly its message; a case
+  that calls nothing exits 0 saying nothing, an unknown case exits 2;
+- upstream's headerguards, miscdefines, khronos_typedefs (epoxy's
+  types against khrplatform.h's) and gl_version, each exiting 0.
+  Upstream's other tests need X11, GLX, a GL library, Windows or macOS.
+Built without the patch's dispatch changes (names, desktop refusal,
+bootstrap), the build script's name check fails, and with that check
+skipped the boot test fails 4 checks: libGL.so.1 and libOpenGL.so.0 in
+the program, and the bootstrap and desktop cases' messages ("Couldn't
+open libGL.so.1 or libOpenGL.so.0").

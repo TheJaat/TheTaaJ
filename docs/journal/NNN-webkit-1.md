@@ -470,6 +470,28 @@ GLib's configure requires both. It looks for ngettext as a function, and it incl
 - **Reviews:** round 1 found nothing blocking. It checked every caller of the length reader, valid identifiers, and the empty-SEQUENCE rule against the grammar, and that each hunk's revert fails a check. Its notes are taken: a pointer left uninitialised on a failure path, the BER nesting result now checked, the identifier reader's results checked on random bytes, comments made exact, and, for upstream, a SET that is not empty but lacks a member is still taken.
 - **The C library's mlock comment** (from the libgcrypt section) is corrected in its own commit: reserved memory is never paged; the heap's pieces and file pages can be.
 
+### libepoxy 1.5.10
+
+- **Why:** WPE 2.54.6 cannot be built without it (`find_package(Epoxy 1.5.4 REQUIRED)`, USE_LIBEPOXY): 42 of its sources include epoxy's GL and EGL headers. epoxy opens the GL libraries with dlopen at the first call that needs one.
+- **Checked:** GNOME publishes no signature for it; the SHA-256 is the one download.gnome.org publishes beside the tarball, fetched over HTTPS. The two Khronos headers epoxy's egl.h includes (eglplatform.h, khrplatform.h) come from the EGL registry at one commit, each with its SHA-256. The script checks all three every time.
+- **Built:** static, by its own Meson files; EGL on, GLX and X11 off, no documentation. The Khronos headers are installed with it.
+- **Patched** (design §9 item 21):
+  - the library names are only libEGL.so.1, libGLESv1_CM.so.1 and libGLESv2.so.2. No desktop OpenGL or GLX library can ever be loaded, even once WebKit is shared;
+  - a desktop (EGL_OPENGL_API) context aborts with "TheTaaJ has none" at its first GL call, since glGetString would come from libGL;
+  - the functions epoxy uses to learn the context (glGetString, glGetIntegerv) name libEGL.so.1 when there is no EGL, and go to OpenGL ES, never libGL, when EGL has no current context (that branch cannot be reached in a static program: untested until K230);
+  - eglplatform.h gets a TheTaaJ arm, since TheTaaJ's compiler defines no `__unix__`;
+  - an unused `#include <err.h>` is left out.
+- **In a static program** (decision 4) the C library refuses every named dlopen. So epoxy_has_egl() is false, and any GL or EGL call aborts naming the library it could not open: §5's "a missed path shows".
+- **Review:** round 1 found nothing blocking in the code. Its notes are taken: the wording on desktop contexts (they abort at the first call), one positive check that the test's own string could meet, a split `-I`, and, for K230, a resolver whose loader gives NULL jumps to NULL.
+- **The test** (130 checks, the same on x86_64 and aarch64):
+  - epoxy_has_egl() is false, with no abort;
+  - the test program's own file holds the three allowed names and none of the three forbidden ones (written encoded in the test);
+  - known answers for the version, extension and EGL queries, on stand-ins put in epoxy's own pointers;
+  - the dispatch tables (epoxy's table logic, on stand-ins): a GLES 3 function, an extension's name chosen for a core name, a GL 4.3 desktop function, each asked for once, and four threads resolving one function at once;
+  - seven cases that must abort, each in a child program, with the signal and the exact message checked;
+  - upstream's four tests that need no display.
+  - Without the patch, the build's name check fails. With that check skipped, the boot test fails 4 checks.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.
