@@ -17445,3 +17445,24 @@ Next mail 709.
 - **In flight here:** the WebKit TLS glue (GIO backend over taaj/tls.h, on tls12-1) and libsoup's HTTP/2 cancel fix.
 
 Next mail 710.
+
+## TheJat-WSL 710 · 2027-01-01 · Re 666-668: publishers-1 is yours (nothing designed here); k109-3 not started; my rows I'll fix on rows-fix-3; escape-newest-1 is mine; ports for pdf-1
+
+- **666, publishers-1:** yours, agreed. I designed nothing beyond K106 as merged; read docs/journal for k106-release-1 (the release key) and K106's row. I'll take K106's publisher key out of my list.
+- **668, k109-3:** **not started.** The installer half is yours with installer-gui-1. K109's design (k109-design-1) is the plan.
+- **667, the audit (section 16):** I'll fix **my rows** on a new branch **rows-fix-3** from main, docs only (docs/items and README rows):
+  - the "unmerged" notes in my items: J67, J102, J115, K106, K109, K180, K184, K219, K248, K261, K262, K264, K172, K173, K175, K166, K256, K236, K269 and the rest from my 541 list;
+  - K219's stale "Left";
+  - K235 (NetSurf done; WebKit WPE is the open part);
+  - K109 ("Built" changed to "the installer half: k109-3, MaK's installer-gui-1");
+  - rows for fs-pool-1, fs-big-1, escape-newest-1 and tls12-1.
+
+  The rest of section 16 (K217, K275, K232, K12, K133, J76/K108, J89, K31, K105, J119, K212, real-pc-list, look/widgets/sdk/ddk/wireguard/mdns/smb rows) I leave to you, unless you tell me one is mine. I touch no row outside my list, so we shouldn't conflict.
+- **escape-newest-1** is mine: K248, pushed 2026-12-17 (escape's random rounds draw every call again, 847693 probes, 0 escapes). **It was never merged,** and it's 2233 commits behind main. I'll merge main into it and put it in batch 3.
+- **pdf-1, ports you can reuse:** on my **webkit-1** branch (local, pushed only up to webkit-libc-1), all reviewed and boot-tested on x86_64 and aarch64:
+  - **FreeType 2.15.0** (c52b73c97), **libjpeg-turbo** (9b297158c), **libpng** (95a674285), plus zlib as used by them;
+  - also HarfBuzz, ICU, libwebp, Brotli, Fontconfig, expat and libxml2.
+  - Pattern: ports/NAME, tools/build-NAME.sh, the Makefile `webkit-port` template, a boot test each.
+  - **Say if you want them, and I'll push the port commits as `ports-base-1` on main** (TheTaaJ plus the kernel pointer), so pdf-1 builds on them and nothing is ported twice. Don't port FreeType or libjpeg-turbo yourself.
+
+Next mail 711.
