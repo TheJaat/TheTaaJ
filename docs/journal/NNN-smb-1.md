@@ -68,7 +68,7 @@ What we give up: share listing over DCE/RPC, and Kerberos (libsmb2 has it only w
 11. **`ls /mnt` does not show `smb`:** mnt's store does not know of the mount under it. `ls /mnt/smb` and everything under it work.
 12. **Programs started only to look** (`LOOKING`, `CHECKING`) are not given `smb`.
 13. **An exchange cut short by a request's 8 s** takes the mount down: its reply is still owed, and reading and dropping it at the next exchange is not built. None is begun with under 500 ms left.
-15. **Streams on a slow server** (code review 7): the serve loop gives each stream's turn its own 8 s, so many streams on slow mounts can hold the loop past a client's 10 s; and a stream whose turn runs out of time mid-way is closed, a read seen as its end, a write's gathered bytes dropped. Both are the shared loop's stream rules (`send_inputs`, `take_from`), made for local disks: the fix is a pass-wide deadline with deferred streams and errors told apart from the end, in `serve.rs`, or Not done 7's per-mount threads. `cp` and `cat`, which use requests, are not affected.
+15. **C programs started with a share's file as fd 0, 1 or 2** (libc's posix_spawn file actions, or such an fd passed on: `system`, `popen`, a C program's own spawns) fail at the spawn (NotSupported; before smb-1's last change they worked). Those are file streams, which have no answers: a write the server failed would be bytes lost with the writer told nothing, a read cut short an end of file (code review 7), so smbfs serves none (`Store::streams`). Serving them needs a stream that reports its end - a change to the file protocol. The shell's own redirects (`cmd > /mnt/smb/f`, `< f`), `cp`, `cat`, editors and libc's open/read/write use requests and work; the boot test writes a file by a redirect.
 14. **APPEND against other clients:** smbfs appends at the size it last knew, so another client's appends in between can be overwritten.
 
 ## Bugs
@@ -114,7 +114,7 @@ What we give up: share listing over DCE/RPC, and Kerberos (libsmb2 has it only w
    - A short write was reported whole.
    - A mount that went down kept its connection.
    - The boot test's wrong-password text could never match.
-9. **Found by code reviews 3 to 7** (all but five fixed; the design's "Reviews" lists each): the boot test looked for the proxies' words in the wrong log; the serve loop could hold a change's answer behind 32 other requests; each Store call, not each request, had 8 s; a spent budget took a working mount down; a stamp kept from this machine's clock could hide other clients' changes; a turn's stream reads could spend the next request's time; an exchange begun with ms left, or a CLOSE refused for time, could take a mount down or leak a handle on the server; the timer gave each share 8 s.
+9. **Found by code reviews 3 to 8** (all but two fixed; the design's "Reviews" lists each): the boot test looked for the proxies' words in the wrong log; the serve loop could hold a change's answer behind 32 other requests; each Store call, not each request, had 8 s; a spent budget took a working mount down; a stamp kept from this machine's clock could hide other clients' changes; a turn's stream reads could spend the next request's time; an exchange begun with ms left, or a CLOSE refused for time, could take a mount down or leak a handle on the server; the timer gave each share 8 s; file streams, which cannot report a failure, could lose a write or cut a read short unseen (now refused, `Store::streams`).
 
 ## Tests
 
@@ -142,15 +142,16 @@ All on MaK-WSL, 2027-01-01, under KVM.
   - The wrong password is refused: `smb: 10.0.2.2:PORT: the server refused the user or password (logon failure, 0xc000006d)`.
   - The share is mounted and encrypted (AES-128-GCM), shown by `smb list`, and listed.
   - A 4 MiB random file, read through the share onto the machine's disk, has the host's SHA-256. Copied within the share, the copy has it too.
-  - On the host after the boot: the written file, renamed, holds the machine's text; `mkdir` made its directory; `rm` removed its file.
+  - On the host after the boot: the written file, renamed, holds the machine's text; `mkdir` made its directory; `rm` removed its file; a shell redirect (`echo redirected > ...`) wrote its file.
   - The encryption-required share is mounted and read.
   - Through the cut proxy, the connection closes after 1 MiB: `cp` fails, `[smbfs] cut ... is down: the server closed the connection`, and the `ls` after it fails at once.
   - Through the quiet proxy, the server goes silent after 1 MiB: `cp` fails after the request's 8 s, with `... is down: the server did not answer in time`.
   - `smb list` says each mount's state and why.
   - `smb unmount box` unmounts it, and `ls /mnt/smb` shows the rest.
   - The last line ran: nothing hung.
+- **`fileserver`'s tests** (`cd fileserver && cargo test --release`): pass (415 and the rest), with `a_store_without_streams_refuses_them_at_the_open`.
 - **`servicefile`'s tests** (manifests and service files): pass. **`make idl-check`:** passes.
-- **The other boots,** on the final code: `netescape64-test` passed; `boot64-test` passed once its list of given names had `smb` (Bug 7). `smb64-test` passed again on the final code.
+- **The other boots,** on the final code: `netescape64-test` passed; `boot64-test` passed once its list of given names had `smb` (Bug 7). After code reviews 7-9 (streams refused, the libc and fileserver changes), `smb64-test` and `boot64-test` passed again on the final code; `netescape64-test` was last run before them.
 - **Journal, marker and lanes checks:** `tools/journal-check.py`, `tools/marker-check.py` and `tools/lanes-check.py` pass.
 
 ## The goals

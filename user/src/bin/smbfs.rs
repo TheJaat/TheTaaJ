@@ -441,22 +441,34 @@ impl Share {
             self.ahead = None;
         }
         self.listing = None;
+        let start = at;
         let mut rest = data;
+        let mut result = Ok(());
         while !rest.is_empty() {
             let piece = &rest[..rest.len().min(self.session.max_write as usize)];
-            let went = self.session.write(&id, at, piece)?;
-            if went == 0 {
+            match self.session.write(&id, at, piece) {
                 // Nothing taken, and no error said: full, as far as the
                 // caller can tell - never a short write reported whole.
-                return Err(smb::Error::Status(nt::DISK_FULL));
+                Ok(0) => result = Err(smb::Error::Status(nt::DISK_FULL)),
+                Ok(went) => {
+                    at += went as u64;
+                    rest = &rest[went..];
+                    continue;
+                }
+                Err(error) => result = Err(error),
             }
-            at += went as u64;
-            rest = &rest[went..];
+            break;
         }
-        self.touched(path);
-        let held = &mut self.held[n];
-        held.size = held.size.max(at);
-        Ok(held.size)
+        // What did land counts, even when the rest failed: the size and
+        // the stamp move for it (the error is still the answer).
+        if at > start {
+            self.touched(path);
+            if let Some(held) = self.held.get_mut(n).filter(|held| held.id == id) {
+                held.size = held.size.max(at);
+            }
+        }
+        result?;
+        Ok(self.held[n].size)
     }
 }
 
@@ -555,6 +567,20 @@ impl Store for Shares {
     /// never held back while the loop serves the others waiting (each up
     /// to 8 s) to share a commit - that would put a client past its 10 s.
     fn holds_changes(&self) -> bool {
+        false
+    }
+
+    /// No streams (STREAM_OUT, STREAM_IN): they have no answers, so a
+    /// write the server failed - or one cut short by a request's time -
+    /// would be bytes lost with the writer told nothing, and a read cut
+    /// short an end of file. Streams are what libc's posix_spawn gives a
+    /// C program as its fd 0-2 on a file (file actions, or such an fd
+    /// passed on): refused at the open instead (NotSupported). The
+    /// shell's redirects, `cp`, `cat`, editors and libc's
+    /// open/read/write use requests, each answered, and work. This also
+    /// keeps stream turns - each its own time with the server - off the
+    /// loop (code review 7).
+    fn streams(&self) -> bool {
         false
     }
 
@@ -938,6 +964,7 @@ impl serve::Extra<Shares> for Admin {
     /// A mount that went down in the requests just served is said once:
     /// it answers DiskError from now on, until it is unmounted.
     fn between(&mut self, shares: &mut Shares) {
+        shares.piece_end = None;
         for share in &mut shares.shares {
             // The requests just served are answered: the next one has its
             // own 8 s.

@@ -188,6 +188,7 @@ serves smb.admin smb.admin.out send
 | `time` | LastWriteTime as nanoseconds since 1970. |
 | `stamp` | max(LastWriteTime, ChangeTime), in 100 ns units: it changes whenever the server's times do (see Stamps below for this service's own changes). |
 | `sync` | FLUSH of the open handles, in one request's time across the shares. The serve loop calls it only to hold a commit, which smbfs never does (`holds_changes` is false): each WRITE is answered by the server before its request is, and a handle idle for 5 s is closed. |
+| `streams` | No: STREAM_OUT and STREAM_IN are refused at the open with NotSupported, the file untouched. They are what libc's posix_spawn gives a C program as fd 0-2 on a file; they have no answers, so a write the server failed, or one cut short by time, would be lost with its writer told nothing, and a read cut short would look like the end of the file. The shell's redirects use requests and are not affected. |
 
 Also:
 - **Case:** `exact_names` is false (SMB folds case).
@@ -413,4 +414,12 @@ Not built until mdns-1 is on origin (Not done). Listing a server's shares (srvsv
 - A turn of streams shared one budget, so a stream on a slow server could spend the others' and have them closed (a read cut short, a write lost) by a refusal for time: each output and input stream's turn is now its own piece (`Extra::request` before each), and the request or ring requests after `empty_outputs` get their own.
 - Nits: the constant assertion (moot now), out-of-date comments, the sync PENDING test asserts the session down, and the budget's edge (exactly 500 ms left) is tested.
 
-**Code review 7 (independent reviewer, the fixes above, 2027-01-01):** 0 blockers, 2 should-fix items, both left as Not done (the journal's item 15), since they are the shared serve loop's stream rules and not smbfs's: each stream's turn has its own 8 s, so many streams on slow mounts can hold the loop past 10 s; and a stream that runs out of time mid-turn is closed (a read ends early, a write's gathered bytes are dropped). It found every earlier fix in place and no compile, borrow or lifetime error.
+**Code review 7 (independent reviewer, the fixes above, 2027-01-01):** 0 blockers, 2 should-fix items: each stream's turn had its own 8 s, so many streams on slow mounts could hold the loop past 10 s; and a stream that ran out of time mid-turn was closed - a read ended early, a write's gathered bytes dropped, the writer told nothing (the stream protocol has no answers). Both fixed by serving no streams: a new `Store::streams` (default yes, so no other service changes; the fileserver test `a_store_without_streams_refuses_them_at_the_open`), which smbfs answers no. STREAM_OUT and STREAM_IN on a share are refused at the open (NotSupported, nothing made or emptied). The per-stream `Extra::request` calls were taken out again with them. It found every earlier fix in place and no compile, borrow or lifetime error.
+
+**Code review 8 (independent reviewer, the fix above, 2027-01-01):** 1 blocker, 2 should-fix items, 6 nits, all fixed:
+- **Blocker:** the shell's redirects are not streams (they use requests); streams are libc posix_spawn's fd 0-2 on a file. The boot test now checks that a shell redirect *writes* its file on the share; the docs say what is refused.
+- posix_spawn with O_RDONLY|O_CREAT made the file before the stream was refused: it now asks for the stream first and makes the file only on NotFound.
+- The behaviour change (a C program spawned with a share's file as fd 0-2 fails) is written in the journal's Not done 15.
+- Nits: no stat for a stream that is refused anyway; `Marked` and mnt's `Later` pass `streams` on; the hook's doc; `piece_end` cleared in `between` too; a write that fails part-way moves the size and stamp for what did land; the table's blank line.
+
+**Code review 9 (independent reviewer, the fixes above, 2027-01-01):** clean.

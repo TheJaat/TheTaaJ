@@ -642,6 +642,9 @@ impl<S: Store> Store for Marked<S> {
     fn holds_changes(&self) -> bool {
         self.inner.holds_changes()
     }
+    fn streams(&self) -> bool {
+        self.inner.streams()
+    }
     fn defers_writes(&self) -> bool {
         self.inner.defers_writes()
     }

@@ -1879,6 +1879,16 @@ pub trait Store {
     fn holds_changes(&self) -> bool {
         true
     }
+    /// Whether STREAM_OUT and STREAM_IN are served. A stream has no
+    /// answers: bytes a writer sent are taken as written, and a reader's
+    /// stream closed is its end of file. A store whose writes and reads
+    /// can fail after the fact for reasons other than the disk's - a
+    /// server over the network (smbfs, smb-1) - says no, so that a
+    /// program is told at the open (NotSupported) rather than losing
+    /// bytes or reading a short file unknowing. By default yes.
+    fn streams(&self) -> bool {
+        true
+    }
     /// Whether plain writes may be answered before their commit and held
     /// for a later one (write-batch-1, `writeback`): a store that commits
     /// - TaajFS's - and can say what it holds (`holds_changes`,
@@ -2497,6 +2507,8 @@ pub(crate) fn open_stream_request(store: &mut impl Store, access: Access, reques
     let opened = (|| {
         let path = alloc::string::String::from(request.name);
         match (request.op, request.number) {
+            // A store that cannot keep a stream's promise (`streams`).
+            (protocol::STREAM_OUT | protocol::STREAM_IN, _) if !store.streams() => Err(Status::NotSupported),
             (protocol::STREAM_OUT, _) if access == Access::ReadOnly => Err(Status::ReadOnly),
             (protocol::STREAM_OUT, keep @ (0 | 1)) => {
                 match store.stat(request.name) {
@@ -3099,6 +3111,59 @@ mod tests {
         assert_eq!(open(store, Access::ReadWrite, STREAM_OUT, "none/x", 0).0, Status::NotFound);
         // Not a request that opens a stream: serve's business.
         assert_eq!(ask(store, Access::ReadWrite, protocol::STREAM_OUT, "out", &[]).0, Status::BadRequest);
+    }
+
+    /// A store that says it serves no streams (`Store::streams`, smb-1):
+    /// both kinds refused at the open, the file not made or emptied.
+    struct NoStreams(RamStore);
+
+    impl Store for NoStreams {
+        fn list(&mut self, directory: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> {
+            self.0.list(directory, from, each)
+        }
+        fn stat(&mut self, path: &str) -> Result<(Kind, u64), Status> {
+            self.0.stat(path)
+        }
+        fn stamp(&mut self, path: &str) -> Result<u64, Status> {
+            self.0.stamp(path)
+        }
+        fn touch(&mut self, name: &str) -> Result<(), Status> {
+            self.0.touch(name)
+        }
+        fn make_directory(&mut self, path: &str) -> Result<(), Status> {
+            self.0.make_directory(path)
+        }
+        fn read(&mut self, name: &str, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
+            self.0.read(name, offset, out)
+        }
+        fn write(&mut self, name: &str, offset: u64, data: &[u8]) -> Result<u64, Status> {
+            self.0.write(name, offset, data)
+        }
+        fn truncate(&mut self, name: &str, length: u64) -> Result<(), Status> {
+            self.0.truncate(name, length)
+        }
+        fn remove(&mut self, name: &str) -> Result<(), Status> {
+            self.0.remove(name)
+        }
+        fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
+            self.0.rename(from, to)
+        }
+        fn streams(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_store_without_streams_refuses_them_at_the_open() {
+        let mut store = NoStreams(RamStore::new());
+        store.write("kept", 0, b"kept bytes").unwrap();
+        assert_eq!(open(&mut store, Access::ReadWrite, protocol::STREAM_OUT, "kept", 0), (Status::NotSupported, None));
+        assert_eq!(open(&mut store, Access::ReadWrite, protocol::STREAM_OUT, "new", 1), (Status::NotSupported, None));
+        assert_eq!(open(&mut store, Access::ReadWrite, protocol::STREAM_IN, "kept", 0), (Status::NotSupported, None));
+        assert_eq!(contents(&mut store, "kept"), b"kept bytes");
+        assert_eq!(store.stat("new"), Err(Status::NotFound));
+        // And a store that serves them (the default) still does.
+        assert_eq!(open(&mut RamStore::new(), Access::ReadWrite, protocol::STREAM_OUT, "new", 1).0, Status::Ok);
     }
 
     #[test]
