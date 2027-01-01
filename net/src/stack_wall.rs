@@ -47,7 +47,10 @@ impl Host for StackHost<'_> {
 
     fn on_link(&self, on: usize, remote: Ip) -> bool {
         match remote {
-            Ip::V4(remote) => self.tables.interfaces.get(on).is_some_and(|config| config.address != Ipv4::NONE && config.prefix > 0 && config.address.same_network(remote, config.prefix)),
+            // An interface with no address yet (DHCP's first answer, K30)
+            // has no network to be outside of: whatever answers on it is
+            // on its link.
+            Ip::V4(remote) => self.tables.interfaces.get(on).is_some_and(|config| config.address == Ipv4::NONE || config.prefix == 0 || config.address.same_network(remote, config.prefix)),
             Ip::V6(remote) => remote.is_link_local() || self.tables.six.get(on).is_some_and(|six| six.addresses.iter().any(|a| a.address.same_network(remote, a.prefix))),
         }
     }

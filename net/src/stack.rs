@@ -6524,4 +6524,27 @@ mod tests {
         assert!(!looped.own);
         assert_eq!(stack.receive_looped(&looped, 5, &mut wire), Received::Dropped(Why::Filtered));
     }
+
+    #[test]
+    fn the_firewall_lets_dhcp_answer_before_there_is_an_address() {
+        // K305: DHCP's DISCOVER, from 0.0.0.0 to everyone, and its answer
+        // from the server let in; a datagram to port 68 from anyone else later is not.
+        let mut stack = Stack::new(Config { mac: OUR_MAC, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE });
+        stack.set_firewall(crate::firewall::Config::default_config()).unwrap();
+        let mut wire = Sink::default();
+        assert_eq!(stack.send_udp_on(0, 68, Ipv4::BROADCAST, 67, b"discover", 0, &mut wire), Sent::Sent);
+        // (To everyone: a unicast offer to an address not yet this
+        // machine's is not taken by the stack either way - NotForUs.)
+        for to in [Ipv4::BROADCAST] {
+            let mut frame = ip_frame(GATEWAY_MAC, GATEWAY, to, ipv4::PROTOCOL_UDP, &datagram(GATEWAY, to, 67, 68, b"offer"));
+            if to == Ipv4::BROADCAST {
+                frame[..6].copy_from_slice(&EVERYONE);
+            }
+            let got = stack.receive(&frame, 1, &mut wire);
+            assert!(matches!(got, Received::Udp { to_port: 68, .. }), "to {to}: {got:?}");
+        }
+        stack.set_config(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: GATEWAY });
+        let far = ip_frame(GATEWAY_MAC, FAR, OURS, ipv4::PROTOCOL_UDP, &datagram(FAR, OURS, 67, 68, b"offer"));
+        assert_eq!(stack.receive(&far, 2, &mut wire), Received::Dropped(Why::Filtered));
+    }
 }
