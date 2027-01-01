@@ -38,6 +38,9 @@ struct State {
     function: u32,
     /// The card does not send: transmit descriptors stay its own.
     hold_transmit: bool,
+    /// TXDCTL's enable never reads back: a transmit queue that will not
+    /// switch on.
+    transmit_queue_dead: bool,
     wire: Vec<Vec<u8>>,
     /// Whether each frame sent asked for its sum (TXSM), and its context's
     /// type word.
@@ -241,6 +244,7 @@ impl Bus for Sim {
         let mut s = self.0.borrow_mut();
         assert!(register + 4 <= reg::NEEDED, "a register past the ones used: {register:#x}");
         match register {
+            reg::TXDCTL if s.transmit_queue_dead => s.register(reg::TXDCTL) & !reg::XDCTL_ENABLE,
             reg::ICR => s.registers.insert(reg::ICR, 0).unwrap_or(0),
             reg::SWSM => {
                 let value = s.register(reg::SWSM);
@@ -334,6 +338,7 @@ fn sim() -> Sim {
         rar_from_eeprom: true,
         link_mode: 0,
         function: 0,
+        transmit_queue_dead: false,
         hold_transmit: false,
         wire: Vec::new(),
         sums: Vec::new(),
@@ -573,6 +578,20 @@ fn a_version_1_pcie_capability_gets_its_timeout_in_gcr() {
     let sim = self::sim();
     let _ = start(&sim, Mac::I350);
     assert_eq!(sim.0.borrow().register(reg::GCR), QEMU_GCR);
+}
+
+#[test]
+fn a_queue_that_will_not_start_leaves_the_card_quiet() {
+    let sim = sim();
+    sim.0.borrow_mut().transmit_queue_dead = true;
+    assert_eq!(start(&sim, Mac::I82576).err(), Some(Refusal::Queue("transmit")));
+    let s = sim.0.borrow();
+    // The receive ring was live already: quiet again, and the firmware
+    // not told a driver has the card.
+    assert_eq!(s.register(reg::RCTL) & reg::RCTL_EN, 0);
+    assert_eq!(s.register(reg::RXDCTL), 0);
+    assert_eq!(s.register(reg::IMC), u32::MAX);
+    assert_eq!(s.register(reg::CTRL_EXT) & reg::CTRL_EXT_DRV_LOAD, 0);
 }
 
 #[test]
