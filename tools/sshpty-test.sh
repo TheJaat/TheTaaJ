@@ -81,7 +81,11 @@ OPTIONS="-F /dev/null -p $port -i $WORK/user -o IdentitiesOnly=yes -o BatchMode=
 ) &
 peer=$!
 
-STEPS="$(keys 'sshd -h /hostkey -a /authorized_keys -n 2 &') ret see~~:sshd:,listening see~~:sshd:,2,connections,served ~"
+# The firewall (K305) lets nothing in to a port a plain "net" program
+# listens on without a rule: `netfilter in accept tcp port 2222` first
+# (K305 review B4). Each test has its own disk, so the kept rule is
+# this test's alone.
+STEPS="$(keys 'netfilter in accept tcp port 2222') ret ~ $(keys 'sshd -h /hostkey -a /authorized_keys -n 2 &') ret see~~:sshd:,listening see~~:sshd:,2,connections,served ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:2222"
 echo "Booting $ARCH with sshd, OpenSSH's ssh -tt using a terminal on it from this host (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
