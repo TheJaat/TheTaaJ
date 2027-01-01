@@ -191,6 +191,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K2 | 2 | USB hubs (with K78): branch `devices-manager`; plugging in later on `devices-usb-hub`; USB 3 hubs on `devices-usb-2` (entry 318, the simulator). Left: real hardware, a hub behind a hub in a boot test |
 | K5 | 2 | Intel I219 |
 | K6 | 2 | Realtek |
+| K308 | 2 | Intel igb family: `igb-1` (2027-01-01, unmerged) - the 82576 driven, tested on QEMU; the rest listed until tried on real cards |
 | K79 | 2 | MSI-X queues: built and merged (entries 317, 719, 742); left: a real AArch64 move tested **The state (audit of 2026-12-23, entry numbers are merged journals; older "unmerged" notes above are stale): Done (317, 719, 741, 742); one AArch64 move test left.** |
 | K22 | 2 | A transmit-interrupt serial writer: the tick's part on branch `devices-interrupts`; the PC's COM1 written by its own interrupt on `devices-irq-dma` (entry 317). Left: AArch64 (the line is the `serial` driver's) |
 | K280 | user | virtio-console for the kernel's output: designed in its item, waits for the user's decision (2026-12-10) |

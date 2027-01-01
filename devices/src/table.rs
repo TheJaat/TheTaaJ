@@ -422,7 +422,7 @@ pub const fn check(table: &Table) -> Result<(), Error> {
     // Each driver's DMA memory, as its source lays it out. A row that
     // gives less is a driver writing past its memory; more, memory
     // wasted on every machine.
-    let layouts: [(&str, u64); 13] = [
+    let layouts: [(&str, u64); 14] = [
         ("blk", crate::BLK_DMA_PAGES),
         ("ahci", crate::AHCI_DMA_PAGES),
         ("nvme", crate::NVME_DMA_PAGES),
@@ -431,6 +431,7 @@ pub const fn check(table: &Table) -> Result<(), Error> {
         ("e1000", crate::E1000_DMA_PAGES),
         ("i219", crate::E1000_DMA_PAGES),
         ("rtl8168", crate::RTL8168_DMA_PAGES),
+        ("igb", crate::IGB_DMA_PAGES),
         ("usb", crate::USB_DMA_PAGES),
         ("gpu", crate::GPU_DMA_PAGES),
         ("vconsole", crate::VCONSOLE_DMA_PAGES),
@@ -447,19 +448,34 @@ pub const fn check(table: &Table) -> Result<(), Error> {
         l += 1;
     }
     // rtl8168's ids are its crate's: two lists of one card family that
-    // could drift apart.
+    // could drift apart. igb's too (igb-1): its row drives exactly the
+    // ids its crate says were seen working (igb::DRIVEN) - enabling an
+    // untested one is both, or neither.
     let mut r = 0;
     while r < table.len {
-        if let (true, Match::PciIds(vendor, ids)) = (equal(table.rows[r].name.as_bytes(), b"rtl8168"), &table.rows[r].matches) {
-            let theirs = &rtl8168::DEVICES;
-            let mut same = *vendor == rtl8168::VENDOR && ids.len == theirs.len();
-            let mut k = 0;
-            while same && k < theirs.len() {
-                same = ids.contains(theirs[k]);
-                k += 1;
-            }
+        let name = table.rows[r].name.as_bytes();
+        let (theirs, vendor_theirs, what): (&[u16], u16, &str) = if equal(name, b"rtl8168") {
+            (&rtl8168::DEVICES, rtl8168::VENDOR, "rtl8168's ids are not rtl8168::VENDOR and rtl8168::DEVICES")
+        } else if equal(name, b"igb") {
+            (&igb::DRIVEN, igb::VENDOR, "igb's ids are not igb::VENDOR and igb::DRIVEN (the ids seen working)")
+        } else {
+            (&[], 0, "")
+        };
+        if !theirs.is_empty() {
+            let same = match &table.rows[r].matches {
+                Match::PciIds(vendor, ids) => {
+                    let mut same = *vendor == vendor_theirs && ids.len == theirs.len();
+                    let mut k = 0;
+                    while same && k < theirs.len() {
+                        same = ids.contains(theirs[k]);
+                        k += 1;
+                    }
+                    same
+                }
+                _ => false,
+            };
             if !same {
-                return Err(Error { line: 0, what: "rtl8168's ids are not rtl8168::VENDOR and rtl8168::DEVICES" });
+                return Err(Error { line: 0, what });
             }
         }
         r += 1;
@@ -593,6 +609,8 @@ mod tests {
             (0x10ec, 0x8168, (2, 0, 0)),
             (0x10ec, 0x8161, (2, 0, 0)),
             (0x10ec, 0x8169, (2, 0, 0)),
+            (0x8086, 0x10c9, (2, 0, 0)),
+            (0x8086, 0x1533, (2, 0, 0)),
             (0x1234, 0x1111, (3, 0, 0)),
             (0x1234, 0x1111, (3, 0x80, 0)),
             (0x1234, 0x11e8, (0xff, 0, 0)),
@@ -655,6 +673,8 @@ mod tests {
             "pci 10ec:8168 02.00.00 -> Some((\"rtl8168\", Card))",
             "pci 10ec:8161 02.00.00 -> Some((\"rtl8168\", Card))",
             "pci 10ec:8169 02.00.00 -> None",
+            "pci 8086:10c9 02.00.00 -> Some((\"igb\", Card))",
+            "pci 8086:1533 02.00.00 -> None",
             "pci 1234:1111 03.00.00 -> Some((\"bochs\", Gpu))",
             "pci 1234:1111 03.80.00 -> Some((\"bochs\", Gpu))",
             "pci 1234:11e8 ff.00.00 -> Some((\"edu\", Test))",
@@ -679,6 +699,7 @@ mod tests {
             "nic dma 272",
             "e1000 dma 258",
             "i219 dma 258",
+            "igb dma 258",
             "rtl8168 dma 26",
             "usb dma 101",
             "usb dma 101",
@@ -706,8 +727,9 @@ mod tests {
     #[test]
     fn the_real_table_reads_and_agrees_with_the_drivers() {
         let table = read(TABLE_TEXT.to_string()).unwrap();
-        // 23: the stack's 22 and big-usb-fault-1's EHCI row (K76).
-        assert_eq!(table.rows().len(), 23);
+        // 24: the stack's 22, big-usb-fault-1's EHCI row (K76) and igb's
+        // (igb-1).
+        assert_eq!(table.rows().len(), 24);
         // It is what init was built with.
         assert_eq!(table.rows().len(), crate::DRIVERS.len());
         assert_eq!(answers(&table), answers(&crate::TABLE));
@@ -853,6 +875,8 @@ mod tests {
             ("usb's DMA on its EHCI row only", "usb      usb  101 pci-class 0c 03 20", "usb      usb  100 pci-class 0c 03 20", REFUSED),
             ("i219's DMA apart from e1000's", "i219     card 258", "i219     card 259", REFUSED),
             ("rtl8168's ids not its crate's", "pci-ids 10ec 8168 8161", "pci-ids 10ec 8168 8169", REFUSED),
+            ("an untested igb id driven", "pci-ids 8086 10c9", "pci-ids 8086 10c9 1533", REFUSED),
+            ("igb's DMA", "igb      card 258", "igb      card 257", REFUSED),
             ("ahci's class", "pci-class 01 06 01", "pci-class 01 06 00", REFUSED),
             ("nvme's class", "pci-class 01 08 02", "pci-class 01 08 03", REFUSED),
             // EHCI is usb's too (K76): the xHCI row as EHCI is the EHCI

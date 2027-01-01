@@ -92,6 +92,10 @@ pub const TCTL_EN: u32 = 1 << 1;
 pub const TCTL_PSP: u32 = 1 << 3;
 pub const TCTL_CT: u32 = 15 << 4;
 pub const TCTL_COLD: u32 = 63 << 12;
+/// The whole fields, cleared before CT and COLD are set (Linux's
+/// E1000_TCTL_CT, E1000_TCTL_COLD).
+pub const TCTL_CT_MASK: u32 = 0xFF << 4;
+pub const TCTL_COLD_MASK: u32 = 0x3FF << 12;
 pub const TCTL_RTLC: u32 = 1 << 24;
 
 /// Manageability: the firmware blocks PHY resets.
@@ -159,13 +163,24 @@ pub const RXCSUM_TUOFLD: u32 = 1 << 9;
 pub const MTA: usize = e1000::reg::MTA;
 pub const MTA_WORDS: usize = e1000::reg::MTA_WORDS;
 /// The receive addresses: 16 pairs, the first the card's own.
+/// Receive address `n`: 0-15 at 0x5400, then the rest at 0x54E0
+/// (Linux's E1000_RAL/E1000_RAH).
 pub const fn ral(n: usize) -> usize {
-    0x5400 + 8 * n
+    if n < 16 { 0x5400 + 8 * n } else { 0x54E0 + 8 * (n - 16) }
 }
 pub const fn rah(n: usize) -> usize {
-    0x5404 + 8 * n
+    ral(n) + 4
 }
-pub const RAR_ENTRIES: usize = 16;
+/// How many receive addresses each has (Linux's `rar_entry_count`):
+/// all cleared but the first, so none left by firmware or an earlier
+/// system keeps taking frames.
+pub const fn rar_entries(mac: crate::Mac) -> usize {
+    match mac {
+        crate::Mac::I82576 | crate::Mac::I82580 => 24,
+        crate::Mac::I350 => 32,
+        crate::Mac::I210 | crate::Mac::I211 => 16,
+    }
+}
 pub const RAH_AV: u32 = 1 << 31;
 /// The VLAN filter table: 128 words.
 pub const VFTA: usize = 0x5600;

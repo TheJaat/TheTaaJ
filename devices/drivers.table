@@ -93,6 +93,13 @@ driver nic      card 272 mmio 1
 # (net-fast-1).
 driver e1000    card 258 pci-list intel-card
 driver i219     card 258 pci-list intel-i219
+# Intel's igb family (igb-1, K308): the same layout as e1000's, with
+# advanced descriptors - 258 pages. Only the ids seen working are driven
+# (igb::DRIVEN, checked): QEMU's 82576 (`-device igb`). Listed in the
+# igb crate and not driven until each is tried on its card (the design
+# note, docs/design/igb.md, says why): 82576 10e8 150a 1526, 82580 150e
+# 1516, I350 1521, I210 1533 157b, I211 1539.
+driver igb      card 258 pci-ids 8086 10c9
 # Realtek's RTL8111/8168 (K6), as rtl8168::DEVICES (checked): its rings
 # and buffers, used only without an IOMMU.
 driver rtl8168  card 26  pci-ids 10ec 8168 8161

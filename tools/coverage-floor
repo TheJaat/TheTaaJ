@@ -16,6 +16,7 @@ nvme 95
 acpi 100
 aml 69
 e1000 99
+igb 92
 usb 92
 crypto 97
 net 97

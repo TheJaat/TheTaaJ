@@ -268,6 +268,11 @@ pub const VCONSOLE_DMA_PAGES: u64 = 2 + (virtio::console::SLOTS * virtio::consol
 /// (e1000/src/lib.rs, `layout`): 256 each way since net-fast-1.
 pub const E1000_DMA_PAGES: u64 = e1000::layout::NEEDED.div_ceil(e1000::layout::PAGE) as u64;
 
+/// igb's (igb-1, K308): e1000's layout - two rings of 256 advanced
+/// descriptors, a page each, and a 2 KiB buffer for each descriptor
+/// (igb/src/lib.rs, `layout`).
+pub const IGB_DMA_PAGES: u64 = igb::layout::NEEDED.div_ceil(igb::layout::PAGE) as u64;
+
 /// rtl8168's (K6): its rings and buffers (rtl8168/src/lib.rs, `layout`).
 pub const RTL8168_DMA_PAGES: u64 = rtl8168::layout::NEEDED.div_ceil(rtl8168::layout::PAGE) as u64;
 
@@ -649,6 +654,12 @@ mod tests {
         assert_eq!(name(for_pci(&pci(0x8086, 0x156f, (2, 0, 0)))), Some("i219"));
         assert_eq!(name(for_pci(&pci(0x8086, 0x550a, (2, 0, 0)))), Some("i219"));
         assert_eq!(dma_pages("i219"), dma_pages("e1000"));
+        // igb (igb-1): QEMU's 82576; the family's other ids listed in
+        // the igb crate but not driven until each is seen working.
+        assert_eq!(name(for_pci(&pci(0x8086, 0x10c9, (2, 0, 0)))), Some("igb"));
+        assert_eq!(name(for_pci(&pci(0x8086, 0x1533, (2, 0, 0)))), None, "the I210: listed, not driven");
+        assert_eq!(name(for_pci(&pci(0x8086, 0x1521, (2, 0, 0)))), None, "the I350: listed, not driven");
+        assert_eq!(dma_pages("igb"), Some(258));
         assert_eq!(name(for_pci(&pci(0x10ec, 0x8168, (2, 0, 0)))), Some("rtl8168"));
         assert_eq!(name(for_pci(&pci(0x10ec, 0x8161, (2, 0, 0)))), Some("rtl8168"));
         // The 8169 (a PCI card, older) and RTL8139 are not this driver's.

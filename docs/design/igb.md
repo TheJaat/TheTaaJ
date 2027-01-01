@@ -35,19 +35,19 @@ Nothing is allocated from what the device says. Every index is the driver's own,
 ## Start (reset and init), in Linux igb's order, with bounded waits
 
 1. **Check the model** by its PCI id (`igb::model`): it says the MAC type (82576, 82580, I350, I210, I211) and whether it has been tested. Only tested ids are driven (see "Ids").
-2. **PCIe completions, then master disable:** GCR.CMPL_TMOUT_RESEND cleared, and on a version 1 capability (GCR.CAP_VER2 clear) with no timeout set, the 10 ms timeout written - the MMIO half of Linux's `igb_set_pcie_completion_timeout`. Then CTRL.GIO_MASTER_DISABLE, and wait at most 800 ms for STATUS.GIO_MASTER_ENABLE to clear (Linux waits 80 ms; longer costs nothing on a card that clears it). If it does not clear, go on: Linux does the same.
+2. **Master disable, then the 82576's PCIe completions:** CTRL.GIO_MASTER_DISABLE, and wait at most 800 ms for STATUS.GIO_MASTER_ENABLE to clear (Linux waits 80 ms; longer costs nothing on a card that clears it). If it does not clear, go on: Linux does the same. Then, on the 82576 only (Linux's `igb_reset_hw_82575` alone does it; the 82580's, I350's and I210's resets do not): GCR.CMPL_TMOUT_RESEND cleared, and on a version 1 capability (GCR.CAP_VER2 clear) with no timeout set, the 10 ms timeout written - the MMIO half of `igb_set_pcie_completion_timeout`. GCR is PCIe's and survives CTRL.RST.
 3. **Quiet:** IMC=all, RCTL=0, TCTL=PSP, flush, 10 ms.
 4. **Reset:** CTRL.RST (self-clearing), waited for at most 1 s. IMC=all and ICR read again.
 5. **NVM auto-read done:** wait at most 10 ms for EECD.AUTO_RD. QEMU's igb never sets it, and Linux goes on without it ("Auto Read Done did not complete").
 6. **Link mode:** CTRL_EXT.LINK_MODE must be 0 (copper, internal PHY). SerDes and SGMII are refused with a message, because the PHY code below is copper's only.
-7. **Address:**
+7. **Address** (read under one hold of the NVM's semaphore, after step 8's checksum - the checksum is checked first):
    - RAR0, which the card loaded from its NVM at reset, as Linux reads it. It is refused if AV is clear, if it is all zeroes, or if it is a group address.
    - The NVM's own words 0-2 are read too (through EERD, or the iNVM records on a flashless I210/I211, which has EECD.FLASH_DETECTED clear). They are checked against RAR0, and a mismatch is logged.
    - If RAR0 is unusable, the NVM's address is used and written to RAR0 with AV set.
    - On 82580 and I350 the words come from this function's section (0, 0x80, 0xC0, 0x100, by STATUS.FUNC_ID). On an 82576 the second port's NVM address is taken as the first's with the last bit flipped (the 82546's rule, which the 82576's NVM map keeps). **Unverified**: Linux never derives it (it reads RAR0), and QEMU's card has one function, so this only affects the mismatch log and the fallback.
-   - **The 82576's alternate address** (Linux's `igb_check_alt_mac_addr`, done at every reset for parts before the 82580): NVM word 0x37 points at an address per port (pointer + 3 × function); 0 or 0xFFFF is none, a pointer past EERD's 14-bit reach is none, a group address is ignored. When there is one it is used and written to RAR0, ahead of the rest, as Linux does: OEM and blade boards use it, and their BMCs expect it.
+   - **The 82576's alternate address** (Linux's `igb_check_alt_mac_addr`, done at every reset for parts before the 82580): NVM word 0x37 points at an address per port (pointer + 3 × function); 0 or 0xFFFF is none, a pointer past EERD's 14-bit reach is none, a group address is ignored (and all zeroes, which Linux does not check). When there is one it is used and written to RAR0, ahead of the rest, as Linux does: OEM and blade boards use it, and their BMCs expect it.
 8. **NVM checksum** (EEPROM or flash parts): the 64 words of the section must sum to 0xBABA, or the card is refused with the sum shown, as Linux refuses. An iNVM has no checksum.
-9. **Tables cleared:** the MTA (128 words), RAR1-15 (AV clear), the VLAN filter table (VFTA, 128 words) left off (RCTL.VFE clear).
+9. **Tables cleared:** the MTA (128 words), every receive address but the first (24 on the 82576 and 82580, 32 on the I350, 16 on the I210/I211; those past 15 at 0x54E0, as Linux's `igb_init_rx_addrs`), the VLAN filter table (VFTA, 128 words) left off (RCTL.VFE clear).
 10. **Link:** CTRL.SLU set; FRCSPD, FRCDPX, LRST, VME and the pause enables RFCE/TFCE cleared (the MAC takes its speed from the PHY; pause is not advertised, and QEMU's card sets RFCE/TFCE after each negotiation). Then the **PHY** (see below): reset unless the firmware blocks it (MANC.BLK_PHY_RST_ON_IDE), then autonegotiation started. **Not waited for here.** On QEMU the restart is required, not optional: after CTRL.RST its card clears STATUS.LU and cancels its autoneg timer, and the link comes only 500 ms after a BMCR.ANRESTART write.
 11. **Receive ring:**
     - RXDCTL=0 (queue off). RDBAL/H and RDLEN set.
@@ -59,7 +59,7 @@ Nothing is allocated from what the device says. Every index is the driver's own,
 12. **Transmit ring:**
     - TXDCTL=0. TDBAL/H and TDLEN set. TDH=TDT=0.
     - TXDCTL=ENABLE with PTHRESH=8, HTHRESH=1, WTHRESH=1. Wait at most 10 ms for ENABLE to read back.
-    - TCTL: EN, PSP, CT=15, COLD=63, RTLC.
+    - TCTL read, its CT and COLD fields cleared, then EN, PSP, CT=15, COLD=63, RTLC: the reserved bits the card sets at reset are kept, as Linux's `igb_configure_tx` (the first version wrote it whole; code review round 1). The quiet step clears EN the same way.
     - CTRL_EXT.DRV_LOAD set: the firmware (a BMC sharing the port) is told a driver owns the card, as Linux's `igb_get_hw_control`. `quiesce` clears it.
 13. **Interrupts** by what the kernel gave (below). Then **wait for the link**: at most 5 s, and the start line says whether it came up. A real PHY negotiates in about 2-3 s. QEMU's completes 500 ms after the restart. A link still down is not an error: the service starts, and `link_up` says so.
 
@@ -74,11 +74,11 @@ This is Linux's `igb_acquire_swfw_sync_82575` protocol, **never forced**:
 3. Look at SW_FW_SYNC: our bit (EEP_SM, or PHY0-3 by function) must be clear in both halves, software's and firmware's. Then set our software bit.
 4. Release SWSM.
 
-Steps 1-4 are one attempt. SWSM is released before each retry's pause, as Linux does (e1000_82575.c), so the firmware can drop its bit meanwhile; SMBI is released too when SWESMBI is not obtained. Steps 1 and 2 are waited for at most 100 ms each (SWSM_WAIT, 10 ticks). Step 3 is tried 200 times a tick (10 ms) apart: 2 s, at start. **While serving** (the link line's negotiation on a link change) each PHY access tries once (`Phy::quick`), so a firmware holding the PHY costs at most one SWSM wait, not seconds of a stopped service.
+Steps 1-4 are one attempt. SWSM is released before each retry's pause, as Linux does (e1000_82575.c), so the firmware can drop its bit meanwhile; SMBI is released too when SWESMBI is not obtained. Steps 1 and 2 are waited for at most 100 ms each (SWSM_WAIT, 10 ticks). Step 3 is tried 200 times a tick (10 ms) apart: 2 s, at start. **While serving** (the link line's negotiation on a link change) the seven MII reads are done under **one** hold, tried once, and given back with one try for SWSM (`Phy::quick`): a firmware holding the PHY or SWSM costs at most two SWSM waits each way - about 400 ms with the MDIC waits, not seconds of a stopped service - and the program asks the PHY at most once a second: a link that flaps faster gets "link up" without the negotiation (code review round 1). (Round 2 found the first version took the semaphore seven times, each give-back able to wait 2 s.)
 
 A refusal means the PHY or NVM is not touched, and the start fails with "the firmware holds the PHY". It is not retried by force. Linux's one-time "clear the semaphore once" on the I210 is not done, because that forcing is exactly what "never forced" rules out.
 
-The work is a closure (`with_sync`): the bit is given back after it on every path. **Giving it back also holds SWSM** (Linux's `igb_release_swfw_sync_82575` spins for it): asked for at most 10 times. If SWSM never comes, our bit is **left set**. Clearing it without SWSM is a read-modify-write that could wipe a bit the firmware sets at the same moment - forcing. A bit left set shuts this driver out (its next access says Held), never the firmware, which waits only on its own half... and a firmware that holds SWSM a second is stuck anyway. (The first version cleared it regardless; review round 1.)
+The work is a closure (`with_sync`): the bit is given back after it on every path. **Giving it back also holds SWSM** (Linux's `igb_release_swfw_sync_82575` spins for it): asked for at most 10 times. If SWSM never comes, our bit is **left set**. Clearing it without SWSM is a read-modify-write that could wipe a bit the firmware sets at the same moment - forcing. A bit left set shuts this driver out (its next access says Held), never the firmware - and a firmware that holds SWSM a second is stuck anyway. A reset may not clear SW_FW_SYNC (Linux's I210 clear-once exists for bits left so), so a later driver may be refused until the power goes: it says so in its own words, "a driver before this one left its bit set", not "the firmware holds it". (The first version cleared it regardless; review round 1.)
 
 ## The PHY: MII autonegotiation
 
@@ -112,7 +112,7 @@ Every field the card writes back is **untrusted**. The rules, each host-tested w
   - The driver writes every descriptor. RS is set only on a frame's last data descriptor, and PAYLEN (the frame's length) on every data descriptor, offloaded or not (the advanced descriptor's rule). Its index is kept in the driver's own `frame_end[slot]` (driver memory, u16, < 256), not in the ring.
   - `take_sent` looks only at `frame_end[tx_clean]`'s DD, and only while `tx_clean != tx_tail`. It ends because `frame_end[tx_clean]` always lies in [tx_clean, tx_tail) - driver memory the card cannot write - and is capped at 256 steps all the same.
   - A card that sets DD early only lets the driver reuse a buffer the card may still read. That is the card's own data, and never memory outside the DMA area.
-  - A card that never sets DD fills the ring. `transmit_full` stays true, and nic_service's GONE_WRONG_AFTER asks `gone_wrong`. That says the card has stopped only if the ring is full, the link is up, and **no frame has been given back (tx_clean unmoved) since it was last asked**. The service ends, and init restarts the driver. (The first design compared TDH; a card whose TDH moves but which never writes DD would never have been restarted. Review round 1.)
+  - A card that never sets DD fills the ring. `transmit_full` stays true, and nic_service's GONE_WRONG_AFTER asks `gone_wrong`. That says the card has stopped only if the ring is full, the link is up, and **no frame has been given back since it was last asked** - counted (a wrapping u64 of descriptors given back), not compared by ring index, which comes round to the same value on a card sending flat out (round 2). The service ends, and init restarts the driver. (The first design compared TDH; a card whose TDH moves but which never writes DD would never have been restarted. Review round 1.)
 - **Registers:**
   - Every offset is a constant below the BAR's size; the Bus asserts it, as e1000's does.
   - RAR, NVM words, iNVM records and PHY values are parsed into values, and no value from them becomes an index. The NVM word addresses are our constants (and the alternate pointer, bounded to EERD's reach, with the echoed address checked), the iNVM walk is bounded to 64 dwords (skips included, so it cannot skip past the end), and the PHY register number is masked to 5 bits.
@@ -164,7 +164,7 @@ Fiber, SerDes and SGMII ids are not listed: the PHY code is copper's only.
 
 - 82580/I350: the NVM sections per function;
 - 82580/I350/I210: Linux clears PHPM.GO_LINKD (0x0E14) before the link's set-up; without it a link can stay down after a wake-on-LAN or shutdown state. Not done here;
-- I210/I211: the iNVM, the semaphore's I210 variant, and their own CFG_DONE register (handled);
+- I210/I211: the iNVM, and their own CFG_DONE register (handled); the semaphore's I210 variant is the same protocol here, less its clear-once;
 - I210/I211's PLL erratum, below.
 
 A driver that half-works on a server board could leave the firmware's semaphore held and break its BMC's network.
@@ -194,19 +194,19 @@ A driver that half-works on a server board could leave the firmware's semaphore 
 
 - **Host** (`cd igb && cargo test`):
   - the receive write-back parser: every bit, the lies, and fuzzed with hostile write-backs against a simulated card that also writes out of turn;
-  - ring arithmetic: free, full, wrap, and the frame_end walk;
+  - ring arithmetic: free, full, wrap, and the frame_end walk; the stall test, including a full lap between two asks (not a stall);
   - the EEPROM checksum, with good, bad and section sums;
   - the iNVM walk: word records, skips, the end, a skip past the end, and the first record winning;
-  - the semaphore: held by firmware, SMBI stuck, and released on drop;
+  - the semaphore: held by firmware (start refused, a quick look gives up after one try), SMBI stuck, and SWSM never free at the give-back (our bit left set, then named as a driver's);
   - the MII negotiation states;
-  - the start against a simulated 82576 (QEMU's behaviour: no AUTO_RD, a 500 ms autoneg, PHY address 1);
+  - the start against a simulated 82576 (QEMU's behaviour: no AUTO_RD, a 500 ms autoneg, PHY address 1): CTRL's link bits (SLU, no forcing, no pause), GCR, the alternate address;
   - transmit: a context, then data, then DD only on EOP;
   - set_groups and the RCTL bits (no promiscuous).
 - **Boots** (`make igb-64-test`, each part a boot; QEMU `-device igb`):
   - `igb-64-net-test`: net-test.sh with NIC=igb. It runs niccheck and the stall restart; then, with the cable going nowhere, `set_link` off and on through QEMU's monitor (net says the link went down and came back, and asks DHCP again), and `service restart igb` (D3hot and back to D0).
   - `igb-64-tcp-test`: tcp-test.sh with NIC=igb. DHCP, ping, 300000 bytes there and back with matching sums, a megabyte echoed, TLS, and the rest of that test.
   - `igb-64-ipv6-test`: ipv6-test.sh with NIC=igb. SLAAC from the router's prefix and an IPv6 ping: all-nodes and solicited-node multicast through the MTA. mdns-1 is not merged, so this stands in for the mDNS check.
-  - `igb-64-iommu-test`: a q35 with VT-d and interrupt remapping, the igb as the only card. DHCP and a ping through it, and no `[iommu] refused`.
+  - `igb-64-iommu-test`: iommu64-test's q35 (VT-d, interrupt remapping, the disk on NVMe) with the igb as the only card (`NET_CARD=igb`): the driver starts and DHCP gets its answer through it - frames out of and into its DMA memory, its MSI-X messages remapped - and no DMA but edu's deliberate one refused.
   - AArch64 `aarch64-igb-test`: net-test.sh on QEMU virt's PCIe, if the driver builds there (it should: nothing in it is x86's).
   - Unchanged: netescape64, boot64, and e1000-64-tcp (e1000's path through the shared MDIC and MTA code).
 
@@ -230,3 +230,15 @@ A driver that half-works on a server board could leave the firmware's semaphore 
 - *Bugs.* The note left out steps the code does (SLU, DRV_LOAD, VME, PAYLEN on every descriptor, the ethertype rule, IXSM in "checked", the queue re-arm): written in. Releasing the semaphore without SWSM could force it: now waits for SWSM and leaves the bit set if it never comes. The I210's CFG_DONE register was wrong (0x1010, not 0x12030): fixed. The 82576's alternate address was missing: done, with a host test.
 - *Risks.* QEMU's link line would have said 10 Mb/s half (it never sets STATUS's speed): the line says the PHY's negotiation. QEMU's throttle is ~4.9K/s: said; `throttle_interval` wrapped under ~123/s: clamped. QEMU does not auto-mask on EIAM: the simulated card now does, and each vector's re-arm is tested. PHY reads while serving could stop the service for seconds: one try each. `gone_wrong` could be fooled by a TDH that moves without DD: it now looks at DD (tx_clean). 10c9 is a real server part: said, with what that means.
 - *Nits.* The GCR half of the completion timeout: done. RFCE/TFCE cleared. The master wait's length, PCSD's reason, the PSP and RXDCTL rows, the 196, the unverified second-port rule, GO_LINKD and LPLU, the I210 row, RDH/TDH "never read", FUNC_ID's use, EITR and a hostile rate, the frame lent from DMA: corrected or written in. `take_sent` capped.
+
+**Round 2** (a second independent reviewer: the round-1 fixes in the code, the note against the code, and the hostile-device round again). The hostile-device round was clean: every device value masked, bounded or only compared, every wait bounded by ticks and every walk by a count, no assert reachable from the card. Findings and what changed:
+
+- *Bugs.* The stall test compared `tx_clean`, a ring index that comes round to the same value: a healthy card sending flat out could have been restarted (1 in 256 asks) - now a count, with a test of a full lap. The program's `gone_wrong` message still spoke of TDH: reworded. Its start line misnamed the alternate address as RAR 0's: says the alternate now.
+- *Risks.* Our own bit left set was reported as "the firmware holds the PHY": `Busy`'s message now says whose it is. A quick look still took the semaphore seven times, each give-back able to wait 2 s: one hold, one try each way.
+- *Nits.* GCR after the master disable and on the 82576 only, as Linux. Tests added for the give-back path, the quick look, CTRL's link bits and GCR. Step order (checksum first), the I210 semaphore wording, the alternate address's all-zeroes rule: corrected.
+
+**Code review, round 1** (an independent reviewer over the whole change: the crate, the program, e1000's shared code, devices, init, the kernel's list, the boot scripts and the Makefile). It found e1000's behaviour unchanged, the unsafe code sound and the scripts matching what the program prints. Findings and what changed:
+
+- *Risks.* TCTL was written whole, clearing reserved bits set at reset: read and changed field by field now, tested against QEMU's reset value. A link flapping on every interrupt would have had the PHY read each time: at most once a second. The aarch64 boot runs the D3hot step on virt for the first time: kept, and the boot says whether it works there.
+- *Nits.* The 82576's receive addresses 16-23 were not cleared: every one but the first now, per family. The simulated card's GCR and TCTL are QEMU's reset values now, with a version 1 GCR case and QEMU's all-zero alternate address tested. The `energy` check added for igb; the iommu boot's copy deleted; a refused start after the rings are live quiets the card. The note's timings and the iommu boot's description corrected.
+

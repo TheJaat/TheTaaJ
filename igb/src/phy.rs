@@ -79,13 +79,33 @@ pub fn with_sync_tries<B: Bus, T>(bus: &mut B, mask: u32, most: u32, work: impl 
         put_swsm(bus);
         tries += 1;
         if tries >= most.max(1) {
-            return Err(Busy::Held(sync));
+            // Only the bits that stopped us: ours in either half.
+            return Err(Busy::Held(sync & (mask | mask << 16)));
         }
         bus.pause();
     }
     let result = work(bus);
-    let _ = release(bus, mask);
+    // A quick access gives up as quickly giving back: one SWSM wait
+    // (the design review's round 2).
+    let _ = release(bus, mask, if most <= 1 { 1 } else { RELEASE_TRIES });
     Ok(result)
+}
+
+impl core::fmt::Display for Busy {
+    /// Whose the bit is: the firmware's half (bits 31:16), or software's.
+    /// Software's set is a driver's before this one: its give-back found
+    /// SWSM never free, and left it rather than force it. A reset may
+    /// not clear it (Linux's I210 "clear the semaphore once" exists for
+    /// bits left so), in which case the card stays refused until the
+    /// power goes.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Busy::Smbi => write!(f, "SWSM.SMBI stayed taken"),
+            Busy::Swesmbi => write!(f, "SWSM.SWESMBI stayed taken"),
+            Busy::Held(sync) if sync & 0xFFFF != 0 => write!(f, "a driver before this one left its bit set in SW_FW_SYNC ({sync:#010x})"),
+            Busy::Held(sync) => write!(f, "the firmware holds it (SW_FW_SYNC {sync:#010x})"),
+        }
+    }
 }
 
 /// How many times SWSM is asked for to give a bit back, each a wait of
@@ -100,8 +120,8 @@ pub const RELEASE_TRIES: u32 = 10;
 /// holds SWSM that long is stuck anyway. The bit left set shuts this
 /// driver out of the resource (the next `with_sync` says Held), not the
 /// firmware, which sees only its own bits.
-fn release<B: Bus>(bus: &mut B, mask: u32) -> bool {
-    for _ in 0..RELEASE_TRIES {
+fn release<B: Bus>(bus: &mut B, mask: u32, tries: u32) -> bool {
+    for _ in 0..tries {
         if get_swsm(bus).is_ok() {
             let sync = bus.read(reg::SW_FW_SYNC);
             bus.write(reg::SW_FW_SYNC, sync & !mask);
@@ -222,18 +242,24 @@ impl Phy {
 
     /// The registers `Negotiation::read` needs. BMSR twice: its link bit
     /// latches low, so the second read says now.
+    /// All seven reads under one hold of the semaphore: a quick look
+    /// takes it once and gives it back once.
     pub fn registers<B: Bus>(&self, bus: &mut B) -> Result<Registers, PhyError> {
-        let control = self.read(bus, mii::MII_BMCR)?;
-        let _ = self.read(bus, mii::MII_BMSR)?;
-        let status = self.read(bus, mii::MII_BMSR)?;
-        Ok(Registers {
-            control,
-            status,
-            advertise: self.read(bus, mii::MII_ADVERTISE)?,
-            partner: self.read(bus, mii::MII_LPA)?,
-            gigabit: self.read(bus, mii::MII_CTRL1000)?,
-            gigabit_partner: self.read(bus, mii::MII_STAT1000)?,
+        let read = |bus: &mut B, register| e1000::pch::mdic_transaction(bus, ADDRESS, register, None);
+        with_sync_tries(bus, self.mask, self.tries, |bus| {
+            let control = read(bus, mii::MII_BMCR)?;
+            let _ = read(bus, mii::MII_BMSR)?;
+            Some(Registers {
+                control,
+                status: read(bus, mii::MII_BMSR)?,
+                advertise: read(bus, mii::MII_ADVERTISE)?,
+                partner: read(bus, mii::MII_LPA)?,
+                gigabit: read(bus, mii::MII_CTRL1000)?,
+                gigabit_partner: read(bus, mii::MII_STAT1000)?,
+            })
         })
+        .map_err(PhyError::Busy)?
+        .ok_or(PhyError::Mdi)
     }
 }
 

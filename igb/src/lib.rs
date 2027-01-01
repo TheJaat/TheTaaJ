@@ -221,11 +221,11 @@ impl core::fmt::Display for Refusal {
             Refusal::Dma => write!(f, "too little DMA memory, or not page-aligned"),
             Refusal::Reset => write!(f, "the card did not come out of its reset"),
             Refusal::NotCopper(mode) => write!(f, "its link is not the internal copper PHY (CTRL_EXT link mode {mode}): SerDes and SGMII are not driven"),
-            Refusal::NvmBusy(busy) => write!(f, "the firmware did not give up the NVM ({busy:?}) - not forced, not driven"),
+            Refusal::NvmBusy(busy) => write!(f, "the NVM's semaphore: {busy} - not forced, not driven"),
             Refusal::Nvm(error) => write!(f, "its NVM could not be read ({error:?})"),
             Refusal::Checksum(sum, at) => write!(f, "its NVM's checksum is wrong (words {at:#x}-{:#x} sum to {sum:#06x}, not 0xbaba) - not driven, as Linux's igb", at + nvm::CHECKSUM_WORDS - 1),
             Refusal::NoAddress => write!(f, "it has no usable Ethernet address (neither RAR 0 nor its NVM gives one)"),
-            Refusal::Phy(phy::PhyError::Busy(busy)) => write!(f, "the firmware holds the PHY ({busy:?}) - not forced, not driven"),
+            Refusal::Phy(phy::PhyError::Busy(busy)) => write!(f, "the PHY's semaphore: {busy} - not forced, not driven"),
             Refusal::Phy(phy::PhyError::Mdi) => write!(f, "its PHY does not answer on MDIO, or cannot autonegotiate"),
             Refusal::Queue(which) => write!(f, "its {which} queue would not switch on"),
         }
@@ -315,8 +315,11 @@ pub struct Card<B: Bus> {
     msix_mask: u32,
     /// The link the driver last saw.
     link: Option<Link>,
-    /// tx_clean when the ring was last found full (`stalled`).
-    stuck_clean: Option<usize>,
+    /// Descriptors given back as sent, ever (wrapping): tx_clean comes
+    /// round to the same index, a count does not (`stalled`).
+    cleaned: u64,
+    /// `cleaned` when the ring was last found full (`stalled`).
+    stuck_clean: Option<u64>,
     pub address: [u8; 6],
     pub address_from: AddressFrom,
     /// Whether the PHY was reset (false: the firmware blocks resets).
@@ -352,6 +355,7 @@ impl<B: Bus> Card<B> {
             interrupts: Interrupts::Polled,
             msix_mask: 0,
             link: None,
+            cleaned: 0,
             stuck_clean: None,
             address: [0; 6],
             address_from: AddressFrom { invm: false, nvm: None, written: false, alternate: false },
@@ -362,7 +366,12 @@ impl<B: Bus> Card<B> {
         card.take_address()?;
         card.clear_tables();
         card.start_link()?;
-        card.start_rings()?;
+        if let Err(why) = card.start_rings() {
+            // The receive ring may be live already: quiet before the
+            // refusal (the kernel also stops its bus mastering, K77).
+            card.quiesce();
+            return Err(why);
+        }
         let extended = card.bus.read(reg::CTRL_EXT);
         // The firmware told a driver has the card (Linux's
         // igb_get_hw_control); `quiesce` gives it back.
@@ -386,27 +395,34 @@ impl<B: Bus> Card<B> {
     /// Steps 2-6: master off, quiet, reset, the NVM's auto-read, copper.
     fn reset(&mut self) -> Result<(), Refusal> {
         let bus = &mut self.bus;
-        // First, as Linux's reset: PCIe completions that time out are
-        // not asked for again, and a version 1 capability's timeout set
-        // to 10 ms here (a version 2's is in PCI configuration space,
-        // DEVCTL2 - not set: see the design note).
-        let gcr = bus.read(reg::GCR);
-        let mut new = gcr & !reg::GCR_CMPL_TMOUT_RESEND;
-        if gcr & reg::GCR_CAP_VER2 == 0 && gcr & reg::GCR_CMPL_TMOUT_MASK == 0 {
-            new |= reg::GCR_CMPL_TMOUT_10MS;
-        }
-        if new != gcr {
-            bus.write(reg::GCR, new);
-        }
         bus.write(reg::IMC, u32::MAX);
         let control = bus.read(reg::CTRL);
         bus.write(reg::CTRL, control | reg::CTRL_GIO_MASTER_DISABLE);
         // Not cleared in time: on, as Linux (its reset stops the DMA).
         self.wait(MASTER_WAIT, |bus| bus.read(reg::STATUS) & reg::STATUS_GIO_MASTER_ENABLE == 0);
         let bus = &mut self.bus;
+        // The 82576's PCIe completions, after the master is off - as
+        // Linux's `igb_reset_hw_82575`, which alone does it (not the
+        // 82580's, I350's or I210's resets): requests that time out not
+        // asked for again, and a version 1 capability's timeout set to
+        // 10 ms here (a version 2's is in configuration space, DEVCTL2 -
+        // not set: see the design note).
+        if self.mac == Mac::I82576 {
+            let gcr = bus.read(reg::GCR);
+            let mut new = gcr & !reg::GCR_CMPL_TMOUT_RESEND;
+            if gcr & reg::GCR_CAP_VER2 == 0 && gcr & reg::GCR_CMPL_TMOUT_MASK == 0 {
+                new |= reg::GCR_CMPL_TMOUT_10MS;
+            }
+            if new != gcr {
+                bus.write(reg::GCR, new);
+            }
+        }
         bus.write(reg::IMC, u32::MAX);
         bus.write(reg::RCTL, 0);
-        bus.write(reg::TCTL, reg::TCTL_PSP);
+        // EN off, its other bits kept (reserved ones set by default;
+        // Linux changes only its own fields).
+        let send = bus.read(reg::TCTL) & !reg::TCTL_EN;
+        bus.write(reg::TCTL, send | reg::TCTL_PSP);
         let _ = bus.read(reg::STATUS);
         bus.pause();
         let control = bus.read(reg::CTRL);
@@ -521,7 +537,7 @@ impl<B: Bus> Card<B> {
         for word in 0..reg::MTA_WORDS {
             bus.write(reg::MTA + 4 * word, 0);
         }
-        for n in 1..reg::RAR_ENTRIES {
+        for n in 1..reg::rar_entries(self.mac) {
             bus.write(reg::ral(n), 0);
             bus.write(reg::rah(n), 0);
         }
@@ -586,7 +602,10 @@ impl<B: Bus> Card<B> {
         if !self.wait(QUEUE_WAIT, |bus| bus.read(reg::TXDCTL) & reg::XDCTL_ENABLE != 0) {
             return Err(Refusal::Queue("transmit"));
         }
-        self.bus.write(reg::TCTL, reg::TCTL_EN | reg::TCTL_PSP | reg::TCTL_CT | reg::TCTL_COLD | reg::TCTL_RTLC);
+        // Read, its own fields changed, as Linux's `igb_configure_tx`:
+        // the reserved bits the card sets at reset are kept.
+        let send = self.bus.read(reg::TCTL) & !(reg::TCTL_CT_MASK | reg::TCTL_COLD_MASK);
+        self.bus.write(reg::TCTL, send | reg::TCTL_EN | reg::TCTL_PSP | reg::TCTL_CT | reg::TCTL_COLD | reg::TCTL_RTLC);
         Ok(())
     }
 
@@ -754,7 +773,9 @@ impl<B: Bus> Card<B> {
             if !desc::tx_done(&self.dma.descriptor(layout::TX_RING + end * desc::SIZE)) {
                 break;
             }
-            self.tx_clean = (end + 1) % TX_DESCRIPTORS;
+            let next = (end + 1) % TX_DESCRIPTORS;
+            self.cleaned = self.cleaned.wrapping_add(((next + TX_DESCRIPTORS - self.tx_clean) % TX_DESCRIPTORS) as u64);
+            self.tx_clean = next;
         }
     }
 
@@ -847,7 +868,8 @@ impl<B: Bus> Card<B> {
     /// Whether the card has stopped sending (asked while the ring has
     /// been full a while - nic_service's GONE_WRONG_AFTER): full, the
     /// link up, and no frame given back as sent (DD) since it was last
-    /// asked. Not TDH: a card whose head moves while it never writes DD
+    /// asked - counted, not the ring's index, which comes round to the
+    /// same value on a card sending flat out. Not TDH: a card whose head moves while it never writes DD
     /// back has stopped sending all the same (the design review). A
     /// link that is down holds frames honestly: never called stopped.
     pub fn stalled(&mut self) -> bool {
@@ -855,8 +877,8 @@ impl<B: Bus> Card<B> {
             self.stuck_clean = None;
             return false;
         }
-        let same = self.stuck_clean == Some(self.tx_clean);
-        self.stuck_clean = Some(self.tx_clean);
+        let same = self.stuck_clean == Some(self.cleaned);
+        self.stuck_clean = Some(self.cleaned);
         same
     }
 

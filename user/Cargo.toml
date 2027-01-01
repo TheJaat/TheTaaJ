@@ -88,6 +88,8 @@ bluetooth = { path = "../bluetooth", features = ["sim"] }
 # (k218-sim-1; started only with the kernel's `wifisim` word).
 wifi = { path = "../wifi", features = ["sim"] }
 e1000 = { path = "../e1000" }
+# Intel's igb family (igb-1, K308): the igb driver's crate.
+igb = { path = "../igb" }
 rtl8168 = { path = "../rtl8168" }
 hda = { path = "../hda" }
 vsound = { path = "../vsound" }

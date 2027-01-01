@@ -1,4 +1,4 @@
-# A network card's driver: virtio's (nic), Intel's (e1000, i219) or
+# A network card's driver: virtio's (nic), Intel's (e1000, i219, igb) or
 # Realtek's (rtl8168). Not in a recovery start (K133).
 #
 # One per card (K76 step 2): a file of places, started for each card the

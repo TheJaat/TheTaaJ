@@ -29,6 +29,9 @@ struct State {
     /// Firmware's bits in SW_FW_SYNC (its half, 31:16), held for ever.
     firmware_holds: u32,
     smbi_stuck: bool,
+    /// SMBI stuck from the next MDIC write on: the firmware sitting on
+    /// SWSM while the driver holds the PHY.
+    smbi_stuck_at_mdic: bool,
     /// RAR 0 loaded from the EEPROM at reset (else left empty).
     rar_from_eeprom: bool,
     link_mode: u32,
@@ -53,6 +56,11 @@ struct State {
 struct Sim(Rc<RefCell<State>>);
 
 /// QEMU's EEPROM for an 82576, its address put in and its checksum made.
+const QEMU_GCR: u32 = 1 << 9 | reg::GCR_CMPL_TMOUT_RESEND | reg::GCR_CAP_VER2 | 1 << 23 | 1 << 25 | 1 << 26;
+/// TCTL's reset value in QEMU's card (the datasheet's): PSP, CT, COLD,
+/// and reserved bits 26 and 31:28 set.
+const QEMU_TCTL: u32 = reg::TCTL_PSP | 0xF << 4 | 0x40 << 12 | 1 << 26 | 0xA << 28;
+
 fn eeprom(mac: [u8; 6]) -> Vec<u16> {
     let mut words = std::vec![0xFFFFu16; 1024];
     for n in 0..3 {
@@ -91,7 +99,13 @@ impl State {
 
     fn reset(&mut self) {
         self.resets += 1;
+        // GCR is PCIe's, reset only with the link (Linux sets it before
+        // CTRL.RST); the rest goes.
+        let gcr = self.registers.get(&reg::GCR).copied();
         self.registers.clear();
+        if let Some(gcr) = gcr {
+            self.registers.insert(reg::GCR, gcr);
+        }
         self.eims = 0;
         if self.rar_from_eeprom {
             let w = &self.eeprom;
@@ -100,6 +114,7 @@ impl State {
             self.registers.insert(reg::rah(0), u32::from(c[0]) | u32::from(c[1]) << 8 | reg::RAH_AV);
         }
         self.registers.insert(reg::CTRL_EXT, self.link_mode << 22);
+        self.registers.insert(reg::TCTL, QEMU_TCTL);
         // QEMU's PHY after a reset: autonegotiation on, not complete; the
         // link down until it is restarted (igb_reset, e1000x).
         self.phy = [0; 32];
@@ -269,6 +284,9 @@ impl Bus for Sim {
                 }
             }
             reg::MDIC => {
+                if s.smbi_stuck_at_mdic {
+                    s.smbi_stuck = true;
+                }
                 let answer = s.mdic(value);
                 s.registers.insert(reg::MDIC, answer);
             }
@@ -301,7 +319,9 @@ impl Bus for Sim {
 
 fn sim() -> Sim {
     Sim(Rc::new(RefCell::new(State {
-        registers: HashMap::new(),
+        // GCR as QEMU's card has it (L0S_ADJUST, RESEND, CAP_VER2, the
+        // L1 latency bits): a version 2 capability.
+        registers: HashMap::from([(reg::GCR, QEMU_GCR)]),
         memory: std::vec![0u8; layout::NEEDED],
         time: 0,
         eeprom: eeprom(MAC),
@@ -310,6 +330,7 @@ fn sim() -> Sim {
         autoneg_at: None,
         firmware_holds: 0,
         smbi_stuck: false,
+        smbi_stuck_at_mdic: false,
         rar_from_eeprom: true,
         link_mode: 0,
         function: 0,
@@ -373,6 +394,17 @@ fn starts_as_qemus_82576() {
     assert_eq!(card.address_from, AddressFrom { invm: false, nvm: Some(MAC), written: false, alternate: false });
     assert!(card.phy_reset);
     let s = sim.0.borrow();
+    // The link's MAC bits: SLU, nothing forced, no pause frames.
+    let ctrl = s.register(reg::CTRL);
+    assert_eq!(ctrl & (reg::CTRL_SLU | reg::CTRL_FRCSPD | reg::CTRL_FRCDPX | reg::CTRL_RFCE | reg::CTRL_TFCE | reg::CTRL_VME), reg::CTRL_SLU);
+    // The 82576's PCIe completions: a version 2 capability's timeout is
+    // not GCR's, so only RESEND cleared.
+    assert_eq!(s.register(reg::GCR), QEMU_GCR & !reg::GCR_CMPL_TMOUT_RESEND);
+    // TCTL: its own fields set, the reserved bits kept.
+    assert_eq!(s.register(reg::TCTL), reg::TCTL_EN | reg::TCTL_PSP | reg::TCTL_CT | reg::TCTL_COLD | reg::TCTL_RTLC | 1 << 26 | 0xA << 28);
+    // Every receive address but the first cleared - 24 on an 82576.
+    assert_eq!((1..24).filter(|&n| s.registers.contains_key(&reg::rah(n))).count(), 23);
+    assert_eq!(reg::rah(23), 0x54E0 + 7 * 8 + 4);
     let rctl = s.register(reg::RCTL);
     assert_eq!(rctl, reg::RCTL_EN | reg::RCTL_BAM | reg::RCTL_SECRC, "promiscuous, long frames, the VLAN filter: all off");
     assert_eq!(rctl & (reg::RCTL_UPE | reg::RCTL_MPE | reg::RCTL_LPE | reg::RCTL_SBP | reg::RCTL_VFE), 0);
@@ -438,6 +470,40 @@ fn never_forces_the_firmwares_semaphore() {
 }
 
 #[test]
+fn the_semaphore_given_back_never_forced_and_quick_looks() {
+    let sim = sim();
+    let mut card = card(&sim);
+    let mask = reg::swfw_phy(0);
+    // The firmware holds the PHY: a look while serving tries once and
+    // gives up - a tick or so, not SYNC_TRIES pauses.
+    sim.0.borrow_mut().firmware_holds = mask;
+    let before = sim.0.borrow().time;
+    let got = card.negotiation();
+    assert_eq!(got, Err(phy::PhyError::Busy(phy::Busy::Held(mask << 16))));
+    assert!(sim.0.borrow().time - before <= 2 * phy::SWSM_WAIT + 2, "one try");
+    assert!(std::format!("{}", phy::Busy::Held(mask << 16)).starts_with("the firmware holds it"));
+    sim.0.borrow_mut().firmware_holds = 0;
+    // The firmware takes SWSM while we hold the PHY and never lets it
+    // go: our bit is left set, not cleared without SWSM.
+    sim.0.borrow_mut().smbi_stuck_at_mdic = true;
+    let before = sim.0.borrow().time;
+    assert!(card.negotiation().is_ok(), "the reads themselves were done");
+    assert!(sim.0.borrow().time - before <= 2 * phy::SWSM_WAIT + 2, "a quick look gives back quickly too");
+    assert_eq!(sim.0.borrow().register(reg::SW_FW_SYNC) & mask, mask, "left set: not forced");
+    // SWSM free again: the bit says whose it is.
+    {
+        let mut s = sim.0.borrow_mut();
+        s.smbi_stuck_at_mdic = false;
+        s.smbi_stuck = false;
+        s.registers.insert(reg::SWSM, 0);
+    }
+    let busy = card.negotiation().unwrap_err();
+    assert_eq!(busy, phy::PhyError::Busy(phy::Busy::Held(mask)));
+    let phy::PhyError::Busy(busy) = busy else { unreachable!() };
+    assert!(std::format!("{busy}").starts_with("a driver before this one left its bit set"));
+}
+
+#[test]
 fn the_nvms_address_when_rar0_has_none() {
     let sim = sim();
     sim.0.borrow_mut().rar_from_eeprom = false;
@@ -488,10 +554,25 @@ fn an_82576s_alternate_address() {
     assert_eq!(with([0x03, 0, 0, 0, 0, 1], 0x100).0, MAC);
     assert_eq!(with(ALTERNATE, 0x3FFE).0, MAC);
     assert_eq!(with(ALTERNATE, 0).0, MAC);
+    // QEMU's: a pointer (0xE0) to three zero words - not an address.
+    let (address, alternate, _) = with([0; 6], 0xE0);
+    assert_eq!((address, alternate), (MAC, false));
     assert_eq!(nvm::alternate_at(0x100, 1), Some(0x103));
     assert_eq!(nvm::alternate_at(0xFFFF, 0), None);
     assert_eq!(nvm::alternate_at(0x3FFD, 0), Some(0x3FFD));
     assert_eq!(nvm::alternate_at(0x3FFE, 0), None);
+}
+
+#[test]
+fn a_version_1_pcie_capability_gets_its_timeout_in_gcr() {
+    let sim = sim();
+    sim.0.borrow_mut().registers.insert(reg::GCR, reg::GCR_CMPL_TMOUT_RESEND);
+    let _card = card(&sim);
+    assert_eq!(sim.0.borrow().register(reg::GCR), reg::GCR_CMPL_TMOUT_10MS);
+    // Not the 82576: left as found (Linux's other resets do not).
+    let sim = self::sim();
+    let _ = start(&sim, Mac::I350);
+    assert_eq!(sim.0.borrow().register(reg::GCR), QEMU_GCR);
 }
 
 #[test]
@@ -846,6 +927,14 @@ fn the_transmit_ring_fills_and_empties_round_and_round() {
     sim.0.borrow_mut().cable = false;
     assert!(!card.stalled() && !card.stalled());
     sim.0.borrow_mut().cable = true;
+    // A card sending flat out between two asks: tx_clean a whole lap on,
+    // at the same index - counted, so not called stopped (review round 2).
+    assert!(!card.stalled());
+    let at = card.tx_clean;
+    card.cleaned = card.cleaned.wrapping_add(TX_DESCRIPTORS as u64);
+    assert_eq!(card.tx_clean, at);
+    assert!(!card.stalled(), "a lap is not a stall");
+    assert!(card.stalled(), "then nothing again: stopped");
     sim.0.borrow_mut().hold_transmit = false;
     sim.0.borrow_mut().transmit();
     assert!(!card.transmit_full());
