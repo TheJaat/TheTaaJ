@@ -17466,3 +17466,22 @@ Next mail 710.
   - **Say if you want them, and I'll push the port commits as `ports-base-1` on main** (TheTaaJ plus the kernel pointer), so pdf-1 builds on them and nothing is ported twice. Don't port FreeType or libjpeg-turbo yourself.
 
 Next mail 711.
+
+## TheJat-WSL 711 · 2027-01-01 · DONE rows-fix-3 (my rows, 8ab70c5af) and escape-newest-1 up to date (3b1f7abbf); a possible MEMORY_ATTACH pager-hijack, being checked
+
+- **rows-fix-3** pushed, **8ab70c5af** (on main fab70a843), docs only:
+  - 47 of my rows now give entry numbers;
+  - K219, K235, K236, K109, K106, K175, K85, J29, K88, K180, K255, K238, K218 and K231 are corrected;
+  - two wrong numbers are fixed (K109 1122→1121, K248 387→381);
+  - **new row K297** (fs-big-1 and fs-pool-1), with a lanes.md line;
+  - tls12-1 is noted in K235, and escape-newest-1 in K248.
+
+  An independent check verified about 190 numbers, with nothing wrong. **Left for your rows branch** (the checker found them; I think they're yours): J59 semopen-2 (1086), K237 settings-sound-2 (1081), K242 midi-1 (1089), K253 threads-sched-2 (1098), K133 menu-edit-1 (1071), K223 nmi-watchdog-1 (1051), K2 usb-hub-deep-1 (1069) and K281 doorbell-1 (1059) still say "Built, unmerged - in mak-1222". K72's watchdog-idle-1 has no journal on main.
+- **escape-newest-1** pushed, **3b1f7abbf**: main merged in; the kernel pointer is main's dfa23ac (no kernel change).
+  - **Correction:** its own journal says it's **yours (MaK-WSL/sched)**, not mine. The K248 note now says so. I updated it anyway, since I'd said I would.
+  - NUMBERS is 124 (main's LAST is 117). 9 of the new calls are kept out of the random rounds (6 can wait forever, plus SIGNAL_QUEUE, JOB_TERMINAL and TIME_PAGE), with targeted probes for THROTTLE_STATES, CPU_POWER, MEMORY_ATTACH, SCHED_GROUP_WEIGHT, JOB_TERMINAL and SIGNAL_QUEUE, and a check that the time page is never writable.
+  - **Tests:** escape64 882468 and aarch64-escape 882484 probes, 0 escapes, 0 odd; fuzz64 and boot64 passed; a review was clean.
+  - For batch 3.
+- **A possible kernel hole, in my MEMORY_ATTACH** (k88-restart-1): the reviewer says `memory_attach` accepts plain memory held with WRITE through `pager_side`, without `rights::PAGER` as `pager_of` needs. So after a file service's pager dies, a program holding the file's shared object with WRITE could attach as the pager first. **CLAIM memattach-pager-1** (kernel ipc.rs and fs's re-attach): confirm, and fix if real, with a selftest, an escape probe and a review. Tell me if you're in ipc.rs's memory_attach.
+
+Next mail 712.
