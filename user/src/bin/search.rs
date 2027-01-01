@@ -56,7 +56,7 @@ const SHOWN_MAX: usize = 200;
 /// window server (the display's message, and its value) - the settings
 /// window's rows (settings.rs, another lane's) and the shell's `display`
 /// commands, as words.
-const SETTINGS: [(&str, u8, u8); 25] = [
+const SETTINGS: [(&str, u8, u8); 49] = [
     ("pointer speed 0", abi::display::ACCEL, 0),
     ("pointer speed 1", abi::display::ACCEL, 1),
     ("pointer speed 2", abi::display::ACCEL, 2),
@@ -76,16 +76,50 @@ const SETTINGS: [(&str, u8, u8); 25] = [
     ("keyboard uk", abi::display::LAYOUT, 4),
     ("keyboard es", abi::display::LAYOUT, 5),
     ("keyboard it", abi::display::LAYOUT, 6),
+    // layouts-2's (K234), the same way.
+    ("keyboard colemak", abi::display::LAYOUT, 7),
+    ("keyboard se", abi::display::LAYOUT, 8),
+    ("keyboard fi", abi::display::LAYOUT, 9),
+    ("keyboard pt", abi::display::LAYOUT, 10),
+    ("keyboard ch", abi::display::LAYOUT, 11),
+    ("keyboard ru", abi::display::LAYOUT, 12),
+    // k234-scripts-1's (K234), the same way.
+    ("keyboard gr", abi::display::LAYOUT, 13),
+    ("keyboard ua", abi::display::LAYOUT, 14),
+    // k234-ime-2's (K234).
+    ("keyboard bg", abi::display::LAYOUT, 15),
+    ("keyboard rs", abi::display::LAYOUT, 16),
     ("screen reader off", abi::display::READER, 0),
     ("screen reader on", abi::display::READER, 1),
     ("theme dark", abi::display::THEME, 0),
     ("theme light", abi::display::THEME, 1),
+    // Subpixel text (K231, m8-small-1).
+    ("text grey", abi::display::SUBPIXEL, 0),
+    ("text rgb", abi::display::SUBPIXEL, 1),
+    ("text bgr", abi::display::SUBPIXEL, 2),
     ("monitors 1", abi::display::MONITORS, 1),
     ("monitors 2", abi::display::MONITORS, 2),
     ("monitors 3", abi::display::MONITORS, 3),
     // The windows' animations (K231) off, or on again.
     ("reduce motion on", abi::display::REDUCE_MOTION, 1),
     ("reduce motion off", abi::display::REDUCE_MOTION, 0),
+    // Sticky keys and slow keys (K127, access-keys-1); slow keys on is
+    // X's default delay, 300 ms (30 ticks).
+    ("sticky keys on", abi::display::STICKY_KEYS, 1),
+    ("sticky keys off", abi::display::STICKY_KEYS, 0),
+    ("slow keys on", abi::display::SLOW_KEYS, input::access::SLOW_DEFAULT as u8),
+    ("slow keys off", abi::display::SLOW_KEYS, 0),
+    // Bounce keys and mouse keys (K127, bounce-mouse-keys-1); bounce keys on is
+    // X's default delay, 300 ms.
+    ("bounce keys on", abi::display::BOUNCE_KEYS, input::access::BOUNCE_DEFAULT as u8),
+    ("bounce keys off", abi::display::BOUNCE_KEYS, 0),
+    ("mouse keys on", abi::display::MOUSE_KEYS, 1),
+    ("mouse keys off", abi::display::MOUSE_KEYS, 0),
+    // Mouse keys' speed (K127, m8-small-1): slower and faster than X's,
+    // and X's again.
+    ("mouse keys slowest", abi::display::MOUSE_KEYS_SPEED, 0),
+    ("mouse keys normal speed", abi::display::MOUSE_KEYS_SPEED, 2),
+    ("mouse keys fastest", abi::display::MOUSE_KEYS_SPEED, 4),
 ];
 
 macro_rules! log {
@@ -328,7 +362,7 @@ fn main() -> i64 {
             }
             AppEvent::Gone => return 2,
             AppEvent::Theme => search.show(),
-            AppEvent::Copy | AppEvent::Focus(_) | AppEvent::Chosen { .. } => {}
+            AppEvent::Copy | AppEvent::Focus(_) | AppEvent::Chosen { .. } | AppEvent::Dropped { .. } => {}
         }
     }
 }

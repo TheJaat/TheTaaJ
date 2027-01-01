@@ -1,6 +1,6 @@
 /*
  * mldsa_config.h - mldsa-native's configuration for TheTaaJ (mldsa-2),
- * in place of its own mldsa_native_config.h (build.rs passes
+ * in place of its own mldsa_native_config.h (crypto-c.sh passes
  * -DMLD_CONFIG_FILE). Options not set here keep mldsa-native's defaults:
  * among them, everything on the stack (68 KiB at most for a signature;
  * TheTaaJ's programs get 8 MiB unless they ask) and wiped there before
@@ -13,7 +13,7 @@
 #define MLD_CONFIG_PARAMETER_SET 65
 
 /* Its functions are taaj_mldsa_keypair and so on - or, in the build
- * for AVX2 (pq-avx2-1: build.rs compiles x86_64's twice, the second with
+ * for AVX2 (pq-avx2-1: crypto-c.sh compiles x86_64's twice, the second with
  * -mavx2 -DTAAJ_PQ_AVX2), taaj_mldsa_avx2_keypair and so on, so the two
  * link side by side and crypto::audited picks one at run time. */
 #if defined(TAAJ_PQ_AVX2)

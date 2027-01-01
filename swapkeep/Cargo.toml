@@ -1,0 +1,8 @@
+[package]
+name = "swapkeep"
+version = "0.1.0"
+edition = "2021"
+description = "swapd's bookkeeping for giving pages back to their objects when the disk will not take them (K288)"
+publish = false
+
+[dependencies]

@@ -1,7 +1,8 @@
 # USB speakers (K240): handed over by usb, the bus driver, with the
 # sound buffer. The audio service's sound, made the speaker's rate and
-# format, goes to it in isochronous packets - the mixer's card when
-# there is no HD Audio card (init gives it usbaudio.card).
+# format, goes to it in isochronous packets - one of the mixer's cards,
+# "usbaudio" (init gives the mixer usbaudio.card's other end; K240,
+# k240-switch-1: chosen with `sound`).
 when usb
 grant usbaudio.link send receive
 grant usbaudio.card receive

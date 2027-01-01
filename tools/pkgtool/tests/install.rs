@@ -5,7 +5,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn pkgtool(dir: &Path, arguments: &[&str]) -> (bool, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_pkgtool")).args(arguments).current_dir(dir).output().unwrap();
+    pkgtool_in(dir, arguments, &[])
+}
+
+/// pkgtool with the reproducible mode's variables as given (repro-2):
+/// never inherited from the shell that runs the tests, so that the other
+/// tests see the ordinary mode wherever they are run.
+fn pkgtool_in(dir: &Path, arguments: &[&str], variables: &[(&str, &str)]) -> (bool, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pkgtool"));
+    command.args(arguments).current_dir(dir).env_remove("TAAJ_REPRODUCIBLE").env_remove("SOURCE_DATE_EPOCH");
+    command.envs(variables.iter().copied());
+    let output = command.output().unwrap();
     let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
     said.push_str(&String::from_utf8_lossy(&output.stderr));
     (output.status.success(), said)
@@ -70,6 +80,11 @@ fn packed_installed_upgraded_and_refused() {
     assert_eq!(get(&dir, "share/alpha/hello.txt").unwrap(), b"hello\n");
     let record = String::from_utf8(get(&dir, "var/packages/alpha").unwrap()).unwrap();
     assert!(record.starts_with("package alpha\nversion 1.0.0\n") && record.contains("\nfile bin/alpha\n") && record.ends_with("manifest\nuses net\n"), "{record}");
+    // As TheTaaJ's `pkg system update` reads and writes records (J100's
+    // updater, pkg::system::Record): the same bytes back.
+    let read = pkg::system::Record::parse(&record).unwrap();
+    assert_eq!(read.text(), record);
+    assert_eq!(read.owned().collect::<Vec<_>>(), ["share/alpha/hello.txt", "bin/alpha", "bin/a"]);
 
     // Upgraded: what the new version has not, gone.
     ok(&dir, &["pack", "a2.pkg", "--key", "k.seed", "--name", "alpha", "--version", "1.1.0", "--file", "bin/alpha=v2.txt:755"]);
@@ -234,4 +249,158 @@ fn a_repository_index() {
     refused(&dir, &["repo", "r", "--key", "k.seed", "--name", "test", "--trust", "other.pub"], "not trusted");
     refused(&dir, &["repo", "r", "--key", "k.seed", "--name", "Test"], "a repository's name");
     refused(&dir, &["repo", "r", "--key", "k.seed", "--name", "test", "--expires", "0"], "days, 1 to 3650");
+}
+
+/// The reproducible mode (repro-2): with TAAJ_REPRODUCIBLE=1 and a
+/// SOURCE_DATE_EPOCH, one input gives one package, one signed list and
+/// one index, byte for byte, under a hybrid key - ML-DSA signing with
+/// FIPS 204's deterministic variant - and what it signs still checks.
+/// Without the mode a hybrid key's signatures differ each time (hedged),
+/// and Ed25519 alone is the same bytes either way.
+#[test]
+fn the_reproducible_mode_signs_the_same_bytes() {
+    let dir = scratch("reproducible");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::write(dir.join("bin/one"), "\x7fELF one").unwrap();
+    ok(&dir, &["key", "k"]);
+    ok(&dir, &["key", "classic", "--classic"]);
+    let mode = [("TAAJ_REPRODUCIBLE", "1"), ("SOURCE_DATE_EPOCH", "1797811496")];
+    let made = |variables: &[(&str, &str)], key: &str, out: &str| {
+        let (done, said) = pkgtool_in(&dir, &["pack", out, "--key", key, "--name", "one", "--version", "1.0.0", "--file", "bin/one=bin/one:755"], variables);
+        assert!(done, "{said}");
+        std::fs::read(dir.join(out)).unwrap()
+    };
+    // A package.
+    let (first, second) = (made(&mode, "k.seed", "a.pkg"), made(&mode, "k.seed", "b.pkg"));
+    assert_eq!(first, second, "the same package twice in the mode");
+    assert!(ok(&dir, &["show", "a.pkg", "--trust", "k.pub", "--policy", "hybrid"]).contains("hybrid: Ed25519 and ML-DSA-65"));
+    let (first, second) = (made(&[], "k.seed", "c.pkg"), made(&[], "k.seed", "d.pkg"));
+    assert_ne!(first, second, "hedged ML-DSA: two signatures of one package differ");
+    assert_eq!(made(&[], "classic.seed", "e.pkg"), made(&[], "classic.seed", "f.pkg"), "Ed25519 is deterministic in either mode");
+    // The programs' packages, as the disks are made.
+    for out in ["p1", "p2"] {
+        let (done, said) = pkgtool_in(&dir, &["programs", out, "--key", "k.seed", "--version", "0.1.0", "--bin", "bin", "one"], &mode);
+        assert!(done, "{said}");
+    }
+    assert_eq!(std::fs::read(dir.join("p1/one.pkg")).unwrap(), std::fs::read(dir.join("p2/one.pkg")).unwrap());
+    // The signed list of programs (K106), the disk's bin/signed.
+    for out in ["s1", "s2"] {
+        let (done, said) = pkgtool_in(&dir, &["sign-bin", out, "--key", "k.seed", "bin/one"], &mode);
+        assert!(done, "{said}");
+    }
+    let list = std::fs::read(dir.join("s1")).unwrap();
+    assert_eq!(list, std::fs::read(dir.join("s2")).unwrap());
+    let key = pkg::PublicKey::from_bytes(&std::fs::read(dir.join("k.pub")).unwrap()).unwrap();
+    assert!(pkg::programs::open::<crypto::Audited>(&list, std::slice::from_ref(&key), pkg::Policy::RequireHybrid).is_ok(), "the deterministic list checks");
+    // A repository's index: its time is SOURCE_DATE_EPOCH's, not the clock's.
+    for r in ["r1", "r2"] {
+        std::fs::create_dir_all(dir.join(r)).unwrap();
+        std::fs::copy(dir.join("a.pkg"), dir.join(r).join("one-1.0.0.pkg")).unwrap();
+        let (done, said) = pkgtool_in(&dir, &["repo", r, "--key", "k.seed", "--name", "test"], &mode);
+        assert!(done && said.contains(&format!("expires {}", 1_797_811_496 + 7 * 86400)), "{said}");
+    }
+    assert_eq!(std::fs::read(dir.join("r1/index")).unwrap(), std::fs::read(dir.join("r2/index")).unwrap());
+    // The mode without a time, or a mistyped one, is refused.
+    let refused_in = |variables: &[(&str, &str)], why: &str| {
+        let (done, said) = pkgtool_in(&dir, &["sign-bin", "s3", "--key", "k.seed", "bin/one"], variables);
+        assert!(!done && said.contains(why), "{variables:?} should say {why:?}: {said}");
+    };
+    refused_in(&[("TAAJ_REPRODUCIBLE", "1")], "needs SOURCE_DATE_EPOCH");
+    refused_in(&[("TAAJ_REPRODUCIBLE", "1"), ("SOURCE_DATE_EPOCH", "soon")], "is not a time");
+    refused_in(&[("TAAJ_REPRODUCIBLE", "yes")], "1 for the reproducible mode");
+    assert!(!dir.join("s3").exists());
+}
+
+#[test]
+fn a_release_root_certifies_an_intermediate_and_revokes_it() {
+    let dir = scratch("release");
+    ok(&dir, &["key", "root"]);
+    ok(&dir, &["key", "line"]);
+    ok(&dir, &["key", "other"]);
+    ok(&dir, &["key", "dev"]);
+    let said = ok(&dir, &["certify", "line.cert", "--key", "root.seed", "--line", "2027.1", "line.pub"]);
+    assert!(said.contains("certified for 2027.1"), "{said}");
+    refused(&dir, &["certify", "self.cert", "--key", "root.seed", "--line", "2027.1", "root.pub"], "does not certify itself");
+    refused(&dir, &["certify", "bad.cert", "--key", "root.seed", "--line", "Not-A-Line", "line.pub"], "--line Not-A-Line");
+    refused(&dir, &["certify", "bad.cert", "--key", "root.seed", "line.pub"], "--line is needed");
+    refused(&dir, &["certify", "bad.cert", "--key", "root.pub", "--line", "x", "line.pub"], "is not a private key");
+    assert!(!dir.join("bad.cert").exists() && !dir.join("self.cert").exists());
+
+    // The intermediate is trusted through the root; the root itself is not.
+    let id = |name: &str| {
+        let bytes = std::fs::read(dir.join(format!("{name}.pub"))).unwrap();
+        let key = pkg::PublicKey::from_bytes(&bytes).unwrap();
+        key.id::<crypto::Audited>().iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let said = ok(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--policy", "hybrid"]);
+    assert_eq!(said, format!("trusted {}\n", id("line")));
+    let said = ok(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--trust", "dev.pub"]);
+    assert_eq!(said, format!("trusted {}\ntrusted {}\n", id("dev"), id("line")));
+    refused(&dir, &["trusted", "--root", "other.pub", "--cert", "line.cert"], "line.cert not taken: signed by a key not trusted");
+    ok(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--expect", "line.pub"]);
+    refused(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--expect", "other.pub"], "other.pub is not one of the keys trusted");
+    refused(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--expect", "root.pub"], "root.pub is not one of the keys trusted");
+
+    // A package signed by the intermediate installs where the machine
+    // trusts the intermediate's key; one signed by the root does not.
+    std::fs::write(dir.join("hello"), "hello\n").unwrap();
+    ok(&dir, &["pack", "a.pkg", "--key", "line.seed", "--name", "alpha", "--version", "1.0.0", "--file", "bin/alpha=hello:755"]);
+    image(&dir);
+    ok(&dir, &["install", "img", "--trust", "line.pub", "a.pkg"]);
+
+    // Revoked: the certificate is no longer taken, the development key stays.
+    let said = ok(&dir, &["revoke", "revoked", "--key", "root.seed", "line.pub"]);
+    assert!(said.contains("1 key revoked"), "{said}");
+    let said = ok(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--revoked", "revoked", "--trust", "dev.pub"]);
+    assert_eq!(said, format!("line.cert not taken: its key is revoked\ntrusted {}\n", id("dev")));
+    // A list signed by the intermediate, not a root: no certified key at all.
+    ok(&dir, &["revoke", "by-line", "--key", "line.seed"]);
+    let said = ok(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--revoked", "by-line", "--trust", "dev.pub"]);
+    assert!(said.starts_with("revoked list not taken (signed by a key not trusted)"), "{said}");
+    assert!(said.ends_with(&format!("trusted {}\n", id("dev"))), "{said}");
+    // An empty list by the root revokes nothing.
+    ok(&dir, &["revoke", "empty", "--key", "root.seed"]);
+    assert_eq!(ok(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--revoked", "empty"]), format!("trusted {}\n", id("line")));
+}
+
+/// A kept run disk (J100): its programs were put by make, files of no
+/// package's. --adopt takes those over where a package has the file,
+/// and nothing else: another package's file, a file where a package has
+/// a directory, and files no package names are left as they were.
+#[test]
+fn a_kept_disk_s_put_programs_are_taken_over_by_their_packages() {
+    let dir = scratch("adopt");
+    std::fs::write(dir.join("old"), "the program make put\n").unwrap();
+    std::fs::write(dir.join("new"), "the program, packaged\n").unwrap();
+    std::fs::write(dir.join("mine"), "a user's own\n").unwrap();
+    ok(&dir, &["key", "k"]);
+    image(&dir);
+    {
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("img")).unwrap();
+        let (device, _) = tfstool::device::FileDevice::find(file).unwrap();
+        let mut volume = taajfs::volume::Volume::mount(device).unwrap();
+        volume.make_directory("bin").unwrap();
+        volume.put("bin/ls", &std::fs::read(dir.join("old")).unwrap()).unwrap();
+        volume.put("bin/mine", &std::fs::read(dir.join("mine")).unwrap()).unwrap();
+        volume.put("share", b"a file where a package has a directory").unwrap();
+    }
+    ok(&dir, &["pack", "ls.pkg", "--key", "k.seed", "--name", "ls", "--version", "0.1.0", "--file", "bin/ls=new:755"]);
+    // Without --adopt, refused as before; nothing written.
+    refused(&dir, &["install", "img", "--trust", "k.pub", "ls.pkg"], "bin/ls is there already, and is no package's");
+    assert_eq!(get(&dir, "bin/ls").unwrap(), b"the program make put\n");
+    // --adopt, anywhere among the words.
+    let said = ok(&dir, &["install", "img", "--adopt", "--trust", "k.pub", "ls.pkg"]);
+    assert!(said.contains("1 file of no package's taken over: bin/ls"), "{said}");
+    assert_eq!(get(&dir, "bin/ls").unwrap(), b"the program, packaged\n");
+    assert_eq!(get(&dir, "bin/mine").unwrap(), b"a user's own\n", "a file no package names is left");
+    assert_eq!(ok(&dir, &["installed", "img"]), "ls 0.1.0\n");
+    // The next run: its own package's now, replaced with no word of taking over.
+    let said = ok(&dir, &["install", "img", "--trust", "k.pub", "--adopt", "ls.pkg"]);
+    assert!(!said.contains("taken over"), "{said}");
+    // Never another package's file, nor a file where a package has a directory.
+    ok(&dir, &["pack", "other.pkg", "--key", "k.seed", "--name", "other", "--version", "0.1.0", "--file", "bin/ls=old:755"]);
+    refused(&dir, &["install", "img", "--trust", "k.pub", "--adopt", "other.pkg"], "bin/ls is ls's, not other's");
+    ok(&dir, &["pack", "dir.pkg", "--key", "k.seed", "--name", "dirs", "--version", "0.1.0", "--file", "share/x=new"]);
+    refused(&dir, &["install", "img", "--trust", "k.pub", "--adopt", "dir.pkg"], "share is a file there; dirs has a directory");
+    assert_eq!(get(&dir, "bin/ls").unwrap(), b"the program, packaged\n");
 }

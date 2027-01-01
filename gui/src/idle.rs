@@ -129,6 +129,47 @@ pub enum Refused {
     NotMinutes,
     /// Over MOST_MINUTES.
     TooLong,
+    /// A word after the minutes that is not `lock` (lock-blank-1).
+    NotLock,
+}
+
+/// What the setting says (lock-blank-1): the minutes, and whether the
+/// screen locks as it goes off - "10", or "10 lock". Locking needs the
+/// lock's passphrase chosen already (Ctrl+Alt+L, K125): going off never
+/// asks for one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Off {
+    pub minutes: u8,
+    pub lock: bool,
+}
+
+impl Off {
+    /// The value kept for it: "10" or "10 lock".
+    pub fn value(&self) -> alloc::string::String {
+        if self.lock { alloc::format!("{} lock", self.minutes) } else { alloc::format!("{}", self.minutes) }
+    }
+}
+
+/// A kept value: the minutes, then `lock` or nothing, a space between.
+pub fn read(value: &str) -> Result<Off, Refused> {
+    let value = value.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\r' || c == '\n');
+    let (minutes, rest) = match value.split_once(' ') {
+        Some((minutes, rest)) => (minutes, Some(rest.trim_start_matches(' '))),
+        None => (value, None),
+    };
+    let minutes = read_minutes(minutes)?;
+    match rest {
+        None => Ok(Off { minutes, lock: false }),
+        Some("lock") => Ok(Off { minutes, lock: true }),
+        Some(_) => Err(Refused::NotLock),
+    }
+}
+
+/// A watched change's `name=value`, read as `read` does - None for
+/// another setting.
+pub fn changed(text: &str) -> Option<Result<Off, Refused>> {
+    let (name, value) = text.split_once('=')?;
+    (name == SETTING).then(|| read(value))
 }
 
 /// A kept value: its minutes. Spaces and a line's end around it are
@@ -142,16 +183,27 @@ pub fn read_minutes(value: &str) -> Result<u8, Refused> {
     u8::try_from(minutes).ok().filter(|m| *m <= MOST_MINUTES).ok_or(Refused::TooLong)
 }
 
-/// A watched change's `name=value`: the minutes read, if it is this
-/// setting - None for another (a watch is by prefix).
-pub fn changed_minutes(text: &str) -> Option<Result<u8, Refused>> {
-    let (name, value) = text.split_once('=')?;
-    (name == SETTING).then(|| read_minutes(value))
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_setting_says_the_minutes_and_whether_to_lock() {
+        assert_eq!(read("10"), Ok(Off { minutes: 10, lock: false }));
+        assert_eq!(read(" 5 lock\n"), Ok(Off { minutes: 5, lock: true }));
+        assert_eq!(read("5  lock"), Ok(Off { minutes: 5, lock: true }), "spaces between allowed");
+        assert_eq!(read("0 lock"), Ok(Off { minutes: 0, lock: true }), "never off: never locked by it either");
+        assert_eq!(read("5 Lock"), Err(Refused::NotLock));
+        assert_eq!(read("5 lock now"), Err(Refused::NotLock));
+        assert_eq!(read("lock"), Err(Refused::NotMinutes));
+        assert_eq!(read("300 lock"), Err(Refused::TooLong));
+        assert_eq!(changed("desktop.screen-off=3 lock"), Some(Ok(Off { minutes: 3, lock: true })));
+        assert_eq!(changed("desktop.theme=dark"), None);
+        for off in [Off { minutes: 7, lock: true }, Off { minutes: 240, lock: false }] {
+            assert_eq!(read(&off.value()), Ok(off), "kept as it is read");
+        }
+    }
 
     const MINUTE: u64 = 6000;
 
@@ -226,9 +278,9 @@ mod tests {
         for bad in ["", " ", "-1", "+5", "1.5", "5m", "ten", "0x10", "1000", "00010", "\u{1b}[2J5", "5\0", "\u{feff}5", "1 0"] {
             assert_eq!(read_minutes(bad), Err(Refused::NotMinutes), "{bad:?}");
         }
-        assert_eq!(changed_minutes("desktop.screen-off=3"), Some(Ok(3)));
-        assert_eq!(changed_minutes("desktop.screen-off-x=3"), None, "another setting under the prefix");
-        assert_eq!(changed_minutes("desktop.reduce-motion=on"), None);
+        assert_eq!(changed("desktop.screen-off=3"), Some(Ok(Off { minutes: 3, lock: false })));
+        assert_eq!(changed("desktop.screen-off-x=3"), None, "another setting under the prefix");
+        assert_eq!(changed("desktop.reduce-motion=on"), None);
         assert!(!SETTING.is_empty() && SETTING.len() <= 64 && SETTING.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')), "settingsd's rule for a name");
     }
 }

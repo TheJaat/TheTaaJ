@@ -26,8 +26,8 @@ pub trait Suite {
     fn sha512(data: &[u8]) -> [u8; 64];
     /// Output 1 to 64 bytes, key at most 64.
     fn blake2b(out: &mut [u8], key: &[u8], data: &[u8]) -> Result<(), Error>;
-    /// Output 1 to 32 bytes, key at most 32. Audited: Unsupported -
-    /// neither library has BLAKE2s.
+    /// Output 1 to 32 bytes, key at most 32. Audited: HACL*'s (k180-2),
+    /// which refuses more than 4 GiB of data (its lengths are 32-bit).
     fn blake2s(out: &mut [u8], key: &[u8], data: &[u8]) -> Result<(), Error>;
     fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32];
     fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64];

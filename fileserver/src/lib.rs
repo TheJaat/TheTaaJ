@@ -11,7 +11,8 @@
 //!   - two stores: `RamStore`, files in memory that vanish with the
 //!     service, and `DiskStore`, a TaajFS volume on a block device,
 //!     where every change is committed - copy-on-write - before the
-//!     reply goes out.
+//!     reply goes out, but plain writes, which the service holds for a
+//!     commit of their own within 50 ms (`writeback`, write-batch-1).
 //!
 //! The service itself (user/src/bin/fs.rs) only moves messages between
 //! a channel and `serve`.
@@ -29,6 +30,7 @@
 
 extern crate alloc;
 
+pub mod changes;
 pub mod dev;
 pub mod disk;
 pub mod exfat;
@@ -37,21 +39,29 @@ pub mod ext4;
 mod long_names;
 pub mod ntfs;
 pub mod fat;
+pub mod here;
+pub mod held;
 pub mod live;
 pub mod locks;
 pub mod mapcache;
+pub mod shared;
+pub mod shm;
+pub mod sockets;
 pub mod mounts;
 pub mod nodes;
 pub mod packages;
+pub mod pagerhold;
 pub mod path;
 pub mod power;
 pub mod proc;
 pub mod lost;
 pub mod view;
 pub mod ram;
+pub mod rings;
 pub mod save;
 pub mod unlock;
 pub mod watch;
+pub mod writeback;
 
 pub use dev::DevStore;
 pub use disk::DiskStore;
@@ -84,7 +94,11 @@ pub mod protocol {
     pub const MESSAGE_MAX: usize = abi::MESSAGE_MAX as usize;
 
     /// The protocol's version (idl/files.idl): what VERSION is answered.
-    pub const VERSION: u16 = 2;
+    /// 3 (k264-3): STAT's answer says which file it is (`file`), LIST
+    /// may say it of each entry (`LIST_IDS`), OPEN takes NOFOLLOW and
+    /// answers IsLink. Each is an addition a version 2 client never asks
+    /// for or reads past, so it is served as before.
+    pub const VERSION: u16 = 3;
     /// VERSION (op 0, every protocol's - K153): the client's version, a
     /// u16, in `number`; answered with the service's, the same way.
     pub const VERSION_OP: u8 = 0;
@@ -101,8 +115,15 @@ pub mod protocol {
     /// What is in the directory the path names ("" is the root), from
     /// the `number`th entry on: payload is entries of
     /// [name length: u8] [name] [kind: u8] [size: u64 LE], as many as
-    /// fit. An empty payload means there are no more.
+    /// fit. An empty payload means there are no more. With `data`
+    /// LIST_IDS (version 3) each entry is followed by the file it names
+    /// (u64 LE, as STAT's `file`), and the payload starts with a 0 byte -
+    /// no name is empty, so the client tells the two layouts apart, and
+    /// a service that does not know LIST_IDS (it ignores LIST's data)
+    /// is read as before.
     pub const LIST: u8 = LONG + 1;
+    /// LIST's `data`, one byte: each entry's file too.
+    pub const LIST_IDS: u8 = 1;
     /// Up to READ_MAX bytes from `number` (an offset). Fewer than asked
     /// for means the end of the file.
     pub const READ: u8 = LONG + 2;
@@ -121,6 +142,14 @@ pub mod protocol {
     /// began (TaajFS version 6), the memory store). 25 bytes in all; an
     /// older service sends the first 17.
     pub const STAT: u8 = LONG + 6;
+    /// STAT's number for an fsync, or msync(MS_SYNC), of an open file
+    /// (j79-shared-1): answered DiskError, unserved, if a page of a
+    /// shared mapping of the file could not be written to it since the
+    /// last one asked - Linux's write-back error, told once. A service
+    /// that knows none answers it as any STAT (2 is not STAT_FOLLOW: a
+    /// link the name ends in is not followed - an open file's own
+    /// channel names nothing).
+    pub const STAT_SYNC: u64 = 2;
     /// A test of what happens when the service stops answering: it
     /// answers this, then does nothing for `number` ticks (at most
     /// STALL_MAX). Only for clients that may change files - they can
@@ -192,7 +221,14 @@ pub mod protocol {
     pub const OPEN: u8 = LONG + 16;
     /// What OPEN's `number` may say.
     pub mod open {
-        /// To read. Every open allows that; the flag is for clarity.
+        /// To read. An open without WRITE reads whether or not it says
+        /// so. A file opened with WRITE and without READ is written only
+        /// (k275-chooser-1): its channel refuses what would give the
+        /// file's bytes - READ, READ_INTO, READ_INTO_AT, MAP, STREAM_IN -
+        /// with NotPermitted, and an OPEN on it that would read, as C's
+        /// O_WRONLY; STAT and the attributes are still answered, as
+        /// fstat and fgetxattr are on O_WRONLY. (A directory is always
+        /// read.)
         pub const READ: u64 = 1;
         /// To change: a file's bytes, or what is in a directory. Refused
         /// on a channel that is for reading only.
@@ -213,8 +249,90 @@ pub mod protocol {
         /// paths in etc/private not there (K108, `view`). With WRITE the
         /// channel changes files in the home; without, it only reads.
         pub const VIEW: u64 = 64;
+        /// A symbolic link as the last name is not followed: the open is
+        /// refused IsLink (C's O_NOFOLLOW, ELOOP), in the same request
+        /// that would open what is there - so no link can be put there
+        /// between a look and the open (k264-3). Links on the way to it
+        /// are followed, as without it. A version 2 service refuses the
+        /// flag (BadRequest): the client may then look first itself.
+        pub const NOFOLLOW: u64 = 128;
         /// Every flag there is; others are a bad request.
-        pub const ALL: u64 = READ | WRITE | DIRECTORY | CREATE | EXCLUSIVE | TRUNCATE | VIEW;
+        pub const ALL: u64 = READ | WRITE | DIRECTORY | CREATE | EXCLUSIVE | TRUNCATE | VIEW | NOFOLLOW;
+        /// The client will ask the opened channel some requests marked
+        /// `protocol::HERE`, to be answered on that channel itself
+        /// (j115-13). Not about what is opened, so not in ALL: only the
+        /// request loop that answers in place (user/src/bin/common/
+        /// serve.rs) takes it off before the open is served
+        /// (`take_open_here`). Anything else that serves OPEN refuses it
+        /// (BadRequest) - as every service from before does - and so a
+        /// client learns, from the open itself, whether the service may
+        /// be asked that way.
+        pub const HERE: u64 = 256;
+        /// With the name "" and no other flag but HERE (j115-13): a
+        /// second channel to the directory the request came on, the
+        /// same in every way - its path, what it allows, the user's view
+        /// it sees through - so the client can ask path requests on a
+        /// channel of its own, answered in place, as it would ask them
+        /// on this one (`Nodes::twin`). Not in ALL: only the request loop
+        /// that answers in place takes it, anything else refuses it
+        /// (BadRequest) and the client goes on asking here.
+        pub const TWIN: u64 = 512;
+        /// With TWIN (unix-named-2's fourth review): the twin is for a
+        /// program's named sockets' requests (SOCK_BIND, SOCK_CONNECT),
+        /// which have no other channel to go on - the root's own would
+        /// count them against every root holder. Not a saving of time,
+        /// so not held to TWIN's three quarters of the open-files table:
+        /// refused Busy only where an open is, at OPEN_MAX. Not in ALL.
+        pub const SOCKETS: u64 = 1024;
+    }
+
+    /// A request's first byte with this bit set (j115-13): answer it on
+    /// the channel it came on, not on an answer channel it carries - it
+    /// carries none, its handles are the request's own (OPEN's node, a
+    /// READ_INTO's memory). No op reaches 128, so the bit is never part
+    /// of one. A service takes such a request only on an open file's or
+    /// directory's channel - one client's, made by the client for the
+    /// OPEN - never on a channel many share, where the answer would go
+    /// to whoever receives next; and a client sends one only on a
+    /// channel opened with open::HERE, which the service accepted.
+    pub const HERE: u8 = 0x80;
+
+    /// Marks the encoded request `message` to be answered in place.
+    pub fn mark_here(message: &mut [u8]) {
+        if let Some(op) = message.first_mut() {
+            *op |= HERE;
+        }
+    }
+
+    /// Whether the request `message` is marked to be answered in place;
+    /// the mark is taken off, leaving the request as it would be sent
+    /// the old way.
+    pub fn take_here(message: &mut [u8]) -> bool {
+        match message.first_mut() {
+            Some(op) if *op & HERE != 0 => {
+                *op &= !HERE;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the OPEN `message` asks open::HERE; the flag is taken off
+    /// its `number`, so what serves the open sees only the flags about
+    /// what is opened. A message that is not an OPEN, or not a request,
+    /// is left as it is (false).
+    pub fn take_open_here(message: &mut [u8]) -> bool {
+        let Some(request) = Request::decode(message).filter(|request| request.op == OPEN) else {
+            return false;
+        };
+        if request.number & open::HERE == 0 {
+            return false;
+        }
+        // The number is after the op, the name's length and the name.
+        let at = 3 + request.name.len();
+        let number = request.number & !open::HERE;
+        message[at..at + 8].copy_from_slice(&number.to_le_bytes());
+        true
     }
     /// Most files and directories one service keeps open at once, for all
     /// its clients together. Each is a channel the service waits on,
@@ -272,7 +390,9 @@ pub mod protocol {
     pub const LINK: u8 = LONG + 24;
     /// The file the path names, from `number` (an offset, a multiple of
     /// MAP_ALIGN) for the length the data says (u64 LE, 1 to MAP_MAX), as
-    /// a sealed memory object (J79): the reply's handle, which may be
+    /// a sealed memory object (J79). The data may say a second u64 LE
+    /// after the length: MAP_PROGRAM, or 0 (k212-images-2). The reply's
+    /// handle may be
     /// mapped - read-only, or copy-on-write - and not changed. Bytes past
     /// the file's end are zeros. The service keeps it while it can, and
     /// gives the same object to everyone who asks for the same bytes of
@@ -289,12 +409,66 @@ pub mod protocol {
     /// The most one MAP gives: as READ_INTO_MAX, the most the service
     /// reads before it answers anyone else.
     pub const MAP_MAX: u64 = READ_INTO_MAX as u64;
+    /// MAP's flag (the data's second u64): the bytes are a program's image
+    /// to be started (k212-images-2, K212), not a file mapped - counted in
+    /// a room of the service's that only images may use (serve.rs,
+    /// PROGRAM_BUDGET), so many long-running programs do not leave every
+    /// mmap Busy, nor fill the room mmaps use. A program may take the
+    /// mmaps' room too, as before. Any other bit set is BadRequest.
+    pub const MAP_PROGRAM: u64 = 1;
+    /// MAP's flag (J29 part 2, J79): a paged object is welcome. For a
+    /// file of more than PAGED_MIN bytes, on a store that can hold a
+    /// file's old bytes (TaajFS), the answer is then a clean paged object
+    /// (`abi::pager::CLEAN`) of the bytes asked for: none read yet - each
+    /// page read from the file, by this service, the first time anyone
+    /// touches it - and the file as it was when the object was made,
+    /// whatever is done to it later, for as long as anyone holds the
+    /// object (the service keeps its old blocks meanwhile: a running
+    /// program keeps its file's bytes, and a new start gets the new
+    /// ones). With it the length may be up to PAGED_MAX, a whole program
+    /// in one MAP; without it, or for a smaller file, as before.
+    pub const MAP_PAGED: u64 = 2;
+    /// MAP's flag (j79-shared-1, J79): the file mapped shared - the answer
+    /// is the one object the service keeps of the file for every program
+    /// mapping it so (`fileserver::shared`): its pages from the file's
+    /// start, as long as the file or the longest mapping asked for, filled
+    /// as they are touched, what any mapping writes seen by every other,
+    /// by read() and by the file. The mapping is at `number` inside it.
+    /// Only on an open file's channel, which holds the object while it is
+    /// open (a mapping keeps a descriptor). With MAP_SHARE_WRITE the
+    /// handle may map it writable: the channel must be open for writing
+    /// (ReadOnly if not). Not with MAP_PROGRAM or MAP_PAGED. The length
+    /// may be up to PAGED_MAX. NotPermitted where the store keeps no such
+    /// objects (the client copies, as before); Busy past the room the
+    /// service gives them. The reply's payload: how many of the
+    /// mapping's bytes are the file's, u64 LE.
+    pub const MAP_SHARE: u64 = 4;
+    /// With MAP_SHARE: the mapping may be written.
+    pub const MAP_SHARE_WRITE: u64 = 8;
+    /// With MAP_SHARE alone (fs-pages-2): asked for by libc's read() to
+    /// copy from, never mapped - a new object for it is refused (Busy)
+    /// while fewer than `shared::READ_ONLY_RESERVE` places would be left
+    /// for mappings. A service from before refuses it (BadRequest): the
+    /// client reads with requests.
+    pub const MAP_SHARE_READS: u64 = 16;
+    /// The least a file must be, past it, to be answered with a paged
+    /// object (MAP_PAGED): more than one MAP of a copy (MAP_MAX). A
+    /// smaller file is read whole sooner than its pages are asked for
+    /// one by one.
+    pub const PAGED_MIN: u64 = MAP_MAX;
+    /// The most one MAP_PAGED may ask for: as big as a memory object
+    /// may be.
+    pub const PAGED_MAX: u64 = 4 << 30;
     /// The attributes of the file the path names (J111): small named,
     /// typed values kept with it. Payload: for each, by name, its name
     /// (u8 length, then the bytes), its type (u32 LE, four letters, as
     /// taajfs::format::attribute_type) and its value's size (u16 LE) -
-    /// all of them fit (a file's attributes take one 4 KiB block). A
-    /// store that keeps none: none. A directory has none.
+    /// all of them fit (TaajFS keeps a list's names and heads in 4 KiB,
+    /// version 24: only values go past it). A store that keeps none:
+    /// none. A directory has them where the store keeps them (TaajFS
+    /// version 23, /tmp); the root's at the name "".
+    /// TooBig for a value longer than the answer holds: ATTRIBUTE_SENT_MAX
+    /// always fits, longer ones (to 64 KiB, written on the host) may not.
     pub const ATTRS: u8 = LONG + 26;
     /// One attribute: the data is its name. Payload: its type (u32 LE),
     /// then its value. NoAttribute if the file has no such one.
@@ -302,15 +476,25 @@ pub mod protocol {
     /// Gives the file an attribute, in place of one of the same name:
     /// `number` is its type, the data its name (u8 length, then the
     /// bytes) and then its value (`attribute_data`). TooBig if the
-    /// file's attributes would no longer fit; BadRequest for a value its
-    /// type does not allow (an INT32 of 3 bytes); IsDirectory for a
-    /// directory; NotSupported where the store keeps none.
+    /// file's attributes would no longer fit, or the request does not
+    /// fit a message (any value of ATTRIBUTE_SENT_MAX bytes does);
+    /// BadRequest for a value its type does not allow (an INT32 of 3
+    /// bytes); NotSupported where the store keeps none.
     pub const ATTR_WRITE: u8 = LONG + 28;
     /// Takes an attribute from the file: the data is its name.
     /// NoAttribute if it had no such one.
     pub const ATTR_REMOVE: u8 = LONG + 29;
     /// The longest attribute name, as TaajFS's.
     pub const ATTR_NAME_MAX: usize = 255;
+    /// The longest value ATTR_WRITE and ATTR_READ always carry, whatever
+    /// the path and the name (taajfs-attrs-2): 8 KiB, what one message
+    /// holds after the longest of both, rounded down. TaajFS keeps values
+    /// of up to 64 KiB (version 24); one longer than this is written and
+    /// read whole by the volume's own tools (tfstool) until the protocol
+    /// carries a value in pieces. libc's XATTR_SIZE_MAX is this.
+    pub const ATTRIBUTE_SENT_MAX: usize = 8 << 10;
+    const _: () = assert!(HEADER + NAME_MAX + 1 + ATTR_NAME_MAX + ATTRIBUTE_SENT_MAX <= MESSAGE_MAX);
+    const _: () = assert!(4 + ATTRIBUTE_SENT_MAX < MESSAGE_MAX);
     /// The files under the directory the path names that match a query
     /// (J112): the data is its text (`MAIL:from == "alice" && rating >
     /// 3`, as taajfs::query). Payload: from the `number`th match on, the
@@ -340,8 +524,15 @@ pub mod protocol {
     /// changes what it finds, the differences (ENTERED, LEFT); ENDED if
     /// it cannot be answered any more. Refused as QUERY is; Busy when
     /// the service keeps WATCHES_MAX of them. Closing the channel ends
-    /// it. A channel for reading may ask one.
+    /// it. A channel for reading may ask one. Its number is flags:
+    /// LIVE_MOVES; any other bit is BadRequest.
     pub const LIVE: u8 = LONG + 34;
+    /// LIVE's flag (live-links-1, an addition to version 3): a match
+    /// renamed in the directory that still matches is told as one
+    /// event::MOVED, not a LEFT and an ENTERED. Without it, as before:
+    /// a client of before takes an unknown event for ENDED. A service
+    /// of before never read the number, and says LEFT and ENTERED.
+    pub const LIVE_MOVES: u64 = 1;
     /// A scrub (J116, copies-2): answered when every metadata block of
     /// the volume has been read with its copy, and the bad one of each
     /// pair written again. Its answer is `scrub_counts`. (LONG + 35 is
@@ -354,6 +545,36 @@ pub mod protocol {
     /// no discards; Busy while one runs. Only on the root channel that may
     /// change files, as QUOTA_GET, QUOTA_SET and RESIZE.
     pub const TRIM: u8 = LONG + 37;
+    /// TRIM's `number` that makes it a wipe (k184-rest-1, K184): every
+    /// free block written with zeroes, not told to the disk - what files
+    /// removed left, a key file's say, with every older copy copy-on-write
+    /// left behind. The tree is committed once more first, so no tree a
+    /// crash could come back to still reaches what was removed. Answered
+    /// with two u64s - the blocks written, then WIPED - where a trim's
+    /// answer is one: a file service from before this would trim instead,
+    /// and its one-number answer says so. Not on an encrypted volume
+    /// (NotSupported): its free blocks hold only what its key sealed.
+    pub const TRIM_ZEROES: u64 = 1;
+    /// A wipe's answer's second number (TRIM_ZEROES).
+    pub const WIPED: u64 = 0x5749_5045;
+    /// REMOVE's `number` (k184-wipe-1, `rm --wipe`): a file removed and
+    /// its bytes wiped - for key material only. The removal and a record
+    /// that a wipe of the free space is owed go to the disk in one commit
+    /// (taajfs's `delete_wiped_begin`); the wipe is then stepped between
+    /// requests, and a crash leaves it owed to the next mount. Answered
+    /// WIPED (u64) then one of WIPE_OWED, WIPE_STILL_REACHED, WIPE_SEALED:
+    /// a file service from before this removes and answers nothing, and
+    /// the client says the file was not wiped. Not a directory
+    /// (IsDirectory), nor a file open (Busy: its reader keeps its bytes).
+    pub const REMOVE_WIPED: u64 = 1;
+    /// Removed; the wipe owed, under way.
+    pub const WIPE_OWED: u8 = 0;
+    /// Removed and the wipe owed, but another name of the file or a
+    /// snapshot still reaches its bytes: the wipe does not.
+    pub const WIPE_STILL_REACHED: u8 = 1;
+    /// Removed only: an encrypted volume's free blocks hold only what its
+    /// key sealed.
+    pub const WIPE_SEALED: u8 = 2;
     /// The quotas (fstools-1): `number` an owner, or ALL_OWNERS. Payload:
     /// a QUOTA_RECORD for it (limits and use, a zero one if it has none),
     /// or one for each owner with a limit or anything charged.
@@ -406,6 +627,11 @@ pub mod protocol {
     pub const SNAP_TAKE: u64 = 0;
     pub const SNAP_LIST: u64 = 1;
     pub const SNAP_DELETE: u64 = 2;
+    /// SNAP_LIST with when each was taken (j114-rest-1): each record the
+    /// time - nanoseconds since 1970, u64 LE, 0 if not known - then the
+    /// name as a text8 (`timed_list`). An older service answers it
+    /// BadRequest, and SNAP_LIST still answers names alone.
+    pub const SNAP_LIST_TIMED: u64 = 3;
     /// ROLLBACK's `number` to keep no snapshot of the live tree.
     pub const ROLLBACK_NO_KEEP: u64 = 1;
     /// Per-user keys (K184, k184-2), by `number`: USER_KEY_ADD (`data` the
@@ -423,6 +649,106 @@ pub mod protocol {
     pub const USER_KEY_REMOVE: u64 = 1;
     pub const USER_KEY_SET: u64 = 2;
     pub const USER_KEY_VOLUME: u64 = 3;
+
+    /// Shared memory objects by name (J59, POSIX shm_open, shm_unlink and
+    /// ftruncate on one), in the file service's /shm: kept in memory
+    /// only, the same object for everyone who opens a name. SHM_OPEN's
+    /// `number` is SHM_CREATE, SHM_EXCLUSIVE and SHM_WRITE together;
+    /// with SHM_CREATE its `data` is the mode (u32 LE). Answered a
+    /// Described - and, once the object has a size, the object.
+    /// SHM_SIZE's `number` is the size (SHM_SIZE_MAX at most), set once:
+    /// a Written and the object. SHM_UNLINK frees the name; the object
+    /// stays for whoever holds it.
+    pub const SHM_OPEN: u8 = LONG + 50;
+    pub const SHM_SIZE: u8 = LONG + 51;
+    pub const SHM_UNLINK: u8 = LONG + 52;
+    /// A ring for this channel's requests (K251 step 3, k251-rings-1;
+    /// `crate::rings`): asked only in place (HERE) on an open file's or
+    /// directory's channel - one client's - with one handle, the
+    /// service's end of a new channel, the doorbell. Answered Ok with a
+    /// memory object of `rings::MEMORY` bytes, the two rings; then the
+    /// requests `rings::takes` names may come through it, each served
+    /// as on this channel. BadRequest on a root channel or without the
+    /// doorbell, Busy past `rings::RINGS_MAX`; a service from before
+    /// answers BadRequest too, and the client keeps to messages. (53-54
+    /// are unix-named-1's socket requests, 55 left free.)
+    pub const RING: u8 = LONG + 56;
+    /// What changed where (J115, j115-rest-1; `crate::changes`): asked
+    /// only in place (HERE) on an open directory's channel - a client's
+    /// private root (open::TWIN) - `name` "", no handle. Answered Ok with
+    /// the service's table of changes, a memory object of at least
+    /// `changes::BYTES` the client may only map to read: by it the client
+    /// knows when an answer to a STAT it kept is still the answer.
+    /// NotSupported where the service keeps no table (a view's channel
+    /// too: it would tell of changes the view cannot see); a service from
+    /// before answers BadRequest. The client then keeps nothing.
+    pub const CHANGES: u8 = LONG + 57;
+    pub const SHM_CREATE: u64 = 1;
+    pub const SHM_EXCLUSIVE: u64 = 2;
+    pub const SHM_WRITE: u64 = 4;
+    /// The largest shared object: 1 GiB.
+    pub const SHM_SIZE_MAX: u64 = 1 << 30;
+
+    /// Named AF_UNIX sockets (unix-named-1; docs/journal's
+    /// unix-named-1 says why so). SOCK_BIND makes `name` a socket node
+    /// where the channel may make a file (as CREATE: ReadOnly, NotFound,
+    /// Exists for any name there): its `number` the socket's type
+    /// (SOCK_TYPE_STREAM or SOCK_TYPE_SEQPACKET), its `data` the mode
+    /// (u32 LE) and the binder's pid (u32 LE), and after the answer
+    /// channel one handle: the listener's port, an end of a channel the
+    /// binder keeps the other end of. The service keeps that end, in
+    /// memory only, for as long as the node is there and the listener
+    /// holds its own; nothing else.
+    ///
+    /// SOCK_CONNECT reaches the listener at `name`, if the channel may
+    /// write the node (as opening it to write would need: ReadOnly,
+    /// NotFound): its `number` the type, its `data` the connector's pid
+    /// (u32 LE), and after the answer channel one handle - the
+    /// connector's end of a new channel, sent on to the listener on its
+    /// port (SOCK_CONNECTION). Answered Ok and the listener's pid (u32
+    /// LE); Refused for a node that is no socket or whose listener is
+    /// gone; WrongType for another type; WouldBlock if the port's queue
+    /// is full.
+    ///
+    /// A pid is what the program's own library said: a claim, never
+    /// proof (the kernel does not say who sent a message).
+    pub const SOCK_BIND: u8 = LONG + 53;
+    pub const SOCK_CONNECT: u8 = LONG + 54;
+    /// SOCK_BIND's and SOCK_CONNECT's `number`: C's SOCK_STREAM and
+    /// SOCK_SEQPACKET.
+    pub const SOCK_TYPE_STREAM: u64 = 1;
+    pub const SOCK_TYPE_SEQPACKET: u64 = 5;
+    /// The first byte of what a listener's port brings: a connection -
+    /// then the connector's pid (u32 LE), and its end as the one handle.
+    /// No request of this protocol begins so (unix-named-2; 'C' was
+    /// WRITE's byte): 0xFF is HERE with LONG + 63, a number kept for
+    /// this and never to be a request's, and not a version 1 request
+    /// (`old_form`). A port that is really a channel to a file service
+    /// - a binder's trick - is sent no request it would serve.
+    pub const SOCK_CONNECTION: u8 = 0xFF;
+    /// SOCK_CONNECTION's length.
+    pub const SOCK_CONNECTION_BYTES: usize = 5;
+
+    /// DROP_CACHE (fs-cache-2): every block the service's block cache
+    /// keeps only to be read again let go now, its page given back to the
+    /// machine; those held to be written stay, and the cache grows again
+    /// as it is used. Payload: the bytes given back, u64 LE (0 for a
+    /// store with no cache). The request loop (user/src/bin/common/
+    /// serve.rs) lets go of the copies it kept for MAP too, and answers
+    /// what the service's memory fell by. For `hibernate`, before the kernel's
+    /// snapshot - whose image holds every page in use - and before a
+    /// resume, which needs a free frame for each page of the image. Only
+    /// for clients that may change files, as STALL: it costs everyone
+    /// the reads the cache would have saved; and not through a user's
+    /// view (`nodes`).
+    pub const DROP_CACHE: u8 = LONG + 55;
+
+    /// Whether `name` may name a shared object: one name, 1 to 255 bytes,
+    /// with no '/' and no NUL in it, and not `.` or `..` - POSIX's
+    /// "/name" with its '/' taken off by libc.
+    pub fn shm_name_ok(name: &str) -> bool {
+        (1..=255).contains(&name.len()) && !name.contains(['/', '\0']) && name != "." && name != ".."
+    }
 
     /// Names as SNAPSHOT's list (and ROLLBACK's data) lays them out: each
     /// a text8.
@@ -449,6 +775,27 @@ pub mod protocol {
         }
         Some(out)
     }
+    /// One record of SNAP_LIST_TIMED's answer: the time, then the name.
+    pub fn timed(out: &mut alloc::vec::Vec<u8>, name: &str, time: u64) {
+        out.extend_from_slice(&time.to_le_bytes());
+        out.extend_from_slice(&text8s(&[name]));
+    }
+
+    /// The records of a SNAP_LIST_TIMED answer; None if one runs past its
+    /// end or its name is not UTF-8.
+    pub fn timed_list(payload: &[u8]) -> Option<alloc::vec::Vec<(&str, u64)>> {
+        let mut out = alloc::vec::Vec::new();
+        let mut at = 0;
+        while at < payload.len() {
+            let time = u64::from_le_bytes(payload.get(at..at + 8)?.try_into().ok()?);
+            let length = usize::from(*payload.get(at + 8)?);
+            let name = payload.get(at + 9..at + 9 + length)?;
+            out.push((core::str::from_utf8(name).ok()?, time));
+            at += 9 + length;
+        }
+        Some(out)
+    }
+
     /// QUOTA_GET's `number` for every owner.
     pub const ALL_OWNERS: u64 = u64::MAX;
     /// One owner's quota in QUOTA_GET's answer: the owner (u32), then the
@@ -667,7 +1014,7 @@ pub mod protocol {
     /// times its metadata last changed and it was last read (u64 each),
     /// then how many names it has (u32). 57 bytes in all; an older
     /// service sends 25, and then these are what `FileMeta::default_for`
-    /// says.
+    /// says. Version 3 adds which file it is (`file`, u64): 65.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct FileMeta {
         pub owner: u32,
@@ -678,7 +1025,21 @@ pub mod protocol {
         pub links: u32,
     }
 
-    pub const STAT_SIZE: usize = 57;
+    /// STAT's payload, all of it (version 3).
+    pub const STAT_SIZE: usize = 65;
+    /// What a version 2 service sends: no `file`. Who checks that an
+    /// answer has the metadata asks for at least this.
+    pub const STAT_SIZE_META: usize = 57;
+
+    /// A STAT payload's `file` (version 3, k264-3): which file the path
+    /// led to, on the service's volume - the same number for each of its
+    /// names, and no other file's while it has one. 0: the store numbers
+    /// none, and the path it was reached by says which file it is (a file
+    /// with one name: TaajFS's, every file of the other stores); and from
+    /// a version 2 service. libc's st_ino.
+    pub fn file(payload: &[u8]) -> u64 {
+        payload.get(STAT_SIZE_META..STAT_SIZE).map_or(0, |bytes| u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
+    }
 
     impl FileMeta {
         /// What a store that keeps none says: owner 0, a file 0o644, a
@@ -688,6 +1049,8 @@ pub mod protocol {
                 Kind::File => 0o644,
                 Kind::Directory => 0o755,
                 Kind::Symlink => 0o777,
+                // As Linux's bind makes one under the usual umask 022.
+                Kind::Socket => 0o755,
             };
             let links = if matches!(kind, Kind::Directory) { 2 } else { 1 };
             FileMeta { owner: 0, group: 0, mode, changed: 0, accessed: 0, links }
@@ -708,7 +1071,7 @@ pub mod protocol {
     /// sent none.
     pub fn meta(payload: &[u8]) -> FileMeta {
         let kind = stat(payload).map_or(Kind::File, |(kind, _)| kind);
-        let Some(more) = payload.get(25..STAT_SIZE) else { return FileMeta::default_for(kind) };
+        let Some(more) = payload.get(25..STAT_SIZE_META) else { return FileMeta::default_for(kind) };
         let word = |at: usize| u32::from_le_bytes(more[at..at + 4].try_into().expect("4 bytes"));
         let long = |at: usize| u64::from_le_bytes(more[at..at + 8].try_into().expect("8 bytes"));
         FileMeta { owner: word(0), group: word(4), mode: word(8), changed: long(12), accessed: long(20), links: word(28) }
@@ -736,8 +1099,10 @@ pub mod protocol {
     /// ends in points to (true), or on the link itself.
     pub fn follows_last(op: u8, number: u64) -> bool {
         match op {
-            REMOVE | RENAME | READLINK | SYMLINK | MKDIR | LINK => false,
+            REMOVE | RENAME | READLINK | SYMLINK | MKDIR | LINK | SOCK_BIND => false,
             STAT => number == STAT_FOLLOW,
+            // open::NOFOLLOW: the last name is looked at itself (IsLink).
+            OPEN => number & open::NOFOLLOW == 0,
             _ => true,
         }
     }
@@ -769,6 +1134,13 @@ pub mod protocol {
         /// A live query's: it cannot be answered any more - its
         /// directory gone, its index dropped - and has ended.
         pub const ENDED: u8 = 9;
+        /// A live query's, asked with LIVE_MOVES (live-links-1): a file
+        /// that matched at one path matches at another, moved there by
+        /// renames in the directory (its own, or a directory's above
+        /// it): the old path, a 0 byte, the new one, both from the
+        /// directory. Neither path is in a LEFT or ENTERED of the same
+        /// commit.
+        pub const MOVED: u8 = 10;
     }
 
     /// The longest STALL: 30 seconds of 100 Hz ticks.
@@ -797,6 +1169,10 @@ pub mod protocol {
         Directory = 1,
         /// A symbolic link (J77): an older client takes it for a file.
         Symlink = 2,
+        /// A socket's name (unix-named-1, SOCK_BIND): a node holding
+        /// nothing, which a listening program's port is kept for while
+        /// it listens. An older client takes it for a file.
+        Socket = 3,
     }
 
     impl Kind {
@@ -804,6 +1180,7 @@ pub mod protocol {
             match byte {
                 1 => Kind::Directory,
                 2 => Kind::Symlink,
+                3 => Kind::Socket,
                 _ => Kind::File,
             }
         }
@@ -853,7 +1230,10 @@ pub mod protocol {
         /// Never sent by a service: a client's namespace (J62) says it.
         /// The two names are under different mounts - different
         /// directories, perhaps of different services - and one
-        /// request can't reach both (C's EXDEV).
+        /// request can't reach both (C's EXDEV). Also a client given only
+        /// a directory (`Files::confined`, k264-3) whose path meets a
+        /// symbolic link leading out of it, as Linux's openat2 says with
+        /// RESOLVE_BENEATH.
         CrossMount = 14,
         /// Never sent by a service either: the name is where something
         /// is mounted in the client's namespace, and can't be removed
@@ -869,7 +1249,8 @@ pub mod protocol {
         /// down for everyone again.
         Poisoned = 17,
         /// What this store cannot do at all: a hard link on a FAT volume
-        /// or among files in memory (J109). C's EPERM.
+        /// or among files in memory (J109). Also a read on a file's
+        /// channel opened to write only (`open::READ`). C's EPERM.
         NotPermitted = 18,
         /// The file has no attribute of that name (J111). C's ENODATA.
         NoAttribute = 19,
@@ -908,6 +1289,17 @@ pub mod protocol {
         /// sealed with a user's key, and that user is not logged in. C's
         /// EACCES.
         Locked = 29,
+        /// The last name is a symbolic link, and the request said not
+        /// to follow it (open::NOFOLLOW, version 3, k264-3). C's ELOOP,
+        /// as open's O_NOFOLLOW says it.
+        IsLink = 30,
+        /// Nobody takes connections at that name (unix-named-1): it is
+        /// no socket, or its listener is gone. C's ECONNREFUSED.
+        Refused = 31,
+        /// A socket of another type listens there (unix-named-1): a
+        /// SOCK_STREAM connect to a SOCK_SEQPACKET listener. C's
+        /// EPROTOTYPE.
+        WrongType = 32,
     }
 
     impl Status {
@@ -942,6 +1334,9 @@ pub mod protocol {
                 27 => Status::Deadlock,
                 28 => Status::NoMedium,
                 29 => Status::Locked,
+                30 => Status::IsLink,
+                31 => Status::Refused,
+                32 => Status::WrongType,
                 _ => Status::BadRequest,
             }
         }
@@ -978,6 +1373,9 @@ pub mod protocol {
                 Status::Deadlock => "waiting for the lock would never end",
                 Status::NoMedium => "nothing in the drive",
                 Status::Locked => "locked: the disk until someone logs in, or a file until its user does",
+                Status::IsLink => "is a symbolic link, and was not to be followed",
+                Status::Refused => "nobody takes connections there",
+                Status::WrongType => "a socket of another type is there",
             }
         }
     }
@@ -1036,16 +1434,86 @@ pub mod protocol {
 
     /// The entries of a LIST reply's payload.
     pub fn entries(payload: &[u8]) -> impl Iterator<Item = (&str, Kind, u64)> {
-        let mut rest = payload;
+        entries_identified(payload).map(|(name, kind, size, _)| (name, kind, size))
+    }
+
+    /// The entries of a LIST reply's payload, each with its file (0 if
+    /// the service said none: a payload of version 2's layout, which
+    /// does not start with 0 - LIST_IDS).
+    pub fn entries_identified(payload: &[u8]) -> impl Iterator<Item = (&str, Kind, u64, u64)> {
+        let (ids, mut rest) = match payload.split_first() {
+            Some((0, tail)) => (true, tail),
+            _ => (false, payload),
+        };
         core::iter::from_fn(move || {
             let (&length, tail) = rest.split_first()?;
             let (name, tail) = tail.split_at_checked(length as usize)?;
             let (&kind, tail) = tail.split_first()?;
-            let (size, tail) = tail.split_at_checked(8)?;
+            let (size, mut tail) = tail.split_at_checked(8)?;
+            let mut file = 0;
+            if ids {
+                let (number, after) = tail.split_at_checked(8)?;
+                file = u64::from_le_bytes(number.try_into().ok()?);
+                tail = after;
+            }
             rest = tail;
             let name = core::str::from_utf8(name).unwrap_or("?");
-            Some((name, Kind::from_u8(kind), u64::from_le_bytes(size.try_into().ok()?)))
+            Some((name, Kind::from_u8(kind), u64::from_le_bytes(size.try_into().ok()?), file))
         })
+    }
+
+    /// Whether a LIST's `data` asks for each entry's file (LIST_IDS).
+    pub fn wants_ids(data: &[u8]) -> bool {
+        data == [LIST_IDS]
+    }
+
+    /// A LIST reply's payload, written an entry at a time - by the
+    /// service and by a view's listing (nodes) alike, so the two
+    /// layouts are written in one place.
+    pub struct Listing<'a> {
+        out: &'a mut [u8],
+        at: usize,
+        ids: bool,
+    }
+
+    impl<'a> Listing<'a> {
+        /// With `ids`, LIST_IDS's layout: a 0 byte first.
+        pub fn new(out: &'a mut [u8], ids: bool) -> Listing<'a> {
+            let ids = ids && !out.is_empty();
+            if ids {
+                out[0] = 0;
+            }
+            Listing { out, at: usize::from(ids), ids }
+        }
+
+        /// One entry, if it fits: false when it does not, and the
+        /// listing is full.
+        pub fn add(&mut self, name: &str, kind: Kind, size: u64, file: u64) -> bool {
+            let at = self.at;
+            let entry = 1 + name.len() + 1 + 8 + if self.ids { 8 } else { 0 };
+            if at + entry > self.out.len() {
+                return false;
+            }
+            self.out[at] = name.len() as u8;
+            self.out[at + 1..at + 1 + name.len()].copy_from_slice(name.as_bytes());
+            self.out[at + 1 + name.len()] = kind as u8;
+            self.out[at + 2 + name.len()..at + 10 + name.len()].copy_from_slice(&size.to_le_bytes());
+            if self.ids {
+                self.out[at + 10 + name.len()..at + entry].copy_from_slice(&file.to_le_bytes());
+            }
+            self.at += entry;
+            true
+        }
+
+        /// The payload's length: 0 - the end - if no entry was added,
+        /// LIST_IDS's first byte or not.
+        pub fn length(&self) -> usize {
+            if self.at == usize::from(self.ids) {
+                0
+            } else {
+                self.at
+            }
+        }
     }
 
     /// A u64 payload (WRITE; the size in STAT's).
@@ -1107,6 +1575,20 @@ pub struct StatAll {
     pub stamp: u64,
     pub time: u64,
     pub meta: protocol::FileMeta,
+    /// Which file (protocol::file): `Store::identity`'s number, 0 for
+    /// none.
+    pub file: u64,
+}
+
+/// What a re-seal came to (k184-wipe-1, `Store::reseal_step`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResealStep {
+    /// Every file of `user`'s home sealed with their key: `files` written
+    /// again, `others` left with another user's key.
+    Done { user: u16, files: u64, others: u64 },
+    /// Stopped: their key let go, or a step that failed. The volume's
+    /// record keeps it owed, for their next log-in.
+    Stopped { user: u16, status: Status },
 }
 
 /// Wherever files are kept. Each method is one request's worth of work;
@@ -1121,6 +1603,19 @@ pub trait Store {
         from: usize,
         each: &mut dyn FnMut(&str, Kind, u64) -> bool,
     ) -> Result<(), Status>;
+    /// As `list`, with each one's `identity` too (0 for none): LIST with
+    /// LIST_IDS (k264-3), for readdir's d_ino to be the st_ino stat
+    /// says. By default `list`'s, every one 0 - right for a store
+    /// without numbers of its own. A store that has them says them here
+    /// from the listing it reads anyway, not by a walk per name.
+    fn list_identified(
+        &mut self,
+        directory: &str,
+        from: usize,
+        each: &mut dyn FnMut(&str, Kind, u64, u64) -> bool,
+    ) -> Result<(), Status> {
+        self.list(directory, from, &mut |name, kind, size| each(name, kind, size, 0))
+    }
     /// What `path` names, and its size (0 for a directory).
     fn stat(&mut self, path: &str) -> Result<(Kind, u64), Status>;
     /// Whether nothing here can ever be changed, whoever asks (/proc,
@@ -1154,6 +1649,8 @@ pub trait Store {
             (Kind::Directory, _) => Err(Status::IsDirectory),
             // Followed by the client (J77).
             (Kind::Symlink, _) => Err(Status::Link),
+            // A socket's name holds no bytes (unix-named-1).
+            (Kind::Socket, _) => Err(Status::NotSupported),
         }
     }
     /// Makes an empty directory, in a directory that exists.
@@ -1163,11 +1660,40 @@ pub trait Store {
     /// `FileMeta::default_for` its kind does.
     /// Which file `path` is, where a file can have more than one name: the
     /// same number for every name of one file (`locks`: two names of one
-    /// file share their locks). None where the path says it - a store
-    /// without hard links, or a file with one name.
+    /// file share their locks; STAT's `file`, libc's st_ino - k264-3).
+    /// None where the path says it - a store without hard links, or a
+    /// file with one name. Never 0.
     fn identity(&mut self, _path: &str) -> Option<u64> {
         None
     }
+
+    /// The memory object of this store's table of changes, if its changes
+    /// are marked in one (`changes::Marked`): for CHANGES to hand out,
+    /// read-only. None by default.
+    fn changes(&self) -> Option<u64> {
+        None
+    }
+    /// The number of the last change that may have changed anything
+    /// (`changes::Table`'s `all`), 0 for a store whose changes are not
+    /// marked: the service drops what read-only shared objects hold when
+    /// it moves (fs-pages-2).
+    fn all_changed_at(&self) -> u64 {
+        0
+    }
+    /// A change of `path` about to be made by the request now served
+    /// (an OPEN that may make or empty it): marked now, once, and not
+    /// again for that path until `mark_ahead(None)`, which the serve loop
+    /// says as soon as the request is served - so its client can tell its
+    /// own change from anyone else's (`changes`). Nothing by default.
+    fn mark_ahead(&mut self, _path: Option<&str>) {}
+
+    /// The paths of the files mapped shared now (j115-rest-1): their
+    /// mappings' writes reach the store only when a request names them,
+    /// so clients answer nothing about them from what they kept
+    /// meanwhile; marked afresh once not mapped. Told before every
+    /// request while any is, and once more when none is. Nothing where
+    /// no table is kept (`changes::Marked`).
+    fn pin_changes(&mut self, _paths: &[&str]) {}
 
     fn metadata(&mut self, path: &str) -> Result<protocol::FileMeta, Status> {
         Ok(protocol::FileMeta::default_for(self.stat(path)?.0))
@@ -1186,7 +1712,8 @@ pub trait Store {
         let stamp = self.stamp(path)?;
         let time = self.time(path)?;
         let meta = self.metadata(path)?;
-        Ok(StatAll { kind, size, stamp, time, meta })
+        let file = self.identity(path).unwrap_or(0);
+        Ok(StatAll { kind, size, stamp, time, meta, file })
     }
     /// Sets the mode (CHMOD). A store that keeps none: yes, forgotten -
     /// a program that sets a mode on /tmp should not fail for it.
@@ -1210,6 +1737,47 @@ pub trait Store {
     fn shares_maps(&self) -> bool {
         false
     }
+    /// Whether MAP_PAGED is answered for this store even though it does
+    /// not share copies (`shares_maps` false): with paged objects only,
+    /// each read from a hold (`hold_file`), never a copy (j29-paged-2:
+    /// /system's packages, whose big libraries imaged maps paged). A
+    /// store that shares maps answers MAP_PAGED whatever this says.
+    fn holds_files(&self) -> bool {
+        false
+    }
+    /// Holds the file at `path` as it is now, for objects paged from it
+    /// (J29 part 2, MAP_PAGED): `read_held` reads it as it was, whatever
+    /// later writes it, cuts it, removes or replaces it, until
+    /// `release_hold`. Its hold's id, and the file's size. NotPermitted
+    /// where the store cannot keep a file's old bytes (every store but
+    /// TaajFS's): MAP then answers a copy, as before.
+    fn hold_file(&mut self, _path: &str) -> Result<(u64, u64), Status> {
+        Err(Status::NotPermitted)
+    }
+    /// Bytes of the file held as `id` (`hold_file`) from `offset` into
+    /// `out`, as it was when held; how many. Past its end: none.
+    fn read_held(&mut self, _id: u64, _offset: u64, _out: &mut [u8]) -> Result<usize, Status> {
+        Err(Status::NotPermitted)
+    }
+    /// Lets the hold `id` go: what only it kept is free.
+    fn release_hold(&mut self, _id: u64) {}
+    /// What tells the version of the file held as `id` from every other
+    /// version of it (k88-restart-1), as bytes the service can keep - in
+    /// its hold (K146), for `hold_again` once it is started again. None
+    /// for no such hold, or where the store cannot say.
+    fn held_version(&self, _id: u64) -> Option<alloc::vec::Vec<u8>> {
+        None
+    }
+    /// Holds the file at `path` again, as `hold_file` does, but only if
+    /// it is still the version `version` says (`held_version`): for the
+    /// paged objects the service's last process made, which programs
+    /// still run from (k88-restart-1). Its hold's id, and its size.
+    /// NotFound if the file there is another version now, or none is
+    /// there - the version is gone; NotPermitted where the store cannot
+    /// hold a file.
+    fn hold_again(&mut self, _path: &str, _version: &[u8]) -> Result<(u64, u64), Status> {
+        Err(Status::NotPermitted)
+    }
     /// Gives the file at `from` a second name, `to` (J109). A store that
     /// has no hard links: NotPermitted.
     fn link(&mut self, _from: &str, _to: &str) -> Result<(), Status> {
@@ -1219,6 +1787,30 @@ pub trait Store {
     /// has none: BadRequest.
     fn symlink(&mut self, _path: &str, _target: &[u8]) -> Result<(), Status> {
         Err(Status::BadRequest)
+    }
+    /// Makes a socket node at `path` (unix-named-1, SOCK_BIND): a name
+    /// holding nothing, with `mode` its permission bits where the store
+    /// keeps them. Exists if anything is there. A store that has none:
+    /// NotSupported.
+    fn make_socket(&mut self, _path: &str, _mode: u16) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// Which socket node `path` is (unix-named-2): a number that stays
+    /// the same for as long as that node is there - through renames,
+    /// and changes of its owner, mode and times - and that a node made
+    /// at that path later, or one a roll back, a clone or another
+    /// volume mounted there brings, does not have (each store says how
+    /// far that holds: DiskStore's own doc; RamStore's stamps are a
+    /// counter of the store's, never given twice while it is there). A listener's port is
+    /// kept with it, and a connect that finds another is refused. By
+    /// default the node's change stamp (`stamp`), which nothing changes
+    /// on a node that holds no bytes; a store that has no socket nodes:
+    /// NotSupported.
+    fn socket_identity(&mut self, path: &str) -> Result<u64, Status> {
+        match self.stat(path)? {
+            (Kind::Socket, _) => self.stamp(path),
+            _ => Err(Status::NotSupported),
+        }
     }
     /// What the symbolic link at `path` points to. BadRequest if it is
     /// not one (EINVAL, as readlink says of a file).
@@ -1287,10 +1879,54 @@ pub trait Store {
     fn holds_changes(&self) -> bool {
         true
     }
+    /// Whether plain writes may be answered before their commit and held
+    /// for a later one (write-batch-1, `writeback`): a store that commits
+    /// - TaajFS's - and can say what it holds (`holds_changes`,
+    /// `held_bytes`). By default no: every change is committed before it
+    /// is answered, as before.
+    fn defers_writes(&self) -> bool {
+        false
+    }
+    /// The bytes of blocks given to the changes held since `hold`
+    /// (write-batch-1): what the next commit writes, about. 0 for a
+    /// store that holds nothing.
+    fn held_bytes(&self) -> u64 {
+        0
+    }
+    /// The bytes free on the store now, the held changes' blocks counted
+    /// as used (write-batch-1). As many as can be for a store that does
+    /// not say.
+    fn free_for_writes(&self) -> u64 {
+        u64::MAX
+    }
+    /// The number of the last commit on the disk, for a store that has
+    /// one (TaajFS's superblock generation): a mark of held writes
+    /// carries it, so a later commit - by anyone - makes the mark stale
+    /// (write-batch-1, `writeback::HELD_MARK`).
+    fn committed_generation(&self) -> Option<u64> {
+        None
+    }
     /// Reads of the store's block cache so far, if it has one: from
     /// memory, and from the disk (the file service's times).
     fn cache_counts(&self) -> Option<(u64, u64)> {
         None
+    }
+    /// The bytes the store's block cache keeps now (j115-9): 0 for a
+    /// store without one.
+    fn cache_bytes(&self) -> u64 {
+        0
+    }
+    /// The block cache held to at most `bytes` from now (Some), letting
+    /// go of what it must - never what is held to be written - or let
+    /// grow again to its full size (None). The bytes let go (j115-9).
+    fn cache_limit(&mut self, _bytes: Option<u64>) -> u64 {
+        0
+    }
+    /// The block cache's clean blocks all let go now, their pages given
+    /// back (DROP_CACHE, fs-cache-2); its limit unchanged. The bytes let
+    /// go: 0 for a store without a cache.
+    fn cache_drop(&mut self) -> u64 {
+        0
     }
     /// The attributes of what `path` names (J111), by name. A store that
     /// keeps none: none, as a directory has.
@@ -1315,6 +1951,26 @@ pub trait Store {
     fn query(&mut self, path: &str, _text: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
         self.stat(path)?;
         Err(Status::NotSupported)
+    }
+    /// What `query(dir, text)` says of one file (J113, a live query's
+    /// difference worked out from the changes): for the file at `path`
+    /// (from `dir`), each of its names under `dir` - all of them, a file
+    /// with hard links being found by each - and whether `query` finds
+    /// it. None if `path` names no file (gone, or a directory). A store
+    /// that cannot say (the default): NotSupported, and a live query is
+    /// asked again whole.
+    #[allow(clippy::type_complexity)]
+    fn query_file(&mut self, _dir: &str, _path: &str, _text: &str) -> Result<Option<alloc::vec::Vec<(alloc::string::String, bool)>>, Status> {
+        Err(Status::NotSupported)
+    }
+    /// The other names of the file at `path`, from the root (J109's hard
+    /// links; J113, live-links-1): a change made through `path` changes
+    /// what a query finds at each of them, and a live query whose
+    /// directory holds only one of those is told through them. Empty
+    /// for a file with one name, and for a store without hard links or
+    /// queries (the default: nothing to tell).
+    fn other_names(&mut self, _path: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        Ok(alloc::vec::Vec::new())
     }
     /// The attributes indexed on the store, and their types.
     fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
@@ -1361,6 +2017,51 @@ pub trait Store {
     fn trim_step(&mut self, _budget: u32) -> Result<Option<u64>, Status> {
         Err(Status::NotSupported)
     }
+    /// Starts a wipe of the free space (k184-rest-1, TRIM with
+    /// TRIM_ZEROES), stepped by `trim_step`. NotSupported where there is
+    /// no disk, or it is encrypted.
+    fn wipe_start(&mut self) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// Whether blocks freed wait to be told to the disk (j115-commit-2,
+    /// taajfs's `discard_waiting`): told by `discard_step` when no
+    /// request has come for a while, not inside a request's commit.
+    fn discards_waiting(&self) -> bool {
+        false
+    }
+    /// Up to `runs` discard requests of the blocks that wait: how many
+    /// blocks were told.
+    fn discard_step(&mut self, _runs: usize) -> u32 {
+        0
+    }
+    /// Whether a wipe owed since a crash is under way (k184-rest-4,
+    /// taajfs's `delete_wiped` record), begun at the mount.
+    fn owed_wipe(&self) -> bool {
+        false
+    }
+    /// Up to `budget` more blocks of the owed wipe: once it is done (or
+    /// stopped), how many blocks were written with zeroes, else None.
+    fn owed_wipe_step(&mut self, _budget: u32) -> Option<Result<u32, Status>> {
+        None
+    }
+    /// `name` removed and its bytes wiped (REMOVE with REMOVE_WIPED,
+    /// k184-wipe-1): the removal and the wipe's record now, the wipe owed
+    /// and stepped by `owed_wipe_step`. One of protocol::WIPE_OWED,
+    /// WIPE_STILL_REACHED, WIPE_SEALED. NotSupported where nothing is
+    /// wiped (no disk of TaajFS's).
+    fn remove_wiped(&mut self, _name: &str) -> Result<u8, Status> {
+        Err(Status::NotSupported)
+    }
+    /// Whether a home's files are being sealed with their user's key
+    /// (k184-wipe-1, `user_key_set` on one that is not empty).
+    fn reseal_owed(&self) -> bool {
+        false
+    }
+    /// The next file or directory of the re-seal under way, if one is:
+    /// once it is done or stopped, what came of it.
+    fn reseal_step(&mut self) -> Option<ResealStep> {
+        None
+    }
     /// The quotas (QUOTA_GET): `owner`'s, or every owner's. NotSupported
     /// where none are kept.
     fn quotas(&mut self, _owner: Option<u32>) -> Result<alloc::vec::Vec<(u32, [u64; 4])>, Status> {
@@ -1386,8 +2087,9 @@ pub trait Store {
     fn snapshot_take(&mut self, _name: &str) -> Result<(), Status> {
         Err(Status::NotSupported)
     }
-    /// The snapshots' names.
-    fn snapshot_names(&mut self) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+    /// The snapshots: each one's name, and when it was taken
+    /// (j114-rest-1) - nanoseconds since 1970, 0 if not known.
+    fn snapshot_list(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u64)>, Status> {
         Err(Status::NotSupported)
     }
     /// The snapshot `name` deleted.
@@ -1398,8 +2100,9 @@ pub trait Store {
     fn clone_make(&mut self, _snapshot: &str, _name: &str) -> Result<(), Status> {
         Err(Status::NotSupported)
     }
-    /// The clones' names.
-    fn clone_names(&mut self) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+    /// The clones: each one's name, and when it was made, as
+    /// `snapshot_list`.
+    fn clone_list(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u64)>, Status> {
         Err(Status::NotSupported)
     }
     /// The clone `name` deleted.
@@ -1417,12 +2120,17 @@ pub trait Store {
     fn user_key_add(&mut self, _user: u16, _key: &[u8; 32]) -> Result<(), Status> {
         Err(Status::NotSupported)
     }
-    /// `user`'s key let go, and every block of theirs cached forgotten.
-    fn user_key_remove(&mut self, _user: u16) -> Result<(), Status> {
+    /// A session of `user`'s counted out; at their last, their key let go
+    /// and every block of theirs cached forgotten. Whether it was let go
+    /// (k184-rest-1: the log says which).
+    fn user_key_remove(&mut self, _user: u16) -> Result<bool, Status> {
         Err(Status::NotSupported)
     }
-    /// The empty directory `path` given `user`'s key (0: none).
-    fn user_key_set(&mut self, _path: &str, _user: u16) -> Result<(), Status> {
+    /// The directory `path` given `user`'s key (0: none, an empty one
+    /// only). One that is not empty is sealed with it file by file
+    /// (k184-wipe-1: `reseal_step`, between requests): true if that was
+    /// begun, false if nothing was left to do.
+    fn user_key_set(&mut self, _path: &str, _user: u16) -> Result<bool, Status> {
         Err(Status::NotSupported)
     }
     /// The volume's id, which a user's key is derived for.
@@ -1443,6 +2151,33 @@ pub fn admin_allowed(access: Access, root: bool) -> Result<(), Status> {
         return Err(Status::ReadOnly);
     }
     Ok(())
+}
+
+/// The root of the tree an admin request replaces behind the requests,
+/// if it is one (j114-rest-1): a ROLLBACK the live tree's, ""; a CLONE
+/// made or deleted the clone's, `.clones/NAME`. Whatever watches, live
+/// queries, the MAP cache and open nodes knew of it must be worked out
+/// again once it answers OK. None for a channel it is not allowed on
+/// (`admin_allowed`): the service then looks at nothing for it - a
+/// refused request costs no look at every watched path.
+pub fn replaced_tree(access: Access, root: bool, message: &[u8]) -> Option<alloc::string::String> {
+    admin_allowed(access, root).ok()?;
+    let request = Request::decode(message)?;
+    match request.op {
+        protocol::ROLLBACK => Some(alloc::string::String::new()),
+        protocol::CLONE => {
+            let clone = match request.number {
+                protocol::SNAP_TAKE => match protocol::text8_list(request.data).as_deref() {
+                    Some([_, clone]) => alloc::string::String::from(*clone),
+                    _ => return None,
+                },
+                protocol::SNAP_DELETE => alloc::string::String::from(core::str::from_utf8(request.data).ok()?),
+                _ => return None,
+            };
+            Some(alloc::format!("{}/{clone}", crate::disk::CLONES))
+        }
+        _ => None,
+    }
 }
 
 /// QUOTA_GET, QUOTA_SET and RESIZE answered (fstools-1), `root` whether
@@ -1488,15 +2223,21 @@ pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: 
                         Some([snapshot, clone]) => store.clone_make(snapshot, clone).map(|()| alloc::vec::Vec::new()),
                         _ => Err(Status::BadRequest),
                     },
-                    protocol::SNAP_LIST => {
-                        let mut names = if snapshots { store.snapshot_names()? } else { store.clone_names()? };
-                        names.sort();
+                    protocol::SNAP_LIST | protocol::SNAP_LIST_TIMED => {
+                        let mut list = if snapshots { store.snapshot_list()? } else { store.clone_list()? };
+                        list.sort();
+                        // With the times (j114-rest-1): 8 bytes more each.
+                        let timed = request.number == protocol::SNAP_LIST_TIMED;
                         let mut out = alloc::vec::Vec::new();
-                        for name in &names {
-                            if out.len() + 1 + name.len() > MESSAGE_MAX - 1 {
+                        for (name, time) in &list {
+                            let length = if timed { 9 } else { 1 } + name.len().min(255);
+                            if out.len() + length > MESSAGE_MAX - 1 {
                                 break;
                             }
-                            out.extend_from_slice(&protocol::text8s(&[name]));
+                            match timed {
+                                true => protocol::timed(&mut out, name, *time),
+                                false => out.extend_from_slice(&protocol::text8s(&[name])),
+                            }
                         }
                         Ok(out)
                     }
@@ -1515,8 +2256,8 @@ pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: 
                             user => store.user_key_add(user, &key).map(|()| alloc::vec::Vec::new()),
                         }
                     }
-                    (protocol::USER_KEY_REMOVE, 2) => store.user_key_remove(user?).map(|()| alloc::vec::Vec::new()),
-                    (protocol::USER_KEY_SET, 2) => store.user_key_set(request.name, user?).map(|()| alloc::vec::Vec::new()),
+                    (protocol::USER_KEY_REMOVE, 2) => store.user_key_remove(user?).map(|_| alloc::vec::Vec::new()),
+                    (protocol::USER_KEY_SET, 2) => store.user_key_set(request.name, user?).map(|began| alloc::vec![u8::from(began)]),
                     (protocol::USER_KEY_VOLUME, 0) => store.user_key_volume().map(|id| id.to_vec()),
                     _ => Err(Status::BadRequest),
                 }
@@ -1574,19 +2315,59 @@ pub fn serve(store: &mut impl Store, access: Access, message: &[u8], reply: &mut
     1 + length
 }
 
+/// Where a READ_INTO's bytes go (K281, small-power-1): the client's
+/// memory object - mapped whole, as a slice (`[u8]`), or reached by
+/// copies with no mapping (fs's `Lent`, common/serve.rs: a mapping of
+/// the whole object for a few kilobytes cost an unmap's TLB flush of
+/// every page of it, memrw-1's measure).
+pub trait IntoMemory {
+    /// The object's size in bytes.
+    fn size(&self) -> usize;
+    /// `name`'s bytes from `offset` read from `store` into the object's
+    /// bytes `start..end` (within `size`, checked by the caller): how
+    /// many, or why not.
+    fn read_into(&mut self, store: &mut impl Store, name: &str, offset: u64, start: usize, end: usize) -> Result<usize, Status>;
+}
+
+impl IntoMemory for [u8] {
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn read_into(&mut self, store: &mut impl Store, name: &str, offset: u64, start: usize, end: usize) -> Result<usize, Status> {
+        store.read(name, offset, self.get_mut(start..end).ok_or(Status::BadRequest)?)
+    }
+}
+
+/// Where a WRITE_FROM's bytes come from (K281): as `IntoMemory`, the
+/// other way.
+pub trait FromMemory {
+    /// The object's bytes `start..end`, or None past its end (or when
+    /// they cannot be had).
+    fn bytes(&mut self, start: usize, end: usize) -> Option<&[u8]>;
+}
+
+impl FromMemory for [u8] {
+    fn bytes(&mut self, start: usize, end: usize) -> Option<&[u8]> {
+        self.get(start..end)
+    }
+}
+
 /// The answer to a READ_INTO request, whose memory object the service
-/// has mapped as `into` (all of it): the file's bytes, into the part
+/// has mapped as `into` (all of it) or reaches by copies (`IntoMemory`):
+/// the file's bytes, into the part
 /// the request names, and the reply, into `reply`. Returns the reply's length; None if the message is not a
 /// READ_INTO (and so is no business of this function). Reading needs
 /// no permission beyond either channel's.
-pub fn serve_into(store: &mut impl Store, message: &[u8], into: &mut [u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+pub fn serve_into(store: &mut impl Store, message: &[u8], into: &mut (impl IntoMemory + ?Sized), reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
     let request = Request::decode(message).filter(|request| matches!(request.op, protocol::READ_INTO | protocol::READ_INTO_AT))?;
     Some(serve_into_request(store, &request, into, reply))
 }
 
 /// `serve_into`, for a request already read, whose name is a path from
 /// the root (`nodes` works it out).
-pub(crate) fn serve_into_request(store: &mut impl Store, request: &Request, into: &mut [u8], reply: &mut [u8; MESSAGE_MAX]) -> usize {
+pub(crate) fn serve_into_request(store: &mut impl Store, request: &Request, into: &mut (impl IntoMemory + ?Sized), reply: &mut [u8; MESSAGE_MAX]) -> usize {
+    let size = into.size();
     // The window. READ_INTO: from the offset, at most READ_INTO_MAX,
     // and none of it past the object's end. READ_INTO_AT: the place the
     // request names, whole within the object and READ_INTO_MAX.
@@ -1599,18 +2380,18 @@ pub(crate) fn serve_into_request(store: &mut impl Store, request: &Request, into
         place.and_then(|(start, length)| {
             let start = usize::try_from(start).ok()?;
             let length = usize::try_from(length).ok().filter(|&length| length <= protocol::READ_INTO_MAX)?;
-            let end = start.checked_add(length).filter(|&end| end <= into.len())?;
+            let end = start.checked_add(length).filter(|&end| end <= size)?;
             Some((start, end))
         })
     } else {
-        let start = usize::try_from(request.number).unwrap_or(usize::MAX).min(into.len());
-        Some((start, start + (into.len() - start).min(protocol::READ_INTO_MAX)))
+        let start = usize::try_from(request.number).unwrap_or(usize::MAX).min(size);
+        Some((start, start + (size - start).min(protocol::READ_INTO_MAX)))
     };
     let Some((start, end)) = window else {
         reply[0] = Status::BadRequest as u8;
         return 1;
     };
-    match store.read(request.name, request.number, &mut into[start..end]) {
+    match into.read_into(store, request.name, request.number, start, end) {
         Ok(n) => {
             reply[0] = Status::Ok as u8;
             reply[1..9].copy_from_slice(&(n as u64).to_le_bytes());
@@ -1628,14 +2409,14 @@ pub(crate) fn serve_into_request(store: &mut impl Store, request: &Request, into
 /// names, written into the file, and the reply into `reply`. Returns
 /// the reply's length; None if the message is not a WRITE_FROM. A
 /// change: refused on the read-only channel.
-pub fn serve_from(store: &mut impl Store, access: Access, message: &[u8], from: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+pub fn serve_from(store: &mut impl Store, access: Access, message: &[u8], from: &mut (impl FromMemory + ?Sized), reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
     let request = Request::decode(message).filter(|request| request.op == protocol::WRITE_FROM)?;
     Some(serve_from_request(store, access, &request, from, reply))
 }
 
 /// `serve_from`, for a request already read, its name a path from the
 /// root.
-pub(crate) fn serve_from_request(store: &mut impl Store, access: Access, request: &Request, from: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> usize {
+pub(crate) fn serve_from_request(store: &mut impl Store, access: Access, request: &Request, from: &mut (impl FromMemory + ?Sized), reply: &mut [u8; MESSAGE_MAX]) -> usize {
     let written = (|| {
         if access == Access::ReadOnly {
             return Err(Status::ReadOnly);
@@ -1647,7 +2428,7 @@ pub(crate) fn serve_from_request(store: &mut impl Store, access: Access, request
         if length > protocol::WRITE_FROM_MAX {
             return Err(Status::BadRequest);
         }
-        let bytes = start.checked_add(length).and_then(|end| from.get(start..end)).ok_or(Status::BadRequest)?;
+        let bytes = start.checked_add(length).and_then(|end| from.bytes(start, end)).ok_or(Status::BadRequest)?;
         store.write(request.name, request.number, bytes)
     })();
     match written {
@@ -1699,6 +2480,19 @@ pub fn open_stream(store: &mut impl Store, access: Access, message: &[u8], reply
 
 /// `open_stream`, for a request already read, its name a path from the
 /// root.
+/// LINK, as both ways of serving it do (`answer_request`, and
+/// `Nodes::dispatch` for a channel's requests): a second name for
+/// `name`. A socket's node has one name (unix-named-2): its listener's
+/// port is kept by that name, and a second would reach the node without
+/// it - NotPermitted (EPERM, as link says where it may not), before any
+/// store is asked.
+pub(crate) fn link_node(store: &mut impl Store, name: &str, to: &str) -> Result<(), Status> {
+    if matches!(store.stat(name), Ok((Kind::Socket, _))) {
+        return Err(Status::NotPermitted);
+    }
+    store.link(name, to)
+}
+
 pub(crate) fn open_stream_request(store: &mut impl Store, access: Access, request: &Request, reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Stream>) {
     let opened = (|| {
         let path = alloc::string::String::from(request.name);
@@ -1708,6 +2502,7 @@ pub(crate) fn open_stream_request(store: &mut impl Store, access: Access, reques
                 match store.stat(request.name) {
                     Ok((Kind::Directory, _)) => return Err(Status::IsDirectory),
                     Ok((Kind::Symlink, _)) => return Err(Status::Link),
+                    Ok((Kind::Socket, _)) => return Err(Status::NotSupported),
                     Ok((Kind::File, _)) if keep == 0 => store.truncate(request.name, 0)?,
                     Ok((Kind::File, _)) => {}
                     Err(Status::NotFound) => {
@@ -1720,6 +2515,7 @@ pub(crate) fn open_stream_request(store: &mut impl Store, access: Access, reques
             (protocol::STREAM_IN, offset) => match store.stat(request.name)? {
                 (Kind::Directory, _) => Err(Status::IsDirectory),
                 (Kind::Symlink, _) => Err(Status::Link),
+                (Kind::Socket, _) => Err(Status::NotSupported),
                 (Kind::File, _) => Ok(Stream::In { path, offset }),
             },
             _ => Err(Status::BadRequest),
@@ -1790,6 +2586,20 @@ pub enum Access {
     ReadOnly,
 }
 
+/// REMOVE with REMOVE_WIPED (k184-wipe-1): `name` - a file, not a
+/// directory - removed and its bytes wiped (`Store::remove_wiped`); the
+/// answer WIPED, then what was done. Whether it is open is the caller's
+/// to ask first (`nodes`).
+pub(crate) fn remove_wiped(store: &mut impl Store, name: &str, out: &mut [u8]) -> Result<usize, Status> {
+    if store.stat(name)?.0 == Kind::Directory {
+        return Err(Status::IsDirectory);
+    }
+    let done = store.remove_wiped(name)?;
+    out[..8].copy_from_slice(&protocol::WIPED.to_le_bytes());
+    out[8] = done;
+    Ok(9)
+}
+
 /// The payload of the reply, written into `out`.
 fn answer(store: &mut impl Store, access: Access, message: &[u8], out: &mut [u8]) -> Result<usize, Status> {
     if protocol::old_form(message) {
@@ -1842,6 +2652,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             | protocol::REMOVE
             | protocol::STALL
             | protocol::CRASH
+            | protocol::DROP_CACHE
             | protocol::MKDIR
             | protocol::RENAME
             | protocol::TOUCH
@@ -1872,34 +2683,26 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
     };
     match request.op {
         protocol::LIST => {
-            let mut at = 0;
             let mut from = usize::try_from(request.number).unwrap_or(usize::MAX);
             if let Some((_, place)) = hidden {
                 if from >= place {
                     from = from.saturating_add(1);
                 }
             }
-            store.list(name, from, &mut |name, kind, size| {
+            let mut listing = protocol::Listing::new(out, protocol::wants_ids(request.data));
+            store.list_identified(name, from, &mut |name, kind, size, file| {
                 if hidden.is_some_and(|(hidden, _)| hidden == name) {
                     return true;
                 }
-                let entry = 1 + name.len() + 1 + 8;
-                if at + entry > out.len() {
-                    return false;
-                }
-                out[at] = name.len() as u8;
-                out[at + 1..at + 1 + name.len()].copy_from_slice(name.as_bytes());
-                out[at + 1 + name.len()] = kind as u8;
-                out[at + 2 + name.len()..at + entry].copy_from_slice(&size.to_le_bytes());
-                at += entry;
-                true
+                listing.add(name, kind, size, file)
             })?;
-            Ok(at)
+            Ok(listing.length())
         }
         protocol::READ => store.read(name, request.number, out),
         protocol::WRITE => Ok(put_number(out, store.write(name, request.number, request.data)?)),
         protocol::WRITE_WHOLE => Ok(put_number(out, store.write_whole(name, request.data)?)),
         protocol::TRUNCATE => store.truncate(name, request.number).map(|()| 0),
+        protocol::REMOVE if request.number == protocol::REMOVE_WIPED => remove_wiped(store, name, out),
         protocol::REMOVE => store.remove(name).map(|()| 0),
         protocol::STAT => {
             // `stat`, not `lstat`: the client follows the link (J77).
@@ -1907,7 +2710,8 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             out[8] = all.kind as u8;
             out[9..17].copy_from_slice(&all.stamp.to_le_bytes());
             out[17..25].copy_from_slice(&all.time.to_le_bytes());
-            all.meta.write(&mut out[25..protocol::STAT_SIZE]);
+            all.meta.write(&mut out[25..protocol::STAT_SIZE_META]);
+            out[protocol::STAT_SIZE_META..protocol::STAT_SIZE].copy_from_slice(&all.file.to_le_bytes());
             put_number(out, all.size);
             Ok(protocol::STAT_SIZE)
         }
@@ -1934,7 +2738,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         }
         protocol::LINK => {
             let to = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
-            store.link(name, to).map(|()| 0)
+            link_node(store, name, to).map(|()| 0)
         }
         // Attributes (J111) are of what a symbolic link points to: the
         // client follows it (J77), as for a READ.
@@ -2030,6 +2834,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         }
         protocol::STALL if request.number <= protocol::STALL_MAX => Ok(0),
         protocol::CRASH => Ok(0),
+        protocol::DROP_CACHE => Ok(put_number(out, store.cache_drop())),
         protocol::ACCESS => {
             out[0] = u8::from(access == Access::ReadOnly);
             Ok(1)
@@ -2073,7 +2878,42 @@ mod idl_tests {
             Trim = protocol::TRIM, QuotaGet = protocol::QUOTA_GET, QuotaSet = protocol::QUOTA_SET, Resize = protocol::RESIZE,
             WriteWhole = protocol::WRITE_WHOLE, ReadIntoAt = protocol::READ_INTO_AT,
             Snapshot = protocol::SNAPSHOT, Clone = protocol::CLONE, Rollback = protocol::ROLLBACK, UserKey = protocol::USER_KEY,
+            ShmOpen = protocol::SHM_OPEN, ShmSize = protocol::SHM_SIZE, ShmUnlink = protocol::SHM_UNLINK,
+            SockBind = protocol::SOCK_BIND, SockConnect = protocol::SOCK_CONNECT,
+            Ring = protocol::RING,
+            DropCache = protocol::DROP_CACHE,
         );
+    }
+
+    #[test]
+    fn a_sockets_connection_is_no_request() {
+        // Every request's byte as the IDL writes them out (protocols'
+        // OPS: a request added later is in it), and FLOCK and LOCK,
+        // which it does not list; the tag is HERE with a byte the IDL
+        // reserves (RESERVED), which no request may be given.
+        let ops = protocols::files::OPS.iter().copied().chain([protocol::FLOCK, protocol::LOCK]);
+        let tag = protocol::SOCK_CONNECTION;
+        assert_eq!(tag & protocol::HERE, protocol::HERE);
+        assert!(protocols::files::RESERVED.contains(&(tag & !protocol::HERE)));
+        for op in ops {
+            assert_ne!(op, tag & !protocol::HERE, "op {op}");
+            assert_ne!(op, tag, "op {op}");
+        }
+        assert!(protocols::files::OPS.contains(&protocol::SOCK_CONNECT), "OPS is every request's");
+        assert!(!protocol::old_form(&[tag]) && !protocol::old_form(&[tag & !protocol::HERE]));
+        assert_ne!(tag, b'C', "WRITE's byte, as unix-named-1 had it");
+    }
+
+    #[test]
+    fn a_shared_objects_name_is_one_name() {
+        for good in ["a", "sem.lock", "x y", &"n".repeat(255)] {
+            assert!(protocol::shm_name_ok(good), "{good}");
+        }
+        for bad in ["", "/a", "a/b", "a/", ".", "..", "a\0b", &"n".repeat(256)] {
+            assert!(!protocol::shm_name_ok(bad), "{bad:?}");
+        }
+        assert_eq!(protocol::SHM_CREATE & protocol::SHM_EXCLUSIVE & protocol::SHM_WRITE, 0);
+        assert_eq!(protocol::SHM_CREATE | protocol::SHM_EXCLUSIVE | protocol::SHM_WRITE, 7);
     }
 
     #[test]
@@ -2085,10 +2925,15 @@ mod idl_tests {
         answer[10..18].copy_from_slice(&7u64.to_le_bytes());
         answer[18..26].copy_from_slice(&9u64.to_le_bytes());
         meta.write(&mut answer[26..]);
+        answer[1 + protocol::STAT_SIZE_META..].copy_from_slice(&0x1_0000_0005u64.to_le_bytes());
         let read = idl::Described::decode(&answer).unwrap();
         assert_eq!((read.size, read.kind, read.stamp, read.modified), (42, 0, 7, 9));
         assert_eq!((read.owner, read.group, read.mode, read.changed, read.accessed, read.links), (1, 2, 0o640, 3, 4, 1));
         assert_eq!(protocol::meta(&answer[1..]), meta);
+        // Version 3's `file` (k264-3); a version 2 answer has none: 0.
+        assert_eq!((read.file, protocol::file(&answer[1..])), (0x1_0000_0005, 0x1_0000_0005));
+        assert_eq!(protocol::file(&answer[1..=protocol::STAT_SIZE_META]), 0);
+        assert_eq!(protocol::meta(&answer[1..=protocol::STAT_SIZE_META]), meta);
         let mut link = [0u8; 16];
         link[0] = protocol::Status::Link as u8;
         let n = protocol::link_encode(&mut link[1..], 5, b"real");
@@ -2132,6 +2977,31 @@ mod tests {
         assert_eq!(stamp(store, ""), 0, "a directory has none");
         let (_, payload) = ask(store, Access::ReadOnly, STAT, "a.o", &[]);
         assert_eq!(protocol::stat(&payload), Some((Kind::File, 6)), "the old fields stay where they were");
+    }
+
+    /// DROP_CACHE (fs-cache-2): on a volume through a block cache, every
+    /// clean block let go, the bytes answered, and the files read back
+    /// the same after; refused on a channel for reading only; 0 from a
+    /// store with no cache.
+    #[test]
+    fn drop_cache_empties_the_block_cache_and_only_where_files_may_change() {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        let mut store = DiskStore::mount(taajfs::Cache::new(device, 128)).unwrap();
+        assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "a.txt", &[7u8; 3000]).0, Status::Ok);
+        assert_eq!(ask(&mut store, Access::ReadOnly, protocol::READ, "a.txt", &[]).0, Status::Ok);
+        let held = store.cache_bytes();
+        assert!(held > 0, "nothing kept to give back");
+        assert_eq!(ask(&mut store, Access::ReadOnly, protocol::DROP_CACHE, "", &[]).0, Status::ReadOnly);
+        assert_eq!(store.cache_bytes(), held, "a channel for reading only emptied the cache");
+        let (status, payload) = ask(&mut store, Access::ReadWrite, protocol::DROP_CACHE, "", &[]);
+        assert_eq!((status, protocol::number(&payload)), (Status::Ok, Some(held)));
+        assert_eq!(store.cache_bytes(), 0);
+        let (status, payload) = ask(&mut store, Access::ReadOnly, protocol::READ, "a.txt", &[]);
+        assert_eq!((status, payload), (Status::Ok, alloc::vec![7u8; 3000]));
+        assert!(store.cache_bytes() > 0, "the cache did not fill again");
+        let (status, payload) = ask(&mut RamStore::new(), Access::ReadWrite, protocol::DROP_CACHE, "", &[]);
+        assert_eq!((status, protocol::number(&payload)), (Status::Ok, Some(0)));
     }
 
     #[test]
@@ -2248,7 +3118,7 @@ mod tests {
         let data = [start.to_le_bytes(), length.to_le_bytes()].concat();
         let n = Request { op: protocol::WRITE_FROM, name, number, data: &data }.encode(&mut message).expect("fits");
         let mut reply = [0u8; MESSAGE_MAX];
-        let length = serve_from(store, access, &message[..n], object, &mut reply).expect("a WRITE_FROM");
+        let length = serve_from(store, access, &message[..n], &mut object.to_vec()[..], &mut reply).expect("a WRITE_FROM");
         (Status::from_u8(reply[0]), protocol::number(&reply[1..length]))
     }
 
@@ -2277,7 +3147,7 @@ mod tests {
         assert_eq!(ask(store, Access::ReadOnly, STAT, "g", &[]).0, Status::NotFound);
         let mut message = [0u8; MESSAGE_MAX];
         let n = Request::new(protocol::READ, "f", 0).encode(&mut message).unwrap();
-        assert!(serve_from(store, Access::ReadWrite, &message[..n], &object, &mut [0u8; MESSAGE_MAX]).is_none(), "not a WRITE_FROM");
+        assert!(serve_from(store, Access::ReadWrite, &message[..n], &mut object.clone()[..], &mut [0u8; MESSAGE_MAX]).is_none(), "not a WRITE_FROM");
     }
 
     fn contents_all(store: &mut impl Store, name: &str) -> Vec<u8> {
@@ -2334,7 +3204,7 @@ mod tests {
     }
 
     fn give(store: &mut impl Store, access: Access, file: &str, name: &str, kind: u32, value: &[u8]) -> Status {
-        let mut data = [0u8; 4096 + 300];
+        let mut data = [0u8; protocol::MESSAGE_MAX];
         let length = protocol::attribute_data(&mut data, name, value).expect("fits");
         ask_number(store, access, protocol::ATTR_WRITE, file, u64::from(kind), &data[..length]).0
     }
@@ -2346,8 +3216,10 @@ mod tests {
     }
 
     /// The same for both stores that keep attributes (J111): given, read,
-    /// listed, replaced, taken; refused on a read-only channel, on a
-    /// directory, too many, of the wrong size; and kept by a rename.
+    /// listed, replaced, taken; refused on a read-only channel, too many,
+    /// of the wrong size; and kept by a rename. A directory's and the
+    /// root's too (taajfs-attrs-2, TaajFS version 23), kept by a rename
+    /// of the directory.
     fn attributes_work(store: &mut impl Store) {
         use taajfs::format::attribute_type::{INT32, STRING};
         assert_eq!(ask(store, Access::ReadWrite, WRITE, "mail", b"Hello").0, Status::Ok);
@@ -2366,9 +3238,20 @@ mod tests {
         assert_eq!(give(store, Access::ReadOnly, "mail", "x", STRING, b"1"), Status::ReadOnly);
         assert_eq!(ask(store, Access::ReadOnly, protocol::ATTR_REMOVE, "mail", b"rating").0, Status::ReadOnly);
         assert_eq!(give(store, Access::ReadWrite, "mail", "short", INT32, &[1, 2]), Status::BadRequest);
-        assert_eq!(give(store, Access::ReadWrite, "d", "x", STRING, b"1"), Status::IsDirectory);
         assert_eq!(give(store, Access::ReadWrite, "none", "x", STRING, b"1"), Status::NotFound);
-        assert_eq!(give(store, Access::ReadWrite, "mail", "big", STRING, &[b'a'; 4070]), Status::TooBig);
+        assert_eq!(give(store, Access::ReadWrite, "none/deeper", "x", STRING, b"1"), Status::NotFound);
+        // Values as long as a request carries (TaajFS version 24: past
+        // one block), until the list holds no more.
+        let long = |i: usize| (0..protocol::ATTRIBUTE_SENT_MAX).map(|j| (j * 7 + i) as u8).collect::<Vec<u8>>();
+        for i in 0..8 {
+            assert_eq!(give(store, Access::ReadWrite, "mail", &format!("v{i}"), STRING, &long(i)), Status::Ok, "v{i}");
+        }
+        assert_eq!(give(store, Access::ReadWrite, "mail", "v8", STRING, &long(8)), Status::TooBig);
+        for i in 0..8 {
+            let (status, payload) = ask(store, Access::ReadOnly, protocol::ATTR_READ, "mail", format!("v{i}").as_bytes());
+            assert_eq!((status, &payload[4..]), (Status::Ok, &long(i)[..]), "v{i}");
+            assert_eq!(ask(store, Access::ReadWrite, protocol::ATTR_REMOVE, "mail", format!("v{i}").as_bytes()).0, Status::Ok);
+        }
         assert_eq!(ask_number(store, Access::ReadWrite, protocol::ATTR_WRITE, "mail", 0, &[9, b'a']).0, Status::BadRequest, "a name past the data");
         assert_eq!(listed(store, "d"), vec![]);
         // Kept by a rename; taken away.
@@ -2377,6 +3260,19 @@ mod tests {
         assert_eq!(ask(store, Access::ReadWrite, protocol::ATTR_REMOVE, "d/kept", b"rating").0, Status::Ok);
         assert_eq!(ask(store, Access::ReadWrite, protocol::ATTR_REMOVE, "d/kept", b"rating").0, Status::NoAttribute);
         assert_eq!(listed(store, "d/kept"), vec![(String::from("MAIL:from"), STRING, 3)]);
+        // A directory's, and the root's.
+        assert_eq!(listed(store, "d"), vec![]);
+        assert_eq!(give(store, Access::ReadWrite, "d", "window", STRING, b"10,10"), Status::Ok);
+        assert_eq!(give(store, Access::ReadOnly, "d", "window", STRING, b"0,0"), Status::ReadOnly);
+        assert_eq!(give(store, Access::ReadWrite, "", "volume", STRING, b"home"), Status::Ok);
+        assert_eq!(ask(store, Access::ReadOnly, protocol::ATTR_READ, "d", b"window").1[4..], *b"10,10");
+        assert_eq!(ask(store, Access::ReadWrite, protocol::RENAME, "d", b"e").0, Status::Ok);
+        assert_eq!(listed(store, "e"), vec![(String::from("window"), STRING, 5)]);
+        assert_eq!(listed(store, "e/kept"), vec![(String::from("MAIL:from"), STRING, 3)]);
+        assert_eq!(listed(store, ""), vec![(String::from("volume"), STRING, 4)]);
+        assert_eq!(ask(store, Access::ReadWrite, protocol::ATTR_REMOVE, "e", b"window").0, Status::Ok);
+        assert_eq!(listed(store, "e"), vec![]);
+        assert_eq!(ask(store, Access::ReadWrite, protocol::RENAME, "e", b"d").0, Status::Ok);
     }
 
     #[test]
@@ -2643,9 +3539,9 @@ mod tests {
         old[0] = 14;
         let (n, stream) = open_stream(&mut store, Access::ReadWrite, &old, &mut reply);
         assert_eq!((n, Status::from_u8(reply[0]), stream.is_none()), (1, Status::OldProtocol, true));
-        // VERSION, of any client: the service's, 2.
+        // VERSION, of any client: the service's, 3 (k264-3).
         let n = serve(&mut store, Access::ReadOnly, &[protocol::VERSION_OP, 1, 0], &mut reply);
-        assert_eq!((Status::from_u8(reply[0]), &reply[1..n]), (Status::Ok, &2u16.to_le_bytes()[..]));
+        assert_eq!((Status::from_u8(reply[0]), &reply[1..n]), (Status::Ok, &3u16.to_le_bytes()[..]));
         assert_eq!(protocol::VERSION, protocols::files::VERSION);
     }
 
@@ -2716,6 +3612,78 @@ mod tests {
         assert_eq!(admin(&mut ram, rw, true, protocol::ROLLBACK, 0, &protocol::text8s(&["s"])).0, Status::NotSupported);
         let mut device = store.into_device();
         assert!(taajfs::check::check(&mut device).unwrap().problems.is_empty());
+    }
+
+    /// The tree a request replaces (j114-rest-1): a roll back the live
+    /// one, a clone made or deleted the clone's, anything else none - and
+    /// none on a channel the request will be refused on, so that the
+    /// service looks at nothing for it.
+    #[test]
+    fn the_tree_a_request_replaces() {
+        let message = |op, number, data: &[u8]| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op, name: "", number, data }.encode(&mut message).unwrap();
+            message[..n].to_vec()
+        };
+        let rollback = message(protocol::ROLLBACK, 0, &protocol::text8s(&["s"]));
+        let made = message(protocol::CLONE, protocol::SNAP_TAKE, &protocol::text8s(&["s", "c"]));
+        let deleted = message(protocol::CLONE, protocol::SNAP_DELETE, b"c");
+        let listed = message(protocol::CLONE, protocol::SNAP_LIST, &[]);
+        let snapshot = message(protocol::SNAPSHOT, protocol::SNAP_TAKE, b"s");
+        let allowed = |m: &[u8]| replaced_tree(Access::ReadWrite, true, m);
+        assert_eq!(allowed(&rollback).as_deref(), Some(""));
+        assert_eq!(allowed(&made).as_deref(), Some(".clones/c"));
+        assert_eq!(allowed(&deleted).as_deref(), Some(".clones/c"));
+        assert_eq!(allowed(&listed), None);
+        assert_eq!(allowed(&snapshot), None, "a snapshot taken changes no tree");
+        for m in [&rollback, &made, &deleted] {
+            assert_eq!(replaced_tree(Access::ReadOnly, true, m), None, "a read-only root channel is refused");
+            assert_eq!(replaced_tree(Access::ReadWrite, false, m), None, "a file's channel is refused");
+        }
+    }
+
+    /// SNAP_LIST_TIMED (j114-rest-1): each name with when it was taken or
+    /// made, in name order; SNAP_LIST still the names alone; refused as
+    /// SNAP_LIST is; and a name past 255 bytes or a list past a message
+    /// never sent half.
+    #[test]
+    fn snapshots_and_clones_are_listed_with_their_times() {
+        fn at_1765000000() -> u64 {
+            1_765_000_000_000_000_000
+        }
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        store.set_clock(at_1765000000);
+        let rw = Access::ReadWrite;
+        ask(&mut store, rw, WRITE, "f", b"x");
+        for name in ["b", "a"] {
+            assert_eq!(admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_TAKE, name.as_bytes()).0, Status::Ok);
+        }
+        assert_eq!(admin(&mut store, rw, true, protocol::CLONE, protocol::SNAP_TAKE, &protocol::text8s(&["a", "c"])).0, Status::Ok);
+        let (status, payload) = admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_LIST_TIMED, &[]);
+        assert_eq!(status, Status::Ok);
+        assert_eq!(protocol::timed_list(&payload).unwrap(), [("a", 1_765_000_000_000_000_000), ("b", 1_765_000_000_000_000_000)]);
+        let (status, payload) = admin(&mut store, rw, true, protocol::CLONE, protocol::SNAP_LIST_TIMED, &[]);
+        assert_eq!((status, protocol::timed_list(&payload).unwrap()), (Status::Ok, vec![("c", 1_765_000_000_000_000_000)]));
+        assert_eq!(protocol::text8_list(&admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_LIST, &[]).1).unwrap(), ["a", "b"]);
+        assert_eq!(admin(&mut store, Access::ReadOnly, true, protocol::SNAPSHOT, protocol::SNAP_LIST_TIMED, &[]).0, Status::ReadOnly);
+        assert_eq!(admin(&mut ram::RamStore::new(), rw, true, protocol::CLONE, protocol::SNAP_LIST_TIMED, &[]).0, Status::NotSupported);
+        // The records read back whole, or not at all.
+        let mut out = Vec::new();
+        protocol::timed(&mut out, "x", 7);
+        assert_eq!(protocol::timed_list(&out), Some(vec![("x", 7)]));
+        assert_eq!(protocol::timed_list(&out[..out.len() - 1]), None);
+        assert_eq!(protocol::timed_list(&out[..5]), None);
+        assert_eq!(protocol::timed_list(&[]), Some(vec![]));
+        // As many as fit, each whole: 40 snapshots of 20-byte names.
+        for n in 0..40 {
+            admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_TAKE, alloc::format!("snapshot-{n:011}").as_bytes());
+        }
+        let (status, payload) = admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_LIST_TIMED, &[]);
+        assert_eq!(status, Status::Ok);
+        let listed = protocol::timed_list(&payload).unwrap();
+        assert!(payload.len() < MESSAGE_MAX && listed.len() == 42 || payload.len() + 29 > MESSAGE_MAX - 1, "{} of 42 in {} bytes", listed.len(), payload.len());
     }
 
     #[test]

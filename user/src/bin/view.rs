@@ -79,6 +79,10 @@ impl Shown {
 }
 
 /// The window with nothing in it yet: the chooser is being asked.
+/// The kinds of picture `view` opens through the chooser (K279's
+/// extension rules, small-power-1): what `image::decode` reads.
+const PICTURES: &str = "png,jpg,jpeg";
+
 fn draw_empty(app: &mut App) {
     let bounds = app.bounds();
     let panel = app.theme.panel;
@@ -127,7 +131,7 @@ fn main() -> i64 {
                 }
             };
             draw_empty(&mut app);
-            if !app.choose_open("Open a picture") {
+            if !app.choose_open_of("Open a picture", PICTURES) {
                 eprintln!("view: the file chooser could not be asked");
                 return 1;
             }
@@ -174,6 +178,9 @@ fn main() -> i64 {
 fn run(mut app: App, mut shown: Option<Shown>, mut asked: bool) -> i64 {
     // Fitted, or at its own size from (left, top).
     let mut actual: Option<(u32, u32)> = None;
+    // A picture dropped on the window (K233's drops) opens as one chosen
+    // does: the same one-file grant (K279, small-power-1), pictures only.
+    app.take_drops(Some(PICTURES));
     loop {
         let step = 64;
         let bounds = app.bounds();
@@ -199,7 +206,7 @@ fn run(mut app: App, mut shown: Option<Shown>, mut asked: bool) -> i64 {
             }
             // Another picture, from the chooser (K279).
             AppEvent::Key(Key::Char('o')) if !asked => {
-                if app.choose_open("Open a picture") {
+                if app.choose_open_of("Open a picture", PICTURES) {
                     asked = true;
                     log!("asked for a picture");
                 }
@@ -238,6 +245,22 @@ fn run(mut app: App, mut shown: Option<Shown>, mut asked: bool) -> i64 {
                     return 0;
                 }
             }
+            AppEvent::Dropped { name, file, .. } => match taaj::chosen::read_whole(&file, FILE_MAX).map_err(|e| e.describe()).and_then(|bytes| image::decode(&bytes, Limits::default()).map_err(|e| e.describe())) {
+                Ok(picture) => {
+                    let s = Shown::new(name, picture);
+                    log!("dropped {}: {}x{}, shown at {}x{} in window {}", s.name, s.picture.width, s.picture.height, s.fitted.width, s.fitted.height, app.window.id());
+                    let mut title = String::from("view ");
+                    title.extend(s.name.chars().take(26));
+                    app.window.set_title(title.as_bytes());
+                    shown = Some(s);
+                    actual = None;
+                    again = true;
+                }
+                Err(why) => {
+                    log!("{name} (dropped): {why}");
+                    app.say("not a picture");
+                }
+            },
             AppEvent::Key(Key::Char('w')) if shown.is_some() => {
                 let Some(s) = &shown else { continue };
                 let wall = s.picture.fitted(WALL_MOST.0, WALL_MOST.1);

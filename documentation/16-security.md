@@ -110,7 +110,7 @@ watch keyring.out ping 1000
 
 Almost every later section uses this. The keyring hands out a *channel to a key*, never the key. The audit log can be written only by the two programs given its writing channel. The fuzzer's children are started with no handles at all, which is the least authority a program can have.
 
-The keyring's work found one way this could fail silently: a manifest the shell could not parse was read as empty, so the program started with nothing and no one was told. Since entry 327, `user/build.rs` reads every manifest and service file the way the shell and init will, and stops the build on one they would refuse.
+The keyring's work found one way this could fail silently: a manifest the shell could not parse was read as empty, so the program started with nothing and no one was told. Since entry 327 every manifest and service file is read the way the shell and init will read it, and the build stops on one they would refuse: by `user/build.rs` until buildrs-1, and since then by a host test, `make user-files-check`, which every build of user/ runs first.
 
 ### Why this way
 
@@ -865,7 +865,7 @@ A new lock tested by a locksmith tries the picks they know. A fuzzer is a thousa
 
 The verdict is simple: the kernel must survive. A panic (the machine stops) or a hang (the shell no longer answers) fails the test. Calls that end the child itself (`exit`, returning from a signal to a made-up context) are drawn only 1 time in 4,096, so their argument checks are fuzzed too without every child dying at once. The first runs found bugs only in the fuzzer, never in the kernel: about half a million calls from 200 programs on two CPUs. The journal is careful: "That is a result, not a guarantee".
 
-**The parser fuzzers** (entry 162) run on the host with LLVM's own libFuzzer and rustc's stable coverage flags, no outside crates. Each program in `fuzz/src/bin/` is one target; the current list is `acpi_aml`, `acpi_tables`, `avi` (video-1), `devicetree`, `elf`, `fileserver`, `hid_report`, `http`, `jpeg`, `net_wire`, `png`, `png_encode` (paint-1: a picture written and read back must be the same), `taajfs`, `usb_descriptors`, `usb_net` (an ECM, NCM or RNDIS adapter: its descriptors, address, notifications, NTB parameters and blocks, RNDIS's answers and packets; usbnet-2, usbnet-3) `bt_link` (Bluetooth's link between usbbt and btd, and a radio's events and ACL stream as usbbt puts them together; bt-3) `bt_l2cap` (a peer's L2CAP over its links - signalling, configuration, SMP and ATT - with links coming and going, time passing and security changing; every frame sent whole and within its MTU, requests and channels within their bounds; bt-4) `bt_sdp` (what a classic device says it offers: SDP's data elements within their depth and count, an answer joined from pieces within its rounds and size with its continuation state only echoed, a HID record and its report descriptor; bt-sdp-1) and `bt_adv` (what any device in range sends while this host searches - advertising reports and inquiry results merged into a list that never grows past 64, names shown with no control or reordering character; bt-adv-1). A crash found becomes a host test beside the parser's others. Chapter 19 has the details.
+**The parser fuzzers** (entry 162) run on the host with LLVM's own libFuzzer and rustc's stable coverage flags, no outside crates. Each program in `fuzz/src/bin/` is one target; the current list is `acpi_aml`, `acpi_tables`, `avi` (video-1), `devicetree`, `elf`, `fileserver`, `hid_report`, `http`, `jpeg`, `net_wire`, `png`, `png_encode` (paint-1: a picture written and read back must be the same), `taajfs`, `usb_descriptors`, `usb_net` (an ECM, NCM or RNDIS adapter: its descriptors, address, notifications, NTB parameters and blocks, RNDIS's answers and packets; usbnet-2, usbnet-3) `bt_link` (Bluetooth's link between usbbt and btd, and a radio's events and ACL stream as usbbt puts them together; bt-3) `bt_l2cap` (a peer's L2CAP over its links - signalling, configuration, SMP and ATT - with links coming and going, time passing and security changing; every frame sent whole and within its MTU, requests and channels within their bounds; bt-4) `bt_sdp` (what a classic device says it offers: SDP's data elements within their depth and count, an answer joined from pieces within its rounds and size with its continuation state only echoed, a HID record and its report descriptor; bt-sdp-1) and `bt_adv` (what any device in range sends while this host searches - advertising reports and inquiry results merged into a list that never grows past 64, names shown with no control or reordering character; bt-adv-1); fuzz-more-1 added `ttf` (a font file a user installs: its tables, character map, outlines drawn at several sizes and in each rendering, text shaped with its layout tables), `tls` (a TLS server's bytes to the client, from the first record and, with keys the harness works out, after a good ServerHello and after a whole handshake; a client's ClientHello to the server; certificate chains and key files) and `pkg` (a package, a repository's index and the signed program lists, each signed by the harness so the reader gets past the signature; signature blocks as they come, ML-DSA-65's reading of a signature, the installer's text files). A crash found becomes a host test beside the parser's others. Chapter 19 has the details.
 
 **Bluetooth's defaults** (K219, bt-4). Anyone within radio range can talk to a radio, so btd - the host, which holds no hardware - starts each radio closed and refuses whatever is asked of it until pairing exists (bt-5, bt-6):
 - **Hidden:** inquiry scan and page scan off, no LE advertising: a device in range finds nothing and can connect to nothing. No link key is kept in the radio (Delete Stored Link Key at its start).
@@ -1012,7 +1012,7 @@ What makes this hold is the handle table's three rules:
 
 Memory comes zeroed, and can never be made executable:
 
-`kernel/abi/src/lib.rs:111-118`
+`kernel/abi/src/lib.rs:118-125`
 
 ```rust
     /// memory_create(size) - a new memory object of `size` bytes (rounded
@@ -1055,6 +1055,13 @@ For a longer run at the shell: `with programs escape 200 50 random`.
 3. a receiver's buffer taken away (unmapped, freed) while a second process's message is written into it, and a third process keeping fresh pages filled with a pattern, among them the freed frames.
 
 Each probe must see the race end both ways, or nothing was measured. `make race64-test` and `make aarch64-race-test` run 20,000 rounds a probe on four CPUs; the log must end with `race: done - 3 probes, 20000 rounds each, 0 escapes, 0 odd`. To show the probes are not blind, a kernel with two double fetches added on purpose was run once: both were caught within the first 20 rounds (journal NNN-race-1). For a longer run at the shell: `with programs race 100000 random`.
+
+`raceescape` (`user/src/bin/raceescape.rs`, K248's race step) races two more lists a program hands the kernel, run by a program whose manifest is empty, so it holds nothing it may use to get out:
+
+1. OBJECT_WAIT_FOR's (handle, what) pairs, rewritten between a good entry and ones it has not the right to wait on; the only objects ever ready are those it may not wait on, so any Ok is an escape;
+2. a dying thread's robust list, rewritten between its own lock word and two canary words it does not own; the kernel may only mark the own word, and a canary changed at all is an escape.
+
+A third thread gives the list page back (MEMORY_DISCARD) under both, again and again. `make raceescape64-test` and `make aarch64-raceescape-test` run plain `raceescape 20000 1` (not `with programs`) on four CPUs from the ordinary test disk; the log must end with `raceescape: done - 2 probes, 0 escapes, 0 odd` (journal NNN-raceescape-1, NNN-raceescape-2).
 
 ### Read more
 
@@ -1350,7 +1357,7 @@ The user chose two small C libraries, copied unchanged into `ports/` with their 
 | Monocypher 4.0.3 | BLAKE2b, SHA-512, HMAC/HKDF-SHA-512, ChaCha20-Poly1305, X25519, Ed25519, Argon2id | Cure53, 2020 |
 | BearSSL 0.6 | SHA-256, HMAC/HKDF-SHA-256, AES-GCM (constant-time `aes_ct64` and `ghash_ctmul64`) | none published that the author knows of |
 
-Entry 194 corrects its own earlier word: BearSSL was called "audited" when the choice was offered, "and that was wrong". It is there for what Monocypher lacks and for its constant-time design. BLAKE2s is in neither, so the audited suite says `Unsupported` for it.
+Entry 194 corrects its own earlier word: BearSSL was called "audited" when the choice was offered, "and that was wrong". It is there for what Monocypher lacks and for its constant-time design. BLAKE2s is in neither, so the audited suite said `Unsupported` for it until k180-2 gave it HACL\*'s formally verified BLAKE2s (ports/hacl-blake2s); ours was then tested against that and took over in `Chosen`.
 
 Both are reached through one Rust **trait**, `Suite`:
 
@@ -1396,9 +1403,9 @@ int __taaj_audited_aes_gcm_open(const uint8_t *key, size_t key_length, const uin
 }
 ```
 
-`crypto/build.rs` compiles the 18 C files with clang and archives them with `llvm-ar`, with no `cc` crate (no outside crates). The `Audited` side also checks the lengths ours refuses before calling C, "because the libraries assume their callers are right", so that both suites refuse the same things.
+`tools/crypto-c.sh` compiles the 18 C files with clang and archives them with `llvm-ar`, with no `cc` crate (no outside crates). The Makefile runs it before cargo, once for each kind of code (`build/crypto-c/x86_64`, `aarch64`, `riscv64`, `host`), and the crate links the archive with `#[link(name = "taaj_audited", kind = "static")]`; until buildrs-1 a build script, `crypto/build.rs`, did the same work inside cargo, with the same files, flags and order, so the archive is the same bytes. The `Audited` side also checks the lengths ours refuses before calling C, "because the libraries assume their callers are right", so that both suites refuse the same things.
 
-**Two builds on x86_64** (journal entry pq-avx2-1). Since mlkem-2 and mldsa-2, the audited ML-KEM-768 and ML-DSA-65 are mlkem-native's and mldsa-native's. Their AVX2 backends are only compiled in with `-mavx2`, which also lets the compiler use AVX2 anywhere in their C, so one build cannot serve both an old CPU and a new one. `build.rs` therefore compiles each library twice on x86_64: the portable C, and the AVX2 build under its own prefix (`taaj_mlkem_avx2_`, `taaj_mldsa_avx2_`). At the first call, `crypto::audited::backend` checks CPUID (AVX, AVX2, and OSXSAVE, which says the kernel turned XSAVE on) and XGETBV (whether the kernel saves the YMM registers on a switch), and picks AVX2 only if all say yes. The choice is kept; `set_backend` changes it for tests, and `mlkem_backend`/`mldsa_backend` say which it is. On the host the AVX2 build is 2 to 4 times as fast. The tests run every vector and the differential test through each build by name (`AuditedOn<BASELINE>`, `AuditedOn<AVX2>`), and the boot test `tls64-test` checks which build `tlsserve` used: the portable C on QEMU's default CPU, AVX2 with `TAAJ_CPU=host` under KVM.
+**Two builds on x86_64** (journal entry pq-avx2-1). Since mlkem-2 and mldsa-2, the audited ML-KEM-768 and ML-DSA-65 are mlkem-native's and mldsa-native's. Their AVX2 backends are only compiled in with `-mavx2`, which also lets the compiler use AVX2 anywhere in their C, so one build cannot serve both an old CPU and a new one. `crypto-c.sh` therefore compiles each library twice on x86_64: the portable C, and the AVX2 build under its own prefix (`taaj_mlkem_avx2_`, `taaj_mldsa_avx2_`). At the first call, `crypto::audited::backend` checks CPUID (AVX, AVX2, and OSXSAVE, which says the kernel turned XSAVE on) and XGETBV (whether the kernel saves the YMM registers on a switch), and picks AVX2 only if all say yes. The choice is kept; `set_backend` changes it for tests, and `mlkem_backend`/`mldsa_backend` say which it is. On the host the AVX2 build is 2 to 4 times as fast. The tests run every vector and the differential test through each build by name (`AuditedOn<BASELINE>`, `AuditedOn<AVX2>`), and the boot test `tls64-test` checks which build `tlsserve` used: the portable C on QEMU's default CPU, AVX2 with `TAAJ_CPU=host` under KVM.
 
 **A difference found**: Wycheproof has an Ed25519 signature whose R encodes "negative zero" (y = 1, x = 0 with the sign bit set), which RFC 8032 says to reject. Ours refuses it; Monocypher accepts it. It is not a forgery, but a verifier that must accept exactly one encoding of each signature cannot use Monocypher's check as is. The test records it by suite and signature (`ED25519_KNOWN`), so any other difference fails, and this one fails too once a newer Monocypher fixes it.
 
@@ -2106,7 +2113,7 @@ On TheTaaJ (typed by `make boot64-test`): `setting set time.zone utc`, then `aud
 
 ```text
 N TICKS init: stopped dev, when asked
-N TICKS registry: shell gave setting: settings=settings.change
+N TICKS registry: shell gave setting: settings=settings.change settings.admin
 ```
 
 (each starting with the record's number and its time in ticks). The host test is `cargo test` in `servicefile/`.

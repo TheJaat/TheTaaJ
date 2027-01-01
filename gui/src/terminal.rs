@@ -39,28 +39,55 @@ pub struct Place {
 /// Where the band at the top of the screen ends: the desktop's, with
 /// the system's name in it.
 pub fn band_end(screen_height: u32) -> u32 {
-    screen_height / 12
+    (screen_height / 12).min(PANEL_HEIGHT)
 }
+
+/// The panel's height on a screen tall enough (ui-polish-1): was a
+/// twelfth of the screen (64 rows on 768, 90 on 1080) - a slim band now,
+/// as other desktops' panels are.
+pub const PANEL_HEIGHT: u32 = 40;
+
+/// The terminal's size at most, in cells, on a screen with room for
+/// more (ui-polish-1): the classic 80 x 24, so that the desktop shows
+/// round it - it was as big as the screen, and the screen read as a
+/// terminal, not a desktop. Maximised (its box, Super+Up) it fills the
+/// screen as any window does.
+pub const DEFAULT_COLUMNS: usize = 80;
+pub const DEFAULT_ROWS: usize = 24;
 
 /// The terminal's place on a `width` x `height` screen, for a font of
 /// `glyph_width` x `glyph_height` and at most `max_columns` x `max_rows`
-/// cells. None if not even one cell fits.
+/// cells (and DEFAULT_COLUMNS x DEFAULT_ROWS). None if not even one cell
+/// fits.
+///
+/// On a screen 800 pixels wide or more (ui-polish-1), right of the
+/// desktop's column of icons (`look::DESK_COLUMN`), centred in the room
+/// there and under the panel; on a smaller one, as much of the screen as
+/// it can have, as before - there is no room for both.
 pub fn place(width: u32, height: u32, glyph_width: usize, glyph_height: usize, max_columns: usize, max_rows: usize) -> Option<Place> {
     let scale = if width >= 800 { 2 } else { 1 };
     let (cell_width, cell_height) = ((glyph_width + 1) * scale, (glyph_height + 2) * scale);
     let margin = 8 * scale as u32;
     let pad = 3 * scale;
     let frame_top = band_end(height) + margin;
-    let room_x = (width.checked_sub(2 * margin + 2 * BORDER)? as usize).checked_sub(2 * pad)?;
+    // The icons' column, left clear where there is room for it.
+    let left = if scale == 2 { crate::look::DESK_COLUMN } else { margin };
+    let room_x = (width.checked_sub(left + margin + 2 * BORDER)? as usize).checked_sub(2 * pad)?;
     let room_y = (height.checked_sub(frame_top + margin + TITLE_HEIGHT + 2 * BORDER)? as usize).checked_sub(2 * pad)?;
     let (columns, rows) = (room_x / cell_width, room_y / cell_height);
     if columns == 0 || rows == 0 {
         return None;
     }
-    let (columns, rows) = (columns.min(max_columns), rows.min(max_rows));
+    let (most_columns, most_rows) = if scale == 2 { (DEFAULT_COLUMNS, DEFAULT_ROWS) } else { (usize::MAX, usize::MAX) };
+    let (columns, rows) = (columns.min(max_columns).min(most_columns), rows.min(max_rows).min(most_rows));
     let (content_width, content_height) = ((columns * cell_width + 2 * pad) as u32, (rows * cell_height + 2 * pad) as u32);
-    let frame_x = ((width - (content_width + 2 * BORDER)) / 2) as i32;
-    Some(Place { scale, cell_width, cell_height, pad, columns, rows, content_width, content_height, frame_x, frame_y: frame_top as i32, face: Face::Bitmap, baseline: glyph_height.saturating_sub(1) * scale })
+    let (frame_width, frame_height) = (content_width + 2 * BORDER, content_height + TITLE_HEIGHT + 2 * BORDER);
+    let frame_x = (left + (width - left - margin - frame_width) / 2) as i32;
+    // Centred down the room under the panel - a third of the spare room
+    // above it, two thirds below, as a window placed by eye sits.
+    let spare = height - frame_top - margin - frame_height;
+    let frame_y = (frame_top + spare / 3) as i32;
+    Some(Place { scale, cell_width, cell_height, pad, columns, rows, content_width, content_height, frame_x, frame_y, face: Face::Bitmap, baseline: glyph_height.saturating_sub(1) * scale })
 }
 
 /// An extra terminal's window (K?-more-terminals): `columns` x `rows`
@@ -143,6 +170,34 @@ pub fn read_zoom(text: &str) -> ZoomRead {
         ZoomRead::Kept(Face::Vector(size))
     } else {
         ZoomRead::Clamped(Face::Vector(clamped))
+    }
+}
+
+/// The setting the scrollback past what init keeps is set by
+/// (k270-more-1): MiB of the terminal's own memory each pane's history
+/// may take beyond the 960 KiB kept through a crash. 0: none, the kept
+/// history alone.
+pub const SCROLLBACK_SETTING: &str = "terminal.scrollback";
+
+/// SCROLLBACK_SETTING's default: 8 MiB a pane (`console::DEEP_BUDGET`) -
+/// about 95,000 plain lines of 80; four panes, 32 MiB at most.
+pub const SCROLLBACK_DEFAULT_MIB: usize = 8;
+
+/// The most SCROLLBACK_SETTING gives: 256 MiB a pane.
+pub const SCROLLBACK_MAX_MIB: usize = 256;
+
+/// SCROLLBACK_SETTING's value read back: the bytes, and why it is not
+/// the value as written, if it is not. Whatever the file holds gives a
+/// budget, never a panic: a number of MiB up to SCROLLBACK_MAX_MIB as
+/// it is, a bigger one SCROLLBACK_MAX_MIB, anything else the default.
+pub fn read_scrollback(text: &str) -> (usize, Option<&'static str>) {
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return (SCROLLBACK_DEFAULT_MIB << 20, Some("not a number of MiB: the default"));
+    }
+    match text.parse::<usize>() {
+        Ok(mib) if mib <= SCROLLBACK_MAX_MIB => (mib << 20, None),
+        _ => (SCROLLBACK_MAX_MIB << 20, Some("more than the most: the most")),
     }
 }
 
@@ -274,6 +329,37 @@ pub fn zoomed(place: &Place, face: Face, (glyph_width, glyph_height): (usize, us
     Place { face, baseline, ..refit(place, width, height, max_columns, max_rows) }
 }
 
+/// The least grid a kept size must leave at start (K272, term-13's "Not
+/// done"): a shell's prompt and a command on one line, and a few lines of
+/// what it said - or, if the window is smaller than that in the bitmap
+/// font, what the bitmap font gives it, since less is never asked of a
+/// vector face than of the default one.
+pub const FIT_COLUMNS: usize = 40;
+pub const FIT_ROWS: usize = 10;
+
+/// The face a terminal starts in when `face` was kept (K272): `face`
+/// itself if it leaves at least `FIT_COLUMNS` x `FIT_ROWS` (or the bitmap
+/// font's grid, if that is smaller) in `place`, else the largest of
+/// ZOOM_SIZES below it that does, else the bitmap font. A size kept on a
+/// big screen would otherwise start on a small one - or in a small
+/// window - with a cell or two (`refit` keeps at least one), the prompt
+/// cut and nothing readable. Only the start is fitted: the kept setting
+/// stays the user's, for the next start on the bigger screen, and
+/// Ctrl+plus still goes as far as asked.
+pub fn fitting(place: &Place, face: Face, glyph: (usize, usize), max_columns: usize, max_rows: usize) -> Face {
+    let Face::Vector(kept) = face else { return face };
+    let bitmap = zoomed(place, Face::Bitmap, glyph, max_columns, max_rows);
+    let (least_columns, least_rows) = (FIT_COLUMNS.min(bitmap.columns), FIT_ROWS.min(bitmap.rows));
+    let fits = |size: u32| {
+        let at = zoomed(place, Face::Vector(size), glyph, max_columns, max_rows);
+        at.columns >= least_columns && at.rows >= least_rows
+    };
+    if fits(kept) {
+        return face;
+    }
+    ZOOM_SIZES.iter().rev().copied().filter(|&size| size < kept).find(|&size| fits(size)).map_or(Face::Bitmap, Face::Vector)
+}
+
 /// What a link is (K274).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Link {
@@ -343,13 +429,19 @@ pub fn clipboard_write_allowed(value: Option<&str>) -> bool {
 /// A tab's name in the tabs' bar (K271, term-17): its number, and the
 /// title its pane with the keys set (OSC 0, 2, cleaned by the console),
 /// or what it holds - " 2:make " or " 1:split " - cut to `cells`.
-pub fn tab_label(number: usize, title: Option<&str>, split: bool, cells: usize) -> alloc::string::String {
+///
+/// `unseen` (term-tabs-1): a tab not shown whose shells wrote since it
+/// was last shown - "+3:make ", the `+` in the space before the number,
+/// so a label is as wide marked as not, and the number stays where it
+/// was: the bar does not shift under the pointer when output comes.
+pub fn tab_label(number: usize, title: Option<&str>, split: bool, unseen: bool, cells: usize) -> alloc::string::String {
     let what = match title {
         Some(title) if !title.trim().is_empty() => title.trim(),
         _ if split => "split",
         _ => "shell",
     };
-    let mut label: alloc::string::String = alloc::format!(" {number}:{what}");
+    let mark = if unseen { '+' } else { ' ' };
+    let mut label: alloc::string::String = alloc::format!("{mark}{number}:{what}");
     // A cell each (the console's titles are cleaned of controls; a wide
     // character counts as two).
     let mut used = 0;
@@ -895,14 +987,52 @@ impl Node {
 /// pane has the window's pad round its cells, so two panes' cells are
 /// two pads apart: the line between them is drawn in that gap.
 pub fn arrange(place: &Place, tabs: usize, tab: &Node) -> Arranged {
+    let (bar, area, least) = tab_area(place, tabs);
+    let mut arranged = Arranged { bar, panes: alloc::vec::Vec::new(), lines: alloc::vec::Vec::new(), splits: alloc::vec::Vec::new() };
+    tab.place(area, least, &mut 0, &mut arranged);
+    arranged
+}
+
+/// The tabs' bar (when there is more than one tab), the part of the
+/// window a tab's panes share, and a pane's least size in pixels: its
+/// `PANE_COLUMNS_MIN` x `PANE_ROWS_MIN` cells and the pad round them
+/// (`pane`).
+fn tab_area(place: &Place, tabs: usize) -> (Option<gfx::Rect>, gfx::Rect, (u32, u32)) {
     let (width, height) = (place.content_width, place.content_height);
     let bar = (tabs > 1).then(|| gfx::Rect::new(0, 0, width, (place.cell_height + place.pad) as u32));
     let top = bar.map_or(0, |bar| bar.height);
-    let mut arranged = Arranged { bar, panes: alloc::vec::Vec::new(), lines: alloc::vec::Vec::new(), splits: alloc::vec::Vec::new() };
-    // A pane's least: its cells and the pad round them (`pane`).
     let least = ((PANE_COLUMNS_MIN * place.cell_width + 2 * place.pad) as u32, (PANE_ROWS_MIN * place.cell_height + 2 * place.pad) as u32);
-    tab.place(gfx::Rect::new(0, top as i32, width, height.saturating_sub(top)), least, &mut 0, &mut arranged);
-    arranged
+    (bar, gfx::Rect::new(0, top as i32, width, height.saturating_sub(top)), least)
+}
+
+/// What the pane with the keys shows when its split is refused
+/// (`split_fits`; k271-notice-1), over its bottom rows until the next key
+/// or click: why, and what would make room. Before, only the log said it,
+/// and the keys seemed to do nothing.
+pub fn split_refused_notice(below: bool) -> alloc::string::String {
+    let way = if below { "below" } else { "beside" };
+    alloc::format!("No room for a pane {way} this one: each pane keeps {PANE_COLUMNS_MIN} columns and {PANE_ROWS_MIN} rows. Make the window larger, or close a pane (Ctrl+Shift+W).")
+}
+
+/// Whether `pane` of `tab` may be split (term-28, K271: Ctrl+Shift+D
+/// beside, Ctrl+Shift+E below): only if, split, the tab still gives every
+/// pane its least size (`PANE_COLUMNS_MIN` columns, `PANE_ROWS_MIN`
+/// rows) in the window as it is - `arrange` keeps every pane its least
+/// exactly when the part is at least the tab's least (`Node::least`), so
+/// that is what is compared. A split that would make a pane too small to
+/// read is refused, rather than made and squeezed (before term-28 it was
+/// made: `arrange` gave the panes less than their least, down to a
+/// cell). False if `pane` is not in `tab`. A window made smaller later
+/// still squeezes them: a resize is not the terminal's to refuse.
+pub fn split_fits(place: &Place, tabs: usize, tab: &Node, pane: usize, below: bool) -> bool {
+    let mut split = tab.clone();
+    // The new pane's number is never kept or drawn: any other will do.
+    if !split.split(pane, usize::MAX, below) {
+        return false;
+    }
+    let (_, area, least) = tab_area(place, tabs);
+    let (width, height) = split.least(least);
+    width <= area.width && height <= area.height
 }
 
 /// `place`'s cells in a pane of `width` x `height` pixels (K271): its
@@ -929,6 +1059,52 @@ pub fn word_at(line: &[char], column: usize) -> Option<(usize, usize)> {
         end += 1;
     }
     Some((start, end))
+}
+
+/// How many rows a double click's word is looked for in, either side of
+/// the row clicked (k273-wrap-word-1): a word as long as a long path
+/// wrapped many times, and a bound on a click's work whatever a line's
+/// length (a history line may go on for thousands of rows).
+pub const WORD_ROWS: usize = 32;
+
+/// The word under `column` of line `line` (K273, a double click) when a
+/// line may go on in the next (k273-wrap-word-1): a path or an address
+/// that the width wrapped is taken whole, not just its part on the row
+/// clicked. `text(l)` gives line `l`'s characters and, if it goes on in
+/// the next, how many of them are its text (`console::Grid::goes_on`);
+/// lines are `0..lines`. The word's first cell and its last, each a
+/// (line, column); None where `word_at` finds none. At most WORD_ROWS
+/// rows either side are read.
+pub fn word_across(line: usize, column: usize, lines: usize, text: impl Fn(usize) -> (alloc::vec::Vec<char>, Option<usize>)) -> Option<((usize, usize), (usize, usize))> {
+    if line >= lines {
+        return None;
+    }
+    // The first row of the logical line (or WORD_ROWS above).
+    let mut first = line;
+    while first > 0 && line - first < WORD_ROWS && text(first - 1).1.is_some() {
+        first -= 1;
+    }
+    // Its text, row by row, each cell's place kept.
+    let (mut chars, mut places) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
+    let mut clicked = None;
+    let mut l = first;
+    while l < lines {
+        let (row, goes_on) = text(l);
+        let take = goes_on.unwrap_or(row.len()).min(row.len());
+        if l == line {
+            clicked = (column < take).then(|| chars.len() + column);
+        }
+        for (k, &c) in row[..take].iter().enumerate() {
+            chars.push(c);
+            places.push((l, k));
+        }
+        if goes_on.is_none() || l >= line + WORD_ROWS {
+            break;
+        }
+        l += 1;
+    }
+    let (start, end) = word_at(&chars, clicked?)?;
+    Some((places[start], places[end - 1]))
 }
 
 /// A way to move the keys between panes (term-9, K271: Ctrl+Shift and an
@@ -973,8 +1149,453 @@ pub fn neighbour(panes: &[(usize, gfx::Rect)], from: usize, direction: Direction
         .map(|(_, p)| p)
 }
 
+/// The line an underline or a bar cursor is drawn as (DECSCUSR,
+/// term-27), inside a cell `cell_width` by `cell_height` pixels drawn
+/// at `scale`: x, y, width and height from the cell's top-left. Two
+/// pixels of the font thick (so two at scale 1, four at 2), as xterm's
+/// and VTE's are about two of the screen's - never more than the cell,
+/// never less than one pixel. The underline along the cell's bottom
+/// rows, below where the bitmap font's own underline and the default
+/// cursor's line are; the bar along its left columns, where the next
+/// character typed goes.
+pub fn cursor_line(bar: bool, cell_width: usize, cell_height: usize, scale: usize) -> (usize, usize, usize, usize) {
+    let thick = 2 * scale.max(1);
+    if bar {
+        (0, 0, thick.min(cell_width).max(1), cell_height)
+    } else {
+        let thick = thick.min(cell_height).max(1);
+        (0, cell_height.saturating_sub(thick), cell_width, thick)
+    }
+}
+
+/// At most this many matches of the terminal's search are counted
+/// (term-find-count-1, K274): a query that matches most of a long
+/// history is counted no further, so no key typed in the find bar
+/// waits on it. Three digits, as the bar shows them.
+pub const FIND_COUNT_MAX: usize = 999;
+
+/// What the find bar says after the query (term-find-count-1, K274):
+/// "3 of 12" - the match found, counted from the newest, of all there
+/// are in the screen and the history (`console::Grid::count`); "999+"
+/// past FIND_COUNT_MAX (`more`); "?" for a place not known, the match
+/// found being further back than the cap. "(not found)" when there is
+/// none at all, and ", no more" when a search found none further that
+/// way (`missed`) though there are some.
+pub fn find_status(place: Option<usize>, total: usize, more: bool, missed: bool) -> alloc::string::String {
+    use core::fmt::Write;
+    let mut text = alloc::string::String::new();
+    if total == 0 && !more {
+        text.push_str("(not found)");
+        return text;
+    }
+    match place {
+        Some(place) => {
+            let _ = write!(text, "{place} of ");
+        }
+        None => text.push_str("? of "),
+    }
+    let _ = write!(text, "{total}");
+    if more {
+        text.push('+');
+    }
+    if missed {
+        text.push_str(", no more");
+    }
+    text
+}
+
+/// How long a blinking cursor (DECSCUSR's odd shapes, K269) is shown,
+/// then hidden (k269-reports-1), in the terminal's ticks of 10 ms: half
+/// a second each, as most terminals' default.
+pub const BLINK_TICKS: u64 = 50;
+
+/// Whether a blinking cursor is shown at `now`, having been shown since
+/// `since` (the last key or output, which show it again at once, as
+/// xterm does): on for BLINK_TICKS, off for BLINK_TICKS, and so on. A
+/// `now` before `since` (a clock read in another order) is shown.
+pub fn blink_shown(since: u64, now: u64) -> bool {
+    (now.saturating_sub(since) / BLINK_TICKS).is_multiple_of(2)
+}
+
+/// When a blinking cursor shown since `since` next changes, after `now`.
+pub fn blink_next(since: u64, now: u64) -> u64 {
+    let periods = now.saturating_sub(since) / BLINK_TICKS + 1;
+    since.saturating_add(periods.saturating_mul(BLINK_TICKS))
+}
+
+/// What happened to a grid's text while output was written into it
+/// (k274-fold-1): read before and after, to keep the find bar's match on
+/// the same text as the oldest lines of a full history are dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextMoved {
+    /// `console::Grid::scrolls` before and after.
+    pub scrolls: (u32, u32),
+    /// `console::Grid::history_len` before and after.
+    pub history: (usize, usize),
+    /// `console::Grid::alternate` before and after.
+    pub alternate: (bool, bool),
+}
+
+/// The search's found match (a line of `console::Grid::lines`, a
+/// column) after output moved the text (k274-fold-1). Lines are counted
+/// from the oldest kept: each row the main screen scrolled into a full
+/// history drops the oldest, and every line's number falls by one. The
+/// match is kept on its text as long as that text is kept; None if it
+/// was dropped, or if what happened cannot be told (the history emptied
+/// or wrapped again, the alternate screen in or out - scrolls there
+/// push nothing into the history). Untrusted only as a grid's counts
+/// are: any numbers give an answer, never a panic.
+pub fn found_after_output(found: Option<(usize, usize)>, moved: TextMoved) -> Option<(usize, usize)> {
+    let (line, column) = found?;
+    let (before, after) = moved.history;
+    if moved.alternate != (false, false) || after < before {
+        return None;
+    }
+    let pushed = moved.scrolls.1.wrapping_sub(moved.scrolls.0) as usize;
+    let dropped = pushed.saturating_sub(after - before);
+    Some((line.checked_sub(dropped)?, column))
+}
+
+/// What a pane's shell is left with init under, in the terminal's hold
+/// (k271-crash-1): "pane." and a number the terminal gives, never 0.
+pub fn shell_name(id: u32) -> alloc::string::String {
+    alloc::format!("pane.{id}")
+}
+
+/// The number a name in the terminal's hold is a pane's shell under, if
+/// it is one: the hold's names are the terminal's own, but read from
+/// another process (init), so any text gives an answer.
+pub fn shell_id(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("pane.")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|&id| id != 0)
+}
+
+/// The number the next pane's shell is left under: past every one held
+/// (`held` from the hold, any order), so that a new one never takes the
+/// name of a shell a crashed terminal left there; 1 with none. Past
+/// u32::MAX, the smallest number not held.
+pub fn next_shell(held: &[u32]) -> u32 {
+    match held.iter().max() {
+        None => 1,
+        Some(&most) if most < u32::MAX => most + 1,
+        Some(_) => (1..=u32::MAX).find(|id| !held.contains(id)).unwrap_or(1),
+    }
+}
+
+/// A restarted terminal's kept panes and the shells left with init
+/// (k271-crash-1): for each kept pane, in order (`kept`, the number its
+/// shell was left under, as the kept header says), the number to take
+/// its shell back by - or None, a new shell to ask for: the header named
+/// none, or one not held (forgotten: its pane was closed after the text
+/// was last written down). A number is given to one pane at most, the
+/// first naming it (a header found after a crash may say anything). And
+/// the held numbers no kept pane names, in order: shells the crashed
+/// terminal left there after it last wrote its panes down, each given a
+/// tab of its own.
+pub fn shells_back(kept: &[Option<u32>], held: &[u32]) -> (alloc::vec::Vec<Option<u32>>, alloc::vec::Vec<u32>) {
+    let mut left: alloc::vec::Vec<u32> = held.to_vec();
+    left.sort_unstable();
+    left.dedup();
+    let back = kept
+        .iter()
+        .map(|&id| {
+            let id = id.filter(|id| left.contains(id))?;
+            left.retain(|&other| other != id);
+            Some(id)
+        })
+        .collect();
+    (back, left)
+}
+
+/// The kept panes' shells' numbers written into `out` (k271-crash-1, the
+/// end of term's kept header): four bytes each, little-endian, 0 for a
+/// pane with none or none there; as many as fit.
+pub fn write_shells(out: &mut [u8], ids: &[Option<u32>]) {
+    for (k, slot) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *slot = ids.get(k).copied().flatten().unwrap_or(0).to_le_bytes();
+    }
+}
+
+/// Kept pane `k`'s shell's number (from 0), as `write_shells` wrote it:
+/// None for 0, or past the bytes.
+pub fn read_shell(bytes: &[u8], k: usize) -> Option<u32> {
+    let word = bytes.get(4 * k..4 * k + 4)?;
+    Some(u32::from_le_bytes([word[0], word[1], word[2], word[3]])).filter(|&id| id != 0)
+}
+
+/// A pane's line discipline as kept through a crash of the terminal
+/// (K271, m8-small-1): its mode, and the line typed in it so far, not
+/// yet sent - one byte (the mode, its top bit set: written), two of the
+/// line's length (little-endian), then the line: `typed_size(line_max)` bytes in all, the rest zero. A
+/// restarted terminal puts both back (`read_typed`), so a half-typed
+/// command is still there to finish, and a program that asked for raw
+/// keys still gets them. Before, every pane came back in the default
+/// mode with an empty line, and a program in a raw mode had to ask
+/// again.
+pub const fn typed_size(line_max: usize) -> usize {
+    3 + line_max
+}
+
+/// The mode byte's mark that `write_typed` wrote it: bytes all zero (a
+/// pane never written down) read as nothing, not as a raw mode.
+const WRITTEN: u8 = 0x80;
+
+/// Writes `mode` (its top bit clear) and `line` into `out` as `read_typed` reads them; false
+/// (and `out` all zero, which reads as nothing) if `out` is too small.
+pub fn write_typed(out: &mut [u8], mode: u8, line: &[u8]) -> bool {
+    out.fill(0);
+    let Some(rest) = out.get_mut(3..3 + line.len()) else { return false };
+    let Ok(length) = u16::try_from(line.len()) else { return false };
+    rest.copy_from_slice(line);
+    out[0] = WRITTEN | mode;
+    out[1..3].copy_from_slice(&length.to_le_bytes());
+    true
+}
+
+/// A kept pane's mode and half-typed line, as `write_typed` wrote them -
+/// read untrusted, as init's memory after a crash may hold anything:
+/// None unless the mode has only bits of `modes`, the line is at most
+/// `line_max` bytes of printable UTF-8 (what the line discipline keeps
+/// of what is typed: no control code, no DEL), and a mode without
+/// `canonical` has no line (keys in a raw mode are sent at once).
+pub fn read_typed(bytes: &[u8], line_max: usize, modes: u8, canonical: u8) -> Option<(u8, &str)> {
+    let (&mode, rest) = bytes.split_first()?;
+    let length = usize::from(u16::from_le_bytes([*rest.first()?, *rest.get(1)?]));
+    if mode & WRITTEN == 0 {
+        return None;
+    }
+    let mode = mode & !WRITTEN;
+    if mode & !modes != 0 || length > line_max {
+        return None;
+    }
+    let line = core::str::from_utf8(rest.get(2..2 + length)?).ok()?;
+    if line.chars().any(char::is_control) || (mode & canonical == 0 && !line.is_empty()) {
+        return None;
+    }
+    Some((mode, line))
+}
+
+#[cfg(test)]
+mod typed {
+    use super::{read_typed, typed_size, write_typed};
+    use alloc::vec;
+
+    const MODES: u8 = 15;
+    const CANONICAL: u8 = 1;
+
+    #[test]
+    fn a_half_typed_line_and_its_mode_come_back_whole() {
+        let mut out = vec![0u8; typed_size(256)];
+        for (mode, line) in [(7u8, "make -j4 && ./run"), (7, ""), (6, ""), (15, "äöü 日本"), (1, &*"x".repeat(256))] {
+            assert!(write_typed(&mut out, mode, line.as_bytes()));
+            assert_eq!(read_typed(&out, 256, MODES, CANONICAL), Some((mode, line)), "{mode} {line:?}");
+        }
+        // Too long for the room: nothing written, nothing read.
+        assert!(!write_typed(&mut out, 7, &[b'a'; 257]));
+        assert_eq!(out, vec![0u8; typed_size(256)]);
+        assert_eq!(read_typed(&out, 256, MODES, CANONICAL), None, "all zero: nothing, not a raw mode");
+        assert_eq!(read_typed(&[0x87, 3, 0, b'a', b'b', b'c'], 2, MODES, CANONICAL), None, "past line_max");
+    }
+
+    #[test]
+    fn what_a_crash_left_is_read_untrusted() {
+        fn read(bytes: &[u8]) -> Option<(u8, &str)> {
+            read_typed(bytes, 256, MODES, CANONICAL)
+        }
+        assert_eq!(read(&[]), None);
+        assert_eq!(read(&[7]), None);
+        assert_eq!(read(&[0x87, 0]), None);
+        assert_eq!(read(&[0x87, 5, 0, b'a']), None, "the line cut short");
+        assert_eq!(read(&[0x90, 0, 0]), None, "a mode bit not known");
+        assert_eq!(read(&[0x07, 0, 0]), None, "the written mark missing");
+        assert_eq!(read(&[0x86, 1, 0, b'a']), None, "a line in a raw mode");
+        assert_eq!(read(&[0x87, 1, 0, 0x1b]), None, "an escape");
+        assert_eq!(read(&[0x87, 2, 0, b'a', b'\n']), None, "a line's end");
+        assert_eq!(read(&[0x87, 1, 0, 0x7f]), None, "DEL");
+        assert_eq!(read(&[0x87, 2, 0, 0xc3, 0x28]), None, "not UTF-8");
+        assert_eq!(read(&[0x87, 2, 0, 0xc2, 0x85]), None, "a C1 control");
+        assert_eq!(read(&[0x87, 0xff, 0xff]), None, "a length past anything");
+        assert_eq!(read(&[0x87, 2, 0, b'o', b'k', 0xAA]), Some((7, "ok")), "what follows the line is not read");
+    }
+}
+
+/// Whether a pane's history room is to be written again at a save
+/// (small-term-1): its pane's text changed since (output, a new size, a
+/// shorter scrollback), or the room was last written for another pane
+/// (`pane`: the pane's own number, never reused) or for none.
+pub fn history_stale(changed: bool, written_for: Option<u64>, pane: u64) -> bool {
+    changed || written_for != Some(pane)
+}
+
+/// The history rooms of panes no longer there (small-term-1): those past
+/// the `kept` panes written down, of `slots`. Let go of at a save, so a
+/// closed pane's text is not left with init.
+pub fn histories_gone(kept: usize, slots: usize) -> core::ops::Range<usize> {
+    kept.min(slots)..slots
+}
+
+/// The name in the terminal's hold of the memory pane `pane`'s history
+/// is kept in (1 to the panes kept).
+pub fn history_name(pane: usize) -> alloc::string::String {
+    alloc::format!("history.{pane}")
+}
+
+#[cfg(test)]
+mod history {
+    use super::{histories_gone, history_name, history_stale};
+
+    #[test]
+    fn a_room_is_written_again_only_when_its_text_may_differ() {
+        assert!(!history_stale(false, Some(7), 7), "the same pane, nothing new: left as it is");
+        assert!(history_stale(true, Some(7), 7), "its text changed");
+        assert!(history_stale(false, Some(6), 7), "another pane's");
+        assert!(history_stale(false, None, 7), "written for none (new, or come back from a crash)");
+        assert_eq!(histories_gone(1, 3), 1..3, "one pane kept: the second and third rooms go");
+        assert_eq!(histories_gone(3, 3), 3..3);
+        assert_eq!(histories_gone(0, 3), 0..3);
+        assert_eq!(histories_gone(5, 3), 3..3, "more panes than rooms: none go");
+    }
+
+    #[test]
+    fn a_room_is_named_by_its_pane() {
+        assert_eq!(history_name(2), "history.2");
+    }
+}
+
+#[cfg(test)]
+mod shells {
+    use super::{next_shell, read_shell, shell_id, shell_name, shells_back, write_shells};
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn a_shell_is_named_by_a_number_and_read_back() {
+        for id in [1, 7, 4_000_000_000] {
+            assert_eq!(shell_id(&shell_name(id)), Some(id));
+        }
+        for name in ["pane.0", "pane.", "pane.x", "pane.-1", "pane.+3", "pane.99999999999", "window.3", "pane.3 ", ""] {
+            assert_eq!(shell_id(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_shell_never_takes_a_held_name() {
+        assert_eq!(next_shell(&[]), 1);
+        assert_eq!(next_shell(&[3, 9, 1]), 10);
+        assert_eq!(next_shell(&[u32::MAX, 1, 2]), 3);
+        let held = [u32::MAX, 5];
+        assert!(!held.contains(&next_shell(&held)));
+    }
+
+    #[test]
+    fn each_kept_pane_takes_its_own_shell_back_once() {
+        // Panes 1-3 kept, their shells 4, 9 and 2 held, and 11 left by a
+        // pane opened after the text was last written down.
+        assert_eq!(shells_back(&[Some(4), Some(9), Some(2)], &[2, 4, 9, 11]), (vec![Some(4), Some(9), Some(2)], vec![11]));
+        // A pane closed after it (its shell forgotten): a new shell for
+        // it; a pane kept with no shell (no hold then): a new one too.
+        assert_eq!(shells_back(&[Some(4), None, Some(7)], &[4]), (vec![Some(4), None, None], vec![]));
+        // A header naming one shell twice (memory after a crash): the
+        // first pane gets it, the second a new shell.
+        assert_eq!(shells_back(&[Some(5), Some(5)], &[5, 5]), (vec![Some(5), None], vec![]));
+        // Nothing kept: every held shell a tab of its own, in order.
+        assert_eq!(shells_back(&[], &[8, 3]), (vec![], vec![3, 8]));
+    }
+
+    #[test]
+    fn the_kept_numbers_are_written_and_read_whole() {
+        let mut bytes = [0xAAu8; 12];
+        write_shells(&mut bytes, &[Some(1), None, Some(0x0102_0304)]);
+        assert_eq!(bytes, [1, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2, 1]);
+        let read: Vec<Option<u32>> = (0..4).map(|k| read_shell(&bytes, k)).collect();
+        assert_eq!(read, vec![Some(1), None, Some(0x0102_0304), None]);
+        // Fewer numbers than room: the rest 0. More: what fits.
+        write_shells(&mut bytes, &[Some(9)]);
+        assert_eq!((read_shell(&bytes, 0), read_shell(&bytes, 1), read_shell(&bytes, 2)), (Some(9), None, None));
+        write_shells(&mut bytes[..4], &[Some(1), Some(2)]);
+        assert_eq!(read_shell(&bytes, 0), Some(1));
+        assert_eq!(read_shell(&bytes[..6], 1), None, "a number cut short is none");
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_blinking_cursor_is_shown_half_the_time_from_the_last_key() {
+        // k269-reports-1.
+        use super::{blink_next, blink_shown, BLINK_TICKS};
+        let since = 1000;
+        assert!(blink_shown(since, since), "shown at once after a key");
+        assert!(blink_shown(since, since + BLINK_TICKS - 1));
+        assert!(!blink_shown(since, since + BLINK_TICKS), "then hidden");
+        assert!(!blink_shown(since, since + 2 * BLINK_TICKS - 1));
+        assert!(blink_shown(since, since + 2 * BLINK_TICKS), "then shown again");
+        assert!(blink_shown(since, since - 5), "a clock read before the key: shown");
+        assert_eq!(blink_next(since, since), since + BLINK_TICKS);
+        assert_eq!(blink_next(since, since + BLINK_TICKS - 1), since + BLINK_TICKS);
+        assert_eq!(blink_next(since, since + BLINK_TICKS), since + 2 * BLINK_TICKS, "strictly after now");
+        assert_eq!(blink_next(since, 0), since + BLINK_TICKS);
+        // Each change is where the phase flips.
+        for now in since..since + 5 * BLINK_TICKS {
+            let next = blink_next(since, now);
+            assert!(next > now);
+            assert_eq!(blink_shown(since, next - 1), blink_shown(since, now));
+            assert_ne!(blink_shown(since, next), blink_shown(since, now));
+        }
+        assert_eq!(blink_next(u64::MAX - 3, u64::MAX), u64::MAX, "no overflow");
+    }
+
+    #[test]
+    fn the_found_match_stays_on_its_text_as_output_arrives() {
+        use super::{found_after_output, TextMoved};
+        let moved = |scrolls: (u32, u32), history: (usize, usize)| TextMoved { scrolls, history, alternate: (false, false) };
+        // History not full: every row scrolled is kept, no line moves.
+        assert_eq!(found_after_output(Some((10, 3)), moved((5, 9), (100, 104))), Some((10, 3)));
+        // Full: four rows in, four of the oldest out.
+        assert_eq!(found_after_output(Some((10, 3)), moved((5, 9), (5000, 5000))), Some((6, 3)));
+        // Two kept, then two dropped (the history filled on the way).
+        assert_eq!(found_after_output(Some((10, 3)), moved((0, 4), (4998, 5000))), Some((8, 3)));
+        // The match's own text dropped.
+        assert_eq!(found_after_output(Some((3, 0)), moved((0, 4), (5000, 5000))), None);
+        // The count wrapped round u32: still four.
+        assert_eq!(found_after_output(Some((10, 3)), moved((u32::MAX - 1, 2), (5000, 5000))), Some((6, 3)));
+        // Emptied (CSI 3 J) or wrapped again: not to be told.
+        assert_eq!(found_after_output(Some((10, 3)), moved((0, 0), (5000, 12))), None);
+        // The alternate screen: its scrolls push nothing.
+        let full_screen = TextMoved { scrolls: (0, 50), history: (5000, 5000), alternate: (true, true) };
+        assert_eq!(found_after_output(Some((100, 3)), full_screen), None);
+        let left = TextMoved { alternate: (true, false), ..full_screen };
+        assert_eq!(found_after_output(Some((100, 3)), left), None, "nor leaving it");
+        assert_eq!(found_after_output(None, moved((0, 1), (1, 2))), None);
+    }
+
+    #[test]
+    fn the_find_bar_says_which_match_of_how_many() {
+        // term-find-count-1 (K274).
+        assert_eq!(find_status(Some(3), 12, false, false), "3 of 12");
+        assert_eq!(find_status(Some(1), 1, false, false), "1 of 1");
+        assert_eq!(find_status(Some(2), FIND_COUNT_MAX, true, false), "2 of 999+", "capped");
+        assert_eq!(find_status(None, FIND_COUNT_MAX, true, false), "? of 999+", "found past the cap");
+        assert_eq!(find_status(None, 0, false, true), "(not found)");
+        assert_eq!(find_status(None, 0, false, false), "(not found)");
+        assert_eq!(find_status(Some(12), 12, false, true), "12 of 12, no more", "none further back");
+    }
+
+    #[test]
+    fn the_cursors_lines_are_two_font_pixels_at_the_cells_edge() {
+        // term-27: a bitmap cell at scale 2 is 16 by 20 pixels.
+        assert_eq!(cursor_line(false, 16, 20, 2), (0, 16, 16, 4), "underline: the bottom rows");
+        assert_eq!(cursor_line(true, 16, 20, 2), (0, 0, 4, 20), "bar: the left columns");
+        assert_eq!(cursor_line(false, 8, 10, 1), (0, 8, 8, 2));
+        assert_eq!(cursor_line(true, 8, 10, 0), (0, 0, 2, 10), "scale 0 taken as 1");
+        // Never out of the cell, however small it is.
+        assert_eq!(cursor_line(false, 1, 1, 4), (0, 0, 1, 1));
+        assert_eq!(cursor_line(true, 1, 1, 4), (0, 0, 1, 1));
+    }
+
     #[test]
     fn only_a_path_is_a_link_to_open() {
         use alloc::string::String;
@@ -1032,6 +1653,82 @@ mod tests {
         assert_eq!(neighbour(&panes, 9, Up), None, "a pane not shown");
         // One pane: nowhere to go.
         assert_eq!(neighbour(&arrange(&place, 1, &Node::Pane(0)).panes, 0, Right), None);
+    }
+
+    #[test]
+    fn a_refused_split_says_why_in_plain_text() {
+        // k271-notice-1: drawn by term as a link's address is, cell by
+        // cell - so one line of printable ASCII, the least size named.
+        for below in [false, true] {
+            let notice = split_refused_notice(below);
+            assert!(notice.chars().all(|c| c.is_ascii_graphic() || c == ' '), "{notice}");
+            assert!(notice.contains(if below { "below" } else { "beside" }));
+            assert!(notice.contains(&format!("{PANE_COLUMNS_MIN} columns and {PANE_ROWS_MIN} rows")));
+            assert!(notice.contains("Ctrl+Shift+W"));
+        }
+        assert_ne!(split_refused_notice(false), split_refused_notice(true));
+    }
+
+    #[test]
+    fn a_split_that_would_leave_a_pane_too_small_is_refused() {
+        // term-28 (K271). Cells 10x20, pad 4: a pane's least is 8x2
+        // cells and its pad, 88x48 pixels.
+        let place = |width: u32, height: u32| Place { content_width: width, content_height: height, cell_width: 10, cell_height: 20, pad: 4, ..place_on(1024, 768).unwrap() };
+        let all_kept = |place: &Place, tabs: usize, tab: &Node| arrange(place, tabs, tab).panes.iter().all(|(_, r)| r.width >= 88 && r.height >= 48);
+        // Beside: four fit in 352 pixels, a fifth not; 351 holds three.
+        let mut tab = Node::Pane(0);
+        for new in 1..4 {
+            assert!(split_fits(&place(352, 48), 1, &tab, new - 1, false));
+            assert!(tab.split(new - 1, new, false));
+        }
+        assert!(all_kept(&place(352, 48), 1, &tab));
+        assert!(!split_fits(&place(352, 48), 1, &tab, 3, false), "a fifth beside: 440 pixels wanted");
+        assert!(!split_fits(&place(352, 48), 1, &tab, 0, true), "one below another: 96 rows of pixels wanted");
+        assert!(split_fits(&place(352, 96), 1, &tab, 0, true));
+        let mut three = Node::Pane(0);
+        assert!(three.split(0, 1, false) && three.split(1, 2, false));
+        assert!(!split_fits(&place(351, 48), 1, &three, 2, false), "four beside need 352");
+        assert!(!split_fits(&place(351, 48), 1, &three, 0, false), "whichever of them is split");
+        assert!(!split_fits(&place(800, 600), 1, &tab, 9, true), "a pane not in the tab");
+        // The tabs' bar takes a row (24 pixels) from every tab's part.
+        let mut two = Node::Pane(0);
+        assert!(two.split(0, 1, true));
+        assert!(split_fits(&place(200, 144), 1, &two, 1, true));
+        assert!(!split_fits(&place(200, 144), 2, &two, 1, true), "120 rows of pixels under the bar, 144 wanted");
+        assert!(split_fits(&place(200, 168), 2, &two, 1, true));
+        // Nested: 0 | (1 over 2). Splitting 0 below needs no more width;
+        // splitting 2 beside needs 88 more of the right half's, which
+        // the line between 0 and the right half gives if it can.
+        let mut nested = Node::Pane(0);
+        assert!(nested.split(0, 1, false) && nested.split(1, 2, true));
+        assert!(split_fits(&place(176, 96), 1, &nested, 0, true));
+        assert!(!split_fits(&place(263, 96), 1, &nested, 2, false));
+        assert!(split_fits(&place(264, 96), 1, &nested, 2, false));
+        let mut wider = nested.clone();
+        assert!(wider.split(2, 3, false));
+        assert!(all_kept(&place(264, 96), 1, &wider), "the line moved to keep the left pane its least");
+        // Whatever the window and however a tab is split, a split taken
+        // leaves every pane its least, and one refused would not have.
+        for width in (60..700).step_by(37) {
+            for height in (30..420).step_by(23) {
+                for tabs in 1..3 {
+                    let place = place(width, height);
+                    let mut tab = Node::Pane(0);
+                    for new in 1..8 {
+                        let panes = tab.panes();
+                        let (pane, below) = (panes[(new * 5) % panes.len()], new % 3 == 0);
+                        let mut split = tab.clone();
+                        assert!(split.split(pane, new, below));
+                        if split_fits(&place, tabs, &tab, pane, below) {
+                            assert!(all_kept(&place, tabs, &split), "{width}x{height} {tabs} {split:?}");
+                            tab = split;
+                        } else {
+                            assert!(!all_kept(&place, tabs, &split), "{width}x{height} {tabs} {split:?}: refused, but it fits");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1109,18 +1806,18 @@ mod tests {
         let place = place_on(1024, 768).unwrap();
         let arranged = arrange(&place, 1, &Node::Pane(0));
         assert_eq!(arranged.bar, None);
-        assert_eq!(arranged.panes, [(0, gfx::Rect::new(0, 0, 984, 632))]);
+        assert_eq!(arranged.panes, [(0, gfx::Rect::new(0, 0, 864, 492))]);
         let mut two = Node::Pane(0);
         two.split(0, 1, false);
         let arranged = arrange(&place, 2, &two);
-        assert_eq!(arranged.bar, Some(gfx::Rect::new(0, 0, 984, 26)));
-        assert_eq!(arranged.panes, [(0, gfx::Rect::new(0, 26, 492, 606)), (1, gfx::Rect::new(492, 26, 492, 606))]);
+        assert_eq!(arranged.bar, Some(gfx::Rect::new(0, 0, 864, 26)));
+        assert_eq!(arranged.panes, [(0, gfx::Rect::new(0, 26, 432, 466)), (1, gfx::Rect::new(432, 26, 432, 466))]);
         let mut three = two.clone();
         three.split(1, 2, false);
-        assert_eq!(arrange(&place, 1, &three).panes.iter().map(|(_, r)| r.width).sum::<u32>(), 984, "nothing lost to rounding");
+        assert_eq!(arrange(&place, 1, &three).panes.iter().map(|(_, r)| r.width).sum::<u32>(), 864, "nothing lost to rounding");
         // A pane's cells: as many as fit in it with its pad.
-        let half = pane(&place, 492, 606, 320, 120);
-        assert_eq!((half.columns, half.rows), ((492 - 12) / 12, (606 - 12) / 20));
+        let half = pane(&place, 432, 466, 320, 120);
+        assert_eq!((half.columns, half.rows), ((432 - 12) / 12, (466 - 12) / 20));
         assert_eq!(pane(&place, 1, 1, 320, 120).columns, 1);
     }
 
@@ -1142,24 +1839,24 @@ mod tests {
         let arranged = arrange(&place, 1, &tab);
         assert_eq!(arranged.splits.len(), 2);
         let outer = arranged.splits[0];
-        assert_eq!((outer.split, outer.below, outer.size(), outer.least, outer.most), (0, false, 492, least_w, 984 - least_w));
+        assert_eq!((outer.split, outer.below, outer.size(), outer.least, outer.most), (0, false, 432, least_w, 864 - least_w));
         // A share a quarter of the way: the first half a quarter wide.
         assert!(tab.set_share(0, 25));
-        assert_eq!(arrange(&place, 1, &tab).panes[0].1.width, 246);
+        assert_eq!(arrange(&place, 1, &tab).panes[0].1.width, 216);
         // Moved too far either way, by a drag: kept to the least, never 0.
         let (share, size) = outer.share_for(-500).unwrap();
-        assert_eq!(size, least_w);
+        assert!(size >= least_w && size <= least_w + 864 / 100, "{size}: the least, as near as a whole per cent goes");
         assert!(tab.set_share(0, share));
         let arranged = arrange(&place, 1, &tab);
         assert!(arranged.panes.iter().all(|(_, r)| r.width >= least_w && r.height >= least_h), "{:?}", arranged.panes);
         assert_eq!(pane(&place, arranged.panes[0].1.width, arranged.panes[0].1.height, 320, 120).columns, PANE_COLUMNS_MIN);
         let (share, size) = outer.share_for(5000).unwrap();
-        assert!(size <= 984 - least_w && size + 984 / 100 >= 984 - least_w, "{size}: as far as a whole per cent goes");
+        assert!(size <= 864 - least_w && size + 864 / 100 >= 864 - least_w, "{size}: as far as a whole per cent goes");
         assert!(tab.set_share(0, share));
         let arranged = arrange(&place, 1, &tab);
         assert_eq!(arranged.panes[0].1.width, size, "the size it said");
         assert!(arranged.panes.iter().all(|(_, r)| r.width >= least_w), "{:?}", arranged.panes);
-        assert_eq!(arranged.panes.iter().filter(|(p, _)| *p != 2).map(|(_, r)| r.width).sum::<u32>(), 984, "nothing lost");
+        assert_eq!(arranged.panes.iter().filter(|(p, _)| *p != 2).map(|(_, r)| r.width).sum::<u32>(), 864, "nothing lost");
         // A share stored past the least (as a crash's kept shape, or a
         // window made smaller since) is still kept to it by `arrange`.
         assert!(tab.set_share(1, SHARE_MAX));
@@ -1169,7 +1866,7 @@ mod tests {
         let mut row = Node::Pane(0);
         row.split(0, 1, false);
         row.split(1, 2, false);
-        assert_eq!(arrange(&place, 1, &row).splits[0].most, 984 - 2 * least_w);
+        assert_eq!(arrange(&place, 1, &row).splits[0].most, 864 - 2 * least_w);
         // A part too small for both halves: the line does not move.
         let tiny = Place { content_width: 150, ..place };
         let d = arrange(&tiny, 1, &row).splits[0];
@@ -1199,8 +1896,8 @@ mod tests {
         let mut tab = Node::Pane(0);
         tab.split(0, 1, false);
         let d = arrange(&place, 1, &tab).splits[0];
-        assert!(d.near(492, 100, 4) && d.near(488, 100, 4) && d.near(496, 0, 4));
-        assert!(!d.near(487, 100, 4) && !d.near(492, 632, 4));
+        assert!(d.near(432, 100, 4) && d.near(428, 100, 4) && d.near(436, 0, 4));
+        assert!(!d.near(427, 100, 4) && !d.near(432, 492, 4));
     }
 
     #[test]
@@ -1213,6 +1910,43 @@ mod tests {
         assert_eq!(word_at(&line, 2), None, "a blank");
         assert_eq!(word_at(&line, 22), Some((20, 23)));
         assert_eq!(word_at(&line, 99), None);
+    }
+
+    #[test]
+    fn a_double_click_takes_a_word_across_a_wrapped_line() {
+        // k273-wrap-word-1: a path the width wrapped over three rows of
+        // 8, clicked on any of them, is taken whole; the rows' own ends
+        // still end a word.
+        use super::{word_across, WORD_ROWS};
+        use alloc::vec::Vec;
+        let rows = ["ls /usr/", "local/sh", "are/x a", "next", "b"];
+        let goes = [Some(8), Some(8), None, None, None];
+        let text = |l: usize| -> (Vec<char>, Option<usize>) { (rows[l].chars().chain(core::iter::repeat(' ')).take(8).collect(), goes[l]) };
+        let whole = Some(((0, 3), (2, 4)));
+        assert_eq!(word_across(0, 5, 5, text), whole, "on its first row");
+        assert_eq!(word_across(1, 0, 5, text), whole, "on the row between");
+        assert_eq!(word_across(2, 2, 5, text), whole, "on its last row");
+        assert_eq!(word_across(0, 0, 5, text), Some(((0, 0), (0, 1))), "a word on one row");
+        assert_eq!(word_across(2, 6, 5, text), Some(((2, 6), (2, 6))));
+        assert_eq!(word_across(3, 0, 5, text), Some(((3, 0), (3, 3))), "a line that ends ends its word: not joined to the next");
+        assert_eq!(word_across(2, 5, 5, text), None, "a blank");
+        assert_eq!(word_across(9, 0, 5, text), None, "no such line");
+        // A line that ends exactly at the edge is not joined to the next.
+        let goes = [None, None];
+        let text = |l: usize| -> (Vec<char>, Option<usize>) { (["abcdefgh", "ijk"][l].chars().chain(core::iter::repeat(' ')).take(8).collect(), goes[l]) };
+        assert_eq!(word_across(0, 7, 2, text), Some(((0, 0), (0, 7))));
+        assert_eq!(word_across(1, 0, 2, text), Some(((1, 0), (1, 2))));
+        // A wrapped row's text is what its mark says: past it (a wide
+        // character's padding), nothing to click.
+        let goes = [Some(6), None];
+        let text = |l: usize| -> (Vec<char>, Option<usize>) { (["abcdef  ", "gh"][l].chars().chain(core::iter::repeat(' ')).take(8).collect(), goes[l]) };
+        assert_eq!(word_across(0, 7, 2, text), None);
+        assert_eq!(word_across(1, 1, 2, text), Some(((0, 0), (1, 1))));
+        // A line going on for ever: read WORD_ROWS rows either side.
+        let text = |_: usize| -> (Vec<char>, Option<usize>) { (alloc::vec!['x'; 8], Some(8)) };
+        let lines = 10 * WORD_ROWS;
+        let middle = 5 * WORD_ROWS;
+        assert_eq!(word_across(middle, 3, lines, text), Some(((middle - WORD_ROWS, 0), (middle + WORD_ROWS, 7))));
     }
 
     #[test]
@@ -1264,6 +1998,21 @@ mod tests {
                     assert_eq!(all, (0..all.len()).collect::<alloc::vec::Vec<_>>());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_scrollback_setting_is_read_never_refused() {
+        // k270-more-1: MiB a pane, 0 for none; past the most, the most;
+        // anything else, the default.
+        assert_eq!(read_scrollback("8"), (8 << 20, None));
+        assert_eq!(read_scrollback(" 0\n"), (0, None));
+        assert_eq!(read_scrollback("256"), (256 << 20, None));
+        assert_eq!(read_scrollback("257").0, 256 << 20);
+        assert_eq!(read_scrollback("99999999999999999999999999").0, 256 << 20);
+        assert!(read_scrollback("257").1.is_some());
+        for bad in ["", "-1", "8M", "eight", "1.5"] {
+            assert_eq!(read_scrollback(bad), (SCROLLBACK_DEFAULT_MIB << 20, Some("not a number of MiB: the default")), "{bad:?}");
         }
     }
 
@@ -1330,8 +2079,8 @@ mod tests {
         let (w, h, _) = mono_cell(28);
         let refitted = refit(&place, w, h, 160, 60);
         assert_eq!((refitted.content_width, refitted.content_height, refitted.pad), (place.content_width, place.content_height, place.pad));
-        assert_eq!(refitted.columns, (984 - 12) / w);
-        assert_eq!(refitted.rows, (632 - 12) / h);
+        assert_eq!(refitted.columns, (864 - 12) / w);
+        assert_eq!(refitted.rows, (492 - 12) / h);
         // `zoomed` picks the face's cells; back to the bitmap font is where
         // it started.
         let vector = zoomed(&place, Face::Vector(28), (5, 8), 160, 60);
@@ -1340,6 +2089,45 @@ mod tests {
         // Never no cell, never more than the grid holds.
         assert_eq!((refit(&place, 5000, 5000, 160, 60).columns, refit(&place, 5000, 5000, 160, 60).rows), (1, 1));
         assert_eq!(refit(&place, 1, 1, 160, 60).columns, 160);
+    }
+
+    #[test]
+    fn a_kept_size_too_big_for_the_window_starts_smaller() {
+        let glyph = (5, 8);
+        let grid = |place: &Place, face: Face| {
+            let at = zoomed(place, face, glyph, 160, 60);
+            (at.columns, at.rows)
+        };
+        // A big window (the terminal maximised on 1920x1080): every size
+        // fits, kept as it was.
+        let big = window(156, 48, 5, 8, 2);
+        for size in ZOOM_SIZES {
+            assert_eq!(fitting(&big, Face::Vector(size), glyph, 160, 60), Face::Vector(size), "{size} in 1884x972");
+        }
+        assert_eq!(fitting(&big, Face::Bitmap, glyph, 160, 60), Face::Bitmap);
+        // A small screen: 48 leaves too little; the largest that fits is
+        // chosen, and the next size up does not fit.
+        let small = place_on(640, 480).unwrap();
+        let (c, r) = grid(&small, Face::Vector(48));
+        assert!(c < FIT_COLUMNS || r < FIT_ROWS, "48 px must not fit 640x480: {c}x{r}");
+        let Face::Vector(chosen) = fitting(&small, Face::Vector(48), glyph, 160, 60) else { panic!("a vector size fits 640x480") };
+        assert!(chosen < 48);
+        let (c, r) = grid(&small, Face::Vector(chosen));
+        assert!(c >= FIT_COLUMNS && r >= FIT_ROWS, "{chosen}: {c}x{r}");
+        let up = ZOOM_SIZES.iter().copied().find(|&size| size > chosen).unwrap();
+        let (c, r) = grid(&small, Face::Vector(up));
+        assert!(c < FIT_COLUMNS || r < FIT_ROWS, "{up} should not fit: {c}x{r}");
+        // A size that fits is never made smaller.
+        assert_eq!(fitting(&small, Face::Vector(10), glyph, 160, 60), Face::Vector(10));
+        // A window smaller than the least: no more is asked than the
+        // bitmap font gives; if no vector size gives that, the bitmap font.
+        let tiny = window(12, 3, 5, 8, 1);
+        let (bc, br) = grid(&tiny, Face::Bitmap);
+        assert!(bc < FIT_COLUMNS && br < FIT_ROWS);
+        let started = fitting(&tiny, Face::Vector(48), glyph, 160, 60);
+        let (c, r) = grid(&tiny, started);
+        assert!(c >= bc && r >= br, "{started:?}: {c}x{r} against the bitmap's {bc}x{br}");
+        assert_eq!(started, Face::Bitmap, "at scale 1 no vector size is as small as the 5x8 font");
     }
 
     fn link(text: &str, column: usize) -> Option<(String, Link)> {
@@ -1374,12 +2162,22 @@ mod tests {
         for no in [None, Some(""), Some("yes"), Some("Allow"), Some("allow,always"), Some("1"), Some("deny")] {
             assert!(!clipboard_write_allowed(no), "{no:?}");
         }
-        assert_eq!(tab_label(1, None, false, 8), " 1:shell");
-        assert_eq!(tab_label(2, None, true, 10), " 2:split  ");
-        assert_eq!(tab_label(3, Some("make -j4 all"), false, 8), " 3:make ");
-        assert_eq!(tab_label(4, Some("   "), false, 8), " 4:shell");
-        assert_eq!(tab_label(5, Some("中文中文"), false, 8), " 5:中文 ", "wide characters cut whole");
-        assert_eq!(tab_label(1, Some("x"), false, 8).chars().count(), 8);
+        assert_eq!(tab_label(1, None, false, false, 8), " 1:shell");
+        assert_eq!(tab_label(2, None, true, false, 10), " 2:split  ");
+        assert_eq!(tab_label(3, Some("make -j4 all"), false, false, 8), " 3:make ");
+        assert_eq!(tab_label(4, Some("   "), false, false, 8), " 4:shell");
+        assert_eq!(tab_label(5, Some("中文中文"), false, false, 8), " 5:中文 ", "wide characters cut whole");
+        assert_eq!(tab_label(1, Some("x"), false, false, 8).chars().count(), 8);
+        // term-tabs-1: a tab with output not yet seen - the mark in the
+        // space before the number, the width the same, cut the same.
+        assert_eq!(tab_label(2, Some("make"), false, true, 8), "+2:make ");
+        assert_eq!(tab_label(3, Some("make -j4 all"), false, true, 8), "+3:make ");
+        assert_eq!(tab_label(12, None, true, true, 4), "+12:");
+        // A wide character cut whole the same way, marked or not: the two
+        // labels differ only in their first character.
+        let (plain, marked) = (tab_label(7, Some("中文中文"), false, false, 8), tab_label(7, Some("中文中文"), false, true, 8));
+        assert_eq!(plain, " 7:中文 ");
+        assert_eq!(marked, "+7:中文 ");
     }
 
     #[test]
@@ -1442,21 +2240,39 @@ mod tests {
     }
 
     #[test]
-    fn the_terminal_on_qemus_screens_is_where_it_always_was() {
-        // The numbers the display worked out itself before K115, as its
-        // boot logs say ("console 81x31", "window 1 "terminal" opened,
-        // 984x632 at (19, 80)"): the gui tests click and drag the
-        // terminal by them. 1024x768 is the PC's screen in the tests;
-        // 1280x800 is the other one the logs show.
+    fn the_terminal_on_qemus_screens_is_where_the_tests_look() {
+        // The numbers the boot logs say (ui-polish-1: "console 71x24",
+        // "window 1 "terminal" opened, 864x492 at (141, 116)"): the gui
+        // tests click and drag the terminal by them. 1024x768 is the
+        // PC's screen in the tests; 1280x800 is the other one the logs
+        // show. (Before ui-polish-1: 81x31 at (19, 80) and 102x33 at
+        // (21, 82) - the whole screen.)
         let place = place_on(1024, 768).unwrap();
         assert_eq!((place.scale, place.cell_width, place.cell_height, place.pad), (2, 12, 20, 6));
-        assert_eq!((place.columns, place.rows), (81, 31));
-        assert_eq!((place.content_width, place.content_height), (984, 632));
-        assert_eq!((place.frame_x, place.frame_y), (19, 80));
+        assert_eq!((place.columns, place.rows), (71, 24));
+        assert_eq!((place.content_width, place.content_height), (864, 492));
+        assert_eq!((place.frame_x, place.frame_y), (141, 116));
         let place = place_on(1280, 800).unwrap();
-        assert_eq!((place.columns, place.rows), (102, 33));
-        assert_eq!((place.content_width, place.content_height), (1236, 672));
-        assert_eq!((place.frame_x, place.frame_y), (21, 82));
+        assert_eq!((place.columns, place.rows), (80, 24));
+        assert_eq!((place.content_width, place.content_height), (972, 492));
+        assert_eq!((place.frame_x, place.frame_y), (215, 126));
+        // Right of the desktop's icons, under the panel, on the screen.
+        for (width, height) in [(800, 600), (1024, 768), (1280, 800), (1920, 1080), (2560, 1440)] {
+            let place = place_on(width, height).unwrap();
+            assert!(place.frame_x as u32 >= crate::look::DESK_COLUMN, "{width}x{height}");
+            assert!(place.frame_y as u32 > band_end(height), "{width}x{height}");
+            assert!(place.frame_x as u32 + place.content_width + 2 * BORDER <= width, "{width}x{height}");
+            assert!(place.frame_y as u32 + TITLE_HEIGHT + place.content_height + 2 * BORDER <= height, "{width}x{height}");
+            assert!(place.columns <= DEFAULT_COLUMNS && place.rows <= DEFAULT_ROWS);
+        }
+    }
+
+    #[test]
+    fn the_panel_is_slim_on_a_tall_screen() {
+        assert_eq!(band_end(768), 40);
+        assert_eq!(band_end(1080), 40);
+        assert_eq!(band_end(480), 40);
+        assert_eq!(band_end(360), 30, "a twelfth of a low screen");
     }
 
     #[test]
@@ -1472,8 +2288,13 @@ mod tests {
 
     #[test]
     fn the_grid_limits_cap_the_cells() {
-        let place = place_on(2048, 2048).unwrap();
-        assert_eq!((place.columns, place.rows), (160, 60));
+        let capped = place_on(2048, 2048).unwrap();
+        assert_eq!((capped.columns, capped.rows), (DEFAULT_COLUMNS, DEFAULT_ROWS));
+        let limited = place(2048, 2048, 5, 8, 40, 10).unwrap();
+        assert_eq!((limited.columns, limited.rows), (40, 10));
+        // A small screen (scale 1) has no 80 x 24 cap: as much as fits.
+        let small = place(799, 2000, 5, 8, 320, 120).unwrap();
+        assert!(small.columns > DEFAULT_COLUMNS && small.rows > DEFAULT_ROWS);
     }
 
     #[test]

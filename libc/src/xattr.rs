@@ -17,7 +17,7 @@
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void};
 
-use taaj::files::{attribute_type, valid_attribute_value, File, FileError, Files, Kind, Status, ATTRIBUTE_VALUE_MAX};
+use taaj::files::{attribute_type, valid_attribute_value, File, FileError, Files, Kind, Status, ATTRIBUTE_SENT_MAX};
 
 use crate::at::AT_FDCWD;
 use crate::descriptors::{fail, reason, text, with, Open};
@@ -173,7 +173,9 @@ unsafe fn set(target: Result<Option<Target>, c_int>, name: *const c_char, value:
     if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0 || flags == XATTR_CREATE | XATTR_REPLACE {
         return fail(EINVAL);
     }
-    if size > ATTRIBUTE_VALUE_MAX {
+    // What one request carries (XATTR_SIZE_MAX): TaajFS keeps longer
+    // values (version 24), but the file protocol does not send them yet.
+    if size > ATTRIBUTE_SENT_MAX {
         return fail(crate::errno::E2BIG);
     }
     let bytes: &[u8] = if size == 0 {
@@ -189,9 +191,16 @@ unsafe fn set(target: Result<Option<Target>, c_int>, name: *const c_char, value:
         Ok(None) => return fail(EPERM),
         Err(code) => return fail(code),
     };
+    // The type it has, kept if the value fits it. A file's channel opened
+    // to write only (O_WRONLY: the file service refuses it the
+    // attributes, NotPermitted - they are user data, k275-chooser-1)
+    // cannot say: the value is written as given, raw - unless the caller
+    // asked that it be there already or not (XATTR_CREATE, XATTR_REPLACE),
+    // which cannot be told either: EPERM.
     let had = match target.read(attribute) {
         Ok((kind, _)) => Some(kind),
         Err(FileError::Refused(Status::NoAttribute)) => None,
+        Err(FileError::Refused(Status::NotPermitted)) if flags == 0 => None,
         Err(error) => return fail(refused(error)),
     };
     match (had, flags) {
@@ -281,7 +290,8 @@ pub unsafe extern "C" fn fgetxattr(fd: c_int, name: *const c_char, value: *mut c
 /// `setxattr(path, name, value, size, flags)`: gives the file the
 /// attribute. ENOSPC if its attributes would no longer fit their 4 KiB,
 /// E2BIG for a value past XATTR_SIZE_MAX, ENOTSUP where the store keeps
-/// none, EPERM for a directory (none here).
+/// none, EPERM for a directory where the store keeps none for one (TaajFS
+/// and /tmp keep a directory's since taajfs-attrs-2).
 ///
 /// # Safety
 /// `path` and `name` null or strings; `value` `size` bytes.

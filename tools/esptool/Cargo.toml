@@ -1,0 +1,11 @@
+[package]
+name = "esptool"
+version = "0.1.0"
+edition = "2021"
+description = "TheTaaJ's own EFI system partition images (selfbuild-6): what mkfs.fat -C, mmd and mcopy make, byte for byte, with TheTaaJ's FAT code; on the host and on TheTaaJ"
+publish = false
+
+[dependencies]
+# TheTaaJ's FAT (core and alloc only): what install writes the EFI
+# partition with, and the file service reads it with.
+fat = { path = "../../fat" }

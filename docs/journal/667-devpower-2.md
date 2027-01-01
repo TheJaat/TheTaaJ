@@ -50,7 +50,7 @@ None found.
 ## What is still missing
 
 - Matching each PCI function to its companion by `_ADR` under a bridge. Only the paths are used now, so `_PS3` runs whether or not the kernel's D3hot did.
-- `_PR0`/`_PR3` power resources, and D3cold.
+- ~~`_PR0`/`_PR3` power resources, and D3cold.~~ Done in devpower-3 (NNN-devpower-3).
 - `_S3D` (the deepest D-state allowed in S3).
 - A GPE block device's `_PRW`.
 

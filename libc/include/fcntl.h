@@ -17,10 +17,17 @@ extern "C" {
 #define O_EXCL   0200   /* with O_CREAT: fail if it is there */
 #define O_TRUNC  01000  /* empty it first */
 #define O_APPEND 02000  /* every write goes at the end */
+/* Each write returns once it is on the disk (write-batch-1: a plain
+ * write is otherwise on it within 50 ms, or at fsync). Linux's numbers:
+ * O_SYNC includes O_DSYNC's bit; here they mean the same. */
+#define O_DSYNC  010000
+#define O_SYNC   04010000
+#define O_RSYNC  O_SYNC
 
 /* Accepted, and meaning nothing more here: a program cannot replace
  * itself with another (exec), so there is nothing to close on it;
- * files never make a program wait; there are no links to follow. */
+ * files never make a program wait. O_NOFOLLOW is looked at: a name
+ * that is itself a symbolic link is not opened, ELOOP (k264-2). */
 #define O_NONBLOCK  04000
 #define O_NDELAY    O_NONBLOCK
 #define O_DIRECTORY 0200000
@@ -33,7 +40,7 @@ extern "C" {
  * directory the descriptor is open on - that directory, wherever it has
  * moved - or, with AT_FDCWD, from the current directory. */
 #define AT_FDCWD -100
-#define AT_SYMLINK_NOFOLLOW 0x100 /* no symbolic links: changes nothing */
+#define AT_SYMLINK_NOFOLLOW 0x100 /* a last symbolic link not followed */
 #define AT_REMOVEDIR 0x200        /* unlinkat: remove a directory */
 #define AT_EACCESS 0x200          /* faccessat: changes nothing */
 #define AT_EMPTY_PATH 0x1000      /* fstatat: "" is the descriptor itself */
@@ -42,10 +49,10 @@ extern "C" {
 /* Opens the file at path. Returns a descriptor - the lowest number
  * not in use - or -1, with the reason in errno.
  *
- * A third argument, the permissions of a file O_CREAT makes, is
- * accepted and not used: files here have no permissions. What a
- * program may do to files is decided by what it was started with
- * (`with files`, `with readonly`), not by the file. */
+ * A third argument, with O_CREAT, is the mode of a file it makes: less
+ * the umask (J122), as on Unix; kept, never enforced - what a program
+ * may do to files is decided by what it was started with (`with
+ * files`, `with readonly`), not by the file. */
 int open(const char *path, int flags, ...);
 /* open, with path taken from the directory dirfd is open on. */
 int openat(int dirfd, const char *path, int flags, ...);

@@ -37,7 +37,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::ffi::{c_char, c_int, c_long, c_void, CStr};
+use core::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use core::ptr;
 use core::sync::atomic::Ordering;
 
@@ -58,15 +58,31 @@ const O_CREAT: c_int = 0o100;
 const O_EXCL: c_int = 0o200;
 const O_TRUNC: c_int = 0o1000;
 const O_APPEND: c_int = 0o2000;
+/// fcntl.h's O_DSYNC and O_SYNC (Linux's numbers; O_SYNC includes
+/// O_DSYNC's bit): each write returns once it is on the disk
+/// (write-batch-1, `synced_write`).
+const O_DSYNC: c_int = 0o10000;
+const O_SYNC: c_int = 0o4010000;
 pub(crate) const O_DIRECTORY: c_int = 0o200000;
+/// fcntl.h's: open no name that is itself a symbolic link (ELOOP).
+pub(crate) const O_NOFOLLOW: c_int = 0o400000;
 
 const SEEK_SET: c_int = 0;
 const SEEK_CUR: c_int = 1;
 const SEEK_END: c_int = 2;
 
 /// Most descriptors a program may have open at once, the three it
-/// starts with among them.
-const OPEN_MAX: usize = 32;
+/// starts with among them. 256: a descriptor handed to a program it
+/// starts is numbered in a byte (abi::descriptors), and the kernel lets
+/// a process hold 1024 handles (abi::HANDLES_MAX). It was 32, and cargo
+/// on TheTaaJ, building four crates at once, could not start the fifth
+/// rustc: its pipes and files took them all ("too many open descriptors",
+/// kernel-build-1; CPython's test_tempfile met it too, k264-1).
+pub(crate) const OPEN_MAX: usize = 256;
+
+/// Close-on-exec, a bit per descriptor.
+const CLOEXEC_WORDS: usize = OPEN_MAX / 64;
+const _: () = assert!(OPEN_MAX % 64 == 0 && OPEN_MAX - 1 <= u8::MAX as usize && OPEN_MAX <= abi::HANDLES_MAX);
 
 /// What a descriptor stands for. Cloning it is what `dup` does: the
 /// copy shares the file, socket or pipe end - and so, between threads,
@@ -90,6 +106,17 @@ pub(crate) enum Open {
     /// the descriptors `dup` made of it.
     PipeRead(crate::pipes::ReadEnd),
     PipeWrite(crate::pipes::WriteEnd),
+    /// A shared memory object shm_open gave (J59, shm.rs): mapped, sized
+    /// and looked at, not read or written. Shared with the descriptors
+    /// `dup` made of it.
+    Shm(Shared<crate::shm::ShmObject>),
+    /// A window's channel, watched and never read (qt-1,
+    /// taaj_window_fd): poll and select say POLLIN when the display has
+    /// sent the window something; read and write are EBADF. The handle
+    /// is the window's, not this descriptor's: closing the descriptor
+    /// leaves the window open, and taaj_window_close closes the
+    /// descriptor it gave.
+    Watch(taaj::Handle),
 }
 
 /// Something the descriptors that `dup` made share, with a lock of its
@@ -103,6 +130,10 @@ pub(crate) fn shared<T>(value: T) -> Shared<T> {
 /// A file open, as its descriptors share it.
 pub(crate) type SharedFile = Shared<File>;
 
+/// The start of a picked file's `File::path` (k275-chooser-1): with no
+/// '/' in front, as no path here has, so nothing takes it for one.
+pub(crate) const CHOSEN_PATH: &str = "chooser:";
+
 /// A descriptor for a file newly open.
 fn file(file: File) -> Open {
     Open::File(shared(file))
@@ -114,7 +145,12 @@ pub(crate) struct File {
     pub(crate) file: taaj::files::File,
     /// From the root, with the '/' in front: the name it was opened by,
     /// whatever directory that was said in. Only for the calls that need
-    /// a name - it is not kept up to date if the file is renamed.
+    /// a name - it is not kept up to date if the file is renamed. Or, for
+    /// a file the user picked in the file chooser (window.rs's
+    /// taaj_window_chosen_fd), CHOSEN_PATH and its name: not a path in
+    /// this program's namespace at all - the file is the chooser's - so
+    /// never one that names something here (fstat looks for no mount on
+    /// it, fchdir and fdopendir refuse it, ENOTDIR).
     pub(crate) path: String,
     pub(crate) offset: u64,
     pub(crate) flags: c_int,
@@ -122,12 +158,17 @@ pub(crate) struct File {
     /// one memory object, kept while the file is open, grown to the
     /// largest read (at most 4 MiB), let go when the File is.
     pub(crate) window: taaj::files::ReadWindow,
+    /// Reads answered with no message while the file is as it was opened
+    /// (fs-pages-2, `taaj::files::File::read_shared`): its end, and from
+    /// the second read on its bytes, from the service's shared object of
+    /// it. Let go when the File is.
+    pub(crate) share: taaj::files::ReadShare,
 }
 
 impl File {
     /// A file newly open, at its start or `offset`.
     pub(crate) fn new(file: taaj::files::File, path: String, offset: u64, flags: c_int) -> File {
-        File { file, path, offset, flags, window: taaj::files::ReadWindow::new() }
+        File { file, path, offset, flags, window: taaj::files::ReadWindow::new(), share: taaj::files::ReadShare::new() }
     }
 
     fn reads(&self) -> bool {
@@ -142,10 +183,10 @@ impl File {
 pub(crate) struct State {
     /// The descriptors: the number is the index.
     pub(crate) table: Vec<Option<Open>>,
-    /// Close-on-exec, one bit per descriptor (OPEN_MAX is 32): those a
-    /// program this one starts does not get (spawn.rs). Every new
-    /// descriptor starts without it.
-    pub(crate) cloexec: u32,
+    /// Close-on-exec, one bit per descriptor: those a program this one
+    /// starts does not get (spawn.rs). Every new descriptor starts
+    /// without it.
+    pub(crate) cloexec: [u64; CLOEXEC_WORDS],
     /// The file service: not asked for until a file is first opened,
     /// and then once (the outer Option) - a program may have been
     /// given none (the inner). Shared, so that a thread can read a file
@@ -160,8 +201,118 @@ pub(crate) struct State {
 /// holds only this one.
 static INPUT: Mutex<Option<taaj::Input>> = Mutex::new(None);
 
-fn read_input(out: &mut [u8]) -> usize {
-    INPUT.lock().get_or_insert_with(taaj::input).read(out)
+/// Standard input (or /dev/tty) read: up to `out.len()` bytes, waiting
+/// until there are some; 0 at the end. -1 with EINTR if a handler
+/// installed without SA_RESTART ran on this thread while it waited
+/// (eintr-1, interrupt.rs): the wait is made here, on the channel, and
+/// the read only once a read would not wait. (A keyboard is asked for
+/// its line by `ready`, once, as by `read`.)
+fn read_input(out: &mut [u8]) -> isize {
+    let unless = crate::interrupt::Unless::restartable();
+    let mut input = INPUT.lock();
+    let input = input.get_or_insert_with(taaj::input);
+    // The keyboard in a raw mode this program set with VMIN and VTIME
+    // (K45, k45-tty-1): POSIX's timed read, which waits in `read_for`
+    // itself - not cut short by a handler (EINTR) as the plain wait
+    // below is (stack-night-2: eintr-1's wait and k45-tty-1's timing
+    // together). A file or a pipe as standard input is never timed, as
+    // on Linux.
+    if let Some((min, time)) = crate::terminal::read_timing().filter(|_| taaj::input_is_keyboard()) {
+        return input.read_for(out, min, time) as isize;
+    }
+    loop {
+        let (bytes, ended) = input.ready();
+        let channel = input.handle();
+        if bytes || ended || channel.is_none() {
+            return input.read(out) as isize;
+        }
+        if let Some(channel) = channel {
+            if unless.wait_ready(channel) == Err(Error::Interrupted) {
+                return fail(crate::errno::EINTR);
+            }
+        }
+    }
+}
+
+/// The keyboard asked ahead for its next keys (k45-tty-1's review): a raw
+/// mode timed by VMIN and VTIME was just set. Not while a read is waiting
+/// (it asked already).
+pub(crate) fn input_want_ahead() {
+    if let Some(mut input) = INPUT.try_lock() {
+        if taaj::input_is_keyboard() {
+            input.get_or_insert_with(taaj::input).want_ahead();
+        }
+    }
+}
+
+/// An asking sent ahead taken back (k45-tty-1's review): a mode whose
+/// reads are not timed was set, or an exec is next. Not while a read is
+/// waiting: that one is asking for itself.
+pub(crate) fn input_unwant() {
+    if let Some(mut input) = INPUT.try_lock() {
+        if let Some(input) = input.as_mut() {
+            input.unwant();
+        }
+    }
+}
+
+/// Before an exec (k45-tty-1's second review): an asking sent ahead
+/// taken back and its answer waited for (up to a second), then the keys
+/// this program was sent and did not read given back to the shell, for
+/// the next program to read first (taaj's `Input::give_back`). Not while
+/// another thread is reading (it holds the input).
+pub(crate) fn input_give_back() {
+    if let Some(mut input) = INPUT.try_lock() {
+        if let Some(input) = input.as_mut() {
+            input.unwant();
+            input.give_back(taaj::ticks() + 100);
+            return;
+        }
+    }
+    // Standard input never read here, or another thread reading it (it
+    // holds the input, and what it holds is lost): the give-back's end
+    // alone, straight on the channel (k45-tty-1's fifth review) - it
+    // clears the shell's record of what was sent this input, so that
+    // the next image cannot confirm a guess at what this one read. Only
+    // while descriptor 0 is the keyboard's channel still: a closed one's
+    // handle number may be another's by now.
+    if taaj::input_is_keyboard() && with(|state| matches!(state.table.first(), Some(Some(Open::Input)))) {
+        if let Some(channel) = taaj::stdin() {
+            let _ = taaj::send_patiently(channel, &[abi::stream::GIVE_BACK]);
+        }
+    }
+}
+
+/// For tests only (ctty's inject check, k45-tty-1's third review): a
+/// give-back of `length` bytes at `bytes` sent on standard input's
+/// channel as a program could, in one message (abi::stream::GIVE_BACK,
+/// then the bytes, then GIVE_BACK alone) - bytes the shell never sent it,
+/// which the shell must refuse. 0 if sent, -1 if not.
+///
+/// # Safety
+/// `bytes` points to `length` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_test_give_back(bytes: *const u8, length: usize) -> core::ffi::c_int {
+    // SAFETY: the caller's promise.
+    let bytes = unsafe { core::slice::from_raw_parts(bytes, length) };
+    let Some(channel) = INPUT.try_lock().and_then(|mut input| input.get_or_insert_with(taaj::input).handle()) else { return -1 };
+    let mut message = alloc::vec::Vec::with_capacity(1 + length);
+    message.push(abi::stream::GIVE_BACK);
+    message.extend_from_slice(bytes);
+    if taaj::send_patiently(channel, &message).is_err() || taaj::send_patiently(channel, &[abi::stream::GIVE_BACK]).is_err() {
+        return -1;
+    }
+    0
+}
+
+/// The exec after `input_give_back` failed (k45-tty-1's third review):
+/// the next read of standard input asks again.
+pub(crate) fn input_exec_failed() {
+    if let Some(mut input) = INPUT.try_lock() {
+        if let Some(input) = input.as_mut() {
+            input.exec_failed();
+        }
+    }
 }
 
 /// Whether reading standard input would not wait - `(bytes, ended)` -
@@ -207,7 +358,7 @@ impl State {
     fn new() -> State {
         let mut table = Vec::with_capacity(OPEN_MAX);
         table.extend([Some(Open::Input), Some(Open::Output), Some(Open::Error)]);
-        let mut state = State { table, cloexec: 0, files: None, net: None };
+        let mut state = State { table, cloexec: [0; CLOEXEC_WORDS], files: None, net: None };
         state.inherit();
         state
     }
@@ -228,6 +379,11 @@ impl State {
         while let Ok((length, count)) = taaj::receive(channel, &mut message, &mut handles) {
             let handle = (count == 1).then_some(handles[0]);
             let entry = Entry::decode(&message[..length]).filter(|entry| entry.has_handle() == handle.is_some());
+            // The parent's umask (J122): this program's from the start.
+            if let Some(Entry::Mask { mask }) = entry {
+                crate::mask::set(u32::from(mask));
+                continue;
+            }
             // One of the parent's mounts: kept for the namespace, below.
             if let (Some(Entry::Mount { path }), Some(handle)) = (&entry, handle) {
                 if let Ok(directory) = taaj::files::File::from_handle(handle) {
@@ -299,16 +455,17 @@ impl State {
     /// Marks descriptor `slot` close-on-exec, or not.
     pub(crate) fn set_cloexec(&mut self, slot: usize, on: bool) {
         if slot < OPEN_MAX {
+            let (word, bit) = (slot / 64, 1u64 << (slot % 64));
             if on {
-                self.cloexec |= 1 << slot;
+                self.cloexec[word] |= bit;
             } else {
-                self.cloexec &= !(1 << slot);
+                self.cloexec[word] &= !bit;
             }
         }
     }
 
     pub(crate) fn is_cloexec(&self, slot: usize) -> bool {
-        slot < OPEN_MAX && self.cloexec & (1 << slot) != 0
+        slot < OPEN_MAX && self.cloexec[slot / 64] & (1u64 << (slot % 64)) != 0
     }
 }
 
@@ -350,17 +507,31 @@ pub(crate) fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.locked.lock();
     // SAFETY: the lock is held, so this is the only reference.
     let state = unsafe { &mut *STATE.state.get() };
-    let result = f(state.get_or_insert_with(State::new));
+    if state.is_none() {
+        make(state);
+    }
+    let Some(table) = state.as_mut() else { unreachable!("the table was just made") };
+    let result = f(table);
     MADE.store(true, Ordering::Release);
     STATE.locked.unlock();
     if crate::threads::signals_go() {
-        extern "C" {
-            fn __taaj_signal_run_waiting();
-        }
-        // SAFETY: signal.c's; delivers what came while this ran.
-        unsafe { __taaj_signal_run_waiting() };
+        // Delivers what came while this ran.
+        crate::threads::run_waiting();
     }
     result
+}
+
+/// The table made, once (`with`'s first call). Apart, never inlined
+/// (signal-safe-1): State::new reads the inherited descriptors into a
+/// message's room on the stack, 16 KiB, and `get_or_insert_with(State::new)`
+/// in `with` gave every call - every read, write and close, a handler's
+/// on a 4 KiB signal stack too - that frame, touched page by page as it
+/// was entered, whether the table was made or not: a handler's write()
+/// on a MINSIGSTKSZ signal stack ran 13 KiB past its end.
+#[cold]
+#[inline(never)]
+fn make(state: &mut Option<State>) {
+    *state = Some(State::new());
 }
 
 /// Leaves the reason in errno and gives the -1 that says "look there".
@@ -402,12 +573,17 @@ pub(crate) fn reason(error: FileError) -> c_int {
         // fscrypt says ENOKEY of a locked directory, which this libc has
         // not; EACCES, as for a file one may not read.
         FileError::Refused(No::Locked) => EACCES,
-        // Still a link after LINKS_MAX of them were followed (J77).
-        FileError::Refused(No::Link) => crate::errno::ELOOP,
+        // Still a link after LINKS_MAX of them were followed (J77); a
+        // link where O_NOFOLLOW said not to follow one (k264-3).
+        FileError::Refused(No::Link | No::IsLink) => crate::errno::ELOOP,
         // Locks (locks-1): another's in the way, and not to wait; or a
         // wait that would never end.
         FileError::Refused(No::WouldBlock) => crate::errno::EAGAIN,
         FileError::Refused(No::Deadlock) => crate::errno::EDEADLK,
+        // A named socket (unix-named-1): nobody listens there; another
+        // type does.
+        FileError::Refused(No::Refused) => crate::errno::ECONNREFUSED,
+        FileError::Refused(No::WrongType) => crate::errno::EPROTOTYPE,
         FileError::Refused(No::BadRequest | No::DiskError | No::Ok | No::Poisoned | No::OldProtocol) => EIO,
         FileError::Unreachable(Error::TimedOut) => ETIMEDOUT,
         FileError::Unreachable(_) => EIO,
@@ -438,25 +614,39 @@ pub(crate) unsafe fn text<'a>(path: *const c_char) -> Result<&'a str, c_int> {
 /// 17) and its memory store share.
 pub const NAME_MAX: usize = taaj::files::COMPONENT_MAX;
 
-/// `open(path, flags)`: what the C function `open` calls (libc/c/fcntl.c
-/// - it takes `...`, for a third argument nothing here uses).
+/// `open(path, flags)`, a file it makes 0666 less the umask: for this
+/// library's own opens, and C's from before fcntl.c passed the mode.
 ///
 /// # Safety
 /// `path` must be null or point to a string that ends in a zero byte.
 #[no_mangle]
 pub unsafe extern "C" fn __taaj_open(path: *const c_char, flags: c_int) -> c_int {
     // SAFETY: the caller's promise, passed on.
-    unsafe { __taaj_openat(crate::at::AT_FDCWD, path, flags) }
+    unsafe { __taaj_openat_mode(crate::at::AT_FDCWD, path, flags, 0o666) }
 }
 
-/// `openat(dirfd, path, flags)`: open, with `path` taken from the
-/// directory `dirfd` is open on (at.rs) - what the C function `openat`
-/// calls (libc/c/fcntl.c).
+/// `openat(dirfd, path, flags)`: as `__taaj_open`, from `dirfd`.
 ///
 /// # Safety
 /// `path` must be null or point to a string that ends in a zero byte.
 #[no_mangle]
 pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { __taaj_openat_mode(dirfd, path, flags, 0o666) }
+}
+
+/// `openat(dirfd, path, flags, mode)`: open, with `path` taken from the
+/// directory `dirfd` is open on (at.rs) - what the C functions `open`
+/// and `openat` call (libc/c/fcntl.c), `mode` their third argument
+/// (read only with O_CREAT). A file made here gets `mode` less the
+/// umask (J122, `mask::plan`): the service makes every file 0644, so a
+/// mode that comes to anything else is set once the file is made - and
+/// only if it was made here, never on one that was there.
+///
+/// # Safety
+/// `path` must be null or point to a string that ends in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_openat_mode(dirfd: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_int {
     // SAFETY: the caller's promise.
     let name = match unsafe { text(path) } {
         Ok(name) => name,
@@ -486,28 +676,114 @@ pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags:
             };
         }
         // One request does all of it - the checks, making, emptying - in
-        // the service, so nothing can change in between.
+        // the service, so nothing can change in between. O_NOFOLLOW too
+        // (open::NOFOLLOW, k264-3): a name that is itself a symbolic
+        // link is refused there, ELOOP, as POSIX and Linux say; links on
+        // the way to it are followed, as there. Rust's std
+        // (remove_dir_all) and CPython's os.open(..., O_NOFOLLOW) ask it
+        // so as never to go through a link - which k264-2's lstat, then
+        // open, could not promise: a link put there in between was
+        // followed.
         // A directory is opened to read it, but what it gives is the
         // right to name things in it (the *at calls): to change them too,
         // if this program may - POSIX asks only what the program may do,
         // never how the directory was opened.
-        let wanted = open_flags(flags);
-        let opened = match flags & O_DIRECTORY {
-            0 => place.files.open(&place.name, wanted),
-            _ => match place.files.open(&place.name, wanted | taaj::files::open::WRITE) {
-                Err(FileError::Refused(taaj::files::Status::ReadOnly)) => place.files.open(&place.name, wanted),
-                opened => opened,
-            },
+        let open_as = |flags: c_int| {
+            let wanted = open_flags(flags);
+            match flags & O_DIRECTORY {
+                0 => open_reaching(&place.files, &place.name, wanted),
+                _ => match open_reaching(&place.files, &place.name, wanted | taaj::files::open::WRITE) {
+                    Err(FileError::Refused(taaj::files::Status::ReadOnly)) => open_reaching(&place.files, &place.name, wanted),
+                    opened => opened,
+                },
+            }
         };
-        let opened = opened.map(|handle| File::new(handle, place.shown.clone(), 0, flags & !O_CLOEXEC));
-        let file = match opened {
-            Ok(file) => file,
+        let mut opened = open_making(flags, mode, &open_as);
+        // A directory opened only to read, without O_DIRECTORY, is opened
+        // as with it (open-dir-1), as Linux does: POSIX's EISDIR is for
+        // opening one to write. CPython's shutil.rmtree, os.fwalk and
+        // TemporaryDirectory's cleanup open each directory so, then walk
+        // it by the descriptor (fstat, fdopendir, the *at calls). The
+        // service says IsDirectory to an open without its DIRECTORY flag,
+        // so the second try is only ever made for a directory. O_CREAT
+        // (EISDIR, or EEXIST with O_EXCL) and O_TRUNC (EISDIR) on a
+        // directory stay refused, as on Linux. Had the directory become
+        // a file in between, the retry's NotDirectory is answered by a
+        // plain open again: what an open without O_DIRECTORY would say.
+        let only_reads = flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_DIRECTORY) == O_RDONLY;
+        if only_reads && matches!(opened, Err(FileError::Refused(taaj::files::Status::IsDirectory))) {
+            opened = match open_as(flags | O_DIRECTORY) {
+                Err(FileError::Refused(taaj::files::Status::NotDirectory)) => open_as(flags),
+                opened => opened,
+            };
+        }
+        let (handle, reached) = match opened {
+            Ok(opened) => opened,
             Err(error) => return fail(reason(error)),
         };
-        state.table[slot] = Some(self::file(file));
+        // Where it was opened, every link on the way followed - the last
+        // one too (k264-3; open-dir-1 followed a directory's last one by
+        // a STAT more, `directory_path`): fstat numbers it as stat of the
+        // same name does, and a directory's *at names start there.
+        // CPython's shutil.rmtree opens what it is given, then refuses
+        // unless lstat and fstat agree, so as never to delete through a
+        // link (its GH-46010); os.fwalk checks the same way.
+        let path = place.whole(&reached);
+        state.table[slot] = Some(self::file(File::new(handle, path, 0, flags & !O_CLOEXEC)));
         state.set_cloexec(slot, flags & O_CLOEXEC != 0);
         slot as c_int
     })
+}
+
+/// `open_as(flags)`, a file made by it given `mode` less the umask (J122,
+/// `mask::plan`) - open's, and posix_spawn's file actions' beyond 2. The
+/// service makes every file 0644: a mode that comes to that asks once,
+/// as before. Another is set once the file is made, and only if it was
+/// made here: with O_EXCL first where O_EXCL was not asked, so that a
+/// file made here is told from one that was there; there already, it is
+/// opened as asked (a second request, only then). Set on the open file,
+/// not by its name (renamed meanwhile, it is still the file); a store
+/// that keeps no modes refusing it does not undo the open - the file is
+/// made, as POSIX's open must leave it. Not for use inside `with` if
+/// the umask may not be taken yet: callers are in it already.
+pub(crate) fn open_making(
+    flags: c_int,
+    mode: c_uint,
+    open_as: impl Fn(c_int) -> Result<(taaj::files::File, String), FileError>,
+) -> Result<(taaj::files::File, String), FileError> {
+    use crate::mask::Plan;
+    let (opened, made_mode) = match crate::mask::plan(flags & O_CREAT != 0, flags & O_EXCL != 0, mode, crate::mask::get()) {
+        Plan::AsAsked => (open_as(flags), None),
+        Plan::Exclusive(mode) => (open_as(flags), Some(mode)),
+        Plan::ExclusiveFirst(mode) => match open_as(flags | O_EXCL) {
+            Err(FileError::Refused(taaj::files::Status::Exists)) => (open_as(flags), None),
+            made => (made, Some(mode)),
+        },
+    };
+    if let (Ok((file, _)), Some(mode)) = (&opened, made_mode) {
+        let _ = file.set_mode(mode);
+    }
+    opened
+}
+
+/// `files.open_reached(name, wanted)`: the file, and where it was opened
+/// (k264-3). With open::NOFOLLOW the service refuses a symbolic link as
+/// the last name itself (IsLink: ELOOP). A service of the protocol's
+/// version 2 refuses the flag (BadRequest): then the name is looked at
+/// first, as k264-2 did for every one - a link put there between the
+/// look and the open is followed, the window O_NOFOLLOW is to close,
+/// left only where the service cannot close it.
+pub(crate) fn open_reaching(files: &Files, name: &str, wanted: u64) -> Result<(taaj::files::File, String), FileError> {
+    use taaj::files::{open, Status};
+    match files.open_reached(name, wanted) {
+        Err(FileError::Refused(Status::BadRequest)) if wanted & open::NOFOLLOW != 0 => {
+            if matches!(files.lstat(name), Ok((Kind::Symlink, _))) {
+                return Err(FileError::Refused(Status::IsLink));
+            }
+            files.open_reached(name, wanted & !open::NOFOLLOW)
+        }
+        opened => opened,
+    }
 }
 
 /// /dev/stdin, /dev/stdout, /dev/stderr and /dev/tty (J65), and
@@ -547,7 +823,7 @@ pub(crate) fn open_flags(flags: c_int) -> u64 {
         O_WRONLY => open::WRITE,
         _ => open::READ | open::WRITE,
     };
-    for (c, service) in [(O_CREAT, open::CREATE), (O_EXCL, open::EXCLUSIVE), (O_TRUNC, open::TRUNCATE), (O_DIRECTORY, open::DIRECTORY)] {
+    for (c, service) in [(O_CREAT, open::CREATE), (O_EXCL, open::EXCLUSIVE), (O_TRUNC, open::TRUNCATE), (O_DIRECTORY, open::DIRECTORY), (O_NOFOLLOW, open::NOFOLLOW)] {
         if flags & c != 0 {
             wanted |= service;
         }
@@ -588,18 +864,31 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: usize) -> i
     let out = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
     // The table is let go: what is read now may wait (see STATE).
     match open {
-        Open::Input | Open::Terminal => read_input(out) as isize,
-        Open::Socket(socket) => socket.lock().read(out),
+        Open::Input | Open::Terminal => read_input(out),
+        Open::Socket(socket) => crate::sockets::read(&socket, out),
         Open::PipeRead(end) => end.read_as_asked(out),
         Open::File(file) => {
             let mut file = file.lock();
+            // A directory reads nothing: EISDIR, as on Linux, said here
+            // without asking - what the service says differs by where
+            // the directory is (a read of "/" opened to read came back
+            // EINVAL, cfile and cstdio in boot64-test: open-dir-1).
+            if file.file.kind() == Kind::Directory {
+                return fail(EISDIR);
+            }
             if !file.reads() {
                 return fail(EBADF);
             }
-            // More than a message: through the file's window, one
-            // request (fread-big-1). (`file` is a guard: its fields
-            // borrowed apart through one &mut.)
+            // (`file` is a guard: its fields borrowed apart through one
+            // &mut.)
             let file = &mut *file;
+            // The file as it was opened: no message (fs-pages-2).
+            if let Some(taken) = file.file.read_shared(file.offset, out, &mut file.share) {
+                file.offset += taken as u64;
+                return taken as isize;
+            }
+            // More than a message: through the file's window, one
+            // request (fread-big-1).
             match file.file.read_at_with(file.offset, out, &mut file.window) {
                 Ok(taken) => {
                     file.offset += taken as u64;
@@ -620,6 +909,18 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: usize) -> i
 /// `buffer` must point to `count` readable bytes, as C's `write` asks.
 #[no_mangle]
 pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: usize) -> isize {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { write_part(fd, buffer, count, false) }
+}
+
+/// write, or one buffer of a writev after others went (`after_some`):
+/// then a reader gone is only EPIPE - no SIGPIPE, no end - so writev
+/// says how many bytes went, as Linux's does; the next write meets the
+/// closed reader whole (k264-1's review).
+///
+/// # Safety
+/// As write.
+unsafe fn write_part(fd: c_int, buffer: *const c_void, count: usize, after_some: bool) -> isize {
     if buffer.is_null() && count != 0 {
         return fail(EFAULT);
     }
@@ -632,10 +933,21 @@ pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: usize) -
     let bytes = unsafe { core::slice::from_raw_parts(buffer.cast::<u8>(), count) };
     // The table is let go: a write may wait for room (see STATE).
     match open {
-        Open::Output => taaj::write(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
-        Open::Error | Open::Terminal => taaj::write_error(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
-        Open::Socket(socket) => socket.lock().write(bytes),
-        Open::PipeWrite(end) => crate::pipes::write(&end, bytes),
+        Open::Output => output(bytes, after_some),
+        // The terminal asked first where it is the screen (K45's SIGTTOU),
+        // its answer judged by libc (`terminal::goes_on`, k45-2).
+        Open::Error | Open::Terminal => written(taaj::write_error_judged(bytes, crate::terminal::goes_on), count),
+        // The socket's lock let go before a broken pipe is said: a
+        // SIGPIPE handler may use the socket (k264-2).
+        Open::Socket(socket) => {
+            let sent = crate::sockets::write(&socket, bytes);
+            match sent {
+                Ok(count) => count as isize,
+                Err(EPIPE) => broken_pipe(!after_some),
+                Err(code) => fail(code),
+            }
+        }
+        Open::PipeWrite(end) => crate::pipes::write(&end, bytes, after_some),
         Open::File(file) => {
             let mut file = file.lock();
             if !file.writes() {
@@ -651,7 +963,7 @@ pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: usize) -
                 file.file.write_at(at, bytes).map(|_| file.offset += count as u64)
             };
             match written {
-                Ok(()) => count as isize,
+                Ok(()) => synced_write(&file, count),
                 Err(error) => fail(reason(error)),
             }
         }
@@ -667,7 +979,7 @@ pub struct Iovec {
 }
 
 /// readv's and writev's most buffers (sys/uio.h's IOV_MAX).
-const IOV_MAX: c_int = 1024;
+pub(crate) const IOV_MAX: c_int = 1024;
 
 /// The buffers of a readv or writev, checked as POSIX says: 1 to IOV_MAX
 /// of them, their lengths' sum fitting the result (EINVAL otherwise).
@@ -732,7 +1044,7 @@ pub unsafe extern "C" fn writev(fd: c_int, buffers: *const Iovec, count: c_int) 
     let mut total: isize = 0;
     for buffer in list.iter().filter(|b| b.length > 0) {
         // SAFETY: the caller's promise for this buffer.
-        let put = unsafe { write(fd, buffer.base, buffer.length) };
+        let put = unsafe { write_part(fd, buffer.base, buffer.length, total > 0) };
         if put < 0 {
             return if total == 0 { put } else { total };
         }
@@ -764,10 +1076,17 @@ pub unsafe extern "C" fn pread(fd: c_int, buffer: *mut c_void, count: usize, off
     // SAFETY: the caller's promise, and `buffer` is not null.
     let out = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
     let mut file = file.lock();
+    if file.file.kind() == Kind::Directory {
+        return fail(EISDIR); // as read's
+    }
     if !file.reads() {
         return fail(EBADF);
     }
     let file = &mut *file;
+    // The file as it was opened: no message (fs-pages-2).
+    if let Some(taken) = file.file.read_shared(offset, out, &mut file.share) {
+        return taken as isize;
+    }
     match file.file.read_at_with(offset, out, &mut file.window) {
         Ok(taken) => taken as isize,
         Err(error) => fail(reason(error)),
@@ -793,14 +1112,19 @@ pub unsafe extern "C" fn __taaj_file_map(fd: c_int, offset: i64, length: u64, ob
     }
     let Some(Open::File(file)) = with(|state| state.entry(fd)) else { return -1 };
     let Ok(offset) = u64::try_from(offset) else { return -1 };
-    if offset % taaj::files::MAP_ALIGN != 0 || length == 0 || length > taaj::files::MAP_MAX {
+    // Past one MAP: a paged object (J29 part 2, MAP_PAGED) - its pages
+    // read by the service as they are touched, the file's bytes as they
+    // were when it was made.
+    let paged = length > taaj::files::MAP_MAX;
+    if offset % taaj::files::MAP_ALIGN != 0 || length == 0 || length > taaj::files::PAGED_MAX {
         return -1;
     }
     let file = file.lock();
     if !file.reads() {
         return -1;
     }
-    match file.file.map(offset, length) {
+    let flags = if paged { taaj::files::MAP_PAGED } else { 0 };
+    match file.file.map_flags(offset, length, flags) {
         Ok((handle, bytes)) => {
             // SAFETY: the caller's promise; neither is null.
             unsafe {
@@ -810,6 +1134,77 @@ pub unsafe extern "C" fn __taaj_file_map(fd: c_int, offset: i64, length: u64, ob
             0
         }
         Err(_) => -1,
+    }
+}
+
+/// `__taaj_file_share(fd, offset, length, writable, object, file_bytes,
+/// hold)` (for mmap.c, j79-shared-1): the file `fd` names mapped shared -
+/// the file service's one object of the file for every program mapping
+/// it so (protocol::MAP_SHARE), from the file's start: the mapping is at
+/// `offset` inside it, `length` bytes. Writable if `writable`, which `fd`
+/// must be open for. The service holds the object while the open file is
+/// open: `*hold` is a handle of its channel, no descriptor - not in the
+/// table, so never given to a child, nor closed by close, dup2 or
+/// closefrom; the caller keeps it for as long as the mapping lives, syncs
+/// through it (`__taaj_hold_sync`), and closes it after unmapping. 0 with
+/// the handle in `*object` and how many of the mapping's bytes are the
+/// file's in `*file_bytes`; -1 if there is none to have (not a file, a
+/// store that keeps no such objects, the room full, no handle left for
+/// the hold): the caller copies, as before; or an errno, more than 0:
+/// EACCES for a descriptor not open for reading, or for writing when
+/// `writable`.
+///
+/// # Safety
+/// `object`, `file_bytes` and `hold` must be valid for a write each.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_file_share(fd: c_int, offset: i64, length: u64, writable: c_int, object: *mut u64, file_bytes: *mut u64, hold: *mut u64) -> c_int {
+    if object.is_null() || file_bytes.is_null() || hold.is_null() {
+        return -1;
+    }
+    let Some(Open::File(file)) = with(|state| state.entry(fd)) else { return -1 };
+    let Ok(offset) = u64::try_from(offset) else { return -1 };
+    if offset % taaj::files::MAP_ALIGN != 0 || length == 0 || length > taaj::files::PAGED_MAX {
+        return -1;
+    }
+    let file = file.lock();
+    if !file.reads() || (writable != 0 && !file.writes()) {
+        return EACCES;
+    }
+    let flags = taaj::files::MAP_SHARE | if writable != 0 { taaj::files::MAP_SHARE_WRITE } else { 0 };
+    // The hold first: without it the service would let go of the object
+    // when the program closes `fd`, and later writes through the mapping
+    // would reach no file.
+    let Ok(kept) = file.file.share() else { return -1 };
+    match file.file.map_flags(offset, length, flags) {
+        Ok((handle, bytes)) => {
+            // SAFETY: the caller's promise; none is null.
+            unsafe {
+                object.write(handle);
+                file_bytes.write(bytes);
+                hold.write(kept);
+            }
+            0
+        }
+        Err(error) => {
+            let _ = taaj::close(kept);
+            match error {
+                FileError::Refused(taaj::files::Status::ReadOnly) => EACCES,
+                _ => -1,
+            }
+        }
+    }
+}
+
+/// `__taaj_hold_sync(hold)` (for mmap.c's msync, j79-shared-1): the file
+/// a shared mapping's hold (`__taaj_file_share`) is of, synced - its
+/// dirty pages written to it, and committed. 0, or an errno: EIO if some
+/// of its pages could not be written since the last sync asked (told
+/// once), or the service could not be reached.
+#[no_mangle]
+pub extern "C" fn __taaj_hold_sync(hold: u64) -> c_int {
+    match taaj::files::File::sync_channel(hold) {
+        Ok(()) => 0,
+        Err(_) => EIO,
     }
 }
 
@@ -868,9 +1263,21 @@ pub unsafe extern "C" fn pwrite(fd: c_int, buffer: *const c_void, count: usize, 
         return fail(EBADF);
     }
     match file.file.write_at(offset, bytes) {
-        Ok(_) => count as isize,
+        Ok(_) => synced_write(&file, count),
         Err(error) => fail(reason(error)),
     }
+}
+
+/// A write of `count` bytes to `file` done: with O_SYNC or O_DSYNC, it
+/// returns only once the bytes are on the disk (write-batch-1: the file
+/// service answers a plain write before its commit) - the file's fsync
+/// asked, and EIO if it fails, as Linux says of a synchronous write the
+/// disk did not take. The count otherwise.
+fn synced_write(file: &File, count: usize) -> isize {
+    if file.flags & (O_SYNC | O_DSYNC) != 0 && file.file.sync().is_err() {
+        return fail(EIO);
+    }
+    count as isize
 }
 
 /// `lseek(fd, offset, whence)`: moves where the next read or write
@@ -1152,7 +1559,10 @@ pub extern "C" fn isatty(fd: c_int) -> c_int {
     let no = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
         Some(Open::Output) if taaj::output_is_screen() => 0,
         Some(Open::Input) if taaj::input_is_keyboard() => 0,
-        Some(Open::Error | Open::Terminal) => 0,
+        // Standard error sent to a file at the keyboard (`2> FILE`,
+        // j82-shell-1) is not a terminal.
+        Some(Open::Error) if taaj::error_is_screen() => 0,
+        Some(Open::Terminal) => 0,
         Some(_) => ENOTTY,
         None => EBADF,
     });
@@ -1209,17 +1619,18 @@ pub extern "C" fn dup2(fd: c_int, to: c_int) -> c_int {
     })
 }
 
-/// `fsync(fd)`: every write is committed by the file service before it
-/// is answered - and a commit flushes the disk's cache, before and after
-/// its superblock (TaajFS's Volume::commit). What it may still hold is a
-/// file made by `open` and not yet written to (smallfiles-3): the
-/// service answers that OPEN at once, and commits it with the next
-/// change. Any request on an open file's own channel is answered only
-/// after everything held is on the disk - so a file asks its status
-/// (`fstat`'s request), and when the answer comes, the file and the
-/// directory entry that names it are on the medium. 0 then; EIO if the
-/// service could not say so; EBADF for no such descriptor. A pipe, a
-/// socket or the console has nothing to put on a disk: 0.
+/// `fsync(fd)`: the file service answers a plain write - and an open
+/// that makes or empties a file - before its commit, and holds it for up
+/// to 50 ms (write-batch-1, `fileserver::writeback`); fsync is what
+/// puts it on the disk. Its request (a STAT with STAT_SYNC, on the
+/// file's own channel) is answered only once everything the service
+/// holds is committed - and a commit flushes the disk's cache (TaajFS's
+/// Volume::commit) - so when it returns the file's bytes, its size and
+/// the directory entry that names it are on the medium. 0 then; EIO if
+/// the commit failed, or a commit of this file's writes failed since it
+/// was last asked (the service tells that once, as Linux's errseq);
+/// EBADF for no such descriptor. A pipe, a socket or the console has
+/// nothing to put on a disk: 0.
 #[no_mangle]
 pub extern "C" fn fsync(fd: c_int) -> c_int {
     let found = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
@@ -1228,12 +1639,64 @@ pub extern "C" fn fsync(fd: c_int) -> c_int {
         None => Err(EBADF),
     });
     match found {
-        Ok(Some(file)) => match file.lock().file.stat() {
-            Ok(_) => 0,
+        // A sync (j79-shared-1): a shared mapping's pages written first,
+        // and a write-back error since the last told.
+        Ok(Some(file)) => match file.lock().file.sync() {
+            Ok(()) => 0,
             Err(_) => fail(EIO),
         },
         Ok(None) => 0,
         Err(code) => fail(code),
+    }
+}
+
+/// `sync()`: what was written put on the disk (mesa-1: Mesa's ddebug
+/// driver calls it after writing a dump). The file services hold plain
+/// writes - anyone's - for their commit (write-batch-1, fsync above):
+/// the root's service is asked to commit everything it holds
+/// (`Files::sync`), and every file open here is asked its status, as
+/// before - not fsync's question: that would take the one error a later
+/// fsync of the file is owed (a lost write, a shared mapping's), which
+/// Linux's sync leaves to it. (The services that hold no writes - FAT,
+/// /tmp - have nothing to commit.) Linux's sync, too, writes out every
+/// program's. POSIX gives it no failure to report: a service that
+/// cannot say is passed over.
+#[no_mangle]
+pub extern "C" fn sync() {
+    let files: Vec<_> = with(|state| {
+        state.table.iter().filter_map(|open| if let Some(Open::File(file)) = open { Some(file.clone()) } else { None }).collect()
+    });
+    for file in files {
+        let _ = file.lock().file.stat();
+    }
+    if let Some(root) = taaj::file_service() {
+        let _ = root.sync("");
+    }
+}
+
+/// `fdatasync(fd)`: as fsync - a commit puts the file's bytes and what
+/// it says of them on the disk together (write-batch-1).
+#[no_mangle]
+pub extern "C" fn fdatasync(fd: c_int) -> c_int {
+    fsync(fd)
+}
+
+/// `syncfs(fd)`: everything the file service holds for its commit put
+/// on the disk (write-batch-1): the root's service asked, as `sync`
+/// asks it - not fsync of `fd`, which would take the error owed to the
+/// file's own next fsync (Linux's syncfs leaves it too). The only file
+/// service that holds writes is the root's (TaajFS); the others commit
+/// each change as they answer it. EBADF for a descriptor not open; EIO
+/// if the commit failed.
+#[no_mangle]
+pub extern "C" fn syncfs(fd: c_int) -> c_int {
+    let open = with(|state| usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).is_some_and(Option::is_some));
+    if !open {
+        return fail(EBADF);
+    }
+    match taaj::file_service().map(|root| root.sync("")) {
+        Some(Err(_)) => fail(EIO),
+        _ => 0,
     }
 }
 
@@ -1306,20 +1769,81 @@ pub extern "C" fn __taaj_flock(fd: c_int, operation: c_int) -> c_int {
 }
 
 extern "C" {
-    fn __taaj_handlers_run() -> core::ffi::c_ulong;
+    /// signal.c: 0 a signal's default, 1 ignored, 2 caught or blocked.
+    fn __taaj_signal_disposition(signal: c_int) -> c_int;
+    fn raise(signal: c_int) -> c_int;
 }
 
-/// For a lock's wait (locks-2): whether a signal's handler has run since
-/// the wait began - POSIX's EINTR. A signal that only came, blocked, and
-/// was kept pending (signal.c) interrupts the wait too, but it waits on.
-fn handler_ran() -> impl FnMut() -> bool {
-    // SAFETY: signal.c's counter, read atomically there.
-    let before = unsafe { __taaj_handlers_run() };
-    move || {
-        // SAFETY: as above.
-        let now = unsafe { __taaj_handlers_run() };
-        now != before
+/// SIGPIPE's number (Linux's, signal.h).
+const SIGPIPE: c_int = 13;
+
+/// A write whose reader is gone - on standard output, a pipe's write
+/// end (any descriptor dup'ed from it), or a socket whose connection is
+/// ended - as POSIX's write and Linux's send: with `signal`, what SIGPIPE
+/// does decides. At its default the program ends there, with NO_READER
+/// (which waitpid says as SIGPIPE), as taaj::write ends it; ignored,
+/// the call fails with EPIPE; caught (or blocked, to wait), SIGPIPE is
+/// raised and the call fails with EPIPE. Without `signal` - a later
+/// buffer of a writev after bytes went (write_part), a send with
+/// MSG_NOSIGNAL, a non-blocking write that wrote some - EPIPE alone.
+/// So Python - which ignores SIGPIPE - says BrokenPipeError, as on
+/// Linux (CPython's test_json, k264-1, for standard output; k264-2
+/// for the rest, which said EPIPE and never raised SIGPIPE: `yes` into a
+/// pipe() whose reader ended went on). What SIGPIPE does is read only
+/// here, once the reader is found gone: a write may wait long for room,
+/// and a sigaction on another thread meanwhile counts (k264-1's review).
+/// The caller holds no lock: a handler may write again.
+pub(crate) fn broken_pipe(signal: bool) -> isize {
+    if signal {
+        // SAFETY: signal.c's; reads its table.
+        match unsafe { __taaj_signal_disposition(SIGPIPE) } {
+            0 => taaj::exit(abi::NO_READER),
+            1 => {}
+            // SAFETY: signal.c's raise: runs the handler, or keeps the
+            // signal pending while it is blocked.
+            _ => unsafe {
+                raise(SIGPIPE);
+            },
+        }
     }
+    fail(EPIPE)
+}
+
+/// A write to standard output: when it is a stream whose reader has
+/// gone, `broken_pipe`. `after_some`: a later buffer of a writev, after
+/// bytes went - EPIPE alone (write_part).
+fn output(bytes: &[u8], after_some: bool) -> isize {
+    let count = bytes.len() as isize;
+    match taaj::stdout() {
+        // The reader gone part way through: the count (k264-3).
+        // A handler without SA_RESTART ends a wait for room (eintr-1).
+        Some(stream) if !taaj::output_is_screen() => match crate::interrupt::write_stream(stream, bytes, &crate::interrupt::Unless::restartable()) {
+            Ok(()) => count,
+            Err((went, error)) => crate::pipes::went_or(went, error, after_some),
+        },
+        _ => written(taaj::write_judged(bytes, crate::terminal::goes_on), count as usize),
+    }
+}
+
+/// What a write to the screen (or the log) returns: `count`, or -1 and
+/// errno - the terminal's refusal as libc says it (`terminal::refused`:
+/// EIO for an orphaned job, k45-2), EIO for a write that failed.
+fn written(result: Result<u64, taaj::Unwritten>, count: usize) -> isize {
+    match result {
+        Ok(_) => count as isize,
+        Err(taaj::Unwritten::Terminal(wait)) => fail(crate::terminal::refused(wait)),
+        Err(taaj::Unwritten::Failed(_)) => fail(EIO),
+    }
+}
+
+/// For a lock's wait (locks-2): whether a signal's handler installed
+/// without SA_RESTART has run on this thread since the wait began -
+/// POSIX's EINTR (eintr-1: any handler, before). A signal that only
+/// came, blocked, and was kept pending (signal.c), or whose handler has
+/// SA_RESTART, interrupts the wait too, but it waits on.
+fn handler_ran() -> impl FnMut() -> bool {
+    let unless = crate::interrupt::Unless::restartable();
+    move || unless.ran()
 }
 
 /// This program's key for fcntl's locks (fileserver's `locks`): 64 random
@@ -1441,6 +1965,18 @@ pub extern "C" fn __taaj_fcntl(fd: c_int, command: c_int, argument: c_long) -> c
             slot as c_int
         });
     }
+    // A shared memory object's (J59): asked with the table let go - its
+    // lock is taken before the table's where the service is asked
+    // (shm.rs), so never the other way round here.
+    if command == F_GETFL {
+        let shm = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
+            Some(Open::Shm(shm)) => Some(shm.clone()),
+            _ => None,
+        });
+        if let Some(shm) = shm {
+            return crate::shm::flags(&shm);
+        }
+    }
     with(|state| {
         let slot = fd as usize;
         let cloexec = state.is_cloexec(slot);
@@ -1460,6 +1996,7 @@ pub extern "C" fn __taaj_fcntl(fd: c_int, command: c_int, argument: c_long) -> c
             (F_GETFL, Open::Input) => O_RDONLY,
             (F_GETFL, Open::Output | Open::Error) => O_WRONLY,
             (F_GETFL, Open::Terminal) => 2, // O_RDWR
+            (F_GETFL, Open::Watch(_)) => O_RDONLY,
             (F_GETFL, Open::Socket(socket)) => 2 | if socket.lock().nonblocking { O_NONBLOCK } else { 0 }, // O_RDWR
             // A pipe's ends: one way each, and O_NONBLOCK kept on the
             // end, for every descriptor of it (pipes.rs).

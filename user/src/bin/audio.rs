@@ -4,7 +4,9 @@
 //!
 //! It records too (K48), when a codec has a way in (an ADC with a
 //! microphone or line-in pin before it: QEMU's `hda-micro` or
-//! `hda-duplex`): the DMA memory's second half is the input ring.
+//! `hda-duplex`): the DMA memory's second half is the input ring. A
+//! RECORD with the flag RECORD_ECHO (K242, k242-voice-1) has the echo
+//! of what is playing taken out of what TAKE answers (`hda::echo`).
 //!
 //! Startup handles: 0, the device; 1, its DMA memory; 2, its
 //! description (one message from init); 3, the requests (abi::audio),
@@ -16,9 +18,14 @@
 //! controller interrupts each time it has read a segment of the ring
 //! (5.8 ms at 44.1 kHz stereo: K239), and the driver looks then - at
 //! where it is, and whether a held SAMPLES now fits. Only `lead` bytes
-//! (20 ms at first) are kept ahead of it, so that a sound is heard soon
-//! after it comes; before K239 the driver looked once a tick and kept
-//! 100 ms. A controller without MSI is polled, once a tick, as before.
+//! (10 ms at first: k239-lead-1; 20 with sound-3) are kept ahead of it,
+//! so that a sound is heard soon after it comes; before K239 the driver
+//! looked once a tick and kept 100 ms. The lead grows 10 ms with each
+//! underrun and steps back after 5 s of steady sound (hda::RELAX_MS).
+//! A controller without MSI is polled, once a tick, as before - its
+//! lead grows past a tick after the first underrun. LATENCY says the
+//! lead, its longest, the underruns and how far ahead of the card the
+//! sound was (`soundlag`).
 
 #![no_std]
 #![no_main]
@@ -30,6 +37,9 @@ use hda::{Bus, Dma, Player, PAGE, RING};
 use taaj::{println, Error, Handle};
 
 taaj::program!(main);
+
+// RECORD's flag as the protocol says it and as the crate reads it.
+const _: () = assert!(hda::echo::ECHO == audio::RECORD_ECHO && hda::echo::FLAGS == audio::RECORD_ECHO);
 
 struct Registers {
     base: *mut u8,
@@ -136,26 +146,48 @@ fn start(info: &PciDeviceInfo, (base, memory): (*mut u8, *mut u8)) -> Result<Pla
 
 /// What the card is: its codec's vendor:device id, the quirk table's
 /// name for it (K241; empty when it has none), the DAC's largest
-/// sample (K242) - in `describe`, so in the boot log and `audio info`.
-fn describe(player: &Player<Registers>, codec: (u32, &str, u8), text: &mut [u8]) -> usize {
+/// sample (K242), and the machine's subsystem id if the codec says one
+/// (k241-codecs-1: what a quirk entry for this machine is keyed by) -
+/// in `describe`, so in the boot log and `audio info`.
+fn describe(player: &Player<Registers>, codec: (u32, &str, u8, u32), text: &mut [u8]) -> usize {
     let (major, minor) = player.controller.version;
     let path = &player.path;
     let mut writer = taaj::Buffer::<159>::new();
     let _ = core::fmt::write(
         &mut writer,
         format_args!(
-            "Intel HD Audio {major}.{minor}: codec {} ({:04x}:{:04x}{}{}), DAC {} ({}-bit) to pin {}, a ring of {} KiB",
+            "Intel HD Audio {major}.{minor}: codec {} ({:04x}:{:04x}{}{}{}), DAC {} ({}-bit) to pin {}, a ring of {} KiB",
             path.codec,
             codec.0 >> 16,
             codec.0 & 0xFFFF,
             if codec.1.is_empty() { "" } else { ", " },
             codec.1,
+            Subsystem(codec.3),
             path.dac,
             codec.2,
             path.pin,
             player.ring().size / 1024
         ),
     );
+    // A surround output's other pins (audio-k239-k242-1): said only
+    // when there are some, so a stereo card's line is as it was.
+    if !player.surround.is_empty() {
+        let _ = core::fmt::write(&mut writer, format_args!(", {} channels: pins", player.layout().channels()));
+        for path in &player.surround {
+            let _ = core::fmt::write(&mut writer, format_args!(" {} (DAC {})", path.pin, path.dac));
+        }
+    }
+    // A display's sink (K240, audio-rest-1): said only for one.
+    if let Some(d) = &player.display {
+        let kind = match d.eld.as_ref().map(|e| e.connection) {
+            Some(hda::hdmi::Connection::DisplayPort) => "DisplayPort",
+            Some(hda::hdmi::Connection::Hdmi) => "HDMI",
+            None if d.hdmi => "HDMI",
+            None => "DisplayPort",
+        };
+        let name = d.eld.as_ref().map_or("", |e| e.name());
+        let _ = core::fmt::write(&mut writer, format_args!(", to a display ({kind} \"{name}\", {} channels)", player.layout().channels()));
+    }
     // The way in, if there is one (K48).
     if let Some(recorder) = &player.recorder {
         let way = &recorder.path;
@@ -165,6 +197,36 @@ fn describe(player: &Player<Registers>, codec: (u32, &str, u8), text: &mut [u8])
     let n = bytes.len().min(text.len());
     text[..n].copy_from_slice(&bytes[..n]);
     n
+}
+
+/// LATENCY's answer (k239-lead-1): the player's lead, its longest and
+/// its underruns, and `ahead` (bytes: least, most, sum, count) - all
+/// in microseconds of a stream of `per_second` bytes.
+fn latency(player: &Player<Registers>, ahead: (u64, u64, u64, u64), per_second: u64, playing: bool) -> audio::Latency {
+    let us = |bytes: u64| u32::try_from(bytes * 1_000_000 / per_second.max(1)).unwrap_or(u32::MAX);
+    let (least, most, average) = if ahead.3 > 0 { (us(ahead.0), us(ahead.1), us(ahead.2 / ahead.3)) } else { (0, 0, 0) };
+    audio::Latency {
+        playing,
+        lead: us(u64::from(player.lead())),
+        lead_most: us(u64::from(player.lead_most)),
+        underruns: player.underruns,
+        ahead_least: least,
+        ahead_most: most,
+        ahead_average: average.clamp(least, most),
+        ahead_count: u32::try_from(ahead.3).unwrap_or(u32::MAX),
+    }
+}
+
+/// ", subsystem ssss:dddd", or nothing for 0 (QEMU's codecs say none).
+struct Subsystem(u32);
+
+impl core::fmt::Display for Subsystem {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 == 0 {
+            return Ok(());
+        }
+        write!(f, ", subsystem {:04x}:{:04x}", self.0 >> 16, self.0 & 0xFFFF)
+    }
 }
 
 fn main() -> i64 {
@@ -205,6 +267,9 @@ fn main() -> i64 {
     if interrupt.is_some() {
         player.controller.interrupts();
     }
+    // The clock the player measures the card's read bursts against
+    // (audio-k239-k242-1): its lead is at least the longest.
+    player.set_clock(taaj::monotonic_ns);
     // Until the controller has read more of the ring (its interrupt) or
     // the next tick, whichever is first: the tick is there for a lost
     // interrupt, and for a controller with none.
@@ -222,9 +287,9 @@ fn main() -> i64 {
     let mut text = [0u8; 159];
     let codec = {
         let path = player.path.clone();
-        let id = player.controller.vendor(path.codec).unwrap_or(0);
+        let (id, subsystem) = player.controller.ids(path.codec).unwrap_or((0, 0));
         let name = player.controller.quirk(path.codec).map_or("", |q| q.name);
-        (id, name, player.controller.dac_bits(&path))
+        (id, name, player.controller.dac_bits(&path), subsystem)
     };
     let n = describe(&player, codec, &mut text);
     println!("[audio] {}", core::str::from_utf8(&text[..n]).unwrap_or("?"));
@@ -237,6 +302,19 @@ fn main() -> i64 {
     // controller reading it. Bytes: the least, the most, the sum, how
     // many.
     let mut ahead = (u64::MAX, 0u64, 0u64, 0u64);
+    // The last sound's, for LATENCY once it has ended (k239-lead-1).
+    let mut last = audio::Latency::default();
+    // A sample's bytes in the card's ring (2, or 4 for 24 and 32 bits),
+    // and a surround stream's samples put in the pins' order
+    // (audio-k239-k242-1).
+    let mut sample_width = 2usize;
+    let mut ordered = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    // K242 (k242-voice-1): what is playing's format, and, while a
+    // recording asked for it (RECORD_ECHO), the echo canceller - fed
+    // every byte written into the output ring, lined up by both rings'
+    // positions at each TAKE, run on what TAKE answers.
+    let mut play_format: Option<u16> = None;
+    let mut echo: Option<hda::echo::EchoLink> = None;
     loop {
         // While the stream runs it is looked at every tick; otherwise the
         // driver sleeps until it is asked something.
@@ -331,7 +409,7 @@ fn main() -> i64 {
                 reply_length += describe(&player, codec, &mut reply[1..160]);
                 audio::OK
             }
-            Some((&audio::START, start)) if start.len() == 5 || start.len() == 6 => {
+            Some((&audio::START, start)) if matches!(start.len(), 5 | 6 | 10) => {
                 let rate = u32::from_le_bytes([start[0], start[1], start[2], start[3]]);
                 let channels = start[4];
                 // K242: a sixth byte asks for samples of 24 or 32 bits
@@ -340,16 +418,41 @@ fn main() -> i64 {
                 // quirk table) - else UNSUPPORTED, and the mixer asks
                 // for 16.
                 let bits = start.get(5).copied().unwrap_or(16);
+                // audio-k239-k242-1: and a layout - more than two
+                // channels only as the card's pins play them (QEMU's
+                // codecs have one pin: UNSUPPORTED, and the mixer asks
+                // for two).
+                let mask = if start.len() == 10 { u32::from_le_bytes([start[6], start[7], start[8], start[9]]) } else { 0 };
+                let layout = hda::mix::Layout::of(channels, mask);
                 let path = player.path.clone();
                 let most = player.controller.dac_bits(&path);
-                let word = if bits > most { None } else { hda::format_bits(rate, channels, bits) };
+                let word = match layout {
+                    _ if bits > most => None,
+                    Some(layout) if channels > 2 && player.plays(layout) => hda::format_channels(rate, channels, bits),
+                    Some(layout) if channels <= 2 && layout == hda::mix::Layout::default_for(channels).unwrap_or(layout) => hda::format_bits(rate, channels, bits),
+                    _ => None,
+                };
                 match word {
                     None => audio::UNSUPPORTED,
                     Some(format) => match player.start(format) {
                         Ok(()) => {
                             started = true;
+                            play_format = Some(format);
+                            if let Some(link) = echo.as_mut() {
+                                link.playing(format);
+                            }
                             per_second = u64::from(hda::bytes_per_second(format).unwrap_or(0));
-                            println!("[audio] playing: {rate} Hz, {channels} channel(s), {bits}-bit");
+                            sample_width = if bits > 16 { 4 } else { 2 };
+                            // And what the controller may read ahead of
+                            // where it says it is (audio-r4-1): what is fed
+                            // closer to it than this is an underrun.
+                            // And its segment and lead (audio-k239-k242-1).
+                            println!(
+                                "[audio] playing: {rate} Hz, {channels} channel(s), {bits}-bit; the card reads up to {} bytes ahead; segments of {} bytes, a lead of {} bytes",
+                                player.read_ahead(),
+                                player.segment(),
+                                player.lead()
+                            );
                             audio::OK
                         }
                         Err(_) => audio::DEVICE,
@@ -357,6 +460,17 @@ fn main() -> i64 {
                 }
             }
             Some((&audio::SAMPLES, samples)) if started => {
+                // A surround stream's channels in the pins' order
+                // (audio-k239-k242-1): WAVE's FL FR FC LFE BL BR [SL SR]
+                // is the pins' FL FR BL BR FC LFE [SL SR].
+                let samples = if player.channels() > 2 {
+                    let ordered = &mut ordered[..samples.len()];
+                    ordered.copy_from_slice(samples);
+                    hda::to_stream_order(ordered, usize::from(player.channels()), sample_width, &player.stream_order());
+                    &*ordered
+                } else {
+                    samples
+                };
                 // Fed as room comes within the lead: at each of the
                 // card's interrupts, the stream kept going meanwhile.
                 // So the answer comes when the card has room for the
@@ -364,7 +478,13 @@ fn main() -> i64 {
                 let mut done = 0;
                 let mut failed = false;
                 while done < samples.len() {
-                    done += player.feed(&samples[done..]);
+                    let n = player.feed(&samples[done..]);
+                    if let Some(link) = echo.as_mut() {
+                        // Written contiguously, ending where the ring's
+                        // count now is.
+                        link.played(player.ring().written - n as u64, &samples[done..done + n]);
+                    }
+                    done += n;
                     if player.poll().is_err() {
                         failed = true;
                         break;
@@ -382,7 +502,10 @@ fn main() -> i64 {
                 }
                 let pending = u32::try_from(now).unwrap_or(u32::MAX);
                 reply[1..5].copy_from_slice(&pending.to_le_bytes());
-                reply_length += 4;
+                // And the underruns since START: the audio service's
+                // POSITION (audio-k239-k242-1).
+                reply[5..9].copy_from_slice(&player.underruns.to_le_bytes());
+                reply_length += 8;
                 if failed { audio::DEVICE } else { audio::OK }
             }
             Some((&audio::DRAIN, [])) if started => {
@@ -408,28 +531,31 @@ fn main() -> i64 {
                 let ms = |bytes: u64| bytes * 1000 / per_second.max(1);
                 let delay = if ahead.3 > 0 {
                     alloc::format!(
-                        "; ahead of the card {} to {} ms, {} on average; lead {} ms, {} underrun(s)",
+                        "; ahead of the card {} to {} ms, {} on average; lead {} ms, {} underrun(s), at most {} ms; the card reads {}.{} ms at once",
                         ms(ahead.0),
                         ms(ahead.1),
                         ms(ahead.2 / ahead.3),
                         ms(u64::from(player.lead())),
-                        player.underruns
+                        player.underruns,
+                        ms(u64::from(player.lead_most)),
+                        player.burst_ns() / 1_000_000,
+                        player.burst_ns() / 100_000 % 10
                     )
                 } else {
                     alloc::string::String::new()
                 };
                 println!("[audio] played {played_total} bytes{}{delay}", if drained { "" } else { " (not all of them: the card stopped)" });
+                last = latency(&player, ahead, per_second, false);
                 played_total = 0;
                 ahead = (u64::MAX, 0, 0, 0);
                 if drained { audio::OK } else { audio::DEVICE }
             }
             Some((&audio::SAMPLES | &audio::DRAIN, _)) => audio::NOT_STARTED,
-            Some((&audio::RECORD, record)) if record.len() == 5 || record.len() == 6 => {
-                let rate = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
-                let channels = record[4];
+            Some((&audio::RECORD, record)) if hda::echo::record_request(record).is_some() => {
                 // sound-7: a sixth byte asks for 24 or 32 bits, as
-                // START's does - only if the ADC takes them.
-                let bits = record.get(5).copied().unwrap_or(16);
+                // START's does - only if the ADC takes them. K242: a
+                // seventh holds flags (a flag not known: BAD_REQUEST).
+                let hda::echo::RecordRequest { rate, channels, bits, flags } = hda::echo::record_request(record).expect("checked");
                 let most = match &player.recorder {
                     Some(recorder) => {
                         let path = recorder.path.clone();
@@ -443,7 +569,9 @@ fn main() -> i64 {
                     Some(_) if player.recorder.is_none() => audio::NO_INPUT,
                     Some(format) => match player.record(format) {
                         Ok(()) => {
-                            println!("[audio] recording: {rate} Hz, {channels} channel(s), {bits}-bit");
+                            echo = if flags & audio::RECORD_ECHO != 0 { hda::echo::EchoLink::new(format, play_format.filter(|_| started)) } else { None };
+                            let cancelled = if echo.is_some() { ", echo cancelled" } else { "" };
+                            println!("[audio] recording: {rate} Hz, {channels} channel(s), {bits}-bit{cancelled}");
                             audio::OK
                         }
                         Err(_) => audio::DEVICE,
@@ -452,8 +580,19 @@ fn main() -> i64 {
             }
             Some((&audio::TAKE, [])) if player.recording() => {
                 let room = abi::MESSAGE_MAX as usize - 1;
+                if let Some(link) = echo.as_mut() {
+                    if let Ok(Some((captured, played))) = player.positions() {
+                        link.anchor(captured, played);
+                    }
+                }
                 match player.take(&mut reply[1..=room]) {
                     Ok(n) => {
+                        if let Some(link) = echo.as_mut() {
+                            // Where these bytes begin in the input's
+                            // count (after any the take gave up as lost).
+                            let at = player.recorder.as_ref().map_or(0, |r| r.taken()) - n as u64;
+                            link.process(at, &mut reply[1..=n]);
+                        }
                         reply_length += n;
                         audio::OK
                     }
@@ -463,6 +602,7 @@ fn main() -> i64 {
             Some((&audio::TAKE, [])) => audio::NO_INPUT,
             Some((&audio::RECORD_STOP, [])) => match player.record_stop() {
                 Ok((recorded, lost)) => {
+                    echo = None;
                     if player.recorder.is_some() && recorded > 0 {
                         println!("[audio] recorded {recorded} bytes, {lost} lost");
                     }
@@ -474,8 +614,18 @@ fn main() -> i64 {
                 Err(_) => audio::DEVICE,
             },
             Some((&audio::STOP, [])) => {
+                if started {
+                    last = latency(&player, ahead, per_second, false);
+                }
                 let _ = player.stop();
                 started = false;
+                ahead = (u64::MAX, 0, 0, 0);
+                audio::OK
+            }
+            Some((&audio::LATENCY, [])) => {
+                let now = if started { latency(&player, ahead, per_second, true) } else { last };
+                reply[1..=audio::Latency::BYTES].copy_from_slice(&now.encode());
+                reply_length += audio::Latency::BYTES;
                 audio::OK
             }
             _ => audio::BAD_REQUEST,

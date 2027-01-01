@@ -6,3 +6,5 @@ description = "QEMU's standard VGA and bochs-display: modes set through the DISP
 publish = false
 
 [dependencies]
+# The monitor's own modes, from the EDID in BAR 2 (edid-1).
+edid = { path = "../edid" }

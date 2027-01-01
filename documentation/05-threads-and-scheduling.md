@@ -971,7 +971,7 @@ It stops being accurate in how they end: in TheTaaJ, if any one person calls `ex
 
 The calls, from the ABI crate (`kernel/abi/src/lib.rs`): THREAD_CREATE is 26, THREAD_EXIT 27, THREAD_POINTER 28, FUTEX_WAIT 29, FUTEX_WAKE 30. A process may have at most 64 threads:
 
-`kernel/abi/src/lib.rs:1380-1384`
+`kernel/abi/src/lib.rs:3047-3051`
 ```rust
 /// The most threads one process may have at once (THREAD_CREATE says
 /// `OutOfMemory` past it). Each has a kernel stack of 60 KiB, which
@@ -1617,6 +1617,7 @@ The key line is `more = ns * NICE_0 * many / (weight * 1000)`:
 - `many` is the group's count of runnable threads (entry 315, K100), capped at 64. A program with 4 busy threads has each thread's clock run 4 times as fast, so the 4 together get one share.
 - A group may sit in another (`Group::within`, sched-17): a group of processes counts its processes that have a runnable thread, and `many` is the product of the counts on the way out (`Group::scale`), capped at 64. Three processes of two busy threads in one group: each thread's clock runs 6 times as fast, and the group gets one share.
 - Groups of processes are capabilities (sched-18). SCHED_GROUP_CREATE (87) makes one inside a group its caller holds, or beside the caller with 0. A program started with `startup::GROUP` and a group handle (the last one handed over) goes in that group - or, through init, with `startup::GROUP` in its run request's `flags` (two bytes since the group moved there: `kind`'s bit 0x08 is K262's STOPPED); without it, the program goes beside its starter, so no program leaves its group by starting another. init and the shell decide who shares a group, not the kernel.
+- A group has a **weight** (k100-weight-1, as Linux's cgroup `cpu.weight`): 100 unless set, 1 to 10000, by SCHED_GROUP_WEIGHT (108) on its handle. The groups in one parent share its share in proportion to their weights: 300 and 100 get three quarters and a quarter. `account` multiplies `more` by a **weighing** (`Group::share`, a fixed-point number, 1.0 = 2^32): at each level out, the mean weight of the parent's runnable members over the group's own. The parent keeps the sum of its runnable members' weights beside its count, so the mean is one division. Because the members' rates add up to the count's, the parent as a whole still gets one share: weights split a share, they never make a bigger one. At the default weights every factor is exactly 1 and nothing changes. Setting a weight needs WRITE on the handle, which only the maker of a group *inside a group it holds* gets; a group made beside its maker, or handed to a program at its start, has none. init's service files say `weight N` for the service's group among the services.
 
 `saturating_mul` multiplies but stops at the largest `u64` instead of wrapping around. When the virtual time passes the current deadline, a new deadline is set one slice on. A woken thread whose deadline is earlier than the running thread's preempts it (`offer_from`, section 6, compares keys). A thread that wakes is **placed** within one slice of the queue's current virtual time (`place`, `sched.rs:803-809`), so a thread that slept a long time cannot come back with a tiny virtual time and take the CPU for seconds.
 
@@ -1676,6 +1677,7 @@ From entries 254 and 315 (several reasons are inferred from the code comments, a
 | Waking threads | Placed within a slice (315) | Their old virtual time: a long sleeper would take the CPU for long |
 | Fairness between programs | A group's runnable count multiplies virtual time, cap 64 (315, K100) | Per-thread only: more threads, more CPU |
 | Groups of programs | Nested groups, the counts multiplied (sched-17, K100) | A second level of queues (`policy::Groups`): a pick per level at every switch |
+| A group's weight | The mean weight of the parent's runnable members over the group's own, multiplied into virtual time; the sum kept beside the count, in the same word as the group's own count and weight so each change carries exactly its part (k100-weight-1) | A list of members to sum at each tick: a lock and a walk per tick; a fixed weight given at creation: no lock-free problem, but no change while a group runs |
 | Budgets | Scheduling contexts as kernel objects (315, K97) | Per-process limits only: a server could not run on its client's budget |
 | Overrun | Owed and paid back (315) | Ignored: a thread would always get a little more than its share |
 | Server time | Charged to the client (315, K98) | Charged to the server: clients could escape their budgets through servers |
@@ -2015,7 +2017,7 @@ From the K45 kernel journal (`k45-kernel-1`):
 
 ### See it work
 
-The boot test runs `jobcheck` (`user/src/bin/jobcheck.rs`), which ends with `jobcheck: all passed`. It stops `forever for 300` and keeps it stopped for 5 seconds: had it run, it would have ended by itself with 0. Its end comes from SIGKILL instead. Host tests: `job::tests` (`sigkill_always_ends_a_stopped_process`, `sigcont_lets_every_held_thread_go`, `the_stop_signals_stop_unless_caught_ignored_or_the_process_is_a_systems`) and `exec::tests`.
+`jobcheck64-test` and `aarch64-jobcheck-test` (`kernel/kernel64/scripts/jobcheck-test.sh`, since k45-chld-1; before that `jobcheck` was run by hand) run `jobcheck` (`user/src/bin/jobcheck.rs`), which ends with `jobcheck: all passed`, then `chldstop` (`kernel/kernel64/scripts/chldstop.c`): a parent sent SIGCHLD at its child's stop and continue, none with `SIGNAL_NOCLDSTOP` (call 98, POSIX's SA_NOCLDSTOP), one at the end as always. It stops `forever for 300` and keeps it stopped for 5 seconds: had it run, it would have ended by itself with 0. Its end comes from SIGKILL instead. Host tests: `job::tests` (`sigkill_always_ends_a_stopped_process`, `sigcont_lets_every_held_thread_go`, `the_stop_signals_stop_unless_caught_ignored_or_the_process_is_a_systems`) and `exec::tests`.
 
 ### Read more
 

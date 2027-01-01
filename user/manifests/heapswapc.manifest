@@ -1,0 +1,2 @@
+# heapswapc: a C program's heap made of swap, with TAAJ_HEAP=swap (K208).
+uses swap

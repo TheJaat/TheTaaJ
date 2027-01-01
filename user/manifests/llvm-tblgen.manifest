@@ -1,0 +1,10 @@
+# llvm-tblgen (LLVM's TableGen on TheTaaJ, M4): `llvm-tblgen -gen-...`
+# `-I include x.td -o x.inc -d x.inc.d`, by name, from /bin, signed.
+#   files     the .td files and their -I includes, the .inc it writes
+#             and its -d dependency file
+#   tmp       output kept in /tmp, as a build may put it
+#   dev       /dev/null
+# Not packages, init or proc (as llc).
+uses files
+uses tmp
+uses dev

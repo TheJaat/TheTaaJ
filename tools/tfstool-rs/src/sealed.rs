@@ -8,9 +8,6 @@
 //! key made from it, the tag); here the same form, made with the key
 //! file's key. So a volume made here opens on TheTaaJ with the same key.
 
-use std::fs::File;
-use std::io::Read;
-
 use crypto::{Audited, Suite};
 use keyring::Secret;
 use taajfs::device::{BlockDevice, DeviceError};
@@ -115,7 +112,7 @@ impl Crypto for HostCrypto {
     }
 
     fn random(&mut self, out: &mut [u8]) {
-        File::open("/dev/urandom").and_then(|mut f| f.read_exact(out)).expect("the host's random bytes");
+        crate::random::fill(out).expect("the system's random bytes");
     }
 }
 
@@ -196,6 +193,16 @@ impl Disk {
         }
     }
 
+    /// The user slot block checked (K109, `tfstool fsck`): with the
+    /// volume opened by a user, each copy's MAC too; without, what can be
+    /// checked with no key. None if the volume has no user slots.
+    pub fn check_user_slots(&mut self) -> Option<taajfs::seal::SlotsReport> {
+        match self {
+            Disk::Plain(device) => taajfs::seal::check_user_slots(device, &mut HostCrypto),
+            Disk::Sealed(sealed, _) => sealed.check_user_slots(),
+        }
+    }
+
     /// The name of the key slot the key file opened.
     pub fn opened_by(&self) -> Option<&str> {
         match self {
@@ -272,6 +279,15 @@ impl BlockDevice for Disk {
     }
     fn grow_own(&mut self, total: u32) -> Result<(), DeviceError> {
         each!(self, d => d.grow_own(total))
+    }
+    fn rewrite_own_slots(&mut self) -> bool {
+        each!(self, d => d.rewrite_own_slots())
+    }
+    fn own_slots_pending(&self) -> bool {
+        each!(self, d => d.own_slots_pending())
+    }
+    fn check_own_slots(&mut self) -> Option<taajfs::seal::SlotsReport> {
+        each!(self, d => d.check_own_slots())
     }
 }
 

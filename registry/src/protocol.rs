@@ -57,6 +57,7 @@
 //! Lists of names travel as arguments do (abi::arguments): each
 //! followed by a zero byte.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const REGISTER: u8 = 1;
@@ -73,6 +74,96 @@ pub const GIVE: u8 = 8;
 /// (`login`'s). It is never registered, so never looked up or listed,
 /// and never narrowed or given on.
 pub const GIVE_NAME: &str = "registry.give";
+
+/// A carried name's prefix (k261-cargo-1): `carried.build-code` in a
+/// namespace is the right to have build-code handed to the program it
+/// goes to (the system's rustc), never build-code itself. Since
+/// k261-cargo-2's second review it means a service of its own,
+/// `build-code.carry` (`carried_service`): init's channel on which a
+/// start of /bin/rustc may ask for build-code (abi::init::CARRY_CODE) -
+/// init checks the rest, and hands build-code as a startup handle, never
+/// through the registry. A LOOKUP finds that channel, which lets its
+/// holder load nothing. A carried name goes on only as itself, never as
+/// another name nor another name as it (`code_named`); only init makes
+/// one (k261-cargo-2): a namespace it makes may have one (the shell's
+/// `carried.build-code`); NARROW and GIVE never make one from a plain
+/// name, and no service is registered or handle given under one.
+pub const CARRIED_PREFIX: &str = "carried.";
+
+/// What a carried name's service is called: `build-code.carry` for
+/// `carried.build-code` (`carried_service`). A service with this ending
+/// is meant by its carried name alone.
+pub const CARRY_SUFFIX: &str = ".carry";
+
+/// The service the carried name `name` means: what it carries, with
+/// CARRY_SUFFIX - `build-code.carry` for `carried.build-code`. None for a
+/// name that is not well carried (`carried`).
+pub fn carried_service(name: &str) -> Option<String> {
+    carried(name).map(|carried| alloc::format!("{carried}{CARRY_SUFFIX}"))
+}
+
+/// The name `name` carries, if it is a carried one: `build-code` for
+/// `carried.build-code`. None for a name that is not carried, and for
+/// one that carries nothing (`carried.`) or a carried name itself
+/// (`carried.carried.x`, k261-cargo-2): neither is a name anywhere.
+pub fn carried(name: &str) -> Option<&str> {
+    name.strip_prefix(CARRIED_PREFIX).filter(|carried| !carried.is_empty() && !carried.starts_with(CARRIED_PREFIX))
+}
+
+/// Whether `name` may be in a namespace as far as carrying goes
+/// (k261-cargo-2): a name that is not carried, or a carried one that
+/// carries a plain name (`carried(name)` is Some).
+pub fn well_carried(name: &str) -> bool {
+    !name.starts_with(CARRIED_PREFIX) || carried(name).is_some()
+}
+
+/// imaged's channel for unsigned code (k261-macros-2). Since
+/// k261-cargo-2's second review init hands it as a startup handle
+/// (abi::startup::CODE) and no namespace needs it; a name meaning it is
+/// `build-code`, and `build-code` means nothing else: libc's posix_spawn
+/// withholds it by its name, so it may never go by another.
+pub const CODE_NAME: &str = "build-code";
+
+/// Whether `name` is one libc's posix_spawn never hands down as it is:
+/// build-code, or a carried name. LIST lists these whether or not a
+/// service is registered under them - libc decides by what is held.
+pub fn withheld(name: &str) -> bool {
+    name == CODE_NAME || name.starts_with(CARRIED_PREFIX)
+}
+
+/// Whether `name` may mean the service `service` (k261-cargo-2): build-code
+/// only as `build-code`, and `build-code` only it; a carried name only
+/// its own service (`carried_service`: `carried.build-code` is
+/// `build-code.carry`), and such a service only by that name. So neither
+/// is ever renamed - to slip past libc's withholding by name - nor a
+/// carried name turned into what it carries.
+pub fn code_named(name: &str, service: &str) -> bool {
+    let own_carry = match (carried(name), service.strip_suffix(CARRY_SUFFIX)) {
+        (Some(carried), Some(carry)) => carried == carry,
+        (None, None) => !name.starts_with(CARRIED_PREFIX),
+        _ => false,
+    };
+    (service == CODE_NAME) == (name == CODE_NAME) && own_carry
+}
+
+/// LIST's reply, written into `out` (its first byte the status): OK and
+/// the names, or NOT_FOUND alone if they do not fit (k261-cargo-2: never
+/// an empty OK - libc's posix_spawn takes the list for every name the
+/// asker has, and a list cut to nothing would say it holds no carried
+/// name and no build-code). Its length: 0 only if `out` is empty.
+pub fn list_reply<'a>(names: impl Iterator<Item = &'a str>, out: &mut [u8]) -> usize {
+    let Some((status, rest)) = out.split_first_mut() else { return 0 };
+    match abi::arguments::encode(names, rest) {
+        Some(length) => {
+            *status = OK;
+            1 + length
+        }
+        None => {
+            *status = NOT_FOUND;
+            1
+        }
+    }
+}
 
 /// Most handles one GIVE brings: a message carries 8, one of them the
 /// reply's channel.

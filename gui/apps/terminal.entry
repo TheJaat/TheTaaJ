@@ -1,0 +1,6 @@
+# terminal: the terminal and its shell - the panel menu's entry, one of the system's own
+# (K275; gui::apps says the format, docs/app-guide.md how a package adds one).
+name Terminal
+program terminal
+icon terminal
+category system

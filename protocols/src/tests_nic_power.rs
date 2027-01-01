@@ -225,6 +225,44 @@ fn the_power_messages_are_abis() {
 }
 
 #[test]
+fn the_thermal_request_and_its_answer_are_what_power_and_sysinfo_send() {
+    // sysinfo-thermal-1 (K243): sysinfo sends THERMAL's one byte with its
+    // answer channel (sysinfo.rs: `send(watch, &[THERMAL], &[theirs])`),
+    // and power answers acpi_thermal::encode_zones's bytes as they are.
+    let mut out = [0u8; 64];
+    assert_eq!((power::Thermal::OP, power::Thermal::HANDLES, power::ThermalZones::HANDLES), (abi::power::THERMAL, 1, 0));
+    let n = power::Thermal.encode(&mut out).unwrap();
+    assert_eq!(&out[..n], &[abi::power::THERMAL]);
+    assert_eq!(power::Thermal::decode(&out[..n]), Some(power::Thermal));
+    assert_eq!(power::Thermal::decode(&[abi::power::I2C_HID]), None, "another request");
+    assert_eq!(power::Thermal::decode(&[abi::power::THERMAL, 0]), None, "a byte too many");
+    // One zone, "TZ0", at 70.0 °C (3432), critical 100.0 °C (3732), no
+    // _HOT or _PSV: the bytes are the whole message, no length before.
+    let zones = [1, 3, b'T', b'Z', b'0', 0x68, 0x0D, 0, 0, 0x94, 0x0E, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+    let n = power::ThermalZones { zones: &zones }.encode(&mut out).unwrap();
+    assert_eq!(&out[..n], &zones);
+    assert_eq!(power::ThermalZones::decode(&zones), Some(power::ThermalZones { zones: &zones }));
+    // No zone, or no ACPI: the count alone.
+    assert_eq!(power::ThermalZones::decode(&[0]), Some(power::ThermalZones { zones: &[0] }));
+}
+
+#[test]
+fn the_savings_request_and_its_answer_are_what_power_and_energy_send() {
+    // m7-power-1 (K247): energy sends SAVINGS's one byte with its answer
+    // channel, and power answers devices::savings's lines as they are.
+    let mut out = [0u8; 64];
+    assert_eq!((power::Savings::OP, power::Savings::HANDLES, power::SavingsLines::HANDLES), (abi::power::SAVINGS, 1, 0));
+    let n = power::Savings.encode(&mut out).unwrap();
+    assert_eq!(&out[..n], &[abi::power::SAVINGS]);
+    assert_eq!(power::Request::decode(&out[..n]), Some(power::Request::Savings(power::Savings)));
+    assert_eq!(power::Savings::decode(&[abi::power::THERMAL]), None, "another request");
+    let lines = b"idle states: none\n";
+    let n = power::SavingsLines { lines }.encode(&mut out).unwrap();
+    assert_eq!(&out[..n], lines, "the lines are the whole message, no length before");
+    assert_eq!(power::SavingsLines::decode(b""), Some(power::SavingsLines { lines: b"" }));
+}
+
+#[test]
 fn the_power_description_is_abis_power_info() {
     let mut out = [0u8; 64];
     let infos = [

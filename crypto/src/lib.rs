@@ -75,6 +75,9 @@ pub mod hmac;
 #[allow(unsafe_code)]
 pub mod hw;
 pub mod keywrap;
+// MD4, DES and MS-CHAPv2 (k218-auth-1): legacy, for PEAP and TTLS alone.
+#[cfg(feature = "legacy")]
+pub mod legacy;
 pub mod mlkem;
 pub mod mldsa;
 mod montgomery;
@@ -109,8 +112,12 @@ pub enum Error {
     BadKey,
     /// Argon2's parameters out of range.
     Parameters,
-    /// Not in this suite: the audited libraries have no BLAKE2s.
+    /// Not here: a build the CPU cannot run (`audited::set_backend`).
     Unsupported,
+    /// The memory the work takes could not be had (Argon2's): nothing
+    /// was computed. Not the caller's input - asked again once there is
+    /// room, it may succeed.
+    Memory,
 }
 
 /// A hash function, for HMAC and HKDF to be built on.

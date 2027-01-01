@@ -44,6 +44,10 @@
 
 extern crate alloc;
 
+/// The Japanese word dictionary and the sentence's cut into words
+/// (k234-k232-rest-1).
+pub mod words;
+
 use alloc::vec::Vec;
 
 /// The first line.

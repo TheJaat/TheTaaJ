@@ -11,6 +11,18 @@
 //!
 //!   profile -s 10    ten seconds, the 15 busiest places
 //!   profile -n 30    the 30 busiest, in five seconds
+//!   profile -p fs    only the places of the processes named `fs`: their
+//!                    own addresses, and the kernel's functions while one
+//!                    of them was the CPU's (fs-pages-1)
+//!   profile -r       and every place counted, one `raw` line each, for
+//!                    tools/profile-names.py to name a program's
+//!                    addresses on the host from its unstripped build
+//!                    (with the kernel's `aslr=off`, where it was linked)
+//!
+//! By program, the time a program's threads spent in the kernel - its
+//! system calls, its messages, its page faults - is shown on its own as
+//! well (fs-pages-1): the kernel's places are counted as the kernel's,
+//! as before, and again for the process the CPU was running.
 //!
 //! In the shell, `profile` with no option is the shell's own command,
 //! the power profile (K246).
@@ -38,7 +50,7 @@ taaj::program!(main);
 const KERNEL: u64 = 0xffff_8000_0000_0000;
 
 fn usage() -> i64 {
-    eprintln!("usage: profile [-s SECONDS] [-n PLACES]");
+    eprintln!("usage: profile [-s SECONDS] [-n PLACES] [-p PROGRAM] [-r]");
     2
 }
 
@@ -52,9 +64,24 @@ enum Place {
 
 fn main() -> i64 {
     let (mut seconds, mut places) = (5u64, 15usize);
+    let (mut only, mut raw): (Option<String>, bool) = (None, false);
     let arguments = taaj::arguments();
     let mut words = arguments.iter();
     while let Some(word) = words.next() {
+        match word.as_str() {
+            "-r" => {
+                raw = true;
+                continue;
+            }
+            "-p" => match words.next() {
+                Some(name) if !name.is_empty() => {
+                    only = Some(name.clone());
+                    continue;
+                }
+                _ => return usage(),
+            },
+            _ => {}
+        }
         let number = words.next().and_then(|n| n.parse::<u64>().ok());
         match (word.as_str(), number) {
             ("-s", Some(n)) if (1..=60).contains(&n) => seconds = n,
@@ -92,16 +119,25 @@ fn main() -> i64 {
     // Record, reading every tenth of a second (as `trace` does); only
     // the samples count.
     let mut from: Vec<u64> = (0..trace.cpus()).map(|cpu| trace.written(cpu)).collect();
-    let mut counted: Vec<(Place, u64)> = Vec::new();
+    // Each place with the process the CPU was running there (0: the
+    // kernel's own threads, idle among them).
+    let mut counted: Vec<(Place, u32, u64, u64)> = Vec::new();
     let mut by_program: Vec<(u32, u64)> = Vec::new();
+    // The kernel's time, by the process it was working for.
+    let mut in_kernel: Vec<(u32, u64)> = Vec::new();
     let (mut samples, mut lost, mut total) = (0u64, 0u64, 0u64);
     // Each CPU's last sample: the time each sample stands for.
     let mut last: Vec<Option<u64>> = (0..trace.cpus()).map(|_| None).collect();
     let start = taaj::monotonic_ns();
+    // The samples alone (fs-pages-1): every other kind written too made
+    // each system call and message slower under the profile (a file
+    // request 55 -> 200 us) and overflowed the rings.
+    trace.set_only(&[kind::SAMPLE]);
     trace.set_on(true);
     for tenth in 0..=seconds * 10 {
         if tenth == seconds * 10 {
             trace.set_on(false);
+            trace.set_only(&[]);
         } else {
             taaj::sleep(10);
         }
@@ -122,19 +158,22 @@ fn main() -> i64 {
             } else {
                 (Place::Program(event.pid, event.value), event.pid)
             };
-            match counted.iter_mut().find(|(p, _)| *p == place) {
-                Some((_, n)) => *n += weight,
-                None => counted.push((place, weight)),
+            add(&mut by_program, pid, weight);
+            if pid == 0 && event.pid != 0 {
+                add(&mut in_kernel, event.pid, weight);
             }
-            match by_program.iter_mut().find(|(p, _)| *p == pid) {
-                Some((_, n)) => *n += weight,
-                None => by_program.push((pid, weight)),
+            match counted.iter_mut().find(|(p, current, _, _)| *current == event.pid && *p == place) {
+                Some((_, _, n, c)) => {
+                    *n += weight;
+                    *c += 1;
+                }
+                None => counted.push((place, event.pid, weight, 1)),
             }
         });
     }
     let span = taaj::monotonic_ns() - start;
 
-    let mut names = [ProcessEntry::default(); 32];
+    let mut names = alloc::vec![ProcessEntry::default(); taaj::PROCESS_LIST_MAX];
     let known = lookup("system").and_then(|system| taaj::process_list(system, &mut names).ok()).map_or(0, |t| t.min(names.len()));
     let name = |pid: u32| -> &str {
         if pid == 0 {
@@ -162,13 +201,82 @@ fn main() -> i64 {
     for (pid, n) in by_program.iter().take(8) {
         println!("    {}  {:>5} {}", percent(*n), pid, name(*pid));
     }
-    counted.sort_by(|a, b| b.1.cmp(&a.1));
-    println!("  the {} busiest places:", counted.len().min(places));
-    for (place, n) in counted.iter().take(places) {
+    in_kernel.sort_by(|a, b| b.1.cmp(&a.1));
+    println!("  in the kernel, for:");
+    for (pid, n) in in_kernel.iter().take(8) {
+        println!("    {}  {:>5} {}", percent(*n), pid, name(*pid));
+    }
+    // The places to show: every process's, the kernel's added up over
+    // the processes it ran for; or with -p, only the named program's.
+    let mut shown: Vec<(Place, u64, u64)> = Vec::new();
+    for (place, current, n, c) in &counted {
+        let owner = match place {
+            Place::Program(pid, _) => *pid,
+            Place::Kernel(_) => *current,
+        };
+        if only.as_deref().is_some_and(|wanted| owner == 0 || name(owner) != wanted) {
+            continue;
+        }
+        // A kernel function is one line, whichever process it ran for.
+        add_place(&mut shown, place.clone(), *n, *c);
+    }
+    shown.sort_by(|a, b| b.1.cmp(&a.1));
+    match &only {
+        Some(wanted) => println!("  the {} busiest places of {}:", shown.len().min(places), wanted),
+        None => println!("  the {} busiest places:", shown.len().min(places)),
+    }
+    for (place, n, _) in shown.iter().take(places) {
         match place {
             Place::Kernel(function) => println!("    {}  kernel  {}", percent(*n), function),
             Place::Program(pid, address) => println!("    {}  {} ({})  at {:#x}", percent(*n), name(*pid), pid, address),
         }
     }
+    // Every place, its time in ns and its samples, for the host
+    // (tools/profile-names.py): `raw PID u ADDRESS NS SAMPLES` for a
+    // program's, `raw - k FUNCTION NS SAMPLES` for the kernel's, then
+    // `raw name PID NAME` for each program with a place. The
+    // samples counted plainly rank busy code best: a CPU idle with its
+    // ticks stopped is sampled once as it wakes - often just after it
+    // switched to the thread it woke, inside that thread's wait in the
+    // kernel - and that sample stands for the whole idle span.
+    if raw {
+        for (place, n, c) in &shown {
+            match place {
+                Place::Kernel(function) => println!("raw - k {} {} {}", function, n, c),
+                Place::Program(pid, address) => println!("raw {} u {:#x} {} {}", pid, address, n, c),
+            }
+        }
+        // Each program's name, for every process with a place: the
+        // lists above show only the top eight.
+        let mut pids: Vec<u32> = shown.iter().filter_map(|(place, _, _)| match place {
+            Place::Program(pid, _) => Some(*pid),
+            Place::Kernel(_) => None,
+        }).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        for pid in pids {
+            println!("raw name {} {}", pid, name(pid));
+        }
+        println!("raw end {} {}", total, samples);
+    }
     0
+}
+
+/// Adds `weight` to `pid`'s count.
+fn add(counts: &mut Vec<(u32, u64)>, pid: u32, weight: u64) {
+    match counts.iter_mut().find(|(p, _)| *p == pid) {
+        Some((_, n)) => *n += weight,
+        None => counts.push((pid, weight)),
+    }
+}
+
+/// Adds `weight` and `samples` to `place`'s.
+fn add_place(counts: &mut Vec<(Place, u64, u64)>, place: Place, weight: u64, samples: u64) {
+    match counts.iter_mut().find(|(p, _, _)| *p == place) {
+        Some((_, n, c)) => {
+            *n += weight;
+            *c += samples;
+        }
+        None => counts.push((place, weight, samples)),
+    }
 }

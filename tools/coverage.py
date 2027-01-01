@@ -52,7 +52,7 @@ HOST = "x86_64-unknown-linux-gnu"
 # speed-1): the same lines counted (taajfs: 7230 either way, the same
 # per cent), in a third of the CPU. Others as they were.
 OPTIMIZED = {"taajfs"}
-IGNORE = r"(/\.cargo/|/rustc/|/tests\.rs$|/tests/|/build/coverage/)"
+IGNORE = r"(/\.cargo/|/rustc/|/rustup/|/tests\.rs$|/tests/|/build/coverage/)"
 
 
 def toolchain():
@@ -118,7 +118,7 @@ def measure(crate, rust, profdata, cov):
     report = subprocess.run([cov, "export", "-format=lcov", "-instr-profile", merged,
                              f"-ignore-filename-regex={IGNORE}"] + objects + [os.path.join(where, "src")],
                             capture_output=True, text=True, check=True).stdout
-    return count(report) + (skips,)
+    return count(report, os.path.join(where, "src")) + (skips,)
 
 
 def test_lines(path):
@@ -157,21 +157,41 @@ def test_lines(path):
     return lines, files
 
 
-def count(lcov):
+def count(lcov, sources=None):
     """(lines covered %, functions covered %, lines) from llvm-cov's lcov,
-    test items left out."""
+    test items left out; only the files under `sources` (the crate's own
+    src/), if given.
+
+    The files' names are as rustc was told them: since privacy-paths-1
+    the kernel's builds go through scripts/rustc-remap.sh, which writes
+    them relative to the tree's root (kernel/kernel64/src/...), so they
+    are read from ROOT. llvm-cov's own filter (the absolute src/ given
+    to `export`) then matches nothing, and another crate's files -
+    kernel/abi's, whose tests are its own row - were counted in the
+    kernel's: 87.8% against its floor of 91, its own files at 92.9% on
+    main and on m4-all-1 alike (m4-all-1's first test64). Filtered here
+    instead, on the resolved name."""
     lines = covered = functions = functions_run = 0
     skipped_files = set()
     records = lcov.split("end_of_record")
-    for record in records:
+    own = os.path.realpath(sources) + os.sep if sources else None
+
+    def file_of(record):
         name = re.search(r"^SF:(.*)$", record, re.M)
-        if name:
-            skipped_files.update(test_lines(name.group(1))[1])
+        if not name:
+            return None
+        path = name.group(1)
+        return os.path.realpath(path if os.path.isabs(path) else os.path.join(ROOT, path))
+
     for record in records:
-        name = re.search(r"^SF:(.*)$", record, re.M)
-        if not name or name.group(1) in skipped_files:
+        path = file_of(record)
+        if path:
+            skipped_files.update(os.path.realpath(f) for f in test_lines(path)[1])
+    for record in records:
+        path = file_of(record)
+        if not path or path in skipped_files or (own and not path.startswith(own)):
             continue
-        tests, _ = test_lines(name.group(1))
+        tests, _ = test_lines(path)
         for line, hits in re.findall(r"^DA:(\d+),(\d+)", record, re.M):
             if int(line) not in tests:
                 lines += 1

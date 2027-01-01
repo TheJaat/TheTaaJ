@@ -65,7 +65,7 @@ extern "C" {
  * once, at least: as many as descriptors (OPEN_MAX, descriptors.rs) -
  * C asks for both, as constants. */
 #define FILENAME_MAX 4096
-#define FOPEN_MAX 32
+#define FOPEN_MAX 256
 
 /* A stream. What is inside is the library's business. */
 typedef struct _FILE FILE;
@@ -104,6 +104,12 @@ int pclose(FILE *stream);
  * fopen's (which must suit how the descriptor was opened; it is not
  * checked). fclose closes the descriptor too. */
 FILE *fdopen(int descriptor, const char *mode);
+/* A stream that writes into memory it grows (POSIX 2008): after each
+ * fflush, and at fclose, *pointer is the bytes written - with a zero
+ * after them - and *size how many (up to where the stream is). Write
+ * only; fseek and ftell work; fileno says EBADF. The memory is the
+ * caller's to free after fclose. NULL with errno if it cannot be made. */
+FILE *open_memstream(char **pointer, size_t *size);
 /* The stream `stream` on the file `path` instead, opened as fopen would
  * with `mode`, keeping its descriptor's number (so freopen of stderr
  * still writes to descriptor 2). What waited is sent first. NULL with
@@ -153,7 +159,11 @@ char *fgets(char *to, int size, FILE *stream);
  * 2008): the bytes read, or -1 at the end or on an error. */
 #ifndef __TAAJ_SSIZE_T
 #define __TAAJ_SSIZE_T
+#if __SIZEOF_LONG__ == 4
+typedef int ssize_t; /* as sys/types.h */
+#else
 typedef long ssize_t;
+#endif
 #endif
 ssize_t getdelim(char **line, size_t *size, int delim, FILE *stream);
 ssize_t getline(char **line, size_t *size, FILE *stream);
@@ -171,10 +181,16 @@ size_t fwrite(const void *from, size_t size, size_t count, FILE *stream);
 #define SEEK_END 2
 int fseek(FILE *stream, long offset, int whence);
 long ftell(FILE *stream);
-/* The same with an off_t (POSIX), which is a long here: files of any
- * size fit either way. */
+/* The same with an off_t (POSIX): a long on the 64-bit machines, where
+ * files of any size fit either way; long long on i686 (K175), where
+ * stdio still keeps its place in a long (an offset beyond is EOVERFLOW). */
+#if __SIZEOF_LONG__ == 4
+int fseeko(FILE *stream, long long offset, int whence);
+long long ftello(FILE *stream);
+#else
 int fseeko(FILE *stream, long offset, int whence);
 long ftello(FILE *stream);
+#endif
 void rewind(FILE *stream);
 
 /* Whether a read has met the end; whether anything has failed. Both

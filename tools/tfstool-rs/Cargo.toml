@@ -14,6 +14,11 @@ taajfs = { path = "../../taajfs" }
 crypto = { path = "../../crypto", features = ["audited"] }
 keyring = { path = "../../keyring", features = ["audited"] }
 
+# TheTaaJ's own system (J15's std, ports/rust): random.rs takes getrandom
+# there. rustc does not know the name, and says so without this.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("taaj"))'] }
+
 # The user slots' test (K109) runs Argon2id at a new slot's costs (64 MiB,
 # 3 passes) some fifteen times: the crypto crate built optimised, or
 # `make tfscheck` spends ~35 s on it (measured 2026-12-15), as TaajFS's

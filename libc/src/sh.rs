@@ -222,9 +222,11 @@ pub trait System {
         let _ = name;
         false
     }
-    /// Runs one of the system's own commands.
-    fn own(&mut self, words: &[String]) -> Own {
-        let _ = words;
+    /// Runs one of the system's own commands. `environment` is what a
+    /// program it starts gets (`with programs P`, `run P`): the exported
+    /// variables and the command's own `NAME=value`, as for any program.
+    fn own(&mut self, words: &[String], environment: &[String]) -> Own {
+        let _ = (words, environment);
         Own::Done(127)
     }
     /// After the command of `Own::Around` has run, with its status.
@@ -280,6 +282,11 @@ pub trait System {
     }
     /// The permissions new files are not to get, from now on (`umask`).
     fn set_umask(&mut self, _mask: u32) {}
+    /// The mask the shell starts with (J122): its starter's, where the
+    /// system hands it down; 022 where it says none.
+    fn mask_now(&mut self) -> u32 {
+        0o022
+    }
     /// The processor time this shell has used, and its children (for
     /// `times`), in nanoseconds; None for what is not counted.
     fn cpu_times(&mut self) -> (Option<u64>, Option<u64>) {
@@ -2655,7 +2662,10 @@ const ITS_ARGUMENTS: &str = "\"$@\"";
 impl<S: System> Shell<S> {
     /// A shell with `environment` (`NAME=value` strings) as its exported
     /// variables, `zero` as `$0` and `arguments` as `$1` on.
-    pub fn new(system: S, environment: &[String], zero: String, arguments: Vec<String>) -> Self {
+    pub fn new(mut system: S, environment: &[String], zero: String, arguments: Vec<String>) -> Self {
+        // The mask it was started with (J122), not a 022 of its own:
+        // `sh -c umask` under a shell that said `umask 077` says 0077.
+        let umask = system.mask_now() & 0o777;
         let variables = environment
             .iter()
             .filter_map(|entry| entry.split_once('='))
@@ -2694,7 +2704,7 @@ impl<S: System> Shell<S> {
             readonly: Vec::new(),
             locals: Vec::new(),
             getopts: (String::new(), 1),
-            umask: 0o022,
+            umask,
             pipefail: false,
             running: 0,
         }
@@ -3384,7 +3394,14 @@ impl<S: System> Shell<S> {
         if !SPECIAL.contains(&name) && function.is_none() && self.system.owns(name) {
             let line = Command { words: words.clone(), redirections: Vec::new(), environment: Vec::new(), shell: None };
             self.trace(core::slice::from_ref(&line));
-            let run = |shell: &mut Self| shell.own(&words);
+            // Some start a program (`with programs P`, `run P`): it gets
+            // the environment as any program does. Without it, `export
+            // RUSTC_BOOTSTRAP=1` never reached the cargo `with programs`
+            // started (user-build-1).
+            let assigned: Vec<(String, String)> =
+                simple.assignments.iter().map(|(name, word)| (name.clone(), self.single(word))).collect();
+            let environment = self.environment(&assigned);
+            let run = |shell: &mut Self| shell.own(&words, &environment);
             self.status = if simple.redirections.is_empty() { run(self) } else { self.redirected(&simple.redirections, run) };
             return self.status;
         }
@@ -3406,8 +3423,8 @@ impl<S: System> Shell<S> {
 
     /// One of the system's own commands; one that wraps a command
     /// (`time ...`) has it run here, then is told how it went.
-    fn own(&mut self, words: &[String]) -> i32 {
-        match self.system.own(words) {
+    fn own(&mut self, words: &[String], environment: &[String]) -> i32 {
+        match self.system.own(words, environment) {
             Own::Done(status) => status,
             Own::Around { words: inner, token } => {
                 let status = if inner.is_empty() {
@@ -4993,6 +5010,8 @@ mod tests {
         started: Vec<(Vec<Command>, String)>,
         own: Vec<String>,
         asked: Vec<String>,
+        /// The environment each own command was given (user-build-1).
+        own_environments: Vec<Vec<String>>,
         sourced: Vec<(String, usize, String)>,
         /// Ctrl+C, pressed when `interrupted` has been asked this many
         /// times more (None: never).
@@ -5001,13 +5020,15 @@ mod tests {
         /// them); what `trap` asked of each; the signals that come, one
         /// each time `caught` is asked; the programs `find_program`
         /// finds (in /bin); the limits, of which only lowering works;
-        /// the umask set; the processor times.
+        /// the umask set, and the one it starts with (None: 022); the
+        /// processor times.
         no_signals: bool,
         trapped: Vec<(i32, Disposition)>,
         arriving: Vec<i32>,
         programs: Vec<String>,
         limits: BTreeMap<i32, (u64, u64)>,
         umask_set: Option<u32>,
+        umask_given: Option<u32>,
         times: (Option<u64>, Option<u64>),
     }
 
@@ -5238,8 +5259,9 @@ mod tests {
             self.own.iter().any(|own| own == name)
         }
 
-        fn own(&mut self, words: &[String]) -> Own {
+        fn own(&mut self, words: &[String], environment: &[String]) -> Own {
             self.asked.push(words.join(" "));
+            self.own_environments.push(environment.to_vec());
             match words[0].as_str() {
                 "time" => Own::Around { words: words[1..].to_vec(), token: 7 },
                 "ps" => {
@@ -5310,6 +5332,10 @@ mod tests {
 
         fn set_umask(&mut self, mask: u32) {
             self.umask_set = Some(mask);
+        }
+
+        fn mask_now(&mut self) -> u32 {
+            self.umask_given.unwrap_or(0o022)
         }
 
         fn cpu_times(&mut self) -> (Option<u64>, Option<u64>) {
@@ -6233,6 +6259,21 @@ mod tests {
     }
 
     #[test]
+    fn the_systems_own_commands_get_the_environment() {
+        // `with programs P` starts P: it gets the exported variables and
+        // the command's own, as any program does (user-build-1: the cargo
+        // started so never saw RUSTC_BOOTSTRAP). Not the unexported.
+        let mut sh = shell();
+        sh.system.own = vec![String::from("with")];
+        sh.run("export A=1; B=2; with programs p; C=3 with programs q");
+        assert_eq!(sh.system.asked, ["with programs p", "with programs q"]);
+        // The test shell starts with HOME and CC exported.
+        assert_eq!(sh.system.own_environments, [vec!["HOME=/home", "CC=tcc", "A=1"], vec!["HOME=/home", "CC=tcc", "A=1", "C=3"]]);
+        assert_eq!(sh.run("echo $C"), 0);
+        assert_eq!(sh.system.out, "\n", "C=3 was the command's only");
+    }
+
+    #[test]
     fn at_the_keyboard_an_error_ends_the_line_not_the_shell() {
         let mut sh = shell();
         sh.set_interactive(true);
@@ -6581,6 +6622,29 @@ mod tests {
         sh.system.times = (Some(61_500_000_000), None);
         assert_eq!(sh.run("times"), 0);
         assert_eq!(sh.system.out, "1m1.500s 0m0.000s\n0m0.000s 0m0.000s\n");
+    }
+
+    /// J122's rest: the shell starts with the mask it was given, not a
+    /// 022 of its own; `times` says the children's time the system
+    /// counted on the second line.
+    #[test]
+    fn the_mask_given_and_the_childrens_time() {
+        let system = Pretend { umask_given: Some(0o077), ..Pretend::default() };
+        let mut sh = Shell::new(system, &[], String::from("sh"), Vec::new());
+        assert_eq!(sh.run("umask; umask -S; umask g+r; umask"), 0);
+        assert_eq!(sh.system.out, "0077\nu=rwx,g=,o=\n0037\n");
+        assert_eq!(sh.system.umask_set, Some(0o037), "the system is told the new one");
+        let system = Pretend { umask_given: Some(0o7027), ..Pretend::default() };
+        let mut sh = Shell::new(system, &[], String::from("sh"), Vec::new());
+        assert_eq!(sh.run("umask"), 0);
+        assert_eq!(sh.system.out, "0027\n", "the permission bits only");
+        let mut sh = shell();
+        assert_eq!(sh.run("umask"), 0);
+        assert_eq!(sh.system.out, "0022\n", "none given: 022");
+        let mut sh = shell();
+        sh.system.times = (Some(2_250_000_000), Some(125_042_000_000));
+        assert_eq!(sh.run("times"), 0);
+        assert_eq!(sh.system.out, "0m2.250s 0m0.000s\n2m5.042s 0m0.000s\n");
     }
 
     #[test]

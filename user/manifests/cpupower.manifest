@@ -1,0 +1,4 @@
+# cpupower from the shell (K157, k157-cpu-power-1): the system handle
+# only, which the kernel refuses for CPU_POWER - the policy's levers are
+# the cpupower service's alone (its cpu-power handle), and it says so.
+uses system

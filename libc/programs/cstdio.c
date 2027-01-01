@@ -121,7 +121,13 @@ static int check_streams(void)
     errno = 0;
     check(fopen(SCRATCH, "r") == NULL && errno == ENOENT, "fopen to read what is not there");
     check(fopen(SCRATCH, "both") == NULL && errno == EINVAL, "fopen with a mode that is not one");
-    check(fopen("/", "r") == NULL && errno == EISDIR, "fopen of a directory");
+    /* fopen of a directory to read opens it (open-dir-1), as glibc's
+     * does; its first read fails, EISDIR. */
+    FILE *directory = fopen("/", "r");
+    errno = 0;
+    check(directory != NULL && fgetc(directory) == EOF && ferror(directory) && errno == EISDIR, "fopen of a directory; reading it");
+    if (directory != NULL)
+        fclose(directory);
     check(remove(SCRATCH) == -1 && errno == ENOENT, "remove of what is not there");
 
     /* Writing: 200 lines, which wait in the stream. */
@@ -204,12 +210,14 @@ static int check_streams(void)
     free(sent);
     free(back);
 
-    /* Only so many at once, and fclose gives each back. */
-    FILE *held[40];
+    /* Only so many at once, and fclose gives each back: as many as
+     * descriptors (256, open-max-1). */
+    static FILE *held[300];
     int count = 0;
-    while (count < 40 && (held[count] = fopen(SCRATCH, "r")) != NULL)
+    while (count < 300 && (held[count] = fopen(SCRATCH, "r")) != NULL)
         count++;
-    check(count == 29 && errno == EMFILE, "29 streams, with the three every program has: 32");
+    check(count == FOPEN_MAX - 3 && count == sysconf(_SC_OPEN_MAX) - 3 && errno == EMFILE,
+          "253 streams, with the three every program has: 256");
     while (count > 0)
         fclose(held[--count]);
     in = fopen(SCRATCH, "r");

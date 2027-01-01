@@ -69,6 +69,7 @@ int taaj_ferror(taaj_FILE *stream);
 void taaj_clearerr(taaj_FILE *stream);
 int taaj_fileno(taaj_FILE *stream);
 int taaj_remove(const char *path);
+taaj_FILE *taaj_open_memstream(char **pointer, size_t *size);
 void __taaj_flush_streams(void);
 
 /* The library's own BUFSIZ (libc/include/stdio.h), which the host's
@@ -422,6 +423,51 @@ static void forget_shown(void)
         out[count++] = F(fclose)(file);                               \
     } while (0)
 
+/* Writes into memory (open_memstream, mesa-1) and notes, after each
+ * fflush, where the stream is and how many bytes the caller is told of;
+ * `text` gets what the memory holds at the end, up to its size. Each
+ * step is one both streams must agree on: past the buffer's size (so
+ * the memory grows while bytes wait), a move back and an overwrite, a
+ * move past the end and a write after it (zeros between), and a move
+ * before the start (refused). */
+#define MEMORY_SCRIPT(F, T, out, count, text, text_size)              \
+    do {                                                              \
+        char *memory = NULL;                                          \
+        size_t size = 12345;                                          \
+        T *file = F(open_memstream)(&memory, &size);                  \
+        count = 0;                                                    \
+        out[count++] = file != NULL;                                  \
+        out[count++] = F(fflush)(file);                               \
+        out[count++] = (long)size;                                    \
+        out[count++] = memory != NULL && memory[0] == '\0';           \
+        out[count++] = F(fputs)("hello, ", file) >= 0;                \
+        out[count++] = F(fprintf)(file, "%s %d", "world", 42);        \
+        out[count++] = F(ftell)(file);                                \
+        out[count++] = F(fflush)(file);                               \
+        out[count++] = (long)size;                                    \
+        out[count++] = memcmp(memory, "hello, world 42", 16) == 0;    \
+        for (int n = 0; n < 3000; n++)                                \
+            F(fputc)('a' + n % 26, file);                             \
+        out[count++] = F(ftell)(file);                                \
+        out[count++] = F(fflush)(file);                               \
+        out[count++] = (long)size;                                    \
+        out[count++] = memory[size] == '\0';                          \
+        out[count++] = F(fseek)(file, 7, SEEK_SET);                   \
+        out[count++] = F(fputs)("WORLD", file) >= 0;                  \
+        out[count++] = F(ftell)(file);                                \
+        out[count++] = F(fseek)(file, 3025, SEEK_SET);                \
+        out[count++] = F(fputc)('!', file);                           \
+        out[count++] = F(ftell)(file);                                \
+        out[count++] = F(fseek)(file, -1, SEEK_SET);                  \
+        out[count++] = F(ftell)(file);                                \
+        out[count++] = F(fclose)(file);                               \
+        out[count++] = (long)size;                                    \
+        text_size = size < sizeof text ? size : sizeof text;          \
+        memcpy(text, memory, text_size);                              \
+        out[count++] = memory[size] == '\0';                          \
+        free(memory);                                                 \
+    } while (0)
+
 int main(void)
 {
     /* A directory of its own to make files in, wherever this machine
@@ -635,6 +681,55 @@ int main(void)
         char *bytes = contents("seek-theirs", &size);
         CHECK(holds("seek-ours", bytes, size), "and leave the same file behind");
         free(bytes);
+    }
+
+    /* A stream into memory (open_memstream): against the host. */
+    {
+        long theirs[40], ours[40];
+        int their_count, our_count;
+        static char their_text[4000], our_text[4000];
+        size_t their_size, our_size;
+        MEMORY_SCRIPT(HOST, FILE, theirs, their_count, their_text, their_size);
+        MEMORY_SCRIPT(OURS, taaj_FILE, ours, our_count, our_text, our_size);
+        int same = their_count == our_count;
+        for (int n = 0; same && n < their_count; n++) {
+            if (theirs[n] != ours[n]) {
+                printf("step %d of the memory script: host %ld, ours %ld\n", n, theirs[n], ours[n]);
+                same = 0;
+            }
+        }
+        CHECK(same, "open_memstream's writes, moves, fflush and fclose answer as the host's do");
+        CHECK(their_size == our_size && memcmp(their_text, our_text, our_size) == 0, "and leave the same bytes behind");
+        CHECK(our_size == 3026 && memcmp(our_text, "hello, WORLD 42", 15) == 0 && our_text[3025] == '!' && our_text[3024] == 0,
+              "written over where moved back to, zeros where moved past the end");
+        taaj_errno = 0;
+        CHECK(taaj_open_memstream(NULL, &our_size) == NULL && taaj_errno == EINVAL, "no place for the pointer: NULL, EINVAL");
+        char *memory;
+        size_t size;
+        taaj_FILE *file = taaj_open_memstream(&memory, &size);
+        taaj_errno = 0;
+        CHECK(taaj_fileno(file) == -1 && taaj_errno == EBADF, "fileno: there is no descriptor, EBADF");
+        taaj_errno = 0;
+        CHECK(taaj_fgetc(file) == EOF && taaj_errno == EBADF && taaj_ferror(file), "and it cannot be read");
+        /* The end is the furthest written, wherever the stream has
+         * been moved back to since - POSIX's "current buffer length",
+         * and musl's. (glibc's end is where the stream last wrote, so
+         * this is not asked of the host.) */
+        taaj_fputs("0123456789", file);
+        taaj_fseek(file, 2, SEEK_SET);
+        taaj_fputc('x', file);
+        CHECK(taaj_fseek(file, 0, SEEK_END) == 0 && taaj_ftell(file) == 10, "SEEK_END: from the furthest written");
+        taaj_fflush(file);
+        CHECK(size == 10 && strcmp(memory, "01x3456789") == 0, "and fflush tells the size up to there");
+        taaj_errno = 0;
+        CHECK(taaj_fseek(file, -11, SEEK_CUR) == -1 && taaj_errno == EINVAL && taaj_ftell(file) == 10,
+              "a move before the start: EINVAL, and the stream stays");
+        taaj_rewind(file);
+        writes = 0;
+        taaj_fputs("nothing written to a descriptor", file);
+        CHECK(taaj_fclose(file) == 0 && writes == 0 && size == 31 && strcmp(memory, "nothing written to a descriptor") == 0,
+              "fclose: no write, no close, the caller told its string");
+        free(memory);
     }
 
     /* Changing direction without an fseek: more than C promises, and

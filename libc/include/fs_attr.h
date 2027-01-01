@@ -7,10 +7,12 @@
  *   int32_t rating = 4;
  *   fs_write_attr(fd, "rating", B_INT32_TYPE, 0, &rating, sizeof rating);
  *
- * A value is kept whole, at most 4079 bytes, and all of a file's
- * attributes fit in 4 KiB together. An int32 is 4 bytes, an int64 or a
- * time or a double 8, a bool 1; a string or raw any number. Directories
- * have none. Errors are -1 with errno, as the rest of the C library,
+ * A value is kept whole, at most 8192 bytes (XATTR_SIZE_MAX: what a
+ * request carries; TaajFS keeps up to 64 KiB, which its own tools
+ * write), and the names of a file's attributes fit in 4 KiB together.
+ * An int32 is 4 bytes, an int64 or a time or a double 8, a bool 1; a
+ * string or raw any number. A directory has them as a file does (TaajFS
+ * version 23). Errors are -1 with errno, as the rest of the C library,
  * not Haiku's status codes. */
 
 #ifndef _FS_ATTR_H
@@ -44,7 +46,7 @@ struct attr_info {
 ssize_t fs_read_attr(int fd, const char *attribute, uint32_t type, off_t pos, void *buffer, size_t length);
 /* The attribute is `type`, with `length` bytes at `pos` (the bytes
  * before `pos` kept if it was of that type). How many were written;
- * EINVAL if the value cannot be of `type`, E2BIG past 4079 bytes, ENOSPC
+ * EINVAL if the value cannot be of `type`, E2BIG past 8192 bytes, ENOSPC
  * if the file's attributes are full, ENOTSUP where none are kept. */
 ssize_t fs_write_attr(int fd, const char *attribute, uint32_t type, off_t pos, const void *buffer, size_t length);
 /* ENOENT if there is none of that name. */

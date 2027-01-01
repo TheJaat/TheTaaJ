@@ -146,6 +146,10 @@ mod sampler {
 
     static mut STACKS: [[usize; DEPTH + 1]; SAMPLES] = [[0; DEPTH + 1]; SAMPLES];
     static TAKEN: AtomicUsize = AtomicUsize::new(0);
+    /// The program's mappings, from `start`: an address outside is a
+    /// library's.
+    static BASE: AtomicUsize = AtomicUsize::new(0);
+    static END: AtomicUsize = AtomicUsize::new(0);
 
     #[repr(C)]
     struct SigAction {
@@ -193,7 +197,21 @@ mod sampler {
         let stack = unsafe { &mut (*std::ptr::addr_of_mut!(STACKS))[at] };
         stack[0] = rip;
         let top = rsp + (8 << 20);
-        for slot in stack.iter_mut().skip(1) {
+        let mut slots = stack.iter_mut().skip(1);
+        // A leaf in a library (libc's memcpy, memset) keeps no frame of
+        // its own: the word at the stack pointer is the return into its
+        // caller, which the chain of frame pointers would skip.
+        let (base, end) = (BASE.load(Ordering::Relaxed), END.load(Ordering::Relaxed));
+        if !(base..end).contains(&rip) && rsp % 8 == 0 {
+            // SAFETY: the interrupted thread's stack pointer.
+            let ret = unsafe { *(rsp as *const usize) };
+            if (base..end).contains(&ret) {
+                if let Some(slot) = slots.next() {
+                    *slot = ret;
+                }
+            }
+        }
+        for slot in slots {
             if rbp < rsp || rbp + 16 > top || rbp % 8 != 0 {
                 break;
             }
@@ -208,6 +226,9 @@ mod sampler {
     }
 
     pub fn start() {
+        let (base, end) = mapped();
+        BASE.store(base, Ordering::Relaxed);
+        END.store(end, Ordering::Relaxed);
         let action = SigAction { handler: on_sample as *const () as usize, flags: SA_SIGINFO | SA_RESTART | SA_RESTORER, restorer: committime_restorer as *const () as usize, mask: 0 };
         // SAFETY: rt_sigaction(SIGPROF, &action, NULL, 8).
         let done: i64;
@@ -226,21 +247,8 @@ mod sampler {
         // SAFETY: a valid ITimerVal.
         unsafe { setitimer(ITIMER_PROF, &off, std::ptr::null_mut()) };
         let taken = TAKEN.load(Ordering::Relaxed).min(SAMPLES);
-        // The program's base: its first mapping in /proc/self/maps.
         let exe = std::fs::read_link("/proc/self/exe").expect("/proc/self/exe");
-        let maps = std::fs::read_to_string("/proc/self/maps").expect("/proc/self/maps");
-        let base = maps
-            .lines()
-            .find(|line| line.ends_with(exe.to_str().unwrap_or("?")))
-            .and_then(|line| usize::from_str_radix(line.split('-').next()?, 16).ok())
-            .expect("the program's mapping");
-        // And where its last mapping ends: past it is a library's.
-        let end = maps
-            .lines()
-            .filter(|line| line.ends_with(exe.to_str().unwrap_or("?")))
-            .filter_map(|line| usize::from_str_radix(line.split('-').nth(1)?.split(' ').next()?, 16).ok())
-            .max()
-            .unwrap_or(base);
+        let (base, end) = mapped();
         let mut text = format!("EXE {}\nBASE {base:x}\nEND {end:x}\nSAMPLES {taken}\n", exe.display());
         for at in 0..taken {
             // SAFETY: the timer is off; no handler writes any more.
@@ -253,5 +261,16 @@ mod sampler {
         }
         std::fs::write(out, text).expect("the profile");
         eprintln!("committime: {taken} samples in {out}");
+    }
+
+    /// Where the program is mapped: its first mapping in /proc/self/maps,
+    /// and where its last ends (past it is a library's).
+    fn mapped() -> (usize, usize) {
+        let exe = std::fs::read_link("/proc/self/exe").expect("/proc/self/exe");
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("/proc/self/maps");
+        let ours = || maps.lines().filter(|line| line.ends_with(exe.to_str().unwrap_or("?")));
+        let base = ours().next().and_then(|line| usize::from_str_radix(line.split('-').next()?, 16).ok()).expect("the program's mapping");
+        let end = ours().filter_map(|line| usize::from_str_radix(line.split('-').nth(1)?.split(' ').next()?, 16).ok()).max().unwrap_or(base);
+        (base, end)
     }
 }

@@ -50,8 +50,8 @@ const TX_SLOTS: usize = vsound::PERIODS;
 const RX_AT: usize = TX_AT + TX_SLOTS * SLOT;
 const RX_SLOTS: usize = vsound::PERIODS_IN;
 pub const DMA_NEEDED: usize = RX_AT + RX_SLOTS * SLOT;
-// The devices table's row says 41 pages: kept in step.
-const _: () = assert!(DMA_NEEDED as u64 == 41 * abi::PAGE_SIZE_MIN);
+// The devices table's row says 57 pages: kept in step.
+const _: () = assert!(DMA_NEEDED as u64 == 57 * abi::PAGE_SIZE_MIN);
 /// The most descriptors a queue in QUEUE_AREA has.
 const DESCRIPTORS_MAX: usize = 256;
 /// How long a control request may take, in ticks: QEMU answers at once.
@@ -107,10 +107,14 @@ impl Device {
         self.registers.0.write32(mmio::QUEUE_NOTIFY, u32::from(queue));
     }
 
-    /// The interrupt seen: the device lets go of the line.
-    fn acknowledge(&mut self) {
+    /// The interrupt seen: the device lets go of the line. Whether it
+    /// was (also) for a configuration change - which is how a device
+    /// says it has gone wrong (virtio 1.x 2.1.2: NEEDS_RESET is set and
+    /// the configuration-change interrupt raised; virtio-reset-2).
+    fn acknowledge(&mut self) -> bool {
         let why = self.registers.0.read32(mmio::INTERRUPT_STATUS);
         self.registers.0.write32(mmio::INTERRUPT_ACK, why);
+        why & mmio::INTERRUPT_CONFIG != 0
     }
 
     /// Event buffer `n` offered to the device.
@@ -125,7 +129,7 @@ impl Device {
     /// kernel says the handles are, maps them, starts the modern
     /// interface with its four queues, offers the event buffers.
     fn start(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<(Device, u32, u32), &'static str> {
-        let end = info.offset_in_page() as u64 + u64::from(info.registers_size);
+        let end = info.offset_in_page(taaj::page_size()) as u64 + u64::from(info.registers_size);
         let fits = taaj::memory_size(registers).is_ok_and(|size| end <= size);
         if info.dma_size < DMA_NEEDED as u64 || u64::from(info.registers_size) < u64::from(mmio::CONFIG) + 12 || !fits {
             return Err("no usable device description");
@@ -134,7 +138,7 @@ impl Device {
         let memory = taaj::memory_map(dma, true).map_err(|_| "its DMA memory cannot be mapped")?;
         // SAFETY: the registers' page is mapped and reaches `end`
         // (checked above); `Mapped` keeps every access inside.
-        let mut place = modern::Mmio(unsafe { Mapped::new(page.add(info.offset_in_page()), info.registers_size) });
+        let mut place = modern::Mmio(unsafe { Mapped::new(page.add(info.offset_in_page(taaj::page_size())), info.registers_size) });
         if place.0.read32(mmio::MAGIC) != mmio::MAGIC_VALUE || place.0.read32(mmio::DEVICE_ID) != mmio::DEVICE_SOUND {
             return Err("these are not a virtio sound device's registers");
         }
@@ -322,10 +326,16 @@ impl Transport for Device {
                 if let Ok(Some(_)) = taaj::object_wait_until(&[line], taaj::ticks() + 1) {
                     let _ = taaj::interrupt_wait(line);
                 }
-                self.acknowledge();
+                // A configuration change here is seen by `gone_wrong`,
+                // which the waits that can last ask (`feed_all`, drain).
+                let _ = self.acknowledge();
             }
             None => taaj::sleep(1),
         }
+    }
+
+    fn gone_wrong(&mut self) -> bool {
+        modern::needs_reset(modern::Transport::status(&mut self.registers))
     }
 
     fn ticks(&mut self) -> u64 {
@@ -363,7 +373,18 @@ fn code(failure: Failure) -> u8 {
         Failure::NotStarted => audio::NOT_STARTED,
         Failure::Device => audio::DEVICE,
         Failure::NoInput => audio::NO_INPUT,
+        Failure::Broken => audio::DEVICE,
     }
+}
+
+/// Said, and the exit code, when the device says it needs a reset
+/// (virtio-reset-2): it will do nothing more, so the driver ends, and
+/// init starts it afresh - its start resets the device (`modern::start`
+/// writes 0 to the status first), and the kernel resets it at this
+/// driver's end anyway (virtio-reset-1).
+fn broken() -> i64 {
+    println!("[vsound] the device will play nothing more: it says it needs a reset (it found an error in what it was given, and stopped); ending, to be started afresh");
+    taaj::device::DEVICE_BROKEN
 }
 
 /// START's and RECORD's payload: the rate, the channels, and the bits
@@ -427,7 +448,13 @@ fn main() -> i64 {
         match taaj::object_wait_until(&watched[..count], deadline) {
             Ok(Some(1)) => {
                 let _ = taaj::interrupt_wait(watched[1]);
-                sound.transport.acknowledge();
+                // A configuration change: the one way a device says it
+                // has gone wrong while nothing waits on it - recording,
+                // or idle (virtio-reset-2). One more register read, on
+                // that interrupt only.
+                if sound.transport.acknowledge() && sound.transport.gone_wrong() {
+                    return broken();
+                }
                 let _ = sound.poll();
                 let _ = sound.record_poll();
                 continue;
@@ -452,6 +479,8 @@ fn main() -> i64 {
         let request = &message[..n];
         let mut reply = [0u8; abi::MESSAGE_MAX as usize];
         let mut reply_length = 1;
+        // The device said it needs a reset: answered, then ended.
+        let mut end = false;
         reply[0] = match request.split_first() {
             Some((&audio::INFO, [])) => {
                 reply_length += describe(&sound, &mut reply[1..160]);
@@ -471,23 +500,20 @@ fn main() -> i64 {
             Some((&audio::SAMPLES, samples)) if sound.running() => {
                 // Taken as the device gives buffers back: the answer
                 // comes when it has room for the next piece - what paces
-                // the audio service (as `audio`'s, K239).
-                let mut done = 0;
-                let mut failed = false;
-                while done < samples.len() {
-                    done += sound.feed(&samples[done..]);
-                    if sound.poll().is_err() {
-                        failed = true;
-                        break;
-                    }
-                    if done < samples.len() {
-                        sound.transport.pause();
-                    }
-                }
+                // the audio service (as `audio`'s, K239). In bounded time
+                // (`feed_all`, virtio-reset-2).
+                let fed = sound.feed_all(samples);
+                end = fed == Err(Failure::Broken);
                 let pending = u32::try_from(sound.pending()).unwrap_or(u32::MAX);
                 reply[1..5].copy_from_slice(&pending.to_le_bytes());
-                reply_length += 4;
-                if failed { audio::DEVICE } else { audio::OK }
+                // And the underruns since START: the audio service's
+                // POSITION (audio-k239-k242-1).
+                reply[5..9].copy_from_slice(&sound.underruns.to_le_bytes());
+                reply_length += 8;
+                match fed {
+                    Ok(()) => audio::OK,
+                    Err(failure) => code(failure),
+                }
             }
             Some((&audio::DRAIN, [])) if sound.running() => {
                 let result = sound.drain();
@@ -499,6 +525,7 @@ fn main() -> i64 {
                     sound.underruns,
                     sound.dropped
                 );
+                end = result == Err(Failure::Broken);
                 match result {
                     Ok(()) => audio::OK,
                     Err(failure) => code(failure),
@@ -544,6 +571,9 @@ fn main() -> i64 {
         if count >= 1 {
             let _ = taaj::send(handles[0], &reply[..reply_length], &[]);
             let _ = taaj::close(handles[0]);
+        }
+        if end {
+            return broken();
         }
     }
 }

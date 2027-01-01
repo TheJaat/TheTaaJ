@@ -1,0 +1,56 @@
+FFmpeg 9.1, the libraries libavutil, libavcodec, libavformat and libswresample
+(https://ffmpeg.org), by the FFmpeg developers, under the GNU Lesser
+General Public License version 2.1 or later (COPYING.LGPLv2.1 and
+LICENSE.md in the release).
+
+  from     https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n9.1.tar.gz
+           (the release's tag in FFmpeg's own repository, mirrored on
+           GitHub; ffmpeg.org/releases/ffmpeg-9.1.tar.xz is the same
+           release, but came at a few kB a second on 2026-12-25)
+           sha256 0ac7c9b9806b58eda00a528dcba316a2f33d291d949438900efa811d04b051bd
+           (recorded at the first download, 2026-12-25)
+
+Not copied into this repository: tools/build-ffmpeg.sh downloads it into
+host-tools/ and builds it, unchanged - no patch - for TheTaaJ.
+
+What TheTaaJ takes of it (K236, k236-video-1), and why:
+  - The decoders h264 (H.264 / MPEG-4 AVC, 8-bit 4:2:0 High profile and
+    all below it) and vp9 (VP9, profile 0 among others): FFmpeg's own,
+    needing no outside library, LGPL like the rest. No encoder at all.
+  - The demuxers mov (MP4, MOV) and matroska (MKV, WebM), the parsers of
+    both codecs, vp9's superframe split filter, and the file protocol.
+  - k236-video-2, the films' sound and AVI: the decoders aac, opus,
+    vorbis, pcm_u8 and pcm_s16le, and mjpeg (Motion JPEG, `video`'s AVI
+    films), their parsers, and the avi demuxer - FFmpeg's own, LGPL like
+    the rest; libswresample because configure makes the opus decoder
+    depend on it. TheTaaJ has its own Rust decoders of AAC, Opus and
+    Vorbis (aac, opus, vorbis); they are not used here: joined to C they
+    would sit in every C program's libc.a, and each would need the
+    container's setup (AudioSpecificConfig, OpusHead, Vorbis's three
+    laced headers) taken from FFmpeg's demuxers and handed across,
+    where FFmpeg's decoders take the demuxer's packets and extradata as
+    they come, and are fuzzed upstream with them.
+  - No --enable-gpl, --enable-version3 or --enable-nonfree: nothing
+    under the GPL is built (configure's "License:" line is checked).
+  - No network, devices, filters or swscale.
+
+Patents: H.264 is covered by patents in some countries (the MPEG LA,
+now Via LA, pool); VP9 is offered royalty-free by Google. Only decoding
+is built. Whoever ships TheTaaJ with H.264 decoding where those patents
+are in force decides about a licence; TheTaaJ's own code holds no
+patented method.
+
+LGPL: vplay is linked statically with these libraries. The LGPL 2.1
+(section 6) lets a static program be shipped if its user can relink it
+with a changed library: vplay's source (ports/ffmpeg/vplay.c, vplay.h), this
+file, the exact source above and tools/build-ffmpeg.sh, which rebuilds
+vplay from them, are all public in this repository.
+
+Built for TheTaaJ as:
+  configure --enable-cross-compile --target-os=none --disable-everything
+            --enable-decoder=h264,vp9,mjpeg,aac,opus,vorbis,pcm_u8,pcm_s16le
+            --enable-parser=h264,vp9,mjpeg,aac,opus,vorbis
+            --enable-bsf=vp9_superframe_split --enable-demuxer=mov,matroska,avi
+            --enable-protocol=file --enable-pthreads --enable-pic
+            (and FFmpeg's SIMD assembly: on x86_64 with nasm; on AArch64,
+            --enable-neon, its NEON assembled by clang - k236-video-3)

@@ -47,8 +47,12 @@ cc = "@DEST@/taaj-bin/x86_64-taaj-cc"
 cxx = "@DEST@/taaj-bin/x86_64-taaj-c++"
 ar = "@ROOT@/host-tools/llvm-23.1.5/bin/llvm-ar"
 # The target links with lld (gnu-lld: rust-lld's way, -flavor gnu), not
-# the C compiler above, which bootstrap would otherwise use.
-linker = "@ROOT@/host-tools/llvm-23.1.5/bin/lld"
+# the C compiler above, which bootstrap would otherwise use: through
+# taaj-ld/lld (ports/rustc/taaj-ld.in), which leaves the linker script
+# below out of a library's link (a proc-macro's, k261-macros-2).
+# -Lnative: where rustc finds the target's post-link objects
+# (library_note.o, libc_nonshared.a); -Clink-arg=-L alone is the linker's.
+linker = "@DEST@/taaj-ld/lld"
 # No rpath: rustc is one static program here (no shared libraries to find).
 rpath = false
 # LLVM for TheTaaJ is built already (tools/build-llvm.py, laid out in
@@ -57,7 +61,7 @@ rpath = false
 llvm-config = "@DEST@/taaj-bin/llvm-config-x86_64"
 # TheTaaJ's link: its C library, libc++ and libunwind (taaj-lib/x86_64),
 # and its C++ linker script, which keeps the unwind tables (std-1's way).
-rustflags = ["-Clink-arg=-L@DEST@/taaj-lib/x86_64", "-Clink-arg=-T@DEST@/taaj-lib/x86_64/cxx.ld"]
+rustflags = ["-Lnative=@DEST@/taaj-lib/x86_64", "-Clink-arg=-L@DEST@/taaj-lib/x86_64", "-Clink-arg=-T@DEST@/taaj-lib/x86_64/cxx.ld"]
 
 # The same for AArch64 TheTaaJ (rustc-aarch64-1): its C and C++
 # (taaj-bin/aarch64-taaj-*), its LLVM (build/aarch64-unknown-taaj/llvm)
@@ -67,7 +71,7 @@ rustflags = ["-Clink-arg=-L@DEST@/taaj-lib/x86_64", "-Clink-arg=-T@DEST@/taaj-li
 cc = "@DEST@/taaj-bin/aarch64-taaj-cc"
 cxx = "@DEST@/taaj-bin/aarch64-taaj-c++"
 ar = "@ROOT@/host-tools/llvm-23.1.5/bin/llvm-ar"
-linker = "@ROOT@/host-tools/llvm-23.1.5/bin/lld"
+linker = "@DEST@/taaj-ld/lld"
 rpath = false
 llvm-config = "@DEST@/taaj-bin/llvm-config-aarch64"
-rustflags = ["-Clink-arg=-L@DEST@/taaj-lib/aarch64", "-Clink-arg=-T@DEST@/taaj-lib/aarch64/cxx.ld"]
+rustflags = ["-Lnative=@DEST@/taaj-lib/aarch64", "-Clink-arg=-L@DEST@/taaj-lib/aarch64", "-Clink-arg=-T@DEST@/taaj-lib/aarch64/cxx.ld"]

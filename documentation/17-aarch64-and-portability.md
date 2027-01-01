@@ -1356,7 +1356,7 @@ On v3 it is a write to the CPU's own `ICC_SGI1R_EL1` naming the target by `MPIDR
 
 **A barrier before the interrupt (sched-13).** Before the CPU writes either register, `gic::send` runs `dsb ishst`. The sender has just written memory the other CPU will read when the interrupt arrives: a thread put in a queue, and the other CPU's `reschedule` flag set, which claims it (chapter 05, section 6). Atomics order memory accesses among themselves, but not a system register write (v3's `ICC_SGI1R_EL1`). By itself, a release store does not order a later Device-memory write either (v2's distributor). Without the barrier the other CPU could take the interrupt, still read `reschedule` as false, and go back to sleep. Linux has the same barrier in both GIC drivers. QEMU's TCG on a PC keeps stores in order, so only real CPUs (and KVM on them) could show it.
 
-The idle loop's halt is a `wfi` with interrupts masked (`arch::halt_masked`): a pending interrupt ends a `wfi` whatever PSTATE.I says. The loop then unmasks, which takes it. This is how the idle loop's last look and its halt have nothing between them (chapter 05, section 6, sched-13). The other way round - `msr daifclr` then `wfi` (`wait_for_interrupt`) - takes an interrupt between the two instructions and then sleeps until the next one.
+The idle loop's halt is a `wfi` with interrupts masked (`arch::halt_masked`): a pending interrupt ends a `wfi` whatever PSTATE.I says. The loop then unmasks, which takes it. This is how the idle loop's last look and its halt have nothing between them (chapter 05, section 6, sched-13). The other way round - `msr daifclr` then `wfi`, as the old `wait_for_interrupt` did (removed in tick-window-2) - takes an interrupt between the two instructions and then sleeps until the next one.
 
 Running on four CPUs also tore the terminal's lines apart (several writers on one serial line); that is in the PL011 section.
 
@@ -1418,7 +1418,7 @@ A wall of numbered sockets. The building plan says where every socket is, but to
 
 The identification is in the `virtio` crate and takes *a way to read a register* instead of an address, so it can be tested with an array on the host:
 
-`virtio/src/lib.rs:159-176`
+`virtio/src/lib.rs:181-198`
 ```rust
     /// Reads what is at one place, through `read` (a register offset in,
     /// its value out). The order matters: nothing but the magic number
@@ -1758,7 +1758,7 @@ pub fn ecam_offset(address: Address, first_bus: u8, offset: u16) -> u64 {
 
 `arch/aarch64/pci.rs` implements the same `ConfigSpace` trait the PC's port-based access does, so `devices.rs` serves both CPUs. The kernel places every memory BAR in the bridge's windows (below 4 GiB first; a BAR firmware already placed, as under UEFI, stays). Entry 346 (K207) added bridges: `pci::assign_bridges`, shared code, numbers buses depth first, sizes each bridge's window from the bottom up and places windows from the top down, largest first. The boot log says so:
 
-`kernel/kernel64/src/arch/aarch64/pci.rs:94-114`
+`kernel/kernel64/src/arch/aarch64/pci.rs:97-117`
 ```rust
     kprintln!(
         "[pci] PCI Express: configuration space at {:#x}, bus {}{}; {}",
@@ -1948,7 +1948,7 @@ Writing the date 2026-12-07 as "07122026" in one country and "20261207" in anoth
 
 Entry 232 (K163) looked for every native-order read in the kernel, `abi`, the crates, the drivers and libc. The device tree was already read big-endian on purpose (`from_be_bytes` in the device tree section). What was wrong was all in drivers' shared memory: virtio's modern rings, the block request header, NVMe's and xHCI's structures. The virtio queue now knows which order its device uses (a legacy virtio device uses the guest's own order; a modern one is little-endian). Its accessors:
 
-`virtio/src/lib.rs:673-683`
+`virtio/src/lib.rs:973-983`
 ```rust
     fn write16(&mut self, offset: usize, value: u16) {
         let value = if self.little_endian { value.to_le() } else { value };
@@ -2111,7 +2111,7 @@ Programs ask the page size at run time since entry 306 (K161): system call 63 `p
 
 Five levels on the PC are switched on by the loaders (CR4.LA57 can change only with paging off; the UEFI loader briefly leaves long mode to do it). The kernel follows what it finds:
 
-`kernel/kernel64/src/mm.rs:523-530`
+`kernel/kernel64/src/mm.rs:557-564`
 ```rust
     // The shape the loader started the CPU on (K205): with five levels
     // (LA57) CR3 is the root of a five-level tree, and so must be every

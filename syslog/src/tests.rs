@@ -202,3 +202,69 @@ fn a_report_in_pieces_is_one_report() {
     assert_eq!(pieces.finish(), Some((10, 101, b"later".to_vec())));
     assert_eq!(pieces.finish(), None);
 }
+
+#[test]
+fn at_a_stop_every_open_line_is_kept_as_it_is() {
+    // logd-stop-1: a prompt, a line the stop cut, the last boot's words -
+    // each writer's open line, in the order they were opened; the empty
+    // one a writer left after its last newline is no line.
+    let mut lines = Lines::new();
+    lines.started(5, "shell");
+    let mut out = lines_of(
+        &mut lines,
+        &[
+            (Source::Crash, 10, "*** KERNEL PANIC: half"),
+            (Source::Program(5), 20, "> "),
+            (Source::Kernel, 30, "[init] stopping th"),
+            (Source::Program(6), 40, "done\n"),
+        ],
+    );
+    assert_eq!(out.len(), 1);
+    lines.close_all(&mut out);
+    let got: Vec<(&str, u64, &str)> = out.iter().map(|l| (l.source.as_str(), l.time, l.text.as_str())).collect();
+    assert_eq!(got, [("pid 6", 40, "done"), ("crash", 10, "*** KERNEL PANIC: half"), ("shell", 20, "> "), ("kernel", 30, "[init] stopping th")]);
+    assert_eq!(out[1].level, Level::Crit);
+    // Nothing is left open: closing again, or flushing, adds nothing.
+    lines.close_all(&mut out);
+    lines.flush_older(0, &mut out);
+    assert_eq!(out.len(), 4);
+    // And a closed line is among the program's last lines, for a report.
+    assert_eq!(lines.recent(5), ["> "]);
+}
+
+#[test]
+fn at_a_stop_what_is_held_is_written_at_once() {
+    // Held while the log is busy (a command's counts), written once it is
+    // quiet, once the oldest line is overdue, for the boot's backlog -
+    // and when logd is stopping, busy or not (logd-stop-1).
+    assert!(!write_due(false, false, false, false));
+    assert!(write_due(true, false, false, false));
+    assert!(write_due(false, true, false, false));
+    assert!(write_due(false, false, true, false));
+    assert!(write_due(false, false, false, true));
+}
+
+#[test]
+fn at_a_stop_the_text_goes_in_pieces_of_whole_lines() {
+    // logd-stop-2: each piece one request, ending on a line's end.
+    let text = b"one\ntwo two\nthree three three\nfour\n";
+    let pieces: Vec<&[u8]> = line_pieces(text, 12).collect();
+    assert_eq!(pieces, [&b"one\ntwo two\n"[..], b"three three ", b"three\nfour\n"]);
+    assert_eq!(pieces.concat(), text, "nothing lost or doubled");
+    // All of it in one when it fits; a piece exactly at a line's end.
+    assert_eq!(line_pieces(text, 1000).collect::<Vec<_>>(), [&text[..]]);
+    assert_eq!(line_pieces(b"ab\ncd\n", 3).collect::<Vec<_>>(), [&b"ab\n"[..], b"cd\n"]);
+    assert_eq!(line_pieces(b"", 8).count(), 0);
+    // Every piece within the bound, and each but a cut line's ends on one.
+    let long: Vec<u8> = (0..500).flat_map(|n| format!("line {n} {}\n", "x".repeat(n % 40)).into_bytes()).collect();
+    let pieces: Vec<&[u8]> = line_pieces(&long, 300).collect();
+    assert!(pieces.iter().all(|p| p.len() <= 300 && p.ends_with(b"\n")));
+    assert_eq!(pieces.concat(), long);
+}
+
+#[test]
+fn a_log_cut_inside_a_line_is_seen() {
+    assert!(ends_open(Some(b'x')));
+    assert!(!ends_open(Some(b'\n')));
+    assert!(!ends_open(None));
+}

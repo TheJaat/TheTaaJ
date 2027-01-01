@@ -145,12 +145,28 @@ int getentropy(void *buffer, size_t length);
 #define _SC_GETPW_R_SIZE_MAX 70
 #define _SC_HOST_NAME_MAX 180
 #define HOST_NAME_MAX 64
+/* The room ttyname_r needs, its zero too (python-tty-1: CPython's
+ * os.ttyname asks it whenever ttyname_r is there). */
+#define _SC_TTY_NAME_MAX 72
+#define TTY_NAME_MAX 32
+/* The most buffers readv and writev take (sys/uio.h's IOV_MAX, 1024):
+ * CPython's asyncio asks it when it is imported (k264-1). */
+#define _SC_IOV_MAX 60
+/* Symbolic links followed in one path (limits.h's SYMLOOP_MAX, 40). */
+#define _SC_SYMLOOP_MAX 173
 
 /* The least room for a program's arguments POSIX lets a system give. */
 #define _POSIX_ARG_MAX 4096
 /* POSIX's threads (pthread.h) are here: POSIX 2008's value, as glibc's.
  * Programs that ask whether there are threads ask this. */
 #define _POSIX_THREADS 200809L
+/* The c_cc value meaning "this terminal key is turned off" (termios.h):
+ * '\0', Linux's and glibc's, which ports compile against, and what
+ * pathconf(_PC_VDISABLE) answers. TheTaaJ's terminal keeps c_cc but
+ * does not read it (termios.h): its keys are fixed - Ctrl+C a signal
+ * only while ISIG is on - so a key set to this, as any other c_cc
+ * change, changes nothing yet. */
+#define _POSIX_VDISABLE '\0'
 long sysconf(int name);
 
 /* A file system's limits (J40): the same on every one TheTaaJ has -
@@ -289,9 +305,16 @@ int dup2(int fd, int to);
 int pipe(int fds[2]);
 int pipe2(int fds[2], int flags);
 
-/* Writing out to the disk: every write already reaches the file
- * service before it returns, so these have nothing left to do. */
+/* Writing out to the disk (write-batch-1): the file service holds a
+ * plain write for up to 50 ms before it is on the disk, so a power cut
+ * in that time loses it. fsync and fdatasync wait until what was written
+ * to the file is on it (and everything else the service held with it);
+ * syncfs does so for the file service that holds the file; sync for
+ * everything written, by any program. */
 int fsync(int fd);
+int fdatasync(int fd);
+int syncfs(int fd);
+void sync(void);
 
 #ifdef __cplusplus
 }

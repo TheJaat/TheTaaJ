@@ -71,6 +71,20 @@ pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect> {
     split(area.width, sizes, gap).into_iter().map(|(at, w)| Rect::new(area.x + at as i32, area.y, w, area.height)).collect()
 }
 
+/// The margin round a column and the gap between its rows that let
+/// `fills` rows of at least `least` pixels and `fixed` pixels more, in
+/// `count` rows in all, fit `height` (ui-font-setting-1: the Settings
+/// window on a short screen): the roomiest of a few steps that fits, or
+/// the tightest when none does.
+pub fn spacing_to_fit(height: u32, count: u32, fills: u32, fixed: u32, least: u32) -> (u32, u32) {
+    const STEPS: [(u32, u32); 5] = [(16, 12), (12, 8), (8, 6), (8, 4), (4, 2)];
+    let fits = |&(margin, gap): &(u32, u32)| {
+        let used = (2 * margin).saturating_add(gap.saturating_mul(count.saturating_sub(1))).saturating_add(fixed).saturating_add(least.saturating_mul(fills));
+        used <= height
+    };
+    STEPS.into_iter().find(fits).unwrap_or(STEPS[STEPS.len() - 1])
+}
+
 /// A rectangle `margin` in from each side of `area`.
 pub fn inset(area: Rect, margin: u32) -> Rect {
     Rect::new(area.x + margin as i32, area.y + margin as i32, area.width.saturating_sub(2 * margin), area.height.saturating_sub(2 * margin))
@@ -203,6 +217,39 @@ impl TextField {
         } else if self.cursor >= self.left + cells {
             self.left = self.cursor + 1 - cells;
         }
+    }
+
+    /// The selected text, if anything is selected (k275-capi-2: what a
+    /// copy or cut hands the clipboard).
+    pub fn selected_text(&self) -> Option<String> {
+        let (from, to) = self.selection()?;
+        Some(self.text[from..to].iter().collect())
+    }
+
+    /// The selection taken out (a cut): whether there was one.
+    pub fn delete_selection(&mut self) -> bool {
+        let took = self.take_selection();
+        self.follow();
+        took
+    }
+
+    /// Text put in at the cursor, over the selection (a paste): one
+    /// line, so a line end or a tab is a space and other control
+    /// characters are dropped; what does not fit in `max` is left out.
+    /// Whether the text changed. Linear in the text: the field is split
+    /// at the cursor once, not shifted per character (a 64 KiB paste).
+    pub fn insert(&mut self, text: &str) -> bool {
+        let took = self.take_selection();
+        let tail = self.text.split_off(self.cursor);
+        let room = self.max.saturating_sub(self.text.len() + tail.len());
+        let before = self.text.len();
+        let typed = text.chars().filter(|&c| c != '\r').map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).filter(|c| !c.is_control());
+        self.text.extend(typed.take(room));
+        self.cursor = self.text.len();
+        let added = self.cursor > before;
+        self.text.extend(tail);
+        self.follow();
+        took || added
     }
 
     fn take_selection(&mut self) -> bool {
@@ -1482,6 +1529,44 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_column_s_spacing_tightens_to_fit_its_rows_and_never_more_than_it_must() {
+        // The Settings window: 13 rows of buttons (at least 24 high) and
+        // its 24-pixel status line, 14 rows in all.
+        let fit = |height| spacing_to_fit(height, 14, 13, 24, 24);
+        assert_eq!(fit(643), (16, 12), "room: as before");
+        assert_eq!(fit(536), (16, 12), "800x600: rows of 24");
+        assert_eq!(fit(480), (12, 8));
+        assert_eq!(fit(416), (8, 4), "640x480");
+        // desktop-basics-1's Desktop row: 14 and the status line.
+        let fit15 = |height| spacing_to_fit(height, 15, 14, 24, 24);
+        assert_eq!(fit15(688), (16, 12), "1024x768: as roomy as before");
+        assert_eq!(fit15(536), (12, 8), "800x600");
+        assert_eq!(fit15(416), (4, 2), "640x480: the tightest, still fits");
+        for (rows_of, height) in [(13, 643), (13, 536), (13, 416), (14, 688), (14, 536), (14, 416)] {
+            let (margin, gap) = spacing_to_fit(height, rows_of + 1, rows_of, 24, 24);
+            let sizes: Vec<Size> = [Size::Fill(1)].repeat(rows_of as usize).into_iter().chain([Size::Fixed(24)]).collect();
+            let rows = column(inset(Rect::new(0, 0, 520, height), margin), &sizes, gap);
+            assert!(rows[..rows_of as usize].iter().all(|r| r.height >= 24), "{height}: {rows:?}");
+            let last = rows[rows_of as usize];
+            assert!(last.y as u32 + last.height <= height, "{height}: inside");
+        }
+        // Too short for any: the tightest.
+        assert_eq!(fit(100), (4, 2));
+        // Huge counts and sizes: no overflow, the tightest; a huge
+        // height: the roomiest.
+        assert_eq!(spacing_to_fit(1000, u32::MAX, u32::MAX, u32::MAX, u32::MAX), (4, 2));
+        assert_eq!(spacing_to_fit(1000, 3, u32::MAX, 0, 2), (4, 2));
+        assert_eq!(spacing_to_fit(1000, 3, 1 << 16, 0, 1 << 16), (4, 2), "a product past u32 is not small");
+        assert_eq!(spacing_to_fit(1000, (1 << 30) + 1, 0, 0, 0), (4, 2), "nor a gap times rows");
+        assert_eq!(spacing_to_fit(u32::MAX, 14, 13, 24, 24), (16, 12));
+        assert_eq!(spacing_to_fit(u32::MAX - 1, u32::MAX, 0, 0, 0), (4, 2));
+        // Exactly at a step's edge.
+        let need = 2 * 16 + 12 * 13 + 24 + 24 * 13;
+        assert_eq!(fit(need), (16, 12));
+        assert_eq!(fit(need - 1), (12, 8));
+    }
     use alloc::vec;
 
     fn theme() -> Theme {

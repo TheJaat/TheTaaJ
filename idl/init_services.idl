@@ -35,6 +35,16 @@ request Kill 7
     name: text
     handle answer
 
+# A `start when-asked` service kept on at every boot (sshd-boot-1): init lists it in /etc/init/enabled, which it writes whole, then starts it now if it is not running. Any other service, or one not on this machine, is REFUSED; so is the request if the file could not be written - nothing is changed then.
+request Enable 8
+    name: text
+    handle answer
+
+# The service taken out of /etc/init/enabled - not started at boot any more - and stopped now if it runs (sshd-boot-1). Only `start when-asked` services (REFUSED otherwise).
+request Disable 9
+    name: text
+    handle answer
+
 # What each request is answered: 0 OK, 1 NO_SUCH, 2 REFUSED; then text - the lines asked for, or why not.
 reply Answer
     status: u8

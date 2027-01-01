@@ -93,6 +93,28 @@ The service's process ended at once, as if it had crashed, and started again by 
 
 Handles, in order: answer.
 
+## Enable (request 8)
+
+A `start when-asked` service kept on at every boot (sshd-boot-1): init lists it in /etc/init/enabled, which it writes whole, then starts it now if it is not running. Any other service, or one not on this machine, is REFUSED; so is the request if the file could not be written - nothing is changed then.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 8 |
+| 1 | name | text |
+
+Handles, in order: answer.
+
+## Disable (request 9)
+
+The service taken out of /etc/init/enabled - not started at boot any more - and stopped now if it runs (sshd-boot-1). Only `start when-asked` services (REFUSED otherwise).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 9 |
+| 1 | name | text |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What each request is answered: 0 OK, 1 NO_SUCH, 2 REFUSED; then text - the lines asked for, or why not.

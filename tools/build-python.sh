@@ -18,7 +18,8 @@
 # ports/python/python-taaj.patch. CPython's own configure and Makefile
 # build it, cross-compiling: ports/python/config.site answers what
 # configure cannot find out by running what it built. A new patch,
-# config.site or this script unpacks and configures it again.
+# config.site, C library header or this script unpacks and configures
+# it again.
 #
 # Cross-building needs a Python of the same version on the host, to run
 # CPython's own build steps (freezing modules, writing sysconfig's
@@ -123,7 +124,14 @@ chmod +x "$OUT/taaj-cc.new"
 cmp -s "$OUT/taaj-cc.new" "$OUT/taaj-cc" 2>/dev/null || mv "$OUT/taaj-cc.new" "$OUT/taaj-cc"
 rm -f "$OUT/taaj-cc.new"
 
-stamp=$(cat "$PORT/python-taaj.patch" "$PORT/config.site" "$0" | sha256sum | cut -d' ' -f1)
+# The C library's headers too: configure's answers and every object are
+# made from them, and CPython's Makefile does not know they are there. A
+# tree configured before a header changed kept building with what it
+# found then - CPython did not build once a fresh tree met cmake-2's
+# ttyname_r (python-tty-1), and os.sysconf did not learn _SC_IOV_MAX
+# when unistd.h gained it (k264-1).
+stamp=$( (cat "$PORT/python-taaj.patch" "$PORT/config.site" "$0" &&
+    find "$ROOT/libc/include" -type f | LC_ALL=C sort | xargs cat) | sha256sum | cut -d' ' -f1)
 if [ ! -f "$SRC/.taaj-stamp" ] || [ "$(cat "$SRC/.taaj-stamp")" != "$stamp" ]; then
     echo "build-python: making the tree in $SRC..."
     rm -rf "$SRC"
@@ -146,7 +154,7 @@ echo "  PYTHON  python $VERSION ($ARCH)"
 # Linked again each time: CPython's Makefile does not know the program
 # depends on TheTaaJ's C library.
 rm -f "$SRC/python"
-${MAKE:-make} -C "$SRC" python pybuilddir.txt > "$OUT/build.log" 2>&1 \
+${MAKE:-make} -C "$SRC" python pybuilddir.txt build-details.json > "$OUT/build.log" 2>&1 \
     || { grep -E 'error:' "$OUT/build.log" | head -30 >&2; echo "build-python: CPython did not build (all of it: $OUT/build.log)" >&2; exit 1; }
 
 # What goes on the disk: OUT/root, made again each time.
@@ -160,8 +168,11 @@ cp "$SRC/python" "$OUT/root/bin/python3"
 # Where shared extension modules would be: none, but getpath looks for
 # the directory to find exec_prefix, and warns at every start without it.
 mkdir -p "$LIB/lib-dynload"
-# sysconfig's facts about this build (make pybuilddir.txt wrote them).
-cp "$SRC/$(cat "$SRC/pybuilddir.txt")"/_sysconfigdata_*.py "$LIB/"
+# sysconfig's facts about this build (make pybuilddir.txt wrote them),
+# its _sysconfig_vars JSON and PEP 739's build-details.json, which make
+# install puts beside them
+# (k264-4: test_build_details looked for it there).
+cp "$SRC/$(cat "$SRC/pybuilddir.txt")"/_sysconfigdata_*.py "$SRC/$(cat "$SRC/pybuilddir.txt")"/_sysconfig_vars_*.json "$SRC/$(cat "$SRC/pybuilddir.txt")"/build-details.json "$LIB/"
 "$HOST_PYTHON" -I -m compileall -q -j 0 --invalidation-mode unchecked-hash -d "/lib/python$SHORT" "$LIB" > "$OUT/compileall.log" 2>&1 \
     || { tail -20 "$OUT/compileall.log" >&2; echo "build-python: the standard library did not compile" >&2; exit 1; }
 echo "  PYTHON  $OUT/root/bin/python3 ($(wc -c < "$OUT/root/bin/python3") bytes); lib/python$SHORT: $(find "$LIB" -type f | wc -l) files, $(du -sk "$LIB" | cut -f1) KiB"

@@ -8,14 +8,25 @@ extern "C" {
 
 #include <stddef.h>
 
-/* A size that can also say "it failed": -1. */
+/* A size that can also say "it failed": -1. size_t's signed twin: on
+ * i686 (K175) int, as the compilers' size_t is unsigned int there. */
 #ifndef __TAAJ_SSIZE_T /* stdio.h has it too (getline) */
 #define __TAAJ_SSIZE_T
+#if __SIZEOF_LONG__ == 4
+typedef int ssize_t;
+#else
 typedef long ssize_t;
 #endif
+#endif
 
-/* A place in a file, or a distance between two: bytes, with a sign. */
+/* A place in a file, or a distance between two: bytes, with a sign.
+ * 64 bits on every machine (long long on i686), as the file protocol's
+ * sizes are. */
+#if __SIZEOF_LONG__ == 4
+typedef long long off_t;
+#else
 typedef long off_t;
+#endif
 
 /* A process's number (getpid). */
 typedef int pid_t;
@@ -31,17 +42,32 @@ typedef unsigned int id_t;
 typedef unsigned int uid_t;
 typedef unsigned int gid_t;
 typedef unsigned int mode_t;
+/* 64 bits on every machine: the Rust half fills struct stat with u64s
+ * and i64s (libc/src/status.rs). */
+#if __SIZEOF_LONG__ == 4
+typedef unsigned long long dev_t;
+typedef unsigned long long ino_t;
+typedef unsigned long long nlink_t;
+typedef long long blksize_t;
+typedef long long blkcnt_t;
+#else
 typedef unsigned long dev_t;
 typedef unsigned long ino_t;
 typedef unsigned long nlink_t;
 typedef long blksize_t;
 typedef long blkcnt_t;
+#endif
 
 /* Seconds since 1970, and processor time (time.h has them too, as C
  * says; POSIX says here as well). */
 #ifndef _TIME_T_DEFINED
 #define _TIME_T_DEFINED
+/* 64 bits everywhere, as time.h says. */
+#if __SIZEOF_LONG__ == 4
+typedef long long time_t;
+#else
 typedef long time_t;
+#endif
 #endif
 #ifndef _CLOCK_T_DEFINED
 #define _CLOCK_T_DEFINED

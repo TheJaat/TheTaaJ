@@ -16,12 +16,15 @@
 //!       what is in it, once its signature checks
 //!   (Before any command that opens an image: --user NAME --password-file FILE
 //!   for a system disk with user slots, K109, as tfstool takes them.)
-//!   pkgtool install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE...
+//!   pkgtool install IMAGE --trust PUB... [--policy classic|hybrid] [--adopt] PACKAGE...
 //!       installed into a TaajFS image: each checked against the keys,
 //!       what each needs there or among them, no file of another's or of
 //!       no package's written over; a package there already replaced (its
 //!       files that the new one has not, removed); each recorded in
-//!       var/packages/NAME
+//!       var/packages/NAME. --adopt (J100, a kept run disk made of
+//!       packages): a file of no package's where a package has one is
+//!       taken over - the program make put there before - never one of
+//!       another package's
 //!   pkgtool installed IMAGE
 //!       the packages an image has, and their versions
 //!   pkgtool repo DIRECTORY --key SEED --name NAME [--sequence N]
@@ -31,6 +34,20 @@
 //!       else by the repository's own key) - with its size, SHA-256 and
 //!       needs. The sequence is the last index's plus one unless given; it
 //!       expires in DAYS (7 if not given), or at SECONDS since 1970
+//!   pkgtool certify OUT --key ROOT_SEED --line LINE SUBJECT_PUB
+//!       a certificate (K106's release key, pkg::release): SUBJECT_PUB is
+//!       the intermediate key of release line LINE, signed by the root -
+//!       for packages/trusted/NAME.cert, beside the root's public key in
+//!       packages/roots
+//!   pkgtool revoke OUT --key ROOT_SEED [PUB]...
+//!       the revoked list (packages/revoked): each PUB's key no longer
+//!       trusted, signed by the root; none listed, an empty list
+//!   pkgtool trusted --root PUB... [--cert CERT]... [--revoked FILE]
+//!                   [--trust PUB]... [--policy classic|hybrid] [--expect PUB]
+//!       which keys a disk with these files trusts, as TheTaaJ reads them
+//!       (taaj::signed::trusted): each key's id, and each certificate or
+//!       list not taken, with why; with --expect, refused unless PUB's
+//!       key is one of them (the Makefile's check of the release key)
 //!
 //! A key file (--key) is a private key of either kind; --trust each a
 //! public key of either kind. --policy: whether Ed25519 alone is taken
@@ -38,10 +55,15 @@
 //! trusted as hybrid never takes Ed25519 alone.
 //!
 //! Signed with the audited libraries (K177), as real secrets must be.
+//!
+//! `TAAJ_REPRODUCIBLE=1` (repro-2, tfstool's src/repro.rs): the same
+//! packages, lists and indexes from the same inputs - ML-DSA signs with
+//! FIPS 204's deterministic variant (rnd all zeros) instead of hedged,
+//! and an index's time is SOURCE_DATE_EPOCH, not the host's clock. A new
+//! key (`key`) is random in either mode: a build is given its key.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Read;
 use std::process::ExitCode;
 
 use crypto::Audited;
@@ -49,13 +71,30 @@ use pkg::{Entry, Header, Kind, Need, Policy, PublicKey, Signer, Version};
 use taajfs::format::TYPE_DIR;
 use taajfs::volume::{Error as FsError, Volume};
 use tfstool::device::FileDevice;
+use tfstool::repro::Mode;
 use tfstool::sealed::Disk;
 
 /// Where an image keeps what each package put there (pkg::RECORDS).
 const RECORDS: &str = pkg::RECORDS;
 
+/// The reproducible mode or not (repro-2), read once by main.
+static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+
+fn repro_mode() -> Mode {
+    MODE.get().copied().unwrap_or(Mode::Ordinary)
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match Mode::from_env() {
+        Ok(mode) => {
+            let _ = MODE.set(mode);
+        }
+        Err(message) => {
+            eprintln!("pkgtool: {message}");
+            return ExitCode::FAILURE;
+        }
+    }
     match run(&arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -66,7 +105,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    String::from("usage: pkgtool [--user NAME --password-file FILE] key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid] | sign-bin OUT --key SEED FILE...")
+    String::from("usage: pkgtool [--user NAME --password-file FILE] key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] [--adopt] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid] | sign-bin OUT --key SEED FILE... | certify OUT --key ROOT_SEED --line LINE SUBJECT_PUB | revoke OUT --key ROOT_SEED [PUB]... | trusted --root PUB... [--cert CERT]... [--revoked FILE] [--trust PUB]... [--policy classic|hybrid] [--expect PUB]")
 }
 
 fn run(arguments: &[String]) -> Result<(), String> {
@@ -91,6 +130,9 @@ fn run(arguments: &[String]) -> Result<(), String> {
         "install" => install(rest),
         "repo" => repo(rest),
         "sign-bin" => sign_bin(rest),
+        "certify" => certify(rest),
+        "revoke" => revoke(rest),
+        "trusted" => show_trusted(rest),
         "installed" => match rest {
             [image] => {
                 let mut volume = open_image(image)?;
@@ -150,9 +192,26 @@ impl Options {
     }
 }
 
-/// `out` filled from the host's random source.
+/// ML-DSA's rnd for one signature: fresh random bytes (hedged signing,
+/// FIPS 204's default), or zeros in the reproducible mode (its
+/// deterministic variant; repro::Mode::signing_rnd says why that is
+/// safe). An Ed25519 key does not use it: its signatures are the same
+/// bytes for one message in either mode.
+fn signing_rnd() -> Result<[u8; 32], String> {
+    match repro_mode().signing_rnd() {
+        Some(rnd) => Ok(rnd),
+        None => {
+            let mut rnd = [0u8; 32];
+            random(&mut rnd)?;
+            Ok(rnd)
+        }
+    }
+}
+
+/// `out` filled from the system's random source (tfstool::random:
+/// /dev/urandom on the host, getrandom on TheTaaJ).
 fn random(out: &mut [u8]) -> Result<(), String> {
-    fs::File::open("/dev/urandom").and_then(|mut random| random.read_exact(out)).map_err(|error| format!("no random bytes: {error}"))
+    tfstool::random::fill(out).map_err(|error| format!("no random bytes: {error}"))
 }
 
 /// A private key's file: an Ed25519 seed (32 bytes) or a hybrid key's
@@ -211,9 +270,9 @@ struct Contents {
 impl Contents {
     fn build(&self, key: &Signer) -> Result<Vec<u8>, String> {
         let entries: Vec<Entry> = self.entries.iter().map(|(kind, mode, path, bytes)| Entry { kind: *kind, mode: *mode, path, bytes }).collect();
-        // ML-DSA's rnd: hedged signing (FIPS 204), fresh for each package.
-        let mut rnd = [0u8; 32];
-        random(&mut rnd)?;
+        // ML-DSA's rnd: hedged signing (FIPS 204), fresh for each
+        // package - zeros in the reproducible mode (signing_rnd).
+        let rnd = signing_rnd()?;
         pkg::build::<Audited>(&self.header, &self.manifest, &entries, key, &rnd).map_err(|error| format!("{}: {error}", self.header.name))
     }
 }
@@ -380,7 +439,14 @@ fn repo(arguments: &[String]) -> Result<(), String> {
             Err(error) => return Err(format!("{index_path}: {error}")),
         },
     };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "the host's clock is before 1970")?.as_secs();
+    // The index's time: the host's clock, or SOURCE_DATE_EPOCH in the
+    // reproducible mode - its expiry (7 days by default) then counts from
+    // the commit, so an index made long after it may be expired at once:
+    // a published repository is made in the ordinary mode, or with --until.
+    let now = match repro_mode().fixed_time() {
+        Some(nanoseconds) => nanoseconds / 1_000_000_000,
+        None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "the host's clock is before 1970")?.as_secs(),
+    };
     let expires = match (options.one("expires")?, options.one("until")?) {
         (Some(_), Some(_)) => return Err(String::from("--expires or --until, not both")),
         (_, Some(text)) => text.parse::<u64>().map_err(|_| format!("--until {text}: seconds since 1970"))?,
@@ -416,8 +482,7 @@ fn repo(arguments: &[String]) -> Result<(), String> {
         packages.push(listed);
     }
     let index = pkg::repo::Index { repository: name.to_string(), sequence, expires, packages };
-    let mut rnd = [0u8; 32];
-    random(&mut rnd)?;
+    let rnd = signing_rnd()?;
     let bytes = pkg::repo::build::<Audited>(&index, &key, &rnd);
     let part = format!("{index_path}.part");
     fs::write(&part, &bytes).map_err(|error| format!("{part}: {error}"))?;
@@ -449,13 +514,82 @@ fn sign_bin(arguments: &[String]) -> Result<(), String> {
     }
     let count = programs.len();
     let list = pkg::programs::Programs::new(programs).ok_or("more programs than a list may name")?;
-    let mut rnd = [0u8; 32];
-    random(&mut rnd)?;
+    let rnd = signing_rnd()?;
     let bytes = pkg::programs::build::<Audited>(&list, &key, &rnd);
     let part = format!("{out}.part");
     fs::write(&part, &bytes).map_err(|error| format!("{part}: {error}"))?;
     fs::rename(&part, out).map_err(|error| format!("{out}: {error}"))?;
     println!("pkgtool: {out}: {count} programs signed");
+    Ok(())
+}
+
+/// `bytes` written to `out` whole or not at all: as `.part`, renamed.
+fn write_whole(out: &str, bytes: &[u8]) -> Result<(), String> {
+    let part = format!("{out}.part");
+    fs::write(&part, bytes).map_err(|error| format!("{part}: {error}"))?;
+    fs::rename(&part, out).map_err(|error| format!("{out}: {error}"))
+}
+
+fn certify(arguments: &[String]) -> Result<(), String> {
+    let options = Options::parse(arguments, &["key", "line"])?;
+    let [out, subject] = &options.words[..] else { return Err(usage()) };
+    let root = read_signer(options.needed("key")?)?;
+    let line = options.needed("line")?;
+    let subject = read_public(subject)?;
+    let root_public = root.public::<Audited>();
+    if subject == root_public {
+        return Err(String::from("certify: a root does not certify itself - a root signs for no package"));
+    }
+    let bytes = pkg::release::certify::<Audited>(line, &subject, &root, &signing_rnd()?)
+        .ok_or_else(|| format!("--line {line}: 1 to {} of a-z, 0-9, '-' and '.', a letter or digit first", pkg::release::LINE_MAX))?;
+    // Checked as a machine will check it, before it is written.
+    pkg::release::open_certificate::<Audited>(&bytes, &[root_public.clone()], Policy::AcceptClassic).map_err(|why| format!("the certificate made does not check: {why}"))?;
+    write_whole(out, &bytes)?;
+    println!("pkgtool: {out}: key {} certified for {line} by root {}", hex(&subject.id::<Audited>()), hex(&root_public.id::<Audited>()));
+    Ok(())
+}
+
+fn revoke(arguments: &[String]) -> Result<(), String> {
+    let options = Options::parse(arguments, &["key"])?;
+    let [out, keys @ ..] = &options.words[..] else { return Err(usage()) };
+    let root = read_signer(options.needed("key")?)?;
+    let ids: Vec<[u8; 32]> = keys.iter().map(|path| read_public(path).map(|key| key.id::<Audited>())).collect::<Result<_, _>>()?;
+    let bytes = pkg::release::revoke::<Audited>(&ids, &root, &signing_rnd()?).ok_or_else(|| format!("more than {} keys", pkg::release::REVOKED_KEYS_MAX))?;
+    pkg::release::open_revoked::<Audited>(&bytes, &[root.public::<Audited>()], Policy::AcceptClassic).map_err(|why| format!("the list made does not check: {why}"))?;
+    write_whole(out, &bytes)?;
+    println!("pkgtool: {out}: {} key{} revoked", ids.len(), if ids.len() == 1 { "" } else { "s" });
+    Ok(())
+}
+
+fn show_trusted(arguments: &[String]) -> Result<(), String> {
+    let options = Options::parse(arguments, &["root", "cert", "revoked", "trust", "policy", "expect"])?;
+    if !options.words.is_empty() {
+        return Err(usage());
+    }
+    let direct = trusted(&options)?;
+    let roots: Vec<PublicKey> = options.all("root").into_iter().map(read_public).collect::<Result<_, _>>()?;
+    let paths = options.all("cert");
+    let certificates: Vec<Vec<u8>> = paths.iter().map(|path| fs::read(path).map_err(|error| format!("{path}: {error}"))).collect::<Result<_, _>>()?;
+    let revoked = options.one("revoked")?.map(|path| fs::read(path).map_err(|error| format!("{path}: {error}"))).transpose()?;
+    let bytes: Vec<&[u8]> = certificates.iter().map(Vec::as_slice).collect();
+    let found = pkg::release::trusted::<Audited>(&direct, &roots, &bytes, revoked.as_deref(), policy(&options)?);
+    if let Some(why) = found.revoked_refused {
+        println!("revoked list not taken ({why}): no certified key is trusted");
+    }
+    for (at, why) in &found.refused {
+        println!("{} not taken: {why}", paths[*at]);
+    }
+    for key in &found.keys {
+        println!("trusted {}", hex(&key.id::<Audited>()));
+    }
+    if found.keys.is_empty() {
+        return Err(String::from("no key is trusted"));
+    }
+    if let Some(path) = options.one("expect")? {
+        if !found.keys.contains(&read_public(path)?) {
+            return Err(format!("{path} is not one of the keys trusted"));
+        }
+    }
     Ok(())
 }
 
@@ -564,7 +698,10 @@ fn entry_kind(kind: Kind) -> &'static str {
 }
 
 fn install(arguments: &[String]) -> Result<(), String> {
-    let options = Options::parse(arguments, &["trust", "policy"])?;
+    // --adopt is a flag, no value: taken out before the options are read.
+    let adopt = arguments.iter().any(|word| word == "--adopt");
+    let arguments: Vec<String> = arguments.iter().filter(|word| *word != "--adopt").cloned().collect();
+    let options = Options::parse(&arguments, &["trust", "policy"])?;
     let (image, paths) = options.words.split_first().ok_or_else(usage)?;
     let keys = trusted(&options)?;
     let policy = policy(&options)?;
@@ -625,6 +762,8 @@ fn install(arguments: &[String]) -> Result<(), String> {
             }
         }
     }
+    // The files of no package's that --adopt takes over.
+    let mut adopted: Vec<&str> = Vec::new();
     for (&path, &(name, directory)) in &claimed {
         // Each directory above it: a directory, wherever it is said.
         let mut above = path;
@@ -643,6 +782,7 @@ fn install(arguments: &[String]) -> Result<(), String> {
             (Some(false), true, _) => return Err(format!("{path} is a file there; {name} has a directory")),
             (Some(false), false, Some(&old)) if old == name => {}
             (Some(false), false, Some(&old)) => return Err(format!("{path} is {old}'s, not {name}'s")),
+            (Some(false), false, None) if adopt => adopted.push(path),
             (Some(false), false, None) => return Err(format!("{path} is there already, and is no package's")),
         }
     }
@@ -691,5 +831,8 @@ fn install(arguments: &[String]) -> Result<(), String> {
     }
     let count = packages.len();
     println!("pkgtool: {count} package{} installed in {image}", if count == 1 { "" } else { "s" });
+    if !adopted.is_empty() {
+        println!("pkgtool: {} file{} of no package's taken over: {}", adopted.len(), if adopted.len() == 1 { "" } else { "s" }, adopted.join(" "));
+    }
     Ok(())
 }

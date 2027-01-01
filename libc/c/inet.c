@@ -12,15 +12,22 @@
 
 /* Turning a number round does not depend on which way round this CPU
  * keeps it: the bytes are taken by arithmetic, not from memory. Going
- * there and coming back are the same operation. Written for a CPU that
- * keeps the least significant byte first - every CPU here. */
+ * there and coming back are the same operation. Turned round on a CPU
+ * that keeps the least significant byte first - every CPU here but
+ * s390x (K172), which keeps network order already. */
+#define TAAJ_NETWORK_ORDER (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+
 uint16_t htons(uint16_t value)
 {
+    if (TAAJ_NETWORK_ORDER)
+        return value;
     return (uint16_t)((value >> 8) | (value << 8));
 }
 
 uint32_t htonl(uint32_t value)
 {
+    if (TAAJ_NETWORK_ORDER)
+        return value;
     return (value >> 24) | ((value >> 8) & 0xff00) | ((value << 8) & 0xff0000) | (value << 24);
 }
 

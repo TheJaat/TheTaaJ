@@ -11,7 +11,7 @@ the toolchain the system is built with (the kernel's rust-toolchain.toml).
 
 And the same for mlkem-native (mlkem-2, the audited suite's ML-KEM) and
 mldsa-native (mldsa-2, its ML-DSA): their C, compiled by clang as
-crypto/build.rs compiles it, and on AArch64 their assembly (the native
+tools/crypto-c.sh compiles it, and on AArch64 their assembly (the native
 backends), disassembled - every function that holds a secret: ML-KEM's
 s, y, e, the message or the shared secret; ML-DSA's s1, s2, t0, K, the
 seeds, y and what a signing attempt makes of it. BearSSL and Monocypher
@@ -193,7 +193,7 @@ MLDSA_AVX2_ASM = [
 AVX2 = ["-mavx2", "-DTAAJ_PQ_AVX2"]
 # The two libraries' builds: their name here, where, their names' prefix,
 # their configuration, what is counted - the C, and the assembly - and
-# the flags of the build, the targets it is built for (build.rs), and the
+# the flags of the build, the targets it is built for (tools/crypto-c.sh), and the
 # CPU whose assembly it has.
 NATIVE = [
     ("mlkem-native", "ports/mlkem-native/mlkem/mlkem_native", "taaj_mlkem_", "MLK_CONFIG_FILE", "c/mlkem_config.h", MLKEM_C, MLKEM_ASM, [], TARGETS, "aarch64"),
@@ -222,7 +222,7 @@ def assembly(target):
 
 
 def native_counts(target, library, unit, prefix, define, config, c_names, asm_names, extra, targets, asm_cpu):
-    """A library's functions, compiled with crypto/build.rs's flags."""
+    """A library's functions, compiled with tools/crypto-c.sh's flags."""
     out = os.path.join(CRATE, "target", "branches", library)
     os.makedirs(out, exist_ok=True)
     flags = ["clang", "-O2", "-std=c99", f"--target={CLANG_TARGET[target]}", "-ffreestanding", "-fno-stack-protector", "-fPIE",

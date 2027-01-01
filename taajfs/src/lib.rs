@@ -12,8 +12,13 @@
 //!   names   - the names map as such a tree, by directory (version 13)
 //!   seal    - an encrypted volume's device (version 21, K184): every
 //!             block sealed, the seals in a tree up to the superblock
+//!   boot_state - an installed disk's kernels A and B (K132): boot.state
+//!             and what a start or an update makes of it (J102)
 //!   partition - where the volume is on a disk: from sector 0, or in an
 //!             MBR partition of type 0x7F (a USB stick to boot from)
+//!   sync    - a lock with nothing under it but `core` (J78): what the
+//!             block cache and the name cache take in a read through
+//!             `&self`, so that several threads read one volume (`View`)
 //!
 //! Only `core` and `alloc`, so one implementation serves two places:
 //! the host tool (tools/tfstool-rs, which adds an image-file device, a
@@ -26,6 +31,7 @@
 extern crate alloc;
 
 mod bitmap;
+pub mod boot_state;
 pub mod btree;
 pub mod cache;
 pub mod check;
@@ -37,6 +43,7 @@ pub mod partition;
 pub mod query;
 pub mod seal;
 pub mod slots;
+pub mod sync;
 pub mod volume;
 
 pub use cache::Cache;
@@ -50,4 +57,4 @@ pub(crate) fn covering() -> bool {
     std::env::var_os("TAAJ_COVERAGE").is_some()
 }
 pub use device::{discard_pieces, BlockDevice, CachingDisk, DeviceError, MemDevice};
-pub use volume::{format as format_volume, format17 as format_volume17, format8 as format_volume8, format_encrypted, format_encrypted_with, Error, FileInfo, Scrub, ScrubCounts, Trim, Volume};
+pub use volume::{format as format_volume, format17 as format_volume17, format8 as format_volume8, format_encrypted, format_encrypted_with, Error, FileInfo, HeldVersion, Scrub, ScrubCounts, Trim, View, Volume, WipeBegun, Wiped, Reseal};

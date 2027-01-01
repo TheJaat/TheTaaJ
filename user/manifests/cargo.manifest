@@ -1,0 +1,32 @@
+# cargo (K261): Rust's package and build tool, run by name. What
+# `with programs cargo` gives it, the network, and build-code carried:
+#   files, tmp, dev, proc, packages
+#          the project, its target/ and cargo's home (/.cargo), as a
+#          compiler's
+#   init   starting rustc, build scripts and the programs it builds or
+#          tests (posix_spawn); they get these same names
+#   net    crates fetched from a registry over HTTPS (k261-tls-1: curl
+#          over TheTaaJ's own TLS, the server's certificate checked
+#          against /etc/tls); --offline or a local mirror needs none
+#   build-code  carried, not used (k261-cargo-1, the user's choice):
+#               cargo holds `carried.build-code` - since k261-cargo-2's
+#               second review init's channel to ask on, never build-code
+#               itself. libc's posix_spawn asks there for each start of
+#               /bin/rustc, and init hands build-code, as a startup
+#               handle, only if the program it starts is the signed,
+#               dynamic /bin/rustc. cargo cannot load code itself, and
+#               nothing else it runs - build scripts, test programs, the
+#               linker rustc starts, a rustc a build script starts - gets
+#               build-code. cargo must be signed for the shell to give
+#               it this all the same. imaged64-test's carrier
+#               (codecarry) runs as /bin/cargo, with these names.
+#               servicefile's who_may_load_unsigned_code_says_so lists
+#               who carries it
+uses files
+uses tmp
+uses dev
+uses proc
+uses packages
+uses init
+uses net
+carries build-code

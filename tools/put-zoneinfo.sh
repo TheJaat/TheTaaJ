@@ -8,6 +8,11 @@
 # the tables (zone.tab, tzdata.zi, ...), not posix/ and right/ (the same
 # zones again, and with leap seconds). A file already there is replaced.
 set -u
+# Byte order for every sort and glob below (repro-2): the order files go
+# on the disk is where each lands, and a locale's collation (en_US sorts
+# Etc/GMT+1 and Etc/GMT-1, or a-b and a_b, its own way) would make two
+# hosts' disks differ.
+export LC_ALL=C
 DISK=$1
 shift
 SOURCE=${ZONEINFO_SOURCE:-/usr/share/zoneinfo}

@@ -6,6 +6,11 @@
 //!   service stop NAME        stopped, and left stopped
 //!   service start NAME       started again
 //!   service restart NAME     stopped and started at once
+//!   service enable NAME      a `start when-asked` service (the machine's
+//!                            sshd) kept on: started now and at every
+//!                            boot, until disabled (sshd-boot-1)
+//!   service disable NAME     kept off again: stopped now, and not
+//!                            started at boot
 //!   service kill NAME        ended as if it had crashed, as a test:
 //!                            init starts it again
 //!   service stall init       init hangs, as a test: keeper starts it
@@ -13,12 +18,19 @@
 //!
 //! A state is running, stopped (when asked), given-up (it ended too
 //! often) or absent (not on this machine). The registry and the shell
-//! cannot be stopped, nor power.
+//! cannot be stopped, nor power. A `start when-asked` service's line
+//! also says whether it is on or off at boot.
+//!
+//! Only an administrator can run it to any effect: "init.services" is
+//! in no user's session (neither the console's USER_NAMES nor SSH's
+//! REMOTE_NAMES), so an ordinary user's `service` says it may not ask.
+//! enable and disable are kept by init itself, in /etc/init/enabled
+//! (servicefile::enabled says why there and not in the settings).
 
 #![no_std]
 #![no_main]
 
-use abi::init::services::{KILL, LIST, OK, RESTART, STALL, START, STATUS, STOP};
+use abi::init::services::{DISABLE, ENABLE, KILL, LIST, OK, RESTART, STALL, START, STATUS, STOP};
 use taaj::{eprintln, print};
 
 taaj::program!(main);
@@ -33,9 +45,11 @@ fn main() -> i64 {
         ["start", name] => (START, name),
         ["restart", name] => (RESTART, name),
         ["kill", name] => (KILL, name),
+        ["enable", name] => (ENABLE, name),
+        ["disable", name] => (DISABLE, name),
         ["stall", "init"] => (STALL, "init"),
         _ => {
-            eprintln!("usage: service list | status NAME | stop NAME | start NAME | restart NAME | kill NAME | stall init");
+            eprintln!("usage: service list | status NAME | stop NAME | start NAME | restart NAME | enable NAME | disable NAME | kill NAME | stall init");
             return 2;
         }
     };
@@ -51,8 +65,10 @@ fn main() -> i64 {
         eprintln!("service: init did not take the request");
         return 1;
     }
-    // Stopping waits up to 2 s for the service to end; starting, for
-    // nothing long.
+    // Stopping waits up to 2 s for the service to end (and its grace
+    // before that); starting, for nothing long. enable and disable also
+    // write /etc/init/enabled, each step given up after 2 s: 10 s is
+    // room for all of it.
     let mut reply = [0u8; abi::MESSAGE_MAX as usize];
     let Ok((n, _)) = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + 1000) else {
         eprintln!("service: no answer from init");

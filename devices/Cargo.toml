@@ -16,6 +16,11 @@ rtl8168 = { path = "../rtl8168" }
 usb = { path = "../usb" }
 hda = { path = "../hda" }
 aml = { path = "../aml" }
+hid = { path = "../hid" }
+# Mode setting (k217-kms-1): the monitors' modes, and QEMU's standard
+# VGA as the common layer's first device.
+edid = { path = "../edid" }
+bochs = { path = "../bochs" }
 
 [dev-dependencies]
 acpi = { path = "../acpi" }

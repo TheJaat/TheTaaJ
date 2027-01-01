@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
-use taaj::files::{valid_attribute_value, FileError, LiveEvent, Status, ATTRIBUTE_VALUE_MAX};
+use taaj::files::{valid_attribute_value, FileError, LiveEvent, Status, ATTRIBUTE_SENT_MAX};
 
 use crate::at::AT_FDCWD;
 use crate::descriptors::{fail, reason, text, with};
@@ -124,7 +124,8 @@ unsafe fn give_text(text: &str, out: *mut c_char, length: usize) -> Result<(), c
 pub unsafe extern "C" fn fs_read_attr(fd: c_int, attribute: *const c_char, _kind: u32, pos: i64, buffer: *mut c_void, length: usize) -> isize {
     // SAFETY: the caller's promise.
     let read = unsafe { attribute_name(attribute) }.and_then(|name| {
-        let (_, bytes) = Target::fd(fd)?.read(name).map_err(refused)?;
+        let (kind, mut bytes) = Target::fd(fd)?.read(name).map_err(refused)?;
+        native_order(kind, &mut bytes);
         let from = usize::try_from(pos).map_err(|_| EINVAL)?.min(bytes.len());
         Ok(bytes[from..].iter().copied().take(length).collect::<Vec<u8>>())
     });
@@ -140,11 +141,25 @@ pub unsafe extern "C" fn fs_read_attr(fd: c_int, attribute: *const c_char, _kind
     }
 }
 
+/// A number's value (int32, int64, time, double) is little-endian on
+/// the disk (taajfs::format's index keys read it so), and the CPU's
+/// order in a program's buffer, as Haiku's: turned between the two on a
+/// big-endian CPU (s390x, k172-4: an int32 of 5 was an index key of
+/// 0x05000000, and queries found the wrong files). The turn is its own
+/// inverse; nothing on a little-endian CPU, or for any other type.
+fn native_order(kind: u32, value: &mut [u8]) {
+    use taaj::files::attribute_type::{DOUBLE, INT32, INT64, TIME};
+    if cfg!(target_endian = "big") && matches!(kind, INT32 | INT64 | TIME | DOUBLE) && valid_attribute_value(kind, value.len()) {
+        value.reverse();
+    }
+}
+
 /// `fs_write_attr(fd, attribute, type, pos, buffer, length)`: the
 /// attribute is `type` with `length` bytes at `pos` (what was before
 /// `pos` kept, if it was of that type; zeros if there was less). How
 /// many were written. EINVAL if the value is not one `type` can be (an
-/// int32 is four bytes), E2BIG past ATTRIBUTE_VALUE_MAX.
+/// int32 is four bytes), E2BIG past ATTRIBUTE_SENT_MAX (what a request
+/// carries: XATTR_SIZE_MAX).
 ///
 /// # Safety
 /// `attribute` a string; `buffer` `length` bytes.
@@ -163,14 +178,17 @@ pub unsafe extern "C" fn fs_write_attr(fd: c_int, attribute: *const c_char, kind
         let target = Target::fd(fd)?;
         let from = usize::try_from(pos).map_err(|_| EINVAL)?;
         let end = from.checked_add(length).ok_or(crate::errno::E2BIG)?;
-        if end > ATTRIBUTE_VALUE_MAX {
+        if end > ATTRIBUTE_SENT_MAX {
             return Err(crate::errno::E2BIG);
         }
         let mut value = if from == 0 {
             Vec::new()
         } else {
             match target.read(name) {
-                Ok((had, bytes)) if had == kind => bytes,
+                Ok((had, mut bytes)) if had == kind => {
+                    native_order(kind, &mut bytes);
+                    bytes
+                }
                 Ok(_) | Err(FileError::Refused(Status::NoAttribute)) => Vec::new(),
                 Err(error) => return Err(refused(error)),
             }
@@ -180,6 +198,7 @@ pub unsafe extern "C" fn fs_write_attr(fd: c_int, attribute: *const c_char, kind
         if !valid_attribute_value(kind, value.len()) {
             return Err(EINVAL);
         }
+        native_order(kind, &mut value);
         target.write(name, kind, &value).map_err(refused)
     });
     match written {
@@ -445,6 +464,12 @@ pub unsafe extern "C" fn fs_open_query(directory: *const c_char, query: *const c
                 Some(LiveEvent::Entered(path)) => found.push(path),
                 Some(LiveEvent::Current) => break,
                 Some(LiveEvent::Left(path)) => found.retain(|p| *p != path),
+                // Never before Current, nor asked for (live_query, not
+                // live_query_moves): kept true all the same.
+                Some(LiveEvent::Moved(from, to)) => {
+                    found.retain(|p| *p != from);
+                    found.push(to);
+                }
                 Some(LiveEvent::Overflowed | LiveEvent::Ended) => return Err(crate::errno::EIO),
                 None => return Err(ETIMEDOUT),
             }
@@ -536,6 +561,12 @@ pub unsafe extern "C" fn fs_read_query_update(query: *mut Dir, update: *mut Quer
         Some(LiveEvent::Overflowed) => (B_QUERY_OVERFLOWED, String::new()),
         Some(LiveEvent::Current) => return 0,
         Some(LiveEvent::Ended) => (B_QUERY_ENDED, String::new()),
+        // Haiku's live query has no move (B_ENTRY_MOVED is the node
+        // monitor's), so fs_open_query asks for none (live_query, not
+        // live_query_moves, live-links-1) and none comes. Were one to,
+        // one update cannot say two paths: the caller is told to ask
+        // the whole query again, as after lost changes.
+        Some(LiveEvent::Moved(..)) => (B_QUERY_OVERFLOWED, String::new()),
     };
     // SAFETY: the caller's promise: an update, 4096 bytes of path.
     let update = unsafe { &mut *update };

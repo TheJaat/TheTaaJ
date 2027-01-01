@@ -64,8 +64,14 @@ fn main() -> i64 {
     assert_eq!(again[256 * 1024 - 1], 256 * 1024 - 1);
     assert_eq!(taaj::heap_usage().1, total, "freed memory was reused");
 
-    // Larger than any reservation may be: refused, not a crash.
-    let refused = Vec::<u8>::new().try_reserve_exact(abi::RESERVE_MAX as usize + 1).is_err();
+    // Larger than any reservation may be: refused, not a crash. On 32
+    // bits (K175) RESERVE_MAX does not fit a usize: the largest a Vec may
+    // ask for there, more than the whole of a program's 2 GiB half.
+    #[cfg(target_pointer_width = "64")]
+    let impossible = abi::RESERVE_MAX as usize + 1;
+    #[cfg(target_pointer_width = "32")]
+    let impossible = isize::MAX as usize;
+    let refused = Vec::<u8>::new().try_reserve_exact(impossible).is_err();
     assert!(refused, "an impossible allocation fails cleanly");
 
     // Reserved memory nobody has touched, filled by the kernel itself:

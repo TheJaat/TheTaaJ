@@ -1,4 +1,10 @@
 [build]
+# Its build stays here, not in the workspace's target/ at the top
+# (repro-1: ../Cargo.toml). Relative to this file's directory's parent.
+target-dir = "target"
+# The machine's paths out of what rustc writes - panic places, debug
+# information (privacy-paths-1): tools/rustc-remap.sh says why.
+rustc-wrapper = "../tools/rustc-remap.sh"
 # The same bare-metal target as the Rust programs in user/: a C program
 # for TheTaaJ has no other OS underneath - only this library, which is
 # the `taaj` runtime with C names on it. Hard float (hardfloat-1), as
@@ -6,6 +12,16 @@
 # ABI on both sides of every call (user/.cargo/config.toml says why the
 # target is a .json, built with build-std and RUSTC_BOOTSTRAP=1).
 target = "../targets/x86_64-unknown-none-hardfloat.json"
+
+
+# The wrapper's version, in every bare-metal crate's flags (cargo joins
+# these with each target's own): cargo does not count a rustc-wrapper in
+# what makes a crate need building again, so without it crates built
+# before the wrapper kept the old paths (privacy-paths-1's first build:
+# 62 of user's crates "Fresh", the paths still in). A new version of the
+# wrapper bumps it here, and everything is built again once.
+[target.'cfg(target_os = "none")']
+rustflags = ["--cfg=taaj_remap_v1", "--check-cfg=cfg(taaj_remap_v1)"]
 
 [unstable]
 build-std = ["core", "alloc"]
@@ -16,15 +32,109 @@ json-target-spec = true
 # PIEs, put at a random place (K25), and code that names absolute
 # addresses cannot be linked into one with -z text. A program linked at
 # a fixed address (C++, LLVM) takes this code as it is.
+#
+# `-L native=build/crypto-c/CPU` on each: where crypto's audited C is,
+# libtaaj_audited.a, made by the Makefile (tools/crypto-c.sh) before
+# cargo runs - relative to the workspace's root, the tree's top, where
+# cargo runs rustc. crypto/build.rs compiled it until buildrs-1 (why no
+# more: user/.cargo/config.toml).
 [target.x86_64-unknown-none-hardfloat]
-rustflags = ["-C", "relocation-model=pie"]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/x86_64"]
+
+# compiler_builtins (Rust's own, built by build-std above) has a build
+# script, `links = "compiler-rt"`; it was the last host unit in the
+# build once user/'s and crypto's build scripts went (buildrs-1), and so
+# still put the builder's `rustc -vV` host line into alloc's hashes and
+# every program's (158 of 200 programs apart, told TheTaaJ's host). Its
+# `links` key lets the configuration say the script's output instead:
+# cargo then neither builds nor runs it (an overridden build script has
+# no dependencies). What it said, for 1.100.0's library on each CPU
+# (target/.../build/compiler_builtins/*/run/stdout, read before the
+# override): the --cfg lines below, the same in a dev build
+# (optimizations_enabled, by opt-level, is read nowhere in its code).
+# Not said: its rustc-check-cfg lines (its warnings are capped: Rust's
+# library is not ours) and `compiler-rt=PATH` (no crate reads it).
+# A new Rust: compare its stdout again (the buildrs-1 journal entry).
+[target.x86_64-unknown-none-hardfloat.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"', "mem_unaligned"]
+
+# i686 (K175, k175-6b), asked for by name (the Makefile's check-i686):
+# position-independent as x86_64's, crypto's audited C built for i686
+# (tools/crypto-c.sh i686).
+[target.i686-unknown-none-hardfloat]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/i686"]
+
+# compiler_builtins's build script's output for i686, as x86_64's above
+# (read from its run/stdout, k175-6b: the same lines).
+[target.i686-unknown-none-hardfloat.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"', "mem_unaligned"]
 
 # The AArch64 build is asked for by name (the Makefile's cprogs-aarch64);
 # aarch64-unknown-none, hard float, as user/'s.
 [target.aarch64-unknown-none]
-rustflags = ["-C", "relocation-model=pie"]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/aarch64"]
+
+# compiler_builtins's build script's output, as x86_64's above.
+[target.aarch64-unknown-none.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"', "mem_unaligned"]
 
 # RISC-V 64 (K169): hard float as the other two (lp64d: "gc" has F and
 # D); position-independent, as theirs (aslr-c-1).
 [target.riscv64gc-unknown-none-elf]
-rustflags = ["-C", "relocation-model=pie"]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/riscv64"]
+
+# compiler_builtins's build script's output, as x86_64's above.
+[target.riscv64gc-unknown-none-elf.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
+
+# The release and dev profiles: in this crate's Cargo.toml until
+# repro-1, which made it a member of the top workspace (../Cargo.toml).
+# K166: libc built for the rest of the Tier 1-3 CPUs (make libc-check-*),
+# each with its crypto's C (tools/crypto-c.sh KIND) - the programs' own
+# targets (user/.cargo/config.toml) and, for LoongArch64 and ARMv7-A,
+# Rust's built-in ones (core and alloc from rust-src as everywhere).
+# Not linked into programs yet: no kernel runs them.
+[target.powerpc64le-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/ppc64le"]
+
+[target.powerpc64-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/ppc64"]
+
+[target.s390x-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/s390x"]
+
+[target.mips64el-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/mips64el"]
+
+# Fixed-address, as SPARC64's programs (lld makes no SPARC PIE).
+[target.sparc64-unknown-none]
+rustflags = ["-C", "relocation-model=static", "-L", "native=build/crypto-c/sparc64"]
+
+[target.loongarch64-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/loongarch64"]
+
+[target.armv7a-none-eabihf]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/armv7"]
+
+# compiler_builtins's build script's output for ARMv7, as user/'s
+# (k175-armv7-2: read from this build's run/stdout, the same lines).
+[target.armv7a-none-eabihf.compiler-rt]
+rustc-cfg = ["target_abi_eabihf", "intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
+
+[target.riscv32gc-unknown-none-elf]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/riscv32"]
+
+# compiler_builtins's build script's output for RV32 (k175-rv32-2, read
+# from its run/stdout for 1.100.0's library before the override): RISC-V
+# 64's lines - no mem_unaligned.
+[target.riscv32gc-unknown-none-elf.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+lto = true
+panic = "abort"
+opt-level = "s"
+codegen-units = 1

@@ -96,17 +96,26 @@
 //! programs use (user/user.ld), into the same kind of ELF file.
 
 #![no_std]
+// MIPS64 and SPARC64 (K166): the thread pointer is read by inline
+// assembly (threads.rs), not yet stable on those two (as user's syscalls).
+#![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 
 extern crate alloc;
 // TheTaaJ's own cryptography (K176): its C names (taaj_sha256 and the
 // rest, include/taaj/crypto.h) are in libc.a with it.
 extern crate crypto as _;
+// k235-web-1: the C names of taaj/tls.h, taaj/image.h and taaj/http.h.
+extern crate http as _;
+extern crate image as _;
+// k235-fonts-1: the C names of taaj/font.h.
+extern crate ttf as _;
 
 pub mod descriptors;
 pub mod dynamic;
 pub mod loaded;
 pub mod symbols;
 pub mod errno;
+pub mod interrupt;
 pub mod at;
 pub mod memory;
 pub mod stack;
@@ -119,7 +128,16 @@ pub mod poll;
 pub mod random;
 pub mod sched;
 pub mod semaphores;
+/// Named semaphores' deciding (semopen-1): host-tested on its own.
+pub mod named;
+/// The file mode mask and the children's time (J122): host-tested on
+/// its own.
+pub mod mask;
+/// Where a command is found, and what a package's program started from
+/// C is given (J99, j99-system-2): host-tested on its own.
+pub mod command;
 pub mod spawn;
+mod take_out;
 pub mod status;
 pub mod statvfs;
 pub mod quota;
@@ -127,6 +145,7 @@ pub mod string;
 pub mod words;
 pub mod sh;
 pub mod sh_system;
+pub mod shm;
 pub mod signals;
 pub mod system;
 pub mod terminal;
@@ -134,6 +153,26 @@ pub mod threads;
 pub mod timers;
 pub mod fsquery;
 pub mod xattr;
+/// taaj/window.h: windows for C programs (c-window-1).
+pub mod window;
+/// taaj/gpu3d.h: a program's own 3D context on the GPU (K229, k229-virgl-1).
+pub mod gpu3d;
+/// taaj/audio.h: sound for C programs - a stream of the audio
+/// service's (k236-video-2).
+pub mod audio;
+/// A window's file choice, one at a time (k275-chooser-1): host-tested
+/// on its own.
+pub mod choice;
+/// taaj/tls.h's two calls that need the machine: the trust's loading
+/// from a directory, and a client with the clock's time and the
+/// kernel's random bytes (k235-web-1; the rest are the tls crate's).
+pub mod tls_trust;
+/// taaj/font.h's call that needs the machine: a directory's fonts
+/// offered, read when wanted (k235-fonts-1; the rest are the ttf crate's).
+pub mod font_files;
+/// taaj/keys.h: the kernel's signing key, kept by keyd, for C programs
+/// (kernel-keyring-1).
+pub mod keys;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -298,13 +337,214 @@ core::arch::global_asm!(
     ".size _start, . - _start",
 );
 
+// RV32 (K175, k175-rv32-1): as RV64's, but the two u64 arguments come
+// in a0:a1 and a2:a3 (ilp32d: a u64 in a pair of registers, low half
+// first), so the stack pointer at entry - the third argument - goes in
+// a4. a0-a3 pass through untouched.
+#[cfg(target_arch = "riscv32")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined ra",
+    "mv a4, sp",
+    "li s0, 0",
+    "li ra, 0",
+    "andi sp, sp, -16",
+    "call __taaj_c_start",
+    "unimp",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
+// i686 (K175, k175-6b): the kernel starts the program as if `_start` had
+// been called with two u64 arguments (i386's convention: on the stack) -
+// [esp] a return address of 0, [esp+4] the startup handles, [esp+12] the
+// argument, esp+4 16-byte aligned (the k175-6b journal entry says the
+// kernel's side). `_start` keeps that stack pointer, ends the frame chain
+// (ebp zero, as glibc's and musl's i386 crt1), aligns the stack and
+// calls `__taaj_c_start` with the two u64s and the pointer pushed again:
+// 12 bytes of padding and 20 of arguments keep the call 16-aligned.
+#[cfg(target_arch = "x86")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined eip",
+    "mov eax, esp",
+    "xor ebp, ebp",
+    "and esp, -16",
+    "sub esp, 12",
+    "push eax",
+    "push dword ptr [eax + 16]",
+    "push dword ptr [eax + 12]",
+    "push dword ptr [eax + 8]",
+    "push dword ptr [eax + 4]",
+    "call __taaj_c_start",
+    "ud2",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
+// s390x (K172, k172-4): the kernel leaves the ABI's 160-byte register
+// save area at the stack pointer (ENTRY_STACK_GAP), which is the area
+// `__taaj_c_start` may store into - so `_start` calls it on that very
+// stack pointer, r2 and r3 (the startup handles and the argument)
+// passed through untouched and r4 the stack pointer. The back chain's
+// word is zeroed, the end of the frame chain for a walker that follows
+// it; r14 is the return address the call sets. The halfword 0 after the
+// call is an illegal instruction: the function never returns.
+#[cfg(target_arch = "s390x")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined %r14",
+    "lgr %r4, %r15",
+    "xc 0(8,%r15), 0(%r15)",
+    "brasl %r14, __taaj_c_start",
+    ".short 0",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
+// MIPS64 (K173, k173-7), n64: the kernel starts the program with t9
+// `_start`'s own address (as a call through a register would), a0 and
+// a1 the startup handles and the argument, the stack pointer 16 bytes
+// below the stack's end. Position-independent code finds its GOT from
+// t9: gp is computed first, as a function's prologue does, and
+// `__taaj_c_start` is called through its GOT entry (-mxgot's high and
+// low halves, as libc's C and the programs are built). fp ($30) and ra
+// zero end the frame chain; the stack is aligned to 16 as n64 wants.
+// The assembler is in its default `reorder` mode, so it fills the
+// delay slot after `jalr` itself. `break` after it is never reached.
+#[cfg(target_arch = "mips64")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined $ra",
+    "lui $gp, %hi(%neg(%gp_rel(_start)))",
+    "daddu $gp, $gp, $t9",
+    "daddiu $gp, $gp, %lo(%neg(%gp_rel(_start)))",
+    "move $a2, $sp",
+    "move $fp, $zero",
+    "move $ra, $zero",
+    "daddiu $t0, $zero, -16",
+    "and $sp, $sp, $t0",
+    "lui $t9, %call_hi(__taaj_c_start)",
+    "daddu $t9, $t9, $gp",
+    "ld $t9, %call_lo(__taaj_c_start)($t9)",
+    "jalr $t9",
+    "break",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
+// SPARC64 (K173, k173-7): the kernel starts the program as if `_start`
+// had been called - %o0 and %o1 the startup handles and the argument,
+// %sp (biased by 2047, the V9 ABI's stack bias) a minimal frame of 192
+// bytes below the stack's end (ENTRY_STACK_GAP): the 128 where this
+// window is written if it is spilled, and room for a callee's
+// arguments. Every other register is zero, so %fp (%i6) and %i7 end the
+// frame chain already. `_start` makes no window of its own: it passes
+// the stack pointer, unbiased, as the third argument and calls
+// `__taaj_c_start`, whose `save` takes the next window. The programs
+// are linked at a fixed address, so `call` reaches it directly.
+// `illtrap` after it is never reached.
+#[cfg(target_arch = "sparc64")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined %o7",
+    "add %sp, 2047, %o2",
+    "call __taaj_c_start",
+    "nop",
+    "illtrap 0",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
+// PowerPC64 little-endian (K171, k171-2): ELFv2. The kernel enters with
+// r12 the entry's address, as a caller of a function's global entry
+// must give it, so `_start` makes the TOC pointer (r2) from it, as every
+// ELFv2 function's global entry does; r13 is already the thread pointer
+// (THREAD_POINTER) and r3 and r4 the startup handles and the argument,
+// passed through untouched, r5 the stack pointer. The kernel leaves the
+// 32 bytes of a frame header at the stack pointer (ENTRY_STACK_GAP),
+// where `__taaj_c_start` stores its return address, as into a caller's
+// frame; its back-chain word is zeroed (the end of the frame chain) and
+// LR is 0. `trap` after the call: the function never returns.
+#[cfg(target_arch = "powerpc64")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined lr",
+    "addis 2, 12, .TOC.-_start@ha",
+    "addi 2, 2, .TOC.-_start@l",
+    ".localentry _start, .-_start",
+    "mr 5, 1",
+    "li 0, 0",
+    "std 0, 0(1)",
+    "mtlr 0",
+    "bl __taaj_c_start",
+    "nop",
+    "trap",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
+// ARMv7-A (K175, k175-armv7-1): the kernel starts the program with the
+// two u64 arguments in r0:r1 and r2:r3 (AAPCS), so the third - the
+// stack pointer at entry - goes on the stack. The frame chain ends with
+// fp (r11) and lr zero; the stack is 8-aligned at the call, as AAPCS
+// asks (the kernel's ENTRY_STACK_GAP leaves it 16-aligned).
+#[cfg(target_arch = "arm")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, %function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined lr",
+    "mov r4, sp",
+    "mov r11, #0",
+    "mov lr, #0",
+    "bic sp, sp, #7",
+    "sub sp, sp, #8",
+    "str r4, [sp]",
+    "bl __taaj_c_start",
+    "udf #0",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
 /// What the kernel leaves between the stack pointer it starts a program
 /// with and what is above (TheKernel's ENTRY_STACK_GAP): the return
 /// address's room on x86_64, 16 bytes for the 16-byte alignment on the
-/// others.
+/// others but i686, where it is the return address's 4 and the two
+/// arguments' 16 (see i686's `_start`), and s390x, where it is the
+/// register save area's 160, SPARC64, where it is a minimal frame's
+/// 192 (the window's save area and the arguments'), and PowerPC64,
+/// where it is ELFv2's frame header's 32.
 #[cfg(target_arch = "x86_64")]
 const ENTRY_GAP: usize = 8;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "x86")]
+const ENTRY_GAP: usize = 20;
+#[cfg(target_arch = "s390x")]
+const ENTRY_GAP: usize = 160;
+#[cfg(target_arch = "sparc64")]
+const ENTRY_GAP: usize = 192;
+#[cfg(target_arch = "powerpc64")]
+const ENTRY_GAP: usize = 32;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64", target_arch = "powerpc64")))]
 const ENTRY_GAP: usize = 16;
 
 /// What C calls crt0, "C runtime, part zero": the code that runs before
@@ -342,7 +582,15 @@ pub extern "C" fn __taaj_c_start(startup_handles: u64, argument: u64, entry_stac
     // First: the main thread's record and thread pointer, which errno
     // and the locks need (threads.rs).
     threads::init();
+    // The heap's lock a part where no signal handler runs (signal-safe-1),
+    // now that `current` works - before any handler can be installed.
+    threads::hold_handlers_in_heap();
     taaj::set_startup(startup_handles, argument);
+    // A write to the terminal, or a change of its settings, asks first
+    // whether a job in the background may (K45's SIGTTOU) - unless this
+    // program ignores or blocks SIGTTOU, which only libc knows; and a
+    // handler run while it was stopped ends the wait (k45-2).
+    taaj::set_terminal_hooks(terminal::sigttou_unasked, terminal::handlers_run);
     // Then the stack protector's guard (stack.rs, K26), before any of
     // C's functions - the program's or libc's own - is running.
     stack::init();

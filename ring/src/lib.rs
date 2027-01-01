@@ -142,6 +142,59 @@ impl Shared {
     }
 }
 
+/// A record where it lies in a ring (`Consumer::next_in_place`): bytes
+/// the other side may still write, so only ever copied out - through a
+/// raw pointer, never made a reference.
+#[derive(Clone, Copy)]
+pub struct Record<'a> {
+    at: *const u8,
+    length: usize,
+    _ring: core::marker::PhantomData<&'a Consumer>,
+}
+
+impl Record<'_> {
+    pub fn len(&self) -> usize {
+        self.length
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    /// The record from byte `from` on (empty past its end).
+    pub fn after(&self, from: usize) -> Self {
+        let from = from.min(self.length);
+        // SAFETY: at most to its end - inside the record.
+        Record { at: unsafe { self.at.add(from) }, length: self.length - from, _ring: core::marker::PhantomData }
+    }
+
+    /// Its bytes from `from`, as many as `into` holds or it has: how many.
+    pub fn copy_to(&self, from: usize, into: &mut [u8]) -> usize {
+        let count = into.len().min(self.length.saturating_sub(from));
+        // SAFETY: `count` bytes from `from`, inside the record (above),
+        // into memory of this side's own.
+        unsafe { self.copy_to_raw(from, into.as_mut_ptr(), count) };
+        count
+    }
+
+    /// Its bytes from `from`, `count` of them at most (cut at its end),
+    /// to `to`.
+    ///
+    /// # Safety
+    /// `to` is valid for `count` bytes of writes and is not the ring.
+    pub unsafe fn copy_to_raw(&self, from: usize, to: *mut u8, count: usize) {
+        let count = count.min(self.length.saturating_sub(from));
+        if count > 0 {
+            // SAFETY: inside the record (`count` cut above), which lies
+            // in the ring's data, checked by `next_in_place`; `to` is the
+            // caller's (this function's contract). Copied as bytes: what a
+            // writing producer leaves is garbage, never undefined
+            // behaviour of a reference.
+            unsafe { core::ptr::copy_nonoverlapping(self.at.add(from), to, count) };
+        }
+    }
+}
+
 /// The side that writes records.
 pub struct Producer {
     shared: Shared,
@@ -250,6 +303,13 @@ impl Producer {
         let asleep = self.shared.word(ASLEEP);
         asleep.load(Ordering::Relaxed) != 0 && asleep.swap(0, Ordering::AcqRel) != 0
     }
+
+    /// The consumer's sleep flag (K251, k251-rings-1): the word a waker
+    /// wakes with a shared futex after `wake_needed` said so, where the
+    /// doorbell is a futex rather than a message.
+    pub fn asleep_word(&self) -> &AtomicU32 {
+        self.shared.word(ASLEEP)
+    }
 }
 
 /// The side that reads records.
@@ -280,6 +340,25 @@ impl Consumer {
     /// The next record, copied to the start of `into`: its tag and its
     /// length. None if there is none now.
     pub fn next(&mut self, into: &mut [u8]) -> Result<Option<(u32, usize)>, Error> {
+        let most = into.len();
+        self.next_in_place(most, |tag, record| {
+            record.copy_to(0, &mut into[..record.len()]);
+            (tag, record.len())
+        })
+    }
+
+    /// The next record where it lies in the ring, to `look` with its tag
+    /// - for a consumer that copies it on anyway (K228 step 2, a frame
+    /// straight into a card's buffers), one copy fewer than `next`. At
+    /// most `most` bytes: a longer record is skipped (TooLong). None if
+    /// there is none now. Its bytes are the other side's memory, which a
+    /// wrong producer can change at any time: so `look` gets a `Record`,
+    /// never a `&[u8]` (a reference would promise Rust that nobody writes
+    /// them - k228-rest-1's review), and can only copy its bytes out, then
+    /// check what it acts on in its copy. (Where the record is, and how
+    /// long, are checked here first, as for `next`.) The room is given
+    /// back once `look` returns.
+    pub fn next_in_place<R>(&mut self, most: usize, look: impl FnOnce(u32, Record<'_>) -> R) -> Result<Option<R>, Error> {
         let capacity = self.shared.capacity();
         loop {
             let head = self.shared.word(HEAD).load(Ordering::Acquire);
@@ -304,15 +383,19 @@ impl Consumer {
             if length > record_max(capacity) || padded(length) > unread || padded(length) > to_end {
                 return Err(Error::Broken);
             }
-            if length > into.len() {
+            if length > most {
                 self.advance(padded(length));
                 return Err(Error::TooLong);
             }
             // SAFETY: at + 8 + length <= capacity (checked above): inside
-            // the data, and before head - written, and published.
-            unsafe { core::ptr::copy_nonoverlapping(self.shared.data().add(at + RECORD), into.as_mut_ptr(), length) };
+            // the data, and before head - written, and published; this
+            // side does not write it, and the producer does not until the
+            // room is given back (below, after `look`). A producer that
+            // breaks that changes only what `look` copies (its contract).
+            let record = Record { at: unsafe { self.shared.data().add(at + RECORD) }, length, _ring: core::marker::PhantomData };
+            let looked = look(tag, record);
             self.advance(padded(length));
-            return Ok(Some((tag, length)));
+            return Ok(Some(looked));
         }
     }
 
@@ -338,6 +421,14 @@ impl Consumer {
         true
     }
 
+    /// The word this side sleeps on (K251, k251-rings-1): 1 while
+    /// `sleep` said to wait, set to 0 by the producer that rings - a
+    /// shared futex's wait on it, for 1, ends at that ring and never
+    /// misses it (the producer clears it before it wakes).
+    pub fn asleep_word(&self) -> &AtomicU32 {
+        self.shared.word(ASLEEP)
+    }
+
     /// Woken, or done waiting: producers need not ring.
     pub fn awake(&self) {
         self.shared.word(ASLEEP).store(0, Ordering::Relaxed);
@@ -352,6 +443,24 @@ impl Consumer {
         fence(Ordering::SeqCst);
         let waiting = self.shared.word(WAITING);
         waiting.load(Ordering::Relaxed) != 0 && waiting.swap(0, Ordering::AcqRel) != 0
+    }
+
+    /// As `room_needed`, but only once at most half the ring is held
+    /// (net-fast-2): Linux's rule for a writer waiting on a socket
+    /// (`sock_writeable`: woken once half its buffer is free). Told
+    /// after every record read, a producer waiting on a full ring of
+    /// records of a quarter of it was woken for each one, wrote one and
+    /// waited again: two wakes a record. Not missed: a consumer that
+    /// reads on empties the ring, and the read that leaves half or less
+    /// tells; one that reads nothing more holds the producer as a full
+    /// ring would. (A position past the producer's - a broken ring -
+    /// counts as full: nothing told for it.)
+    pub fn room_needed_half(&self) -> bool {
+        let held = self.shared.word(HEAD).load(Ordering::Acquire).wrapping_sub(self.tail) as usize;
+        if held > self.shared.capacity() / 2 {
+            return false;
+        }
+        self.room_needed()
     }
 }
 
@@ -462,6 +571,42 @@ mod tests {
     }
 
     #[test]
+    fn a_record_looked_at_in_place_is_the_one_written() {
+        let capacity = 1024;
+        let memory = Memory::new(capacity);
+        let (mut producer, mut consumer) = memory.pair(capacity);
+        for round in 0..300usize {
+            let length = round % (record_max(capacity) + 1);
+            let bytes: std::vec::Vec<u8> = (0..length).map(|n| (n * 7 + round) as u8).collect();
+            producer.push(round as u32, &[&bytes]).unwrap();
+            let seen = consumer
+                .next_in_place(record_max(capacity), |tag, record| {
+                    let mut bytes = std::vec![0u8; record.len()];
+                    assert_eq!(record.copy_to(0, &mut bytes), record.len());
+                    // A part, and past the end.
+                    let mut part = [0u8; 3];
+                    let got = record.after(1).copy_to(0, &mut part);
+                    assert_eq!(&part[..got], &bytes[1.min(bytes.len())..(1 + got).min(bytes.len())]);
+                    assert_eq!(record.after(record.len() + 5).len(), 0);
+                    // Empty only for a record of no bytes, and past its end
+                    // (k228-rest-1's `is_empty`, beside `len`).
+                    assert_eq!(record.is_empty(), length == 0, "round {round}");
+                    assert!(record.after(record.len()).is_empty());
+                    (tag, bytes)
+                })
+                .unwrap();
+            assert_eq!(seen, Some((round as u32, bytes)), "round {round}");
+            assert!(!consumer.pending());
+        }
+        // Longer than asked: skipped, the next one read.
+        producer.push(1, &[&[9u8; 40]]).unwrap();
+        producer.push(2, &[&[8u8; 4]]).unwrap();
+        assert_eq!(consumer.next_in_place(39, |_, _| ()), Err(Error::TooLong));
+        assert_eq!(consumer.next_in_place(39, |tag, record| (tag, record.len())), Ok(Some((2, 4))));
+        assert_eq!(consumer.next_in_place(39, |_, _| ()), Ok(None));
+    }
+
+    #[test]
     fn records_of_every_length_round_the_ring_many_times() {
         let capacity = 1024;
         let memory = Memory::new(capacity);
@@ -556,6 +701,25 @@ mod tests {
     }
 
     #[test]
+    fn both_sides_name_the_one_sleep_word_a_futex_waits_on() {
+        // K251's futex doorbell (round2-fixes-1: coverage): the word is
+        // the ring's own ASLEEP, the same on both sides - 1 while the
+        // consumer waits, 0 once the producer that rings has cleared it.
+        let memory = Memory::new(256);
+        let (mut producer, mut consumer) = memory.pair(256);
+        assert!(core::ptr::eq(producer.asleep_word(), consumer.asleep_word()));
+        assert!(core::ptr::eq(consumer.asleep_word(), memory.word(ASLEEP)));
+        assert_eq!(consumer.asleep_word().load(Ordering::Acquire), 0);
+        assert!(consumer.sleep());
+        assert_eq!(producer.asleep_word().load(Ordering::Acquire), 1, "the waiter's futex value");
+        producer.push(1, &[]).unwrap();
+        assert!(producer.wake_needed());
+        assert_eq!(consumer.asleep_word().load(Ordering::Acquire), 0, "cleared before the wake");
+        let mut into = [0u8; 8];
+        assert_eq!(consumer.next(&mut into), Ok(Some((1, 0))));
+    }
+
+    #[test]
     fn room_is_told_once_a_wait_and_only_when_waited_for() {
         let capacity = 256;
         let memory = Memory::new(capacity);
@@ -591,6 +755,62 @@ mod tests {
         assert_eq!(producer.fits(8), Err(Error::Broken));
         memory.word(TAIL).store(producer.head.wrapping_sub(12), Ordering::Release);
         assert_eq!(producer.fits(8), Err(Error::Broken));
+    }
+
+    #[test]
+    fn room_is_told_once_half_the_ring_is_free() {
+        let capacity = 256;
+        let memory = Memory::new(capacity);
+        let (mut producer, mut consumer) = memory.pair(capacity);
+        let mut into = [0u8; 128];
+        // Four records of 64 bytes fill it.
+        for n in 0..4 {
+            producer.push(n, &[&bytes_of(n, 56)]).unwrap();
+        }
+        assert_eq!(producer.push(9, &[&[0; 1]]), Err(Error::Full));
+        assert!(producer.wait_room());
+        // Three quarters held: not yet; the flag stays.
+        assert_eq!(consumer.next(&mut into), Ok(Some((0, 56))));
+        assert!(!consumer.room_needed_half());
+        // Half held: told, once.
+        assert_eq!(consumer.next(&mut into), Ok(Some((1, 56))));
+        assert!(consumer.room_needed_half());
+        assert_eq!(consumer.next(&mut into), Ok(Some((2, 56))));
+        assert!(!consumer.room_needed_half());
+        // Full again, waiting: the first read leaves three quarters,
+        // the second half - told then, and not again on the way to empty.
+        for n in 4..7 {
+            producer.push(n, &[&bytes_of(n, 56)]).unwrap();
+        }
+        assert_eq!(producer.push(9, &[&[0; 1]]), Err(Error::Full));
+        assert!(producer.wait_room());
+        consumer.next(&mut into).unwrap();
+        assert!(!consumer.room_needed_half());
+        consumer.next(&mut into).unwrap();
+        assert!(consumer.room_needed_half());
+        for _ in 0..2 {
+            consumer.next(&mut into).unwrap();
+            assert!(!consumer.room_needed_half());
+        }
+        assert!(!consumer.pending());
+        // A wait for a record of half the ring, three quarters held:
+        // told by the read that leaves half, when it fits.
+        for n in 7..10 {
+            producer.push(n, &[&bytes_of(n, 56)]).unwrap();
+        }
+        assert_eq!(producer.push(9, &[&[0; record_max(256)]]), Err(Error::Full));
+        assert!(producer.wait_room());
+        consumer.next(&mut into).unwrap();
+        assert!(consumer.room_needed_half());
+        assert_eq!(producer.push(10, &[&[0; record_max(256)]]), Ok(()));
+        // Nobody waits: nothing told, however empty.
+        assert!(!consumer.room_needed_half());
+        // A producer's position wrong (past the ring): held counts as
+        // more than half, nothing told, the flag kept.
+        memory.word(HEAD).store(consumer.tail.wrapping_add(capacity as u32 * 2), Ordering::Release);
+        memory.word(WAITING).store(1, Ordering::Release);
+        assert!(!consumer.room_needed_half());
+        assert_eq!(memory.word(WAITING).load(Ordering::Relaxed), 1);
     }
 
     /// Both doorbells at once, as a stream's ring has them (K210): the
@@ -640,8 +860,16 @@ mod tests {
                     assert_eq!(tag, read);
                     assert_eq!(&into[..length], &bytes_of(read, (read as usize * 29) % 400)[..]);
                     read += 1;
+                    // A send that finds the producer gone is not lost: a
+                    // wait_room that took its flag back (TAIL had moved)
+                    // still lets room_needed see it set, so the last
+                    // doorbell can come after the producer's last push
+                    // and its end, the door dropped with it. Seen once in
+                    // stack-night-5's kernel64-test (SendError here);
+                    // a lost doorbell still fails, by the producer's
+                    // recv_timeout.
                     if consumer.room_needed() {
-                        room_bell.send(()).unwrap();
+                        let _ = room_bell.send(());
                     }
                 }
                 None => {

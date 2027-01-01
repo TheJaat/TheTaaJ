@@ -8,10 +8,13 @@
 //!     Argon2id salt and its cost, how many pages, the machine's frames,
 //!     and a tag over all of it (sealed with nothing to encrypt, the
 //!     header as associated data);
-//!   - in the same page, sealed (version 2, power-4): the kernel's six
+//!   - in the same page, sealed (version 2, power-4): the kernel's
 //!     resume words - where it goes on from, its page tables, its
-//!     text's hash, the clock (kernel64::hibernate's `Resume`). They
-//!     say where the kernel is in memory, which the disk should not;
+//!     text's hash, the clock, and (k245-smp-1) its CPUs' count and
+//!     APIC ids (kernel64::hibernate's `Resume`; eight words since
+//!     then, six before: an older image's fail their seal and it is not
+//!     resumed). They say where the kernel is in memory, which the disk
+//!     should not;
 //!   - one record a page: its frame's number (8 bytes), the page sealed
 //!     (ChaCha20-Poly1305: encrypted, `PAGE` bytes), its tag (16).
 //!
@@ -41,14 +44,30 @@
 //! the count - a record moved, swapped, taken from another image or cut
 //! off fails its check.
 
+//!
+//! Versions 5, 6 and 7 (keyd-lock-1, MaK-WSL's salt2, mail 609): 2, 3
+//! and 4 with a second salt. Each image draws a fresh random `salt2`,
+//! kept in the header's page after the resume words' tag (`SALT2_AT`)
+//! and covered by the header's tag and the resume words' seal; the
+//! image's key is HKDF-SHA256(K, salt2, "taaj hibernate image v<N>"),
+//! K being what versions 2 to 4 sealed with directly (the passphrase's
+//! Argon2id, keyd's key). No two images share a key then - a retry, a
+//! second image under one key keyd kept at a screen lock, an image made
+//! again after a resume - so a record's nonce, its place, is never used
+//! twice under one key. Images of versions 2 to 4 are not resumed
+//! (`old_version` says what they are).
+
 /// The page size images are made with (x86: the only snapshots).
 pub const PAGE: usize = 4096;
 pub const MAGIC: [u8; 8] = *b"TAAJHIBR";
-pub const VERSION: u32 = 2;
-/// A keyring image's version (hibernate-key-1).
-pub const VERSION_KEYRING: u32 = 3;
-/// A user's ring's image (k245-user-1).
-pub const VERSION_USER: u32 = 4;
+/// A passphrase's image (version 2 before salt2).
+pub const VERSION: u32 = 5;
+/// A keyring image's version (hibernate-key-1; 3 before salt2).
+pub const VERSION_KEYRING: u32 = 6;
+/// A user's ring's image (k245-user-1; 4 before salt2).
+pub const VERSION_USER: u32 = 7;
+/// The versions before salt2: not resumed (`old_version`).
+pub const OLD_VERSIONS: [u32; 3] = [2, 3, 4];
 /// keyd's HKDF label for the hibernate key: HKDF's info is this, then
 /// the image's salt.
 pub const LABEL: &[u8] = b"taaj hibernate v1";
@@ -80,9 +99,17 @@ impl Source {
         self != Source::Passphrase
     }
 }
+/// An older version's image (before salt2), for the message that says
+/// why it is not resumed: None if it is no such image.
+pub fn old_version(bytes: &[u8]) -> Option<u32> {
+    let b = bytes.get(..HEADER_USED)?;
+    let version = u32::from_le_bytes(b[8..12].try_into().unwrap());
+    (b[..8] == MAGIC && OLD_VERSIONS.contains(&version)).then_some(version)
+}
+
 /// The kernel's resume words in the header (kernel64::hibernate's
-/// header words 6 to 11).
-pub const RESUME_WORDS: usize = 6;
+/// header words 6 to 13; 6 to 11 before k245-smp-1 added the CPUs').
+pub const RESUME_WORDS: usize = 8;
 /// Where they are, sealed, and their tag after them.
 const RESUME_AT: usize = HEADER_USED + TAG;
 const RESUME_BYTES: usize = RESUME_WORDS * 8;
@@ -90,6 +117,8 @@ const RESUME_BYTES: usize = RESUME_WORDS * 8;
 /// meaningful.
 pub const HEADER: usize = PAGE;
 const HEADER_USED: usize = 64;
+/// salt2's place in the header's page, after the resume words' tag.
+const SALT2_AT: usize = RESUME_AT + RESUME_BYTES + TAG;
 pub const TAG: usize = 16;
 /// A record's bytes.
 pub const RECORD: usize = 8 + PAGE + TAG;
@@ -106,6 +135,9 @@ pub struct Header {
     /// Where its key comes from (hibernate-key-1): Keyring has no
     /// Argon2id cost (`memory_kib`, `passes` 0).
     pub source: Source,
+    /// This image's own salt for its key (keyd-lock-1, MaK's salt2):
+    /// the image's key is HKDF-SHA256(K, salt2) - `image_info`.
+    pub salt2: [u8; 16],
 }
 
 /// What seals and opens (ChaCha20-Poly1305, keyed, in the program;
@@ -144,12 +176,7 @@ impl Header {
     fn body(&self) -> [u8; HEADER_USED] {
         let mut b = [0u8; HEADER_USED];
         b[..8].copy_from_slice(&MAGIC);
-        let version = match self.source {
-            Source::Passphrase => VERSION,
-            Source::Keyring => VERSION_KEYRING,
-            Source::User(_) => VERSION_USER,
-        };
-        b[8..12].copy_from_slice(&version.to_le_bytes());
+        b[8..12].copy_from_slice(&self.version().to_le_bytes());
         b[12..28].copy_from_slice(&self.salt);
         b[28..32].copy_from_slice(&self.memory_kib.to_le_bytes());
         b[32..36].copy_from_slice(&self.passes.to_le_bytes());
@@ -165,16 +192,33 @@ impl Header {
         b
     }
 
-    /// What the header's tag and the resume words' cover: the body, and
-    /// for a keyring image the label too.
-    fn covered(&self) -> ([u8; HEADER_USED + LABEL.len()], usize) {
-        let mut a = [0u8; HEADER_USED + LABEL.len()];
+    /// What the header's tag and the resume words' cover: the body,
+    /// salt2, and for a keyring image the label too.
+    fn covered(&self) -> ([u8; HEADER_USED + 16 + LABEL.len()], usize) {
+        let mut a = [0u8; HEADER_USED + 16 + LABEL.len()];
         a[..HEADER_USED].copy_from_slice(&self.body());
+        a[HEADER_USED..HEADER_USED + 16].copy_from_slice(&self.salt2);
         if self.source.from_keyring() {
-            a[HEADER_USED..].copy_from_slice(LABEL);
+            a[HEADER_USED + 16..].copy_from_slice(LABEL);
             (a, a.len())
         } else {
-            (a, HEADER_USED)
+            (a, HEADER_USED + 16)
+        }
+    }
+
+    /// HKDF's info for this image's key: "taaj hibernate image v" and
+    /// its version's digit.
+    pub fn image_info(&self) -> [u8; 23] {
+        let mut info = *b"taaj hibernate image v0";
+        info[22] = b'0' + self.version() as u8;
+        info
+    }
+
+    fn version(&self) -> u32 {
+        match self.source {
+            Source::Passphrase => VERSION,
+            Source::Keyring => VERSION_KEYRING,
+            Source::User(_) => VERSION_USER,
         }
     }
 
@@ -207,6 +251,7 @@ impl Header {
         let tag = sealer.seal(&RESUME_NONCE, body, &mut words);
         out[RESUME_AT..RESUME_AT + RESUME_BYTES].copy_from_slice(&words);
         out[RESUME_AT + RESUME_BYTES..RESUME_AT + RESUME_BYTES + TAG].copy_from_slice(&tag);
+        out[SALT2_AT..SALT2_AT + 16].copy_from_slice(&self.salt2);
         out
     }
 
@@ -226,22 +271,31 @@ impl Header {
         Some(out)
     }
 
+    /// Whose image it is, from the header's first HEADER_USED bytes
+    /// alone (its magic, version and source); None for anything else.
+    fn peek_source(bytes: &[u8]) -> Option<Source> {
+        let b = bytes.get(..HEADER_USED)?;
+        let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        if b[..8] != MAGIC {
+            return None;
+        }
+        Some(match (word(8), b[52], b[53]) {
+            (VERSION, _, _) => Source::Passphrase,
+            (VERSION_KEYRING, 2, LABEL_VERSION) => Source::Keyring,
+            (VERSION_USER, 3, LABEL_VERSION) => Source::User(word(54)),
+            _ => return None,
+        })
+    }
+
     /// What the header says, before its tag can be checked (the salt
     /// and cost are needed to make the key): None if it is not one.
     pub fn peek(bytes: &[u8]) -> Option<Header> {
         let b = bytes.get(..HEADER_USED)?;
         let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let long = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
-        let source = match (word(8), b[52], b[53]) {
-            (VERSION, _, _) => Source::Passphrase,
-            (VERSION_KEYRING, 2, LABEL_VERSION) => Source::Keyring,
-            (VERSION_USER, 3, LABEL_VERSION) => Source::User(word(54)),
-            _ => return None,
-        };
-        if b[..8] != MAGIC {
-            return None;
-        }
-        Some(Header { salt: b[12..28].try_into().unwrap(), memory_kib: word(28), passes: word(32), count: long(36), frames: long(44), source })
+        let source = Self::peek_source(b)?;
+        let salt2 = bytes.get(SALT2_AT..SALT2_AT + 16)?.try_into().unwrap();
+        Some(Header { salt: b[12..28].try_into().unwrap(), memory_kib: word(28), passes: word(32), count: long(36), frames: long(44), source, salt2 })
     }
 
     /// Its tag checked with the key made from it: a wrong passphrase,
@@ -255,6 +309,53 @@ impl Header {
     /// The file's whole length.
     pub fn file_bytes(&self) -> u64 {
         HEADER as u64 + self.count * RECORD as u64
+    }
+}
+
+/// Whose log-in an image waits for (K245, k220-k245-1): the user whose
+/// own ring sealed it (version 4), from the file's first bytes - for the
+/// log-in's screen to say so. None for an image that is not a user's (a
+/// passphrase's, the system ring's) and for bytes that are no image.
+/// What the header says is not checked here (no key is at hand): it is
+/// only told, and only the ring it names can open the image.
+pub fn waits_for(first: &[u8]) -> Option<u32> {
+    // The source alone, from the header's first HEADER_USED bytes: never
+    // salt2, further in its page (keyd-lock-1), which a reader of the
+    // first bytes does not have (stack-night-2).
+    match Header::peek_source(first)? {
+        Source::User(user) => Some(user),
+        _ => None,
+    }
+}
+
+/// Where a resume that can never succeed puts the image (review of
+/// k220-k245-1): out of /var/hibernate - where it would hold every other
+/// user's hibernation off ("holds ann's session") and keep the log-in
+/// saying it is resumed at their log-in - but kept, for its owner.
+pub const FAILED: &str = "var/hibernate.failed";
+
+/// Why a resume did not happen, as far as what to do with the image
+/// goes: tried again at the next boot, or put aside for good (FAILED).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotResumed {
+    /// Nothing to resume: no image, or bytes that are none.
+    NoImage,
+    /// Not this run's to open: a passphrase's image at boot - left alone.
+    NotOurs,
+    /// Could go away: keyd not answering, the user not logged in yet, no
+    /// memory now, a read that failed, the other CPUs not stopping.
+    ForNow,
+    /// Never will: the key is not the image's or its header was changed,
+    /// its length is not its header's, a page fails its seal, its kernel
+    /// words fail their check, it was made with other CPUs, or the
+    /// kernel refused it (another kernel, other memory).
+    ForGood,
+}
+
+impl NotResumed {
+    /// Whether the image must leave /var/hibernate (to FAILED).
+    pub fn set_aside(self) -> bool {
+        self == NotResumed::ForGood
     }
 }
 
@@ -380,7 +481,7 @@ mod tests {
     }
 
     fn image_salted(key: u8, salt: [u8; 16], frames: &[u64]) -> (Header, Vec<u8>) {
-        let header = Header { salt, memory_kib: 8192, passes: 1, count: frames.len() as u64, frames: 1 << 16, source: Source::Passphrase };
+        let header = Header { salt, memory_kib: 8192, passes: 1, count: frames.len() as u64, frames: 1 << 16, source: Source::Passphrase, salt2: [6; 16] };
         let mut file = header.encode(&Toy(key)).to_vec();
         for (i, &f) in frames.iter().enumerate() {
             let page = [f as u8; PAGE];
@@ -526,8 +627,8 @@ mod tests {
     #[test]
     fn a_users_image_names_them_and_opens_only_with_their_ring() {
         // k245-user-1: version 4, user 1001's ring.
-        let header = Header { salt: [4; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source: Source::User(1001) };
-        let words = [1, 2, 3, 4, 5, 6];
+        let header = Header { salt: [4; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source: Source::User(1001), salt2: [6; 16] };
+        let words = [1, 2, 3, 4, 5, 6, 7, 8];
         let bytes = header.encode_resume(&Toy(7), &words);
         assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), VERSION_USER);
         assert_eq!((bytes[52], bytes[53]), (3, LABEL_VERSION));
@@ -551,7 +652,7 @@ mod tests {
         assert!(!as_other.verify(&theirs, &Toy(7)) && as_other.resume(&theirs, &Toy(7)).is_none());
         // Made to say "the system ring" (version 3, byte 2): its tag fails.
         let mut system = bytes;
-        system[8] = 3;
+        system[8] = VERSION_KEYRING as u8;
         system[52] = 2;
         let as_system = Header::peek(&system).unwrap();
         assert_eq!(as_system.source, Source::Keyring);
@@ -572,8 +673,8 @@ mod tests {
 
     #[test]
     fn a_keyring_image_says_so_and_is_never_opened_with_a_passphrase() {
-        let header = Header { salt: [3; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source: Source::Keyring };
-        let words = [9, 8, 7, 6, 5, 4];
+        let header = Header { salt: [3; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source: Source::Keyring, salt2: [6; 16] };
+        let words = [9, 8, 7, 6, 5, 4, 3, 2];
         let bytes = header.encode_resume(&Toy(5), &words);
         assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), VERSION_KEYRING);
         assert_eq!((bytes[52], bytes[53]), (2, LABEL_VERSION));
@@ -587,7 +688,7 @@ mod tests {
         let mut down = bytes;
         down[52] = 1;
         assert_eq!(Header::peek(&down), None);
-        down[8] = 2;
+        down[8] = VERSION as u8;
         let as_v2 = Header::peek(&down).unwrap();
         assert_eq!(as_v2.source, Source::Passphrase);
         assert!(!as_v2.verify(&down, &Toy(5)), "the tag covered the source and the label");
@@ -604,7 +705,7 @@ mod tests {
     #[test]
     fn the_resume_words_are_sealed_in_the_header() {
         let (header, _) = image(7, &[300, 301]);
-        let words = [1, 2, 3, u64::MAX, 5, 6];
+        let words = [1, 2, 3, u64::MAX, 5, 6, 2, 8];
         let bytes = header.encode_resume(&Toy(7), &words);
         assert_eq!(header.resume(&bytes, &Toy(7)), Some(words));
         assert_eq!(header.resume(&bytes, &Toy(8)), None, "another key");
@@ -618,9 +719,77 @@ mod tests {
         assert_ne!(RESUME_NONCE, nonce(u64::MAX));
     }
 
+    /// keyd-lock-1's third review (MaK's salt2, mail 609): each image
+    /// has its own salt2 in its header, covered by the tag and the resume
+    /// words' seal; the version says so (5, 6, 7), and an image of the
+    /// versions before (2, 3, 4) is not read - only said to be one.
+    #[test]
+    fn an_image_carries_its_own_salt2_and_older_images_are_refused() {
+        for (source, version) in [(Source::Passphrase, VERSION), (Source::Keyring, VERSION_KEYRING), (Source::User(1001), VERSION_USER)] {
+            let header = Header { salt: [3; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source, salt2: [0x5c; 16] };
+            let words = [1, 2, 3, 4, 5, 6, 7, 8];
+            let bytes = header.encode_resume(&Toy(5), &words);
+            assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), version);
+            assert!(version >= 5, "{source:?}: the salt2 versions are new ones");
+            assert_eq!(&bytes[SALT2_AT..SALT2_AT + 16], &[0x5c; 16]);
+            let read = Header::peek(&bytes).unwrap();
+            assert_eq!(read.salt2, [0x5c; 16]);
+            assert!(read.verify(&bytes, &Toy(5)) && read.resume(&bytes, &Toy(5)) == Some(words));
+            assert_eq!(&read.image_info()[..], alloc_info(version).as_slice());
+            assert_eq!(old_version(&bytes), None, "a current image is not an old one");
+            // salt2 changed: its tag and the resume words fail.
+            let mut changed = bytes;
+            changed[SALT2_AT] ^= 1;
+            let as_changed = Header::peek(&changed).unwrap();
+            assert!(!as_changed.verify(&changed, &Toy(5)) && as_changed.resume(&changed, &Toy(5)).is_none());
+            // Made to say an older version: not read, said to be old.
+            let mut old = bytes;
+            old[8..12].copy_from_slice(&(version - 3).to_le_bytes());
+            assert_eq!(Header::peek(&old), None);
+            assert_eq!(old_version(&old), Some(version - 3));
+        }
+        assert_eq!(old_version(&[0; HEADER]), None, "zeros (an image being written) are no old image");
+        assert_eq!(old_version(b"TAAJHIBR"), None, "too short");
+    }
+
+    fn alloc_info(version: u32) -> Vec<u8> {
+        let mut info = b"taaj hibernate image v".to_vec();
+        info.push(b'0' + version as u8);
+        info
+    }
+
+    #[test]
+    fn the_log_in_is_told_whose_image_waits() {
+        let header = Header { salt: [3; 16], memory_kib: 0, passes: 0, count: 1, frames: 1000, source: Source::User(1000), salt2: [4; 16] };
+        let bytes = header.encode(&Toy(2));
+        assert_eq!(waits_for(&bytes), Some(1000));
+        assert_eq!(waits_for(&bytes[..HEADER_USED]), Some(1000), "the header's first bytes are enough");
+        assert_eq!(waits_for(&bytes[..HEADER_USED - 1]), None, "cut short");
+        assert_eq!(waits_for(&Header { source: Source::User(1001), ..header }.encode(&Toy(2))), Some(1001));
+        assert_eq!(waits_for(&Header { source: Source::Keyring, ..header }.encode(&Toy(2))), None, "the system ring's");
+        assert_eq!(waits_for(&Header { source: Source::Passphrase, ..header }.encode(&Toy(2))), None, "a passphrase's");
+        let mut other = bytes;
+        other[0] ^= 1;
+        assert_eq!(waits_for(&other), None, "not an image");
+        assert_eq!(waits_for(&[]), None);
+    }
+
+    /// review of k220-k245-1, bug 5: only a resume that can never work
+    /// takes the image out of /var/hibernate, where `waits_for` would
+    /// otherwise keep naming its user to every other one.
+    #[test]
+    fn only_a_resume_that_never_can_puts_the_image_aside() {
+        assert!(NotResumed::ForGood.set_aside());
+        for kept in [NotResumed::NoImage, NotResumed::NotOurs, NotResumed::ForNow] {
+            assert!(!kept.set_aside(), "{kept:?}");
+        }
+        assert_ne!(FAILED, "var/hibernate");
+        assert!(FAILED.starts_with("var/hibernate."), "beside the image, on the same volume: a rename");
+    }
+
     #[test]
     fn frames_must_be_in_order_and_in_the_machine() {
-        let header = Header { salt: [0; 16], memory_kib: 8, passes: 1, count: 2, frames: 1000, source: Source::Passphrase };
+        let header = Header { salt: [0; 16], memory_kib: 8, passes: 1, count: 2, frames: 1000, source: Source::Passphrase, salt2: [6; 16] };
         let mut r = [0u8; RECORD];
         seal_record(&header, 1, 500, &[0; PAGE], &Toy(1), &mut r);
         assert_eq!(open_record(1, &header, &mut r.clone(), &Toy(1), Some(500)), Err(Bad::Frame));

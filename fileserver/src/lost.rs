@@ -61,6 +61,9 @@ impl<F: FnMut() -> bool> Store for LostStore<F> {
     fn symlink(&mut self, _: &str, _: &[u8]) -> Result<(), Status> {
         Err(self.refused)
     }
+    fn make_socket(&mut self, _: &str, _: u16) -> Result<(), Status> {
+        Err(self.refused)
+    }
     fn read_link(&mut self, _: &str) -> Result<alloc::vec::Vec<u8>, Status> {
         Err(self.refused)
     }
@@ -160,7 +163,9 @@ mod tests {
         let mut without = Nodes::new(&mut lost);
         let node = without.restore(&mut lost, &described).expect("kept");
         let again = without.describe(node).expect("described");
-        assert_eq!(again, described);
+        // The same, and now with its client (unix-named-2's second review:
+        // a record from before kept none; it was given the first).
+        assert_eq!(again, [&[Kind::File as u8, 0, 1, 4][..], &2u64.to_le_bytes(), b"log"].concat());
         assert!(Nodes::new(&mut files).restore(&mut files, &again).is_some());
         files.remove("log").unwrap();
         assert!(Nodes::new(&mut files).restore(&mut files, &again).is_none());

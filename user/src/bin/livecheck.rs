@@ -1,7 +1,9 @@
 //! livecheck: live queries, checked through the file service (TheTaaJ
 //! J113) - what a query that stays open says as files start and stop
 //! matching it: values changed, files renamed, moved in and out of its
-//! directory and removed; what it does not say; what it says when it is
+//! directory and removed; a change made through a hard link's name
+//! outside its directory, and a rename told as a move when it asks for
+//! moves (live-links-1); what it does not say; what it says when it is
 //! not read fast enough, and when it cannot be answered any more.
 //!
 //!   with files livecheck
@@ -126,6 +128,35 @@ fn run(files: &Files) -> Result<usize, String> {
     c.hears(&root, entered("lcheck/n"))?;
     c.hears(&root, LiveEvent::Current)?;
     drop(root);
+
+    // A file with a name in it and one outside (live-links-1): a change
+    // through the outside name is told by the name in it.
+    c.ok("writing lout/h", c.files.write("lout/h", b"h"))?;
+    c.rate("lout/h", 1)?;
+    c.ok("linking lout/h in", c.files.link("lout/h", "lcheck/h"))?;
+    c.quiet(&live, "a second name, not matching")?;
+    c.rate("lout/h", 5)?;
+    c.hears(&live, entered("h"))?;
+    c.rate("lout/h", 2)?;
+    c.hears(&live, left("h"))?;
+    c.ok("removing lcheck/h", c.files.remove("lcheck/h"))?;
+    c.quiet(&live, "a name that did not match removed")?;
+    c.ok("removing lout/h", c.files.remove("lout/h"))?;
+
+    // Asked for moves (live-links-1): a rename in it is one Moved; the
+    // query that did not ask hears Left and Entered as before.
+    let moving = c.ok("asking lcheck live, with moves", c.files.live_query_moves("lcheck", "rating > 3"))?;
+    c.hears(&moving, entered("n"))?;
+    c.hears(&moving, LiveEvent::Current)?;
+    c.ok("moving n down", c.files.rename("lcheck/n", "lcheck/sub/n"))?;
+    c.hears(&moving, LiveEvent::Moved("n".to_string(), "sub/n".to_string()))?;
+    c.hears(&live, left("n"))?;
+    c.hears(&live, entered("sub/n"))?;
+    c.ok("moving n back", c.files.rename("lcheck/sub/n", "lcheck/n"))?;
+    c.hears(&moving, LiveEvent::Moved("sub/n".to_string(), "n".to_string()))?;
+    c.hears(&live, left("sub/n"))?;
+    c.hears(&live, entered("n"))?;
+    drop(moving);
 
     // Refused as a query is - and on a file.
     c.refused("lcheck", "rating >", Status::BadQuery)?;

@@ -25,6 +25,23 @@ pub const CLASSES: usize = 5;
 
 pub const MESSAGE_BYTES: usize = 4 + 1 + 4 + CLASSES;
 
+/// Where the policy's channel is among a program's startup handles - the
+/// place of its `grant` line in the program's service file, counted
+/// from 0. The bus driver's: `usb$n.power.rx` in usb.service, the same
+/// for each controller's usb (k83-usb-two-1; one file of places since
+/// K76 step 2). The test below reads the files, so a grant added before
+/// them cannot move them unseen (TheJat-WSL's ask, mail 271).
+pub const BUS_HANDLE: u64 = 7;
+/// power's first: `usb.power.tx`, the first controller's bus, in
+/// power.service - then one per controller (`each usb 1`), up to
+/// usb::class::controllers::MOST (`power_handle`).
+pub const POWER_HANDLE_FIRST: u64 = 4;
+
+/// power's handle to controller `number`'s bus (from 0).
+pub const fn power_handle(number: usize) -> u64 {
+    POWER_HANDLE_FIRST + number as u64
+}
+
 /// Linux's default (`usbcore.autosuspend=2`): 2 s idle.
 pub const IDLE_MS_DEFAULT: u32 = 2000;
 /// Shorter is never asked for: a device suspended and woken every few
@@ -47,6 +64,17 @@ impl Policy {
         let mut allow = [false; CLASSES];
         allow[UNCLAIMED] = true;
         Policy { idle_ms: IDLE_MS_DEFAULT, allow }
+    }
+
+    /// A power profile's policy (device-idle-3): step 1's classes after
+    /// the profile's `usb_idle_ms`, or nothing suspended when it is 0
+    /// (performance). Devices already suspended stay so - nobody drives
+    /// them - until one is claimed, as under `OFF`.
+    pub fn for_profile(profile: &crate::power::Profile) -> Policy {
+        match profile.usb_idle_ms {
+            0 => Policy::OFF,
+            idle_ms => Policy { idle_ms: idle_ms.max(IDLE_MS_MIN), ..Policy::step1() },
+        }
     }
 
     pub fn encode(&self) -> [u8; MESSAGE_BYTES] {
@@ -91,6 +119,37 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
+
+    /// The place of `grant NAME` among `program`'s service file's grant
+    /// lines - after checking that none before it ends in `if` or
+    /// `unless` (servicefile: such a line counts only on some machines,
+    /// and would move every handle after it on the others).
+    fn grant_place(program: &str, place: usize, name: &str) -> u64 {
+        let grants = crate::grant_lines(program, place);
+        let position = grants
+            .iter()
+            .position(|line| line.split_whitespace().nth(1) == Some(name))
+            .unwrap_or_else(|| panic!("{program}.service has no grant {name}"));
+        for line in &grants[..position] {
+            let words: std::vec::Vec<&str> = line.split_whitespace().collect();
+            assert!(!words.contains(&"if") && !words.contains(&"unless"), "{program}.service: \"{line}\" counts only on some machines, before grant {name}");
+        }
+        position as u64
+    }
+
+    #[test]
+    fn the_service_files_put_the_channels_where_the_programs_read_them() {
+        // Each controller's usb, and power's channel to each (K76 step 2:
+        // as many as the device table drives).
+        let most = crate::Kind::Usb.most();
+        assert!(most >= 3, "the table drives more than two controllers");
+        for number in 0..most {
+            let suffix = if number == 0 { std::string::String::new() } else { std::format!("{}", number + 1) };
+            assert_eq!(grant_place("usb", number + 1, &std::format!("usb{suffix}.power.rx")), BUS_HANDLE);
+            assert_eq!(grant_place("power", 1, &std::format!("usb{suffix}.power.tx")), power_handle(number));
+        }
+    }
 
     #[test]
     fn the_policy_travels_and_is_checked() {

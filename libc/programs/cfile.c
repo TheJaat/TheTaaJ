@@ -15,9 +15,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 /* One descriptor, to its end, to standard output. */
@@ -99,7 +101,13 @@ static int check_files(void)
     FAILS(read(99, room, 1), EBADF, "reading a descriptor that is not one");
     FAILS(write(-1, room, 1), EBADF, "writing a descriptor that is not one");
     FAILS(close(99), EBADF, "closing a descriptor that is not one");
-    FAILS(open("/", O_RDONLY), EISDIR, "opening a directory");
+    /* A directory opens to read (open-dir-1), as on Linux; reading it
+     * is EISDIR. Opening one to write still is. */
+    int directory = open("/", O_RDONLY);
+    errno = 0;
+    check(directory >= 0 && read(directory, room, 1) == -1 && errno == EISDIR, "opening a directory to read; reading it");
+    if (directory >= 0)
+        close(directory);
     FAILS(open(SCRATCH, 3), EINVAL, "opening for neither reading nor writing");
 
     /* Making a file, and writing it. */
@@ -186,12 +194,18 @@ static int check_files(void)
     free(sent);
     free(back);
 
-    /* Only so many at once - and a failure costs none of them. */
-    int opened[40];
+    /* Only so many at once - and a failure costs none of them. 256
+     * (open-max-1; 32 before, and cargo running four rustc at once met
+     * it), as sysconf and getrlimit say. */
+    long most = sysconf(_SC_OPEN_MAX);
+    struct rlimit files;
+    check(most == 256 && getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur == 256 && files.rlim_max == 256,
+          "256 descriptors, as sysconf and getrlimit say");
+    static int opened[300];
     int held = 0;
-    while (held < 40 && (opened[held] = open(SCRATCH, O_RDONLY)) >= 0)
+    while (held < 300 && (opened[held] = open(SCRATCH, O_RDONLY)) >= 0)
         held++;
-    check(held == 29 && errno == EMFILE, "32 descriptors at most, the three standard ones among them");
+    check(held == most - 3 && errno == EMFILE, "256 descriptors at most, the three standard ones among them");
     while (held > 0)
         close(opened[--held]);
     in = open(SCRATCH, O_RDONLY);
@@ -208,7 +222,13 @@ static int check_files(void)
     close(out);
     unlink(SCRATCH);
     check(errno == 0, "a call that works does not touch errno");
+    /* More than there is: 1 TiB, or 3 GiB on i686 (K175), more than a
+     * 32-bit program's half of the memory. */
+#if SIZE_MAX > 0xffffffffu
     FAILS(malloc((size_t)1 << 40) == NULL ? -1 : 0, ENOMEM, "malloc says ENOMEM");
+#else
+    FAILS(malloc((size_t)3 << 30) == NULL ? -1 : 0, ENOMEM, "malloc says ENOMEM");
+#endif
     check(strcmp(strerror(ENOENT), "no such file or directory") == 0, "strerror");
 
     printf("files: %d checks", passed);

@@ -1,4 +1,10 @@
-# kernels: the system disk's kernels (K132): the disk, for its EFI
-# system partition only, and the files, to read a new kernel from.
-uses boot.disk
+# kernels: the system disk's kernels (K132): its EFI system partition,
+# through the efi service, its one writer (j67-taajfs-1; before, the
+# disk itself, "boot.disk"), and the files, to read a new kernel from.
+uses efi
 uses files from files.look
+# keyd's narrow channel (j102-reseal-1, j102-kernel-1, J102): once a new kernel is in
+# place, the keyring's TPM copy sealed for its first start too; and
+# `kernels good`'s and `kernels back`'s checks and settling (KernelUp,
+# KernelSettle, KernelBack, TpmForgetNext).
+uses keyring.kernels

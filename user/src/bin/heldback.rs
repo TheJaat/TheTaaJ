@@ -71,6 +71,41 @@ fn main() -> i64 {
         );
     }
     println!("heldback: mov ss; int3 with the trap flag - still here");
+
+    // With FSGSBASE (K252, AT_HWCAP2 bit 1) this program may set its GS
+    // base itself - to an address in the kernel's half too, which the
+    // kernel's debug entry once took for its own CPU block. The same
+    // `mov ss; syscall` with such a GS base: the entry must still see
+    // that the GS loaded is the program's (it compares with the block
+    // its GDT names), swap, and drop the exception.
+    if taaj::cpu_features(abi::cpu_features::HWCAP2).is_ok_and(|bits| bits & 2 != 0) {
+        const KERNEL_LOOKING: u64 = 0xffff_8000_0000_1000;
+        let back: u64;
+        // SAFETY: as above; GS's base is this program's, and nothing in
+        // it reads through GS; put back to 0 after.
+        unsafe {
+            asm!(
+                "wrgsbase {gs}",
+                "pushfq",
+                "or qword ptr [rsp], 0x100",
+                "popfq",
+                "mov ss, word ptr [{at}]",
+                "syscall",
+                "rdgsbase {gs}",
+                at = in(reg) at,
+                gs = inout(reg) KERNEL_LOOKING => back,
+                inlateout("rax") abi::call::YIELD => _,
+                out("rcx") _,
+                out("r11") _,
+            );
+            asm!("wrgsbase {}", in(reg) 0u64, options(nomem, nostack, preserves_flags));
+        }
+        if back != KERNEL_LOOKING {
+            println!("heldback: FAILED - the GS base came back {back:#x}, not {KERNEL_LOOKING:#x}");
+            return 1;
+        }
+        println!("heldback: mov ss; syscall with the trap flag and a GS base in the kernel's half - still here, the GS base kept");
+    }
     0
 }
 

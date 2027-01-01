@@ -33,7 +33,10 @@
 //!   memory manager and its list, the late image mapped and marked, a
 //!   program prepared or execed, groups, affinity - each with no handle,
 //!   with its own of the wrong kind and with made-up ones; its own image
-//!   and a composed object, asked for more than READ;
+//!   and a composed object, asked for more than READ; and those that
+//!   came after it (escape-newest-1's merge with main): the throttling
+//!   states, the CPU power policy, a pager attached, a group's weight,
+//!   a job's terminal, a signal queued with its info, the time page;
 //! - **random calls**: those that make no handles, with its handles,
 //!   made-up ones and kernel addresses among the arguments; after them
 //!   the handles it holds must still be only those it can explain.
@@ -144,12 +147,34 @@ const NOT_RANDOM_TOO: [u64; 6] = [call::FUTEX_WAIT_NS, call::OBJECT_WAIT_FOR_NS,
 /// PROCESS_EXEC would end the child if it ever worked. Each is tried
 /// on purpose in `newest`.
 const NOT_RANDOM_NEWEST: [u64; 6] = [call::PROCESS_IMAGE, call::SCHED_GROUP_CREATE, call::PROCESS_PREPARE, call::PROCESS_WAIT_EVENTS, call::CHANNEL_CALL_REPLY, call::PROCESS_EXEC];
+/// And those main added while escape-newest-1 waited (98 to 117), left
+/// out as `fuzz` leaves them out or for the reasons above: six may wait
+/// for ever (OBJECT_WAIT_UNLESS, CHANNEL_REPLY_RECEIVE, SIGNAL_TAKE,
+/// PORT_REPLY_RECEIVE, and the register forms CHANNEL_CALL_REGS and
+/// CHANNEL_REPLY_RECEIVE_REGS); SIGNAL_QUEUE to signal::SELF may end the
+/// child, as SIGNAL_SEND may; JOB_TERMINAL's CHECK on SELF may stop it
+/// with SIGTTOU; TIME_PAGE makes a handle the sweep would call an
+/// escape. SIGNAL_QUEUE, JOB_TERMINAL and TIME_PAGE are tried on purpose
+/// in `newest`; the rest of 98 to 117 are drawn.
+const NOT_RANDOM_SINCE: [u64; 9] = [
+    call::OBJECT_WAIT_UNLESS,
+    call::CHANNEL_REPLY_RECEIVE,
+    call::SIGNAL_TAKE,
+    call::PORT_REPLY_RECEIVE,
+    call::CHANNEL_CALL_REGS,
+    call::CHANNEL_REPLY_RECEIVE_REGS,
+    call::SIGNAL_QUEUE,
+    call::JOB_TERMINAL,
+    call::TIME_PAGE,
+];
 /// Call numbers the random rounds draw below: every call, and some that
 /// are not (the kernel must refuse an unknown number). It was 80 from
 /// escape-1 to escape-newest-1, while calls went on being added past it:
 /// 80 to 97 (IDLE_STATES to CHANNEL_CALL_REPLY) were never drawn, as in
-/// `fuzz` until call-reply-1. The check keeps it past abi's last call.
-const NUMBERS: u64 = 104;
+/// `fuzz` until call-reply-1. The check keeps it past abi's last call:
+/// 104 on escape-newest-1, 124 since its merge with main (call::LAST is
+/// TIME_PAGE, 117), as `fuzz`'s.
+const NUMBERS: u64 = 124;
 const _: () = assert!(NUMBERS > call::LAST + 4, "escape: NUMBERS must stay past the last call (abi::call::LAST)");
 
 fn main() -> i64 {
@@ -390,11 +415,23 @@ impl Child {
             self.refused("a program started", call::PROCESS_SPAWN, [h, out, 4, 0, 0, 0]);
             let request = [out, 4, 0, 0, 0];
             self.refused("a program started from memory", call::PROCESS_SPAWN_IMAGE, [h, self.memory, request.as_ptr() as u64, 0, 0, 0]);
+            // K280: the console is the log service's to take, with the
+            // ring's handle - no other handle, of any kind, takes it.
+            self.refused("the console taken", call::CONSOLE_HANDOVER, [h, abi::console_handover::TAKE, 0, 0, 0, 0]);
+            self.refused("the console said carried", call::CONSOLE_HANDOVER, [h, abi::console_handover::CARRIED, 0, 0, 0, 0]);
             if !self.known.contains(&h) || h == self.memory {
                 // (An interrupt's wait on a handle of another kind is
                 // WrongType at once; on a made-up one, InvalidHandle.)
                 self.refused("an interrupt waited for", call::INTERRUPT_WAIT, [h, 0, 0, 0, 0, 0]);
             }
+        }
+        // K280: memory of its own is not the ring - refused as no right
+        // (AccessDenied), not as a bad handle, so the check is the one
+        // that matters and not the handle's lookup.
+        self.probes += 1;
+        match call6(call::CONSOLE_HANDOVER, [self.memory, abi::console_handover::TAKE, 0, 0, 0, 0]) {
+            Err(Error::AccessDenied) => {}
+            other => self.escape(&format!("the console taken with memory of its own: {other:?}")),
         }
         // Scheduling: nothing above the ceiling it was given.
         let highest = abi::sched::level(abi::sched::HIGHEST);
@@ -459,6 +496,43 @@ impl Child {
             request[abi::SPAWN_REQUEST_WORDS] = h;
             self.refused("a program prepared", call::PROCESS_PREPARE, [h, self.memory, request.as_ptr() as u64, 0, 0, 0]);
             self.refused("a program execed from no prepared one", call::PROCESS_EXEC, [h, 0, 0, 0, 0, 0]);
+            // The CPUs' clock modulation (tstates-apply-1): only the
+            // system handle with POWER. `count` 0 would put every CPU back
+            // at the full clock.
+            self.refused("the throttling states set", call::THROTTLE_STATES, [h, out, 0, 0, 0, 0]);
+            // The CPU power policy (k157-cpu-power-1): only the kernel's
+            // cpu-power handle, even to read it.
+            self.refused("the CPU power policy read", call::CPU_POWER, [h, abi::cpu_power::GET, 0, 0, out, 0]);
+            self.refused("the idle-state limit set", call::CPU_POWER, [h, abi::cpu_power::IDLE_LIMIT, abi::cpu_power::ALL_CPUS, abi::cpu_power::IDLE_LIMIT_DEFAULT_US, 0, 0]);
+            // A new pager (k88-restart-1): meant for a pager's handle;
+            // the kernel asks WRITE on paged memory, and never while its
+            // pager is there. None of these has both.
+            self.refused("a pager attached", call::MEMORY_ATTACH, [h, self.own.0, 0, 0, 0, 0]);
+            // A group's weight and a job's terminal (k100-weight-1, K45):
+            // WRITE, or KILL, on a group's handle only. The count (SIGNAL
+            // with 0) sends nothing, even if it were let through.
+            self.refused("a group weighed", call::SCHED_GROUP_WEIGHT, [h, abi::sched::WEIGHT_MAX, 0, 0, 0, 0]);
+            self.refused("a job put in front of its terminal", call::JOB_TERMINAL, [h, abi::job_terminal::SET, 0, 0, 0, 0]);
+            self.refused("a job's processes counted", call::JOB_TERMINAL, [h, abi::job_terminal::SIGNAL, 0, 0, 0, 0]);
+        }
+        // Its own group (abi::startup::GROUP, handed without WRITE or
+        // KILL): not weighed up against its fellows, not brought to the
+        // front, not taken apart, not signalled.
+        if let Some(group) = taaj::startup_group() {
+            self.refused("its own group weighed", call::SCHED_GROUP_WEIGHT, [group, abi::sched::WEIGHT_MAX, 0, 0, 0, 0]);
+            self.refused("its own job put in front of its terminal", call::JOB_TERMINAL, [group, abi::job_terminal::SET, 0, 0, 0, 0]);
+            self.refused("its own job's processes counted", call::JOB_TERMINAL, [group, abi::job_terminal::SIGNAL, 0, 0, 0, 0]);
+            self.refused("its own group taken apart", call::JOB_TERMINAL, [group, abi::job_terminal::APART, 0, 0, 0, 0]);
+        }
+        // A signal with its info (sigqueue-1) to a process held to wait
+        // for: as SIGNAL_SEND, KILL is needed, whatever the code.
+        for code in [abi::signal::code::SI_QUEUE, abi::signal::code::SI_USER, abi::signal::code::SI_KERNEL] {
+            let info = abi::signal::Info { signal: abi::signal::SIGTERM as u32, code, pid: 1, uid: 0, status: 0, value: 0 };
+            self.refused("a process signalled with info without KILL", call::SIGNAL_QUEUE, [self.process, &info as *const abi::signal::Info as u64, 0, 0, 0, 0]);
+        }
+        // The time page (spawn-fast-1): READ only, for every program.
+        if let Ok(page) = call6(call::TIME_PAGE, [0, 0, 0, 0, 0, 0]) {
+            self.never_writable("the time page", page);
         }
         // Handles of the wrong kind where a kind is asked for.
         for h in [self.memory, self.process, self.send_only, made_up] {
@@ -548,7 +622,7 @@ impl Child {
         let mut made = 0;
         while made < count {
             let number = self.random.below(NUMBERS);
-            if NOT_RANDOM.contains(&number) || NOT_RANDOM_TOO.contains(&number) || NOT_RANDOM_NEWEST.contains(&number) {
+            if NOT_RANDOM.contains(&number) || NOT_RANDOM_TOO.contains(&number) || NOT_RANDOM_NEWEST.contains(&number) || NOT_RANDOM_SINCE.contains(&number) {
                 continue;
             }
             let a: [u64; 6] = core::array::from_fn(|_| self.argument());

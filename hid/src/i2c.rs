@@ -85,6 +85,11 @@ pub mod opcode {
     pub const SET_POWER: u8 = 0x8;
 }
 
+/// A report's type, in a command: a feature report.
+pub const REPORT_FEATURE: u8 = 3;
+/// The longest feature report `Device::set_feature` sends.
+pub const FEATURE_MAX: usize = 32;
+
 /// SET_POWER's states.
 pub const POWER_ON: u8 = 0;
 pub const POWER_SLEEP: u8 = 1;
@@ -152,6 +157,34 @@ impl<B: Bus> Device<B> {
     pub fn command(&mut self, opcode: u8, report_type: u8, low: u8) -> Result<(), Failure> {
         let mut bytes = [0u8; 5];
         let n = command(self.descriptor.command_register, opcode, report_type, low, &mut bytes);
+        self.bus.transfer(self.address, &bytes[..n], &mut [])
+    }
+
+    /// SET_REPORT of a feature report (i2c-hid-1: the touchpad's Input
+    /// Mode, `touchpad::input_mode_report`): `report` as the descriptor
+    /// lays it out - its ID's byte first when `id` is not 0. The command,
+    /// then the data register, the length (itself counted), the ID if
+    /// any and the report's data - as Linux's i2c-hid sends it.
+    pub fn set_feature(&mut self, id: u8, report: &[u8]) -> Result<(), Failure> {
+        let data = if id != 0 { report.get(1..).unwrap_or(&[]) } else { report };
+        let mut bytes = [0u8; 5 + 2 + 2 + 1 + FEATURE_MAX];
+        if data.len() > FEATURE_MAX {
+            return Err(Failure::TooLong(data.len() as u16));
+        }
+        let mut head = [0u8; 5];
+        let mut n = command(self.descriptor.command_register, opcode::SET_REPORT, REPORT_FEATURE, id, &mut head);
+        bytes[..n].copy_from_slice(&head[..n]);
+        bytes[n..n + 2].copy_from_slice(&self.descriptor.data_register.to_le_bytes());
+        n += 2;
+        let length = 2 + usize::from(id != 0) + data.len();
+        bytes[n..n + 2].copy_from_slice(&(length as u16).to_le_bytes());
+        n += 2;
+        if id != 0 {
+            bytes[n] = id;
+            n += 1;
+        }
+        bytes[n..n + data.len()].copy_from_slice(data);
+        n += data.len();
         self.bus.transfer(self.address, &bytes[..n], &mut [])
     }
 

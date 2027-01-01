@@ -1,0 +1,13 @@
+# Intel's built-in graphics, generations 9-12 (k217-kms-1, K217): the
+# screen's mode set when asked - `mode 1920x1080` asks on "screen.mode";
+# the new screen goes to init, which starts the display and the terminal
+# again on it. Only where that card is the screen the firmware set up:
+# at start the driver writes nothing, and if it fails the firmware's
+# framebuffer stays the screen. Its device (its BARs, and its OpRegion
+# through the device handle) is all it is given of the machine.
+when igfx
+grant igfx.device none
+grant igfx.requests.in receive
+grant igfx.told.tx send
+serves screen.mode igfx.requests.out send
+priority interactive

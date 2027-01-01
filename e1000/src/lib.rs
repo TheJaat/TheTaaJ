@@ -73,6 +73,9 @@ pub mod reg {
     pub const ICR: usize = 0x00C0;
     pub const IMS: usize = 0x00D0;
     pub const IMC: usize = 0x00D8;
+    /// Interrupt throttling (K246): the shortest time between two
+    /// interrupts, in 256 ns units; 0 for none.
+    pub const ITR: usize = 0x00C4;
     /// Receive control.
     pub const RCTL: usize = 0x0100;
     /// Transmit control, and the gaps between frames.
@@ -178,6 +181,11 @@ pub mod reg {
         pub const OTHER_CAUSES: u32 = 0x0000_0004 | 0x0000_0040 | 0x0000_0200 | 0x0001_0000 | 0x0002_0000 | 0x0004_0000;
         /// The 82574L has five MSI-X entries.
         pub const ENTRIES: u8 = 5;
+        /// Each MSI-X vector's own throttling (K246), as ITR: the
+        /// 82574's EITR registers, one per entry.
+        pub const fn eitr(entry: u8) -> usize {
+            0x00E8 + 4 * entry as usize
+        }
 
         /// IVAR for receive, transmit and other causes on these vectors
         /// (each below ENTRIES).
@@ -239,9 +247,21 @@ pub mod desc {
 }
 
 /// The rings' sizes. A ring's length in bytes must be a multiple of 128:
-/// eight descriptors.
-pub const RX_DESCRIPTORS: usize = 32;
-pub const TX_DESCRIPTORS: usize = 16;
+/// eight descriptors. 256 each, as Linux's e1000 and e1000e (net-fast-1):
+/// a window of TCP in (64 KiB, 45 frames) fits the receive ring, and
+/// the transmit ring holds 25 segments to cut up (MOST_PER_FRAME). With
+/// 32 and 16 a window overran the receive ring, and the transmit ring
+/// held one segment to cut up. Each ring is then one page.
+pub const RX_DESCRIPTORS: usize = 256;
+pub const TX_DESCRIPTORS: usize = 256;
+/// With `batch_sends`, the card is told of new frames at least every
+/// this many (net-fast-1, as virtio's KICK_AFTER).
+pub const TELL_AFTER: usize = 32;
+/// With `give_back_in_batches`, the card is told of receive buffers
+/// given back once this many are (net-fast-1): Linux's e1000 and e1000e
+/// write RDT every 16 (E1000_RX_BUFFER_WRITE). The card is never short
+/// of more than this many of its RX_DESCRIPTORS.
+pub const RX_TELL_AFTER: usize = 16;
 
 /// What the card is to do with a frame besides send it (K58): finish
 /// its TCP or UDP checksum - `checksum_start` bytes into the frame, the
@@ -352,6 +372,39 @@ impl Dma {
     }
 }
 
+/// ITR's value for at most `per_second` interrupts a second: the
+/// interval in 256 ns units (Linux's `1000000000 / (itr * 256)`), from 1
+/// to the register's 16 bits; 0 for no limit.
+pub fn throttle_interval(per_second: u32) -> u32 {
+    if per_second == 0 {
+        return 0;
+    }
+    (1_000_000_000 / (u64::from(per_second) * 256)).clamp(1, 0xFFFF) as u32
+}
+
+/// Linux's e1000e starting rate (InterruptThrottleRate's dynamic modes
+/// begin at it): 20000 interrupts a second at most.
+pub const THROTTLE_DEFAULT: u32 = 20_000;
+
+/// `e1000.itr=` from an `options` message's words (K246): interrupts a
+/// second at most, `off` or 0 for no limit; None when not said, the last
+/// word counting; Err with a word not understood. More than 1/256 ns
+/// allows is the same as no limit, and taken as 0.
+pub fn throttle_option(words: &str) -> Result<Option<u32>, &str> {
+    let mut chosen = Ok(None);
+    for value in words.split(' ').filter_map(|word| word.strip_prefix("e1000.itr=")) {
+        chosen = match value {
+            "off" => Ok(Some(0)),
+            _ => match value.parse::<u32>() {
+                Ok(rate) if u64::from(rate) * 256 > 1_000_000_000 => Ok(Some(0)),
+                Ok(rate) => Ok(Some(rate)),
+                Err(_) => Err(value),
+            },
+        };
+    }
+    chosen
+}
+
 /// An Ethernet card of the e1000 family, set up and running.
 pub struct Card<B: Bus> {
     bus: B,
@@ -367,6 +420,14 @@ pub struct Card<B: Bus> {
     /// Frames may be given to cut up (K58): room for the longest is
     /// kept before the ring is called full.
     segmenting: bool,
+    /// Frames put in the transmit ring and not yet told to the card
+    /// (TDT not written), with `batch_sends`; and whether it was asked.
+    untold: usize,
+    batching: bool,
+    /// Receive buffers given back that the card has not been told of
+    /// (net-fast-1), and whether it is told only every RX_TELL_AFTER.
+    rx_untold: usize,
+    rx_batching: bool,
     /// MSI-X mode (K79): the mask enabled, given again after each
     /// interrupt (`interrupt_seen`); 0 otherwise.
     msix_mask: u32,
@@ -388,7 +449,38 @@ impl<B: Bus> Card<B> {
         if dma.size < layout::NEEDED || !dma.physical.is_multiple_of(layout::PAGE as u64) {
             return Err("too little DMA memory, or not page-aligned");
         }
-        let mut card = Card { bus, dma, rx_next: 0, rx_discarding: false, tx_tail: 0, tx_clean: 0, segmenting: false, msix_mask: 0, address: [0; 6] };
+        let mut card = Card { bus, dma, rx_next: 0, rx_discarding: false, tx_tail: 0, tx_clean: 0, segmenting: false, untold: 0, batching: false, rx_untold: 0, rx_batching: false, msix_mask: 0, address: [0; 6] };
+        card.address = card.set_up()?;
+        Ok(card)
+    }
+
+    /// Sets the card up again after D3hot (K83, big-pm-1: runtime power
+    /// management), with the same memory: out of D3hot it was reset, so
+    /// everything `start` did is done again - its rings start empty, and
+    /// what it held when it was quieted is gone (the driver lets it sleep
+    /// only with nothing left to send: `idle`). Its interrupts stay off
+    /// and its groups empty until the driver gives them again, as after
+    /// `start`; frames may still be cut up if they could. An address that
+    /// is not the one it had: refused (another card, or a broken one).
+    pub fn wake(&mut self) -> Result<(), &'static str> {
+        (self.rx_next, self.rx_discarding, self.tx_tail, self.tx_clean, self.untold, self.rx_untold, self.msix_mask) = (0, false, 0, 0, 0, 0, 0);
+        match self.set_up()? {
+            address if address == self.address => Ok(()),
+            _ => Err("the card woke with another Ethernet address"),
+        }
+    }
+
+    /// Whether the card holds nothing of the driver's to send: what it
+    /// was given has all gone out. (It may then be quieted and put to
+    /// sleep without losing a frame a client sent.)
+    pub fn idle(&mut self) -> bool {
+        self.take_sent();
+        self.tx_clean == self.tx_tail
+    }
+
+    /// `start`'s and `wake`'s work: the reset, the address, the rings.
+    fn set_up(&mut self) -> Result<[u8; 6], &'static str> {
+        let card = self;
         let bus = &mut card.bus;
 
         let control = bus.read(reg::CTRL);
@@ -409,7 +501,7 @@ impl<B: Bus> Card<B> {
         }
         let low = low.to_le_bytes();
         let high = high.to_le_bytes();
-        card.address = [low[0], low[1], low[2], low[3], high[0], high[1]];
+        let address = [low[0], low[1], low[2], low[3], high[0], high[1]];
 
         let control = bus.read(reg::CTRL);
         let clear = reg::CTRL_LRST | reg::CTRL_ILOS | reg::CTRL_VME | reg::CTRL_PHY_RST;
@@ -450,7 +542,7 @@ impl<B: Bus> Card<B> {
         bus.write(reg::TDT, 0);
         bus.write(reg::TIPG, reg::TIPG_COPPER);
         bus.write(reg::TCTL, reg::TCTL_EN | reg::TCTL_PSP | reg::TCTL_CT | reg::TCTL_COLD);
-        Ok(card)
+        Ok(address)
     }
 
     /// Lets the card interrupt, for the causes the driver handles.
@@ -488,8 +580,55 @@ impl<B: Bus> Card<B> {
         why
     }
 
+    /// After an MSI-X message on a vector that carries only the queues'
+    /// causes (RXQ0, TXQ0; not the shared or the "other" one): those
+    /// causes cleared themselves as it was sent (EIAC), so ICR is not
+    /// read - one exit to the hypervisor fewer per interrupt, as Linux's
+    /// e1000e handlers for those vectors (net-fast-1) - and its causes,
+    /// masked by the message (EIAME), are let again.
+    pub fn queue_interrupt_seen(&mut self) {
+        if self.msix_mask == 0 {
+            let _ = self.interrupt_seen();
+            return;
+        }
+        self.bus.write(reg::IMS, self.msix_mask);
+    }
+
+    /// Interrupt moderation (K246, big-pm-1): at most `per_second`
+    /// interrupts a second (0: no limit), as Linux's
+    /// InterruptThrottleRate - frames that arrive meanwhile wait for the
+    /// next one, so a busy card wakes the CPUs fewer times. In MSI-X mode
+    /// each vector's EITR as well. Given again after `wake` and after
+    /// `enable_msix`, which a reset clears. The interval written.
+    pub fn moderate(&mut self, per_second: u32) -> u32 {
+        let interval = throttle_interval(per_second);
+        self.bus.write(reg::ITR, interval);
+        if self.msix_mask != 0 {
+            for entry in 0..reg::msix::ENTRIES {
+                self.bus.write(reg::msix::eitr(entry), interval);
+            }
+        }
+        interval
+    }
+
     pub fn link_up(&mut self) -> bool {
         self.bus.read(reg::STATUS) & reg::STATUS_LU != 0
+    }
+
+    /// The card made quiet before it is put in D3hot (K83, m7-power-1):
+    /// no interrupt, receiving and sending off - as Linux's e1000_down
+    /// does before a suspend - so that it does nothing between now and
+    /// the state change, nor raises a line nobody takes. What it held in
+    /// its rings is the old driver's; a new one resets the card first.
+    pub fn quiesce(&mut self) {
+        self.bus.write(reg::IMC, u32::MAX);
+        let receive = self.bus.read(reg::RCTL) & !reg::RCTL_EN;
+        self.bus.write(reg::RCTL, receive);
+        let send = self.bus.read(reg::TCTL) & !reg::TCTL_EN;
+        self.bus.write(reg::TCTL, send);
+        self.msix_mask = 0;
+        // Read back: the writes reach the card before its state changes.
+        let _ = self.bus.read(reg::STATUS);
     }
 
     /// Every frame the card has received since the last look, in order,
@@ -503,6 +642,11 @@ impl<B: Bus> Card<B> {
     /// the driver here for ever - the rest are taken on the next call.
     pub fn receive(&mut self, mut pass: impl FnMut(Option<&[u8]>, bool)) -> usize {
         let mut taken = 0;
+        // The last descriptor given back: the card told once, at the end
+        // (net-fast-1; a register write is an exit to the hypervisor, and
+        // Linux's e1000 too writes RDT once for many) - with
+        // `give_back_in_batches`, only once RX_TELL_AFTER are untold.
+        let mut given = None;
         while taken < RX_DESCRIPTORS {
             let at = layout::RX_RING + self.rx_next * desc::SIZE;
             let status = self.dma.read8(at + desc::RX_STATUS);
@@ -536,12 +680,27 @@ impl<B: Bus> Card<B> {
 
             // Given back: status cleared, then it is the card's again.
             self.dma.write8(at + desc::RX_STATUS, 0);
-            fence(Ordering::Release);
-            self.bus.write(reg::RDT, self.rx_next as u32);
+            given = Some(self.rx_next);
             self.rx_next = (self.rx_next + 1) % RX_DESCRIPTORS;
             taken += 1;
         }
+        self.rx_untold += taken;
+        if let Some(last) = given {
+            if !self.rx_batching || self.rx_untold >= RX_TELL_AFTER {
+                self.rx_untold = 0;
+                // Every status cleared before the card may take them again.
+                fence(Ordering::Release);
+                self.bus.write(reg::RDT, last as u32);
+            }
+        }
         taken
+    }
+
+    /// From now on the card is told of receive buffers given back once
+    /// RX_TELL_AFTER of them are, not after each look (net-fast-1, as
+    /// Linux's e1000e): one register write fewer for most replies.
+    pub fn give_back_in_batches(&mut self) {
+        self.rx_batching = true;
     }
 
     /// The groups whose frames the card takes from now on (K36), as well
@@ -575,7 +734,39 @@ impl<B: Bus> Card<B> {
     /// descriptor is its own - or, with segments to cut up (K58), fewer
     /// are free than the longest frame takes.
     pub fn transmit_full(&mut self) -> bool {
-        self.free() < if self.segmenting { MOST_PER_FRAME } else { 1 }
+        let full = self.free() < if self.segmenting { MOST_PER_FRAME } else { 1 };
+        if full {
+            // Everything in the ring told to the card, so that it sends
+            // it while the driver waits for room.
+            self.kick();
+        }
+        full
+    }
+
+    /// From now on the card is told of new frames once a batch - by
+    /// `kick`, by `transmit_full`, or every TELL_AFTER frames - not
+    /// after each (net-fast-1). A driver that asks must call `kick`
+    /// after each batch.
+    pub fn batch_sends(&mut self) {
+        self.batching = true;
+    }
+
+    /// Tells the card of the frames put in the transmit ring since it was
+    /// last told: TDT written, if there are any.
+    pub fn kick(&mut self) {
+        if self.untold > 0 {
+            self.untold = 0;
+            self.bus.write(reg::TDT, self.tx_tail as u32);
+        }
+    }
+
+    /// A frame's descriptors are in the ring (and in memory, fenced):
+    /// the card told now, or later if sends are batched.
+    fn sent(&mut self) {
+        self.untold += 1;
+        if !self.batching || self.untold >= TELL_AFTER {
+            self.kick();
+        }
     }
 
     /// Transmit descriptors the driver may fill (one is always left
@@ -613,7 +804,7 @@ impl<B: Bus> Card<B> {
         // told.
         fence(Ordering::SeqCst);
         self.tx_tail = (n + 1) % TX_DESCRIPTORS;
-        self.bus.write(reg::TDT, self.tx_tail as u32);
+        self.sent();
         true
     }
 
@@ -662,6 +853,12 @@ impl<B: Bus> Card<B> {
             || (segmenting && !self.segmenting)
             || start < 34
             || start + offload.checksum_offset + 2 > frame.len()
+            // The context's offsets are bytes (TUCSS, TUCSO): past 255,
+            // refused, not cut (k228-rest-1's review).
+            || start + offload.checksum_offset > 255
+            // A segment is TCP's (its sum at 16): its header's length byte
+            // (start + 12) then inside the frame, checked above.
+            || (segmenting && !tcp)
             || 1 + buffers > MOST_PER_FRAME
             || self.free() < 1 + buffers
         {
@@ -669,8 +866,19 @@ impl<B: Bus> Card<B> {
         }
         // The context: IP's sum from 14 to its end (the frame's start is
         // the Ethernet header), TCP's or UDP's from `start` to the end.
-        let headers = if segmenting { start + usize::from(frame[start + 12] >> 4) * 4 } else { 0 };
-        let payload = if segmenting { frame.len() - headers } else { 0 };
+        let headers = match frame.get(start + 12) {
+            Some(&byte) if segmenting => start + usize::from(byte >> 4) * 4,
+            _ => 0,
+        };
+        // A TCP header said longer than the frame, or headers past what
+        // the context's byte holds (HDRLEN): refused - the frame may come
+        // from a client's ring (k228-rest-1).
+        let Some(payload) = (if segmenting { frame.len().checked_sub(headers) } else { Some(0) }) else {
+            return false;
+        };
+        if headers > 255 {
+            return false;
+        }
         let mut context = [0u8; 16];
         context[0] = 14;
         context[1] = 14 + 10;
@@ -717,7 +925,7 @@ impl<B: Bus> Card<B> {
         }
         fence(Ordering::SeqCst);
         self.tx_tail = n;
-        self.bus.write(reg::TDT, self.tx_tail as u32);
+        self.sent();
         true
     }
 }

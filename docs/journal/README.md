@@ -944,6 +944,662 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 934 | [An answered caller held for 10 us, not for one system call (sched-30)](934-sched-30.md) | written | `5629473e` (TheKernel `de6d596`) |
 | 935 | [The fuzzer's children make their calls again (fuzz-stops-1)](935-fuzz-stops-1.md) | written | `4c10c452` (TheKernel `de6d596`) |
 | 936 | [full-1217-fix-1: the full test's three failures, all in tests, none in a feature](936-full-1217-fix-1.md) | written | `c73d923c` (TheKernel `de6d596`) |
+| 937 | [K252: Linux beside TheTaaJ on the same QEMU, and the x2APIC by default (sched-27)](937-sched-27.md) | written | `10a99451` (TheKernel `0c2b8b6`) |
+| 938 | [K252: a cross-CPU wake taken apart step by step, and KVM's paravirtual end of interrupt (sched-28)](938-sched-28.md) | written | `e5ea7774` (TheKernel `0c2b8b6`) |
+| 939 | [K252: KVM's paravirtual IPI measured - no faster than the command register here (pv-ipi-1, journal only)](939-pv-ipi-1.md) | written | `2c7fc62b` (TheKernel `0c2b8b6`) |
+| 940 | [K252: a Linux guest's wake taken apart the same way - where TheTaaJ's 6-8 µs go (linux-wakeparts-1)](940-linux-wakeparts-1.md) | written | `d4200f4f` (TheKernel `0c2b8b6`) |
+| 941 | [K252: a woken waiter no longer sets up a second wait to find its first one over (return-path-1)](941-return-path-1.md) | written | `98c27c1d` (TheKernel `0c2b8b6`) |
+| 942 | [K257: the saver profile packs woken threads onto awake cores (sched-29)](942-sched-29.md) | written | `c63e2db9` (TheKernel `0c2b8b6`) |
+| 943 | [K259: where a boot's time goes, measured from a disk; a quick boot without the PIT (boot-9)](943-boot-9.md) | written | `efb0d4de` (TheKernel `0c2b8b6`) |
+| 944 | [K281: a disk request without mapping the client's window (memrw-1)](944-memrw-1.md) | written | `9020383c` (TheKernel `0c2b8b6`) |
+| 945 | [K?-long-unmap measured under emulation; AArch64's walks 70 times faster (long-unmap-3)](945-long-unmap-3.md) | written | `c81d3d14` (TheKernel `0c2b8b6`) |
+| 946 | [One wait for a chunk's AArch64 TLB flushes (long-unmap-4)](946-long-unmap-4.md) | written | `4532d045` (TheKernel `0c2b8b6`) |
+| 947 | [K258: TheTaaJ on 64, 128 and 255 CPUs (scale-1, measured, no code)](947-scale-1.md) | written | `05852349` (TheKernel `0c2b8b6`) |
+| 948 | [The volume kept across boots: `audio.volume` and `volumed` (volume-kept-1)](948-volume-kept-1.md) | written | `9da0dc36` (TheKernel `0c2b8b6`) |
+| 949 | [The volume keys (volume-keys-1)](949-volume-keys-1.md) | written | `7f60457c` (TheKernel `0c2b8b6`) |
+| 950 | [volumed puts the volume back after the mixer returns (volume-kept-2)](950-volume-kept-2.md) | written | `ab6d9a81` (TheKernel `0c2b8b6`) |
+| 951 | [zlib's and ninja's objects rebuilt when their flags change (zlib-flags-1)](951-zlib-flags-1.md) | written | `eab16b23` (TheKernel `0c2b8b6`) |
+| 952 | [Tests that a slow host failed: the serial self-test, audio64, and failed logs kept (stall-tests-1)](952-stall-tests-1.md) | written | `2e0add36` (TheKernel `0c2b8b6`) |
+| 953 | [`ps` and `top` show the CPUs' interrupt time (irq-time-2)](953-irq-time-2.md) | written | `9cc8aa47` (TheKernel `0c2b8b6`) |
+| 954 | [A hibernated session resumed only at its own user's log-in (k245-user-1)](954-k245-user-1.md) | written | `f0babea3` (TheKernel `0c2b8b6`) |
+| 955 | [next-mak-1: MaK-WSL's branches for the round after full-1217, merged onto full-1217-fix-1](955-next-mak-1.md) | written | `6d28ad7c` (TheKernel `0c2b8b6`) |
+| 956 | [Asking the registry's list first makes a start slower, and the refusals no longer cost (with-mounts-1, journal only)](956-with-mounts-1.md) | written | `ca17dff1` (TheKernel `0c2b8b6`) |
+| 957 | [A merge refuses an entry without its testing note before anything changes (merge-stop-1)](957-merge-stop-1.md) | written | `bb0a83f1` (TheKernel `0c2b8b6`) |
+| 958 | [registry-quiet-1: the registry no longer logs every program's probes of the mounts](958-registry-quiet-1.md) | written | `784963a3` (TheKernel `0c2b8b6`) |
+| 959 | [Rows that say what is built: J57, K106, K109, K184, K180 (rows-true-6)](959-rows-true-6.md) | written | `45e581cc` (TheKernel `0c2b8b6`) |
+| 960 | [build-lock-1: one build of a port's directory at a time; full-1217's git tests never ran](960-build-lock-1.md) | written | `c73c0fdf` (TheKernel `0c2b8b6`) |
+| 961 | [full-1218-fix-1: three of my test scripts fixed after full-1218's night test (browse-test, keyring guards, power-test)](961-full-1218-fix-1.md) | written | `7f3b76ae` (TheKernel `0c2b8b6`) |
+| 962 | [privacy-paths-1: no TheTaaJ program says where it was built - rustc's paths remapped, and a check](962-privacy-paths-1.md) | written | `00b80e3a` (TheKernel `0c2b8b6`) |
+| 963 | [c-window-1: windows for C programs - taaj/window.h in libc](963-c-window-1.md) | written | `64d662e7` (TheKernel `0c2b8b6`) |
+| 964 | [netsurf-1: NetSurf 3.11 on TheTaaJ - it lays out and draws a page, headless (K235, step 1)](964-netsurf-1.md) | written | `03df0f0e` (TheKernel `0c2b8b6`) |
+| 965 | [taajfs-read-1: a file's whole blocks read straight into the reader's buffer](965-taajfs-read-1.md) | written | `93766953` (TheKernel `0c2b8b6`) |
+| 966 | [Six items' rows made true: K238's four formats, K235's and K169's entry numbers, J99's, K251's and K108's steps (rows-2)](966-rows-2.md) | written | `f5fd99e2` (TheKernel `0c2b8b6`) |
+| 967 | [SIGCHLD at a child's stop and continue: job control's last kernel part (k45-chld-1)](967-k45-chld-1.md) | written | `f7eb7c5b` (TheKernel `0c2b8b6`) |
+| 968 | [k45-libc-1: SA_NOCLDSTOP reaches the kernel - libc's half of K45's SIGCHLD at a child's stop and continue](968-k45-libc-1.md) | written | `f222c184` (TheKernel `0c2b8b6`) |
+| 969 | [k106-imaged-1: the image test's sh in /bin and signed (K106's last test disk)](969-k106-imaged-1.md) | written | `1efcfbd7` (TheKernel `0c2b8b6`) |
+| 970 | [clib-chld-wait-1: sigsuspend's lost wake-up fixed; a SIGCHLD that never comes fails clib's check, rather than hanging the test](970-clib-chld-wait-1.md) | written | `6b83995c` (TheKernel `0c2b8b6`) |
+| 971 | [taajfs-crc-1: TaajFS's block checksum by carry-less multiplication on x86-64 (K212, fix 2)](971-taajfs-crc-1.md) | written | `fdddf67d` (TheKernel `0c2b8b6`) |
+| 972 | [k125-design-1: per-client channels, designed (K125's limit per program)](972-k125-design-1.md) | written | `8a7ceca4` (TheKernel `0c2b8b6`) |
+| 973 | [The shell gives programs their environment (shell-env-1)](973-shell-env-1.md) | written | `5fc8c080` (TheKernel `0c2b8b6`) |
+| 974 | [The tick kept through short idles: no timer write in a wake-up's path (tick-keep-1)](974-tick-keep-1.md) | written | `fdb3ab73` (TheKernel `0c2b8b6`) |
+| 975 | [The choice and the charge taken apart: the own queue looked at once (sched-31)](975-sched-31.md) | written | `c8ac02ea` (TheKernel `0c2b8b6`) |
+| 976 | [A switch that pokes nobody reads nothing more (sched-32: K254)](976-sched-32.md) | written | `a085ae1e` (TheKernel `0c2b8b6`) |
+| 977 | [A walk's pages forgotten once, by the shootdown (unmap-walk-1)](977-unmap-walk-1.md) | written | `d8a4d9fd` (TheKernel `0c2b8b6`) |
+| 978 | [A woken thread is not left behind a CPU that woke for another (sched-33)](978-sched-33.md) | written | `29292b80` (TheKernel `0c2b8b6`) |
+| 979 | [The log on a virtio console: the driver and the kernel's handover (vconsole-2)](979-vconsole-2.md) | written | `86dfc66c` (TheKernel `0c2b8b6`) |
+| 980 | [The CPU's features for programs: AT_HWCAP and AT_HWCAP2 (hwcap-1)](980-hwcap-1.md) | written | `b9a210b5` (TheKernel `0c2b8b6`) |
+| 981 | [USB selective suspend on the second controller too (k83-usb-two-1: K83)](981-k83-usb-two-1.md) | written | `a3eb35d8` (TheKernel `0c2b8b6`) |
+| 982 | [full-1219-fix-1: my two failures in full-1219's run (taajfs's PCLMULQDQ on a soft-float target, tcc-test's full disk)](982-full-1219-fix-1.md) | written | `1dd1760a` (TheKernel `0c2b8b6`) |
+| 983 | [full-1219-fix-1, MaK-WSL's part: vconsole-2's two bugs (the dump written twice, the virtconsole in QEMU's anonymous places), and two review notes](983-full-1219-fix-1-mak.md) | written | `aec60a4a` (TheKernel `0c2b8b6`) |
+| 984 | [A start no longer asks the registry for init each time, and taaj::start loses no handles (spawn-10)](984-spawn-10.md) | written | `8202b333` (TheKernel `48f0b98`) |
+| 985 | [K212: init's answer taken apart with both sides' clocks; what an IBPB costs (spawn-9, measured, no code)](985-spawn-9.md) | written | `9386c3ae` (TheKernel `48f0b98`) |
+| 986 | [The object wait, unless a word has moved: for ppoll and pselect (wait-unless-1)](986-wait-unless-1.md) | written | `8554706e` (TheKernel `48f0b98`) |
+| 987 | [ppoll-1: ppoll, pselect, poll and select wait with OBJECT_WAIT_UNLESS - no handler waited through, no EINTR without one](987-ppoll-1.md) | written | `67f1697c` (TheKernel `48f0b98`) |
+| 988 | [Interrupt time by kind: the timer, the serial port, TLB answers (irq-time-3, K282 step 3)](988-irq-time-3.md) | written | `b0975d5d` (TheKernel `48f0b98`) |
+| 989 | [A program started again from an unchanged file is not read again (images-1)](989-images-1.md) | written | `26fb65a5` (TheKernel `48f0b98`) |
+| 990 | [Bridges' own `_PRT`s: the swizzle stops at a bridge that routes its own slots (k14-bridge-prt-1)](990-k14-bridge-prt-1.md) | written | `5424a308` (TheKernel `48f0b98`) |
+| 991 | [PCI interrupt links the firmware left unset are set, not routed to line 0 (prt-1)](991-prt-1.md) | written | `4982bd64` (TheKernel `48f0b98`) |
+| 992 | [A configuration window: power may write one range of one PCI function's space, and nothing else (prt-2, K14)](992-prt-2.md) | written | `955ff34b` (TheKernel `48f0b98`) |
+| 993 | [A disk's driver told to stop flushes and shuts its disk down first (k16-1, K16)](993-k16-1.md) | written | `72863a4f` (TheKernel `48f0b98`) |
+| 994 | [stop-order-1: at a shutdown, each service is stopped before the ones whose names it uses; mnt-usb's stick written, then switched off (MaK-WSL's k16-1 ask)](994-stop-order-1.md) | written | `1c95af3e` (TheKernel `48f0b98`) |
+| 995 | [The panel shows the battery: charge and source, left of the clock (battery-panel-1, K159, K17)](995-battery-panel-1.md) | written | `6b6f99d2` (TheKernel `48f0b98`) |
+| 996 | [battery-panel-uses-1: the display may ask for the power service's watch (battery-panel-1's ask)](996-battery-panel-uses-1.md) | written | `04abbace` (TheKernel `48f0b98`) |
+| 997 | [imaged-test fails when clib fails, not only when the two libcs differ (imaged-test-2)](997-imaged-test-2.md) | written | `f5041fa7` (TheKernel `48f0b98`) |
+| 998 | [python-tty-1: sysconf(_SC_TTY_NAME_MAX) - CPython did not build since libc gained ttyname_r](998-python-tty-1.md) | written | `f5cda7ee` (TheKernel `48f0b98`) |
+| 999 | [crc32x-1: TaajFS's block checksum by AArch64's CRC32 instructions (K212, fix 2's second half)](999-crc32x-1.md) | written | `9fc80e6a` (TheKernel `48f0b98`) |
+| 1000 | [sshd-fsrestart-1: sshd-test restarts the file service under sshd, then logs in again (spawn-10's kept handles, MaK-WSL's ask)](1000-sshd-fsrestart-1.md) | written | `6cce7e4c` (TheKernel `48f0b98`) |
+| 1001 | [A switch takes the CPU's scheduler lock once, and writes only what changed (sched-34, K254)](1001-sched-34.md) | written | `17c44224` (TheKernel `48f0b98`) |
+| 1002 | [A choice looks only into the queues with a thread waiting (scale-2, K258)](1002-scale-2.md) | written | `38de1d45` (TheKernel `48f0b98`) |
+| 1003 | [A woken thread goes to the idle CPU in the shallowest state first (idle-depth-1, K157)](1003-idle-depth-1.md) | written | `0725c9a5` (TheKernel `48f0b98`) |
+| 1004 | [No wake interrupt for a CPU asleep in MWAIT on the word that asks it (mwait-poll-1, K157)](1004-mwait-poll-1.md) | written | `d615c2b0` (TheKernel `48f0b98`) |
+| 1005 | [Threads placed by core kind on a hybrid CPU: background to efficiency cores, the rest to performance cores (hybrid-place-1, K255)](1005-hybrid-place-1.md) | written | `14099790` (TheKernel `48f0b98`) |
+| 1006 | [Woken threads packed onto awake cores under the saver profile (energy-pack-1, K257)](1006-energy-pack-1.md) | written | `5d722d22` (TheKernel `48f0b98`) |
+| 1007 | [The self-tests wait less: wake-ups' rounds sleep exactly, idle CPUs watched 20 ticks (boot-10, K259)](1007-boot-10.md) | written | `c087d3f2` (TheKernel `48f0b98`) |
+| 1008 | [A function no IOMMU unit claims is said, not silently left untranslated (iommu-unclaimed-1, K27)](1008-iommu-unclaimed-1.md) | written | `a7d20a6b` (TheKernel `48f0b98`) |
+| 1009 | [The input method types only answers to the user's keys (ime-credit-1, a hole K248's review found)](1009-ime-credit-1.md) | written | `ede7ab4d` (TheKernel `48f0b98`) |
+| 1010 | [displayescape: the escape fuzzer's window step - a program holding only "windows" tries every way to another window (displayescape-1, K248)](1010-displayescape-1.md) | written | `97054375` (TheKernel `48f0b98`) |
+| 1011 | [K133's last part: the BIOS loader's boot menu (k133-bios-1)](1011-k133-bios-1.md) | written | `21a322d7` (TheKernel `48f0b98`) |
+| 1012 | [Tab describes the system's own tools: top, log, trace, profile, ping, record, debug (k267-tools-1, K267)](1012-k267-tools-1.md) | written | `6da05c4a` (TheKernel `48f0b98`) |
+| 1013 | [The theme kept across boots (theme-2, K231)](1013-theme-2.md) | written | `9c8b2977` (TheKernel `48f0b98`) |
+| 1014 | [Tabs that move, back tabs, REP and insert mode (term-25)](1014-term-25.md) | written | `c4b7d473` (TheKernel `48f0b98`) |
+| 1015 | [term-fit-1: a kept zoom too big for the window starts smaller (K272)](1015-term-fit-1.md) | written | `b132c80f` (TheKernel `48f0b98`) |
+| 1016 | [backlight-1: the screen's brightness by ACPI - a panel's levels read, the brightness keys acted on (K220)](1016-backlight-1.md) | written | `d80475cf` (TheKernel `48f0b98`) |
+| 1017 | [ls colours by itself on the screen, never into a file or a pipe (colour-auto-1, K268)](1017-colour-auto-1.md) | written | `b4f5799c` (TheKernel `48f0b98`) |
+| 1018 | [full-1220-fix-1: a sealed object may be sealed again through any handle - a kept program image was "not signed", and started without its names](1018-full-1220-fix-1.md) | written | `39e22cee` (TheKernel `48f0b98`) |
+| 1019 | [full-1220-fix-2: an aml test that read files under Miri, the leak check's late watch of power's settings, devices' coverage floor, and cargo's stale crates after a new std](1019-full-1220-fix-2.md) | written | `957f249f` (TheKernel `48f0b98`) |
+| 1020 | [K9 (AHCI: NCQ, more than one disk, 4Kn disks) found done; its rows say so (k9-done-1)](1020-k9-done-1.md) | written | `f78b1ace` (TheKernel `0f0042c`) |
+| 1021 | [rows-true-mak-2: fourteen of MaK-WSL's item rows said "left" for work already merged - corrected, each with its entry](1021-rows-true-mak-2.md) | written | `cb2fa58d` (TheKernel `0f0042c`) |
+| 1022 | [Two busy threads on one core's two hyper-threads spread to a free core (smt-spread-1)](1022-smt-spread-1.md) | written | `da0c5786` (TheKernel `0f0042c`) |
+| 1023 | [The free-core check at a slice's end made linear (smt-spread-2)](1023-smt-spread-2.md) | written | `d4d46e29` (TheKernel `0f0042c`) |
+| 1024 | [Round robin said as it is: sched_rr_get_interval, pthread_setschedprio, and SCHED_RR read back (k253-rr-1)](1024-k253-rr-1.md) | written | `64b8dd91` (TheKernel `0f0042c`) |
+| 1025 | [irq-share-1: every holder of a shared wired line hears each firing](1025-irq-share-1.md) | written | `22e4112d` (TheKernel `0f0042c`) |
+| 1026 | [k249-usercopy-1: system calls' handling of user memory, checked against Linux's bug classes (K249)](1026-k249-usercopy-1.md) | written | `af6990f1` (TheKernel `0f0042c`) |
+| 1027 | [k249-lifetime-1: object and handle lifetimes, checked against Linux's bug classes (K249)](1027-k249-lifetime-1.md) | written | `40c626a0` (TheKernel `0f0042c`) |
+| 1028 | [s3-msrs-1: every CPU's MSRs as they were after an S3 wake - SPEC_CTRL (the speculation guard) and the HWP request put back, the rest read back and compared (K18, K158)](1028-s3-msrs-1.md) | written | `3e111974` (TheKernel `0f0042c`) |
+| 1029 | [s3-perf-1: after an S3 wake each CPU's speed is written again - the governor forgets the P-state its wake reset (K18); the screen after a wake on QEMU's VGA, found dark, proposed for init](1029-s3-perf-1.md) | written | `3c43d7c4` (TheKernel `0f0042c`) |
+| 1030 | [s3-steps-1: a sleep's other firmware steps - `\_TTS`, `\_SI._SST`, and what `\_WAK` answers (K18, K158)](1030-s3-steps-1.md) | written | `0dcf8218` (TheKernel `0f0042c`) |
+| 1031 | [wake-why-1: why the machine woke from S3 - PM1's wake bits and the wake GPEs, said as `[power] woke by: ...` (K18 step 2)](1031-wake-why-1.md) | written | `f1b502c8` (TheKernel `0f0042c`) |
+| 1032 | [backlight-2: the brightness at a change of power source - `_DOS` told, `_BCL`'s defaults applied unless the user moved it; 0x88 and 0x89 said (K220)](1032-backlight-2.md) | written | `6f00e5cd` (TheKernel `0f0042c`) |
+| 1033 | [backlight-3: what a refused `_BCM` needed, said exactly - each access noted and named by its AML region and, in Intel's IGD OpRegion, its field; the OpRegion's layout host-tested; the design for serving it (K220)](1033-backlight-3.md) | written | `c67709be` (TheKernel `0f0042c`) |
+| 1034 | [term-find-wrap-1: the terminal's search runs across a wrapped line (K274)](1034-term-find-wrap-1.md) | written | `1235163a` (TheKernel `0f0042c`) |
+| 1035 | [Tab stops, the soft reset, and search across wide characters (term-26)](1035-term-26.md) | written | `fcedd943` (TheKernel `0f0042c`) |
+| 1036 | [Ordinary boots take the quick self-tests: a menu for use on the run CD, the stick and installed disks; every test boot unchanged (boot-11, K259)](1036-boot-11.md) | written | `e6c68859` (TheKernel `0f0042c`) |
+| 1037 | [Named semaphores, the half before `/shm` (semopen-1)](1037-semopen-1.md) | written | `41ca58d8` (TheKernel `0f0042c`) |
+| 1038 | [A new thread's policy before it runs, and mlock (threads-sched-1)](1038-threads-sched-1.md) | written | `5a80981f` (TheKernel `0f0042c`) |
+| 1039 | [raceescape: K248's race step - a wait's list and a dying thread's robust list rewritten while the kernel reads them, their page given back under it (raceescape-1)](1039-raceescape-1.md) | written | `fd94fbfa` (TheKernel `0f0042c`) |
+| 1040 | [raceescape's boot test: raceescape-test.sh and its two Make targets, on the ordinary test disk (raceescape-2)](1040-raceescape-2.md) | written | `88724d08` (TheKernel `0f0042c`) |
+| 1041 | [A tab with output not yet seen is marked in the bar (term-tabs-1)](1041-term-tabs-1.md) | written | `a431a4d5` (TheKernel `0f0042c`) |
+| 1042 | [notes-selftest-1: the collected testing notes say how to see every self-test, now that an ordinary boot runs the quick ones](1042-notes-selftest-1.md) | written | `77073d3f` (TheKernel `0f0042c`) |
+| 1043 | [shm-idl-1: shared memory by name - shm_open, shm_unlink, and /shm in the file service](1043-shm-idl-1.md) | written | `4154ad5e` (TheKernel `0f0042c`) |
+| 1044 | [device-config-1: init makes the configuration windows a service file asks for, and hands them to the service at each start (K14, init's half of prt-2)](1044-device-config-1.md) | written | `b93efd86` (TheKernel `0f0042c`) |
+| 1045 | [test64-memory-1: a test64 part's next line waits while the host is short of memory](1045-test64-memory-1.md) | written | `e5f07537` (TheKernel `0f0042c`) |
+| 1046 | [USB sticks moving data in the client's memory (usb-dma-1)](1046-usb-dma-1.md) | written | `ea6e4399` (TheKernel `0f0042c`) |
+| 1047 | [The USB stick's lent path booted behind the IOMMU (usb-dma-2)](1047-usb-dma-2.md) | written | `e59f1ee0` (TheKernel `0f0042c`) |
+| 1048 | [A Sound page in the settings window (settings-sound-1)](1048-settings-sound-1.md) | written | `32176bdd` (TheKernel `0f0042c`) |
+| 1049 | [suspend-wait-1: how long a suspend waits for its holders is a setting - `power.suspend-wait`, 100 to 10000 ms, 2 s when not set (K18 step 5, K158)](1049-suspend-wait-1.md) | written | `8745c5b1` (TheKernel `0f0042c`) |
+| 1050 | [full-1221-fix-1: init gave the system's disk to an empty SATA controller, raceescape's waits probe never ran, an empty manifest, and devices' coverage floor](1050-full-1221-fix-1.md) | written | `2cd4e86b` (TheKernel `0f0042c`) |
+| 1051 | [A hang of every CPU at once (nmi-watchdog-1: K223's rest)](1051-nmi-watchdog-1.md) | written | `4159856c` (TheKernel `9580f86`) |
+| 1052 | [A hang of every CPU at once, booted (nmi-watchdog-2: K223)](1052-nmi-watchdog-2.md) | written | `752769f5` (TheKernel `9580f86`) |
+| 1053 | [boot-rng-1: random bytes from the firmware for the kernel's generator - EFI_RNG_PROTOCOL in both UEFI loaders, a device tree's /chosen/rng-seed in the kernel, each zeroed once taken](1053-boot-rng-1.md) | written | `b748b109` (TheKernel `9580f86`) |
+| 1054 | [dt-coherent-1: a device's DMA coherence as the devicetree reads it - from the device's node or a bus above it (K206's rest)](1054-dt-coherent-1.md) | written | `878968d2` (TheKernel `9580f86`) |
+| 1055 | [The distances between NUMA nodes: ACPI's SLIT (slit-1)](1055-slit-1.md) | written | `b76126f7` (TheKernel `9580f86`) |
+| 1056 | [An idle CPU takes equal work from the nearest node (slit-balance-1)](1056-slit-balance-1.md) | written | `08fbc3d3` (TheKernel `9580f86`) |
+| 1057 | [AArch64's big and little cores told to the scheduler, from the device tree's capacities (dt-capacity-1, K255)](1057-dt-capacity-1.md) | written | `da9c424a` (TheKernel `9580f86`) |
+| 1058 | [A started program's policy before its first instruction (spawn-sched-1)](1058-spawn-sched-1.md) | written | `2c990ed9` (TheKernel `9580f86`) |
+| 1059 | [K281: a doorbell only when the disk asks for one - virtio-blk's EVENT_IDX (doorbell-1)](1059-doorbell-1.md) | written | `3b14748a` (TheKernel `9580f86`) |
+| 1060 | [K281: NVMe's shadow doorbells - the register only when the controller asks (doorbell-2)](1060-doorbell-2.md) | written | `4ff533ff` (TheKernel `9580f86`) |
+| 1061 | [K281: the other services' per-request mappings (memrw-2)](1061-memrw-2.md) | written | `2782bd35` (TheKernel `9580f86`) |
+| 1062 | [device-idle-1 (K83/K246): the disks' idle choices by power profile - NVMe's longest wake and SATA's link policy, as the drivers' own option words](1062-device-idle-1.md) | written | `859e898a` (TheKernel `9580f86`) |
+| 1063 | [device-idle-2 (K83/K246): a power profile's disk choices reach the running drivers - nvme and ahci take `options` at run time, power sends the profile on `power.profile`](1063-device-idle-2.md) | written | `0260b2e2` (TheKernel `9580f86`) |
+| 1064 | [device-idle-3 (K83/K246): USB selective suspend follows the power profile](1064-device-idle-3.md) | written | `b82fe7fc` (TheKernel `9580f86`) |
+| 1065 | [The firmware's thermal-zone, battery and adapter Notifys acted on; each zone read at its own `_TZP`; the passive formula worked out (thermal-notify-1)](1065-thermal-notify-1.md) | written | `895244df` (TheKernel `9580f86`) |
+| 1066 | [The processors' throttling states read and said: `_TSS`, `_PTC`, `_TPC`, `_TSD`, and the firmware's Notify 0x82 acted on (tstates-1)](1066-tstates-1.md) | written | `bad45843` (TheKernel `9580f86`) |
+| 1067 | [The CPU's speed cap: passive cooling and `_TPC` hold the CPU under a share of its fastest (energy-cap-1)](1067-energy-cap-1.md) | written | `31db3eb5` (TheKernel `9580f86`) |
+| 1068 | [Variable-speed fans: the active levels choose a speed (fan-speed-1)](1068-fan-speed-1.md) | written | `fda80a36` (TheKernel `9580f86`) |
+| 1069 | [usb-hub-deep-1: a slow device behind a full-speed hub behind a high-speed one goes through the high-speed hub's translator (K2)](1069-usb-hub-deep-1.md) | written | `d908f506` (TheKernel `9580f86`) |
+| 1070 | [usb-tt-1: a high-speed hub's think time and its translator per port, told to the controller (K2)](1070-usb-tt-1.md) | written | `78914247` (TheKernel `9580f86`) |
+| 1071 | [The boot menu's line editor gets a cursor (menu-edit-1)](1071-menu-edit-1.md) | written | `a7d2196c` (TheKernel `9580f86`) |
+| 1072 | [The boot menu's line editor gets the readline keys and Escape (menu-edit-2)](1072-menu-edit-2.md) | written | `b4f9c152` (TheKernel `9580f86`) |
+| 1073 | [edid-1 (K217): the monitor's EDID read - a parser for every display driver, and `bochs` offers the monitor's modes](1073-edid-1.md) | written | `1f234f41` (TheKernel `9580f86`) |
+| 1074 | [edid-2 (K217): virtio-gpu's monitors read with the same EDID parser - GET_EDID for every enabled scanout](1074-edid-2.md) | written | `140fa234` (TheKernel `9580f86`) |
+| 1075 | [More windows, and the task bar's "+N" when they do not fit (many-windows-1, K233's rest)](1075-many-windows-1.md) | written | `992c9760` (TheKernel `9580f86`) |
+| 1076 | [The list behind the task bar's "+N" (many-windows-2, K233's rest)](1076-many-windows-2.md) | written | `376c33ff` (TheKernel `9580f86`) |
+| 1077 | [access-keys-1 (K127): sticky keys and slow keys](1077-access-keys-1.md) | written | `244693d8` (TheKernel `9580f86`) |
+| 1078 | [Colemak, Swedish, Finnish, Portuguese, Swiss German and Russian keyboards (layouts-2: K234)](1078-layouts-2.md) | written | `1a2ab087` (TheKernel `9580f86`) |
+| 1079 | [Bounce keys and mouse keys (bounce-mouse-keys-1: K127's rest)](1079-bounce-mouse-keys-1.md) | written | `8ae06b1d` (TheKernel `9580f86`) |
+| 1080 | [The keyboard layout in use, shown in the panel (layout-shown-1: K234)](1080-layout-shown-1.md) | written | `6c1144d5` (TheKernel `9580f86`) |
+| 1081 | [The Sound page keeps the volume without waiting (settings-sound-2)](1081-settings-sound-2.md) | written | `40e7faae` (TheKernel `9580f86`) |
+| 1082 | [The window toolkit waits on other handles too (app-wait-1)](1082-app-wait-1.md) | written | `c7456874` (TheKernel `9580f86`) |
+| 1083 | [next_until without its old limit; player and video wait through the toolkit (app-wait-2)](1083-app-wait-2.md) | written | `5f75bf91` (TheKernel `9580f86`) |
+| 1084 | [The cursor's shape and origin mode (term-27)](1084-term-27.md) | written | `90d4de34` (TheKernel `9580f86`) |
+| 1085 | [The find bar counts its matches (term-find-count-1)](1085-term-find-count-1.md) | written | `d85ef026` (TheKernel `9580f86`) |
+| 1086 | [Named semaphores: unlink forgets the name, no lock across the wait (semopen-2)](1086-semopen-2.md) | written | `25ed9c25` (TheKernel `9580f86`) |
+| 1087 | [aac-1: AAC-LC, step 1 - ADTS frames read to dequantized spectral coefficients (K238's last format)](1087-aac-1.md) | written | `8d71ef46` (TheKernel `9580f86`) |
+| 1088 | [aac-2: AAC-LC, step 2 - the samples: stereo tools, noise, TNS, the filterbank, and `play` reading `.aac`](1088-aac-2.md) | written | `6bec7a8d` (TheKernel `9580f86`) |
+| 1089 | [MIDI files played: a Standard MIDI File reader and a small integer synthesizer, and `play` takes .mid (midi-1: K242)](1089-midi-1.md) | written | `fc646567` (TheKernel `9580f86`) |
+| 1090 | [The mixer's 16-bit hiss shaped, moved to where hearing is dull (noise-shape-1)](1090-noise-shape-1.md) | written | `b3236cba` (TheKernel `9580f86`) |
+| 1091 | [A fan two zones list runs as the hotter asks (fan-shared-1)](1091-fan-shared-1.md) | written | `ac874062` (TheKernel `9580f86`) |
+| 1092 | [A node's rank in another's list is one load (slit-balance-2)](1092-slit-balance-2.md) | written | `17e7b6dc` (TheKernel `9580f86`) |
+| 1093 | [A zone gone quiet, and the fans across a suspend (fan-shared-2)](1093-fan-shared-2.md) | written | `101a9029` (TheKernel `9580f86`) |
+| 1094 | [Devices' power resources across a sleep: D3hot and D3cold (devpower-3)](1094-devpower-3.md) | written | `c758e73d` (TheKernel `9580f86`) |
+| 1095 | [Each device's D-state for the sleep, from _S3D and _S3W (devpower-4)](1095-devpower-4.md) | written | `3c06ddc6` (TheKernel `9580f86`) |
+| 1096 | [m4a-1: `.m4a` - an MP4 reader for AAC, and `play` using it](1096-m4a-1.md) | written | `dac69bff` (TheKernel `9580f86`) |
+| 1097 | [The watchdog's start found idle CPUs "hung" 10 s later (watchdog-128, K223)](1097-watchdog-128.md) | written | `f05d31df` (TheKernel `9580f86`) |
+| 1098 | [A thread at pthread_create's gate blocks every signal (threads-sched-2)](1098-threads-sched-2.md) | written | `dc75fca1` (TheKernel `9580f86`) |
+| 1099 | [MIDI: a song ends at a minute's silence, reading costs what it says, running status across meta events (midi-2: K242)](1099-midi-2.md) | written | `aa415703` (TheKernel `9580f86`) |
+| 1100 | [m4a-2: `.m4a` trimmed at both ends, and read by offset at any size](1100-m4a-2.md) | written | `e925f3af` (TheKernel `9580f86`) |
+| 1101 | [ahci-build-1: `ahci`'s standalone release build no longer hangs in LLVM 22 - serving_order fills its list in one pass](1101-ahci-build-1.md) | written | `3444d057` (TheKernel `9580f86`) |
+| 1102 | [toolchain-pin-1: every host crate built with the repository's Rust, not each machine's default](1102-toolchain-pin-1.md) | written | `5cf7a927` (TheKernel `9580f86`) |
+| 1103 | [posix_spawn's scheduling attributes: two review nits (spawn-sched-2)](1103-spawn-sched-2.md) | written | `b5759497` (TheKernel `9580f86`) |
+| 1104 | [The terminal's panes: a split refused when it would not fit, and their colours kept through a crash (term-28)](1104-term-28.md) | written | `7017f001` (TheKernel `9580f86`) |
+| 1105 | [k229-design-1 (K229): the screen drawn by the GPU - a design note before any code](1105-k229-design-1.md) | written | `1ac3280c` (TheKernel `9580f86`) |
+| 1106 | [k229-1 (K229, step 1): the arrow on virtio-gpu's cursor plane, and `idl/gpu.idl`](1106-k229-1.md) | written | `76b05e0d` (TheKernel `9580f86`) |
+| 1107 | [What composing the screen costs at 1024x768, 1920x1080 and 2560x1440 (k229-measure-1, K229's step 2)](1107-k229-measure-1.md) | written | `ba0adc9e` (TheKernel `9580f86`) |
+| 1108 | [taaj::start drains an answer it didn't take (start-drain-1)](1108-start-drain-1.md) | written | `12f81c3d` (TheKernel `9580f86`) |
+| 1109 | [The doubled present a row at a time, and the blend four pixels at a time in SSE2 and NEON (k229-2, K229's step 2)](1109-k229-2.md) | written | `83509374` (TheKernel `9580f86`) |
+| 1110 | [One file chooser per session: the design, and the display's routing host-tested (chooser-session-2)](1110-chooser-session-2.md) | written | `5c0b9991` (TheKernel `9580f86`) |
+| 1111 | [A buried handle with DEBUG lets its process go (debug-buried-1)](1111-debug-buried-1.md) | written | `9df6c81f` (TheKernel `9580f86`) |
+| 1112 | [An administrator's file choices start in their home again (chooser-admin-1)](1112-chooser-admin-1.md) | written | `f854a729` (TheKernel `9580f86`) |
+| 1113 | [LLDB on TheTaaJ itself: the design, the libc gaps, the size (k262-1)](1113-k262-1.md) | written | `41de3fbc` (TheKernel `9580f86`) |
+| 1114 | [One Rust for the tree: ready-check compares every rust-toolchain.toml (toolchain-check-1)](1114-toolchain-check-1.md) | written | `a8d3e36c` (TheKernel `9580f86`) |
+| 1115 | [libc-drain-1: libc's `ask_init` takes init's answer left at its answer channel, and closes the handle it carries, before closing the channel - a child started stopped is no longer left stopped for ever](1115-libc-drain-1.md) | written | `f32d2a5c` (TheKernel `9580f86`) |
+| 1116 | [Rows that say what is built: K181 Done, K248's racing merged, K206's first step (rows-true-7)](1116-rows-true-7.md) | written | `f942fa02` (TheKernel `9580f86`) |
+| 1117 | [netescape's late datagrams: a child's socket settled before the next child (netescape-1)](1117-netescape-1.md) | written | `a16d867c` (TheKernel `9580f86`) |
+| 1118 | [displayescape-test-1: the window step of the escape fuzzer, booted - Ctrl+Space on and off into its victim, every attempt refused](1118-displayescape-test-1.md) | written | `a0b6f75a` (TheKernel `9580f86`) |
+| 1119 | [cargo on TheTaaJ from a local crate mirror (cargo-mirror-1: K261)](1119-cargo-mirror-1.md) | written | `204a4844` (TheKernel `9580f86`) |
+| 1120 | [A message with handles copied once, and a server's answer and next wait in one system call (k251-1, K251)](1120-k251-1.md) | written | `4eadbc3c` (TheKernel `9580f86`) |
+| 1121 | [The slot block checked by fsck, Argon2id's memory shown given back, and a design for keeping the key across an fs restart (k109-rest-1: K109's leftovers)](1121-k109-rest-1.md) | written | `1a5c8260` (TheKernel `9580f86`) |
+| 1122 | [The system disk stays open across a restart of the file service: its key kept in fs's hold (k109key-1: K109)](1122-k109key-1.md) | written | `86622c40` (TheKernel `9580f86`) |
+| 1123 | [K106's rest: programs a user builds, signed with a developer key an administrator trusts for that user alone (k106-dev-1)](1123-k106-dev-1.md) | written | `9c407151` (TheKernel `9580f86`) |
+| 1124 | [K106's rest: every test's own programs through the one signing step; a design for the release key and for programs a user builds (k106-rest-1)](1124-k106-rest-1.md) | written | `ff8cd452` (TheKernel `9580f86`) |
+| 1125 | [The network service measured with several connections at once; loopback's sums and frames dropped (K203, k203-1)](1125-k203-1.md) | written | `93ce2b8d` (TheKernel `9580f86`) |
+| 1126 | [The network measured beside Linux over a tap, and TCP tuned (k228-1, K228's steps 0 and 5)](1126-k228-1.md) | written | `92ba00f9` (TheKernel `9580f86`) |
+| 1127 | [A client's lent memory copied rather than mapped, measured: no faster, so not taken (fs-copy-1)](1127-fs-copy-1.md) | written | `94e1087b` (TheKernel `9580f86`) |
+| 1128 | [A small file's commit on the CPU: the copies of directory entries cut (j115-8, J115)](1128-j115-8.md) | written | `75abc246` (TheKernel `9580f86`) |
+| 1129 | [fs's block cache grows with use and gives memory back when it runs short (j115-9, J115)](1129-j115-9.md) | written | `9d4bf8fe` (TheKernel `9580f86`) |
+| 1130 | [A clone written in on the machine, watches told of a roll back, and when a snapshot was taken (j114-rest-1, J114)](1130-j114-rest-1.md) | written | `a3db3638` (TheKernel `9580f86`) |
+| 1131 | [K184's leftovers, part 1: mnt's narrow key channel, a removed key file wiped, a killed session's key let go (k184-rest-1)](1131-k184-rest-1.md) | written | `50c6d626` (TheKernel `9580f86`) |
+| 1132 | [K184's leftovers, part 2: a volume made on TheTaaJ through keyd, under the system ring's key derived for it (k184-rest-2)](1132-k184-rest-2.md) | written | `699bddd5` (TheKernel `9580f86`) |
+| 1133 | [K184's leftovers, part 3: an administrator's own key (k184-rest-3)](1133-k184-rest-3.md) | written | `e31607c3` (TheKernel `9580f86`) |
+| 1134 | [K184's leftovers, part 4: a key file removed and wiped in one call, crash-safe by a record (k184-rest-4)](1134-k184r4-1.md) | written | `ea645532` (TheKernel `9580f86`) |
+| 1135 | [CMake's archives, ctest's timeout and ctest ten times on TheTaaJ (k263-1)](1135-k263-1.md) | written | `849fabe8` (TheKernel `9580f86`) |
+| 1136 | [A program's heap made of swapd's paged objects, opt-in (k208-1, K208's first step)](1136-k208-1.md) | written | `dea84ec8` (TheKernel `9580f86`) |
+| 1137 | [k264-1: TheTaaJ's own Python tools run on TheTaaJ, subprocess's cwd= without fork, and CPython's own tests counted (K264)](1137-k264-1.md) | written | `eef02f36` (TheKernel `9580f86`) |
+| 1138 | [RISC-V on the network: a card in memory, the wire and QEMU's network, checked end to end (k169-1, K169)](1138-k169-1.md) | written | `27746d39` (TheKernel `9580f86`) |
+| 1139 | [k168-1: every Tier 1 test on both CPUs, or why not - the list rechecked, and the PC's scripts on AArch64 unchanged (K168)](1139-k168-1.md) | written | `8d24cefb` (TheKernel `9580f86`) |
+| 1140 | [k168-2: more of the PC's tests on AArch64, unchanged, through tools/on-aarch64.sh (K168)](1140-k168-2.md) | written | `c85bac69` (TheKernel `9580f86`) |
+| 1141 | [k180-2: BLAKE2s, ours takes over (K180 step 2) - HACL*'s formally verified BLAKE2s as the audited one to test ours against, BLAKE2's official KAT, RFC 7693's self-test; ML-KEM-768 and ML-DSA-65 left as entry 921 left them](1141-k180-2.md) | written | `39c06a78` (TheKernel `9580f86`) |
+| 1142 | [libcgaps-1 (K262): the libc calls LLDB's trial compile found missing](1142-libcgaps-1.md) | written | `dab6bbda` (TheKernel `9580f86`) |
+| 1143 | [The network service takes a few messages a socket a turn (net-drain-1)](1143-net-drain-1.md) | written | `eb910bd9` (TheKernel `9580f86`) |
+| 1144 | [cargo with no mirror ends with an error, not a panic (cargo-curl-1)](1144-cargo-curl-1.md) | written | `c97e773f` (TheKernel `9580f86`) |
+| 1145 | [A read past one message: no READ asked only to find links, no STAT, no object a file (j115-10, J115)](1145-j115-10.md) | written | `7dab8ae0` (TheKernel `9580f86`) |
+| 1146 | [k232-design-1 (K232): high-DPI, several monitors, touch - a design note before any code](1146-k232-design-1.md) | written | `3f1591a4` (TheKernel `9580f86`) |
+| 1147 | [Every line of `devices/` run by its host tests again (devices-cover-1)](1147-devices-cover-1.md) | written | `b77830a0` (TheKernel `9580f86`) |
+| 1148 | [Three test scripts that full-1222 outgrew, and suspend64 left known-failing (fix1222-scripts-1)](1148-fix1222-scripts-1.md) | written | `f7ea6f0f` (TheKernel `9580f86`) |
+| 1149 | [open-max-1 (K264, J22): 256 descriptors a program](1149-open-max-1.md) | written | `de97e6bb` (TheKernel `56c36fa`) |
+| 1150 | [kernel-build-1 (J22 step 1): TheTaaJ builds its kernel with cargo](1150-kernel-build-1.md) | written | `3e95aa91` (TheKernel `56c36fa`) |
+| 1151 | [user-build-1 (J22 step 2): TheTaaJ builds its programs with cargo](1151-user-build-1.md) | written | `3c2ecf74` (TheKernel `56c36fa`) |
+| 1152 | [k262-2 (K262 step 2): LLDB runs on TheTaaJ](1152-k262-2.md) | written | `34d3a604` (TheKernel `56c36fa`) |
+| 1153 | [j110-1 (J110): AArch64's LLVM and rustc tests back in test64](1153-j110-1.md) | written | `4c0844ec` (TheKernel `56c36fa`) |
+| 1154 | [stall64-test's stall in the middle of the writing again: stall-test.sh writes 3000 files on x86_64 (400 on AArch64), killcheck takes up to 10000 - faster small-file writes had finished all 400 before the stall took hold (full-m4a's one failure)](1154-stall-1.md) | written | `e5739ca2` (TheKernel `dd10c87`) |
+| 1155 | [k185-design-1 (K185): a terminal for SSH sessions, and logging in as another user - a design note before any code](1155-k185-design-1.md) | written | `23c90a65` (TheKernel `6212584`) |
+| 1156 | [pty-1 (K185): the SSH session's terminal, its pure part - `input::pty`](1156-pty-1.md) | written | `f96b181e` (TheKernel `6212584`) |
+| 1157 | [pty-2 (K185): the SSH session's terminal on channels - `taaj::pty::Session`](1157-pty-2.md) | written | `866cef04` (TheKernel `6212584`) |
+| 1158 | [winch-1 (K185): a terminal's new size told to the shell - `stream::RESIZED`, SIGWINCH, TERM from the environment](1158-winch-1.md) | written | `e46c0e48` (TheKernel `6212584`) |
+| 1159 | [sshd-3 (K185 step 2): a terminal and a shell over SSH](1159-sshd-3.md) | written | `7771ba38` (TheKernel `6212584`) |
+| 1160 | [logind-1 (K185): logging in as another user over SSH - logind, its proof, the users' key lists, `sshkey`](1160-logind-1.md) | written | `a9a817f2` (TheKernel `6212584`) |
+| 1161 | [The wake's log lines kept: vconsole sets up its reset device again and finishes its batch when stopped, and the kernel writes PCI back before the other CPUs run (suspend-lines-1)](1161-suspend-lines-1.md) | written | `8452b34b` (TheKernel `6212584`) |
+| 1162 | [A file opened to read and write as a new program's standard input (spawn-stdin-1)](1162-spawn-stdin-1.md) | written | `2e34d309` (TheKernel `6212584`) |
+| 1163 | [open-dir-1: a directory opened only to read opens, as on Linux](1163-open-dir-1.md) | written | `e5e59217` (TheKernel `6212584`) |
+| 1164 | [named-sem-1: named semaphores working, over `/shm`](1164-named-sem-1.md) | written | `4a95ecec` (TheKernel `6212584`) |
+| 1165 | [sigqueue-1: a signal's info, sigqueue, and queued real-time signals](1165-sigqueue-1.md) | written | `102f2b00` (TheKernel `6212584`) |
+| 1166 | [Exec that keeps the pid, step 7: the keyboard handed on by an exec (j57-7)](1166-j57-7.md) | written | `92506188` (TheKernel `6212584`) |
+| 1167 | [repro-1 (J25, J97): the same bytes from any checkout](1167-repro-1.md) | written | `d8dbad6a` (TheKernel `6212584`) |
+| 1168 | [A port dropped under its channel's lock: one CPU spinning on a lock it held (deadlock-1)](1168-deadlock-1.md) | written | `d3fa320d` (TheKernel `6212584`) |
+| 1169 | [dump-slot-1: `tfstool dump` takes the live slot as a mount does](1169-dump-slot-1.md) | written | `7093fbbe` (TheKernel `6212584`) |
+| 1170 | [init-giveup-1: quick ends paused before a restart, and a refused start said](1170-init-giveup-1.md) | written | `4f811d36` (TheKernel `6212584`) |
+| 1171 | [K265: big tools' start measured again - clang 13 s to 0.73 s on AArch64 (big-tools-1, measured, no code)](1171-big-tools-1.md) | written | `29f96a60` (TheKernel `6212584`) |
+| 1172 | [logind-2 (K185 step 6): a remote session's key ring and files' key - keyd's Join, the password on the session's terminal, LOCKED for a command](1172-logind-2.md) | written | `a74873ab` (TheKernel `6212584`) |
+| 1173 | [keyhost-1 (K185 step 7): the machine's host key in keyd - keyring.host, and Fresh: logind refuses a session id keyd did not sign just now](1173-keyhost-1.md) | written | `7910d2b0` (TheKernel `6212584`) |
+| 1174 | [sshd-4 (K185 step 5): the machine's sshd - every user as themselves, through logind](1174-sshd-4.md) | written | `ac3fff51` (TheKernel `6212584`) |
+| 1175 | [sshd-k7 (K185 step 7, sshd's half): the machine's sshd signs with a host key kept by keyd, and listens on port 22](1175-sshd-k7.md) | written | `aad5d7a2` (TheKernel `6212584`) |
+| 1176 | [users-system-1 (K108, M4): ordinary users see /system, read-only](1176-users-system-1.md) | written | `11d9dcd3` (TheKernel `6212584`) |
+| 1177 | [sshd-boot-1 (K185, M4): the machine's sshd off by default, kept on at boot by an administrator](1177-sshd-boot-1.md) | written | `8b11979b` (TheKernel `6212584`) |
+| 1178 | [settings-guard-1 (K185 U2, K150): guarded settings - `ssh.admins` changed only on `settings.admin`](1178-settings-guard-1.md) | written | `fc173549` (TheKernel `6212584`) |
+| 1179 | [user-settings-1 (K108): ordinary users change the ordinary settings](1179-user-settings-1.md) | written | `55120a5f` (TheKernel `6212584`) |
+| 1180 | [audit-long-1: a long audit record stopped the audit log for good](1180-audit-long-1.md) | written | `0f326c18` (TheKernel `6212584`) |
+| 1181 | [keycheck-host-1: keyring.host and Fresh checked on the machine](1181-keycheck-host-1.md) | written | `be135708` (TheKernel `6212584`) |
+| 1182 | [sigqueue-check-1: finding 1's check misses a hand-off under load](1182-sigqueue-check-1.md) | written | `08213f34` (TheKernel `6212584`) |
+| 1183 | [dot-sh-1: `.` and `source` in the sh program](1183-dot-sh-1.md) | written | `e8eb0084` (TheKernel `6212584`) |
+| 1184 | [shlib-12 (K216 step 6): the base libc package, and clang on TheTaaJ making dynamic programs and libraries](1184-shlib-12.md) | written | `06a681ec` (TheKernel `6212584`) |
+| 1185 | [libc-dev-1 (K216): the libc-dev package, and clang on TheTaaJ with no flags](1185-libc-dev-1.md) | written | `18dd9781` (TheKernel `6212584`) |
+| 1186 | [shlib-13 (K216 step 7): imaged restarted, libraries upgraded, images let go when memory runs low](1186-shlib-13.md) | written | `1a18583c` (TheKernel `6212584`) |
+| 1187 | [clang-manifest-1 (M4): clang, ld.lld and llvm-ar by name - manifests, /bin, signed](1187-clang-manifest-1.md) | written | `e5cd2eb5` (TheKernel `6212584`) |
+| 1188 | [cxx-paths-1: no build-machine paths in the C++ runtime, its programs, or LLVM for TheTaaJ](1188-cxx-paths-1.md) | written | `be3bf47e` (TheKernel `6212584`) |
+| 1189 | [k262-3 (K262 step 3): breaking into a running program with lldb on TheTaaJ - `process interrupt`, Ctrl+C, `bt`, `continue`, `process kill`](1189-k262-3.md) | written | `7e91357a` (TheKernel `6212584`) |
+| 1190 | [repro-2 (J25, J97): the disks the same bytes](1190-repro-2.md) | written | `4ce3d802` (TheKernel `6212584`) |
+| 1191 | [selfbuild-1 (J97, J25): TheTaaJ's build of its programs, make's way](1191-selfbuild-1.md) | written | `a8a09745` (TheKernel `6212584`) |
+| 1192 | [selfbuild-5 (J97, J25 step 5): tfstool and pkgtool for TheTaaJ, and a boot test of TheTaaJ making the host's disk](1192-selfbuild-5.md) | written | `c88e50da` (TheKernel `6212584`) |
+| 1193 | [buildrs-1 (J97, J25): no build scripts - TheTaaJ's programs are make's own bytes](1193-buildrs-1.md) | written | `91504ee8` (TheKernel `6212584`) |
+| 1194 | [selfbuild-2 (J97, J25 step 2): TheTaaJ builds its C library with the Makefile's commands](1194-selfbuild-2.md) | written | `96bceaf0` (TheKernel `6212584`) |
+| 1195 | [selfbuild-3 (J97, J25 step 3): TheTaaJ builds its own loaders - stage 1, the MBR, stage 2 and both UEFI loaders, the same bytes as make's](1195-selfbuild-3.md) | written | `99ab828f` (TheKernel `6212584`) |
+| 1196 | [selfbuild-4 (J97, J25 step 4): TheTaaJ signs its own kernels - kernel-sign built for TheTaaJ, kernel-key.h and both signatures the same bytes as make's](1196-selfbuild-4.md) | written | `6f507e75` (TheKernel `6212584`) |
+| 1197 | [selfbuild-6 (J97, J25 step 6): TheTaaJ makes its own images - esptool (TheTaaJ's FAT code, mkfs.fat and mtools' bytes) and mkiso for TheTaaJ, both EFI partitions and the ISO the same as make's](1197-selfbuild-6.md) | written | `fee499ab` (TheKernel `6212584`) |
+| 1198 | [image-strip-1 (J97/J25): the image's kernel stripped by LLVM's tool, not GNU's](1198-image-strip-1.md) | written | `8e35e900` (TheKernel `6212584`) |
+| 1199 | [selfbuild-7 (J97, J25 steps 7 and 8): TheTaaJ builds itself - one generated script for its sh builds the PC's whole image and a test disk from a copy of the tree, and on the host, by TheTaaJ's sh language, it is make's build, 246 files of 246, byte for byte](1199-selfbuild-7.md) | written | `14900eb5` (TheKernel `6212584`) |
+| 1200 | [selfbuild-a64-1 (J97, J25): TheTaaJ builds itself on AArch64 - the self-build's driver for AArch64's image, 236 files of 236 make's on the host, and the steps' boot tests for AArch64, with limits from the host's measured run](1200-selfbuild-a64-1.md) | written | `4452711d` (TheKernel `6212584`) |
+| 1201 | [k264-2: a link from a directory descriptor leads where it should, O_NOFOLLOW, SIGPIPE on every stream, and the next CPython modules (K264)](1201-k264-2.md) | written | `1ceb2696` (TheKernel `6212584`) |
+| 1202 | [k264-3: a file is numbered as itself, not by its name; O_NOFOLLOW in the file protocol; a partial count where a stream ends part way (K264)](1202-k264-3.md) | written | `127c5fb4` (TheKernel `6212584`) |
+| 1203 | [llvm-manifests-1: llc, llvm-mc and llvm-tblgen run by name](1203-llvm-manifests-1.md) | written | `69f9a57d` (TheKernel `6212584`) |
+| 1204 | [K212: where a start's time goes on full-1218 - the read first, then init's answer (spawn-8, measured, no code)](1204-spawn-8.md) | written | `6b4c300b` (TheKernel `6212584`) |
+| 1205 | [K?-cpu2-idle closed: 40 four-CPU AArch64 boots, every CPU ran a spinner (cpu2-idle-close)](1205-cpu2-idle-close.md) | written | `da87b585` (TheKernel `6212584`) |
+| 1206 | [m4-all-1: every M4 branch in one tree for the night test - and three bugs that only the combination showed](1206-m4-all-1.md) | written | `b7c465ba` (TheKernel `6212584`) |
+| 1207 | [kernel-keyring-1: the kernel signed with a key keyd keeps](1207-kernel-keyring-1.md) | written | `88a3a3a2` (TheKernel `6212584`) |
+| 1208 | [check-lines-1: two tests find their lines when the serial log puts another one beside them](1208-check-lines-1.md) | written | `c55dd637` (TheKernel `6212584`) |
+| 1209 | [rows-m5-1: K201's rest written as a decision with its design, K285 (a key held for ever after kbd restarts), intremap64's leak check explained](1209-rows-m5-1.md) | written | `d238bbed` (TheKernel `6212584`) |
+| 1210 | [sigqueue-2 (M4): real-time signals in order - none delivered into another's entry, and none ahead of its own deferred ones](1210-sigqueue-2.md) | written | `8f463da9` (TheKernel `6212584`) |
+| 1211 | [swap-default-1 (K208's default): every program and service given names may have its heap swapped, but those swapd works through, each saying why](1211-swap-default-1.md) | written | `43243147` (TheKernel `1779f71`) |
+| 1212 | [swapd-safe-1 (K208): a full volume or an unreadable page stops nobody but the program it is lost to; a first touch waits only while reclaim gets somewhere](1212-swapd-safe-1.md) | written | `54b7d13e` (TheKernel `1779f71`) |
+| 1213 | [j115-12 (J115): a commit's blocks side by side - one run on the disk, not five to seven](1213-j115-12.md) | written | `1512fd62` (TheKernel `1779f71`) |
+| 1214 | [j115-11: a Rust program's small blocks from size-class pieces - and fs's big cache back](1214-j115-11.md) | written | `f56ecedb` (TheKernel `1779f71`) |
+| 1215 | [damage-1: a block damaged from the host, for the scrub to mend](1215-damage-1.md) | written | `7b3c874c` (TheKernel `1779f71`) |
+| 1216 | [k228-2 (K228 step 1): 64 transmit buffers in the virtio network driver - several cut-up segments in the card at once, not one](1216-k228-2.md) | written | `b4dda316` (TheKernel `1779f71`) |
+| 1217 | [pipebench-1 (K251, M6): a pipe's round trip beside Linux's; schedbench builds for Linux again](1217-pipebench-1.md) | written | `6fc7480c` (TheKernel `1779f71`) |
+| 1218 | [k293-1 (K293): a slow swapd turns a heap's swap off for a while, not for good; a channel swapd cannot watch again ends what it served](1218-k293-1.md) | written | `99330a43` (TheKernel `1779f71`) |
+| 1219 | [k291-1 (K291): MEMORY_DISCARD waits out a page on its way in or out - zero at its next touch, never old bytes put back](1219-k291-1.md) | written | `e3a7839e` (TheKernel `1779f71`) |
+| 1220 | [k294-1 (K294): a page that cannot be had ends its toucher, said why - not a wait for ever, nor zeros](1220-k294-1.md) | written | `d6e76d08` (TheKernel `1779f71`) |
+| 1221 | [j115-13 (J115): requests answered on a channel of the client's own - open files', and path requests through a private root - no answer channel made for each](1221-j115-13.md) | written | `1d763e25` (TheKernel `1779f71`) |
+| 1222 | [k289-1 (K289): swap memory counted against its program - `Swap` is a session's piece; swapd refuses LiveMemory](1222-k289-1.md) | written | `41a4f659` (TheKernel `1779f71`) |
+| 1223 | [k286-1 (K286): the registry waits on a port - 256 namespaces, not 30](1223-k286-1.md) | written | `5b41c81b` (TheKernel `1779f71`) |
+| 1224 | [k292-1 (K292): `swap no` where swap must never be - keys, and swap's own path](1224-k292-1.md) | written | `e496e47d` (TheKernel `1779f71`) |
+| 1225 | [paged-guard-1: a Fresh page in an object without ZERO is asked for, not spun on](1225-paged-guard-1.md) | written | `d1dae9d6` (TheKernel `1779f71`) |
+| 1226 | [k287-1 (K287): init's watchdog gives a slow service more time while memory is short](1226-k287-1.md) | written | `9c8c335a` (TheKernel `1779f71`) |
+| 1227 | [m5-review-2: an independent review of k293-1, k291-1, k294-1, k289-1, k286-1 and k292-1, and its fixes](1227-m5-review-2.md) | written | `73f00f1d` (TheKernel `1779f71`) |
+| 1228 | [rows-true-m7m8-1: M7's and M8's item rows say what is built](1228-rows-true-m7m8-1.md) | written | `a05c6537` (TheKernel `1779f71`) |
+| 1229 | [k246-init-1 (K246, K83): a power profile's disk choices reach the system disk's driver - init's half](1229-k246-init-1.md) | written | `274eb706` (TheKernel `1779f71`) |
+| 1230 | [m5-boot-1: m5-all-1's first boots - fscheck's link on the RAM store, and a private root left on an fs that ended](1230-m5-boot-1.md) | written | `766c72f9` (TheKernel `1779f71`) |
+| 1231 | [m5-swap-1: a first touch waits for a pager that is behind - swapcheck was ended with the machine out of memory](1231-m5-swap-1.md) | written | `b09fcd5b` (TheKernel `1779f71`) |
+| 1232 | [virtio-zero-1: QEMU's "zero sized buffers are not allowed" - a disk left running by the self-test's blk - and a blk that never gives up on a broken disk](1232-virtio-zero-1.md) | written | `34ae22ae` (TheKernel `1779f71`) |
+| 1233 | [k212-shared-images-1: a program another spawner started is not read again - the file service's image, made the spawner's own](1233-k212-shared-images-1.md) | written | `628e4879` (TheKernel `8fb4aad`) |
+| 1234 | [A call's switch made straight to the thread it wakes: `wake_and_wait` (k251-switch-1, K251)](1234-k251-switch-1.md) | written | `eb5d71fe` (TheKernel `8fb4aad`) |
+| 1235 | [m6-test-1: aarch64-imaged's package check finds its line anywhere in a line](1235-m6-test-1.md) | written | `fa673a70` (TheKernel `8fb4aad`) |
+| 1236 | [k245-smp-1 (K245): hibernate with more than one CPU - the others parked for the snapshot, put in INIT's wait for the restore, and started again by the image's kernel](1236-k245-smp-1.md) | written | `1326b2e5` (TheKernel `37e4c7d`) |
+| 1237 | [k246-kept-1 (K246): the power profile kept across boots](1237-k246-kept-1.md) | written | `95661a03` (TheKernel `37e4c7d`) |
+| 1238 | [ntp-slew-1 (K156): network time that stays right - slewed, and asked again each hour](1238-ntp-slew-1.md) | written | `6e30d68c` (TheKernel `37e4c7d`) |
+| 1239 | [brightness-1 (K220): a brightness control, kept across boots](1239-brightness-1.md) | written | `7d605eea` (TheKernel `37e4c7d`) |
+| 1240 | [lock-blank-1 (K244, K125): the screen locks as it goes off, if asked](1240-lock-blank-1.md) | written | `9daad2f7` (TheKernel `37e4c7d`) |
+| 1241 | [top-idle-1 (K157, K247): `top` says what the CPUs did while idle](1241-top-idle-1.md) | written | `c370a07d` (TheKernel `37e4c7d`) |
+| 1242 | [Wi-Fi end to end without a radio: a simulated access point, the station, `wlan`, `wifi` and a boot test (k218-sim-1)](1242-k218-sim-1.md) | written | `bd5e0f25` (TheKernel `37e4c7d`) |
+| 1243 | [k285-1 (M5, K285): a keyboard driver that starts again lets go of every key held - no key repeats for ever after kbd, hid or usbhid restarts](1243-k285-1.md) | written | `f634f6e3` (TheKernel `37e4c7d`) |
+| 1244 | [evict-race-1: an eviction freed a frame a mapping made meanwhile still mapped](1244-evict-race-1.md) | written | `28002bec` (TheKernel `37e4c7d`) |
+| 1245 | [k208-zero-1 (K208, the kernel's half): a swap object's pages never stored are the kernel's zeros](1245-k208-zero-1.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
+| 1246 | [rows-m5-2: six of the M5 stack's journal entries brought in (m5-all-1 has their code, not their entries); K208's and J115's rows brought up to m5-all-1](1246-rows-m5-2.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
+| 1247 | [supply-limit-1 (K208): a pager's answer refused at the maker's limit ends its toucher, not leaves it waiting](1247-supply-limit-1.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
+| 1248 | [swapd-hostile-1 (K208): swap 2 - swapd makes the channels it reads from, so no program can make it wait for ever](1248-swapd-hostile-1.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
+| 1249 | [swapd-keep-1 (E5, K208): swapd never forgets a page it could not write, nor gives zeros for one it could not read back](1249-swapd-keep-1.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
+| 1250 | [swapd-port-1 (K208): swapd waits on a port - 256 heap sessions, not 90](1250-swapd-port-1.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
+| 1251 | [virtio-reset-1 (M5, virtio-zero-1's Not done): a virtio device in memory is reset when its driver ends, whatever the way; nic resets its card as it ends and gives up on one that needs a reset](1251-virtio-reset-1.md) | written | `dc42c9f1` (TheKernel `37e4c7d`) |
+| 1252 | [k228-tso64-1 (K228 step 2): 64 KiB segments to the virtio card, as one descriptor each](1252-k228-tso64-1.md) | written | `151aae68` (TheKernel `37e4c7d`) |
+| 1253 | [k228-rx-1 (K228 steps 3 and 4): segments the host joined, taken whole - GUEST_TSO4 with merged receive buffers](1253-k228-rx-1.md) | written | `dffb3f38` (TheKernel `37e4c7d`) |
+| 1254 | [k251-parts-1 (K251): the round trip to a server answering with channel_reply_receive, taken apart](1254-k251-parts-1.md) | written | `614f51f9` (TheKernel `37e4c7d`) |
+| 1255 | [r2-test-1: night-r2-1's full test - a pager behind its file service, an NMI with a program's tables, ipcparts' own calls, and an AArch64 crash not yet explained](1255-r2-test-1.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
+| 1256 | [bt-smp-1 (M7, K219): LE Secure Connections pairing, the security manager](1256-bt-smp-1.md) | written | `a9aa3d29` (TheKernel `3b670d7`) |
+| 1257 | [bt-le-1 (M7, K219): btd connects to the LE device the user names, pairs with it, and keeps the bond](1257-bt-le-1.md) | written | `4f3ce213` (TheKernel `3b670d7`) |
+| 1258 | [bt-att-1 (M7, K219): the ATT client, GATT discovery and HID over GATT](1258-bt-att-1.md) | written | `473a9643` (TheKernel `3b670d7`) |
+| 1259 | [bt-hogp-1 (M7, K219): a paired LE keyboard types, and comes back by itself](1259-bt-hogp-1.md) | written | `640a8398` (TheKernel `3b670d7`) |
+| 1260 | [bt-classic-1 (M7, K219): btd pairs with a classic Bluetooth device, Secure Connections only](1260-bt-classic-1.md) | written | `ddfe31b6` (TheKernel `3b670d7`) |
+| 1261 | [bt-sim-1 (M7, K219): a Bluetooth keyboard pairs and types in a boot, with no radio](1261-bt-sim-1.md) | written | `37046dd5` (TheKernel `3b670d7`) |
+| 1262 | [bt-classic-hid-1 (M7, K219): a classic Bluetooth keyboard types](1262-bt-classic-hid-1.md) | written | `53525177` (TheKernel `3b670d7`) |
+| 1263 | [bt-classic-again-1 (M7, K219): a bonded classic keyboard comes back by itself](1263-bt-classic-again-1.md) | written | `fe8fe3fb` (TheKernel `3b670d7`) |
+| 1264 | [bt-bond-1-format (M7, K219): the bond table's form on disk](1264-bt-bond-1-format.md) | written | `7c9c2cd9` (TheKernel `3b670d7`) |
+| 1265 | [bt-keyring-1 (M7, K219): btd keeps its Bluetooth bonds across boots, sealed by the keyring](1265-bt-keyring-1.md) | written | `a29a653b` (TheKernel `3b670d7`) |
+| 1266 | [k235-window-1 (K235, step 2): NetSurf draws in a TheTaaJ window, and takes its keys, pointer, wheel, resizes and close box](1266-k235-window-1.md) | written | `85b1bdfc` (TheKernel `3b670d7`) |
+| 1267 | [k235-web-1 (K235, step 3): NetSurf fetches http and https over TheTaaJ's own TCP and TLS, and shows PNG and JPEG by the image crate](1267-k235-web-1.md) | written | `c58891be` (TheKernel `3b670d7`) |
+| 1268 | [k235-fonts-1 (K235, step 4): NetSurf draws its text with TheTaaJ's TrueType rasteriser](1268-k235-fonts-1.md) | written | `9da19493` (TheKernel `3b670d7`) |
+| 1269 | [k235-fonts-2 (K235): NetSurf's sans-serif and serif in DejaVu Sans and DejaVu Serif, and TrueType text in every NetSurf boot test](1269-k235-fonts-2.md) | written | `126e0e81` (TheKernel `3b670d7`) |
+| 1270 | [aa64-stack-slot-1: an exited thread's stack freed while its CPU was still on it - `reap` read the `leaving` flag before asking whether the thread was off its CPU](1270-aa64-stack-slot-1.md) | written | `2f33bcc3` (TheKernel `3b670d7`) |
+| 1271 | [nmi-tables-1: an NMI on the kernel's own tables loads nothing - the machine resets that round 3's fault tests met](1271-nmi-tables-1.md) | written | `67473588` (TheKernel `3b670d7`) |
+| 1272 | [login-dummy-1: a shell's start hashes nothing for the log-in - power64's second boot ran out of its minute](1272-login-dummy-1.md) | written | `c9f120d9` (TheKernel `3b670d7`) |
+| 1273 | [tstates-apply-1 (M7, K157): the T-states applied - IA32_CLOCK_MODULATION written](1273-tstates-apply-1.md) | written | `432987a3` (TheKernel `e5ffca9`) |
+| 1274 | [battery-trip-1 (M7, K17): a battery's `_BTP` trip, and a boot with a battery that notifies](1274-battery-trip-1.md) | written | `1d760255` (TheKernel `e5ffca9`) |
+| 1275 | [sysinfo-temp-1 (M7, K243): the temperatures in `sysinfo`, and K243's stale row corrected](1275-sysinfo-temp-1.md) | written | `485bb072` (TheKernel `e5ffca9`) |
+| 1276 | [device-idle-init-1 (M7, K246 and K83): init's half of device-idle-2 - the `power.profile` grant and the drivers' `options`](1276-device-idle-init-1.md) | written | `1b756cd1` (TheKernel `e5ffca9`) |
+| 1277 | [screen-after-wake-1 (M7, K158): the screen on QEMU's standard VGA after an S3 wake](1277-screen-after-wake-1.md) | written | `ae0bdc65` (TheKernel `e5ffca9`) |
+| 1278 | [i2c-hid-1 (M7, K220): a laptop's touchpad on I2C - found in the firmware, driven, made a pointer](1278-i2c-hid-1.md) | written | `2a644a5f` (TheKernel `e5ffca9`) |
+| 1279 | [aml-fuzz-1 (M7, K17/K243 follow-up): the AML interpreter fuzzed as a whole, and two more panics it found](1279-aml-fuzz-1.md) | written | `47110861` (TheKernel `e5ffca9`) |
+| 1280 | [k239-lead-1 (M7, K239): the sound's lead down to 10 ms, stepping back after a stall, and `soundlag` to measure it](1280-k239-lead-1.md) | written | `0e427ba2` (TheKernel `e5ffca9`) |
+| 1281 | [k240-uac2-1 (M7, K240): USB Audio Class 2 speakers - the clock's rates asked and set; feedback endpoints found; the descriptor parser fuzzed](1281-k240-uac2-1.md) | written | `f2fa9508` (TheKernel `e5ffca9`) |
+| 1282 | [k240-feedback-1 (M7, K240): an asynchronous USB speaker's feedback followed - batches paced at the rate it asks for](1282-k240-feedback-1.md) | written | `8b8c7c32` (TheKernel `e5ffca9`) |
+| 1283 | [k241-codecs-1 (M7, K241): HD Audio quirks for real PCs - Realtek's and Conexant's codecs, EAPD and GPIO amplifier enables, entries per machine by subsystem id](1283-k241-codecs-1.md) | written | `e3bba2cd` (TheKernel `e5ffca9`) |
+| 1284 | [k238-fmp4-1 (M7, K238): fragmented MP4 - `.m4a` files written as fragments are played](1284-k238-fmp4-1.md) | written | `7a67e2f5` (TheKernel `e5ffca9`) |
+| 1285 | [k242-midi-3 (M7, K242): MIDI's other controls - RPN 0 (the bend's range), tuning, vibrato from the wheel and aftertouch, a reverb](1285-k242-midi-3.md) | written | `a241b1c7` (TheKernel `e5ffca9`) |
+| 1286 | [virtio-reset-2 (M5, virtio-reset-1's Not done): hid, vsound, vconsole and gpu give up on a device that says it needs a reset; vsound's and gpu's waits on the device bounded](1286-virtio-reset-2.md) | written | `84849ab3` (TheKernel `e5ffca9`) |
+| 1287 | [k288-1 (K288, M5): swap on a full disk gives its pages back - the kernel takes a page only if no later STORE of it is on its way; no new swap until the disk has room](1287-k288-1.md) | written | `028dcdd1` (TheKernel `e5ffca9`) |
+| 1288 | [fs-mount-mem-1: fs's cache stops growing while memory is short, not only once fs has heard of it](1288-fs-mount-mem-1.md) | written | `4b84b27f` (TheKernel `e5ffca9`) |
+| 1289 | [k212-images-2 (K212): room of its own for programs' images, files past one MAP shared, a refused MAP remembered, a linked program's priority tested](1289-k212-images-2.md) | written | `bce7ecc1` (TheKernel `e5ffca9`) |
+| 1290 | [k251-port-1 (K251): reply-and-receive for a server that waits on a port](1290-k251-port-1.md) | written | `5f55f87a` (TheKernel `e5ffca9`) |
+| 1291 | [k228-notes-1 (K228): a joined segment acknowledged at once; no message-sized buffers on the NIC paths' stacks](1291-k228-notes-1.md) | written | `95d1f00c` (TheKernel `e5ffca9`) |
+| 1292 | [k92-objects-design-1 (K92): the shared zero page for memory objects' unwritten pages - a design, not built](1292-k92-objects-design-1.md) | written | `14b7389e` (TheKernel `e5ffca9`) |
+| 1293 | [k92-objects-1 (K92): the shared zero page for memory objects' unwritten pages, built](1293-k92-objects-1.md) | written | `06aaa70b` (TheKernel `e5ffca9`) |
+| 1294 | [k270-scrollback-1 (M8, K270): thousands of lines of scrollback in the same memory, and the terminal's parser fuzzed](1294-k270-scrollback-1.md) | written | `0ecb5b24` (TheKernel `e5ffca9`) |
+| 1295 | [k274-fold-1 (M8, K274): the terminal's search matches every script's letters whatever their case, and its count keeps up with output](1295-k274-fold-1.md) | written | `944726d9` (TheKernel `e5ffca9`) |
+| 1296 | [k273-wrap-word-1 (M8, K273): a double click takes a wrapped path or address whole](1296-k273-wrap-word-1.md) | written | `0da1ea47` (TheKernel `e5ffca9`) |
+| 1297 | [k269-reports-1 (M8, K269): DECRQSS, the tab stops' report, DECST8C, 1049's origin mode, a blinking cursor](1297-k269-reports-1.md) | written | `67a74561` (TheKernel `e5ffca9`) |
+| 1298 | [k271-notice-1 (M8, K271): a refused split says why in the pane](1298-k271-notice-1.md) | written | `89605708` (TheKernel `e5ffca9`) |
+| 1299 | [k268-paths-1 (M8, K268): a path typed is coloured by what it names, as fish does](1299-k268-paths-1.md) | written | `a0a365ab` (TheKernel `e5ffca9`) |
+| 1300 | [k269-margins-1 (M8, K269): left and right margins (DECLRMM, DECSLRM)](1300-k269-margins-1.md) | written | `0b8e07a2` (TheKernel `e5ffca9`) |
+| 1301 | [Rows that say what is merged: K217, K229, K232, K233, K234, K279, K127 (rows-m8-1)](1301-rows-m8-1.md) | written | `1cad839a` (TheKernel `e5ffca9`) |
+| 1302 | [k217-cta-1 (M8, K217): a monitor's CTA-861 extension read](1302-k217-cta-1.md) | written | `7b079273` (TheKernel `e5ffca9`) |
+| 1303 | [k217-modes-1 (M8, K217): bochs and virtio-gpu offer a monitor's CTA-861 modes](1303-k217-modes-1.md) | written | `4bb8b416` (TheKernel `e5ffca9`) |
+| 1304 | [k217-displayid-1 (M8, K217): a monitor's DisplayID extension read](1304-k217-displayid-1.md) | written | `34156fd3` (TheKernel `e5ffca9`) |
+| 1305 | [k269-decrqm-1 (M8, K269): a program may ask a mode's state (DECRQM)](1305-k269-decrqm-1.md) | written | `a66c8c9d` (TheKernel `e5ffca9`) |
+| 1306 | [k269-columns-1 (M8, K269): columns scrolled sideways (DECBI, DECFI, DECIC, DECDC)](1306-k269-columns-1.md) | written | `0728a4bd` (TheKernel `e5ffca9`) |
+| 1307 | [k234-scripts-1 (M8, K234): Greek and Ukrainian keyboards, xkb's fourth level, Gujarati input](1307-k234-scripts-1.md) | written | `e10784ee` (TheKernel `e5ffca9`) |
+| 1308 | [k279-restart-1 (M8, K279): a session's file chooser started again after a crash](1308-k279-restart-1.md) | written | `a0c5be81` (TheKernel `e5ffca9`) |
+| 1309 | [k127-settings-1 (M8, K127): sticky, slow, bounce and mouse keys kept across boots, and in the settings window](1309-k127-settings-1.md) | written | `23747da6` (TheKernel `e5ffca9`) |
+| 1310 | [k279-door-1 (M8, K279): a registration door for the log-in alone](1310-k279-door-1.md) | written | `46c688b2` (TheKernel `e5ffca9`) |
+| 1311 | [fat-fuzz-1 (K189 follow-up): FAT12/16/32 and exFAT fuzzed, and the panic it found](1311-fat-fuzz-1.md) | written | `b33c1a88` (TheKernel `e5ffca9`) |
+| 1312 | [fuzz-more-1: fonts, TLS and packages fuzzed - a curve that overflowed, a square root that never ended, and glyphs of gigabytes](1312-fuzz-more-1.md) | written | `ace01f3f` (TheKernel `e5ffca9`) |
+| 1313 | [net-fuzz-1 (K189 follow-up): the network service's server answers fuzzed - DNS, DHCP, NTP, and the hosts file](1313-net-fuzz-1.md) | written | `85cc04f9` (TheKernel `e5ffca9`) |
+| 1314 | [net-tcp-fuzz-1 (M5, K189): a TCP connection fuzzed against a hostile peer, its byte streams checked](1314-net-tcp-fuzz-1.md) | written | `bd6b2c32` (TheKernel `e5ffca9`) |
+| 1315 | [files-heap-1 (K295): the file client's requests and replies off the stack - 16 KiB buffers on the heap, from kept spares](1315-files-heap-1.md) | written | `b1205e1f` (TheKernel `e5ffca9`) |
+| 1316 | [ipcparts-line-1: each trace starts on its program's line - ipcparts64's second trace saw nothing](1316-ipcparts-line-1.md) | written | `93120842` (TheKernel `e5ffca9`) |
+| 1317 | [btd-keys-up-1 (M5, K285): btd lets go of every key held as it starts, as the other keyboard drivers do](1317-btd-keys-up-1.md) | written | `defe8e75` (TheKernel `e5ffca9`) |
+| 1318 | [k270-budget-1 (M8, K270): a bigger scrollback - 960 KiB, a byte a character, 20,000 rows](1318-k270-budget-1.md) | written | `eab9ab10` (TheKernel `e5ffca9`) |
+| 1319 | [k271-crash-1 (M8, K271): the other panes' shells, and what runs in them, through a crash of the terminal](1319-k271-crash-1.md) | written | `93c187ae` (TheKernel `e5ffca9`) |
+| 1320 | [k92-discard-1 (K92): heapswap zero's "129 of 128 discarded given back" - the reader's stack, not the discard](1320-k92-discard-1.md) | written | `0773d0cd` (TheKernel `e5ffca9`) |
+| 1321 | [pci-its-line-1: aarch64-pci-test finds init's "started" line anywhere in its line](1321-pci-its-line-1.md) | written | `efb85727` (TheKernel `e5ffca9`) |
+| 1322 | [swap-restart-1 (E5, K208): a program's swap memory goes with the program, not when swapd gets round to it](1322-swap-restart-1.md) | written | `f448e14c` (TheKernel `e5ffca9`) |
+| 1323 | [k270-bmp-1 (M8, K270): the rest of the BMP in two bytes - more history for Cyrillic, Devanagari, CJK](1323-k270-bmp-1.md) | written | `3985e8dd` (TheKernel `e5ffca9`) |
+| 1324 | [k270-more-1 (M8, K270): a second history in the terminal's own memory - past init's 2 MiB](1324-k270-more-1.md) | written | `855140b6` (TheKernel `e5ffca9`) |
+| 1325 | [audio-r4-1: gaps in every sound since the 10 ms lead - the player's "fallen behind" test was a segment, not the controller's FIFO](1325-audio-r4-1.md) | written | `02db4507` (TheKernel `e5ffca9`) |
+| 1326 | [suspend-screen-1 (K158): services restarted after a wake were left "given up", and bochs left the display blanked](1326-suspend-screen-1.md) | written | `33e60ff8` (TheKernel `e5ffca9`) |
+| 1327 | [swap-stall-1 (E5, K89): one level for memory being short, and no unmap for a STORE the channel would refuse](1327-swap-stall-1.md) | written | `c83f4d06` (TheKernel `e5ffca9`) |
+| 1328 | [symbols-256k-1: the kernel's symbol block 256 KiB - round 4's kernel outgrew 128 KiB](1328-symbols-256k-1.md) | written | `5f962852` (TheKernel `e5ffca9`) |
+| 1329 | [k291-2 (K291): a discarded page's copy at swapd is forgotten, and a stale answer from before a discard no longer becomes the page](1329-k291-2.md) | written | `312ea8d1` (TheKernel `96ce722`) |
+| 1330 | [makefile-race-1: `user-files-check` on a fresh tree - the build directory first, and its second run in the right directory](1330-makefile-race-1.md) | written | `a70c54e8` (TheKernel `96ce722`) |
+| 1331 | [The boot for use's 0.2 s stall: init waited on two scans of all 256 PCI buses, and the whole system waited on init (boot-12, K259)](1331-boot-12.md) | written | `9bce7161` (TheKernel `96ce722`) |
+| 1332 | [fault-cost-1: what a page's first touch costs, measured - and why Mesa's context is slow in the test VM (its first touch of fresh memory), not because of K91's fill or zeroing](1332-fault-cost-1.md) | written | `b3f63c66` (TheKernel `96ce722`) |
+| 1333 | [J29, j29-seal-1: what J29 has left, read against the tree - the keyboard's shell seals already; first-touch paging needs the kernel's fault path](1333-j29-seal-1.md) | written | `636266b6` (TheKernel `96ce722`) |
+| 1334 | [term-taaj-1 (M8, K269): TheTaaJ's own terminfo entry, TERM=taaj](1334-term-taaj-1.md) | written | `aa128833` (TheKernel `96ce722`) |
+| 1335 | [J122, j122-rest-1: the umask kept and handed down, open's mode read, the children's processor time told](1335-j122-rest-1.md) | written | `25485b92` (TheKernel `96ce722`) |
+| 1336 | [_POSIX_VDISABLE, ftime, and a PIT rate only from windows that agree (small-libc-clock-1)](1336-small-libc-clock-1.md) | written | `fd5a98f6` (TheKernel `96ce722`) |
+| 1337 | [K109's last two leftovers: fsck repairs the user slot block, and an unlock with no memory for Argon2id says so (k109-repair-1)](1337-k109-repair-1.md) | written | `7b5c4604` (TheKernel `96ce722`) |
+| 1338 | [K184's last two leftovers: `rm --wipe`, and an existing home sealed with its user's key (k184-wipe-1)](1338-k184-wipe-1.md) | written | `51c7b88a` (TheKernel `96ce722`) |
+| 1339 | [j67-taajfs-1 (J67): a second TaajFS disk written, and the system disk's EFI partition at /efi](1339-j67-taajfs-1.md) | written | `2cf669ba` (TheKernel `96ce722`) |
+| 1340 | [K106, k106-release-1: the release key, and per-developer name sets](1340-k106-release-1.md) | written | `9d42bfe2` (TheKernel `96ce722`) |
+| 1341 | [J100, j100-run-disks-1: the run disks made of packages](1341-j100-run-disks-1.md) | written | `55fbe2e2` (TheKernel `96ce722`) |
+| 1342 | [J100, j100-updater-1: the system's programs updated on TheTaaJ](1342-j100-updater-1.md) | written | `ca76ee5c` (TheKernel `96ce722`) |
+| 1343 | [J100, j100-updater-2: programs the release adds, a snapshot first, the development disk's answer, AArch64](1343-j100-updater-2.md) | written | `b8f23f84` (TheKernel `96ce722`) |
+| 1344 | [J102: the keyring's TPM copy sealed again for an update's kernel (j102-reseal-1)](1344-j102-reseal-1.md) | written | `93e4dacb` (TheKernel `96ce722`) |
+| 1345 | [K133: a boot test of the boot menus' keys (k133-keys-test-1)](1345-k133-keys-test-1.md) | written | `62e68cc6` (TheKernel `96ce722`) |
+| 1346 | [cargo fetches crates over HTTPS on TheTaaJ, curl speaking TheTaaJ's own TLS (k261-tls-1: K261)](1346-k261-tls-1.md) | written | `daef11d9` (TheKernel `96ce722`) |
+| 1347 | [cargo fetches crates over HTTPS on AArch64 TheTaaJ too (k261-arm-1: K261)](1347-k261-arm-1.md) | written | `a8105beb` (TheKernel `96ce722`) |
+| 1348 | [k262-4 (K262 step 4): lldb on TheTaaJ - expressions run in the program, a signal handler's frames, source lines](1348-k262-4.md) | written | `c37cccef` (TheKernel `96ce722`) |
+| 1349 | [k168-3 (M9, K168): two more of the PC's tests made ready for AArch64 - aarch64-screenoff-test given its screen, aarch64-scrub-test written](1349-k168-3.md) | written | `53f7f82e` (TheKernel `96ce722`) |
+| 1350 | [k161-2 (M9, K161): the shell's last two 4096s - `mem` counts frames in the page size, and `disk check`'s too-small memory object is one page](1350-k161-2.md) | written | `f4cfbe71` (TheKernel `96ce722`) |
+| 1351 | [rows-m9-1: M9's audit - K170's row says what LoongArch has, K166's what the toolchain has and lacks for the ports to come](1351-rows-m9-1.md) | written | `c3f95401` (TheKernel `96ce722`) |
+| 1352 | [k206-1 (M9, K206): RISC-V's half of non-coherent DMA - Zicbom's syncs, devices coherent unless the tree says not, and no cached memory mapped for a device that does not see the caches](1352-k206-1.md) | written | `15bc0fef` (TheKernel `96ce722`) |
+| 1353 | [k165-1 (M9, K165): the PC's wired lines through `wired` - an I/O APIC input asked for by its GSI, and one way to wire a GSI](1353-k165-1.md) | written | `1549ddf2` (TheKernel `96ce722`) |
+| 1354 | [k169-2 (M9, K169): Sv39 for RISC-V boards without Sv48 - the design, stopped before code because it moves programs' address space](1354-k169-2.md) | written | `640251a8` (TheKernel `96ce722`) |
+| 1355 | [k168-4 (M9, K168): two more of the PC's tests ready for AArch64 - aarch64-schedbench-test and aarch64-sdhci-test](1355-k168-4.md) | written | `92038817` (TheKernel `96ce722`) |
+| 1356 | [k170-1 (M9, K170): LoongArch user mode, the kernel's half wired - enter_user, and a program's FP registers kept](1356-k170-1.md) | written | `a2634741` (TheKernel `96ce722`) |
+| 1357 | [k171-1 (M9, K171): PowerPC64 little-endian's programs built - a target of TheTaaJ's own, core and alloc from rust-src, 195 of 197 programs](1357-k171-1.md) | written | `c9838d55` (TheKernel `96ce722`) |
+| 1358 | [k168-5 (M9, K168): every PC test without an AArch64 run rechecked - six more written for AArch64, the rest each with its reason](1358-k168-5.md) | written | `f0b2fd2b` (TheKernel `96ce722`) |
+| 1359 | [Two designs: the file service on several threads (J78) and the network service per connection (K203); the file service measured with several clients (design-j78-k203-1)](1359-design-j78-k203-1.md) | written | `7be2afd1` (TheKernel `96ce722`) |
+| 1360 | [k218-wifi-1 (M7, K218): WPA3's SAE joined, networks kept across boots by the keyring, a lost message 4 recovered, TCP through the simulated networks](1360-k218-wifi-1.md) | written | `988f07d5` (TheKernel `96ce722`) |
+| 1361 | [k218-wifi-2 (M7, K218): management frame protection (802.11w), joining again after the link drops, open networks only when asked, secret protocol fields never formatted, init's watchdog on wlan](1361-k218-wifi-2.md) | written | `021d5f2c` (TheKernel `96ce722`) |
+| 1362 | [k169-sv39-1 (M9, K169): Sv39 on RISC-V - one 256 GiB layout for every riscv64 machine, Sv48 kept where the hart has it](1362-k169-sv39-1.md) | written | `82dc9ee8` (TheKernel `96ce722`) |
+| 1363 | [k169-sv39-2 (M9, K169): Sv39 booted - a tree past the direct map copied down, Sv39's boot limit made 256 GiB, two boots added](1363-k169-sv39-2.md) | written | `bf8e853b` (TheKernel `96ce722`) |
+| 1364 | [k161-pagesize-1 (K161): one source for the page size, and the page 4096s that crept back](1364-k161-pagesize-1.md) | written | `c5e98551` (TheKernel `96ce722`) |
+| 1365 | [k161-pagesize-2 (K161): the whole system booted at 16 and 64 KiB pages](1365-k161-pagesize-2.md) | written | `cb0d8fdd` (TheKernel `96ce722`) |
+| 1366 | [Each thread's vector registers in a block of its own, saved by XSAVEOPT (k254-fpu-1, K254)](1366-k254-fpu-1.md) | written | `08508c3a` (TheKernel `96ce722`) |
+| 1367 | [k254-fpu-1's boot tests, a stress of the vector registers, and the measure (k254-fpu-2, K254)](1367-k254-fpu-2.md) | written | `10649f91` (TheKernel `96ce722`) |
+| 1368 | [K252: an idle CPU polls a while before it halts, and is woken by the write alone (k252-wake-1)](1368-k252-wake-1.md) | written | `8db82604` (TheKernel `96ce722`) |
+| 1369 | [K252: a busy CPU's way from the interrupt to the woken thread, made cheaper (k252-wake-2)](1369-k252-wake-2.md) | written | `6d408ce7` (TheKernel `96ce722`) |
+| 1370 | [mesa-1 (K230): Mesa 25.0.7's softpipe behind OSMesa, built for TheTaaJ; libc's gaps for it filled](1370-mesa-1.md) | written | `0e3e125f` (TheKernel `96ce722`) |
+| 1371 | [mesa-2 (K230): Mesa runs on TheTaaJ - mesa64-test and aarch64-mesa-test boot osmesa-test, its picture the host's to the bit; Mesa for AArch64](1371-mesa-2.md) | written | `16a4b084` (TheKernel `96ce722`) |
+| 1372 | [malloc-large-1: why Mesa's context costs five times Linux's - not malloc's list; calloc no longer writes memory that is zero already](1372-malloc-large-1.md) | written | `ea942bda` (TheKernel `96ce722`) |
+| 1373 | [mesa-3 (K230): GL on the screen - glwindow puts an OSMesa context on a window's pixels; glspin, a turning cube, its first frame on the screen the host's to the pixel](1373-mesa-3.md) | written | `a1b33033` (TheKernel `96ce722`) |
+| 1374 | [window-frames-1: frame callbacks - the display says when a window's frame is on the screen](1374-window-frames-1.md) | written | `1cb3091e` (TheKernel `96ce722`) |
+| 1375 | [Programs' own 3D contexts on the host's GPU: virgl in the GPU driver, and Mesa's virgl driver over it (k229-virgl-1, K229's steps 0 and 3, K230's step 7)](1375-k229-virgl-1.md) | written | `68b4c367` (TheKernel `96ce722`) |
+| 1376 | [The frame stays on the GPU: a window's pixels as a GPU resource, blitted into the screen by the host, the frame answered after the host's fence (k229-compose-1, K229's steps 3-6)](1376-k229-compose-1.md) | written | `ae1b05f7` (TheKernel `96ce722`) |
+| 1377 | [k275-menu-1 (K275): the panel menu's entries from /system - an app installed later is in the menu with no rebuild](1377-k275-menu-1.md) | written | `acac9c17` (TheKernel `96ce722`) |
+| 1378 | [k275-capi-1 (K275): libtaajui - the window toolkit for C programs, and notes, a C app on it](1378-k275-capi-1.md) | written | `e46bfa8f` (TheKernel `96ce722`) |
+| 1379 | [clipboard-libc-1: copy and paste in taaj/window.h - the clipboard's events named for C](1379-clipboard-libc-1.md) | written | `9ff0572c` (TheKernel `96ce722`) |
+| 1380 | [k275-capi-2 (K275): libtaajui's copy and paste - entries and the text view answer Ctrl+Shift+C/X/V, and a C program's window answers the rest](1380-k275-capi-2.md) | written | `41165be7` (TheKernel `96ce722`) |
+| 1381 | [j99-system-1 (J99): the shell's view of /system - a package's programs started by name from /system/bin](1381-j99-system-1.md) | written | `596c8412` (TheKernel `96ce722`) |
+| 1382 | [j99-system-2 (J99): C programs start a package's programs by name from /system/bin - found where the shell finds them, given what the shell gives them](1382-j99-system-2.md) | written | `fb84cafe` (TheKernel `96ce722`) |
+| 1383 | [k270-more-2 (M8, K270): no lines lost to a narrow window, marks kept, a faster search, the budget taken at once](1383-k270-more-2.md) | written | `238d6901` (TheKernel `96ce722`) |
+| 1384 | [One shell language: `2>`, `2>&1`, `>&2` and here-documents at the keyboard (j82-shell-1)](1384-j82-shell-1.md) | written | `3571431b` (TheKernel `96ce722`) |
+| 1385 | [k13-pci-1: the firmware's PCI_Config regions served through power's configuration windows, and their _REG (K13's last part)](1385-k13-pci-1.md) | written | `532062de` (TheKernel `96ce722`) |
+| 1386 | [k45-k253-1: SIGTTOU under `stty tostop` (K45), and a real SCHED_FIFO with POSIX's inheritance (K253)](1386-k45-k253-1.md) | written | `438523b5` (TheKernel `96ce722`) |
+| 1387 | [k45-2: SIGTTOU's review fixes - the job's word on its group, orphaned jobs, the whole job stopped](1387-k45-2.md) | written | `f0100b11` (TheKernel `96ce722`) |
+| 1388 | [k92-two-1 (K92): the shared zero page with two processes, in a boot](1388-k92-two-1.md) | written | `c83d7826` (TheKernel `96ce722`) |
+| 1389 | [k240-switch-1 (M7, K240): the sound card chosen, and what plays moved between cards - `sound`, `audio.output`, a speaker unplugged mid-tone](1389-k240-switch-1.md) | written | `c547bdd7` (TheKernel `96ce722`) |
+| 1390 | [k216-shared-7 (K216 step 7): libc++ and Rust's std as shared libraries](1390-k216-shared-7.md) | written | `35c183a9` (TheKernel `96ce722`) |
+| 1391 | [office-1 (K236, the office part): sc, the spreadsheet calculator, over the first curses on TheTaaJ](1391-office-1.md) | written | `937887e6` (TheKernel `96ce722`) |
+| 1392 | [k230-vulkan-1 (K230): Vulkan's first step - lavapipe needs run-time code, which TheTaaJ refuses by design (measured); vkspin written and run on Linux's lavapipe with no loader; the rest designed](1392-k230-vulkan-1.md) | written | `fa4b833c` (TheKernel `96ce722`) |
+| 1393 | [k217-kms-1: a mode-setting layer, and Intel's display engine on it](1393-k217-kms-1.md) | written | `7d647290` (TheKernel `96ce722`) |
+| 1394 | [desktop-k232-1: a scale per monitor, windows drawn sharp at it, placed and moved across monitors, hot-plug; files dropped as files](1394-desktop-k232-1.md) | written | `ca79ac11` (TheKernel `96ce722`) |
+| 1395 | [desktop-k232-2: a monitor's default scale from its real dpi](1395-desktop-k232-2.md) | written | `29010577` (TheKernel `96ce722`) |
+| 1396 | [k76-devmgr-1: the device manager's table is data - drivers.table, read when init is built](1396-k76-devmgr-1.md) | written | `1a8935e7` (TheKernel `96ce722`) |
+| 1397 | [k223-arm-1 (K223): pseudo-NMIs on AArch64, its NMI watchdog and hang test, ARM's SBSA watchdog, and AMD's counters for x86's](1397-k223-arm-1.md) | written | `75aec6a1` (TheKernel `96ce722`) |
+| 1398 | [The kernel's log over the network on AArch64 (netdebug-aarch64-1: K225)](1398-netdebug-aarch64-1.md) | written | `b70900e6` (TheKernel `96ce722`) |
+| 1399 | [The boot's first lines, other cards and AArch64 over the network (k225-netdebug-1: K225)](1399-k225-netdebug-1.md) | written | `a9a6915b` (TheKernel `96ce722`) |
+| 1400 | [J29 part 2 and J79: programs and mmap paged in from their files, the file kept for them when written (j29-paged-1)](1400-j29-paged-1.md) | written | `de30160e` (TheKernel `96ce722`) |
+| 1401 | [j115-files-1 (J115): a file's data read again not summed again, a commit's stretch search where the last one stopped - and the benchmark beside Linux again](1401-j115-files-1.md) | written | `b9e466cd` (TheKernel `96ce722`) |
+| 1402 | [k279-chooser-1 (M8, K279): an administrator's session's own chooser; links, unreadable folders and failed picks in the chooser's window](1402-k279-chooser-1.md) | written | `c9f01e67` (TheKernel `96ce722`) |
+| 1403 | [The IOMMU everywhere: every DMA driver audited, the virtio devices translated, freed DMA memory taken back (k221-rest-1)](1403-k221-rest-1.md) | written | `023a192b` (TheKernel `96ce722`) |
+| 1404 | [taajfs-attrs-2: attributes on directories (TaajFS version 23) and values past one block (24) - what J111 left; a live query's difference from the changes (J113)](1404-taajfs-attrs-2.md) | written | `d5cf37d7` (TheKernel `96ce722`) |
+| 1405 | [live-links-1: a live query told of a change through a hard link's name outside its directory, and a rename told as a move (J113)](1405-live-links-1.md) | written | `c99e8d57` (TheKernel `96ce722`) |
+| 1406 | [K100's libc part was already built: the row brought up to date (k100-spawn-1)](1406-k100-spawn-1.md) | written | `d0da6115` (TheKernel `96ce722`) |
+| 1407 | [A process's scheduling group, readable: `Group:` in /proc/PID/status (k100-proc-group-1)](1407-k100-proc-group-1.md) | written | `0f7b63b1` (TheKernel `96ce722`) |
+| 1408 | [A group's own weight: SCHED_GROUP_WEIGHT and a service file's `weight N` (k100-weight-1)](1408-k100-weight-1.md) | written | `8bf7c472` (TheKernel `96ce722`) |
+| 1409 | [k234-ime-2 (K234): six more Indian scripts, kana phrases a word at a time, Korean against Unicode's own algorithm, Bulgarian and Serbian](1409-k234-ime-2.md) | written | `577f99d5` (TheKernel `96ce722`) |
+| 1410 | [gui64-stall-1: gui-test's warnings - a wait after the wrong key, a last line that never ends, and a 2-second race](1410-gui64-stall-1.md) | written | `ebe6c808` (TheKernel `96ce722`) |
+| 1411 | [What lies over a GPU window, drawn on the GPU: shadows and the grip as blended shades, the magnifier's view blitted, and the lock never under a GPU frame (k229-blend-1, K229's step 5 in part)](1411-k229-blend-1.md) | written | `e9506323` (TheKernel `96ce722`) |
+| 1412 | [k125-lock-1 (K125): the screen lock opens with the user's password; limits on programs' windows; full screen](1412-k125-lock-1.md) | written | `3ac2606f` (TheKernel `96ce722`) |
+| 1413 | [usb-mic-1 (M7, K240): the USB microphone - recording settings found, xHCI isochronous IN with each packet's length, RECORD/TAKE/RECORD_STOP in usbaudio](1413-usb-mic-1.md) | written | `d8c24fb5` (TheKernel `96ce722`) |
+| 1414 | [audio-k239-k242-1 (K239, K242): less delay - 2.5 ms segments, a lead from the card's FIFO, paced streams and DELAY; surround carried to the card and folded by ITU's weights; SoundFonts for MIDI](1414-audio-k239-k242-1.md) | written | `a66898ff` (TheKernel `96ce722`) |
+| 1415 | [j115-commit-2 (J115): a commit's disk waits - discards told while idle, and the commit's writes with Force Unit Access where the disk has it](1415-j115-commit-2.md) | written | `3ba57333` (TheKernel `96ce722`) |
+| 1416 | [swap-limits-1 (K290, K288, M5): swap's budget per process (an account), and a full disk's pages given back - and not sent again](1416-swap-limits-1.md) | written | `fd6b3d0a` (TheKernel `96ce722`) |
+| 1417 | [k223-arm-2 (K223): k223-arm-1's review - PMR before a CPU is set up, the dump and switched-off CPUs, the watchdog's report without the allocator](1417-k223-arm-2.md) | written | `3a91268f` (TheKernel `96ce722`) |
+| 1418 | [Separate tables for programs on AArch64](1418-k94-a64-1.md) | written | `f64c485f` (TheKernel `96ce722`) |
+| 1419 | [Separate tables on AArch64, after review: the ASID in TTBR1, CPUs checked one by one](1419-k94-a64-2.md) | written | `306011dc` (TheKernel `96ce722`) |
+| 1420 | [K133's line editor in the BIOS menu and consoles not 80 wide; K106's script-made disks signed (k133-k106-1)](1420-k133-k106-1.md) | written | `3914af33` (TheKernel `96ce722`) |
+| 1421 | [k133-k106-1's review fixed: the UEFI console's modes put back, menu.cfg's control bytes, `columns  40`, stage 2's screen size, sign-disk.sh's half-set environment (k133-k106-2)](1421-k133-k106-2.md) | written | `54ea34ec` (TheKernel `96ce722`) |
+| 1422 | [K175, the design (k175-design-1): what in the kernel and the ABI assumes 64 bits, and the order of a 32-bit port (i686 first)](1422-k175-design-1.md) | written | `adcc69d7` (TheKernel `96ce722`) |
+| 1423 | [K175, the first step (k175-1): the i686 targets, abi's layouts pinned for 32 bits, the 32-bit system call convention, `make check-i686`](1423-k175-1.md) | written | `81cf1c0e` (TheKernel `96ce722`) |
+| 1424 | [K175, step k175-2: `Format::X86Pae` in paging.rs - i686 PAE's page tables, with the host tests every format has](1424-k175-2.md) | written | `01bd3974` (TheKernel `96ce722`) |
+| 1425 | [K175, step k175-4: the memory layout per address width - programs' (abi) and the kernel's windows (memory::windows), low memory only on 32 bits, the clock without u128 there](1425-k175-4.md) | written | `a6df961b` (TheKernel `96ce722`) |
+| 1426 | [k172-1 (M9, K172): s390x's programs built - the first big-endian CPU, a target of TheTaaJ's own, 198 of 200 programs](1426-k172-1.md) | written | `18d7f28b` (TheKernel `96ce722`) |
+| 1427 | [k173-1 (M9, K173): MIPS64 little-endian's programs built - the n64 ABI, the GOT kept in gp's reach, 198 of 200 programs](1427-k173-1.md) | written | `44ab30f7` (TheKernel `96ce722`) |
+| 1428 | [k173-2 (M9, K173): SPARC64's programs built - SPARC V9, big-endian, fixed-address (lld makes no SPARC PIE), 198 of 200 programs](1428-k173-2.md) | written | `045813fd` (TheKernel `96ce722`) |
+| 1429 | [k172-loader-1 (M9, K172, K173): the kernel's ELF loader reads s390x's, MIPS64's and SPARC64's programs - big-endian files, MIPS's REL and local GOT, each machine described once](1429-k172-loader-1.md) | written | `6eb9e3b3` (TheKernel `96ce722`) |
+| 1430 | [k175-3 (M9, K175): the kernel's ELF loader reads i686's programs - ELF32 files, i386's REL relocations, nothing past 4 GiB](1430-k175-3.md) | written | `3f61a35c` (TheKernel `96ce722`) |
+| 1431 | [k175-5a (M9, K175): the i686 kernel's first slice - kernel64 built and linked for the 32-bit PC: the multiboot-1 entry, PAE boot tables, the GDT, TSS and IDT, COM1, the panic path](1431-k175-5a.md) | written | `94f0eb24` (TheKernel `96ce722`) |
+| 1432 | [k175-5b-1 (M9, K175): the i686 kernel to its scheduler - its own PAE tables and memory manager, ACPI, the APICs and the timer, threads and the idle loop](1432-k175-5b-1.md) | written | `b6010176` (TheKernel `96ce722`) |
+| 1433 | [K175, k175-6a: debug, gs and peek for i686, libc's headers for ILP32, libc's C half and the C programs compiled for i686](1433-k175-6a.md) | written | `43173af5` (TheKernel `96ce722`) |
+| 1434 | [K175, k175-6b: libc's Rust half builds for i686 - the thread pointer through GS, the ILP32 layouts per width, libc.a for i686](1434-k175-6b.md) | written | `a39725c1` (TheKernel `96ce722`) |
+| 1435 | [k175-5b-2 (M9, K175): the i686 kernel runs programs - int 0x80, user mode, the FP state, GS as k175-6b's contract says, the double fault's task gate; the programs built for i686; init and the shell on COM1](1435-k175-5b-2.md) | written | `4b16816a` (TheKernel `96ce722`) |
+| 1436 | [K166, k166-1: the toolchain for every target - host LLVM with every Tier 1-3 CPU, the port configured the same, Rust targets for PowerPC64 BE and RV32, libc's setjmp, fenv and thread pointer on every CPU](1436-k166-1.md) | written | `50572a7d` (TheKernel `96ce722`) |
+| 1437 | [k173-3 (M9, K173): the MIPS64 kernel's first step - Malta, the XTLB refill over its own tables, CP0's timer, threads, the user checks' seven programs](1437-k173-3.md) | written | `63483508` (TheKernel `96ce722`) |
+| 1438 | [k172-2 (M9, K172): the s390x kernel - it boots, keeps its own tables, takes interrupts, runs threads and the first programs](1438-k172-2.md) | written | `2dc18285` (TheKernel `96ce722`) |
+| 1439 | [k173-4 (M9, K173): MIPS64 to the shell; SPARC64's kernel to threads](1439-k173-4.md) | written | `367826b1` (TheKernel `96ce722`) |
+| 1440 | [k172-3 (M9, K172): s390x's devices and init - the channel subsystem, a device handle per subchannel, blk over virtio-ccw; the SCLP console's input; init and the shell, typed at](1440-k172-3.md) | written | `76948cf2` (TheKernel `96ce722`) |
+| 1441 | [k172-4 (M9, K172): s390x's C library, its network and its other CPUs](1441-k172-4.md) | written | `f57f30f6` (TheKernel `96ce722`) |
+| 1442 | [k173-5 (M9, K173): SPARC64 to the shell; MIPS64's ASIDs and a disk](1442-k173-5.md) | written | `70d1c40c` (TheKernel `96ce722`) |
+| 1443 | [k172-5 (M9, K172): clib whole on s390x, I/O interruptions on every CPU, CPUs stopped and started again](1443-k172-5.md) | written | `29526327` (TheKernel `96ce722`) |
+| 1444 | [k172-6 (M9, K172): s390x's vector registers, and the console's input on any CPU](1444-k172-6.md) | written | `385772c0` (TheKernel `96ce722`) |
+| 1445 | [k173-6 (M9, K173): SPARC64's disk, Malta's PCI pins, the TSB; what QEMU has for SMP](1445-k173-6.md) | written | `fe8dec97` (TheKernel `96ce722`) |
+| 1446 | [k173-7 (M9, K173): C programs on MIPS64 and SPARC64 - clib passes all 728 checks on both](1446-k173-7.md) | written | `b79b2b84` (TheKernel `96ce722`) |
+| 1447 | [k171-kernel-1 (M9, K171): the PowerPC64 little-endian kernel - it boots under pseries, keeps its own radix tree, takes interrupts, runs threads and the first programs](1447-k171-kernel-1.md) | written | `0825dec1` (TheKernel `96ce722`) |
+| 1448 | [k171-2 (M9, K171): PowerPC64 to the shell - the console's input, PCI through the pseries host bridge, a disk, and C programs](1448-k171-2.md) | written | `0a97e39d` (TheKernel `96ce722`) |
+| 1449 | [k171-3 (M9, K171): PowerPC64's other CPUs, PCI interrupts, and bridges behind the host bridge](1449-k171-3.md) | written | `347946c6` (TheKernel `96ce722`) |
+| 1450 | [k175-7 (M9, K175): PCI on i686 - the disk, the network card and the power service; the i686 disk with every program; the other CPUs, with a per-CPU block through FS; the backtrace's 4-byte frames](1450-k175-7.md) | written | `7d14dd79` (TheKernel `96ce722`) |
+| 1451 | [k175-8 (M9, K175): high memory on i686 - all the RAM a PAE machine has, programs' pages above the direct map, reached by the kernel through per-CPU temporary mappings (memory::windows)](1451-k175-8.md) | written | `b859b7de` (TheKernel `96ce722`) |
+| 1452 | [k175-armv7-1 (M9, K175): the ARMv7-A port - LPAE with the 2/2 split, the vector table, the GICv2 and the generic timer, programs by `svc`, the virtio disk, init and the shell on the PL011](1452-k175-armv7-1.md) | written | `ca666d90` (TheKernel `96ce722`) |
+| 1453 | [k175-armv7-2 (M9, K175): ARMv7-A step 2 - all of virt's low memory from the RAM's base, SMP by PSCI CPU_ON, ASIDs, libc's C half and ctls, compiler_builtins pinned](1453-k175-armv7-2.md) | written | `3bd9f7e4` (TheKernel `96ce722`) |
+| 1454 | [k175-9 (M9, K175): k175-armv7-2 merged into k175-8's high memory; high memory on ARMv7-A; low memory's own pressure on 32-bit kernels](1454-k175-9.md) | written | `54b76d71` (TheKernel `96ce722`) |
+| 1455 | [k175-rv32-1 (M9, K175): the RV32 port - Sv32 with the 2/2 split under OpenSBI, the PLIC and the SBI's timer, 64-bit atomics through locks, programs by `ecall`, the virtio disk, init and the shell](1455-k175-rv32-1.md) | written | `6e14caf3` (TheKernel `96ce722`) |
+| 1456 | [k175-rv32-2 (M9, K175): RV32's other harts (the SBI's HSM, remote fences), its high memory through Sv32 temporary mappings, libc's C half for RV32, and compiler_builtins pinned](1456-k175-rv32-2.md) | written | `ad66528b` (TheKernel `96ce722`) |
+| 1457 | [ports-32-1 (M9, K175): the three 32-bit port lines joined - k175-9 (i686 and ARMv7 high memory, low memory's own pressure) and k175-rv32-2 (RV32's harts, high memory, C library)](1457-ports-32-1.md) | written | `d668d3d9` (TheKernel `96ce722`) |
+| 1458 | [ipcbench-ways-1 (M6, K251): `ipcbench all` ends with K251's two ways compared, so ipcbench-test checks them](1458-ipcbench-ways-1.md) | written | `23ce29d1` (TheKernel `96ce722`) |
+| 1459 | [k251-regs-1 (K251): register messages - a small call and its answer with no memory copied](1459-k251-regs-1.md) | written | `85c52177` (TheKernel `96ce722`) |
+| 1460 | [jit-1: code made at run time - one-way read-and-run pages behind a jit handle (the user's option A)](1460-jit-1.md) | written | `ba414cf7` (TheKernel `96ce722`) |
+| 1461 | [ports-32-jit-1 (M9, K175, K251, jit-1): code made at run time and register messages on the 32-bit ports - i686, ARMv7 and RV32](1461-ports-32-jit-1.md) | written | `df738f73` (TheKernel `96ce722`) |
+| 1462 | [k173-8 (M9, K173): MIPS64 on QEMU's loongson3-virt - four CPUs, the PCI Express bus and the disk](1462-k173-8.md) | written | `bd8439d6` (TheKernel `96ce722`) |
+| 1463 | [ports-64-jit-1 (M9, K171-K173, K251, jit-1): code made at run time and register messages on the 64-bit ports - PowerPC64, s390x, MIPS64 and SPARC64](1463-ports-64-jit-1.md) | written | `cd581bc5` (TheKernel `96ce722`) |
+| 1464 | [J29: linked programs and their big libraries paged in from their packages (j29-paged-2)](1464-j29-paged-2.md) | written | `ccb72cc3` (TheKernel `96ce722`) |
+| 1465 | [K85's last part: a call that needs more than half the reserve at once (k85-half-1)](1465-k85-half-1.md) | written | `afbd3c2f` (TheKernel `96ce722`) |
+| 1466 | [j78-cache-1 (J78, step 1): TaajFS reads through `&self` - the block cache in locked shards with a generation per entry, and `taajfs::View`](1466-j78-cache-1.md) | written | `554ecdcc` (TheKernel `96ce722`) |
+| 1467 | [j78-cache-2 (J78): the review of `j78-cache-1` - reads through `&self` made sound, a miss that keeps nothing older, and MaK-WSL's j115-commit-2 merged in](1467-j78-cache-2.md) | written | `61690d23` (TheKernel `96ce722`) |
+| 1468 | [K264, k264-4: CPython's whole test suite on TheTaaJ beside the host's; socketpair, unnamed AF_UNIX sockets, multiprocessing by posix_spawn](1468-k264-4.md) | written | `6f32f035` (TheKernel `96ce722`) |
+| 1469 | [K264, k264-5: python3 gets `net`; what CPython's network tests then found in the socket calls; named AF_UNIX sockets designed](1469-k264-5.md) | written | `f55c7d3c` (TheKernel `96ce722`) |
+| 1470 | [k242-voice-1 (M7, K242): the microphone's noise suppression and echo cancelling - `record -n` and `record -e`](1470-k242-voice-1.md) | written | `8b7ac5a4` (TheKernel `96ce722`) |
+| 1471 | [k219-firmware-1 (K219): Bluetooth radios' vendor firmware - Intel, Realtek and Broadcom - loaded from the disk before btd starts a radio](1471-k219-firmware-1.md) | written | `429c0186` (TheKernel `96ce722`) |
+| 1472 | [k219-a2dp-1 (M7, K219): a Bluetooth headset plays - A2DP's source, SBC, and the headset as a sound card](1472-k219-a2dp-1.md) | written | `7ffcf3b1` (TheKernel `96ce722`) |
+| 1473 | [k219-reconnect-1 (M7, K219): a bonded headset back after btd starts again is a headset - its class of device kept with its bond](1473-k219-reconnect-1.md) | written | `7fe7dcd1` (TheKernel `96ce722`) |
+| 1474 | [k234-k232-rest-1 (K234, K232): Japanese sentences, Oriya, xkb's whole AltGr for the first five; the full-screen terminal at its monitor's scale](1474-k234-k232-rest-1.md) | written | `5726dd7d` (TheKernel `96ce722`) |
+| 1475 | [heap-coverage-1: the heap crate's host tests cover all its lines again - `make coverage` passed its floor of 99%](1475-heap-coverage-1.md) | written | `394648fe` (TheKernel `96ce722`) |
+| 1476 | [k217-kms-2: the screen back after a sleep, virtio-gpu on the common layer, and Intel's generations 11 and 12](1476-k217-kms-2.md) | written | `ae169c08` (TheKernel `96ce722`) |
+| 1477 | [K88 and J29: a pager's service restarted - no toucher left waiting, paged programs run on (k88-restart-1)](1477-k88-restart-1.md) | written | `b5979705` (TheKernel `96ce722`) |
+| 1478 | [k91-bigpages-1: the kernel's own memory in big pages (K91) - the direct map in 1 GiB pages where the CPU has them, the heap in 2 MiB pages, the image's whole 2 MiB windows; and the firmware's random bytes in the AArch64 UEFI boots and on LoongArch (K135, K25)](1478-k91-bigpages-1.md) | written | `7e3b377f` (TheKernel `96ce722`) |
+| 1479 | [k256-numa-1: four NUMA nodes booted, frames from each CPU's own node (K256) - the frame allocator keeps each node's free blocks apart and takes from a CPU's node, then the nearest by the SLIT; the PC's SRAT and SLIT and AArch64's device tree read for it; `numa64-test` and `aarch64-numa-test`](1479-k256-numa-1.md) | written | `ad88f7a0` (TheKernel `96ce722`) |
+| 1480 | [k256-offline-1: an offline PC CPU switched off (INIT: waiting for a SIPI) and started again (INIT, STARTUP), its device interrupts moved first and none lost (K256) - by the IOMMU's remapping entries (VT-d, AMD-Vi) or the devices' MSI and MSI-X entries; what its local APIC still held sent on; S3 and hibernation pass over a CPU switched off; AArch64's GICv3 moves an SPI only while it is disabled; `cpuoff64-test`](1480-k256-offline-1.md) | written | `d21c79bd` (TheKernel `96ce722`) |
+| 1481 | [m6-sched-1 (K255, K257, K258, K228): a third tier of cores and ACPI's GICC classes; short wakers packed without hyper-threads; 16-128 CPUs measured and one per-wake scan dropped; the tap A/B and multi-queue's numbers](1481-m6-sched-1.md) | written | `ec85d5a3` (TheKernel `96ce722`) |
+| 1482 | [k228-mq-1 (K228 step 4): the virtio card's several queue pairs, driven - a DMA memory and MSI-X entries per pair, VQ_PAIRS_SET, each connection on its pair](1482-k228-mq-1.md) | written | `70f1a36c` (TheKernel `96ce722`) |
+| 1483 | [eintr-1: EINTR by POSIX's rule, per handler - a call that waits ends after a handler without SA_RESTART](1483-eintr-1.md) | written | `27f7fed9` (TheKernel `96ce722`) |
+| 1484 | [The network stack split into tables, neighbours and shards, one thread still; the machine's TCP limits raised (K203 steps 1-2, k203-split-1)](1484-k203-split-1.md) | written | `48eda466` (TheKernel `96ce722`) |
+| 1485 | [K264, k264-6: eintr-1 and the network stack's split merged in; CPython's whole suite again; Pool's lost tasks, a TCP send a signal can end, what is left explained](1485-k264-6.md) | written | `43003de4` (TheKernel `96ce722`) |
+| 1486 | [The network service on two threads: a control thread and a shard thread (K203 step 3, k203-threads-1)](1486-k203-threads-1.md) | written | `2b8c477b` (TheKernel `96ce722`) |
+| 1487 | [k261-macros-1 (K261): killpg, late libraries using earlier thread-locals, and how far Rust proc-macros on TheTaaJ get today](1487-k261-macros-1.md) | written | `d43bd31c` (TheKernel `96ce722`) |
+| 1488 | [sysinfo-thermal-1 (M7, K243): the ACPI thermal zones' temperatures in `sysinfo`](1488-sysinfo-thermal-1.md) | written | `c92c9d04` (TheKernel `96ce722`) |
+| 1489 | [m7-power-1 (M7: K17, K157, K243, K246, K247, K83): power and thermal, lane A](1489-m7-power-1.md) | written | `e9de3d07` (TheKernel `96ce722`) |
+| 1490 | [k219-present-1 (M7, K219 for K240): btd's headset card answers PRESENT](1490-k219-present-1.md) | written | `802c4be4` (TheKernel `96ce722`) |
+| 1491 | [k236-video-1 (M8, K236): H.264 and VP9 films - FFmpeg 9.1's own decoders, LGPL only, and `vplay`, frame for frame as the host decodes them](1491-k236-video-1.md) | written | `7f2d0c3c` (TheKernel `96ce722`) |
+| 1492 | [k236-video-2 (M8, K236): the film's sound in `vplay`, the sound's clock the master; one player for every film; seeking and resizing](1492-k236-video-2.md) | written | `17d275f1` (TheKernel `96ce722`) |
+| 1493 | [k236-video-3 (M8, K236): vplay on the run disks; pausing keeps the sound; a progress bar and subtitles; FFmpeg's NEON on AArch64](1493-k236-video-3.md) | written | `bceb60fa` (TheKernel `96ce722`) |
+| 1494 | [m8-small-1 (M8, K238, K231, K271, K127): HE-AAC, subpixel text, a pane's keyboard and links through a crash, sticky keys' latches and mouse keys' speed](1494-m8-small-1.md) | written | `79687fe0` (TheKernel `96ce722`) |
+| 1495 | [The TPM's CRB interface: Intel's PTT and QEMU's tpm-crb, beside the FIFO (tpm-crb-1)](1495-tpm-crb-1.md) | written | `2664fd57` (TheKernel `96ce722`) |
+| 1496 | [k218-wifi-3 (M7, K218): scanning while connected, roaming within a network, beacon protection and BIP's 256-bit and GMAC ciphers, counters per connection, a failed hand join back to the network it left](1496-k218-wifi-3.md) | written | `045417f8` (TheKernel `96ce722`) |
+| 1497 | [K264, pipe-capacity-1: a pipe holds 64 KiB, as Linux's - stream channels, small writes joined in the kernel](1497-pipe-capacity-1.md) | written | `4ca2745d` (TheKernel `96ce722`) |
+| 1498 | [checkboot-leftovers-1: check-boot's leak check takes each known difference away on its own](1498-checkboot-leftovers-1.md) | written | `1f843fe1` (TheKernel `96ce722`) |
+| 1499 | [The thread self-test's churn stop: sub-microsecond turns counted, a host stop charged a slice at most (sched-fair-1)](1499-sched-fair-1.md) | written | `ed3c8d3c` (TheKernel `96ce722`) |
+| 1500 | [J102: an update's kernel measured before the switch, the A/B fallback and the TPM's copies kept in step (j102-kernel-1)](1500-j102-kernel-1.md) | written | `e9b48774` (TheKernel `96ce722`) |
+| 1501 | [trylock-fix-1: a failed Mutex::try_lock set its holder's lock free - the cause of pipe-pickle-1's corrupt pickle](1501-trylock-fix-1.md) | written | `281cc78d` (TheKernel `96ce722`) |
+| 1502 | [The network service's shard threads made to pay, and K264's two network items (K203 steps 4-5, k203-threads-2)](1502-k203-threads-2.md) | written | `3718ae14` (TheKernel `96ce722`) |
+| 1503 | [K264, unix-named-1: named AF_UNIX sockets - bind, listen, connect and accept on a path, the file service the meeting place and never the carrier](1503-unix-named-1.md) | written | `4fbd67fc` (TheKernel `96ce722`) |
+| 1504 | [K264, pipe-pickle-1: test_manager's corrupt 1 MB pickle - a failed Mutex::try_lock freed its holder's lock (trylock-fix-1, merged in); eight review findings in k203-threads-2 fixed](1504-pipe-pickle-1.md) | written | `079f16bd` (TheKernel `96ce722`) |
+| 1505 | [K264, unix-named-2: named AF_UNIX sockets after review - a client's share of the ports, a refused send that keeps the listener, a port tied to its node, one name per socket, nobody's credentials](1505-unix-named-2.md) | written | `3585c25b` (TheKernel `96ce722`) |
+| 1506 | [k275-chooser-1 (K275): the file chooser for C - libc's taaj/window.h and libtaajui 1.2 - and libtaajui.so.1](1506-k275-chooser-1.md) | written | `d88402c3` (TheKernel `96ce722`) |
+| 1507 | [J79 and K212: a file's shared mappings, the file itself; big files and mmap's room (j79-shared-1)](1507-j79-shared-1.md) | written | `79cd0e48` (TheKernel `96ce722`) |
+| 1508 | [gdb on AArch64, virtio-mmio cards, the RTL8168 and the I219 over the network (k225-rest-1: K225)](1508-k225-rest-1.md) | written | `64bcb7a3` (TheKernel `96ce722`) |
+| 1509 | [K225's review fixed: the gdb stubs' memory, steps and breakpoints, a failed card given back, RISC-V's dma-noncoherent, no stub under Secure Boot, gdb's authenticated session (k225-rest-2: K225)](1509-k225-rest-2.md) | written | `d609c3da` (TheKernel `96ce722`) |
+| 1510 | [keyd-lock-1 (K125, K245's ring): the user's key ring locks with the screen, and opens with the lock's password](1510-keyd-lock-1.md) | written | `965de522` (TheKernel `96ce722`) |
+| 1511 | [k45-tty-1: the terminal's special characters honoured, and posix_spawn into a sibling's process group](1511-k45-tty-1.md) | written | `74c40117` (TheKernel `96ce722`) |
+| 1512 | [k261-macros-2 (K261): build-code - the manifest right that lets rustc load a proc-macro - and a dynamic rustc](1512-k261-macros-2.md) | written | `4a80c47c` (TheKernel `96ce722`) |
+| 1513 | [k261-cargo-1 (K261): cargo carries build-code, and hands it to rustc alone](1513-k261-cargo-1.md) | written | `d0e2c8bf` (TheKernel `96ce722`) |
+| 1514 | [k261-cargo-2 (K261): build-code passed to nothing a holder starts, and handed by init alone - two reviews' security fixes for k261-cargo-1](1514-k261-cargo-2.md) | written | `8ee901d2` (TheKernel `96ce722`) |
+| 1515 | [k76-devmgr-2: a place per USB controller and card, made from the device table; four controllers; device-tree rows](1515-k76-devmgr-2.md) | written | `07b0b871` (TheKernel `96ce722`) |
+| 1516 | [K220's GPIO interrupt and AMD's I2C controllers (the host side), and K245's administrator's session and resume on the log-in screen (k220-k245-1)](1516-k220-k245-1.md) | written | `bcf09044` (TheKernel `96ce722`) |
+| 1517 | [platform-dev-1: platform devices from the kernel (abi::device::PLATFORM, 20): device-tree nodes, and the controllers only ACPI describes; the gpio driver; the review's bugs of k76-devmgr-2 and k220-k245-1](1517-platform-dev-1.md) | written | `1bf3faf2` (TheKernel `96ce722`) |
+| 1518 | [The IOMMU's rest: the virtio console behind every unit, VT-d's DMA_MAP from 25 to 3 µs, and k221-rest-1's review (k221-rest-2)](1518-k221-rest-2.md) | written | `952d5583` (TheKernel `96ce722`) |
+| 1519 | [k230-llvmpipe-1 (K230): llvmpipe on TheTaaJ - LLVM's JIT built for TheTaaJ behind the jit handle, Mesa's llvmpipe the GL driver of programs that ask for it (softpipe for the others), lavapipe static with vkspin; glslang a pinned host tool](1519-k230-llvmpipe-1.md) | written | `2cce792b` (TheKernel `96ce722`) |
+| 1520 | [The timer self-tests judged by the counter, whatever the host stops (tick-window-1)](1520-tick-window-1.md) | written | `3f372c3c` (TheKernel `96ce722`) |
+| 1521 | [reply-match-1: a port's key handed to one waiter only - two of a pool's threads were handed one client's key at once](1521-reply-match-1.md) | written | `7a16d532` (TheKernel `96ce722`) |
+| 1522 | [The timer self-tests' fixes from review, and a port key given back (tick-window-2)](1522-tick-window-2.md) | written | `b27d9c43` (TheKernel `96ce722`) |
+| 1523 | [k251-rings-1 (K251 steps 3-4): rings for files - many requests to the file service for one wake-up, and no system call while both sides are busy](1523-k251-rings-1.md) | written | `4e160134` (TheKernel `96ce722`) |
+| 1524 | [k286-2 (K286): a service's heap finds its names - every service not marked `swap no` may have its heap swapped](1524-k286-2.md) | written | `85e872d9` (TheKernel `96ce722`) |
+| 1525 | [`keyring tpm forget` says whether the TPM's counter moved (tpm-forget-2)](1525-tpm-forget-2.md) | written | `e8f6c0bb` (TheKernel `96ce722`) |
+| 1526 | [ECDSA P-256 keys in keyd (ecdsa-keyd-1)](1526-ecdsa-keyd-1.md) | written | `ed7e703d` (TheKernel `96ce722`) |
+| 1527 | [office-wg-1 (K236, the office part): WordGrinder, a word processor in the terminal](1527-office-wg-1.md) | written | `dd8f2eb9` (TheKernel `96ce722`) |
+| 1528 | [qt-1 (K275): Qt 6.8 on TheTaaJ - static qtbase, a native platform plugin, Qt Widgets in a window](1528-qt-1.md) | written | `3a9cdcd3` (TheKernel `96ce722`) |
+| 1529 | [audio-rest-1 (K236, K239, K240): vplay's clock from the card's own count (POSITION); a USB headset's echo taken out; HDMI and DisplayPort sound](1529-audio-rest-1.md) | written | `f349f5ea` (TheKernel `96ce722`) |
+| 1530 | [coverage-floors-2: pkg's and devices' host tests cover the stack's new code, and three display bugs they found are fixed - pkg 98.8% to 100.0% (floor 99), devices 96.6% to 100.0% (floor 100)](1530-coverage-floors-2.md) | written | `d65e0a6e` (TheKernel `96ce722`) |
+| 1531 | [Windows' memory as the GPU's textures, and translucent windows blended on the GPU (k229-blend-2, K229 parts 4-5)](1531-k229-blend-2.md) | written | `f033f6bb` (TheKernel `96ce722`) |
+| 1532 | [fs-cache-2: the free map read once at mount, the restore's copies only where they must be, and fs's caches given back for hibernation](1532-fs-cache-2.md) | written | `f34643d9` (TheKernel `96ce722`) |
+| 1533 | [intel-followup-1: the review's three follow-ups on coverage-floors-2's display code - a failed enable lets go the PLL it chose, Ice Lake's DDI A on the eDP transcoder, the WRPLL's limits strict as i915's](1533-intel-followup-1.md) | written | `19961645` (TheKernel `96ce722`) |
+| 1534 | [blend-unbind-1: the display's Unbind done once the batch it came in is shown, so a window's last frame is not drawn with its piece missing](1534-blend-unbind-1.md) | written | `9e85326c` (TheKernel `96ce722`) |
+| 1535 | [hibernate-sim-1: the restore's copy plan host-tested on random layouts, and its aside copies made only once nothing else runs](1535-hibernate-sim-1.md) | written | `81483c9c` (TheKernel `96ce722`) |
+| 1536 | [office-docread-1 (K236, the office part): docread, our own .odt and .docx reader on expat and minizip](1536-office-docread-1.md) | written | `be19825b` (TheKernel `96ce722`) |
+| 1537 | [followups-1: DropCache's MAP copies on one path for a channel and a ring, PCI BARs refused over any RAM, XSAVEC's block never short; hibernate-test agrees with 42d13e65c](1537-followups-1.md) | written | `cbec8bb6` (TheKernel `96ce722`) |
+| 1538 | [usb-hotplug-fix-1: usb64-test on stack-night-2 - the registry's table full (a hot-plugged stick lost its `usb.disk.look`), and vconsole stopped before logd at power off (the last log lines lost)](1538-usb-hotplug-fix-1.md) | written | `43de47c5` (TheKernel `96ce722`) |
+| 1539 | [logd-stop-2: a switch-off's last lines kept - logd writes all it holds when stopped, whole lines a request and bounded in time; the stop order checked on the real files](1539-logd-stop-2.md) | written | `c1e055a2` (TheKernel `96ce722`) |
+| 1540 | [bugfix-3-1: the three follow-ups looked at again - XSAVE's block never smaller than any save writes, the RAM list never cut short, DropCache through a ring tested at boot](1540-bugfix-3-1.md) | written | `ed7cd33a` (TheKernel `96ce722`) |
+| 1541 | [Small kernel leftovers: a stop inside a system call, XSAVES, the dump's thread list, AArch64's move test (small-kernel-1: K262, K254, K223, K79)](1541-small-kernel-1.md) | written | `faab0857` (TheKernel `96ce722`) |
+| 1542 | [J22, J90 and K216's run disks: what was done already, proved, and the small rest (small-tools-1)](1542-small-tools-1.md) | written | `70ba712f` (TheKernel `96ce722`) |
+| 1543 | [small-power-1 (K247, K281, K279): the leftovers - time at each speed and D-state, fs's copies, the chooser's extension rules](1543-small-power-1.md) | written | `493b041f` (TheKernel `96ce722`) |
+| 1544 | [small-display-1 (K231, K232, K285, K127): what was left of four desktop items - the pinch, a touchscreen on its own monitor, each keyboard driver's keys kept apart, a key held across kbd's restart booted](1544-small-display-1.md) | written | `1ff64471` (TheKernel `96ce722`) |
+| 1545 | [small-audio-1 (K239, K237, K238): usbaudio's and vsound's leads, the real-time priority measured on a loaded machine, a volume per user, HE-AAC in films](1545-small-audio-1.md) | written | `8227083a` (TheKernel `96ce722`) |
+| 1546 | [small-term-1 (M8, K270, K271, K272, K274): the other panes' histories through a crash, full case folding and marks in the search, styled clusters](1546-small-term-1.md) | written | `f367cb73` (TheKernel `96ce722`) |
+| 1547 | [big-disks-hib-1: the test scripts' own disks signed (K106), and hibernate's image sealed through crypto::Chosen (K180's hibernate.rs part)](1547-big-disks-hib-1.md) | written | `6ca91d7a` (TheKernel `96ce722`) |
+| 1548 | [big-usb-fault-1: a disk cache that loses writes in faults64 (K214), and USB 2.0's EHCI controller under the device manager (K76)](1548-big-usb-fault-1.md) | written | `94aa943b` (TheKernel `96ce722`) |
+| 1549 | [big-pm-1 (K83, K246): idle devices powered off while running, and the network card's own power saving](1549-big-pm-1.md) | written | `e58afdb7` (TheKernel `96ce722`) |
+| 1550 | [K203's last step, big-net-pool-1: the shard hash was most of a segment's cost with more than one shard thread - SipHash in BLAKE2s's place; the gate run again, one shard thread stays the default](1550-big-net-pool-1.md) | written | `61b1d0e0` (TheKernel `96ce722`) |
+| 1551 | [k218-eap-1 (M7, K218): Enterprise Wi-Fi with EAP-TLS - TLS client certificates and the exporter, the station's EAP peer, AKM 1 and 5, a simulated EAP-TLS server, client keys signing in keyd](1551-k218-eap-1.md) | written | `b1e5ae48` (TheKernel `96ce722`) |
+| 1552 | [k218-eap-2 (M7, K218): k218-eap-1 on today's base - keyd signs a TLS 1.3 client CertificateVerify alone, P-256 client keys, the EAP fragments and failure reasons](1552-k218-eap-2.md) | written | `c059e702` (TheKernel `96ce722`) |
+| 1553 | [k218-auth-1 (M7, K218): PEAP and EAP-TTLS with passwords, MSCHAPv2 as legacy crypto, 802.11r fast BSS transition (FT-PSK and FT-802.1X over the air), the simulated RADIUS-like server and a second access point of one mobility domain](1553-k218-auth-1.md) | written | `d48a491a` (TheKernel `96ce722`) |
+| 1554 | [SSH with ECDSA P-256 keys, host and user, from keyd (ssh-ecdsa-1)](1554-ssh-ecdsa-1.md) | written | `a0294856` (TheKernel `96ce722`) |
+| 1555 | [k261-rest-1 (K261): proc-macros on AArch64, and git over HTTPS - git's own helper checked and told http.sslCAInfo, cargo's git dependencies through curl](1555-k261-rest-1.md) | written | `74db687c` (TheKernel `96ce722`) |
+| 1556 | [clean-pager-1: a clean paged object is a right - only the file services make one, and imaged never waits on an asker's pager](1556-clean-pager-1.md) | written | `60ca60e8` (TheKernel `96ce722`) |
+| 1557 | [k157-cpu-power-1 (K157): the CPU's power policy in user space, the kernel's narrow right, idle states from CPUID leaf 5](1557-k157-cpu-power-1.md) | written | `43e60fa5` (TheKernel `96ce722`) |
+| 1558 | [k243-sensors-1 (M7, K243): ACPI fans by `_FPS`'s trip points and `_FIF`'s notification, fans in `sysinfo`, and an SCMI sensor client for ARM](1558-k243-sensors-1.md) | written | `a547f8bb` (TheKernel `96ce722`) |
+| 1559 | [taajfs-fallback-1: a mount, and fsck, take the older superblock slot when the newer one's root or free map does not read - said loudly, never silently](1559-taajfs-fallback-1.md) | written | `f0846d6e` (TheKernel `96ce722`) |
+| 1560 | [J102: a system update's kernel and its packages, one pair - marked good together once the start is healthy, gone back from together (j102-pkg-1)](1560-j102-pkg-1.md) | written | `0799f7c2` (TheKernel `96ce722`) |
+| 1561 | [k275-theme-1 (K275): the theme stable - named roles under the toolkit's lock, and the theme for C programs in libtaajui 1.3](1561-k275-theme-1.md) | written | `3effc12b` (TheKernel `96ce722`) |
+| 1562 | [cmake-hang-1: the dump names every wait, and a signal handler's write() no longer allocates - cmake's hang after its last ninja](1562-cmake-hang-1.md) | written | `a00a204e` (TheKernel `96ce722`) |
+| 1563 | [k233-popup-1 (K233, step 1): menus, tool tips and dialogs in the window protocol](1563-k233-popup-1.md) | written | `ea0ebee1` (TheKernel `96ce722`) |
+| 1564 | [qt-popup-2 (K233, step 2): Qt's menus, combo box lists, tool tips and dialogs as the display's popups](1564-qt-popup-2.md) | written | `7b41e16d` (TheKernel `96ce722`) |
+| 1565 | [round2-fixes-1: five causes of stack-night-2's full test64 fixed - debug64 (D), pages64 (K), rustc64 (N), the coverage floors (O), ab64 (Q)](1565-round2-fixes-1.md) | written | `aa2a4a37` (TheKernel `96ce722`) |
+| 1566 | [hold-rekeep-1 (K146, k251-rings-1): a rename or remove keeps again only the open nodes it moved; a keep or forget init's queue has no room for waits and is sent again, never dropped](1566-hold-rekeep-1.md) | written | `633e603e` (TheKernel `96ce722`) |
+| 1567 | [init-watchdog-1: init's watchdog under memory pressure - memory counts as short until it has been calm for a while, a stop by init is no death of the request in hand; services' NAMES_AT heaps not swapped until reclaim knows recency; reclaim's list behind an IrqLock (K287, K148, K286)](1567-init-watchdog-1.md) | written | `65a3b350` (TheKernel `96ce722`) |
+| 1568 | [K228's rest, k228-rest-1: a shard thread per queue pair, RSS, steps 2 and 6, and K203's four shards made to pass tcp64](1568-k228-rest-1.md) | written | `d4cf85f3` (TheKernel `96ce722`) |
+| 1569 | [K252's rest: FSGSBASE built, the choice's reads of other queues measured, PCIDs found built - `pcid=off` added, the rest left for real hardware - and a stress test for them](1569-k252-rest-1.md) | written | `6d8c2f79` (TheKernel `96ce722`) |
+| 1570 | [j115-rest-1 (J115): what was left of J115 - a lookup asked again answered by the client, the disk's waits and fs's OPEN measured](1570-j115-rest-1.md) | written | `4960d745` (TheKernel `96ce722`) |
+| 1571 | [signal-safe-1: no signal handler waits for a lock its own thread holds - the heap, malloc, waitpid's lists, the timers - and read and write fit a 4 KiB signal stack](1571-signal-safe-1.md) | written | `0fa27abb` (TheKernel `96ce722`) |
+| 1572 | [loader-safe-1: imaged copies what it is handed by MEMORY_READ with a deadline - a disk that stopped answering, or a page its file service cannot read, is an error of one start, never imaged's wait or end](1572-loader-safe-1.md) | written | `de43dbe2` (TheKernel `96ce722`) |
+| 1573 | [ui-polish-1: a desktop that looks like one - the whole screen, a wallpaper, icons, a start menu, cleaner frames](1573-ui-polish-1.md) | written | `367420c7` (TheKernel `96ce722`) |
+| 1574 | [round3-fixes-1: four of stack-night-3's failures - AArch64's clib alarm (S), the coverage floors (V), netdebug64's cut log (E3) - and rustc's libunwind.a looked at (N)](1574-round3-fixes-1.md) | written | `275d5de7` (TheKernel `96ce722`) |
+| 1575 | [bench-1: TheTaaJ against Linux on one QEMU machine - boots, files, program starts, the network, memory, switching, system calls](1575-bench-1.md) | written | `25025533` (TheKernel `96ce722`) |
+| 1576 | [ui-font-setting-1: the windows' font chosen in Settings (K272 decided)](1576-ui-font-setting-1.md) | written | `c472c841` (TheKernel `96ce722`) |
+| 1577 | [changes-cover-1: fileserver's host tests cover `changes.rs` - `make coverage` passes fileserver's floor of 88% again (90.4%)](1577-changes-cover-1.md) | written | `3b429a8a` (TheKernel `96ce722`) |
+| 1578 | [lend-stall-1: K65's first lent call took 30 s on a busy host - the server had not got to its first wait](1578-lend-stall-1.md) | written | `7286c20f` (TheKernel `96ce722`) |
+| 1579 | [keeper-leak-1 (L5 of stack-night-4): a KEEP or FORGET that finds a queue full waits, in order, and is never dropped - at init's forward to keeper, and at a service's forget](1579-keeper-leak-1.md) | written | `d85f20b0` (TheKernel `96ce722`) |
+| 1580 | [power-watch-1: the display watches power - the panel's battery, and the lock before every sleep](1580-power-watch-1.md) | written | `825e87a1` (TheKernel `96ce722`) |
+| 1581 | [desktop-basics-1: switching off from the menu, the desk's own menu, a picture as the wallpaper, samples to open](1581-desktop-basics-1.md) | written | `68d3fe47` (TheKernel `96ce722`) |
+| 1582 | [reclaim-recency-1: reclaim keeps a page that was used since its clock's hand last came by - one hand round all paged objects, the accessed bits read and cleared in every mapping, one shootdown per process and turn of the hand; a few looks per page wanted; swapd answers page-ins before it writes; recency only where the hardware sets the bit; NAMES_AT_HEAPS still off](1582-reclaim-recency-1.md) | written | `b131446f` (TheKernel `96ce722`) |
+| 1583 | [swap-margin-1 (E5, K208): swapd keeps its pages in memory it took at its start, so a file service restart no longer costs the program that swaps](1583-swap-margin-1.md) | written | `223f9b9d` (TheKernel `dfa23ac`) |
+| 1584 | [write-batch-1: faster file writes - plain writes held for 50 ms and committed together](1584-write-batch-1.md) | written | `24268179` (TheKernel `dfa23ac`) |
+| 1585 | [net-fast-1: TCP over virtio-net and the e1000 - batched doorbells and tails, the event index, a faster checksum, joined segments, one copy fewer each way](1585-net-fast-1.md) | written | `6fc60fce` (TheKernel `dfa23ac`) |
+| 1586 | [net-fast-2: TCP on a tap - the card's checksum trusted, rings that grow for a busy connection, larger frame rings for the network service](1586-net-fast-2.md) | written | `ef3fe7d4` (TheKernel `dfa23ac`) |
+| 1587 | [fs-pages-1: a profiler for a file request, and what it found](1587-fs-pages-1.md) | written | `6168fb91` (TheKernel `dfa23ac`) |
+| 1588 | [fs-pages-2: reads with no message while a file is as it was opened](1588-fs-pages-2.md) | written | `2c9d8d84` (TheKernel `dfa23ac`) |
+| 1589 | [spawn-fast-1: getpid, the clock and program starts made fast - a kept pid, a time page, one look on the way back, checked images kept by digest](1589-spawn-fast-1.md) | written | `5a5bf845` (TheKernel `dfa23ac`) |
+| 1590 | [ipc-direct-1: pipes, ports and yields - a woken reader or server kept on its waker's CPU, a yield with nothing else to run returned at once](1590-ipc-direct-1.md) | written | `f9134797` (TheKernel `dfa23ac`) |
+| 1591 | [batch1-watch-fix: a watch hears "events lost" once for an overflow, not once per burst; libc's truncate cuts in place and never loses a file's bytes on a full disk; watch64's quiet-watch check waits for the service's let-go](1591-batch1-watch-fix.md) | written | `84b78030` (TheKernel `dfa23ac`) |
+| 1592 | [batch1-hib-fix (K245, K208): hibernate's heap out of swap, and the image resumed before removed before a new one, so hibernate64-uefi-test passes on stack-batch-1](1592-batch1-hib-fix.md) | written | `2b9defca` (TheKernel `dfa23ac`) |
 
 ## How to run what the entries describe
 

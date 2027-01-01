@@ -4,3 +4,6 @@
 uses install.disk
 uses install.disk.2
 uses files from files.look
+# snapcheck service (j114-rest-1): the file service's channel that may
+# change files, for snapshots, a clone written in and a roll back.
+uses writer from files

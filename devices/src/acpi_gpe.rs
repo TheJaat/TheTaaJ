@@ -194,6 +194,22 @@ impl Gpes {
         fired
     }
 
+    /// After a wake from S3 (wake-why-1, K18): every GPE whose status bit
+    /// is set, enabled or not - the wake left the blocks' enables lost,
+    /// but the status of what woke it standing. Read only, nothing
+    /// cleared: `rearm` clears them after. In number order.
+    pub fn set_status(&self, p: &mut dyn Ports) -> Vec<u32> {
+        let mut set = Vec::new();
+        for b in &self.blocks {
+            for i in 0..u16::from(b.length / 2) {
+                let bits = p.inb(b.port + i);
+                set.extend((0..8).filter(|bit| bits & (1 << bit) != 0).map(|bit| b.base + u32::from(i) * 8 + bit));
+            }
+        }
+        set.sort_unstable();
+        set
+    }
+
     /// After S3 (suspend-1): the blocks lost their enables, and what
     /// fired while asleep is stale - all cleared and disabled, then each
     /// GPE with a handler enabled again. A storm's GPE stays off: it has
@@ -293,6 +309,20 @@ mod tests {
         let names = ["\\_GPE._E02", "\\_GPE._L0A", "\\_GPE._L40", "\\_GPE.XYZW", "\\_SB_._L01", "\\_GPE._EZZ"];
         let found = g.methods(names.iter().copied());
         assert_eq!(found, vec![(2, Handler::Method("\\_GPE._E02".into(), Kind::Edge)), (0x0A, Handler::Method("\\_GPE._L0A".into(), Kind::Level))], "0x40 is past the block");
+    }
+
+    /// wake-why-1: what woke the machine read from the status alone -
+    /// enabled or not - and nothing cleared or written.
+    #[test]
+    fn the_set_status_bits_are_read_without_clearing() {
+        let mut sim = Sim::new();
+        let g = Gpes::new(vec![Block { port: PORT, length: 4, base: 0x10 }]);
+        sim.raise(13);
+        sim.raise(2);
+        assert_eq!(g.set_status(&mut sim), vec![0x12, 0x1D], "numbered from the block's base");
+        assert_eq!(g.set_status(&mut sim), vec![0x12, 0x1D], "read twice: still set");
+        assert!(sim.log.is_empty(), "nothing cleared");
+        assert_eq!(sim.enable, [0, 0], "no enable touched");
     }
 
     #[test]

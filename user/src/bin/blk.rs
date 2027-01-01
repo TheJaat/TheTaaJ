@@ -6,7 +6,10 @@
 //! description that arrives first: the two are of different lengths.
 //! Only setting the device up, telling it of a new request and
 //! answering its interrupt differ - `Transport` below; the queue, the
-//! requests and the service are the same code.
+//! requests and the service are the same code. On s390x (k172-3) the
+//! disk is on a channel (virtio-ccw): set up with channel commands
+//! through its device handle, notified through it, its interruptions
+//! said by indicators in the DMA memory - `start_on_channel`.
 //!
 //! Startup handles, from whoever starts it (init; on AArch64, so far,
 //! the kernel's self-test):
@@ -85,8 +88,13 @@ enum Transport {
     /// A modern device on a PCI bus (K81): its queue's notify register,
     /// in the mapped BAR. Its interrupts are MSI-X messages, its pin
     /// (K14, blk-pin-1) - then `isr` is its interrupt status byte, where
-    /// its capability says, read to let the pin down - or none.
-    Notify { notify: *mut u16, isr: Option<*mut u8> },
+    /// its capability says, read to let the pin down - or none. `status`:
+    /// its device status byte, in the common structure (virtio-zero-1).
+    Notify { notify: *mut u16, isr: Option<*mut u8>, status: *mut u8 },
+    /// A virtio-ccw device (s390x, k172-3): no registers. Notified
+    /// through its handle (CHANNEL_NOTIFY); its interruptions come with
+    /// queue 0's bit set in `indicators`, a doubleword in the DMA memory.
+    Channel { device: Handle, indicators: *mut u64 },
 }
 
 impl Transport {
@@ -120,6 +128,45 @@ impl Transport {
             // area (checked in `start_modern`). A modern device is told
             // which queue by the value: 0.
             Transport::Notify { notify, .. } => unsafe { notify.write_volatile(0u16.to_le()) },
+            Transport::Channel { device, .. } => {
+                let _ = taaj::device::channel_notify(device, 0);
+            }
+        }
+    }
+
+    /// The device's status byte (virtio-zero-1): read only when a
+    /// request is late, to see whether the device has given up on it
+    /// (`Disk::give_up_if_dead`).
+    fn status(self) -> u8 {
+        match self {
+            // SAFETY: the device's status port, inside the ports given.
+            Transport::Ports(ports) => unsafe { taaj::port::in8(ports + legacy::STATUS) },
+            // SAFETY: the status register, in the mapped registers.
+            Transport::Memory(registers) => unsafe { Transport::read(registers, mmio::STATUS) as u8 },
+            // SAFETY: the status byte inside the common structure,
+            // inside the BAR (checked in `start_modern`). Volatile: a
+            // question put to the device.
+            Transport::Notify { status, .. } => unsafe { status.read_volatile() },
+            // No status to read before virtio-ccw's revision 2: a device
+            // that gives up is seen by its requests not coming back.
+            Transport::Channel { .. } => legacy::ACKNOWLEDGE | legacy::DRIVER | modern::FEATURES_OK | legacy::DRIVER_OK,
+        }
+    }
+
+    /// Resets the device: it forgets its queue, and reads and writes
+    /// memory no more (virtio-zero-1: before a driver that gives up on it
+    /// ends - the next one resets it again, and starts over).
+    fn reset(self) {
+        match self {
+            // SAFETY: as for `status`.
+            Transport::Ports(ports) => unsafe { out8(ports + legacy::STATUS, 0) },
+            // SAFETY: as for `status`.
+            Transport::Memory(registers) => unsafe { Transport::write(registers, mmio::STATUS, 0) },
+            // SAFETY: as for `status`.
+            Transport::Notify { status, .. } => unsafe { status.write_volatile(0) },
+            // The kernel resets it (VDEV_RESET) when this driver's
+            // bus-master handle closes, at its end (k172-3).
+            Transport::Channel { .. } => {}
         }
     }
 
@@ -157,6 +204,13 @@ impl Transport {
                 let why = Transport::read(registers, mmio::INTERRUPT_STATUS);
                 Transport::write(registers, mmio::INTERRUPT_ACK, why);
             },
+            // The indicators cleared: the device sets queue 0's bit again
+            // before its next interruption.
+            // SAFETY: an aligned doubleword in the DMA memory, which the
+            // device sets atomically (compare and swap, virtio-ccw.c).
+            Transport::Channel { indicators, .. } => unsafe {
+                (*indicators.cast::<core::sync::atomic::AtomicU64>()).swap(0, core::sync::atomic::Ordering::AcqRel);
+            },
         }
     }
 }
@@ -186,6 +240,9 @@ struct Disk {
     /// while it is in flight.
     depth: usize,
     heads: [Option<u16>; DEPTH_MAX],
+    /// When each slot's request was given to the device, in ticks
+    /// (virtio-zero-1: how late it is, `give_up_if_dead`).
+    started: [u64; DEPTH_MAX],
     /// The device's handle, for clients' memory to be mapped for it
     /// (K80); None if its DMA does not see the caches - its transfers
     /// are then copied through the slots, which are synced.
@@ -207,8 +264,10 @@ impl Disk {
 
             // Features: read-only must be noticed; a write cache is
             // taken if offered (see `flush`).
+            // EVENT_IDX (doorbell-1, K281): a doorbell only when the
+            // device asks for one - each saved is an exit saved.
             let offered = in32(register(legacy::HOST_FEATURES));
-            out32(register(legacy::GUEST_FEATURES), offered & (virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_DISCARD));
+            out32(register(legacy::GUEST_FEATURES), offered & (virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_DISCARD | virtio::ring::FEATURE_EVENT_IDX));
 
             out16(register(legacy::QUEUE_SELECT), 0);
             if info.msix {
@@ -229,7 +288,10 @@ impl Disk {
             }
             // SAFETY: the start of the DMA memory, page-aligned, used for
             // nothing else; QUEUE_AREA bytes, more than layout.total.
-            let queue = Queue::new(memory, layout);
+            let mut queue = Queue::new(memory, layout);
+            if offered & virtio::ring::FEATURE_EVENT_IDX != 0 {
+                queue.use_event_idx();
+            }
             out32(register(legacy::QUEUE_PFN), (info.dma_physical / 4096) as u32); // legacy PCI: always 4 KiB units
             out8(register(legacy::STATUS), legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
 
@@ -252,6 +314,7 @@ impl Disk {
                 modern: false,
                 depth: 1,
                 heads: [None; DEPTH_MAX],
+                started: [0; DEPTH_MAX],
                 direct: None,
             })
         }
@@ -293,7 +356,7 @@ impl Disk {
                 2 => {
                     // SAFETY: as in `start_modern`: not yet the device's.
                     memory.write_bytes(0, QUEUE_AREA);
-                    let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY | virtio::block::FEATURE_DISCARD) | virtio::modern::FEATURE_ACCESS_PLATFORM;
+                    let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY | virtio::block::FEATURE_DISCARD | virtio::ring::FEATURE_EVENT_IDX) | virtio::modern::FEATURE_ACCESS_PLATFORM;
                     let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: None };
                     let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
                     let place = Mapped::new(registers.cast(), info.registers_size);
@@ -301,9 +364,13 @@ impl Disk {
                     let sectors = u64::from(read(mmio::CONFIG)) | u64::from(read(mmio::CONFIG + 4)) << 32;
                     let word = |n: u32| read(mmio::CONFIG + virtio::block::DISCARD_CONFIG + 4 * n);
                     let discard = (accepted & u64::from(virtio::block::FEATURE_DISCARD) != 0).then(|| virtio::block::discard_limits(word(0), word(1), word(2))).flatten();
+                    let mut queue = Queue::modern(memory, given[0].layout);
+                    if accepted & u64::from(virtio::ring::FEATURE_EVENT_IDX) != 0 {
+                        queue.use_event_idx();
+                    }
                     return Ok(Disk {
                         transport: Transport::Memory(registers),
-                        queue: Queue::modern(memory, given[0].layout),
+                        queue,
                         memory,
                         physical: info.dma_physical,
                         interrupt,
@@ -315,6 +382,7 @@ impl Disk {
                         modern: true,
                         depth: 1,
                         heads: [None; DEPTH_MAX],
+                        started: [0; DEPTH_MAX],
                         direct: None,
                     });
                 }
@@ -327,7 +395,7 @@ impl Disk {
             write(mmio::HOST_FEATURES_SELECT, 0);
             let offered = read(mmio::HOST_FEATURES);
             write(mmio::GUEST_FEATURES_SELECT, 0);
-            write(mmio::GUEST_FEATURES, offered & (virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_DISCARD));
+            write(mmio::GUEST_FEATURES, offered & (virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_DISCARD | virtio::ring::FEATURE_EVENT_IDX));
 
             write(mmio::GUEST_PAGE_SIZE, taaj::page_size() as u32);
             write(mmio::QUEUE_SELECT, 0);
@@ -337,7 +405,10 @@ impl Disk {
             };
             let layout = Layout::legacy(size);
             // SAFETY: as in `start` - the start of the DMA memory.
-            let queue = Queue::new(memory, layout);
+            let mut queue = Queue::new(memory, layout);
+            if offered & virtio::ring::FEATURE_EVENT_IDX != 0 {
+                queue.use_event_idx();
+            }
             write(mmio::QUEUE_SIZE, u32::from(size));
             write(mmio::QUEUE_ALIGN, 4096);
             write(mmio::QUEUE_PFN, (info.dma_physical / taaj::page_size()) as u32);
@@ -360,6 +431,7 @@ impl Disk {
                 modern: false,
                 depth: 1,
                 heads: [None; DEPTH_MAX],
+                started: [0; DEPTH_MAX],
                 direct: None,
             })
         }
@@ -415,7 +487,7 @@ impl Disk {
         // zeroed, so that it never sees an old ring.
         // SAFETY: the DMA memory, mapped here, QUEUE_AREA bytes and more.
         unsafe { memory.write_bytes(0, QUEUE_AREA) };
-        let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY | virtio::block::FEATURE_DISCARD) | virtio::modern::FEATURE_ACCESS_PLATFORM;
+        let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY | virtio::block::FEATURE_DISCARD | virtio::ring::FEATURE_EVENT_IDX) | virtio::modern::FEATURE_ACCESS_PLATFORM;
         let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: interrupt.filter(|_| info.msix).map(|_| 0) };
         let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
         let accepted = modern::start(&mut modern::Pci(common), wanted, &[queue], &mut given)?;
@@ -427,16 +499,27 @@ impl Disk {
         // SAFETY: inside the BAR (just checked), and 2-aligned: the
         // multiplier and offsets the spec allows are even.
         let notify = unsafe { bar.add((u64::from(structures.notify.offset) + notify) as usize).cast::<u16>() };
+        // Its status byte, for `give_up_if_dead`: in the common
+        // structure (its length checked here), which `region` found
+        // inside the BAR.
+        if structures.common.length <= modern::common::DEVICE_STATUS {
+            return Err("its common structure has no status byte");
+        }
+        // SAFETY: inside the common structure, inside the BAR (checked).
+        let status = unsafe { bar.add((structures.common.offset + modern::common::DEVICE_STATUS) as usize) };
         // SAFETY: as in `start` - the start of the DMA memory; the device
         // sees the same rings, zeroed, at the addresses it was given.
-        let queue = unsafe { Queue::modern(memory, given[0].layout) };
+        let mut queue = unsafe { Queue::modern(memory, given[0].layout) };
+        if accepted & u64::from(virtio::ring::FEATURE_EVENT_IDX) != 0 {
+            queue.use_event_idx();
+        }
         let sectors = u64::from(config.read32(0)) | u64::from(config.read32(4)) << 32;
         let base = virtio::block::DISCARD_CONFIG;
         let discard = (accepted & u64::from(virtio::block::FEATURE_DISCARD) != 0)
             .then(|| virtio::block::discard_limits(config.read32(base), config.read32(base + 4), config.read32(base + 8)))
             .flatten();
         Ok(Disk {
-            transport: Transport::Notify { notify, isr },
+            transport: Transport::Notify { notify, isr, status },
             queue,
             memory,
             physical: info.dma_physical,
@@ -449,6 +532,7 @@ impl Disk {
             modern: true,
             depth: 1,
             heads: [None; DEPTH_MAX],
+            started: [0; DEPTH_MAX],
             direct: None,
         })
     }
@@ -486,7 +570,11 @@ impl Disk {
             return block::IO_ERROR; // cannot be: `depth_for` left room
         };
         self.heads[slot] = Some(head);
-        self.transport.notify();
+        self.started[slot] = taaj::ticks();
+        // With EVENT_IDX, only if the device asked (doorbell-1).
+        if self.queue.should_notify() {
+            self.transport.notify();
+        }
         block::OK
     }
 }
@@ -533,6 +621,11 @@ impl Queued for Disk {
     fn finished(&mut self) -> Option<(usize, u8)> {
         let Some((head, _)) = self.queue.take_used() else {
             taaj::device::check_queue("blk", "request", &self.queue);
+            // Nothing back: is the oldest request in flight merely slow,
+            // or will it never come (virtio-zero-1)? The service looks
+            // here at least once a second while any is in flight.
+            let oldest = self.heads.iter().zip(&self.started).filter(|(head, _)| head.is_some()).map(|(_, &at)| at).min();
+            self.give_up_if_dead(oldest);
             return None;
         };
         let Some(slot) = self.heads.iter().position(|&h| h == Some(head)) else {
@@ -589,12 +682,63 @@ impl Queued for Disk {
 /// How many slots: as many as the DMA memory has data for, and the queue
 /// descriptors, at most DEPTH_MAX - at least one (`DMA_NEEDED` is
 /// checked before a device is started).
+/// Whether EVENT_IDX was agreed (doorbell-1, K281), on a line of its
+/// own (the start line above is matched whole by the tests): with it, a
+/// doorbell only when the device asks for one.
+fn say_doorbells(disk: &Disk) {
+    if disk.queue.event_idx() {
+        println!("[blk] event index: a doorbell only when the disk asks for one (EVENT_IDX)");
+    } else {
+        println!("[blk] no event index offered: a doorbell after every request");
+    }
+}
+
 fn depth_for(dma_size: u64, queue_size: u16) -> usize {
     let data = (dma_size.saturating_sub(DATA as u64) / DATA_MAX as u64) as usize;
     data.min(usize::from(queue_size / PER_REQUEST)).clamp(1, DEPTH_MAX)
 }
 
+/// How long a request may be with the device before it is taken to be
+/// lost (virtio-zero-1): 30 s, as Linux's block layer waits by default.
+/// A disk on a busy host can take seconds over a FLUSH (journal entry
+/// 117: over 2 s); none takes this long and still answers.
+const REQUEST_LIMIT: u64 = 30 * abi::TICKS_PER_SECOND;
+/// How late a request must be before the device's status is read: a
+/// read of its registers is an exit to the hypervisor, not made while
+/// requests come back in time.
+const LATE: u64 = abi::TICKS_PER_SECOND;
+
 impl Disk {
+    /// The device will finish nothing more if it says it needs a reset
+    /// (NEEDS_RESET: it found an error in what it was given - QEMU's
+    /// "zero sized buffers are not allowed" is one - and stopped its
+    /// queue), or if a request has been with it for REQUEST_LIMIT.
+    /// Until virtio-zero-1 this driver then waited for ever: a FLUSH
+    /// hung, and with it every client of the disk (tfscrypt's mkvol
+    /// boot). Now it says why, resets the device and ends: what was in
+    /// flight is failed - each client's answer channel closes, "the
+    /// driver stopped" - and init starts the system disk's driver
+    /// afresh, which starts the device over. `oldest`: when the oldest
+    /// request in flight was given to the device, if one is.
+    fn give_up_if_dead(&self, oldest: Option<u64>) {
+        let Some(since) = oldest else { return };
+        let waited = taaj::ticks().saturating_sub(since);
+        if waited < LATE {
+            return;
+        }
+        let status = self.transport.status();
+        let why = if self.modern && virtio::modern::needs_reset(status) {
+            "it says it needs a reset (it found an error in what it was given, and stopped)"
+        } else if waited >= REQUEST_LIMIT {
+            "a request has not come back in 30 s"
+        } else {
+            return;
+        };
+        println!("[blk] the disk will finish nothing more: {why} - status {status:#04x}; the device reset, ending, to be started afresh");
+        self.transport.reset();
+        taaj::exit(taaj::device::DEVICE_BROKEN);
+    }
+
     /// One request to the device, start to finish: the header, the data
     /// buffer if there is one, the status byte - in slot 0's header and
     /// status. Returns a block status. Only with nothing in flight (a
@@ -620,19 +764,32 @@ impl Disk {
         if submitted.is_none() {
             return block::IO_ERROR; // cannot happen: one request at a time
         }
-        self.transport.notify();
+        if self.queue.should_notify() {
+            self.transport.notify();
+        }
 
         // Wait for it to come back. The interrupt count is what makes
         // this safe: one that fires before the wait begins is not lost.
+        // Never for ever (virtio-zero-1): woken at least once a second
+        // to see whether the device has given up (`give_up_if_dead`).
+        let since = taaj::ticks();
         while self.queue.take_used().is_none() {
             taaj::device::check_queue("blk", "request", &self.queue);
+            self.give_up_if_dead(Some(since));
             match self.interrupt {
                 Some(line) => {
-                    if taaj::interrupt_wait(line).is_err() {
-                        return block::IO_ERROR;
+                    match taaj::object_wait_until(&[line], taaj::ticks() + LATE) {
+                        // Pending: taken at once.
+                        Ok(Some(_)) => {
+                            if taaj::interrupt_wait(line).is_err() {
+                                return block::IO_ERROR;
+                            }
+                            // Before the loop looks at the queue again.
+                            self.transport.interrupt_seen();
+                        }
+                        Ok(None) => {}
+                        Err(_) => return block::IO_ERROR,
                     }
-                    // Before the loop looks at the queue again.
-                    self.transport.interrupt_seen();
                 }
                 None => taaj::yield_now(),
             }
@@ -675,6 +832,7 @@ fn start_on_pci(info: &PciDeviceInfo, ports: Handle, dma: Handle, interrupt: Opt
         disk.depth,
         match (info.msix, interrupt.is_some()) { (true, _) => "MSI-X interrupts", (_, true) => "its pin's interrupts (wired)", _ => "polled" }
     );
+    say_doorbells(&disk);
     Ok(disk)
 }
 
@@ -712,6 +870,95 @@ fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers:
         disk.depth,
         match (info.msix, disk.interrupt.is_some()) { (true, _) => "MSI-X interrupts", (_, true) => "its pin's interrupts (wired)", _ => "polled" }
     );
+    say_doorbells(&disk);
+    Ok(disk)
+}
+
+/// Where a virtio-ccw device's commands' data goes, in the DMA memory
+/// (k172-3): past the slots' headers (`DEPTH_MAX` of 32 bytes), before
+/// the data. And the indicators' doubleword after it.
+const CHANNEL_SCRATCH: usize = 0x8C00;
+const CHANNEL_INDICATORS: usize = 0x8F00;
+const _: () = assert!(HEADER + DEPTH_MAX * SLOT_HEADER <= CHANNEL_SCRATCH);
+const _: () = assert!(CHANNEL_SCRATCH + virtio::ccw::DATA_MAX <= CHANNEL_INDICATORS && CHANNEL_INDICATORS + 8 <= DATA);
+
+/// The description is of a virtio-ccw device (s390x, k172-3): set up
+/// with channel commands (`virtio::ccw`), at revision 1 - the modern
+/// interface's queue.
+fn start_on_channel(info: &MmioDeviceInfo, handle: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Disk, i64> {
+    if info.dma_size < DMA_NEEDED {
+        println!("[blk] no usable device description");
+        return Err(2);
+    }
+    let memory = map(dma, "the DMA memory")?;
+    // SAFETY: the DMA memory's first pages, not yet the device's.
+    unsafe {
+        memory.write_bytes(0, QUEUE_AREA);
+        memory.add(CHANNEL_INDICATORS).cast::<u64>().write_volatile(0);
+    }
+    let mut channel = taaj::device::Subchannel { handle, interrupt, memory: dma, mapped: memory, scratch: CHANNEL_SCRATCH as u32 };
+    let indicators = interrupt.map(|_| info.dma_physical + CHANNEL_INDICATORS as u64);
+    let mut ccw = virtio::ccw::Ccw::new(&mut channel, indicators);
+    let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY | virtio::block::FEATURE_DISCARD | virtio::ring::FEATURE_EVENT_IDX);
+    let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: None };
+    let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
+    // A command refused is the better reason: start's own follows from it.
+    let started = modern::start(&mut ccw, wanted, &[queue], &mut given);
+    let started = match ccw.failed() {
+        Some(why) => Err(why),
+        None => started,
+    };
+    let accepted = started.map_err(|why| {
+        println!("[blk] the device would not start: {why}");
+        5
+    })?;
+    // The configuration, little-endian from revision 1: the size, then
+    // (at DISCARD_CONFIG) the discard limits.
+    let mut config = [0u8; virtio::ccw::DATA_MAX];
+    ccw.read_config(&mut config).map_err(|why| {
+        println!("[blk] the device's configuration: {why}");
+        5
+    })?;
+    let word = |at: usize| u32::from_le_bytes([config[at], config[at + 1], config[at + 2], config[at + 3]]);
+    let sectors = u64::from(word(0)) | u64::from(word(4)) << 32;
+    let at = virtio::block::DISCARD_CONFIG as usize;
+    let discard = (accepted & u64::from(virtio::block::FEATURE_DISCARD) != 0).then(|| virtio::block::discard_limits(word(at), word(at + 4), word(at + 8))).flatten();
+    // SAFETY: the start of the DMA memory, the queue's.
+    let mut queue = unsafe { Queue::modern(memory, given[0].layout) };
+    if accepted & u64::from(virtio::ring::FEATURE_EVENT_IDX) != 0 {
+        queue.use_event_idx();
+    }
+    let mut disk = Disk {
+        // SAFETY: inside the DMA memory, 8-aligned.
+        transport: Transport::Channel { device: handle, indicators: unsafe { memory.add(CHANNEL_INDICATORS).cast() } },
+        queue,
+        memory,
+        physical: info.dma_physical,
+        interrupt,
+        sectors,
+        read_only: accepted & u64::from(virtio::block::FEATURE_READ_ONLY) != 0,
+        cache: accepted & u64::from(virtio::block::FEATURE_FLUSH) != 0,
+        translated: false,
+        discard,
+        modern: true,
+        depth: 1,
+        heads: [None; DEPTH_MAX],
+        started: [0; DEPTH_MAX],
+        direct: None,
+    };
+    disk.depth = depth_for(info.dma_size, disk.queue.size());
+    println!(
+        "[blk] virtio disk on subchannel {:#x} (device 0.0.{:04x}), revision 1: {} sectors ({} KiB){}{}, queue of {}, {} at once, {}",
+        info.registers,
+        info.registers_size,
+        disk.sectors,
+        disk.sectors / 2,
+        if disk.read_only { ", read-only" } else { "" },
+        if disk.cache { ", a write cache (flushed on commit)" } else { "" },
+        disk.queue.size(),
+        disk.depth,
+        if interrupt.is_some() { "interrupts" } else { "polled" }
+    );
     Ok(disk)
 }
 
@@ -719,7 +966,7 @@ fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers:
 fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Disk, i64> {
     // What must hold for the register accesses to be inside what gets
     // mapped: asked of the kernel, not taken from the description.
-    let end = info.offset_in_page() as u64 + u64::from(info.registers_size);
+    let end = info.offset_in_page(taaj::page_size()) as u64 + u64::from(info.registers_size);
     let fits = taaj::memory_size(registers).is_ok_and(|size| end <= size);
     if info.dma_size < DMA_NEEDED || u64::from(info.registers_size) < u64::from(mmio::CONFIG) + 8 || !fits {
         println!("[blk] no usable device description");
@@ -731,7 +978,7 @@ fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interr
     // on a multiple of four, as the cast needs, or the device is not
     // one - which `start_mapped` finds out from the magic number.
     let mut disk = unsafe {
-        let registers = page.add(info.offset_in_page()).cast::<u32>();
+        let registers = page.add(info.offset_in_page(taaj::page_size())).cast::<u32>();
         if !registers.is_aligned() {
             println!("[blk] no usable device description");
             return Err(2);
@@ -755,6 +1002,7 @@ fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interr
         disk.depth,
         if interrupt.is_some() { "interrupts" } else { "polled" }
     );
+    say_doorbells(&disk);
     Ok(disk)
 }
 
@@ -831,6 +1079,15 @@ fn main() -> i64 {
                 Err(2)
             }
         }
+    } else if let Some(info) = MmioDeviceInfo::from_bytes(described).filter(|info| info.version == MmioDeviceInfo::VERSION_CHANNEL) {
+        // On a channel (s390x): commands, not registers (k172-3).
+        match taaj::device::claim_channel(handle, &info, "blk") {
+            Ok(interrupt) => start_on_channel(&info, handle, dma, interrupt),
+            Err(error) => {
+                println!("[blk] the device's interrupt: {error:?}");
+                Err(2)
+            }
+        }
     } else if let Some(info) = MmioDeviceInfo::from_bytes(described) {
         match taaj::device::claim_mmio(handle, &info, "blk") {
             Ok((registers, interrupt)) => start_in_memory(&info, registers, dma, interrupt),
@@ -861,5 +1118,14 @@ fn main() -> i64 {
     if let Some((granularity, most)) = disk.discard {
         println!("[blk] takes discards: up to {most} sectors each, aligned to {granularity}");
     }
-    block_service::serve_queued(&mut disk, "blk", writers, readers)
+    let code = block_service::serve_queued(&mut disk, "blk", writers, readers);
+    // Reset before ending (virtio-zero-1): a device left running keeps
+    // its queue in the DMA memory, which this driver's end can free (the
+    // kernel's self-test drops it at once). QEMU looks at a running
+    // device's queue when another device starts, not only when told to:
+    // the system disk, left so by the self-test's blk, read a ring that
+    // was no longer one - "zero sized buffers are not allowed" - in most
+    // AArch64 boots, until init's blk reset it again.
+    disk.transport.reset();
+    code
 }

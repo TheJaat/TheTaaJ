@@ -36,6 +36,9 @@ pub struct Network {
     anchors: Vec<Vec<u8>>,
     /// Files in /etc/tls left out: not a certificate the crate reads.
     unread: usize,
+    /// Where the anchors came from, for what is said when none serves:
+    /// /etc/tls, or the file `trust_only` was given.
+    from: String,
 }
 
 impl Network {
@@ -73,7 +76,25 @@ impl Network {
                 unread += 1;
             }
         }
-        Network { net: OnceCell::new(), hosts, anchors, unread }
+        Network { net: OnceCell::new(), hosts, anchors, unread, from: String::from(TRUST) }
+    }
+
+    /// These certificates trusted in place of /etc/tls's (git's
+    /// `http.sslCAInfo`, k261-rest-1), `from` naming them. Refused - and
+    /// nothing changed - if there are none, or if any is one the TLS code
+    /// cannot read: a file named for trust is used whole or not at all.
+    #[allow(dead_code)]
+    pub fn trust_only(&mut self, from: &str, anchors: Vec<Vec<u8>>) -> Result<(), String> {
+        if anchors.is_empty() {
+            return Err(format!("{from}: no certificate in it"));
+        }
+        if anchors.iter().any(|der| tls::x509::Certificate::parse(der).is_err()) || Anchors::new(anchors.clone()).is_err() {
+            return Err(format!("{from}: a certificate it cannot read"));
+        }
+        self.anchors = anchors;
+        self.unread = 0;
+        self.from = String::from(from);
+        Ok(())
     }
 
     /// How many names and trusted certificates it has, and how many
@@ -101,9 +122,9 @@ impl Network {
     /// of the handshake.
     fn secure(&self, stream: &mut TcpStream, name: &str, deadline: u64) -> Result<Box<tls::Connection<crypto::Chosen>>, String> {
         if self.anchors.is_empty() {
-            return Err(format!("no certificate this machine trusts ({TRUST})"));
+            return Err(format!("no certificate this machine trusts ({})", self.from));
         }
-        let anchors = Anchors::new(self.anchors.clone()).map_err(|_| format!("a certificate in {TRUST} it cannot read"))?;
+        let anchors = Anchors::new(self.anchors.clone()).map_err(|_| format!("a certificate in {} it cannot read", self.from))?;
         let mut random = [0u8; CLIENT_RANDOM];
         taaj::random(&mut random).map_err(|_| "no random numbers from the kernel")?;
         let now = (taaj::realtime_ns() / 1_000_000_000) as i64;

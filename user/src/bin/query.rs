@@ -21,7 +21,8 @@
 //!
 //! With -l the query stays open (J113, a live query): the files that
 //! match are printed, then `+ PATH` for each file that starts matching
-//! and `- PATH` for each that stops - or is gone - as it happens, until
+//! and `- PATH` for each that stops - or is gone - and `> OLD -> NEW`
+//! for a match renamed in DIR that still matches, as it happens, until
 //! COUNT of them (-n) or the query ends (its directory gone, its index
 //! dropped). Events lost on a full channel are made up by asking the
 //! whole query again.
@@ -58,7 +59,7 @@ fn shown(dir: Option<&str>, path: &str) -> String {
 /// A live query (-l): the matches, then what changes, until `count`
 /// changes (None: forever) or it ends.
 fn live(files: &Files, dir: Option<&str>, text: &str, count: Option<u64>) -> Result<i64, FileError> {
-    let live = files.live_query(dir.unwrap_or("."), text)?;
+    let live = files.live_query_moves(dir.unwrap_or("."), text)?;
     let mut matches: BTreeSet<String> = BTreeSet::new();
     let mut current = false;
     let mut told = 0u64;
@@ -84,6 +85,14 @@ fn live(files: &Files, dir: Option<&str>, text: &str, count: Option<u64>) -> Res
                     println!("- {}", shown(dir, &path));
                     told += 1;
                 }
+            }
+            // A match renamed (live-links-1): one line, not two.
+            LiveEvent::Moved(from, to) => {
+                if matches.remove(&from) {
+                    println!("> {} -> {}", shown(dir, &from), shown(dir, &to));
+                    told += 1;
+                }
+                matches.insert(to);
             }
             // Lost events: the whole answer again, and the difference.
             LiveEvent::Overflowed => {

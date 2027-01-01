@@ -399,9 +399,14 @@ static int read_decimal(const char *text, struct hex *h, int *huge, struct big *
     return 1;
 }
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
 #define LONG_DOUBLE_PRECISION 64
 #define LONG_DOUBLE_LOWEST (-16445L)
+#elif __LDBL_MANT_DIG__ == 53 && __SIZEOF_LONG_DOUBLE__ == 8
+/* PowerPC64 (k171-2) and ARMv7 (k175-armv7-2): long double is double -
+ * strtod's limits. */
+#define LONG_DOUBLE_PRECISION 53
+#define LONG_DOUBLE_LOWEST (-1074L)
 #else
 #define LONG_DOUBLE_PRECISION 113
 #define LONG_DOUBLE_LOWEST (-16494L)
@@ -525,10 +530,17 @@ float (fabsf)(float x)
 }
 
 /* A long double is the x87's 80-bit number on the PC, its sign in the
- * top bit of byte 9 (the rest of the 16 bytes are padding), and a
- * 128-bit number on AArch64, its sign in the top bit of byte 15. */
-#if defined(__x86_64__)
+ * top bit of byte 9 (the rest of the 16 bytes - 12 on i686 - are
+ * padding), and a 128-bit number on AArch64, its sign in the top bit of
+ * byte 15 - of byte 0 on a big-endian CPU (s390x, K172). */
+#if defined(__x86_64__) || defined(__i386__)
 #define LONG_DOUBLE_SIGN_BYTE 9
+#elif __LDBL_MANT_DIG__ == 53 && __SIZEOF_LONG_DOUBLE__ == 8 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+/* PowerPC64 little-endian (k171-2) and ARMv7 (k175-armv7-2): a
+ * double's 8 bytes. */
+#define LONG_DOUBLE_SIGN_BYTE 7
+#elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define LONG_DOUBLE_SIGN_BYTE 0
 #else
 #define LONG_DOUBLE_SIGN_BYTE 15
 #endif

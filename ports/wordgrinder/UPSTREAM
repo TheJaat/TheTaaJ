@@ -1,0 +1,84 @@
+WordGrinder 0.8 - David Given's word processor for the terminal: a
+document of styled paragraphs (headings, lists, quotes) and words
+(bold, italic, underlined), several documents in one file, find and
+replace, undo, a spelling checker, autosave; its own .wg file (text,
+"diff me"), and HTML, Markdown, OpenDocument (.odt), LaTeX, troff, RTF
+and plain text exported, HTML, .odt and text imported (Markdown from the
+menu). About 2,000 lines of C and 15,500 of Lua, with Lua 5.1.5, LPeg,
+LuaBitOp, minizip, uthash and Lunamark built in. Licence: MIT
+(licenses/COPYING.WordGrinder); the built-in parts: Lua, LPeg, LuaBitOp,
+Lunamark, xpattern MIT; minizip zlib's licence; uthash BSD (one clause);
+wcwidth.c public-domain-like (licenses/COPYING.wcwidth); the dictionaries
+(extras/, SCOWL's own) are not built or installed.
+
+  from     https://github.com/davidgiven/wordgrinder/archive/refs/tags/0.8.tar.gz
+           sha256 856cbed2b4ccd5127f61c4997a30e642d414247970f69932f25b4b5a81b18d3f
+           (tag 0.8, commit ada51b4d4192fcfaf53f778f126b81e9b901ad94,
+           2020-10-13 in its README's history: the latest release)
+
+Why 0.8 and not a later commit (office-wg-1, measured 2026-12-26): git
+head (dd6389c4, 2026-11-18, "0.9" in its README, never released) moved
+its interpreter from Lua 5.1 to Luau - Roblox's, C++17 - and added fmt
+(C++) and a GLFW/OpenGL frontend; 0.8 is C alone (gnu99), with nothing
+beyond libc, curses and zlib, and builds against TheTaaJ's libc.a with
+no symbol missing. TheTaaJ has libc++ (cxx64), so 0.9 is possible, but it
+would be a C++ build of 170,000 lines (Luau and fmt) for the same word processor
+in a terminal, from a commit no release vouches for. Both have the same
+importers and exporters (head adds org-mode export): OpenDocument export
+and import are in 0.8 (src/lua/export/opendocument.lua, import/
+opendocument.lua, tested by its own export-to-opendocument and
+import-from-opendocument tests, and by wordgrinder64-test). DOCX is in
+neither.
+
+Here: patches/, letter.txt and wg-test.sh (the boot test, make
+wordgrinder64-test), wg-suite.sh (WordGrinder's own 65 tests, make
+wordgrinder-host-test). tools/build-wordgrinder.sh downloads the release
+into host-tools/, checks it and builds it with build.lua's list of files
+and flags (its own build asks pkg-config about the host).
+
+The patches (patches/, in order):
+
+  01-pdcurses-terminal.patch  src/c/arch/unix/cursesw/dpy.c, the curses
+                         frontend, for PDCurses and TheTaaJ's terminal:
+                         - attributes kept in attr_t, not int (with the
+                           64-bit chtype A_DIM is bit 31, the int's sign:
+                           attrset got every bit above it set too);
+                         - PDC_set_bold(TRUE): PDCurses's VT port drew
+                           bold as a brighter default colour - no change
+                           - so bold words looked plain;
+                         - wtimeout(stdscr, ...) for timeout(), which a
+                           parameter of the same name hid (a macro in
+                           ncurses, a function in PDCurses: no build);
+                         - uint64_t for BSD's u_int64_t, which TheTaaJ's
+                           libc has not;
+                         - italics on (PDCurses has no terminfo; its VT
+                           port sends ESC [ 3 m, the terminal draws it);
+                         - Enter as "\n" (Ctrl+J) taken as Return:
+                           TheTaaJ's terminal sends it so in every mode;
+                         - PDCurses's Ctrl and Alt keys (CTL_LEFT, ...)
+                           named as ncurses's come out ("^LEFT", ...):
+                           otherwise Ctrl+arrows, Ctrl+PgDn and the rest
+                           were "unknown" keys.
+                         - Ctrl+Shift keys (PDCurses's Ctrl key with the
+                           Shift modifier, ports/pdcurses's 03) named
+                           "S^LEFT" and so on: the selections by word,
+                           paragraph and page;
+                         - an Alt key (Esc and a letter in one read)
+                           given as Escape and then the letter, as
+                           ncurses gives them: Esc-F opens the File menu
+                           however fast it is typed;
+                         - nothing drawn without a screen (--lua, the
+                           tests, the conversions): PDCurses asserts on
+                           a call on no window, where ncurses says ERR.
+  02-no-home.patch       src/lua/main.lua: no HOME (TheTaaJ's console
+                         shell gives none) stopped it at start-up with a
+                         Lua error; the root is taken, the settings in
+                         /.wordgrinder.
+
+What it does not do on TheTaaJ yet: the spelling checker (off by
+default) has no system dictionary - it looks for
+/etc/dictionaries-common/words, says "Failed to load system dictionary"
+and goes on with the user's own (extras/'s SCOWL lists are not
+installed; a later step, or the user's file named in its settings); no
+DOCX; the GUI frontend (X11 in 0.8) is not built - it runs in
+`term` or the console.

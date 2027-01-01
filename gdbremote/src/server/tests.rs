@@ -38,7 +38,18 @@ struct Pretend {
     known: Option<Region>,
     /// Its load bias, if it says one (`Debugee::load_bias`).
     bias: Option<u64>,
+    /// Memory made for the debugger (`_M`): where, its bytes, its access.
+    /// `allocations` counts every one asked for; `heap_refuses`: none
+    /// can be made.
+    heap: Vec<(u64, Vec<u8>, Access)>,
+    allocations: Vec<(u64, Access)>,
+    heap_refuses: bool,
+    /// Its page size, if it says one (`Debugee::page_size`).
+    page: Option<u64>,
 }
+
+/// Where the pretend program's memory for the debugger goes.
+const HEAP: u64 = 0x10_0000_0000;
 
 impl Pretend {
     fn new(arch: Arch) -> Pretend {
@@ -71,11 +82,21 @@ impl Pretend {
             known: None,
             hardware_refuses: false,
             bias: None,
+            heap: Vec::new(),
+            allocations: Vec::new(),
+            heap_refuses: false,
+            page: None,
         }
     }
 
     fn memory(&mut self, address: u64, length: usize) -> Option<&mut [u8]> {
-        let (base, bytes): (u64, &mut [u8]) = if address >= STACK && address < STACK + 64 { (STACK, &mut self.stack) } else { (CODE, &mut self.code) };
+        let (base, bytes): (u64, &mut [u8]) = if (STACK..STACK + 64).contains(&address) {
+            (STACK, &mut self.stack)
+        } else if let Some((start, bytes, _)) = self.heap.iter_mut().find(|(start, bytes, _)| (*start..*start + bytes.len() as u64).contains(&address)) {
+            (*start, bytes)
+        } else {
+            (CODE, &mut self.code)
+        };
         let start = usize::try_from(address.checked_sub(base)?).ok()?;
         bytes.get_mut(start..start.checked_add(length)?)
     }
@@ -119,6 +140,8 @@ impl Debugee for Pretend {
     fn resume(&mut self) -> bool {
         self.running = true;
         self.resumed += 1;
+        // Each ^C stops one run: going on again, it runs until the next.
+        self.interrupted = false;
         true
     }
     fn interrupt(&mut self) -> bool {
@@ -205,6 +228,24 @@ impl Debugee for Pretend {
     }
     fn load_bias(&mut self) -> Option<u64> {
         self.bias
+    }
+    fn allocate(&mut self, size: u64, access: Access) -> Allocated {
+        self.allocations.push((size, access));
+        if self.heap_refuses {
+            return Allocated::Failed;
+        }
+        // A page or more each, a page apart, as TheTaaJ's kernel gives it.
+        let start = self.heap.last().map_or(HEAP, |(start, bytes, _)| (start + bytes.len() as u64).next_multiple_of(0x1000) + 0x1000);
+        self.heap.push((start, alloc::vec![0; size.next_multiple_of(0x1000) as usize], access));
+        Allocated::At(start)
+    }
+    fn free(&mut self, address: u64) -> bool {
+        let before = self.heap.len();
+        self.heap.retain(|(start, _, _)| *start != address);
+        self.heap.len() < before
+    }
+    fn page_size(&mut self) -> u64 {
+        self.page.unwrap_or(0x1000)
     }
     fn hardware_slots(&mut self) -> Option<Slots> {
         self.hardware.map(|_| Slots { execute: alloc::vec![0, 1, 2, 3], watch: alloc::vec![0, 1, 2, 3] })
@@ -518,6 +559,9 @@ fn interrupts_resends_kills_and_hangups() {
     server.debugee.forever = true;
     assert_eq!(server.serve(&mut wire), Outcome::Killed);
     assert!(String::from_utf8_lossy(&wire.output).contains("$T02thread:1;#"), "{}", String::from_utf8_lossy(&wire.output));
+    // `k` answered as lldb-server answers it - LLDB's `process kill`
+    // waits for W or X (k262-3).
+    assert!(String::from_utf8_lossy(&wire.output).ends_with("$X09#c1"), "{}", String::from_utf8_lossy(&wire.output));
     assert!(server.debugee.killed);
     // A bad checksum is answered "-"; a "-" gets the last packet again.
     let mut wire = Wire { input: VecDeque::from([b"$?#00".to_vec(), b"$?#3f".to_vec(), b"-".to_vec()]), output: Vec::new(), close: true };
@@ -594,6 +638,103 @@ fn the_hosts_gdb_against_a_pretend_program() {
     assert_eq!(outcome, Outcome::Killed, "{said}");
     assert_eq!(rax, 0x1234, "gdb's register write reached the program");
     assert_eq!(byte, 0x90, "no breakpoint left in the code");
+}
+
+/// The host's own LLDB breaking into a pretend program that runs until
+/// it is interrupted (k262-3, M4's "break into a running program"):
+/// `continue`, `process interrupt` - ^C on the wire, answered T02, which
+/// LLDB takes for the stop it asked for (SIGINT) - `continue` again,
+/// interrupt again, `process kill` - answered X09, so that LLDB says the
+/// program was killed and not "failed to send k packet". LLDB reads its
+/// commands one at a time from a pipe, not a command file: a command
+/// file runs synchronously (lldb's Driver.cpp), and its `continue` would
+/// wait for a stop that only an interrupt brings. Passed over where
+/// there is no lldb.
+#[test]
+fn the_hosts_lldb_breaks_into_a_running_program() {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    if std::process::Command::new("lldb").arg("--version").output().is_err() {
+        std::eprintln!("no lldb on this host: passed over");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut lldb = std::process::Command::new("lldb")
+        .args(["--no-lldbinit", "--no-use-colors"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // What lldb says, both streams, as it says it.
+    let said = Arc::new(Mutex::new(String::new()));
+    let readers: Vec<_> = [Box::new(lldb.stdout.take().unwrap()) as Box<dyn Read + Send>, Box::new(lldb.stderr.take().unwrap())]
+        .into_iter()
+        .map(|mut stream| {
+            let said = Arc::clone(&said);
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while let Ok(count @ 1..) = stream.read(&mut buffer) {
+                    said.lock().unwrap().push_str(&String::from_utf8_lossy(&buffer[..count]));
+                }
+            })
+        })
+        .collect();
+    let mut commands = lldb.stdin.take().unwrap();
+    // Until lldb has said `wanted` `times` times (30 s at most), and a
+    // moment more for lldb's own threads to take it in (a `process
+    // interrupt` read before lldb holds the program for running is
+    // refused, "Process is not running").
+    let wait = |wanted: &str, times: usize| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while said.lock().unwrap().matches(wanted).count() < times && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    };
+    // A command, and then what it makes happen, as a person at the
+    // prompt waits for it.
+    let mut say = |line: &str, wanted: &str, times: usize| {
+        commands.write_all(line.as_bytes()).unwrap();
+        commands.write_all(b"\n").unwrap();
+        commands.flush().unwrap();
+        wait(wanted, times);
+    };
+    say("settings set auto-confirm true", "", 0);
+    say(&alloc::format!("gdb-remote 127.0.0.1:{port}"), "", 0);
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    server.debugee.forever = true;
+    let handle = std::thread::spawn(move || {
+        let outcome = server.serve(&mut Socket(stream));
+        (outcome, server.debugee.resumed, server.debugee.killed)
+    });
+    wait(" stopped", 1);
+    say("continue", " resuming", 1);
+    say("process interrupt", "signal SIGINT", 1);
+    say("continue", " resuming", 2);
+    say("process interrupt", "signal SIGINT", 2);
+    say("process kill", "exited with status", 1);
+    say("quit", "", 0);
+    drop(say);
+    drop(commands);
+    let _ = lldb.wait();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    let said = said.lock().unwrap().clone();
+    let (outcome, resumed, killed) = handle.join().unwrap();
+    assert_eq!(said.matches(" resuming").count(), 2, "two continues:\n{said}");
+    assert!(said.matches("stop reason = signal SIGINT").count() >= 2, "each interrupt a stop, SIGINT:\n{said}");
+    assert!(said.contains("exited with status = 9 (0x00000009) killed"), "process kill:\n{said}");
+    assert!(!said.contains("failed to send k packet"), "{said}");
+    // Two continues at least: LLDB also interrupts a running program to
+    // ask something while it runs (its event thread reading memory for
+    // the stop it is still showing) and goes on with `c` - each such
+    // ^C answered T02 as well.
+    assert!(outcome == Outcome::Killed && resumed >= 2 && killed, "{outcome:?}, {resumed} resumes, killed {killed}:\n{said}");
 }
 
 #[test]
@@ -915,4 +1056,161 @@ fn what_lldb_asks_beyond_gdb() {
     assert_eq!(answer(&mut server, &alloc::format!("qMemoryRegionInfo:{:x}", CODE + 5)), "start:400000;size:1000;permissions:rx;");
     server.debugee.known = Some(Region { start: 0, size: 0x10000, read: false, write: false, execute: false });
     assert_eq!(answer(&mut server, "qMemoryRegionInfo:c"), "start:0;size:10000;", "known and unmapped: no permissions");
+
+    // K161: probed in the debugee's own pages - 16 KiB ones on an AArch64
+    // kernel with bigger pages; a size that is no power of two is not
+    // taken (4 KiB, as before).
+    let mut server = Server::new(Pretend::new(Arch::Aarch64));
+    server.debugee.page = Some(0x4000);
+    assert_eq!(answer(&mut server, "qMemoryRegionInfo:123456789"), "start:123454000;size:4000;");
+    assert_eq!(answer(&mut server, "qMemoryRegionInfo:3fff"), "start:0;size:4000;");
+    server.debugee.page = Some(0x3000);
+    assert_eq!(answer(&mut server, "qMemoryRegionInfo:123456789"), "start:123456000;size:1000;");
+}
+
+#[test]
+fn memory_for_the_debugger() {
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    // lldb's first: whether it may JIT at all (Process::CanJIT).
+    assert_eq!(answer(&mut server, "_M8,rwx"), "1000000000");
+    assert_eq!(answer(&mut server, "_m1000000000"), "OK");
+    assert_eq!(answer(&mut server, "_m1000000000"), "E01", "given back once");
+    let code = answer(&mut server, "_M2000,rx");
+    let data = answer(&mut server, "_M10,rw");
+    assert_eq!((code.as_str(), data.as_str()), ("1000000000", "1000003000"), "each its own pages");
+    let read = Access { read: true, ..Access::default() };
+    let all = Access { read: true, write: true, execute: true };
+    assert_eq!(
+        server.debugee.allocations,
+        [(8, all), (0x2000, Access { execute: true, ..read }), (0x10, Access { write: true, ..read })],
+        "asked with the size and access lldb gave"
+    );
+    // Written and read back as any memory: lldb puts its code there.
+    assert_eq!(answer(&mut server, "M1000003008,4:c3909090"), "OK");
+    assert_eq!(answer(&mut server, "m1000003006,4"), "0000c390");
+    assert_eq!(answer(&mut server, "_m1000003000"), "OK");
+    assert_eq!(answer(&mut server, "m1000003008,4"), "E01", "gone with the memory");
+    // Malformed: an error, nothing asked of the program.
+    let asked = server.debugee.allocations.len();
+    for bad in ["_M", "_M10", "_M,rw", "_M10,", "_M10,rr", "_M10,rq", "_M0,rw", "_M11111111111111111,rw", "_m", "_mxyz"] {
+        assert_eq!(answer(&mut server, bad), "E01", "{bad}");
+    }
+    // Another of lldb's `_` packets: not supported, not an error.
+    assert_eq!(answer(&mut server, "_Q"), "");
+    assert_eq!(server.debugee.allocations.len(), asked);
+    // Out of memory: an error, so lldb says it could not.
+    server.debugee.heap_refuses = true;
+    assert_eq!(answer(&mut server, "_M1000,rw"), "E01");
+    // A debugee that cannot: not supported - lldb then does without.
+    let mut bare = Server::new(Bare(Pretend::new(Arch::Aarch64)));
+    let mut ask = |packet: &str| match bare.handle(packet.as_bytes()) {
+        Reply::Packet(reply) => String::from_utf8(reply).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ask("_M1000,rwx"), "");
+    assert_eq!(ask("_m1000"), "E01");
+    assert!(bare.debugee.0.allocations.is_empty());
+}
+
+/// The host's own lldb, at its prompt, against the server and `pretend`
+/// over TCP: each command typed once lldb has said what the one before
+/// it waits for (`wanted`, `times` times in all). What lldb said, and
+/// the program afterwards. None if the host has no lldb.
+fn host_lldb(pretend: Pretend, commands: &[(&str, &str, usize)]) -> Option<(String, Pretend)> {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    if std::process::Command::new("lldb").arg("--version").output().is_err() {
+        std::eprintln!("no lldb on this host: passed over");
+        return None;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut lldb = std::process::Command::new("lldb")
+        .args(["--no-lldbinit", "--no-use-colors"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let said = Arc::new(Mutex::new(String::new()));
+    let readers: Vec<_> = [Box::new(lldb.stdout.take().unwrap()) as Box<dyn Read + Send>, Box::new(lldb.stderr.take().unwrap())]
+        .into_iter()
+        .map(|mut stream| {
+            let said = Arc::clone(&said);
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while let Ok(count @ 1..) = stream.read(&mut buffer) {
+                    said.lock().unwrap().push_str(&String::from_utf8_lossy(&buffer[..count]));
+                }
+            })
+        })
+        .collect();
+    let mut input = lldb.stdin.take().unwrap();
+    let wait = |wanted: &str, times: usize| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while said.lock().unwrap().matches(wanted).count() < times && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    };
+    let mut say = |line: &str, wanted: &str, times: usize| {
+        input.write_all(line.as_bytes()).unwrap();
+        input.write_all(b"\n").unwrap();
+        input.flush().unwrap();
+        wait(wanted, times);
+    };
+    say("settings set auto-confirm true", "", 0);
+    say(&alloc::format!("gdb-remote 127.0.0.1:{port}"), "", 0);
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+    let mut server = Server::new(pretend);
+    let handle = std::thread::spawn(move || {
+        server.serve(&mut Socket(stream));
+        server.debugee
+    });
+    wait(" stopped", 1);
+    for (line, wanted, times) in commands {
+        say(line, wanted, *times);
+    }
+    say("process kill", "exited with status", 1);
+    say("quit", "", 0);
+    drop(say);
+    drop(input);
+    let _ = lldb.wait();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    let said = said.lock().unwrap().clone();
+    Some((said, handle.join().unwrap()))
+}
+
+/// lldb's expressions against a pretend program (k262-4): computed by
+/// lldb's interpreter from the registers, nothing of the program's
+/// memory needed. (lldb JITs only where its dynamic loader lets it, and
+/// for a program of no known OS - the pretend one, and TheTaaJ's - the
+/// host's lldb never does: TheTaaJ's own lldb is changed for that, and
+/// lldb64-native-test runs its function calls.) `_M` and `_m` as lldb
+/// reads them, sent by hand.
+#[test]
+fn the_hosts_lldb_evaluates_expressions() {
+    let Some((said, pretend)) = host_lldb(
+        Pretend::new(Arch::X86_64),
+        &[
+            ("expression 6 * 7", "= 42", 1),
+            ("expression -- $rax + 1", "= 4097", 1),
+            ("expression -- (long)$rsp * 2", "= 57344", 1),
+            ("process plugin packet send _M1000,rx", "response: ", 1),
+            ("process plugin packet send _m1000000000", "response: ", 2),
+        ],
+    ) else {
+        return;
+    };
+    assert!(said.contains("(int) $0 = 42"), "6 * 7:\n{said}");
+    assert!(said.contains("$1 = 4097"), "rax (0x1000) + 1:\n{said}");
+    assert!(said.contains("(long) $2 = 57344"), "rsp (0x7000) * 2:\n{said}");
+    assert!(said.contains("response: 1000000000"), "_M:\n{said}");
+    assert!(said.contains("response: OK"), "_m:\n{said}");
+    let rx = Access { read: true, write: false, execute: true };
+    assert_eq!(pretend.allocations, [(0x1000, rx)], "{said}");
+    assert!(pretend.heap.is_empty(), "given back");
 }

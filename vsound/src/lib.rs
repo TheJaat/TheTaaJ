@@ -261,6 +261,13 @@ pub trait Transport {
     fn event(&mut self) -> Option<(u32, [u8; EVENT_SIZE])>;
     /// Waits a little: a tick, or until the device says something.
     fn pause(&mut self);
+    /// Whether the device says it will do nothing more until it is
+    /// reset (virtio's NEEDS_RESET, virtio-reset-2): asked only once it
+    /// has taken nothing for GONE_WRONG_AFTER, or a drain failed - its
+    /// status is a register read, an exit to the hypervisor on a VM.
+    fn gone_wrong(&mut self) -> bool {
+        false
+    }
     /// The time, in ticks (100 a second).
     fn ticks(&mut self) -> u64;
 }
@@ -319,16 +326,24 @@ pub fn find<T: Transport>(transport: &mut T, jacks: u32, streams: u32) -> Result
 
 /// The playing side's pieces: a period is PERIOD_MS of sound; at most
 /// PERIODS of them are with the device at once; it starts playing once
-/// LEAD_PERIODS are there (or at a drain). So a sound is heard at most
-/// 20 ms after it comes, as HD Audio's lead (hda::LEAD_MS), and the
-/// device has 40 ms in hand at most.
-pub const PERIOD_MS: u32 = 10;
-pub const PERIODS: usize = 4;
+/// LEAD_PERIODS are there (or at a drain). So a sound starts 10 ms after
+/// it comes, as HD Audio's lead (hda::LEAD_MS), and the device has 40 ms
+/// in hand at most (K239, small-audio-1: periods of 10 ms until then -
+/// 20 ms to the start, 40 in hand). Not fewer periods in hand: QEMU's
+/// audio back ends take what they play in pieces of their timer's 10 ms,
+/// and on a loaded host that timer comes late - 40 ms in hand rides out
+/// three of its turns missed; the 10 ms start is LEAD_PERIODS', not this.
+pub const PERIOD_MS: u32 = 5;
+pub const PERIODS: usize = 8;
 pub const LEAD_PERIODS: usize = 2;
-/// The largest period: 10 ms of 192 kHz stereo, four bytes a sample.
-/// Streams this driver plays: at most 2 channels (the mixer folds more),
-/// at most 192 kHz.
+/// A recording's period: 10 ms, as before (small-audio-1 shortened only
+/// the playing side's; what is recorded waits for TAKE anyway).
+pub const PERIOD_IN_MS: u32 = 10;
+/// The largest period: 10 ms (a recording's; a played one is 5) of 192
+/// kHz stereo, four bytes a sample. Streams this driver plays: at most
+/// 2 channels (the mixer folds more), at most 192 kHz.
 pub const PERIOD_MAX: usize = 192_000 / 100 * 2 * 4;
+const _: () = assert!(PERIOD_IN_MS >= PERIOD_MS && PERIOD_IN_MS == 10);
 pub const CHANNELS_MAX: u8 = 2;
 pub const RATE_MAX: u32 = 192_000;
 /// How long a drain may wait, in ticks: PERIODS periods are 40 ms; a
@@ -336,6 +351,14 @@ pub const RATE_MAX: u32 = 192_000;
 pub const DRAIN_WAIT: u64 = 200;
 /// How long a stop waits for the buffers to come back, in ticks.
 pub const STOP_WAIT: u64 = 100;
+/// How long `feed_all` waits with nothing taken and nothing given back
+/// before it gives up (virtio-reset-2): as a drain, PERIODS periods are
+/// 40 ms, and a device that has played none of them in 2 s will not.
+pub const FEED_WAIT: u64 = 200;
+/// How long `feed_all` waits with nothing taken before it asks the
+/// device whether it has gone wrong (`Transport::gone_wrong`), and how
+/// often after: a second.
+pub const GONE_WRONG_AFTER: u64 = 100;
 
 /// Why a request was not done - as `abi::audio` answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +371,9 @@ pub enum Failure {
     Device,
     /// No input stream.
     NoInput,
+    /// The device says it needs a reset (virtio-reset-2): it will do
+    /// nothing more, so the driver ends and is started afresh.
+    Broken,
 }
 
 /// A stream being played.
@@ -479,7 +505,7 @@ impl<T: Transport> Sound<T> {
     }
 
     /// Plays `rate` Hz, `channels`, `bits` (16, or 24 and 32 in four
-    /// bytes) from now, ending whatever played: SET_PARAMS (10 ms
+    /// bytes) from now, ending whatever played: SET_PARAMS (5 ms
     /// periods, four of them), PREPARE. PCM_START is sent once the lead
     /// is with the device.
     pub fn start(&mut self, rate: u32, channels: u8, bits: u8) -> Result<(), Failure> {
@@ -529,6 +555,43 @@ impl<T: Transport> Sound<T> {
             self.begin_now();
         }
         taken
+    }
+
+    /// Takes all of `samples`, waiting for the device to give buffers
+    /// back as it plays (what paces the audio service, K239) - in bounded
+    /// time (virtio-reset-2): until then this waited for ever on a device
+    /// that had stopped, and its client with it. With nothing taken and
+    /// nothing given back for GONE_WRONG_AFTER the device is asked
+    /// whether it has gone wrong (Broken), and then that often; after
+    /// FEED_WAIT it is given up on (Device). A buffer given back with a
+    /// status that is not OK ends it at once (Device), as `poll`.
+    pub fn feed_all(&mut self, samples: &[u8]) -> Result<(), Failure> {
+        let mut done = 0;
+        let mut since = self.transport.ticks();
+        let mut asked = since;
+        loop {
+            let before = (done, self.played);
+            done += self.feed(&samples[done..]);
+            self.poll()?;
+            if done >= samples.len() {
+                return Ok(());
+            }
+            let now = self.transport.ticks();
+            if (done, self.played) != before {
+                (since, asked) = (now, now);
+            } else {
+                if now.saturating_sub(asked) >= GONE_WRONG_AFTER {
+                    asked = now;
+                    if self.transport.gone_wrong() {
+                        return Err(Failure::Broken);
+                    }
+                }
+                if now.saturating_sub(since) >= FEED_WAIT {
+                    return Err(Failure::Device);
+                }
+            }
+            self.transport.pause();
+        }
     }
 
     fn begin_now(&mut self) {
@@ -622,7 +685,14 @@ impl<T: Transport> Sound<T> {
         }
         let drained = self.pending() == 0;
         self.stop();
-        if drained && !failed { Ok(()) } else { Err(Failure::Device) }
+        // Asked only when it failed (virtio-reset-2): a register read.
+        if drained && !failed {
+            Ok(())
+        } else if self.transport.gone_wrong() {
+            Err(Failure::Broken)
+        } else {
+            Err(Failure::Device)
+        }
     }
 
     /// Stops at once: PCM_STOP (if started), PCM_RELEASE - the device
@@ -663,7 +733,7 @@ impl<T: Transport> Sound<T> {
             return Err(Failure::Unsupported);
         }
         let rate_index = info.takes(rate, channels, format).ok_or(Failure::Unsupported)?;
-        let period = (rate / (1000 / PERIOD_MS)).max(1) as usize * frame_bytes(channels, format) as usize;
+        let period = (rate / (1000 / PERIOD_IN_MS)).max(1) as usize * frame_bytes(channels, format) as usize;
         let params = set_params(stream, (period * PERIODS_IN) as u32, period as u32, channels, format, rate_index);
         ok(&mut self.transport, &params).map_err(|code| if code == code::S_NOT_SUPP { Failure::Unsupported } else { Failure::Device })?;
         ok(&mut self.transport, &pcm(code::PCM_PREPARE, stream)).map_err(|_| Failure::Device)?;

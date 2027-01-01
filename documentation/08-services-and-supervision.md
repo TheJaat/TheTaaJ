@@ -373,7 +373,7 @@ Where it stops: a guard could press the button and go back to sleep. A service l
 
 The convention is one constant in the ABI and one library function:
 
-`kernel/abi/src/lib.rs:2786-2791`
+`kernel/abi/src/lib.rs:5543-5548`
 ```rust
 /// A ping: the one message a service's ping channel carries - this
 /// byte, and one handle, a channel to answer on. The answer is one
@@ -658,6 +658,8 @@ The line kinds, from the `servicefile` crate's documentation:
 
 Notice how the capability ideas of chapter 07 appear as words: `grant` lines are startup handles with rights, in order (what a service **works on**); `uses` lines are its registry namespace (what it **uses of other services**); `serves` lines tell the registry what to hand out, and `delegable` (DUPLICATE and TRANSFER) says whether a client may pass its copy on.
 
+A later line kind, `weight N` (K100, k100-weight-1), gives the service's group of processes a weight, 1 to 10000, 100 if not said - Linux's `cpu.weight`. init makes each service's group inside the services' group, which it holds, so it may weigh it (SCHED_GROUP_WEIGHT, chapter 05); the service is handed its group without that right, so it cannot weigh itself up. The services share their group's one share in proportion: a busy indexer with `weight 25` gets a fifth of what a busy service of 100 gets, and the sessions' share is untouched. No shipped service file says one yet.
+
 `init.conf` gives the start order:
 
 `user/services/init.conf:1-34`
@@ -700,7 +702,9 @@ start power
 
 **Facts** are what init finds at boot: a framebuffer, a serial terminal, a disk, a USB stick as the disk, a network card, PS/2, power, a recovery start, and so on (`servicefile::FACTS`). A service file says `when ps2` or `unless serial-terminal`; init leaves out what does not hold on this machine. A `when` of several facts holds if any of them does: `net.service`'s `when card usb` (net-usb-1). `tmp.service` runs the `fs` program (`program fs`), so the same file-service code serves both the disk and `/tmp`.
 
-The files are **built into init** by `user/build.rs`, which writes them into a table init includes. init reads them at boot with the `servicefile` crate. A file it cannot read, or a handle it does not have, is said in the log and that service is left out; everything else still starts.
+**Files of places** (K76 step 2). Some devices come several to a machine: USB controllers and network cards. Their services are one file each, started once per *place* - one place for each device of that kind the device table (`devices/drivers.table`, its `kind` lines) drives. `usb.service` says `instances usb`, and its lines say `$n` where a place's suffix goes: nothing for the first, `2`, `3` after, so the first controller's driver is `usb` with `usb.device` and `usb.hid.link`, the third's `usb3` with `usb3.device` and `usb3.hid.link`. A class driver that talks to every controller asks for a channel to each with one line, `each usb 2 grant usbhid.link$n send receive`: one grant per place from the second on, in order. The facts follow the places: `usb` is the first controller, `usb2`, `usb3` the others. `servicefile::expand` turns such a file into the plain file of one place, which is what init reads; raising the number of USB controllers is the table's `kind usb` line, up to what the class drivers have room for.
+
+The files are **built into init**: `user/services/list.rs` lists them (`include_str!` of each, and of `init.conf`), and init includes that table. A host test (`make user-files-check`, before every build of user/) checks that the list names every file in the directory and that init can read each one. Until buildrs-1 a build script, `user/build.rs`, wrote the table (why it went: chapter 13, and the buildrs-1 journal entry). init reads them at boot with the `servicefile` crate. A file it cannot read, or a handle it does not have, is said in the log and that service is left out; everything else still starts.
 
 The crate is host-tested at 100% coverage, and its tests read the very files init is built with. Among the checks: every file parses; every file is started and every start names a file; only the shell's screen and the file channels may be delegable; everything the shell uses is served by someone; and the order is right:
 
@@ -1381,22 +1385,32 @@ Where it stops: a ledger that is full simply gets a new page. Here, if auditd ca
 
 ### How TheTaaJ does it
 
-Both are services described in files, watched by init with the plain `PING`. The settings service has two channels: one to read and watch, one to change:
+Both are services described in files, watched by init with the plain `PING`. The settings service has three channels: one to read and watch, one to change, and one to change the guarded settings too:
 
-`user/services/settingsd.service:1-9`
+`user/services/settingsd.service:1-18`
 ```
 # The machine's settings (K150): kept in /etc/settings, and told to
 # whoever watches when one changes. "settings" reads and watches;
-# "settings.change" changes them too.
+# "settings.change" changes them too - all but the guarded ones;
+# "settings.admin" changes the guarded ones too (settings-guard-1:
+# ssh.admins, which lets administrators log in over SSH). The terminal
+# and the display hold settings.change and read untrusted input all the
+# time, so a broken one must not reach those: only the shell holds
+# settings.admin, and gives it on only in an administrator's session.
+# Its grant is the 4th (startup handle 3), after the files.
 grant settings.in receive
 grant settings.change.in receive
 grant files.out send
+grant settings.admin.in receive
 serves settings settings.out send
 serves settings.change settings.change.out send
+serves settings.admin settings.admin.out send
 watch settings.out ping 200
 ```
 
-Settings are `name=value` lines in `/etc/settings`. The `setting` program's manifest gives it "settings.change" under the name "settings" (`uses settings from settings.change`).
+Settings are `name=value` lines in `/etc/settings`. The `setting` program's manifest gives it "settings.change" under the name "settings" (`uses settings from settings.change`), and "settings.admin" (`uses settings.admin`), which it uses when it has it.
+
+**Guarded settings** (settings-guard-1). A change to a name under `servicefile::settings::GUARDED_PREFIXES` - today only `ssh.`, for `ssh.admins` (whether administrators may log in over SSH, read by logind) - is refused on "settings.change" with the text `guarded: changed in an administrator's session only (settings.admin)`, and taken only on "settings.admin". "settings.change" is held by the terminal and the display, which read untrusted input all day (escape sequences, client windows), and by the `settings`, `volume` and `setting` programs; "settings.admin" only by the shell, which gives it on only where it gives every name: the machine's own shell and an administrator's session. Neither a user's session (`USER_NAMES`) nor an SSH session (`REMOTE_NAMES`) gets it - a const assertion checks both lists against `taaj::session::ADMIN_ONLY`. On settings.change, `setting set ssh.admins yes` says `setting: ssh.admins can be changed only in an administrator's session`.
 
 The audit log's writing channel, "audit.in", is held only by init and the registry; reading needs "audit", given only to the `audit` program:
 
@@ -1433,7 +1447,7 @@ From entry 301:
 | Decision | Chosen | Rejected, and why |
 |---|---|---|
 | Where settings are kept | A file, `name=value` lines | A database, or a file per setting: a few dozen short values |
-| Who may change them | Whoever holds "settings.change" (by manifest) | Anyone with "settings": every program could change the time zone |
+| Who may change them | Whoever holds "settings.change" (by manifest); the guarded ones (`ssh.`) only on "settings.admin" (settings-guard-1) | Anyone with "settings": every program could change the time zone. One channel for all: a broken terminal could let administrators in over SSH |
 | Telling | A watcher's own channel, per prefix | Polling: every reader would ask again and again |
 | What is audited | What init and the registry do with power | Every spawn: the shell's every `ls` would bury the rest |
 | Who writes the log | Only init and the registry | Any service: a log anyone can write proves nothing |
@@ -1448,11 +1462,12 @@ On TheTaaJ; the lines are the boot test's `EXPECT_SETTINGS`:
 | `setting set time.zone utc` | `setting: time.zone=utc`, and `[settings] time.zone=utc` in the log |
 | `setting get time.zone` | `utc` |
 | `setting list time` | `time.zone=utc` |
-| `service stop dev`, `service start dev`, then `audit` | numbered records, among them `N TICKS init: stopped dev, when asked` and `N TICKS registry: shell gave setting: settings=settings.change` |
+| `service stop dev`, `service start dev`, then `audit` | numbered records, among them `N TICKS init: stopped dev, when asked` and `N TICKS registry: shell gave setting: settings=settings.change settings.admin` |
 
 ### Read more
 
 - [301 The machine's settings, and an audit log](../docs/journal/301-services-6.md)
+- [The guarded settings: settings.admin](../docs/journal/1178-settings-guard-1.md)
 
 ---
 

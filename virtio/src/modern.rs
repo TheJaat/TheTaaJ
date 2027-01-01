@@ -36,6 +36,8 @@ pub const PCI_DEVICE_NETWORK: u16 = 0x1041;
 pub const PCI_DEVICE_BLOCK: u16 = 0x1042;
 pub const PCI_DEVICE_GPU: u16 = 0x1050;
 pub const PCI_DEVICE_INPUT: u16 = 0x1052;
+/// A console (K280): modern only, 0x1040 + its type (3).
+pub const PCI_DEVICE_CONSOLE: u16 = 0x1043;
 
 /// The feature every modern driver must accept, and only a modern one.
 pub const FEATURE_VERSION_1: u64 = 1 << 32;
@@ -48,6 +50,21 @@ pub const FEATURE_ACCESS_PLATFORM: u64 = 1 << 33;
 /// The status bit a modern driver sets once it has chosen features; the
 /// device clears it if it does not take them.
 pub const FEATURES_OK: u8 = 8;
+
+/// The status bit a modern device sets when it has found an error in
+/// what the driver gave it and will serve nothing more until it is reset
+/// (DEVICE_NEEDS_RESET, virtio 1.x 2.1.1). QEMU sets it on any such
+/// error - a zero-sized buffer, a descriptor out of the ring - and stops
+/// the queue: what was in flight never comes back (virtio-zero-1).
+/// A legacy device has no such bit: a driver of one can only time out.
+pub const NEEDS_RESET: u8 = 64;
+
+/// Whether a modern device's status byte says it needs a reset: its
+/// NEEDS_RESET bit, in a status that is a device's - all ones is what a
+/// read of a device no longer there gives, not a status.
+pub fn needs_reset(status: u8) -> bool {
+    status != 0xFF && status & NEEDS_RESET != 0
+}
 
 /// The PCI capability that names a virtio structure, and the kinds.
 pub const CAPABILITY_VENDOR: u8 = 0x09;
@@ -466,11 +483,32 @@ pub struct Given {
     pub notify_off: u16,
 }
 
+/// The features a driver accepts of those `offered`: what it `wanted`,
+/// VERSION_1, and ACCESS_PLATFORM whenever it is offered (k221-rest-1).
+///
+/// Why ACCESS_PLATFORM for every driver, asked for or not: a device that
+/// offers it may refuse every set of features without it (virtio 1.x,
+/// 6.1; QEMU's `iommu_platform=on` clears FEATURES_OK), so a driver that
+/// passed it over could not drive the device at all - only blk asked for
+/// it before this. Accepting it means the device's DMA goes through the
+/// platform's IOMMU like any other device's: confined to its domain,
+/// instead of reaching all of memory by physical address. Every address
+/// a virtio driver here gives its device is in memory the kernel mapped
+/// for that device one to one (init's DMA memory, `abi::device::DMA`;
+/// a GPU's screens, DMA_PIECES) or through DMA_MAP (blk's lent
+/// requests), so the same addresses work translated; anything else is
+/// refused by the IOMMU and said on the log, never written. Without an
+/// IOMMU the platform's addresses are the physical ones: nothing changes.
+pub const fn accepted_features(offered: u64, wanted: u64) -> u64 {
+    offered & (wanted | FEATURE_VERSION_1 | FEATURE_ACCESS_PLATFORM)
+}
+
 /// Sets a modern device up (virtio 1.x, 3.1.1): reset, say hello, agree
-/// on features - `wanted` and VERSION_1, of what is offered - give it the
-/// queues, say ready. Returns the features accepted, and each queue's
-/// layout and notify offset in `given` (as many as `queues`). On a
-/// failure the device is told (FAILED) and why is returned.
+/// on features - `wanted`, VERSION_1 and ACCESS_PLATFORM, of what is
+/// offered (`accepted_features`) - give it the queues, say ready. Returns the
+/// features accepted, and each queue's layout and notify offset in
+/// `given` (as many as `queues`). On a failure the device is told
+/// (FAILED) and why is returned.
 pub fn start(transport: &mut impl Transport, wanted: u64, queues: &[Wanted], given: &mut [Given]) -> Result<u64, &'static str> {
     transport.set_status(0); // reset: forget any old queue
     // The device may take a moment: it says 0 when done.
@@ -492,7 +530,7 @@ pub fn start(transport: &mut impl Transport, wanted: u64, queues: &[Wanted], giv
     if offered & FEATURE_VERSION_1 == 0 {
         return fail(&mut |s| transport.set_status(s), "the device does not offer the modern interface");
     }
-    let accepted = offered & (wanted | FEATURE_VERSION_1);
+    let accepted = accepted_features(offered, wanted);
     transport.accept(0, accepted as u32);
     transport.accept(1, (accepted >> 32) as u32);
     let hello = legacy::ACKNOWLEDGE | legacy::DRIVER;
@@ -564,6 +602,19 @@ mod tests {
         space.virtio(0x80, 0x98, NOTIFY, 4, 0x3000, 0x1000, Some(4)); // 20 bytes
         space.virtio(0x98, 0x00, 5, 0, 0, 0, None); // PCI_CFG: names no BAR region
         space
+    }
+
+    #[test]
+    fn a_device_that_needs_a_reset_is_known_by_its_status() {
+        use crate::legacy::{ACKNOWLEDGE, DRIVER, DRIVER_OK, FAILED};
+        let running = ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK;
+        assert!(!needs_reset(running));
+        assert!(!needs_reset(0), "reset, or not yet set up");
+        // QEMU's virtio_error: the bit added to what the driver set.
+        assert!(needs_reset(running | NEEDS_RESET));
+        assert!(needs_reset(NEEDS_RESET | FAILED));
+        // A device that is gone reads all ones: not a status.
+        assert!(!needs_reset(0xFF));
     }
 
     #[test]
@@ -680,6 +731,9 @@ mod tests {
         addresses: [[u64; 3]; 2],
         vector: [u16; 2],
         refuses_vector: bool,
+        /// QEMU's `iommu_platform=on`: FEATURES_OK cleared unless
+        /// ACCESS_PLATFORM was accepted (virtio_validate_features).
+        needs_platform: bool,
         enabled: [bool; 2],
         writes: Vec<(u32, u64)>,
     }
@@ -706,7 +760,8 @@ mod tests {
             assert_eq!(offset, common::DEVICE_STATUS);
             self.writes.push((offset, u64::from(value)));
             // FEATURES_OK stays only if the device takes the features.
-            self.status = if value & FEATURES_OK != 0 && !self.accepts { value & !FEATURES_OK } else { value };
+            let refused = !self.accepts || self.needs_platform && self.accepted & FEATURE_ACCESS_PLATFORM == 0;
+            self.status = if value & FEATURES_OK != 0 && refused { value & !FEATURES_OK } else { value };
         }
         fn write16(&mut self, offset: u32, value: u16) {
             self.writes.push((offset, u64::from(value)));
@@ -738,6 +793,59 @@ mod tests {
 
     fn device() -> Device {
         Device { offered: FEATURE_VERSION_1 | 1 << 9 | 1 << 5 | 1 << 40, accepts: true, most: [256, 64], ..Device::default() }
+    }
+
+    #[test]
+    fn a_gpu_takes_the_edid_feature_only_when_offered() {
+        // edid-2: the GPU's driver asks for `gpu::WANTED`. Offered
+        // (QEMU's `edid=on`, its default, with VIRGL - wanted since
+        // k229-virgl-1 - and others it does not want, 3: blobs):
+        // VERSION_1, EDID and VIRGL accepted, nothing else.
+        let queues = [Wanted { index: 0, physical: 0x20_0000, room: 0x2000, vector: None }];
+        let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
+        let mut pci = Pci(Device { offered: FEATURE_VERSION_1 | crate::gpu::FEATURE_EDID | 1 << 0 | 1 << 3, ..device() });
+        let accepted = start(&mut pci, crate::gpu::WANTED, &queues, &mut given).unwrap();
+        assert_eq!(accepted, FEATURE_VERSION_1 | crate::gpu::FEATURE_EDID | crate::virgl::FEATURE_VIRGL);
+        assert_eq!(pci.0.accepted, accepted);
+        // Not offered (`edid=off`, an older device): not accepted, and
+        // the device set up as before. A 2D device (virtio-gpu-pci)
+        // offers no VIRGL: neither is taken.
+        let mut pci = Pci(Device { offered: FEATURE_VERSION_1 | 1 << 0, ..device() });
+        let accepted = start(&mut pci, crate::gpu::WANTED, &queues, &mut given).unwrap();
+        assert_eq!(accepted, FEATURE_VERSION_1 | crate::virgl::FEATURE_VIRGL);
+        let mut pci = Pci(Device { offered: FEATURE_VERSION_1 | crate::gpu::FEATURE_EDID, ..device() });
+        assert_eq!(start(&mut pci, crate::gpu::WANTED, &queues, &mut given).unwrap(), FEATURE_VERSION_1 | crate::gpu::FEATURE_EDID);
+        let mut pci = Pci(Device { offered: FEATURE_VERSION_1 | 1 << 0, ..device() });
+        let accepted = start(&mut pci, crate::gpu::FEATURE_EDID, &queues, &mut given).unwrap();
+        assert_eq!(accepted, FEATURE_VERSION_1);
+        assert_eq!(accepted & crate::gpu::FEATURE_EDID, 0);
+        assert!(pci.0.enabled[0]);
+    }
+
+    #[test]
+    fn access_platform_is_accepted_whenever_offered_and_never_otherwise() {
+        // k221-rest-1: a device behind an IOMMU (QEMU's
+        // iommu_platform=on) offers ACCESS_PLATFORM and takes no features
+        // without it. A driver that does not ask for it (gpu, vconsole,
+        // nic, wanting only their own features) still starts, and its
+        // device's DMA goes through the IOMMU.
+        let queues = [Wanted { index: 0, physical: 0x20_0000, room: 0x2000, vector: None }];
+        let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
+        let mut pci = Pci(Device { offered: FEATURE_VERSION_1 | FEATURE_ACCESS_PLATFORM | 1 << 9, needs_platform: true, ..device() });
+        let accepted = start(&mut pci, 0, &queues, &mut given).unwrap();
+        assert_eq!(accepted, FEATURE_VERSION_1 | FEATURE_ACCESS_PLATFORM, "only VERSION_1 and ACCESS_PLATFORM: FLUSH was not wanted");
+        assert_eq!(pci.0.accepted, accepted);
+        assert!(pci.0.enabled[0]);
+        // Not offered (a device whose DMA uses physical addresses): not
+        // accepted - a feature the device did not offer is never.
+        let mut pci = Pci(Device { offered: FEATURE_VERSION_1 | 1 << 9, ..device() });
+        assert_eq!(start(&mut pci, 1 << 9, &queues, &mut given).unwrap(), FEATURE_VERSION_1 | 1 << 9);
+        // The rule alone: wanted bits only when offered, the two always
+        // taken when offered, nothing else.
+        assert_eq!(accepted_features(0, u64::MAX), 0);
+        assert_eq!(accepted_features(FEATURE_ACCESS_PLATFORM, 0), FEATURE_ACCESS_PLATFORM);
+        assert_eq!(accepted_features(u64::MAX, 0), FEATURE_VERSION_1 | FEATURE_ACCESS_PLATFORM);
+        assert_eq!(accepted_features(FEATURE_VERSION_1 | 1 << 3 | 1 << 5, 1 << 5), FEATURE_VERSION_1 | 1 << 5);
     }
 
     #[test]

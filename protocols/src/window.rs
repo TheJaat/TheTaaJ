@@ -25,6 +25,14 @@ pub const OP_DRAG: u8 = 14;
 pub const OP_OPACITY: u8 = 15;
 pub const OP_CHOOSE: u8 = 16;
 pub const OP_DONE: u8 = 17;
+pub const OP_FRAME: u8 = 18;
+pub const OP_SCALED: u8 = 19;
+pub const OP_DRAG_FILE: u8 = 20;
+pub const OP_DROPS: u8 = 21;
+pub const OP_BUFFER: u8 = 22;
+pub const OP_FULLSCREEN: u8 = 23;
+pub const OP_CHOOSE_KINDS: u8 = 30;
+pub const OP_POPUP: u8 = 24;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -422,7 +430,7 @@ impl Motion {
     }
 }
 
-/// Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither.
+/// Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes, sealed: one that is not sealed and cannot be sealed by the server is refused), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither.
 ///
 /// Its handles, in order: memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -580,6 +588,280 @@ impl Done {
     }
 }
 
+/// Program to server (window-frames-1): tell me when what this window has damaged so far is on the screen - answered by the event Shown with this `serial`, once: after the frame that composes it is drawn and flushed; with no damage waiting, at the display's next tick; a window minimised, or the screen off, at most one a second (throttled, never not at all). One waits a window: a second before the first is answered answers the first at once, discarded (its pixels were drawn over before they were shown). A display that does not know it ignores it - the program then paces itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frame {
+    pub serial: u32,
+}
+
+impl Frame {
+    pub const OP: u8 = 18;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.serial)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let serial = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Frame { serial })
+    }
+}
+
+/// Program to server (desktop-k232-1): the window's pixels are drawn at this scale from the next Resized on, 1 to 3 of its pixels to each of the desktop's. The first says the program can draw at any scale it is told (the event Scale); until then the window is drawn at 1 and enlarged by the display, as every window was. Each Scale is answered with this, then the Resized that answers the Resize after it. Everything the program says stays in its own pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scaled {
+    pub scale: u8,
+}
+
+impl Scaled {
+    pub const OP: u8 = 19;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.scale)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let scale = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Scaled { scale })
+    }
+}
+
+/// Program to server, while the user's press in its window is held (desktop-k232-1, K233): a file joins the drag under way from this window, or starts one - its plain name (no '/', not . or .., at most 64 bytes), `writable` 1 if the window it is dropped on may write it. The one handle is the file, opened by this program: read-only unless `writable`. Let go over a window that takes drops (Drops), that window is sent Dropped with the file; over one that does not, the drag's text, if any, is pasted as before and the file given to no one; Escape, nothing.
+///
+/// Its handles, in order: file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DragFile<'a> {
+    pub writable: u8,
+    pub name: &'a str,
+}
+
+impl<'a> DragFile<'a> {
+    pub const OP: u8 = 20;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.writable)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let writable = get_u8(message, &mut at)?;
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(DragFile { writable, name })
+    }
+}
+
+/// Program to server (desktop-k232-1): files may (1) or may not (0) be dropped on this window; every window starts not taking them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drops {
+    pub on: u8,
+}
+
+impl Drops {
+    pub const OP: u8 = 21;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.on)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let on = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Drops { on })
+    }
+}
+
+/// Program to server (k229-compose-1, K229 step 3; request 22, after desktop-k232-1's 19-21): this window's pixels are a GPU resource the program draws into with virgl, shared by the GPU's driver (gpu3d.idl's Share) - its number and its proof. The display composes it on the GPU in place of the window's memory, until the window closes, it is resized, or Buffer comes with share 0 (no handle): the memory again. Answered by the event Buffered. Damage, Frame and the rest work as ever; Frame's Shown comes once the host's GPU has drawn the frame.
+///
+/// Its handles, in order: proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Buffer {
+    pub share: u32,
+}
+
+impl Buffer {
+    pub const OP: u8 = 22;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.share)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let share = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Buffer { share })
+    }
+}
+
+/// Program to server: cover the whole screen, panel and all (`on` 1), or not any more (0) - K125, k125-lock-1. Allowed only to a program whose manifest says `fullscreen` (its door's permission, Program below), and only while its window has the focus; else answered Fullscreen with 2 (refused). The user's Super+F does it for any window. Leaving is always allowed; Super+F and Ctrl+Alt+Delete always leave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fullscreen {
+    pub on: u8,
+}
+
+impl Fullscreen {
+    pub const OP: u8 = 23;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.on)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let on = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Fullscreen { on })
+    }
+}
+
+/// Program to server (K279's extension rules, small-power-1; 30, leaving 24-29 for K233's popups): Choose, taking only files of `kinds` - extensions without their dot, comma-separated, each 1 to 8 lower-case ASCII letters and digits, at most 8 (gui::chooser::kinds_valid), never empty (that is Choose). The chooser lists only files of those kinds, and a save's name gets the first kind's extension when it has none of them. As Choose otherwise; answered by Chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChooseKinds<'a> {
+    pub save: u8,
+    pub title: &'a str,
+    pub name: &'a str,
+    pub kinds: &'a str,
+}
+
+impl<'a> ChooseKinds<'a> {
+    pub const OP: u8 = 30;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.save)?;
+        put_text8(out, &mut at, self.title)?;
+        put_text8(out, &mut at, self.name)?;
+        put_text(out, &mut at, self.kinds)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let save = get_u8(message, &mut at)?;
+        let title = get_text8(message, &mut at)?;
+        let name = get_text8(message, &mut at)?;
+        let kinds = get_text(message, &mut at)?;
+        (at == message.len()).then_some(ChooseKinds { save, title, name, kinds })
+    }
+}
+
+/// Program to server (k233-popup-1, K233, mail 543): a popup or dialog of this window - asked on its own channel, so only its owner can. `kind` 1 MENU (takes the keys and the pointer while open; a press outside its chain ends it), 2 TOOLTIP (takes nothing; any press ends it and goes on where it was aimed - only a menu's ending press is swallowed), 3 DIALOG (a framed window kept above this one, centred on it); `edge` 0 below the anchor (flipped above if it fits only there), 1 right of it (flipped left), a DIALOG's 0; the anchor (x and y are i32, here u32 of the same bits) in this window's pixels from its content's top-left, its sides 0 to SIZE_MAX, cut to the content (wholly outside: refused); the new window's size in this window's pixels, 1 to SIZE_MAX each; a title of at most TITLE_MAX bytes. A MENU or TOOLTIP only while this window (or the window under its menus) has the focus, at most 8 menus deep, one tool tip. The handles, as OPEN's: the new window's channel and its memory of width x height x 4 bytes; the answer, Opened or Refused, comes on the new channel. Ended with its parent.
+///
+/// Its handles, in order: channel, memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Popup<'a> {
+    pub kind: u8,
+    pub edge: u8,
+    pub x: u32,
+    pub y: u32,
+    pub anchor_width: u16,
+    pub anchor_height: u16,
+    pub width: u16,
+    pub height: u16,
+    pub title: &'a [u8],
+}
+
+impl<'a> Popup<'a> {
+    pub const OP: u8 = 24;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.edge)?;
+        put_u32(out, &mut at, self.x)?;
+        put_u32(out, &mut at, self.y)?;
+        put_u16(out, &mut at, self.anchor_width)?;
+        put_u16(out, &mut at, self.anchor_height)?;
+        put_u16(out, &mut at, self.width)?;
+        put_u16(out, &mut at, self.height)?;
+        put_bytes(out, &mut at, self.title)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let kind = get_u8(message, &mut at)?;
+        let edge = get_u8(message, &mut at)?;
+        let x = get_u32(message, &mut at)?;
+        let y = get_u32(message, &mut at)?;
+        let anchor_width = get_u16(message, &mut at)?;
+        let anchor_height = get_u16(message, &mut at)?;
+        let width = get_u16(message, &mut at)?;
+        let height = get_u16(message, &mut at)?;
+        let title = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Popup { kind, edge, x, y, anchor_width, anchor_height, width, height, title })
+    }
+}
+
 /// Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
 ///
 /// Its handles, in order: channel, memory.
@@ -639,6 +921,304 @@ impl<'a> Notify<'a> {
         let kind = get_u8(message, &mut at)?;
         let text = get_text(message, &mut at)?;
         (at == message.len()).then_some(Notify { kind, text })
+    }
+}
+
+/// Log-in to server, on "windows.sessions" - the display's session door, which only the log-in is given (K279, chooser-session-2; its own door since k279-door-1): kind 3 (SESSION), nothing after it, and exactly three handles: the session's door (a channel's receiving end; its programs' "windows"), its own file chooser's requests (a channel's sending end), its hold (one end of a channel; the log-in keeps the other and closes it when the session ends). On the machine's "windows" (refused, 5), on a session's door (refused, 1), or with other handles, all three are closed and nothing is registered. Answered on the hold: SessionRegistered or SessionRefused. A window opened through a session's door has its choices passed to that session's chooser only.
+///
+/// Its handles, in order: channel, channel, channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Session {
+    pub kind: u8,
+}
+
+impl Session {
+    pub const HANDLES: usize = 3;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Session { kind })
+    }
+}
+
+/// Log-in to server, on a session's hold (K279, k279-restart-1): kind 4 (SESSION_CHOOSER), nothing after it, and exactly one handle: the requests (a channel's sending end) of the session's file chooser, started again after the one before ended. Put in its place: a choice the old one had open is answered Cancelled, and the session's windows choose through the new one. Answered on the hold: SessionRegistered (the session's own number) or SessionRefused (3 the handle is the display's already, 4 the session is not live). Anything else on the hold is dropped, its handles closed.
+///
+/// Its handles, in order: channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionChooser {
+    pub kind: u8,
+}
+
+impl SessionChooser {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(SessionChooser { kind })
+    }
+}
+
+/// Program to server, on "windows" or any door a window may be opened through (desktop-basics-1): kind 7 (DESK_PICTURE), the desktop's picture without a window - `wallpaper`'s - of width x height pixels (both 1 to SIZE_MAX, or both 0 for none: the drawn wallpaper again), laid as `fit` says (0 fill, 1 fit, 2 centre), in XRGB8888. Exactly one handle: a sealed memory object of at least width x height x 4 bytes (one not sealed, or that cannot be sealed, is refused, as Wallpaper's is). Not answered; refused: the handle closed, and why logged.
+///
+/// Its handles, in order: memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeskPicture {
+    pub kind: u8,
+    pub width: u32,
+    pub height: u32,
+    pub fit: u8,
+}
+
+impl DeskPicture {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.width)?;
+        put_u32(out, &mut at, self.height)?;
+        put_u8(out, &mut at, self.fit)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let width = get_u32(message, &mut at)?;
+        let height = get_u32(message, &mut at)?;
+        let fit = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(DeskPicture { kind, width, height, fit })
+    }
+}
+
+/// Init's shell to server, on "windows.sessions" (K125, k125-lock-1): kind 5 (PROGRAM), a program's own door - `permits` 1 if its windows may cover the screen when it asks (its manifest's `fullscreen`), else 0 - and exactly one handle: the receiving end of a channel whose sending end the shell gives the program as its "windows". Windows opened through it count against one program's limit (the setting desktop.window-limit). Not answered: refused (other bytes, other handles, the display's table of doors full), the handle is closed.
+///
+/// Its handles, in order: channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Program {
+    pub kind: u8,
+    pub permits: u8,
+}
+
+impl Program {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.permits)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let permits = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Program { kind, permits })
+    }
+}
+
+/// Log-in to server, on "windows.sessions" (K125, k125-lock-1): kind 6 (CHECKER), nothing after it, and exactly one handle: one end of a channel the log-in keeps the other end of for its session's life. The screen lock then opens only with the session's user's password: the display sends CheckAsk on it, the log-in answers CheckRight or CheckWrong. Closed, the session ended.
+///
+/// Its handles, in order: channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checker {
+    pub kind: u8,
+}
+
+impl Checker {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Checker { kind })
+    }
+}
+
+/// Server to log-in, on the checker: kind 1, is this (1 to 64 bytes) the session's user's password? Wiped by both sides once used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckAsk<'a> {
+    pub kind: u8,
+    pub password: &'a [u8],
+}
+
+impl<'a> CheckAsk<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_bytes(out, &mut at, self.password)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let password = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(CheckAsk { kind, password })
+    }
+}
+
+/// Server to log-in, on the checker (keyd-lock-1): kind 2, the screen is locked - nothing after it, not answered. The log-in locks the session's user's key ring (keyd's Lock on its copy of the session's ring channel) and opens it again (keyd's Session) with the password that next opens the lock, once it found it right. Sent at each lock, and again by a display started again locked; one for a ring locked already changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckLocked {
+    pub kind: u8,
+}
+
+impl CheckLocked {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(CheckLocked { kind })
+    }
+}
+
+/// Log-in to server, on the checker: kind 1, it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckRight {
+    pub kind: u8,
+}
+
+impl CheckRight {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(CheckRight { kind })
+    }
+}
+
+/// Log-in to server, on the checker: kind 2, it is not - and the log-in checks again for that name only after `wait_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckWrong {
+    pub kind: u8,
+    pub wait_ms: u32,
+}
+
+impl CheckWrong {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.wait_ms)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let wait_ms = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(CheckWrong { kind, wait_ms })
+    }
+}
+
+/// Server to log-in, on a session's hold: kind 1, registered as this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionRegistered {
+    pub kind: u8,
+    pub id: u32,
+}
+
+impl SessionRegistered {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.id)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let id = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(SessionRegistered { kind, id })
+    }
+}
+
+/// Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already, 4 (to SessionChooser) its session is not live, 5 it came on the machine's "windows", not the session door.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionRefused {
+    pub kind: u8,
+    pub why: u8,
+}
+
+impl SessionRefused {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.why)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let why = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(SessionRefused { kind, why })
     }
 }
 
@@ -998,7 +1578,7 @@ impl Cut {
     }
 }
 
-/// Server to program, to the terminal only: kind 13 (LAUNCH), the name of a program to start, 1 to TITLE_MAX bytes.
+/// Server to program, to the terminal only: kind 13 (LAUNCH), the name of a program to start, or (desktop-basics-1) a path to open or a desktop command, 1 to LAUNCH_MAX (56) bytes - what fits a 64-byte stream message after abi::stream::LAUNCH's 8 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Launch<'a> {
     pub kind: u8,
@@ -1187,6 +1767,141 @@ impl<'a> SpeakAfter<'a> {
     }
 }
 
+/// Server to program: kind 20 (REDRAW, K204's rest, desktop-19), draw the whole window again and send its damage - a display started again showed it from what it kept. Nothing follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Redraw {
+    pub kind: u8,
+}
+
+impl Redraw {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Redraw { kind })
+    }
+}
+
+/// Server to program: kind 25 (SUBPIXEL, m8-small-1, K231), draw text 0 in grey, 1 for an LCD's RGB stripes, 2 for BGR (gui::subpixel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Subpixel {
+    pub kind: u8,
+    pub way: u8,
+}
+
+impl Subpixel {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.way)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let way = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Subpixel { kind, way })
+    }
+}
+
+/// Server to program, on a popup's channel: kind 28 (POPUP_DONE, k233-popup-1) - the popup ended: `why` 1 a press outside its chain, 2 its parent changed (closed, moved, resized, put away, lost the focus; the screens changed, a system screen came up), 3 another took its place. It is off the screen already; the server closes its end of the channel next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopupDone {
+    pub kind: u8,
+    pub why: u8,
+}
+
+impl PopupDone {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.why)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let why = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(PopupDone { kind, why })
+    }
+}
+
+/// Server to program, on a menu's or tool tip's channel: kind 29 (PLACED, k233-popup-1), once after Opened - where it went after flipping and sliding to stay on the screen: its content's top-left (i32s, here u32 of the same bits) in its parent's pixels from the parent's content's top-left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placed {
+    pub kind: u8,
+    pub x: u32,
+    pub y: u32,
+}
+
+impl Placed {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.x)?;
+        put_u32(out, &mut at, self.y)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let x = get_u32(message, &mut at)?;
+        let y = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Placed { kind, x, y })
+    }
+}
+
+/// Server to program: kind 27 (FULLSCREEN_STATE), K125, k125-lock-1 - `state` 1 the window covers the screen now (a Resize to the screen's size comes too), 0 it no longer does (and a Resize back), 2 its Fullscreen was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullscreenState {
+    pub kind: u8,
+    pub state: u8,
+}
+
+impl FullscreenState {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.state)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let state = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(FullscreenState { kind, state })
+    }
+}
+
 /// Server to program: kind 21 (CHOSEN), the file chooser's answer to Choose (K279) - `status` 0 picked, 1 cancelled, 2 failed, 3 refused - and, when picked, the plain name the user chose and the one file: open only to read for an open, only to write for a save (an empty file beside the one chosen, put in place on Done). No handle when not picked.
 ///
 /// Its handles, in order: file.
@@ -1219,6 +1934,128 @@ impl<'a> Chosen<'a> {
     }
 }
 
+/// Server to program: kind 22 (SHOWN), the answer to Frame (window-frames-1) - its `serial`; `shown` 1 drawn on the screen; 0 not drawn - the window minimised or the screen off, answered throttled; 2 discarded - drawn over by the window's next frame before it was shown; `time` the monotonic clock's nanoseconds (CLOCK_MONOTONIC) when the frame was flushed, or when it was answered if not shown; `refresh` nanoseconds from one of the display's frames to the next (its tick, 10,000,000).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shown {
+    pub kind: u8,
+    pub serial: u32,
+    pub shown: u8,
+    pub time: u64,
+    pub refresh: u32,
+}
+
+impl Shown {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.serial)?;
+        put_u8(out, &mut at, self.shown)?;
+        put_u64(out, &mut at, self.time)?;
+        put_u32(out, &mut at, self.refresh)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let serial = get_u32(message, &mut at)?;
+        let shown = get_u8(message, &mut at)?;
+        let time = get_u64(message, &mut at)?;
+        let refresh = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Shown { kind, serial, shown, time, refresh })
+    }
+}
+
+/// Server to program, to a window that sent Scaled (desktop-k232-1): kind 23 (SCALE), draw at this scale, 1 to 3 - that of the monitor holding most of the window; sent when it first says Scaled and whenever the scale changes, then a Resize to its size at that scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scale {
+    pub kind: u8,
+    pub scale: u8,
+}
+
+impl Scale {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.scale)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let scale = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Scale { kind, scale })
+    }
+}
+
+/// Server to program, to a window that takes drops (desktop-k232-1, K233): kind 24 (DROPPED), a file the user dragged from another window and let go over this one's content - its plain name, never a path, and `writable` 1 if the source let it be written. The one handle is that file only, read-only unless `writable`.
+///
+/// Its handles, in order: file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dropped<'a> {
+    pub kind: u8,
+    pub writable: u8,
+    pub name: &'a str,
+}
+
+impl<'a> Dropped<'a> {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.writable)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let writable = get_u8(message, &mut at)?;
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Dropped { kind, writable, name })
+    }
+}
+
+/// Server to program: kind 26 (BUFFERED; after 22-24 and TheJat-WSL's 25), the answer to Buffer (k229-compose-1) - and said again when the GPU's pixels stop being shown - `status` 0 the window is composed from the GPU resource; 1 the window's memory is shown: the display composes no GPU resources (no 3D device, or another screen), or Buffer came with share 0; 2 refused - not a share, not its proof, or bound to another window; 3 gone - the resource destroyed, or the GPU's driver started again: the window's memory is shown again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Buffered {
+    pub kind: u8,
+    pub status: u8,
+}
+
+impl Buffered {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.status)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let status = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Buffered { kind, status })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -1240,6 +2077,14 @@ pub enum Request<'a> {
     Opacity(Opacity),
     Choose(Choose<'a>),
     Done(Done),
+    Frame(Frame),
+    Scaled(Scaled),
+    DragFile(DragFile<'a>),
+    Drops(Drops),
+    Buffer(Buffer),
+    Fullscreen(Fullscreen),
+    ChooseKinds(ChooseKinds<'a>),
+    Popup(Popup<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -1264,6 +2109,14 @@ impl<'a> Request<'a> {
             Opacity::OP => Opacity::decode(message).map(Request::Opacity),
             Choose::OP => Choose::decode(message).map(Request::Choose),
             Done::OP => Done::decode(message).map(Request::Done),
+            Frame::OP => Frame::decode(message).map(Request::Frame),
+            Scaled::OP => Scaled::decode(message).map(Request::Scaled),
+            DragFile::OP => DragFile::decode(message).map(Request::DragFile),
+            Drops::OP => Drops::decode(message).map(Request::Drops),
+            Buffer::OP => Buffer::decode(message).map(Request::Buffer),
+            Fullscreen::OP => Fullscreen::decode(message).map(Request::Fullscreen),
+            ChooseKinds::OP => ChooseKinds::decode(message).map(Request::ChooseKinds),
+            Popup::OP => Popup::decode(message).map(Request::Popup),
             _ => None,
         }
     }
@@ -1362,12 +2215,92 @@ mod written_tests {
         assert_eq!(Done::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Done(sent)));
         assert_eq!(Done::decode(&out[..n + 1]), None);
+        let sent = Frame { serial: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Frame::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Frame(sent)));
+        assert_eq!(Frame::decode(&out[..n + 1]), None);
+        let sent = Scaled { scale: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Scaled::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Scaled(sent)));
+        assert_eq!(Scaled::decode(&out[..n + 1]), None);
+        let sent = DragFile { writable: 7, name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(DragFile::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::DragFile(sent)));
+        let sent = Drops { on: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Drops::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Drops(sent)));
+        assert_eq!(Drops::decode(&out[..n + 1]), None);
+        let sent = Buffer { share: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Buffer::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Buffer(sent)));
+        assert_eq!(Buffer::decode(&out[..n + 1]), None);
+        let sent = Fullscreen { on: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Fullscreen::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Fullscreen(sent)));
+        assert_eq!(Fullscreen::decode(&out[..n + 1]), None);
+        let sent = ChooseKinds { save: 7, title: "x", name: "x", kinds: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ChooseKinds::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::ChooseKinds(sent)));
+        let sent = Popup { kind: 7, edge: 7, x: 0x1234_5678, y: 0x1234_5678, anchor_width: 0x1234, anchor_height: 0x1234, width: 0x1234, height: 0x1234, title: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Popup::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Popup(sent)));
         let sent = Open { kind: 7, width: 0x1234, height: 0x1234, title: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Open::decode(&out[..n]), Some(sent));
         let sent = Notify { kind: 7, text: "x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Notify::decode(&out[..n]), Some(sent));
+        let sent = Session { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Session::decode(&out[..n]), Some(sent));
+        assert_eq!(Session::decode(&out[..n + 1]), None);
+        let sent = SessionChooser { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(SessionChooser::decode(&out[..n]), Some(sent));
+        assert_eq!(SessionChooser::decode(&out[..n + 1]), None);
+        let sent = DeskPicture { kind: 7, width: 0x1234_5678, height: 0x1234_5678, fit: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(DeskPicture::decode(&out[..n]), Some(sent));
+        assert_eq!(DeskPicture::decode(&out[..n + 1]), None);
+        let sent = Program { kind: 7, permits: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Program::decode(&out[..n]), Some(sent));
+        assert_eq!(Program::decode(&out[..n + 1]), None);
+        let sent = Checker { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Checker::decode(&out[..n]), Some(sent));
+        assert_eq!(Checker::decode(&out[..n + 1]), None);
+        let sent = CheckAsk { kind: 7, password: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(CheckAsk::decode(&out[..n]), Some(sent));
+        let sent = CheckLocked { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(CheckLocked::decode(&out[..n]), Some(sent));
+        assert_eq!(CheckLocked::decode(&out[..n + 1]), None);
+        let sent = CheckRight { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(CheckRight::decode(&out[..n]), Some(sent));
+        assert_eq!(CheckRight::decode(&out[..n + 1]), None);
+        let sent = CheckWrong { kind: 7, wait_ms: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(CheckWrong::decode(&out[..n]), Some(sent));
+        assert_eq!(CheckWrong::decode(&out[..n + 1]), None);
+        let sent = SessionRegistered { kind: 7, id: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(SessionRegistered::decode(&out[..n]), Some(sent));
+        assert_eq!(SessionRegistered::decode(&out[..n + 1]), None);
+        let sent = SessionRefused { kind: 7, why: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(SessionRefused::decode(&out[..n]), Some(sent));
+        assert_eq!(SessionRefused::decode(&out[..n + 1]), None);
         let sent = Opened { kind: 7, id: 0x1234_5678, red_size: 7, red_shift: 7, green_size: 7, green_shift: 7, blue_size: 7, blue_shift: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Opened::decode(&out[..n]), Some(sent));
@@ -1439,8 +2372,43 @@ mod written_tests {
         let sent = SpeakAfter { kind: 7, text: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SpeakAfter::decode(&out[..n]), Some(sent));
+        let sent = Redraw { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Redraw::decode(&out[..n]), Some(sent));
+        assert_eq!(Redraw::decode(&out[..n + 1]), None);
+        let sent = Subpixel { kind: 7, way: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Subpixel::decode(&out[..n]), Some(sent));
+        assert_eq!(Subpixel::decode(&out[..n + 1]), None);
+        let sent = PopupDone { kind: 7, why: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(PopupDone::decode(&out[..n]), Some(sent));
+        assert_eq!(PopupDone::decode(&out[..n + 1]), None);
+        let sent = Placed { kind: 7, x: 0x1234_5678, y: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Placed::decode(&out[..n]), Some(sent));
+        assert_eq!(Placed::decode(&out[..n + 1]), None);
+        let sent = FullscreenState { kind: 7, state: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FullscreenState::decode(&out[..n]), Some(sent));
+        assert_eq!(FullscreenState::decode(&out[..n + 1]), None);
         let sent = Chosen { kind: 7, status: 7, name: "x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Chosen::decode(&out[..n]), Some(sent));
+        let sent = Shown { kind: 7, serial: 0x1234_5678, shown: 7, time: 0x1234_5678_9abc_def0, refresh: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Shown::decode(&out[..n]), Some(sent));
+        assert_eq!(Shown::decode(&out[..n + 1]), None);
+        let sent = Scale { kind: 7, scale: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Scale::decode(&out[..n]), Some(sent));
+        assert_eq!(Scale::decode(&out[..n + 1]), None);
+        let sent = Dropped { kind: 7, writable: 7, name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Dropped::decode(&out[..n]), Some(sent));
+        let sent = Buffered { kind: 7, status: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Buffered::decode(&out[..n]), Some(sent));
+        assert_eq!(Buffered::decode(&out[..n + 1]), None);
     }
 }

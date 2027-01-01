@@ -112,18 +112,30 @@ index 13f364f..e64d769 100644
  pub(crate) mod teeos;
 diff --git a/compiler/rustc_target/src/spec/base/taaj.rs b/compiler/rustc_target/src/spec/base/taaj.rs
 new file mode 100644
-index 0000000..a492cf1
+index 0000000..c0de261
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/base/taaj.rs
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,55 @@
 +//! TheTaaJ (https://github.com/TheJaat/TheTaaJ): a Unix-like system with
-+//! its own kernel and C library. Programs are static, not
-+//! position-independent (its C library is built -fno-pic), linked by
-+//! lld with the system's own linker script; std is over the C library,
-+//! as for the other Unixes. The same as ports/rust/*-unknown-taaj.json,
-+//! TheTaaJ's targets for the toolchain's std (J15).
++//! its own kernel and C library. Programs are static by default, linked
++//! by lld with the system's own linker script; std is over the C
++//! library, as for the other Unixes - the same as
++//! ports/rust/*-unknown-taaj.json, TheTaaJ's targets for the toolchain's
++//! std (J15).
++//!
++//! Dynamic linking is allowed too (k261-macros-2, K261's proc-macros):
++//! `-C target-feature=-crt-static` makes a position-independent program
++//! linked with /system/lib's libc.so, and `dylib`, `cdylib` and
++//! `proc-macro` crates are built, not dropped - the settings of
++//! ports/rust/dynamic/*-unknown-taaj.json (K216, imaged links them).
++//! Code is position-independent always, so that the same rlibs serve a
++//! static program, a proc-macro and a dynamic rustc; a static program is
++//! still not a PIE (rustc's StaticNoPicExe: `-static`, as before).
 +
-+use crate::spec::{Cc, LinkerFlavor, Lld, Os, PanicStrategy, RelocModel, TargetOptions, cvs};
++use crate::spec::{
++    Cc, LinkOutputKind, LinkerFlavor, Lld, Os, PanicStrategy, RelocModel, RelroLevel, TargetOptions,
++    crt_objects, cvs,
++};
 +
 +pub(crate) fn opts() -> TargetOptions {
 +    TargetOptions {
@@ -132,20 +144,30 @@ index 0000000..a492cf1
 +        linker: Some("rust-lld".into()),
 +        linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +        executables: true,
-+        dynamic_linking: false,
++        dynamic_linking: true,
 +        crt_static_default: true,
 +        crt_static_respected: true,
-+        position_independent_executables: false,
++        position_independent_executables: true,
 +        static_position_independent_executables: false,
-+        relocation_model: RelocModel::Static,
++        relocation_model: RelocModel::Pic,
++        relro_level: RelroLevel::Full,
 +        has_thread_local: true,
 +        panic_strategy: PanicStrategy::Unwind,
 +        // Given for the plain GNU flavor: rustc gives the same to its lld
-+        // twin, the flavor above (add_link_args_iter).
++        // twin, the flavor above (add_link_args_iter). `-static` is
++        // rustc's own for a static program (set_output_kind), and must
++        // not reach a library's link.
 +        pre_link_args: TargetOptions::link_args(
 +            LinkerFlavor::Gnu(Cc::No, Lld::No),
-+            &["-static", "-nostdlib", "--gc-sections"],
++            &["-nostdlib", "--gc-sections"],
 +        ),
++        // A dynamic program's own start and the compiler's helpers; a
++        // library's float-ABI note, without which imaged refuses it
++        // (both in /system/lib, the libc package).
++        post_link_objects: crt_objects::new(&[
++            (LinkOutputKind::DynamicPicExe, &["libc_nonshared.a"]),
++            (LinkOutputKind::DynamicDylib, &["library_note.o"]),
++        ]),
 +        ..Default::default()
 +    }
 +}
@@ -664,14 +686,21 @@ diff --git a/library/unwind/src/lib.rs b/library/unwind/src/lib.rs
 index fb0acda..cddd94e 100644
 --- a/library/unwind/src/lib.rs
 +++ b/library/unwind/src/lib.rs
-@@ -224,6 +224,12 @@ unsafe extern "C" {}
+@@ -224,6 +224,19 @@ unsafe extern "C" {}
  #[link(name = "unwind")]
  unsafe extern "C" {}
  
 +// TheTaaJ (J21): the C++ port's libunwind (ports/llvm), static as every
 +// program there is - C++ programs get it with libc++, Rust ones here.
-+#[cfg(target_os = "taaj")]
++#[cfg(all(target_os = "taaj", target_feature = "crt-static"))]
 +#[link(name = "unwind", kind = "static", modifiers = "-bundle")]
++unsafe extern "C" {}
++
++// Dynamic (k261-macros-2): /system/lib's libunwind.so - one unwinder in
++// a process, which sees every library's tables (libstd-HASH.so, rustc,
++// the proc-macros it loads).
++#[cfg(all(target_os = "taaj", not(target_feature = "crt-static")))]
++#[link(name = "unwind")]
 +unsafe extern "C" {}
 +
  #[cfg(any(target_os = "nto", target_os = "qnx"))]

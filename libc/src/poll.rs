@@ -100,14 +100,24 @@ fn now(fd: c_int) -> Now {
             }
         }
         Some(Open::Output | Open::Error) => Now { revents: WRITE, wait_on: None, unknown: false },
-        Some(Open::File(_)) => Now { revents: READ | WRITE, wait_on: None, unknown: false },
+        // A file, or a shared memory object (J59): always ready, as a
+        // regular file is on Unix.
+        Some(Open::File(_) | Open::Shm(_)) => Now { revents: READ | WRITE, wait_on: None, unknown: false },
+        // A window's channel (taaj_window_fd): a message waiting, or the
+        // display gone (the window's next event says EPIPE), is POLLIN;
+        // a handle the kernel no longer knows, POLLHUP.
+        Some(Open::Watch(handle)) => match taaj::poll(&[handle]) {
+            Ok(Some(_)) => Now { revents: READ, wait_on: None, unknown: false },
+            Ok(None) => Now { revents: 0, wait_on: Some([handle, abi::wait::READY]), unknown: false },
+            Err(_) => Now { revents: POLLHUP, wait_on: None, unknown: false },
+        },
         // K49: what the socket says. Another thread in it (accept, a
         // read): looked at again soon.
         Some(Open::Socket(socket)) => match socket.try_lock() {
             Some(mut socket) => {
                 let ready = socket.ready();
                 let revents = (if ready.readable { READ } else { 0 }) | (if ready.writable { WRITE } else { 0 }) | (if ready.hung_up { POLLHUP } else { 0 });
-                Now { revents, wait_on: ready.wait_on, unknown: false }
+                Now { revents, wait_on: ready.wait_on, unknown: ready.look_again }
             }
             None => Now { revents: 0, wait_on: None, unknown: true },
         },
@@ -146,7 +156,7 @@ fn scan(fds: &mut [PollFd], wait_on: &mut alloc::vec::Vec<[taaj::Handle; 2]>) ->
 
 /// When `milliseconds` from now is, on the CPU's counter (nanoseconds
 /// since boot); None for no timeout (negative).
-fn deadline(milliseconds: c_long) -> Option<u64> {
+fn deadline(milliseconds: i64) -> Option<u64> {
     u64::try_from(milliseconds).ok().map(|ms| taaj::monotonic_ns().saturating_add(ms.saturating_mul(1_000_000)))
 }
 
@@ -154,13 +164,28 @@ fn deadline(milliseconds: c_long) -> Option<u64> {
 const TICK_NS: u64 = 1_000_000_000 / abi::TICKS_PER_SECOND;
 
 /// The wait both poll and select make: until something in `fds` is
-/// ready (its count), the deadline (0), or a signal (-1, EINTR).
+/// ready (its count), the deadline (0), or a signal's handler run on
+/// this thread (-1, EINTR).
 ///
 /// The timeout is measured on the clock, in nanoseconds, and waited for
-/// to the nanosecond (K191: OBJECT_WAIT_FOR_NS, SLEEP_UNTIL): a 2 ms
-/// timeout is 2 ms, not the next tick's 10. Waking before the end only
-/// means looking again.
-fn wait(fds: &mut [PollFd], end: Option<u64>) -> c_int {
+/// to the nanosecond (K191): a 2 ms timeout is 2 ms, not the next tick's
+/// 10. Waking before the end only means looking again.
+///
+/// Every wait is OBJECT_WAIT_UNLESS on the thread's count of handlers
+/// run (`unless`, ppoll-1, on MaK-WSL's wait-unless-1), so:
+/// - a handler run on this thread at any moment of the call - before a
+///   wait, between two, or during one - ends it with EINTR, never waited
+///   through. Before, one run after poll looked and before its wait
+///   began was missed, and the wait went on to its deadline or for ever;
+///   for ppoll and pselect that is POSIX's promise broken, the signal
+///   their mask let in lost to them.
+/// - a wait broken off by a signal that ran no handler here - one the
+///   kernel woke every thread for, that another thread takes or this
+///   one keeps pending (signal.c: the kernel keeps no mask) - is not
+///   EINTR: the wait goes on, as a lock's does (locks-2). Before, any
+///   signal to a program with threads could end a thread's poll with
+///   EINTR and nothing handled.
+fn wait(fds: &mut [PollFd], end: Option<u64>, unless: Unless) -> c_int {
     let mut wait_on = alloc::vec::Vec::new();
     loop {
         let (ready, unknown) = scan(fds, &mut wait_on);
@@ -172,26 +197,55 @@ fn wait(fds: &mut [PollFd], end: Option<u64>) -> c_int {
         }
         // A descriptor another thread is reading is looked at again
         // a tick later.
-        let now = taaj::monotonic_ns();
         let mut until = end;
         if unknown {
-            let tick = now + TICK_NS;
+            let tick = taaj::monotonic_ns() + TICK_NS;
             until = Some(until.map_or(tick, |until| until.min(tick)));
         }
-        let waited = if wait_on.is_empty() {
-            // Nothing that can change: only the time passes (five
-            // minutes at a time, if for ever).
-            let until = until.unwrap_or(now + 300 * 1_000_000_000);
-            if taaj::sleep_until_ns(until) { Ok(None) } else { Err(taaj::Error::Interrupted) }
-        } else {
-            taaj::object_wait_for_or_signal_ns(&wait_on, until)
-        };
-        match waited {
+        // No entries is a wait for the time or a signal alone.
+        match taaj::object_wait_unless_ns(&wait_on, until, unless.word, unless.before) {
             Ok(_) => {}
-            Err(taaj::Error::Interrupted) => return fail(EINTR),
-            // A handle that went away meanwhile: the next scan says so.
+            // A handler ran before this wait began.
+            Err(taaj::Error::Changed) => return fail(EINTR),
+            Err(taaj::Error::Interrupted) if unless.handler_ran() => return fail(EINTR),
+            // Interrupted with no handler run here: waited on. A handle
+            // that went away meanwhile: the next scan says so.
             Err(_) => {}
         }
+    }
+}
+
+extern "C" {
+    /// signal.c: where the calling thread's count of handlers run is.
+    fn __taaj_handled_word() -> *const u32;
+}
+
+/// The calling thread's count of handlers run (signal.c's `handled`),
+/// and what it held as the call began - for ppoll and pselect, before
+/// their mask was set.
+#[derive(Clone, Copy)]
+struct Unless {
+    word: *const u32,
+    before: u32,
+}
+
+impl Unless {
+    /// The count as it is now: poll's and select's.
+    fn now() -> Unless {
+        // SAFETY: signal.c's own word for this thread, which lasts as
+        // long as the thread.
+        let word = unsafe { __taaj_handled_word() };
+        Unless { word, before: Self::load(word) }
+    }
+
+    fn handler_ran(self) -> bool {
+        Self::load(self.word) != self.before
+    }
+
+    fn load(word: *const u32) -> u32 {
+        // SAFETY: a 4-aligned u32 of this thread's, changed only with
+        // atomic operations (signal.c), and only by this thread.
+        unsafe { core::sync::atomic::AtomicU32::from_ptr(word.cast_mut()) }.load(core::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -206,6 +260,26 @@ fn wait(fds: &mut [PollFd], end: Option<u64>) -> c_int {
 /// `fds` must point to `count` pollfds.
 #[no_mangle]
 pub unsafe extern "C" fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { poll_unless(fds, count, timeout, Unless::now()) }
+}
+
+/// `poll`, for ppoll (signal.c), its mask already set: `before` is the
+/// thread's count of handlers run (at `word`) before it was - a handler
+/// run since, as the mask let a signal in, is EINTR.
+///
+/// # Safety
+/// As poll's; `word` points to the calling thread's count, 4-aligned,
+/// for as long as the call lasts.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_poll_unless(fds: *mut PollFd, count: c_ulong, timeout: c_int, word: *const u32, before: u32) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { poll_unless(fds, count, timeout, Unless { word, before }) }
+}
+
+/// # Safety
+/// As poll's.
+unsafe fn poll_unless(fds: *mut PollFd, count: c_ulong, timeout: c_int, unless: Unless) -> c_int {
     if count > 1024 {
         return fail(EINVAL);
     }
@@ -218,7 +292,7 @@ pub unsafe extern "C" fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) 
         // SAFETY: the caller's promise.
         unsafe { core::slice::from_raw_parts_mut(fds, count as usize) }
     };
-    wait(fds, deadline(c_long::from(timeout)))
+    wait(fds, deadline(i64::from(timeout)), unless)
 }
 
 /// sys/select.h's fd_set: a bit for each of FD_SETSIZE descriptors, as
@@ -241,9 +315,11 @@ impl FdSet {
     }
 }
 
+/// sys/time.h's `struct timeval`: a time_t (64 bits everywhere) and a
+/// long.
 #[repr(C)]
 pub struct TimeVal {
-    tv_sec: c_long,
+    tv_sec: crate::system::TimeT,
     tv_usec: c_long,
 }
 
@@ -265,6 +341,39 @@ pub unsafe extern "C" fn select(
     except: *mut FdSet,
     timeout: *mut TimeVal,
 ) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { select_unless(count, read, write, except, timeout, Unless::now()) }
+}
+
+/// `select`, for pselect (signal.c), its mask already set: `word` and
+/// `before` as `__taaj_poll_unless`'s.
+///
+/// # Safety
+/// As select's; `word` as `__taaj_poll_unless`'s.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_select_unless(
+    count: c_int,
+    read: *mut FdSet,
+    write: *mut FdSet,
+    except: *mut FdSet,
+    timeout: *mut TimeVal,
+    word: *const u32,
+    before: u32,
+) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { select_unless(count, read, write, except, timeout, Unless { word, before }) }
+}
+
+/// # Safety
+/// As select's.
+unsafe fn select_unless(
+    count: c_int,
+    read: *mut FdSet,
+    write: *mut FdSet,
+    except: *mut FdSet,
+    timeout: *mut TimeVal,
+    unless: Unless,
+) -> c_int {
     let Ok(count) = usize::try_from(count) else { return fail(EINVAL) };
     if count > FD_SETSIZE {
         return fail(EINVAL);
@@ -275,7 +384,7 @@ pub unsafe extern "C" fn select(
     let milliseconds = match timeout {
         None => -1,
         Some(t) if t.tv_sec < 0 || !(0..1_000_000).contains(&t.tv_usec) => return fail(EINVAL),
-        Some(t) => t.tv_sec.saturating_mul(1000).saturating_add((t.tv_usec + 999) / 1000),
+        Some(t) => t.tv_sec.saturating_mul(1000).saturating_add(i64::from((t.tv_usec + 999) / 1000)),
     };
     let mut fds = alloc::vec::Vec::new();
     for fd in 0..count {
@@ -294,7 +403,7 @@ pub unsafe extern "C" fn select(
     if fds.iter().any(|entry| open_at(entry.fd).is_none()) {
         return fail(crate::errno::EBADF);
     }
-    let ready = wait(&mut fds, deadline(milliseconds));
+    let ready = wait(&mut fds, deadline(milliseconds), unless);
     if ready < 0 {
         return ready;
     }

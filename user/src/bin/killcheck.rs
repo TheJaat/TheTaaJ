@@ -15,9 +15,10 @@
 //! Each file is 8 KiB, its bytes made from its name and its number, so
 //! that a file holding another's bytes, or half of the old and half of
 //! the new, is told from the right one. A write the file service
-//! answered is on the disk: TaajFS commits every change before it
-//! answers (copy-on-write, the disk's cache flushed). So each answered
-//! write is said - "killcheck: acked SET3" - and the test checks every
+//! synced is on the disk: the file service holds a plain write for its
+//! commit (write-batch-1), and a sync answers only once it is committed
+//! (copy-on-write, the disk's cache flushed). So each write synced is
+//! said - "killcheck: acked SET3" - and the test checks every
 //! acked file later, here and on the disk image after the machine is
 //! off.
 //!
@@ -74,7 +75,7 @@ fn main() -> i64 {
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let (action, set, count) = match words.as_slice() {
         [action @ ("write" | "check" | "times" | "check-times"), set, count] => match count.parse::<u32>() {
-            Ok(count @ 1..=1000) => (*action, *set, count),
+            Ok(count @ 1..=10000) => (*action, *set, count),
             _ => return usage(),
         },
         _ => return usage(),
@@ -88,7 +89,7 @@ fn main() -> i64 {
             let mut tries = 0;
             loop {
                 tries += 1;
-                let done = files.write(&name, &data).and_then(|_| if timed { files.set_times(&name, None, Some(time_of(number))) } else { Ok(()) });
+                let done = files.write(&name, &data).and_then(|_| if timed { files.set_times(&name, None, Some(time_of(number))) } else { Ok(()) }).and_then(|()| files.sync(&name));
                 match done {
                     Ok(_) => {
                         println!("killcheck: acked {name}");
@@ -150,6 +151,6 @@ fn main() -> i64 {
 }
 
 fn usage() -> i64 {
-    eprintln!("usage: killcheck write|check|times|check-times SET COUNT (COUNT 1 to 1000)");
+    eprintln!("usage: killcheck write|check|times|check-times SET COUNT (COUNT 1 to 10000)");
     2
 }

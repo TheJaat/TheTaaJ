@@ -10,7 +10,8 @@
  * LLVM needs of it: stat and directories, chdir, truncate, dup2 and
  * fcntl, mmap, signals, pthreads, sysconf, nanosleep,
  * rand - and of what make needs: change times, and utimensat - and
- * attributes with their types, indexes and queries (fs_query.h).
+ * attributes with their types, indexes and queries (fs_query.h) -
+ * and shared memory by name (shm_open, J59).
  *
  *   with files clib     every check; "library: N checks, all passed",
  *                       then, from the atexit handlers, "library: atexit
@@ -26,7 +27,10 @@
 #include <spawn.h>
 #include <sys/uio.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <netinet/tcp.h>
 #include <stdint.h>
 #include <sys/wait.h>
@@ -53,6 +57,7 @@
 #include <pthread.h>
 #include <stdatomic.h> /* tcc: the __atomic builtins */
 #include <sched.h>
+#include <semaphore.h> /* semopen-1 */
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -61,8 +66,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/timeb.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -77,6 +84,7 @@ extern uintptr_t __stack_chk_guard;
 #include <langinfo.h>
 #include <sys/param.h>
 #include <sys/times.h>
+#include <pwd.h>
 
 static int checks;
 static int failures;
@@ -556,6 +564,60 @@ static void timers(void)
     raise_beside_the_timer_thread();
 }
 
+
+/* threads-sched-1: what a new thread finds its policy to be. */
+static int seen_policy, seen_priority, seen_runs;
+
+static void *sched_seen(void *unused)
+{
+    (void)unused;
+    struct sched_param param = {-1};
+    pthread_getschedparam(pthread_self(), &seen_policy, &param);
+    seen_priority = param.sched_priority;
+    seen_runs++;
+    return NULL;
+}
+
+/* threads-sched-2: a thread waiting at pthread_create's gate blocks
+ * every signal. The sender sends SIGUSR1 to the process again and
+ * again, blocking it itself, while the main thread - which takes it -
+ * makes threads pthread_create refuses (EPERM): each waits at its gate
+ * and is dropped, never the program's. The handler must run on the main
+ * thread only; on any other, it ran on a gated thread. */
+static pthread_t gated_main;
+static int gated_stop, gated_handled, gated_wrong;
+static sigset_t gated_seen_mask;
+
+static void gated_handler(int signal)
+{
+    (void)signal;
+    __atomic_fetch_add(&gated_handled, 1, __ATOMIC_SEQ_CST);
+    if (!pthread_equal(pthread_self(), gated_main))
+        __atomic_fetch_add(&gated_wrong, 1, __ATOMIC_SEQ_CST);
+}
+
+static void *gated_sender(void *unused)
+{
+    (void)unused;
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &usr1, NULL);
+    while (!__atomic_load_n(&gated_stop, __ATOMIC_SEQ_CST)) {
+        kill(getpid(), SIGUSR1);
+        usleep(500);
+    }
+    return NULL;
+}
+
+/* A thread let go at its gate: the mask it starts its function with. */
+static void *gated_mask_seen(void *unused)
+{
+    (void)unused;
+    pthread_sigmask(SIG_BLOCK, NULL, &gated_seen_mask);
+    return NULL;
+}
+
 static void scheduling(void)
 {
     errno = 0;
@@ -625,6 +687,105 @@ static void scheduling(void)
     check(pthread_getschedparam(pthread_self(), &policy, &param) == 0 && policy == SCHED_OTHER && param.sched_priority == 0,
           "pthread_getschedparam: SCHED_OTHER, 0");
     check(sched_get_priority_min(SCHED_OTHER) == 0 && sched_get_priority_max(SCHED_FIFO) == 99, "sched_get_priority_*");
+    /* k253-rr-1: the slice threads of one priority take turns at - the
+     * kernel's 20 ms (abi::sched::SLICE_NS). */
+    struct timespec slice = {-1, -1};
+    check(sched_rr_get_interval(0, &slice) == 0 && slice.tv_sec == 0 && slice.tv_nsec == 20000000,
+          "sched_rr_get_interval: 20 ms");
+    errno = 0;
+    check(sched_rr_get_interval(0, NULL) == -1 && errno == EINVAL, "sched_rr_get_interval with no room: EINVAL");
+    errno = 0;
+    check(sched_rr_get_interval(999999, &slice) == -1 && errno == ESRCH, "sched_rr_get_interval of nobody: ESRCH");
+    check(pthread_setschedprio(pthread_self(), 0) == 0, "pthread_setschedprio: 0 in SCHED_OTHER");
+    check(pthread_setschedprio(pthread_self(), 5) == EINVAL, "pthread_setschedprio: 5 in SCHED_OTHER is EINVAL");
+    check(pthread_setschedprio(pthread_self(), -1) == EINVAL, "pthread_setschedprio: -1 is EINVAL");
+    check(pthread_getschedparam(pthread_self(), &policy, &param) == 0 && policy == SCHED_OTHER && param.sched_priority == 0,
+          "pthread_getschedparam after pthread_setschedprio: SCHED_OTHER, 0");
+
+    /* threads-sched-1: a new thread's policy from its attributes. */
+    pthread_attr_t attr;
+    int inherit = -1;
+    check(pthread_attr_init(&attr) == 0 && pthread_attr_getinheritsched(&attr, &inherit) == 0
+              && inherit == PTHREAD_INHERIT_SCHED,
+          "pthread_attr_getinheritsched: PTHREAD_INHERIT_SCHED at first");
+    check(pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0
+              && pthread_attr_getinheritsched(&attr, &inherit) == 0 && inherit == PTHREAD_EXPLICIT_SCHED
+              && pthread_attr_setinheritsched(&attr, 7) == EINVAL,
+          "pthread_attr_setinheritsched: EXPLICIT kept, 7 EINVAL");
+    struct sched_param asked = {50};
+    check(pthread_attr_setschedpolicy(&attr, SCHED_RR) == 0 && pthread_attr_getschedpolicy(&attr, &policy) == 0
+              && policy == SCHED_RR && pthread_attr_setschedpolicy(&attr, 9) == EINVAL
+              && pthread_attr_setschedparam(&attr, &asked) == 0 && (asked.sched_priority = 0, 1)
+              && pthread_attr_getschedparam(&attr, &asked) == 0 && asked.sched_priority == 50,
+          "pthread_attr_set/getschedpolicy and -schedparam: SCHED_RR, 50");
+    /* SCHED_RR 50 is above an ordinary program's ceiling (the default,
+     * the kernel's abi::sched::CEILING): pthread_create says EPERM, and
+     * the thread never runs its start function. */
+    pthread_t thread;
+    seen_policy = -1;
+    check(pthread_create(&thread, &attr, sched_seen, NULL) == EPERM, "pthread_create with SCHED_RR 50: EPERM");
+    asked.sched_priority = 5;
+    check(pthread_attr_setschedpolicy(&attr, SCHED_OTHER) == 0 && pthread_attr_setschedparam(&attr, &asked) == 0
+              && pthread_create(&thread, &attr, sched_seen, NULL) == EINVAL,
+          "pthread_create with SCHED_OTHER 5: EINVAL");
+    asked.sched_priority = 0;
+    check(pthread_attr_setschedparam(&attr, &asked) == 0 && pthread_create(&thread, &attr, sched_seen, NULL) == 0
+              && pthread_join(thread, NULL) == 0 && seen_policy == SCHED_OTHER && seen_priority == 0,
+          "pthread_create with SCHED_OTHER 0: the thread sees SCHED_OTHER, 0");
+    check(seen_runs == 1, "pthread_create: the refused threads ran nothing");
+
+    /* threads-sched-2: let go, a gated thread has its creator's mask
+     * (SIGUSR2 blocked, SIGUSR1 not), not the every-signal one it
+     * waited with. */
+    sigset_t usr2, before;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &usr2, &before);
+    sigemptyset(&gated_seen_mask);
+    check(pthread_create(&thread, &attr, gated_mask_seen, NULL) == 0 && pthread_join(thread, NULL) == 0
+              && sigismember(&gated_seen_mask, SIGUSR2) && !sigismember(&gated_seen_mask, SIGUSR1)
+              && !sigismember(&gated_seen_mask, SIGTERM),
+          "a gated thread starts with its creator's mask");
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+
+    /* And while it waits, no handler runs on it (`gated_handler`). */
+    struct sched_param high = {50};
+    pthread_t sender;
+    gated_main = pthread_self();
+    gated_stop = gated_handled = gated_wrong = 0;
+    signal(SIGUSR1, gated_handler);
+    int refused = 0;
+    if (pthread_attr_setschedpolicy(&attr, SCHED_RR) == 0 && pthread_attr_setschedparam(&attr, &high) == 0
+        && pthread_create(&sender, NULL, gated_sender, NULL) == 0) {
+        for (int i = 0; i < 20; i++)
+            refused += pthread_create(&thread, &attr, sched_seen, NULL) == EPERM;
+        long long until = now_ns(CLOCK_MONOTONIC) + 2000000000LL;
+        while (__atomic_load_n(&gated_handled, __ATOMIC_SEQ_CST) == 0 && now_ns(CLOCK_MONOTONIC) < until)
+            usleep(1000);
+        __atomic_store_n(&gated_stop, 1, __ATOMIC_SEQ_CST);
+        pthread_join(sender, NULL);
+    }
+    /* Ignored a moment first: a SIGUSR1 still on its way must not end
+     * the program once it is back at its default. */
+    signal(SIGUSR1, SIG_IGN);
+    usleep(20000);
+    signal(SIGUSR1, SIG_DFL);
+    check(refused == 20 && __atomic_load_n(&gated_handled, __ATOMIC_SEQ_CST) > 0
+              && __atomic_load_n(&gated_wrong, __ATOMIC_SEQ_CST) == 0 && seen_runs == 1,
+          "a process signal sent while threads wait at the gate: handled, never on them");
+    pthread_attr_destroy(&attr);
+
+    /* mlock and friends: nothing is paged out, so arguments only. */
+    errno = 0;
+    check(mlockall(MCL_CURRENT) == 0 && mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) == 0 && munlockall() == 0,
+          "mlockall(MCL_CURRENT): 0");
+    check(mlockall(0) == -1 && errno == EINVAL, "mlockall(0): EINVAL");
+    errno = 0;
+    check(mlockall(MCL_ONFAULT) == -1 && errno == EINVAL && (errno = 0, mlockall(8) == -1) && errno == EINVAL,
+          "mlockall(MCL_ONFAULT alone, 8): EINVAL");
+    check(mlock(&attr, sizeof attr) == 0 && munlock(&attr, sizeof attr) == 0, "mlock of a stack variable: 0");
+    errno = 0;
+    check(mlock((void *)~(uintptr_t)4095, 8192) == -1 && errno == EINVAL, "mlock of a range that wraps: EINVAL");
 }
 
 static void clocks_and_dates(void)
@@ -634,6 +795,13 @@ static void clocks_and_dates(void)
     check(first >= 0 && time(&stored) >= first && stored >= first, "time");
     struct timeval tv;
     check(gettimeofday(&tv, NULL) == 0 && tv.tv_sec >= first && tv.tv_usec >= 0 && tv.tv_usec < 1000000, "gettimeofday");
+    struct timeb tb;
+    memset(&tb, 0x55, sizeof tb);
+    check(ftime(&tb) == 0 && tb.time >= first && tb.time <= time(NULL) && tb.millitm < 1000 && tb.timezone == 0 &&
+              tb.dstflag == 0,
+          "ftime: time()'s second, milliseconds, no zone");
+    check(_POSIX_VDISABLE == 0 && pathconf("/", _PC_VDISABLE) == _POSIX_VDISABLE,
+          "_POSIX_VDISABLE: '\\0', as pathconf(_PC_VDISABLE)");
     check(is_date(0, 70, 0, 1, 0, 0, 0, 4, 0), "gmtime of 0: Thursday 1 January 1970");
     check(is_date(951782400, 100, 1, 29, 0, 0, 0, 2, 59), "gmtime of 29 February 2000");
     check(is_date(68169600, 72, 1, 29, 0, 0, 0, 2, 59), "gmtime of 29 February 1972");
@@ -783,6 +951,59 @@ static void files(void)
     check(execvp("no-such-program", arguments) == -1 && errno == ENOENT, "execvp of nothing: ENOENT");
 }
 
+/* Reads answered from the file service's shared object while the file
+ * is as it was opened (fs-pages-2): from a descriptor's second read on,
+ * and its end at once. Every change to the file - a write through
+ * another descriptor, a truncate, a rename over its name, a second name -
+ * is seen by the next read, as when every read was asked. */
+static int read_is(int fd, off_t at, const char *want, size_t length)
+{
+    char got[32] = "";
+    return length < sizeof got && pread(fd, got, sizeof got, at) == (ssize_t)length && memcmp(got, want, length) == 0;
+}
+
+static void shared_reads(void)
+{
+    const char *name = "shared-read";
+    int w = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(w >= 0 && write(w, "abcdefgh", 8) == 8, "shared reads: a file of 8 bytes written");
+    int r = open(name, O_RDONLY);
+    char got[8] = "";
+    check(r >= 0 && read(r, got, 4) == 4 && memcmp(got, "abcd", 4) == 0, "shared reads: the first read, asked");
+    check(read(r, got, 4) == 4 && memcmp(got, "efgh", 4) == 0, "shared reads: the second, from the object");
+    check(read(r, got, 4) == 0, "shared reads: the end");
+    check(read_is(r, 0, "abcdefgh", 8), "shared reads: pread from the object");
+    check(lseek(r, 2, SEEK_SET) == 2 && read(r, got, 3) == 3 && memcmp(got, "cde", 3) == 0, "shared reads: after lseek");
+    check(pwrite(w, "XY", 2, 0) == 2 && read_is(r, 0, "XYcdefgh", 8), "shared reads: a write through another descriptor is seen");
+    check(pwrite(w, "ijk", 3, 8) == 3 && read_is(r, 6, "ghijk", 5), "shared reads: and bytes it added");
+
+    int r2 = open(name, O_RDONLY);
+    check(r2 >= 0 && read_is(r2, 0, "XYcdefghijk", 11) && read_is(r2, 1, "Ycdefghijk", 10), "shared reads: a new descriptor's object");
+    check(ftruncate(w, 3) == 0 && read_is(r2, 0, "XYc", 3), "shared reads: a truncate is seen");
+
+    int r3 = open(name, O_RDONLY);
+    check(r3 >= 0 && read_is(r3, 0, "XYc", 3) && read_is(r3, 0, "XYc", 3), "shared reads: before a rename over the name");
+    int n = open("shared-new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(n >= 0 && write(n, "NEW!", 4) == 4 && close(n) == 0 && rename("shared-new", name) == 0, "shared reads: another file renamed over it");
+    check(read_is(r3, 0, "XYc", 3), "shared reads: the open file is still the old one");
+    int r4 = open(name, O_RDONLY);
+    check(r4 >= 0 && read_is(r4, 0, "NEW!", 4) && read_is(r4, 0, "NEW!", 4), "shared reads: the new file, from its object");
+    check(link(name, "shared-link") == 0, "shared reads: a second name");
+    int l = open("shared-link", O_WRONLY);
+    check(l >= 0 && pwrite(l, "n", 1, 0) == 1 && read_is(r4, 0, "nEW!", 4), "shared reads: a write through the second name is seen");
+    if (l >= 0)
+        close(l);
+    int r5 = open(name, O_RDONLY);
+    check(r5 >= 0 && read_is(r5, 0, "nEW!", 4) && read_is(r5, 0, "nEW!", 4), "shared reads: a file with two names, asked each time");
+    int e = open("shared-empty", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(e >= 0 && read(e, got, 4) == 0 && write(e, "z", 1) == 1 && read_is(e, 0, "z", 1), "shared reads: an empty file's end, then a byte written");
+    int fds[] = {w, r, r2, r3, r4, r5, e};
+    for (size_t i = 0; i < sizeof fds / sizeof fds[0]; i++)
+        if (fds[i] >= 0)
+            close(fds[i]);
+    check(unlink(name) == 0 && unlink("shared-link") == 0 && unlink("shared-empty") == 0, "shared reads: the files removed");
+}
+
 /* ---- what C++'s library needs ---- */
 
 static int constructed;
@@ -840,6 +1061,15 @@ static void for_cxx(void)
     check(strftime(date, sizeof date, "%A %d %B %Y, %H:%M, week %V, day %j", &t) > 0
               && strcmp(date, "Sunday 22 November 2026, 17:05, week 47, day 326") == 0,
           "strftime");
+    /* %s, seconds since the epoch, both ways (netsurf-1): written from
+     * the same local time mktime read, and read back to it. */
+    check(strftime(date, sizeof date, "%s", &t) > 0 && strcmp(date, "1795367100") == 0, "strftime %s");
+    struct tm back = {0};
+    const char *after = strptime("1795367100 rest", "%s", &back);
+    check(after && strcmp(after, " rest") == 0 && back.tm_year == 126 && back.tm_mon == 10 && back.tm_mday == 22
+              && back.tm_hour == 17 && back.tm_min == 5 && back.tm_sec == 0 && back.tm_wday == 0,
+          "strptime %s");
+    check(!strptime("99999999999999999999", "%s", &back) && !strptime("x", "%s", &back), "strptime %s refuses");
     t.tm_mday = 32; /* 32 November is 2 December */
     mktime(&t);
     check(t.tm_mon == 11 && t.tm_mday == 2, "mktime puts days out of range right");
@@ -955,6 +1185,22 @@ static int c11_hold(void *unused)
     return 0;
 }
 
+/* Holds timed_mutex for 30 ms, then lets it go: the main thread's
+ * pthread_mutex_timedlock waits for it, and gets it (mesa-1). */
+static pthread_mutex_t timed_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int timed_holding;
+
+static void *timed_hold(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&timed_mutex);
+    __atomic_store_n(&timed_holding, 1, __ATOMIC_RELEASE);
+    struct timespec nap = {0, 30 * 1000000};
+    nanosleep(&nap, NULL);
+    pthread_mutex_unlock(&timed_mutex);
+    return NULL;
+}
+
 static int c11_once_runs;
 static void c11_once(void)
 {
@@ -1052,6 +1298,34 @@ static void more_headers(void)
     mtx_lock(&c11_lock);
     check(cnd_timedwait(&c11_told, &c11_lock, &deadline) == thrd_timedout, "cnd_timedwait times out");
     mtx_unlock(&c11_lock);
+
+    /* pthread_mutex_timedlock (mesa-1): a free mutex is taken at once,
+     * whatever the deadline - even one that is not a time; its owner
+     * gets EDEADLK; a bad deadline is EINVAL when there is waiting to
+     * do; and a mutex let go before the deadline is taken, woken - not
+     * at the deadline. */
+    {
+        struct timespec bad = {0, 2000000000L};
+        check(pthread_mutex_timedlock(&timed_mutex, &bad) == 0, "pthread_mutex_timedlock takes a free mutex at once");
+        check(pthread_mutex_timedlock(&timed_mutex, &bad) == EDEADLK, "and says EDEADLK to its owner");
+        pthread_mutex_unlock(&timed_mutex);
+        pthread_t holder_thread;
+        check(pthread_create(&holder_thread, NULL, timed_hold, NULL) == 0, "a thread to hold the mutex");
+        while (!__atomic_load_n(&timed_holding, __ATOMIC_ACQUIRE))
+            sched_yield();
+        check(pthread_mutex_timedlock(&timed_mutex, &bad) == EINVAL, "a deadline that is not a time, held: EINVAL");
+        struct timespec begin, later;
+        clock_gettime(CLOCK_REALTIME, &begin);
+        later = begin;
+        later.tv_sec += 5;
+        int taken = pthread_mutex_timedlock(&timed_mutex, &later);
+        struct timespec end;
+        clock_gettime(CLOCK_REALTIME, &end);
+        long took = (end.tv_sec - begin.tv_sec) * 1000 + (end.tv_nsec - begin.tv_nsec) / 1000000;
+        check(taken == 0 && took < 4000, "pthread_mutex_timedlock gets a mutex let go before its deadline");
+        pthread_mutex_unlock(&timed_mutex);
+        pthread_join(holder_thread, NULL);
+    }
 
     /* call_once runs once; a thread's tss value is given to its
      * destructor as the thread ends. */
@@ -1401,7 +1675,9 @@ static void for_python(void)
     check(tick > 0 && end - start >= tick / 10 - 1 && end - start <= tick / 5, "times: the ticks since it was last asked");
     check(after.tms_utime - before.tms_utime >= tick / 20 && after.tms_utime - before.tms_utime <= tick / 10 + 2,
           "times: the processor time used busy");
-    check(after.tms_stime == 0 && after.tms_cutime == 0 && after.tms_cstime == 0, "times: no system or children's time kept");
+    /* tms_cutime is what the children waited for used (J122): this
+     * program has waited for some by now, so only its sign is known. */
+    check(after.tms_stime == 0 && after.tms_cutime >= 0 && after.tms_cstime == 0, "times: no system time kept, children's time not negative");
     check(times(NULL) >= end, "times(NULL)");
 
     check(strcmp(nl_langinfo(CRNCYSTR), "-") == 0 && strcmp(nl_langinfo(YESEXPR), "^[yY]") == 0 &&
@@ -1427,6 +1703,16 @@ static void for_python(void)
     check(linkat(AT_FDCWD, "clibpylink", AT_FDCWD, "clibpysame", 0) == 0 && lstat("clibpysame", &found) == 0 && S_ISLNK(found.st_mode),
           "linkat with no flags: the link itself");
     check(symlink("clibpynowhere", "clibpydangling") == 0, "a link to nothing");
+    {
+        char target[64];
+        ssize_t n = readlink("clibpydangling", target, sizeof target);
+        check(n == 13 && memcmp(target, "clibpynowhere", 13) == 0, "readlink of a link to nothing: what it names");
+        errno = 0;
+        check(readlink("clibpy", target, sizeof target) == -1 && errno == EINVAL, "readlink of a file: EINVAL");
+        errno = 0;
+        check(readlink("clibpynothere", target, sizeof target) == -1 && errno == ENOENT,
+              "readlink of nothing: ENOENT (k264-1: it said EINVAL)");
+    }
     errno = 0;
     check(linkat(AT_FDCWD, "clibpydangling", AT_FDCWD, "clibpyx", AT_SYMLINK_FOLLOW) == -1 && errno == ENOENT,
           "linkat AT_SYMLINK_FOLLOW of a link to nothing: ENOENT");
@@ -1475,6 +1761,262 @@ static void for_python(void)
     if (back >= 0)
         close(back);
     unlink("clibpyfd");
+}
+
+/* spawn-stdin-1: a new program's standard descriptors given files, as
+ * Python's subprocess gives them (stdin=DEVNULL, stdin= a file, stdout=
+ * a file, the standard descriptors remapped - k264-1's journal found
+ * each failing with EIO). The child is this program again, as
+ * `clib stdio-child`: it reads its standard input to the end, writes
+ * "in[N]:" and what it read to standard output and "e" to standard
+ * error (stdio_child below). */
+static int stdio_child(void)
+{
+    char got[256];
+    size_t length = 0;
+    for (;;) {
+        ssize_t n = read(0, got + length, sizeof got - length);
+        if (n <= 0)
+            break;
+        length += (size_t)n;
+        if (length == sizeof got)
+            break;
+    }
+    char line[300];
+    int head = snprintf(line, sizeof line, "in[%zu]:", length);
+    memcpy(line + head, got, length);
+    /* "e" whatever became of the line: a start with standard output
+     * the wrong way round (spawn_standard_files' 7) says it so. */
+    int wrote = write(1, line, (size_t)head + length) == (ssize_t)((size_t)head + length);
+    return write(2, "e", 1) != 1 ? 3 : wrote ? 0 : 2;
+}
+
+/* Starts `clib stdio-child` with `actions`: posix_spawn's answer, and
+ * the child's exit status in *status (-1 if it did not start). Its
+ * standard output, if `output` is a pipe's write end given in the
+ * actions, is read from `reading` into `got` (at most `room` - 1 bytes,
+ * ended by a 0) after this program's copy of the write end is closed. */
+static int spawn_stdio_child(const char *self, posix_spawn_file_actions_t *actions, int *status, int output, int reading,
+                             char *got, size_t room)
+{
+    char *argv[] = {(char *)self, "stdio-child", NULL};
+    pid_t child = -1;
+    *status = -1;
+    int error = posix_spawn(&child, self, actions, NULL, argv, environ);
+    if (output >= 0)
+        close(output);
+    if (reading >= 0) {
+        size_t length = 0;
+        ssize_t n;
+        while (error == 0 && length + 1 < room && (n = read(reading, got + length, room - 1 - length)) > 0)
+            length += (size_t)n;
+        got[length] = '\0';
+        close(reading);
+    }
+    if (error == 0 && waitpid(child, status, 0) != child)
+        *status = -1;
+    if (error != 0)
+        printf("clib: posix_spawn of stdio-child: error %d (%s)\n", error, strerror(error));
+    return error;
+}
+
+/* The whole of a small file, ended by a 0; "" if it cannot be read. */
+static void file_text(const char *path, char *text, size_t room)
+{
+    text[0] = '\0';
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return;
+    ssize_t n = read(fd, text, room - 1);
+    text[n > 0 ? n : 0] = '\0';
+    close(fd);
+}
+
+/* posix_spawn_file_actions_init, and the child's standard error
+ * /dev/null (`quiet`) unless an action after says otherwise: its "e"
+ * not on the screen, among the boot's lines. */
+static void quiet_actions(posix_spawn_file_actions_t *actions, int quiet)
+{
+    posix_spawn_file_actions_init(actions);
+    if (quiet >= 0)
+        posix_spawn_file_actions_adddup2(actions, quiet, 2);
+}
+
+static void spawn_standard_files(void)
+{
+    enum { CHECKS = 29 };
+    if (!may_start_programs()) {
+        skip(CHECKS, "standard descriptors given files", "this program may not start programs");
+        return;
+    }
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (named <= 0) {
+        skip(CHECKS, "standard descriptors given files", "no /proc/self/exe");
+        return;
+    }
+    self[named] = '\0';
+    int input = open("/tmp/clib-stdin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(input >= 0 && write(input, "from a file\n", 12) == 12 && close(input) == 0, "a file to be standard input");
+    char got[300];
+    int status, error, out[2];
+    int quiet = open("/dev/null", O_WRONLY);
+    posix_spawn_file_actions_t actions;
+
+    /* 1. A file opened here, dup2'd onto 0 (subprocess's stdin= a file);
+     * standard output a pipe. The file in /tmp opened to read, the same
+     * opened to read and write (tempfile.TemporaryFile's "w+b", which
+     * test_subprocess gives as stdin=), then one on the disk (the
+     * current directory, as for_python's). */
+    input = open("clibstdin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(input >= 0 && write(input, "from a file\n", 12) == 12 && close(input) == 0, "a file on the disk to be standard input");
+    const struct {
+        const char *path;
+        int flags;
+        const char *what;
+    } files[] = {
+        {"/tmp/clib-stdin", O_RDONLY, "a file of /tmp opened O_RDONLY"},
+        {"/tmp/clib-stdin", O_RDWR, "a file of /tmp opened O_RDWR"},
+        {"clibstdin", O_RDONLY, "a file on the disk opened O_RDONLY"},
+        {"clibstdin", O_RDWR, "a file on the disk opened O_RDWR"},
+    };
+    char what[160];
+    for (size_t n = 0; n < sizeof files / sizeof files[0]; n++) {
+        input = open(files[n].path, files[n].flags | O_CLOEXEC);
+        check(input >= 0 && pipe(out) == 0, "a file to read and a pipe for the child's output");
+        quiet_actions(&actions, quiet);
+        posix_spawn_file_actions_adddup2(&actions, input, 0);
+        posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+        error = spawn_stdio_child(self, &actions, &status, out[1], out[0], got, sizeof got);
+        posix_spawn_file_actions_destroy(&actions);
+        close(input);
+        snprintf(what, sizeof what, "%s, dup2'd onto standard input: posix_spawn says 0 and the child reads it", files[n].what);
+        check(error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && strcmp(got, "in[12]:from a file\n") == 0, what);
+    }
+    unlink("clibstdin");
+
+    /* 2. The same file, read part way here first: the child reads on
+     * from where the descriptor had got to, as Unix's shared offset. */
+    input = open("/tmp/clib-stdin", O_RDWR);
+    char five[5];
+    check(input >= 0 && read(input, five, 5) == 5 && pipe(out) == 0, "the file read 5 bytes in");
+    quiet_actions(&actions, quiet);
+    posix_spawn_file_actions_adddup2(&actions, input, 0);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    error = spawn_stdio_child(self, &actions, &status, out[1], out[0], got, sizeof got);
+    posix_spawn_file_actions_destroy(&actions);
+    close(input);
+    check(error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && strcmp(got, "in[7]:a file\n") == 0,
+          "a file read part way: the child reads the rest");
+
+    /* 3. /dev/null dup2'd onto 0: opened O_RDONLY, and O_RDWR as
+     * subprocess's stdin=DEVNULL opens it. The child reads nothing. */
+    for (int writes = 0; writes <= 1; writes++) {
+        input = open("/dev/null", writes ? O_RDWR : O_RDONLY);
+        check(input >= 0 && pipe(out) == 0, "/dev/null opened");
+        quiet_actions(&actions, quiet);
+        posix_spawn_file_actions_adddup2(&actions, input, 0);
+        posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+        error = spawn_stdio_child(self, &actions, &status, out[1], out[0], got, sizeof got);
+        posix_spawn_file_actions_destroy(&actions);
+        close(input);
+        check(error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && strcmp(got, "in[0]:") == 0,
+              writes ? "/dev/null opened O_RDWR, dup2'd onto standard input: the child reads end of file"
+                     : "/dev/null opened O_RDONLY, dup2'd onto standard input: the child reads end of file");
+    }
+
+    /* 4. /dev/null by posix_spawn_file_actions_addopen onto 0. */
+    check(pipe(out) == 0, "a pipe for the child's output");
+    quiet_actions(&actions, quiet);
+    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDWR, 0);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    error = spawn_stdio_child(self, &actions, &status, out[1], out[0], got, sizeof got);
+    posix_spawn_file_actions_destroy(&actions);
+    check(error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && strcmp(got, "in[0]:") == 0,
+          "/dev/null opened onto standard input by an action: end of file");
+
+    /* 5. Standard output and error to files (stdout= and stderr= a
+     * file; two files, as two streams to one file need not keep the
+     * order the child wrote in), standard input a file. */
+    input = open("/tmp/clib-stdin", O_RDONLY);
+    int output = open("/tmp/clib-stdout", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int errors = open("/tmp/clib-stderr", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(input >= 0 && output >= 0 && errors >= 0, "a file to read and two to write");
+    quiet_actions(&actions, quiet);
+    posix_spawn_file_actions_adddup2(&actions, input, 0);
+    posix_spawn_file_actions_adddup2(&actions, output, 1);
+    posix_spawn_file_actions_adddup2(&actions, errors, 2);
+    error = spawn_stdio_child(self, &actions, &status, -1, -1, got, sizeof got);
+    posix_spawn_file_actions_destroy(&actions);
+    close(input);
+    close(output);
+    close(errors);
+    file_text("/tmp/clib-stdout", got, sizeof got);
+    check(error == 0, "posix_spawn with files as standard input, output and error: 0");
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0 && strcmp(got, "in[12]:from a file\n") == 0,
+          "the child wrote its standard output to a file");
+    file_text("/tmp/clib-stderr", got, sizeof got);
+    check(strcmp(got, "e") == 0, "and its standard error to another");
+
+    /* 6. Standard input and output swapped by the actions (subprocess's
+     * remapped descriptors, test_swap_fds: files opened to read and
+     * write): the file to read dup2'd onto 1, the file to write onto 0,
+     * then 0 and 1 swapped through 9. */
+    input = open("/tmp/clib-stdin", O_RDWR);
+    output = open("/tmp/clib-stdout", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(input >= 0 && output >= 0 && pipe(out) == 0, "the files again, and a pipe for standard error");
+    quiet_actions(&actions, quiet);
+    posix_spawn_file_actions_adddup2(&actions, input, 1);
+    posix_spawn_file_actions_adddup2(&actions, output, 0);
+    posix_spawn_file_actions_adddup2(&actions, 0, 9);
+    posix_spawn_file_actions_adddup2(&actions, 1, 0);
+    posix_spawn_file_actions_adddup2(&actions, 9, 1);
+    posix_spawn_file_actions_addclose(&actions, 9);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 2);
+    error = spawn_stdio_child(self, &actions, &status, out[1], out[0], got, sizeof got);
+    posix_spawn_file_actions_destroy(&actions);
+    close(input);
+    close(output);
+    check(error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && strcmp(got, "e") == 0,
+          "standard input and output swapped: started, its standard error the pipe");
+    file_text("/tmp/clib-stdout", got, sizeof got);
+    check(strcmp(got, "in[12]:from a file\n") == 0, "standard input and output swapped: read the one, wrote the other");
+
+    /* 7. Descriptors the wrong way round - a pipe's write end as
+     * standard input, a file opened only to read as standard output:
+     * Unix starts the child, whose read or write there fails. Here it
+     * starts too, without them (it reads end of file), where the
+     * request init could not carry out said EIO. */
+    int in[2];
+    input = open("/tmp/clib-stdin", O_RDONLY);
+    check(input >= 0 && pipe(in) == 0 && pipe(out) == 0, "a pipe and a file opened to read");
+    quiet_actions(&actions, quiet);
+    posix_spawn_file_actions_adddup2(&actions, in[1], 0);
+    posix_spawn_file_actions_adddup2(&actions, input, 1);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 2);
+    error = spawn_stdio_child(self, &actions, &status, out[1], out[0], got, sizeof got);
+    posix_spawn_file_actions_destroy(&actions);
+    close(input);
+    close(in[0]);
+    close(in[1]);
+    check(error == 0 && WIFEXITED(status) && strcmp(got, "e") == 0,
+          "a write end as standard input, a read-only file as standard output: started");
+
+    /* 8. Unchanged: a pipe as standard input (as before). */
+    check(pipe(in) == 0 && write(in[1], "piped", 5) == 5 && close(in[1]) == 0 && pipe(out) == 0, "a pipe to read");
+    quiet_actions(&actions, quiet);
+    posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    error = spawn_stdio_child(self, &actions, &status, out[1], out[0], got, sizeof got);
+    posix_spawn_file_actions_destroy(&actions);
+    close(in[0]);
+    check(error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && strcmp(got, "in[5]:piped") == 0,
+          "a pipe as standard input, as before");
+    unlink("/tmp/clib-stdin");
+    unlink("/tmp/clib-stdout");
+    unlink("/tmp/clib-stderr");
+    if (quiet >= 0)
+        close(quiet);
 }
 
 static void for_rust_std(void)
@@ -1526,8 +2068,8 @@ static void for_rust_std(void)
     int waited = pthread_cond_timedwait(&cond, &mutex, &deadline);
     pthread_mutex_unlock(&mutex);
     clock_gettime(CLOCK_MONOTONIC, &after);
-    long took = (after.tv_sec - now.tv_sec) * 1000000000L + (after.tv_nsec - now.tv_nsec);
-    check(waited == ETIMEDOUT && took >= 30000000L && took < 5000000000L, "its timed wait ends at a monotonic deadline");
+    long long took = (after.tv_sec - now.tv_sec) * 1000000000LL + (after.tv_nsec - now.tv_nsec);
+    check(waited == ETIMEDOUT && took >= 30000000LL && took < 5000000000LL, "its timed wait ends at a monotonic deadline");
     pthread_cond_destroy(&cond);
     pthread_condattr_destroy(&attr);
 
@@ -1537,6 +2079,9 @@ static void for_rust_std(void)
     errno = 0;
     check(setgroups(1, &group) == -1 && errno == EPERM, "setgroups: any group refused (EPERM)");
     check(sysconf(_SC_HOST_NAME_MAX) == 64, "sysconf _SC_HOST_NAME_MAX");
+    check(sysconf(_SC_TTY_NAME_MAX) == TTY_NAME_MAX && TTY_NAME_MAX > (long)sizeof "/dev/tty",
+          "sysconf _SC_TTY_NAME_MAX: room for ttyname_r's name");
+    check(sysconf(_SC_IOV_MAX) == IOV_MAX, "sysconf _SC_IOV_MAX: sys/uio.h's IOV_MAX");
 
     /* Socket options: what getsockopt says, and TCP_NODELAY - if this
      * program may make sockets at all. */
@@ -1581,6 +2126,64 @@ static void for_rust_std(void)
     check(posix_spawnattr_setpgroup(&spawn, 0) == 0 && posix_spawnattr_getpgroup(&spawn, &group_got) == 0 && group_got == 0,
           "posix_spawnattr_setpgroup");
     posix_spawnattr_destroy(&spawn);
+
+    /* The scheduling attributes (spawn-sched-1). */
+    posix_spawnattr_t sched;
+    int policy_got = -1;
+    struct sched_param param = {50}, param_got = {-1};
+    check(posix_spawnattr_init(&sched) == 0 && posix_spawnattr_getschedpolicy(&sched, &policy_got) == 0 &&
+              policy_got == SCHED_OTHER && posix_spawnattr_getschedparam(&sched, &param_got) == 0 &&
+              param_got.sched_priority == 0,
+          "posix_spawnattr: SCHED_OTHER, 0 at first");
+    check(posix_spawnattr_setschedpolicy(&sched, SCHED_RR) == 0 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+              posix_spawnattr_getschedpolicy(&sched, &policy_got) == 0 && policy_got == SCHED_RR &&
+              posix_spawnattr_getschedparam(&sched, &param_got) == 0 && param_got.sched_priority == 50,
+          "posix_spawnattr: SCHED_RR and 50 kept");
+    check(posix_spawnattr_setschedpolicy(&sched, 9) == EINVAL && posix_spawnattr_getschedpolicy(&sched, &policy_got) == 0 &&
+              policy_got == SCHED_RR,
+          "posix_spawnattr_setschedpolicy refuses policy 9, keeping SCHED_RR");
+    /* spawn-sched-2: nowhere to write is EINVAL, as getschedparam's. */
+    check(posix_spawnattr_getschedpolicy(&sched, NULL) == EINVAL && posix_spawnattr_getschedparam(&sched, NULL) == EINVAL,
+          "posix_spawnattr_getschedpolicy and -getschedparam: NULL is EINVAL");
+    check(posix_spawnattr_setflags(&sched, POSIX_SPAWN_SETSCHEDULER | POSIX_SPAWN_SETSCHEDPARAM) == 0,
+          "posix_spawnattr_setflags takes the scheduling flags");
+    if (may_start_programs()) {
+        char *arguments[] = {"sh", "-c", "true", NULL};
+        pid_t child = -1;
+        int status = -1;
+        /* Real time is above an ordinary program's ceiling: refused
+         * before anything starts. */
+        check(posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == EPERM, "posix_spawn with SCHED_RR 50: EPERM");
+        param.sched_priority = 5;
+        check(posix_spawnattr_setschedpolicy(&sched, SCHED_OTHER) == 0 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+                  posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == EINVAL,
+              "posix_spawn with SCHED_OTHER 5: EINVAL");
+        /* SETSCHEDPARAM alone: this program's policy, SCHED_OTHER, which takes 0 only. */
+        param.sched_priority = 50;
+        check(posix_spawnattr_setflags(&sched, POSIX_SPAWN_SETSCHEDPARAM) == 0 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+                  posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == EINVAL,
+              "posix_spawn with SETSCHEDPARAM 50 from a SCHED_OTHER program: EINVAL");
+        /* spawn-sched-2: SETSCHEDPARAM 0 alone from a niced SCHED_OTHER
+         * program - the child keeps the nice, as on Linux (glibc's child
+         * calls sched_setparam, which leaves a SCHED_OTHER nice as it is).
+         * Here that is the stopped start: given 5 before its first
+         * instruction. The child's priority is read on its handle before
+         * it is waited for (an ended process keeps it). */
+        param.sched_priority = 0;
+        child = -1;
+        errno = 0;
+        check(nice(5) == 5 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+                  posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == 0 && getpriority(PRIO_PROCESS, child) == 5 &&
+                  errno == 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "posix_spawn with SETSCHEDPARAM 0 from a program at nice 5: the child at 5, and it ran");
+        check(setpriority(PRIO_PROCESS, 0, 0) == 0 && getpriority(PRIO_PROCESS, 0) == 0, "posix_spawn checks: back to nice 0");
+        param.sched_priority = 0;
+        check(posix_spawnattr_setflags(&sched, POSIX_SPAWN_SETSCHEDULER) == 0 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+                  posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == 0 && waitpid(child, &status, 0) == child &&
+                  WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "posix_spawn with SCHED_OTHER 0: started, and it ran");
+    }
+    posix_spawnattr_destroy(&sched);
 }
 
 static void zones(void)
@@ -1663,6 +2266,11 @@ static void for_llvm(void)
     /* A directory made, gone into, a file made and cut, read back,
      * listed, and all of it removed. */
     check(mkdir("clibtmp", 0755) == 0, "mkdir");
+    check(mkdir("clibtmp", 0755) == -1 && errno == EEXIST, "mkdir of one there: EEXIST");
+    /* The root is there too (office-wg-1: it was EINVAL, and WordGrinder,
+     * making its settings' directories from the root on, gave up). */
+    check(mkdir("/", 0755) == -1 && errno == EEXIST, "mkdir of the root: EEXIST");
+    check(mkdir("clibtmp/..", 0755) == -1 && errno == EEXIST, "mkdir of the root by another name: EEXIST");
     char where[64] = "";
     check(chdir("clibtmp") == 0 && getcwd(where, sizeof where) && strcmp(where, "/clibtmp") == 0, "chdir, and getcwd after it");
     FILE *made = fopen("note", "w");
@@ -1729,7 +2337,26 @@ static void for_llvm(void)
     int waited = caught == 0;
     sigprocmask(SIG_UNBLOCK, &block, NULL);
     check(waited && caught == SIGUSR1, "a blocked signal waits until it is unblocked");
-    check(raise(SIGCHLD) == 0 && kill(getpid() + 1000, SIGTERM) == -1 && errno == EPERM, "the defaults, and kill");
+    check(raise(SIGCHLD) == 0 && kill(getpid() + 1000, SIGTERM) == -1 && errno == ESRCH, "the defaults, and kill");
+    /* killpg (k261-macros-1): each process is a group of its own, so
+     * the caller's group is the caller; negative groups are EINVAL. */
+    check(killpg(-1, SIGUSR1) == -1 && errno == EINVAL, "killpg of a negative group: EINVAL");
+    check(killpg(0, 0) == 0 && killpg(getpid(), 0) == 0 && kill(-getpid(), 0) == 0,
+          "killpg 0 and killpg/kill -own number: the caller's own group is there");
+    check(killpg(getpid() + 1000, SIGTERM) == -1 && errno == ESRCH && kill(-(getpid() + 1000), 0) == -1 &&
+              errno == ESRCH && kill(INT_MIN, 0) == -1 && errno == ESRCH,
+          "killpg and kill of a group that is no process's: ESRCH");
+    check(killpg(0, NSIG) == -1 && errno == EINVAL, "killpg of a signal that is none: EINVAL");
+    {
+        sigset_t pending;
+        caught = 0;
+        sigprocmask(SIG_BLOCK, &block, NULL);
+        int sent = killpg(getpid(), SIGUSR1) == 0;
+        sigemptyset(&pending);
+        int waiting = sigpending(&pending) == 0 && sigismember(&pending, SIGUSR1) && caught == 0;
+        sigprocmask(SIG_UNBLOCK, &block, NULL);
+        check(sent && waiting && caught == SIGUSR1, "killpg of its own group: the signal reaches the caller");
+    }
     check(strcmp(strsignal(SIGSEGV), "bad memory access") == 0, "strsignal");
 
     /* pthreads (threads.c, beside the threads test, checks them with
@@ -1823,11 +2450,35 @@ static void attributes(void)
     check(listxattr("clibattr", NULL, 0) == (ssize_t)sizeof listed, "listxattr with size 0: how many bytes");
     check(flistxattr(file, names, sizeof names) == (ssize_t)sizeof listed && memcmp(names, listed, sizeof listed) == 0,
           "flistxattr: every name, each ending in a zero byte");
-    static char big[5000];
+    /* One byte past XATTR_SIZE_MAX - what one request to the file
+     * service carries (8 KiB since taajfs-attrs-2; 4079 before, when this
+     * was 5000 bytes, which now fit). */
+    static char big[XATTR_SIZE_MAX + 1];
     errno = 0;
     check(setxattr("clibattr", "user.big", big, sizeof big, 0) == -1 && errno == E2BIG, "a value past XATTR_SIZE_MAX: E2BIG");
+    /* A file's attributes hold 69424 bytes in all (TaajFS version 24, and
+     * /tmp the same; taajfs-attrs-2): values of XATTR_SIZE_MAX (8192) fill
+     * them at the ninth, which is refused. Before version 24 one block of
+     * 4 KiB held them all, and a value of 4070 was enough; with
+     * XATTR_SIZE_MAX 8192 that one is taken (live-links-1's refresh: this
+     * check and the removal's below failed in boot64-test). Each given is
+     * taken away again. */
+    char bigname[16];
+    int given = 0;
     errno = 0;
-    check(setxattr("clibattr", "user.big", big, 4070, 0) == -1 && errno == ENOSPC, "more than a file's attributes hold: ENOSPC");
+    while (given < 12) {
+        snprintf(bigname, sizeof bigname, "user.big%d", given);
+        if (setxattr("clibattr", bigname, big, XATTR_SIZE_MAX, 0) != 0)
+            break;
+        given++;
+    }
+    check(given >= 8 && given < 12 && errno == ENOSPC, "more than a file's attributes hold: ENOSPC");
+    int taken = 0;
+    for (int i = 0; i < given; i++) {
+        snprintf(bigname, sizeof bigname, "user.big%d", i);
+        taken += removexattr("clibattr", bigname) == 0;
+    }
+    check(taken == given, "the values that filled them taken away again");
     check(symlink("clibattr", "clibattrlink") == 0, "a symbolic link to it");
     check(getxattr("clibattrlink", "user.n", value, sizeof value) == 5, "getxattr through a symbolic link");
     errno = 0;
@@ -1876,14 +2527,153 @@ static void unlinking_links(void)
 static int masks_exec_child(void);
 static int masks_report(void);
 
+static volatile sig_atomic_t pipes_caught;
+static void count_pipe(int signal)
+{
+    (void)signal;
+    pipes_caught++;
+}
+
+static void *ignore_pipe_later(void *unused)
+{
+    (void)unused;
+    usleep(100000);
+    signal(SIGPIPE, SIG_IGN);
+    return NULL;
+}
+
+static int eintr_stdin_child(void);
+
 static int job_child(const char *what)
 {
+    /* eintr-1: "nap" says 'r' and ends 600 ms later; "eintr-stdin"
+     * reads its standard input until a signal interrupts it. */
+    if (strcmp(what, "nap") == 0) {
+        write(1, "r", 1);
+        struct timespec nap = {0, 600000000L};
+        while (nanosleep(&nap, &nap) != 0) {
+        }
+        return 0;
+    }
+    if (strcmp(what, "eintr-stdin") == 0)
+        return eintr_stdin_child();
     /* sigmask-thread-1's: "exit" says 'r' and ends; "exec-mask" execs
      * from a thread with SIGUSR2 blocked; "mask-report" is the program
      * that exec starts. */
     if (strcmp(what, "exit") == 0) {
         write(1, "r", 1);
         return 0;
+    }
+    /* k264-1: writes to its output once the reader is gone (it says 'r',
+     * then waits for 'g'). "pipe-ignore" ignores SIGPIPE: exit 0 if the
+     * write failed with EPIPE. "pipe-catch" catches it: 0 if the handler
+     * ran and then the write said EPIPE. "pipe-default": ended by it. */
+    /* "pipe-writev" (k264-1's review): SIGPIPE caught; a writev of 4 KiB
+     * and 1 MiB, whose reader takes the 4 KiB and goes - the writev says
+     * the 4096 and what of the second buffer the stream took (k264-3),
+     * with no SIGPIPE (Linux's partial write); the next write meets the
+     * closed reader: the handler once, and EPIPE. Exit 0 if so. */
+    /* "pipe-late-ignore" (k264-1's review): SIGPIPE at its default while
+     * a write of 1 MiB waits for room; another thread ignores it 100 ms
+     * in; the reader goes at 500 ms. The write says what went before
+     * the reader did (k264-3: it said EPIPE, as if nothing had); the
+     * next write meets the gone reader, and what SIGPIPE does is read
+     * then: EPIPE, and the program goes on. Exit 0. */
+    if (strcmp(what, "pipe-late-ignore") == 0) {
+        static char big[1 << 20];
+        pthread_t later;
+        write(1, "r", 1);
+        if (pthread_create(&later, NULL, ignore_pipe_later, NULL) != 0)
+            return 6;
+        errno = 0;
+        ssize_t went = write(1, big, sizeof big);
+        pthread_join(later, NULL);
+        if (went <= 0 || went >= (ssize_t)sizeof big)
+            return 7;
+        errno = 0;
+        return write(1, big, 1) == -1 && errno == EPIPE ? 0 : 10;
+    }
+    /* "pipe-part" (k264-3): SIGPIPE caught; one write of 1 MiB whose
+     * reader takes 4 KiB and goes. It says how many bytes went - at
+     * least the 4 KiB, not all - with no SIGPIPE, as a writev's later
+     * buffer (Linux's partial write; it said -1, EPIPE); the next write
+     * meets the closed reader: the handler once, and EPIPE. Exit 0. */
+    if (strcmp(what, "pipe-part") == 0) {
+        static char big[1 << 20];
+        memset(big, 'p', sizeof big);
+        signal(SIGPIPE, count_pipe);
+        write(1, "r", 1);
+        ssize_t went = write(1, big, sizeof big);
+        if (went < 4096 || went >= (ssize_t)sizeof big || pipes_caught != 0)
+            return 11;
+        errno = 0;
+        return write(1, "x", 1) == -1 && errno == EPIPE && pipes_caught == 1 ? 0 : 12;
+    }
+    /* "socket-own" (k264-3): a connection on 127.0.0.1 of its own, shut
+     * for writing, sent on with SIGPIPE at its default: it must end by
+     * SIGPIPE, as a pipe's writer does (exit 13 if the send came back;
+     * 14 if it may make no sockets - the parent then says so). */
+    if (strcmp(what, "socket-own") == 0) {
+        struct sockaddr_in here;
+        memset(&here, 0, sizeof here);
+        here.sin_family = AF_INET;
+        here.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof here;
+        int l = socket(AF_INET, SOCK_STREAM, 0);
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        int a = -1;
+        if (l >= 0 && c >= 0 && bind(l, (struct sockaddr *)&here, sizeof here) == 0 && listen(l, 1) == 0
+            && getsockname(l, (struct sockaddr *)&here, &length) == 0 && connect(c, (struct sockaddr *)&here, sizeof here) == 0)
+            a = accept(l, NULL, NULL);
+        write(1, "r", 1);
+        if (a < 0 || shutdown(c, SHUT_WR) != 0)
+            return 14;
+        send(c, "x", 1, 0);
+        return 13;
+    }
+    /* "pipe-own" (k264-2): a pipe() of its own, its read end
+     * closed, written to with SIGPIPE at its default: it must end by
+     * SIGPIPE there (exit 8 if the write came back). */
+    if (strcmp(what, "pipe-own") == 0) {
+        int own[2];
+        if (pipe(own) != 0)
+            return 9;
+        close(own[0]);
+        write(1, "r", 1);
+        write(own[1], "x", 1);
+        return 8;
+    }
+    if (strcmp(what, "pipe-writev") == 0) {
+        static char small[4096], big[1 << 20];
+        memset(small, 's', sizeof small);
+        signal(SIGPIPE, count_pipe);
+        write(1, "r", 1);
+        struct iovec two[2] = {{small, sizeof small}, {big, sizeof big}};
+        ssize_t went = writev(1, two, 2);
+        /* At least the first buffer; and of the second what the stream
+         * took before the reader went (k264-3: it was all of the second
+         * or none of it, so exactly 4096 here), never all. */
+        if (went < (ssize_t)sizeof small || went >= (ssize_t)(sizeof small + sizeof big) || pipes_caught != 0)
+            return 4;
+        errno = 0;
+        if (write(1, "x", 1) != -1 || errno != EPIPE || pipes_caught != 1)
+            return 5;
+        return 0;
+    }
+    if (strncmp(what, "pipe-", 5) == 0) {
+        if (strcmp(what, "pipe-ignore") == 0)
+            signal(SIGPIPE, SIG_IGN);
+        if (strcmp(what, "pipe-catch") == 0)
+            signal(SIGPIPE, count_pipe);
+        write(1, "r", 1);
+        char go = 0;
+        while (read(0, &go, 1) != 1) {
+        }
+        errno = 0;
+        ssize_t wrote = write(1, "x", 1);
+        if (wrote == -1 && errno == EPIPE)
+            return strcmp(what, "pipe-catch") == 0 && pipes_caught != 1 ? 3 : 0;
+        return wrote == 1 ? 1 : 2;
     }
     if (strcmp(what, "exec-mask") == 0)
         return masks_exec_child();
@@ -1966,6 +2756,201 @@ static pid_t poll_change(pid_t child, int *status, int news)
     return 0;
 }
 
+/* k264-1: a write to an output whose reader has gone. SIGPIPE's default
+ * ends the writer (as SIGPIPE); ignored, the write fails with EPIPE and
+ * the program goes on; caught, its handler runs and the write fails with
+ * EPIPE. (It ended the writer whatever it had asked: CPython, which
+ * ignores SIGPIPE, could not say BrokenPipeError.) */
+static void broken_pipes(void)
+{
+    const char *modes[] = {"pipe-default", "pipe-ignore", "pipe-catch", "pipe-writev", "pipe-late-ignore", "pipe-part"};
+    for (int i = 0; i < 6; i++) {
+        /* Started here, not by start_job_child: every descriptor from 3
+         * up closed in the child, or it would hold the pipe's read end
+         * itself (it inherits what is not close-on-exec), and its write
+         * would find a reader. */
+        char self[PATH_MAX];
+        ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+        int out[2], in[2], status = 0;
+        if (named <= 0 || pipe(out) != 0 || pipe(in) != 0) {
+            check(0, "a child to write to a pipe nobody reads");
+            continue;
+        }
+        self[named] = '\0';
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+        posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+        posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+        char *argv[] = {self, "job-child", (char *)modes[i], NULL};
+        pid_t child = -1;
+        int error = posix_spawn(&child, self, &actions, NULL, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+        close(out[1]);
+        close(in[0]);
+        char ready = 0;
+        if (error != 0 || read(out[0], &ready, 1) != 1 || ready != 'r') {
+            check(0, "a child to write to a pipe nobody reads");
+            close(out[0]);
+            close(in[1]);
+            continue;
+        }
+        if (i == 3 || i == 5) {
+            /* The writev's first buffer, all of it - or the first 4 KiB
+             * of the one write; then gone. */
+            static char taken[4096];
+            size_t have = 0;
+            while (have < sizeof taken) {
+                ssize_t n = read(out[0], taken + have, sizeof taken - have);
+                if (n <= 0)
+                    break;
+                have += (size_t)n;
+            }
+        }
+        if (i == 4)
+            usleep(500000); /* the child's write waits; it ignores SIGPIPE at 100 ms */
+        close(out[0]);
+        /* Some children (the writev, the late ignore, the part written)
+         * never wait for "g": they end as soon as the reader goes, and
+         * then this write has no reader. Since every stream sends
+         * SIGPIPE (k264-2), at its default that ended this program, with
+         * -1002 and none of the checks after it said (m4-all-1's first
+         * test64: intremap64's bridge boot). Ignored here only, around
+         * the write: an ignored signal is inherited by what is spawned,
+         * and the children's own SIGPIPE is what they check. */
+        struct sigaction ignore_pipe = {0}, old_pipe;
+        ignore_pipe.sa_handler = SIG_IGN;
+        sigaction(SIGPIPE, &ignore_pipe, &old_pipe);
+        write(in[1], "g", 1);
+        sigaction(SIGPIPE, &old_pipe, NULL);
+        close(in[1]);
+        pid_t got = waitpid(child, &status, 0);
+        if (i == 0)
+            check(got == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE,
+                  "a write nobody reads, SIGPIPE at its default: the writer ends by SIGPIPE");
+        else if (i == 1)
+            check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "a write nobody reads, SIGPIPE ignored: EPIPE, and the writer goes on");
+        else if (i == 2)
+            check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "a write nobody reads, SIGPIPE caught: the handler, then EPIPE");
+        else if (i == 4)
+            check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "SIGPIPE ignored while a write waits for room: the count when the reader goes, then EPIPE, not the end");
+        else if (i == 5)
+            check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "one write whose reader goes after 4 KiB: what went, no SIGPIPE; the next write SIGPIPE and EPIPE");
+        else
+            check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "a writev whose reader goes after its first buffer: what went, no SIGPIPE; the next write SIGPIPE and EPIPE");
+    }
+}
+
+/* k264-2: the same rule for every stream, not only the standard
+ * output a program was given - a pipe() of its own, any descriptor
+ * dup'ed from its write end, and a socket whose connection is ended
+ * (send, sendto, write). It was EPIPE alone there, SIGPIPE never
+ * raised: a program that ignores nothing went on writing into nowhere,
+ * and MSG_NOSIGNAL meant nothing. */
+static void broken_pipe_ends(void)
+{
+    int output = -1, status = 0;
+    pid_t child = start_job_child("pipe-own", &output, NULL);
+    if (child > 0) {
+        check(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE,
+              "a write to a pipe() of its own nobody reads, SIGPIPE at its default: ended by SIGPIPE");
+        close(output);
+    }
+    /* k264-3: the same for a socket, at SIGPIPE's default - the one case
+     * the checks below cannot make in this program, which it would end. */
+    child = start_job_child("socket-own", &output, NULL);
+    if (child > 0) {
+        pid_t got = waitpid(child, &status, 0);
+        if (got == child && WIFEXITED(status) && WEXITSTATUS(status) == 14)
+            printf("clib: a socket's SIGPIPE at its default not checked: the child may make no sockets\n");
+        else
+            check(got == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE,
+                  "a send on a shut connection of its own, SIGPIPE at its default: ended by SIGPIPE");
+        close(output);
+    }
+    int ends[2];
+    check(pipe(ends) == 0, "a pipe whose reader goes");
+    close(ends[0]);
+    int copy = dup(ends[1]);
+    signal(SIGPIPE, SIG_IGN);
+    errno = 0;
+    check(write(ends[1], "x", 1) == -1 && errno == EPIPE, "SIGPIPE ignored: a pipe() nobody reads, EPIPE");
+    signal(SIGPIPE, count_pipe);
+    pipes_caught = 0;
+    errno = 0;
+    check(write(ends[1], "x", 1) == -1 && errno == EPIPE && pipes_caught == 1, "SIGPIPE caught: the handler once, then EPIPE");
+    errno = 0;
+    check(copy >= 0 && write(copy, "x", 1) == -1 && errno == EPIPE && pipes_caught == 2, "the same through a dup of the write end");
+    char two[2] = {'a', 'b'};
+    struct iovec parts[2] = {{two, 1}, {two + 1, 1}};
+    errno = 0;
+    check(writev(ends[1], parts, 2) == -1 && errno == EPIPE && pipes_caught == 3,
+          "a writev to it: -1, the handler once, EPIPE");
+    sigset_t pipe_only;
+    sigemptyset(&pipe_only);
+    sigaddset(&pipe_only, SIGPIPE);
+    sigprocmask(SIG_BLOCK, &pipe_only, NULL);
+    errno = 0;
+    sigset_t pending;
+    check(write(ends[1], "x", 1) == -1 && errno == EPIPE && pipes_caught == 3 && sigpending(&pending) == 0 &&
+              sigismember(&pending, SIGPIPE),
+          "SIGPIPE blocked: EPIPE, and SIGPIPE pending");
+    sigprocmask(SIG_UNBLOCK, &pipe_only, NULL);
+    check(pipes_caught == 4, "unblocked: its handler runs");
+    signal(SIGPIPE, SIG_DFL);
+    if (copy >= 0)
+        close(copy);
+    close(ends[1]);
+
+    /* Sockets: a connection this end has shut (shutdown SHUT_WR) - send
+     * after it is a broken pipe on Linux too - if this program may make
+     * sockets at all. */
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    if (l < 0)
+        return;
+    struct sockaddr_in here;
+    memset(&here, 0, sizeof here);
+    here.sin_family = AF_INET;
+    here.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof here;
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    int a = -1;
+    if (bind(l, (struct sockaddr *)&here, sizeof here) == 0 && listen(l, 1) == 0 &&
+        getsockname(l, (struct sockaddr *)&here, &length) == 0 && connect(c, (struct sockaddr *)&here, sizeof here) == 0)
+        a = accept(l, NULL, NULL);
+    check(a >= 0 && shutdown(c, SHUT_WR) == 0, "a connection on 127.0.0.1, shut for writing");
+    signal(SIGPIPE, count_pipe);
+    pipes_caught = 0;
+    errno = 0;
+    check(send(c, "x", 1, 0) == -1 && errno == EPIPE && pipes_caught == 1, "send on it, SIGPIPE caught: the handler, then EPIPE");
+    errno = 0;
+    check(send(c, "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE && pipes_caught == 1, "send with MSG_NOSIGNAL: EPIPE, no SIGPIPE");
+    errno = 0;
+    check(sendto(c, "x", 1, MSG_NOSIGNAL | MSG_DONTWAIT, NULL, 0) == -1 && errno == EPIPE && pipes_caught == 1,
+          "sendto with MSG_NOSIGNAL | MSG_DONTWAIT: the same");
+    struct msghdr message;
+    memset(&message, 0, sizeof message);
+    message.msg_iov = parts;
+    message.msg_iovlen = 2;
+    errno = 0;
+    check(sendmsg(c, &message, MSG_NOSIGNAL) == -1 && errno == EPIPE && pipes_caught == 1, "sendmsg with MSG_NOSIGNAL: the same");
+    errno = 0;
+    check(write(c, "x", 1) == -1 && errno == EPIPE && pipes_caught == 2, "write on it: the handler, then EPIPE");
+    signal(SIGPIPE, SIG_IGN);
+    errno = 0;
+    check(send(c, "x", 1, 0) == -1 && errno == EPIPE && pipes_caught == 2, "SIGPIPE ignored: send says EPIPE");
+    signal(SIGPIPE, SIG_DFL);
+    if (a >= 0)
+        close(a);
+    close(c);
+    close(l);
+}
+
 static void job_control(void)
 {
     alarm(60); /* a stop that is never reported must not hang the test */
@@ -1993,6 +2978,14 @@ static void job_control(void)
         check(kill(child, SIGCONT) == 0 && poll_change(child, &status, WCONTINUED) == child && WIFCONTINUED(status),
               "kill SIGCONT, then waitpid WNOHANG|WCONTINUED: the continue");
         check(waitpid(child, &status, WNOHANG | WUNTRACED | WCONTINUED) == 0, "asked again, 0: a continue is told once");
+        /* killpg of a child's number (k261-macros-1, then k45-tty-1): a
+         * child started without POSIX_SPAWN_SETPGROUP is in this
+         * program's group (POSIX), so no group has its number - ESRCH,
+         * and the child goes on running. (A group of its own, stopped
+         * and continued by killpg and kill(-group): ctty.c's `group`.) */
+        check(killpg(child, SIGSTOP) == -1 && errno == ESRCH && waitpid(child, &status, WNOHANG | WUNTRACED) == 0,
+              "killpg of a child's number: ESRCH, the child is in this program's group");
+        check(kill(-child, SIGCONT) == -1 && errno == ESRCH, "kill -child: ESRCH, no group of that number");
 
         check(kill(child, SIGSTOP) == 0 && waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status) &&
                   WSTOPSIG(status) == SIGSTOP && !WIFEXITED(status) && !WIFSIGNALED(status) && !WIFCONTINUED(status),
@@ -2059,6 +3052,1071 @@ static void job_control(void)
     check(!sigismember(&now, SIGSTOP) && !sigismember(&now, SIGKILL) && sigismember(&now, SIGTSTP),
           "sigprocmask blocks all but SIGKILL and SIGSTOP");
     sigprocmask(SIG_SETMASK, &old.sa_mask, NULL);
+    alarm(0);
+}
+
+/* SIGCHLD at a child's stop and continue, and SA_NOCLDSTOP (K45,
+ * k45-libc-1): sigaction passes the flag to the kernel (call 98), which
+ * sends the SIGCHLDs. Through sigaction and signal only - chldstop.c, in
+ * jobcheck64-test, checks the call itself. */
+static volatile sig_atomic_t stop_signals;
+
+static void on_stop_signal(int signal)
+{
+    (void)signal;
+    stop_signals++;
+}
+
+/* Waits up to two seconds for the count to pass `seen`; the count. */
+static int stop_signals_after(int seen)
+{
+    for (int i = 0; i < 200 && stop_signals <= seen; i++)
+        usleep(10000);
+    return stop_signals;
+}
+
+static void child_stop_signals(void)
+{
+    int output, status;
+    pid_t child = start_job_child("wait", &output, NULL);
+    if (child <= 0) {
+        skip(6, "SIGCHLD at stops (SA_NOCLDSTOP)", "this program may not start programs");
+        return;
+    }
+    alarm(60);
+    struct sigaction action = {0}, old, now;
+    action.sa_handler = on_stop_signal;
+    sigaction(SIGCHLD, &action, &old);
+    /* A SIGCHLD still on its way from job_control's last child would be
+     * counted as the first stop's (MaK-WSL's review): let it land, then
+     * count from 0. */
+    usleep(300000);
+    stop_signals = 0;
+
+    /* Each check counts from its own start, and lets the count settle
+     * after its stop and continue, so one that fails does not fail the
+     * next (a mutation of the flag showed it). */
+    kill(child, SIGSTOP);
+    waitpid(child, &status, WUNTRACED);
+    int after_stop = stop_signals_after(0);
+    kill(child, SIGCONT);
+    waitpid(child, &status, WCONTINUED);
+    check(after_stop == 1 && stop_signals_after(1) == 2, "SIGCHLD at a child's stop and at its continue");
+    usleep(300000);
+
+    action.sa_flags = SA_NOCLDSTOP;
+    int set = sigaction(SIGCHLD, &action, NULL) == 0 && sigaction(SIGCHLD, NULL, &now) == 0 &&
+              (now.sa_flags & SA_NOCLDSTOP);
+    check(set, "sigaction SA_NOCLDSTOP: kept, and given back");
+    /* The stop and the continue happen (waitpid sees them), unsignalled. */
+    int before = stop_signals;
+    int stopped = kill(child, SIGSTOP) == 0 && waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status);
+    usleep(300000);
+    int continued = kill(child, SIGCONT) == 0 && waitpid(child, &status, WCONTINUED) == child && WIFCONTINUED(status);
+    usleep(300000);
+    check(stopped && continued && stop_signals == before, "with SA_NOCLDSTOP, a stop and a continue send no SIGCHLD");
+
+    before = stop_signals;
+    check(signal(SIGCHLD, on_stop_signal) != SIG_ERR && kill(child, SIGSTOP) == 0 &&
+              waitpid(child, &status, WUNTRACED) == child && stop_signals_after(before) == before + 1,
+          "signal(SIGCHLD) after: a stop sends it again (no SA_NOCLDSTOP)");
+    kill(child, SIGCONT);
+    waitpid(child, &status, WCONTINUED);
+    usleep(300000); /* the continue's SIGCHLD, before the next count */
+
+    int before_end = stop_signals;
+    sigaction(SIGCHLD, &action, NULL); /* SA_NOCLDSTOP again: an end is still sent */
+    check(kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child && stop_signals_after(before_end) == before_end + 1,
+          "with SA_NOCLDSTOP, a child's end still sends SIGCHLD");
+
+    sigaction(SIGCHLD, &old, NULL);
+    check(sigaction(SIGCHLD, NULL, &now) == 0 && !(now.sa_flags & SA_NOCLDSTOP), "the old action back, without SA_NOCLDSTOP");
+    close(output);
+    alarm(0);
+}
+
+/* sigqueue-1 (M4): a signal's info - who sent it and how - and the
+ * real-time signals, each send queued. The kernel fills si_pid; libc
+ * hands the info to an SA_SIGINFO handler and to sigtimedwait. */
+#define INFOS_KEPT 80
+static volatile sig_atomic_t infos_seen;
+static volatile int info_signals[INFOS_KEPT], info_codes[INFOS_KEPT], info_pids[INFOS_KEPT], info_values[INFOS_KEPT],
+    info_statuses[INFOS_KEPT];
+/* The thread each ran on (signal_queues). */
+static pthread_t info_threads[INFOS_KEPT];
+
+static void on_info(int signal, siginfo_t *info, void *context)
+{
+    (void)context;
+    int n = infos_seen;
+    if (n < INFOS_KEPT) {
+        info_signals[n] = signal;
+        info_codes[n] = info->si_code;
+        info_pids[n] = info->si_pid;
+        info_values[n] = info->si_value.sival_int;
+        info_statuses[n] = info->si_status;
+        info_threads[n] = pthread_self();
+    }
+    infos_seen = n + 1;
+}
+
+/* Waits up to two seconds for `count` infos; how many came. */
+static int infos_after(int count)
+{
+    for (int i = 0; i < 200 && infos_seen < count; i++)
+        usleep(10000);
+    return infos_seen;
+}
+
+static union sigval int_value(int n)
+{
+    union sigval value;
+    value.sival_ptr = NULL;
+    value.sival_int = n;
+    return value;
+}
+
+static void *queue_later(void *unused)
+{
+    (void)unused;
+    usleep(100000);
+    sigqueue(getpid(), SIGRTMIN, int_value(77));
+    return NULL;
+}
+
+static void signal_infos(void)
+{
+    alarm(60);
+    struct sigaction action = {0}, old_usr1, old_rt, old_rt1;
+    action.sa_sigaction = on_info;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR1, &action, &old_usr1);
+    /* Each real-time handler blocks both while it runs, as POSIX's own
+     * tests of the order do: the lowest is delivered first, but one not
+     * blocked meanwhile is delivered on top of it - its handler then
+     * runs first (Linux too). */
+    sigaddset(&action.sa_mask, SIGRTMIN);
+    sigaddset(&action.sa_mask, SIGRTMIN + 1);
+    sigaction(SIGRTMIN, &action, &old_rt);
+    sigaction(SIGRTMIN + 1, &action, &old_rt1);
+    check(SIGRTMIN == 34 && SIGRTMAX == 63 && SIGRTMAX < NSIG, "SIGRTMIN 34 and SIGRTMAX 63, inside NSIG");
+
+    infos_seen = 0;
+    check(sigqueue(getpid(), SIGUSR1, int_value(4242)) == 0 && infos_after(1) == 1 && info_codes[0] == SI_QUEUE &&
+              info_values[0] == 4242 && info_pids[0] == getpid(),
+          "sigqueue to itself: SI_QUEUE, its value and its own pid");
+    infos_seen = 0;
+    check(kill(getpid(), SIGUSR1) == 0 && infos_after(1) == 1 && info_codes[0] == SI_USER && info_pids[0] == getpid(),
+          "kill: SI_USER and the sender's pid");
+    infos_seen = 0;
+    check(pthread_kill(pthread_self(), SIGUSR1) == 0 && infos_seen == 1 && info_codes[0] == SI_TKILL && info_pids[0] == getpid(),
+          "pthread_kill: SI_TKILL");
+    infos_seen = 0;
+    check(raise(SIGUSR1) == 0 && infos_seen == 1 && info_codes[0] == SI_TKILL, "raise: SI_TKILL");
+
+    /* Queued while blocked, every send its own delivery, in order. */
+    sigset_t rt, usr1, old;
+    sigemptyset(&rt);
+    sigaddset(&rt, SIGRTMIN);
+    sigaddset(&rt, SIGRTMIN + 1);
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &rt, &old);
+    infos_seen = 0;
+    int sent = 0;
+    for (int i = 0; i < 5; i++)
+        sent += sigqueue(getpid(), SIGRTMIN, int_value(i)) == 0;
+    usleep(50000);
+    check(sent == 5 && infos_seen == 0, "5 SIGRTMIN sent while blocked: none delivered yet");
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    int delivered = infos_after(5), in_order = 1;
+    for (int i = 0; i < 5; i++)
+        in_order &= info_signals[i] == SIGRTMIN && info_values[i] == i && info_codes[i] == SI_QUEUE;
+    check(delivered == 5 && in_order, "unblocked: 5 SIGRTMIN delivered, each with its value, in order");
+    usleep(50000);
+    check(infos_seen == 5, "and no more than 5");
+
+    sigprocmask(SIG_BLOCK, &rt, NULL);
+    infos_seen = 0;
+    sigqueue(getpid(), SIGRTMIN + 1, int_value(1));
+    sigqueue(getpid(), SIGRTMIN, int_value(0));
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    check(infos_after(2) == 2 && info_signals[0] == SIGRTMIN && info_signals[1] == SIGRTMIN + 1,
+          "SIGRTMIN+1 sent before SIGRTMIN: SIGRTMIN delivered first");
+
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    infos_seen = 0;
+    for (int i = 0; i < 5; i++)
+        kill(getpid(), SIGUSR1);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    usleep(50000);
+    check(infos_seen == 1, "5 SIGUSR1 sent while blocked: one delivery (a standard signal merges)");
+
+    /* The kernel's cap: EAGAIN, and every one before it still there for
+     * sigtimedwait, with its info. */
+    sigprocmask(SIG_BLOCK, &rt, NULL);
+    int queued = 0, error = 0;
+    while (queued < 1000) {
+        if (sigqueue(getpid(), SIGRTMIN, int_value(queued)) != 0) {
+            error = errno;
+            break;
+        }
+        queued++;
+    }
+    check(queued >= 32 && queued < 1000 && error == EAGAIN, "real-time signals past the queue's limit: EAGAIN");
+    struct timespec none = {0, 0};
+    siginfo_t info;
+    int taken = 0, all_right = 1;
+    while (sigtimedwait(&rt, &info, &none) == SIGRTMIN) {
+        all_right &= info.si_code == SI_QUEUE && info.si_value.sival_int == taken && info.si_pid == getpid();
+        taken++;
+    }
+    check(taken == queued && all_right && errno == EAGAIN, "sigtimedwait takes each queued one, in order, with its info");
+
+    /* A wait the queued signal ends: sent by another thread, held by the
+     * kernel (every thread blocks it), taken by sigtimedwait. */
+    pthread_t sender;
+    struct timespec five = {5, 0}, start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int got = -1;
+    if (pthread_create(&sender, NULL, queue_later, NULL) == 0) {
+        got = sigtimedwait(&rt, &info, &five);
+        pthread_join(sender, NULL);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    double waited = (double)(end.tv_sec - start.tv_sec) + (double)(end.tv_nsec - start.tv_nsec) / 1e9;
+    check(got == SIGRTMIN && info.si_value.sival_int == 77 && waited < 4.0,
+          "sigtimedwait woken by a real-time signal another thread queues");
+    sigprocmask(SIG_SETMASK, &old, NULL);
+
+    sigaction(SIGUSR1, &old_usr1, NULL);
+    sigaction(SIGRTMIN, &old_rt, NULL);
+    sigaction(SIGRTMIN + 1, &old_rt1, NULL);
+    alarm(0);
+}
+
+/* TheJat-WSL's review of sigqueue-1 (mail 350): the real-time signals
+ * libc keeps itself - deferred, pending for a thread, pending for the
+ * process - are queued as the kernel's are, every send its own
+ * delivery in order; a pthread_kill's stays its thread's; a hand-off a
+ * full queue refuses is not lost; a thread that ends frees what was
+ * kept for it. */
+void __taaj_signals_wait_test(int on);
+
+static volatile int queue_step;
+
+/* pthread_kill's target: two SIGRTMIN come while it is where no handler
+ * may run (deferred); it then blocks SIGRTMIN, so both are kept for it,
+ * and runs them as it unblocks it. 1 if none ran before. */
+static void *directed_target(void *unused)
+{
+    (void)unused;
+    sigset_t rtmin;
+    sigemptyset(&rtmin);
+    sigaddset(&rtmin, SIGRTMIN);
+    __taaj_signals_wait_test(1);
+    queue_step = 1;
+    for (int i = 0; i < 300 && queue_step < 2; i++)
+        usleep(10000);
+    pthread_sigmask(SIG_BLOCK, &rtmin, NULL);
+    __taaj_signals_wait_test(0);
+    int none_yet = infos_seen == 0;
+    pthread_sigmask(SIG_UNBLOCK, &rtmin, NULL);
+    return (void *)(intptr_t)none_yet;
+}
+
+static volatile int stranded_done;
+
+/* A thread that would take SIGRTMIN, doing nothing that looks at its
+ * signals (no mask change): only a delivery tells it of one. */
+static void *would_take(void *unused)
+{
+    (void)unused;
+    for (int i = 0; i < 300 && !stranded_done; i++)
+        usleep(10000);
+    return NULL;
+}
+
+/* 11 threads of 12: more than the whole pool (128) - so a free left out
+ * shows with or without raise's part of it (the second review of
+ * sigqueue-1, finding 7: 8 of 12 fitted, and the check passed without
+ * the free). */
+#define LEAVERS 11
+#define LEFT_EACH 12
+static volatile int leavers_ready;
+
+/* Ends with LEFT_EACH real-time signals kept pending for it. */
+static void *leave_entries(void *unused)
+{
+    (void)unused;
+    sigset_t rt;
+    sigemptyset(&rt);
+    for (int k = 0; k < LEFT_EACH; k++)
+        sigaddset(&rt, SIGRTMIN + k);
+    pthread_sigmask(SIG_BLOCK, &rt, NULL);
+    for (int k = 0; k < LEFT_EACH; k++)
+        raise(SIGRTMIN + k);
+    __atomic_fetch_add(&leavers_ready, 1, __ATOMIC_SEQ_CST);
+    /* All alive at once: their slots are not given again before the
+     * checks below. */
+    for (int i = 0; i < 300 && __atomic_load_n(&leavers_ready, __ATOMIC_SEQ_CST) < LEAVERS; i++)
+        usleep(10000);
+    return NULL;
+}
+
+static void signal_queues(void)
+{
+    alarm(60);
+    struct sigaction action = {0}, old_usr1, old_rt;
+    action.sa_sigaction = on_info;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR1, &action, &old_usr1);
+    sigaction(SIGRTMIN, &action, &old_rt);
+    sigset_t rtmin, rtmin1, usr1, old;
+    sigemptyset(&rtmin);
+    sigaddset(&rtmin, SIGRTMIN);
+    sigemptyset(&rtmin1);
+    sigaddset(&rtmin1, SIGRTMIN + 1);
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_SETMASK, NULL, &old);
+
+    /* Finding 1: five sent while this thread, not blocking SIGRTMIN, is
+     * where no handler may run (as inside libc's descriptor lock). */
+    infos_seen = 0;
+    __taaj_signals_wait_test(1);
+    int sent = 0;
+    for (int i = 0; i < 5; i++)
+        sent += sigqueue(getpid(), SIGRTMIN, int_value(i)) == 0;
+    int during = infos_seen;
+    __taaj_signals_wait_test(0);
+    int delivered = infos_after(5), in_order = 1;
+    for (int i = 0; i < 5; i++)
+        in_order &= info_signals[i] == SIGRTMIN && info_values[i] == i && info_codes[i] == SI_QUEUE;
+    usleep(50000);
+    check(sent == 5 && during == 0 && delivered == 5 && in_order && infos_seen == 5,
+          "5 SIGRTMIN deferred (inside libc's descriptor lock): 5 handlers after, each with its value, in order");
+
+    /* Finding 2: raise of a blocked real-time signal, twice. */
+    sigprocmask(SIG_BLOCK, &rtmin, NULL);
+    infos_seen = 0;
+    int raised = (raise(SIGRTMIN) == 0) + (raise(SIGRTMIN) == 0);
+    during = infos_seen;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    delivered = infos_after(2);
+    usleep(50000);
+    check(raised == 2 && during == 0 && delivered == 2 && infos_seen == 2 && info_codes[0] == SI_TKILL &&
+              info_codes[1] == SI_TKILL,
+          "raise(SIGRTMIN) twice while blocked: two handlers once unblocked");
+
+    /* Finding 3: pthread_kill(T2, SIGRTMIN) twice, both taken while T2
+     * defers them; T2 then blocks it, and they are kept for it - none
+     * runs on this thread. */
+    infos_seen = 0;
+    queue_step = 0;
+    pthread_t target;
+    int both_sent = 0;
+    void *none_before = 0;
+    if (pthread_create(&target, NULL, directed_target, NULL) == 0) {
+        for (int i = 0; i < 300 && queue_step < 1; i++)
+            usleep(10000);
+        both_sent = pthread_kill(target, SIGRTMIN) == 0 && pthread_kill(target, SIGRTMIN) == 0;
+        queue_step = 2;
+        pthread_join(target, &none_before);
+    }
+    delivered = infos_after(2);
+    check(both_sent && none_before && delivered == 2 && pthread_equal(info_threads[0], target) &&
+              pthread_equal(info_threads[1], target) && info_codes[0] == SI_TKILL && info_codes[1] == SI_TKILL,
+          "pthread_kill(T2, SIGRTMIN) twice: both run on T2");
+
+    /* Finding 4: a hand-off the kernel's full queue refuses. SIGRTMIN
+     * comes while this thread defers it; a thread that would take it is
+     * made, this one blocks it, and the queue is filled with SIGRTMIN+1
+     * (every thread blocks it: held). The hand-off then fails: the
+     * signal is kept, and goes to that thread once there is room. */
+    sigprocmask(SIG_BLOCK, &rtmin1, NULL);
+    infos_seen = 0;
+    stranded_done = 0;
+    __taaj_signals_wait_test(1);
+    int first = sigqueue(getpid(), SIGRTMIN, int_value(99)) == 0;
+    pthread_t taker;
+    int made = pthread_create(&taker, NULL, would_take, NULL) == 0;
+    sigprocmask(SIG_BLOCK, &rtmin, NULL);
+    int filled = 0, full = 0;
+    while (filled < 1000) {
+        if (sigqueue(getpid(), SIGRTMIN + 1, int_value(filled)) != 0) {
+            full = errno == EAGAIN;
+            break;
+        }
+        filled++;
+    }
+    __taaj_signals_wait_test(0);
+    struct timespec none = {0, 0};
+    siginfo_t info;
+    int drained = 0;
+    while (sigtimedwait(&rtmin1, &info, &none) == SIGRTMIN + 1)
+        drained++;
+    int ran = infos_after(1);
+    stranded_done = 1;
+    if (made)
+        pthread_join(taker, NULL);
+    check(first && made && full && drained == filled && ran == 1 && pthread_equal(info_threads[0], taker) &&
+              info_values[0] == 99,
+          "a hand-off a full queue refuses: kept, and run on the thread that would take it once there is room");
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    infos_after(1);
+
+    /* Finding 5: threads that end with signals kept for them free their
+     * entries: what this thread keeps afterwards still has its info, and
+     * real-time signals are still each kept. */
+    leavers_ready = 0;
+    pthread_t leavers[LEAVERS];
+    int started = 0;
+    for (int i = 0; i < LEAVERS; i++)
+        if (pthread_create(&leavers[started], NULL, leave_entries, NULL) == 0)
+            started++;
+    for (int i = 0; i < started; i++)
+        pthread_join(leavers[i], NULL);
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    infos_seen = 0;
+    raise(SIGUSR1);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    check(started == LEAVERS && infos_after(1) == 1 && info_codes[0] == SI_TKILL,
+          "threads that ended with signals kept for them: a blocked raise after still keeps its info");
+    sigprocmask(SIG_BLOCK, &rtmin, NULL);
+    infos_seen = 0;
+    raised = 0;
+    for (int i = 0; i < 40; i++)
+        raised += raise(SIGRTMIN) == 0;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    delivered = infos_after(40);
+    check(raised == 40 && delivered == 40, "and 40 raise(SIGRTMIN) while blocked: 40 handlers");
+
+    /* Finding 6: no such process. */
+    errno = 0;
+    check(sigqueue(getpid() + 1000, SIGUSR1, int_value(1)) == -1 && errno == ESRCH, "sigqueue to a pid that is no process of its own: ESRCH");
+    errno = 0;
+    check(kill(getpid() + 1000, SIGUSR1) == -1 && errno == ESRCH, "kill to one: ESRCH");
+
+    sigaction(SIGUSR1, &old_usr1, NULL);
+    sigaction(SIGRTMIN, &old_rt, NULL);
+    alarm(0);
+}
+
+/* The second review of sigqueue-1 (independent, 2026-12-21): a
+ * process's signal deferred beside a thread's is not lost with that
+ * thread; a held signal sent to one thread is not another's
+ * sigtimedwait's; raise leaves the pool's last entries for what the
+ * kernel has delivered; kill is never refused for a full queue. */
+struct taaj_info_test {
+    uint32_t signal;
+    int32_t code;
+    uint32_t pid;
+    uint32_t uid;
+    int64_t status;
+    uint64_t value;
+};
+int __taaj_signal_queue_self(const struct taaj_info_test *info);
+int64_t __taaj_signal_target(int slot);
+int __taaj_signal_slot(void);
+
+static volatile int merge_step;
+
+/* Defers SIGUSR1 twice - a pthread_kill's to it, then the process's,
+ * which another thread blocking it hands on - then blocks it and ends:
+ * what was its own goes with it. It unblocks SIGUSR1 first: it starts
+ * with its creator's mask, which blocks it (and then both sends were
+ * kept, not deferred - the check's first run passed without the fix). */
+static void *merge_target(void *unused)
+{
+    (void)unused;
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pthread_sigmask(SIG_UNBLOCK, &usr1, NULL);
+    __taaj_signals_wait_test(1);
+    merge_step = 1;
+    for (int i = 0; i < 300 && merge_step < 2; i++)
+        usleep(10000);
+    pthread_sigmask(SIG_BLOCK, &usr1, NULL);
+    __taaj_signals_wait_test(0);
+    return NULL;
+}
+
+static volatile int held_step;
+static volatile int64_t held_target;
+
+/* Blocks SIGRTMIN, says how a send names it, and later takes what was
+ * sent to it: 1 if that was the held SIGRTMIN, value 77. */
+static void *held_owner(void *unused)
+{
+    (void)unused;
+    sigset_t rtmin;
+    sigemptyset(&rtmin);
+    sigaddset(&rtmin, SIGRTMIN);
+    pthread_sigmask(SIG_BLOCK, &rtmin, NULL);
+    held_target = __taaj_signal_target(__taaj_signal_slot());
+    held_step = 1;
+    for (int i = 0; i < 300 && held_step < 2; i++)
+        usleep(10000);
+    struct timespec two = {2, 0};
+    siginfo_t info;
+    int got = sigtimedwait(&rtmin, &info, &two);
+    return (void *)(intptr_t)(got == SIGRTMIN && info.si_code == SI_TKILL && info.si_value.sival_int == 77);
+}
+
+static volatile int rt2_seen;
+
+static void on_rt2(int signal)
+{
+    (void)signal;
+    rt2_seen++;
+}
+
+static void signal_queues_again(void)
+{
+    alarm(60);
+    struct sigaction action = {0}, counting = {0}, old_usr1, old_rt, old_rt2;
+    action.sa_sigaction = on_info;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR1, &action, &old_usr1);
+    sigaction(SIGRTMIN, &action, &old_rt);
+    counting.sa_handler = on_rt2;
+    sigaction(SIGRTMIN + 2, &counting, &old_rt2);
+    sigset_t rtmin, rtmin2, rt34, usr1, old;
+    sigemptyset(&rtmin);
+    sigaddset(&rtmin, SIGRTMIN);
+    sigemptyset(&rtmin2);
+    sigaddset(&rtmin2, SIGRTMIN + 2);
+    sigemptyset(&rt34);
+    sigaddset(&rt34, SIGRTMIN + 3);
+    sigaddset(&rt34, SIGRTMIN + 4);
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_SETMASK, NULL, &old);
+
+    /* Finding 2: T defers a pthread_kill's SIGUSR1 to it, and the
+     * process's (this thread blocks it and hands it on); T then blocks
+     * it and ends. The process's must still run - here, once unblocked.
+     * It merged into T's, and went with T. */
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    infos_seen = 0;
+    merge_step = 0;
+    pthread_t merger;
+    int merge_sent = 0;
+    if (pthread_create(&merger, NULL, merge_target, NULL) == 0) {
+        for (int i = 0; i < 300 && merge_step < 1; i++)
+            usleep(10000);
+        merge_sent = pthread_kill(merger, SIGUSR1) == 0;
+        usleep(50000);
+        merge_sent &= kill(getpid(), SIGUSR1) == 0;
+        usleep(50000);
+        merge_step = 2;
+        pthread_join(merger, NULL);
+    }
+    int before = infos_seen;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    int delivered = infos_after(1);
+    check(merge_sent && before == 0 && delivered == 1 && pthread_equal(info_threads[0], pthread_self()) &&
+              info_codes[0] == SI_USER,
+          "a process's SIGUSR1 deferred beside a pthread_kill's: run after that thread ends blocking it");
+
+    /* Finding 4: a SIGRTMIN sent to T while every thread blocks it -
+     * held by the kernel - is T's: this thread's sigtimedwait does not
+     * take it, T's does. Sent as pthread_kill marks its own (a program
+     * may tell itself any info). */
+    sigprocmask(SIG_BLOCK, &rtmin, NULL);
+    held_step = 0;
+    pthread_t owner;
+    void *owner_got = 0;
+    int queued = 0, main_took = 0;
+    if (pthread_create(&owner, NULL, held_owner, NULL) == 0) {
+        for (int i = 0; i < 300 && held_step < 1; i++)
+            usleep(10000);
+        /* The value is C's union sigval as its widest member, as libc
+         * sends it: 77 as a plain word is sival_int 0 on a big-endian
+         * CPU (s390x), where sival_int is the word's high half. */
+        struct taaj_info_test forged = {(uint32_t)SIGRTMIN, SI_TKILL, (uint32_t)getpid(), 0,
+                                        (int64_t)(1ULL << 62) | held_target,
+                                        (uint64_t)(uintptr_t)int_value(77).sival_ptr};
+        queued = __taaj_signal_queue_self(&forged) == 0;
+        struct timespec none = {0, 0};
+        siginfo_t info;
+        main_took = sigtimedwait(&rtmin, &info, &none);
+        held_step = 2;
+        pthread_join(owner, &owner_got);
+    }
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    check(queued && main_took == -1 && owner_got,
+          "a held SIGRTMIN sent to thread T: not another thread's sigtimedwait's, T's");
+
+    /* Finding 5: raise keeps at most the pool less the kernel's queue
+     * (64): what the kernel delivered and libc must keep - here five
+     * deferred SIGRTMIN - still has an entry each. */
+    sigprocmask(SIG_BLOCK, &rtmin2, NULL);
+    int raised = 0;
+    errno = 0;
+    while (raised < 200 && raise(SIGRTMIN + 2) == 0)
+        raised++;
+    int refused = errno == EAGAIN;
+    infos_seen = 0;
+    rt2_seen = 0;
+    __taaj_signals_wait_test(1);
+    int sent = 0;
+    for (int i = 0; i < 5; i++)
+        sent += sigqueue(getpid(), SIGRTMIN, int_value(i)) == 0;
+    __taaj_signals_wait_test(0);
+    delivered = infos_after(5);
+    int in_order = 1;
+    for (int i = 0; i < 5; i++)
+        in_order &= info_signals[i] == SIGRTMIN && info_values[i] == i;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    for (int i = 0; i < 200 && rt2_seen < raised; i++)
+        usleep(10000);
+    check(refused && raised > 0 && raised <= 64 && sent == 5 && delivered == 5 && in_order && rt2_seen == raised,
+          "raise refused past 64 kept: 5 deferred SIGRTMIN after still each run, in order");
+
+    /* Finding 8: kill of a real-time signal with the kernel's queue
+     * full is not refused - SI_USER merges, as on Linux - and is taken
+     * once. */
+    sigprocmask(SIG_BLOCK, &rt34, NULL);
+    int filled = 0;
+    while (filled < 1000 && sigqueue(getpid(), SIGRTMIN + 3, int_value(filled)) == 0)
+        filled++;
+    int full = errno == EAGAIN;
+    errno = 0;
+    int killed = kill(getpid(), SIGRTMIN + 4);
+    int kill_errno = errno;
+    struct timespec none = {0, 0};
+    siginfo_t info;
+    int got3 = 0, got4 = 0, got;
+    while ((got = sigtimedwait(&rt34, &info, &none)) > 0) {
+        got3 += got == SIGRTMIN + 3;
+        got4 += got == SIGRTMIN + 4;
+    }
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    check(full && filled >= 32 && killed == 0 && kill_errno == 0 && got3 == filled && got4 == 1,
+          "kill of a real-time signal with the queue full: not refused, and taken once");
+
+    sigaction(SIGUSR1, &old_usr1, NULL);
+    sigaction(SIGRTMIN, &old_rt, NULL);
+    sigaction(SIGRTMIN + 2, &old_rt2, NULL);
+    alarm(0);
+}
+
+/* TheJat-WSL's review of sigqueue-1's second round (mail 356): a
+ * signal kept for a thread with no entry free is sent on to that
+ * thread, not counted past `slots`; a kill of a real-time signal with
+ * records of it queued is delivered, after them; what libc kept runs
+ * before what the kernel held. */
+void __taaj_signal_refuse(int refuse);
+int __taaj_signal_handing_off(void);
+unsigned __taaj_signal_waits_begun(void);
+
+static volatile int refuser_step;
+static volatile int64_t refuser_target;
+static volatile int rt3_seen;
+/* The step of finding 1's check that did not come in time, if one did
+ * not: said as the check fails. */
+static const char *volatile step_missed;
+
+static void on_rt3(int signal)
+{
+    (void)signal;
+    rt3_seen++;
+}
+
+/* Finding 1's check waits on its steps, never a fixed sleep (TheJat-WSL's
+ * review, mail 360): each wait is a poll of what the step changes, for
+ * at most five seconds of the clock - not a count of sleeps, which
+ * test64's load stretches. `what` is said if it does not come. Polled
+ * with usleep: the main thread must come back to user mode to be given
+ * a signal (each usleep's end). */
+#define STEP_WAIT_NS 5000000000LL
+static int step_waited(int done, long long since, const char *what)
+{
+    if (done)
+        return 1;
+    if (now_ns(CLOCK_MONOTONIC) - since < STEP_WAIT_NS)
+        return 0;
+    if (!step_missed)
+        step_missed = what;
+    return 1;
+}
+
+/* Waits for `*step` to reach `at`. */
+static void step_reaches(volatile int *step, int at, const char *what)
+{
+    long long since = now_ns(CLOCK_MONOTONIC);
+    while (!step_waited(*step >= at, since, what))
+        usleep(1000);
+}
+
+/* Waits for a hand-off to have begun since `before` was read: libc's
+ * count of hand-offs begun (`__taaj_signal_waits_begun`), which only
+ * rises. Not "a thread is in a hand-off now" (`__taaj_signal_handing_off`):
+ * a hand-off lasts at most 200 ms, and under boot64-test's load this
+ * thread slept past a whole one and waited 5 s for it (TheJat-WSL's
+ * boot of full-m4b, mail 367; sigqueue-check-1). */
+static void hand_off_begins(unsigned before, const char *what)
+{
+    long long since = now_ns(CLOCK_MONOTONIC);
+    while (!step_waited(__taaj_signal_waits_begun() != before, since, what))
+        usleep(1000);
+}
+
+/* Waits for SIGRTMIN's handler to have run. */
+static void handler_runs(const char *what)
+{
+    long long since = now_ns(CLOCK_MONOTONIC);
+    while (!step_waited(infos_seen >= 1, since, what))
+        usleep(10000);
+}
+
+/* Takes SIGRTMIN and SIGRTMIN+3 in libc's mask, but refuses the
+ * kernel's signals (as a thread in a hand-off does) until the end: so
+ * the main thread takes every send, while libc sees this one as a
+ * thread that would take them. */
+static void *refuser(void *unused)
+{
+    (void)unused;
+    sigset_t both, rtmin;
+    sigemptyset(&both);
+    sigaddset(&both, SIGRTMIN);
+    sigaddset(&both, SIGRTMIN + 3);
+    sigemptyset(&rtmin);
+    sigaddset(&rtmin, SIGRTMIN);
+    pthread_sigmask(SIG_UNBLOCK, &both, NULL);
+    refuser_target = __taaj_signal_target(__taaj_signal_slot());
+    __taaj_signal_refuse(1);
+    /* Read before the main thread can start its hand-off (it waits for
+     * step 1 first); its 140 sends of SIGRTMIN+3 are kept for itself,
+     * blocked, and start none. */
+    unsigned before = __taaj_signal_waits_begun();
+    refuser_step = 1;
+    step_reaches(&refuser_step, 2, "the main thread's 140 sends of SIGRTMIN+3");
+    /* The main thread hands SIGRTMIN on to this one now (it was a fixed
+     * 100 ms sleep). Blocked, the hand-off gives up (no thread would
+     * take it), and the kernel holds the signal it sent again. (A
+     * hand-off that ran out of time first ends the same way, taken
+     * back - and the next, of the same signal, is waited for.) */
+    hand_off_begins(before, "the main thread's hand-off of SIGRTMIN to the refusing thread");
+    pthread_sigmask(SIG_BLOCK, &rtmin, NULL);
+    refuser_step = 3;
+    step_reaches(&refuser_step, 4, "the end of the main thread's hand-off");
+    /* Unblocked: the hold ends, the main thread takes it back (this one
+     * still refuses) and keeps it for this one - with every entry in
+     * use, as its bit alone - which takes it at once: so the main
+     * thread takes it out again and sends it on, to this thread - which
+     * refuses it, and the main thread hands it on: that hand-off is the
+     * step waited for (it was a fixed 300 ms sleep). Only then does
+     * this one take signals again. */
+    /* Or the other way, as correct (m4-all-1's first test64: three
+     * boots waited 5 s here): the main thread's first hand-off ended
+     * before this block was held in the kernel - it sees `blocked`
+     * stored first, in sigprocmask, and gives up - or it ran out of
+     * time; the kernel gave the signal back to the main thread, which
+     * kept it for this one as its bit alone, not sent on while blocked.
+     * Then this unblock runs it here, from this thread's own pending set
+     * (deliver_pending): no second hand-off. Either way it is the
+     * finding's path - kept for T as its bit alone, run on T - and the
+     * check below sees the same: T's handler, SI_TKILL, value 0. Which
+     * way it went is said. */
+    sigset_t kept;
+    sigpending(&kept);
+    int was_kept_here = sigismember(&kept, SIGRTMIN);
+    before = __taaj_signal_waits_begun();
+    pthread_sigmask(SIG_UNBLOCK, &rtmin, NULL);
+    long long since = now_ns(CLOCK_MONOTONIC);
+    while (!step_waited(__taaj_signal_waits_begun() != before || infos_seen >= 1, since,
+                        "the main thread's hand-off of SIGRTMIN sent on as its bit alone, or its run here"))
+        usleep(1000);
+    printf("clib: finding 1: %s\n", infos_seen >= 1 ? (was_kept_here ? "kept for this thread while it blocked it, run here as it unblocked"
+                                                                       : "run here as it unblocked")
+                                                   : "sent on as its bit alone, by a second hand-off");
+    __taaj_signal_refuse(0);
+    handler_runs("SIGRTMIN's handler on the refusing thread");
+    return NULL;
+}
+
+static void signal_queues_third(void)
+{
+    alarm(60);
+    struct sigaction action = {0}, counting = {0}, old_rt, old_rt3;
+    action.sa_sigaction = on_info;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGRTMIN, &action, &old_rt);
+    counting.sa_handler = on_rt3;
+    sigaction(SIGRTMIN + 3, &counting, &old_rt3);
+    sigset_t rtmin, rt3, old;
+    sigemptyset(&rtmin);
+    sigaddset(&rtmin, SIGRTMIN);
+    sigemptyset(&rt3);
+    sigaddset(&rt3, SIGRTMIN + 3);
+    sigprocmask(SIG_SETMASK, NULL, &old);
+
+    /* Finding 1: a signal kept for thread T with no entry of libc's
+     * pool free - its bit alone - and taken out again by another thread
+     * to send on to T, which would take it. It said "the process"
+     * (TO_PROCESS, -1), and its send counted it in slot 0xffff, far
+     * past libc's 64 slots; and it ran as the process's (si_code
+     * SI_USER, libc's guess). The pool is filled with SIGRTMIN+3 sent
+     * marked for this thread, which blocks it (each kept for it: an
+     * entry the kernel delivered cannot be refused). */
+    sigprocmask(SIG_BLOCK, &rtmin, NULL);
+    sigprocmask(SIG_BLOCK, &rt3, NULL);
+    infos_seen = 0;
+    rt3_seen = 0;
+    refuser_step = 0;
+    step_missed = NULL;
+    pthread_t refusing;
+    int made = pthread_create(&refusing, NULL, refuser, NULL) == 0, sent = 0, queued = 0;
+    if (made) {
+        step_reaches(&refuser_step, 1, "the refusing thread's start");
+        int64_t mine = __taaj_signal_target(__taaj_signal_slot());
+        for (int i = 0; i < 140; i++) {
+            struct taaj_info_test own = {(uint32_t)(SIGRTMIN + 3), SI_TKILL, (uint32_t)getpid(), 0,
+                                         (int64_t)(1ULL << 62) | mine, i};
+            sent += __taaj_signal_queue_self(&own) == 0;
+        }
+        refuser_step = 2;
+        struct taaj_info_test for_it = {(uint32_t)SIGRTMIN, SI_TKILL, (uint32_t)getpid(), 0,
+                                        (int64_t)(1ULL << 62) | refuser_target, 55};
+        queued = __taaj_signal_queue_self(&for_it) == 0;
+        /* Its hand-off has ended as the send returns. */
+        step_reaches(&refuser_step, 3, "the refusing thread's block of SIGRTMIN");
+        refuser_step = 4;
+        /* Not pthread_join's sleep: this thread must come back to user
+         * mode (each usleep's end) to be given the signal the hold kept,
+         * before the refuser takes signals again. */
+        handler_runs("SIGRTMIN's handler, as the main thread waits");
+        pthread_join(refusing, NULL);
+    }
+    struct timespec none = {0, 0};
+    siginfo_t info;
+    int drained = 0;
+    while (sigtimedwait(&rt3, &info, &none) == SIGRTMIN + 3)
+        drained++;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    usleep(20000);
+    /* Its info is libc's guess for a thread's own (SI_TKILL, value 0):
+     * the pool was full, so the value 55 had nowhere to be kept. */
+    if (step_missed)
+        printf("clib: finding 1's check: %s did not come within 5 s\n", step_missed);
+    check(!step_missed && made && sent == 140 && queued && drained > 0 && rt3_seen == 0 && infos_seen == 1 &&
+              pthread_equal(info_threads[0], refusing) && info_codes[0] == SI_TKILL && info_values[0] == 0,
+          "a signal kept for thread T as its bit alone (pool full): sent on to T, run there as its own");
+
+    /* Finding 2: a kill of SIGRTMIN with the kernel's queue full of
+     * sigqueue's SIGRTMIN is queued past the limit and delivered after
+     * them, SI_USER with this pid. It merged into the bit, which the
+     * last record then cleared: the kill was lost. */
+    sigprocmask(SIG_BLOCK, &rtmin, NULL);
+    infos_seen = 0;
+    int filled = 0;
+    errno = 0;
+    while (filled < 1000 && sigqueue(getpid(), SIGRTMIN, int_value(filled)) == 0)
+        filled++;
+    int full = errno == EAGAIN;
+    int killed = kill(getpid(), SIGRTMIN) == 0;
+    int during = infos_seen;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    int delivered = infos_after(filled + 1);
+    usleep(50000);
+    int in_order = 1;
+    int first_wrong = -1;
+    for (int i = 0; i < filled && i < INFOS_KEPT; i++) {
+        int right = info_signals[i] == SIGRTMIN && info_values[i] == i && info_codes[i] == SI_QUEUE;
+        if (!right && first_wrong < 0)
+            first_wrong = i;
+        in_order &= right;
+    }
+    /* What it saw, if it fails: it failed once in m4-all-1's first test64
+     * (clib built by tcc, both CPUs) with no word of which part. */
+    if (!(full && filled >= 32 && filled < INFOS_KEPT && killed && during == 0 && delivered == filled + 1 &&
+          infos_seen == filled + 1 && in_order && info_codes[filled] == SI_USER && info_pids[filled] == getpid())) {
+        printf("clib: finding 2: full %d, filled %d, killed %d, during %d, delivered %d, seen %d, last code %d pid %d",
+               full, filled, killed, during, delivered, (int)infos_seen, filled < INFOS_KEPT ? info_codes[filled] : -1,
+               filled < INFOS_KEPT ? (int)info_pids[filled] : -1);
+        if (first_wrong >= 0)
+            printf("; the first out of order: %d (signal %d, value %d, code %d)", first_wrong, info_signals[first_wrong],
+                   (int)info_values[first_wrong], info_codes[first_wrong]);
+        printf("\n");
+    }
+    check(full && filled >= 32 && filled < INFOS_KEPT && killed && during == 0 && delivered == filled + 1 &&
+              infos_seen == filled + 1 && in_order && info_codes[filled] == SI_USER && info_pids[filled] == getpid(),
+          "sigqueue(SIGRTMIN) till the queue is full, then kill(SIGRTMIN): every one delivered, the kill last, SI_USER");
+
+    /* Finding 3: raise (kept by libc for this thread), then sigqueue
+     * (held by the kernel): unblocked, the raise first. The kernel was
+     * told first, and its held send ran before libc's older one. */
+    sigprocmask(SIG_BLOCK, &rtmin, NULL);
+    infos_seen = 0;
+    int raised = raise(SIGRTMIN) == 0;
+    queued = sigqueue(getpid(), SIGRTMIN, int_value(2)) == 0;
+    during = infos_seen;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    delivered = infos_after(2);
+    usleep(20000);
+    check(raised && queued && during == 0 && delivered == 2 && infos_seen == 2 && info_codes[0] == SI_TKILL &&
+              info_codes[1] == SI_QUEUE && info_values[1] == 2,
+          "blocked SIGRTMIN: raise, then sigqueue: unblocked, the raise's handler first");
+
+    sigaction(SIGRTMIN, &old_rt, NULL);
+    sigaction(SIGRTMIN + 3, &old_rt3, NULL);
+    alarm(0);
+}
+
+/* sigqueue-2: the value whose handler queues one more SIGRTMIN, with
+ * the value 3 (-1: none). */
+static volatile int send_once_from = -1;
+
+static void on_info_send_once(int signal, siginfo_t *info, void *context)
+{
+    on_info(signal, info, context);
+    if (info->si_value.sival_int == send_once_from) {
+        send_once_from = -1;
+        sigqueue(getpid(), SIGRTMIN, int_value(3));
+    }
+}
+
+/* The first `count` infos: SIGRTMIN, SI_QUEUE, values 0, 1, 2, ... */
+static int rt_in_order(int count)
+{
+    for (int i = 0; i < count; i++)
+        if (info_signals[i] != SIGRTMIN || info_values[i] != i || info_codes[i] != SI_QUEUE)
+            return 0;
+    return 1;
+}
+
+/* The order seen, for a failure's line. */
+static void say_rt_order(const char *what, int count)
+{
+    printf("clib: %s: %d seen:", what, (int)infos_seen);
+    for (int i = 0; i < count && i < INFOS_KEPT; i++)
+        printf(" %d", (int)info_values[i]);
+    printf("\n");
+}
+
+/* sigqueue-2 (MaK-WSL's mail 512, finding 2's new line): real-time
+ * signals out of order, two ways. */
+static void signal_queues_fourth(void)
+{
+    alarm(60);
+    struct sigaction action = {0}, old_rt;
+    action.sa_sigaction = on_info_send_once;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGRTMIN, &action, &old_rt);
+    sigset_t rtmin, old;
+    sigemptyset(&rtmin);
+    sigaddset(&rtmin, SIGRTMIN);
+    sigprocmask(SIG_UNBLOCK, &rtmin, &old);
+
+    /* Deferred ones first: three SIGRTMIN come while this thread is
+     * where no handler may run; the first one's handler queues a
+     * fourth. Its handler's end told the kernel, which delivered the
+     * fourth at once - run before the second and third, still deferred
+     * (0 3 1 2). */
+    send_once_from = -1;
+    infos_seen = 0;
+    __taaj_signals_wait_test(1);
+    int queued = 0;
+    for (int i = 0; i < 3; i++)
+        queued += sigqueue(getpid(), SIGRTMIN, int_value(i)) == 0;
+    int during = infos_seen;
+    send_once_from = 0;
+    __taaj_signals_wait_test(0);
+    int delivered = infos_after(4);
+    usleep(20000);
+    int ok = queued == 3 && during == 0 && delivered == 4 && infos_seen == 4 && rt_in_order(4);
+    if (!ok)
+        say_rt_order("deferred, then one queued by the first's handler", 4);
+    check(ok, "3 SIGRTMIN deferred, a fourth queued by the first's handler: run 0 1 2 3");
+
+    /* The entry's window: a real-time signal the kernel has just
+     * delivered is not blocked until the library's entry tells it so,
+     * and an interrupt there delivered the next on top - its handler
+     * first (the 5 queued SIGRTMIN ran 1 2 3 4 0 on AArch64; finding
+     * 2's 49th of 64 after the kill). Rarely hit once; so 300 rounds of
+     * 8, each queued while blocked and delivered as it is unblocked. */
+    action.sa_sigaction = on_info;
+    sigaction(SIGRTMIN, &action, NULL);
+    int rounds = 300, wrong = 0;
+    for (int round = 0; round < rounds; round++) {
+        sigprocmask(SIG_BLOCK, &rtmin, NULL);
+        infos_seen = 0;
+        int sent = 0;
+        for (int i = 0; i < 8; i++)
+            sent += sigqueue(getpid(), SIGRTMIN, int_value(i)) == 0;
+        sigprocmask(SIG_UNBLOCK, &rtmin, NULL);
+        int got = infos_after(8);
+        if (sent != 8 || got != 8 || !rt_in_order(8)) {
+            if (wrong == 0) {
+                char what[64];
+                snprintf(what, sizeof what, "round %d of 8 SIGRTMIN", round);
+                say_rt_order(what, 8);
+            }
+            wrong++;
+        }
+    }
+    if (wrong != 0)
+        printf("clib: %d of %d rounds of 8 SIGRTMIN out of order\n", wrong, rounds);
+    check(wrong == 0, "300 rounds of 8 SIGRTMIN queued while blocked: each run in order as it is unblocked");
+
+    sigaction(SIGRTMIN, &old_rt, NULL);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    alarm(0);
+}
+
+/* SIGCHLD's info at a child's stop and continue (K45's last piece,
+ * TheJat-WSL's mail 345): CLD_STOPPED and CLD_CONTINUED with the
+ * child's pid; with SA_NOCLDSTOP none; CLD_KILLED at its end. */
+static void child_infos(void)
+{
+    int output, status;
+    pid_t child = start_job_child("wait", &output, NULL);
+    if (child <= 0) {
+        skip(5, "SIGCHLD's info at stops", "this program may not start programs");
+        return;
+    }
+    alarm(60);
+    struct sigaction action = {0}, old;
+    action.sa_sigaction = on_info;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGCHLD, &action, &old);
+    usleep(300000); /* a SIGCHLD from an earlier child lands first */
+    infos_seen = 0;
+    kill(child, SIGSTOP);
+    waitpid(child, &status, WUNTRACED);
+    infos_after(1);
+    kill(child, SIGCONT);
+    waitpid(child, &status, WCONTINUED);
+    check(infos_after(2) == 2 && info_signals[0] == SIGCHLD && info_codes[0] == CLD_STOPPED && info_pids[0] == child &&
+              info_statuses[0] == SIGSTOP && info_codes[1] == CLD_CONTINUED && info_pids[1] == child &&
+              info_statuses[1] == SIGCONT,
+          "SA_SIGINFO SIGCHLD: CLD_STOPPED, then CLD_CONTINUED, with the child's pid");
+    usleep(300000);
+
+    action.sa_flags = SA_SIGINFO | SA_NOCLDSTOP;
+    sigaction(SIGCHLD, &action, NULL);
+    infos_seen = 0;
+    kill(child, SIGSTOP);
+    waitpid(child, &status, WUNTRACED);
+    kill(child, SIGCONT);
+    waitpid(child, &status, WCONTINUED);
+    usleep(300000);
+    check(infos_seen == 0, "SA_SIGINFO with SA_NOCLDSTOP: no SIGCHLD at a stop or a continue");
+    check(kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child && infos_after(1) == 1 &&
+              info_codes[0] == CLD_KILLED && info_pids[0] == child && info_statuses[0] == SIGKILL,
+          "its end: CLD_KILLED, SIGKILL, the child's pid");
+    /* Waited for, it is no process of this one's any more (TheJat-WSL's
+     * review of sigqueue-1, mail 350): ESRCH, as POSIX has it. */
+    errno = 0;
+    check(kill(child, SIGTERM) == -1 && errno == ESRCH, "kill to a child that ended and was waited for: ESRCH");
+    errno = 0;
+    check(sigqueue(child, SIGUSR1, int_value(1)) == -1 && errno == ESRCH, "sigqueue to it: ESRCH");
+    sigaction(SIGCHLD, &old, NULL);
+    close(output);
     alarm(0);
 }
 
@@ -2187,7 +4245,7 @@ static void queries(void)
 
 /* What CMake's libuv asked of the library (K263, cmake-1): getrusage;
  * the socket message types and their CMSG macros, as Linux lays them
- * out; sendmsg's refusal of control data, and socketpair's two. */
+ * out; sendmsg's refusal of control data. (socketpair: socket_pairs.) */
 /* What cargo's crates asked of the library (K261, cargo-1): POSIX's
  * threads said in unistd.h (libgit2), and sigwait (libgit2: a pending
  * SIGPIPE taken). */
@@ -2460,11 +4518,15 @@ static void locks(void)
         check(record(other, F_SETLK, F_UNLCK, 0, 0, NULL) == 0, "the parent lets go of everything");
 
         /* A signal's handler cuts a wait short (EINTR, locks-2), and the
-         * wait is dropped, never granted: the lock is free to the next. */
+         * wait is dropped, never granted: the lock is free to the next.
+         * Installed without SA_RESTART (eintr-1): signal() sets it, and
+         * then the wait goes on, as on Linux. */
         child = start_lock_child("hold-both", &output);
         said = 0;
         check(read(output, &said, 1) == 1 && said == 'l', "a child holds the file, both ways");
-        signal(SIGALRM, lock_alarm);
+        struct sigaction lock_action = {0};
+        lock_action.sa_handler = lock_alarm;
+        sigaction(SIGALRM, &lock_action, NULL);
         lock_alarms = 0;
         alarm(1);
         errno = 0;
@@ -2547,8 +4609,11 @@ static void for_cmake(void)
     check(after.ru_stime.tv_sec == 0 && after.ru_stime.tv_usec == 0 && after.ru_maxrss == 0, "getrusage: ru_stime and the counts 0");
     struct rusage children;
     memset(&children, 0xff, sizeof children);
-    check(getrusage(RUSAGE_CHILDREN, &children) == 0 && children.ru_utime.tv_sec == 0 && children.ru_utime.tv_usec == 0
-              && children.ru_nivcsw == 0, "getrusage RUSAGE_CHILDREN: all 0");
+    /* ru_utime is the children's time (J122): whatever they used, a
+     * proper timeval; the rest is 0. */
+    check(getrusage(RUSAGE_CHILDREN, &children) == 0 && children.ru_utime.tv_sec >= 0 && children.ru_utime.tv_usec >= 0
+              && children.ru_utime.tv_usec < 1000000 && children.ru_stime.tv_sec == 0 && children.ru_stime.tv_usec == 0
+              && children.ru_nivcsw == 0, "getrusage RUSAGE_CHILDREN: the children's time, the rest 0");
     errno = 0;
     check(getrusage(7, &children) == -1 && errno == EINVAL, "getrusage of something else: EINVAL");
 
@@ -2575,9 +4640,158 @@ static void for_cmake(void)
     check(CMSG_NXTHDR(&message, second) == NULL, "CMSG_NXTHDR after the last: NULL");
     errno = 0;
     check(sendmsg(-1, &message, 0) == -1 && errno == EOPNOTSUPP, "sendmsg with control data: EOPNOTSUPP");
-    int pair[2];
+}
+
+/* ---- socketpair (k264-4) ---- */
+
+/* CPython's asyncio wakes its loop through socket.socketpair() (its
+ * "self-pipe"), multiprocessing's duplex Pipe is one: an AF_UNIX
+ * SOCK_STREAM pair, made of one channel (sockets.rs). Both ways, send
+ * and recv, fstat and the socket options, non-blocking and poll,
+ * shutdown and close, the flags, the refusals - and a read waiting on
+ * an end while another thread writes on that same end (the socket's
+ * lock let go), and more than a channel's queue holds at once. */
+static int pair_reader_fd;
+static char pair_reader_got[8];
+static ssize_t pair_reader_count;
+static void *pair_reader(void *unused)
+{
+    (void)unused;
+    pair_reader_count = read(pair_reader_fd, pair_reader_got, sizeof pair_reader_got);
+    return NULL;
+}
+static int pair_bulk_fd;
+static size_t pair_bulk_sum;
+static void *pair_bulk(void *unused)
+{
+    (void)unused;
+    static unsigned char room[65536];
+    for (size_t i = 0; i < sizeof room; i++)
+        room[i] = (unsigned char)(i * 7);
+    for (int round = 0; round < 4; round++) {
+        if (write(pair_bulk_fd, room, sizeof room) != (ssize_t)sizeof room)
+            return NULL;
+    }
+    pair_bulk_sum = 4 * sizeof room;
+    return NULL;
+}
+static void socket_pairs(void)
+{
+    int pair[2] = {-1, -1};
+    char got[16];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0 && pair[0] >= 0 && pair[1] > pair[0], "socketpair AF_UNIX: two descriptors");
+    check(write(pair[0], "ping", 4) == 4 && read(pair[1], got, sizeof got) == 4 && memcmp(got, "ping", 4) == 0,
+          "socketpair: one end reads what the other wrote");
+    check(send(pair[1], "pong!", 5, 0) == 5 && recv(pair[0], got, sizeof got, 0) == 5 && memcmp(got, "pong!", 5) == 0,
+          "socketpair: and back, by send and recv");
+    struct stat status;
+    check(fstat(pair[0], &status) == 0 && S_ISSOCK(status.st_mode), "socketpair: fstat says a socket");
+    int type = 0;
+    socklen_t type_length = sizeof type;
+    check(getsockopt(pair[0], SOL_SOCKET, SO_TYPE, &type, &type_length) == 0 && type == SOCK_STREAM, "socketpair: SO_TYPE SOCK_STREAM");
+    struct sockaddr_storage name;
+    socklen_t name_length = sizeof name;
+    memset(&name, 0xff, sizeof name);
+    check(getsockname(pair[0], (struct sockaddr *)&name, &name_length) == 0 && name_length == sizeof(sa_family_t) && name.ss_family == AF_UNIX,
+          "socketpair: getsockname: an unnamed AF_UNIX socket");
+    name_length = sizeof name;
+    check(getpeername(pair[1], (struct sockaddr *)&name, &name_length) == 0 && name_length == sizeof(sa_family_t) && name.ss_family == AF_UNIX,
+          "socketpair: getpeername: its peer unnamed too");
+    check(fcntl(pair[1], F_SETFL, O_NONBLOCK) == 0 && (fcntl(pair[1], F_GETFL) & O_NONBLOCK), "socketpair: O_NONBLOCK set");
     errno = 0;
-    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == -1 && errno == EAFNOSUPPORT, "socketpair AF_UNIX: EAFNOSUPPORT");
+    check(read(pair[1], got, 1) == -1 && errno == EAGAIN, "socketpair: a non-blocking read of nothing: EAGAIN");
+    struct pollfd wanted = {pair[1], POLLIN | POLLOUT, 0};
+    check(poll(&wanted, 1, 0) == 1 && wanted.revents == POLLOUT, "socketpair: poll: writable, nothing to read");
+    check(write(pair[0], "x", 1) == 1, "socketpair: one byte more");
+    wanted.revents = 0;
+    check(poll(&wanted, 1, 1000) == 1 && (wanted.revents & POLLIN), "socketpair: poll: readable once written");
+    check(recv(pair[1], got, sizeof got, MSG_DONTWAIT) == 1 && got[0] == 'x', "socketpair: and read");
+    check(shutdown(pair[0], SHUT_WR) == 0 && read(pair[1], got, sizeof got) == 0, "socketpair: SHUT_WR: the other end reads to the end");
+    errno = 0;
+    check(send(pair[0], "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE, "socketpair: SHUT_WR: no more written (EPIPE)");
+    check(write(pair[1], "still", 5) == 5 && read(pair[0], got, sizeof got) == 5 && memcmp(got, "still", 5) == 0,
+          "socketpair: SHUT_WR: the other way still goes");
+    close(pair[1]);
+    check(read(pair[0], got, sizeof got) == 0, "socketpair: the other end closed: the end");
+    close(pair[0]);
+
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "socketpair: another");
+    close(pair[1]);
+    errno = 0;
+    check(send(pair[0], "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE, "socketpair: written to a closed end: EPIPE");
+    close(pair[0]);
+
+    check(socketpair(AF_LOCAL, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0
+              && (fcntl(pair[0], F_GETFD) & FD_CLOEXEC) && (fcntl(pair[1], F_GETFD) & FD_CLOEXEC)
+              && (fcntl(pair[0], F_GETFL) & O_NONBLOCK) && (fcntl(pair[1], F_GETFL) & O_NONBLOCK),
+          "socketpair: SOCK_NONBLOCK and SOCK_CLOEXEC, on both");
+    close(pair[0]);
+    close(pair[1]);
+
+    /* A thread waits to read on pair[0]; this one writes on pair[0]
+     * meanwhile - it must not wait for that read - then answers on
+     * pair[1], which the waiting read gets. */
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "socketpair: for two threads");
+    pthread_t reader;
+    pair_reader_fd = pair[0];
+    pair_reader_count = -2;
+    check(pthread_create(&reader, NULL, pair_reader, NULL) == 0, "socketpair: a reading thread");
+    usleep(50000);
+    check(write(pair[0], "a", 1) == 1 && read(pair[1], got, sizeof got) == 1 && got[0] == 'a',
+          "socketpair: written on an end another thread waits to read");
+    check(write(pair[1], "b", 1) == 1, "socketpair: the answer");
+    pthread_join(reader, NULL);
+    check(pair_reader_count == 1 && pair_reader_got[0] == 'b', "socketpair: the waiting read got it");
+
+    /* 256 KiB one way, more than the channel's queue: the writer waits
+     * for room, every byte arrives in order. */
+    pthread_t bulk;
+    pair_bulk_fd = pair[1];
+    pair_bulk_sum = 0;
+    check(pthread_create(&bulk, NULL, pair_bulk, NULL) == 0, "socketpair: a writing thread");
+    static unsigned char room[8192];
+    size_t total = 0;
+    int in_order = 1;
+    while (total < 4 * 65536) {
+        ssize_t n = read(pair[0], room, sizeof room);
+        if (n <= 0)
+            break;
+        for (ssize_t i = 0; i < n; i++)
+            in_order &= room[i] == (unsigned char)(((total + (size_t)i) % 65536) * 7);
+        total += (size_t)n;
+    }
+    pthread_join(bulk, NULL);
+    check(total == 4 * 65536 && pair_bulk_sum == total && in_order, "socketpair: 256 KiB through, in order");
+    close(pair[0]);
+    close(pair[1]);
+
+    /* socket(AF_UNIX): made, unnamed until bound or connected (named
+     * ones: named_sockets). */
+    int unnamed = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    check(unnamed >= 0 && (fcntl(unnamed, F_GETFD) & FD_CLOEXEC), "socket AF_UNIX: made");
+    name_length = sizeof name;
+    check(getsockname(unnamed, (struct sockaddr *)&name, &name_length) == 0 && name.ss_family == AF_UNIX, "socket AF_UNIX: unnamed");
+    errno = 0;
+    check(send(unnamed, "x", 1, MSG_NOSIGNAL) == -1 && errno == ENOTCONN, "socket AF_UNIX: send: ENOTCONN");
+    close(unnamed);
+    /* SOCK_SEQPACKET pairs (unix-named-1): records, each read whole or
+     * cut short, never joined. */
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0, "socketpair AF_UNIX SOCK_SEQPACKET");
+    type = 0;
+    type_length = sizeof type;
+    check(getsockopt(pair[0], SOL_SOCKET, SO_TYPE, &type, &type_length) == 0 && type == SOCK_SEQPACKET, "socketpair SOCK_SEQPACKET: SO_TYPE says so");
+    check(write(pair[0], "one", 3) == 3 && write(pair[0], "second", 6) == 6, "socketpair SOCK_SEQPACKET: two records written");
+    check(read(pair[1], got, sizeof got) == 3 && memcmp(got, "one", 3) == 0, "socketpair SOCK_SEQPACKET: the first read alone");
+    check(read(pair[1], got, 3) == 3 && memcmp(got, "sec", 3) == 0, "socketpair SOCK_SEQPACKET: the second cut to the room");
+    check(write(pair[0], "x", 1) == 1 && read(pair[1], got, sizeof got) == 1 && got[0] == 'x', "socketpair SOCK_SEQPACKET: the cut record's rest dropped");
+    static char too_big[16384];
+    errno = 0;
+    check(write(pair[0], too_big, sizeof too_big) == -1 && errno == EMSGSIZE, "socketpair SOCK_SEQPACKET: a record past 16383 bytes: EMSGSIZE");
+    close(pair[0]);
+    check(read(pair[1], got, sizeof got) == 0, "socketpair SOCK_SEQPACKET: the other end closed: the end");
+    close(pair[1]);
+    errno = 0;
+    check(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == -1 && errno == EPROTONOSUPPORT, "socketpair AF_UNIX SOCK_DGRAM: EPROTONOSUPPORT here");
     errno = 0;
     check(socketpair(AF_INET, SOCK_DGRAM, 0, pair) == -1 && errno == EOPNOTSUPP, "socketpair AF_INET: EOPNOTSUPP");
 }
@@ -2858,15 +5072,17 @@ static void thread_masks(void)
      * here directly has. */
     masks_count = 0;
     check(raise(SIGUSR1) == 0 && masks_seen() == 1 && pthread_equal(masks_on, pthread_self()), "raise, unblocked: run here");
-    int signo = masks_signo, code = masks_code, pid = masks_pid;
+    int code = masks_code, pid = masks_pid;
     masks_set(SIG_BLOCK, SIGUSR1);
     pthread_t taker;
     masks_start_taker(&taker);
     masks_count = 0;
     check(kill(getpid(), SIGUSR1) == 0 && masks_wait(1, 2000) && pthread_equal(masks_on, taker),
           "a signal to the process: run on the thread that does not block it");
-    check(masks_signo == signo && masks_code == code && masks_pid == pid && signo == SIGUSR1 && pid == getpid(),
-          "its siginfo handed on with it: si_signo, si_code, si_pid as when run directly");
+    /* raise's is SI_TKILL, kill's SI_USER (sigqueue-1): the kernel's,
+     * carried through the hand-off. */
+    check(masks_signo == SIGUSR1 && masks_code == SI_USER && masks_pid == getpid() && code == SI_TKILL && pid == getpid(),
+          "its siginfo handed on with it: si_signo, kill's SI_USER and si_pid (raise's: SI_TKILL)");
     check(masks_blocks(SIGUSR1) && masks_seen() == 1, "this thread's mask is its own: SIGUSR1 still blocked here, run once");
     masks_stop_taker(taker);
 
@@ -3120,6 +5336,13 @@ static void pipes_nonblocking(void)
     int full_errno = errno;
     check(put == -1 && full_errno == EAGAIN && fills >= 1 && fills < 1000,
           "writes into an O_NONBLOCK pipe until it is full: then EAGAIN, not a wait");
+    /* What is left of its 64 KiB, less than PIPE_BUF, takes smaller
+     * writes (pipe-capacity-1: a pipe's room is in bytes); then even one
+     * byte is EAGAIN. */
+    int tail = 0;
+    while (tail < piece && write(ends[1], bytes, 1) == 1)
+        tail++;
+    check(fills * piece + tail == 65536, "the full pipe holds 64 KiB, as Linux's");
     errno = 0;
     check(write(ends[1], bytes, 1) == -1 && errno == EAGAIN, "a full pipe: even one byte is EAGAIN");
     struct pollfd out = {ends[1], POLLOUT, 0};
@@ -3147,32 +5370,173 @@ static void pipes_nonblocking(void)
     check(woke && waited_ms < 4000 && (intptr_t)drained == piece,
           "poll for POLLOUT on a full pipe: woken when another thread reads, not at its timeout");
 
-    /* What is left read back - the fills, less the one read, plus the
-     * partial write's, less the drainer's - then EAGAIN; the writer
-     * gone, the end. (FIONBIO above made the read end wait again.) */
+    /* What is left read back - the fills and the tail, less the one
+     * read, plus the partial write's, less the drainer's - then EAGAIN;
+     * the writer gone, the end. (FIONBIO above made the read end wait
+     * again.) */
     fcntl(ends[0], F_SETFL, O_NONBLOCK);
-    int drained_all = 1;
-    for (int i = 0; i < fills - 1; i++) {
-        ssize_t got = read(ends[0], back, (size_t)piece);
-        if (got <= 0)
-            drained_all = 0;
-        if (got <= 0)
-            break;
-    }
-    errno = 0;
-    check(drained_all && read(ends[0], &one, 1) == -1 && errno == EAGAIN, "everything written read back, then EAGAIN");
+    long left = 0;
+    ssize_t got;
+    while ((got = read(ends[0], back, (size_t)piece)) > 0)
+        left += got;
+    check(left == fills * piece + tail - piece && got == -1 && errno == EAGAIN, "everything written read back, then EAGAIN");
+    if (left != fills * piece + tail - piece)
+        printf("clib: %ld bytes left in the pipe, not %ld\n", left, fills * piece + tail - piece);
     close(ends[1]);
     check(read(ends[0], &one, 1) == 0, "the write end closed: an O_NONBLOCK read says the end (0), not EAGAIN");
     close(ends[0]);
 
-    /* Nobody reading: EPIPE, as a blocking write says. */
+    /* Nobody reading: SIGPIPE and EPIPE, as a blocking write says
+     * (k264-2; it was EPIPE alone) - caught here, or it would end
+     * this program. */
     check(pipe2(ends, O_NONBLOCK) == 0, "another pipe");
     close(ends[0]);
+    signal(SIGPIPE, count_pipe);
+    pipes_caught = 0;
     errno = 0;
-    check(write(ends[1], "x", 1) == -1 && errno == EPIPE, "an O_NONBLOCK write with the read end closed: EPIPE");
+    check(write(ends[1], "x", 1) == -1 && errno == EPIPE && pipes_caught == 1,
+          "an O_NONBLOCK write with the read end closed: SIGPIPE, then EPIPE");
+    signal(SIGPIPE, SIG_DFL);
     close(ends[1]);
     errno = 0;
     check(pipe2(ends, 0x40000000) == -1 && errno == EINVAL, "pipe2 with a flag it does not know: EINVAL");
+    alarm(0);
+}
+
+/* pipe-capacity-1: a pipe holds 64 KiB, as Linux's does, however small
+ * the writes (it held 32 messages: 32 writes of a byte filled it, and
+ * CPython's test_io.test_reentrant_write_* waited); and two writers'
+ * writes of up to PIPE_BUF bytes never mix. */
+static int capacity_alarms;
+static int capacity_ends[2];
+static size_t capacity_piece;
+
+static void capacity_alarm(int signal)
+{
+    (void)signal;
+    capacity_alarms++;
+}
+
+/* Writes 'A'+n runs of capacity_piece bytes, `rounds` times. */
+static void *capacity_writer(void *letter)
+{
+    static char runs[2][65536];
+    int n = (int)(intptr_t)letter;
+    memset(runs[n], 'A' + n, capacity_piece);
+    for (int i = 0; i < 40; i++)
+        if (write(capacity_ends[1], runs[n], capacity_piece) != (ssize_t)capacity_piece)
+            return (void *)1;
+    return NULL;
+}
+
+/* Two threads write runs of `piece` bytes into one pipe while this one
+ * reads: every run read back whole, one writer's. */
+static int capacity_two_writers(size_t piece)
+{
+    static char got[2 * 40 * 16384];
+    capacity_piece = piece;
+    if (pipe(capacity_ends) != 0)
+        return 0;
+    pthread_t writers[2];
+    pthread_create(&writers[0], NULL, capacity_writer, (void *)(intptr_t)0);
+    pthread_create(&writers[1], NULL, capacity_writer, (void *)(intptr_t)1);
+    size_t total = 2 * 40 * piece, have = 0;
+    while (have < total) {
+        /* Odd sizes: a run may come in pieces, but never mixed. */
+        ssize_t n = read(capacity_ends[0], got + have, have % 3 ? 777 : total - have);
+        if (n <= 0)
+            break;
+        have += (size_t)n;
+    }
+    void *a = NULL, *b = NULL;
+    pthread_join(writers[0], &a);
+    pthread_join(writers[1], &b);
+    close(capacity_ends[0]);
+    close(capacity_ends[1]);
+    int whole = have == total && a == NULL && b == NULL;
+    int runs[2] = {0, 0};
+    for (size_t at = 0; whole && at < total; at += piece) {
+        char first = got[at];
+        if (first != 'A' && first != 'B')
+            whole = 0;
+        for (size_t i = 1; whole && i < piece; i++)
+            if (got[at + i] != first)
+                whole = 0;
+        if (whole)
+            runs[first - 'A']++;
+    }
+    if (!whole || runs[0] != 40 || runs[1] != 40)
+        printf("clib: two writers of %zu bytes: %zu of %zu read, runs %d and %d\n", piece, have, total, runs[0], runs[1]);
+    return whole && runs[0] == 40 && runs[1] == 40;
+}
+
+static void pipe_capacity(void)
+{
+    static char back[65536];
+    alarm(60); /* a write that waits after all ends clib, saying so */
+    int ends[2];
+
+    /* 65536 writes of a byte, none waiting; the next one would. */
+    check(pipe2(ends, O_NONBLOCK) == 0, "a pipe for the capacity checks");
+    int written = 0;
+    for (int i = 0; i < 65536; i++) {
+        char byte = (char)i;
+        if (write(ends[1], &byte, 1) != 1)
+            break;
+        written++;
+    }
+    check(written == 65536, "a pipe holds 65536 bytes written one at a time (Linux's 64 KiB)");
+    if (written != 65536)
+        printf("clib: %d one-byte writes went into a pipe\n", written);
+    errno = 0;
+    char one = 'x';
+    check(write(ends[1], &one, 1) == -1 && errno == EAGAIN, "the 65537th byte: EAGAIN with O_NONBLOCK");
+    struct pollfd out = {ends[1], POLLOUT, 0};
+    check(poll(&out, 1, 0) == 0, "poll: the full pipe is not writable");
+    int in_order = 1, read_back = 0;
+    ssize_t got;
+    while ((got = read(ends[0], back, sizeof back)) > 0) {
+        for (ssize_t i = 0; i < got; i++)
+            if (back[i] != (char)(read_back + i))
+                in_order = 0;
+        read_back += (int)got;
+    }
+    check(read_back == 65536 && in_order && got == -1 && errno == EAGAIN, "all 65536 read back, in order, then EAGAIN");
+    check(poll(&out, 1, 0) == 1 && (out.revents & POLLOUT), "poll: the emptied pipe is writable");
+    close(ends[0]);
+    close(ends[1]);
+
+    /* The same on a blocking pipe: 65536 writes of a byte, none waits;
+     * the 65537th waits - until a handler without SA_RESTART ends it. */
+    check(pipe(ends) == 0, "a blocking pipe");
+    written = 0;
+    for (int i = 0; i < 65536; i++)
+        if (write(ends[1], "b", 1) == 1)
+            written++;
+    check(written == 65536, "65536 blocking writes of a byte: none waits");
+    struct sigaction action, old;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = capacity_alarm;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGALRM, &action, &old);
+    capacity_alarms = 0;
+    alarm(1);
+    errno = 0;
+    ssize_t late = write(ends[1], "c", 1);
+    int late_errno = errno;
+    alarm(0);
+    sigaction(SIGALRM, &old, NULL);
+    check(late == -1 && late_errno == EINTR && capacity_alarms == 1, "the 65537th waits (a handler without SA_RESTART ends it: EINTR)");
+    check(read(ends[0], back, sizeof back) > 0 && write(ends[1], "c", 1) == 1, "a read makes room again");
+    long pipe_buf = fpathconf(ends[1], _PC_PIPE_BUF);
+    close(ends[0]);
+    close(ends[1]);
+
+    /* PIPE_BUF's rule: writes of up to PIPE_BUF bytes from two writers
+     * are never mixed - small ones (joined in the kernel) and PIPE_BUF's. */
+    check(capacity_two_writers(100), "two writers of 100 bytes at a time: every run whole");
+    check(capacity_two_writers(4096), "two writers of 4096 bytes at a time: every run whole");
+    check(pipe_buf > 0 && pipe_buf <= 16384 && capacity_two_writers((size_t)pipe_buf), "two writers of PIPE_BUF bytes at a time: every run whole");
     alarm(0);
 }
 
@@ -3236,6 +5600,143 @@ static void *waited_interrupter(void *main_thread)
     return NULL;
 }
 
+/* named-sem-1 (J59): the child of named_semaphores_between, started as
+ * "clib sem-child NAME": opens the parent's semaphore by its name (no
+ * O_CREAT), waits on it - at most 10 s, so a semaphore that is not
+ * shared ends it rather than hangs it, and it must have been woken
+ * well before that - then posts it twice, the parent's answer. 0 if
+ * all of that worked. */
+static int sem_child(const char *name)
+{
+    sem_t *go = sem_open(name, 0);
+    if (go == SEM_FAILED)
+        return 2;
+    struct timespec deadline, began, ended;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 10;
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    if (sem_timedwait(go, &deadline) != 0)
+        return 3;
+    /* Woken by the parent's post, 100 ms after the start, not found at
+     * the deadline: sem_timedwait takes what is there when its time is
+     * up, so a wake lost between the programs would still say 0. */
+    clock_gettime(CLOCK_MONOTONIC, &ended);
+    if (ended.tv_sec - began.tv_sec >= 5)
+        return 6;
+    if (sem_post(go) != 0 || sem_post(go) != 0)
+        return 4;
+    return sem_close(go) == 0 ? 0 : 5;
+}
+
+/* Named semaphores (J59): semopen-1's checks of what sem_open refuses,
+ * and since named-sem-1 - /shm there (shm-idl-1) - the semaphores
+ * themselves: made once (O_EXCL), the same address for a second open
+ * in one program, the count kept across closes and opens and set only
+ * by its maker, a name removed while it is open, and two programs on
+ * one semaphore - the child waits, the parent posts, each sees the
+ * other's. */
+static void named_semaphores(void)
+{
+    char long_name[300];
+    memset(long_name, 'x', sizeof long_name - 1);
+    long_name[0] = '/';
+    long_name[sizeof long_name - 1] = '\0';
+    sem_t local;
+    errno = 0;
+    check(sem_open("nosl", 0) == SEM_FAILED && errno == EINVAL, "sem_open of a name without '/': EINVAL");
+    errno = 0;
+    check(sem_open("/a/b", O_CREAT, 0600, 1u) == SEM_FAILED && errno == EINVAL, "sem_open of a name with a second '/': EINVAL");
+    errno = 0;
+    check(sem_open("/", O_CREAT, 0600, 1u) == SEM_FAILED && errno == EINVAL, "sem_open of '/' alone: EINVAL");
+    errno = 0;
+    check(sem_open(long_name, O_CREAT, 0600, 1u) == SEM_FAILED && errno == ENAMETOOLONG, "sem_open of a long name: ENAMETOOLONG");
+    errno = 0;
+    check(sem_open("/clib-sem", O_CREAT, 0600, (unsigned)SEM_VALUE_MAX + 1u) == SEM_FAILED && errno == EINVAL,
+          "sem_open with a value past SEM_VALUE_MAX: EINVAL");
+    errno = 0;
+    check(sem_close(&local) == -1 && errno == EINVAL, "sem_close of a semaphore sem_open never gave: EINVAL");
+    errno = 0;
+    check(sem_unlink("clib-sem") == -1 && errno == EINVAL, "sem_unlink of a name without '/': EINVAL");
+
+    char name[48];
+    snprintf(name, sizeof name, "/clib-sem-%d", (int)getpid());
+    sem_unlink(name); /* a run before that ended early */
+    errno = 0;
+    check(sem_open(name, 0) == SEM_FAILED && errno == ENOENT, "sem_open without O_CREAT of a name not there: ENOENT");
+    sem_t *made = sem_open(name, O_CREAT | O_EXCL, 0600, 3u);
+    check(made != SEM_FAILED, "sem_open O_CREAT|O_EXCL makes a named semaphore");
+    if (made == SEM_FAILED)
+        return;
+    errno = 0;
+    check(sem_open(name, O_CREAT | O_EXCL, 0600, 1u) == SEM_FAILED && errno == EEXIST, "sem_open O_CREAT|O_EXCL of one there: EEXIST");
+    errno = 0;
+    check(shm_open(name, O_RDWR, 0) < 0 && errno == ENOENT, "a semaphore's name is not a shared memory object's (Linux's sem. prefix)");
+    sem_t *again = sem_open(name, 0);
+    int value = -1;
+    check(again == made && sem_getvalue(again, &value) == 0 && value == 3,
+          "a second sem_open of a name in one program: the same address, the maker's count");
+    check(sem_wait(made) == 0 && sem_getvalue(made, &value) == 0 && value == 2, "sem_wait on a named semaphore takes one");
+    check(sem_close(again) == 0 && sem_getvalue(made, &value) == 0 && value == 2, "sem_close of one of two opens: the other still works");
+    check(sem_close(made) == 0, "sem_close of the last open");
+    sem_t *reopened = sem_open(name, O_CREAT, 0600, 9u);
+    check(reopened != SEM_FAILED && sem_getvalue(reopened, &value) == 0 && value == 2,
+          "closed and opened again (O_CREAT with another value): the count kept, the value only its maker's");
+    if (reopened == SEM_FAILED) {
+        sem_unlink(name);
+        return;
+    }
+
+    check(sem_trywait(reopened) == 0 && sem_trywait(reopened) == 0 && sem_trywait(reopened) == -1 && errno == EAGAIN,
+          "the count taken down to 0: sem_trywait EAGAIN");
+
+    /* Removed while open. */
+    check(sem_unlink(name) == 0, "sem_unlink of a named semaphore that is open");
+    errno = 0;
+    check(sem_open(name, 0) == SEM_FAILED && errno == ENOENT, "sem_open of its name after: ENOENT");
+    check(sem_post(reopened) == 0 && sem_getvalue(reopened, &value) == 0 && value == 1, "the semaphore unlinked still works for who has it");
+    sem_t *fresh = sem_open(name, O_CREAT | O_EXCL, 0600, 0u);
+    check(fresh != SEM_FAILED && fresh != reopened && sem_getvalue(fresh, &value) == 0 && value == 0 &&
+              sem_getvalue(reopened, &value) == 0 && value == 1,
+          "a new semaphore of the same name is another, with its own count");
+    errno = 0;
+    check(sem_unlink(name) == 0 && sem_unlink(name) == -1 && errno == ENOENT, "sem_unlink of a name not there: ENOENT");
+    check((fresh == SEM_FAILED || sem_close(fresh) == 0) && sem_close(reopened) == 0, "both closed");
+}
+
+/* Two programs on one named semaphore (named-sem-1): one of its own,
+ * so that it is checked whatever named_semaphores found. The child
+ * (sem_child) sem_waits on the name, the parent posts it, and the
+ * child's two posts are seen here - through the memory the two map
+ * shared, and the shared futex (K211) that wakes the one from the
+ * other. */
+static void named_semaphores_between(void)
+{
+    char name[48];
+    snprintf(name, sizeof name, "/clib-sem2-%d", (int)getpid());
+    sem_unlink(name); /* a run before that ended early */
+    sem_t *go = sem_open(name, O_CREAT | O_EXCL, 0600, 0u);
+    int value = -1;
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    int status = -1;
+    if (go != SEM_FAILED && named > 0) {
+        self[named] = '\0';
+        char *argv[] = {self, "sem-child", name, NULL};
+        pid_t child = -1;
+        if (posix_spawn(&child, self, NULL, NULL, argv, environ) == 0) {
+            struct timespec moment = {0, 100 * 1000000L}; /* the child asleep in sem_wait by then, most likely */
+            nanosleep(&moment, NULL);
+            sem_post(go);
+            waitpid(child, &status, 0);
+        }
+    }
+    check(go != SEM_FAILED && WIFEXITED(status) && WEXITSTATUS(status) == 0 && sem_getvalue(go, &value) == 0 && value == 2,
+          "another program waits on a named semaphore, the parent's sem_post wakes it, and its two posts are seen here");
+    if (go != SEM_FAILED)
+        sem_close(go);
+    sem_unlink(name);
+}
+
 static void sigwait_checks(void)
 {
     alarm(120);
@@ -3263,9 +5764,9 @@ static void sigwait_checks(void)
     /* A pending one: taken, its handler not run, its siginfo filled. */
     raise(SIGUSR1);
     memset(&info, 0x5a, sizeof info);
-    check(sigtimedwait(&usr1, &info, &none) == SIGUSR1 && info.si_signo == SIGUSR1 && info.si_code == 0 &&
+    check(sigtimedwait(&usr1, &info, &none) == SIGUSR1 && info.si_signo == SIGUSR1 && info.si_code == SI_TKILL &&
               info.si_pid == getpid() && waited_handler_runs == 0,
-          "sigtimedwait: a pending SIGUSR1 taken, its handler not run, siginfo its number, SI_USER, this process");
+          "sigtimedwait: a pending SIGUSR1 taken, its handler not run, siginfo its number, raise's SI_TKILL, this process");
     sigset_t now_pending;
     sigpending(&now_pending);
     check(!sigismember(&now_pending, SIGUSR1), "and it is no longer pending");
@@ -3379,7 +5880,7 @@ static void sigwait_checks(void)
 
 /* ---- a child's SIGCHLD, and then waitpid WNOHANG (cmake-3) ---- */
 
-static volatile sig_atomic_t child_told;
+static volatile sig_atomic_t child_told, child_late;
 
 static void on_child(int signal)
 {
@@ -3387,12 +5888,177 @@ static void on_child(int signal)
     child_told = 1;
 }
 
+/* The time limit on one child's SIGCHLD (clib-chld-wait-1): a SIGCHLD
+ * the kernel never sends is a failed check, not a test that hangs. */
+static void on_child_late(int signal)
+{
+    (void)signal;
+    child_late = 1;
+}
+
+/* A child whose SIGCHLD never came: reaped if it ends within two
+ * seconds, by WNOHANG every 10 ms - a blocking waitpid could miss the
+ * same wake-up. 1 if it was reaped. */
+static int reap_within(pid_t child)
+{
+    for (int tries = 0; tries < 200; tries++) {
+        int status;
+        if (waitpid(child, &status, WNOHANG) == child)
+            return 1;
+        struct timespec ten = {0, 10000000};
+        nanosleep(&ten, NULL);
+    }
+    return 0;
+}
+
 /* POSIX: when SIGCHLD comes, the child is there to be waited for. A
  * program that waits for the signal and then asks with WNOHANG - as
  * libuv (ctest) and shells do - must find it, every time. The kernel
  * sends SIGCHLD just before it publishes the end (entry 105): this is
  * the tightest test of that order - the handler, then at once WNOHANG.
- * Fifty children, each this program again, ending at once. */
+ * Fifty children, each this program again, ending at once. Each
+ * SIGCHLD is waited for two seconds at most (SIGALRM): one that never
+ * comes is counted and said, and the check fails rather than hangs. */
+/* ppoll and pselect with a mask that lets SIGUSR1 in, while another
+ * thread sends it at staggered moments - before the call, as it sets
+ * the mask, as its wait begins, during the wait (ppoll-1). A handler
+ * run inside the call must end it with EINTR. Before ppoll-1, one run
+ * after the call had looked at its count of handlers and before its
+ * wait began was waited through: the call came back 0 at its timeout,
+ * the signal handled and lost to it. Most rounds miss that gap; the
+ * check is that none of 400 falls in it unseen. And none ends EINTR with
+ * no handler run: the sender thread, which blocks SIGUSR1, often takes
+ * it from the kernel itself and hands it on, and the kernel wakes every
+ * thread's wait for it - which poll took for EINTR (2 or 3 rounds in
+ * 400 before ppoll-1). */
+static volatile int race_handled;
+static int race_round, race_sent;
+static pthread_t race_waiter;
+
+static void race_on_usr1(int signal)
+{
+    (void)signal;
+    race_handled++;
+}
+
+static void *race_sender(void *unused)
+{
+    (void)unused;
+    for (int round = 1; round <= 400; round++) {
+        while (__atomic_load_n(&race_round, __ATOMIC_SEQ_CST) != round)
+            sched_yield();
+        /* 0 to 16 us after the round's start, in quarter microseconds. */
+        long long until = now_ns(CLOCK_MONOTONIC) + (round % 64) * 250LL;
+        while (now_ns(CLOCK_MONOTONIC) < until)
+            ;
+        pthread_kill(race_waiter, SIGUSR1);
+        __atomic_store_n(&race_sent, round, __ATOMIC_SEQ_CST);
+    }
+    return NULL;
+}
+
+static void masked_wait_race(void)
+{
+    alarm(120);
+    sigset_t usr1, open, old_mask;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    struct sigaction handler = {0}, old_usr1;
+    handler.sa_handler = race_on_usr1;
+    sigaction(SIGUSR1, &handler, &old_usr1);
+    /* Blocked but in the calls: the sender thread inherits it blocked. */
+    pthread_sigmask(SIG_BLOCK, &usr1, &old_mask);
+    open = old_mask;
+    sigdelset(&open, SIGUSR1);
+    struct timespec none = {0, 0}, tenth = {0, 100 * 1000000L};
+    sigtimedwait(&usr1, NULL, &none); /* nothing left over from before */
+    race_waiter = pthread_self();
+    race_round = race_sent = 0;
+    pthread_t sender;
+    if (pthread_create(&sender, NULL, race_sender, NULL) != 0) {
+        check(0, "ppoll/pselect race: a thread to send SIGUSR1");
+        pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+        sigaction(SIGUSR1, &old_usr1, NULL);
+        return;
+    }
+    int interrupted = 0, lost = 0, late = 0, wrong = 0;
+    for (int round = 1; round <= 400; round++) {
+        int before = race_handled;
+        __atomic_store_n(&race_round, round, __ATOMIC_SEQ_CST);
+        errno = 0;
+        int result;
+        if (round % 2) {
+            result = ppoll(NULL, 0, &tenth, &open);
+        } else {
+            result = pselect(0, NULL, NULL, NULL, &tenth, &open);
+        }
+        int error = errno;
+        int ran = race_handled != before;
+        /* This round's signal sent before the next is begun. */
+        long long give_up = now_ns(CLOCK_MONOTONIC) + 2000000000LL;
+        while (__atomic_load_n(&race_sent, __ATOMIC_SEQ_CST) != round && now_ns(CLOCK_MONOTONIC) < give_up)
+            sched_yield();
+        if (ran && result == -1 && error == EINTR) {
+            interrupted++;
+        } else if (ran && result == 0) {
+            lost++; /* handled inside the call, and waited through */
+        } else if (!ran && result == 0) {
+            late++; /* sent after the call: still pending, taken here */
+            sigtimedwait(&usr1, NULL, &none);
+        } else {
+            if (wrong++ == 0)
+                printf("clib: ppoll/pselect race, round %d: %d, errno %d, the handler %s\n", round, result, error,
+                       ran ? "run" : "not run");
+        }
+    }
+    pthread_join(sender, NULL);
+    sigtimedwait(&usr1, NULL, &none);
+    pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+    sigaction(SIGUSR1, &old_usr1, NULL);
+    alarm(0);
+    if (lost != 0 || wrong != 0)
+        printf("clib: ppoll/pselect race: %d interrupted, %d lost, %d late, %d otherwise\n", interrupted, lost, late, wrong);
+    check(lost == 0 && wrong == 0 && interrupted + late == 400,
+          "ppoll and pselect: a SIGUSR1 handled in the call ends it with EINTR, whenever it comes (400 rounds)");
+}
+
+/* Descriptors handed to a program it starts (open-max-1): each that is
+ * not close-on-exec goes to the child as one message on a channel filled
+ * before it starts, and a channel holds 32. A program may have 256
+ * open, so with 40 to hand on posix_spawn says EMFILE - and costs the
+ * parent none of them (what went were copies). Close-on-exec, they stay
+ * here, and the start works. */
+static void many_handed(void)
+{
+    enum { MANY = 40 };
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (named <= 0) {
+        check(0, "many handed: /proc/self/exe");
+        return;
+    }
+    self[named] = '\0';
+    int held[MANY], opened = 0;
+    while (opened < MANY && (held[opened] = open(self, O_RDONLY)) >= 0)
+        opened++;
+    check(opened == MANY, "40 descriptors open, not close-on-exec");
+    char *argv[] = {self, "exit", NULL};
+    pid_t child;
+    int error = posix_spawn(&child, self, NULL, NULL, argv, environ);
+    int still = 0;
+    for (int n = 0; n < opened; n++)
+        still += fcntl(held[n], F_GETFD) == 0;
+    check(error == EMFILE && still == opened, "40 to hand on: posix_spawn says EMFILE, and all 40 are still here");
+    for (int n = 0; n < opened; n++)
+        fcntl(held[n], F_SETFD, FD_CLOEXEC);
+    int status = -1;
+    error = posix_spawn(&child, self, NULL, NULL, argv, environ);
+    check(error == 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "the same 40 close-on-exec: the start works");
+    while (opened > 0)
+        close(held[--opened]);
+}
+
 static void child_signals(void)
 {
     char self[PATH_MAX];
@@ -3402,23 +6068,37 @@ static void child_signals(void)
         return;
     }
     self[named] = '\0';
-    struct sigaction action = {0}, old;
+    struct sigaction action = {0}, old, late = {0}, old_late;
     action.sa_handler = on_child;
     sigaction(SIGCHLD, &action, &old);
+    late.sa_handler = on_child_late;
+    sigaction(SIGALRM, &late, &old_late);
     sigset_t child_set, before;
     sigemptyset(&child_set);
     sigaddset(&child_set, SIGCHLD);
     sigprocmask(SIG_BLOCK, &child_set, &before);
-    int started = 0, missed = 0;
+    int started = 0, missed = 0, lost = 0;
     for (int n = 0; n < 50; n++) {
         child_told = 0;
+        child_late = 0;
         pid_t child;
         char *argv[] = {self, "exit", NULL};
         if (posix_spawn(&child, self, NULL, NULL, argv, environ) != 0)
             break;
         started++;
-        while (!child_told)
+        struct itimerval limit = {{0, 0}, {2, 0}}, off = {{0, 0}, {0, 0}};
+        setitimer(ITIMER_REAL, &limit, NULL);
+        while (!child_told && !child_late)
             sigsuspend(&before); /* SIGCHLD let in only here */
+        setitimer(ITIMER_REAL, &off, NULL);
+        if (!child_told) {
+            lost++;
+            if (!reap_within(child)) {
+                printf("clib: child %d never ended, nor its SIGCHLD came: child signals stopped at %d of 50\n", (int)child, started);
+                break;
+            }
+            continue;
+        }
         int status;
         if (waitpid(child, &status, WNOHANG) != child) {
             missed++;
@@ -3427,13 +6107,520 @@ static void child_signals(void)
     }
     sigprocmask(SIG_SETMASK, &before, NULL);
     sigaction(SIGCHLD, &old, NULL);
+    sigaction(SIGALRM, &old_late, NULL);
     if (started == 0) {
         printf("clib: child signals not checked: this program may not start programs\n");
         return;
     }
     if (missed)
         printf("clib: waitpid WNOHANG did not find %d of %d children after their SIGCHLD\n", missed, started);
-    check(started == 50 && missed == 0, "a child's SIGCHLD, then waitpid WNOHANG finds it: 50 times");
+    if (lost)
+        printf("clib: %d of %d children's SIGCHLD not seen in 2 s\n", lost, started);
+    check(started == 50 && missed == 0 && lost == 0, "a child's SIGCHLD, then waitpid WNOHANG finds it: 50 times");
+}
+
+/* Shared memory by name (J59): shm_open, ftruncate, mmap MAP_SHARED,
+ * shm_unlink - what sem_open is made on. The child, started as "clib
+ * shm-child NAME", opens the parent's object, finds the parent's bytes
+ * and writes its own; the parent sees them without anything copied. */
+static int shm_child(const char *name)
+{
+    int fd = shm_open(name, O_RDWR, 0);
+    if (fd < 0)
+        return 2;
+    char *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (shared == MAP_FAILED)
+        return 3;
+    if (strcmp(shared, "from the parent") != 0)
+        return 4;
+    strcpy(shared + 2048, "from the child");
+    return munmap(shared, 4096) == 0 ? 0 : 5;
+}
+
+/* A descriptor stays with the object it opened, and each mapping is as
+ * long as mmap was asked (the review of shm-idl-1). `name` is free;
+ * `page` the machine's page size. */
+static void shm_identity(const char *name, long page)
+{
+    int old = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    check(old >= 0, "shm_open makes a second shared memory object");
+    if (old < 0)
+        return;
+    int flags = fcntl(old, F_GETFL);
+    check(flags >= 0 && (flags & O_ACCMODE) == O_RDWR, "F_GETFL of a shared memory object opened O_RDWR: O_RDWR");
+    struct stat was, is;
+    check(fstat(old, &was) == 0 && was.st_size == 0, "fstat of one not sized: 0 bytes");
+    check(shm_unlink(name) == 0, "shm_unlink of one not sized");
+    int now = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    check(now >= 0 && ftruncate(now, 2 * page) == 0, "a new object of the same name, sized");
+    if (now < 0) {
+        close(old);
+        return;
+    }
+    check(fstat(old, &was) == 0 && was.st_size == 0 && fstat(now, &is) == 0 && is.st_size == 2 * page && was.st_ino != is.st_ino,
+          "an object removed before it was sized stays itself: not the new one of its name");
+    errno = 0;
+    check(ftruncate(old, page) != 0 && errno == EINVAL, "ftruncate of an object removed before it was sized: EINVAL, the new one untouched");
+    errno = 0;
+    check(mmap(NULL, (size_t)page, PROT_READ, MAP_SHARED, old, 0) == MAP_FAILED && errno == ENXIO,
+          "mmap of an object removed before it was sized: ENXIO, not the new one");
+    check(fstat(now, &is) == 0 && is.st_size == 2 * page, "the new object keeps its size");
+    close(old);
+    int again = shm_open(name, O_RDONLY, 0);
+    struct stat seen;
+    check(again >= 0 && fstat(again, &seen) == 0 && seen.st_ino == is.st_ino && (fcntl(again, F_GETFL) & O_ACCMODE) == O_RDONLY,
+          "two descriptors of one object: one st_ino; F_GETFL of an O_RDONLY one: O_RDONLY");
+    if (again >= 0) {
+        errno = 0;
+        check(ftruncate(again, 2 * page) != 0 && errno == EINVAL, "ftruncate through an O_RDONLY descriptor: EINVAL");
+        close(again);
+    }
+    /* A page of a two-page object, unmapped with the length it was
+     * mapped with: gone (msync of it: ENOMEM, not mapped) - before the
+     * review it stayed mapped for good. */
+    char *part = mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, now, 0);
+    check(part != MAP_FAILED, "mmap of the first page of a two-page object");
+    if (part != MAP_FAILED) {
+        part[0] = 'p';
+        check(msync(part, (size_t)page, MS_SYNC) == 0, "msync of a shared memory mapping");
+        check(munmap(part, (size_t)page) == 0, "munmap with the length it was mapped with");
+        errno = 0;
+        check(msync(part, (size_t)page, MS_SYNC) != 0 && errno == ENOMEM, "after that munmap it is not mapped any more");
+        char *both = mmap(NULL, (size_t)(2 * page), PROT_READ, MAP_SHARED, now, 0);
+        check(both != MAP_FAILED && both[0] == 'p', "the object keeps what was written through the mapping gone");
+        if (both != MAP_FAILED)
+            munmap(both, (size_t)(2 * page));
+    }
+    close(now);
+    shm_unlink(name);
+}
+
+static void shared_memory(void)
+{
+    long page = getpagesize();
+    char name[48];
+    snprintf(name, sizeof name, "/clib-shm-%d", (int)getpid());
+    shm_unlink(name); /* a run before that ended early */
+    errno = 0;
+    check(shm_open(name, O_RDWR, 0) < 0 && errno == ENOENT, "shm_open of a name not there: ENOENT");
+    errno = 0;
+    check(shm_open("/a/b", O_RDWR | O_CREAT, 0600) < 0 && errno == EINVAL, "shm_open of a name with '/' inside: EINVAL");
+    int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    check(fd >= 0, "shm_open makes a shared memory object");
+    if (fd < 0)
+        return;
+    errno = 0;
+    check(shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600) < 0 && errno == EEXIST, "shm_open O_EXCL of one there: EEXIST");
+    errno = 0;
+    check(mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED && errno == ENXIO,
+          "mmap of a shared memory object not sized yet: ENXIO");
+    check(ftruncate(fd, 12) == 0, "ftruncate sizes a shared memory object");
+    check(ftruncate(fd, 12) == 0, "ftruncate to the same size again");
+    errno = 0;
+    check(ftruncate(fd, 2 * page) != 0 && errno == ENOTSUP, "ftruncate to another size: ENOTSUP");
+    struct stat st;
+    check(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 12 && (st.st_mode & 0777) == 0600,
+          "fstat of a shared memory object: a file of its size and mode");
+    errno = 0;
+    check(mmap(NULL, (size_t)page, PROT_READ, MAP_SHARED, fd, (off_t)page) == MAP_FAILED && errno == EINVAL,
+          "mmap of a shared memory object from past its start: EINVAL");
+    errno = 0;
+    check(mmap(NULL, (size_t)(2 * page), PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED && errno == ENXIO,
+          "mmap of more than a shared memory object (its size, to a page): ENXIO");
+    char *shared = mmap(NULL, 12, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    check(shared != MAP_FAILED && (uintptr_t)shared % (uintptr_t)getpagesize() == 0, "mmap MAP_SHARED of a shared memory object");
+    close(fd);
+    if (shared == MAP_FAILED) {
+        shm_unlink(name);
+        return;
+    }
+    strcpy(shared, "from the parent"); /* past the 12 bytes: still its page, as on Unix */
+    int readonly = shm_open(name, O_RDONLY, 0);
+    check(readonly >= 0, "shm_open O_RDONLY of one there");
+    if (readonly >= 0) {
+        errno = 0;
+        check(mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, readonly, 0) == MAP_FAILED && errno == EACCES,
+              "mmap MAP_SHARED PROT_WRITE of an O_RDONLY one: EACCES");
+        char *seen = mmap(NULL, 4096, PROT_READ, MAP_SHARED, readonly, 0);
+        check(seen != MAP_FAILED && seen != shared && strcmp(seen, "from the parent") == 0,
+              "a second mapping of a shared memory object: the same bytes");
+        char *copy = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, readonly, 0);
+        check(copy != MAP_FAILED && strcmp(copy, "from the parent") == 0, "mmap MAP_PRIVATE of one: a copy of its bytes");
+        if (copy != MAP_FAILED) {
+            copy[0] = 'F';
+            check(shared[0] == 'f', "a write to a MAP_PRIVATE copy is not shared");
+            munmap(copy, 4096);
+        }
+        if (seen != MAP_FAILED) {
+            shared[1] = 'R';
+            check(seen[1] == 'R', "a write through one shared mapping is seen in another at once");
+            shared[1] = 'r';
+            munmap(seen, 4096);
+        }
+        close(readonly);
+    }
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    int status = -1;
+    if (named > 0) {
+        self[named] = '\0';
+        char *argv[] = {self, "shm-child", name, NULL};
+        pid_t child = -1;
+        if (posix_spawn(&child, self, NULL, NULL, argv, environ) == 0)
+            waitpid(child, &status, 0);
+    }
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "another program opens and maps the same shared memory object");
+    check(strcmp(shared + 2048, "from the child") == 0, "what the other program wrote is seen here");
+    check(shm_unlink(name) == 0, "shm_unlink");
+    errno = 0;
+    check(shm_open(name, O_RDWR, 0) < 0 && errno == ENOENT, "shm_open after shm_unlink: ENOENT");
+    errno = 0;
+    check(shm_unlink(name) != 0 && errno == ENOENT, "shm_unlink of a name not there: ENOENT");
+    check(strcmp(shared, "from the parent") == 0, "a mapping outlives its name and its descriptor");
+    check(munmap(shared, 12) == 0, "munmap of a shared memory object's mapping");
+    errno = 0;
+    check(msync(shared, 12, MS_SYNC) != 0 && errno == ENOMEM, "and it is not mapped any more");
+    shm_identity(name, page);
+}
+
+/* `clib share-child PATH`: maps the file shared, writable, writes "from
+ * the child" at byte 100 and ends - without msync or munmap: what it
+ * wrote must reach the file all the same (j79-shared-1). */
+static int share_child(const char *path)
+{
+    int fd = open(path, O_RDWR);
+    if (fd < 0)
+        return 2;
+    char *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (shared == MAP_FAILED)
+        return 3;
+    memcpy(shared + 100, "from the child", 14);
+    return 0;
+}
+
+/* `clib share-close PATH` (j79-shared-1, the review's bug 8): maps the
+ * file shared and writable, then closes every descriptor it has - its
+ * own, and a closefrom's worth, dup2 over the number first - writes
+ * "after close" at byte 200 and unmaps. The mapping's hold is no
+ * descriptor: what it wrote must reach the file all the same. */
+static int share_close(const char *path)
+{
+    int fd = open(path, O_RDWR);
+    if (fd < 0)
+        return 2;
+    char *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (shared == MAP_FAILED)
+        return 3;
+    int other = open(path, O_RDONLY);
+    if (other < 0 || dup2(other, fd) != fd)
+        return 4;
+    for (int other = 3; other < 256; other++)
+        close(other);
+    memcpy(shared + 200, "after close", 11);
+    return munmap(shared, 4096) == 0 ? 0 : 5;
+}
+
+/* `clib share-fds`: how many descriptors from 3 to 255 it was given, as
+ * its exit status. */
+static int share_fds(void)
+{
+    int count = 0;
+    for (int fd = 3; fd < 256; fd++)
+        count += fcntl(fd, F_GETFD) >= 0;
+    return count;
+}
+
+/* Starts `clib WHAT [ARG]` - its standard output appended to `out` if
+ * that is not NULL - and waits: its exit status, or -1. */
+static int share_run(const char *what, const char *arg, const char *out)
+{
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    int status = -1;
+    if (named <= 0)
+        return -1;
+    self[named] = '\0';
+    char *argv[] = {self, (char *)what, (char *)arg, NULL};
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0)
+        return -1;
+    if (out != NULL && posix_spawn_file_actions_addopen(&actions, 1, out, O_WRONLY | O_APPEND, 0) != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        return -1;
+    }
+    pid_t child = -1;
+    int started = posix_spawn(&child, self, &actions, NULL, argv, environ) == 0;
+    posix_spawn_file_actions_destroy(&actions);
+    if (!started || waitpid(child, &status, 0) != child)
+        return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* Starts `clib share-child path` and waits: its exit status, or -1. */
+static int share_child_run(const char *path)
+{
+    return share_run("share-child", path, NULL);
+}
+
+/* A file of `size` bytes of `byte` at `path`, made anew: its descriptor,
+ * open to read and write, or -1. */
+static int share_file(const char *path, size_t size, int byte)
+{
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    char *fill = malloc(size);
+    int made = fd >= 0 && fill != NULL;
+    if (made) {
+        memset(fill, byte, size);
+        made = write(fd, fill, size) == (ssize_t)size;
+    }
+    free(fill);
+    if (!made && fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+/* What the review of j79-shared-1 found, each by the way a program
+ * meets it: a file saved by a rename over it while mapped (the old
+ * file's pages never reach the new one); `cmd >> file` while mapped (the
+ * stream's bytes kept); two mappings of different lengths (one object,
+ * grown: neither undoes what the other wrote); a write() past the end (no
+ * mapping bytes in the hole); the mapping's hold no descriptor (a child
+ * is given none, and closing every descriptor loses no write). */
+static void shared_mappings_reviewed(void)
+{
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    char back[32] = "";
+    struct stat st;
+
+    /* An atomic save: the new contents written to another name and
+     * renamed over the mapped file. */
+    const char *path = "clibsaved";
+    int fd = share_file(path, 100, 'o');
+    char *old = fd >= 0 ? mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    check(old != MAP_FAILED, "a file mapped shared, to be saved over");
+    if (old != MAP_FAILED) {
+        old[0] = 'M';
+        int saved = share_file("clibsaved.new", 11, 'n');
+        check(saved >= 0 && pwrite(saved, "replacement", 11, 0) == 11 && close(saved) == 0 && rename("clibsaved.new", path) == 0,
+              "a new file renamed over the mapped one");
+        old[1] = 'L';
+        int now = open(path, O_RDONLY);
+        check(now >= 0 && pread(now, back, 11, 0) == 11 && memcmp(back, "replacement", 11) == 0
+                  && fstat(now, &st) == 0 && st.st_size == 11,
+              "the saved file has its own bytes, none of the old mapping's");
+        char *fresh = now >= 0 ? mmap(NULL, page, PROT_READ, MAP_SHARED, now, 0) : MAP_FAILED;
+        check(fresh != MAP_FAILED && memcmp(fresh, "replacement", 11) == 0 && old[0] == 'M' && old[1] == 'L',
+              "a mapping of the saved file shows it; the old mapping keeps the old file");
+        if (fresh != MAP_FAILED)
+            munmap(fresh, page);
+        munmap(old, page);
+        check(now >= 0 && pread(now, back, 11, 0) == 11 && memcmp(back, "replacement", 11) == 0,
+              "the old mapping gone, the saved file is still as saved");
+        if (now >= 0)
+            close(now);
+    }
+    if (fd >= 0)
+        close(fd);
+    unlink(path);
+
+    /* `>>` into a mapped file: an output stream. */
+    path = "clibappended";
+    fd = share_file(path, 100, 'b');
+    char *m = fd >= 0 ? mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    if (m != MAP_FAILED) {
+        m[5] = 'M';
+        check(share_run("share-append", "appended!", path) == 0, "another program's output appended to the mapped file");
+        check(fstat(fd, &st) == 0 && st.st_size == 109 && memcmp(m + 100, "appended!", 9) == 0,
+              "the stream's bytes are in the file and in the mapping");
+        m[6] = 'N';
+        check(msync(m, 2 * page, MS_SYNC) == 0 && pread(fd, back, 9, 100) == 9 && memcmp(back, "appended!", 9) == 0
+                  && pread(fd, back, 2, 5) == 2 && memcmp(back, "MN", 2) == 0,
+              "written through the mapping after: the appended bytes kept");
+        munmap(m, 2 * page);
+    } else {
+        check(0, "a file mapped shared, to be appended to");
+    }
+    if (fd >= 0)
+        close(fd);
+    unlink(path);
+
+    /* Two mappings of different lengths: the longer one, made second,
+     * grows the file's one object (the third review) - one copy of each
+     * page, so a write through one is in the other at once. */
+    path = "clibtwo";
+    fd = share_file(path, 100, 't');
+    char *shorter = fd >= 0 ? mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    char *longer = fd >= 0 ? mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    check(shorter != MAP_FAILED && longer != MAP_FAILED, "two shared mappings of a file, the second longer");
+    if (shorter != MAP_FAILED && longer != MAP_FAILED) {
+        char c = 0;
+        longer[10] = 'B';
+        check(shorter[10] == 'B', "two mappings of different lengths are one page: the write is in the other at once");
+        check(pread(fd, &c, 1, 10) == 1 && c == 'B' && shorter[10] == 'B', "what the longer wrote is in the file and the shorter");
+        longer[10] = 'C';
+        check(fstat(fd, &st) == 0 && pread(fd, &c, 1, 10) == 1 && c == 'C', "the shorter's old page never undoes it");
+        shorter[20] = 'A';
+        longer[30] = 'b';
+        check(msync(shorter, page, MS_SYNC) == 0 && pread(fd, back, 21, 10) == 21 && back[0] == 'C' && back[10] == 'A' && back[20] == 'b'
+                  && shorter[30] == 'b' && longer[20] == 'A',
+              "both write one page: both kept, each sees the other's");
+        /* A write() past the end: the hole is zeros in the file and in
+         * both mappings, whatever a mapping had written there. */
+        longer[200] = 'J';
+        shorter[300] = 'K';
+        check(pwrite(fd, "far", 3, (off_t)(2 * page)) == 3, "a write() past the end of the mapped file");
+        check(pread(fd, back, 1, 200) == 1 && back[0] == 0 && pread(fd, back, 1, 300) == 1 && back[0] == 0
+                  && longer[200] == 0 && shorter[300] == 0 && memcmp(longer + 2 * page, "far", 3) == 0,
+              "no mapping's bytes in the hole a write() past the end made");
+    }
+    if (shorter != MAP_FAILED)
+        munmap(shorter, page);
+    if (longer != MAP_FAILED)
+        munmap(longer, 4 * page);
+    if (fd >= 0)
+        close(fd);
+    unlink(path);
+
+    /* The hold: no descriptor. */
+    path = "clibheld";
+    fd = share_file(path, 300, 'h');
+    int before = share_run("share-fds", NULL, NULL);
+    int here = share_fds();
+    char *held = fd >= 0 ? mmap(NULL, page, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    check(held != MAP_FAILED && share_fds() == here, "a shared mapping takes no descriptor");
+    int during = share_run("share-fds", NULL, NULL);
+    check(held != MAP_FAILED && before >= 0 && during == before, "a child is given no descriptor for a shared mapping's hold");
+    if (held != MAP_FAILED)
+        munmap(held, page);
+    check(share_run("share-close", path, NULL) == 0, "a program maps the file, closes every descriptor, writes and unmaps");
+    check(pread(fd, back, 11, 200) == 11 && memcmp(back, "after close", 11) == 0, "what it wrote after closing them reached the file");
+    if (fd >= 0)
+        close(fd);
+    unlink(path);
+}
+
+/* A file's shared mappings (J79, j79-shared-1): one set of pages for
+ * every mapping, what one writes seen at once by the others, by read()
+ * and by another program, a write() seen by the mappings, msync, a file
+ * cut under a mapping (zeros past its new end, no SIGBUS), a mapping
+ * never making the file longer, and 64 MiB mapped and touched here and
+ * there - each page read in only when touched. */
+static void shared_mappings(void)
+{
+    const char *path = "clibshared";
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size_t file = 2 * page + 100;
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    char *fill = malloc(file);
+    int made = fd >= 0 && fill != NULL;
+    if (made) {
+        memset(fill, 'a', file);
+        made = write(fd, fill, file) == (ssize_t)file;
+    }
+    free(fill);
+    check(made, "a file to map shared");
+    if (!made) {
+        if (fd >= 0)
+            close(fd);
+        unlink(path);
+        return;
+    }
+    /* 64 MiB mapped first: the file's one object is that long, and every
+     * shorter mapping after it is inside it. */
+    size_t big = (size_t)64 << 20;
+    char *wide = mmap(NULL, big, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    char *one = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    char *two = mmap(NULL, 3 * page, PROT_READ, MAP_SHARED, fd, 0);
+    check(one != MAP_FAILED && two != MAP_FAILED && one != two, "two shared mappings of a file, one writable");
+    if (one == MAP_FAILED || two == MAP_FAILED) {
+        if (wide != MAP_FAILED)
+            munmap(wide, big);
+        close(fd);
+        unlink(path);
+        return;
+    }
+    char c = 0;
+    one[10] = 'X';
+    check(two[10] == 'X', "a write through one shared mapping of a file is seen in another at once");
+    check(pread(fd, &c, 1, 10) == 1 && c == 'X', "and by read(), at once");
+    check(pwrite(fd, "W", 1, (off_t)page + 5) == 1 && one[page + 5] == 'W' && two[page + 5] == 'W',
+          "a write() to the file is seen in its shared mappings");
+    check(one[2 * page + 99] == 'a' && one[2 * page + 100] == 0 && two[3 * page - 1] == 0,
+          "a shared mapping reads zeros past the file's end");
+    one[2 * page + 200] = 'Z';
+    struct stat st;
+    check(msync(one, 3 * page, MS_SYNC) == 0 && fstat(fd, &st) == 0 && st.st_size == (off_t)file,
+          "msync of a shared mapping; written past the end, the file no longer");
+
+    /* Another descriptor of the file, read only: the same pages; not
+     * writable through it. */
+    int reader = open(path, O_RDONLY);
+    char *three = reader >= 0 ? mmap(NULL, page, PROT_READ, MAP_SHARED, reader, 0) : MAP_FAILED;
+    check(three != MAP_FAILED && three[10] == 'X', "a shared mapping through another descriptor: the same bytes");
+    errno = 0;
+    check(reader >= 0 && mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, reader, 0) == MAP_FAILED && errno == EACCES,
+          "mmap MAP_SHARED PROT_WRITE of a file open only to read: EACCES");
+    /* At an offset: inside the same object. */
+    char *at = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)page);
+    if (at != MAP_FAILED)
+        at[6] = 'Q';
+    check(at != MAP_FAILED && at[5] == 'W' && one[page + 6] == 'Q', "a shared mapping at an offset: the same pages");
+
+    /* Another program maps the file and writes - and ends without
+     * munmap: seen here at once. */
+    check(share_child_run(path) == 0, "another program maps the same file shared and writes");
+    check(memcmp(one + 100, "from the child", 14) == 0, "what the other program wrote is seen in this mapping");
+
+    /* The 64 MiB mapping, touched every MiB: zeros past the file, and the
+     * same pages as the others. Each page is read in only when touched
+     * (the file service says how many it read when the object goes). */
+    int zeros = wide != MAP_FAILED;
+    for (size_t at_mib = 1; zeros && at_mib < 64; at_mib++)
+        zeros = wide[at_mib << 20] == 0;
+    check(wide != MAP_FAILED && wide[10] == 'X' && zeros && wide[big - 1] == 0,
+          "a 64 MiB shared mapping touched every MiB: the file's bytes, then zeros");
+    if (wide != MAP_FAILED) {
+        wide[11] = 'Y';
+        check(one[11] == 'Y', "and it is the same pages as the others");
+        check(munmap(wide, big) == 0, "munmap of the 64 MiB shared mapping");
+    }
+
+    /* Cut under the mappings: zeros past the new end, no SIGBUS; what is
+     * written there never reaches the file. */
+    check(ftruncate(fd, (off_t)page + 8) == 0, "ftruncate under a shared mapping");
+    check(one[page + 7] == 'a' && one[page + 8] == 0 && two[page + 9] == 0 && two[2 * page] == 0,
+          "a file cut under a shared mapping reads zeros past its new end");
+    one[page + 20] = 'P';
+    check(msync(one, 3 * page, MS_SYNC) == 0 && fstat(fd, &st) == 0 && st.st_size == (off_t)page + 8,
+          "written past the new end: the file still as cut");
+
+    if (at != MAP_FAILED)
+        munmap(at, page);
+    if (three != MAP_FAILED)
+        munmap(three, page);
+    if (reader >= 0)
+        close(reader);
+    check(munmap(one, 3 * page) == 0 && munmap(two, 3 * page) == 0, "munmap of shared mappings of a file");
+    close(fd);
+
+    /* Nothing maps it here now: another program maps it, writes and ends;
+     * the file then has what it wrote. */
+    fd = open(path, O_WRONLY);
+    check(fd >= 0 && pwrite(fd, "--------------", 14, 100) == 14 && close(fd) == 0, "the other program's bytes written over");
+    check(share_child_run(path) == 0, "another program maps it alone, writes, ends");
+    fd = open(path, O_RDONLY);
+    char back[16] = "";
+    check(fd >= 0 && pread(fd, back, 14, 100) == 14 && memcmp(back, "from the child", 14) == 0
+              && pread(fd, &c, 1, 11) == 1 && c == 'Y',
+          "the file has what each mapping wrote, after they are gone");
+    if (fd >= 0)
+        close(fd);
+    unlink(path);
+    shared_mappings_reviewed();
 }
 
 /* Where this program's code is (aslr-c-1, K25). Built position-
@@ -3441,21 +6628,1395 @@ static void child_signals(void)
  * at random in the terabyte from 4 GiB (its ASLR self-test checks that
  * range and that the place changes); linked at 4 MiB (user.ld), it is
  * there - with "aslr=off", or built for a fixed address. */
+/* What LLDB needs of the library (libc-gaps-1, from K262's trial
+ * compile): getpeername, the users one by one, timegm, and mkfifo and the
+ * pseudo-terminal calls - which fail here, with POSIX's reasons. */
+/* The vector registers (K172, k172-6): on s390x where the kernel keeps
+ * v0-v31 (AT_HWCAP's VXRS), each thread's own and kept across a signal
+ * handler. Each holder fills all 32 from a pattern of its own, then
+ * spins in assembly - touching no vector - until a ticker thread's count
+ * moves, and stores them: whatever changed them did so while the holder
+ * was off its CPU or in a handler. Pinned to CPU 0 first, ticker and two
+ * holders, so that the count moves only while a holder is switched out
+ * and back; then on every CPU, three holders and the ticker at once.
+ * Last, a handler that loads other values into every vector, sent to a
+ * thread holding its own: libc's signal entry must put them back. The
+ * vector instructions are asked for in the assembly only (.machine), so
+ * this builds for z10 and for z13 (cprogs-s390x S390X_MARCH=z13). */
+#if defined(__s390x__)
+#include <sys/auxv.h>
+
+struct vx_state {
+    uint64_t w[64]; /* v0-v31, 16 bytes each */
+};
+
+static atomic_long vx_ticks;
+static atomic_int vx_stop;
+static atomic_long vx_handled;
+static atomic_int vx_loaded;
+
+#ifdef __VX__
+#define VX_CLOBBERS , "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", \
+                      "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31"
+#else
+#define VX_CLOBBERS , "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15"
+#endif
+
+static void vx_fill(struct vx_state *s, uint64_t seed)
+{
+    for (int i = 0; i < 32; i++) {
+        uint64_t x = (seed << 40) ^ (0x5EED0000u + (uint64_t)i) ^ ((uint64_t)i << 56);
+        s->w[2 * i] = x;
+        s->w[2 * i + 1] = ~x ^ seed;
+    }
+}
+
+/* Loads v0-v31 from in, says so (loaded), spins until *watch moves (or
+ * a long while: then 0), and stores them in out. */
+static int vx_hold(const struct vx_state *in, struct vx_state *out, atomic_long *watch, atomic_int *loaded)
+{
+    long limit = 400000000;
+    __asm__ volatile(".machine push\n\t"
+                     ".machine z13\n\t"
+                     "vlm %%v0, %%v15, 0(%[in])\n\t"
+                     "vlm %%v16, %%v31, 256(%[in])\n\t"
+                     "lg %%r0, 0(%[watch])\n\t"
+                     "mvhi 0(%[loaded]), 1\n\t"
+                     "0: lg %%r1, 0(%[watch])\n\t"
+                     "cgr %%r0, %%r1\n\t"
+                     "jne 1f\n\t"
+                     "brctg %[limit], 0b\n\t"
+                     "1: vstm %%v0, %%v15, 0(%[out])\n\t"
+                     "vstm %%v16, %%v31, 256(%[out])\n\t"
+                     ".machine pop"
+                     : [limit] "+d"(limit)
+                     : [in] "a"(in), [out] "a"(out), [watch] "a"(watch), [loaded] "a"(loaded)
+                     : "r0", "r1", "cc", "memory" VX_CLOBBERS);
+    return limit != 0;
+}
+
+static void vx_pin(int cpu)
+{
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    sched_setaffinity(0, sizeof set, &set);
+}
+
+struct vx_holder {
+    int pinned, seed, rounds, moved, bad;
+};
+
+static void *vx_ticker(void *pinned)
+{
+    if (pinned)
+        vx_pin(0);
+    while (!atomic_load(&vx_stop))
+        atomic_fetch_add(&vx_ticks, 1);
+    return NULL;
+}
+
+static void *vx_holder(void *argument)
+{
+    struct vx_holder *h = argument;
+    static atomic_int unused;
+    if (h->pinned)
+        vx_pin(0);
+    for (int r = 0; r < h->rounds; r++) {
+        struct vx_state in, out;
+        vx_fill(&in, (uint64_t)(h->seed * 64 + r + 1));
+        memset(&out, 0, sizeof out);
+        h->moved += vx_hold(&in, &out, &vx_ticks, &unused);
+        h->bad += memcmp(&in, &out, sizeof in) != 0;
+    }
+    return NULL;
+}
+
+/* Runs `holders` holders and the ticker, pinned to CPU 0 or not; the
+ * rounds each saw the count move in, and those whose registers changed. */
+static void vx_round(int pinned, int holders, int rounds, int *moved, int *bad)
+{
+    pthread_t ticker, thread[4];
+    struct vx_holder h[4];
+    atomic_store(&vx_stop, 0);
+    pthread_create(&ticker, NULL, vx_ticker, pinned ? (void *)1 : NULL);
+    for (int i = 0; i < holders; i++) {
+        h[i] = (struct vx_holder){ pinned, i + 1 + 4 * pinned, rounds, 0, 0 };
+        pthread_create(&thread[i], NULL, vx_holder, &h[i]);
+    }
+    *moved = *bad = 0;
+    for (int i = 0; i < holders; i++) {
+        pthread_join(thread[i], NULL);
+        *moved += h[i].moved;
+        *bad += h[i].bad;
+    }
+    atomic_store(&vx_stop, 1);
+    pthread_join(ticker, NULL);
+}
+
+static void vx_clobber(int signal)
+{
+    static struct vx_state junk;
+    (void)signal;
+    vx_fill(&junk, 0xBADBAD);
+    __asm__ volatile(".machine push\n\t"
+                     ".machine z13\n\t"
+                     "vlm %%v0, %%v15, 0(%0)\n\t"
+                     "vlm %%v16, %%v31, 256(%0)\n\t"
+                     ".machine pop"
+                     :
+                     : "a"(&junk)
+                     : "memory" VX_CLOBBERS);
+    atomic_fetch_add(&vx_handled, 1);
+}
+
+static void *vx_sender(void *target)
+{
+    while (!atomic_load(&vx_loaded))
+        sched_yield();
+    pthread_kill(*(pthread_t *)target, SIGUSR1);
+    return NULL;
+}
+
+static void vector_registers(void)
+{
+    if (!(getauxval(AT_HWCAP) & HWCAP_S390_VXRS)) {
+        skip(5, "the vector registers' checks", "the machine has no vector facility, or the kernel does not keep v0-v31");
+        return;
+    }
+    cpu_set_t all;
+    sched_getaffinity(0, sizeof all, &all);
+    int moved, bad;
+    const int rounds = 6;
+    vx_round(1, 2, rounds, &moved, &bad);
+    check(bad == 0, "vectors: two threads on CPU 0 keep their v0-v31 across switches");
+    check(moved == 2 * rounds, "vectors: on CPU 0, each round's holder was switched out and back (the ticker ran)");
+    int switched = moved;
+    vx_round(0, 3, rounds, &moved, &bad);
+    check(bad == 0, "vectors: three threads and a ticker on every CPU at once keep their v0-v31");
+
+    struct sigaction action, old;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = vx_clobber;
+    sigaction(SIGUSR1, &action, &old);
+    pthread_t me = pthread_self(), sender;
+    struct vx_state in, out;
+    vx_fill(&in, 77);
+    memset(&out, 0, sizeof out);
+    atomic_store(&vx_loaded, 0);
+    long before = atomic_load(&vx_handled);
+    pthread_create(&sender, NULL, vx_sender, &me);
+    int ran = vx_hold(&in, &out, &vx_handled, &vx_loaded);
+    pthread_join(sender, NULL);
+    sigaction(SIGUSR1, &old, NULL);
+    check(ran && atomic_load(&vx_handled) == before + 1, "vectors: a handler that changes every vector ran while v0-v31 were held");
+    check(memcmp(&in, &out, sizeof in) == 0, "vectors: v0-v31 are back after the handler (libc's signal entry keeps them)");
+    sched_setaffinity(0, sizeof all, &all);
+    if (bad == 0 && memcmp(&in, &out, sizeof in) == 0)
+        printf("library: vectors: v0-v31 kept across %d switches on CPU 0, %d rounds of three threads on every CPU, and a handler that changed them all\n",
+               switched, 3 * rounds);
+}
+#else
+static void vector_registers(void)
+{
+    skip(5, "the vector registers' checks", "s390x's only (K172)");
+}
+#endif
+
+static void for_lldb(void)
+{
+    struct tm t;
+    memset(&t, 0, sizeof t);
+    t.tm_year = 126;
+    t.tm_mon = 11;
+    t.tm_mday = 19;
+    t.tm_hour = 12;
+    t.tm_isdst = 1;
+    check(timegm(&t) == 1797681600 && t.tm_isdst == 0 && t.tm_wday == 6 && t.tm_yday == 352,
+          "timegm: 2026-12-19 12:00 UTC, its weekday and day of the year");
+    t.tm_mon = 13; /* February of the next year */
+    t.tm_mday = 29; /* is 1 March */
+    t.tm_hour = -1;
+    check(timegm(&t) == 1803855600 && t.tm_mon == 1 && t.tm_mday == 28 && t.tm_hour == 23 && t.tm_year == 127,
+          "timegm puts fields out of range right");
+    memset(&t, 0, sizeof t);
+    t.tm_year = 2147483647;
+    t.tm_mday = 1;
+    errno = 0;
+    check(timegm(&t) == (time_t)-1 && errno == EOVERFLOW && t.tm_year == 2147483647,
+          "timegm of a year tm_year cannot hold: -1, EOVERFLOW, the fields left");
+
+    setpwent();
+    errno = 0;
+    check(getpwent() == NULL && errno == 0, "getpwent: no users, as getpwnam finds none");
+    endpwent();
+
+    errno = 0;
+    check(mkfifo("welcome", 0600) == -1 && errno == EEXIST, "mkfifo of a name taken: EEXIST");
+    errno = 0;
+    check(mkfifo("clib-fifo", 0600) == -1 && errno == ENOSYS && access("clib-fifo", F_OK) == -1,
+          "mkfifo: ENOSYS, no FIFOs here, and nothing made");
+    errno = 0;
+    check(mkfifo("clib-no-such-dir/fifo", 0600) == -1 && errno == ENOENT,
+          "mkfifo in a directory that is not there: ENOENT");
+    errno = 0;
+    check(posix_openpt(O_RDWR | O_NOCTTY) == -1 && errno == ENOSYS, "posix_openpt: ENOSYS, no pseudo-terminals");
+    int file = open("welcome", O_RDONLY);
+    errno = 0;
+    check(file >= 0 && grantpt(file) == -1 && errno == EINVAL && unlockpt(file) == -1 && errno == EINVAL,
+          "grantpt, unlockpt: a file is no master (EINVAL)");
+    errno = 0;
+    check(grantpt(999) == -1 && errno == EBADF, "grantpt of no descriptor: EBADF");
+
+    struct sockaddr_in peer;
+    socklen_t length = sizeof peer;
+    errno = 0;
+    check(getpeername(file, (struct sockaddr *)&peer, &length) == -1 && errno == ENOTSOCK, "getpeername of a file: ENOTSOCK");
+    close(file);
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    if (l < 0)
+        return; /* no network for this program */
+    struct sockaddr_in here;
+    memset(&here, 0, sizeof here);
+    here.sin_family = AF_INET;
+    here.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    length = sizeof here;
+    errno = 0;
+    check(getpeername(l, (struct sockaddr *)&peer, &length) == -1 && errno == ENOTCONN, "getpeername of a fresh socket: ENOTCONN");
+    check(bind(l, (struct sockaddr *)&here, sizeof here) == 0 && listen(l, 1) == 0 &&
+              getsockname(l, (struct sockaddr *)&here, &length) == 0,
+          "a listening socket on 127.0.0.1");
+    here.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    errno = 0;
+    check(getpeername(l, (struct sockaddr *)&peer, &length) == -1 && errno == ENOTCONN, "getpeername of a listener: ENOTCONN");
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    check(connect(c, (struct sockaddr *)&here, sizeof here) == 0, "connected to it");
+    int a = accept(l, NULL, NULL);
+    memset(&peer, 0, sizeof peer);
+    length = sizeof peer;
+    check(getpeername(c, (struct sockaddr *)&peer, &length) == 0 && length == sizeof peer && peer.sin_family == AF_INET &&
+              peer.sin_port == here.sin_port && peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK),
+          "getpeername: the listener's address and port");
+    struct sockaddr_in mine;
+    socklen_t mine_length = sizeof mine;
+    length = sizeof peer;
+    check(a >= 0 && getsockname(c, (struct sockaddr *)&mine, &mine_length) == 0 &&
+              getpeername(a, (struct sockaddr *)&peer, &length) == 0 && peer.sin_port == mine.sin_port &&
+              peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK),
+          "and the accepted end's: the connecting port");
+    close(a);
+    close(c);
+    close(l);
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    memset(&peer, 0, sizeof peer);
+    length = sizeof peer;
+    check(u >= 0 && connect(u, (struct sockaddr *)&here, sizeof here) == 0 &&
+              getpeername(u, (struct sockaddr *)&peer, &length) == 0 && peer.sin_port == here.sin_port,
+          "getpeername of a connected datagram socket: where it was connected");
+    close(u);
+}
+
+/* ---- EINTR (eintr-1): a call that waits, and a signal's handler ----
+ *
+ * POSIX's rule, per handler: a read, write, waitpid, sem_wait... that a
+ * handler without SA_RESTART interrupts fails with EINTR (a write that
+ * moved bytes says how many); with SA_RESTART it goes on. poll,
+ * nanosleep and sem_timedwait fail with EINTR either way. An ignored
+ * signal, or one whose default does nothing, never interrupts.
+ *
+ * Another thread sends the signal to this one (pthread_kill) every
+ * 50 ms until the call has returned - one sent before the call began
+ * waiting would only run its handler, and the call wait on, as on
+ * Linux - or, for the calls that must go on, three times and then
+ * gives them what they wait for. */
+
+static volatile sig_atomic_t eintr_caught;
+
+static void on_eintr(int signal)
+{
+    (void)signal;
+    eintr_caught++;
+}
+
+struct eintr_poker {
+    pthread_t target;
+    int signal;
+    int times;    /* signals sent at most, 50 ms apart */
+    int write_fd; /* then one byte written here, if not -1 */
+    sem_t *post;  /* or posted, if not null */
+    int process;  /* sent to the process (kill), blocked in the sender */
+    int stop;
+    pthread_t thread;
+};
+
+static void eintr_nap(long ms)
+{
+    struct timespec nap = {ms / 1000, (ms % 1000) * 1000000L};
+    while (nanosleep(&nap, &nap) != 0 && errno == EINTR) {
+    }
+}
+
+static void *eintr_poke(void *arg)
+{
+    struct eintr_poker *poker = arg;
+    if (poker->process) {
+        sigset_t mine;
+        sigemptyset(&mine);
+        sigaddset(&mine, poker->signal);
+        pthread_sigmask(SIG_BLOCK, &mine, NULL);
+    }
+    for (int n = 0; n < poker->times && !__atomic_load_n(&poker->stop, __ATOMIC_SEQ_CST); n++) {
+        eintr_nap(50);
+        if (__atomic_load_n(&poker->stop, __ATOMIC_SEQ_CST))
+            break;
+        if (poker->process)
+            kill(getpid(), poker->signal);
+        else
+            pthread_kill(poker->target, poker->signal);
+    }
+    if (poker->write_fd >= 0 || poker->post) {
+        eintr_nap(50);
+        if (poker->write_fd >= 0)
+            (void)!write(poker->write_fd, "w", 1);
+        if (poker->post)
+            sem_post(poker->post);
+    }
+    return NULL;
+}
+
+/* Starts the sender: `times` signals to this thread, then the byte to
+ * `write_fd` (-1: none). */
+static void eintr_start(struct eintr_poker *poker, int signal, int times, int write_fd)
+{
+    poker->target = pthread_self();
+    poker->signal = signal;
+    poker->times = times;
+    poker->write_fd = write_fd;
+    poker->stop = 0;
+    pthread_create(&poker->thread, NULL, eintr_poke, poker);
+}
+
+static void eintr_finish(struct eintr_poker *poker)
+{
+    __atomic_store_n(&poker->stop, 1, __ATOMIC_SEQ_CST);
+    pthread_join(poker->thread, NULL);
+}
+
+static void eintr_handler(int signal, int flags)
+{
+    struct sigaction action = {0};
+    action.sa_handler = on_eintr;
+    action.sa_flags = flags;
+    sigaction(signal, &action, NULL);
+}
+
+/* The child's side of the standard input check ("clib job-child
+ * eintr-stdin"): SIGUSR1 caught without SA_RESTART, 'r' said, then a
+ * read of standard input - a pipe nobody writes. 0 if it failed with
+ * EINTR after the handler ran; 1 if it read; 2 for another failure. */
+static int eintr_stdin_child(void)
+{
+    eintr_handler(SIGUSR1, 0);
+    (void)!write(1, "r", 1);
+    char byte;
+    ssize_t got = read(0, &byte, 1);
+    if (got == -1 && errno == EINTR && eintr_caught > 0)
+        return 0;
+    return got >= 0 ? 1 : 2;
+}
+
+/* One pipe read by several programs in turn, each taking a lock first -
+ * CPython's multiprocessing.Pool's pattern: its workers share the task
+ * pipe's read end and a named semaphore, read a length and then what it
+ * says, and the parent reads the answers in a thread while another
+ * polls (k264-6). Pool.map hung with eintr-1's pipe read (a wait for
+ * the next message, then the receive); this C version of the pattern
+ * passed with it too - python-test.sh's Pool line is what catches that
+ * (k264-6's journal) - and is kept as the pattern's own check. The
+ * parent keeps a copy of the read end, as Pool's does. */
+#define SHARED_READERS 3
+#define SHARED_TASKS 40
+
+static int shared_reader_child(void)
+{
+    sem_t *lock = sem_open("/clib-readers", 0);
+    if (lock == SEM_FAILED)
+        return 2;
+    for (;;) {
+        /* As multiprocessing's Connection reads: a 4-byte length, then
+         * what it says, in two reads of one message. */
+        int length = 0, task = -1;
+        sem_wait(lock);
+        ssize_t got = read(10, &length, sizeof length);
+        if (got == (ssize_t)sizeof length && length == (int)sizeof task)
+            got = read(10, &task, sizeof task);
+        sem_post(lock);
+        if (got != (ssize_t)sizeof task || task < 0)
+            return 0;
+        task *= 2;
+        if (write(11, &task, sizeof task) != (ssize_t)sizeof task)
+            return 3;
+    }
+}
+
+static volatile sig_atomic_t readers_late;
+
+static void on_readers_late(int signal)
+{
+    (void)signal;
+    readers_late = 1;
+}
+
+/* Pool's parent: its answers read by a thread of their own, while
+ * another polls the children's ends (Pool's worker handler). */
+struct readers_answers { int fd; int answered; long sum; };
+
+static void *read_answers(void *argument)
+{
+    struct readers_answers *answers = argument;
+    while (answers->answered < SHARED_TASKS && !readers_late) {
+        int answer;
+        if (read(answers->fd, &answer, sizeof answer) != (ssize_t)sizeof answer)
+            break;
+        answers->sum += answer;
+        answers->answered++;
+    }
+    return NULL;
+}
+
+static volatile int readers_polling;
+
+static void *poll_others(void *argument)
+{
+    int fd = *(int *)argument;
+    while (readers_polling) {
+        struct pollfd other = {fd, POLLIN, 0};
+        poll(&other, 1, 100);
+    }
+    return NULL;
+}
+
+static void shared_readers(void)
+{
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    int tasks[2], answers[2];
+    sem_unlink("/clib-readers");
+    sem_t *lock = sem_open("/clib-readers", O_CREAT | O_EXCL, 0600, 1);
+    if (named <= 0 || lock == SEM_FAILED || pipe(tasks) != 0 || pipe(answers) != 0) {
+        check(0, "a pipe for several readers: made");
+        return;
+    }
+    self[named] = '\0';
+    pid_t children[SHARED_READERS];
+    int started = 0;
+    for (int n = 0; n < SHARED_READERS; n++) {
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, tasks[0], 10);
+        posix_spawn_file_actions_adddup2(&actions, answers[1], 11);
+        char *argv[] = {self, "shared-reader", NULL};
+        if (posix_spawn(&children[n], self, &actions, NULL, argv, environ) == 0)
+            started++;
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(answers[1]);
+    check(started == SHARED_READERS, "a pipe for several readers: the readers started");
+    /* A first task alone, answered; then the rest at once. */
+    struct sigaction action, old;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = on_readers_late;
+    sigaction(SIGALRM, &action, &old);
+    readers_late = 0;
+    alarm(10);
+    long want = 0;
+    struct readers_answers got = {answers[0], 0, 0};
+    int quiet[2];
+    pipe(quiet);
+    readers_polling = 1;
+    pthread_t reader, poller;
+    int reading = pthread_create(&reader, NULL, read_answers, &got) == 0;
+    int polling = pthread_create(&poller, NULL, poll_others, &quiet[0]) == 0;
+    for (int task = 1; task <= SHARED_TASKS; task++) {
+        want += 2 * task;
+        int message[2] = {(int)sizeof task, task};
+        if (write(tasks[1], message, sizeof message) != (ssize_t)sizeof message)
+            break;
+        if (task == 1)
+            usleep(100 * 1000);
+    }
+    if (reading)
+        pthread_join(reader, NULL);
+    readers_polling = 0;
+    if (polling)
+        pthread_join(poller, NULL);
+    close(quiet[0]);
+    close(quiet[1]);
+    long sum = got.sum;
+    int answered = got.answered;
+    alarm(0);
+    sigaction(SIGALRM, &old, NULL);
+    check(answered == SHARED_TASKS && sum == want, "a pipe read by three programs in turn: every task taken once, each answered");
+    if (answered != SHARED_TASKS)
+        printf("clib: %d of %d tasks answered\n", answered, SHARED_TASKS);
+    for (int n = 0; n < SHARED_READERS; n++) {
+        int stop[2] = {(int)sizeof(int), -1};
+        (void)!write(tasks[1], stop, sizeof stop);
+    }
+    for (int n = 0; n < started; n++)
+        waitpid(children[n], NULL, 0);
+    close(tasks[0]);
+    close(tasks[1]);
+    close(answers[0]);
+    sem_close(lock);
+    sem_unlink("/clib-readers");
+}
+
+/* pipe-pickle-1: records of about 1 MB through one pipe, as Pool's
+ * workers send their results: each writer takes a named semaphore (the
+ * queue's write lock), writes a 4-byte length, then the record in one
+ * write (multiprocessing's Connection, for a record over 16 KiB), while
+ * the parent reads the length, then the record in reads of varied sizes,
+ * and a thread polls the same end. Every byte of a record says which
+ * writer, record and place it is, so a byte lost, doubled or moved is
+ * found. CPython's test_manager met a corrupt 1 MB pickle here. */
+#define RECORD_WRITERS 2
+#define RECORDS_EACH 3
+#define RECORD_BYTES (1024 * 1024 + 77)
+/* A step of a few bytes reads only this much of a record so, and the
+ * rest at once: about four of the stream's 16 KiB messages, so the small
+ * reads still cross from one message into the next several times. The
+ * whole record a byte at a time was a million reads, 86 to 115 s of the
+ * alarm's 120 on AArch64 under TCG with two CPUs, and the alarm ended
+ * clib (stack-night-3's S). */
+#define RECORD_STEPPED (4 * 16384 + 77)
+
+static unsigned char record_byte(int writer, int record, size_t at)
+{
+    uint64_t x = ((uint64_t)writer << 56) ^ ((uint64_t)record << 40) ^ at;
+    x ^= x >> 29;
+    x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 32;
+    return (unsigned char)x;
+}
+
+/* All of `length` bytes written, as Connection's _send loops on a short
+ * count. */
+static int write_all(int fd, const unsigned char *bytes, size_t length)
+{
+    while (length > 0) {
+        ssize_t went = write(fd, bytes, length);
+        if (went < 0 && errno == EINTR)
+            continue;
+        if (went <= 0)
+            return 0;
+        bytes += went;
+        length -= (size_t)went;
+    }
+    return 1;
+}
+
+static int record_writer_child(const char *which)
+{
+    int writer = atoi(which);
+    sem_t *lock = sem_open("/clib-records", 0);
+    unsigned char *record = malloc(RECORD_BYTES);
+    if (lock == SEM_FAILED || record == NULL)
+        return 2;
+    for (int n = 0; n < RECORDS_EACH; n++) {
+        record[0] = (unsigned char)writer;
+        record[1] = (unsigned char)n;
+        for (size_t at = 2; at < RECORD_BYTES; at++)
+            record[at] = record_byte(writer, n, at);
+        uint32_t length = RECORD_BYTES;
+        while (sem_wait(lock) != 0 && errno == EINTR) {
+        }
+        int ok = write_all(11, (unsigned char *)&length, sizeof length) && write_all(11, record, RECORD_BYTES);
+        sem_post(lock);
+        if (!ok)
+            return 3;
+    }
+    free(record);
+    return 0;
+}
+
+/* All of `length` bytes read in reads of at most `step` (0: what is
+ * left, as Connection's _recv asks); 0 at an early end. */
+static int read_all(int fd, unsigned char *into, size_t length, size_t step)
+{
+    while (length > 0) {
+        size_t asked = step == 0 || step > length ? length : step;
+        ssize_t got = read(fd, into, asked);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0)
+            return 0;
+        into += got;
+        length -= (size_t)got;
+    }
+    return 1;
+}
+
+static volatile int records_polling;
+
+static void *poll_records(void *argument)
+{
+    int fd = *(int *)argument;
+    while (records_polling) {
+        struct pollfd end = {fd, POLLIN, 0};
+        poll(&end, 1, 1);
+    }
+    return NULL;
+}
+
+static void big_records(void)
+{
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    int ends[2];
+    sem_unlink("/clib-records");
+    sem_t *lock = sem_open("/clib-records", O_CREAT | O_EXCL, 0600, 1);
+    unsigned char *record = malloc(RECORD_BYTES);
+    if (named <= 0 || lock == SEM_FAILED || record == NULL || pipe(ends) != 0) {
+        check(0, "a pipe for 1 MB records: made");
+        free(record);
+        return;
+    }
+    self[named] = '\0';
+    alarm(120); /* a record that never comes ends clib, saying so */
+    pid_t children[RECORD_WRITERS];
+    int started = 0;
+    for (int n = 0; n < RECORD_WRITERS; n++) {
+        char which[8];
+        snprintf(which, sizeof which, "%d", n);
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, ends[1], 11);
+        char *argv[] = {self, "record-writer", which, NULL};
+        if (posix_spawn(&children[n], self, &actions, NULL, argv, environ) == 0)
+            started++;
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(ends[1]);
+    check(started == RECORD_WRITERS, "1 MB records: the writers started");
+    records_polling = 1;
+    pthread_t poller;
+    int polling = pthread_create(&poller, NULL, poll_records, &ends[0]) == 0;
+    static const size_t steps[] = {0, 1, 4095, 16383, 16384, 65536, 100003, 7};
+    int next[RECORD_WRITERS] = {0};
+    int whole = 0, bad = 0;
+    for (int n = 0; n < started * RECORDS_EACH; n++) {
+        uint32_t length = 0;
+        if (!read_all(ends[0], (unsigned char *)&length, sizeof length, 0)) {
+            printf("clib: 1 MB records: the pipe ended after %d records\n", n);
+            bad++;
+            break;
+        }
+        if (length != RECORD_BYTES) {
+            printf("clib: 1 MB records: record %d's length %u, not %u\n", n, length, (unsigned)RECORD_BYTES);
+            bad++;
+            break;
+        }
+        size_t step = steps[n % (sizeof steps / sizeof steps[0])];
+        size_t stepped = step != 0 && step < 64 ? RECORD_STEPPED : RECORD_BYTES;
+        if (!read_all(ends[0], record, stepped, step) || !read_all(ends[0], record + stepped, RECORD_BYTES - stepped, 0)) {
+            printf("clib: 1 MB records: record %d cut short\n", n);
+            bad++;
+            break;
+        }
+        int writer = record[0], number = record[1];
+        size_t wrong = RECORD_BYTES;
+        if (writer < RECORD_WRITERS && number == next[writer]) {
+            for (size_t at = 2; at < RECORD_BYTES && wrong == RECORD_BYTES; at++)
+                if (record[at] != record_byte(writer, number, at))
+                    wrong = at;
+        } else {
+            wrong = 0;
+        }
+        if (wrong != RECORD_BYTES) {
+            printf("clib: 1 MB records: record %d (writer %d, its %d, read %zu at a time) wrong from byte %zu\n", n, writer, number, step, wrong);
+            bad++;
+            break;
+        }
+        next[writer]++;
+        whole++;
+    }
+    records_polling = 0;
+    if (polling)
+        pthread_join(poller, NULL);
+    check(bad == 0 && whole == RECORD_WRITERS * RECORDS_EACH, "1 MB records from two writers taking turns, read in varied sizes while polled: every byte in place");
+    close(ends[0]);
+    for (int n = 0; n < started; n++)
+        waitpid(children[n], NULL, 0);
+    alarm(0);
+    free(record);
+    sem_close(lock);
+    sem_unlink("/clib-records");
+}
+
+static void interrupted_calls(void)
+{
+    struct sigaction old_usr1, old_chld, old_winch, old_urg;
+    sigaction(SIGUSR1, NULL, &old_usr1);
+    sigaction(SIGCHLD, NULL, &old_chld);
+    sigaction(SIGWINCH, NULL, &old_winch);
+    sigaction(SIGURG, NULL, &old_urg);
+    sigset_t unblocked, before;
+    sigemptyset(&unblocked);
+    sigaddset(&unblocked, SIGUSR1);
+    sigaddset(&unblocked, SIGCHLD);
+    pthread_sigmask(SIG_UNBLOCK, &unblocked, &before);
+    alarm(60); /* a call that waits after all ends clib, saying so */
+    struct eintr_poker poker = {0};
+    int ends[2];
+    char byte;
+    ssize_t got;
+
+    /* A pipe's read: EINTR without SA_RESTART, restarted with it. */
+    pipe(ends);
+    eintr_handler(SIGUSR1, 0);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    errno = 0;
+    got = read(ends[0], &byte, 1);
+    int got_errno = errno;
+    eintr_finish(&poker);
+    check(got == -1 && got_errno == EINTR && eintr_caught > 0, "a pipe's read, a handler without SA_RESTART: -1, EINTR");
+    eintr_handler(SIGUSR1, SA_RESTART);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 3, ends[1]);
+    got = read(ends[0], &byte, 1);
+    eintr_finish(&poker);
+    check(got == 1 && byte == 'w' && eintr_caught == 3, "a pipe's read, the handler with SA_RESTART: goes on, and reads");
+
+    /* Never interrupted: an ignored signal, and those whose default is
+     * to do nothing. The read goes on to the byte. */
+    int quiet[3] = {SIGUSR1, SIGCHLD, SIGWINCH};
+    const char *quiet_what[3] = {"an ignored SIGUSR1", "SIGCHLD at its default", "SIGWINCH at its default"};
+    signal(SIGUSR1, SIG_IGN);
+    signal(SIGCHLD, SIG_DFL);
+    signal(SIGWINCH, SIG_DFL);
+    for (int n = 0; n < 3; n++) {
+        errno = 0;
+        eintr_start(&poker, quiet[n], 3, ends[1]);
+        got = read(ends[0], &byte, 1);
+        eintr_finish(&poker);
+        char what[96];
+        snprintf(what, sizeof what, "a pipe's read: %s does not interrupt it", quiet_what[n]);
+        check(got == 1 && byte == 'w', what);
+    }
+    signal(SIGURG, SIG_DFL);
+    eintr_start(&poker, SIGURG, 3, ends[1]);
+    got = read(ends[0], &byte, 1);
+    eintr_finish(&poker);
+    check(got == 1 && byte == 'w', "a pipe's read: SIGURG at its default does not interrupt it");
+
+    /* A pipe's write: full, nothing goes - EINTR; room for some - the
+     * count of what went. */
+    static char lots[1 << 20];
+    memset(lots, 'x', sizeof lots);
+    eintr_handler(SIGUSR1, 0);
+    fcntl(ends[1], F_SETFL, O_NONBLOCK);
+    while (write(ends[1], lots, 4096) > 0) {
+    }
+    fcntl(ends[1], F_SETFL, 0);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    errno = 0;
+    got = write(ends[1], lots, 4096);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(got == -1 && got_errno == EINTR && eintr_caught > 0, "a full pipe's write, a handler without SA_RESTART: -1, EINTR");
+    close(ends[0]);
+    close(ends[1]);
+    pipe(ends);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    got = write(ends[1], lots, sizeof lots);
+    eintr_finish(&poker);
+    check(got > 0 && got < (ssize_t)sizeof lots && eintr_caught > 0, "a pipe's write that fills it, interrupted: the count of what went");
+    if (!(got > 0 && got < (ssize_t)sizeof lots))
+        printf("clib: the interrupted write said %ld (errno %d)\n", (long)got, errno);
+    close(ends[0]);
+    close(ends[1]);
+
+    /* A socketpair's end (k264-6: k264-4's pairs and eintr-1 merged):
+     * its read and its write wait as a pipe's do, and end as theirs. */
+    int pair[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    eintr_handler(SIGUSR1, 0);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    errno = 0;
+    got = read(pair[0], &byte, 1);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(got == -1 && got_errno == EINTR && eintr_caught > 0, "a socketpair's read, a handler without SA_RESTART: -1, EINTR");
+    eintr_handler(SIGUSR1, SA_RESTART);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 3, pair[1]);
+    got = recv(pair[0], &byte, 1, 0);
+    eintr_finish(&poker);
+    check(got == 1 && byte == 'w' && eintr_caught == 3, "a socketpair's recv, the handler with SA_RESTART: goes on, and reads");
+    eintr_handler(SIGUSR1, 0);
+    fcntl(pair[1], F_SETFL, O_NONBLOCK);
+    while (write(pair[1], lots, 4096) > 0) {
+    }
+    fcntl(pair[1], F_SETFL, 0);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    errno = 0;
+    got = send(pair[1], lots, 4096, 0);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(got == -1 && got_errno == EINTR && eintr_caught > 0, "a full socketpair's send, a handler without SA_RESTART: -1, EINTR");
+    close(pair[0]);
+    close(pair[1]);
+
+    /* nanosleep: EINTR and the time left, with SA_RESTART too. */
+    eintr_handler(SIGUSR1, SA_RESTART);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    struct timespec two = {2, 0}, left = {0, 0};
+    errno = 0;
+    int slept = nanosleep(&two, &left);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(slept == -1 && got_errno == EINTR && left.tv_sec >= 1 && left.tv_sec <= 2,
+          "nanosleep, a handler with SA_RESTART: -1, EINTR, and the time left");
+
+    /* pause: EINTR once the handler has run on this thread - a signal
+     * sent to the process that the sender (blocking it) took first is
+     * handed here, and pause waits for that, not for the first wake. */
+    eintr_caught = 0;
+    poker.process = 1;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    errno = 0;
+    int paused = pause();
+    got_errno = errno;
+    int caught_then = eintr_caught;
+    eintr_finish(&poker);
+    poker.process = 0;
+    check(paused == -1 && got_errno == EINTR && caught_then > 0, "pause, a signal sent to the process: -1, EINTR, after its handler ran here");
+
+    /* poll: EINTR whatever SA_RESTART says. */
+    pipe(ends);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    struct pollfd in = {ends[0], POLLIN, 0};
+    errno = 0;
+    int ready = poll(&in, 1, 5000);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(ready == -1 && got_errno == EINTR && eintr_caught > 0, "poll, a handler with SA_RESTART: -1, EINTR");
+
+    /* sem_wait as read; sem_timedwait EINTR either way. */
+    sem_t sem;
+    sem_init(&sem, 0, 0);
+    eintr_handler(SIGUSR1, 0);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    errno = 0;
+    int took = sem_wait(&sem);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(took == -1 && got_errno == EINTR, "sem_wait, a handler without SA_RESTART: -1, EINTR");
+    eintr_handler(SIGUSR1, SA_RESTART);
+    poker.post = &sem;
+    eintr_start(&poker, SIGUSR1, 3, -1);
+    took = sem_wait(&sem);
+    eintr_finish(&poker);
+    poker.post = NULL;
+    check(took == 0, "sem_wait, the handler with SA_RESTART: goes on, and takes");
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 5;
+    errno = 0;
+    took = sem_timedwait(&sem, &until);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(took == -1 && got_errno == EINTR, "sem_timedwait, a handler with SA_RESTART: -1, EINTR");
+    sem_destroy(&sem);
+    close(ends[0]);
+    close(ends[1]);
+
+    /* waitpid: EINTR without SA_RESTART; with it, on to the child's end. */
+    int output = -1, input = -1;
+    pid_t child = start_job_child("nap", &output, NULL);
+    check(child > 0, "a child that naps 600 ms");
+    if (child > 0) {
+        int status = 0;
+        eintr_handler(SIGUSR1, 0);
+        eintr_start(&poker, SIGUSR1, 40, -1);
+        errno = 0;
+        pid_t found = waitpid(child, &status, 0);
+        got_errno = errno;
+        eintr_finish(&poker);
+        check(found == -1 && got_errno == EINTR, "waitpid, a handler without SA_RESTART: -1, EINTR");
+        eintr_handler(SIGUSR1, SA_RESTART);
+        eintr_caught = 0;
+        eintr_start(&poker, SIGUSR1, 3, -1);
+        found = waitpid(child, &status, 0);
+        eintr_finish(&poker);
+        check(found == child && WIFEXITED(status) && WEXITSTATUS(status) == 0 && eintr_caught > 0,
+              "waitpid, the handler with SA_RESTART: goes on to the child's end");
+        close(output);
+    }
+
+    /* Standard input (a pipe the child was given): its read is EINTR. */
+    child = start_job_child("eintr-stdin", &output, &input);
+    check(child > 0, "a child reading its standard input");
+    if (child > 0) {
+        int status = 0, ended = 0;
+        for (int n = 0; n < 40 && !ended; n++) {
+            kill(child, SIGUSR1);
+            eintr_nap(50);
+            ended = waitpid(child, &status, WNOHANG) == child;
+        }
+        if (!ended) {
+            close(input);
+            input = -1;
+            waitpid(child, &status, 0);
+        }
+        check(ended && WIFEXITED(status) && WEXITSTATUS(status) == 0, "standard input's read, a handler without SA_RESTART: -1, EINTR");
+        if (input >= 0)
+            close(input);
+        close(output);
+    }
+
+    /* siginterrupt turns SA_RESTART off and on; signal() sets it. */
+    struct sigaction now;
+    signal(SIGUSR1, on_eintr);
+    sigaction(SIGUSR1, NULL, &now);
+    int by_signal = (now.sa_flags & SA_RESTART) != 0;
+    siginterrupt(SIGUSR1, 1);
+    sigaction(SIGUSR1, NULL, &now);
+    int off = !(now.sa_flags & SA_RESTART);
+    siginterrupt(SIGUSR1, 0);
+    sigaction(SIGUSR1, NULL, &now);
+    check(by_signal && off && (now.sa_flags & SA_RESTART), "signal() installs with SA_RESTART; siginterrupt takes it off and puts it back");
+
+    alarm(0);
+    sigaction(SIGUSR1, &old_usr1, NULL);
+    sigaction(SIGCHLD, &old_chld, NULL);
+    sigaction(SIGWINCH, &old_winch, NULL);
+    sigaction(SIGURG, &old_urg, NULL);
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+}
+
 int main(int argc, char **argv);
 
 static void placement(void)
 {
     uintptr_t at = (uintptr_t)&main;
-    if (at >= ((uintptr_t)1 << 32))
+#if UINTPTR_MAX == 0xffffffffu
+    /* i686 (K175): every place is below 4 GiB, so there is no line to
+     * tell a random one by. */
+    printf("library: main at %#lx (32 bits: no 4 GiB line to tell a random place by)\n", (unsigned long)at);
+    return;
+#endif
+    if ((uint64_t)at >= ((uint64_t)1 << 32))
         printf("library: this program's code was put at random (main at %#lx)\n", (unsigned long)at);
     else
         printf("library: this program's code is where it was linked (main at %#lx)\n", (unsigned long)at);
+}
+
+/* ---- named AF_UNIX sockets (unix-named-1) ---- */
+
+/* A struct sockaddr_un for `path`; its length as the calls want it. */
+static socklen_t unix_address(struct sockaddr_un *address, const char *path)
+{
+    memset(address, 0, sizeof *address);
+    address->sun_family = AF_UNIX;
+    strncpy(address->sun_path, path, sizeof address->sun_path - 1);
+    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1);
+}
+
+/* A listener at `path` in another program (unix-listener): it says "r"
+ * on standard output once it listens, takes one connection, sends back
+ * what it reads, and ends - its port going with it. */
+static int unix_listener_child(const char *path)
+{
+    struct sockaddr_un address;
+    socklen_t length = unix_address(&address, path);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, length) != 0 || listen(listener, 4) != 0)
+        return 2;
+    if (write(1, "r", 1) != 1)
+        return 3;
+    int connection = accept(listener, NULL, NULL);
+    if (connection < 0)
+        return 4;
+    char got[32];
+    ssize_t n = read(connection, got, sizeof got);
+    if (n <= 0 || write(connection, got, (size_t)n) != n)
+        return 5;
+    return 0;
+}
+
+/* A client of `type` connected to `path`, or -1 with errno. */
+static int unix_connect(const char *path, int type)
+{
+    struct sockaddr_un address;
+    socklen_t length = unix_address(&address, path);
+    int client = socket(AF_UNIX, type, 0);
+    if (client < 0)
+        return -1;
+    if (connect(client, (struct sockaddr *)&address, length) != 0) {
+        int saved = errno;
+        close(client);
+        errno = saved;
+        return -1;
+    }
+    return client;
+}
+
+/* What one client may take of a file service's sockets, and what a
+ * socket's node may not have (unix-named-2). A client is the channel a
+ * bind comes on and those opened from it: a session's /tmp and its view
+ * of the disk are its session's, every program of it sharing them; a
+ * program given a service's root binds on its own private root (the
+ * second review). Its share of the ports - 32, then ENOBUFS with no
+ * node left behind, room again once a listener of its own has closed;
+ * one name only (link: EPERM, on the disk, where files may have two); a
+ * node whose mode changes is still its listener's. */
+static void named_sockets_shared(void)
+{
+    enum { SHARE = 32 };
+    int held[SHARE + 1];
+    char name[64];
+    struct sockaddr_un at;
+    struct stat status;
+    int bound = 0;
+    int refused = 0;
+    for (int i = 0; i <= SHARE; i++) {
+        snprintf(name, sizeof name, "/tmp/clib-share.%d", i);
+        unlink(name);
+        socklen_t at_length = unix_address(&at, name);
+        held[i] = socket(AF_UNIX, SOCK_STREAM, 0);
+        errno = 0;
+        if (held[i] >= 0 && bind(held[i], (struct sockaddr *)&at, at_length) == 0)
+            bound++;
+        else
+            refused = errno;
+    }
+    check(bound == SHARE, "named socket: one client binds its share, 32");
+    check(refused == ENOBUFS && lstat(name, &status) == -1 && errno == ENOENT, "named socket: past its share ENOBUFS, and no node made");
+    /* A listener of its own closed (its node left): its port let go to
+     * make room. */
+    close(held[0]);
+    socklen_t at_length = unix_address(&at, name);
+    check(bind(held[SHARE], (struct sockaddr *)&at, at_length) == 0, "named socket: room again once one of its listeners closed");
+    for (int i = 0; i <= SHARE; i++) {
+        if (i > 0)
+            close(held[i]);
+        snprintf(name, sizeof name, "/tmp/clib-share.%d", i);
+        unlink(name);
+    }
+
+    /* On the disk (this program's directory): one name, and its mode. */
+    const char *disk = "clib-named-disk.sock";
+    const char *second = "clib-named-disk.link";
+    unlink(disk);
+    unlink(second);
+    struct sockaddr_un on_disk;
+    socklen_t on_disk_length = unix_address(&on_disk, disk);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    check(listener >= 0 && bind(listener, (struct sockaddr *)&on_disk, on_disk_length) == 0 && listen(listener, 2) == 0,
+          "named socket: bound on the disk");
+    errno = 0;
+    check(link(disk, second) == -1 && errno == EPERM && lstat(second, &status) == -1, "named socket: link of its node: EPERM, no second name");
+    check(chmod(disk, 0700) == 0 && lstat(disk, &status) == 0 && S_ISSOCK(status.st_mode) && (status.st_mode & 0777) == 0700,
+          "named socket: its node's mode changed");
+    int client = unix_connect(disk, SOCK_STREAM);
+    int accepted = client >= 0 ? accept(listener, NULL, NULL) : -1;
+    char got[8];
+    check(client >= 0 && accepted >= 0 && write(client, "disk", 4) == 4 && read(accepted, got, sizeof got) == 4 && memcmp(got, "disk", 4) == 0,
+          "named socket: still its listener's after the change, on the disk");
+    if (client >= 0)
+        close(client);
+    if (accepted >= 0)
+        close(accepted);
+    close(listener);
+    unlink(disk);
+
+    /* This program fills its share on the disk; another program given
+     * the same channel still binds there (the second review: both were
+     * the root's one client, the second refused ENOBUFS) - unless that
+     * channel is a session's, which its programs share. */
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (named <= 0) {
+        check(0, "named socket: this program's own path");
+        return;
+    }
+    self[named] = '\0';
+    int own[SHARE];
+    int own_bound = 0;
+    for (int i = 0; i < SHARE; i++) {
+        snprintf(name, sizeof name, "clib-own.%d", i);
+        unlink(name);
+        socklen_t length = unix_address(&at, name);
+        own[i] = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (own[i] >= 0 && bind(own[i], (struct sockaddr *)&at, length) == 0)
+            own_bound++;
+    }
+    const char *theirs = "clib-own.child";
+    unlink(theirs);
+    int ends[2];
+    pid_t child = -1;
+    int error = -1;
+    if (own_bound == SHARE && pipe(ends) == 0) {
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+        char *argv[] = {self, "unix-listener", (char *)theirs, NULL};
+        error = posix_spawn(&child, self, &actions, NULL, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+        close(ends[1]);
+        char said = 0;
+        check(error == 0 && read(ends[0], &said, 1) == 1 && said == 'r', "named socket: this program's share full, another program binds on the same root");
+        close(ends[0]);
+    } else {
+        check(0, "named socket: this program's share on the disk");
+    }
+    if (error == 0) {
+        /* Its listener takes one connection and ends. */
+        int to_child = unix_connect(theirs, SOCK_STREAM);
+        if (to_child >= 0) {
+            (void)write(to_child, "x", 1);
+            (void)read(to_child, got, sizeof got);
+            close(to_child);
+        }
+        int child_status = -1;
+        check(waitpid(child, &child_status, 0) == child && WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0, "named socket: the other program's listener ends");
+    }
+    for (int i = 0; i < SHARE; i++) {
+        if (own[i] >= 0)
+            close(own[i]);
+        snprintf(name, sizeof name, "clib-own.%d", i);
+        unlink(name);
+    }
+    unlink(theirs);
+}
+
+/* bind, listen, connect and accept on a path: two clients, echo both
+ * ways, the names each end says, the node's kind, poll, the refusals
+ * Linux makes (EADDRINUSE, ECONNREFUSED - also once its listener's
+ * program has ended - ENOENT, EPROTOTYPE, EACCES), unlink and rename of
+ * the node, SOCK_SEQPACKET, SO_PEERCRED. */
+static void named_sockets(void)
+{
+    const char *path = "/tmp/clib-named.sock";
+    struct sockaddr_un address, other;
+    socklen_t length = unix_address(&address, path);
+    char got[64];
+    unlink(path);
+
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    check(listener >= 0 && bind(listener, (struct sockaddr *)&address, length) == 0, "named socket: bind to a path in /tmp");
+    struct stat status;
+    check(lstat(path, &status) == 0 && S_ISSOCK(status.st_mode), "named socket: its node says S_IFSOCK");
+    socklen_t name_length = sizeof other;
+    check(getsockname(listener, (struct sockaddr *)&other, &name_length) == 0 && other.sun_family == AF_UNIX && strcmp(other.sun_path, path) == 0
+              && name_length == length,
+          "named socket: getsockname says the path");
+    int second = socket(AF_UNIX, SOCK_STREAM, 0);
+    errno = 0;
+    check(bind(second, (struct sockaddr *)&address, length) == -1 && errno == EADDRINUSE, "named socket: the path bound again: EADDRINUSE");
+    errno = 0;
+    check(bind(listener, (struct sockaddr *)&address, length) == -1 && errno == EINVAL, "named socket: a socket bound twice: EINVAL");
+    check(listen(listener, 8) == 0, "named socket: listen");
+    struct pollfd wanted = {listener, POLLIN, 0};
+    check(poll(&wanted, 1, 0) == 0, "named socket: poll: nobody waiting yet");
+    check(fcntl(listener, F_SETFL, O_NONBLOCK) == 0, "named socket: the listener non-blocking");
+    errno = 0;
+    check(accept(listener, NULL, NULL) == -1 && errno == EAGAIN, "named socket: accept with nobody waiting: EAGAIN");
+
+    int one = unix_connect(path, SOCK_STREAM);
+    check(one >= 0, "named socket: a client connects");
+    wanted.revents = 0;
+    check(poll(&wanted, 1, 1000) == 1 && (wanted.revents & POLLIN), "named socket: poll: a connection waits");
+    int two = unix_connect(path, SOCK_STREAM);
+    check(two >= 0, "named socket: a second client connects");
+    struct sockaddr_un from;
+    socklen_t from_length = sizeof from;
+    memset(&from, 0xff, sizeof from);
+    int first = accept(listener, (struct sockaddr *)&from, &from_length);
+    check(first >= 0 && from_length == sizeof(sa_family_t) && from.sun_family == AF_UNIX, "named socket: accepted, from an unnamed client");
+    int next = accept(listener, NULL, NULL);
+    check(next >= 0, "named socket: the second accepted");
+    check(write(one, "hello", 5) == 5 && read(first, got, sizeof got) == 5 && memcmp(got, "hello", 5) == 0,
+          "named socket: the first client's bytes reach the first connection");
+    check(write(two, "other", 5) == 5 && read(next, got, sizeof got) == 5 && memcmp(got, "other", 5) == 0,
+          "named socket: the second's the second, kept apart");
+    check(write(first, "back", 4) == 4 && read(one, got, sizeof got) == 4 && memcmp(got, "back", 4) == 0, "named socket: and back to the first");
+    name_length = sizeof other;
+    check(getpeername(one, (struct sockaddr *)&other, &name_length) == 0 && strcmp(other.sun_path, path) == 0, "named socket: getpeername of a client: the path");
+    name_length = sizeof other;
+    check(getsockname(one, (struct sockaddr *)&other, &name_length) == 0 && name_length == sizeof(sa_family_t), "named socket: getsockname of a client: unnamed");
+    name_length = sizeof other;
+    check(getsockname(first, (struct sockaddr *)&other, &name_length) == 0 && strcmp(other.sun_path, path) == 0,
+          "named socket: getsockname of an accepted one: its listener's path");
+    struct ucred credentials = {0, 1, 1};
+    socklen_t credentials_length = sizeof credentials;
+    check(getsockopt(first, SOL_SOCKET, SO_PEERCRED, &credentials, &credentials_length) == 0 && credentials.pid == getpid()
+              && credentials.uid == 65534 && credentials.gid == 65534,
+          "named socket: SO_PEERCRED: the peer's pid, and nobody's uid and gid (never root's: no authority)");
+    int type = 0;
+    socklen_t type_length = sizeof type;
+    check(getsockopt(first, SOL_SOCKET, SO_TYPE, &type, &type_length) == 0 && type == SOCK_STREAM, "named socket: SO_TYPE SOCK_STREAM");
+    /* More than a message's worth one way: a stream. */
+    static char bulk[40000];
+    for (size_t i = 0; i < sizeof bulk; i++)
+        bulk[i] = (char)(i * 13);
+    check(write(two, bulk, sizeof bulk) == (ssize_t)sizeof bulk, "named socket: 40000 bytes written");
+    static char bulk_got[40000];
+    size_t have = 0;
+    ssize_t n;
+    while (have < sizeof bulk_got && (n = read(next, bulk_got + have, sizeof bulk_got - have)) > 0)
+        have += (size_t)n;
+    check(have == sizeof bulk && memcmp(bulk, bulk_got, sizeof bulk) == 0, "named socket: and read, in order");
+    close(two);
+    check(read(next, got, sizeof got) == 0, "named socket: a client closed: the end");
+    close(next);
+
+    /* The refusals. */
+    int file = open("/tmp/clib-named.file", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    close(file);
+    errno = 0;
+    check(unix_connect("/tmp/clib-named.file", SOCK_STREAM) == -1 && errno == ECONNREFUSED, "named socket: connect to a file: ECONNREFUSED");
+    unlink("/tmp/clib-named.file");
+    errno = 0;
+    check(unix_connect("/tmp/clib-named.none", SOCK_STREAM) == -1 && errno == ENOENT, "named socket: connect to nothing: ENOENT");
+    errno = 0;
+    check(unix_connect(path, SOCK_SEQPACKET) == -1 && errno == EPROTOTYPE, "named socket: SOCK_SEQPACKET to a stream listener: EPROTOTYPE");
+    check(open(path, O_RDONLY) == -1, "named socket: its node is not opened as a file");
+    struct sockaddr_un system;
+    socklen_t system_length = unix_address(&system, "/system/clib-named.sock");
+    errno = 0;
+    check(bind(second, (struct sockaddr *)&system, system_length) == -1 && errno == EACCES, "named socket: bind where the program may not write: EACCES");
+    struct sockaddr_un abstract;
+    memset(&abstract, 0, sizeof abstract);
+    abstract.sun_family = AF_UNIX;
+    memcpy(abstract.sun_path, "\0abstract", 9);
+    errno = 0;
+    check(bind(second, (struct sockaddr *)&abstract, offsetof(struct sockaddr_un, sun_path) + 9) == -1 && errno == EOPNOTSUPP,
+          "named socket: an abstract name: EOPNOTSUPP here");
+    errno = 0;
+    check(listen(second, 1) == -1 && errno == EINVAL, "named socket: listen unbound: EINVAL here (no autobind)");
+    close(second);
+    int datagram = socket(AF_UNIX, SOCK_DGRAM, 0);
+    errno = 0;
+    check(bind(datagram, (struct sockaddr *)&address, length) == -1 && errno == EOPNOTSUPP, "named socket: SOCK_DGRAM names: EOPNOTSUPP here");
+    close(datagram);
+
+    /* A rename: the listener's port follows its node. */
+    const char *moved = "/tmp/clib-named.moved";
+    unlink(moved);
+    check(rename(path, moved) == 0, "named socket: its node renamed");
+    errno = 0;
+    check(unix_connect(path, SOCK_STREAM) == -1 && errno == ENOENT, "named socket: the old name: ENOENT");
+    int three = unix_connect(moved, SOCK_STREAM);
+    int third = accept(listener, NULL, NULL);
+    check(three >= 0 && third >= 0, "named socket: the new name reaches the listener");
+    close(three);
+    close(third);
+    /* unlink: the name gone; the listener keeps what it has. */
+    check(unlink(moved) == 0 && lstat(moved, &status) == -1 && errno == ENOENT, "named socket: unlink takes the node away");
+    errno = 0;
+    check(unix_connect(moved, SOCK_STREAM) == -1 && errno == ENOENT, "named socket: connect after unlink: ENOENT");
+    errno = 0;
+    check(accept(listener, NULL, NULL) == -1 && errno == EAGAIN, "named socket: its listener takes no more");
+    check(write(one, "still", 5) == 5 && read(first, got, sizeof got) == 5 && memcmp(got, "still", 5) == 0,
+          "named socket: a connection outlives its listener's name");
+    close(one);
+    close(first);
+    close(listener);
+
+    /* A listener closed while its node stays: ECONNREFUSED; the node
+     * stays until unlinked, and binding it is EADDRINUSE, as Linux. */
+    listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    check(listener >= 0 && bind(listener, (struct sockaddr *)&address, length) == 0 && listen(listener, 1) == 0, "named socket: a listener again");
+    close(listener);
+    errno = 0;
+    check(unix_connect(path, SOCK_STREAM) == -1 && errno == ECONNREFUSED, "named socket: its listener closed: ECONNREFUSED");
+    listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    errno = 0;
+    check(bind(listener, (struct sockaddr *)&address, length) == -1 && errno == EADDRINUSE, "named socket: the stale node bound: EADDRINUSE");
+    check(unlink(path) == 0 && bind(listener, (struct sockaddr *)&address, length) == 0, "named socket: unlinked, then bound");
+    close(listener);
+    unlink(path);
+
+    /* SOCK_SEQPACKET by name: records. */
+    int records = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    check(records >= 0 && bind(records, (struct sockaddr *)&address, length) == 0 && listen(records, 1) == 0, "named socket: a SOCK_SEQPACKET listener");
+    errno = 0;
+    check(unix_connect(path, SOCK_STREAM) == -1 && errno == EPROTOTYPE, "named socket: SOCK_STREAM to it: EPROTOTYPE");
+    int record_client = unix_connect(path, SOCK_SEQPACKET);
+    int record_server = accept(records, NULL, NULL);
+    check(record_client >= 0 && record_server >= 0, "named socket: SOCK_SEQPACKET connected and accepted");
+    check(write(record_client, "ab", 2) == 2 && write(record_client, "cde", 3) == 3 && read(record_server, got, sizeof got) == 2
+              && read(record_server, got, sizeof got) == 3 && memcmp(got, "cde", 3) == 0,
+          "named socket: SOCK_SEQPACKET keeps its records");
+    close(record_client);
+    close(record_server);
+    close(records);
+    unlink(path);
+
+    /* A listener in another program, which ends: ECONNREFUSED after. */
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    int ends[2];
+    check(named > 0 && pipe(ends) == 0, "named socket: a pipe for the listener's program");
+    if (named <= 0)
+        return;
+    self[named] = '\0';
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+    char *argv[] = {self, "unix-listener", (char *)path, NULL};
+    pid_t child = -1;
+    int error = posix_spawn(&child, self, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(ends[1]);
+    check(error == 0 && read(ends[0], got, 1) == 1 && got[0] == 'r', "named socket: a listener in another program");
+    close(ends[0]);
+    int client = unix_connect(path, SOCK_STREAM);
+    check(client >= 0 && write(client, "echo", 4) == 4 && read(client, got, sizeof got) == 4 && memcmp(got, "echo", 4) == 0,
+          "named socket: its echo, across programs");
+    if (client >= 0)
+        close(client);
+    int child_status = -1;
+    check(child > 0 && waitpid(child, &child_status, 0) == child && WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0,
+          "named socket: the listener's program ends");
+    errno = 0;
+    check(unix_connect(path, SOCK_STREAM) == -1 && errno == ECONNREFUSED, "named socket: its program ended: ECONNREFUSED");
+    unlink(path);
+    named_sockets_shared();
 }
 
 int main(int argc, char **argv)
 {
     if (argc > 2 && strcmp(argv[1], "job-child") == 0)
         return job_child(argv[2]);
+    if (argc > 2 && strcmp(argv[1], "shm-child") == 0)
+        return shm_child(argv[2]);
+    if (argc > 2 && strcmp(argv[1], "share-child") == 0)
+        return share_child(argv[2]);
+    if (argc > 2 && strcmp(argv[1], "share-close") == 0)
+        return share_close(argv[2]);
+    if (argc > 1 && strcmp(argv[1], "share-fds") == 0)
+        return share_fds();
+    if (argc > 2 && strcmp(argv[1], "share-append") == 0)
+        return write(1, argv[2], strlen(argv[2])) == (ssize_t)strlen(argv[2]) ? 0 : 2;
+    if (argc > 2 && strcmp(argv[1], "sem-child") == 0)
+        return sem_child(argv[2]);
+    if (argc > 2 && strcmp(argv[1], "unix-listener") == 0)
+        return unix_listener_child(argv[2]);
+    if (argc > 1 && strcmp(argv[1], "stdio-child") == 0)
+        return stdio_child();
     if (argc > 1 && strcmp(argv[1], "exit") == 0)
         return 0; /* child_signals' children */
     if (argc > 1 && strcmp(argv[1], "smash") == 0) {
@@ -3463,12 +8024,43 @@ int main(int argc, char **argv)
         printf("clib: wrote past an array on the stack, and nobody saw\n");
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "shared-reader") == 0)
+        return shared_reader_child();
+    if (argc > 2 && strcmp(argv[1], "record-writer") == 0)
+        return record_writer_child(argv[2]);
+    if (argc > 1 && strcmp(argv[1], "records") == 0) {
+        big_records();
+        printf("clib records: %d checks, %d failed\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "readers") == 0) {
+        shared_readers();
+        printf("clib readers: %d checks, %d failed\n", checks, failures);
+        return failures != 0;
+    }
     if (argc > 2 && strcmp(argv[1], "lock-child") == 0) {
         if (argc > 4) {
             probe_start = atol(argv[3]);
             probe_length = atol(argv[4]);
         }
         return lock_child(argv[2]);
+    }
+    /* socketpair's checks alone (k264-4): what a quick boot of a changed
+     * library asks (its journal's mutants). */
+    if (argc > 1 && strcmp(argv[1], "pairs") == 0) {
+        socket_pairs();
+        named_sockets();
+        printf("clib pairs: %d checks, %d failed\n", checks, failures);
+        return failures != 0;
+    }
+    /* eintr-1: the EINTR checks alone (tools/eintr-test.sh). */
+    if (argc > 1 && strcmp(argv[1], "eintr") == 0) {
+        interrupted_calls();
+        if (failures == 0)
+            printf("eintr: %d checks, all passed\n", checks);
+        else
+            printf("eintr: %d of %d checks failed\n", failures, checks);
+        return failures != 0;
     }
     if (argc > 1 && strcmp(argv[1], "assert") == 0) {
         int number = 1;
@@ -3482,6 +8074,7 @@ int main(int argc, char **argv)
     scheduling();
     timers();
     files();
+    shared_reads();
     attributes();
     unlinking_links();
     queries();
@@ -3494,15 +8087,39 @@ int main(int argc, char **argv)
     zones();
     for_rust_std();
     job_control();
+    broken_pipes();
+    broken_pipe_ends();
+    child_stop_signals();
+    signal_infos();
+    signal_queues();
+    signal_queues_again();
+    signal_queues_third();
+    signal_queues_fourth();
+    child_infos();
     big_reads();
     for_python();
+    spawn_standard_files();
     for_cmake();
+    socket_pairs();
+    named_sockets();
     for_cargo();
     locks();
     thread_masks();
     pipes_nonblocking();
+    pipe_capacity();
     sigwait_checks();
+    named_semaphores();
+    named_semaphores_between();
     child_signals();
+    many_handed();
+    masked_wait_race();
+    interrupted_calls();
+    shared_readers();
+    big_records();
+    shared_memory();
+    shared_mappings();
+    for_lldb();
+    vector_registers();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

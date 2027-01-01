@@ -7,8 +7,21 @@ name = "abi"
 version = "0.1.0"
 
 [[package]]
-name = "servicefile"
+name = "registry"
 version = "0.1.0"
 dependencies = [
  "abi",
 ]
+
+[[package]]
+name = "servicefile"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "registry",
+ "usb",
+]
+
+[[package]]
+name = "usb"
+version = "0.1.0"

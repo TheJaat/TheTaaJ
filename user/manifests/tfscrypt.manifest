@@ -1,6 +1,8 @@
 # tfscrypt: the encrypted-volume test (K184) - the second disk, which
 # holds the volume made on the host, the third, blank, to make one on,
 # and the key file it reads.
+# Its heap is never swapped (K292, the M5 review):
+swap no it reads an encrypted volume's key file: a key in swap outlives the boot's key in a hibernate image
 uses install.disk
 uses install.disk.2
 uses files from files.look

@@ -593,6 +593,74 @@ pub fn pointer(d: &Descriptor, report: &[u8]) -> Option<(u8, i32, i32, i32)> {
     Some((buttons, x.value(report, d.has_ids)?, y.value(report, d.has_ids)?, wheel))
 }
 
+/// The keyboard page's usages (HID Usage Tables, 10).
+pub const KEYBOARD_PAGE: u16 = 0x07;
+
+/// A keyboard's input report, in any report protocol (an LE keyboard's
+/// Report Map, a classic keyboard's descriptor), as the boot protocol's
+/// eight bytes - the modifiers' bits, a reserved byte, six keys - for
+/// `input::usb::BootKeyboard`. The keys come from the report's fields on
+/// the keyboard page: array slots (the usual six), each its usage
+/// `usage + value - logical_min` if that is within its range; and
+/// variable bits (modifiers, or a bitmap of every key: "n-key
+/// rollover"), each its own usage when set. Modifiers (0xE0 to 0xE7) go
+/// to the first byte. More than six keys down at once is said as the
+/// boot protocol says it: every slot 0x01 (ErrorRollOver), which the
+/// boot keyboard ignores. None if the report has no field on the
+/// keyboard page (another report of the device: media keys, a mouse).
+pub fn keyboard(d: &Descriptor, report: &[u8]) -> Option<[u8; 8]> {
+    let id = if d.has_ids { *report.first()? } else { 0 };
+    let mut boot = [0u8; 8];
+    let mut keys = 0usize;
+    let mut any = false;
+    let mut rolled = false;
+    let mut press = |usage: Usage, boot: &mut [u8; 8], keys: &mut usize| {
+        match (usage & 0xFFFF) as u16 {
+            0 => {}
+            // ErrorRollOver, POSTFail, ErrorUndefined: the keyboard says
+            // it cannot tell.
+            1..=3 => rolled = true,
+            m @ 0xE0..=0xE7 => boot[0] |= 1 << (m - 0xE0),
+            key @ 4..=0xDF => {
+                if boot[2..2 + *keys].contains(&(key as u8)) {
+                    return;
+                }
+                if *keys == 6 {
+                    rolled = true;
+                } else {
+                    boot[2 + *keys] = key as u8;
+                    *keys += 1;
+                }
+            }
+            _ => {}
+        }
+    };
+    for f in d.fields().iter().filter(|f| f.kind == Kind::Input && f.report_id == id && !f.constant) {
+        // Its usages all on the keyboard page (an array whose range leaves
+        // it is no keyboard's).
+        let page = u32::from(KEYBOARD_PAGE);
+        if f.usage >> 16 != page || f.usage_max >> 16 != page {
+            continue;
+        }
+        any = true;
+        let value = f.value(report, d.has_ids)?;
+        if f.variable {
+            if value != 0 {
+                press(f.usage, &mut boot, &mut keys);
+            }
+        } else if value >= f.logical_min && value <= f.logical_max {
+            let usage = i64::from(f.usage) + i64::from(value) - i64::from(f.logical_min);
+            if usage >= i64::from(f.usage) && usage <= i64::from(f.usage_max) {
+                press(usage as Usage, &mut boot, &mut keys);
+            }
+        }
+    }
+    if rolled {
+        boot[2..].fill(0x01);
+    }
+    any.then_some(boot)
+}
+
 /// The range absolute coordinates are given in: 0 to this, across the
 /// device's whole surface (the display's `abi::display::ABSOLUTE_MAX`;
 /// the driver checks they agree).

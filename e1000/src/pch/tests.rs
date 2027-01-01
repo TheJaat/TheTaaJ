@@ -979,3 +979,25 @@ fn rings_need_their_memory() {
     let small = unsafe { crate::Dma::new(memory.as_mut_ptr(), 0x1234_5000, crate::layout::NEEDED - 1) };
     assert!(super::rings(lan(), small, MAC).is_err());
 }
+
+#[test]
+fn the_kernels_netdebug_start_leaves_the_i219_polled() {
+    // k225-rest-1: the kernel keeps an I219 for debugging over the
+    // network - `start`, then `rings`, then frames sent and received by
+    // polling, never an interrupt asked for.
+    let mut memory = std::vec![0u8; crate::layout::NEEDED];
+    let mut sim = lan();
+    with_address(&mut sim, MAC);
+    let mut rings = SimRings { hung: 0, put: Vec::new() };
+    let (address, _) = super::start(&mut sim, super::Pch::Tgp, &mut rings).expect("started");
+    assert!(flag_free(&mut sim), "the ME's flag given back before the rings");
+    let mut card = super::rings(sim, dma(&mut memory), address).expect("rings");
+    assert_eq!(card.address, MAC);
+    assert_eq!(card.bus.pch.registers.get(&crate::reg::IMS).copied().unwrap_or(0), 0, "no interrupt unmasked");
+    assert_eq!(card.bus.read(mac::IMC), 0xFFFF_FFFF, "every interrupt masked, as the reset left them");
+    // Polled: a frame goes out by the tail alone.
+    assert!(!card.transmit_full());
+    assert!(card.send(&[0x5A; 42]));
+    assert_eq!(card.bus.read(crate::reg::TDT), 1);
+    assert_eq!(card.bus.pch.registers.get(&crate::reg::IMS).copied().unwrap_or(0), 0, "still none after sending");
+}

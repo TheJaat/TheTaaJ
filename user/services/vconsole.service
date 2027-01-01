@@ -1,0 +1,15 @@
+# The virtio console's driver (K280): the system's log written to the
+# hypervisor a batch of lines at a time, where COM1 costs a VM exit a
+# byte. logd takes the console from the kernel once this says "ready"
+# on vconsole.writes. A service, so that it is started again after a
+# resume (power-5: a service granted DMA memory is).
+# Not swapped (usb-hotplug-fix-1): since k286-2 a service whose heap may
+# be swapped is stopped before swapd, which put vconsole's stop before
+# logd's at a power off - logd's last batches, said carried, were never
+# written, and every line from the shell's stop to logd's was lost.
+swap no logd writes the log through it to its end: stopped before logd, the last lines were lost
+when vconsole
+grant vconsole.device none
+grant vconsole.dma read write
+grant vconsole.info.rx receive
+grant vconsole.writes.rx receive send

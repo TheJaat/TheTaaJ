@@ -30,11 +30,21 @@ extern crate alloc;
 pub mod checksum;
 pub mod dhcp;
 pub mod dns;
+pub mod gro;
 pub mod hosts;
 pub mod hotplug;
 pub mod ntp;
+pub mod ports;
+pub mod siphash;
+pub mod toeplitz;
 pub mod http;
 pub mod stack;
+pub mod sync;
+// K203 step 3 (k203-threads-1): the stack with a shard served by
+// another `Stack` does what the whole one does, frame for frame; and
+// served on threads, it carries every byte and leaves nothing behind.
+#[cfg(test)]
+mod threads_check;
 pub mod tcp;
 
 pub mod wire;

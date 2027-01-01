@@ -471,9 +471,8 @@ impl Edit {
         let text = self.editor.text();
         // Beside it first, then renamed over it in one step: a crash at
         // any point leaves the old text or the new one under FILE, never
-        // neither nor half (every write is committed before the file
-        // service answers it, and TaajFS's rename replaces a file in one
-        // commit). Before chooser-edit-1, the file was written over in
+        // neither nor half (the rename commits the held writes with it,
+        // and TaajFS's rename replaces a file in one commit). Before chooser-edit-1, the file was written over in
         // place. And beside the file FILE *is* - a symbolic link
         // followed, so the link stays - with the old file's mode and
         // attributes put on the new one before the rename: the same three
@@ -936,6 +935,15 @@ fn run(edit: &mut Edit, bounds: Rect, theme: Theme) -> i64 {
                 edit.whole = true;
                 log!("{} {}", if matches!(event, Event::Contrast(_)) { "high contrast" } else { "light theme" }, if on { "on" } else { "off" });
             }
+            // Subpixel text (K231, m8-small-1): the glyphs drawn the new
+            // way, the text drawn again.
+            Event::Subpixel(way) => {
+                if let Some(glyphs) = edit.glyphs.as_mut() {
+                    glyphs.set_render(way.render(glyphs.render()));
+                }
+                edit.whole = true;
+                log!("subpixel text {}", way.value());
+            }
             Event::Reader(on) => edit.reader = on,
             // A display started again (desktop-19): everything drawn
             // again, as for a change of colours, the colours kept.
@@ -949,7 +957,7 @@ fn run(edit: &mut Edit, bounds: Rect, theme: Theme) -> i64 {
                 let name = String::from(name);
                 edit.file_chosen(status, &name);
             }
-            Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) => {}
+            Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Shown { .. } | Event::Buffered(_) | Event::Scale(_) | Event::Dropped { .. } | Event::Fullscreen(_) | Event::PopupDone(_) | Event::Placed { .. } => {}
         }
         // The screen reader (K127): the line moved to, the character
         // typed or moved over. Not while a dialog or a menu has the keys.

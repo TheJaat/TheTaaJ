@@ -1,0 +1,10 @@
+# llvm-ar (LLVM's archiver on TheTaaJ, M4): `llvm-ar rcs libx.a *.o`
+# by name, from /bin, signed.
+#   files     the objects and the archive it reads and writes
+#   tmp       archives and objects kept in /tmp
+#   dev       /dev/null
+#   packages  /system/lib's archives, to list or extract (`llvm-ar t`)
+uses files
+uses tmp
+uses dev
+uses packages

@@ -167,6 +167,57 @@ A cut between the commits leaves a volume either key opens. The data is not touc
 - **What it gives:** an administrator, or anyone with the volume's key (the system disk's passphrase), sees a user's file names and sizes but not their contents. A user's own files open only while their key is loaded.
 - **Contents only, in this slice.** Names in a user's directories stay under the volume key. Sealing a keyed directory's blocks with its key, as fscrypt encrypts names, is the next step.
 
+**K184's rest, part 2: volumes made through keyd (design, 2026-12-19, before any code; `k184-rest-2`, on `k184-rest-1`).** Three of K184's leftovers are left: the per-volume derived key of this design (above, "not used yet"), a volume made on TheTaaJ through keyd (804's Not done), and an administrator's own key (890's Not done).
+
+*1. A per-volume key derived from the system ring: a slot named `keyd-volume`.*
+- **The key:** `derive(the system ring's master, Seal, "TaajFS volume key" || volume id)`. It is HKDF-SHA256, as every derived key is (`keyring::derive`). Its label differs from the per-user key's ("TaajFS user key"), so the two can never be the same key. It is made inside keyd for each request and never kept or sent.
+- **The wrap:** keyd seals the volume's master key under it, bound to `WRAP_AAD || volume id`. That is exactly what `taaj::sealed::wrap` makes (72 bytes), so the slot is an ordinary key slot. Only its name, `keyd-volume`, tells who opens it.
+- **Two new requests in keyring version 6:**
+  - `WrapVolume {volume, master}` is keyring.admin's only (making a volume is an administrator's act). It answers the 72 wrapped bytes, and the master key in the request is wiped after use.
+  - `UnwrapVolume {volume, wrapped}` is keyring.admin's and keyring.volumes's. It answers the master key, as Unseal on a kept key does now; a wrapped key that does not open is FORGED.
+  - Both answer LOCKED while the system ring is locked.
+- **Why not a kept key per volume (`keyd:NAME`)?** That still works and stays. But each volume would need a key made and named by hand, and the ring holds every one forever. A derived key needs nothing kept: the volume id names it.
+- **mnt:** a `keyd-volume` slot is opened with UnwrapVolume on keyring.volumes. While the ring is locked, mnt waits as it does for `keyd:NAME` (`WaitUnlocked` with no name). keyring.volumes allows UnwrapVolume, and nothing else of the new requests.
+- **The limit, said plainly:** a `keyd-volume` volume opens only on the machine whose system ring made it. If that ring is lost (the passphrase forgotten, no TPM copy), so is the volume, unless it has a second slot. Hence 2's `--recovery`.
+
+*2. A volume made on TheTaaJ: `mkvol`.*
+- `mkvol DISK --encrypt [--recovery] [--erase-target]`, where DISK is one of the disks besides the system's: `install.disk`, `.2`, `.3`, as the installer's.
+  - Without `--erase-target` it says what it would do and writes nothing, as `install` does.
+  - **Encrypted only** (decided while building): a plain whole-disk volume on these disks is mounted read only, as an installed system's (mnt-disks-1), so a plain mode would make a volume no one could write. `--encrypt` is still asked for by name, so that a plain mode can come later without changing what the words mean.
+  - A random master key and volume id. keyd's `WrapVolume` makes the `keyd-volume` slot, then `Sealed::create` and `format_encrypted`.
+  - `--recovery` adds a second slot, `recovery`, wrapped under a new random key. That key is printed once, as 64 hex digits, and never stored. It opens the volume on the host (`tfstool --key-file`) or through mnt's key file, if the ring is ever lost.
+- **What it refuses:**
+  - a disk that already holds a TaajFS volume, plain or encrypted: mnt may have it mounted, and two writers would ruin it. Such a disk is emptied first by another means, which is not part of this step;
+  - the system's own disk, which it is not given (its manifest names only the other disks).
+- **Afterwards: mnt mounts it.**
+  - Today mnt's other disks (mnt-disks-1) are only installed ones, a GPT with TaajFS, mounted read only. A whole-disk volume is mounted only if it is the first disk with one at mnt's start, as /mnt itself.
+  - So their look grows. A disk that is not an installed one but holds an encrypted TaajFS volume is opened as /mnt's own is (the same `open`, with keyd's keys and its wait), at /mnt/disk.N, **read-write**, since nothing else writes it: mkvol refuses a disk with a volume.
+  - mnt looks when /mnt is listed, as it does for those disks now, so `ls /mnt` after mkvol shows it.
+- **Who may run it:** whoever has keyring.admin and the disks, i.e. an administrator's session.
+
+*3. An administrator's own key (users-4's and 890's Not done).*
+- Administrators have no ring of their own today. Their session has keyring.admin, the system's ring, and their home is the volume key's alone.
+- **The change:**
+  - at an administrator's log-in, the log-in opens (or makes) their own ring through `Session`, as for any user;
+  - it gives the file service their files' key (`VolumeKey`, with the session's hold);
+  - `useradd` gives an administrator's new home their key, as a user's.
+- **Their session's names do not change:** it still has keyring.admin, and "keyring" stays the system's. Their own ring is used only for their files' key.
+- **What it gives:** another administrator, or anyone with the disk's passphrase, sees an administrator's file names but not their contents, as for users.
+- **What it costs:** an administrator's password reset by another administrator retires their ring (as for users, users-4), and with it what their own key sealed. useradd says so when it makes an administrator.
+- **Built after MaK-WSL's yes:** this is login.rs and useradd (MaK-WSL's files), with keyd's side and the tests mine. So it is its own branch, `k184-rest-3`; 1 and 2 do not wait for it.
+
+*Tests.*
+- **Host:**
+  - keyring: the derived key is the same for the same ring and id, and different for another id, another ring, or the user-key label;
+  - protocols: the two requests round-trip;
+  - mkvol's argument rules.
+- **keycheck:** WrapVolume then UnwrapVolume. keyring.volumes cannot WrapVolume; another id or a changed byte is FORGED; LOCKED after `keyring lock`.
+- **A boot test (tfscrypt-test's fourth boot):**
+  - `mkvol install.disk.2 --encrypt --recovery --erase-target`, then `ls /mnt`: the new volume is mounted with keyd's key, and a file is written and read;
+  - a second boot, the ring locked: mnt waits, and mounts after the unlock;
+  - the host opens the volume with the printed recovery key (`tfstool --key-file`), and finds the file;
+  - mkvol refuses the disk at a second run, since it now holds a volume.
+
 ## Interactions
 
 - **Scrub without the key (user):** the structure is sealed, so without the key there is nothing to walk. The superblock's plaintext fields are the only things checked. **Default: no scrub without the key;** `fsck` and scrub ask for it. ZFS keeps its pointers in the clear so that scrubs and resilvers run locked. The price here is that a locked volume cannot be scrubbed, which on TheTaaJ, where the file service mounts it, costs little.

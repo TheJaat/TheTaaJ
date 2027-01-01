@@ -163,6 +163,21 @@ pub enum Plan {
     Either(Box<Plan>, Box<Plan>),
 }
 
+impl Plan {
+    /// Whether a file whose keys in each index are `keys(index)` is
+    /// among the records the plan reads: what `run_plan` finds, said of
+    /// one file (J113) - a key of it from `from` to `to`, both included,
+    /// compared as the index orders them; none in an index it has no
+    /// key in.
+    pub fn holds(&self, keys: &mut dyn FnMut(&str) -> Vec<Vec<u8>>) -> bool {
+        match self {
+            Plan::Range { index, from, to } => keys(index).iter().any(|key| from.as_ref().is_none_or(|f| key >= f) && to.as_ref().is_none_or(|t| key <= t)),
+            Plan::Both(a, b) => a.holds(keys) && b.holds(keys),
+            Plan::Either(a, b) => a.holds(keys) || b.holds(keys),
+        }
+    }
+}
+
 // ---- parsing --------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]

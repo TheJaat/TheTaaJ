@@ -1,0 +1,11 @@
+[package]
+name = "tpm-legacy"
+version = "0.1.0"
+edition = "2021"
+description = "A ring and the TPM copies an older keyd left - sealed with no epoch, to PCRs 0, 7, 9 - made on the host against swtpm, for tpm-update-test.sh's upgrade boots (j102-kernel-1, fourth review)"
+publish = false
+
+[dependencies]
+crypto = { path = "../../crypto" }
+keyring = { path = "../../keyring" }
+tpm2 = { path = "../../tpm2" }

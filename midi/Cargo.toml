@@ -1,0 +1,8 @@
+[package]
+name = "midi"
+version = "0.1.0"
+edition = "2021"
+description = "MIDI (K242): a Standard MIDI File of untrusted bytes read, and played by a small integer synthesizer to 16-bit stereo samples, with no machine in it - tested on the host"
+publish = false
+
+[dependencies]

@@ -47,7 +47,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use fileserver::packages::{Layer, LayerFile, Source};
+use fileserver::packages::{HeldPackage, Holds, Layer, LayerFile, Source};
 use fileserver::protocol::{FileMeta, Kind, Status};
 use fileserver::{Attribute, PackageStore, Store};
 use pkg::active::{self, Active};
@@ -88,6 +88,30 @@ fn status(error: FileError) -> Status {
 /// is read as it was until the new set is in use.
 struct Packages {
     files: Vec<Arc<File>>,
+    /// Each file's size and change stamp when it was checked
+    /// (j29-paged-2): a file held for a paged object is read only while
+    /// it is still so (`Held`).
+    checked: Vec<(u64, u64)>,
+}
+
+/// A package file held for objects paged from one of its files
+/// (j29-paged-2): its channel - which follows it through `pkg add`'s
+/// rename over it, or a removal, so a replaced package is read as it
+/// was - and its size and stamp when checked: written in place since,
+/// it is no longer what was signed, and nothing more is read from it.
+struct Held {
+    file: Arc<File>,
+    size: u64,
+    stamp: u64,
+}
+
+impl HeldPackage for Held {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
+        self.file.read_at(offset, out).map_err(status)
+    }
+    fn unchanged(&self) -> bool {
+        matches!(self.file.stat_timed(), Ok((_, size, stamp, _)) if size == self.size && stamp == self.stamp)
+    }
 }
 
 impl Source for Packages {
@@ -100,8 +124,10 @@ impl Source for Packages {
 type Tree = PackageStore<Packages>;
 
 /// The tree in use, which the thread replaces: every request answered
-/// from the tree as it is when it comes.
-struct Live(Arc<Mutex<Tree>>);
+/// from the tree as it is when it comes. And the files held for paged
+/// objects (j29-paged-2: imaged maps a big library paged), which outlive
+/// any one tree.
+struct Live(Arc<Mutex<Tree>>, Holds<Held>);
 
 impl Store for Live {
     fn list(&mut self, directory: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> {
@@ -152,6 +178,28 @@ impl Store for Live {
     fn attributes(&mut self, path: &str) -> Result<Vec<Attribute>, Status> {
         self.0.lock().attributes(path)
     }
+    // MAP_PAGED of a big file (j29-paged-2): imaged's paged libraries,
+    // read from the package as it was checked; never a copy.
+    fn holds_files(&self) -> bool {
+        true
+    }
+    fn hold_file(&mut self, path: &str) -> Result<(u64, u64), Status> {
+        let held = {
+            let mut tree = self.0.lock();
+            let (layer, offset, size) = tree.place(path)?;
+            let source = tree.source();
+            let file = source.files.get(layer).cloned().ok_or(Status::DiskError)?;
+            let &(package_size, stamp) = source.checked.get(layer).ok_or(Status::DiskError)?;
+            (Held { file, size: package_size, stamp }, offset, size)
+        };
+        self.1.hold(held.0, held.1, held.2)
+    }
+    fn read_held(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
+        self.1.read(id, offset, out)
+    }
+    fn release_hold(&mut self, id: u64) {
+        self.1.release(id);
+    }
 }
 
 /// A package checked, kept while its file stays as it was.
@@ -183,7 +231,9 @@ fn layer(index: &Index, file: &File) -> Result<Layer, String> {
         // Its hash, as signed: /system gives it as SIGNED_HASH (K216).
         files.push(LayerFile { kind, mode: entry.mode, path: entry.path.clone(), offset: entry.offset, size: entry.size, hash: entry.hash });
     }
-    Ok(Layer { name: index.header.name.clone(), files })
+    // Its manifest, signed with it: /system gives it with each file's
+    // hash as GRANTS (J99), what the shell gives a package's program.
+    Ok(Layer { name: index.header.name.clone(), manifest: index.manifest.clone(), files })
 }
 
 /// The packages the list names, each checked - or the one checked
@@ -285,7 +335,10 @@ fn tree(paths: &[String], cache: &BTreeMap<String, Checked>, stamp: u64) -> Tree
     let mut kept: Vec<&Checked> = kept.into_iter().map(|at| checked[at]).collect();
     loop {
         let layers: Vec<Layer> = kept.iter().map(|kept| kept.layer.clone()).collect();
-        let source = Packages { files: kept.iter().map(|kept| Arc::clone(&kept.file)).collect() };
+        let source = Packages {
+            files: kept.iter().map(|kept| Arc::clone(&kept.file)).collect(),
+            checked: kept.iter().map(|kept| (kept.size, kept.stamp)).collect(),
+        };
         match PackageStore::new(&layers, source, stamp) {
             Ok(tree) => return tree,
             Err(clash) => {
@@ -299,6 +352,10 @@ fn tree(paths: &[String], cache: &BTreeMap<String, Checked>, stamp: u64) -> Tree
 /// The thread: reads the set, puts it in use, and again whenever the
 /// directory changes.
 fn keep_reading(files: Files, live: Arc<Mutex<Tree>>) {
+    // Its private root at the start, not part-way through a later
+    // reading of the set: a handle opened after boot64-test's first `ps`
+    // is one it counts as left behind (`Files::open_private_root`).
+    files.open_private_root();
     let mut cache: BTreeMap<String, Checked> = BTreeMap::new();
     // The packages not used, by file: its size and stamp when it was.
     let mut refused: BTreeMap<String, (u64, u64)> = BTreeMap::new();
@@ -382,13 +439,16 @@ fn main() -> i64 {
         println!("[packages] started without the disk's files");
         return 1;
     };
-    let empty = PackageStore::new(&[], Packages { files: Vec::new() }, 1).expect("no layers, no clash");
+    let empty = PackageStore::new(&[], Packages { files: Vec::new(), checked: Vec::new() }, 1).expect("no layers, no clash");
     let live = Arc::new(Mutex::new(empty));
     let kept = Arc::clone(&live);
     if taaj::thread::spawn(move || keep_reading(Files::new(look), kept)).is_err() {
         println!("[packages] no thread to read the packages on");
         return 2;
     }
+    // The kernel's clean-pages handle (clean-pager-1), the fifth, after
+    // the hold: big files - rustc's libraries - paged (MAP_PAGED).
+    serve::clean_right("packages", taaj::startup_handle(4), true);
     println!("[packages] ready: /system, read-only");
-    serve::serve("packages", &mut Live(live), requests, None)
+    serve::serve("packages", &mut Live(live, Holds::default()), requests, None)
 }

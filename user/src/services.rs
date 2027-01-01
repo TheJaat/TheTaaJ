@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 
 use registry::protocol::{Request, NOT_FOUND, OK};
 
+use crate::message_buffer::MessageBuffer;
 use crate::{Error, Handle};
 
 /// Why a service could not be had.
@@ -72,9 +73,14 @@ impl Services {
     }
 
     fn call_once(&self, request: &Request, reply: &mut [u8]) -> Result<(usize, Option<Handle>), ServiceError> {
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let mut message = MessageBuffer::zeroed();
+        self.call_once_in(request, reply, &mut message[..])
+    }
+
+    /// `call_once`, the request written into `message`.
+    fn call_once_in(&self, request: &Request, reply: &mut [u8], message: &mut [u8]) -> Result<(usize, Option<Handle>), ServiceError> {
         // A name too long to ask for is a name nothing has.
-        let length = request.encode(&mut message).ok_or(ServiceError::NotFound)?;
+        let length = request.encode(message).ok_or(ServiceError::NotFound)?;
         let (answer, theirs) = crate::channel_create().map_err(ServiceError::Unreachable)?;
         let sent = crate::send(self.registry, &message[..length], &[theirs]);
         if sent.is_err() {
@@ -99,6 +105,27 @@ impl Services {
             (1.., Some(handle)) if reply[0] == OK => Ok(handle),
             (length, handle) => {
                 // Anything else that brought a handle: not wanted.
+                if let Some(handle) = handle {
+                    let _ = crate::close(handle);
+                }
+                match (length, reply[0]) {
+                    (1.., NOT_FOUND) => Err(ServiceError::NotFound),
+                    _ => Err(ServiceError::Unreachable(Error::InvalidArgument)),
+                }
+            }
+        }
+    }
+
+    /// `lookup` with no 16 KiB buffer on the stack - a name of at most
+    /// 64 bytes - for a caller with little stack to spare: the heap, which
+    /// asks for "swap" from inside an allocation (K208). Asked once (the
+    /// registry's replacement is not waited through).
+    pub fn lookup_short(&self, name: &str) -> Result<Handle, ServiceError> {
+        let mut message = [0u8; 96];
+        let mut reply = [0u8; 8];
+        match self.call_once_in(&Request::Lookup(name), &mut reply, &mut message)? {
+            (1.., Some(handle)) if reply[0] == OK => Ok(handle),
+            (length, handle) => {
                 if let Some(handle) = handle {
                     let _ = crate::close(handle);
                 }
@@ -152,9 +179,9 @@ impl Services {
                 let _ = crate::close(handle);
             }
         };
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let mut message = MessageBuffer::zeroed();
         let request = Request::Give { label, given: given.iter().map(|&(name, _)| name).collect(), names: names.to_vec() };
-        let Some(length) = request.encode(&mut message) else {
+        let Some(length) = request.encode(&mut message[..]) else {
             close_handed();
             return Err(ServiceError::NotFound);
         };
@@ -192,8 +219,8 @@ impl Services {
 
     /// The names a lookup would find.
     pub fn list(&self) -> Result<Vec<String>, ServiceError> {
-        let mut reply = [0u8; abi::MESSAGE_MAX as usize];
-        match self.call(Request::List, &mut reply)? {
+        let mut reply = MessageBuffer::zeroed();
+        match self.call(Request::List, &mut reply[..])? {
             (length @ 1.., None) if reply[0] == OK => Ok(abi::arguments::decode(&reply[1..length])
                 .map(|name| String::from_utf8_lossy(name).into_owned())
                 .collect()),

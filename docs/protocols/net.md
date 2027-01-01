@@ -2,7 +2,7 @@
 
 *Version 1. Written by `tools/idl` from `idl/net.idl`.*
 
-The network service (abi::net, user/src/bin/net.rs): what a program asks of the machine's network stack, on "net" or "net.admin". Each request comes with a channel for the answer first among its handles. An address is its four bytes in order, written here as a u32 (u32::from_le_bytes of them). Messages without a byte of their own here travel on a socket's, a listener's or a connection's channel, not the request channel. The service does not serve Version yet.
+The network service (abi::net, user/src/bin/net.rs): what a program asks of the machine's network stack, on "net", "net.ssh" (sshd-k7: what "net" may, and a listener on TCP port 22, for the machine's sshd) or "net.admin". A port below 1024 is net.admin's (Status NOT_ALLOWED otherwise), but for port 22 on "net.ssh". Each request comes with a channel for the answer first among its handles. An address is its four bytes in order, written here as a u32 (u32::from_le_bytes of them). Messages without a byte of their own here travel on a socket's, a listener's or a connection's channel, not the request channel. The service does not serve Version yet.
 
 Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
@@ -525,7 +525,7 @@ On a connection's channel, to the program, and the last there: the connection fa
 
 ## StreamRings (a reply)
 
-On a connection's channel, to the program, the first there if any (K210): the stream's rings, memory of STREAM_RING_MEMORY bytes. `what` is always 4 (STREAM_RINGS).
+On a connection's channel, to the program, the first there if any (K210): the stream's rings, memory of STREAM_RING_MEMORY bytes. Sent again, to a program that answered 2, with grown rings of STREAM_GROWN_MEMORY bytes, before the STREAM_RECORD_MOVED record that says to take them (net-fast-2). `what` is always 4 (STREAM_RINGS).
 
 | Byte | Field | Type |
 |---|---|---|
@@ -535,7 +535,7 @@ Handles, in order: memory.
 
 ## StreamRingsTaken (a reply)
 
-On a connection's channel, from the program, its first (K210): 1 if it took the rings, 0 if it keeps to messages. `what` is always 4 (STREAM_RINGS).
+On a connection's channel, from the program, its first (K210): 1 if it took the rings, 2 if it took them and follows grown ones (net-fast-2), 0 if it keeps to messages. `what` is always 4 (STREAM_RINGS).
 
 | Byte | Field | Type |
 |---|---|---|

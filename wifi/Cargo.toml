@@ -6,4 +6,19 @@ description = "802.11 as bytes (K218): frames, information elements, data frames
 publish = false
 
 [dependencies]
-crypto = { path = "../crypto" }
+# `legacy`: MD4, DES and MS-CHAPv2, for PEAP and TTLS alone (k218-auth-1).
+crypto = { path = "../crypto", features = ["legacy"] }
+# Enterprise networks' EAP-TLS (k218-eap-1): TLS 1.3 with a client
+# certificate, and its exporter's MSK.
+tls = { path = "../tls" }
+
+[features]
+# The simulated access point, its network and radio (k218-sim-1): for the
+# `wlan` program's simulated card, started only with the kernel's
+# `wifisim` word; always in this crate's own tests.
+sim = []
+
+[dev-dependencies]
+# The tests check that the network service's DHCP client reads what the
+# simulated network's server answers (k218-sim-1).
+net = { path = "../net" }

@@ -2,10 +2,11 @@
  * because of their three dots.
  *
  * open(path, flags) and open(path, flags, mode) are both right: the
- * third argument is given only when a file may be made. Taking "two
- * arguments or three" is something a C function can say and a Rust one
- * cannot, so these are C functions, and they call the Rust ones with
- * what matters here (libc/src/descriptors.rs). */
+ * third argument is given only when a file may be made (O_CREAT), and
+ * read only then - the mode a new file gets, less the umask (J122).
+ * Taking "two arguments or three" is something a C function can say
+ * and a Rust one cannot, so these are C functions, and they call the
+ * Rust ones with what matters here (libc/src/descriptors.rs). */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -13,18 +14,30 @@
 #include <sys/file.h>
 #include <unistd.h>
 
-int __taaj_open(const char *path, int flags);
-int __taaj_openat(int dirfd, const char *path, int flags);
+int __taaj_openat_mode(int dirfd, const char *path, int flags, unsigned mode);
 int __taaj_fcntl(int fd, int command, long argument);
+
+/* The third argument, if O_CREAT says there is one (a mode_t, which
+ * comes as an unsigned int); else 0, never read. */
+#define MODE_OF(flags, last)                    \
+    unsigned mode = 0;                          \
+    if ((flags) & O_CREAT) {                    \
+        va_list arguments;                      \
+        va_start(arguments, last);              \
+        mode = va_arg(arguments, unsigned);     \
+        va_end(arguments);                      \
+    }
 
 int open(const char *path, int flags, ...)
 {
-    return __taaj_open(path, flags);
+    MODE_OF(flags, flags);
+    return __taaj_openat_mode(AT_FDCWD, path, flags, mode);
 }
 
 int openat(int dirfd, const char *path, int flags, ...)
 {
-    return __taaj_openat(dirfd, path, flags);
+    MODE_OF(flags, flags);
+    return __taaj_openat_mode(dirfd, path, flags, mode);
 }
 
 int fcntl(int fd, int command, ...)

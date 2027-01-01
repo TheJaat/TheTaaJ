@@ -5,7 +5,9 @@
 //! out: a serial port, an Arm PL011. RISC-V's `virt` (K169) has a
 //! 16550 instead - the PC's kind, its registers in memory, a byte each -
 //! and the same driver speaks to it (`Port`, by the CPU: each machine
-//! QEMU makes for one has the one kind). What is typed at the terminal on
+//! QEMU makes for one has the one kind). The 32-bit PC (K175, k175-5b-2)
+//! has the PC's own: COM1, a 16550 at I/O port 0x3F8, its ports handed
+//! over instead of memory. What is typed at the terminal on
 //! its other end arrives there a byte at a time; what the system says
 //! leaves through it. So one program does here what two do on the PC -
 //! `kbd` and `display` - and speaks both their protocols, so that init,
@@ -13,7 +15,7 @@
 //!
 //! Startup handles, from init:
 //!   1  the port's interrupt line (it may wait on it, nothing more)
-//!   2  the memory its registers are in
+//!   2  the memory its registers are in (on the 32-bit PC, its ports)
 //!   3  a channel to send terminal bytes on - the keys
 //!   4  a channel of display messages (abi::display): TEXT to show,
 //!      SIZE to answer (K44), MODE and READ for the line discipline
@@ -47,18 +49,53 @@
 
 use input::discipline::{Discipline, PIECE_MAX};
 use input::held::{Held, Sent};
-use input::serial::{Decoder, Input};
+// SEQUENCE_WAIT: how long an ESC is held for the rest of its sequence,
+// in ticks - shared with the SSH pty (pty-2).
+use input::serial::{Decoder, Input, SEQUENCE_WAIT};
 use taaj::{println, Error, Handle};
 
 taaj::program!(main);
 
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64", target_arch = "powerpc64")))]
 use pl011::Port;
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "x86", target_arch = "sparc64"))]
 use ns16550::Port;
+#[cfg(any(target_arch = "s390x", target_arch = "powerpc64"))]
+use sclp::Port;
 
-/// How long an ESC is held for the rest of its sequence, in ticks.
-const SEQUENCE_WAIT: u64 = 3;
+/// Where the port's registers start in the page given: at its start on
+/// RISC-V's `virt`; on MIPS64's Malta (K173, k173-4) the PC's COM1, ISA
+/// port 0x3f8, in the page of the ISA window the kernel hands over; on
+/// SPARC64's sun4u (k173-5) the EBus's 16550 at 0x3f8 of its 8 KiB page.
+/// MIPS64 has two boards (k173-8): `registers_at` chooses.
+/// (None on the 32-bit PC, s390x and PowerPC64: ports, or a handle.)
+#[cfg(not(any(target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x", target_arch = "powerpc64")))]
+const REGISTERS_AT: usize = 0;
+#[cfg(any(target_arch = "mips64", target_arch = "sparc64"))]
+const REGISTERS_AT: usize = 0x3F8;
+
+/// MIPS64 (k173-8): QEMU's loongson3-virt - and a real Loongson-3 - has
+/// its 16550 at 0x1fe001e0, 0x1e0 of its page, where Malta has COM1 at
+/// 0x3f8 of the ISA window's. Told apart by the 16550's scratch
+/// register, written and read back at 0x1e0: Malta answers there from
+/// its unused ISA ports (all ones, writes lost), so 0x1e0 is tried
+/// first; on loongson3-virt nothing is at 0x3f8 of the page.
+#[cfg(target_arch = "mips64")]
+fn registers_at(page: *mut u8) -> usize {
+    const LOONGSON: usize = 0x1E0;
+    const SCRATCH: usize = 7;
+    let mut found = true;
+    for value in [0x5A, 0xA5] {
+        // SAFETY: inside the page mapped - a 16550's scratch register
+        // on loongson3-virt, an unused ISA port on Malta.
+        unsafe {
+            page.add(LOONGSON + SCRATCH).write_volatile(value);
+            found &= page.add(LOONGSON + SCRATCH).read_volatile() == value;
+        }
+    }
+    if found { LOONGSON } else { REGISTERS_AT }
+}
+
 /// How soon a key is offered again to a reader that had no room.
 const RETRY_WAIT: u64 = 1;
 
@@ -66,7 +103,7 @@ const RETRY_WAIT: u64 = 1;
 const INTERRUPTS_SAID: u32 = 8;
 
 /// An Arm PL011 (AArch64's QEMU machine).
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64", target_arch = "powerpc64")))]
 mod pl011 {
     // The PL011's registers, as byte offsets; each 32 bits.
     const DATA: usize = 0x00;
@@ -130,8 +167,13 @@ mod pl011 {
 /// A 16550 (RISC-V's `virt`, "ns16550a"; K169): one byte a register.
 /// The firmware set the speed; the kernel writes its log through the
 /// transmit register, polling, and never touches the others - so the
-/// interrupts are this driver's alone.
-#[cfg(target_arch = "riscv64")]
+/// interrupts are this driver's alone. The 32-bit PC's COM1 (K175) the
+/// same, its registers I/O ports from 0x3F8: the kernel set the line up
+/// and writes its log there polling, leaving the interrupts to this
+/// driver (its ISA IRQ 4 is the line init hands on). Malta's (MIPS64,
+/// k173-4) is RISC-V's kind: the PC's COM1, its registers in memory
+/// through the board's ISA window.
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "x86", target_arch = "sparc64"))]
 mod ns16550 {
     /// Received data (read), the interrupts let in, the modem's
     /// outputs, the line's status.
@@ -149,8 +191,10 @@ mod ns16550 {
     /// Line status: a byte is waiting.
     const DATA_READY: u8 = 1 << 0;
 
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "sparc64"))]
     pub struct Port(*mut u8);
 
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "sparc64"))]
     impl Port {
         pub fn new(registers: *mut u8) -> Port {
             Port(registers)
@@ -167,6 +211,35 @@ mod ns16550 {
             // SAFETY: as for `read`.
             unsafe { self.0.add(register).write_volatile(value) }
         }
+    }
+
+    /// The 32-bit PC's: COM1's ports, from its base.
+    #[cfg(target_arch = "x86")]
+    pub struct Port(u16);
+
+    #[cfg(target_arch = "x86")]
+    impl Port {
+        /// COM1's first port.
+        pub const COM1: u16 = 0x3F8;
+
+        pub fn new(base: u16) -> Port {
+            Port(base)
+        }
+
+        fn read(&self, register: usize) -> u8 {
+            // SAFETY: a port of the 16550 this process was given, enabled
+            // (`ioports_enable`). Reading the data port takes a byte out
+            // of the queue.
+            unsafe { taaj::port::in8(self.0 + register as u16) }
+        }
+
+        fn write(&self, register: usize, value: u8) {
+            // SAFETY: as for `read`.
+            unsafe { taaj::port::out8(self.0 + register as u16, value) }
+        }
+    }
+
+    impl Port {
 
         /// The next byte that has arrived, if any.
         pub fn next(&self) -> Option<u8> {
@@ -187,8 +260,59 @@ mod ns16550 {
     }
 }
 
-/// Shows `text` (terminal bytes, as the display takes them). A form
-/// feed clears the PC's screen; a terminal is asked to in its own way.
+/// s390x's console (k172-3): the SCLP's VT220 console, which only the
+/// kernel can speak to (`servc` is privileged). The kernel keeps what is
+/// typed, and this driver reads it through the console's device handle
+/// (abi::device::CONSOLE_READ) - the bytes only: what they mean is
+/// still this driver's. Its line fires when bytes come.
+///
+/// PowerPC64's pseries (K171, k171-2) the same way: its console is the
+/// hypervisor's vty, which only the kernel can reach (H_GET_TERM_CHAR is
+/// an hcall), so the kernel keeps the bytes and this driver reads them
+/// through the console's handle.
+#[cfg(any(target_arch = "s390x", target_arch = "powerpc64"))]
+mod sclp {
+    use core::cell::Cell;
+    use taaj::Handle;
+
+    pub struct Port {
+        device: Handle,
+        /// Bytes read from the kernel, not yet taken: `held[next..end]`.
+        held: Cell<[u8; 64]>,
+        next: Cell<usize>,
+        end: Cell<usize>,
+    }
+
+    impl Port {
+        pub fn new(device: Handle) -> Port {
+            Port { device, held: Cell::new([0; 64]), next: Cell::new(0), end: Cell::new(0) }
+        }
+
+        /// The next byte typed, if any.
+        pub fn next(&self) -> Option<u8> {
+            if self.next.get() == self.end.get() {
+                let mut held = [0u8; 64];
+                let taken = taaj::device::console_read(self.device, &mut held).unwrap_or(0);
+                self.held.set(held);
+                self.next.set(0);
+                self.end.set(taken);
+                if taken == 0 {
+                    return None;
+                }
+            }
+            let at = self.next.get();
+            self.next.set(at + 1);
+            Some(self.held.get()[at])
+        }
+
+        /// The kernel lets the console's input in when it hands it out.
+        pub fn start(&self) {}
+
+        /// Nothing to clear: the line fires once for each batch.
+        pub fn acknowledge(&self) {}
+    }
+}
+
 /// The next display message, and the channel that came with it if it
 /// is a SIZE question (K44). Any other handles are closed: a message
 /// whose handles found no room would stay at the head of the queue,
@@ -205,18 +329,13 @@ fn receive(channel: Handle, message: &mut [u8]) -> Result<(usize, Option<Handle>
     Ok((n, keep.then_some(handles[0])))
 }
 
+/// Shows `text` (terminal bytes, as the display takes them). A form
+/// feed clears the PC's screen; a terminal is asked to in its own way.
 fn show(text: &[u8]) {
-    for piece in text.split_inclusive(|&byte| byte == 0x0C) {
-        match piece.split_last() {
-            Some((0x0C, before)) => {
-                let _ = taaj::debug_write(before);
-                let _ = taaj::debug_write(b"\x1b[2J\x1b[H");
-            }
-            _ => {
-                let _ = taaj::debug_write(piece);
-            }
-        }
-    }
+    // Shared with the SSH pty (pty-1), whose far end is a terminal too.
+    input::serial::form_feeds_cleared(text, &mut |piece: &[u8]| {
+        let _ = taaj::debug_write(piece);
+    });
 }
 
 fn main() -> i64 {
@@ -227,8 +346,32 @@ fn main() -> i64 {
         return 1;
     };
     let mut pings = taaj::startup_handle(4);
+    // The 32-bit PC (K175): COM1's ports, not memory.
+    #[cfg(target_arch = "x86")]
+    let port = match taaj::ioports_enable(registers) {
+        Ok(()) => Port::new(Port::COM1),
+        Err(error) => {
+            println!("[serial] cannot use the port's registers: {error:?}");
+            return 2;
+        }
+    };
+    // On s390x the console's device handle: nothing to map (k172-3).
+    // And on PowerPC64 the vty's (k171-2).
+    #[cfg(any(target_arch = "s390x", target_arch = "powerpc64"))]
+    let port = Port::new(registers);
+    #[cfg(not(any(target_arch = "x86", target_arch = "s390x", target_arch = "powerpc64", target_arch = "mips64")))]
     let port = match taaj::memory_map(registers, true) {
-        Ok(page) => Port::new(page.cast()),
+        // SAFETY: REGISTERS_AT is inside the page mapped.
+        Ok(page) => Port::new(unsafe { page.cast::<u8>().add(REGISTERS_AT) }),
+        Err(error) => {
+            println!("[serial] cannot map the port's registers: {error:?}");
+            return 2;
+        }
+    };
+    #[cfg(target_arch = "mips64")]
+    let port = match taaj::memory_map(registers, true) {
+        // SAFETY: `registers_at` is inside the page mapped.
+        Ok(page) => Port::new(unsafe { page.cast::<u8>().add(registers_at(page.cast())) }),
         Err(error) => {
             println!("[serial] cannot map the port's registers: {error:?}");
             return 2;
@@ -344,9 +487,10 @@ fn main() -> i64 {
             }
             Ok(Some(1)) => match receive(text, &mut message) {
                 Ok((n, _)) if n >= 1 && message[0] == abi::display::TEXT => show(&message[1..n]),
-                // How the keys are to be treated (K?-line-discipline).
-                Ok((2, _)) if message[0] == abi::display::MODE => {
-                    discipline.set_mode(message[1], &mut |piece: &[u8]| unsent.send(piece, &mut send));
+                // How the keys are to be treated (K?-line-discipline), and
+                // since k45-tty-1 which keys do what (the long form).
+                Ok((n, _)) if abi::display::mode_of_message(&message[..n]).is_some() => {
+                    discipline.mode_message(&message[..n], &mut |piece: &[u8]| unsent.send(piece, &mut send));
                 }
                 // The shell waits for the next piece: the keys kept
                 // meanwhile are taken, and shown, now.
@@ -359,7 +503,7 @@ fn main() -> i64 {
                 // of. The far end may be bigger; a program that lays out a
                 // screen fits in it.
                 Ok((1, Some(answer_to))) if message[0] == abi::display::SIZE => {
-                    let _ = taaj::send(answer_to, &abi::display::size_answer(80, 24), &[]);
+                    let _ = taaj::send(answer_to, &abi::display::size_answer(input::serial::COLUMNS_UNKNOWN, input::serial::ROWS_UNKNOWN), &[]);
                     let _ = taaj::close(answer_to);
                 }
                 Ok((n, _)) if n == 9 && message[0] == abi::display::STALL => {

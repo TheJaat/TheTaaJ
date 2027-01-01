@@ -6,7 +6,8 @@
  * Monocypher (ports/monocypher): BLAKE2b, SHA-512, HMAC-SHA-512,
  * HKDF-SHA-512, ChaCha20-Poly1305, X25519, Ed25519, Argon2id.
  * BearSSL (ports/bearssl): SHA-256, HMAC-SHA-256, HKDF-SHA-256,
- * AES-GCM (aes_ct64 and ghash_ctmul64: constant time, 64-bit). */
+ * AES-GCM (aes_ct64 and ghash_ctmul64: constant time, 64-bit).
+ * HACL* (ports/hacl-blake2s, k180-2): BLAKE2s, formally verified. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -264,4 +265,21 @@ void __taaj_audited_argon2id(uint8_t *out, uint32_t out_length, void *work, uint
     crypto_argon2_inputs inputs = {password, salt, password_length, salt_length};
     crypto_argon2_extras extras = {secret, ad, secret_length, ad_length};
     crypto_argon2(out, out_length, work, config, inputs, extras);
+}
+
+/* ---- HACL* ---- */
+
+/* Hacl_Hash_Blake2s.h's, under crypto/c/hacl/python_hacl_namespaces.h's
+ * name; declared here so that this file needs none of HACL*'s headers. */
+void taaj_hacl_Hacl_Hash_Blake2s_hash_with_key(uint8_t *output, uint32_t output_len, uint8_t *input, uint32_t input_len,
+                                               uint8_t *key, uint32_t key_len);
+
+int __taaj_audited_blake2s(uint8_t *out, size_t out_length, const uint8_t *key, size_t key_length, const uint8_t *data, size_t length)
+{
+    /* HACL*'s lengths are 32-bit. It reads key and data only. */
+    if (out_length < 1 || out_length > 32 || key_length > 32 || length > UINT32_MAX)
+        return -1;
+    taaj_hacl_Hacl_Hash_Blake2s_hash_with_key(out, (uint32_t)out_length, (uint8_t *)data, (uint32_t)length, (uint8_t *)key,
+                                              (uint32_t)key_length);
+    return 0;
 }

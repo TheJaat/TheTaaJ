@@ -31,6 +31,28 @@ pub enum Page {
     Zero,
     /// Page `page` of library `library` (its place in `libraries`).
     Library { library: usize, page: u64 },
+    /// Page `page` of object `object`'s paged file (j29-paged-2): 0 the
+    /// program, n library n - 1 - a page the linker left out of the
+    /// image's bytes (link.rs's `from_files`), never compared.
+    File { object: usize, page: u64 },
+}
+
+/// The pages the linker left out of the image's bytes (j29-paged-2:
+/// `from_files`, runs of (object, offset in the image, offset in its
+/// file, bytes), whole pages of `page` bytes) marked as their files'
+/// pages in `pages` - whatever else they were found to be: their bytes
+/// in the image are zeroes, not the file's.
+pub fn mark_files(pages: &mut [Page], from_files: &[(usize, u64, u64, u64)], page: u64) {
+    for &(object, at, from, bytes) in from_files {
+        if at % page != 0 || from % page != 0 {
+            continue;
+        }
+        for n in 0..bytes / page {
+            if let Some(slot) = pages.get_mut((at / page + n) as usize) {
+                *slot = Page::File { object, page: from / page + n };
+            }
+        }
+    }
 }
 
 /// Where each page of `image` comes from, pages of `page` bytes (the
@@ -92,6 +114,7 @@ pub fn runs(pages: &[Page], zero_pages: u64) -> (Vec<(Source, u64, u64)>, u64) {
             }
             Page::Zero => (Source::Zero, 0),
             Page::Library { library, page } => (Source::Library(library), page),
+            Page::File { object, page } => (Source::File(object), page),
         };
         if let Some(last) = out.last_mut() {
             // The next page of the same source: the run goes on.
@@ -109,12 +132,25 @@ pub fn runs(pages: &[Page], zero_pages: u64) -> (Vec<(Source, u64, u64)>, u64) {
     (out, own)
 }
 
+/// Whether imaged may mark a composed image as its own (k261-rest-1:
+/// MEMORY_MARK_LINKED, which lets MEMORY_READ read a mixed object): only
+/// if every file page in it is a paged library's, which imaged got from
+/// packages - never the program's own file (`Source::File(0)`), which the
+/// asker handed in and whose pager it could run. Then reading a marked
+/// image never waits on a pager the asker runs, even with big programs
+/// paged again (imaged.rs `PAGE_BIG_PROGRAMS`).
+pub fn markable(runs: &[(Source, u64, u64)]) -> bool {
+    !runs.iter().any(|run| run.0 == Source::File(0))
+}
+
 /// A run's source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Own,
     Zero,
     Library(usize),
+    /// An object's paged file (j29-paged-2): 0 the program, n library n - 1.
+    File(usize),
 }
 
 // The measurement below links real programs: the linker, as a module
@@ -133,6 +169,16 @@ mod tests {
     /// - shared by every program linked with them - and how many its own.
     /// `TAAJ_SHARE_PROGRAMS` (paths, space between), `TAAJ_SHARE_LIBRARIES`
     /// (their directory), `TAAJ_SHARE_PAGE` (bytes; 4096 if not set).
+    #[test]
+    fn marked_only_without_the_programs_own_file_pages() {
+        // k261-rest-1: a library's file pages, its own, zeroes, shared
+        // library pages - markable; any page of the program's file - not.
+        assert!(markable(&[(Source::Own, 0, 1), (Source::File(1), 0, 9), (Source::Zero, 0, 1), (Source::Library(0), 3, 2)]));
+        assert!(markable(&[]));
+        assert!(!markable(&[(Source::Own, 0, 1), (Source::File(0), 1, 2), (Source::File(1), 0, 9)]));
+        assert!(!markable(&[(Source::File(0), 0, 1)]));
+    }
+
     #[test]
     #[ignore]
     fn sharing_of_these() {
@@ -267,6 +313,34 @@ mod tests {
                 (Source::Own, 1, 2),
                 (Source::Library(1), 8, 1),
             ]
+        );
+    }
+
+    #[test]
+    fn pages_left_out_are_their_files_and_run_on() {
+        // j29-paged-2: an image of 6 pages; the linker left out pages 1-2
+        // (the program's file pages 1-2) and 4 (library 0's file page 7).
+        let image = vec![0u8; 6 * P as usize];
+        let mut pages = pages(&image, &[], &[], P);
+        assert!(pages.iter().all(|p| *p == Page::Zero), "zeroes, as the bytes say");
+        mark_files(&mut pages, &[(0, P, P, 2 * P), (1, 4 * P, 7 * P, P), (2, 3, 0, P)], P);
+        assert_eq!(
+            pages,
+            [
+                Page::Zero,
+                Page::File { object: 0, page: 1 },
+                Page::File { object: 0, page: 2 },
+                Page::Zero,
+                Page::File { object: 1, page: 7 },
+                Page::Zero
+            ],
+            "a run not on a page boundary is left alone"
+        );
+        let (runs, own) = runs(&pages, 4);
+        assert_eq!(own, 0);
+        assert_eq!(
+            runs,
+            [(Source::Zero, 0, 1), (Source::File(0), 1, 2), (Source::Zero, 0, 1), (Source::File(1), 7, 1), (Source::Zero, 0, 1)]
         );
     }
 }

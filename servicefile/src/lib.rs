@@ -51,6 +51,24 @@
 //! - `stop after SECONDS`: when it is stopped, the time it has between
 //!   SIGTERM and SIGKILL to save what it holds (stop-1); 0 to 30, 3 if
 //!   not said. 0 is SIGKILL at once.
+//! - `start when-asked`: not started at boot - it is "stopped" until
+//!   someone with `init.services` asks (`service start NAME`), then
+//!   supervised as any other (sshd-4: the machine's sshd, which lets
+//!   people in from the network, runs only once an administrator says).
+//!   An administrator may keep one on at boot (`service enable NAME`,
+//!   sshd-boot-1): init lists it in `/etc/init/enabled` (`enabled`) and
+//!   starts it at each boot until `service disable NAME`.
+//! - `session`: a console session - the machine's shell, whose user
+//!   ends it (`exit`, any code) and init starts it again. Those ends, and
+//!   its stops, do not count against a start's grace (health::end_counts,
+//!   j102-pkg-1); its faults and its watchdog's stops do, as any end of
+//!   another required service does, whatever its code.
+//! - `weight N`: its group's weight (K100, k100-weight-1), 1 to 10000,
+//!   100 if not said - as Linux's `cpu.weight`. The services share the
+//!   services' group of processes in proportion to their weights: a
+//!   service of weight 200 gets twice what one of 100 gets while both
+//!   are busy. Only between services: their group as a whole still gets
+//!   one share against the sessions'.
 //!
 //! `grant`, `serves`, `watch` and `finish` may end with `if FACT` or
 //! `unless FACT`: the line counts only then.
@@ -59,7 +77,35 @@
 //! read by the shell the same way: `uses NAME` for each name the program
 //! is given, or `uses NAME from OTHER` for the registry's OTHER under
 //! the program's NAME (`uses files from files.look`: the files, to read
-//! only). A program without one is given nothing.
+//! only). A program without one is given nothing. `uses jit` (jit-1) lets
+//! the program make code at run time; jit is never given under another
+//! name, nor another name as jit. `uses build-code` (k261-macros-2) lets the program load a library that is no signed
+//! package's (rustc, its proc-macros). Since k261-cargo-2's second
+//! review build-code is no name: the shell asks init to start such a
+//! program with it (abi::init::CARRY_CODE), on `carried.build-code`'s
+//! channel, and init hands it as a startup handle to the signed, dynamic
+//! /bin/rustc alone - checked by init on the object it starts.
+//! `carries build-code` (k261-cargo-1, cargo) gives `carried.build-code`
+//! - init's channel to ask on, never build-code itself: libc's
+//! posix_spawn asks there for a start of /bin/rustc, and init decides.
+//! The shell has `carried.build-code` from init (its service file's
+//! `uses`) and gives it as itself (k261-cargo-2: only init makes a
+//! carried name). A carrier cannot load code itself, nor give anything
+//! but /bin/rustc build-code; only a signed program's manifest says
+//! `carries` all the same.
+//!
+//! - `instances KIND`: a file of places (K76 step 2): started once for
+//!   each place init keeps for devices of KIND (`KINDS`; how many, the
+//!   device table's `kind` line), as `NAME`, `NAME2`, `NAME3`... In its
+//!   lines `$n` is the place's suffix - nothing for the first, then
+//!   `2`, `3` - and `$.n` the same with a dot: `grant usb$n.device none`
+//!   is `usb.device` for the first controller, `usb2.device` for the
+//!   second. `expand` puts them in; `place KIND N` is what it leaves.
+//! - `each KIND FROM LINE...`: LINE once for each place of KIND from
+//!   FROM on, `$n` that place's: one channel per controller for a class
+//!   driver, as many as the table drives.
+//! - Facts for places: `usb` is the first controller, `usb2`, `usb3`
+//!   ... the others (`is_fact`).
 //!
 //! `init.conf` has `start NAME` lines, in order (a name already started
 //! is passed over: `usb` comes early when it drives the disk), and
@@ -73,10 +119,17 @@ use alloc::vec::Vec;
 use abi::rights::{DEBUG, DUPLICATE, KILL, POWER, READ, RECEIVE, SEND, TRANSFER, WRITE};
 
 pub mod audit;
+pub mod backlog;
+pub mod config;
 pub mod alive;
 pub mod crashes;
+pub mod enabled;
+pub mod health;
 pub mod memory;
+pub mod pressure;
+pub mod quick;
 pub mod settings;
+pub mod stop;
 
 #[cfg(test)]
 mod tests;
@@ -85,9 +138,14 @@ mod tests;
 pub const FACTS: &[&str] = &[
     // A screen the firmware or a GPU made.
     "framebuffer",
+    // A virtio console, where logd writes the log (K280).
+    "vconsole",
     // That screen is QEMU's standard VGA, whose mode a driver can set
     // (K217).
     "bochs",
+    // That screen is Intel's built-in graphics, generations 9-12, whose
+    // mode a driver can set (k217-kms-1).
+    "igfx",
     // The serial port is the terminal: no display, no window.
     "serial-terminal",
     // A terminal of some kind to show text on.
@@ -96,24 +154,39 @@ pub const FACTS: &[&str] = &[
     "disk",
     // A USB stick is the disk.
     "usb-disk",
-    // A USB controller.
+    // A USB controller. A second, third ... is `usb2`, `usb3` - a
+    // kind's place (`is_fact`, K76 step 2; `usb2` was a fact of its own
+    // from K76's first two controllers).
     "usb",
-    // A second USB controller (K76).
-    "usb2",
-    // A network card.
+    // A network card; `card2` a second (K57), as `usb2`.
     "card",
-    // A second one (K57).
-    "card2",
     // Virtio keyboards or pointers.
     "inputs",
+    // An I2C controller a laptop's touchpad may be on: Intel's Serial IO
+    // (i2c-hid-1, K220).
+    "i2c",
     // A PS/2 keyboard (the PC).
     "ps2",
     // A way to switch the machine off.
     "power",
+    // ... through ACPI: a PC's firmware, whose AML power runs
+    // (platform-dev-1: the controllers only the AML describes).
+    "acpi",
     // The kernel's log ring, for logd.
     "log",
     // The kernel's linker handle, for imaged (shlib-8).
     "linker",
+    // The kernel's jit handle (jit-1): code made at run time.
+    "jit",
+    // The kernel's clean-pages handle (clean-pager-1), for the file
+    // services: clean paged objects.
+    "clean-pages",
+    // The kernel's cpu-power handle, for cpupower (K157,
+    // k157-cpu-power-1): the CPUs' idle and speed limits.
+    "cpu-power",
+    // The kernel's platform handle, for power (platform-dev-1): the
+    // right to ask for a device only the firmware describes.
+    "platform",
     // Memory for the screen's text, kept across a terminal's restart.
     "screen-text",
     // A recovery start (K133): the least that works.
@@ -124,7 +197,172 @@ pub const FACTS: &[&str] = &[
     // The audio service runs: a sound card, or a USB controller for a
     // speaker (K237: volumed keeps its volume).
     "audio",
+    // The kernel's command line says `wifisim` (k218-sim-1): the Wi-Fi
+    // station with its simulated card and access point (wlan.service).
+    // A test's word: no card's driver exists yet.
+    "wifisim",
+    // The kernel's command line says `btsim` (bt-sim-1): btsim, a
+    // simulated Bluetooth radio with two LE keyboards, is btd's in
+    // usbbt's place. A test's word: QEMU has no Bluetooth device.
+    "btsim",
 ];
+
+/// The kinds of device init keeps a place for each of (K76 step 2): a
+/// file may be started once per place (`instances KIND`), or repeat a
+/// line for each place (`each KIND FROM LINE`). How many places a kind
+/// has is the device table's `kind` line (devices/drivers.table), which
+/// init gives `expand` - not a number written here or in a file.
+pub const KINDS: &[&str] = &["usb", "card"];
+
+/// The most places of a kind a file is expanded for: the facts and names
+/// `usb2` ... `usb9`. The device table's counts are below it (its check).
+pub const PLACES_MAX: usize = 9;
+
+/// A place's suffix, as its names and facts carry it (K76 step 2): none
+/// for the first ("usb", "usb.hid.link"), its number from the second on
+/// ("usb2", "usb2.hid.link") - the names the first two controllers and
+/// cards had before there were places.
+pub fn suffix(number: usize) -> alloc::string::String {
+    if number <= 1 {
+        alloc::string::String::new()
+    } else {
+        alloc::format!("{number}")
+    }
+}
+
+/// Whether `word` is a fact: one of FACTS, or a kind's place from the
+/// second on (`usb2`, `card3`): "there is a device in that place".
+pub fn is_fact(word: &str) -> bool {
+    FACTS.contains(&word) || place_fact(word).is_some()
+}
+
+/// The kind and place a fact like `usb3` names (from 2); None for any
+/// other word - `usb` itself is a plain fact (the first place).
+pub fn place_fact(word: &str) -> Option<(&str, usize)> {
+    KINDS.iter().find_map(|&kind| {
+        let number = word.strip_prefix(kind)?;
+        let n: usize = number.parse().ok().filter(|n| (2..=PLACES_MAX).contains(n))?;
+        // "usb02" is not "usb2": one spelling per place.
+        (number == alloc::format!("{n}")).then_some((kind, n))
+    })
+}
+
+/// A file's `instances KIND` line, if it has one: it is then started
+/// once per place of KIND (K76 step 2).
+pub fn instances(text: &str) -> Option<&str> {
+    lines(text).find_map(|(_, words)| match words[..] {
+        ["instances", kind] => Some(kind),
+        _ => None,
+    })
+}
+
+/// A file as init reads it for place `number` (from 1; 1 for a file
+/// with no `instances` line), with `most` the number of places of each
+/// kind (the device table's):
+///
+/// - `instances KIND` becomes `place KIND NUMBER`;
+/// - in a file of places, `$n` in any word becomes the place's suffix
+///   (`suffix`: "", "2", "3" ...) and `$.n` the same with a dot (".2"),
+///   for names whose places are spelt so (`nic`, `nic.2`);
+/// - `each KIND FROM LINE...` becomes LINE once for each place of KIND
+///   from FROM on, `$n` and `$.n` that place's - a class driver's channel
+///   to each USB controller: `each usb 2 grant usbhid.link$n send
+///   receive` is `grant usbhid.link2 ...`, `grant usbhid.link3 ...` up to
+///   the table's count. The handles keep the order of the lines.
+///
+/// Lines keep their numbers, except after an `each` line that gives
+/// other than one line.
+pub fn expand(text: &str, number: usize, most: impl Fn(&str) -> usize) -> Result<alloc::string::String, Error> {
+    use alloc::string::String;
+    let placed = instances(text).is_some();
+    let put = |line: &str, n: usize| put_place(line, n);
+    let mut out = String::new();
+    for (index, line) in text.lines().enumerate() {
+        let fail = |what| Error { line: index + 1, what };
+        let code = line.split('#').next().unwrap_or("");
+        let words: Vec<&str> = code.split_whitespace().collect();
+        match words[..] {
+            ["instances", kind] if KINDS.contains(&kind) => {
+                if !(1..=most(kind).min(PLACES_MAX)).contains(&number) {
+                    return Err(fail("a place the kind does not have"));
+                }
+                out.push_str(&alloc::format!("place {kind} {number}"));
+            }
+            ["instances", _] => return Err(fail("instances of a kind init keeps no places for (KINDS)")),
+            // What `instances` becomes: written by hand, a plain file
+            // would claim a place - another place's names - unasked.
+            ["place", ..] => return Err(fail("place KIND NUMBER is expand's: a file of places says instances KIND")),
+            ["instances", ..] => return Err(fail("instances KIND")),
+            ["each", ..] if placed => return Err(fail("an each line in a file of places")),
+            ["each", kind, from, _, ..] => {
+                if !KINDS.contains(&kind) {
+                    return Err(fail("each of a kind init keeps no places for (KINDS)"));
+                }
+                let from: usize = from.parse().ok().filter(|&n| n >= 1).ok_or(fail("each KIND FROM: FROM a place's number, from 1"))?;
+                // The line itself: after `each KIND FROM` (its words may
+                // be spaced any way; the line is read again as words).
+                let rest = words[3..].join(" ");
+                let mut first = true;
+                for n in from..=most(kind).min(PLACES_MAX) {
+                    if !first {
+                        out.push('\n');
+                    }
+                    first = false;
+                    out.push_str(&put(&rest, n));
+                }
+            }
+            ["each", ..] => return Err(fail("each KIND FROM LINE...")),
+            _ if placed => out.push_str(&put(line, number)),
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// `line` with place `n`'s `$n` (its suffix) and `$.n` (the same with a
+/// dot) put in - each only where it ends a name's part: followed by the
+/// end, a dot, a space or another `$`, never by a letter, digit, `_` or
+/// `-` (`$nic` is not `$n` and `ic`). One not put in is left as it was,
+/// and `service` refuses it.
+fn put_place(line: &str, n: usize) -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at..];
+        let (token, value) = if after.starts_with("$.n") {
+            ("$.n", if n <= 1 { alloc::string::String::new() } else { alloc::format!(".{n}") })
+        } else if after.starts_with("$n") {
+            ("$n", suffix(n))
+        } else {
+            ("$", alloc::string::String::from("$"))
+        };
+        let ends = after[token.len()..].chars().next().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        if token != "$" && ends {
+            out.push_str(&value);
+        } else {
+            out.push_str(token);
+        }
+        rest = &after[token.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A file's services (K76 step 2): its name and text as init reads them
+/// (`expand`ed) - once for a plain file, once per place of its kind for
+/// a file of places, named by the place (`usb`, `usb2`, ...). A kind
+/// with no devices still has its places' services, which then do not
+/// run (their `when` facts).
+pub fn places(name: &str, text: &str, most: impl Fn(&str) -> usize) -> Result<Vec<(alloc::string::String, alloc::string::String)>, Error> {
+    match instances(text) {
+        Some(kind) => (1..=most(kind).min(PLACES_MAX))
+            .map(|number| Ok((alloc::format!("{name}{}", suffix(number)), expand(text, number, &most)?)))
+            .collect(),
+        None => Ok(alloc::vec![(alloc::string::String::from(name), expand(text, 1, &most)?)]),
+    }
+}
 
 /// Rights a copy can be passed on with: whoever holds it may give it
 /// away.
@@ -249,6 +487,24 @@ pub struct Service<'a> {
     pub stays: bool,
     /// Seconds between SIGTERM and SIGKILL when it is stopped (stop-1).
     pub stop_grace: u64,
+    /// Started only when asked, never at boot (`start when-asked`).
+    pub when_asked: bool,
+    /// A console session (`session`, j102-pkg-1): its user ends it, so
+    /// its ends are not a start failing.
+    pub session: bool,
+    /// Its `config-window` lines (K14, device-config-1): windows on PCI
+    /// functions' configuration space, sent on `config.windows`.
+    pub config_windows: Vec<config::Window<'a>>,
+    /// Whether its heap may be swapped (K208's default, swap-default-1):
+    /// given "swap" among its names - not among `uses`, which also
+    /// orders restarts after a resume. `swap no REASON...` says why not.
+    pub swap: bool,
+    /// Its group's weight (`weight N`, k100-weight-1):
+    /// abi::sched::WEIGHT_DEFAULT unless said.
+    pub weight: u64,
+    /// The place it is started for (K76 step 2): its kind and number
+    /// (from 1), from a file of places as `expand` gave it.
+    pub place: Option<(&'a str, usize)>,
 }
 
 /// `stop after`'s default: time to save a file or two, short enough that
@@ -306,7 +562,7 @@ pub struct Error {
 fn condition<'a>(words: &[&'a str]) -> Result<(usize, Option<Condition<'a>>), &'static str> {
     match words {
         [.., "if", fact] | [.., "unless", fact] => {
-            if !FACTS.contains(fact) {
+            if !is_fact(fact) {
                 return Err("no such fact");
             }
             let holds = words[words.len() - 2] == "if";
@@ -384,11 +640,32 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
         finish: Vec::new(),
         stays: false,
         stop_grace: STOP_GRACE_DEFAULT,
+        when_asked: false,
+        session: false,
+        config_windows: Vec::new(),
+        swap: true,
+        weight: abi::sched::WEIGHT_DEFAULT,
+        place: None,
     };
     let mut program = false;
+    let mut swap_said = false;
     for (line, words) in lines(text) {
         let fail = |what| Error { line, what };
+        // `$n` is a place's, put in by `expand`: one left is a file read
+        // without it, or a plain file that has no places.
+        if words.iter().any(|word| word.contains("$n") || word.contains("$.n")) {
+            return Err(fail("a place's $n here: a file of places read without servicefile::expand, or $n in a plain file"));
+        }
         match words[0] {
+            "place" => match words[..] {
+                [_, kind, number] if KINDS.contains(&kind) && service.place.is_none() => match number.parse() {
+                    Ok(number @ 1..=PLACES_MAX) => service.place = Some((kind, number)),
+                    _ => return Err(fail("place KIND NUMBER: a number from 1 to PLACES_MAX")),
+                },
+                _ => return Err(fail("place KIND NUMBER, once, of a kind in KINDS")),
+            },
+            "instances" => return Err(fail("a file of places, read without servicefile::expand")),
+            "each" => return Err(fail("an each line, read without servicefile::expand")),
             "program" => match words[..] {
                 [_, given] if !program => {
                     service.program = given;
@@ -398,9 +675,9 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
                 _ => return Err(fail("program NAME")),
             },
             "when" | "unless" => match words[..] {
-                [kind, fact] if FACTS.contains(&fact) => service.when.push(Condition { fact, holds: kind == "when" }),
+                [kind, fact] if is_fact(fact) => service.when.push(Condition { fact, holds: kind == "when" }),
                 [_, _] => return Err(fail("no such fact")),
-                ["when", _, _, ..] if words[1..].iter().all(|fact| FACTS.contains(fact)) => service.when_any.push(words[1..].to_vec()),
+                ["when", _, _, ..] if words[1..].iter().all(|fact| is_fact(fact)) => service.when_any.push(words[1..].to_vec()),
                 ["when", _, _, ..] => return Err(fail("no such fact")),
                 _ => return Err(fail("when FACT..., or unless FACT")),
             },
@@ -411,7 +688,17 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
                     _ => return Err(fail("grant HANDLE RIGHTS...")),
                 }
             }
+            // A carried name (k261-cargo-2) only as the shell holds one:
+            // `carried.build-code`, meaning build-code, to give on as
+            // itself. init's namespace is the only place one is made.
+            "uses" if words[1..].iter().any(|name| name.starts_with(CARRIED_PREFIX) && *name != CARRIED_BUILD_CODE) => {
+                return Err(fail("only build-code is carried: uses carried.build-code"))
+            }
             "uses" if words.len() > 1 => service.uses.extend_from_slice(&words[1..]),
+            "swap" => {
+                no_swap(&words, &mut swap_said).map_err(fail)?;
+                service.swap = false;
+            }
             "uses" => return Err(fail("uses NAME...")),
             "serves" => service.serves.push(serve(&words).map_err(fail)?),
             "watch" => {
@@ -453,6 +740,13 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
                 };
                 service.finish.push(FinishStep { finish, only });
             }
+            "config-window" => {
+                let (end, only) = condition(&words).map_err(fail)?;
+                if service.config_windows.len() == config::WINDOWS_MAX {
+                    return Err(fail("at most 4 config-window lines"));
+                }
+                service.config_windows.push(config::window(&words[1..end], only).map_err(fail)?);
+            }
             "stop" => match words[..] {
                 [_, "never"] => service.stays = true,
                 [_, "after", seconds] => {
@@ -464,16 +758,43 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
                 }
                 _ => return Err(fail("stop never, or stop after SECONDS")),
             },
+            "weight" => {
+                let [_, weight] = words[..] else { return Err(fail("weight N")) };
+                service.weight = number(weight).map_err(fail)?;
+                if !(abi::sched::WEIGHT_MIN..=abi::sched::WEIGHT_MAX).contains(&service.weight) {
+                    return Err(fail("weight: 1 to 10000"));
+                }
+            }
+            "start" => match words[..] {
+                [_, "when-asked"] => service.when_asked = true,
+                _ => return Err(fail("start when-asked")),
+            },
+            "session" => match words[..] {
+                [_] => service.session = true,
+                _ => return Err(fail("session, alone")),
+            },
             _ => return Err(fail("not a line a service file has")),
         }
     }
     // Whatever holds, the grants must fit: at most GRANTS_MAX lines of
     // them (abi::SPAWN_HANDLES_MAX, 16 since K204).
+    // One that stays running at shutdown and is never started at boot
+    // would be stopped by nobody but asked for by someone: not a service
+    // that makes sense.
+    if service.stays && service.when_asked {
+        return Err(Error { line: 0, what: "stop never and start when-asked" });
+    }
     if service.grants.len() > GRANTS_MAX {
         return Err(Error { line: 0, what: "more than 16 grants" });
     }
     if !service.uses.is_empty() && !service.grants.iter().any(|grant| grant.handle == "names") {
         return Err(Error { line: 0, what: "uses names, but is not granted its names channel" });
+    }
+    // Windows reach a service only on `config.windows`: without it, init
+    // would make them and keep them, never handed over (the review of
+    // device-config-1).
+    if !service.config_windows.is_empty() && !service.grants.iter().any(|grant| grant.handle == "config.windows") {
+        return Err(Error { line: 0, what: "asks for config windows, but is not granted config.windows" });
     }
     Ok(service)
 }
@@ -498,17 +819,206 @@ pub fn init(text: &str) -> Result<Init<'_>, Error> {
     Ok(init)
 }
 
+/// A `swap no REASON...` line (swap-default-1): a heap that may not be
+/// swapped says why, once.
+fn no_swap(words: &[&str], said: &mut bool) -> Result<(), &'static str> {
+    match words {
+        ["swap", "no", _, ..] if !*said => {
+            *said = true;
+            Ok(())
+        }
+        ["swap", "no", _, ..] => Err("a second swap line"),
+        _ => Err("swap no REASON..."),
+    }
+}
+
 /// Reads a program's manifest (K105): the names it is given, each as
-/// (the program's name for it, the registry's).
+/// (the program's name for it, the registry's). A `swap no REASON...`
+/// line is read here too (checked; what it means is `swaps`).
 pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
     let mut uses = Vec::new();
+    let mut swap_said = false;
+    let mut full_said = false;
     for (line, words) in lines(text) {
         match words[..] {
+            // A carried name (k261-cargo-1) is said with `carries`, and
+            // means only what it carries.
+            ["uses", name] | ["uses", name, "from", _] | ["uses", _, "from", name] if name.starts_with(CARRIED_PREFIX) => {
+                return Err(Error { line, what: "a carried name is said with carries: carries build-code" })
+            }
             ["uses", name] => uses.push((name, name)),
+            // The jit handle (jit-1) only under its own name: libc asks
+            // for "jit", and a manifest says plainly that its program
+            // may make code.
+            ["uses", name, "from", other] if (name == JIT_NAME) != (other == JIT_NAME) => {
+                return Err(Error { line, what: "jit is given only as itself: uses jit" })
+            }
+            // build-code (k261-macros-2) only under its own name: libc
+            // asks for "build-code", and a manifest says plainly that
+            // its program loads unsigned code.
+            ["uses", name, "from", other] if (name == BUILD_CODE_NAME) != (other == BUILD_CODE_NAME) => {
+                return Err(Error { line, what: "build-code is given only as itself: uses build-code" })
+            }
             ["uses", name, "from", other] => uses.push((name, other)),
             ["uses", ..] => return Err(Error { line, what: "uses NAME, or uses NAME from OTHER" }),
+            // k261-cargo-1, the user's choice for cargo: build-code held
+            // to hand on to the programs it starts that may have it (the
+            // signed rustc, libc's posix_spawn decides), never used by
+            // the carrier itself - its name for it is `carried.build-code`,
+            // which the registry never answers a lookup of. Given as the
+            // shell's own `carried.build-code` (k261-cargo-2: the
+            // registry never makes a carried name from a plain one).
+            ["carries", BUILD_CODE_NAME] => uses.push((CARRIED_BUILD_CODE, CARRIED_BUILD_CODE)),
+            ["carries", ..] => return Err(Error { line, what: "only build-code is carried: carries build-code" }),
+            ["swap", ..] => no_swap(&words, &mut swap_said).map_err(|what| Error { line, what })?,
+            // k125-lock-1: its windows may cover the screen when it asks
+            // (`fullscreen`, below) - once, and nothing after the word.
+            ["fullscreen"] if !full_said => full_said = true,
+            ["fullscreen"] => return Err(Error { line, what: "a second fullscreen line" }),
+            ["fullscreen", ..] => return Err(Error { line, what: "fullscreen, alone" }),
             _ => return Err(Error { line, what: "not a line a manifest has" }),
         }
     }
+    // Used or carried, not both; and said once.
+    if uses.iter().filter(|&&(_, from)| from == BUILD_CODE_NAME || from == CARRIED_BUILD_CODE).count() > 1 {
+        return Err(Error { line: 0, what: "build-code is used or carried, once" });
+    }
     Ok(uses)
+}
+
+/// Whether a program whose manifest is `text` is given "swap" for its
+/// heap (swap-default-1): yes unless it says `swap no REASON...`. Given
+/// by whoever starts it, beside the manifest's names - not one of them,
+/// so a developer's signed list (devsign, K106) need not name it.
+pub fn swaps(text: &str) -> bool {
+    !lines(text).any(|(_, words)| words.first() == Some(&"swap"))
+}
+
+/// Whether a program whose manifest is `text` may make its windows
+/// cover the whole screen when it asks (K125, k125-lock-1): its manifest
+/// says `fullscreen`. Not a name: whoever starts it tells the display,
+/// with the program's own door (`gui::protocol::PROGRAM`). Without it,
+/// only the user's Super+F makes its window full screen.
+pub fn fullscreen(text: &str) -> bool {
+    lines(text).any(|(_, words)| words[..] == ["fullscreen"])
+}
+
+/// The jit handle's name (jit-1): code made at run time - MEMORY_PROTECT's
+/// read and run, which libc's mprotect and mmap ask with PROT_EXEC. A
+/// program is given it only if its manifest says `uses jit`; whoever
+/// starts it adds nothing (unlike "swap"), and under no other name.
+pub const JIT_NAME: &str = "jit";
+
+/// Whether a program whose manifest is `text` may make code at run time
+/// (jit-1): it says `uses jit`. A manifest that cannot be read gives
+/// nothing.
+pub fn uses_jit(text: &str) -> bool {
+    manifest(text).is_ok_and(|uses| uses.contains(&(JIT_NAME, JIT_NAME)))
+}
+
+/// The right to load unsigned code (k261-macros-2, the user's option A
+/// for Rust proc-macros): imaged's "build-code" channel, the only one it
+/// takes LoadFile on - a library that is no signed package's, handed
+/// over as a file. A program's manifest says `uses build-code` to have
+/// it; since k261-cargo-2's second review init alone hands it, as a
+/// startup handle, to the signed, dynamic /bin/rustc - no namespace
+/// holds it.
+pub const BUILD_CODE_NAME: &str = "build-code";
+
+/// Whether a program whose manifest is `text` may load unsigned code
+/// (k261-macros-2): it says `uses build-code`. A manifest that cannot be
+/// read gives nothing.
+pub fn uses_build_code(text: &str) -> bool {
+    manifest(text).is_ok_and(|uses| uses.contains(&(BUILD_CODE_NAME, BUILD_CODE_NAME)))
+}
+
+/// A carried name's prefix (k261-cargo-1): the registry's
+/// (`registry::protocol::CARRIED_PREFIX`).
+pub const CARRIED_PREFIX: &str = "carried.";
+
+/// build-code as a carrier holds it (k261-cargo-1): `carries build-code`
+/// - init's channel to ask on for build-code for /bin/rustc
+/// (k261-cargo-2's second review), never build-code itself.
+pub const CARRIED_BUILD_CODE: &str = "carried.build-code";
+
+/// Whether a program whose manifest is `text` carries build-code to hand
+/// on (k261-cargo-1): it says `carries build-code` (cargo). A manifest
+/// that cannot be read gives nothing.
+pub fn carries_build_code(text: &str) -> bool {
+    manifest(text).is_ok_and(|uses| uses.contains(&(CARRIED_BUILD_CODE, CARRIED_BUILD_CODE)))
+}
+
+/// A manifest's names as the shell takes them (k261-cargo-2, second
+/// review) - build-code meaning "asked of init", which checks again
+/// itself: build-code only if a trusted key signed the program
+/// (`signed` - not a disk with no key, where nothing is checked) and its
+/// image is dynamic (`dynamic`: a static rustc loads no proc-macro, and
+/// the libc.a it was linked with may predate the rule that withholds
+/// build-code from what it starts); `carried.build-code` only if signed.
+/// Every other name as it is. A developer who wants rustc's proc-macros
+/// on their own disk trusts a key of their own (packages/trusted) and
+/// signs /bin/rustc and /bin/cargo with it (`pkgtool sign-bin`).
+pub fn code_checked<'a>(names: Vec<(&'a str, &'a str)>, signed: bool, dynamic: bool) -> Vec<(&'a str, &'a str)> {
+    names
+        .into_iter()
+        .filter(|&(given, _)| match given {
+            BUILD_CODE_NAME => signed && dynamic,
+            CARRIED_BUILD_CODE => signed,
+            _ => true,
+        })
+        .collect()
+}
+
+/// The name a heap that may be swapped is given (swap-default-1).
+pub const SWAP_NAME: (&str, &str) = ("swap", "swap");
+
+/// What a program started only to look is given for each registry name
+/// its manifest asks for (desktop-basics-1 round 2b, the shell's
+/// `Grant::UsualLooking`): the files, /tmp and /mnt to read, the
+/// settings to read and watch, the display, the packages in use (which
+/// nobody may change), its heap's swap. An allow-list: a name not here -
+/// `disk`, `init`, `files.unlock`, anything added later - is not given
+/// at all, so nothing that may change a thing passes through it.
+pub const LOOKING: [(&str, &str); 11] = [
+    ("files", "files.look"),
+    ("files.look", "files.look"),
+    ("tmp", "tmp.look"),
+    ("tmp.look", "tmp.look"),
+    ("mnt", "mnt.look"),
+    ("mnt.look", "mnt.look"),
+    ("settings.change", "settings"),
+    ("settings", "settings"),
+    ("windows", "windows"),
+    ("packages", "packages"),
+    SWAP_NAME,
+];
+
+/// What `wallpaper --check` - a decoder's run and nothing more - is given
+/// of its manifest's names (round 2c, the shell's `Grant::Checking`): the
+/// files, /tmp and /mnt, to read. No windows, settings, packages or swap:
+/// a bug in the decoder can read what the person may, and do nothing
+/// else.
+pub const CHECKING: [(&str, &str); 6] = [
+    ("files", "files.look"),
+    ("files.look", "files.look"),
+    ("tmp", "tmp.look"),
+    ("tmp.look", "tmp.look"),
+    ("mnt", "mnt.look"),
+    ("mnt.look", "mnt.look"),
+];
+
+/// A manifest's names as `CHECKING` allows them (as `looking_only`).
+pub fn checking_only(names: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    allowed(names, &CHECKING)
+}
+
+fn allowed(names: &[(&'static str, &'static str)], table: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    names.iter().filter_map(|&(given, from)| table.iter().find(|&&(asked, _)| asked == from).map(|&(_, look)| (given, look))).collect()
+}
+
+/// A manifest's names (each the program's name and the registry's it is
+/// given from) as `LOOKING` allows them: the registry's name made its
+/// read-only one, or the name left out.
+pub fn looking_only(names: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    allowed(names, &LOOKING)
 }

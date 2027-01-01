@@ -1,0 +1,20 @@
+# The Rust for every crate of this repository that has no pin of its own
+# (toolchain-pin-1): the ~60 host crates - devices/, ahci/, aac/, gui/,
+# taajfs/ and the rest - whose `cargo test` make's test parts run. rustup
+# reads the nearest rust-toolchain.toml above the directory cargo runs
+# in, so user/, libc/, fuzz/ and kernel/kernel64/ keep their own files.
+#
+# Why: without it those crates built with whatever rustup's default was
+# on each machine - 1.97.0 on MaK-WSL, something else elsewhere - so a
+# test could pass on one laptop and not build on the other. 1.97's LLVM
+# 22 also loops at opt-level 3 on ahci's `serving_order` (ahci-build-1,
+# a fill then a rotate: `cargo test --release` in devices/ never ended).
+# The same release as user/, libc/ and kernel/kernel64/, raised with
+# them, never "stable" (it moves every six weeks). coverage.py already
+# runs every crate's tests with this release (the kernel's pin), so they
+# are known to build and pass on it.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+# clippy: make's lint steps run it in some host crates.
+components = ["clippy"]

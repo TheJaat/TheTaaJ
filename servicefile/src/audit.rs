@@ -6,12 +6,20 @@ use alloc::format;
 use alloc::string::String;
 use abi::audit::LINE_MAX;
 
+/// What ends a record's text that was cut (audit-long-1): a reader of
+/// the log sees that there was more.
+pub const CUT: &str = "...";
+
 /// A record's text, made safe to keep: one line, no control
-/// characters, at most LINE_MAX bytes (cut at a character).
+/// characters, at most LINE_MAX bytes - a longer one cut at a character,
+/// and ended with CUT.
 pub fn clean(text: &str) -> String {
     let mut line: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    while line.len() > LINE_MAX {
-        line.pop();
+    if line.len() > LINE_MAX {
+        while line.len() > LINE_MAX - CUT.len() {
+            line.pop();
+        }
+        line.push_str(CUT);
     }
     line
 }

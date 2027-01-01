@@ -76,6 +76,68 @@ pub fn label_rect(pointer: (i32, i32), chars: usize, cell: u32, height: u32, scr
     Rect::new(x, y, width, height)
 }
 
+/// Where a let-go drag goes (desktop-k232-1): what `landing` decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landing {
+    /// Its file, to a window that takes dropped files: the file itself,
+    /// with what the source said of writing - its text to no one.
+    File,
+    /// Its text, as a paste; a file with it (if any) to no one.
+    Text,
+    /// Nothing: let go over the file chooser's window, over its own
+    /// window, over no window's content, or a file alone over a window
+    /// that takes no files.
+    Nothing,
+}
+
+/// The window a drag is let go over, as the display knows it: whether
+/// it is the file chooser's (dropped on, nothing - a chooser chooses by
+/// its own hand) and whether its program said it takes files
+/// (`Request::Drops`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Target {
+    pub chooser: bool,
+    pub drops: bool,
+}
+
+/// Where a drag from window `from` with text (`text`) and a file
+/// (`file`) goes, let go over `over` - the window whose content is
+/// under the pointer, and how it is (None: no window's content, or a
+/// window with no program). A file goes only where it was asked for: a
+/// window that never said it takes files gets the text, never the file
+/// (the display closes the file's handle); never to the window it came
+/// from.
+pub fn landing(from: u32, over: Option<(u32, Target)>, text: bool, file: bool) -> Landing {
+    match over {
+        Some((to, target)) if to != from && !target.chooser => {
+            if file && target.drops {
+                Landing::File
+            } else if text {
+                Landing::Text
+            } else {
+                Landing::Nothing
+            }
+        }
+        _ => Landing::Nothing,
+    }
+}
+
+/// Whether window `id` may add a file to the drag (desktop-k232-1,
+/// `Request::DragFile`), or start one with it: only while the user's
+/// press in its window is held (`pressed`), as for a drag's text, and
+/// only to its own drag, at most one file a drag (`drag`: the window a
+/// drag under way came from, and whether it has a file). Why not, if not.
+pub fn file_taken(id: u32, pressed: Option<u32>, drag: Option<(u32, bool)>) -> Result<(), &'static str> {
+    if pressed != Some(id) {
+        return Err("no press of the user's is held in it");
+    }
+    match drag {
+        Some((from, _)) if from != id => Err("another window's drag is under way"),
+        Some((_, true)) => Err("a drag with a file is under way already"),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +201,35 @@ mod tests {
         assert_eq!(r.y, 760 - 8 - 20);
         // Wider than the screen: from its left edge.
         assert_eq!(label_rect((10, 10), 200, 8, 20, screen).x, 0);
+    }
+
+    #[test]
+    fn a_dropped_file_goes_only_where_files_are_taken() {
+        let takes = Target { chooser: false, drops: true };
+        let plain = Target::default();
+        let chooser = Target { chooser: true, drops: true };
+        // A file with its path's text: the file to one that takes files,
+        // the text to one that does not.
+        assert_eq!(landing(1, Some((2, takes)), true, true), Landing::File);
+        assert_eq!(landing(1, Some((2, plain)), true, true), Landing::Text);
+        // A file alone: refused where files are not taken.
+        assert_eq!(landing(1, Some((2, plain)), false, true), Landing::Nothing);
+        assert_eq!(landing(1, Some((2, takes)), false, true), Landing::File);
+        // Text alone, on one that takes files: pasted, as anywhere.
+        assert_eq!(landing(1, Some((2, takes)), true, false), Landing::Text);
+        // Never on its own window, the chooser's, or no window.
+        assert_eq!(landing(1, Some((1, takes)), true, true), Landing::Nothing);
+        assert_eq!(landing(1, Some((2, chooser)), true, true), Landing::Nothing);
+        assert_eq!(landing(1, None, true, true), Landing::Nothing);
+    }
+
+    #[test]
+    fn a_file_is_dragged_only_from_the_users_press() {
+        assert_eq!(file_taken(3, Some(3), None), Ok(()));
+        assert_eq!(file_taken(3, Some(3), Some((3, false))), Ok(()), "to its own drag's text");
+        assert!(file_taken(3, None, None).is_err(), "no press held");
+        assert!(file_taken(3, Some(4), None).is_err(), "the press is another window's");
+        assert!(file_taken(3, Some(3), Some((4, false))).is_err(), "another's drag");
+        assert!(file_taken(3, Some(3), Some((3, true))).is_err(), "one file a drag");
     }
 }

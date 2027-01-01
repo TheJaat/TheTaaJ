@@ -1,0 +1,6 @@
+# vkspin (K230, k230-llvmpipe-1): glspin's cube through Vulkan, on Mesa's
+# lavapipe linked in (ports/mesa/vkspin.c) - a window, and the jit
+# handle: lavapipe compiles its shaders to machine code with LLVM as it
+# draws (jit-1). Without it gallivm makes no code (05-llvmpipe-jit.patch).
+uses windows
+uses jit

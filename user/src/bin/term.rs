@@ -29,6 +29,9 @@
 //!      (`Event::Speak`), and a thread here (`taaj::speaker`) says it;
 //!      and "settings.change" (term-13), where the zoom is kept
 //!   6  memory init keeps for the text, if it had some
+//!   7  its crash record (K148), a page - only for `Hold::find`
+//!   8  its hold (K146, k271-crash-1): each other pane's shell's screen
+//!      and keys, left with init, taken back by the next terminal
 //!
 //! The size of the window and of the cells comes from the screen's size
 //! alone (`gui::terminal::place`), which the display works out the same
@@ -57,7 +60,7 @@ extern crate alloc;
 use abi::FramebufferInfo;
 use alloc::string::String;
 use alloc::vec::Vec;
-use console::{font, Attr, Cell, Grid, Report, MAX_COLUMNS, MAX_ROWS};
+use console::{font, Attr, Cell, CursorShape, Grid, Report, MAX_COLUMNS, MAX_ROWS};
 use gfx::{Format, Rect, Surface};
 use gui::glyphs::Glyphs;
 use gui::protocol::Event;
@@ -103,11 +106,14 @@ struct Shown {
     /// The grid's `scrolls` when this was drawn (term-scroll-1): the
     /// next sync moves the drawn rows up by the difference first.
     scrolls: u32,
+    /// The cursor's shape as drawn (DECSCUSR, term-27): another asked
+    /// for, the cursor's cell is drawn again.
+    shape: CursorShape,
 }
 
 /// All zeros, so that it takes no room in the program's file: `paint`
 /// forgets it (the cursor nowhere) before anything is drawn.
-static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], attrs: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[0; MAX_COLUMNS]; MAX_ROWS], cursor: (0, 0), rows: [0; MAX_ROWS], generation: 0, scrolls: 0 };
+static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], attrs: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[0; MAX_COLUMNS]; MAX_ROWS], cursor: (0, 0), rows: [0; MAX_ROWS], generation: 0, scrolls: 0, shape: CursorShape::Default };
 
 impl Shown {
     /// Row `row` as if never drawn: the next sync draws it whole (it had
@@ -427,11 +433,13 @@ enum Mark {
     Match = 2,
 }
 
-/// The search's matches in sight (term-10): each a row and its cells
-/// `start..end`. Empty with no search open.
+/// The search's matches in sight (term-10): each a row, its cells
+/// `start..end`, and whether it is the rest of a match begun on a row
+/// above (a match across a wrapped line, K274: drawn on each row,
+/// counted once). Empty with no search open.
 #[derive(Default)]
 struct Matches {
-    cells: Vec<(usize, usize, usize)>,
+    cells: Vec<(usize, usize, usize, bool)>,
 }
 
 impl Matches {
@@ -443,13 +451,19 @@ impl Matches {
         // Row r of view `back` shows line history - back + r.
         let first = grid.history_len() - view.back.min(grid.history_len());
         for row in 0..rows {
-            grid.matches_on(&search.query, first + row, |column| cells.push((row, column, column + search.query.len())));
+            grid.matches_on(&search.query, first + row, |start, end, above| cells.push((row, start, end, above)));
         }
         Matches { cells }
     }
 
     fn contains(&self, column: usize, row: usize) -> bool {
-        self.cells.iter().any(|&(r, start, end)| r == row && (start..end).contains(&column))
+        self.cells.iter().any(|&(r, start, end, _)| r == row && (start..end).contains(&column))
+    }
+
+    /// How many matches are in sight: one across a wrap counted once - or
+    /// not at all if only its rest is in sight, its start above the top.
+    fn count(&self) -> usize {
+        self.cells.iter().filter(|&&(_, _, _, above)| !above).count()
     }
 }
 
@@ -459,6 +473,8 @@ struct Marks<'a> {
     matches: &'a Matches,
     /// The link under the pointer (term-8): row, cells `start..end`.
     link: Option<(usize, usize, usize)>,
+    /// A blinking cursor in its hidden half (k269-reports-1).
+    cursor_off: bool,
 }
 
 impl Marks<'_> {
@@ -579,7 +595,24 @@ struct Search {
     found: Option<(usize, usize)>,
     /// Looked for, and not there (any more, that way).
     missed: bool,
+    /// How many matches there are, and which the found one is
+    /// (term-find-count-1): counted again after each find - a key typed,
+    /// Enter, Up or Down - for the bar's "3 of 12". None before anything
+    /// is looked for. Output that arrives while the bar is open is
+    /// counted again RECOUNT_WAIT after it (k274-fold-1; at the next key
+    /// before).
+    count: Option<console::Count>,
+    /// When the count is next to be counted again, if output came since
+    /// (k274-fold-1).
+    recount_due: Option<u64>,
 }
+
+/// How long after output arrives the find bar's count is counted again
+/// (k274-fold-1): a tenth of a second, so that a flood of output while
+/// the bar is open costs a count ten times a second, not one a piece -
+/// and the last of it is counted all the same, at the terminal's wait's
+/// deadline.
+const RECOUNT_WAIT: u64 = abi::TICKS_PER_SECOND / 10;
 
 /// How much of the query fits on the search's bar.
 const QUERY_MAX: usize = 64;
@@ -685,12 +718,19 @@ fn cell_at(place: &Place, grid: &Grid, x: i32, y: i32) -> (usize, usize) {
     (along(x, place.cell_width, columns), along(y, place.cell_height, rows))
 }
 
-/// Redraws one cell in its colours and style (K269), with the cursor's
-/// underline if it is there - and inverted if it is `selected`.
+/// Redraws one cell in its colours and style (K269), with the cursor in
+/// the shape the program asked for if it is there (term-27) - and
+/// inverted if it is `selected`.
 #[allow(clippy::too_many_arguments)]
-fn cell(surface: &mut Surface, place: &Place, colours: &Colours, grid: Option<&Grid>, column: usize, row: usize, c: char, attr: Attr, cursor: bool, mark: Mark) {
+fn cell(surface: &mut Surface, place: &Place, colours: &Colours, grid: Option<&Grid>, column: usize, row: usize, c: char, attr: Attr, cursor: Option<CursorShape>, mark: Mark) {
     let (x0, y0) = (place.pad + column * place.cell_width, place.pad + row * place.cell_height);
     let (ink, paper) = colours.of(grid, attr, mark);
+    // A block cursor (DECSCUSR 1, 2): the cell inverted - its character
+    // in the paper's colour on the ink's.
+    let (ink, paper) = if cursor == Some(CursorShape::Block) { (paper, ink) } else { (ink, paper) };
+    // The line under the glyph is the terminal's own cursor only; the
+    // other shapes are drawn over the cell below.
+    let line = cursor == Some(CursorShape::Default);
     surface.fill(Rect::new(x0 as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32), paper);
     // Beyond ASCII (K43) - and everything, in the TrueType face (K272):
     // a TrueType glyph, bold and italic made from it; the bitmap font's
@@ -707,10 +747,22 @@ fn cell(surface: &mut Surface, place: &Place, colours: &Colours, grid: Option<&G
         c as u8
     };
     if vector {
-        lines(surface, place, x0, y0, attr, cursor, ink);
+        lines(surface, place, x0, y0, attr, line, ink);
     } else {
-        bitmap(surface, place, x0, y0, ascii, attr, cursor, ink);
+        bitmap(surface, place, x0, y0, ascii, attr, line, ink);
     }
+    if let Some(shape @ (CursorShape::Underline | CursorShape::Bar)) = cursor {
+        cursor_line(surface, place, x0, y0, shape == CursorShape::Bar, ink);
+    }
+}
+
+/// An underline or a bar cursor (DECSCUSR 3-6, term-27) over the cell at
+/// (x0, y0), in `ink`: where `gui::terminal::cursor_line` says. Drawn
+/// steady - the terminal has no timer to blink it with (the blinking
+/// numbers are kept by the grid all the same, `Grid::cursor_style`).
+fn cursor_line(surface: &mut Surface, place: &Place, x0: usize, y0: usize, bar: bool, ink: u32) {
+    let (x, y, width, height) = gui::terminal::cursor_line(bar, place.cell_width, place.cell_height, place.scale);
+    surface.fill(Rect::new((x0 + x) as i32, (y0 + y) as i32, width as u32, height as u32), ink);
 }
 
 /// The lines under a cell in the TrueType face (K272): its underline
@@ -782,7 +834,21 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
     let (columns, rows) = grid.size();
     // The cursor where the program left it - not drawn if it hid it, nor
     // while the view is up in the history (K270): there it is below.
-    let cursor = if grid.cursor_shown() && view.back == 0 { grid.cursor() } else { (usize::MAX, usize::MAX) };
+    // Nor in a blinking cursor's hidden half (k269-reports-1).
+    let cursor = if grid.cursor_shown() && view.back == 0 && !marks.cursor_off { grid.cursor() } else { (usize::MAX, usize::MAX) };
+    // Its shape (DECSCUSR, term-27): when it changes, the cells it was
+    // drawn in and is to be drawn in are forgotten, so the comparison
+    // below draws both again - the cursor may have moved in the same
+    // write. (A row beyond ASCII has the shape in its fingerprint.)
+    let shape = grid.cursor_style().0;
+    if shown.shape != shape {
+        shown.shape = shape;
+        for (column, row) in [shown.cursor, cursor] {
+            if column < MAX_COLUMNS && row < MAX_ROWS {
+                shown.cells[row][column] = u32::MAX;
+            }
+        }
+    }
     // 24-bit colours' slots freed and maybe taken again (term-7): a look
     // that is the same number may be another colour - all drawn again.
     if shown.generation != grid.colours_generation() {
@@ -827,9 +893,9 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
         // Beyond ASCII (K117): the row drawn whole, if it is not as it
         // was - its clusters shaped, in the order they are shown.
         if !grid.shown_row_is_plain(view.back, row) {
-            let print = fingerprint(grid, view, row, (cursor.1 == row).then_some(cursor.0), marks);
+            let print = fingerprint(grid, view, row, (cursor.1 == row).then_some((cursor.0, shape)), marks);
             if shown.rows[row] != print {
-                draw_row(surface, place, colours, grid, view, row, (cursor.1 == row).then_some(cursor.0), marks);
+                draw_row(surface, place, colours, grid, view, row, (cursor.1 == row).then_some((cursor.0, shape)), marks);
                 shown.rows[row] = print;
                 // Not what a cell-at-a-time drawing would leave: when the
                 // row is plain again, every cell of it is drawn.
@@ -854,7 +920,7 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
             // did (K120).
             let mark = marks.at(column, row);
             if shown.cells[row][column] != c as u32 || shown.attrs[row][column] != attr.0 || (here == cursor) != (here == shown.cursor) || shown.selected[row][column] != mark as u8 {
-                cell(surface, place, colours, Some(grid), column, row, c, attr, here == cursor, mark);
+                cell(surface, place, colours, Some(grid), column, row, c, attr, (here == cursor).then_some(shape), mark);
                 shown.cells[row][column] = c as u32;
                 shown.attrs[row][column] = attr.0;
                 shown.selected[row][column] = mark as u8;
@@ -869,7 +935,7 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
 
 /// What a row beyond ASCII shows, as a number that changes when any of
 /// it does (FNV-1a): never 0, which is "drawn a cell at a time".
-fn fingerprint(grid: &Grid, view: View, row: usize, cursor: Option<usize>, marks: &Marks) -> u64 {
+fn fingerprint(grid: &Grid, view: View, row: usize, cursor: Option<(usize, CursorShape)>, marks: &Marks) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut add = |v: u64| {
         hash ^= v;
@@ -885,7 +951,7 @@ fn fingerprint(grid: &Grid, view: View, row: usize, cursor: Option<usize>, marks
         add(u64::from(attr.0) << 8 | 0x2_0000_0000_0000);
         add((marks.at(column, row) as u64) << 40 | 0x1_0000_0000);
     }
-    add(cursor.map_or(u64::MAX, |c| c as u64));
+    add(cursor.map_or(u64::MAX, |(c, shape)| c as u64 | (shape as u64) << 48));
     hash | 1
 }
 
@@ -897,7 +963,7 @@ fn fingerprint(grid: &Grid, view: View, row: usize, cursor: Option<usize>, marks
 /// first cell (K269). (Drawn plain until night-b8: term-14's faces were
 /// never asked for, as a row with `é` in it comes here, not to `cell`.)
 #[allow(clippy::too_many_arguments)]
-fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, view: View, row: usize, cursor: Option<usize>, marks: &Marks) {
+fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, view: View, row: usize, cursor: Option<(usize, CursorShape)>, marks: &Marks) {
     let (columns, _) = grid.size();
     // Drawn through the row's own part of the window: a glyph taller than
     // the cell (Arabic's lam and alef reach a pixel above it) is cut at
@@ -982,20 +1048,40 @@ fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, 
         }
     }
     // The cursor: under the cluster of the character in its cell, or in
-    // its own cell past the text.
-    if let Some(column) = cursor {
+    // its own cell past the text - in the shape asked for (term-27).
+    if let Some((column, shape)) = cursor {
         let at = match cells.iter().position(|&c| c == column) {
             Some(n) => line.item_of(n).map_or(column, |item| item.cell),
             None => column,
         };
         let on = (at < columns).then(|| line.items.iter().find(|i| i.cell == at)).flatten();
-        let ink = match on {
-            Some(item) => look(item).0,
-            None => colours.of(Some(grid), grid.shown(view.back, at.min(columns - 1), row).1, marks.at(at, row)).0,
+        let (ink, paper) = match on {
+            Some(item) => look(item),
+            None => colours.of(Some(grid), grid.shown(view.back, at.min(columns - 1), row).1, marks.at(at, row)),
         };
-        match place.face {
-            Face::Bitmap => bitmap(surface, place, x_of(at.min(columns - 1)), y0, b' ', Attr(0), true, ink),
-            Face::Vector(_) => lines(surface, place, x_of(at.min(columns - 1)), y0, Attr(0), true, ink),
+        let x = x_of(at.min(columns - 1));
+        match shape {
+            CursorShape::Default => match place.face {
+                Face::Bitmap => bitmap(surface, place, x, y0, b' ', Attr(0), true, ink),
+                Face::Vector(_) => lines(surface, place, x, y0, Attr(0), true, ink),
+            },
+            CursorShape::Underline | CursorShape::Bar => cursor_line(surface, place, x, y0, shape == CursorShape::Bar, ink),
+            // A block over a cluster already shaped and drawn: its cells'
+            // pixels inverted - the paper made the ink and the rest the
+            // paper - over the whole cluster (a wide character's two
+            // cells), as `cell` draws a block in one. A glyph's smoothed
+            // edge comes out solid: one cell, briefly, is worth no more.
+            CursorShape::Block => {
+                let cells_wide = on.map_or(1, |item| item.cells.max(1)).min(columns - at.min(columns - 1));
+                for dy in 0..place.cell_height {
+                    for dx in 0..cells_wide * place.cell_width {
+                        let (px, py) = ((x + dx) as i32, (y0 + dy) as i32);
+                        if let Some(pixel) = surface.get(px, py) {
+                            surface.put(px, py, if pixel == paper { ink } else { paper });
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1042,20 +1128,28 @@ fn paint(window: &mut Window, place: &Place, colours: &Colours, panes: &mut [Pan
     let mut surface = window.surface();
     surface.fill(Rect::new(0, 0, width, height), colours.background);
     let arranged = gui::terminal::arrange(place, tabs.len(), &tabs[current]);
+    // What the tab shown wrote has now been seen (term-tabs-1): cleared
+    // here, where every switch of tab (keys, a click on the bar, a tab
+    // closed) ends up, so no way to a tab can leave its mark on.
+    for p in tabs[current].panes() {
+        panes[p].unseen = false;
+    }
     if arranged.bar.is_some() {
         // Each tab's number and how many shells it holds; the one shown
-        // inverted, the pane with the keys' tab underlined.
+        // inverted, the pane with the keys' tab underlined, one with
+        // output not yet seen marked (term-tabs-1).
         for (n, tab) in tabs.iter().enumerate() {
             // Named by the title of its pane with the keys, or its first
             // (term-17); else what it holds.
             let held = tab.panes();
             let named = if held.contains(&focus) { focus } else { held[0] };
-            let name = gui::terminal::tab_label(n + 1, panes[named].title.as_deref(), held.len() > 1, TAB_CELLS);
+            let unseen = held.iter().any(|&p| panes[p].unseen);
+            let name = gui::terminal::tab_label(n + 1, panes[named].title.as_deref(), held.len() > 1, unseen, TAB_CELLS);
             let look = if n == current { console::INVERSE } else { 0 } | if tab.contains(focus) { console::UNDERLINE } else { 0 };
             for (k, c) in name.chars().take(TAB_CELLS).enumerate() {
                 let column = n * TAB_CELLS + k;
                 if column < place.columns {
-                    cell(&mut surface, place, colours, None, column, 0, c, Attr(look), false, Mark::None);
+                    cell(&mut surface, place, colours, None, column, 0, c, Attr(look), None, Mark::None);
                 }
             }
         }
@@ -1087,10 +1181,13 @@ fn paint(window: &mut Window, place: &Place, colours: &Colours, panes: &mut [Pan
 /// keys through the discipline (`Discipline::paste_bracketed`).
 fn paste(memory: Handle, length: u32, shell_keys: Handle, discipline: &mut Discipline, bracketed: bool, echo: &mut impl FnMut(&[u8])) {
     let size = taaj::memory_size(memory).unwrap_or(0);
-    let length = (length as usize).min(size as usize);
-    if let Ok(base) = taaj::memory_map(memory, false) {
-        // SAFETY: a mapping of at least `length` bytes (its size, checked).
-        let text = unsafe { core::slice::from_raw_parts(base.cast_const(), length) };
+    let length = (length as usize).min(size as usize).min(gui::protocol::CLIPBOARD_MAX as usize);
+    // Copied, not mapped (memrw-2, K281): a paste is at most
+    // CLIPBOARD_MAX bytes, one MEMORY_READ; a mapping's unmap flushed
+    // its pages for each paste.
+    let mut text = alloc::vec![0u8; length];
+    if taaj::memory_read_or_map(memory, 0, &mut text).is_ok() {
+        let text = &text[..];
         let mut send = |piece: &[u8]| {
             let started = taaj::ticks();
             while let Err(Error::QueueFull) = taaj::send(shell_keys, piece, &[]) {
@@ -1105,7 +1202,6 @@ fn paste(memory: Handle, length: u32, shell_keys: Handle, discipline: &mut Disci
         } else {
             discipline.paste(text, echo, &mut send);
         }
-        let _ = taaj::memory_unmap(base);
         println!("[term] pasted {length} bytes");
     }
     let _ = taaj::close(memory);
@@ -1154,7 +1250,7 @@ fn main() -> i64 {
         // SAFETY: the only reference to GRID, taken once; one thread.
         let grid = unsafe { (&raw mut GRID).as_mut() }.expect("a static is never null");
         grid.reset(place.columns, place.rows);
-        return run(None, shell_keys, text, place, grid, false, None, None, Vec::new());
+        return run(None, shell_keys, text, place, grid, false, None, None, Vec::new(), None);
     }
     let (Some(link), Some(shell_keys), Some(text)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
         println!("[term] started without its handles");
@@ -1213,8 +1309,14 @@ fn main() -> i64 {
     // SAFETY: as above: main thread only, before `run`.
     // SAFETY: as above.
     unsafe { *(&raw mut SETTINGS) = settings };
-    let place = match settings.map(kept_zoom) {
-        Some(face) if face != place.face => {
+    // A kept size too big for this window starts at the largest that
+    // leaves a usable grid (K272, `fitting`); the setting itself stays,
+    // for the next start on a bigger screen.
+    let place = match settings.map(kept_zoom).map(|kept| (kept, gui::terminal::fitting(&place, kept, (font::WIDTH, font::HEIGHT), MAX_COLUMNS, MAX_ROWS))) {
+        Some((kept, face)) if face != place.face => {
+            if face != kept {
+                println!("[term] zoom kept: {} leaves too little of this window: {}", gui::terminal::zoom_setting(kept), gui::terminal::zoom_setting(face));
+            }
             let zoomed = gui::terminal::zoomed(&place, face, (font::WIDTH, font::HEIGHT), MAX_COLUMNS, MAX_ROWS);
             match face {
                 Face::Bitmap => {}
@@ -1286,12 +1388,26 @@ fn main() -> i64 {
     // started on purpose only - one restarted after a crash has its own,
     // with the text, in init's memory (term-4).
     let layout = if restarted { None } else { settings.and_then(kept_layout) };
+    // The scrollback past init's memory (k270-more-1), for every pane;
+    // and its changes, watched (k270-more-2): taken at once.
+    if let Some(settings) = settings {
+        SCROLLBACK.store(kept_scrollback(settings), core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: main thread only, before `run`.
+        unsafe { *(&raw mut SCROLLBACK_WATCH) = watch_scrollback(settings) };
+    }
     // And each pane's directory (term-18), for the new shells asked.
     let directories = match (&layout, settings) {
         (Some((tabs, _)), Some(settings)) => kept_directories(settings, tabs.iter().map(|tab| tab.panes().len()).sum()),
         _ => Vec::new(),
     };
-    run(Some(link), shell_keys, text, place, grid, restarted, store.map(|store| Kept { store }), layout, directories)
+    // Its hold (k271-crash-1): the other panes' shells, left with init
+    // by the terminal before this one, and where this one leaves them.
+    // Asked what is held only when a terminal ran before this one: at
+    // the first start (init's memory blank) nothing can be, and init,
+    // still starting the other services, would answer late. With no
+    // memory kept, whether one ran is not known: asked.
+    let shells = Shells::find(restarted || kept.is_none());
+    run(Some(link), shell_keys, text, place, grid, restarted, store.map(|store| Kept { store, histories: [const { None }; KEPT_SLOTS] }), layout, directories, shells)
 }
 
 /// Where the other panes' text starts in init's kept memory: after the
@@ -1303,19 +1419,36 @@ const KEPT_GRID: usize = (core::mem::size_of::<Grid>() + 63) & !63;
 /// its history (about 200 KiB each).
 const KEPT_HEADER: usize = 256;
 const KEPT_SLOTS: usize = PANES_MAX - 1;
-const _: () = assert!(abi::display::KEPT_SIZE as usize - KEPT_GRID >= KEPT_HEADER + KEPT_SLOTS * 64 * 1024);
+/// After the header, each pane's line discipline - the first pane's
+/// too (m8-small-1): its mode and its half-typed line
+/// (`gui::terminal::write_typed`), on a 64-byte boundary. The slots
+/// follow.
+const KEPT_TYPED_EACH: usize = gui::terminal::typed_size(input::discipline::LINE_MAX);
+const KEPT_TYPED: usize = (PANES_MAX * KEPT_TYPED_EACH + 63) & !63;
+const _: () = assert!(abi::display::KEPT_SIZE as usize - KEPT_GRID >= KEPT_HEADER + KEPT_TYPED + KEPT_SLOTS * 64 * 1024);
 /// Room left over in init's kept memory (term-24): at least this much
 /// must stay free after the first grid, the header and the slots, so that
 /// a grid that grows past it fails the build, here, and not a boot -
 /// with time to decide (a bigger KEPT_SIZE, smaller slots) before the
 /// room is gone. With term-24 (a grid of 1,543,680 bytes, 3 slots of
-/// 64 KiB) about 348 KiB is free; 64 KiB must stay.
+/// 64 KiB) about 348 KiB was free; k270-budget-1 gave 251 KiB of it to
+/// the history (a grid of 1,816,312 bytes), so 82 KiB is free now, and
+/// 64 KiB must stay.
 const KEPT_MARGIN: usize = 64 * 1024;
-const _: () = assert!(abi::display::KEPT_SIZE as usize >= KEPT_GRID + KEPT_HEADER + KEPT_SLOTS * 64 * 1024 + KEPT_MARGIN, "the kept terminal layout leaves less than KEPT_MARGIN of init's kept memory free");
+const _: () = assert!(abi::display::KEPT_SIZE as usize >= KEPT_GRID + KEPT_HEADER + KEPT_TYPED + KEPT_SLOTS * 64 * 1024 + KEPT_MARGIN, "the kept terminal layout leaves less than KEPT_MARGIN of init's kept memory free");
 /// Says the header and the slots are whole (and, "2", written after
-/// term-7's bigger grid: before, they began 16 KiB nearer): cleared while they are
-/// written, so a crash in the middle leaves nothing to trust, not half.
-const KEPT_MAGIC: &[u8; 4] = b"TPN2";
+/// term-7's bigger grid: before, they began 16 KiB nearer; "3",
+/// k271-crash-1: the header's end holds each pane's name in the hold;
+/// "4", m8-small-1: each pane's line discipline after the header, the
+/// slots after that; "5", small-term-1: each slot's text after
+/// `console::Grid::kept_slot`'s header, its first line's number):
+/// cleared while they are written, so a crash in the middle leaves
+/// nothing to trust, not half.
+const KEPT_MAGIC: &[u8; 4] = b"TPN5";
+/// The header's last bytes (k271-crash-1): for each kept pane, in
+/// order, the number its shell is left with init under (`Shells`), four
+/// bytes little-endian; 0 for none.
+const KEPT_IDS: usize = 4 * KEPT_SLOTS;
 /// How often, at most, the other panes' text is written there: their
 /// lines are copied out whole, so not after every piece of output - a
 /// crash loses at most this much of their newest text (the first
@@ -1325,19 +1458,139 @@ const KEPT_EVERY: u64 = 50;
 /// The other panes through a crash (term-4). The first pane's grid lives
 /// in init's kept memory (K115) and is the same grid after a restart;
 /// the others are on the heap, so their text is copied - as lines of
-/// UTF-8, without colours - into the rest of that memory, with the tabs'
-/// shapes. A restarted terminal asks its first shell for a new shell for
-/// each, puts the text back in its grid, and the tabs as they were. The
-/// shells themselves are not kept: their screens and keys were the
-/// crashed terminal's, and ended with it - keeping them would need init
-/// to hold every pane's channels, as it holds the first's.
+/// UTF-8 with their colours and styles as SGR (term-28,
+/// `console::Grid::kept_text`; text alone before it) - into the rest of
+/// that memory, with the tabs' shapes. A restarted terminal puts the
+/// text back in each pane's grid (through the grid's own parser), and
+/// the tabs as they were. Each pane's shell is taken back from init
+/// (`Shells`, k271-crash-1), and goes on; one that is not there (no
+/// hold, or one the crashed terminal had not left yet) is a new shell
+/// asked of the first, as before. And each pane's line discipline
+/// (m8-small-1): its mode and its half-typed line, put back with it.
 struct Kept {
     store: &'static mut [u8],
+    /// Each other pane's history past its slot (small-term-1, K270):
+    /// memory of the terminal's own, left with init in its hold
+    /// (`gui::terminal::history_name`), so it outlives a crash as the
+    /// pane's shell does. None without a hold (the slot alone, as
+    /// before), or until the pane first needs one.
+    histories: [Option<History>; KEPT_SLOTS],
+}
+
+/// How much of a pane's history is kept with init besides its slot:
+/// `console::Grid::kept_rows` - the rows gone into the history, never
+/// the screen's, numbered, with their colours and styles as SGR - about
+/// the grid's whole history of plain text (its 960 KiB, a byte a
+/// character) and many of its coloured rows. 3 MiB for the three panes,
+/// made only as each pane is first written down.
+const HISTORY_SIZE: usize = 1024 * 1024;
+
+/// One pane's history room (`Kept::histories`), mapped writable.
+struct History {
+    room: &'static mut [u8],
+    /// The memory object, kept open: left with init again at the next
+    /// save if init's queue was full (`kept` false).
+    memory: Handle,
+    /// Whether init holds it.
+    kept: bool,
+    /// The pane (`Pane::kept_id`) whose text the room holds; None for a
+    /// room just made or come back from a crash. A room is written again
+    /// when its pane is another, or its pane's text changed since
+    /// (`gui::terminal::history_stale`).
+    for_pane: Option<u64>,
+    /// Its pane's text changed since it was written: written again when
+    /// HISTORY_EVERY has passed (`written`).
+    dirty: bool,
+    written: u64,
+}
+
+/// How often at most a history room is written again for new output
+/// (small-term-1): writing down 1 MiB of history takes about 60-70 ms
+/// (`console`'s measure `what_writing_a_full_history_down_costs`, host,
+/// release), too much for every half second of a pane's flood. The slot
+/// is still written every KEPT_EVERY; a crash between puts the slot's
+/// lines after the room's rows numbered below the slot's first
+/// (`console::join_kept`).
+const HISTORY_EVERY: u64 = 2 * abi::TICKS_PER_SECOND;
+
+impl History {
+    /// A room of HISTORY_SIZE bytes, made and left with init under
+    /// `pane`'s name.
+    fn make(hold: &taaj::hold::Hold, pane: usize) -> Option<History> {
+        let memory = taaj::memory_create(HISTORY_SIZE as u64).ok()?;
+        let Some(mut history) = History::map(memory) else {
+            let _ = taaj::close(memory);
+            return None;
+        };
+        history.kept = hold.keep_checked(&gui::terminal::history_name(pane), &[], &[memory]);
+        Some(history)
+    }
+
+    /// Left with init again if it was not (`kept`): tried at each save.
+    fn keep_again(&mut self, hold: &taaj::hold::Hold, pane: usize) {
+        if !self.kept {
+            self.kept = hold.keep_checked(&gui::terminal::history_name(pane), &[], &[self.memory]);
+        }
+    }
+
+    /// Let go of (small-term-1): its pane is gone. init's copy forgotten,
+    /// the room's mark cleared first (so nothing reads it even if the
+    /// forget is lost), unmapped and closed here.
+    fn let_go(self, hold: Option<&taaj::hold::Hold>, pane: usize) {
+        self.room[..4].fill(0);
+        if let Some(hold) = hold {
+            hold.forget(&gui::terminal::history_name(pane));
+        }
+        let _ = taaj::memory_unmap(self.room.as_mut_ptr());
+        let _ = taaj::close(self.memory);
+    }
+
+    /// The room left with init under `pane`'s name by the terminal before
+    /// this one, if any: one memory object, at least HISTORY_SIZE bytes
+    /// (its own as made; anything else is let go of, and a new one made
+    /// when needed).
+    fn take(hold: &taaj::hold::Hold, pane: usize) -> Option<History> {
+        let (_, handles) = hold.take(&gui::terminal::history_name(pane))?;
+        let history = match handles[..] {
+            [memory] => History::map(memory).map(|history| History { kept: true, ..history }),
+            _ => None,
+        };
+        if history.is_none() {
+            for handle in handles {
+                let _ = taaj::close(handle);
+            }
+            hold.forget(&gui::terminal::history_name(pane));
+        }
+        history
+    }
+
+    fn map(memory: Handle) -> Option<History> {
+        if taaj::memory_size(memory).ok()? < HISTORY_SIZE as u64 {
+            return None;
+        }
+        let base = taaj::memory_map(memory, true).ok()?;
+        // SAFETY: a mapping of at least HISTORY_SIZE bytes (checked
+        // above), writable, never unmapped: this room's only reference.
+        let room = unsafe { core::slice::from_raw_parts_mut(base, HISTORY_SIZE) };
+        Some(History { room, memory, kept: false, for_pane: None, dirty: false, written: 0 })
+    }
 }
 
 impl Kept {
     fn slot_size(&self) -> usize {
-        (self.store.len() - KEPT_HEADER) / KEPT_SLOTS
+        (self.store.len() - KEPT_HEADER - KEPT_TYPED) / KEPT_SLOTS
+    }
+
+    /// Pane `pane`'s line discipline as written down (0 the first; any
+    /// pane, kept or not, may have none): its mode and half-typed line,
+    /// read untrusted (`gui::terminal::read_typed`).
+    fn typed(&self, pane: usize) -> Option<(u8, &str)> {
+        if &self.store[..4] != KEPT_MAGIC || pane >= PANES_MAX {
+            return None;
+        }
+        let at = KEPT_HEADER + pane * KEPT_TYPED_EACH;
+        let modes = input::discipline::DEFAULT | input::discipline::PASTE;
+        gui::terminal::read_typed(&self.store[at..at + KEPT_TYPED_EACH], input::discipline::LINE_MAX, modes, input::discipline::CANONICAL)
     }
 
     /// How many panes besides the first are kept; 0 if nothing to trust.
@@ -1374,19 +1627,47 @@ impl Kept {
         tabs
     }
 
-    /// Pane `pane`'s kept text (1 to KEPT_SLOTS).
-    fn text(&self, pane: usize) -> &[u8] {
+    /// The number pane `pane`'s shell (1 to KEPT_SLOTS) was left with
+    /// init under (`Shells`), if any.
+    fn shell(&self, pane: usize) -> Option<u32> {
         if pane == 0 || pane > self.count() {
-            return &[];
+            return None;
         }
-        let start = KEPT_HEADER + (pane - 1) * self.slot_size();
-        let length = u32::from_le_bytes(self.store[start..start + 4].try_into().unwrap_or([0; 4])) as usize;
-        &self.store[start + 4..start + 4 + length.min(self.slot_size() - 4)]
+        gui::terminal::read_shell(&self.store[KEPT_HEADER - KEPT_IDS..KEPT_HEADER], pane - 1)
     }
 
-    /// Every pane but the first, and the tabs, written down.
-    fn save(&mut self, panes: &[Pane], tabs: &[Node], current: usize) {
+    /// The other panes' history rooms left with init by the terminal
+    /// before this one (small-term-1), each for the shell its pane had.
+    fn histories_back(&mut self, hold: &taaj::hold::Hold) {
+        for pane in 1..=KEPT_SLOTS {
+            self.histories[pane - 1] = History::take(hold, pane);
+        }
+    }
+
+    /// Pane `pane`'s kept text (1 to KEPT_SLOTS): its history room
+    /// (small-term-1; empty without one) and its slot - as
+    /// `console::Grid::kept_rows` and `kept_slot` wrote them, read
+    /// untrusted by `console::join_kept`, which puts them together.
+    fn text(&self, pane: usize) -> (&[u8], &[u8]) {
+        if pane == 0 || pane > self.count() {
+            return (&[], &[]);
+        }
+        let start = KEPT_HEADER + KEPT_TYPED + (pane - 1) * self.slot_size();
+        let length = u32::from_le_bytes(self.store[start..start + 4].try_into().unwrap_or([0; 4])) as usize;
+        let slot = &self.store[start + 4..start + 4 + length.min(self.slot_size() - 4)];
+        let room = self.histories.get(pane - 1).and_then(Option::as_ref).map_or(&[][..], |history| &history.room[..]);
+        (room, slot)
+    }
+
+    /// Every pane but the first's text, every pane's line discipline
+    /// (m8-small-1), and the tabs, written down.
+    /// False if nothing could be written (the tabs' shapes too big for
+    /// the header): nothing to trust then.
+    fn save(&mut self, panes: &[Pane], tabs: &[Node], current: usize, hold: Option<&taaj::hold::Hold>) -> bool {
         self.store[..4].fill(0);
+        // Cleared before anything else is written, set after all of it:
+        // never reordered or merged by the compiler (small-term-1).
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         let mut header = Vec::new();
         header.push((panes.len() - 1).min(KEPT_SLOTS) as u8);
         header.push(current as u8);
@@ -1397,55 +1678,158 @@ impl Kept {
             header.push(bytes.len() as u8);
             header.extend_from_slice(&bytes);
         }
-        if 4 + header.len() > KEPT_HEADER {
-            return;
+        if 4 + header.len() > KEPT_HEADER - KEPT_IDS {
+            return false;
         }
         self.store[4..4 + header.len()].copy_from_slice(&header);
+        let ids: Vec<Option<u32>> = panes.iter().skip(1).map(|pane| pane.held).collect();
+        gui::terminal::write_shells(&mut self.store[KEPT_HEADER - KEPT_IDS..KEPT_HEADER], &ids);
+        for (k, room) in self.store[KEPT_HEADER..KEPT_HEADER + PANES_MAX * KEPT_TYPED_EACH].chunks_mut(KEPT_TYPED_EACH).enumerate() {
+            match panes.get(k) {
+                Some(pane) => {
+                    gui::terminal::write_typed(room, pane.discipline.mode(), pane.discipline.line());
+                }
+                None => room.fill(0),
+            }
+        }
         let size = self.slot_size();
         for (k, pane) in panes.iter().skip(1).take(KEPT_SLOTS).enumerate() {
-            let slot = &mut self.store[KEPT_HEADER + k * size..KEPT_HEADER + (k + 1) * size];
-            let length = text_of(&pane.grid, &mut slot[4..]);
+            let start = KEPT_HEADER + KEPT_TYPED + k * size;
+            let slot = &mut self.store[start..start + size];
+            let length = pane.grid.kept_slot(&mut slot[4..]);
             slot[..4].copy_from_slice(&(length as u32).to_le_bytes());
+            // Its history past the slot (small-term-1): written again
+            // only when its text changed or the room is another pane's
+            // (the slot, small, every time).
+            let room = &mut self.histories[k];
+            if room.is_none() {
+                *room = hold.and_then(|hold| History::make(hold, k + 1));
+            }
+            if let Some(history) = room.as_mut() {
+                if let Some(hold) = hold {
+                    history.keep_again(hold, k + 1);
+                }
+                // Another pane's room (or none's): written at once, so a
+                // room never holds one pane's text under another. New
+                // output: at most every HISTORY_EVERY.
+                history.dirty |= pane.kept_changed;
+                let now = taaj::ticks();
+                let other = history.for_pane != Some(pane.kept_id);
+                // Not in the alternate screen, whose history is not shown
+                // (`kept_rows` leaves the room as it was): the main
+                // screen's rows are numbered alike after it, so the room
+                // still goes before the slot; written when it is left.
+                if other && pane.grid.alternate() {
+                    history.room[..4].fill(0);
+                    (history.for_pane, history.dirty) = (Some(pane.kept_id), true);
+                } else if !pane.grid.alternate() && gui::terminal::history_stale(history.dirty, history.for_pane, pane.kept_id) && (other || now >= history.written + HISTORY_EVERY) {
+                    pane.grid.kept_rows(history.room);
+                    (history.for_pane, history.dirty, history.written) = (Some(pane.kept_id), false, now);
+                }
+            }
         }
+        // The rooms of panes no longer there (closed, or their count come
+        // down): let go of, so their text is not left with init.
+        for k in gui::terminal::histories_gone(panes.len() - 1, KEPT_SLOTS) {
+            if let Some(history) = self.histories[k].take() {
+                history.let_go(hold, k + 1);
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         self.store[..4].copy_from_slice(KEPT_MAGIC);
+        true
     }
 }
 
-/// A grid's lines - its history and its screen, the newest that fit in
-/// `out` - as UTF-8, each line's trailing spaces dropped, "\r\n"
-/// between them, and the empty rows at the bottom left out. Its length.
-fn text_of(grid: &Grid, out: &mut [u8]) -> usize {
-    let (columns, _) = grid.size();
-    let line = |n: usize| -> alloc::string::String {
-        let text: alloc::string::String = (0..columns).map(|c| grid.line_at(n, c)).collect();
-        alloc::string::String::from(text.trim_end())
-    };
-    let mut last = grid.lines();
-    while last > 0 && line(last - 1).is_empty() {
-        last -= 1;
-    }
-    // From the newest back, as many as fit.
-    let mut first = last;
-    let mut size = 0;
-    while first > 0 {
-        let more = line(first - 1).len() + 2;
-        if size + more > out.len() {
-            break;
-        }
-        size += more;
-        first -= 1;
-    }
-    let mut at = 0;
-    for n in first..last {
-        let text = line(n);
-        out[at..at + text.len()].copy_from_slice(text.as_bytes());
-        at += text.len();
-        if n + 1 < last {
-            out[at..at + 2].copy_from_slice(b"\r\n");
-            at += 2;
+/// Pane `pane`'s line discipline after a crash of the terminal (K271,
+/// m8-small-1): as it was written down - its mode, and the line typed
+/// so far, put back unseen (the kept text shows it already) - else the
+/// default mode with no line, as before.
+fn discipline_back(kept: Option<&Kept>, pane: usize) -> Discipline {
+    let mut discipline = Discipline::new();
+    if let Some((mode, line)) = kept.and_then(|kept| kept.typed(pane)) {
+        discipline.set_mode(mode, &mut |_: &[u8]| {});
+        if !line.is_empty() {
+            discipline.key(line.as_bytes(), &mut |_: &[u8]| {}, &mut |_: &[u8]| {});
         }
     }
-    at
+    discipline
+}
+
+/// The other panes' shells through a crash (k271-crash-1, K271). The
+/// first pane's shell writes to the terminal's own channel, whose ends
+/// init holds (K44): a new terminal reads on where the crashed one
+/// stopped. The others' screens and keys came to the terminal alone
+/// (`abi::display::PANE`), and ended with it - their shells, and what
+/// ran in them, saw the screen gone and ended too. Now a copy of each
+/// pane's two ends is left with init, in the terminal's hold (K146, as
+/// the display leaves its windows): "pane.N", N a number the terminal
+/// gives, written in the kept header beside the pane's text (`Kept`).
+/// A restarted terminal takes them back and reads on; what the shell
+/// wrote meanwhile waits in the channel. A pane closed on purpose
+/// (Ctrl+Shift+W), or whose shell ended, is forgotten there - init's
+/// copy closed too - or its shell would never hear the hang-up.
+struct Shells {
+    hold: taaj::hold::Hold,
+    /// The number the next pane's shell is left under.
+    next: u32,
+}
+
+impl Shells {
+    /// The terminal's hold, if init gave it one, and the numbers of the
+    /// shells left there by the terminal before this one - if `ask`ed.
+    fn find(ask: bool) -> Option<(Shells, Vec<u32>)> {
+        let hold = taaj::hold::Hold::find()?;
+        let held: Vec<u32> = if ask { hold.list("pane.").iter().filter_map(|name| gui::terminal::shell_id(name)).collect() } else { Vec::new() };
+        let next = gui::terminal::next_shell(&held);
+        Some((Shells { hold, next }, held))
+    }
+
+    /// A pane's shell's screen and keys left with init: the number they
+    /// are under.
+    fn keep(&mut self, text: Handle, keys: Handle) -> u32 {
+        let id = self.next;
+        self.next = gui::terminal::next_shell(&[id]);
+        self.hold.keep(&gui::terminal::shell_name(id), &[], &[text, keys]);
+        id
+    }
+
+    /// The shell left under `id`: copies of its screen and keys. What is
+    /// there and is not those two ends is let go of.
+    fn take(&self, id: u32) -> Option<(Handle, Handle)> {
+        let (_, handles) = self.hold.take(&gui::terminal::shell_name(id))?;
+        if let [text, keys] = handles[..] {
+            return Some((text, keys));
+        }
+        for handle in handles {
+            let _ = taaj::close(handle);
+        }
+        self.forget(id);
+        None
+    }
+
+    fn forget(&self, id: u32) {
+        self.hold.forget(&gui::terminal::shell_name(id));
+    }
+}
+
+/// Pane `p`'s shell let go of (its pane closed, or its shell ended): its
+/// screen and keys closed here, and init's copies forgotten - so the
+/// shell, if it still runs, sees its keys gone and ends (a hang-up).
+/// Before k271-crash-1 a pane whose shell had ended was taken away
+/// with its two handles still open.
+fn let_go(pane: &Pane, shells: Option<&Shells>) {
+    if let (Some(shells), Some(id)) = (shells, pane.held) {
+        shells.forget(id);
+    }
+    let _ = taaj::close(pane.shell_keys);
+    let _ = taaj::close(pane.text);
+}
+
+/// A new pane's own number (`Pane::kept_id`, small-term-1).
+fn next_pane_id() -> u64 {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Memory that is the terminal's own (a pane's grid, what it shows): a
@@ -1485,8 +1869,9 @@ fn zeroed<T>() -> alloc::boxed::Box<T> {
 }
 
 /// The most shells one terminal window holds, in all its tabs and panes
-/// together (K271): each pane's grid, with its history, is 1.4 MiB and
-/// what it shows 0.3 MiB more - four is 7 MiB of the terminal's memory,
+/// together (K271): each pane's grid, with its history, is 1.7 MiB
+/// (k270-budget-1; 1.5 MiB before) and what it shows 0.3 MiB more -
+/// four is 8 MiB of the terminal's memory,
 /// and more than four side by side are too narrow to read.
 const PANES_MAX: usize = 4;
 
@@ -1495,8 +1880,9 @@ const PANES_MAX: usize = 4;
 /// and its search. The first is the terminal's own shell's (init's, or
 /// the shell that started an extra terminal), whose grid is the one
 /// init keeps through a crash; the others are opened by Ctrl+Shift+T and
-/// Ctrl+Shift+D, each with a shell of its own, and are lost with the
-/// terminal if it crashes.
+/// Ctrl+Shift+D, each with a shell of its own, kept through a crash of
+/// the terminal: their text in init's memory (term-4), their shells
+/// with init (k271-crash-1).
 struct Pane {
     grid: Owned<Grid>,
     shown: Owned<Shown>,
@@ -1514,7 +1900,13 @@ struct Pane {
     link: Option<(usize, usize, usize)>,
     /// A program's link's whole address (term-24, OSC 8), shown over its
     /// bottom rows after a Ctrl+click on it, until the next key or click.
+    /// The terminal's own notice uses it too (k271-notice-1: a refused
+    /// split).
     link_bar: Option<Vec<char>>,
+    /// Its cursor, blinking (DECSCUSR's odd shapes, k269-reports-1), in
+    /// its hidden half: only the pane with the keys, while the window
+    /// has them, blinks.
+    cursor_off: bool,
     /// Its cells, and where it is in the window (its pixels).
     place: Place,
     rect: Rect,
@@ -1524,9 +1916,166 @@ struct Pane {
     /// Its shell's directory, as the shell last told it (term-18,
     /// display::DIRECTORY): kept for the next start's layout.
     directory: Option<String>,
+    /// What its shell is left with init under (k271-crash-1, `Shells`):
+    /// none for the first pane (init's own), or with no hold.
+    held: Option<u32>,
+    /// Its program wrote while its tab was not shown (term-tabs-1): its
+    /// tab's name is marked in the bar ("+3:make") until the tab is
+    /// shown again (`paint` clears it). Set once - output flooding in a
+    /// tab not shown asks for one repaint of the bar, not one a message.
+    unseen: bool,
+    /// Its text changed since it was last written down for a crash
+    /// (small-term-1): output, a new size (wrapped again), a shorter
+    /// scrollback. Its history room is written again.
+    kept_changed: bool,
+    /// Its own number, never reused (small-term-1): which pane a history
+    /// room was written for.
+    kept_id: u64,
+    /// Its history past what init keeps (k270-more-1): lent to `grid`
+    /// (`Grid::attach`, in `attach_deep`), lost with the terminal in a
+    /// crash. In a box: its place never moves while the grid holds it.
+    deep: alloc::boxed::Box<console::Deep>,
+}
+
+impl Drop for Pane {
+    /// The grid forgets the history before it goes (the first pane's
+    /// grid is in init's memory, and outlives the pane).
+    fn drop(&mut self) {
+        self.grid.detach();
+    }
+}
+
+/// The scrollback each pane may keep past init's memory, in bytes
+/// (k270-more-1): SCROLLBACK_SETTING's, read as the terminal starts.
+/// Set once, before the first pane; an atomic so no `unsafe` is needed.
+static SCROLLBACK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(console::DEEP_BUDGET);
+
+/// A pane's history past what init keeps, made and lent to its grid
+/// (k270-more-1), with the guard that keeps it under the terminal's
+/// memory limit.
+fn attach_deep(pane: &mut Pane) {
+    pane.deep.set_budget(SCROLLBACK.load(core::sync::atomic::Ordering::Relaxed));
+    pane.deep.set_guard(room_for);
+    // SAFETY: the Deep is in the pane's box, which lives as long as the
+    // pane; the pane's Drop detaches it first; nothing else reaches it.
+    unsafe { pane.grid.attach(&mut *pane.deep) };
+}
+
+/// Whether the terminal may take `bytes` more for a history (k270-more-1,
+/// `Deep::set_guard`): only while a sixteenth of its memory limit, and
+/// 4 MiB at least, stays free after - a page is counted when touched, and
+/// a program past its limit is ended then, not refused (the allocator's
+/// note). No limit: yes.
+fn room_for(bytes: usize) -> bool {
+    let limit = taaj::memory_limit(0);
+    if limit == 0 || limit == u64::MAX {
+        return true;
+    }
+    let spare = (limit / 16).max(4 << 20);
+    taaj::memory_used().saturating_add(bytes as u64).saturating_add(spare) <= limit
+}
+
+/// Where the settings service tells each change of SCROLLBACK_SETTING
+/// (k270-more-2: taken while the terminal runs, as the voice's settings
+/// are - before, only at the next start). None if it would not, or did
+/// not answer; then a change waits for the next start, as before. Only
+/// the main thread touches it.
+static mut SCROLLBACK_WATCH: Option<Handle> = None;
+
+/// SCROLLBACK_SETTING watched (k270-more-2, `abi::settings::WATCH`): the
+/// channel its changes come on. Asked only of a service that has
+/// answered, and waited for SETTING_WAIT at most.
+fn watch_scrollback(settings: Handle) -> Option<Handle> {
+    // SAFETY: SETTINGS_ANSWERED is touched by the main thread only.
+    if unsafe { *(&raw const SETTINGS_ANSWERED) } != 1 {
+        return None;
+    }
+    let (answer, theirs) = taaj::channel_create().ok()?;
+    let Ok((events, given)) = taaj::channel_create() else {
+        let _ = (taaj::close(answer), taaj::close(theirs));
+        return None;
+    };
+    let mut request = alloc::vec![abi::settings::WATCH];
+    request.extend_from_slice(gui::terminal::SCROLLBACK_SETTING.as_bytes());
+    if taaj::send(settings, &request, &[theirs, given]).is_err() {
+        let _ = (taaj::close(theirs), taaj::close(given), taaj::close(answer), taaj::close(events));
+        return None;
+    }
+    let mut reply = [0u8; 64];
+    let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + SETTING_WAIT);
+    let _ = taaj::close(answer);
+    match got {
+        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::OK => Some(events),
+        _ => {
+            println!("[term] scrollback: the settings service would not tell its changes: a change is taken at the next start");
+            let _ = taaj::close(events);
+            None
+        }
+    }
+}
+
+/// The changes of SCROLLBACK_SETTING told since the last look
+/// (k270-more-2): the newest value's budget, if any came - each logged.
+/// The watch dropped if its channel is gone (the settings service ended),
+/// so that a closed channel never wakes the terminal again and again.
+fn scrollback_changes(watch: &mut Option<Handle>) -> Option<usize> {
+    let handle = (*watch)?;
+    let mut event = [0u8; 1 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX];
+    let mut newest = None;
+    while let Ok(Some(_)) = taaj::poll(&[handle]) {
+        match taaj::receive(handle, &mut event, &mut []) {
+            Ok((n, _)) if n > 1 && event[0] == abi::settings::CHANGED => {
+                let text = core::str::from_utf8(&event[1..n]).unwrap_or("");
+                // The prefix watched matches longer names too.
+                let Some(value) = text.strip_prefix(gui::terminal::SCROLLBACK_SETTING).and_then(|rest| rest.strip_prefix('=')) else { continue };
+                let (bytes, why) = gui::terminal::read_scrollback(value);
+                match why {
+                    // Shown escaped: the value is the file's, not ours.
+                    Some(why) => println!("[term] scrollback: {}={:?}: {why} ({} MiB), now", gui::terminal::SCROLLBACK_SETTING, value, bytes >> 20),
+                    None => println!("[term] scrollback: {} MiB a pane, now", bytes >> 20),
+                }
+                newest = Some(bytes);
+            }
+            Ok(_) => {}
+            Err(_) => {
+                println!("[term] scrollback: the settings service's channel closed: a change is taken at the next start");
+                let _ = taaj::close(handle);
+                *watch = None;
+                break;
+            }
+        }
+    }
+    newest
+}
+
+/// SCROLLBACK_SETTING read (k270-more-1): the budget, logged if the value
+/// was not taken as written; the default when none is kept.
+fn kept_scrollback(settings: Handle) -> usize {
+    match setting(settings, gui::terminal::SCROLLBACK_SETTING) {
+        Ok(Some(text)) => {
+            let (bytes, why) = gui::terminal::read_scrollback(&text);
+            if let Some(why) = why {
+                // Shown escaped: the value is the file's, not ours.
+                println!("[term] scrollback: {}={:?}: {why} ({} MiB)", gui::terminal::SCROLLBACK_SETTING, text, bytes >> 20);
+            }
+            bytes
+        }
+        Ok(None) => console::DEEP_BUDGET,
+        Err(why) => {
+            println!("[term] scrollback: {why}: the default");
+            console::DEEP_BUDGET
+        }
+    }
 }
 
 impl Pane {
+    /// Whether its cursor blinks now (k269-reports-1): its program asked
+    /// for a blinking shape, shows the cursor, and the window has the
+    /// keys (`window_has_keys`). Only the pane with the keys is asked.
+    fn blinks(&self, window_has_keys: bool) -> bool {
+        window_has_keys && self.grid.cursor_shown() && self.grid.cursor_style().1
+    }
+
     fn send_keys(keys: &mut Held<32, PIECE_MAX>, shell_keys: Handle, piece: &[u8]) {
         keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[])));
     }
@@ -1580,8 +2129,11 @@ enum Want {
     /// (Ctrl+Shift+E, term-4).
     Split { pane: usize, below: bool },
     /// A pane that was there before the terminal crashed (term-4): its
-    /// text kept (`Kept`), its tab's shape put back when it comes.
-    Restore,
+    /// text kept (`Kept`), its tab's shape put back when it comes. With
+    /// its shell's screen and keys, and their number in the hold, when
+    /// they were taken back from init (k271-crash-1): then it comes
+    /// without asking, as soon as the panes before it have.
+    Restore(Option<(Handle, Handle, u32)>),
     /// A pane of the layout kept in the settings (term-15), for a
     /// terminal started again on purpose: a tab of its own until all have
     /// come, then the kept shapes.
@@ -1618,7 +2170,7 @@ const DOUBLE_CLICK: u64 = 50;
 /// drawn and the keys passed on, for as long as it runs. `link` is the
 /// first terminal's to the display; an extra one has none.
 #[allow(clippy::too_many_arguments)]
-fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place, grid: &'static mut Grid, restarted: bool, mut kept: Option<Kept>, layout: Option<(Vec<Node>, usize)>, directories: Vec<Option<String>>) -> i64 {
+fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place, grid: &'static mut Grid, restarted: bool, mut kept: Option<Kept>, layout: Option<(Vec<Node>, usize)>, directories: Vec<Option<String>>, shells: Option<(Shells, Vec<u32>)>) -> i64 {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(mut window) = open(link, &place) else { return 3 };
     let format: Format = window.format();
@@ -1631,12 +2183,16 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     // SAFETY: the only reference to SHOWN, taken once; one thread.
     let shown = unsafe { (&raw mut SHOWN).as_mut() }.expect("a static is never null");
     // The first pane: the terminal's own shell. The line being typed,
-    // and the mode (K?-line-discipline): a new terminal starts in the
-    // default mode, whatever the one it replaces was in - a program that
-    // wanted raw keys asks again. A first terminal waits for its shell to
-    // ask before showing keys: the shell's greeting comes first
-    // (term-first-keys' bug 1).
-    let discipline = if restarted { Discipline::new() } else { Discipline::not_asked() };
+    // and the mode (K?-line-discipline): a new terminal takes up the
+    // one it replaces wrote down (m8-small-1: a half-typed line still
+    // there, a raw mode still raw; before, the default mode - a program
+    // that wanted raw keys had to ask again). A first terminal waits for
+    // its shell to ask before showing keys: the shell's greeting comes
+    // first (term-first-keys' bug 1).
+    let discipline = if restarted { discipline_back(kept.as_ref(), 0) } else { Discipline::not_asked() };
+    if restarted && kept.as_ref().is_some_and(|kept| kept.typed(0).is_some()) {
+        println!("[term] the first pane's line discipline was kept: mode {:#x}, {} bytes typed", discipline.mode(), discipline.line().len());
+    }
     let mut panes: Vec<Pane> = Vec::new();
     panes.push(Pane {
         grid: Owned::Static(grid),
@@ -1650,11 +2206,18 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         search: None,
         link: None,
         link_bar: None,
+        cursor_off: false,
         place,
         rect: Rect::new(0, 0, place.content_width, place.content_height),
         title: None,
         directory: None,
+        unseen: false,
+        kept_changed: false,
+        kept_id: next_pane_id(),
+        held: None,
+        deep: alloc::boxed::Box::new(console::Deep::new(console::DEEP_BUDGET)),
     });
+    attach_deep(&mut panes[0]);
     // The tabs (K271), each the panes in it, left to right; the one
     // shown, and the pane with the keys.
     let mut tabs: Vec<Node> = Vec::from([Node::Pane(0)]);
@@ -1668,19 +2231,50 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     // (`restoring`), or their text would be written over.
     let mut restoring = 0;
     let kept_panes = if restarted { kept.as_ref().filter(|kept| kept.count() > 0).map(|kept| kept.count()) } else { None };
+    // The shells the terminal before this one left with init
+    // (k271-crash-1): each kept pane's taken back; the ones no kept pane
+    // names (it crashed before writing them down) are `orphans`, given a
+    // tab each once the kept panes are back.
+    let (mut shells, held) = match shells {
+        Some((shells, held)) => (Some(shells), held),
+        None => (None, Vec::new()),
+    };
+    // The other panes' histories past their slots (small-term-1), left
+    // with init by the terminal before this one.
+    if let (true, Some(kept), Some(shells)) = (restarted, kept.as_mut(), shells.as_ref()) {
+        kept.histories_back(&shells.hold);
+    }
+    let named: Vec<Option<u32>> = (1..=kept_panes.unwrap_or(0)).map(|pane| kept.as_ref().and_then(|kept| kept.shell(pane))).collect();
+    let (back, mut orphans) = gui::terminal::shells_back(&named, &held);
     if let Some(count) = kept_panes {
-        for _ in 0..count {
-            if taaj::send(shell_keys, abi::stream::PANE, &[]).is_ok() {
-                wanted.push_back(Want::Restore);
-                restoring += 1;
+        let mut taken = 0;
+        for id in back {
+            match id.and_then(|id| Some((shells.as_ref()?.take(id)?, id))) {
+                Some(((text, keys), id)) => {
+                    wanted.push_back(Want::Restore(Some((text, keys, id))));
+                    restoring += 1;
+                    taken += 1;
+                }
+                None => {
+                    // Held, but not taken (init did not answer in time):
+                    // let go of, so that the shell ends rather than run
+                    // on with no pane.
+                    if let (Some(shells), Some(id)) = (&shells, id) {
+                        shells.forget(id);
+                    }
+                    if taaj::send(shell_keys, abi::stream::PANE, &[]).is_ok() {
+                        wanted.push_back(Want::Restore(None));
+                        restoring += 1;
+                    }
+                }
             }
         }
-        println!("[term] {count} more panes were kept through the crash: a new shell asked for each");
+        println!("[term] {count} more panes were kept through the crash: {taken} with their shells, a new shell asked for {}", count - taken);
     }
     // Or the layout kept in the settings (term-15): a new shell asked for
     // each pane past the first; the kept shapes taken when all have come.
     let mut laying = 0;
-    let mut layout = if kept_panes.is_none() { layout } else { None };
+    let mut layout = if kept_panes.is_none() && orphans.is_empty() { layout } else { None };
     if let Some((tabs, _)) = &layout {
         let count: usize = tabs.iter().map(|tab| tab.panes().len()).sum();
         // The first pane's directory (term-20): its shell was started
@@ -1735,6 +2329,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     let mut swallow = false;
     // The modifiers held, as the last key code said (K274: Ctrl+click).
     let mut modifiers = 0u8;
+    // A blinking cursor (k269-reports-1): whether the window has the keys
+    // (it opens with them), and since when the cursor is shown - the
+    // last key, output in the pane with the keys, or the window getting
+    // them, each showing it again at once.
+    let mut window_has_keys = true;
+    let mut blink_since = taaj::ticks();
     // A Ctrl+click on a link: the pointer is the link's until the button
     // comes up - no selection is made by it.
     let mut on_link = false;
@@ -1762,7 +2362,51 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     // to say. None before, and for good if it could not be started.
     let mut speaker: Option<Speaker> = None;
     let mut waiting: Vec<Handle> = Vec::new();
+    // `terminal.scrollback`'s changes (k270-more-2), if watched.
+    // SAFETY: SCROLLBACK_WATCH, main thread only; read once, here.
+    let mut scrollback_watch = unsafe { *(&raw const SCROLLBACK_WATCH) };
+    // Panes put back before the wait below (k271-crash-1): the window is
+    // drawn again at once, not when something next comes.
+    let mut repaint_now = false;
     loop {
+        // Kept panes whose shells were taken back from init
+        // (k271-crash-1): put back in their order, each once the panes
+        // before it have come - a new shell asked for one of them comes
+        // as a message, below.
+        let back = kept_shells_back(&mut wanted, &mut panes, &mut tabs, &mut current, kept_panes.as_ref(), &place, window.id());
+        if back > 0 {
+            restoring -= back;
+            if restoring == 0 {
+                kept = kept_panes.take();
+            }
+            focus = tabs[current].first();
+            relayout(&place, &mut panes, &tabs);
+            kept_dirty = true;
+            repaint_now = true;
+        }
+        // Shells left with init that no kept pane names: a tab each, once
+        // the kept panes and their tabs are back - or let go of, past
+        // PANES_MAX (they end, as a pane closed).
+        if restoring == 0 && !orphans.is_empty() {
+            for id in core::mem::take(&mut orphans) {
+                let Some(shells_now) = shells.as_ref() else { break };
+                let Some((text, keys)) = shells_now.take(id) else { continue };
+                if panes.len() >= PANES_MAX {
+                    shells_now.forget(id);
+                    let _ = taaj::close(text);
+                    let _ = taaj::close(keys);
+                    println!("[term] window {}: a shell left with init has no room ({PANES_MAX} panes at most): let go", window.id());
+                    continue;
+                }
+                let at = add_pane(&mut panes, &mut tabs, Want::Tab, text, keys, &place);
+                panes[at].held = Some(id);
+                panes[at].discipline = Discipline::new();
+                println!("[term] window {}: pane {at} opened for a shell left with init, in tab {}", window.id(), tabs.len());
+            }
+            relayout(&place, &mut panes, &tabs);
+            kept_dirty = true;
+            repaint_now = true;
+        }
         // Keys the shells had no room for, again first (K?-lost-key);
         // while any are held, the next tick is looked at too.
         let mut held = false;
@@ -1772,6 +2416,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
             held |= !pane.keys.is_empty();
         }
         let deadline = if held { taaj::ticks() + 1 } else { u64::MAX };
+        // And the keeps and forgets init had no room for (keeper-leak-1).
+        let hold = shells.as_ref().map(|shells| &shells.hold);
+        if let Some(hold) = hold.filter(|hold| hold.owed_deadline().is_some_and(|when| taaj::ticks() >= when)) {
+            hold.flush_owed();
+        }
+        let deadline = deadline.min(hold.and_then(taaj::hold::Hold::owed_deadline).unwrap_or(u64::MAX));
         // Or when the screen reader's text is due.
         let deadline = deadline.min(spoken.as_ref().and_then(Spoken::due).unwrap_or(u64::MAX));
         // The other panes' text written down (term-4), when it is due -
@@ -1808,24 +2458,55 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         }
         if kept_dirty && restoring == 0 {
             if let Some(kept) = kept.as_mut().filter(|_| taaj::ticks() >= kept_saved + KEPT_EVERY) {
-                kept.save(&panes, &tabs, current);
+                if kept.save(&panes, &tabs, current, shells.as_ref().map(|shells| &shells.hold)) {
+                    panes.iter_mut().for_each(|pane| pane.kept_changed = false);
+                }
                 kept_shape = (panes.len(), current, tabs.clone());
                 kept_saved = taaj::ticks();
                 kept_dirty = false;
             }
         }
         let deadline = if kept_dirty && kept.is_some() { deadline.min(kept_saved + KEPT_EVERY) } else { deadline };
+        // A find bar's count to be counted again (k274-fold-1).
+        let deadline = panes.iter().filter_map(|pane| pane.search.as_ref()?.recount_due).fold(deadline, u64::min);
+        // A blinking cursor's next change (k269-reports-1).
+        let deadline = if panes.get(focus).is_some_and(|pane| pane.blinks(window_has_keys)) { deadline.min(gui::terminal::blink_next(blink_since, taaj::ticks())) } else { deadline };
         waiting.clear();
         waiting.push(window.handle());
         waiting.extend(panes.iter().map(|pane| pane.text));
+        // The scrollback's changes (k270-more-2): last, so the panes keep
+        // their places in the list; read below, whatever woke it.
+        waiting.extend(scrollback_watch);
         // Bold or italic text drawn in made-up styles (term-14): their
         // faces loaded from the disk once nothing has come for a moment -
         // never while a key's echo waits to be drawn.
         let styles_due = styles_wanted().then(|| taaj::ticks() + STYLE_IDLE);
         let deadline = deadline.min(styles_due.unwrap_or(u64::MAX));
+        let deadline = if repaint_now { taaj::ticks() } else { deadline };
         let Ok(woke) = taaj::object_wait_until(&waiting, deadline) else {
             return 5;
         };
+        // `terminal.scrollback` changed (k270-more-2): every pane's history
+        // past init's memory takes the new budget now - a smaller one drops
+        // its oldest lines at once - and so does each pane made after.
+        if let Some(bytes) = scrollback_changes(&mut scrollback_watch) {
+            SCROLLBACK.store(bytes, core::sync::atomic::Ordering::Relaxed);
+            for pane in panes.iter_mut() {
+                let before = pane.grid.history_len();
+                pane.grid.set_scrollback(bytes);
+                pane.kept_changed |= pane.grid.history_len() != before;
+                // Lines gone from under a view: shown from the bottom,
+                // as when new text comes.
+                if pane.grid.history_len() != before {
+                    pane.view = View::default();
+                    pane.selection = Selection::default();
+                    if let Some(open) = pane.search.as_mut() {
+                        open.recount_due.get_or_insert(taaj::ticks() + RECOUNT_WAIT);
+                    }
+                }
+            }
+            repaint_now = true;
+        }
         // Everything already waiting, up to BATCH, before any drawing.
         let mut taken = 0;
         let mut lost = false;
@@ -1833,7 +2514,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         // before the damage that draws them (`Request::Wrote`).
         let mut wrote = 0u32;
         // The whole window to be drawn again (a pane came or went).
-        let mut repaint = false;
+        let mut repaint = core::mem::take(&mut repaint_now);
         // The last size the window was dragged to in this batch (term-19).
         let mut resize_asked: Option<(u32, u32)> = None;
         if woke.is_none() && styles_due.is_some_and(|due| taaj::ticks() >= due) {
@@ -1866,6 +2547,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                     // channel is init's, and is never closed.)
                     Err(Error::PeerClosed) if p > 0 => {
                         println!("[term] window {}: pane {p}'s shell has ended - its pane closes", window.id());
+                        let_go(&panes[p], shells.as_ref());
                         close_pane(&mut panes, &mut tabs, &mut current, &mut focus, p);
                         relayout(&place, &mut panes, &tabs);
                         repaint = true;
@@ -1879,7 +2561,10 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                 };
                 let (handles, message) = (&handles[..given], &message[..n]);
                 let mut taken_handles = false;
-                let Pane { grid, keys, discipline, shell_keys, view, selection, place: pane_place, title, directory, .. } = &mut panes[p];
+                // Whether this pane's tab is shown (term-tabs-1): if not,
+                // what it writes marks the tab in the bar.
+                let hidden = !tabs[current].contains(p);
+                let Pane { grid, keys, discipline, shell_keys, view, selection, search, place: pane_place, title, directory, unseen, kept_changed, .. } = &mut panes[p];
                 let shell_keys = *shell_keys;
                 // The screen reader hears the pane with the keys.
                 let mut no_voice = None;
@@ -1895,7 +2580,31 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             *view = View::default();
                             *selection = Selection::default();
                         }
+                        let before = (grid.scrolls(), grid.history_len(), grid.alternate());
                         grid.write_all(bytes, &mut |_| {});
+                        *kept_changed = true;
+                        if p == focus {
+                            blink_since = taaj::ticks();
+                        }
+                        // The find bar open (k274-fold-1): its match kept
+                        // on its text as a full history drops its oldest
+                        // lines, and its count counted again soon.
+                        if let Some(open) = search.as_mut().filter(|open| open.count.is_some()) {
+                            let moved = gui::terminal::TextMoved {
+                                scrolls: (before.0, grid.scrolls()),
+                                history: (before.1, grid.history_len()),
+                                alternate: (before.2, grid.alternate()),
+                            };
+                            open.found = gui::terminal::found_after_output(open.found, moved);
+                            open.recount_due.get_or_insert(taaj::ticks() + RECOUNT_WAIT);
+                        }
+                        // Written in a tab not shown (term-tabs-1): the
+                        // tab marked - one repaint when it first writes,
+                        // none for the rest of a flood.
+                        if hidden && !bytes.is_empty() && !*unseen {
+                            *unseen = true;
+                            repaint = true;
+                        }
                         // What the program asked of the terminal (term-6:
                         // CSI 6 n, CSI c): the answers, typed back to it -
                         // as the mouse's reports are, past the line
@@ -1936,10 +2645,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             spoken.shown(bytes, taaj::ticks());
                         }
                     }
-                    // How the keys are to be treated (K?-line-discipline).
-                    // Half a line typed is sent if the new mode is raw.
-                    [abi::display::MODE, mode] => {
-                        discipline.set_mode(*mode, &mut |piece: &[u8]| Pane::send_keys(keys, shell_keys, piece));
+                    // How the keys are to be treated (K?-line-discipline),
+                    // and since k45-tty-1 which keys do what (the long
+                    // form, a C program's tcsetattr). Half a line typed is
+                    // sent if the new mode is raw.
+                    [abi::display::MODE, ..] if abi::display::mode_of_message(message).is_some() => {
+                        discipline.mode_message(message, &mut |piece: &[u8]| Pane::send_keys(keys, shell_keys, piece));
                     }
                     // The shell waits for the next piece: the keys kept
                     // meanwhile are taken, and shown, now.
@@ -1963,6 +2674,21 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                     [abi::display::PANE] => {
                         if let [screen, its_keys] = *handles {
                             taken_handles = true;
+                            // Kept panes before this one in the queue
+                            // whose shells came back from init
+                            // (k271-crash-1), first: several panes may
+                            // come in one batch, and are numbered as they
+                            // come. Counted in PANES_MAX below.
+                            let back = kept_shells_back(&mut wanted, &mut panes, &mut tabs, &mut current, kept_panes.as_ref(), &place, window.id());
+                            if back > 0 {
+                                restoring -= back;
+                                if restoring == 0 {
+                                    kept = kept_panes.take();
+                                }
+                                relayout(&place, &mut panes, &tabs);
+                                kept_dirty = true;
+                                repaint = true;
+                            }
                             if panes.len() >= PANES_MAX {
                                 println!("[term] window {}: no room for another pane ({PANES_MAX} at most)", window.id());
                                 let _ = taaj::close(screen);
@@ -1970,21 +2696,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             } else {
                                 let want = wanted.pop_front().unwrap_or(Want::Tab);
                                 let at = add_pane(&mut panes, &mut tabs, want, screen, its_keys, &place);
-                                if let Want::Restore = want {
+                                // Left with init (k271-crash-1), so that
+                                // it outlives a crash of this terminal.
+                                panes[at].held = shells.as_mut().map(|shells| shells.keep(screen, its_keys));
+                                if let Want::Restore(_) = want {
                                     restoring -= 1;
-                                    // Its text as it was, and - the panes
-                                    // come back in their order - the tabs'
-                                    // shapes with every pane come so far.
-                                    let mut kept_bytes = 0;
-                                    if let Some(kept) = &kept_panes {
-                                        let text = kept.text(at);
-                                        kept_bytes = text.len();
-                                        panes[at].grid.write_all(text, &mut |_| {});
-                                        panes[at].grid.write_all(b"\r\n[the terminal was restarted: a new shell]\r\n", &mut |_| {});
-                                        tabs = kept.tabs(panes.len());
-                                        current = kept.current().min(tabs.len() - 1);
-                                    }
-                                    println!("[term] window {}: pane {at} put back, its text kept ({kept_bytes} bytes)", window.id());
+                                    put_back(&mut panes, &mut tabs, &mut current, kept_panes.as_ref(), at, false, window.id());
                                     if restoring == 0 {
                                         kept = kept_panes.take();
                                     }
@@ -1999,7 +2716,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                         }
                                     }
                                 }
-                                if matches!(want, Want::Restore) || (matches!(want, Want::Layout) && laying == 0) {
+                                if matches!(want, Want::Restore(_)) || (matches!(want, Want::Layout) && laying == 0) {
                                     // The keys stay where they were: the
                                     // first pane's, of the tab shown.
                                     focus = tabs[current].first();
@@ -2060,8 +2777,11 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                         // Bytes right after a code the terminal took are
                         // that key's: dropped. Anything else ends that.
                         let swallowed = core::mem::take(&mut swallow) && matches!(event, Some(Event::Key(_)));
-                        // A key: a link's address shown (term-24) goes.
-                        if matches!(event, Some(Event::Key(_))) {
+                        // A key: a link's address shown (term-24), or a
+                        // notice (k271-notice-1), goes - not for the bytes
+                        // of a key the terminal took itself, which come
+                        // right after the notice it may have shown.
+                        if matches!(event, Some(Event::Key(_))) && !swallowed {
                             for pane in panes.iter_mut().filter(|pane| pane.link_bar.is_some()) {
                                 set_link_bar(&mut pane.link_bar, &mut pane.shown, &pane.place, None);
                                 repaint = true;
@@ -2077,8 +2797,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             }
                             modifiers = held;
                         }
+                        if matches!(event, Some(Event::Key(_) | Event::KeyCode { down: true, .. })) {
+                            blink_since = taaj::ticks();
+                        }
                         if let Some(Event::Focus(focused)) = event {
                             modifiers = 0;
+                            (window_has_keys, blink_since) = (focused, taaj::ticks());
                             // To the program in the pane with the keys, if
                             // it asked (1004, term-6).
                             let Pane { grid, keys, shell_keys, .. } = &mut panes[focus];
@@ -2124,6 +2848,26 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             Some(Event::KeyCode { code: code @ (KEY_T | KEY_D | KEY_E), down: true, modifiers: held }) if only(held, ctrl_shift) => {
                                 if panes.len() + wanted.len() >= PANES_MAX {
                                     println!("[term] window {}: no room for another pane ({PANES_MAX} at most)", window.id());
+                                } else if code != KEY_T && !gui::terminal::split_fits(&place, tabs.len(), &tabs[current], focus, code == KEY_E) {
+                                    // term-28: refused before a shell is
+                                    // asked for, rather than a pane made
+                                    // too small to read. Checked on the
+                                    // window as it is now; a split asked
+                                    // for earlier and not yet come is
+                                    // not counted (it lands as it would).
+                                    let way = if code == KEY_E { "below" } else { "beside" };
+                                    println!(
+                                        "[term] window {}: no room to split pane {focus} {way}: each pane keeps {} columns and {} rows",
+                                        window.id(),
+                                        gui::terminal::PANE_COLUMNS_MIN,
+                                        gui::terminal::PANE_ROWS_MIN
+                                    );
+                                    // Shown in the pane too (k271-notice-1):
+                                    // the keys did something.
+                                    let notice = gui::terminal::split_refused_notice(code == KEY_E).chars().collect();
+                                    let Pane { link_bar, shown, place: pane_place, .. } = &mut panes[focus];
+                                    set_link_bar(link_bar, shown, pane_place, Some(notice));
+                                    repaint = true;
                                 } else {
                                     let pane = &mut panes[focus];
                                     let shell_keys = pane.shell_keys;
@@ -2146,8 +2890,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             // terminal's own.
                             Some(Event::KeyCode { code: KEY_W, down: true, modifiers: held }) if only(held, ctrl_shift) => {
                                 if focus > 0 {
-                                    let _ = taaj::close(panes[focus].shell_keys);
-                                    let _ = taaj::close(panes[focus].text);
+                                    let_go(&panes[focus], shells.as_ref());
                                     println!("[term] window {}: pane {focus} closed", window.id());
                                     let closing = focus;
                                     close_pane(&mut panes, &mut tabs, &mut current, &mut focus, closing);
@@ -2438,10 +3181,21 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                         on_link = buttons & 1 != 0;
                                     } else if pressed & 1 != 0 && pointer.last_click.is_some_and(|(tick, cell)| cell == at && taaj::ticks() - tick < DOUBLE_CLICK) {
                                         // A double click (K273): the word
-                                        // under it, selected and copied.
-                                        let line: Vec<char> = (0..pane_place.columns).map(|c| grid.shown_at(view.back, c, at.1)).collect();
-                                        if let Some((start, end)) = gui::terminal::word_at(&line, at.0) {
-                                            *selection = Selection { anchor: (start, at.1), end: (end - 1, at.1), dragging: false, any: true };
+                                        // under it, selected and copied -
+                                        // across the rows a wrapped line
+                                        // takes (k273-wrap-word-1), as far
+                                        // as the view shows them.
+                                        let top = grid.history_len().saturating_sub(view.back);
+                                        let (columns, rows) = (pane_place.columns, pane_place.rows);
+                                        let text = |line: usize| ((0..columns).map(|c| grid.line_at(line, c)).collect(), grid.goes_on(line));
+                                        if let Some((start, end)) = gui::terminal::word_across(top + at.1, at.0, grid.lines(), text) {
+                                            let in_view = |(line, column): (usize, usize), first: bool| match line.checked_sub(top) {
+                                                Some(row) if row < rows => (column, row),
+                                                Some(_) => (columns - 1, rows - 1),
+                                                None if first => (0, 0),
+                                                None => (columns - 1, rows - 1),
+                                            };
+                                            *selection = Selection { anchor: in_view(start, true), end: in_view(end, false), dragging: false, any: true };
                                             copy_selection(&window, grid, *view, selection, "double click");
                                         }
                                         pointer.word = true;
@@ -2605,6 +3359,18 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                 repaint = true;
                                 println!("[term] window {}: light theme {}", window.id(), if on { "on" } else { "off" });
                             }
+                            // Subpixel text (K231, m8-small-1): the fonts
+                            // drawn the new way (made now if not yet: they
+                            // would be at the first character), every pane
+                            // drawn again. The cells' built-in bitmap
+                            // letters have no edges to colour.
+                            Some(Event::Subpixel(way)) => {
+                                if let Some(glyphs) = fonts(place.scale) {
+                                    glyphs.set_render(way.render(glyphs.render()));
+                                }
+                                repaint = true;
+                                println!("[term] window {}: subpixel text {}", window.id(), way.value());
+                            }
                             // The screen reader (K127): from now, what is
                             // shown is said.
                             Some(Event::Reader(on)) => {
@@ -2658,8 +3424,11 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         // Every pane but the first is copied out for a crash (`Kept`):
         // after anything came, when there are others (or were: the
         // count kept must come down to what is left).
+        // And every pane's line discipline (m8-small-1): the first
+        // pane's too, alone - a key typed or a mode asked for is
+        // something taken.
         if taken > 0 {
-            kept_dirty |= panes.len() > 1 || kept.as_ref().is_some_and(|kept| kept.count() > 0);
+            kept_dirty |= panes.len() > 1 || kept.is_some();
         }
         if lost {
             // The window server ended - it crashed, or init stopped it
@@ -2728,6 +3497,22 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         }
         if let Some(text) = spoken.as_mut().and_then(|spoken| spoken.take(taaj::ticks())) {
             window.say(text.as_bytes());
+        }
+        // The find bars whose count is due (k274-fold-1): counted again,
+        // drawn with the pane below. Not logged: output may come ten
+        // times a second.
+        let now = taaj::ticks();
+        // The cursor's blink (k269-reports-1): the pane with the keys
+        // only; the others' cursors are steady.
+        for (p, pane) in panes.iter_mut().enumerate() {
+            pane.cursor_off = p == focus && pane.blinks(window_has_keys) && !gui::terminal::blink_shown(blink_since, now);
+        }
+        for pane in panes.iter_mut() {
+            let Pane { grid, search, .. } = pane;
+            if let Some(open) = search.as_mut().filter(|open| open.recount_due.is_some_and(|due| now >= due)) {
+                open.recount_due = None;
+                open.count = Some(grid.count(&open.query, open.found, gui::terminal::FIND_COUNT_MAX));
+            }
         }
         if repaint {
             paint(&mut window, &place, &colours, &mut panes, &tabs, current, focus);
@@ -2825,6 +3610,58 @@ fn copy_selection(window: &Window, grid: &Grid, view: View, selection: &Selectio
 
 /// A new pane for a shell whose screen and keys came (K271): in a tab of
 /// its own, or beside the tab's panes. Its index.
+/// The kept panes at the front of `wanted` whose shells were taken back
+/// from init (k271-crash-1), put back in their order: how many. Each is
+/// put back once every pane before it has come - a new shell asked for
+/// one of those comes as a message, and the panes are numbered as they
+/// come, which must be their kept order.
+#[allow(clippy::too_many_arguments)]
+fn kept_shells_back(wanted: &mut alloc::collections::VecDeque<Want>, panes: &mut Vec<Pane>, tabs: &mut Vec<Node>, current: &mut usize, kept: Option<&Kept>, place: &Place, window: u32) -> usize {
+    let mut back = 0;
+    while let Some(&Want::Restore(Some((text, keys, id)))) = wanted.front() {
+        wanted.pop_front();
+        let at = add_pane(panes, tabs, Want::Restore(None), text, keys, place);
+        let pane = &mut panes[at];
+        pane.held = Some(id);
+        // The shell is not new: it may be waiting for a line, or a
+        // program in it for raw keys - the mode and the half-typed line
+        // as written down (m8-small-1), as the first pane's.
+        pane.discipline = discipline_back(kept, at);
+        if kept.is_some_and(|kept| kept.typed(at).is_some()) {
+            println!("[term] window {window}: pane {at}'s line discipline was kept: mode {:#x}, {} bytes typed", pane.discipline.mode(), pane.discipline.line().len());
+        }
+        put_back(panes, tabs, current, kept, at, true, window);
+        back += 1;
+    }
+    back
+}
+
+/// Pane `at`, one that was there before the terminal crashed (term-4),
+/// come back: its text as it was, and - the panes come back in their
+/// order - the tabs' shapes with every pane come so far. `shell_kept`:
+/// its shell is the one it had (k271-crash-1), which goes on where it
+/// was; otherwise a new shell's, said in the pane under its old text.
+fn put_back(panes: &mut [Pane], tabs: &mut Vec<Node>, current: &mut usize, kept: Option<&Kept>, at: usize, shell_kept: bool, window: u32) {
+    let mut kept_bytes = 0;
+    if let Some(kept) = kept {
+        let (room, slot) = kept.text(at);
+        let grid = &mut panes[at].grid;
+        let (bytes, rows) = console::join_kept(room, slot, |piece| grid.write_all(piece, &mut |_| {}));
+        kept_bytes = bytes;
+        if rows > 0 {
+            let slot_text = slot.len().saturating_sub(console::KEPT_SLOT_HEADER);
+            println!("[term] window {window}: pane {at}'s history came back from init: {kept_bytes} bytes (its slot holds {slot_text}; {rows} older rows from its room)");
+        }
+        if !shell_kept {
+            panes[at].grid.write_all(b"\r\n[the terminal was restarted: a new shell]\r\n", &mut |_| {});
+        }
+        *tabs = kept.tabs(panes.len());
+        *current = kept.current().min(tabs.len() - 1);
+    }
+    let shell = if shell_kept { "its shell kept" } else { "a new shell" };
+    println!("[term] window {window}: pane {at} put back, its text kept ({kept_bytes} bytes), {shell}");
+}
+
 fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Node>, want: Want, text: Handle, shell_keys: Handle, place: &Place) -> usize {
     let mut grid: alloc::boxed::Box<Grid> = zeroed();
     grid.reset(place.columns, place.rows);
@@ -2844,15 +3681,22 @@ fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Node>, want: Want, text: Handl
         search: None,
         link: None,
         link_bar: None,
+        cursor_off: false,
         place: *place,
         rect: Rect::default(),
         title: None,
         directory: None,
+        unseen: false,
+        kept_changed: false,
+        kept_id: next_pane_id(),
+        held: None,
+        deep: alloc::boxed::Box::new(console::Deep::new(console::DEEP_BUDGET)),
     });
+    attach_deep(&mut panes[at]);
     match want {
         Want::Split { pane, below } if tabs.iter_mut().any(|tab| tab.split(pane, at, below)) => {}
         // Put in its tab by the kept shapes, when they are read again.
-        Want::Restore => {}
+        Want::Restore(_) => {}
         _ => tabs.push(Node::Pane(at)),
     }
     at
@@ -2892,6 +3736,17 @@ fn relayout(place: &Place, panes: &mut [Pane], tabs: &[Node]) {
             pane.place = gui::terminal::pane(place, rect.width, rect.height, MAX_COLUMNS, MAX_ROWS);
             if pane.grid.size() != (pane.place.columns, pane.place.rows) {
                 pane.resize_keeping_selection();
+                // Wrapped again: its kept text differs (small-term-1).
+                pane.kept_changed = true;
+                // Its shell told (winch-1): it sends SIGWINCH to what
+                // runs, which asks SIZE and gets the grid's new size.
+                // After the keys typed before it, as LAUNCH goes; held
+                // with them if the shell's queue is full. Every change
+                // of a pane's cells comes here: the window resized, a
+                // split, a pane closed, a line moved, zoom.
+                let (columns, rows) = pane.grid.size();
+                let told = abi::stream::resized_message(columns as u16, rows as u16);
+                Pane::send_keys(&mut pane.keys, pane.shell_keys, &told);
             }
         }
     }
@@ -2906,7 +3761,7 @@ fn sync_pane(surface: &mut Surface, colours: &Colours, pane: &mut Pane) -> Rect 
     // Every match of the search in sight (term-10), highlighted; the one
     // found is the selection, inverted.
     let matches = Matches::of(&pane.grid, pane.view, pane.search.as_ref());
-    let marks = Marks { selection: &pane.selection, matches: &matches, link: pane.link };
+    let marks = Marks { selection: &pane.selection, matches: &matches, link: pane.link, cursor_off: pane.cursor_off };
     let mut changed = sync(&mut part, &pane.place, colours, &pane.grid, pane.view, &mut pane.shown, &marks);
     if let Some(open) = &pane.search {
         changed = changed.union(&bar(&mut part, &pane.place, colours, open));
@@ -2930,8 +3785,11 @@ fn sync_pane(surface: &mut Surface, colours: &Colours, pane: &mut Pane) -> Rect 
 /// the view moved to it, and it selected. Said in the log, for the
 /// tests and for whoever reads it.
 fn find(search: &mut Search, grid: &Grid, view: &mut View, selection: &mut Selection, older: bool) {
+    // Counted here, whatever output came before the key (k274-fold-1).
+    search.recount_due = None;
     if search.query.is_empty() {
         search.missed = false;
+        search.count = None;
         return;
     }
     let from = search.found.unwrap_or((usize::MAX, 0));
@@ -2940,33 +3798,52 @@ fn find(search: &mut Search, grid: &Grid, view: &mut View, selection: &mut Selec
         Some((line, column)) => {
             let (back, row) = grid.view_of(line);
             *view = View { back };
-            let end = (column + search.query.len() - 1).min(grid.size().0 - 1);
-            *selection = Selection { anchor: (column, row), end: (end, row), dragging: false, any: true };
+            // Selected whole: a match across a wrapped line (K274) ends on
+            // a later row, which the view shows - it is at most the text's
+            // last line, and the view goes down to it.
+            // In cells, not characters: a wide character covers two
+            // (term-26).
+            let (end_line, end) = grid.match_end(line, column, grid.match_cells(&search.query, line, column));
+            let end_row = (row + (end_line - line)).min(grid.size().1 - 1);
+            *selection = Selection { anchor: (column, row), end: (end, end_row), dragging: false, any: true };
             search.found = Some((line, column));
             search.missed = false;
-            // How many are highlighted with it (term-10), for the tests.
-            let in_sight = Matches::of(grid, *view, Some(search)).cells.len();
-            println!("[term] found \"{}\": line {line} of {}, column {column}, {in_sight} in sight", search.query.iter().collect::<alloc::string::String>(), grid.lines());
+            let count = grid.count(&search.query, search.found, gui::terminal::FIND_COUNT_MAX);
+            search.count = Some(count);
+            // How many are highlighted with it (term-10), for the tests;
+            // and its place of how many (term-find-count-1), after it, so
+            // the boot tests' patterns for the line still match.
+            let in_sight = Matches::of(grid, *view, Some(search)).count();
+            println!(
+                "[term] found \"{}\": line {line} of {}, column {column}, {in_sight} in sight, match {}",
+                search.query.iter().collect::<alloc::string::String>(),
+                grid.lines(),
+                gui::terminal::find_status(count.place, count.total, count.more, false)
+            );
         }
         None => {
             search.missed = true;
+            // The place of the last one found stays (it is still
+            // selected): "12 of 12, no more".
+            search.count = Some(grid.count(&search.query, search.found, gui::terminal::FIND_COUNT_MAX));
             println!("[term] \"{}\" not found {}", search.query.iter().collect::<alloc::string::String>(), if older { "further back" } else { "further on" });
         }
     }
 }
 
 /// The search's bar (K274), over the bottom row: what is looked for,
-/// inverted, and "not found" if it is not. Returns where it is.
+/// inverted, then which match of how many (term-find-count-1: "3 of
+/// 12", "(not found)"). Returns where it is.
 fn bar(surface: &mut Surface, place: &Place, colours: &Colours, search: &Search) -> Rect {
     let row = place.rows - 1;
     let mut text: Vec<char> = "find: ".chars().chain(search.query.iter().copied()).collect();
-    if search.missed {
-        text.extend("  (not found)".chars());
+    if let Some(count) = search.count.filter(|_| !search.query.is_empty()) {
+        text.extend("  ".chars().chain(gui::terminal::find_status(count.place, count.total, count.more, search.missed).chars()));
     }
     for column in 0..place.columns {
         let c = text.get(column).copied().unwrap_or(' ');
         // The cursor at the query's end.
-        cell(surface, place, colours, None, column, row, c, Attr(console::INVERSE), column == 6 + search.query.len(), Mark::None);
+        cell(surface, place, colours, None, column, row, c, Attr(console::INVERSE), (column == 6 + search.query.len()).then_some(CursorShape::Default), Mark::None);
     }
     Rect::new(place.pad as i32, (place.pad + row * place.cell_height) as i32, (place.columns * place.cell_width) as u32, place.cell_height as u32)
 }
@@ -3044,7 +3921,7 @@ fn link_bar(surface: &mut Surface, place: &Place, colours: &Colours, text: &[cha
     for row in top..place.rows {
         for column in 0..place.columns {
             let c = text.get((row - top) * place.columns + column).copied().unwrap_or(' ');
-            cell(surface, place, colours, None, column, row, c, Attr(console::INVERSE), false, Mark::None);
+            cell(surface, place, colours, None, column, row, c, Attr(console::INVERSE), None, Mark::None);
         }
     }
     Rect::new(place.pad as i32, (place.pad + top * place.cell_height) as i32, (place.columns * place.cell_width) as u32, (rows * place.cell_height) as u32)

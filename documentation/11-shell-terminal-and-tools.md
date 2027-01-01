@@ -344,7 +344,7 @@ Before journal entry 30, TheTaaJ had drifted into the Windows design by accident
 
 **The list travels with a zero after each argument.** This is in `abi`, the crate of agreements between the kernel and programs:
 
-`kernel/abi/src/lib.rs:1807-1817`
+`kernel/abi/src/lib.rs:3705-3715`
 ```rust
     /// The arguments in `bytes`, in order. Bytes after the last zero -
     /// an argument that was cut off - are not one.
@@ -495,7 +495,7 @@ Standard output is a mail slot in the program's door. The program pushes its let
 
 Entry 31 made the three streams **channels** a program is handed at start. A channel carries messages, not a stream, so there is an agreement for carrying one on the other, in `abi`:
 
-`kernel/abi/src/lib.rs:1648-1654`
+`kernel/abi/src/lib.rs:3385-3396`
 ```rust
 pub mod stream {
     /// The same byte as display::TEXT: text for the screen is a stream.
@@ -547,7 +547,7 @@ Three cases, chosen by `match`: the screen (shown, and copied to the debug log s
 
 The third was chosen. So redirection is the one way the shell changes files itself, on the user's word, and a program that was granted no files still has none. In the shell, the far end of a redirected stream is described by two small enums:
 
-`user/src/bin/shell.rs:588-607`
+`user/src/bin/shell.rs:760-783`
 ```rust
 /// Where the output of what the shell runs goes, when not to the user.
 #[derive(Clone)]
@@ -557,6 +557,10 @@ enum Sink {
     /// Kept in memory (`Redirection::kept`), for the next command of a
     /// pipeline.
     Memory,
+    /// The user's screen, said (j82-shell-1): `>&2` inside a redirection
+    /// that sent the output elsewhere (`{ echo x >&2; } > f`). No sink
+    /// at all means the same, where nothing said otherwise.
+    Screen,
 }
 
 /// Where a program's input comes from, when the shell provides it.
@@ -573,7 +577,7 @@ enum Supply {
 
 The shell's loop (`attend`, section 6) takes each message from a redirected output and appends it to the file, and sends a redirected input to the program a piece at a time, as fast as the channel takes it.
 
-**Standard error** came in entry 37. Until then a complaint went to standard output, so `cat none > err` put `cat: none: no such file or directory` *into the file*, and the screen showed nothing. Now it is a second channel, found by the startup flag `STDERR`, and it always points at the screen:
+**Standard error** came in entry 37. Until then a complaint went to standard output, so `cat none > err` put `cat: none: no such file or directory` *into the file*, and the screen showed nothing. Now it is a second channel, found by the startup flag `STDERR`, and it points at the screen (unless `2>` sent it elsewhere, below):
 
 `user/src/lib.rs:195-203`
 ```rust
@@ -590,7 +594,14 @@ pub fn write_error(bytes: &[u8]) -> Result<u64, Error> {
 
 `eprintln!` ends up here, and so does C's `write(2, ...)`. Every program was then read line by line to move complaints, usage lines and panics to standard error (for example `cp` moved 10 lines, `ls` 3).
 
-At the keyboard, a builtin's own redirections are limited to `< FILE`, `> FILE` and `>> FILE`. Others (`2> FILE`, `N>&M`, here-documents) are refused by name, with nothing run: "2> FILE: not at the keyboard yet". They need the shell to be able to choose a program's standard error, which is always the screen today. A script run by `sh -c` has them all (section 8).
+**Standard error redirected, and here-documents (J82, j82-shell-1).** Until then the keyboard's shell had only `< FILE`, `> FILE` and `>> FILE`, and refused the rest by name. Now it also has `2> FILE`, `2>> FILE`, `2>&1`, `>&2` and here-documents (`<< END`, `<<- END`), with the meaning POSIX gives them and libc's `sh` has, so a line means the same typed or in a script. The language (`libc/src/sh.rs`) parses and expands them as before; what changed is the shell doing them:
+
+- **Order counts.** The redirections of a command are applied left to right by `lineedit::redirect::resolve`, a pure function tested on the host: `ls > f 2>&1` sends both to `f`, `ls 2>&1 > f` sends the errors where the output was going (the screen) and the output to `f`. The answer says, for standard output and standard error, whether each goes where the command's output was going, where its errors were going, or to a named file.
+- **A program's standard error** is a startup handle as before. With no redirection it is the screen. With `2>&1` it is a copy of the program's output channel, so the two stay in order. With `2> FILE` it is a channel of its own, whose other end the shell reads and adds to the file, as it does for `> FILE` (the job's `errors`, read by `attend`). The startup flag `ERROR_ELSEWHERE` tells the program its standard error is not the screen, so the runtime writes it as a stream: it waits for room and never drops it (a screen that stalls is given up on after a second), it does not copy it to the kernel's log, and libc's `isatty(2)` says no.
+- **A builtin's complaints** (`cd nowhere 2> err`, `{ ...; } 2>&1`) go where the line's errors go. The shell's own messages ("unknown command", "cat exited with code 1") are the shell's, not the command's, and stay on the screen.
+- **A here-document** is the program's standard input, sent down its input channel by the shell from memory, as an own command's output is before a `|`. No file is made in `/tmp`, so there is nothing to clean up and nothing another program can read. Its text is expanded unless the word was quoted (`<<'END'`), and `<<-` takes the leading tabs off, as `sh` does.
+
+Still refused by name, with nothing run: descriptors other than 0, 1 and 2 (`3> FILE`, `2>&3`), `N>&-` and `<>`, since a program here is given those three and no others; and errors kept in `$(...)` while the output is sent elsewhere (`x=$(ls 2>&1 > f)`). `<<<` is not in POSIX and not in `sh` either. A script run by `sh -c` has the descriptors (section 8).
 
 ### Why this way
 
@@ -1495,7 +1506,7 @@ const _: () = assert!(core::mem::size_of::<Grid>() as u64 <= abi::display::KEPT_
 
 **The size question** carries its own answer channel. The asker creates a channel, sends `SIZE` with the sending end attached as a handle, and waits on the receiving end (the shell waits one second, `stty size`; C's `ioctl(TIOCGWINSZ)` does the same, section 12). The answer is five bytes:
 
-`kernel/abi/src/lib.rs:2480-2484`
+`kernel/abi/src/lib.rs:5117-5121`
 ```rust
     /// A terminal's answer to SIZE.
     pub fn size_answer(columns: u16, rows: u16) -> [u8; SIZE_ANSWER] {
@@ -1508,6 +1519,18 @@ const _: () = assert!(core::mem::size_of::<Grid>() as u64 <= abi::display::KEPT_
 
 A test request, `display crash terminal`, makes `term` panic on purpose. init restarts it and the text comes back.
 
+**The other panes' shells outlive it too (k271-crash-1).** A terminal window can hold up to four shells in tabs and split panes (K271). The first pane's shell writes to the terminal's own channel, whose ends init keeps, so it never noticed a crash. The other panes' channels came to the terminal alone, so before k271-crash-1 they closed with it. Their shells saw the screen gone and ended, and the new terminal asked for new shells. Now the terminal leaves a copy of each pane's two channel ends with init, in its *hold*. This is the same mechanism (K146) the file service uses for its clients' open files and the display for its windows. The new terminal takes them back: the shell, and whatever program was running in it, goes on, and what it wrote meanwhile waits in the channel. A pane closed on purpose is forgotten in the hold too; otherwise init's copy would keep the shell's keys open, and the shell would never get its hang-up.
+
+**Its name: `TERM=taaj` (term-taaj-1).** A program finds out what a terminal understands by its name, the `TERM` variable, looked up in the **terminfo** database: one compiled file per terminal, listing *capabilities* such as `cup` (move the cursor) or `smglr` (set left and right margins) and the bytes for each. TheTaaJ's terminal has an entry of its own, `terminfo/taaj.ti`: xterm-256color's capabilities where the grid does the same thing, the left and right margins that xterm-256color's entry leaves out, and none of what the grid does not draw (dim, blink, line-drawing characters). The compiled file, from ncurses' `tic`, is kept in the tree (`terminfo/t/taaj`, checked against the source by `tools/terminfo-check.sh`) and goes on the run disks in the `terminfo` package, at `/system/share/terminfo/t/taaj`. The shell says `TERM=taaj` unless it was given a TERM: an SSH session's is the client's own terminal's name, which is kept, or `taaj` when the client sent none (`input::pty::session_term`). In the other direction, TheTaaJ's `ssh` is to tell another machine `xterm-256color`, a name every machine knows (chapter 14). [docs/terminal.md](../docs/terminal.md) lists every sequence and every capability. No program on TheTaaJ reads terminfo yet; the entry is there for the first curses port.
+
+**And what each pane was doing at its keyboard (m8-small-1).** Two more things now survive a crash.
+
+The first is the links. The other panes' text is written down as text with escape sequences, and since m8-small-1 a link is written with its address, as OSC 8 around its cells. So a link printed in a tab can still be opened after the crash. A link whose address was changed (cut, or characters taken out of it) comes back as plain text in its colour. It never comes back as a link that looks whole but points somewhere else.
+
+The second is each pane's line discipline, the first pane's too: its mode, and the line typed so far. These are written down beside the text. A shell at its prompt reads raw keys for its own line editor, and a program may have asked for raw keys; after the crash both go on in the mode they had. A half-typed line in the canonical mode is still there to finish. Before this, every pane started again in the default mode, and a program that wanted raw keys had to ask again.
+
+What was written down is read untrusted, because a crash may leave anything in memory. A mode bit that is not known, a line with a control character, or one longer than the discipline takes, and nothing is put back. The log says `[term] the first pane's line discipline was kept: mode 0xc, 0 bytes typed`, and the same for `pane 1`.
+
 ### Why this way
 
 Entries 175 and 176 give their reasons in prose; the rows are taken from there:
@@ -1518,11 +1541,14 @@ Entries 175 and 176 give their reasons in prose; the rows are taken from there:
 | Where the text is kept | Memory init keeps and lends to each terminal | In the terminal's own memory: lost with the terminal |
 | Path of the text | The terminal's own channel (entry 176) | Through the display (entry 175's first step): one more process on every character's way, and a queue the display had to hold |
 | The serial terminal's size | 80 by 24 | Asking the far end with an escape sequence: noted as missing; the line does not tell |
+| The terminal's TERM | `taaj`, an entry of its own (term-taaj-1) | `xterm-256color`: it promises dim, blink and line drawing the grid does not draw, and has no `smglr` for the margins it does |
 
 ### See it work
 
 - **TheTaaJ:** `stty size` prints `31 81` on the PC's 1024x768 screen (the boot test accepts `31 81` or `33 102`); on AArch64's serial terminal, `24 80`.
 - **TheTaaJ:** `display crash terminal`: the terminal's window goes for a moment and comes back with the same text. The log has `[term] asked to crash`, `[init] term ended with code -2 - restarting it`, `[term] the text on the screen was kept: N lines shown again` (`EXPECT_TERMINAL` in `make boot64-test`).
+- **TheTaaJ:** `echo $TERM` prints `taaj` (`make jobs64-test` checks it). `ls /system/share/terminfo/t` lists `taaj` on a run disk.
+- **Host:** `tools/terminfo-check.sh`, then `infocmp -x -A terminfo taaj` shows the entry.
 
 ### Read more
 
@@ -1553,7 +1579,7 @@ Before journal entry 203 the shell edited every line: it was sent every key, sho
 
 The mode is one byte with the same three bits as termios:
 
-`kernel/abi/src/lib.rs:1679-1684`
+`kernel/abi/src/lib.rs:5152-5158`
 ```rust
     pub const MODE: u8 = 12;
     pub const MODE_CANONICAL: u8 = 1;
@@ -1633,7 +1659,7 @@ That second rule came from a bug. The first version showed every key at once, as
 
 The **LITERAL** mark (the bytes `\0key\0` before the key) came with termios (entry 341): in raw mode a program that turned signals off must receive Ctrl+C as a key, but the shell, which hands keys on, would otherwise read a lone 0x03 as "send SIGINT" and a lone 0x04 as "end of input". The shell removes the mark (`abi::stream::as_typed`) where keys go to a program.
 
-After every foreground job the shell sends `MODE_DEFAULT` again: a program that left the terminal raw, or crashed in raw mode, does not leave the shell's next line raw. A new terminal also starts in the default mode.
+After every foreground job the shell sends `MODE_DEFAULT` again: a program that left the terminal raw, or crashed in raw mode, does not leave the shell's next line raw. A new terminal also starts in the default mode, unless it replaces one that crashed: then each pane's mode and half-typed line are taken from what the crashed one wrote down (m8-small-1, above).
 
 **Keys typed before the greeting (entry 266).** A terminal that replaces one that crashed must start "as if asked", because its shell is already waiting and will not ask again. But a *first* terminal that did so showed keys typed very early ahead of the shell's greeting. The GUI test, which selects the first 7 cells of the first row expecting `Welcome`, once found `countWe` there: the test had typed `counter` as soon as the log said the shell was ready, and under load `term` took the keys before the greeting. The fix is a second constructor:
 

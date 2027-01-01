@@ -18,6 +18,8 @@ imedict = { path = "../imedict" }
 lineedit = { path = "../lineedit" }
 gfx = { path = "../gfx" }
 gui = { path = "../gui" }
+# What raceescape judges (K248's race step), host-tested apart.
+racecheck = { path = "../racecheck" }
 # The screen lock's passphrase, hashed (K125); swap's pages sealed by the
 # audited library (K183, the Era's rule for real secrets).
 crypto = { path = "../crypto", features = ["audited"] }
@@ -27,7 +29,9 @@ tpm2 = { path = "../tpm2" }
 pkg = { path = "../pkg", features = ["audited"] }
 # Pictures: the image viewer and the file manager (K121, K122).
 image = { path = "../image" }
-console = { path = "../console" }
+# With its "deep" history (k270-more-1): the terminal's scrollback past
+# what init keeps, on its heap.
+console = { path = "../console", features = ["deep"] }
 # The voice: text to speech, for the screen reader (K127).
 speech = { path = "../speech" }
 # The software rasteriser (K230), for gldemo.
@@ -44,10 +48,14 @@ gitwire = { path = "../gitwire" }
 mail = { path = "../mail" }
 # FLAC files, for `play` (K238).
 flac = { path = "../flac" }
+# MIDI files for play (K242, midi-1).
+midi = { path = "../midi" }
 # K238: Opus and Ogg Opus, for play.
 opus = { path = "../opus" }
 vorbis = { path = "../vorbis" }
 mp3 = { path = "../mp3" }
+# AAC-LC in ADTS frames, for play (K238, aac-2).
+aac = { path = "../aac" }
 wav = { path = "../wav" }
 script = { path = "../script" }
 heap = { path = "../heap" }
@@ -66,14 +74,25 @@ ntfs = { path = "../ntfs" }
 virtio = { path = "../virtio" }
 # QEMU's standard VGA's modes (K217), for `bochs`.
 bochs = { path = "../bochs" }
+# A monitor's EDID read (edid-1), for `bochs` and `gpu` (edid-2).
+edid = { path = "../edid" }
 ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
 sdhci = { path = "../sdhci" }
-bluetooth = { path = "../bluetooth" }
+# The simulated radio and keyboards are btsim's (bt-sim-1; started only
+# with the kernel's `btsim` word): no other program calls it, so none
+# links it.
+bluetooth = { path = "../bluetooth", features = ["sim"] }
+# Wi-Fi above the card (K218): the station, and the simulated access
+# point the `wlan` program drives until a card's driver exists
+# (k218-sim-1; started only with the kernel's `wifisim` word).
+wifi = { path = "../wifi", features = ["sim"] }
 e1000 = { path = "../e1000" }
 rtl8168 = { path = "../rtl8168" }
 hda = { path = "../hda" }
 vsound = { path = "../vsound" }
+# swapd's bookkeeping for pages given back on a full disk (K288).
+swapkeep = { path = "../swapkeep" }
 usb = { path = "../usb" }
 # HID report descriptors, for USB devices beyond the boot protocol.
 hid = { path = "../hid" }
@@ -90,24 +109,6 @@ keyring = { path = "../keyring", features = ["audited"] }
 # The user list, passwords and the log-in's decisions (K108, users-3).
 users = { path = "../users" }
 
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-panic = "abort"
-# Small rather than fast: most of these programs are carried inside the
-# kernel image, which every boot loads and every ISO carries. (The
-# bootloader once took a kernel only if it ended below 3 MiB; since K130
-# the limit is 1 GiB - kernel/kernel64/linker.ld.) Fast would not be
-# faster where it was measured: TaajFS's work on TheTaaJ (fscpu) at 3,
-# for the file crates alone or for every program, was within its noise
-# of "s", with the file service 40% bigger (j115-7). Symbols are
-# stripped to keep it small - to turn a fault address into a function,
-# build once with `strip = false`.
-opt-level = "s"
-lto = true
-codegen-units = 1
-strip = true
-
-[build-dependencies]
-servicefile = { path = "../servicefile" }
+# The profiles are in .cargo/config.toml (repro-1): this crate is a
+# member of the workspace at the tree's top (../Cargo.toml says why),
+# and a member's own [profile] would be ignored.

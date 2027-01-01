@@ -6,3 +6,9 @@ description = "virtio devices: the legacy PCI and memory-mapped registers, virtq
 publish = false
 
 [dependencies]
+
+[dev-dependencies]
+# The GET_EDID tests (edid-2) read the answer's blob with the parser the
+# driver uses. Only for the tests: the kernel builds this crate too, and
+# needs no EDID.
+edid = { path = "../edid" }

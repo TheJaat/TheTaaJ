@@ -1,3 +1,8 @@
 # choosecheck: a test of the file chooser (K279, chooser-1). It opens a
 # window, and has no files: what it writes comes from the chooser.
 uses windows
+# `choosecheck session` plays the log-in (chooser-session-2): it
+# registers sessions on the display's session door (K279, k279-door-1),
+# a name otherwise only init's shell has, and checks SESSION on
+# "windows" is refused.
+uses windows.sessions

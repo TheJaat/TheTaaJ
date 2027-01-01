@@ -73,10 +73,13 @@ use gfx::Rect;
 use crate::protocol::TITLE_MAX;
 
 /// The most windows at once. Was 8: a ninth program found "no room for
-/// another window" (the user's list of gaps, 2026-12-08). Each costs
-/// the server a slot, a mapping of its pixels and a handle waited on
-/// (6 of its own + 32, well inside WAIT_HANDLES_MAX's 256).
-pub const WINDOWS_MAX: usize = 32;
+/// another window" (the user's list of gaps, 2026-12-08); then 32; 128
+/// since many-windows-1. Each costs the server a slot, a mapping of its
+/// pixels, ~1.6 KiB (its held keys: 200 KiB for all) and a handle in the
+/// display's one wait - with its own 12 and the choosers' 4, 144 of the
+/// 256 a wait takes (abi::WAIT_HANDLES_MAX; display.rs checks the sum
+/// when it is built).
+pub const WINDOWS_MAX: usize = 128;
 /// The frame's border, all round, in pixels.
 pub const BORDER: u32 = 1;
 /// The title bar's height.
@@ -105,17 +108,225 @@ pub const KEEP_VISIBLE: u32 = 48;
 pub const CASCADE: (i32, i32) = (200, 150);
 pub const CASCADE_STEP: i32 = 32;
 
-/// The task bar's buttons (K40): at most this wide, this far apart.
+/// The task bar's buttons (K40): at most this wide, this far apart -
+/// as tall as the panel (ui-polish-1).
 pub const TASK_WIDTH: u32 = 180;
-pub const TASK_GAP: u32 = 8;
+pub const TASK_GAP: u32 = 4;
+/// The start button (ui-polish-1; K119's menu button): at the panel's
+/// left end, TheTaaJ's mark and name.
+pub const START_WIDTH: u32 = 136;
+/// The narrowest a task bar button gets (many-windows-1): its icon and a
+/// few letters of its title (ui-polish-1; 60 before the icons). With
+/// more windows than buttons this wide fit, the bar's last place shows
+/// "+N" - the windows that did not fit - instead.
+pub const TASK_MIN: u32 = 88;
 /// The panel's menu of programs to start (K119): its entries, under the
-/// system's name, each this big.
-pub const MENU_WIDTH: u32 = 200;
-pub const MENU_ENTRY_HEIGHT: u32 = 28;
-/// The most entries the menu has.
-pub const MENU_MAX: usize = 9;
+/// start button, each this big (ui-polish-1: an icon and a name).
+pub const MENU_WIDTH: u32 = 300;
+pub const MENU_ENTRY_HEIGHT: u32 = 32;
+/// The menu's search line, above its entries (ui-polish-1), and the room
+/// left under the last.
+pub const MENU_SEARCH: u32 = 44;
+pub const MENU_FOOT: u32 = 6;
+/// Where the menu's left edge is: under the start button.
+pub const MENU_X: i32 = 4;
+/// The most entries the menu shows (fewer on a screen too low for them;
+/// its search reaches the rest). Digits choose the first nine.
+pub const MENU_MAX: usize = 24;
+/// The list behind the task bar's "+N" (many-windows-2): each row this
+/// wide and high (the menu's size before ui-polish-1).
+pub const TASK_LIST_WIDTH: u32 = 200;
+pub const TASK_LIST_ROW: u32 = 28;
 /// The panel's clock (K119): at the band's right end, this wide.
 pub const CLOCK_WIDTH: u32 = 104;
+/// The panel's power indicator (K159), left of the clock, this wide:
+/// a battery drawn (look::BATTERY_WIDTH, 24, after a margin of 2), a
+/// gap of 6, the charge as the clock's text ("100%": 4 glyphs of 12 in
+/// the pixel face, less in TrueType's), a gap of 6 and a small label
+/// ("AC", "LOW": 3 of 6) - 104, and 2 to spare (power-watch-1).
+pub const POWER_WIDTH: u32 = 106;
+/// The panel's sticky keys indicator (K127, m8-small-1), left of the
+/// power indicator (or the clock): while sticky keys is on, a letter at
+/// the text scale for each group of modifiers latched (S, C, A, W - Shift,
+/// Control, Alt, Super), a bar under it when locked - four glyphs of 16.
+pub const LATCH_WIDTH: u32 = 64;
+/// The letters it shows, in `input::access::LATCH_NAMES`' order.
+pub const LATCH_LETTERS: [u8; 4] = *b"SCAW";
+
+/// The charge at and below which the indicator says LOW on the battery:
+/// power's own low level (abi::power::BATTERY_LOW, 10), where it tells
+/// at once rather than at the next step of 5.
+pub const POWER_LOW: u8 = 10;
+
+/// What the power service told (K159's `power.watch`), as the panel's
+/// indicator needs it: the batteries' charge, where the power comes
+/// from, and whether they charge. Lids, the button, suspend and thermal
+/// trips are not shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Power {
+    /// All the batteries together, in percent; None until told - and
+    /// on a machine with none it is never told, so a desktop PC's panel
+    /// stays as it was.
+    pub charge: Option<u8>,
+    /// Running on the battery (true) or the mains (false); None until
+    /// told.
+    pub on_battery: Option<bool>,
+    /// The batteries charge (power-watch-1, EVENT_CHARGING); None until
+    /// told - an older power service never tells it.
+    pub charging: Option<bool>,
+    /// The low battery's warning was given (power-watch-1): it is given
+    /// again only after the charge was above POWER_LOW, or the mains in.
+    warned: bool,
+}
+
+/// One power event, as the indicator reads it - display turns
+/// `abi::power`'s EVENT_SOURCE, EVENT_BATTERY and EVENT_CHARGING into
+/// these (gui does not depend on `abi`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerEvent {
+    /// The source: on the battery (true) or the mains.
+    Source(bool),
+    /// The charge, in percent (above 100 taken as 100).
+    Charge(u32),
+    /// Whether the batteries charge (power-watch-1).
+    Charging(bool),
+}
+
+/// Where the power comes from, as the indicator shows it (power-watch-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Supply {
+    /// Not told yet: the charge alone.
+    Unknown,
+    /// On the battery, discharging.
+    Battery,
+    /// On the mains, the batteries charging: a bolt in the battery.
+    Charging,
+    /// On the mains, not charging - full, or held below full by a charge
+    /// limit (or a power service too old to say).
+    Mains,
+}
+
+impl Power {
+    /// The state after `event`; whether anything shown changed.
+    pub fn apply(&mut self, event: PowerEvent) -> bool {
+        let before = *self;
+        match event {
+            PowerEvent::Source(on_battery) => self.on_battery = Some(on_battery),
+            PowerEvent::Charge(percent) => self.charge = Some(percent.min(100) as u8),
+            PowerEvent::Charging(charging) => self.charging = Some(charging),
+        }
+        *self != before
+    }
+
+    /// Whether the indicator is shown: once a charge is known.
+    pub fn shown(&self) -> bool {
+        self.charge.is_some()
+    }
+
+    /// Where the power comes from. Charging counts only on the mains: a
+    /// battery that says it charges while the source says battery is
+    /// shown discharging - the source is what the user acts on.
+    pub fn supply(&self) -> Supply {
+        match (self.on_battery, self.charging) {
+            (None, _) => Supply::Unknown,
+            (Some(true), _) => Supply::Battery,
+            (Some(false), Some(true)) => Supply::Charging,
+            (Some(false), _) => Supply::Mains,
+        }
+    }
+
+    /// Low: on the battery, at or below POWER_LOW.
+    pub fn low(&self) -> bool {
+        self.supply() == Supply::Battery && self.charge.is_some_and(|charge| charge <= POWER_LOW)
+    }
+
+    /// The indicator's text: the charge ("87%", up to 4 bytes, the
+    /// length with it) and a small label after it - LOW on the battery
+    /// at or below POWER_LOW, AC on the mains (charging or not: the
+    /// battery drawn has the bolt), nothing otherwise - the battery drawn
+    /// says the rest. None when not shown.
+    pub fn text(&self) -> Option<([u8; 4], usize, &'static [u8])> {
+        let charge = self.charge?;
+        let mut digits = [0u8; 4];
+        let mut n = 0;
+        if charge >= 100 {
+            digits[n] = b'1';
+            n += 1;
+        }
+        if charge >= 10 {
+            digits[n] = b'0' + (charge / 10 % 10);
+            n += 1;
+        }
+        digits[n] = b'0' + charge % 10;
+        digits[n + 1] = b'%';
+        let label: &'static [u8] = match self.supply() {
+            Supply::Battery if self.low() => b"LOW",
+            Supply::Charging | Supply::Mains => b"AC",
+            Supply::Battery | Supply::Unknown => b"",
+        };
+        Some((digits, n + 2, label))
+    }
+
+    /// How much of a battery `inner` pixels wide is filled: the charge's
+    /// share, to the nearest pixel - so that only 100% (and 98, 99 of
+    /// 18) looks full - but a pixel at least above 0%; 0 at 0% or before
+    /// a charge is told.
+    pub fn filled(&self, inner: u32) -> u32 {
+        let charge = u32::from(self.charge.unwrap_or(0));
+        ((charge * inner + 50) / 100).max(u32::from(charge > 0)).min(inner)
+    }
+
+    /// What power told forgotten, as when its watch closes - the charge,
+    /// the source, charging - but the low battery's warning kept, so a
+    /// power service started again does not warn of the same low
+    /// battery twice.
+    pub fn forget(&mut self) {
+        *self = Power { warned: self.warned, ..Power::default() };
+    }
+
+    /// The indicator in words, for the log and the screen reader:
+    /// "66%, on battery", "88%, charging", "100%, on mains", "42%".
+    pub fn describe(&self) -> Option<alloc::string::String> {
+        let charge = self.charge?;
+        Some(match self.supply() {
+            Supply::Unknown => alloc::format!("{charge}%"),
+            Supply::Battery => alloc::format!("{charge}%, on battery"),
+            Supply::Charging => alloc::format!("{charge}%, charging"),
+            Supply::Mains => alloc::format!("{charge}%, on mains"),
+        })
+    }
+
+    /// Whether the low battery's warning was given (and not re-armed):
+    /// what a display started again takes back (`restore_warned`), so
+    /// that it does not warn of the same low battery twice.
+    pub fn warned(&self) -> bool {
+        self.warned
+    }
+
+    /// The warning's state as a display before this one kept it.
+    pub fn restore_warned(&mut self, warned: bool) {
+        self.warned = warned;
+    }
+
+    /// The low battery's warning (power-watch-1), to show as a
+    /// notification: once when the charge is first at or below POWER_LOW
+    /// on the battery; again only after it has been above it, or the
+    /// mains were in (then unplugged with the battery still low: warned
+    /// again). Neither the charge nor the source known: nothing changes.
+    pub fn warning(&mut self) -> Option<alloc::string::String> {
+        if self.low() {
+            if core::mem::replace(&mut self.warned, true) {
+                return None;
+            }
+            return Some(alloc::format!("Battery low: {}% left. Plug in the charger.", self.charge.unwrap_or(0)));
+        }
+        let recovered = matches!(self.supply(), Supply::Charging | Supply::Mains) || self.charge.is_some_and(|charge| charge > POWER_LOW);
+        if recovered {
+            self.warned = false;
+        }
+        None
+    }
+}
 
 /// The grip (K40): a square this wide in the content's bottom-right
 /// corner, and the smallest content a window can be dragged to.
@@ -209,6 +420,10 @@ pub struct Window {
     /// the title bar and border stay solid, so that whose window it is
     /// is always plain.
     pub opacity: u8,
+    /// The window it is a dialog of (K233, k233-popup-1): kept just above
+    /// it, put away and carried to another desk with it, and given no
+    /// task bar button of its own.
+    pub parent: Option<Id>,
     title: [u8; TITLE_MAX],
     title_length: usize,
 }
@@ -475,6 +690,13 @@ fn covers(outer: &Rect, inner: &Rect) -> bool {
 }
 
 impl Damage {
+    /// Each of `rects` added (many-windows-2: an `Option<Rect>` too).
+    pub fn extend(&mut self, rects: impl IntoIterator<Item = Rect>) {
+        for rect in rects {
+            self.add(rect);
+        }
+    }
+
     pub fn add(&mut self, rect: Rect) {
         if rect.is_empty() || self.rects().iter().any(|had| covers(had, &rect)) {
             return;
@@ -567,6 +789,8 @@ pub struct Response {
     /// The panel's menu was opened or closed (K119), and which entry was
     /// chosen, if one was.
     pub menu: Option<bool>,
+    /// The list behind "+N" was opened or closed (many-windows-2).
+    pub task_list: Option<bool>,
     pub launch: Option<usize>,
 }
 
@@ -608,6 +832,25 @@ impl Refusal {
     }
 }
 
+/// The task bar laid out (many-windows-1): `ids[..shown]` have buttons,
+/// in the bar's order; `ids[shown..count]` do not, by number.
+#[derive(Clone, Copy)]
+struct TaskLayout {
+    ids: [Id; WINDOWS_MAX],
+    count: usize,
+    shown: usize,
+    bar: Rect,
+    width: u32,
+    gap: u32,
+}
+
+impl TaskLayout {
+    /// The bar's `n`th place.
+    fn button(&self, n: usize) -> Rect {
+        Rect::new(self.bar.x + (n as u32 * (self.width + self.gap)) as i32, self.bar.y, self.width, self.bar.height)
+    }
+}
+
 /// The screen's windows.
 pub struct Desktop {
     screen: Rect,
@@ -630,8 +873,19 @@ pub struct Desktop {
     /// is open.
     menu_entries: usize,
     menu_open: bool,
+    /// The list behind "+N" (many-windows-2): whether it is open, and
+    /// its chosen row (the server's keys move it; the manager's copy
+    /// keeps 0).
+    task_list: bool,
+    task_pick: usize,
     /// The current virtual desktop (K233).
     desk: u8,
+    /// Whether the panel has room for the power indicator (K159): the
+    /// task bar a POWER_WIDTH and a gap shorter.
+    power_shown: bool,
+    /// Whether it has room for the sticky keys indicator (K127,
+    /// m8-small-1): the task bar a LATCH_WIDTH and a gap shorter more.
+    latches_shown: bool,
 }
 
 impl Desktop {
@@ -650,7 +904,11 @@ impl Desktop {
             resizing: None,
             menu_entries: 0,
             menu_open: false,
+            task_list: false,
+            task_pick: 0,
             desk: 0,
+            power_shown: false,
+            latches_shown: false,
         }
     }
 
@@ -677,7 +935,12 @@ impl Desktop {
         });
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
-        Ok((id, self.insert(id, title, width, height, closable, x, y)))
+        // The list behind "+N" closes (many-windows-2): what it shows
+        // changes.
+        let dropped = self.drop_task_list();
+        let mut response = self.insert(id, title, width, height, closable, x, y);
+        response.damage.extend(dropped);
+        Ok((id, response))
     }
 
     /// Opens a window whose number is `id`, given by whoever numbers the
@@ -694,6 +957,19 @@ impl Desktop {
         // The numbers this side would give next stay past every one in use.
         self.next_id = next.max(id.checked_add(1).unwrap_or(1));
         opened.map(|(_, response)| response)
+    }
+
+    /// A number for a window this desktop does not hold (k233-popup-1: a
+    /// popup, which the display keeps apart) - from the same count as its
+    /// windows', so that no window ever gets it too.
+    pub fn reserve_id(&mut self) -> Id {
+        loop {
+            let id = self.next_id;
+            self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+            if id != 0 && self.index(id).is_none() {
+                return id;
+            }
+        }
     }
 
     /// Moves a window's frame to (x, y), kept where its title bar can be
@@ -715,6 +991,8 @@ impl Desktop {
     pub fn focus_on(&mut self, id: Id) -> Response {
         let mut response = Response::default();
         if self.index(id).is_some() {
+            // Which windows have buttons may change (many-windows-2).
+            response.damage.extend(self.drop_task_list());
             self.give_focus(id, &mut response);
         }
         response
@@ -733,6 +1011,7 @@ impl Desktop {
             away: false,
             motion: false,
             opacity: 255,
+            parent: None,
             title: [0; TITLE_MAX],
             title_length: 0,
         };
@@ -751,6 +1030,9 @@ impl Desktop {
     pub fn close(&mut self, id: Id) -> Response {
         let mut response = Response::default();
         let Some(index) = self.index(id) else { return response };
+        // The list behind "+N" closes (many-windows-2): it may have shown
+        // this window.
+        response.damage.extend(self.drop_task_list());
         let window = self.windows[index].expect("inside the count");
         self.windows.copy_within(index + 1..self.count, index);
         self.count -= 1;
@@ -797,7 +1079,7 @@ impl Desktop {
     /// end - as far as the task bar.
     pub fn menu_button(&self) -> Rect {
         let bar = self.task_bar();
-        Rect::new(TASK_GAP as i32, bar.y, (bar.x as u32).saturating_sub(2 * TASK_GAP), bar.height)
+        Rect::new(0, bar.y, START_WIDTH.min(self.screen.width), bar.height)
     }
 
     /// How many entries the menu has: the server's list (K119), at most
@@ -810,19 +1092,50 @@ impl Desktop {
         self.menu_open
     }
 
-    /// The menu's entries, when it is open: under its button, over every
-    /// window, one under the other.
-    pub fn menu(&self) -> impl Iterator<Item = (usize, Rect)> + '_ {
-        let button = self.menu_button();
-        let top = self.panel_foot() as i32;
-        let count = if self.menu_open { self.menu_entries } else { 0 };
-        (0..count).map(move |n| (n, Rect::new(button.x, top + (n as u32 * MENU_ENTRY_HEIGHT) as i32, MENU_WIDTH, MENU_ENTRY_HEIGHT)))
+    /// How many of the menu's entries it shows: all it has, MENU_MAX at
+    /// most, and only as many as fit under the panel.
+    pub fn menu_rows(&self) -> usize {
+        self.menu_entries.min(self.menu_room())
     }
 
-    /// Everything the open menu covers: its entries.
+    /// How many rows the menu has room for under the panel, MENU_MAX at
+    /// most, however many entries it has (desktop-basics-1): the power
+    /// group goes in the last of them (`apps::with_power`).
+    pub fn menu_room(&self) -> usize {
+        let room = self.screen.height.saturating_sub(self.panel_foot() + MENU_SEARCH + MENU_FOOT) / MENU_ENTRY_HEIGHT;
+        (room as usize).min(MENU_MAX)
+    }
+
+    /// The menu's width: MENU_WIDTH, or the screen's on a narrow one.
+    fn menu_width(&self) -> u32 {
+        MENU_WIDTH.min(self.screen.width.saturating_sub(2 * MENU_X as u32))
+    }
+
+    /// The menu's entries, when it is open: under its button and its
+    /// search line, over every window, one under the other.
+    pub fn menu(&self) -> impl Iterator<Item = (usize, Rect)> + '_ {
+        let top = (self.panel_foot() + MENU_SEARCH) as i32;
+        let count = if self.menu_open { self.menu_rows() } else { 0 };
+        let width = self.menu_width();
+        (0..count).map(move |n| (n, Rect::new(MENU_X, top + (n as u32 * MENU_ENTRY_HEIGHT) as i32, width, MENU_ENTRY_HEIGHT)))
+    }
+
+    /// The desk (ui-polish-1): the screen under the panel, where the
+    /// desktop's icons are.
+    pub fn desk_area(&self) -> Rect {
+        let foot = self.panel_foot();
+        Rect::new(0, foot as i32, self.screen.width, self.screen.height.saturating_sub(foot))
+    }
+
+    /// The menu's search line (ui-polish-1): above its entries.
+    pub fn menu_search(&self) -> Rect {
+        Rect::new(MENU_X, self.panel_foot() as i32, self.menu_width(), MENU_SEARCH)
+    }
+
+    /// Everything the open menu covers: its search line, its entries and
+    /// the room under them.
     pub fn menu_area(&self) -> Rect {
-        let button = self.menu_button();
-        Rect::new(button.x, self.panel_foot() as i32, MENU_WIDTH, self.menu_entries as u32 * MENU_ENTRY_HEIGHT)
+        Rect::new(MENU_X, self.panel_foot() as i32, self.menu_width(), MENU_SEARCH + self.menu_rows() as u32 * MENU_ENTRY_HEIGHT + MENU_FOOT)
     }
 
     /// Opens or closes the menu (K119): what the window manager decided,
@@ -882,39 +1195,249 @@ impl Desktop {
         ids.get(after % ids.len().max(1)).copied()
     }
 
-    /// The task bar (K40): in the band at the top of the screen, right of
-    /// the system's name.
+    /// The task bar (K40): the panel's height (ui-polish-1), right of the
+    /// start button.
     pub fn task_bar(&self) -> Rect {
         let band = crate::terminal::band_end(self.screen.height);
-        let x = self.screen.width * 3 / 10;
-        Rect::new(x as i32, (band / 4) as i32, self.screen.width.saturating_sub(x + 2 * TASK_GAP + CLOCK_WIDTH), band / 2)
+        let x = START_WIDTH + TASK_GAP;
+        let power = if self.power_shown { POWER_WIDTH + TASK_GAP } else { 0 };
+        let latches = if self.latches_shown { LATCH_WIDTH + TASK_GAP } else { 0 };
+        Rect::new(x as i32, 0, self.screen.width.saturating_sub(x + TASK_GAP + CLOCK_WIDTH + power + latches), band)
     }
 
-    /// The clock (K119): right of the task bar, at the band's right end.
+    /// The clock (K119): at the band's right end, right of the task bar
+    /// (and of the power indicator, when there is one).
     pub fn clock(&self) -> Rect {
         let bar = self.task_bar();
-        Rect::new(bar.x + (bar.width + TASK_GAP) as i32, bar.y, CLOCK_WIDTH, bar.height)
+        let power = if self.power_shown { POWER_WIDTH + TASK_GAP } else { 0 };
+        let latches = if self.latches_shown { LATCH_WIDTH + TASK_GAP } else { 0 };
+        Rect::new(bar.x + (bar.width + TASK_GAP + latches + power) as i32, bar.y, CLOCK_WIDTH, bar.height)
     }
 
-    /// The task bar's buttons: every window's, in the order they opened
-    /// (their numbers), as wide as TASK_WIDTH or as fit.
+    /// The power indicator (K159): between the task bar and the clock,
+    /// once `set_power_shown` gave it room; None otherwise.
+    pub fn power(&self) -> Option<Rect> {
+        let bar = self.task_bar();
+        let latches = if self.latches_shown { LATCH_WIDTH + TASK_GAP } else { 0 };
+        self.power_shown.then(|| Rect::new(bar.x + (bar.width + TASK_GAP + latches) as i32, bar.y, POWER_WIDTH, bar.height))
+    }
+
+    /// The sticky keys indicator (K127, m8-small-1): right of the task
+    /// bar, left of the power indicator and the clock, once
+    /// `set_latches_shown` gave it room; None otherwise.
+    pub fn latches(&self) -> Option<Rect> {
+        let bar = self.task_bar();
+        self.latches_shown.then(|| Rect::new(bar.x + (bar.width + TASK_GAP) as i32, bar.y, LATCH_WIDTH, bar.height))
+    }
+
+    /// Gives the sticky keys indicator room in the panel, or takes it
+    /// away: whether that changed (then the task bar, its buttons, the
+    /// power indicator and the clock have moved).
+    pub fn set_latches_shown(&mut self, shown: bool) -> bool {
+        let changed = self.latches_shown != shown;
+        self.latches_shown = shown;
+        changed
+    }
+
+    /// Gives the power indicator room in the panel, or takes it away:
+    /// whether that changed (then the task bar, its buttons and the clock
+    /// have moved, and the band is to be drawn again).
+    pub fn set_power_shown(&mut self, shown: bool) -> bool {
+        let changed = self.power_shown != shown;
+        self.power_shown = shown;
+        changed
+    }
+
+    /// The task bar's buttons: this desktop's windows', in the order they
+    /// opened (their numbers), as wide as TASK_WIDTH or as fit - and, when
+    /// even TASK_MIN-wide buttons would not all fit (many-windows-1), only
+    /// as many as do, the focused window's always among them.
     pub fn tasks(&self) -> impl Iterator<Item = (Id, Rect)> + '_ {
+        let layout = self.task_layout();
+        (0..layout.shown).map(move |n| (layout.ids[n], layout.button(n)))
+    }
+
+    /// The task bar's last place when not every window has a button
+    /// (many-windows-1): its rect, and how many windows have no button.
+    /// A press on it opens the list of them (many-windows-2).
+    pub fn task_overflow(&self) -> Option<(Rect, usize)> {
+        let layout = self.task_layout();
+        let hidden = layout.count - layout.shown;
+        (hidden > 0).then(|| (layout.button(layout.shown), hidden))
+    }
+
+    /// The windows with no button in the task bar (many-windows-1), by
+    /// number: none while every window has one.
+    pub fn task_hidden(&self) -> impl Iterator<Item = Id> + '_ {
+        let layout = self.task_layout();
+        (layout.shown..layout.count).map(move |n| layout.ids[n])
+    }
+
+    /// Whether the list behind "+N" is open (many-windows-2): opened by a
+    /// press on "+N", and only while some window has no button.
+    pub fn task_list_open(&self) -> bool {
+        self.task_list && self.task_overflow().is_some()
+    }
+
+    /// How many rows each of the list's columns has, how many columns,
+    /// and its top-left corner. The rows under the panel that fit, one
+    /// under the other; past them another column, to the left, as many as
+    /// the screen's width takes - no scrolling, so that the manager's copy
+    /// and the server's agree on where every row is without being told.
+    /// Rows past even that are reached by Alt+Tab.
+    fn task_list_shape(&self) -> (usize, usize, i32, i32) {
+        let Some((button, hidden)) = self.task_overflow().filter(|_| self.task_list) else { return (0, 0, 0, 0) };
+        let top = self.panel_foot();
+        let rows = ((self.screen.height.saturating_sub(top) / TASK_LIST_ROW) as usize).clamp(1, hidden);
+        let most = ((self.screen.width / TASK_LIST_WIDTH) as usize).max(1);
+        let columns = hidden.div_ceil(rows).min(most);
+        // Its right edge at "+N"'s, kept on the screen.
+        let right = (button.x + button.width as i32).max((columns as u32 * TASK_LIST_WIDTH) as i32);
+        let left = (right - (columns as u32 * TASK_LIST_WIDTH) as i32).max(0);
+        (rows, columns, left, top as i32)
+    }
+
+    /// The open list's rows (many-windows-2): each window with no button,
+    /// by number, and where its row is - down the first column, then the
+    /// next. Nothing while it is closed.
+    pub fn task_list(&self) -> impl Iterator<Item = (Id, Rect)> + '_ {
+        let (rows, columns, left, top) = self.task_list_shape();
+        self.task_hidden().take(rows * columns).enumerate().map(move |(n, id)| {
+            let (column, row) = (n / rows, n % rows);
+            (id, Rect::new(left + (column as u32 * TASK_LIST_WIDTH) as i32, top + (row as u32 * TASK_LIST_ROW) as i32, TASK_LIST_WIDTH, TASK_LIST_ROW))
+        })
+    }
+
+    /// Everything the open list covers (empty while it is closed).
+    pub fn task_list_area(&self) -> Rect {
+        let (rows, columns, left, top) = self.task_list_shape();
+        Rect::new(left, top, columns as u32 * TASK_LIST_WIDTH, rows as u32 * TASK_LIST_ROW)
+    }
+
+    /// Opens or closes the list behind "+N" (many-windows-2): what the
+    /// window manager decided. Opened, its first row is the chosen one.
+    /// Where it is to be drawn again.
+    pub fn set_task_list(&mut self, open: bool) -> Response {
+        let mut response = Response::default();
+        let open = open && self.task_overflow().is_some();
+        if open != self.task_list_open() {
+            response.damage.add(self.task_list_area());
+            self.task_list = open;
+            self.task_pick = 0;
+            response.damage.add(self.task_list_area());
+            if let Some((button, _)) = self.task_overflow() {
+                response.damage.add(button);
+            }
+            response.task_list = Some(open);
+        }
+        self.task_list = open;
+        response
+    }
+
+    /// The list closed because what it shows changed (a window opened or
+    /// closed, the desktop switched, the focus moved from outside):
+    /// where it was, to draw again. Done the same in the manager's copy
+    /// and the server's, so neither is told.
+    fn drop_task_list(&mut self) -> Option<Rect> {
+        let area = self.task_list_open().then(|| self.task_list_area());
+        self.task_list = false;
+        self.task_pick = 0;
+        area
+    }
+
+    /// The list's chosen row's window (the server's keys, many-windows-2):
+    /// the row kept inside the list as it is now.
+    pub fn task_list_chosen(&self) -> Option<Id> {
+        let count = self.task_list().count();
+        self.task_list().nth(self.task_pick.min(count.checked_sub(1)?)).map(|(id, _)| id)
+    }
+
+    /// Moves the chosen row by `by` (Up -1, Down 1; Left and Right a
+    /// column's rows), round. True if the list is open, to draw again.
+    pub fn task_list_step(&mut self, by: isize) -> bool {
+        let count = self.task_list().count();
+        if count == 0 {
+            return false;
+        }
+        let at = self.task_pick.min(count - 1) as isize;
+        self.task_pick = (at + by).rem_euclid(count as isize) as usize;
+        true
+    }
+
+    /// The list's rows per column: Left and Right step by it.
+    pub fn task_list_rows(&self) -> usize {
+        self.task_list_shape().0
+    }
+
+    /// A window chosen from the open list (many-windows-2) - a press on
+    /// its row, or Enter on it at the server: the list closed, and the
+    /// window brought forward as its button would - back if put away,
+    /// else raised, with the focus. Nothing if the list is closed or
+    /// does not show it (it changed under the choice).
+    pub fn task_list_pick(&mut self, id: Id) -> Response {
+        if !self.task_list().any(|(shown, _)| shown == id) {
+            return Response::default();
+        }
+        let closed = self.set_task_list(false);
+        let mut response = self.bring_forward(id);
+        response.damage.extend(closed.damage.rects().iter().copied());
+        response.task_list = closed.task_list;
+        response
+    }
+
+    /// Back if it was put away, else on top with the focus - never put
+    /// away, as a press on its button would a focused window on top.
+    fn bring_forward(&mut self, id: Id) -> Response {
+        if self.window(id).is_some_and(|window| window.minimised) {
+            return self.restore(id);
+        }
+        let mut response = Response::default();
+        self.raise(id, &mut response);
+        self.give_focus(id, &mut response);
+        response
+    }
+
+    /// Where the task bar's buttons go: this desktop's windows by number,
+    /// the ones with buttons first.
+    fn task_layout(&self) -> TaskLayout {
         let bar = self.task_bar();
         // This desktop's windows (K233).
         let mut ids = [0 as Id; WINDOWS_MAX];
-        let mut shown = 0;
-        for window in self.stack().filter(|window| !window.away) {
-            ids[shown] = window.id;
-            shown += 1;
+        let mut count = 0;
+        // Not dialogs (k233-popup-1): they come with their parent.
+        for window in self.stack().filter(|window| !window.away && window.parent.is_none()) {
+            ids[count] = window.id;
+            count += 1;
         }
-        ids[..shown].sort_unstable();
-        let count = shown as u32;
+        ids[..count].sort_unstable();
+        let n = count as u32;
         // The gaps narrow as the buttons grow many: 32 windows' gaps of
         // TASK_GAP would take most of the bar (248 of a 1024 screen's
         // ~600 pixels), leaving buttons a few pixels wide.
-        let gap = if count == 0 { TASK_GAP } else { TASK_GAP.min(bar.width / (4 * count)) };
-        let width = if count == 0 { 0 } else { TASK_WIDTH.min(bar.width.saturating_sub(gap * (count - 1)) / count) };
-        (0..shown).map(move |n| (ids[n], Rect::new(bar.x + (n as u32 * (width + gap)) as i32, bar.y, width, bar.height)))
+        let gap = if n == 0 { TASK_GAP } else { TASK_GAP.min(bar.width / (4 * n)) };
+        let width = if n == 0 { 0 } else { TASK_WIDTH.min(bar.width.saturating_sub(gap * (n - 1)) / n) };
+        if width >= TASK_MIN || n == 0 {
+            return TaskLayout { ids, count, shown: count, bar, width, gap };
+        }
+        // Too many (many-windows-1): places TASK_MIN wide or more, the
+        // last for "+N". At least that one, on a bar too narrow even for
+        // two.
+        let gap = TASK_GAP;
+        let places = ((bar.width + gap) / (TASK_MIN + gap)).max(1);
+        let width = bar.width.saturating_sub(gap * (places - 1)) / places;
+        let shown = places as usize - 1;
+        // The focused window keeps a button - in the last place before
+        // "+N", if it is not among the first; the one it replaces goes
+        // to the hidden ones, which stay in number order.
+        if let Some(at) = self.focus.and_then(|focus| ids[..count].iter().position(|&id| id == focus)) {
+            if shown > 0 && at >= shown {
+                ids[shown - 1..=at].rotate_right(1);
+            }
+        }
+        if shown < count {
+            ids[shown..count].sort_unstable();
+        }
+        TaskLayout { ids, count, shown, bar, width, gap }
     }
 
     /// A window's content is now `width` x `height` (K40): its program
@@ -938,6 +1461,9 @@ impl Desktop {
     /// none (the keys go on to it; nothing else could take them).
     pub fn minimise(&mut self, id: Id) -> Response {
         let mut response = Response::default();
+        // A dialog goes with the window it belongs to (k233-popup-1): it
+        // has no task bar button to come back by on its own.
+        let id = self.top_of(id);
         let Some(index) = self.index(id) else { return response };
         let window = self.windows[index].as_mut().expect("inside the count");
         if window.minimised {
@@ -948,10 +1474,18 @@ impl Desktop {
         response.damage.add(with_shadow(frame));
         response.damage.add(self.task_bar());
         response.minimised = Some(id);
+        // Its dialogs with it (k233-popup-1).
+        let dialogs = self.dialogs_of(id);
+        for &dialog in &dialogs {
+            if let Some(window) = self.index(dialog).and_then(|at| self.windows[at].as_mut()) {
+                window.minimised = true;
+                response.damage.add(window.outer());
+            }
+        }
         if self.drag.is_some_and(|drag| drag.id == id) {
             self.drag = None;
         }
-        if self.focus == Some(id) {
+        if self.focus.is_some_and(|focus| focus == id || dialogs.contains(&focus)) {
             if let Some(top) = self.top_shown() {
                 self.give_focus(top, &mut response);
             }
@@ -962,7 +1496,11 @@ impl Desktop {
     /// Brings a minimised window back (K40): on top, with the focus.
     pub fn restore(&mut self, id: Id) -> Response {
         let mut response = Response::default();
-        let Some(index) = self.index(id) else { return response };
+        // A dialog's family comes back whole (k233-popup-1's review): the
+        // window it belongs to and all its dialogs, this one on top with
+        // the focus.
+        let top = self.top_of(id);
+        let Some(index) = self.index(top) else { return response };
         let window = self.windows[index].as_mut().expect("inside the count");
         if !window.minimised {
             return response;
@@ -970,7 +1508,13 @@ impl Desktop {
         window.minimised = false;
         response.damage.add(window.outer());
         response.damage.add(self.task_bar());
-        response.restored = Some(id);
+        response.restored = Some(top);
+        for dialog in self.dialogs_of(top) {
+            if let Some(window) = self.index(dialog).and_then(|at| self.windows[at].as_mut()) {
+                window.minimised = false;
+                response.damage.add(window.outer());
+            }
+        }
         self.raise(id, &mut response);
         self.give_focus(id, &mut response);
         response
@@ -1128,7 +1672,7 @@ impl Desktop {
             // open over the windows, and not over its frame. (A button
             // held without a press here began outside any window: its
             // moves are nobody's, as before.)
-            if buttons == 0 && !self.menu_open {
+            if buttons == 0 && !self.menu_open && !self.task_list_open() {
                 if let Some((id, Part::Content)) = self.at(x, y) {
                     if let Some(window) = self.window(id).filter(|window| window.motion) {
                         response.hover = Some((id, x - window.content.x, y - window.content.y));
@@ -1137,10 +1681,25 @@ impl Desktop {
             }
             return response;
         }
+        // The list behind "+N" (many-windows-2): open, any press closes it
+        // - on a row, having brought that window forward. "+N" too: it
+        // opened it.
+        if self.task_list_open() {
+            let chosen = self.task_list().find(|(_, row)| row.contains(x, y)).map(|(id, _)| id);
+            return match chosen.filter(|_| pressed & LEFT != 0) {
+                Some(id) => self.task_list_pick(id),
+                None => self.set_task_list(false),
+            };
+        }
         // The menu (K119): open, any press closes it - on an entry,
-        // having chosen it. Its button opens it.
+        // having chosen it - but one on the rest of the menu (its search
+        // line, its foot: ui-polish-1), which does nothing. Its button
+        // opens it.
         if self.menu_open {
             let chosen = self.menu().find(|(_, entry)| entry.contains(x, y)).map(|(n, _)| n);
+            if chosen.is_none() && self.menu_area().contains(x, y) {
+                return response;
+            }
             response = self.set_menu(false);
             response.launch = chosen.filter(|_| pressed & LEFT != 0);
             return response;
@@ -1150,6 +1709,11 @@ impl Desktop {
         }
         // The task bar (K40), in the band, which no window covers (K125).
         if pressed & LEFT != 0 && self.at(x, y).is_none() {
+            // "+N" (many-windows-1): opens the list of the windows with
+            // no button (many-windows-2).
+            if self.task_overflow().is_some_and(|(button, _)| button.contains(x, y)) {
+                return self.set_task_list(true);
+            }
             let task = self.tasks().find(|(_, button)| button.contains(x, y)).map(|(id, _)| id);
             if let Some(id) = task {
                 let window = *self.window(id).expect("a task is a window");
@@ -1288,6 +1852,8 @@ impl Desktop {
             return response;
         }
         self.desk = to;
+        // Nor the list behind "+N" (many-windows-2).
+        response.damage.extend(self.drop_task_list());
         // A drag or a grab does not cross desktops.
         self.drag = None;
         self.grab = None;
@@ -1314,7 +1880,12 @@ impl Desktop {
     pub fn send_to_desk(&mut self, id: Id, to: u8) -> Response {
         let mut response = Response::default();
         let current = self.desk;
+        // A dialog goes with its whole family (k233-popup-1's review).
+        let id = self.top_of(id);
         let Some(index) = self.index(id) else { return response };
+        // The list behind "+N" closes (many-windows-2): this desktop's
+        // windows change.
+        response.damage.extend(self.drop_task_list());
         let window = self.windows[index].as_mut().expect("inside the count");
         if to >= DESKS || window.desk == to {
             return response;
@@ -1324,10 +1895,19 @@ impl Desktop {
         let frame = window.frame();
         response.damage.add(with_shadow(frame));
         response.damage.add(self.task_bar());
+        // Its dialogs with it (k233-popup-1).
+        let dialogs = self.dialogs_of(id);
+        for &dialog in &dialogs {
+            if let Some(window) = self.index(dialog).and_then(|at| self.windows[at].as_mut()) {
+                window.desk = to;
+                window.away = to != current;
+                response.damage.add(window.outer());
+            }
+        }
         if self.drag.is_some_and(|drag| drag.id == id) {
             self.drag = None;
         }
-        if self.focus == Some(id) && to != current {
+        if self.focus.is_some_and(|focus| focus == id || dialogs.contains(&focus)) && to != current {
             match self.top_shown() {
                 Some(top) => self.give_focus(top, &mut response),
                 None => response.blurred = self.focus.take(),
@@ -1343,6 +1923,89 @@ impl Desktop {
     /// Puts a window on top: all of it is drawn again (what covered it
     /// is now under it).
     fn raise(&mut self, id: Id, response: &mut Response) {
+        // A family together (k233-popup-1): the window its dialogs
+        // belong to, its other dialogs in their order, then this one and
+        // its own dialogs above them - so a dialog is never under its
+        // parent, and the manager's copy, told to raise whatever ended on
+        // top, comes to the same order.
+        let top = self.top_of(id);
+        self.raise_one(top, response);
+        for dialog in self.dialogs_of(top) {
+            if dialog != id && !self.descends(dialog, id) {
+                self.raise_one(dialog, response);
+            }
+        }
+        if id != top {
+            self.raise_one(id, response);
+        }
+        for dialog in self.dialogs_of(id) {
+            self.raise_one(dialog, response);
+        }
+    }
+
+    /// The dialogs of `id`, and theirs, bottom first (k233-popup-1).
+    fn dialogs_of(&self, id: Id) -> alloc::vec::Vec<Id> {
+        self.stack().filter(|window| window.id != id && self.descends(window.id, id)).map(|window| window.id).collect()
+    }
+
+    /// Whether `id` is a dialog of `ancestor`, or of one of its dialogs.
+    fn descends(&self, id: Id, ancestor: Id) -> bool {
+        let mut at = id;
+        for _ in 0..=crate::popup::DEPTH_MAX {
+            match self.window(at).and_then(|window| window.parent) {
+                Some(parent) if parent == ancestor => return true,
+                Some(parent) => at = parent,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// The window `id` is a dialog of, at the bottom of its parents -
+    /// itself if it is none's (k233-popup-1).
+    pub fn top_of(&self, id: Id) -> Id {
+        let mut at = id;
+        for _ in 0..=crate::popup::DEPTH_MAX {
+            match self.window(at).and_then(|window| window.parent) {
+                Some(parent) => at = parent,
+                None => break,
+            }
+        }
+        at
+    }
+
+    /// Makes `id` a dialog of `parent` (k233-popup-1) - its place in the
+    /// stack as it was: `bring_to_top(id)` brings the family up. False - nothing changed - if either is not a window, it would be
+    /// its own, or the dialogs would nest past `popup::DEPTH_MAX`.
+    pub fn set_parent(&mut self, id: Id, parent: Id) -> bool {
+        if id == parent || self.index(parent).is_none() || self.descends(parent, id) {
+            return false;
+        }
+        let mut depth = 1;
+        let mut at = parent;
+        while let Some(up) = self.window(at).and_then(|window| window.parent) {
+            depth += 1;
+            at = up;
+            if depth > crate::popup::DEPTH_MAX {
+                return false;
+            }
+        }
+        let Some(index) = self.index(id) else { return false };
+        if let Some(window) = self.windows[index].as_mut() {
+            window.parent = Some(parent);
+        }
+        true
+    }
+
+    /// Whether window `id` may take a new dialog (k233-popup-1's review):
+    /// shown on this desk - not minimised, not away - so the dialog is
+    /// never born apart from its family.
+    pub fn may_take_dialog(&self, id: Id) -> bool {
+        self.window(id).is_some_and(|window| !window.hidden())
+    }
+
+    /// Puts one window on top.
+    fn raise_one(&mut self, id: Id, response: &mut Response) {
         let Some(index) = self.index(id) else { return };
         if index + 1 == self.count {
             return;
@@ -1412,17 +2075,316 @@ mod tests {
         (d, terminal, counter)
     }
 
+    /// k233-popup-1: a dialog of counter's - opened on top, then kept
+    /// just above counter however counter comes forward; no task bar
+    /// button of its own; put away, brought back and carried to another
+    /// desk with it.
+    #[test]
+    fn a_dialog_stays_above_its_parent_and_goes_where_it_goes() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        let (dialog, _) = d.open(b"dialog", 100, 50, true, Some((300, 300))).unwrap();
+        assert!(d.set_parent(dialog, counter));
+        assert_eq!(d.window(dialog).unwrap().parent, Some(counter));
+        let order = |d: &Desktop| d.stack().map(|w| w.id).collect::<alloc::vec::Vec<_>>();
+        assert_eq!(order(&d), [terminal, counter, dialog]);
+        // The terminal clicked: on top; then counter's button: counter
+        // and its dialog over it.
+        d.focus_on(terminal);
+        d.bring_to_top(terminal);
+        assert_eq!(order(&d), [counter, dialog, terminal]);
+        d.bring_to_top(counter);
+        assert_eq!(order(&d), [terminal, counter, dialog]);
+        // Two buttons, none the dialog's.
+        assert_eq!(d.tasks().map(|(id, _)| id).collect::<alloc::vec::Vec<_>>(), [terminal, counter]);
+        // Put away with counter - asked of the dialog too, it is counter
+        // that goes (it has no button to come back by).
+        d.focus_on(dialog);
+        let put = d.minimise(dialog);
+        assert_eq!(put.minimised, Some(counter));
+        assert!(d.window(counter).unwrap().minimised && d.window(dialog).unwrap().minimised);
+        assert_eq!(d.focus(), Some(terminal), "the focus left the dialog put away");
+        assert_eq!(put.focus, Some((Some(dialog), terminal)));
+        let back = d.restore(counter);
+        assert!(!d.window(dialog).unwrap().minimised);
+        assert_eq!(back.restored, Some(counter));
+        assert_eq!(order(&d), [terminal, counter, dialog]);
+        // To desk 2 with counter.
+        d.focus_on(dialog);
+        let sent = d.send_to_desk(counter, 1);
+        assert_eq!((d.window(dialog).unwrap().desk, d.window(dialog).unwrap().away), (1, true));
+        assert_eq!(sent.focus, Some((Some(dialog), terminal)));
+        // Two dialogs: the lower one brought forward goes over its
+        // sister, the family over the terminal.
+        d.send_to_desk(counter, 0);
+        let (second, _) = d.open(b"second", 100, 50, true, Some((320, 320))).unwrap();
+        assert!(d.set_parent(second, counter));
+        d.bring_to_top(terminal);
+        assert_eq!(order(&d), [counter, dialog, second, terminal]);
+        d.bring_to_top(dialog);
+        assert_eq!(order(&d), [terminal, counter, second, dialog]);
+        // Closed: counter's going leaves the dialog a window as any
+        // other (the display ends it).
+        d.close(counter);
+        assert!(d.window(dialog).is_some());
+    }
+
+    /// k233-popup-1's review: asked of a dialog, restore and the move to
+    /// another desk take its whole family (Alt+Tab lands on the dialog).
+    #[test]
+    fn a_dialog_restored_or_sent_away_takes_its_family() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        let (dialog, _) = d.open(b"dialog", 100, 50, true, Some((300, 300))).unwrap();
+        assert!(d.set_parent(dialog, counter));
+        let order = |d: &Desktop| d.stack().map(|w| w.id).collect::<alloc::vec::Vec<_>>();
+        d.minimise(counter);
+        let back = d.restore(dialog);
+        assert_eq!(back.restored, Some(counter));
+        assert!(!d.window(counter).unwrap().minimised && !d.window(dialog).unwrap().minimised);
+        assert_eq!(order(&d), [terminal, counter, dialog]);
+        assert_eq!(d.focus(), Some(dialog));
+        d.send_to_desk(dialog, 1);
+        for id in [counter, dialog] {
+            let window = d.window(id).unwrap();
+            assert_eq!((window.desk, window.away), (1, true), "window {id}");
+        }
+        assert_eq!(d.focus(), Some(terminal));
+    }
+
+    /// k233-popup-1's review: a dialog is never born to a window put
+    /// away or on another desk.
+    #[test]
+    fn only_a_shown_window_takes_a_new_dialog() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        assert!(d.may_take_dialog(counter) && d.may_take_dialog(terminal));
+        assert!(!d.may_take_dialog(99));
+        d.minimise(counter);
+        assert!(!d.may_take_dialog(counter));
+        d.restore(counter);
+        assert!(d.may_take_dialog(counter));
+        d.send_to_desk(counter, 2);
+        assert!(!d.may_take_dialog(counter));
+    }
+
+    #[test]
+    fn a_dialog_cannot_be_its_own_or_nest_too_deep() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        assert!(!d.set_parent(counter, counter));
+        assert!(!d.set_parent(counter, 99));
+        assert!(!d.set_parent(99, counter));
+        assert!(d.set_parent(counter, terminal));
+        assert!(!d.set_parent(terminal, counter), "round");
+        assert_eq!(d.top_of(counter), terminal);
+        let mut parent = counter;
+        for n in 2..=crate::popup::DEPTH_MAX {
+            let (dialog, _) = d.open(b"d", 50, 50, true, None).unwrap();
+            assert!(d.set_parent(dialog, parent), "depth {n}");
+            parent = dialog;
+        }
+        let (deep, _) = d.open(b"d", 50, 50, true, None).unwrap();
+        assert!(!d.set_parent(deep, parent), "past DEPTH_MAX");
+        assert_eq!(d.top_of(parent), terminal);
+    }
+
+    /// K159: the power indicator - its text from what the power service
+    /// tells, and its place: between the task bar and the clock, the
+    /// clock where it was, the task bar shorter; and gone again.
+    #[test]
+    fn the_power_indicator_shows_the_charge_and_source_left_of_the_clock() {
+        let text = |p: &Power| p.text().map(|(digits, n, label)| (String::from_utf8(digits[..n].to_vec()).unwrap(), label));
+        let mut p = Power::default();
+        assert!(!p.shown() && p.text().is_none(), "shown before a charge was told");
+        // The source alone (power tells it first): still nothing to show.
+        assert!(p.apply(PowerEvent::Source(false)));
+        assert!(!p.shown());
+        assert!(p.apply(PowerEvent::Charge(87)));
+        assert_eq!(text(&p), Some((String::from("87%"), &b"AC"[..])));
+        assert!(!p.apply(PowerEvent::Charge(87)), "the same charge again is no change");
+        assert!(p.apply(PowerEvent::Source(true)));
+        assert_eq!(text(&p), Some((String::from("87%"), &b""[..])), "on the battery: the battery drawn says it");
+        // At power's low level on the battery: LOW; on the mains: AC.
+        p.apply(PowerEvent::Charge(u32::from(POWER_LOW)));
+        assert_eq!(text(&p), Some((String::from("10%"), &b"LOW"[..])));
+        p.apply(PowerEvent::Charge(5));
+        assert_eq!(text(&p), Some((String::from("5%"), &b"LOW"[..])));
+        p.apply(PowerEvent::Source(false));
+        assert_eq!(text(&p), Some((String::from("5%"), &b"AC"[..])));
+        p.apply(PowerEvent::Charge(11));
+        p.apply(PowerEvent::Source(true));
+        assert_eq!(text(&p), Some((String::from("11%"), &b""[..])));
+        // Full, and past full (a battery that says 101): 100%.
+        p.apply(PowerEvent::Charge(100));
+        assert_eq!(text(&p).unwrap().0, "100%");
+        p.apply(PowerEvent::Charge(250));
+        assert_eq!(text(&p).unwrap().0, "100%");
+        p.apply(PowerEvent::Charge(0));
+        assert_eq!(text(&p).unwrap().0, "0%");
+        // A charge before any source: no label.
+        let mut q = Power::default();
+        q.apply(PowerEvent::Charge(42));
+        assert_eq!(text(&q), Some((String::from("42%"), &b""[..])));
+
+        // The place: the clock stays at the band's right end.
+        let mut d = Desktop::new(1024, 768);
+        let (bar, clock) = (d.task_bar(), d.clock());
+        assert!(d.set_power_shown(true));
+        assert!(!d.set_power_shown(true), "shown twice is no change");
+        let power = d.power().expect("no room for the indicator");
+        assert_eq!(d.clock(), clock, "the clock moved");
+        assert_eq!(d.task_bar().width, bar.width - POWER_WIDTH - TASK_GAP, "the task bar did not make room");
+        assert_eq!(power, Rect::new(bar.x + (bar.width - POWER_WIDTH) as i32, bar.y, POWER_WIDTH, bar.height));
+        // Between the two, a gap each side, no overlap.
+        let bar = d.task_bar();
+        assert_eq!(power.x, bar.x + (bar.width + TASK_GAP) as i32);
+        assert_eq!(d.clock().x, power.x + (POWER_WIDTH + TASK_GAP) as i32);
+        assert!(d.set_power_shown(false));
+        assert_eq!((d.task_bar(), d.clock(), d.power()), (Rect::new(140, 0, 776, 40), clock, None), "not as before once hidden");
+    }
+
+    /// power-watch-1: charging, on the mains, on the battery - from the
+    /// source and EVENT_CHARGING together; how much of the battery drawn
+    /// is filled; the words said and logged.
+    #[test]
+    fn the_power_indicator_tells_charging_from_the_mains_and_the_battery() {
+        let mut p = Power::default();
+        assert_eq!(p.supply(), Supply::Unknown);
+        assert!(p.apply(PowerEvent::Charging(true)));
+        assert_eq!(p.supply(), Supply::Unknown, "charging, but no source told");
+        p.apply(PowerEvent::Source(false));
+        assert_eq!(p.supply(), Supply::Charging);
+        assert!(!p.apply(PowerEvent::Charging(true)), "told again: no change");
+        assert!(p.apply(PowerEvent::Charging(false)));
+        assert_eq!(p.supply(), Supply::Mains, "full, or held at a limit");
+        p.apply(PowerEvent::Charging(true));
+        p.apply(PowerEvent::Source(true));
+        assert_eq!(p.supply(), Supply::Battery, "the source wins over a stale charging");
+        let mut q = Power::default();
+        q.apply(PowerEvent::Source(false));
+        q.apply(PowerEvent::Charge(60));
+        assert_eq!(q.supply(), Supply::Mains, "a power service that never tells charging: on mains");
+        assert_eq!(q.text().unwrap().2, b"AC");
+        q.apply(PowerEvent::Charging(true));
+        assert_eq!(q.text().unwrap().2, b"AC", "charging is the bolt, the label stays AC");
+        assert_eq!(q.describe().as_deref(), Some("60%, charging"));
+        q.apply(PowerEvent::Charging(false));
+        assert_eq!(q.describe().as_deref(), Some("60%, on mains"));
+        q.apply(PowerEvent::Source(true));
+        assert_eq!(q.describe().as_deref(), Some("60%, on battery"));
+        assert_eq!(Power::default().describe(), None);
+        let mut r = Power::default();
+        r.apply(PowerEvent::Charge(42));
+        assert_eq!(r.describe().as_deref(), Some("42%"));
+
+        // The fill, of an inside 18 pixels wide.
+        let at = |charge: u32| {
+            let mut p = Power::default();
+            p.apply(PowerEvent::Charge(charge));
+            p.filled(18)
+        };
+        assert_eq!(Power::default().filled(18), 0, "no charge told: empty");
+        assert_eq!((at(0), at(1), at(5), at(50), at(94), at(95), at(97), at(98), at(100), at(250)), (0, 1, 1, 9, 17, 17, 17, 18, 18, 18));
+    }
+
+    /// power-watch-1: the low battery warned of once - at POWER_LOW on
+    /// the battery, not above it, not on the mains; again only after it
+    /// was above, or plugged in.
+    #[test]
+    fn the_low_battery_is_warned_of_once() {
+        let mut p = Power::default();
+        p.apply(PowerEvent::Charge(9));
+        assert_eq!(p.warning(), None, "no source told: not known to be on the battery");
+        p.apply(PowerEvent::Source(false));
+        assert_eq!(p.warning(), None, "on the mains: no warning");
+        p.apply(PowerEvent::Source(true));
+        assert_eq!(p.warning().as_deref(), Some("Battery low: 9% left. Plug in the charger."));
+        assert_eq!(p.warning(), None, "once");
+        p.apply(PowerEvent::Charge(5));
+        assert_eq!(p.warning(), None, "lower still: still once");
+        assert!(p.low());
+        // Plugged in, then out again while low: warned again.
+        p.apply(PowerEvent::Source(false));
+        assert!(!p.low());
+        assert_eq!(p.warning(), None);
+        p.apply(PowerEvent::Source(true));
+        assert_eq!(p.warning().as_deref(), Some("Battery low: 5% left. Plug in the charger."));
+        // Above the level (charged elsewhere, a new battery), then down.
+        p.apply(PowerEvent::Charge(11));
+        assert!(!p.low());
+        assert_eq!(p.warning(), None);
+        p.apply(PowerEvent::Charge(u32::from(POWER_LOW)));
+        assert!(p.low(), "at the level is low");
+        assert!(p.warning().is_some(), "after being above: warned again");
+        // A display started again with the warning kept: not warned
+        // twice; with none kept: warned.
+        let mut kept = Power::default();
+        kept.restore_warned(p.warned());
+        kept.apply(PowerEvent::Source(true));
+        kept.apply(PowerEvent::Charge(9));
+        assert_eq!(kept.warning(), None, "warned again after a restart");
+        let mut fresh = Power::default();
+        fresh.restore_warned(false);
+        fresh.apply(PowerEvent::Source(true));
+        fresh.apply(PowerEvent::Charge(9));
+        assert!(fresh.warning().is_some());
+        // Forgotten (power's watch closed) and told again: the warning
+        // is kept, not given twice for the same low battery.
+        p.forget();
+        assert_eq!((p.charge, p.on_battery, p.charging), (None, None, None));
+        p.apply(PowerEvent::Source(true));
+        p.apply(PowerEvent::Charge(9));
+        assert_eq!(p.warning(), None, "power started again: not warned twice");
+        // A first charge already low, on the battery: warned at once.
+        let mut q = Power::default();
+        q.apply(PowerEvent::Source(true));
+        q.apply(PowerEvent::Charge(3));
+        assert!(q.warning().is_some());
+        // Just above: never.
+        let mut r = Power::default();
+        r.apply(PowerEvent::Source(true));
+        r.apply(PowerEvent::Charge(u32::from(POWER_LOW) + 1));
+        assert_eq!(r.warning(), None);
+    }
+
+    #[test]
+    fn the_sticky_keys_indicator_has_room_beside_the_power_indicator() {
+        // m8-small-1: task bar, latches, power, clock - a gap between
+        // each, the clock where it always is, nothing overlapping; and
+        // all as before once it is taken away.
+        let mut d = Desktop::new(1024, 768);
+        let (bar, clock) = (d.task_bar(), d.clock());
+        assert_eq!(d.latches(), None);
+        assert!(d.set_latches_shown(true));
+        assert!(!d.set_latches_shown(true), "shown twice is no change");
+        let latches = d.latches().expect("no room for the indicator");
+        assert_eq!(d.clock(), clock, "the clock moved");
+        assert_eq!(d.task_bar().width, bar.width - LATCH_WIDTH - TASK_GAP);
+        assert_eq!(latches, Rect::new(bar.x + (bar.width - LATCH_WIDTH) as i32, bar.y, LATCH_WIDTH, bar.height));
+        assert!(d.set_power_shown(true));
+        let (bar, latches, power) = (d.task_bar(), d.latches().unwrap(), d.power().unwrap());
+        assert_eq!(bar.width, 776 - LATCH_WIDTH - POWER_WIDTH - 2 * TASK_GAP);
+        assert_eq!(latches.x, bar.x + (bar.width + TASK_GAP) as i32);
+        assert_eq!(power.x, latches.x + (LATCH_WIDTH + TASK_GAP) as i32);
+        assert_eq!(d.clock().x, power.x + (POWER_WIDTH + TASK_GAP) as i32);
+        assert_eq!(d.clock(), clock);
+        assert!(d.set_latches_shown(false));
+        assert_eq!(d.latches(), None);
+        assert_eq!(d.power().unwrap().x, d.task_bar().x + (d.task_bar().width + TASK_GAP) as i32, "the power indicator back by the task bar");
+        assert!(d.set_power_shown(false));
+        assert_eq!((d.task_bar(), d.clock()), (Rect::new(140, 0, 776, 40), clock));
+    }
+
     #[test]
     fn the_task_bar_has_a_button_for_every_window_in_their_order() {
         let (d, terminal, counter) = terminal_and_counter();
-        // The band ends at 64: the bar from 16, 32 high, from x 307 - to
-        // the clock's left (K119), which ends 8 from the screen's edge.
-        assert_eq!(d.task_bar(), Rect::new(307, 16, 597, 32));
-        assert_eq!(d.clock(), Rect::new(912, 16, CLOCK_WIDTH, 32));
-        assert_eq!(d.menu_button(), Rect::new(8, 16, 291, 32));
-        assert_eq!(d.panel_foot(), 48);
+        // The panel (ui-polish-1): 40 rows, the start button at its left
+        // end, the bar its height right of it - to the clock's left
+        // (K119), which ends at the screen's edge.
+        assert_eq!(d.task_bar(), Rect::new(140, 0, 776, 40));
+        assert_eq!(d.clock(), Rect::new(920, 0, CLOCK_WIDTH, 40));
+        assert_eq!(d.power(), None, "a power indicator without a battery");
+        assert_eq!(d.menu_button(), Rect::new(0, 0, START_WIDTH, 40));
+        assert_eq!(d.panel_foot(), 40);
         let tasks: Vec<(Id, Rect)> = d.tasks().collect();
-        assert_eq!(tasks, vec![(terminal, Rect::new(307, 16, 180, 32)), (counter, Rect::new(495, 16, 180, 32))]);
+        assert_eq!(tasks, vec![(terminal, Rect::new(140, 0, 180, 40)), (counter, Rect::new(324, 0, 180, 40))]);
     }
 
     #[test]
@@ -1483,6 +2445,32 @@ mod tests {
         // Turned off: nothing.
         d.set_motion(hover, false);
         assert_eq!(d.pointer(content.x + 6, content.y + 2, 0).hover, None);
+    }
+
+    #[test]
+    fn the_menu_shows_the_rows_its_screen_holds_under_its_search_line() {
+        // 1024x768: 768 - 40 (panel) - 44 (search) - 6 = 678, 21 rows of
+        // 32 - fewer than MENU_MAX.
+        let mut d = Desktop::new(1024, 768);
+        d.set_menu_entries(MENU_MAX);
+        assert_eq!(d.menu_rows(), 21);
+        // 1920x1080: room for 31, MENU_MAX shown.
+        let mut big = Desktop::new(1920, 1080);
+        big.set_menu_entries(MENU_MAX + 5);
+        assert_eq!(big.menu_rows(), MENU_MAX);
+        // 320x240: the panel a twelfth, 20; 240 - 20 - 44 - 6 = 170, five
+        // whole rows - not six, as it would be without the search line.
+        let mut small = Desktop::new(320, 240);
+        small.set_menu_entries(MENU_MAX);
+        assert_eq!(small.menu_rows(), 5);
+        assert!(small.menu_area().y as u32 + small.menu_area().height <= 240);
+        // The room, whatever the entries (desktop-basics-1): where the
+        // power group goes.
+        small.set_menu_entries(2);
+        assert_eq!((small.menu_rows(), small.menu_room()), (2, 5));
+        assert_eq!(Desktop::new(1024, 768).menu_room(), 21);
+        assert_eq!(big.menu_room(), MENU_MAX);
+        assert_eq!(Desktop::new(320, 60).menu_room(), 0);
     }
 
     #[test]
@@ -1570,20 +2558,266 @@ mod tests {
 
     #[test]
     fn many_windows_share_the_task_bar() {
+        // As many as get TASK_MIN-wide buttons: all of them, the gaps
+        // narrowed, not the buttons to nothing (1024-pixel screen, a
+        // 597-pixel bar: eight at 67 and gaps of 8).
         let mut d = desktop();
-        for n in 0..WINDOWS_MAX {
+        for n in 0..8 {
             d.open(b"w", 50, 50, true, Some((10 * n as i32, 100))).unwrap();
         }
         let tasks: Vec<Rect> = d.tasks().map(|(_, rect)| rect).collect();
-        assert_eq!(tasks.len(), WINDOWS_MAX);
+        assert_eq!(tasks.len(), 8);
         let bar = d.task_bar();
-        assert!(tasks.iter().all(|rect| rect.width < TASK_WIDTH && rect.x + rect.width as i32 <= bar.x + bar.width as i32));
-        // Wide enough to press, and apart: the gaps narrowed, not the
-        // buttons to nothing (32 windows on a 1024-pixel screen).
-        assert!(tasks.iter().all(|rect| rect.width >= 10), "{tasks:?}");
+        assert!(tasks.iter().all(|rect| rect.width >= TASK_MIN && rect.width < TASK_WIDTH && rect.x + rect.width as i32 <= bar.x + bar.width as i32), "{tasks:?}");
         assert!(tasks.windows(2).all(|pair| pair[0].x + pair[0].width as i32 <= pair[1].x));
+        assert_eq!(d.task_overflow(), None);
+        assert_eq!(d.task_hidden().count(), 0);
+    }
+
+    #[test]
+    fn windows_beyond_the_bar_go_behind_plus_n() {
+        // Every window there may be: seven buttons, then "+121".
+        let mut d = desktop();
+        let mut ids = Vec::new();
+        for n in 0..WINDOWS_MAX {
+            ids.push(d.open(b"w", 50, 50, true, Some((n as i32 % 500, 100))).unwrap().0);
+        }
+        let bar = d.task_bar();
+        let tasks: Vec<(Id, Rect)> = d.tasks().collect();
+        let (button, hidden) = d.task_overflow().expect("too many for the bar");
+        assert_eq!(tasks.len() + hidden, WINDOWS_MAX);
+        assert_eq!(tasks.len(), 7);
+        let rects: Vec<Rect> = tasks.iter().map(|&(_, rect)| rect).chain([button]).collect();
+        assert!(rects.iter().all(|rect| rect.width >= TASK_MIN && rect.x >= bar.x && rect.x + rect.width as i32 <= bar.x + bar.width as i32), "{rects:?}");
+        assert!(rects.windows(2).all(|pair| pair[0].x + pair[0].width as i32 <= pair[1].x));
+        // The first six by number, then the focused one - the last
+        // opened; the rest by number behind "+N".
+        let focus = d.focus().unwrap();
+        assert_eq!(focus, *ids.last().unwrap());
+        let shown: Vec<Id> = tasks.iter().map(|&(id, _)| id).collect();
+        assert_eq!(&shown[..6], &ids[..6]);
+        assert_eq!(shown[6], focus);
+        let behind: Vec<Id> = d.task_hidden().collect();
+        assert_eq!(behind, ids[6..WINDOWS_MAX - 1]);
         // And one more is refused.
-        assert_eq!(d.open(b"w", 50, 50, true, None).map(|(id, _)| id), Err(Refusal::Full));
+        assert_eq!(d.open(b"none", 50, 50, true, None).err(), Some(Refusal::Full));
+    }
+
+    /// Twelve windows on the test screen: seven buttons (the twelfth
+    /// focused, in the last place before "+N"), "+5".
+    fn twelve() -> (Desktop, Vec<Id>) {
+        let mut d = desktop();
+        let mut ids = Vec::new();
+        for _ in 0..12 {
+            ids.push(d.open(b"w", 50, 50, true, Some((300, 300))).unwrap().0);
+        }
+        (d, ids)
+    }
+
+    fn press(d: &mut Desktop, rect: Rect) -> Response {
+        let r = d.pointer(rect.x + 5, rect.y + 5, LEFT);
+        d.pointer(rect.x + 5, rect.y + 5, 0);
+        r
+    }
+
+    #[test]
+    fn plus_n_opens_the_list_of_the_windows_with_no_button() {
+        let (mut d, ids) = twelve();
+        assert_eq!(d.task_hidden().collect::<Vec<_>>(), ids[6..11]);
+        assert!(!d.task_list_open());
+        assert_eq!(d.task_list().count(), 0);
+        assert!(d.task_list_area().is_empty());
+        let (button, _) = d.task_overflow().unwrap();
+        let r = press(&mut d, button);
+        assert_eq!(r.task_list, Some(true));
+        assert!(d.task_list_open());
+        // Its rows: the hidden windows by number, one under the other
+        // under the panel, its right edge at "+N"'s - all of it drawn.
+        let rows: Vec<(Id, Rect)> = d.task_list().collect();
+        assert_eq!(rows.iter().map(|&(id, _)| id).collect::<Vec<_>>(), ids[6..11]);
+        let area = d.task_list_area();
+        assert_eq!(area.x + area.width as i32, button.x + button.width as i32);
+        assert_eq!(area.y, d.panel_foot() as i32);
+        assert!(rows.iter().all(|(_, row)| row.width == TASK_LIST_WIDTH && row.x == area.x));
+        assert!(rows.windows(2).all(|pair| pair[1].1.y == pair[0].1.y + TASK_LIST_ROW as i32));
+        assert!(r.damage.rects().iter().any(|rect| covers(rect, &area)));
+        assert_eq!(d.task_list_chosen(), Some(ids[6]));
+        // A row pressed: that window forward, with the focus and a
+        // button now; the list closed, and what it covered drawn again.
+        let r = press(&mut d, rows[2].1);
+        assert_eq!(r.task_list, Some(false));
+        assert_eq!(r.focus.map(|(_, to)| to), Some(ids[8]));
+        assert_eq!(d.focus(), Some(ids[8]));
+        assert!(d.tasks().any(|(id, _)| id == ids[8]));
+        assert!(!d.task_list_open());
+        assert!(r.damage.rects().iter().any(|rect| covers(rect, &area)));
+    }
+
+    #[test]
+    fn a_press_outside_the_list_or_on_plus_n_only_closes_it() {
+        let (mut d, ids) = twelve();
+        let (button, _) = d.task_overflow().unwrap();
+        press(&mut d, button);
+        // Outside: closed, and the press goes nowhere else - the
+        // focus stays.
+        let r = press(&mut d, Rect::new(305, 305, 1, 1));
+        assert_eq!(r.task_list, Some(false));
+        assert_eq!(r.focus, None);
+        assert_eq!(d.focus(), Some(ids[11]));
+        // "+N" again while open: closed, not opened again.
+        press(&mut d, button);
+        assert!(d.task_list_open());
+        let r = press(&mut d, button);
+        assert_eq!(r.task_list, Some(false));
+        assert!(!d.task_list_open());
+        // Opened again: the first row chosen again.
+        press(&mut d, button);
+        d.task_list_step(3);
+        d.set_task_list(false);
+        d.set_task_list(true);
+        assert_eq!(d.task_list_chosen(), Some(ids[6]));
+    }
+
+    #[test]
+    fn the_keys_choose_a_row_round_and_enter_brings_it_forward() {
+        let (mut d, ids) = twelve();
+        assert!(!d.task_list_step(1), "closed: nothing to move");
+        d.set_task_list(true);
+        assert!(d.task_list_step(1));
+        assert_eq!(d.task_list_chosen(), Some(ids[7]));
+        d.task_list_step(-2);
+        assert_eq!(d.task_list_chosen(), Some(ids[10]), "round from the first to the last");
+        d.task_list_step(1);
+        assert_eq!(d.task_list_chosen(), Some(ids[6]), "and back");
+        // Enter at the server: the manager is told the window, not the
+        // row - a row that moved under it picks nothing wrong.
+        let r = d.task_list_pick(ids[10]);
+        assert_eq!(r.task_list, Some(false));
+        assert_eq!(d.focus(), Some(ids[10]));
+        // A window the list does not show (the focused one, or with the
+        // list closed): nothing.
+        let r = d.task_list_pick(ids[9]);
+        assert_eq!((r.task_list, r.focus), (None, None));
+        d.set_task_list(true);
+        let focused = d.focus().unwrap();
+        let r = d.task_list_pick(focused);
+        assert_eq!((r.task_list, r.focus), (None, None));
+        assert!(d.task_list_open());
+    }
+
+    #[test]
+    fn the_list_closes_when_its_windows_change() {
+        // A window closed - one it shows, or another; one opened; the
+        // desktop switched; the focus moved from outside: closed each
+        // time, in both copies alike, what it covered drawn again.
+        let (mut d, ids) = twelve();
+        let open = |d: &mut Desktop| {
+            d.set_task_list(true);
+            assert!(d.task_list_open());
+            d.task_list_area()
+        };
+        let area = open(&mut d);
+        let r = d.close(ids[7]);
+        assert!(!d.task_list_open());
+        assert!(r.damage.rects().iter().any(|rect| covers(rect, &area)));
+        let area = open(&mut d);
+        let r = d.open(b"w", 50, 50, true, Some((300, 300))).unwrap().1;
+        assert!(!d.task_list_open());
+        assert!(r.damage.rects().iter().any(|rect| covers(rect, &area)));
+        open(&mut d);
+        d.focus_on(ids[0]);
+        assert!(!d.task_list_open());
+        open(&mut d);
+        d.send_to_desk(ids[1], 1);
+        assert!(!d.task_list_open());
+        open(&mut d);
+        d.switch_desk(1);
+        assert!(!d.task_list_open());
+        // Not opened again by itself: back on the first desktop, with
+        // windows enough to overflow, it stays closed.
+        d.switch_desk(0);
+        assert!(d.task_overflow().is_some());
+        assert!(!d.task_list_open());
+        // Closing windows till all fit: "+N" gone, nothing to open.
+        while d.task_overflow().is_some() {
+            let id = d.task_hidden().next().unwrap();
+            d.close(id);
+        }
+        assert_eq!(d.set_task_list(true).task_list, None);
+        assert!(!d.task_list_open());
+    }
+
+    #[test]
+    fn a_minimised_window_in_the_list_comes_back() {
+        let (mut d, _) = twelve();
+        let hidden: Vec<Id> = d.task_hidden().collect();
+        d.minimise(hidden[0]);
+        let (button, _) = d.task_overflow().unwrap();
+        press(&mut d, button);
+        let (id, row) = d.task_list().next().unwrap();
+        assert_eq!(id, hidden[0]);
+        let r = press(&mut d, row);
+        assert_eq!(r.restored, Some(hidden[0]));
+        assert!(!d.window(hidden[0]).unwrap().minimised);
+    }
+
+    #[test]
+    fn a_long_list_takes_columns_to_the_left_and_stays_on_the_screen() {
+        // 128 windows on the test screen: 121 behind "+N" - more than a
+        // column holds. Columns of the rows that fit, leftward from
+        // "+N", never off the screen's left edge; rows past what the
+        // screen holds are left out (Alt+Tab reaches them).
+        let mut d = desktop();
+        for _ in 0..WINDOWS_MAX {
+            d.open(b"w", 50, 50, true, Some((300, 300))).unwrap();
+        }
+        let (button, hidden) = d.task_overflow().unwrap();
+        press(&mut d, button);
+        let rows = d.task_list_rows();
+        let area = d.task_list_area();
+        let screen = d.screen();
+        assert!(rows >= 1 && area.x >= 0 && area.x + area.width as i32 <= screen.width as i32 && area.y + area.height as i32 <= screen.height as i32, "{area:?} on {screen:?}");
+        let shown: Vec<(Id, Rect)> = d.task_list().collect();
+        assert_eq!(shown.len(), hidden.min(rows * (area.width / TASK_LIST_WIDTH) as usize));
+        assert!(shown.iter().all(|(_, row)| covers(&area, row)));
+        // No two rows in one place.
+        for (n, (_, a)) in shown.iter().enumerate() {
+            assert!(shown[n + 1..].iter().all(|(_, b)| a.clip(b).is_empty()));
+        }
+        // Right steps a column: the row beside.
+        d.task_list_step(rows as isize);
+        assert!(shown.len() > rows, "the test screen takes more than one column");
+        assert_eq!(d.task_list_chosen(), Some(shown[rows].0));
+    }
+
+    #[test]
+    fn a_narrow_screen_overflows_sooner_and_stays_inside_its_bar() {
+        // 500 pixels: a 252-pixel bar - two places, the focused window's
+        // button and "+2".
+        let mut d = Desktop::new(500, 300);
+        for _ in 0..3 {
+            d.open(b"w", 50, 50, true, Some((10, 60))).unwrap();
+        }
+        let bar = d.task_bar();
+        assert_eq!(bar.width, 252);
+        let tasks: Vec<(Id, Rect)> = d.tasks().collect();
+        let (button, hidden) = d.task_overflow().unwrap();
+        assert_eq!((tasks.len(), hidden), (1, 2));
+        assert_eq!(tasks[0].0, d.focus().unwrap());
+        assert!(button.x + button.width as i32 <= bar.x + bar.width as i32, "{button:?} in {bar:?}");
+        assert!(tasks[0].1.x + tasks[0].1.width as i32 <= button.x);
+        // 320: a 72-pixel bar, room for one place only - "+3" alone,
+        // inside it (the focused window, too, is behind it: Alt+Tab and
+        // "+N" still reach every one).
+        let mut d = Desktop::new(320, 240);
+        for _ in 0..3 {
+            d.open(b"w", 50, 50, true, Some((10, 60))).unwrap();
+        }
+        let bar = d.task_bar();
+        assert_eq!(d.tasks().count(), 0);
+        let (button, hidden) = d.task_overflow().unwrap();
+        assert_eq!(hidden, 3);
+        assert_eq!(button, Rect::new(bar.x, bar.y, bar.width, bar.height));
     }
 
     #[test]
@@ -1603,8 +2837,8 @@ mod tests {
         // Not under the pointer any more: the terminal is.
         assert_eq!(d.at(300, 200).map(|(id, _)| id), Some(terminal));
         // Its task bar button: back, on top, with the focus.
-        let r = d.pointer(585, 32, LEFT);
-        d.pointer(585, 32, 0);
+        let r = d.pointer(414, 20, LEFT);
+        d.pointer(414, 20, 0);
         assert_eq!(r.restored, Some(counter));
         assert!(!d.window(counter).unwrap().minimised);
         assert_eq!(d.focus(), Some(counter));
@@ -1615,13 +2849,13 @@ mod tests {
     fn a_task_button_raises_focuses_or_puts_away() {
         let (mut d, terminal, counter) = terminal_and_counter();
         // The terminal's button: raised and focused.
-        let r = d.pointer(400, 32, LEFT);
-        d.pointer(400, 32, 0);
+        let r = d.pointer(230, 20, LEFT);
+        d.pointer(230, 20, 0);
         assert_eq!(r.focus, Some((Some(counter), terminal)));
         assert_eq!(d.stack().last().unwrap().id, terminal);
         // Again, now that it is on top with the focus: put away.
-        let r = d.pointer(400, 32, LEFT);
-        d.pointer(400, 32, 0);
+        let r = d.pointer(230, 20, LEFT);
+        d.pointer(230, 20, 0);
         assert_eq!(r.minimised, Some(terminal));
         assert_eq!(d.focus(), Some(counter));
     }
@@ -1673,8 +2907,8 @@ mod tests {
         d.pointer(495, 317, LEFT);
         assert_eq!(d.pointer(0, 0, 0).resize, Some((counter, MIN_WIDTH, MIN_HEIGHT)));
         d.pointer(495, 317, LEFT);
-        // (Below the panel, K125: 48 rows of the 768 are its.)
-        assert_eq!(d.pointer(5000, 5000, 0).resize, Some((counter, 1024 - 2, 768 - 48 - TITLE_HEIGHT - 2)));
+        // (Below the panel, K125: 40 rows of the 768 are its.)
+        assert_eq!(d.pointer(5000, 5000, 0).resize, Some((counter, 1024 - 2, 768 - 40 - TITLE_HEIGHT - 2)));
         // Let go where it went down: nothing asked.
         d.pointer(495, 317, LEFT);
         assert_eq!(d.pointer(495, 317, 0).resize, None);
@@ -1779,10 +3013,10 @@ mod tests {
         assert_eq!((d.window(a).unwrap().frame().x, d.window(a).unwrap().frame().y), CASCADE);
         assert_eq!(d.window(b).unwrap().frame().x, CASCADE.0 + CASCADE_STEP);
         // A big one is pushed back so it fits - below the panel (K125):
-        // 720 of the 768 rows are below the task bar's foot.
+        // 728 of the 768 rows are below the task bar's foot.
         let (big, _) = d.open(b"big", 1000, 690, true, None).unwrap();
         assert_eq!(d.window(big).unwrap().frame(), Rect::new(1024 - 1002, 768 - 714, 1002, 714));
-        assert_eq!(d.open(b"taller", 1000, 700, true, None).err(), Some(Refusal::TooBig));
+        assert_eq!(d.open(b"taller", 1000, 705, true, None).err(), Some(Refusal::TooBig));
         // Bigger than the screen, or nothing at all: refused.
         assert_eq!(d.open(b"huge", 1023, 100, true, None).err(), Some(Refusal::TooBig));
         assert_eq!(d.open(b"none", 0, 100, true, None).err(), Some(Refusal::TooBig));
@@ -1884,8 +3118,8 @@ mod tests {
         d.pointer(105, 105, LEFT);
         d.pointer(-5000, -5000, LEFT);
         let frame = d.window(id).unwrap().frame();
-        // Not over the panel (K125): its foot, the task bar's, at 48.
-        assert_eq!((frame.x, frame.y), (KEEP_VISIBLE as i32 - 202, 48));
+        // Not over the panel (K125): its foot, the task bar's, at 40.
+        assert_eq!((frame.x, frame.y), (KEEP_VISIBLE as i32 - 202, 40));
         d.pointer(5000, 5000, LEFT);
         let frame = d.window(id).unwrap().frame();
         assert_eq!((frame.x, frame.y), (1024 - KEEP_VISIBLE as i32, 768 - 23));

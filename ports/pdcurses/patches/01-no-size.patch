@@ -1,0 +1,24 @@
+--- a/vt/pdcscrn.c
++++ b/vt/pdcscrn.c
+@@ -343,8 +343,19 @@
+     SP->orig_fore = SP->orig_back = -1;
+     SP->termattrs = PDC_capabilities & ~A_BLINK;
+ 
+-    while( PDC_get_rows( ) < 1 && PDC_get_columns( ) < 1)
+-      ;     /* wait for screen to be drawn and size determined */
++    /* TheTaaJ (ports/pdcurses): a terminal that gives no size - a pty
++       never sized, or TIOCGWINSZ refused - made this loop spin for ever,
++       a CPU held and the program never started.  The size comes from
++       sigwinchHandler( ) above, so if it has none now it will have none
++       later either: LINES and COLUMNS, else 24 x 80, as curses' tradition. */
++    if( PDC_get_rows( ) < 1 || PDC_get_columns( ) < 1)
++    {
++        const char *env_lines = getenv( "LINES");
++        const char *env_cols = getenv( "COLUMNS");
++
++        PDC_rows = (env_lines && atoi( env_lines) > 1 ? atoi( env_lines) : 24);
++        PDC_cols = (env_cols && atoi( env_cols) > 1 ? atoi( env_cols) : 80);
++    }
+     if( initial_PDC_rows > 1 && initial_PDC_cols > 1)
+     {
+         PDC_resize_screen( initial_PDC_rows, initial_PDC_cols);

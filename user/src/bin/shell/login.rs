@@ -33,6 +33,81 @@ const LOCK_PATIENCE_TICKS: u64 = 120 * abi::TICKS_PER_SECOND;
 const UNLOCK_WAIT_MS: u64 = 1000;
 const UNLOCK_WAIT_MOST_MS: u64 = 60_000;
 
+/// How long the log-in waits for the display to answer SESSION
+/// (chooser-session-2, TheJat-WSL's review point 5): no answer by then
+/// is a refusal, and the session is not started.
+const SESSION_PATIENCE_TICKS: u64 = 10 * abi::TICKS_PER_SECOND;
+
+/// A session's own door and chooser (K279, chooser-session-2; an
+/// administrator's too since k279-chooser-1): the door's sending end, to
+/// be the session's `windows`; the hold, whose closing tells the display
+/// the session ended; and the session's chooser process.
+struct SessionDoor {
+    door: Handle,
+    hold: Handle,
+    chooser: Handle,
+}
+
+/// The session's user's key ring as the screen lock moves it
+/// (keyd-lock-1, `gui::trusted::RingLock`): the log-in's own copy of the
+/// session's ring channel, send only - keyd's Lock is asked on it - and
+/// what was done. Closed when dropped: the ring is then held by the
+/// session's programs alone, and keyd locks it once they let go too.
+struct LockedRing {
+    user: u32,
+    channel: Option<Handle>,
+    state: gui::trusted::RingLock,
+    /// The power watch was lost while the session lives: taken again
+    /// (keyd-lock-1's second review, bug 3).
+    watch_lost: bool,
+}
+
+impl LockedRing {
+    fn new(user: u32, channel: Option<Handle>) -> LockedRing {
+        LockedRing { user, channel, state: gui::trusted::RingLock::new(channel.is_some()), watch_lost: false }
+    }
+
+    /// The log-in's clock told to RingLock (`RingLock::now`).
+    fn tick(&mut self) {
+        self.state.now(taaj::monotonic_ns() / 1_000_000);
+    }
+
+    /// The power watch let go of: no WOKE comes on it, and it is taken
+    /// again from the loop.
+    fn lost_watch(&mut self) {
+        self.state.on(gui::trusted::RingEvent::WatchLost);
+        self.watch_lost = true;
+    }
+}
+
+impl Drop for LockedRing {
+    fn drop(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            let _ = taaj::close(channel);
+        }
+    }
+}
+
+/// Where `hibernate` writes its image (devices::hibernate; hibernate.rs's
+/// FILE).
+const HIBERNATE_IMAGE: &str = "var/hibernate";
+
+/// An administrator's key ring's channel, held through their session
+/// (K245, k220-k245-1) and closed when it is dropped.
+struct HeldRing(Option<Handle>);
+
+impl Drop for HeldRing {
+    fn drop(&mut self) {
+        if let Some(ring) = self.0.take() {
+            let _ = taaj::close(ring);
+        }
+    }
+}
+
+/// How long the session's chooser is given to end by itself once its
+/// session has, before it is ended.
+const CHOOSER_END_TICKS: u64 = 2 * abi::TICKS_PER_SECOND;
+
 /// How long the start waits for the file service to answer about the
 /// user list, at most, before taking a list it cannot read as damaged
 /// (the service may still be starting).
@@ -341,6 +416,7 @@ impl Shell {
                 Some(typed) => typed,
                 None => {
                     self.set_mode(abi::display::MODE_SIGNALS);
+                    self.hibernated_waits(&users);
                     self.screen_only(b"\nTheTaaJ login: ");
                     println!("[login] ready - asking for a name");
                     let Some(name) = self.read_typed(true) else { continue };
@@ -404,10 +480,29 @@ impl Shell {
                     println!("[login] user {} logged in{}", user.number, if user.admin { " (an administrator)" } else { "" });
                     // Their files' key (K184) given to the file service
                     // for the session, and taken back after it.
-                    let keyed = ring.is_some() && self.user_key_give(user);
-                    self.session(user, ring);
-                    if keyed {
-                        self.user_key_take(user);
+                    let keyed = if ring.is_some() { self.user_key_give(user) } else { None };
+                    // The screen lock's check (K125, k125-lock-1): the
+                    // display passes on what is typed at its lock, and
+                    // this says whether it is the user's password - as a
+                    // log-in is checked, by the same waits (per name: a
+                    // wrong guess at the lock delays the next log-in too).
+                    // Against the list as it is then: a password changed
+                    // in the session (`passwd`) is the one that opens it.
+                    let name = user.name.clone();
+                    let mut check = |password: &[u8]| {
+                        let now = taaj::monotonic_ns() / 1_000_000;
+                        let fresh = match self.users_start() {
+                            Start::Login { users: fresh, .. } => Some(fresh),
+                            _ => None,
+                        };
+                        match logins.attempt(fresh.as_deref().unwrap_or(&users), &name, password, now) {
+                            Attempt::Welcome(_) => gui::trusted::Check::Right,
+                            Attempt::Refused { wait } | Attempt::Wait(wait) => gui::trusted::Check::Wrong { wait_ms: wait },
+                        }
+                    };
+                    self.session(user, ring, &mut check);
+                    if let Some(held) = keyed {
+                        self.user_key_take(user, held);
                     }
                     println!("[login] user {}'s session ended", user.number);
                     if signals::ending() {
@@ -423,17 +518,34 @@ impl Shell {
         }
     }
 
+    /// A hibernated session waiting for its user's log-in (K245,
+    /// k220-k245-1), said above the prompt: the image in /var/hibernate
+    /// sealed with a user's own ring (k245-user-1) is resumed only when
+    /// that user logs in, and until now only the system log said so.
+    /// Read again at every prompt: once resumed, the image is put aside
+    /// and nothing more is said. A user no longer in the list is not
+    /// named (hibernate removes their image: their ring is retired).
+    fn hibernated_waits(&self, users: &[User]) {
+        let Some(files) = self.files.as_ref() else { return };
+        let mut first = Vec::new();
+        if files.read_from(HIBERNATE_IMAGE, 0, |piece| first.extend_from_slice(piece)).is_err() {
+            return;
+        }
+        let Some(number) = devices::hibernate::waits_for(&first) else { return };
+        let Some(user) = users.iter().find(|user| user.number == number) else { return };
+        println!("[login] a hibernated session waits for user {number}'s log-in");
+        say!(self, "\nA hibernated session is waiting: it is resumed when {} logs in.", user.name);
+    }
+
     /// The user's own key ring (users-4, TheJat-WSL's): keyd's Session,
     /// with their number and the password just checked - their ring
     /// unlocked, or made at their first log-in - and the channel to it,
-    /// send only, to be their session's "keyring". None for an
-    /// administrator, whose session has every name already and no room
-    /// for one more (Grant::Shell; their own ring is in users-4's Not
-    /// done), or if keyd could not: the session goes on without it.
+    /// send only, to be their session's "keyring" - an administrator's
+    /// too (k184-rest-3): their files' key comes from it, though their
+    /// session, which has every name already and no room for one more
+    /// (Grant::Shell), is not given it. None if keyd could not: the
+    /// session goes on without it.
     fn user_ring(&self, user: &User, password: &str) -> Option<Handle> {
-        if user.admin {
-            return None;
-        }
         let Some(admin) = self.keyring_admin() else {
             println!("[login] user {}'s key ring: no keyd (keyring.admin) here", user.number);
             return None;
@@ -465,14 +577,31 @@ impl Shell {
     /// from this shell's keyboard, its screen a copy of this one's, and
     /// its starting directory the home. `ring`, their key ring's channel
     /// (users-4), is given to their session as "keyring", or closed.
-    fn session(&self, user: &User, ring: Option<Handle>) {
-        // Who is at the keyboard, for the file chooser (chooser-session-1):
-        // one service holding the whole disk, which chooses through a
-        // user's own view only if it is told whose session this is. Not
-        // written, a user's session is not started - the chooser would
-        // otherwise not know to keep them to their view.
+    ///
+    /// `check` says whether a password is the user's (k125-lock-1): the
+    /// display's screen lock asks it, on a channel given to the display
+    /// for the session's life (`lock_checker`).
+    fn session(&self, user: &User, ring: Option<Handle>, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check) {
+        // An administrator's ring (K245, k220-k245-1): kept open by the
+        // log-in for as long as their session lasts, not given to it (it
+        // has keyring.admin among every name already), and closed when
+        // the session ends, whichever way. keyd keeps a ring unlocked
+        // while a channel to it is open, so their ring stays unlocked
+        // through their session as a user's does - and hibernate can seal
+        // an image with it (HibernateUser), resumed only at their own
+        // log-in. Taken here, before anything below may close `ring`.
+        let (ring, _held) = if user.admin { (None, HeldRing(ring)) } else { (ring, HeldRing(None)) };
+        // Who is at the keyboard (chooser-session-1), read by hibernate
+        // (k245-user-1) and by the machine's file chooser - which a
+        // user's windows no longer reach: since chooser-session-2 their
+        // session has a chooser of its own, below. Not written, a user's
+        // session is still not started, as before.
         if let Err(why) = self.mark_session(Some(user)) {
-            println!("[login] user {}'s session: {why}", user.number);
+            // An administrator's goes on: keyd refuses the system ring's
+            // hibernate key while their ring is open, so no image of it
+            // is sealed with the ring anyone's log-in opens (review of
+            // k220-k245-1).
+            println!("[login] user {}'s session: {why}{}", user.number, if user.admin { " - going on; no hibernation image while it lasts" } else { "" });
             if !user.admin {
                 if let Some(ring) = ring {
                     let _ = taaj::close(ring);
@@ -481,13 +610,84 @@ impl Shell {
                 return;
             }
         }
+        // A session's own door and file chooser (K279,
+        // chooser-session-2): its windows' choices go to a chooser of its
+        // own, never the machine's. A user's holds only their view; not
+        // registered by the display, a user's session is not started
+        // (fail closed).
+        //
+        // An administrator's too, since k279-chooser-1 (chooser-admin-1's
+        // option (a)): its chooser holds the whole disk - what the
+        // session has already - and starts in their home, so two
+        // administrators at once each choose from their own home and
+        // their own folder last used, and their open choices end with
+        // their session. Not registered (the display full, or gone), an
+        // administrator's session is still started, on the machine's
+        // door and chooser as before: that grants nothing they do not
+        // hold, and an administrator kept out by a full display could
+        // not mend the machine.
+        let mut door = match self.session_door(user) {
+            Ok(door) => door,
+            Err(why) if user.admin => {
+                println!("[login] user {}'s session: {why}; it keeps the machine's door and file chooser", user.number);
+                None
+            }
+            Err(why) => {
+                println!("[login] user {}'s session: {why}", user.number);
+                if let Some(ring) = ring {
+                    let _ = taaj::close(ring);
+                }
+                say!(self, "login: the session could not be made: {why}\n");
+                let _ = self.mark_session(None);
+                return;
+            }
+        };
+        let end_door = |door: Option<SessionDoor>| {
+            if let Some(door) = door {
+                Self::end_session_door(door);
+            }
+        };
+        // The log-in's own copy of the session's ring channel (keyd-lock-1):
+        // the screen lock locks the ring through it, and its right
+        // password opens it again. An administrator's session is given
+        // no ring: theirs is held by the log-in through the session
+        // (`_held`, k220-k245-1) and not locked by the screen lock
+        // (stack-night-2: the two branches' rules side by side; whether
+        // an administrator's screen lock should lock it too is for
+        // keyd-lock-1's and k220-k245-1's owners).
+        let mut locked_ring = LockedRing::new(user.number, None);
         let grant = if user.admin {
+            // Their ring was unlocked for their files' key (k184-rest-3),
+            // given to the file service before this; their session has
+            // keyring.admin among every name, and no room for one more.
+            // (`ring` is None here since k220-k245-1: `_held` keeps it.)
             if let Some(ring) = ring {
                 let _ = taaj::close(ring);
             }
-            Grant::Shell
+            // Every name, as an extra terminal's shell - with its own
+            // door as `windows` when it has one (k279-chooser-1).
+            match door.as_ref().map(|d| self.admin_names(user, d.door)) {
+                None => Grant::Shell,
+                Some(Ok(names)) => {
+                    self.given.set(Some(names));
+                    Grant::Given
+                }
+                // Not made: the session ended at the display, and the
+                // administrator goes on with the machine's door and
+                // chooser, as when it is not registered (above).
+                Some(Err(why)) => {
+                    println!("[login] user {}'s session: {why}; it keeps the machine's door and file chooser", user.number);
+                    end_door(door.take());
+                    Grant::Shell
+                }
+            }
         } else {
-            match self.user_names(user, ring) {
+            let own = ring.and_then(|ring| taaj::duplicate(ring, taaj::rights::SEND).ok());
+            if ring.is_some() && own.is_none() {
+                println!("[login] user {}'s key ring: no copy for the log-in - the screen lock will not lock it", user.number);
+            }
+            locked_ring = LockedRing::new(user.number, own);
+            match self.user_names(user, ring, door.as_ref().map(|d| d.door)) {
                 Ok(names) => {
                     self.given.set(Some(names));
                     Grant::Given
@@ -495,11 +695,17 @@ impl Shell {
                 Err(why) => {
                     println!("[login] user {}'s session: {why}", user.number);
                     say!(self, "login: the session could not be made: {why}\n");
+                    end_door(door);
+                    let _ = self.mark_session(None);
                     return;
                 }
             }
         };
         let Ok((keys_ours, keys_theirs)) = taaj::channel_create() else {
+            if let Some(left) = self.given.take() {
+                let _ = taaj::close(left);
+            }
+            end_door(door);
             return self.screen_only(b"login: no channel for the session's keys\n");
         };
         let home = user.home();
@@ -526,21 +732,94 @@ impl Shell {
         *self.directory.borrow_mut() = was;
         let Some(process) = started else {
             let _ = taaj::close(keys_ours);
+            end_door(door);
             let _ = self.mark_session(None);
             return self.screen_only(b"login: the session's shell did not start\n");
         };
+        // Their own volume on (K237, small-audio-1).
+        self.session_volume(user, true);
         // Kept with the extra terminals: a SIGTERM to this shell ends it
         // too (`end_children`).
         self.terminals.borrow_mut().push(process);
         let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        // The session's chooser is watched too (k279-restart-1): ended
+        // while the session lives - it crashed - it is started again.
+        let mut restarts = gui::choosers::ChooserRestarts::new(abi::TICKS_PER_SECOND);
+        let mut watch_chooser = door.is_some();
+        // The screen lock's channel (k125-lock-1), an administrator's
+        // session's too: closed at the session's end, which tells the
+        // display the lock is no longer this user's.
+        let mut checker = self.lock_checker(user);
+        // Every suspend held until the ring is locked (keyd-lock-1), as
+        // the display holds it until the lock is drawn: only while the
+        // display has the check, so that what locks the ring can also
+        // open it again.
+        let mut power = match (&checker, locked_ring.channel) {
+            (Some(_), Some(_)) => self.power_hold(user),
+            _ => None,
+        };
         loop {
             if signals::ending() {
                 self.end_children();
                 break;
             }
-            match taaj::object_wait_until(&[process, self.keys], taaj::ticks() + abi::TICKS_PER_SECOND) {
+            locked_ring.tick();
+            // The power watch lost mid-session (the power service started
+            // again): taken again, while the display has the check.
+            if locked_ring.watch_lost && power.is_none() && checker.is_some() {
+                power = self.power_hold(user);
+                if power.is_some() {
+                    locked_ring.watch_lost = false;
+                }
+            }
+            let mut waits = alloc::vec![process, self.keys];
+            let chooser_at = match (watch_chooser, door.as_ref()) {
+                (true, Some(door)) => {
+                    waits.push(door.chooser);
+                    Some(waits.len() - 1)
+                }
+                _ => None,
+            };
+            // The power watch before the checker (keyd-lock-1's review,
+            // point 3): a suspend is taken before a password's check.
+            let power_at = power.map(|channel| {
+                waits.push(channel);
+                waits.len() - 1
+            });
+            let checker_at = checker.map(|channel| {
+                waits.push(channel);
+                waits.len() - 1
+            });
+            match taaj::object_wait_until(&waits, taaj::ticks() + abi::TICKS_PER_SECOND) {
                 Ok(Some(0)) | Err(_) => break,
+                Ok(Some(at)) if Some(at) == chooser_at => {
+                    if let Some(door) = door.as_mut() {
+                        watch_chooser = self.chooser_again(user, door, &mut restarts);
+                    }
+                }
+                Ok(Some(at)) if Some(at) == power_at => {
+                    if !self.power_event(power.unwrap_or(0), &mut locked_ring) {
+                        if let Some(channel) = power.take() {
+                            let _ = taaj::close(channel);
+                        }
+                        locked_ring.lost_watch();
+                        println!("[login] user {}'s session: the power service let go of its watch: taken again when it can be", user.number);
+                    }
+                }
+                Ok(Some(at)) if Some(at) == checker_at => {
+                    if !self.lock_check(checker.unwrap_or(0), check, &mut locked_ring, &mut power) {
+                        if let Some(channel) = checker.take() {
+                            let _ = taaj::close(channel);
+                        }
+                        // Nothing could open the ring again (keyd-lock-1):
+                        // a suspend no longer locks it.
+                        if let Some(channel) = power.take() {
+                            let _ = taaj::close(channel);
+                        }
+                        println!("[login] user {}'s session: the display's lock let go of its check", user.number);
+                    }
+                }
                 Ok(Some(_)) => match taaj::receive(self.keys, &mut message, &mut handles) {
                     Ok((n, count)) => {
                         if taaj::send(keys_ours, &message[..n], &handles[..count]).is_err() {
@@ -553,7 +832,19 @@ impl Shell {
             }
         }
         let _ = taaj::close(keys_ours);
+        if let Some(channel) = checker {
+            let _ = taaj::close(channel);
+        }
+        if let Some(channel) = power {
+            let _ = taaj::close(channel);
+        }
         self.let_go_of_ended_terminals();
+        // The volume they left kept as theirs, the machine's back.
+        self.session_volume(user, false);
+        // The session's hold closed: the display ends the session - its
+        // open choices cancelled, its windows' later ones refused - and
+        // lets go of its chooser.
+        end_door(door);
         if let Err(why) = self.mark_session(None) {
             println!("[login] after user {}'s session: {why}", user.number);
         }
@@ -561,16 +852,567 @@ impl Shell {
         self.screen_only(b"\x1b[2J\x1b[H");
     }
 
+    /// The screen lock's check for `user`'s session (K125, k125-lock-1):
+    /// a channel, one end CHECKER'd to the display on its session door -
+    /// which only this shell holds, so no program can stand in for the
+    /// log-in - and the other kept here, answered by `lock_check`. None
+    /// with no display, or if it could not be told: the lock keeps its
+    /// own passphrase then.
+    fn lock_checker(&self, user: &User) -> Option<Handle> {
+        let have = self.services.list().unwrap_or_default();
+        if !have.iter().any(|name| name == "windows.sessions") {
+            return None;
+        }
+        let sessions = self.services.lookup("windows.sessions").ok()?;
+        let Ok((ours, theirs)) = taaj::channel_create() else {
+            let _ = taaj::close(sessions);
+            return None;
+        };
+        let told = taaj::send(sessions, &[gui::protocol::CHECKER], &[theirs]);
+        let _ = taaj::close(sessions);
+        if told.is_err() {
+            close_all([ours, theirs]);
+            println!("[login] user {}'s session: the display was not given the lock's check", user.number);
+            return None;
+        }
+        println!("[login] user {}'s session: the screen lock opens with their password", user.number);
+        Some(ours)
+    }
+
+    /// One message from the display's lock on the checker: a question -
+    /// is this the password? (k125-lock-1), answered by `check` - or
+    /// CHECK_LOCKED (keyd-lock-1): the screen locked, the key ring locked
+    /// with it. A right password opens the ring again: it goes to keyd
+    /// (Session) only then, after the log-in found it right - a wrong one
+    /// never leaves the log-in, so keyd's own waits never see the lock's
+    /// guesses, and the log-in's per-name waits are the only ones. What
+    /// came is wiped. False when the display let go of the channel.
+    ///
+    /// A suspend comes first (keyd-lock-1's review, points 3 and 4): the
+    /// power watch is read before the check and after it. While a suspend
+    /// is on its way nothing is checked - Argon2id would keep the log-in
+    /// from locking the ring within the power service's wait - and an
+    /// answer to a check that a suspend came during is not taken: the
+    /// display is told "not checked" (CheckWrong with no wait of the
+    /// log-in's), the ring stays locked, and a new check is needed.
+    fn lock_check(&self, checker: Handle, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check, ring: &mut LockedRing, power: &mut Option<Handle>) -> bool {
+        use gui::trusted::{Check, RingEvent};
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let (n, given) = match taaj::receive(checker, &mut message, &mut handles) {
+            Ok(received) => received,
+            Err(Error::PeerClosed) => return false,
+            Err(_) => return true,
+        };
+        close_all(handles[..given].iter().copied());
+        if gui::protocol::is_check_locked(&message[..n]) {
+            self.ring_event(ring, RingEvent::ScreenLocked, None);
+            return true;
+        }
+        if gui::protocol::CheckAsk::decode(&message[..n]).is_none() {
+            Self::wipe(&mut message);
+            println!("[login] the display's lock sent something that is no question: dropped");
+            return true;
+        }
+        self.power_pending(power, ring);
+        ring.tick();
+        let (answer, began) = if ring.state.may_check() {
+            let began = ring.state.begin_check();
+            let answer = gui::protocol::CheckAsk::decode(&message[..n]).map_or(Check::Wrong { wait_ms: 0 }, |ask| check(ask.password));
+            self.power_pending(power, ring);
+            (Some(answer), began)
+        } else {
+            (None, ring.state.begin_check())
+        };
+        // Taken: checked, and right only if no suspend came meanwhile.
+        let taken = answer.is_some_and(|answer| answer != Check::Right || ring.state.counts(began));
+        let told = match answer {
+            Some(answer) if taken => answer,
+            _ => Check::Wrong { wait_ms: 0 },
+        };
+        match (answer, taken) {
+            (_, false) => println!("[login] the screen lock's password: not checked - the machine is going to sleep, or slept meanwhile: type it again"),
+            (Some(Check::Right), true) => println!("[login] the screen lock's password: right"),
+            _ => println!("[login] the screen lock's password: wrong"),
+        }
+        let mut out = [0u8; 5];
+        let length = gui::protocol::check_answer_encode(told, &mut out);
+        let sent = taaj::send(checker, &out[..length], &[]).is_ok();
+        // The display unlocks on the answer; the ring follows - keyd's
+        // Argon2id is not added to what the display waits for. RingLock
+        // opens it only for an answer that counts.
+        if let (Some(answer), Some(ask)) = (answer, gui::protocol::CheckAsk::decode(&message[..n])) {
+            self.ring_event(ring, RingEvent::Checked { answer, began }, Some(ask.password));
+        }
+        Self::wipe(&mut message);
+        // A suspend that came during keyd's unlock: the ring locked again.
+        self.power_pending(power, ring);
+        sent
+    }
+
+    /// The power watch's messages already waiting, each taken now
+    /// (`power_event`) - before and after a password's check, so that a
+    /// suspend is never kept waiting behind one. The watch closed: let go.
+    fn power_pending(&self, power: &mut Option<Handle>, ring: &mut LockedRing) {
+        while let Some(watch) = *power {
+            if !matches!(taaj::object_wait_until(&[watch], taaj::ticks()), Ok(Some(0))) {
+                return;
+            }
+            if !self.power_event(watch, ring) {
+                let _ = taaj::close(watch);
+                *power = None;
+                ring.lost_watch();
+                println!("[login] user {}'s session: the power service let go of its watch: taken again when it can be", ring.user);
+            }
+        }
+    }
+
+    /// Zeros over a message that held a password, written so that the
+    /// compiler keeps them.
+    fn wipe(message: &mut [u8]) {
+        for byte in message.iter_mut() {
+            // SAFETY: bytes of ours; volatile so the wipe is not left out.
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+    }
+
+    /// What the screen lock did, done to the session's user's key ring
+    /// (keyd-lock-1) as `gui::trusted::RingLock` decides: keyd's Lock on
+    /// the log-in's copy of the session's ring channel, or keyd's Session
+    /// with `password` - which `RingLock` asks for only after a right
+    /// check - whose new channel is let go of at once: the session's own
+    /// channels are the ring's again, unlocked. An unlock that failed is
+    /// followed by keyd's State: keyd may have unlocked after an answer
+    /// given up on (review bug 1).
+    fn ring_event(&self, ring: &mut LockedRing, event: gui::trusted::RingEvent, password: Option<&[u8]>) {
+        use gui::trusted::{RingAction, RingEvent};
+        let action = ring.state.on(event);
+        let ok = match (action, ring.channel, password) {
+            (RingAction::Nothing, _, _) => return,
+            (RingAction::Lock, Some(channel), _) => {
+                let on = taaj::keyring::Keyring::on(channel);
+                // Sent again while keyd's channel is full, a few times,
+                // waiting for room (second review): a busy keyd does not
+                // leave the ring unlocked behind a lock.
+                let mut tries = 1;
+                let locked = loop {
+                    let locked = on.lock();
+                    let full = matches!(locked, Err(taaj::keyring::KeyError::Unreachable(taaj::Error::QueueFull)));
+                    if !gui::trusted::lock_again(tries, full) {
+                        break locked;
+                    }
+                    tries += 1;
+                    let _ = taaj::object_wait_for(&[[channel, abi::wait::WRITABLE]], Some(taaj::ticks() + 50));
+                };
+                let _ = on.into_channel();
+                let why = match event {
+                    RingEvent::Suspending => "the machine is about to sleep",
+                    // Fifth review: the WOKE backstop's two causes.
+                    RingEvent::Woke if ring.state.lock_missed() => "the machine slept with it unlocked: its Lock before the sleep failed",
+                    RingEvent::Woke => "the machine slept, and no word came before it",
+                    _ => "the screen is locked",
+                };
+                match locked {
+                    Ok(()) => println!("[login] user {}'s key ring locked: {why}", ring.user),
+                    // Never holds the suspend back for ever: said, loudly.
+                    Err(ref error) if event == RingEvent::Suspending => {
+                        println!("[login] WARNING: suspending with user {}'s key ring unlocked: {}", ring.user, error.describe())
+                    }
+                    Err(ref error) => println!("[login] WARNING: user {}'s key ring was not locked ({why}): {}", ring.user, error.describe()),
+                }
+                locked.is_ok()
+            }
+            (RingAction::Unlock, Some(_), Some(password)) => match self.keyring_admin().map(|admin| admin.session(ring.user, password)) {
+                // The extra session channel is dropped here: closed.
+                Some(Ok(_)) => {
+                    println!("[login] user {}'s key ring unlocked again: the screen lock opened with their password", ring.user);
+                    true
+                }
+                Some(Err(error)) => {
+                    println!("[login] user {}'s key ring was not unlocked: {}", ring.user, error.describe());
+                    false
+                }
+                None => {
+                    println!("[login] user {}'s key ring was not unlocked: no keyd (keyring.admin) here", ring.user);
+                    false
+                }
+            },
+            _ => false,
+        };
+        ring.state.done(action, ok);
+        if action == RingAction::Unlock && !ok {
+            let unlocked = ring.channel.and_then(|channel| {
+                let on = taaj::keyring::Keyring::on(channel);
+                let state = on.unlocked().ok();
+                let _ = on.into_channel();
+                state
+            });
+            ring.state.known(unlocked);
+            println!(
+                "[login] user {}'s key ring, as keyd says after that: {}",
+                ring.user,
+                match unlocked {
+                    Some(true) => "unlocked",
+                    Some(false) => "locked",
+                    None => "no answer - taken as locked",
+                }
+            );
+        }
+    }
+
+    /// The power service's watch, holding every suspend (keyd-lock-1)
+    /// until the session's key ring is locked (`power_event`). None with
+    /// no power service.
+    fn power_hold(&self, user: &User) -> Option<Handle> {
+        let have = self.services.list().unwrap_or_default();
+        if !have.iter().any(|name| name == "power.watch") {
+            return None;
+        }
+        let watch = self.services.lookup("power.watch").ok()?;
+        let Ok((ours, theirs)) = taaj::channel_create() else {
+            let _ = taaj::close(watch);
+            return None;
+        };
+        let sent = taaj::send(watch, &[abi::power::WATCH], &[theirs]);
+        let _ = taaj::close(watch);
+        if sent.is_err() {
+            close_all([ours, theirs]);
+            return None;
+        }
+        if taaj::power_hold(ours, "login").is_err() {
+            println!("[login] user {}'s session: the power service did not take the hold - the machine may sleep before the key ring is locked", user.number);
+        } else {
+            println!("[login] user {}'s session: every suspend waits for their key ring to be locked", user.number);
+        }
+        Some(ours)
+    }
+
+    /// A message on the power watch: before a suspend (EVENT_SUSPENDING),
+    /// the key ring locked, then READY. Everything else is not the
+    /// log-in's. False when the power service let go of the watch.
+    fn power_event(&self, watch: Handle, ring: &mut LockedRing) -> bool {
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        match taaj::receive(watch, &mut message, &mut handles) {
+            Ok((n, given)) => {
+                close_all(handles[..given].iter().copied());
+                match protocols::power::Event::decode(&message[..n]).map(|event| event.kind) {
+                    // Locked, or said loudly that it could not be: READY
+                    // either way - a suspend is never held for ever.
+                    Some(abi::power::EVENT_SUSPENDING) => {
+                        self.ring_event(ring, gui::trusted::RingEvent::Suspending, None);
+                        // The sleep's bound starts now (RingLock::now).
+                        ring.tick();
+                        let _ = taaj::power_ready(watch);
+                        println!("[login] ready for the machine to sleep");
+                    }
+                    // Back (or it did not sleep): passwords are checked again.
+                    // A WOKE with no SUSPENDING heard for that sleep locks
+                    // the ring (third review): RingLock says so.
+                    Some(abi::power::EVENT_WOKE) => {
+                        self.ring_event(ring, gui::trusted::RingEvent::Woke, None);
+                    }
+                    _ => {}
+                }
+                true
+            }
+            Err(Error::PeerClosed) => false,
+            Err(_) => true,
+        }
+    }
+
+    /// A session's own door and file chooser (K279,
+    /// chooser-session-2), registered with the display: the door (a
+    /// channel whose receiving end the display waits on, and whose sending
+    /// end is the session's `windows`), the chooser's requests (its
+    /// receiving end the chooser's standard input, its sending end the
+    /// display's), and the hold. The chooser is started through init as a
+    /// program, with its session's `files` as its only name. Then
+    /// SESSION goes on the display's session door (`windows.sessions`), and the answer
+    /// is waited for on the hold - at most SESSION_PATIENCE_TICKS: the
+    /// hold closed, a refusal or no answer refuse the session. None on a
+    /// machine with no display: the session has no `windows` at all.
+    fn session_door(&self, user: &User) -> Result<Option<SessionDoor>, &'static str> {
+        let have = self.services.list().unwrap_or_default();
+        if !have.iter().any(|name| name == "windows") {
+            return Ok(None);
+        }
+        // Asked before the lookup, so that refusing leaves nothing open.
+        if self.files.is_none() {
+            return Err("no file service");
+        }
+        // The display's session door (k279-door-1), the log-in's alone:
+        // SESSION on the machine's `windows` is refused. With a display
+        // but not this door, the session is not started (fail closed).
+        let windows = self.services.lookup("windows.sessions").map_err(|_| "the display's session door could not be found")?;
+        // Made if an administrator took it away: the view needs it. Not
+        // made, the display's door is closed too (k279-restart-1: `?`
+        // here left it open in the shell for ever).
+        if let Err(why) = self.make_home(user) {
+            let _ = taaj::close(windows);
+            return Err(why);
+        }
+        let pairs = (taaj::channel_create(), taaj::channel_create(), taaj::channel_create());
+        let (Ok((door_rx, door_any)), Ok((requests_tx, requests_rx)), Ok((hold, hold_theirs))) = pairs else {
+            let _ = taaj::close(windows);
+            for (a, b) in [pairs.0, pairs.1, pairs.2].into_iter().flatten() {
+                close_all([a, b]);
+            }
+            return Err("no channels for the session's door");
+        };
+        // Programs may only send on the door: a copy that cannot receive,
+        // so none reads another program's OPEN.
+        let door = taaj::duplicate(door_any, taaj::rights::SEND | taaj::rights::DUPLICATE | taaj::rights::TRANSFER);
+        let _ = taaj::close(door_any);
+        let refuse = |why: &'static str, left: &[Handle], chooser: Option<Handle>| {
+            close_all(left.iter().copied().chain([windows]));
+            if let Some(process) = chooser {
+                let _ = taaj::kill(process);
+                let _ = taaj::close(process);
+            }
+            Err(why)
+        };
+        let Ok(door) = door else { return refuse("the session's door could not be copied", &[door_rx, requests_tx, requests_rx, hold, hold_theirs], None) };
+        let chooser = match self.start_session_chooser(user, requests_rx) {
+            Ok(chooser) => chooser,
+            Err(why) => return refuse(why, &[door, door_rx, requests_tx, hold, hold_theirs], None),
+        };
+        // Registered on the session door only.
+        match taaj::send(windows, &[gui::protocol::SESSION], &[door_rx, requests_tx, hold_theirs]) {
+            Ok(()) => {}
+            // The door's far end closed: init closes it on a machine whose
+            // terminal is the serial port (no screen, or no keyboard for
+            // it), and keeps it while a display restarts. So no display
+            // on this machine: the session has no `windows`, as when the
+            // registry has none (k168-5: QEMU's AArch64 virt machine
+            // with no ramfb). Nothing was sent: the handles are still here.
+            Err(taaj::Error::PeerClosed) => {
+                println!("[login] user {}'s session: no display on this machine - a session without windows", user.number);
+                let _ = refuse("", &[door, door_rx, requests_tx, hold, hold_theirs], Some(chooser));
+                return Ok(None);
+            }
+            Err(_) => return refuse("the display did not take the session", &[door, door_rx, requests_tx, hold, hold_theirs], Some(chooser)),
+        }
+        let _ = taaj::close(windows);
+        let answered = Self::session_answer(hold);
+        let fail = |why: &'static str| {
+            close_all([door, hold]);
+            let _ = taaj::kill(chooser);
+            let _ = taaj::close(chooser);
+            Err(why)
+        };
+        match answered {
+            Some(gui::protocol::SessionAnswer::Registered(id)) => {
+                println!("[login] user {}'s session is the display's session {id}, with its own file chooser", user.number);
+                Ok(Some(SessionDoor { door, hold, chooser }))
+            }
+            Some(gui::protocol::SessionAnswer::Refused(why)) => {
+                println!("[login] user {}'s session: the display refused it: {}", user.number, gui::protocol::SessionAnswer::why(why));
+                fail(if why == gui::protocol::SESSION_FULL { "the display has as many sessions as it can hold" } else { "the display refused the session" })
+            }
+            None => fail("the display did not answer for the session"),
+        }
+    }
+
+    /// A session's file chooser started (K279): its only name `files` -
+    /// for a user, their view of the disk (their home writable, the
+    /// system read-only, no other home); for an administrator, the whole
+    /// disk (k279-chooser-1) - what their shell has - and its
+    /// requests' receiving end, `requests`, as its standard input. Taken
+    /// whatever happens. Used at the session's start (`session_door`) and
+    /// to start it again after a crash (`chooser_again`, k279-restart-1),
+    /// so a chooser started again holds exactly what the first one did.
+    fn start_session_chooser(&self, user: &User, requests: Handle) -> Result<Handle, &'static str> {
+        use taaj::files::open;
+        let Some(files) = self.files.as_ref() else {
+            let _ = taaj::close(requests);
+            return Err("no file service");
+        };
+        // An administrator's (k279-chooser-1): this shell's own `files`,
+        // the whole disk - exactly what their session is given under that
+        // name, nothing more. A user's: their view.
+        let given = if user.admin {
+            self.services.give(&alloc::format!("chooser-{}", user.number), &[], &[("files", "files")])
+        } else {
+            let home = alloc::format!("/{}", user.home());
+            let Ok(view) = files.open(&home, open::VIEW | open::DIRECTORY | open::READ | open::WRITE).and_then(|file| file.share()) else {
+                let _ = taaj::close(requests);
+                return Err("the view of the disk could not be opened for the file chooser");
+            };
+            // Give takes the handle whatever it answers.
+            self.services.give(&alloc::format!("chooser-{}", user.number), &[("files", view)], &[])
+        };
+        let Ok(names) = given else {
+            let _ = taaj::close(requests);
+            return Err("the registry did not make the file chooser's names");
+        };
+        // Its output goes nowhere: it writes the log.
+        let Ok((out, out_ours)) = taaj::channel_create() else {
+            close_all([names, requests]);
+            return Err("no channel for the file chooser");
+        };
+        let _ = taaj::close(out_ours);
+        // `start` takes what is in `given` (the session's own names, at
+        // its start, are taken already): the chooser's alone, here.
+        let before = self.given.replace(Some(names));
+        // Its one argument, where its choices start: the user's home, in
+        // their view (it names a folder; it reaches nothing the view does
+        // not have).
+        let started = self.start("chooser", &[user.home()], None, Grant::Given, Output::Channel(out), Stdin { channel: Some(requests), keyboard: false });
+        if let Some(left) = self.given.replace(before) {
+            let _ = taaj::close(left);
+        }
+        started.ok_or("the session's file chooser did not start")
+    }
+
+    /// The display's answer on a session's hold (`SessionAnswer`), waited
+    /// for at most SESSION_PATIENCE_TICKS. None: the hold closed, no
+    /// answer in time, or not an answer - each taken as a refusal.
+    fn session_answer(hold: Handle) -> Option<gui::protocol::SessionAnswer> {
+        let mut answer = [0u8; 8];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        match taaj::object_wait_until(&[hold], taaj::ticks() + SESSION_PATIENCE_TICKS) {
+            Ok(Some(_)) => match taaj::receive(hold, &mut answer, &mut handles) {
+                Ok((n, given)) => {
+                    close_all(handles[..given].iter().copied());
+                    gui::protocol::SessionAnswer::decode(&answer[..n])
+                }
+                Err(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The session's file chooser ended while the session lives - it
+    /// crashed, most likely (K279, k279-restart-1): started again with
+    /// the same view, and its new requests' channel sent to the display
+    /// on the hold (SESSION_CHOOSER), which puts it in place of the old
+    /// one - the session's windows choose again, as a service init starts
+    /// again serves its clients again. At most CHOOSER_RESTARTS_MAX times
+    /// in CHOOSER_RESTART_WINDOW_SECONDS (`restarts`); after that, or if
+    /// the display refuses, the session goes on without one - its
+    /// windows' choices refused, never the machine's chooser - and false
+    /// is returned: the chooser is no longer waited on.
+    fn chooser_again(&self, user: &User, door: &mut SessionDoor, restarts: &mut gui::choosers::ChooserRestarts) -> bool {
+        // Ended (its wait woke), so this does not block.
+        let code = taaj::wait_any(&[door.chooser]).ok().map(|(_, code)| code);
+        if !restarts.again(taaj::ticks()) {
+            println!(
+                "[login] user {}'s file chooser ended (code {code:?}), {} times in {} s: not started again; the session's choices are refused",
+                user.number,
+                gui::choosers::CHOOSER_RESTARTS_MAX + 1,
+                gui::choosers::CHOOSER_RESTART_WINDOW_SECONDS
+            );
+            return false;
+        }
+        let Ok((requests_tx, requests_rx)) = taaj::channel_create() else {
+            println!("[login] user {}'s file chooser ended: no channel to start it again", user.number);
+            return false;
+        };
+        let chooser = match self.start_session_chooser(user, requests_rx) {
+            Ok(chooser) => chooser,
+            Err(why) => {
+                let _ = taaj::close(requests_tx);
+                println!("[login] user {}'s file chooser ended: {why}", user.number);
+                return false;
+            }
+        };
+        if taaj::send(door.hold, &[gui::protocol::SESSION_CHOOSER], &[requests_tx]).is_err() {
+            let _ = taaj::close(requests_tx);
+            let _ = taaj::kill(chooser);
+            let _ = taaj::close(chooser);
+            println!("[login] user {}'s file chooser ended: the display did not take the new one", user.number);
+            return false;
+        }
+        match Self::session_answer(door.hold) {
+            Some(gui::protocol::SessionAnswer::Registered(id)) => {
+                let old = core::mem::replace(&mut door.chooser, chooser);
+                let _ = taaj::close(old);
+                println!("[login] user {}'s file chooser ended (code {code:?}): started again, the display's session {id} chooses through it", user.number);
+                true
+            }
+            answered => {
+                let _ = taaj::kill(chooser);
+                let _ = taaj::close(chooser);
+                let why = match answered {
+                    Some(gui::protocol::SessionAnswer::Refused(why)) => gui::protocol::SessionAnswer::why(why),
+                    _ => "no answer",
+                };
+                println!("[login] user {}'s file chooser ended: the display refused the new one: {why}", user.number);
+                false
+            }
+        }
+    }
+
+    /// A user's session's door let go of, at the session's end: the
+    /// hold closed (the display ends the session), the door's last copy
+    /// here closed, and the chooser - its requests closed by the display -
+    /// given a moment to end, then ended.
+    fn end_session_door(door: SessionDoor) {
+        let _ = taaj::close(door.hold);
+        let _ = taaj::close(door.door);
+        if !matches!(taaj::object_wait_until(&[door.chooser], taaj::ticks() + CHOOSER_END_TICKS), Ok(Some(_))) {
+            let _ = taaj::kill(door.chooser);
+        }
+        let _ = taaj::close(door.chooser);
+    }
+
+    /// A volume per user (K237, small-audio-1): `users::volume`'s writes
+    /// at `user`'s session's start (`starting`) or end, on settings.admin
+    /// (the names are guarded: shell.service holds it, a user's session
+    /// does not), each waited for (`SETTINGS_PATIENCE` at most, so a
+    /// log-in never waits on the volume for long). At a start, a session
+    /// still marked open - it never ended: a crash, the power - is ended
+    /// first. Without the settings service, nothing; a write not made is
+    /// said, not fatal - the next log-in ends the session then.
+    fn session_volume(&self, user: &User, starting: bool) {
+        use abi::settings::{GET, NO_SUCH, OK, SET};
+        let Ok(settings) = self.services.lookup("settings.admin") else { return };
+        let ask = |op: u8, text: &str| -> Result<Option<String>, ()> {
+            let (answer, theirs) = taaj::channel_create().map_err(|_| ())?;
+            let mut request = alloc::vec![op];
+            request.extend_from_slice(text.as_bytes());
+            if taaj::send(settings, &request, &[theirs]).is_err() {
+                let _ = taaj::close(theirs);
+                let _ = taaj::close(answer);
+                return Err(());
+            }
+            let mut reply = [0u8; 1 + abi::settings::VALUE_MAX];
+            let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + SETTINGS_PATIENCE);
+            let _ = taaj::close(answer);
+            match got {
+                Ok((n, _)) if n >= 1 && reply[0] == OK => Ok(Some(String::from_utf8_lossy(&reply[1..n]).into_owned())),
+                Ok((n, _)) if n >= 1 && reply[0] == NO_SUCH => Ok(None),
+                _ => Err(()),
+            }
+        };
+        let get = |name: &str| ask(GET, name).ok().flatten();
+        let now = get(abi::audio::KEPT_VOLUME);
+        let writes = if starting {
+            let theirs = get(&users::volume::key(user.number));
+            let (machine, open) = (get(users::volume::MACHINE), get(users::volume::OPEN));
+            users::volume::at_log_in(user.number, now.as_deref(), theirs.as_deref(), machine.as_deref(), open.as_deref())
+        } else {
+            users::volume::at_log_out(user.number, now.as_deref(), get(users::volume::MACHINE).as_deref())
+        };
+        for (name, value) in writes {
+            if ask(SET, &alloc::format!("{name}={value}")).is_err() {
+                println!("[login] user {}'s volume: {name} could not be written", user.number);
+            }
+        }
+        let _ = taaj::close(settings);
+    }
+
     /// `users::session::FILE` written for `user`'s session, or removed
-    /// (None) when it ends (chooser-session-1). Left behind by a crash, it
-    /// only keeps the chooser to that user's view until the next log-in.
+    /// (None) when it ends (chooser-session-1; read by hibernate since
+    /// k245-user-1, and by the machine's file chooser).
     fn mark_session(&self, user: Option<&User>) -> Result<(), &'static str> {
         let files = self.files.as_ref().ok_or("no file service")?;
         let path = alloc::format!("/{}", users::session::FILE);
         match user {
             Some(user) => {
                 let _ = files.make_directory("/var");
-                files.write(&path, users::session::format(user.admin, &user.home()).as_bytes()).map(|_| ()).map_err(|_| "who is at the keyboard could not be written for the file chooser")
+                files.write(&path, users::session::format(user.admin, &user.home()).as_bytes()).map(|_| ()).map_err(|_| "who is at the keyboard could not be written")
             }
             None => match files.remove(&path) {
                 Ok(()) | Err(FileError::Refused(Status::NotFound)) => Ok(()),
@@ -580,96 +1422,79 @@ impl Shell {
     }
 }
 
+/// How long the log-in waits for each of settingsd's answers about the
+/// volume (`session_volume`), in ticks: 2 s.
+const SETTINGS_PATIENCE: u64 = 2 * abi::TICKS_PER_SECOND;
+
 /// What a user who is not an administrator is given besides their files
 /// (docs/design/users.md, item 2's table): a name not here is refused.
 /// `init` starts programs, with no more names than the asker has
 /// (`init.services`, which starts services with init's own, is not here);
 /// the screen and keys come as the session's standard output and input.
-const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "mnt.look", "windows", "screen.text", "dev"];
+/// `packages` is /system, read-only (the user's decision of 2026-12-22,
+/// users-system-1): the signed packages in use - libc.so, the C
+/// library's headers - which a user's compiler needs (M4), and which
+/// nobody can change through it.
+/// `settings.change`: a user at the console changes the ordinary
+/// settings - what the lid, the power button and a low battery do, the
+/// volume, the time zone - as Windows' and Linux desktops' users do (the
+/// user's decision of 2026-12-22, user-settings-1). Not the guarded ones
+/// (`ssh.`): settingsd refuses them on this channel, and `settings.admin`
+/// is ADMIN_ONLY. Not over SSH (logind's REMOTE_NAMES): someone away
+/// from the PC does not change how it behaves for whoever is at it (U3).
+// "jit" (jit-1): a user's programs whose manifest says `uses jit` may
+// make code at run time, as the machine's shell's may.
+// "carried.build-code" (k261-cargo-2): init's channel to ask on for
+// build-code - a user's rustc, whose manifest says `uses build-code`, is
+// started there by the session's shell, as the machine shell's is, and a
+// user's cargo, whose manifest says `carries build-code`, is given it as
+// itself. build-code itself is no namespace's (the second review's
+// design): init hands it to the signed, dynamic /bin/rustc alone.
+const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages", "jit", "carried.build-code"];
+// No name only an administrator's session has (settings-guard-1:
+// settings.admin, which changes ssh.admins): checked as it is built.
+const _: () = assert!(taaj::session::none_admin_only(USER_NAMES));
 
 impl Shell {
-    /// A user's session's names (K108): their view of the disk as `files`
-    /// and `files.look` (users-1), their own directory in the tmp
-    /// service as `tmp` and `tmp.look`, and USER_NAMES - those this shell
-    /// has - made by the registry's Give (users-2). The channel, or why
-    /// not.
-    /// A user's home, made if it is not there: owned by their number,
-    /// mode 700 - one rule for every user, administrators too. One that
-    /// is there is left as it is (an administrator may have changed it).
+    /// A user's home, made if it is not there (`taaj::session::make_home`,
+    /// the one rule logind's sessions follow too).
     fn make_home(&self, user: &User) -> Result<(), &'static str> {
         let files = self.files.as_ref().ok_or("no file service")?;
-        let home = alloc::format!("/{}", user.home());
-        // A disk with no /home yet: the first home makes it.
-        let _ = files.make_directory("/home");
-        match files.make_directory(&home) {
-            Ok(()) => {
-                self.home_keyed(&home, user.number, user.admin);
-                files.set_owner(&home, user.number, user.number).and_then(|()| files.set_mode(&home, 0o700)).map_err(|_| "its owner and mode could not be set")
-            }
-            Err(FileError::Refused(Status::Exists)) => Ok(()),
-            Err(_) => Err("the home could not be made"),
-        }
-    }
-
-    /// Per-user keys (K184): a new, empty home of a user who is not an
-    /// administrator given their key, on a disk made with them - what is
-    /// made in it is sealed with it. Elsewhere nothing changes.
-    fn home_keyed(&self, home: &str, number: u32, admin: bool) {
-        let (Some(files), false, Ok(user)) = (self.files.as_ref(), admin, u16::try_from(number)) else { return };
-        match files.user_key_set(home, user) {
-            Ok(()) => println!("[login] user {number}'s home is sealed with their own key"),
-            Err(FileError::Refused(Status::NotSupported)) => {}
-            Err(error) => println!("[login] user {number}'s home: their key not set: {}", error.describe()),
-        }
+        let home = user.home();
+        taaj::session::make_home(files, taaj::session::Who { number: user.number, home: &home }, "login")
     }
 
     /// Per-user keys (K184): the key user's files are sealed with, from
     /// their ring just unlocked (keyd's VolumeKey, for the system disk's
-    /// id), given to the file service - and wiped here. Whether it was:
-    /// on a disk made without per-user keys, false and nothing said.
-    fn user_key_give(&self, user: &User) -> bool {
-        let (Some(files), Ok(number)) = (self.files.as_ref(), u16::try_from(user.number)) else { return false };
-        let volume = match files.user_key_volume("/") {
-            Ok(volume) => volume,
-            Err(FileError::Refused(Status::NotSupported)) => return false,
-            Err(error) => {
-                println!("[login] user {}'s files' key: the disk's id: {}", user.number, error.describe());
-                return false;
-            }
-        };
-        let Some(admin) = self.keyring_admin() else { return false };
-        let mut key = match admin.volume_key(user.number, &volume) {
-            Ok(key) => key,
-            Err(error) => {
-                println!("[login] user {}'s files' key: keyd: {}", user.number, error.describe());
-                return false;
-            }
-        };
-        let given = files.user_key_add("/", number, &key);
-        crypto::ct::wipe(&mut key);
-        match given {
-            Ok(()) => {
-                println!("[login] user {}'s files' key given to the file service", user.number);
-                true
-            }
-            Err(error) => {
-                println!("[login] user {}'s files' key: the file service: {}", user.number, error.describe());
-                false
+    /// id), given to the file service - and wiped here. What it was given
+    /// with: the session's hold and number (k184-rest-1), for
+    /// `user_key_take`; on a disk made without per-user keys, None and
+    /// nothing said.
+    fn user_key_give(&self, user: &User) -> Option<(Handle, u32)> {
+        let files = self.files.as_ref()?;
+        let volume = taaj::session::keyed_volume(files, user.number, "login")?;
+        let admin = self.keyring_admin()?;
+        taaj::session::files_key_give(files, &admin, user.number, &volume, "login")
+    }
+
+    /// Their files' key taken back at the session's end: locked again
+    /// (`taaj::session::files_key_take`).
+    fn user_key_take(&self, user: &User, held: (Handle, u32)) {
+        match self.files.as_ref() {
+            Some(files) => taaj::session::files_key_take(files, user.number, held, "login"),
+            None => {
+                let _ = taaj::close(held.0);
             }
         }
     }
 
-    /// Their files' key taken back at the session's end: locked again.
-    fn user_key_take(&self, user: &User) {
-        let (Some(files), Ok(number)) = (self.files.as_ref(), u16::try_from(user.number)) else { return };
-        match files.user_key_remove("/", number) {
-            Ok(()) => println!("[login] user {}'s files locked again", user.number),
-            Err(error) => println!("[login] user {}'s files' key: not taken back: {}", user.number, error.describe()),
-        }
-    }
-
-    fn user_names(&self, user: &User, ring: Option<Handle>) -> Result<Handle, &'static str> {
-        use taaj::files::open;
+    /// A user's session's names (K108): `taaj::session::names` - their
+    /// view of the disk as `files` and `files.look` (users-1), their own
+    /// directory in the tmp service as `tmp` and `tmp.look`, and those of
+    /// USER_NAMES this shell has (users-2's Give) - with their key ring
+    /// (users-4) as `keyring` and their session's own door as `windows`.
+    /// The channel, or why not.
+    fn user_names(&self, user: &User, ring: Option<Handle>, door: Option<Handle>) -> Result<Handle, &'static str> {
         // Their key ring (users-4) is the session's "keyring"; closed if
         // the session is not made.
         let close_ring = || {
@@ -681,47 +1506,45 @@ impl Shell {
             close_ring();
             return Err("no file service");
         };
-        let home = alloc::format!("/{}", user.home());
-        // Made if an administrator took it away: the view needs it.
-        if let Err(why) = self.make_home(user) {
-            close_ring();
-            return Err(why);
-        }
-        let view = |flags| files.open(&home, open::VIEW | open::DIRECTORY | open::READ | flags).and_then(|file| file.share());
-        let Ok(tmp) = self.services.lookup("tmp").map(Files::new) else {
-            close_ring();
-            return Err("no tmp service");
-        };
-        let _ = tmp.make_directory("/home");
-        match tmp.make_directory(&home) {
-            Ok(()) | Err(FileError::Refused(Status::Exists)) => {}
-            Err(_) => {
-                close_ring();
-                return Err("no directory in /tmp");
-            }
-        }
-        let own = |flags| tmp.open(&home, open::DIRECTORY | open::READ | flags).and_then(|file| file.share());
-        let mut handed: Vec<(&str, Handle)> = Vec::new();
-        let close = |handed: &[(&str, Handle)]| close_all(handed.iter().map(|&(_, handle)| handle));
-        for (name, made) in [("files", view(open::WRITE)), ("files.look", view(0)), ("tmp", own(open::WRITE)), ("tmp.look", own(0))] {
-            match made {
-                Ok(handle) => handed.push((name, handle)),
-                Err(_) => {
-                    close(&handed);
-                    close_ring();
-                    return Err("the view of the disk could not be opened");
-                }
-            }
-        }
+        let mut extra: Vec<(&str, Handle)> = Vec::new();
         if let Some(ring) = ring {
-            handed.push(("keyring", ring));
+            extra.push(("keyring", ring));
         }
-        let have = self.services.list().unwrap_or_default();
-        let names: Vec<(&str, &str)> = USER_NAMES.iter().filter(|name| have.iter().any(|known| known == *name)).map(|&name| (name, name)).collect();
-        // Give takes the handles whatever it answers. The label is a
-        // registry name (lower case, digits, '.', '-'): "session of user
-        // 1001" was refused before it was sent (users64-test's third run).
-        self.services.give(&alloc::format!("session-{}", user.number), &handed, &names).map_err(|_| "the registry did not make its names")
+        // The session's own door as its `windows` (chooser-session-2), in
+        // place of the machine's: every program the session starts - its
+        // shell's, and init's for it - opens its windows there, and its
+        // choices go to the session's own chooser. A copy: the door stays
+        // the log-in's until the session's end.
+        match door.map(|door| taaj::duplicate(door, taaj::rights::SEND | taaj::rights::DUPLICATE | taaj::rights::TRANSFER)) {
+            Some(Ok(copy)) => extra.push(("windows", copy)),
+            Some(Err(_)) => {
+                close_ring();
+                return Err("the session's door could not be copied");
+            }
+            None => {}
+        }
+        // Never the machine's door for a user's session.
+        let wanted: Vec<&str> = USER_NAMES.iter().copied().filter(|&name| name != "windows").collect();
+        // The label is a registry name (lower case, digits, '.', '-'):
+        // "session of user 1001" was refused before it was sent
+        // (users64-test's third run).
+        let home = user.home();
+        let who = taaj::session::Who { number: user.number, home: &home };
+        taaj::session::names(files, &self.services, who, extra, &wanted, &alloc::format!("session-{}", user.number), "login")
+    }
+
+    /// An administrator's session's names (k279-chooser-1): every name
+    /// an extra terminal's shell is given (`Shell::shell_names`: all but
+    /// the keys, the screen, files.unlock and the session door), with
+    /// the session's own door as `windows` in place of the machine's -
+    /// so its programs' windows are the session's, and their choices go
+    /// to its own chooser. The registry's Give, as a user's are; it takes
+    /// the copy of the door whatever it answers.
+    fn admin_names(&self, user: &User, door: Handle) -> Result<Handle, &'static str> {
+        let copy = taaj::duplicate(door, taaj::rights::SEND | taaj::rights::DUPLICATE | taaj::rights::TRANSFER).map_err(|_| "the session's door could not be copied")?;
+        let listed = self.shell_names();
+        let names: Vec<(&str, &str)> = listed.iter().map(String::as_str).filter(|&name| name != "windows").map(|name| (name, name)).collect();
+        self.services.give(&alloc::format!("session-{}", user.number), &[("windows", copy)], &names).map_err(|_| "the registry did not make its names")
     }
 
     /// `useradd [--admin] NAME`, `userdel NAME`, `passwd NAME`, `users`:
@@ -792,7 +1615,7 @@ impl Shell {
                 let made = match files.make_directory(&home) {
                     // A new home: given their key (K184), while empty.
                     Ok(()) => {
-                        self.home_keyed(&home, number, admin);
+                        taaj::session::home_keyed(files, &home, number, "login");
                         files.set_owner(&home, number, number).and_then(|()| files.set_mode(&home, 0o700))
                     }
                     Err(FileError::Refused(Status::Exists)) => files.set_owner(&home, number, number).and_then(|()| files.set_mode(&home, 0o700)),
@@ -823,6 +1646,16 @@ impl Shell {
                     if self.write_users(files, &users).is_ok() {
                         println!("[login] user {} taken out", user.number);
                         say!(self, "userdel: {name} taken out; /{} is kept\n", user.home());
+                        // Their SSH keys (K185, logind-1): nobody logs in
+                        // as a name no user has, and a new user made with
+                        // it later must not find the old one's keys.
+                        if let Some(path) = users::remote::authorized_path(name) {
+                            match files.remove(&alloc::format!("/{path}")) {
+                                Ok(()) => say!(self, "userdel: {name}'s SSH keys taken out\n"),
+                                Err(FileError::Refused(Status::NotFound)) => {}
+                                Err(error) => say!(self, "userdel: {name}'s SSH keys (/{path}) could not be taken out: {}\n", error.describe()),
+                            }
+                        }
                         // Their key ring set aside (users-4), as their home is kept.
                         if let Some(admin) = self.keyring_admin() {
                             if admin.retire(user.number).is_ok() {
@@ -835,27 +1668,180 @@ impl Shell {
                 Err(users::RemoveError::LastAdmin) => self.write(b"userdel: the last administrator stays\n"),
             },
             ("passwd", [name]) => {
-                if !users.iter().any(|user| user.name == *name) {
+                let Some(number) = users.iter().find(|user| user.name == *name).map(|user| user.number) else {
                     return self.write(b"passwd: no such user\n");
-                }
+                };
                 let Some(password) = self.new_password() else { return };
-                if !users::set_password(&mut users, name, password.as_bytes(), Self::salt(), users::NEW_PARAMS) {
-                    return;
-                }
-                // The slot first (K109); a cut before the list: the slot
-                // decides the next log-in, and the list is written again.
-                if self.slot_add("passwd", name, &password).is_some_and(|status| status != lock::OK) {
-                    return;
-                }
-                if self.write_users(files, &users).is_ok() {
-                    say!(self, "passwd: {name}'s password changed\n");
-                    if let Some(user) = users.iter().find(|user| user.name == *name) {
-                        self.ring_follows_password(user.number, name, &password);
-                    }
-                }
+                // The ring first, then the list (keyd-lock-1's second
+                // review, bug 2; keyring::passwd): a screen lock at any time
+                // before the Rewrap makes keyd refuse it, and then nothing
+                // is written. A cut after the Rewrap and before the list:
+                // the ring opens with the new password, the log-in still
+                // takes the old one - `passwd` again mends it (said below).
+                let admin = self.keyring_admin();
+                let refused = core::cell::RefCell::new(String::new());
+                let done = keyring::passwd(
+                    &mut || match admin.as_ref().map(|admin| admin.rewrap(number, password.as_bytes())) {
+                        // No keyring.admin: passwd stops (third review) -
+                        // a ring might be there, and could not follow.
+                        None => keyring::RewrapSaid::NoKeyd,
+                        Some(Ok(())) => keyring::RewrapSaid::Rewrapped,
+                        Some(Err(error)) => {
+                            *refused.borrow_mut() = String::from(error.describe());
+                            match error.status() {
+                                Some(taaj::keyring::REFUSED) => keyring::RewrapSaid::Refused,
+                                Some(taaj::keyring::LOCKED) => keyring::RewrapSaid::NotLive,
+                                Some(taaj::keyring::NO_SUCH) => keyring::RewrapSaid::NoRing,
+                                // keyd answered, and changed nothing.
+                                Some(_) => keyring::RewrapSaid::Failed,
+                                // Sent, and no answer: it may have.
+                                None => keyring::RewrapSaid::Unknown,
+                            }
+                        }
+                    },
+                    &mut || {
+                        // The slot first (K109); a cut before the list: the
+                        // slot decides the next log-in, and the list is
+                        // written again.
+                        users::set_password(&mut users, name, password.as_bytes(), Self::salt(), users::NEW_PARAMS)
+                            && !self.slot_add("passwd", name, &password).is_some_and(|status| status != lock::OK)
+                            && self.write_users(files, &users).is_ok()
+                    },
+                    // A logged-out user's ring: the new password tried on
+                    // it before the list is written. One it opens already
+                    // (a Rewrap before a cut, passwd run again with the
+                    // same password) is kept (third review, bug 1); the
+                    // Session's channel is let go of at once, and the ring
+                    // locked again with it. Only FORGED - a real wrong
+                    // password - lets it be set aside: keyd's backoff
+                    // ("too soon after a wrong password"), a full table,
+                    // its disk or no answer say nothing about the password
+                    // (fourth review).
+                    &mut || match admin.as_ref().map(|admin| admin.session(number, password.as_bytes())) {
+                        Some(Ok(_)) => keyring::RingTry::Opens,
+                        Some(Err(error)) if error.status() == Some(taaj::keyring::FORGED) => keyring::RingTry::Forged,
+                        // No password opens it (fifth review): set aside as
+                        // for a wrong one, never "try again" for ever.
+                        Some(Err(error)) if error.status() == Some(taaj::keyring::DAMAGED) => keyring::RingTry::Damaged,
+                        // The reason said as it is (fifth review).
+                        Some(Err(error)) => {
+                            *refused.borrow_mut() = match error.status() {
+                                Some(taaj::keyring::STORAGE) => String::from("keyd's disk refused - check the disk"),
+                                // keyd's own why (its backoff, its table), or
+                                // "keyd did not answer" and the like.
+                                _ => String::from(error.describe()),
+                            };
+                            keyring::RingTry::Other
+                        }
+                        None => {
+                            *refused.borrow_mut() = String::from("no keyd (keyring.admin) here");
+                            keyring::RingTry::Other
+                        }
+                    },
+                    &mut || match admin.as_ref().map(|admin| admin.retire(number)) {
+                        Some(Ok(())) => true,
+                        Some(Err(error)) => {
+                            *refused.borrow_mut() = String::from(error.describe());
+                            false
+                        }
+                        None => false,
+                    },
+                );
+                self.passwd_said(done, number, name, &refused.borrow());
             }
-            _ => self.write(b"usage: users; useradd [--admin] NAME; userdel NAME; passwd NAME\n"),
+            ("sshkey", ["list", name]) => self.ssh_keys_list(&users, name),
+            ("sshkey", ["add", name, line @ ..]) if !line.is_empty() => self.ssh_key_add(files, &users, name, &line.join(" ")),
+            ("sshkey", ["remove", name, n]) => self.ssh_key_remove(files, &users, name, n),
+            ("sshkey", _) => self.write(b"usage: sshkey list NAME; sshkey add NAME 'ssh-ed25519 AAAA... [comment]'; sshkey remove NAME N\n"),
+            _ => self.write(b"usage: users; useradd [--admin] NAME; userdel NAME; passwd NAME; sshkey list|add|remove NAME ...\n"),
         }
+    }
+
+    /// `sshkey list NAME` (K185, logind-1): the keys `name` may log in
+    /// with over SSH - number, fingerprint, comment - from
+    /// /etc/ssh/authorized/NAME (U1: outside the home, an administrator's).
+    fn ssh_keys_list(&self, users: &[User], name: &str) {
+        let Some(path) = self.ssh_keys_path(users, name) else { return };
+        let text = match self.read_users_file(&path) {
+            Read::Text(text) => text,
+            Read::Missing => return say!(self, "sshkey: {name} has no SSH keys: they cannot log in over SSH\n"),
+            Read::Unreadable => return say!(self, "sshkey: {path} cannot be read\n"),
+        };
+        let keys = users::remote::describe(&text);
+        if keys.is_empty() {
+            return say!(self, "sshkey: {name} has no SSH keys: they cannot log in over SSH\n");
+        }
+        for (n, fingerprint, comment) in keys {
+            say!(self, "{n:>3}  {fingerprint}  {comment}\n");
+        }
+    }
+
+    /// `sshkey add NAME LINE`: an Ed25519 or ECDSA P-256 public key line
+    /// (ssh-ecdsa-1), as `ssh-keygen` writes it into id_ed25519.pub or
+    /// id_ecdsa.pub, added to their list.
+    fn ssh_key_add(&self, files: &Files, users: &[User], name: &str, line: &str) {
+        use users::remote::AddKeyError;
+        let Some(path) = self.ssh_keys_path(users, name) else { return };
+        let text = match self.read_users_file(&path) {
+            Read::Text(text) => text,
+            Read::Missing => String::new(),
+            Read::Unreadable => return say!(self, "sshkey: {path} cannot be read: nothing changed\n"),
+        };
+        let added = match users::remote::add_key(&text, line) {
+            Ok(added) => added,
+            Err(AddKeyError::NotAKey) => return self.write(b"sshkey: not an Ed25519 or ECDSA P-256 public key line ('ssh-ed25519 AAAA... [comment]' or 'ecdsa-sha2-nistp256 AAAA... [comment]', with no options before it)\n"),
+            Err(AddKeyError::TooLong) => return self.write(b"sshkey: one line, of at most 1024 bytes\n"),
+            Err(AddKeyError::Again) => return say!(self, "sshkey: {name} has that key already\n"),
+            Err(AddKeyError::Full) => return say!(self, "sshkey: {name} has as many keys as a list holds ({})\n", users::remote::KEYS_MAX),
+        };
+        if self.write_ssh_keys(files, &path, &added).is_ok() {
+            let fingerprint = users::remote::key_line(line).map(|(key, _)| key.fingerprint()).unwrap_or_default();
+            println!("[login] sshkey: a key added for a user");
+            say!(self, "sshkey: {fingerprint} added for {name}\n");
+        }
+    }
+
+    /// `sshkey remove NAME N`: their Nth key (as `sshkey list` numbers
+    /// them) taken out.
+    fn ssh_key_remove(&self, files: &Files, users: &[User], name: &str, n: &str) {
+        let Some(path) = self.ssh_keys_path(users, name) else { return };
+        let Ok(n) = n.parse::<usize>() else { return self.write(b"sshkey: remove NAME N: N as sshkey list numbers them\n") };
+        let Read::Text(text) = self.read_users_file(&path) else { return say!(self, "sshkey: {name} has no SSH keys\n") };
+        let Some(left) = users::remote::remove_key(&text, n) else { return say!(self, "sshkey: {name} has no key {n}\n") };
+        if self.write_ssh_keys(files, &path, &left).is_ok() {
+            println!("[login] sshkey: a key taken out for a user");
+            say!(self, "sshkey: {name}'s key {n} taken out\n");
+        }
+    }
+
+    /// /etc/ssh/authorized/NAME for a user in the list; None, and said,
+    /// for anyone else.
+    fn ssh_keys_path(&self, users: &[User], name: &str) -> Option<String> {
+        match users::remote::authorized_path(name) {
+            Some(path) if users.iter().any(|user| user.name == name) => Some(alloc::format!("/{path}")),
+            _ => {
+                say!(self, "sshkey: no such user\n");
+                None
+            }
+        }
+    }
+
+    /// A key list written: /etc/private first (it hides the lists from
+    /// users' views, as the user list), the directories made, then the
+    /// file - root's, read and written by root only.
+    fn write_ssh_keys(&self, files: &Files, path: &str, text: &str) -> Result<(), ()> {
+        if let Err(why) = self.private_listed(files) {
+            say!(self, "sshkey: /etc/private: {why}: nothing changed\n");
+            return Err(());
+        }
+        let _ = files.make_directory("/etc/ssh");
+        let _ = files.make_directory(&alloc::format!("/{}", users::remote::AUTHORIZED));
+        if let Err(error) = files.write(path, text.as_bytes()) {
+            say!(self, "sshkey: {path}: {}\n", error.describe());
+            return Err(());
+        }
+        let _ = files.set_mode(path, 0o600);
+        Ok(())
     }
 
     /// keyring.admin, through this shell's own registry channel (the
@@ -864,22 +1850,46 @@ impl Shell {
         self.services.lookup("keyring.admin").ok().map(taaj::keyring::Keyring::on)
     }
 
-    /// User `number`'s key ring (users-4) after `passwd`: wrapped under the
-    /// new password if a session of theirs holds it unlocked; if not (an
+    /// What `passwd` did (keyring::passwd), told the administrator. User
+    /// `number`'s key ring (users-4) is wrapped under the new password if
+    /// a session of theirs holds it unlocked; if no session does (an
     /// administrator's reset, the old password unknown), set aside - a
     /// ring the new password cannot open would refuse every log-in's
-    /// session - and the administrator told.
-    fn ring_follows_password(&self, number: u32, name: &str, password: &str) {
-        use taaj::keyring::{LOCKED, NO_SUCH};
-        let Some(admin) = self.keyring_admin() else { return };
-        match admin.rewrap(number, password.as_bytes()) {
-            Ok(()) => say!(self, "passwd: {name}'s key ring now opens with it\n"),
-            Err(error) if error.status() == Some(NO_SUCH) => {}
-            Err(error) if error.status() == Some(LOCKED) => match admin.retire(number) {
-                Ok(()) => say!(self, "passwd: {name} is not logged in, so their key ring could not be moved to the new password: it was set aside, as /var/keys/users/{number}.retired, and a new one is made at their next log-in\n"),
-                Err(error) => say!(self, "passwd: {name}'s key ring could not be set aside: {}\n", error.describe()),
-            },
-            Err(error) => say!(self, "passwd: {name}'s key ring: {}\n", error.describe()),
+    /// session; if their screen lock keeps it locked, nothing changes.
+    fn passwd_said(&self, done: keyring::PasswdDone, number: u32, name: &str, why: &str) {
+        use keyring::{PasswdDone, RewrapSaid, RingAfter};
+        match done {
+            PasswdDone::Changed(ring) => {
+                say!(self, "passwd: {name}'s password changed\n");
+                match ring {
+                    RingAfter::Rewrapped => say!(self, "passwd: {name}'s key ring now opens with it\n"),
+                    RingAfter::SetAside(true) => say!(self, "passwd: {name} is not logged in, so their key ring could not be moved to the new password: it was set aside, as /var/keys/users/{number}.retired, and a new one is made at their next log-in\n"),
+                    RingAfter::SetAside(false) => say!(self, "passwd: {name}'s key ring could not be set aside: {why}\n"),
+                    // Sixth review: the damaged ring is still there, and
+                    // the next log-in's Session would be refused by it.
+                    RingAfter::DamagedSetAside(false) => say!(self, "passwd: {name}'s key ring is damaged and could not be set aside: {why} - run passwd {name} again\n"),
+                    // Fifth review: no password opens it.
+                    RingAfter::DamagedSetAside(true) => say!(self, "passwd: {name} is not logged in, and their key ring is damaged - no password opens it: it was set aside, as /var/keys/users/{number}.retired, and a new one is made at their next log-in\n"),
+                    RingAfter::FollowsAlready => say!(self, "passwd: {name} is not logged in, and their key ring opens with the new password already: kept\n"),
+                    RingAfter::None => {}
+                }
+            }
+            // A live session's screen lock (keyd-lock-1's review, bug 2):
+            // never set aside, and the list not written.
+            PasswdDone::NothingChanged(RewrapSaid::Refused) => say!(self, "passwd: {name}'s key ring: {why} - nothing changed\n"),
+            PasswdDone::NothingChanged(RewrapSaid::Failed) if !why.is_empty() => say!(self, "passwd: {name}'s key ring: {why} - nothing changed\n"),
+            PasswdDone::NothingChanged(RewrapSaid::NoKeyd) => say!(self, "passwd: no keyd (keyring.admin) here, so {name}'s key ring could not follow a new password - nothing changed\n"),
+            PasswdDone::Unknown => say!(self, "passwd: {name}'s key ring: keyd did not answer ({why}) - unknown: the ring may follow the new password; the password was not changed. Run passwd {name} again with the same new password\n"),
+            // The new password could not be tried on a logged-out ring
+            // (fourth review): never set aside for that.
+            // Fifth review: they are not logged in.
+            PasswdDone::LoggedOutRingAheadOfList => say!(self, "passwd: {name}'s key ring opens with the new password, but the password list could not be written: the old password still logs them in - run passwd {name} again with the same new password\n"),
+            PasswdDone::NotTried => say!(self, "passwd: {name} is not logged in, and the new password could not be tried on their key ring ({why}) - nothing changed, the ring kept. Run passwd {name} again in a while\n"),
+            PasswdDone::NothingChanged(_) => say!(self, "passwd: {name}'s password could not be written - nothing changed\n"),
+            // Mended while they are still logged in with any password, or
+            // after with the same one: the ring then opens with it, and
+            // is kept (third review, bug 1).
+            PasswdDone::RingAheadOfList => say!(self, "passwd: {name}'s key ring opens with the new password, but the password list could not be written: the old password still logs them in - run passwd {name} again while {name} is still logged in, or later with the same new password\n"),
         }
     }
 
@@ -951,6 +1961,9 @@ impl Shell {
         if self.read_users_file(&made) == Read::Missing {
             files.write(&made, b"users were made: a lost or damaged /etc/users never starts without a log-in\n").map_err(|error| failed("/etc/users.made", error))?;
         }
+        // On the disk before "from the next start" is said (write-batch-1:
+        // a write is answered before its commit).
+        files.sync(&alloc::format!("/{}", users::USERS)).map_err(|error| failed("/etc/users", error))?;
         Ok(())
     }
 }

@@ -240,7 +240,7 @@ Where it stops: a hotel can cancel a guest card remotely. A TheTaaJ handle canno
 
 The rights are bits:
 
-`kernel/abi/src/lib.rs:1399-1422`
+`kernel/abi/src/lib.rs:4124-4162`
 ```rust
 /// What a handle permits. A right, once removed, cannot be added back:
 /// duplicates and transfers keep or narrow rights, never widen them.
@@ -443,7 +443,7 @@ Look at the return type of `send`: on failure it gives the message *back* inside
 
 The limits are in the ABI crate, shared by the kernel and every program:
 
-`kernel/abi/src/lib.rs:2159-2173`
+`kernel/abi/src/lib.rs:4164-4354`
 ```rust
 /// Most bytes in one message: 16 KiB (K63, TheTaaJ ipc-3; 1 KiB before).
 /// A file read, a stream's piece, a pipe's write go in one message of up
@@ -1783,8 +1783,8 @@ The shell turns a manifest into (program's name, shell's name) pairs:
 ```rust
 // What each program on the disk is given when run by name (K105): its
 // manifest, `user/manifests/NAME.manifest`, built in - MANIFESTS, each
-// program's name and its text. A program without one is given nothing.
-include!(concat!(env!("OUT_DIR"), "/manifests.rs"));
+// program's name and its text (user/manifests/list.rs). Without one, none.
+include!("../../manifests/list.rs");
 
 /// The names `name`'s manifest gives it: each as (its name for it, the
 /// registry's). None if it has none, or one the shell cannot read.
@@ -1794,7 +1794,7 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
 }
 ```
 
-`include!(concat!(env!("OUT_DIR"), ...))` pastes in Rust source that the build script (`user/build.rs`) wrote from the manifest files at compile time. And when it starts a program:
+`include!` pastes in `user/manifests/list.rs`, a list of `include_str!`s of the manifest files, one per program, written by hand. A host test (`servicefile/tests/user_files.rs`, run by `make user-files-check` before every build of user/) checks that it names every manifest in the directory, in order, and that the shell can read each one. Until buildrs-1 a build script (`user/build.rs`) wrote the list at compile time; it went because cargo hashes the name of the machine that builds into a build script's crate, and from there into every program's, so TheTaaJ could not build the same bytes as the host. And when it starts a program:
 
 `user/src/bin/shell.rs:1942-1982`
 ```rust

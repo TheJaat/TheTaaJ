@@ -11,6 +11,9 @@
 //!   - `home`: only NAME in it;
 //!   - other homes, and the paths listed in `etc/private` (and that file
 //!     itself): not there - NotFound, never listed, never told to a watch;
+//!   - `.clones` (j114-rest-1): not there either - a writable clone holds
+//!     a whole tree as it was, every home and private path in it, under
+//!     names no rule above would catch; clones are the administrator's;
 //!   - everything else: read only.
 //!
 //! Every node opened through a view keeps it (`Node::view`); `..` cannot
@@ -21,6 +24,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::disk::CLONES;
 use crate::nodes::REMOVED;
 use crate::{names, Status, Store};
 
@@ -103,7 +107,7 @@ impl View {
     /// Whether the view shows what `path` names.
     pub fn visible(&self, path: &str) -> bool {
         let first = names(path).next();
-        if first == Some(REMOVED) {
+        if first == Some(REMOVED) || first == Some(CLONES) {
             return false;
         }
         let Some(private) = &self.private else {
@@ -199,10 +203,10 @@ mod tests {
         let v = view("# keys and passwords\netc/users\n/var/keys/\n\n");
         assert_eq!(v.home, "home/ann");
         assert_eq!(v.private.as_deref(), Some(&[String::from("etc/private"), String::from("etc/users"), String::from("var/keys")][..]));
-        for shown in ["", "bin", "bin/ls", "etc", "etc/hosts", "home", "home/ann", "home/ann/notes", "var", "var/log/system.log", "home.txt", "homework/x", "etc/users2"] {
+        for shown in ["", "bin", "bin/ls", "etc", "etc/hosts", "home", "home/ann", "home/ann/notes", "var", "var/log/system.log", "home.txt", "homework/x", "etc/users2", ".clones2"] {
             assert!(v.visible(shown), "{shown} hidden");
         }
-        for hidden in ["home/bob", "home/bob/notes", "home/an", "home/anne", "home/anne/x", "etc/users", "etc/private", "var/keys", "var/keys/ring", REMOVED, ".taaj-removed/3"] {
+        for hidden in ["home/bob", "home/bob/notes", "home/an", "home/anne", "home/anne/x", "etc/users", "etc/private", "var/keys", "var/keys/ring", REMOVED, ".taaj-removed/3", CLONES, ".clones/c", ".clones/c/home/bob/notes", ".clones/c/home/ann/x"] {
             assert!(!v.visible(hidden), "{hidden} shown");
         }
         assert!(v.mine("home/ann") && v.mine("home/ann/x") && !v.mine("home") && !v.mine("") && !v.mine("home/annex"));

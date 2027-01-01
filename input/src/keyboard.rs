@@ -73,6 +73,34 @@ impl Keyboard {
         self.decoder.layout()
     }
 
+    /// The layout in use: the chosen one, or US after Alt+Shift
+    /// (layouts-2, `Decoder::active`).
+    pub fn active_layout(&self) -> Layout {
+        self.decoder.active()
+    }
+
+    /// The layout the panel shows (layout-shown-1): the one in use,
+    /// whenever the chosen one is not US - so Russian shows `ru`, and `us`
+    /// after Alt+Shift, telling which of the two the keys make now. With
+    /// US chosen, nothing: Alt+Shift has nothing to switch to there, and a
+    /// panel that shows nothing for US is the panel every boot test has
+    /// always seen.
+    pub fn shown_layout(&self) -> Option<Layout> {
+        (self.layout() != Layout::Us).then(|| self.active_layout())
+    }
+
+    /// The last Alt+Shift switch, once: from, to (`Decoder::take_switch`).
+    pub fn take_switch(&mut self) -> Option<(Layout, Layout)> {
+        self.decoder.take_switch()
+    }
+
+    /// Whether a held key repeats: `repeats`, and Caps Lock where the
+    /// layout in use makes it a Backspace (layouts-2: Colemak), which
+    /// repeats as Backspace does.
+    fn repeats(&self, code: u16) -> bool {
+        repeats(code) || (code == 58 && self.decoder.active().caps_is_backspace())
+    }
+
     pub fn is_down(&self, code: u16) -> bool {
         let code = usize::from(code);
         code < KEYS && self.down[code / 64] & (1 << (code % 64)) != 0
@@ -97,7 +125,7 @@ impl Keyboard {
         let bytes = self.decode(code, down);
         // The newest key down repeats, as on every desktop; its up ends
         // that - an older key still held does not start again.
-        if down && repeats(code) {
+        if down && self.repeats(code) {
             self.repeating = Some(code);
             self.repeat.held(None, now); // a new key: its delay from now
             self.repeat.held(Some(code), now);
@@ -132,10 +160,219 @@ impl Keyboard {
     }
 }
 
+/// The keys the drivers said are down, as they said them (K285): before
+/// sticky, slow and mouse keys, which may hold a key back or take it, so
+/// that `Keyboard`'s own set would miss some. When a driver starts again
+/// (`abi::display::KEYS_UP`) the display lets go of each one here, as if
+/// its up had come - through every layer, as a real up goes.
+pub struct KeysDown {
+    down: [u64; KEYS / 64],
+}
+
+impl Default for KeysDown {
+    fn default() -> KeysDown {
+        KeysDown::new()
+    }
+}
+
+impl KeysDown {
+    pub const fn new() -> KeysDown {
+        KeysDown { down: [0; KEYS / 64] }
+    }
+
+    /// A driver's KEY: `code` went down or up. Codes past KEY_MAX are
+    /// not kept (`Keyboard::key` drops them too).
+    pub fn key(&mut self, code: u16, down: bool) {
+        let index = usize::from(code);
+        if index >= KEYS {
+            return;
+        }
+        if down {
+            self.down[index / 64] |= 1 << (index % 64);
+        } else {
+            self.down[index / 64] &= !(1 << (index % 64));
+        }
+    }
+
+    pub fn is_down(&self, code: u16) -> bool {
+        let code = usize::from(code);
+        code < KEYS && self.down[code / 64] & (1 << (code % 64)) != 0
+    }
+
+    /// Every key down, lowest code first, given to `up` - and none down
+    /// any more.
+    pub fn take_all(&mut self, mut up: impl FnMut(u16)) {
+        let down = core::mem::replace(&mut self.down, [0; KEYS / 64]);
+        for (word, bits) in down.iter().enumerate() {
+            let mut bits = *bits;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                up((word * 64 + bit) as u16);
+            }
+        }
+    }
+}
+
+/// Each keyboard driver's keys apart (K285, small-display-1): a
+/// `KeysDown` per driver number (`abi::display::KEY_FROM_*`; 0 for a
+/// KEY that named none). When one driver starts again, only the keys it
+/// said are down are let go - and of those, only the ones no other
+/// driver also holds: the display has one state per code, so a key held
+/// on two keyboards stays down while the other still holds it.
+pub struct DriverKeys {
+    sources: [KeysDown; abi::display::KEY_SOURCES],
+}
+
+impl Default for DriverKeys {
+    fn default() -> DriverKeys {
+        DriverKeys::new()
+    }
+}
+
+impl DriverKeys {
+    pub const fn new() -> DriverKeys {
+        DriverKeys { sources: [const { KeysDown::new() }; abi::display::KEY_SOURCES] }
+    }
+
+    /// Driver `source`'s KEY. A number past the last is not kept (the
+    /// display refuses such a message before this).
+    pub fn key(&mut self, source: u8, code: u16, down: bool) {
+        if let Some(keys) = self.sources.get_mut(usize::from(source)) {
+            keys.key(code, down);
+        }
+    }
+
+    /// Whether any driver holds `code` down.
+    pub fn is_down(&self, code: u16) -> bool {
+        self.sources.iter().any(|keys| keys.is_down(code))
+    }
+
+    /// Driver `source` started again: its keys forgotten, and each that
+    /// no other driver holds given to `up`, lowest code first. Source 0
+    /// (a KEYS_UP that named no driver) is every driver's: all let go.
+    pub fn let_go(&mut self, source: u8, mut up: impl FnMut(u16)) {
+        if source == 0 {
+            let mut all = KeysDown::new();
+            for keys in self.sources.iter_mut() {
+                keys.take_all(|code| all.key(code, true));
+            }
+            all.take_all(up);
+            return;
+        }
+        let Some(keys) = self.sources.get_mut(usize::from(source)) else { return };
+        let mut held = core::mem::take(keys);
+        held.take_all(|code| {
+            if !self.is_down(code) {
+                up(code);
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::usb::{REPEAT_DELAY, REPEAT_INTERVAL};
+
+    /// Every code `take_all` gives, in order.
+    fn all_up(keys: &mut KeysDown) -> Vec<u16> {
+        let mut out = Vec::new();
+        keys.take_all(|code| out.push(code));
+        out
+    }
+
+    #[test]
+    fn keys_down_gives_every_held_key_up_once() {
+        let mut keys = KeysDown::new();
+        assert!(all_up(&mut keys).is_empty());
+        // Codes at each word's edges, and the last kept one.
+        for code in [0, 63, 64, 127, 128, 0x2FF, 30] {
+            keys.key(code, true);
+        }
+        keys.key(127, false);
+        // A second down changes nothing; past KEY_MAX is not kept.
+        keys.key(30, true);
+        keys.key(0x300, true);
+        keys.key(u16::MAX, true);
+        assert!(keys.is_down(30) && !keys.is_down(127) && !keys.is_down(0x300));
+        assert_eq!(all_up(&mut keys), [0, 30, 63, 64, 128, 0x2FF]);
+        // Taken: nothing down now, and nothing given a second time.
+        assert!(!keys.is_down(30));
+        assert!(all_up(&mut keys).is_empty());
+    }
+
+    fn let_go(keys: &mut DriverKeys, source: u8) -> Vec<u16> {
+        let mut out = Vec::new();
+        keys.let_go(source, |code| out.push(code));
+        out
+    }
+
+    /// K285's second half: one driver's restart lets go of its own keys,
+    /// not another's - and not a key another driver holds too.
+    #[test]
+    fn a_drivers_restart_lets_go_of_its_own_keys_only() {
+        use abi::display::{KEY_FROM_PS2 as PS2, KEY_FROM_USB as USB, KEY_SOURCES};
+        let mut keys = DriverKeys::new();
+        keys.key(PS2, 30, true);
+        keys.key(PS2, 42, true);
+        keys.key(USB, 36, true);
+        keys.key(USB, 42, true);
+        // A number past the last is not kept.
+        keys.key(KEY_SOURCES as u8, 50, true);
+        assert!(!keys.is_down(50));
+        // USB starts again: J let go; Shift stays down, PS/2 holds it.
+        assert_eq!(let_go(&mut keys, USB), [36]);
+        assert!(keys.is_down(30) && keys.is_down(42) && !keys.is_down(36));
+        assert!(let_go(&mut keys, USB).is_empty());
+        // PS/2's Shift up, then PS/2 starts again: only A is left.
+        keys.key(PS2, 42, false);
+        assert_eq!(let_go(&mut keys, PS2), [30]);
+        assert!(!keys.is_down(30));
+        // A number past the last lets go of nothing.
+        keys.key(PS2, 1, true);
+        assert!(let_go(&mut keys, KEY_SOURCES as u8).is_empty());
+        assert!(keys.is_down(1));
+    }
+
+    /// A KEYS_UP that names no driver (the four-byte form) lets go of
+    /// every driver's keys, each once, as before K285's second half.
+    #[test]
+    fn a_restart_naming_no_driver_lets_go_of_every_drivers_keys() {
+        use abi::display::{KEY_FROM_BLUETOOTH as BT, KEY_FROM_PS2 as PS2, KEY_FROM_VIRTIO as VIRTIO};
+        let mut keys = DriverKeys::new();
+        keys.key(0, 2, true);
+        keys.key(PS2, 30, true);
+        keys.key(VIRTIO, 30, true);
+        keys.key(BT, 0x2FF, true);
+        assert_eq!(let_go(&mut keys, 0), [2, 30, 0x2FF]);
+        for code in [2, 30, 0x2FF] {
+            assert!(!keys.is_down(code));
+        }
+        assert!(let_go(&mut keys, 0).is_empty());
+    }
+
+    /// The display's path for a driver restarted with a key held: the
+    /// key's repeat stops, and its next press is a press, not dropped as
+    /// the keyboard's own repeat (usbtwo64-test's lost Enter, K285).
+    #[test]
+    fn a_held_key_let_go_stops_repeating_and_presses_again() {
+        let mut keyboard = Keyboard::new();
+        let mut keys = KeysDown::new();
+        const J: u16 = 36;
+        keys.key(J, true);
+        assert!(keyboard.key(J, true, 0).is_some());
+        assert!(keyboard.due(REPEAT_DELAY).is_some_and(|press| press.repeat));
+        // The driver restarts: its up never came.
+        let mut ups = Vec::new();
+        keys.take_all(|code| ups.push(keyboard.key(code, false, REPEAT_DELAY + 1)));
+        assert_eq!(ups.len(), 1);
+        assert!(ups[0].is_some_and(|press| !press.down && press.code == J));
+        assert_eq!(keyboard.next(), None);
+        assert_eq!(keyboard.due(REPEAT_DELAY + 10 * REPEAT_INTERVAL), None);
+        // Pressed again: a press.
+        assert!(keyboard.key(J, true, REPEAT_DELAY + 20 * REPEAT_INTERVAL).is_some_and(|press| press.down && !press.repeat));
+    }
 
     const SHIFT: u16 = 42;
     const CONTROL: u16 = 29;
@@ -186,6 +423,67 @@ mod tests {
         assert_eq!(typed(&mut keyboard, &[23]), [3]);
         keyboard.key(CONTROL, false, 0);
         assert_eq!(typed(&mut keyboard, &[23]), b"c");
+    }
+
+    #[test]
+    fn colemaks_caps_lock_repeats_as_backspace() {
+        // layouts-2: Colemak's Caps Lock is a Backspace, held it repeats.
+        let mut keyboard = Keyboard::new();
+        keyboard.set_layout(Layout::Colemak);
+        let press = keyboard.key(58, true, 0).unwrap();
+        assert_eq!(press.bytes.unwrap().as_bytes(), b"\x08");
+        let due = keyboard.next().expect("a repeat is due");
+        let again = keyboard.due(due).unwrap();
+        assert!(again.repeat);
+        assert_eq!(again.bytes.unwrap().as_bytes(), b"\x08");
+        keyboard.key(58, false, due);
+        // Elsewhere Caps Lock is a lock and does not repeat.
+        keyboard.set_layout(Layout::Us);
+        keyboard.key(58, true, due);
+        assert_eq!(keyboard.next(), None);
+        keyboard.key(58, false, due);
+        // And after Alt+Shift (US in use), not either.
+        keyboard.set_layout(Layout::Colemak);
+        for (code, down) in [(56, true), (42, true), (42, false), (56, false)] {
+            keyboard.key(code, down, due);
+        }
+        assert_eq!((keyboard.layout(), keyboard.active_layout()), (Layout::Colemak, Layout::Us));
+        assert_eq!(keyboard.take_switch(), Some((Layout::Colemak, Layout::Us)));
+        keyboard.key(58, true, due);
+        assert_eq!(keyboard.next(), None);
+    }
+
+    #[test]
+    fn the_panel_shows_the_layout_in_use_unless_us_is_chosen() {
+        // layout-shown-1: US chosen, nothing - Alt+Shift switches nothing.
+        let mut keyboard = Keyboard::new();
+        assert_eq!(keyboard.shown_layout(), None);
+        for (code, down) in [(56, true), (42, true), (42, false), (56, false)] {
+            keyboard.key(code, down, 0);
+        }
+        assert_eq!(keyboard.take_switch(), None);
+        assert_eq!(keyboard.shown_layout(), None);
+        // Russian chosen: `ru`; Alt+Shift, `us`; again, `ru`.
+        keyboard.set_layout(Layout::Ru);
+        assert_eq!(keyboard.shown_layout(), Some(Layout::Ru));
+        for (code, down) in [(56, true), (42, true), (42, false), (56, false)] {
+            keyboard.key(code, down, 0);
+        }
+        assert_eq!(keyboard.take_switch(), Some((Layout::Ru, Layout::Us)));
+        assert_eq!(keyboard.shown_layout(), Some(Layout::Us));
+        for (code, down) in [(42, true), (56, true), (56, false), (42, false)] {
+            keyboard.key(code, down, 0);
+        }
+        assert_eq!(keyboard.shown_layout(), Some(Layout::Ru));
+        // US chosen again: nothing shown, as at the start.
+        keyboard.set_layout(Layout::Us);
+        assert_eq!(keyboard.shown_layout(), None);
+        // Every short name fits the room the clock leaves: six letters.
+        for layout in Layout::ALL {
+            assert!(layout.short().len() <= 6 && !layout.short().is_empty(), "{}", layout.name());
+        }
+        assert_eq!(Layout::Colemak.short(), "cmk");
+        assert_eq!(Layout::Ru.short(), "ru");
     }
 
     #[test]

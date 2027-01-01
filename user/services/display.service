@@ -19,13 +19,23 @@ grant crashes read write
 grant hold send receive
 # Its names, last (startup handle 10): settingsd's "settings.change",
 # where reduce motion is kept (K231, `desktop.reduce-motion`) - read and
-# watched as the display starts, written when the user changes it.
+# watched as the display starts, written when the user changes it. And
+# the power service's watch (K159): the panel's battery and source.
 grant names send
 # The file chooser's requests (K279), startup handle 11: programs' requests
 # for a file, passed on with a channel for each.
 grant chooser.out send
-uses settings.change
+# Its session door (K279, k279-door-1), startup handle 12: SESSION from
+# the log-in alone - "windows.sessions", which only init's shell is
+# given (never a user's or an administrator's session, nor a program by
+# default). SESSION on "windows" is refused.
+grant windows.sessions.in receive
+# And /system (K275, k275-menu-1): the panel menu's entries, each
+# package's /system/apps/NAME.entry - read only, as the packages service
+# shows every program; only the entries are read.
+uses settings.change power.watch packages
 serves display screen send delegable
 serves windows windows.out send
+serves windows.sessions windows.sessions.out send
 watch display.ping.tx ping 200
 priority interactive

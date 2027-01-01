@@ -16,15 +16,25 @@
 //! ```text
 //!  x86_64 (variant II)   [ TLS block ][ TCB: self, record ]
 //!                                     ^ FS base: `mov rax, fs:0` gives it back
+//!  i686 (variant II)     [ TLS block ][ TCB: self, record ]
+//!                                     ^ GS base: `mov eax, gs:0` gives it back
 //!  AArch64 (variant I)   [ TCB: record, 0 ][ padding ][ TLS block ]
 //!                        ^ TPIDR_EL0
 //!  RISC-V (variant I,    [ TCB: record, 0 ][ padding ][ TLS block ]
 //!   no gap)                               ^ tp
 //! ```
 //!
+//! K166's CPUs each take one of those: s390x (access registers a0:a1)
+//! and SPARC64 (%g7) x86's; ARMv7-A (TPIDRURO) AArch64's, its TCB two
+//! 4-byte words; RISC-V 32 (tp) and LoongArch64 ($tp) RISC-V 64's; and
+//! PowerPC64 (r13) and MIPS64 (UserLocal) RISC-V's with tp 0x7000
+//! further on (`TP_BIAS`).
+//!
 //! The TCB (thread control block) is two words. On x86_64 its first
 //! word holds its own address, which the x86_64 ABI asks for at FS:0,
-//! and the second the record's; on AArch64 the first holds the record's
+//! and the second the record's; i686 the same through GS (i386's ABI
+//! asks for the address at GS:0: K175, the k175-6b journal entry says
+//! what the kernel keeps in GS); on AArch64 the first holds the record's
 //! (the ABI keeps both for the system); on RISC-V, whose ABI puts the
 //! block itself at tp (aligned as its address is), the TCB is the two
 //! words below tp, the first the record's. So the running thread finds
@@ -48,7 +58,7 @@
 //!
 //! ```text
 //!  pthread_mutex_t   [kind | depth << 8][owner's id | WAITING]   8 bytes
-//!  pthread_cond_t    [sequence]                                  4 bytes
+//!  pthread_cond_t    [sequence][clock][mutex]                    16 bytes, 12 on i686
 //!  pthread_rwlock_t  [readers, or WRITER][sequence]              8 bytes
 //!  pthread_once_t    [0 not run, 1 running, 2 done]              4 bytes
 //! ```
@@ -62,7 +72,7 @@ use core::alloc::Layout;
 use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_long, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use taaj::sync::Mutex;
 
@@ -167,12 +177,49 @@ pub struct Thread {
     /// Its slot in signal.c's table of threads' signals - its mask, and
     /// what is pending for it (sigmask-thread-1). 0 for the main thread.
     signal_slot: c_int,
+    /// The thread as signal.c names it (`__taaj_signal_target`): its
+    /// slot and that slot's generation, so that pthread_kill after its
+    /// end does not signal a new thread given the slot (sigqueue-1, the
+    /// second review, finding 10). 0 for the main thread (slot 0, never
+    /// given before).
+    signal_target: i64,
     /// How deep it is in parts where no signal handler may run on it
-    /// (`signals_wait`): the descriptor table's lock (descriptors.rs).
-    /// A signal that comes then waits in signal.c's `pending` until the
-    /// part is left (wake-lost-1).
+    /// (`signals_wait`): the descriptor table's lock (descriptors.rs),
+    /// the heap's and malloc's (signal-safe-1), spawn.rs's lists of
+    /// children, the timers'. A signal that comes then waits in
+    /// signal.c's `deferred` until the part is left (wake-lost-1).
+    /// Only this thread touches it - and signal.c's dispatch, which runs
+    /// on this thread, between two of its instructions - so a plain load
+    /// and store change it (`signals_wait`), no locked instruction.
     signals_wait: AtomicU32,
+    /// 1 once a signal was deferred while `signals_wait` was above 0
+    /// (`__taaj_signals_must_wait`), until the part's end sees to it
+    /// (`signals_go_noting`): a part that is left with nothing deferred -
+    /// nearly every malloc - calls nothing of signal.c's.
+    signals_deferred: AtomicU32,
+    /// Whether it may run its start function yet (threads-sched-1): 0
+    /// (no wait), GATE_WAIT while pthread_create gives it the policy its
+    /// attributes ask, GATE_GO once given, GATE_DROP if the kernel would
+    /// not - then it ends without running a line of the program's.
+    gate: AtomicU32,
+    /// 1 while pthread_create still touches the record after starting
+    /// its thread (the kernel number stored, the gate opened or closed
+    /// and woken), 0 once it never will again. The thread may end - and
+    /// another thread's free_ended or pthread_join reach for the record
+    /// - before that: neither frees it while this is 1, so the creator
+    /// never writes or wakes freed memory (the independent review of
+    /// threads-sched-1; `kernel`'s store had the same window before).
+    creator: AtomicU32,
+    /// A gated thread's signal mask to be (threads-sched-2): its
+    /// creator's at pthread_create. It waits at the gate with every
+    /// signal blocked, and takes this as its mask at GATE_GO
+    /// (`__taaj_signal_thread_new`'s comment says why).
+    start_mask: u64,
 }
+
+const GATE_WAIT: u32 = 1;
+const GATE_GO: u32 = 2;
+const GATE_DROP: u32 = 3;
 
 /// locale.h's LC_GLOBAL_LOCALE: ((locale_t)-1).
 const LC_GLOBAL_LOCALE: *mut c_void = usize::MAX as *mut c_void;
@@ -203,7 +250,12 @@ impl Thread {
             cache: heap::pieces::Cache::new(),
             locale: LC_GLOBAL_LOCALE,
             signal_slot: 0,
+            signal_target: 0,
             signals_wait: AtomicU32::new(0),
+            signals_deferred: AtomicU32::new(0),
+            gate: AtomicU32::new(0),
+            creator: AtomicU32::new(0),
+            start_mask: 0,
         }
     }
 }
@@ -281,24 +333,64 @@ struct LateParts {
     free: Option<(i64, i64)>,
 }
 static LATE_PARTS: Mutex<LateParts> = Mutex::new(LateParts { parts: [(0, 0, 0); LATE_PARTS_MAX], count: 0, free: None });
-/// The TCB's size: two words.
-const TCB: usize = 16;
+/// The TCB's size: two words (16 bytes on the 64-bit CPUs, 8 on i686).
+#[cfg(not(target_arch = "s390x"))]
+const TCB: usize = 2 * core::mem::size_of::<usize>();
+/// s390x (k172-4): six words. The stack protector's code reads the guard
+/// at the thread pointer plus 40 (clang's and GCC's SystemZ code, glibc's
+/// tcbhead_t.stack_guard), not from `__stack_chk_guard`: the TCB holds
+/// it, `STACK_GUARD_WORD` words in, beside the two the other CPUs keep.
+/// With a TCB of two words the guard was the word after the area - the
+/// heap's - and a function returned to `__stack_chk_fail` whenever that
+/// word changed under it (cmem's first boot on s390x).
+#[cfg(target_arch = "s390x")]
+const TCB: usize = 6 * core::mem::size_of::<usize>();
+/// s390x: where in the TCB, in words from the thread pointer, the
+/// stack protector's guard is (byte 40).
+#[cfg(target_arch = "s390x")]
+pub(crate) const STACK_GUARD_WORD: usize = 5;
+/// PowerPC64 and MIPS64 (K166): their ABIs put the thread pointer
+/// 0x7000 past the TLS block's start, so that a signed 16-bit offset
+/// from it reaches 60 KiB of thread-locals (lld's "adjusted variant I").
+#[cfg(any(target_arch = "powerpc64", target_arch = "mips64"))]
+const TP_BIAS: usize = 0x7000;
+
+/// A program header's size as the kernel copies them (PROGRAM_HEADERS:
+/// the file's own) - ELF64's 56 bytes, ELF32's 32 on i686 (k175-3).
+const PHENT: usize = if cfg!(target_pointer_width = "32") { 32 } else { 56 };
+
+/// The fields of a program header read here: (p_type, p_vaddr,
+/// p_filesz, p_memsz, p_align). ELF32 has them at other places, each a
+/// word of 4 bytes (p_flags after p_memsz), ELF64 a word of 8. In the
+/// CPU's own byte order: the headers are the file's, and a program's
+/// file is in its machine's order (K166: s390x, SPARC64 and PowerPC64's
+/// big-endian build read theirs big-endian; the same on the others).
+fn header_fields(h: &[u8]) -> (u32, u64, u64, u64, u64) {
+    let kind = u32::from_ne_bytes([h[0], h[1], h[2], h[3]]);
+    if PHENT == 32 {
+        let word = |at: usize| u64::from(u32::from_ne_bytes(h[at..at + 4].try_into().unwrap_or([0; 4])));
+        (kind, word(8), word(16), word(20), word(28))
+    } else {
+        let word = |at: usize| u64::from_ne_bytes(h[at..at + 8].try_into().unwrap_or([0; 8]));
+        (kind, word(16), word(32), word(40), word(48))
+    }
+}
 
 /// Finds PT_TLS among the program's headers (the kernel copies them).
 fn read_template() -> Template {
-    let mut headers = [0u8; 56 * 32];
+    let mut headers = [0u8; PHENT * 32];
     let mut found = Template { address: 0, file_size: 0, memory_size: 0, align: 1, reserve: 0 };
     let Ok(total) = taaj::program_headers(&mut headers) else { return found };
-    let word = |h: &[u8], at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap_or([0; 8])) as usize;
     let mut reserve = 0;
-    for h in headers[..total.min(headers.len())].chunks_exact(56) {
-        match u32::from_le_bytes(h[0..4].try_into().unwrap_or([0; 4])) {
+    for h in headers[..total.min(headers.len())].chunks_exact(PHENT) {
+        let (kind, address, file_size, memory_size, align) = header_fields(h);
+        match kind {
             PT_TLS => {
                 found = Template {
-                    address: word(h, 16),
-                    file_size: word(h, 32),
-                    memory_size: word(h, 40),
-                    align: word(h, 48).max(1),
+                    address: address as usize,
+                    file_size: file_size as usize,
+                    memory_size: memory_size as usize,
+                    align: (align as usize).max(1),
                     reserve: 0,
                 }
             }
@@ -317,15 +409,25 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
     // 16) - and with a reserve, RESERVE_ALIGN, so that a late library's
     // part, placed by imaged from the thread pointer, is on its own.
     let align = t.align.max(16).max(if t.reserve > 0 { RESERVE_ALIGN } else { 1 }).next_power_of_two();
-    // x86_64: the block ends where the TCB begins, the thread pointer;
+    // x86_64 and i686: the block ends where the TCB begins, the thread pointer;
     // the linker placed each variable at a negative offset from it of
     // the block's size rounded up to its alignment. AArch64: the block
     // begins after the TCB, at 16 rounded up to its alignment. RISC-V:
     // below.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64")))]
     let block = t.memory_size.next_multiple_of(t.align);
-    // The reserve (shlib-9) below the block on x86_64.
-    #[cfg(target_arch = "x86_64")]
+    // The reserve (shlib-9) below the block on x86_64 (and i686).
+    // The block's start is where the template's own address puts it
+    // modulo its alignment, as lld counts for x86 (its getTlsTpOffset:
+    // memsz, plus (-address - memsz) mod align, below tp) - the same as
+    // `block` when the template is on its alignment, as user.ld puts it;
+    // RISC-V's ctls check, built for i686 too (k175-5b-2), puts it 32
+    // past a multiple of 64, and every thread-local was then 32 bytes off.
+    // K166: s390x and SPARC64 are variant II too, laid out as x86's
+    // (lld counts their offsets the same way).
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64"))]
     let (size, tp_offset, block_offset) = {
+        let block = t.memory_size + (t.address.wrapping_neg().wrapping_sub(t.memory_size) & (t.align - 1));
         let tp = (block + t.reserve).next_multiple_of(align);
         (tp + TCB, tp, tp - block)
     };
@@ -339,7 +441,8 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
     // 2026-12-07: "the main thread's thread-locals start as the template
     // says" and three more failed).
     // The reserve (shlib-9) after the block on AArch64.
-    #[cfg(target_arch = "aarch64")]
+    // ARMv7-A (K166) the same, its TCB two 4-byte words as lld counts.
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     let (size, tp_offset, block_offset) = {
         let start = TCB + (t.address.wrapping_sub(TCB) & (t.align - 1));
         (start + block + t.reserve, 0, start)
@@ -350,10 +453,22 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
     // counts for RISC-V. The TCB goes below tp instead: tp is `align`
     // into the area (at least 16, so the TCB's two words fit before it),
     // and the area is aligned to `align`, so tp is too.
-    #[cfg(target_arch = "riscv64")]
+    // RISC-V 32 and LoongArch64 (K166) the same: lld counts theirs as
+    // RISC-V 64's.
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64"))]
     let (size, tp_offset, block_offset) = {
         let start = align + (t.address & (t.align - 1));
         (start + block, align, start)
+    };
+    // PowerPC64 and MIPS64 (K166): RISC-V's area, with the thread
+    // pointer TP_BIAS past where the block's alignment is counted from -
+    // outside the area when the block is smaller than that, which is
+    // only an address: nothing is read or written through tp itself.
+    // The TCB is the two words below that place, as on RISC-V.
+    #[cfg(any(target_arch = "powerpc64", target_arch = "mips64"))]
+    let (size, tp_offset, block_offset) = {
+        let start = align + (t.address & (t.align - 1));
+        (start + block, align + TP_BIAS, start)
     };
     (size, align, tp_offset, block_offset)
 }
@@ -368,11 +483,11 @@ fn reserve_range(t: &Template) -> Option<(i64, i64)> {
         return None;
     }
     let (size, _, tp_offset, block_offset) = area_layout(t);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64"))]
     let range = Some((-(tp_offset as i64), block_offset as i64 - tp_offset as i64));
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     let range = Some(((size - t.reserve) as i64, size as i64));
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "powerpc64", target_arch = "mips64"))]
     let range = None;
     let _ = (size, tp_offset, block_offset);
     range
@@ -439,7 +554,7 @@ pub(crate) fn add_late_parts(new: &[(i64, usize, usize, usize)]) {
         late.parts[n] = (at, template, bytes);
         late.count += 1;
         if let Some((low, high)) = late.free.as_mut() {
-            if cfg!(target_arch = "x86_64") {
+            if cfg!(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64")) {
                 *high = (*high).min(at);
             } else {
                 *low = (*low).max(at + size as i64);
@@ -468,6 +583,11 @@ pub(crate) fn thread_pointer() -> usize {
     unsafe {
         core::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, readonly, preserves_flags))
     };
+    // SAFETY: i686 the same through GS (its base the thread pointer).
+    #[cfg(target_arch = "x86")]
+    unsafe {
+        core::arch::asm!("mov {}, gs:0", out(reg) tp, options(nostack, readonly, preserves_flags))
+    };
     // SAFETY: reading TPIDR_EL0.
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -475,6 +595,62 @@ pub(crate) fn thread_pointer() -> usize {
     };
     // SAFETY: reading tp.
     #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, preserves_flags))
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        tp = tp_register();
+    }
+    tp
+}
+
+/// The thread pointer register of K166's CPUs (thread_pointer and
+/// current): LoongArch's $tp (r2), PowerPC64's r13, s390x's access
+/// registers a0 (the high half) and a1, MIPS64's UserLocal (hardware
+/// register 29, read by rdhwr: the kernel enables it, or emulates the
+/// instruction where the CPU has none), SPARC64's %g7, ARMv7-A's
+/// TPIDRURO (user read-only, written by the kernel), RISC-V 32's tp.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "riscv64")))]
+#[inline(always)]
+pub(crate) fn tp_register() -> usize {
+    let tp: usize;
+    // SAFETY: reads a register, nothing else (and so each below).
+    #[cfg(target_arch = "loongarch64")]
+    unsafe {
+        core::arch::asm!("move {}, $tp", out(reg) tp, options(nomem, nostack, preserves_flags))
+    };
+    // SAFETY: reads a register, nothing else.
+    #[cfg(target_arch = "powerpc64")]
+    unsafe {
+        core::arch::asm!("mr {}, 13", out(reg) tp, options(nomem, nostack, preserves_flags))
+    };
+    // SAFETY: reads a register, nothing else.
+    #[cfg(target_arch = "s390x")]
+    unsafe {
+        core::arch::asm!("ear {0}, %a0", "sllg {0}, {0}, 32", "ear {0}, %a1", out(reg) tp,
+                         options(nomem, nostack, preserves_flags))
+    };
+    // SAFETY: reads a register, nothing else.
+    #[cfg(target_arch = "mips64")]
+    unsafe {
+        // Into $3 (v1), the register Linux's emulation of rdhwr is fast
+        // for: a CPU without UserLocal traps here, and its kernel may
+        // emulate only that form.
+        core::arch::asm!("rdhwr $3, $29", out("$3") tp, options(nomem, nostack, preserves_flags))
+    };
+    // SAFETY: reads a register, nothing else.
+    #[cfg(target_arch = "sparc64")]
+    unsafe {
+        core::arch::asm!("mov %g7, {}", out(reg) tp, options(nomem, nostack, preserves_flags))
+    };
+    // SAFETY: reads a register, nothing else.
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        core::arch::asm!("mrc p15, 0, {}, c13, c0, 3", out(reg) tp, options(nomem, nostack, preserves_flags))
+    };
+    // SAFETY: reads a register, nothing else.
+    #[cfg(target_arch = "riscv32")]
     unsafe {
         core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, preserves_flags))
     };
@@ -514,17 +690,26 @@ fn tls_area(record: *mut Thread) -> Option<(*mut u8, Layout, usize)> {
         if t.file_size > 0 {
             ptr::copy_nonoverlapping(t.address as *const u8, area.add(block_offset), t.file_size);
         }
+        // PowerPC64 and MIPS64: the TCB is below the place TP_BIAS
+        // under tp, which is in the area; tp itself may not be.
+        #[cfg(any(target_arch = "powerpc64", target_arch = "mips64"))]
+        area.add(tp_offset - TP_BIAS).cast::<usize>().sub(2).write(record as usize);
+        #[cfg(not(any(target_arch = "powerpc64", target_arch = "mips64")))]
         let tp = area.add(tp_offset).cast::<usize>();
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64"))]
         {
             tp.write(tp as usize);
             tp.add(1).write(record as usize);
         }
-        #[cfg(target_arch = "aarch64")]
+        // s390x: the stack protector's guard, as every thread's TCB has
+        // it (`STACK_GUARD_WORD`).
+        #[cfg(target_arch = "s390x")]
+        tp.add(STACK_GUARD_WORD).write(crate::stack::__stack_chk_guard.load(core::sync::atomic::Ordering::Relaxed));
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
         tp.write(record as usize);
         // RISC-V: the TCB is the two words below tp; its first says
-        // where the record is.
-        #[cfg(target_arch = "riscv64")]
+        // where the record is. RISC-V 32 and LoongArch64 the same.
+        #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64"))]
         tp.sub(2).write(record as usize);
     }
     Some((area, layout, area as usize + tp_offset))
@@ -584,14 +769,22 @@ pub(crate) fn kernel_id(pthread: usize) -> Option<u64> {
 
 extern "C" {
     /// signal.c: a slot for a thread about to start, with the caller's
-    /// mask; -1 if there is none.
-    fn __taaj_signal_thread_new() -> c_int;
+    /// mask - or, `hold` non-null (a gated thread), with every signal
+    /// blocked and the caller's mask in *hold; -1 if there is none.
+    fn __taaj_signal_thread_new(hold: *mut u64) -> c_int;
+    /// signal.c: the running thread's mask set to `mask`, as it leaves
+    /// its gate; what is pending and now unblocked runs.
+    fn __taaj_signal_thread_go(mask: u64);
     /// signal.c: a slot given back, its thread never started.
     fn __taaj_signal_thread_free(slot: c_int);
     /// signal.c: the running thread's slot given back as it ends.
     fn __taaj_signal_thread_end();
-    /// signal.c: `signal` to the thread in `slot`; 0 or EINVAL.
-    fn __taaj_signal_thread(slot: c_int, signal: c_int) -> c_int;
+    /// signal.c: `signal` to the thread `target` names; 0, EINVAL,
+    /// ESRCH (it has ended) or EAGAIN.
+    fn __taaj_signal_thread(target: i64, signal: c_int) -> c_int;
+    /// signal.c: the thread in `slot` now, as `__taaj_signal_thread`
+    /// names it.
+    fn __taaj_signal_target(slot: c_int) -> i64;
 }
 
 /// `__taaj_signal_slot()`: the running thread's slot in signal.c's
@@ -604,6 +797,26 @@ pub extern "C" fn __taaj_signal_slot() -> c_int {
 
 /// The running thread's record.
 pub(crate) fn current() -> *mut Thread {
+    let pointer = record_word();
+    if pointer == 0 { MAIN.0.get() } else { pointer as *mut Thread }
+}
+
+/// The running thread's record, or null on a thread that is not the C
+/// library's (signal-safe-1): a thread of the taaj crate's
+/// (`taaj::thread::spawn_with`, as spawn.rs's `forwarded`), whose
+/// thread pointer is 0 - or, on x86 and x86-64, a zeroed block - and so
+/// names no record. Its allocations run the heap's hooks too; it has no
+/// record of its own, and `current`'s MAIN would be the main thread's,
+/// changed with plain stores from two threads. After `init` the main
+/// thread's TCB names MAIN, so a 0 here is never the main thread.
+#[inline]
+pub(crate) fn current_or_null() -> *mut Thread {
+    record_word() as *mut Thread
+}
+
+/// The record's address in the running thread's TCB; 0 if it has none.
+#[inline(always)]
+fn record_word() -> usize {
     let pointer: usize;
     // SAFETY: reads the thread pointer, which `init` and
     // `pthread_create` point at a live TCB, whose word says where the
@@ -611,6 +824,12 @@ pub(crate) fn current() -> *mut Thread {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!("mov {}, fs:8", out(reg) pointer, options(nostack, readonly, preserves_flags))
+    };
+    // SAFETY: i686's way of the same: GS's base is the TCB, whose second
+    // word (gs:4) says where the record is.
+    #[cfg(target_arch = "x86")]
+    unsafe {
+        core::arch::asm!("mov {}, gs:4", out(reg) pointer, options(nostack, readonly, preserves_flags))
     };
     // SAFETY: AArch64's way of the same: TPIDR_EL0 is 0 or a live TCB,
     // whose first word says where the record is.
@@ -628,7 +847,25 @@ pub(crate) fn current() -> *mut Thread {
         core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, preserves_flags));
         pointer = if tp == 0 { 0 } else { *((tp - TCB) as *const usize) };
     }
-    if pointer == 0 { MAIN.0.get() } else { pointer as *mut Thread }
+    // SAFETY: K166's CPUs, each as its layout (`tls_area`): tp is 0 or
+    // a live area's - RISC-V 32 and LoongArch64 as RISC-V 64, the TCB
+    // below tp; PowerPC64 and MIPS64 the same TP_BIAS lower; s390x and
+    // SPARC64 as x86 (the TCB at tp, the record its second word);
+    // ARMv7-A as AArch64 (the record the TCB's first word, at tp).
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "riscv64")))]
+    unsafe {
+        let tp = tp_register();
+        #[cfg(any(target_arch = "riscv32", target_arch = "loongarch64"))]
+        let tcb = tp.wrapping_sub(TCB);
+        #[cfg(any(target_arch = "powerpc64", target_arch = "mips64"))]
+        let tcb = tp.wrapping_sub(TP_BIAS + TCB);
+        #[cfg(any(target_arch = "s390x", target_arch = "sparc64"))]
+        let tcb = tp + core::mem::size_of::<usize>();
+        #[cfg(target_arch = "arm")]
+        let tcb = tp;
+        pointer = if tp == 0 { 0 } else { *(tcb as *const usize) };
+    }
+    pointer
 }
 
 /// Signal handlers wait on the running thread until the matching
@@ -640,29 +877,233 @@ pub(crate) fn current() -> *mut Thread {
 /// wait for a lock its own thread holds, for ever. ctest did, about once
 /// in 247 children, its only thread in FUTEX_WAIT on the descriptor
 /// table's lock and both CPUs idle.
+///
+/// A plain load and store, not a locked add (signal-safe-1): every
+/// malloc and free comes here now, and a locked instruction costs as
+/// much as the rest of a small malloc. Nothing else changes the count
+/// between the two but a handler run on this thread, and a handler
+/// leaves the count as it found it (its own parts end before it does;
+/// none runs while the count is above 0, so none starts inside a part
+/// it could leave by longjmp). The fences keep the compiler from moving
+/// the count past the lock taken after it.
+///
+/// On a thread that is not the C library's (`current_or_null`) nothing:
+/// no handler of the program's runs there, and it has no count of its
+/// own.
+#[inline]
 pub(crate) fn signals_wait() {
+    let thread = current_or_null();
+    if thread.is_null() {
+        return;
+    }
     // SAFETY: the running thread's own record, alive while it runs.
-    unsafe { (*current()).signals_wait.fetch_add(1, Ordering::SeqCst) };
+    let count = unsafe { &(*thread).signals_wait };
+    count.store(count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// Ends a `signals_wait`; whether the thread is out of every such part
 /// (the caller then delivers what came meanwhile).
 pub(crate) fn signals_go() -> bool {
+    signals_go_noting().is_some()
+}
+
+/// Ends a `signals_wait`: None while still inside another such part;
+/// out of the last, Some(whether a signal was deferred meanwhile) - and
+/// the note of it taken back, so the caller must see to it then
+/// (`__taaj_signal_run_waiting`).
+///
+/// A signal that comes before the count is down to 0 is deferred and
+/// noted, and the note is read after: seen. One that comes after finds
+/// the count 0 and is delivered there and then. The note's clearing can
+/// only race with a handler run between its load and its store - which
+/// finds the count 0, so it defers nothing itself, and any part it
+/// enters sees to its own deferrals as it ends.
+///
+/// On a thread that is not the C library's, None: `signals_wait` counted
+/// nothing there, and nothing waits.
+#[inline]
+pub(crate) fn signals_go_noting() -> Option<bool> {
+    compiler_fence(Ordering::SeqCst);
+    let thread = current_or_null();
+    if thread.is_null() {
+        return None;
+    }
     // SAFETY: as above.
-    unsafe { (*current()).signals_wait.fetch_sub(1, Ordering::SeqCst) == 1 }
+    let (count, deferred) = unsafe { (&(*thread).signals_wait, &(*thread).signals_deferred) };
+    let left = count.load(Ordering::Relaxed) - 1;
+    count.store(left, Ordering::Relaxed);
+    compiler_fence(Ordering::SeqCst);
+    if left != 0 {
+        return None;
+    }
+    let noted = deferred.load(Ordering::Relaxed) != 0;
+    if noted {
+        deferred.store(0, Ordering::Relaxed);
+    }
+    Some(noted)
+}
+
+/// Runs `f` where no signal handler runs on this thread (`signals_wait`),
+/// and then sees to any signal that came meanwhile - delivered as the
+/// part ends, not lost (signal-safe-1). For short parts that hold a lock
+/// a handler could want too; never for one that waits for something a
+/// handler might bring about.
+#[inline]
+pub(crate) fn without_handlers<R>(f: impl FnOnce() -> R) -> R {
+    signals_wait();
+    let result = f();
+    if signals_go_noting() == Some(true) {
+        run_waiting();
+    }
+    result
+}
+
+/// Delivers what was deferred (signal.c).
+#[cold]
+#[inline(never)]
+pub(crate) fn run_waiting() {
+    extern "C" {
+        fn __taaj_signal_run_waiting();
+    }
+    // SAFETY: signal.c's; delivers what came while handlers waited.
+    unsafe { __taaj_signal_run_waiting() };
+}
+
+/// The heap's lock (taaj's allocator) as a part where no handler runs
+/// (signal-safe-1): `HEAP_REGION`, set by the program's start. A
+/// handler that calls malloc - not async-signal-safe, but common - or a
+/// libc function that allocates no longer finds the heap's lock held by
+/// its own thread. A thread of the taaj crate's allocates here too
+/// (spawn.rs's `forwarded`): for it both do nothing (`signals_wait`).
+fn heap_enter() {
+    signals_wait();
+}
+
+fn heap_leave() {
+    if signals_go_noting() == Some(true) {
+        run_waiting();
+    }
+}
+
+static HEAP_REGION: taaj::HeapRegion = taaj::HeapRegion { enter: heap_enter, leave: heap_leave };
+
+/// Tells taaj's allocator to hold handlers off while it holds the heap's
+/// lock: from the program's start, once the thread pointer is set
+/// (`init`) - `current` needs it.
+pub(crate) fn hold_handlers_in_heap() {
+    taaj::heap_region(&HEAP_REGION);
+}
+
+/// A lock whose holder runs no signal handler (signal-safe-1): a
+/// taaj::sync::Mutex taken in a `signals_wait` part, which ends when the
+/// guard goes - and what came meanwhile is delivered then. For the
+/// lists async-signal-safe calls need (waitpid's, timer_settime's), so a
+/// handler that makes one never waits for its own thread. Held only to
+/// look or change, never over a wait.
+pub(crate) struct QuietMutex<T> {
+    inner: Mutex<T>,
+}
+
+impl<T> QuietMutex<T> {
+    pub(crate) const fn new(value: T) -> QuietMutex<T> {
+        QuietMutex { inner: Mutex::new(value) }
+    }
+
+    pub(crate) fn lock(&self) -> QuietGuard<'_, T> {
+        signals_wait();
+        QuietGuard { guard: core::mem::ManuallyDrop::new(self.inner.lock()) }
+    }
+}
+
+pub(crate) struct QuietGuard<'a, T> {
+    guard: core::mem::ManuallyDrop<taaj::sync::MutexGuard<'a, T>>,
+}
+
+impl<T> core::ops::Deref for QuietGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for QuietGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for QuietGuard<'_, T> {
+    fn drop(&mut self) {
+        // SAFETY: dropped once, here; the lock let go before handlers may
+        // run again.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.guard) };
+        if signals_go_noting() == Some(true) {
+            run_waiting();
+        }
+    }
 }
 
 /// For signal.c's dispatch: whether a signal must wait now, the running
-/// thread in a part where no handler may run (1) or not (0).
+/// thread in a part where no handler may run (1) or not (0). It will be
+/// deferred then: noted, so that the part's end sees to it.
 #[no_mangle]
 pub extern "C" fn __taaj_signals_must_wait() -> core::ffi::c_int {
-    // SAFETY: as above.
-    (unsafe { (*current()).signals_wait.load(Ordering::SeqCst) } != 0) as core::ffi::c_int
+    let thread = current();
+    // SAFETY: the running thread's own record, alive while it runs.
+    let (count, deferred) = unsafe { (&(*thread).signals_wait, &(*thread).signals_deferred) };
+    if count.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    deferred.store(1, Ordering::Relaxed);
+    1
+}
+
+/// How many bytes of stack are left below the caller (signal-safe-1):
+/// on the signal stack (sigaltstack) when it runs there - MINSIGSTKSZ is
+/// 4 KiB - or on a thread's stack whose bounds are known (a thread's of
+/// pthread_create: 16 KiB at least); usize::MAX where they are not (the
+/// main thread's, megabytes). For the calls that put a message of
+/// MESSAGE_MAX (16 KiB) on the stack: a handler on a small signal stack
+/// would run past its end. 0 on a thread that is not the C library's
+/// (`current_or_null`): its stack's size is not known here.
+#[inline(never)]
+pub(crate) fn stack_room() -> usize {
+    let probe = 0u8;
+    let here = core::hint::black_box(&raw const probe) as usize;
+    let thread = current_or_null();
+    if thread.is_null() {
+        return 0;
+    }
+    // SAFETY: the running thread's own record.
+    let (signal, area) = unsafe { ((*thread).signal_stack, (*thread).stack_area) };
+    for (low, size) in [signal, area] {
+        if size != 0 && here > low && here - low <= size {
+            return here - low;
+        }
+    }
+    usize::MAX
+}
+
+/// `__taaj_signals_wait_test(on)`, for clib's checks only (sigqueue-1,
+/// TheJat-WSL's review, mail 350): 1 puts the running thread where no
+/// handler may run, as `descriptors::with` does around the table's lock
+/// (`signals_wait`) - a signal that comes meanwhile waits, deferred; 0
+/// ends that, and what came is seen to, as `with` does. No descriptor
+/// operation holds the lock long enough for a test to send a thread
+/// signals while it is there.
+#[no_mangle]
+pub extern "C" fn __taaj_signals_wait_test(on: core::ffi::c_int) {
+    if on != 0 {
+        signals_wait();
+    } else if signals_go() {
+        run_waiting();
+    }
 }
 
 /// The running thread's malloc cache (memory.rs): its own, so used
-/// with no lock - by this thread alone, and never from a signal handler
-/// (malloc is not async-signal-safe).
+/// with no lock - by this thread alone, and with no signal handler
+/// running on it meanwhile (memory.rs's `without_handlers`).
 pub(crate) fn malloc_cache() -> *mut heap::pieces::Cache {
     // SAFETY: the running thread's own record, alive while it runs.
     unsafe { &raw mut (*current()).cache }
@@ -695,7 +1136,7 @@ fn free_ended() {
         let mut detached = DETACHED.lock();
         // SAFETY: a detached record lives until this frees it.
         let (gone, left): (Vec<_>, Vec<_>) =
-            detached.0.iter().partition(|&&t| unsafe { (*t).running.load(Ordering::Acquire) } == 0);
+            detached.0.iter().partition(|&&t| unsafe { (*t).running.load(Ordering::Acquire) == 0 && (*t).creator.load(Ordering::Acquire) == 0 });
         detached.0 = left;
         gone
     };
@@ -732,18 +1173,33 @@ unsafe fn free_thread(thread: *mut Thread) {
 #[repr(C)]
 pub struct Attributes {
     detached: c_int,
-    _unused: c_int,
+    /// PTHREAD_INHERIT_SCHED (0, the default) or PTHREAD_EXPLICIT_SCHED
+    /// (threads-sched-1).
+    inherit: c_int,
     stack_size: usize,
     /// The lowest address of a stack the program gave; 0 for none.
     stack_address: usize,
     guard_size: usize,
-    _spare: [usize; 3],
+    /// With PTHREAD_EXPLICIT_SCHED: the policy and priority the thread
+    /// starts with (pthread_attr_setschedpolicy, -setschedparam).
+    policy: c_int,
+    priority: c_int,
+    _spare: [usize; 2],
 }
 
 
 impl Attributes {
     const fn new() -> Attributes {
-        Attributes { detached: 0, _unused: 0, stack_size: 0, stack_address: 0, guard_size: GUARD_DEFAULT, _spare: [0; 3] }
+        Attributes {
+            detached: 0,
+            inherit: crate::sched::INHERIT_SCHED,
+            stack_size: 0,
+            stack_address: 0,
+            guard_size: GUARD_DEFAULT,
+            policy: 0,
+            priority: 0,
+            _spare: [0; 2],
+        }
     }
 
     fn detached(&self) -> bool {
@@ -868,6 +1324,89 @@ pub unsafe extern "C" fn pthread_attr_getguardsize(attr: *const Attributes, size
     0
 }
 
+/// `pthread_attr_setinheritsched(attr, inherit)` (threads-sched-1):
+/// PTHREAD_INHERIT_SCHED (the creator's policy, the default) or
+/// PTHREAD_EXPLICIT_SCHED (the attributes'); EINVAL for anything else.
+///
+/// # Safety
+/// `attr` from `pthread_attr_init`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_setinheritsched(attr: *mut Attributes, inherit: c_int) -> c_int {
+    if inherit != crate::sched::INHERIT_SCHED && inherit != crate::sched::EXPLICIT_SCHED {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { (*attr).inherit = inherit };
+    0
+}
+
+/// `pthread_attr_getinheritsched(attr, inherit)`.
+///
+/// # Safety
+/// `attr` from `pthread_attr_init`; `inherit` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_getinheritsched(attr: *const Attributes, inherit: *mut c_int) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { *inherit = (*attr).inherit };
+    0
+}
+
+/// `pthread_attr_setschedpolicy(attr, policy)`: SCHED_OTHER, SCHED_FIFO
+/// or SCHED_RR (used with PTHREAD_EXPLICIT_SCHED); EINVAL for others.
+///
+/// # Safety
+/// `attr` from `pthread_attr_init`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_setschedpolicy(attr: *mut Attributes, policy: c_int) -> c_int {
+    if !crate::sched::policy_known(policy) {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { (*attr).policy = policy };
+    0
+}
+
+/// `pthread_attr_getschedpolicy(attr, policy)`.
+///
+/// # Safety
+/// `attr` from `pthread_attr_init`; `policy` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_getschedpolicy(attr: *const Attributes, policy: *mut c_int) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { *policy = (*attr).policy };
+    0
+}
+
+/// `pthread_attr_setschedparam(attr, param)`: the priority (with
+/// PTHREAD_EXPLICIT_SCHED). Whether it suits the policy is checked when
+/// the thread is made (pthread_create's EINVAL), as glibc does.
+///
+/// # Safety
+/// `attr` from `pthread_attr_init`; `param` null or a `struct sched_param`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_setschedparam(attr: *mut Attributes, param: *const c_int) -> c_int {
+    if param.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise; struct sched_param's one int.
+    unsafe { (*attr).priority = *param };
+    0
+}
+
+/// `pthread_attr_getschedparam(attr, param)`.
+///
+/// # Safety
+/// `attr` from `pthread_attr_init`; `param` a writable `struct sched_param`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_getschedparam(attr: *const Attributes, param: *mut c_int) -> c_int {
+    if param.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { *param = (*attr).priority };
+    0
+}
+
 /// Where the main thread's stack ends: the page boundary above `_start`'s
 /// frame (K25: the kernel lowers it by a random number of pages). 0 until
 /// `_start` says.
@@ -882,15 +1421,20 @@ pub(crate) fn stack_top(top: usize) {
 /// `_start` found (K25; abi::stack::TOP if it did not), and is as big as
 /// the program's PT_GNU_STACK asked (the kernel's rule, abi::stack::size).
 fn main_stack() -> (usize, usize) {
-    let mut headers = [0u8; 56 * 32];
+    let mut headers = [0u8; PHENT * 32];
     let total = taaj::program_headers(&mut headers).unwrap_or(0).min(headers.len());
     let mut wanted = 0;
-    for h in headers[..total].chunks_exact(56) {
-        if u32::from_le_bytes([h[0], h[1], h[2], h[3]]) == 0x6474_e551 {
-            wanted = u64::from_le_bytes(h[40..48].try_into().unwrap_or([0; 8]));
+    for h in headers[..total].chunks_exact(PHENT) {
+        let (kind, _, _, memory_size, _) = header_fields(h);
+        if kind == 0x6474_e551 {
+            wanted = memory_size;
         }
     }
-    let size = abi::stack::size(wanted).unwrap_or(abi::stack::DEFAULT);
+    // Whole pages of the machine's, as the kernel rounds it (elf.rs):
+    // `stack::size` rounds to 4 KiB only, which with 16 or 64 KiB pages
+    // said a stack up to a page smaller than the one mapped
+    // (k161-pagesize-2).
+    let size = abi::stack::size(wanted).unwrap_or(abi::stack::DEFAULT).next_multiple_of(taaj::page_size());
     let top = match STACK_TOP.load(Ordering::Relaxed) {
         0 => abi::stack::TOP as usize,
         top => top,
@@ -930,6 +1474,31 @@ pub unsafe extern "C" fn pthread_getattr_np(thread: usize, attr: *mut Attributes
 extern "C" fn begin(thread: *mut Thread) -> ! {
     // SAFETY: the record is this thread's own.
     unsafe { record_kernel_id(thread) };
+    // Its policy first, if its attributes asked one (threads-sched-1):
+    // pthread_create gives it and says go - or drop, if the kernel would
+    // not, and then nothing of the program's runs on this thread. While
+    // it waits, every signal is blocked (threads-sched-2), so no handler
+    // of the program's runs on it either; at go it takes its creator's
+    // mask, and only then may one.
+    // SAFETY: the record is this thread's own, alive until it ends.
+    let gate = unsafe { &(*thread).gate };
+    loop {
+        match gate.load(Ordering::Acquire) {
+            GATE_WAIT => {
+                let _ = taaj::futex_wait(gate, GATE_WAIT, 0);
+            }
+            // SAFETY: a thread may always end itself; it ran nothing,
+            // and blocked every signal to its end.
+            GATE_DROP => unsafe { pthread_exit(ptr::null_mut()) },
+            GATE_GO => {
+                // SAFETY: written by pthread_create before the thread
+                // started; signal.c's function takes a plain mask.
+                unsafe { __taaj_signal_thread_go((*thread).start_mask) };
+                break;
+            }
+            _ => break,
+        }
+    }
     // SAFETY: pthread_create made the record for this thread.
     let (start, argument) = unsafe { ((*thread).start, (*thread).argument) };
     let result = start.map_or(ptr::null_mut(), |start| start(argument));
@@ -953,6 +1522,16 @@ pub unsafe extern "C" fn pthread_create(
     free_ended();
     // SAFETY: the caller's promise: null or valid.
     let attr = unsafe { attr.as_ref() };
+    // The policy it must start with, if not its process's (threads-
+    // sched-1): worked out before anything is made, so EINVAL costs
+    // nothing; whether it may be given, only the kernel says, below.
+    let level = match attr {
+        Some(a) => match crate::sched::start_level(a.inherit, a.policy, a.priority) {
+            Ok(level) => level,
+            Err(error) => return error,
+        },
+        None => crate::sched::start_level(crate::sched::INHERIT_SCHED, 0, 0).unwrap_or(None),
+    };
     let given = attr.map_or(0, |attr| attr.stack_address);
     let (stack, base, size) = if given != 0 {
         // The program's own stack: used as it is, never unmapped here.
@@ -963,8 +1542,14 @@ pub unsafe extern "C" fn pthread_create(
         (stack, stack as usize, size)
     };
 
-    // SAFETY: a C function of libc's, taking nothing.
-    let slot = unsafe { __taaj_signal_thread_new() };
+    // A gated thread (below) waits with every signal blocked, its
+    // creator's mask kept for its start (threads-sched-2): read here, at
+    // pthread_create, as POSIX has it. Null for any other thread: its
+    // slot gets the creator's mask at once, as before.
+    let mut start_mask = 0u64;
+    let hold = if level.is_some() { &mut start_mask as *mut u64 } else { ptr::null_mut() };
+    // SAFETY: a C function of libc's; `hold` null or a live u64.
+    let slot = unsafe { __taaj_signal_thread_new(hold) };
     if slot < 0 {
         if !stack.is_null() {
             let _ = taaj::memory_unmap(stack);
@@ -973,11 +1558,20 @@ pub unsafe extern "C" fn pthread_create(
     }
     let mut record = Box::new(Thread::new(0));
     record.signal_slot = slot;
+    // SAFETY: a C function of libc's; `slot` is the one just given.
+    record.signal_target = unsafe { __taaj_signal_target(slot) };
     record.start = start;
     record.argument = argument;
     record.stack = stack;
     record.stack_area = (base, size);
     record.guard = attr.map_or(GUARD_DEFAULT, |attr| attr.guard_size);
+    if level.is_some() {
+        record.gate = AtomicU32::new(GATE_WAIT);
+        record.start_mask = start_mask;
+    }
+    // Cleared once this function has touched the record for the last
+    // time after starting its thread (`creator`'s comment).
+    record.creator = AtomicU32::new(1);
     let thread = Box::into_raw(record);
     let Some((area, layout, tp)) = tls_area(thread) else {
         // SAFETY: just made, never shared; this unmaps its stack too.
@@ -1016,7 +1610,36 @@ pub unsafe extern "C" fn pthread_create(
         Ok(id) => {
             // SAFETY: the record lives until the thread is joined.
             unsafe { (*thread).kernel.store(id, Ordering::Release) };
-            0
+            // The last touch of the record: from here it may be freed.
+            // SAFETY: still held by `creator` until this store.
+            let done = || unsafe { (*thread).creator.store(0, Ordering::Release) };
+            let Some(level) = level else {
+                done();
+                return 0;
+            };
+            // Its policy given while it waits at the gate (begin): POSIX's
+            // pthread_create fails with EPERM if the policy may not be
+            // given, and the thread must not have run the program's code.
+            let given = crate::sched::give(id, level);
+            // SAFETY: the record lives until the thread ends - and, once
+            // dropped, until free_ended frees it.
+            let gate = unsafe { &(*thread).gate };
+            if given == 0 {
+                gate.store(GATE_GO, Ordering::Release);
+                let _ = taaj::futex_wake(gate, 1);
+                done();
+                return 0;
+            }
+            // Not given: the thread ends at its gate; freed as a detached
+            // one is, once it has (`free_ended`). Nobody may join it - its
+            // pthread_t is not the program's (POSIX: *out undefined).
+            if !detached {
+                DETACHED.lock().0.push(thread);
+            }
+            gate.store(GATE_DROP, Ordering::Release);
+            let _ = taaj::futex_wake(gate, 1);
+            done();
+            given
         }
         Err(_) => {
             if detached {
@@ -1105,6 +1728,13 @@ pub unsafe extern "C" fn pthread_join(thread: usize, result: *mut *mut c_void) -
     while running.load(Ordering::Acquire) != 0 {
         let _ = taaj::futex_wait_ns_once(running, 1, 0);
         pthread_testcancel(); // cancelled while waiting (J59)
+    }
+    // Its creator may not have finished with the record yet (`creator`'s
+    // comment): a few instructions, unless it was preempted - so yield
+    // rather than wait on a word the creator would have to wake.
+    // SAFETY: a joinable thread's record lives until it is joined.
+    while unsafe { (*record).creator.load(Ordering::Acquire) } != 0 {
+        taaj::yield_now();
     }
     if !result.is_null() {
         // SAFETY: the caller's promise; the record is still there.
@@ -1274,7 +1904,7 @@ pub extern "C" fn pthread_kill(thread: usize, signal: c_int) -> c_int {
         return 0;
     }
     // SAFETY: as above; a C function of libc's.
-    unsafe { __taaj_signal_thread((*thread).signal_slot, signal) }
+    unsafe { __taaj_signal_thread((*thread).signal_target, signal) }
 }
 
 #[no_mangle]
@@ -1458,6 +2088,19 @@ impl PthreadMutex {
         };
     }
 
+    /// `sleep` until `deadline`, the monotonic clock's nanoseconds:
+    /// Err(TimedOut) then (pthread_mutex_timedlock, mesa-1). A
+    /// wake that chose this thread is never reported as a timeout (the
+    /// kernel's futex.rs), so a waiter that gives up never takes a wake
+    /// meant for the waiters behind it.
+    fn sleep_until(&self, expected: u32, deadline: u64) -> Result<(), taaj::Error> {
+        if self.shared() {
+            taaj::futex_wait_shared(&self.state, expected, deadline)
+        } else {
+            taaj::futex_wait_ns(&self.state, expected, deadline)
+        }
+    }
+
     fn wake(&self, count: u32) {
         if self.shared() {
             taaj::futex_wake_shared(&self.state, count);
@@ -1564,6 +2207,14 @@ impl PthreadMutex {
 
     /// `acquire_waited`, its pending slot set already if robust.
     fn acquire_waited_now(&self, me: u32) -> c_int {
+        self.acquire_until(me, 0)
+    }
+
+    /// `acquire_waited_now`, giving up at `deadline` (the monotonic
+    /// clock's nanoseconds; 0: never) with ETIMEDOUT. A deadline passed
+    /// while the mutex was free is no failure: it is taken (POSIX: the
+    /// deadline is only for waiting).
+    fn acquire_until(&self, me: u32, deadline: u64) -> c_int {
         loop {
             let state = self.state.load(Ordering::Relaxed);
             if state == 0 {
@@ -1586,7 +2237,13 @@ impl PthreadMutex {
             {
                 continue;
             }
-            self.sleep(state | WAITING);
+            // Timed out: the mark stays, which costs the next unlock at
+            // most a wake for nobody.
+            if deadline == 0 {
+                self.sleep(state | WAITING);
+            } else if let Err(taaj::Error::TimedOut) = self.sleep_until(state | WAITING, deadline) {
+                return ETIMEDOUT;
+            }
         }
     }
 
@@ -1771,6 +2428,33 @@ pub unsafe extern "C" fn pthread_mutex_lock(mutex: *mut PthreadMutex) -> c_int {
         };
     }
     mutex.acquire(me)
+}
+
+/// `pthread_mutex_timedlock(mutex, deadline)` (mesa-1: Mesa's C11
+/// threads, and mtx_timedlock): `pthread_mutex_lock`, but waiting only
+/// until `deadline`, a time of day (CLOCK_REALTIME, as POSIX says),
+/// then ETIMEDOUT. A mutex free now is taken whatever the deadline,
+/// and the deadline is only checked when there is waiting to do
+/// (EINVAL for nanoseconds outside 0..1e9), as POSIX says.
+///
+/// # Safety
+/// `mutex` must point to a mutex from `PTHREAD_MUTEX_INITIALIZER` or `pthread_mutex_init`, not destroyed; `deadline` must point to a `timespec`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutex_timedlock(mutex: *mut PthreadMutex, deadline: *const Timespec) -> c_int {
+    // SAFETY: the caller's promise.
+    let answer = unsafe { pthread_mutex_trylock(mutex) };
+    if answer != EBUSY {
+        return answer; // taken (or counted, if recursive), or failed for good
+    }
+    // SAFETY: the caller's promise.
+    let mutex = unsafe { &mut *mutex };
+    let me = me();
+    if mutex.owner() == me {
+        return EDEADLK; // a normal or error-checking one this thread holds
+    }
+    // SAFETY: the caller's promise.
+    let Some(at) = ns_at_realtime(unsafe { &*deadline }) else { return EINVAL };
+    mutex.robustly(|| mutex.acquire_until(me, at))
 }
 
 /// # Safety
@@ -2032,7 +2716,7 @@ pub unsafe extern "C" fn pthread_cond_wait(cond: *mut Condition, mutex: *mut Pth
 
 #[repr(C)]
 pub struct Timespec {
-    tv_sec: c_long,
+    tv_sec: crate::system::TimeT,
     tv_nsec: c_long,
 }
 
@@ -2402,7 +3086,23 @@ mod tests {
 fn _sizes() {
     // The sizes pthread.h gives these types.
     const _: () = assert!(core::mem::size_of::<PthreadMutex>() == 8);
-    const _: () = assert!(core::mem::size_of::<Condition>() == 16); // with its mutex (K70)
     const _: () = assert!(core::mem::size_of::<ReadWriteLock>() == 8);
-    const _: () = assert!(core::mem::size_of::<Attributes>() == 56);
+    // pthread_cond_t: two ints and the mutex's pointer (K70) - 16 bytes
+    // on the 64-bit CPUs, 12 on i686 (ILP32). pthread_attr_t: four ints,
+    // two unsigned longs, a pointer and two longs - glibc's 56 bytes on
+    // the 64-bit CPUs, 36 on i686 (glibc's i386 has 36 too).
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(core::mem::size_of::<Condition>() == 16 && core::mem::offset_of!(Condition, mutex) == 8);
+        assert!(core::mem::size_of::<Attributes>() == 56);
+        assert!(core::mem::offset_of!(Attributes, stack_size) == 8 && core::mem::offset_of!(Attributes, guard_size) == 24);
+        assert!(core::mem::offset_of!(Attributes, policy) == 32 && core::mem::offset_of!(Attributes, _spare) == 40);
+    };
+    #[cfg(target_pointer_width = "32")]
+    const _: () = {
+        assert!(core::mem::size_of::<Condition>() == 12 && core::mem::offset_of!(Condition, mutex) == 8);
+        assert!(core::mem::size_of::<Attributes>() == 36);
+        assert!(core::mem::offset_of!(Attributes, stack_size) == 8 && core::mem::offset_of!(Attributes, guard_size) == 16);
+        assert!(core::mem::offset_of!(Attributes, policy) == 20 && core::mem::offset_of!(Attributes, _spare) == 28);
+    };
 }

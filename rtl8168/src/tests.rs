@@ -21,6 +21,9 @@ struct State {
     /// The reset takes this many ticks (None: never ends).
     reset_ticks: Option<u64>,
     reset_until: Option<u64>,
+    /// A busy card (k225-rest-1): how many more frames it sends before
+    /// it is given time again (None: every one, at once).
+    tx_budget: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -41,6 +44,7 @@ impl Sim {
             link: true,
             reset_ticks: Some(2),
             reset_until: None,
+            tx_budget: None,
         })))
     }
 
@@ -110,8 +114,11 @@ impl State {
         loop {
             let at = ring + self.tx_next * desc::SIZE;
             let opts1 = self.word(at);
-            if opts1 & desc::OWN == 0 {
+            if opts1 & desc::OWN == 0 || self.tx_budget == Some(0) {
                 break;
+            }
+            if let Some(budget) = self.tx_budget.as_mut() {
+                *budget -= 1;
             }
             assert_eq!(opts1 & (desc::FIRST | desc::LAST), desc::FIRST | desc::LAST, "a frame in one descriptor");
             let length = (opts1 & desc::LENGTH) as usize;
@@ -435,4 +442,55 @@ fn a_received_length_is_trusted_only_inside_a_buffer() {
     assert_eq!(frame_length(desc::FIRST | 64), None, "split over descriptors");
     assert_eq!(frame_length(desc::LAST | 64), None);
     assert_eq!(frame_length(whole | desc::RX_ERROR | 64), None, "an error");
+}
+
+#[test]
+fn the_kernels_netdebug_drives_it_polled_through_bursts_longer_than_the_ring() {
+    // k225-rest-1: the kernel keeps an RTL8168 for debugging over the
+    // network. It never unmasks an interrupt, and the boot's first lines
+    // go out at once, 50 datagrams and more - more than the ring holds -
+    // each waiting for room as `netcons::give` does, while the card
+    // (busy, here) gives descriptors back a few at a time. An ARP
+    // question arrives in the middle and is answered.
+    let (sim, mut card) = started(0x3C0);
+    sim.0.borrow_mut().tx_budget = Some(0);
+    // The card given time: `count` more frames sent.
+    let release = |sim: &Sim, count: usize| {
+        let mut s = sim.0.borrow_mut();
+        s.tx_budget = Some(count);
+        s.transmit();
+        s.tx_budget = Some(0);
+    };
+    let mut given = 0;
+    let mut waits = 0;
+    let mut asked = false;
+    let datagrams = 4 * TX_DESCRIPTORS + 3;
+    while given < datagrams {
+        if card.transmit_full() {
+            waits += 1;
+            release(&sim, 3);
+            if !asked && given >= 2 * TX_DESCRIPTORS {
+                asked = true;
+                assert!(sim.arrive(&frame(60, 0xA5)), "the host's question");
+                let mut got = 0;
+                card.receive(|f| {
+                    assert_eq!(f, Some(&frame(60, 0xA5)[..]));
+                    got += 1;
+                });
+                assert_eq!(got, 1);
+            }
+            continue;
+        }
+        assert!(card.send(&frame(42 + given, given as u8)), "datagram {given} with room");
+        given += 1;
+    }
+    release(&sim, TX_DESCRIPTORS);
+    let sent = sim.0.borrow().sent.clone();
+    assert_eq!(sent.len(), datagrams, "every datagram on the wire, none lost");
+    for (n, f) in sent.iter().enumerate() {
+        assert_eq!(&f[..42 + n], &frame(42 + n, n as u8)[..], "datagram {n} in order");
+    }
+    assert!(waits > 0, "the ring filled, as it does on a real card");
+    assert!(asked, "the host's question came mid-burst");
+    assert_eq!(sim.reg32(reg::INTR_MASK) & 0xFFFF, 0, "never an interrupt unmasked");
 }

@@ -14,6 +14,11 @@
 # block equals its copy again.
 #
 #   usage: scrub-test.sh ISO DISK LOG USER_BIN
+#
+# TEST_SCRIPTS, if set: where qemu-boot.sh and key-names.py are (k168-3) -
+# tools/on-aarch64.sh sets it to its shim, whose qemu-boot.sh boots
+# AArch64's virt machine; kernel64/scripts otherwise. ISO is then
+# AArch64's kernel image and USER_BIN its programs.
 
 set -u
 ISO=$1
@@ -22,7 +27,7 @@ LOG=$3
 BIN=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
-SCRIPTS=$ROOT/kernel/kernel64/scripts
+SCRIPTS=${TEST_SCRIPTS:-$ROOT/kernel/kernel64/scripts}
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 TEXT="this file was kept through two damaged blocks"
 
@@ -39,6 +44,10 @@ rm -f "$DISK"
 for program in cat scrub; do
     "$TFSTOOL" put "$DISK" "bin/$program" "$BIN/$program" > /dev/null || fail "cannot put $program"
 done
+# Its /bin signed, as a real disk's is (K106, big-disks-hib-1): the
+# shell checks each program it starts there against /bin/signed. Before
+# d's files, so that the blocks found below are theirs.
+"$SCRIPTS/sign-disk.sh" "$DISK" || fail "cannot sign $DISK"
 "$TFSTOOL" mkdir "$DISK" d > /dev/null || fail "cannot make d"
 printf '%s\n' "$TEXT" > "$DISK.kept"
 "$TFSTOOL" put "$DISK" d/kept.txt "$DISK.kept" > /dev/null || fail "cannot put kept.txt"
@@ -66,7 +75,14 @@ copy = 2 + ((n - 2) % span + span // 2) % span
 print("same" if data[n * 4096:(n + 1) * 4096] == data[copy * 4096:(copy + 1) * 4096] else "differ")
 ' "$1" "$2"
 }
-for block in "$dir" "$inode" "$unread"; do
+# unread.txt's block damaged first, by `tfstool damage` (damage-1), the
+# command M5's manual test gives the user: it opens the volume, and a read
+# through a block already damaged would mend it on the host (the first
+# run of this, with the other two damaged first: d's block was mended
+# before the boot, and only 1 was mended as read). Then two by hand.
+"$TFSTOOL" damage "$DISK" d/unread.txt | grep -q "^damage: d/unread.txt's block $unread damaged" || fail "tfstool damage did not damage unread.txt's block $unread"
+[ "$(pair "$DISK" "$unread")" = differ ] || fail "block $unread is not damaged"
+for block in "$dir" "$inode"; do
     python3 -I -c '
 import sys
 with open(sys.argv[1], "r+b") as f:

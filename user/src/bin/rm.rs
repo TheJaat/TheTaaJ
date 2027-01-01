@@ -6,6 +6,15 @@
 //! with 1 if anything could not be removed. It can remove only what the
 //! file service it was handed lets it: the same files the shell that
 //! started it could have removed itself.
+//!
+//! `rm --wipe FILE...` (k184-wipe-1): for key material - each file
+//! removed and its bytes wiped, every older copy of them too: the file
+//! service writes zeroes over the disk's free space in steps from then
+//! on (a crash leaves that owed to the next mount). Files only, none
+//! open. On an encrypted disk the removal is enough (its free blocks
+//! hold nothing readable without the disk's key), and it says so. It
+//! exits with 1 too if a file was removed but not wiped: another name
+//! or a snapshot still holds its bytes, or the file service did not wipe.
 
 #![no_std]
 #![no_main]
@@ -17,7 +26,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use fileserver::protocol::Status;
 use taaj::eprintln;
-use taaj::files::{FileError, Files, Kind};
+use taaj::files::{FileError, Files, Kind, Wipe};
 
 taaj::program!(main);
 
@@ -49,18 +58,47 @@ fn remove(files: &Files, name: &str, recursive: bool, force: bool) -> bool {
     }
 }
 
+/// Removes the file `name` and wipes its bytes. True if both were done
+/// (or the disk is encrypted).
+fn wipe(files: &Files, name: &str, force: bool) -> bool {
+    match files.remove_wiped(name) {
+        Ok(Wipe::Owed) => {
+            taaj::println!("rm: {name}: removed; its bytes are being wiped (the disk's free space written with zeroes)");
+            true
+        }
+        Ok(Wipe::Sealed) => {
+            taaj::println!("rm: {name}: removed; the disk is encrypted, so no wipe is needed");
+            true
+        }
+        Ok(Wipe::StillReached) => {
+            eprintln!("rm: {name}: removed, but another name of it or a snapshot still holds its bytes: not wiped");
+            false
+        }
+        Ok(Wipe::NotWiped) => {
+            eprintln!("rm: {name}: removed, not wiped: the file service did not wipe (`fstrim --wipe` does)");
+            false
+        }
+        Err(FileError::Refused(Status::NotFound)) if force => true,
+        Err(error) => {
+            eprintln!("rm: {name}: not removed: {}", error.describe());
+            false
+        }
+    }
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
     let Some(files) = taaj::file_service() else {
         eprintln!("rm: started without the file service");
         return 2;
     };
-    let (mut recursive, mut force) = (false, false);
+    let (mut recursive, mut force, mut wiped) = (false, false, false);
     let mut names = Vec::new();
     for argument in &arguments {
         match argument.as_str() {
             "-r" | "-R" => recursive = true,
             "-f" => force = true,
+            "--wipe" => wiped = true,
             "-rf" | "-fr" | "-Rf" | "-fR" => (recursive, force) = (true, true),
             _ => names.push(argument),
         }
@@ -69,12 +107,16 @@ fn main() -> i64 {
         if force {
             return 0;
         }
-        eprintln!("usage: rm [-r] [-f] NAME...");
+        eprintln!("usage: rm [-r] [-f] NAME...\n       rm [-f] --wipe FILE...");
+        return 2;
+    }
+    if wiped && recursive {
+        eprintln!("rm: --wipe is for files, one by one: not with -r");
         return 2;
     }
     let mut failed = false;
     for name in names {
-        failed |= !remove(&files, name, recursive, force);
+        failed |= !if wiped { wipe(&files, name, force) } else { remove(&files, name, recursive, force) };
     }
     i64::from(failed)
 }

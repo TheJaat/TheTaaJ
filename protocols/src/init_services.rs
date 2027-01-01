@@ -15,6 +15,8 @@ pub const OP_START: u8 = 4;
 pub const OP_RESTART: u8 = 5;
 pub const OP_STALL: u8 = 6;
 pub const OP_KILL: u8 = 7;
+pub const OP_ENABLE: u8 = 8;
+pub const OP_DISABLE: u8 = 9;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -260,6 +262,68 @@ impl<'a> Kill<'a> {
     }
 }
 
+/// A `start when-asked` service kept on at every boot (sshd-boot-1): init lists it in /etc/init/enabled, which it writes whole, then starts it now if it is not running. Any other service, or one not on this machine, is REFUSED; so is the request if the file could not be written - nothing is changed then.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Enable<'a> {
+    pub name: &'a str,
+}
+
+impl<'a> Enable<'a> {
+    pub const OP: u8 = 8;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Enable { name })
+    }
+}
+
+/// The service taken out of /etc/init/enabled - not started at boot any more - and stopped now if it runs (sshd-boot-1). Only `start when-asked` services (REFUSED otherwise).
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disable<'a> {
+    pub name: &'a str,
+}
+
+impl<'a> Disable<'a> {
+    pub const OP: u8 = 9;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Disable { name })
+    }
+}
+
 /// What each request is answered: 0 OK, 1 NO_SUCH, 2 REFUSED; then text - the lines asked for, or why not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
@@ -298,6 +362,8 @@ pub enum Request<'a> {
     Restart(Restart<'a>),
     Stall(Stall<'a>),
     Kill(Kill<'a>),
+    Enable(Enable<'a>),
+    Disable(Disable<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -312,6 +378,8 @@ impl<'a> Request<'a> {
             Restart::OP => Restart::decode(message).map(Request::Restart),
             Stall::OP => Stall::decode(message).map(Request::Stall),
             Kill::OP => Kill::decode(message).map(Request::Kill),
+            Enable::OP => Enable::decode(message).map(Request::Enable),
+            Disable::OP => Disable::decode(message).map(Request::Disable),
             _ => None,
         }
     }
@@ -358,6 +426,14 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Kill::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Kill(sent)));
+        let sent = Enable { name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Enable::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Enable(sent)));
+        let sent = Disable { name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Disable::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Disable(sent)));
         let sent = Answer { status: 7, text: "x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

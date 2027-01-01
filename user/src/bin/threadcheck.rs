@@ -23,14 +23,16 @@
 //! - a thread on a scheduling context of 2 ms in 10 gets about a
 //!   quarter of what a thread beside it with no budget gets (20% to
 //!   80%); contexts more important than the ceiling are refused;
-//! - a client on a context of 5 ms in 50 that calls a server doing 10
-//!   ms of work per call pays for it: three calls take about 300 ms,
-//!   where without the context they take 30 (K98).
+//! - a client on a context of 5 ms in 50 that calls a server doing 12.5
+//!   ms of work per call pays for it: three calls take 350 ms, where
+//!   without the context they take 38 (K98).
 //!
 //! Then the program's own data copied on write under readers
-//! (cow-race-1): 64 pages of an initialised static - its file's pages
-//! until written (K87) - each written once by the main thread while
-//! three threads read every page in turn. A read that met a page between
+//! (cow-race-1): 64 blocks of 4 KiB of an initialised static - its
+//! file's pages until written (K87) - each written once by the main
+//! thread while three threads read every block in turn. The line counts
+//! the machine's pages they lie in: 64 with 4 KiB pages, 16 or 17 with
+//! 16 KiB, 4 or 5 with 64 KiB (k161-pagesize-2). A read that met a page between
 //! its entry's taking away and its copy's mapping was a fault the kernel
 //! took for the program's, and killed it.
 //!
@@ -90,15 +92,56 @@ fn main() -> i64 {
     assert_eq!(*counter.lock(), THREADS * ROUNDS, "every addition under the Mutex counted");
     println!("threadcheck: {THREADS} threads, {} additions and as many blocks, all passed", THREADS * ROUNDS);
     cow_reads();
+    discarded_reads();
     // Before the timing checks: a K98 bound missed on a loaded host
     // must not hide it.
     shared_futexes();
     robust_lists();
     call_reply();
+    wait_unless();
     lent_priority();
     classes();
     client_pays();
     0
+}
+
+/// OBJECT_WAIT_UNLESS (wait-unless-1): the object wait, unless a word
+/// has moved - each way it can end. The word moved wins over a ready
+/// channel (it is read before anything is looked at), a word in place
+/// leaves the wait as OBJECT_WAIT_FOR_NS's, and a bad word or request is
+/// refused, not waited on.
+fn wait_unless() {
+    use taaj::Error;
+    let (tx, rx) = taaj::channel_create().expect("a channel");
+    let entries = [[rx, abi::wait::READY]];
+    let word = 7u32;
+    let soon = || Some(taaj::monotonic_ns() + 2_000_000);
+    // Nothing ready, the word in place: a wait to the deadline.
+    assert_eq!(taaj::object_wait_unless_ns(&entries, soon(), &word, 7), Ok(None), "a word in place waits");
+    // The word moved: Changed at once, with no deadline at all.
+    assert_eq!(taaj::object_wait_unless_ns(&entries, None, &word, 6), Err(Error::Changed), "a moved word ends it at once");
+    taaj::send(tx, b"x", &[]).expect("a message");
+    // A message ready, the word in place: its index, as any wait's.
+    assert_eq!(taaj::object_wait_unless_ns(&entries, None, &word, 7), Ok(Some(0)), "a ready channel");
+    // A message ready, the word moved: Changed all the same.
+    assert_eq!(taaj::object_wait_unless_ns(&entries, None, &word, 8), Err(Error::Changed), "the word before the channel");
+    // Not aligned, a value past u32, and an address with nothing there.
+    let unaligned = (&word as *const u32 as usize + 1) as *const u32;
+    assert_eq!(taaj::object_wait_unless_ns(&entries, None, unaligned, 7), Err(Error::InvalidArgument));
+    let far = taaj::syscall(abi::call::OBJECT_WAIT_UNLESS, entries.as_ptr() as u64, 1, [0u64, &word as *const u32 as u64, 1 << 32].as_ptr() as u64);
+    assert_eq!(abi::decode(far), Err(Error::InvalidArgument), "an expected value past u32");
+    assert!(taaj::object_wait_unless_ns(&entries, None, 16 as *const u32, 7).is_err(), "a word nobody mapped");
+    // No entries (ppoll with no descriptors, TheJat-WSL's mail 288): a
+    // wait for the deadline or a signal only. libc's clib check covers
+    // the signal; here, the deadline and the word.
+    let none: [[taaj::Handle; 2]; 0] = [];
+    let started = taaj::monotonic_ns();
+    assert_eq!(taaj::object_wait_unless_ns(&none, Some(started + 2_000_000), &word, 7), Ok(None), "no entries: a wait to the deadline");
+    assert!(taaj::monotonic_ns() >= started + 2_000_000, "no entries: it waited until the deadline");
+    assert_eq!(taaj::object_wait_unless_ns(&none, None, &word, 9), Err(Error::Changed), "no entries, the word moved: at once");
+    let _ = taaj::close(tx);
+    let _ = taaj::close(rx);
+    println!("threadcheck: OBJECT_WAIT_UNLESS: a moved word ends the wait at once, before a ready channel; a word in place waits as OBJECT_WAIT_FOR_NS; no entries waits for the deadline; bad words refused");
 }
 
 /// CHANNEL_CALL_REPLY (call-reply-1): a request on a channel every
@@ -234,13 +277,29 @@ fn call_reply() {
     println!("threadcheck: call_reply - answered, refused before sending (4 ways), peer gone, queue full, timed out, dropped, too big: all as a send and a receive, all passed");
 }
 
-/// The pages of `COW`: a program's initialised data, in its file.
+/// The blocks of `COW`: a program's initialised data, in its file. A
+/// block is 4 KiB, the smallest page: with 4 KiB pages each block is a
+/// page of its own; with 16 or 64 KiB pages 4 or 16 blocks share one,
+/// and the first write to any of them makes that page's copy. Blocks of
+/// the largest page would put 4 MiB of data in the file (k161-pagesize-1
+/// left it so); the line counts the real pages instead.
 const COW_PAGES: usize = 64;
 /// What each byte of them holds until written.
 const COW_MARK: u8 = 0x5A;
 
 #[repr(C, align(4096))]
 struct Pages([[u8; 4096]; COW_PAGES]);
+
+/// How many of the machine's pages `blocks` blocks of 4096 bytes from
+/// `start` touch: the pages their first and last bytes are in, and every
+/// page between.
+fn pages_touched(start: usize, blocks: usize, page_size: usize) -> usize {
+    if blocks == 0 {
+        return 0;
+    }
+    let end = start + blocks * 4096 - 1;
+    end / page_size - start / page_size + 1
+}
 
 /// Initialised, so in .data - the file's pages, shared until written -
 /// not .bss, which is the kernel's zeroed pages.
@@ -293,11 +352,110 @@ fn cow_reads() {
         let (written, kept) = unsafe { ((&raw const COW.0[page][0]).read_volatile(), (&raw const COW.0[page][8]).read_volatile()) };
         assert_eq!((written, kept), (!COW_MARK, COW_MARK), "page {page} kept what was written and what was not");
     }
+    // The machine's pages copied, not the 4 KiB blocks: with bigger
+    // pages the blocks share pages, and "64 pages" was untrue (k161-pagesize-2).
+    let start = (&raw const COW) as usize;
+    let pages = pages_touched(start, COW_PAGES, taaj::page_size() as usize);
     println!(
-        "threadcheck: {COW_PAGES} pages of the program's own data copied on write while {READERS} threads read them ({} rounds), all passed (cow-race-1)",
+        "threadcheck: {pages} pages of the program's own data ({COW_PAGES} blocks of 4 KiB) copied on write while {READERS} threads read them ({} rounds), all passed (cow-race-1)",
         reads.load(Ordering::Relaxed)
     );
 }
+
+/// unmap-walk-1's bug 1: a page of reserved memory only read maps the
+/// zero page (K92). Given back (`memory_discard`, MADV_DONTNEED) and
+/// then written, it maps a frame of its own - and a thread on another
+/// CPU that read it before must read what was written, not the zero
+/// page its CPU remembered. The kernel made the CPUs forget a discarded
+/// range only when a frame came back, and the zero page is nobody's to
+/// give back, so the reader went on reading zeros.
+///
+/// Each round: the page given back (its frame, if any) and read by the
+/// reader - the zero page now in its CPU's TLB; given back again (only
+/// the zero page in it) and written; then the reader reads it, and must
+/// find the round's number. It does not touch the page between, so
+/// nothing but the kernel's shootdown makes its CPU forget.
+fn discarded_reads() {
+    const ROUNDS: u64 = 200;
+    /// Reads of the written page per round: one stale one is enough.
+    const LOOKS: u32 = 64;
+    // What the threads say to each other: 1 read it (expect 0), 2 read,
+    // 3 written (read it, expect the round), 4 checked, 5 stop.
+    let phase = Arc::new(AtomicU64::new(0));
+    let stale = Arc::new(AtomicU64::new(0));
+    let page = taaj::memory_reserve(taaj::page_size(), true).expect("a page of reserved memory") as usize;
+    let wait = |phase: &AtomicU64, want: u64| {
+        let mut spins = 0u64;
+        while phase.load(Ordering::SeqCst) != want {
+            core::hint::spin_loop();
+            spins += 1;
+            assert!(spins < 4_000_000_000, "threadcheck: discarded reads: no answer in phase {want}");
+        }
+    };
+    let reader = {
+        let (phase, stale) = (phase.clone(), stale.clone());
+        taaj::thread::spawn(move || {
+            let page = page as *const u64;
+            loop {
+                let mut spins = 0u64;
+                let now = loop {
+                    match phase.load(Ordering::SeqCst) {
+                        n @ (1 | 3 | 5) => break n,
+                        _ => {
+                            core::hint::spin_loop();
+                            spins += 1;
+                            assert!(spins < 4_000_000_000, "threadcheck: discarded reads: the reader was never told");
+                        }
+                    }
+                };
+                match now {
+                    1 => {
+                        // SAFETY: the reserved page, mapped for the whole
+                        // check; only main writes it, and not now.
+                        assert_eq!(unsafe { page.read_volatile() }, 0, "a page given back reads as zeros");
+                        phase.store(2, Ordering::SeqCst);
+                    }
+                    3 => {
+                        let round = ROUND.load(Ordering::SeqCst);
+                        for _ in 0..LOOKS {
+                            // SAFETY: as above; main wrote it before phase 3.
+                            if unsafe { page.read_volatile() } != round {
+                                stale.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        phase.store(4, Ordering::SeqCst);
+                    }
+                    _ => return,
+                }
+            }
+        })
+        .expect("a reader")
+    };
+    for round in 1..=ROUNDS {
+        // Its frame from the round before goes, and the reader reads the
+        // zero page.
+        taaj::memory_discard(page as *mut u8, taaj::page_size()).expect("the page given back");
+        phase.store(1, Ordering::SeqCst);
+        wait(&phase, 2);
+        // Only the zero page in it now: given back, then written.
+        taaj::memory_discard(page as *mut u8, taaj::page_size()).expect("the page given back again");
+        // SAFETY: the reserved page; the reader does not read it until
+        // phase 3.
+        unsafe { (page as *mut u64).write_volatile(round) };
+        ROUND.store(round, Ordering::SeqCst);
+        phase.store(3, Ordering::SeqCst);
+        wait(&phase, 4);
+    }
+    phase.store(5, Ordering::SeqCst);
+    reader.join();
+    let stale = stale.load(Ordering::Relaxed);
+    assert_eq!(stale, 0, "threadcheck: {stale} of {ROUNDS} rounds read the zero page after a discarded page was written (unmap-walk-1)");
+    println!("threadcheck: a page given back while only read, then written, is read as written on another CPU ({ROUNDS} rounds), all passed (unmap-walk-1)");
+}
+
+/// The round `discarded_reads` wrote.
+static ROUND: AtomicU64 = AtomicU64::new(0);
 
 /// K211: a futex word in a memory object mapped twice is one word -
 /// a thread asleep on it through one mapping is woken through the
@@ -586,16 +744,16 @@ fn classes() {
     println!("threadcheck: classes and budgets, all passed");
 }
 
-/// Busy for `ms` by the clock.
-fn busy_for(ms: u64) {
-    let until = taaj::monotonic_ns() + ms * 1_000_000;
+/// Busy for `us` microseconds by the clock.
+fn busy_for_us(us: u64) {
+    let until = taaj::monotonic_ns() + us * 1_000;
     while taaj::monotonic_ns() < until {
         core::hint::spin_loop();
     }
 }
 
 /// K98: see the top of the file. How long three calls take, from a
-/// thread on `context` (or none), to a server doing 10 ms for each.
+/// thread on `context` (or none), to a server doing `SERVED_US` for each.
 fn three_calls(context: Option<taaj::Handle>) -> u64 {
     let (client, server_end) = taaj::channel_create().expect("a channel");
     let server = taaj::thread::spawn(move || {
@@ -605,7 +763,7 @@ fn three_calls(context: Option<taaj::Handle>) -> u64 {
             if request[0] == b'Q' {
                 break;
             }
-            busy_for(10);
+            busy_for_us(SERVED_US);
             taaj::send(server_end, &request[..length], &[]).expect("an answer");
         }
     })
@@ -634,17 +792,39 @@ fn three_calls(context: Option<taaj::Handle>) -> u64 {
     took.load(Ordering::SeqCst)
 }
 
+/// The server's work for each of the three calls: 12.5 ms, on a client's
+/// budget of 5 ms in 50.
+///
+/// Not 10. A budget is paid in whole periods: the client, back from a
+/// call, waits until the refill that pays what it owes and leaves it
+/// something (`policy::Budget::throttled_until`, owed / capacity rounded
+/// down). Interrupt time is not charged to anyone (`threads::charge`), so
+/// a call of 10 ms is charged a few us less: the client owes just under
+/// 5 ms, is let out at the next refill, and the three calls took 250 ms
+/// where a call charged 10 ms exactly gave 300. Which one depended on
+/// microseconds, and the bound of 270 failed now and then with every
+/// call charged right (sched-31's bug 1, measured: back at 50, 150, 250
+/// ms on the context's clock, or at 100, 200, 300). A call of 12.5 ms
+/// leaves 7.5 ms owed, half way between two refills: charged anywhere
+/// from 12.0 to 12.6 ms, the three calls take 350 ms every time, and a
+/// call charged three quarters or less of its work brings them down to
+/// 300 or less (the kernel's Budget simulated for every mix: the
+/// journal entry).
+const SERVED_US: u64 = 12_500;
+
 fn client_pays() {
     let free = three_calls(None);
     let context = taaj::sched_context_create(0, 5_000_000, 50_000_000).expect("a scheduling context");
     let paying = three_calls(Some(context));
     taaj::close(context).expect("closed");
-    println!("threadcheck: three calls of 10 ms of a server's work: {free} ms; from a client on 5 ms in 50: {paying} ms (about 300)");
-    assert!(free < 150, "three calls of 10 ms took {free} ms with no budget");
-    // 30 ms of the server's work on 5 ms in 50: six periods, about 300
-    // ms. At least 270: each call charged whole - with 150 the bound let
-    // a call charged in part, or not at all, through (test-day-fixes).
-    assert!(paying >= 270, "a client on 5 ms in 50 made three calls of 10 ms in {paying} ms: the server's time was not all charged to it (K98)");
+    println!("threadcheck: three calls of 12.5 ms of a server's work: {free} ms; from a client on 5 ms in 50: {paying} ms (350)");
+    assert!(free < 150, "three calls of 12.5 ms took {free} ms with no budget");
+    // 37.5 ms of the server's work on 5 ms in 50: back at 100, 250 and
+    // 350 ms. At least 330: with any call charged three quarters of its
+    // work or less, 300 at most (SERVED_US). 150 at first let a call
+    // charged in part through; 270 (test-day-fixes) failed now and then
+    // on calls charged right.
+    assert!(paying >= 330, "a client on 5 ms in 50 made three calls of 12.5 ms in {paying} ms: the server's time was not all charged to it (K98)");
     println!("threadcheck: a server's time is charged to its client's budget, all passed");
 }
 
@@ -711,8 +891,27 @@ fn lent_priority() {
     let server = taaj::thread::spawn(move || {
         nice(19);
         let mut request = [0u8; 8];
+        // The first request, the test's hello (below): answered, and the
+        // next waited for, in one call (CHANNEL_REPLY_RECEIVE). Lent
+        // nice 0 by the hello, this thread keeps that loan until it is in
+        // its channel's queue of waiters (ipc.rs `receive_serving`), so
+        // the busy threads cannot starve it before every later call can
+        // find it. With the answer copied straight to the waiting caller
+        // - the usual way - the kernel also joins the queue before the
+        // caller is woken and gives the loan back with interrupts off
+        // right after (threads.rs `wake_and_wait`): when the hello's call
+        // returns, the server is back at its own nice 19 for the plain
+        // request. (An answer queued because the caller was not yet
+        // waiting wakes it at once; the server, still lent, gets there a
+        // moment later - well before the plain request, 50 ms on.)
+        // Answered by a send and then a receive, the server could lose
+        // its CPU between the two still lent nice 0 and in no queue, and
+        // take the plain request with that loan: held back 100 ms there,
+        // it did (lend-stall-1).
+        let (length, _) = taaj::receive(server_end, &mut request, &mut []).expect("the hello");
+        assert_eq!(&request[..length], b"H", "the hello first");
+        let (mut length, _) = taaj::reply_receive(server_end, server_end, b"H", &[], &mut request, &mut [], None).map_err(|e| e.error).expect("a request");
         loop {
-            let (length, _) = taaj::receive(server_end, &mut request, &mut []).expect("a request");
             // Its own priority is its own while it serves: a loan is
             // not a change anyone else sees.
             let level = taaj::sched_get(abi::sched::THREAD, 0, abi::sched::PRIORITY).expect("its priority");
@@ -721,12 +920,24 @@ fn lent_priority() {
             if request[0] == b'Q' {
                 break;
             }
+            length = taaj::receive(server_end, &mut request, &mut []).expect("a request").0;
         }
     })
     .expect("the server");
-    // The server waiting for requests first: lowered to nice 19 once the
-    // busy threads wait for CPUs, it would never run to wait at all.
-    taaj::sleep_until_ns(taaj::monotonic_ns() + 20_000_000);
+    // The server waiting for requests first, before the busy threads
+    // take every CPU: at nice 19 it would otherwise never run to wait at
+    // all, and a call lends only to a server that waits at its end - a
+    // thread that has not yet is nobody the channel knows (lend-stall-1).
+    // A sleep of 20 ms was the wait once; on a busy host the server had
+    // not got to its receive by then, and the first call below stalled
+    // until something let a background thread run (30 s in one run, 282
+    // s with the server held back 100 ms). A call is the wait now, its
+    // answer a reply_receive (above): however late the server runs, it
+    // stays lent nice 0 until it is in its queue of waiters - in it
+    // already when this returns, as a rule (see the server).
+    let mut hello = [0u8; 8];
+    taaj::call(client, b"H", &[], &mut hello, &mut [], None).expect("the server's first answer");
+    assert_eq!(hello[0], b'H', "the server's first answer");
     let stop = Arc::new(AtomicBool::new(false));
     let mut busy = Vec::new();
     for _ in 0..BUSY {

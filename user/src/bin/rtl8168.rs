@@ -164,7 +164,9 @@ fn memory(device: Handle, info: &PciDeviceInfo, dma: Handle) -> Result<Memory, i
                 println!("[rtl8168] cannot map the DMA memory: {error:?}");
                 4
             })?;
-            println!("[rtl8168] no IOMMU: the card can reach all memory");
+            if taaj::device::coherent(device) {
+                println!("[rtl8168] no IOMMU: the card can reach all memory");
+            }
             Ok(Memory { base, device: info.dma_physical, _mapping: None })
         }
         Err(error) => {
@@ -184,12 +186,13 @@ fn start(device: Handle, info: &PciDeviceInfo, registers: Handle, dma: Handle, i
         println!("[rtl8168] no usable device description (memory registers in BAR {REGISTERS_BAR})");
         return Err(2);
     }
-    // The rings are read by the card without the CPUs' caches knowing
-    // on a bridge that does not snoop them; the crate does not make them
-    // agree (no machine driven here has one): refused, not guessed.
+    // On a bridge whose devices do not see the CPUs' caches (K206) the
+    // card is driven as e1000 is: the kernel maps the DMA memory init
+    // hands over uncached, and refuses to map this program's own memory
+    // for the card (`own_memory` gets NotFound, k206-1) - so the rings
+    // are never in cached memory. Said, since it is slower.
     if !taaj::device::coherent(device) {
-        println!("[rtl8168] the card's DMA does not see the CPUs' caches here - not driven");
-        return Err(2);
+        println!("[rtl8168] the card's DMA does not see the CPUs' caches here: its rings in init's uncached DMA memory");
     }
     let page = taaj::memory_map(registers, true).map_err(|error| {
         println!("[rtl8168] cannot map the card's registers: {error:?}");

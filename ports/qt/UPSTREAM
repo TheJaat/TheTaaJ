@@ -1,0 +1,75 @@
+Qt 6.8.3's qtbase, the base of the Qt toolkit (https://www.qt.io), by
+The Qt Company and Qt's contributors, under the GNU LGPL version 3 (or
+the GPL version 2 or 3; LICENSES/ in the release says each file's), with
+the third-party code qtbase bundles under its own licences
+(src/3rdparty/*: FreeType under the FreeType licence, HarfBuzz under the
+MIT licence, libpng under the libpng licence, PCRE2 under the BSD
+licence, zlib under the zlib licence; each directory's qt_attribution.json
+and LICENSE files).
+
+  from     https://download.qt.io/archive/qt/6.8/6.8.3/submodules/qtbase-everywhere-src-6.8.3.tar.xz
+           sha256 56001b905601bb9023d399f3ba780d7fa940f3e4861e496a7c490331f49e0b80
+           (48,426,536 bytes; as the .sha256 file beside it says, and
+           md5 540e9665dbfd9a2cf98e6e4b4aa4bb98 as the directory's
+           md5sums.txt says)
+
+6.8 is Qt's long-term release the user chose (2026-12-26); 6.8.3 is its
+last open-source release (later 6.8 releases are commercial only).
+
+Not copied into this repository: the release is 48 MB packed and 315 MB
+unpacked. tools/build-qt.sh downloads it once into host-tools/, checks
+it, unpacks it into the build directory and applies what is here:
+
+  qtbase-taaj.patch    TheTaaJ's change to the release (a diff of the
+                       unpacked tree):
+    src/corelib/global/qsystemdetection.h
+                       Q_OS_TAAJ for __TAAJ__ (and so Q_OS_UNIX): Qt
+                       stops at "not ported to this OS" without one
+    mkspecs/taaj-clang/qmake.conf, qplatformdefs.h
+                       the mkspec (QT_QMAKE_TARGET_MKSPEC): Unix with
+                       clang, as Haiku's, without System V IPC
+    src/3rdparty/sha3/brg_endian.h
+                       endian.h but no byteswap.h (glibc's alone)
+
+  cmake/Platform/TheTaaJ.cmake
+                       what the host's CMake needs to know of TheTaaJ to
+                       cross-compile (static only, lib*.a), put on
+                       CMAKE_MODULE_PATH by the toolchain file
+
+And TheTaaJ's own code, not Qt's (the project's licence):
+
+  qpa/                 the platform plugin, "taaj": Qt's windows as the
+                       display's, through libc's taaj/window.h (qtaaj.h
+                       says how); taajlogic.cpp, its logic with no
+                       window, tested on the host (logic-test.cpp, make
+                       qt-qpa-host-test)
+  demo/qtdemo.cpp      a widgets demo: a field, a list, two buttons
+  CMakeLists.txt       the plugin and the demo, built against the
+                       installed Qt (build-qt.sh's step 4)
+  qt-test.sh, qt-check.py
+                       make qt64-test: qtdemo in a boot, typed in,
+                       clicked, copied and pasted, closed; its window's
+                       picture checked
+
+Linking Qt statically into a program, as TheTaaJ does for now (the
+user's choice), the LGPL asks that its users can relink the program with
+a changed Qt: the program's objects (or its source) must be offered with
+it. qtdemo's source is here; a shared Qt (K216's shared libraries) is the
+later step that makes this simpler.
+
+Shipping. An image (or any copy given to others) that carries qtdemo, or
+any program linked with this Qt, carries with it:
+
+  - Qt's licences: the release's LICENSES/ directory (LGPL-3.0-only,
+    GPL-2.0-only, GPL-3.0-only and the others its files name) and each
+    bundled library's LICENSE files under src/3rdparty/ (FreeType,
+    HarfBuzz, libpng, PCRE2, zlib), with a line saying the program uses
+    Qt under the LGPL version 3;
+  - the source offer: the release's URL and SHA-256 above, this
+    directory's qtbase-taaj.patch (TheTaaJ's whole change to it) and
+    tools/build-qt.sh (how it is built), or a written offer, good for
+    three years, to give them; and the program's own source (here) or
+    objects, so it can be relinked with a changed Qt.
+
+Today qtdemo is built (make qt64) and booted in make qt64-test only; it
+is in no image given to anyone, and these go in with the first that is.

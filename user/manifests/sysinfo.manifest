@@ -1,3 +1,6 @@
 # sysinfo: what the system is and what it runs on (K227) - the system's
-# handle, which can look and not touch, as top's.
+# handle, which can look and not touch, as top's; and power.watch
+# (sysinfo-thermal-1, K243), to ask power what the ACPI thermal zones
+# say (THERMAL) - nothing else is sent on it.
 uses system
+uses power.watch

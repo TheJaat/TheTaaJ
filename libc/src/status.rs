@@ -1,9 +1,9 @@
 //! What files are, and directories: stat, fstat, lstat; mkdir, rmdir,
 //! access; opendir, readdir, closedir, rewinddir; utimensat, futimens,
 //! utime, utimes, which mark a file changed. And the calls about
-//! permissions, which TheTaaJ's files do not have (chmod, fchmod,
-//! umask): sys/stat.h says what each field of `struct stat` can and
-//! cannot say here.
+//! permissions (chmod, fchmod, umask), which TheTaaJ's files keep
+//! (J76) and nothing enforces yet: sys/stat.h says what each field of
+//! `struct stat` can and cannot say here.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -15,6 +15,7 @@ use core::ptr;
 use taaj::files::{Kind, Metadata};
 
 use crate::at::AT_FDCWD;
+use crate::system::TimeT;
 use crate::descriptors::{fail, reason, text, with, Open};
 use crate::errno::*;
 
@@ -24,12 +25,14 @@ const S_IFDIR: c_uint = 0o040000;
 const S_IFCHR: c_uint = 0o020000;
 const S_IFIFO: c_uint = 0o010000;
 const S_IFLNK: c_uint = 0o120000;
+const S_IFSOCK: c_uint = 0o140000;
 
-/// sys/stat.h's `struct timespec` fields: seconds and nanoseconds.
+/// sys/stat.h's `struct timespec` fields: seconds (a time_t, 64 bits
+/// on every machine) and nanoseconds (a long).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Time {
-    seconds: c_long,
+    seconds: TimeT,
     nanoseconds: c_long,
 }
 
@@ -52,18 +55,81 @@ pub struct Stat {
     st_ctim: Time,
 }
 
-/// A number for the file at `path` (from the root): 64-bit FNV-1a of
-/// the path. A path is a file here - there are no hard links - so the
-/// same path always gives the same number, and different files
-/// different numbers unless two hashes collide. Never 0, which some
-/// programs take to mean "no file".
+// The layout sys/stat.h gives (clang's for each target, k175-6b): dev,
+// ino, nlink (8 each), mode, uid, gid (4 each), rdev, size, blksize,
+// blocks (8 each), three timespecs. On the 64-bit machines a hole of 4
+// after gid puts rdev at 40 and a timespec is 16; on i686 (ILP32) a
+// 64-bit field is 4-aligned in a structure, so there is no hole, and a
+// timespec is 12 (a 64-bit time_t and a 32-bit long). ARMv7's EABI
+// (k175-armv7-2) and RV32 (k175-rv32-2), ILP32 too, align a 64-bit
+// field to 8 as the 64-bit machines do: their offsets, and a timespec
+// of 16 (clang's for armv7a and riscv32, read from offsetof).
+#[cfg(not(target_arch = "x86"))]
+const _: () = assert!(
+    core::mem::offset_of!(Stat, st_mode) == 24
+        && core::mem::offset_of!(Stat, st_rdev) == 40
+        && core::mem::offset_of!(Stat, st_size) == 48
+        && core::mem::offset_of!(Stat, st_atim) == 72
+        && core::mem::offset_of!(Stat, st_mtim) == 88
+        && core::mem::size_of::<Stat>() == 120
+);
+#[cfg(target_arch = "x86")]
+const _: () = assert!(
+    core::mem::offset_of!(Stat, st_mode) == 24
+        && core::mem::offset_of!(Stat, st_rdev) == 36
+        && core::mem::offset_of!(Stat, st_size) == 44
+        && core::mem::offset_of!(Stat, st_atim) == 68
+        && core::mem::offset_of!(Stat, st_mtim) == 80
+        && core::mem::size_of::<Stat>() == 104
+);
+
+/// A number for the file at `path` (from the root, every symbolic link
+/// on the way followed): FNV-1a of the path, 63 bits of it. For a file
+/// with one name the path is the file, so the same path always gives
+/// the same number, and different files different numbers unless two
+/// hashes collide. Never 0, which some programs take to mean "no file";
+/// never with the top bit, which `numbered` keeps for the service's own
+/// numbers.
 pub fn inode(path: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in path.bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    hash.max(1)
+    (hash & !SERVICE_NUMBERED).max(1)
+}
+
+/// st_ino's top bit: the number is the file service's (`numbered`).
+const SERVICE_NUMBERED: u64 = 1 << 63;
+
+/// st_ino of what was found at `path` (from the root, every link on the
+/// way followed - `Files::metadata_reached`), which the service says is
+/// `file` (STAT's, k264-3; 0 for none): a file with more than one name
+/// (TaajFS's hard links, J109) by the service's number for it, the same
+/// whichever name reached it; anything else by `path`. So a symbolic
+/// link and what it leads to have one number, as on Linux - they had
+/// two, the names each was asked by, and os.path.samefile(link, target)
+/// said False. The two kinds never meet: the service's have the top bit
+/// set, the paths' never.
+pub fn numbered(path: &str, file: u64) -> u64 {
+    if file == 0 {
+        inode(path)
+    } else {
+        file | SERVICE_NUMBERED
+    }
+}
+
+/// st_dev of what was found under the mount at `mount` in the program's
+/// namespace (`Files::mount_of`; None, the root's files): 1 for the
+/// root's, as every file was before k264-3; another number for each
+/// mount - /tmp's files are another volume, of another service, and
+/// st_ino is only one volume's. Never 1, nor 2 (a shared memory object's,
+/// fstat). os.path.ismount then sees /tmp as a mount point, as on Linux.
+pub fn device(mount: Option<&str>) -> u64 {
+    match mount {
+        None => 1,
+        Some(at) => inode(&format!("dev:/{at}")).max(3),
+    }
 }
 
 /// The time a file's change stamp is told as: the stamp in seconds,
@@ -80,16 +146,16 @@ pub fn inode(path: &str) -> u64 {
 /// change an older time.
 fn time_of(stamp: u64, time: u64) -> Time {
     if time != 0 {
-        let seconds = c_long::try_from(time / 1_000_000_000).unwrap_or(c_long::MAX);
+        let seconds = TimeT::try_from(time / 1_000_000_000).unwrap_or(TimeT::MAX);
         return Time { seconds, nanoseconds: (time % 1_000_000_000) as c_long };
     }
-    Time { seconds: c_long::try_from(stamp.max(1)).unwrap_or(c_long::MAX), nanoseconds: 0 }
+    Time { seconds: TimeT::try_from(stamp.max(1)).unwrap_or(TimeT::MAX), nanoseconds: 0 }
 }
 
-/// What STAT said of the file at `path` (J76: its owner, mode and
+/// What STAT said of the file found at `path` (J76: its owner, mode and
 /// times too, where the store keeps them - TaajFS version 8; else the
-/// defaults, as before).
-fn describe(path: &str, found: &Metadata) -> Stat {
+/// defaults, as before), on the device `device`.
+fn describe(path: &str, device: u64, found: &Metadata) -> Stat {
     let size = i64::try_from(found.size).unwrap_or(i64::MAX);
     let meta = found.meta;
     let modified = time_of(found.stamp, found.modified);
@@ -99,14 +165,15 @@ fn describe(path: &str, found: &Metadata) -> Stat {
         st_atim: or_modified(meta.accessed),
         st_mtim: modified,
         st_ctim: or_modified(meta.changed),
-        st_dev: 1,
-        st_ino: inode(path),
+        st_dev: device,
+        st_ino: numbered(path, found.file),
         st_nlink: u64::from(meta.links.max(1)),
         st_mode: meta.mode & 0o7777
             | match found.kind {
                 Kind::File => S_IFREG,
                 Kind::Directory => S_IFDIR,
                 Kind::Symlink => S_IFLNK,
+                Kind::Socket => S_IFSOCK,
             },
         st_uid: meta.owner,
         st_gid: meta.group,
@@ -150,9 +217,11 @@ pub unsafe extern "C" fn fstatat(dirfd: c_int, path: *const c_char, out: *mut St
         // SAFETY: the caller's promise.
         return unsafe { fstat(dirfd, out) };
     }
+    // Numbered by where it was found, links followed (k264-3): a link
+    // and what it leads to say one st_ino.
     let found = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| {
-        let found = place.files.metadata(&place.name, flags & AT_SYMLINK_NOFOLLOW == 0).map_err(reason)?;
-        Ok(describe(&place.shown, &found))
+        let (found, reached) = place.files.metadata_reached(&place.name, flags & AT_SYMLINK_NOFOLLOW == 0).map_err(reason)?;
+        Ok(describe(&place.whole(&reached), device(place.files.mount_of(&reached)), &found))
     });
     match found {
         Ok(status) => {
@@ -184,14 +253,44 @@ pub unsafe extern "C" fn lstat(path: *const c_char, out: *mut Stat) -> c_int {
 /// `out` must be valid for writing.
 #[no_mangle]
 pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
+    // A shared memory object (J59): a regular file of its size - asked
+    // with the table let go, as the service may be asked (shm.rs).
+    let shm = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
+        Some(Open::Shm(shm)) => Some(shm.clone()),
+        _ => None,
+    });
+    if let Some(shm) = shm {
+        let (size, mode, id) = crate::shm::stat(&shm);
+        let status = Stat {
+            st_dev: 2,
+            // The object's id: every descriptor of it, in any program,
+            // says the same, and another object another.
+            st_ino: id,
+            st_nlink: 1,
+            st_mode: S_IFREG | mode,
+            st_size: size as i64,
+            st_blksize: 4096,
+            ..Stat::default()
+        };
+        // SAFETY: the caller's promise.
+        unsafe { out.write(status) };
+        return 0;
+    }
     // Either the answer at once, or the file to ask, once the table is
     // let go: the service may take its time.
     let found = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
-        Some(Open::File(file)) => Ok(Err(file.clone())),
+        // With the namespace, for st_dev: the file is locked only once
+        // the table is let go (a read may hold it long).
+        Some(Open::File(file)) => Ok(Err((file.clone(), state.files().cloned()))),
         Some(Open::PipeRead(_) | Open::PipeWrite(_)) => {
             Ok(Ok(Stat { st_dev: 1, st_ino: 1 + fd as u64, st_nlink: 1, st_mode: S_IFIFO | 0o600, st_blksize: 4096, ..Stat::default() }))
         }
-        Some(Open::Input | Open::Output | Open::Error | Open::Terminal | Open::Socket(_)) => Ok(Ok(Stat {
+        // A socket is one (k264-4: it said a character device, and
+        // S_ISSOCK was false for every socket, a socketpair's too).
+        Some(Open::Socket(_)) => {
+            Ok(Ok(Stat { st_dev: 1, st_ino: 1 + fd as u64, st_nlink: 1, st_mode: S_IFSOCK | 0o777, st_blksize: 4096, ..Stat::default() }))
+        }
+        Some(Open::Input | Open::Output | Open::Error | Open::Terminal | Open::Shm(_) | Open::Watch(_)) => Ok(Ok(Stat {
             st_dev: 1,
             st_ino: 1 + fd as u64,
             st_nlink: 1,
@@ -203,10 +302,15 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
     })
     .and_then(|found| match found {
         Ok(status) => Ok(status),
-        Err(file) => {
+        Err((file, namespace)) => {
             let file = file.lock();
             let found = file.file.metadata().map_err(reason)?;
-            Ok(describe(&file.path, &found))
+            // The path it was opened at, links followed (open_reached):
+            // the st_dev and st_ino stat of the same name says (k264-3).
+            // A file the chooser gave (`File::path`'s CHOSEN_PATH) is
+            // under no mount of this program's: none looked for.
+            let mount = namespace.as_deref().filter(|_| file.path.starts_with('/')).and_then(|files| files.mount_of(file.path.trim_start_matches('/')));
+            Ok(describe(&file.path, device(mount), &found))
         }
     });
     match found {
@@ -219,7 +323,8 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
     }
 }
 
-/// `mkdir(path, mode)`: a new, empty directory. The mode is not kept.
+/// `mkdir(path, mode)`: a new, empty directory, with `mode` less the
+/// umask (`mkdirat`).
 ///
 /// # Safety
 /// `path` must be null or a string ending in a zero byte.
@@ -241,12 +346,21 @@ pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: c_uint
         Ok(name) => name,
         Err(code) => return fail(code),
     };
-    // With its mode, less umask's 022, where modes are kept (J76) - and
-    // not a second commit for the default.
+    // With its mode, less the umask (J122; a constant 022 before), where
+    // modes are kept (J76) - and not a second commit for the service's
+    // own 0755. The mask is read in `with`: a parent's is taken there,
+    // at the first use of the descriptors' state (descriptors.rs).
     let made = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| {
+        // The root itself ("/", "/.", "a/.."): there already, EEXIST as
+        // POSIX says - the service is asked to make a directory with no
+        // name and refuses it EINVAL, and a program making a path's
+        // directories from the root on (WordGrinder's Mkdirs) stopped at
+        // the first (office-wg-1).
+        if place.shown.trim_matches('/').is_empty() {
+            return Err(EEXIST);
+        }
         place.files.make_directory(&place.name).map_err(reason)?;
-        let mode = mode & 0o7777 & !0o022;
-        if mode != 0o755 {
+        if let Some(mode) = crate::mask::directory(mode, crate::mask::get()) {
             place.files.set_mode(&place.name, mode).map_err(reason)?;
         }
         Ok(())
@@ -305,7 +419,15 @@ pub unsafe extern "C" fn faccessat(dirfd: c_int, path: *const c_char, mode: c_in
     }
     let allowed = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| {
         place.files.stat(&place.name).map_err(reason)?;
-        if mode & W_OK != 0 && place.files.read_only().map_err(reason)? {
+        // Asked of the directory's own channel for a name from a
+        // directory descriptor (place.on): `place.files` is then the
+        // namespace with that channel beside it (k264-2), whose
+        // `read_only` would answer for the namespace's root.
+        let read_only = match place.on {
+            Some(channel) => taaj::files::Files::new(channel).read_only(),
+            None => place.files.read_only(),
+        };
+        if mode & W_OK != 0 && read_only.map_err(reason)? {
             return Err(EROFS);
         }
         Ok(())
@@ -375,11 +497,23 @@ pub extern "C" fn fchmod(fd: c_int, mode: c_uint) -> c_int {
     change_fd(fd, |file| file.set_mode(mode & 0o7777))
 }
 
-/// `umask(mask)`: the permissions new files do not get. There are none
-/// to take away; 022 is what a Unix program expects to hear.
+/// `umask(mask)`: the permissions new files and directories do not get
+/// (J122): open's and mkdir's modes lose these bits, and the programs
+/// this one starts begin with the same mask (spawn.rs hands it down).
+/// Its permission bits are kept; the mask before is returned. (Until
+/// J122's rest it was always 022, and a mask set was forgotten.)
 #[no_mangle]
-pub extern "C" fn umask(_mask: c_uint) -> c_uint {
-    0o022
+pub extern "C" fn umask(mask: c_uint) -> c_uint {
+    mask_now();
+    crate::mask::set(mask)
+}
+
+/// The umask now: the descriptors' state made first, where a parent's
+/// mask is taken (descriptors.rs) - it must not come after, and undo, a
+/// mask set here. Not for use inside `with`.
+pub(crate) fn mask_now() -> u32 {
+    with(|_| ());
+    crate::mask::get()
 }
 
 // ---- directories ----
@@ -388,6 +522,7 @@ pub extern "C" fn umask(_mask: c_uint) -> c_uint {
 pub(crate) const DT_DIR: u8 = 4;
 pub(crate) const DT_REG: u8 = 8;
 const DT_LNK: u8 = 10;
+const DT_SOCK: u8 = 12;
 
 /// dirent.h's `struct dirent`.
 #[repr(C)]
@@ -408,6 +543,9 @@ pub struct Dir {
     /// for none. closedir closes it.
     fd: c_int,
     pub(crate) entries: Vec<(String, u8)>,
+    /// Each entry's file (LIST_IDS, k264-3), for d_ino: as many as
+    /// `entries`, or none (a listing, fs_query.h's: numbered by path).
+    ids: Vec<u64>,
     pub(crate) next: usize,
     pub(crate) entry: Dirent,
     /// A live query's (fs_query.h, J113): its changes, after the names
@@ -424,6 +562,7 @@ impl Dir {
             path,
             fd: -1,
             entries,
+            ids: Vec::new(),
             next: 0,
             entry: Dirent { d_ino: 0, d_off: 0, d_reclen: 0, d_type: 0, d_name: [0; 256] },
             live,
@@ -448,25 +587,38 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Dir {
         // /proc/self is /proc/PID, which only this program knows (J66).
         let own = crate::at::own(&format!("/{}", files.resolve(name))).transpose()?;
         let name = own.as_deref().unwrap_or(name);
-        match files.stat(name).map_err(reason)? {
-            (Kind::Directory, _) => {}
-            (Kind::File | Kind::Symlink, _) => return Err(ENOTDIR),
+        // Where the links on the way led (k264-3): the entries' paths,
+        // which d_ino numbers them by, are as stat's of the same names.
+        let (found, reached) = files.metadata_reached(name, true).map_err(reason)?;
+        if found.kind != Kind::Directory {
+            return Err(ENOTDIR);
         }
         let mut entries = Vec::from([(String::from("."), DT_DIR), (String::from(".."), DT_DIR)]);
+        let mut ids = Vec::from([0, 0]);
+        // Listed with each file's number (LIST_IDS), where the service
+        // has one: d_ino is then what lstat's st_ino says of each name,
+        // a hard link's too (CPython's DirEntry.inode()).
         files
-            .list(name, |entry, kind, _size| {
+            .list_identified(&format!("/{reached}"), |entry, kind, _size, file| {
                 let kind = match kind {
                     Kind::Directory => DT_DIR,
                     Kind::Symlink => DT_LNK,
+                    Kind::Socket => DT_SOCK,
                     Kind::File => DT_REG,
                 };
                 entries.push((String::from(entry), kind));
+                ids.push(file);
             })
             .map_err(reason)?;
-        Ok((format!("/{}", files.resolve(name)), entries))
+        Ok((format!("/{reached}"), entries, ids))
     });
     match listed {
-        Ok((path, entries)) => Dir::listing(path, entries, None),
+        Ok((path, entries, ids)) => {
+            let dir = Dir::listing(path, entries, None);
+            // SAFETY: just made, and not yet anyone else's.
+            unsafe { (*dir).ids = ids };
+            dir
+        }
         Err(code) => fail_null(code),
     }
 }
@@ -483,6 +635,7 @@ pub unsafe extern "C" fn readdir(dir: *mut Dir) -> *mut Dirent {
     let Some((name, kind)) = dir.entries.get(dir.next) else {
         return ptr::null_mut();
     };
+    let file = dir.ids.get(dir.next).copied().unwrap_or(0);
     dir.next += 1;
     let whole = match name.as_str() {
         "." => dir.path.clone(),
@@ -491,7 +644,7 @@ pub unsafe extern "C" fn readdir(dir: *mut Dir) -> *mut Dirent {
         _ => format!("{}/{name}", dir.path),
     };
     let entry = &mut dir.entry;
-    entry.d_ino = inode(&whole);
+    entry.d_ino = numbered(&whole, file);
     entry.d_off = dir.next as i64;
     entry.d_reclen = core::mem::size_of::<Dirent>() as u16;
     entry.d_type = *kind;
@@ -535,7 +688,9 @@ pub unsafe extern "C" fn closedir(dir: *mut Dir) -> c_int {
 /// a file's or a directory's.
 fn path_of(fd: c_int) -> Result<String, c_int> {
     match crate::descriptors::open_at(fd) {
-        Some(crate::descriptors::Open::File(file)) => Ok(file.lock().path.clone()),
+        // A path, not a picked file's mark (`File::path`): that is no
+        // name here, and a file's anyway.
+        Some(crate::descriptors::Open::File(file)) => Some(file.lock().path.clone()).filter(|path| path.starts_with('/')).ok_or(ENOTDIR),
         Some(_) => Err(ENOTDIR),
         None => Err(EBADF),
     }
@@ -713,10 +868,11 @@ pub unsafe extern "C" fn utime(path: *const c_char, times: *const core::ffi::c_v
             Err(code) => fail(code),
         };
     }
-    // struct utimbuf: the time read, the time changed, whole seconds.
+    // struct utimbuf: the time read, the time changed, whole seconds,
+    // each a time_t.
     // SAFETY: the caller's promise.
-    let (read, changed) = unsafe { (*times.cast::<c_long>(), *times.cast::<c_long>().add(1)) };
-    let seconds = |s: c_long| Time { seconds: s, nanoseconds: 0 };
+    let (read, changed) = unsafe { (*times.cast::<TimeT>(), *times.cast::<TimeT>().add(1)) };
+    let seconds = |s: TimeT| Time { seconds: s, nanoseconds: 0 };
     let both = [seconds(read), seconds(changed)];
     // SAFETY: `both` is two times.
     unsafe { utimensat(AT_FDCWD, path, both.as_ptr(), 0) }
@@ -734,12 +890,12 @@ pub unsafe extern "C" fn utimes(path: *const c_char, times: *const core::ffi::c_
         // SAFETY: the caller's promise, passed on.
         return unsafe { utime(path, times) };
     }
-    let words = times.cast::<c_long>();
+    let pair = times.cast::<crate::system::Timeval>();
     // SAFETY: the caller's promise: two (seconds, microseconds) pairs.
     let both = unsafe {
         [
-            Time { seconds: *words, nanoseconds: *words.add(1) * 1000 },
-            Time { seconds: *words.add(2), nanoseconds: *words.add(3) * 1000 },
+            Time { seconds: (*pair).tv_sec, nanoseconds: (*pair).tv_usec * 1000 },
+            Time { seconds: (*pair.add(1)).tv_sec, nanoseconds: (*pair.add(1)).tv_usec * 1000 },
         ]
     };
     // SAFETY: `both` is two times.
@@ -796,7 +952,7 @@ pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
         let Some(files) = state.files() else { return fail(EACCES) };
         match files.stat(name) {
             Ok((Kind::Directory, _)) => {}
-            Ok((Kind::File | Kind::Symlink, _)) => return fail(ENOTDIR),
+            Ok((Kind::File | Kind::Symlink | Kind::Socket, _)) => return fail(ENOTDIR),
             Err(error) => return fail(reason(error)),
         }
         // The same namespace, with names taken from there.
@@ -807,37 +963,28 @@ pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
 }
 
 /// Makes the file at `path` (from the root) exactly `length` bytes:
-/// cut short, or with zeros added. The service can replace a file's
-/// contents and write at an offset, but not cut one, so a shorter file
-/// is read up to `length` and written again.
+/// cut short, or with zeros added - one TRUNCATE (`Files::truncate`),
+/// as ftruncate's. Before (batch1-watch-fix, MaK's find) a shorter file
+/// was read and written again whole - emptied first - so on a full disk
+/// truncate left it empty: data lost. Now nothing of it is rewritten. A
+/// shorter size needs no new room for its data (TaajFS spends its
+/// removal spare on it, as on a removal); a longer one that does not fit
+/// is refused (ENOSPC) and the file is as it was.
 fn cut_to(files: &taaj::files::Files, path: &str, length: u64) -> Result<(), c_int> {
     let size = match files.stat(path).map_err(reason)? {
         (Kind::File, size) => size,
         (Kind::Directory, _) => return Err(EISDIR),
         // (stat follows links: one left leads nowhere.)
         (Kind::Symlink, _) => return Err(ELOOP),
+        // A socket's name holds no bytes: as Linux's truncate says.
+        (Kind::Socket, _) => return Err(EINVAL),
     };
-    if length > size {
-        // One zero at the new end: a write past the end leaves zeros in
-        // between (as the descriptors' lseek says).
-        files.write_from(path, length - 1, &[0]).map_err(reason)?;
-        return Ok(());
-    }
     if length == size {
         return Ok(());
     }
-    let mut kept = Vec::with_capacity(usize::try_from(length).map_err(|_| EFBIG)?);
-    while (kept.len() as u64) < length {
-        let want = (length - kept.len() as u64) as usize;
-        let got = files
-            .read_from(path, kept.len() as u64, |piece| kept.extend_from_slice(&piece[..piece.len().min(want)]))
-            .map_err(reason)?;
-        if got == 0 {
-            break;
-        }
-    }
-    files.write(path, &kept).map_err(reason)?;
-    Ok(())
+    // Looked at first (above): TRUNCATE makes a file that is not there,
+    // and truncate says ENOENT.
+    files.truncate(path, length).map_err(reason)
 }
 
 /// `truncate(path, length)`: the file becomes `length` bytes long.
@@ -866,6 +1013,14 @@ pub unsafe extern "C" fn truncate(path: *const c_char, length: i64) -> c_int {
 #[no_mangle]
 pub extern "C" fn ftruncate(fd: c_int, length: i64) -> c_int {
     let Ok(length) = u64::try_from(length) else { return fail(EINVAL) };
+    // A shared memory object (J59): its size, set once (shm.rs).
+    let shm = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
+        Some(Open::Shm(shm)) => Some(shm.clone()),
+        _ => None,
+    });
+    if let Some(shm) = shm {
+        return crate::shm::truncate(&shm, length);
+    }
     let file = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
         Some(Open::File(file)) if file.lock().writes() => Ok(file.clone()),
         Some(_) => Err(EINVAL), // POSIX: not a file open for writing
@@ -1030,8 +1185,13 @@ pub unsafe extern "C" fn readlinkat(dirfd: c_int, path: *const c_char, buffer: *
     };
     let target = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| match place.files.read_link(&place.name) {
         Ok(target) => Ok(target),
-        // Not a link: EINVAL, as POSIX says.
-        Err(taaj::files::FileError::Refused(taaj::files::Status::BadRequest)) => Err(EINVAL),
+        // Not a link: EINVAL, as POSIX says. The service says the same
+        // of a name that is not there, which is ENOENT (or what else
+        // lstat finds wrong): CPython's test_os asks (k264-1).
+        Err(taaj::files::FileError::Refused(taaj::files::Status::BadRequest)) => match place.files.lstat(&place.name) {
+            Ok(_) => Err(EINVAL),
+            Err(error) => Err(reason(error)),
+        },
         Err(error) => Err(reason(error)),
     });
     match target {

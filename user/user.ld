@@ -31,20 +31,30 @@ PHDRS
 }
 
 /* Between the segments: a new 4 KiB page - or, when the link defines
- * TAAJ_SEGMENT_SPACING (AArch64's, as 64 KiB: K205), the address moves
- * on to the next multiple of it, keeping its place inside a 4 KiB page,
- * so the file needs no padding. Then no two segments share a page of
- * any size up to 64 KiB, and a kernel with 16 or 64 KiB pages can give
- * each its own permissions; the loader copies segments in, so their
- * file offsets need only agree with their addresses within 4 KiB
- * (-z max-page-size=4096). */
+ * TAAJ_SEGMENT_SPACING (AArch64's, RISC-V's and LoongArch's, as 64 KiB:
+ * K205), the address moves on to the next multiple of it, keeping its
+ * place inside a 64 KiB stretch, so the file needs no padding. Then no
+ * two segments share a page of any size up to 64 KiB, and a kernel with
+ * 16 or 64 KiB pages can give each its own permissions.
+ *
+ * Every address is the same distance into a 64 KiB stretch as its byte's
+ * offset into the file (k161-pagesize-2): the code starts just past the
+ * headers (SIZEOF_HEADERS), not on 0x400000 itself, and each later
+ * segment keeps its place inside 64 KiB, not 4 KiB. With -z
+ * max-page-size=4096 lld then puts each segment straight after the last
+ * in the file. That is what lets a kernel with 16 or 64 KiB pages map
+ * the sealed file's own pages as the program's code and constants
+ * (J29, K87): a file page is used only where the address and the offset
+ * agree within the machine's page. Kept to 4 KiB (as until
+ * k161-pagesize-2) they agreed only there, and at 16 and 64 KiB every
+ * program's code was copied at each start. */
 
 SECTIONS
 {
-    . = 0x400000;
+    . = DEFINED(TAAJ_SEGMENT_SPACING) ? 0x400000 + SIZEOF_HEADERS : 0x400000;
     .text : { *(.text .text.*) } :text
 
-    . = DEFINED(TAAJ_SEGMENT_SPACING) ? ALIGN(TAAJ_SEGMENT_SPACING) + (. & 0xFFF) : ALIGN(4K);
+    . = DEFINED(TAAJ_SEGMENT_SPACING) ? ALIGN(TAAJ_SEGMENT_SPACING) + (. & (TAAJ_SEGMENT_SPACING - 1)) : ALIGN(4K);
     .rodata : { *(.rodata .rodata.*) } :rodata
 
     /* The constructors and destructors (libc/c/atexit.c calls them):
@@ -76,7 +86,7 @@ SECTIONS
      * before /DISCARD/, which throws out every other note. */
     .note.taaj : { KEEP(*(.note.taaj.abi)) } :rodata :note
 
-    . = DEFINED(TAAJ_SEGMENT_SPACING) ? ALIGN(TAAJ_SEGMENT_SPACING) + (. & 0xFFF) : ALIGN(4K);
+    . = DEFINED(TAAJ_SEGMENT_SPACING) ? ALIGN(TAAJ_SEGMENT_SPACING) + (. & (TAAJ_SEGMENT_SPACING - 1)) : ALIGN(4K);
     .tdata : { *(.tdata .tdata.*) } :data :tls
     .tbss : { *(.tbss .tbss.*) *(.tcommon) } :data :tls
     .data : { *(.data .data.*) *(.got .got.*) } :data

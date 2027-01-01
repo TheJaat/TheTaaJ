@@ -1,0 +1,6 @@
+# sound: the audio service (K240, k240-switch-1), to list its cards and
+# choose the one the sound goes to; and the machine's settings, to keep
+# the choice across boots (it writes audio.output, which volumed puts on
+# the mixer at the next start).
+uses audio
+uses settings from settings.change

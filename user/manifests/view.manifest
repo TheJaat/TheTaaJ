@@ -3,3 +3,6 @@ uses windows
 uses files from files.look
 uses tmp from tmp.look
 uses mnt from mnt.look
+# /system: the signed packages in use, read-only to everyone (users-system-1;
+# without it /system was empty here: m4-all-1's first test64, users64-test)
+uses packages

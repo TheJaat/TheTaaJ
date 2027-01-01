@@ -40,6 +40,13 @@ an output is long and not an input (Wycheproof's keys and ciphertexts
 made from seeds) a line holds its SHA-256 instead, "#" before it - the
 tests hash what they make; NIST's are whole.
 
+`vectors.py --blake2 DIR` makes only blake2s-kat.txt (k180-2): the
+BLAKE2 project's own known answers, testvectors/blake2s-kat.txt from
+github.com/BLAKE2/BLAKE2 (CC0; commit eec32b71, SHA-256 a915b96f...2418)
+saved in DIR. Each of its 256 cases keys with 00 01 .. 1f and hashes 00
+01 .. of length 0 to 255; this checks that every case is so and writes
+the length and the hash a line, a sixth of the original's size.
+
 Run it again only to change the vectors; the tests read the files.
 """
 
@@ -381,6 +388,21 @@ def ecdh(directory):
     write("wycheproof-ecdh-p256-sec1.txt", lines)
 
 
+def blake2(directory):
+    """BLAKE2s's known answers (k180-2), checked against hashlib too."""
+    with open(os.path.join(directory, "blake2s-kat.txt")) as kat:
+        text = kat.read()
+    cases = [dict(line.split(":\t") for line in block.split("\n")) for block in text.strip().split("\n\n")]
+    assert len(cases) == 256
+    key = bytes(range(32))
+    lines = []
+    for n, case in enumerate(cases):
+        assert case["in"] == bytes(range(n)).hex() and case["key"] == key.hex()
+        assert case["hash"] == hashlib.blake2s(bytes(range(n)), key=key).hexdigest()
+        lines.append(f"{n} {case['hash']}")
+    write("blake2s-kat.txt", lines)
+
+
 def mlkem(directory):
     """ML-KEM-768 (mlkem-1): NIST's ACVP cases and Wycheproof's; and SHA-3
     and SHAKE from hashlib (host-sha3.txt)."""
@@ -500,6 +522,10 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--mldsa":
         os.makedirs(OUT, exist_ok=True)
         mldsa(sys.argv[2])
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "--blake2":
+        os.makedirs(OUT, exist_ok=True)
+        blake2(sys.argv[2])
         return
     if len(sys.argv) == 3 and sys.argv[1] == "--mlkem":
         os.makedirs(OUT, exist_ok=True)

@@ -7,9 +7,11 @@
 //! distribution, and Welch's t-test says so: |t| stays small. A leak
 //! makes |t| grow with the number of samples.
 //!
-//!   cargo run --release --features audited --example constant_time [SECONDS]
+//!   cargo run --release --features audited --example constant_time [SECONDS [WORDS]]
 //!
-//! SECONDS (default 2) is each function's budget. The times are the
+//! SECONDS (default 2) is each function's budget; with WORDS, only the
+//! rows whose name holds them are run (the control always), as
+//! `constant_time 20 ecdsa-keyd-1` for one step's rows. The times are the
 //! CPU's cycle counter where there is one (x86_64's `rdtsc`), else the
 //! clock in nanoseconds. As dudect does, the test is also run on only the
 //! fastest calls (below several percentiles): noise from interrupts and
@@ -216,6 +218,11 @@ fn biggest_t(times: &[(u8, u64)]) -> f64 {
 
 /// Times `function` on secrets of each class until `budget` is spent.
 fn measure(what: &str, suite: &str, budget: Duration, mut function: impl FnMut(&[u8; 32])) {
+    if let Some(words) = std::env::args().nth(2) {
+        if !what.contains(&words) && !what.starts_with("control") {
+            return;
+        }
+    }
     let mut random = Random(0x179);
     let mut times: Vec<(u8, u64)> = Vec::new();
     let start = Instant::now();
@@ -271,6 +278,11 @@ fn suite<S: Suite>(budget: Duration, name: &str) {
         let _ = S::blake2b(&mut out, key, &message);
         sink ^= out[0];
     });
+    measure("BLAKE2s keyed, the key (k180-2)", name, budget, |key| {
+        let mut out = [0u8; 32];
+        let _ = S::blake2s(&mut out, key, &message);
+        sink ^= out[0];
+    });
     measure("ChaCha20-Poly1305 seal, the key", name, budget, |key| {
         let mut data = message;
         sink ^= S::chacha20poly1305_seal(key, &[1; 12], b"ad", &mut data)[0];
@@ -307,6 +319,16 @@ fn suite<S: Suite>(budget: Duration, name: &str) {
     measure("ECDSA P-256 sign, the private key (k180-1)", name, budget, |secret| {
         sink ^= S::ecdsa_p256_sign(&scalar(secret), &[3; 32], crypto::rsa::Digest::Sha256).map_or(0, |signature| signature[0]);
     });
+    // keyd's P-256 public key (ecdsa-keyd-1): d G through p256_mul.
+    let g = crypto::ecdsa::public_p256(&{
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        one
+    })
+    .expect("G");
+    measure("P-256 public key d G, the private key (ecdsa-keyd-1)", name, budget, |secret| {
+        sink ^= S::p256_mul(&g, &scalar(secret)).map_or(0, |point| point[0]);
+    });
     core::hint::black_box(sink);
 }
 
@@ -324,6 +346,19 @@ fn main() {
     });
     measure("Poly1305, the key", "ours", budget, |key| {
         core::hint::black_box(crypto::poly1305::poly1305(key, &[3; 64]));
+    });
+    // keyd's P-256 keys (ecdsa-keyd-1): every new, imported and opened
+    // key's range is asked (from_bytes_checked), and a derived key's 48
+    // bytes are mapped into 1 to n - 1 (from_wide_nonzero, FIPS 186-5's
+    // A.2.1). The fixed class (zeros) is out of range, the random one in
+    // it: the answer differs, the time must not. The 48 bytes are the 32
+    // secret ones and their first 16 again.
+    measure("P-256 private key range check, the key (ecdsa-keyd-1)", "ours", budget, |secret| {
+        core::hint::black_box(crypto::p256::Scalar::from_bytes_checked(secret).1);
+    });
+    measure("P-256 key from 48 bytes of HKDF (A.2.1), the bytes (ecdsa-keyd-1)", "ours", budget, |secret| {
+        let wide: [u8; 48] = core::array::from_fn(|i| secret[i % 32]);
+        core::hint::black_box(crypto::p256::Scalar::from_wide_nonzero(&wide).to_bytes());
     });
     // ML-KEM-768 (mlkem-1), ours. Decapsulation's secret
     // is whether the ciphertext was valid (the Fujisaki-Okamoto

@@ -68,7 +68,7 @@ From a pointing device's driver: absolute 0 (moved by x, y) or 1 (at x, y, each 
 
 ## Bench (request 5)
 
-The desktop benchmark: one composition and a drag, timed. Nothing follows.
+The desktop benchmark: one composition and a drag, timed. Nothing follows - but `display bench compose` sends one byte more, 1 (BENCH_COMPOSE): the composition benchmark instead (k229-measure-1), each frame timed at this screen's size; the IDL has no optional field, so it is not listed. Or (k229-blend-2) 2 (BENCH_TEXTURES_OFF) or 3 (BENCH_TEXTURES_ON): windows' memory no longer kept as the GPU's textures, or every window's kept so (by default only translucent windows are) - `display bench textures off|on`.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -85,7 +85,7 @@ Time the next `count` keys to the screen (at most KEYS_MAX).
 
 ## Key (request 7)
 
-From a keyboard's driver: a key code (Linux's numbering), and 1 down or 0 up.
+From a keyboard's driver: a key code (Linux's numbering), and 1 down or 0 up - or code 0 and 2 (KEYS_UP, K285): the driver has just started, every key it said was down is up. 4 bytes, or 5 (small-display-1): then a last byte, the driver's number (abi::display::KEY_FROM_PS2 1, KEY_FROM_VIRTIO 2, KEY_FROM_USB 3, KEY_FROM_BLUETOOTH 4; below KEY_SOURCES), so that a driver's start lets go of its own keys only. The drivers send the 5-byte form; the display takes both, reading KEY's bytes itself (`key_of`). The layout below is the 4-byte form: the IDL has no optional last field, and `Key::decode` refuses the 5th byte - growing the layout would change display's released version 1, for no reader (nothing decodes KEY through it).
 
 | Byte | Field | Type |
 |---|---|---|
@@ -265,6 +265,16 @@ From the file chooser, on a choice's own channel only (K279) - the channel the d
 | 2 | name | text |
 
 Handles, in order: file.
+
+## Scale (request 32)
+
+A monitor's scale (K232, desktop-k232-1): `output` 0 to 3 (the GPU's scanout order; 0 the one monitor of any other screen), `scale` 1 to 3 chosen by hand or 0 automatic (the one its size calls for). The desktop is laid out again; each window that draws at its monitor's scale is told the new one.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 32 |
+| 1 | output | u8 |
+| 2 | scale | u8 |
 
 ## SizeAnswer (a reply)
 

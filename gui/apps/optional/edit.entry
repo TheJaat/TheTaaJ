@@ -1,0 +1,6 @@
+# edit: the text editor - one of the system's optional menu entries (ui-polish-1):
+# shown when edit is installed (gui::apps, OPTIONAL).
+name Editor
+program edit
+icon editor
+category accessories

@@ -27,7 +27,9 @@ dependencies = [
  "ext4",
  "fat",
  "ntfs",
+ "pkg",
  "protocols",
+ "ring",
  "taajfs",
 ]
 
@@ -36,7 +38,18 @@ name = "ntfs"
 version = "0.1.0"
 
 [[package]]
+name = "pkg"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
 name = "protocols"
+version = "0.1.0"
+
+[[package]]
+name = "ring"
 version = "0.1.0"
 
 [[package]]

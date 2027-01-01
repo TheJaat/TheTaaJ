@@ -4,7 +4,7 @@
 //! reference implementation, and `crosscheck.sh` checks that each tool
 //! reads what the other writes - and that both write identical bytes.
 //!
-//!   tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id] [--encrypt[=SLOT]]
+//!   tfstool mkfs  <image> [blocks] [--volume-id HEX | --volume-id-seed TEXT | --no-volume-id] [--encrypt[=SLOT]]
 //!   tfstool --user NAME --password-file FILE ...      a system disk with user slots (K109):
 //!                                             mkfs --encrypt=users, slot-add, slot-remove
 //!                                             a random volume id (version 20, volid-1) unless told;
@@ -25,6 +25,8 @@
 //!   tfstool query <image> <dir> <query>       the files under <dir> that match
 //!   tfstool write <image> <name> <offset> <file>
 //!   tfstool copies <image>                    a copy of every metadata block from now on (version 16, J116)
+//!   tfstool damage <image> <name>             one byte of <name>'s inode block flipped on the disk, its copy
+//!                                             kept: for the scrub to mend (M5's manual test, damage-1)
 //!   tfstool grow <image> <blocks>             the volume made <blocks> long, the new blocks free (J118);
 //!                                             an encrypted one's seal tree written past (--key-file, grow-crypt-1)
 //!   tfstool trim <image>                      every free block's space given back to the host (J117)
@@ -35,7 +37,7 @@
 //!   tfstool shrink <image> <blocks>           the same, smaller: what is past the end moved below it;
 //!                                             an encrypted one's seal tree after it (--key-file, shrink-2)
 //!   tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15, J114)
-//!   tfstool snapshot <image> list                 the snapshots' names
+//!   tfstool snapshot <image> list                 the snapshots' names, and when each was taken
 //!   tfstool snapshot <image> ls <snapshot> [dir]  a directory as the snapshot keeps it
 //!   tfstool snapshot <image> get <snapshot> <name>  a file as the snapshot keeps it, to stdout
 //!   tfstool snapshot <image> rollback <snapshot> [--keep NAME | --no-keep]
@@ -45,6 +47,11 @@
 //!   tfstool snapshot <image> in <clone> put <name> <file> | get <name> | ls [dir] | rm <name> | mkdir <name>
 //!   tfstool gpt   <disk> <image> [esp]        a GPT disk whose TaajFS partition holds the volume (after an EFI system partition holding esp, a FAT image)
 //!   tfstool bios  <disk> <mbr> <stage1> <stage2>  that GPT disk made to boot by BIOS too: the loader's boot code in the gap before its first partition (K134)
+//!
+//! `TAAJ_REPRODUCIBLE=1` in the environment (repro-2, src/repro.rs):
+//! the same image from the same inputs - SOURCE_DATE_EPOCH for every
+//! time written, a volume id not given made from the image's file name
+//! (or `--volume-id-seed`), a GPT disk's GUIDs from its contents.
 //!
 //! `--key-file FILE` before the command: the 32-byte key an encrypted
 //! volume's key slot is wrapped under (K184, src/sealed.rs). Every
@@ -63,13 +70,14 @@ use std::process::ExitCode;
 use tfstool::device::FileDevice;
 use tfstool::sealed::{self, Disk};
 use tfstool::dump::{dump, volume_id_text};
-use tfstool::format::{BLOCK_SIZE, TYPE_DIR, TYPE_SYMLINK};
+use tfstool::format::{BLOCK_SIZE, TYPE_DIR, TYPE_SOCKET, TYPE_SYMLINK};
+use tfstool::repro::{self, Mode};
 use tfstool::volume::{self, Volume};
 
 const USAGE: &str = "\
 usage: tfstool [--key-file FILE] <command> ...   FILE: the 32-byte key of an encrypted volume
        tfstool [--user NAME --password-file FILE] <command> ...   a system disk with user slots (K109)
-       tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id] [--encrypt[=SLOT]] [--user-keys]
+       tfstool mkfs  <image> [blocks] [--volume-id HEX | --volume-id-seed TEXT | --no-volume-id] [--encrypt[=SLOT]] [--user-keys]
                                           (--encrypt=users: user slots, the first --user's;
                                           --user-keys: per-user keys, K184, with --encrypt)
        tfstool --user NAME --password-file FILE slot-add <image> <name> <passwordfile>
@@ -114,6 +122,15 @@ usage: tfstool [--key-file FILE] <command> ...   FILE: the 32-byte key of an enc
 fn main() -> ExitCode {
     let owned: Vec<String> = env::args().skip(1).collect();
     let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+    // The reproducible mode (repro-2), from the environment once: a bad
+    // value stops the tool before it writes anything.
+    match Mode::from_env() {
+        Ok(mode) => MODE.with(|m| m.set(mode)),
+        Err(message) => {
+            eprintln!("tfstool: {message}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     // Every failure comes back as a message. Printing happens in exactly
     // one place, and every failure exits non-zero - which the C tool
@@ -149,7 +166,7 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
         ["mkfs", image, options @ ..] if options.first().is_none_or(|o| o.starts_with("--")) => {
             let (encrypt, options) = encrypt_option(options);
             let (user_keys, options) = user_keys_option(options);
-            mkfs(image, 4096, volume_id_option(&options)?, encrypt, user_keys)
+            mkfs(image, 4096, volume_id_option(&options, image)?, encrypt, user_keys)
         }
         ["gpt", disk, image] => gpt(disk, image, None),
         ["gpt", disk, image, esp] => gpt(disk, image, Some(esp)),
@@ -160,10 +177,13 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
                 .map_err(|_| format!("mkfs: '{blocks}' is not a block count"))?;
             let (encrypt, options) = encrypt_option(options);
             let (user_keys, options) = user_keys_option(options);
-            mkfs(image, blocks, volume_id_option(&options)?, encrypt, user_keys)
+            mkfs(image, blocks, volume_id_option(&options, image)?, encrypt, user_keys)
         }
 
         ["clone-id", image, given @ ..] if given.len() <= 1 => {
+            // Random even in the reproducible mode: clone-id is asked for
+            // to make a copy differ from its original (volid-1), and no
+            // build makes a disk with it.
             let id = match given.first() {
                 Some(hex) => parse_volume_id(hex)?,
                 None => random_volume_id()?,
@@ -311,6 +331,26 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
+        // M5's manual test: "corrupt a block from the host: the scrub mends
+        // it". The block is the file's inode (a directory's for a
+        // directory), the bit flipped where scrub-test.sh flips it; only
+        // on a plain volume that keeps copies, so the damage can be mended.
+        ["damage", image, name] => {
+            let mut v = open(image)?;
+            if !v.superblock().copies() {
+                return Err(format!("damage: {image} keeps no copies of its metadata - nothing could mend it (tfstool copies {image} first)"));
+            }
+            let block = v.lookup(name).map_err(|e| format!("damage: {name}: {e}"))?.inode;
+            let copy = tfstool::format::copy_of(v.superblock().total_blocks, block);
+            drop(v);
+            if encrypted(image) {
+                return Err(format!("damage: {image} is encrypted - only a plain volume's block is damaged here"));
+            }
+            damage_block(image, block)?;
+            println!("damage: {name}'s block {block} damaged (one byte); its copy at block {copy} kept - read the file, or run `scrub`, to mend it");
+            Ok(ExitCode::SUCCESS)
+        }
+
         ["mkdir", image, name] => {
             open(image)?
                 .make_directory(name)
@@ -363,8 +403,9 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
-        // A file's attributes (J111): each one's name, type (its four
-        // letters), size and - text, or hex - its value.
+        // A file's attributes (J111) - or a directory's (version 23) -
+        // each one's name, type (its four letters), size and - text, or
+        // hex - its value.
         ["attrs", image, name] => {
             let list = open(image)?.attributes(name).map_err(|e| format!("attrs: {name}: {e}"))?;
             for attribute in list {
@@ -378,7 +419,8 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
-        // A string attribute (J111): the volume becomes version 10.
+        // A string attribute (J111): the volume becomes version 10 - 23
+        // if it is a directory's.
         ["setattr", image, name, attribute, text] => {
             let given = tfstool::format::Attribute::new(attribute, tfstool::format::attribute_type::STRING, text.as_bytes());
             open(image)?.set_attribute(name, given).map_err(|e| format!("setattr: {name}: {attribute}: {e}"))?;
@@ -448,8 +490,14 @@ fn fsck(image: &str, repair: bool, upgrade: bool) -> Result<ExitCode, String> {
         .open(image)
         .map_err(|e| format!("cannot open {image}: {e}"))?;
     let (device, _) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
-    let device = Disk::open(device, key().as_ref())?;
-    let (_, status) = tfstool::fsck::fsck(device, repair, upgrade, &mut io::stdout().lock()).map_err(|e| format!("fsck: {e}"))?;
+    let mut device = Disk::open(device, key().as_ref())?;
+    let slots = device.check_user_slots();
+    if let (Disk::Plain(_), Some(slots)) = (&device, &slots) {
+        // A system disk with no user given (K109): its slot block alone.
+        let status = tfstool::fsck::slots_only(slots, repair || upgrade, &mut io::stdout().lock()).map_err(|e| format!("fsck: {e}"))?;
+        return Ok(ExitCode::from(status));
+    }
+    let (_, status) = tfstool::fsck::fsck_with(device, slots, repair, upgrade, &mut io::stdout().lock()).map_err(|e| format!("fsck: {e}"))?;
     Ok(ExitCode::from(status))
 }
 
@@ -489,12 +537,12 @@ fn snapshot(image: &str, args: &[&str]) -> Result<ExitCode, String> {
             println!("snapshot: {name} is a writable clone of {snapshot}");
         }
         ["clones"] => {
-            let mut names = v.clones().map_err(|e| format!("snapshot: {e}"))?;
-            names.sort();
-            for name in &names {
-                println!("  {name}");
+            let mut list = v.clone_times().map_err(|e| format!("snapshot: {e}"))?;
+            list.sort();
+            for (name, time) in &list {
+                println!("  {name}  {}", when(*time, "made"));
             }
-            println!("  {} clones", names.len());
+            println!("  {} clones", list.len());
         }
         ["delete-clone", name] => {
             v.delete_clone(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
@@ -519,6 +567,7 @@ fn snapshot(image: &str, args: &[&str]) -> Result<ExitCode, String> {
                         for entry in &entries {
                             match entry.kind {
                                 TYPE_DIR => out.push_str(&format!("  {:<24} {:>8}\n", format!("{}/", entry.name), "dir")),
+                                TYPE_SOCKET => out.push_str(&format!("  {:<24} {:>8}\n", entry.name, "socket")),
                                 _ => out.push_str(&format!("  {:<24} {:>8}\n", entry.name, entry.size)),
                             }
                         }
@@ -537,12 +586,12 @@ fn snapshot(image: &str, args: &[&str]) -> Result<ExitCode, String> {
             }
         }
         ["list"] => {
-            let mut names = v.snapshots().map_err(|e| format!("snapshot: {e}"))?;
-            names.sort();
-            for name in &names {
-                println!("  {name}");
+            let mut list = v.snapshot_times().map_err(|e| format!("snapshot: {e}"))?;
+            list.sort();
+            for (name, time) in &list {
+                println!("  {name}  {}", when(*time, "taken"));
             }
-            println!("  {} snapshots", names.len());
+            println!("  {} snapshots", list.len());
         }
         ["ls", name, directory @ ..] if directory.len() <= 1 => {
             let directory = directory.first().copied().unwrap_or("");
@@ -552,6 +601,7 @@ fn snapshot(image: &str, args: &[&str]) -> Result<ExitCode, String> {
                 match entry.kind {
                     TYPE_DIR => println!("  {:<24} {:>8}", format!("{}/", entry.name), "dir"),
                     TYPE_SYMLINK => println!("  {:<24} {:>8}", entry.name, "link"),
+                    TYPE_SOCKET => println!("  {:<24} {:>8}", entry.name, "socket"),
                     _ => println!("  {:<24} {:>8}", entry.name, entry.size),
                 }
             }
@@ -581,6 +631,9 @@ fn ls(image: &str, directory: &str) -> Result<ExitCode, String> {
             let path = if directory.is_empty() { entry.name.clone() } else { format!("{directory}/{}", entry.name) };
             let target = v.read_link(&path).map_err(|e| format!("ls: {path}: {e}"))?;
             println!("  {:<24} {:>8} -> {}", entry.name, "link", String::from_utf8_lossy(&target));
+        } else if entry.kind == TYPE_SOCKET {
+            // A socket's node (version 25): a name, no bytes.
+            println!("  {:<24} {:>8}", entry.name, "socket");
         } else {
             println!("  {:<24} {:>8}", entry.name, entry.size);
         }
@@ -615,10 +668,17 @@ fn gpt(disk: &str, image: &str, esp: Option<&str>) -> Result<ExitCode, String> {
     let count = (volume.len() as u64).div_ceil(SECTOR as u64);
     // The partitions, then the copy of the table: 33 sectors at the end.
     let total = first + count + 33;
-    let mut random = [0u8; 48];
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut random))
-        .map_err(|e| format!("gpt: no random numbers for the GUIDs: {e}"))?;
+    // In the reproducible mode (repro-2) the GUIDs come from the disk's
+    // contents, as mkiso's MBR signature does: one disk, one set of
+    // GUIDs, whoever makes it; another disk, others.
+    let random = if mode().reproducible() {
+        repro::guid_seed(&[&volume, esp_image.as_deref().unwrap_or(&[])])
+    } else {
+        let mut random = [0u8; 48];
+        tfstool::random::fill(&mut random)
+            .map_err(|e| format!("gpt: no random numbers for the GUIDs: {e}"))?;
+        random
+    };
     // A version-4 GUID: random but for its version and variant bits (the
     // version in byte 7, the third field being stored little-endian).
     let guid = |bytes: &[u8]| {
@@ -689,14 +749,35 @@ fn bios(disk: &str, mbr: &str, stage1: &str, stage2: &str) -> Result<ExitCode, S
 thread_local! {
     /// The key `--key-file` gave, for an encrypted volume.
     static KEY: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+    /// The reproducible mode or not (repro-2): main sets it from the
+    /// environment; a test sets its own, each on its thread.
+    static MODE: std::cell::Cell<Mode> = const { std::cell::Cell::new(Mode::Ordinary) };
 }
 
 fn key() -> Option<[u8; 32]> {
     KEY.with(|k| k.get())
 }
 
+fn mode() -> Mode {
+    MODE.with(|m| m.get())
+}
+
 /// Whether the image holds an encrypted volume (version 21's feature),
 /// by its superblocks' plaintext.
+/// One byte of block `number` of the volume in `image` flipped (bit 6,
+/// 100 bytes in, as scrub-test.sh does), written past the volume, on the
+/// file itself: the block's checksum no longer matches.
+fn damage_block(image: &str, number: u32) -> Result<(), String> {
+    let file = OpenOptions::new().read(true).write(true).open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
+    let (_, first) = FileDevice::find(file.try_clone().map_err(|e| format!("cannot open {image}: {e}"))?).map_err(|e| format!("cannot read {image}: {e}"))?;
+    let at = first.unwrap_or(0) * taajfs::partition::SECTOR as u64 + u64::from(number) * BLOCK_SIZE as u64 + 100;
+    let mut file = file;
+    let mut byte = [0u8; 1];
+    file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(&mut byte)).map_err(|e| format!("cannot read {image}: {e}"))?;
+    byte[0] ^= 0x40;
+    file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(&byte)).and_then(|_| file.sync_all()).map_err(|e| format!("cannot write {image}: {e}"))
+}
+
 fn encrypted(image: &str) -> bool {
     let Ok(file) = File::open(image) else { return false };
     let Ok((mut device, _)) = FileDevice::find(file) else { return false };
@@ -738,21 +819,31 @@ fn format_sealed<D: taajfs::BlockDevice>(device: &mut taajfs::seal::Sealed<D, se
 }
 
 /// mkfs's id option: `--volume-id HEX` that one, `--no-volume-id` none
-/// (a volume of version 1, as the C tool makes - crosscheck.sh), nothing
-/// a random one.
-fn volume_id_option(options: &[&str]) -> Result<Option<[u8; 16]>, String> {
+/// (a volume of version 1, as the C tool makes - crosscheck.sh),
+/// `--volume-id-seed TEXT` one made from TEXT (repro-2: a build's disk
+/// the same in every build), nothing a random one - or, in the
+/// reproducible mode, one made from the image's file name.
+///
+/// Random stays the default: two disks attached at once are told apart
+/// by their ids (volid-1), and two people's run disks or sticks made
+/// from one commit should not share one. A build asks for the same
+/// bytes on purpose, and then names each disk.
+fn volume_id_option(options: &[&str], image: &str) -> Result<Option<[u8; 16]>, String> {
     match options {
+        [] if mode().reproducible() => Ok(Some(repro::volume_id_from_seed(repro::seed_of_image(image)))),
         [] => random_volume_id().map(Some),
         ["--no-volume-id"] => Ok(None),
         ["--volume-id", hex] => parse_volume_id(hex).map(Some),
+        ["--volume-id-seed", seed] => Ok(Some(repro::volume_id_from_seed(seed))),
         _ => Err(format!("mkfs: not an option: {}", options.join(" "))),
     }
 }
 
-/// 16 random bytes from the host (/dev/urandom, as getrandom).
+/// 16 random bytes from the system (tfstool::random: /dev/urandom on
+/// the host, getrandom on TheTaaJ).
 fn random_volume_id() -> Result<[u8; 16], String> {
     let mut id = [0u8; 16];
-    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut id)).map_err(|e| format!("no random bytes for a volume id: {e}"))?;
+    tfstool::random::fill(&mut id).map_err(|e| format!("no random bytes for a volume id: {e}"))?;
     Ok(id)
 }
 
@@ -931,12 +1022,47 @@ fn open(image: &str) -> Result<Volume<Disk>, String> {
     }
     let device = Disk::open(device, key().as_ref())?;
     let mut volume = Volume::mount(device).map_err(|e| format!("mount: {e}"))?;
-    // The host's clock for the times of files written here. Only a
+    // The host's clock for the times of files written here - or, in the
+    // reproducible mode, SOURCE_DATE_EPOCH (tool_time). Only a
     // volume that already keeps times (version 6: TheTaaJ raised it)
     // gets them; the tool never raises the version itself, so what it
     // writes on a fresh volume stays what the C tool writes.
-    volume.set_clock(host_time);
+    volume.set_clock(tool_time);
     Ok(volume)
+}
+
+/// When a snapshot was taken or a clone made (j114-rest-1): "taken
+/// 2026-12-19 10:00:00 UTC", or that it is not known - one from before
+/// times were kept, or taken with no clock.
+fn when(nanoseconds: u64, what: &str) -> String {
+    match nanoseconds / 1_000_000_000 {
+        0 => format!("{what} at a time not kept"),
+        seconds => format!("{what} {} UTC", date(seconds)),
+    }
+}
+
+/// `seconds` since 1970 as a UTC date and time, by Howard Hinnant's
+/// days-to-civil reckoning (as TheTaaJ's ls).
+fn date(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let second = seconds % 86_400;
+    let z = days + 719_468; // days since 0000-03-01
+    let era = z / 146_097;
+    let of_era = z - era * 146_097;
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let day_of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let m = (5 * day_of_year + 2) / 153; // 0 = March
+    let day = day_of_year - (153 * m + 2) / 5 + 1;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}", second / 3600, second / 60 % 60, second % 60)
+}
+
+/// The time of what is written now, in nanoseconds since 1970: the
+/// host's clock, or SOURCE_DATE_EPOCH's in the reproducible mode
+/// (repro-2). A function, not a closure: the volume keeps a `fn()`.
+fn tool_time() -> u64 {
+    mode().fixed_time().unwrap_or_else(host_time)
 }
 
 /// Nanoseconds since 1970, from the host's clock (0 if it says the
@@ -960,12 +1086,89 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_time_is_said_as_a_utc_date() {
+        assert_eq!(when(0, "taken"), "taken at a time not kept");
+        assert_eq!(when(999_999_999, "made"), "made at a time not kept");
+        assert_eq!(when(1_765_000_000_000_000_000, "taken"), "taken 2025-12-06 05:46:40 UTC");
+        assert_eq!(date(951_782_400), "2000-02-29 00:00:00", "a leap day of a year divisible by 400");
+        assert_eq!(date(4_107_542_399), "2100-02-28 23:59:59", "no leap day in 2100");
+        assert_eq!(date(1), "1970-01-01 00:00:01");
+    }
+
     fn image(name: &str) -> Image {
         Image(std::env::temp_dir().join(format!("tfstool-volid-{}-{name}.img", std::process::id())).to_string_lossy().into_owned())
     }
 
     fn id_of(image: &Image) -> Option<[u8; 16]> {
         open(&image.0).unwrap().volume_id()
+    }
+
+    #[test]
+    fn damage_flips_a_byte_of_a_files_inode_and_its_copy_mends_the_read() {
+        let (image, file) = (super::tests::image("damage"), super::tests::image("damage-file"));
+        KEY.with(|k| k.set(None));
+        run(&["mkfs", &image.0, "512"]).unwrap();
+        fs::write(&file.0, b"kept through a damaged block").unwrap();
+        run(&["mkdir", &image.0, "d"]).unwrap();
+        run(&["put", &image.0, "d/kept.txt", &file.0]).unwrap();
+        // No copies yet: refused, nothing written.
+        let before = fs::read(&image.0).unwrap();
+        assert!(run(&["damage", &image.0, "d/kept.txt"]).is_err());
+        assert_eq!(fs::read(&image.0).unwrap(), before, "a refused damage changed the image");
+        run(&["copies", &image.0]).unwrap();
+        assert!(run(&["damage", &image.0, "d/none"]).is_err());
+        let mut v = open(&image.0).unwrap();
+        let block = v.lookup("d/kept.txt").unwrap().inode;
+        let copy = tfstool::format::copy_of(v.superblock().total_blocks, block);
+        drop(v);
+        let bytes = |n: u32| fs::read(&image.0).unwrap()[n as usize * 4096..(n as usize + 1) * 4096].to_vec();
+        assert_eq!(bytes(block), bytes(copy), "the copy is not the block before damage");
+        run(&["damage", &image.0, "d/kept.txt"]).unwrap();
+        let damaged = bytes(block);
+        assert_ne!(damaged, bytes(copy), "the block was not damaged");
+        assert_eq!(damaged.iter().zip(bytes(copy)).filter(|(a, b)| **a != *b).count(), 1, "more than one byte changed");
+        // Read through the damage: the copy answers.
+        let mut v = open(&image.0).unwrap();
+        let kept = v.lookup("d/kept.txt").unwrap();
+        assert_eq!(v.read_all(&kept).unwrap(), b"kept through a damaged block");
+        drop(v);
+        // A directory's block too.
+        run(&["damage", &image.0, "d"]).unwrap();
+        let mut v = open(&image.0).unwrap();
+        assert_eq!(v.list_in("d").unwrap().len(), 1);
+    }
+
+    /// A directory's attributes (TaajFS version 23, taajfs-attrs-2): given
+    /// by `setattr`, read by `attrs` and the volume, checked by `fsck`.
+    #[test]
+    fn setattr_gives_a_directory_the_root_and_a_long_value_attributes_and_fsck_passes() {
+        let (image, file) = (super::tests::image("dir-attrs"), super::tests::image("dir-attrs-file"));
+        KEY.with(|k| k.set(None));
+        run(&["mkfs", &image.0, "512"]).unwrap();
+        run(&["mkdir", &image.0, "docs"]).unwrap();
+        fs::write(&file.0, b"x").unwrap();
+        run(&["put", &image.0, "docs/f", &file.0]).unwrap();
+        run(&["setattr", &image.0, "docs", "window", "10,10"]).unwrap();
+        run(&["setattr", &image.0, "", "volume", "home"]).unwrap();
+        run(&["attrs", &image.0, "docs"]).unwrap();
+        run(&["fsck", &image.0]).unwrap();
+        let mut v = open(&image.0).unwrap();
+        assert_eq!(v.superblock().version, tfstool::format::VERSION_DIR_ATTRIBUTES);
+        let window = tfstool::format::Attribute::new("window", tfstool::format::attribute_type::STRING, b"10,10");
+        assert_eq!(v.attributes("docs").unwrap(), [window]);
+        assert_eq!(v.attributes("").unwrap().len(), 1);
+        let f = v.lookup("docs/f").unwrap();
+        assert_eq!(v.read_all(&f).unwrap(), b"x");
+        drop(v);
+        // A value past one block (version 24): tfstool writes and reads
+        // it whole, as the file protocol does not yet.
+        let long = "0123456789abcdef".repeat(1250);
+        run(&["setattr", &image.0, "docs/f", "long", &long]).unwrap();
+        run(&["fsck", &image.0]).unwrap();
+        let mut v = open(&image.0).unwrap();
+        assert_eq!(v.superblock().version, tfstool::format::VERSION_BIG_ATTRIBUTES);
+        assert_eq!(v.attribute("docs/f", "long").unwrap().unwrap().value, long.as_bytes());
     }
 
     #[test]
@@ -999,6 +1202,13 @@ mod tests {
         assert_eq!(clone.len(), 2, "{clone:?}");
         drop(v);
         run(&["snapshot", &image.0, "clones"]).unwrap();
+        // When each was taken or made (j114-rest-1): by the host's clock.
+        let mut v = open(&image.0).unwrap();
+        let now = host_time();
+        for (name, time) in v.snapshot_times().unwrap().into_iter().chain(v.clone_times().unwrap()) {
+            assert!(time > 0 && time <= now && now - time < 600_000_000_000, "{name}: {time} (now {now})");
+        }
+        drop(v);
         run(&["snapshot", &image.0, "delete-clone", "c"]).unwrap();
         run(&["fsck", &image.0]).unwrap();
     }
@@ -1112,21 +1322,21 @@ mod tests {
     fn mkfs_gives_each_volume_a_random_id_of_its_own() {
         let (a, b, c) = (image("a"), image("b"), image("c"));
         mkfs(&a.0, 256, Some(random_volume_id().unwrap()), None, false).unwrap();
-        mkfs(&b.0, 256, volume_id_option(&[]).unwrap(), None, false).unwrap();
+        mkfs(&b.0, 256, volume_id_option(&[], "x.img").unwrap(), None, false).unwrap();
         let (ida, idb) = (id_of(&a).unwrap(), id_of(&b).unwrap());
         assert_ne!(ida, idb, "two mkfs, two ids");
         assert_ne!(ida, [0; 16]);
         // Given, and none.
-        mkfs(&c.0, 256, volume_id_option(&["--volume-id", "00112233-4455-6677-8899-aabbccddeeff"]).unwrap(), None, false).unwrap();
+        mkfs(&c.0, 256, volume_id_option(&["--volume-id", "00112233-4455-6677-8899-aabbccddeeff"], "x.img").unwrap(), None, false).unwrap();
         assert_eq!(volume_id_text(&id_of(&c).unwrap()), "00112233-4455-6677-8899-aabbccddeeff");
-        mkfs(&c.0, 256, volume_id_option(&["--no-volume-id"]).unwrap(), None, false).unwrap();
+        mkfs(&c.0, 256, volume_id_option(&["--no-volume-id"], "x.img").unwrap(), None, false).unwrap();
         assert_eq!(id_of(&c), None);
         assert_eq!(open(&c.0).unwrap().superblock().version, 1, "as the C tool makes");
         // Wrong forms.
         assert!(parse_volume_id("0011").is_err());
         assert!(parse_volume_id(&"0".repeat(32)).is_err());
         assert!(parse_volume_id(&"g".repeat(32)).is_err());
-        assert!(volume_id_option(&["--sideways"]).is_err());
+        assert!(volume_id_option(&["--sideways"], "x.img").is_err());
     }
 
     #[test]
@@ -1242,7 +1452,38 @@ mod tests {
         // read back.
         by("bob", &ann, &["fsck", &image.0]).unwrap();
         by("bob", &ann, &["shrink", &image.0, "700"]).unwrap();
-        by("bob", &ann, &["fsck", &image.0]).unwrap();
+        assert_eq!(by("bob", &ann, &["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
+        // With no user: the slot block alone, clean. One byte of the copy
+        // the newest superblock names changed: 1, and a repair cannot.
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
+        let mut bytes = fs::read(&image.0).unwrap();
+        let superblock = |n: usize| tfstool::format::Superblock::parse(&bytes[n * BLOCK_SIZE..(n + 1) * BLOCK_SIZE]);
+        let newest = usize::from(superblock(1).generation > superblock(0).generation);
+        let binding = taajfs::seal::user_slot_binding(&bytes[newest * BLOCK_SIZE..(newest + 1) * BLOCK_SIZE]).unwrap();
+        let saved = bytes.clone();
+        bytes[binding.place() as usize * BLOCK_SIZE + 30] ^= 1;
+        fs::write(&image.0, &bytes).unwrap();
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::from(1));
+        assert_eq!(run(&["fsck", &image.0, "--repair"]).unwrap(), ExitCode::from(2));
+        assert_eq!(fs::read(&image.0).unwrap(), bytes, "not repaired without the key: nothing written");
+        fs::write(&image.0, &saved).unwrap();
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
+        // The older superblock's copy damaged: opened by bob, repaired (1),
+        // then clean with no key and with it (k109-repair-1). First a slot
+        // change, so that the older superblock is from after the shrink.
+        by("bob", &ann, &["slot-add", &image.0, "bob", &ann.0]).unwrap();
+        let changed = fs::read(&image.0).unwrap();
+        let sb = |n: usize| tfstool::format::Superblock::parse(&changed[n * BLOCK_SIZE..(n + 1) * BLOCK_SIZE]);
+        let newer = usize::from(sb(1).generation > sb(0).generation);
+        let older = taajfs::seal::user_slot_binding(&changed[(1 - newer) * BLOCK_SIZE..(2 - newer) * BLOCK_SIZE]).unwrap();
+        let mut bytes = changed.clone();
+        bytes[older.place() as usize * BLOCK_SIZE + 30] ^= 1;
+        fs::write(&image.0, &bytes).unwrap();
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::from(1));
+        assert_eq!(by("bob", &ann, &["fsck", &image.0]).unwrap(), ExitCode::from(1));
+        assert_eq!(by("bob", &ann, &["fsck", &image.0, "--repair"]).unwrap(), ExitCode::from(1));
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(by("bob", &ann, &["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
         sealed::set_user("bob", b"ann's pass".to_vec());
         let mut v = open(&image.0).unwrap();
         let file = v.lookup("note").unwrap();
@@ -1255,6 +1496,111 @@ mod tests {
         for clear in [&b"words for no"[..], b"ann's", b"bob's", b"bob\0", b"ann\0"] {
             assert!(!bytes.windows(clear.len()).any(|w| w == clear), "{:?}", String::from_utf8_lossy(clear));
         }
+    }
+
+    /// Two places for one disk name (repro-2), removed when dropped.
+    struct Places(std::path::PathBuf);
+
+    impl Drop for Places {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn places(name: &str) -> (Places, String, String) {
+        let top = std::env::temp_dir().join(format!("tfstool-repro-{}-{name}", std::process::id()));
+        let (one, two) = (top.join("one"), top.join("two/a/longer/place"));
+        fs::create_dir_all(&one).unwrap();
+        fs::create_dir_all(&two).unwrap();
+        let (one, two) = (one.join("disk.img").to_string_lossy().into_owned(), two.join("disk.img").to_string_lossy().into_owned());
+        (Places(top), one, two)
+    }
+
+    const EPOCH: u64 = 1_797_811_496;
+
+    /// What a build does to a disk: made, a directory, files, one put
+    /// again, a snapshot - each written at "now".
+    fn a_build_on(image: &str, file: &str) {
+        run(&["mkfs", image, "512"]).unwrap();
+        run(&["mkdir", image, "docs"]).unwrap();
+        fs::write(file, b"read me").unwrap();
+        run(&["put", image, "docs/readme", file]).unwrap();
+        run(&["put", image, "welcome", file]).unwrap();
+        run(&["touch", image, "empty"]).unwrap();
+        run(&["put", image, "welcome", file]).unwrap();
+        run(&["snapshot", image, "take", "made"]).unwrap();
+    }
+
+    /// The reproducible mode (repro-2): one disk made twice, in two
+    /// places and a second apart, is the same bytes - its volume id from
+    /// its name, every time SOURCE_DATE_EPOCH's. Without the mode the two
+    /// differ (the volume id, at least).
+    #[test]
+    fn the_reproducible_mode_makes_one_disk_twice_the_same() {
+        let (_places, one, two) = places("same");
+        let file = super::tests::image("same-file");
+        KEY.with(|k| k.set(None));
+        MODE.with(|m| m.set(Mode::Reproducible { epoch: EPOCH }));
+        a_build_on(&one, &file.0);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        a_build_on(&two, &file.0);
+        let (a, b) = (fs::read(&one).unwrap(), fs::read(&two).unwrap());
+        let first = a.iter().zip(&b).position(|(x, y)| x != y);
+        assert!(a == b, "two builds differ, first at byte {first:?}");
+        let mut v = open(&one).unwrap();
+        assert_eq!(v.volume_id(), Some(repro::volume_id_from_seed("disk.img")));
+        assert_eq!(v.snapshot_times().unwrap(), [(String::from("made"), EPOCH * 1_000_000_000)]);
+        drop(v);
+        MODE.with(|m| m.set(Mode::Ordinary));
+        a_build_on(&one, &file.0);
+        a_build_on(&two, &file.0);
+        assert_ne!(fs::read(&one).unwrap(), fs::read(&two).unwrap(), "random ids without the mode");
+        assert_ne!(open(&one).unwrap().volume_id(), open(&two).unwrap().volume_id());
+    }
+
+    /// mkfs's `--volume-id-seed` (repro-2): the id made from the text, in
+    /// either mode; another text, another id; it and the other id options
+    /// are one or the other.
+    #[test]
+    fn a_volume_id_seed_gives_its_id() {
+        let (a, b) = (super::tests::image("seed-a"), super::tests::image("seed-b"));
+        KEY.with(|k| k.set(None));
+        MODE.with(|m| m.set(Mode::Ordinary));
+        run(&["mkfs", &a.0, "256", "--volume-id-seed", "boot64.disk"]).unwrap();
+        run(&["mkfs", &b.0, "256", "--volume-id-seed", "boot64.disk"]).unwrap();
+        assert_eq!(id_of(&a), Some(repro::volume_id_from_seed("boot64.disk")));
+        assert_eq!(fs::read(&a.0).unwrap(), fs::read(&b.0).unwrap(), "a fresh volume: the id was the only thing apart");
+        run(&["mkfs", &b.0, "256", "--volume-id-seed", "ahci64.disk"]).unwrap();
+        assert_ne!(id_of(&a), id_of(&b));
+        assert!(run(&["mkfs", &a.0, "256", "--volume-id-seed"]).is_err());
+        assert!(run(&["mkfs", &a.0, "256", "--volume-id-seed", "x", "--volume-id", "11223344556677889900aabbccddeeff"]).is_err());
+        // In the mode an explicit id still wins over the name's.
+        MODE.with(|m| m.set(Mode::Reproducible { epoch: EPOCH }));
+        run(&["mkfs", &a.0, "256", "--volume-id", "11223344556677889900aabbccddeeff"]).unwrap();
+        assert_eq!(id_of(&a).unwrap()[0], 0x11);
+        run(&["mkfs", &a.0, "256", "--no-volume-id"]).unwrap();
+        assert_eq!(id_of(&a), None);
+        MODE.with(|m| m.set(Mode::Ordinary));
+    }
+
+    /// `gpt` (repro-2): in the mode the GUIDs follow the disk's contents -
+    /// the same disk twice the same bytes; without it, random.
+    #[test]
+    fn a_gpt_disk_is_the_same_in_the_mode() {
+        let (volume, d1, d2) = (super::tests::image("gpt-volume"), super::tests::image("gpt-1"), super::tests::image("gpt-2"));
+        KEY.with(|k| k.set(None));
+        MODE.with(|m| m.set(Mode::Ordinary));
+        run(&["mkfs", &volume.0, "256", "--volume-id-seed", "v"]).unwrap();
+        run(&["gpt", &d1.0, &volume.0]).unwrap();
+        run(&["gpt", &d2.0, &volume.0]).unwrap();
+        assert_ne!(fs::read(&d1.0).unwrap(), fs::read(&d2.0).unwrap(), "random GUIDs without the mode");
+        MODE.with(|m| m.set(Mode::Reproducible { epoch: EPOCH }));
+        run(&["gpt", &d1.0, &volume.0]).unwrap();
+        run(&["gpt", &d2.0, &volume.0]).unwrap();
+        assert_eq!(fs::read(&d1.0).unwrap(), fs::read(&d2.0).unwrap());
+        // Still a disk the tool finds its volume on.
+        assert_eq!(open(&d1.0).unwrap().volume_id(), Some(repro::volume_id_from_seed("v")));
+        MODE.with(|m| m.set(Mode::Ordinary));
     }
 }
 

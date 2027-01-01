@@ -1,0 +1,8 @@
+[package]
+name = "rustc-remap"
+version = "0.1.0"
+edition = "2021"
+description = "tools/rustc-remap.sh as a program (selfbuild-7): the rustc wrapper of TheTaaJ's own build of itself, adding the path mappings make's builds get from the shell script"
+publish = false
+
+[dependencies]

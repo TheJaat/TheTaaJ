@@ -11,4 +11,9 @@ name = "http"
 version = "0.1.0"
 dependencies = [
  "cookies",
+ "image",
 ]
+
+[[package]]
+name = "image"
+version = "0.1.0"

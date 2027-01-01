@@ -48,7 +48,8 @@ buffer - TheTaaJ's windows are exactly that. Its libraries (`libcss`,
   NetSurf's content handlers, not libpng/libjpeg ports: one decoder in
   the system, already fuzzed and host-tested.
 - Fonts through `ttf` (NetSurf's framebuffer front end has a FreeType
-  path and an internal bitmap one: the bitmap one first, `ttf` next).
+  path and an internal bitmap one: the bitmap one first, `ttf` next -
+  done by k235-fonts-1, `taaj/font.h`).
 - Statically linked: needs no K216.
 
 **Why not write one:** a CSS layout engine that renders the real web is
@@ -142,7 +143,32 @@ Two follow-ups, each waiting on a TheJat-WSL branch (mailbox 17). Neither is bui
 1. `libnsfb` on a TheTaaJ window (pixels, keys, pointer); NetSurf's
    libraries built with TheTaaJ's libc - host first, then on TheTaaJ.
 2. `file:` pages: the engine laid out and drawn, scrolling, links.
-3. `https:` through TheTaaJ's TLS; images through `image`.
-4. Fonts through `ttf`; text beyond ASCII.
+3. `https:` through TheTaaJ's TLS; images through `image`. Done by
+   k235-web-1: three C shims in libc over the crates, each host-tested -
+   `taaj/tls.h` (the `tls` crate's client; the chain always checked up
+   to `/etc/tls`'s certificates, for the host's name, with no call that
+   skips it), `taaj/http.h` (the `http` crate's answer reader: chunks,
+   lengths, gzip and deflate) and `taaj/image.h` (the `image` crate's
+   PNG and JPEG, at most 8192 pixels a side and 16 megapixels) - and
+   NetSurf's http/https fetcher and image/png, image/jpeg handler over
+   them (`ports/netsurf/taaj-fetch.c`, `taaj-image.c`). A certificate
+   refused is NetSurf's error page, never its "proceed anyway".
+4. Fonts through `ttf`; text beyond ASCII. Done by k235-fonts-1: a C
+   shim in libc over the `ttf` crate, host-tested - `taaj/font.h`: the
+   built-in DejaVu Sans Mono and DejaVu Sans, then `/fonts`' faces and
+   scripts (DejaVu Sans Mono's bold and oblique, Noto's CJK, Indian
+   scripts and Thai), each read the first time it is wanted; bold and
+   italic made from the regular face where there is none; a box for a
+   character no font has; glyphs kept in a bounded cache, and measured
+   as they are drawn - and NetSurf's framebuffer font back end over it
+   (`ports/netsurf/taaj-font.c`, NETSURF_FB_FONTLIB `taaj`), the
+   coverage blended onto the page by libnsfb's `nsfb_plot_glyph8`.
+   k235-fonts-2 added the proportional families: DejaVu Sans's four
+   faces in `/fonts/sans` and DejaVu Serif and Serif Bold in
+   `/fonts/serif` (whole, from Ubuntu's fonts-dejavu 2.37;
+   fonts/README.txt), offered by `taaj_fonts_load_family`. CSS's
+   sans-serif (and the default, cursive and fantasy) is DejaVu Sans,
+   serif DejaVu Serif, monospace DejaVu Sans Mono. Every NetSurf boot
+   test's disk has `/fonts`, and each checks its text anti-aliased.
 5. A boot test: a local page loaded, a link followed, the screen's
    pixels checked (as the GUI tests do).

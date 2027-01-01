@@ -183,6 +183,14 @@ impl Line {
     }
 }
 
+/// The glyphs of `face` (a style face, small-term-1) for a cluster
+/// `shaped` by `regular`: each placed glyph's character's own in `face`.
+/// None if a glyph placed is no character's own in `regular` (a ligature,
+/// a substitution) or `face` lacks the character.
+fn style_glyphs(regular: &Font, face: &Font, chars: &[char], shaped: &ttf::shape::Shaped) -> Option<Vec<u16>> {
+    shaped.glyphs.iter().map(|placed| chars.iter().find(|&&c| regular.glyph(c) == Some(placed.glyph)).and_then(|&c| face.glyph(c))).collect()
+}
+
 /// Whether `c` needs nothing of `line`'s: one cell, not a mark, not
 /// right to left. Most text, so most lines take the short way.
 fn plain(c: char) -> bool {
@@ -599,6 +607,28 @@ impl Glyphs {
             return;
         }
         let shaped = ttf::shape::shape(&font, chars);
+        // A cluster of DejaVu Sans Mono's - a letter and its marks, as
+        // "e" and U+0301 - in its bold or oblique face (small-term-1,
+        // K272), as a character alone is. The faces on the disk have no
+        // layout tables (fonts/disk: no GDEF or GPOS, their marks would
+        // take room and stand beside the letter), so the cluster is
+        // placed by the regular face and each glyph drawn from the style
+        // face: the same character's, if every glyph placed is a
+        // character's own (no ligature or substitution) and the face has
+        // it. Else the style made up, as before.
+        let styled = if n == 0 {
+            self.style_face().and_then(|s| {
+                let face = *self.font(s)?;
+                Some((s, style_glyphs(&font, &face, chars, &shaped)?))
+            })
+        } else {
+            None
+        };
+        let (n, style) = match styled {
+            Some((s, _)) => (s, (false, false)),
+            None => (n, (self.bold, self.italic)),
+        };
+        let style_glyphs = styled.map(|(_, glyphs)| glyphs);
         let em = i32::from(font.units_per_em).max(1);
         let mut run = (shaped.advance * size as i32 + em / 2) / em;
         if run > width as i32 && run > 0 {
@@ -606,11 +636,11 @@ impl Glyphs {
             run = (shaped.advance * size as i32 + em / 2) / em;
         }
         let left = x + (width as i32 - run) / 2;
-        for placed in &shaped.glyphs {
+        for (k, placed) in shaped.glyphs.iter().enumerate() {
             let (gx, gy) = ((placed.x * size as i32 + em / 2) / em, (placed.y * size as i32 + em / 2) / em);
-            let style = (self.bold, self.italic);
             let em_size = self.size;
-            if let Some(image) = self.image(n, placed.glyph, size) {
+            let glyph = style_glyphs.as_ref().map_or(placed.glyph, |glyphs| glyphs[k]);
+            if let Some(image) = self.image(n, glyph, size) {
                 put(surface, format, left + gx + image.left, baseline - gy - image.top, image, baseline, colour, style, em_size);
             }
         }
@@ -961,6 +991,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_clusters_glyphs_are_the_style_faces_own() {
+        // small-term-1: placed by the regular face, each glyph the same
+        // character's in the style face; none if one is not there. The
+        // oblique face: fewer glyphs, so numbered apart from the regular.
+        let (disk, _) = Disk::new();
+        let oblique = Font::parse(Box::leak(disk.files["DejaVuSansMono-Oblique.ttf"].clone().into_boxed_slice())).unwrap();
+        let regular = Font::parse(ttf::embedded::MONO).unwrap();
+        let base = ('\u{400}'..='\u{52F}').find(|&c| oblique.glyph(c).is_some() && regular.glyph(c).is_some() && oblique.glyph(c) != regular.glyph(c)).expect("a letter numbered apart");
+        let chars = [base, '\u{308}'];
+        let shaped = ttf::shape::shape(&regular, &chars);
+        assert_eq!(style_glyphs(&regular, &oblique, &chars, &shaped), Some(vec![oblique.glyph(base).unwrap(), oblique.glyph('\u{308}').unwrap()]));
+        let lacking = ('\u{A0}'..='\u{52F}').find(|&c| regular.glyph(c).is_some() && oblique.glyph(c).is_none()).expect("a character the oblique face lacks");
+        let missing = ['e', lacking];
+        assert_eq!(style_glyphs(&regular, &oblique, &missing, &ttf::shape::shape(&regular, &missing)), None, "the face lacks {lacking:?}");
+        let mut other = ttf::shape::shape(&regular, &chars);
+        other.glyphs[0].glyph = regular.glyph('Q').unwrap();
+        assert_eq!(style_glyphs(&regular, &oblique, &chars, &other), None, "a glyph no character of the cluster's");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_letter_and_its_marks_come_from_the_style_faces_too() {
+        // small-term-1 (K272): a cluster of DejaVu Sans Mono's - "e" and
+        // a combining acute, "ж" and a diaeresis - in the bold or oblique
+        // face once loaded, as a character alone is; the style made up
+        // before, and for a cluster the face lacks a character of.
+        let (disk, _) = Disk::new();
+        let mut glyphs = sized_with(disk);
+        let clusters = ["e\u{301}", "\u{436}\u{308}", "A\u{30A}"];
+        glyphs.set_style(false, false);
+        let upright: Vec<_> = clusters.iter().map(|c| drawn(&mut glyphs, c, 1)).collect();
+        for (bold, italic) in [(true, false), (false, true)] {
+            glyphs.set_style(bold, italic);
+            let made_up: Vec<_> = clusters.iter().map(|c| drawn(&mut glyphs, c, 1)).collect();
+            assert!(glyphs.styles_wanted(), "drawn in a style: its face wanted");
+            assert!(glyphs.load_styles());
+            for (k, cluster) in clusters.iter().enumerate() {
+                let real = drawn(&mut glyphs, cluster, 1);
+                assert_ne!(real, made_up[k], "{cluster:?}: the style face's, not the regular one made up");
+                assert_ne!(real, upright[k], "{cluster:?}");
+                assert!(lit(&real) > 20, "{cluster:?}");
+            }
+        }
+        // A cluster the face has not every character of (a mark only
+        // DejaVu Sans has, U+05B4 Hebrew hiriq, after a Latin letter):
+        // the style made up from the regular face, as before.
+        let made_up = {
+            let mut fresh = sized_with(Disk::new().0);
+            fresh.set_style(true, false);
+            drawn(&mut fresh, "e\u{5B4}", 1)
+        };
+        glyphs.set_style(true, false);
+        let mixed = drawn(&mut glyphs, "e\u{5B4}", 1);
+        assert!(lit(&mixed) > 10, "{mixed:#?}");
+        assert_eq!(mixed, made_up);
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore)]
     fn a_style_face_missing_or_damaged_leaves_the_made_up_style() {
         // term-14: whatever the file holds, no panic - the made-up style
@@ -1042,6 +1130,27 @@ pub(crate) mod tests {
         assert!(!colours(&mut glyphs).is_empty(), "drawn again: red and blue differ at an edge");
         glyphs.set_render(Render::DEFAULT);
         assert!(colours(&mut glyphs).is_empty(), "and back");
+    }
+
+    #[test]
+    fn bgr_subpixels_draw_rgbs_red_as_blue() {
+        // m8-small-1: each pixel's red and blue swapped, drawn the same
+        // place - through `subpixel::Subpixel`, as the display's event
+        // sets it.
+        use crate::subpixel::Subpixel;
+        let draw = |way: Subpixel| -> Vec<u32> {
+            let mut glyphs = Glyphs::new(2).unwrap();
+            glyphs.set_render(way.render(glyphs.render()));
+            let mut pixels = vec![0u32; 12 * 20];
+            let mut surface = Surface::new(&mut pixels, 12, 20, 12).unwrap();
+            glyphs.draw_cluster(&mut surface, &Format::XRGB8888, &['é'], 0, 0, 12, 20, 0xFFFFFF);
+            pixels
+        };
+        let (rgb, bgr) = (draw(Subpixel::Rgb), draw(Subpixel::Bgr));
+        let swapped = |p: u32| (p & 0x00FF00) | ((p >> 16) & 0xFF) | ((p & 0xFF) << 16);
+        assert_eq!(rgb.iter().map(|&p| swapped(p)).collect::<Vec<_>>(), bgr);
+        assert_ne!(rgb, bgr, "an edge is coloured by its side");
+        assert!(draw(Subpixel::Grey).iter().all(|p| (p >> 16) & 0xFF == p & 0xFF), "grey: red and blue alike");
     }
 
     #[test]

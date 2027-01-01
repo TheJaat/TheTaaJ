@@ -1,7 +1,7 @@
 //! The audited libraries beside ours (K177): Monocypher 4.0.3 and the
 //! parts of BearSSL 0.6 the crate uses (ports/monocypher, ports/bearssl;
 //! their UPSTREAM files say what was copied and from where), compiled by
-//! build.rs and reached through c/audited.c's flat interface.
+//! tools/crypto-c.sh and reached through c/audited.c's flat interface.
 //!
 //! | Algorithm | From |
 //! |---|---|
@@ -11,11 +11,11 @@
 //! | RSA PKCS #1 v1.5, ECDSA P-256 and P-384 checked | BearSSL (`rsa_i31`, `ecdsa_i31` over `ec_p256_m31` and `ec_prime_i31`); the DER of ECDSA's signature read by ours |
 //! | ECDSA P-256 signed (RFC 6979) | BearSSL (`ecdsa_i31_sign_raw`, `hmac_drbg`) |
 //! | RSA-PSS checked | BearSSL's RSA (`rsa_i31_public`), the PSS block read by ours (BearSSL 0.6 has none) |
-//! | BLAKE2s | neither: `Error::Unsupported` |
+//! | BLAKE2s | HACL\* (k180-2, ports/hacl-blake2s): formally verified, from CPython 3.14.4's Modules/_hacl - neither Monocypher nor BearSSL has BLAKE2s |
 //! | ML-KEM-768 | mlkem-native (mlkem-2, ports/mlkem-native): the native AArch64 backends there; on x86_64 its AVX2 backends where the CPU has AVX2 and the kernel saves YMM, else the portable C (pq-avx2-1; `mlkem_backend`) |
 //! | ML-DSA-65 | mldsa-native (mldsa-2, ports/mldsa-native): the same choice of backends (`mldsa_backend`) |
 //!
-//! **Two builds on x86_64** (pq-avx2-1). build.rs compiles mlkem-native
+//! **Two builds on x86_64** (pq-avx2-1). crypto-c.sh compiles mlkem-native
 //! and mldsa-native twice there: portable, and with -mavx2 under the
 //! prefixes `taaj_mlkem_avx2_` and `taaj_mldsa_avx2_`. The second's C is
 //! vectorised by the compiler as well as its assembly, so it must not
@@ -31,16 +31,17 @@
 //! that both suites refuse the same things - the libraries assume their
 //! callers are right.
 
-use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::argon2::Params;
 use crate::suite::Suite;
 use crate::Error;
-
+#[link(name = "taaj_audited", kind = "static")] // tools/crypto-c.sh's, build/crypto-c/KIND (crypto/Cargo.toml)
 extern "C" {
     fn __taaj_audited_sha256(out: *mut u8, data: *const u8, length: usize);
     fn __taaj_audited_sha512(out: *mut u8, data: *const u8, length: usize);
     fn __taaj_audited_blake2b(out: *mut u8, out_length: usize, key: *const u8, key_length: usize, data: *const u8, length: usize) -> i32;
+    fn __taaj_audited_blake2s(out: *mut u8, out_length: usize, key: *const u8, key_length: usize, data: *const u8, length: usize) -> i32;
     fn __taaj_audited_hmac_sha256(out: *mut u8, key: *const u8, key_length: usize, data: *const u8, length: usize);
     fn __taaj_audited_hmac_sha512(out: *mut u8, key: *const u8, key_length: usize, data: *const u8, length: usize);
     fn __taaj_audited_hkdf_sha256(out: *mut u8, out_length: usize, salt: *const u8, salt_length: usize, ikm: *const u8, ikm_length: usize, info: *const u8, info_length: usize) -> i32;
@@ -320,8 +321,14 @@ impl<const B: u8> Suite for AuditedOn<B> {
         // SAFETY: see above.
         status(unsafe { __taaj_audited_blake2b(out.as_mut_ptr(), out.len(), key.as_ptr(), key.len(), data.as_ptr(), data.len()) }, Error::Length)
     }
-    fn blake2s(_out: &mut [u8], _key: &[u8], _data: &[u8]) -> Result<(), Error> {
-        Err(Error::Unsupported)
+    fn blake2s(out: &mut [u8], key: &[u8], data: &[u8]) -> Result<(), Error> {
+        // HACL*'s lengths are 32-bit: more data than that is refused by
+        // audited.c (ours takes it).
+        if out.is_empty() || out.len() > 32 || key.len() > 32 {
+            return Err(Error::Length);
+        }
+        // SAFETY: see above.
+        status(unsafe { __taaj_audited_blake2s(out.as_mut_ptr(), out.len(), key.as_ptr(), key.len(), data.as_ptr(), data.len()) }, Error::Length)
     }
     fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -579,7 +586,10 @@ impl<const B: u8> Suite for AuditedOn<B> {
             return Err(Error::Length);
         }
         // Monocypher's work area: `memory` blocks of 1 KiB, 8-byte aligned.
-        let mut work = vec![0u64; memory as usize * 128];
+        // Taken, not assumed, as ours (argon2.rs): Memory if not to be had.
+        let mut work: Vec<u64> = Vec::new();
+        work.try_reserve_exact(memory as usize * 128).map_err(|_| Error::Memory)?;
+        work.resize(memory as usize * 128, 0);
         // SAFETY: see above; `work` is `memory` KiB of u64s.
         unsafe {
             __taaj_audited_argon2id(

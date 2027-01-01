@@ -30,7 +30,7 @@ const CACHE_BLOCKS: usize = 256;
 /// The disk, keeping the kind of every block written since `take`.
 struct Keeping {
     inner: MemDevice,
-    written: Rc<RefCell<Vec<&'static str>>>,
+    written: Rc<RefCell<Vec<(&'static str, u32)>>>,
     flushes: Rc<RefCell<u64>>,
 }
 
@@ -61,7 +61,7 @@ impl BlockDevice for Keeping {
         self.inner.read_block(number, buffer)
     }
     fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
-        self.written.borrow_mut().push(kind(number, buffer));
+        self.written.borrow_mut().push((kind(number, buffer), number));
         self.inner.write_block(number, buffer)
     }
     fn flush(&mut self) -> Result<(), DeviceError> {
@@ -86,6 +86,11 @@ fn main() {
     // Windows of files measured: the mean of each kind over the window.
     let windows = [(0usize, 20usize), (100, 120), (980, 1000)];
     let mut table: Vec<(String, BTreeMap<&'static str, f64>, f64)> = Vec::new();
+    // Runs: the blocks a commit writes, sorted, in stretches of
+    // neighbours - each a request to the disk, as the cache writes them
+    // back (`Cache::write_back`; J115, m5: a request costs QEMU ~100 us
+    // whatever its size).
+    let mut runs: Vec<f64> = vec![0.0; windows.len()];
     for n in 0..1000 {
         let window = windows.iter().find(|&&(a, b)| n >= a && n < b);
         written.borrow_mut().clear();
@@ -97,9 +102,15 @@ fn main() {
             table.push((label, BTreeMap::new(), 0.0));
         }
         let entry = table.last_mut().expect("just pushed");
-        for kind in written.borrow().iter() {
+        for (kind, _) in written.borrow().iter() {
             *entry.1.entry(kind).or_insert(0.0) += 1.0 / (b - a) as f64;
         }
+        let mut numbers: Vec<u32> = written.borrow().iter().map(|&(_, number)| number).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        let stretches = numbers.windows(2).filter(|pair| pair[1] != pair[0] + 1).count() + usize::from(!numbers.is_empty());
+        let w = windows.iter().position(|&(x, _)| x == a).expect("a window");
+        runs[w] += stretches as f64 / (b - a) as f64;
         entry.2 += (*flushes.borrow() - before) as f64 / (b - a) as f64;
     }
     let mut kinds: Vec<&'static str> = table.iter().flat_map(|(_, m, _)| m.keys().copied()).collect();
@@ -121,6 +132,11 @@ fn main() {
     print!("| **all** |");
     for (_, counts, _) in &table {
         print!(" **{:.1}** |", counts.values().sum::<f64>());
+    }
+    println!();
+    print!("| runs of neighbouring blocks |");
+    for r in &runs {
+        print!(" {r:.1} |");
     }
     println!();
     print!("| flushes |");

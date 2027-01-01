@@ -25,6 +25,8 @@
 //! The password's Argon2id is not here: TaajFS keeps to core and alloc,
 //! and its caller runs it (`Sealed::open_user`'s `derive`).
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::format::{empty_block, Block, BLOCK_SIZE, VOLUME_ID_SIZE};
@@ -236,6 +238,37 @@ pub fn unwrap<C: Crypto>(crypto: &mut C, wrap_key: &[u8; 32], volume_id: &[u8; V
     }
 }
 
+/// A slot block's bytes checked for what can be checked with no key
+/// (`tfstool fsck`, K109): its header (`parse`), at least one slot (none
+/// would open the volume), each slot's costs within bounds, no tag
+/// twice, and zeros from the last slot to the MAC (as `to_block` writes
+/// them). Its MAC is the key's, and `mac_holds` checks it. The block as
+/// read, if its header is one, and every problem found, in words.
+pub fn check_block(block: &[u8]) -> (Option<SlotBlock>, Vec<String>) {
+    let parsed = match SlotBlock::parse(block) {
+        Ok(parsed) => parsed,
+        Err(why) => return (None, alloc::vec![String::from(why)]),
+    };
+    let mut problems = Vec::new();
+    if parsed.slots.is_empty() {
+        problems.push(String::from("it holds no slot: no password opens the volume"));
+    }
+    for (k, slot) in parsed.slots.iter().enumerate() {
+        if !slot.costs.bounded() {
+            let Costs { passes, memory, lanes } = slot.costs;
+            problems.push(format!("slot {k}'s Argon2id costs are out of bounds ({passes} passes, {memory} KiB, {lanes} lanes): no log-in runs them"));
+        }
+        if let Some(first) = parsed.slots[..k].iter().position(|other| other.tag == slot.tag) {
+            problems.push(format!("slots {first} and {k} have one tag: the second is never found"));
+        }
+    }
+    let end = HEADER + parsed.slots.len() * SLOT;
+    if block[end..MAC_AT].iter().any(|&b| b != 0) {
+        problems.push(format!("bytes past its {} slots are not zeros", parsed.slots.len()));
+    }
+    (Some(parsed), problems)
+}
+
 /// Which slot block the superblock names, in key slot 1's 72 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding {
@@ -435,6 +468,46 @@ mod tests {
         // Two wrappings of one key differ (a nonce each).
         let again = slot(&mut c, "ann", &[1; 32], &master);
         assert_ne!(s.wrapped, again.wrapped);
+    }
+
+    #[test]
+    fn fscks_block_check_finds_what_can_be_found_with_no_key() {
+        let mut c = Toy(5);
+        let master = [5; 32];
+        let good = SlotBlock { generation: 4, slots: alloc::vec![slot(&mut c, "ann", &[1; 32], &master), slot(&mut c, "bob", &[2; 32], &master)] };
+        let bytes = good.to_block(&mut c, &[3; 32]);
+        assert_eq!(check_block(&bytes), (Some(good.clone()), Vec::new()));
+        // A full block is sound too.
+        let full = SlotBlock { generation: 1, slots: (0..SLOTS_MAX).map(|k| slot(&mut c, &alloc::format!("u{k}"), &[1; 32], &master)).collect() };
+        assert_eq!(check_block(&full.to_block(&mut c, &[3; 32])).1, Vec::<String>::new());
+        // Not one: the header's words, nothing else.
+        assert_eq!(check_block(&empty_block()), (None, alloc::vec![String::from(NOT_SLOTS)]));
+        // Empty.
+        let (_, found) = check_block(&SlotBlock { generation: 4, slots: Vec::new() }.to_block(&mut c, &[3; 32]));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("no slot"), "{found:?}");
+        // Costs out of bounds, a tag twice: each slot named.
+        let mut changed = good.clone();
+        changed.slots[0].costs.lanes = 4;
+        changed.slots.push(changed.slots[1]);
+        let (_, found) = check_block(&changed.to_block(&mut c, &[3; 32]));
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].starts_with("slot 0's Argon2id costs are out of bounds (3 passes, 65536 KiB, 4 lanes)"), "{found:?}");
+        assert_eq!(found[1], "slots 1 and 2 have one tag: the second is never found");
+        // A byte set in the first unused slot, and in the last byte before
+        // the MAC; none past the MAC (not covered, not used).
+        for at in [HEADER + 2 * SLOT, MAC_AT - 1] {
+            let mut set = bytes;
+            set[at] = 1;
+            assert_eq!(check_block(&set).1, alloc::vec![String::from("bytes past its 2 slots are not zeros")], "byte {at}");
+        }
+        let mut set = bytes;
+        set[MAC_END] = 1;
+        assert!(check_block(&set).1.is_empty());
+        // The last used slot's last byte is a slot's, not spare.
+        let mut set = bytes;
+        set[HEADER + 2 * SLOT - 1] ^= 1;
+        assert!(check_block(&set).1.is_empty());
     }
 
     #[test]

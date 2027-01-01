@@ -61,6 +61,13 @@ pub struct Device {
     pub hub: Vec<HubPort>,
     /// A USB 3 hub's depth, once SET_HUB_DEPTH told it (K2).
     pub hub_depth: Option<u16>,
+    /// A USB 2 hub's wHubCharacteristics (usb-tt-1: its TT think time in
+    /// bits 6:5), as its hub descriptor gives it.
+    pub hub_characteristics: u16,
+    /// Dwords 0-2 of every slot context the controller was given for
+    /// this device (Address Device, Configure Endpoint), in order
+    /// (usb-tt-1).
+    pub slot_contexts: Vec<[u32; 3]>,
     /// A HID device's report descriptor, asked of its interface.
     pub report_descriptor: Vec<u8>,
     /// A serial adapter (usbserial): it takes FTDI's vendor requests and
@@ -86,6 +93,36 @@ pub struct Device {
     pub played: Option<Vec<u8>>,
     pub packets: Vec<usize>,
     pub alternates: HashMap<u8, u16>,
+    /// A UAC2 speaker's clock (k240-uac2-1): its id, its RANGE answer
+    /// (None: it refuses RANGE), its rate as CUR reads it, and the rate
+    /// the host set (CUR written).
+    pub clock: Option<u8>,
+    pub clock_ranges: Option<Vec<u8>>,
+    pub clock_rate: u32,
+    pub clock_set: Option<u32>,
+    /// A speaker's feedback endpoint (k240-feedback-1): what it says
+    /// when read, and how many times it was.
+    pub feedback: Vec<u8>,
+    pub feedback_reads: u32,
+    /// A microphone (usb-mic-1): its endpoint, interface and frame, how
+    /// long each packet it sends is (in frames, round and round), which
+    /// packets it misses (Missed Service), the bytes it sent, and the
+    /// rate SET_CUR set on its endpoint.
+    pub microphone: Option<Mic>,
+}
+
+#[derive(Clone, Default)]
+pub struct Mic {
+    pub endpoint: u8,
+    pub interface: u8,
+    pub frame: usize,
+    pub frames: Vec<usize>,
+    pub missed: Vec<u64>,
+    /// Packets asked for, and every byte sent, in order (a packet
+    /// missed sends none).
+    pub asked: u64,
+    pub sent: Vec<u8>,
+    pub rate_set: Option<u32>,
 }
 
 /// A simulated CDC-ECM adapter's wire: frames waiting to come in, and
@@ -624,11 +661,13 @@ impl State {
                 // Down the route string, a hub port a tier (K2): each
                 // must be a hub's, powered and enabled by a reset.
                 let mut route = s0 & 0xF_FFFF;
-                let mut last_hub = None;
+                let mut high_speed_hub = None;
                 while route & 0xF != 0 {
                     let below = (route & 0xF) as usize;
-                    last_hub = Some((device, below));
                     let hub = &self.devices[device];
+                    if hub.speed == 3 {
+                        high_speed_hub = Some((device, below));
+                    }
                     assert!(!hub.hub.is_empty(), "a route through a device that is not a hub");
                     let hp = hub.hub[below - 1];
                     assert!(hp.powered && hp.enabled, "Address Device behind a hub port not powered and reset");
@@ -636,17 +675,28 @@ impl State {
                     route >>= 4;
                 }
                 // Low or full speed behind a high-speed hub: through its
-                // transaction translator, named in dword 2 (xHCI 6.2.2).
-                if let Some((hub, port)) = last_hub {
-                    let s2 = self.word(ctx + 8);
-                    let slow = matches!(self.devices[device].speed, 1 | 2);
-                    if self.devices[hub].speed == 3 && slow {
+                // transaction translator, named in dword 2 (xHCI 6.2.2) -
+                // the nearest high-speed hub's, on the port its branch
+                // hangs from, even behind full-speed hubs below it
+                // (usb-hub-deep-1). MTT (dword 0 bit 25) says whether that
+                // translator is a multi-TT hub's, as SET_INTERFACE left
+                // it (usb-tt-1).
+                let s2 = self.word(ctx + 8);
+                let slow = matches!(self.devices[device].speed, 1 | 2);
+                match high_speed_hub.filter(|_| slow) {
+                    Some((hub, port)) => {
                         assert!(s2 & 0xFF != 0, "a slow device behind a high-speed hub without its translator");
                         assert_eq!((s2 >> 8) & 0xFF, port as u32, "the translator's port");
-                    } else {
+                        let multi = self.devices[hub].settings.get(&0) == Some(&1);
+                        assert_eq!(s0 & 1 << 25 != 0, multi, "MTT: the translator is a multi-TT hub's");
+                    }
+                    None => {
                         assert_eq!(s2 & 0xFFFF, 0, "a translator where none is needed");
+                        assert_eq!(s0 & 1 << 25, 0, "MTT with no translator");
                     }
                 }
+                assert_eq!(s2 >> 16 & 0b11, 0, "TTT for a device not yet a hub");
+                self.devices[device].slot_contexts.push([s0, s1, s2]);
                 assert_eq!((s0 >> 20) & 0xF, u32::from(self.devices[device].speed), "the slot context's speed");
                 assert!(s0 >> 27 >= 1, "the slot context's context entries");
                 let ep0 = self.input(parameter, 2);
@@ -676,8 +726,19 @@ impl State {
                 if !self.devices[device].hub.is_empty() {
                     let s1 = self.word(self.input(parameter, 1) + 4);
                     let s0 = self.word(self.input(parameter, 1));
+                    let s2 = self.word(self.input(parameter, 1) + 8);
                     assert!(s0 & 1 << 26 != 0, "a hub's slot context says Hub");
                     assert_eq!((s1 >> 24) as usize, self.devices[device].hub.len(), "a hub's slot context gives its ports");
+                    // A high-speed hub's translator (usb-tt-1): its think
+                    // time, and MTT once its multi-TT setting is chosen.
+                    let d = &self.devices[device];
+                    if d.speed == 3 {
+                        assert_eq!(s2 >> 16 & 0b11, u32::from(d.hub_characteristics >> 5 & 0b11), "a high-speed hub's TTT");
+                        assert_eq!(s0 & 1 << 25 != 0, d.settings.get(&0) == Some(&1), "a high-speed hub's MTT");
+                    } else {
+                        assert_eq!(s2 >> 16 & 0b11, 0, "TTT for a hub that is not high speed");
+                    }
+                    self.devices[device].slot_contexts.push([s0, s1, s2]);
                 }
                 let entries = self.word(self.input(parameter, 1)) >> 27;
                 for dci in 2..32u8 {
@@ -691,6 +752,10 @@ impl State {
                     match kind {
                         7 | 6 => assert_eq!(dci % 2, 1, "an IN endpoint has an odd DCI"),
                         2 => assert_eq!(dci % 2, 0, "an OUT endpoint has an even DCI"),
+                        5 => {
+                            assert_eq!(dci % 2, 1, "an IN endpoint has an odd DCI");
+                            assert_eq!((e1 >> 1) & 3, 0, "an isochronous endpoint with retries (CErr must be 0)");
+                        }
                         1 => {
                             assert_eq!(dci % 2, 0, "an OUT endpoint has an even DCI");
                             assert_eq!((e1 >> 1) & 3, 0, "an isochronous endpoint with retries (CErr must be 0)");
@@ -946,12 +1011,36 @@ impl State {
             }
             // A speaker's (K240) SET_CUR of its rate. (Its SET_INTERFACE is
             // the general arm's above, which records `alternates` too.)
+            (0x22, 1) if d.microphone.as_ref().is_some_and(|m| setup.index == u16::from(m.endpoint)) && setup.value == 0x0100 && setup.length == 3 => {
+                // A microphone's (usb-mic-1): only in its streaming
+                // setting, where its endpoint is.
+                let m = d.microphone.as_mut().unwrap();
+                assert!(d.alternates.get(&m.interface).is_some_and(|&a| a != 0), "a microphone's rate set before its streaming setting");
+                m.rate_set = Some(u32::from_le_bytes([d.out_data[0], d.out_data[1], d.out_data[2], 0]));
+                Some(Vec::new())
+            }
             (0x22, 1) if d.played.is_some() && setup.value == 0x0100 && setup.length == 3 => Some(Vec::new()),
+            // A UAC2 speaker's clock (k240-uac2-1): RANGE, CUR read and
+            // written - asked of the AudioControl interface (0), the
+            // clock in wIndex's high byte.
+            (0xA1, 2) if d.clock.is_some_and(|c| setup.index == u16::from(c) << 8) && setup.value == 0x0100 => {
+                assert!(d.configured.is_some(), "a clock asked before SET_CONFIGURATION");
+                d.clock_ranges.clone()
+            }
+            (0xA1, 1) if d.clock.is_some_and(|c| setup.index == u16::from(c) << 8) && setup.value == 0x0100 && setup.length == 4 => {
+                Some(d.clock_rate.to_le_bytes().to_vec())
+            }
+            (0x21, 1) if d.clock.is_some_and(|c| setup.index == u16::from(c) << 8) && setup.value == 0x0100 && setup.length == 4 => {
+                assert!(d.alternates.get(&1).is_none_or(|&a| a == 0), "the clock set while streaming");
+                d.clock_set = Some(u32::from_le_bytes(d.out_data[..4].try_into().unwrap()));
+                Some(Vec::new())
+            }
             // A hub's (K2): its descriptor, its ports' features, status.
             // A USB 2 hub's descriptor, or a USB 3 hub's (K2): each only
             // its own kind - the other is a stall.
             (0xA0, 6) if !d.hub.is_empty() && setup.value >> 8 == 0x29 && d.speed != 4 => {
-                Some(std::vec![9, 0x29, d.hub.len() as u8, 0, 0, 1, 0, 0, 0xFF])
+                let c = d.hub_characteristics.to_le_bytes();
+                Some(std::vec![9, 0x29, d.hub.len() as u8, c[0], c[1], 1, 0, 0, 0xFF])
             }
             (0xA0, 6) if !d.hub.is_empty() && setup.value >> 8 == 0x2A && d.speed == 4 => {
                 Some(std::vec![12, 0x2A, d.hub.len() as u8, 0, 0, 1, 0, 0, 0, 0, 0, 0])
@@ -1178,6 +1267,54 @@ impl State {
     fn isoch(&mut self, slot: u8, dci: u8) {
         let device = self.slots[&slot].device;
         let packet = self.slots[&slot].endpoints[&dci].packet as usize;
+        if self.devices[device].microphone.as_ref().is_some_and(|m| dci == 2 * (m.endpoint & 0xF) + 1) {
+            // A microphone (usb-mic-1): each TRB a packet of what it
+            // heard - its length the frames it has for that interval -
+            // with an event each, short or not; or a missed interval.
+            while let Some((at, buffer, status, control)) = self.next_trb(slot, dci) {
+                assert_eq!(trb::kind(control), trb::ISOCH, "an isochronous endpoint is sent Isoch TRBs");
+                assert!(control & trb::SIA != 0, "a packet without its time or SIA");
+                assert!(control & trb::DONE_EVENT != 0, "a microphone's packet with no event: its length would not be known");
+                let length = (status & 0x1FFFF) as usize;
+                assert!(length > 0 && length <= packet, "a read of {length} bytes on an endpoint of {packet}");
+                assert!(buffer / 0x1000 == (buffer + length as u64 - 1) / 0x1000, "a packet across a page");
+                let d = &mut self.devices[device];
+                let m = d.microphone.as_mut().unwrap();
+                assert!(d.alternates.get(&m.interface).is_some_and(|&a| a != 0), "packets asked for before SET_INTERFACE");
+                let n = m.asked;
+                m.asked += 1;
+                if m.missed.contains(&n) {
+                    self.complete_transfer(at, 23, length as u32, slot, dci);
+                    continue;
+                }
+                let frames = m.frames[n as usize % m.frames.len()];
+                let bytes: Vec<u8> = (0..frames * m.frame).map(|i| (m.sent.len() + i) as u8).collect();
+                assert!(bytes.len() <= length, "the device sends {} bytes, asked for {length} (babble)", bytes.len());
+                m.sent.extend_from_slice(&bytes);
+                self.at(buffer, bytes.len()).copy_from_slice(&bytes);
+                let code = if bytes.len() < length { 13 } else { 1 };
+                self.complete_transfer(at, code, (length - bytes.len()) as u32, slot, dci);
+            }
+            return;
+        }
+        if dci % 2 == 1 {
+            // Its feedback endpoint (k240-feedback-1): each TRB a read
+            // of what it says, short if it says less.
+            while let Some((at, buffer, status, control)) = self.next_trb(slot, dci) {
+                assert_eq!(trb::kind(control), trb::ISOCH, "an isochronous endpoint is sent Isoch TRBs");
+                let length = (status & 0x1FFFF) as usize;
+                assert!(length <= packet, "a read of {length} bytes on an endpoint of {packet}");
+                let said = self.devices[device].feedback.clone();
+                let n = said.len().min(length);
+                self.at(buffer, n).copy_from_slice(&said[..n]);
+                self.devices[device].feedback_reads += 1;
+                if control & trb::DONE_EVENT != 0 {
+                    let code = if n < length { 13 } else { 1 };
+                    self.complete_transfer(at, code, (length - n) as u32, slot, dci);
+                }
+            }
+            return;
+        }
         while let Some((at, buffer, status, control)) = self.next_trb(slot, dci) {
             assert_eq!(trb::kind(control), trb::ISOCH, "an isochronous endpoint is sent Isoch TRBs");
             assert!(control & trb::SIA != 0, "a packet without its time or SIA");
@@ -1243,7 +1380,7 @@ impl State {
                     } else if self.devices[self.slots[&slot].device].serial && dci.is_multiple_of(2) {
                         // An adapter's output; its input is never asked for here.
                         self.bulk(slot, dci);
-                    } else if self.devices[self.slots[&slot].device].played.is_some() {
+                    } else if self.devices[self.slots[&slot].device].played.is_some() || self.devices[self.slots[&slot].device].microphone.is_some() {
                         self.isoch(slot, dci);
                     } else {
                         self.pump();
@@ -1539,7 +1676,7 @@ impl Disk {
 
     /// Bytes for an IN TRB of `room` bytes: data, or the CSW. None: nothing
     /// to send yet; Err: the endpoint stalls.
-    fn send(&mut self, room: usize) -> Option<Result<Vec<u8>, ()>> {
+    pub(super) fn send(&mut self, room: usize) -> Option<Result<Vec<u8>, ()>> {
         match &mut self.phase {
             Phase::Command | Phase::DataOut { .. } | Phase::Hung => None,
             Phase::Stalled { .. } => Some(Err(())),
@@ -1568,7 +1705,7 @@ impl Disk {
     }
 
     /// Bytes from an OUT TRB: a CBW, or a write's data.
-    fn receive(&mut self, bytes: &[u8]) {
+    pub(super) fn receive(&mut self, bytes: &[u8]) {
         match &mut self.phase {
             Phase::Command => self.command(bytes),
             Phase::DataOut { bytes: got, asked, tag, write } => {
@@ -1593,14 +1730,14 @@ impl Disk {
     }
 
     /// The host cleared the stalled endpoint: the CSW comes next.
-    fn halt_cleared(&mut self) {
+    pub(super) fn halt_cleared(&mut self) {
         self.clear_halts += 1;
         if let Phase::Stalled { tag, asked } = self.phase {
             self.phase = Phase::Status(Disk::csw(tag, asked, 1));
         }
     }
 
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.bulk_resets += 1;
         self.phase = Phase::Command;
     }
@@ -1946,6 +2083,22 @@ pub mod make {
         }
     }
 
+    /// A UAC2 DAC (k240-uac2-1): high speed, `audio::tests::uac2_dac`'s
+    /// descriptors, its clock 0x29 at 44.1 and 48 kHz.
+    pub fn uac2_speaker() -> super::Device {
+        super::Device {
+            speed: 3,
+            descriptor: device(64, 0x20B1, 0x3008),
+            config: crate::audio::tests::uac2_dac(),
+            played: Some(Vec::new()),
+            clock: Some(0x29),
+            clock_ranges: Some(crate::audio::tests::range_answer(&[(44_100, 44_100, 0), (48_000, 48_000, 0)])),
+            clock_rate: 44_100,
+            feedback: (6u32 << 16).to_le_bytes().to_vec(),
+            ..super::Device::default()
+        }
+    }
+
     /// QEMU's `usb-audio` (K240): full speed, its descriptors as
     /// `audio::tests` has them.
     pub fn speaker() -> super::Device {
@@ -1955,6 +2108,47 @@ pub mod make {
             config: crate::audio::tests::qemu_usb_audio(),
             played: Some(Vec::new()),
             ..super::Device::default()
+        }
+    }
+
+    /// A CM108 microphone adapter (usb-mic-1): full speed,
+    /// `audio::tests::cm108_microphone`'s descriptors, 48 frames of 2
+    /// bytes a millisecond, now and then 47 or 49 (an adaptive device's
+    /// stream, as a host whose frames are not quite its clock's sees).
+    pub fn cm108_microphone() -> super::Device {
+        super::Device {
+            speed: 1,
+            descriptor: device(8, 0x0D8C, 0x013C),
+            config: crate::audio::tests::cm108_microphone(),
+            report_descriptor: std::vec![0; 50],
+            microphone: Some(super::Mic { endpoint: 0x82, interface: 1, frame: 2, frames: std::vec![48, 48, 49, 48, 47, 48, 48, 48, 48], ..super::Mic::default() }),
+            ..super::Device::default()
+        }
+    }
+
+    /// A C-Media headset (usb-mic-1): `audio::tests::cmedia_headset`'s
+    /// descriptors, its speaker played to, its microphone 44 or 45
+    /// frames at 44.1 kHz... set by the host to 48: 48 of 2 bytes.
+    pub fn cmedia_headset() -> super::Device {
+        super::Device {
+            speed: 1,
+            descriptor: device(64, 0x0D8C, 0x000C),
+            config: crate::audio::tests::cmedia_headset(),
+            report_descriptor: std::vec![0; 50],
+            played: Some(Vec::new()),
+            microphone: Some(super::Mic { endpoint: 0x82, interface: 2, frame: 2, frames: std::vec![48], ..super::Mic::default() }),
+            ..super::Device::default()
+        }
+    }
+
+    /// A UAC2 headset at high speed (usb-mic-1): `uac2_speaker`'s clock
+    /// and speaker, and a microphone of mono 24 bits in four bytes, six
+    /// frames a microframe at 48 kHz.
+    pub fn uac2_headset() -> super::Device {
+        super::Device {
+            config: crate::audio::tests::uac2_headset(),
+            microphone: Some(super::Mic { endpoint: 0x82, interface: 2, frame: 4, frames: std::vec![6], ..super::Mic::default() }),
+            ..uac2_speaker()
         }
     }
 

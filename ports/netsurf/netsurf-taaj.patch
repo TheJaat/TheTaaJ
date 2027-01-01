@@ -1,0 +1,954 @@
+diff -ruN a/libnsfb/include/libnsfb.h b/libnsfb/include/libnsfb.h
+--- a/libnsfb/include/libnsfb.h
++++ b/libnsfb/include/libnsfb.h
+@@ -42,6 +42,7 @@
+     NSFB_SURFACE_LINUX, /**< Linux framebuffer surface */
+     NSFB_SURFACE_ABLE, /**< ABLE framebuffer surface */
+     NSFB_SURFACE_RAM, /**< RAM surface */
++    NSFB_SURFACE_TAAJ, /**< TheTaaJ surface */
+     NSFB_SURFACE_COUNT, /**< The number of surface kinds */
+ };
+ 
+diff -ruN a/libnsfb/src/surface/Makefile b/libnsfb/src/surface/Makefile
+--- a/libnsfb/src/surface/Makefile
++++ b/libnsfb/src/surface/Makefile
+@@ -3,6 +3,9 @@
+ # Common surface code and heap based surface handler
+ SURFACE_HANDLER_yes := surface.c ram.c
+ 
++# TheTaaJ's surface: needs no library, so always built
++SURFACE_HANDLER_yes += taaj.c
++
+ # optional surface handlers
+ SURFACE_HANDLER_$(NSFB_SDL_AVAILABLE) += sdl.c
+ SURFACE_HANDLER_$(NSFB_XCB_AVAILABLE) += x.c
+diff -ruN a/libnsfb/src/surface/taaj.c b/libnsfb/src/surface/taaj.c
+--- a/libnsfb/src/surface/taaj.c
++++ b/libnsfb/src/surface/taaj.c
+@@ -0,0 +1,557 @@
++/*
++ * Copyright 2009 Vincent Sanders <vince@simtec.co.uk>
++ *
++ * This file is part of libnsfb, http://www.netsurf-browser.org/
++ * Licenced under the MIT License,
++ *                http://www.opensource.org/licenses/mit-license.php
++ *
++ * TheTaaJ's surface (ports/netsurf, K235). Two ways to run, chosen when
++ * the surface starts (taaj_initialise), by the environment:
++ *
++ * - In a window (k235-window-1), unless one of the two below is set: a
++ *   TheTaaJ window (libc's taaj/window.h) of the size asked for (-w,
++ *   -h), titled "NetSurf". The plotters draw straight into the window's
++ *   pixels, in the window's own format; what they changed is shown once
++ *   per turn of the front end's loop, as one rectangle (update gathers,
++ *   input damages). The window's keys, pointer, wheel, resizes and close
++ *   box become libnsfb's events (taaj_input.h, from
++ *   ports/netsurf/taaj-input.h). A resize the window asks for is
++ *   answered when the front end sets the new geometry; the close box
++ *   quits. No cursor is drawn: the desktop draws its own pointer.
++ * - Headless (netsurf-1), when NSFB_TAAJ_DUMP or NSFB_TAAJ_HEADLESS is
++ *   set and not empty: ram.c's surface under another name - the pixels
++ *   are kept in memory - with two differences, so that NetSurf can run
++ *   in a boot test with no display:
++ *   - input does not return at once, as ram's does, which would make
++ *     the front end's loop spin: it sleeps for the time it is given (at
++ *     most 100 ms a call, so a quit is never far away);
++ *   - finalise writes the screen to the file named by NSFB_TAAJ_DUMP,
++ *     if set, as a binary PPM (P6): nsfb_dump's P3 prints every pixel
++ *     with fprintf, which is slow and four times the size.
++ *
++ * Either way, NSFB_TAAJ_SECONDS (a whole number above 0) is a deadline:
++ * once that many seconds have passed since the start, input says quit.
++ * Headless it is 30 if unset; in a window there is none unless set.
++ */
++
++#include <errno.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#include <taaj/window.h>
++
++#include "libnsfb.h"
++#include "libnsfb_plot.h"
++#include "libnsfb_event.h"
++
++#include "nsfb.h"
++#include "surface.h"
++#include "plot.h"
++
++#include "taaj_input.h"
++
++#define UNUSED(x) ((x) = (x))
++
++/* The longest one headless input call sleeps, in milliseconds. */
++#define TAAJ_MAX_WAIT_MS 100
++
++/* The window's title. */
++#define TAAJ_TITLE "NetSurf"
++
++/* The surface's own, kept in nsfb->surface_priv in a window. */
++struct taaj_surface {
++    taaj_window *window;
++    struct taaj_input input;
++    /* Events made from one window event, not yet given out. */
++    nsfb_event_t queued[TAAJ_INPUT_EVENTS_MAX];
++    int queued_count;
++    int queued_next;
++    /* What the plotters changed since the last damage: x0 >= x1 if
++     * nothing. */
++    nsfb_bbox_t changed;
++    /* The window asked for a resize, not yet answered. */
++    bool resize_asked;
++};
++
++/* When input starts saying quit, on CLOCK_MONOTONIC; has_deadline
++ * false: never. */
++static bool taaj_has_deadline;
++static struct timespec taaj_deadline;
++
++static bool taaj_set(const char *name)
++{
++    const char *value = getenv(name);
++    return value != NULL && *value != '\0';
++}
++
++static int taaj_defaults(nsfb_t *nsfb)
++{
++    nsfb->width = 0;
++    nsfb->height = 0;
++    nsfb->format = NSFB_FMT_ABGR8888;
++
++    /* select default sw plotters for bpp */
++    select_plotters(nsfb);
++
++    return 0;
++}
++
++/* The deadline, from NSFB_TAAJ_SECONDS or `fallback` (0: none). */
++static void taaj_start_deadline(long fallback)
++{
++    const char *seconds = getenv("NSFB_TAAJ_SECONDS");
++    long limit = fallback;
++
++    if (seconds != NULL && *seconds != '\0') {
++        char *end;
++        long value = strtol(seconds, &end, 10);
++        if (*end == '\0' && value > 0) {
++            limit = value;
++        }
++    }
++    taaj_has_deadline = limit > 0;
++    if (taaj_has_deadline) {
++        clock_gettime(CLOCK_MONOTONIC, &taaj_deadline);
++        taaj_deadline.tv_sec += limit;
++    }
++}
++
++/* Milliseconds to the deadline (0 or less: passed), or -1 with none. */
++static long taaj_left_ms(void)
++{
++    struct timespec now;
++    long left;
++
++    if (!taaj_has_deadline) {
++        return -1;
++    }
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    left = (taaj_deadline.tv_sec - now.tv_sec) * 1000 +
++           (taaj_deadline.tv_nsec - now.tv_nsec) / 1000000;
++    return left > 0 ? left : 0;
++}
++
++/* libnsfb's format for the window's: 8 bits of each colour, the red at
++ * 16 and blue at 0 (XRGB8888) or the other way round (XBGR8888). The
++ * display's screens so far are the first. */
++static bool taaj_window_nsfb_format(const taaj_window *window, enum nsfb_format_e *format)
++{
++    struct taaj_window_format f;
++
++    taaj_window_format(window, &f);
++    if (f.red_size != 8 || f.green_size != 8 || f.blue_size != 8 || f.green_shift != 8) {
++        return false;
++    }
++    if (f.red_shift == 16 && f.blue_shift == 0) {
++        *format = NSFB_FMT_XRGB8888;
++        return true;
++    }
++    if (f.red_shift == 0 && f.blue_shift == 16) {
++        *format = NSFB_FMT_XBGR8888;
++        return true;
++    }
++    return false;
++}
++
++/* The window's pixels as the surface's memory: after the open and after
++ * each resize. */
++static void taaj_take_pixels(nsfb_t *nsfb, struct taaj_surface *surface)
++{
++    uint32_t width;
++    uint32_t height;
++    size_t stride;
++
++    nsfb->ptr = (uint8_t *)taaj_window_pixels(surface->window, &width, &height, &stride);
++    nsfb->width = (int)width;
++    nsfb->height = (int)height;
++    nsfb->linelen = (int)(stride * 4);
++}
++
++static int taaj_window_initialise(nsfb_t *nsfb)
++{
++    struct taaj_surface *surface;
++    enum nsfb_format_e format;
++
++    if (nsfb->width <= 0 || nsfb->height <= 0 ||
++        nsfb->width > TAAJ_WINDOW_SIZE_MAX || nsfb->height > TAAJ_WINDOW_SIZE_MAX) {
++        fprintf(stderr, "nsfb taaj: a window of %d x %d cannot be (each side 1 to %d)\n",
++                nsfb->width, nsfb->height, TAAJ_WINDOW_SIZE_MAX);
++        return -1;
++    }
++    surface = calloc(1, sizeof(*surface));
++    if (surface == NULL) {
++        return -1;
++    }
++    surface->window = taaj_window_open(TAAJ_TITLE, (uint32_t)nsfb->width, (uint32_t)nsfb->height);
++    if (surface->window == NULL) {
++        int error = errno;
++        char why[80] = "";
++
++        if (error == EACCES) {
++            taaj_window_refused(why, sizeof(why));
++        }
++        fprintf(stderr, "nsfb taaj: no window: %s%s%s%s\n", strerror(error),
++                error == ENOENT ? " (this program was not given \"windows\"; "
++                                  "NSFB_TAAJ_HEADLESS=1 runs it with none)" : "",
++                *why != '\0' ? ": " : "", why);
++        free(surface);
++        return -1;
++    }
++    if (!taaj_window_nsfb_format(surface->window, &format)) {
++        struct taaj_window_format f;
++
++        taaj_window_format(surface->window, &f);
++        fprintf(stderr, "nsfb taaj: the window's pixels are in a format libnsfb has no plotters for "
++                "(red %u at %u, green %u at %u, blue %u at %u)\n",
++                f.red_size, f.red_shift, f.green_size, f.green_shift, f.blue_size, f.blue_shift);
++        taaj_window_close(surface->window);
++        free(surface);
++        return -1;
++    }
++    /* The front end asked for the format of its -b; the window's wins,
++     * since the plotters draw in its pixels. */
++    nsfb->format = format;
++    select_plotters(nsfb);
++    free(nsfb->ptr);
++    taaj_take_pixels(nsfb, surface);
++    nsfb->surface_priv = surface;
++    surface->changed.x0 = surface->changed.x1 = 0;
++    printf("[netsurf] a window of %dx%d\n", nsfb->width, nsfb->height);
++    fflush(stdout);
++    return 0;
++}
++
++static int taaj_initialise(nsfb_t *nsfb)
++{
++    size_t size;
++    uint8_t *fbptr;
++
++    /* Headless or in a window: decided here, once. */
++    if (!taaj_set("NSFB_TAAJ_DUMP") && !taaj_set("NSFB_TAAJ_HEADLESS")) {
++        taaj_start_deadline(0);
++        return taaj_window_initialise(nsfb);
++    }
++
++    size = (nsfb->width * nsfb->height * nsfb->bpp) / 8;
++    fbptr = realloc(nsfb->ptr, size);
++    if (fbptr == NULL) {
++        return -1;
++    }
++
++    nsfb->ptr = fbptr;
++    nsfb->linelen = (nsfb->width * nsfb->bpp) / 8;
++
++    taaj_start_deadline(30);
++
++    return 0;
++}
++
++/* In a window: new pixels of the size asked, as the answer to the
++ * window's resize. Only then: the display takes new pixels only when it
++ * asked for them. The format stays the window's. */
++static int taaj_window_geometry(nsfb_t *nsfb, struct taaj_surface *surface, int width, int height)
++{
++    if (width == nsfb->width && height == nsfb->height && !surface->resize_asked) {
++        return 0;
++    }
++    if (!surface->resize_asked || width <= 0 || height <= 0 ||
++        width > TAAJ_WINDOW_SIZE_MAX || height > TAAJ_WINDOW_SIZE_MAX) {
++        return -1;
++    }
++    if (taaj_window_resize(surface->window, (uint32_t)width, (uint32_t)height) != 0) {
++        return -1;
++    }
++    surface->resize_asked = false;
++    taaj_take_pixels(nsfb, surface);
++    /* The front end draws everything again (gui_resize); until then
++     * the new pixels are blank, and nothing old is gathered. */
++    surface->changed.x0 = surface->changed.x1 = 0;
++    printf("[netsurf] resized to %dx%d\n", nsfb->width, nsfb->height);
++    fflush(stdout);
++    return 0;
++}
++
++static int
++taaj_set_geometry(nsfb_t *nsfb, int width, int height, enum nsfb_format_e format)
++{
++    int startsize;
++    int endsize;
++
++    int prev_width;
++    int prev_height;
++    enum nsfb_format_e prev_format;
++
++    if (nsfb->surface_priv != NULL) {
++        return taaj_window_geometry(nsfb, nsfb->surface_priv, width, height);
++    }
++
++    prev_width = nsfb->width;
++    prev_height = nsfb->height;
++    prev_format = nsfb->format;
++
++    startsize = (nsfb->width * nsfb->height * nsfb->bpp) / 8;
++
++    if (width > 0) {
++	nsfb->width = width;
++    }
++
++    if (height > 0) {
++	nsfb->height = height;
++    }
++
++    if (format != NSFB_FMT_ANY) {
++	nsfb->format = format;
++    }
++
++    /* select soft plotters appropriate for format */
++    select_plotters(nsfb);
++
++    /* reallocate surface memory if necessary */
++    endsize = (nsfb->width * nsfb->height * nsfb->bpp) / 8;
++    if ((nsfb->ptr != NULL) && (startsize != endsize)) {
++        uint8_t *fbptr;
++        fbptr = realloc(nsfb->ptr, endsize);
++        if (fbptr == NULL) {
++            /* allocation failed so put everything back as it was */
++            nsfb->width = prev_width;
++            nsfb->height = prev_height;
++            nsfb->format = prev_format;
++            select_plotters(nsfb);
++
++            return -1;
++        }
++        nsfb->ptr = fbptr;
++    }
++
++    nsfb->linelen = (nsfb->width * nsfb->bpp) / 8;
++
++    return 0;
++}
++
++/* One pixel as red, green and blue, from the formats the front end
++ * uses (its -b 32 is XRGB8888, -b 16 RGB565). The 32-bit ones are
++ * stored as a little-endian word, as the plotters write them.
++ */
++static bool taaj_pixel(nsfb_t *nsfb, const uint8_t *p, uint8_t rgb[3])
++{
++    switch (nsfb->format) {
++    case NSFB_FMT_XRGB8888:
++    case NSFB_FMT_ARGB8888:
++        rgb[0] = p[2];
++        rgb[1] = p[1];
++        rgb[2] = p[0];
++        return true;
++    case NSFB_FMT_XBGR8888:
++    case NSFB_FMT_ABGR8888:
++        rgb[0] = p[0];
++        rgb[1] = p[1];
++        rgb[2] = p[2];
++        return true;
++    case NSFB_FMT_RGB565: {
++        unsigned int v = p[0] | (p[1] << 8);
++        rgb[0] = ((v >> 11) & 0x1f) << 3;
++        rgb[1] = ((v >> 5) & 0x3f) << 2;
++        rgb[2] = (v & 0x1f) << 3;
++        return true;
++    }
++    default:
++        return false;
++    }
++}
++
++/* The screen as a binary PPM; a format it cannot read is said, and no
++ * file is left behind half written.
++ */
++static void taaj_dump(nsfb_t *nsfb, const char *path)
++{
++    FILE *out;
++    int x;
++    int y;
++    uint8_t rgb[3];
++
++    if (nsfb->ptr == NULL || !taaj_pixel(nsfb, nsfb->ptr, rgb)) {
++        fprintf(stderr, "nsfb taaj: no dump of format %d\n", nsfb->format);
++        return;
++    }
++    out = fopen(path, "wb");
++    if (out == NULL) {
++        perror(path);
++        return;
++    }
++    fprintf(out, "P6\n%d %d\n255\n", nsfb->width, nsfb->height);
++    for (y = 0; y < nsfb->height; y++) {
++        const uint8_t *row = nsfb->ptr + (size_t)y * nsfb->linelen;
++        for (x = 0; x < nsfb->width; x++) {
++            taaj_pixel(nsfb, row + (size_t)x * (nsfb->bpp / 8), rgb);
++            fwrite(rgb, 1, 3, out);
++        }
++    }
++    if (fclose(out) != 0) {
++        perror(path);
++        remove(path);
++    }
++}
++
++static int taaj_finalise(nsfb_t *nsfb)
++{
++    struct taaj_surface *surface = nsfb->surface_priv;
++    const char *path = getenv("NSFB_TAAJ_DUMP");
++
++    if (surface != NULL) {
++        /* The pixels are the window's: they go with it. */
++        taaj_window_close(surface->window);
++        free(surface);
++        nsfb->surface_priv = NULL;
++        nsfb->ptr = NULL;
++        printf("[netsurf] the window closed\n");
++        fflush(stdout);
++        return 0;
++    }
++    if (path != NULL && *path != '\0') {
++        taaj_dump(nsfb, path);
++    }
++    free(nsfb->ptr);
++
++    return 0;
++}
++
++/* Gathers what the plotters changed, to be shown at the next input. */
++static int taaj_update(nsfb_t *nsfb, nsfb_bbox_t *box)
++{
++    struct taaj_surface *surface = nsfb->surface_priv;
++    nsfb_bbox_t *changed;
++
++    if (surface == NULL || box == NULL || box->x0 >= box->x1 || box->y0 >= box->y1) {
++        return 0;
++    }
++    changed = &surface->changed;
++    if (changed->x0 >= changed->x1) {
++        *changed = *box;
++    } else {
++        if (box->x0 < changed->x0) changed->x0 = box->x0;
++        if (box->y0 < changed->y0) changed->y0 = box->y0;
++        if (box->x1 > changed->x1) changed->x1 = box->x1;
++        if (box->y1 > changed->y1) changed->y1 = box->y1;
++    }
++    return 0;
++}
++
++/* Shows what was gathered, in one damage (the window clips it). */
++static void taaj_show(struct taaj_surface *surface)
++{
++    nsfb_bbox_t *changed = &surface->changed;
++
++    if (changed->x0 < changed->x1 && changed->y0 < changed->y1) {
++        taaj_window_damage(surface->window, changed->x0, changed->y0,
++                           (uint32_t)(changed->x1 - changed->x0),
++                           (uint32_t)(changed->y1 - changed->y0));
++    }
++    changed->x0 = changed->x1 = 0;
++}
++
++static bool taaj_quit(nsfb_event_t *event)
++{
++    memset(event, 0, sizeof(*event));
++    event->type = NSFB_EVENT_CONTROL;
++    event->value.controlcode = NSFB_CONTROL_QUIT;
++    return true;
++}
++
++static bool taaj_window_input(nsfb_t *nsfb, struct taaj_surface *surface,
++                              nsfb_event_t *event, int timeout)
++{
++    struct taaj_window_event got;
++    long left;
++    int ready;
++
++    for (;;) {
++        if (surface->queued_next < surface->queued_count) {
++            *event = surface->queued[surface->queued_next++];
++            if (event->type == NSFB_EVENT_RESIZE) {
++                surface->resize_asked = true;
++            }
++            return true;
++        }
++        taaj_show(surface);
++        left = taaj_left_ms();
++        if (left == 0) {
++            return taaj_quit(event);
++        }
++        if (left > 0 && (timeout < 0 || timeout > left)) {
++            timeout = (int)left;
++        }
++        ready = taaj_window_wait(surface->window, timeout);
++        if (ready < 0) {
++            /* The display has gone, and the window with it. */
++            return taaj_quit(event);
++        }
++        if (ready == 0) {
++            return false;
++        }
++        if (taaj_window_event(surface->window, &got) != 0) {
++            return taaj_quit(event);
++        }
++        if (got.kind == TAAJ_WINDOW_REDRAW) {
++            /* The pixels are still ours, drawn: shown whole again. */
++            taaj_window_damage(surface->window, 0, 0, (uint32_t)nsfb->width, (uint32_t)nsfb->height);
++        }
++        surface->queued_count = taaj_input_translate(&surface->input, &got, surface->queued);
++        surface->queued_next = 0;
++        /* Nothing for libnsfb: back to the front end, which asks again
++         * with its own timeout. */
++        if (surface->queued_count == 0) {
++            return false;
++        }
++    }
++}
++
++static bool taaj_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
++{
++    struct timespec wait;
++    long left_ms;
++
++    if (nsfb->surface_priv != NULL) {
++        return taaj_window_input(nsfb, nsfb->surface_priv, event, timeout);
++    }
++
++    left_ms = taaj_left_ms();
++    if (left_ms == 0) {
++        return taaj_quit(event);
++    }
++
++    /* A negative timeout is "wait for input", which never comes. */
++    if (timeout < 0 || timeout > TAAJ_MAX_WAIT_MS) {
++        timeout = TAAJ_MAX_WAIT_MS;
++    }
++    if (left_ms > 0 && timeout > left_ms) {
++        timeout = (int)left_ms;
++    }
++    if (timeout > 0) {
++        wait.tv_sec = 0;
++        wait.tv_nsec = (long)timeout * 1000000;
++        nanosleep(&wait, NULL);
++    }
++    return false;
++}
++
++const nsfb_surface_rtns_t taaj_rtns = {
++    .defaults = taaj_defaults,
++    .initialise = taaj_initialise,
++    .finalise = taaj_finalise,
++    .input = taaj_input,
++    .update = taaj_update,
++    .geometry = taaj_set_geometry,
++};
++
++NSFB_SURFACE_DEF(taaj, NSFB_SURFACE_TAAJ, &taaj_rtns)
++
++/*
++ * Local variables:
++ *  c-basic-offset: 4
++ *  tab-width: 8
++ * End:
++ */
+diff -ruN a/netsurf/content/fetch.c b/netsurf/content/fetch.c
+--- a/netsurf/content/fetch.c
++++ b/netsurf/content/fetch.c
+@@ -54,9 +54,19 @@
+ #include "content/fetchers.h"
+ #include "content/fetchers/resource.h"
+ #include "content/fetchers/about/about.h"
++/* TheTaaJ (ports/netsurf): curl.h includes <curl/curl.h>, which a build
++ * without curl does not have; fetch_curl_register is used only under
++ * WITH_CURL. */
++#ifdef WITH_CURL
+ #include "content/fetchers/curl.h"
++#endif
+ #include "content/fetchers/data.h"
+ #include "content/fetchers/file/file.h"
++#ifdef WITH_TAAJ
++/* TheTaaJ (ports/netsurf/taaj-fetch.c, copied as fetchers/taaj_http.c):
++ * http: and https: over TheTaaJ's own TCP and TLS, in curl's place. */
++nserror fetch_taaj_register(void);
++#endif
+ #include "javascript/fetcher.h"
+ #include "content/urldb.h"
+ 
+@@ -291,6 +301,12 @@
+ 	if (ret != NSERROR_OK) {
+ 		return ret;
+ 	}
++#endif
++#ifdef WITH_TAAJ
++	ret = fetch_taaj_register();
++	if (ret != NSERROR_OK) {
++		return ret;
++	}
+ #endif
+ 
+ 	ret = fetch_data_register();
+diff -ruN a/netsurf/content/fetchers/Makefile b/netsurf/content/fetchers/Makefile
+--- a/netsurf/content/fetchers/Makefile
++++ b/netsurf/content/fetchers/Makefile
+@@ -3,6 +3,8 @@
+ S_FETCHERS_YES := data.c resource.c
+ S_FETCHERS_NO :=
+ S_FETCHERS_$(NETSURF_USE_CURL) += curl.c
++# TheTaaJ's http: and https: (ports/netsurf/taaj-fetch.c)
++S_FETCHERS_$(NETSURF_USE_TAAJ) += taaj_http.c
+ 
+ S_FETCHERS := $(addprefix fetchers/,$(S_FETCHERS_YES))
+ 
+diff -ruN a/netsurf/content/handlers/image/Makefile b/netsurf/content/handlers/image/Makefile
+--- a/netsurf/content/handlers/image/Makefile
++++ b/netsurf/content/handlers/image/Makefile
+@@ -10,6 +10,8 @@
+ S_IMAGE_$(NETSURF_USE_JPEGXL) += jpegxl.c
+ S_IMAGE_$(NETSURF_USE_ROSPRITE) += nssprite.c
+ S_IMAGE_$(NETSURF_USE_PNG) += png.c
++# TheTaaJ's PNG and JPEG (ports/netsurf/taaj-image.c)
++S_IMAGE_$(NETSURF_USE_TAAJ) += taaj_image.c
+ S_IMAGE_$(NETSURF_USE_NSSVG) += svg.c
+ S_IMAGE_$(NETSURF_USE_RSVG) += rsvg$(RSVG_API).c
+ S_IMAGE_$(NETSURF_USE_VIDEO) += video.c
+diff -ruN a/netsurf/content/handlers/image/image.c b/netsurf/content/handlers/image/image.c
+--- a/netsurf/content/handlers/image/image.c
++++ b/netsurf/content/handlers/image/image.c
+@@ -40,6 +40,11 @@
+ #include "image/webp.h"
+ #include "image/image.h"
+ 
++#ifdef WITH_TAAJ
++/* TheTaaJ (ports/netsurf/taaj-image.c, copied as taaj_image.c). */
++nserror nstaajimage_init(void);
++#endif
++
+ /**
+  * Initialise image content handlers
+  *
+@@ -78,6 +83,13 @@
+ 	if (error != NSERROR_OK)
+ 		return error;
+ #endif
++
++#ifdef WITH_TAAJ
++	/* TheTaaJ's PNG and JPEG (ports/netsurf/taaj-image.c). */
++	error = nstaajimage_init();
++	if (error != NSERROR_OK)
++		return error;
++#endif
+ 
+ #ifdef WITH_PNG
+ 	error = nspng_init();
+diff -ruN a/netsurf/desktop/searchweb.c b/netsurf/desktop/searchweb.c
+--- a/netsurf/desktop/searchweb.c
++++ b/netsurf/desktop/searchweb.c
+@@ -53,7 +53,9 @@
+ } search_web_ctx;
+ 
+ 
+-static const char *default_providers = "Google|www.google.com|https://www.google.com/search?q=%s|https://www.google.com/favicon.ico|\n";
++/* TheTaaJ (ports/netsurf): DuckDuckGo's Lite pages, which work without
++ * JavaScript - NetSurf runs none, and Google's results page asks for it. */
++static const char *default_providers = "DuckDuckGo Lite|lite.duckduckgo.com|https://lite.duckduckgo.com/lite/?q=%s|https://lite.duckduckgo.com/favicon.ico|\n";
+ 
+ static const char *default_search_icon_url = "resource:icons/search.png";
+ 
+diff -ruN a/netsurf/frontends/framebuffer/fbtk/text.c b/netsurf/frontends/framebuffer/fbtk/text.c
+--- a/netsurf/frontends/framebuffer/fbtk/text.c
++++ b/netsurf/frontends/framebuffer/fbtk/text.c
+@@ -62,7 +62,7 @@
+ 	else
+ 		*padding = 0;
+ 
+-#ifdef FB_USE_FREETYPE
++#if defined(FB_USE_FREETYPE) || defined(WITH_TAAJ)
+ 	*padding += widget->height / 6;
+ 	*font_height = widget->height - *padding - *padding;
+ #else
+@@ -136,7 +136,7 @@
+ 		int x = bbox.x0 + padding;
+ 		int y = bbox.y0 + ((fh * 3 + 2) / 4) + padding;
+ 
+-#ifdef FB_USE_FREETYPE
++#if defined(FB_USE_FREETYPE) || defined(WITH_TAAJ)
+ 		/* Freetype renders text higher */
+ 		y += 1;
+ #endif
+diff -ruN a/netsurf/frontends/framebuffer/font.h b/netsurf/frontends/framebuffer/font.h
+--- a/netsurf/frontends/framebuffer/font.h
++++ b/netsurf/frontends/framebuffer/font.h
+@@ -58,7 +58,12 @@
+ nserror fb_font_width(const struct plot_font_style *fstyle, const char *string, size_t length, int *width);
+ 
+ 
+-#ifdef FB_USE_FREETYPE
++#if defined(WITH_TAAJ)
++/* TheTaaJ's TrueType text (font_taaj.c, ports/netsurf/taaj-font.c):
++ * a string drawn at its baseline, as it was measured. */
++struct nsfb_s;
++nserror fb_font_plot(struct nsfb_s *nsfb, const struct plot_font_style *fstyle, int x, int y, const char *text, size_t length);
++#elif defined(FB_USE_FREETYPE)
+ #include "framebuffer/font_freetype.h"
+ #else
+ #include "framebuffer/font_internal.h"
+diff -ruN a/netsurf/frontends/framebuffer/framebuffer.c b/netsurf/frontends/framebuffer/framebuffer.c
+--- a/netsurf/frontends/framebuffer/framebuffer.c
++++ b/netsurf/frontends/framebuffer/framebuffer.c
+@@ -397,7 +397,31 @@
+ }
+ 
+ 
+-#ifdef FB_USE_FREETYPE
++#if defined(WITH_TAAJ)
++/**
++ * Text plotting: TheTaaJ's TrueType glyphs, blended onto the page
++ * (font_taaj.c).
++ *
++ * \param ctx The current redraw context.
++ * \param fstyle plot style for this text
++ * \param x x coordinate
++ * \param y y coordinate
++ * \param text UTF-8 string to plot
++ * \param length length of string, in bytes
++ * \return NSERROR_OK on success else error code.
++ */
++static nserror
++framebuffer_plot_text(const struct redraw_context *ctx,
++		const struct plot_font_style *fstyle,
++		int x,
++		int y,
++		const char *text,
++		size_t length)
++{
++	return fb_font_plot(nsfb, fstyle, x, y, text, length);
++}
++
++#elif defined(FB_USE_FREETYPE)
+ /**
+  * Text plotting.
+  *
+diff -ruN a/netsurf/frontends/framebuffer/gui.c b/netsurf/frontends/framebuffer/gui.c
+--- a/netsurf/frontends/framebuffer/gui.c
++++ b/netsurf/frontends/framebuffer/gui.c
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include <stdint.h>
++#include <stdio.h>
+ #include <limits.h>
+ #include <getopt.h>
+ #include <assert.h>
+@@ -485,6 +486,12 @@
+ 	NSLOG(netsurf, INFO, "argc %d, argv %p", argc, argv);
+ 
+ 	nsfb_enumerate_surface_types(framebuffer_pick_default_fename, NULL);
++	/* TheTaaJ (ports/netsurf): its own surface, a window, unless -f
++	 * says another - not the last one registered, which the line
++	 * above picks, and which depends on the order of the link. */
++	if (nsfb_type_from_name("taaj") != NSFB_SURFACE_NONE) {
++		fename = "taaj";
++	}
+ 
+ 	febpp = 32;
+ 
+@@ -1160,6 +1167,57 @@
+ 	return 0;
+ }
+ 
++/* TheTaaJ (ports/netsurf): whether what was typed in the address bar is
++ * words to search for, not an address - a blank in it, or no '.', ':'
++ * or '/' at all ("weather today", "taaj"; not "example.com",
++ * "localhost:8080" or "about:blank"). */
++static bool
++taaj_is_search(const char *text)
++{
++	if (*text == '\0') {
++		return false;
++	}
++	if (strchr(text, ' ') != NULL) {
++		return true;
++	}
++	return strpbrk(text, ".:/") == NULL && strcmp(text, "localhost") != 0;
++}
++
++/* TheTaaJ (ports/netsurf): the words as the default search provider's
++ * address - DuckDuckGo Lite (desktop/searchweb.c's default_providers),
++ * which works without JavaScript - each byte but a letter, a digit and
++ * "-_.~" written %XX, a blank '+'. NULL if there is no memory. */
++static char *
++taaj_search_address(const char *text)
++{
++	static const char start[] = "https://lite.duckduckgo.com/lite/?q=";
++	static const char hex[] = "0123456789ABCDEF";
++	size_t length = strlen(text);
++	char *address = malloc(sizeof start + 3 * length);
++	char *at;
++	if (address == NULL) {
++		return NULL;
++	}
++	memcpy(address, start, sizeof start - 1);
++	at = address + sizeof start - 1;
++	for (; *text != '\0'; text++) {
++		unsigned char c = (unsigned char) *text;
++		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++		    (c >= '0' && c <= '9') || c == '-' || c == '_' ||
++		    c == '.' || c == '~') {
++			*at++ = (char) c;
++		} else if (c == ' ') {
++			*at++ = '+';
++		} else {
++			*at++ = '%';
++			*at++ = hex[c >> 4];
++			*at++ = hex[c & 15];
++		}
++	}
++	*at = '\0';
++	return address;
++}
++
+ static int
+ fb_url_enter(void *pw, char *text)
+ {
+@@ -1167,7 +1225,17 @@
+ 	nsurl *url;
+ 	nserror error;
+ 
+-	error = nsurl_create(text, &url);
++	if (taaj_is_search(text)) {
++		char *address = taaj_search_address(text);
++		if (address == NULL) {
++			error = NSERROR_NOMEM;
++		} else {
++			error = nsurl_create(address, &url);
++			free(address);
++		}
++	} else {
++		error = nsurl_create(text, &url);
++	}
+ 	if (error != NSERROR_OK) {
+ 		fb_warn_user("Errorcode:", messages_get_errorcode(error));
+ 	} else {
+@@ -2066,6 +2134,12 @@
+ 
+ 	fb_update_back_forward(gw);
+ 
++	/* TheTaaJ (ports/netsurf): a line in the log when a page has
++	 * loaded - no address, nothing of the page - for the boot tests to
++	 * wait on (netsurf-window-test.sh). */
++	printf("[netsurf] a page loaded\n");
++	fflush(stdout);
++
+ }
+ 
+ static void
+diff -ruN a/netsurf/resources/en/welcome.html b/netsurf/resources/en/welcome.html
+--- a/netsurf/resources/en/welcome.html
++++ b/netsurf/resources/en/welcome.html
+@@ -20,10 +20,10 @@
+ 
+ <p class="intro">NetSurf is a small, fast open source web browser. We are always keen to improve our browser, so get in touch if you run into any problems. Thanks for choosing NetSurf!</p>
+ 
+-<form method="get" action="https://www.google.co.uk/search">
++<form method="get" action="https://lite.duckduckgo.com/lite/">
+ <div class="websearch">
+ <input type="text" name="q" size="42" maxlength="255">
+-<input type="submit" value="Google Search" name="btnG">
++<input type="submit" value="Search with DuckDuckGo Lite">
+ </div>
+ </form>
+ 
+@@ -43,7 +43,7 @@
+ 
+ <ul>
+ <li><a href="https://en.wikipedia.org/wiki/Main_Page">Wikipedia</a></li>
+-<li><a href="https://google.co.uk/">Google</a></li>
++<li><a href="https://lite.duckduckgo.com/lite/">DuckDuckGo Lite</a></li>
+ <li><a href="https://yahoo.co.uk/">Yahoo!</a></li>
+ <li><a href="https://www.imdb.com/">IMDB</a></li>
+ </ul>
+diff -ruN a/netsurf/tools/Makefile b/netsurf/tools/Makefile
+--- a/netsurf/tools/Makefile
++++ b/netsurf/tools/Makefile
+@@ -9,8 +9,17 @@
+ 
+ .PHONY: testament
+ 
++# TheTaaJ (ports/netsurf): a fixed testament when NETSURF_TESTAMENT_FILE
++# names one - git-testament.pl puts the builder's names, directory and
++# day in it. Copied only when it differs, so a second make rebuilds
++# nothing.
+ testament $(OBJROOT)/testament.h:
++ifneq ($(NETSURF_TESTAMENT_FILE),)
++	$(Q)$(MKDIR) -p $(OBJROOT)
++	$(Q)cmp -s $(NETSURF_TESTAMENT_FILE) $(OBJROOT)/testament.h || cp $(NETSURF_TESTAMENT_FILE) $(OBJROOT)/testament.h
++else
+ 	$(Q)$(PERL) tools/git-testament.pl $(CURDIR) $(OBJROOT)/testament.h
++endif
+ 
+ 
+ # lib png build compiler flags
+diff -ruN a/netsurf/tools/taaj-testament.h b/netsurf/tools/taaj-testament.h
+--- a/netsurf/tools/taaj-testament.h
++++ b/netsurf/tools/taaj-testament.h
+@@ -0,0 +1,28 @@
++/* testament.h for TheTaaJ (ports/netsurf, K235)
++ *
++ * Revision testament, fixed. tools/git-testament.pl writes the builder's
++ * user name, full name, host name, directory and the day of the build
++ * into this file, and so into the program (about:testament); TheTaaJ's
++ * build puts none of those in a program it ships, and wants the same
++ * bytes from the same source. tools/Makefile copies this file instead
++ * when NETSURF_TESTAMENT_FILE names it (ports/netsurf/Makefile.config).
++ */
++
++#ifndef NETSURF_REVISION_TESTAMENT
++#define NETSURF_REVISION_TESTAMENT "taaj-netsurf-3.11"
++
++/* Revision testament: */
++#define USERNAME "taaj"
++#define GECOS "TheTaaJ's ports/netsurf"
++#define WT_ROOT "netsurf-all-3.11"
++#define WT_HOSTNAME "TheTaaJ's build"
++#define WT_COMPILEDATE "the 3.11 release"
++#define WT_BRANCHPATH "release/3.11"
++#define WT_BRANCHISTAG 1
++#define WT_TAGIS "release/3.11"
++#define WT_NO_GIT 1
++#define WT_REVID "release/3.11 with ports/netsurf/netsurf-taaj.patch"
++#define WT_MODIFIED 0
++#define WT_MODIFICATIONS { { "", "" } }
++
++#endif

@@ -48,6 +48,16 @@ pub mod pm1 {
     /// register (pressed; cleared by writing 1) and the PM1 enable
     /// register (an SCI when pressed).
     pub const POWER_BUTTON: u16 = 1 << 8;
+    /// The other PM1 status bits a wake from a sleep state leaves
+    /// (wake-why-1, K18): SLPBTN_STS, RTC_STS (the alarm), PCIEXP_WAKE_STS,
+    /// and WAK_STS - set by the hardware on every wake, whatever woke it.
+    pub const SLEEP_BUTTON: u16 = 1 << 9;
+    pub const RTC: u16 = 1 << 10;
+    pub const PCIEXP_WAKE: u16 = 1 << 14;
+    pub const WAKE: u16 = 1 << 15;
+    /// All of them: what `clear_wake_status` clears before a sleep, so
+    /// that what is read after it is this wake's, not an older one's.
+    pub const WAKE_BITS: u16 = WAKE | PCIEXP_WAKE | RTC | SLEEP_BUTTON | POWER_BUTTON;
 }
 
 /// The PM1 event registers (K15): status at the block's start, enable
@@ -99,6 +109,25 @@ pub fn power_button_pressed(ports: &mut impl Ports, events: &Events) -> bool {
         }
     }
     pressed
+}
+
+/// Before a sleep (wake-why-1, K18): the wake bits of PM1 status
+/// cleared (write 1 to clear - only those bits, `pm1::WAKE_BITS`), so the
+/// bits read after the wake (`wake_status`) say what woke it this time.
+/// ACPI asks for WAK_STS cleared before SLP_EN; Linux clears every fixed
+/// status there too. A button press in the last instant before the sleep
+/// is lost - as on Linux.
+pub fn clear_wake_status(ports: &mut impl Ports, events: &Events) {
+    for block in events.blocks() {
+        ports.write16(events.status(block), pm1::WAKE_BITS);
+    }
+}
+
+/// After a wake (wake-why-1): PM1 status's bits, PM1a's and PM1b's
+/// together, nothing cleared - read before anything else is (arming the
+/// button clears PWRBTN_STS). `devices::acpi_wake` says what they mean.
+pub fn wake_status(ports: &mut impl Ports, events: &Events) -> u16 {
+    events.blocks().fold(0, |bits, block| bits | ports.read16(events.status(block)))
 }
 
 /// AML's encodings, as far as a named constant goes.

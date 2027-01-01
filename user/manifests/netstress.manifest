@@ -1,0 +1,2 @@
+# netstress: it uses the network (K203 step 3's test).
+uses net

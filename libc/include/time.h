@@ -15,7 +15,13 @@ extern "C" {
 
 #ifndef _TIME_T_DEFINED
 #define _TIME_T_DEFINED
+/* 64 bits on every machine: long on the 64-bit ones, long long on i686
+ * (K175), so that 2038 is no limit there either. */
+#if __SIZEOF_LONG__ == 4
+typedef long long time_t;
+#else
 typedef long time_t;
+#endif
 #endif
 
 struct tm {
@@ -46,6 +52,9 @@ struct tm *localtime_r(const time_t *when, struct tm *out);
  * seconds - and are put right, in *t too. -1 if the time cannot be
  * held. (time.c) */
 time_t mktime(struct tm *t);
+/* mktime in UTC, not in the zone (libc-gaps-1): tm_isdst is ignored and
+ * set 0. (time.c) */
+time_t timegm(struct tm *t);
 
 /* end - start, in seconds. */
 double difftime(time_t end, time_t start);
@@ -59,8 +68,9 @@ size_t strftime(char *to, size_t size, const char *format, const struct tm *t);
  * (J86; musl's). Returns where reading stopped, or NULL. */
 char *strptime(const char *text, const char *format, struct tm *t);
 
-/* Time zones: there are none - TheTaaJ keeps UTC (J103 is to change
- * that). tzset does nothing, tzname says "UTC", and the rest are 0. */
+/* Time zones (J103): tzset reads TZ - a POSIX TZ string, or a zone
+ * file's name under /share/zoneinfo - and sets tzname, timezone and
+ * daylight; without TZ the zone is UTC. (time.c) */
 void tzset(void);
 extern char *tzname[2];
 extern long timezone;

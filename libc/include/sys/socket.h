@@ -45,7 +45,7 @@ struct sockaddr_storage {
 };
 
 #define AF_UNSPEC 0
-#define AF_UNIX 1      /* names in the file system: not here (socket fails) */
+#define AF_UNIX 1      /* socketpair (k264-4), and names in the file system (unix-named-1): SOCK_STREAM and SOCK_SEQPACKET - not SOCK_DGRAM names, nor abstract ones (EOPNOTSUPP) */
 #define AF_LOCAL AF_UNIX
 #define AF_INET 2      /* IPv4 */
 #define AF_INET6 10    /* IPv6 (K36) */
@@ -59,7 +59,7 @@ struct sockaddr_storage {
  * there is. */
 #define SOCK_RAW 3
 #define SOCK_RDM 4
-#define SOCK_SEQPACKET 5
+#define SOCK_SEQPACKET 5 /* AF_UNIX's (unix-named-1): records */
 /* Or'd into socket()'s type: what would wait fails with EAGAIN; the
  * descriptor is closed in a program this one starts. */
 #define SOCK_NONBLOCK 04000
@@ -67,6 +67,9 @@ struct sockaddr_storage {
 
 /* send's and recv's flag: this call does not wait (EAGAIN). */
 #define MSG_DONTWAIT 0x40
+/* send's flag: a connection found ended is EPIPE alone, without
+ * SIGPIPE (k264-2), as on Linux. */
+#define MSG_NOSIGNAL 0x4000
 /* recv's flag: look without taking. Named, as Rust's std (J15) and
  * POSIX programs ask for it, and refused (EOPNOTSUPP) until the sockets
  * keep what they have read. */
@@ -101,6 +104,21 @@ struct sockaddr_storage {
 #define SO_RCVTIMEO 20
 #define SO_SNDTIMEO 21
 
+/* An AF_UNIX socket's peer (unix-named-1): getsockopt fills a struct
+ * ucred. SO_PEERCRED is never authority on TheTaaJ (unix-named-2): the
+ * pid is what the peer's library said - the kernel does not say who
+ * sent a message, so it is a claim, never proof - and uid and gid are
+ * 65534, nobody's, so that no program written for Linux takes a peer
+ * for root (uid 0) and trusts it. Decide nothing on them; a capability
+ * - the socket's path, which only a channel that may write it reaches -
+ * is what lets a peer in. */
+#define SO_PEERCRED 17
+struct ucred {
+    pid_t pid;
+    uid_t uid;
+    gid_t gid;
+};
+
 /* listen's longest backlog. */
 #define SOMAXCONN 128
 
@@ -127,7 +145,7 @@ int listen(int socket, int backlog);
  * it. If `address` is not NULL, who connected is written there. */
 int accept(int socket, struct sockaddr *address, socklen_t *length);
 
-/* read and write, with flags: 0 or MSG_DONTWAIT. */
+/* read and write, with flags: 0, MSG_DONTWAIT, and for send MSG_NOSIGNAL. */
 ssize_t send(int socket, const void *buffer, size_t length, int flags);
 ssize_t recv(int socket, void *buffer, size_t length, int flags);
 
@@ -150,6 +168,7 @@ int getsockopt(int socket, int level, int option, void *value, socklen_t *length
 /* The port of this machine a socket uses: after bind with port 0, or
  * after connect, which picks one. */
 int getsockname(int socket, struct sockaddr *address, socklen_t *length);
+int getpeername(int socket, struct sockaddr *address, socklen_t *length);
 
 /* SO_LINGER's value (as Linux lays it out). */
 struct linger {
@@ -201,9 +220,10 @@ struct cmsghdr {
 ssize_t sendmsg(int socket, const struct msghdr *message, int flags);
 ssize_t recvmsg(int socket, struct msghdr *message, int flags);
 
-/* A pair of connected sockets: a Unix one (AF_UNIX) is not here
- * (EAFNOSUPPORT, as socket says); TCP and UDP have no such pair, as on
- * Linux (EOPNOTSUPP). */
+/* A pair of connected sockets (k264-4): AF_UNIX and SOCK_STREAM (with
+ * SOCK_NONBLOCK, SOCK_CLOEXEC), made of one channel; no other AF_UNIX
+ * type (EPROTONOSUPPORT); TCP and UDP have no such pair, as on Linux
+ * (EOPNOTSUPP). socket(AF_UNIX, ...) makes one that stays unnamed. */
 int socketpair(int domain, int type, int protocol, int sockets[2]);
 
 #ifdef __cplusplus

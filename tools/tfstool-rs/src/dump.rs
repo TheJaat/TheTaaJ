@@ -17,7 +17,7 @@
 use std::io::{self, Write};
 
 use crate::device::BlockDevice;
-use crate::format::{empty_block, Meta, Superblock, MAGIC, SUPER_A, SUPER_B, TYPE_SYMLINK, VERSION};
+use crate::format::{empty_block, Meta, Superblock, MAGIC, SUPER_A, SUPER_B, TYPE_SOCKET, TYPE_SYMLINK, VERSION};
 use taajfs::check::{read_map, Event, Kind, Walker};
 
 /// A directory's or a file's version-8 metadata, as a dump shows it.
@@ -35,7 +35,6 @@ fn meta_text(meta: &Meta) -> String {
 /// bytes will do.
 pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result<bool> {
     let mut block = empty_block();
-    let mut live: Option<(char, Superblock)> = None;
 
     writeln!(out, "superblocks:")?;
     for (slot, letter) in [(SUPER_A, 'A'), (SUPER_B, 'B')] {
@@ -64,17 +63,32 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
                 binding.generation
             )?;
         }
-
-        if valid && live.is_none_or(|(_, current)| sb.generation > current.generation) {
-            live = Some((letter, sb));
-        }
     }
 
-    let Some((letter, live)) = live else {
+    // The live slot as a mount takes it, as fsck does (taajfs::check::
+    // slots): the newer valid one only if its commit's record holds
+    // (version 22, j115-3), the older one if not. Not the newer by
+    // generation alone: a power cut in the middle of a commit leaves its
+    // superblock on the disk before its tree (one flush, written in block
+    // order), and that volume is whole - mounted from the slot before.
+    // And not one whose root or free map a mount cannot read, if the
+    // other reads (taajfs-fallback-1).
+    let Ok((slots, live_index, fallen_back)) = taajfs::check::slots_why(device) else {
         writeln!(out, "\nno valid superblock - the volume is unmountable")?;
         return Ok(false);
     };
+    let (letter, live) = (slots[live_index].letter, slots[live_index].sb.expect("the live slot is valid"));
     writeln!(out, "\nlive: slot {letter}, generation {}", live.generation)?;
+    let other = &slots[1 - live_index];
+    if let Some(why) = fallen_back {
+        writeln!(out, "fell back: {why}")?;
+    } else if let Some(sb) = other.sb.filter(|sb| sb.generation > live.generation) {
+        writeln!(
+            out,
+            "passed over: slot {}, generation {}: its commit's record does not hold (cut short by a power cut, or a block it wrote damaged since)",
+            other.letter, sb.generation
+        )?;
+    }
 
     if live.version != VERSION {
         let holds = match live.version {
@@ -94,7 +108,10 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             18 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas and compressed files",
             17 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and a copy of every metadata block if its features say so",
             20 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes and a volume id",
-            _ => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id and every block encrypted",
+            21 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id and every block encrypted",
+            22 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id, every block encrypted and a record of each commit",
+            23 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes of files and of directories, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id, every block encrypted and a record of each commit",
+            _ => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes of files and of directories (values of up to 64 KiB), indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id, every block encrypted and a record of each commit",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
         if live.version >= taajfs::format::VERSION_LIMITS {
@@ -119,6 +136,12 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             }
             if live.features() & taajfs::format::FEATURE_USER_SLOTS != 0 {
                 said.push("user slots (K109: users' passwords open the key)");
+            }
+            if live.features() & taajfs::format::FEATURE_USER_KEYS != 0 {
+                said.push("users' own keys (K184: a file sealed with its owner's key)");
+            }
+            if live.features() & taajfs::format::FEATURE_RECORD != 0 {
+                said.push("a commit record (j115-3: a slot is taken only if its commit landed whole)");
             }
             let said = if said.is_empty() { "none".to_string() } else { said.join(", ") };
             writeln!(out, "features: {said}")?;
@@ -215,18 +238,23 @@ fn device_of<'a, D: BlockDevice>(walker: &'a mut Walker<'_, D>) -> &'a mut D {
     walker.device()
 }
 
+/// A directory's attribute block (version 23), as a file's is shown.
+fn dir_attributes_text(dir: &taajfs::format::DirMeta) -> String {
+    if dir.attributes.0 != 0 { format!("  attributes in {}", dir.attributes.0) } else { String::new() }
+}
+
 /// One thing the walk met, as a line (or two) of the dump.
 fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
     match event {
         Event::HashIndex { depth, block, used, buckets, meta } => {
             let pad = "  ".repeat(depth);
-            let meta = meta.map_or(String::new(), |(meta, modified)| format!("{}  modified {modified}", meta_text(&meta)));
+            let meta = meta.map_or(String::new(), |dir| format!("{}  modified {}{}", meta_text(&dir.meta), dir.modified, dir_attributes_text(&dir)));
             writeln!(out, "{pad}  hashed dir block {block}: {used} of {buckets} buckets used{meta}")
         }
         Event::DirBlock { depth, block, dir, first } => {
             let pad = "  ".repeat(depth);
             let meta = match dir.meta {
-                Some((meta, modified)) if first => format!("{}  modified {modified}", meta_text(&meta)),
+                Some(meta) if first => format!("{}  modified {}{}", meta_text(&meta.meta), meta.modified, dir_attributes_text(&meta)),
                 _ => String::new(),
             };
             writeln!(out, "{pad}  dir block {block}: {} entries, next {}{meta}", dir.count, dir.next)
@@ -243,7 +271,7 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
             let pad = "  ".repeat(depth);
             writeln!(
                 out,
-                "{pad}    {:<20} inode {:<5} size {:<7} blocks {}{}{}{}{}{}{}{}{}",
+                "{pad}    {:<20} inode {:<5} size {:<7} blocks {}{}{}{}{}{}{}{}{}{}",
                 entry.name_lossy(),
                 entry.inode,
                 entry.size,
@@ -264,6 +292,9 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
                 } else {
                     String::new()
                 },
+                // A socket's node (version 25, unix-named-1): a name and
+                // nothing else; its listener lives in the file service.
+                if inode.kind == TYPE_SOCKET { "  socket" } else { "" },
                 // A file in its inode (version 19): no blocks, its bytes there.
                 if inode.inline.is_some() { "  (inline)" } else { "" },
                 if inode.is_valid() { "" } else { "   [BAD INODE MAGIC]" }
@@ -360,9 +391,50 @@ tree:
         let back = crate::format::DirEntry::new("back", root, 0, TYPE_DIR);
         device.blocks[inside as usize] = DirBlock::new(vec![back], 0).to_block();
 
+        // A mount takes the older slot (taajfs-fallback-1), and so does
+        // the dump, saying why.
+        let mut both = MemDevice { blocks: device.blocks.clone(), writes_left: None };
+        let mut out = Vec::new();
+        assert!(dump(&mut both, &mut out).unwrap(), "the older tree is healthy");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("fell back: slot ") && text.contains("is reached twice"), "{text}");
+        // The looping slot alone: walked once round, and said.
+        let newest = (0..2).max_by_key(|&s| crate::format::Superblock::parse(&device.blocks[s]).generation).unwrap();
+        device.blocks[1 - newest] = crate::format::empty_block();
         let mut out = Vec::new();
         assert!(!dump(&mut device, &mut out).unwrap(), "not healthy");
         assert!(String::from_utf8(out).unwrap().contains("is reached twice"));
+    }
+
+    /// A commit cut short by a power cut (MaK-WSL's 473-474): the newer
+    /// slot's superblock on the disk, a block its record lists not. The
+    /// volume is whole from the slot before - dump takes that one, as a
+    /// mount and fsck do, says which it passed over, and finds the tree
+    /// whole; it took the newer by generation alone and said "damaged".
+    #[test]
+    fn a_slot_whose_record_does_not_hold_is_passed_over() {
+        let mut device = MemDevice::new(4096);
+        format(&mut device, 4096).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.allow_free_map().unwrap();
+        v.allow_checksums().unwrap();
+        v.allow_records().unwrap();
+        v.put("second", b"2").unwrap();
+        v.put("third", b"3").unwrap();
+        let newest = v.superblock().generation;
+        let record = v.superblock().record().unwrap().0;
+        let mut device = v.into_device();
+        let (victim, _) = crate::format::CommitRecord::parse(&device.blocks[record as usize]).unwrap().blocks[0];
+        device.blocks[victim as usize][100] ^= 1;
+
+        let mut out = Vec::new();
+        assert!(dump(&mut device, &mut out).unwrap(), "dump says the volume is damaged");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(&format!("generation {}\n", newest - 1)) && text.contains("\nlive: slot "), "{text}");
+        assert!(!text.contains(&format!("generation {newest}\n")), "the newer slot taken: {text}");
+        assert!(text.contains(&format!("generation {newest}: its commit's record does not hold")), "{text}");
+        assert!(text.contains("a commit record"), "{text}");
+        assert!(text.contains("second") && !text.contains("third"), "{text}");
     }
 
     #[test]
@@ -425,6 +497,25 @@ tree:
         let free: u32 = line.rsplit(" of ").nth(1).unwrap().rsplit(", ").next().unwrap().parse().unwrap();
         let v = Volume::mount(device).unwrap();
         assert_eq!(v.free_blocks(), free, "{line}");
+    }
+
+    #[test]
+    fn a_socket_node_dumps_as_one() {
+        let mut device = MemDevice::new(512);
+        format(&mut device, 512).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.make_directory("run").unwrap();
+        v.make_socket("run/s", 0o640).unwrap();
+        v.put("run/f", b"bytes").unwrap();
+        let mut device = v.into_device();
+        let mut out = Vec::new();
+        assert!(dump(&mut device, &mut out).unwrap(), "{}", String::from_utf8_lossy(&out));
+        let text = String::from_utf8(out).unwrap();
+        let line = text.lines().find(|l| l.trim_start().starts_with("s ")).unwrap_or_else(|| panic!("{text}"));
+        assert!(line.contains("size 0") && line.contains("mode 0640") && line.ends_with("  socket"), "{line}");
+        let file = text.lines().find(|l| l.trim_start().starts_with("f ")).unwrap();
+        assert!(!file.contains("socket"), "{file}");
+        assert!(!text.contains("[DAMAGED]"), "{text}");
     }
 
     #[test]

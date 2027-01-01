@@ -45,6 +45,27 @@
 //! The right to give is never itself given: it is not a service, and
 //! NARROW and GIVE refuse the name.
 //!
+//! A name may be *carried* (k261-cargo-1): `carried.build-code` in
+//! cargo's namespace, which the shell gave it as its manifest's `carries
+//! build-code` says. Since k261-cargo-2's second review it means a
+//! service of its own, `build-code.carry`: init's channel on which a
+//! start of the system's rustc asks for build-code (abi::init::CARRY_CODE).
+//! A LOOKUP finds that channel - it lets its holder load nothing - and
+//! init, not the holder, decides: it hands build-code as a startup
+//! handle (abi::startup::CODE) to the signed, dynamic /bin/rustc only,
+//! checked on the memory object it starts. A NARROW hands a carried
+//! name on only as itself, never as what it carries nor under another
+//! name, and no other name may mean its service (`protocol::code_named`).
+//! Only init makes a carried name (k261-cargo-2): the shell's namespace
+//! has `carried.build-code`; NARROW and GIVE never make one from a plain
+//! name, nor `carried.carried.x`.
+//!
+//! The registry no longer has a way for a carrier to use build-code: in
+//! k261-cargo-1 a NARROW turned `carried.build-code` into `build-code`
+//! (that was how rustc's namespace was made), so any holder could make
+//! one for itself, and the carried name only marked a convention. Now
+//! the rule is enforced in init, and no namespace holds build-code.
+//!
 //! The registry holds a copy of every service's handle, and answers a
 //! lookup with a fresh copy. It keeps nothing that cannot be given
 //! again: if it crashes, init starts another and tells it everything

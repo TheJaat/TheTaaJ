@@ -202,11 +202,49 @@ pub const fn hub_port_status(port: u8) -> Setup {
     Setup { request_type: 0xA3, request: GET_STATUS, value: 0, index: port as u16, length: 4 }
 }
 
-/// A hub descriptor's port count and how long a port takes to power up
-/// (in 2 ms units): None if it is not one.
-pub fn hub(bytes: &[u8]) -> Option<(u8, u8)> {
-    // USB 3's (K2) has both where USB 2's has them.
-    (bytes.len() >= 7 && matches!(bytes[1], HUB_DESCRIPTOR | SS_HUB_DESCRIPTOR)).then(|| (bytes[2], bytes[5]))
+/// A hub descriptor's port count, how long a port takes to power up
+/// (in 2 ms units), and its transaction translator's think time: None if
+/// it is not one.
+///
+/// The think time (usb-tt-1) is wHubCharacteristics' bits 6:5 (USB 2.0,
+/// 11.23.2.1): how many full-speed bit times, 8 a step (0 = 8, 3 = 32),
+/// the TT needs between two transactions it sends downstream. It is the
+/// slot context's TTT as it stands (xHCI 6.2.2 has the same encoding),
+/// and means something only for a high-speed hub; USB 3's descriptor
+/// has those bits reserved, so it gives 0.
+pub fn hub(bytes: &[u8]) -> Option<(u8, u8, u8)> {
+    // USB 3's (K2) has the ports and power-on time where USB 2's has them.
+    if bytes.len() < 7 || !matches!(bytes[1], HUB_DESCRIPTOR | SS_HUB_DESCRIPTOR) {
+        return None;
+    }
+    let think_time = if bytes[1] == HUB_DESCRIPTOR { bytes[3] >> 5 & 0b11 } else { 0 };
+    Some((bytes[2], bytes[5], think_time))
+}
+
+/// bDeviceProtocol of a high-speed hub with a transaction translator
+/// per port (USB 2.0, 11.23.1): its interface's alternate setting 1, of
+/// the same protocol, turns them on.
+pub const HUB_MULTI_TT: u8 = 2;
+
+/// The interface of a hub's configuration (`bytes`, the whole of it)
+/// whose alternate setting 1 is the multi-TT one (class hub, protocol
+/// 2; USB 2.0, 11.23.1), if it has one (usb-tt-1).
+/// `configuration` skips alternate settings, so this reads them here.
+pub fn multi_tt_interface(bytes: &[u8]) -> Option<u8> {
+    let total = usize::from(configuration_length(bytes)?).min(bytes.len());
+    let mut at = 0;
+    while at + 2 <= total {
+        let length = usize::from(bytes[at]);
+        if length < 2 || at + length > total {
+            return None;
+        }
+        let d = &bytes[at..at + length];
+        if d[1] == INTERFACE && length >= 9 && d[3] == 1 && d[5] == CLASS_HUB && d[7] == HUB_MULTI_TT {
+            return Some(d[2]);
+        }
+        at += length;
+    }
+    None
 }
 
 /// The route string of the device on port `port` of a hub whose own
@@ -234,6 +272,9 @@ pub const fn bulk_only_reset(interface: u8) -> Setup {
 pub struct Device {
     pub usb: u16,
     pub class: u8,
+    /// bDeviceProtocol: for a hub (class 9), its transaction translators
+    /// - 0 none (full speed), 1 one, 2 one per port, 3 a USB 3 hub.
+    pub protocol: u8,
     /// Endpoint 0's packet size: bytes, or (USB 3) a power of two.
     pub packet0: u8,
     pub vendor: u16,
@@ -246,7 +287,7 @@ pub fn device(bytes: &[u8]) -> Option<Device> {
         return None;
     }
     let word = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
-    Some(Device { usb: word(2), class: bytes[4], packet0: bytes[7], vendor: word(8), product: word(10), configurations: bytes[17] })
+    Some(Device { usb: word(2), class: bytes[4], protocol: bytes[6], packet0: bytes[7], vendor: word(8), product: word(10), configurations: bytes[17] })
 }
 
 /// One interface of a configuration, and its first interrupt IN

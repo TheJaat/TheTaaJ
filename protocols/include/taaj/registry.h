@@ -124,7 +124,7 @@ static inline size_t registry_answer_encode(unsigned char *out, size_t room, uin
     return at;
 }
 
-/* What List is answered: OK and the names. Handles: none. Its length, or 0 if it does not fit. */
+/* What List is answered: OK and the names - or NOT_FOUND alone, never an OK with fewer, if they do not fit (k261-cargo-2). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t registry_names_encode(unsigned char *out, size_t room, uint8_t status, const void *names, size_t names_length)
 {
     size_t at = 0;

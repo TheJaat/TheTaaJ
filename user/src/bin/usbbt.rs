@@ -13,6 +13,11 @@
 //! that radio only; one `usb` could not send is said back
 //! (`Undelivered`).
 //!
+//! An Intel radio in its bootloader (k219-firmware-1) is driven as
+//! Linux's btusb does (`bluetooth::firmware::IntelBoot`): Secure Send
+//! goes to its bulk OUT endpoint, what comes on its bulk IN is events, and
+//! Intel Reset, which it never completes, is completed to btd here.
+//!
 //! Nothing here reads what a remote device says, holds a key or decides
 //! anything: that is `btd`'s (K219's design: the transport small and
 //! restartable, every parser of the air in a program with no hardware).
@@ -28,6 +33,7 @@
 #![no_std]
 #![no_main]
 
+use bluetooth::firmware::{IntelBoot, Route};
 use bluetooth::link::{self, Kind};
 use bluetooth::usb::{Dropped, Radio as Stream};
 use taaj::{println, Error, Handle};
@@ -55,6 +61,9 @@ struct Radio {
     vendor: u16,
     product: u16,
     stream: Stream,
+    /// An Intel bootloader's state, and its events from the bulk IN.
+    boot: IntelBoot,
+    boot_events: bluetooth::Assembler,
 }
 
 /// The link to btd, and how many messages it would not take (its
@@ -140,7 +149,7 @@ impl Transport {
                     println!("[usbbt] port {place}: a Bluetooth radio - not driven: {RADIOS} radios already");
                     return;
                 };
-                self.radios[at] = Some(Radio { slot: device.slot, events_dci: dci, place, vendor: device.vendor, product: device.product, stream: Stream::new() });
+                self.radios[at] = Some(Radio { slot: device.slot, events_dci: dci, place, vendor: device.vendor, product: device.product, stream: Stream::new(), boot: IntelBoot::default(), boot_events: bluetooth::Assembler::new() });
                 println!("[usbbt] port {place}: Bluetooth radio {:04x}:{:04x} - to btd", device.vendor, device.product);
                 self.announce(at);
             }
@@ -157,6 +166,15 @@ impl Transport {
                 let Transport { radios, btd, .. } = self;
                 let Some(radio) = radios.iter_mut().flatten().find(|r| r.slot == slot) else { return };
                 let n = usize::from(length).min(data.len());
+                // An Intel bootloader's events come this way.
+                if radio.boot.on {
+                    if radio.boot_events.push(&data[..n]).is_some() {
+                        if let Some(event) = radio.boot_events.bytes().and_then(|whole| link::Message::packet(slot, Kind::Event, whole)) {
+                            btd.send(&event);
+                        }
+                    }
+                    return;
+                }
                 // Each whole packet straight on: well-formed, as the stream
                 // gives only those (Message::packet checks it again).
                 let dropped = radio.stream.acl.push(&data[..n], lost, |p| {
@@ -202,13 +220,20 @@ impl Transport {
                 // Well-formed (decode checked it), so no longer than its
                 // kind allows - what the class messages hold.
                 let n = usize::from(length);
-                if self.radio(radio).is_none() {
+                let Some(r) = self.radio(radio) else {
                     self.btd.send(&link::Message::Undelivered { radio, kind });
                     return;
-                }
+                };
+                let route = if kind == Kind::Command { r.boot.route(r.vendor, &data[..n]) } else { Route::Control };
                 self.seq = self.seq.wrapping_add(1);
                 let seq = self.seq;
                 let message = match kind {
+                    // Secure Send to an Intel bootloader: its bulk OUT.
+                    Kind::Command if route == Route::Bulk => {
+                        let mut bytes = [0u8; class::ACL_OUT_MAX];
+                        bytes[..n].copy_from_slice(&data[..n]);
+                        Message::AclOut { seq, slot: radio, length, data: bytes }
+                    }
                     Kind::Command => {
                         let mut bytes = [0u8; class::HCI_COMMAND_MAX];
                         bytes[..n].copy_from_slice(&data[..n]);
@@ -223,6 +248,11 @@ impl Transport {
                     Kind::Event => return,
                 };
                 self.to_usb(message, radio, kind);
+                if route == Route::ControlCompleted {
+                    if let Some(done) = link::Message::packet(radio, Kind::Event, &IntelBoot::completed()) {
+                        self.btd.send(&done);
+                    }
+                }
             }
             _ => {}
         }

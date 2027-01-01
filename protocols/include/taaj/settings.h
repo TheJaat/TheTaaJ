@@ -1,4 +1,4 @@
-/* The `settings` protocol, version 1. The machine's settings (K150), kept by settingsd: "settings" to read and watch, "settings.change" to change them too. A setting is a name and a one-line value.
+/* The `settings` protocol, version 1. The machine's settings (K150), kept by settingsd: "settings" to read and watch, "settings.change" to change them too - all but the guarded ones - and "settings.admin" to change the guarded ones too (settings-guard-1: names under servicefile::settings::GUARDED_PREFIXES, `ssh.` - ssh.admins lets administrators log in over SSH; only an administrator's session holds settings.admin). A setting is a name and a one-line value.
  * Written by tools/idl from idl/settings.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_SETTINGS_H
 #define TAAJ_PROTOCOL_SETTINGS_H
@@ -45,7 +45,7 @@ static inline size_t settings_get_encode(unsigned char *out, size_t room, const 
     return at;
 }
 
-/* `name=value`: the setting changed, kept and told to its watchers. Only on settings.change. Handles: answer. Its length, or 0 if it does not fit. */
+/* `name=value`: the setting changed, kept and told to its watchers. Only on settings.change or settings.admin; a guarded name only on settings.admin - on settings.change it is REFUSED with the text `guarded: changed in an administrator's session only (settings.admin)`, and nothing changes. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t settings_set_encode(unsigned char *out, size_t room, const void *text, size_t text_length)
 {
     size_t at = 0;

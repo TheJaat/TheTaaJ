@@ -33,6 +33,7 @@
 #define DISPLAY_OP_DIRECTORY 25
 #define DISPLAY_OP_TOUCH 26
 #define DISPLAY_OP_CHOSEN 27
+#define DISPLAY_OP_SCALE 32
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t display_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -115,7 +116,7 @@ static inline size_t display_pointer_encode(unsigned char *out, size_t room, uin
     return at;
 }
 
-/* The desktop benchmark: one composition and a drag, timed. Nothing follows. Handles: none. Its length, or 0 if it does not fit. */
+/* The desktop benchmark: one composition and a drag, timed. Nothing follows - but `display bench compose` sends one byte more, 1 (BENCH_COMPOSE): the composition benchmark instead (k229-measure-1), each frame timed at this screen's size; the IDL has no optional field, so it is not listed. Or (k229-blend-2) 2 (BENCH_TEXTURES_OFF) or 3 (BENCH_TEXTURES_ON): windows' memory no longer kept as the GPU's textures, or every window's kept so (by default only translucent windows are) - `display bench textures off|on`. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t display_bench_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
@@ -135,7 +136,7 @@ static inline size_t display_keys_encode(unsigned char *out, size_t room, uint32
     return at;
 }
 
-/* From a keyboard's driver: a key code (Linux's numbering), and 1 down or 0 up. Handles: none. Its length, or 0 if it does not fit. */
+/* From a keyboard's driver: a key code (Linux's numbering), and 1 down or 0 up - or code 0 and 2 (KEYS_UP, K285): the driver has just started, every key it said was down is up. 4 bytes, or 5 (small-display-1): then a last byte, the driver's number (abi::display::KEY_FROM_PS2 1, KEY_FROM_VIRTIO 2, KEY_FROM_USB 3, KEY_FROM_BLUETOOTH 4; below KEY_SOURCES), so that a driver's start lets go of its own keys only. The drivers send the 5-byte form; the display takes both, reading KEY's bytes itself (`key_of`). The layout below is the 4-byte form: the IDL has no optional last field, and `Key::decode` refuses the 5th byte - growing the layout would change display's released version 1, for no reader (nothing decodes KEY through it). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t display_key_encode(unsigned char *out, size_t room, uint16_t code, uint8_t down)
 {
     size_t at = 0;
@@ -345,6 +346,19 @@ static inline size_t display_chosen_encode(unsigned char *out, size_t room, uint
     if (!taaj_put_u8(out, room, &at, status))
         return 0;
     if (!taaj_put_text(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* A monitor's scale (K232, desktop-k232-1): `output` 0 to 3 (the GPU's scanout order; 0 the one monitor of any other screen), `scale` 1 to 3 chosen by hand or 0 automatic (the one its size calls for). The desktop is laid out again; each window that draws at its monitor's scale is told the new one. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_scale_encode(unsigned char *out, size_t room, uint8_t output, uint8_t scale)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 32))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, output))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, scale))
         return 0;
     return at;
 }

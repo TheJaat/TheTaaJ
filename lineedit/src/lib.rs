@@ -69,7 +69,9 @@
 
 extern crate alloc;
 
+pub mod colour;
 pub mod complete;
+pub mod redirect;
 pub mod syntax;
 
 /// The shell's syntax check (shell-12, 14): for a line, where it first
@@ -115,6 +117,32 @@ const OPEN_QUOTE: u8 = 35;
 /// A word the language refuses (shell-12): on red (SGR 41), so that it
 /// differs from a command that does not exist (red letters).
 const ERROR: u8 = 41;
+/// An argument that names a file or a directory there is (k268-paths-1,
+/// as fish shows it): underlined.
+const PATH: u8 = 4;
+
+/// What a path names, as the shell found it (k268-paths-1): the
+/// command or argument's colour. The editor does not look - it has no
+/// file service; the shell answers `paths_wanted` with `set_paths`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PathKind {
+    Missing,
+    File,
+    Directory,
+}
+
+/// The most paths asked for in one `paths_wanted` (k268-paths-1): each
+/// is a question to the file service, so a pasted line of many names
+/// costs this many at most per batch of keys - the rest are asked after
+/// the next keys, or never.
+pub const PATHS_ASKED_MAX: usize = 8;
+/// The most answers kept for a line (k268-paths-1): past it, the oldest
+/// is forgotten. All forgotten at the next line: a file the last command
+/// made or removed is looked at again.
+pub const PATHS_KEPT_MAX: usize = 64;
+/// The longest word looked up (k268-paths-1), in bytes: a longer one is
+/// no name the file service takes.
+pub const PATH_WORD_MAX: usize = 255;
 
 /// The words of the language that come where a command does: known, as
 /// the commands are.
@@ -404,6 +432,9 @@ pub struct Editor {
     checked: core::cell::RefCell<Option<(String, Option<(usize, String)>)>>,
     suggest: bool,
     commands: Vec<String>,
+    /// What the paths typed name (k268-paths-1), as the shell answered:
+    /// at most PATHS_KEPT_MAX, the oldest first; cleared at `begin`.
+    paths: Vec<(String, PathKind)>,
 }
 
 impl Default for Editor {
@@ -457,6 +488,11 @@ fn push_styled(out: &mut Vec<u8>, text: &[char], styles: &[u8]) {
     for (k, &c) in text.iter().enumerate() {
         let style = styles.get(k).copied().unwrap_or(PLAIN);
         if style != current {
+            // Underline is an attribute, not a colour: from or to it,
+            // through plain, so neither is left over (k268-paths-1).
+            if current != PLAIN && style != PLAIN && (current == PATH || style == PATH) {
+                set_style(out, PLAIN);
+            }
             set_style(out, style);
             current = style;
         }
@@ -793,6 +829,19 @@ fn quote_for(added: &[char], open: Option<char>, start: bool, variable: bool, wh
     out
 }
 
+/// Whether a word's text may be a file's name worth asking the shell
+/// about (k268-paths-1): not empty, not too long, not an option (`-l`), a
+/// pattern (`*.rs`) or `~` (both the shell's to expand), no control
+/// character.
+fn may_be_path(word: &str) -> bool {
+    !word.is_empty()
+        && word.len() <= PATH_WORD_MAX
+        && !word.starts_with('-')
+        && !word.starts_with('~')
+        && !word.contains(['*', '?', '['])
+        && !word.chars().any(char::is_control)
+}
+
 /// A word's quoted parts in `STRING`, an open quote's mark `OPEN_QUOTE`.
 fn mark_strings(styles: &mut [u8], word: &Word) {
     for &(start, end) in &word.strings {
@@ -827,6 +876,7 @@ impl Editor {
             checked: core::cell::RefCell::new(None),
             suggest: false,
             commands: Vec::new(),
+            paths: Vec::new(),
         }
     }
 
@@ -868,6 +918,7 @@ impl Editor {
     /// A new line: the prompt has just been shown (`prompt`), on a row
     /// of `columns` cells (0: not known - taken as 80).
     pub fn begin(&mut self, prompt: &str, columns: usize) {
+        self.paths.clear();
         self.line.clear();
         self.cursor = 0;
         self.shown.clear();
@@ -884,6 +935,52 @@ impl Editor {
         // A paste never runs over into a new line's (term-16).
         self.decoder.pasting = false;
         self.cut = false;
+    }
+
+    /// The terminal's width changed while this line is typed (winch-1:
+    /// its RESIZED), to `columns` cells (0: not known - taken as 80).
+    /// The width is kept for what fits: Backspace's moves, Tab's lists.
+    ///
+    /// A line on one row at the old width and at the new needs nothing:
+    /// it is whole where it was, and the cursor with it. Any other was,
+    /// or now is, wrapped by the terminal - and a terminal may wrap its
+    /// text again at a new width, or not: where the line's rows and the
+    /// cursor are is no longer known here. So it is drawn again on a row
+    /// of its own, after the prompt, as `show` draws a line that does
+    /// not fit. If the row holds it all, it is drawn as any change is,
+    /// from nothing: the suggestion cut to the new width, the cursor
+    /// where the editor has it. If not, whole, and the cursor at its end
+    /// - where `feed` keeps it on a line that does not fit.
+    pub fn resize(&mut self, columns: usize, out: &mut Vec<u8>) {
+        let columns = if columns == 0 { 80 } else { columns };
+        if columns == self.columns {
+            return;
+        }
+        let fitted = self.fits(&self.shown);
+        self.columns = columns;
+        if fitted && self.fits(&self.shown) {
+            return;
+        }
+        out.push(b'\n');
+        out.extend_from_slice(self.prompt.as_bytes());
+        if self.fits(&self.shown) {
+            self.shown.clear();
+            self.shown_styles.clear();
+            self.shown_cursor = 0;
+            if self.search.is_some() {
+                self.show_search(out);
+            } else {
+                self.show_line(out);
+            }
+        } else {
+            push_styled(out, &self.shown, &self.shown_styles);
+            self.shown_cursor = self.shown.len();
+            // As `feed` keeps it: a line that does not fit on its row is
+            // edited at its end.
+            if self.search.is_none() {
+                self.cursor = self.line.len();
+            }
+        }
     }
 
     /// Ctrl+C (the terminal's, and the shell has shown "^C"): the line
@@ -1225,9 +1322,61 @@ impl Editor {
     }
 
     /// Whether `word` names a command: one the shell gave, or a word of
-    /// the language; a path is taken to be one (it is not looked up).
+    /// the language; a path is one if it is a file - not if the shell
+    /// said it is missing or a directory (k268-paths-1), and taken to be
+    /// one until the shell has said.
     fn known(&self, word: &str) -> bool {
-        word.contains('/') || KEYWORDS.contains(&word) || self.commands.binary_search_by(|c| c.as_str().cmp(word)).is_ok()
+        if word.contains('/') {
+            return !matches!(self.path_kind(word), Some(PathKind::Missing | PathKind::Directory));
+        }
+        KEYWORDS.contains(&word) || self.commands.binary_search_by(|c| c.as_str().cmp(word)).is_ok()
+    }
+
+    /// What the shell said `path` names, if it has (k268-paths-1).
+    fn path_kind(&self, path: &str) -> Option<PathKind> {
+        self.paths.iter().rev().find(|(p, _)| p == path).map(|&(_, kind)| kind)
+    }
+
+    /// The paths of the line the shell is to look up (k268-paths-1), with
+    /// highlighting on: each command named by a path, and each plain
+    /// argument that may be a name (not an option, a pattern, `~` or a
+    /// `$`'s) - not those already answered, PATHS_ASKED_MAX at most, in
+    /// the line's order. The shell answers with `set_paths`, before it
+    /// shows what the keys wrote.
+    pub fn paths_wanted(&self) -> Vec<String> {
+        if !self.highlight || self.search.is_some() {
+            return Vec::new();
+        }
+        let mut wanted: Vec<String> = Vec::new();
+        for word in self.scan(&self.line).1 {
+            if wanted.len() == PATHS_ASKED_MAX {
+                break;
+            }
+            if self.path_kind(&word).is_none() && !wanted.contains(&word) {
+                wanted.push(word);
+            }
+        }
+        wanted
+    }
+
+    /// The shell's answers to `paths_wanted` (k268-paths-1): kept for this
+    /// line, and the line shown again if a colour changed (nothing is
+    /// written otherwise). An answer for a word not asked about is kept
+    /// as well: it is only ever used for that word.
+    pub fn set_paths(&mut self, answers: Vec<(String, PathKind)>, out: &mut Vec<u8>) {
+        for (path, kind) in answers {
+            if path.is_empty() || path.len() > PATH_WORD_MAX {
+                continue;
+            }
+            self.paths.retain(|(p, _)| *p != path);
+            if self.paths.len() == PATHS_KEPT_MAX {
+                self.paths.remove(0);
+            }
+            self.paths.push((path, kind));
+        }
+        if self.highlight && self.search.is_none() {
+            self.show_line(out);
+        }
     }
 
     /// The style of each character of `line` (K268): with highlighting
@@ -1240,9 +1389,17 @@ impl Editor {
     /// runs, so not coloured; a quoted string in an argument is yellow,
     /// and a quote not yet closed is marked.
     fn styles_of(&self, line: &[char]) -> Vec<u8> {
+        self.scan(line).0
+    }
+
+    /// `styles_of`'s styles, and the paths in `line` worth looking up
+    /// (`paths_wanted`): read in the same pass, so that the two never
+    /// disagree on which word is a command.
+    fn scan(&self, line: &[char]) -> (Vec<u8>, Vec<String>) {
         let mut styles = alloc::vec![PLAIN; line.len()];
+        let mut paths = Vec::new();
         if !self.highlight {
-            return styles;
+            return (styles, paths);
         }
         let mut command = true;
         let mut i = 0;
@@ -1268,6 +1425,9 @@ impl Editor {
                             mark_strings(&mut styles, &word);
                             continue;
                         }
+                        if !word.dynamic && word.value.contains('/') && may_be_path(&word.value) {
+                            paths.push(word.value.clone());
+                        }
                         let style = if word.dynamic {
                             PLAIN
                         } else if self.known_name(&word.value, word.quoted) {
@@ -1283,6 +1443,15 @@ impl Editor {
                         command = !word.quoted && matches!(word.value.as_str(), "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "{");
                     } else {
                         mark_strings(&mut styles, &word);
+                        // A plain argument naming what there is
+                        // (k268-paths-1): underlined. A quoted one keeps
+                        // its string's colour.
+                        if !word.dynamic && !word.quoted && may_be_path(&word.value) {
+                            if matches!(self.path_kind(&word.value), Some(PathKind::File | PathKind::Directory)) {
+                                styles[start..i].fill(PATH);
+                            }
+                            paths.push(word.value.clone());
+                        }
                     }
                 }
             }
@@ -1300,7 +1469,7 @@ impl Editor {
                 styles[start..end].fill(ERROR);
             }
         }
-        styles
+        (styles, paths)
     }
 
     /// Where `text` goes wrong and why, from the checker (shell-12, 14):

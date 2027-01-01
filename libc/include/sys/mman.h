@@ -25,8 +25,39 @@
  *                      madvise(MADV_DONTNEED) keeps what was written
  *   a file, MAP_PRIVATE, any other protection (a pipe too)
  *                      read into reserved memory: a copy
- *   a file, MAP_SHARED and PROT_WRITE
- *                      read in the same way, and written back to the
+ *   a file on the system disk, MAP_SHARED, PROT_READ with or without
+ *   PROT_WRITE (j79-shared-1)
+ *                      the file itself: the file service's one memory
+ *                      object of the file, the same for every program
+ *                      mapping it shared, its pages read in only as
+ *                      they are first touched (a 1 GiB mapping costs the
+ *                      pages used). A write through one mapping is seen
+ *                      at once by every other, and by read() and by
+ *                      anything else asked of the file service after
+ *                      it; a write() to the file is seen by every
+ *                      mapping. The pages a mapping wrote (the kernel
+ *                      marks them) go to the file when the service is
+ *                      asked anything about the file, when memory runs
+ *                      low, and at the last munmap; msync(MS_SYNC) and
+ *                      fsync put them on the disk, and fail with EIO if
+ *                      some could not be written since the last asked.
+ *                      The mapping holds the file open without a
+ *                      descriptor: the descriptor may be closed, a
+ *                      child is given none for it. PROT_WRITE needs a descriptor
+ *                      open for writing (EACCES). Past the file's end a
+ *                      mapping reads zeros, and what is written there is
+ *                      never written: a mapping never makes a file
+ *                      longer, and a file cut under a mapping reads
+ *                      zeros past its new end - no SIGBUS. Goes whole,
+ *                      as a private mapping does. Every mapping of a
+ *                      file is one object, grown to the longest
+ *                      mapping: each page of the file is one page of
+ *                      memory, whoever maps it. A file renamed while
+ *                      mapped, or its directory, is followed; one
+ *                      removed or renamed over stays the mapping's file
+ *                      (set aside) while the mapping lives
+ *   any other file, MAP_SHARED and PROT_WRITE
+ *                      read into reserved memory, and written back to the
  *                      file on msync, on munmap and when the program
  *                      exits: as far as the file went when it was
  *                      mapped (a mapping never makes a file longer). In
@@ -34,11 +65,46 @@
  *                      a read() of the file, or another program's
  *                      mapping of it, sees the change only once it is
  *                      written back
- *   PROT_EXEC          fails (EACCES): a program cannot make memory it
- *                      can run - the kernel maps nothing both writable
- *                      and executable, and code only from a program's
- *                      own file
+ *   PROT_EXEC          code made at run time (jit-1), for a JIT - only
+ *                      in a program whose manifest says `uses jit`
+ *                      (libc asks the registry for "jit" at the first
+ *                      PROT_EXEC); in any other, EACCES. Then only
+ *                      PROT_READ|PROT_EXEC (or PROT_EXEC alone), on
+ *                      anonymous private memory - mmap(MAP_PRIVATE |
+ *                      MAP_ANONYMOUS), malloc's, a thread's stack - never
+ *                      a file's mapping or a shared object (EACCES).
+ *                      mprotect from PROT_READ|PROT_WRITE straight to
+ *                      PROT_READ|PROT_EXEC is fine (LLVM's way): the
+ *                      kernel makes the pages read-only on every CPU
+ *                      first, then makes the instruction cache right,
+ *                      then lets them run. One way: a page made code is
+ *                      never writable again, nor read-only or PROT_NONE
+ *                      (mprotect to anything else: EACCES) - only
+ *                      munmap ends it. PROT_WRITE|PROT_EXEC is always
+ *                      EACCES: no page is ever writable and executable
+ *                      at once. A page never touched before it was made
+ *                      code is zeros, and a jump there faults: write the
+ *                      code first. __clear_cache is empty: the kernel
+ *                      keeps the caches right at mprotect.
  *   MAP_FIXED          fails (EINVAL): the place cannot be chosen
+ *   a shm_open descriptor, MAP_SHARED
+ *                      the shared memory object itself, whole: every
+ *                      program's mapping of it is the same memory, a
+ *                      write seen by all at once (J59). From offset 0
+ *                      only (EINVAL), no longer than its size rounded up
+ *                      to a page (ENXIO), and not before its size is
+ *                      set with ftruncate (ENXIO). The length asked
+ *                      for is the mapping's: munmap of it gives the
+ *                      whole object's mapping back. Shared, it is read,
+ *                      or read and written: PROT_NONE, or PROT_WRITE
+ *                      alone, fails (EACCES). MAP_PRIVATE copies its
+ *                      bytes as they are
+ *
+ * shm_open(name, O_RDONLY or O_RDWR [| O_CREAT [| O_EXCL]], mode) and
+ * shm_unlink(name): shared memory objects by name, kept by the file
+ * service in memory (/shm) until removed and no longer mapped or open.
+ * An object's size is set once, by its first ftruncate; another size
+ * after that fails (ENOTSUP). close keeps its mappings.
  *
  * munmap with a mapping's start and its whole length gives it back,
  * address space and every page. Asked for part of one, it gives that
@@ -49,7 +115,7 @@
  * page that is written can also be read - on any page-aligned range of
  * one mapping (or of malloc's memory, or a thread's stack: all are the
  * kernel's reserved memory, but not the main thread's stack);
- * PROT_EXEC is refused (EACCES). A page out
+ * PROT_EXEC only as above (jit-1). A page out
  * of reach keeps its bytes. madvise(MADV_DONTNEED) gives a range's
  * memory back, and each page reads as zeros when next touched (for a
  * mapped file too: its bytes are not read in again); the other advice
@@ -101,7 +167,21 @@ int mprotect(void *address, size_t length, int protection);
 int msync(void *address, size_t length, int flags);
 /* Advice: taken, and not acted on. */
 int madvise(void *address, size_t length, int advice);
+
+/* Memory locking (threads-sched-1): nothing of a program's memory is
+ * ever written out to make room, so every page already stays; these
+ * check their arguments (EINVAL for a range that wraps, mlockall's flags
+ * as Linux's) and succeed. */
+#define MCL_CURRENT 1
+#define MCL_FUTURE 2
+#define MCL_ONFAULT 4
+int mlock(const void *address, size_t length);
+int munlock(const void *address, size_t length);
+int mlockall(int flags);
+int munlockall(void);
 int posix_madvise(void *address, size_t length, int advice);
+int shm_open(const char *name, int oflag, mode_t mode);
+int shm_unlink(const char *name);
 
 #ifdef __cplusplus
 }

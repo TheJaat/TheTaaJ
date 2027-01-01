@@ -35,12 +35,28 @@
 # those times, and a part with none yet (a new one) before them all. The
 # Makefile's order is the first run's.
 set -u
+# Not under a dry run. The Makefile's line that runs this names $(MAKE),
+# and make runs such a line even under -n, -q or -t: `make -n test64`
+# (here with -p too, at 08:48 of stack-night-1's test64, from outside
+# it) ran a second test64.sh, whose `tee` emptied build/test64-parts.log
+# and whose `: >` emptied build/test64-failed while the real run went on
+# - its FAILED list then named 7 of 26 failures. MAKEFLAGS' first word
+# holds the one-letter flags (none: it starts with a space or a "-").
+case "${MAKEFLAGS%% *}" in
+-*) ;;
+*[nqt]*)
+    echo "test64: a dry run (make -n, -q or -t): nothing run, nothing written"
+    exit 0
+    ;;
+esac
 # Parts run alone, after the others. audio64-test: what it checks is the
 # sound QEMU writes on the host, and QEMU takes the samples from the
 # guest's ring by host time - on a host busy with the other parts the
 # recording came out broken up and off pitch (413 Hz for 440), while the
 # guest had played every byte right (the night test of 2026-12-04).
-LAST="audio64-test"
+# audioextra64-test (audio-k239-k242-1) too: it measures when clicks
+# were heard against when they were sent, to a few milliseconds.
+LAST="audio64-test audioextra64-test"
 mkdir -p build
 FAILED=build/test64-failed
 LOG=build/test64-parts.log

@@ -1,4 +1,10 @@
 [build]
+# Its build stays here, not in the workspace's target/ at the top
+# (repro-1: ../Cargo.toml). Relative to this file's directory's parent.
+target-dir = "target"
+# The machine's paths out of what rustc writes - panic places, debug
+# information (privacy-paths-1): tools/rustc-remap.sh says why.
+rustc-wrapper = "../tools/rustc-remap.sh"
 # Bare metal, as the kernel: user programs have no OS library underneath
 # - only the TheTaaJ system calls, through the `taaj` runtime in
 # src/lib.rs. But hard float (hardfloat-1), unlike the kernel: numbers
@@ -18,6 +24,16 @@
 # cargo run here without it says "-Zjson-target-spec".
 target = "../targets/x86_64-unknown-none-hardfloat.json"
 
+
+# The wrapper's version, in every bare-metal crate's flags (cargo joins
+# these with each target's own): cargo does not count a rustc-wrapper in
+# what makes a crate need building again, so without it crates built
+# before the wrapper kept the old paths (privacy-paths-1's first build:
+# 62 of user's crates "Fresh", the paths still in). A new version of the
+# wrapper bumps it here, and everything is built again once.
+[target.'cfg(target_os = "none")']
+rustflags = ["--cfg=taaj_remap_v1", "--check-cfg=cfg(taaj_remap_v1)"]
+
 [unstable]
 build-std = ["core", "alloc"]
 # memcpy and the like, as x86_64-unknown-none's ready-built library had.
@@ -28,8 +44,84 @@ json-target-spec = true
 # data at a random place and writes its relocations as it loads it
 # (kernel64/src/elf.rs). user.ld still names 4 MiB: where it is with
 # ASLR off.
+#
+# And on every CPU below, last (buildrs-1; user/build.rs and
+# crypto/build.rs said them until then):
+# - `-L native=build/crypto-c/CPU`: where crypto's audited C is, its
+#   libtaaj_audited.a (tools/crypto-c.sh; the Makefile makes it first).
+# - `-C link-arg=-Tuser/user.ld`: every program's linker script.
+# Both relative to where cargo runs rustc and the linker: the workspace's
+# root, the tree's top (../Cargo.toml). No build scripts: cargo hashes the
+# builder's `rustc -vV` host line into a build script's crate and from
+# there into every program, so TheTaaJ, building its own programs, made
+# 159 of 200 other than make's (the buildrs-1 journal entry). Flags are
+# not in what cargo hashes into a crate (only in its file names).
 [target.x86_64-unknown-none-hardfloat]
-rustflags = ["-C", "relocation-model=pie"]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/x86_64", "-C", "link-arg=-Tuser/user.ld"]
+
+# compiler_builtins (Rust's own, built by build-std above) has a build
+# script, `links = "compiler-rt"`; it was the last host unit in the
+# build once user/'s and crypto's build scripts went (buildrs-1), and so
+# still put the builder's `rustc -vV` host line into alloc's hashes and
+# every program's (158 of 200 programs apart, told TheTaaJ's host). Its
+# `links` key lets the configuration say the script's output instead:
+# cargo then neither builds nor runs it (an overridden build script has
+# no dependencies). What it said, for 1.100.0's library on each CPU
+# (target/.../build/compiler_builtins/*/run/stdout, read before the
+# override): the --cfg lines below, the same in a dev build
+# (optimizations_enabled, by opt-level, is read nowhere in its code).
+# Not said: its rustc-check-cfg lines (its warnings are capped: Rust's
+# library is not ours) and `compiler-rt=PATH` (no crate reads it).
+# A new Rust: compare its stdout again (the buildrs-1 journal entry).
+[target.x86_64-unknown-none-hardfloat.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"', "mem_unaligned"]
+
+# i686 (K175, k175-5b-2), asked for by name (`make user-i686`):
+# ../targets/i686-unknown-none-hardfloat.json, SSE2 and the SysV float
+# ABI (the kernel saves x87 and SSE for every program thread: FXSAVE in
+# arch/x86/context.rs). Position-independent as x86_64's: the linker
+# makes a static PIE by itself for this target, with R_386_RELATIVE in
+# .rel.dyn (user.ld's rodata takes it).
+[target.i686-unknown-none-hardfloat]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/i686", "-C", "link-arg=-Tuser/user.ld"]
+
+# compiler_builtins's build script's output for i686, as libc's
+# (k175-6b read it: the same lines as x86_64's).
+[target.i686-unknown-none-hardfloat.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"', "mem_unaligned"]
+
+# ARMv7-A (K175, k175-armv7-1), asked for by name (`make user-armv7`):
+# Rust's armv7a-none-eabihf, hard float with a VFPv3-D16 (the kernel
+# keeps d0-d31 and FPSCR for every program thread: arch/arm/context.rs),
+# core and alloc from rust-src as on the others. -pie and
+# --no-dynamic-linker as AArch64's: this target links a static
+# executable otherwise; R_ARM_RELATIVE in .rel.dyn (user.ld's rodata
+# takes it, as i686's).
+[target.armv7a-none-eabihf]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/armv7", "-C", "link-arg=-Tuser/user.ld"]
+
+# compiler_builtins's build script's output for ARMv7 (k175-armv7-2,
+# read from its run/stdout for 1.100.0's library, in user/'s build and
+# libc's: the same lines). As x86_64's above, with target_abi_eabihf -
+# the script's own cfg for a hard-float EABI - and without
+# mem_unaligned, which it does not say for this target.
+[target.armv7a-none-eabihf.compiler-rt]
+rustc-cfg = ["target_abi_eabihf", "intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
+
+# RISC-V 32 (K175, k175-rv32-1), asked for by name (`make
+# user-riscv32`): targets/riscv32gc-unknown-none-elf.json (k166-1's,
+# ilp32d, hard float with D; the kernel keeps f0-f31 and fcsr for every
+# program thread as RV64's), max-atomic-width 64 since k175-rv32-1 (the
+# 64-bit atomics are calls to user/src/lib.rs's locked ones). PIE as
+# RV64's; R_RISCV_RELATIVE in .rela.dyn.
+[target.riscv32gc-unknown-none-elf]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/riscv32", "-C", "link-arg=-Tuser/user.ld"]
+
+# compiler_builtins's build script's output for RV32 (k175-rv32-2, read
+# from its run/stdout for 1.100.0's library before the override): RISC-V
+# 64's lines - no mem_unaligned.
+[target.riscv32gc-unknown-none-elf.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
 
 # The AArch64 build is asked for by name (the Makefile's user-aarch64):
 #   cargo build --release --target aarch64-unknown-none --bin hello ...
@@ -50,7 +142,11 @@ rustflags = ["-C", "relocation-model=pie"]
 # -pie and --no-dynamic-linker: this target's rustc links a static
 # executable even with relocation-model=pie (x86_64-unknown-none links a
 # static PIE by itself), so the linker is asked for one.
-rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext"]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/aarch64", "-C", "link-arg=-Tuser/user.ld"]
+
+# compiler_builtins's build script's output, as x86_64's above.
+[target.aarch64-unknown-none.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"', "mem_unaligned"]
 
 # RISC-V 64 (K169), asked for by name (`make user-riscv64`):
 #   cargo build --release --target riscv64gc-unknown-none-elf --bin hello ...
@@ -61,4 +157,78 @@ rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096"
 # file, segments 64 KiB apart (RISC-V has 4 KiB pages only, but the
 # same layout keeps one user.ld rule for every CPU but the PC).
 [target.riscv64gc-unknown-none-elf]
-rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext"]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/riscv64", "-C", "link-arg=-Tuser/user.ld"]
+
+# compiler_builtins's build script's output, as x86_64's above.
+[target.riscv64gc-unknown-none-elf.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
+
+# PowerPC64 little-endian (K171, k171-1), asked for by name (`make
+# user-ppc64le`): a target of TheTaaJ's own, ../targets/
+# powerpc64le-unknown-none.json - powerpc64le-unknown-linux-gnu's spec
+# with no OS (Rust has no bare-metal PowerPC64 target ready-built, and
+# none is installed: core and alloc come from rust-src, as for every
+# target here). ELFv2, hard float. The link as RISC-V's: a static PIE,
+# 4 KiB pages in the file, segments 64 KiB apart (POWER's 64 KiB pages
+# then load the same programs). Built only: no kernel runs them yet.
+# compiler_builtins's build script is not overridden here (as it is for
+# the three CPUs above): its output for this target has not been read
+# and compared yet, so it runs.
+[target.powerpc64le-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/ppc64le", "-C", "link-arg=-Tuser/user.ld"]
+
+# s390x (K172, k172-1), asked for by name (`make user-s390x`): a target
+# of TheTaaJ's own, ../targets/s390x-unknown-none.json -
+# s390x-unknown-linux-gnu's spec with no OS (Rust's
+# s390x-unknown-none-softfloat is for kernels: soft float, static). Big
+# endian, z10, hard float, no vector facility. The link as PowerPC64's:
+# a static PIE, 4 KiB pages (s390x's only size but for 1 MiB large
+# pages), segments 64 KiB apart. Built only: no kernel runs them yet.
+# compiler_builtins's build script is not overridden, as on PowerPC64.
+[target.s390x-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/s390x", "-C", "link-arg=-Tuser/user.ld"]
+
+# MIPS64 little-endian (K173, k173-1), asked for by name (`make
+# user-mips64el`): ../targets/mips64el-unknown-none.json -
+# mips64el-unknown-linux-gnuabi64's spec with no OS. The n64 ABI,
+# MIPS64 release 2 (QEMU's malta, Loongson; not R6's boston), hard
+# float. The link as PowerPC64's: a static PIE, 4 KiB pages, segments
+# 64 KiB apart (MIPS's TLB takes 4 KiB to 64 KiB pages), and the GOT
+# in its own output section (user-mips.ld: gp's 16-bit reach). Built
+# only.
+[target.mips64el-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/mips64el", "-C", "link-arg=-Tuser/user-mips.ld", "-C", "link-arg=-Tuser/user.ld"]
+
+# SPARC64 (K173, k173-2), asked for by name (`make user-sparc64`):
+# ../targets/sparc64-unknown-none.json - sparc64-unknown-linux-gnu's spec
+# with no OS. SPARC V9, big-endian, hard float. Not a PIE, unlike every
+# other CPU's programs: lld 21 has no dynamic relocation for SPARC (its
+# SPARC V9 target gives none for R_SPARC_64, so a PIE's pointers in data
+# fail: "relocation R_SPARC_64 cannot be used against local symbol"). So
+# a static executable at user.ld's 4 MiB, the kind the C++ and LLVM
+# programs are (no ASLR for it), code model medlow (addresses below 4
+# GiB). 4 KiB pages in the file (SPARC64's smallest is 8 KiB: the
+# segments, 64 KiB apart, still never share one). Built only.
+[target.sparc64-unknown-none]
+rustflags = ["-C", "relocation-model=static", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/sparc64", "-C", "link-arg=-Tuser/user.ld"]
+
+# The release and dev profiles: in this crate's Cargo.toml until
+# repro-1, which made it a member of the top workspace (../Cargo.toml).
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+# Small rather than fast: most of these programs are carried inside the
+# kernel image, which every boot loads and every ISO carries. (The
+# bootloader once took a kernel only if it ended below 3 MiB; since K130
+# the limit is 1 GiB - kernel/kernel64/linker.ld.) Fast would not be
+# faster where it was measured: TaajFS's work on TheTaaJ (fscpu) at 3,
+# for the file crates alone or for every program, was within its noise
+# of "s", with the file service 40% bigger (j115-7). Symbols are
+# stripped to keep it small - to turn a fault address into a function,
+# build once with `strip = false`.
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

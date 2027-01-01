@@ -20,7 +20,7 @@
  * file compiles to nothing.
  */
 
-#if defined(__aarch64__) || defined(__riscv)
+#if defined(__aarch64__) || defined(__riscv) || defined(__s390x__) || defined(__mips64) || (defined(__sparc__) && defined(__arch64__))
 
 /* TCC's code is kept as it is written, so two of the warnings this
  * library is otherwise built to fail on are off for it: braces left
@@ -54,8 +54,15 @@ typedef unsigned long long uint64_t;
 #include <string.h>
 #endif
 
+/* x0 the low half, x1 the high (sign, exponent, the top of the
+ * mantissa): on a big-endian CPU (s390x, K172) the high half is first in
+ * memory. The initialisers below name the halves for that reason. */
 typedef union {
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    struct { uint64_t x1, x0; };
+#else
     struct { uint64_t x0, x1; };
+#endif
     long double f;
 } u128_t;
 
@@ -71,13 +78,13 @@ typedef union {
 
 static long double f3_zero(int sgn)
 {
-    u128_t x = { 0, (uint64_t)sgn << 63 };
+    u128_t x = { .x0 = 0, .x1 = (uint64_t)sgn << 63 };
     return x.f;
 }
 
 static long double f3_infinity(int sgn)
 {
-    u128_t x = { 0, (uint64_t)sgn << 63 | 0x7fff000000000000 };
+    u128_t x = { .x0 = 0, .x1 = (uint64_t)sgn << 63 | 0x7fff000000000000 };
     return x.f;
 }
 
@@ -85,18 +92,18 @@ static long double f3_NaN(void)
 {
 #if 0
     // ARM's default NaN usually has just the top fraction bit set:
-    u128_t x = {  0, 0x7fff800000000000 };
+    u128_t x = { .x0 = 0, .x1 = 0x7fff800000000000 };
 #else
     // GCC's library sets all fraction bits:
-    u128_t x = { -1, 0x7fffffffffffffff };
+    u128_t x = { .x0 = -1, .x1 = 0x7fffffffffffffff };
 #endif
     return x.f;
 }
 
 static int fp3_convert_NaN(long double *f, int sgn, u128_t *mnt)
 {
-    u128_t x = { mnt->x0,
-                 mnt->x1 | 0x7fff800000000000 | (uint64_t)sgn << 63 };
+    u128_t x = { .x0 = mnt->x0,
+                 .x1 = mnt->x1 | 0x7fff800000000000 | (uint64_t)sgn << 63 };
     *f = x.f;
     return 1;
 #define fp3_convert_NaN(a,b,c) fp3_convert_NaN(a,b,&c)
@@ -408,7 +415,7 @@ long double __divtf3(long double fa, long double fb)
 
 long double __negtf2(long double f)
 {
-    ((u128_t*)&f)->x1 ^= 1UL << 63;
+    ((u128_t*)&f)->x1 ^= 1ULL << 63; /* ULL: a long is 32 bits on RV32 (k175-rv32-2) */
     return f;
 }
 
@@ -719,5 +726,51 @@ int __unordtf2(long double a, long double b)
     int b_nan = (y.x1 >> 48 & 0x7fff) == 0x7fff && ((y.x1 & 0xffffffffffff) | y.x0) != 0;
     return a_nan || b_nan;
 }
+
+
+/* SPARC64 (K173, k173-7): the V9 ABI's quad functions, which clang
+ * calls for long double on a CPU without quad instructions in hardware
+ * (every UltraSPARC: its FPU traps them) instead of the __*tf* names
+ * above - each number by its address, the result through the first
+ * pointer, as Solaris's and glibc's soft-fp have them. Each is the
+ * function above that does the same: a long double here is only copied,
+ * never computed with, or clang would call these very functions. The
+ * comparisons answer true or false; _Qp_cmp says 0 equal, 1 less, 2
+ * greater, 3 unordered (a NaN). */
+#if defined(__sparc__) && defined(__arch64__)
+void _Qp_add(long double *c, const long double *a, const long double *b) { *c = __addtf3(*a, *b); }
+void _Qp_sub(long double *c, const long double *a, const long double *b) { *c = __subtf3(*a, *b); }
+void _Qp_mul(long double *c, const long double *a, const long double *b) { *c = __multf3(*a, *b); }
+void _Qp_div(long double *c, const long double *a, const long double *b) { *c = __divtf3(*a, *b); }
+void _Qp_neg(long double *c, const long double *a) { *c = __negtf2(*a); }
+
+int _Qp_cmp(const long double *a, const long double *b)
+{
+    if (__unordtf2(*a, *b))
+        return 3;
+    if (__eqtf2(*a, *b) == 0)
+        return 0;
+    return __lttf2(*a, *b) < 0 ? 1 : 2;
+}
+int _Qp_feq(const long double *a, const long double *b) { return _Qp_cmp(a, b) == 0; }
+int _Qp_fne(const long double *a, const long double *b) { return _Qp_cmp(a, b) != 0; }
+int _Qp_flt(const long double *a, const long double *b) { return _Qp_cmp(a, b) == 1; }
+int _Qp_fle(const long double *a, const long double *b) { int r = _Qp_cmp(a, b); return r == 0 || r == 1; }
+int _Qp_fgt(const long double *a, const long double *b) { return _Qp_cmp(a, b) == 2; }
+int _Qp_fge(const long double *a, const long double *b) { int r = _Qp_cmp(a, b); return r == 0 || r == 2; }
+
+void _Qp_stoq(long double *c, float a) { *c = __extendsftf2(a); }
+void _Qp_dtoq(long double *c, double a) { *c = __extenddftf2(a); }
+void _Qp_itoq(long double *c, int a) { *c = __floatsitf(a); }
+void _Qp_uitoq(long double *c, unsigned a) { *c = __floatunsitf(a); }
+void _Qp_xtoq(long double *c, long a) { *c = __floatditf(a); }
+void _Qp_uxtoq(long double *c, unsigned long a) { *c = __floatunditf(a); }
+float _Qp_qtos(const long double *a) { return __trunctfsf2(*a); }
+double _Qp_qtod(const long double *a) { return __trunctfdf2(*a); }
+int _Qp_qtoi(const long double *a) { return __fixtfsi(*a); }
+unsigned _Qp_qtoui(const long double *a) { return __fixunstfsi(*a); }
+long _Qp_qtox(const long double *a) { return __fixtfdi(*a); }
+unsigned long _Qp_qtoux(const long double *a) { return __fixunstfdi(*a); }
+#endif
 
 #endif

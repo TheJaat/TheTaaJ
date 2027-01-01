@@ -19,8 +19,17 @@
 //!
 //! The host then reads each with tfstool (the same key for the second).
 //! Exit code 0 if every check held, else the line of the failed one.
-//! The file service has no request for snapshots yet: the volumes are
-//! opened here, as tfscrypt opens its own (the journal's Not done).
+//! The volumes are opened here, as tfscrypt opens its own.
+//!
+//!   snapcheck service
+//!
+//! The same through the file service, on the system disk it serves
+//! (j114-rest-1; "writer" is its channel that may change files): a
+//! snapshot and a clone, each with when it was taken or made; a clone
+//! written in at /.clones/NAME, the live tree untouched, what crosses
+//! between them refused; watches on a directory, a file and /.clones told
+//! what a roll back and a clone made and deleted changed. It leaves
+//! nothing behind.
 
 #![no_std]
 #![no_main]
@@ -31,6 +40,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use taaj::disk::{Disk, Region, Window};
+use taaj::files::{Event, Files, Watch};
 use taaj::println;
 use taaj::sealed::{unwrap, TaajCrypto};
 use taajfs::device::BlockDevice;
@@ -109,6 +119,138 @@ fn after(volume: &mut Volume<impl BlockDevice>, kept: &str) -> Result<(), String
     Ok(())
 }
 
+/// Every event `watch` hears until it is quiet a while.
+fn heard(watch: &Watch) -> Vec<Event> {
+    let mut events = Vec::new();
+    while let Some(event) = watch.next(if events.is_empty() { 300 } else { 50 }) {
+        events.push(event);
+    }
+    events
+}
+
+/// The same, after a quiet first wait: for what should say nothing.
+fn drained(watch: &Watch) -> Vec<Event> {
+    let mut events = Vec::new();
+    while let Some(event) = watch.next(50) {
+        events.push(event);
+    }
+    events
+}
+
+fn text(files: &Files, path: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    files.read(path, |piece| bytes.extend_from_slice(piece)).map_err(|e| alloc::format!("{path}: {}", e.describe()))?;
+    Ok(bytes)
+}
+
+/// `snapcheck service` (j114-rest-1): what it says, or the first thing
+/// that did not hold.
+fn through_the_service() -> Result<(), String> {
+    let services = taaj::services().ok_or("started without its names")?;
+    let files = Files::new(services.lookup("writer").map_err(|_| "no channel that may change files (writer)")?);
+    let e = |step: &'static str| move |error: taaj::files::FileError| alloc::format!("{step}: {}", error.describe());
+    let now = taaj::realtime_ns();
+    files.make_directory("/snapw").map_err(e("mkdir /snapw"))?;
+    files.write("/snapw/a", b"one").map_err(e("/snapw/a"))?;
+    files.write("/snapw/b", b"bee").map_err(e("/snapw/b"))?;
+    files.snapshot_take("/", "svc-before").map_err(e("the snapshot"))?;
+    // When it was taken: by the machine's clock, now.
+    let taken = files.snapshots_timed("/").map_err(e("the snapshots"))?;
+    let Some(&(_, time)) = taken.iter().find(|(name, _)| name == "svc-before") else {
+        return Err(alloc::format!("svc-before is not listed: {taken:?}"));
+    };
+    if time == 0 || time.abs_diff(now) > 3_600_000_000_000 {
+        return Err(alloc::format!("svc-before says it was taken at {time}, the clock {now}"));
+    }
+    // Watches: a directory, a file in it, and /.clones.
+    let dir = files.watch("/snapw").map_err(e("a watch on /snapw"))?;
+    let file = files.watch("/snapw/a").map_err(e("a watch on /snapw/a"))?;
+    let clones = files.watch("/.clones").map_err(e("a watch on /.clones"))?;
+    files.clone_make("/", "svc-before", "svc-trial").map_err(e("the clone"))?;
+    let made = heard(&clones);
+    if made != [Event::Made("svc-trial".into())] {
+        return Err(alloc::format!("/.clones heard {made:?} when the clone was made"));
+    }
+    let cloned = files.clones_timed("/").map_err(e("the clones"))?;
+    if !cloned.iter().any(|(name, time)| name == "svc-trial" && *time > 0 && time.abs_diff(now) < 3_600_000_000_000) {
+        return Err(alloc::format!("svc-trial is not listed with a time: {cloned:?}"));
+    }
+    // Written in, at its path; the live tree untouched.
+    let began = taaj::monotonic_ns();
+    files.write("/.clones/svc-trial/snapw/a", b"in the clone").map_err(e("a write in the clone"))?;
+    let took = taaj::monotonic_ns().saturating_sub(began) / 1_000_000;
+    files.write("/.clones/svc-trial/snapw/c", b"new in the clone").map_err(e("a new file in the clone"))?;
+    files.make_directory("/.clones/svc-trial/snapw/d").map_err(e("a directory in the clone"))?;
+    files.rename("/.clones/svc-trial/snapw/c", "/.clones/svc-trial/snapw/d/c").map_err(e("a rename in the clone"))?;
+    files.remove("/.clones/svc-trial/snapw/b").map_err(e("a remove in the clone"))?;
+    if text(&files, "/.clones/svc-trial/snapw/a")? != b"in the clone" || text(&files, "/.clones/svc-trial/snapw/d/c")? != b"new in the clone" {
+        return Err("the clone does not read as written".into());
+    }
+    if text(&files, "/snapw/a")? != b"one" || text(&files, "/snapw/b")? != b"bee" || files.stat("/snapw/d").is_ok() {
+        return Err("the live tree changed with the clone".into());
+    }
+    let mut root = Vec::new();
+    files.list("/", |name, _, _| root.push(String::from(name))).map_err(e("ls /"))?;
+    if root.iter().any(|name| name == ".clones") {
+        return Err("/.clones is listed in /".into());
+    }
+    let mut in_clones = Vec::new();
+    files.list("/.clones", |name, _, _| in_clones.push(String::from(name))).map_err(e("ls /.clones"))?;
+    if in_clones != ["svc-trial"] {
+        return Err(alloc::format!("/.clones lists {in_clones:?}"));
+    }
+    if files.make_directory("/.clones/sneaky").is_ok() || files.remove("/.clones/svc-trial").is_ok() {
+        return Err("a clone was made or removed by its path".into());
+    }
+    if files.link("/snapw/a", "/.clones/svc-trial/x").is_ok() {
+        return Err("a link from the live tree into the clone was made".into());
+    }
+    let quiet = drained(&dir).len() + drained(&file).len();
+    if quiet != 0 {
+        return Err(alloc::format!("the live tree's watches heard {quiet} events from the clone's writes"));
+    }
+    println!("[snapcheck] service: a clone written in at /.clones/svc-trial, the live tree untouched; the first write took {took} ms");
+    // Changes to the live tree, heard as usual; then the roll back.
+    files.write("/snapw/a", b"two").map_err(e("/snapw/a again"))?;
+    files.remove("/snapw/b").map_err(e("rm /snapw/b"))?;
+    files.write("/snapw/new", b"new").map_err(e("/snapw/new"))?;
+    heard(&dir);
+    heard(&file);
+    files.roll_back("/", "svc-before", Some("svc-kept")).map_err(e("the roll back"))?;
+    let said = heard(&dir);
+    let want = [Event::Removed("new".into()), Event::Changed("a".into()), Event::Made("b".into())];
+    if said != want {
+        return Err(alloc::format!("/snapw heard {said:?} of the roll back, not {want:?}"));
+    }
+    let said = heard(&file);
+    if said != [Event::Changed(String::new())] {
+        return Err(alloc::format!("/snapw/a heard {said:?} of the roll back"));
+    }
+    if text(&files, "/snapw/a")? != b"one" || text(&files, "/snapw/b")? != b"bee" {
+        return Err("the roll back did not bring /snapw back".into());
+    }
+    println!("[snapcheck] service: rolled back; /snapw heard {want:?}, /snapw/a heard [Changed]");
+    // The clone deleted: /.clones hears it, its paths are gone.
+    files.clone_delete("/", "svc-trial").map_err(e("the clone deleted"))?;
+    let said = heard(&clones);
+    if said != [Event::Removed("svc-trial".into())] {
+        return Err(alloc::format!("/.clones heard {said:?} when the clone was deleted"));
+    }
+    if files.stat("/.clones/svc-trial/snapw/a").is_ok() {
+        return Err("the deleted clone's file is still there".into());
+    }
+    // Nothing left behind.
+    drop((dir, file, clones));
+    for name in ["svc-kept", "svc-before"] {
+        files.snapshot_delete("/", name).map_err(e("a snapshot deleted"))?;
+    }
+    for path in ["/snapw/a", "/snapw/b", "/snapw"] {
+        files.remove(path).map_err(e("cleaning up"))?;
+    }
+    println!("[snapcheck] service: /.clones heard the clone made and deleted; svc-before taken at {} s; every check held", time / 1_000_000_000);
+    Ok(())
+}
+
 fn main() -> i64 {
     macro_rules! check {
         ($result:expr, $what:expr) => {
@@ -122,8 +264,12 @@ fn main() -> i64 {
         };
     }
     let arguments = taaj::arguments();
+    if arguments.first().map(String::as_str) == Some("service") {
+        check!(through_the_service(), "through the file service");
+        return 0;
+    }
     let [key_file] = arguments.as_slice() else {
-        println!("usage: snapcheck KEYFILE");
+        println!("usage: snapcheck KEYFILE | snapcheck service");
         return 2;
     };
     let Some(files) = taaj::file_service() else {

@@ -12,7 +12,11 @@
  * FPSR (the flags in bits 0-4).
  *
  * RISC-V has one too: fcsr, the flags in bits 0-4, the rounding mode in
- * bits 5-7, and no traps to mask.
+ * bits 5-7, and no traps to mask; RISC-V 32's is the same (K166).
+ *
+ * K166's CPUs (fenv.h has each register's bits): LoongArch64, s390x,
+ * MIPS64, SPARC64 and ARMv7-A have one register each, PowerPC64 its
+ * FPSCR with a summary bit for "invalid".
  *
  * Nothing traps: every exception stays masked, as at a program's start,
  * so raising one only sets its flag. musl's fenv does the same, and the
@@ -20,7 +24,9 @@
 
 #include <fenv.h>
 
-#if defined(__x86_64__)
+/* i686 (K175): the same registers - SSE2 for float and double, the x87
+ * for long double. */
+#if defined(__x86_64__) || defined(__i386__)
 
 static unsigned int mxcsr(void)
 {
@@ -254,6 +260,235 @@ int fesetenv(const fenv_t *env)
     return 0;
 }
 
+#elif defined(__loongarch64) || defined(__s390x__) || defined(__mips64) || (defined(__sparc__) && defined(__arch64__)) || \
+    defined(__arm__)
+
+/* K166's CPUs with one register for everything - the flags, the
+ * rounding mode and the (masked) traps: read it, change it, write it
+ * back. Each CPU's register and the place of its rounding mode:
+ *   LoongArch64  fcsr0, rounding bits 8-9 (FE_* are in place)
+ *   s390x        the FPC, rounding bits 0-1 (in place)
+ *   MIPS64       FCSR, rounding bits 0-1 (in place); clearing a flag
+ *                clears its cause too (bits 12-17, the flag's << 10)
+ *   SPARC64      the FSR (64 bits), rounding bits 30-31 (FE_* are 0-3,
+ *                shifted here); the accrued flags aexc
+ *   ARMv7-A      FPSCR, rounding bits 22-23 (in place) */
+typedef unsigned long fpreg_t;
+
+#if defined(__loongarch64)
+#define ROUND_SHIFT 0
+#define ROUND_MASK 0x300UL
+#elif defined(__s390x__) || defined(__mips64)
+#define ROUND_SHIFT 0
+#define ROUND_MASK 3UL
+#elif defined(__sparc__)
+#define ROUND_SHIFT 30
+#define ROUND_MASK (3UL << 30)
+#else
+#define ROUND_SHIFT 0
+#define ROUND_MASK 0xc00000UL
+#endif
+
+static fpreg_t get_reg(void)
+{
+    fpreg_t value;
+#if defined(__loongarch64)
+    __asm__ volatile("movfcsr2gr %0, $fcsr0" : "=r"(value));
+#elif defined(__s390x__)
+    unsigned int word;
+    __asm__ volatile("efpc %0" : "=d"(word));
+    value = word;
+#elif defined(__mips64)
+    unsigned int word;
+    __asm__ volatile("cfc1 %0, $31" : "=r"(word));
+    value = word;
+#elif defined(__sparc__)
+    __asm__ volatile("stx %%fsr, %0" : "=m"(value));
+#else
+    unsigned int word;
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(word));
+    value = word;
+#endif
+    return value;
+}
+
+static void set_reg(fpreg_t value)
+{
+#if defined(__loongarch64)
+    __asm__ volatile("movgr2fcsr $fcsr0, %0" : : "r"(value));
+#elif defined(__s390x__)
+    __asm__ volatile("sfpc %0" : : "d"((unsigned int)value));
+#elif defined(__mips64)
+    __asm__ volatile("ctc1 %0, $31" : : "r"((unsigned int)value));
+#elif defined(__sparc__)
+    __asm__ volatile("ldx %0, %%fsr" : : "m"(value));
+#else
+    __asm__ volatile("vmsr fpscr, %0" : : "r"((unsigned int)value));
+#endif
+}
+
+/* The bits clearing `excepts` clears: the flags, and on MIPS their
+ * causes (a cause left set with its trap enabled would trap at the next
+ * ctc1; none is enabled, but a clean FCSR is what fesetenv puts). */
+static fpreg_t clear_bits(int excepts)
+{
+    fpreg_t bits = (fpreg_t)(excepts & FE_ALL_EXCEPT);
+#if defined(__mips64)
+    bits |= bits << 10;
+#endif
+    return bits;
+}
+
+int feclearexcept(int excepts)
+{
+    set_reg(get_reg() & ~clear_bits(excepts));
+    return 0;
+}
+
+int feraiseexcept(int excepts)
+{
+    set_reg(get_reg() | (fpreg_t)(excepts & FE_ALL_EXCEPT));
+    return 0;
+}
+
+int fetestexcept(int excepts)
+{
+    return (int)(get_reg() & (fpreg_t)(excepts & FE_ALL_EXCEPT));
+}
+
+int fegetround(void)
+{
+    return (int)((get_reg() & ROUND_MASK) >> ROUND_SHIFT);
+}
+
+int fesetround(int round)
+{
+    if (round != FE_TONEAREST && round != FE_DOWNWARD && round != FE_UPWARD && round != FE_TOWARDZERO)
+        return -1;
+    set_reg((get_reg() & ~ROUND_MASK) | ((fpreg_t)round << ROUND_SHIFT));
+    return 0;
+}
+
+int fegetenv(fenv_t *env)
+{
+#if defined(__loongarch64) || defined(__mips64)
+    env->__fcsr = (unsigned int)get_reg();
+#elif defined(__s390x__)
+    env->__fpc = (unsigned int)get_reg();
+#elif defined(__sparc__)
+    env->__fsr = get_reg();
+#else
+    env->__fpscr = (unsigned int)get_reg();
+#endif
+    return 0;
+}
+
+int fesetenv(const fenv_t *env)
+{
+    fpreg_t value = 0;
+    if (env != FE_DFL_ENV) {
+#if defined(__loongarch64) || defined(__mips64)
+        value = env->__fcsr;
+#elif defined(__s390x__)
+        value = env->__fpc;
+#elif defined(__sparc__)
+        value = env->__fsr;
+#else
+        value = env->__fpscr;
+#endif
+    }
+#if defined(__sparc__)
+    /* The FSR's version field (bits 17-19) and the condition codes are
+     * not the environment's: keep the register's own. ldx %fsr ignores
+     * the version, but a default environment of 0 should not say so. */
+    else {
+        value = get_reg() & ~((fpreg_t)FE_ALL_EXCEPT | 0x1fUL | ROUND_MASK | (0x1fUL << 23));
+    }
+#endif
+    set_reg(value);
+    return 0;
+}
+
+#elif defined(__powerpc64__)
+
+/* PowerPC64 (K166): the FPSCR, read by mffs and written by mtfsf into
+ * the low word of an FP register. FE_INVALID (VX) is a summary the CPU
+ * computes from the invalid operation's own bits, and mtfsf does not
+ * write it: raising it sets VXSOFT ("by software"), clearing it clears
+ * every one of them, as musl does. */
+#define FPSCR_VXSOFT 0x400U
+#define FPSCR_INVALID_ALL 0x01f80700U
+
+static unsigned int fpscr(void)
+{
+    union {
+        double f;
+        unsigned long long i;
+    } u;
+    __asm__ volatile("mffs %0" : "=d"(u.f));
+    return (unsigned int)u.i;
+}
+
+static void set_fpscr(unsigned int value)
+{
+    union {
+        double f;
+        unsigned long long i;
+    } u;
+    u.i = value;
+    __asm__ volatile("mtfsf 255, %0" : : "d"(u.f));
+}
+
+int feclearexcept(int excepts)
+{
+    unsigned int bits = (unsigned int)(excepts & FE_ALL_EXCEPT);
+    if (bits & FE_INVALID)
+        bits |= FPSCR_INVALID_ALL;
+    set_fpscr(fpscr() & ~bits);
+    return 0;
+}
+
+int feraiseexcept(int excepts)
+{
+    unsigned int bits = (unsigned int)(excepts & FE_ALL_EXCEPT);
+    if (bits & FE_INVALID)
+        bits |= FPSCR_VXSOFT;
+    set_fpscr(fpscr() | bits);
+    return 0;
+}
+
+int fetestexcept(int excepts)
+{
+    return (int)(fpscr() & (unsigned int)(excepts & FE_ALL_EXCEPT));
+}
+
+int fegetround(void)
+{
+    return (int)(fpscr() & 3);
+}
+
+int fesetround(int round)
+{
+    if (round != FE_TONEAREST && round != FE_DOWNWARD && round != FE_UPWARD && round != FE_TOWARDZERO)
+        return -1;
+    set_fpscr((fpscr() & ~3U) | (unsigned int)round);
+    return 0;
+}
+
+int fegetenv(fenv_t *env)
+{
+    env->__fpscr = fpscr();
+    return 0;
+}
+
+int fesetenv(const fenv_t *env)
+{
+    set_fpscr(env == FE_DFL_ENV ? 0 : env->__fpscr);
+    return 0;
+}
+
+#else
+#error "fenv.c: no floating-point environment for this CPU (docs/port-contract.md)"
 #endif
 
 /* The rest is the same on every CPU, built on the above. */

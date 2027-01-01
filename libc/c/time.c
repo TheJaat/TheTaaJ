@@ -6,10 +6,12 @@
  * at boot. localtime and mktime are in the time zone TZ says (J103: the
  * zone's section, below). */
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/timeb.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -17,14 +19,14 @@
  * Gregorian calendar, by Howard Hinnant's method: count in "eras" of
  * 400 years (each exactly 146097 days), and start each year on 1 March,
  * so that February, with its leap day, comes last. */
-static void civil(long days, int *year, int *month, int *day)
+static void civil(long long days, int *year, int *month, int *day)
 {
     days += 719468; /* from 1 March of year 0 */
-    long era = (days >= 0 ? days : days - 146096) / 146097;
-    long of_era = days - era * 146097;                                         /* 0 to 146096 */
-    long year_of_era = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365; /* 0 to 399 */
-    long day_of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100); /* 0 to 365 */
-    long shifted_month = (5 * day_of_year + 2) / 153;                          /* 0 = March */
+    long long era = (days >= 0 ? days : days - 146096) / 146097;
+    long long of_era = days - era * 146097;                                         /* 0 to 146096 */
+    long long year_of_era = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365; /* 0 to 399 */
+    long long day_of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100); /* 0 to 365 */
+    long long shifted_month = (5 * day_of_year + 2) / 153;                          /* 0 = March */
     *day = (int)(day_of_year - (153 * shifted_month + 2) / 5 + 1);
     *month = (int)(shifted_month < 10 ? shifted_month + 3 : shifted_month - 9); /* 1 to 12 */
     *year = (int)(year_of_era + era * 400 + (*month <= 2));
@@ -37,12 +39,20 @@ static int leap(int year)
 
 struct tm *gmtime_r(const time_t *when, struct tm *out)
 {
-    long seconds = *when;
-    long days = seconds / 86400;
-    long rest = seconds % 86400;
+    long long seconds = *when;
+    long long days = seconds / 86400;
+    long long rest = seconds % 86400;
     if (rest < 0) {
         rest += 86400;
         days--;
+    }
+    /* A year whose tm_year (year - 1900) would not fit an int: about
+     * 2^31 years either way of 1970, 365.2425 days each. Kept a little
+     * inside, so civil's int year and the subtraction cannot overflow
+     * (libcgaps-1's review). */
+    if (days > 784350000000L || days < -784350000000L) {
+        errno = EOVERFLOW;
+        return NULL;
     }
     int year, month, day;
     civil(days, &year, &month, &day);
@@ -69,13 +79,13 @@ struct tm *gmtime(const time_t *when)
 /* ---- back from the calendar ---- */
 
 /* Days from 1 January 1970 to the given date: civil() undone. */
-static long days_from_civil(long year, int month, int day)
+static long long days_from_civil(long long year, int month, int day)
 {
     year -= month <= 2;
-    long era = (year >= 0 ? year : year - 399) / 400;
-    long year_of_era = year - era * 400;                                           /* 0 to 399 */
-    long day_of_year = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1; /* 0 to 365 */
-    long day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    long long era = (year >= 0 ? year : year - 399) / 400;
+    long long year_of_era = year - era * 400;                                           /* 0 to 399 */
+    long long day_of_year = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1; /* 0 to 365 */
+    long long day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     return era * 146097 + day_of_era - 719468;
 }
 
@@ -491,15 +501,15 @@ void tzset(void)
 
 /* Local midnight starting the day `rule` names in `year`, as seconds
  * since 1970 counted as if local time were UTC. */
-static long rule_day(const struct rule *rule, long year)
+static long long rule_day(const struct rule *rule, long long year)
 {
-    long first = days_from_civil(year, 1, 1);
+    long long first = days_from_civil(year, 1, 1);
     if (rule->kind == 'J')
         return (first + rule->day - 1 + (leap((int)year) && rule->day >= 60)) * 86400L;
     if (rule->kind == 'D')
         return (first + rule->day) * 86400L;
     static const int month_days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    long start = days_from_civil(year, rule->month, 1);
+    long long start = days_from_civil(year, rule->month, 1);
     int weekday = (int)(((start % 7) + 11) % 7); /* 1 January 1970 a Thursday */
     int day = 1 + (rule->day - weekday + 7) % 7 + 7 * (rule->week - 1);
     int length = month_days[rule->month - 1] + (rule->month == 2 && leap((int)year));
@@ -516,11 +526,11 @@ static int zone_is_dst(const struct zone *zone, time_t when)
     if (!zone->has_dst)
         return 0;
     time_t local = when + zone->std_east;
-    long days = local / 86400 - (local % 86400 < 0);
+    long long days = local / 86400 - (local % 86400 < 0);
     int year, month, day;
     civil(days, &year, &month, &day);
-    long start = rule_day(&zone->start, year) + zone->start.time - zone->std_east;
-    long end = rule_day(&zone->end, year) + zone->end.time - zone->dst_east;
+    long long start = rule_day(&zone->start, year) + zone->start.time - zone->std_east;
+    long long end = rule_day(&zone->end, year) + zone->end.time - zone->dst_east;
     if (start < end)
         return when >= start && when < end;
     /* The southern hemisphere: daylight time across the new year. */
@@ -663,7 +673,8 @@ struct tm *localtime_r(const time_t *when, struct tm *out)
     zone_lookup(*when, &east, &dst);
     zone_give();
     time_t local = *when + east;
-    gmtime_r(&local, out);
+    if (gmtime_r(&local, out) == NULL)
+        return NULL;
     out->tm_isdst = dst;
     return out;
 }
@@ -679,14 +690,14 @@ struct tm *localtime(const time_t *when)
  * may be any number. */
 static long long local_seconds(const struct tm *t)
 {
-    long month = t->tm_mon;
-    long year = t->tm_year + 1900L + month / 12;
+    long long month = t->tm_mon;
+    long long year = t->tm_year + 1900L + month / 12;
     month %= 12;
     if (month < 0) {
         month += 12;
         year--;
     }
-    long days = days_from_civil(year, (int)month + 1, 1) + t->tm_mday - 1;
+    long long days = days_from_civil(year, (int)month + 1, 1) + t->tm_mday - 1;
     return days * 86400LL + t->tm_hour * 3600LL + t->tm_min * 60LL + t->tm_sec;
 }
 
@@ -701,8 +712,23 @@ time_t mktime(struct tm *t)
     time_t when = (time_t)zone_reading(local, t->tm_isdst, &east, &dst, &name);
     zone_give();
     time_t shown = when + east;
-    gmtime_r(&shown, t);
+    struct tm out;
+    if (gmtime_r(&shown, &out) == NULL)
+        return (time_t)-1;
+    *t = out;
     t->tm_isdst = dst;
+    return when;
+}
+
+/* mktime with no zone (not POSIX until 2024, but in every libc): the
+ * same seconds, read as UTC, and the fields put right by gmtime_r. */
+time_t timegm(struct tm *t)
+{
+    time_t when = (time_t)local_seconds(t);
+    struct tm out;
+    if (gmtime_r(&when, &out) == NULL)
+        return (time_t)-1;
+    *t = out;
     return when;
 }
 
@@ -791,6 +817,15 @@ size_t strftime(char *to, size_t size, const char *format, const struct tm *t)
                 break;
             case 'R': snprintf(piece, sizeof piece, "%02d:%02d", t->tm_hour, t->tm_min); break;
             case 'S': snprintf(piece, sizeof piece, "%02d", t->tm_sec); break;
+            /* Seconds since the epoch (a GNU and BSD extension, in POSIX
+             * 2024): the time `t` names as local time, as mktime reads
+             * it - on a copy, `t` being const (netsurf-1: NetSurf's
+             * utils/time.c writes times so). */
+            case 's': {
+                struct tm copy = *t;
+                snprintf(piece, sizeof piece, "%lld", (long long)mktime(&copy));
+                break;
+            }
             case 't': text = "\t"; break;
             case 'T': case 'X': snprintf(piece, sizeof piece, "%02d:%02d:%02d", t->tm_hour, t->tm_min, t->tm_sec); break;
             case 'u': snprintf(piece, sizeof piece, "%d", t->tm_wday == 0 ? 7 : t->tm_wday); break;
@@ -851,6 +886,23 @@ char *asctime(const struct tm *t)
 char *ctime(const time_t *when)
 {
     return asctime(localtime(when));
+}
+
+
+/* ---- ftime (sys/timeb.h) ---- */
+
+/* The time of day to the millisecond, cut (not rounded) from
+ * clock_gettime's nanoseconds, so it never runs ahead of time(). No
+ * zone: glibc's gives 0 and 0 too - localtime is the way to it. */
+int ftime(struct timeb *tp)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    tp->time = now.tv_sec;
+    tp->millitm = (unsigned short)(now.tv_nsec / 1000000);
+    tp->timezone = 0;
+    tp->dstflag = 0;
+    return 0;
 }
 
 

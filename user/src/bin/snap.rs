@@ -3,10 +3,11 @@
 //!
 //! ```text
 //! snap [-v PATH] take NAME                 the live tree kept as the snapshot NAME
-//! snap [-v PATH] list                      the snapshots
+//! snap [-v PATH] list                      the snapshots, each with when it was taken
 //! snap [-v PATH] delete NAME               a snapshot deleted: what only it reached is free
 //! snap [-v PATH] clone SNAPSHOT NAME       a writable clone of a snapshot
-//! snap [-v PATH] clones                    the clones
+//! snap [-v PATH] clones                    the clones, each with when it was made;
+//!                                          a clone's files are at PATH/.clones/NAME
 //! snap [-v PATH] delete-clone NAME         a clone deleted
 //! snap [-v PATH] rollback SNAPSHOT [--keep NAME | --no-keep]
 //!                                          the live tree made the snapshot's again; the
@@ -28,6 +29,7 @@
 
 extern crate alloc;
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use taaj::files::{FileError, Files, Status};
@@ -54,6 +56,33 @@ fn why(error: &FileError) -> &str {
     }
 }
 
+/// When a snapshot was taken or a clone made (j114-rest-1), as `ls -l`
+/// says a time: "taken 2026-12-19 10:00:00 UTC" - or that it is not
+/// known (one from before times were kept, or taken with no clock).
+fn when(nanoseconds: u64, what: &str) -> String {
+    match nanoseconds / 1_000_000_000 {
+        0 => format!("{what} at a time not kept"),
+        seconds => format!("{what} {} UTC", date(seconds)),
+    }
+}
+
+/// `seconds` since 1970 as a UTC date and time, by Howard Hinnant's
+/// days-to-civil reckoning (as ls's).
+fn date(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let second = seconds % 86_400;
+    let z = days + 719_468; // days since 0000-03-01
+    let era = z / 146_097;
+    let of_era = z - era * 146_097;
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let day_of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let m = (5 * day_of_year + 2) / 153; // 0 = March
+    let day = day_of_year - (153 * m + 2) / 5 + 1;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}", second / 3600, second / 60 % 60, second % 60)
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
     let mut words: Vec<&str> = arguments.iter().map(String::as_str).collect();
@@ -78,19 +107,19 @@ fn main() -> i64 {
     };
     let done: Result<(), FileError> = match words[..] {
         ["take", name] => files.snapshot_take(path, name).map(|()| println!("snap: {name} taken")),
-        ["list"] => files.snapshots(path).map(|names| {
-            for name in &names {
-                println!("  {name}");
+        ["list"] => files.snapshots_timed(path).map(|list| {
+            for (name, time) in &list {
+                println!("  {name}  {}", when(*time, "taken"));
             }
-            println!("snap: {} snapshots", names.len());
+            println!("snap: {} snapshots", list.len());
         }),
         ["delete", name] => files.snapshot_delete(path, name).map(|()| println!("snap: {name} deleted")),
         ["clone", snapshot, name] => files.clone_make(path, snapshot, name).map(|()| println!("snap: {name} is a writable clone of {snapshot}")),
-        ["clones"] => files.clones(path).map(|names| {
-            for name in &names {
-                println!("  {name}");
+        ["clones"] => files.clones_timed(path).map(|list| {
+            for (name, time) in &list {
+                println!("  {name}  {}", when(*time, "made"));
             }
-            println!("snap: {} clones", names.len());
+            println!("snap: {} clones", list.len());
         }),
         ["delete-clone", name] => files.clone_delete(path, name).map(|()| println!("snap: the clone {name} deleted")),
         ["rollback", snapshot, ref how @ ..] => {

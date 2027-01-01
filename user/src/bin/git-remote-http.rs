@@ -11,6 +11,8 @@ extern crate alloc;
 mod connect;
 #[path = "common/git_remote.rs"]
 mod git_remote;
+#[path = "common/git_trust.rs"]
+mod git_trust;
 
 taaj::program!(main);
 

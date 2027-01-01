@@ -1,6 +1,6 @@
 # The `block` protocol
 
-*Version 3. Written by `tools/idl` from `idl/block.idl`.*
+*Version 4. Written by `tools/idl` from `idl/block.idl`.*
 
 The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 READ_ONLY, 4 BAD_REQUEST, 5 NO_MEDIUM, 6 UNSUPPORTED) and a payload.
 
@@ -139,9 +139,21 @@ Since version 3 (J117, TRIM): `count` sectors from `first` no longer needed - th
 
 Handles, in order: answer.
 
+## WriteManyFua (request 13)
+
+Since version 4 (j115-commit-2): as WriteMany - the same fields and memory object - but answered only once its sectors are on the medium, not in the disk's cache (the disk's Force Unit Access: what a Flush after the write would give, for this write alone). Says nothing of any other write. Only where Described says the disk takes it - UNSUPPORTED elsewhere; only on the channel that may write. (Request 12, abi::block's FAIL, is a test's, and not described here.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 13 |
+| 1 | first | u64 |
+| 9 | count | u32 |
+
+Handles, in order: answer, memory.
+
 ## Described (a reply)
 
-What Info is answered; since version 2 (K10), how many requests the driver takes at once - 1 for one that answers each before it reads the next; since version 3 (J117), whether it takes Discard (1) or not (0), the sectors a discard is best aligned to and a multiple of (its granularity, at least 1), and the most sectors one Discard may name. A client reading only the first fields still works.
+What Info is answered; since version 2 (K10), how many requests the driver takes at once - 1 for one that answers each before it reads the next; since version 3 (J117), whether it takes Discard (1) or not (0), the sectors a discard is best aligned to and a multiple of (its granularity, at least 1), and the most sectors one Discard may name; since version 4 (j115-commit-2), whether it takes WriteManyFua (1) or not (0). A client reading only the first fields still works: one that wants the later ones checks the answer's length (abi::block::INFO_SIZE_V2, INFO_SIZE_V3, INFO_SIZE), as version 3's servers answer without the last byte.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -152,6 +164,7 @@ What Info is answered; since version 2 (K10), how many requests the driver takes
 | 11 | discard | u8 |
 | 12 | discard_granularity | u32 |
 | 16 | discard_max | u32 |
+| 20 | write_many_fua | u8 |
 
 ## Answer (a reply)
 

@@ -32,7 +32,7 @@ pub mod name;
 mod upcase;
 pub mod volume;
 
-pub use boot::{format, Kind};
+pub use boot::{format, format_as_mkfs_fat, Kind, MKFS_FAT_SECTORS};
 pub use exfat::{ExEntry, ExFat};
 pub use device::{DeviceError, MemDisk, Sectors, SECTOR};
-pub use volume::{Entry, Error, Volume};
+pub use volume::{unix_to_fat, Entry, Error, Volume};

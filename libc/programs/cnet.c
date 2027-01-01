@@ -15,12 +15,17 @@
  *                                    SERVER:PORT if given (set as
  *                                    TAAJ_NAMESERVER), else the one the
  *                                    network named
- *   cnet self                        this machine talking to itself
+ *   cnet self [ADDRESS PORT]         this machine talking to itself
  *                                    (K33, K49, K55): UDP and TCP to
  *                                    127.0.0.1, non-blocking calls,
- *                                    poll, and more sockets than the
- *                                    service had: "cnet: self: N
- *                                    checks, all passed"
+ *                                    poll, more sockets than the
+ *                                    service had, what a socket says
+ *                                    of itself, and accept in a
+ *                                    thread (k264-5), connect without
+ *                                    waiting and one a signal ends
+ *                                    (k203-threads-2; refused by
+ *                                    ADDRESS:PORT if given): "cnet:
+ *                                    self: N checks, all passed"
  *   cnet six PORT                    IPv6 (K36): addresses as text and
  *                                    from getaddrinfo, a connection to
  *                                    [fec0::2]:PORT (QEMU's host, which
@@ -59,11 +64,15 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
+#include <pthread.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 static int usage(void)
@@ -304,8 +313,9 @@ static void streams(void)
 }
 
 /* More than the service had room for (K55): 10 datagram sockets and 16
- * connections at most before. (Within the 32 descriptors a program has
- * here: 24 sockets; 12 connections, each two to the service.) */
+ * connections at most before. (24 sockets; 12 connections, each two to
+ * the service: chosen when a program had 32 descriptors, before
+ * open-max-1.) */
 static void many(void)
 {
     enum { SOCKETS = 24, CONNECTIONS = 12 };
@@ -469,12 +479,548 @@ static int six(int port)
     return 0;
 }
 
-static int self(void)
+/* What a socket says of itself (k264-5): SO_REUSEADDR, SO_RCVBUF and
+ * SO_SNDBUF as set, the address bind named, and 0.0.0.0 - "this machine" - as an address to
+ * connect and send to, as Linux takes it. A server bound to every
+ * address and asked where it is says 0.0.0.0, and its clients connect
+ * there (CPython's tests and socketserver do). */
+static void names(void)
+{
+    int s = socket(AF_INET, SOCK_STREAM, 0), value = -1, on = 1, off = 0;
+    socklen_t size = sizeof value;
+    check(s >= 0 && getsockopt(s, SOL_SOCKET, SO_REUSEADDR, &value, &size) == 0 && value == 0,
+          "SO_REUSEADDR: 0 on a fresh socket");
+    size = sizeof value;
+    check(setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) == 0 &&
+              getsockopt(s, SOL_SOCKET, SO_REUSEADDR, &value, &size) == 0 && value == 1,
+          "SO_REUSEADDR: 1 once set");
+    size = sizeof value;
+    check(setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &off, sizeof off) == 0 &&
+              getsockopt(s, SOL_SOCKET, SO_REUSEADDR, &value, &size) == 0 && value == 0,
+          "SO_REUSEADDR: 0 again once cleared");
+    int small = 4096, big = 65536, receive = 0, send = 0;
+    socklen_t receive_size = sizeof receive, send_size = sizeof send;
+    check(setsockopt(s, SOL_SOCKET, SO_RCVBUF, &small, sizeof small) == 0 &&
+              setsockopt(s, SOL_SOCKET, SO_SNDBUF, &big, sizeof big) == 0 &&
+              getsockopt(s, SOL_SOCKET, SO_RCVBUF, &receive, &receive_size) == 0 &&
+              getsockopt(s, SOL_SOCKET, SO_SNDBUF, &send, &send_size) == 0 && receive >= small && receive < big && send >= big,
+          "SO_RCVBUF and SO_SNDBUF: set, each said back");
+
+    struct sockaddr_in here = loopback(0), named;
+    socklen_t length = sizeof named;
+    check(bind(s, ADDRESS(here), sizeof here) == 0 && getsockname(s, ADDRESS(named), &length) == 0 &&
+              named.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && named.sin_port != 0,
+          "getsockname after bind to port 0: the 127.0.0.1 it named, and the port it was given");
+    errno = 0;
+    check(accept(s, NULL, NULL) == -1 && errno == EINVAL, "accept before listen: EINVAL");
+    length = sizeof named;
+    check(listen(s, 2) == 0 && getsockname(s, ADDRESS(named), &length) == 0 && named.sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
+              named.sin_port != 0,
+          "getsockname of the listener: 127.0.0.1, and its port");
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in mine;
+    length = sizeof mine;
+    check(connect(c, ADDRESS(named), sizeof named) == 0 && getsockname(c, ADDRESS(mine), &length) == 0 &&
+              mine.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && mine.sin_port != 0,
+          "getsockname of a connection to 127.0.0.1: from 127.0.0.1");
+    int a = accept(s, NULL, NULL);
+    close(a);
+    close(c);
+    close(s);
+
+    /* Bound to every address: says 0.0.0.0, and is reached there. */
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in any;
+    memset(&any, 0, sizeof any);
+    any.sin_family = AF_INET;
+    length = sizeof named;
+    check(bind(l, ADDRESS(any), sizeof any) == 0 && listen(l, 2) == 0 && getsockname(l, ADDRESS(named), &length) == 0 &&
+              named.sin_addr.s_addr == htonl(INADDR_ANY) && named.sin_port != 0,
+          "getsockname of a socket bound to every address: 0.0.0.0");
+    int taken = socket(AF_INET, SOCK_STREAM, 0);
+    errno = 0;
+    check(bind(taken, ADDRESS(named), sizeof named) == -1 && errno == EADDRINUSE, "bind to a port taken: EADDRINUSE");
+    close(taken);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    here = loopback(0);
+    check(bind(c, ADDRESS(here), sizeof here) == 0 && connect(c, ADDRESS(named), sizeof named) == 0,
+          "bound to port 0, then connect to 0.0.0.0: this machine");
+    a = accept(l, NULL, NULL);
+    char byte = 0;
+    check(a >= 0 && write(c, "n", 1) == 1 && read(a, &byte, 1) == 1 && byte == 'n', "and a byte across");
+    close(a);
+    close(c);
+    close(l);
+
+    /* A datagram to 0.0.0.0. */
+    int u = socket(AF_INET, SOCK_DGRAM, 0), v = socket(AF_INET, SOCK_DGRAM, 0);
+    here = loopback(0);
+    length = sizeof named;
+    check(bind(u, ADDRESS(here), sizeof here) == 0 && getsockname(u, ADDRESS(named), &length) == 0 &&
+              named.sin_addr.s_addr == htonl(INADDR_LOOPBACK),
+          "a datagram socket on 127.0.0.1 says so");
+    named.sin_addr.s_addr = htonl(INADDR_ANY);
+    char buffer[8];
+    check(sendto(v, "zero", 4, 0, ADDRESS(named), sizeof named) == 4 && recv(u, buffer, sizeof buffer, 0) == 4 &&
+              memcmp(buffer, "zero", 4) == 0,
+          "a datagram to 0.0.0.0 arrives at this machine");
+    close(u);
+    close(v);
+}
+
+/* accept, waiting in a thread (k264-5): the listener asked its name by
+ * another meanwhile - the wait held the socket's lock, and getsockname
+ * waited for it for ever. */
+static void *accept_one(void *listener)
+{
+    return (void *)(long)accept(*(int *)listener, NULL, NULL);
+}
+
+static void accept_in_a_thread(void)
+{
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in here = loopback(0), named;
+    socklen_t length = sizeof named;
+    check(bind(l, ADDRESS(here), sizeof here) == 0 && listen(l, 1) == 0, "a listener for a thread to accept on");
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, accept_one, &l) != 0) {
+        check(0, "a thread to accept");
+        close(l);
+        return;
+    }
+    usleep(100 * 1000); /* the thread waiting in accept by now */
+    check(getsockname(l, ADDRESS(named), &length) == 0 && named.sin_port != 0, "getsockname while a thread waits in accept");
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    check(connect(c, ADDRESS(named), sizeof named) == 0, "connected to it");
+    void *accepted = NULL;
+    pthread_join(thread, &accepted);
+    check((long)accepted >= 0, "and the thread's accept took it");
+    if ((long)accepted >= 0)
+        close((int)(long)accepted);
+    close(c);
+    close(l);
+}
+
+/* A blocking send to a peer that reads nothing, and a SIGALRM (k264-6):
+ * with a handler installed without SA_RESTART it ends - the count of
+ * what went, or -1 with EINTR if nothing could - as POSIX has it; with
+ * SA_RESTART it goes on until all went (a thread reads, later). It went
+ * on for ever either way: CPython's test_sendall_interrupted. */
+static volatile sig_atomic_t alarms;
+
+static void on_alarm(int signal)
+{
+    (void)signal;
+    alarms++;
+}
+
+static void alarm_in(int ms, int flags)
+{
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = on_alarm;
+    action.sa_flags = flags;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGALRM, &action, NULL);
+    struct itimerval timer;
+    memset(&timer, 0, sizeof timer);
+    timer.it_value.tv_usec = ms * 1000;
+    setitimer(ITIMER_REAL, &timer, NULL);
+}
+
+#define SENT_BIG (16 << 20)
+
+struct reader { int fd; long got; };
+
+static void *read_later(void *argument)
+{
+    struct reader *reader = argument;
+    static char buffer[65536];
+    /* The alarm is the sending thread's to take. */
+    sigset_t alarm_only;
+    sigemptyset(&alarm_only);
+    sigaddset(&alarm_only, SIGALRM);
+    pthread_sigmask(SIG_BLOCK, &alarm_only, NULL);
+    usleep(400 * 1000); /* after the alarm, while send waits for room */
+    for (;;) {
+        ssize_t n = read(reader->fd, buffer, sizeof buffer);
+        if (n <= 0)
+            break;
+        reader->got += n;
+    }
+    return NULL;
+}
+
+static void interrupted_send(void)
+{
+    int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in here = loopback(0), named;
+    socklen_t length = sizeof named;
+    int a = -1;
+    if (bind(l, ADDRESS(here), sizeof here) == 0 && listen(l, 1) == 0 && getsockname(l, ADDRESS(named), &length) == 0 &&
+        connect(c, ADDRESS(named), sizeof named) == 0)
+        a = accept(l, NULL, NULL);
+    check(a >= 0, "a connection whose other end reads nothing");
+    char *big = calloc(1, SENT_BIG);
+    if (a < 0 || big == NULL) {
+        free(big);
+        return;
+    }
+    alarms = 0;
+    alarm_in(200, 0);
+    ssize_t n = send(c, big, SENT_BIG, 0);
+    check(alarms == 1 && n > 0 && n < SENT_BIG, "a blocking send, a handler without SA_RESTART: the count of what went");
+    /* Until there is no room at all (Linux grows its buffers a while):
+     * each send cut short, and then one that moved nothing, EINTR. */
+    int shorts = 0;
+    for (int round = 0; round < 16; round++) {
+        alarm_in(200, 0);
+        errno = 0;
+        n = send(c, big, SENT_BIG, 0);
+        if (n <= 0 || n >= SENT_BIG)
+            break;
+        shorts++;
+    }
+    check(alarms == 2 + shorts && n == -1 && errno == EINTR, "and once nothing has room: -1, EINTR");
+    /* With SA_RESTART, on a new connection: the send goes on past the
+     * handler until a reader has made room for all of it. */
+    close(a);
+    close(c);
+    close(l);
+    l = socket(AF_INET, SOCK_STREAM, 0);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    a = -1;
+    here = loopback(0);
+    length = sizeof named;
+    if (bind(l, ADDRESS(here), sizeof here) == 0 && listen(l, 1) == 0 && getsockname(l, ADDRESS(named), &length) == 0 &&
+        connect(c, ADDRESS(named), sizeof named) == 0)
+        a = accept(l, NULL, NULL);
+    pthread_t thread;
+    struct reader reader = { a, 0 };
+    if (a < 0 || pthread_create(&thread, NULL, read_later, &reader) != 0) {
+        check(0, "a second connection, and a thread to read it later");
+    } else {
+        alarms = 0;
+        alarm_in(200, SA_RESTART);
+        n = send(c, big, SENT_BIG, 0);
+        /* Here all of it (the wait goes on, as a pipe's write: eintr-1);
+         * Linux says what went by then, SA_RESTART or not. */
+#ifdef __linux__
+        check(alarms == 1 && n > 0, "a blocking send, a handler with SA_RESTART: it returns once read");
+#else
+        check(alarms == 1 && n == SENT_BIG, "a blocking send, a handler with SA_RESTART: all of it, once read");
+#endif
+        shutdown(c, SHUT_WR);
+        pthread_join(thread, NULL);
+        check(reader.got == n, "and what it said went came");
+    }
+    /* accept, waiting with no lock held (k264-5), ends the same way
+     * (eintr-1): -1, EINTR. */
+    int quiet = socket(AF_INET, SOCK_STREAM, 0);
+    here = loopback(0);
+    alarms = 0;
+    if (bind(quiet, ADDRESS(here), sizeof here) == 0 && listen(quiet, 1) == 0) {
+        alarm_in(200, 0);
+        errno = 0;
+        int none = accept(quiet, NULL, NULL);
+        check(alarms == 1 && none == -1 && errno == EINTR, "accept with nobody coming, a handler without SA_RESTART: -1, EINTR");
+    } else {
+        check(0, "a listener for accept to wait on");
+    }
+    close(quiet);
+    signal(SIGALRM, SIG_DFL);
+    free(big);
+    if (a >= 0)
+        close(a);
+    close(c);
+    close(l);
+}
+
+/* Writing on to a peer that closed its end (asyncio's test_drain_raises,
+ * k264-6): the writes fail before long - EPIPE or ECONNRESET - blocking
+ * or not; they must not be taken for ever. */
+static void peer_gone(int nonblocking, int unread)
+{
+    int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in here = loopback(0), named;
+    socklen_t length = sizeof named;
+    int a = -1;
+    if (bind(l, ADDRESS(here), sizeof here) == 0 && listen(l, 1) == 0 && getsockname(l, ADDRESS(named), &length) == 0 &&
+        connect(c, ADDRESS(named), sizeof named) == 0)
+        a = accept(l, NULL, NULL);
+    check(a >= 0, nonblocking ? "a connection for a non-blocking writer" : "a connection for a writer");
+    if (a < 0) {
+        close(c);
+        close(l);
+        return;
+    }
+    /* Bytes the other end never reads, there as it closes (asyncio's
+     * test: its client wrote before the server's thread closed). */
+    if (unread) {
+        check(send(c, "early\n", 6, MSG_NOSIGNAL) == 6, "bytes sent before the other end closes, never read");
+        usleep(50 * 1000);
+    }
+    close(a);
+    if (nonblocking)
+        fcntl(c, F_SETFL, O_NONBLOCK);
+    int failed = 0, code = 0;
+    for (int round = 0; round < 400 && !failed; round++) {
+        if (send(c, "foo\n", 4, MSG_NOSIGNAL) < 0 && errno != EAGAIN) {
+            failed = 1;
+            code = errno;
+        }
+        usleep(5 * 1000);
+    }
+    char what[128];
+    snprintf(what, sizeof what, "%s to a peer that closed%s: EPIPE or ECONNRESET within 2 s (said %d)",
+             nonblocking ? "non-blocking writes" : "writes", unread ? " with bytes unread" : "", failed ? code : 0);
+    check(failed && (code == EPIPE || code == ECONNRESET), what);
+    close(c);
+    close(l);
+}
+
+/* connect without waiting, and a connect a signal ends (k203-threads-2):
+ * a non-blocking connect says EINPROGRESS, poll says it writable once
+ * made, and SO_ERROR says 0 - or, to a port nobody listens on, why not
+ * (ECONNREFUSED), once: `refused`, another machine's closed port if
+ * given (tcp-test.sh's host: a refusal from this machine itself is a
+ * segment answered "no such connection", which that test counts on
+ * being 0), else 127.0.0.1:9007. Connections to a listener nobody accepts from
+ * are made until its queue is full; the next one's SYN is not answered,
+ * so it stays being made: connect on it again says EALREADY, and a
+ * blocking connect then waits - a handler without SA_RESTART ends it
+ * with EINTR, and the connection goes on being made: once one is
+ * accepted, both are made. CPython's socket and asyncio connects. */
+#define PENDING_MOST 64
+
+static int writable_within(int fd, int ms)
+{
+    struct pollfd out = { fd, POLLOUT, 0 };
+    return poll(&out, 1, ms) == 1 && (out.revents & POLLOUT);
+}
+
+static int socket_error(int fd)
+{
+    int error = -1;
+    socklen_t size = sizeof error;
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0)
+        return -1;
+    return error;
+}
+
+static long now_ms(void)
+{
+    struct timespec at;
+    clock_gettime(CLOCK_MONOTONIC, &at);
+    return at.tv_sec * 1000L + at.tv_nsec / 1000000;
+}
+
+struct writer { int fd; volatile int started; ssize_t wrote; int error; };
+
+static void *write_waiting(void *argument)
+{
+    struct writer *writer = argument;
+    writer->started = 1;
+    errno = 0;
+    writer->wrote = write(writer->fd, "w", 1);
+    writer->error = writer->wrote == 1 ? 0 : errno;
+    return NULL;
+}
+
+struct poller { int fd; short revents; };
+
+static void *poll_waiting(void *argument)
+{
+    struct poller *poller = argument;
+    struct pollfd out = { poller->fd, POLLOUT, 0 };
+    if (poll(&out, 1, 20000) == 1)
+        poller->revents = out.revents;
+    return NULL;
+}
+
+/* Connects given up before they are made - a listener whose queue is
+ * full answers no SYN - each closed at once, more of them than the
+ * machine has places for connections: each place given back when its
+ * program lets go (k203-threads-2's review: kept until the SYN's tries
+ * were over, 31 s - the next connects found no place, ENOBUFS). */
+#define ABANDONED 400
+
+static void abandoned_connects(const struct sockaddr_in *named)
+{
+    int started = 0, refused = 0;
+    for (int i = 0; i < ABANDONED; i++) {
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        fcntl(c, F_SETFL, O_NONBLOCK);
+        errno = 0;
+        if (connect(c, (const struct sockaddr *)named, sizeof *named) == -1 && errno == EINPROGRESS)
+            started++;
+        else
+            refused++;
+        close(c);
+    }
+    if (refused)
+        printf("cnet: abandoned connects: %d of %d not started (errno %d)\n", refused, ABANDONED, errno);
+    check(started == ABANDONED, "connects given up before made, more than there are places: each started");
+    /* A non-blocking connect is answered later (SO_ERROR): whether the
+     * places were given back is what the next connect finds - made, not
+     * ENOBUFS. */
+    int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in here = loopback(0), other;
+    socklen_t length = sizeof other;
+    int made = 0;
+    if (bind(l, ADDRESS(here), sizeof here) == 0 && listen(l, 4) == 0 && getsockname(l, ADDRESS(other), &length) == 0) {
+        fcntl(c, F_SETFL, O_NONBLOCK);
+        errno = 0;
+        int r = connect(c, ADDRESS(other), sizeof other);
+        made = r == 0 || (errno == EINPROGRESS && writable_within(c, 10000) && socket_error(c) == 0);
+    }
+    check(made, "and a connect after them is made: their places were given back");
+    close(c);
+    close(l);
+}
+
+static void unfinished_connects(const struct sockaddr_in *refused)
+{
+    /* Refused: why, from SO_ERROR, once. */
+    int nobody = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in closed = *refused;
+    fcntl(nobody, F_SETFL, O_NONBLOCK);
+    errno = 0;
+    int r = connect(nobody, ADDRESS(closed), sizeof closed);
+    if (r == -1 && errno == EINPROGRESS) {
+        check(writable_within(nobody, 5000), "a non-blocking connect to a port nobody has: EINPROGRESS, then poll says it");
+        check(socket_error(nobody) == ECONNREFUSED, "SO_ERROR: ECONNREFUSED");
+        check(socket_error(nobody) == 0, "and then 0: said once");
+    } else {
+        check(r == -1 && errno == ECONNREFUSED, "a non-blocking connect to a port nobody has: refused");
+    }
+    close(nobody);
+
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in here = loopback(0), named;
+    socklen_t length = sizeof named;
+    if (bind(l, ADDRESS(here), sizeof here) != 0 || listen(l, 1) != 0 || getsockname(l, ADDRESS(named), &length) != 0) {
+        check(0, "a listener for connects to wait on");
+        close(l);
+        return;
+    }
+    int made[PENDING_MOST], count = 0, pending = -1, started = 1;
+    for (int i = 0; i < PENDING_MOST && pending < 0; i++) {
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        fcntl(c, F_SETFL, O_NONBLOCK);
+        errno = 0;
+        if (connect(c, ADDRESS(named), sizeof named) == 0) {
+            made[count++] = c;
+            continue;
+        }
+        started &= errno == EINPROGRESS;
+        if (writable_within(c, 500) && socket_error(c) == 0)
+            made[count++] = c;
+        else
+            pending = c;
+    }
+    check(started && count > 0 && pending >= 0, "non-blocking connects: EINPROGRESS, writable and SO_ERROR 0 once made - until nobody takes more");
+    if (pending < 0) {
+        for (int i = 0; i < count; i++)
+            close(made[i]);
+        close(l);
+        return;
+    }
+    errno = 0;
+    check(connect(pending, ADDRESS(named), sizeof named) == -1 && errno == EALREADY, "connect again while it is being made: EALREADY");
+    check(socket_error(pending) == 0, "SO_ERROR while it is being made: 0");
+
+    int blocking = socket(AF_INET, SOCK_STREAM, 0);
+    alarms = 0;
+    alarm_in(300, 0);
+    errno = 0;
+    r = connect(blocking, ADDRESS(named), sizeof named);
+    check(alarms == 1 && r == -1 && errno == EINTR, "a blocking connect, a handler without SA_RESTART: -1, EINTR");
+    signal(SIGALRM, SIG_DFL);
+    /* Asked again, it is still being made: EALREADY, as Linux says -
+     * not a second wait (k203-threads-2's review). */
+    errno = 0;
+    check(connect(blocking, ADDRESS(named), sizeof named) == -1 && errno == EALREADY, "the interrupted blocking connect asked again: EALREADY");
+
+    /* Room: both go on to be made. */
+    int taken[3] = {-1, -1, -1};
+    taken[0] = accept(l, NULL, NULL);
+    check(taken[0] >= 0, "one connection taken: room for another");
+    check(writable_within(pending, 10000) && socket_error(pending) == 0, "the connection being made is made: writable, SO_ERROR 0");
+    errno = 0;
+    r = connect(pending, ADDRESS(named), sizeof named);
+    check(r == 0 || errno == EISCONN, "and connect again says so");
+    check(write(pending, "x", 1) == 1, "and takes bytes");
+    taken[1] = accept(l, NULL, NULL);
+    check(taken[1] >= 0, "another taken");
+    check(writable_within(blocking, 10000) && socket_error(blocking) == 0, "the interrupted connect went on: made");
+
+    /* The queue full again (the two made took the room): a blocking
+     * socket whose connection is being made - started without waiting,
+     * then made blocking, so that its SYN's tries begin now - and a
+     * write on it waits for the connection, without the socket's lock:
+     * another thread's look at the socket is answered meanwhile
+     * (k203-threads-2's review: it waited behind the write, up to the
+     * connect's 31 s); a third thread polls it, waiting on the answer
+     * the write and the look settle (its handle kept open while anyone
+     * may wait on it). */
+    int third = socket(AF_INET, SOCK_STREAM, 0);
+    fcntl(third, F_SETFL, O_NONBLOCK);
+    errno = 0;
+    int connecting = connect(third, ADDRESS(named), sizeof named) == -1 && errno == EINPROGRESS;
+    fcntl(third, F_SETFL, 0);
+    struct writer writer = { third, 0, -2, 0 };
+    struct poller poller = { third, 0 };
+    pthread_t writing, polling;
+    int threads = connecting && pthread_create(&writing, NULL, write_waiting, &writer) == 0;
+    threads = threads && pthread_create(&polling, NULL, poll_waiting, &poller) == 0;
+    /* The writer in its write (it has begun; a write that does not
+     * wait is done at once). */
+    for (int waited = 0; threads && !writer.started && waited < 5000; waited += 10)
+        usleep(10 * 1000);
+    usleep(300 * 1000);
+    long before = now_ms();
+    struct sockaddr_in peer;
+    socklen_t peer_length = sizeof peer;
+    errno = 0;
+    int looked = getpeername(third, ADDRESS(peer), &peer_length);
+    check(threads && writer.started && looked == -1 && errno == ENOTCONN && now_ms() - before < 2000 && writer.wrote == -2, "while a write waits for the connection: another thread's look answered at once, not made yet");
+    taken[2] = accept(l, NULL, NULL);
+    if (threads) {
+        pthread_join(writing, NULL);
+        pthread_join(polling, NULL);
+    }
+    check(threads && writer.wrote == 1 && writer.error == 0, "the waiting write went once it was made");
+    check(threads && (poller.revents & POLLOUT) && !(poller.revents & (POLLERR | POLLNVAL)), "and the poll waiting on it said writable");
+    /* The queue full again: connects given up there. Last, so that the
+     * waits above are not the longer for it (a SYN asked again backs
+     * off). */
+    abandoned_connects(&named);
+    for (int i = 0; i < 3; i++)
+        if (taken[i] >= 0)
+            close(taken[i]);
+    for (int i = 0; i < count; i++)
+        close(made[i]);
+    close(pending);
+    close(blocking);
+    close(third);
+    close(l);
+}
+
+static int self(const struct sockaddr_in *refused)
 {
     datagrams();
     pieces();
     streams();
     many();
+    names();
+    accept_in_a_thread();
+    interrupted_send();
+    peer_gone(0, 0);
+    peer_gone(1, 0);
+    peer_gone(0, 1);
+    peer_gone(1, 1);
+    unfinished_connects(refused);
     if (failures) {
         printf("cnet: self: %d of %d checks failed\n", failures, checks);
         return 1;
@@ -616,8 +1162,33 @@ static int loop_by_name(const char *name)
 
 int main(int argc, char **argv)
 {
-    if (argc == 2 && strcmp(argv[1], "self") == 0)
-        return self();
+    /* The interrupted sends alone, ten times over (a lost wake-up is
+     * not there every time). */
+    if (argc == 2 && strcmp(argv[1], "sends") == 0) {
+        for (int n = 0; n < 10; n++) {
+            interrupted_send();
+            printf("cnet: sends %d: %d checks, %d failed\n", n, checks, failures);
+        }
+        return failures != 0;
+    }
+    /* The writes to a peer that closed alone, each said as it ends. */
+    if (argc == 2 && strcmp(argv[1], "gone") == 0) {
+        for (int n = 0; n < 4; n++) {
+            peer_gone(n & 1, n >> 1);
+            printf("cnet: gone %d: %d checks, %d failed\n", n, checks, failures);
+        }
+        return failures != 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "self") == 0) {
+        struct sockaddr_in refused = loopback(9007);
+        return self(&refused);
+    }
+    if (argc == 4 && strcmp(argv[1], "self") == 0) {
+        struct sockaddr_in refused = loopback(atoi(argv[3]));
+        if (inet_pton(AF_INET, argv[2], &refused.sin_addr) != 1)
+            return usage();
+        return self(&refused);
+    }
     if (argc == 3 && strcmp(argv[1], "six") == 0)
         return six(atoi(argv[2]));
     if (argc == 5 && strcmp(argv[1], "addrs") == 0)

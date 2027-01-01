@@ -46,9 +46,8 @@ impl Source for Kernel {
     }
 
     fn processes(&mut self) -> Vec<ProcessEntry> {
-        // As many as process_list gives in one call (32); a machine with
-        // more shows its first 32.
-        let mut entries = [ProcessEntry::default(); 32];
+        // As many as process_list gives in one call (PROCESS_LIST_MAX).
+        let mut entries = alloc::vec![ProcessEntry::default(); taaj::PROCESS_LIST_MAX];
         match taaj::process_list(self.0, &mut entries) {
             Ok(total) => entries[..total.min(entries.len())].to_vec(),
             Err(_) => Vec::new(),

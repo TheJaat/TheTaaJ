@@ -21,10 +21,17 @@
  *                       set blocked in every thread, as POSIX asks)
  *   alarm, pause        (unistd.h)
  *
- * A call that waits - for input, a child, a lock - and is interrupted
- * by a handler goes on waiting afterwards (POSIX's SA_RESTART, always);
- * only nanosleep, pause and sigsuspend return EINTR. The mask is the
- * process's, not each thread's. The numbers are Linux's. */
+ * A call that waits - read and write of a pipe, a socket or the
+ * keyboard, waitpid, accept, recv, sem_wait, a lock - and is interrupted
+ * by a handler on its thread fails with EINTR (a write or a read that
+ * moved bytes says how many), unless the handler was installed with
+ * SA_RESTART: then it goes on waiting. signal() installs with
+ * SA_RESTART, as glibc's does; siginterrupt changes it. poll, select,
+ * nanosleep, sem_timedwait, sigtimedwait, pause and sigsuspend fail
+ * with EINTR whatever SA_RESTART says. A signal ignored, or one whose
+ * default does nothing (SIGCHLD, SIGWINCH, SIGURG, SIGCONT), never
+ * interrupts. pthread_cond_wait is never interrupted (eintr-1). Each
+ * thread has its own mask. The numbers are Linux's. */
 
 #ifndef _SIGNAL_H
 #define _SIGNAL_H
@@ -67,7 +74,14 @@ extern "C" {
 #define SIGIO 29
 #define SIGPWR 30
 #define SIGSYS 31
-#define NSIG 32
+/* The real-time signals (sigqueue-1): Linux's numbers from 34, as glibc
+ * and musl give SIGRTMIN, to 63 - not Linux's 64: a sigset_t is 64 bits,
+ * bit 0 none. Each one sent is queued and delivered on its own, the
+ * lowest number first, with its sigqueue value; a standard signal sent
+ * again while pending is one. Their default ends the program. */
+#define SIGRTMIN 34
+#define SIGRTMAX 63
+#define NSIG 64
 #define _NSIG NSIG
 
 typedef int sig_atomic_t;
@@ -77,12 +91,27 @@ typedef void (*sighandler_t)(int);
 #define SIG_IGN ((sighandler_t)1)
 #define SIG_ERR ((sighandler_t)-1)
 
-/* A set of signals: bit n for signal n. */
+/* A set of signals: bit n for signal n - 64 bits, for signals 1 to 63,
+ * on every machine (unsigned long long on i686, K175). */
+#if __SIZEOF_LONG__ == 4
+typedef unsigned long long sigset_t;
+#else
 typedef unsigned long sigset_t;
+#endif
 
-/* What sigaction's handler with SA_SIGINFO is told, and what waitid
- * fills in: for a child, its number (si_pid), how it ended (si_code: a
- * CLD_ value) and its exit code or signal (si_status). */
+/* A value sent with a signal (sigqueue), or given to a timer's. */
+union sigval {
+    int sival_int;
+    void *sival_ptr;
+};
+
+/* What sigaction's handler with SA_SIGINFO is told, sigwaitinfo too,
+ * and what waitid fills in: who sent the signal (si_pid, si_uid - the
+ * kernel says, for one from another program) and how (si_code: SI_USER
+ * for kill, SI_QUEUE for sigqueue with its si_value, SI_TKILL for
+ * pthread_kill and raise, SI_KERNEL for the kernel's own); for SIGCHLD,
+ * the child's number, how it ended or changed (a CLD_ value) and its
+ * exit code or signal (si_status). */
 typedef struct {
     int si_signo;
     int si_errno;
@@ -91,7 +120,18 @@ typedef struct {
     void *si_addr;
     uid_t si_uid;
     int si_status;
+    union sigval si_value;
 } siginfo_t;
+
+#define si_int si_value.sival_int
+#define si_ptr si_value.sival_ptr
+
+/* si_code: who sent it. Linux's numbers. */
+#define SI_USER 0
+#define SI_KERNEL 0x80
+#define SI_QUEUE (-1)
+#define SI_TIMER (-2)
+#define SI_TKILL (-6)
 
 /* si_code for SIGCHLD and waitid: the child exited, or a signal ended
  * it (CLD_DUMPED is never said: nothing is dumped); and, for waitid
@@ -117,8 +157,9 @@ typedef struct {
 #define SS_DISABLE 2
 #define MINSIGSTKSZ 4096
 /* Room for a handler that does I/O: one message is up to 16 KiB (K63),
- * and a write or a printf in a handler keeps one on the stack, with the
- * kernel's frame on top. */
+ * and a printf in a handler keeps one on the stack, with the kernel's
+ * frame on top. (read and write do not: on a short stack they use a
+ * small message, or one from the heap - signal-safe-1.) */
 #define SIGSTKSZ 65536
 
 int sigaltstack(const stack_t *stack, stack_t *old);
@@ -147,8 +188,17 @@ struct sigaction {
 
 sighandler_t signal(int signal, sighandler_t handler);
 int sigaction(int signal, const struct sigaction *action, struct sigaction *old);
+int siginterrupt(int signal, int flag);
 int raise(int signal);
 int kill(pid_t process, int signal);
+/* `signal` to every program of the process group `group` (k45-tty-1): a
+ * group of this program's children, started by posix_spawn with
+ * POSIX_SPAWN_SETPGROUP - kill(-group, signal). ESRCH for any other. */
+int killpg(pid_t group, int signal);
+/* `signal` to `process` (this one, or a child) with `value`: its handler
+ * is told SI_QUEUE and the value. EAGAIN when a real-time signal has
+ * too many waiting there already. */
+int sigqueue(pid_t process, int signal, const union sigval value);
 
 int sigemptyset(sigset_t *set);
 int sigfillset(sigset_t *set);
@@ -175,10 +225,6 @@ int sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *ti
 #define SIGEV_SIGNAL 0
 #define SIGEV_NONE   1
 #define SIGEV_THREAD 2
-union sigval {
-    int sival_int;
-    void *sival_ptr;
-};
 struct sigevent {
     union sigval sigev_value;
     int sigev_signo;

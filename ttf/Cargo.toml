@@ -5,6 +5,12 @@ edition = "2021"
 description = "TrueType fonts: tables read, outlines followed, glyphs rasterised with exact coverage - with no machine in it (K117)"
 publish = false
 
+[features]
+# The C names (k235-fonts-1): text for C programs, libc's
+# include/taaj/font.h - measured and drawn with the same glyphs, kept in
+# a cache of bounded size (src/c.rs).
+c = []
+
 [dependencies]
 script = { path = "../script" }
 

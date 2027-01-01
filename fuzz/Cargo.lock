@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "aac"
+version = "0.1.0"
+
+[[package]]
 name = "abi"
 version = "0.1.0"
 
@@ -11,10 +15,26 @@ name = "acpi"
 version = "0.1.0"
 
 [[package]]
+name = "ahci"
+version = "0.1.0"
+
+[[package]]
+name = "aml"
+version = "0.1.0"
+
+[[package]]
 name = "bluetooth"
 version = "0.1.0"
 dependencies = [
+ "crypto",
  "hid",
+]
+
+[[package]]
+name = "bochs"
+version = "0.1.0"
+dependencies = [
+ "edid",
 ]
 
 [[package]]
@@ -33,7 +53,30 @@ name = "crypto"
 version = "0.1.0"
 
 [[package]]
+name = "devices"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "ahci",
+ "aml",
+ "bochs",
+ "e1000",
+ "edid",
+ "hda",
+ "hid",
+ "nvme",
+ "rtl8168",
+ "sdhci",
+ "usb",
+ "virtio",
+]
+
+[[package]]
 name = "e1000"
+version = "0.1.0"
+
+[[package]]
+name = "edid"
 version = "0.1.0"
 
 [[package]]
@@ -52,6 +95,7 @@ dependencies = [
  "ext4",
  "fat",
  "ntfs",
+ "ring",
  "taajfs",
 ]
 
@@ -63,24 +107,45 @@ version = "0.1.0"
 name = "fuzz"
 version = "0.1.0"
 dependencies = [
+ "aac",
+ "abi",
  "acpi",
+ "aml",
  "bluetooth",
+ "console",
  "crypto",
+ "devices",
+ "edid",
+ "fat",
  "fileserver",
  "flac",
  "hid",
  "image",
+ "input",
  "kernel64",
+ "midi",
  "mp3",
  "net",
  "opus",
  "pattern",
+ "pkg",
+ "protocols",
  "ssh",
+ "swapkeep",
  "taajfs",
+ "tls",
+ "tpm2",
+ "ttf",
  "usb",
+ "virtio",
  "vorbis",
  "wav",
+ "wifi",
 ]
+
+[[package]]
+name = "hda"
+version = "0.1.0"
 
 [[package]]
 name = "heap"
@@ -102,6 +167,19 @@ name = "image"
 version = "0.1.0"
 
 [[package]]
+name = "imedict"
+version = "0.1.0"
+
+[[package]]
+name = "input"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "imedict",
+ "script",
+]
+
+[[package]]
 name = "kernel64"
 version = "0.1.0"
 dependencies = [
@@ -109,8 +187,13 @@ dependencies = [
  "console",
  "e1000",
  "heap",
+ "rtl8168",
  "virtio",
 ]
+
+[[package]]
+name = "midi"
+version = "0.1.0"
 
 [[package]]
 name = "mp3"
@@ -129,6 +212,10 @@ name = "ntfs"
 version = "0.1.0"
 
 [[package]]
+name = "nvme"
+version = "0.1.0"
+
+[[package]]
 name = "opus"
 version = "0.1.0"
 
@@ -140,7 +227,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "pkg"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
+name = "protocols"
+version = "0.1.0"
+
+[[package]]
+name = "ring"
+version = "0.1.0"
+
+[[package]]
+name = "rtl8168"
+version = "0.1.0"
+
+[[package]]
 name = "script"
+version = "0.1.0"
+
+[[package]]
+name = "sdhci"
 version = "0.1.0"
 
 [[package]]
@@ -151,8 +261,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "swapkeep"
+version = "0.1.0"
+
+[[package]]
 name = "taajfs"
 version = "0.1.0"
+
+[[package]]
+name = "tls"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
+name = "tpm2"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
+name = "ttf"
+version = "0.1.0"
+dependencies = [
+ "script",
+]
 
 [[package]]
 name = "usb"
@@ -169,3 +304,11 @@ version = "0.1.0"
 [[package]]
 name = "wav"
 version = "0.1.0"
+
+[[package]]
+name = "wifi"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "tls",
+]

@@ -3,3 +3,11 @@
 # system with the system's handle, as top does.
 uses windows
 uses system
+# Its Sound page (settings-sound-1, K237): the audio service, to show and
+# set the whole sound's volume; and the machine's settings, to keep it
+# across boots (taaj::audio::keep_volume writes audio.volume) - as the
+# shell's `volume` has them. Started by name (the display's launchers, the
+# shell), settings gets only these names: without them the page always
+# said "there is no sound card" and nothing was kept.
+uses audio
+uses settings from settings.change

@@ -1,7 +1,8 @@
 //! mode - the screen's modes (K217): `mode` lists them, the current
 //! first; `mode 800x600` sets one. Asked of the display driver that
-//! serves "screen.mode" (on QEMU's standard VGA, `bochs`); the display
-//! and the terminal then start again on the new screen.
+//! serves "screen.mode" (on QEMU's standard VGA, `bochs`; on Intel's
+//! built-in graphics, `igfx`, k217-kms-1); the display and the terminal
+//! then start again on the new screen.
 
 #![no_std]
 #![no_main]
@@ -26,7 +27,9 @@ fn main() -> i64 {
         eprintln!("mode: the display driver did not take the request");
         return 1;
     }
-    let mut reply = [0u8; 192];
+    // As big as the driver's answer can be (its `Text`): with the
+    // monitor's modes the list is over 192 bytes (edid-1).
+    let mut reply = [0u8; 512];
     match taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + 500) {
         Ok((n, _)) => {
             let text = core::str::from_utf8(&reply[..n]).unwrap_or("?");

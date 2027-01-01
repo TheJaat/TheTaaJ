@@ -34,6 +34,16 @@ fn round(request: Request, out: &mut [u8]) {
         Request::HibernateUser(m) => m.encode(out),
         Request::WaitUser(m) => m.encode(out),
         Request::VolumeKey(m) => m.encode(out),
+        Request::WrapVolume(m) => m.encode(out),
+        Request::UnwrapVolume(m) => m.encode(out),
+        Request::Join(m) => m.encode(out),
+        Request::Fresh(m) => m.encode(out),
+        Request::SignMemory(m) => m.encode(out),
+        Request::TpmNext(m) => m.encode(out),
+        Request::KernelUp(m) => m.encode(out),
+        Request::KernelBack(m) => m.encode(out),
+        Request::TpmForgetNext(m) => m.encode(out),
+        Request::KernelSettle(m) => m.encode(out),
     }
     .expect("fits");
     assert_eq!(Request::decode(&out[..n]), Some(request), "{request:?}");
@@ -83,6 +93,20 @@ fn every_keyring_request_reads_back_as_itself() {
         Request::HibernateUser(HibernateUser { salt: &[7; 16], user: 1001 }),
         Request::WaitUser(WaitUser { user: 1001 }),
         Request::VolumeKey(VolumeKey { user: 1001, volume: b"sixteen byte id!" }),
+        Request::WrapVolume(WrapVolume { volume: b"sixteen byte id!", master: &[9; 32] }),
+        Request::UnwrapVolume(UnwrapVolume { volume: b"sixteen byte id!", wrapped: &[9; 72] }),
+        Request::Join(Join { user: 1001 }),
+        Request::Fresh(Fresh { h: &[3; 32] }),
+        Request::Fresh(Fresh { h: &[4; 64] }),
+        Request::SignMemory(SignMemory { length: 12 << 20 }),
+        // j102-reseal-1: a kernel's SHA-256.
+        Request::TpmNext(TpmNext { kernel: &[0x9C; 32] }),
+        // j102-kernel-1: a slot, and its file's SHA-256.
+        Request::KernelUp(KernelUp { slot: b'b', kernel: &[0x9D; 32] }),
+        Request::KernelBack(KernelBack { slot: b'a', kernel: &[0x9E; 32] }),
+        Request::TpmForgetNext(TpmForgetNext),
+        // j102-kernel-1, second review: as KernelUp.
+        Request::KernelSettle(KernelSettle { slot: b'a', kernel: &[0x9F; 32] }),
     ] {
         round(request, &mut out);
     }
@@ -97,7 +121,23 @@ fn every_keyring_request_reads_back_as_itself() {
     // Version 3 (users-4): Session gives the answer and the ring's channel.
     assert_eq!((Session::OP, Rewrap::OP, Retire::OP, Session::HANDLES, Rewrap::HANDLES, Retire::HANDLES), (25, 26, 27, 2, 1, 1));
     // Version 4 (k182-3): the system ring's copy sealed to the TPM.
-    assert_eq!(VERSION, 5);
+    // Version 10 (bt-keyring-1): keyring.bluetooth, no request new.
+    // Version 11 (j102-reseal-1): keyring.kernels and TpmNext.
+    // Version 12 (k218-wifi-1): keyring.wifi, no request new.
+    // Version 13 (j102-kernel-1): KernelUp, KernelBack, TpmForgetNext
+    // and KernelSettle, and status 14 NOT_YET.
+    // Version 14 (ecdsa-keyd-1): kind 5, sign-p256; no request new.
+    // Version 15 (k218-eap-2): keyring.wifi's wifi.eap.* keys P-256 too,
+    // signing a TLS 1.3 client CertificateVerify's content alone; no
+    // request new.
+    assert_eq!(VERSION, 15);
+    assert_eq!((TpmNext::OP, TpmNext::HANDLES), (39, 1));
+    assert_eq!((KernelUp::OP, KernelBack::OP, TpmForgetNext::OP), (40, 41, 42));
+    assert_eq!((KernelUp::HANDLES, KernelBack::HANDLES, TpmForgetNext::HANDLES), (1, 1, 1));
+    assert_eq!(Request::decode(&[42]), Some(Request::TpmForgetNext(TpmForgetNext)));
+    assert_eq!(TpmForgetNext::decode(&[42, 0]), None);
+    // The second review's KernelSettle, in version 13 too.
+    assert_eq!((KernelSettle::OP, KernelSettle::HANDLES), (43, 1));
     assert_eq!((TpmSeal::OP, TpmForget::OP, TpmUnlock::OP, TpmSeal::HANDLES, TpmForget::HANDLES, TpmUnlock::HANDLES), (28, 29, 30, 1, 1, 1));
     assert_eq!(Request::decode(&[30]), Some(Request::TpmUnlock(TpmUnlock)));
     assert_eq!(TpmSeal::decode(&[28, 0]), None);
@@ -106,6 +146,14 @@ fn every_keyring_request_reads_back_as_itself() {
     assert_eq!(WaitUser::decode(&[32, 1, 0, 0]), None, "a user number is 4 bytes");
     // Version 5 (k184-2): a user's volume key.
     assert_eq!((VolumeKey::OP, VolumeKey::HANDLES), (33, 1));
+    // Version 6 (k184-rest-2): a keyd-volume slot wrapped and opened.
+    assert_eq!((WrapVolume::OP, UnwrapVolume::OP, WrapVolume::HANDLES, UnwrapVolume::HANDLES), (34, 35, 1, 1));
+    // Version 7 (logind-2): Join gives the answer and the ring's channel.
+    assert_eq!((Join::OP, Join::HANDLES), (36, 2));
+    // Version 8 (keyhost-1): Fresh, the answer alone.
+    assert_eq!((Fresh::OP, Fresh::HANDLES), (37, 1));
+    // Version 9 (kernel-keyring-1): SignMemory, the answer and the memory.
+    assert_eq!((SignMemory::OP, SignMemory::HANDLES), (38, 2));
     // A name that is not UTF-8, and additional data longer than its byte says.
     assert_eq!(Open::decode(&[3, 0xff]), None);
     assert_eq!(Seal::decode(&[16, 5, 1, 2]), None);

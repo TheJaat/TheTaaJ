@@ -1,0 +1,21 @@
+# Read by every cargo run in this tree (cargo looks for .cargo/config.toml
+# from where it runs up to the top), before each crate's own.
+#
+# The host's builds of crates with crypto's audited C (`--features
+# audited`: crypto's, tls's, ssh's, pkg's and keyring's tests; tfstool,
+# pkgtool): where its libtaaj_audited.a for the host is,
+# build/crypto-c/host - made by the Makefile before each of them
+# (tools/crypto-c.sh), or by `make crypto-c-host` before running their
+# tests by hand. crypto/build.rs compiled it until buildrs-1; there is no
+# build script any more because cargo hashes the builder's name into a
+# build script's crate and from there into every crate that uses it (the
+# buildrs-1 journal entry).
+#
+# Relative to where cargo runs rustc for crypto: crypto/ itself, as crypto
+# is outside the workspace of every host build (each crate of this tree but
+# kernel64, user and libc is its own workspace: ../Cargo.toml). A crate
+# that does not use the archive is given a search path that is not there,
+# which rustc passes over. Not read when RUSTFLAGS is set: a build that
+# sets it with the audited C says the place itself.
+[target.'cfg(target_os = "linux")']
+rustflags = ["-L", "native=../build/crypto-c/host"]

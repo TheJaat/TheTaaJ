@@ -12,6 +12,7 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "pkg",
+ "protocols",
 ]
 
 [[package]]
@@ -20,6 +21,10 @@ version = "0.1.0"
 dependencies = [
  "crypto",
 ]
+
+[[package]]
+name = "protocols"
+version = "0.1.0"
 
 [[package]]
 name = "taajfs"

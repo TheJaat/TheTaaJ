@@ -72,6 +72,12 @@ pub trait Device {
     fn discard(&mut self, _first: u64, _count: u32) -> u8 {
         block::UNSUPPORTED
     }
+    /// Whether it takes WRITE_MANY_FUA (j115-commit-2), said in INFO's
+    /// answer. Only a queued driver can (`Queued::fua`); `serve` answers
+    /// it UNSUPPORTED.
+    fn fua(&self) -> bool {
+        false
+    }
     /// K80, as `Queued::direct`: the device's handle, for a client's
     /// memory to be mapped for it instead of copied through the data
     /// buffer. None (the default): always copied.
@@ -84,6 +90,18 @@ pub trait Device {
     /// disk already. None if this transfer cannot be done so (nothing
     /// done): it is then copied through the data buffer.
     fn transfer_at(&mut self, _write: bool, _sector: u64, _count: u32, _at: u64) -> Option<u8> {
+        None
+    }
+    /// K80 for a driver whose controller is another program's
+    /// (usbstorage: usb has it): the transfer straight on the client's
+    /// memory object, which the driver lends on to that program for it
+    /// (usb-dma-1). Checked against the disk already, and `lent` holds
+    /// the transfer. The driver may send `lent` away; it leaves in it
+    /// the handle it holds afterwards - the same object, perhaps under
+    /// another number - or 0 if it is gone, and then answers Some: no
+    /// copy can be made of memory not held. None (the default; nothing
+    /// done, `lent` unchanged): copied through the data buffer.
+    fn transfer_lent(&mut self, _write: bool, _sector: u64, _count: u32, _lent: &mut Handle) -> Option<u8> {
         None
     }
 }
@@ -128,39 +146,20 @@ fn transfer(device: &mut impl Device, write: bool, sector: u64, count: u32) -> u
 /// take (a paged one, WrongType): mapped, copied and unmapped, as
 /// before. BAD_REQUEST if neither works (the handle lacks READ, say).
 fn copy_from_lent(lent: Handle, into: &mut [u8]) -> Result<(), u8> {
-    match crate::memory_read(lent, 0, into) {
-        Ok(()) => return Ok(()),
-        Err(Error::WrongType) => {}
-        Err(_) => return Err(block::BAD_REQUEST),
-    }
-    let theirs = crate::memory_map(lent, false).map_err(|_| block::BAD_REQUEST)?;
-    // SAFETY: `theirs` maps the whole object, at least `into.len()` bytes
-    // (the caller checked its size), until the unmap below. The client
-    // may change the bytes meanwhile; then it writes its own garbage.
-    unsafe { theirs.copy_to_nonoverlapping(into.as_mut_ptr(), into.len()) };
-    let _ = crate::memory_unmap(theirs);
-    Ok(())
+    crate::memory_read_or_map(lent, 0, into).map_err(|_| block::BAD_REQUEST)
 }
 
 /// `from` copied into the start of the client's memory object `lent` (a
 /// read's data): by MEMORY_WRITE, else mapped writable, as
 /// `copy_from_lent`. BAD_REQUEST if the handle lacks WRITE.
 fn copy_to_lent(lent: Handle, from: &[u8]) -> Result<(), u8> {
-    match crate::memory_write(lent, 0, from) {
-        Ok(()) => return Ok(()),
-        Err(Error::WrongType) => {}
-        Err(_) => return Err(block::BAD_REQUEST),
-    }
-    let theirs = crate::memory_map(lent, true).map_err(|_| block::BAD_REQUEST)?;
-    // SAFETY: as in `copy_from_lent`, the other way.
-    unsafe { theirs.copy_from_nonoverlapping(from.as_ptr(), from.len()) };
-    let _ = crate::memory_unmap(theirs);
-    Ok(())
+    crate::memory_write_or_map(lent, 0, from).map_err(|_| block::BAD_REQUEST)
 }
 
 /// READ_MANY or WRITE_MANY: `count` sectors between the disk and the
-/// client's memory object `lent`. Returns a block status.
-fn transfer_many(device: &mut impl Device, write: bool, sector: u64, count: u32, lent: Handle) -> u8 {
+/// client's memory object `lent`. Returns a block status. `lent` may be
+/// renumbered, or 0 if it is gone (`Device::transfer_lent`).
+fn transfer_many(device: &mut impl Device, write: bool, sector: u64, count: u32, lent: &mut Handle) -> u8 {
     if count == 0 || count > block::SECTORS_MAX {
         return block::BAD_REQUEST;
     }
@@ -168,16 +167,17 @@ fn transfer_many(device: &mut impl Device, write: bool, sector: u64, count: u32,
     // Is it a memory object, and big enough? Asked before mapping:
     // copying past the end of a smaller one would be a fault - in this
     // process, the driver.
-    if !crate::memory_size(lent).is_ok_and(|size| size >= length as u64) {
+    if !crate::memory_size(*lent).is_ok_and(|size| size >= length as u64) {
         return block::BAD_REQUEST;
     }
-    // Straight on the client's memory (K80), if the device can: checked
-    // against the disk first, as `transfer` does before the copy.
+    // Checked against the disk first, as `transfer` does before the copy:
+    // the direct ways below are told only of requests it would take.
+    if let Some(status) = refused(device.sectors(), device.read_only(), write, sector, count) {
+        return status;
+    }
+    // Straight on the client's memory (K80), if the device can.
     if device.direct().is_some() {
-        if let Some(status) = refused(device.sectors(), device.read_only(), write, sector, count) {
-            return status;
-        }
-        match map_direct(device.direct(), write, lent) {
+        match map_direct(device.direct(), write, *lent) {
             Some(Ok((mapping, at))) => {
                 let status = device.transfer_at(write, sector, count, at);
                 // Done: the device reaches the client's pages no more
@@ -195,7 +195,15 @@ fn transfer_many(device: &mut impl Device, write: bool, sector: u64, count: u32,
             None => {}
         }
     }
+    // Or lent on to the program with the controller (usb-dma-1).
+    if let Some(status) = device.transfer_lent(write, sector, count, lent) {
+        if status == block::OK {
+            direct_works();
+        }
+        return status;
+    }
     // Copied through the device's buffer (memrw-1: no mapping).
+    let lent = *lent;
     if write {
         if let Err(status) = copy_from_lent(lent, device.data(length)) {
             return status;
@@ -217,14 +225,20 @@ fn transfer_many(device: &mut impl Device, write: bool, sector: u64, count: u32,
 
 /// Answers one request; returns the reply's length in `reply`. `lent`
 /// is the memory object that came with it, if one did.
-fn answer(device: &mut impl Device, request: &[u8], reply: &mut [u8], may_write: bool, lent: Option<Handle>) -> usize {
+fn answer(device: &mut impl Device, request: &[u8], reply: &mut [u8], may_write: bool, lent: Option<&mut Handle>) -> usize {
     if !device.present() {
         reply[0] = block::NO_MEDIUM;
         return 1;
     }
     let op = request.first().copied();
-    if matches!(op, Some(block::WRITE | block::WRITE_MANY | block::FLUSH | block::SHUT_DOWN | block::DISCARD)) && !may_write {
+    if matches!(op, Some(block::WRITE | block::WRITE_MANY | block::WRITE_MANY_FUA | block::FLUSH | block::SHUT_DOWN | block::DISCARD)) && !may_write {
         reply[0] = block::READ_ONLY;
+        return 1;
+    }
+    // j115-commit-2: a driver served one request at a time (`serve`) has
+    // no FUA (INFO says so); a queued one takes it in `serve_queued`.
+    if op == Some(block::WRITE_MANY_FUA) {
+        reply[0] = block::UNSUPPORTED;
         return 1;
     }
     if let (Some(op @ (block::READ_MANY | block::WRITE_MANY)), Some(lent)) = (op, lent) {
@@ -256,6 +270,8 @@ fn answer(device: &mut impl Device, request: &[u8], reply: &mut [u8], may_write:
             reply[11] = u8::from(limits.is_some());
             reply[12..16].copy_from_slice(&granularity.max(1).to_le_bytes());
             reply[16..20].copy_from_slice(&most.to_le_bytes());
+            // j115-commit-2: whether it takes WRITE_MANY_FUA.
+            reply[20] = u8::from(device.fua());
             (block::OK, block::INFO_SIZE)
         }
         (Some(block::READ), Some(sector)) if request.len() == block::REQUEST_SIZE => {
@@ -296,7 +312,7 @@ static FAIL_TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether this request is to fail now, as the FAIL test asked.
 fn failing(op: Option<u8>) -> bool {
-    if matches!(op, Some(block::WRITE | block::WRITE_MANY)) && FAIL_IN.load(Ordering::Relaxed) != 0 && FAIL_IN.fetch_sub(1, Ordering::Relaxed) == 1 {
+    if matches!(op, Some(block::WRITE | block::WRITE_MANY | block::WRITE_MANY_FUA)) && FAIL_IN.load(Ordering::Relaxed) != 0 && FAIL_IN.fetch_sub(1, Ordering::Relaxed) == 1 {
         FAILS_UNTIL.store(crate::ticks() + FAIL_TICKS.load(Ordering::Relaxed), Ordering::Relaxed);
     }
     let until = FAILS_UNTIL.load(Ordering::Relaxed);
@@ -307,13 +323,13 @@ fn failing(op: Option<u8>) -> bool {
 /// CRASH_AT). Counts it: to be asked of every request, once.
 fn crash_due(request: &[u8]) -> bool {
     let op = request.first().copied();
-    if !matches!(op, Some(block::WRITE | block::WRITE_MANY)) || request.len() < 9 {
+    if !matches!(op, Some(block::WRITE | block::WRITE_MANY | block::WRITE_MANY_FUA)) || request.len() < 9 {
         return false;
     }
     // Where it writes: a WRITE one sector, a WRITE_MANY its count.
     let first = u64::from_le_bytes(request[1..9].try_into().unwrap_or([0; 8]));
     let sectors = match (op, request.get(9..13)) {
-        (Some(block::WRITE_MANY), Some(count)) => u64::from(u32::from_le_bytes(count.try_into().unwrap_or([0; 4]))),
+        (Some(block::WRITE_MANY | block::WRITE_MANY_FUA), Some(count)) => u64::from(u32::from_le_bytes(count.try_into().unwrap_or([0; 4]))),
         _ => 1,
     };
     let at = CRASH_AT.load(Ordering::Relaxed);
@@ -329,12 +345,12 @@ fn crash_due(request: &[u8]) -> bool {
 /// (its reply channel closes).
 fn die_mid_write(device: &mut impl Device, name: &str, request: &[u8], lent: Option<Handle>) -> ! {
     let op = request.first().copied();
-    if let (Some(block::WRITE_MANY), Some(lent), true) = (op, lent, request.len() == block::MANY_REQUEST_SIZE) {
+    if let (Some(block::WRITE_MANY | block::WRITE_MANY_FUA), Some(lent), true) = (op, lent, request.len() == block::MANY_REQUEST_SIZE) {
         let sector = u64::from_le_bytes(request[1..9].try_into().unwrap_or([0; 8]));
         let count = u32::from_le_bytes(request[9..13].try_into().unwrap_or([0; 4]));
         let written = count / 2;
         if written > 0 {
-            let _ = transfer_many(device, true, sector, written, lent);
+            let _ = transfer_many(device, true, sector, written, &mut { lent });
         }
         println!("[{name}] dying mid-write, as asked: {written} of {count} sectors from sector {sector} written");
     } else {
@@ -351,7 +367,7 @@ fn die_mid_write(device: &mut impl Device, name: &str, request: &[u8], lent: Opt
 /// Answers one request, start to finish - everything but the queued
 /// transfers of `serve_queued`. Returns the answer's length in `reply`,
 /// and how many ticks to stall for after sending it (STALL).
-fn answer_other(device: &mut impl Device, name: &str, request: &[u8], reply: &mut [u8], may_write: bool, lent: Option<Handle>) -> (usize, u64) {
+fn answer_other(device: &mut impl Device, name: &str, request: &[u8], reply: &mut [u8], may_write: bool, lent: Option<&mut Handle>) -> (usize, u64) {
     let n = request.len();
     // The test of a driver that has stopped: answered first.
     let mut stall = 0;
@@ -395,7 +411,7 @@ fn answer_other(device: &mut impl Device, name: &str, request: &[u8], reply: &mu
         (1, 0)
     } else {
         if crash_due(request) {
-            die_mid_write(device, name, request, lent);
+            die_mid_write(device, name, request, lent.as_deref().copied());
         }
         (answer(device, request, reply, may_write, lent), 0)
     }
@@ -417,16 +433,22 @@ pub enum Served {
 /// it waits on the channel with everything else, and calls this when
 /// the channel has something.
 pub fn serve_one(device: &mut impl Device, name: &str, requests: Handle, may_write: bool) -> Served {
+    serve_request(device, name, requests, may_write).0
+}
+
+/// `serve_one`, and what it was: the request's op (None for none) and
+/// the answer's status byte - for `Shut`.
+fn serve_request(device: &mut impl Device, name: &str, requests: Handle, may_write: bool) -> (Served, Option<u8>, u8) {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut reply = [0u8; abi::MESSAGE_MAX as usize];
     // As in fs: room for any message, so none can get stuck.
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let (n, count) = match crate::receive(requests, &mut message, &mut handles) {
         Ok(received) => received,
-        Err(Error::PeerClosed) => return Served::Closed,
+        Err(Error::PeerClosed) => return (Served::Closed, None, 0),
         Err(error) => {
             println!("[{name}] cannot receive: {error:?}");
-            return Served::Failed;
+            return (Served::Failed, None, 0);
         }
     };
     // The reply channel, and for the "many" requests the client's
@@ -435,20 +457,59 @@ pub fn serve_one(device: &mut impl Device, name: &str, requests: Handle, may_wri
         for &handle in &handles[..count] {
             let _ = crate::close(handle);
         }
-        return Served::Answered;
+        return (Served::Answered, None, 0);
     }
-    let lent = (count == 2).then_some(handles[1]);
-    let (length, stall) = answer_other(device, name, &message[..n], &mut reply, may_write, lent);
+    // The client's memory, as the driver holds it after the request:
+    // perhaps under another number (`Device::transfer_lent`), 0 if gone.
+    let mut lent = (count == 2).then_some(handles[1]);
+    let (length, stall) = answer_other(device, name, &message[..n], &mut reply, may_write, lent.as_mut());
     let _ = crate::send(handles[0], &reply[..length], &[]);
-    for &handle in &handles[..count] {
-        let _ = crate::close(handle);
+    let _ = crate::close(handles[0]);
+    if let Some(lent) = lent.filter(|&lent| lent != 0) {
+        let _ = crate::close(lent);
     }
     if stall > 0 {
         println!("[{name}] asked to stall: answering nothing for {stall} ticks");
         crate::sleep(stall);
         println!("[{name}] answering again");
     }
-    Served::Answered
+    (Served::Answered, message[..n].first().copied(), reply[0])
+}
+
+/// Whether the disk is as SHUT_DOWN left it (k16-1): told to shut down,
+/// it said yes, and nothing has reached it since. Then SIGTERM's end
+/// does not shut it down again - which would wake it first: NVMe's
+/// controller reset and AHCI's disk spun up, only to be stopped again.
+/// Every op that reaches the disk wakes it: reads too (NVMe's `awake`).
+#[derive(Default)]
+struct Shut(bool);
+
+impl Shut {
+    fn note(&mut self, op: Option<u8>, status: u8) {
+        match op {
+            Some(block::SHUT_DOWN) => self.0 = status == block::OK,
+            Some(block::READ | block::WRITE | block::READ_MANY | block::WRITE_MANY | block::WRITE_MANY_FUA | block::FLUSH | block::DISCARD) => self.0 = false,
+            _ => {}
+        }
+    }
+}
+
+/// SIGTERM's end (k16-1, `crate::stop`), with nothing in flight: the
+/// disk shut down - its cache onto the medium, the device told - unless
+/// it already is (`Shut`). 0, or 6 if the disk said it could not.
+fn stopped(name: &str, shut: &Shut, shut_down: impl FnOnce() -> u8) -> i64 {
+    if shut.0 {
+        println!("[{name}] stopping (SIGTERM): the disk was shut down already, nothing since");
+        return 0;
+    }
+    let status = shut_down();
+    if status == block::OK {
+        println!("[{name}] stopping (SIGTERM): the disk is shut down");
+        0
+    } else {
+        println!("[{name}] stopping (SIGTERM): shutting the disk down failed (status {status})");
+        6
+    }
 }
 
 /// Serves `device` until both channels have no clients left (0), or a
@@ -456,7 +517,15 @@ pub fn serve_one(device: &mut impl Device, name: &str, requests: Handle, may_wri
 pub fn serve(device: &mut impl Device, name: &str, writers: Handle, readers: Handle) -> i64 {
     let channels = [writers, readers];
     let mut open = [true, true];
+    // SIGTERM finishes and ends (k16-1): between requests here, so with
+    // nothing in flight.
+    crate::stop::catch();
+    crate::stop::serve_here();
+    let mut shut = Shut::default();
     loop {
+        if crate::stop::asked() {
+            return stopped(name, &shut, || device.shut_down());
+        }
         // Whichever channel has a request - both, in turn, if both do.
         let live: [Handle; 2] = match open {
             [true, true] => channels,
@@ -464,13 +533,16 @@ pub fn serve(device: &mut impl Device, name: &str, writers: Handle, readers: Han
             [false, true] => [readers; 2],
             [false, false] => return 0,
         };
-        let which = match crate::object_wait(&live) {
-            Ok(n) => n,
+        let which = match crate::stop::wait(&live) {
+            Ok(crate::stop::Waited::Ready(n)) => n,
+            Ok(_) => continue, // SIGTERM: seen at the top
             Err(_) => return 6,
         };
         let requests = live[which];
         let may_write = requests == writers;
-        match serve_one(device, name, requests, may_write) {
+        let (served, op, status) = serve_request(device, name, requests, may_write);
+        shut.note(op, status);
+        match served {
             Served::Answered => {}
             Served::Closed => open[usize::from(!may_write)] = false, // no clients left on it
             Served::Failed => return 6,
@@ -537,6 +609,21 @@ pub trait Queued {
     fn start_at(&mut self, _slot: usize, _write: bool, _sector: u64, _count: u32, _at: u64) -> Option<u8> {
         None
     }
+    /// Whether it takes WRITE_MANY_FUA (j115-commit-2): a write the disk
+    /// answers only once it is on the medium (NVMe's FUA bit). False
+    /// (the default): every WRITE_MANY_FUA is answered UNSUPPORTED.
+    fn fua(&self) -> bool {
+        false
+    }
+    /// As `start` for a write, with Force Unit Access: `finished` says
+    /// OK only once the sectors are on the medium. Asked only if `fua`.
+    fn start_fua(&mut self, _slot: usize, _sector: u64, _count: u32) -> u8 {
+        block::UNSUPPORTED
+    }
+    /// As `start_at` for a write, with Force Unit Access.
+    fn start_fua_at(&mut self, _slot: usize, _sector: u64, _count: u32, _at: u64) -> Option<u8> {
+        None
+    }
     /// What to wait on for `finished` to have news: its interrupt. None:
     /// the driver is polled.
     fn interrupt(&self) -> Option<Handle>;
@@ -547,6 +634,20 @@ pub trait Queued {
     }
     /// After its interrupt came, before `finished` is asked.
     fn interrupt_seen(&mut self) {}
+    /// device-idle-2: the channel init sent the driver's description on,
+    /// if run-time messages may come on it (an `options` message: a power
+    /// profile's disk choices). None (the default): not listened to.
+    /// Waited on only with nothing in flight - what it asks is done
+    /// with commands of the driver's own (NVMe's SET FEATURES, SATA's
+    /// DIPM), which `start` must not overlap.
+    fn control(&self) -> Option<Handle> {
+        None
+    }
+    /// A message that came on `control`, with nothing in flight.
+    fn control_message(&mut self, _message: &[u8]) {}
+    /// With nothing in flight, before the wait: for a change another
+    /// thread took in (ahci's other disks, device-idle-2).
+    fn idle(&mut self) {}
     /// As `Device::flush` and `shut_down`. Called only with nothing in
     /// flight.
     fn flush(&mut self) -> u8;
@@ -619,6 +720,9 @@ impl<Q: Queued> Device for OneAtATime<'_, Q> {
     }
     fn discard(&mut self, first: u64, count: u32) -> u8 {
         self.0.discard(first, count)
+    }
+    fn fua(&self) -> bool {
+        self.0.fua()
     }
 }
 
@@ -735,12 +839,13 @@ fn direct_works() {
 /// object `lent` (K80): its answer, or None to copy it through the slot
 /// instead - no IOMMU, a handle the kernel will not map, or a transfer
 /// the driver cannot do so. `lent` was checked to hold the transfer.
-fn begin_direct(device: &mut impl Queued, slot: usize, write: bool, sector: u64, count: u32, lent: Handle) -> Option<Result<Answer, u8>> {
+fn begin_direct(device: &mut impl Queued, slot: usize, write: bool, fua: bool, sector: u64, count: u32, lent: Handle) -> Option<Result<Answer, u8>> {
     let (mapping, at) = match map_direct(device.direct(), write, lent)? {
         Ok(mapped) => mapped,
         Err(status) => return Some(Err(status)),
     };
-    match device.start_at(slot, write, sector, count, at) {
+    let started = if fua { device.start_fua_at(slot, sector, count, at) } else { device.start_at(slot, write, sector, count, at) };
+    match started {
         None => {
             let _ = crate::close(mapping);
             None
@@ -770,12 +875,17 @@ fn begin(
     let (write, count, many) = match (op, request.len(), lent) {
         (block::READ, block::REQUEST_SIZE, _) => (false, 1, false),
         (block::WRITE, n, _) if n == block::REQUEST_SIZE + block::SECTOR => (true, 1, false),
-        (block::READ_MANY | block::WRITE_MANY, block::MANY_REQUEST_SIZE, Some(_)) => {
+        (block::READ_MANY | block::WRITE_MANY | block::WRITE_MANY_FUA, block::MANY_REQUEST_SIZE, Some(_)) => {
             let count = request.get(9..13).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
-            (op == block::WRITE_MANY, count.unwrap_or(0), true)
+            (op != block::READ_MANY, count.unwrap_or(0), true)
         }
         _ => return Err(block::BAD_REQUEST),
     };
+    // j115-commit-2: Force Unit Access, where the driver takes it.
+    let fua = op == block::WRITE_MANY_FUA;
+    if fua && !device.fua() {
+        return Err(block::UNSUPPORTED);
+    }
     let sector = sector.ok_or(block::BAD_REQUEST)?;
     if let Some(status) = refused(device.sectors(), device.read_only(), write, sector, count) {
         return Err(status);
@@ -788,7 +898,7 @@ fn begin(
         if !crate::memory_size(lent).is_ok_and(|size| size >= length as u64) {
             return Err(block::BAD_REQUEST);
         }
-        if let Some(started) = begin_direct(device, slot, write, sector, count, lent) {
+        if let Some(started) = begin_direct(device, slot, write, fua, sector, count, lent) {
             return started;
         }
         if write {
@@ -805,7 +915,8 @@ fn begin(
     } else {
         Answer::Sector
     };
-    match device.start(slot, write, sector, count) {
+    let started = if fua { device.start_fua(slot, sector, count) } else { device.start(slot, write, sector, count) };
+    match started {
         block::OK => Ok(answer),
         status => Err(status),
     }
@@ -824,17 +935,35 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
     let mut barrier: Option<(u8, Handle)> = None;
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    // SIGTERM (k16-1, `crate::stop`): no request taken after it; what is
+    // in flight finished and answered (a command the disk never finishes
+    // is failed after the driver's limit, as always); a FLUSH or
+    // SHUT_DOWN waiting for them answered; then the disk shut down, and
+    // the driver ends. A request still in the channel was never answered,
+    // so no write a client was told is done is lost. init's grace, then
+    // SIGKILL, bounds it all.
+    crate::stop::catch();
+    crate::stop::serve_here();
+    let mut shut = Shut::default();
+    let mut stopping = false;
+    // device-idle-2: init's channel, until it closes or fails.
+    let mut control = device.control();
     loop {
         while let Some((slot, status)) = device.finished() {
             if let Some(flight) = slots.get_mut(slot).and_then(Option::take) {
                 finish(device, slot, flight, status);
             }
         }
+        stopping |= crate::stop::asked();
         let busy = slots.iter().filter(|s| s.is_some()).count();
         if busy == 0 {
             if let Some((op, reply)) = barrier.take() {
                 let status = if op == block::FLUSH { device.flush() } else { device.shut_down() };
+                shut.note(Some(op), status);
                 send_answer(reply, None, &[status]);
+            }
+            if stopping {
+                return stopped(name, &shut, || device.shut_down());
             }
             if open == [false, false] {
                 return 0;
@@ -845,7 +974,7 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
         // something is in flight.
         let mut waiting = [0u64; 3 + MORE_INTERRUPTS_MAX];
         let mut count = 0;
-        if barrier.is_none() && busy < depth {
+        if barrier.is_none() && busy < depth && !stopping {
             for (n, &channel) in [writers, readers].iter().enumerate() {
                 if open[n] {
                     waiting[count] = channel;
@@ -853,6 +982,21 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
                 }
             }
         }
+        // device-idle-2: init's run-time messages, with nothing in
+        // flight only (`Queued::control`) - a disk kept busy hears them
+        // at its next pause. `idle` for every disk, listening or not:
+        // ahci's other disks have no channel and take a change there.
+        if busy == 0 && barrier.is_none() {
+            device.idle();
+        }
+        let control_at = match control {
+            Some(channel) if busy == 0 && barrier.is_none() => {
+                waiting[count] = channel;
+                count += 1;
+                Some(count - 1)
+            }
+            _ => None,
+        };
         let interrupt = if busy > 0 { device.interrupt() } else { None };
         let lines_from = count;
         if let Some(line) = interrupt {
@@ -879,19 +1023,54 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
                 crate::yield_now();
                 continue;
             }
-            (_, Some(deadline)) => match crate::object_wait_until(&waiting[..count], deadline) {
+            // Stopping, with commands in flight (a deadline is then set):
+            // only the disk's lines and the deadline are waited for, by a
+            // wait that restarts if interrupted. `stop::wait_until` would
+            // answer Stop at once every time round - the loop then spun
+            // at full speed until the last command ended, and never took
+            // its interrupt lines (the review of k16-1). The restarting
+            // wait also takes up the THREAD_INTERRUPT the TERM may have
+            // left latched.
+            (_, Some(deadline)) if stopping => match crate::object_wait_until(&waiting[..count], deadline) {
                 Ok(Some(n)) => n,
                 Ok(None) => continue,
                 Err(_) => return 6,
             },
-            (_, None) => match crate::object_wait(&waiting[..count]) {
-                Ok(n) => n,
+            // SIGTERM ends the wait (`crate::stop`): seen at the top.
+            (_, Some(deadline)) => match crate::stop::wait_until(&waiting[..count], deadline) {
+                Ok(crate::stop::Waited::Ready(n)) => n,
+                Ok(_) => continue,
+                Err(_) => return 6,
+            },
+            (_, None) => match crate::stop::wait(&waiting[..count]) {
+                Ok(crate::stop::Waited::Ready(n)) => n,
+                Ok(_) => continue,
                 Err(_) => return 6,
             },
         };
         if interrupt.is_some() && which >= lines_from {
             let _ = crate::interrupt_wait(waiting[which]); // pending: returns at once
             device.interrupt_seen();
+            continue;
+        }
+        if Some(which) == control_at {
+            let channel = waiting[which];
+            match crate::receive(channel, &mut message, &mut handles) {
+                Ok((n, received)) => {
+                    // None are expected: any that come are not kept.
+                    for &handle in &handles[..received] {
+                        let _ = crate::close(handle);
+                    }
+                    device.control_message(&message[..n]);
+                }
+                // Init gone, or the channel unusable: the disk is served
+                // all the same, with what it has.
+                Err(Error::PeerClosed) => control = None,
+                Err(error) => {
+                    println!("[{name}] init's channel: {error:?} - no more run-time options");
+                    control = None;
+                }
+            }
             continue;
         }
 
@@ -918,7 +1097,7 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
         let lent = (received == 2).then_some(handles[1]);
         let request = &message[..n];
         let op = request.first().copied();
-        let writes = matches!(op, Some(block::WRITE | block::WRITE_MANY | block::FLUSH | block::SHUT_DOWN | block::DISCARD));
+        let writes = matches!(op, Some(block::WRITE | block::WRITE_MANY | block::WRITE_MANY_FUA | block::FLUSH | block::SHUT_DOWN | block::DISCARD));
         if writes && !may_write {
             send_answer(reply, lent, &[block::READ_ONLY]);
             continue;
@@ -927,8 +1106,12 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
             send_answer(reply, lent, &[block::IO_ERROR]);
             continue;
         }
+        // Anything but SHUT_DOWN that reaches the disk wakes it (`Shut`).
+        if op != Some(block::SHUT_DOWN) {
+            shut.note(op, 0);
+        }
         match op {
-            Some(block::READ | block::WRITE | block::READ_MANY | block::WRITE_MANY) => {
+            Some(block::READ | block::WRITE | block::READ_MANY | block::WRITE_MANY | block::WRITE_MANY_FUA) => {
                 // The crash tests die in the middle of a write: with
                 // nothing else in flight, as `serve` does them.
                 if crash_due(request) {
@@ -953,6 +1136,7 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
             Some(block::FLUSH | block::SHUT_DOWN) if n == 1 => {
                 if busy == 0 {
                     let status = if op == Some(block::FLUSH) { device.flush() } else { device.shut_down() };
+                    shut.note(op, status);
                     send_answer(reply, lent, &[status]);
                 } else {
                     if let Some(lent) = lent {
@@ -967,7 +1151,10 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
             // second, and is answered at once).
             _ => {
                 let mut answer_bytes = [0u8; abi::MESSAGE_MAX as usize];
-                let (length, stall) = answer_other(&mut OneAtATime(device), name, request, &mut answer_bytes, may_write, lent);
+                // OneAtATime lends nothing on (`transfer_lent`'s default):
+                // `lent` stays as it came.
+                let mut lent = lent;
+                let (length, stall) = answer_other(&mut OneAtATime(device), name, request, &mut answer_bytes, may_write, lent.as_mut());
                 send_answer(reply, lent, &answer_bytes[..length]);
                 if stall > 0 {
                     println!("[{name}] asked to stall: answering nothing for {stall} ticks");
@@ -983,8 +1170,22 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
 pub const MORE_INTERRUPTS_MAX: usize = 7;
 
 /// Until any of the driver's interrupts comes (it is then taken, and
-/// `interrupt_seen` told); polled, a turn given away. False if a wait
-/// failed.
+/// `interrupt_seen` told); polled, a turn given away. False if the wait
+/// itself failed.
+///
+/// A line that is a doorbell channel (ahci-ports-2: with more than one
+/// disk on a controller, one thread waits on the controller's line and
+/// rings each disk's bell) is waited on by `object_wait` alone - a real
+/// wait, for a ring - and `interrupt_wait` on it fails at once
+/// (WrongType). That failure is not the wait's: as `serve_queued`'s own
+/// loop, it is ignored, and `interrupt_seen` takes the bell's rings, so
+/// the next `object_wait` waits again rather than returning at once.
+/// (It returned false: `drain` then gave up with transfers in flight,
+/// and ahci's DISCARD after it hit its assert - "a discard with others
+/// in flight", stack-night-2 and -3's satainstall64.) On a real line a
+/// failed `interrupt_wait` would leave it pending and the next wait
+/// returning at once: the turn is given away then, so that cannot spin
+/// at full speed either.
 fn wait_for_news(device: &mut impl Queued) -> bool {
     let Some(first) = device.interrupt() else {
         crate::yield_now();
@@ -1000,8 +1201,9 @@ fn wait_for_news(device: &mut impl Queued) -> bool {
         Ok(n) => lines[n],
         Err(_) => return false,
     };
-    if crate::interrupt_wait(line).is_err() {
-        return false;
+    match crate::interrupt_wait(line) {
+        Ok(_) | Err(abi::Error::WrongType) => {}
+        Err(_) => crate::yield_now(),
     }
     device.interrupt_seen();
     true
@@ -1018,8 +1220,13 @@ fn drain(device: &mut impl Queued, slots: &mut [Option<InFlight>; DEPTH_MAX]) {
         if !slots.iter().any(Option::is_some) {
             break;
         }
+        // Never back with a transfer in flight: the caller's next
+        // command (a DISCARD, a crash test's write) wants the disk idle,
+        // and ahci asserts it. A wait that fails is polled instead -
+        // `finished` says when each ends, and the driver's own deadline
+        // fails one that never does.
         if !wait_for_news(device) {
-            return;
+            crate::yield_now();
         }
     }
 }

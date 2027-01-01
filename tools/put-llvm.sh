@@ -2,11 +2,15 @@
 # put-llvm.sh - puts LLVM's tools on a TaajFS disk, with something for
 # each to work on, so they can be tried by hand:
 #
-#   /llvm-tblgen                       the programs
-#   /llc
-#   /llvm-mc
-#   /clang
-#   /ld.lld                            lld (it picks the linker by name)
+#   /bin/llvm-tblgen                   the programs, in /bin
+#   /bin/llc                           (clang-manifest-1): the Makefile's
+#   /bin/llvm-mc                       llvm-put signs clang, ld.lld and
+#   /bin/clang                         llvm-ar into /bin/signed, so they
+#   /bin/ld.lld                        run by name with their manifests;
+#   /bin/llvm-ar                       ld.lld is lld (it picks the linker
+#                                      by name). A copy an older disk had
+#                                      in the root is taken away, or it
+#                                      would be found first.
 #   /lib/clang/23/include/...          the headers clang brings with it
 #                                      (all but the few whose names are
 #                                      longer than TaajFS takes)
@@ -24,6 +28,9 @@
 #   /lflags                            the same, as clang takes them when
 #                                      it links, starting ld.lld itself:
 #                                        with programs clang @cflags @lflags libc/programs/chello.c lib/libc.a -o chello3
+#                                      or, with the libc and libc-dev
+#                                      packages in use (the run disk's):
+#                                        clang hello.c -o hello
 #   /tmp                               where clang puts the object it
 #                                      compiles before it links
 #   /src/llvm/include/llvm/...         the .td files llvm-tblgen's two
@@ -49,6 +56,11 @@
 # machine's libc.a.
 
 set -eu
+# Byte order for every sort and glob below (repro-2): the order files go
+# on the disk is where each lands, and a locale's collation (en_US sorts
+# Etc/GMT+1 and Etc/GMT-1, or a-b and a_b, its own way) would make two
+# hosts' disks differ.
+export LC_ALL=C
 DISK=$1
 BIN_DIR=$2
 C_BIN=$3
@@ -68,10 +80,13 @@ directory() {
     "$TFSTOOL" mkdir "$DISK" "$1" > /dev/null 2>&1 || true
 }
 
-for tool in llvm-tblgen llc llvm-mc clang; do
-    put $tool "$BIN_DIR/$tool"
+directory bin
+for tool in llvm-tblgen llc llvm-mc clang llvm-ar; do
+    "$TFSTOOL" rm "$DISK" $tool > /dev/null 2>&1 || true
+    put bin/$tool "$BIN_DIR/$tool"
 done
-put ld.lld "$BIN_DIR/lld"
+"$TFSTOOL" rm "$DISK" ld.lld > /dev/null 2>&1 || true
+put bin/ld.lld "$BIN_DIR/lld"
 
 # clang's headers, the C library's, and TheTaaJ's C programs.
 put_tree() { # put_tree FROM TO
@@ -148,4 +163,4 @@ put bad.ll "$WORK/bad.ll"
 put bad.s "$WORK/bad.s"
 printf 'int f(void) {\n    return x;\n}\n' > "$WORK/bad.c"
 put bad.c "$WORK/bad.c"
-echo "llvm-tblgen, llc, llvm-mc, clang, ld.lld, $(sort -u "$WORK/sources" | wc -l) .td files, cwords.c for llc and llvm-mc, and the C programs and libc.a for clang and ld.lld are on $DISK"
+echo "llvm-tblgen, llc, llvm-mc, clang, ld.lld and llvm-ar in /bin, $(sort -u "$WORK/sources" | wc -l) .td files, cwords.c for llc and llvm-mc, and the C programs and libc.a for clang and ld.lld are on $DISK"

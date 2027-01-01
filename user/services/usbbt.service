@@ -2,8 +2,10 @@
 # handed the radios by usb, the bus driver; puts their events and ACL
 # packets together, checked, and passes them whole to btd, the host, and
 # btd's commands and ACL packets to usb. Reads nothing a remote device
-# says; holds no key.
+# says; holds no key. Not with the kernel's `btsim`: then btsim, a
+# simulated radio, has its link to btd (bt-sim-1).
 when usb
+unless btsim
 grant usbbt.link send receive
 grant usbbt.ping.rx receive
 grant usbbt.hci send receive

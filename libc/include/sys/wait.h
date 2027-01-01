@@ -43,8 +43,9 @@ extern "C" {
 pid_t waitpid(pid_t process, int *status, int options);
 pid_t wait(int *status);
 
-/* waitid: which children - any, or one by number (there are no
- * process groups: P_PGID is refused, EINVAL). */
+/* waitid: which children - any, one by number, or those in a process
+ * group (P_PGID, k45-tty-1: a group posix_spawn's POSIX_SPAWN_SETPGROUP
+ * made, or 0 or getpgrp() for the caller's own). */
 typedef enum { P_ALL = 0, P_PID = 1, P_PGID = 2 } idtype_t;
 
 #include <signal.h>

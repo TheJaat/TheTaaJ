@@ -32,7 +32,11 @@ pub struct Out {
     bytes_to: Handle,
     /// Where the key codes go: the display - if there is one.
     codes_to: Option<Handle>,
-    codes: Held<KEYS_HELD, { abi::display::KEY_SIZE }>,
+    /// The driver's number, sent with each key (`abi::display::KEY_FROM_*`,
+    /// K285): the display lets go of this driver's keys alone when it
+    /// starts again.
+    source: u8,
+    codes: Held<KEYS_HELD, { abi::display::KEY_FROM_SIZE }>,
     bytes: Held<KEYS_HELD, BYTES_MAX>,
     /// The bytes' reader is gone for good (its end closed).
     gone: bool,
@@ -53,15 +57,27 @@ fn sent(result: Result<(), Error>, gone: &mut bool) -> Sent {
 }
 
 impl Out {
-    pub const fn new(name: &'static str, bytes_to: Handle, codes_to: Option<Handle>) -> Out {
-        Out { name, bytes_to, codes_to, codes: Held::new(), bytes: Held::new(), gone: false }
+    pub const fn new(name: &'static str, source: u8, bytes_to: Handle, codes_to: Option<Handle>) -> Out {
+        Out { name, bytes_to, codes_to, source, codes: Held::new(), bytes: Held::new(), gone: false }
     }
 
     /// A key going down or up: its code, to the display (K42).
     pub fn code(&mut self, code: u16, pressed: bool) {
         let Some(channel) = self.codes_to else { return };
         let mut ignored = false;
-        self.codes.send(&abi::display::key_message(code, pressed), |message| sent(crate::send(channel, message, &[]), &mut ignored));
+        self.codes.send(&abi::display::key_from_message(code, pressed, self.source), |message| sent(crate::send(channel, message, &[]), &mut ignored));
+    }
+
+    /// This driver has just started (K285): every key this driver said
+    /// was down is up (`abi::display::KEYS_UP`, with its number). Called once, before the
+    /// driver's first key, so that what a life before this one left
+    /// held down - its ups lost with it - stops repeating. Held, as a
+    /// key is, if the display's queue is full: it goes before the keys
+    /// typed after it.
+    pub fn keys_up(&mut self) {
+        let Some(channel) = self.codes_to else { return };
+        let mut ignored = false;
+        self.codes.send(&abi::display::keys_up_from_message(self.source), |message| sent(crate::send(channel, message, &[]), &mut ignored));
     }
 
     /// The bytes a key makes, for a terminal.

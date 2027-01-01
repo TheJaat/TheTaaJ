@@ -11,6 +11,8 @@ taajfs = { path = "../taajfs" }
 fat = { path = "../fat" }
 ext4 = { path = "../ext4" }
 ntfs = { path = "../ntfs" }
+# The rings for files (K251 step 3, `rings`).
+ring = { path = "../ring" }
 
 [dev-dependencies]
 # Its protocol as idl/files.idl says it (K152).
@@ -19,3 +21,5 @@ protocols = { path = "../protocols" }
 fat = { path = "../fat", features = ["make"] }
 # Sealed volumes for the per-user keys' test (K184, k184-2).
 crypto = { path = "../crypto" }
+# GRANTS said the same in both (J99): the shell reads it with pkg's name.
+pkg = { path = "../pkg" }

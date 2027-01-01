@@ -28,6 +28,13 @@
 //! be, and its isochronous endpoint configured; its class driver,
 //! `usbaudio`, sends the packets.
 //!
+//! A microphone (usb-mic-1: an AudioStreaming setting that records PCM
+//! on an isochronous IN endpoint) is set up beside a speaker, or alone:
+//! configured, its rate chosen (UAC2: asked of its clock, and set if the
+//! clock is its own), its endpoint configured. Its streaming interface
+//! stays in alternate 0 - no bandwidth used - until usbaudio records
+//! (`mic::Listener`, `listen`).
+//!
 //! A device that has none of these keeps its slot and address (it
 //! answers, and can be told about), but nothing more: the caller may
 //! give the slot back.
@@ -108,6 +115,22 @@ pub struct Attached {
     pub speaker: Option<Playing>,
     /// A speaker that is not driven: why.
     pub speaker_problem: Option<&'static str>,
+    /// A microphone (usb-mic-1): set up, its endpoint configured, its
+    /// streaming interface left in alternate 0 until it records.
+    pub microphone: Option<Microphone>,
+    /// A microphone that is not driven: why.
+    pub microphone_problem: Option<&'static str>,
+}
+
+/// A microphone, set up (usb-mic-1): its setting, its endpoint's DCI,
+/// the rate chosen, and the bytes asked for in each packet
+/// (`audio::record_packet`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Microphone {
+    pub setting: Speaker,
+    pub dci: u8,
+    pub rate: u32,
+    pub packet: usize,
 }
 
 /// A Bluetooth radio's interface, its event endpoint (interrupt IN) and
@@ -169,6 +192,8 @@ pub struct Playing {
     pub speaker: Speaker,
     pub dci: u8,
     pub rate: u32,
+    /// Its feedback endpoint's DCI (k240-feedback-1), 0 if none.
+    pub feedback_dci: u8,
 }
 
 impl Attached {
@@ -250,6 +275,13 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
     let config = descriptor::configuration(controller.control_data(n)).ok_or("the configuration descriptor is not one")?;
     // Read from the same bytes, before the next request overwrites them.
     let found_speaker = audio::speaker(controller.control_data(n));
+    let found_microphone = audio::microphone(controller.control_data(n));
+    // A high-speed hub that says it has a translator per port (its
+    // device protocol 2) and the interface setting that turns them on
+    // (usb-tt-1; USB 2.0, 11.23.1).
+    let multi_tt = (matches!(speed, Speed::High) && device.protocol == descriptor::HUB_MULTI_TT)
+        .then(|| descriptor::multi_tt_interface(controller.control_data(n)))
+        .flatten();
     // A network adapter (usbnet-1): in this configuration, or - an
     // adapter with several, RNDIS's first, as QEMU's usb-net and many
     // phones have - in another. NCM is taken before ECM where a device
@@ -284,10 +316,12 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
         radio: None,
         speaker: None,
         speaker_problem: None,
+        microphone: None,
+        microphone_problem: None,
     };
     if device.class == descriptor::CLASS_HUB || attached.class == descriptor::CLASS_HUB {
         let status = config.interfaces.iter().flatten().find(|i| i.class == descriptor::CLASS_HUB).and_then(|i| i.interrupt_in);
-        (attached.hub_ports, attached.hub_status) = set_up_hub(controller, slot, config.value, status, (speed, route))?;
+        (attached.hub_ports, attached.hub_status) = set_up_hub(controller, slot, (config.value, multi_tt), status, (speed, route))?;
         return Ok(attached);
     }
     if let Some(found) = ecm {
@@ -310,7 +344,17 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
         }
         return Ok(attached);
     }
-    let wanted = boot_functions(&config);
+    let mut wanted = boot_functions(&config);
+    // A headset's or a microphone's buttons (usb-mic-1): most USB
+    // headsets have a HID interface beside their audio ones - volume,
+    // mute - in the report protocol. Taken as HID, the device's sound
+    // was not driven at all; its audio comes first, and the buttons are
+    // not driven (one class driver has a device). A boot keyboard or
+    // mouse is still taken as one.
+    let audio = found_speaker.is_some() || found_microphone.is_some();
+    if audio && wanted.iter().flatten().all(|(kind, _)| *kind == Kind::Report) {
+        wanted = [None; 2];
+    }
     if wanted.iter().all(Option::is_none) {
         if let Some(interface) = storage_interface(&config) {
             match set_up_storage(controller, slot, config.value, &interface) {
@@ -324,10 +368,24 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
                 Ok(radio) => attached.radio = Some(radio),
                 Err(why) => attached.storage_problem = Some(why),
             }
-        } else if let Some(speaker) = found_speaker {
-            match set_up_speaker(controller, slot, config.value, speaker, speed) {
-                Ok(playing) => attached.speaker = Some(playing),
-                Err(why) => attached.speaker_problem = Some(why),
+        } else if audio {
+            // Configured once, for both a headset's speaker and its
+            // microphone (usb-mic-1).
+            if controller.control(slot, descriptor::set_configuration(config.value), &[]).is_err() {
+                attached.speaker_problem = Some("the device would not take its configuration");
+                return Ok(attached);
+            }
+            if let Some(speaker) = found_speaker {
+                match set_up_speaker(controller, slot, speaker, speed) {
+                    Ok(playing) => attached.speaker = Some(playing),
+                    Err(why) => attached.speaker_problem = Some(why),
+                }
+            }
+            if let Some(microphone) = found_microphone {
+                match set_up_microphone(controller, slot, microphone, speed, attached.speaker.as_ref()) {
+                    Ok(set_up) => attached.microphone = Some(set_up),
+                    Err(why) => attached.microphone_problem = Some(why),
+                }
             }
         }
         return Ok(attached); // nothing else here this driver uses
@@ -662,24 +720,114 @@ fn set_up_ntb<B: Bus>(controller: &mut Controller<B>, slot: u8, control: u8, cap
 /// from alternate 0, which has no endpoint and uses no bandwidth; and
 /// its rate set, if its endpoint takes that (a speaker of one rate need
 /// not). Its rate: 48 kHz if it takes it (`Speaker::best_rate`).
-fn set_up_speaker<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration: u8, speaker: Speaker, speed: Speed) -> Result<Playing, &'static str> {
-    let rate = speaker.best_rate();
-    if !speaker.fits(rate, matches!(speed, Speed::High | Speed::Super)) {
+///
+/// UAC2 (k240-uac2-1): the rates are its clock's, asked once it is
+/// configured - RANGE, or for a clock that answers none, CUR - and the
+/// rate is set on the clock (CUR, four bytes) if the clock is
+/// programmable, before the streaming setting is chosen.
+///
+/// The device is configured already (usb-mic-1: once, for a headset's
+/// microphone too).
+fn set_up_speaker<B: Bus>(controller: &mut Controller<B>, slot: u8, mut speaker: Speaker, speed: Speed) -> Result<Playing, &'static str> {
+    let high_speed = matches!(speed, Speed::High | Speed::Super);
+    if speaker.version == 1 && !speaker.fits(speaker.best_rate(), high_speed) {
         return Err("its largest packet does not hold an interval of its rate");
     }
-    controller
-        .control(slot, descriptor::set_configuration(configuration), &[])
-        .map_err(|_| "the device would not take its configuration")?;
-    let dci = controller.configure_isoch_out(slot, speaker.endpoint, speaker.packet, speaker.interval)?;
+    if speaker.version == 2 {
+        let asked = controller.control(slot, audio::get_rate_range(speaker.clock, speaker.control_interface), &[]);
+        let found = asked.is_ok_and(|n| audio::ranges(controller.control_data(n), &mut speaker))
+            || controller
+                .control(slot, audio::get_rate(speaker.clock, speaker.control_interface), &[])
+                .is_ok_and(|n| audio::one_rate(controller.control_data(n), &mut speaker));
+        if !found {
+            return Err("its clock said no rate");
+        }
+        if !speaker.fits(speaker.best_rate(), high_speed) {
+            return Err("its largest packet does not hold an interval of its rate");
+        }
+    }
+    let rate = speaker.best_rate();
+    if speaker.version == 2 && speaker.clock_programmable {
+        controller
+            .control(slot, audio::set_clock_rate(speaker.clock, speaker.control_interface), &rate.to_le_bytes())
+            .map_err(|_| "its clock would not take its rate")?;
+    }
+    // Its feedback endpoint with it, if it has one (k240-feedback-1).
+    let feedback = (speaker.feedback != 0).then_some((speaker.feedback, speaker.feedback_packet, speaker.feedback_interval));
+    let (dci, feedback_dci) = controller.configure_isoch(slot, (speaker.endpoint, speaker.packet, speaker.interval), feedback)?;
     controller
         .control(slot, audio::set_interface(speaker.interface, speaker.alternate), &[])
         .map_err(|_| "the device would not take its streaming setting")?;
-    if speaker.rate_control {
+    if speaker.version == 1 && speaker.rate_control {
         controller
             .control(slot, audio::set_rate(speaker.endpoint), &audio::rate_bytes(rate))
             .map_err(|_| "the device would not take its rate")?;
     }
-    Ok(Playing { speaker, dci, rate })
+    Ok(Playing { speaker, dci, rate, feedback_dci })
+}
+
+/// A microphone (usb-mic-1), the device configured: its rate chosen -
+/// 48 kHz if it takes it, else 44.1, else its highest
+/// (`Speaker::best_rate`: the mixer's rate, so nothing is resampled
+/// twice) - and its endpoint configured. Its streaming setting is chosen
+/// only when it records (`listen`): alternate 0 until then, no
+/// bandwidth used.
+///
+/// UAC2: its rates are its clock's, asked as a speaker's are. A
+/// headset's microphone often runs from the speaker's clock: then it
+/// records at the speaker's rate (the clock is set once, for both). Its
+/// own clock, if
+/// programmable, is set here.
+fn set_up_microphone<B: Bus>(controller: &mut Controller<B>, slot: u8, mut microphone: Speaker, speed: Speed, speaker: Option<&Playing>) -> Result<Microphone, &'static str> {
+    let high_speed = matches!(speed, Speed::High | Speed::Super);
+    let shared = speaker.filter(|p| microphone.version == 2 && p.speaker.version == 2 && p.speaker.clock == microphone.clock);
+    if microphone.version == 2 && shared.is_none() {
+        let asked = controller.control(slot, audio::get_rate_range(microphone.clock, microphone.control_interface), &[]);
+        let found = asked.is_ok_and(|n| audio::ranges(controller.control_data(n), &mut microphone))
+            || controller
+                .control(slot, audio::get_rate(microphone.clock, microphone.control_interface), &[])
+                .is_ok_and(|n| audio::one_rate(controller.control_data(n), &mut microphone));
+        if !found {
+            return Err("its clock said no rate");
+        }
+    }
+    let rate = match shared {
+        Some(p) => p.rate,
+        None => microphone.best_rate(),
+    };
+    if !microphone.fits(rate, high_speed) {
+        return Err("its largest packet does not hold an interval of its rate");
+    }
+    if microphone.version == 2 && shared.is_none() && microphone.clock_programmable {
+        controller
+            .control(slot, audio::set_clock_rate(microphone.clock, microphone.control_interface), &rate.to_le_bytes())
+            .map_err(|_| "its clock would not take its rate")?;
+    }
+    let packet = audio::record_packet(rate, microphone.interval_us(high_speed), microphone.frame_bytes(), microphone.packet);
+    if audio::record_places(packet).is_none_or(|places| places < 4) {
+        return Err("its packets are too long to be recorded here");
+    }
+    let dci = controller.configure_isoch_in(slot, microphone.endpoint, microphone.packet, microphone.interval)?;
+    Ok(Microphone { setting: microphone, dci, rate, packet })
+}
+
+/// A microphone's streaming setting chosen to record (`on`) - its rate
+/// then set on its endpoint, in UAC1, if the endpoint takes that (after
+/// the setting, as the class has it: the endpoint is there only then)
+/// - or alternate 0, which has no endpoint and uses no bandwidth
+/// (usb-mic-1). A UAC2 microphone's clock was set when it was set up.
+pub fn listen<B: Bus>(controller: &mut Controller<B>, slot: u8, microphone: &Microphone, on: bool) -> Result<(), &'static str> {
+    let s = &microphone.setting;
+    let alternate = if on { s.alternate } else { 0 };
+    controller
+        .control(slot, audio::set_interface(s.interface, alternate), &[])
+        .map_err(|_| "the microphone would not take its streaming setting")?;
+    if on && s.version == 1 && s.rate_control {
+        controller
+            .control(slot, audio::set_rate(s.endpoint), &audio::rate_bytes(microphone.rate))
+            .map_err(|_| "the microphone would not take its rate")?;
+    }
+    Ok(())
 }
 
 /// A hub (K2, journal entry 260): configured, the controller told it is
@@ -692,10 +840,16 @@ fn set_up_speaker<B: Bus>(controller: &mut Controller<B>, slot: u8, configuratio
 /// USB 3 hub, whose USB 2 half is a hub of its own on the USB 2 root
 /// port - has its own descriptor, is told its depth before its ports are
 /// used, and has its own port status and change bits (K2).
+///
+/// A high-speed hub's translator (usb-tt-1): its think time goes in the
+/// slot context; a multi-TT hub (`multi_tt`: the interface whose
+/// alternate setting 1 is the multi-TT one) is switched to that
+/// setting, and the controller told (MTT), as Linux's hub_configure
+/// does. One that refuses the setting stays single-TT, as in Linux.
 fn set_up_hub<B: Bus>(
     controller: &mut Controller<B>,
     slot: u8,
-    configuration: u8,
+    (configuration, multi_tt): (u8, Option<u8>),
     status: Option<(u8, u16, u8)>,
     (speed, route): (Speed, u32),
 ) -> Result<(u8, u8), &'static str> {
@@ -705,14 +859,21 @@ fn set_up_hub<B: Bus>(
     let superspeed = matches!(speed, Speed::Super);
     let asked = if superspeed { descriptor::get_ss_hub_descriptor(12) } else { descriptor::get_hub_descriptor(9) };
     let n = controller.control(slot, asked, &[]).map_err(|_| "the hub would not give its descriptor")?;
-    let (ports, power_on) = descriptor::hub(controller.control_data(n)).ok_or("the hub descriptor is not one")?;
+    let (ports, power_on, think_time) = descriptor::hub(controller.control_data(n)).ok_or("the hub descriptor is not one")?;
     let ports = ports.min(15);
     if superspeed {
         controller
             .control(slot, descriptor::set_hub_depth(descriptor::tiers(route)), &[])
             .map_err(|_| "the USB 3 hub would not take its depth")?;
     }
-    controller.make_hub(slot, ports)?;
+    // Before the controller is told: a multi-TT hub's other setting is
+    // the one whose translators it is to schedule for (MTT). Only a
+    // high-speed hub was given one (`set_up`).
+    let multi_tt = match multi_tt {
+        Some(interface) => controller.control(slot, descriptor::set_interface(interface, 1), &[]).is_ok(),
+        None => false,
+    };
+    controller.make_hub(slot, ports, think_time, multi_tt)?;
     for port in 1..=ports {
         controller
             .control(slot, descriptor::hub_port_feature(true, port, descriptor::PORT_POWER), &[])
@@ -814,6 +975,29 @@ fn hub_port_status<B: Bus>(controller: &mut Controller<B>, hub: u8, port: u8) ->
     Ok((u16::from_le_bytes([data[0], data[1]]), u16::from_le_bytes([data[2], data[3]])))
 }
 
+/// The transaction translator a device of `speed` on port `port` of a
+/// hub (`hub_speed`, in `hub_slot`, itself going through
+/// `hub_translator`) goes through, as the slot context's TT Hub Slot ID
+/// and TT Port Number (xHCI 6.2.2): only a low- or full-speed device has
+/// one. Behind a high-speed hub it is that hub's, on that port. Behind a
+/// full- or low-speed hub it is the one that hub goes through, since a
+/// full-speed hub is no translator: the split transactions are the
+/// nearest high-speed hub's, on the port that hub's branch hangs from.
+/// A full-speed hub straight on a root port has none, nor does
+/// anything behind it (usb-hub-deep-1: before, a full-speed device
+/// behind a full-speed hub behind a high-speed one was given none, and
+/// a real controller would not have reached it).
+pub fn translator_for(hub_speed: Speed, hub_slot: u8, port: u8, hub_translator: Option<(u8, u8)>, speed: Speed) -> Option<(u8, u8)> {
+    if !matches!(speed, Speed::Low | Speed::Full) {
+        return None;
+    }
+    match hub_speed {
+        Speed::High => Some((hub_slot, port)),
+        Speed::Low | Speed::Full => hub_translator,
+        _ => None,
+    }
+}
+
 /// Enumerates the device on port `port` of `hub` (from 1): the port is
 /// reset through the hub, which enables it, then the device is set up as
 /// one on a root port is - with its route string, and through the hub's
@@ -855,9 +1039,10 @@ pub fn attach_below<B: Bus>(controller: &mut Controller<B>, hub: &Attached, port
     } else {
         Speed::Full
     };
-    // A slower device behind a high-speed hub goes through the hub's
-    // translator; behind a full-speed hub (QEMU's) it needs none.
-    let translator = (matches!(hub.speed, Speed::High) && matches!(speed, Speed::Low | Speed::Full)).then_some((hub.slot, port));
+    // A slower device goes through the translator of the nearest
+    // high-speed hub above it - its own hub's, or the one its full-speed
+    // hub hangs from (usb-hub-deep-1).
+    let translator = translator_for(hub.speed, hub.slot, port, controller.translator(hub.slot), speed);
     let slot = controller.enable_slot()?;
     match set_up(controller, slot, (hub.port, route, translator), speed) {
         Ok(attached) => Ok(attached),

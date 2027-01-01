@@ -3,12 +3,25 @@
 version = 4
 
 [[package]]
+name = "abi"
+version = "0.1.0"
+
+[[package]]
 name = "crypto"
 version = "0.1.0"
+
+[[package]]
+name = "ssh"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
 
 [[package]]
 name = "users"
 version = "0.1.0"
 dependencies = [
+ "abi",
  "crypto",
+ "ssh",
 ]

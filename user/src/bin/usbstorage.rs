@@ -26,6 +26,14 @@
 //! again. How a name reaches clients is `Publisher`'s: init registers
 //! it, and withdraws it from the registry (`usb::disks::Publication`).
 //!
+//! A disk request's data does not go through that buffer where usb can
+//! map memory for its controller (usb-dma-1, K80: an IOMMU, and DMA that
+//! sees the caches): the client's memory object is lent to usb for the
+//! request (`Lend`), the command's data step moves in it (`BulkLent`),
+//! and usb closes the mapping (`Unlend`) before the client is answered.
+//! The CBW, the CSW and REQUEST SENSE still use the buffer. Where usb
+//! cannot, it says so once, and every request is copied as before.
+//!
 //! A bug here costs this program a restart (init's) - the keyboard, on
 //! the same controller, types on. Started again, it says `Hello` and the
 //! bus hands it every stick once more; each is started again.
@@ -35,11 +43,14 @@
 //!   1  pings from init (abi::PING)
 //!   2  to init, the sticks' names (send only): `usb::disks::Publication`
 //!   3  the boot disk's identity (a page, read only): `usb::disks::BootDisk`
-//!   4  the channel to the second USB controller's usb (K76), as 0 is:
-//!      closed at its other end where there is none
-//!   5  the disk's requests, which may write (receive only) - when a
-//!      stick is the system's disk
-//!   6  the disk's requests that only read (receive only) - likewise
+//!   4  the channels to the other USB controllers' usb (K76), as 0 is:
+//!      one per place after the first, up to controllers::MOST (K76
+//!      step 2: as many as the device table drives - `each usb 2` in
+//!      usbstorage.service); closed at their other end where there is
+//!      no controller
+//!   4 + MOST - 1  the disk's requests, which may write (receive only) -
+//!      when a stick is the system's disk
+//!   4 + MOST  the disk's requests that only read (receive only) - likewise
 
 #![no_std]
 #![no_main]
@@ -93,18 +104,34 @@ struct Bus {
     /// Welcome came while a request waited: usb started again, and every
     /// slot handed out before is gone.
     restarted: bool,
+    /// Whether a disk request's memory is lent to usb (usb-dma-1, K80):
+    /// false once usb says it cannot map memory for its controller (no
+    /// IOMMU, or not coherent) - asked again only when usb starts again.
+    lends: bool,
 }
 
 impl Bus {
     /// Asks `request` (its seq this one) and waits for its `Done`.
     fn ask(&mut self, request: Message) -> Result<u32, Failure> {
+        let (result, given) = self.ask_giving(request, None);
+        close_all(given.as_slice());
+        result
+    }
+
+    /// As `ask`, `give` sent with the request, and the handle the `Done`
+    /// brought back, if any. `give` is still this program's if the
+    /// request could not be sent (it comes back as the handle then);
+    /// once sent, it is usb's, and only what the answer carries is ours.
+    fn ask_giving(&mut self, request: Message, give: Option<Handle>) -> (Result<u32, Failure>, Option<Handle>) {
         let Some(link) = self.link.filter(|_| !self.restarted && !self.buffer.is_null()) else {
-            return Err(Failure::Code(0));
+            return (Err(Failure::Code(0)), give);
         };
         let mut out = [0u8; MESSAGE_MAX];
         let n = request.for_controller().encode(&mut out);
-        if taaj::send(link, &out[..n], &[]).is_err() {
-            return Err(Failure::Code(0));
+        // A send that fails moves nothing (the kernel checks everything
+        // before it moves a handle).
+        if taaj::send(link, &out[..n], give.as_slice()).is_err() {
+            return (Err(Failure::Code(0)), give);
         }
         let deadline = taaj::ticks() + ANSWER_TICKS;
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
@@ -112,7 +139,7 @@ impl Bus {
         loop {
             let (n, given) = match taaj::receive_until(link, &mut message, &mut handles, deadline) {
                 Ok(got) => got,
-                Err(_) => return Err(Failure::TimedOut),
+                Err(_) => return (Err(Failure::TimedOut), None),
             };
             let Some(m) = Message::decode(&message[..n]).and_then(|m| m.from_controller(self.number)) else {
                 close_all(&handles[..given]);
@@ -120,8 +147,9 @@ impl Bus {
             };
             match m {
                 Message::Done { seq, result } if seq == self.seq => {
-                    close_all(&handles[..given]);
-                    return result;
+                    let back = handles[..given].first().copied();
+                    close_all(&handles[usize::from(given > 0)..given]);
+                    return (result, back);
                 }
                 // An answer to a request of before (a restart of this
                 // program's, or one that timed out).
@@ -140,11 +168,20 @@ impl Bus {
                         }
                     }
                     if self.restarted {
-                        return Err(Failure::Code(0));
+                        return (Err(Failure::Code(0)), None);
                     }
                 }
             }
         }
+    }
+
+    /// `request` sent, its answer not waited for: it comes later as a
+    /// `Done` of before, which `ask_giving` closes and passes over.
+    fn tell(&mut self, request: Message) {
+        let Some(link) = self.link.filter(|_| !self.restarted && !self.buffer.is_null()) else { return };
+        let mut out = [0u8; MESSAGE_MAX];
+        let n = request.for_controller().encode(&mut out);
+        let _ = taaj::send(link, &out[..n], &[]);
     }
 
     fn next_seq(&mut self) -> u32 {
@@ -179,6 +216,11 @@ impl Transport for OnBus<'_> {
     fn reset(&mut self) -> Result<(), Failure> {
         let seq = self.bus.next_seq();
         self.bus.ask(Message::Reset { seq, slot: self.slot }).map(|_| ())
+    }
+
+    fn bulk_lent(&mut self, dci: u8, at: usize, length: usize) -> Result<usize, Failure> {
+        let seq = self.bus.next_seq();
+        self.bus.ask(Message::BulkLent { seq, slot: self.slot, dci, at: at as u32, length: length as u32 }).map(|n| n as usize)
     }
 
     fn buffer(&mut self) -> &mut [u8] {
@@ -310,6 +352,8 @@ impl Driver {
                 // it handed out before is gone, and here is the buffer.
                 // (Another controller's sticks stay: its usb runs on.)
                 self.buses[from].restarted = false;
+                // A new usb: asked again whether it can lend.
+                self.buses[from].lends = true;
                 for n in 0..STICKS {
                     let Some(stick) = self.sticks[n].take_if(|s| controllers::of(s.device.slot) == from) else { continue };
                     if self.disk == Some(n) {
@@ -620,6 +664,30 @@ impl Driver {
         Some(&self.sticks[self.target?].as_ref()?.storage)
     }
 
+    /// SIGTERM (k16-1, `taaj::stop`): every stick's write cache onto its
+    /// flash - SYNCHRONIZE CACHE, as SHUT_DOWN does - before the driver
+    /// ends. Only the system's disk is asked SHUT_DOWN at shutdown (its
+    /// `finish` line); a stick mounted for data was not, and lost what
+    /// its cache held. Between requests, so nothing is in flight; a
+    /// stick that already flushed is told again, which costs one
+    /// command. 0, or 6 if a stick said it could not.
+    fn stop(&mut self) -> i64 {
+        let mut code = 0;
+        for n in 0..self.sticks.len() {
+            if self.sticks[n].is_none() {
+                continue;
+            }
+            self.aim(Some(n));
+            let status = block_service::Device::shut_down(self);
+            self.aim(None);
+            if status != abi::block::OK {
+                code = 6;
+            }
+        }
+        println!("[usbstorage] stopping (SIGTERM): {}", if code == 0 { "every stick flushed" } else { "a stick could not be flushed" });
+        code
+    }
+
     /// The stick named `name` (its index in `sticks`).
     fn named(&self, name: usize) -> Option<usize> {
         self.sticks.iter().position(|s| s.as_ref().is_some_and(|s| self.names.of(s.device.slot) == Some(name)))
@@ -646,16 +714,68 @@ impl block_service::Device for Driver {
         let slot = stick.device.slot;
         let result = stick.storage.transfer(&mut OnBus { bus, slot }, write, sector, count);
         self.pending();
-        match result {
-            Ok(()) => abi::block::OK,
-            Err(error) => {
-                println!("[usbstorage] the disk: {} sectors at {sector}: {}", if write { "writing" } else { "reading" }, error.describe());
-                match error {
-                    usb::storage::Error::Failed { key: 0x7, .. } => abi::block::READ_ONLY,
-                    _ => abi::block::IO_ERROR,
-                }
-            }
+        status_of(result, write, sector)
+    }
+
+    /// The client's memory lent to usb, mapped there for the controller
+    /// (usb-dma-1, K80): the data moves straight between the stick and
+    /// it, not through the buffer and two copies. Three asks of usb
+    /// (Lend, the command, Unlend) instead of copying up to 128 KiB.
+    fn transfer_lent(&mut self, write: bool, sector: u64, count: u32, lent: &mut Handle) -> Option<u8> {
+        let (bus, stick) = self.disk_mut()?;
+        if !bus.lends {
+            return None;
         }
+        let slot = stick.device.slot;
+        let length = count * abi::block::SECTOR as u32;
+        let seq = bus.next_seq();
+        let (answer, back) = bus.ask_giving(Message::Lend { seq, slot, length, write }, Some(*lent));
+        // The client's memory, as this program holds it now: given back
+        // with the answer (another number, perhaps), or gone with usb.
+        *lent = back.unwrap_or(0);
+        match answer {
+            Ok(1) => {}
+            Ok(_) => {
+                bus.lends = false;
+                println!("[usbstorage] usb cannot map clients' memory for its controller: requests copied");
+            }
+            Err(_) => {}
+        }
+        // A Lend not answered in time may still be done by usb later -
+        // the client's memory then pinned and mapped for the controller
+        // until the next Lend, a detach or a restart (the review of
+        // usb-dma-1). So it is taken back at once, unasked-for answer and
+        // all: an Unlend with nothing lent changes nothing in usb. Not
+        // waited for - usb may be stuck, and the client waits already.
+        // (The memory went to usb with the Lend: `*lent` is 0, and its
+        // late Done's handle is closed by `ask_giving`.) The other
+        // failures lent nothing: not sent, refused, or usb started again.
+        if answer == Err(Failure::TimedOut) {
+            let seq = bus.next_seq();
+            bus.tell(Message::Unlend { seq, slot });
+        }
+        if answer != Ok(1) {
+            self.pending();
+            return match *lent {
+                0 => {
+                    println!("[usbstorage] the disk: a client's memory lost with usb's answer - the request failed");
+                    Some(abi::block::IO_ERROR)
+                }
+                _ => None,
+            };
+        }
+        let result = stick.storage.transfer_lent(&mut OnBus { bus, slot }, write, sector, count);
+        // Unmapped before the client hears back: after this, the
+        // controller reaches its pages no more. If usb does not answer,
+        // it is stuck or gone - gone, its mappings went with it; stuck,
+        // it starts nothing new on them (each transfer ended, or was
+        // stopped, before its answer), and its next Lend closes this one.
+        let seq = bus.next_seq();
+        if bus.ask(Message::Unlend { seq, slot }).is_err() {
+            println!("[usbstorage] usb did not take back a client's memory");
+        }
+        self.pending();
+        Some(status_of(result, write, sector))
     }
 
     fn flush(&mut self) -> u8 {
@@ -680,6 +800,20 @@ impl block_service::Device for Driver {
         // SAFETY: as in `OnBus::buffer`; the data part of it.
         let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, storage::BUFFER) };
         &mut buffer[storage::DATA..storage::DATA + length.min(storage::DATA_SIZE)]
+    }
+}
+
+/// A disk transfer's block status, its failure said - copied or lent alike.
+fn status_of(result: Result<(), usb::storage::Error>, write: bool, sector: u64) -> u8 {
+    match result {
+        Ok(()) => abi::block::OK,
+        Err(error) => {
+            println!("[usbstorage] the disk: {} sectors at {sector}: {}", if write { "writing" } else { "reading" }, error.describe());
+            match error {
+                usb::storage::Error::Failed { key: 0x7, .. } => abi::block::READ_ONLY,
+                _ => abi::block::IO_ERROR,
+            }
+        }
     }
 }
 
@@ -758,8 +892,15 @@ fn main() -> i64 {
         let mut text = [0u8; 36];
         println!("[usbstorage] the system's volume: TaajFS volume {}", volume_text(id, &mut text));
     }
-    let second = taaj::startup_handle(4);
-    let mut disk_channels = [taaj::startup_handle(5), taaj::startup_handle(6)];
+    // The other controllers' channels from handle 4 (K76 step 2), then
+    // the disk's two after the device table's places - not the most
+    // there can be: with `kind usb 3` disk.in is at 6, and reading 7 as
+    // it would serve disk.look.in, the read-only clients', as writable.
+    use ::devices::usbstorage::{DISK_HANDLE as DISK_AT, OTHERS, OTHERS_AT};
+    const _: () = assert!(OTHERS < controllers::MOST);
+    let others: [Option<Handle>; controllers::MOST - 1] =
+        core::array::from_fn(|n| if n < OTHERS { taaj::startup_handle(OTHERS_AT + n as u64) } else { None });
+    let mut disk_channels = [taaj::startup_handle(DISK_AT), taaj::startup_handle(DISK_AT + 1)];
 
     let mut out = [0u8; MESSAGE_MAX];
     // A number of this life's own: the Welcome that answers it ends
@@ -770,10 +911,10 @@ fn main() -> i64 {
         println!("[usbstorage] usb is not there");
         return 2;
     }
-    // The second controller's (K76): init closed the other end where
+    // The other controllers' (K76): init closed the other end where
     // there is none.
-    let second = second.filter(|&link| taaj::send(link, &out[..n], &[]).is_ok());
-    let links = [Some(link), second];
+    let links: [Option<Handle>; controllers::MOST] =
+        core::array::from_fn(|number| if number == 0 { Some(link) } else { others[number - 1].filter(|&link| taaj::send(link, &out[..n], &[]).is_ok()) });
     let buses = core::array::from_fn(|number| Bus {
         number,
         link: links[number],
@@ -782,6 +923,7 @@ fn main() -> i64 {
         seq: 0,
         pending: [const { None }; PENDING],
         restarted: false,
+        lends: true,
     });
     let system = disk_channels.iter().any(Option::is_some);
     let mut driver = Driver {
@@ -806,7 +948,14 @@ fn main() -> i64 {
 
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    // SIGTERM flushes every stick, then ends (k16-1): looked at between
+    // requests, and it ends the wait for the next.
+    taaj::stop::catch();
+    taaj::stop::serve_here();
     loop {
+        if taaj::stop::asked() {
+            return driver.stop();
+        }
         driver.pending();
         // All that were asked have answered; or the rest is not waited
         // for any longer - a controller whose usb does not start must not
@@ -865,7 +1014,12 @@ fn main() -> i64 {
             }
         }
         // Not heard from all yet: no longer than their time.
-        let ready = if heard { taaj::object_wait(&waiting_all[..length]).map(Some) } else { taaj::object_wait_until(&waiting_all[..length], patience.max(taaj::ticks() + 1)) };
+        let ready = if heard { taaj::stop::wait(&waiting_all[..length]) } else { taaj::stop::wait_until(&waiting_all[..length], patience.max(taaj::ticks() + 1)) };
+        let ready = ready.map(|waited| match waited {
+            taaj::stop::Waited::Ready(n) => Some(n),
+            // SIGTERM: seen at the top.
+            taaj::stop::Waited::TimedOut | taaj::stop::Waited::Stop => None,
+        });
         match ready {
             Ok(None) => {}
             // Everything that usb has said, before any disk request: a

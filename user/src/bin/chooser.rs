@@ -17,19 +17,31 @@
 //! starts is its own choice - the folder last used in this session, the
 //! session's home at first.
 //!
-//! **Only what the person at the keyboard may reach** (K108, chooser-session-1).
-//! The chooser is one service holding the whole disk, and a user's
-//! programs reach it too (their sessions have `windows`). So each choice
-//! is made through the session's own view: the log-in writes who is at
-//! the keyboard (`users::session::FILE`), and for a user the chooser
-//! opens that user's view (`open::VIEW` on their home - exactly what
-//! their session's `files` is) and lists, opens and saves through it.
-//! An administrator's choices, and a machine with nobody logged in, use
-//! the whole disk, as their shells do. A session file that cannot be
-//! read, or a view that cannot be opened, refuses the choice: never the
-//! whole disk for a user. Before this, a user could open or overwrite
-//! any file - another user's home, `/etc/private` - through any
-//! program's Open or Save.
+//! **Only what the session may reach** (K108). Each user's session has
+//! a chooser of its own (below, chooser-session-2) holding only that
+//! user's view, and the display sends it only the choices of that
+//! session's windows. Since k279-chooser-1 an administrator's session
+//! has one too, holding the whole disk (what the session has already)
+//! and starting in their home. The machine's chooser - this service,
+//! with the whole disk - is reached only by windows opened through the
+//! machine's door: init's programs (the desktop's launcher among them),
+//! an administrator's session the display could not register, and the
+//! shell of a machine with no users. So
+//! who is at the keyboard (`/var/session`) no longer decides what it
+//! reaches: chooser-session-1 kept it to the latest log-in's view, which
+//! an administrator's later log-in widened for a user's open programs;
+//! and before that, a user could open or overwrite any file - another
+//! user's home, `/etc/private` - through any program's Open or Save. It
+//! reads that file for one thing only, where a choice starts: the first
+//! after an administrator logs in starts in their home
+//! (`gui::chooser::MachineStart`, chooser-admin-1).
+//!
+//! **The walk** (`gui::chooser::Browser::go`, `Folders`, k279-chooser-1):
+//! a link is shown as what it leads to - a folder can be entered - asked
+//! of these files, which follow it within what they reach; a folder
+//! that cannot be listed (permission denied, gone) or a pick that
+//! cannot be opened or written is said in the window, and the choice
+//! goes on. Nothing is handed out until a file is open.
 //!
 //! **A save is put in place only when the application says so.** After
 //! the pick, the chooser waits - with the next requests - for `DONE`
@@ -43,11 +55,26 @@
 //! the order the display passed them): `[chooser] choice C for window
 //! N: open|save "TITLE", starting in /FOLDER`, `choice C: picked /PATH`,
 //! `choice C: asks to replace /PATH`, `choice C: cancelled`,
+//! `choice C: in /FOLDER` (walked into), `choice C: /FOLDER cannot be
+//! listed`, `choice C: could not open /PATH: WHY` (the choice goes on),
 //! `choice C: /PATH saved`, `choice C: /PATH not
 //! saved: /PATH.saving removed`.
 //!
+//! **A session's own chooser** (K279, chooser-session-2): started for a
+//! session with its requests on its standard input and its names only
+//! the session's `files` - a user's view, or for an administrator the
+//! whole disk (k279-chooser-1): exactly what their shell has. It chooses
+//! through those files only, starting in the
+//! folder its one argument names (the log-in gives the user's home),
+//! and never reads `/var/session`. The display sends it
+//! only the choices of windows opened through that session's door
+//! (`gui::choosers`), so a later log-in - an administrator's - never
+//! widens it. When the display closes its requests (the session ended),
+//! its saves still waiting are given up, and it exits.
+//!
 //! Startup handles (chooser.service): 0 its requests (`chooser.in`), 1
-//! the file service (`files.out`).
+//! the file service (`files.out`). A session's: its requests as standard
+//! input, `files` from its names.
 
 #![no_std]
 #![no_main]
@@ -93,37 +120,6 @@ struct Saving {
     channel: Handle,
     path: String,
     place: save::Place,
-    /// The session's view it was picked through (a user's), closed when
-    /// it is done; None for the whole disk.
-    view: Option<Handle>,
-}
-
-/// Whose choice it is (chooser-session-1).
-enum Whose {
-    /// Nobody logged in (no users, or none at the keyboard): the whole
-    /// disk, as before K108.
-    Machine,
-    Session(users::session::Session),
-    /// A session file that could not be read or is not one: refused.
-    Unknown,
-}
-
-fn whose(files: &Files) -> Whose {
-    let mut bytes = Vec::new();
-    match files.read(&format!("/{}", users::session::FILE), |piece| bytes.extend_from_slice(piece)) {
-        Err(taaj::files::FileError::Refused(taaj::files::Status::NotFound)) => Whose::Machine,
-        Err(_) => Whose::Unknown,
-        Ok(_) => match core::str::from_utf8(&bytes).ok().and_then(users::session::parse) {
-            Some(session) => Whose::Session(session),
-            None => Whose::Unknown,
-        },
-    }
-}
-
-/// A user's view of the disk, as their session's `files` is (login.rs):
-/// their home writable, the system read-only, no other home.
-fn view_of(files: &Files, home: &str) -> Option<Handle> {
-    files.open(&format!("/{home}"), open::VIEW | open::DIRECTORY | open::READ | open::WRITE).and_then(|file| file.share()).ok()
 }
 
 /// A path as the log shows it, from the root.
@@ -131,18 +127,39 @@ fn shown(path: &str) -> String {
     format!("/{}", path.trim_start_matches('/'))
 }
 
-/// The folder's entries, or None if it cannot be listed.
-fn list(files: &Files, folder: &str) -> Option<Vec<(String, bool)>> {
-    let mut entries = Vec::new();
-    let name = if folder.is_empty() { "." } else { folder };
-    files
-        .list(name, |entry, kind, _| {
-            if entries.len() <= chooser::ENTRIES_MAX {
-                entries.push((String::from(entry), kind == Kind::Directory));
-            }
-        })
-        .ok()?;
-    Some(entries)
+/// The chooser's own files, walked (`gui::chooser::Folders`,
+/// k279-chooser-1): what is listed, and where a link leads - both asked
+/// of the file service, which follows links within these files only (a
+/// session's chooser: its user's view).
+struct Walk<'a>(&'a Files);
+
+impl chooser::Folders for Walk<'_> {
+    fn list(&mut self, folder: &str, max: usize) -> Result<Vec<(String, chooser::Listed)>, String> {
+        let mut entries = Vec::new();
+        let name = if folder.is_empty() { "." } else { folder };
+        self.0
+            .list(name, |entry, kind, _| {
+                // Names never shown are not counted: the window says
+                // "only the first N" only when there are more to show.
+                if entries.len() <= max && chooser::plain_name(entry) {
+                    let listed = match kind {
+                        Kind::Directory => chooser::Listed::Folder,
+                        Kind::Symlink => chooser::Listed::Link,
+                        Kind::File => chooser::Listed::File,
+                        // A socket's name (unix-named-1) is nothing to
+                        // open or save over: not shown.
+                        Kind::Socket => return,
+                    };
+                    entries.push((String::from(entry), listed));
+                }
+            })
+            .map_err(|error| String::from(error.describe()))?;
+        Ok(entries)
+    }
+
+    fn is_folder(&mut self, path: &str) -> Option<bool> {
+        self.0.stat(path).ok().map(|(kind, _)| kind == Kind::Directory)
+    }
 }
 
 fn draw(app: &mut App, browser: &Browser, heading: &str) {
@@ -159,7 +176,8 @@ fn draw(app: &mut App, browser: &Browser, heading: &str) {
     };
     text(&mut surface, y, heading, theme.text);
     y += line as i32;
-    text(&mut surface, y, &format!("Folder: {}", shown(&browser.folder)), theme.text);
+    let kinds = if browser.kinds.is_empty() { String::new() } else { format!("  (only {})", browser.kinds.replace(',', ", ")) };
+    text(&mut surface, y, &format!("Folder: {}{kinds}", shown(&browser.folder)), theme.text);
     y += line as i32 + 4;
     // The rows that fit, the selected one among them.
     let bottom = HEIGHT as i32 - 3 * line as i32 - 8;
@@ -177,7 +195,11 @@ fn draw(app: &mut App, browser: &Browser, heading: &str) {
     if browser.entries.is_empty() {
         text(&mut surface, y, "(empty)", theme.text);
     }
-    if browser.cut {
+    // What went wrong at the last step, in place of the "cut" line:
+    // the one the user needs now.
+    if let Some(note) = &browser.note {
+        text(&mut surface, bottom, note, theme.text);
+    } else if browser.cut {
         text(&mut surface, bottom, &format!("(only the first {} shown)", chooser::ENTRIES_MAX), theme.text);
     }
     let mut y = HEIGHT as i32 - 2 * line as i32 - 6;
@@ -209,17 +231,26 @@ fn answer(channel: Handle, status: Status, name: &str, file: Option<Handle>) {
 /// One choice, shown until the user picks or cancels. A save picked is
 /// returned, to wait for the application's DONE.
 fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, number: u64) -> Option<Saving> {
-    let mut browser = Browser::new(forward.save, last, forward.name);
-    let listed = match list(files, &browser.folder) {
-        Some(listed) => listed,
-        None => {
-            browser.folder = String::new();
-            list(files, "").unwrap_or_default()
-        }
-    };
-    browser.set_entries(listed);
+    // Only files of the kinds the application takes (K279's extension
+    // rules, small-power-1), if it named any.
+    let mut browser = Browser::new(forward.save, last, forward.name).of_kinds(forward.kinds);
+    // Where it was left - or, gone or no longer readable, the top.
+    let start = browser.folder.clone();
+    if !browser.go(&mut Walk(files), &start) && !browser.go(&mut Walk(files), "") {
+        browser.folder = String::new();
+        browser.set_entries([]);
+    }
     let heading = format!("{}: {}", if forward.save { "Save" } else { "Open" }, forward.title);
-    let mut app = match App::open_on(channel, heading.as_bytes(), WIDTH, HEIGHT) {
+    // The window's title is at most the protocol's TITLE_MAX (32 bytes),
+    // the heading up to 6 + chooser::TITLE_MAX (48): cut at a character's
+    // edge, or the display refuses the window and the choice fails - any
+    // title over 26 bytes did (k275-chooser-1's first chooser64-test).
+    // The whole heading is still drawn in the window.
+    let mut title_end = heading.len().min(gui::protocol::TITLE_MAX);
+    while !heading.is_char_boundary(title_end) {
+        title_end -= 1;
+    }
+    let mut app = match App::open_on(channel, heading[..title_end].as_bytes(), WIDTH, HEIGHT) {
         Ok(app) => app,
         Err(error) => {
             log!("choice {number} for window {}: no window ({})", forward.window, error.describe());
@@ -227,7 +258,8 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
             return None;
         }
     };
-    log!("choice {number} for window {}: {} \"{}\", starting in {}", forward.window, if forward.save { "save" } else { "open" }, forward.title, shown(&browser.folder));
+    let of = if forward.kinds.is_empty() { String::new() } else { format!(", kinds {}", forward.kinds) };
+    log!("choice {number} for window {}: {} \"{}\"{of}, starting in {}", forward.window, if forward.save { "save" } else { "open" }, forward.title, shown(&browser.folder));
     draw(&mut app, &browser, &heading);
     loop {
         let key = match app.next() {
@@ -274,50 +306,83 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
                 }
                 draw(&mut app, &browser, &heading);
             }
-            Outcome::Go(folder) => match list(files, &folder) {
-                Some(listed) => {
-                    browser.folder = folder;
-                    browser.set_entries(listed);
-                    draw(&mut app, &browser, &heading);
+            Outcome::Go(folder) => {
+                // Not listed (permission denied, gone): it stays, and
+                // the window says why (k279-chooser-1).
+                if browser.go(&mut Walk(files), &folder) {
+                    log!("choice {number}: in {}", shown(&folder));
+                } else {
+                    log!("choice {number}: {} cannot be listed", shown(&folder));
                 }
-                None => log!("choice {number}: {} cannot be listed", shown(&folder)),
-            },
+                draw(&mut app, &browser, &heading);
+            }
             Outcome::Cancel => {
                 log!("choice {number}: cancelled");
                 answer(channel, Status::Cancelled, "", None);
                 return None;
             }
             Outcome::Pick(path) => {
-                *last = String::from(chooser::parent(&path));
                 let name = String::from(path.rsplit('/').next().unwrap_or(&path));
                 // Only the rights asked for: to read for an open; for a
                 // save, to write the file beside the one chosen - beside
                 // its target, if it is a symbolic link, so the link stays
                 // (fileserver::save; the same SAVING as gui::chooser's).
+                // Written only: open::WRITE without READ, so the program
+                // cannot read the file through it (k275-chooser-1), even
+                // once it is renamed over the target. And always a new
+                // file: whatever is called TARGET.saving now - a stale one
+                // a crash left, a symbolic link or a second name of
+                // another file planted there, whose bytes an emptying open
+                // would destroy and hand out - is removed first (its name
+                // only; refused if it cannot be, `save::clear_stale`),
+                // then made with CREATE | EXCLUSIVE (Exists if something
+                // came back in between) and NOFOLLOW.
                 let (opened, place) = if forward.save {
-                    match save::place(&mut &*files, &path) {
-                        Ok(place) => (files.open(&place.saving, open::WRITE | open::CREATE | open::TRUNCATE), Some(place)),
+                    let not_there = |error: &taaj::files::FileError| matches!(error, taaj::files::FileError::Refused(taaj::files::Status::NotFound));
+                    // A directory called TARGET.saving is never removed:
+                    // the save refused (IsDirectory).
+                    let cleared = save::place(&mut &*files, &path).and_then(|place| match save::clear_stale(&mut &*files, &place, not_there) {
+                        Ok(()) => Ok(place),
+                        Err(save::NotCleared::Directory) => Err(taaj::files::FileError::Refused(taaj::files::Status::IsDirectory)),
+                        Err(save::NotCleared::Failed(error)) => Err(error),
+                    });
+                    match cleared {
+                        // Kept (to give up on failure below) only if this
+                        // open made the file: one it refused (Exists) is
+                        // someone else's, and is left alone.
+                        Ok(place) => match files.open(&place.saving, open::WRITE | open::CREATE | open::EXCLUSIVE | open::NOFOLLOW) {
+                            Ok(file) => (Ok(file), Some(place)),
+                            Err(error) => (Err(error), None),
+                        },
                         Err(error) => (Err(error), None),
                     }
                 } else {
                     (files.open(&path, open::READ), None)
                 };
                 let handle = opened.and_then(|file| if file.kind() == Kind::File { file.share() } else { Err(taaj::files::FileError::Refused(taaj::files::Status::IsDirectory)) });
-                return match handle {
+                match handle {
                     Ok(handle) => {
+                        // The folder last used: only a pick that was
+                        // given (a failed one leaves it).
+                        *last = String::from(chooser::parent(&path));
                         log!("choice {number}: picked {}", shown(&path));
                         answer(channel, Status::Picked, &name, Some(handle));
-                        place.map(|place| Saving { number, channel, path, place, view: None })
+                        return place.map(|place| Saving { number, channel, path, place });
                     }
+                    // Not opened (not readable, not writable, a link to
+                    // nothing, a folder): said in the window, and the
+                    // choice goes on (k279-chooser-1) - before, it was
+                    // answered Failed, and the application had to ask
+                    // again. Nothing was handed out.
                     Err(error) => {
                         log!("choice {number}: could not open {}: {}", shown(&path), error.describe());
                         if let Some(place) = &place {
                             save::give_up(&mut &*files, place);
                         }
-                        answer(channel, Status::Failed, "", None);
-                        None
+                        browser.not_picked(&path, error.describe());
+                        draw(&mut app, &browser, &heading);
                     }
-                };
+                }
             }
         }
     }
@@ -342,18 +407,49 @@ fn end_save(files: &Files, saving: Saving, message: Option<&[u8]>) {
     let _ = taaj::close(saving.channel);
 }
 
+/// Who the log-in last wrote is at the keyboard (`users::session`), for
+/// the machine's chooser's starting folder only (chooser-admin-1): None
+/// if nobody is, or the file cannot be read or is not one - the choice
+/// then starts where the last one was left, as with nobody logged in.
+fn session_file(files: &Files) -> Option<users::session::Session> {
+    let mut bytes = Vec::new();
+    files.read(&format!("/{}", users::session::FILE), |piece| bytes.extend_from_slice(piece)).ok()?;
+    core::str::from_utf8(&bytes).ok().and_then(users::session::parse)
+}
+
+/// Where this chooser's requests come from, and through which files it
+/// chooses: a session's (standard input, its names' `files`; true), or
+/// the machine's service's (startup handles 0 and 1; false).
+fn started() -> Option<(Handle, Handle, bool)> {
+    if let (Some(requests), Some(names)) = (taaj::stdin(), taaj::services()) {
+        return names.lookup("files").ok().map(|files| (requests, files, true));
+    }
+    Some((taaj::startup_handle(0)?, taaj::startup_handle(1)?, false))
+}
+
 fn main() -> i64 {
-    let (Some(requests), Some(files)) = (taaj::startup_handle(0), taaj::startup_handle(1)) else {
-        log!("not started as a service: no requests or files");
+    let Some((requests, files, for_session)) = started() else {
+        log!("not started as a service or for a session: no requests or files");
         return 1;
     };
     let files = Files::new(files);
+    // The folder last used: at first, the top - or, for a session, the
+    // folder the log-in named, its user's home (K279's starting folder).
+    // Only a plain path within its own files: it reaches nothing more.
     let mut last = String::new();
-    // The session `last` belongs to: a new one starts in its home.
-    let mut last_session: Option<users::session::Session> = None;
+    if for_session {
+        if let Some(home) = taaj::arguments().into_iter().next().filter(|home| chooser::plain_folder(home)) {
+            if chooser::Folders::list(&mut Walk(&files), &home, 0).is_ok() {
+                last = home;
+            }
+        }
+    }
+    // The machine's: an administrator's home when their session is new
+    // to it (chooser-admin-1) - only where a choice starts.
+    let mut machine_start = chooser::MachineStart::default();
     let mut saves: Vec<Saving> = Vec::new();
     let mut number = 0u64;
-    log!("ready");
+    log!("ready ({})", if for_session { "for a session, through its files only" } else { "for the machine" });
     loop {
         let mut waited: Vec<Handle> = alloc::vec![requests];
         waited.extend(saves.iter().map(|s| s.channel));
@@ -369,20 +465,23 @@ fn main() -> i64 {
                     let _ = taaj::close(handle);
                 }
             }
-            // Through the files it was picked through.
-            let view = saving.view;
-            let through = view.map(Files::new);
-            end_save(through.as_ref().unwrap_or(&files), saving, received.ok().map(|(n, _)| &message[..n]));
-            if let Some(view) = view {
-                let _ = taaj::close(view);
-            }
+            end_save(&files, saving, received.ok().map(|(n, _)| &message[..n]));
             continue;
         }
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let (n, given) = match taaj::receive(requests, &mut message, &mut handles) {
             Ok(received) => received,
-            Err(_) => return 0,
+            Err(_) => {
+                // The display let go of this chooser (a session's ended,
+                // chooser-session-2): a save still waiting for its Done
+                // is given up - its NAME.saving removed.
+                for saving in saves.drain(..) {
+                    end_save(&files, saving, None);
+                }
+                log!("its requests ended: done");
+                return 0;
+            }
         };
         let (Some(forward), &[channel]) = (Forward::decode(&message[..n]), &handles[..given]) else {
             for &handle in &handles[..given] {
@@ -397,44 +496,28 @@ fn main() -> i64 {
             let _ = taaj::close(channel);
             continue;
         }
-        // Through whose files (chooser-session-1), and from where.
-        let session = match whose(&files) {
-            Whose::Machine => None,
-            Whose::Session(session) => Some(session),
-            Whose::Unknown => {
-                log!("choice {number} for window {}: refused, who is at the keyboard is not known ({} unreadable)", forward.window, shown(users::session::FILE));
-                answer(channel, Status::Failed, "", None);
-                let _ = taaj::close(channel);
-                continue;
-            }
-        };
-        if session != last_session {
-            last = session.as_ref().map(|s| s.home.clone()).unwrap_or_default();
-            last_session = session.clone();
+        // Through this chooser's own files (chooser-session-2): a
+        // session's, its user's view only; the machine's, the whole disk -
+        // reached only by windows of the machine's door (init's programs,
+        // an administrator's session, a machine with no users), never a
+        // user's, whose session has a chooser of its own. Not who is at
+        // the keyboard (`/var/session`): that was chooser-session-1's
+        // rule, which a later log-in changed for windows already open.
+        // Where the machine's starts (chooser-admin-1): in an
+        // administrator's home, the first choice after their log-in -
+        // read from the session file the log-in writes, which decides
+        // only this starting folder, never what is reached: this chooser
+        // has the whole disk whatever it says, and only windows that have
+        // it too come here. A session's chooser has its user's home from
+        // its argument, and never reads the file.
+        if !for_session {
+            let session = session_file(&files);
+            machine_start.choice(session.as_ref().map(|s| (s.admin, s.home.as_str())), &mut last);
         }
-        let view = match &session {
-            Some(s) if !s.admin => match view_of(&files, &s.home) {
-                Some(view) => Some(view),
-                None => {
-                    log!("choice {number} for window {}: refused, the view of /{} could not be opened", forward.window, s.home);
-                    answer(channel, Status::Failed, "", None);
-                    let _ = taaj::close(channel);
-                    continue;
-                }
-            },
-            _ => None,
-        };
-        let through = view.map(Files::new);
-        match serve(through.as_ref().unwrap_or(&files), &forward, channel, &mut last, number) {
-            Some(mut saving) => {
-                saving.view = view;
-                saves.push(saving);
-            }
+        match serve(&files, &forward, channel, &mut last, number) {
+            Some(saving) => saves.push(saving),
             None => {
                 let _ = taaj::close(channel);
-                if let Some(view) = view {
-                    let _ = taaj::close(view);
-                }
             }
         }
     }

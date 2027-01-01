@@ -1,6 +1,7 @@
 //! The xHCI driver and enumeration, against `sim`.
 
 mod dbc;
+mod ehci;
 mod sim;
 mod net;
 mod ncm;
@@ -65,6 +66,19 @@ fn the_controller_is_taken_from_the_firmware_reset_and_started() {
         controller.noop().unwrap();
     }
     assert_eq!(sim.0.borrow().commands.len(), 301);
+}
+
+/// review of k76-devmgr-2, bug 2: ports are said 50 apart per
+/// controller (class::controllers::PORTS), so a controller with a 51st
+/// root port would say it as the next controller's first - and a stick
+/// without a serial number (disks::Identity::same_stick, by port) could
+/// be taken for another. Such a controller is refused, plainly.
+#[test]
+fn a_controller_with_more_root_ports_than_are_said_apart_is_refused() {
+    let sim = Sim::new(usize::from(crate::class::controllers::PORTS) + 1, 2);
+    assert_eq!(start(&sim).err(), Some("the controller has more than 50 root ports: they would be said as the next controller's"));
+    let sim = Sim::new(usize::from(crate::class::controllers::PORTS), 2);
+    assert!(start(&sim).is_ok(), "50 are said apart");
 }
 
 #[test]
@@ -406,13 +420,173 @@ fn a_configuration_shorter_than_its_own_descriptor_is_refused() {
 fn hubs_say_their_ports_and_routes_grow_a_tier_at_a_time() {
     use crate::descriptor::{hub, route_below};
     // QEMU's usb-hub: 9 bytes, 8 ports, power on in 0 * 2 ms.
-    assert_eq!(hub(&[0x09, 0x29, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]), Some((8, 0)));
+    assert_eq!(hub(&[0x09, 0x29, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]), Some((8, 0, 0)));
     assert_eq!(hub(&[0x09, 0x02, 0x08, 0x00, 0x00, 0x00, 0x00]), None);
     assert_eq!(hub(&[0x09, 0x29]), None);
     assert_eq!(route_below(0, 3), Some(0x3));
     assert_eq!(route_below(0x3, 2), Some(0x23));
     assert_eq!(route_below(0x23, 20), Some(0xF23));
     assert_eq!(route_below(0x1_2345, 1), None, "five tiers is the most");
+}
+
+/// usb-hub-deep-1: the translator is the nearest high-speed hub's - a
+/// full-speed device behind a full-speed hub behind a high-speed one
+/// goes through the high-speed hub, on the port the full-speed hub is on.
+#[test]
+fn slow_devices_go_through_the_nearest_high_speed_hub() {
+    use crate::device::translator_for;
+    // On a high-speed hub (slot 4), port 2: that hub's translator.
+    assert_eq!(translator_for(Speed::High, 4, 2, None, Speed::Full), Some((4, 2)));
+    assert_eq!(translator_for(Speed::High, 4, 2, None, Speed::Low), Some((4, 2)));
+    // A high-speed device on it needs none.
+    assert_eq!(translator_for(Speed::High, 4, 2, None, Speed::High), None);
+    // A full-speed hub (slot 5) on that hub's port 2 went through (4, 2):
+    // a keyboard on its port 7 does too - not None, not (5, 7).
+    assert_eq!(translator_for(Speed::Full, 5, 7, Some((4, 2)), Speed::Low), Some((4, 2)));
+    assert_eq!(translator_for(Speed::Full, 5, 7, Some((4, 2)), Speed::Full), Some((4, 2)));
+    // A full-speed hub on a root port (QEMU's usb-hub): none, at any depth.
+    assert_eq!(translator_for(Speed::Full, 5, 7, None, Speed::Full), None);
+    // Behind a USB 3 hub, SuperSpeed only: none.
+    assert_eq!(translator_for(Speed::Super, 6, 1, None, Speed::Super), None);
+}
+
+/// usb-tt-1: a USB 2 hub descriptor's think time is wHubCharacteristics
+/// bits 6:5 (USB 2.0, 11.23.2.1), other bits around it ignored; the
+/// multi-TT interface is alternate setting 1 of class hub, protocol 2.
+#[test]
+fn hubs_say_their_think_time_and_multi_tt_setting() {
+    use crate::descriptor::{hub, multi_tt_interface};
+    for ttt in 0..4u8 {
+        // Individual port power (bit 0), compound (bit 2), indicators
+        // (bit 7) set around it.
+        assert_eq!(hub(&[9, 0x29, 4, 0x85 | ttt << 5, 0, 50, 0, 0, 0xFF]), Some((4, 50, ttt)));
+    }
+    assert_eq!(multi_tt_interface(&hs_hub_config(true)), Some(0));
+    assert_eq!(multi_tt_interface(&hs_hub_config(false)), None, "a single-TT hub's one setting");
+    // Alternate setting 1 of another protocol is not the multi-TT one.
+    let mut other = hs_hub_config(true);
+    other[9 + 9 + 7 + 7] = 1;
+    assert_eq!(multi_tt_interface(&other), None);
+    // Cut short or broken: none, no panic.
+    assert_eq!(multi_tt_interface(&hs_hub_config(true)[..20]), None);
+    assert_eq!(multi_tt_interface(&[9, 2, 30, 0, 1, 1, 0, 0x80, 50, 0, 4]), None);
+}
+
+/// A high-speed hub's configuration: interface 0 (class hub, protocol
+/// 1 for a multi-TT hub's single-TT default, 0 for a single-TT hub),
+/// its status endpoint 0x81; a multi-TT hub's alternate setting 1 too,
+/// protocol 2, the same endpoint (as USB 2.0, 11.23.1 lays it out).
+fn hs_hub_config(multi: bool) -> Vec<u8> {
+    let mut c = std::vec![9, 2, 0, 0, 1, 1, 0, 0xE0, 50];
+    c.extend_from_slice(&[9, 4, 0, 0, 1, 9, 0, u8::from(multi), 0]);
+    c.extend_from_slice(&[7, 5, 0x81, 3, 1, 0, 12]);
+    if multi {
+        c.extend_from_slice(&[9, 4, 0, 1, 1, 9, 0, 2, 0]);
+        c.extend_from_slice(&[7, 5, 0x81, 3, 1, 0, 12]);
+    }
+    let total = (c.len() as u16).to_le_bytes();
+    c[2] = total[0];
+    c[3] = total[1];
+    c
+}
+
+/// A high-speed hub of `ports` ports: device protocol 2 (a TT per port)
+/// with its multi-TT setting if `multi`, else 1 (one TT); think time
+/// `ttt` in its hub descriptor.
+fn hs_hub(ports: usize, multi: bool, ttt: u16) -> sim::Device {
+    let mut d = sim::make::hub(ports);
+    d.speed = 3;
+    d.descriptor[6] = if multi { 2 } else { 1 };
+    d.descriptor[7] = 64;
+    d.config = hs_hub_config(multi);
+    d.hub_characteristics = ttt << 5;
+    d
+}
+
+/// The SET_INTERFACEs a device was sent: (interface, setting).
+fn set_interfaces(sim: &Sim, device: usize) -> Vec<(u16, u16)> {
+    sim.0.borrow().devices[device].requests.iter().filter(|r| r.request_type == 0x01 && r.request == 11).map(|r| (r.index, r.value)).collect()
+}
+
+/// usb-tt-1: a high-speed hub's think time, 0 to 3, reaches its slot
+/// context's TTT (dword 2 bits 17:16) when the controller is told it is
+/// a hub; a single-TT hub is sent no SET_INTERFACE and has no MTT.
+#[test]
+fn a_high_speed_hubs_think_time_reaches_its_slot_context() {
+    for ttt in 0..4u16 {
+        let sim = Sim::new(4, 2);
+        let hub = sim.plug(2, hs_hub(4, false, ttt));
+        let mut controller = start(&sim).unwrap();
+        events(&mut controller);
+        let attached = device::attach(&mut controller, 2).expect("the hub attaches");
+        assert_eq!((attached.speed, attached.hub_ports), (Speed::High, 4));
+        let s = sim.0.borrow();
+        let [s0, s1, s2] = *s.devices[hub].slot_contexts.last().expect("the hub's slot context");
+        assert_eq!(s2 >> 16 & 0b11, u32::from(ttt), "TTT {ttt}");
+        assert_eq!(s2 & 0xFFFF, 0, "a hub on a root port goes through no translator");
+        assert_eq!((s0 >> 26 & 1, s0 >> 25 & 1, s1 >> 24), (1, 0, 4), "Hub, no MTT, 4 ports");
+        drop(s);
+        assert_eq!(set_interfaces(&sim, hub), [], "a single-TT hub keeps its one setting");
+    }
+}
+
+/// usb-tt-1: a multi-TT hub is switched to its multi-TT setting
+/// (SET_INTERFACE 0, 1) before the controller is told it is a hub with
+/// MTT; a full-speed keyboard on it goes through its translator on its
+/// own port with MTT set, and so does a low-speed mouse behind a
+/// full-speed hub on it (the full-speed hub's port does not count: the
+/// translator is the high-speed hub's port 3). The same hub claiming a
+/// TT per port but offering no such setting stays single-TT.
+#[test]
+fn a_multi_tt_hub_is_used_with_a_translator_per_port() {
+    let sim = Sim::new(4, 2);
+    let hub = sim.plug(2, hs_hub(4, true, 2));
+    let keyboard = sim.plug_below(hub, 2, sim::make::keyboard(1));
+    let fs_hub = sim.plug_below(hub, 3, sim::make::hub(4));
+    let mouse = sim.plug_below(fs_hub, 1, sim::make::mouse(2, 8));
+    let mut controller = start(&sim).unwrap();
+    events(&mut controller);
+    let attached = device::attach(&mut controller, 2).expect("the hub attaches");
+    assert_eq!(set_interfaces(&sim, hub), [(0, 1)], "the multi-TT setting chosen");
+    {
+        let s = sim.0.borrow();
+        let [s0, _, s2] = *s.devices[hub].slot_contexts.last().unwrap();
+        assert_eq!((s0 >> 25 & 1, s2 >> 16 & 0b11), (1, 2), "MTT and TTT 2");
+    }
+    let below = device::attach_below(&mut controller, &attached, 2).expect("the keyboard");
+    assert_eq!(below.speed, Speed::Full);
+    let fs = device::attach_below(&mut controller, &attached, 3).expect("the full-speed hub");
+    let slow = device::attach_below(&mut controller, &fs, 1).expect("the mouse behind it");
+    assert_eq!((slow.speed, slow.route), (Speed::Low, 0x13));
+    let s = sim.0.borrow();
+    let tt = |device: usize| {
+        let [s0, _, s2] = s.devices[device].slot_contexts[0];
+        (s0 >> 25 & 1, s2 & 0xFF, s2 >> 8 & 0xFF)
+    };
+    let hub_slot = u32::from(attached.slot);
+    assert_eq!(tt(keyboard), (1, hub_slot, 2));
+    assert_eq!(tt(fs_hub), (1, hub_slot, 3));
+    assert_eq!(tt(mouse), (1, hub_slot, 3));
+    // The full-speed hub's own Configure Endpoint keeps the MTT it
+    // inherited, and has no TTT.
+    let [s0, _, s2] = *s.devices[fs_hub].slot_contexts.last().unwrap();
+    assert_eq!((s0 >> 25 & 1, s2 >> 16 & 0b11, s2 & 0xFFFF), (1, 0, hub_slot | 3 << 8));
+    drop(s);
+
+    // Protocol 2 in its device descriptor, but only one setting.
+    let sim = Sim::new(4, 2);
+    let mut odd = hs_hub(4, false, 0);
+    odd.descriptor[6] = 2;
+    let hub = sim.plug(2, odd);
+    let keyboard = sim.plug_below(hub, 1, sim::make::keyboard(1));
+    let mut controller = start(&sim).unwrap();
+    events(&mut controller);
+    let attached = device::attach(&mut controller, 2).expect("the hub attaches");
+    device::attach_below(&mut controller, &attached, 1).expect("the keyboard");
+    assert_eq!(set_interfaces(&sim, hub), []);
+    let s = sim.0.borrow();
+    assert_eq!(s.devices[hub].slot_contexts.last().unwrap()[0] >> 25 & 1, 0);
+    assert_eq!(s.devices[keyboard].slot_contexts[0][0] >> 25 & 1, 0, "single-TT: no MTT below it");
 }
 
 /// K2: a hub on a root port is configured, told to the controller,
@@ -601,7 +775,9 @@ fn hub_depth_is_the_route_strings_tiers() {
     assert_eq!(descriptor::tiers(0x31), 2);
     assert_eq!(descriptor::tiers(0x5_4321), 5);
     assert_eq!(descriptor::set_hub_depth(2).to_u64(), 0x20 | 12 << 8 | 2 << 16);
-    assert_eq!(descriptor::hub(&[12, 0x2A, 7, 0, 0, 50, 0, 0, 0, 0, 0, 0]), Some((7, 50)));
+    assert_eq!(descriptor::hub(&[12, 0x2A, 7, 0, 0, 50, 0, 0, 0, 0, 0, 0]), Some((7, 50, 0)));
+    // USB 3's wHubCharacteristics bits 6:5 are reserved: no think time.
+    assert_eq!(descriptor::hub(&[12, 0x2A, 7, 0x60, 0, 50, 0, 0, 0, 0, 0, 0]), Some((7, 50, 0)));
 }
 
 /// QEMU's usb-tablet's report descriptor (hw/usb/dev-hid.c), as the
@@ -1042,7 +1218,7 @@ fn a_speaker_is_set_up_and_played_to() {
     let attached = device::attach(&mut controller, 1).expect("enumerated");
     let playing = attached.speaker.expect("a speaker set up");
     assert_eq!(attached.speaker_problem, None);
-    assert_eq!((playing.dci, playing.rate), (2, 48_000));
+    assert_eq!((playing.dci, playing.rate, playing.feedback_dci), (2, 48_000, 0), "QEMU's has no feedback");
     assert_eq!(sim.0.borrow().devices[n].alternates.get(&1), Some(&1), "interface 1 in alternate 1");
     // QEMU's says it takes no SET_CUR of its rate: none asked.
     assert!(!sim.0.borrow().devices[n].requests.iter().any(|r| r.request_type == 0x22));
@@ -1064,6 +1240,83 @@ fn a_speaker_is_set_up_and_played_to() {
     let s = sim.0.borrow();
     assert_eq!(s.devices[n].packets, std::vec![192; 400]);
     assert!(s.devices[n].played.as_ref().unwrap() == &sent, "every byte, in order");
+}
+
+/// k240-uac2-1: a UAC2 DAC at high speed is set up - configured, its
+/// clock asked for its rates (RANGE) and set to 48 kHz (CUR, four
+/// bytes) before its streaming setting (16 bits: alternate 2) - and
+/// plays a batch of 125 us packets; a clock that answers no RANGE is
+/// read with CUR and played at that rate (set to it, as it is
+/// programmable); a clock that says no rate is no speaker.
+#[test]
+fn a_uac2_speaker_is_set_up_by_its_clock() {
+    let sim = Sim::new(4, 2);
+    let n = sim.plug(1, make::uac2_speaker());
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).expect("enumerated");
+    let playing = attached.speaker.expect("a speaker set up");
+    assert_eq!(attached.speaker_problem, None);
+    assert_eq!((playing.rate, playing.speaker.version, playing.speaker.alternate), (48_000, 2, 2));
+    {
+        let s = sim.0.borrow();
+        let d = &s.devices[n];
+        assert_eq!(d.clock_set, Some(48_000));
+        assert_eq!(d.alternates.get(&1), Some(&2));
+        let asked: Vec<(u8, u8)> = d.requests.iter().map(|r| (r.request_type, r.request)).filter(|r| r.0 & 0x60 == 0x20).collect();
+        assert_eq!(asked, std::vec![(0xA1, 2), (0x21, 1)], "RANGE, then CUR set; no endpoint SET_CUR");
+    }
+    let _ = events(&mut controller);
+    // Eight packets of six frames (24 bytes) each: a millisecond.
+    let bytes: Vec<u8> = (0..8 * 24).map(|i| i as u8).collect();
+    controller_write(&sim, layout::STORAGE_DATA, &bytes);
+    let last = controller.queue_isoch(attached.slot, playing.dci, PHYSICAL + layout::STORAGE_DATA as u64, &[24; 8]).unwrap();
+    assert_eq!(events(&mut controller), std::vec![Event::Transfer { trb: last, code: 1, remaining: 0, slot: attached.slot, endpoint: playing.dci }]);
+    assert!(sim.0.borrow().devices[n].played.as_ref().unwrap() == &bytes);
+    // Its feedback endpoint (k240-feedback-1), IN 0x81: DCI 3, with the
+    // OUT one; read once, it says 6 frames a microframe in 16.16.
+    assert_eq!(playing.feedback_dci, 3);
+    let trb = controller.queue_feedback(attached.slot, 3, 4).unwrap();
+    assert_eq!(events(&mut controller), std::vec![Event::Transfer { trb, code: 1, remaining: 0, slot: attached.slot, endpoint: 3 }]);
+    assert_eq!(controller.feedback(attached.slot, 4), &(6u32 << 16).to_le_bytes());
+    assert_eq!(crate::audio::feedback_rate(controller.feedback(attached.slot, 4), true, 48_000), Some(48_000_000));
+    assert_eq!(sim.0.borrow().devices[n].feedback_reads, 1);
+    // A read of an OUT endpoint is refused, and so is a feedback
+    // endpoint that is not IN.
+    assert!(controller.queue_feedback(attached.slot, 2, 4).is_err());
+    assert_eq!(controller.configure_isoch(attached.slot, (0x01, 32, 1), Some((0x02, 4, 4))), Err("a feedback endpoint that is not IN"));
+
+    // No RANGE: CUR read - 44.1 kHz, the one rate.
+    let sim = Sim::new(4, 2);
+    let mut dac = make::uac2_speaker();
+    dac.clock_ranges = None;
+    let n = sim.plug(1, dac);
+    let mut controller = start(&sim).unwrap();
+    let playing = device::attach(&mut controller, 1).expect("enumerated").speaker.expect("a speaker set up");
+    assert_eq!(playing.rate, 44_100);
+    assert_eq!(sim.0.borrow().devices[n].clock_set, Some(44_100), "a programmable clock is set to the rate it said");
+
+    // A clock with no rate at all: not a speaker, said why.
+    let sim = Sim::new(4, 2);
+    let mut dac = make::uac2_speaker();
+    dac.clock_ranges = Some(crate::audio::tests::range_answer(&[]));
+    dac.clock_rate = 0;
+    sim.plug(1, dac);
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).expect("enumerated");
+    assert!(attached.speaker.is_none());
+    assert_eq!(attached.speaker_problem, Some("its clock said no rate"));
+
+    // A fixed clock: its rates asked, its rate not set.
+    let sim = Sim::new(4, 2);
+    let mut dac = make::uac2_speaker();
+    let at = dac.config.windows(4).position(|w| w == [8, 0x24, 0x0A, 0x29]).unwrap();
+    dac.config[at + 4] = 0x01; // internal fixed
+    dac.config[at + 5] = 0x05; // its frequency read only, its validity read
+    let n = sim.plug(1, dac);
+    let mut controller = start(&sim).unwrap();
+    let playing = device::attach(&mut controller, 1).expect("enumerated").speaker.expect("a speaker set up");
+    assert_eq!(playing.rate, 48_000);
+    assert_eq!(sim.0.borrow().devices[n].clock_set, None, "a fixed clock is not set");
 }
 
 fn controller_write(sim: &Sim, at: usize, bytes: &[u8]) {
@@ -1242,11 +1495,282 @@ fn two_controllers_devices_are_told_apart() {
     }
     assert_eq!(Message::Dump.from_controller(controllers::MOST), None);
     // Which controller a slot is on, at each end of each's.
-    for (slot, number) in [(0, 0), (1, 0), (32, 0), (33, 1), (64, 1), (u8::MAX, 1)] {
+    for (slot, number) in [(0, 0), (1, 0), (32, 0), (33, 1), (64, 1), (65, 2), (96, 2), (97, 3), (128, 3), (129, 3), (u8::MAX, 3)] {
         assert_eq!(controllers::of(slot), number, "slot {slot}");
     }
-    // A port past 155 on the second stays a port.
+    // A port past 105 on the fourth stays a port.
     let Message::Attached(mut device) = messages(1).0[0] else { panic!("the first is a device") };
-    device.port = 200;
-    assert!(matches!(Message::Attached(device).from_controller(1), Some(Message::Attached(d)) if d.port == u8::MAX));
+    device.port = 106;
+    assert!(matches!(Message::Attached(device).from_controller(3), Some(Message::Attached(d)) if d.port == u8::MAX));
+}
+
+#[test]
+fn every_controllers_devices_are_told_apart() {
+    // K76 step 2: up to controllers::MOST, each its slots and ports moved
+    // up by its number, and back for its own bus driver.
+    use crate::class::{controllers, Message};
+    assert_eq!(controllers::MOST, 4);
+    for number in 0..controllers::MOST {
+        let (theirs, _) = messages(7);
+        let (ours, _) = messages(7 + number as u8 * controllers::SLOTS);
+        for (message, moved) in theirs.iter().zip(&ours) {
+            let got = message.from_controller(number).expect("a slot that is right");
+            let mut expected = *moved;
+            if let Message::Attached(device) = &mut expected {
+                device.port += number as u8 * controllers::PORTS;
+            }
+            assert_eq!(got, expected, "controller {number}");
+            assert_eq!(controllers::of(7 + number as u8 * controllers::SLOTS), number);
+            if !matches!(message, Message::Attached(_)) {
+                assert_eq!(got.for_controller(), *message, "controller {number}, back");
+            }
+        }
+    }
+    // Ports as said: the fourth's port 3 is 153, never another's.
+    let Message::Attached(device) = messages(1).0[0] else { panic!("the first is a device") };
+    let said: Vec<u8> = (0..controllers::MOST)
+        .map(|n| match Message::Attached(device).from_controller(n) {
+            Some(Message::Attached(d)) => d.port,
+            _ => 0,
+        })
+        .collect();
+    assert_eq!(said, [device.port, device.port + 50, device.port + 100, device.port + 150]);
+}
+
+/// usb-mic-1: what a microphone's events brought, as its class driver
+/// reads it - the `Heard`s, each packet's bytes from its place in the
+/// sound buffer (`base` in DMA memory: the sticks' data, unused here,
+/// standing for it).
+#[derive(Default)]
+struct Recorded {
+    /// Each packet told of: its number and length.
+    packets: Vec<(u32, u16)>,
+    bytes: Vec<u8>,
+    /// Whether the last event drained a stopped recording.
+    drained: bool,
+}
+
+/// Takes the microphone's events until `packets` have been told of (or
+/// no more come), each answered by the listener as the bus driver
+/// answers them; drops the `skip`-th event (counting from 0) as if the
+/// controller never sent it.
+fn record(controller: &mut Controller<Sim>, sim: &Sim, listener: &mut crate::mic::Listener, base: usize, packets: usize, skip: Option<usize>) -> Recorded {
+    let mut got = Recorded::default();
+    let mut seen = 0;
+    while got.packets.len() < packets {
+        let Some(event) = controller.next_event() else { break };
+        let Event::Transfer { slot, endpoint, trb, code, remaining } = event else { continue };
+        assert_eq!((slot, endpoint), (listener.slot, listener.dci));
+        seen += 1;
+        if skip == Some(seen - 1) {
+            continue;
+        }
+        let mut told = Vec::new();
+        got.drained = listener.event(controller, PHYSICAL + base as u64, trb, code, remaining, &mut |m| told.push(m));
+        for m in told {
+            let crate::class::Message::Heard { slot, packet, count, lengths } = m else { panic!("{m:?}") };
+            assert_eq!(slot, listener.slot);
+            for n in 0..usize::from(count) {
+                let number = packet.wrapping_add(n as u32);
+                let length = usize::from(lengths[n]);
+                assert!(length <= listener.packet);
+                let at = base + crate::audio::record_place(number, listener.packet).unwrap();
+                got.bytes.extend_from_slice(&sim.0.borrow().memory[at..at + length]);
+                got.packets.push((number, lengths[n]));
+            }
+        }
+    }
+    got
+}
+
+/// usb-mic-1: a CM108 microphone (its descriptors as lsusb shows a real
+/// one) is set up - configured, its isochronous IN endpoint added, its
+/// buttons' HID interface passed over so its sound is driven, its
+/// streaming interface left in alternate 0 - and, recording, chooses
+/// its setting and rate, and every packet it sends is told of in order
+/// with its own length (47, 48 or 49 frames), its bytes read whole from
+/// its place, round the 48-TRB ring and the places many times.
+#[test]
+fn a_microphone_is_set_up_and_recorded() {
+    let sim = Sim::new(4, 2);
+    let n = sim.plug(1, make::cm108_microphone());
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).expect("enumerated");
+    assert!(attached.functions.iter().all(Option::is_none), "its buttons are not taken as a HID device");
+    assert_eq!((attached.speaker, attached.speaker_problem, attached.microphone_problem), (None, None, None));
+    let mic = attached.microphone.expect("a microphone set up");
+    assert_eq!((mic.dci, mic.rate, mic.packet), (5, 48_000, 100));
+    assert!(sim.0.borrow().devices[n].alternates.get(&1).is_none_or(|&a| a == 0), "no bandwidth until it records");
+    let _ = events(&mut controller);
+
+    let mut listener = crate::mic::Listener::of(attached.slot, &mic, 1000).unwrap();
+    device::listen(&mut controller, attached.slot, &mic, true).unwrap();
+    {
+        let s = sim.0.borrow();
+        let m = s.devices[n].microphone.as_ref().unwrap();
+        assert_eq!(s.devices[n].alternates.get(&1), Some(&1));
+        assert_eq!(m.rate_set, Some(48_000), "its rate set on its endpoint, after its setting");
+    }
+    let base = layout::STORAGE_DATA;
+    assert_eq!(listener.start(&mut controller, PHYSICAL + base as u64), Ok(0));
+    assert_eq!(listener.queued(), 16, "16 ms asked for");
+    let got = record(&mut controller, &sim, &mut listener, base, 1000, None);
+    assert_eq!(got.packets.len(), 1000);
+    let pattern = [48u16, 48, 49, 48, 47, 48, 48, 48, 48];
+    for (k, &(number, length)) in got.packets.iter().enumerate() {
+        assert_eq!(number, k as u32, "in order, from 0");
+        assert_eq!(length, 2 * pattern[k % pattern.len()], "packet {k}'s own length");
+    }
+    let sent = sim.0.borrow().devices[n].microphone.as_ref().unwrap().sent.clone();
+    assert!(got.bytes == sent[..got.bytes.len()], "every byte, in order");
+    assert_eq!(listener.queued(), 16, "each packet heard is followed by the next asked for");
+    assert_eq!((listener.heard, listener.missed), (1000, 0));
+
+    // Three more heard, not yet said (eight are said at a time).
+    for _ in 0..3 {
+        let Some(Event::Transfer { trb, code, remaining, .. }) = controller.next_event() else { panic!("an event") };
+        let mut told = Vec::new();
+        listener.event(&mut controller, PHYSICAL + base as u64, trb, code, remaining, &mut |m| told.push(m));
+        assert!(told.is_empty());
+    }
+    // Stopped: nothing more asked for; what was asked comes, then the
+    // setting is left - and the three, with the last ones, are said.
+    assert!(!listener.stop());
+    let rest = record(&mut controller, &sim, &mut listener, base, 100, None);
+    assert_eq!(rest.packets.iter().map(|p| p.0).collect::<Vec<u32>>(), (1000..1019).collect::<Vec<u32>>());
+    assert!(rest.drained, "drained once the last came");
+    assert_eq!(listener.queued(), 0);
+    device::listen(&mut controller, attached.slot, &mic, false).unwrap();
+    assert_eq!(sim.0.borrow().devices[n].alternates.get(&1), Some(&0));
+    assert!(events(&mut controller).is_empty(), "nothing asked for");
+
+    // Again: its numbers go on from where they were.
+    device::listen(&mut controller, attached.slot, &mic, true).unwrap();
+    assert_eq!(listener.start(&mut controller, PHYSICAL + base as u64), Ok(1019));
+    let again = record(&mut controller, &sim, &mut listener, base, 50, None);
+    assert_eq!(again.packets.first().map(|p| p.0), Some(1019));
+}
+
+/// usb-mic-1: a packet the controller could not read in its interval
+/// (Missed Service) is told of as 0 bytes, and one whose event never
+/// came is told of as 0 bytes once a later one's comes - the numbers
+/// stay whole, so the recording keeps its time; an event for a TRB not
+/// asked for changes nothing.
+#[test]
+fn a_microphones_missed_packets_are_told_of_as_nothing() {
+    let sim = Sim::new(4, 2);
+    let n = sim.plug(1, make::cm108_microphone());
+    sim.0.borrow_mut().devices[n].microphone.as_mut().unwrap().missed = std::vec![5, 6, 40];
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).unwrap();
+    let mic = attached.microphone.unwrap();
+    let _ = events(&mut controller);
+    let mut listener = crate::mic::Listener::of(attached.slot, &mic, 1000).unwrap();
+    device::listen(&mut controller, attached.slot, &mic, true).unwrap();
+    let base = layout::STORAGE_DATA;
+    listener.start(&mut controller, PHYSICAL + base as u64).unwrap();
+    // The 20th event is lost.
+    let got = record(&mut controller, &sim, &mut listener, base, 100, Some(20));
+    let numbers: Vec<u32> = got.packets.iter().map(|p| p.0).collect();
+    assert_eq!(numbers, (0..numbers.len() as u32).collect::<Vec<u32>>(), "every number, in order");
+    assert!(numbers.len() >= 100);
+    for (k, &(_, length)) in got.packets.iter().enumerate() {
+        assert_eq!(length == 0, [5, 6, 20, 40].contains(&k), "packet {k}: {length}");
+    }
+    assert_eq!(listener.missed, 4);
+    // What did come is every byte the device sent but the lost event's.
+    let sent = sim.0.borrow().devices[n].microphone.as_ref().unwrap().sent.clone();
+    let before_20: usize = got.packets[..20].iter().map(|p| usize::from(p.1)).sum();
+    let lost = 2 * [48usize, 48, 49, 48, 47, 48, 48, 48, 48][20 % 9];
+    assert!(got.bytes[..before_20] == sent[..before_20]);
+    assert!(got.bytes[before_20..] == sent[before_20 + lost..before_20 + lost + got.bytes.len() - before_20]);
+    // An event naming a TRB not asked for: nothing told, nothing changed.
+    let queued = listener.queued();
+    let mut told = Vec::new();
+    assert!(!listener.event(&mut controller, PHYSICAL + base as u64, 0xDEAD_0000, 23, 0, &mut |m| told.push(m)));
+    assert!(told.is_empty());
+    assert_eq!(listener.queued(), queued);
+}
+
+/// usb-mic-1: a C-Media headset (lsusb's descriptors) - its speaker and
+/// its microphone both set up in the one slot, its buttons passed over;
+/// configuring the microphone's endpoint leaves the speaker's as it was:
+/// it plays while the microphone records.
+#[test]
+fn a_headset_plays_and_records_at_once() {
+    let sim = Sim::new(4, 2);
+    let n = sim.plug(1, make::cmedia_headset());
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).expect("enumerated");
+    assert!(attached.functions.iter().all(Option::is_none));
+    let playing = attached.speaker.expect("its speaker");
+    let mic = attached.microphone.expect("its microphone");
+    assert_eq!((playing.dci, mic.dci, mic.packet), (2, 5, 100));
+    assert_eq!(sim.0.borrow().devices[n].alternates.get(&1), Some(&1), "the speaker's setting");
+    assert!(sim.0.borrow().devices[n].alternates.get(&2).is_none(), "the microphone's not yet");
+    // Configured once.
+    assert_eq!(sim.0.borrow().devices[n].requests.iter().filter(|r| r.request == 9 && r.request_type == 0).count(), 1);
+    let _ = events(&mut controller);
+    let mut listener = crate::mic::Listener::of(attached.slot, &mic, 1000).unwrap();
+    device::listen(&mut controller, attached.slot, &mic, true).unwrap();
+    let base = layout::STORAGE_DATA;
+    listener.start(&mut controller, PHYSICAL + base as u64).unwrap();
+    // A speaker's batch between the microphone's packets.
+    let out: Vec<u8> = (0..960).map(|i| (i * 3) as u8).collect();
+    controller_write(&sim, base, &out);
+    let last = controller.queue_isoch(attached.slot, playing.dci, PHYSICAL + base as u64, &[192; 5]).unwrap();
+    let mut spoke = false;
+    let mut heard = 0;
+    while let Some(event) = controller.next_event() {
+        match event {
+            Event::Transfer { endpoint: 2, trb, code, .. } => {
+                assert_eq!((trb, code), (last, 1));
+                spoke = true;
+            }
+            Event::Transfer { endpoint: 5, trb, code, remaining, .. } => {
+                if heard < 64 {
+                    listener.event(&mut controller, PHYSICAL + base as u64, trb, code, remaining, &mut |_| ());
+                }
+                heard += 1;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(spoke && heard >= 64);
+    assert!(sim.0.borrow().devices[n].played.as_ref().unwrap() == &out);
+    assert_eq!(listener.heard, 64);
+}
+
+/// usb-mic-1: a UAC2 headset at high speed whose microphone runs from
+/// the speaker's clock: the clock is set once (the speaker's 48 kHz),
+/// the microphone records at that rate - 24-bit samples in four bytes,
+/// six frames a microframe, asked for in packets of its largest (32
+/// bytes: under two intervals' 48) - and its 125 us packets are kept
+/// 6 ms ahead, the ring's most.
+#[test]
+fn a_uac2_microphone_records_at_its_clocks_rate() {
+    let sim = Sim::new(4, 2);
+    let n = sim.plug(1, make::uac2_headset());
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).expect("enumerated");
+    let mic = attached.microphone.expect("its microphone");
+    assert_eq!(attached.microphone_problem, None);
+    assert_eq!((mic.rate, mic.packet, mic.setting.clock), (48_000, 32, 0x29));
+    assert_eq!(sim.0.borrow().devices[n].clock_set, Some(48_000));
+    // The speaker's feedback endpoint (IN 0x81) is not the microphone's
+    // to take; nor is an OUT endpoint, or endpoint 0.
+    assert_eq!(controller.configure_isoch_in(attached.slot, 0x81, 4, 1), Err("an endpoint configured already"));
+    assert_eq!(controller.configure_isoch_in(attached.slot, 0x02, 32, 1), Err("not an IN endpoint, or endpoint 0"));
+    assert_eq!(controller.configure_isoch_in(attached.slot, 0x80, 32, 1), Err("not an IN endpoint, or endpoint 0"));
+    let _ = events(&mut controller);
+    let mut listener = crate::mic::Listener::of(attached.slot, &mic, 125).unwrap();
+    device::listen(&mut controller, attached.slot, &mic, true).unwrap();
+    assert_eq!(sim.0.borrow().devices[n].microphone.as_ref().unwrap().rate_set, None, "UAC2: no endpoint rate");
+    let base = layout::STORAGE_DATA;
+    listener.start(&mut controller, PHYSICAL + base as u64).unwrap();
+    assert_eq!(listener.queued(), crate::audio::RECORD_QUEUED_MAX);
+    let got = record(&mut controller, &sim, &mut listener, base, 400, None);
+    assert!(got.packets.iter().all(|p| p.1 == 24));
+    let sent = sim.0.borrow().devices[n].microphone.as_ref().unwrap().sent.clone();
+    assert!(got.bytes == sent[..got.bytes.len()]);
 }

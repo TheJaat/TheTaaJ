@@ -47,5 +47,5 @@ A controller also gave a place to 8 devices at most. A laptop uses up several be
 ## Testing note
 
 - Automated: `make usbtwo64-test` (in `make test64`), three machines at once: `both` (twelve devices on the second controller, hubs in a row, a serial and a network adapter, each driver restarted), `silent` (the second driver stopped), `system` (started from a stick on the second). Host: `cd usb && cargo test` (`two_controllers_devices_are_told_apart` has every message), `cd devices && cargo test`.
-- "port 101" and up in `[usbhid]`, `[usbstorage]` and `[usbserial]` lines is the second controller's port 1 and up.
+- "port 51" and up in `[usbhid]`, `[usbstorage]` and `[usbserial]` lines is the second controller's port 1 and up, "port 101" the third's, "port 151" the fourth's (50 apart since K76 step 2, `usb::class::controllers::PORTS`; "port 101" was the second's when there were two).
 - By hand: on a real PC, a keyboard in every port in turn (`docs/milestones/real-pc-list.md`).

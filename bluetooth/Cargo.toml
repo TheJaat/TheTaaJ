@@ -8,3 +8,16 @@ publish = false
 [dependencies]
 # SDP (bt-sdp-1): a HID device's report descriptor, read by its parser.
 hid = { path = "../hid" }
+# SMP (bt-smp-1): P-256 for the pairing's keys, AES and AES-CMAC for its
+# functions.
+crypto = { path = "../crypto" }
+
+[features]
+# A simulated radio with two LE keyboards behind it (bt-sim-1): what
+# btsim runs in usbbt's place, for a boot test without a radio.
+sim = []
+
+[dev-dependencies]
+# The tests type through the keyboard's path to the shell, as btd does
+# (bt-sim-1): BootKeyboard, the PS/2 decoder, terminal bytes.
+input = { path = "../input" }

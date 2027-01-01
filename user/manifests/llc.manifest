@@ -1,0 +1,10 @@
+# llc (LLVM's compiler from its IR on TheTaaJ, M4): `llc -O2 x.ll -o x.s`
+# or `-filetype=obj`, by name, from /bin, signed.
+#   files     the .ll or .bc it reads, the .s or .o it writes
+#   tmp       input and output kept in /tmp
+#   dev       /dev/null (-o /dev/null)
+# Not packages: it reads no header or library. Not init: it starts no
+# program. Not proc (as clang).
+uses files
+uses tmp
+uses dev

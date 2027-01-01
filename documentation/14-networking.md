@@ -105,7 +105,7 @@ The layers are listed at the top of the crate:
 
 Each layer reads one small number and picks who is next: the EtherType picks ARP, IPv4 or IPv6; the IP protocol number picks ICMP, UDP or TCP; the port picks the program. The stack's `receive_on` is the first of those decisions:
 
-`net/src/stack.rs:1081-1087`
+`net/src/stack.rs:2152-2158`
 ```rust
         let received = match ethernet::parse(frame) {
             Some(frame) if frame.kind == ethernet::TYPE_ARP => self.receive_arp(frame.payload, on, now, wire),
@@ -167,7 +167,7 @@ The receive ring is a row of empty mailboxes outside a house: the postman (the c
 
 There are two drivers, both ordinary ring-3 programs: `nic` for the virtio card (QEMU's own; PCI on the PC, memory-mapped on AArch64) and `e1000` for Intel's 82540EM and 82574L (entry 087). Everything that does not depend on the card is in one shared module, `taaj::nic_service`, and a driver only has to provide a `Card`:
 
-`user/src/nic_service.rs:49-63`
+`user/src/nic_service.rs:59-93`
 ```rust
 pub trait Card {
     /// Its Ethernet address.
@@ -190,10 +190,15 @@ A **trait** in Rust is a list of functions a type promises to have, like an inte
 
 The e1000's receive loop shows the descriptor ring and the "DD" (descriptor done) bit the card sets:
 
-`e1000/src/lib.rs:504-545`
+`e1000/src/lib.rs:643-697`
 ```rust
     pub fn receive(&mut self, mut pass: impl FnMut(Option<&[u8]>, bool)) -> usize {
         let mut taken = 0;
+        // The last descriptor given back: the card told once, at the end
+        // (net-fast-1; a register write is an exit to the hypervisor, and
+        // Linux's e1000 too writes RDT once for many) - with
+        // `give_back_in_batches`, only once RX_TELL_AFTER are untold.
+        let mut given = None;
         while taken < RX_DESCRIPTORS {
             let at = layout::RX_RING + self.rx_next * desc::SIZE;
             let status = self.dma.read8(at + desc::RX_STATUS);
@@ -203,13 +208,42 @@ The e1000's receive loop shows the descriptor ring and the "DD" (descriptor done
             // The rest of the descriptor, and the buffer, are read only
             // after DD was seen.
             fence(Ordering::Acquire);
-            // ...
+            let length = usize::from(self.dma.read16(at + desc::LENGTH)).min(BUFFER);
+            let errors = self.dma.read8(at + desc::RX_ERRORS);
+            let whole = status & desc::EOP != 0;
+            // Checked: the card looked at both sums (it did not say to
+            // ignore it), and found no error in either. A sum it found
+            // wrong is not a reason to drop the frame: it goes on
+            // unchecked, and is checked again in software - QEMU's
+            // 82574L calls some right ones wrong (K58: losing them took
+            // TCP in from 26 MB/s to 4).
+            let sums_wrong = errors & (desc::RX_TCPE | desc::RX_IPE) != 0;
+            let checked = !sums_wrong && status & desc::RX_IXSM == 0 && status & (desc::RX_TCPCS | desc::RX_IPCS) == desc::RX_TCPCS | desc::RX_IPCS;
+            let errors = errors & !(desc::RX_TCPE | desc::RX_IPE);
+            if whole && !self.rx_discarding && errors == 0 {
+                pass(Some(self.dma.slice(layout::RX_BUFFERS + self.rx_next * BUFFER, length)), checked);
+            } else if whole {
+                // The last piece of a frame too big for a buffer, or a
+                // damaged one: one frame lost.
+                pass(None, false);
+            }
+            // Not the end of a frame: its other pieces follow.
+            self.rx_discarding = !whole;
+
             // Given back: status cleared, then it is the card's again.
             self.dma.write8(at + desc::RX_STATUS, 0);
-            fence(Ordering::Release);
-            self.bus.write(reg::RDT, self.rx_next as u32);
+            given = Some(self.rx_next);
             self.rx_next = (self.rx_next + 1) % RX_DESCRIPTORS;
             taken += 1;
+        }
+        self.rx_untold += taken;
+        if let Some(last) = given {
+            if !self.rx_batching || self.rx_untold >= RX_TELL_AFTER {
+                self.rx_untold = 0;
+                // Every status cleared before the card may take them again.
+                fence(Ordering::Release);
+                self.bus.write(reg::RDT, last as u32);
+            }
         }
         taken
     }
@@ -267,17 +301,29 @@ The stack is a clerk at a sorting desk who is handed one parcel at a time and a 
 
 The checksum is one function, used for IPv4, ICMP, UDP and TCP:
 
-`net/src/checksum.rs:16-34`
+`net/src/checksum.rs:28-75`
 ```rust
-pub fn add(mut sum: u32, data: &[u8]) -> u32 {
-    let (words, rest) = data.as_chunks::<2>();
-    for word in words {
-        sum += u32::from(u16::from_be_bytes(*word));
-    }
-    if let [last] = rest {
-        sum += u32::from(*last) << 8;
+pub fn add(sum: u32, data: &[u8]) -> u32 {
+    let even = data.len() & !1;
+    let mut sum = sum + u32::from(sum_even(&data[..even]));
+    if let Some(&last) = data.get(even) {
+        sum += u32::from(last) << 8;
     }
     sum
+}
+// ...
+fn sum_even(data: &[u8]) -> u16 {
+    let (blocks, rest) = data.as_chunks::<32>();
+    let (mut a, mut b) = (0u64, 0u64);
+    for block in blocks {
+        let (words, _) = block.as_chunks::<4>();
+        a += u64::from(u32::from_le_bytes(words[0])) + u64::from(u32::from_le_bytes(words[1]));
+// ...
+    let mut s = (a & 0xFFFF_FFFF) + (a >> 32) + (b & 0xFFFF_FFFF) + (b >> 32);
+    while s >> 16 != 0 {
+        s = (s & 0xFFFF) + (s >> 16);
+    }
+    (s as u16).swap_bytes()
 }
 
 /// Folds the carries back in and inverts: the checksum to put in a
@@ -290,7 +336,7 @@ pub fn finish(mut sum: u32) -> u16 {
 }
 ```
 
-`as_chunks::<2>()` splits a slice into two-byte arrays plus a leftover; the sizes are known to the compiler, so no index can be out of range. `if let [last] = rest` is a *slice pattern*: it matches only when exactly one byte is left over.
+`as_chunks::<32>()` splits a slice into 32-byte arrays plus a leftover; the sizes are known to the compiler, so no index can be out of range. The words are added eight 32-bit little-endian numbers at a time into two 64-bit sums, not one 16-bit big-endian word at a time (net-fast-1): the ones' complement sum is the same whichever order each word's two bytes are read in, with the result's two bytes swapped (RFC 1071 2(B)), and since 2^16 is 1 modulo 0xFFFF a 32-bit number counts as its two halves. Two bytes a step had made the sums a large part of the network service's time. The result is not the plain sum of the words but one equal to it modulo 0xFFFF, and zero only when every word is - all that `finish` reads. `if let Some(&last) = data.get(even)` takes the odd byte left over, if there is one.
 
 Reading an IPv4 header follows the rule "never believe a length": every stated length is checked against the bytes really there before anything is sliced.
 
@@ -344,7 +390,7 @@ Reading an IPv4 header follows the rule "never believe a length": every stated l
 
 The **stack** (`net/src/stack.rs`) is what behaves like a machine. Frames to send go out through a `Wire`:
 
-`net/src/stack.rs:285-320`
+`net/src/stack.rs:332-375`
 ```rust
 pub trait Wire {
     fn send(&mut self, frame: &[u8]);
@@ -369,7 +415,7 @@ The trait has *default methods* (`send_on` has a body, so a type only has to wri
 
 The stack's whole interface takes `now`, a number of milliseconds that is only ever compared:
 
-`net/src/stack.rs:1067-1567` (four signatures from it, at lines 832, 1103, 1163 and 1332)
+`net/src/stack.rs:2114-2541` (four signatures from it, at lines 832, 1103, 1163 and 1332)
 ```rust
     pub fn receive<'a>(&mut self, frame: &'a [u8], now: u64, wire: &mut dyn Wire) -> Received<'a> {
     // ...
@@ -384,13 +430,13 @@ The stack's whole interface takes `now`, a number of milliseconds that is only e
 
 **ARP.** The stack answers "who has my address?" to the asker alone, and refuses to believe anyone else claiming its address:
 
-`net/src/stack.rs:1099-1129`
+`net/src/stack.rs:2170-2200`
 ```rust
     fn receive_arp<'a>(&mut self, payload: &[u8], on: usize, now: u64, wire: &mut dyn Wire) -> Received<'a> {
         let Some(packet) = arp::parse(payload) else {
             return Received::Dropped(Why::Malformed);
         };
-        let config = self.interfaces[on];
+        let config = self.tables.interfaces[on];
         // Someone else saying they have this interface's address: not
         // believed, and not answered.
         if packet.sender_ip == config.address {
@@ -429,7 +475,7 @@ send_udp(... to 10.0.2.2 ...)
                                after 3 tries the packets are dropped
 ```
 
-`net/src/stack.rs:81-87`
+`net/src/stack.rs:92-98`
 ```rust
 /// How often "who has this address?" is asked before giving up, and
 /// how long each answer is waited for.
@@ -442,14 +488,14 @@ pub const ARP_KEEP_MS: u64 = 60_000;
 
 **Ping.** A ping sent to everyone is not answered, because if every machine answered, one forged packet would make a whole network shout at one address:
 
-`net/src/stack.rs:1163-1172`
+`net/src/stack.rs:2242-2251`
 ```rust
                 match message.kind {
                     // A ping to everyone is not answered: a way to make
                     // a whole network shout at one address.
                     icmp::ECHO_REQUEST if !to_everyone && message.data.len() <= ECHO_DATA_MAX => {
-                        self.out[INNER_AT + icmp::HEADER..][..message.data.len()].copy_from_slice(message.data);
-                        let length = icmp::write(&mut self.out[INNER_AT..], icmp::ECHO_REPLY, 0, message.rest, message.data.len());
+                        self.frame.out[INNER_AT + icmp::HEADER..][..message.data.len()].copy_from_slice(message.data);
+                        let length = icmp::write(&mut self.frame.out[INNER_AT..], icmp::ECHO_REPLY, 0, message.rest, message.data.len());
                         self.counters.echoes_answered += 1;
                         self.dispatch(Ip::V4(header.source), ipv4::PROTOCOL_ICMP, length, now, wire);
                         Received::Handled
@@ -547,7 +593,7 @@ connection.shutdown()                // "no more from me"
 
 **Numbers that go round.** Sequence numbers are 32 bits; after 4294967295 comes 0. So "a is before b" cannot be `a < b`:
 
-`net/src/tcp.rs:126-135`
+`net/src/tcp.rs:132-141`
 ```rust
 /// `a` comes before `b`. The numbers go round - after 0xFFFFFFFF comes
 /// 0 - so "before" means "less than half the circle behind": the
@@ -591,7 +637,7 @@ fn after(a: u32, b: u32) -> bool {
 
 **Measuring the wait.** Each acknowledgment of a timed segment feeds RFC 6298's formula:
 
-`net/src/tcp.rs:993-1006`
+`net/src/tcp.rs:1159-1172`
 ```rust
     fn measured(&mut self, took: u64) {
         match self.smoothed {
@@ -613,7 +659,7 @@ The wait used is `rto` doubled once per timeout since the last acknowledgment (`
 
 **A timeout** sends everything from the oldest unacknowledged byte again, and starts the congestion window again from one segment:
 
-`net/src/tcp.rs:950-979`
+`net/src/tcp.rs:1115-1145`
 ```rust
         if self.timer.is_some_and(|timer| now >= timer) {
             self.timer = None;
@@ -651,7 +697,7 @@ A SYN is tried 4 more times (1 + 2 + 4 + 8 + 16 = 31 seconds), data 6. When the 
 
 **Fast retransmit.** Waiting for the timer is slow when only one segment in the middle was lost. The receiver then answers every later segment with the *same* acknowledgment. Three such **duplicate ACKs** in a row and the missing segment is sent at once, and the congestion window is halved:
 
-`net/src/tcp.rs:1281-1286`
+`net/src/tcp.rs:1459-1464`
 ```rust
                 self.duplicates = self.duplicates.saturating_add(1);
                 if self.duplicates == 3 {
@@ -661,18 +707,30 @@ A SYN is tried 4 more times (1 + 2 + 4 + 8 + 16 = 31 seconds), data 6. When the 
                     self.congestion_window = self.slow_start_until;
 ```
 
-**Congestion window growth** on each acknowledgment: by the bytes acknowledged (at most a segment) during slow start, by about one segment per round trip after:
+**Congestion window growth** on each acknowledgment, counted in bytes acknowledged (RFC 3465, K228): by the bytes acknowledged (at most two segments) during slow start, by one segment for each window's worth acknowledged after:
 
-`net/src/tcp.rs:1084-1093`
+`net/src/tcp.rs:1250-1271`
 ```rust
         self.backoff = 0;
         let mss = self.mss as u32;
+        // Counted in bytes acknowledged (K228, RFC 3465's appropriate
+        // byte counting): an acknowledgment may cover many segments - a
+        // receiver that answers every second one, or a batch, or a
+        // segment the card cut up. In slow start, what it covers, up to
+        // two segments (L = 2); after it, one segment for each window's
+        // worth acknowledged, however many answers that took.
         let more = if data == 0 {
             0
         } else if self.congestion_window < self.slow_start_until {
-            (data as u32).min(mss)
+            (data as u32).min(2 * mss)
         } else {
-            (mss * mss / self.congestion_window).max(1)
+            self.bytes_acknowledged = self.bytes_acknowledged.saturating_add(data as u32);
+            if self.bytes_acknowledged >= self.congestion_window {
+                self.bytes_acknowledged -= self.congestion_window;
+                mss
+            } else {
+                0
+            }
         };
         self.congestion_window = (self.congestion_window + more).min(1 << 20);
 ```
@@ -681,7 +739,7 @@ It starts at 10 segments (`FIRST_SEGMENTS`, RFC 6928). This is roughly the class
 
 **What arrives ahead of a gap** is written straight into the receive buffer where it will belong, and up to four such pieces are tracked (`AHEAD = 4`). When the missing segment comes, everything it joins up with is delivered at once:
 
-`net/src/tcp.rs:1340-1353`
+`net/src/tcp.rs:1519-1532`
 ```rust
         let taken = self.receive.push(payload);
         self.receive_next = self.receive_next.wrapping_add(taken as u32);
@@ -707,7 +765,7 @@ arrives:  1001..2461   -> delivered 1001..5381, acknowledgment 5381
 
 **Old segments must undo nothing.** Most conditions in `segment_synchronized` exist so that a late, old segment (an old ACK, an old window, an old FIN) changes nothing. A RST is believed only with exactly the number expected next (RFC 5961); a RST that is merely close is answered with where this side is:
 
-`net/src/tcp.rs:1221-1228`
+`net/src/tcp.rs:1399-1406`
 ```rust
         if segment.has(RST) {
             if segment.sequence == expected {
@@ -721,7 +779,7 @@ arrives:  1001..2461   -> delivered 1001..5381, acknowledgment 5381
 
 **The simulated network.** The test that matters most runs two connections through a network that loses, doubles and delays segments, using a seeded random number generator (`Dice`) so that any failure can be replayed:
 
-`net/src/tcp.rs:2402-2411`
+`net/src/tcp.rs:2778-2787`
 ```rust
             for (to_b, sent) in outgoing {
                 if dice.roll(100) < lost {
@@ -737,7 +795,17 @@ arrives:  1001..2461   -> delivered 1001..5381, acknowledgment 5381
 
 `everything_arrives_once_and_in_order_over_a_network_that_loses_doubles_and_delays` (`net/src/tcp.rs:2409-2437`) sends 60000 and 45000 bytes both ways with 0, 5, 10 and 25 segments in a hundred lost, over many seeds, including tiny buffers whose windows shut and open all the time. Simulated time costs nothing, so "an hour of simulated time" runs in milliseconds.
 
-The **stack** keeps up to 64 connections (`TCP_CONNECTIONS`) and 16 listened ports, finds a segment's connection by its four numbers (both ports, the other address), makes a new connection when a SYN comes for a listened port (if fewer than `TCP_BACKLOG` = 16 are waiting there), and answers everything else with a RST made so that its sender believes it. A RST itself is never answered: two machines could say "no" to each other for ever (`net/src/stack.rs:1652-1664`).
+The **stack** keeps up to 256 connections for the machine (`TCP_CONNECTIONS`; 64 before K203) and 64 listened ports (`TCP_LISTENERS`; 16 before), finds a segment's connection by its four numbers (both ports, the other address), makes a new connection when a SYN comes for a listened port (if fewer than `TCP_BACKLOG` = 16 are waiting there), and answers everything else with a RST made so that its sender believes it. A RST itself is never answered: two machines could say "no" to each other for ever (`Shard::receive` in net/src/stack.rs). A connection from this machine to a port of its own that is listened on is refused at once (ENOBUFS) when the other end would find no place, and a SYN from this machine itself that finds none is answered with a RST; before K203 such a SYN was dropped and the program waited out its tries, 31 seconds.
+
+Since K203's first steps (entry k203-split-1) the stack is split in three, still served by one thread: `Tables` (interfaces, routes, routers, filter, offloads, IPv6's addresses: read-mostly, published as an `Arc`, changed only by the control path), `Neighbours` (ARP's and Neighbour Discovery's answers and the frames held for them), and `Shard`s, each owning its connections, their held-back acknowledgments, the frame being built for them and their counters. A connection is on the shard a keyed hash of its ends picks (`shard_of`: BLAKE2s with the stack's secret, so nobody outside can aim at one shard) from its first segment to its last; frames to this machine itself go on the queue of the shard of the connection they are for. The service uses one shard; `Stack::with_shards` makes up to `SHARDS_MAX` = 4, sharing the 256 places out, for the later steps (docs/design/net-per-connection.md on design-j78-k203-1).
+
+Since K203 step 3 (entry k203-threads-1) the service has two threads: a **control thread** and a **shard thread**. The control thread keeps the cards, the requests, the UDP sockets, ARP and Neighbour Discovery, DHCP, the routes and the listeners. The shard thread keeps the connections: their streams to their programs, their rings, their clocks, and handing new ones to the listeners. The control thread splits its shard off (`Stack::split`) once DHCP has answered, and the shard thread serves it on a port of its own.
+- **A TCP segment from a card** is checked by nobody on the control thread. Its ends are hashed (`away`) and the frame goes onto that shard's queue whole, with a doorbell (`Wire::wake`, a channel message that is sent once until it is heard). The shard thread takes its queue in batches (`serve`) and does the checksum and the connection's work. An ICMP error about a TCP segment goes the same way, and so do the two things only the control path learns: an address that never answered (`GaveUp`) and a port no longer listened on (`Unlisten`). A frame from this machine to itself goes onto the queue of the shard it is for.
+- **What the threads share** is in `Common` (net/src/stack.rs): `Neighbours` behind a reader-writer lock (every send reads it; only a learned or forgotten address writes), the loopback queues, the listened ports, the ports in use, each shard's load, the published tables with a generation number, each shard's published counters, and the IPv4 identification counter (an atomic). The locks are spin locks of the crate's own (`net::sync`), which give the CPU away (`taaj::yield_now`) while they wait. None is held while a frame goes to the card, and none is taken inside another, so they cannot deadlock.
+- **A frame waiting for an address** goes onto that address's wait list, whichever thread sent it. One question is asked. The answer, which the control thread takes, sends every frame on the list in the order they were held.
+- **The tables** change only on the control thread. Every change is published (`TablesMut`), and a shard thread takes the new one at the start of its next turn (`refresh`).
+- **A connection from a program**: the control thread picks the port, sets it aside (`reserve_port`) and gives the order to the shard thread, which makes the connection and answers the program.
+- `netinfo` says the shards and each one's connections (INFO's answer has them after its `Info`). With one shard thread the service uses up to two CPUs. `TAAJ_NET_SHARDS` at build time spreads the connections over 2 to 4 shard threads (step 4). It stays at one: with four, a loopback connection's two ends are usually on two threads, every segment crosses between them through a queue and a doorbell, and loopback was slower in total and per connection. That failed step 4's measured gate (entry k203-threads-1 has the numbers).
 
 ### Why this way
 
@@ -781,7 +849,7 @@ The service is `user/src/bin/net.rs`. It owns the card's frames of three kinds (
 
 On a connection's channel, each message starts with one byte saying what it is:
 
-`kernel/abi/src/lib.rs:4919-4931`
+`kernel/abi/src/lib.rs:9140-9152`
 ```rust
     /// `[STREAM_DATA, bytes...]`: the next bytes of the stream. From a
     /// program: to be sent. To a program: what arrived.
@@ -798,19 +866,13 @@ On a connection's channel, each message starts with one byte saying what it is:
     pub const STREAM_DATA_MAX: usize = super::MESSAGE_MAX as usize - 1;
 ```
 
-**Back-pressure in both directions.** Neither the network nor the program may make the service keep unlimited bytes. The service only *waits on* a stream's channel while the connection has room for a whole message:
+**Back-pressure in both directions.** Neither the network nor the program may make the service keep unlimited bytes. The service - the thread of the shard that has the connection (K203) - only *waits on* a stream's channel while the connection has room for a whole message, or while it is being made (to hear its program go):
 
-`user/src/bin/net.rs:1549-1573`
+`user/src/bin/net.rs:1942-1963`
 ```rust
-    /// What to wait on besides the card and the requests: written to
-    /// `handles` and `which`, the count returned. A stream's channel
-    /// is among them only while its connection has room for a whole
-    /// message (or expects none: then it is watched for its program
-    /// going away) - that is what makes a program wait when the
-    /// network is slower than it is.
+    /// What to wait on: its streams (as `Service::watched` says of the
+    /// rest), and its doorbell.
     fn watched(&self, wanted: &mut alloc::vec::Vec<(u64, Handle)>) {
-        let sockets = self.sockets.iter().enumerate().filter_map(|(n, socket)| Some((socket.as_ref()?.channel, Watched::Socket(n))));
-        let listeners = self.listeners.iter().enumerate().filter_map(|(n, listener)| Some((listener.as_ref()?.channel, Watched::Listener(n))));
         let streams = self.streams.iter().enumerate().filter_map(|(n, stream)| {
             let stream = stream.as_ref()?;
             let room = self.stack.tcp(n).map_or(0, |connection| connection.writable());
@@ -822,21 +884,26 @@ On a connection's channel, each message starts with one byte saying what it is:
                 Ringed::Yes => self.rings[n].as_ref().is_some_and(|rings| !rings.gone),
                 Ringed::No => stream.shut || room >= protocol::STREAM_DATA_MAX,
             };
-            (stream.connecting.is_none() && watched).then_some((stream.channel, Watched::Stream(n)))
+            // A connection being made: its channel watched too, for its
+            // program's going (k203-threads-2's review: unwatched, a
+            // connect given up held its place until the SYN's 31 s of
+            // tries were over). Nothing is taken from it until it is made
+            // (`stream`).
+            (stream.connecting.is_some() || watched).then_some((stream.channel, Watched::Stream(n)))
         });
-        wanted.extend(sockets.chain(listeners).chain(streams).map(|(handle, what)| (what.key(), handle)));
-    }
+        wanted.extend(streams.map(|(handle, what)| (what.key(), handle)));
+        // ...
 ```
 
 (A stream whose bytes go through rings, since K210, is held back by its rings instead: see "A stream's bytes through shared rings" below.)
 
 So when the network is slow, the program's messages pile up in its channel, the channel fills, and the program's `send` says "full" and waits. The other way: when the program does not read, the service stops taking bytes out of the connection, the connection's receive buffer fills, the window it offers shrinks to zero, and the *machine across the network* stops sending. The program's slowness travels all the way back. Entry 064 says it plainly: back-pressure through a chain of queues works by *not reading*.
 
-The `?` inside the closures is the "try" operator on `Option`: if the value is `None`, the closure returns `None` at once. Iterator adapters (`enumerate`, `filter_map`, `chain`, `map`) build the list lazily without a loop written by hand.
+The `?` inside the closures is the "try" operator on `Option`: if the value is `None`, the closure returns `None` at once. Iterator adapters (`enumerate`, `filter_map`, `map`) build the list lazily without a loop written by hand.
 
 When a program goes away, its channel closes, the service sees an error on receive, and the connection is closed in order by the stack alone:
 
-`user/src/bin/net.rs:1334-1341`
+`user/src/bin/net.rs:2061-2068`
 ```rust
             // The program has gone: what it wrote is still sent, and
             // the connection closed in order - by the stack alone.
@@ -1138,37 +1205,41 @@ Non-blocking calls are like checking a row of letterboxes without standing in fr
 
 **Loopback** is a route of its own inside the stack (entry 278, K33). A frame for this machine is not given to the card but queued and received back as if it came from the card:
 
-`net/src/stack.rs:1243-1257`
+`net/src/stack.rs:3333-3351`
 ```rust
         let next_hop = match route {
             // To this machine itself (K33): not to the card, but back in.
             Route::Local => {
-                if self.looped.len() >= LOOPED_MAX {
-                    self.counters.undelivered += 1;
+                frame.out[..6].copy_from_slice(&mac);
+                let mut copy = self.common.looped.buffer(queue);
+                copy.extend_from_slice(&frame.out[..length]);
+                if let Some(hint) = hint {
+                    hint.finish(&mut copy);
+                }
+                // On the queue of the shard whose connection it is for
+                // (`queue`), or the control path's (K203) - and its thread
+                // woken, if another's (step 3).
+                if !self.common.looped.push(queue, copy, unsummed) {
+                    counters.undelivered += 1;
                     return Sent::NoRoom;
                 }
-                self.out[..6].copy_from_slice(&mac);
-                let mut frame = self.out[..length].to_vec();
-                if let Some(hint) = hint {
-                    hint.finish(&mut frame);
-                }
-                self.looped.push_back(frame);
+                wire.wake(queue);
                 return Sent::Sent;
             }
 ```
 
 A packet to `127.x` comes *from* `127.0.0.1`, so the answer goes to the address that was asked and TCP recognises its replies:
 
-`net/src/stack.rs:874-885`
+`net/src/stack.rs:1255-1266`
 ```rust
-    fn source_for4(&self, to: Ipv4) -> Ipv4 {
+    fn source_for4(&self, to: Ipv4, pinned: Option<usize>) -> Ipv4 {
         if to.0[0] == 127 {
             return LOOPBACK;
         }
         if self.is_mine(to) {
             return to;
         }
-        match self.route4(to) {
+        match self.route4(to, pinned) {
             Route::Via(on, _) | Route::Everyone(on) => self.interfaces[on].address,
             _ => self.interfaces[0].address,
         }
@@ -1288,9 +1359,9 @@ DHCP is arriving at a hotel without a room: you shout at the lobby "is there a r
 
 The messages are bytes in `net/src/dhcp.rs` and `net/src/dns.rs`, tested on the host. The network service asks DHCP before its main loop, on each card:
 
-`user/src/bin/net.rs:790-798`
+`user/src/bin/net.rs:1148-1156`
 ```rust
-    fn ask_dhcp(&mut self, card: &mut [Nic], on: usize, frames: &mut Frames) -> Option<dhcp::Lease> {
+    fn ask_dhcp(&mut self, card: &Cards, on: usize, frames: &mut Frames) -> Option<dhcp::Lease> {
         let mac = self.stack.interfaces().get(on)?.mac;
         // Random (K29), so that another machine cannot answer first with
         // a lease of its own; else the clock and the card.
@@ -1356,7 +1427,7 @@ fn name_at(message: &[u8], mut at: usize) -> Option<(Vec<u8>, usize)> {
 
 The lookup itself is in `taaj::net` (so Rust programs have it too), and libc's `getaddrinfo` (`libc/src/netdb.rs`) calls it. Since dns6-1 it asks for the records of the family wanted - A, AAAA, or both:
 
-`user/src/net.rs:487-492`
+`user/src/net.rs:547-552`
 ```rust
         let kinds: &[u16] = match family {
             Family::V4 => &[dns::TYPE_A],
@@ -1444,33 +1515,33 @@ The keyed-hash ISN is like a cloakroom that numbers its tickets with a secret co
 
 **K29.** The first number is a BLAKE2s (from the `crypto` crate, see [16-security](16-security.md)) keyed with a 32-byte secret, of the two addresses and ports, plus the clock in four-microsecond steps:
 
-`net/src/stack.rs:1623-1642`
+`net/src/stack.rs:2982-3001`
 ```rust
-    fn first_number(&self, local_port: u16, remote: Ip, remote_port: u16, now: u64) -> u32 {
-        // The two addresses, of either kind, then the two ports.
-        let mut ends = [0u8; 36];
-        let mut at = 0;
-        for address in [self.source_for(remote), remote] {
-            let bytes: &[u8] = match &address {
-                Ip::V4(v4) => &v4.0,
-                Ip::V6(v6) => &v6.0,
-            };
-            ends[at..at + bytes.len()].copy_from_slice(bytes);
-            at += bytes.len();
-        }
-        ends[at..at + 2].copy_from_slice(&local_port.to_be_bytes());
-        ends[at + 2..at + 4].copy_from_slice(&remote_port.to_be_bytes());
-        let mut hash = [0u8; 4];
-        // (Only fails for a key or an output of a size BLAKE2s has not.)
-        let _ = crypto::blake2::blake2s(&mut hash, &self.secret, &ends[..at + 4]);
-        // One step every four microseconds, as the standard has it.
-        u32::from_le_bytes(hash).wrapping_add((now as u32).wrapping_mul(250))
+fn first_number(tables: &Tables, secret: &[u8; SECRET], local_port: u16, remote: Ip, remote_port: u16, now: u64) -> u32 {
+    // The two addresses, of either kind, then the two ports.
+    let mut ends = [0u8; 36];
+    let mut at = 0;
+    for address in [tables.source_for(remote, None), remote] {
+        let bytes: &[u8] = match &address {
+            Ip::V4(v4) => &v4.0,
+            Ip::V6(v6) => &v6.0,
+        };
+        ends[at..at + bytes.len()].copy_from_slice(bytes);
+        at += bytes.len();
     }
+    ends[at..at + 2].copy_from_slice(&local_port.to_be_bytes());
+    ends[at + 2..at + 4].copy_from_slice(&remote_port.to_be_bytes());
+    let mut hash = [0u8; 4];
+    // (Only fails for a key or an output of a size BLAKE2s has not.)
+    let _ = crypto::blake2::blake2s(&mut hash, secret, &ends[..at + 4]);
+    // One step every four microseconds, as the standard has it.
+    u32::from_le_bytes(hash).wrapping_add((now as u32).wrapping_mul(250))
+}
 ```
 
 The secret comes from the kernel's random numbers when the service starts (`taaj::random`, chapter [16-security](16-security.md)); without them the service falls back to the clock and the card, and says so:
 
-`user/src/bin/net.rs:1946-1952`
+`user/src/bin/net.rs:2695-2773`
 ```rust
     let mut secret = [0u8; net::stack::SECRET];
     if taaj::random(&mut secret).is_err() {
@@ -1483,7 +1554,7 @@ The secret comes from the kernel's random numbers when the service starts (`taaj
 
 **K34, fragments.** The stack keeps the pieces of up to 4 packets at once, each up to 16 KiB plus a UDP header, for 30 s. A complete packet goes back in through the loopback queue as if it came in one frame. Pieces that overlap drop the whole packet:
 
-`net/src/stack.rs:1477-1485`
+`net/src/stack.rs:2443-2451`
 ```rust
         let blocks = header.offset / 8..end.div_ceil(8);
         let wrong = end > WHOLE_MAX
@@ -1500,7 +1571,7 @@ The secret comes from the kernel's random numbers when the service starts (`taaj
 
 **K34, ICMP errors.** The stack reads the quoted header and finds whom the error concerns. A UDP program is told through a message on its socket's channel, marked as coming from `255.255.255.255:0`, which no real datagram can (the stack drops packets from a broadcast source). A TCP connection being made ends only if the quoted number is one it sent:
 
-`net/src/tcp.rs:685-692`
+`net/src/tcp.rs:845-852`
 ```rust
     pub fn icmp_error(&mut self, sequence: u32, refused: bool) -> bool {
         let sent = !before(sequence, self.unacknowledged) && before(sequence, self.highest);
@@ -1514,15 +1585,18 @@ The secret comes from the kernel's random numbers when the service starts (`taaj
 
 In C, a *connected* UDP socket's next receive then fails with `ECONNREFUSED`, as on Linux.
 
-**K56, who may listen where.** The service has a second name, `net.admin`: the same requests on a second channel, but only through it may a program bind or listen below port 1024, or set the filter's rules:
+**K56, who may listen where.** The service has a second name, `net.admin`: the same requests on a second channel, but only through it may a program bind or listen below port 1024, or set the filter's rules. (A third, `net.ssh`, adds listening on TCP port 22 alone, for sshd.) The rule is in `net/src/ports.rs`, so that it is host-tested:
 
-`user/src/bin/net.rs:1859-1864`
+`net/src/ports.rs:36-44`
 ```rust
-/// Whether a program may bind or listen on port `asked` (K56): any
-/// port above the first 1024 (0 is "any free one", which is), and
-/// those only with "net.admin".
-fn may_use(asked: u16, admin: bool) -> bool {
-    admin || asked == 0 || asked >= protocol::PORTS_FOR_ALL
+/// Whether a UDP socket may be bound to `asked` (0: any free one).
+pub fn may_bind(asked: u16, asker: Asker) -> bool {
+    asker == Asker::Admin || asked == 0 || asked >= PORTS_FOR_ALL
+}
+
+/// Whether a TCP listener may be made on `asked` (0: any free one).
+pub fn may_listen(asked: u16, asker: Asker) -> bool {
+    may_bind(asked, asker) || (asker == Asker::Ssh && asked == SSH_PORT)
 }
 ```
 
@@ -1530,7 +1604,7 @@ The service cannot tell programs apart, but it can tell its two channels apart. 
 
 The **packet filter** (`Stack::set_filter`) holds up to 16 rules, each dropping packets from a network, of a protocol, to a port here:
 
-`net/src/stack.rs:120-130`
+`net/src/stack.rs:162-172`
 ```rust
 impl Rule {
     /// Whether a packet from `source`, of `protocol`, whose payload is
@@ -1593,7 +1667,7 @@ Checksum offload is letting the post office weigh and stamp your parcels instead
 
 **K58.** The driver says in its INFO what the card does (`OFFLOAD_CHECKSUM`, `OFFLOAD_CHECKED`, `OFFLOAD_SEGMENT`); the stack is told with `set_offloads`. A frame to send may then carry a `Hint`: where the TCP/UDP header begins, where its checksum goes, and for TSO how much data per frame. The packet carries only the pseudo-header's sum, which the card completes. A wire that cannot do the work gets it done in software, in the `Wire` trait's default method:
 
-`net/src/stack.rs:301-313`
+`net/src/stack.rs:348-360`
 ```rust
     /// A frame with a HINT for the card (K58). Without a card that does
     /// it, the checksum is finished here.
@@ -1614,7 +1688,7 @@ A TCP connection may then send one segment of up to 16 KiB (`SEGMENT_MAX`) withi
 
 The e1000 family uses context and extended data descriptors for this; it reports a received frame as checked only when the card looked at both sums and found no error. A frame the card calls wrong is *not* dropped, only passed on unchecked, because QEMU's 82574L calls some right ones wrong:
 
-`e1000/src/lib.rs:518-525`
+`e1000/src/lib.rs:662-669`
 ```rust
             // Checked: the card looked at both sums (it did not say to
             // ignore it), and found no error in either. A sum it found
@@ -1664,6 +1738,8 @@ pub fn answer(reply: &[u8], sent: u64) -> Option<Answer> {
 
 (`i128` is used so that the subtraction of two 64-bit nanosecond counts can never overflow.)
 
+When the card does none of this - QEMU's virtio card on its own network offers no offloads at all - two things still cut the work a frame costs (net-fast-1). The driver rings the card's doorbell once a batch, not once a frame, and agrees on virtio's **event index** (`VIRTIO_F_EVENT_IDX`): the card asks for a doorbell only when it has stopped looking at a queue, and is asked for an interrupt only when the driver has stopped looking at one. Each doorbell and each interrupt is an exit to the hypervisor; one a frame had been almost half of the CPUs' time sending. And the network card service joins one connection's TCP segments that arrive together into one (`net/src/gro.rs`, what Linux calls GRO): only data after data in order, with the same headers but the lengths, checksums checked first, at most 16 KiB of data, let go at the end of each batch from the card. The stack then sees one segment and acknowledges it once, as Linux does with its own.
+
 Who may *set* the clock is the real question. The kernel's new system call `CLOCK_SET` needs a handle to the system with WRITE rights; init has one, and gives one to the network service (its manifest says `grant system write`, `user/services/net.service`). The service asks a time server at boot if DHCP named one (option 42), or when a `net.admin` program asks (`timesync`). The kernel also writes the new time to the real-time clock, so it survives a power-off.
 
 ### Why this way
@@ -1706,7 +1782,7 @@ A routing table is a set of signposts at a junction: "Town centre (this district
 
 **K32.** The service asks each card's driver for its link once a second (`LINK_LOOK = 100` ticks) and says what changed:
 
-`user/src/bin/net.rs:1009-1028`
+`user/src/bin/net.rs:1387-1406`
 ```rust
             if !info.link_up {
                 println!("[net] the link is down{which}: nothing reaches the network until it is back");
@@ -1734,7 +1810,7 @@ Without an answer the address stays: a cable put back into the same network shou
 
 **K57.** The stack has interfaces (a card each, with address, prefix and router) and a list of routes set. The choice is the longest match; between two equally long, a route set wins over a network, a network over a default, and an earlier interface over a later one:
 
-`net/src/stack.rs:924-949`
+`net/src/stack.rs:1294-1319`
 ```rust
         // (prefix, rank: 2 set, 1 a network, 0 a default; the route.)
         let mut best: Option<(u8, u8, usize, Ipv4)> = None;
@@ -1766,7 +1842,7 @@ Without an answer the address stays: a cable put back into the same network shou
 
 Rust note: comparing tuples `(prefix, rank) > (p, r)` compares the first elements, and only if they are equal the second: exactly "longest first, then rank". `consider` is a closure that *mutably borrows* `best`; Rust allows that because nothing else touches `best` while `consider` is alive.
 
-ARP and the packets held while it asks are kept per interface (the same address on two networks is two machines), and a packet leaves from the address of the card it leaves by. init drives a second card (`card2.service`, registered as `nic.2`).
+ARP and the packets held while it asks are kept per interface (the same address on two networks is two machines), and a packet leaves from the address of the card it leaves by. init drives a second card (card.service's second place, `card2`, registered as `nic.2`: card.service is a file of places, one service per card the device table drives - K76 step 2).
 
 **A card that comes and goes (net-usb-1).** A USB network adapter (`usbnet`, MaK-WSL's, registered as `nic.usb`) can be plugged in at any time, pulled out, and replaced by another. Its driver answers INFO only once an adapter is there, so the network service never waits for it: it asks, binds the answer's channel into its port, and goes on; the answer, when it comes, is read like a frame. What an answer means is decided by a little state machine in the `net` crate, tested on the host:
 
@@ -1791,15 +1867,16 @@ The stack keeps interface numbers stable, so a replaced adapter gets the same in
 
 As Linux and the BSDs keep a static route over what a DHCP client installs, an admin's router is kept over each new lease's; the lease's is remembered for when the admin lets theirs go (`route default dhcp`):
 
-`net/src/stack.rs:662-670`
+`net/src/stack.rs:1724-1733`
 ```rust
     pub fn set_interface(&mut self, n: usize, mut config: Config) {
-        if let Some(slot) = self.interfaces.get_mut(n) {
-            self.learned_gateways[n] = config.gateway;
-            if let Some(chosen) = self.admin_gateways[n] {
+        let mut tables = self.tables_mut();
+        if n < tables.interfaces.len() {
+            tables.learned_gateways[n] = config.gateway;
+            if let Some(chosen) = tables.admin_gateways[n] {
                 config.gateway = chosen;
             }
-            *slot = config;
+            tables.interfaces[n] = config;
         }
     }
 ```
@@ -1872,7 +1949,7 @@ The options are read and written in `net/src/wire.rs` (`tcp::Options`), each use
 
 A window said in the scale's steps can end before the last one did, and **what was promised is never taken back**:
 
-`net/src/tcp.rs:726-739`
+`net/src/tcp.rs:886-899`
 ```rust
     fn out(&mut self, sequence: u32, flags: u8, payload: usize) -> Out {
         let window = self.window_offer();
@@ -1894,7 +1971,7 @@ Before that rule, loopback crawled at under 1 MB/s (it had run at 468): segments
 
 A hole counts as lost only with three segments' worth past it (RFC 6675):
 
-`net/src/tcp.rs:1129-1135`
+`net/src/tcp.rs:1307-1313`
 ```rust
     /// Whether the hole at `start` is taken to be lost (RFC 6675): three
     /// segments' worth past it have arrived - less, and it may only be
@@ -1907,7 +1984,7 @@ A hole counts as lost only with three segments' worth past it (RFC 6675):
 
 Keepalive, RFC 1122's numbers, set by the stack on every connection:
 
-`net/src/tcp.rs:116-119`
+`net/src/tcp.rs:122-125`
 ```rust
 impl Keepalive {
     /// RFC 1122's: two hours of quiet, then nine probes 75 s apart.
@@ -1985,7 +2062,7 @@ A conveyor belt between two rooms. The cook puts plates on it and the waiter tak
 
 The producer writes the record *before* it publishes the new head, with `Release` ordering, so a consumer that sees the position (with `Acquire`) also sees the bytes:
 
-`ring/src/lib.rs:188-194`
+`ring/src/lib.rs:241-247`
 ```rust
         self.shared.set_record(at, length as u32, tag);
         self.head = self.head.wrapping_add((skip + need) as u32);
@@ -1998,7 +2075,7 @@ The producer writes the record *before* it publishes the new head, with `Release
 
 The doorbell is two halves, each with a `SeqCst` fence, which is what rules out the lost wake-up: the consumer sets `asleep` then looks at `head`; the producer writes `head` then looks at `asleep`. With a full fence on both sides, at least one of them sees the other's write.
 
-`ring/src/lib.rs:329-339`
+`ring/src/lib.rs:412-422`
 ```rust
     pub fn sleep(&self) -> bool {
         let asleep = self.shared.word(ASLEEP);
@@ -2013,7 +2090,7 @@ The doorbell is two halves, each with a `SeqCst` fence, which is what rules out 
     }
 ```
 
-`ring/src/lib.rs:244-252`
+`ring/src/lib.rs:297-305`
 ```rust
     /// After writing: whether the consumer has said it sleeps, and must
     /// be woken - the caller rings the doorbell. True once a sleep.
@@ -2028,17 +2105,26 @@ The doorbell is two halves, each with a `SeqCst` fence, which is what rules out 
 
 The consumer checks everything it reads of the producer's before it touches memory: a position further ahead than the ring, a record longer than what was written, or one running past the end all make the ring `Broken` (`ring/src/lib.rs:242-277`).
 
-The card protocol gains `LISTEN_RING` (`abi::nic`, 11): the client (the network service) makes the memory, `RING_MEMORY` bytes holding two rings of `RING_CAPACITY` (256 KiB) each, one each way, and gives it to the driver, which sets a word (`RING_TAKEN`) if it took it. An older driver simply closes the handles, and the client listens with messages as before. The service asks for rings for as long as it takes:
+The card protocol gains `LISTEN_RING` (`abi::nic`, 11): the client (the network service) makes the memory, `RING_MEMORY` bytes holding two rings of `RING_CAPACITY` (256 KiB) each, one each way, and gives it to the driver, which sets a word (`RING_TAKEN`) if it took it. An older driver simply closes the handles, and the client listens with messages as before. Since net-fast-2 a client may ask for rings of `RING_CAPACITY_LARGE` (1 MiB) instead, in a header word (`RING_CAPACITY_AT`) written before the driver has the memory, and the memory is laid out by `ring_memory(capacity)` and the functions after it; a driver that laid its rings out so says `RING_TAKEN_LARGE` in place of `RING_TAKEN`. The network service asks for them; a test's listener (`niccheck`) keeps the smaller rings, whose fill it tests against what the host's end of the wire can hold. The service asks for rings for as long as it takes (today, since K203 and K228, a ring each way for each shard's thread):
 
-`user/src/bin/net.rs:1866-1876`
+`user/src/bin/net.rs:2640-2659`
 ```rust
 /// Asks the card's driver for this service's frames, for as long as it
 /// takes: a driver being replaced answers when the new one runs. Both
 /// ways through shared rings (K54), where the driver takes them.
-fn listen(card: &mut Nic) -> Frames {
+///
+/// With a ring to send through for each shard's thread (K203 step 5),
+/// as many as the driver took: for `Cards::set_sends`; and a ring of
+/// frames received for each (K228, k228-rest-1): for
+/// `Shared::hand_receives` - the card asked to steer each connection to
+/// its shard's queue pair by `key` (RSS) when there are several.
+fn listen(card: &mut Nic, key: &[u8; net::stack::RSS_KEY]) -> Listened {
     loop {
-        if let Ok(frames) = card.listen_ring(&TYPES) {
-            return frames;
+        if let Ok(listened) = card.listen_rings(&TYPES, SHARDS, SHARDS, (SHARDS > 1).then_some(key)) {
+            if listened.steered {
+                println!("[net] the card steers each connection to its shard's queue pair (RSS)");
+            }
+            return listened;
         }
         taaj::sleep(10);
     }
@@ -2065,7 +2151,7 @@ From entry 312:
 | Trust | Each side's positions its own, the other's checked; records copied out before they are read | Trusting the driver: a client should not be able to make a driver read outside the ring, nor the other way round |
 | Where the memory comes from | The client makes it and gives it to the driver | The driver: then a client could not know it is fresh, and a driver restarted would have to hand out new memory to clients it does not know |
 | An older driver | It closes both handles; the client listens with messages | A new answer to LISTEN_RING |
-| Size | 256 KiB each way: 171 whole frames | 64 KiB: a burst from the host fills it before the service runs |
+| Size | 256 KiB each way, some 170 whole frames; 1 MiB (some 690 frames, or 15 segments the card joined) when the client asks, as the network service does (net-fast-2) | 64 KiB: a burst from the host fills it before the service runs; 256 KiB for the service: with grown stream rings, TCP in on a tap about 2.0 against 2.7 GB/s; 1 MiB for every listener: a test's listener that fills its ring would send the host's end of the wire more than its socket holds, and every listener would pay 4 MiB a card |
 
 ### See it work
 
@@ -2091,7 +2177,7 @@ The conveyor belt again, but with a short belt and a cook who must not throw pla
 
 The `ring` crate gains the second flag, `waiting`, on the consumer's cache line, and the same pair of fences as `sleep` and `wake_needed`:
 
-`ring/src/lib.rs:229-242`
+`ring/src/lib.rs:282-295`
 ```rust
     /// Full, before waiting for room (K210): says so, then looks once
     /// more. True: wait - the consumer rings once it has read some.
@@ -2109,7 +2195,7 @@ The `ring` crate gains the second flag, `waiting`, on the consumer's cache line,
     }
 ```
 
-`ring/src/lib.rs:346-355`
+`ring/src/lib.rs:437-446`
 ```rust
     /// After reading: whether the producer has said it waits for room,
     /// and must be told there is some - the caller rings the doorbell
@@ -2129,7 +2215,7 @@ The `ring` crate gains the second flag, `waiting`, on the consumer's cache line,
 
 **Reading.** `take` brings in whatever has come: a record, or, with the ring empty, a message after saying it sleeps. It leaves the flag set when nothing comes, so that `poll`, which waits on the channel next, is woken by the service's doorbell:
 
-`user/src/net.rs:1005-1022`
+`user/src/net.rs:1240-1257`
 ```rust
     /// Something from the service, if it comes by tick `deadline`: a
     /// record from the ring, or a message - its bytes held, the end or
@@ -2153,22 +2239,53 @@ The `ring` crate gains the second flag, `waiting`, on the consumer's cache line,
 
 A read into a buffer that holds a whole record (`STREAM_RECORD_MAX`, 32 KiB) takes it straight from the ring; a smaller one goes through `held`, as a message did.
 
-**The service's side.** What arrived on the connection goes into the program's ring while there is room; a full ring makes it say it waits, and the program's next read rings `STREAM_ROOM`:
+**The service's side.** What arrived on the connection goes into the program's ring while there is room - copied once, from the connection's buffer straight into the ring (net-fast-1; before, it went through a buffer of the service's first); a full ring makes it say it waits, and the program's next read rings `STREAM_ROOM`:
 
-`user/src/bin/net.rs:239-282`
+`user/src/bin/net.rs:356-405`
 ```rust
     /// Passes on to the program what arrived on connection `n`, while
     /// its ring has room - and the end, once all of that has gone. Ok(false)
     /// if the ring is full (the program says when it has read some); Err
     /// if the program's position in it is wrong.
     fn send_in(&mut self, stack: &mut Stack, wire: &mut Card<'_>, n: usize, stream: &mut Stream, channel: Handle, record: &mut [u8], ms: u64) -> Result<bool, ()> {
-        // ...
-            match self.to_program.push(tag, &[bytes]) {
-                Ok(()) if count > 0 => stack.tcp_consume(n, count, ms, wire),
+        // Not once either way has ended: the program would never read
+        // the MOVED after its END, nor the service the program's after
+        // the program's own END (`send_out` stops at `shut`).
+        if !self.grown && self.moved >= protocol::STREAM_GROW_AFTER && !self.gone && !stream.end_told && !stream.shut {
+            self.grow(channel);
+        }
+        let mut pushed = false;
+        let mut room = Ok(true);
+        loop {
+            // Straight from the connection's buffer into the ring, in
+            // its two pieces if it wraps (net-fast-1: no copy into
+            // `record` first). A record is at most `record`'s length.
+            let (first, second) = stack.tcp_peek_parts(n, record.len());
+            let count = first.len() + second.len();
+            let finished = count == 0 && !stream.end_told && stack.tcp(n).is_some_and(|connection| connection.finished());
+            if count == 0 && !finished {
+                break;
+            }
+            let tag = if count > 0 { protocol::STREAM_RECORD_DATA } else { protocol::STREAM_RECORD_END };
+            match self.to_program.push(tag, &[first, second]) {
+                Ok(()) if count > 0 => {
+                    self.moved += count as u64;
+                    stack.tcp_consume(n, count, ms, wire)
+                }
                 Ok(()) => stream.end_told = true,
                 // Room came meanwhile: again.
                 Err(ring::Error::Full) if !self.to_program.wait_room() => continue,
-        // ...
+                Err(ring::Error::Full) => {
+                    room = Ok(false);
+                    break;
+                }
+                Err(_) => {
+                    room = Err(());
+                    break;
+                }
+            }
+            pushed = true;
+        }
         if pushed && self.to_program.wake_needed() {
             // A full or closed channel: the program has messages to
             // read, or has gone (`stream` finds out).
@@ -2178,7 +2295,53 @@ A read into a buffer that holds a whole record (`STREAM_RECORD_MAX`, 32 KiB) tak
     }
 ```
 
-The other way, `send_out` takes the program's records while the connection has room; a record the connection takes only part of waits in `carry` until acknowledgments make room. Back-pressure is the same as before, with rings instead of channels: a program that does not read fills its ring, the service stops taking bytes out of the connection, and the window shrinks; a network slower than the program fills the other ring, and the program's `write` waits for `STREAM_ROOM`.
+The other way, `send_out` takes the program's records while the connection has room: a record the connection has room for whole is copied once, from the ring straight into the connection's send buffer (`Stack::tcp_write_with`, net-fast-1); one it takes only part of, or none, waits in `carry` until acknowledgments make room. Either way each byte is read from the ring once: a program that changes its record meanwhile changes only what is sent, never where the service reads. Back-pressure is the same as before, with rings instead of channels: a program that does not read fills its ring, the service stops taking bytes out of the connection, and the window shrinks; a network slower than the program fills the other ring, and the program's `write` waits for `STREAM_ROOM`.
+
+**Telling a writer there is room** (net-fast-2). The reader says so only once half the ring is free, Linux's rule for a writer blocked on a socket (`sock_writeable`). Told after every record, a writer waiting on a full ring was woken, wrote one record and waited again:
+
+`ring/src/lib.rs:458-464`
+```rust
+    pub fn room_needed_half(&self) -> bool {
+        let held = self.shared.word(HEAD).load(Ordering::Acquire).wrapping_sub(self.tail) as usize;
+        if held > self.shared.capacity() / 2 {
+            return false;
+        }
+        self.room_needed()
+    }
+```
+
+**Rings that grow** (net-fast-2). How fast bytes come in depends on how much the ring holds while the program is being woken. On a tap with offloads, TCP in was 1.9 GB/s with 128 KiB, 2.4 GB/s with 256 KiB and 3.4 GB/s with 512 KiB. Memory is made whole and zeroed when it is created, so grown rings for every connection would cost 256 MiB for the service's 256 connections. Instead a connection starts with 128 KiB each way. Once 1 MiB has gone through, the service makes grown rings (`STREAM_GROWN_MEMORY`: 512 KiB each way), sends `[STREAM_RINGS]` again with them, and writes `STREAM_RECORD_MOVED` as the last record in the old ring of what arrived. This is how Linux grows only a busy connection's buffers. Only a program that answered the first rings with `2` gets grown rings; a program built before them answers `1` and keeps the first rings. Each way moves on its own. The ring of what is to be sent moves as soon as the grown memory is there (picked up from the channel at the latest when a write waits for room): the program writes `MOVED` as the last record of the old ring, then writes on in the grown one (`leave`), and the service reads the old ring up to that record before the grown one. A program that only sends never reads the other ring, so tying this way to the service's `MOVED` would have kept it in the small ring for good (measured: TCP out stayed at the small ring's speed). The ring of what arrived moves when the program reads the service's `MOVED`:
+
+`user/src/net.rs:1162-1186`
+```rust
+    /// The service's MOVED read (net-fast-2): what arrives next is in
+    /// the grown rings it sent before it - on the channel already, if
+    /// not taken yet. What is to be sent moves too, if it has not.
+    /// Without grown rings, or a second time, the service is wrong: cut
+    /// off.
+    fn move_rings(&mut self) {
+        while self.grown.is_none() && !self.grew && self.failed.is_none() {
+            if !matches!(self.receive_one(0), Ok(true)) {
+                break;
+            }
+        }
+        match (self.rings.as_mut(), self.grown.as_mut()) {
+            (Some(rings), Some(grown)) if !self.in_moved => {
+                core::mem::swap(&mut rings.arrived, &mut grown.arrived);
+                self.in_moved = true;
+                let _ = self.leave(false);
+                self.moved_both();
+            }
+            _ => {
+                self.failed.get_or_insert(net::RESET);
+                self.rings = None;
+                self.grown = None;
+            }
+        }
+    }
+```
+
+When both ways have moved, the old memory is let go. Every switch happens at a record, so no byte is in two rings at once. A `MOVED` from a program that was sent no grown rings is a broken ring, and so is a second one from the service: the connection is cut off, as for any other. `netescape` writes such records, and it checks that grown memory is new, the right size, and holds nobody else's bytes.
 
 **Goals kept** (K228's condition, the user's: never at the microkernel's cost):
 
@@ -2196,6 +2359,8 @@ The other way, `send_out` takes the program's records while the connection has r
 | Switching | The service passes nothing until the program answers | Switching while bytes flow: a message still in the channel and a record in the ring could be read in the wrong order |
 | A full ring | A second flag and doorbell, `STREAM_ROOM` | Polling every tick, as for a full channel: a tick of delay each time, and work while idle |
 | Record size | 32 KiB, rings of 128 KiB each way | 16 KiB like messages: twice the records; 256 KiB rings: 64 connections would take 32 MiB |
+| Ring size for a busy connection | Grown after 1 MiB to 512 KiB each way (net-fast-2) | Big rings for every connection: TCP in on a tap went from 1.9 to 3.4 GB/s with 512 KiB, but 256 connections would then hold 256 MiB, zeroed when made; the memory is made whole (not page by page as touched), so only a connection that moves data pays for it, as Linux grows only a busy connection's buffers |
+| Telling a writer waiting for room | Once half the ring is free (`room_needed_half`) | After every record read: a writer waiting on a full ring was woken for each record, wrote one, and waited again |
 | A program that goes away | The service sends what its ring still holds, then closes | Closing at once: `httpd` writes a page and closes; the page must still arrive |
 
 ### See it work
@@ -2260,7 +2425,7 @@ const SOLICIT_WAIT_MS: u64 = 4000;
 
 The addresses are made from the card's MAC:
 
-`net/src/lib.rs:231-236`
+`net/src/lib.rs:241-246`
 ```rust
     /// The last 64 bits made from a card's address (EUI-64, RFC 4291
     /// appendix A): ff:fe in its middle, and the bit that says "this
@@ -2272,7 +2437,7 @@ The addresses are made from the card's MAC:
 
 So QEMU's card `52:54:00:12:34:56` becomes `fe80::5054:ff:fe12:3456` (`0x52 ^ 0x02 = 0x50`), and with QEMU's advertised prefix `fec0::/64`, `fec0::5054:ff:fe12:3456`.
 
-`net/src/lib.rs:254-261`
+`net/src/lib.rs:264-271`
 ```rust
     /// ff02::1:ffXX:XXXX, with this address's last three bytes: where
     /// "who has this address?" is asked (RFC 4291 2.7.1), so that only
@@ -2288,7 +2453,7 @@ A card throws away multicast frames unless told, so the card protocol gained `Gr
 
 The bug that hid all of it at first: the service listened to the card only for the frame types it knew, IPv4's and ARP's. Router advertisements were in the packet dump and reached nobody. The stack's host tests could not have found it, because they hand frames to the stack themselves. The fix is one entry in a list:
 
-`user/src/bin/net.rs:81-82`
+`user/src/bin/net.rs:86-87`
 ```rust
 /// The frame types this service takes from the card (IPv6's too, K36).
 const TYPES: [u16; 3] = [ethernet::TYPE_IPV4, ethernet::TYPE_ARP, net::wire::ipv6::ETHERTYPE];
@@ -2343,7 +2508,7 @@ A hotel changes receptionist mid-shift. The guest list and the room keys stay in
 
 **K59.** Entry 300 (K146) gave services a **hold**: named entries of a few bytes and some handles, kept by init across a service's restarts. The network service now leaves each UDP socket and each listener in it as it is made:
 
-`user/src/bin/net.rs:524-540`
+`user/src/bin/net.rs:849-865`
 ```rust
 /// Socket `socket` left in the hold (K59): under its port, whether it is
 /// IPv6's, and its channel.
@@ -2366,7 +2531,7 @@ fn keep_listener(hold: Option<&Hold>, listener: &Listener) {
 
 A new service takes them all back before its first request. Note how it treats what it reads from the hold as untrusted bytes: the port must parse and not be 0, the data must have exactly the expected shape, the port must still be free; anything else is "gone", and its handles are closed:
 
-`user/src/bin/net.rs:741-756`
+`user/src/bin/net.rs:1100-1114`
 ```rust
         for (udp, name, (data, handles)) in held {
             let port = name.split_once('.').and_then(|(_, port)| port.parse::<u16>().ok()).filter(|&port| port != 0);
@@ -2377,7 +2542,6 @@ A new service takes them all back before its first request. Note how it treats w
                         Some(slot) => {
                             let socket = Socket { port, channel, six: six == 1 };
                             self.sockets[slot] = Some(socket);
-                            keep_socket(Some(&hold), &socket);
                             sockets += 1;
                             true
                         }
@@ -2388,7 +2552,7 @@ A new service takes them all back before its first request. Note how it treats w
 
 Rust note: `&[six @ (0 | 1)]` is a *slice pattern*: it matches a slice of exactly one element, and only if that element is 0 or 1, binding it to `six`. One `match` checks the shape and the values at once.
 
-At the end it says what it did: `[net] taken back from the last one: sockets {sockets}, listeners {listeners}; gone {lost}` (`user/src/bin/net.rs:553-555`).
+At the end it says what it did: `[net] taken back from the last one: sockets {sockets}, listeners {listeners}; gone {lost}` (`user/src/bin/net.rs:1058`).
 
 A TCP connection cannot survive: its channel closes without a word. The client library now reads that as "no network": in Rust `NetError::Unreachable(PeerClosed)`, and in C:
 
@@ -2693,6 +2857,8 @@ ssh [-v] [-n] [-i KEY] [-p PORT] [-o StrictHostKeyChecking=yes|accept-new] [-o U
 ```
 
 When `ssh`'s input is a file or another program, it goes to the command, and EOF follows its end. When the input is the keyboard, or with `-n`, the command gets EOF at once, because there is no terminal yet. That is enough for **git over SSH** (git-ssh-1). git starts `ssh HOST "git-upload-pack 'PATH'"` with its pack on ssh's input, and passes `-o SendEnv=GIT_PROTOCOL`, which `ssh` accepts and sends nothing for. On the other side, TheTaaJ's `sshd` runs `git-upload-pack`, `git-receive-pack` and `git-upload-archive` as `git upload-pack` and so on, as gitlab-shell and Gitea do, so git stays one program. One fix in the C library came with it. A program that has read part of its own standard input, as `git receive-pack` reads a pack's 12-byte header, passes the bytes it already holds to the program it starts on the same input, as it already did for a pipe.
+
+**Which terminal name goes where (term-taaj-1).** TheTaaJ's own terminal is `TERM=taaj`, an entry only TheTaaJ has (chapter 11). So the two directions differ. Coming in to TheTaaJ's `sshd`, the client's TERM from pty-req is kept: the output is drawn by the client's terminal, and its own name says what that terminal understands. A client that sends no name gets `taaj`. Going out, TheTaaJ's `ssh` is to send `xterm-256color` (`ssh::REMOTE_TERM`), because the far machine's terminfo will not have `taaj`, and TheTaaJ's terminal does xterm's sequences (line drawing shows as letters: `NCURSES_NO_UTF8_ACS=1` there draws boxes as UTF-8). `ssh` asks for no terminal yet, so that name waits for its pty-req.
 
 ### Why this way
 

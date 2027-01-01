@@ -1,0 +1,6 @@
+# clock: the clock - one of the system's optional menu entries (ui-polish-1):
+# shown when clock is installed (gui::apps, OPTIONAL).
+name Clock
+program clock
+icon clock
+category accessories

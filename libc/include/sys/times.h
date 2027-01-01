@@ -12,7 +12,8 @@ extern "C" {
 struct tms {
     clock_t tms_utime;  /* the program's processor time, all its threads */
     clock_t tms_stime;  /* the kernel's for it: counted in tms_utime (0) */
-    clock_t tms_cutime; /* its children's that it waited for: not kept (0) */
+    clock_t tms_cutime; /* its children's that it waited for (J122): their
+                         * own, not their children's */
     clock_t tms_cstime; /* (0) */
 };
 

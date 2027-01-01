@@ -24,8 +24,28 @@
 use core::sync::atomic::{fence, Ordering};
 
 pub mod modern;
+/// virtio over s390x's channel subsystem (k172-3).
+pub mod ccw;
+/// Buffers as runs of slots in one area (K228 step 2).
+pub mod slots;
+/// Frames received in merged buffers (K228 step 3).
+pub mod merge;
+/// A network card's several queue pairs (K228 step 4).
+pub mod multiqueue;
 /// The GPU's 2D commands (K123).
 pub mod gpu;
+// virtio-gpu's 3D (K229, k229-virgl-1): contexts, 3D resources, and the
+// check of a program's virgl command stream.
+pub mod virgl;
+// The screen composed on the host's GPU (K229, k229-compose-1): a program's
+// shared resource drawn into the screen's in the driver's own context.
+pub mod compose;
+// What is drawn over a window composed on the GPU, on the GPU: shadows
+// and the grip as blended rectangles (K229, k229-blend-1).
+pub mod blend;
+// A program's shared-memory window kept as the compositor's texture on
+// the host (K229 part 4, k229-blend-2).
+pub mod texture;
 
 /// Vendor id of every virtio PCI device; and the transitional device
 /// ids, 0x1000 + the device type.
@@ -33,6 +53,8 @@ pub const PCI_VENDOR: u16 = 0x1AF4;
 pub const PCI_DEVICE_BLOCK: u16 = 0x1001;
 /// And a network card that speaks the legacy interface.
 pub const PCI_DEVICE_NETWORK: u16 = 0x1000;
+/// A console (K280), transitional: QEMU's `virtio-serial-pci`.
+pub const PCI_DEVICE_CONSOLE: u16 = 0x1003;
 
 /// The legacy registers, as offsets into the I/O BAR.
 pub mod legacy {
@@ -201,6 +223,123 @@ pub mod mmio {
 }
 
 /// The block device: requests, and its configuration.
+/// The console (K280, `vconsole`): what TheTaaJ's log is written to
+/// under a hypervisor, a whole batch of lines per notify, where COM1
+/// costs a VM exit a byte. Without VIRTIO_CONSOLE_F_MULTIPORT, which is
+/// not offered to the device: one port, queue 0 the device's input,
+/// queue 1 its output. Only the output is used.
+pub mod console {
+    /// The device's input (keys), unused.
+    pub const QUEUE_RECEIVE: u16 = 0;
+    /// The device's output: what the guest writes.
+    pub const QUEUE_TRANSMIT: u16 = 1;
+    /// How many buffers can be in the transmit queue at once.
+    pub const SLOTS: usize = 8;
+    /// Each buffer's size: one message, whole (abi::MESSAGE_MAX).
+    pub const SLOT_SIZE: usize = 16 << 10;
+    /// What `vconsole` sends the log service once its device works: the
+    /// log service takes the console from the kernel only then.
+    pub const READY: &[u8] = b"ready";
+    /// What the log service sends to ask whether vconsole is ready - a
+    /// log service started again finds the first READY taken by the
+    /// one before. vconsole answers READY instead of writing it. A NUL
+    /// first: the log's text is never exactly this.
+    pub const ASK: &[u8] = b"\0vconsole: ready?";
+
+    /// Which transmit buffers the device holds: a slot is free until it
+    /// is put in the queue, and free again when the device gives back
+    /// the chain that `submit` named by its head descriptor.
+    #[derive(Debug, Default)]
+    pub struct Slots {
+        heads: [Option<u16>; SLOTS],
+    }
+
+    impl Slots {
+        pub const fn new() -> Slots {
+            Slots { heads: [None; SLOTS] }
+        }
+
+        /// A free slot, if there is one (the lowest).
+        pub fn free(&self) -> Option<usize> {
+            self.heads.iter().position(Option::is_none)
+        }
+
+        /// `slot` is in the queue, as the chain with head `head`.
+        pub fn given(&mut self, slot: usize, head: u16) {
+            debug_assert!(self.heads[slot].is_none(), "slot {slot} given twice");
+            self.heads[slot] = Some(head);
+        }
+
+        /// The device gave back the chain with head `head`: its slot is
+        /// free again. False if no slot was given as that head - the
+        /// device named a chain this driver never gave it.
+        pub fn returned(&mut self, head: u16) -> bool {
+            match self.heads.iter_mut().find(|h| **h == Some(head)) {
+                Some(slot) => {
+                    *slot = None;
+                    true
+                }
+                None => false,
+            }
+        }
+
+        /// How many the device holds.
+        pub fn held(&self) -> usize {
+            self.heads.iter().filter(|h| h.is_some()).count()
+        }
+    }
+
+    /// What one look at the log service's channel found (`drain`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Taken {
+        /// A message of this many bytes, in the buffer.
+        Message(usize),
+        /// Nothing waiting.
+        Empty,
+        /// Nothing waiting, and its writer gone.
+        Closed,
+    }
+
+    /// What `drain` did.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Drained {
+        /// Messages written (`put`).
+        pub written: usize,
+        /// The time ran out with messages still to look at.
+        pub cut: bool,
+    }
+
+    /// vconsole told to stop (SIGTERM), or its writer gone: every message
+    /// already waiting written before the driver ends (usb-hotplug-fix-1).
+    /// logd says a batch carried once its send is taken, so the kernel
+    /// never writes it on COM1 again: one left in the channel at the end
+    /// was lost. Each look is `take`, which receives into `buffer`; an
+    /// ASK is answered (`answer`), not written; `expired` says the stop's
+    /// time is over. A `put` that fails ends it with that error.
+    pub fn drain<E>(
+        buffer: &mut [u8],
+        mut take: impl FnMut(&mut [u8]) -> Taken,
+        mut put: impl FnMut(&[u8]) -> Result<(), E>,
+        mut answer: impl FnMut(),
+        mut expired: impl FnMut() -> bool,
+    ) -> Result<Drained, E> {
+        let mut written = 0;
+        loop {
+            if expired() {
+                return Ok(Drained { written, cut: true });
+            }
+            match take(buffer) {
+                Taken::Message(n) if &buffer[..n] == ASK => answer(),
+                Taken::Message(n) => {
+                    put(&buffer[..n])?;
+                    written += 1;
+                }
+                Taken::Empty | Taken::Closed => return Ok(Drained { written, cut: false }),
+            }
+        }
+    }
+}
+
 pub mod block {
     pub const SECTOR: usize = 512;
     /// Feature bit: the disk is read-only.
@@ -294,22 +433,40 @@ pub mod net {
     /// Feature bit: the card has an address of its own, in its
     /// configuration.
     pub const FEATURE_MAC: u32 = 1 << 5;
+    /// Feature bit: the card may hand over TCP segments over IPv4 longer
+    /// than a frame - joined by the host from many, as GRO does (K228
+    /// step 3). Needs FEATURE_GUEST_CSUM.
+    pub const FEATURE_GUEST_TSO4: u32 = 1 << 7;
     /// Feature bit: the card cuts TCP segments over IPv4 into frames
     /// (TSO, K58). Needs FEATURE_CSUM.
     pub const FEATURE_HOST_TSO4: u32 = 1 << 11;
+    /// Feature bit: a frame received may take several receive buffers,
+    /// as the header's `num_buffers` says (`merge`, K228 step 3) - and
+    /// the header is then twelve bytes on the legacy interface too.
+    pub const FEATURE_MRG_RXBUF: u32 = 1 << 15;
     /// Feature bit: the configuration says whether the link is up.
     pub const FEATURE_STATUS: u32 = 1 << 16;
     /// What this driver asks for, of what a card offers: its address,
-    /// its link, checksums both ways and TSO (K58). Never frames merged
-    /// on receive: each receive buffer is one whole frame.
+    /// its link, checksums both ways and TSO (K58) - and joined segments
+    /// coming in (K228 step 3), which take merged receive buffers: both,
+    /// with the checked sums, or neither. Without them every receive
+    /// buffer is one whole frame, as before. And the event index
+    /// (net-fast-1, VIRTIO_F_EVENT_IDX as `blk` takes it since
+    /// doorbell-1): the card asks for a doorbell only when it has
+    /// stopped looking at a queue, and is asked for an interrupt only
+    /// when the driver has stopped looking at one - one exit to the
+    /// hypervisor a batch of frames, not one a frame.
     pub const fn accepted(offered: u32) -> u32 {
-        let wanted = offered & (FEATURE_MAC | FEATURE_STATUS | FEATURE_CSUM | FEATURE_GUEST_CSUM | FEATURE_HOST_TSO4);
+        let mut wanted = offered & (FEATURE_MAC | FEATURE_STATUS | FEATURE_CSUM | FEATURE_GUEST_CSUM | FEATURE_HOST_TSO4 | crate::ring::FEATURE_EVENT_IDX);
         // TSO without the checksum is not allowed.
         if wanted & FEATURE_CSUM == 0 {
-            wanted & !FEATURE_HOST_TSO4
-        } else {
-            wanted
+            wanted &= !FEATURE_HOST_TSO4;
         }
+        let joined = FEATURE_GUEST_TSO4 | FEATURE_MRG_RXBUF;
+        if wanted & FEATURE_GUEST_CSUM != 0 && offered & joined == joined {
+            wanted |= joined;
+        }
+        wanted
     }
 
     /// The header's fields (K58): flags, then what kind of segment it
@@ -462,6 +619,30 @@ pub mod input {
 }
 
 /// Descriptor flags.
+/// What both sides of a ring may agree on, whatever the device
+/// (virtio 1.x, 2.7.10; the same bit for legacy devices).
+pub mod ring {
+    /// VIRTIO_F_EVENT_IDX (bit 29, doorbell-1, K281): each side says
+    /// up to which entry it wants to hear - the driver in the available
+    /// ring's last word (`used_event`: interrupt me when the used index
+    /// passes it), the device in the used ring's last word
+    /// (`avail_event`: notify me when the available index passes it).
+    /// A device busy with a queue then asks for no doorbell while it
+    /// still has requests to take, and each doorbell saved is an exit
+    /// to the hypervisor saved (memrw-1 measured ~10 µs of a write's
+    /// ~130 there).
+    pub const FEATURE_EVENT_IDX: u32 = 1 << 29;
+
+    /// Whether moving an index from `old` to `new` passed `event`: the
+    /// other side asked to hear once the index went beyond `event`
+    /// (vring_need_event, the spec's own formula). All three are u16
+    /// counters that wrap, so the test is on differences: `event` lies
+    /// in [old, new) exactly when new - event - 1 < new - old.
+    pub fn need_event(event: u16, new: u16, old: u16) -> bool {
+        new.wrapping_sub(event).wrapping_sub(1) < new.wrapping_sub(old)
+    }
+}
+
 pub const DESC_NEXT: u16 = 1;
 pub const DESC_WRITE: u16 = 2; // the device writes this buffer
 
@@ -571,11 +752,56 @@ pub struct Queue {
     lies: u32,
     /// The used index ran more than a ring ahead: nothing is taken.
     broken: bool,
+    /// VIRTIO_F_EVENT_IDX accepted (`event_idx`, doorbell-1): the
+    /// device's `avail_event` says when to notify, and this queue's
+    /// `used_event` when to be interrupted. Off: notify after every
+    /// request, and the flags word for interrupts, as before.
+    event_idx: bool,
+    /// The available index the last `should_notify` looked from: the
+    /// requests since then are the ones a doorbell would tell of.
+    kicked_at: u16,
+    /// `quiet(true)` asked: with event_idx, `used_event` is not moved
+    /// on (the flags word is a hint the device ignores then).
+    quiet: bool,
 }
 
 // SAFETY: the pointer is to memory the queue owns; it can move between
 // threads with it.
 unsafe impl Send for Queue {}
+
+/// When to ask a device that has stopped giving anything back whether it
+/// will ever again (virtio-reset-1): a driver reads its status - an exit
+/// to the hypervisor on a VM - only once it has been stuck `after` ticks,
+/// and then at most once each `after`, never while work comes back.
+/// What "stuck" means is the driver's: no room to send, a request with
+/// the device.
+pub struct Stuck {
+    after: u64,
+    since: Option<u64>,
+    asked: Option<u64>,
+}
+
+impl Stuck {
+    pub const fn new(after: u64) -> Stuck {
+        Stuck { after, since: None, asked: None }
+    }
+
+    /// At tick `now`, the device is `stuck` or not: whether to read its
+    /// status now. Not stuck forgets when it began.
+    pub fn ask(&mut self, now: u64, stuck: bool) -> bool {
+        if !stuck {
+            self.since = None;
+            self.asked = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        let due = now.saturating_sub(since) >= self.after && self.asked.is_none_or(|at| now.saturating_sub(at) >= self.after);
+        if due {
+            self.asked = Some(now);
+        }
+        due
+    }
+}
 
 impl Queue {
     /// Sets up a queue in the `layout.total` bytes at `base`, zeroing
@@ -613,7 +839,22 @@ impl Queue {
             count: [0; QUEUE_MAX],
             in_flight: [0; QUEUE_MAX / 64],
         };
-        Queue { base, layout, free_head: 0, free_count: layout.size, next_available: 0, last_used: 0, little_endian, sync: None, shadow, lies: 0, broken: false }
+        Queue {
+            base,
+            layout,
+            free_head: 0,
+            free_count: layout.size,
+            next_available: 0,
+            last_used: 0,
+            little_endian,
+            sync: None,
+            shadow,
+            lies: 0,
+            broken: false,
+            event_idx: false,
+            kicked_at: 0,
+            quiet: false,
+        }
     }
 
     /// How many times the device gave back what it was not given, or
@@ -661,6 +902,65 @@ impl Queue {
     /// bit 0 is "no interrupt, please".)
     pub fn quiet(&mut self, quiet: bool) {
         self.write16(self.layout.available, u16::from(quiet));
+        self.quiet = quiet;
+        if self.event_idx {
+            // With EVENT_IDX the device reads `used_event`, not the
+            // flags. Quiet: an event it has passed already (one behind
+            // what was taken), so no interrupt until the index wraps
+            // round to it - one stray interrupt in 65536, harmless.
+            // Not quiet: the next entry it gives back.
+            let event = if quiet { self.last_used.wrapping_sub(1) } else { self.last_used };
+            self.write16(self.used_event_at(), event);
+            fence(Ordering::SeqCst);
+            self.sync_rings(self.used_event_at(), 2, true);
+        }
+    }
+
+    /// Uses VIRTIO_F_EVENT_IDX (doorbell-1): only once the device has
+    /// accepted it - before any request, as negotiation comes first.
+    /// Both event words are zero (`new` zeroed the rings), which asks
+    /// for the first doorbell and the first interrupt: nothing is
+    /// missed at the start.
+    pub fn use_event_idx(&mut self) {
+        self.event_idx = true;
+    }
+
+    /// Whether EVENT_IDX is in use.
+    pub fn event_idx(&self) -> bool {
+        self.event_idx
+    }
+
+    /// Where the available ring's `used_event` is: after its ring.
+    fn used_event_at(&self) -> usize {
+        self.layout.available + 4 + 2 * self.layout.size as usize
+    }
+
+    /// Where the used ring's `avail_event` is: after its ring.
+    fn avail_event_at(&self) -> usize {
+        self.layout.used + 4 + 8 * self.layout.size as usize
+    }
+
+    /// After `submit`s: whether the device must be notified of them.
+    /// Without EVENT_IDX, always (as before doorbell-1). With it, only
+    /// if the available index passed the device's `avail_event` since
+    /// the last call - the device, still taking requests, said it will
+    /// look again by itself (it reads the available index after it
+    /// writes `avail_event`, and `submit` moved the index with a full
+    /// fence before this reads the word: one of the two sees the
+    /// other).
+    pub fn should_notify(&mut self) -> bool {
+        let (old, new) = (self.kicked_at, self.next_available);
+        self.kicked_at = new;
+        if !self.event_idx {
+            return true;
+        }
+        if old == new {
+            return false; // nothing new to tell
+        }
+        fence(Ordering::SeqCst);
+        self.sync_rings(self.avail_event_at(), 2, false);
+        let event = self.read16(self.avail_event_at());
+        ring::need_event(event, new, old)
     }
 
     pub fn free(&self) -> u16 {
@@ -711,6 +1011,12 @@ impl Queue {
     /// The device has to be notified afterwards.
     pub fn submit(&mut self, buffers: &[Buffer]) -> Option<u16> {
         if buffers.is_empty() || buffers.len() > self.free_count as usize {
+            return None;
+        }
+        // A buffer of length 0 breaks the device for good: QEMU stops
+        // the queue ("zero sized buffers are not allowed") until a reset
+        // (virtio-zero-1). Refused here, whatever the driver.
+        if buffers.iter().any(|buffer| buffer.length == 0) {
             return None;
         }
         // Take descriptors off the free list, and fill them.
@@ -775,7 +1081,24 @@ impl Queue {
             self.sync_rings(self.layout.used, 4 + 8 * self.layout.size as usize, false);
             let index = self.read16(self.layout.used + 2);
             if index == self.last_used {
-                return None;
+                if !self.event_idx || self.quiet {
+                    return None;
+                }
+                // Interrupt me at the next entry (EVENT_IDX, doorbell-
+                // 1) - then look once more: an entry the device wrote
+                // before it could see this word was judged by the old
+                // one, and may have raised no interrupt. Seen here, it
+                // is taken now; otherwise the device sees the new word
+                // before its next entry (the fence), and interrupts.
+                let at = self.used_event_at();
+                self.write16(at, self.last_used);
+                fence(Ordering::SeqCst);
+                self.sync_rings(at, 2, true);
+                self.sync_rings(self.layout.used + 2, 2, false);
+                if self.read16(self.layout.used + 2) == self.last_used {
+                    return None;
+                }
+                continue;
             }
             if index.wrapping_sub(self.last_used) > self.layout.size {
                 self.broken = true;
@@ -830,6 +1153,121 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stuck_device_is_asked_after_a_while_then_once_each_while() {
+        let mut stuck = Stuck::new(100);
+        // Never while work comes back.
+        assert!(!stuck.ask(0, false));
+        assert!(!stuck.ask(1000, false));
+        // Stuck from 1000: not at once, nor just before 100 ticks.
+        assert!(!stuck.ask(1000, true));
+        assert!(!stuck.ask(1099, true));
+        assert!(stuck.ask(1100, true));
+        // Asked: not again until 100 more.
+        assert!(!stuck.ask(1101, true));
+        assert!(!stuck.ask(1199, true));
+        assert!(stuck.ask(1200, true));
+        // Unstuck forgets: the next stretch waits its 100 again.
+        assert!(!stuck.ask(1201, false));
+        assert!(!stuck.ask(1250, true));
+        assert!(!stuck.ask(1349, true));
+        assert!(stuck.ask(1350, true));
+        // A clock that goes back (saturating): not asked again early.
+        assert!(!stuck.ask(1300, true));
+    }
+
+    #[test]
+    fn a_buffer_of_length_0_is_never_offered() {
+        let layout = Layout::legacy(8);
+        let memory = Memory::new(layout.total);
+        // SAFETY: the test's own memory, as big as the layout.
+        let mut queue = unsafe { Queue::new(memory.0, layout) };
+        let header = Buffer { physical: 0x1000, length: 16, device_writes: false };
+        let empty = Buffer { physical: 0x2000, length: 0, device_writes: true };
+        assert!(queue.submit(&[header, empty]).is_none());
+        // Nothing taken, nothing offered: the ring as it was.
+        assert_eq!(queue.free(), 8);
+        assert_eq!(queue.read16(queue.layout.available + 2), 0);
+        assert!(queue.submit(&[header, Buffer { length: 1, ..empty }]).is_some());
+    }
+
+    #[test]
+    fn console_slots_are_free_until_the_device_gives_them_back() {
+        use console::{Slots, SLOTS};
+        let mut slots = Slots::new();
+        assert_eq!((slots.free(), slots.held()), (Some(0), 0));
+        for n in 0..SLOTS {
+            let slot = slots.free().expect("a free slot");
+            assert_eq!(slot, n, "the lowest free first");
+            slots.given(slot, 100 + n as u16);
+        }
+        assert_eq!((slots.free(), slots.held()), (None, SLOTS), "all held: none free");
+        // Given back out of order: each frees its own slot.
+        assert!(slots.returned(103));
+        assert!(slots.returned(100));
+        assert_eq!((slots.free(), slots.held()), (Some(0), SLOTS - 2));
+        // A head never given, or given back twice: refused, nothing freed.
+        assert!(!slots.returned(999));
+        assert!(!slots.returned(103));
+        assert_eq!(slots.held(), SLOTS - 2);
+        slots.given(0, 200);
+        assert_eq!(slots.free(), Some(3));
+    }
+
+    /// usb-hotplug-fix-1: what logd sent before vconsole's stop is all
+    /// written, in order; an ASK answered instead; the stop's time bounds
+    /// it; a failed put ends it.
+    #[test]
+    fn a_console_told_to_stop_writes_what_is_waiting() {
+        use console::{drain, Drained, Taken, ASK};
+        use std::vec::Vec;
+        let run = |waiting: &[&[u8]], closed: bool, looks: usize, fail_at: Option<usize>| {
+            let mut queue: Vec<Vec<u8>> = waiting.iter().map(|m| m.to_vec()).collect();
+            queue.reverse();
+            let (mut written, mut answered, mut looked) = (Vec::new(), 0, 0);
+            let mut buffer = [0u8; 64];
+            let done = drain(
+                &mut buffer,
+                |into: &mut [u8]| match queue.pop() {
+                    Some(m) => {
+                        into[..m.len()].copy_from_slice(&m);
+                        Taken::Message(m.len())
+                    }
+                    None if closed => Taken::Closed,
+                    None => Taken::Empty,
+                },
+                |bytes: &[u8]| {
+                    if fail_at == Some(written.len()) {
+                        return Err("gone");
+                    }
+                    written.push(bytes.to_vec());
+                    Ok(())
+                },
+                || answered += 1,
+                || {
+                    looked += 1;
+                    looked > looks
+                },
+            );
+            (done, written, answered, queue.len())
+        };
+        let (done, written, answered, left) = run(&[b"one", ASK, b"two", b"three"], false, 100, None);
+        assert_eq!(done, Ok(Drained { written: 3, cut: false }));
+        assert_eq!(written, [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()], "every one, in order, the ASK not written");
+        assert_eq!((answered, left), (1, 0));
+        // Its writer gone: what was left is written all the same.
+        let (done, written, _, _) = run(&[b"last"], true, 100, None);
+        assert_eq!((done, written.len()), (Ok(Drained { written: 1, cut: false }), 1));
+        // Nothing waiting: nothing written, at once.
+        assert_eq!(run(&[], false, 100, None).0, Ok(Drained { written: 0, cut: false }));
+        // The time over after two looks: two written, the rest left.
+        let (done, written, _, left) = run(&[b"a", b"b", b"c", b"d"], false, 2, None);
+        assert_eq!((done, written.len(), left), (Ok(Drained { written: 2, cut: true }), 2, 2));
+        // The device gone at the second: its error, the first written.
+        let (done, written, _, _) = run(&[b"a", b"b", b"c"], false, 100, Some(1));
+        assert_eq!((done, written.len()), (Err("gone"), 1));
+    }
 
     #[test]
     fn an_input_device_is_known_by_what_it_sends() {
@@ -1072,6 +1510,146 @@ mod tests {
 
     fn request() -> Request {
         Request { header: [0; 16], data: [0; 512], status: 0 }
+    }
+
+    /// Two reads (a zeroed header is a read of sector 0).
+    fn reads(queue: &mut Queue, a: &mut Request, b: &mut Request) {
+        queue.submit(&buffers(a, true)).unwrap();
+        queue.submit(&buffers(b, true)).unwrap();
+    }
+
+    #[test]
+    fn need_event_is_the_spec_s_formula_across_the_wrap() {
+        use ring::need_event;
+        // The event in [old, new): passed.
+        assert!(need_event(4, 5, 4));
+        assert!(need_event(4, 9, 4));
+        assert!(need_event(8, 9, 4));
+        // Not yet reached, or behind old: not passed.
+        assert!(!need_event(5, 5, 4));
+        assert!(!need_event(9, 9, 4));
+        assert!(!need_event(3, 9, 4));
+        // Nothing moved: never.
+        assert!(!need_event(4, 4, 4));
+        // Across 65535 -> 0.
+        assert!(need_event(0xFFFF, 1, 0xFFFE));
+        assert!(need_event(0, 1, 0xFFFE));
+        assert!(!need_event(1, 1, 0xFFFE));
+        assert!(!need_event(0xFFFD, 1, 0xFFFE));
+        // The whole 16-bit space, against the plain definition.
+        for old in [0u16, 1, 0x7FFF, 0xFFF0, 0xFFFF] {
+            for step in [1u16, 2, 7, 300] {
+                let new = old.wrapping_add(step);
+                for back in 0..400u16 {
+                    let event = new.wrapping_sub(back);
+                    let passed = (0..step).any(|n| old.wrapping_add(n) == event);
+                    assert_eq!(need_event(event, new, old), passed, "event {event} new {new} old {old}");
+                }
+            }
+        }
+    }
+
+    /// The device's `avail_event`, as QEMU writes it: in the used ring's
+    /// last word.
+    fn ask_doorbell_at(memory: &Memory, layout: Layout, event: u16) {
+        let at = memory.0 as u64 + (layout.used + 4 + 8 * layout.size as usize) as u64;
+        // SAFETY: the test's queue memory.
+        unsafe { wr(at, event) }
+    }
+
+    /// The driver's `used_event`: the available ring's last word.
+    fn used_event(memory: &Memory, layout: Layout) -> u16 {
+        let at = memory.0 as u64 + (layout.available + 4 + 2 * layout.size as usize) as u64;
+        // SAFETY: the test's queue memory.
+        unsafe { rd(at) }
+    }
+
+    #[test]
+    fn without_event_idx_every_submit_is_notified_and_used_event_left_alone() {
+        let (memory, mut queue, mut disk) = setup(8);
+        let layout = Layout::legacy(8);
+        ask_doorbell_at(&memory, layout, 100); // ignored: not accepted
+        let (mut a, mut b) = (request(), request());
+        reads(&mut queue, &mut a, &mut b);
+        assert!(queue.should_notify());
+        assert!(queue.should_notify(), "as before doorbell-1: always");
+        disk.run();
+        while queue.take_used().is_some() {}
+        assert_eq!(used_event(&memory, layout), 0);
+    }
+
+    #[test]
+    fn with_event_idx_the_doorbell_rings_only_when_the_device_asked() {
+        let (memory, mut queue, mut disk) = setup(16);
+        let layout = Layout::legacy(16);
+        queue.use_event_idx();
+        let (mut a, mut b, mut c) = (request(), request(), request());
+        // Both words zero at the start: the first request rings.
+        queue.submit(&buffers(&mut a, true)).unwrap();
+        assert!(queue.should_notify());
+        assert!(!queue.should_notify(), "nothing new since");
+        // The device, still busy, asks to hear at entry 3: entry 1 (the
+        // index moving 1 -> 2) needs no doorbell.
+        ask_doorbell_at(&memory, layout, 3);
+        queue.submit(&buffers(&mut b, true)).unwrap();
+        assert!(!queue.should_notify());
+        // Entry 2 (2 -> 3) not either; entry 3 (3 -> 4) passes it.
+        queue.submit(&buffers(&mut c, true)).unwrap();
+        assert!(!queue.should_notify());
+        let mut d = request();
+        queue.submit(&buffers(&mut d, true)).unwrap();
+        assert!(queue.should_notify());
+        // Two at once, the event inside the batch: rung.
+        disk.run();
+        while queue.take_used().is_some() {}
+        ask_doorbell_at(&memory, layout, 5);
+        let (mut e, mut f) = (request(), request());
+        reads(&mut queue, &mut e, &mut f);
+        assert!(queue.should_notify(), "the index moved 4 -> 6, past 5");
+    }
+
+    #[test]
+    fn with_event_idx_taking_everything_asks_for_the_next_interrupt() {
+        let (memory, mut queue, mut disk) = setup(8);
+        let layout = Layout::legacy(8);
+        queue.use_event_idx();
+        let (mut a, mut b) = (request(), request());
+        reads(&mut queue, &mut a, &mut b);
+        disk.run();
+        assert!(queue.take_used().is_some());
+        assert!(queue.take_used().is_some());
+        assert_eq!(queue.take_used(), None);
+        assert_eq!(used_event(&memory, layout), 2, "interrupt me when entry 2 comes back");
+        // Quiet: an event already passed - no interrupt; and not moved on.
+        queue.quiet(true);
+        assert_eq!(used_event(&memory, layout), 1);
+        let (mut c, mut d) = (request(), request());
+        reads(&mut queue, &mut c, &mut d);
+        disk.run();
+        while queue.take_used().is_some() {}
+        assert_eq!(used_event(&memory, layout), 1, "quiet: left where it was");
+        queue.quiet(false);
+        assert_eq!(used_event(&memory, layout), 4);
+    }
+
+    #[test]
+    fn with_event_idx_an_entry_given_back_meanwhile_is_still_taken() {
+        // An entry given back after the driver found the ring empty and
+        // armed `used_event` is taken at the next look, and the word
+        // moves on past it. (The narrower window - the entry written
+        // between the driver's first look and its arming - is covered
+        // by the second look in `take_used`; one thread cannot place a
+        // write inside that call, so it is argued there, not tested.)
+        let (memory, mut queue, _) = setup(8);
+        let layout = Layout::legacy(8);
+        queue.use_event_idx();
+        let mut a = request();
+        let head = queue.submit(&buffers(&mut a, true)).unwrap();
+        assert_eq!(queue.take_used(), None);
+        give_back(&memory, layout, u32::from(head), 1);
+        assert_eq!(queue.take_used(), Some((head, 1)));
+        assert_eq!(queue.take_used(), None);
+        assert_eq!(used_event(&memory, layout), 1);
     }
 
     #[test]
@@ -1453,10 +2031,22 @@ mod tests {
         // queue...): the address, the link and the offloads (K58) are
         // taken, nothing else.
         let offered = 0x79bf_ffe7;
-        let offloads = net::FEATURE_CSUM | net::FEATURE_GUEST_CSUM | net::FEATURE_HOST_TSO4;
-        assert_eq!(net::accepted(offered), net::FEATURE_MAC | net::FEATURE_STATUS | offloads);
+        // (K228 step 3: joined segments coming in, with merged buffers.)
+        let offloads = net::FEATURE_CSUM | net::FEATURE_GUEST_CSUM | net::FEATURE_HOST_TSO4 | net::FEATURE_GUEST_TSO4 | net::FEATURE_MRG_RXBUF;
+        // (net-fast-1: and the event index, QEMU's bit 29.)
+        assert_eq!(net::accepted(offered), net::FEATURE_MAC | net::FEATURE_STATUS | offloads | ring::FEATURE_EVENT_IDX);
+        assert_eq!(net::accepted(ring::FEATURE_EVENT_IDX), ring::FEATURE_EVENT_IDX);
+        assert_eq!(net::accepted(offered & !ring::FEATURE_EVENT_IDX) & ring::FEATURE_EVENT_IDX, 0, "not offered, not taken");
         // Cutting segments without finishing checksums is not allowed.
         assert_eq!(net::accepted(net::FEATURE_MAC | net::FEATURE_HOST_TSO4), net::FEATURE_MAC);
+        // Joined segments only with checked sums and merged buffers, and
+        // merged buffers only for them: QEMU offers MRG_RXBUF on its own
+        // network too, where it would only change the header.
+        let joined = net::FEATURE_GUEST_TSO4 | net::FEATURE_MRG_RXBUF;
+        assert_eq!(net::accepted(joined), 0);
+        assert_eq!(net::accepted(joined | net::FEATURE_GUEST_CSUM), joined | net::FEATURE_GUEST_CSUM);
+        assert_eq!(net::accepted(net::FEATURE_GUEST_CSUM | net::FEATURE_GUEST_TSO4), net::FEATURE_GUEST_CSUM);
+        assert_eq!(net::accepted(net::FEATURE_GUEST_CSUM | net::FEATURE_MRG_RXBUF), net::FEATURE_GUEST_CSUM);
         assert_eq!(net::accepted(net::FEATURE_MAC), net::FEATURE_MAC);
         assert_eq!(net::accepted(0), 0);
         // The link: what the status says, if the card says at all.

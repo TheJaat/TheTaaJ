@@ -10,10 +10,18 @@
 //! | `element` | information elements: SSID, rates, the RSN element |
 //! | `llc` | data frames to Ethernet frames and back, so the network service sees a Wi-Fi card as any other |
 //! | `eapol` | EAPOL-Key frames |
+//! | `eap` | 802.1X's EAPOL-Start and EAP packets, the peer's EAP and EAP-TLS with TLS 1.3 (RFC 9190): Enterprise networks' MSK (k218-eap-1); the authenticator's EAP server for `sim` |
 //! | `keys` | WPA2's PSK, PRF and KDF, the pairwise keys, the MIC |
 //! | `sae` | WPA3-Personal's SAE (commit and confirm): the PMK from a password |
 //! | `handshake` | the 4-way and group key handshakes, as the station (supplicant) |
-//! | `ccmp` | CCMP: data frames encrypted and checked, with replay counters |
+//! | `ccmp` | CCMP: data frames encrypted and checked, with replay counters; unicast robust management frames too once 802.11w is agreed (k218-wifi-2) |
+//! | `bip` | BIP-CMAC-128: group-addressed robust management frames checked under the IGTK, and the SA Query frame (k218-wifi-2) |
+//! | `ap` | the 4-way and group key handshakes as the access point (k218-sim-1) |
+//! | `station` | scanning and joining (WPA2's PSK, or WPA3's SAE since k218-wifi-1), then Ethernet frames over CCMP; the `Radio` a card's driver gives (k218-sim-1) |
+//! | `rejoin` | joining again after the link drops: the same network with backoff, then the strongest kept (k218-wifi-2) |
+//! | `roam` | roaming between the access points of one network: when to scan while connected, which access point to move to (k218-wifi-3) |
+//! | `keep` | the networks kept across boots: their table, sealed by the keyring, and the rules for reading and writing it (k218-wifi-1) |
+//! | `sim` | simulated access points (WPA2, WPA3 or both), their networks and a radio (the `sim` feature: TheTaaJ's mac80211_hwsim) |
 //!
 //! No randomness of its own: the station's nonce is given (from the
 //! system's random source). No allocation but the frames it builds.
@@ -25,16 +33,39 @@
 
 extern crate alloc;
 
+pub mod ap;
+pub mod bip;
 pub mod ccmp;
+pub mod eap;
 pub mod eapol;
 pub mod element;
 pub mod frame;
+pub mod ft;
 pub mod handshake;
+pub mod keep;
 pub mod keys;
 pub mod llc;
+pub mod rejoin;
+pub mod roam;
 pub mod sae;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
+pub mod station;
+pub mod tunnel;
 #[cfg(test)]
 mod test_ap;
+#[cfg(test)]
+mod tests_eap;
+#[cfg(test)]
+mod tests_roam;
+#[cfg(test)]
+mod tests_sim;
+#[cfg(test)]
+mod tests_station;
+#[cfg(test)]
+mod tests_ft;
+#[cfg(test)]
+mod tests_tunnel;
 
 /// A MAC address.
 pub type Mac = [u8; 6];

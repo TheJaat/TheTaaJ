@@ -54,8 +54,10 @@
 //!   0  the channel to usb (send and receive)
 //!   1  pings from init (abi::PING)
 //!   2  the request channel (abi::nic)
-//!   3  the channel to the second USB controller's usb (K76), as 0 is:
-//!      closed at its other end where there is none
+//!   3  the channels to the other USB controllers' usb (K76), as 0 is:
+//!      one per place after the first, up to controllers::MOST (K76
+//!      step 2: as many as the device table drives, `each usb 2` in
+//!      usbnet.service); closed at their other end where there is none
 
 #![no_std]
 #![no_main]
@@ -451,7 +453,9 @@ fn main() -> i64 {
     // was meant for the last one.
     let nonce = (taaj::ticks() as u32) | 1;
     let mut usb = Usb {
-        links: [Some(link), taaj::startup_handle(3)],
+        // The other controllers' from handle 3, one per place after the
+        // first (K76 step 2).
+        links: core::array::from_fn(|number| if number == 0 { Some(link) } else { taaj::startup_handle(2 + number as u64) }),
         nonce,
         welcomed: [false; controllers::MOST],
         pings,
@@ -472,9 +476,14 @@ fn main() -> i64 {
         println!("[usbnet] usb is not there");
         return 2;
     }
-    // init closed the other end where there is no second controller.
-    if !usb.tell(1, Message::Hello { nonce }) {
-        usb.links[1] = None;
+    // init closed the other end where a place has no controller (K76
+    // step 2: each place after the first; until then the second alone -
+    // a third and fourth place's closed channel, kept, ended this program
+    // at its first look, k76-devmgr-2's bug 2).
+    for number in 1..controllers::MOST {
+        if !usb.tell(number, Message::Hello { nonce }) {
+            usb.links[number] = None;
+        }
     }
 
     // Until an adapter comes: usb's messages and init's pings only. The

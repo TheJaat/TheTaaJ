@@ -39,6 +39,19 @@ int getpwuid_r(uid_t uid, struct passwd *entry, char *buffer, size_t size, struc
     return 0;
 }
 
+void setpwent(void)
+{
+}
+
+struct passwd *getpwent(void)
+{
+    return NULL;
+}
+
+void endpwent(void)
+{
+}
+
 struct group *getgrnam(const char *name)
 {
     (void)name;

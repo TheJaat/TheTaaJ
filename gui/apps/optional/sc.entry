@@ -1,0 +1,7 @@
+# sc: the spreadsheet calculator - one of the system's optional menu entries (ui-polish-1):
+# a console program, started in a terminal of its own; shown when it is installed (gui::apps, OPTIONAL).
+name Spreadsheet
+program sc
+icon spreadsheet
+category office
+terminal yes

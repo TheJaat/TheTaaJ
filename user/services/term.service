@@ -12,5 +12,11 @@ grant term.text.rx receive
 grant files.look.out send delegable
 grant names send
 grant screen.text read write if screen-text
+# Its crash record (K148), only so that `Hold::find` finds the hold
+# right after it; and its hold (K146, k271-crash-1): each other pane's
+# shell's screen and keys left with init, so that a terminal started
+# after a crash takes them back and the shells go on.
+grant crashes read write
+grant hold send receive
 uses audio settings.change
 priority interactive

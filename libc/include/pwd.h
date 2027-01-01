@@ -28,6 +28,12 @@ struct passwd *getpwnam(const char *name);
 struct passwd *getpwuid(uid_t uid);
 int getpwnam_r(const char *name, struct passwd *entry, char *buffer, size_t size, struct passwd **result);
 int getpwuid_r(uid_t uid, struct passwd *entry, char *buffer, size_t size, struct passwd **result);
+/* The users one by one: as getpwnam finds none, getpwent gives none -
+ * NULL at once, errno left alone (the end, not an error). setpwent and
+ * endpwent start again and stop, and have nothing to do. */
+void setpwent(void);
+struct passwd *getpwent(void);
+void endpwent(void);
 
 #ifdef __cplusplus
 }

@@ -16,6 +16,9 @@
 #include "Arch/Sparc.h"
 #include "Arch/SystemZ.h"
 #include "Hexagon.h"
+#if defined(__TAAJ__)
+#include "ToolChains/Gnu.h"
+#endif
 #include "PS4CPU.h"
 #include "ToolChains/Cuda.h"
 #include "clang/Basic/CLWarnings.h"
@@ -3814,6 +3817,20 @@ static void RenderSSPOptions(const Driver &D, const ToolChain &TC,
 static void RenderSCPOptions(const ToolChain &TC, const ArgList &Args,
                              ArgStringList &CmdArgs) {
   const llvm::Triple &EffectiveTriple = TC.getEffectiveTriple();
+
+#if defined(__TAAJ__)
+  // TheTaaJ's own triple (libc-dev-1): stack-clash protection by default,
+  // as TheTaaJ's build gives every C program (the Makefile's
+  // TAAJ_STACK_FLAGS, there through -Xclang, since below it is taken
+  // only for the systems clang knows). -fno-stack-clash-protection still
+  // wins.
+  if (tools::taaj::hasDefaults(EffectiveTriple)) {
+    if (Args.hasFlag(options::OPT_fstack_clash_protection,
+                     options::OPT_fno_stack_clash_protection, true))
+      CmdArgs.push_back("-fstack-clash-protection");
+    return;
+  }
+#endif
 
   if (!EffectiveTriple.isOSFreeBSD() && !EffectiveTriple.isOSLinux() &&
       !EffectiveTriple.isOSFuchsia())

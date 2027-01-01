@@ -59,7 +59,7 @@ The trait also has `read_blocks`, `write_blocks` and `write_runs`, which move ru
 
 **The block protocol.** The disk driver is a separate program (chapter 09). The file service talks to it over a channel, in 512-byte sectors. A channel message is small, so the first protocol carried one sector per message. Entry 018 measured the cost: a 33 KB program took about 800 round trips to the device. The fix was to stop sending data in messages:
 
-`kernel/abi/src/lib.rs:3684-3696`
+`kernel/abi/src/lib.rs:7074-7086`
 
 ```rust
     /// Payload: the first sector (u64 LE) and how many (u32 LE, 1 to
@@ -520,7 +520,7 @@ Power cut before the slot B write lands: slot A (gen 7) is the newest valid one;
 
 **The free space.** Until version 7 there was no free-space map on the disk at all: mount worked it out by walking the tree, so "nothing on disk can disagree with the tree, because only the tree exists" (entry 015). Entry 080 stopped rebuilding it after every commit: since a committed block is never written, a block number both the old and the new tree reach has the same contents, and so does everything below it. `changed_blocks` walks only where the two trees differ. Version 7 then put the map on disk (section 10.9).
 
-**One request, one commit.** The file service makes each request one commit (later, one group of requests; section 10.16), and sends the reply only after the commit is on the disk. When a client hears "ok", the data is durable (entry 015).
+**One request, one commit.** The file service makes each request one commit (later, one group of requests; section 10.16), and sends the reply only after the commit is on the disk. When a client hears "ok", the data is durable (entry 015). Since write-batch-1 a plain write is the exception: it is answered at once and committed with others within 50 ms, or at the next fsync, sync or change of names (section 10.16); every commit is still one whole tree, so what a power cut leaves is a whole prefix of the requests.
 
 ### Why this way
 
@@ -1708,7 +1708,7 @@ From entry 093's table:
 | Decision | Chosen | Rejected, and why |
 |---|---|---|
 | How big writes travel | A memory object, like `READ_INTO` | Many messages in one "transaction": fs would hold half a change between requests, and a client dying in the middle would leave it hanging |
-| When fs commits | Still before answering: every answered write is on the disk | Write-back (answer first, commit later): an error such as "disk full" could no longer reach the `write()` that caused it |
+| When fs commits | Still before answering: every answered write is on the disk | Write-back (answer first, commit later): an error such as "disk full" could no longer reach the `write()` that caused it. (write-batch-1 took write-back after all: TaajFS gives a held write its blocks and counts its quota when it is made, so "disk full" still reaches the `write()`; only a disk error at the later commit cannot, and that is told at the next fsync.) |
 | The largest `WRITE_FROM` | 1 MiB | 4 MiB like `READ_INTO`: writing is slower, and fs must answer others within init's 4 seconds |
 | Gathering stream messages | What is already waiting, up to 64 | Waiting a little for more: a program that writes one line and waits for its reader would wait for nothing |
 | stdio's buffer | 64 KB for files, `BUFSIZ` for the rest | Raising `BUFSIZ`: programs size arrays by it, and screen output would come in lumps |
@@ -1836,7 +1836,7 @@ The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds t
         for answer in answers.drain(..) {
 ```
 
-`port_wait` with a deadline of "now" (`Some(taaj::ticks())`) asks "is anything else already waiting?" without sleeping. A program alone never waits for a group: its next request comes only after its answer, so its group is a group of one. The look is asked only for a group that will commit something of its own (entries 494, smallfiles-2 and -3): a group of reads has no commit to share, on any store - `/dev` and memory included - and the look is a system call that cost 17 µs under KVM, at every request. An OPEN that only made an empty file is answered before its commit, and committed with the next change, the next request on an open file, or 10 to 20 ms later (smallfiles-3). It was off at first: it made a small file faster to make, and every later request in the guest slower. The slower requests were the block cache's blocks, each its own allocation on the heap; with the cache's blocks in one arena they read as fast as before, and the deferral is the default (block-arena-1). A file `etc/fs-no-defer` on the store turns it off. libc's `fsync` asks its file's status, which commits whatever is held first. The steps of each request can be timed: with a file `etc/fs-times` on the store when the service starts, it says every 1000 requests where each kind of request's time went (`[fs] times, STAT x1000: receive N, outputs N, serve N, ...`).
+`port_wait` with a deadline of "now" (`Some(taaj::ticks())`) asks "is anything else already waiting?" without sleeping. A program alone never waits for a group: its next request comes only after its answer, so its group is a group of one. The look is asked only for a group that will commit something of its own (entries 494, smallfiles-2 and -3): a group of reads has no commit to share, on any store - `/dev` and memory included - and the look is a system call that cost 17 µs under KVM, at every request. An OPEN that only made an empty file is answered before its commit, and committed with the next change, the next request on an open file, or 10 to 20 ms later (smallfiles-3). It was off at first: it made a small file faster to make, and every later request in the guest slower. The slower requests were the block cache's blocks, each its own allocation on the heap; with the cache's blocks in one arena they read as fast as before, and the deferral is the default (block-arena-1). A file `etc/fs-no-defer` on the store turns it off. Since write-batch-1 plain writes (WRITE, WRITE_FROM, WRITE_WHOLE, TRUNCATE, a stream's bytes, an OPEN that empties a file) are held the same way, for at most 50 ms (`fileserver::writeback`); a request judged "now" - fsync's STAT with `STAT_SYNC`, and every other change - commits everything held first, a read asks nothing, and a close no longer commits. libc's `fsync`, `fdatasync`, `syncfs` and `sync` send that STAT; a SIGTERM (a switch-off, `service stop`) makes the service commit and end. The steps of each request can be timed: with a file `etc/fs-times` on the store when the service starts, it says every 1000 requests where each kind of request's time went (`[fs] times, STAT x1000: receive N, outputs N, serve N, ...`).
 
 Inside TaajFS, `hold` makes `commit` record the new root as **pending** instead of writing a superblock; the next change builds on the pending tree, and `commit_held` publishes the last one:
 
@@ -2047,11 +2047,17 @@ The rules a C program sees (entry 118): `rename` between two mounts fails with `
 
 Every program's own start builds its namespace this way:
 
-`user/src/lib.rs:1665-1668`
+`user/src/lib.rs:2154-2161`
 
 ```rust
-pub const MOUNTS: [(&str, &str, &str); 5] =
-    [("/tmp", "tmp", "tmp.look"), ("/mnt", "mnt", "mnt.look"), ("/dev", "dev", "dev"), ("/system", "packages", "packages"), ("/proc", "proc", "proc")];
+pub const MOUNTS: [(&str, &str, &str); 6] = [
+    ("/tmp", "tmp", "tmp.look"),
+    ("/mnt", "mnt", "mnt.look"),
+    ("/efi", "efi", "efi.look"),
+    ("/dev", "dev", "dev"),
+    ("/system", "packages", "packages"),
+    ("/proc", "proc", "proc"),
+];
 ```
 
 Each place, then the service mounted there for a program that may change files, then the one for a program that only reads. `taaj::with_mounts` mounts each of them; `file_service` uses it for every program, and the shell for its own listing, so its wildcards and `cd` reach the same places (shell-glob-1).
@@ -3306,7 +3312,14 @@ A read falls back to the copy, but the bad block stays bad until something write
 
 On the host: `tfstool copies v.img`, then damage a byte of a directory block. `tfstool ls v.img` still lists it; `tfstool fsck v.img` says "mended from its copy"; `tfstool fsck v.img --repair` writes it again, and the next `fsck` is clean. `cargo test` in `taajfs/` damages a directory block, an inode, an index block and an attribute block at once, and reads every file whole.
 
-On TheTaaJ, on a disk with copies, type `scrub`: it says how many metadata blocks were read with their copies, and how many were mended. `make scrub64-test` damages two blocks on the host before the boot; `cat` reads the file whole, `scrub` says "2 mended", and the disk checks clean afterwards.
+On TheTaaJ, on a disk with copies, type `scrub`: it says how many metadata blocks were read with their copies, and how many were mended. `make scrub64-test` damages three blocks on the host before the boot. `cat` reads one file whole and mends its two damaged blocks as it reads them, `scrub` mends the third ("1 mended"), and the disk checks clean afterwards.
+
+To try it by hand (`damage-1`), damage a file's block on the host with the machine shut down:
+
+    tfstool copies DISK            # once: the volume keeps copies from now on
+    tfstool damage DISK d/kept.txt # one byte of its inode block flipped; its copy kept
+
+Then boot, and type `scrub`, or read the file. `tfstool damage` refuses a volume without copies (nothing could mend the block) and an encrypted one. It reads the volume to find the file, and TaajFS mends a damaged block as it reads it, on the host too: damaging a second file, or reading it with any tfstool command, mends a block damaged earlier on the way to it, if it lies on that way (the directory above both, say).
 
 ### Read more
 

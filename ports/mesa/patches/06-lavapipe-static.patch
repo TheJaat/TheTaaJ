@@ -1,0 +1,69 @@
+diff --git a/src/gallium/targets/lavapipe/meson.build b/src/gallium/targets/lavapipe/meson.build
+index 08da3c0..fbe7922 100644
+--- a/src/gallium/targets/lavapipe/meson.build
++++ b/src/gallium/targets/lavapipe/meson.build
+@@ -1,23 +1,40 @@
+ 
+ 
+-libvulkan_lvp = shared_library(
++# TheTaaJ (k230-llvmpipe-1): lavapipe static, linked into the program
++# that uses it - there is no Vulkan loader and no dlopen of drivers; the
++# program takes every function from vk_icdGetInstanceProcAddr
++# (ports/mesa/vkspin.c, k230-vulkan-1's design).
++libvulkan_lvp = static_library(
+   'vulkan_lvp',
+   [ 'lavapipe_target.c' ],
+-  vs_module_defs : vulkan_api_def,
+   include_directories : [ inc_src, inc_util, inc_include, inc_gallium, inc_gallium_aux, inc_gallium_winsys, inc_gallium_drivers ],
+   link_whole : [ liblavapipe_st ],
+   link_with : [libpipe_loader_static, libgallium, libwsw, libswdri, libws_null, libswkmsdri ],
+   gnu_symbol_visibility : 'hidden',
+-  link_args : [ld_args_bsymbolic, ld_args_gc_sections],
+-  # On Apple systems, "weak" is actually "weak_import", which is slightly different.
+-  # The linker still expects a definition for weak symbols at build time, just not at runtime.
+-  # We have to forcibly ignore undefined symbols, which unfortunately applies to all symbols.
+-  override_options : ['b_lundef=@0@'.format(host_machine.system() == 'darwin' ? 'false' : get_option('b_lundef').to_string())],
+   dependencies : [driver_llvmpipe, idep_mesautil],
+-  name_prefix : host_machine.system() == 'windows' ? '' : [],
+-  install : true,
++  install : false,
+ )
+ 
++# vkspin (ports/mesa/vkspin.c), glspin's cube through Vulkan: built with
++# the driver when tools/build-mesa.sh has copied it in, so that Meson
++# works out the link (the driver, Mesa's libraries under it and LLVM's),
++# as 03-osmesa-test.patch does for osmesa-test.
++if import('fs').exists('taaj-vkspin.c')
++  executable(
++    'vkspin',
++    'taaj-vkspin.c',
++    c_args : ['-std=c11', '-Wall', '-Wextra', '-Werror'],
++    include_directories : [inc_include],
++    # Whole: Mesa's Vulkan runtime reaches the driver's and its own
++    # entry points through weak references, which take nothing out of an
++    # archive (vk_entrypoints_gen.py) - linked as a part, any not
++    # otherwise used would be a null pointer (k230-llvmpipe-1's Bugs).
++    link_whole : libvulkan_lvp,
++    dependencies : [driver_llvmpipe, idep_mesautil, dep_thread],
++    install : false,
++  )
++endif
++
+ if host_machine.system() == 'windows'
+   icd_lib_path = import('fs').relative_to(get_option('bindir'), with_vulkan_icd_dir)
+   icd_file_name = 'vulkan_lvp.dll'
+diff --git a/src/vulkan/runtime/vk_device.c b/src/vulkan/runtime/vk_device.c
+index e3f1ca3..a8c07e4 100644
+--- a/src/vulkan/runtime/vk_device.c
++++ b/src/vulkan/runtime/vk_device.c
+@@ -33,6 +33,10 @@
+ #include "vk_util.h"
+ #include "util/u_debug.h"
+ #include "util/hash_table.h"
++/* FALLTHROUGH, used below where the C library has neither
++ * CLOCK_MONOTONIC_RAW nor CLOCK_MONOTONIC_FAST (TheTaaJ, k230-llvmpipe-1):
++ * no other header here brings util/compiler.h. */
++#include "util/compiler.h"
+ #include "util/perf/cpu_trace.h"
+ #include "util/ralloc.h"
+ #include "util/timespec.h"

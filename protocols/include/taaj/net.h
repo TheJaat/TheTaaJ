@@ -1,4 +1,4 @@
-/* The `net` protocol, version 1. The network service (abi::net, user/src/bin/net.rs): what a program asks of the machine's network stack, on "net" or "net.admin". Each request comes with a channel for the answer first among its handles. An address is its four bytes in order, written here as a u32 (u32::from_le_bytes of them). Messages without a byte of their own here travel on a socket's, a listener's or a connection's channel, not the request channel. The service does not serve Version yet.
+/* The `net` protocol, version 1. The network service (abi::net, user/src/bin/net.rs): what a program asks of the machine's network stack, on "net", "net.ssh" (sshd-k7: what "net" may, and a listener on TCP port 22, for the machine's sshd) or "net.admin". A port below 1024 is net.admin's (Status NOT_ALLOWED otherwise), but for port 22 on "net.ssh". Each request comes with a channel for the answer first among its handles. An address is its four bytes in order, written here as a u32 (u32::from_le_bytes of them). Messages without a byte of their own here travel on a socket's, a listener's or a connection's channel, not the request channel. The service does not serve Version yet.
  * Written by tools/idl from idl/net.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_NET_H
 #define TAAJ_PROTOCOL_NET_H
@@ -639,7 +639,7 @@ static inline size_t net_stream_failed_encode(unsigned char *out, size_t room, u
     return at;
 }
 
-/* On a connection's channel, to the program, the first there if any (K210): the stream's rings, memory of STREAM_RING_MEMORY bytes. `what` is always 4 (STREAM_RINGS). Handles: memory. Its length, or 0 if it does not fit. */
+/* On a connection's channel, to the program, the first there if any (K210): the stream's rings, memory of STREAM_RING_MEMORY bytes. Sent again, to a program that answered 2, with grown rings of STREAM_GROWN_MEMORY bytes, before the STREAM_RECORD_MOVED record that says to take them (net-fast-2). `what` is always 4 (STREAM_RINGS). Handles: memory. Its length, or 0 if it does not fit. */
 static inline size_t net_stream_rings_encode(unsigned char *out, size_t room, uint8_t what)
 {
     size_t at = 0;
@@ -648,7 +648,7 @@ static inline size_t net_stream_rings_encode(unsigned char *out, size_t room, ui
     return at;
 }
 
-/* On a connection's channel, from the program, its first (K210): 1 if it took the rings, 0 if it keeps to messages. `what` is always 4 (STREAM_RINGS). Handles: none. Its length, or 0 if it does not fit. */
+/* On a connection's channel, from the program, its first (K210): 1 if it took the rings, 2 if it took them and follows grown ones (net-fast-2), 0 if it keeps to messages. `what` is always 4 (STREAM_RINGS). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t net_stream_rings_taken_encode(unsigned char *out, size_t room, uint8_t what, uint8_t taken)
 {
     size_t at = 0;

@@ -5,4 +5,9 @@ edition = "2021"
 description = "PNG and JPEG decoders (K122): files of untrusted bytes to RGBA pixels, with no machine in them - tested on the host, and fuzzed (fuzz/)"
 publish = false
 
+[features]
+# The C names (k235-web-1): PNG and JPEG for C programs, libc's
+# include/taaj/image.h, every size bounded.
+c = []
+
 [dependencies]

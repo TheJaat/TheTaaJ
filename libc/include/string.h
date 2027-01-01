@@ -93,4 +93,9 @@ size_t strxfrm(char *to, const char *from, size_t size);
 }
 #endif
 
+/* strcasecmp and strncasecmp are POSIX's <strings.h>, but glibc's and
+ * musl's <string.h> declare them too, and C code written on those calls
+ * them with only <string.h> (NetSurf's libcss, parse/mq.c; netsurf-1). */
+#include <strings.h>
+
 #endif

@@ -203,7 +203,7 @@ impl Spec {
 pub const BUILT_IN: &[(&str, &str)] = &[
     ("service", "1 list status stop start restart\n2 services\n"),
     ("services", "* none\n"),
-    ("ls", "-l  long: size and kind of each\n--color  colour by kind\n* files\n"),
+    ("ls", "-l  long: size and kind of each\n--color  colour by kind\n--color=auto  colour on the screen only\n--color=never  no colour\n* files\n"),
     ("cd", "1 dirs\n* none\n"),
     ("mkdir", "* dirs\n"),
     ("rm", "-r  directories and all in them\n-f  no error for a file not there\n* files\n"),
@@ -235,12 +235,63 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("userdel", "1 users\n* none\n"),
     ("passwd", "1 users\n* none\n"),
     ("users", "* none\n"),
+    // Users' SSH keys (K185, logind-1): `sshkey add|list|remove NAME`.
+    ("sshkey", "1 add list remove\n2 users\n* none\n"),
+    // The system's own tools (k267-tools-1): each option as its
+    // program's header says, checked against what its parser takes.
+    ("top", "-n  how many times, then end\n-d  seconds between looks\n* none\n"),
+    ("log", "-n  the last N lines\n-a  all of it, the oldest first\n-l  only this level and worse: info warn error crit\n-s  only what one writer wrote (kernel: the kernel's)\n-b  only since the system last started\n* none\n"),
+    ("trace", "-s  seconds to watch\n-e  the last N events\n-c  and the round trips by channel_call\n* none\n"),
+    ("profile", "-s  seconds to watch, the 15 busiest places\n-n  how many of the busiest\n* none\n"),
+    ("ping", "* none\n"),
+    ("record", "1 files\n* none\n"),
+    ("debug", "1 commands\n* files\n"),
 ];
 
-/// The directories the commands known are listed from (shell-13, 15):
-/// the root (where LLVM's tools go) and /bin - each watched while the
-/// colours are on, so a program put in either turns its name green.
-pub const COMMAND_DIRECTORIES: [&str; 2] = ["", "bin"];
+/// The directories the commands known are listed from (shell-13, 15),
+/// in the order a bare name is looked for in them (`command_file`): the
+/// root (where LLVM's tools go), /bin, and /system/bin - the programs of
+/// the packages in use (J99, j99-system-1) - each watched while the
+/// colours are on, so a program put in one turns its name green.
+///
+/// /system/bin is last: the system's own programs come first, so a
+/// package cannot take `ls` or `pkg` from the system by carrying a
+/// program of that name - it can only add names the system has not.
+pub const COMMAND_DIRECTORIES: [&str; 3] = ["", "bin", "system/bin"];
+
+/// What `command_file` is told of a path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Found {
+    /// No such name (or it could not be asked).
+    Nothing,
+    /// A file.
+    File,
+    /// Something else: a directory, a link.
+    Other,
+}
+
+/// The file a bare command name means, from the root without the '/' in
+/// front: the first of COMMAND_DIRECTORIES that has it - in the root
+/// anything of that name (as the shell always took it), in the others
+/// only a file. If none has it, the root's name, for the message. `look`
+/// is asked for each place in order, and no more once one has it.
+///
+/// "." and ".." (and "") are never looked for in a directory: `..` must
+/// not become `/bin/..`.
+pub fn command_file(name: &str, mut look: impl FnMut(&str) -> Found) -> String {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return String::from(name);
+    }
+    for directory in COMMAND_DIRECTORIES {
+        let path = if directory.is_empty() { String::from(name) } else { alloc::format!("{directory}/{name}") };
+        match look(&path) {
+            Found::File => return path,
+            Found::Other if directory.is_empty() => return path,
+            Found::Other | Found::Nothing => {}
+        }
+    }
+    String::from(name)
+}
 
 /// What a watch on one of COMMAND_DIRECTORIES heard (shell-15).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -537,8 +588,9 @@ mod tests {
         assert_eq!(offered("service "), ["list", "restart", "start", "status", "stop"]);
         assert_eq!(offered("service st"), ["start", "status", "stop"]);
         assert_eq!(offered("service restart ne"), ["net", "net.admin"]);
-        assert_eq!(offered("ls --c"), ["--color"]);
-        assert_eq!(offered("ls -"), ["--color", "-l"]);
+        assert_eq!(offered("ls --c"), ["--color", "--color=auto", "--color=never"]);
+        assert_eq!(offered("ls --color="), ["--color=auto", "--color=never"], "colour-auto-1's WHENs");
+        assert_eq!(offered("ls -"), ["--color", "--color=auto", "--color=never", "-l"]);
         assert_eq!(offered("cd "), ["bin/", "boot/"], "directories only");
         assert_eq!(offered("cd bin/ "), Vec::<String>::new(), "cd takes one");
         assert_eq!(offered("cat n"), ["net.conf", "notes.txt"], "no description: files, as before");
@@ -664,6 +716,11 @@ mod tests {
         assert_eq!(users("passwd bob "), Vec::<String>::new(), "one name only");
         assert_eq!(users("useradd -"), ["--admin"]);
         assert_eq!(users("useradd "), Vec::<String>::new(), "a new name: nothing to offer");
+        // sshkey (logind-1): what to do, then whose keys; the key line itself
+        // is pasted, not offered.
+        assert_eq!(users("sshkey "), ["add", "list", "remove"]);
+        assert_eq!(users("sshkey list b"), ["bea", "bob"]);
+        assert_eq!(users("sshkey add ann "), Vec::<String>::new());
         assert_eq!(candidates(&context("userdel "), "", &mut Lists), Vec::<String>::new(), "a user's shell: no names");
         assert_eq!(Spec::parse("1 users\n").argument(1), Kind::Users);
         // `WORD ::` with no text says nothing; a later line wins.
@@ -677,6 +734,23 @@ mod tests {
         assert_eq!(offered("echo ${P"), ["${PS1}"]);
         assert_eq!(offered("echo $"), ["$HISTFILE", "$HOME", "$PS1"]);
         assert_eq!(offered("cd $HO"), ["$HOME"], "whatever the program");
+    }
+
+    /// k267-tools-1: the system's own tools have descriptions - options
+    /// offered after `-`, with what each does, and nothing offered where
+    /// a program takes no files.
+    #[test]
+    fn the_systems_tools_are_described() {
+        let log = built_in("log").expect("log described");
+        for option in ["-n", "-a", "-l", "-s", "-b"] {
+            assert!(log.note(option).is_some(), "log {option} has its note");
+        }
+        assert_eq!(built_in("top").and_then(|t| t.note("-d").map(str::to_owned)).as_deref(), Some("seconds between looks"));
+        assert!(built_in("trace").is_some_and(|t| t.note("-c").is_some()));
+        assert!(built_in("profile").is_some_and(|p| p.note("-n").is_some() && p.note("-s").is_some()));
+        assert_eq!(built_in("ping").map(|p| p.argument(1)), Some(Kind::Nothing), "an address, not a file");
+        assert_eq!(built_in("record").map(|r| (r.argument(1), r.argument(2))), Some((Kind::Files, Kind::Nothing)));
+        assert_eq!(built_in("debug").map(|d| (d.argument(1), d.argument(2))), Some((Kind::Commands, Kind::Files)));
     }
 
     #[test]
@@ -712,6 +786,61 @@ mod heard_tests {
         assert!(!changes_commands(Heard::Names(".sh_history", None)));
         assert!(!changes_commands(Heard::Names(".a", Some(".b"))));
         assert!(!changes_commands(Heard::Names("", None)), "the directory itself");
-        assert_eq!(COMMAND_DIRECTORIES, ["", "bin"]);
+        assert_eq!(COMMAND_DIRECTORIES, ["", "bin", "system/bin"]);
+    }
+
+    /// A disk's names: (path, what it is).
+    fn on(disk: &'static [(&'static str, Found)]) -> impl FnMut(&str) -> Found {
+        move |path| disk.iter().find(|(p, _)| *p == path).map_or(Found::Nothing, |&(_, f)| f)
+    }
+
+    #[test]
+    fn a_command_is_looked_for_in_the_root_then_bin_then_system_bin() {
+        let disk: &[(&str, Found)] = &[("clang", Found::File), ("bin/ls", Found::File), ("system/bin/greet", Found::File), ("system/bin/ls", Found::File)];
+        assert_eq!(command_file("clang", on(disk)), "clang");
+        // The system's /bin before a package's: a package cannot take ls.
+        assert_eq!(command_file("ls", on(disk)), "bin/ls");
+        assert_eq!(command_file("greet", on(disk)), "system/bin/greet");
+        // Nowhere: the root's name, for the message.
+        assert_eq!(command_file("nothing", on(disk)), "nothing");
+    }
+
+    #[test]
+    fn the_root_takes_anything_the_others_only_files() {
+        // A directory in the root of that name is the root's (as before);
+        // one in /bin or /system/bin is passed over.
+        let disk: &[(&str, Found)] = &[("docs", Found::Other), ("bin/tool", Found::Other), ("system/bin/tool", Found::File), ("bin/x", Found::Other), ("system/bin/x", Found::Other)];
+        assert_eq!(command_file("docs", on(disk)), "docs");
+        assert_eq!(command_file("tool", on(disk)), "system/bin/tool");
+        assert_eq!(command_file("x", on(disk)), "x");
+    }
+
+    #[test]
+    fn asked_in_order_and_no_more() {
+        let mut asked = Vec::new();
+        let found = command_file("greet", |path| {
+            asked.push(String::from(path));
+            if path == "bin/greet" { Found::File } else { Found::Nothing }
+        });
+        assert_eq!(found, "bin/greet");
+        assert_eq!(asked, ["greet", "bin/greet"], "/system/bin not asked once /bin has it");
+        let mut asked = Vec::new();
+        command_file("greet", |path| {
+            asked.push(String::from(path));
+            Found::Nothing
+        });
+        assert_eq!(asked, ["greet", "bin/greet", "system/bin/greet"]);
+    }
+
+    #[test]
+    fn dots_and_paths_are_not_looked_for() {
+        let mut asked = 0;
+        for name in ["", ".", "..", "a/b", "/bin/ls"] {
+            assert_eq!(command_file(name, |_| {
+                asked += 1;
+                Found::File
+            }), name);
+        }
+        assert_eq!(asked, 0);
     }
 }

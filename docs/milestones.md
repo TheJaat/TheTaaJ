@@ -79,11 +79,11 @@ The items are from the work list on `night-b19` (2026-12-12). An item marked par
 
 ### M3 · Secure and updatable
 
-**Done when:** TheTaaJ installs with Secure Boot, a user logs in, the disk is encrypted with a key from the login, the kernel and the packages update by A/B with a rollback that works after a failed boot, and the outside review (K250) has been done.
+**Done when:** TheTaaJ installs with Secure Boot, a user logs in, the disk is encrypted with a key from the login, the kernel and the packages update by A/B with a rollback that works after a failed boot, and the fuzzer and Linux's past bugs (K248, K249) are done; the outside review (K250) comes later, before a public release.
 
 | Items |
 |---|
-| K107 (Secure Boot, measured boot), K132-K135 (A/B kernels, boot menu, relocatable kernel), K25 (ASLR), K27 and K221 (IOMMU), K80, K248-K250 (fuzzer, Linux's past bugs, outside review), K277, K278, init's automatic rollback (for J102) |
+| K107 (Secure Boot, measured boot), K132-K135 (A/B kernels, boot menu, relocatable kernel), K25 (ASLR), K27 and K221 (IOMMU), K80, K248, K249 (fuzzer, Linux's past bugs; K250's outside review moved to "Later", the user, 2026-12-29), K277, K278, init's automatic rollback (for J102) |
 | K106 (signed programs), K108 (users and login), K109, K182, K183, K184 (disk encryption, the key service, encrypted swap, per-user encryption), K180, K181, K110, K113 (audit log), K94, J99-J102 (packages, repository, system updates) |
 
 **The user's manual test:**
@@ -100,7 +100,7 @@ The items are from the work list on `night-b19` (2026-12-12). An item marked par
 | Items |
 |---|
 | J90 and K216 (shared libraries), J59, K211, K253, K265 (big tools start fast), K45 (job control at the keyboard) |
-| Kernel items from the mailbox, numbered when they start: a signal sent to one thread, sigqueue's value with SI_QUEUE and the kernel's si_pid/si_code, queued real-time signals; the CPU's features for AArch64 programs |
+| Kernel items from the mailbox, numbered when they start: a signal sent to one thread, sigqueue's value with SI_QUEUE and the kernel's si_pid/si_code, queued real-time signals; the CPU's features for AArch64 programs. **Status (2026-12-20):** a signal to one thread (`pthread_kill`, libc's `__taaj_signal_thread`) and the CPU's features (`hwcap-1`) were done already; sigqueue with SI_QUEUE, the kernel's si_pid/si_code (CLD_* for SIGCHLD too) and queued real-time signals in `sigqueue-1` (on `named-sem-1`, unmerged; journal NNN-sigqueue-1) |
 | K260 (git), K261 (cargo), K262 (a debugger), K263 (CMake and Ninja), K264 (Python), J22, J25, J110 (rustc on both CPUs), J97, J57, J86, J88, J91, J106, J108, J120-J123, J82, J84 (the shell), J29, J58, K185 (SSH) |
 
 **The user's manual test:**
@@ -175,14 +175,14 @@ The items are from the work list on `night-b19` (2026-12-12). An item marked par
 
 | Items |
 |---|
-| K161-K175, K205-K207, E6, E7 |
+| K161-K175, K205-K207, E7 (E6 moved to "Later", the user, 2026-12-29) |
 
 **The user's manual test:**
 - `make run-riscv64` and each other architecture's run target: the shell, files and the network.
 
 ### Later: only when the user says
 
-Era 8 (the AI engine), Eras 10 and 11 (sound and voice), Era 30 (the assistant), K276 (a Linux compatibility layer, U10), J51.
+Era 8 (the AI engine), Eras 10 and 11 (sound and voice), Era 30 (the assistant), K276 (a Linux compatibility layer, U10), J51, and our own ML-KEM-768 and ML-DSA-65 taking over from the proven mlkem-native and mldsa-native once the system is mature (K180; the user, 2026-12-29). K215's Windows half: the same failures done to a Windows guest (the user, 2026-12-29: Linux only for now). E6: TheKernel standalone (the user, 2026-12-29). K250: the outside security review, before a public release (the user, 2026-12-29).
 
 ## Why this order
 

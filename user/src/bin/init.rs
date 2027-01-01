@@ -101,11 +101,12 @@
 
 #![no_std]
 #![no_main]
+#![deny(unused_must_use)]
 
 extern crate alloc;
 
 use alloc::vec::Vec;
-use abi::{FramebufferInfo, MmioDeviceInfo, PciDeviceInfo, PowerInfo};
+use abi::{DtNodeInfo, FramebufferInfo, MmioDeviceInfo, PciDeviceInfo, PowerInfo};
 use registry::protocol::Admin;
 use taaj::rights::{DUPLICATE, READ, RECEIVE, SEND, TRANSFER, WRITE};
 use core::fmt::Write;
@@ -114,13 +115,24 @@ use taaj::{println, Buffer, Error, Handle};
 
 taaj::program!(main);
 
+// libc's decisions for a start (K216, k261-cargo-2): whether a program
+// is linked against shared libraries, what imaged's answer to a Prepare
+// means, and init's four checks before it hands build-code - the same
+// code, tested on the host (`make libc-test`).
+#[path = "../../../libc/src/imaged.rs"]
+#[allow(dead_code)]
+mod imaged_decide;
+
 /// What the shell may ask init to run: programs, not services - and
 /// the terminal and the shell, for another terminal (K?-more-terminals,
 /// the shell's `terminal`). Those are services when init starts them,
 /// with init's handles; started for the shell they get only what the
 /// shell hands down - a window, two channels and the shell's own names,
-/// narrowed - so a shell can start no more than it already has.
-const RUNNABLE: &[&str] = &["hello", "peek", "term", "shell"];
+/// narrowed - so a shell can start no more than it already has. And the
+/// file chooser, for a user's session (chooser-session-2): the log-in
+/// starts one per session, handing it only the user's own view as
+/// `files`; a chooser so started holds no more than its asker gave.
+const RUNNABLE: &[&str] = &["hello", "peek", "term", "shell", "chooser"];
 
 /// The two groups of processes init makes at its start (K100, sched-18
 /// and sched-20): the services in one, the sessions - the shell, the
@@ -133,6 +145,25 @@ const RUNNABLE: &[&str] = &["hello", "peek", "term", "shell"];
 /// then everything is at the top, as before groups).
 static SERVICES_GROUP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static SESSIONS_GROUP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The kernel's platform handle (platform-dev-1), 0 if none: for
+/// `seal_for`, wherever a service is given up on or stopped.
+static PLATFORM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The platform handles sealed if `service` holds init's platform handle
+/// and will not come back to seal them itself: given up on (it could not
+/// be started or started again, or kept ending), or stopped
+/// (platform-dev-1's fifth review: power seals once its asks are done;
+/// one that never gets there must not leave them open for good).
+fn seal_for(service: &Service) {
+    let platform = PLATFORM.load(core::sync::atomic::Ordering::Relaxed);
+    if platform != 0 && service.grants.iter().any(|&(handle, _)| handle == platform) {
+        match taaj::device::platform_seal(platform) {
+            Ok(()) => println!("[init] the platform handle sealed: {} will not seal it", service.name),
+            Err(error) => println!("[init] the platform handle could not be sealed ({error:?})"),
+        }
+    }
+}
 
 /// The programs init starts as sessions, not services: where a person
 /// types.
@@ -174,6 +205,31 @@ const INPUTS_MAX: usize = devices::Kind::Input.most();
 enum Device {
     Pci(PciDeviceInfo),
     Mmio(MmioDeviceInfo),
+}
+
+/// A USB (xHCI) controller in its place (K76 step 2: one per controller
+/// the device table drives): its description, its handles - registers,
+/// DMA memory - and its sticks' buffer with its physical address (K78),
+/// kept as the controller's memory is, so a restarted usb gets the same.
+#[derive(Clone, Copy)]
+struct UsbController {
+    info: PciDeviceInfo,
+    kept: [Handle; 3],
+    sticks: Option<(Handle, u64)>,
+}
+
+/// How many places `kind` has: the device table's count for it (K76
+/// step 2), for servicefile's files of places. 0 for a word no kind is.
+fn places_of(kind: &str) -> usize {
+    devices::Kind::named(kind).map_or(0, devices::Kind::most)
+}
+
+/// A name of place `number` (from 1): `before`, the place's suffix -
+/// nothing for the first, 2, 3 ... after (servicefile::suffix) - and
+/// `after`: "usb2.hid.link", "usbhid.link3". Made once per boot of init,
+/// for as long as init runs: the handles' and services' names.
+fn place_name(before: &str, number: usize, after: &str) -> &'static str {
+    alloc::format!("{before}{}{after}", servicefile::suffix(number)).leak()
 }
 
 /// A driver held back (K14): its PCI device has neither MSI-X nor MSI,
@@ -235,11 +291,28 @@ impl<'a> Routes<'a> {
         let mut unasked = alloc::vec::Vec::new();
         let mut asked = alloc::collections::VecDeque::new();
         for mut held in self.held.drain(..) {
-            // Behind a bridge, the pin it becomes on the root bus.
+            // Behind a bridge, the pin it becomes on the root bus (said in
+            // init's line when the answer comes).
             held.root = taaj::device::pin_at_root(held.device, held.pin);
             let (bus, slot, pin, _) = held.root.unwrap_or((held.info.bus, held.info.device, held.pin, 0));
-            let question = [abi::power::ROUTE, bus, slot, pin - 1];
-            match power.map(|power| taaj::send(power, &question, &[])) {
+            // K14's bridges: asked with the bridges above known (RoutePath),
+            // so that a bridge's own _PRT - a PC's root port, often - can
+            // say; the root bus's pin (Route) only when the kernel cannot
+            // say which bridges. Power answers both the same way.
+            let mut question = [0u8; 5 + abi::device::PATH_BRIDGES_MAX];
+            let length = match taaj::device::pci_path(held.device) {
+                Some((root, bridges, count)) => {
+                    question[..3].copy_from_slice(&[abi::power::ROUTE_PATH, root, count as u8]);
+                    question[3..3 + count].copy_from_slice(&bridges[..count]);
+                    question[3 + count..5 + count].copy_from_slice(&[held.info.device, held.pin - 1]);
+                    5 + count
+                }
+                None => {
+                    question[..4].copy_from_slice(&[abi::power::ROUTE, bus, slot, pin - 1]);
+                    4
+                }
+            };
+            match power.map(|power| taaj::send(power, &question[..length], &[])) {
                 Some(Ok(())) => asked.push_back(held),
                 _ => unasked.push(held),
             }
@@ -350,6 +423,8 @@ fn device_dma_pages(keeper: &Keeper, key: &str, device: Handle, pages: u64) -> O
             return Some((*memory, word(physical), word(size)));
         }
     }
+    // `pages` are the tables' (devices::dma_pages): of abi::PAGE_SIZE_MIN.
+    let pages = devices::in_pages_of(pages, taaj::page_size());
     let (memory, physical) = taaj::device::dma(device, pages).ok()?;
     let size = pages * taaj::page_size();
     let mut data = [0u8; 16];
@@ -371,16 +446,37 @@ const POWER_HANDLES: usize = abi::MESSAGE_HANDLES_MAX as usize;
 /// Ticks in a second: restart windows are in seconds in the files.
 const TICKS_PER_SECOND: u64 = 100;
 
-// The service files, built in (user/build.rs): SERVICE_FILES, each
-// file's name and text, and INIT_CONF.
-include!(concat!(env!("OUT_DIR"), "/services.rs"));
+/// How long power has, from the end of the boot, to seal the platform
+/// handles itself (once its AML has loaded and it has asked for its
+/// controllers) before init seals them (the sixth review of
+/// platform-dev-1: an AML that hangs leaves power holding them, open).
+const PLATFORM_SEAL_DEADLINE_SECONDS: u64 = 30;
+
+// init's ticks are servicefile::quick's (its pauses are in them).
+const _: () = assert!(TICKS_PER_SECOND == servicefile::quick::TICKS_PER_SECOND);
+
+// The service files, built in: SERVICE_FILES, each file's name and text,
+// and INIT_CONF - user/services/list.rs (checked: make user-files-check).
+include!("../../services/list.rs");
 
 /// The handles a service may be given with DELEGABLE - to copy and pass
 /// on: the shell's screen and the files (the disk's, /tmp's, /mnt's,
-/// /dev's, /proc's and /system's). A file that asks for it on any other
-/// is refused.
-const DELEGABLE_HANDLES: &[&str] =
-    &["screen", "files.out", "files.look.out", "tmp.out", "tmp.look.out", "mnt.out", "mnt.look.out", "dev.out", "proc.out", "packages.out"];
+/// /efi's, /dev's, /proc's and /system's). A file that asks for it on
+/// any other is refused.
+const DELEGABLE_HANDLES: &[&str] = &[
+    "screen",
+    "files.out",
+    "files.look.out",
+    "tmp.out",
+    "tmp.look.out",
+    "mnt.out",
+    "mnt.look.out",
+    "efi.out",
+    "efi.look.out",
+    "dev.out",
+    "proc.out",
+    "packages.out",
+];
 
 /// The file service's ping: "what does this channel allow?"
 const FILES_PING: [u8; 11] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -401,14 +497,21 @@ fn ping_bytes(ping: servicefile::Ping) -> &'static [u8] {
 const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
 /// Init's own in that wait: its requests, power, init.services,
 /// init.power, the GPU's driver (desktop-8), the screens a display
-/// driver makes (K217), usbstorage's names (K78), power.watch (K159) and
-/// pkgboot's channel while it runs (J102).
-const WATCHED_OWN: usize = 9;
+/// driver makes (K217), usbstorage's names (K78), power.watch (K159),
+/// pkgboot's channel while it runs (J102), /etc/init/enabled's reader
+/// while it reads (sshd-boot-1), power's profile (K246), the requests
+/// on `carried.build-code`'s channel (k261-cargo-2), the gpio
+/// driver's and i2chid's platform.gpio and platform.i2c (platform-dev-1),
+/// and `kernels good` while it runs (j102-pkg-1).
+const WATCHED_OWN: usize = 15;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
-// init is built, not found at a boot.
-const _: () = assert!(WATCHED_OWN + WATCHED_PER_SERVICE * SERVICE_FILES.len() <= WATCHED_MAX);
+// init is built, not found at a boot. A file of places is a service per
+// place (K76 step 2): usb.service one per USB controller, card.service
+// one per card, as the device table drives.
+const SERVICES_MAX: usize = SERVICE_FILES.len() + (devices::Kind::Usb.most() - 1) + (devices::Kind::Card.most() - 1);
+const _: () = assert!(WATCHED_OWN + WATCHED_PER_SERVICE * SERVICES_MAX <= WATCHED_MAX);
 
 /// How often a watched service is asked whether it is there, in ticks.
 const PING_EVERY: u64 = 100;
@@ -424,6 +527,17 @@ const RETRY_EVERY: u64 = 10;
 /// again (1 s before its first ping, then this), still ends five times
 /// in a service file's usual 30 s, and init gives up on it.
 const START_PATIENCE: u64 = 500;
+/// How long past its time a service may go unanswering while memory is
+/// short (K287), in ticks: its patience again and again, up to this. A
+/// service is slow then because memory is - its pages on their way back
+/// from swap, the file service busy writing others' - not hung, and
+/// stopping it frees nothing: it only delays the writes that would free
+/// memory (TheJat-WSL's evict-race-1 mutant: fs stopped six times, init
+/// gave up on it, swapd lost pages). One hung while memory is short is
+/// still stopped, this much later. "Short" holds until memory has been
+/// seen not short for a while (servicefile::pressure, init-watchdog-1).
+const SHORT_PATIENCE: u64 = servicefile::pressure::SHORT_PATIENCE;
+const _: () = assert!(servicefile::pressure::TICKS_PER_SECOND == abi::TICKS_PER_SECOND);
 /// How much later than it asked to be woken init may look at the
 /// watchdog before it holds that time against itself, not the services:
 /// a machine that stood still (a virtual one its host gave no time, one
@@ -438,6 +552,22 @@ const ALIVE_LIMIT: u32 = 3000;
 /// The same for a job that may take long: a service asked to stop may
 /// have 30 s for it, and after a resume every driver is asked.
 const ALIVE_LONG: u32 = 30_000;
+
+/// Whether memory is short now: the kernel's pressure handle (K86) is
+/// ready while it is low. Made at init's start (`main`, before it
+/// supervises) and kept; if the kernel will not give one, asked again at
+/// the next look, and never short meanwhile - the watchdog as before.
+fn memory_short() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static PRESSURE: AtomicU64 = AtomicU64::new(0);
+    let mut pressure = PRESSURE.load(Relaxed);
+    if pressure == 0 {
+        let Ok(made) = taaj::memory_pressure() else { return false };
+        PRESSURE.store(made, Relaxed);
+        pressure = made;
+    }
+    matches!(taaj::poll(&[pressure]), Ok(Some(_)))
+}
 
 /// The watchdog's view of one service.
 struct Watch {
@@ -464,6 +594,10 @@ struct Watch {
     /// Whether the process has not answered once yet: then the time
     /// limit is START_PATIENCE, if longer.
     starting: bool,
+    /// While memory is short (K287): when its time first ran out
+    /// unanswered, since which it has been given more. None once it
+    /// answers.
+    short_since: Option<u64>,
 }
 
 impl Watch {
@@ -471,7 +605,7 @@ impl Watch {
         let (answers_tx, answers_rx) = taaj::channel_create().ok()?;
         let mut bytes = [0u8; 16];
         bytes[..ping.len()].copy_from_slice(ping);
-        Some(Watch { requests, ping: bytes, ping_length: ping.len(), answers_tx, answers_rx, patience, next_ping: 0, deadline: None, sent: false, starting: true })
+        Some(Watch { requests, ping: bytes, ping_length: ping.len(), answers_tx, answers_rx, patience, next_ping: 0, deadline: None, sent: false, starting: true, short_since: None })
     }
 
     /// Sends a ping, if one is due. The time limit starts with the first
@@ -540,7 +674,18 @@ impl Watch {
             self.deadline = None;
             self.next_ping = now + PING_EVERY;
             self.starting = false;
+            self.short_since = None;
         }
+    }
+
+    /// Its time is up, unanswered, and memory is short (K287): its whole
+    /// patience again, if SHORT_PATIENCE has not passed since its time
+    /// first ran out. Some(first) if given - `first` true the first time
+    /// in this stretch, to be said once; None if its extra time is over.
+    fn short_of_memory(&mut self, now: u64) -> Option<bool> {
+        let first = servicefile::pressure::more_time(&mut self.short_since, now)?;
+        self.deadline = Some(now + self.limit());
+        Some(first)
     }
 
     /// A new process serves this now: give it time to start, and forget
@@ -556,6 +701,7 @@ impl Watch {
         self.deadline = None;
         self.next_ping = now + PING_EVERY;
         self.starting = true;
+        self.short_since = None;
     }
 
     /// The next tick at which there is something to do.
@@ -579,6 +725,10 @@ struct Service {
     /// Its startup handles: one of init's own, and the rights the
     /// service's copy carries.
     grants: alloc::vec::Vec<(Handle, u32)>,
+    /// What it is started with as its startup argument: 0, or where its
+    /// channel to the registry is, for its heap's "swap" (NAMES_AT,
+    /// k286-2).
+    argument: u64,
     /// Its channel to the registry, if it uses names: (its end, the
     /// registry's).
     names: Option<(Handle, Handle)>,
@@ -594,10 +744,23 @@ struct Service {
     absent: bool,
     /// Stopped when asked (K144): not restarted until asked again.
     stopped: bool,
+    /// For a `start when-asked` service (sshd-boot-1): whether
+    /// /etc/init/enabled lists it - kept on at boot by an administrator.
+    /// None until init has read the file (or been asked since); always
+    /// None for any other service.
+    kept_on: Option<bool>,
     /// Ended, and the machine had no memory for the next one: tried
     /// again at this tick (memory-manager-1). It has no process till
-    /// then.
+    /// then. Also a pause before a quick end's restart (`paused`).
     again_at: Option<u64>,
+    /// `again_at` is a pause after starts that each ended within
+    /// QUICK_RUN (init-giveup-1), not a wait for memory.
+    paused: bool,
+    /// The tick its present process was started at.
+    started_at: u64,
+    /// Its quick ends in a row, and whether it has worked here: the
+    /// pause before a restart (servicefile::quick, init-giveup-1).
+    starts: servicefile::quick::Starts,
     /// For a service that answers requests: is it still answering?
     watch: Option<Watch>,
     /// What is done before it is stopped at shutdown (K149), and on
@@ -609,6 +772,52 @@ struct Service {
     /// Its record of the requests it died serving (K148), if its file
     /// grants it one.
     crashes: Option<Handle>,
+    /// Its configuration windows (K14, device-config-1), if its file
+    /// grants `config.windows`: init's end of that channel, the
+    /// service's end (to take back what an earlier start left unread),
+    /// and which of the windows made (`MadeWindow`) are its.
+    config_windows: Option<(Handle, Handle, alloc::vec::Vec<usize>)>,
+}
+
+/// A configuration window made for a service (K14, device-config-1):
+/// whose, the line that asked, the message it is sent with, and the
+/// window, kept for as long as init runs - each start of the service
+/// is given a fresh copy.
+struct MadeWindow {
+    service: &'static str,
+    line: servicefile::config::Window<'static>,
+    message: [u8; servicefile::config::MESSAGE],
+    window: Handle,
+}
+
+/// Most windows made for one service: a line naming `isa-bridge`
+/// makes one for each such bridge, and a machine has one.
+const WINDOWS_MADE_MAX: usize = 8;
+
+/// The windows the service files ask for on the PCI function `info`,
+/// whose device handle is `device`, made and kept in `made` (K14,
+/// device-config-1). Each made, or refused, is said: the kernel says
+/// each window made too, and the range a file asked for is worth
+/// seeing when the kernel refuses it.
+fn make_windows(lines: &[(&'static str, servicefile::config::Window<'static>)], info: &PciDeviceInfo, device: Handle, made: &mut alloc::vec::Vec<MadeWindow>) {
+    for &(service, line) in lines {
+        if !line.function.matches(info.bus, info.device, info.function, info.vendor_id, info.class, info.subclass) {
+            continue;
+        }
+        let at = alloc::format!("{:02x}:{:02x}.{}", info.bus, info.device, info.function);
+        if made.iter().filter(|window| window.service == service).count() == WINDOWS_MADE_MAX {
+            println!("[init] {service}: no configuration window on {at}: it has {WINDOWS_MADE_MAX} already");
+            continue;
+        }
+        match taaj::device::config_window(device, u16::from(line.first), line.length()) {
+            Ok(window) => {
+                println!("[init] {service}: a configuration window on {at}, {:#x}-{:#x}", line.first, line.last);
+                let message = servicefile::config::encode(info.bus, info.device, info.function, line.first, line.last);
+                made.push(MadeWindow { service, line, message, window });
+            }
+            Err(error) => println!("[init] {service}: no configuration window on {at}, {:#x}-{:#x}: {error:?}", line.first, line.last),
+        }
+    }
 }
 
 /// The services on the way from a key to the screen (`priority
@@ -644,19 +853,173 @@ fn prioritize(name: &str, priority: servicefile::Priority, process: Handle) {
 /// keeper (a test may start init alone) it only makes.
 struct Keeper {
     channel: Option<Handle>,
+    /// Ticks this pass of init's loop has waited for room in keeper's
+    /// queue (`send_kept`, `new_pass`): one budget for all of a pass's
+    /// sends, not one wait each (hold-rekeep-1's review). Counted as
+    /// spent, not as a deadline: the pass's own wait for its services
+    /// must not use it up.
+    room_spent: core::cell::Cell<u64>,
+    /// A send found no room and was said; said again only after what
+    /// waited has all gone.
+    stalled: core::cell::Cell<bool>,
+    /// The KEEPs and FORGETs keeper's queue had no room for, with their
+    /// handles, sent in order before anything else (keeper-leak-1):
+    /// never dropped - a FORGET dropped left keeper holding a channel
+    /// for ever. While any waits, init serves no hold (`backlogged`).
+    waiting: core::cell::RefCell<servicefile::backlog::Backlog<(alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>)>>,
+    /// keeper's refusal for good was said; said again only after a KEEP
+    /// or FORGET has gone through (`try_kept`).
+    refused_said: core::cell::Cell<bool>,
 }
 
+/// How long, in all, a pass of init's loop lets its KEEPs and FORGETs
+/// wait for room in keeper's queue: keeper only files what it is sent, so
+/// a full queue is a burst, emptied in a tick or two (a service's hold's
+/// 32 at once, forwarded here). Past it, they fail at once for the rest
+/// of the pass: a pass serves up to 32 of each hold's requests, and a
+/// wait each could hold init for seconds.
+const KEEPER_ROOM_WAIT: u64 = 10;
+
+/// How long a TAKE or LIST waits for what is still waiting to go to
+/// keeper first (`Keeper::settle`): a second. Its answer is waited for
+/// without a limit anyway.
+const KEEPER_ANSWER_WAIT: u64 = 100;
+
 impl Keeper {
+    /// A new pass of init's loop: its sends to keeper may wait for room,
+    /// KEEPER_ROOM_WAIT ticks in all.
+    fn new_pass(&self) {
+        self.room_spent.set(0);
+    }
+
+    /// One try to send a KEEP or FORGET to keeper, waiting for room if
+    /// its queue is full, within the pass's budget (`new_pass`).
+    fn try_kept(&self, channel: Handle, request: &[u8], handles: &[Handle]) -> servicefile::backlog::Try {
+        use servicefile::backlog::Try;
+        let mut sent = taaj::send(channel, request, handles);
+        if sent.is_ok() {
+            self.refused_said.set(false);
+        }
+        if sent == Err(Error::QueueFull) {
+            let left = KEEPER_ROOM_WAIT.saturating_sub(self.room_spent.get());
+            if left > 0 {
+                let start = taaj::ticks();
+                let room = taaj::wait_writable(channel, Some(start + left)).unwrap_or(false);
+                // At least a tick a wait, so the bound is exact: at most
+                // KEEPER_ROOM_WAIT waits, and ticks, a pass.
+                self.room_spent.set(self.room_spent.get() + (taaj::ticks() - start).max(1));
+                if room {
+                    sent = taaj::send(channel, request, handles);
+                }
+            }
+        }
+        match sent {
+            Ok(()) => Try::Sent,
+            Err(Error::QueueFull) => Try::Full,
+            Err(error) => {
+                // Once, until a send goes through (`after_send`).
+                if !self.refused_said.replace(true) {
+                    println!("[init] keeper refused what was kept or let go ({error:?})");
+                }
+                Try::Failed
+            }
+        }
+    }
+
+    /// A KEEP or FORGET sent to keeper after all that waits (keeper-leak-1):
+    /// at once if keeper's queue has room, within the pass's wait for it
+    /// (`new_pass`); else it waits, with the copies of its handles, and
+    /// goes before anything sent later (`flush`). Only refused for good
+    /// (keeper's end gone) are its copies closed.
+    fn send_kept(&self, channel: Handle, request: alloc::vec::Vec<u8>, handles: alloc::vec::Vec<Handle>) {
+        let failed = self.waiting.borrow_mut().send((request, handles), |(request, handles)| self.try_kept(channel, request, handles));
+        self.after_send(failed);
+    }
+
+    /// What waits for room in keeper's queue, sent as far as there is
+    /// room, within the pass's wait for it - at each pass's top.
+    fn flush(&self) {
+        let Some(channel) = self.channel else { return };
+        if self.waiting.borrow().is_empty() {
+            return;
+        }
+        let failed = self.waiting.borrow_mut().flush(|(request, handles)| self.try_kept(channel, request, handles));
+        self.after_send(failed);
+    }
+
+    fn after_send(&self, failed: alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>)>) {
+        for (_, handles) in failed {
+            for handle in handles {
+                let _ = taaj::close(handle);
+            }
+        }
+        let waiting = self.waiting.borrow().len();
+        if waiting == 0 {
+            self.stalled.set(false);
+        } else if !self.stalled.replace(true) {
+            println!("[init] keeper's queue is full: {waiting} kept or let go wait for room, and the services' holds wait meanwhile");
+        }
+    }
+
+    /// A TAKE or LIST sent after everything waiting, waiting for room up
+    /// to KEEPER_ANSWER_WAIT whatever the pass's budget - for what waits,
+    /// and then for the request itself (keeper-leak-1's reviews): its
+    /// callers take "no answer" much as "nothing kept" - a new channel
+    /// made for a kept one, a given-up service's held channels never let
+    /// go. Whether it was sent.
+    fn ask(&self, channel: Handle, request: &[u8]) -> bool {
+        let until = taaj::ticks() + KEEPER_ANSWER_WAIT;
+        let (sent, failed) = servicefile::backlog::settle(
+            &mut self.waiting.borrow_mut(),
+            |(request, handles)| self.try_kept(channel, request, handles),
+            || match taaj::send(channel, request, &[]) {
+                Ok(()) => servicefile::backlog::Try::Sent,
+                Err(Error::QueueFull) => servicefile::backlog::Try::Full,
+                Err(_) => servicefile::backlog::Try::Failed,
+            },
+            || taaj::ticks() < until && taaj::wait_writable(channel, Some(until)).unwrap_or(false),
+        );
+        self.after_send(failed);
+        sent
+    }
+
+    /// Whether a KEEP or FORGET waits for room in keeper's queue: then no
+    /// hold is served, so what waits stays a request or two, and the
+    /// holds' services wait for room in their own queues instead.
+    fn backlogged(&self) -> bool {
+        !self.waiting.borrow().is_empty()
+    }
+
     /// What was kept under `name`: its bytes and copies of its handles.
     fn take(&self, name: &str) -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>)> {
-        let channel = self.channel?;
-        let mut request = alloc::vec![abi::keeper::TAKE, u8::try_from(name.len()).ok()?];
+        self.take_answered(name).ok().flatten()
+    }
+
+    /// `take`, with keeper's "nothing kept under it" (Ok(None)) told apart
+    /// from a request keeper did not answer (Err) - for a service's hold,
+    /// whose TAKE is answered NONE only when nothing is kept (j115-rest-1).
+    /// Without a keeper nothing was ever kept: Ok(None).
+    fn take_answered(&self, name: &str) -> Result<Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>)>, ()> {
+        let Some(channel) = self.channel else { return Ok(None) };
+        let mut request = alloc::vec![abi::keeper::TAKE, u8::try_from(name.len()).map_err(|_| ())?];
         request.extend_from_slice(name.as_bytes());
-        taaj::send(channel, &request, &[]).ok()?;
+        // Not ahead of a KEEP or FORGET still waiting: its answer would be
+        // of before them.
+        if !self.ask(channel, &request) {
+            return Err(());
+        }
         let mut reply = [0u8; 1 + abi::keeper::DATA_MAX];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        let (n, count) = taaj::receive(channel, &mut reply, &mut handles).ok()?;
-        (n >= 1 && reply[0] == abi::keeper::OK).then(|| (reply[1..n].to_vec(), handles[..count].to_vec()))
+        let (n, count) = taaj::receive(channel, &mut reply, &mut handles).map_err(|_| ())?;
+        match abi::keeper::taken(reply.get(..n).and_then(|reply| reply.first()).copied()) {
+            Some(true) => Ok(Some((reply[1..n].to_vec(), handles[..count].to_vec()))),
+            known => {
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+                known.map(|_| None).ok_or(())
+            }
+        }
     }
 
     /// Keeps copies of `handles`, and `data`, under `name`.
@@ -667,37 +1030,55 @@ impl Keeper {
         request.extend_from_slice(name.as_bytes());
         request.extend_from_slice(data);
         let copies: alloc::vec::Vec<Handle> = handles.iter().filter_map(|&handle| taaj::duplicate(handle, taaj::rights_of(handle)).ok()).collect();
-        if taaj::send(channel, &request, &copies).is_err() {
-            for copy in copies {
-                let _ = taaj::close(copy);
-            }
-        }
+        self.send_kept(channel, request, copies);
     }
 
     /// The names kept that begin with `prefix`.
     fn list(&self, prefix: &str) -> alloc::vec::Vec<alloc::string::String> {
-        let Some(channel) = self.channel else { return alloc::vec::Vec::new() };
-        let Ok(length) = u8::try_from(prefix.len()) else { return alloc::vec::Vec::new() };
+        self.list_answered(prefix).unwrap_or_default()
+    }
+
+    /// `list`, with a request keeper did not answer an Err (as
+    /// `take_answered`). Without a keeper nothing was kept: none.
+    fn list_answered(&self, prefix: &str) -> Result<alloc::vec::Vec<alloc::string::String>, ()> {
+        let Some(channel) = self.channel else { return Ok(alloc::vec::Vec::new()) };
+        let length = u8::try_from(prefix.len()).map_err(|_| ())?;
         let mut request = alloc::vec![abi::keeper::LIST, length];
         request.extend_from_slice(prefix.as_bytes());
-        if taaj::send(channel, &request, &[]).is_err() {
-            return alloc::vec::Vec::new();
+        if !self.ask(channel, &request) {
+            return Err(());
         }
         let mut reply = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
         match taaj::receive(channel, &mut reply, &mut []) {
             Ok((n, _)) if n >= 1 && reply[0] == abi::keeper::OK => {
-                core::str::from_utf8(&reply[1..n]).unwrap_or("").lines().map(alloc::string::String::from).collect()
+                Ok(core::str::from_utf8(&reply[1..n]).unwrap_or("").lines().map(alloc::string::String::from).collect())
             }
-            _ => alloc::vec::Vec::new(),
+            _ => Err(()),
         }
     }
 
     /// init is alive, and says so again within `limit` ticks - or never,
     /// if 0 (init-hang-1). Nobody to tell: nothing.
-    fn alive(&self, limit: u32) {
-        if let Some(channel) = self.channel {
-            let [a, b, c, d] = limit.to_le_bytes();
-            let _ = taaj::send(channel, &[abi::keeper::ALIVE, 0, a, b, c, d], &[]);
+    /// Whether it was said (or nobody is there): false if keeper's queue
+    /// had no room - said again next pass, not a whole ALIVE_EVERY later
+    /// (keeper-leak-1's second review: keeper must not stop init for a
+    /// ping that found its queue full).
+    fn alive(&self, limit: u32) -> bool {
+        let Some(channel) = self.channel else { return true };
+        let [a, b, c, d] = limit.to_le_bytes();
+        taaj::send(channel, &[abi::keeper::ALIVE, 0, a, b, c, d], &[]) != Err(Error::QueueFull)
+    }
+
+    /// `alive`, once, for a limit that is not said again soon (0 before
+    /// a shutdown, ALIVE_LONG before a long wait): waiting for room in
+    /// keeper's queue up to KEEPER_ROOM_WAIT if it has none.
+    fn alive_once(&self, limit: u32) {
+        if !self.alive(limit) {
+            if let Some(channel) = self.channel {
+                if taaj::wait_writable(channel, Some(taaj::ticks() + KEEPER_ROOM_WAIT)).unwrap_or(false) {
+                    let _ = self.alive(limit);
+                }
+            }
         }
     }
 
@@ -706,7 +1087,7 @@ impl Keeper {
         let (Some(channel), Ok(length)) = (self.channel, u8::try_from(name.len())) else { return };
         let mut request = alloc::vec![abi::keeper::FORGET, length];
         request.extend_from_slice(name.as_bytes());
-        let _ = taaj::send(channel, &request, &[]);
+        self.send_kept(channel, request, alloc::vec::Vec::new());
     }
 
     /// The channel kept as `name`, or a new one, kept. An end closed on
@@ -730,10 +1111,18 @@ impl Keeper {
     /// clients are told at once nobody is there (no disk, no card, a
     /// driver given up on) must close - keeper's copy would keep it
     /// open. An init started again finds it closed too.
-    fn close_end(&self, name: &str, (a, b): (Handle, Handle), end: usize) {
+    ///
+    /// The pair comes back with the closed end 0, as `pair` gives it to
+    /// an init started again: the closed number is free, and the next
+    /// handle made may get it - a name still given the old number would
+    /// hand whoever is granted it that other object (review of
+    /// k76-devmgr-2: a missing card's or controller's place).
+    #[must_use = "the closed end's number is free: keep the pair this gives, with 0 for it"]
+    fn close_end(&self, name: &str, (a, b): (Handle, Handle), end: usize) -> (Handle, Handle) {
         let (closed, kept) = if end == 0 { (a, b) } else { (b, a) };
         let _ = taaj::close(closed);
         self.keep(name, &[end as u8 + 1], &[kept]);
+        if end == 0 { (0, b) } else { (a, 0) }
     }
 
     /// The memory kept as `name`, or a new object of `size` bytes, kept.
@@ -840,6 +1229,16 @@ fn stick_names(keeper: &Keeper, tell: &impl Fn(&[u8], Handle, u32) -> Result<(),
 /// made with TRANSFER (needed to hand it over) and then handed over with
 /// only the rights in the grant - so the service cannot pass it on.
 fn start(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64) -> Result<Handle, Error> {
+    start_weighed(launcher, name, grants, argument, abi::sched::WEIGHT_DEFAULT)
+}
+
+/// `start`, its group given the weight `weight` (its file's `weight N`,
+/// K100, k100-weight-1) before the program starts in it. init holds the
+/// services' group, so it may weigh the groups it makes there; the
+/// service itself is handed its group without WRITE (the kernel strips
+/// it too), so it cannot weigh itself up. A weight that cannot be set
+/// leaves the default: the service starts all the same.
+fn start_weighed(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64, weight: u64) -> Result<Handle, Error> {
     let mut copies = [(0u64, 0u32); servicefile::GRANTS_MAX];
     for (n, &(handle, rights)) in grants.iter().enumerate() {
         match taaj::duplicate(handle, rights | TRANSFER) {
@@ -858,6 +1257,11 @@ fn start(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64) 
     let mut argument = argument;
     if length < copies.len() {
         if let Some(group) = group_for(name, false) {
+            if weight != abi::sched::WEIGHT_DEFAULT {
+                if let Err(error) = taaj::sched_group_set_weight(group, weight) {
+                    println!("[init] could not give {name} weight {weight}: {error:?}");
+                }
+            }
             copies[length] = (group, DUPLICATE | TRANSFER);
             length += 1;
             argument |= abi::startup::GROUP;
@@ -874,6 +1278,32 @@ fn start(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64) 
             let _ = taaj::close(copy);
         }
     })
+}
+
+/// `start`, with a command line of one word, `word`, on a channel handed
+/// first (abi::startup::ARGUMENTS) - the program's own grants after it.
+fn start_with_arguments(launcher: Handle, name: &str, grants: &[(Handle, u32)], word: &str, argument: u64) -> Result<Handle, Error> {
+    let mut line = [0u8; 32];
+    let length = abi::arguments::encode(core::iter::once(word), &mut line).ok_or(Error::InvalidArgument)?;
+    if grants.len() + 1 > servicefile::GRANTS_MAX {
+        return Err(Error::InvalidArgument);
+    }
+    let (arguments_tx, arguments_rx) = taaj::channel_create()?;
+    let sent = taaj::send(arguments_tx, &line[..length], &[]);
+    let _ = taaj::close(arguments_tx);
+    if let Err(error) = sent {
+        let _ = taaj::close(arguments_rx);
+        return Err(error);
+    }
+    let mut all = [(0u64, 0u32); servicefile::GRANTS_MAX];
+    all[0] = (arguments_rx, RECEIVE);
+    all[1..=grants.len()].copy_from_slice(grants);
+    // NAMES_AT (k286-2) counts the grants: one further on here, after
+    // the arguments channel (stack-night-2).
+    let names_at = abi::startup::names_handle(argument).map_or(0, |at| abi::startup::names_at(at + 1));
+    let started = start(launcher, name, &all[..=grants.len()], abi::startup::ARGUMENTS | names_at);
+    let _ = taaj::close(arguments_rx);
+    started
 }
 
 /// `start` for a program init starts once and does not watch. The
@@ -916,7 +1346,7 @@ const HIBERNATE_SECONDS: u64 = 300;
 /// keyring.hibernate, the files, system.debug, init.services. No
 /// registry channel and no screen.
 fn hibernate_by_keyring(launcher: Handle, handed: &Hibernation, what: &[u8]) -> Option<i64> {
-    let process = start_hibernate(launcher, handed, what)?;
+    let process = start_hibernate(launcher, handed, what, true)?;
     let ended = matches!(taaj::object_wait_until(&[process], taaj::ticks() + HIBERNATE_SECONDS * TICKS_PER_SECOND), Ok(Some(_)));
     let code = if ended {
         taaj::wait_any(&[process]).ok().map(|(_, code)| code)
@@ -929,8 +1359,10 @@ fn hibernate_by_keyring(launcher: Handle, handed: &Hibernation, what: &[u8]) -> 
 }
 
 /// Starts `hibernate WHAT --keyring` as `hibernate_by_keyring` says, and
-/// gives back its process, not waited for.
-fn start_hibernate(launcher: Handle, handed: &Hibernation, what: &[u8]) -> Option<Handle> {
+/// gives back its process, not waited for. `say_missing`: whether a
+/// system without the program says so - not for the resume tried at
+/// every boot.
+fn start_hibernate(launcher: Handle, handed: &Hibernation, what: &[u8], say_missing: bool) -> Option<Handle> {
     let (arguments_tx, arguments_rx) = taaj::channel_create().ok()?;
     let mut line = [0u8; 32];
     let tail = b"\0--keyring\0";
@@ -943,6 +1375,7 @@ fn start_hibernate(launcher: Handle, handed: &Hibernation, what: &[u8]) -> Optio
     let _ = taaj::close(arguments_rx);
     match started {
         Ok(process) => Some(process),
+        Err(Error::NotFound) if !say_missing => None,
         Err(error) => {
             println!("[init] could not start hibernate: {error:?}");
             None
@@ -958,8 +1391,13 @@ fn start_hibernate(launcher: Handle, handed: &Hibernation, what: &[u8]) -> Optio
 /// service would wait on fs, and fs's own start waits on init (it takes
 /// back what it kept, K146) - both stood still until the question timed
 /// out (the first try of this step).
+///
+/// A system without `hibernate` (AArch64's, so far) can have written no
+/// image, so its absence is no failure and is not said: it was, at every
+/// AArch64 boot, and aarch64-power-test counts "could not start" lines
+/// as failures (full-1218's test64).
 fn resume_if_hibernated(launcher: Handle, handed: &Hibernation) {
-    if let Some(process) = start_hibernate(launcher, handed, b"resume") {
+    if let Some(process) = start_hibernate(launcher, handed, b"resume", false) {
         let _ = taaj::close(process);
     }
 }
@@ -975,12 +1413,31 @@ static PKG_BOOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::
 /// update's set tried, or put back if the start before never came up
 /// (pkg::switch::at_boot). Its namespace: the disk's files only. Its
 /// arguments on a channel init keeps (PKG_BOOT), for what it says after.
-fn start_pkg_boot(launcher: Handle, names: Handle) {
+///
+/// Its arguments (j102-pkg-1): "boot", the slot the loader booted
+/// ("slot=a" or "slot=b", if it named one) - an update that put a kernel
+/// up in another slot is undone at this start - and "recovery" in a
+/// recovery start, where it marks nothing and waits for nothing. Its
+/// end of the channel may send too: "grace", "marked", "unmarked"
+/// (init's main loop answers, `pkg_boot_said`).
+fn start_pkg_boot(launcher: Handle, names: Handle, slot: Option<u8>, recovery: bool) {
     let Ok((signals, arguments_rx)) = taaj::channel_create() else { return };
     // The arguments alone: pkgboot reads this channel itself, and what
-    // comes after them is "up" or "now".
-    let _ = taaj::send(signals, &[b'b', b'o', b'o', b't', 0], &[]);
-    let grants = [(arguments_rx, RECEIVE), (names, SEND)];
+    // comes after them is "up", "good", "bad" or "now".
+    let slot_word = match slot {
+        Some(b'a') => "slot=a",
+        Some(b'b') => "slot=b",
+        _ => "",
+    };
+    let words = ["boot", slot_word, if recovery { "recovery" } else { "" }];
+    let mut line = [0u8; 32];
+    let Some(length) = abi::arguments::encode(words.into_iter().filter(|word| !word.is_empty()), &mut line) else {
+        let _ = taaj::close(signals);
+        let _ = taaj::close(arguments_rx);
+        return;
+    };
+    let _ = taaj::send(signals, &line[..length], &[]);
+    let grants = [(arguments_rx, RECEIVE | SEND), (names, SEND)];
     let flags = abi::startup::ARGUMENTS | abi::startup::SERVICES;
     match start_unwatched(launcher, "pkgboot", &grants, flags) {
         Ok(()) => PKG_BOOT.store(signals, core::sync::atomic::Ordering::Relaxed),
@@ -1007,37 +1464,303 @@ fn pkg_boot_up() {
 /// At a clean shutdown, once the start came up: `pkgboot`, in its grace,
 /// marks the set tried as come up now, and answers - waited for at most
 /// 2 s. Not if it has ended (the send fails at once).
-fn pkg_boot_now(came_up: bool) {
+///
+/// j102-pkg-1: only a healthy start (`healthy`: every service init must
+/// run running, none ended since "up") is told; and once pkgboot answers
+/// "ok" - its marks on the disk - the kernel is marked good too, waited
+/// for, while keyd and the efi service still run; pkgboot is told how
+/// that went ("kernel"/"nokernel", `kernel.good` written on "kernel")
+/// and waited for ("written") at most 2 s.
+fn pkg_boot_now(came_up: bool, healthy: bool, launcher: Handle) {
+    pkg_boot_told_now(came_up, healthy, launcher);
+    // A `kernels good` started from the main loop and still running (in
+    // a start pkgboot ended in, or one it did not answer): its end waited
+    // for, while keyd and the efi service still run.
+    if KERNELS_RUNNING.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        mark_kernel_good_waiting(launcher);
+    }
+}
+
+fn pkg_boot_told_now(came_up: bool, healthy: bool, launcher: Handle) {
     let signals = PKG_BOOT.swap(0, core::sync::atomic::Ordering::Relaxed);
-    if signals == 0 || !came_up {
+    // pkgboot tried nothing and has ended: init's own grace, cut short by
+    // the shutdown, marks the kernel (one put up by hand) if healthy.
+    if PKG_SETTLED.load(core::sync::atomic::Ordering::Relaxed) && GRACE_AT.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        GRACE_AT.store(0, core::sync::atomic::Ordering::Relaxed);
+        if came_up && healthy {
+            mark_kernel_good_waiting(launcher);
+        }
+    }
+    if signals == 0 || !came_up || !healthy {
+        if came_up && !healthy && signals != 0 {
+            println!("[init] a service it must run is not running, or ended since the start came up: this start's updates and its kernel are not marked good");
+        }
+        if signals != 0 {
+            let _ = taaj::close(signals);
+        }
         return;
     }
     let Ok((answer, theirs)) = taaj::channel_create() else { return };
+    let mut marked = false;
     if taaj::send(signals, b"now", &[theirs]).is_ok() {
         let mut reply = [0u8; 4];
-        let _ = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + 2 * TICKS_PER_SECOND);
+        if let Ok((n, _)) = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + 2 * TICKS_PER_SECOND) {
+            marked = &reply[..n] == b"ok";
+        }
     } else {
         let _ = taaj::close(theirs);
     }
     let _ = taaj::close(answer);
+    if marked {
+        // pkgboot waits for the word on its channel, then writes
+        // `kernel.good` if it is "kernel"; an update with no kernel
+        // has it end at once (the send fails, or nobody reads it).
+        // Nothing to mark (None): no word - pkgboot waits for one only
+        // for an update carrying a kernel, which always has one to mark.
+        if let Some(good) = mark_kernel_good_waiting(launcher) {
+            if taaj::send(signals, if good { KERNEL_WORD } else { NO_KERNEL_WORD }, &[]).is_ok() {
+                let mut reply = [0u8; 8];
+                let _ = taaj::receive_until(signals, &mut reply, &mut [], taaj::ticks() + 2 * TICKS_PER_SECOND);
+            }
+        }
+    }
+    let _ = taaj::close(signals);
 }
+
+/// What init tells pkgboot of `kernels good` (j102-pkg-1): it marked
+/// this start's kernel good - pkgboot writes `kernel.good` then, so that
+/// a system update with a kernel can be confirmed - or it did not.
+const KERNEL_WORD: &[u8] = b"kernel";
+const NO_KERNEL_WORD: &[u8] = b"nokernel";
+
+/// `kernels good` started from the main loop (j102-pkg-1), while it
+/// runs: its end is watched, said, and told to pkgboot. 0: none.
+static KERNELS_RUNNING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Whether init said "up" (J102): the start came up.
 static CAME_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// "up" is owed to pkgboot (j102-pkg-1): every service has been started,
+/// but not every one init must run is running yet (`health::running_all`).
+/// Said as soon as they are, from the main loop.
+static UP_OWED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The ends of services init must run since "up" (j102-pkg-1): one that
+/// ended in pkgboot's grace makes the start unhealthy - nothing is marked.
+static ENDS_SINCE_UP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The kernel to mark good once pkgboot has marked the start's updates
+/// (j102-pkg-1): the loader's slot, b'a' or b'b' - 0 if none is to be
+/// marked (no slot named, a recovery start, init started again, or
+/// marked already) - and the names `kernels` is given.
+static KERNEL_SLOT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// pkgboot said "settled": nothing of this start's to try, it has ended,
+/// and init keeps the grace for the kernel itself (j102-pkg-1).
+static PKG_SETTLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// When init's own grace ends (ticks; 0: not running): "up" plus
+/// BOOT_GRACE_SECONDS, as pkgboot's - for a start pkgboot tries nothing
+/// in, so that a kernel put up by hand is marked good at the same point.
+static GRACE_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// pkgboot's grace (j102-pkg-1): how long a start runs after "up" before
+/// what it tries is marked good.
+const BOOT_GRACE_SECONDS: u64 = 15;
+
+/// init's own grace, for a start pkgboot tries nothing in: once it is
+/// over and the start healthy, the kernel is marked good (j102-pkg-1).
+fn grace_over(launcher: Handle, services: &[Service], now: u64) {
+    let at = GRACE_AT.load(core::sync::atomic::Ordering::Relaxed);
+    if at == 0 || now < at || !PKG_SETTLED.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    GRACE_AT.store(0, core::sync::atomic::Ordering::Relaxed);
+    let ends = ENDS_SINCE_UP.load(core::sync::atomic::Ordering::Relaxed);
+    if servicefile::health::healthy_after_grace(health_seen(services), ends) {
+        start_marking_kernel(launcher);
+    } else if KERNEL_SLOT.swap(0, core::sync::atomic::Ordering::Relaxed) != 0 {
+        println!("[init] a service it must run is not running, or ended within the grace ({ends} ends since the start came up): this kernel is not marked good");
+    }
+}
+static KERNELS_NAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// What init knows of its services, for health's rules (j102-pkg-1).
+fn health_seen(services: &[Service]) -> impl Iterator<Item = servicefile::health::Seen> + '_ {
+    services.iter().map(seen_of)
+}
+
+/// One service, as health's rules see it.
+fn seen_of(service: &Service) -> servicefile::health::Seen {
+    servicefile::health::Seen {
+        absent: service.absent,
+        when_asked: service.file.when_asked,
+        session: service.file.session,
+        stopped: service.stopped,
+        given_up: service.given_up,
+        running: service.process != 0 && service.again_at.is_none(),
+    }
+}
+
+/// "up" said to pkgboot if it is owed and every service init must run is
+/// running now (condition 1 of MaK-WSL's 623: healthy, not just alive).
+fn pkg_boot_up_if_running(services: &[Service]) {
+    if UP_OWED.load(core::sync::atomic::Ordering::Relaxed) && servicefile::health::running_all(health_seen(services)) {
+        UP_OWED.store(false, core::sync::atomic::Ordering::Relaxed);
+        CAME_UP.store(true, core::sync::atomic::Ordering::Relaxed);
+        GRACE_AT.store(taaj::ticks() + BOOT_GRACE_SECONDS * TICKS_PER_SECOND, core::sync::atomic::Ordering::Relaxed);
+        pkg_boot_up();
+    }
+}
+
+/// The kernel marked good, once (K132; j102-pkg-1: after pkgboot marked
+/// the start's updates): `kernels good SLOT` started, its end watched by
+/// the main loop (`kernels_ended`). Whether it was started: not if no
+/// kernel is to be marked (KERNEL_SLOT 0: marked already, none named,
+/// or the start not healthy), or it could not be.
+fn start_marking_kernel(launcher: Handle) -> bool {
+    let slot = KERNEL_SLOT.swap(0, core::sync::atomic::Ordering::Relaxed);
+    let names = KERNELS_NAMES.load(core::sync::atomic::Ordering::Relaxed);
+    if slot == 0 || names == 0 {
+        return false;
+    }
+    let Some(process) = start_kernels(launcher, slot, names) else { return false };
+    KERNELS_RUNNING.store(process, core::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// At a shutdown: the kernel marked good - the `kernels good` already
+/// running, or one started now - and waited for (at most
+/// KERNELS_GOOD_SECONDS) before the services stop. Whether it marked it
+/// (None: nothing to mark).
+fn mark_kernel_good_waiting(launcher: Handle) -> Option<bool> {
+    let mut process = KERNELS_RUNNING.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if process == 0 {
+        if !start_marking_kernel(launcher) {
+            return None;
+        }
+        process = KERNELS_RUNNING.swap(0, core::sync::atomic::Ordering::Relaxed);
+    }
+    if !matches!(taaj::object_wait_until(&[process], taaj::ticks() + KERNELS_GOOD_SECONDS * TICKS_PER_SECOND), Ok(Some(_))) {
+        println!("[init] kernels did not mark this kernel good within {KERNELS_GOOD_SECONDS} s: switching off all the same - the loader goes back to the kernel before at the next start");
+        let _ = taaj::close(process);
+        return Some(false);
+    }
+    let marked = match taaj::wait_any(&[process]) {
+        Ok((_, code)) => kernels_said(code),
+        Err(_) => false,
+    };
+    let _ = taaj::close(process);
+    Some(marked)
+}
+
+/// `kernels good`'s end, said (j102-pkg-1): whether it marked the kernel
+/// good - code 0. 3: it marked nothing, the kernel neither the good one
+/// nor the one tried (booted by name; kernels said so). Anything else:
+/// it failed, and the loader goes back to the kernel before at the next
+/// start - with a system update's packages, which stay kept.
+fn kernels_said(code: i64) -> bool {
+    match code {
+        0 => true,
+        3 => false,
+        code => {
+            println!("[init] kernels could not mark this kernel good (code {code}): the loader goes back to the kernel before at the next start, and a system update carrying a kernel stays kept, to go back with it");
+            false
+        }
+    }
+}
+
+/// The main loop's: the `kernels good` it started ended - said, and
+/// told to pkgboot if it is waiting for it (it writes `kernel.good`).
+fn kernels_ended(process: Handle) {
+    if KERNELS_RUNNING.compare_exchange(process, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_err() {
+        return;
+    }
+    let marked = match taaj::wait_any(&[process]) {
+        Ok((_, code)) => kernels_said(code),
+        Err(_) => false,
+    };
+    let _ = taaj::close(process);
+    let signals = PKG_BOOT.load(core::sync::atomic::Ordering::Relaxed);
+    if signals != 0 {
+        let _ = taaj::send(signals, if marked { KERNEL_WORD } else { NO_KERNEL_WORD }, &[]);
+    }
+}
+
+/// How long a shutdown waits for `kernels good` (keyd's settle moves the
+/// TPM's counter: seconds when the TPM throttles).
+const KERNELS_GOOD_SECONDS: u64 = 20;
+
+/// What pkgboot said on its channel (j102-pkg-1), or that it ended.
+/// "grace": its grace is over - answered "good" if every service init
+/// must run is running and none ended since "up", else "bad".
+/// "marked": the start's updates are marked, so the kernel is marked
+/// good now - pkgboot told how that went when `kernels good` ends
+/// ("kernel"/"nokernel"). "unmarked": they could not be, and the kernel
+/// is not. "written": `kernel.good` is (nothing to do).
+/// False once it has ended: its channel is let go.
+fn pkg_boot_said(launcher: Handle, services: &[Service], signals: Handle) -> bool {
+    let mut said = [0u8; 16];
+    let mut handles = [0u64; 1];
+    let (n, count) = match taaj::receive(signals, &mut said, &mut handles) {
+        Ok(got) => got,
+        Err(_) => return false,
+    };
+    for &handle in &handles[..count] {
+        let _ = taaj::close(handle);
+    }
+    match &said[..n] {
+        b"grace" => {
+            // pkgboot keeps this start's grace: init's own is not needed.
+            GRACE_AT.store(0, core::sync::atomic::Ordering::Relaxed);
+            let ends = ENDS_SINCE_UP.load(core::sync::atomic::Ordering::Relaxed);
+            let healthy = servicefile::health::healthy_after_grace(health_seen(services), ends);
+            if !healthy {
+                println!("[init] a service it must run is not running, or ended within pkgboot's grace ({ends} ends since the start came up): this start's updates and its kernel are not marked good");
+                KERNEL_SLOT.store(0, core::sync::atomic::Ordering::Relaxed);
+            }
+            let _ = taaj::send(signals, if healthy { b"good" } else { b"bad" }, &[]);
+        }
+        // pkgboot waits for the word once the kernel is marked (or not):
+        // at once if `kernels good` is not started.
+        b"marked" => {
+            if !start_marking_kernel(launcher) {
+                let _ = taaj::send(signals, NO_KERNEL_WORD, &[]);
+            }
+        }
+        b"settled" => {
+            PKG_SETTLED.store(true, core::sync::atomic::Ordering::Relaxed);
+            grace_over(launcher, services, taaj::ticks());
+        }
+        b"unmarked" => {
+            KERNEL_SLOT.store(0, core::sync::atomic::Ordering::Relaxed);
+            println!("[init] pkgboot could not mark this start's updates: the kernel is not marked good either");
+        }
+        _ => {}
+    }
+    true
+}
+
 /// Starts `kernels good a|b` (K132), once: its arguments on a channel of
 /// their own, as the shell gives a program its command line, and its
-/// namespace - the system disk, "boot.disk", only.
-fn start_kernels(launcher: Handle, slot: u8, names: Handle) {
-    let Ok((arguments_tx, arguments_rx)) = taaj::channel_create() else { return };
+/// namespace - the system disk's EFI system partition, "efi" (j67-taajfs-1:
+/// the efi service writes it, and no one else), and keyd's narrow
+/// "keyring.kernels" (j102-kernel-1), only.
+fn start_kernels(launcher: Handle, slot: u8, names: Handle) -> Option<Handle> {
+    let Ok((arguments_tx, arguments_rx)) = taaj::channel_create() else { return None };
     let _ = taaj::send(arguments_tx, &[b'g', b'o', b'o', b'd', 0, slot, 0], &[]);
     let _ = taaj::close(arguments_tx);
     let grants = [(arguments_rx, RECEIVE), (names, SEND)];
     let flags = abi::startup::ARGUMENTS | abi::startup::SERVICES;
-    if let Err(error) = start_unwatched(launcher, "kernels", &grants, flags) {
-        println!("[init] could not start kernels to mark this kernel good: {error:?}");
-    }
+    let started = start(launcher, "kernels", &grants, flags);
     let _ = taaj::close(arguments_rx);
+    match started {
+        Ok(process) => Some(process),
+        Err(error) => {
+            println!("[init] could not start kernels to mark this kernel good: {error:?}");
+            None
+        }
+    }
 }
 
 /// The audio service and the card's driver run at this real-time
@@ -1057,10 +1780,23 @@ fn give_audio_priority(name: &str, process: Handle) {
     }
 }
 
-/// Starts the audio service (K47's `mixer`): it sends to the driver on
-/// `card`, and serves programs' `requests`.
-fn start_mixer(launcher: Handle, card: Handle, requests: Handle) {
-    let grants = [(card, SEND), (requests, RECEIVE)];
+/// A sound card offered to the audio service (K240, k240-switch-1): its
+/// kind (abi::audio::CARD_BUILT_IN or CARD_REMOVABLE), its name and its
+/// requests' sending end (given away), on the mixer's cards channel.
+fn offer_card(cards: Handle, kind: u8, name: &str, card: Handle) {
+    let mut message = alloc::vec![kind];
+    message.extend_from_slice(name.as_bytes());
+    if taaj::send(cards, &message, &[card]).is_err() {
+        println!("[init] the sound card {name} could not be offered to the audio service");
+        let _ = taaj::close(card);
+    }
+}
+
+/// Starts the audio service (K47's `mixer`): it takes its cards from
+/// `cards` (K240: init's CARD messages), and serves programs'
+/// `requests`.
+fn start_mixer(launcher: Handle, cards: Handle, requests: Handle) {
+    let grants = [(cards, RECEIVE), (requests, RECEIVE)];
     match start(launcher, "mixer", &grants, 0) {
         Ok(process) => {
             give_audio_priority("mixer", process);
@@ -1069,7 +1805,7 @@ fn start_mixer(launcher: Handle, card: Handle, requests: Handle) {
         }
         Err(_) => println!("[init] the audio service would not start"),
     }
-    for handle in [card, requests] {
+    for handle in [cards, requests] {
         let _ = taaj::close(handle);
     }
 }
@@ -1130,11 +1866,70 @@ fn start_test_driver(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma
     }
 }
 
+/// Starts the driver of each device-tree node a `dt` row of the device
+/// table names (platform-dev-1): the node asked of the kernel through
+/// the platform handle (abi::device::PLATFORM) by its number - the
+/// kernel takes the range and the line from its own reading of the tree
+/// and checks them - then the row's program started with the device and
+/// the node's description. A node the kernel keeps for itself (its
+/// clock, its serial port) is said and left; so is one no row names.
+fn start_dt_drivers(launcher: Handle, platform: Handle, nodes: &[(DtNodeInfo, Vec<u8>)], taken: &mut devices::Taken) {
+    for (info, compatible) in nodes {
+        let name = compatible.split(|&b| b == 0).next().and_then(|n| core::str::from_utf8(n).ok()).unwrap_or("?");
+        if info.flags & abi::DT_KERNELS != 0 {
+            println!("[init] device-tree node {} ({name}) at {:#x}: the kernel's own", info.node, info.registers);
+            continue;
+        }
+        let Some(driver) = devices::for_dt(compatible) else {
+            println!("[init] device-tree node {} ({name}) at {:#x}: no driver", info.node, info.registers);
+            continue;
+        };
+        let Some(number) = taken.take(driver.kind) else {
+            println!("[init] device-tree node {} ({name}): {} has its {} already", info.node, driver.kind.name(), driver.kind.most());
+            continue;
+        };
+        if platform == 0 {
+            taken.give_back(driver.kind);
+            println!("[init] device-tree node {} ({name}): no platform handle from the kernel", info.node);
+            continue;
+        }
+        let device = match taaj::device::platform_node(platform, info.node) {
+            Ok(device) => device,
+            Err(error) => {
+                taken.give_back(driver.kind);
+                println!("[init] device-tree node {} ({name}): the kernel refused it ({error:?})", info.node);
+                continue;
+            }
+        };
+        println!(
+            "[init] device-tree node {} ({name}) at {:#x}: {}, {} {} of {} (drivers.table)",
+            info.node,
+            info.registers,
+            driver.name,
+            driver.kind.name(),
+            number + 1,
+            driver.kind.most()
+        );
+        let Ok((info_tx, info_rx)) = taaj::channel_create() else { continue };
+        let mut description = info.to_bytes().to_vec();
+        description.extend_from_slice(compatible);
+        let _ = taaj::send(info_tx, &description, &[]);
+        if start_unwatched(launcher, driver.name, &[(device, 0), (info_rx, RECEIVE)], 0).is_err() {
+            println!("[init] {} would not start", driver.name);
+        }
+        for handle in [info_tx, info_rx, device] {
+            let _ = taaj::close(handle);
+        }
+    }
+}
+
 /// The drivers that read an `options` message (`devices::driver_options`:
 /// the command line's words for them, and the machine's SMBIOS names
 /// since dmi-quirks-1) before their description (nvme-apst-1). Another
-/// driver would take it for its description.
-const DRIVERS_WITH_OPTIONS: [&str; 2] = ["nvme", "ahci"];
+/// driver would take it for its description. `nic` (K228 step 4):
+/// `nic.queues=N`, how many queue pairs it may take (1 if not said).
+/// `e1000` (K83, big-pm-1): `e1000.idle=SECONDS`, runtime power.
+const DRIVERS_WITH_OPTIONS: [&str; 4] = ["nvme", "ahci", "nic", "e1000"];
 
 /// Sends driver `name` its options, on its device channel `to`, if it
 /// reads them and has any. `first`: which of a SATA controller's disks
@@ -1145,7 +1940,9 @@ fn send_options(to: Handle, name: &str, line: &str, machine: &str, first: usize)
     }
     // After the command line's own words: the last counts.
     let chosen = if name == "ahci" && first > 0 { alloc::format!("{line} {}{first}", ahci::FIRST_WORD) } else { alloc::string::String::new() };
-    let mut options = [0u8; abi::MESSAGE_MAX as usize];
+    // On the heap: init's stack is small, and a MESSAGE_MAX array on a
+    // path init takes often broke it once (MaK's bug 13).
+    let mut options = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     let n = devices::driver_options(if chosen.is_empty() { line } else { &chosen }, name, machine, &mut options);
     if n > 0 {
         let _ = taaj::send(to, &options[..n], &[]);
@@ -1288,6 +2085,10 @@ struct GpuDriver {
     /// init's copy of the flushes' receiving end: kept open across a
     /// restart, so the display's sending end stays good.
     flushes: Handle,
+    /// And of "gpu3d"'s (k229-virgl-1): programs' 3D contexts. A
+    /// restarted driver serves the same channel; the contexts the old
+    /// one made are gone with it (their connections closed).
+    gpu3d: Handle,
     /// When it was started again lately (ticks).
     restarts: Vec<u64>,
     /// How many times it has been started again, all told.
@@ -1304,7 +2105,7 @@ const GPU_RESTART_WINDOW: u64 = 10 * TICKS_PER_SECOND;
 /// for one started again, the screens it shows (`again`: the pieces
 /// message, the memory, the layout). The process, and the channel it
 /// tells init on.
-fn launch_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, flushes_rx: Handle, again: Option<(&[u8], Handle, &[u8], u32)>) -> Option<(Handle, Handle)> {
+fn launch_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, flushes_rx: Handle, gpu3d_rx: Handle, again: Option<(&[u8], Handle, &[u8], u32)>) -> Option<(Handle, Handle)> {
     let (info_tx, info_rx) = taaj::channel_create().ok()?;
     let Ok((told_tx, told_rx)) = taaj::channel_create() else {
         let _ = (taaj::close(info_tx), taaj::close(info_rx));
@@ -1330,6 +2131,9 @@ fn launch_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handl
         (info_rx, RECEIVE),
         (told_tx, SEND),
         (flushes_rx, RECEIVE),
+        // Startup handle 5 (k229-virgl-1): "gpu3d", programs' requests
+        // for 3D contexts.
+        (gpu3d_rx, RECEIVE),
     ];
     let started = if ok { start(launcher, "gpu", &grants, 0).ok() } else { None };
     for handle in [info_tx, info_rx, told_tx] {
@@ -1350,13 +2154,13 @@ fn launch_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handl
 /// in pieces, what init needs to start it again (desktop-8). None if it
 /// made none - then there is no screen, and the terminal is the serial
 /// port.
-fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle) -> Option<(FramebufferInfo, Handle, Handle, Vec<u8>, Option<GpuDriver>)> {
+fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, gpu3d: Handle) -> Option<(FramebufferInfo, Handle, Handle, Vec<u8>, Option<GpuDriver>)> {
     let (flushes_tx, flushes_rx) = taaj::channel_create().ok()?;
     // The screens' memory (K232) is asked for by the driver itself, with
     // the device's handle, once it knows how many outputs the device has
     // and their sizes - so that one monitor costs one screen's memory,
     // not two (desktop-7).
-    let Some((process, told_rx)) = launch_gpu(launcher, info, device, dma, flushes_rx, None) else {
+    let Some((process, told_rx)) = launch_gpu(launcher, info, device, dma, flushes_rx, gpu3d, None) else {
         println!("[init] the GPU's driver would not start");
         let _ = (taaj::close(flushes_tx), taaj::close(flushes_rx));
         return None;
@@ -1397,7 +2201,7 @@ fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle
     let driver = match (told, screens) {
         (Some(n), Some(screens)) => {
             pieces.truncate(n);
-            Some(GpuDriver { process, info: *info, device, dma, screens, pieces, layout: layout.clone(), told: told_rx, flushes: flushes_rx, restarts: Vec::new(), again: 0 })
+            Some(GpuDriver { process, info: *info, device, dma, screens, pieces, layout: layout.clone(), told: told_rx, flushes: flushes_rx, gpu3d, restarts: Vec::new(), again: 0 })
         }
         (_, screens) => {
             if let Some(screens) = screens {
@@ -1443,7 +2247,7 @@ fn restart_gpu(launcher: Handle, driver: &mut GpuDriver) -> bool {
     driver.restarts.push(now);
     driver.again += 1;
     println!("[init] the GPU's driver ended: starting it again ({}), on the same screen", driver.again);
-    match launch_gpu(launcher, &driver.info, driver.device, driver.dma, driver.flushes, Some((&driver.pieces, driver.screens, &driver.layout, driver.again))) {
+    match launch_gpu(launcher, &driver.info, driver.device, driver.dma, driver.flushes, driver.gpu3d, Some((&driver.pieces, driver.screens, &driver.layout, driver.again))) {
         Some((process, told)) => {
             let _ = taaj::close(driver.told);
             (driver.process, driver.told) = (process, told);
@@ -1457,6 +2261,10 @@ fn restart_gpu(launcher: Handle, driver: &mut GpuDriver) -> bool {
 }
 
 fn main() -> i64 {
+    // init's heap is never swapped (swap-default-1): it starts the
+    // registry and swapd, so a lookup of "swap" would wait on what it
+    // has not started yet.
+    taaj::heap_from_swap(false);
     // The services' and the sessions' groups (K100), before anything is
     // started: every program init starts goes in one of them.
     make_groups();
@@ -1490,7 +2298,8 @@ fn main() -> i64 {
     const KEEPER_AT: u64 = 6;
     #[cfg(not(target_arch = "x86_64"))]
     const KEEPER_AT: u64 = 5;
-    let keeper = Keeper { channel: taaj::startup_handle(KEEPER_AT) };
+    // Its start is one pass: its sends share one budget (`new_pass`).
+    let keeper = Keeper { channel: taaj::startup_handle(KEEPER_AT), room_spent: core::cell::Cell::new(0), stalled: core::cell::Cell::new(false), waiting: core::cell::RefCell::new(servicefile::backlog::Backlog::new()), refused_said: core::cell::Cell::new(false) };
     // An init ran before this one: its services are adopted, not started.
     let recovering = keeper.take(abi::keeper::STARTED).is_some();
     if recovering {
@@ -1506,6 +2315,14 @@ fn main() -> i64 {
     let mut framebuffer = None;
     // The TPM's registers (tpmd-1), if the kernel found one.
     let mut tpm_device: Handle = 0;
+    // The kernel's platform handle (platform-dev-1, abi::device::PLATFORM):
+    // the right to ask for the firmware's devices no bus describes. Kept
+    // here for the device table's `dt` rows, and a copy for power alone
+    // (for what the AML describes); 0 if the kernel gave none.
+    let mut platform: Handle = 0;
+    // The device tree's nodes that are not virtio's (platform-dev-1):
+    // each "dtnode" message, its description and compatible bytes.
+    let mut dt_nodes: Vec<(DtNodeInfo, Vec<u8>)> = Vec::new();
     let mut fb_memory = 0;
     // The kernel's copy of the debug log, for logd (K136); 0 if none.
     let mut log_memory = 0;
@@ -1516,29 +2333,49 @@ fn main() -> i64 {
     // as linked by imaged, which alone may then be mapped into a running
     // process (dlopen). For imaged only; 0 if the kernel gave none.
     let mut linker = 0;
+    // The kernel's jit handle (jit-1): the right to make code at run
+    // time (MEMORY_PROTECT's READ_EXECUTE). Served as "jit" (init.conf),
+    // which the shell gives only to programs whose manifest says `uses
+    // jit`; 0 if the kernel gave none.
+    let mut jit = 0;
+    // The kernel's clean-pages handle (clean-pager-1): the right to make
+    // clean paged objects (MEMORY_PAGED's CLEAN). Granted to the file
+    // services alone (fs, mnt, packages); 0 if the kernel gave none.
+    let mut clean_pages = 0;
+    // The kernel's cpu-power handle (K157, k157-cpu-power-1): the CPUs'
+    // power policy's levers. Granted to cpupower.service alone (`grant
+    // cpu-power`), never served; 0 if the kernel gave none.
+    let mut cpu_power = 0;
     // And the kernel's symbols that come with them, for the profiler
     // (K140); 0 if none.
     let mut trace_symbols = 0;
     let mut disk: Option<(Device, [Handle; 3], usize)> = None;
-    let mut card: Option<(Device, [Handle; 3], usize)> = None;
-    // A second card (K57): a second network for net.
-    let mut card2: Option<(Device, [Handle; 3], usize)> = None;
-    // A USB (xHCI) controller: its description, registers, DMA memory
-    // and interrupt.
-    let mut usb_controller: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
-    // The second one (K76), and its sticks' buffer.
-    let mut usb2_controller: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
-    let mut usb2_buffer: Option<(Handle, u64)> = None;
-    // The USB sticks' buffer, and its physical address (K78).
-    let mut usb_buffer: Option<(Handle, u64)> = None;
-    // The speakers' sound buffer (K240), likewise.
+    // The network cards, a place each (K76 step 2; a second network for
+    // net since K57): as many places as the device table drives.
+    let mut cards: Vec<Option<(Device, [Handle; 3], usize)>> = alloc::vec![None; devices::Kind::Card.most()];
+    // The USB (xHCI) controllers, a place each (K76 step 2; two since
+    // K76's usb-two-1): as many as the device table drives.
+    let mut usb_controllers: Vec<Option<UsbController>> = alloc::vec![None; devices::Kind::Usb.most()];
+    // The speakers' sound buffer (K240), the first controller's: its
+    // speakers' alone (usbaudio has one channel, to the first usb).
     let mut usb_sound: Option<(Handle, u64)> = None;
     // A virtio GPU (K123): its driver makes the screen where the
     // firmware made none.
     let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
-    // QEMU's standard VGA (K217): its driver changes the screen's mode
-    // when asked, and gives the new screen here.
+    // A virtio console (K280): vconsole's, where logd writes the log.
+    let mut console_device: Option<(Device, [Handle; 3], usize)> = None;
+    // The screen's mode-setting driver (K217): QEMU's standard VGA's
+    // (bochs), or Intel's built-in graphics' (igfx, k217-kms-1) - its
+    // name in `screen_driver`. It changes the screen's mode when asked,
+    // and gives the new screen here; the two share the channels below,
+    // as a machine has one screen the firmware set up.
     let mut bochs_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    let mut screen_driver: &str = "";
+    // The first Intel ISA bridge's device id that is a PCH igfx knows -
+    // as Linux's i915 finds it (class 06, subclass 01): igfx is told it (k217-kms-2's
+    // second review), as the PCH numbers its GMBUS pins and has the
+    // panel's registers, and is not the graphics' to guess.
+    let mut isa_bridge: Option<u16> = None;
     // A second disk (K12): its driver's name, its description and
     // handles. Its driver is started once, for the installer.
     // The disks besides the system's, in the order found (K12, K76).
@@ -1552,6 +2389,9 @@ fn main() -> i64 {
     // Keyboards, mice, tablets - virtio ones: each with its handles,
     // kept here and copied to each `hid` that is started.
     let mut inputs: [Option<(MmioDeviceInfo, [Handle; 3], usize)>; INPUTS_MAX] = [None; INPUTS_MAX];
+    // Intel's Serial IO I2C controllers (i2c-hid-1, K220): each with its
+    // device handle, sent to each `i2chid` that is started.
+    let mut i2c_controllers: Vec<(PciDeviceInfo, Handle)> = Vec::new();
     // How the machine is switched off: its description and handles
     // (abi::power), for `power`.
     // (Up to 8 handles: with the power button, K15, the event ports and
@@ -1568,7 +2408,8 @@ fn main() -> i64 {
     let mut received = 0u32;
     // The command line the loader gave the kernel (K132, K133): "recovery"
     // starts the system without what it can do without; "slot=a" or
-    // "slot=b" names the kernel running, for `kernels` to mark it good.
+    // "slot=b", its last word, names the kernel running, for `kernels` to
+    // mark it good (keyd checks that against PCR 9).
     let mut command_line = [0u8; abi::COMMAND_LINE_MAX];
     let mut command_line_len = 0;
     // The disk booted from, as written on it (K78, the kernel's
@@ -1577,6 +2418,42 @@ fn main() -> i64 {
     // shorter message leaves them zero, none): lent to usbstorage,
     // which serves the stick bearing them as the system's disk.
     let mut boot_disk = [0u8; abi::BOOT_RECORD_SIZE];
+    // The services as init reads them (K76 step 2): each file's text for
+    // each of its places - a file of places (`instances usb`) once per
+    // place the device table has, as usb, usb2 ... - its `each` lines one
+    // per place (servicefile::places). Made once, for as long as init
+    // runs; a file that needs no change keeps its own text. A file that
+    // cannot be expanded is said so and left out, as one that cannot be
+    // read is below.
+    let service_texts: Vec<(&'static str, &'static str, &'static str)> = SERVICE_FILES
+        .iter()
+        .flat_map(|&(file, text)| match servicefile::places(file, text, places_of) {
+            Ok(all) => all
+                .into_iter()
+                .map(|(name, expanded)| {
+                    let name: &'static str = if name == file { file } else { name.leak() };
+                    let expanded: &'static str = if expanded == text { text } else { expanded.leak() };
+                    (file, name, expanded)
+                })
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                println!("[init] {file}.service, line {}: {}", error.line, error.what);
+                Vec::new()
+            }
+        })
+        .collect();
+    // The service files' `config-window` lines (K14, device-config-1),
+    // and the windows made as their functions come: every PCI function
+    // comes here once, with its device handle, driver or not.
+    let window_lines: alloc::vec::Vec<(&'static str, servicefile::config::Window<'static>)> = service_texts
+        .iter()
+        .filter_map(|&(_, name, text)| servicefile::service(name, text).ok())
+        .flat_map(|file| {
+            let name = file.name;
+            file.config_windows.into_iter().map(move |line| (name, line))
+        })
+        .collect();
+    let mut made_windows: alloc::vec::Vec<MadeWindow> = alloc::vec::Vec::new();
     loop {
         // Room for the longest message: "cmdline" and a command line.
         let mut message = [0u8; 8 + abi::COMMAND_LINE_MAX];
@@ -1601,10 +2478,21 @@ fn main() -> i64 {
             command_line[..command_line_len].copy_from_slice(&line[..command_line_len]);
             used = true;
         } else if let Some(mut info) = message.strip_prefix(b"pci").and_then(PciDeviceInfo::from_bytes) {
+            // The first that is a PCH igfx knows (another Intel ISA bridge
+            // may come first).
+            if isa_bridge.is_none() && info.vendor_id == 0x8086 && (info.class, info.subclass) == (0x06, 0x01) && devices::intel_display::panel::Pch::of_isa_bridge(info.device_id).is_some() {
+                isa_bridge = Some(info.device_id);
+            }
+            // Its configuration windows first, from the handle that is
+            // then given to its driver or closed (device-config-1).
+            if count == 1 && !window_lines.is_empty() {
+                make_windows(&window_lines, &info, handles[0], &mut made_windows);
+            }
             // Every PCI function comes here (K75), with its device handle:
             // which ones get a driver is the device manager's table (K76,
-            // the `devices` crate), not the kernel's - nor, since K76,
-            // a chain of tests here. The first of each kind wins.
+            // devices/drivers.table, read by the `devices` crate when init
+            // is built), not the kernel's - nor, since K76, a chain of
+            // tests here. The first of each kind wins.
             let pci = devices::Pci {
                 vendor: info.vendor_id,
                 device: info.device_id,
@@ -1621,35 +2509,52 @@ fn main() -> i64 {
                         info.dma_physical = physical;
                         info.dma_size = size;
                         let kept = [handles[0], dma, 0];
+                        // Which row took it, said once per device (K76,
+                        // k76-devmgr-1): with several of a kind, which
+                        // place each got - and a driver started again
+                        // after a crash can be seen to get the same one.
+                        println!(
+                            "[init] device {:02x}:{:02x}.{} ({:04x}:{:04x}): {name}, {} {} of {} (drivers.table)",
+                            info.bus,
+                            info.device,
+                            info.function,
+                            info.vendor_id,
+                            info.device_id,
+                            kind.name(),
+                            number + 1,
+                            kind.most()
+                        );
                         match (kind, number) {
                             (devices::Kind::Disk, 0) => disk = Some((Device::Pci(info), kept, 2)),
                             // Another disk: the installer's to choose (K12).
                             (devices::Kind::Disk, n) => target_disks[n - 1] = Some((name, info, kept)),
-                            (devices::Kind::Card, 0) => card = Some((Device::Pci(info), kept, 2)),
-                            (devices::Kind::Card, _) => card2 = Some((Device::Pci(info), kept, 2)),
-                            (devices::Kind::Usb, n) if n > 0 => {
-                                let key = alloc::format!("{dma_key}.sticks");
-                                usb2_buffer = device_dma_pages(&keeper, &key, handles[0], devices::USB_STICK_BUFFER_PAGES)
-                                    .map(|(memory, physical, _)| (memory, physical));
-                                usb2_controller = Some((info, kept, 2));
-                            }
-                            (devices::Kind::Usb, _) => {
+                            // A card in its place (K76 step 2).
+                            (devices::Kind::Card, n) => cards[n] = Some((Device::Pci(info), kept, 2)),
+                            (devices::Kind::Usb, n) => {
                                 // The sticks' buffer (K78): kept, as the
                                 // controller's memory is, so a restarted
-                                // usb is given the same.
+                                // usb is given the same. Each place's own.
                                 let key = alloc::format!("{dma_key}.sticks");
-                                usb_buffer = device_dma_pages(&keeper, &key, handles[0], devices::USB_STICK_BUFFER_PAGES)
+                                let sticks = device_dma_pages(&keeper, &key, handles[0], devices::USB_STICK_BUFFER_PAGES)
                                     .map(|(memory, physical, _)| (memory, physical));
-                                let key = alloc::format!("{dma_key}.sound");
-                                usb_sound = device_dma_pages(&keeper, &key, handles[0], devices::USB_SOUND_BUFFER_PAGES)
-                                    .map(|(memory, physical, _)| (memory, physical));
-                                usb_controller = Some((info, kept, 2));
+                                if n == 0 {
+                                    let key = alloc::format!("{dma_key}.sound");
+                                    usb_sound = device_dma_pages(&keeper, &key, handles[0], devices::USB_SOUND_BUFFER_PAGES)
+                                        .map(|(memory, physical, _)| (memory, physical));
+                                }
+                                usb_controllers[n] = Some(UsbController { info, kept, sticks });
                             }
-                            (devices::Kind::Gpu, _) if name == "bochs" => bochs_device = Some((info, kept, 2)),
+                            (devices::Kind::Gpu, _) if name == "bochs" || name == "igfx" => {
+                                bochs_device = Some((info, kept, 2));
+                                screen_driver = name;
+                            }
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
                             (devices::Kind::Audio, _) => audio_device = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Test, _) => test_device = Some((info, kept)),
-                            // Inputs arrive in memory (AArch64), not on PCI.
+                            (devices::Kind::Console, _) => console_device = Some((Device::Pci(info), kept, 2)),
+                            // A touchpad's I2C controller (i2c-hid-1).
+                            (devices::Kind::Input, _) if name == "i2chid" => i2c_controllers.push((info, handles[0])),
+                            // Virtio inputs arrive in memory (AArch64), not on PCI.
                             (devices::Kind::Input, _) => {}
                         }
                         used = true;
@@ -1667,6 +2572,22 @@ fn main() -> i64 {
             used = true;
         } else if (message, count) == (&b"linker"[..], 1) {
             linker = handles[0];
+            used = true;
+        } else if (message, count) == (&b"jit"[..], 1) {
+            jit = handles[0];
+            used = true;
+        } else if (message, count) == (&b"clean-pages"[..], 1) {
+            clean_pages = handles[0];
+            used = true;
+        } else if (message, count) == (&b"cpu-power"[..], 1) {
+            cpu_power = handles[0];
+            used = true;
+        } else if (message, count) == (&b"platform"[..], 1) {
+            platform = handles[0];
+            PLATFORM.store(platform, core::sync::atomic::Ordering::Relaxed);
+            used = true;
+        } else if let (Some((info, compatible)), 0) = (message.strip_prefix(b"dtnode").and_then(DtNodeInfo::from_bytes), count) {
+            dt_nodes.push((info, compatible.to_vec()));
             used = true;
         } else if message == b"trace" && (1..=2).contains(&count) {
             trace_memory = handles[0];
@@ -1713,12 +2634,22 @@ fn main() -> i64 {
                         info.dma_physical = physical;
                         info.dma_size = size;
                         let kept = [handles[0], dma, 0];
+                        // As for PCI above (K76, k76-devmgr-1).
+                        println!(
+                            "[init] device at {:#x} (virtio kind {}): {}, {} {} of {} (drivers.table)",
+                            info.registers,
+                            info.device,
+                            driver.name,
+                            driver.kind.name(),
+                            slot.map_or(0, |n| n + 1),
+                            driver.kind.most()
+                        );
                         match (driver.kind, slot) {
                             (devices::Kind::Disk, _) => disk = Some((Device::Mmio(info), kept, 2)),
-                            (devices::Kind::Card, Some(0)) => card = Some((Device::Mmio(info), kept, 2)),
-                            (devices::Kind::Card, _) => card2 = Some((Device::Mmio(info), kept, 2)),
+                            (devices::Kind::Card, Some(n)) => cards[n] = Some((Device::Mmio(info), kept, 2)),
                             (devices::Kind::Input, Some(slot)) => inputs[slot] = Some((info, kept, 2)),
                             (devices::Kind::Audio, _) => audio_device = Some((Device::Mmio(info), kept, 2)),
+                            (devices::Kind::Console, _) => console_device = Some((Device::Mmio(info), kept, 2)),
                             _ => {}
                         }
                         used = true;
@@ -1743,6 +2674,9 @@ fn main() -> i64 {
         }
     }
     let _ = taaj::close(devices);
+    // The first controller, where the system's disk and the speakers
+    // are looked for (a stick that is the disk is on any: usbstorage's).
+    let usb_controller = usb_controllers[0].map(|controller| (controller.info, controller.kept, 2));
     // The system's disk is the first found - but not a SATA controller
     // with no disk on it, when another controller has one. A PC's own
     // SATA controller is there whether anything is plugged into it or
@@ -1789,6 +2723,15 @@ fn main() -> i64 {
         Err(_) => alloc::string::String::new(),
     };
     let machine = machine.as_str();
+    // The disks' option words a power profile chose (K246/K83's init
+    // half, device-idle-2), before the command line's - whose words come
+    // last and so still win: a hand-written `nvme.apst=off` holds under
+    // any profile. The command line alone until power says a profile; a
+    // disk driver started again gets them at its start too.
+    let profile_line = core::cell::RefCell::new(alloc::string::String::from(line));
+    // The command line under a name of its own: the main loop has a
+    // `line` of its own (a buffer).
+    let command_words = line;
     // The system's disk is the one booted from, where the loader could
     // read what is written on it (K78's boot record): not the first found.
     // A PC started from a stick has a disk of its own inside, and took
@@ -1817,6 +2760,15 @@ fn main() -> i64 {
         let several = name == "ahci" && sata_disks(kept[0]) > 1;
         let (chosen, first) = match keeper.take(BOOTED_FROM) {
             Some((data, _)) => (data.first().copied().unwrap_or(0), data.get(1).copied().unwrap_or(0)),
+            // A SATA controller with no disk on it, no other internal
+            // disk, and a USB controller: the stick is the system's disk
+            // whatever the loader knew - an empty controller never is.
+            // Before, with no boot disk named (a start from a CD or the
+            // network), the empty controller was chosen and the stick
+            // served as a plain usb.disk: iommu64-test's usb case on a
+            // q35, whose SATA controller is always there (usb-dma-1,
+            // found by full-1221's night run).
+            None if !recovering && !others && name == "ahci" && usb_controller.is_some() && sata_disks(kept[0]) == 0 => (ON_A_STICK, 0),
             None if recovering || (boot.is_none() && id.is_none()) || !(others || several || usb_controller.is_some()) => (0, 0),
             None => {
                 let mut asked: Vec<Internal> = Vec::new();
@@ -1868,11 +2820,9 @@ fn main() -> i64 {
         }
     }
     let recovery = line.split(' ').any(|word| word == "recovery");
-    let boot_slot = line.split(' ').find_map(|word| match word {
-        "slot=a" => Some(b'a'),
-        "slot=b" => Some(b'b'),
-        _ => None,
-    });
+    // The loader's own word, the line's last (j102-kernel-1, review): a
+    // `slot=` a menu entry or a hand-edited line carries comes before it.
+    let boot_slot = taajfs::boot_state::loader_slot(line);
     if recovery {
         println!("[init] a recovery start: no network, and the kernel is not marked good");
     }
@@ -1888,6 +2838,13 @@ fn main() -> i64 {
     // (Started once: an init started again takes back the screen it made,
     // K147.)
     let kept_gpu = if recovering { keeper.take("gpu") } else { None };
+    // "gpu3d" (k229-virgl-1, idl/gpu3d.idl): programs' 3D contexts,
+    // served by the GPU's driver. Its receiving end is closed below when
+    // no driver started, so a program's Open fails at once (Mesa then
+    // draws on the CPU) instead of waiting for an answer that never
+    // comes.
+    let Ok((gpu3d_out, gpu3d_in)) = keeper.pair("gpu3d.out") else { return 2 };
+    let mut gpu3d_served = recovering;
     if let (None, Some((data, handles))) = (framebuffer, kept_gpu) {
         let fb = data.get(..FramebufferInfo::SIZE).and_then(FramebufferInfo::from_bytes);
         if let (Some(fb), &[memory, flushes]) = (fb, &handles[..]) {
@@ -1897,7 +2854,8 @@ fn main() -> i64 {
             monitors = data[FramebufferInfo::SIZE..].to_vec();
         }
     } else if let (None, Some((info, [device, dma, _], _)), false) = (framebuffer, gpu_device, recovering) {
-        if let Some((fb, memory, flushes, layout, driver)) = start_gpu(launcher, &info, device, dma) {
+        if let Some((fb, memory, flushes, layout, driver)) = start_gpu(launcher, &info, device, dma, gpu3d_in) {
+            gpu3d_served = true;
             gpu_driver = driver;
             // Its pin, if it has no MSI-X: routed once power answers,
             // with the services held below (K14, gpu-pin-2).
@@ -1910,6 +2868,10 @@ fn main() -> i64 {
             keeper.keep("gpu", &kept, &[memory, flushes]);
             monitors = layout;
         }
+    }
+    if !gpu3d_served && gpu3d_in != 0 {
+        // Its number is free now (k76-devmgr-2's review): not used again.
+        let _closed = keeper.close_end("gpu3d.out", (gpu3d_out, gpu3d_in), 1);
     }
     // The other disks' drivers (K12; several since K76), each started
     // once and not watched: only the installer uses them, by the names
@@ -1984,11 +2946,13 @@ fn main() -> i64 {
                         keeper.keep(kept, &[1], &[target_out]);
                         println!("[init] \"{}\" offered to ahci, for a further disk on its controller", devices::target_name(number));
                     }
-                    _ => keeper.close_end(kept, (target_in, target_out), 0),
+                    _ => {
+                        let _unused = keeper.close_end(kept, (target_in, target_out), 0);
+                    }
                 }
             }
             None => {
-                keeper.close_end(kept, (target_in, target_out), 0);
+                let _unused = keeper.close_end(kept, (target_in, target_out), 0);
             }
         }
     }
@@ -2008,12 +2972,16 @@ fn main() -> i64 {
     // Between them, the audio service (K47's `mixer`): programs' "audio"
     // is the mixer's requests, and the driver's are the mixer's alone.
     let Ok((audio_in, audio_out)) = keeper.pair("audio.in") else { return 2 };
-    // A USB speaker's driver (K240), usbaudio, is the mixer's card when
-    // there is no HD Audio card: the mixer sends to `usbaudio.card`,
-    // which usbaudio (a service, `when usb`) is granted. With an HD
-    // Audio card too, that card is the mixer's and a speaker is not
-    // used - choosing between cards is K240's next step.
+    // A USB speaker's driver (K240), usbaudio, is one of the mixer's
+    // cards: the mixer sends to `usbaudio.card`, which usbaudio (a
+    // service, `when usb`) is granted.
     let Ok((usbaudio_card, usbaudio_card_out)) = keeper.pair("usbaudio.card") else { return 2 };
+    // The mixer's cards (K240, k240-switch-1): each offered on this
+    // channel by name (abi::audio's CARD message) - the built-in card,
+    // usbaudio's, and later a Bluetooth headset's (below, once its
+    // channel is made). The mixer chooses among them. Kept, so that an
+    // init started again (K147) still holds the sending end.
+    let Ok((audio_cards, audio_cards_out)) = keeper.pair("audio.cards") else { return 2 };
     // Whether the audio service runs here: the `audio` fact (K237's
     // volumed), taken before the card's handles are handed out below.
     let audio_runs = audio_device.is_some() || usb_controller.is_some();
@@ -2021,24 +2989,41 @@ fn main() -> i64 {
     if let (Some((info, [device, dma, _])), false) = (test_device, recovering) {
         start_test_driver(launcher, &info, device, dma);
     }
+    // The device tree's own devices (platform-dev-1): each node a `dt`
+    // row names, as a platform device asked of the kernel by its number.
+    if !recovering {
+        start_dt_drivers(launcher, platform, &dt_nodes, &mut taken);
+    }
+    // The built-in card first: the mixer's first choice when none is
+    // made (hda::cards).
     match audio_device {
         Some(_) if recovering => {}
         Some((info, [device, dma, _], _)) => match taaj::channel_create() {
             Ok((card_in, card_out)) => {
+                let name = match info {
+                    Device::Pci(_) => "hda",
+                    Device::Mmio(_) => "virtio-sound",
+                };
                 start_audio(launcher, &info, device, dma, card_in);
-                start_mixer(launcher, card_out, audio_in);
+                offer_card(audio_cards_out, abi::audio::CARD_BUILT_IN, name, card_out);
+                if usb_controller.is_some() {
+                    offer_card(audio_cards_out, abi::audio::CARD_REMOVABLE, "usbaudio", usbaudio_card_out);
+                }
+                start_mixer(launcher, audio_cards, audio_in);
             }
             Err(_) => {
-                keeper.close_end("audio.in", (audio_in, audio_out), 0);
+                // The mixer's end, and no mixer starts: granted to nobody.
+                let _unused = keeper.close_end("audio.in", (audio_in, audio_out), 0);
             }
         },
         None if usb_controller.is_some() => {
             if !recovering {
-                start_mixer(launcher, usbaudio_card_out, audio_in);
+                offer_card(audio_cards_out, abi::audio::CARD_REMOVABLE, "usbaudio", usbaudio_card_out);
+                start_mixer(launcher, audio_cards, audio_in);
             }
         }
         None => {
-            keeper.close_end("audio.in", (audio_in, audio_out), 0);
+            let _unused = keeper.close_end("audio.in", (audio_in, audio_out), 0);
         }
     }
     // The terminal: a serial port - keyboard and screen in one, driven
@@ -2052,6 +3037,9 @@ fn main() -> i64 {
     // The input devices' driver: their descriptions and handles, a
     // message each, before it starts; and its pings.
     let Ok((hid_devices_tx, hid_devices_rx)) = keeper.pair("hid.devices.tx") else { return 2 };
+    // The I2C controllers, to i2chid (i2c-hid-1): one message each, as
+    // hid's devices.
+    let Ok((i2chid_devices_tx, i2chid_devices_rx)) = keeper.pair("i2chid.devices.tx") else { return 2 };
     let Ok((hid_ping_tx, hid_ping_rx)) = keeper.pair("hid.ping.tx") else { return 2 };
     let Ok((display_tx, display_rx)) = keeper.pair("display.tx") else { return 2 };
     // With a screen, the keyboard drivers' keys go to the window server,
@@ -2060,9 +3048,19 @@ fn main() -> i64 {
     // windows on another ("windows"); with no window server, its far end
     // is closed, so they are told at once instead of waiting.
     let Ok((shell_keys_out, shell_keys_in)) = keeper.pair("shell.keys.out") else { return 2 };
-    let Ok((windows_out, windows_in)) = keeper.pair("windows.out") else { return 2 };
+    let Ok((windows_out, mut windows_in)) = keeper.pair("windows.out") else { return 2 };
     if serial_terminal {
-        keeper.close_end("windows.out", (windows_out, windows_in), 1);
+        (_, windows_in) = keeper.close_end("windows.out", (windows_out, windows_in), 1);
+    }
+    // The display's session door (K279, k279-door-1): where the log-in
+    // registers a user's session (SESSION) - a name of its own,
+    // "windows.sessions", that only init's shell (the log-in) is given,
+    // so that a program holding the machine's "windows" can no longer
+    // register sessions and fill the display's SESSIONS_MAX. Closed as
+    // "windows" is when there is no window server.
+    let Ok((sessions_out, mut sessions_in)) = keeper.pair("windows.sessions.out") else { return 2 };
+    if serial_terminal {
+        (_, sessions_in) = keeper.close_end("windows.sessions.out", (sessions_out, sessions_in), 1);
     }
     // The display and the keyboard driver answer no requests, so each
     // gets a channel only for the watchdog's pings (abi::PING).
@@ -2117,6 +3115,12 @@ fn main() -> i64 {
     let has_terminal = framebuffer.is_some() && !serial_terminal;
     let screen = if has_terminal { term_text_tx } else { display_tx };
     let Ok((requests, shell_requests)) = keeper.pair("requests") else { return 2 };
+    // Starts that may be handed build-code (k261-cargo-2, the second
+    // review's design): "carry.requests", which the registry serves as
+    // `build-code.carry` - what `carried.build-code` means - so a request
+    // on it comes from a holder of that name. Its own channel, beside
+    // "init"'s: who sent a message is known by where it came.
+    let Ok((carry_requests, carry_requests_out)) = keeper.pair("carry.requests") else { return 2 };
     // "init.services" (K144): the services listed, stopped and started -
     // a channel apart, which the shell gives the `service` program only.
     let Ok((services_in, services_out)) = keeper.pair("services.in") else { return 2 };
@@ -2128,6 +3132,9 @@ fn main() -> i64 {
     // by keyd.service, never in the registry - and "tpm.check", served,
     // with fewer commands (MaK-WSL's 305).
     let Ok((tpm_requests_in, tpm_requests_out)) = keeper.pair("tpm.requests") else { return 2 };
+    // The gpio driver's watch requests (platform-dev-1): i2chid asks to
+    // be told when its touchpad's pin fires.
+    let Ok((gpio_pins_in, gpio_pins_out)) = keeper.pair("gpio.pins") else { return 2 };
     let Ok((tpm_check_in, tpm_check_out)) = keeper.pair("tpm.check.requests") else { return 2 };
     let bochs_handle = bochs_device.as_ref().map_or(0, |(_, [device, _, _], _)| *device);
     // "init.power" (K28): switching off and resetting, asked - and, if
@@ -2139,25 +3146,69 @@ fn main() -> i64 {
     // events from then on. Only WATCH is taken here: switching off stays
     // init.power's, the shell's alone.
     let Ok((watch_in, watch_out)) = keeper.pair("watch.in") else { return 2 };
+    // The platform devices' askers (platform-dev-1): the gpio driver's
+    // "platform.gpio" and i2chid's "platform.i2c", granted by their own
+    // service files alone and never in the registry. Each request is
+    // passed on to power with its asker written here, from the channel -
+    // power tells each its own controllers. power.watch, which any
+    // program may be given, passes none (the review of platform-dev-1).
+    let Ok((platform_gpio_in, platform_gpio_out)) = keeper.pair("platform.gpio.in") else { return 2 };
+    let Ok((platform_i2c_in, platform_i2c_out)) = keeper.pair("platform.i2c.in") else { return 2 };
     // The settings' two channels (K150): to read and watch, and to change
     // too; and the audit log's (K113): records in, and reading them.
     let Ok((settings_in, settings_out)) = keeper.pair("settings.in") else { return 2 };
     let Ok((settings_change_in, settings_change_out)) = keeper.pair("settings.change.in") else { return 2 };
+    // And "settings.admin"'s (settings-guard-1): settings.change's, and
+    // the guarded settings too (ssh.admins) - the shell's alone, so that
+    // the terminal and the display, which hold settings.change and read
+    // untrusted input, cannot let administrators in over SSH.
+    let Ok((settings_admin_in, settings_admin_out)) = keeper.pair("settings.admin.in") else { return 2 };
     let Ok((audit_in, audit_out)) = keeper.pair("audit.in") else { return 2 };
     let Ok((audit_look_in, audit_look_out)) = keeper.pair("audit.look.in") else { return 2 };
     let Ok((swap_in, swap_out)) = keeper.pair("swap.in") else { return 2 };
     // Prepared images (K216): imaged's requests, from libc's posix_spawn.
     let Ok((imaged_in, imaged_out)) = keeper.pair("imaged.in") else { return 2 };
+    // And imaged's second (k261-macros-2): "build-code", unsigned
+    // libraries (Rust proc-macros) loaded into a program. Its sending end
+    // is init's alone, never the registry's (k261-cargo-2's second
+    // review): handed as a startup handle to the signed, dynamic
+    // /bin/rustc only (`carried_code`).
+    let Ok((build_code_in, build_code_out)) = keeper.pair("build-code.in") else { return 2 };
     // The keyring's two (K182): keys made and used, and the ring
     // unlocked, locked and its kept keys listed and forgotten too.
     let Ok((keyring_in, keyring_out)) = keeper.pair("keyring.in") else { return 2 };
     let Ok((keyring_admin_in, keyring_admin_out)) = keeper.pair("keyring.admin.in") else { return 2 };
+    // keyd's pings (fifth review of j102-kernel-1): answered on a channel
+    // of their own, so keyd answers them while it moves the TPM's counter
+    // (each increment asked again while the TPM throttles it), when it
+    // answers no request.
+    let Ok((keyd_ping_tx, keyd_ping_rx)) = keeper.pair("keyd.ping.tx") else { return 2 };
+    // keyring.volumes (k184-rest-1): mounting's narrow channel to keyd,
+    // for mnt instead of keyring.admin.
+    let Ok((keyring_volumes_in, keyring_volumes_out)) = keeper.pair("keyring.volumes.in") else { return 2 };
+    // keyring.host (keyhost-1, K185 step 7): the machine's host keys, a
+    // narrow channel to keyd for the machine's sshd instead of any key of
+    // its own or keyring.admin.
+    let Ok((keyring_host_in, keyring_host_out)) = keeper.pair("keyring.host.in") else { return 2 };
+    // keyring.bluetooth (bt-keyring-1, K219): btd's bond table's sealing
+    // key, a narrow channel to keyd instead of keyring.admin.
+    let Ok((keyring_bluetooth_in, keyring_bluetooth_out)) = keeper.pair("keyring.bluetooth.in") else { return 2 };
+    // keyring.kernels (j102-reseal-1, J102): the keyring's TPM copy sealed
+    // for an update's kernel, a narrow channel to keyd for `kernels`.
+    let Ok((keyring_kernels_in, keyring_kernels_out)) = keeper.pair("keyring.kernels.in") else { return 2 };
+    // keyring.wifi (k218-wifi-1, K218): wlan's kept networks' sealing
+    // key, the same for wlan.
+    let Ok((keyring_wifi_in, keyring_wifi_out)) = keeper.pair("keyring.wifi.in") else { return 2 };
     // keyring.hibernate (keyd-hibernate-1, K245): keyd's receiving end is
     // named below, for keyd.service's grant; the sending end is not - no
     // service file can ask for it, and the registry never has it. Init
     // alone holds it, and hands a copy to the one `hibernate` run it
     // starts (hibernate-key-1).
     let Ok((keyring_hibernate_in, keyring_hibernate_out)) = keeper.pair("keyring.hibernate.in") else { return 2 };
+    // Logging in from another machine (K185, logind-1): logind's requests,
+    // "login.remote", from the machine's sshd. Kept by init as the others,
+    // so a restarted logind serves the same channel.
+    let Ok((login_remote_in, login_remote_out)) = keeper.pair("login.remote.in") else { return 2 };
     AUDIT.store(audit_out, core::sync::atomic::Ordering::Relaxed);
     // The file service's requests. init keeps both ends, as it does the
     // keyboard's: a restarted fs takes over the same queue, and clients
@@ -2179,6 +3230,10 @@ fn main() -> i64 {
     // disk; the same two channels.
     let Ok((mnt_in, mnt_out)) = keeper.pair("mnt.in") else { return 2 };
     let Ok((mnt_look_in, mnt_look_out)) = keeper.pair("mnt.look.in") else { return 2 };
+    // /efi's (j67-taajfs-1): the system disk's EFI system partition, by
+    // mnt started as "efi"; the same two channels.
+    let Ok((efi_in, efi_out)) = keeper.pair("efi.in") else { return 2 };
+    let Ok((efi_look_in, efi_look_out)) = keeper.pair("efi.look.in") else { return 2 };
     // /dev's (J65): the devices - null, zero, full, random, urandom.
     // One channel: nothing there can be changed, so there is no
     // read-only one to give instead.
@@ -2191,34 +3246,57 @@ fn main() -> i64 {
     let Ok((disk_info_tx, disk_info_rx)) = keeper.pair("disk.info.tx") else { return 2 };
     // Two request channels: reads and writes for fs, which owns what is
     // on the disk; reads only for the shell, which may look.
-    let Ok((disk_in, disk_out)) = keeper.pair("disk.in") else { return 2 };
-    let Ok((disk_look_in, disk_look_out)) = keeper.pair("disk.look.in") else { return 2 };
+    let Ok((mut disk_in, disk_out)) = keeper.pair("disk.in") else { return 2 };
+    let Ok((mut disk_look_in, disk_look_out)) = keeper.pair("disk.look.in") else { return 2 };
     // No other disk, and a USB controller: usbstorage serves the disk's
     // channels - from the first stick plugged in, if there is one.
     let usb_disk = disk.is_none() && usb_controller.is_some();
     if disk.is_none() && !usb_disk {
         // No disk: no one will ever answer, so say so at once - a
         // client's send fails with PeerClosed instead of waiting forever.
-        keeper.close_end("disk.in", (disk_in, disk_out), 0);
-        keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
+        (disk_in, _) = keeper.close_end("disk.in", (disk_in, disk_out), 0);
+        (disk_look_in, _) = keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
     }
     let [disk_device, disk_dma, _] = disk.map_or([0; 3], |(_, handles, _)| handles);
-    // The network card's, likewise: its description for each new
-    // driver, and one channel of requests - whole frames, for whoever
-    // is given it.
-    let Ok((card_info_tx, card_info_rx)) = keeper.pair("card.info.tx") else { return 2 };
-    let Ok((card_in, card_out)) = keeper.pair("card.in") else { return 2 };
-    if card.is_none() {
-        keeper.close_end("card.in", (card_in, card_out), 0);
+    // The handles of devices' places (K76 step 2), by name as the
+    // service files say them: each place's own - "card.in", "card2.in",
+    // "usb3.hid.link", "usbhid.link3" - made below for as many places as
+    // the device table has, beside the fixed ones (`named`).
+    let mut placed: Vec<(&'static str, Handle)> = Vec::new();
+    // Each network card's, a place each (K57's second; K76 step 2):
+    // its description for each new driver, and one channel of requests -
+    // whole frames, for whoever is given it. With no card in a place its
+    // requests' channel is closed, and a client is told at once.
+    let mut card_info_txs: Vec<Handle> = Vec::new();
+    for (index, card) in cards.iter().enumerate() {
+        let number = index + 1;
+        let Ok((info_tx, info_rx)) = keeper.pair(place_name("card", number, ".info.tx")) else { return 2 };
+        let requests = place_name("card", number, ".in");
+        let Ok((mut card_in, card_out)) = keeper.pair(requests) else { return 2 };
+        if card.is_none() {
+            (card_in, _) = keeper.close_end(requests, (card_in, card_out), 0);
+        }
+        let [device, dma, _] = card.map_or([0; 3], |(_, handles, _)| handles);
+        placed.extend([
+            (place_name("card", number, ".device"), device),
+            (place_name("card", number, ".dma"), dma),
+            (place_name("card", number, ".info.rx"), info_rx),
+            (requests, card_in),
+            (place_name("card", number, ".out"), card_out),
+        ]);
+        card_info_txs.push(info_tx);
     }
-    let [card_device, card_dma, _] = card.map_or([0; 3], |(_, handles, _)| handles);
-    // The second card's (K57), the same way.
-    let Ok((card2_info_tx, card2_info_rx)) = keeper.pair("card2.info.tx") else { return 2 };
-    let Ok((card2_in, card2_out)) = keeper.pair("card2.in") else { return 2 };
-    if card2.is_none() {
-        keeper.close_end("card2.in", (card2_in, card2_out), 0);
+    // The virtio console's (K280): its description for each new driver
+    // (after a resume too), and the channel logd writes the log on -
+    // vconsole says "ready" on it first. With no console, vconsole's end
+    // is closed: logd finds the channel's far end gone, and never takes
+    // the console from the kernel.
+    let Ok((vconsole_info_tx, vconsole_info_rx)) = keeper.pair("vconsole.info.tx") else { return 2 };
+    let Ok((vconsole_writes_tx, mut vconsole_writes_rx)) = keeper.pair("vconsole.writes") else { return 2 };
+    if console_device.is_none() {
+        (_, vconsole_writes_rx) = keeper.close_end("vconsole.writes", (vconsole_writes_tx, vconsole_writes_rx), 1);
     }
-    let [card2_device, card2_dma, _] = card2.map_or([0; 3], |(_, handles, _)| handles);
+    let [vconsole_device, vconsole_dma, _] = console_device.as_ref().map_or([0; 3], |(_, handles, _)| *handles);
     // The network service: its requests, and its channel to the
     // registry (it asks for the card's driver by name, as fs asks for
     // the disk's). When net will not run, its clients are told at once (below, `net_runs`).
@@ -2226,43 +3304,87 @@ fn main() -> i64 {
     // And "net.admin"'s (K56): the same service, which allows more on
     // this channel - ports below 1024, and the packet filter.
     let Ok((net_admin_in, net_admin_out)) = keeper.pair("net.admin.in") else { return 2 };
+    // And "net.ssh"'s (sshd-k7, K185 step 7): "net"'s, and a listener on
+    // port 22 - the machine's sshd's, so it needs no net.admin.
+    let Ok((net_ssh_in, net_ssh_out)) = keeper.pair("net.ssh.in") else { return 2 };
     // power's: the only channel that can ask it anything - init's end
     // stays here, and nobody is given a copy - and its description.
     let Ok((power_asked, power_ask)) = keeper.pair("power.asked") else { return 2 };
     let Ok((power_info_tx, power_info_rx)) = keeper.pair("power.info.tx") else { return 2 };
-    // usb's: the controller's description for each new driver, and the
-    // watchdog's pings (it answers no requests).
-    let Ok((usb_info_tx, usb_info_rx)) = keeper.pair("usb.info.tx") else { return 2 };
-    let Ok((usb_ping_tx, usb_ping_rx)) = keeper.pair("usb.ping.tx") else { return 2 };
-    // Between usb, the bus driver, and its class drivers (K78): a
-    // channel each, both ends kept here, so that either side started
-    // again finds the same channel.
-    let Ok((usb_hid_link, usbhid_link)) = keeper.pair("usb.hid.link") else { return 2 };
-    let Ok((usb_storage_link, usbstorage_link)) = keeper.pair("usb.storage.link") else { return 2 };
-    // The second controller's usb, and its channels to the same class
-    // drivers (K76). With no second controller the ends that would be its
-    // are closed, so that a class driver's Hello tells it so at once.
-    let Ok((usb2_info_tx, usb2_info_rx)) = keeper.pair("usb2.info.tx") else { return 2 };
-    let Ok((usb2_ping_tx, usb2_ping_rx)) = keeper.pair("usb2.ping.tx") else { return 2 };
-    let Ok((usb2_hid_link, usbhid_link2)) = keeper.pair("usb2.hid.link") else { return 2 };
-    let Ok((usb2_storage_link, usbstorage_link2)) = keeper.pair("usb2.storage.link") else { return 2 };
-    let Ok((usb2_serial_link, usbserial_link2)) = keeper.pair("usb2.serial.link") else { return 2 };
-    let Ok((usb2_net_link, usbnet_link2)) = keeper.pair("usb2.net.link") else { return 2 };
-    if usb2_controller.is_none() {
-        keeper.close_end("usb2.net.link", (usb2_net_link, usbnet_link2), 0);
-        keeper.close_end("usb2.serial.link", (usb2_serial_link, usbserial_link2), 0);
-        keeper.close_end("usb2.hid.link", (usb2_hid_link, usbhid_link2), 0);
-        keeper.close_end("usb2.storage.link", (usb2_storage_link, usbstorage_link2), 0);
+    // Each USB controller's usb, a place each (K76; K76 step 2 as many as
+    // the device table drives): the controller's description for each
+    // new driver, the watchdog's pings (it answers no requests), and
+    // between it and each class driver (K78) a channel - both ends kept
+    // here, so that either side started again finds the same channel.
+    // usbnet's end of its channel goes in the description message; and
+    // power's selective suspend policy (usb-suspend-1, k83-usb-two-1)
+    // comes on a channel of its own to each. The speakers' channel
+    // (K240) is made for each place - usb.service grants it alike - but
+    // only the first's reaches usbaudio, as only the first has a sound
+    // buffer: the others' far end is closed.
+    //
+    // With no controller in a place after the first, the class drivers'
+    // ends are closed, so that a class driver's Hello tells it so at
+    // once; power's is kept, its sends failing and tried each minute as
+    // for a bus that has gone. In `pair`'s order, so that an init
+    // started again gets them back the same way round.
+    // (Names as the first two had: usb.hid.link, usbhid.link; usb2.hid.link,
+    // usbhid.link2.)
+    let mut usb_infos: Vec<(Handle, Handle)> = Vec::new();
+    for (index, controller) in usb_controllers.iter().enumerate() {
+        let number = index + 1;
+        let Ok((info_tx, info_rx)) = keeper.pair(place_name("usb", number, ".info.tx")) else { return 2 };
+        let Ok((ping_tx, ping_rx)) = keeper.pair(place_name("usb", number, ".ping.tx")) else { return 2 };
+        placed.extend([
+            (place_name("usb", number, ".device"), controller.map_or(0, |c| c.kept[0])),
+            (place_name("usb", number, ".dma"), controller.map_or(0, |c| c.kept[1])),
+            (place_name("usb", number, ".info.rx"), info_rx),
+            (place_name("usb", number, ".ping.rx"), ping_rx),
+            (place_name("usb", number, ".ping.tx"), ping_tx),
+        ]);
+        let gone = controller.is_none() && index > 0;
+        // Each link's name after "usb2.", the class driver's end's name
+        // before the place's suffix, and the end closed where there is no
+        // controller: usb's (the pair's first, 0) for a class driver's,
+        // so that its Hello fails; for power's, usb's too - there the
+        // pair's second (power sends on the first).
+        let mut net = 0;
+        for (link, theirs, closed) in [
+            ("hid.link", "usbhid.link", 0),
+            ("storage.link", "usbstorage.link", 0),
+            ("serial.link", "usbserial.link", 0),
+            ("net.link", "usbnet.link", 0),
+            ("audio.link", "usbaudio.link", 0),
+            ("power.tx", "", 1),
+        ] {
+            let key = place_name("usb", number, &alloc::format!(".{link}"));
+            let Ok((mut first, mut second)) = keeper.pair(key) else { return 2 };
+            if gone {
+                (first, second) = keeper.close_end(key, (first, second), closed);
+            } else if link == "audio.link" && index > 0 {
+                // A speaker's far end past the first place: nobody's.
+                (first, second) = keeper.close_end(key, (first, second), 1);
+            }
+            match link {
+                // power's end is the pair's first, sending; usb's the second.
+                "power.tx" => placed.extend([(key, first), (place_name("usb", number, ".power.rx"), second)]),
+                // usbnet's: usb's end goes in the description message.
+                "net.link" => {
+                    net = first;
+                    placed.push((place_name(theirs, number, ""), second));
+                }
+                _ => placed.extend([(key, first), (place_name(theirs, number, ""), second)]),
+            }
+        }
+        usb_infos.push((info_tx, net));
     }
-    let [usb2_device, usb2_dma, _] = usb2_controller.map_or([0; 3], |(_, handles, _)| handles);
     let Ok((usbhid_ping_tx, usbhid_ping_rx)) = keeper.pair("usbhid.ping.tx") else { return 2 };
     let Ok((usbstorage_ping_tx, usbstorage_ping_rx)) = keeper.pair("usbstorage.ping.tx") else { return 2 };
-    // And usbserial, the serial adapters' driver (usbserial-1).
-    let Ok((usb_serial_link, usbserial_link)) = keeper.pair("usb.serial.link") else { return 2 };
+    // And usbserial, the serial adapters' driver (usbserial-1): its links
+    // to each usb are above, a place's each.
     let Ok((usbserial_ping_tx, usbserial_ping_rx)) = keeper.pair("usbserial.ping.tx") else { return 2 };
-    // And usbnet, the network adapters' driver (usbnet-1): its link to
-    // usb, its pings, and its requests - served as "nic.usb".
-    let Ok((usb_net_link, usbnet_link)) = keeper.pair("usb.net.link") else { return 2 };
+    // And usbnet, the network adapters' driver (usbnet-1): its links to
+    // each usb (above), its pings, and its requests - served as "nic.usb".
     // And to usbbt, the Bluetooth radios' driver (K219): usb's end, like
     // usbnet's, goes in usb's description message.
     let Ok((usb_bt_link, usbbt_link)) = keeper.pair("usb.bt.link") else { return 2 };
@@ -2273,18 +3395,29 @@ fn main() -> i64 {
     let Ok((btd_ping_tx, btd_ping_rx)) = keeper.pair("btd.ping.tx") else { return 2 };
     // btd's requests (bt-4), served as "bluetooth".
     let Ok((bluetooth_in, bluetooth_out)) = keeper.pair("bluetooth.in") else { return 2 };
+    // The Wi-Fi station's (k218-sim-1): its card protocol, served as
+    // "nic.wlan", and its own requests, as "wlan". Made on every boot,
+    // as every service's are; wlan runs only with `wifisim`.
+    let Ok((wlan_nic_in, wlan_nic_out)) = keeper.pair("wlan.nic.in") else { return 2 };
+    let Ok((wlan_in, wlan_out)) = keeper.pair("wlan.in") else { return 2 };
+    // And its administration (bt-le-1), served as "bluetooth.admin":
+    // pairing and bonds, for what the user runs.
+    let Ok((bluetooth_admin_in, bluetooth_admin_out)) = keeper.pair("bluetooth.admin.in") else { return 2 };
+    // And its headsets as a sound card (k219-a2dp-1), served as
+    // "bluetooth.audio": abi::audio's requests, a driver's.
+    let Ok((bluetooth_audio_in, bluetooth_audio_out)) = keeper.pair("bluetooth.audio.in") else { return 2 };
     let Ok((usbnet_ping_tx, usbnet_ping_rx)) = keeper.pair("usbnet.ping.tx") else { return 2 };
     let Ok((usbnet_in, usbnet_out)) = keeper.pair("usbnet.in") else { return 2 };
-    // power's selective suspend policy to usb, the bus (usb-suspend-1):
-    // power sends, usb receives; both ends kept, so either restarts.
-    let Ok((usb_power_tx, usb_power_rx)) = keeper.pair("usb.power.tx") else { return 2 };
+    // power's profile to init (device-idle-2's other half): one byte, the
+    // profile's number, whenever it changes - turned here into the disk
+    // drivers' `options`. power sends; init keeps the receiving end, so
+    // either may be started again.
+    let Ok((power_profile_tx, power_profile_rx)) = keeper.pair("power.profile") else { return 2 };
     // usbstorage's requests to name a stick (K78, `usb::disks::Publication`):
     // only init registers names, so the driver asks here, and may name
     // only usb.disk ... usb.disk.7 and their .look.
     let Ok((usbstorage_names_tx, usbstorage_names_rx)) = keeper.pair("usbstorage.names.tx") else { return 2 };
-    let Ok((usb_audio_link, usbaudio_link)) = keeper.pair("usb.audio.link") else { return 2 };
     let Ok((usbaudio_ping_tx, usbaudio_ping_rx)) = keeper.pair("usbaudio.ping.tx") else { return 2 };
-    let [usb_device, usb_dma, _] = usb_controller.map_or([0; 3], |(_, handles, _)| handles);
     // The registry's: one channel for what init tells it, and one per
     // client for what that client asks (each service that `uses` names
     // gets one, below). init keeps both ends of each, as it does of
@@ -2315,7 +3448,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 170] = [
+    let named: [(&str, Handle); 187] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2328,13 +3461,18 @@ fn main() -> i64 {
         ("screen", screen),
         // Requests to init, and about its services (K144).
         ("shell.requests", shell_requests),
+        ("carry.requests", carry_requests_out),
         ("services.out", services_out),
         ("off.out", off_out),
         ("watch.out", watch_out),
+        ("platform.gpio.out", platform_gpio_out),
+        ("platform.i2c.out", platform_i2c_out),
         ("settings.in", settings_in),
         ("settings.out", settings_out),
         ("settings.change.in", settings_change_in),
         ("settings.change.out", settings_change_out),
+        ("settings.admin.in", settings_admin_in),
+        ("settings.admin.out", settings_admin_out),
         ("audit.in", audit_in),
         ("audit.out", audit_out),
         ("audit.look.in", audit_look_in),
@@ -2345,12 +3483,29 @@ fn main() -> i64 {
         // Prepared images, asked of imaged (K216).
         ("imaged.in", imaged_in),
         ("imaged.out", imaged_out),
+        ("build-code.in", build_code_in),
+        ("build-code.out", build_code_out),
         // The keyring (K182).
         ("keyring.in", keyring_in),
         ("keyring.out", keyring_out),
         ("keyring.admin.in", keyring_admin_in),
         ("keyring.admin.out", keyring_admin_out),
+        ("keyd.ping.rx", keyd_ping_rx),
+        ("keyd.ping.tx", keyd_ping_tx),
+        ("keyring.volumes.in", keyring_volumes_in),
+        ("keyring.volumes.out", keyring_volumes_out),
+        ("keyring.host.in", keyring_host_in),
+        ("keyring.host.out", keyring_host_out),
+        ("keyring.bluetooth.in", keyring_bluetooth_in),
+        ("keyring.bluetooth.out", keyring_bluetooth_out),
+        ("keyring.kernels.in", keyring_kernels_in),
+        ("keyring.kernels.out", keyring_kernels_out),
+        ("keyring.wifi.in", keyring_wifi_in),
+        ("keyring.wifi.out", keyring_wifi_out),
         ("keyring.hibernate.in", keyring_hibernate_in),
+        // Logging in over SSH, asked of logind (K185, logind-1).
+        ("login.remote.in", login_remote_in),
+        ("login.remote.out", login_remote_out),
         // Looking at memory and processes; with WRITE, setting the clock.
         ("system", system_look),
         // And reading memory itself (DEBUG): hibernation (K245).
@@ -2384,53 +3539,31 @@ fn main() -> i64 {
         ("screen.text", screen_text),
         ("admin.rx", admin_rx),
         ("init.names.tx", init_names_tx),
-        ("card.device", card_device),
-        ("card.dma", card_dma),
-        ("card.info.rx", card_info_rx),
-        ("card.in", card_in),
-        ("card.out", card_out),
-        ("card2.device", card2_device),
-        ("card2.dma", card2_dma),
-        ("card2.info.rx", card2_info_rx),
-        ("card2.in", card2_in),
-        ("card2.out", card2_out),
+        ("vconsole.device", vconsole_device),
+        ("vconsole.dma", vconsole_dma),
+        ("vconsole.info.rx", vconsole_info_rx),
+        ("vconsole.writes.rx", vconsole_writes_rx),
+        ("vconsole.writes.tx", vconsole_writes_tx),
         ("net.in", net_in),
         ("net.out", net_out),
         ("net.admin.in", net_admin_in),
         ("net.admin.out", net_admin_out),
+        ("net.ssh.in", net_ssh_in),
+        ("net.ssh.out", net_ssh_out),
         ("hid.devices.rx", hid_devices_rx),
+        ("i2chid.devices.rx", i2chid_devices_rx),
         ("hid.ping.rx", hid_ping_rx),
         ("hid.ping.tx", hid_ping_tx),
         ("shell.keys.in", shell_keys_in),
         ("shell.keys.out", shell_keys_out),
         ("windows.in", windows_in),
         ("windows.out", windows_out),
+        ("windows.sessions.in", sessions_in),
+        ("windows.sessions.out", sessions_out),
         // power's requests (and its answers), and how to switch off.
         ("power.asked", power_asked),
         ("power.info.rx", power_info_rx),
-        ("usb.device", usb_device),
-        ("usb.dma", usb_dma),
-        ("usb.info.rx", usb_info_rx),
-        ("usb.ping.rx", usb_ping_rx),
-        ("usb.ping.tx", usb_ping_tx),
-        ("usb.hid.link", usb_hid_link),
-        ("usb.storage.link", usb_storage_link),
-        ("usb2.device", usb2_device),
-        ("usb2.dma", usb2_dma),
-        ("usb2.info.rx", usb2_info_rx),
-        ("usb2.ping.rx", usb2_ping_rx),
-        ("usb2.ping.tx", usb2_ping_tx),
-        ("usb2.hid.link", usb2_hid_link),
-        ("usb2.storage.link", usb2_storage_link),
-        ("usb2.serial.link", usb2_serial_link),
-        ("usbserial.link2", usbserial_link2),
-        ("usbnet.link2", usbnet_link2),
-        ("usbhid.link2", usbhid_link2),
-        ("usbstorage.link2", usbstorage_link2),
-        ("usb.serial.link", usb_serial_link),
-        ("usb.power.rx", usb_power_rx),
-        ("usb.power.tx", usb_power_tx),
-        ("usbnet.link", usbnet_link),
+        ("power.profile", power_profile_tx),
         ("usbnet.ping.rx", usbnet_ping_rx),
         ("usbnet.ping.tx", usbnet_ping_tx),
         ("usbnet.in", usbnet_in),
@@ -2443,22 +3576,25 @@ fn main() -> i64 {
         ("btd.ping.tx", btd_ping_tx),
         ("bluetooth.in", bluetooth_in),
         ("bluetooth.out", bluetooth_out),
+        ("wlan.nic.in", wlan_nic_in),
+        ("wlan.nic.out", wlan_nic_out),
+        ("wlan.in", wlan_in),
+        ("wlan.out", wlan_out),
+        ("bluetooth.admin.in", bluetooth_admin_in),
+        ("bluetooth.admin.out", bluetooth_admin_out),
+        ("bluetooth.audio.in", bluetooth_audio_in),
+        ("bluetooth.audio.out", bluetooth_audio_out),
         ("usbnet.out", usbnet_out),
-        ("usbserial.link", usbserial_link),
         ("usbserial.ping.rx", usbserial_ping_rx),
         ("usbserial.ping.tx", usbserial_ping_tx),
-        ("usbhid.link", usbhid_link),
         ("usbhid.ping.rx", usbhid_ping_rx),
         ("usbhid.ping.tx", usbhid_ping_tx),
-        ("usbstorage.link", usbstorage_link),
         ("usbstorage.ping.rx", usbstorage_ping_rx),
         ("usbstorage.ping.tx", usbstorage_ping_tx),
         ("usbstorage.boot", usbstorage_boot),
         ("usbstorage.names", usbstorage_names_tx),
         // USB speakers (K240): usb's channel to usbaudio, and the
         // mixer's card when usbaudio is it.
-        ("usb.audio.link", usb_audio_link),
-        ("usbaudio.link", usbaudio_link),
         ("usbaudio.ping.rx", usbaudio_ping_rx),
         ("usbaudio.ping.tx", usbaudio_ping_tx),
         ("usbaudio.card", usbaudio_card),
@@ -2472,6 +3608,10 @@ fn main() -> i64 {
         ("mnt.out", mnt_out),
         ("mnt.look.in", mnt_look_in),
         ("mnt.look.out", mnt_look_out),
+        ("efi.in", efi_in),
+        ("efi.out", efi_out),
+        ("efi.look.in", efi_look_in),
+        ("efi.look.out", efi_look_out),
         ("dev.in", dev_in),
         ("dev.out", dev_out),
         // The kernel's log ring, for logd (K136).
@@ -2480,6 +3620,8 @@ fn main() -> i64 {
         ("tpm.device", tpm_device),
         ("tpm.requests.in", tpm_requests_in),
         ("tpm.requests.out", tpm_requests_out),
+        ("gpio.pins.in", gpio_pins_in),
+        ("gpio.pins.out", gpio_pins_out),
         ("tpm.check.requests.in", tpm_check_in),
         ("tpm.check.requests.out", tpm_check_out),
         // Tracing's rings (K139) and the kernel's symbols (K140).
@@ -2487,6 +3629,15 @@ fn main() -> i64 {
         ("trace.symbols", trace_symbols),
         // The linker handle (shlib-8): imaged's alone.
         ("linker", linker),
+        // The jit handle (jit-1): served, for `uses jit` only.
+        ("jit", jit),
+        // The clean-pages handle (clean-pager-1): the file services' alone.
+        ("clean-pages", clean_pages),
+        // The cpu-power handle (k157-cpu-power-1): cpupower's alone.
+        ("cpu-power", cpu_power),
+        // The platform handle (platform-dev-1): power's alone, besides
+        // init's own.
+        ("platform", platform),
         ("proc.in", proc_in),
         ("proc.out", proc_out),
         ("packages.in", packages_in),
@@ -2508,6 +3659,15 @@ fn main() -> i64 {
         ("bochs.requests.in", bochs_requests_in),
         ("bochs.requests.out", bochs_requests_out),
         ("bochs.told.tx", bochs_told_tx),
+        // Programs' 3D contexts on the GPU (k229-virgl-1): its driver
+        // receives on the other end.
+        ("gpu3d.out", gpu3d_out),
+        // Intel's built-in graphics' driver (k217-kms-1): the same three,
+        // under its own names (only one of the two runs: `screen_driver`).
+        ("igfx.device", bochs_handle),
+        ("igfx.requests.in", bochs_requests_in),
+        ("igfx.requests.out", bochs_requests_out),
+        ("igfx.told.tx", bochs_told_tx),
     ];
     // The screen, as it is now: the firmware's (or a GPU's) at first;
     // another when the display driver changes the mode (K217) - then the
@@ -2516,8 +3676,22 @@ fn main() -> i64 {
     let fb_memory_now = core::cell::Cell::new(fb_memory);
     let handle = |name: &str| match name {
         "fb.memory" => Some(fb_memory_now.get()),
-        _ => named.iter().find(|(n, _)| *n == name).map(|&(_, handle)| handle),
+        _ => named.iter().chain(&placed).find(|(n, _)| *n == name).map(|&(_, handle)| handle),
     };
+    // A Bluetooth headset's card (K240): btd serves its headsets as
+    // "bluetooth.audio" (K219's k219-a2dp-1), on the requests channel
+    // this table names `bluetooth.audio.out` once that branch is in. A
+    // copy is offered to the mixer, a removable card it asks PRESENT -
+    // nothing here names btd's requests, so either branch works without
+    // the other. Not again by an init started again: the mixer has it.
+    if audio_runs && !recovering {
+        if let Some(headset) = handle("bluetooth.audio.out").filter(|&h| h != 0) {
+            match taaj::duplicate(headset, taaj::rights_of(headset)) {
+                Ok(copy) => offer_card(audio_cards_out, abi::audio::CARD_REMOVABLE, "bluetooth.audio", copy),
+                Err(error) => println!("[init] the headsets' card could not be offered to the audio service: {error:?}"),
+            }
+        }
+    }
 
     // Which program drives the disk: the virtio one, the SATA one, the
     // NVMe one or the SD card's (K220). All speak abi::block, on the same channels; nobody
@@ -2532,21 +3706,26 @@ fn main() -> i64 {
     // Which program drives the network card: the virtio one, the Intel
     // one, the I219's (K5: Intel's chipset Ethernet) or the Realtek one
     // (K6). All speak abi::nic, on the same channel.
-    let driver_of = |card: &Option<(Device, [Handle; 3], usize)>| match card {
+    let driver_of = |card: &Option<(Device, [Handle; 3], usize)>| -> &'static str { match card {
         Some((Device::Pci(info), _, _)) if e1000::model(info.vendor_id, info.device_id).is_some() => "e1000",
         Some((Device::Pci(info), _, _)) if e1000::pch::i219(info.vendor_id, info.device_id).is_some() => "i219",
         Some((Device::Pci(info), _, _)) if rtl8168::is_rtl8168(info.vendor_id, info.device_id) => "rtl8168",
         _ => "nic",
-    };
-    let card_driver = driver_of(&card);
-    let card2_driver = driver_of(&card2);
+    } };
+    // Each place's (K76 step 2): `$card` is the first's, `$card2` the
+    // second's ... in card.service, a file of places.
+    let card_drivers: Vec<&'static str> = cards.iter().map(driver_of).collect();
 
     // What holds on this machine: what the files' `when`, `unless`, `if`
     // and `start ... if` lines ask (servicefile::FACTS).
     let holds = |fact: &str| match fact {
         "framebuffer" => framebuffer.is_some(),
         // QEMU's standard VGA, as the screen the firmware set up.
-        "bochs" => bochs_device.is_some() && framebuffer.is_some(),
+        "bochs" => bochs_device.is_some() && framebuffer.is_some() && screen_driver == "bochs",
+        // Intel's built-in graphics, generations 9-12, as that screen
+        // (k217-kms-1): without the firmware's framebuffer there is no
+        // screen to fall back to, and its driver is not started.
+        "igfx" => bochs_device.is_some() && framebuffer.is_some() && screen_driver == "igfx",
         // A TPM the kernel handed over (tpmd-1).
         "tpm" => tpm_device != 0,
         // The audio service was started (above): a sound card, or a USB
@@ -2556,18 +3735,37 @@ fn main() -> i64 {
         "terminal" => has_terminal,
         "disk" => disk.is_some(),
         "usb-disk" => usb_disk,
+        // The first place of each (K76 step 2), and with them each
+        // other place: `usb2`, `usb3`, `card2` (below).
         "usb" => usb_controller.is_some(),
-        "usb2" => usb2_controller.is_some(),
-        "card" => card.is_some(),
-        "card2" => card2.is_some(),
+        "card" => cards[0].is_some(),
         "inputs" => has_inputs,
+        "i2c" => !i2c_controllers.is_empty(),
         "ps2" => PS2_KEYBOARD,
         "power" => power.is_some(),
+        // Its firmware is ACPI's (platform-dev-1): power runs the AML.
+        "acpi" => power.is_some_and(|(info, _, _)| info.kind == abi::power::ACPI),
         "log" => log_memory != 0,
+        "vconsole" => console_device.is_some(),
         "linker" => linker != 0,
+        "jit" => jit != 0,
+        "clean-pages" => clean_pages != 0,
+        "cpu-power" => cpu_power != 0,
+        "platform" => platform != 0,
         "screen-text" => screen_text != 0,
         "recovery" => recovery,
-        _ => false,
+        // The simulated Wi-Fi card and its access point (k218-sim-1):
+        // a test's word on the kernel's command line, never a default.
+        "wifisim" => line.split(' ').any(|word| word == "wifisim"),
+        // A simulated Bluetooth radio in usbbt's place (bt-sim-1): a
+        // test's word on the kernel's command line, never a default.
+        "btsim" => line.split(' ').any(|word| word == "btsim"),
+        // A device in a place after the first (K76 step 2).
+        fact => match servicefile::place_fact(fact) {
+            Some(("usb", number)) => usb_controllers.get(number - 1).is_some_and(Option::is_some),
+            Some(("card", number)) => cards.get(number - 1).is_some_and(Option::is_some),
+            _ => false,
+        },
     };
 
     // The services, from their files, in init.conf's order. A file that
@@ -2594,15 +3792,23 @@ fn main() -> i64 {
             .and_then(|&(_, text)| servicefile::service("net", text).ok())
             .is_some_and(|file| file.runs(holds));
     if !net_runs {
-        keeper.close_end("net.in", (net_in, net_out), 0);
-        keeper.close_end("net.admin.in", (net_admin_in, net_admin_out), 0);
+        // The reading ends are net's alone, and net will not run: no
+        // service is granted the numbers closed here.
+        let _unused = keeper.close_end("net.in", (net_in, net_out), 0);
+        let _unused = keeper.close_end("net.admin.in", (net_admin_in, net_admin_out), 0);
+        let _unused = keeper.close_end("net.ssh.in", (net_ssh_in, net_ssh_out), 0);
     }
     let mut services: alloc::vec::Vec<Service> = alloc::vec::Vec::new();
-    for name in conf.order(holds) {
-        let Some(&(_, text)) = SERVICE_FILES.iter().find(|(file, _)| *file == name) else {
-            println!("[init] init.conf starts {name}, and there is no {name}.service");
-            continue;
-        };
+    // Each file's services, in init.conf's order: a file of places once
+    // per place, in the places' order (K76 step 2).
+    let mut starting: Vec<(&'static str, &'static str)> = Vec::new();
+    for file in conf.order(holds) {
+        if !SERVICE_FILES.iter().any(|(name, _)| *name == file) {
+            println!("[init] init.conf starts {file}, and there is no {file}.service");
+        }
+        starting.extend(service_texts.iter().filter(|(of, _, _)| *of == file).map(|&(_, name, text)| (name, text)));
+    }
+    for (name, text) in starting {
         let file = match servicefile::service(name, text) {
             Ok(file) => file,
             Err(error) => {
@@ -2612,17 +3818,31 @@ fn main() -> i64 {
         };
         let program = match file.program {
             "$disk" => disk_driver,
-            "$card" => card_driver,
-            "$card2" => card2_driver,
-            program => program,
+            "$card" => card_drivers[0],
+            // A card's in a place after the first: `$card2` ...
+            program => match program.strip_prefix('$').and_then(servicefile::place_fact) {
+                Some(("card", number)) => card_drivers.get(number - 1).copied().unwrap_or("nic"),
+                _ => program,
+            },
         };
         let present = file.runs(holds);
-        // Its channel to the registry, if it asks for names.
-        let names = if file.uses.is_empty() { None } else { keeper.pair(&alloc::format!("names.{name}")).ok() };
+        // Its channel to the registry, if it asks for names - or if its
+        // heap may be swapped, for "swap" alone (k286-2). Until k286-1
+        // the registry waited on every namespace's channel with one
+        // object_wait, 32 things at most, and a namespace for each of the
+        // 40 services left it too many (swap-default-1's first boot); it
+        // waits on a port now, and holds 256.
+        let names = if file.uses.is_empty() && !file.swap { None } else { keeper.pair(&alloc::format!("names.{name}")).ok() };
+        // Which of its startup handles that channel is, for its heap
+        // (abi::startup NAMES_AT): where its file grants "names", or -
+        // a file that does not, with a heap that may be swapped - one
+        // more, after the file's own, which it does not count.
+        let mut names_at = None;
         let mut grants = alloc::vec::Vec::new();
         let mut wrong = None;
         let mut hold = None;
         let mut crashes = None;
+        let mut config_windows = None;
         for grant in file.granted(holds) {
             let given = match grant.handle {
                 "names" => names.map(|(tx, _)| tx),
@@ -2639,15 +3859,37 @@ fn main() -> i64 {
                     crashes = keeper.memory(&alloc::format!("crashes.{name}"), taaj::page_size()).ok();
                     crashes
                 }
+                // Its configuration windows (K14, device-config-1): a
+                // channel init fills before each start, one message for
+                // each window made for it whose line holds here.
+                "config.windows" => keeper.pair(&alloc::format!("config.windows.{name}")).ok().map(|(ours, theirs)| {
+                    let mine = made_windows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, made)| made.service == name && servicefile::counts(made.line.only, holds))
+                        .map(|(n, _)| n)
+                        .collect();
+                    config_windows = Some((ours, theirs, mine));
+                    theirs
+                }),
                 _ => handle(grant.handle),
             };
             match given {
                 Some(_) if grant.rights & servicefile::DELEGABLE != 0 && !DELEGABLE_HANDLES.contains(&grant.handle) => {
                     wrong = Some((grant.handle, "may not be passed on"));
                 }
-                Some(given) => grants.push((given, grant.rights)),
+                Some(given) => {
+                    if grant.handle == "names" {
+                        names_at = Some(grants.len() as u64);
+                    }
+                    grants.push((given, grant.rights));
+                }
                 None => wrong = Some((grant.handle, "is no handle init has")),
             }
+        }
+        if let (Some((tx, _)), None, true) = (names, names_at, file.swap) {
+            names_at = Some(grants.len() as u64);
+            grants.push((tx, abi::rights::SEND));
         }
         if let Some((what, why)) = wrong {
             println!("[init] {name}.service: {what} {why} - not started");
@@ -2664,6 +3906,8 @@ fn main() -> i64 {
                 handle(on).map(|on| (step.finish, on))
             })
             .collect();
+        let when_asked = file.when_asked;
+        let file_swaps = file.swap;
         services.push(Service {
             // The disk's and the card's drivers by their program's name;
             // a second card's by its file's (K57): its driver may be the
@@ -2672,19 +3916,32 @@ fn main() -> i64 {
             program,
             file,
             grants,
+            // Its startup argument: where its names are, for its heap.
+            argument: names_at.filter(|_| file_swaps).map_or(0, abi::startup::names_at),
             names,
             process: 0,
             restarts: [0; servicefile::RESTARTS_MAX],
             renewing: false,
             restart_count: 0,
-            given_up: !present || wrong.is_some(),
+            // `start when-asked` (sshd-4): known, and "stopped" until
+            // `service start NAME` - never started with the rest at
+            // boot, nor again after an end until then. One an
+            // administrator kept on (`service enable NAME`,
+            // sshd-boot-1) is started once /etc/init/enabled is read,
+            // after all of these (`start_kept_on`).
+            given_up: !present || wrong.is_some() || when_asked,
             absent: !present,
-            stopped: false,
+            stopped: when_asked && present && wrong.is_none(),
+            kept_on: None,
             again_at: None,
+            paused: false,
+            started_at: 0,
+            starts: servicefile::quick::Starts::default(),
             watch,
             finish,
             hold,
             crashes,
+            config_windows,
         });
     }
 
@@ -2709,10 +3966,21 @@ fn main() -> i64 {
     let mut namespaces: alloc::vec::Vec<(&str, Handle, alloc::vec::Vec<&str>)> = alloc::vec::Vec::new();
     for service in &services {
         if let Some((_, rx)) = service.names {
-            namespaces.push((service.file.name, rx, service.file.uses.clone()));
+            let mut names = service.file.uses.clone();
+            // "swap" for its heap (swap-default-1) unless its file says
+            // `swap no`: a name, not a use - a use also orders restarts
+            // after a resume, and swapd's would restart every service.
+            // Only in a namespace it has for its other names (above).
+            if service.file.swap && !names.contains(&"swap") {
+                names.push("swap");
+            }
+            namespaces.push((service.file.name, rx, names));
         }
     }
-    namespaces.push(("kernels", kernels_names_rx, alloc::vec!["boot.disk"]));
+    // keyring.kernels too (j102-kernel-1, J102): at a start that fell
+    // back from an update's kernel, `kernels good` has keyd let go of the
+    // TPM copy sealed for the kernel that never came up.
+    namespaces.push(("kernels", kernels_names_rx, alloc::vec!["efi", "keyring.kernels"]));
     namespaces.push(("pkgboot", pkg_boot_names_rx, alloc::vec!["files"]));
     namespaces.push(("init", init_names_rx, alloc::vec::Vec::new()));
     // Sends one message to the registry, with a copy of `handle` that
@@ -2790,8 +4058,70 @@ fn main() -> i64 {
                 }
             }
         }
+        // i2chid's controllers (i2c-hid-1), as hid's devices above: what
+        // an earlier one left unread thrown away, then each controller's
+        // description with a copy of its handle (i2chid asks it for BAR
+        // 0). A copy that cannot be made or sent is closed; the driver
+        // starts with what came.
+        if service.name == "i2chid" {
+            let mut stale = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            while let Ok(Some(_)) = taaj::poll(&[i2chid_devices_rx]) {
+                let Ok((_, count)) = taaj::receive(i2chid_devices_rx, &mut stale, &mut handles) else { break };
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+            }
+            for (info, device) in &i2c_controllers {
+                if let Ok(copy) = taaj::duplicate(*device, READ | WRITE | TRANSFER) {
+                    if taaj::send(i2chid_devices_tx, &info.to_bytes(), &[copy]).is_err() {
+                        let _ = taaj::close(copy);
+                    }
+                }
+            }
+        }
+        // Its configuration windows (K14, device-config-1), before it
+        // starts: fresh copies, which carry no right but to be handed
+        // over - a window needs none to be used. What an earlier start
+        // left unread is taken back and closed first: the same windows
+        // twice would be a second copy of each. A window that cannot be
+        // handed over (no handle left here, the channel full) is said
+        // and done without, as a hid device above is: the service starts
+        // all the same - an error here would give it up for good (the
+        // review of device-config-1).
+        if let Some((ours, theirs, mine)) = &service.config_windows {
+            let mut stale = [0u8; abi::MESSAGE_MAX as usize];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            while let Ok(Some(_)) = taaj::poll(&[*theirs]) {
+                let Ok((_, count)) = taaj::receive(*theirs, &mut stale, &mut handles) else { break };
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+            }
+            for &n in mine {
+                let made = &made_windows[n];
+                let sent = taaj::duplicate(made.window, TRANSFER).and_then(|copy| {
+                    taaj::send(*ours, &made.message, &[copy]).inspect_err(|_| {
+                        let _ = taaj::close(copy);
+                    })
+                });
+                if let Err(error) = sent {
+                    println!("[init] {}: its configuration window {:#x}-{:#x} not handed over ({error:?}): started without it", service.name, made.line.first, made.line.last);
+                }
+            }
+        }
         // (tmp is the fs program, under another name: its file says so.)
-        let process = start(launcher, service.program, &service.grants, 0)?;
+        let process = match (service.name, isa_bridge) {
+            // igfx is told the PCH (`pch=DDDD`), on an arguments channel
+            // before its grants (abi::startup::ARGUMENTS).
+            // At the default weight: igfx.service says none (no service
+            // file has a `weight` yet); one that did would need
+            // start_with_arguments to take it.
+            ("igfx", Some(id)) => start_with_arguments(launcher, service.program, &service.grants, &alloc::format!("pch={id:04x}"), service.argument)?,
+            // Its startup argument: where its names are, for its heap
+            // (NAMES_AT, k286-2).
+            _ => start_weighed(launcher, service.program, &service.grants, service.argument, service.file.weight)?,
+        };
         // Each new display, and each new terminal (K115), needs to be
         // told what it is drawing on, each on its own channel.
         let told = match service.name {
@@ -2875,7 +4205,7 @@ fn main() -> i64 {
             // Its options from the command line first (nvme-apst-1), at
             // every start: `nvme.apst=off`. Only to drivers that read
             // them before the description.
-            send_options(disk_info_tx, disk_driver, line, machine, system_first);
+            send_options(disk_info_tx, disk_driver, &profile_line.borrow(), machine, system_first);
             // The extra disks first (ahci-ports-3), once: the driver reads
             // them until the description comes.
             send_extras(disk_info_tx, ahci_extras.take());
@@ -2928,86 +4258,75 @@ fn main() -> i64 {
         // a copy of the memory, its physical address after the
         // description - and the speakers' sound buffer's after that,
         // for usbaudio (K240), when there are both.
-        if let (Some((info, _, _)), "usb") = (usb_controller, service.name) {
-            let mut message = [0u8; PciDeviceInfo::SIZE + 16];
-            message[..PciDeviceInfo::SIZE].copy_from_slice(&info.to_bytes());
-            let mut copies = [0u64; 4];
-            let mut count = 0;
-            // The buffers first: the sticks', then the sound's (K240) when
-            // there are both - each its physical address after the
-            // description, in that order (night-b17's merge).
-            for (memory, physical) in [usb_buffer, usb_sound.filter(|_| usb_buffer.is_some())].into_iter().flatten() {
-                let at = PciDeviceInfo::SIZE + 8 * count;
-                message[at..at + 8].copy_from_slice(&physical.to_le_bytes());
-                match taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER) {
-                    Ok(copy) => {
-                        copies[count] = copy;
-                        count += 1;
-                    }
-                    Err(error) => {
-                        for &copy in &copies[..count] {
-                            let _ = taaj::close(copy);
+        if let Some(("usb", number)) = service.file.place {
+            if let (Some(Some(controller)), Some(&(info_tx, net_link))) = (usb_controllers.get(number - 1), usb_infos.get(number - 1)) {
+                let first = number == 1;
+                let mut message = [0u8; PciDeviceInfo::SIZE + 16];
+                message[..PciDeviceInfo::SIZE].copy_from_slice(&controller.info.to_bytes());
+                let mut copies = [0u64; 4];
+                let mut count = 0;
+                // The buffers first: the sticks', then the sound's (K240,
+                // the first controller's alone) when there are both - each
+                // its physical address after the description, in that
+                // order (night-b17's merge).
+                for (memory, physical) in [controller.sticks, usb_sound.filter(|_| first && controller.sticks.is_some())].into_iter().flatten() {
+                    let at = PciDeviceInfo::SIZE + 8 * count;
+                    message[at..at + 8].copy_from_slice(&physical.to_le_bytes());
+                    match taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER) {
+                        Ok(copy) => {
+                            copies[count] = copy;
+                            count += 1;
                         }
-                        return Err(error);
-                    }
-                }
-            }
-            let length = PciDeviceInfo::SIZE + 8 * count;
-            // And its ends of usbnet's channel (usbnet-1) and usbbt's
-            // (K219), in that order, after the buffers: these come here,
-            // not as startup handles (usb's comment says how they began).
-            for link in [usb_net_link, usb_bt_link] {
-                match taaj::duplicate(link, SEND | RECEIVE | TRANSFER) {
-                    Ok(copy) => {
-                        copies[count] = copy;
-                        count += 1;
-                    }
-                    Err(error) => {
-                        for &copy in &copies[..count] {
-                            let _ = taaj::close(copy);
+                        Err(error) => {
+                            for &copy in &copies[..count] {
+                                let _ = taaj::close(copy);
+                            }
+                            return Err(error);
                         }
-                        return Err(error);
                     }
                 }
-            }
-            if let Err(error) = taaj::send(usb_info_tx, &message[..length], &copies[..count]) {
-                for &copy in &copies[..count] {
-                    let _ = taaj::close(copy);
+                let length = PciDeviceInfo::SIZE + 8 * count;
+                // And its ends of usbnet's channel (usbnet-1) and - the
+                // first's alone - usbbt's (K219), in that order, after the
+                // buffers: these come here, not as startup handles (usb's
+                // comment says how they began).
+                let links = if first { &[net_link, usb_bt_link][..] } else { &[net_link][..] };
+                for &link in links {
+                    match taaj::duplicate(link, SEND | RECEIVE | TRANSFER) {
+                        Ok(copy) => {
+                            copies[count] = copy;
+                            count += 1;
+                        }
+                        Err(error) => {
+                            for &copy in &copies[..count] {
+                                let _ = taaj::close(copy);
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
-                return Err(error);
+                if let Err(error) = taaj::send(info_tx, &message[..length], &copies[..count]) {
+                    for &copy in &copies[..count] {
+                        let _ = taaj::close(copy);
+                    }
+                    return Err(error);
+                }
             }
         }
-        // The second controller's usb (K76): its sticks' buffer and its
-        // channel to usbnet - no sound buffer, no radios.
-        if let (Some((info, _, _)), "usb2") = (usb2_controller, service.name) {
-            let mut message = [0u8; PciDeviceInfo::SIZE + 8];
-            message[..PciDeviceInfo::SIZE].copy_from_slice(&info.to_bytes());
-            let (mut copies, mut given, mut length) = ([0; 2], 0, PciDeviceInfo::SIZE);
-            let mut sent = Ok(());
-            let buffer = usb2_buffer.map(|(memory, physical)| (memory, physical, READ | WRITE | DUPLICATE | TRANSFER));
-            for (handle, physical, rights) in buffer.into_iter().chain([(usb2_net_link, 0, SEND | RECEIVE | TRANSFER)]) {
-                match taaj::duplicate(handle, rights) {
-                    Ok(copy) => {
-                        (copies[given], given) = (copy, given + 1);
-                        if physical != 0 {
-                            message[length..length + 8].copy_from_slice(&physical.to_le_bytes());
-                            length += 8;
-                        }
-                    }
-                    Err(error) => sent = Err(error),
-                }
-            }
-            sent = sent.and_then(|()| taaj::send(usb2_info_tx, &message[..length], &copies[..given]));
-            if let Err(error) = sent {
-                for &copy in &copies[..given] {
-                    let _ = taaj::close(copy);
-                }
-                return Err(error);
+        // And each new console driver (K280), after a resume too.
+        if let (Some((info, _, _)), "vconsole") = (&console_device, service.name) {
+            match info {
+                Device::Pci(info) => taaj::send(vconsole_info_tx, &info.to_bytes(), &[])?,
+                Device::Mmio(info) => taaj::send(vconsole_info_tx, &info.to_bytes(), &[])?,
             }
         }
-        // And each new network card's driver - the second card's too.
-        for (card, is_it, tx) in [(card, service.name == card_driver, card_info_tx), (card2, service.name == "card2", card2_info_tx)] {
-            if let (Some((info, _, _)), true) = (card, is_it) {
+        // And each new network card's driver, its place's card (K76 step 2).
+        if let Some(("card", number)) = service.file.place {
+            if let (Some(Some((info, _, _))), Some(&tx)) = (cards.get(number - 1), card_info_txs.get(number - 1)) {
+                // Its options first, at every start (K228 step 4:
+                // `nic.queues=N`); only to a driver that reads them - its
+                // place's driver (stack-night-2: K76 step 2's places).
+                send_options(tx, card_drivers.get(number - 1).copied().unwrap_or(""), command_words, machine, 0);
                 match info {
                     Device::Pci(info) => taaj::send(tx, &info.to_bytes(), &[])?,
                     Device::Mmio(info) => taaj::send(tx, &info.to_bytes(), &[])?,
@@ -3038,25 +4357,32 @@ fn main() -> i64 {
     if let (Some((info, device, pin)), false) = (gpu_pin, recovering) {
         routes.held.push_back(Held { driver: HeldDriver::RouteOnly("gpu"), info, device, pin, root: None });
     }
-    for (name, held) in [
-        (disk_driver, pci_of(disk)),
-        (card_driver, pci_of(card)),
-        ("card2", pci_of(card2)),
-        ("usb", usb_controller.map(|(info, [handle, ..], _)| (info, handle))),
-        ("usb2", usb2_controller.map(|(info, [handle, ..], _)| (info, handle))),
-    ] {
+    // Each device's service by its name: a card's in the first place by
+    // its program's (as `$card` is named), the others by their places'.
+    let mut pinned: Vec<(&'static str, Option<(PciDeviceInfo, Handle)>)> = alloc::vec![(disk_driver, pci_of(disk))];
+    for (index, card) in cards.iter().enumerate() {
+        pinned.push((if index == 0 { card_drivers[0] } else { place_name("card", index + 1, "") }, pci_of(*card)));
+    }
+    for (index, controller) in usb_controllers.iter().enumerate() {
+        pinned.push((place_name("usb", index + 1, ""), controller.map(|c| (c.info, c.kept[0]))));
+    }
+    for (name, held) in pinned {
         let Some((info, device)) = held.filter(|_| !recovering) else { continue };
         if let Some(pin) = taaj::device::wired_only_pin(device) {
             routes.held.push_back(Held { driver: HeldDriver::Service(name), info, device, pin, root: None });
         }
     }
     let start = |service: &mut Service| match launch(service) {
-        Ok(process) => service.process = process,
+        Ok(process) => {
+            service.process = process;
+            service.started_at = taaj::ticks();
+        }
         // No memory now: tried again as a restart is, below.
         Err(Error::OutOfMemory) => service.again_at = Some(taaj::ticks() + TICKS_PER_SECOND),
         Err(error) => {
             println!("[init] could not start {}: {error:?}", service.name);
             service.given_up = true;
+            seal_for(service);
         }
     };
     // A service started again, after its last process ended. With no
@@ -3065,10 +4391,13 @@ fn main() -> i64 {
     // at once until memory-manager-1: the file service, ended by its
     // watchdog while memory was gone, was never there again.)
     let restart = |service: &mut Service| {
-        let tried = service.again_at.take().is_some();
+        // A pause after quick ends (init-giveup-1) is not a wait for
+        // memory: nothing to say when it is over.
+        let tried = service.again_at.take().is_some() && !core::mem::take(&mut service.paused);
         match launch(service) {
             Ok(process) => {
                 service.process = process;
+                service.started_at = taaj::ticks();
                 if tried {
                     println!("[init] started {} again: there is memory for it now", service.name);
                 }
@@ -3083,7 +4412,8 @@ fn main() -> i64 {
             Err(error) => {
                 println!("[init] could not restart {}: {error:?}", service.name);
                 service.given_up = true;
-                let_go_of_hold(&keeper, service.name);
+                seal_for(service);
+                let_go_of_hold(&keeper, service.name, service.hold);
             }
         }
         if let Some(watch) = service.watch.as_mut() {
@@ -3095,7 +4425,7 @@ fn main() -> i64 {
         tell_route(&held, route);
         match held.driver {
             HeldDriver::Service(name) => {
-                for service in services.iter_mut().filter(|s| s.name == name && !s.given_up && s.process == 0) {
+                for service in services.iter_mut().filter(|s| s.name == name && !s.given_up && s.process == 0 && s.again_at.is_none()) {
                     start(service);
                 }
             }
@@ -3108,15 +4438,23 @@ fn main() -> i64 {
     // start before never came up (J102). Not when init is started again:
     // the first one's is running, or it did its part.
     if !recovering {
-        start_pkg_boot(launcher, pkg_boot_names_tx);
+        start_pkg_boot(launcher, pkg_boot_names_tx, boot_slot, recovery);
     }
-    for service in services.iter_mut().filter(|s| !s.given_up) {
+    // A service started only when asked (sshd-4) is adopted too if the
+    // init before had been asked: it is running, and must stay watched -
+    // not left alone while `service start` started a second one.
+    for service in services.iter_mut().filter(|s| !s.given_up || (recovering && s.stopped)) {
         if recovering {
             if let Some(process) = keeper.running(&alloc::format!("process.{}", service.name)) {
                 service.process = process;
+                service.given_up = false;
+                service.stopped = false;
                 adopted.push(service.name);
                 continue;
             }
+        }
+        if service.stopped {
+            continue;
         }
         if routes.held.iter().any(|held| matches!(held.driver, HeldDriver::Service(name) if name == service.name)) {
             continue;
@@ -3132,6 +4470,14 @@ fn main() -> i64 {
             release(held, Err("power cannot be asked"), &mut services);
         }
     }
+    // The pressure handle the watchdog looks at (`memory_short`), made
+    // now rather than at the first silent service: one handle for good,
+    // there from the start. Made then, it came after boot64-test's first
+    // `ps` - when an init started again met fs's stall - and that `ps`
+    // counted it as one handle left behind in init (m5-all-1).
+    let _ = memory_short();
+    // What the watchdog has seen of memory being short (init-watchdog-1).
+    let mut pressure = servicefile::pressure::Pressure::new();
     // One line, written at once: other services are already printing.
     // Room for every service there is: at 128 bytes, the two USB class
     // drivers (K78) cut the line short on a machine with USB, before the
@@ -3162,27 +4508,90 @@ fn main() -> i64 {
         let handed = Hibernation { keyring: keyring_hibernate_out, files: files_out, system: system_debug, services: services_out };
         resume_if_hibernated(launcher, &handed);
     }
-    // Everything has started: this kernel came up (K132). If the loader
-    // said which it is, `kernels` marks it good - the one being tried
-    // becomes the one booted from now on. Not in a recovery start.
-    if let (Some(slot), false, false) = (boot_slot, recovery, recovering) {
-        start_kernels(launcher, slot, kernels_names_tx);
+    // The platform handles sealed (the third review of platform-dev-1):
+    // the device tree's nodes the `dt` rows name were asked for above,
+    // and no new platform device is given from now on - a driver started
+    // again is given its node's device again. On a PC whose power runs
+    // with the handle, power seals once it has asked for what the AML
+    // describes (it runs on, and its asks may come after this); init asks
+    // for nothing with the handle then, and keeps it only to give a power
+    // started again - sealing it itself if power is given up on. Anywhere
+    // else - a tree's machine, or a PC where no power runs with it (a
+    // recovery start, say) - init seals now (the fourth review).
+    let acpi = power.is_some_and(|(info, _, _)| info.kind == abi::power::ACPI);
+    let power_holds = services.iter().any(|s| !s.absent && !s.given_up && s.grants.iter().any(|&(handle, _)| handle == platform));
+    let mut seal_at = None;
+    if platform != 0 && !(acpi && power_holds) {
+        match taaj::device::platform_seal(platform) {
+            Ok(()) => println!("[init] the platform handle sealed: no new platform device from now on"),
+            Err(error) => println!("[init] the platform handle could not be sealed ({error:?})"),
+        }
+    } else if platform != 0 {
+        // power holds it, and seals it once its asks are done - unless
+        // its AML hangs, and power neither seals nor ends. A deadline
+        // (the sixth review of platform-dev-1): init's loop below seals
+        // it then. A second seal changes nothing and the kernel says
+        // nothing of it; the kernel's "sealed by init" says power was
+        // late. (Not a thread of its own: one that ends 30 s later
+        // changes init's thread count under the boot tests' `ps`.)
+        seal_at = Some(taaj::ticks() + PLATFORM_SEAL_DEADLINE_SECONDS * TICKS_PER_SECOND);
     }
-    // And the packages tried (J102): came up, by the same rule - not in a
-    // recovery start, nor when init was started again.
+    // Everything has started (K132). The kernel is marked good later
+    // (j102-pkg-1, condition 1: healthy, not just alive): once every
+    // service init must run is running, "up" goes to pkgboot; after its
+    // grace, if none of them failed meanwhile, pkgboot marks the start's
+    // updates, and only then `kernels good` marks this kernel - the one
+    // being tried becomes the one booted from now on (`pkg_boot_said`).
+    // Not in a recovery start, nor when init was started again.
     if !recovery && !recovering {
-        CAME_UP.store(true, core::sync::atomic::Ordering::Relaxed);
-        pkg_boot_up();
+        if let Some(slot) = boot_slot {
+            KERNEL_SLOT.store(slot, core::sync::atomic::Ordering::Relaxed);
+            KERNELS_NAMES.store(kernels_names_tx, core::sync::atomic::Ordering::Relaxed);
+        }
+        if PKG_BOOT.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            println!("[init] pkgboot is not running: no update of this start, nor its kernel, is marked good");
+        }
+        UP_OWED.store(true, core::sync::atomic::Ordering::Relaxed);
+        pkg_boot_up_if_running(&services);
     }
 
+    // The `start when-asked` services an administrator kept on at boot
+    // (sshd-boot-1): /etc/init/enabled, read on a thread of its own so
+    // that this loop goes on supervising while the file service mounts
+    // the disk - or answers Locked until a log-in opens an encrypted
+    // one. The answer comes to the loop below, so a service kept on is
+    // started after every service in init.conf has been: never before
+    // its place there (sshd after keyd, logind and net, whose names it
+    // uses), and never holding up the boot. An init started again reads
+    // it too, and starts one kept on that it did not adopt.
+    let when_asked = services.iter().any(|s| s.file.when_asked && !s.absent);
+    let file_service = services.iter().any(|s| s.name == "fs" && !s.absent);
+    let mut kept_read = if when_asked && file_service { read_enabled(files_out) } else { None };
+
+    // What a start asking for build-code needs (k261-cargo-2), and the
+    // threads such starts are served on.
+    let carry = Carry { files: files_out, imaged: imaged_out, code: build_code_out };
+    let mut carrying: Vec<taaj::thread::JoinHandle> = Vec::new();
     // When the watchdog next had something to do, as last reckoned.
     let mut due = u64::MAX;
     let mut alive_at = 0;
+    // Whose hold is listed first (keeper-leak-1).
+    let mut hold_turns = servicefile::backlog::Turns::new();
     loop {
+        // This pass's sends to keeper share one wait for room (hold-rekeep-1).
+        keeper.new_pass();
         // keeper's watchdog, for init itself.
         if taaj::ticks() >= alive_at {
-            keeper.alive(ALIVE_LIMIT);
-            alive_at = taaj::ticks() + ALIVE_EVERY;
+            alive_at = taaj::ticks() + if keeper.alive(ALIVE_LIMIT) { ALIVE_EVERY } else { 1 };
+        }
+        // What keeper's queue had no room for, sent first (keeper-leak-1).
+        keeper.flush();
+        // The platform handles' deadline, if power has not sealed them.
+        if seal_at.is_some_and(|at| taaj::ticks() >= at) {
+            seal_at = None;
+            if let Err(error) = taaj::device::platform_seal(platform) {
+                println!("[init] the platform handle could not be sealed at its deadline ({error:?})");
+            }
         }
         // Held drivers whose answers did not come in time (K14): started
         // without their pins.
@@ -3213,6 +4622,10 @@ fn main() -> i64 {
         }
         watched[count] = requests;
         let processes = count;
+        // And the starts asked on carried.build-code's channel (k261-cargo-2).
+        count += 1;
+        watched[count] = carry_requests;
+        let carry_index = count;
 
         // The watchdog. Ask whoever is due; end whoever has been silent
         // too long - its process then ends, and is restarted below like
@@ -3222,8 +4635,24 @@ fn main() -> i64 {
         if away > AWAY {
             println!("[init] looks {away} ticks late at its services: each has its time to answer again");
         }
+        // Memory short or not, looked at each time round (K287,
+        // init-watchdog-1): what the watchdog holds it to below.
+        pressure.look(now, memory_short());
         let again = services.iter().filter_map(|service| service.again_at).min().unwrap_or(u64::MAX);
-        let mut wake = routes.wake().min(alive_at).min(again);
+        let mut wake = routes.wake().min(alive_at).min(again).min(seal_at.unwrap_or(u64::MAX));
+        // "up" owed to pkgboot (j102-pkg-1): said once every service init
+        // must run is running; looked at again each second till then.
+        pkg_boot_up_if_running(&services);
+        if UP_OWED.load(core::sync::atomic::Ordering::Relaxed) {
+            wake = wake.min(now + TICKS_PER_SECOND);
+        }
+        // And init's own grace, for a start pkgboot tries nothing in.
+        grace_over(launcher, &services, now);
+        match GRACE_AT.load(core::sync::atomic::Ordering::Relaxed) {
+            0 => {}
+            at if PKG_SETTLED.load(core::sync::atomic::Ordering::Relaxed) => wake = wake.min(at),
+            _ => {}
+        }
         for (n, service) in services.iter_mut().enumerate() {
             let (process, name) = (service.process, service.name);
             let Some(watch) = service.watch.as_mut().filter(|_| !service.given_up && process != 0) else { continue };
@@ -3231,7 +4660,20 @@ fn main() -> i64 {
                 watch.excused(now);
             }
             watch.ask(now);
-            if watch.silent(now) {
+            // Silent while memory is short: slow, not hung (K287) - more
+            // time, said once, up to SHORT_PATIENCE. Short until it has
+            // been seen not short for a while (init-watchdog-1): one look
+            // that found it not short stopped tmp in stack-night-2's
+            // swap64, the pages it waited for no nearer.
+            let silent = watch.silent(now);
+            let more = if silent && pressure.short(now) { watch.short_of_memory(now) } else { None };
+            if let Some(first) = more {
+                if first {
+                    // Not "has not answered for": the tests read that as a
+                    // service stopped, and this one is not.
+                    println!("[init] {name} is slow to answer ({} s) while memory is short - given up to {} s more", watch.limit() / 100, SHORT_PATIENCE / abi::TICKS_PER_SECOND);
+                }
+            } else if silent {
                 println!("[init] {name} has not answered for {} s - stopping it", watch.limit() / 100);
                 audit(&alloc::format!("init: {name} did not answer its watchdog: stopped"));
                 let _ = taaj::kill(process);
@@ -3279,6 +4721,17 @@ fn main() -> i64 {
         count += 1;
         watched[count] = watch_in;
         let watch_index = count;
+        // And the platform devices' askers (platform-dev-1).
+        count += 1;
+        watched[count] = platform_gpio_in;
+        let platform_gpio_index = count;
+        count += 1;
+        watched[count] = platform_i2c_in;
+        let platform_i2c_index = count;
+        // And power's profile (K246).
+        count += 1;
+        watched[count] = power_profile_rx;
+        let profile_index = count;
         // And pkgboot's channel while it runs (J102): it never sends on
         // it, so ready means it has ended - and the channel is let go.
         let pkg_boot = PKG_BOOT.load(core::sync::atomic::Ordering::Relaxed);
@@ -3289,16 +4742,46 @@ fn main() -> i64 {
         } else {
             usize::MAX
         };
-        // And each service's hold (K146).
+        // And `kernels good` while it runs (j102-pkg-1): its end said,
+        // and told to pkgboot.
+        let kernels = KERNELS_RUNNING.load(core::sync::atomic::Ordering::Relaxed);
+        let kernels_index = if kernels != 0 {
+            count += 1;
+            watched[count] = kernels;
+            count
+        } else {
+            usize::MAX
+        };
+        // And /etc/init/enabled's reader while it reads (sshd-boot-1).
+        let kept_index = match &kept_read {
+            Some((told, _)) => {
+                count += 1;
+                watched[count] = *told;
+                count
+            }
+            None => usize::MAX,
+        };
+        // And each service's hold (K146) - none while a KEEP or FORGET
+        // waits for room in keeper's queue (keeper-leak-1): what a hold
+        // asks then would wait too, or be dropped. The holds' queues
+        // fill, and their services wait for room; init looks again next
+        // tick.
         let holds_from = count + 1;
-        for (n, service) in services.iter().enumerate() {
-            if let (Some(hold), false) = (service.hold, service.absent) {
+        // In turn (keeper-leak-1's second review): the wait gives the
+        // lowest ready, so a hold early in the list kept busy would be
+        // served every time, and a later one's queue fill. (A given-up
+        // service's hold was emptied when let go: `let_go_of_hold`.)
+        let backlogged = keeper.backlogged();
+        for n in hold_turns.order(services.len()) {
+            let service = &services[n];
+            if let (Some(hold), false, false) = (service.hold, service.absent, backlogged) {
                 count += 1;
                 watched[count] = hold;
                 which[count] = n;
             }
         }
 
+        let wake = if backlogged { wake.min(taaj::ticks() + 1) } else { wake };
         let index = match taaj::object_wait_until(&watched[..=count], wake) {
             Ok(Some(index)) => index,
             Ok(None) => continue, // time for the watchdog
@@ -3309,31 +4792,98 @@ fn main() -> i64 {
             }
         };
         if index == processes {
-            serve_request(launcher, requests);
+            serve_request(launcher, requests, carry, false, Some(&mut carrying));
+            continue;
+        }
+        if index == carry_index {
+            serve_request(launcher, carry_requests, carry, true, Some(&mut carrying));
             continue;
         }
         if index == names_index {
             stick_names(&keeper, &tell, admin_tx, usbstorage_names_rx);
             continue;
         }
+        if index == kernels_index {
+            kernels_ended(kernels);
+            continue;
+        }
         if index == pkg_boot_index {
-            // pkgboot has ended: its channel kept was one more than an
-            // init started again holds (boot64-test's leak check, bug 4).
-            if PKG_BOOT.compare_exchange(pkg_boot, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok() {
+            // pkgboot said something (j102-pkg-1) - or has ended: its
+            // channel kept was one more than an init started again holds
+            // (boot64-test's leak check, bug 4).
+            if !pkg_boot_said(launcher, &services, pkg_boot)
+                && PKG_BOOT.compare_exchange(pkg_boot, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok()
+            {
                 let _ = taaj::close(pkg_boot);
+            }
+            continue;
+        }
+        if index == profile_index {
+            // A profile from power (K246): its disk choices, with the
+            // command line's words after them, to the system disk's
+            // driver if it reads options - nvme and ahci take them at run
+            // time. One byte, a profile's number; anything else dropped.
+            let mut said = [0u8; 8];
+            let Ok((n, count)) = taaj::receive(power_profile_rx, &mut said, &mut []) else { continue };
+            if count == 0 {
+                if let Some(profile) = devices::power::Profile::from_byte(&said[..n]) {
+                    let words = alloc::format!("{} {command_words}", profile.disk_options());
+                    if disk.is_some() && DRIVERS_WITH_OPTIONS.contains(&disk_driver) {
+                        send_options(disk_info_tx, disk_driver, &words, machine, system_first);
+                        println!("[init] the {} profile's disk choices sent to {disk_driver}", profile.name);
+                    }
+                    *profile_line.borrow_mut() = words;
+                }
             }
             continue;
         }
         if index == watch_index {
             // WATCH (K159) with its one handle, passed on to power as it
-            // is; anything else, or power not there, and the handle is
-            // closed - the program sees its channel close.
-            let mut asked = [0u8; 8];
+            // is, and I2C_HID (below); anything else - PLATFORM_DEVICES
+            // among it, which comes only on gpio's and i2chid's own
+            // channels (the review of platform-dev-1) - or power not
+            // there, and the handles are closed: the program sees its
+            // channel close. Received whole, however long (the third
+            // review): a message too long for the buffer would stay
+            // queued, and wake init for good.
+            let mut asked = [0u8; abi::MESSAGE_MAX as usize];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
             let Ok((n, count)) = taaj::receive(watch_in, &mut asked, &mut handles) else { continue };
             let running = services.iter().any(|s| s.name == "power" && !s.given_up);
-            if n == 1 && asked[0] == abi::power::WATCH && count == 1 && running && taaj::send(power_ask, &[abi::power::WATCH], &handles[..1]).is_ok() {
+            // I2C_HID too (i2c-hid-1): the touchpads' driver asking what
+            // the firmware describes, answered by power on its channel;
+            // and THERMAL (sysinfo-thermal-1): sysinfo asking what the
+            // ACPI thermal zones say, answered the same way; and SAVINGS
+            // (m7-power-1, K247): energy asking what each item saves; and
+                // PLATFORM_DEVICES (platform-dev-1): gpio and i2chid asking for
+                // the controllers the kernel granted power.
+            let passed = n == 1 && devices::power::passed_from_watch(asked[0]);
+            if passed && count == 1 && running && taaj::send(power_ask, &asked[..1], &handles[..1]).is_ok() {
                 continue;
+            }
+            for &handle in &handles[..count] {
+                let _ = taaj::close(handle);
+            }
+            continue;
+        }
+        if index == platform_gpio_index || index == platform_i2c_index {
+            // PLATFORM_DEVICES from the gpio driver or i2chid, on its own
+            // channel: passed on with the asker this channel is; anything
+            // else, or power not there, and the handles are closed.
+            let (channel, asker) = if index == platform_gpio_index {
+                (platform_gpio_in, devices::power::PLATFORM_FOR_GPIO)
+            } else {
+                (platform_i2c_in, devices::power::PLATFORM_FOR_I2C)
+            };
+            // Whole, however long, as on power.watch (above).
+            let mut asked = [0u8; abi::MESSAGE_MAX as usize];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            let Ok((n, count)) = taaj::receive(channel, &mut asked, &mut handles) else { continue };
+            let running = services.iter().any(|s| s.name == "power" && !s.given_up);
+            if let (Some(request), true) = (devices::power::platform_request(&asked[..n], count, asker), running) {
+                if taaj::send(power_ask, &request, &handles[..1]).is_ok() {
+                    continue;
+                }
             }
             for &handle in &handles[..count] {
                 let _ = taaj::close(handle);
@@ -3385,10 +4935,11 @@ fn main() -> i64 {
             // Power's answers about pins first (K14): shut_down's answer
             // from power must not be one of them.
             routes.settle(power_ask);
-            keeper.alive(0);
-            shut_down(&mut services, action, power_ask, (launcher, requests));
+            keeper.alive_once(0);
+            shut_down(&mut services, action, power_ask, (launcher, requests, carry));
         }
         if index >= holds_from {
+            hold_turns.served(which[index]);
             let service = &services[which[index]];
             if let Some(hold) = service.hold {
                 // Every request waiting, not one a wake: a service keeps
@@ -3401,8 +4952,10 @@ fn main() -> i64 {
                 // poll says is waiting: receive waits on an empty queue,
                 // and init stood still in it until keeper stopped it
                 // (the first try of this fix, journal bug 9).
+                // None once one waits for room in keeper's queue
+                // (keeper-leak-1): the rest stay in the hold's queue.
                 for round in 0..abi::CHANNEL_QUEUE_MAX {
-                    if round > 0 && !matches!(taaj::poll(&[hold]), Ok(Some(_))) {
+                    if round > 0 && (keeper.backlogged() || !matches!(taaj::poll(&[hold]), Ok(Some(_)))) {
                         break;
                     }
                     if !serve_hold(&keeper, service.file.name, hold) {
@@ -3451,9 +5004,21 @@ fn main() -> i64 {
             }
             continue;
         }
+        if index == kept_index {
+            if let Some((told, thread)) = kept_read.take() {
+                let mut said = alloc::vec![0u8; servicefile::enabled::SIZE_MAX + 128];
+                let got = taaj::receive(told, &mut said, &mut []);
+                let _ = taaj::close(told);
+                // It has sent its one message: it ends now, if it has
+                // not already.
+                thread.join();
+                start_kept_on(&mut services, got.map_or(&[][..], |(n, _)| &said[..n]), &launch);
+            }
+            continue;
+        }
         if index == services_index {
             alive_at = 0;
-            serve_services(&mut services, services_in, &launch, &keeper, gpu_driver.as_ref().map(|driver| driver.process));
+            serve_services(&mut services, services_in, &launch, &keeper, gpu_driver.as_ref().map(|driver| driver.process), files_out);
             continue;
         }
         if index == gpu_index {
@@ -3482,10 +5047,11 @@ fn main() -> i64 {
             // Back from S3 (suspend-1): every device was reset - their
             // drivers restarted, and what uses them, as after a resume.
             if matches!(got, Ok((1, _)) if said[0] == abi::power::WOKE) {
-                keeper.alive(ALIVE_LONG);
+                keeper.alive_once(ALIVE_LONG);
                 alive_at = 0;
-                let restarted = restart_after_resume(&mut services, &launch, true);
+                let restarted = restart_after_resume(&mut services, &launch, true, false);
                 println!("[init] woke from S3: {restarted}");
+                ask_screen_back(&services, screen_now.get(), screen_driver, bochs_requests_out);
                 continue;
             }
             // power asks to hibernate: the lid closed (suspend-1), or the
@@ -3499,18 +5065,18 @@ fn main() -> i64 {
                 let handed = Hibernation { keyring: keyring_hibernate_out, files: files_out, system: system_debug, services: services_out };
                 // As long as it takes: hibernate's own limit ends it, and
                 // the image holds keeper as it is now.
-                keeper.alive(0);
+                keeper.alive_once(0);
                 alive_at = 0;
                 match hibernate_by_keyring(launcher, &handed, b"image") {
                     Some(0) => {
                         println!("[init] power asks to hibernate: the image is written - switching off");
-                        shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests));
+                        shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests, carry));
                     }
                     // The machine was resumed from this image (k245-user-1):
                     // the drivers restarted here, as `hibernate` asks
                     // when the shell started it.
                     Some(taaj::HIBERNATE_RESUMED_EXIT) => {
-                        let restarted = restart_after_resume(&mut services, &launch, false);
+                        let restarted = restart_after_resume(&mut services, &launch, false, true);
                         println!("[init] resumed from the hibernation image: {restarted}");
                     }
                     Some(code) => println!("[init] power asks to hibernate: hibernate ended with code {code} - no image, staying on"),
@@ -3539,8 +5105,8 @@ fn main() -> i64 {
                 routes.settle(power_ask);
                 // As `poweroff` does, the disk told to finish its writes
                 // first (K8, `devices-storage`).
-                keeper.alive(0);
-                shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests));
+                keeper.alive_once(0);
+                shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests, carry));
             }
             continue;
         }
@@ -3554,11 +5120,11 @@ fn main() -> i64 {
         let Ok((_, code)) = taaj::wait_any(&watched[index..=index]) else { return 3 };
         let service = &mut services[which[index]];
         let _ = taaj::close(service.process);
-        // Stopped, and not by its watchdog: no death of the request it
-        // was serving (crash-count-1).
-        if servicefile::crashes::stopped(code) && !service.watch.as_ref().is_some_and(Watch::stopped_it) {
-            forgive(service);
-        }
+        // Stopped by someone: no death of the request it was serving
+        // (crash-count-1). Stopped by its watchdog: none only if that
+        // request was the watchdog's own ping (init-watchdog-1).
+        let watchdog_ping = service.watch.as_ref().filter(|watch| watch.stopped_it()).map(|watch| servicefile::crashes::hash(&watch.ping[..watch.ping_length]));
+        forgive_if(service, |in_hand| servicefile::crashes::forgiven(code, watchdog_ping, in_hand));
 
         // Stopped for a new screen (K217): started again at once, not
         // counted - a user trying modes is not a display that crashes.
@@ -3566,6 +5132,16 @@ fn main() -> i64 {
             println!("[init] {} stopped for the new screen - starting it again", service.name);
             restart(service);
             continue;
+        }
+        // An end since "up" (j102-pkg-1): the start is not healthy, and
+        // pkgboot's grace marks nothing. Any end of a service init must
+        // run, whatever its code, but the shell's user-like ends
+        // (`session`: its user's `exit`, a stop - not a fault, not its
+        // watchdog's): sshd's ends (`start when-asked`), or one stopped
+        // on request, are not the start failing (health::end_counts).
+        let by_watchdog = service.watch.as_ref().is_some_and(Watch::stopped_it);
+        if CAME_UP.load(core::sync::atomic::Ordering::Relaxed) && servicefile::health::end_counts(seen_of(service), code, by_watchdog) {
+            ENDS_SINCE_UP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         // Too many restarts lately?
         let now = taaj::ticks();
@@ -3576,7 +5152,10 @@ fn main() -> i64 {
             println!("[init] {} ended (code {code}) {recent} times in {seconds} s - giving up on it", service.name);
             audit(&alloc::format!("init: gave up on {}, ended {recent} times in {seconds} s", service.name));
             service.given_up = true;
-            let_go_of_hold(&keeper, service.name);
+            let_go_of_hold(&keeper, service.name, service.hold);
+            // The platform handle's holder will not come back to seal it
+            // (power, on a PC, dying before its asks were done).
+            seal_for(service);
             // No disk driver will come: say so to whoever waits on one.
             // The requests' channels lose their reading end, every
             // request in them is dropped with its reply channel, and fs
@@ -3585,8 +5164,10 @@ fn main() -> i64 {
             // controller with no disk on it, say: an AHCI controller
             // whose only drive is the CD.)
             if service.name == disk_driver {
-                keeper.close_end("disk.in", (disk_in, disk_out), 0);
-        keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
+                // The reading ends were the driver's, given up on here:
+                // it is not started again, so not granted them again.
+                let _unused = keeper.close_end("disk.in", (disk_in, disk_out), 0);
+                let _unused = keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
             }
             continue;
         }
@@ -3598,6 +5179,19 @@ fn main() -> i64 {
         service.restart_count += 1;
 
         println!("[init] {} ended with code {code} - restarting it", service.name);
+        // A service that worked here and now ends at once, twice and
+        // more in a row, is started again after a pause, so a moment's
+        // trouble - vconsole after a wake, its device not back yet -
+        // does not use up its restarts in milliseconds (init-giveup-1;
+        // the rule and its tests in servicefile::quick).
+        let ran = now.saturating_sub(service.started_at);
+        if let Some(pause) = service.starts.ended(ran, most, seconds) {
+            println!("[init] {} ran {} ms, as the start before it: started again in {} ms", service.name, ran * 1000 / TICKS_PER_SECOND, pause * 1000 / TICKS_PER_SECOND);
+            service.process = 0;
+            service.paused = true;
+            service.again_at = Some(now + pause);
+            continue;
+        }
         restart(service);
     }
 }
@@ -3627,15 +5221,101 @@ fn main() -> i64 {
 /// The shell reads the file, not init. init restarts the file service
 /// when it crashes; if init itself waited on the file service, a hung
 /// one would stop the only process able to fix it.
-fn serve_request(launcher: Handle, requests: Handle) {
-    use abi::init::{Run, BUILT_IN, IMAGE};
-    use abi::startup::{ARGUMENTS, DESCRIPTORS, DIRECTORY, HANDLES, KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
-
+///
+/// One exception, and only on a thread of its own: a start that asks for
+/// build-code (abi::init::CARRY_CODE, k261-cargo-2's second review) on
+/// carried.build-code's channel (`on_carried`) is checked by init itself
+/// - the trusted keys and /bin/signed read, the program hashed, imaged
+/// asked to prepare it (`carried_code`) - so it is served on a thread
+/// (`carrying`, at most CARRY_THREADS_MAX at once), and init's loop goes
+/// on supervising meanwhile. Never on the loop (the third review): with
+/// every thread taken, no thread to be had, or `carrying` None (a
+/// shutdown's grace), it is refused busy (abi::init::BUSY), its handles
+/// handed back. Asked on "init", which every program that starts
+/// programs holds, CARRY_CODE is ignored: the start is served here as
+/// any other, and does no more work than any other
+/// (`imaged_decide::carry_serving`).
+fn serve_request(launcher: Handle, requests: Handle, carry: Carry, on_carried: bool, carrying: Option<&mut Vec<taaj::thread::JoinHandle>>) {
+    use imaged_decide::{carry_serving, Serving};
     // Room for any message and any number of handles: a request that
     // did not fit would stay at the head of the queue forever.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else { return };
+    let shutting_down = carrying.is_none();
+    let mut threads = carrying;
+    if let Some(threads) = threads.as_deref_mut() {
+        // Those done let go of first: each holds its stack until joined.
+        let mut at = 0;
+        while at < threads.len() {
+            if threads[at].is_finished() {
+                threads.swap_remove(at).join();
+            } else {
+                at += 1;
+            }
+        }
+    }
+    let run = abi::init::Run::decode(&message[..n]);
+    let asks = run.as_ref().is_some_and(|run| run.carries_code());
+    let free = threads.as_deref().is_some_and(|threads| threads.len() < CARRY_THREADS_MAX);
+    match carry_serving(asks, on_carried, free, shutting_down) {
+        Serving::Here => start_program(launcher, requests, &message[..n], &handles[..count], carry, on_carried),
+        Serving::Thread => {
+            let (asked, given) = (message[..n].to_vec(), handles[..count].to_vec());
+            // Not started: the closure is dropped, its copies with it -
+            // the handles are numbers there, still held: refused busy.
+            match taaj::thread::spawn_with(CARRY_STACK, move || start_program(launcher, requests, &asked, &given, carry, on_carried)) {
+                Ok(thread) => {
+                    if let Some(threads) = threads {
+                        threads.push(thread);
+                    }
+                }
+                Err(_) => refuse_busy(run.as_ref().is_some_and(|run| run.replies_apart()), &handles[..count]),
+            }
+        }
+        Serving::Busy => refuse_busy(run.as_ref().is_some_and(|run| run.replies_apart()), &handles[..count]),
+    }
+}
+
+/// A start asking for build-code that init cannot check now
+/// (`serve_request`): abi::init::BUSY on the asker's reply channel (the
+/// last handle, `replies_apart`), with every other handle back, in order
+/// - the asker may ask again with them. Without a reply channel the
+/// request is not one init takes (`carried_request_ok`): its handles
+/// closed, nothing answered.
+fn refuse_busy(replies_apart: bool, handles: &[Handle]) {
+    match handles.split_last() {
+        Some((&reply, given)) if replies_apart => {
+            if taaj::send(reply, abi::init::BUSY, given).is_err() {
+                for &handle in given {
+                    let _ = taaj::close(handle);
+                }
+            }
+            let _ = taaj::close(reply);
+        }
+        // Nothing written on the carry channel, which every holder of
+        // carried.build-code shares (the fourth review): its handles let
+        // go of, and that is all.
+        _ => {
+            for &handle in handles {
+                let _ = taaj::close(handle);
+            }
+        }
+    }
+}
+
+/// The most starts asking for build-code served at once on threads of
+/// their own (`serve_request`): cargo starts rustc once per job.
+const CARRY_THREADS_MAX: usize = 8;
+/// Each one's stack: the trusted keys read, imaged's Prepare (4 KiB
+/// of path), a few reasons.
+const CARRY_STACK: usize = 256 * 1024;
+
+/// One request from `serve_request`: `message`, with `handles`.
+fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[Handle], carry: Carry, on_carried: bool) {
+    use abi::init::{Run, BUILT_IN, IMAGE};
+    use abi::startup::{ARGUMENTS, CODE, DESCRIPTORS, DIRECTORY, HANDLES, KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
+    let (n, count) = (message.len(), handles.len());
     let close = |handles: &[Handle]| {
         for &handle in handles {
             let _ = taaj::close(handle);
@@ -3657,11 +5337,22 @@ fn serve_request(launcher: Handle, requests: Handle) {
     // TAAJ_SPAWN_TIMES=1, init says how long its part of the start took
     // (the log, after the reply: the asker is not kept waiting for it).
     let started_at = taaj::monotonic_ns();
+    // build-code asked for, on carried.build-code's channel: asked on
+    // "init", CARRY_CODE is ignored (`serve_request`) - taken off below,
+    // the start as any other.
+    let carries = |run: &Run| run.carries_code() && on_carried;
     let run = Run::decode(&message[..n]).filter(|run| {
         let flags = u64::from(run.flags);
         // GROUP: a group of processes to start it in (K100), its handle
         // after the descriptors'.
-        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN | abi::startup::GROUP | u64::from(abi::init::SHELL)) == 0
+        // ERROR_ELSEWHERE (j82-shell-1): no handle, passed on as SCREEN is.
+        let asked = u64::from(abi::init::SHELL | abi::init::CARRY_CODE);
+        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN | abi::startup::GROUP | abi::startup::ERROR_ELSEWHERE | asked) == 0
+            // build-code is asked for a program's file, started - never
+            // a built-in one, nor an exec (k261-cargo-2) - never started
+            // stopped, and with a reply channel of the asker's own (the
+            // third review).
+            && (!carries(run) || imaged_decide::carried_request_ok(run.what() == IMAGE, run.is_exec(), run.stopped(), run.replies_apart()))
             && count
                 == usize::from(run.what() == IMAGE)
                     + (flags & HANDLES).count_ones() as usize
@@ -3734,6 +5425,23 @@ fn serve_request(launcher: Handle, requests: Handle) {
         reply(b"error: no such program, on the disk or built in", &[]);
         return;
     }
+    // build-code asked for (k261-cargo-2): `image` is then the program's
+    // sealed file, which init checks, has imaged prepare, and starts -
+    // with build-code (`code`) if init's four checks hold.
+    let (image, code) = match (carries(&run), image) {
+        (true, Some(file)) => match carried_code(&run, file, carry, on_carried) {
+            Ok((image, code)) => (Some(image), code),
+            Err(why) => {
+                close(passed);
+                if let Some(group) = asked_group {
+                    close(&[group]);
+                }
+                reply(why.as_bytes(), &[]);
+                return;
+            }
+        },
+        (_, image) => (image, None),
+    };
 
     // The arguments, waiting in a channel of their own - and the
     // directory the program starts in, in another. The root, which
@@ -3758,6 +5466,16 @@ fn serve_request(launcher: Handle, requests: Handle) {
         // Then, if the asker gave one, the environment (abi::init::
         // ENVIRONMENT): a third message.
         let (arguments, environment) = run.parts();
+        // Given build-code, rustc is not given RUSTC_BOOTSTRAP (the third
+        // review: it would let a release rustc take -Z options).
+        let kept: Vec<u8>;
+        let environment = match code {
+            Some(_) => {
+                kept = environment.split(|&byte| byte == 0).filter(|entry| !entry.is_empty() && imaged_decide::environment_kept(entry)).flat_map(|entry| entry.iter().copied().chain([0])).collect();
+                &kept[..]
+            }
+            None => environment,
+        };
         let sent = taaj::send(tx, arguments, &[])
             .and_then(|()| taaj::send(tx, &program[..length], &[]))
             .and_then(|()| if environment.is_empty() { Ok(()) } else { taaj::send(tx, environment, &[]) });
@@ -3775,7 +5493,10 @@ fn serve_request(launcher: Handle, requests: Handle) {
                     close(&[*rx]);
                 }
             }
-            close(&handles[..count]);
+            // What came (the image perhaps imaged's now, not the file
+            // that came: `carried_code`), and build-code's copy.
+            close(passed);
+            close(image.iter().chain(&asked_group).chain(&code).copied().collect::<Vec<_>>().as_slice());
             let error = arguments.err().or(directory.err()).unwrap_or(Error::InvalidArgument);
             let mut text = Buffer::<64>::new();
             let _ = write!(text, "error: {error:?}");
@@ -3788,12 +5509,12 @@ fn serve_request(launcher: Handle, requests: Handle) {
     // arguments, services, directory, stdin, stderr, descriptors. What
     // the shell passed is cut down to the one thing it is for: an output
     // to send on, an input to receive from.
-    let mut given = [(0u64, 0u32); 8];
+    let mut given = [(0u64, 0u32); 9];
     let mut length = 0;
     // Without GROUP: it is set again below with the group handed over,
     // the asker's or one of init's choosing - never a bit without its
     // handle. Nor SHELL, which is for the log line below only.
-    let mut flags = u64::from(run.flags) & !(abi::startup::GROUP | u64::from(abi::init::SHELL));
+    let mut flags = u64::from(run.flags) & !(abi::startup::GROUP | u64::from(abi::init::SHELL | abi::init::CARRY_CODE));
     if run.has_descriptors() {
         flags |= DESCRIPTORS;
     }
@@ -3813,7 +5534,7 @@ fn serve_request(launcher: Handle, requests: Handle) {
             DIRECTORY => directory.map(|rx| (rx, RECEIVE)),
             // An input that is the keyboard is also sent on: the
             // program asks for each line (abi::stream::WANT).
-            STDIN if flags & flag != 0 && flags & KEYBOARD != 0 => passed.next().map(|handle| (handle, RECEIVE | SEND)),
+            STDIN if flags & flag != 0 && flags & KEYBOARD != 0 => passed.next().map(|handle| (handle, RECEIVE | SEND | DELEGABLE)),
             // Any other input may be handed on, as the outputs are: a
             // program reading a pipe or a file can give it to one it
             // starts (spawn.rs in libc).
@@ -3830,9 +5551,17 @@ fn serve_request(launcher: Handle, requests: Handle) {
             flags |= flag;
         }
     }
+    // build-code (k261-cargo-2), after the descriptors' in the flags'
+    // order: to send on alone - no DUPLICATE, no TRANSFER, so the program
+    // can hand it to nobody.
+    if let Some(code) = code {
+        given[length] = (code, SEND);
+        length += 1;
+        flags |= CODE;
+    }
     // Its group (K100): the asker's, or one of its own among the
     // sessions' - a program asked for is a session's, not a service.
-    if let Some(group) = asked_group.or_else(|| group_for(run.name, true)) {
+    if let Some(group) = asked_group.or_else(|| if run.is_exec() { None } else { group_for(run.name, true) }) {
         given[length] = (group, DUPLICATE | TRANSFER);
         length += 1;
         flags |= abi::startup::GROUP;
@@ -3861,6 +5590,31 @@ fn serve_request(launcher: Handle, requests: Handle) {
             // kernel's log costs 0.1-3 ms here (the serial port's
             // interrupt, filled byte by byte, often on this CPU), which
             // the asker waited for when the line came first.
+            // Given build-code, the asker gets a handle to wait for it
+            // and end it, nothing more (the third review): no DEBUG, no
+            // DUPLICATE (TRANSFER kept: without it the handle cannot be
+            // sent, and handed on it can still only wait and end). Not
+            // made: it is ended - it was
+            // started with build-code, for an asker who could debug it.
+            let process = match code {
+                Some(_) => match taaj::duplicate(process, abi::init::CODE_PROCESS_RIGHTS) {
+                    Ok(reduced) => {
+                        close(&[process]);
+                        Some(reduced)
+                    }
+                    Err(_) => {
+                        let _ = taaj::kill(process);
+                        close(&[process]);
+                        None
+                    }
+                },
+                None => Some(process),
+            };
+            let Some(process) = process else {
+                reply(b"error: the started program's handle could not be cut down: ended", &[]);
+                println!("[init] ended {} for {}: its handle could not be cut down", imaged_decide::Escaped(run.name.as_bytes()), if run.for_shell() { "the shell" } else { "a program" });
+                return;
+            };
             // Not sent (the asker gone): closed here, not kept - a program
             // started stopped then goes on, as its debugger let go of it.
             if taaj::send(to, b"ok", &[process]).is_err() {
@@ -3870,7 +5624,7 @@ fn serve_request(launcher: Handle, requests: Handle) {
             let what = if ticket.0.is_some() { "prepared an exec of" } else { "started" };
             println!(
                 "[init] {what} {} for {asker}{}{}",
-                run.name,
+                imaged_decide::Escaped(run.name.as_bytes()),
                 if image.is_some() { ", from a file" } else { "" },
                 if run.stopped() { ", stopped at its entry" } else { "" }
             );
@@ -3899,8 +5653,185 @@ fn serve_request(launcher: Handle, requests: Handle) {
                 error => write!(text, "error: {error:?}"),
             };
             reply(text.as_bytes(), &[]);
+            // Said here too, after the reply (init-giveup-1): a start
+            // the kernel refused reached the asker only as an error code
+            // - libc's EIO for spawn-stdin-1's stdin opened read-write,
+            // with nothing in the log to say what was refused, or why.
+            let asker = if run.for_shell() { "the shell" } else { "a program" };
+            println!("[init] did not start {} for {asker}: {error:?}", imaged_decide::Escaped(run.name.as_bytes()));
         }
     }
+}
+
+/// What init needs to hand build-code (k261-cargo-2, the second review's
+/// design): its channels to the file service (the trusted keys and
+/// /bin/signed, read from the root), to imaged (to prepare the program
+/// it checked), and to build-code itself, which init holds and nobody
+/// else does - handed as a startup handle (abi::startup::CODE), never put
+/// in a namespace.
+#[derive(Clone, Copy)]
+struct Carry {
+    files: Handle,
+    imaged: Handle,
+    code: Handle,
+}
+
+/// How long the keys and /bin/signed are waited for: a file service that
+/// does not answer signs nothing.
+const TRUST_PATIENCE: u64 = 5 * TICKS_PER_SECOND;
+
+/// A start that asked for build-code (abi::init::CARRY_CODE): `file` is
+/// the program's sealed file (never an image, which init could not check
+/// against /bin/signed). init's four checks (`imaged_decide::code_refusal`)
+/// all run here, on this very object:
+///   - `on_carried`: asked on `carried.build-code`'s channel;
+///   - CARRY_CODE set (it is, or this is not called - checked again);
+///   - the signature: /bin/rustc's entry in /bin/signed, by the keys
+///     trusted at the root, against the object's bytes - the path is
+///     CARRIED_TO's, never the one the asker names; the size the file's,
+///     asked again, so a file changed since it was read is not signed.
+///     `Trust::check` seals the object first: what is read after is what
+///     was hashed;
+///   - dynamic: read from the sealed object.
+/// Then imaged is asked to prepare that object, and its image is what
+/// starts (`file` itself for a static program). If a check fails, the
+/// program starts all the same, without build-code; the log says which.
+/// Ok: the image to start, and build-code's copy (SEND | TRANSFER, init's
+/// to pass on) if handed. Err: the reply, the start refused (imaged
+/// refused the program) - `file` let go of either way it is not started.
+fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bool) -> Result<(Handle, Option<Handle>), alloc::string::String> {
+    use imaged_decide::{code_arguments_refusal, code_refusal, decide, dynamic, object_fits, Answer, Ask, Escaped, Start, CARRIED_TO, CODE_NAME, PATIENCE_TICKS, REASON_MAX};
+    let program = CARRIED_TO.iter().find(|&&(what, _)| what == CODE_NAME).map_or("", |&(_, to)| to);
+    let asked = run.carries_code();
+    // Started as the path whose signature is checked (the fourth
+    // review): rustc takes its standard library from beside itself - a
+    // second line only, as the arguments' check: the asker chooses the
+    // namespace those paths mean something in (the fifth review).
+    let named = imaged_decide::started_as(run.file, program);
+    let files = taaj::files::Files::with_patience(carry.files, TRUST_PATIENCE);
+    // The file's size, as /bin/signed lists it: hashed only when the
+    // cheap checks hold (rustc is some 160 MB).
+    let size = if on_carried && asked { files.size(&alloc::format!("/{program}")).ok() } else { None };
+    let Ok(have) = taaj::memory_size(file) else {
+        let _ = taaj::close(file);
+        return Err(alloc::format!("error: {} cannot be read", run.name));
+    };
+    // No larger than the file, to its page (the third review): what is
+    // past the bytes hashed is only the last page's rest - zero, checked
+    // below once sealed. (Not knowing the size, the signature fails.)
+    let fits = size.is_none_or(|size| object_fits(have, size, taaj::page_size()));
+    let signed = fits && size.is_some_and(|size| matches!(taaj::signed::Trust::load(&files, "/").check(program, file, size), taaj::signed::Answer::Signed));
+    let length = if fits { have } else { size.map_or(have, |size| size.min(have)) };
+    let Ok(address) = taaj::memory_map(file, false) else {
+        let _ = taaj::close(file);
+        return Err(alloc::format!("error: {} cannot be read", run.name));
+    };
+    // SAFETY: a read-only mapping of `length` bytes at most of the
+    // object's, unmapped below after its last use.
+    let bytes = unsafe { core::slice::from_raw_parts(address, length as usize) };
+    let fits = fits && size.is_none_or(|size| bytes.get(size as usize..).is_some_and(|rest| rest.iter().all(|&byte| byte == 0)));
+    let linked = dynamic(bytes);
+    let refusal = code_refusal(on_carried, asked, named, fits, signed, linked, code_arguments_refusal(abi::arguments::decode(run.parts().0)));
+    // imaged asked on init's own channel to it, for this object.
+    struct Imaged {
+        file: Handle,
+        imaged: Handle,
+    }
+    impl Ask for Imaged {
+        type Handle = Handle;
+        fn ask<'a>(&mut self, request: &[u8], reason: &'a mut [u8; REASON_MAX]) -> Answer<'a, Handle> {
+            let (Ok(file), Ok((ours, theirs))) = (taaj::duplicate(self.file, READ | TRANSFER), taaj::channel_create()) else {
+                return Answer::None;
+            };
+            if taaj::send(self.imaged, request, &[file, theirs]).is_err() {
+                for handle in [file, theirs, ours] {
+                    let _ = taaj::close(handle);
+                }
+                return Answer::None;
+            }
+            let mut message = [0u8; 4 + REASON_MAX];
+            let mut handles = [0 as Handle; 1];
+            // Its patience from the last word, within ten minutes of the ask:
+            // WORKING (loader-safe-1) says imaged has got on with this
+            // request, the answer still to come.
+            let mut waiting = imaged_decide::Waiting::new(taaj::ticks());
+            let got = loop {
+                let got = match taaj::object_wait_until(&[ours], waiting.until(taaj::ticks(), PATIENCE_TICKS)) {
+                    Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles),
+                    _ => Err(Error::TimedOut),
+                };
+                match got {
+                    Ok((n, count)) if waiting.working(&message[..n], count, taaj::ticks()) => continue,
+                    got => break got,
+                }
+            };
+            let _ = taaj::close(ours);
+            let (n, count) = match got {
+                Ok(got) => got,
+                Err(Error::PeerClosed) => return Answer::Gone,
+                Err(_) => return Answer::None,
+            };
+            let image = (count > 0).then_some(handles[0]);
+            match imaged_decide::prepared(&message[..n]) {
+                Some((status, text)) => {
+                    reason[..text.len()].copy_from_slice(text.as_bytes());
+                    Answer::Given { status, reason: core::str::from_utf8(&reason[..text.len()]).unwrap_or(""), image }
+                }
+                None => {
+                    if let Some(image) = image {
+                        let _ = taaj::close(image);
+                    }
+                    Answer::None
+                }
+            }
+        }
+        fn close(&mut self, handle: Handle) {
+            let _ = taaj::close(handle);
+        }
+    }
+    let path = run.file.trim_start_matches('/');
+    let mut reason = [0u8; REASON_MAX];
+    let start = decide(&mut Imaged { file, imaged: carry.imaged }, bytes, path, &mut reason);
+    let _ = taaj::memory_unmap(address);
+    let image = match start {
+        Start::File => file,
+        Start::Image(image) => {
+            let _ = taaj::close(file);
+            image
+        }
+        Start::Refused(why) => {
+            let _ = taaj::close(file);
+            return Err(alloc::format!("error: imaged refused {}: {why}", run.name));
+        }
+    };
+    let code = match refusal {
+        None => match taaj::duplicate(carry.code, SEND | TRANSFER) {
+            Ok(code) => {
+                // An argument file (cargo's, when the arguments do not
+                // fit a request) is not read (the fifth review): said,
+                // its path escaped, once imaged prepared the object - the
+                // first ARGFILES_SAID, then a count (the sixth review).
+                let unread = imaged_decide::UnreadFiles::of(abi::arguments::decode(run.parts().0));
+                for path in unread.said() {
+                    println!("[init] {}: argument file {} not read; the stable channel guards it", Escaped(run.name.as_bytes()), Escaped(path));
+                }
+                if unread.more() > 0 {
+                    println!("[init] {}: and {} more argument files not read", Escaped(run.name.as_bytes()), unread.more());
+                }
+                println!("[init] build-code handed to {}: asked on carried.build-code's channel, /{program} as /bin/signed lists it, linked against shared libraries", Escaped(run.name.as_bytes()));
+                Some(code)
+            }
+            Err(error) => {
+                println!("[init] build-code not handed to {}: no copy of it ({error:?})", Escaped(run.name.as_bytes()));
+                None
+            }
+        },
+        Some(why) => {
+            println!("[init] build-code not handed to {}: {why}", Escaped(run.name.as_bytes()));
+            None
+        }
+    };
+    Ok((image, code))
 }
 
 /// Switches the machine off, or resets it (abi::power::OFF, RESET):
@@ -3911,10 +5842,10 @@ fn serve_request(launcher: Handle, requests: Handle) {
 ///
 /// The order: first whoever could ask for more work - the shell (and,
 /// with it, nobody types any more), the input drivers, the network.
-/// Then the file service, but only once it has answered a request: it
-/// serves one at a time, and answering means it is between two, with
-/// every change it has answered for on the disk (fs.rs: each request
-/// is one copy-on-write commit). Even if a program it was not told to
+/// Then the file service, but only once it has answered a sync: it
+/// serves one group at a time, and answering a sync means every change
+/// it has answered for is on the disk (write-batch-1: plain writes are
+/// held for a commit of their own; a sync commits them first). Even if a program it was not told to
 /// stop slips a request in after that, TaajFS's commits are whole or
 /// not at all. Then the disk driver, with nothing left to do; then the
 /// rest. `power` last: it is the one that does the switching.
@@ -3923,7 +5854,21 @@ fn serve_request(launcher: Handle, requests: Handle) {
 /// - a file gone, the network gone - instead of waiting for a service
 /// that will not come. (One stopped when asked keeps it: it may be
 /// started again, and take it all back.)
-fn let_go_of_hold(keeper: &Keeper, service: &str) {
+/// What is still in its hold's queue is read and dropped first (its
+/// handles closed): its process has ended, so nothing more comes, and a
+/// KEEP served after this would be kept for ever (keeper-leak-1's second
+/// review). The LIST then comes after every KEEP init forwarded.
+fn let_go_of_hold(keeper: &Keeper, service: &str, hold: Option<Handle>) {
+    if let Some(hold) = hold {
+        let mut message = [0u8; 2 + abi::keeper::NAME_MAX + abi::keeper::DATA_MAX];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        while matches!(taaj::poll(&[hold]), Ok(Some(_))) {
+            let Ok((_, count)) = taaj::receive(hold, &mut message, &mut handles) else { break };
+            for &handle in &handles[..count] {
+                let _ = taaj::close(handle);
+            }
+        }
+    }
     for held in keeper.list(&alloc::format!("held.{service}.")) {
         keeper.forget(&held);
     }
@@ -3959,24 +5904,38 @@ fn serve_hold(keeper: &Keeper, service: &str, hold: Handle) -> bool {
         }
         Some(abi::keeper::TAKE) => {
             close(&handles[..count]);
-            match keeper.take(&kept) {
-                Some((data, handles)) => {
+            match keeper.take_answered(&kept) {
+                Ok(Some((data, handles))) => {
                     let mut reply = alloc::vec![abi::keeper::OK];
                     reply.extend_from_slice(&data);
                     if taaj::send(hold, &reply, &handles).is_err() {
                         close(&handles);
                     }
                 }
-                None => {
+                Ok(None) => {
                     let _ = taaj::send(hold, &[abi::keeper::NONE], &[]);
+                }
+                // keeper did not answer: FAILED - not NONE, which the
+                // service would take for "nothing kept" (j115-rest-1), and
+                // not silence, which a service pairing each answer with
+                // its oldest request (the registry) would mis-pair.
+                Err(()) => {
+                    let _ = taaj::send(hold, &[abi::keeper::FAILED], &[]);
                 }
             }
         }
         Some(abi::keeper::LIST) => {
             close(&handles[..count]);
             let prefix = alloc::format!("held.{service}.");
+            // keeper did not answer: FAILED, as for a TAKE - not OK, so
+            // the service does not take it for "no names"
+            // (`Hold::list_answered`, j115-rest-1).
+            let Ok(names) = keeper.list_answered(&kept) else {
+                let _ = taaj::send(hold, &[abi::keeper::FAILED], &[]);
+                return true;
+            };
             let mut reply = alloc::vec![abi::keeper::OK];
-            for full in keeper.list(&kept) {
+            for full in names {
                 if let Some(short) = full.strip_prefix(&prefix) {
                     reply.extend_from_slice(short.as_bytes());
                     reply.push(b'\n');
@@ -4011,6 +5970,7 @@ fn state(service: &Service) -> &'static str {
         Service { absent: true, .. } => "absent",
         Service { stopped: true, .. } => "stopped",
         Service { given_up: true, .. } => "given-up",
+        Service { again_at: Some(_), paused: true, .. } => "restarting",
         Service { again_at: Some(_), .. } => "waiting-for-memory",
         _ => "running",
     }
@@ -4032,20 +5992,235 @@ fn describe(service: &Service, out: &mut alloc::string::String) {
     if service.watch.is_some() && !service.given_up {
         out.push_str(", watched");
     }
+    // Only a `start when-asked` service is kept on or off at boot
+    // (sshd-boot-1); every other starts at each boot anyway.
+    if service.file.when_asked {
+        out.push_str(match service.kept_on {
+            Some(true) => ", on at boot",
+            Some(false) => ", off at boot",
+            None => ", at boot: not known yet (/etc/init/enabled not read)",
+        });
+    }
     out.push('\n');
+}
+
+/// How long each of the file service's answers is waited for while
+/// /etc/init/enabled is changed (sshd-boot-1). init's loop stands still
+/// meanwhile - as it does for a service's stop - so a file service that
+/// does not answer costs a few seconds and a refusal, never a hang.
+const KEEP_PATIENCE: u64 = 2 * TICKS_PER_SECOND;
+
+/// /etc/init/enabled with `name` turned on or off (sshd-boot-1): read,
+/// changed (servicefile::enabled::with keeps every other line), written
+/// to a new file and renamed over the old - whole or not at all, as
+/// settingsd's settings. Why it could not be, if it could not.
+fn keep_enabled(files: Handle, name: &str, on: bool) -> Result<(), alloc::string::String> {
+    use servicefile::enabled::{with, DIRECTORY, FILE, NEW_FILE, SIZE_MAX};
+    use taaj::files::{FileError, Files, Status};
+    let files = Files::with_patience(files, KEEP_PATIENCE);
+    let mut text = Vec::new();
+    let mut long = false;
+    let read = files.read(FILE, |piece| {
+        if text.len() + piece.len() > SIZE_MAX {
+            long = true;
+        } else {
+            text.extend_from_slice(piece);
+        }
+    });
+    match read {
+        Ok(_) if long => return Err(alloc::format!("/{FILE} is longer than {SIZE_MAX} bytes: not changed")),
+        Ok(_) | Err(FileError::Refused(Status::NotFound)) => {}
+        Err(error) => return Err(alloc::format!("/{FILE} could not be read: {}", error.describe())),
+    }
+    let text = core::str::from_utf8(&text).map_err(|_| alloc::format!("/{FILE} is not text: not changed"))?;
+    let new = with(text, name, on).ok_or_else(|| alloc::format!("{name} is not a name /{FILE} can hold"))?;
+    // /etc is there on any disk made by the tools; etc/init perhaps not.
+    let _ = files.make_directory("etc");
+    let _ = files.make_directory(DIRECTORY);
+    match files.write(NEW_FILE, new.as_bytes()) {
+        Ok(written) if written == new.len() as u64 => {}
+        Ok(_) => {
+            let _ = files.remove(NEW_FILE);
+            return Err(alloc::format!("/{NEW_FILE} was not written whole"));
+        }
+        Err(error) => {
+            let _ = files.remove(NEW_FILE);
+            return Err(alloc::format!("/{NEW_FILE} could not be written: {}", error.describe()));
+        }
+    }
+    files.rename(NEW_FILE, FILE).map_err(|error| {
+        let _ = files.remove(NEW_FILE);
+        alloc::format!("/{FILE} could not be replaced: {}", error.describe())
+    })
+}
+
+/// What /etc/init/enabled's reader says, first byte (sshd-boot-1).
+const ENABLED_READ: u8 = 0;
+const ENABLED_NONE: u8 = 1;
+const ENABLED_NOT_READ: u8 = 2;
+/// How many times in a row the reader tries again after the file
+/// service ended under its request (started again by init), a second
+/// apart, before it gives up.
+const ENABLED_TRIES: u32 = 60;
+// The reader's one message holds the whole file.
+const _: () = assert!(1 + servicefile::enabled::SIZE_MAX <= abi::MESSAGE_MAX as usize);
+
+/// Starts /etc/init/enabled's reader (sshd-boot-1): a thread that asks
+/// the file service, waits as long as it takes for the answer, and
+/// sends what it found on the channel returned - one message, then it
+/// ends. None if no thread could be started: then no service is kept
+/// on at this boot, and that is said.
+fn read_enabled(files: Handle) -> Option<(Handle, taaj::thread::JoinHandle)> {
+    let Ok((tell, told)) = taaj::channel_create() else {
+        println!("[init] /etc/init/enabled not read: no channel - no when-asked service started at boot");
+        return None;
+    };
+    // 256 KiB, as fs's own threads (m5-boot-1, bug 13): a file request
+    // keeps the request and its answer on the stack, 16 KiB each, under
+    // the reader's own frames - 64 KiB left too little, and one more
+    // buffer on that path (the in-place probe) ran this thread past its
+    // stack's end, init killed by a page fault at every boot. Since
+    // files-heap-1 (K295) those buffers are on the heap
+    // (taaj::message_buffer); the 256 KiB stays until a full test has
+    // shown less is enough.
+    match taaj::thread::spawn_with(256 * 1024, move || {
+        let said = enabled_text(files);
+        let _ = taaj::send(tell, &said, &[]);
+        let _ = taaj::close(tell);
+    }) {
+        Ok(thread) => Some((told, thread)),
+        Err(error) => {
+            let _ = taaj::close(tell);
+            let _ = taaj::close(told);
+            println!("[init] /etc/init/enabled not read: no thread ({error:?}) - no when-asked service started at boot");
+            None
+        }
+    }
+}
+
+/// The reader's work (sshd-boot-1): ENABLED_READ and the file's text,
+/// ENABLED_NONE if there is no file, or ENABLED_NOT_READ and why.
+///
+/// One request at a time, waited for without end: the file service
+/// answers once it has mounted the disk, and a request given up on
+/// would stay in its queue. While the disk is locked (an encrypted
+/// system disk, K109: every request answered Locked until a log-in
+/// opens it) it asks again each second for two minutes, then every
+/// five - a machine may wait for its first log-in for hours.
+fn enabled_text(files: Handle) -> Vec<u8> {
+    use servicefile::enabled::{FILE, SIZE_MAX};
+    use taaj::files::{FileError, Files, Status};
+    let files = Files::with_patience(files, u64::MAX);
+    let (mut locked, mut lost) = (0u32, 0u32);
+    loop {
+        let mut text = alloc::vec![ENABLED_READ];
+        let mut long = false;
+        let read = files.read(FILE, |piece| {
+            if text.len() + piece.len() > 1 + SIZE_MAX {
+                long = true;
+            } else {
+                text.extend_from_slice(piece);
+            }
+        });
+        let why = match read {
+            Ok(_) if long => alloc::format!("longer than {SIZE_MAX} bytes"),
+            Ok(_) => return text,
+            Err(FileError::Refused(Status::NotFound)) => return alloc::vec![ENABLED_NONE],
+            Err(FileError::Refused(Status::Locked)) => {
+                locked += 1;
+                taaj::sleep(if locked <= 120 { TICKS_PER_SECOND } else { 5 * TICKS_PER_SECOND });
+                continue;
+            }
+            Err(FileError::Unreachable(_)) if lost < ENABLED_TRIES => {
+                lost += 1;
+                taaj::sleep(TICKS_PER_SECOND);
+                continue;
+            }
+            Err(error) => alloc::string::String::from(error.describe()),
+        };
+        let mut said = alloc::vec![ENABLED_NOT_READ];
+        said.extend_from_slice(why.as_bytes());
+        return said;
+    }
+}
+
+/// /etc/init/enabled's answer, acted on (sshd-boot-1): each `start
+/// when-asked` service learns whether it is kept on, and one kept on is
+/// started - unless it runs already (adopted by an init started again,
+/// or started when asked), or an administrator started or stopped it
+/// before the file was read: what they asked then stands. Every other
+/// name the file may list changes nothing (it is read untrusted).
+fn start_kept_on(services: &mut [Service], said: &[u8], launch: &dyn Fn(&Service) -> Result<Handle, Error>) {
+    use servicefile::enabled::{lists, summary};
+    let text = match said.split_first() {
+        Some((&ENABLED_READ, text)) => core::str::from_utf8(text).ok(),
+        Some((&ENABLED_NONE, _)) => Some(""),
+        Some((&ENABLED_NOT_READ, why)) => {
+            println!("[init] /etc/init/enabled not read: {} - no when-asked service started at boot", core::str::from_utf8(why).unwrap_or("?"));
+            return;
+        }
+        _ => {
+            println!("[init] /etc/init/enabled not read: its reader said nothing - no when-asked service started at boot");
+            return;
+        }
+    };
+    let Some(text) = text else {
+        println!("[init] /etc/init/enabled is not text - no when-asked service started at boot");
+        return;
+    };
+    println!("[init] kept on at boot (/etc/init/enabled): {}", summary(text));
+    for service in services.iter_mut().filter(|s| s.file.when_asked && s.kept_on.is_none()) {
+        let on = lists(text, service.file.name);
+        service.kept_on = Some(on);
+        // Never started in this init's life (started_at 0), and not
+        // running: neither adopted, nor started and stopped when asked.
+        if on && !service.absent && service.stopped && service.process == 0 && service.started_at == 0 {
+            if let Err(error) = start_asked(service, launch, "kept on at boot") {
+                println!("[init] could not start {}: {error:?}", service.name);
+            }
+        }
+    }
+}
+
+/// Starts a service init was asked to start - `service start`, `service
+/// enable`, or kept on at boot (sshd-boot-1) - with its restarts and
+/// quick ends forgotten, watched from now. `why` goes in the log and the
+/// audit record: "when asked", "kept on at boot".
+fn start_asked(service: &mut Service, launch: &dyn Fn(&Service) -> Result<Handle, Error>, why: &str) -> Result<(), Error> {
+    let process = launch(service)?;
+    service.process = process;
+    service.started_at = taaj::ticks();
+    service.starts.quick_ends = 0;
+    service.given_up = false;
+    service.stopped = false;
+    service.restart_count = 0;
+    if let Some(watch) = service.watch.as_mut() {
+        watch.restarted(taaj::ticks());
+    }
+    println!("[init] started {}, {why}", service.name);
+    audit(&alloc::format!("init: started {}, {why}", service.name));
+    Ok(())
 }
 
 /// Stops a running service: ended, its handle closed. Whether it ended
 /// within 2 s of SIGKILL, if it came to that.
 fn stop_service(service: &mut Service) -> bool {
+    // Stopped after a long run (a resume stops the drivers so): it works
+    // here (init-giveup-1).
+    if service.process != 0 {
+        service.starts.stopped(taaj::ticks().saturating_sub(service.started_at));
+    }
     // Between two processes, for want of memory: nothing to end.
     if service.again_at.take().is_some() {
+        service.paused = false;
         service.given_up = true;
+        seal_for(service);
         return true;
     }
     let ended = end_gently(service.process, service.name, service.file.stop_grace * TICKS_PER_SECOND, None);
     let _ = taaj::close(service.process);
     service.given_up = true;
+    seal_for(service);
     if ended {
         forgive(service);
     }
@@ -4058,11 +6233,20 @@ fn stop_service(service: &mut Service) -> bool {
 /// time with someone reading the same file, and that read was refused
 /// until the next boot.
 fn forgive(service: &Service) {
+    forgive_if(service, |_| true);
+}
+
+/// `forgive`, if `decide` says so of the request the record has in hand
+/// (None: none).
+fn forgive_if(service: &Service, decide: impl FnOnce(Option<u64>) -> bool) {
     let Some(base) = service.crashes.and_then(|record| taaj::memory_map(record, true).ok()) else { return };
     // SAFETY: the record is a page (`keeper.memory` made it), mapped
     // writable just now and until the unmap below; its one other user,
     // the service's process, has ended.
-    servicefile::crashes::forgive(unsafe { &mut *base.cast::<[u64; servicefile::crashes::WORDS]>() });
+    let words = unsafe { &mut *base.cast::<[u64; servicefile::crashes::WORDS]>() };
+    if decide(servicefile::crashes::in_hand(words)) {
+        servicefile::crashes::forgive(words);
+    }
     let _ = taaj::memory_unmap(base);
 }
 
@@ -4078,16 +6262,16 @@ fn forgive(service: &Service) {
 /// asked of init: with init only waiting for the shell, each waited for
 /// the other until SIGKILL, and nothing was saved (power64-test,
 /// night-b8).
-fn end_gently(process: Handle, name: &str, grace: u64, runs: Option<(Handle, Handle)>) -> bool {
+fn end_gently(process: Handle, name: &str, grace: u64, runs: Option<(Handle, Handle, Carry)>) -> bool {
     let ended = |ticks: u64| {
         let until = taaj::ticks() + ticks;
         loop {
-            let Some((launcher, requests)) = runs else {
+            let Some((launcher, requests, carry)) = runs else {
                 return matches!(taaj::object_wait_until(&[process], until), Ok(Some(_)));
             };
             // The process first: ended, nothing more is started.
             match taaj::object_wait_until(&[process, requests], until) {
-                Ok(Some(1)) if taaj::ticks() < until => serve_request(launcher, requests),
+                Ok(Some(1)) if taaj::ticks() < until => serve_request(launcher, requests, carry, false, None),
                 Ok(Some(0)) => return true,
                 _ => return false,
             }
@@ -4110,9 +6294,13 @@ fn end_gently(process: Handle, name: &str, grace: u64, runs: Option<(Handle, Han
 /// restarted. The registry and the shell cannot be stopped - everything
 /// else asks the one and runs under the other - nor what stays to the
 /// end (power).
-fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Service) -> Result<Handle, Error>, keeper: &Keeper, gpu: Option<Handle>) {
+///
+/// enable and disable (sshd-boot-1) change /etc/init/enabled through
+/// `files`, the root's: a `start when-asked` service kept on at boot or
+/// not.
+fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Service) -> Result<Handle, Error>, keeper: &Keeper, gpu: Option<Handle>, files: Handle) {
     let kept = keeper.channel.is_some();
-    use abi::init::services::{KILL, LIST, NO_SUCH, OK, REFUSED, RESTART, STALL, START, STATUS, STOP};
+    use abi::init::services::{DISABLE, ENABLE, KILL, LIST, NO_SUCH, OK, REFUSED, RESTART, STALL, START, STATUS, STOP};
     // Room for any message and any handles: one that did not fit would
     // stay at the head of the queue for ever.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
@@ -4154,8 +6342,10 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
         }
         return;
     }
-    if matches!(message.first(), Some(&(STOP | RESTART))) {
-        keeper.alive(ALIVE_LONG);
+    // enable and disable too: a write of /etc/init/enabled, and perhaps
+    // a stop, stand init still for seconds at worst.
+    if matches!(message.first(), Some(&(STOP | RESTART | ENABLE | DISABLE))) {
+        keeper.alive_once(ALIVE_LONG);
     }
     // The GPU's driver (desktop-8): not a service, but watched - "restart"
     // ends it, and init's watch starts it again on the same screen (the
@@ -4177,7 +6367,7 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
     // what uses it. (No new request in the protocol: a name no service
     // has, as "init" is above.)
     if name == RESUMED && message.first() == Some(&RESTART) && found.is_none() {
-        let restarted = restart_after_resume(services, launch, false);
+        let restarted = restart_after_resume(services, launch, false, true);
         let mut reply = alloc::vec![OK];
         reply.extend_from_slice(restarted.as_bytes());
         reply.truncate(abi::MESSAGE_MAX as usize);
@@ -4222,8 +6412,10 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
         }
         (Some(op @ (STOP | START | RESTART)), Some(at)) => {
             let service = &mut services[at];
-            // One waiting for memory is on its way: it can be stopped.
-            let running = matches!(state(service), "running" | "waiting-for-memory");
+            // One waiting for memory, or paused after quick ends
+            // (init-giveup-1), is on its way: it can be stopped - and
+            // is not started beside the one on its way.
+            let running = matches!(state(service), "running" | "waiting-for-memory" | "restarting");
             if op != START && (matches!(service.file.name, "registry" | "shell") || service.file.stays) {
                 let _ = write!(text, "{} cannot be stopped: the system runs on it", service.name);
                 REFUSED
@@ -4247,17 +6439,8 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
                     let _ = write!(text, "{} stopped", service.name);
                     OK
                 } else {
-                    match launch(service) {
-                        Ok(process) => {
-                            service.process = process;
-                            service.given_up = false;
-                            service.stopped = false;
-                            service.restart_count = 0;
-                            if let Some(watch) = service.watch.as_mut() {
-                                watch.restarted(taaj::ticks());
-                            }
-                            println!("[init] started {}, when asked", service.name);
-                            audit(&alloc::format!("init: started {}, when asked", service.name));
+                    match start_asked(service, launch, "when asked") {
+                        Ok(()) => {
                             let _ = write!(text, "{} started", service.name);
                             OK
                         }
@@ -4265,6 +6448,73 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
                             let _ = write!(text, "{} could not be started: {error:?}", service.name);
                             REFUSED
                         }
+                    }
+                }
+            }
+        }
+        (Some(ENABLE | DISABLE), None) => {
+            let _ = write!(text, "no service is called {name}");
+            NO_SUCH
+        }
+        // Kept on or off at boot (sshd-boot-1): only a `start
+        // when-asked` service - every other starts at each boot, and a
+        // service that must not run is `service stop`ped. Kept first;
+        // started or stopped now only once it is, so what runs and what
+        // the next boot does never disagree.
+        //
+        // Who can ask: whoever holds "init.services" - the programs
+        // whose manifest names it (`service`, and `hibernate`), given it
+        // by the shell in an administrator's session (or before the
+        // first user is made). No ordinary user's session
+        // has it: it is in neither the console's USER_NAMES
+        // (shell/login.rs) nor SSH's REMOTE_NAMES (logind.rs), and such
+        // a session has no /etc to write the file in either.
+        (Some(op @ (ENABLE | DISABLE)), Some(at)) => {
+            let service = &mut services[at];
+            let on = op == ENABLE;
+            let running = matches!(state(service), "running" | "waiting-for-memory" | "restarting");
+            if !service.file.when_asked {
+                let _ = write!(text, "{} starts at every boot already: enable and disable are for services whose file says `start when-asked`", service.name);
+                REFUSED
+            } else if on && service.absent {
+                let _ = write!(text, "{} is not on this machine", service.name);
+                REFUSED
+            } else if let Err(why) = keep_enabled(files, service.file.name, on) {
+                println!("[init] {} not {}: {why}", service.name, if on { "enabled" } else { "disabled" });
+                let _ = write!(text, "{} not {}: {why}", service.name, if on { "enabled" } else { "disabled" });
+                REFUSED
+            } else {
+                service.kept_on = Some(on);
+                println!("[init] {} {} at boot, when asked", service.name, if on { "on" } else { "off" });
+                audit(&alloc::format!("init: {} kept {} at boot, when asked", service.name, if on { "on" } else { "off" }));
+                let _ = write!(text, "{} {} at every boot; ", service.name, if on { "on" } else { "off" });
+                match (on, running) {
+                    (true, true) => {
+                        text.push_str("already running");
+                        OK
+                    }
+                    (true, false) => match start_asked(service, launch, "when asked") {
+                        Ok(()) => {
+                            text.push_str("started now");
+                            OK
+                        }
+                        // Kept on, all the same: the next boot tries.
+                        Err(error) => {
+                            let _ = write!(text, "it could not be started now: {error:?}");
+                            REFUSED
+                        }
+                    },
+                    (false, true) => {
+                        let ended = stop_service(service);
+                        service.stopped = true;
+                        println!("[init] stopped {}, when asked{}", service.name, if ended { "" } else { " (it did not end within 2 s)" });
+                        audit(&alloc::format!("init: stopped {}, when asked", service.name));
+                        text.push_str("stopped now");
+                        OK
+                    }
+                    (false, false) => {
+                        text.push_str("it was not running");
+                        OK
                     }
                 }
             }
@@ -4304,7 +6554,10 @@ const RESUMED: &str = "resumed";
 /// buffer or an interrupt line of its own is restarted (the PS/2
 /// keyboard's too), and what uses them. Not power: it is the one that
 /// suspended, and puts its own registers back.
-fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> Result<Handle, Error>, every_device: bool) -> alloc::string::String {
+/// `from_image`: resumed from a hibernation's image, whose memory - the
+/// file service's too - is older than the disk (write-batch-1); not
+/// after a suspend to RAM, where memory and disk went on together.
+fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> Result<Handle, Error>, every_device: bool, from_image: bool) -> alloc::string::String {
     let keep = |s: &Service| matches!(s.file.name, "registry" | "shell" | "power") || s.file.stays || state(s) != "running";
     let drives = |s: &Service| {
         s.file.grants.iter().any(|g| g.handle.ends_with(".dma") || (every_device && (g.handle.ends_with(".device") || g.handle == "interrupt")))
@@ -4324,6 +6577,17 @@ fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> R
         }
     }
     for (service, _) in services.iter_mut().zip(&chosen).rev().filter(|(_, &c)| c) {
+        // From an image, the file service ended at once, not asked
+        // (write-batch-1): asked, it commits what it holds before it ends,
+        // and its memory is the image's - the disk has moved on since,
+        // by the boot that restored and the one that made the image. It
+        // held nothing at the snapshot (a DROP_CACHE before it stops its
+        // holding for a while), and what it holds now is no one's.
+        // After a suspend to RAM it is asked, as before: what it held
+        // since the suspend's commit is committed, on the same disk.
+        if from_image && service.finish.iter().any(|&(step, _)| matches!(step, servicefile::Finish::BetweenRequests(_))) && service.process != 0 {
+            let _ = taaj::kill(service.process);
+        }
         let ended = stop_service(service);
         println!("[init] resumed: stopped {}{}", service.name, if ended { "" } else { " (it did not end within 2 s)" });
     }
@@ -4332,6 +6596,16 @@ fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> R
         match launch(service) {
             Ok(process) => {
                 service.process = process;
+                // stop_service gave it up, so that its end was not taken
+                // as a crash and restarted; running again, it is watched
+                // again (suspend-screen-1). Left given up, every service
+                // restarted here was never restarted after a crash, never
+                // stopped at the poweroff (the file service not told to
+                // finish), and not restarted at the next wake - and
+                // ask_screen_back found no bochs to ask.
+                service.given_up = false;
+                service.started_at = taaj::ticks();
+                service.starts.quick_ends = 0;
                 service.restart_count = 0;
                 if let Some(watch) = service.watch.as_mut() {
                     watch.restarted(taaj::ticks());
@@ -4349,10 +6623,40 @@ fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> R
     said
 }
 
+/// After an S3 wake (screen-after-wake-1, K158): on QEMU's standard VGA
+/// the screen is dark - the wake was a reset, which cleared bochs's
+/// registers, and SeaBIOS does not run the VGA ROM again; the bochs
+/// started again by `restart_after_resume` finds no mode and sets none.
+/// The mode the machine had is init's alone (`screen_now`), so init asks
+/// for it on the screen driver's request channel, as `mode WxH` does. The
+/// driver sets it and sends the screen back, and the screen's step
+/// (`screen_index`) starts the display and the terminal again on it,
+/// once. A virtio GPU sets its scanout again at its start: nothing to
+/// ask. No answer channel: what the driver does is in its log and in the
+/// screen's step.
+///
+/// Which driver (k217-kms-2): the one `screen_driver` names - bochs, or
+/// Intel's igfx, whose display engine a real PC's S3 leaves dark in the
+/// same way (the firmware lights the panel at boot, never at a wake):
+/// the igfx started again starts its display core, and sets the mode
+/// asked from nothing (user/src/bin/igfx.rs). Both serve "screen.mode"
+/// on the same channel.
+fn ask_screen_back(services: &[Service], screen: Option<FramebufferInfo>, driver: &str, requests: Handle) {
+    let running = |name: &str| services.iter().any(|s| s.name == name && !s.given_up && !s.absent && s.process != 0);
+    let (Some(fb), true) = (screen, matches!(driver, "bochs" | "igfx") && running(driver)) else { return };
+    let request = ::bochs::size_request(fb.width, fb.height);
+    match taaj::send(requests, request.as_bytes(), &[]) {
+        Ok(()) => println!("[init] after the wake: the screen ({}x{}) asked of {driver} again", fb.width, fb.height),
+        Err(error) => println!("[init] after the wake: {driver} could not be asked for the screen ({error:?}) - it stays dark"),
+    }
+}
+
 /// Switches off or resets (K149): every service stopped in the reverse
 /// of the order it started in - so each is stopped before what it
 /// depends on: the shell before the files, the file service before the
-/// disk's driver, the registry last. Before each is stopped, what its
+/// disk's driver, the registry last - and before that, a service whose
+/// names another uses after it (mnt, a stick's) after that one
+/// (stop-order-1, servicefile::stop). Before each is stopped, what its
 /// file says it must finish: the file service between two requests,
 /// the disk's driver told to write its cache and that the power is
 /// going (K8). Each is given 2 s to end. Then power is asked.
@@ -4363,19 +6667,24 @@ const SHUTDOWN_GRACE: u64 = 10;
 // `stop after SECONDS`, 0 to 30, `servicefile::STOP_GRACE_DEFAULT` (3) if
 // it says none - `service.file.stop_grace`.
 
-fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle, Handle)) {
+fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle, Handle, Carry)) {
     let what = if action == abi::power::OFF { "switching off" } else { "resetting" };
     // A start that came up and is shut down cleanly before pkgboot's
     // grace is over is no failed start (J102): told first, while the
     // file service still runs.
-    pkg_boot_now(CAME_UP.load(core::sync::atomic::Ordering::Relaxed));
+    let healthy = servicefile::health::healthy_after_grace(health_seen(services), ENDS_SINCE_UP.load(core::sync::atomic::Ordering::Relaxed));
+    pkg_boot_now(CAME_UP.load(core::sync::atomic::Ordering::Relaxed), healthy, runs.0);
     println!("[init] {what}: stopping the services");
     audit(&alloc::format!("init: {what}"));
     // The services' graces together are bounded (stop-1): a machine
     // switched off waits at most this long for them to save, then
     // SIGKILL for the rest.
     let deadline = taaj::ticks() + SHUTDOWN_GRACE * TICKS_PER_SECOND;
-    for service in services.iter_mut().rev() {
+    // Each before the services whose names it uses, else the last started
+    // first (stop-order-1): mnt before usbstorage, whose sticks it mounts.
+    let order = servicefile::stop::stop_order(services.len(), |a, b| uses_names_of(&services[a], &services[b]));
+    for index in order {
+        let service = &mut services[index];
         // power switches off; it is not stopped.
         if service.given_up || service.file.stays || service.again_at.is_some() {
             continue;
@@ -4390,7 +6699,11 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle,
         // Its grace, within what is left of the whole shutdown's (stop-1):
         // none once that is spent, so SIGKILL at once.
         let left = deadline.saturating_sub(taaj::ticks());
-        let ended = end_gently(service.process, service.name, (service.file.stop_grace * TICKS_PER_SECOND).min(left), Some(runs));
+        // But the file service always gets a second (write-batch-1): it
+        // holds writes answered since the sync above, and commits them at
+        // its SIGTERM - a SIGKILL would lose them.
+        let least = if service.finish.iter().any(|&(step, _)| matches!(step, servicefile::Finish::BetweenRequests(_))) { TICKS_PER_SECOND } else { 0 };
+        let ended = end_gently(service.process, service.name, (service.file.stop_grace * TICKS_PER_SECOND).min(left).max(least), Some(runs));
         let _ = taaj::close(service.process);
         service.given_up = true; // never restarted: nothing watches any more
         println!(
@@ -4414,6 +6727,21 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle,
     loop {
         taaj::sleep(60 * 100);
     }
+}
+
+/// Whether `user`'s file uses a name `server` serves (stop-order-1): one
+/// its file says it serves, or - for usbstorage - a stick's, which it has
+/// init register as the sticks come (K78). A shutdown stops `user` first.
+fn uses_names_of(user: &Service, server: &Service) -> bool {
+    let stick = |name: &str| (0..usb::disks::NAMES).any(|n| usb::disks::name(n) == name || usb::disks::look_name(n) == name);
+    // What the files tell - swap, granted handles, `uses` lines - is
+    // servicefile's (logd-stop-1: its host test orders the real files).
+    // Only one given "swap" - a service with a namespace, whose file does
+    // not say `swap no` (as the namespaces are made). Since k286-2 every
+    // such service has one, its names or "swap" alone (swapd-safe-1, a
+    // review of the M5 stack; k286-2).
+    servicefile::stop::uses_names_of(&user.file, user.names.is_some(), &server.file)
+        || (server.name == "usbstorage" && user.file.uses.iter().any(|&name| stick(name)))
 }
 
 /// Sends the disk's driver block::SHUT_DOWN and waits up to 11 s for
@@ -4440,10 +6768,18 @@ fn disk_shut_down(disk: Handle) -> &'static str {
 
 /// Asks the file service something any client may, and waits up to
 /// 4 s for its answer: true once it has answered - it is then between
-/// two requests.
+/// two requests. What it asks is a sync (write-batch-1: a STAT with
+/// STAT_SYNC): the service holds plain writes for their commit, and
+/// answers this only once all of them are on the disk - so a switch-off
+/// loses nothing answered, whatever grace is left for the SIGTERM after.
 fn between_requests(files_look: Handle) -> bool {
     let Ok((answers_tx, answers_rx)) = taaj::channel_create() else { return false };
-    let asked = taaj::send(files_look, &FILES_PING, &[answers_tx]).is_ok();
+    let mut sync = alloc::vec![0u8; fileserver::protocol::MESSAGE_MAX];
+    let room: &mut [u8; fileserver::protocol::MESSAGE_MAX] = (&mut sync[..]).try_into().expect("MESSAGE_MAX bytes");
+    let asked = match fileserver::protocol::Request::new(fileserver::protocol::STAT, "", fileserver::protocol::STAT_SYNC).encode(room) {
+        Some(n) => taaj::send(files_look, &sync[..n], &[answers_tx]).is_ok(),
+        None => taaj::send(files_look, &FILES_PING, &[answers_tx]).is_ok(),
+    };
     if !asked {
         let _ = taaj::close(answers_tx);
     }

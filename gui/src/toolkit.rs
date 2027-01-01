@@ -1,5 +1,6 @@
-//! A small toolkit: the colours, the window frame the server draws, and
-//! the things a program puts in its window - text and buttons.
+//! A small toolkit: the colours, and the things a program puts in its
+//! window - text and buttons. (The window server's own parts - frames,
+//! the panel, the menu - are drawn by `gui::look`, in these colours.)
 //!
 //! Everything draws on a `gfx::Surface` and reads a pointer's position
 //! as plain numbers, so it runs on the host like the rest of the crate.
@@ -19,9 +20,9 @@ use gfx::{Format, Rect, Surface};
 /// something is added to the stable interface, the major when anything
 /// in it is taken away or changed - an application built for one major
 /// version builds against any later minor one of it.
-pub const VERSION: (u16, u16) = (2, 0);
+pub const VERSION: (u16, u16) = (3, 2);
 
-use crate::desktop::{Window, BORDER, LEFT, TITLE_HEIGHT};
+use crate::desktop::{Window, LEFT};
 
 /// The font's size at scale 1: 5 x 8, and a column of space after each
 /// character.
@@ -61,6 +62,46 @@ pub struct Theme {
     pub button_pressed: u32,
     pub button_edge: u32,
     pub button_text: u32,
+    // The window server's own parts (ui-polish-1, `gui::look`): the
+    // frames, the panel, the menu and the desktop's icons.
+    /// The edge of the window with the keys (`border` is the others').
+    pub frame_focused: u32,
+    /// The title bars' gradients run from these at the top to
+    /// `title_focused` and `title_unfocused` at the foot.
+    pub title_focused_top: u32,
+    pub title_unfocused_top: u32,
+    /// A title on an unfocused bar (`title_text` is the focused one's).
+    pub title_text_unfocused: u32,
+    /// The minimise and maximise buttons' faces, on each bar.
+    pub title_button: u32,
+    pub title_button_unfocused: u32,
+    /// The panel: its colour, the line along its foot, its text, text
+    /// that matters less (a minimised window's title), a task button
+    /// under the pointer and the focused window's, and the text on that.
+    pub band: u32,
+    pub band_line: u32,
+    pub band_text: u32,
+    pub band_muted: u32,
+    pub band_hover: u32,
+    pub band_active: u32,
+    pub band_active_text: u32,
+    /// The start button: its face, pressed (the menu open), its text.
+    pub start: u32,
+    pub start_pressed: u32,
+    pub start_text: u32,
+    /// The menu: its colour, the line between groups, its text, the
+    /// digits and groups' names, the lit row and the text on it.
+    pub menu: u32,
+    pub menu_line: u32,
+    pub menu_text: u32,
+    pub menu_muted: u32,
+    pub menu_lit: u32,
+    pub menu_lit_text: u32,
+    /// The desktop's icons: their labels, the labels' edge, and the
+    /// chosen one's highlight.
+    pub desk_text: u32,
+    pub desk_text_shadow: u32,
+    pub desk_chosen: u32,
 }
 
 impl Theme {
@@ -80,9 +121,37 @@ impl Theme {
             panel: p(0x28, 0x30, 0x44),
             text: p(0xF0, 0xD8, 0xA0),
             button: p(0x40, 0x58, 0x80),
-            button_pressed: p(0x58, 0x78, 0xA8),
+            // Was 0x5878A8: the button's text on it 3.94:1, under WCAG's
+            // 4.5:1 (k275-theme-1's role test found it) - a shade darker,
+            // still lighter than the button.
+            button_pressed: p(0x4C, 0x6C, 0x9C),
             button_edge: p(0x90, 0xA8, 0xC8),
             button_text: p(0xF4, 0xF0, 0xE0),
+            frame_focused: p(0xB0, 0x78, 0x20),
+            title_focused_top: p(0xF4, 0xC0, 0x5A),
+            title_unfocused_top: p(0x8C, 0x9C, 0xB2),
+            title_text_unfocused: p(0x10, 0x18, 0x30),
+            title_button: p(0xD2, 0x90, 0x26),
+            title_button_unfocused: p(0x68, 0x78, 0x92),
+            band: p(0x0E, 0x15, 0x28),
+            band_line: p(0x2A, 0x36, 0x52),
+            band_text: p(0xEC, 0xE6, 0xD8),
+            band_muted: p(0x8A, 0x96, 0xAC),
+            band_hover: p(0x1C, 0x27, 0x40),
+            band_active: p(0x2A, 0x38, 0x5A),
+            band_active_text: p(0xF8, 0xF0, 0xDC),
+            start: p(0xE8, 0xA8, 0x38),
+            start_pressed: p(0xCC, 0x8C, 0x24),
+            start_text: p(0x10, 0x18, 0x30),
+            menu: p(0x14, 0x1C, 0x30),
+            menu_line: p(0x2C, 0x38, 0x54),
+            menu_text: p(0xEC, 0xE6, 0xD8),
+            menu_muted: p(0x86, 0x92, 0xAA),
+            menu_lit: p(0x2C, 0x3C, 0x62),
+            menu_lit_text: p(0xFA, 0xF0, 0xDC),
+            desk_text: p(0xF4, 0xF0, 0xE6),
+            desk_text_shadow: p(0x04, 0x08, 0x10),
+            desk_chosen: p(0x3C, 0x64, 0xA8),
         }
     }
 
@@ -105,6 +174,31 @@ impl Theme {
             button_pressed: p(0xB8, 0xC8, 0xE0),
             button_edge: p(0x70, 0x80, 0x98),
             button_text: p(0x10, 0x18, 0x30),
+            frame_focused: p(0xC0, 0x84, 0x24),
+            title_focused_top: p(0xF4, 0xC0, 0x5A),
+            title_unfocused_top: p(0xDA, 0xE0, 0xE8),
+            title_text_unfocused: p(0x40, 0x48, 0x5C),
+            title_button: p(0xD2, 0x90, 0x26),
+            title_button_unfocused: p(0xB0, 0xBA, 0xC8),
+            band: p(0xF6, 0xF4, 0xEE),
+            band_line: p(0xC8, 0xD0, 0xDC),
+            band_text: p(0x18, 0x20, 0x34),
+            band_muted: p(0x5C, 0x66, 0x7A),
+            band_hover: p(0xE4, 0xE8, 0xF0),
+            band_active: p(0xD6, 0xDE, 0xEC),
+            band_active_text: p(0x10, 0x18, 0x30),
+            start: p(0xE8, 0xA8, 0x38),
+            start_pressed: p(0xCC, 0x8C, 0x24),
+            start_text: p(0x10, 0x18, 0x30),
+            menu: p(0xFA, 0xF8, 0xF4),
+            menu_line: p(0xDC, 0xE0, 0xE8),
+            menu_text: p(0x18, 0x20, 0x34),
+            menu_muted: p(0x5C, 0x66, 0x7A),
+            menu_lit: p(0xDC, 0xE6, 0xF4),
+            menu_lit_text: p(0x10, 0x18, 0x30),
+            desk_text: p(0x10, 0x18, 0x30),
+            desk_text_shadow: p(0xFA, 0xFA, 0xF6),
+            desk_chosen: p(0x9C, 0xC0, 0xEC),
         }
     }
 
@@ -142,7 +236,184 @@ impl Theme {
             button_pressed: p(0x40, 0x40, 0x40),
             button_edge: white,
             button_text: white,
+            frame_focused: yellow,
+            title_focused_top: yellow,
+            title_unfocused_top: white,
+            title_text_unfocused: black,
+            title_button: p(0xC8, 0xC8, 0x00),
+            title_button_unfocused: p(0xC0, 0xC0, 0xC0),
+            // The band yellow, as it has always been in high contrast.
+            band: yellow,
+            band_line: black,
+            band_text: black,
+            band_muted: p(0x40, 0x40, 0x00),
+            band_hover: p(0xFF, 0xFF, 0x90),
+            band_active: black,
+            band_active_text: yellow,
+            start: black,
+            start_pressed: p(0x40, 0x40, 0x40),
+            start_text: yellow,
+            menu: black,
+            menu_line: white,
+            menu_text: white,
+            menu_muted: yellow,
+            menu_lit: yellow,
+            menu_lit_text: black,
+            desk_text: white,
+            desk_text_shadow: black,
+            desk_chosen: p(0x00, 0x00, 0xA0),
         }
+    }
+
+    /// A role's colour (toolkit 3.1, k275-theme-1), as a pixel of the
+    /// theme's format: the stable way to ask the theme. The fields are
+    /// the window server's own and may change; a role stays, and means
+    /// what its documentation says, in every theme.
+    pub fn role(&self, role: Role) -> u32 {
+        match role {
+            Role::Window => self.panel,
+            Role::Text => self.text,
+            Role::Accent => self.title_focused,
+            Role::Button => self.button,
+            Role::ButtonPressed => self.button_pressed,
+            Role::ButtonText => self.button_text,
+            Role::Edge => self.button_edge,
+            Role::Focus => self.title_focused,
+            Role::Selection => self.title_focused,
+            Role::SelectionText => self.title_text,
+            Role::SelectionUnfocused => self.title_unfocused,
+            Role::TextSelection => self.button,
+            Role::Border => self.border,
+            Role::Alert => self.close,
+        }
+    }
+
+    /// A size, in pixels at the window's own scale (toolkit 3.1). The
+    /// same in every theme today; asked of the theme so that a theme with
+    /// larger text can change it without changing the interface.
+    pub fn metric(&self, metric: Metric) -> u32 {
+        match metric {
+            Metric::TextHeight => text_height(),
+            Metric::CellWidth => crate::widgets::CELL_WIDTH,
+            // libtaajui's text view's ROW_HEIGHT and widgets::List's
+            // row_height: their tests hold them to these.
+            Metric::LineHeight => text_height() + 2,
+            Metric::ListRow => text_height() + 8,
+            Metric::ScrollBar => crate::widgets::SCROLL_BAR,
+        }
+    }
+}
+
+/// What a colour of the theme is for (toolkit 3.1, k275-theme-1): the
+/// stable interface to the theme. Ask `Theme::role`.
+///
+/// - Each variant's number is fixed for ever - libtaajui's
+///   `TAAJ_UI_COLOR_*` are the same numbers - and never reused.
+/// - New roles are added at the end (a minor version): the enum is
+///   `#[non_exhaustive]`, so a program's `match` on it already has a
+///   `_` arm.
+/// - What colour a role is changes with the theme (dark, light, high
+///   contrast) and may change between versions; what it is for does
+///   not. In every theme these are at least 4.5:1 (WCAG AA, host
+///   tested): `Text` on `Window` and on `TextSelection`, `ButtonText`
+///   on `Button` and `ButtonPressed`, `SelectionText` on `Selection`
+///   and `SelectionUnfocused`.
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    /// A window's background, behind what a program draws.
+    Window = 0,
+    /// Text on `Window`.
+    Text = 1,
+    /// The system's colour: a cursor, a mark, a highlight.
+    Accent = 2,
+    /// A button's face.
+    Button = 3,
+    /// A button's face while it is pressed.
+    ButtonPressed = 4,
+    /// Text on `Button` and `ButtonPressed`.
+    ButtonText = 5,
+    /// The edge of a field, a button, a check box without the focus.
+    Edge = 6,
+    /// The edge of what has the keyboard's focus.
+    Focus = 7,
+    /// A selected row of a list that has the focus.
+    Selection = 8,
+    /// Text on `Selection` and `SelectionUnfocused`.
+    SelectionText = 9,
+    /// A selected row of a list without the focus.
+    SelectionUnfocused = 10,
+    /// Behind selected text in a field or an editor; the text on it
+    /// stays `Text`.
+    TextSelection = 11,
+    /// A line between parts; a scroll bar's track.
+    Border = 12,
+    /// Something wrong or dangerous: a close box, a mark asking for
+    /// attention.
+    Alert = 13,
+}
+
+impl Role {
+    /// Every role, in number order.
+    pub(crate) const ALL: [Role; 14] = [
+        Role::Window,
+        Role::Text,
+        Role::Accent,
+        Role::Button,
+        Role::ButtonPressed,
+        Role::ButtonText,
+        Role::Edge,
+        Role::Focus,
+        Role::Selection,
+        Role::SelectionText,
+        Role::SelectionUnfocused,
+        Role::TextSelection,
+        Role::Border,
+        Role::Alert,
+    ];
+
+    /// The role numbered `code`, or None for one this toolkit does not
+    /// know (a later version's).
+    pub fn from_code(code: u32) -> Option<Role> {
+        Role::ALL.get(usize::try_from(code).ok()?).copied()
+    }
+
+    /// Its number (TAAJ_UI_COLOR_*).
+    pub fn code(self) -> u32 {
+        self as u32
+    }
+}
+
+/// A size the theme says (toolkit 3.1, k275-theme-1): `Theme::metric`.
+/// Numbered and added to as `Role` is (libtaajui's `TAAJ_UI_METRIC_*`).
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Metric {
+    /// A line of text's height.
+    TextHeight = 0,
+    /// One character's advance: text is this wide a character.
+    CellWidth = 1,
+    /// A line of a multi-line editor (the text view), from one line's
+    /// top to the next's.
+    LineHeight = 2,
+    /// A row of a list.
+    ListRow = 3,
+    /// A scroll bar's width.
+    ScrollBar = 4,
+}
+
+impl Metric {
+    /// Every metric, in number order.
+    pub(crate) const ALL: [Metric; 5] = [Metric::TextHeight, Metric::CellWidth, Metric::LineHeight, Metric::ListRow, Metric::ScrollBar];
+
+    /// The metric numbered `code`, or None for a later version's.
+    pub fn from_code(code: u32) -> Option<Metric> {
+        Metric::ALL.get(usize::try_from(code).ok()?).copied()
+    }
+
+    /// Its number (TAAJ_UI_METRIC_*).
+    pub fn code(self) -> u32 {
+        self as u32
     }
 }
 
@@ -155,64 +426,6 @@ pub struct Looks {
     pub light: bool,
 }
 
-/// Draws a window's frame - border, title bar, title, close box - with
-/// the screen's (0, 0) at (`dx`, `dy`) of `surface`. Not its content:
-/// that is the program's.
-pub fn draw_frame(surface: &mut Surface, window: &Window, focused: bool, theme: &Theme, dx: i32, dy: i32) {
-    let frame = window.frame().offset(dx, dy);
-    let b = BORDER;
-    // The border: four strips, not a filled rectangle - what is inside
-    // is drawn by others, and filling it first would only flicker.
-    surface.fill(Rect::new(frame.x, frame.y, frame.width, b), theme.border);
-    surface.fill(Rect::new(frame.x, frame.y + (frame.height - b) as i32, frame.width, b), theme.border);
-    surface.fill(Rect::new(frame.x, frame.y, b, frame.height), theme.border);
-    surface.fill(Rect::new(frame.x + (frame.width - b) as i32, frame.y, b, frame.height), theme.border);
-    let bar = window.title_bar().offset(dx, dy);
-    surface.fill(bar, if focused { theme.title_focused } else { theme.title_unfocused });
-    // The title, from the left, cut before the boxes.
-    let room = match window.minimise_box().or(window.close_box()) {
-        Some(first) => (first.x - window.title_bar().x) as u32,
-        None => bar.width,
-    };
-    let fits = (room.saturating_sub(8) / ((GLYPH_WIDTH + 1) * TEXT_SCALE)) as usize;
-    let title = &window.title()[..window.title().len().min(fits)];
-    let text_y = bar.y + ((TITLE_HEIGHT - text_height()) / 2) as i32;
-    surface.text(bar.x + 6, text_y, title, TEXT_SCALE, theme.title_text);
-    // The maximise box (K119): a square's outline - two-pixel top, as a
-    // window's title bar - or, maximised, two overlapping.
-    if let Some(maximise) = window.maximise_box() {
-        let m = maximise.offset(dx, dy);
-        surface.fill(m, theme.button);
-        let outline = |surface: &mut Surface, r: Rect| {
-            surface.fill(Rect::new(r.x, r.y, r.width, 2), theme.close_mark);
-            surface.fill(Rect::new(r.x, r.y + r.height as i32 - 1, r.width, 1), theme.close_mark);
-            surface.fill(Rect::new(r.x, r.y, 1, r.height), theme.close_mark);
-            surface.fill(Rect::new(r.x + r.width as i32 - 1, r.y, 1, r.height), theme.close_mark);
-        };
-        if window.maximised.is_some() {
-            outline(surface, Rect::new(m.x + 5, m.y + 3, m.width - 8, m.height - 8));
-            outline(surface, Rect::new(m.x + 3, m.y + 5, m.width - 8, m.height - 8));
-        } else {
-            outline(surface, Rect::new(m.x + 3, m.y + 3, m.width - 6, m.height - 6));
-        }
-    }
-    // The minimise box (K40): a bar at its foot.
-    if let Some(minimise) = window.minimise_box() {
-        let minimise = minimise.offset(dx, dy);
-        surface.fill(minimise, theme.button);
-        surface.fill(Rect::new(minimise.x + 3, minimise.y + minimise.height as i32 - 5, minimise.width - 6, 2), theme.close_mark);
-    }
-    if let Some(close) = window.close_box() {
-        let close = close.offset(dx, dy);
-        surface.fill(close, theme.close);
-        // An x: the two diagonals, inset by 3.
-        for n in 3..close.width as i32 - 3 {
-            surface.put(close.x + n, close.y + n, theme.close_mark);
-            surface.put(close.x + close.width as i32 - 1 - n, close.y + n, theme.close_mark);
-        }
-    }
-}
-
 /// A window's grip (K40), over the content's bottom-right corner: three
 /// short diagonals, light on dark, so they show on any content.
 pub fn draw_grip(surface: &mut Surface, window: &Window, theme: &Theme, dx: i32, dy: i32) {
@@ -221,62 +434,22 @@ pub fn draw_grip(surface: &mut Surface, window: &Window, theme: &Theme, dx: i32,
     let size = grip.width as i32;
     for y in 0..size {
         for x in 0..size {
-            let colour = match x + y - size {
-                9 | 5 | 1 => theme.title_unfocused,
-                8 | 4 | 0 => theme.border,
-                _ => continue,
-            };
-            surface.put(grip.x + x, grip.y + y, colour);
+            if let Some(colour) = grip_colour(theme, size, x, y) {
+                surface.put(grip.x + x, grip.y + y, colour);
+            }
         }
     }
 }
 
-/// A window's button on the task bar (K40), at `rect` moved by (dx, dy):
-/// the window with the focus in the title bar's navy with amber text, as
-/// the band it sits in is amber; the others in the unfocused title bar's
-/// grey; a minimised one only outlined, on the band. Its title, cut to
-/// fit.
-///
-/// A window asking for attention (K126), not having the focus: a red
-/// stripe along the button's foot.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_task(surface: &mut Surface, rect: Rect, title: &[u8], focused: bool, minimised: bool, attention: bool, theme: &Theme, dx: i32, dy: i32) {
-    let rect = rect.offset(dx, dy);
-    let (paper, ink) = match (focused, minimised) {
-        (_, true) => (theme.title_focused, theme.title_text),
-        (true, false) => (theme.title_text, theme.title_focused),
-        (false, false) => (theme.title_unfocused, theme.title_text),
-    };
-    surface.fill(rect, paper);
-    if minimised {
-        surface.fill(Rect::new(rect.x, rect.y, rect.width, 1), ink);
-        surface.fill(Rect::new(rect.x, rect.y + rect.height as i32 - 1, rect.width, 1), ink);
-        surface.fill(Rect::new(rect.x, rect.y, 1, rect.height), ink);
-        surface.fill(Rect::new(rect.x + rect.width as i32 - 1, rect.y, 1, rect.height), ink);
+/// The colour of the grip's pixel (x, y) of a `size` square (K40), or
+/// None where it draws nothing: three pairs of diagonal lines. Also how
+/// the GPU draws it over a window composed there (k229-blend-1).
+pub fn grip_colour(theme: &Theme, size: i32, x: i32, y: i32) -> Option<u32> {
+    match x + y - size {
+        9 | 5 | 1 => Some(theme.title_unfocused),
+        8 | 4 | 0 => Some(theme.border),
+        _ => None,
     }
-    if attention && !focused {
-        surface.fill(Rect::new(rect.x, rect.y + rect.height as i32 - 4, rect.width, 4), theme.close);
-    }
-    let fits = (rect.width.saturating_sub(12) / ((GLYPH_WIDTH + 1) * TEXT_SCALE)) as usize;
-    let title = &title[..title.len().min(fits)];
-    let y = rect.y + (rect.height.saturating_sub(text_height()) / 2) as i32;
-    surface.text(rect.x + 6, y, title, TEXT_SCALE, ink);
-}
-
-/// One entry of the panel's menu (K119), at `rect` moved by (dx, dy):
-/// its number - the key that chooses it - and the program's name, amber
-/// on navy, as the window with the keys; a line between entries.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_menu_entry(surface: &mut Surface, rect: Rect, number: usize, name: &[u8], theme: &Theme, dx: i32, dy: i32) {
-    let rect = rect.offset(dx, dy);
-    surface.fill(rect, theme.title_text);
-    surface.fill(Rect::new(rect.x, rect.y + rect.height as i32 - 1, rect.width, 1), theme.title_unfocused);
-    let y = rect.y + (rect.height.saturating_sub(text_height()) / 2) as i32;
-    let digit = [b'1' + (number % 9) as u8];
-    let x = rect.x + 8;
-    let width = surface.text(x, y, &digit, TEXT_SCALE, theme.title_unfocused);
-    let fits = (rect.width.saturating_sub(40) / ((GLYPH_WIDTH + 1) * TEXT_SCALE)) as usize;
-    surface.text(x + width as i32 + 12, y, &name[..name.len().min(fits)], TEXT_SCALE, theme.title_focused);
 }
 
 /// A notification's box (K126), at `rect` moved by (dx, dy): navy with
@@ -405,7 +578,10 @@ mod tests {
         let t = theme();
         let all = [
             t.border, t.title_focused, t.title_unfocused, t.title_text, t.close, t.close_mark, t.panel, t.text, t.button, t.button_pressed,
-            t.button_edge, t.button_text,
+            t.button_edge, t.button_text, t.frame_focused, t.title_focused_top, t.title_unfocused_top, t.title_text_unfocused, t.title_button,
+            t.title_button_unfocused, t.band, t.band_line, t.band_text, t.band_muted, t.band_hover, t.band_active, t.band_active_text, t.start,
+            t.start_pressed, t.start_text, t.menu, t.menu_line, t.menu_text, t.menu_muted, t.menu_lit, t.menu_lit_text, t.desk_text,
+            t.desk_text_shadow, t.desk_chosen,
         ];
         for pixel in all {
             assert_ne!(pixel, 0xFF_FF_FF, "pure white is the pointer's");
@@ -437,54 +613,6 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_is_drawn_round_the_content_and_not_on_it() {
-        let mut d = Desktop::new(400, 300);
-        let (id, _) = d.open(b"hi", 100, 50, true, Some((10, 20))).unwrap();
-        let window = *d.window(id).unwrap();
-        let mut pixels = vec![0u32; 400 * 300];
-        let mut surface = Surface::new(&mut pixels, 400, 300, 400).unwrap();
-        let t = theme();
-        draw_frame(&mut surface, &window, true, &t, 0, 0);
-        // Border corners, the title bar's colour, the close box.
-        assert_eq!(surface.get(10, 20), Some(t.border));
-        assert_eq!(surface.get(111, 93), Some(t.border));
-        assert_eq!(surface.get(12, 22), Some(t.title_focused));
-        let close = window.close_box().unwrap();
-        assert_eq!(surface.get(close.x, close.y), Some(t.close));
-        assert_eq!(surface.get(close.x + 3, close.y + 3), Some(t.close_mark));
-        // Some of the title's pixels, in the title colour.
-        let bar = window.title_bar();
-        let title_pixels = (bar.y..bar.y + 22).flat_map(|y| (bar.x..bar.x + 30).map(move |x| (x, y)));
-        assert!(title_pixels.filter(|&(x, y)| surface.get(x, y) == Some(t.title_text)).count() > 10);
-        // Not one pixel of the content.
-        let c = window.content;
-        for y in c.y..c.y + c.height as i32 {
-            for x in c.x..c.x + c.width as i32 {
-                assert_eq!(surface.get(x, y), Some(0), "({x}, {y})");
-            }
-        }
-        // Unfocused: the other colour. Moved by (dx, dy): drawn there.
-        draw_frame(&mut surface, &window, false, &t, 100, 100);
-        assert_eq!(surface.get(112, 122), Some(t.title_unfocused));
-    }
-
-    #[test]
-    fn the_minimise_box_is_drawn_left_of_the_close_box() {
-        let mut d = Desktop::new(400, 300);
-        let (id, _) = d.open(b"hi", 200, 50, true, Some((10, 20))).unwrap();
-        let window = *d.window(id).unwrap();
-        let mut pixels = vec![0u32; 400 * 300];
-        let mut surface = Surface::new(&mut pixels, 400, 300, 400).unwrap();
-        let t = theme();
-        draw_frame(&mut surface, &window, true, &t, 0, 0);
-        let minimise = window.minimise_box().unwrap();
-        assert!(minimise.x + (minimise.width as i32) < window.close_box().unwrap().x);
-        assert_eq!(surface.get(minimise.x, minimise.y), Some(t.button));
-        // Its mark, a bar at its foot.
-        assert_eq!(surface.get(minimise.x + 4, minimise.y + minimise.height as i32 - 4), Some(t.close_mark));
-    }
-
-    #[test]
     fn the_grip_is_drawn_in_the_contents_corner() {
         let mut d = Desktop::new(400, 300);
         let (id, _) = d.open(b"hi", 100, 50, true, Some((10, 20))).unwrap();
@@ -505,46 +633,6 @@ mod tests {
         // Too small for one: nothing.
         let (small, _) = d.open(b"", 10, 10, true, Some((200, 200))).unwrap();
         draw_grip(&mut surface, d.window(small).unwrap(), &t, 0, 0);
-    }
-
-    #[test]
-    fn task_buttons_say_which_window_has_the_focus_and_which_is_away() {
-        let mut pixels = vec![0u32; 400 * 100];
-        let mut surface = Surface::new(&mut pixels, 400, 100, 400).unwrap();
-        let t = theme();
-        let rect = Rect::new(10, 10, 180, 32);
-        // Focused: navy, its title in amber.
-        draw_task(&mut surface, rect, b"terminal", true, false, false, &t, 0, 0);
-        assert_eq!(surface.get(185, 12), Some(t.title_text));
-        let ink = (10..190).flat_map(|x| (10..42).map(move |y| (x, y)));
-        assert!(ink.filter(|&(x, y)| surface.get(x, y) == Some(t.title_focused)).count() > 10);
-        // Not focused: grey.
-        draw_task(&mut surface, rect, b"counter", false, false, false, &t, 0, 0);
-        assert_eq!(surface.get(185, 12), Some(t.title_unfocused));
-        // Away: the band's amber, outlined; moved by (dx, dy).
-        draw_task(&mut surface, rect, b"counter", false, true, false, &t, 200, 40);
-        assert_eq!(surface.get(210, 50), Some(t.title_text));
-        assert_eq!(surface.get(385, 52), Some(t.title_focused));
-        // A long title is cut to the button.
-        draw_task(&mut surface, Rect::new(0, 60, 40, 32), b"a title far too long", false, false, false, &t, 0, 0);
-        assert_eq!(surface.get(45, 70), Some(0));
-    }
-
-    #[test]
-    fn a_long_title_stops_before_the_close_box() {
-        let mut d = Desktop::new(400, 300);
-        let (id, _) = d.open(b"a title far too long for this", 80, 40, true, Some((0, 0))).unwrap();
-        let window = *d.window(id).unwrap();
-        let mut pixels = vec![0u32; 400 * 300];
-        let mut surface = Surface::new(&mut pixels, 400, 300, 400).unwrap();
-        let t = theme();
-        draw_frame(&mut surface, &window, true, &t, 0, 0);
-        let close = window.close_box().unwrap();
-        for y in close.y..close.y + close.height as i32 {
-            for x in close.x - 2..close.x + close.width as i32 {
-                assert_ne!(surface.get(x, y), Some(t.title_text), "title text at ({x}, {y})");
-            }
-        }
     }
 
     #[test]
@@ -599,49 +687,10 @@ mod tests {
     }
 
     #[test]
-    fn a_task_asking_for_attention_has_a_red_foot_until_it_has_the_focus() {
+    fn notices() {
         let mut pixels = vec![0u32; 400 * 100];
         let mut surface = Surface::new(&mut pixels, 400, 100, 400).unwrap();
         let t = theme();
-        let rect = Rect::new(10, 10, 180, 32);
-        draw_task(&mut surface, rect, b"counter", false, false, true, &t, 0, 0);
-        assert_eq!(surface.get(100, 40), Some(t.close));
-        assert_eq!(surface.get(100, 38), Some(t.close), "four rows: 38 to 41");
-        // Focused: asked and answered - no stripe.
-        draw_task(&mut surface, rect, b"counter", true, false, true, &t, 0, 0);
-        assert_eq!(surface.get(100, 40), Some(t.title_text));
-    }
-
-    #[test]
-    fn the_maximise_box_is_a_square_and_two_when_maximised() {
-        let mut d = Desktop::new(1024, 768);
-        let (id, _) = d.open(b"counter", 240, 110, true, Some((200, 150))).unwrap();
-        let mut pixels = vec![0u32; 1024 * 768];
-        let mut surface = Surface::new(&mut pixels, 1024, 768, 1024).unwrap();
-        let t = theme();
-        draw_frame(&mut surface, d.window(id).unwrap(), true, &t, 0, 0);
-        // The box at (405, 155): its outline's top-left corner 3 in.
-        assert_eq!(surface.get(408, 158), Some(t.close_mark));
-        assert_eq!(surface.get(411, 162), Some(t.button), "inside the square");
-        d.toggle_maximise(id);
-        let window = *d.window(id).unwrap();
-        draw_frame(&mut surface, &window, true, &t, 0, 0);
-        let m = window.maximise_box().unwrap();
-        assert_eq!(surface.get(m.x + 5, m.y + 3), Some(t.close_mark), "the back square");
-        assert_eq!(surface.get(m.x + 3, m.y + 5), Some(t.close_mark), "the front square");
-        assert_eq!(surface.get(m.x + 3, m.y + 3), Some(t.button));
-    }
-
-    #[test]
-    fn menu_entries_and_notices() {
-        let mut pixels = vec![0u32; 400 * 100];
-        let mut surface = Surface::new(&mut pixels, 400, 100, 400).unwrap();
-        let t = theme();
-        draw_menu_entry(&mut surface, Rect::new(10, 10, 200, 28), 1, b"counter", &t, 0, 0);
-        assert_eq!(surface.get(12, 12), Some(t.title_text));
-        assert_eq!(surface.get(100, 37), Some(t.title_unfocused), "the line under it");
-        let lit = |surface: &Surface, colour: u32| (10..210).flat_map(|x| (10..38).map(move |y| (x, y))).filter(|&(x, y)| surface.get(x, y) == Some(colour)).count();
-        assert!(lit(&surface, t.title_focused) > 20, "the name, in amber");
         draw_notice_box(&mut surface, Rect::new(220, 10, 170, 40), &t, 0, 0);
         assert_eq!(surface.get(220, 10), Some(t.title_focused));
         assert_eq!(surface.get(300, 30), Some(t.title_text));
@@ -676,12 +725,99 @@ mod tests {
                 ("text on panel", t.text, t.panel),
                 ("button text", t.button_text, t.button),
                 ("title on focused bar", t.title_text, t.title_focused),
-                ("title on unfocused bar", t.title_text, t.title_unfocused),
+                ("title on unfocused bar", t.title_text_unfocused, t.title_unfocused),
+                ("title on focused bar's top", t.title_text, t.title_focused_top),
+                ("title on unfocused bar's top", t.title_text_unfocused, t.title_unfocused_top),
+                ("panel text", t.band_text, t.band),
+                ("panel text under the pointer", t.band_text, t.band_hover),
+                ("muted panel text", t.band_muted, t.band),
+                ("the focused task's title", t.band_active_text, t.band_active),
+                ("the start button's name", t.start_text, t.start),
+                ("the start button's name pressed", t.start_text, t.start_pressed),
+                ("menu text", t.menu_text, t.menu),
+                ("muted menu text", t.menu_muted, t.menu),
+                ("the lit menu row", t.menu_lit_text, t.menu_lit),
             ] {
                 let ratio = contrast_ratio(fore, back);
                 assert!(ratio >= 450, "{name}: {what} is {}.{:02}:1, under 4.5:1", ratio / 100, ratio % 100);
             }
         }
+    }
+
+    /// The pairs a role promises (k275-theme-1, `Role`'s documentation
+    /// and taaj/ui.h's "The theme"), in every theme.
+    #[test]
+    fn every_theme_keeps_the_roles_contrast_promises() {
+        let f = Format::XRGB8888;
+        for (name, t) in [("dark", Theme::new(f)), ("light", Theme::light(f)), ("high contrast", Theme::high_contrast(f))] {
+            for (fore, back) in [
+                (Role::Text, Role::Window),
+                (Role::Text, Role::TextSelection),
+                (Role::ButtonText, Role::Button),
+                (Role::ButtonText, Role::ButtonPressed),
+                (Role::SelectionText, Role::Selection),
+                (Role::SelectionText, Role::SelectionUnfocused),
+            ] {
+                let ratio = contrast_ratio(t.role(fore), t.role(back));
+                assert!(ratio >= 450, "{name}: {fore:?} on {back:?} is {}.{:02}:1, under 4.5:1", ratio / 100, ratio % 100);
+            }
+        }
+    }
+
+    #[test]
+    fn roles_and_metrics_keep_their_numbers() {
+        for (n, role) in Role::ALL.iter().enumerate() {
+            assert_eq!(role.code(), n as u32);
+            assert_eq!(Role::from_code(n as u32), Some(*role));
+        }
+        assert_eq!(Role::from_code(Role::ALL.len() as u32), None);
+        assert_eq!(Role::from_code(u32::MAX), None);
+        assert_eq!((Role::Window.code(), Role::Text.code(), Role::Accent.code()), (0, 1, 2), "libtaajui 1.0's PANEL, TEXT, ACCENT");
+        for (n, metric) in Metric::ALL.iter().enumerate() {
+            assert_eq!(metric.code(), n as u32);
+            assert_eq!(Metric::from_code(n as u32), Some(*metric));
+        }
+        assert_eq!(Metric::from_code(Metric::ALL.len() as u32), None);
+    }
+
+    /// The roles are what the widgets draw with: a focused field's edge
+    /// is `Focus`, an unfocused one's `Edge`, its inside `Window`.
+    #[test]
+    fn the_widgets_draw_in_the_roles_colours() {
+        use crate::widgets::{List, TextField};
+        let f = Format::XRGB8888;
+        let t = Theme::light(f);
+        let mut pixels = vec![0u32; 200 * 40];
+        let mut s = Surface::new(&mut pixels, 200, 40, 200).unwrap();
+        let field = TextField::new(Rect::new(0, 0, 200, 40), 10);
+        field.draw(&mut s, &t, true, &mut None, &f);
+        assert_eq!(pixels[0], t.role(Role::Focus));
+        assert_eq!(pixels[20 * 200 + 100], t.role(Role::Window));
+        let mut s = Surface::new(&mut pixels, 200, 40, 200).unwrap();
+        field.draw(&mut s, &t, false, &mut None, &f);
+        assert_eq!(pixels[0], t.role(Role::Edge));
+        // Selected text: TextSelection behind it (two rows above the
+        // glyphs, inside the band), Window past it.
+        let mut field = TextField::new(Rect::new(0, 0, 200, 40), 10);
+        field.set_text("abc");
+        field.key(crate::text::Key::Home, true);
+        assert_eq!(field.selection(), Some((0, 3)));
+        let mut s = Surface::new(&mut pixels, 200, 40, 200).unwrap();
+        field.draw(&mut s, &t, false, &mut None, &f);
+        assert_eq!(pixels[10 * 200 + 6], t.role(Role::TextSelection));
+        assert_eq!(pixels[10 * 200 + 150], t.role(Role::Window));
+        // A list's selected row: Selection with the focus, the other without.
+        let mut list = List::new(Rect::new(0, 0, 200, 40));
+        list.set_items(vec!["a".into()]);
+        let mut s = Surface::new(&mut pixels, 200, 40, 200).unwrap();
+        list.draw(&mut s, &t, true, &mut None, &f);
+        let row = pixels[10 * 200 + 150];
+        assert_eq!(row, t.role(Role::Selection));
+        let mut s = Surface::new(&mut pixels, 200, 40, 200).unwrap();
+        list.draw(&mut s, &t, false, &mut None, &f);
+        assert_eq!(pixels[10 * 200 + 150], t.role(Role::SelectionUnfocused));
+        assert_eq!(list.row_height, t.metric(Metric::ListRow));
+        assert_eq!(t.metric(Metric::CellWidth), crate::widgets::CELL_WIDTH);
     }
 
     #[test]

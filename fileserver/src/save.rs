@@ -43,6 +43,9 @@ pub trait Beside {
     /// `from` renamed over `to`, replacing it in one step.
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Self::Error>;
     fn remove(&mut self, path: &str) -> Result<(), Self::Error>;
+    /// Whether a directory is at `path` itself - a symbolic link there
+    /// not followed (lstat).
+    fn is_directory(&mut self, path: &str) -> bool;
 }
 
 /// Where a save goes: the file it replaces (links followed), and the
@@ -76,6 +79,36 @@ pub fn put_in_place<S: Beside>(files: &mut S, place: &Place) -> Result<(), S::Er
         let _ = files.remove(&place.saving);
     }
     done
+}
+
+/// Why `clear_stale` left the `.saving` name as it was: the save is
+/// refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotCleared<E> {
+    /// A directory has the name: never removed - even an empty one is
+    /// not a save's, and may be someone's (the second review's W3).
+    Directory,
+    /// The removal failed.
+    Failed(E),
+}
+
+/// Before a save opens its `.saving` file: a file or symbolic link that
+/// has that name now - a stale one a crash left, or one planted there (a
+/// link, or a second name of another file, whose bytes an emptying open
+/// would destroy and hand out) - removed, so that the save then makes a
+/// new file (create-new: open::CREATE | open::EXCLUSIVE, k275-chooser-1).
+/// A removal takes the name only, never what a link names or a second
+/// name's other names. Ok if nothing was there (`not_there` says which
+/// error means that); a directory there, or a removal that failed,
+/// refuses the save.
+pub fn clear_stale<S: Beside>(files: &mut S, place: &Place, not_there: impl Fn(&S::Error) -> bool) -> Result<(), NotCleared<S::Error>> {
+    if files.is_directory(&place.saving) {
+        return Err(NotCleared::Directory);
+    }
+    match files.remove(&place.saving) {
+        Err(error) if !not_there(&error) => Err(NotCleared::Failed(error)),
+        _ => Ok(()),
+    }
 }
 
 /// A save given up: the `.saving` file removed, the target untouched.
@@ -130,6 +163,9 @@ mod tests {
         }
         fn remove(&mut self, path: &str) -> Result<(), Status> {
             self.0.remove(path)
+        }
+        fn is_directory(&mut self, path: &str) -> bool {
+            self.0.stat(path).is_ok_and(|(kind, _)| kind == crate::protocol::Kind::Directory)
         }
     }
 
@@ -186,6 +222,48 @@ mod tests {
         let default = { v.0.write("plain", 0, b"y").unwrap(); v.0.metadata("plain").unwrap().mode };
         assert_eq!(v.0.metadata("fresh").unwrap().mode, default);
         assert!(v.0.attributes("fresh").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stale_or_planted_saving_is_cleared_and_never_reused() {
+        use crate::Store;
+        let mut v = fresh();
+        let gone = |error: &Status| *error == Status::NotFound;
+        v.0.write("f", 0, b"old").unwrap();
+        let p = place(&mut v, "f").unwrap();
+        // Nothing there: nothing to do.
+        assert_eq!(clear_stale(&mut v, &p, gone), Ok(()));
+        // A second name of another file planted as f.saving: the name
+        // goes, the other file stays whole (an emptying open of the name
+        // would have emptied it).
+        v.0.write("victim", 0, b"precious").unwrap();
+        v.0.link("victim", "f.saving").unwrap();
+        assert_eq!(clear_stale(&mut v, &p, gone), Ok(()));
+        assert_eq!(v.0.stat("f.saving"), Err(Status::NotFound));
+        assert_eq!(contents(&mut v, "victim"), b"precious");
+        // A stale one a crash left: gone.
+        v.0.write("f.saving", 0, b"half").unwrap();
+        assert_eq!(clear_stale(&mut v, &p, gone), Ok(()));
+        assert_eq!(v.0.stat("f.saving"), Err(Status::NotFound));
+        // A symbolic link: the link goes, not its target.
+        v.0.symlink("f.saving", b"victim").unwrap();
+        assert_eq!(clear_stale(&mut v, &p, gone), Ok(()));
+        assert_eq!(v.0.stat("f.saving"), Err(Status::NotFound));
+        assert_eq!(contents(&mut v, "victim"), b"precious");
+        // A directory is never removed, even an empty one: the save
+        // refused (the second review's W3).
+        v.0.make_directory("f.saving").unwrap();
+        assert_eq!(clear_stale(&mut v, &p, gone), Err(NotCleared::Directory));
+        assert_eq!(v.0.stat("f.saving").unwrap().0, crate::protocol::Kind::Directory, "still there");
+        v.0.write("f.saving/x", 0, b"x").unwrap();
+        assert_eq!(clear_stale(&mut v, &p, gone), Err(NotCleared::Directory));
+        assert_eq!(contents(&mut v, "f"), b"old");
+        // A link to a directory is a link: it goes, the directory stays.
+        v.0.remove("f.saving/x").unwrap();
+        v.0.rename("f.saving", "dir").unwrap();
+        v.0.symlink("f.saving", b"dir").unwrap();
+        assert_eq!(clear_stale(&mut v, &p, gone), Ok(()));
+        assert_eq!(v.0.stat("dir").unwrap().0, crate::protocol::Kind::Directory);
     }
 
     #[test]

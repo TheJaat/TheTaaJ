@@ -1,0 +1,8 @@
+# Samples: the sample pictures, music and films in /Samples, opened in
+# Files (desktop-basics-1) - one of the system's optional menu entries,
+# shown where the disk has the folder (the first shell looks for it, as
+# for the optional programs: gui::apps, OPTIONAL).
+name Samples
+open /Samples
+icon files
+category accessories

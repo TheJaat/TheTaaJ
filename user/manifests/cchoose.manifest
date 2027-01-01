@@ -1,0 +1,3 @@
+# cchoose (k275-chooser-1): files the user picks, from C - a window, and
+# nothing else: every file it reads or writes is one the chooser gave it.
+uses windows

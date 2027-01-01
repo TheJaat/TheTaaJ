@@ -25,7 +25,15 @@
 //! What a channel allows is fixed when it is opened: a node opened from
 //! a read-only channel, or without `open::WRITE`, refuses every change
 //! (ReadOnly) - so a program can be handed one file to read, and nothing
-//! else. One exception, POSIX's: a file opened to read from a channel
+//! else. And a file opened with `open::WRITE` but not `open::READ` is
+//! written only (k275-chooser-1): its channel refuses every request that
+//! would give what is in the file (`gives_contents`: READ, READ_INTO,
+//! READ_INTO_AT, MAP, STREAM_IN, ATTRS, ATTR_READ; and LIST, QUERY and
+//! READLINK, which a file never answers anyway) with NotPermitted, and
+//! no channel that reads can be opened from it - so a program can be
+//! handed one file to write, as the file chooser hands a save, and not
+//! read it. Its STAT is still said, as fstat on O_WRONLY. One
+//! exception, POSIX's: a file opened to read from a channel
 //! that may change files may still be marked changed now (TOUCH), as
 //! anyone who may write a file may stamp it (futimens on O_RDONLY).
 //!
@@ -51,9 +59,11 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::protocol::{self, open, Kind, Request, Status, MESSAGE_MAX};
+use crate::disk::CLONES;
 use crate::view::View;
 use crate::watch::{Change, What};
 use crate::{names, Access, Store, Stream};
@@ -62,6 +72,44 @@ use crate::{names, Access, Store, Stream};
 /// volume. No client can name it (`Nodes::resolve`), and LIST leaves it
 /// out; it exists only while it holds something.
 pub const REMOVED: &str = ".taaj-removed";
+
+/// The root of the tree `path` is in (j114-rest-1): a writable clone's,
+/// `.clones/NAME`, for a path in one; the live tree's, "", for any other.
+/// Each tree keeps its own REMOVED: a file is set aside by a rename, and
+/// a rename never crosses from one tree to another (CrossMount).
+fn tree_of(path: &str) -> String {
+    let parts: Vec<&str> = names(path).take(2).collect();
+    match parts[..] {
+        [first, clone] if first == CLONES => format!("{CLONES}/{clone}"),
+        _ => String::new(),
+    }
+}
+
+/// `name` at the root `root` ("" the live tree's).
+fn at_root(root: &str, name: &str) -> String {
+    if root.is_empty() { String::from(name) } else { format!("{root}/{name}") }
+}
+
+/// The REMOVED a file at `path` waits in once removed while open: its
+/// tree's.
+pub fn removed_dir(path: &str) -> String {
+    at_root(&tree_of(path), REMOVED)
+}
+
+/// Whether `path` is a REMOVED, or in one: the live tree's or a clone's.
+pub fn in_removed(path: &str) -> bool {
+    let dir = removed_dir(path);
+    let parts: Vec<&str> = names(path).collect();
+    let depth = names(&dir).count();
+    parts.len() >= depth && parts[..depth].iter().copied().eq(names(&dir))
+}
+
+/// Whether the directory `dir` is a tree's root, where a REMOVED may be:
+/// the live root, or a clone's (`.clones/NAME`).
+pub fn holds_removed(dir: &str) -> bool {
+    let parts: Vec<&str> = names(dir).collect();
+    parts.is_empty() || (parts.len() == 2 && parts[0] == CLONES)
+}
 
 /// What a MAP asks for (J79; `Nodes::map_target`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +121,17 @@ pub struct MapTarget {
     /// Whether a copy may be kept, and given to the next who asks
     /// (`mapcache::cacheable`).
     pub cache: bool,
+    /// Asked with protocol::MAP_PROGRAM: a program's image.
+    pub program: bool,
+    /// Asked with protocol::MAP_PAGED (J29 part 2): a paged object is
+    /// welcome - and the length may be more than MAP_MAX.
+    pub paged: bool,
+    /// MAP_SHARE (j79-shared-1): the file's shared object.
+    pub share: bool,
+    /// MAP_SHARE_WRITE: it may be mapped writable (the channel may write).
+    pub write: bool,
+    /// MAP_SHARE_READS (fs-pages-2): for libc's read() to copy from.
+    pub reads: bool,
 }
 
 /// Which node a channel stands for: an index into the table.
@@ -82,6 +141,14 @@ pub type NodeId = usize;
 pub const ROOT: NodeId = 0;
 /// Its channel for reading only: the root, open to read.
 pub const ROOT_READ_ONLY: NodeId = 1;
+
+/// A bit of a client's number (`Node::client`): a twin of a root's -
+/// a program's own channel made from a root it holds (unix-named-2's
+/// third review). With the roots' own clients they are counted together
+/// as well as each alone (`sockets::from_root`, `ROOT_POOL_MAX`): a root
+/// holder may make as many of them as it likes, the service being unable
+/// to tell its holders apart. Kept through a restart with the number.
+pub const ROOT_POOL: u64 = 1 << 63;
 
 /// One open file or directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +163,10 @@ pub struct Node {
     /// read, as POSIX lets anyone who may write a file stamp it
     /// (futimens on a descriptor opened O_RDONLY).
     pub may_touch: bool,
+    /// Whether what is in it may be read through its channel: false only
+    /// for a file opened with open::WRITE and without open::READ - written
+    /// only (`gives_contents`), whatever `access` says of changing it.
+    pub reads: bool,
     /// A file removed while open: it waits in REMOVED.
     removed: bool,
     /// A directory that was removed: there is nothing here any more.
@@ -105,6 +176,15 @@ pub struct Node {
     /// Kept by every node opened from it - a channel's rights only
     /// narrow.
     pub view: Option<Arc<View>>,
+    /// Whose channel this is, as far as the service can tell
+    /// (unix-named-2): a node opened on one of the root's two channels
+    /// starts a client of its own - a session's view, its directory in
+    /// /tmp, a program's private root - and every node opened from it,
+    /// and its twins, are that client's too. The roots are clients 0 and
+    /// 1, shared by every program given them. What the service limits
+    /// per client (a named socket's ports, `sockets::CLIENT_PORTS_MAX`)
+    /// is counted by it.
+    pub client: u64,
 }
 
 /// Every node the service has open.
@@ -122,6 +202,30 @@ pub struct Nodes {
     /// service may answer an OPEN that only made an empty file before
     /// that is committed - not one that emptied a file.
     pub last_opened: Opened,
+    /// The client the next node opened on a root's channel starts
+    /// (`Node::client`): never given twice while the service runs.
+    next_client: u64,
+    /// The clients a service before this one numbered, by their old
+    /// numbers, as this one numbers them (`restored_client`): its nodes
+    /// and ports come back from its hold as their clients' still.
+    restored_clients: BTreeMap<u64, u64>,
+    /// The client given the nodes of a record from before clients were
+    /// kept, by their view's home (`restore`).
+    restored_homes: BTreeMap<String, u64>,
+    /// Whether this service answers the tests' requests (CRASH, STALL)
+    /// at all - on its own root channel, and only when its store can be
+    /// changed. Off unless the service turns it on: the file service
+    /// does (the disk's, and the kernel's selftest's); /tmp, /dev,
+    /// /system, /proc and /mnt do not - every session is given some of
+    /// them, and one program must not stop or hold what all wait on
+    /// (k275-chooser-1, the last check).
+    pub test_requests: bool,
+    /// The open nodes whose description (`describe`) a request changed -
+    /// renamed, or under a directory renamed; set aside in REMOVED, or
+    /// put back - for the service to keep again with its hold (K146,
+    /// hold-rekeep-1): only those, not every open node. None until
+    /// `track_moves`: a table no service empties notes nothing.
+    moved: Option<Vec<NodeId>>,
 }
 
 /// What an OPEN changed in the store (`Nodes::last_opened`).
@@ -140,23 +244,98 @@ impl Nodes {
     /// The table, with the root open twice (ROOT, ROOT_READ_ONLY); and
     /// whatever a service that stopped left in REMOVED, removed.
     pub fn new(store: &mut impl Store) -> Nodes {
-        let root = |access| Some(Node { path: String::new(), kind: Kind::Directory, access, may_touch: access == Access::ReadWrite, removed: false, gone: false, view: None });
-        let nodes = Nodes { slots: alloc::vec![root(Access::ReadWrite), root(Access::ReadOnly)], next_removed: 0, watching: false, changes: Vec::new(), last_opened: Opened::Unchanged };
+        let root = |access, client| Some(Node { path: String::new(), kind: Kind::Directory, access, may_touch: access == Access::ReadWrite, reads: true, removed: false, gone: false, view: None, client });
+        let mut nodes = Nodes {
+            slots: alloc::vec![root(Access::ReadWrite, ROOT as u64), root(Access::ReadOnly, ROOT_READ_ONLY as u64)],
+            next_removed: 0,
+            watching: false,
+            changes: Vec::new(),
+            last_opened: Opened::Unchanged,
+            test_requests: false,
+            next_client: ROOT_READ_ONLY as u64 + 1,
+            restored_clients: BTreeMap::new(),
+            restored_homes: BTreeMap::new(),
+            moved: None,
+        };
+        // The live tree's REMOVED, and each writable clone's (j114-rest-1).
+        let mut clones: Vec<String> = Vec::new();
+        let _ = store.list(CLONES, 0, &mut |name, kind, _| {
+            if kind == Kind::Directory {
+                clones.push(format!("{CLONES}/{name}"));
+            }
+            true
+        });
+        nodes.tidy_removed(store, "");
+        for clone in &clones {
+            nodes.tidy_removed(store, clone);
+        }
+        nodes
+    }
+
+    /// The REMOVED of the tree whose root is `root` ("" the live one;
+    /// `.clones/NAME`) emptied of every file no open node waits on, and
+    /// removed if that leaves it empty.
+    fn tidy_removed(&mut self, store: &mut impl Store, root: &str) {
+        let dir = at_root(root, REMOVED);
         let mut left: Vec<String> = Vec::new();
-        let _ = store.list(REMOVED, 0, &mut |name, _, _| {
-            left.push(format!("{REMOVED}/{name}"));
+        let _ = store.list(&dir, 0, &mut |name, _, _| {
+            left.push(format!("{dir}/{name}"));
             true
         });
         for path in &left {
-            let _ = store.remove(path);
+            if !self.slots.iter().flatten().any(|node| node.removed && !node.gone && node.path == *path) {
+                let _ = store.remove(path);
+            }
         }
-        let _ = store.remove(REMOVED);
-        nodes
+        let _ = store.remove(&dir);
+    }
+
+    /// The tree whose root is `root` was replaced behind the requests
+    /// (`crate::replaced_tree`, j114-rest-1): rolled back, or a clone
+    /// made or deleted. The files that waited in its REMOVED went with
+    /// it - their nodes find nothing - and what is there now (the
+    /// snapshot's own, which waited for nodes long closed) is removed;
+    /// a tree that is gone takes every node in it.
+    pub fn tree_replaced(&mut self, store: &mut impl Store, root: &str) {
+        let dir = at_root(root, REMOVED);
+        let prefix = format!("{dir}/");
+        let tree_gone = !root.is_empty() && store.stat(root).is_err();
+        let inside = format!("{root}/");
+        for node in self.slots.iter_mut().flatten() {
+            let in_tree = !root.is_empty() && (node.path == root || node.path.starts_with(&inside));
+            if (node.removed && node.path.starts_with(&prefix)) || (tree_gone && in_tree) {
+                node.gone = true;
+            }
+        }
+        self.tidy_removed(store, root);
     }
 
     /// The node `id` stands for, if it is open.
     pub fn get(&self, id: NodeId) -> Option<&Node> {
         self.slots.get(id).and_then(Option::as_ref)
+    }
+
+    /// From now on, the nodes a request moves are noted, for
+    /// `take_moved` (a service with a hold, K146).
+    pub fn track_moves(&mut self) {
+        self.moved.get_or_insert_with(Vec::new);
+    }
+
+    /// The open nodes moved since the last call - those whose
+    /// description changed - sorted, each once; and the list emptied.
+    pub fn take_moved(&mut self) -> Vec<NodeId> {
+        let Some(moved) = self.moved.as_mut() else { return Vec::new() };
+        let mut moved = core::mem::take(moved);
+        moved.sort_unstable();
+        moved.dedup();
+        moved
+    }
+
+    /// Notes node `id` as moved, if moves are tracked.
+    fn note_moved(moved: &mut Option<Vec<NodeId>>, id: NodeId) {
+        if let Some(moved) = moved {
+            moved.push(id);
+        }
     }
 
     /// How many files and directories are open, the root's two not
@@ -195,8 +374,9 @@ impl Nodes {
             return Err(Status::BadName);
         }
         let path = if node.path.is_empty() { names(name).collect::<Vec<_>>().join("/") } else { format!("{}/{}", node.path, names(name).collect::<Vec<_>>().join("/")) };
-        // Reached through a name: REMOVED is the service's own.
-        if names(&path).next() == Some(REMOVED) {
+        // Reached through a name: REMOVED is the service's own (a
+        // clone's too, j114-rest-1).
+        if in_removed(&path) {
             return Err(Status::NotFound);
         }
         if path.len() > protocol::NAME_MAX {
@@ -220,9 +400,66 @@ impl Nodes {
         Ok((path, node.access))
     }
 
+    /// NotPermitted if `op` would give what is in node `id`'s file and
+    /// the file was opened to write only (`Node::reads`).
+    fn may_read(&self, id: NodeId, op: u8) -> Result<(), Status> {
+        match self.get(id) {
+            Some(node) if !node.reads && gives_contents(op) => Err(Status::NotPermitted),
+            _ => Ok(()),
+        }
+    }
+
     /// The view node `id` was opened through, if any (K108).
     pub fn view(&self, id: NodeId) -> Option<Arc<View>> {
         self.get(id).and_then(|node| node.view.clone())
+    }
+
+    /// Whether node `id`'s channel may be given the table of changes (the
+    /// files protocol's CHANGES, j115-rest-1, `crate::changes`): the root
+    /// itself, opened as a directory - a client's private root, a twin of
+    /// it - and not through a user's view. The table tells of changes
+    /// anywhere on the volume by paths from the root: a view may not even
+    /// know that a name exists, and a client of a directory below sends
+    /// paths from there.
+    pub fn hands_changes(&self, id: NodeId) -> bool {
+        self.get(id).is_some_and(|node| node.kind == Kind::Directory && node.path.is_empty() && node.view.is_none())
+    }
+
+    /// The client node `id`'s channel is (`Node::client`), if it is open.
+    pub fn client(&self, id: NodeId) -> Option<u64> {
+        self.get(id).map(|node| node.client)
+    }
+
+    /// The client a node opened on node `id`'s channel is: a new one if
+    /// `id` is a root's, else `id`'s own.
+    fn client_from(&mut self, id: NodeId) -> u64 {
+        match self.get(id) {
+            Some(node) if id != ROOT && id != ROOT_READ_ONLY => node.client,
+            _ => self.new_client(),
+        }
+    }
+
+    fn new_client(&mut self) -> u64 {
+        let client = self.next_client;
+        self.next_client += 1;
+        client
+    }
+
+    /// The client that the service before this one numbered `old` is
+    /// here (unix-named-2's second review): its nodes and ports, taken
+    /// back from the hold, are one client's still - counted together
+    /// against its share - and never taken for a client this service
+    /// numbered itself. The roots' clients are the roots' here too.
+    pub fn restored_client(&mut self, old: u64) -> u64 {
+        if old == ROOT as u64 || old == ROOT_READ_ONLY as u64 {
+            return old;
+        }
+        if let Some(&client) = self.restored_clients.get(&old) {
+            return client;
+        }
+        let client = self.new_client() | (old & ROOT_POOL);
+        self.restored_clients.insert(old, client);
+        client
     }
 
     /// Answers one request that came on node `id`'s channel with only a
@@ -247,6 +484,12 @@ impl Nodes {
     /// length. Where the link is, the answer says in the bytes of the
     /// name the client sent, its parts joined by "/" as `names` gives
     /// them: the client goes on from the target, through its own mounts.
+    /// `link_reply`, for a request served outside `serve` - SOCK_BIND's
+    /// and SOCK_CONNECT's (unix-named-1, `crate::sockets`).
+    pub fn link_answer(&self, store: &mut impl Store, id: NodeId, status: Status, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+        self.link_reply(store, id, status, message, reply)
+    }
+
     fn link_reply(&self, store: &mut impl Store, id: NodeId, status: Status, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
         if !matches!(status, Status::NotFound | Status::NotDirectory | Status::Link) {
             return None;
@@ -263,6 +506,7 @@ impl Nodes {
 
     fn answer(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], out: &mut [u8]) -> Result<usize, Status> {
         let request = Request::decode(message).ok_or(Status::BadRequest)?;
+        self.may_read(id, request.op)?;
         let (path, mut access) = self.resolve(id, request.name)?;
         // A file's own channel, opened to read from one that may change
         // files: it may still stamp the file.
@@ -275,7 +519,29 @@ impl Nodes {
         // removed through a path in a home, they would still be the whole
         // volume's - every user's queries broken, every write slowed
         // (escape-files-1, K248's view fuzzer, found them answered Ok).
-        if matches!(request.op, protocol::CRASH | protocol::STALL | protocol::MKINDEX | protocol::RMINDEX) && self.get(id).is_some_and(|node| node.view.is_some()) {
+        // Nor empty the block cache, which serves everyone (DROP_CACHE).
+        if matches!(request.op, protocol::CRASH | protocol::STALL | protocol::DROP_CACHE | protocol::MKINDEX | protocol::RMINDEX) && self.get(id).is_some_and(|node| node.view.is_some()) {
+            return Err(Status::NotPermitted);
+        }
+        // A wiped removal (k184-wipe-1) writes over the whole disk's free
+        // space, as TRIM's wipe, which only the root channel may ask: not
+        // a user's view's to ask.
+        if request.op == protocol::REMOVE && request.number == protocol::REMOVE_WIPED && self.get(id).is_some_and(|node| node.view.is_some()) {
+            return Err(Status::NotPermitted);
+        }
+        // Nor by a service that has not turned them on (`test_requests`:
+        // the file service only), nor through any channel but the
+        // service's own root: not a file's - what a program is given to
+        // write a save or read an open (the file chooser) - nor a
+        // directory's opened from it, which every user session has (its
+        // `tmp`, a mount's channel); nor the root's of a store nothing
+        // can change. One program would stop or hold a service every
+        // program waits on, again and again (k275-chooser-1, the third
+        // and final reviews, the last check). The tests send them on the
+        // file service's root channel (survive, poisoned, the shell's
+        // `fs stall`, fscheck); its read-only root's is answered ReadOnly
+        // below, as it was.
+        if matches!(request.op, protocol::CRASH | protocol::STALL) && (!self.test_requests || (id != ROOT && id != ROOT_READ_ONLY) || store.read_only()) {
             return Err(Status::NotPermitted);
         }
         let changes = matches!(request.op, protocol::REMOVE | protocol::RENAME | protocol::LINK);
@@ -304,7 +570,7 @@ impl Nodes {
         };
         let view = self.view(id);
         let answered = match (request.op, &view) {
-            (protocol::LIST, Some(view)) => list_seen(store, &path, request.number, out, view),
+            (protocol::LIST, Some(view)) => list_seen(store, &path, request.number, protocol::wants_ids(request.data), out, view),
             (protocol::QUERY, Some(view)) => {
                 let text = core::str::from_utf8(request.data).map_err(|_| Status::BadQuery)?;
                 let found = store.query(&path, text)?;
@@ -348,13 +614,14 @@ impl Nodes {
         let path = String::from(path);
         let request = *request;
         match request.op {
+            protocol::REMOVE if request.number == protocol::REMOVE_WIPED => self.remove_wiped(store, &path, out),
             protocol::REMOVE => self.remove(store, &path).map(|()| 0),
             protocol::RENAME => self.rename(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
-            protocol::LINK => store.link(&path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
+            protocol::LINK => crate::link_node(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             // A file's removal or replacement is the service's business
             // alone: the bytes of REMOVED itself are not for listing.
-            protocol::LIST | protocol::QUERY if path.is_empty() => {
-                let hidden = self.hidden_place(store);
+            protocol::LIST | protocol::QUERY if holds_removed(&path) => {
+                let hidden = self.hidden_place(store, &path);
                 crate::answer_request(store, access, &Request { name: &path, ..request }, out, hidden.map(|place| (REMOVED, place)))
             }
             // Needs the handle that comes with it: not a request for a
@@ -364,13 +631,13 @@ impl Nodes {
         }
     }
 
-    /// Where REMOVED is among the root's names, if it is there: how many
-    /// come before it.
-    fn hidden_place(&self, store: &mut impl Store) -> Option<usize> {
-        store.stat(REMOVED).ok()?;
+    /// Where REMOVED is among the names of the tree's root `root`, if it
+    /// is there: how many come before it.
+    fn hidden_place(&self, store: &mut impl Store, root: &str) -> Option<usize> {
+        store.stat(&at_root(root, REMOVED)).ok()?;
         let mut place = 0;
         let mut found = false;
-        let _ = store.list("", 0, &mut |name, _, _| {
+        let _ = store.list(root, 0, &mut |name, _, _| {
             if name == REMOVED {
                 found = true;
                 return false;
@@ -412,13 +679,18 @@ impl Nodes {
             return self.open_view(store, id, request.name, flags, out);
         }
         let (path, mut access) = self.resolve(id, request.name)?;
+        let writes = flags & open::WRITE != 0;
+        // From a file written only: never a channel that reads (asked
+        // with READ, or without WRITE - an open to read).
+        if self.get(id).is_some_and(|node| !node.reads) && (flags & open::READ != 0 || !writes) {
+            return Err(Status::NotPermitted);
+        }
         // The home through its view (K108): not changed itself, but open
         // to change what is in it - each name then checked as it comes.
         if let Some(node) = self.get(id).filter(|node| node.view.as_ref().is_some_and(|view| view.home == path)) {
             access = node.access;
         }
         let access = if store.read_only() { Access::ReadOnly } else { access };
-        let writes = flags & open::WRITE != 0;
         if (writes || flags & open::CREATE != 0) && access == Access::ReadOnly {
             return Err(Status::ReadOnly);
         }
@@ -428,12 +700,19 @@ impl Nodes {
         let exclusive = flags & (open::CREATE | open::EXCLUSIVE) == open::CREATE | open::EXCLUSIVE;
         let kind = match store.stat(&path) {
             Ok(_) if exclusive => return Err(Status::Exists),
+            // O_NOFOLLOW (k264-3): refused here, in the request that
+            // would open it - a client that looked first and then opened
+            // could be given a link put there in between.
+            Ok((Kind::Symlink, _)) if flags & open::NOFOLLOW != 0 => return Err(Status::IsLink),
             // A symbolic link is followed by the client: the reply says
             // where it points (`link_reply`).
             Ok((Kind::Symlink, _)) => return Err(Status::Link),
             Ok((Kind::Directory, _)) if flags & open::DIRECTORY == 0 => return Err(Status::IsDirectory),
             Ok((Kind::Directory, _)) if flags & open::TRUNCATE != 0 => return Err(Status::IsDirectory),
-            Ok((Kind::File, _)) if flags & open::DIRECTORY != 0 => return Err(Status::NotDirectory),
+            Ok((Kind::File | Kind::Socket, _)) if flags & open::DIRECTORY != 0 => return Err(Status::NotDirectory),
+            // A socket's name is connected to, never opened (unix-named-1;
+            // Linux's open says ENXIO).
+            Ok((Kind::Socket, _)) => return Err(Status::NotSupported),
             Ok((Kind::File, _)) if writes && flags & open::TRUNCATE != 0 => {
                 store.truncate(&path, 0)?;
                 self.last_opened = Opened::Emptied;
@@ -457,8 +736,13 @@ impl Nodes {
         // The new channel allows no more than the one it was asked on.
         let may_touch = access == Access::ReadWrite;
         let access = if writes { access } else { Access::ReadOnly };
+        // A file asked to write and not to read is written only. (A
+        // directory is always read: what it gives is its names, which
+        // every open of it is for.)
+        let reads = !(kind == Kind::File && writes && flags & open::READ == 0);
         let view = self.view(id);
-        let node = Node { path, kind, access, may_touch, removed: false, gone: false, view };
+        let client = self.client_from(id);
+        let node = Node { path, kind, access, may_touch, reads, removed: false, gone: false, view, client };
         let length = crate::answer_request(store, access, &Request { op: protocol::STAT, name: &node.path, number: 0, data: &[] }, out, None)?;
         if let Some(view) = &node.view {
             hide_size(view, &node.path, out);
@@ -487,7 +771,64 @@ impl Nodes {
         let access = if flags & open::WRITE != 0 && !store.read_only() { Access::ReadWrite } else { Access::ReadOnly };
         let length = crate::answer_request(store, Access::ReadOnly, &Request { op: protocol::STAT, name: "", number: 0, data: &[] }, out, None)?;
         hide_size(&view, "", out);
-        let node = Node { path: String::new(), kind: Kind::Directory, access, may_touch: false, removed: false, gone: false, view: Some(view) };
+        let client = self.new_client();
+        let node = Node { path: String::new(), kind: Kind::Directory, access, may_touch: false, reads: true, removed: false, gone: false, view: Some(view), client };
+        Ok((length, self.insert(node)))
+    }
+
+    /// An OPEN with open::TWIN (j115-13) - its HERE already taken off -
+    /// on directory `id`'s channel: a second node the same as `id` in
+    /// everything (path, access, view), so that a name sent on the new
+    /// channel means what it means on this one, and is allowed or
+    /// refused the same. As `open` replies. Counted as any open node, and
+    /// refused Busy past three quarters of OPEN_MAX: the client then goes
+    /// on with `id`'s channel. A twin for sockets (open::SOCKETS) is
+    /// refused only at OPEN_MAX.
+    pub fn twin(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<NodeId>) {
+        self.last_opened = Opened::Unchanged;
+        match self.twinned(store, id, message, &mut reply[1..]) {
+            Ok((length, node)) => {
+                reply[0] = Status::Ok as u8;
+                (1 + length, Some(node))
+            }
+            Err(status) => {
+                reply[0] = status as u8;
+                (1, None)
+            }
+        }
+    }
+
+    fn twinned(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], out: &mut [u8]) -> Result<(usize, NodeId), Status> {
+        let request = Request::decode(message).filter(|request| request.op == protocol::OPEN).ok_or(Status::BadRequest)?;
+        if request.number & !open::SOCKETS != open::TWIN || !request.name.is_empty() {
+            return Err(Status::BadRequest);
+        }
+        let for_sockets = request.number & open::SOCKETS != 0;
+        let node = self.get(id).ok_or(Status::BadRequest)?;
+        if node.gone {
+            return Err(Status::NotFound);
+        }
+        if node.kind != Kind::Directory {
+            return Err(Status::NotDirectory);
+        }
+        // A private root only saves time: refused while a quarter of the
+        // table is all that is left, so that clients' twins never take
+        // the room their real opens need - the client goes on without
+        // (Busy). A twin for sockets (open::SOCKETS) is needed - its
+        // requests go nowhere else - so it may take that last quarter, as
+        // an open may.
+        let most = if for_sockets { protocol::OPEN_MAX } else { protocol::OPEN_MAX / 4 * 3 };
+        if self.open_count() >= most {
+            return Err(Status::Busy);
+        }
+        let node = Node { path: node.path.clone(), kind: Kind::Directory, access: node.access, may_touch: node.may_touch, reads: true, removed: false, gone: false, view: node.view.clone(), client: node.client };
+        // A twin of a root's channel is a program's private root: a
+        // client of its own, as any node opened there.
+        let node = if id == ROOT || id == ROOT_READ_ONLY { Node { client: self.new_client() | ROOT_POOL, ..node } } else { node };
+        let length = crate::answer_request(store, Access::ReadOnly, &Request { op: protocol::STAT, name: &node.path, number: 0, data: &[] }, out, None)?;
+        if let Some(view) = &node.view {
+            hide_size(view, &node.path, out);
+        }
         Ok((length, self.insert(node)))
     }
 
@@ -537,25 +878,51 @@ impl Nodes {
     fn mapped(&self, store: &mut impl Store, id: NodeId, message: &[u8]) -> Result<MapTarget, Status> {
         let request = Request::decode(message).filter(|request| request.op == protocol::MAP).ok_or(Status::BadRequest)?;
         let offset = request.number;
-        let length = <[u8; 8]>::try_from(request.data).map(u64::from_le_bytes).map_err(|_| Status::BadRequest)?;
-        if offset % protocol::MAP_ALIGN != 0 || length == 0 {
+        // The length, and the flags after it if there are any.
+        let word = |at: usize| request.data.get(at..at + 8).map(|bytes| u64::from_le_bytes(bytes.try_into().expect("8 bytes")));
+        let (length, flags) = match request.data.len() {
+            8 => (word(0), Some(0)),
+            16 => (word(0), word(8)),
+            _ => (None, None),
+        };
+        let (Some(length), Some(flags)) = (length, flags) else {
+            return Err(Status::BadRequest);
+        };
+        let known = protocol::MAP_PROGRAM | protocol::MAP_PAGED | protocol::MAP_SHARE | protocol::MAP_SHARE_WRITE | protocol::MAP_SHARE_READS;
+        if offset % protocol::MAP_ALIGN != 0 || length == 0 || flags & !known != 0 {
             return Err(Status::BadRequest);
         }
-        if length > protocol::MAP_MAX {
+        // Shared (j79-shared-1): alone, or with MAP_SHARE_WRITE.
+        let share = flags & protocol::MAP_SHARE != 0;
+        let write = flags & protocol::MAP_SHARE_WRITE != 0;
+        // To read from (fs-pages-2): with MAP_SHARE alone.
+        let reads = flags & protocol::MAP_SHARE_READS != 0;
+        if (write && !share) || (reads && (!share || write)) || (share && flags & (protocol::MAP_PROGRAM | protocol::MAP_PAGED) != 0) {
+            return Err(Status::BadRequest);
+        }
+        let paged = flags & protocol::MAP_PAGED != 0;
+        if length > if paged || share { protocol::PAGED_MAX } else { protocol::MAP_MAX } {
             return Err(Status::TooBig);
         }
-        let (path, _) = self.resolve(id, request.name)?;
+        // Mapped to read or to write, the pages hold what is in the file.
+        self.may_read(id, request.op)?;
+        let (path, access) = self.resolve(id, request.name)?;
+        if write && access == Access::ReadOnly {
+            return Err(Status::ReadOnly);
+        }
         let size = match store.stat(&path)? {
             (Kind::File, size) => size,
             (Kind::Directory, _) => return Err(Status::IsDirectory),
             // Followed by the client, as for OPEN (`link_reply`).
             (Kind::Symlink, _) => return Err(Status::Link),
+            // A socket's name holds no bytes (unix-named-1).
+            (Kind::Socket, _) => return Err(Status::NotSupported),
         };
         let stamp = store.stamp(&path)?;
         let links = store.metadata(&path)?.links;
         let cache = crate::mapcache::cacheable(&path, links);
         let file_bytes = size.saturating_sub(offset).min(length);
-        Ok(MapTarget { key: crate::mapcache::Key { path, stamp, size, offset, length }, file_bytes, cache })
+        Ok(MapTarget { key: crate::mapcache::Key { path, stamp, size, offset, length }, file_bytes, cache, program: flags & protocol::MAP_PROGRAM != 0, paged, share, write, reads })
     }
 
     /// The changes noted since the last time: for the service to tell
@@ -611,11 +978,17 @@ impl Nodes {
                 let (path, _) = self.resolve(id, request.name)?;
                 match store.stat(&path)?.0 {
                     Kind::Symlink => return Err(Status::Link),
-                    Kind::File => return Err(Status::NotDirectory),
+                    Kind::File | Kind::Socket => return Err(Status::NotDirectory),
                     Kind::Directory => {}
                 }
                 let text = core::str::from_utf8(request.data).map_err(|_| Status::BadQuery)?;
-                crate::live::Live::new(store, &path, text, self.view(id))
+                // Flags (live-links-1): a bit no service knows is refused,
+                // so a later one is never taken for nothing asked.
+                if request.number & !protocol::LIVE_MOVES != 0 {
+                    return Err(Status::BadRequest);
+                }
+                let live = crate::live::Live::new(store, &path, text, self.view(id))?;
+                Ok(crate::live::Live { moves: request.number & protocol::LIVE_MOVES != 0, ..live })
             });
         match answer {
             Ok(live) => {
@@ -642,12 +1015,16 @@ impl Nodes {
             return None;
         }
         let node = self.slots.get(id)?.as_ref()?;
-        let mut bytes = Vec::with_capacity(4 + node.path.len());
+        let mut bytes = Vec::with_capacity(12 + node.path.len());
         // The fourth byte: 1 if removed, and VIEWED if it has a view - so a
         // view's record cut before its home is refused, not taken for a
-        // node of the root (TheJat-WSL, mail 164).
-        let flags = u8::from(node.removed) | if node.view.is_some() { VIEWED } else { 0 };
+        // node of the root (TheJat-WSL, mail 164) - and CLIENT: its client
+        // (u64 LE) follows (unix-named-2's second review). And WRITTEN_ONLY
+        // for a file opened to write only (k275-chooser-1): kept without
+        // it, the node would come back readable.
+        let flags = u8::from(node.removed) | if node.view.is_some() { VIEWED } else { 0 } | CLIENT | if node.reads { 0 } else { WRITTEN_ONLY };
         bytes.extend_from_slice(&[node.kind as u8, u8::from(node.access == Access::ReadOnly), u8::from(node.may_touch), flags]);
+        bytes.extend_from_slice(&node.client.to_le_bytes());
         bytes.extend_from_slice(node.path.as_bytes());
         // A view's home after a 0 byte, which no path holds (K108): a
         // node kept without it would come back seeing everything.
@@ -665,9 +1042,15 @@ impl Nodes {
     /// kept as described: the file may well be there when the disk is.
     pub fn restore(&mut self, store: &mut impl Store, bytes: &[u8]) -> Option<NodeId> {
         let (&[kind, read_only, may_touch, flags], rest) = (bytes.first_chunk::<4>()?, bytes.get(4..)?);
-        if flags & !(1 | VIEWED) != 0 {
+        if flags & !(1 | VIEWED | CLIENT | WRITTEN_ONLY) != 0 || (flags & WRITTEN_ONLY != 0 && Kind::from_u8(kind) != Kind::File) {
             return None;
         }
+        // Its client, as the service before numbered it - none in a
+        // record from before they were kept.
+        let (old_client, rest) = match flags & CLIENT {
+            0 => (None, rest),
+            _ => (Some(u64::from_le_bytes(*rest.first_chunk::<8>()?)), rest.get(8..)?),
+        };
         let removed = flags & 1;
         let (path, home) = match (rest.iter().position(|&b| b == 0), flags & VIEWED != 0) {
             (Some(at), true) => (&rest[..at], Some(core::str::from_utf8(&rest[at + 1..]).ok()?)),
@@ -686,7 +1069,22 @@ impl Nodes {
             Some(home) => Some(View::restore(store, home)?),
             None => None,
         };
-        let node = Node { path, kind, access, may_touch: may_touch == 1, removed: removed == 1, gone: false, view };
+        // Its client's still (`restored_client`). From a record that
+        // kept none: a view's nodes, by their home, one client - a
+        // session's - and any other a client of its own.
+        let client = match (old_client, &view) {
+            (Some(old), _) => self.restored_client(old),
+            (None, Some(view)) => match self.restored_homes.get(view.describe()) {
+                Some(&client) => client,
+                None => {
+                    let client = self.new_client();
+                    self.restored_homes.insert(String::from(view.describe()), client);
+                    client
+                }
+            },
+            (None, None) => self.new_client(),
+        };
+        let node = Node { path, kind, access, may_touch: may_touch == 1, reads: flags & WRITTEN_ONLY == 0, removed: removed == 1, gone: false, view, client };
         Some(self.insert(node))
     }
 
@@ -695,18 +1093,18 @@ impl Nodes {
             return;
         }
         let Some(node) = self.slots.get_mut(id).and_then(Option::take) else { return };
-        if node.removed && !self.slots.iter().flatten().any(|other| other.path == node.path) {
+        if node.removed && !node.gone && !self.slots.iter().flatten().any(|other| other.path == node.path) {
             let _ = store.remove(&node.path);
             // Empty now? Then it goes too (a directory with files in it
             // is refused, and stays).
-            let _ = store.remove(REMOVED);
+            let _ = store.remove(&removed_dir(&node.path));
         }
     }
 
     /// A READ_INTO on node `id`'s channel: as `crate::serve_into`.
-    pub fn serve_into(&self, store: &mut impl Store, id: NodeId, message: &[u8], into: &mut [u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+    pub fn serve_into(&self, store: &mut impl Store, id: NodeId, message: &[u8], into: &mut (impl crate::IntoMemory + ?Sized), reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
         let request = Request::decode(message).filter(|request| matches!(request.op, protocol::READ_INTO | protocol::READ_INTO_AT))?;
-        Some(match self.resolve(id, request.name) {
+        Some(match self.may_read(id, request.op).and_then(|()| self.resolve(id, request.name)) {
             Ok((path, _)) => crate::serve_into_request(store, &Request { name: &path, ..request }, into, reply),
             Err(status) => {
                 reply[0] = status as u8;
@@ -716,7 +1114,7 @@ impl Nodes {
     }
 
     /// A WRITE_FROM on node `id`'s channel: as `crate::serve_from`.
-    pub fn serve_from(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], from: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+    pub fn serve_from(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], from: &mut (impl crate::FromMemory + ?Sized), reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
         let request = Request::decode(message).filter(|request| request.op == protocol::WRITE_FROM)?;
         Some(match self.resolve(id, request.name) {
             Ok((path, access)) => {
@@ -739,6 +1137,7 @@ impl Nodes {
     pub fn open_stream(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Stream>) {
         let resolved = Request::decode(message)
             .ok_or(Status::BadRequest)
+            .and_then(|request| self.may_read(id, request.op).map(|()| request))
             .and_then(|request| self.resolve(id, request.name).map(|(path, access)| (request, path, access)));
         match resolved {
             Ok((request, path, access)) => {
@@ -765,20 +1164,24 @@ impl Nodes {
     /// Moves the file at `path`, which is open, into REMOVED; its nodes
     /// go with it.
     fn set_aside(&mut self, store: &mut impl Store, path: &str) -> Result<(), Status> {
-        match store.make_directory(REMOVED) {
+        // Its own tree's REMOVED: a clone's file waits in the clone's.
+        let dir = removed_dir(path);
+        match store.make_directory(&dir) {
             Ok(()) | Err(Status::Exists) => {}
             Err(status) => return Err(status),
         }
-        let aside = format!("{REMOVED}/{}", self.next_removed);
+        let aside = format!("{dir}/{}", self.next_removed);
         self.next_removed += 1;
         if let Err(status) = store.rename(path, &aside) {
-            let _ = store.remove(REMOVED); // made for nothing, if empty
+            let _ = store.remove(&dir); // made for nothing, if empty
             return Err(status);
         }
-        for node in self.slots.iter_mut().flatten() {
+        for (id, slot) in self.slots.iter_mut().enumerate() {
+            let Some(node) = slot else { continue };
             if node.kind == Kind::File && !node.removed && node.path == path {
                 node.path = aside.clone();
                 node.removed = true;
+                Self::note_moved(&mut self.moved, id);
             }
         }
         Ok(())
@@ -801,6 +1204,19 @@ impl Nodes {
         store.remove(path)?;
         self.forget(path);
         Ok(())
+    }
+
+    /// REMOVE with REMOVE_WIPED `path` (k184-wipe-1): a file nobody has
+    /// open - an open one's reader keeps its bytes, which no wipe then
+    /// reaches (Busy) - removed and its bytes wiped (`Store::remove_wiped`).
+    /// The answer: WIPED, then what was done.
+    fn remove_wiped(&mut self, store: &mut impl Store, path: &str, out: &mut [u8]) -> Result<usize, Status> {
+        if store.stat(path)?.0 == Kind::File && self.file_open(path) {
+            return Err(Status::Busy);
+        }
+        let length = crate::remove_wiped(store, path, out)?;
+        self.forget(path);
+        Ok(length)
     }
 
     /// Nodes on `path`, which is not there any more, find nothing.
@@ -837,14 +1253,17 @@ impl Nodes {
             return Ok(());
         }
         let inside = format!("{from}/");
-        for node in self.slots.iter_mut().flatten() {
+        for (id, slot) in self.slots.iter_mut().enumerate() {
+            let Some(node) = slot else { continue };
             if node.removed || node.gone {
                 continue;
             }
             if node.path == from {
                 node.path = String::from(to);
+                Self::note_moved(&mut self.moved, id);
             } else if let Some(rest) = node.path.strip_prefix(&inside) {
                 node.path = format!("{to}/{rest}");
+                Self::note_moved(&mut self.moved, id);
             }
         }
         Ok(())
@@ -853,15 +1272,18 @@ impl Nodes {
     /// Undoes `set_aside` of the file that was at `path`: the rename it
     /// was for failed.
     fn put_back(&mut self, store: &mut impl Store, path: &str) {
-        let aside = format!("{REMOVED}/{}", self.next_removed - 1);
+        let dir = removed_dir(path);
+        let aside = format!("{dir}/{}", self.next_removed - 1);
         if store.rename(&aside, path).is_ok() {
-            for node in self.slots.iter_mut().flatten() {
+            for (id, slot) in self.slots.iter_mut().enumerate() {
+                let Some(node) = slot else { continue };
                 if node.removed && node.path == aside {
                     node.path = String::from(path);
                     node.removed = false;
+                    Self::note_moved(&mut self.moved, id);
                 }
             }
-            let _ = store.remove(REMOVED);
+            let _ = store.remove(&dir);
         }
     }
 }
@@ -873,10 +1295,11 @@ fn join(dir: &str, name: &str) -> String {
 
 /// LIST through a view (K108): only the names it shows, counted from
 /// `from` among those - so a client that pages on sees each once.
-fn list_seen(store: &mut impl Store, dir: &str, from: u64, out: &mut [u8], view: &View) -> Result<usize, Status> {
+fn list_seen(store: &mut impl Store, dir: &str, from: u64, ids: bool, out: &mut [u8], view: &View) -> Result<usize, Status> {
     let from = usize::try_from(from).unwrap_or(usize::MAX);
-    let (mut at, mut seen) = (0, 0);
-    store.list(dir, 0, &mut |name, kind, size| {
+    let mut seen = 0;
+    let mut listing = protocol::Listing::new(out, ids);
+    store.list_identified(dir, 0, &mut |name, kind, size, file| {
         if !view.visible(&join(dir, name)) {
             return true;
         }
@@ -884,23 +1307,62 @@ fn list_seen(store: &mut impl Store, dir: &str, from: u64, out: &mut [u8], view:
         if seen <= from {
             return true;
         }
-        let entry = 1 + name.len() + 1 + 8;
-        if at + entry > out.len() {
-            return false;
-        }
-        out[at] = name.len() as u8;
-        out[at + 1..at + 1 + name.len()].copy_from_slice(name.as_bytes());
-        out[at + 1 + name.len()] = kind as u8;
         let size = if kind == Kind::Directory && !view.mine(&join(dir, name)) { 0 } else { size };
-        out[at + 2 + name.len()..at + entry].copy_from_slice(&size.to_le_bytes());
-        at += entry;
-        true
+        listing.add(name, kind, size, file)
     })?;
-    Ok(at)
+    Ok(listing.length())
+}
+
+/// Whether request `op` gives what is in a file - its bytes, or its
+/// attributes - and so is refused on a file's channel opened to write
+/// only (`Node::reads`). MAP is here whether it is asked for reading or
+/// writing: the pages hold the file's bytes either way. The attributes
+/// (ATTRS, ATTR_READ) are user data on TaajFS (J111's tags, ratings),
+/// and a kept save's file is given the replaced file's before the
+/// rename (`save::put_in_place`): the channel is the whole permission
+/// here, as Linux's inode MAY_READ check is there. LIST, QUERY and
+/// READLINK no file answers at all (NotDirectory, not a link): here so
+/// that none ever could. (`no_request_on_a_write_only_channel_gives_what_
+/// the_file_holds` sends every request byte there is.)
+///
+/// ATTR_REMOVE too, though a change: its Ok or NoAttribute would tell
+/// whether the file has an attribute of a name, one guess at a time
+/// (the third review). Linux lets O_WRONLY remove one; here fremovexattr
+/// on such a descriptor is EPERM.
+///
+/// Answered still: what says *of* the file - STAT, ACCESS, WATCH, LOCK's
+/// GET - as fstat does on a descriptor opened O_WRONLY. Writing an
+/// attribute (ATTR_WRITE) is a change, allowed; libc's fsetxattr, which
+/// asks an attribute's type first to keep it, writes as given when that
+/// is refused (`xattr.rs`'s `set`). ATTR_WRITE's TooBig still depends on
+/// the attributes the file has (the journal's Not done).
+fn gives_contents(op: u8) -> bool {
+    matches!(
+        op,
+        protocol::READ
+            | protocol::READ_INTO
+            | protocol::READ_INTO_AT
+            | protocol::MAP
+            | protocol::STREAM_IN
+            | protocol::ATTRS
+            | protocol::ATTR_READ
+            | protocol::ATTR_REMOVE
+            | protocol::LIST
+            | protocol::QUERY
+            | protocol::READLINK
+    )
 }
 
 /// A node's record (`describe`) has a view: a bit of its fourth byte.
 const VIEWED: u8 = 2;
+/// A node's record (`describe`) has its client, eight bytes after the
+/// first four (unix-named-2's second review): a bit of its fourth byte.
+/// A record without - from a service before - is still read.
+const CLIENT: u8 = 4;
+/// The same byte's bit for a file opened to write only (`Node::reads`,
+/// k275-chooser-1). 8, not the 4 k275-chooser-1 gave it: unix-named-2's
+/// CLIENT took 4 (stack-night-2 merged both).
+const WRITTEN_ONLY: u8 = 8;
 
 /// STAT's payload in `out`, of `path`, as `view` may see it: a directory
 /// outside the home says no size, for `home`'s would tell how many users
@@ -1038,9 +1500,9 @@ mod tests {
         assert_eq!(open_node(nodes, store, ROOT, "e/b", open::CREATE | open::EXCLUSIVE | open::WRITE), Err(Status::Exists));
         assert_eq!(open_node(nodes, store, ROOT, "nothing", open::READ), Err(Status::NotFound));
         assert_eq!(open_node(nodes, store, ROOT_READ_ONLY, "made", open::CREATE), Err(Status::ReadOnly));
-        let made = open_node(nodes, store, ROOT, "made", open::CREATE | open::WRITE).unwrap();
+        let made = open_node(nodes, store, ROOT, "made", open::READ | open::CREATE | open::WRITE).unwrap();
         assert_eq!(read(nodes, store, made, ""), Ok(vec![]));
-        let emptied = open_node(nodes, store, ROOT, "e/b", open::WRITE | open::TRUNCATE).unwrap();
+        let emptied = open_node(nodes, store, ROOT, "e/b", open::READ | open::WRITE | open::TRUNCATE).unwrap();
         assert_eq!(read(nodes, store, emptied, ""), Ok(vec![]));
         assert_eq!(open_node(nodes, store, ROOT, "a", 1 << 20), Err(Status::BadRequest), "an unknown flag");
 
@@ -1118,6 +1580,68 @@ mod tests {
         let n = Request { op: protocol::MAP, name: "d/a", number: 0, data: &[1, 2, 3] }.encode(&mut message).unwrap();
         let mut reply = [0u8; MESSAGE_MAX];
         assert!(nodes.map_target(&mut store, ROOT, &message[..n], &mut reply).is_err() && reply[0] == Status::BadRequest as u8, "no length");
+        // The flags after the length (k212-images-2): MAP_PROGRAM, or
+        // none; any other bit, or a length of another size, refused.
+        fn flagged(nodes: &Nodes, store: &mut impl Store, flags: &[u8]) -> Result<bool, u8> {
+            let mut data = [0u8; 24];
+            data[..8].copy_from_slice(&4096u64.to_le_bytes());
+            data[8..8 + flags.len()].copy_from_slice(flags);
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op: protocol::MAP, name: "d/a", number: 0, data: &data[..8 + flags.len()] }.encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            nodes.map_target(store, ROOT, &message[..n], &mut reply).map(|target| target.program).map_err(|_| reply[0])
+        }
+        let bad = Err(Status::BadRequest as u8);
+        assert_eq!(flagged(&nodes, &mut store, &protocol::MAP_PROGRAM.to_le_bytes()), Ok(true));
+        assert_eq!(flagged(&nodes, &mut store, &0u64.to_le_bytes()), Ok(false));
+        assert!(!map(&nodes, &mut store, ROOT, "d/a", 0, 4096).unwrap().program, "8 bytes: no flags");
+        assert_eq!(flagged(&nodes, &mut store, &16u64.to_le_bytes()), bad, "an unknown flag");
+        assert_eq!(flagged(&nodes, &mut store, &(1u64 << 63 | 1).to_le_bytes()), bad, "an unknown flag beside MAP_PROGRAM");
+        assert_eq!(flagged(&nodes, &mut store, &[1, 0, 0, 0]), bad, "12 bytes");
+        assert_eq!(flagged(&nodes, &mut store, &[0; 16]), bad, "24 bytes");
+        // MAP_PAGED (J29 part 2): said, and the length may be more than
+        // MAP_MAX - up to PAGED_MAX.
+        fn paged(nodes: &Nodes, store: &mut impl Store, length: u64, flags: u64) -> Result<(bool, bool, u64), u8> {
+            let mut data = [0u8; 16];
+            data[..8].copy_from_slice(&length.to_le_bytes());
+            data[8..].copy_from_slice(&flags.to_le_bytes());
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op: protocol::MAP, name: "d/a", number: 0, data: &data }.encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            nodes.map_target(store, ROOT, &message[..n], &mut reply).map(|target| (target.paged, target.program, target.key.length)).map_err(|_| reply[0])
+        }
+        let both = protocol::MAP_PROGRAM | protocol::MAP_PAGED;
+        assert_eq!(paged(&nodes, &mut store, 4096, protocol::MAP_PAGED), Ok((true, false, 4096)));
+        assert_eq!(paged(&nodes, &mut store, protocol::PAGED_MAX, both), Ok((true, true, protocol::PAGED_MAX)));
+        assert_eq!(paged(&nodes, &mut store, protocol::PAGED_MAX + 1, both), Err(Status::TooBig as u8));
+        assert_eq!(paged(&nodes, &mut store, protocol::MAP_MAX + 1, protocol::MAP_PROGRAM), Err(Status::TooBig as u8), "not paged: MAP_MAX");
+        assert_eq!(paged(&nodes, &mut store, 4096, 0), Ok((false, false, 4096)));
+        // MAP_SHARE (j79-shared-1): alone or with MAP_SHARE_WRITE, never
+        // with the others; up to PAGED_MAX; writable only on a channel
+        // that may write.
+        fn shared(nodes: &Nodes, store: &mut impl Store, id: NodeId, length: u64, flags: u64) -> Result<(bool, bool), u8> {
+            let mut data = [0u8; 16];
+            data[..8].copy_from_slice(&length.to_le_bytes());
+            data[8..].copy_from_slice(&flags.to_le_bytes());
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op: protocol::MAP, name: "d/a", number: 0, data: &data }.encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            nodes.map_target(store, id, &message[..n], &mut reply).map(|target| (target.share, target.write)).map_err(|_| reply[0])
+        }
+        let write = protocol::MAP_SHARE | protocol::MAP_SHARE_WRITE;
+        assert_eq!(shared(&nodes, &mut store, ROOT, 4096, protocol::MAP_SHARE), Ok((true, false)));
+        assert_eq!(shared(&nodes, &mut store, ROOT, protocol::PAGED_MAX, write), Ok((true, true)));
+        assert_eq!(shared(&nodes, &mut store, ROOT, protocol::PAGED_MAX + 1, write), Err(Status::TooBig as u8));
+        assert_eq!(shared(&nodes, &mut store, ROOT, 4096, protocol::MAP_SHARE_WRITE), Err(Status::BadRequest as u8), "write without share");
+        assert_eq!(shared(&nodes, &mut store, ROOT, 4096, protocol::MAP_SHARE | protocol::MAP_PAGED), Err(Status::BadRequest as u8));
+        assert_eq!(shared(&nodes, &mut store, ROOT, 4096, protocol::MAP_SHARE | protocol::MAP_PROGRAM), Err(Status::BadRequest as u8));
+        assert_eq!(shared(&nodes, &mut store, ROOT_READ_ONLY, 4096, write), Err(Status::ReadOnly as u8), "a channel that only reads");
+        assert_eq!(shared(&nodes, &mut store, ROOT_READ_ONLY, 4096, protocol::MAP_SHARE), Ok((true, false)));
+        // MAP_SHARE_READS (fs-pages-2): with MAP_SHARE alone.
+        let reads = protocol::MAP_SHARE | protocol::MAP_SHARE_READS;
+        assert_eq!(shared(&nodes, &mut store, ROOT_READ_ONLY, 4096, reads), Ok((true, false)));
+        assert_eq!(shared(&nodes, &mut store, ROOT, 4096, protocol::MAP_SHARE_READS), Err(Status::BadRequest as u8), "reads without share");
+        assert_eq!(shared(&nodes, &mut store, ROOT, 4096, reads | protocol::MAP_SHARE_WRITE), Err(Status::BadRequest as u8), "reads and write");
         // Through a symbolic link: the client follows it.
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, "l", 0, b"d/a").0, Status::Ok);
         assert_eq!(map(&nodes, &mut store, ROOT, "l", 0, 4096), Err(Status::Link));
@@ -1156,6 +1680,10 @@ mod tests {
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "d", 0, b"e").0, Status::IsDirectory);
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "a", 0, b"d/b").0, Status::Exists);
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "a", 0, &[0xFF]).0, Status::BadRequest);
+        // A socket's node keeps its one name (unix-named-2): EPERM.
+        store.make_socket("sock", 0o700).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "sock", 0, b"sock2").0, Status::NotPermitted);
+        assert_eq!(store.stat("sock2"), Err(Status::NotFound));
         // Removed by one name, the others still have it.
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "a", 0, &[]).0, Status::Ok);
         assert_eq!(read(&mut nodes, &mut store, ROOT, "d/c"), Ok(b"ONE file".to_vec()));
@@ -1184,6 +1712,141 @@ mod tests {
         }
         assert_eq!(read(&mut nodes, &mut store, ROOT, "file"), Ok(b"kept".to_vec()));
         assert_eq!(store.stat("dir"), Ok((Kind::Directory, 0)));
+    }
+
+    #[test]
+    fn open_here_is_refused_unless_taken_off_first() {
+        // j115-13: the file table does not know open::HERE, so anything
+        // that serves OPEN with it and does not answer in place refuses
+        // it - and makes nothing first - which is how a client learns to
+        // open the old way. The request loop that answers in place takes
+        // the flag off first (protocol::take_open_here).
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        let flags = open::READ | open::WRITE | open::CREATE;
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "new", flags | open::HERE), Err(Status::BadRequest));
+        assert_eq!(store.stat("new"), Err(Status::NotFound), "nothing made");
+        let mut message = [0u8; MESSAGE_MAX];
+        let length = Request::new(protocol::OPEN, "new", flags | open::HERE).encode(&mut message).unwrap();
+        assert!(protocol::take_open_here(&mut message[..length]));
+        let mut reply = [0u8; MESSAGE_MAX];
+        let (_, node) = nodes.open(&mut store, ROOT, &message[..length], &mut reply);
+        assert!(node.is_some());
+        assert_eq!(store.stat("new"), Ok((Kind::File, 0)));
+    }
+
+    /// A twin (open::TWIN) of node `id`.
+    fn twin_of(nodes: &mut Nodes, store: &mut impl Store, id: NodeId) -> Result<NodeId, Status> {
+        twin_with(nodes, store, id, open::TWIN)
+    }
+
+    /// A twin of node `id` asked with `flags`.
+    fn twin_with(nodes: &mut Nodes, store: &mut impl Store, id: NodeId, flags: u64) -> Result<NodeId, Status> {
+        let mut message = [0u8; MESSAGE_MAX];
+        let length = Request::new(protocol::OPEN, "", flags).encode(&mut message).unwrap();
+        let mut reply = [0u8; MESSAGE_MAX];
+        match nodes.twin(store, id, &message[..length], &mut reply) {
+            (n, Some(node)) => {
+                assert_eq!(n, 1 + protocol::STAT_SIZE, "STAT's payload");
+                Ok(node)
+            }
+            (_, None) => Err(Status::from_u8(reply[0])),
+        }
+    }
+
+    #[test]
+    fn a_node_opened_on_a_root_starts_a_client_and_those_opened_from_it_are_its() {
+        let mut store = RamStore::new();
+        store.make_directory("d").unwrap();
+        store.make_directory("d/e").unwrap();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!((nodes.client(ROOT), nodes.client(ROOT_READ_ONLY)), (Some(0), Some(1)));
+        let session = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::READ | open::WRITE).unwrap();
+        let other = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::READ).unwrap();
+        let looks = open_node(&mut nodes, &mut store, ROOT_READ_ONLY, "d", open::DIRECTORY | open::READ).unwrap();
+        let mine = nodes.client(session).unwrap();
+        assert!(mine > 1 && nodes.client(other) != Some(mine) && nodes.client(looks) != Some(mine), "each open on a root a client of its own");
+        assert_ne!(nodes.client(other), nodes.client(looks));
+        // What it opens, and its twins, are its own: no more clients for
+        // a program that opens more directories.
+        let deeper = open_node(&mut nodes, &mut store, session, "e", open::DIRECTORY | open::READ | open::WRITE).unwrap();
+        let twin = twin_of(&mut nodes, &mut store, session).unwrap();
+        let twin_of_deeper = twin_of(&mut nodes, &mut store, deeper).unwrap();
+        assert_eq!([nodes.client(deeper), nodes.client(twin), nodes.client(twin_of_deeper)], [Some(mine); 3]);
+        // A twin of a root is a program's private root: a client of its own.
+        let private = twin_of(&mut nodes, &mut store, ROOT).unwrap();
+        let private_client = nodes.client(private).unwrap();
+        assert!(private_client > 1 && private_client != mine);
+        // Counted with the roots' (the third review): its number marked.
+        assert_eq!(private_client & ROOT_POOL, ROOT_POOL);
+        assert_eq!([mine & ROOT_POOL, nodes.client(other).unwrap() & ROOT_POOL], [0, 0], "opened, not twinned: no mark");
+        let from_private = open_node(&mut nodes, &mut store, private, "d", open::DIRECTORY | open::READ).unwrap();
+        assert_eq!(nodes.client(from_private), Some(private_client));
+        // A number is never given again, even when a slot is.
+        nodes.close(&mut store, session);
+        let after = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::READ).unwrap();
+        assert_eq!(after, session, "the slot used again");
+        assert!(nodes.client(after).unwrap() > private_client & !ROOT_POOL);
+        assert_eq!(nodes.client(999), None);
+    }
+
+    #[test]
+    fn a_twin_of_a_root_answers_every_path_request_as_the_root_does() {
+        // j115-13: the client's private root. Each request asked on the
+        // root and on its twin, in turn: the same status and payload.
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        let twin = twin_of(&mut nodes, &mut store, ROOT).unwrap();
+        let twin_read_only = twin_of(&mut nodes, &mut store, ROOT_READ_ONLY).unwrap();
+        let steps: [(u8, &str, u64, &[u8]); 14] = [
+            (protocol::MKDIR, "d", 0, b""),
+            (protocol::WRITE, "d/f", 0, b"bytes"),
+            (protocol::READ, "d/f", 0, b""),
+            (protocol::STAT, "d/f", 0, b""),
+            (protocol::LIST, "d", 0, b""),
+            (protocol::SYMLINK, "l", 0, b"d"),
+            (protocol::READ, "l/f", 0, b""),
+            (protocol::STAT, "l", 0, b""),
+            (protocol::RENAME, "d/f", 0, b"d/g"),
+            (protocol::READ, "d/../x", 0, b""),
+            (protocol::READ, ".taaj-removed", 0, b""),
+            (protocol::TRUNCATE, "d/g", 2, b""),
+            (protocol::REMOVE, "d/g", 0, b""),
+            (protocol::REMOVE, "l", 0, b""),
+        ];
+        for (op, name, number, data) in steps {
+            for (on, other) in [(ROOT, twin), (ROOT_READ_ONLY, twin_read_only)] {
+                // Asked on the twin first, then (a change undone by
+                // asking the root the same where it worked) on the root.
+                let there = ask(&mut nodes, &mut store, other, op, name, number, data);
+                if there.0 == Status::Ok && matches!(op, protocol::MKDIR | protocol::WRITE | protocol::SYMLINK | protocol::RENAME | protocol::TRUNCATE | protocol::REMOVE) {
+                    continue;
+                }
+                let here = ask(&mut nodes, &mut store, on, op, name, number, data);
+                assert_eq!(there, here, "op {op} {name:?} on node {on}'s twin");
+            }
+        }
+        // The read-only twin changes nothing.
+        assert_eq!(ask(&mut nodes, &mut store, twin_read_only, protocol::WRITE, "new", 0, b"x").0, Status::ReadOnly);
+        assert_eq!(store.stat("new"), Err(Status::NotFound));
+        // Only "" and only TWIN; a file has none.
+        let mut message = [0u8; MESSAGE_MAX];
+        let mut reply = [0u8; MESSAGE_MAX];
+        for (name, flags) in [("d", open::TWIN), ("", open::TWIN | open::READ)] {
+            let length = Request::new(protocol::OPEN, name, flags).encode(&mut message).unwrap();
+            assert_eq!(nodes.twin(&mut store, ROOT, &message[..length], &mut reply).1, None);
+            assert_eq!(reply[0], Status::BadRequest as u8);
+        }
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "file", b"x"), Status::Ok);
+        let file = open_node(&mut nodes, &mut store, ROOT, "file", open::READ).unwrap();
+        assert_eq!(twin_of(&mut nodes, &mut store, file), Err(Status::NotDirectory));
+        // Plain OPEN refuses TWIN: it is the request loop's to take.
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "", open::TWIN), Err(Status::BadRequest));
+        // Kept in the hold as any node, and the same once restored.
+        let bytes = nodes.describe(twin_read_only).unwrap();
+        let mut again = Nodes::new(&mut store);
+        let restored = again.restore(&mut store, &bytes).unwrap();
+        assert_eq!(ask(&mut again, &mut store, restored, protocol::WRITE, "new", 0, b"x").0, Status::ReadOnly);
     }
 
     #[test]
@@ -1245,11 +1908,155 @@ mod tests {
         assert!(store.free_blocks() > free, "its blocks free again");
     }
 
+    /// A volume with room for a clone, its snapshot "s" taken with "b"
+    /// in it, and the clone "c" made of it (j114-rest-1).
+    fn with_a_clone() -> (DiskStore<MemDevice>, Nodes) {
+        let mut device = MemDevice::new(2048);
+        format_volume(&mut device, 2048).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "b", b"old"), Status::Ok);
+        store.snapshot_take("s").unwrap();
+        store.clone_make("s", "c").unwrap();
+        (store, nodes)
+    }
+
+    /// In a clone as in the live tree, a file replaced by a RENAME, or
+    /// removed, while open is kept for its readers - in the clone's own
+    /// REMOVED, which a rename can reach (a rename never crosses trees) -
+    /// and goes when they close it; the clone's REMOVED is neither listed
+    /// nor reachable by name, as the live tree's is not.
+    #[test]
+    fn a_file_open_in_a_clone_is_kept_when_replaced_or_removed() {
+        let (mut store, mut nodes) = with_a_clone();
+        let nodes = &mut nodes;
+        let store = &mut store;
+        let open = open_node(nodes, store, ROOT, ".clones/c/b", open::READ).unwrap();
+        assert_eq!(write(nodes, store, ROOT, ".clones/c/b.tmp", b"new"), Status::Ok);
+        assert_eq!(ask(nodes, store, ROOT, protocol::RENAME, ".clones/c/b.tmp", 0, b".clones/c/b").0, Status::Ok, "a file open in a clone replaced");
+        assert_eq!(read(nodes, store, open, ""), Ok(b"old".to_vec()), "its reader keeps the old one");
+        assert_eq!(read(nodes, store, ROOT, ".clones/c/b"), Ok(b"new".to_vec()));
+        let aside = format!(".clones/c/{REMOVED}");
+        assert!(store.stat(&aside).is_ok(), "kept in the clone's REMOVED");
+        assert!(store.stat(REMOVED).is_err(), "not the live tree's");
+        assert_eq!(listed(nodes, store, ROOT, ".clones/c"), vec!["b"], "the clone's REMOVED is not listed");
+        assert_eq!(read(nodes, store, ROOT, &format!("{aside}/0")), Err(Status::NotFound), "nor reachable by name");
+        let again = open_node(nodes, store, ROOT, ".clones/c/b", open::READ).unwrap();
+        assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, ".clones/c/b", 0, &[]).0, Status::Ok);
+        assert_eq!(read(nodes, store, again, ""), Ok(b"new".to_vec()), "removed while open: still read");
+        assert_eq!(read(nodes, store, ROOT, ".clones/c/b"), Err(Status::NotFound));
+        nodes.close(store, open);
+        assert!(store.stat(&aside).is_ok(), "one still waits");
+        nodes.close(store, again);
+        assert!(store.stat(&aside).is_err(), "the last close takes the clone's REMOVED");
+        assert_eq!(read(nodes, store, ROOT, "b"), Ok(b"old".to_vec()), "the live tree untouched");
+    }
+
+    /// A clone's REMOVED left by a service that stopped goes when one
+    /// starts; one a clone was made with (its snapshot's, from the live
+    /// tree, while a file waited there) goes when it is made; a clone
+    /// deleted takes its open nodes; and a roll back takes the files that
+    /// waited in the live REMOVED - their nodes find nothing - and what
+    /// the snapshot's REMOVED had (j114-rest-1).
+    #[test]
+    fn a_tree_s_removed_is_tidied_when_the_tree_changes() {
+        let (mut store, mut nodes) = with_a_clone();
+        let reader = open_node(&mut nodes, &mut store, ROOT, ".clones/c/b", open::READ).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, ".clones/c/b", 0, &[]).0, Status::Ok);
+        let aside = format!(".clones/c/{REMOVED}");
+        assert!(store.stat(&aside).is_ok());
+        let _ = reader;
+        // Stopped here; started again.
+        let mut nodes = Nodes::new(&mut store);
+        assert!(store.stat(&aside).is_err(), "a clone's REMOVED gone at the start");
+        // A file open and removed in the live tree when a snapshot is
+        // taken: the snapshot has it in its REMOVED.
+        let live = open_node(&mut nodes, &mut store, ROOT, "b", open::READ).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "b", 0, &[]).0, Status::Ok);
+        store.snapshot_take("t").unwrap();
+        let admin = |nodes: &mut Nodes, store: &mut DiskStore<MemDevice>, op: u8, number: u64, data: &[u8]| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op, name: "", number, data }.encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            crate::serve_admin(store, Access::ReadWrite, true, &message[..n], &mut reply).unwrap();
+            assert_eq!(Status::from_u8(reply[0]), Status::Ok);
+            nodes.tree_replaced(store, &crate::replaced_tree(Access::ReadWrite, true, &message[..n]).expect("a tree replaced"));
+        };
+        admin(&mut nodes, &mut store, protocol::CLONE, protocol::SNAP_TAKE, &protocol::text8s(&["t", "d"]));
+        assert!(store.stat(&format!(".clones/d/{REMOVED}")).is_err(), "a clone made does not keep its snapshot's REMOVED");
+        assert_eq!(read(&mut nodes, &mut store, live, ""), Ok(b"old".to_vec()), "the live one's file still waits");
+        let in_d = open_node(&mut nodes, &mut store, ROOT, ".clones/d", open::READ | open::DIRECTORY).unwrap();
+        admin(&mut nodes, &mut store, protocol::CLONE, protocol::SNAP_DELETE, b"d");
+        assert_eq!(ask(&mut nodes, &mut store, in_d, protocol::STAT, "", 0, &[]).0, Status::NotFound, "a clone deleted: its nodes find nothing");
+        assert_eq!(ask(&mut nodes, &mut store, in_d, protocol::LIST, "", 0, &[]).0, Status::NotFound);
+        admin(&mut nodes, &mut store, protocol::CLONE, protocol::SNAP_TAKE, &protocol::text8s(&["t", "d"]));
+        assert_eq!(ask(&mut nodes, &mut store, in_d, protocol::STAT, "", 0, &[]).0, Status::NotFound, "nor in another clone made by its name");
+        admin(&mut nodes, &mut store, protocol::CLONE, protocol::SNAP_DELETE, b"d");
+        // A roll back to "s", which has no REMOVED: the file that waited
+        // went with the tree.
+        admin(&mut nodes, &mut store, protocol::ROLLBACK, 0, &protocol::text8s(&["s"]));
+        assert_eq!(read(&mut nodes, &mut store, live, ""), Err(Status::NotFound), "what waited is gone");
+        nodes.close(&mut store, live);
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "b"), Ok(b"old".to_vec()), "the roll back's b, not removed by the close");
+        // To "t", whose REMOVED held a file: removed, not shown.
+        admin(&mut nodes, &mut store, protocol::ROLLBACK, 0, &protocol::text8s(&["t"]));
+        assert!(store.stat(REMOVED).is_err(), "the snapshot's REMOVED, which no node waits on, removed");
+        // A service started again numbers REMOVED from 0 again: a file
+        // waiting at the name the snapshot's REMOVED has another at is
+        // not taken for it.
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "y", b"y's"), Status::Ok);
+        let waits = open_node(&mut nodes, &mut store, ROOT, "y", open::READ).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "y", 0, &[]).0, Status::Ok);
+        assert_eq!(read(&mut nodes, &mut store, waits, ""), Ok(b"y's".to_vec()));
+        admin(&mut nodes, &mut store, protocol::ROLLBACK, 0, &protocol::text8s(&["t"]));
+        assert_eq!(read(&mut nodes, &mut store, waits, ""), Err(Status::NotFound), "not the snapshot's file of that name");
+        assert!(store.stat(REMOVED).is_err());
+    }
+
     /// A TaajFS store, for what only it keeps (owners, modes, links).
     fn disk() -> DiskStore<MemDevice> {
         let mut device = MemDevice::new(512);
         format_volume(&mut device, 512).unwrap();
         DiskStore::mount(device).unwrap()
+    }
+
+    /// REMOVE with REMOVE_WIPED (k184-wipe-1): refused for a file open
+    /// (its reader keeps the bytes) and a directory; else removed, and
+    /// answered WIPED then WIPE_OWED, the wipe owed to the store's steps.
+    #[test]
+    fn a_wiped_removal_is_answered_as_one_and_refused_for_an_open_file_or_a_directory() {
+        const KEY: &[u8] = b"k184-wipe-1: a key rm --wipe takes";
+        let holds = |store: &DiskStore<MemDevice>| store.device().blocks.iter().any(|b| b.windows(KEY.len()).any(|w| w == KEY));
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "k", KEY), Status::Ok);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "k", KEY), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        let reading = open_node(&mut nodes, &mut store, ROOT, "k", open::READ).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "k", protocol::REMOVE_WIPED, &[]).0, Status::Busy);
+        assert_eq!(read(&mut nodes, &mut store, reading, ""), Ok(KEY.to_vec()), "not removed");
+        nodes.close(&mut store, reading);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "d", protocol::REMOVE_WIPED, &[]).0, Status::IsDirectory);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "none", protocol::REMOVE_WIPED, &[]).0, Status::NotFound);
+        let (status, payload) = ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "k", protocol::REMOVE_WIPED, &[]);
+        assert_eq!(status, Status::Ok);
+        let mut said = protocol::WIPED.to_le_bytes().to_vec();
+        said.push(protocol::WIPE_OWED);
+        assert_eq!(payload, said);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::STAT, "k", 0, &[]).0, Status::NotFound);
+        assert!(holds(&store), "the wipe is owed, not done yet");
+        assert!(store.owed_wipe());
+        while store.owed_wipe() {
+            if let Some(done) = store.owed_wipe_step(64) {
+                assert!(done.unwrap() > 0);
+            }
+        }
+        assert!(!holds(&store), "no copy of the key left");
+        // A plain REMOVE still answers nothing (no WIPED).
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "plain", b"x"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "plain", 0, &[]), (Status::Ok, Vec::new()));
+        assert!(!store.owed_wipe());
     }
 
     #[test]
@@ -1362,6 +2169,22 @@ mod tests {
         let (n, node) = nodes.open(&mut store, ROOT, &abs[..length], &mut reply);
         assert!(node.is_none());
         assert_eq!((Status::from_u8(reply[0]), protocol::link(&reply[1..n])), (Status::Link, Some((3, &b"/elsewhere/x"[..]))));
+        // With NOFOLLOW (k264-3): the link itself refused, IsLink, in the
+        // same request - also to make a file there - and nothing opened;
+        // a link on the way still followed by the client; no link, opened.
+        for flags in [open::READ, open::READ | open::WRITE | open::CREATE, open::READ | open::DIRECTORY] {
+            let length = Request::new(protocol::OPEN, "abs", flags | open::NOFOLLOW).encode(&mut abs).unwrap();
+            let (n, node) = nodes.open(&mut store, ROOT, &abs[..length], &mut reply);
+            assert_eq!((node.is_none(), n, Status::from_u8(reply[0])), (true, 1, Status::IsLink), "flags {flags}");
+        }
+        assert!(!protocol::follows_last(protocol::OPEN, open::READ | open::NOFOLLOW));
+        assert!(protocol::follows_last(protocol::OPEN, open::READ));
+        let length = Request::new(protocol::OPEN, "alias/f", open::READ | open::NOFOLLOW).encode(&mut message).unwrap();
+        let (n, node) = nodes.open(&mut store, ROOT, &message[..length], &mut reply);
+        assert!(node.is_none());
+        assert_eq!((Status::from_u8(reply[0]), protocol::link(&reply[1..n])), (Status::Link, Some((5, &b"real"[..]))));
+        assert!(open_node(&mut nodes, &mut store, ROOT, "real/f", open::READ | open::NOFOLLOW).is_ok());
+        assert!(open_node(&mut nodes, &mut store, ROOT, "real", open::READ | open::DIRECTORY | open::NOFOLLOW).is_ok());
         // Removing it removes the link, not what it points to.
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "alias", 0, &[]).0, Status::Ok);
         assert_eq!(read(&mut nodes, &mut store, ROOT, "real/f"), Ok(b"in real".to_vec()));
@@ -1486,7 +2309,7 @@ mod tests {
         DiskStore::mount(device).unwrap()
     }
 
-    const MAKE: u64 = open::WRITE | open::CREATE;
+    const MAKE: u64 = open::READ | open::WRITE | open::CREATE;
 
     #[test]
     fn an_open_says_what_it_changed() {
@@ -1628,10 +2451,236 @@ mod tests {
         let length = Request { op: protocol::READ_INTO_AT, name: "f", number: 7, data: &place }.encode(&mut message).unwrap();
         let mut into = [b'.'; 12];
         let mut reply = [0u8; MESSAGE_MAX];
-        let n = nodes.serve_into(&mut store, dir, &message[..length], &mut into, &mut reply).expect("a READ_INTO_AT");
+        let n = nodes.serve_into(&mut store, dir, &message[..length], &mut into[..], &mut reply).expect("a READ_INTO_AT");
         assert_eq!((Status::from_u8(reply[0]), n), (Status::Ok, 9));
         assert_eq!(u64::from_le_bytes(reply[1..9].try_into().unwrap()), 6);
         assert_eq!(&into, b"...window...");
+    }
+
+    /// Every request byte there is, on a write-only file's channel (the
+    /// second review's W1): none answers with what the file holds - its
+    /// bytes, an attribute's name or value - and each `gives_contents`
+    /// names is refused NotPermitted. A request added later that gives
+    /// them, and is not named there, fails here. The same requests on a
+    /// channel that reads do give them (the check can see a leak).
+    #[test]
+    fn no_request_on_a_write_only_channel_gives_what_the_file_holds() {
+        const BYTES: &[u8] = b"bytes-of-the-file";
+        const NAME: &str = "name-of-an-attribute";
+        const VALUE: &[u8] = b"value-of-an-attribute";
+        let holds = |payload: &[u8]| [BYTES, NAME.as_bytes(), VALUE].iter().any(|secret| payload.windows(secret.len()).any(|w| w == *secret));
+        let mut leaked_when_read = 0;
+        for op in 0..=255u8 {
+            for writes_only in [true, false] {
+                let mut store = disk();
+                let mut nodes = Nodes::new(&mut store);
+                assert_eq!(write(&mut nodes, &mut store, ROOT, "f", BYTES), Status::Ok);
+                let mut data = [0u8; 64];
+                let length = protocol::attribute_data(&mut data, NAME, VALUE).unwrap();
+                assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_WRITE, "f", u64::from(taajfs::format::attribute_type::RAW), &data[..length]).0, Status::Ok);
+                let flags = if writes_only { open::WRITE } else { open::READ | open::WRITE };
+                let id = open_node(&mut nodes, &mut store, ROOT, "f", flags).unwrap();
+                // The attribute's name as the data: what ATTR_READ asks by.
+                let (status, payload) = ask(&mut nodes, &mut store, id, op, "", 0, NAME.as_bytes());
+                if !writes_only {
+                    leaked_when_read += usize::from(holds(&payload));
+                    continue;
+                }
+                assert!(!holds(&payload), "request {op} gave what the file holds ({status:?})");
+                if gives_contents(op) {
+                    assert_eq!(status, Status::NotPermitted, "request {op}");
+                }
+            }
+        }
+        assert!(leaked_when_read >= 3, "READ, ATTRS and ATTR_READ give them on a channel that reads ({leaked_when_read})");
+    }
+
+    /// k275-chooser-1, the third and final reviews: only the service's
+    /// own root channel stops or holds it (CRASH, STALL). Not a file's -
+    /// a save's, written only; an open's, read only; one opened to both -
+    /// nor a directory's that may change files, as a user session's `tmp`
+    /// is (session.rs), nor one opened from that; the read-only root's
+    /// says ReadOnly, as fscheck expects.
+    #[test]
+    fn only_the_root_s_channel_stops_or_holds_the_service() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        nodes.test_requests = true;
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "f", b"x"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "tmp", 0, &[]).0, Status::Ok);
+        let mut refused = Vec::new();
+        for flags in [open::WRITE, open::READ, open::READ | open::WRITE, open::WRITE | open::CREATE] {
+            refused.push(open_node(&mut nodes, &mut store, ROOT, "f", flags).unwrap());
+        }
+        // A session's `tmp`: a directory opened to change files.
+        let tmp = open_node(&mut nodes, &mut store, ROOT, "tmp", open::DIRECTORY | open::READ | open::WRITE).unwrap();
+        refused.push(tmp);
+        refused.push(open_node(&mut nodes, &mut store, tmp, "", open::DIRECTORY | open::READ | open::WRITE).unwrap());
+        refused.push(open_node(&mut nodes, &mut store, ROOT, "", open::DIRECTORY | open::READ | open::WRITE).unwrap());
+        for id in refused {
+            for op in [protocol::CRASH, protocol::STALL] {
+                assert_eq!(ask(&mut nodes, &mut store, id, op, "", 1, &[]).0, Status::NotPermitted, "op {op}, node {id}");
+            }
+        }
+        for op in [protocol::CRASH, protocol::STALL] {
+            assert_eq!(ask(&mut nodes, &mut store, ROOT_READ_ONLY, op, "", 1, &[]).0, Status::ReadOnly, "op {op}");
+            assert_eq!(ask(&mut nodes, &mut store, ROOT, op, "", 1, &[]).0, Status::Ok, "op {op}");
+        }
+    }
+
+    /// k275-chooser-1, the last check: a service that has not turned the
+    /// tests' requests on (/dev, /system, /proc, /mnt, /tmp: Nodes::new's
+    /// default) refuses CRASH and STALL on every channel, its root's
+    /// included; one that has, on a store nothing can change (/system's,
+    /// /proc's), refuses them on its root's too.
+    #[test]
+    fn crash_and_stall_only_where_the_service_turned_them_on() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "f", b"x"), Status::Ok);
+        let file = open_node(&mut nodes, &mut store, ROOT, "f", open::READ | open::WRITE).unwrap();
+        for op in [protocol::CRASH, protocol::STALL] {
+            for id in [ROOT, ROOT_READ_ONLY, file] {
+                assert_eq!(ask(&mut nodes, &mut store, id, op, "", 1, &[]).0, Status::NotPermitted, "off: op {op}, node {id}");
+            }
+        }
+        // A store nothing can change: the root's refused even when on.
+        struct Nothing;
+        impl crate::packages::Source for Nothing {
+            fn read(&mut self, _: usize, _: u64, _: &mut [u8]) -> Result<usize, Status> {
+                Ok(0)
+            }
+        }
+        let mut packages = crate::packages::PackageStore::new(&[], Nothing, 1).unwrap();
+        assert!(packages.read_only());
+        let mut nodes = Nodes::new(&mut packages);
+        nodes.test_requests = true;
+        for op in [protocol::CRASH, protocol::STALL] {
+            assert_eq!(ask(&mut nodes, &mut packages, ROOT, op, "", 1, &[]).0, Status::NotPermitted, "read-only store: op {op}");
+        }
+    }
+
+    /// k275-chooser-1: a file opened with WRITE and not READ is written
+    /// only - the file chooser hands a save so. Every request that would
+    /// give what it holds is refused, and no channel that reads comes
+    /// from it; a service started again keeps it so.
+    #[test]
+    fn a_file_opened_to_write_only_gives_nothing_of_what_it_holds() {
+        use taajfs::format::attribute_type::INT32;
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "secret", b"what was there"), Status::Ok);
+        let mut data = [0u8; 64];
+        let length = protocol::attribute_data(&mut data, "rating", &3i32.to_le_bytes()).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_WRITE, "secret", u64::from(INT32), &data[..length]).0, Status::Ok);
+        let saving = open_node(&mut nodes, &mut store, ROOT, "secret", open::WRITE).unwrap();
+        let both = open_node(&mut nodes, &mut store, ROOT, "secret", open::READ | open::WRITE).unwrap();
+        let refused = |nodes: &mut Nodes, store: &mut DiskStore<MemDevice>, id| {
+            for (op, data) in [(protocol::READ, &[][..]), (protocol::READLINK, &[][..]), (protocol::LIST, &[][..]), (protocol::QUERY, &b"rating == 3"[..])] {
+                assert_eq!(ask(nodes, store, id, op, "", 0, data).0, Status::NotPermitted, "op {op}");
+            }
+            // Nor its attributes (user data: the replaced file's, after a
+            // kept save).
+            assert_eq!(ask(nodes, store, id, protocol::ATTR_READ, "", 0, b"rating").0, Status::NotPermitted);
+            assert_eq!(ask(nodes, store, id, protocol::ATTRS, "", 0, &[]).0, Status::NotPermitted);
+            assert_eq!(ask(nodes, store, id, protocol::STAT, "", 0, &[]).0, Status::Ok, "as fstat on O_WRONLY");
+            let mut message = [0u8; MESSAGE_MAX];
+            let mut reply = [0u8; MESSAGE_MAX];
+            let mut into = [0u8; 8];
+            let length = Request { op: protocol::READ_INTO, name: "", number: 0, data: &[] }.encode(&mut message).unwrap();
+            assert!(nodes.serve_into(store, id, &message[..length], &mut into[..], &mut reply).is_some());
+            assert_eq!(Status::from_u8(reply[0]), Status::NotPermitted, "READ_INTO");
+            let place = [0u64.to_le_bytes(), 8u64.to_le_bytes()].concat();
+            let length = Request { op: protocol::READ_INTO_AT, name: "", number: 0, data: &place }.encode(&mut message).unwrap();
+            assert!(nodes.serve_into(store, id, &message[..length], &mut into[..], &mut reply).is_some());
+            assert_eq!(Status::from_u8(reply[0]), Status::NotPermitted, "READ_INTO_AT");
+            assert_eq!(into, [0; 8], "nothing of it came");
+            assert_eq!(map(nodes, store, id, "", 0, 4096).err(), Some(Status::NotPermitted), "MAP");
+            let length = Request { op: protocol::STREAM_IN, name: "", number: 0, data: &[] }.encode(&mut message).unwrap();
+            let (_, stream) = nodes.open_stream(store, id, &message[..length], &mut reply);
+            assert!(stream.is_none());
+            assert_eq!(Status::from_u8(reply[0]), Status::NotPermitted, "STREAM_IN");
+            // No channel that reads from it: asked to read, or not to write.
+            for flags in [open::READ, 0, open::READ | open::WRITE] {
+                assert_eq!(open_node(nodes, store, id, "", flags), Err(Status::NotPermitted), "flags {flags}");
+            }
+        };
+        refused(&mut nodes, &mut store, saving);
+        // What it is for: written, emptied, stamped, looked at.
+        assert_eq!(write(&mut nodes, &mut store, saving, "", b"new"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, saving, protocol::TRUNCATE, "", 3, &[]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, saving, protocol::TOUCH, "", 0, &[]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, saving, protocol::ATTR_WRITE, "", u64::from(INT32), &data[..length]).0, Status::Ok);
+        // Not an attribute taken away: Ok or NoAttribute would say whether
+        // the file has one of that name (the third review).
+        for name in ["rating", "none-of-this-name"] {
+            assert_eq!(ask(&mut nodes, &mut store, saving, protocol::ATTR_REMOVE, "", 0, name.as_bytes()).0, Status::NotPermitted, "{name}");
+        }
+        assert_eq!(ask(&mut nodes, &mut store, both, protocol::ATTR_REMOVE, "", 0, b"none-of-this-name").0, Status::NoAttribute, "a channel that reads still may");
+        // A second channel from it is written only too.
+        let again = open_node(&mut nodes, &mut store, saving, "", open::WRITE).unwrap();
+        refused(&mut nodes, &mut store, again);
+        // Opened to read too, it reads; and a directory opened with
+        // WRITE alone is read (its names are what it is opened for).
+        assert_eq!(read(&mut nodes, &mut store, both, ""), Ok(b"new".to_vec()));
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        let dir = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::WRITE).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, dir, protocol::LIST, "", 0, &[]).0, Status::Ok);
+        // Renamed over another file, as a kept save is - the target's
+        // attributes given to it first (save::put_in_place): still
+        // written only, and the replaced file's attributes not said.
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "d/target", b"the user's"), Status::Ok);
+        let tag = protocol::attribute_data(&mut data, "tag", b"private").unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_WRITE, "d/target", u64::from(taajfs::format::attribute_type::RAW), &data[..tag]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_WRITE, "secret", u64::from(taajfs::format::attribute_type::RAW), &data[..tag]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::RENAME, "secret", 0, b"d/target").0, Status::Ok);
+        refused(&mut nodes, &mut store, saving);
+        assert_eq!(ask(&mut nodes, &mut store, saving, protocol::ATTR_READ, "", 0, b"tag").0, Status::NotPermitted);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_READ, "d/target", 0, b"tag").0, Status::Ok, "it is there");
+        // Kept with the hold and restored: written only still. A record
+        // saying a directory is written only is nonsense.
+        let record = nodes.describe(saving).unwrap();
+        let mut restarted = Nodes::new(&mut store);
+        let restored = restarted.restore(&mut store, &record).unwrap();
+        refused(&mut restarted, &mut store, restored);
+        assert_eq!(write(&mut restarted, &mut store, restored, "", b"x"), Status::Ok);
+        let mut dir_record = nodes.describe(dir).unwrap();
+        dir_record[3] |= WRITTEN_ONLY;
+        assert_eq!(restarted.restore(&mut store, &dir_record), None);
+        // The chooser's open of TARGET.saving (user/src/bin/chooser.rs),
+        // after save::clear_stale: anything planted there in between - a
+        // link, a file, a second name of one - is refused, never reused
+        // or emptied; and nothing there, a new file written only.
+        let saving = open::WRITE | open::CREATE | open::EXCLUSIVE | open::NOFOLLOW;
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, "d/x.saving", 0, b"d/target").0, Status::Ok);
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "d/x.saving", saving), Err(Status::Exists));
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "d/x.saving", 0, &[]).0, Status::Ok);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "d/y.saving", b"planted"), Status::Ok);
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "d/y.saving", saving), Err(Status::Exists));
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "d/y.saving"), Ok(b"planted".to_vec()), "not emptied");
+        let made = open_node(&mut nodes, &mut store, ROOT, "d/z.saving", saving).unwrap();
+        assert_eq!(read(&mut nodes, &mut store, made, ""), Err(Status::NotPermitted), "made written only");
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "d/target"), Ok(b"xew".to_vec()), "not emptied: as the restored node wrote it");
+    }
+
+    #[test]
+    fn the_table_of_changes_goes_only_to_the_whole_root() {
+        let (mut store, mut nodes) = homes();
+        let twin = twin_of(&mut nodes, &mut store, ROOT).unwrap();
+        assert!(nodes.hands_changes(twin), "a private root: a twin of the root");
+        let opened = open_node(&mut nodes, &mut store, ROOT, "", open::DIRECTORY | open::READ).unwrap();
+        assert!(nodes.hands_changes(opened), "the root opened as a directory");
+        let home = open_node(&mut nodes, &mut store, ROOT, "home", open::DIRECTORY | open::READ).unwrap();
+        assert!(!nodes.hands_changes(home), "a directory below: its client's paths are from there");
+        let home_twin = twin_of(&mut nodes, &mut store, home).unwrap();
+        assert!(!nodes.hands_changes(home_twin), "nor a twin of it");
+        let view = view_of(&mut nodes, &mut store, "home/ann", false);
+        assert!(!nodes.hands_changes(view), "a user's view");
+        let view_twin = twin_of(&mut nodes, &mut store, view).unwrap();
+        assert!(!nodes.hands_changes(view_twin), "a twin of a view, though its path is the root's");
+        let file = open_node(&mut nodes, &mut store, ROOT, "etc/hosts", open::READ).unwrap();
+        assert!(!nodes.hands_changes(file), "a file");
+        assert!(!nodes.hands_changes(NodeId::MAX), "no node");
     }
 
     // K108, users-1: a user's view. Two homes, a private file, the system.
@@ -1653,6 +2702,80 @@ mod tests {
     fn view_of(nodes: &mut Nodes, store: &mut impl Store, home: &str, writes: bool) -> NodeId {
         let flags = open::VIEW | open::DIRECTORY | open::READ | if writes { open::WRITE } else { 0 };
         open_node(nodes, store, ROOT, home, flags).unwrap()
+    }
+
+    #[test]
+    fn twins_leave_a_quarter_of_the_open_files_table_to_real_opens() {
+        let mut store = RamStore::new();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "f", b"x"), Status::Ok);
+        while nodes.open_count() < protocol::OPEN_MAX / 4 * 3 - 1 {
+            open_node(&mut nodes, &mut store, ROOT, "f", open::READ).unwrap();
+        }
+        assert!(twin_of(&mut nodes, &mut store, ROOT).is_ok(), "the last twin there is room for");
+        assert_eq!(twin_of(&mut nodes, &mut store, ROOT), Err(Status::Busy));
+        assert!(open_node(&mut nodes, &mut store, ROOT, "f", open::READ).is_ok(), "a real open still has room");
+    }
+
+    /// A twin for sockets (unix-named-2's fourth review) is what a
+    /// program's binds and connects go on, nowhere else: at three
+    /// quarters of the table, where a private root is refused, it is
+    /// made - up to the table's end, where an open is refused too. A
+    /// root's, it is in the root holders' pool.
+    #[test]
+    fn a_twin_for_sockets_has_the_last_quarter_of_the_table_too() {
+        let mut store = RamStore::new();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "f", b"x"), Status::Ok);
+        while nodes.open_count() < protocol::OPEN_MAX / 4 * 3 {
+            open_node(&mut nodes, &mut store, ROOT, "f", open::READ).unwrap();
+        }
+        assert_eq!(twin_of(&mut nodes, &mut store, ROOT), Err(Status::Busy), "a private root: refused");
+        let sockets = twin_with(&mut nodes, &mut store, ROOT, open::TWIN | open::SOCKETS).unwrap();
+        assert_eq!(nodes.client(sockets).unwrap() & ROOT_POOL, ROOT_POOL);
+        while nodes.open_count() < protocol::OPEN_MAX - 1 {
+            open_node(&mut nodes, &mut store, ROOT, "f", open::READ).unwrap();
+        }
+        assert!(twin_with(&mut nodes, &mut store, ROOT, open::TWIN | open::SOCKETS).is_ok(), "the table's last slot");
+        assert_eq!(twin_with(&mut nodes, &mut store, ROOT, open::TWIN | open::SOCKETS), Err(Status::Busy), "the table full");
+        // SOCKETS is a TWIN's alone: not with a name, not on a plain open.
+        nodes.close(&mut store, sockets);
+        assert_eq!(twin_with(&mut nodes, &mut store, ROOT, open::SOCKETS), Err(Status::BadRequest));
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "", open::SOCKETS | open::DIRECTORY | open::READ), Err(Status::BadRequest));
+    }
+
+    #[test]
+    fn a_twin_of_a_view_sees_and_changes_what_the_view_does() {
+        // j115-13: a session's private root is a twin of its view - the
+        // same home to change, the same system to read, nothing more.
+        let (mut store, mut nodes) = homes();
+        let (store, nodes) = (&mut store, &mut nodes);
+        for writes in [true, false] {
+            let ann = view_of(nodes, store, "home/ann", writes);
+            let twin = twin_of(nodes, store, ann).unwrap();
+            // A session's view is a client of its own (unix-named-2), and
+            // its twin is that client too.
+            assert!(nodes.client(ann).is_some_and(|client| client > 1));
+            assert_eq!(nodes.client(twin), nodes.client(ann));
+            for (op, name, data) in [
+                (protocol::READ, "home/ann/mine", &b""[..]),
+                (protocol::READ, "home/bob/notes", b""),
+                (protocol::READ, "etc/users", b""),
+                (protocol::READ, "etc/hosts", b""),
+                (protocol::STAT, "home", b""),
+                (protocol::LIST, "home", b""),
+                (protocol::WRITE, "etc/hosts", b"x"),
+                (protocol::WRITE, "home/bob/x", b"x"),
+                (protocol::CHMOD, "home/ann", b""),
+            ] {
+                assert_eq!(ask(nodes, store, twin, op, name, 0, data), ask(nodes, store, ann, op, name, 0, data), "op {op} {name:?}, writes {writes}");
+            }
+            let wrote = ask(nodes, store, twin, protocol::WRITE, "home/ann/t", 0, b"t").0;
+            assert_eq!(wrote, if writes { Status::Ok } else { Status::ReadOnly });
+            // Nor a view opened from it: rights only narrow.
+            let flags = open::VIEW | open::DIRECTORY | open::READ;
+            assert_eq!(open_node(nodes, store, twin, "home/ann", flags), Err(Status::BadRequest));
+        }
     }
 
     #[test]
@@ -1727,11 +2850,17 @@ mod tests {
         // The service is not stopped through a view.
         assert_eq!(ask(nodes, store, ann, protocol::CRASH, "home/ann/mine", 0, &[]).0, Status::NotPermitted);
         assert_eq!(ask(nodes, store, ann, protocol::STALL, "home/ann/mine", 0, &[]).0, Status::NotPermitted);
+        // Nor the block cache, which serves everyone, emptied (fs-cache-2).
+        assert_eq!(ask(nodes, store, ann, protocol::DROP_CACHE, "", 0, &[]).0, Status::NotPermitted);
         // Nor the volume's indexes changed through one, even from a path
         // in the home: an index is everyone's (escape-files-1).
         let int32 = u64::from(taajfs::format::attribute_type::INT32);
         assert_eq!(ask(nodes, store, ann, protocol::MKINDEX, "home/ann", int32, b"rating").0, Status::NotPermitted);
         assert_eq!(ask(nodes, store, ann, protocol::RMINDEX, "home/ann/mine", int32, b"rating").0, Status::NotPermitted);
+        // Nor the whole free space written over by a wiped removal
+        // (k184-wipe-1): her file stays.
+        assert_eq!(ask(nodes, store, ann, protocol::REMOVE, "home/ann/again", protocol::REMOVE_WIPED, &[]).0, Status::NotPermitted);
+        assert_eq!(read(nodes, store, ROOT, "home/ann/again").map(|_| ()), Ok(()));
         // Bob's things are as they were.
         assert_eq!(read(nodes, store, ROOT, "home/bob/notes"), Ok(b"bob's".to_vec()));
         assert_eq!(read(nodes, store, ROOT, "etc/hosts"), Ok(b"hosts".to_vec()));
@@ -1778,6 +2907,17 @@ mod tests {
         let again = crate::live::Live::restore(store, &live.to_bytes()).unwrap().unwrap();
         assert_eq!(again.matches, live.matches, "kept in the hold with its view");
         assert_eq!(again.view.as_deref().map(View::describe), Some("home/ann"));
+        assert!(!live.moves);
+        // LIVE_MOVES (live-links-1): kept in the hold too; a bit no
+        // service knows refused.
+        let n = Request { op: protocol::LIVE, name: "", number: protocol::LIVE_MOVES, data: b"rating > 3" }.encode(&mut message).unwrap();
+        let live = nodes.live(store, ann, &message[..n], &mut reply).1.unwrap();
+        assert!(live.moves);
+        let again = crate::live::Live::restore(store, &live.to_bytes()).unwrap().unwrap();
+        assert!(again.moves && again.view.is_some());
+        let n = Request { op: protocol::LIVE, name: "", number: 2, data: b"rating > 3" }.encode(&mut message).unwrap();
+        assert!(nodes.live(store, ann, &message[..n], &mut reply).1.is_none());
+        assert_eq!(reply[0], Status::BadRequest as u8);
     }
 
     #[test]
@@ -1833,7 +2973,7 @@ mod tests {
         }
         let mut sink = Sink(Vec::new());
         let mut watchers = crate::watch::Watchers::new();
-        let watcher = Watcher { channel: 1, path: String::from("home"), directory: true, key: 2, overflowed: false, view: Some(view) };
+        let watcher = Watcher { channel: 1, path: String::from("home"), directory: true, key: 2, overflowed: false, told_overflowed: false, full: false, view: Some(view) };
         let kept = Watcher::restore(&mut store, &watcher.to_bytes(), 1, 2).unwrap();
         assert_eq!(kept.view.as_deref().map(View::describe), Some("home/ann"), "kept in the hold with its view");
         watchers.add(kept, &mut sink);
@@ -1859,6 +2999,58 @@ mod tests {
         assert_eq!(read(&mut again, store, ann2, "home/bob/notes"), Err(Status::NotFound), "and still sees no other");
         assert_eq!(write(&mut again, store, ann2, "home/ann/mine", b"x"), Status::Ok);
         assert_eq!(nodes.describe(ROOT), None);
+    }
+
+    /// A service started again takes its nodes back as their clients'
+    /// (unix-named-2's second review): restored each as a client of its
+    /// own, a session with N directories open had N shares of the ports.
+    #[test]
+    fn a_restored_node_is_still_its_clients() {
+        let (mut store, mut nodes) = homes();
+        let (store, nodes) = (&mut store, &mut nodes);
+        let ann = view_of(nodes, store, "home/ann", true);
+        let file = open_node(nodes, store, ann, "home/ann/mine", open::READ | open::WRITE).unwrap();
+        let dir = open_node(nodes, store, ann, "etc", open::READ | open::DIRECTORY).unwrap();
+        let bob = view_of(nodes, store, "home/bob", true);
+        let private = twin_of(nodes, store, ROOT).unwrap();
+        let from_private = open_node(nodes, store, private, "etc", open::READ | open::DIRECTORY).unwrap();
+        // The new service opens one of its own first: a client the old
+        // numbers must not be taken for.
+        let mut again = Nodes::new(store);
+        let first = open_node(&mut again, store, ROOT, "etc", open::READ | open::DIRECTORY).unwrap();
+        let mut back = Vec::new();
+        for id in [ann, file, dir, bob, private, from_private] {
+            let restored = again.restore(store, &nodes.describe(id).unwrap()).unwrap();
+            back.push(again.client(restored).unwrap());
+        }
+        let first = again.client(first).unwrap();
+        assert_eq!((back[0], back[1], back[2]), (back[0], back[0], back[0]), "ann's session, one client: {back:?}");
+        assert_eq!(back[4], back[5], "the private root and what it opened");
+        assert_eq!((back[0] & ROOT_POOL, back[4] & ROOT_POOL), (0, ROOT_POOL), "a twin of a root's mark kept, a session's view has none");
+        let mut distinct = alloc::vec![back[0], back[3], back[4], first];
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 4, "{back:?} {first}");
+        assert!(back.iter().all(|&client| client > 1));
+        // The roots' clients are the roots' (a port bound on one).
+        assert_eq!((again.restored_client(ROOT as u64), again.restored_client(ROOT_READ_ONLY as u64)), (0, 1));
+        // A record from before clients were kept: a view's nodes by their
+        // home, one client; any other, a client of its own.
+        let old = |bytes: Vec<u8>| -> Vec<u8> {
+            assert_ne!(bytes[3] & CLIENT, 0);
+            let mut old = bytes[..4].to_vec();
+            old[3] &= !CLIENT;
+            old.extend_from_slice(&bytes[12..]);
+            old
+        };
+        let mut third = Nodes::new(store);
+        let mut back = Vec::new();
+        for id in [ann, file, dir, bob, private, from_private] {
+            let restored = third.restore(store, &old(nodes.describe(id).unwrap())).unwrap();
+            back.push(third.client(restored).unwrap());
+        }
+        assert_eq!((back[1], back[2]), (back[0], back[0]), "{back:?}");
+        assert!(back[3] != back[0] && back[4] != back[0] && back[4] != back[5], "{back:?}");
     }
 
     #[test]
@@ -1947,5 +3139,64 @@ mod tests {
         // Its own home's, and the files', it is told.
         let (_, mine) = ask(nodes, store, ann, protocol::STAT, "home/ann/mine", 0, &[]);
         assert_eq!(size(&mine), 5);
+    }
+
+    /// hold-rekeep-1: what a request moved is noted - a file renamed, the
+    /// nodes under a directory renamed, an open file removed or replaced -
+    /// and nothing else: not a node elsewhere, not a remove of a file
+    /// nobody has open, not a refused rename; and only once tracked.
+    #[test]
+    fn only_the_nodes_a_request_moves_are_noted() {
+        let mut store = RamStore::new();
+        let store = &mut store;
+        let mut nodes = Nodes::new(store);
+        let nodes = &mut nodes;
+        for dir in ["d", "d/sub", "other"] {
+            assert_eq!(ask(nodes, store, ROOT, protocol::MKDIR, dir, 0, &[]).0, Status::Ok);
+        }
+        for file in ["d/a", "d/sub/b", "other/c", "other/closed", "dx"] {
+            assert_eq!(write(nodes, store, ROOT, file, b"x"), Status::Ok);
+        }
+        let d = open_node(nodes, store, ROOT, "d", open::READ | open::DIRECTORY).unwrap();
+        let a = open_node(nodes, store, ROOT, "d/a", open::READ).unwrap();
+        let b = open_node(nodes, store, ROOT, "d/sub/b", open::READ).unwrap();
+        let c = open_node(nodes, store, ROOT, "other/c", open::READ).unwrap();
+        let dx = open_node(nodes, store, ROOT, "dx", open::READ).unwrap();
+        // Not tracked: nothing noted, nothing kept to grow.
+        assert_eq!(ask(nodes, store, ROOT, protocol::RENAME, "other/c", 0, b"other/c2").0, Status::Ok);
+        assert!(nodes.take_moved().is_empty());
+        assert!(nodes.moved.is_none());
+        nodes.track_moves();
+        // A directory renamed: it and what is open under it, not "dx"
+        // (a name that begins the same) nor "other".
+        assert_eq!(ask(nodes, store, ROOT, protocol::RENAME, "d", 0, b"e").0, Status::Ok);
+        let mut want = vec![d, a, b];
+        want.sort_unstable();
+        assert_eq!(nodes.take_moved(), want);
+        assert!(nodes.take_moved().is_empty(), "taken once");
+        // A remove of a file nobody has open, a read, a refused rename:
+        // nothing moved.
+        assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "other/closed", 0, &[]).0, Status::Ok);
+        assert_eq!(read(nodes, store, ROOT, "e/a"), Ok(b"x".to_vec()));
+        assert_ne!(ask(nodes, store, ROOT, protocol::RENAME, "nothing", 0, b"e/n").0, Status::Ok);
+        assert!(nodes.take_moved().is_empty());
+        // An open file removed: set aside, its node moved.
+        assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "e/sub/b", 0, &[]).0, Status::Ok);
+        assert_eq!(nodes.take_moved(), vec![b]);
+        assert!(nodes.get(b).unwrap().removed);
+        // An open file replaced by a rename: the replaced one set aside,
+        // the renamed one moved - both noted.
+        assert_eq!(ask(nodes, store, ROOT, protocol::RENAME, "dx", 0, b"other/c2").0, Status::Ok);
+        let mut want = vec![c, dx];
+        want.sort_unstable();
+        assert_eq!(nodes.take_moved(), want);
+        assert!(nodes.get(c).unwrap().removed);
+        assert_eq!(nodes.get(dx).unwrap().path, "other/c2");
+        // Several requests before one take: each node once.
+        assert_eq!(ask(nodes, store, ROOT, protocol::RENAME, "e/a", 0, b"e/a2").0, Status::Ok);
+        assert_eq!(ask(nodes, store, ROOT, protocol::RENAME, "e/a2", 0, b"e/a3").0, Status::Ok);
+        assert_eq!(nodes.take_moved(), vec![a]);
+        // What is noted is what describe now says.
+        assert!(nodes.describe(a).unwrap().ends_with(b"e/a3"));
     }
 }

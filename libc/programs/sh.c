@@ -3,6 +3,7 @@
  *
  *   sh [-ex] -c COMMAND [NAME [ARGUMENT...]]    runs COMMAND
  *   sh [-ex] FILE [ARGUMENT...]                 runs the script in FILE
+ *   sh [-ex] < SCRIPT                           runs its standard input, read to its end
  *
  * Lists (; && ||), pipelines, redirections, variables, quoting,
  * wildcards, $(...), and the builtins a recipe uses. The language is in

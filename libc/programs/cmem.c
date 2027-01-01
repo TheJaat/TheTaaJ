@@ -7,6 +7,9 @@
  *   cmem bench [THREADS] malloc and free at random, sizes mostly
  *                        small, on THREADS threads at once (default
  *                        1): how long it took (J88)
+ *   cmem pair SIZE [N]   malloc(SIZE) and its free, N times (default
+ *                        10 000 000): nanoseconds a pair, the best of
+ *                        five runs (signal-safe-1's cost)
  *   cmem twice           frees a block twice: malloc sees it and ends
  *                        the program (J88)
  *   cmem past            writes one byte past a block: seen when it is
@@ -148,6 +151,74 @@ static void *make_blocks(void *unused)
     return blocks;
 }
 
+/* Blocks of every kind at random (malloc-large-1): malloc, calloc,
+ * posix_memalign and realloc of sizes from a byte to 300 KB, each
+ * filled with its own byte and checked whole when it is grown or
+ * freed; each calloc'd block checked zero first. 1 if all held. */
+static int calloc_at_random(void)
+{
+    enum { SLOTS = 48, ROUNDS = 1500 };
+    static unsigned char *block[SLOTS];
+    static size_t length[SLOTS];
+    static unsigned char tag[SLOTS];
+    uint64_t seed = 0x2545f4914f6cdd1dULL;
+    int held = 1;
+    for (int round = 0; held && round < ROUNDS; round++) {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        int slot = (int)(seed % SLOTS);
+        /* Half small (the size classes), half big (the heap's list). */
+        size_t size = (seed >> 8) % 2 ? 1 + (seed >> 16) % 8000 : 1 + (seed >> 16) % 300000;
+        int how = (int)((seed >> 40) % 4);
+        if (block[slot] != NULL) {
+            for (size_t n = 0; held && n < length[slot]; n++)
+                held = block[slot][n] == tag[slot];
+            if (how == 3) {
+                unsigned char *grown = realloc(block[slot], size);
+                if (grown == NULL)
+                    return 0;
+                size_t kept = length[slot] < size ? length[slot] : size;
+                for (size_t n = 0; held && n < kept; n++)
+                    held = grown[n] == tag[slot];
+                block[slot] = grown;
+                length[slot] = size;
+                memset(grown, tag[slot], size);
+                continue;
+            }
+            free(block[slot]);
+            block[slot] = NULL;
+            continue;
+        }
+        unsigned char *made = NULL;
+        if (how == 0) {
+            made = calloc(1, size);
+            for (size_t n = 0; made != NULL && held && n < size; n++)
+                held = made[n] == 0;
+        } else if (how == 1) {
+            size_t alignment = (size_t)16 << ((seed >> 48) % 9);
+            if (posix_memalign((void **)&made, alignment, size) != 0)
+                made = NULL;
+            held &= made == NULL || (uintptr_t)made % alignment == 0;
+        } else {
+            made = malloc(size);
+        }
+        if (made == NULL)
+            return 0;
+        block[slot] = made;
+        length[slot] = size;
+        tag[slot] = (unsigned char)(round | 1);
+        memset(made, tag[slot], size);
+    }
+    for (int slot = 0; slot < SLOTS; slot++) {
+        for (size_t n = 0; held && block[slot] != NULL && n < length[slot]; n++)
+            held = block[slot][n] == tag[slot];
+        free(block[slot]);
+        block[slot] = NULL;
+    }
+    return held;
+}
+
 static int check_memory(void)
 {
     /* Two blocks are two different places, and writing all of one
@@ -181,6 +252,39 @@ static int check_memory(void)
     check(clean, "calloc gives zeros");
     free(zeros);
     check(calloc(SIZE_MAX / 2, 4) == NULL, "calloc refuses a count that overflows");
+
+    /* calloc of a big block (malloc-large-1): its whole pages are
+     * zeroed by the kernel (MEMORY_DISCARD), the bytes either side by
+     * hand. Where blocks too small to give their pages back on free
+     * (under 64 KiB) left 0xff, between two blocks that must keep
+     * theirs. */
+    unsigned char *below = malloc(100000);
+    unsigned char *used[24];
+    for (int n = 0; n < 24; n++) {
+        used[n] = malloc(60000);
+        if (used[n] != NULL)
+            memset(used[n], 0xff, 60000);
+    }
+    unsigned char *above = malloc(100000);
+    if (below != NULL)
+        memset(below, 0x11, 100000);
+    if (above != NULL)
+        memset(above, 0x22, 100000);
+    for (int n = 0; n < 24; n++)
+        free(used[n]);
+    unsigned char *big = calloc(1, 24 * 60000 - 100);
+    int big_clean = big != NULL;
+    for (size_t n = 0; big_clean && n < 24 * 60000 - 100; n++)
+        big_clean = big[n] == 0;
+    check(big_clean, "calloc of a big block where memory was used gives zeros");
+    int around = below != NULL && above != NULL;
+    for (size_t n = 0; around && n < 100000; n++)
+        around = below[n] == 0x11 && above[n] == 0x22;
+    check(around, "calloc of a big block leaves the blocks beside it alone");
+    free(big);
+    free(below);
+    free(above);
+    check(calloc_at_random(), "big and small blocks at random: calloc's zero, all keep their bytes");
 
     /* realloc: the bytes come along, whether the block grows, shrinks
      * or moves. Grown one byte at a time to a megabyte's worth of
@@ -324,7 +428,7 @@ static int sort(int count, char **words)
 
 static void *bench_thread(void *argument)
 {
-    unsigned long seed = 0x9e3779b97f4a7c15ul * ((uintptr_t)argument + 1);
+    uint64_t seed = UINT64_C(0x9e3779b97f4a7c15) * ((uintptr_t)argument + 1);
     void **places = calloc(PLACES, sizeof *places);
     if (places == NULL)
         return (void *)1;
@@ -384,8 +488,44 @@ static int bench(int threads)
     return bad;
 }
 
+/* One malloc and its free, `rounds` times: nanoseconds a pair, the best
+ * of five runs - the cost of malloc's own path, nothing else (64 bytes:
+ * the thread's cache; 16 KiB: the heap under its lock). */
+static int pair(size_t size, long rounds)
+{
+    unsigned long best = 0;
+    for (int run = 0; run < 5; run++) {
+        struct timespec start, end;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (long round = 0; round < rounds; round++) {
+            unsigned char *volatile block = malloc(size);
+            if (block == NULL) {
+                complain("cmem: pair: no memory\n");
+                return 1;
+            }
+            block[0] = 1;
+            free(block);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        unsigned long ns = (unsigned long)((end.tv_sec - start.tv_sec) * 1000000000L + (end.tv_nsec - start.tv_nsec));
+        unsigned long tenths = ns * 10 / (unsigned long)rounds;
+        if (run == 0 || tenths < best)
+            best = tenths;
+    }
+    print("pair: ");
+    print_number((unsigned long)size);
+    print(" bytes, ");
+    print_number(best / 10);
+    print(".");
+    print_number(best % 10);
+    print(" ns\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 2 && strcmp(argv[1], "pair") == 0)
+        return pair((size_t)atol(argv[2]), argc > 3 ? atol(argv[3]) : 10000000L);
     if (argc > 1 && strcmp(argv[1], "bench") == 0)
         return bench(argc > 2 ? atoi(argv[2]) : 1);
     if (argc > 1 && strcmp(argv[1], "twice") == 0) {
@@ -410,7 +550,11 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "huge") == 0) {
         /* A terabyte. The answer must be NULL - not a crash, and not
          * an address that fails later when it is written to. */
+#if SIZE_MAX > 0xffffffffu
         size_t terabyte = (size_t)1 << 40;
+#else
+        size_t terabyte = (size_t)3 << 30; /* i686 (K175): more than its 2 GiB */
+#endif
         void *block = malloc(terabyte);
         if (block == NULL) {
             complain("cmem: no memory for a terabyte\n");
@@ -420,7 +564,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc > 1) {
-        complain("usage: cmem [sort WORD... | huge | bench [THREADS] | twice | past]\n");
+        complain("usage: cmem [sort WORD... | huge | bench [THREADS] | pair SIZE [N] | twice | past]\n");
         return 2;
     }
     int bad = check_strings();

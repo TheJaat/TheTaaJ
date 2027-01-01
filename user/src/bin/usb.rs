@@ -13,11 +13,16 @@
 //!   - speakers (USB Audio Class 1, K240) to `usbaudio`, set up, with
 //!     a sound buffer of DMA memory of their own: it asks for batches
 //!     of isochronous packets from it, checked and queued here, each
-//!     answered once its last packet has gone;
+//!     answered once its last packet has gone; and microphones
+//!     (usb-mic-1), whose packets are asked for here while usbaudio
+//!     records, each one's length told to it (`usb::mic`);
 //!   - sticks (SCSI over the Bulk-Only Transport) to `usbstorage`,
 //!     configured, with a buffer of DMA memory of their own: the bulk
 //!     transfers and the two control requests the class needs are asked
 //!     of this program, checked against what was handed out, and done;
+//!     a disk request's data in the client's own memory where it can be
+//!     mapped for the controller (usb-dma-1, K80: `Lend`, `BulkLent`,
+//!     `Unlend` in `usb::class`);
 //!   - serial adapters (FTDI, CDC-ACM) to `usbserial`, configured and set
 //!     to 115200 8N1 here: what it writes comes as `SerialOut`, sent from
 //!     this program's own memory - nothing shared, nothing read back;
@@ -67,13 +72,17 @@
 use abi::PciDeviceInfo;
 use taaj::{println, Error, Handle};
 use usb::audio;
-use usb::class::{self, Message, Place, Sound, What, MESSAGE_MAX};
+use usb::class::{self, Lent, Message, Place, Sound, What, MESSAGE_MAX};
 use usb::descriptor;
 use usb::device::{self, Attached, Kind};
 use usb::storage::{self, Pipes};
 use usb::xhci::{self, layout, Bus, Controller, Dma, Event, Failure};
 
 taaj::program!(main);
+
+/// EHCI (K76): the older controllers' loop.
+#[path = "usb/legacy.rs"]
+mod legacy;
 
 /// The controller's registers, mapped here, and its interrupt.
 struct Registers {
@@ -146,7 +155,18 @@ struct InUse {
     /// memory of its own (0: none), lent read-only to usbhid with the
     /// device (usb-hid-report-1). Closed when the device goes.
     reports: [Handle; 2],
+    /// A speaker's feedback endpoint (k240-feedback-1): the read in
+    /// flight (its TRB), and the tick the next may be asked at.
+    feedback_trb: Option<u64>,
+    feedback_at: u64,
+    /// A microphone's recording (usb-mic-1): its packets asked for, and
+    /// each one's length told to usbaudio.
+    listener: Option<usb::mic::Listener>,
 }
+
+/// How often a speaker's feedback is read, in ticks: its value moves
+/// slowly (a clock's drift), and usbaudio needs it only to pace batches.
+const FEEDBACK_EVERY: u64 = 10;
 
 /// A class driver's channel.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -202,6 +222,15 @@ struct Driver {
     /// The controller's interrupt, if it has one: what the kernel asks
     /// of a driver that wants its state dump (K222, for usbhid).
     interrupt: Option<Handle>,
+    /// The controller's device handle, for mapping a stick's client's
+    /// memory (usb-dma-1, K80) - if its DMA sees the CPUs' caches
+    /// (`device::coherent`, K164): this program could not make memory
+    /// that is not its own agree with them. None: every request copied.
+    lends_through: Option<Handle>,
+    /// The memory lent for the stick request in flight: what it may
+    /// move, the mapping, and the mapping's address for the controller.
+    /// One at a time: usbstorage has one request out at once.
+    lent: Option<(Lent, Handle, u64)>,
 }
 
 impl Driver {
@@ -215,6 +244,85 @@ impl Driver {
             self.not_driven[word] |= bit;
         } else {
             self.not_driven[word] &= !bit;
+        }
+    }
+
+    /// The lent memory's mapping closed, if there is one: the kernel
+    /// flushes the IOMMU in the close, so the controller reaches those
+    /// pages no more. Nothing of the controller's points there by now:
+    /// each transfer was waited for, or stopped (`bulk_at`'s recovery),
+    /// before its answer.
+    fn unlend(&mut self) {
+        if let Some((_, mapping, _)) = self.lent.take() {
+            let _ = taaj::close(mapping);
+        }
+    }
+
+    /// usbstorage's `Lend` (usb-dma-1): `memory` mapped for the
+    /// controller. Ok(1) mapped; Ok(0) not here, ever - no IOMMU, or not
+    /// coherent - so usbstorage stops asking; an error for this request
+    /// alone (it is then copied).
+    fn lend(&mut self, slot: u8, length: u32, write: bool, memory: Option<Handle>) -> Result<u32, Failure> {
+        // Whatever was lent before is done with: usbstorage asks one
+        // request at a time, and a new Lend means the last one's Unlend
+        // was lost (a restart of usbstorage's, say).
+        self.unlend();
+        if self.stick(slot).is_none() {
+            return Err(refused(slot, "a device that is not its own"));
+        }
+        let Some(memory) = memory else { return Err(refused(slot, "a lend without memory")) };
+        let Some(device) = self.lends_through else { return Ok(0) };
+        // No more than the buffer would have taken (`storage::transfer`
+        // refuses longer), and the memory holds it: the controller is
+        // never told of bytes past the object's end.
+        if length == 0 || length as usize > storage::DATA_SIZE || !taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(length)) {
+            return Err(refused(slot, "a lend of a length its memory does not hold"));
+        }
+        // Below 4 GiB: every device's window is (the kernel's iommu.rs).
+        match taaj::device::dma_map_for(device, memory, 32) {
+            // A disk read into memory lent read-only: the controller
+            // could not fill it. Copied instead, and refused there.
+            Ok((mapping, _, false)) if !write => {
+                let _ = taaj::close(mapping);
+                Err(Failure::Code(0))
+            }
+            // A disk write lent with WRITE (the disk client lends writes
+            // READ only, `disk.rs`, but a client may send more): mapped
+            // again through a READ-only copy, so the IOMMU itself keeps
+            // the controller from writing the client's memory - not only
+            // `Lent.writable`'s check in software (the review of
+            // usb-dma-1). The copy is closed at once: the mapping holds
+            // the memory itself; `memory`, with its rights, goes back.
+            // No DUPLICATE on it: refused for this request (copied).
+            Ok((mapping, _, true)) if write => {
+                let _ = taaj::close(mapping);
+                let Ok(read_only) = taaj::duplicate(memory, abi::rights::READ) else {
+                    return Err(Failure::Code(0));
+                };
+                let mapped = taaj::device::dma_map_for(device, read_only, 32);
+                let _ = taaj::close(read_only);
+                match mapped {
+                    Ok((mapping, at, false)) => {
+                        self.lent = Some((Lent { slot, length, writable: false }, mapping, at));
+                        Ok(1)
+                    }
+                    Ok((mapping, _, true)) => {
+                        let _ = taaj::close(mapping);
+                        Err(refused(slot, "a write's memory the IOMMU would map writable"))
+                    }
+                    Err(_) => Err(Failure::Code(0)),
+                }
+            }
+            Ok((mapping, at, writable)) => {
+                self.lent = Some((Lent { slot, length, writable: writable && !write }, mapping, at));
+                Ok(1)
+            }
+            Err(Error::NotFound) => {
+                println!("[usb] no IOMMU for the controller: sticks' requests copied through the buffer");
+                self.lends_through = None;
+                Ok(0)
+            }
+            Err(_) => Err(Failure::Code(0)),
         }
     }
 
@@ -326,13 +434,48 @@ impl Driver {
                     };
                     self.tell(ClassOf::Audio, Message::Attached(device(What::Speaker(sound))), &[]);
                 }
+                // A microphone (usb-mic-1): a headset's after its
+                // speaker, in the same slot. Its packet is the bytes
+                // asked for in each (`audio::record_packet`).
+                if let Some(mic) = attached.microphone {
+                    let s = mic.setting;
+                    let high = matches!(attached.speed, xhci::Speed::High | xhci::Speed::Super);
+                    let sound = Sound {
+                        dci: mic.dci,
+                        packet: mic.packet as u16,
+                        interval_us: s.interval_us(high),
+                        channels: s.channels,
+                        sample_bytes: s.sample_bytes,
+                        bits: s.bits,
+                        rate: mic.rate,
+                    };
+                    self.tell(ClassOf::Audio, Message::Attached(device(What::Microphone(sound))), &[]);
+                }
             }
         }
     }
 
     /// A class driver says it has (re)started: Welcome - with its
     /// buffer, to usbstorage - and every device of its class.
-    fn welcome(&self, class: ClassOf, nonce: u32) {
+    fn welcome(&mut self, class: ClassOf, nonce: u32) {
+        // usbstorage started again: what it had lent is done with.
+        if class == ClassOf::Storage {
+            self.unlend();
+        }
+        // usbaudio started again (usb-mic-1): its recordings are done
+        // with - nothing more asked of a microphone, its setting left
+        // once what was asked for has come.
+        if class == ClassOf::Audio {
+            for slot in 1..=xhci::SLOTS {
+                let Some(in_use) = self.devices[usize::from(slot) - 1].as_mut() else { continue };
+                let (Some(mic), Some(listener)) = (in_use.attached.microphone, in_use.listener.as_mut()) else { continue };
+                if listener.on && listener.stop() {
+                    if let Err(why) = device::listen(&mut self.controller, slot, &mic, false) {
+                        println!("[usb] slot {slot}: {why}");
+                    }
+                }
+            }
+        }
         let mut given = [0u64; 1];
         let given_buffer = match class {
             ClassOf::Storage => &self.buffer,
@@ -398,8 +541,33 @@ impl Driver {
 
     /// A message from a class driver: Hello, or a stick's request -
     /// checked against what was handed out, then done and answered.
-    fn from_class(&mut self, class: ClassOf, message: Message) {
+    fn from_class(&mut self, class: ClassOf, message: Message, memory: Option<Handle>) {
         let (seq, result) = match (class, message) {
+            // The memory goes back with the answer, mapped or not: it is
+            // the client's, which usbstorage answers and lets go of. The
+            // mapping holds the memory itself until `Unlend`.
+            (ClassOf::Storage, Message::Lend { seq, slot, length, write }) => {
+                let result = self.lend(slot, length, write, memory);
+                self.tell(class, Message::Done { seq, result }, memory.as_slice());
+                return;
+            }
+            (ClassOf::Storage, Message::BulkLent { seq, slot, dci, at, length }) => {
+                let result = match (self.stick(slot), self.lent) {
+                    (Some(pipes), Some((lent, _, mapped))) if class::lent_bulk_allowed(&pipes, &lent, slot, dci, at, length) => {
+                        self.controller.bulk_at(slot, dci, mapped + u64::from(at), length as usize).map(|n| n as u32)
+                    }
+                    _ => Err(refused(slot, "a transfer of memory it did not lend")),
+                };
+                (seq, result)
+            }
+            (ClassOf::Storage, Message::Unlend { seq, slot }) => {
+                match self.lent {
+                    Some((lent, _, _)) if lent.slot == slot => self.unlend(),
+                    Some(_) => println!("[usb] usbstorage gave back memory of another stick's (slot {slot}) - kept"),
+                    None => {}
+                }
+                (seq, Ok(0))
+            }
             (_, Message::Hello { nonce }) => return self.welcome(class, nonce),
             // A keyboard's Ctrl+Alt+SysRq (K222): asked with the
             // controller's interrupt, which usbhid does not hold.
@@ -425,6 +593,21 @@ impl Driver {
             }
             (ClassOf::Audio, Message::Iso { seq, slot, dci, at, frames, frame, packets }) => match self.queue_batch(seq, slot, dci, at, frames, frame, packets) {
                 Ok(()) => return, // answered when its last packet has gone
+                // A slot with no device in it now: the speaker unplugged
+                // as the batch came, before usbaudio heard
+                // (audio-rest-1: audioswitch64-test, a loaded host) - its
+                // Detached is on the way. (A slot never filled is empty
+                // too: either way nothing is queued, and the batch fails.)
+                Err(UNPLUGGED) => {
+                    println!("[usb] usbaudio's batch for slot {slot}, unplugged: dropped");
+                    (seq, Err(Failure::Code(0)))
+                }
+                Err(why) => (seq, Err(refused_to("usbaudio", slot, why))),
+            },
+            // A microphone's recording begun or ended (usb-mic-1):
+            // answered with the number of the recording's first packet.
+            (ClassOf::Audio, Message::Listen { seq, slot, dci, on }) => match self.listen(slot, dci, on) {
+                Ok(first) => (seq, Ok(first)),
                 Err(why) => (seq, Err(refused_to("usbaudio", slot, why))),
             },
             (ClassOf::Storage, Message::ClearStall { seq, slot, dci }) => {
@@ -510,6 +693,11 @@ impl Driver {
     }
 }
 
+/// A batch for a slot with no device in it now (`queue_batch`): most
+/// likely the device unplugged before its driver heard; dropped, not
+/// called a refusal.
+const UNPLUGGED: &str = "a device unplugged";
+
 /// A request a class driver had no business asking: said, and answered
 /// as a transfer that failed.
 fn refused(slot: u8, what: &str) -> Failure {
@@ -571,7 +759,7 @@ impl Driver {
         let slot = usize::from(attached.slot) - 1;
         if attached.hub_ports > 0 {
             println!("[usb] port {port}: a hub ({vendor:04x}:{product:04x}, {speed}), {} ports", attached.hub_ports);
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2] });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0, listener: None });
             for below in 1..=attached.hub_ports {
                 match device::attach_below(&mut self.controller, &attached, below) {
                     Ok(child) => self.adopt(child),
@@ -583,7 +771,7 @@ impl Driver {
         }
         if attached.storage.is_some() {
             println!("[usb] port {port}: a stick ({vendor:04x}:{product:04x}, {speed}) - to usbstorage");
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2] });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0, listener: None });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Storage);
             }
@@ -593,7 +781,7 @@ impl Driver {
             let address = attached.network.map_or([0; 6], |n| n.address);
             let [a, b, c, d, e, f] = address;
             println!("[usb] port {port}: a network adapter ({vendor:04x}:{product:04x}, {speed}), {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x} - to usbnet");
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2] });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0, listener: None });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Net);
             }
@@ -604,7 +792,7 @@ impl Driver {
         }
         if attached.radio.is_some() && self.radio.is_some() {
             println!("[usb] port {port}: a Bluetooth radio ({vendor:04x}:{product:04x}, {speed}) - to usbbt");
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2] });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0, listener: None });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Bluetooth);
             }
@@ -612,23 +800,63 @@ impl Driver {
         }
         if attached.serial.is_some() && self.serial.is_some() {
             println!("[usb] port {port}: a serial adapter ({vendor:04x}:{product:04x}, {speed}) - to usbserial");
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2] });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0, listener: None });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Serial);
             }
             return;
         }
+        let high = matches!(attached.speed, xhci::Speed::High | xhci::Speed::Super);
+        // A microphone (usb-mic-1), alone or a headset's: said, and its
+        // recording made ready (nothing asked for until usbaudio
+        // records).
+        let mut listener = None;
+        if let Some(mic) = attached.microphone {
+            let s = mic.setting;
+            listener = usb::mic::Listener::of(attached.slot, &mic, s.interval_us(high));
+            println!(
+                "[usb] port {port}: a microphone ({vendor:04x}:{product:04x}, {speed}{}): {} channel(s), {}-bit, {} Hz, packets of {} bytes every {} us - to usbaudio",
+                if s.version == 2 { ", USB Audio 2" } else { "" },
+                s.channels,
+                s.bits,
+                mic.rate,
+                mic.packet,
+                s.interval_us(high)
+            );
+            if listener.is_none() {
+                println!("[usb] port {port}: its packets have no place in the sound buffer - not recorded");
+                attached.microphone = None;
+            }
+        }
+        if let Some(why) = attached.microphone_problem {
+            println!("[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, a microphone - not driven: {why}");
+        }
+        if attached.speaker.is_none() && attached.microphone.is_some() {
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0, listener });
+            if let Some(in_use) = &self.devices[slot] {
+                self.hand_over(in_use, ClassOf::Audio);
+            }
+            return;
+        }
         if let Some(playing) = attached.speaker {
             let s = playing.speaker;
+            // UAC2's (k240-uac2-1) said, and a feedback endpoint (not
+            // followed yet: usbaudio sends the nominal rate).
+            let class = match (s.version, s.feedback) {
+                (2, 0) => ", USB Audio 2",
+                (2, _) => ", USB Audio 2, with feedback",
+                (_, 0) => "",
+                _ => ", with feedback",
+            };
             println!(
-                "[usb] port {port}: a speaker ({vendor:04x}:{product:04x}, {speed}): {} channel(s), {}-bit, {} Hz, packets of {} bytes every {} us - to usbaudio",
+                "[usb] port {port}: a speaker ({vendor:04x}:{product:04x}, {speed}{class}): {} channel(s), {}-bit, {} Hz, packets of {} bytes every {} us - to usbaudio",
                 s.channels,
                 s.bits,
                 playing.rate,
                 s.packet,
-                s.interval_us(matches!(attached.speed, xhci::Speed::High | xhci::Speed::Super))
+                s.interval_us(high)
             );
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2] });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0, listener });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Audio);
             }
@@ -687,7 +915,7 @@ impl Driver {
             };
             println!("[usb] port {port}: {what} ({vendor:04x}:{product:04x}, {speed}) ready");
         }
-        self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports });
+        self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports, feedback_trb: None, feedback_at: 0, listener: None });
         if let Some(in_use) = &self.devices[slot] {
             self.hand_over(in_use, ClassOf::Hid);
         }
@@ -723,6 +951,9 @@ impl Driver {
             }
         }
         self.controller.disable_slot(slot);
+        if self.lent.is_some_and(|(lent, _, _)| lent.slot == slot) {
+            self.unlend();
+        }
         if attached.storage.is_some() {
             self.tell(ClassOf::Storage, Message::Detached { slot }, &[]);
         } else if attached.serial.is_some() {
@@ -731,7 +962,7 @@ impl Driver {
             self.tell(ClassOf::Net, Message::Detached { slot }, &[]);
         } else if attached.radio.is_some() {
             self.tell(ClassOf::Bluetooth, Message::Detached { slot }, &[]);
-        } else if attached.speaker.is_some() {
+        } else if attached.speaker.is_some() || attached.microphone.is_some() {
             self.tell(ClassOf::Audio, Message::Detached { slot }, &[]);
         } else if attached.functions.iter().any(Option::is_some) {
             self.tell(ClassOf::Hid, Message::Detached { slot }, &[]);
@@ -744,9 +975,8 @@ impl Driver {
     #[allow(clippy::too_many_arguments)]
     fn queue_batch(&mut self, seq: u32, slot: u8, dci: u8, at: u32, frames: u32, frame: u8, packets: u8) -> Result<(), &'static str> {
         let Some(sound) = self.sound.as_ref().map(|b| b.physical) else { return Err("a batch, with no sound buffer") };
-        let Some(in_use) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else {
-            return Err("a device that is not its own");
-        };
+        let Some(entry) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)) else { return Err("a device that is not its own") };
+        let Some(in_use) = entry.as_mut() else { return Err(UNPLUGGED) };
         let Some(playing) = in_use.attached.speaker else { return Err("a device that is not its own") };
         let high = matches!(in_use.attached.speed, xhci::Speed::High | xhci::Speed::Super);
         let s = playing.speaker;
@@ -790,6 +1020,112 @@ impl Driver {
             let result = if code == xhci::code::SUCCESS || batch.last != trb { Ok(batch.bytes) } else { Err(Failure::Code(code)) };
             self.tell(ClassOf::Audio, Message::Done { seq: batch.seq, result }, &[]);
         }
+        self.ask_feedback(slot);
+    }
+
+    /// A speaker with a feedback endpoint (k240-feedback-1): its value
+    /// asked for, if no read is in flight and FEEDBACK_EVERY has passed
+    /// - at a batch's end, so only while it plays.
+    fn ask_feedback(&mut self, slot: u8) {
+        let now = taaj::ticks();
+        let Some(in_use) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else { return };
+        let Some(playing) = in_use.attached.speaker.filter(|p| p.feedback_dci != 0) else { return };
+        if in_use.feedback_trb.is_some() || now < in_use.feedback_at {
+            return;
+        }
+        let length = usize::from(playing.speaker.feedback_packet).min(xhci::FEEDBACK_BYTES);
+        in_use.feedback_at = now + FEEDBACK_EVERY;
+        in_use.feedback_trb = self.controller.queue_feedback(slot, playing.feedback_dci, length).ok();
+    }
+
+    /// The feedback read came (k240-feedback-1): its value, if it is one
+    /// near the rate played (`audio::feedback_rate`), to usbaudio. A
+    /// missed interval or a short read is not one; the next is asked at
+    /// a later batch's end.
+    fn feedback(&mut self, slot: u8, code: u8, remaining: u32) {
+        let Some(in_use) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else { return };
+        let Some(playing) = in_use.attached.speaker else { return };
+        in_use.feedback_trb = None;
+        let high = matches!(in_use.attached.speed, xhci::Speed::High | xhci::Speed::Super);
+        let asked = usize::from(playing.speaker.feedback_packet).min(xhci::FEEDBACK_BYTES);
+        let got = asked.saturating_sub(remaining as usize);
+        if !(code == xhci::code::SUCCESS || code == xhci::code::SHORT_PACKET) {
+            return;
+        }
+        let rate = audio::feedback_rate(self.controller.feedback(slot, got), high, playing.rate).and_then(|m| u32::try_from(m).ok());
+        if let Some(millihertz) = rate {
+            self.tell(ClassOf::Audio, Message::Feedback { slot, millihertz }, &[]);
+        }
+    }
+
+    /// usbaudio records from the microphone in `slot` (usb-mic-1), or
+    /// stops: its streaming setting chosen and its packets asked for,
+    /// or nothing more asked for - its setting left (alternate 0, no
+    /// bandwidth) once what was asked for has come (`heard`). Returns
+    /// the number of the recording's first packet.
+    fn listen(&mut self, slot: u8, dci: u8, on: bool) -> Result<u32, &'static str> {
+        let Some(sound) = self.sound.as_ref().map(|b| b.physical) else { return Err("a recording, with no sound buffer") };
+        let Some(in_use) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else {
+            return Err("a device that is not its own");
+        };
+        let (Some(mic), Some(mut listener)) = (in_use.attached.microphone, in_use.listener) else { return Err("a device that is not its own") };
+        if mic.dci != dci {
+            return Err("an endpoint that is not its own");
+        }
+        let result = if on {
+            // Its setting chosen unless it is still in it: a recording
+            // stopped and started again before the last one drained.
+            if listener.queued() == 0 && !listener.on {
+                device::listen(&mut self.controller, slot, &mic, true)?;
+            }
+            listener.start(&mut self.controller, sound).map_err(|_| "packets the controller would not take")
+        } else {
+            let next = listener.next();
+            if listener.stop() {
+                device::listen(&mut self.controller, slot, &mic, false)?;
+            }
+            Ok(next)
+        };
+        if let Some(in_use) = self.devices[usize::from(slot) - 1].as_mut() {
+            in_use.listener = Some(listener);
+        }
+        result
+    }
+
+    /// A microphone's packet came (usb-mic-1): told to usbaudio, eight
+    /// at a time (`mic::Listener`), the next asked for; a recording
+    /// stopped and drained leaves its streaming setting.
+    fn heard(&mut self, slot: u8, trb: u64, code: u8, remaining: u32) {
+        let Some(sound) = self.sound.as_ref().map(|b| b.physical) else { return };
+        let Some(in_use) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else { return };
+        let (Some(mic), Some(mut listener)) = (in_use.attached.microphone, in_use.listener) else { return };
+        let mut told = [None; 8];
+        let mut count = 0;
+        let drained = listener.event(&mut self.controller, sound, trb, code, remaining, &mut |m| {
+            if count < told.len() {
+                told[count] = Some(m);
+                count += 1;
+            }
+        });
+        if let Some(in_use) = self.devices[usize::from(slot) - 1].as_mut() {
+            in_use.listener = Some(listener);
+        }
+        for m in told.into_iter().flatten() {
+            self.tell(ClassOf::Audio, m, &[]);
+        }
+        if drained {
+            if let Err(why) = device::listen(&mut self.controller, slot, &mic, false) {
+                println!("[usb] slot {slot}: {why}");
+            }
+        }
+    }
+
+    fn is_microphone(&self, slot: u8, dci: u8) -> bool {
+        self.devices.get(usize::from(slot).wrapping_sub(1)).and_then(Option::as_ref).and_then(|d| d.attached.microphone).is_some_and(|m| m.dci == dci)
+    }
+
+    fn is_feedback(&self, slot: u8, dci: u8) -> bool {
+        self.devices.get(usize::from(slot).wrapping_sub(1)).and_then(Option::as_ref).and_then(|d| d.attached.speaker).is_some_and(|p| p.feedback_dci != 0 && p.feedback_dci == dci)
     }
 
     fn event(&mut self, event: Event) {
@@ -809,6 +1145,8 @@ impl Driver {
                 }
             }
             Event::Transfer { slot, endpoint, trb, code, .. } if self.is_speaker(slot, endpoint) => self.sent(slot, trb, code),
+            Event::Transfer { slot, endpoint, code, remaining, .. } if self.is_feedback(slot, endpoint) => self.feedback(slot, code, remaining),
+            Event::Transfer { slot, endpoint, trb, code, remaining } if self.is_microphone(slot, endpoint) => self.heard(slot, trb, code, remaining),
             Event::Transfer { slot, endpoint, code, remaining, .. } => self.report(slot, endpoint, code, remaining),
             Event::Command { .. } | Event::Other => {}
         }
@@ -1241,6 +1579,10 @@ fn main() -> i64 {
             return 2;
         }
     };
+    // An EHCI controller (K76): the same class drivers, its own loop.
+    if legacy::drives(&info) {
+        return legacy::run(&info, handle, registers, dma, interrupt, (hid, storage_link), pings, buffer);
+    }
     let controller = match start(&info, registers, dma, interrupt) {
         Ok(controller) => controller,
         Err(code) => return code,
@@ -1261,10 +1603,12 @@ fn main() -> i64 {
         suspend_after: None,
         beneath: usb::suspend::Beneath::default(),
         interrupt,
+        lends_through: taaj::device::coherent(handle).then_some(handle),
+        lent: None,
     };
     // power's policy for selective suspend (usb-suspend-1): handle 7,
     // after usbserial's. Nothing is suspended until it comes.
-    let mut policy_channel = taaj::startup_handle(7);
+    let mut policy_channel = taaj::startup_handle(devices::usb_power::BUS_HANDLE);
     // A class driver still running from before this program started
     // again: everything it was handed is gone (nonce 0: not an answer).
     // One starting now says Hello and is welcomed in turn.
@@ -1343,11 +1687,25 @@ fn main() -> i64 {
                 let (class, channel) = (kinds[n], waiting[n]);
                 match taaj::receive(channel, &mut message, &mut handles) {
                     Ok((got, given)) => {
-                        for &handle in &handles[..given] {
+                        let m = Message::decode(&message[..got]);
+                        // A stick's Lend's one handle is the client's
+                        // memory (usb-dma-1); nothing else carries any.
+                        // Only usbstorage's: from any other class it
+                        // would be kept by nothing and closed by no one.
+                        let memory = match m {
+                            Some(Message::Lend { .. }) if given == 1 && class == ClassOf::Storage => Some(handles[0]),
+                            _ => None,
+                        };
+                        for &handle in &handles[usize::from(memory.is_some())..given] {
                             let _ = taaj::close(handle);
                         }
-                        if let Some(m) = Message::decode(&message[..got]) {
-                            driver.from_class(class, m);
+                        match m {
+                            Some(m) => driver.from_class(class, m, memory),
+                            None => {
+                                if let Some(memory) = memory {
+                                    let _ = taaj::close(memory);
+                                }
+                            }
                         }
                     }
                     // init keeps both ends: closed only as the system

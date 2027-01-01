@@ -6,13 +6,14 @@
 //! each with its journal entry saying so. A program names `Chosen`, and
 //! which library does what changes here, not in the program.
 //!
-//! The table (k180-1's journal entry has each one's evidence):
+//! The table (k180-1's journal entry has each one's evidence; BLAKE2s's,
+//! k180-2's):
 //!
 //! | Algorithm                                   | From    |
 //! |---------------------------------------------|---------|
 //! | SHA-256, SHA-512, HMAC, HKDF                 | ours    |
 //! | BLAKE2b                                      | ours    |
-//! | BLAKE2s                                      | audited: neither audited library has it, so there is nothing to test ours against; Unsupported, as `Audited` |
+//! | BLAKE2s                                      | ours (k180-2: tested against HACL\*'s, which is formally verified) |
 //! | ChaCha20-Poly1305, ChaCha20 (Bernstein's), Poly1305 | ours |
 //! | AES-GCM                                      | ours    |
 //! | X25519                                       | ours    |
@@ -47,7 +48,7 @@ impl Suite for Chosen {
         Ours::blake2b(out, key, data)
     }
     fn blake2s(out: &mut [u8], key: &[u8], data: &[u8]) -> Result<(), Error> {
-        Audited::blake2s(out, key, data)
+        Ours::blake2s(out, key, data)
     }
     fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
         Ours::hmac_sha256(key, data)

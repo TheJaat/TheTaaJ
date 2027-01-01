@@ -1,5 +1,7 @@
 # The disk's driver: virtio's (blk), SATA's (ahci) or NVMe's (nvme) - all
 # speak abi::block on the same channels. A USB stick's is usb.service.
+# Its heap is never swapped (swap-default-1, K208's default):
+swap no swapd's pages reach the disk through it: its heap waiting on swap would wait on itself
 program $disk
 when disk
 # The device (it asks for its registers and interrupt, K75), its DMA

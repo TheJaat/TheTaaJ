@@ -1,0 +1,23 @@
+diff --git a/src/gallium/targets/osmesa/meson.build b/src/gallium/targets/osmesa/meson.build
+index 42b4783..6d65b17 100644
+--- a/src/gallium/targets/osmesa/meson.build
++++ b/src/gallium/targets/osmesa/meson.build
+@@ -80,3 +80,18 @@ if with_tests
+     protocol : 'gtest',
+   )
+ endif
++
++# TheTaaJ's first OSMesa program (ports/mesa/osmesa-test.c, K230): built
++# with the library when tools/build-mesa.sh has copied it in, so that
++# Meson works out the link - libOSMesa.a and every static library of
++# Mesa's under it, in order.
++if import('fs').exists('taaj-osmesa-test.c')
++  executable(
++    'osmesa-test',
++    'taaj-osmesa-test.c',
++    include_directories : [inc_include],
++    link_with : libosmesa,
++    dependencies : [dep_thread],
++    install : false,
++  )
++endif

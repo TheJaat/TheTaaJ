@@ -179,8 +179,38 @@ pub const VERSION_ENCRYPTED: u32 = 21;
 /// not hold is not mounted. Code of 21 would trust such a slot's tree
 /// before all of it landed; it refuses the volume by its version.
 pub const VERSION_RECORD: u32 = 22;
+/// Version 23 (J111, taajfs-attrs-2): a directory may carry attributes
+/// as a file does. The last eight bytes of a version-8 directory's first
+/// block - its JAF8 block, or its JAH8 hashed index - were never written
+/// (63 slots of 64 bytes after a 56-byte header end at 4088; an index's
+/// 256 buckets at 3128), and now name the directory's attribute block
+/// and its CRC32 (`DIR8_ATTRIBUTES_AT`); 0 is none. Code of 22 would not
+/// know that block is in use, and give it to another file; it refuses
+/// the volume by its version. Raised only when a directory is first
+/// given an attribute: a volume whose files alone have them stays 22.
+pub const VERSION_DIR_ATTRIBUTES: u32 = 23;
+/// Version 24 (J111, taajfs-attrs-2): an attribute list - a file's or a
+/// directory's - may take more than one block, for values of up to
+/// ATTRIBUTE_VALUE_MAX (64 KiB less a byte) where version 10 held 4079
+/// bytes. Its first block is "JAA9" (`MAGIC_BIG_ATTRIBUTES`): the list's
+/// count and length, and pointers to up to ATTRIBUTE_MORE_MAX blocks
+/// that go on with it. Code of 23 would take it for a damaged attribute
+/// block, and would not know its other blocks are in use; it refuses the
+/// volume by its version. Raised only when a list first needs it: a list
+/// that fits one block is still written as "JAA8".
+pub const VERSION_BIG_ATTRIBUTES: u32 = 24;
+/// Version 25 (unix-named-1): a socket's node (TYPE_SOCKET), which
+/// `bind` of an AF_UNIX socket makes - written only then, so a volume
+/// that never had one stays as it was. Code of 22 would take such an
+/// entry for a file and its node for an empty one; it refuses the volume
+/// by its version. (23 and 24 were kept for other branches' raises:
+/// taajfs-attrs-2's VERSION_DIR_ATTRIBUTES and VERSION_BIG_ATTRIBUTES,
+/// merged beside it in stack-night-2, so code of 25 reads both and
+/// `Superblock::is_valid` no longer refuses them. The number waits on
+/// the format owner's yes.)
+pub const VERSION_SOCKETS: u32 = 25;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_RECORD;
+pub const VERSION_NEWEST: u32 = VERSION_SOCKETS;
 /// A version-17 feature (`Superblock::features`): every metadata block
 /// has its copy, as on every volume of version 16.
 pub const FEATURE_COPIES: u32 = 1;
@@ -277,6 +307,11 @@ pub const TYPE_SYMLINK: u32 = 4;
 /// in hex - points to the inode as any file's entry does. Its `size` is
 /// not kept: the table's entry has it. Never 0.
 pub const TYPE_LINKED: u32 = 5;
+/// A socket's node (version 25, unix-named-1): an inode of this kind with
+/// no bytes and no blocks - its owner, group and mode alone, as a file's.
+/// What it names is a listener the file service keeps in memory: the
+/// node only says the name is taken, and by a socket.
+pub const TYPE_SOCKET: u32 = 6;
 /// The inode table's name in the root (version 9): a directory of the
 /// files that have more than one name, each entry named by its number
 /// in hex. A name nothing else may have (the DEL byte first, which no
@@ -302,8 +337,77 @@ pub fn table_name(number: u32) -> String {
 /// file (journal entry 492, smallfiles-1: 25 of a cached lookup's 28 us
 /// on the host); sixteen at a time it is about four times faster (eight
 /// at a time, three), and the same sums.
+///
+/// On an x86-64 CPU with PCLMULQDQ (asked once, by `cpuid`) the sum is
+/// folded sixteen bytes at a time by carry-less multiplication instead
+/// (taajfs-crc-1, K212): the same sums again - `clmul`'s tests compare
+/// the two ways over every length to 600 bytes and every alignment. On
+/// an AArch64 CPU with the CRC32 instructions (asked once, from
+/// ID_AA64ISAR0_EL1) it is summed eight bytes an instruction (crc32x-1):
+/// the host cannot run those, so `block_check_agrees` is run on
+/// TheTaaJ (fsbench, in fsbench64-test's AArch64 boots). Not on a
+/// soft-float x86-64 target (x86_64-unknown-none, which rustc64-test
+/// compiles taajfs for): there SSE is off, and rustc refuses to turn it
+/// on for one function - the tables do it all.
 pub fn block_check(block: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if let Some(sum) = clmul::block_check(block) {
+        return sum;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(sum) = crc32x::block_check(block) {
+        return sum;
+    }
+    block_check_tables(block)
+}
+
+/// Which way `block_check` sums on this CPU: "PCLMULQDQ", "crc32x", or
+/// "tables".
+pub fn block_check_way() -> &'static str {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if clmul::available() {
+        return "PCLMULQDQ";
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crc32x::available() {
+        return "crc32x";
+    }
+    "tables"
+}
+
+/// Whether `block_check` gives the tables' sum for every length from 0
+/// to 600 bytes, at every alignment from 0 to 15, of bytes that look
+/// random: Err((length, start)) of the first that does not. For a
+/// program to run on a CPU the host tests cannot (crc32x-1: fsbench on
+/// AArch64); the host's own tests do the same for x86-64.
+pub fn block_check_agrees() -> Result<(), (usize, usize)> {
+    let mut data = [0u8; 616];
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    for byte in data.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *byte = x as u8;
+    }
+    for start in 0..16 {
+        for length in 0..=600 {
+            let piece = &data[start..start + length];
+            if block_check(piece) != block_check_tables(piece) {
+                return Err((length, start));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `block_check` through the tables alone, on every CPU.
+pub fn block_check_tables(block: &[u8]) -> u32 {
+    !crc_tables(0xFFFF_FFFF, block)
+}
+
+/// The tables' step: `crc` is the running sum, not yet inverted - as
+/// `clmul` leaves it for the bytes after its last sixteen.
+fn crc_tables(mut crc: u32, block: &[u8]) -> u32 {
     let mut sixteens = block.chunks_exact(16);
     for b in &mut sixteens {
         let low = crc ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
@@ -328,7 +432,280 @@ pub fn block_check(block: &[u8]) -> u32 {
     for &byte in sixteens.remainder() {
         crc = CRC_TABLES[0][((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
-    !crc
+    crc
+}
+
+/// CRC-32 (the reflected 0x04C11DB7) by carry-less multiplication: the
+/// folding of Intel's "Fast CRC Computation for Generic Polynomials
+/// Using PCLMULQDQ" (2009), with its constants for this polynomial -
+/// four 16-byte lanes folded 64 bytes at a time, then one, then a
+/// Barrett reduction to 32 bits. Needs only PCLMULQDQ and SSE2 (every
+/// x86-64 has SSE2, and TheTaaJ's programs are built with it) - built
+/// only where the target has SSE2 on, so never on a soft-float one.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod clmul {
+    use core::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_clmulepi64_si128, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_loadu_si128,
+        _mm_set_epi64x, _mm_setr_epi32, _mm_srli_si128, _mm_xor_si128,
+    };
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    /// What `cpuid` said: 0 not asked yet, 1 PCLMULQDQ, 2 none. Two
+    /// threads asking at once both ask and both store the same answer.
+    static FOUND: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn available() -> bool {
+        // Miri has no CPUID or system registers: the plain sum there
+        // (j78-cache-2, so the cache's and the device's tests run under it).
+        if cfg!(miri) {
+            return false;
+        }
+        match FOUND.load(Ordering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => {
+                // Leaf 1, ECX bit 1: PCLMULQDQ.
+                let yes = core::arch::x86_64::__cpuid(1).ecx & (1 << 1) != 0;
+                FOUND.store(if yes { 1 } else { 2 }, Ordering::Relaxed);
+                yes
+            }
+        }
+    }
+
+    /// The sum of `block`, or None if this CPU cannot, or `block` is too
+    /// short to be worth it (under 64 bytes: the tables are as quick).
+    pub(super) fn block_check(block: &[u8]) -> Option<u32> {
+        if block.len() < 64 || !available() {
+            return None;
+        }
+        let whole = block.len() & !15;
+        // SAFETY: `available` saw PCLMULQDQ in `cpuid`, and SSE2 is in
+        // every x86-64; `whole` is at least 64 and a multiple of 16, as
+        // `fold` needs.
+        let crc = unsafe { fold(0xFFFF_FFFF, &block[..whole]) };
+        Some(!super::crc_tables(crc, &block[whole..]))
+    }
+
+    /// k1, k2 (64 bytes on), k3, k4 (16 on), k5 (4 on): x^n mod P for
+    /// the folding distances, reflected and shifted as Intel's paper
+    /// gives them; then P and Barrett's mu.
+    const K1: i64 = 0x01_5444_2BD4;
+    const K2: i64 = 0x01_C6E4_1596;
+    const K3: i64 = 0x01_7519_97D0;
+    const K4: i64 = 0x00_CCAA_009E;
+    const K5: i64 = 0x01_63CD_6124;
+    const P: i64 = 0x01_DB71_0641;
+    const MU: i64 = 0x01_F701_1641;
+
+    /// The running sum `crc` (not inverted) carried over `bytes`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have PCLMULQDQ; `bytes.len()` must be a multiple of
+    /// 16 and at least 64.
+    #[target_feature(enable = "pclmulqdq,sse2")]
+    unsafe fn fold(crc: u32, bytes: &[u8]) -> u32 {
+        debug_assert!(bytes.len() >= 64 && bytes.len() % 16 == 0);
+        // Sixteen bytes from `bytes` at `at`: in bounds, as each caller
+        // below checks against the length first.
+        let load = |at: usize| -> __m128i {
+            let lane: &[u8; 16] = bytes[at..at + 16].try_into().unwrap();
+            // SAFETY: `lane` is 16 readable bytes; an unaligned load.
+            unsafe { _mm_loadu_si128(lane.as_ptr().cast()) }
+        };
+        let mut x1 = _mm_xor_si128(load(0), _mm_cvtsi32_si128(crc as i32));
+        let mut x2 = load(16);
+        let mut x3 = load(32);
+        let mut x4 = load(48);
+        let mut at = 64;
+
+        // Four lanes, each folded 64 bytes on.
+        let k1k2 = _mm_set_epi64x(K2, K1);
+        while bytes.len() - at >= 64 {
+            let f = |x: __m128i, next: __m128i| {
+                _mm_xor_si128(
+                    _mm_xor_si128(_mm_clmulepi64_si128(x, k1k2, 0x00), _mm_clmulepi64_si128(x, k1k2, 0x11)),
+                    next,
+                )
+            };
+            x1 = f(x1, load(at));
+            x2 = f(x2, load(at + 16));
+            x3 = f(x3, load(at + 32));
+            x4 = f(x4, load(at + 48));
+            at += 64;
+        }
+
+        // The four into one, then the rest sixteen at a time.
+        let k3k4 = _mm_set_epi64x(K4, K3);
+        let f16 = |x: __m128i, next: __m128i| {
+            _mm_xor_si128(
+                _mm_xor_si128(_mm_clmulepi64_si128(x, k3k4, 0x00), _mm_clmulepi64_si128(x, k3k4, 0x11)),
+                next,
+            )
+        };
+        x1 = f16(x1, x2);
+        x1 = f16(x1, x3);
+        x1 = f16(x1, x4);
+        while bytes.len() - at >= 16 {
+            x1 = f16(x1, load(at));
+            at += 16;
+        }
+
+        // 128 bits to 64.
+        let low32 = _mm_setr_epi32(!0, 0, !0, 0);
+        let x2 = _mm_clmulepi64_si128(x1, k3k4, 0x10);
+        x1 = _mm_xor_si128(_mm_srli_si128(x1, 8), x2);
+        let k5 = _mm_set_epi64x(0, K5);
+        let x2 = _mm_srli_si128(x1, 4);
+        x1 = _mm_xor_si128(_mm_clmulepi64_si128(_mm_and_si128(x1, low32), k5, 0x00), x2);
+
+        // Barrett: 64 bits to the 32 of the sum.
+        let poly = _mm_set_epi64x(MU, P);
+        let mut x2 = _mm_and_si128(x1, low32);
+        x2 = _mm_clmulepi64_si128(x2, poly, 0x10);
+        x2 = _mm_and_si128(x2, low32);
+        x2 = _mm_clmulepi64_si128(x2, poly, 0x00);
+        x1 = _mm_xor_si128(x1, x2);
+        _mm_cvtsi128_si32(_mm_srli_si128(x1, 4)) as u32
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::{block_check, block_check_tables, crc_tables};
+
+        /// Bytes that look random, the same every run (xorshift).
+        fn bytes(n: usize, seed: u64) -> alloc::vec::Vec<u8> {
+            let mut x = seed | 1;
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        }
+
+        #[test]
+        fn the_fold_gives_the_tables_sums_at_every_length_and_alignment() {
+            if !super::available() {
+                std::println!("no PCLMULQDQ on this CPU: the fold not checked");
+                return;
+            }
+            let data = bytes(600 + 16, 7);
+            for start in 0..16 {
+                for len in 0..=600 {
+                    let piece = &data[start..start + len];
+                    assert_eq!(block_check(piece), block_check_tables(piece), "{len} bytes from {start}");
+                }
+            }
+            for len in [4096 - 4, 4096, 4096 + 13, 65536, 65536 + 63] {
+                let piece = bytes(len, len as u64);
+                assert_eq!(block_check(&piece), block_check_tables(&piece), "{len} bytes");
+            }
+        }
+
+        #[test]
+        fn the_fold_carries_a_running_sum() {
+            if !super::available() {
+                return;
+            }
+            let data = bytes(256, 3);
+            for crc in [0, 0xFFFF_FFFF, 0x1234_5678, 0x8000_0001] {
+                // SAFETY: available() said yes; 256 is a multiple of 16.
+                let folded = unsafe { super::fold(crc, &data) };
+                assert_eq!(folded, crc_tables(crc, &data), "from {crc:#x}");
+            }
+        }
+
+        #[test]
+        fn the_known_sums_both_ways() {
+            let mut long = [0u8; 100];
+            long[..9].copy_from_slice(b"123456789");
+            for check in [block_check, block_check_tables] {
+                assert_eq!(check(b"123456789"), 0xCBF4_3926);
+                assert_eq!(check(&[0u8; 4096]), crate::partition::crc32(&[0u8; 4096]));
+                assert_eq!(check(&long), crate::partition::crc32(&long));
+            }
+        }
+
+        #[test]
+        fn the_self_test_passes_and_names_the_way() {
+            assert_eq!(super::super::block_check_agrees(), Ok(()));
+            let way = super::super::block_check_way();
+            assert_eq!(way, if super::available() { "PCLMULQDQ" } else { "tables" });
+        }
+    }
+}
+
+/// CRC-32 (the reflected 0x04C11DB7) by AArch64's CRC32 instructions,
+/// optional in ARMv8.0 and required from ARMv8.1 (crc32x-1): CRC32X
+/// sums eight bytes, CRC32B one - the same polynomial as the tables,
+/// with no inversion of its own.
+#[cfg(target_arch = "aarch64")]
+mod crc32x {
+    use core::arch::aarch64::{__crc32b, __crc32d};
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    /// What ID_AA64ISAR0_EL1 said: 0 not asked yet, 1 CRC32, 2 none.
+    /// Two threads asking at once both ask and both store the same.
+    static FOUND: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn available() -> bool {
+        // Miri has no CPUID or system registers: the plain sum there
+        // (j78-cache-2, so the cache's and the device's tests run under it).
+        if cfg!(miri) {
+            return false;
+        }
+        match FOUND.load(Ordering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => {
+                let isar0: u64;
+                // SAFETY: a read of ID_AA64ISAR0_EL1 into a register,
+                // touching no memory, stack or flags. At EL0 it traps,
+                // and the kernel answers it - TheTaaJ's (id-regs-1:
+                // the fields a program may act on, at the lowest any
+                // CPU has) as Linux's does - and goes on at the next
+                // instruction.
+                unsafe {
+                    core::arch::asm!("mrs {}, ID_AA64ISAR0_EL1", out(reg) isar0, options(nomem, nostack, preserves_flags));
+                }
+                // CRC32, bits 16 to 19: 1 or more, the instructions are there.
+                let yes = (isar0 >> 16) & 0xF >= 1;
+                FOUND.store(if yes { 1 } else { 2 }, Ordering::Relaxed);
+                yes
+            }
+        }
+    }
+
+    /// The sum of `block`, or None if this CPU cannot.
+    pub(super) fn block_check(block: &[u8]) -> Option<u32> {
+        if !available() {
+            return None;
+        }
+        // SAFETY: `available` saw the CRC32 instructions in
+        // ID_AA64ISAR0_EL1.
+        Some(!unsafe { sum(0xFFFF_FFFF, block) })
+    }
+
+    /// The running sum `crc` (not inverted) carried over `bytes`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have the CRC32 instructions.
+    #[target_feature(enable = "crc")]
+    unsafe fn sum(mut crc: u32, bytes: &[u8]) -> u32 {
+        let mut eights = bytes.chunks_exact(8);
+        for eight in &mut eights {
+            let word = u64::from_le_bytes([eight[0], eight[1], eight[2], eight[3], eight[4], eight[5], eight[6], eight[7]]);
+            crc = __crc32d(crc, word);
+        }
+        for &byte in eights.remainder() {
+            crc = __crc32b(crc, byte);
+        }
+        crc
+    }
 }
 
 /// The tables, worked out by the compiler (16 KiB). `CRC_TABLES[0][b]`
@@ -491,8 +868,9 @@ pub const INLINE_DEPTH: u16 = 0xFF00;
 pub const INDEX8_POINTERS: usize = BLOCK_SIZE / POINTER;
 /// The biggest version-8 file: two levels of index blocks under the
 /// inode's pointers - 334 * 341 * 341 blocks, about 145 GiB. A volume
-/// is smaller (MAX_BLOCKS8), and is the limit first.
-pub const MAX_FILE_SIZE8: u64 = (INODE8_POINTERS * INDEX8_POINTERS * INDEX8_POINTERS * BLOCK_SIZE) as u64;
+/// is smaller (MAX_BLOCKS8), and is the limit first. In u64 (K175): the
+/// product does not fit a 32-bit usize.
+pub const MAX_FILE_SIZE8: u64 = INODE8_POINTERS as u64 * INDEX8_POINTERS as u64 * INDEX8_POINTERS as u64 * BLOCK_SIZE as u64;
 /// A version-8 hashed directory's index, "JAH8": magic, bucket count,
 /// a spare word, the directory's metadata and time (as a first block's,
 /// at the same place), then each bucket's first block as a pointer.
@@ -505,17 +883,56 @@ const _: () = assert!(HASH8_HEADER + POINTER * HASH8_BUCKETS_MAX <= BLOCK_SIZE);
 pub const DIR8_META_AT: usize = 4 + 4 + POINTER;
 pub const DIR8_MODIFIED_AT: usize = DIR8_META_AT + META_SIZE;
 
-/// A directory's metadata, as the header of its first block keeps it
-/// (version 8): who, what mode, the times. None from an older block.
-pub fn dir_meta(block: &Block) -> Option<(Meta, u64)> {
-    let magic = get_u32(block, 0);
-    (magic == MAGIC_DIR8 || magic == HASH_MAGIC8).then(|| (Meta::parse(block, DIR8_META_AT), get_u64(block, DIR8_MODIFIED_AT)))
+/// Where a version-8 directory's first block names its attribute block
+/// (version 23): its block number and CRC32, u32 each; (0, 0) is none.
+/// The block's last eight bytes, which no layout before wrote: a JAF8
+/// block's slots end at 4088, a JAH8 index's buckets at 3128.
+pub const DIR8_ATTRIBUTES_AT: usize = BLOCK_SIZE - 8;
+const _: () = assert!(DIR8_HEADER + DIR8_ENTRIES * DIR8_ENTRY_SIZE <= DIR8_ATTRIBUTES_AT);
+const _: () = assert!(HASH8_HEADER + POINTER * HASH8_BUCKETS_MAX <= DIR8_ATTRIBUTES_AT);
+
+/// What a version-8 directory keeps of itself in its first block: its
+/// metadata, the time its contents last changed, and (version 23) its
+/// attribute block. Kept together because every new copy of a first
+/// block - a name added, a hashed directory's bucket written, chmod, a
+/// repair, an upgrade, a block moved by a shrink - is written from what
+/// the old one said: so whatever keeps a directory's owner and times
+/// keeps its attributes too, with no code of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirMeta {
+    pub meta: Meta,
+    pub modified: u64,
+    /// Version 23: the directory's attribute block and its check; (0, 0)
+    /// when it has none.
+    pub attributes: (u32, u32),
 }
 
-/// Writes a directory's metadata into a version-8 first block.
-pub fn put_dir_meta(block: &mut Block, meta: &Meta, modified: u64) {
-    meta.write(block, DIR8_META_AT);
-    put_u64(block, DIR8_MODIFIED_AT, modified);
+impl DirMeta {
+    /// A directory's metadata with no attributes.
+    pub const fn new(meta: Meta, modified: u64) -> DirMeta {
+        DirMeta { meta, modified, attributes: (0, 0) }
+    }
+}
+
+/// A directory's metadata, as the header of its first block keeps it
+/// (version 8), and its attribute block (version 23; zeros before): None
+/// from an older block.
+pub fn dir_meta(block: &Block) -> Option<DirMeta> {
+    let magic = get_u32(block, 0);
+    (magic == MAGIC_DIR8 || magic == HASH_MAGIC8).then(|| DirMeta {
+        meta: Meta::parse(block, DIR8_META_AT),
+        modified: get_u64(block, DIR8_MODIFIED_AT),
+        attributes: (get_u32(block, DIR8_ATTRIBUTES_AT), get_u32(block, DIR8_ATTRIBUTES_AT + 4)),
+    })
+}
+
+/// Writes a directory's metadata into a version-8 first block, its
+/// attribute block with it.
+pub fn put_dir_meta(block: &mut Block, dir: &DirMeta) {
+    dir.meta.write(block, DIR8_META_AT);
+    put_u64(block, DIR8_MODIFIED_AT, dir.modified);
+    put_u32(block, DIR8_ATTRIBUTES_AT, dir.attributes.0);
+    put_u32(block, DIR8_ATTRIBUTES_AT + 4, dir.attributes.1);
 }
 
 /// The free map's index on a version-8 volume, "JAM8": magic, chunk
@@ -1141,13 +1558,25 @@ impl DirEntry {
         DirEntry { check, ..self }
     }
 
+    /// An unused slot's entry: all zeros.
+    pub const UNUSED: DirEntry = DirEntry { name: [0; LONG_NAME_MAX], inode: 0, check: 0, size: 0, kind: 0 };
+
     /// A version-8 slot's entry (see DIR8_ENTRY_SIZE); the bytes of the
     /// slots after it are added by `DirBlock`.
     pub fn parse8(bytes: &[u8]) -> DirEntry {
-        let mut name = [0u8; LONG_NAME_MAX];
-        name[..NAME8].copy_from_slice(&bytes[..NAME8]);
-        let (inode, check) = get_pointer(bytes, NAME8).unwrap_or((0, 0));
-        DirEntry { name, inode, check, size: get_u64(bytes, NAME8 + POINTER), kind: get_u32(bytes, DIR8_ENTRY_SIZE - 4) }
+        let mut entry = DirEntry::UNUSED;
+        entry.fill8(bytes);
+        entry
+    }
+
+    /// The same, into an entry of `UNUSED`'s zeros where it is kept
+    /// (j115-8: a block's entries, parsed aside, were copied in one by
+    /// one, 280 bytes each).
+    fn fill8(&mut self, bytes: &[u8]) {
+        self.name[..NAME8].copy_from_slice(&bytes[..NAME8]);
+        (self.inode, self.check) = get_pointer(bytes, NAME8).unwrap_or((0, 0));
+        self.size = get_u64(bytes, NAME8 + POINTER);
+        self.kind = get_u32(bytes, DIR8_ENTRY_SIZE - 4);
     }
 
     /// Writes the entry's version-8 slots: `bytes` is room for
@@ -1242,7 +1671,8 @@ pub struct DirBlock {
     /// Version 8: the next block's CRC32, and - the first block's only -
     /// the directory's metadata and the time it last changed.
     pub next_check: u32,
-    pub meta: Option<(Meta, u64)>,
+    /// (Version 23: and its attribute block, with the metadata.)
+    pub meta: Option<DirMeta>,
     /// The entries in the first `min(count, DIR_ENTRIES)` slots - a
     /// long name's two slots one entry - including unused ones (inode
     /// 0), which callers skip.
@@ -1263,7 +1693,7 @@ impl DirBlock {
 
     /// A version-8 block: the next one's check too, and - for a first
     /// block - the directory's metadata.
-    pub fn new8(entries: Vec<DirEntry>, next: u32, next_check: u32, meta: Option<(Meta, u64)>) -> DirBlock {
+    pub fn new8(entries: Vec<DirEntry>, next: u32, next_check: u32, meta: Option<DirMeta>) -> DirBlock {
         DirBlock {
             magic: MAGIC_DIR8,
             count: entries.iter().map(DirEntry::slots8).sum::<usize>() as u32,
@@ -1330,7 +1760,11 @@ impl DirBlock {
                 i += 1;
                 continue;
             }
-            let mut entry = DirEntry::parse8(slot(i));
+            // Parsed where it is kept, its name finished there (j115-8:
+            // an entry is 280 bytes, and one parsed aside was copied in).
+            entries.push(DirEntry::UNUSED);
+            let entry = entries.last_mut().expect("the entry just pushed");
+            entry.fill8(slot(i));
             // The slots after it that go on with its name: each 60 bytes
             // of it (a version-8 one 24, NUL padded), up to 255 bytes.
             let mut more = 0;
@@ -1341,7 +1775,6 @@ impl DirBlock {
                 more += 1;
                 i += 1;
             }
-            entries.push(entry);
             i += 1;
         }
         // A pointer past what a volume reaches: no next block, and the
@@ -1380,8 +1813,8 @@ impl DirBlock {
         put_u32(&mut block, 0, MAGIC_DIR8);
         put_u32(&mut block, 4, slots as u32);
         put_pointer(&mut block, 8, self.next, self.next_check);
-        if let Some((meta, modified)) = &self.meta {
-            put_dir_meta(&mut block, meta, *modified);
+        if let Some(meta) = &self.meta {
+            put_dir_meta(&mut block, meta);
         }
         let mut at = DIR8_HEADER;
         for entry in &self.entries {
@@ -1475,14 +1908,18 @@ pub struct Inode {
 
 impl Inode {
     /// What the file is charged against its owner's quota (version 18,
-    /// J117): its owner, and blocks - its inode, its attribute block, and
-    /// its length in blocks (a hole counted as a block; index blocks, 1
-    /// in 341, not) - and one file. A symbolic link: its inode alone.
+    /// J117): its owner, and blocks - its inode, its attribute blocks
+    /// (`attribute_blocks`, which the caller read: one, or up to 17 for a
+    /// big list of version 24 - counted, or values of 64 KiB on many
+    /// small files would be room no quota sees), and its length in
+    /// blocks (a hole counted as a block; index blocks, 1 in 341, not) -
+    /// and one file. A symbolic link: its inode and attributes.
     ///
     /// An inline file (version 19) uses no data block: its inode alone.
-    pub fn charge(&self) -> (u32, u64) {
+    pub fn charge(&self, attribute_blocks: u64) -> (u32, u64) {
         let data = if self.kind == TYPE_SYMLINK || self.inline.is_some() { 0 } else { self.size.div_ceil(BLOCK_SIZE as u64) };
-        (self.meta.owner, 1 + u64::from(self.attributes.0 != 0) + data)
+        let attributes = if self.attributes.0 == 0 { 0 } else { attribute_blocks.max(1) };
+        (self.meta.owner, 1 + attributes + data)
     }
 
     /// An unstamped inode, as before version 4.
@@ -1753,13 +2190,37 @@ pub const ATTRIBUTES_HEADER: usize = 8;
 /// Each attribute: its type (u32), the lengths of its name and value
 /// (u16 each), then the name's bytes and the value's, unpadded.
 pub const ATTRIBUTE_HEAD: usize = 8;
-/// The bytes a file's attributes may take in all, heads included:
-/// everything after the header. All of them are in one block.
+/// The bytes a list in one block ("JAA8") may take, heads included:
+/// everything after the header. Also what the heads and names of any
+/// list may take together (`attributes_fit`): only values go past it, so
+/// a list's names - what ATTRS answers - are never more than one block
+/// held before version 24.
 pub const ATTRIBUTES_ROOM: usize = BLOCK_SIZE - ATTRIBUTES_HEADER;
 /// The longest name, in bytes of UTF-8.
 pub const ATTRIBUTE_NAME_MAX: usize = 255;
-/// The longest value: one attribute with a name of one byte, alone.
-pub const ATTRIBUTE_VALUE_MAX: usize = ATTRIBUTES_ROOM - ATTRIBUTE_HEAD - 1;
+/// The longest value in one block: one attribute with a name of one
+/// byte, alone (version 10's limit for every value).
+pub const ATTRIBUTE_VALUE_MAX8: usize = ATTRIBUTES_ROOM - ATTRIBUTE_HEAD - 1;
+/// The longest value (version 24): what a head's 16-bit length says.
+pub const ATTRIBUTE_VALUE_MAX: usize = u16::MAX as usize;
+
+/// A big attribute list's first block's magic, "JAA9" (version 24).
+pub const MAGIC_BIG_ATTRIBUTES: u32 = 0x3941_414A;
+/// Its header: the magic, how many attributes, the length of the list's
+/// bytes (heads, names and values, as a JAA8 block has them after its
+/// header) and how many more blocks hold them (u32 each).
+pub const BIG_ATTRIBUTES_HEADER: usize = 16;
+/// The most blocks after the first: the list's bytes go on in them, the
+/// whole of each, in order. Their pointers follow the header, room for
+/// all of them whatever the count.
+pub const ATTRIBUTE_MORE_MAX: usize = 16;
+/// Where the list's bytes start in the first block.
+pub const BIG_ATTRIBUTES_FIRST: usize = BIG_ATTRIBUTES_HEADER + POINTER * ATTRIBUTE_MORE_MAX;
+/// The bytes a list may take in all (version 24): 3888 in its first
+/// block and 4096 in each of 16 more - 69424, room for the longest
+/// value and its name, with more beside it.
+pub const ATTRIBUTES_ROOM_BIG: usize = BLOCK_SIZE - BIG_ATTRIBUTES_FIRST + ATTRIBUTE_MORE_MAX * BLOCK_SIZE;
+const _: () = assert!(ATTRIBUTE_HEAD + ATTRIBUTE_NAME_MAX + ATTRIBUTE_VALUE_MAX <= ATTRIBUTES_ROOM_BIG);
 
 /// What an attribute's value is, said as four letters - the values
 /// Haiku's BFS gives the same types, so that a value read from one
@@ -1846,8 +2307,31 @@ pub fn valid_attribute_value(kind: u32, length: usize) -> bool {
     length <= ATTRIBUTE_VALUE_MAX && attribute_type::length(kind).is_none_or(|wanted| wanted == length)
 }
 
+/// Whether `list` may be kept (version 24's limits): its heads and names
+/// in ATTRIBUTES_ROOM, as one block held them, and all of it in
+/// ATTRIBUTES_ROOM_BIG. (Each value's own limit is the caller's:
+/// `valid_attribute_value`.)
+pub fn attributes_fit(list: &[Attribute]) -> bool {
+    list.iter().map(|a| ATTRIBUTE_HEAD + a.name.len()).sum::<usize>() <= ATTRIBUTES_ROOM
+        && list.iter().map(Attribute::room).sum::<usize>() <= ATTRIBUTES_ROOM_BIG
+}
+
+/// A list's bytes as a block keeps them after its header: for each
+/// attribute its type (u32), the lengths of its name and value (u16
+/// each), the name, the value.
+pub fn attributes_bytes(list: &[Attribute]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(list.iter().map(Attribute::room).sum());
+    for attribute in list {
+        out.extend_from_slice(&attribute.kind.to_le_bytes());
+        out.extend_from_slice(&(attribute.name.len() as u32 | (attribute.value.len() as u32) << 16).to_le_bytes());
+        out.extend_from_slice(attribute.name.as_bytes());
+        out.extend_from_slice(&attribute.value);
+    }
+    out
+}
+
 /// The block holding `list` - sorted by name, one of each - or None if
-/// it does not fit.
+/// it does not fit one block (a "JAA8").
 pub fn attributes_block(list: &[Attribute]) -> Option<Block> {
     if list.iter().map(Attribute::room).sum::<usize>() > ATTRIBUTES_ROOM {
         return None;
@@ -1855,17 +2339,88 @@ pub fn attributes_block(list: &[Attribute]) -> Option<Block> {
     let mut block = empty_block();
     put_u32(&mut block, 0, MAGIC_ATTRIBUTES);
     put_u32(&mut block, 4, list.len() as u32);
-    let mut at = ATTRIBUTES_HEADER;
-    for attribute in list {
-        put_u32(&mut block, at, attribute.kind);
-        put_u32(&mut block, at + 4, attribute.name.len() as u32 | (attribute.value.len() as u32) << 16);
-        at += ATTRIBUTE_HEAD;
-        block[at..at + attribute.name.len()].copy_from_slice(attribute.name.as_bytes());
-        at += attribute.name.len();
-        block[at..at + attribute.value.len()].copy_from_slice(&attribute.value);
-        at += attribute.value.len();
-    }
+    let bytes = attributes_bytes(list);
+    block[ATTRIBUTES_HEADER..ATTRIBUTES_HEADER + bytes.len()].copy_from_slice(&bytes);
     Some(block)
+}
+
+/// A list too big for one block, as version 24 keeps it: its first
+/// block's header and bytes, and the blocks that go on with it - each
+/// whole, the last padded with zeros. The first's pointers to the others
+/// are the caller's to fill in (`put_big_attributes_more`), once they
+/// are written. None if it does not fit (`attributes_fit`).
+pub fn big_attributes_blocks(list: &[Attribute]) -> Option<(Block, Vec<Block>)> {
+    if !attributes_fit(list) {
+        return None;
+    }
+    let bytes = attributes_bytes(list);
+    let here = bytes.len().min(BLOCK_SIZE - BIG_ATTRIBUTES_FIRST);
+    let mut more = Vec::new();
+    for piece in bytes[here..].chunks(BLOCK_SIZE) {
+        let mut block = empty_block();
+        block[..piece.len()].copy_from_slice(piece);
+        more.push(block);
+    }
+    let mut first = empty_block();
+    put_u32(&mut first, 0, MAGIC_BIG_ATTRIBUTES);
+    put_u32(&mut first, 4, list.len() as u32);
+    put_u32(&mut first, 8, bytes.len() as u32);
+    put_u32(&mut first, 12, more.len() as u32);
+    first[BIG_ATTRIBUTES_FIRST..BIG_ATTRIBUTES_FIRST + here].copy_from_slice(&bytes[..here]);
+    Some((first, more))
+}
+
+/// Writes into a JAA9 first block the pointers to the blocks after it.
+pub fn put_big_attributes_more(first: &mut Block, more: &[(u32, u32)]) {
+    for (at, &(number, check)) in more.iter().enumerate() {
+        put_pointer(first, BIG_ATTRIBUTES_HEADER + POINTER * at, number, check);
+    }
+}
+
+/// A JAA9 first block's pointers to the blocks after it, or what is
+/// wrong with its header: a count of them past ATTRIBUTE_MORE_MAX, or
+/// not the count its length needs (a list that fits one block is never
+/// a JAA9, so there is at least one), or a pointer past what a volume
+/// reaches. None if the block is not a JAA9.
+pub fn big_attributes_more(first: &Block) -> Option<Result<Vec<(u32, u32)>, String>> {
+    if get_u32(first, 0) != MAGIC_BIG_ATTRIBUTES {
+        return None;
+    }
+    let length = get_u32(first, 8) as usize;
+    let more = get_u32(first, 12) as usize;
+    let here = BLOCK_SIZE - BIG_ATTRIBUTES_FIRST;
+    let wanted = length.saturating_sub(here).div_ceil(BLOCK_SIZE);
+    if more > ATTRIBUTE_MORE_MAX || length > ATTRIBUTES_ROOM_BIG || more != wanted || more == 0 {
+        return Some(Err(alloc::format!("a big attribute list of {length} bytes in {more} more blocks")));
+    }
+    let mut pointers = Vec::with_capacity(more);
+    for at in 0..more {
+        match get_pointer(first, BIG_ATTRIBUTES_HEADER + POINTER * at) {
+            Some((number, check)) if number != 0 => pointers.push((number, check)),
+            _ => return Some(Err(String::from("a big attribute list's pointer is no block"))),
+        }
+    }
+    Some(Ok(pointers))
+}
+
+/// The attributes of a big list (version 24), from its first block and
+/// those its pointers name, in order: or what is wrong with them.
+pub fn parse_big_attributes(first: &Block, more: &[Block]) -> Result<Vec<Attribute>, String> {
+    let wanted = big_attributes_more(first).ok_or_else(|| String::from("not a big attribute block"))??.len();
+    if more.len() != wanted {
+        return Err(alloc::format!("a big attribute list of {wanted} more blocks given {}", more.len()));
+    }
+    let length = get_u32(first, 8) as usize;
+    let mut bytes = Vec::with_capacity(BLOCK_SIZE * (1 + more.len()));
+    bytes.extend_from_slice(&first[BIG_ATTRIBUTES_FIRST..]);
+    for block in more {
+        bytes.extend_from_slice(&block[..]);
+    }
+    let (list, used) = parse_attribute_bytes(&bytes[..length], get_u32(first, 4) as usize)?;
+    if used != length {
+        return Err(alloc::format!("its attributes take {used} of its {length} bytes"));
+    }
+    Ok(list)
 }
 
 /// The attributes an attribute block holds, or what is wrong with it:
@@ -1875,21 +2430,26 @@ pub fn parse_attributes(block: &Block) -> Result<Vec<Attribute>, String> {
     if get_u32(block, 0) != MAGIC_ATTRIBUTES {
         return Err(String::from("not an attribute block"));
     }
-    let count = get_u32(block, 4) as usize;
+    Ok(parse_attribute_bytes(&block[ATTRIBUTES_HEADER..], get_u32(block, 4) as usize)?.0)
+}
+
+/// `count` attributes from `bytes` (a list's, after its header), and how
+/// many bytes they took.
+fn parse_attribute_bytes(bytes: &[u8], count: usize) -> Result<(Vec<Attribute>, usize), String> {
     let mut list: Vec<Attribute> = Vec::new();
-    let mut at = ATTRIBUTES_HEADER;
+    let mut at = 0;
     for _ in 0..count {
-        if at + ATTRIBUTE_HEAD > BLOCK_SIZE {
+        if at + ATTRIBUTE_HEAD > bytes.len() {
             return Err(String::from("its attributes run past the block"));
         }
-        let kind = get_u32(block, at);
-        let lengths = get_u32(block, at + 4);
+        let kind = get_u32(bytes, at);
+        let lengths = get_u32(bytes, at + 4);
         let (name_length, value_length) = ((lengths & 0xFFFF) as usize, (lengths >> 16) as usize);
         at += ATTRIBUTE_HEAD;
-        if at + name_length + value_length > BLOCK_SIZE {
+        if at + name_length + value_length > bytes.len() {
             return Err(String::from("its attributes run past the block"));
         }
-        let name = core::str::from_utf8(&block[at..at + name_length]).map_err(|_| String::from("an attribute's name is not UTF-8"))?;
+        let name = core::str::from_utf8(&bytes[at..at + name_length]).map_err(|_| String::from("an attribute's name is not UTF-8"))?;
         if !valid_attribute_name(name) {
             return Err(String::from("an attribute's name is not one"));
         }
@@ -1897,10 +2457,10 @@ pub fn parse_attributes(block: &Block) -> Result<Vec<Attribute>, String> {
             return Err(String::from("its attributes are not in order, or one is there twice"));
         }
         at += name_length;
-        list.push(Attribute { name: String::from(name), kind, value: block[at..at + value_length].to_vec() });
+        list.push(Attribute { name: String::from(name), kind, value: bytes[at..at + value_length].to_vec() });
         at += value_length;
     }
-    Ok(list)
+    Ok((list, at))
 }
 
 // ---- indexes (version 11, J112) --------------------------------------
@@ -1943,8 +2503,25 @@ pub const SNAPSHOTS_DIR: &str = "\x7fsnapshots";
 /// directories - the inode table, the indexes, the snapshots - not a
 /// user's.
 pub fn hidden_in_root(name: &str) -> bool {
-    name == TABLE_NAME || name == INDEX_DIR || name == SNAPSHOTS_DIR || name == QUOTAS_FILE
+    name == TABLE_NAME || name == INDEX_DIR || name == SNAPSHOTS_DIR || name == QUOTAS_FILE || name == WIPE_OWED_FILE || name == RESEAL_OWED_FILE
 }
+
+/// The record that a wipe of the free space is owed (k184-rest-4,
+/// `Volume::delete_wiped`): an empty file in the root, made in the same
+/// commit as a key file's removal and removed once the wipe is done. A
+/// mount that finds it wipes first (`Volume::wipe_owed`). Hidden as the
+/// other names; older code sees a file of its own name and nothing else.
+pub const WIPE_OWED_FILE: &str = "\x7fwipe-owed";
+
+/// The record of homes whose files are being sealed with their user's
+/// key (K184, k184-wipe-1: `Volume::reseal_begin`): one entry for each,
+/// the user's number (u16) and the path's length (u16) and bytes, made in
+/// the same commit as the home's own key and taken out once every file
+/// under it is sealed so. A home the record names is not done, though
+/// its key is its user's, and its walk is begun again at their next
+/// log-in. Hidden as the other names; older code sees a file of its own
+/// name and nothing else.
+pub const RESEAL_OWED_FILE: &str = "\x7freseal-owed";
 
 /// The quotas' file in the root (version 18, J117): DEL first, as the
 /// other hidden names.
@@ -2438,6 +3015,12 @@ mod tests {
         assert!(newest.sealed().is_valid());
         newest.version = VERSION_NEWEST + 1;
         assert!(!newest.sealed().is_valid(), "a version this code does not know");
+        // 23 and 24 (taajfs-attrs-2) are this code's too, beside 25
+        // (unix-named-1): stack-night-2 merged both.
+        for known in [VERSION_DIR_ATTRIBUTES, VERSION_BIG_ATTRIBUTES, VERSION_SOCKETS] {
+            newest.version = known;
+            assert!(newest.sealed().is_valid(), "version {known}: this code's");
+        }
     }
 
     #[test]
@@ -2595,6 +3178,25 @@ mod tests {
         assert_eq!(DIR8_ENTRIES / DIR8_NAME_SLOTS, 12);
     }
 
+    /// Each entry is parsed where the block's list keeps it (j115-8):
+    /// a short name after a long one, or an unused slot after either,
+    /// carries nothing of the entry before it.
+    #[test]
+    fn a_version_8_entry_parsed_in_place_holds_nothing_of_the_one_before() {
+        let long = "L".repeat(LONG_NAME_MAX);
+        let mut entries = Vec::new();
+        for (i, n) in [LONG_NAME_MAX, 3, 100, 39, 0, 41, 1].into_iter().enumerate() {
+            entries.push(match n {
+                0 => DirEntry::UNUSED,
+                n => DirEntry::new(&long[..n], i as u32 + 7, 1000 + i as u64, TYPE_FILE).checked(0x5000 + i as u32),
+            });
+        }
+        let back = DirBlock::parse(&DirBlock::new8(entries.clone(), 0, 0, None).to_block());
+        assert_eq!(back.entries, entries);
+        assert_eq!(back.entries[1].name, DirEntry::new("LLL", 0, 0, 0).name);
+        assert_eq!(back.entries[4], DirEntry::UNUSED);
+    }
+
     #[test]
     fn a_name_of_up_to_64_bytes_is_written_as_version_8_wrote_it() {
         // Version 8 put 24 bytes of name in the second slot, NUL padded:
@@ -2715,13 +3317,16 @@ mod tests {
             DirEntry::new(&"y".repeat(40), 13, 2, TYPE_FILE).checked(4),
         ];
         let meta = Meta { owner: 1000, group: 100, mode: 0o750, changed: 123, accessed: 0, key: 1001 };
-        let dir = DirBlock::new8(entries.clone(), 99, 0xBEEF, Some((meta, 456)));
+        let dir = DirBlock::new8(entries.clone(), 99, 0xBEEF, Some(DirMeta { meta, modified: 456, attributes: (77, 0xA77A) }));
         assert_eq!(dir.count, 1 + 2 + 1 + 2);
         let block = dir.to_block();
         let back = DirBlock::parse(&block);
         assert_eq!(back.entries, entries);
-        assert_eq!((back.next, back.next_check, back.meta), (99, 0xBEEF, Some((meta, 456))));
-        assert_eq!(dir_meta(&block), Some((meta, 456)));
+        let kept = Some(DirMeta { meta, modified: 456, attributes: (77, 0xA77A) });
+        assert_eq!((back.next, back.next_check, back.meta), (99, 0xBEEF, kept));
+        assert_eq!(dir_meta(&block), kept);
+        // (Version 23: the attribute block in the block's last 8 bytes.)
+        assert_eq!((get_u32(&block, DIR8_ATTRIBUTES_AT), get_u32(&block, BLOCK_SIZE - 4)), (77, 0xA77A));
         // Full: 63 short names fit, one more does not.
         let full: Vec<DirEntry> = (0..DIR8_ENTRIES as u32).map(|n| DirEntry::new(&format!("f{n}"), n + 3, 0, TYPE_FILE)).collect();
         let block = DirBlock::new8(full.clone(), 0, 0, None).to_block();
@@ -2802,10 +3407,107 @@ mod tests {
 
     #[test]
     fn attributes_that_do_not_fit_are_refused_and_the_largest_fits() {
-        let one = vec![Attribute::new("x", attribute_type::RAW, &[7u8; ATTRIBUTE_VALUE_MAX])];
+        let one = vec![Attribute::new("x", attribute_type::RAW, &[7u8; ATTRIBUTE_VALUE_MAX8])];
         assert_eq!(parse_attributes(&attributes_block(&one).unwrap()).unwrap(), one);
-        let over = vec![Attribute::new("xy", attribute_type::RAW, &[7u8; ATTRIBUTE_VALUE_MAX])];
+        let over = vec![Attribute::new("xy", attribute_type::RAW, &[7u8; ATTRIBUTE_VALUE_MAX8])];
         assert!(attributes_block(&over).is_none());
+        assert!(attributes_fit(&over), "a big list holds it (version 24)");
+    }
+
+    /// Bytes in which no block repeats another.
+    fn unrepeating(len: usize, seed: u32) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(2_654_435_761) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect()
+    }
+
+    /// A big list's blocks, the first naming the others as blocks 100 on.
+    fn big_list(list: &[Attribute]) -> (Block, Vec<Block>, Vec<(u32, u32)>) {
+        let (mut first, more) = big_attributes_blocks(list).unwrap();
+        let pointers: Vec<(u32, u32)> = (0..more.len() as u32).map(|i| (100 + i, block_check(&more[i as usize]))).collect();
+        put_big_attributes_more(&mut first, &pointers);
+        (first, more, pointers)
+    }
+
+    #[test]
+    fn a_big_list_round_trips_across_its_blocks_at_each_boundary() {
+        let here = BLOCK_SIZE - BIG_ATTRIBUTES_FIRST;
+        assert_eq!(here, 3888);
+        assert_eq!(ATTRIBUTES_ROOM_BIG, 3888 + 16 * 4096);
+        // One attribute, a name of a byte: the list is 9 bytes and its
+        // value. Either side of the first more block being full, and the
+        // longest value.
+        let full = here + BLOCK_SIZE - ATTRIBUTE_HEAD - 1;
+        for (len, more) in [(ATTRIBUTE_VALUE_MAX8 + 1, 1), (full, 1), (full + 1, 2), (ATTRIBUTE_VALUE_MAX, 16)] {
+            let list = &[Attribute::new("x", attribute_type::RAW, &unrepeating(len, len as u32))][..];
+            assert!(attributes_block(list).is_none(), "{len}");
+            let (first, blocks, pointers) = big_list(list);
+            assert_eq!(blocks.len(), more, "{len}");
+            assert_eq!(get_u32(&first, 0), MAGIC_BIG_ATTRIBUTES);
+            assert_eq!(big_attributes_more(&first).unwrap().unwrap(), pointers);
+            assert_eq!(parse_big_attributes(&first, &blocks).unwrap(), list, "{len}");
+            // Its more blocks in another order: not the list.
+            if blocks.len() > 1 {
+                let mut swapped = blocks.clone();
+                swapped.swap(0, 1);
+                assert_ne!(parse_big_attributes(&first, &swapped).ok().as_deref(), Some(list), "{len}");
+            }
+        }
+        // Several attributes, one straddling the first block's end.
+        let list = vec![
+            Attribute::new("a", attribute_type::STRING, &unrepeating(3000, 1)),
+            Attribute::new("b", attribute_type::INT32, &7i32.to_le_bytes()),
+            Attribute::new("c", attribute_type::RAW, &unrepeating(9000, 2)),
+        ];
+        let (first, blocks, _) = big_list(&list);
+        assert_eq!(parse_big_attributes(&first, &blocks).unwrap(), list);
+        // All the room: two values of 69424 bytes in all.
+        let rest = ATTRIBUTES_ROOM_BIG - (ATTRIBUTE_HEAD + 1 + ATTRIBUTE_VALUE_MAX) - ATTRIBUTE_HEAD - 1;
+        let mut list = vec![Attribute::new("x", attribute_type::RAW, &unrepeating(ATTRIBUTE_VALUE_MAX, 3)), Attribute::new("y", attribute_type::RAW, &unrepeating(rest, 4))];
+        let (first, blocks, _) = big_list(&list);
+        assert_eq!(blocks.len(), ATTRIBUTE_MORE_MAX);
+        assert_eq!(parse_big_attributes(&first, &blocks).unwrap(), list);
+        list[1].value.push(0);
+        assert!(!attributes_fit(&list));
+        assert!(big_attributes_blocks(&list).is_none());
+        // Names past one block's room, however short the values.
+        let names: Vec<Attribute> = (0..16u8).map(|i| Attribute::new(&alloc::format!("{i:0>255}"), attribute_type::RAW, b"")).collect();
+        assert!(!attributes_fit(&names));
+        assert!(attributes_fit(&names[..15]));
+    }
+
+    #[test]
+    fn a_damaged_big_list_is_refused() {
+        let list = vec![Attribute::new("x", attribute_type::RAW, &unrepeating(10_000, 5))];
+        let (first, blocks, _) = big_list(&list);
+        assert!(big_attributes_more(&attributes_block(&[]).unwrap()).is_none(), "a JAA8 is no big list");
+        assert!(parse_big_attributes(&first, &blocks[..1]).is_err(), "a block short");
+        let mut count = first;
+        put_u32(&mut count, 12, 3);
+        assert!(big_attributes_more(&count).unwrap().is_err(), "more blocks than its length needs");
+        let mut many = first;
+        put_u32(&mut many, 12, ATTRIBUTE_MORE_MAX as u32 + 1);
+        put_u32(&mut many, 8, ATTRIBUTES_ROOM_BIG as u32 + BLOCK_SIZE as u32);
+        assert!(big_attributes_more(&many).unwrap().is_err());
+        let mut small = first;
+        put_u32(&mut small, 8, (BLOCK_SIZE - BIG_ATTRIBUTES_FIRST) as u32);
+        assert!(big_attributes_more(&small).unwrap().is_err(), "a list one block holds");
+        let mut short = first;
+        put_u32(&mut short, 8, 10_000);
+        assert!(parse_big_attributes(&short, &blocks).is_err(), "a length its attribute runs past");
+        let mut none = first;
+        put_pointer(&mut none, BIG_ATTRIBUTES_HEADER, 0, 0);
+        assert!(big_attributes_more(&none).unwrap().is_err(), "a pointer to no block");
+        let mut counted = first;
+        put_u32(&mut counted, 4, 2);
+        assert!(parse_big_attributes(&counted, &blocks).is_err(), "two attributes said, one there");
+        assert!(parse_attributes(&first).is_err(), "a big list is not read as one block");
     }
 
     #[test]

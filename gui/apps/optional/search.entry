@@ -1,0 +1,6 @@
+# search: files and settings found by name - one of the system's optional menu entries (ui-polish-1):
+# shown when search is installed (gui::apps, OPTIONAL).
+name Search
+program search
+icon search
+category accessories

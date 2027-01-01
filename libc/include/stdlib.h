@@ -15,6 +15,8 @@ extern "C" {
 /* As glibc's does: programs written on Linux use off_t, pid_t and
  * time_t having included no more than stdlib.h (LLVM, for one). */
 #include <sys/types.h>
+/* alloca, as glibc's and musl's stdlib.h give it (alloca.h). */
+#include <alloca.h>
 
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
@@ -71,6 +73,13 @@ int posix_memalign(void **out, size_t alignment, size_t size);
 /* A pseudo-terminal's other end: there are no pseudo-terminals here, so
  * always NULL (ENOTTY). */
 char *ptsname(int fd);
+/* And no pseudo-terminal is ever made (unix.c): posix_openpt fails with
+ * ENOSYS (EINVAL for flags other than O_RDWR, O_NOCTTY, O_CLOEXEC);
+ * grantpt and unlockpt with EINVAL - no descriptor is a master - or
+ * EBADF. */
+int posix_openpt(int flags);
+int grantpt(int fd);
+int unlockpt(int fd);
 
 /* Text into a number: spaces, an optional sign, then digits in the
  * given base (2 to 36; letters are the digits past 9). Base 0 reads

@@ -131,6 +131,9 @@ fn main() -> i64 {
     let mut kept: Vec<Event> = Vec::new();
     let mut kept_wakes: Vec<Event> = Vec::new();
     let start = taaj::monotonic_ns();
+    // Every kind: a profile that ended without saying so may have left
+    // its samples-only mask (fs-pages-1).
+    trace.set_only(&[]);
     trace.set_on(true);
     // -c and -w keep every event of what they take apart: the rings read
     // every tick, not every tenth of a second - a burst (a program
@@ -166,7 +169,7 @@ fn main() -> i64 {
     let span = taaj::monotonic_ns() - start;
 
     // The processes' names, if the system's handle was given.
-    let mut names = [ProcessEntry::default(); 32];
+    let mut names = alloc::vec![ProcessEntry::default(); taaj::PROCESS_LIST_MAX];
     let known = services
         .as_ref()
         .and_then(|s| s.lookup("system").ok())
@@ -267,12 +270,14 @@ fn show_round_trips(events: &mut [Event], lost: u64) {
     let mut steps: [Vec<u64>; round_trip::STEPS] = core::array::from_fn(|_| Vec::new());
     let mut wholes: Vec<u64> = Vec::new();
     let mut seen = 0;
+    let mut replying = 0;
     for start in 0..events.len() {
         if !round_trip::starts(&events[start]) {
             continue;
         }
         seen += 1;
-        if let Some(times) = round_trip::take_apart(events, start) {
+        if let Some((times, way)) = round_trip::take_apart_as(events, start) {
+            replying += usize::from(way == round_trip::Way::Replying);
             for (step, time) in times.iter().enumerate() {
                 steps[step].push(*time);
             }
@@ -280,6 +285,9 @@ fn show_round_trips(events: &mut [Event], lost: u64) {
         }
     }
     println!("trace: round trips by channel_call: {seen} seen, {} taken apart ({lost} events lost)", wholes.len());
+    // (K251: a server answering with channel_reply_receive has no send's
+    // return and no receive's entry: those two steps take no time.)
+    println!("trace: of those taken apart, answered by channel_reply_receive: {replying}");
     if wholes.is_empty() {
         return;
     }

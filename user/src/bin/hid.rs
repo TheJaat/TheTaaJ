@@ -76,7 +76,17 @@ struct Device {
     /// A touchscreen's fingers, made into the display's frames
     /// (`abi::display::Touch`, K232).
     touch: Option<Slots>,
+    /// It speaks the modern interface: the one with NEEDS_RESET
+    /// (virtio-reset-2).
+    modern: bool,
+    /// Where its registers are, for what is said of it.
+    at: u64,
 }
+
+/// How often a polled device's status is read, to see whether it has
+/// gone wrong (virtio-reset-2): one register read a second. A device on
+/// an interrupt raises it when it does.
+const POLLED_ASK_EVERY: u64 = abi::TICKS_PER_SECOND;
 
 /// A register of a device's, by its offset.
 ///
@@ -129,7 +139,7 @@ impl Device {
     /// against what the kernel says the handles are, maps them, asks
     /// the device what it is, sets up its queue and fills it.
     fn start(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Device, &'static str> {
-        let end = info.offset_in_page() as u64 + u64::from(info.registers_size);
+        let end = info.offset_in_page(taaj::page_size()) as u64 + u64::from(info.registers_size);
         let fits = taaj::memory_size(registers).is_ok_and(|size| end <= size);
         let room = u64::from(mmio::CONFIG) + u64::from(vinput::CONFIG_ANSWER) + vinput::ANSWER_MAX as u64;
         if info.dma_size < DMA_NEEDED || u64::from(info.registers_size) < room || !fits {
@@ -138,7 +148,7 @@ impl Device {
         let page = map(registers, "the device's registers").ok_or("its registers cannot be mapped")?;
         let memory = map(dma, "the DMA memory").ok_or("its DMA memory cannot be mapped")?;
         // SAFETY: inside the mapping (checked above).
-        let registers = unsafe { page.add(info.offset_in_page()) }.cast::<u32>();
+        let registers = unsafe { page.add(info.offset_in_page(taaj::page_size())) }.cast::<u32>();
         if !registers.is_aligned() {
             return Err("no usable device description");
         }
@@ -237,6 +247,8 @@ impl Device {
                 keys: Decoder::new(),
                 pointer: Events::new(x_range, y_range),
                 touch,
+                modern: modern.is_some(),
+                at: info.registers,
             };
             for n in 0..BUFFERS_MAX.min(usize::from(size)) {
                 device.offer(n);
@@ -281,13 +293,25 @@ impl Device {
 
     /// After an interrupt: tells the device it was seen, before the
     /// queue is looked at - an event that comes in between then
-    /// interrupts again instead of waiting unseen.
-    fn interrupt_seen(&self) {
+    /// interrupts again instead of waiting unseen. Whether it was (also)
+    /// for a configuration change: how a device says it has gone wrong
+    /// (virtio 1.x 2.1.2, virtio-reset-2).
+    fn interrupt_seen(&self) -> bool {
         // SAFETY: the two interrupt registers.
         unsafe {
             let why = read(self.registers, mmio::INTERRUPT_STATUS);
             write(self.registers, mmio::INTERRUPT_ACK, why);
+            why & mmio::INTERRUPT_CONFIG != 0
         }
+    }
+
+    /// Whether the device says it needs a reset (virtio-reset-2): it
+    /// found an error in what it was given and stopped its queue - for
+    /// an input device, no key or movement ever again, and nothing to
+    /// tell that from nobody typing. A legacy device has no such bit.
+    fn gone_wrong(&self) -> bool {
+        // SAFETY: the status register, in the mapped registers.
+        self.modern && modern::needs_reset(unsafe { read(self.registers, mmio::STATUS) } as u8)
     }
 
     /// Every event the device has written since the last look: passed
@@ -416,7 +440,22 @@ fn main() -> i64 {
         return 2;
     }
 
-    let mut out = keys::Out::new("hid", keys_out, Some(pointer_out));
+    let mut out = keys::Out::new("hid", abi::display::KEY_FROM_VIRTIO, keys_out, Some(pointer_out));
+    // What a life before this one left held down is up (K285).
+    out.keys_up();
+    // When the polled devices' status was last read (virtio-reset-2).
+    let mut polled_asked = taaj::ticks();
+    // A device that says it needs a reset ends the driver (DEVICE_BROKEN):
+    // init starts it afresh with every device, each reset by its start
+    // (and by the kernel at this end, virtio-reset-1), and the new life
+    // lets go of every key this one held (K285).
+    let broken = |device: &Device| {
+        println!(
+            "[hid] the device at {:#x} will send nothing more: it says it needs a reset (it found an error in what it was given, and stopped); ending, to be started afresh",
+            device.at
+        );
+        taaj::device::DEVICE_BROKEN
+    };
     loop {
         // Keys that did not fit before, first: older keys go first.
         out.flush();
@@ -443,6 +482,17 @@ fn main() -> i64 {
             waiting[length] = channel;
             length += 1;
         }
+        // A polled device raises nothing when it goes wrong: its status
+        // read once a second.
+        if devices.iter().flatten().any(|device| device.interrupt.is_none() && device.modern) {
+            let now = taaj::ticks();
+            if now.saturating_sub(polled_asked) >= POLLED_ASK_EVERY {
+                polled_asked = now;
+                if let Some(device) = devices.iter().flatten().find(|device| device.interrupt.is_none() && device.gone_wrong()) {
+                    return broken(device);
+                }
+            }
+        }
         let ready = match (length, polled) {
             (0, _) => {
                 taaj::sleep(1);
@@ -468,7 +518,11 @@ fn main() -> i64 {
                     if taaj::interrupt_wait(line).is_err() {
                         return 3;
                     }
-                    device.interrupt_seen();
+                    // A configuration change: its status read, the one
+                    // more register read on that interrupt only.
+                    if device.interrupt_seen() && device.gone_wrong() {
+                        return broken(device);
+                    }
                 }
             }
             Ok(None) => {}

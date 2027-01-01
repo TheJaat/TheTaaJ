@@ -175,11 +175,15 @@ pub mod code {
     /// interval had passed when the controller came to it - not sent.
     pub const RING_UNDERRUN: u8 = 14;
     pub const MISSED_SERVICE: u8 = 23;
+    /// Isochronous IN (usb-mic-1): a packet came with no TRB queued for
+    /// it - lost.
+    pub const RING_OVERRUN: u8 = 15;
 }
 
 /// Endpoint types, for an endpoint context.
 pub mod ep {
     pub const ISOCH_OUT: u32 = 1;
+    pub const ISOCH_IN: u32 = 5;
     pub const BULK_OUT: u32 = 2;
     pub const CONTROL: u32 = 4;
     pub const INTERRUPT_IN: u32 = 7;
@@ -271,6 +275,23 @@ const ENDPOINT_RING_TRBS: usize = 32;
 /// endpoint page, 64 TRBs - a speaker has that one endpoint, and its
 /// packets come one an interval, many queued at once.
 pub const ISOCH_RING_TRBS: usize = layout::ENDPOINT_SPAN / 16;
+/// A speaker's feedback endpoint (k240-feedback-1): a ring of 16 TRBs
+/// after the isochronous OUT one's, and its four bytes in the endpoint
+/// page's buffer (unused by a speaker).
+pub const FEEDBACK_RING: usize = layout::ENDPOINT_SPAN;
+pub const FEEDBACK_RING_TRBS: usize = 16;
+pub const FEEDBACK_BUFFER: usize = layout::ENDPOINT_BUFFER;
+/// The bytes a feedback value is at most (16.16 in four).
+pub const FEEDBACK_BYTES: usize = 4;
+/// A microphone's isochronous IN endpoint (usb-mic-1): a ring of 48
+/// TRBs in the endpoint page's room after the feedback ring (0x500 to
+/// the feedback buffer at 0x800), in the slot's third place - so a
+/// headset's speaker (first place), its feedback (second) and its
+/// microphone (third) each have their own. Its packets go into the
+/// sound buffer, not here.
+pub const MIC_RING: usize = FEEDBACK_RING + 16 * FEEDBACK_RING_TRBS;
+pub const MIC_RING_TRBS: usize = (layout::ENDPOINT_BUFFER - MIC_RING) / 16;
+const _: () = assert!(MIC_RING == 0x500 && MIC_RING_TRBS == 48);
 /// How long a command or a transfer may take: 1 s. A reset, 1 s too.
 pub const WAIT: u64 = 100;
 /// How long a bulk transfer may take: 10 s. A stick may stop to tidy
@@ -574,6 +595,13 @@ struct Slot {
     translator: Option<(u8, u8)>,
     /// A hub: its number of ports (0 for any other device).
     hub_ports: u8,
+    /// A high-speed hub: its translator's think time, the slot
+    /// context's TTT (usb-tt-1; 0 for anything else).
+    think_time: u8,
+    /// The slot context's MTT (xHCI 6.2.2, usb-tt-1): a high-speed hub
+    /// whose multi-TT setting was chosen, or a low- or full-speed device
+    /// whose translator is such a hub's.
+    multi_tt: bool,
     speed: Speed,
     ep0_packet: u16,
     control: Ring,
@@ -631,6 +659,12 @@ impl<B: Bus> Controller<B> {
         let scratchpads = ((params2 >> 21) & 0x1F) as usize * 32 + ((params2 >> 27) & 0x1F) as usize;
         if operational < 0x20 || ports == 0 || slots == 0 {
             return Err("these are not an xHCI controller's registers");
+        }
+        // Each controller's ports are said 50 apart (class::controllers):
+        // a 51st would be said as the next one's first, and a stick known
+        // by its port (disks::Identity::same_stick) taken for another.
+        if ports > crate::class::controllers::PORTS {
+            return Err("the controller has more than 50 root ports: they would be said as the next controller's");
         }
         if scratchpads > SCRATCHPADS_MAX {
             return Err("the controller asks for more scratchpad pages than this driver has");
@@ -968,12 +1002,15 @@ impl<B: Bus> Controller<B> {
         self.dma.zero(base, layout::PAGE);
         self.dma.write32(base + 4, add);
         let ctx = self.input(slot, 1);
+        // Dword 0: route string 19:0, speed 23:20, MTT 25, Hub 26,
+        // context entries 31:27 (xHCI 6.2.2).
         let hub = u32::from(s.hub_ports > 0) << 26;
-        self.dma.write32(ctx, s.route & 0xF_FFFF | u32::from(s.speed.id()) << 20 | hub | u32::from(s.last_dci) << 27);
+        let mtt = u32::from(s.multi_tt) << 25;
+        self.dma.write32(ctx, s.route & 0xF_FFFF | u32::from(s.speed.id()) << 20 | mtt | hub | u32::from(s.last_dci) << 27);
         self.dma.write32(ctx + 4, u32::from(s.port) << 16 | u32::from(s.hub_ports) << 24);
-        if let Some((hub_slot, hub_port)) = s.translator {
-            self.dma.write32(ctx + 8, u32::from(hub_slot) | u32::from(hub_port) << 8);
-        }
+        // Dword 2: TT Hub Slot ID 7:0, TT Port Number 15:8, TTT 17:16.
+        let (hub_slot, hub_port) = s.translator.unwrap_or((0, 0));
+        self.dma.write32(ctx + 8, u32::from(hub_slot) | u32::from(hub_port) << 8 | u32::from(s.think_time & 0b11) << 16);
         let ep0 = self.input(slot, 2);
         // Three retries on error; a control endpoint; its packet size.
         self.dma.write32(ep0 + 4, 3 << 1 | ep::CONTROL << 3 | u32::from(s.ep0_packet) << 16);
@@ -994,11 +1031,20 @@ impl<B: Bus> Controller<B> {
     pub fn address_device_behind(&mut self, slot: u8, port: u8, route: u32, translator: Option<(u8, u8)>, speed: Speed) -> Result<(), &'static str> {
         let index = usize::from(slot) - 1;
         let control = Ring::new(layout::device(slot) + 2 * layout::PAGE, RING_PAGE);
+        // MTT for a device behind a translator: whether that translator
+        // is one of a multi-TT hub's (xHCI 6.2.2: "or if this is a
+        // Low-/Full-speed device or Full-speed hub and connected to the
+        // xHC through a parent High-speed hub that supports Multiple TTs
+        // and the Multiple TT Interface of the parent hub has been
+        // enabled"). The hub was made one before its ports were used.
+        let multi_tt = translator.and_then(|(hub, _)| self.slot(hub)).is_some_and(|hub| hub.multi_tt);
         self.slots[index] = Some(Slot {
             port,
             route,
             translator,
             hub_ports: 0,
+            think_time: 0,
+            multi_tt,
             speed,
             ep0_packet: speed.default_packet(),
             control,
@@ -1021,14 +1067,32 @@ impl<B: Bus> Controller<B> {
         self.slot(slot).map(|s| (s.port, s.route))
     }
 
+    /// The transaction translator the device in `slot` goes through, if
+    /// any (usb-hub-deep-1: what a device behind it, if it is a
+    /// full-speed hub, goes through too).
+    pub fn translator(&self, slot: u8) -> Option<(u8, u8)> {
+        self.slot(slot).and_then(|s| s.translator)
+    }
+
     /// The device in `slot` is a hub with `ports` ports: the controller
     /// is told (Hub and Number of Ports, in the slot context), so that
     /// it knows the hub's place in the tree (xHCI 4.6.6).
-    pub fn make_hub(&mut self, slot: u8, ports: u8) -> Result<(), &'static str> {
+    ///
+    /// A high-speed hub's translator too (usb-tt-1): its `think_time`
+    /// (TTT, from its hub descriptor), and `multi_tt` if its multi-TT
+    /// setting was chosen - the controller then schedules split
+    /// transactions per port, not one translator for the whole hub.
+    /// Both are only valid for a high-speed hub (xHCI 6.2.2), so a
+    /// full-speed or USB 3 hub gets neither, whatever it was given.
+    pub fn make_hub(&mut self, slot: u8, ports: u8, think_time: u8, multi_tt: bool) -> Result<(), &'static str> {
         let Some(s) = self.slots.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else {
             return Err("no such slot");
         };
         s.hub_ports = ports;
+        if matches!(s.speed, Speed::High) {
+            s.think_time = think_time & 0b11;
+            s.multi_tt = multi_tt;
+        }
         self.input_slot_and_ep0(slot, 0b1);
         let input = self.dma.physical(self.input(slot, 0));
         self.command(input, trb::CONFIGURE_ENDPOINT << 10 | u32::from(slot) << 24)
@@ -1405,32 +1469,130 @@ impl<B: Bus> Controller<B> {
     /// Endpoint command. Returns its DCI. Its ring is `ISOCH_RING_TRBS`
     /// long; `queue_isoch` fills it.
     pub fn configure_isoch_out(&mut self, slot: u8, address: u8, packet: u16, b_interval: u8) -> Result<u8, &'static str> {
+        self.configure_isoch(slot, (address, packet, b_interval), None).map(|(dci, _)| dci)
+    }
+
+    /// `configure_isoch_out`, and with it (k240-feedback-1) the
+    /// speaker's feedback endpoint if it has one - isochronous IN, its
+    /// address, largest packet and bInterval - in the same command.
+    /// Returns both DCIs (the feedback's 0 if none). Its ring is
+    /// `FEEDBACK_RING_TRBS` long; `queue_feedback` reads it.
+    pub fn configure_isoch(&mut self, slot: u8, out: (u8, u16, u8), feedback: Option<(u8, u16, u8)>) -> Result<(u8, u8), &'static str> {
         let Some(mut s) = self.slot(slot).copied() else { return Err("no such slot") };
+        let (address, packet, b_interval) = out;
         let dci = 2 * (address & 0x0F);
         if dci == 0 || address & 0x80 != 0 {
             return Err("not an OUT endpoint, or endpoint 0");
         }
-        let ring = Ring::new(layout::device(slot) + 3 * layout::PAGE + layout::ENDPOINT_RING, ISOCH_RING_TRBS);
+        let in_dci = match feedback {
+            Some((a, _, _)) if a & 0x80 != 0 && a & 0x0F != 0 => 2 * (a & 0x0F) + 1,
+            Some(_) => return Err("a feedback endpoint that is not IN"),
+            None => 0,
+        };
+        let page = layout::device(slot) + 3 * layout::PAGE;
+        let ring = Ring::new(page + layout::ENDPOINT_RING, ISOCH_RING_TRBS);
+        let feedback_ring = Ring::new(page + FEEDBACK_RING, FEEDBACK_RING_TRBS);
         // Three places since bt-3 (a radio's event, ACL IN and ACL OUT);
-        // a speaker uses the first (night-b17's merge).
-        s.endpoints = [Some((dci, ring)), None, None];
+        // a speaker uses the first, and its feedback the second
+        // (night-b17's merge; k240-feedback-1).
+        s.endpoints = [Some((dci, ring)), (in_dci != 0).then_some((in_dci, feedback_ring)), None];
+        s.last_dci = s.last_dci.max(dci).max(in_dci);
+        self.slots[usize::from(slot) - 1] = Some(s);
+        let add = 0b1 | 1 << dci | if in_dci != 0 { 1 << in_dci } else { 0 };
+        self.input_slot_and_ep0(slot, add);
+        let mut endpoint = |dci: u8, kind: u32, packet: u16, b_interval: u8, ring: &Ring| {
+            let ctx = self.input(slot, 1 + usize::from(dci));
+            let packet = u32::from(packet & 0x7FF);
+            self.dma.write32(ctx, u32::from(isoch_interval(s.speed, b_interval)) << 16);
+            // No retries (an isochronous endpoint has none: CErr must be 0),
+            // the type, no bursts, the packet size.
+            self.dma.write32(ctx + 4, kind << 3 | packet << 16);
+            let dequeue = ring.dequeue_for_controller(&self.dma);
+            self.dma.write64(ctx + 8, dequeue);
+            // Average TRB length: a packet; the most one interval moves: one.
+            self.dma.write32(ctx + 16, packet | packet << 16);
+        };
+        endpoint(dci, ep::ISOCH_OUT, packet, b_interval, &ring);
+        if let Some((_, packet, b_interval)) = feedback.filter(|_| in_dci != 0) {
+            endpoint(in_dci, ep::ISOCH_IN, packet, b_interval, &feedback_ring);
+        }
+        let input = self.dma.physical(self.input(slot, 0));
+        self.command(input, trb::CONFIGURE_ENDPOINT << 10 | u32::from(slot) << 24)
+            .map_err(|_| "the controller would not configure the endpoint")?;
+        Ok((dci, in_dci))
+    }
+
+    /// Asks a speaker's feedback endpoint `dci` for its value once
+    /// (k240-feedback-1): one Isoch TRB of `length` bytes (3 or 4) into
+    /// the slot's feedback buffer, with an event. Returns the TRB's
+    /// address. `feedback` reads what came.
+    pub fn queue_feedback(&mut self, slot: u8, dci: u8, length: usize) -> Result<u64, Failure> {
+        let buffer = self.dma.physical(layout::device(slot) + 3 * layout::PAGE + FEEDBACK_BUFFER);
+        if dci & 1 == 0 {
+            return Err(Failure::Code(0));
+        }
+        self.queue_isoch(slot, dci, buffer, &[length.min(FEEDBACK_BYTES)])
+    }
+
+    /// The feedback value read into the slot's buffer, `length` bytes
+    /// of it (at most FEEDBACK_BYTES).
+    pub fn feedback(&self, slot: u8, length: usize) -> &[u8] {
+        self.dma.bytes(layout::device(slot) + 3 * layout::PAGE + FEEDBACK_BUFFER, length.min(FEEDBACK_BYTES))
+    }
+
+    /// Sets up a microphone's isochronous IN endpoint (usb-mic-1) - its
+    /// address, largest packet and bInterval - with one Configure
+    /// Endpoint command that adds it alone: a headset's speaker,
+    /// configured before (`configure_isoch`), goes on as it was. It takes
+    /// the slot's third place, its ring `MIC_RING_TRBS` long at
+    /// `MIC_RING`. Returns its DCI.
+    pub fn configure_isoch_in(&mut self, slot: u8, address: u8, packet: u16, b_interval: u8) -> Result<u8, &'static str> {
+        let Some(mut s) = self.slot(slot).copied() else { return Err("no such slot") };
+        if address & 0x80 == 0 || address & 0x0F == 0 {
+            return Err("not an IN endpoint, or endpoint 0");
+        }
+        let dci = 2 * (address & 0x0F) + 1;
+        if s.endpoints[..2].iter().flatten().any(|(d, _)| *d == dci) {
+            return Err("an endpoint configured already");
+        }
+        let ring = Ring::new(layout::device(slot) + 3 * layout::PAGE + MIC_RING, MIC_RING_TRBS);
+        s.endpoints[2] = Some((dci, ring));
         s.last_dci = s.last_dci.max(dci);
         self.slots[usize::from(slot) - 1] = Some(s);
         self.input_slot_and_ep0(slot, 0b1 | 1 << dci);
         let ctx = self.input(slot, 1 + usize::from(dci));
         let packet = u32::from(packet & 0x7FF);
         self.dma.write32(ctx, u32::from(isoch_interval(s.speed, b_interval)) << 16);
-        // No retries (an isochronous endpoint has none: CErr must be 0),
-        // the type, no bursts, the packet size.
-        self.dma.write32(ctx + 4, ep::ISOCH_OUT << 3 | packet << 16);
+        // No retries (CErr 0, as every isochronous endpoint), the type,
+        // the packet size.
+        self.dma.write32(ctx + 4, ep::ISOCH_IN << 3 | packet << 16);
         let dequeue = ring.dequeue_for_controller(&self.dma);
         self.dma.write64(ctx + 8, dequeue);
-        // Average TRB length: a packet; the most one interval moves: one.
         self.dma.write32(ctx + 16, packet | packet << 16);
         let input = self.dma.physical(self.input(slot, 0));
         self.command(input, trb::CONFIGURE_ENDPOINT << 10 | u32::from(slot) << 24)
             .map_err(|_| "the controller would not configure the endpoint")?;
         Ok(dci)
+    }
+
+    /// Asks a microphone's endpoint `dci` (an IN one) for one packet of
+    /// at most `length` bytes, into the physical address `at` (memory
+    /// the caller chose: its place in the sound buffer, within a page):
+    /// one Isoch TRB, "as soon as possible", with an event whether it is
+    /// short or not - each packet's length is in its own event (the
+    /// bytes not moved), and a microphone's packets differ by a frame.
+    /// Returns the TRB's address, which its event names. The caller
+    /// keeps count: at most `MIC_RING_TRBS - 1` queued at once.
+    pub fn queue_isoch_in(&mut self, slot: u8, dci: u8, at: u64, length: usize) -> Result<u64, Failure> {
+        let Some(mut s) = self.slot(slot).copied() else { return Err(Failure::Code(0)) };
+        if dci & 1 == 0 {
+            return Err(Failure::Code(0));
+        }
+        let Some((_, ring)) = s.endpoints[2].as_mut().filter(|(d, _)| *d == dci) else { return Err(Failure::Code(0)) };
+        let trb = ring.push(&mut self.dma, at, (length & 0x1_FFFF) as u32, trb::ISOCH << 10 | trb::SIA | trb::SHORT_EVENT | trb::DONE_EVENT);
+        self.slots[usize::from(slot) - 1] = Some(s);
+        self.ring_doorbell(slot, dci);
+        Ok(trb)
     }
 
     /// Queues packets on isochronous endpoint `dci`: `lengths[n]` bytes

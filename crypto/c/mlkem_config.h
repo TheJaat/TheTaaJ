@@ -1,6 +1,6 @@
 /*
  * mlkem_config.h - mlkem-native's configuration for TheTaaJ (mlkem-2),
- * in place of its own mlkem_native_config.h (build.rs passes
+ * in place of its own mlkem_native_config.h (crypto-c.sh passes
  * -DMLK_CONFIG_FILE). Options not set here keep mlkem-native's defaults.
  */
 #ifndef MLK_CONFIG_H
@@ -10,7 +10,7 @@
 #define MLK_CONFIG_PARAMETER_SET 768
 
 /* Its functions are taaj_mlkem_keypair and so on - or, in the build
- * for AVX2 (pq-avx2-1: build.rs compiles x86_64's twice, the second with
+ * for AVX2 (pq-avx2-1: crypto-c.sh compiles x86_64's twice, the second with
  * -mavx2 -DTAAJ_PQ_AVX2), taaj_mlkem_avx2_keypair and so on, so the two
  * link side by side and crypto::audited picks one at run time. */
 #if defined(TAAJ_PQ_AVX2)

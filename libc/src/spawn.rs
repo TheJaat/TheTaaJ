@@ -22,7 +22,8 @@
 //!     start reads into the new program's table, descriptors.rs). And
 //!     this program's standard input, if it is a pipe or a file - not
 //!     if it is the keyboard, which is read by whoever asked for the
-//!     line: a keyboard is handed on only by a file action. (Until
+//!     line: a started program gets no keyboard, and an exec's next
+//!     self gets this program's (`Exec::hand_down`, J57). (Until
 //!     k260-1 no standard input was handed on at all, and git's remote
 //!     helper, started by `git remote-http` with the pipe git gave it,
 //!     read nothing.) Bytes this program has read from it and not yet
@@ -30,6 +31,8 @@
 //!   - this program's services;
 //!   - this program's namespace: each directory it mounted, at the same
 //!     place (J62, namespace.rs), with the descriptors;
+//!   - this program's umask (J122), with them too - if it is not 022,
+//!     what a program told none starts with;
 //!   - the environment, `envp` (abi::init::ENVIRONMENT), which libc's
 //!     start makes `environ` (lib.rs).
 //!
@@ -37,8 +40,18 @@
 //! program's descriptors, and it gets what comes out. As 0, 1 or 2, a
 //! file is a stream the file service keeps (STREAM_OUT, STREAM_IN), so
 //! that whatever the program writes reaches the file with nobody here
-//! to copy it; as 3 and up, the file itself. Not attributes:
-//! posix_spawn fails with ENOSYS if any were asked for.
+//! to copy it; as 3 and up, the file itself.
+//!
+//! Attributes (`check_attributes`): those that ask what a new program
+//! is anyway are taken; a signal mask it cannot have is refused.
+//! POSIX_SPAWN_SETPGROUP (`process_group`, k45-tty-1) starts it in a new
+//! group it leads (0) or in a sibling's (that sibling's number), which
+//! killpg and waitpid then name; any other group is refused. The
+//! scheduling ones (POSIX_SPAWN_SETSCHEDULER and
+//! POSIX_SPAWN_SETSCHEDPARAM, spawn-sched-1) are given before the
+//! program's first instruction: it is started stopped
+//! (abi::init::STOPPED), given its priority, then let go
+//! (`give_scheduling`).
 //!
 //! `system` and `popen` run a command line through the same: a
 //! pipeline of programs with redirections (words.rs) is started from
@@ -52,7 +65,7 @@
 
 use crate::descriptors::with;
 use crate::descriptors::reason;
-use crate::errno::{E2BIG, EACCES, EBADF, ECHILD, EINVAL, EIO, ENOENT, ENOEXEC, ENOMEM, ENOSYS, ENOTDIR, EPERM};
+use crate::errno::{E2BIG, EACCES, EAGAIN, EBADF, ECHILD, EINVAL, EIO, ENOENT, ENOEXEC, ENOMEM, ENOSYS, ENOTDIR, EPERM, ESRCH};
 
 // open's flags (fcntl.h), as descriptors.rs has them.
 const O_RDONLY: c_int = 0;
@@ -64,7 +77,7 @@ const O_RDWR: c_int = 2;
 const O_APPEND: c_int = 0o2000;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::ffi::{c_char, c_int, CStr};
+use core::ffi::{c_char, c_int, c_uint, CStr};
 use core::sync::atomic::{AtomicI32, Ordering};
 use taaj::Handle;
 
@@ -83,8 +96,9 @@ pub struct FileActions {
 /// fork and exec.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
-    /// `descriptor` open on `path`, with open's flags.
-    Open { descriptor: c_int, path: String, flags: c_int },
+    /// `descriptor` open on `path`, with open's flags - and its mode,
+    /// for a file it makes (J122: less the umask).
+    Open { descriptor: c_int, path: String, flags: c_int, mode: c_uint },
     Close(c_int),
     /// Every descriptor from this one up closed
     /// (posix_spawn_file_actions_addclosefrom_np, as glibc's).
@@ -113,7 +127,11 @@ pub struct Attributes {
     /// as an int.
     mask: [c_int; 2],
     defaults: [c_int; 2],
-    _reserved: [c_int; 2],
+    /// POSIX_SPAWN_SETSCHEDULER's policy, and the sched_param's priority
+    /// both flags use (spawn-sched-1: what were two reserved ints, so a
+    /// zeroed or posix_spawnattr_init'ed one is SCHED_OTHER, 0).
+    policy: c_int,
+    priority: c_int,
 }
 
 // posix_spawnattr_setflags' flags (Linux's numbers, spawn.h).
@@ -121,7 +139,17 @@ const POSIX_SPAWN_RESETIDS: c_int = 0x01;
 const POSIX_SPAWN_SETPGROUP: c_int = 0x02;
 const POSIX_SPAWN_SETSIGDEF: c_int = 0x04;
 const POSIX_SPAWN_SETSIGMASK: c_int = 0x08;
+const POSIX_SPAWN_SETSCHEDPARAM: c_int = 0x10;
+const POSIX_SPAWN_SETSCHEDULER: c_int = 0x20;
 const POSIX_SPAWN_SETSID: c_int = 0x80;
+/// Every flag posix_spawnattr_setflags takes.
+const KNOWN_FLAGS: c_int = POSIX_SPAWN_RESETIDS
+    | POSIX_SPAWN_SETPGROUP
+    | POSIX_SPAWN_SETSIGDEF
+    | POSIX_SPAWN_SETSIGMASK
+    | POSIX_SPAWN_SETSCHEDPARAM
+    | POSIX_SPAWN_SETSCHEDULER
+    | POSIX_SPAWN_SETSID;
 
 fn set_of(halves: [c_int; 2]) -> u64 {
     (halves[0] as u32 as u64) | ((halves[1] as u32 as u64) << 32)
@@ -136,27 +164,316 @@ fn halves_of(set: u64) -> [c_int; 2] {
 /// from its file with every signal at its default and none blocked, as
 /// its own process group and session, as user and group 0. So
 /// SETSIGDEF, SETSID and RESETIDS ask what is so; SETSIGMASK only the
-/// empty mask, SETPGROUP only the child's own group (0); anything else
-/// cannot be done here.
+/// empty mask; anything else cannot be done here. (The scheduling flags
+/// are `scheduling`'s, SETPGROUP `process_group`'s.)
 fn check_attributes(attributes: &Attributes) -> c_int {
-    let known = POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSID;
-    if attributes.flags & !known != 0 {
+    if attributes.flags & !KNOWN_FLAGS != 0 {
         return ENOSYS;
     }
     if attributes.flags & POSIX_SPAWN_SETSIGMASK != 0 && set_of(attributes.mask) != 0 {
         return ENOSYS;
     }
-    if attributes.flags & POSIX_SPAWN_SETPGROUP != 0 && attributes.group != 0 {
-        return EPERM;
+    0
+}
+
+/// The process groups this program's children are in (K45, k45-tty-1):
+/// one entry for each child posix_spawn started - its number, its
+/// group's number, and this program's handle to the kernel's group of
+/// processes it was started in, with KILL (kill's and killpg's
+/// authority). Every child of posix_spawn is started in a kernel group
+/// (K100's) beside this program, as before: a new one of its own, or
+/// with POSIX_SPAWN_SETPGROUP a sibling's. Signalled through it
+/// (JOB_TERMINAL's SIGNAL), a group reaches each of its members and
+/// every program they start, as POSIX's process group does.
+///
+/// A group's number (`group_id`): the leader's child number for
+/// SETPGROUP 0 (a sibling's group then has that number); `OWN` for a
+/// child in this program's own group - no flag, or SETPGROUP getpgrp() -
+/// whose number is `getpgrp()`, this program's pid. Children's numbers
+/// are libc's own, from CHILD_FIRST up, never a pid the kernel gives
+/// (k45-tty-1's review: they were from 2, the same numbers as getpid's,
+/// so a child's group could take this program's group's number).
+///
+/// An entry outlives its child (`child` None, waited for) while its
+/// kernel group still has processes - a grandchild - and no other entry
+/// holds the same group: killpg reaches the grandchild, as POSIX's group
+/// lives while any process is in it (`prune`).
+///
+/// No group is ever looked up by number in the kernel: the handle is
+/// held here. So only a group of this program's own children can be
+/// joined - the "same session" POSIX asks for, by holding the group; any
+/// other number is EPERM.
+struct Member {
+    child: Option<c_int>,
+    group_id: c_int,
+    group: Handle,
+    /// This entry and no other (k45-tty-1's third review): a handle's
+    /// number is given out again once closed, so `prune` knows the
+    /// entries it judged by this, never by the handle.
+    serial: u64,
+}
+
+/// The next `Member::serial`.
+static MEMBER_SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// `Member::group_id` for this program's own group (`getpgrp()`).
+const OWN: c_int = 0;
+
+/// The first number a child is given (k45-tty-1's review): 2^30, above
+/// any pid - the kernel's count up from 1 and would need a billion
+/// processes to reach it - so that a child's number and a group's are
+/// never this program's pid (getpid, getpgrp) or each other's.
+pub(crate) const CHILD_FIRST: c_int = 1 << 30;
+
+/// A lock whose holder runs no signal handler (signal-safe-1,
+/// threads::QuietMutex), as CHILDREN's: waitpid, async-signal-safe,
+/// reaches it (`forget_member`, `in_group`), and a SIGCHLD handler that
+/// calls waitpid while its thread held it waited for itself for ever.
+static GROUPS: crate::threads::QuietMutex<Vec<Member>> = crate::threads::QuietMutex::new(Vec::new());
+
+/// The number `group_id` stands for.
+fn group_number(group_id: c_int) -> c_int {
+    if group_id == OWN {
+        crate::system::getpgrp()
+    } else {
+        group_id
+    }
+}
+
+/// The group a new child of posix_spawn is started in, for
+/// POSIX_SPAWN_SETPGROUP if it is asked: its `group_id` (None: the child
+/// leads it, its own number) and the handle, which `adopt` keeps.
+/// Without the flag, or SETPGROUP getpgrp(): a new kernel group in this
+/// program's own group (OWN) - Ok(None) if none could be made, as before
+/// (init then puts it among the sessions). SETPGROUP 0: a new group the
+/// child leads. A number of a group of this program's children: a copy
+/// of it. Anything else EPERM; below 0 EINVAL.
+fn process_group(attributes: Option<&Attributes>) -> Result<Option<(Option<c_int>, Handle)>, c_int> {
+    let asked = attributes.filter(|a| a.flags & POSIX_SPAWN_SETPGROUP != 0).map(|a| a.group);
+    match asked {
+        Some(group) if group < 0 => Err(EINVAL),
+        Some(0) => taaj::sched_group_create(None).map(|group| Some((None, group))).map_err(|_| EAGAIN),
+        None => Ok(taaj::sched_group_create(None).ok().map(|group| (Some(OWN), group))),
+        Some(group) if group == crate::system::getpgrp() => Ok(taaj::sched_group_create(None).ok().map(|group| (Some(OWN), group))),
+        Some(group) if group >= CHILD_FIRST => {
+            prune();
+            let members = GROUPS.lock();
+            match members.iter().find(|member| member.group_id == group) {
+                Some(member) => {
+                    let rights = abi::rights::DUPLICATE | abi::rights::TRANSFER | abi::rights::KILL;
+                    taaj::duplicate(member.group, rights).map(|copy| Some((Some(group), copy))).map_err(|_| EAGAIN)
+                }
+                None => Err(EPERM),
+            }
+        }
+        Some(_) => Err(EPERM),
+    }
+}
+
+/// A child waited for (waitpid, waitid): its entry kept for its group
+/// while the group has processes (`prune`).
+fn forget_member(child: c_int) {
+    for member in GROUPS.lock().iter_mut().filter(|member| member.child == Some(child)) {
+        member.child = None;
+    }
+    prune();
+}
+
+/// The entries of children waited for whose groups are over: closed. One
+/// is over when another entry holds the same group (a sibling's group,
+/// still named by it), or when the kernel says no process of it is left
+/// (JOB_TERMINAL's SIGNAL, signal 0). A kernel that cannot say (before
+/// k45-tty-1's review): kept, as long as this program runs.
+fn prune() {
+    let lingering: Vec<(Handle, c_int, u64)> = {
+        let members = GROUPS.lock();
+        members.iter().filter(|member| member.child.is_none()).map(|member| (member.group, member.group_id, member.serial)).collect()
+    };
+    if lingering.is_empty() {
+        return;
+    }
+    // Judged without the lock (the kernel is asked), so by serial: under
+    // the lock again only these entries go - not another that has the
+    // same handle number since (the third review).
+    let mut over: Vec<u64> = Vec::new();
+    for &(handle, group_id, serial) in &lingering {
+        let shared = group_id != OWN && GROUPS.lock().iter().any(|other| other.group_id == group_id && other.serial != serial && !over.contains(&other.serial));
+        if shared || taaj::job_terminal_count(handle) == Ok(0) {
+            over.push(serial);
+        }
+    }
+    // Only the entries this call took out are closed (k45-tty-1's second
+    // review): two threads pruning at once may both find a group over,
+    // and one handle must not be closed twice - the second close could
+    // close a handle number given out again meanwhile.
+    let removed = crate::take_out::take_out(&mut GROUPS.lock(), |member| member.child.is_none() && over.contains(&member.serial), |member| member.group);
+    for handle in removed {
+        let _ = taaj::close(handle);
+    }
+}
+
+/// The process group of this program's child `child`, if posix_spawn
+/// started it (getpgid, k45-tty-1): its group's, this program's own
+/// (`getpgrp`) for a child started in no other.
+pub(crate) fn group_of(child: c_int) -> Option<c_int> {
+    let group_id = GROUPS.lock().iter().find(|member| member.child == Some(child)).map(|member| member.group_id)?;
+    Some(group_number(group_id))
+}
+
+/// Whether waitpid(-`group`) and waitid(P_PGID, `group`) wait for
+/// `child` (k45-tty-1): it is in that group - a child with no entry (one
+/// popen or system started) in this program's own.
+fn in_group(group: c_int, child: c_int) -> bool {
+    match group_of(child) {
+        Some(found) => found == group,
+        None => group == crate::system::getpgrp(),
+    }
+}
+
+/// killpg(group, signal) and kill(-group, signal) for the processes of
+/// `group` but this program (k45-tty-1): the signal sent to every
+/// program in it, through the kernel's groups (JOB_TERMINAL's SIGNAL), or
+/// for signal 0 only found. For `getpgrp()`, this program's own group:
+/// its children in no other group and what they started - 0 even with
+/// none, signal.c then signals this program itself. Else 0, or ESRCH if
+/// `group` is no group of this program's children; EINVAL for a signal
+/// there is not.
+#[no_mangle]
+pub extern "C" fn __taaj_signal_group(group: c_int, signal: c_int) -> c_int {
+    if !(0..=abi::signal::MAX as c_int).contains(&signal) {
+        return EINVAL;
+    }
+    let own = group == crate::system::getpgrp();
+    if !own && group < CHILD_FIRST {
+        return ESRCH;
+    }
+    prune();
+    let wanted = if own { OWN } else { group };
+    // Copies, so the lock is not held over the calls: every entry of the
+    // own group (each child's group is its own), one of another.
+    let copies: Vec<Handle> = {
+        let members = GROUPS.lock();
+        let found = members.iter().filter(|member| member.group_id == wanted);
+        let found: Vec<&Member> = if own { found.collect() } else { found.take(1).collect() };
+        if found.is_empty() && !own {
+            return ESRCH;
+        }
+        if signal == 0 {
+            return 0;
+        }
+        let mut copies = Vec::new();
+        for member in found {
+            match taaj::duplicate(member.group, abi::rights::KILL) {
+                Ok(copy) => copies.push(copy),
+                Err(_) => {
+                    // No copy (out of handles): EAGAIN, as before the
+                    // review's round - nothing sent yet (k45-tty-1's
+                    // second review: errors said again, not 0).
+                    for copy in copies {
+                        let _ = taaj::close(copy);
+                    }
+                    return EAGAIN;
+                }
+            }
+        }
+        copies
+    };
+    // A group the kernel refuses the signal to: ESRCH for one named by
+    // number, as before; in this program's own group the others still go
+    // and itself is signalled after (signal.c) - nothing to say there.
+    let mut refused = false;
+    for handle in copies {
+        refused |= taaj::job_terminal_signal(handle, signal as u64).is_err();
+        let _ = taaj::close(handle);
+    }
+    if refused && !own {
+        return ESRCH;
+    }
+    // The own group's children with no group of their own here (popen's,
+    // system's, or a start whose group could not be made): each itself.
+    if own {
+        let plain: Vec<Handle> = {
+            let members = GROUPS.lock();
+            children(|list| list.iter().filter(|&&(id, _)| !members.iter().any(|member| member.child == Some(id))).map(|&(_, handle)| handle).collect())
+        };
+        for handle in plain {
+            let _ = taaj::signal_send(handle, signal as u64);
+        }
     }
     0
 }
 
+/// The level the new program must be given before it runs, from the
+/// scheduling flags (sched::spawn_level: POSIX_SPAWN_SETSCHEDULER the
+/// attributes' policy and priority, POSIX_SPAWN_SETSCHEDPARAM alone the
+/// attributes' priority in this process's policy - from a niced
+/// SCHED_OTHER process, its nice, as Linux; spawn-sched-2), or None. EINVAL and
+/// EPERM before anything is started.
+fn scheduling(attributes: &Attributes) -> Result<Option<crate::sched::Level>, c_int> {
+    crate::sched::spawn_level(
+        attributes.flags & POSIX_SPAWN_SETSCHEDULER != 0,
+        attributes.flags & POSIX_SPAWN_SETSCHEDPARAM != 0,
+        attributes.policy,
+        attributes.priority,
+    )
+}
+
 /// The children not yet waited for: their numbers, and their processes.
 /// Behind a lock, which is held only to look or change, never while
-/// waiting for a child: any thread may start or wait for one.
-static CHILDREN: taaj::sync::Mutex<Vec<(c_int, Handle)>> = taaj::sync::Mutex::new(Vec::new());
-static NEXT_ID: AtomicI32 = AtomicI32::new(2);
+/// waiting for a child: any thread may start or wait for one. No signal
+/// handler runs on the thread that holds it (signal-safe-1,
+/// threads::QuietMutex): a SIGCHLD handler that calls waitpid - a shell's
+/// does - while its thread was in posix_spawn's `adopt`, or in another
+/// waitpid, waited for the lock its own thread held, for ever. A signal
+/// that comes meanwhile is delivered as the lock is let go.
+static CHILDREN: crate::threads::QuietMutex<Vec<(c_int, Handle)>> = crate::threads::QuietMutex::new(Vec::new());
+static NEXT_ID: AtomicI32 = AtomicI32::new(CHILD_FIRST);
+
+/// Children's numbers kept back from c_int's top (k45-tty-1's second
+/// review): a start is refused (EAGAIN) once fewer are left, before
+/// NEXT_ID could wrap to a negative number - kill(-N) names groups with
+/// those - with room for the starts other threads have begun.
+const IDS_KEPT: c_int = 1 << 16;
+
+/// Whether a child can still be given a number of its own: EAGAIN if not.
+fn ids_left() -> Result<(), c_int> {
+    if NEXT_ID.load(Ordering::Relaxed) < c_int::MAX - IDS_KEPT {
+        Ok(())
+    } else {
+        Err(EAGAIN)
+    }
+}
+
+/// For tests only (ctty's group checks, k45-tty-1's second review): the
+/// next child's number set to `next`; the number it would have had is
+/// returned, to be set back. Only a program's own numbering changes.
+#[no_mangle]
+pub extern "C" fn __taaj_test_next_child(next: c_int) -> c_int {
+    NEXT_ID.swap(next, Ordering::Relaxed)
+}
+/// The program images this process's starts have read (K212,
+/// images-1): a program started again from an unchanged file is not
+/// read again (taaj::images). Serves the process's namespace: replaced
+/// (a mount, `chdir`), the images go.
+static IMAGES: taaj::sync::Mutex<taaj::images::Images> = taaj::sync::Mutex::new(taaj::images::Images::new());
+
+/// How many of this process's starts were served from a kept image
+/// (images-1): for schedbench's `images` check, which must see a start
+/// served so, and the start after a file's change not. TheTaaJ's own,
+/// not POSIX.
+#[no_mangle]
+pub extern "C" fn __taaj_spawn_images_hits() -> u64 {
+    IMAGES.lock().hits()
+}
+
+/// How many of this process's starts were given the file service's
+/// image of the program (k212-shared-images-1), not read here: for
+/// schedbench's `images`, which measures a second spawner's first start.
+/// TheTaaJ's own, not POSIX.
+#[no_mangle]
+pub extern "C" fn __taaj_spawn_images_shared() -> u64 {
+    IMAGES.lock().shared()
+}
 
 fn children<R>(f: impl FnOnce(&mut Vec<(c_int, Handle)>) -> R) -> R {
     f(&mut CHILDREN.lock())
@@ -224,15 +541,15 @@ unsafe fn add(actions: *mut FileActions, action: Action) -> c_int {
 }
 
 /// The descriptors a program may have (descriptors.rs's OPEN_MAX).
-const OPEN_MAX: c_int = 32;
+const OPEN_MAX: c_int = crate::descriptors::OPEN_MAX as c_int;
 
 /// `posix_spawn_file_actions_addopen(actions, fd, path, flags, mode)`:
 /// the new program's `fd` open on `path`. As 0, 1 or 2, a stream:
 /// written - from the start with O_TRUNC, at the end otherwise - or
 /// read, from the start (the file service's STREAM_OUT and STREAM_IN).
 /// Above, the file, made ready here as open would (made, emptied) and
-/// handed down by name. `mode` means nothing here: files have no
-/// permissions.
+/// handed down by name. A file made gets `mode` less the umask, as
+/// open's (J122).
 ///
 /// # Safety
 /// `actions` made by posix_spawn_file_actions_init; `path` a string.
@@ -242,7 +559,7 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addopen(
     descriptor: c_int,
     path: *const c_char,
     flags: c_int,
-    _mode: c_int,
+    mode: c_int,
 ) -> c_int {
     if path.is_null() {
         return EINVAL;
@@ -250,7 +567,7 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addopen(
     // SAFETY: the caller's promise: a string.
     let path = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
     // SAFETY: the caller's promise.
-    unsafe { add(actions, Action::Open { descriptor, path, flags }) }
+    unsafe { add(actions, Action::Open { descriptor, path, flags, mode: mode as c_uint }) }
 }
 
 /// `posix_spawn_file_actions_addclose(actions, fd)`: the new program
@@ -365,7 +682,7 @@ fn open_root(path: &str) -> Result<taaj::files::File, c_int> {
 #[no_mangle]
 pub unsafe extern "C" fn posix_spawnattr_init(attributes: *mut Attributes) -> c_int {
     // SAFETY: the caller's promise.
-    unsafe { attributes.write(Attributes { flags: 0, group: 0, mask: [0; 2], defaults: [0; 2], _reserved: [0; 2] }) };
+    unsafe { attributes.write(Attributes { flags: 0, group: 0, mask: [0; 2], defaults: [0; 2], policy: 0, priority: 0 }) };
     0
 }
 
@@ -378,8 +695,7 @@ pub unsafe extern "C" fn posix_spawnattr_init(attributes: *mut Attributes) -> c_
 #[no_mangle]
 pub unsafe extern "C" fn posix_spawnattr_setflags(attributes: *mut Attributes, flags: core::ffi::c_short) -> c_int {
     let flags = c_int::from(flags) & 0xffff;
-    let known = POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSID;
-    if flags & !known != 0 {
+    if flags & !KNOWN_FLAGS != 0 {
         return EINVAL;
     }
     // SAFETY: the caller's promise.
@@ -459,6 +775,65 @@ pub unsafe extern "C" fn posix_spawnattr_getsigdefault(attributes: *const Attrib
     0
 }
 
+/// `posix_spawnattr_setschedpolicy(attributes, policy)`:
+/// POSIX_SPAWN_SETSCHEDULER's policy - SCHED_OTHER, SCHED_FIFO or
+/// SCHED_RR (those sched.rs knows), EINVAL for any other.
+///
+/// # Safety
+/// `attributes` made by posix_spawnattr_init.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_setschedpolicy(attributes: *mut Attributes, policy: c_int) -> c_int {
+    if !crate::sched::policy_known(policy) {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { (*attributes).policy = policy };
+    0
+}
+
+/// # Safety
+/// `attributes` made by posix_spawnattr_init; `policy` valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_getschedpolicy(attributes: *const Attributes, policy: *mut c_int) -> c_int {
+    // EINVAL for nowhere to write, as posix_spawnattr_getschedparam
+    // (spawn-sched-2, TheJat-WSL's review of spawn-sched-1).
+    if policy.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { policy.write((*attributes).policy) };
+    0
+}
+
+/// `posix_spawnattr_setschedparam(attributes, param)`: the priority both
+/// scheduling flags give. Any number: whether it suits the policy is
+/// posix_spawn's EINVAL, as pthread_attr_setschedparam's is
+/// pthread_create's (and glibc's).
+///
+/// # Safety
+/// `attributes` made by posix_spawnattr_init; `param` a sched_param.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_setschedparam(attributes: *mut Attributes, param: *const crate::sched::SchedParam) -> c_int {
+    if param.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { (*attributes).priority = (*param).sched_priority };
+    0
+}
+
+/// # Safety
+/// `attributes` made by posix_spawnattr_init; `param` valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_getschedparam(attributes: *const Attributes, param: *mut crate::sched::SchedParam) -> c_int {
+    if param.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { (*param).sched_priority = (*attributes).priority };
+    0
+}
+
 /// `posix_spawnattr_destroy(attributes)`: 0.
 #[no_mangle]
 pub extern "C" fn posix_spawnattr_destroy(_attributes: *mut Attributes) -> c_int {
@@ -487,8 +862,9 @@ pub unsafe extern "C" fn posix_spawn(
 }
 
 /// `posix_spawnp(...)`: posix_spawn, but a name with no '/' in it is a
-/// command - a file in the root, as the shell runs it (TheTaaJ's PATH,
-/// such as it is).
+/// command, looked for as the shell looks for it: in PATH, or with none
+/// (TheTaaJ sets none) in the root, /bin, then /system/bin - a package's
+/// programs last (`search_path`, j99-system-2).
 ///
 /// # Safety
 /// As posix_spawn.
@@ -517,12 +893,21 @@ unsafe fn spawn(
     command: bool,
 ) -> c_int {
     // SAFETY: the caller's promise: null, or made by posix_spawnattr_init.
-    if let Some(attributes) = unsafe { attributes.as_ref() } {
+    let attributes = unsafe { attributes.as_ref() };
+    if let Some(attributes) = attributes {
         match check_attributes(attributes) {
             0 => {}
             refused => return refused,
         }
     }
+    // The priority it must start with, if any: refused here (EINVAL,
+    // EPERM) before anything is read or started.
+    // No attributes: the caller's policy and priority, inherited
+    // (k45-k253-1; POSIX's default).
+    let level = match attributes.map_or_else(|| crate::sched::spawn_level(false, false, 0, 0), scheduling) {
+        Err(refused) => return refused,
+        Ok(level) => level,
+    };
     // SAFETY: the caller's promise: null, or made by
     // posix_spawn_file_actions_init and added to.
     let actions: &[Action] = match unsafe { actions.as_ref() } {
@@ -548,7 +933,18 @@ unsafe fn spawn(
     }
     // SAFETY: the caller's promise: null, or strings ending in null.
     let environment = unsafe { environment_of(envp) };
-    match run(&path, &words, actions, command, &environment) {
+    // The group to start it in (k45-tty-1): this program's own, or with
+    // POSIX_SPAWN_SETPGROUP a new one it leads or a sibling's - kept by
+    // `adopt` for kill and killpg.
+    let group = match process_group(attributes) {
+        Ok(group) => group,
+        Err(refused) => return refused,
+    };
+    let started = run(&path, &words, actions, command, &environment, level, group);
+    if let (Err(_), Some((_, handle))) = (started, group) {
+        let _ = taaj::close(handle);
+    }
+    match started {
         Ok(id) => {
             if !pid.is_null() {
                 // SAFETY: the caller's promise.
@@ -562,8 +958,15 @@ unsafe fn spawn(
 
 /// Starts the program `path` with `words` (argv, its name first) and
 /// the file actions done: its number, for waitpid, or an error number.
-/// (posix_spawn, and system and popen, which build their own actions.)
-pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: bool, environment: &[u8]) -> Result<c_int, c_int> {
+/// (posix_spawn; system and popen start theirs through `start`.)
+/// `level`: the priority (and FIFO flag) it gets before its first
+/// instruction (`give_scheduling`), or None for the kernel's own:
+/// DEFAULT, or its starter's nice (K190).
+/// `group`: the process group to start it in and its number
+/// (`process_group`), or None for a kernel group made by `start`. Kept
+/// by `adopt` once it started; on an error the caller's to close.
+fn run(path: &str, words: &[String], actions: &[Action], command: bool, environment: &[u8], level: Option<crate::sched::Level>, group: Option<(Option<c_int>, Handle)>) -> Result<c_int, c_int> {
+    ids_left()?;
     let name = words.first().cloned().unwrap_or_else(|| String::from(path));
     // The last Root action, if any: the new program's tree.
     let root = match actions.iter().rev().find_map(|action| if let Action::Root(path) = action { Some(path) } else { None }) {
@@ -578,17 +981,32 @@ pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: boo
         return Err(ENOSYS);
     }
     let standard = standard_for(actions)?;
-    let process = start(path, &name, words.get(1..).unwrap_or(&[]), command, standard, environment, root, &chdir, false)?;
-    Ok(adopt(process))
+    let process = start(path, &name, words.get(1..).unwrap_or(&[]), command, standard, environment, root, &chdir, false, level, group.map(|(_, handle)| handle))?;
+    Ok(adopt(process, group))
 }
 
 /// A child just started: numbered, listed for waitpid, and watched, so
 /// that its end sends this program SIGCHLD (which does nothing unless
 /// caught - signal.c). init started it, so it is not the kernel's idea
-/// of this program's child: the kernel is asked to tell (PROCESS_NOTIFY).
-pub(crate) fn adopt(process: Handle) -> c_int {
-    let _ = taaj::process_notify(process, abi::signal::SIGCHLD);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+/// of this program's child: the kernel is asked to tell (PROCESS_NOTIFY)
+/// - its SIGCHLD's si_pid this number, not the kernel's pid (sigqueue-1).
+/// `group` (posix_spawn's, `process_group`): its group, entered before
+/// the child is listed (k45-tty-1's review), so that no waitpid finds it
+/// without its group - and none that reaps it leaves the entry behind.
+pub(crate) fn adopt(process: Handle, group: Option<(Option<c_int>, Handle)>) -> c_int {
+    // Never this program's own number (k45-tty-1's second review): a
+    // kernel pid from 2^30 up could be one of these, and kill and getpgid
+    // must never mistake a child for the program or its group.
+    let me = crate::system::getpid();
+    let mut id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    if id == me {
+        id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    }
+    let _ = taaj::process_notify_as(process, abi::signal::SIGCHLD, id as u64);
+    if let Some((group_id, handle)) = group {
+        let serial = MEMBER_SERIAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        GROUPS.lock().push(Member { child: Some(id), group_id: group_id.unwrap_or(id), group: handle, serial });
+    }
     children(|list| list.push((id, process)));
     id
 }
@@ -662,6 +1080,14 @@ pub(crate) struct Standard {
     error: Option<Handle>,
     /// Its output is this program's, and that is the screen.
     screen: bool,
+    /// Its standard error is not the screen (abi::startup::ERROR_ELSEWHERE,
+    /// j82-shell-1): this program's own errors, or its output (2>&1),
+    /// and that was sent to a file or another program.
+    error_elsewhere: bool,
+    /// Its input is this program's keyboard (abi::startup::KEYBOARD): a
+    /// channel to the shell, read a line at a time once asked for. Only
+    /// an exec hands it on (`Exec::hand_down`, J57); never a spawn.
+    keyboard: bool,
     /// Its descriptors from 3 on.
     rest: Vec<(u8, Given)>,
 }
@@ -717,8 +1143,12 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 }
                 // The keyboard is not handed down, as standard input
                 // is not when it is the keyboard (above): a child has
-                // its own way to the keyboard and the screen.
-                Some(Open::Socket(_) | Open::Terminal) | None => None,
+                // its own way to the keyboard and the screen. A shared
+                // memory object (J59) neither: the child opens the name
+                // again with shm_open.
+                // Nor a window's channel (taaj_window_fd): the window
+                // is this program's.
+                Some(Open::Socket(_) | Open::Terminal | Open::Shm(_) | Open::Watch(_)) | None => None,
             };
             if let Some(source) = source {
                 table.push((fd as c_int, source, state.is_cloexec(fd)));
@@ -747,18 +1177,31 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     };
                     set(&mut table, *to, Some(source));
                 }
-                Action::Open { descriptor, path, flags } if *descriptor > 2 => {
+                Action::Open { descriptor, path, flags, mode } if *descriptor > 2 => {
                     // Beyond 0, 1 and 2 a file stays a file: opened here,
                     // as open would, and its channel handed down.
                     let files = state.files().ok_or(EACCES)?;
                     let flags = flags & !crate::pipes::O_CLOEXEC;
-                    let file = files.open(path, crate::descriptors::open_flags(flags)).map_err(reason)?;
-                    let from_root = alloc::format!("/{}", files.resolve(path));
+                    // As open: O_NOFOLLOW to the service with the rest
+                    // (k264-3: it was not looked at here), and the path
+                    // it was opened at, links followed, for its fstat.
+                    // Made with its mode less the umask, as open (J122).
+                    let open_as = |flags: c_int| crate::descriptors::open_reaching(files, path, crate::descriptors::open_flags(flags));
+                    let (file, reached) = crate::descriptors::open_making(flags, *mode, open_as).map_err(reason)?;
+                    let from_root = alloc::format!("/{reached}");
                     let file = crate::descriptors::shared(crate::descriptors::File::new(file, from_root, 0, flags));
                     set(&mut table, *descriptor, Some(Source::File { file, offset: 0, flags }));
                 }
-                Action::Open { descriptor, path, flags } => {
+                Action::Open { descriptor, path, flags, mode } => {
                     let files = state.files().ok_or(EACCES)?;
+                    // A file this makes gets its mode less the umask, as
+                    // open's (J122) - set by its name once the stream is
+                    // made, if it was not there before: a stream has no
+                    // EXCLUSIVE to tell (`mask::plan` with no O_EXCL).
+                    let made_mode = match crate::mask::plan(flags & O_CREAT != 0, false, *mode, crate::mask::get()) {
+                        crate::mask::Plan::ExclusiveFirst(mode) if files.stat(path).is_err() => Some(mode),
+                        _ => None,
+                    };
                     // A stream goes one way: a file opened to read and
                     // write is read as standard input, written as the
                     // others.
@@ -767,6 +1210,13 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                         O_RDWR => *descriptor == 0,
                         _ => false,
                     };
+                    // O_NOFOLLOW (k264-3): a stream has no such flag in
+                    // the file protocol (STREAM_IN, STREAM_OUT), so the
+                    // name is looked at first: a link put there between
+                    // the look and the stream is followed - only here.
+                    if flags & crate::descriptors::O_NOFOLLOW != 0 && matches!(files.lstat(path), Ok((taaj::files::Kind::Symlink, _))) {
+                        return Err(crate::errno::ELOOP);
+                    }
                     if reads && flags & O_CREAT != 0 && files.stat(path).is_err() {
                         files.append(path, &[]).map_err(reason)?;
                     }
@@ -779,6 +1229,9 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                         files.stream_out(path, flags & O_TRUNC == 0)
                     };
                     let stream = stream.map_err(reason)?;
+                    if let Some(mode) = made_mode {
+                        let _ = files.set_mode(path, mode);
+                    }
                     opened.push(stream);
                     set(&mut table, *descriptor, Some(Source::Channel { handle: stream, reads, reader: None }));
                 }
@@ -788,9 +1241,26 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         // A file as 0, 1 or 2 must be a stream: written to its end, or
         // read from where the descriptor had got to.
         let mut streams = Vec::new();
-        for (fd, source, _) in &mut table {
+        for (fd, source, dropped) in &mut table {
             if let (0..=2, Source::File { file, offset, flags }) = (*fd, &*source) {
-                let reads = flags & O_ACCMODE == O_RDONLY;
+                // Which way, as for an Open action above: a file opened
+                // to read and write is read as standard input, written
+                // as the others. (spawn-stdin-1: an O_RDWR file - Python's
+                // stdin=DEVNULL, its TemporaryFile - was made an output
+                // stream as 0, which init could not give as an input:
+                // the start failed, EIO.)
+                let reads = match flags & O_ACCMODE {
+                    O_RDONLY => true,
+                    O_RDWR => *fd == 0,
+                    _ => false,
+                };
+                // The wrong way round - a file only written as standard
+                // input, one only read as standard output - is not handed
+                // down (`wrong_way`): no stream opened for it.
+                if wrong_way(*fd, reads) {
+                    *dropped = true;
+                    continue;
+                }
                 // The file's lock let go before `source` is replaced.
                 let stream = {
                     let file = file.lock();
@@ -802,6 +1272,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
             }
         }
         opened.extend(streams);
+        table.retain(|(_, _, dropped)| !dropped);
         Ok(table)
     });
     let made = result.and_then(|table| {
@@ -809,6 +1280,16 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         let screen = matches!(find(1), Some(Source::Output)) && taaj::output_is_screen();
         // A handle of the new program's own for what `source` is.
         let copy = |fd: c_int, source: &Source| -> Result<Option<(Handle, bool)>, c_int> {
+            // This program's keyboard is never handed on from here, even
+            // when an action asks for descriptor 0 by number: a copy
+            // would go without abi::startup::KEYBOARD, so the program
+            // would wait for lines the shell sends only when asked
+            // (stream::WANT) - for ever. An exec hands it on itself,
+            // with the flag (`Exec::hand_down`). (Before j57-7 init's
+            // keyboard could not be copied at all, which hid this.)
+            if matches!(source, Source::Input) && taaj::input_is_keyboard() {
+                return Ok(None);
+            }
             let (handle, reads) = match source {
                 // This program's own input, begun and not read whole: its
                 // held bytes first, as for a pipe below (git-ssh-1: sshd's
@@ -848,7 +1329,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 Err(_) => Err(EPERM),
             }
         };
-        let mut standard = Standard { input: None, output: None, error: None, screen, rest: Vec::new() };
+        let mut standard = Standard { input: None, output: None, error: None, screen, error_elsewhere: false, keyboard: false, rest: Vec::new() };
         for (fd, source, _) in &table {
             let made = match copy(*fd, source) {
                 Ok(made) => made,
@@ -858,6 +1339,12 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 }
             };
             match (*fd, made, source) {
+                // A pipe's write end as standard input, this program's
+                // input as standard output, and the like: not handed
+                // down (`wrong_way`).
+                (fd @ (0 | 1), Some((handle, reads)), _) if wrong_way(fd, reads) => {
+                    let _ = taaj::close(handle);
+                }
                 (0, made, _) => standard.input = made.map(|(handle, _)| handle),
                 (1, made, _) => standard.output = made.map(|(handle, _)| handle),
                 // Standard error: this program's own (the screen), or its
@@ -865,8 +1352,14 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 // as descriptor 2 in the descriptors channel, as 3 and up
                 // do: the taaj crate's stderr is the screen only, so a
                 // pipe given there would never be written as a stream
-                // (K261: cargo reads rustc's warnings from a pipe).
-                (2, made, Source::Error | Source::Output | Source::Input) => standard.error = made.map(|(handle, _)| handle),
+                // (K261: cargo reads rustc's warnings from a pipe). So
+                // does this program's input as 2 (2<&0), a handle to read
+                // (spawn-stdin-1: as stderr init could not give it, EIO).
+                (2, made, Source::Error | Source::Output) => {
+                    standard.error = made.map(|(handle, _)| handle);
+                    standard.error_elsewhere =
+                        if matches!(source, Source::Error) { !taaj::error_is_screen() } else { !taaj::output_is_screen() };
+                }
                 (2, Some((handle, reads)), _) => {
                     standard.rest.push((2, if reads { Given::Read(handle) } else { Given::Write(handle) }))
                 }
@@ -892,6 +1385,24 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         let _ = taaj::close(handle);
     }
     made
+}
+
+/// Whether a stream as the new program's descriptor `fd` goes the wrong
+/// way: standard input one only to write (a pipe's write end, a file
+/// opened O_WRONLY), standard output one only to read. init hands the
+/// standard handles on with the rights their place needs (RECEIVE for
+/// the input, SEND for the output: init.rs's `serve_request`), which a
+/// handle the other way has not - the kernel refuses the start, and
+/// posix_spawn said EIO. Unix starts the child, whose read or write
+/// there fails (EBADF); here the child starts without it - its input at
+/// end of file, its output nowhere. Descriptor 2 and up carry either
+/// (the descriptors channel's Read and Write).
+fn wrong_way(fd: c_int, reads: bool) -> bool {
+    match fd {
+        0 => !reads,
+        1 => reads,
+        _ => false,
+    }
 }
 
 /// A pipe's read end for a new program's standard input when this
@@ -948,14 +1459,20 @@ fn forwarded(held: Vec<u8>, channel: Handle, end: Option<crate::pipes::ReadEnd>)
 /// them; the far end closed, so that the program reads them all and
 /// does not wait. None if there are none. The handles in `rest` go
 /// with the messages, or are closed.
-fn descriptors_channel(rest: Vec<(u8, Given)>, mounts: Vec<(String, Handle)>) -> Result<Option<Handle>, c_int> {
+fn descriptors_channel(rest: Vec<(u8, Given)>, mounts: Vec<(String, Handle)>, mask: Option<u16>) -> Result<Option<Handle>, c_int> {
     use abi::descriptors::Entry;
-    if rest.is_empty() && mounts.is_empty() {
+    if rest.is_empty() && mounts.is_empty() && mask.is_none() {
         return Ok(None);
     }
     let channel = taaj::channel_create();
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut failed = channel.is_err();
+    // The umask (J122), first, if it is not the default the child
+    // starts with anyway (`mask::handed_down`): no handle with it.
+    if let (Ok((tx, _)), Some(mask)) = (&channel, mask) {
+        let sent = Entry::Mask { mask }.encode(&mut message).is_some_and(|length| taaj::send(*tx, &message[..length], &[]).is_ok());
+        failed |= !sent;
+    }
     // The mounts first, in the order they were made (a later one at the
     // same place, or deeper, is seen over an earlier one): the namespace
     // (J62, namespace.rs).
@@ -1003,18 +1520,24 @@ fn start(
     root: Option<taaj::files::File>,
     chdir: &[String],
     exec: bool,
+    level: Option<crate::sched::Level>,
+    group: Option<Handle>,
 ) -> Result<Handle, c_int> {
     // The file, as a path from the root ("" is the root): a command is
-    // a file in the root; anything else is a path from here.
-    let search = command && !path.contains('/');
+    // looked for in the search path (`search_path`); anything else - "."
+    // and ".." too, which must not become /bin/.. - is a path from here.
+    let search = command && crate::command::searched(path);
     // K212 step 2: with TAAJ_SPAWN_TIMES=1 in the new program's
     // environment (as init looks for it too), each step of a start is
     // timed and said on stderr. Off otherwise: one look through the
     // environment per start.
     let mut times = Times::new(environment);
     let directories = if search { search_path() } else { Vec::new() };
+    let mut unsigned = None;
     let found = with(|state| {
-        let here: &taaj::files::Files = state.files().ok_or(ENOENT)?;
+        let namespace = state.files().ok_or(ENOENT)?;
+        IMAGES.lock().serve(namespace);
+        let here: &taaj::files::Files = namespace;
         // The new program's current directory (posix_spawn_file_actions_
         // addchdir): each from the one before, each a directory; the
         // program's own path is from there too, as POSIX says.
@@ -1034,21 +1557,11 @@ fn start(
             &moved
         };
         let file = if search {
-            // The first directory that has it (a file, not empty); if
-            // none does, the error the first gives.
-            let candidates: Vec<String> = directories
-                .iter()
-                .map(|directory| match directory.as_str() {
-                    "" => files.resolve(path),
-                    directory => files.resolve(&alloc::format!("{}/{path}", directory.trim_end_matches('/'))),
-                })
-                .collect();
-            candidates
-                .iter()
-                .find(|file| matches!(files.stat(&alloc::format!("/{file}")), Ok((taaj::files::Kind::File, _))))
-                .or(candidates.first())
-                .cloned()
-                .ok_or(ENOENT)?
+            // The first directory that has it (a file); if none does, the
+            // error the first gives.
+            let candidates: Vec<String> = crate::command::candidates(path, &directories).iter().map(|candidate| files.resolve(candidate)).collect();
+            let at = crate::command::first_file(&candidates, |file| matches!(files.stat(&alloc::format!("/{file}")), Ok((taaj::files::Kind::File, _))));
+            candidates.get(at.unwrap_or(0)).cloned().ok_or(ENOENT)?
         } else {
             files.resolve(path)
         };
@@ -1056,36 +1569,127 @@ fn start(
         // `file` is from the root; the calls below take a path from the
         // current directory, so it goes to them as one from the root.
         let from_root = alloc::format!("/{file}");
-        let size = files.size(&from_root).map_err(|_| ENOENT)?;
+        // Sealed, read-only for good (J58), and kept for the next start
+        // of the same unchanged file (images-1): then not read again. The
+        // size, the object, the read and the seal are one step now, timed
+        // as the read (the times' other three columns are 0).
         times.mark(1);
-        if size == 0 || size > abi::PROGRAM_IMAGE_MAX {
-            return Err(ENOEXEC);
-        }
-        let memory = taaj::memory_create(size).map_err(|_| ENOMEM)?;
         times.mark(2);
-        match files.read_into(&from_root, memory) {
-            Ok(got) if got == size => {
-                times.mark(3);
-                // Read-only for good: the kernel may then use its pages as
-                // they are (J58). If the file service still has it mapped
-                // writable, it stays as it was, which is no error.
-                let _ = taaj::memory_seal(memory);
-                times.mark(4);
-                Ok((file, String::from(files.directory()), memory, size))
+        // TAAJ_SPAWN_SHARED=0 in the new program's environment (as
+        // TAAJ_SPAWN_TIMES): the file service's image not asked for -
+        // to measure a start without it (k212-shared-images-1).
+        let shared = !environment.split(|&byte| byte == 0).any(|entry| entry == b"TAAJ_SPAWN_SHARED=0");
+        // A package's program (J99, j99-system-2): given only what its
+        // package's manifest grants, if its bytes are the ones its package
+        // signed - the shell's check (`taaj::signed::package_with`: it
+        // seals the image and hashes it, so the bytes checked are the
+        // bytes that run). Without this a program in /system got every
+        // name its starter had, and its bytes were never compared with
+        // anything signed. Anything not in /system is as before: its
+        // starter's names (Unix's way - a program's children act for it).
+        //
+        // /system's word is asked first (spawn-fast-1): the SHA-256 the
+        // package signs for the file now. An image this program read,
+        // sealed and found to hash to that same SHA-256 at an earlier
+        // start, made at this priority, is handed out again - its bytes
+        // are those (sealed, J58), so neither the read nor the hash is
+        // done again: 1.1 ms of bench-1's 1.7 ms start. Otherwise the
+        // file is read and checked as before, and the image kept if the
+        // check passed.
+        let granted = taaj::signed::grants_of(files, &file);
+        let digest = match &granted {
+            Some(Ok((digest, _))) => Some(*digest),
+            _ => None,
+        };
+        let priority = digest.and_then(|_| taaj::images::priority());
+        let kept = digest.and_then(|digest| IMAGES.lock().signed_lookup(&from_root, &digest, priority));
+        let image = match kept {
+            Some((memory, size)) => Ok((memory, size, None)),
+            None => taaj::images::image_from(&IMAGES, files, &from_root, shared).map(|(memory, size, theirs)| (memory, size, Some(theirs))),
+        };
+        times.mark(3);
+        times.mark(4);
+        match image {
+            Ok((memory, size, read)) => {
+                let packaged = match (read, granted) {
+                    // Kept as checked, under the SHA-256 just said: only
+                    // its manifest's names are read.
+                    (None, Some(Ok((_, text)))) => taaj::signed::package_names(&text),
+                    (read, granted) => {
+                        let packaged = taaj::signed::package_with(granted, memory, size);
+                        // Checked, read here (never the file service's
+                        // image: images.rs's "Not kept here"), and made at
+                        // the priority asked before the read - known.
+                        if let (taaj::signed::Packaged::Signed(_), Some(false), Some(digest)) = (&packaged, read, digest) {
+                            if taaj::images::priority() == priority {
+                                let room = taaj::memory_limit(0).saturating_sub(taaj::memory_used());
+                                IMAGES.lock().signed_keep(&from_root, digest, size, priority, memory, room);
+                            }
+                        }
+                        packaged
+                    }
+                };
+                let grants = match packaged {
+                    taaj::signed::Packaged::NotPackage => None,
+                    taaj::signed::Packaged::Signed(uses) => Some(uses),
+                    // Said once `with` has let go (`complain` writes
+                    // through the same state).
+                    taaj::signed::Packaged::Unsigned(why) => {
+                        unsigned = Some(why);
+                        Some(Vec::new())
+                    }
+                };
+                Ok((file, String::from(files.directory()), memory, size, grants))
             }
-            _ => {
-                let _ = taaj::close(memory);
-                Err(EIO)
-            }
+            Err(taaj::images::ImageError::Stat(_) | taaj::images::ImageError::NotFile) => Err(ENOENT),
+            Err(taaj::images::ImageError::Size(_)) => Err(ENOEXEC),
+            Err(taaj::images::ImageError::Memory) => Err(ENOMEM),
+            Err(taaj::images::ImageError::Read(_)) => Err(EIO),
         }
     });
+    // As the shell says it (j99-system-2): the program still starts,
+    // with no names - why, on this program's standard error.
+    if let Some(why) = unsigned {
+        complain(&alloc::format!("{name}: not signed ({why}): started with no names\n"));
+    }
     match found {
         // In its own tree, it starts at its root.
-        Ok((file, directory, memory, size)) => {
+        Ok((file, directory, memory, size, grants)) => {
             let directory = if root.is_some() { String::new() } else { directory };
+            // k261-cargo-2: this program's names, asked of the registry
+            // at every start - never kept from an earlier answer - and an
+            // error refuses the start: what it starts must never be
+            // handed a copy of a namespace that holds a withheld name
+            // (`imaged::withheld`). A program in a tree of its own lists
+            // them itself (`sandbox_registry`).
+            let listed = match root {
+                Some(_) => Vec::new(),
+                None => match taaj::services().ok_or(EPERM).and_then(|services| services.list().map_err(|_| EPERM)) {
+                    Ok(listed) => listed,
+                    Err(code) => {
+                        let _ = taaj::close(memory);
+                        standard.close();
+                        return Err(code);
+                    }
+                },
+            };
+            // k261-cargo-2, second review: a start of the system's rustc
+            // asks init for build-code (abi::init::CARRY_CODE), and init
+            // decides - on the very object it starts, so it is handed the
+            // sealed file, never an image: init checks it and has imaged
+            // prepare it. Not for an exec, nor in a tree of its own; only
+            // by a program holding carried.build-code, and never started
+            // stopped for a scheduling level (init refuses it: the
+            // process handle would come back with DEBUG) - the third
+            // review.
+            let carry = root.is_none() && !exec && level.is_none() && crate::imaged::asks_on_carried(&listed, &file);
             // K216: a program linked against shared libraries is started
             // from the image imaged prepares; a static one asks nothing.
-            let image = match prepared(&file, memory, size) {
+            let image = match carry {
+                true => Ok(memory),
+                false => prepared(&file, memory, size),
+            };
+            let image = match image {
                 Ok(image) => image,
                 Err(code) => {
                     let _ = taaj::close(memory);
@@ -1094,7 +1698,12 @@ fn start(
                 }
             };
             times.mark(5);
-            let asked = ask_init(&file, &directory, image, name, arguments, standard, environment, root.as_ref(), exec);
+            let asked = ask_init(&file, &directory, image, size, name, arguments, standard, environment, root.as_ref(), grants.as_deref(), exec, level.is_some(), group, &listed, carry);
+            // Started stopped (ask_init's `stopped`): its priority, then let go.
+            let asked = match (asked, level) {
+                (Ok(process), Some(level)) => give_scheduling(process, level),
+                (asked, _) => asked,
+            };
             times.mark(6);
             times.say();
             asked
@@ -1108,6 +1717,61 @@ fn start(
 
 extern "C" {
     fn getenv(name: *const c_char) -> *const c_char;
+}
+
+/// A child started stopped for posix_spawn's scheduling attributes
+/// (`ask_init`'s `stopped`): given `level` - every thread of it, and
+/// those it makes - while it waits before its first instruction, then
+/// let go. So none of the program's code runs at any other priority.
+/// The handle returned is the one to wait for it by: init's, without
+/// DEBUG - closing the last handle with DEBUG to a process is what lets
+/// a process started stopped go (the kernel's debug.rs, `closed`), and
+/// libc never debugs its children.
+///
+/// Refused (EPERM: this program's ceiling, though `spawn_level` asked
+/// it first - only whoever started this program can lower it between),
+/// or the copy without DEBUG not made: the child is ended and waited
+/// for before posix_spawn returns the error - nothing of it ran, and
+/// nothing is left running. POSIX: posix_spawn then returns the error
+/// and no child is reported.
+fn give_scheduling(started: Handle, level: crate::sched::Level) -> Result<Handle, c_int> {
+    use abi::rights::{DUPLICATE, KILL, TRANSFER};
+    let kept = match taaj::duplicate(started, DUPLICATE | TRANSFER | KILL) {
+        Ok(kept) => kept,
+        Err(_) => {
+            end_unstarted(started, None);
+            return Err(EAGAIN);
+        }
+    };
+    match crate::sched::give_child(kept, level) {
+        0 => {
+            // Its last handle with DEBUG: the child goes on from its
+            // first instruction, at `level`.
+            let _ = taaj::close(started);
+            Ok(kept)
+        }
+        refused => {
+            end_unstarted(kept, Some(started));
+            Err(refused)
+        }
+    }
+}
+
+/// Ends a child that waits stopped before its first instruction and
+/// waits until it has ended: `process` a handle with KILL, `debug` the
+/// one with DEBUG if it is another. Killed first, then let go (`debug`
+/// closed): a killed process stopped by a debugger ends where it waits
+/// (debug.rs's `entry`), never reaching its first instruction.
+fn end_unstarted(process: Handle, debug: Option<Handle>) {
+    let _ = taaj::kill(process);
+    if let Some(debug) = debug {
+        let _ = taaj::close(debug);
+    }
+    // A signal handler can interrupt the wait (Interrupted): wait again,
+    // so posix_spawn returns only once the killed child has ended (the
+    // review of spawn-sched-1).
+    while let Err(taaj::Error::Interrupted) = taaj::object_wait(&[process]) {}
+    let _ = taaj::close(process);
 }
 
 /// What init is handed for the program in `memory` (its sealed file,
@@ -1156,16 +1820,30 @@ fn prepared(file: &str, memory: Handle, size: u64) -> Result<Handle, c_int> {
                 return Answer::None;
             }
             close(&[service]);
-            let deadline = taaj::ticks() + PATIENCE_TICKS;
             let mut message = [0u8; 4 + REASON_MAX];
             let mut handles = [0 as Handle; 1];
-            let got = match taaj::object_wait_until(&[ours], deadline) {
-                Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles).ok(),
-                _ => None,
+            // Its patience from the last word, within ten minutes of the ask:
+            // WORKING (loader-safe-1) says imaged has got on with this
+            // request - a big file from a slow disk - and the answer is still
+            // to come.
+            let mut waiting = crate::imaged::Waiting::new(taaj::ticks());
+            let got = loop {
+                let got = match taaj::object_wait_until(&[ours], waiting.until(taaj::ticks(), PATIENCE_TICKS)) {
+                    Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles),
+                    _ => Err(taaj::Error::TimedOut),
+                };
+                match got {
+                    Ok((n, count)) if waiting.working(&message[..n], count, taaj::ticks()) => continue,
+                    got => break got,
+                }
             };
             close(&[ours]);
-            let Some((n, count)) = got else {
-                return Answer::None;
+            let (n, count) = match got {
+                Ok(got) => got,
+                // imaged ended holding the request: its end of the
+                // answer's channel went with it (K216 step 7).
+                Err(taaj::Error::PeerClosed) => return Answer::Gone,
+                Err(_) => return Answer::None,
             };
             let image = (count > 0).then_some(handles[0]);
             match crate::imaged::prepared(&message[..n]) {
@@ -1193,7 +1871,7 @@ fn prepared(file: &str, memory: Handle, size: u64) -> Result<Handle, c_int> {
         Start::File => Ok(memory),
         Start::Image(image) => {
             let _ = taaj::close(memory);
-            Ok(image)
+            Ok(mine(image))
         }
         Start::Refused(why) => {
             let line = alloc::format!("posix_spawn: imaged refused /{file}: {why}\n");
@@ -1204,11 +1882,25 @@ fn prepared(file: &str, memory: Handle, size: u64) -> Result<Handle, c_int> {
     }
 }
 
-/// Where a command - a name with no '/' - is looked for, in order: the
-/// directories in PATH, split at ':' (an empty one is the current
-/// directory), or, with no PATH, the root and then /bin. Commands have
-/// always been files in the root here; /bin is where a Unix program
-/// expects them.
+/// imaged's image of a program (K216), made this process's own
+/// (k212-shared-images-1): imaged composes it (MEMORY_COMPOSE), so its
+/// maker is imaged - and the kernel gives a program its image's maker's
+/// priority and memory limit (ipc.rs, `spawn_from`): a program at nice 7,
+/// or under a limit, would have started a linked program at imaged's.
+/// Composed again here, one piece, its pages shared, not copied: the
+/// maker is this process. If that cannot be done (no memory for the list
+/// of pages), imaged's is used, as before.
+fn mine(image: Handle) -> Handle {
+    let pages = taaj::memory_size(image).map(|bytes| bytes / taaj::page_size());
+    match pages.and_then(|pages| taaj::memory_compose(&[(image, 0, pages)])) {
+        Ok(composed) => {
+            let _ = taaj::close(image);
+            composed
+        }
+        Err(_) => image,
+    }
+}
+
 /// K212 step 2: a start's steps timed, when TAAJ_SPAWN_TIMES=1 is in
 /// the new program's environment - the search, the size, the memory
 /// object, the read, the seal, and init's answer (whose own steps init
@@ -1252,14 +1944,22 @@ impl Times {
     }
 }
 
+/// Where a command - a name with no '/' - is looked for, in order: the
+/// directories in PATH, split at ':' (an empty one is the current
+/// directory), or, with no PATH, the shell's own list: the root, /bin,
+/// then /system/bin (`lineedit::complete::COMMAND_DIRECTORIES`, J99,
+/// j99-system-2). Commands have always been files in the root here; /bin
+/// is where a Unix program expects them; /system/bin holds the programs
+/// of the packages in use, last, so that a package adds commands but
+/// never takes one the system has. One list for the shell and C: until
+/// j99-system-2 libc stopped at /bin, and a C program could not start a
+/// package's program the shell started by the same name.
 fn search_path() -> Vec<String> {
     // SAFETY: a string ending in a zero; getenv's answer is null or one.
     let path = unsafe { getenv(c"PATH".as_ptr()).as_ref() };
-    match path {
-        // SAFETY: getenv's answer, a string.
-        Some(path) => unsafe { CStr::from_ptr(path) }.to_string_lossy().split(':').map(String::from).collect(),
-        None => alloc::vec![String::from("/"), String::from("/bin")],
-    }
+    // SAFETY: getenv's answer, a string.
+    let path = path.map(|path| unsafe { CStr::from_ptr(path) }.to_string_lossy());
+    crate::command::search_path(path.as_deref(), &lineedit::complete::COMMAND_DIRECTORIES)
 }
 
 /// Where a command - a name with no '/' - would be started from, as
@@ -1267,21 +1967,51 @@ fn search_path() -> Vec<String> {
 /// that name, from the root. For the shell's `command -v`, `type` and
 /// `hash` (J122). None if none does.
 pub(crate) fn find_command(name: &str) -> Option<String> {
-    if name.is_empty() || name.contains('/') {
+    if !crate::command::searched(name) {
         return None;
     }
     let directories = search_path();
     with(|state| {
         let files: &taaj::files::Files = state.files()?;
-        directories
-            .iter()
-            .map(|directory| match directory.as_str() {
-                "" => files.resolve(name),
-                directory => files.resolve(&alloc::format!("{}/{name}", directory.trim_end_matches('/'))),
-            })
-            .find(|file| matches!(files.stat(&alloc::format!("/{file}")), Ok((taaj::files::Kind::File, _))))
-            .map(|file| alloc::format!("/{file}"))
+        let candidates: Vec<String> = crate::command::candidates(name, &directories).iter().map(|candidate| files.resolve(candidate)).collect();
+        let at = crate::command::first_file(&candidates, |file| matches!(files.stat(&alloc::format!("/{file}")), Ok((taaj::files::Kind::File, _))))?;
+        Some(alloc::format!("/{}", candidates[at]))
     })
+}
+
+/// The registry handed to a program this one starts (k261-cargo-2), from
+/// this program's names, `listed` (asked at this start): a copy of this
+/// program's own if none is withheld (`imaged::withheld`, a carried name
+/// or build-code); else a namespace of the child's own with every name
+/// but those (`imaged::handed_on`) - /bin/rustc's too, whose build-code
+/// init hands it itself. Ok(None): it gets no names (none kept, or the
+/// copy could not be made, as before). A namespace that cannot be made
+/// refuses the start (EPERM): never the copy instead.
+fn child_registry(services: &taaj::services::Services, name: &str, listed: &[String]) -> Result<Option<Handle>, c_int> {
+    use taaj::rights::{DUPLICATE, SEND, TRANSFER};
+    let handing = crate::imaged::handing(listed);
+    crate::imaged::registry_for(
+        handing,
+        || taaj::duplicate(services.handle(), SEND | DUPLICATE | TRANSFER).ok(),
+        || {
+            let kept: Vec<(&str, &str)> = listed.iter().filter_map(|listed| crate::imaged::handed_on(listed)).collect();
+            services.narrow(&registry_label(name), &kept).map_err(|_| EPERM)
+        },
+    )
+}
+
+/// A namespace's label for the registry's log, from the program's name,
+/// as the shell makes one: the last part of a path, each character a
+/// name may not have (registry::protocol::valid_name) as '-' - a label
+/// the registry refuses would refuse the start.
+fn registry_label(name: &str) -> String {
+    let last = name.rsplit('/').next().unwrap_or(name);
+    let label: String = last
+        .chars()
+        .take(32) // registry::protocol::NAME_MAX
+        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' { c } else { '-' })
+        .collect();
+    if label.is_empty() { String::from("program") } else { label }
 }
 
 /// A registry for a program in a tree of its own: this program's names,
@@ -1293,11 +2023,58 @@ pub(crate) fn find_command(name: &str) -> Option<String> {
 /// nothing is left.
 fn sandbox_registry(services: &taaj::services::Services, name: &str) -> Result<Option<Handle>, c_int> {
     let names = services.list().map_err(|_| EPERM)?;
-    let kept: Vec<(&str, &str)> = names.iter().map(String::as_str).filter(|name| !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages")).map(|name| (name, name)).collect();
+    // Nor a carried name (k261-cargo-1), nor build-code (k261-cargo-2):
+    // a box is never handed one.
+    let kept: Vec<(&str, &str)> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages") && !crate::imaged::withheld(name))
+        .map(|name| (name, name))
+        .collect();
     if kept.is_empty() {
         return Ok(None);
     }
-    services.narrow(name, &kept).map(Some).map_err(|_| EPERM)
+    services.narrow(&registry_label(name), &kept).map(Some).map_err(|_| EPERM)
+}
+
+/// A registry for a package's program (J99, j99-system-2): of `uses` -
+/// its package's names, as `taaj::signed::package` checked them - those
+/// this program has (`command::granted`); in a tree of its own
+/// (`confined`), not the file services, as `sandbox_registry`. None if
+/// nothing is left: no names, no channel - an unsigned one's (`uses`
+/// empty) included.
+///
+/// `listed`: this program's names as `start` asked them of the registry
+/// for this very start (k261-cargo-2: never an earlier start's) - used
+/// as they are rather than asked again (spawn-fast-1: one round trip to
+/// the registry less a start). In a tree of its own `start` asks none,
+/// and they are asked here.
+fn package_registry(services: &taaj::services::Services, name: &str, uses: &[(&'static str, &'static str)], confined: bool, listed: &[String]) -> Result<Option<Handle>, c_int> {
+    if uses.is_empty() {
+        return Ok(None);
+    }
+    let asked;
+    let listed = if confined {
+        asked = services.list().map_err(|_| EPERM)?;
+        &asked[..]
+    } else {
+        listed
+    };
+    // Never a withheld name (k261-cargo-2: a carried name, build-code),
+    // whatever a package's manifest says it uses - as `child_registry`
+    // and `sandbox_registry` hand none (stack-night-2: j99-system-2's
+    // package programs met k261-cargo-2 here).
+    let has: Vec<&str> = listed
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !confined || !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages"))
+        .filter(|name| crate::imaged::handed_on(name).is_some())
+        .collect();
+    let given = crate::command::granted(uses, &has);
+    if given.is_empty() {
+        return Ok(None);
+    }
+    services.narrow(name, &given).map(Some).map_err(|_| EPERM)
 }
 
 /// The request to init, with the image and the handles handed down
@@ -1319,18 +2096,44 @@ fn process_name(name: &str) -> &str {
     &last[..end]
 }
 
+/// Takes every message waiting at `end`, without waiting for any, and
+/// closes the handles they carry (libc-drain-1): what `ask_init` does
+/// before it closes an answer channel it did not read. Stops at the
+/// first receive that fails - the peer gone with nothing left, or no
+/// room in this program's table for a message's handles.
+fn drain(end: Handle) {
+    let mut bytes = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    while let Ok(Some(_)) = taaj::poll(&[end]) {
+        match taaj::receive(end, &mut bytes, &mut handles) {
+            Ok((_, count)) => {
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 fn ask_init(
     file: &str,
     directory: &str,
     image: Handle,
+    file_size: u64,
     name: &str,
     arguments: &[String],
     standard: Standard,
     environment: &[u8],
     root: Option<&taaj::files::File>,
+    grants: Option<&[(&'static str, &'static str)]>,
     exec: bool,
+    stopped: bool,
+    group: Option<Handle>,
+    listed: &[String],
+    carry: bool,
 ) -> Result<Handle, c_int> {
-    use abi::startup::{SCREEN, SERVICES, STDERR, STDIN, STDOUT};
+    use abi::startup::{ERROR_ELSEWHERE, KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
     let mut given = alloc::vec![image];
     let close_given = |given: &[Handle]| {
         for &handle in given {
@@ -1342,28 +2145,48 @@ fn ask_init(
         standard.close();
         return Err(EPERM);
     };
-    let Ok(init) = services.lookup("init") else {
+    // Kept from this process's first start, or looked up now, and kept:
+    // the registry asked once, not at every start (spawn-10,
+    // `taaj::start::kept` - shared with Rust's `taaj::start`).
+    let Some(init) = taaj::start::kept(taaj::start::Kept::Init) else {
         close_given(&given);
         standard.close();
         return Err(EPERM); // not given the right to start programs
     };
-    // A copy to hand down, which the new program may hand down again.
-    use taaj::rights::{DUPLICATE, SEND, TRANSFER};
-    let registry = match root {
-        None => taaj::duplicate(services.handle(), SEND | DUPLICATE | TRANSFER).ok(),
-        // In a tree of its own: every name this program has, but the
-        // files. None at all if those were all.
-        Some(_) => match sandbox_registry(&services, name) {
+    // A copy to hand down, which the new program may hand down again -
+    // or, from a program holding a withheld name, a namespace of the
+    // child's own (k261-cargo-1, k261-cargo-2).
+    let registry = match (root, grants) {
+        (None, None) => match child_registry(&services, name, listed) {
             Ok(registry) => registry,
             Err(code) => {
                 close_given(&given);
                 standard.close();
-                let _ = taaj::close(init);
+                return Err(code);
+            }
+        },
+        // In a tree of its own: every name this program has, but the
+        // files. None at all if those were all.
+        (Some(_), None) => match sandbox_registry(&services, name) {
+            Ok(registry) => registry,
+            Err(code) => {
+                close_given(&given);
+                standard.close();
+                return Err(code);
+            }
+        },
+        // A package's program (j99-system-2): its package's names that
+        // this program has - in a tree of its own, but the files.
+        (root, Some(uses)) => match package_registry(&services, name, uses, root.is_some(), listed) {
+            Ok(registry) => registry,
+            Err(code) => {
+                close_given(&given);
+                standard.close();
                 return Err(code);
             }
         },
     };
-    let Standard { input, output, error, screen, rest } = standard;
+    let Standard { input, output, error, screen, error_elsewhere, keyboard, rest } = standard;
     let mut flags = 0u16;
     // In the order of their bits: stdout, services, stdin, stderr.
     for (handle, flag) in [(output, STDOUT), (registry, SERVICES), (input, STDIN), (error, STDERR)] {
@@ -1375,12 +2198,27 @@ fn ask_init(
     if output.is_some() && screen {
         flags |= SCREEN as u16;
     }
+    if error.is_some() && error_elsewhere {
+        flags |= ERROR_ELSEWHERE as u16;
+    }
+    // The keyboard (an exec's, J57): the new program is told its input
+    // is a person typing, so that it asks for each line (stream::WANT)
+    // as this one did - init then gives it the right to (RECEIVE | SEND).
+    if input.is_some() && keyboard {
+        flags |= KEYBOARD as u16;
+    }
     // This program's mounts, each directory's channel shared: the child
     // sees the same names (J62). A mount whose channel can't be copied
     // is left out.
     let mounts = match root {
         // Its tree: the one directory, at "/".
         Some(root) => root.share().ok().map(|handle| (String::from("/"), handle)).into_iter().collect(),
+        // A package's program (j99-system-2): none of this program's. A
+        // mount is a directory's channel, a right of its own: handed
+        // down, /tmp or /mnt would reach a program its names do not give
+        // them to. It mounts what its own names give (`taaj::with_mounts`
+        // at its start), as one the shell starts does.
+        None if grants.is_some() => Vec::new(),
         None => with(|state| state.files().cloned())
             .map(|files| {
                 files
@@ -1391,13 +2229,12 @@ fn ask_init(
             })
             .unwrap_or_default(),
     };
-    // Then the descriptors from 3 on, and the mounts, if there are any:
-    // one channel.
-    let descriptors = match descriptors_channel(rest, mounts) {
+    // Then the descriptors from 3 on, the mounts and the umask (J122;
+    // only one not 022), if there are any: one channel.
+    let descriptors = match descriptors_channel(rest, mounts, crate::mask::handed_down(crate::status::mask_now())) {
         Ok(descriptors) => descriptors,
         Err(code) => {
             close_given(&given);
-            let _ = taaj::close(init);
             return Err(code);
         }
     };
@@ -1416,14 +2253,27 @@ fn ask_init(
     // the last it passes on. Sent, it is the child's (the send moves it);
     // not sent, `close_given` closes it with the rest. Without one - no
     // group could be made - init puts the program among the sessions.
-    if let Ok(group) = taaj::sched_group_create(None) {
+    //
+    // Or the group the caller names (posix_spawn's SETPGROUP, k45-tty-1):
+    // a copy of it, without KILL - the caller keeps its own, the one it
+    // signals the group by (killpg).
+    let group = match group {
+        Some(group) => match taaj::duplicate(group, abi::rights::DUPLICATE | abi::rights::TRANSFER) {
+            Ok(copy) => Some(copy),
+            Err(_) => {
+                close_given(&given);
+                return Err(EAGAIN);
+            }
+        },
+        None => (!exec).then(|| taaj::sched_group_create(None).ok()).flatten(),
+    };
+    if let Some(group) = group {
         given.push(group);
         flags |= abi::startup::GROUP as u16;
     }
     let mut encoded = [0u8; abi::MESSAGE_MAX as usize];
     let Some(length) = abi::arguments::encode(arguments.iter().map(String::as_str), &mut encoded) else {
         close_given(&given);
-        let _ = taaj::close(init);
         return Err(E2BIG);
     };
     // The environment, if there is one, travels with the arguments
@@ -1434,7 +2284,6 @@ fn ask_init(
     } else {
         let Some(size) = abi::init::pack(&encoded[..length], environment, &mut packed) else {
             close_given(&given);
-            let _ = taaj::close(init);
             return Err(E2BIG);
         };
         (abi::init::IMAGE | abi::init::REPLY | abi::init::ENVIRONMENT | with_descriptors, &packed[..size])
@@ -1444,17 +2293,44 @@ fn ask_init(
     let kind = if taaj::may_log() { kind | abi::init::LOG } else { kind };
     // An exec's preparing (J57): see the ticket below.
     let kind = if exec { kind | abi::init::EXEC } else { kind };
+    // Stopped before its first instruction (abi::init::STOPPED, K262's,
+    // made for a debugger), for posix_spawn's scheduling attributes: the
+    // process handle comes back with DEBUG, `give_scheduling` sets its
+    // priority and lets it go. Never with EXEC (init refuses it: an exec
+    // is not started stopped) - no caller asks both.
+    let kind = if stopped && !exec { kind | abi::init::STOPPED } else { kind };
     // The name the process goes by (logs, listings): what it was started
     // by, at most abi::PROGRAM_NAME_MAX bytes, which the kernel holds to.
     // A longer one - a deep path: cargo runs its tests by theirs (K261) -
     // is its file's own name, cut there if need be. Which file it is goes
     // apart, in `file`.
     let name = process_name(name);
-    let request = abi::init::Run { kind, flags, name, directory, file: &whole, arguments };
+    // build-code asked for (k261-cargo-2; `carry`): on carried.build-code's
+    // channel, which this program holds - asked only then (the third
+    // review: on init's own channel init ignores it). The channel is
+    // looked up for this start and let go of after it; not found, the
+    // start is refused (EPERM), as every failure on this path.
+    let mut carried = match carry {
+        true => match services.lookup(crate::imaged::CARRIED_CODE) {
+            Ok(channel) => Some(channel),
+            Err(_) => {
+                close_given(&given);
+                return Err(EPERM);
+            }
+        },
+        false => None,
+    };
+    // Until the request is sent: the handles, and that channel too.
+    let give_up = |given: &[Handle], carried: Option<Handle>| {
+        close_given(given);
+        if let Some(channel) = carried {
+            let _ = taaj::close(channel);
+        }
+    };
+    let encode = |flags: u16, message: &mut [u8]| abi::init::Run { kind, flags, name, directory, file: &whole, arguments }.encode(message);
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
-    let Some(size) = request.encode(&mut message) else {
-        close_given(&given);
-        let _ = taaj::close(init);
+    let Some(mut size) = encode(if carry { flags | abi::init::CARRY_CODE } else { flags }, &mut message) else {
+        give_up(&given, carried);
         return Err(E2BIG);
     };
     // An exec's (J57, abi::init::EXEC): this process's ticket, last
@@ -1464,47 +2340,113 @@ fn ask_init(
         match taaj::exec_ticket() {
             Ok(ticket) => given.push(ticket),
             Err(_) => {
-                close_given(&given);
-                let _ = taaj::close(init);
+                give_up(&given, carried);
                 return Err(ENOMEM);
             }
         }
     }
-    let Ok((mine, theirs)) = taaj::channel_create() else {
-        close_given(&given);
-        let _ = taaj::close(init);
-        return Err(ENOMEM);
-    };
-    given.push(theirs);
-    // One call for the request and its answer (call-reply-1, K212): init
-    // is woken onto this CPU and the answer back, where a send and then
-    // a receive woke each across CPUs (spawn-7). The request goes on the
-    // channel every asker shares; the answer comes at `mine`, whose far
-    // end the request carries. (How much a start gains depends on init
-    // waiting soon after it answers: call-reply-1's journal.)
     let mut answer = [0u8; 128];
-    let mut process = [0u64; 1];
-    let reply = match taaj::call_reply(init, &message[..size], &given, mine, &mut answer, &mut process, None) {
-        Ok(reply) => Ok(reply),
-        Err(failed) if !failed.sent => {
-            let _ = taaj::close(init);
-            close_given(&given); // not sent: still ours
-            let _ = taaj::close(mine);
-            return Err(EIO);
+    // Room for every handle sent: a busy answer brings them all back.
+    let mut process = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let mut busy = 0;
+    let (reply, mine) = loop {
+        let Ok((mine, theirs)) = taaj::channel_create() else {
+            give_up(&given, carried);
+            return Err(ENOMEM);
+        };
+        given.push(theirs);
+        // One call for the request and its answer (call-reply-1, K212):
+        // init is woken onto this CPU and the answer back, where a send
+        // and then a receive woke each across CPUs (spawn-7). The request
+        // goes on the channel every asker shares; the answer comes at
+        // `mine`, whose far end the request carries. (How much a start
+        // gains depends on init waiting soon after it answers:
+        // call-reply-1's journal.)
+        let mut sent = taaj::call_reply(carried.unwrap_or(init), &message[..size], &given, mine, &mut answer, &mut process, None);
+        // init's end gone, the request not sent (spawn-10): the handle
+        // kept is an init's that has ended - an init started again has
+        // another. Looked up afresh, and asked once more; the handles are
+        // still ours. (carried.build-code's channel, just looked up, is
+        // not kept.)
+        if let (Err(taaj::CallReplyError { error: taaj::Error::PeerClosed, sent: false }), None) = (&sent, carried) {
+            if let Some(again) = taaj::start::kept_again(taaj::start::Kept::Init, init) {
+                sent = taaj::call_reply(again, &message[..size], &given, mine, &mut answer, &mut process, None);
+            }
         }
-        // Sent, the wait broken off (a signal's handler ran): the answer
-        // still comes to `mine` - waited for there, never asked twice.
-        Err(taaj::CallReplyError { error: taaj::Error::Interrupted, .. }) => taaj::receive(mine, &mut answer, &mut process),
-        Err(failed) => Err(failed.error),
+        let reply = match sent {
+            Ok(reply) => Ok(reply),
+            Err(failed) if !failed.sent => {
+                give_up(&given, carried); // not sent: still ours
+                let _ = taaj::close(mine);
+                return Err(EIO);
+            }
+            // Sent, the wait broken off (a signal's handler ran): the
+            // answer still comes to `mine` - waited for there, never asked
+            // twice.
+            Err(taaj::CallReplyError { error: taaj::Error::Interrupted, .. }) => taaj::receive(mine, &mut answer, &mut process),
+            Err(failed) => Err(failed.error),
+        };
+        // Busy (abi::init::BUSY, the third review): init could not check
+        // one more start for build-code now, and handed every handle but
+        // the reply's channel back, in order. Asked again a little later
+        // (`after_busy`: longer each time, drawn, some 2 to 3 s in all);
+        // then without build-code, on init's own channel, from the image
+        // imaged prepares (as any start) - said on standard error, never
+        // silently (the fourth review).
+        match reply {
+            Ok((n, count)) if carried.is_some() && &answer[..n] == abi::init::BUSY && count + 1 == given.len() => {
+                let _ = taaj::close(mine);
+                given.clear();
+                given.extend_from_slice(&process[..count]);
+                busy += 1;
+                match crate::imaged::after_busy(busy, taaj::monotonic_ns() ^ taaj::process_id()) {
+                    crate::imaged::AfterBusy::Again(ticks) => {
+                        taaj::sleep(ticks);
+                        continue;
+                    }
+                    crate::imaged::AfterBusy::Without(said) => {
+                        let line = alloc::format!("posix_spawn: {said}\n");
+                        // SAFETY: the line's bytes, for as long as the call.
+                        let _ = unsafe { crate::descriptors::write(2, line.as_ptr().cast(), line.len()) };
+                    }
+                }
+                if let Some(channel) = carried.take() {
+                    let _ = taaj::close(channel);
+                }
+                match prepared(file, given[0], file_size) {
+                    Ok(image) => given[0] = image,
+                    Err(code) => {
+                        close_given(&given);
+                        return Err(code);
+                    }
+                }
+                let Some(length) = encode(flags, &mut message) else {
+                    close_given(&given);
+                    return Err(E2BIG);
+                };
+                size = length;
+            }
+            reply => break (reply, mine),
+        }
     };
-    let _ = taaj::close(init);
+    if let Some(channel) = carried {
+        let _ = taaj::close(channel);
+    }
+    // No answer taken, the request sent: it may still be at `mine` (one
+    // too big for `answer`, no room for its handle; call-reply-1's
+    // BufferTooSmall keeps it there). Taken and its handle closed first
+    // (libc-drain-1): a process handle with DEBUG closed with the
+    // channel, unread, would leave a child started stopped stopped for
+    // ever - the kernel lets it go when a holder closes it, not when a
+    // message carrying it is dropped.
+    if reply.is_err() {
+        drain(mine);
+    }
     let _ = taaj::close(mine);
     match reply {
         Ok((2, 1)) if &answer[..2] == b"ok" => Ok(process[0]),
         Ok((n, count)) => {
-            if count > 0 {
-                let _ = taaj::close(process[0]);
-            }
+            close_given(&process[..count]);
             Err(if answer[..n].ends_with(b"is not a program") { ENOEXEC } else { EIO })
         }
         Err(_) => Err(EIO),
@@ -1515,8 +2457,8 @@ fn ask_init(
 /// whoever waits for it, its parent, sees the new program end. What the
 /// new program gets is what Unix's exec leaves: the arguments, the
 /// environment, the current directory, every descriptor not marked
-/// close-on-exec (standard input too), the signal mask and the ignored
-/// signals; caught signals are back to their default.
+/// close-on-exec (standard input too), the umask, the signal mask and
+/// the ignored signals; caught signals are back to their default.
 ///
 /// The order is abi::exec's: the descriptors handed down as copies
 /// (`standard_for`); init asked to prepare the next self with them and
@@ -1560,6 +2502,28 @@ extern "C" {
     fn __taaj_signal_kept() -> u64;
 }
 
+/// Whether descriptor 0 is this program's own standard input, still
+/// there for an exec (not closed, not moved, not marked close-on-exec),
+/// and that input is the keyboard. A program whose 0 is anything else -
+/// or that was never given the keyboard - hands no keyboard on: the
+/// right is the handle, and only one who holds it can copy it.
+fn keyboard_on_0() -> bool {
+    use crate::descriptors::Open;
+    taaj::input_is_keyboard() && with(|state| matches!(state.table.first(), Some(Some(Open::Input))) && !state.is_cloexec(0))
+}
+
+/// A copy of the keyboard's channel for an exec's next self: to read
+/// the lines (RECEIVE) and to ask for them (SEND, stream::WANT), and to
+/// be handed on again by it (DUPLICATE, TRANSFER) - init cuts it down to
+/// what it gave this program, never more (init.rs, `serve_request`).
+/// None if this program may not copy it. Bytes of a line this program
+/// has taken and not yet read (taaj::Input's) are not handed on: they
+/// are lost with this program, as a stdio buffer's are on Unix.
+fn keyboard_copy() -> Option<Handle> {
+    use taaj::rights::{DUPLICATE, RECEIVE, SEND, TRANSFER};
+    taaj::duplicate(taaj::stdin()?, RECEIVE | SEND | DUPLICATE | TRANSFER).ok()
+}
+
 /// One exec's steps (abi::exec::Steps), with the real calls.
 struct Exec<'a> {
     path: &'a str,
@@ -1573,11 +2537,44 @@ impl abi::exec::Steps for Exec<'_> {
     type Prepared = Handle;
 
     fn hand_down(&mut self) -> Result<Standard, c_int> {
-        // Standard input, as exec leaves it. If this program has none (0
-        // closed: EBADF), the new one has none either; nor if it is a
-        // keyboard, which cannot be handed on (EPERM: typed lines go to
-        // whoever asked for them) - the new program then starts with no
-        // input, as one started by posix_spawn does.
+        // The keyboard as standard input (J57's last part): handed on as
+        // Unix's exec leaves the terminal on descriptor 0. Here it is not
+        // shared - typed lines go to whoever asked for them - and an exec
+        // shares it with nobody: the copy goes to this process's next
+        // self, and the kernel closes this program's own at the swap. The
+        // shell's end stays where it was, on the same pid's job, so the
+        // new program asks the same shell for its lines.
+        if keyboard_on_0() {
+            let Some(copy) = keyboard_copy() else {
+                // Not this program's to hand on (an init that gives the
+                // keyboard without DUPLICATE and TRANSFER - j57-7's
+                // journal): the new program starts with no input, as one
+                // started by posix_spawn does - and the lines typed stay
+                // the shell's.
+                return standard_for(&[]);
+            };
+            return match standard_for(&[]) {
+                Ok(mut standard) => {
+                    standard.input = Some(copy);
+                    standard.keyboard = true;
+                    Ok(standard)
+                }
+                Err(code) => {
+                    let _ = taaj::close(copy);
+                    Err(code)
+                }
+            };
+        }
+        // Descriptor 0 marked close-on-exec: not handed on, whatever it
+        // is. (The dup2 below names it, and a dup2 clears the mark - as
+        // POSIX's does for posix_spawn's file action; so until j57-7 a
+        // close-on-exec standard input went to the next self anyway.)
+        if with(|state| state.is_cloexec(0)) {
+            return standard_for(&[]);
+        }
+        // Any other standard input, as exec leaves it: a pipe or a file.
+        // If this program has none (0 closed: EBADF), the new one has
+        // none either; nor if it cannot be handed on (EPERM).
         match standard_for(&[Action::Dup2 { from: 0, to: 0 }]) {
             Err(EBADF | EPERM) => standard_for(&[]),
             other => other,
@@ -1587,20 +2584,33 @@ impl abi::exec::Steps for Exec<'_> {
     fn prepare(&mut self, given: Standard) -> Result<Handle, c_int> {
         // `start` sends `given` with the request, or closes it.
         let name = self.words.first().map_or(self.path, String::as_str);
-        start(self.path, name, self.words.get(1..).unwrap_or(&[]), self.command, given, self.environment, None, &[], true)
+        start(self.path, name, self.words.get(1..).unwrap_or(&[]), self.command, given, self.environment, None, &[], true, None, None)
     }
 
     fn exec(&mut self, prepared: Handle) -> c_int {
+        // An asking for keys sent ahead (a raw mode timed by VMIN and
+        // VTIME, k45-tty-1's review) taken back: the next program asks
+        // when it reads. What came for it and was not read goes back to
+        // the shell for the next program (k45-tty-1's second review) -
+        // the keyboard is not a channel a forwarder could carry. Here,
+        // the next self prepared, the last step before the swap (the
+        // third review: an exec that fails sooner - ENOENT in a PATH
+        // search - leaves the input as it was).
+        crate::descriptors::input_give_back();
         // SAFETY: C functions of libc's (signal.c), taking nothing.
         let (blocked, kept) = unsafe { (__taaj_signal_blocked(), __taaj_signal_kept()) };
         // Returns only if refused; the prepared record is gone either way.
         // The kernel holds the mask from the swap, and the kept signals
         // with it (POSIX: blocked signals stay pending across an exec).
-        match taaj::process_exec(prepared, blocked, kept) {
+        let code = match taaj::process_exec(prepared, blocked, kept) {
             abi::Error::Interrupted => crate::errno::EINTR,
             abi::Error::OutOfMemory => ENOMEM,
             _ => EIO,
-        }
+        };
+        // Refused: the caller goes on reading, asking again (what it gave
+        // back comes to its next WANT).
+        crate::descriptors::input_exec_failed();
+        code
     }
 }
 
@@ -1625,8 +2635,9 @@ pub unsafe extern "C" fn execv(path: *const c_char, argv: *const *const c_char) 
     unsafe { exec(path, argv, core::ptr::null(), false) }
 }
 
-/// `execvp(file, argv)`: execv, a name with no '/' looked for in PATH
-/// (`search_path`).
+/// `execvp(file, argv)`: execv, a name with no '/' looked for in PATH,
+/// or with none in the root, /bin, then /system/bin (`search_path`); a
+/// package's program becomes what its package grants (`start`).
 ///
 /// # Safety
 /// As `exec`.
@@ -1703,32 +2714,80 @@ fn news_asked(options: c_int) -> u64 {
 /// asks for (abi::wait_events). With `no_hang`, None at once if none
 /// has ended and none has news asked for: with news, call 91 with
 /// NOHANG (k45-kernel-2), whose TimedOut is `wait_events_now`'s None.
-/// Err if the kernel refuses (no such process).
-fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(usize, Change)>, ()> {
-    if no_hang && news == 0 {
-        if matches!(taaj::object_wait_until(handles, 0), Ok(None)) {
-            return Ok(None);
+/// Err(ECHILD) if the kernel refuses (no such process), Err(EINTR) if a
+/// handler installed without SA_RESTART ran on this thread while it
+/// waited (eintr-1): the wait is made here, interruptible, and the
+/// look without waiting after it.
+fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(usize, Change)>, c_int> {
+    if no_hang {
+        return look_change(handles, news);
+    }
+    let unless = crate::interrupt::Unless::restartable();
+    // An end is READY; with news, JOB says an end or news not yet told.
+    let what = if news == 0 { abi::wait::READY } else { abi::wait::JOB };
+    let entries: Vec<[Handle; 2]> = handles.iter().map(|&handle| [handle, what]).collect();
+    let mut woken_for_nothing = false;
+    loop {
+        if let Some(found) = look_change(handles, news)? {
+            return Ok(Some(found));
         }
-        return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ());
+        // Woken with nothing asked for there - news `news` does not ask
+        // about (a continue, for WUNTRACED alone) keeps JOB ready - the
+        // next look is a tick later, not at once.
+        let waited = if woken_for_nothing {
+            unless.wait(&[], Some(taaj::monotonic_ns() + 1_000_000_000 / abi::TICKS_PER_SECOND))
+        } else {
+            unless.wait(&entries, None)
+        };
+        match waited {
+            Err(taaj::Error::Interrupted) => return Err(crate::errno::EINTR),
+            Ok(Some(_)) => woken_for_nothing = true,
+            Ok(None) => woken_for_nothing = false,
+            // More children than one wait takes (abi::WAIT_HANDLES_MAX),
+            // or a handle the wait refuses: the kernel's own wait, which
+            // restarts after every handler, as before.
+            Err(_) => return blocking_change(handles, news),
+        }
     }
+}
+
+/// `wait_change`'s wait as the kernel makes it: a handler does not end it.
+fn blocking_change(handles: &[Handle], news: u64) -> Result<Option<(usize, Change)>, c_int> {
     if news == 0 {
-        return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ());
+        return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ECHILD);
     }
-    let told = if no_hang { taaj::wait_events_now(handles, news) } else { taaj::wait_events(handles, news).map(Some) };
-    let Some((index, event)) = told.map_err(|_| ())? else {
-        return Ok(None);
-    };
-    let change = match event {
+    let (index, event) = taaj::wait_events(handles, news).map_err(|_| ECHILD)?;
+    Ok(Some((index, change_of(event))))
+}
+
+fn change_of(event: abi::wait_events::Event) -> Change {
+    match event {
         abi::wait_events::Event::Ended(code) => Change::Ended(code),
         abi::wait_events::Event::Stopped(signal) => Change::Stopped(signal as c_int),
         abi::wait_events::Event::Continued => Change::Continued,
+    }
+}
+
+/// `wait_change` with no wait: None if nothing asked for has happened.
+fn look_change(handles: &[Handle], news: u64) -> Result<Option<(usize, Change)>, c_int> {
+    if news == 0 {
+        if matches!(taaj::object_wait_until(handles, 0), Ok(None)) {
+            return Ok(None);
+        }
+        return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ECHILD);
+    }
+    let Some((index, event)) = taaj::wait_events_now(handles, news).map_err(|_| ECHILD)? else {
+        return Ok(None);
     };
-    Ok(Some((index, change)))
+    Ok(Some((index, change_of(event))))
 }
 
 /// `waitpid(process, status, options)`: waits for the child `process`
-/// to end (or any, for -1, 0 or any other number below 1 - there are no
-/// process groups), says how in `*status`, and returns its number. With
+/// to end (or any, for -1; for -N, one in process group N - k45-tty-1:
+/// a group posix_spawn's SETPGROUP made, or this program's own, which
+/// holds every child started in no other; for 0 this program's own),
+/// says how in
+/// `*status`, and returns its number. With
 /// WUNTRACED (2), a child stopped by a signal is reported too, and with
 /// WCONTINUED (8) one continued (K45); either stays a child, to be
 /// waited for again. With WNOHANG (1), 0 if none has ended and none
@@ -1739,27 +2798,62 @@ fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(u
 /// `status` must be null or valid for writing.
 #[no_mangle]
 pub unsafe extern "C" fn waitpid(process: c_int, status: *mut c_int, options: c_int) -> c_int {
-    let waiting: Vec<(c_int, Handle)> =
-        children(|list| list.iter().copied().filter(|&(id, _)| process < 1 || id == process).collect());
+    // SAFETY: the caller's promise, passed on.
+    unsafe { wait_used(process, status, options) }.0
+}
+
+/// waitpid, and the processor time the child used if it ended (else 0):
+/// wait4's usage.
+///
+/// # Safety
+/// As waitpid.
+unsafe fn wait_used(process: c_int, status: *mut c_int, options: c_int) -> (c_int, u64) {
+    // -pgid (k45-tty-1): the children in that group (`in_group`); 0 those
+    // in this program's own (the review); -1 any child, as before.
+    let listed: Vec<(c_int, Handle)> = children(|list| list.clone());
+    let waiting: Vec<(c_int, Handle)> = listed
+        .into_iter()
+        .filter(|&(id, _)| match process {
+            -1 => true,
+            0 => in_group(crate::system::getpgrp(), id),
+            group if group < -1 => group.checked_neg().is_some_and(|group| in_group(group, id)),
+            _ => id == process,
+        })
+        .collect();
     if waiting.is_empty() {
-        return crate::descriptors::fail(ECHILD);
+        return (crate::descriptors::fail(ECHILD), 0);
     }
     let handles: Vec<Handle> = waiting.iter().map(|&(_, handle)| handle).collect();
     let (index, change) = match wait_change(&handles, news_asked(options), options & WNOHANG != 0) {
         Ok(Some(found)) => found,
-        Ok(None) => return 0,
-        Err(()) => return crate::descriptors::fail(ECHILD),
+        Ok(None) => return (0, 0),
+        // eintr-1: wait_change says why (EINTR for a signal, ECHILD).
+        Err(code) => return (crate::descriptors::fail(code), 0),
     };
     let (id, handle) = waiting[index];
+    let mut used = 0;
     if let Change::Ended(_) = change {
         children(|list| list.retain(|&(other, _)| other != id));
-        let _ = taaj::close(handle);
+        used = reaped(handle);
+        forget_member(id);
     }
     if !status.is_null() {
         // SAFETY: the caller's promise.
         unsafe { status.write(change.status()) };
     }
-    id
+    (id, used)
+}
+
+/// A child waited for that has ended (J122): the processor time it used
+/// read from its handle - all of it, now it has ended - and counted to
+/// this program's children (`times`' tms_cutime, getrusage's
+/// RUSAGE_CHILDREN), then the handle let go. What it used; 0 where the
+/// kernel cannot say (one from before clock::PROCESS_CPU_OF).
+fn reaped(handle: Handle) -> u64 {
+    let used = taaj::process_cpu_ns_of(handle).unwrap_or(0);
+    crate::mask::child_used(used);
+    let _ = taaj::close(handle);
+    used
 }
 
 /// signal.h's siginfo_t, as waitid fills it.
@@ -1772,10 +2866,13 @@ pub struct SigInfo {
     si_addr: *mut u8,
     si_uid: u32,
     si_status: c_int,
+    /// sigqueue's value (sigqueue-1): none for a child's news.
+    si_value: usize,
 }
 
 const P_ALL: c_int = 0;
 const P_PID: c_int = 1;
+const P_PGID: c_int = 2;
 const WNOHANG: c_int = 1;
 /// waitpid's WUNTRACED, the same bit.
 const WSTOPPED: c_int = 2;
@@ -1788,7 +2885,8 @@ const CLD_STOPPED: c_int = 5;
 const CLD_CONTINUED: c_int = 6;
 
 /// `waitid(type, id, info, options)`: waitpid, saying more. `type` is
-/// P_ALL (any child) or P_PID (child `id`); `options` asks for at least
+/// P_ALL (any child), P_PID (child `id`) or P_PGID (a child in group
+/// `id`, 0 this program's own - k45-tty-1's review); `options` asks for at least
 /// one of WEXITED, WSTOPPED and WCONTINUED (K45), and may add WNOHANG
 /// (if nothing asked for has happened: 0, with `info->si_pid` 0) and
 /// WNOWAIT (report an end, but leave the child to be
@@ -1804,17 +2902,27 @@ const CLD_CONTINUED: c_int = 6;
 /// `info` must be valid for writing.
 #[no_mangle]
 pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, options: c_int) -> c_int {
-    if (kind != P_ALL && kind != P_PID) || options & (WEXITED | WSTOPPED | WCONTINUED) == 0 || info.is_null() {
+    if !matches!(kind, P_ALL | P_PID | P_PGID) || options & (WEXITED | WSTOPPED | WCONTINUED) == 0 || info.is_null() {
         return crate::descriptors::fail(EINVAL);
     }
-    let mut waiting: Vec<(c_int, Handle)> =
-        children(|list| list.iter().copied().filter(|&(child, _)| kind == P_ALL || child as u32 == id).collect());
+    // P_PGID (k45-tty-1's review): the children in group `id` - 0 this
+    // program's own - as waitpid(-id).
+    let group = if id == 0 { crate::system::getpgrp() } else { id as c_int };
+    let listed: Vec<(c_int, Handle)> = children(|list| list.clone());
+    let mut waiting: Vec<(c_int, Handle)> = listed
+        .into_iter()
+        .filter(|&(child, _)| match kind {
+            P_ALL => true,
+            P_PID => child as u32 == id,
+            _ => in_group(group, child),
+        })
+        .collect();
     if waiting.is_empty() {
         return crate::descriptors::fail(ECHILD);
     }
     // SAFETY: the caller's promise.
     let info = unsafe { &mut *info };
-    *info = SigInfo { si_signo: 0, si_errno: 0, si_code: 0, si_pid: 0, si_addr: core::ptr::null_mut(), si_uid: 0, si_status: 0 };
+    *info = SigInfo { si_signo: 0, si_errno: 0, si_code: 0, si_pid: 0, si_addr: core::ptr::null_mut(), si_uid: 0, si_status: 0, si_value: 0 };
     let ends = options & WEXITED != 0;
     let no_hang = options & WNOHANG != 0;
     let (child, handle, change) = loop {
@@ -1822,7 +2930,7 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
         let (index, change) = match wait_change(&handles, news_asked(options), no_hang) {
             Ok(Some(found)) => found,
             Ok(None) => return 0,
-            Err(()) => return crate::descriptors::fail(ECHILD),
+            Err(code) => return crate::descriptors::fail(code),
         };
         let (child, handle) = waiting[index];
         if let (Change::Ended(_), false) = (change, ends) {
@@ -1838,7 +2946,8 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
     if let Change::Ended(_) = change {
         if options & WNOWAIT == 0 {
             children(|list| list.retain(|&(other, _)| other != child));
-            let _ = taaj::close(handle);
+            reaped(handle);
+            forget_member(child);
         }
     }
     info.si_signo = abi::signal::SIGCHLD as c_int;
@@ -1857,20 +2966,44 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
 
 /// `__taaj_signal_child(id, signal)` (for signal.c's kill): `signal` to
 /// the child numbered `id` - 0 only asks whether there is one. 0, or an
-/// error number: EPERM if this program started no such child (it may
-/// be anyone's; TheTaaJ gives a program no way to reach a process it
-/// was not handed, and so no way to know).
+/// error number: ESRCH if this program has no such child - it never
+/// started one with that number, or it ended and was waited for. The
+/// numbers are this program's own (`adopt`), and TheTaaJ gives it no way
+/// to reach a process it was not handed: such a number is no process it
+/// could signal, which POSIX calls ESRCH. (It was EPERM, as if the
+/// process were there and someone else's; TheJat-WSL's review of
+/// sigqueue-1, finding 6.) The kernel's refusal: `send_errno`.
 #[no_mangle]
 pub extern "C" fn __taaj_signal_child(id: c_int, signal: c_int) -> c_int {
     let Some(handle) = children(|list| list.iter().find(|&&(other, _)| other == id).map(|&(_, handle)| handle)) else {
-        return EPERM;
+        return crate::errno::ESRCH;
     };
     if signal == 0 {
         return 0;
     }
     match taaj::signal_send(handle, signal as u64) {
         Ok(()) => 0,
-        Err(_) => crate::errno::EINVAL,
+        Err(error) => crate::signals::send_errno(error),
+    }
+}
+
+/// `__taaj_signal_queue_child(id, info)` (for signal.c's sigqueue,
+/// sigqueue-1): `info`'s signal to the child numbered `id`, with its
+/// code and value - the kernel says who sent it. 0, or an error number:
+/// ESRCH as `__taaj_signal_child`; EPERM for a code no program may send;
+/// EAGAIN for a real-time signal the child has too many of waiting.
+///
+/// # Safety
+/// `info` must point to an abi::signal::Info.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_signal_queue_child(id: c_int, info: *const abi::signal::Info) -> c_int {
+    let Some(handle) = children(|list| list.iter().find(|&&(other, _)| other == id).map(|&(_, handle)| handle)) else {
+        return crate::errno::ESRCH;
+    };
+    // SAFETY: the caller's promise.
+    match taaj::signal_queue(handle, unsafe { &*info }) {
+        Ok(()) => 0,
+        Err(error) => crate::signals::send_errno(error),
     }
 }
 
@@ -1895,19 +3028,20 @@ pub unsafe extern "C" fn wait3(status: *mut c_int, options: c_int, usage: *mut u
 }
 
 /// `wait4(process, status, options, usage)`: waitpid that also says how
-/// much the child used. TheTaaJ does not count that, so `*usage` is all
-/// zeros.
+/// much the child used: its processor time as ru_utime (J122) if it
+/// ended - getrusage's way, every other field 0 - all zeros for a stop
+/// or a continue.
 ///
 /// # Safety
 /// As waitpid; `usage` null or valid for writing a struct rusage.
 #[no_mangle]
 pub unsafe extern "C" fn wait4(process: c_int, status: *mut c_int, options: c_int, usage: *mut u8) -> c_int {
     // SAFETY: the caller's promise.
-    let id = unsafe { waitpid(process, status, options) };
+    let (id, used) = unsafe { wait_used(process, status, options) };
     if id > 0 && !usage.is_null() {
         // SAFETY: the caller's promise: room for a struct rusage
         // (libc/include/sys/resource.h: two timevals and 14 longs).
-        unsafe { usage.write_bytes(0, 2 * 16 + 14 * 8) };
+        unsafe { usage.cast::<crate::system::Rusage>().write_unaligned(crate::system::Rusage::of(used)) };
     }
     id
 }
@@ -1927,13 +3061,14 @@ fn complain(text: &str) {
 /// backslashes work), pipes (`a | b`) and redirections (`<`, `>`,
 /// `>>`, `2>`, `2>&1`, `>&2`) - is started from here (words.rs,
 /// `pipeline_of`), each command's first word as posix_spawnp starts a
-/// name: a bare name is the file of that name in the root. That is
+/// name: a bare name is looked for in the root, /bin, then /system/bin
+/// (`search_path`). That is
 /// what sh would do with it, without starting sh. A pipeline's status
 /// is its last command's, as in sh.
 ///
 /// A command that needs more of a shell - `;`, `&&`, `$`, a wildcard,
 /// `VAR=x cmd` - is run by `sh -c command` (sh found as a program is,
-/// in / or /bin), as POSIX says system runs every command. If there is
+/// `find_command`), as POSIX says system runs every command. If there is
 /// no sh, it is not run: -1, with ENOSYS,
 /// and a line on standard error saying why. A program that cannot be
 /// started gives status 127, as sh's "not found" does, with a line
@@ -2030,9 +3165,9 @@ fn pipeline(command: &str, input: Option<c_int>, output: Option<c_int>) -> Resul
                     .redirections
                     .iter()
                     .map(|redirection| match redirection {
-                        Redirection::In { fd, path } => Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: INPUT_FLAGS },
+                        Redirection::In { fd, path } => Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: INPUT_FLAGS, mode: 0o666 },
                         Redirection::Out { fd, path, append } => {
-                            Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: output_flags(*append) }
+                            Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: output_flags(*append), mode: 0o666 }
                         }
                         Redirection::Copy { fd, to } => Action::Dup2 { from: *to as c_int, to: *fd as c_int },
                     })
@@ -2043,11 +3178,10 @@ fn pipeline(command: &str, input: Option<c_int>, output: Option<c_int>) -> Resul
             .collect(),
         Err(why) => {
             // sh is started by name, found as any program is - in the
-            // root, then /bin (`search_path`) - so it is looked for in
-            // both (cmake-3: a disk with /bin/sh alone was refused).
-            let there = with(|state| {
-                state.files().is_some_and(|files| ["/sh", "/bin/sh"].iter().any(|name| files.size(name).is_ok_and(|size| size > 0)))
-            });
+            // root, /bin, then /system/bin (`search_path`) - so it is
+            // looked for the same way (cmake-3: a disk with /bin/sh alone
+            // was refused; j99-system-2: one list, not a copy of it).
+            let there = find_command("sh").is_some();
             if !there {
                 close_fd(input);
                 close_fd(output);
@@ -2058,7 +3192,7 @@ fn pipeline(command: &str, input: Option<c_int>, output: Option<c_int>) -> Resul
                     Unshelled::Malformed => String::from("a pipe or a redirection has nothing on one side"),
                     Unshelled::Builtin(name) => alloc::format!("{name} is a shell's"),
                 };
-                complain(&alloc::format!("system: cannot run \"{command}\": {why}, and there is no /sh or /bin/sh\n"));
+                complain(&alloc::format!("system: cannot run \"{command}\": {why}, and there is no sh\n"));
                 return Err(Failed::Refused(ENOSYS));
             }
             let words = ["sh", "-c", command].map(String::from).to_vec();
@@ -2075,6 +3209,12 @@ pub(crate) fn start_jobs(jobs: &[Job], input: Option<c_int>, mut output: Option<
     let mut reading = input;
     let mut failed = None;
     for (n, job) in jobs.iter().enumerate() {
+        // No number left for a child (k45-tty-1's second review).
+        if let Err(code) = ids_left() {
+            complain(&alloc::format!("{who}: {}: {}\n", job.words[0], describe(code)));
+            failed = Some(Failed::NotStarted(code));
+            break;
+        }
         let mut actions = Vec::new();
         if let Some(from) = reading {
             actions.push(Action::Dup2 { from, to: 0 });
@@ -2104,7 +3244,10 @@ pub(crate) fn start_jobs(jobs: &[Job], input: Option<c_int>, mut output: Option<
                 complain(&alloc::format!("{who}: {name}: a redirection's file cannot be opened: {}\n", describe(code)));
             })
             .and_then(|standard| {
-                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None, &[], false).inspect_err(|&code| {
+                // The caller's policy and priority, inherited (k45-k253-1),
+                // as posix_spawn's with no attributes.
+                let level = crate::sched::spawn_level(false, false, 0, 0).unwrap_or(None);
+                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None, &[], false, level, None).inspect_err(|&code| {
                     // system says nothing of EPERM: its -1 says it.
                     if code != EPERM || who != "system" {
                         complain(&alloc::format!("{who}: {name}: {}\n", describe(code)));
@@ -2117,7 +3260,7 @@ pub(crate) fn start_jobs(jobs: &[Job], input: Option<c_int>, mut output: Option<
         close_fd(writing);
         reading = next;
         match started {
-            Ok(process) => ids.push(adopt(process)),
+            Ok(process) => ids.push(adopt(process, None)),
             Err(EPERM) => {
                 failed = Some(Failed::Refused(EPERM));
                 break;

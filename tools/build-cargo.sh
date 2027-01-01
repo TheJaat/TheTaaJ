@@ -40,7 +40,7 @@ RELEASE=$ROOT/host-tools/rustc-1.100.0
 STAGE1=$RELEASE/build/x86_64-unknown-linux-gnu/stage1
 TARGET=$ARCH-unknown-taaj
 LLVM=$ROOT/host-tools/llvm-23.1.5/bin
-CRATES="tempfile-3.27.0 gix-index-0.53.0 getrandom-0.3.4 getrandom-0.2.17 filetime-0.2.29 curl-sys-0.4.90+curl-8.21.0 socket2-0.6.4 gix-prompt-0.15.1 jobserver-0.1.34"
+CRATES="tempfile-3.27.0 gix-index-0.53.0 getrandom-0.3.4 getrandom-0.2.17 filetime-0.2.29 curl-sys-0.4.90+curl-8.21.0 socket2-0.6.4 gix-prompt-0.15.1 jobserver-0.1.34 git2-curl-0.22.0"
 
 # std for TARGET as build-rustc.sh keeps it (not x.py's stage 1 sysroot,
 # which loses one target's std when another is built), given to the
@@ -57,7 +57,7 @@ mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 
 # 1. The tree: cargo, the crates the patch changes, the libc crate.
-stamp=$(cat "$ROOT/ports/cargo/cargo-taaj.patch" "$0" "$ROOT/ports/rust/libc-taaj.manifest" \
+stamp=$(cat "$ROOT/ports/cargo/cargo-taaj.patch" "$ROOT/ports/cargo/curl-taaj-tls.c" "$0" "$ROOT/ports/rust/libc-taaj.manifest" \
     "$ROOT/ports/rust/libc-taaj.patch" "$ROOT/ports/rustc/libc-rustc.patch" | sha256sum | cut -d' ' -f1)
 if [ ! -f "$OUT/.taaj-stamp" ] || [ "$(cat "$OUT/.taaj-stamp")" != "$stamp" ]; then
     echo "build-cargo: making the tree in $OUT..."
@@ -69,6 +69,9 @@ if [ ! -f "$OUT/.taaj-stamp" ] || [ "$(cat "$OUT/.taaj-stamp")" != "$stamp" ]; t
         rm -f "$OUT/patched/$crate/.cargo-checksum.json"
     done
     patch -p1 -s -d "$OUT" < "$ROOT/ports/cargo/cargo-taaj.patch"
+    # curl's TLS on TheTaaJ (k261-tls-1): the C library's taaj/tls.h
+    # behind curl's vtls, compiled by the patched build script.
+    cp "$ROOT/ports/cargo/curl-taaj-tls.c" "$OUT/patched/curl-sys-0.4.90+curl-8.21.0/curl/lib/vtls/taaj.c"
     cp -a "$RELEASE/vendor/libc-0.2.189" "$OUT/taaj-libc"
     rm -f "$OUT/taaj-libc/.cargo-checksum.json"
     patch -p1 -s -d "$OUT/taaj-libc" < "$ROOT/ports/rust/libc-taaj.patch"
@@ -98,6 +101,21 @@ BUILT=$OUT/target/$TARGET/release/cargo
 if [ -f "$BUILT" ] && [ "$LIBC" -nt "$BUILT" ]; then
     find "$OUT/target/$TARGET/release" -samefile "$BUILT" -delete
 fi
+# Nor does cargo track the std it is given (--sysroot): a std built again
+# (tools/build-rustc.sh, which x.py's steps make build it again - in
+# full-1220's night run rustc64-test did, at 22:05, mid-test64) left
+# every crate built for TARGET against the old one, and rustc refused
+# them ("found possibly newer version of crate `std`", E0460). So the
+# std's files, by name, size and time, are written down; when they
+# change, what was built for TARGET goes - and when none was written down
+# (a tree built before this), as that std is not known. The host's build
+# scripts, built with the host's std, stay.
+std_stamp=$(ls -l --time-style=+%s "$STD_SYSROOT/lib/rustlib/$TARGET/lib" | sha256sum | cut -d' ' -f1)
+if [ -d "$OUT/target/$TARGET" ] && [ "$(cat "$OUT/.std-stamp" 2>/dev/null)" != "$std_stamp" ] && [ -n "$TARGET" ]; then
+    echo "build-cargo: std for $TARGET was built again: its crates too"
+    rm -rf "$OUT/target/$TARGET"
+fi
+echo "$std_stamp" > "$OUT/.std-stamp"
 # The release's vendored crates, and nothing from the network.
 cat > "$OUT/home/config.toml" <<EOF
 [source.crates-io]
@@ -108,8 +126,9 @@ directory = "$RELEASE/vendor"
 offline = true
 EOF
 
-# 3. cargo, for TheTaaJ: no TLS, SSH or HTTP/2 there (the patch), and gix
-#    without an HTTP transport (http-transport-none).
+# 3. cargo, for TheTaaJ: curl's TLS TheTaaJ's own (k261-tls-1), no SSH or
+#    HTTP/2 there (the patch), and gix without an HTTP transport
+#    (http-transport-none).
 echo "  CARGO   cargo 1.100.0 ($TARGET)"
 (
     cd "$OUT/src"

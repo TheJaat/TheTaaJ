@@ -1,0 +1,28 @@
+{
+  "abi": "abi64",
+  "arch": "mips64",
+  "cpu": "mips64r2",
+  "crt-objects-fallback": "false",
+  "data-layout": "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
+  "features": "+mips64r2,+xgot",
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "llvm-abiname": "n64",
+  "llvm-args": [
+    "-mno-check-zero-division"
+  ],
+  "llvm-target": "mips64el-unknown-none-elf",
+  "max-atomic-width": 64,
+  "metadata": {
+    "description": "TheTaaJ user programs and libc on MIPS64 little-endian (K173): mips64el-unknown-linux-gnuabi64's spec with no OS, the n64 ABI, MIPS64 release 2, hard float",
+    "host_tools": false,
+    "std": false,
+    "tier": 3
+  },
+  "panic-strategy": "abort",
+  "plt-by-default": false,
+  "position-independent-executables": true,
+  "relro-level": "full",
+  "static-position-independent-executables": true,
+  "target-pointer-width": 64
+}

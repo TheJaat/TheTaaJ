@@ -41,6 +41,8 @@ const EXISTING: u8 = 7;
 const SIZED: u8 = 8;
 const SHORTCUT: u8 = 9;
 const MOTION: u8 = 10;
+const MENU_ENTRIES: u8 = 11;
+const TRANSIENT: u8 = 12;
 
 const HELLO: u8 = 1;
 const PLACE: u8 = 2;
@@ -58,6 +60,7 @@ const KEY_MODE: u8 = 13;
 const DESK: u8 = 14;
 const SEND_TO_DESK: u8 = 15;
 const HOVER: u8 = 16;
+const TASK_LIST: u8 = 17;
 
 /// From the window server to the window manager.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,6 +100,15 @@ pub enum Report {
     /// content, or no longer (`Window::motion`) - told to a new manager
     /// after the window's `Existing`.
     Motion { id: Id, on: bool },
+    /// The panel's menu has this many entries now (K275, k275-menu-1):
+    /// the display reads them from /system as the menu opens, and a
+    /// package put in use since adds one. Only the count changes - the
+    /// windows stay as they are, which a `Reset` would throw away.
+    MenuEntries { count: u8 },
+    /// A window is a dialog of another (K233, k233-popup-1): kept just
+    /// above it, put away and carried to other desks with it - told after
+    /// its `Opened`, and to a new manager after the `Existing` of both.
+    Transient { id: Id, parent: Id },
 }
 
 /// The keys the server keeps for the system (K127), and what they ask.
@@ -116,8 +128,13 @@ pub enum Shortcut {
     /// The menu's entry `n` chosen (a digit, 1 for the first, while it is
     /// open).
     Choose(u8),
-    /// The menu closed (Escape, while it is open).
+    /// The menu closed, or the list behind "+N" (Escape, or any key
+    /// not the list's, while it is open).
     Dismiss,
+    /// The window chosen in the list behind "+N" (Enter on its row,
+    /// many-windows-2): by its number, not its row, so that a list that
+    /// changed meanwhile picks nothing wrong.
+    Pick(Id),
     /// The window with the focus moved by keys (Alt+F7), or resized
     /// (Alt+F8): the arrows then move it or change its size, a step at a
     /// time; Enter ends it there, Escape puts it back as it was.
@@ -198,6 +215,9 @@ pub enum Decision {
     /// move (`Window::motion`), in its content's coordinates: apart from
     /// `Deliver`, so that the server sends only a frame's last.
     Hover { id: Id, x: i32, y: i32 },
+    /// The list of the windows with no task bar button opens, or closes
+    /// (many-windows-2): "+N" pressed, a row chosen, a press elsewhere.
+    TaskList { open: bool },
 }
 
 /// The window manager's mind: its `Desktop`, and what each report from
@@ -233,6 +253,24 @@ impl Manager {
             // The program's to do (it panics); nothing to decide.
             Report::Crash => {}
             Report::Motion { id, on } => self.desktop.set_motion(id, on),
+            Report::Transient { id, parent } => {
+                // Just opened, on top: its parent comes up under it, as on
+                // the server's copy. Told to a new manager (after
+                // `Existing`) the family is together already and nothing
+                // moves.
+                let on_top = self.desktop.stack().last().is_some_and(|window| window.id == id);
+                if self.desktop.set_parent(id, parent) && on_top {
+                    self.desktop.bring_to_top(id);
+                }
+            }
+            // The rows a click or a digit can choose (K275). None left
+            // with the menu open: closed, as the server's copy then is.
+            Report::MenuEntries { count } => {
+                self.desktop.set_menu_entries(usize::from(count));
+                if count == 0 && self.desktop.set_menu(false).menu.is_some() {
+                    decisions.push(Decision::Menu { open: false });
+                }
+            }
             Report::Opened { id, width, height, closable, at } => {
                 // On top, with the focus - the server shows it so at once;
                 // where it goes is the manager's to say.
@@ -266,57 +304,70 @@ impl Manager {
             Report::Pointer { x, y, buttons } => {
                 let before = self.layout();
                 let response = self.desktop.pointer(x, y, buttons);
-                let after = self.layout();
-                // Put away, or brought back (K40): first, so that the
-                // raise and the focus below find it as it is now.
-                if let Some(id) = response.minimised {
-                    decisions.push(Decision::Minimise { id });
-                }
-                if let Some(id) = response.restored {
-                    decisions.push(Decision::Restore { id });
-                }
-                // Raised: the top is another window.
-                if let (Some(&(top, ..)), Some(&(was, ..))) = (after.last(), before.last()) {
-                    if top != was {
-                        decisions.push(Decision::Raise { id: top });
-                    }
-                }
-                // Moved: a frame somewhere else.
-                for &(id, x, y) in &after {
-                    if before.iter().any(|&(old, ox, oy)| old == id && (ox, oy) != (x, y)) {
-                        decisions.push(Decision::Place { id, x, y });
-                    }
-                }
-                if let Some((_, to)) = response.focus {
-                    decisions.push(Decision::Focus { id: to });
-                }
-                if let Some((id, x, y, buttons)) = response.deliver {
-                    decisions.push(Decision::Deliver { id, x, y, buttons });
-                }
-                if let Some((id, x, y)) = response.hover {
-                    decisions.push(Decision::Hover { id, x, y });
-                }
-                if let Some((id, x, y)) = response.moved {
-                    decisions.push(Decision::Moved { id, x, y });
-                }
-                if let Some(id) = response.close {
-                    decisions.push(Decision::Close { id });
-                }
-                if let Some((id, width, height)) = response.resize {
-                    decisions.push(Decision::Resize { id, width, height });
-                }
-                if let Some(id) = response.maximise {
-                    self.maximise(id, &mut decisions);
-                }
-                if let Some(open) = response.menu {
-                    decisions.push(Decision::Menu { open });
-                }
-                if let Some(entry) = response.launch {
-                    decisions.push(Decision::Launch { entry: entry as u8 });
-                }
+                self.follow(&before, response, &mut decisions);
             }
         }
         decisions
+    }
+
+    /// What a response of the manager's `Desktop` decides, `before` the
+    /// layout it changed: a press of the pointer, or a window chosen
+    /// from the list behind "+N" (many-windows-2).
+    fn follow(&mut self, before: &[(Id, i32, i32)], response: crate::desktop::Response, decisions: &mut Vec<Decision>) {
+        let after = self.layout();
+        // The list behind "+N" opened or closed (many-windows-2): first,
+        // so that the server draws what it covered as the window it
+        // chose comes forward.
+        if let Some(open) = response.task_list {
+            decisions.push(Decision::TaskList { open });
+        }
+        // Put away, or brought back (K40): first, so that the
+        // raise and the focus below find it as it is now.
+        if let Some(id) = response.minimised {
+            decisions.push(Decision::Minimise { id });
+        }
+        if let Some(id) = response.restored {
+            decisions.push(Decision::Restore { id });
+        }
+        // Raised: the top is another window.
+        if let (Some(&(top, ..)), Some(&(was, ..))) = (after.last(), before.last()) {
+            if top != was {
+                decisions.push(Decision::Raise { id: top });
+            }
+        }
+        // Moved: a frame somewhere else.
+        for &(id, x, y) in &after {
+            if before.iter().any(|&(old, ox, oy)| old == id && (ox, oy) != (x, y)) {
+                decisions.push(Decision::Place { id, x, y });
+            }
+        }
+        if let Some((_, to)) = response.focus {
+            decisions.push(Decision::Focus { id: to });
+        }
+        if let Some((id, x, y, buttons)) = response.deliver {
+            decisions.push(Decision::Deliver { id, x, y, buttons });
+        }
+        if let Some((id, x, y)) = response.hover {
+            decisions.push(Decision::Hover { id, x, y });
+        }
+        if let Some((id, x, y)) = response.moved {
+            decisions.push(Decision::Moved { id, x, y });
+        }
+        if let Some(id) = response.close {
+            decisions.push(Decision::Close { id });
+        }
+        if let Some((id, width, height)) = response.resize {
+            decisions.push(Decision::Resize { id, width, height });
+        }
+        if let Some(id) = response.maximise {
+            self.maximise(id, decisions);
+        }
+        if let Some(open) = response.menu {
+            decisions.push(Decision::Menu { open });
+        }
+        if let Some(entry) = response.launch {
+            decisions.push(Decision::Launch { entry: entry as u8 });
+        }
     }
 
     /// Maximised, or put back (K119): moved, and its program asked for
@@ -369,6 +420,10 @@ impl Manager {
                 }
             }
             Shortcut::Menu => {
+                // The list behind "+N" gives way to the menu (many-windows-2).
+                if self.desktop.set_task_list(false).task_list.is_some() {
+                    decisions.push(Decision::TaskList { open: false });
+                }
                 let open = !self.desktop.menu_open();
                 if let Some(open) = self.desktop.set_menu(open).menu {
                     decisions.push(Decision::Menu { open });
@@ -382,9 +437,33 @@ impl Manager {
                 }
             }
             Shortcut::Dismiss => {
-                if self.desktop.set_menu(false).menu.is_some() {
+                let menu = self.desktop.set_menu(false).menu.is_some();
+                if menu {
                     decisions.push(Decision::Menu { open: false });
                 }
+                // The list closed in the answer even when it is closed
+                // here already (many-windows-2's review): the server's
+                // copy may be open while this one is not - each closes
+                // its own when the windows change, and the server tells
+                // of a closed window after closing it - and then nothing
+                // here would ever close the server's. Harmless when both
+                // agree: the server changes nothing, and says nothing.
+                // Not for the menu's Escape: the server's list is closed
+                // whenever its menu is open (the menu closes the list).
+                if self.desktop.set_task_list(false).task_list.is_some() || !menu {
+                    decisions.push(Decision::TaskList { open: false });
+                }
+            }
+            Shortcut::Pick(id) => {
+                let before = self.layout();
+                let response = self.desktop.task_list_pick(id);
+                // As Dismiss: a Pick of a window this copy's list does not
+                // show (closed here, or changed) still closes the server's.
+                if response.task_list.is_none() {
+                    self.desktop.set_task_list(false);
+                    decisions.push(Decision::TaskList { open: false });
+                }
+                self.follow(&before, response, decisions);
             }
             Shortcut::KeyMove | Shortcut::KeyResize => {
                 let Some(window) = focus.and_then(|id| self.desktop.window(id)).filter(|w| !w.minimised).copied() else { return };
@@ -584,11 +663,19 @@ impl Report {
                     Shortcut::CarryToDesk(step) => (13, (step.signum() + 1) as u8),
                     Shortcut::Snap(snap) => (14, snap.index()),
                     Shortcut::Unsnap => (15, 0),
+                    // The window's number after (many-windows-2).
+                    Shortcut::Pick(_) => (16, 0),
                 };
-                writer.byte(SHORTCUT).byte(kind).byte(n)
+                let writer = writer.byte(SHORTCUT).byte(kind).byte(n);
+                match shortcut {
+                    Shortcut::Pick(id) => writer.u32(id),
+                    _ => writer,
+                }
             }
             Report::Crash => writer.byte(CRASH),
             Report::Motion { id, on } => writer.byte(MOTION).u32(id).byte(u8::from(on)),
+            Report::MenuEntries { count } => writer.byte(MENU_ENTRIES).byte(count),
+            Report::Transient { id, parent } => writer.byte(TRANSIENT).u32(id).u32(parent),
         };
         writer.length
     }
@@ -633,6 +720,7 @@ impl Report {
                     (13, n @ (0 | 2)) => Shortcut::CarryToDesk(n as i8 - 1),
                     (14, n) => Shortcut::Snap(crate::desktop::Snap::from_index(n)?),
                     (15, 0) => Shortcut::Unsnap,
+                    (16, 0) => Shortcut::Pick(reader.u32()?),
                     _ => return None,
                 })
             }
@@ -642,6 +730,8 @@ impl Report {
                 (id, 1) => Report::Motion { id, on: true },
                 _ => return None,
             },
+            MENU_ENTRIES => Report::MenuEntries { count: reader.byte()? },
+            TRANSIENT => Report::Transient { id: reader.u32()?, parent: reader.u32()? },
             _ => return None,
         };
         reader.end(report)
@@ -669,6 +759,7 @@ impl Decision {
             Decision::Desk { desk } => writer.byte(DESK).byte(desk),
             Decision::SendToDesk { id, desk } => writer.byte(SEND_TO_DESK).u32(id).byte(desk),
             Decision::Hover { id, x, y } => writer.byte(HOVER).u32(id).i32(x).i32(y),
+            Decision::TaskList { open } => writer.byte(TASK_LIST).byte(u8::from(open)),
         };
         writer.length
     }
@@ -700,6 +791,11 @@ impl Decision {
             DESK => Decision::Desk { desk: reader.byte()? },
             SEND_TO_DESK => Decision::SendToDesk { id: reader.u32()?, desk: reader.byte()? },
             HOVER => Decision::Hover { id: reader.u32()?, x: reader.i32()?, y: reader.i32()? },
+            TASK_LIST => match reader.byte()? {
+                0 => Decision::TaskList { open: false },
+                1 => Decision::TaskList { open: true },
+                _ => return None,
+            },
             _ => return None,
         };
         reader.end(decision)
@@ -749,12 +845,61 @@ mod tests {
             Report::Shortcut(Shortcut::Menu),
             Report::Shortcut(Shortcut::Choose(3)),
             Report::Shortcut(Shortcut::Dismiss),
+            Report::Shortcut(Shortcut::Pick(0x1234_5678)),
+            Report::Shortcut(Shortcut::Pick(1)),
             Report::Crash,
             Report::Motion { id: 3, on: true },
             Report::Motion { id: 3, on: false },
+            Report::MenuEntries { count: 0 },
+            Report::MenuEntries { count: 9 },
+            Report::MenuEntries { count: 255 },
+            Report::Transient { id: 9, parent: 0xFFFF_FFFF },
         ] {
             assert_eq!(report_again(report), Some(report));
         }
+    }
+
+    /// k233-popup-1: a dialog told the manager - its copy keeps it above
+    /// its parent when a click raises the parent, as the server's does.
+    #[test]
+    fn a_dialog_told_the_manager_comes_forward_with_its_parent() {
+        let mut manager = screen();
+        manager.report(Report::Opened { id: 2, width: 240, height: 110, closable: true, at: Some((300, 300)) });
+        manager.report(Report::Opened { id: 4, width: 100, height: 100, closable: true, at: Some((600, 500)) });
+        // Counter's dialog, opened while another window is over counter:
+        // counter comes up under it.
+        manager.report(Report::Opened { id: 3, width: 100, height: 50, closable: true, at: Some((350, 330)) });
+        manager.report(Report::Transient { id: 3, parent: 2 });
+        assert_eq!(manager.desktop().window(3).unwrap().parent, Some(2));
+        assert_eq!(manager.desktop().stack().map(|w| w.id).collect::<Vec<_>>(), [4, 2, 3]);
+        // Told again (a new manager's Existing, then this): nothing moves.
+        manager.report(Report::Transient { id: 3, parent: 2 });
+        assert_eq!(manager.desktop().stack().map(|w| w.id).collect::<Vec<_>>(), [4, 2, 3]);
+        manager.report(Report::Shortcut(Shortcut::Cycle));
+        let before: Vec<Id> = manager.desktop().stack().map(|w| w.id).collect();
+        manager.report(Report::Transient { id: 3, parent: 2 });
+        assert_eq!(manager.desktop().stack().map(|w| w.id).collect::<Vec<_>>(), before);
+        manager.desktop.bring_to_top(4);
+        // A press on counter's content, clear of the dialog: counter and
+        // its dialog over it.
+        let mut server = Desktop::new(1024, 768);
+        for (id, w, h, at) in [(2, 240, 110, (300, 300)), (3, 100, 50, (350, 330)), (4, 100, 100, (600, 500))] {
+            server.open_as(id, b"", w, h, true, Some(at)).unwrap();
+        }
+        server.set_parent(3, 2);
+        server.bring_to_top(4);
+        let decisions = manager.report(Report::Pointer { x: 310, y: 400, buttons: 1 });
+        // What ended on top is raised: the dialog - which on the server's
+        // copy brings its parent up under it, the same order.
+        assert!(decisions.contains(&Decision::Raise { id: 3 }), "{decisions:?}");
+        server.bring_to_top(3);
+        let order: Vec<Id> = manager.desktop().stack().map(|w| w.id).collect();
+        assert_eq!(order, [4, 2, 3]);
+        assert_eq!(server.stack().map(|w| w.id).collect::<Vec<_>>(), order);
+        // Read whole or not at all.
+        let mut out = [0u8; MESSAGE_MAX];
+        let n = Report::Transient { id: 3, parent: 2 }.encode(&mut out);
+        assert_eq!(Report::decode(&out[..n - 1]), None);
     }
 
     #[test]
@@ -774,6 +919,8 @@ mod tests {
             Decision::Menu { open: false },
             Decision::Launch { entry: 1 },
             Decision::Hover { id: 2, x: -1, y: 74 },
+            Decision::TaskList { open: true },
+            Decision::TaskList { open: false },
         ] {
             assert_eq!(decision_again(decision), Some(decision));
         }
@@ -849,7 +996,7 @@ mod tests {
         assert_eq!(decisions, vec![Decision::Minimise { id: 2 }, Decision::Focus { id: 1 }]);
         manager.report(Report::Pointer { x: 394, y: 162, buttons: 0 });
         // Its task bar button.
-        let decisions = manager.report(Report::Pointer { x: 585, y: 32, buttons: 1 });
+        let decisions = manager.report(Report::Pointer { x: 414, y: 20, buttons: 1 });
         assert_eq!(decisions, vec![Decision::Restore { id: 2 }, Decision::Focus { id: 2 }]);
     }
 
@@ -933,10 +1080,10 @@ mod tests {
         let mut manager = terminal_and_counter();
         // counter's maximise box at (405, 155).
         let decisions = manager.report(Report::Pointer { x: 412, y: 162, buttons: 1 });
-        // Below the panel (48 rows), the whole width: 1022 x 696.
-        assert_eq!(decisions, vec![Decision::Place { id: 2, x: 0, y: 48 }, Decision::Resize { id: 2, width: 1022, height: 696 }]);
+        // Below the panel (40 rows), the whole width: 1022 x 704.
+        assert_eq!(decisions, vec![Decision::Place { id: 2, x: 0, y: 40 }, Decision::Resize { id: 2, width: 1022, height: 704 }]);
         manager.report(Report::Pointer { x: 412, y: 162, buttons: 0 });
-        manager.report(Report::Sized { id: 2, width: 1022, height: 696 });
+        manager.report(Report::Sized { id: 2, width: 1022, height: 704 });
         // Its box is now at the right end of the screen's width.
         let box_now = manager.desktop().window(2).unwrap().maximise_box().unwrap();
         let decisions = manager.report(Report::Pointer { x: box_now.x + 3, y: box_now.y + 3, buttons: 1 });
@@ -944,18 +1091,23 @@ mod tests {
         // By key, the window with the focus.
         manager.report(Report::Pointer { x: 0, y: 0, buttons: 0 });
         let decisions = manager.report(Report::Shortcut(Shortcut::Maximise));
-        assert_eq!(decisions[0], Decision::Place { id: 2, x: 0, y: 48 });
+        assert_eq!(decisions[0], Decision::Place { id: 2, x: 0, y: 40 });
     }
 
     #[test]
     fn the_menu_opens_under_the_name_and_an_entry_is_launched() {
         let mut manager = terminal_and_counter();
-        // The system's name, at the band's left end.
+        // The start button, at the panel's left end.
         assert_eq!(manager.report(Report::Pointer { x: 40, y: 30, buttons: 1 }), vec![Decision::Menu { open: true }]);
         manager.report(Report::Pointer { x: 40, y: 30, buttons: 0 });
-        // Its second entry: 28 high each, from the panel's foot.
-        assert_eq!(manager.report(Report::Pointer { x: 40, y: 48 + 28 + 10, buttons: 1 }), vec![Decision::Menu { open: false }, Decision::Launch { entry: 1 }]);
-        manager.report(Report::Pointer { x: 40, y: 86, buttons: 0 });
+        // A press on its search line: nothing (the server's).
+        assert!(manager.report(Report::Pointer { x: 40, y: 40 + 20, buttons: 1 }).is_empty());
+        manager.report(Report::Pointer { x: 40, y: 60, buttons: 0 });
+        // Its second entry: MENU_ENTRY_HEIGHT each, under the search
+        // line (44) under the panel's foot (40).
+        let row = crate::desktop::MENU_ENTRY_HEIGHT as i32;
+        assert_eq!(manager.report(Report::Pointer { x: 40, y: 84 + row + 10, buttons: 1 }), vec![Decision::Menu { open: false }, Decision::Launch { entry: 1 }]);
+        manager.report(Report::Pointer { x: 40, y: 84 + row + 10, buttons: 0 });
         // Open again, a press elsewhere only closes it - nothing raised.
         manager.report(Report::Pointer { x: 40, y: 30, buttons: 1 });
         manager.report(Report::Pointer { x: 40, y: 30, buttons: 0 });
@@ -968,10 +1120,40 @@ mod tests {
         assert!(manager.report(Report::Shortcut(Shortcut::Choose(0))).is_empty());
         manager.report(Report::Shortcut(Shortcut::Menu));
         assert_eq!(manager.report(Report::Shortcut(Shortcut::Dismiss)), vec![Decision::Menu { open: false }]);
-        assert!(manager.report(Report::Shortcut(Shortcut::Dismiss)).is_empty());
+        // Nothing open here: the list closed all the same, for a server
+        // whose copy may be open (many-windows-2's review).
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Dismiss)), vec![Decision::TaskList { open: false }]);
         // Ctrl+Escape twice: opened, closed.
         manager.report(Report::Shortcut(Shortcut::Menu));
         assert_eq!(manager.report(Report::Shortcut(Shortcut::Menu)), vec![Decision::Menu { open: false }]);
+    }
+
+    #[test]
+    fn the_menu_s_entries_change_without_a_reset() {
+        let mut manager = terminal_and_counter();
+        // Two entries: a third row is no entry.
+        manager.report(Report::Shortcut(Shortcut::Menu));
+        assert!(manager.report(Report::Shortcut(Shortcut::Choose(2))).is_empty());
+        // A package's entry read as the menu opened (K275): the third
+        // row starts it - and the windows are as they were.
+        let windows = manager.desktop().stack().count();
+        assert!(manager.report(Report::MenuEntries { count: 3 }).is_empty());
+        assert_eq!(manager.desktop().stack().count(), windows);
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Choose(2))), vec![Decision::Menu { open: false }, Decision::Launch { entry: 2 }]);
+        // Its third row by the pointer too: MENU_ENTRY_HEIGHT each, from
+        // 84 - a pointer near a row's far edge, so a wrong height misses.
+        let row = crate::desktop::MENU_ENTRY_HEIGHT as i32;
+        manager.report(Report::Pointer { x: 40, y: 30, buttons: 1 });
+        manager.report(Report::Pointer { x: 40, y: 30, buttons: 0 });
+        assert_eq!(manager.report(Report::Pointer { x: 40, y: 84 + 3 * row - 2, buttons: 1 }), vec![Decision::Menu { open: false }, Decision::Launch { entry: 2 }]);
+        manager.report(Report::Pointer { x: 40, y: 84 + 3 * row - 2, buttons: 0 });
+        // More than the menu shows: MENU_MAX rows.
+        manager.report(Report::MenuEntries { count: 200 });
+        manager.report(Report::Shortcut(Shortcut::Menu));
+        assert!(manager.report(Report::Shortcut(Shortcut::Choose(crate::desktop::MENU_MAX as u8))).is_empty());
+        // None left with it open: closed.
+        assert_eq!(manager.report(Report::MenuEntries { count: 0 }), vec![Decision::Menu { open: false }]);
+        assert!(manager.report(Report::Shortcut(Shortcut::Menu)).is_empty());
     }
 
     #[test]
@@ -1008,7 +1190,7 @@ mod tests {
         manager.report(Report::Sized { id: 2, width, height });
         // Super+Up: all the room below the panel, the screen's width.
         let (x, y, width, height) = manager.desktop().snap_place(Snap::Full);
-        assert_eq!((x, y, width, height), (0, 48, 1022, 696));
+        assert_eq!((x, y, width, height), (0, 40, 1022, 704));
         assert_eq!(manager.report(Report::Shortcut(Shortcut::Snap(Snap::Full))), vec![Decision::Place { id: 2, x, y }, Decision::Resize { id: 2, width, height }]);
         manager.report(Report::Sized { id: 2, width, height });
         // Super+Down: back where it was before the first snap, its size.
@@ -1133,5 +1315,118 @@ mod tests {
         again.report(Report::Existing { id: 2, width: 200, height: 100, closable: true, x: 80, y: 90, minimised: false, desk: 1 });
         assert_eq!(again.desktop().tasks().map(|(id, _)| id).collect::<Vec<_>>(), vec![2]);
         assert!(again.desktop().window(1).unwrap().away);
+    }
+
+    /// The manager with twelve windows (many-windows-2): seven buttons,
+    /// "+5" - the server's copy would show the same.
+    fn twelve() -> Manager {
+        let mut manager = screen();
+        for id in 1..=12 {
+            manager.report(Report::Opened { id, width: 240, height: 110, closable: true, at: Some((300, 300)) });
+        }
+        manager
+    }
+
+    fn press(manager: &mut Manager, x: i32, y: i32) -> Vec<Decision> {
+        let decisions = manager.report(Report::Pointer { x, y, buttons: 1 });
+        manager.report(Report::Pointer { x, y, buttons: 0 });
+        decisions
+    }
+
+    #[test]
+    fn plus_n_opens_the_list_and_a_row_brings_its_window_forward() {
+        let mut manager = twelve();
+        let (button, _) = manager.desktop().task_overflow().expect("twelve overflow the bar");
+        assert_eq!(press(&mut manager, button.x + 5, button.y + 5), vec![Decision::TaskList { open: true }]);
+        let (id, row) = manager.desktop().task_list().nth(1).unwrap();
+        let decisions = press(&mut manager, row.x + 5, row.y + 5);
+        assert_eq!(decisions, vec![Decision::TaskList { open: false }, Decision::Raise { id }, Decision::Focus { id }]);
+        // A press elsewhere while it is open: only closed.
+        press(&mut manager, button.x + 5, button.y + 5);
+        assert_eq!(press(&mut manager, 600, 600), vec![Decision::TaskList { open: false }]);
+    }
+
+    /// The server's copy of the desktop, as `twelve` makes the manager's:
+    /// the same twelve windows, numbered the same (1 to 12).
+    fn twelve_at_the_server() -> Desktop {
+        let mut server = Desktop::new(1024, 768);
+        for _ in 1..=12 {
+            server.open(b"w", 240, 110, true, Some((300, 300))).expect("room for twelve");
+        }
+        server
+    }
+
+    /// What the server does with the manager's answer: only the list's
+    /// part matters here.
+    fn server_follows(server: &mut Desktop, decisions: &[Decision]) {
+        for decision in decisions {
+            if let Decision::TaskList { open } = decision {
+                server.set_task_list(*open);
+            }
+        }
+    }
+
+    // many-windows-2's review: "+N" pressed as a program ends. The manager
+    // opens its list and decides so; the server closes the window first
+    // (its list not yet open, nothing dropped), then opens its list as
+    // decided; the manager hears of the closed window last and drops
+    // its list. Before the fix the server's list stayed open with the
+    // manager's closed, taking every key: Escape's Dismiss and Enter's
+    // Pick decided nothing. Now either closes both.
+    #[test]
+    fn a_window_closed_as_the_list_opens_leaves_no_list_open_at_the_server_alone() {
+        for key in [Shortcut::Dismiss, Shortcut::Pick(5)] {
+            let mut manager = twelve();
+            let mut server = twelve_at_the_server();
+            let (button, _) = manager.desktop().task_overflow().unwrap();
+            let opened = press(&mut manager, button.x + 5, button.y + 5);
+            assert_eq!(opened, vec![Decision::TaskList { open: true }]);
+            server.close(12);
+            server_follows(&mut server, &opened);
+            assert!(server.task_list_open(), "the race: open at the server");
+            manager.report(Report::Closed { id: 12 });
+            assert!(!manager.desktop().task_list_open(), "the race: closed at the manager");
+            // The server sends the key's shortcut (and closes its own at
+            // once - display.rs); even without that, the answer closes it.
+            let answer = manager.report(Report::Shortcut(key));
+            assert_eq!(answer, vec![Decision::TaskList { open: false }], "{key:?}");
+            server_follows(&mut server, &answer);
+            assert!(!server.task_list_open(), "{key:?}: the copies agree again");
+            assert!(!manager.desktop().task_list_open());
+        }
+    }
+
+    // The other order of the same race: the list opens at the server
+    // and a window closes there before the manager hears of it - both
+    // copies close their list on the closed window, so they agree.
+    #[test]
+    fn a_window_closed_after_the_list_opened_closes_both_copies() {
+        let mut manager = twelve();
+        let mut server = twelve_at_the_server();
+        let (button, _) = manager.desktop().task_overflow().unwrap();
+        let opened = press(&mut manager, button.x + 5, button.y + 5);
+        server_follows(&mut server, &opened);
+        assert!(server.task_list_open() && manager.desktop().task_list_open());
+        server.close(12);
+        manager.report(Report::Closed { id: 12 });
+        assert!(!server.task_list_open() && !manager.desktop().task_list_open());
+    }
+
+    #[test]
+    fn the_server_picks_by_number_and_escape_or_the_menu_closes_the_list() {
+        let mut manager = twelve();
+        let (button, _) = manager.desktop().task_overflow().unwrap();
+        press(&mut manager, button.x + 5, button.y + 5);
+        let id = manager.desktop().task_hidden().last().unwrap();
+        let decisions = manager.report(Report::Shortcut(Shortcut::Pick(id)));
+        assert_eq!(decisions, vec![Decision::TaskList { open: false }, Decision::Raise { id }, Decision::Focus { id }]);
+        // A pick with the list closed, or of a window it does not show:
+        // nothing but the list closed (the server's copy may be open).
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Pick(id))), vec![Decision::TaskList { open: false }]);
+        press(&mut manager, button.x + 5, button.y + 5);
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Pick(99))), vec![Decision::TaskList { open: false }]);
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Dismiss)), vec![Decision::TaskList { open: false }]);
+        press(&mut manager, button.x + 5, button.y + 5);
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Menu)), vec![Decision::TaskList { open: false }, Decision::Menu { open: true }]);
     }
 }

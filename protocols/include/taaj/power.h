@@ -11,6 +11,7 @@
 #define POWER_OP_RESET 2
 #define POWER_OP_BUTTON 3
 #define POWER_OP_ROUTE 12
+#define POWER_OP_ROUTE_PATH 13
 #define POWER_OP_HIBERNATE 4
 #define POWER_OP_WOKE 5
 #define POWER_OP_BATTERY 6
@@ -19,6 +20,11 @@
 #define POWER_OP_EVENT 9
 #define POWER_OP_HOLD 10
 #define POWER_OP_READY 11
+#define POWER_OP_I2C_HID 14
+#define POWER_OP_THERMAL 15
+#define POWER_OP_SAVINGS 16
+#define POWER_OP_PLATFORM_DEVICES 17
+#define POWER_OP_CAN_SUSPEND 18
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t power_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -65,6 +71,23 @@ static inline size_t power_route_encode(unsigned char *out, size_t room, uint8_t
     if (!taaj_put_u8(out, room, &at, 12))
         return 0;
     if (!taaj_put_u8(out, room, &at, bus))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, device))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, pin))
+        return 0;
+    return at;
+}
+
+/* Where a PCI pin's interrupt arrives, the bridges above it known (K14's bridges): the root bus; each PCI-to-PCI bridge from the root down, a byte each (device << 3 | function: the first on the root bus, each next on the bus behind the one before; at most abi::power::ROUTE_PATH_BRIDGES), as the kernel's device::PCI_PATH gives them; the slot on the bus behind the last; and the pin (0-3 for INTA#-INTD#). The nearest bridge with a _PRT of its own that has the slot's pin says where it goes, else the pin is swizzled on up, and at the root bus the root's _PRT says - as Route after the kernel's whole swizzle when no bridge has one. Answered as Route is: Routed, or nothing. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_route_path_encode(unsigned char *out, size_t room, uint8_t bus, const void *bridges, size_t bridges_length, uint8_t device, uint8_t pin)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 13))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, bus))
+        return 0;
+    if (!taaj_put_bytes8(out, room, &at, bridges, bridges_length))
         return 0;
     if (!taaj_put_u8(out, room, &at, device))
         return 0;
@@ -201,7 +224,7 @@ static inline size_t power_watch_encode(unsigned char *out, size_t room)
     return at;
 }
 
-/* From power to a watcher (K159). `kind`: 1 the power button pressed, 2 a lid (value 1 open, 0 closed), 3 the power source (value 1 mains, 2 the battery), 4 the batteries' charge (value the percent: at each step of 5, and at once at 10 and 5 on battery), 5 about to suspend, 6 back from suspend (value 1) or a suspend that did not happen (value 0), 7 a thermal zone at a trip point (value tenths of a degree Celsius). `text`: a line to show. Handles: none. Its length, or 0 if it does not fit. */
+/* From power to a watcher (K159). `kind`: 1 the power button pressed, 2 a lid (value 1 open, 0 closed), 3 the power source (value 1 mains, 2 the battery), 4 the batteries' charge (value the percent: at each step of 5, and at once at 10 and 5 on battery), 5 about to suspend, 6 back from suspend (value 1) or a suspend that did not happen (value 0), 7 a thermal zone at a trip point (value tenths of a degree Celsius), 8 whether the batteries charge (power-watch-1: value 1 charging, 0 not - on the battery, or on the mains and full or held below full; told after the charge, where one is known). `text`: a line to show. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t power_event_encode(unsigned char *out, size_t room, uint8_t kind, uint32_t value, const void *text, size_t text_length)
 {
     size_t at = 0;
@@ -232,6 +255,98 @@ static inline size_t power_ready_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 11))
+        return 0;
+    return at;
+}
+
+/* From a program on "power.watch" (i2c-hid-1, K220), passed on by init as Watch is: which HID-over-I2C devices (touchpads, touchscreens) the firmware describes. Answered on `answer` with I2cDevices, and the channel closed. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t power_i2c_hid_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 14))
+        return 0;
+    return at;
+}
+
+/* I2cHid's answer: devices::i2c_hid::encode's bytes - a count, then each device's controller (PCI device and function, 0xFF 0xFF off PCI), flags (bit 0 a GPIO pin, bit 1 SSCN, bit 2 FMCN), address, speed in Hz, HID descriptor register, GPIO pin, the controller's SSCN and FMCN counts, and its path. A count of 0 where there are none, or no ACPI. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_i2c_devices_encode(unsigned char *out, size_t room, const void *devices, size_t devices_length)
+{
+    size_t at = 0;
+    if (!taaj_put_bytes(out, room, &at, devices, devices_length))
+        return 0;
+    return at;
+}
+
+/* From a program on "power.watch" (sysinfo-thermal-1, K243), passed on by init as I2cHid is: what the firmware's ACPI thermal zones say, for `sysinfo`. power runs each zone's _TMP, _CRT, _HOT and _PSV when asked - not polled for this. Answered on `answer` with ThermalZones, and the channel closed. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t power_thermal_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 15))
+        return 0;
+    return at;
+}
+
+/* Thermal's answer: devices::acpi_thermal::encode_zones's bytes - a count (at most acpi_thermal::ZONES_TOLD_MAX), then each zone's path (a length byte, then its bytes) and four u32s, little-endian: its temperature (_TMP), critical (_CRT), hot (_HOT) and passive (_PSV) trips, in tenths of a kelvin as ACPI gives them, 0xFFFFFFFF where the firmware gives none or it could not be read. A count of 0 where there are none, or no ACPI. Then, only where power drives a fan (k243-sensors-1), devices::acpi_thermal::encode_thermal adds the fans: a count (1 to acpi_thermal::FANS_TOLD_MAX), then each fan's path (a length byte, then its bytes), a flags byte (bit 0 driven, bit 1 on, bit 2 variable speed, bit 3 percent) and two u32s, little-endian: its level (_FSL) and speed in RPM (_FST), 0xFFFFFFFF where not known. The field's layout grew; the message's did not. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_thermal_zones_encode(unsigned char *out, size_t room, const void *zones, size_t zones_length)
+{
+    size_t at = 0;
+    if (!taaj_put_bytes(out, room, &at, zones, zones_length))
+        return 0;
+    return at;
+}
+
+/* From a program on "power.watch" (m7-power-1, K247), passed on by init as Thermal is: what each power item saves, for `energy`. power works it out when asked, from the kernel's idle-state counters and the firmware's _CST and _TSS powers (devices::savings). Answered on `answer` with SavingsLines, and the channel closed. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t power_savings_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 16))
+        return 0;
+    return at;
+}
+
+/* Savings's answer: lines of text, each ended by a newline - an item each (the idle states, throttling, the speed cap, what is drawn), with a number only where a measured time and a firmware power stand behind it; empty where power has no firmware (no ACPI). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_savings_lines_encode(unsigned char *out, size_t room, const void *lines, size_t lines_length)
+{
+    size_t at = 0;
+    if (!taaj_put_bytes(out, room, &at, lines, lines_length))
+        return 0;
+    return at;
+}
+
+/* From the gpio driver on its "platform.gpio" or i2chid on its "platform.i2c" (platform-dev-1) - channels init grants those two services alone, never in the registry, never power.watch - passed on by init: the controllers only the ACPI namespace describes that power asked the kernel for and was granted (abi::device::PLATFORM) - AMD's and Intel's GPIO controllers for the gpio driver, AMD's I2C controllers for i2chid. `asker`: 1 the gpio driver, 2 i2chid - written by init from the channel the request came on, whatever the program put there; power tells each asker its own kind of controller only. Answered on `answer` with one PlatformDevice per controller, each carrying a copy of its device handle, then the channel closed. 17: 15 and 16 are m7-power-1's THERMAL and SAVINGS. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t power_platform_devices_encode(unsigned char *out, size_t room, uint8_t asker)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 17))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, asker))
+        return 0;
+    return at;
+}
+
+/* PlatformDevices' answer, one per controller: devices::acpi_pins::Granted's bytes - its kind (1 AMD GPIO, 2 Intel GPIO, 3 AMD I2C), an I2C controller's clock in kHz, its ranges in the grant's pages (offset, length), a GPIO controller's pins HID-over-I2C devices interrupt on (pin, level, polarity), its _HID and its path - and its device handle (registers and its line, no DMA). Handles: device. Its length, or 0 if it does not fit. */
+static inline size_t power_platform_device_encode(unsigned char *out, size_t room, const void *controller, size_t controller_length)
+{
+    size_t at = 0;
+    if (!taaj_put_bytes(out, room, &at, controller, controller_length))
+        return 0;
+    return at;
+}
+
+/* From a program on "power.watch" (desktop-basics-1), passed on by init as Thermal is: can this machine suspend to RAM? For the desktop menu's Sleep, shown only where it can. Answered on `answer` with SuspendAbility, and the channel closed. 18: 17 is platform-dev-1's PlatformDevices. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t power_can_suspend_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 18))
+        return 0;
+    return at;
+}
+
+/* CanSuspend's answer: 1 if S3 is there (the DSDT's \_S3 and the kernel's FACS), else 0 - 0 too where power has no firmware (no ACPI). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_suspend_ability_encode(unsigned char *out, size_t room, uint8_t can)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, can))
         return 0;
     return at;
 }

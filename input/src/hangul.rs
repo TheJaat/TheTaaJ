@@ -312,6 +312,59 @@ mod tests {
         }
     }
 
+    /// The keys that type a compatibility jamo: its own key, or (a
+    /// double vowel or final) its two halves' keys.
+    fn keys_of(j: char, out: &mut Vec<u8>) {
+        if let Some(key) = (b'a'..=b'z').chain(*b"QWERTOP").find(|&k| jamo(k) == Some(j)) {
+            out.push(key);
+        } else if let Some(&(a, b, _)) = VOWEL_PAIRS.iter().find(|p| p.2 == j) {
+            keys_of(a, out);
+            keys_of(b, out);
+        } else if let Some(&(a, b, _)) = FINAL_PAIRS.iter().find(|p| p.2 == j) {
+            keys_of(a, out);
+            keys_of(b, out);
+        } else {
+            panic!("{j} has no keys");
+        }
+    }
+
+    /// k234-ime-2: against Unicode's own algorithm (The Unicode Standard
+    /// 16.0, section 3.12, "Conjoining Jamo Behavior"): its worked
+    /// example, U+D4DB 퓛 = U+1111 U+1171 U+11B6 (ᄑ ᅱ ᆶ), typed and taken
+    /// back a jamo at a time by Backspace; then every one of the 11172
+    /// syllables decomposed by the standard's arithmetic (SBase U+AC00,
+    /// LCount 19, VCount 21, TCount 28), its parts typed as their keys,
+    /// and composed back to itself.
+    #[test]
+    fn unicode_s_composition_and_decomposition() {
+        // ᄑ is ㅍ (v), ᅱ is ㅜ ㅣ (n l), ᆶ is ㄹ ㅎ (f g).
+        assert_eq!(korean("vnlfg"), "\u{D4DB}");
+        // Backspace takes back the last key: one jamo, a double one's
+        // second half first.
+        for (keys, text) in [("vnlf", "퓔"), ("vnl", "퓌"), ("vn", "푸"), ("v", "ㅍ"), ("", "")] {
+            assert_eq!(korean(keys), text, "{keys}");
+        }
+        // The standard's decomposition of U+D4DB: LIndex 17, VIndex 16,
+        // TIndex 15 - the tables' places for ㅍ, ㅟ and ㅀ.
+        let s = 0xD4DB - 0xAC00;
+        let (l, v, t) = (s / (21 * 28), (s % (21 * 28)) / 28, s % 28);
+        assert_eq!((l, v, t), (17, 16, 15));
+        assert_eq!((INITIALS.chars().nth(l as usize), VOWELS.chars().nth(v as usize), FINALS.chars().nth(t as usize - 1)), (Some('ㅍ'), Some('ㅟ'), Some('ㅀ')));
+        // Every syllable, round the circle.
+        for code in 0xAC00u32..=0xD7A3 {
+            let s = code - 0xAC00;
+            let (l, v, t) = (s / (21 * 28), (s % (21 * 28)) / 28, s % 28);
+            let mut keys = Vec::new();
+            keys_of(INITIALS.chars().nth(l as usize).unwrap(), &mut keys);
+            keys_of(VOWELS.chars().nth(v as usize).unwrap(), &mut keys);
+            if t > 0 {
+                keys_of(FINALS.chars().nth(t as usize - 1).unwrap(), &mut keys);
+            }
+            let typed = korean(core::str::from_utf8(&keys).unwrap());
+            assert_eq!(typed, String::from(char::from_u32(code).unwrap()), "U+{code:04X} from {:?}", core::str::from_utf8(&keys));
+        }
+    }
+
     #[test]
     fn where_each_syllable_begins_is_known() {
         let mut all = [Syllable::new(0); SYLLABLES_MAX];

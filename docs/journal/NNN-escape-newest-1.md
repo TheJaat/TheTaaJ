@@ -40,6 +40,15 @@
 
 None of the refusals logs before it checks its handle (read in `ipc.rs` and `power.rs` for each), so the probes do not fill the log the test reads. The calls newly drawn at random that can write to a pointer argument (SCHED_AFFINITY's get, MEMORY_READ) do what RANDOM (39) and PROGRAM_HEADERS (40) already did: a write into the child's own memory, never past it.
 
+## Merged with main (TheJat-WSL, 2027-01-01)
+
+The branch waited about 2233 commits. Its change was not on main in another form: main's `escape` still drew call numbers below 80 and had no `newest()`. `git merge origin/main`:
+- **TheKernel:** the branch's c7a82d2 is an ancestor of main's dfa23ac, so the kernel is main's; no kernel change.
+- **Conflicts:** docs/who-does-what.md (both sides' rows kept) and K248's row in docs/items/era-18.md (main's row, as rows-fix-3 leaves it, with this branch's note). escape.rs merged by itself with main's K280 console probes.
+- **The calls main added meanwhile (98 to 117).** `call::LAST` is TIME_PAGE (117), so the assert refused NUMBERS 104: it is 124 now, as `fuzz`'s. `NOT_RANDOM_SINCE` leaves nine of them out of the random rounds: the six that may wait for ever (OBJECT_WAIT_UNLESS, CHANNEL_REPLY_RECEIVE, SIGNAL_TAKE, PORT_REPLY_RECEIVE, CHANNEL_CALL_REGS, CHANNEL_REPLY_RECEIVE_REGS: the 98-117 entries of `fuzz`'s WAITING); SIGNAL_QUEUE, which may signal the child itself (signal::SELF); JOB_TERMINAL, whose CHECK on SELF may stop it with SIGTTOU; TIME_PAGE, which makes a handle the sweep would call an escape. The rest are drawn.
+- **New probes in `newest()`**, each where the kernel must refuse: THROTTLE_STATES and CPU_POWER (read and the idle limit) with every candidate handle; MEMORY_ATTACH; SCHED_GROUP_WEIGHT set and JOB_TERMINAL's SET and SIGNAL (count only) on the candidates and on its own startup group, and JOB_TERMINAL's APART on that group; SIGNAL_QUEUE to the process it holds to wait for, with three codes; the time page never writable (`never_writable`). None of these calls logs before its handle is checked (the handlers in ipc.rs, timepage.rs).
+- **Reviewed** by an independent reviewer on the merge: nothing blocking. It found stale numbers in K248's note (fixed) and one thing outside this branch: TheKernel's `memory_attach` takes plain memory held with WRITE through `pager_side` and does not ask for `rights::PAGER` as `pager_of` does, so a program holding a file's shared object with WRITE could attach itself as pager after the file service's pager died, and the restarted service would be refused. Told to the coordinator, for a kernel item; not changed here (kernel code, no kernel change on this branch).
+
 ## Bugs
 
 Found in review, before any test:
@@ -54,3 +63,9 @@ Found in review, before any test:
 Boots, on this machine under the test lock, at 559b7230 on TheKernel c7a82d2:
 - `escape64-test` passed in 86 s and `aarch64-escape-test` in 98 s. Both said `escape: done - 20 sandboxed programs, 847693 probes, 0 escapes, 0 odd`. The same count on both: the seed fixes every draw.
 - `fuzz64-test` passed in 17 s, as a control: fuzz.rs is not changed.
+
+After the merge with main (2027-01-01, TheKernel dfa23ac, one QEMU at a time):
+- `escape64-test` passed: `escape: done - 20 sandboxed programs, 882468 probes, 0 escapes, 0 odd`.
+- `aarch64-escape-test` passed: `escape: done - 20 sandboxed programs, 882484 probes, 0 escapes, 0 odd`.
+- `fuzz64-test` passed (98 made all their calls, 2 killed for breaking a rule, 0 stopped), as a control.
+- `boot64-test` passed.
