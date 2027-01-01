@@ -4,10 +4,11 @@
 # signs and runs a Rust app and a C app, and TheTaaJ starts each, signed
 # by its package.
 #
-#   usage: sdk-test.sh TARBALL SCRATCH
+#   usage: sdk-test.sh TARBALL SCRATCH [SCREENS]
 #
 # SCRATCH is emptied first and deleted when the test passes (kept, and
-# named, when it fails). It must be outside the tree. `make sdk-test`
+# named, when it fails). It must be outside the tree. SCREENS, if given,
+# is where the two boots' screen dumps are kept (rapp.ppm, capp.ppm). `make sdk-test`
 # runs this; run it under the test lock - it boots QEMU twice:
 #   flock /tmp/taaj-test64.lock flock /tmp/taaj-build.lock make sdk-test
 #
@@ -21,11 +22,14 @@
 #      `run --headless` each: the log must show the shell starting
 #      /system/bin/NAME "signed by its package" and the app's own line;
 #   3. the developer key's private bytes are in no file of the SDK and in
-#      no log.
+#      no log; no built app holds $HOME or SCRATCH's path (the remaps);
+#   4. refusals: `new ls` (a shell built-in), `uses = ["mnt"]` (a name no
+#      package's program is given); the samples (greeter, notes) build.
 set -eu
-[ $# -eq 2 ] || { echo "usage: sdk-test.sh TARBALL SCRATCH" >&2; exit 2; }
+[ $# -eq 2 ] || [ $# -eq 3 ] || { echo "usage: sdk-test.sh TARBALL SCRATCH [SCREENS]" >&2; exit 2; }
 TARBALL=$(realpath "$1")
 SCRATCH=$2
+SCREENS=${3:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HIDE=$HOME/projects
 
@@ -66,8 +70,19 @@ cd "$(dirname "$SDK")"
 export XDG_CONFIG_HOME="$PWD/config"
 sdk="$SDK/bin/taaj-sdk"
 "$sdk" version
+# Refused: a name the shell takes first; a grant no package may have.
+if "$sdk" new ls 2> refused.log; then echo "sdk-test: new ls was not refused" >&2; exit 1; fi
+grep -q "TheTaaJ has a command or program of that name" refused.log || { cat refused.log; exit 1; }
 "$sdk" new rapp
 "$sdk" new capp --c
+cp -r capp cbad
+sed -i 's/^uses = .*/uses = ["windows", "mnt"]/' cbad/taaj-app.toml
+if (cd cbad && "$sdk" package) 2> refused.log; then echo "sdk-test: uses mnt was not refused" >&2; exit 1; fi
+grep -q "a package's program may ask only for" refused.log || { cat refused.log; exit 1; }
+rm -rf cbad
+# The samples build as they are shipped.
+cp -r "$SDK/samples" samples
+for sample in greeter notes; do (cd "samples/$sample" && "$sdk" build --cpu x86_64); done
 for app in rapp capp; do
     (cd "$app" && "$sdk" build --cpu all && "$sdk" package --cpu all && "$sdk" sign --cpu all)
     for cpu in x86_64 aarch64; do
@@ -91,7 +106,19 @@ for app in rapp capp; do
     [ -s "$SCRATCH/$app/target/taaj/run/screen.ppm" ] || fail "$app: no screen dump"
 done
 
-# 3. The developer key's private bytes: nowhere but its own file.
+# 3. No place of this machine in a built app (the remaps, -ffile-prefix-map).
+for binary in "$SCRATCH"/rapp/target/taaj/*/rapp "$SCRATCH"/capp/target/taaj/*/capp "$SCRATCH"/samples/*/target/taaj/x86_64/*; do
+    [ -f "$binary" ] || continue
+    for word in "$HOME" "$SCRATCH"; do
+        ! grep -qaF -- "$word" "$binary" || fail "$binary holds $word"
+    done
+done
+if [ -n "$SCREENS" ]; then
+    mkdir -p "$SCREENS"
+    for app in rapp capp; do cp "$SCRATCH/$app/target/taaj/run/screen.ppm" "$SCREENS/$app.ppm"; done
+fi
+
+# The developer key's private bytes: nowhere but its own file.
 python3 -I - "$SCRATCH/config/taaj-sdk/keys/dev.seed" "$SDK" "$SCRATCH/rapp/target/taaj/run" "$SCRATCH/capp/target/taaj/run" << 'EOF' || fail "the developer's private key is in a file it must not be in"
 import sys
 from pathlib import Path

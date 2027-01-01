@@ -354,7 +354,10 @@ def includes_outside(root, crate):
                 raise Stop(f"{crate}/{relative}: #[path] reaches outside the crate ({module}): make-sdk.py does not copy that")
         for included in re.findall(r'include_(?:bytes|str)!\(\s*"([^"]+)"\s*\)', source.read_text(errors="replace")):
             target = os.path.normpath(os.path.join(os.path.dirname(os.path.join(crate, str(relative))), included))
-            if target.startswith(crate + "/") or target.startswith(".."):
+            # Inside what is copied of the crate: for user/ only src/ is
+            # (its linker script, user.ld, is one level up: bug 1).
+            inside = crate + "/src/" if crate == "user" else crate + "/"
+            if target.startswith(inside) or target.startswith(".."):
                 continue
             if "/tests/" in "/" + target or "testdata" in target:
                 continue
@@ -364,7 +367,7 @@ def includes_outside(root, crate):
 
 def library_manifest(text, crate):
     """A crate's manifest for use as a library only: without [[example]],
-    [[test]], [[bench]] and the dev-dependencies (cargo refuses a manifest
+    [[test]], [[bench]], its profiles and the dev-dependencies (cargo refuses a manifest
     naming an example whose file is not there; tests/ and examples/ are
     not copied). Sections are dropped whole, header to next header."""
     kept, dropping = [], False
@@ -372,7 +375,10 @@ def library_manifest(text, crate):
         header = re.match(r"^\s*\[\[?([^\]]+)\]\]?\s*(#.*)?$", line)
         if header:
             name = header.group(1).strip()
-            dropping = name in ("example", "test", "bench") or name == "dev-dependencies" or name.endswith(".dev-dependencies")
+            # [profile.*] too: cargo reads profiles only at the workspace's
+            # root (the app's) and warns about a dependency's.
+            dropping = (name in ("example", "test", "bench") or name == "dev-dependencies" or name.endswith(".dev-dependencies")
+                        or name == "profile" or name.startswith("profile."))
         if not dropping:
             kept.append(line)
     result = "\n".join(kept) + "\n"

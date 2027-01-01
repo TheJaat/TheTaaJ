@@ -1958,7 +1958,7 @@ endif
 	    --epoch $$(git log -1 --format=%ct) --os-version $(PACKAGE_VERSION)
 
 sdk-test: sdk
-	@sdk/sdk-test.sh $(SDK_TARBALL) $(SDK_TEST_SCRATCH)
+	@sdk/sdk-test.sh $(SDK_TARBALL) $(SDK_TEST_SCRATCH) $(SDK_DIR)/test-screens
 
 # libtaajui (K275, k275-capi-1): the window toolkit for C programs -
 # gui::ui's C names (gui/src/ui, libc/include/taaj/ui.h), a static
