@@ -1,6 +1,6 @@
-//! tlsget - a page over HTTPS (K37): TLS 1.3 to a server, its chain of
-//! certificates checked up to an anchor this machine trusts, and an HTTP
-//! GET on it.
+//! tlsget - a page over HTTPS (K37): TLS 1.3 to a server - or TLS 1.2
+//! to one that speaks no 1.3 (tls12-1) - its chain of certificates
+//! checked up to an anchor this machine trusts, and an HTTP GET on it.
 //!
 //!   tlsget ADDRESS PORT NAME ANCHOR [PATH]
 //!
@@ -8,7 +8,8 @@
 //! certificate must say it is (a DNS name or the address); ANCHOR: the
 //! trusted certificate, a file of DER (Ed25519, ECDSA or RSA, as the
 //! `tls` crate reads them); PATH: what to ask for, "/" if not
-//! said. The answer is printed as it comes, then what the connection was.
+//! said. The connection's version and suite are printed once it is made,
+//! then the answer as it comes, then how the connection ended.
 //!
 //! The cryptography is `crypto::Chosen`, the suite the Era's rule gives
 //! real secrets (K180: each algorithm from the library that earned it).
@@ -21,7 +22,7 @@ use alloc::vec::Vec;
 
 use taaj::net::{Ipv4, Net};
 use taaj::{eprintln, print, println};
-use tls::{Anchors, ClientConfig, Connection, Trust, CLIENT_RANDOM};
+use tls::{Anchors, ClientConfig, ClientOptions, Connection, Trust, Version, CLIENT_RANDOM};
 
 extern crate alloc;
 
@@ -81,7 +82,10 @@ fn main() -> i64 {
     }
     let now = (taaj::realtime_ns() / 1_000_000_000) as i64;
     let config = ClientConfig { name: String::from(name), trust: Trust::Anchors(anchors), now, random };
-    let Some(mut tls) = Connection::<crypto::Chosen>::client(config) else {
+    // 1.2 offered beside 1.3: 1.3 is preferred, and a server that speaks
+    // it cannot make tlsget speak 1.2 (the downgrade sentinel).
+    let options = ClientOptions { tls12: true, alpn: Vec::new() };
+    let Some(mut tls) = Connection::<crypto::Chosen>::client_with_options(config, options) else {
         eprintln!("tlsget: {name} is not a name a certificate can have");
         return 2;
     };
@@ -110,7 +114,12 @@ fn main() -> i64 {
         }
         if tls.is_connected() && !asked {
             asked = true;
-            println!("tlsget: TLS 1.3 with {name}, {:?}; its certificate checked", tls.cipher());
+            let version = match tls.version() {
+                Some(Version::Tls12) => "1.2",
+                Some(Version::Tls13) => "1.3",
+                None => "?",
+            };
+            println!("tlsget: TLS {version} with {name}, {}; its certificate checked", tls.suite_name().unwrap_or("?"));
             let request = alloc::format!("GET {path} HTTP/1.0\r\nHost: {name}\r\n\r\n");
             if let Err(error) = tls.write(request.as_bytes()) {
                 eprintln!("tlsget: {error:?}");
