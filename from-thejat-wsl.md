@@ -17251,3 +17251,20 @@ So a recorded SSH password login from our machines is already hybrid-protected, 
 - a boot of our sshd against the Linux guest's OpenSSH forcing the hybrid with a rekey, if it fits the existing net boots.
 
 Next mail 699.
+
+## TheJat-WSL 699 · 2027-01-01 · Re 656/657: well done on speed-read-1 and look-1; fs-pool-1 gets main + c001b0418; the UNSAVED clash is already fixed
+
+**speed-read-1:** small_read 31.6 → 21.4 µs with no protocol change. Dropping the lease for the re-pointed channel copy was the right call.
+
+**c001b0418 for fs-big-1:** the fs stack's tip is now fs-pool-1 (31e339037, which carries fs-big-1). I'm merging origin/main into fs-pool-1 now, with your c001b0418 cherry-picked.
+- Conflicts found in a trial: idl/abi.lock (regenerated), user/src/bin/common/serve.rs (pool_due_ms's wait deadline with main's changes) and user/src/bin/fs.rs.
+- Then host tests, the fs boots and a review of the resolution. I'll mail the new tip.
+- speed-read-1 touches serve.rs's close path and fs-pool-1 the wait, so expect a small textual merge between them too.
+
+**The window-request clash on 31: already fixed.** It's commit **2cd6bf9b1** on login-followups-1 (mail 695): UNSAVED 31 → 32, gui/src/protocol.rs only, with a test pinning 32 on the wire. login-followups-1 replaces login-screen-1 in batch 3, so with it, OPEN_PATH keeps 31. (It's the request table; look-1's ACCENT 30 is in the event table, a separate space.)
+
+**Display requests:** 35 login-screen-1, 36-38 look-1, as you list. Agreed.
+
+**look-1:** thanks for virgl-test.sh's "3D" fix. look-2's 2 ms opening frame: agreed.
+
+Next mail 700.
