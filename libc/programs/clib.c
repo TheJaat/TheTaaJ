@@ -86,6 +86,7 @@ extern uintptr_t __stack_chk_guard;
 #include <sys/times.h>
 #include <pwd.h>
 #include <libintl.h> /* webkit-1 */
+#include <netdb.h>
 #include <sys/poll.h> /* the older name, for GLib */
 
 static int checks;
@@ -855,6 +856,114 @@ static void message_catalogs(void)
     /* sys/poll.h is poll.h. */
     struct pollfd none = {-1, POLLIN, 0};
     check(poll(&none, 1, 0) == 0 && none.revents == 0, "sys/poll.h: poll, a negative descriptor ignored");
+}
+
+/* GLib's further needs (webkit-1): creat, netinet/in.h's byte order
+ * calls and address macros, PF_UNIX, getservbyname. */
+static void glib_gaps(void)
+{
+    unlink("clibcreat");
+    int fd = creat("clibcreat", 0644);
+    check(fd >= 0 && write(fd, "abc", 3) == 3, "creat: made, and open for writing");
+    char byte;
+    check(fd >= 0 && read(fd, &byte, 1) == -1 && errno == EBADF, "creat: not open for reading");
+    close(fd);
+    fd = creat("clibcreat", 0644);
+    struct stat st;
+    check(fd >= 0 && fstat(fd, &st) == 0 && st.st_size == 0, "creat: an existing file truncated");
+    close(fd);
+    unlink("clibcreat");
+    check(creat("no-such-dir/x", 0644) == -1 && errno == ENOENT, "creat: no directory, ENOENT");
+
+    /* The byte order calls, from <netinet/in.h> alone (clib includes
+     * arpa/inet.h too; the prototypes agree). */
+    check(ntohl(htonl(0x01020304u)) == 0x01020304u && ntohs(htons(0x0102)) == 0x0102, "netinet/in.h: hton/ntoh");
+    unsigned char be[4] = {224, 0, 0, 1};
+    uint32_t net;
+    memcpy(&net, be, 4);
+    check(IN_MULTICAST(ntohl(net)) && IN_MULTICAST(0xefffffffu) && !IN_MULTICAST(0xdfffffffu) && !IN_MULTICAST(0xf0000000u) &&
+              !IN_MULTICAST(INADDR_LOOPBACK),
+          "IN_MULTICAST: 224.0.0.0/4 only");
+    struct in6_addr a;
+    memset(&a, 0, sizeof a);
+    a.s6_addr[0] = 0xff;
+    const unsigned char scopes[] = {0x1, 0x2, 0x5, 0x8, 0xe, 0x3};
+    int right = 1;
+    for (unsigned i = 0; i < sizeof scopes; i++) {
+        a.s6_addr[1] = (unsigned char)(0x10 | scopes[i]); /* a transient flag set: only the scope counts */
+        int node = IN6_IS_ADDR_MC_NODELOCAL(&a), link = IN6_IS_ADDR_MC_LINKLOCAL(&a), site = IN6_IS_ADDR_MC_SITELOCAL(&a);
+        int org = IN6_IS_ADDR_MC_ORGLOCAL(&a), global = IN6_IS_ADDR_MC_GLOBAL(&a);
+        right &= node == (scopes[i] == 0x1) && link == (scopes[i] == 0x2) && site == (scopes[i] == 0x5) &&
+                 org == (scopes[i] == 0x8) && global == (scopes[i] == 0xe);
+    }
+    a.s6_addr[0] = 0xfe;
+    a.s6_addr[1] = 0x0e;
+    right &= !IN6_IS_ADDR_MC_GLOBAL(&a) && !IN6_IS_ADDR_MC_LINKLOCAL(&a);
+    check(right, "IN6_IS_ADDR_MC_*: multicast, by scope");
+    struct in6_addr compat = IN6ADDR_ANY_INIT;
+    int v4compat = !IN6_IS_ADDR_V4COMPAT(&compat);
+    compat.s6_addr[15] = 1;
+    v4compat &= !IN6_IS_ADDR_V4COMPAT(&compat);
+    compat.s6_addr[15] = 2;
+    v4compat &= IN6_IS_ADDR_V4COMPAT(&compat);
+    compat.s6_addr[15] = 1;
+    compat.s6_addr[12] = 10;
+    v4compat &= IN6_IS_ADDR_V4COMPAT(&compat);
+    compat.s6_addr[10] = 0xff;
+    compat.s6_addr[11] = 0xff;
+    v4compat &= !IN6_IS_ADDR_V4COMPAT(&compat) && IN6_IS_ADDR_V4MAPPED(&compat);
+    check(v4compat, "IN6_IS_ADDR_V4COMPAT: not ::, ::1 or mapped");
+    check(IPV6_JOIN_GROUP == IPV6_ADD_MEMBERSHIP && IPV6_LEAVE_GROUP == IPV6_DROP_MEMBERSHIP && PF_UNIX == AF_UNIX &&
+              PF_LOCAL == AF_UNIX,
+          "POSIX's other names");
+
+    /* getservbyname: getaddrinfo's services, the same ports. */
+    const char *names[] = {"ftp", "ssh", "telnet", "smtp", "domain", "http", "ntp", "https"};
+    int agree = 1;
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
+        struct servent *tcp = getservbyname(names[i], "tcp"), *udp = getservbyname(names[i], "udp");
+        struct servent *any = getservbyname(names[i], NULL);
+        struct addrinfo hints, *found = NULL;
+        memset(&hints, 0, sizeof hints);
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_NUMERICHOST;
+        int code = getaddrinfo("127.0.0.1", names[i], &hints, &found);
+        int port = code == 0 ? ntohs(((struct sockaddr_in *)found->ai_addr)->sin_port) : -1;
+        if (found)
+            freeaddrinfo(found);
+        agree &= tcp && udp && any == tcp && strcmp(tcp->s_name, names[i]) == 0 && strcmp(tcp->s_proto, "tcp") == 0 &&
+                 strcmp(udp->s_proto, "udp") == 0 && tcp->s_aliases && !tcp->s_aliases[0] &&
+                 ntohs((uint16_t)tcp->s_port) == port && udp->s_port == tcp->s_port && port > 0;
+    }
+    check(agree, "getservbyname: getaddrinfo's services and ports, TCP and UDP");
+    /* remove: a directory too (POSIX: as rmdir), and not one with
+     * something in it. */
+    remove("clibremove/f"); /* what a run stopped part way left */
+    rmdir("clibremove");
+    mkdir("clibremove", 0755);
+    fd = open("clibremove/f", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    close(fd);
+    check(remove("clibremove") == -1 && errno == ENOTEMPTY, "remove: a directory with a file, ENOTEMPTY");
+    check(remove("clibremove/f") == 0 && remove("clibremove") == 0 && access("clibremove", F_OK) == -1,
+          "remove: a file, then its directory");
+    check(remove("clibremove") == -1 && errno == ENOENT, "remove: gone, ENOENT");
+
+    /* strftime: no zone to tell when tm_isdst is negative (GDate's). */
+    struct tm unknown;
+    memset(&unknown, 0, sizeof unknown);
+    unknown.tm_year = 101;
+    unknown.tm_mday = 1;
+    unknown.tm_isdst = -1;
+    char zone[32];
+    check(strftime(zone, sizeof zone, "[%z][%Z]%Y", &unknown) == 8 && strcmp(zone, "[][]2001") == 0,
+          "strftime: %z and %Z empty with tm_isdst < 0");
+    unknown.tm_isdst = 0;
+    check(strftime(zone, sizeof zone, "%z", &unknown) == 5, "strftime: %z with tm_isdst 0 an offset");
+
+    check(!getservbyname("gopher", "tcp") && !getservbyname("80", "tcp") && !getservbyname("http", "sctp") &&
+              !getservbyname(NULL, "tcp") && !getservbyname("HTTP", "tcp") && !getservbyname("", NULL),
+          "getservbyname: no other names or protocols");
 }
 
 static void clocks_and_dates(void)
@@ -9380,6 +9489,17 @@ int main(int argc, char **argv)
             printf("pass: %d of %d checks failed\n", failures, checks);
         return failures != 0;
     }
+    /* webkit-1: what the library ports need of the C library, alone
+     * (tools/clib-part-test.sh). */
+    if (argc > 1 && strcmp(argv[1], "ports") == 0) {
+        message_catalogs();
+        glib_gaps();
+        if (failures == 0)
+            printf("ports: %d checks, all passed\n", checks);
+        else
+            printf("ports: %d of %d checks failed\n", failures, checks);
+        return failures != 0;
+    }
     /* eintr-1: the EINTR checks alone (tools/eintr-test.sh). */
     if (argc > 1 && strcmp(argv[1], "eintr") == 0) {
         interrupted_calls();
@@ -9398,6 +9518,7 @@ int main(int argc, char **argv)
     numbers();
     clocks_and_dates();
     message_catalogs();
+    glib_gaps();
     cpu_time();
     scheduling();
     timers();

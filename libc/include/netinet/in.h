@@ -90,6 +90,13 @@ extern const struct in6_addr in6addr_loopback; /* "::1" */
 #define IP_DROP_SOURCE_MEMBERSHIP 40
 #define IPV6_MULTICAST_IF 17
 #define IPV6_RECVTCLASS 66
+/* POSIX's names for joining and leaving an IPv6 group (the same
+ * options as IPV6_ADD_MEMBERSHIP and IPV6_DROP_MEMBERSHIP, refused),
+ * and the control message a packet's traffic class would come in
+ * (IPV6_RECVTCLASS being refused, none ever does). */
+#define IPV6_JOIN_GROUP IPV6_ADD_MEMBERSHIP
+#define IPV6_LEAVE_GROUP IPV6_DROP_MEMBERSHIP
+#define IPV6_TCLASS 67
 
 /* A multicast group to join (IP_ADD_MEMBERSHIP, IPV6_ADD_MEMBERSHIP). */
 struct ip_mreq {
@@ -130,6 +137,28 @@ struct ipv6_mreq {
 #define IN6_IS_ADDR_V4MAPPED(a) \
     ((a)->s6_addr32[0] == 0 && (a)->s6_addr32[1] == 0 && (a)->s6_addr[8] == 0 && (a)->s6_addr[9] == 0 && \
      (a)->s6_addr[10] == 0xff && (a)->s6_addr[11] == 0xff)
+/* An IPv4-compatible address (::a.b.c.d, deprecated): the first twelve
+ * bytes 0, and not :: or ::1. */
+#define IN6_IS_ADDR_V4COMPAT(a) \
+    ((a)->s6_addr32[0] == 0 && (a)->s6_addr32[1] == 0 && (a)->s6_addr32[2] == 0 && \
+     !((a)->s6_addr[12] == 0 && (a)->s6_addr[13] == 0 && (a)->s6_addr[14] == 0 && (a)->s6_addr[15] <= 1))
+/* A multicast address of each scope (RFC 4291: the second byte's low
+ * four bits): interface (node), link, site, organisation, global. */
+#define IN6_IS_ADDR_MC_NODELOCAL(a) (IN6_IS_ADDR_MULTICAST(a) && ((a)->s6_addr[1] & 0x0f) == 0x1)
+#define IN6_IS_ADDR_MC_LINKLOCAL(a) (IN6_IS_ADDR_MULTICAST(a) && ((a)->s6_addr[1] & 0x0f) == 0x2)
+#define IN6_IS_ADDR_MC_SITELOCAL(a) (IN6_IS_ADDR_MULTICAST(a) && ((a)->s6_addr[1] & 0x0f) == 0x5)
+#define IN6_IS_ADDR_MC_ORGLOCAL(a) (IN6_IS_ADDR_MULTICAST(a) && ((a)->s6_addr[1] & 0x0f) == 0x8)
+#define IN6_IS_ADDR_MC_GLOBAL(a) (IN6_IS_ADDR_MULTICAST(a) && ((a)->s6_addr[1] & 0x0f) == 0xe)
+/* An IPv4 address (in_addr_t, in the machine's order, as BSD has it)
+ * in 224.0.0.0/4. */
+#define IN_MULTICAST(a) ((((in_addr_t)(a)) & 0xf0000000u) == 0xe0000000u)
+
+/* POSIX has <netinet/in.h> give these too (arpa/inet.h's, libc/c/inet.c). */
+uint16_t htons(uint16_t value);
+uint32_t htonl(uint32_t value);
+uint16_t ntohs(uint16_t value);
+uint32_t ntohl(uint32_t value);
+
 #define IN6_ARE_ADDR_EQUAL(a, b) \
     ((a)->s6_addr32[0] == (b)->s6_addr32[0] && (a)->s6_addr32[1] == (b)->s6_addr32[1] && \
      (a)->s6_addr32[2] == (b)->s6_addr32[2] && (a)->s6_addr32[3] == (b)->s6_addr32[3])

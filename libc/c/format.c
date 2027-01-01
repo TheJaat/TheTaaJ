@@ -16,7 +16,11 @@
  * What a conversion looks like:
  *
  *     %  [flags]  [width]  [.precision]  [length]  conversion
- *        - 0 + space #     5 or *        .3 or .*   hh h l ll z j t L
+ *        - 0 + space # '   5 or *        .3 or .*   hh h l ll z j t L
+ *
+ * The ' flag (POSIX: group the digits by the locale's thousands
+ * separator) is accepted and changes nothing: the only locale's
+ * separator is "" (locale.h), as in C's own "C" locale.
  *
  * Conversions: d i u x X o c s p %, the floating-point ones f F e E g
  * G, and a A - hexadecimal floating point, every bit of the number (J33,
@@ -703,6 +707,8 @@ int __taaj_format(emit_fn emit, void *context, const char *format, va_list argum
                 spec.space = 1;
             else if (*format == '#')
                 spec.alternate = 1;
+            else if (*format == '\'')
+                continue; /* grouping by "": nothing to do */
             else
                 break;
         }

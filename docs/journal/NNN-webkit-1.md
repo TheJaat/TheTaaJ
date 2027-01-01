@@ -362,6 +362,17 @@ GLib's configure requires both. It looks for ngettext as a function, and it incl
 - **Tests:** clib's message_catalogs (18 checks; the library's count is now 1136, all passed) and conformance64-test both passed.
 - **Review:** one round, nothing blocking. Its notes are taken: the domain-limit check is exact (63 more after one bound), format_arg was added, and checks for textdomain("messages") and an empty domain to bind_textdomain_codeset were added.
 
+### libc: what GLib's build and tests needed
+
+- **netinet/in.h:** the IPv6 multicast scope tests (IN6_IS_ADDR_MC_NODELOCAL to _GLOBAL), IN6_IS_ADDR_V4COMPAT, IN_MULTICAST, the RFC 3493 names IPV6_JOIN_GROUP and IPV6_LEAVE_GROUP, IPV6_TCLASS (Linux's 67), and the byte-order functions' prototypes. **sys/socket.h:** PF_UNIX and PF_LOCAL.
+- **creat** (fcntl.h), as open with O_WRONLY, O_CREAT and O_TRUNC.
+- **getservbyname** (netdb.h): a fixed table of the services TheTaaJ's getaddrinfo knows (ftp, ssh, telnet, smtp, domain, http, ntp, https; TCP and UDP), ports in network order. GResolver's and GNetworkAddress's service names go through it.
+- **remove of a directory:** it removed only files; now rmdir when unlink says EISDIR, as C and POSIX say.
+- **strftime's %z and %Z with tm_isdst negative:** no characters, as POSIX says and glibc and musl do. GLib's g_date_strftime passes -1.
+- **printf's ' flag** (grouping by the locale's thousands separator): accepted and ignored, since the only locale's separator is "". GLib's g_format_size writes `%'lu`, which printed the format itself before.
+- **Tests:** clib's new ports part (message_catalogs and glib_gaps, 34 checks, `make libcports64-test`), the format test's new cases against the host's printf (4157 checks), libc-test and conformance64-test.
+- **Review:** one round, nothing blocking. Its notes are taken: getservbyname's entries are documented as not to be written, clib removes a directory a stopped run left, and the Makefile's new targets no longer split the shared memory targets from their comment.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.

@@ -52,6 +52,8 @@ struct sockaddr_storage {
 #define PF_UNSPEC AF_UNSPEC
 #define PF_INET AF_INET
 #define PF_INET6 AF_INET6
+#define PF_UNIX AF_UNIX
+#define PF_LOCAL AF_LOCAL
 #define SOCK_STREAM 1  /* a connection: TCP */
 #define SOCK_DGRAM 2   /* datagrams: UDP */
 /* The other types, named for programs that ask for them (Rust's socket2,

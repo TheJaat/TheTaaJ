@@ -840,7 +840,14 @@ size_t strftime(char *to, size_t size, const char *format, const struct tm *t)
             case 'z':
             case 'Z': {
                 /* The offset, +hhmm east, or the name, of the instant the
-                 * tm is in the zone - read as mktime reads it. */
+                 * tm is in the zone - read as mktime reads it. With
+                 * tm_isdst negative no zone can be told (POSIX: "no
+                 * characters"; glibc's %z and musl's both give none), as
+                 * GLib's g_date_strftime relies on. */
+                if (t->tm_isdst < 0) {
+                    text = "";
+                    break;
+                }
                 long east;
                 int dst;
                 const char *name;
