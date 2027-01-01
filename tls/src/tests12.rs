@@ -561,3 +561,73 @@ fn every_suite_and_group_between_our_two_ends() {
         }
     }
 }
+
+/// taaj/tls.h over TLS 1.2 (the `c` feature), in memory: a 1.2-only
+/// server is this crate's private switch, so this is here and not in
+/// tests/c.rs. The calls that say what was agreed, and the worn-out
+/// key's words.
+#[cfg(feature = "c")]
+#[test]
+fn the_c_calls_over_tls12() {
+    use crate::c::*;
+    use core::ffi::CStr;
+    let trust = taaj_tls_trust_new();
+    let root = certificate("root");
+    let offered = [c"http/1.1".as_ptr(), c"h2".as_ptr()];
+    let options = TaajTlsOptions { size: core::mem::size_of::<TaajTlsOptions>(), min_version: TLS_1_2, alpn: offered.as_ptr(), alpn_count: 2 };
+    let random = [9u8; CLIENT_RANDOM];
+    let chain = alloc::vec![certificate("leaf"), certificate("intermediate")];
+    let config = ServerConfig { chain: chain.clone(), key: ServerKey::Ed25519(seed("leaf")), random: [7; SERVER_RANDOM] };
+    let mut server = Connection::<crypto::Chosen>::server_with(config, None, ServerOptions { tls12: true, alpn: names(&["h2", "http/1.1"]) }, false).unwrap();
+    unsafe {
+        assert_eq!(taaj_tls_trust_add(trust, root.as_ptr(), root.len()), 0);
+        let tls = taaj_tls_client_options_with(c"taaj.test".as_ptr(), trust, &options, NOW, random.as_ptr());
+        assert!(!tls.is_null());
+        taaj_tls_trust_free(trust);
+        let mut buffer = alloc::vec![0u8; 1 << 16];
+        let mut pump = |tls: *mut TaajTls, server: &mut Connection<crypto::Chosen>| {
+            for _ in 0..16 {
+                let n = taaj_tls_output(tls, buffer.as_mut_ptr(), buffer.len());
+                let to_client = server.take_output();
+                if n == 0 && to_client.is_empty() {
+                    break;
+                }
+                if n > 0 {
+                    server.receive(&buffer[..n]).unwrap();
+                }
+                if !to_client.is_empty() {
+                    assert_eq!(taaj_tls_receive(tls, to_client.as_ptr(), to_client.len()), 0);
+                }
+            }
+        };
+        assert_eq!(taaj_tls_version(tls), 0, "not before");
+        assert!(taaj_tls_cipher_name(tls).is_null() && taaj_tls_alpn(tls).is_null());
+        pump(tls, &mut server);
+        assert_eq!(taaj_tls_connected(tls), 1);
+        assert_eq!(taaj_tls_version(tls), TLS_1_2);
+        assert_eq!(CStr::from_ptr(taaj_tls_cipher_name(tls)), c"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256");
+        assert_eq!(CStr::from_ptr(taaj_tls_alpn(tls)), c"h2", "the server's preference");
+        assert_eq!(taaj_tls_peer_certificate_count(tls), 2);
+        let mut length = 99usize;
+        let leaf = taaj_tls_peer_certificate(tls, 0, &mut length);
+        assert_eq!(core::slice::from_raw_parts(leaf, length), &chain[0][..]);
+        assert!(taaj_tls_peer_certificate(tls, 2, &mut length).is_null() && length == 0, "past the last");
+
+        // The AES-GCM key near its bound: the write that would pass it is
+        // refused, close_notify goes out, the words say why; reading goes on.
+        (*tls).connection.blocks12 = BLOCKS_PER_KEY12 - 2;
+        assert_eq!(taaj_tls_write(tls, [0u8; 17].as_ptr(), 17), -1);
+        assert_eq!(CStr::from_ptr(taaj_tls_error(tls)).to_bytes(), WORN_OUT.as_bytes());
+        assert_eq!(taaj_tls_certificate_refused(tls), 0);
+        server.write(b"the reply").unwrap();
+        pump(tls, &mut server);
+        assert!(server.peer_closed(), "close_notify sent");
+        let mut got = [0u8; 16];
+        assert_eq!(taaj_tls_read(tls, got.as_mut_ptr(), got.len()), 9, "reading goes on");
+        assert_eq!(taaj_tls_write(tls, b"x".as_ptr(), 1), -1);
+        // What was agreed stays, for as long as the connection.
+        assert_eq!(taaj_tls_version(tls), TLS_1_2);
+        assert_eq!(CStr::from_ptr(taaj_tls_alpn(tls)), c"h2");
+        taaj_tls_free(tls);
+    }
+}

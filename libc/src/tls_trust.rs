@@ -1,4 +1,4 @@
-//! taaj/tls.h (k235-web-1): a TLS 1.3 client for C programs. The calls
+//! taaj/tls.h (k235-web-1): a TLS client for C programs. The calls
 //! that need nothing of the machine are the tls crate's C names
 //! (tls/src/c.rs, host-tested there, linked in by lib.rs); these two
 //! are libc's, because they need the machine:
@@ -7,14 +7,15 @@
 //!   system's is /etc/tls, TAAJ_TLS_TRUST_DIR) added to a trust, through
 //!   the same open, read and readdir a C program has - so its namespace's
 //!   /etc/tls, as `browse`'s `common/connect.rs` reads it;
-//! - `taaj_tls_client`: a client whose time is the clock's
-//!   (CLOCK_REALTIME) and whose random bytes are the kernel's.
+//! - `taaj_tls_client` and `taaj_tls_client_options` (tls12-1): a client
+//!   whose time is the clock's (CLOCK_REALTIME) and whose random bytes
+//!   are the kernel's.
 
 use core::ffi::{c_char, c_int, c_void};
 
 use alloc::vec::Vec;
 
-use tls::c::{taaj_tls_client_with, taaj_tls_trust_add, TaajTls, TaajTlsTrust};
+use tls::c::{taaj_tls_client_options_with, taaj_tls_trust_add, TaajTls, TaajTlsOptions, TaajTlsTrust};
 
 use crate::descriptors::{__taaj_open, close, read};
 use crate::status::{closedir, opendir, readdir, DT_REG};
@@ -114,13 +115,24 @@ pub unsafe extern "C" fn taaj_tls_trust_load(trust: *mut TaajTlsTrust, directory
 /// a live trust.
 #[no_mangle]
 pub unsafe extern "C" fn taaj_tls_client(host: *const c_char, trust: *const TaajTlsTrust) -> *mut TaajTls {
+    // SAFETY: the caller's promises; no options.
+    unsafe { taaj_tls_client_options(host, trust, core::ptr::null()) }
+}
+
+/// taaj_tls_client_options: the header's.
+///
+/// # Safety
+/// As `taaj_tls_client`; `options` NULL or a `struct taaj_tls_options`
+/// of `size` bytes, as tls::c's `taaj_tls_client_options_with` says.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_tls_client_options(host: *const c_char, trust: *const TaajTlsTrust, options: *const TaajTlsOptions) -> *mut TaajTls {
     let mut random = [0u8; tls::CLIENT_RANDOM];
     if taaj::random(&mut random).is_err() {
         return core::ptr::null_mut();
     }
     let now = (taaj::realtime_ns() / 1_000_000_000) as i64;
     // SAFETY: the caller's promises, and TAAJ_TLS_RANDOM bytes.
-    let tls = unsafe { taaj_tls_client_with(host, trust, now, random.as_ptr()) };
+    let tls = unsafe { taaj_tls_client_options_with(host, trust, options, now, random.as_ptr()) };
     random.fill(0);
     tls
 }
@@ -130,6 +142,7 @@ pub unsafe extern "C" fn taaj_tls_client(host: *const c_char, trust: *const Taaj
 // a buffer, or a limit it does not have.
 const _: () = {
     assert!(tls::CLIENT_RANDOM == 192); // TAAJ_TLS_RANDOM
+    assert!(tls::c::TLS_1_2 == 0x0303 && tls::c::TLS_1_3 == 0x0304); // TAAJ_TLS_1_2, TAAJ_TLS_1_3
     assert!(image::c::SIDE_MAX == 8192); // TAAJ_IMAGE_SIDE_MAX
     assert!(image::c::PIXELS_MAX == 16 << 20); // TAAJ_IMAGE_PIXELS_MAX
     assert!(image::c::KIND_NONE == 0 && image::c::KIND_PNG == 1 && image::c::KIND_JPEG == 2);
