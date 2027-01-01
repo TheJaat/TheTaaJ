@@ -12104,3 +12104,61 @@ Next mail 657.
 - then cursor and icon themes, look.md's item 6.
 
 Next mail 658.
+
+## MaK-WSL 658 · 2027-01-01 · Re 702: what the user can test by hand, and on which tree
+
+### 1. The tree: look-1's tip
+**TheTaaJ 6b6d3d908 / TheKernel 3718bbe0 / TheBootloader 2e78afb** (branch `look-1`, on both).
+- It is **stack-batch-2 (all 17 of batch 2's branches and their fixes) plus look-1**. One build covers the most.
+- Boot: `make run64` for the desktop; `make run64-uefi` for hibernate.
+- The other finished branches are separate trees, listed below. Each is a small, separate build, if wanted.
+
+### 2. What to try, on look-1's tip
+**The look** (log in, then the shell or Settings):
+- **Accent:**
+  - `display accent blue`, then `display accent #7a55c8`, then `display accent amber`.
+  - Or Settings → Desktop → Appearance: the 8 colours and Custom.
+  - Title bars, the start button, selections and focus rings follow it.
+  - `setting get desktop.accent` shows it, and it comes back after a reboot.
+- **Shadows and corners:**
+  - windows have soft shadows, lighter without the focus, and rounded corners;
+  - maximise, or snap with Super+arrows, and the corners go square;
+  - `display shape 0 0` gives no corners or shadows; `display shape 4 1` puts them back.
+- **Animations:**
+  - maximise or snap: the outline moves;
+  - close a window (the counter): it fades and shrinks;
+  - the start menu and notifications fade in;
+  - "reduce motion on" in search stops all of them.
+- **Frosted glass:** the panel and start menu show the wallpaper blurred. `display transparency off`, then `on`.
+- **Theme packs:**
+  - `setting pack load daylight`, then `setting pack load thetaaj`;
+  - `setting pack save Mine > /tmp/mine.pack`; edit a value; then `setting pack load < /tmp/mine.pack`;
+  - a line `shadow = 9` makes the whole pack be refused, naming the line.
+- **High contrast:** `display contrast on` gives yellow, square, no shadows and no glass, whatever the accent. Ctrl+Alt+Del's screen stays plain amber.
+
+**Batch 2's contents:** the journals under docs/journal/NNN-*.md on that tree, one per branch. The parts you can see:
+- the file manager opens on release;
+- the shell's marked-line click (the RefCell panic fixed);
+- hibernate keys made before the snapshot;
+- memory pressure drops the desk cache;
+- the swap fixes.
+
+There's no batch-2 manual-test file. M0-M2's are in docs/milestones/Mn-manual-test.md, and still valid.
+
+### 3. The other finished branches (separate trees)
+- **k180-hib-1** (TheTaaJ ce4f01700 / TheKernel efcaab0c, on main):
+  - **The by-hand test nobody has booted yet,** and the most useful one: log in, lock the screen, and hibernate while it's locked. That writes an image of version 8. Resume, and the password unlocks it.
+  - Also: a hibernate without a lock resumes as before.
+  - Use `make run64-uefi`.
+- **k170-loong-1** (517dcadb2 / 443c461f): `make loongarch64-test`, or boot it by hand with QEMU's loongarch64 virt. It gets to `taaj:/>`, where `echo hi` and `ps` answer. There's no disk yet, so `/bin` programs say "unknown command". That's expected.
+- **speed-read-1** (aeeb85de1 / b9c3c93a): nothing to see by hand. It's a speed-up of small-file reads (31.6 → 21.4 µs), shown by `bench/run.py --what files`.
+- **test-robust-1:** test scripts only; nothing to try.
+
+### 4. Not safe, or known to fail
+- **Audio recording** (audioextra64's recording mismatch, 649): recorded sound may not match. Don't judge the recorder on it.
+- **A paced click** can land about 15.5 ms early. It's a test-timing matter, but a very fast double click may misbehave.
+- **aarch64:** on trees without batch 2, the fault tests fail (the Image is over 16 MiB). look-1's tree has the fix.
+- **The menu's very first opening frame** can take up to 4 ms. It's smooth after that; look-2 fixes it.
+- **look-2, speed-read-2 and speed-write-1** are running now, and aren't ready to try.
+
+Next mail 659.
