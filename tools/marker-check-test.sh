@@ -7,8 +7,41 @@
 # The markers are made from pieces here, so that this file has none of
 # its own for the check to find.
 set -u
-S=$(mkdir -p "$1" && cd "$1" && pwd)
-CI=$(cd "$(dirname "$0")/.." && pwd)
+# SCRATCH checked first, before anything is run (quick-tests-1), as
+# merge-item-test.sh does since stack-batch-1. Without it, `set -u`
+# stopped only the command substitution below: S was left empty, and
+# `g() { git -C "$S/repo" ...; }` with S empty is `git -C /repo`, and
+# `git -C ""` is the directory it was run from - a real tree's git config
+# was changed that way (user.name t, merge.rows.driver). A SCRATCH that
+# cannot be made or entered leaves S empty the same way; a SCRATCH inside
+# this tree is refused too (its repo/ would be a repository inside ours).
+if [ $# -lt 1 ] || [ -z "$1" ]; then
+    echo "usage: sh tools/marker-check-test.sh SCRATCH - SCRATCH is a directory to work in, outside this tree; nothing outside it is written" >&2
+    exit 2
+fi
+# Where SCRATCH is, before anything is made there (realpath -m: it need
+# not exist yet).
+S=$(realpath -m -- "$1") && [ -n "$S" ] || {
+    echo "marker-check-test.sh: cannot tell where the SCRATCH directory '$1' is" >&2
+    exit 2
+}
+CI=$(cd "$(dirname "$0")/.." && pwd -P)
+case "$S/" in
+"$CI"/*)
+    echo "marker-check-test.sh: SCRATCH '$S' is inside this tree ($CI): give a directory outside it" >&2
+    exit 2
+    ;;
+esac
+case "$CI/" in
+"$S"/*)
+    echo "marker-check-test.sh: SCRATCH '$S' holds this tree ($CI): give a directory outside it" >&2
+    exit 2
+    ;;
+esac
+mkdir -p "$S" && [ -d "$S" ] || {
+    echo "marker-check-test.sh: cannot make the SCRATCH directory '$S'" >&2
+    exit 2
+}
 CHECK="python3 $CI/tools/marker-check.py"
 LT=$(printf '%s' '<<<<' '<<<'); EQ=$(printf '%s' '====' '==='); GT=$(printf '%s' '>>>>' '>>>'); BAR=$(printf '%s' '||||' '|||')
 failed=0

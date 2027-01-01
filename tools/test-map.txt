@@ -38,7 +38,7 @@
 
 # The boots every kernel, library or service change shows in first.
 @boot-x86 = boot64-test quickboot64-test
-@boot-a64 = aarch64-test
+@boot-a64 = aarch64-test aarch64-keys-test
 @boot-rv = riscv64-test
 @boot = @boot-x86 @boot-a64
 @default = @boot
@@ -47,14 +47,14 @@
 
 # The loaders and what they hand the kernel.
 @loader-x86 = @boot-x86 boot64-uefi-test uefi-menu64-test bios-menu64-test secureboot64-test uefi-place64-test stage2-test big64-test crashrec64-test crashwords64-test stick64-test stickinstall64-test satainstall64-test install64-test ab64-test hibernate64-uefi-test la57-64-test
-@loader-a64 = aarch64-uefi-test aarch64-menu-test aarch64-secureboot-test aarch64-crashrec-test aarch64-keys-test
+@loader-a64                         = aarch64-uefi-test aarch64-menu-test aarch64-secureboot-test aarch64-crashrec-test
 
 # Files: TaajFS through the file service.
-@fs = boot64-test fstools64-test fsbench64-test attrs64-test query64-test live64-test watch64-test times64-test handles64-test longnames64-test trimdisk64-test scrub64-test discard64-test shrink64-test snapshot64-test logspace64-test kill64-test diskfail64-test stall64-test gpt64-test mnt64-test aarch64-fstools-test aarch64-longnames-test aarch64-snapshot-test aarch64-shrink-test aarch64-stall-test aarch64-mnt-test aarch64-trimdisk-test
-@fs-crypt = tfscrypt64-test aarch64-tfscrypt-test crypt-root64-test crypt-restart64-test aarch64-crypt-restart-test volumekept64-test
+@fs = boot64-test fstools64-test fsbench64-test attrs64-test query64-test live64-test watch64-test times64-test handles64-test longnames64-test trimdisk64-test scrub64-test discard64-test shrink64-test snapshot64-test logspace64-test kill64-test diskfail64-test stall64-test gpt64-test mnt64-test aarch64-fstools-test aarch64-longnames-test aarch64-snapshot-test aarch64-shrink-test aarch64-stall-test aarch64-mnt-test aarch64-trimdisk-test aarch64-handles-test aarch64-times-test
+@fs-crypt                           = tfscrypt64-test aarch64-tfscrypt-test crypt-root64-test crypt-restart64-test aarch64-crypt-restart-test
 @fs-foreign = mnt64-test aarch64-mnt-test mntusb64-test fatcheck ext4check ntfscheck
 # Disk drivers: each disk kind, a driver killed or hung, TRIM, failures.
-@block = ahci64-test nvme64-test sdhci64-test kill64-test discard64-test stall64-test aarch64-stall-test diskfail64-test trimdisk64-test satainstall64-test riscv64-disk-test
+@block = ahci64-test nvme64-test sdhci64-test kill64-test discard64-test stall64-test aarch64-stall-test diskfail64-test trimdisk64-test satainstall64-test riscv64-disk-test aarch64-trimdisk-test
 # handtest64: Milestones 1 and 2's tests by hand, typed on the PC they are
 # done on: live from the stick, installed, the services restarted.
 @install = install64-test ab64-test stick64-test stickinstall64-test satainstall64-test gpt64-test handtest64-test
@@ -66,7 +66,7 @@
 
 # Scheduling, threads, IPC.
 @sched = smp64-test schedbench64-test ipcbench64-test ipcparts64-test wakeparts64-test aarch64-wakeparts-test thread64-test aarch64-thread-test tlbstress64-test numa64-test aarch64-numa-test aarch64-cpuoff-test idle64-test vector64-test
-@ipc = ipcbench64-test ipcparts64-test portrace64-test aarch64-portrace-test race64-test aarch64-race-test wakeparts64-test
+@ipc = ipcbench64-test ipcparts64-test portrace64-test aarch64-portrace-test race64-test aarch64-race-test wakeparts64-test aarch64-wakeparts-test
 # The sandbox-escape fuzzers and the system-call fuzzer.
 @escape = escape64-test aarch64-escape-test race64-test aarch64-race-test raceescape64-test aarch64-raceescape-test viewescape64-test aarch64-viewescape-test keyescape64-test aarch64-keyescape-test settingsescape64-test aarch64-settingsescape-test displayescape64-test aarch64-displayescape-test fuzz64-test aarch64-fuzz-test portrace64-test aarch64-portrace-test
 
@@ -74,14 +74,14 @@
 @nic = net64-test virtio-modern64-test e1000-64-82540em-test e1000-64-82574l-test aarch64-e1000-test net-usb64-test aarch64-net-test riscv64-net-test aarch64-noncoherent-test netdebug-cards64-test
 @net = @nic ip64-test tcp64-test ipv6-64-test route64-test netinfo64-test lossy64-test netstress64-test http64-test tls64-test aarch64-ip-test aarch64-tcp-test aarch64-ipv6-test aarch64-route-test aarch64-netinfo-test aarch64-lossy-test aarch64-http-test aarch64-tls-test e1000-64-ip-test e1000-64-tcp-test e1000-64-ipv6-test netbench64-test
 @ssh = ssh64-test aarch64-ssh-test sshd64-test aarch64-sshd-test git-ssh64-test aarch64-git-ssh-test
-@tls = tls64-test aarch64-tls-test browse64-test netsurf-web64-test
+@tls = tls64-test aarch64-tls-test browse64-test netsurf-web64-test repo64-test
 @netdebug = netdebug64-test netdebug-cards64-test aarch64-netdebug-test riscv64-netdebug-test
 
 # The desktop.
 @display = screen64-test aarch64-screen-test monitors64-test mode64-test gui64-test aarch64-gui-test deskbench64-test screenoff64-test displayescape64-test aarch64-displayescape-test
 @gui = @display edit64-test aarch64-edit-test cwindow64-test clipboard64-test languages64-test aarch64-languages-test aarch64-touch-test chooser64-test chooser-view64-test chooser-media64-test paint64-test browse64-test netsurf-window64-test
 @text = languages64-test aarch64-languages-test gui64-test aarch64-gui-test edit64-test aarch64-edit-test
-@input = gui64-test aarch64-gui-test screen64-test aarch64-screen-test aarch64-touch-test usb64-test bt-sim64-test languages64-test aarch64-keys-test
+@input = gui64-test aarch64-gui-test screen64-test aarch64-screen-test aarch64-touch-test usb64-test bt-sim64-test languages64-test aarch64-keys-test aarch64-languages-test
 
 # Sound and films.
 @audio = audio64-test audioextra64-test usbaudio64-test audioswitch64-test speech64-test aarch64-sound-test video64-test volumekept64-test
@@ -111,7 +111,7 @@
 @libc = conformance64-test aarch64-conformance-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test ground2-64-test aarch64-ground2-test eintr64-test aarch64-eintr-test handles64-test aarch64-handles-test pipe64-test aarch64-pipe-test jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test thread64-test aarch64-thread-test tools64-test paths-check
 @shell = pipe64-test aarch64-pipe-test jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test tools64-test eintr64-test aarch64-eintr-test
 # Shared libraries, prepared images, linked programs.
-@dyn = imaged64-test aarch64-imaged-test dynpaged64-test aarch64-dynpaged-test std64-test aarch64-std-test cxx64-test aarch64-cxx-test clang64-test
+@dyn = imaged64-test aarch64-imaged-test dynpaged64-test aarch64-dynpaged-test std64-test aarch64-std-test cxx64-test aarch64-cxx-test clang64-test aarch64-clang-test
 # The compilers and build tools running on TheTaaJ.
 @build-tools = tcc64-test aarch64-tcc-test make64-test aarch64-make-test libmake64-test aarch64-libmake-test ninja64-test aarch64-ninja-test cmake64-test aarch64-cmake-test cmake-cxx64-test aarch64-cmake-cxx-test nasm64-test aarch64-nasm-test clang64-test llvm64-test rustc64-test aarch64-clang-test aarch64-llvm-test aarch64-rustc-test git64-test aarch64-git-test
 @apps = netsurf64-test netsurf-window64-test netsurf-web64-test sc64-test wordgrinder64-test docread64-test mesa64-test llvmpipe64-test aarch64-mesa-test
@@ -125,10 +125,18 @@
 kernel/abi/                         @kernel @libc !full
 kernel/kernel64/src/                @kernel
 kernel/kernel64/Cargo.toml          @kernel
-kernel/kernel64/*.ld                @kernel
-kernel/kernel64/linker.ld           @loader-x86
-kernel/kernel64/linker-aarch64.ld   @loader-a64
-kernel/kernel64/linker-riscv64.ld   riscv64-disk-test
+kernel/kernel64/linker*.ld          -
+kernel/kernel64/linker.ld           @boot-x86 @loader-x86 smp64-test boot64-uefi-test @faults
+kernel/kernel64/linker-aarch64.ld   @boot-a64 @loader-a64
+kernel/kernel64/linker-riscv64.ld   @boot-rv riscv64-disk-test
+kernel/kernel64/linker-armv7.ld     armv7-test
+kernel/kernel64/linker-i686.ld      i686-test
+kernel/kernel64/linker-loongarch64.ld loongarch64-test
+kernel/kernel64/linker-mips64el.ld  mips64el-test
+kernel/kernel64/linker-powerpc64le.ld ppc64le-test
+kernel/kernel64/linker-riscv32.ld   riscv32-test
+kernel/kernel64/linker-s390x.ld     s390x-test
+kernel/kernel64/linker-sparc64.ld   sparc64-test
 # Each CPU's own code: its boots.
 kernel/kernel64/src/arch/x86_64/    @boot-x86 boot64-uefi-test la57-64-test smp64-test @faults big64-test
 kernel/kernel64/src/arch/x86/       @boot-x86 boot64-uefi-test la57-64-test smp64-test @faults i686-test
@@ -142,6 +150,13 @@ kernel/kernel64/src/arch/s390x/     s390x-test
 kernel/kernel64/src/arch/sparc64/   sparc64-test
 kernel/kernel64/src/arch/mod.rs     @kernel
 kernel/kernel64/src/arch/irq.rs     @kernel @pci
+kernel/kernel64/src/arch/x86_64/watchdog.rs hang64-test @crash
+kernel/kernel64/src/arch/aarch64/watchdog.rs aarch64-hang-test @crash
+kernel/kernel64/src/arch/aarch64/pnmi.rs aarch64-hang-test sysrq64-test
+kernel/kernel64/src/arch/*/energy.rs cpupower64-test aarch64-power-test
+kernel/kernel64/src/arch/*/debugregs.rs @debug
+kernel/kernel64/src/arch/*/cmos.rs  basics64-test times64-test
+kernel/kernel64/src/arch/watchdog_none.rs @boot
 kernel/kernel64/src/aarch64.rs      @boot-a64 aarch64-uefi-test
 kernel/kernel64/src/gic.rs          @boot-a64 aarch64-its-test aarch64-pci-test aarch64-cpuoff-test
 kernel/kernel64/src/psci.rs         @boot-a64 aarch64-power-test aarch64-cpuoff-test
@@ -239,17 +254,20 @@ kernel/kernel64/src/dump.rs         @crash
 kernel/kernel64/src/backtrace.rs    @crash @debug
 kernel/kernel64/src/symbols.rs      @crash @debug big64-test
 kernel/kernel64/src/watchdog.rs     hang64-test aarch64-hang-test @crash
-kernel/kernel64/src/hangs.rs        hang64-test aarch64-hang-test inithang64-test stall64-test
+kernel/kernel64/src/hangs.rs        hang64-test aarch64-hang-test inithang64-test stall64-test aarch64-stall-test
 kernel/kernel64/src/wdat.rs         hang64-test suspend64-test
 kernel/kernel64/src/sbsawdt.rs      aarch64-hang-test
 kernel/kernel64/src/pnmi.rs         hang64-test aarch64-hang-test sysrq64-test
 kernel/kernel64/src/netdebug*       @netdebug
 kernel/kernel64/src/netcons*        @netdebug
+kernel/kernel64/src/netdebug/       @netdebug
+kernel/kernel64/src/netcons/        @netdebug
 kernel/kernel64/src/gdbstub*        gdb64-test @netdebug
 kernel/kernel64/src/debug.rs        @debug
 kernel/kernel64/src/hwdebug.rs      @debug
 kernel/kernel64/src/tracing.rs      @observe
-kernel/kernel64/src/perf*           profile64-test aarch64-profile-test
+kernel/kernel64/src/perf.rs         cpupower64-test thermal64-test @sched
+kernel/kernel64/src/perf/           cpupower64-test thermal64-test @sched
 kernel/kernel64/src/log*            @observe
 kernel/kernel64/src/account.rs      top64-test aarch64-top-test
 kernel/kernel64/src/hibernate.rs    @hibernate
@@ -289,6 +307,7 @@ kernel/kernel64/src/irqtime.rs      @sched top64-test
 # The kernel's own build, tests and scripts: the scripts are chosen by
 # the Makefile rules and scripts that name them (tools/quick-test.py).
 kernel/kernel64/scripts/            -
+kernel/kernel64/scripts/rustc-remap.sh @kernel
 kernel/kernel64/scripts/qemu-boot.sh @boot-x86 smp64-test net64-test gui64-test hibernate64-test
 kernel/kernel64/scripts/aarch64-boot.sh @boot-a64 aarch64-net-test aarch64-gui-test aarch64-keys-test
 kernel/kernel64/scripts/key-names.py @boot gui64-test
@@ -331,7 +350,7 @@ acpi/                               @acpi @boot-x86
 aml/                                @acpi @boot-x86
 ahci/                               ahci64-test kill64-test discard64-test stall64-test satainstall64-test diskfail64-test
 nvme/                               nvme64-test kill64-test discard64-test stall64-test diskfail64-test
-sdhci/                              sdhci64-test kill64-test
+sdhci/                              sdhci64-test
 virtio/                             @kernel @nic @block @display aarch64-sound-test aarch64-touch-test virtio-modern64-test
 bluetooth/                          bt-sim64-test @usb
 usb/                                @usb
@@ -339,13 +358,13 @@ hid/                                @input @usb
 input/                              @input @boot
 e1000/                              @nic @netdebug
 rtl8168/                            netdebug-cards64-test
-net/                                @net @ssh
-http/                               http64-test aarch64-http-test browse64-test git64-test @tls @apps
+net/                                @net @ssh kill64-test
+http/                               http64-test aarch64-http-test browse64-test @tls @apps repo64-test githttp64-test
 cookies/                            browse64-test netsurf-web64-test
 html/                               browse64-test
 gitwire/                            git64-test aarch64-git-test git-ssh64-test aarch64-git-ssh-test
 mail/                               mail64-test
-tls/                                @tls @ssh git64-test
+tls/                                @tls @ssh repo64-test githttp64-test
 ssh/                                @ssh
 wifi/                               wifi64-test
 console/                            @boot @display @text
@@ -395,6 +414,7 @@ devices/src/runtime_pm.rs           @power @nic
 devices/src/savings.rs              @power
 devices/src/suspend_hold.rs         @power suspend64-test
 devices/src/route_answer.rs         @init devmgr64-test
+devices/drivers.table               manydev64-test @pci @usb @block @nic
 keyring/                            @keys
 tpm2/                               @keys
 users/                              @users
@@ -411,6 +431,7 @@ fuzz/                               -
 bench/                              -
 documentation/                      -
 targets/                            i686-test armv7-test riscv32-test mips64el-test ppc64le-test
+targets/x86_64-unknown-none-hardfloat.json @boot @libc @dyn !full
 servers/                            -
 modules/                            -
 shared/                             -
@@ -421,7 +442,7 @@ toolchain                           -
 # ---- The programs and their library -------------------------------------
 
 # The library every program links (the taaj crate).
-user/src/                           @boot
+user/src/*.rs                       @boot
 user/src/lib.rs                     @boot @libc
 user/src/allocator.rs               @boot @mem @libc
 user/src/sync.rs                    @sched @libc
@@ -457,7 +478,7 @@ user/src/keys.rs                    @input
 user/src/pty.rs                     @ssh @shell
 user/src/session.rs                 @users
 user/src/settings.rs                settingsescape64-test aarch64-settingsescape-test @gui @audio
-user/src/settings_retry.rs          settingsescape64-test @audio
+user/src/settings_retry.rs          settingsescape64-test @audio aarch64-settingsescape-test
 user/src/swap.rs                    @mem
 user/src/images.rs                  @dyn
 user/src/signed.rs                  @pkg
@@ -466,23 +487,23 @@ user/src/bonds_kept.rs              @net
 user/src/wifi_kept.rs               wifi64-test
 user/src/bin/                       -
 # Services every boot starts: their own parts besides what types them.
-user/src/bin/init.rs                @init @power
-user/src/bin/fs.rs                  @fs @fs-crypt
-user/src/bin/keeper.rs              @fs @crash
+user/src/bin/init.rs                @init @power devmgr64-test manydev64-test kill64-test pagerrestart64-test crypt-restart64-test aarch64-crypt-restart-test
+user/src/bin/fs.rs                  @fs @fs-crypt paged64-test aarch64-paged-test pagerrestart64-test dynpaged64-test aarch64-dynpaged-test
+user/src/bin/keeper.rs              @fs @crash inithang64-test manydev64-test
 user/src/bin/blk.rs                 @block @fs
 user/src/bin/ahci.rs                ahci64-test kill64-test satainstall64-test
 user/src/bin/nvme.rs                nvme64-test kill64-test
 user/src/bin/sdhci.rs               sdhci64-test
-user/src/bin/usbstorage.rs          mntusb64-test stick64-test stickinstall64-test
+user/src/bin/usbstorage.rs          mntusb64-test stick64-test stickinstall64-test kill64-test
 user/src/bin/net.rs                 @net
-user/src/bin/nic.rs                 @nic
+user/src/bin/nic.rs                 @nic kill64-test
 user/src/bin/e1000.rs               @nic
 user/src/bin/rtl8168.rs             netdebug-cards64-test
 user/src/bin/usbnet.rs              net-usb64-test
 user/src/bin/netfilter.rs           @net
 user/src/bin/display.rs             @display
 user/src/bin/gpu.rs                 @display
-user/src/bin/gpu/                   @display
+user/src/bin/gpu/                   @display mesa64-test
 user/src/bin/bochs.rs               @display
 user/src/bin/igfx.rs                mode64-test
 user/src/bin/wm.rs                  @gui
@@ -490,7 +511,7 @@ user/src/bin/shell.rs               @boot @shell @gui
 user/src/bin/shell/                 @boot @users
 user/src/bin/term.rs                @gui @text
 user/src/bin/vconsole.rs            @boot @display
-user/src/bin/kbd.rs                 @input @boot-x86
+user/src/bin/kbd.rs                 @input @boot-x86 volumekept64-test
 user/src/bin/hid.rs                 @input
 user/src/bin/usbhid.rs              @input @usb
 user/src/bin/usb.rs                 @usb
@@ -507,10 +528,17 @@ user/src/bin/swapd.rs               @mem
 user/src/bin/keyd.rs                @keys
 user/src/bin/tpmd.rs                @keys
 user/src/bin/logind.rs              @users
-user/src/bin/settingsd.rs           settingsescape64-test aarch64-settingsescape-test @gui
+user/src/bin/settingsd.rs           settingsescape64-test aarch64-settingsescape-test @gui volumekept64-test
 user/src/bin/volumed.rs             volumekept64-test @audio
 user/src/bin/registry.rs            @init
-user/src/bin/dev.rs                 @pci @usb devmgr64-test
+user/src/bin/dev.rs                 handles64-test aarch64-handles-test
+user/src/bin/gpio.rs                platform64-test
+user/src/bin/i2chid.rs              platform64-test thermal64-test @input
+user/src/bin/proc.rs                handles64-test aarch64-handles-test
+user/src/bin/usbserial.rs           usb64-test
+user/src/bin/usbbt.rs               bt-sim64-test
+user/src/bin/btsim.rs               bt-sim64-test
+user/src/bin/wlan.rs                wifi64-test
 user/src/bin/hibernate.rs           @hibernate
 user/src/bin/power.rs               @power
 user/src/bin/powerwatch.rs          @power
@@ -568,7 +596,7 @@ libc/build.taaj                     libmake64-test aarch64-libmake-test
 
 # ---- Ports ---------------------------------------------------------------
 
-ports/llvm/                         @dyn llvm64-test aarch64-clang-test aarch64-llvm-test llvmpipe64-test
+ports/llvm/                         @dyn llvm64-test aarch64-clang-test aarch64-llvm-test llvmpipe64-test lldb64-test aarch64-lldb-test debugserver64-test rustc64-test aarch64-rustc-test cmake-cxx64-test aarch64-cmake-cxx-test
 ports/rustc/                        rustc64-test aarch64-rustc-test
 ports/rust/                         std64-test aarch64-std-test
 ports/cargo/                        cargo64-test
@@ -579,7 +607,7 @@ ports/ninja/                        ninja64-test aarch64-ninja-test cmake64-test
 ports/cmake/                        cmake64-test aarch64-cmake-test cmake-cxx64-test aarch64-cmake-cxx-test
 ports/nasm/                         nasm64-test aarch64-nasm-test
 ports/git/                          git64-test aarch64-git-test git-ssh64-test aarch64-git-ssh-test
-ports/zlib/                         tcc64-test aarch64-tcc-test ground2-64-test aarch64-ground2-test git64-test
+ports/zlib/                         tcc64-test aarch64-tcc-test ground2-64-test aarch64-ground2-test git64-test aarch64-git-test
 ports/netsurf/                      netsurf64-test netsurf-window64-test netsurf-web64-test
 ports/expat/                        docread64-test
 ports/minizip/                      docread64-test
@@ -603,6 +631,15 @@ ports/monocypher/                   @crypto
 Cargo.toml                          @boot
 Cargo.lock                          @boot
 rust-toolchain.toml                 @kernel @libc !full
+kernel/kernel64/rust-toolchain.toml @kernel @libc !full
+user/rust-toolchain.toml            @kernel @libc !full
+kernel/kernel64/.cargo/             @kernel
+kernel/kernel64/mips64el-*.json     mips64el-test
+kernel/kernel64/powerpc64le-*.json  ppc64le-test
+kernel/kernel64/sparc64-*.json      sparc64-test
+librt/                              -
+.cargo/                             -
+.gitattributes                      -
 tools/idl/                          @boot idl-check
 tools/handtest/                     handtest64-test
 tools/mkiso/                        @boot @loader-x86
@@ -613,6 +650,24 @@ tools/test64.sh                     -
 tools/part-time.sh                  -
 tools/*.py                          -
 tools/*.sh                          -
+tools/rustc-remap.sh                @boot @libc paths-check
+tools/rustc-remap/                  @boot @libc paths-check
+tools/tpm-legacy/                   tpmupdate64-test
+tools/cpbig/                        -
+tools/fs-suspend/                   -
+tools/nettap/                       -
+tools/schedbench-linux/             -
+tools/smallfiles/                   -
+tools/marker-check.allow            -
+**/.gitignore                       -
+kernel/LICENSE                      -
+tools/hosts.default                 @net
+tools/kernel-sign.c                 @boot @loader-x86 @loader-a64
+tools/*.c                           -
+tools/*.awk                         -
+tools/*.mk                          -
+tools/*.rs                          -
+tools/esptool/                      -
 tools/*.txt                         -
 tools/faults.py                     diskfail64-test
 tools/coverage.py                   coverage

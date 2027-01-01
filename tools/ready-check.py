@@ -12,6 +12,8 @@ were lost to them, each found after its 25-minute test (entry 283):
   - tools/lanes-check.py, which merge-item.py runs before merging;
   - no conflict marker line left in any tracked file
     (tools/marker-check.py; boot-arch-join's stray rows markers);
+  - every test64 part named in tools/test-map.txt, the map a branch's
+    quick test reads (tools/quick-test.py --check-map, quick-tests-1);
   - every Cargo.lock in step with its Cargo.toml: a build that has to
     write one leaves the tree changed, and merge-item.py merges nothing
     (devices-audio: a new dependency of `devices`, libc/Cargo.lock);
@@ -182,6 +184,20 @@ def self_tests():
             problems.append(f"{tool} --self-test: " + " / ".join(said[-3:]))
 
 
+def test_map():
+    """Every test64 part is named in tools/test-map.txt, and every target
+    the map names is a Makefile target (tools/quick-test.py --check-map,
+    quick-tests-1): a new part left out of the map would never be chosen
+    by a branch's quick test. Where the branch has no quick-test.py yet,
+    nothing to check."""
+    if not os.path.exists(os.path.join(ROOT, "tools", "quick-test.py")):
+        return
+    done = subprocess.run(["python3", "-I", "tools/quick-test.py", "--check-map"], cwd=ROOT, capture_output=True, text=True)
+    if done.returncode != 0:
+        said = [l for l in (done.stdout + done.stderr).splitlines() if l.strip()]
+        problems.append(" / ".join(said[-4:]))
+
+
 def unsafe():
     done = subprocess.run(["make", "--no-print-directory", "unsafe-check"], cwd=ROOT, capture_output=True, text=True)
     if done.returncode != 0:
@@ -203,6 +219,7 @@ markers()
 makefile_order()
 locks()
 self_tests()
+test_map()
 channels_self_test()
 toolchains()
 if FULL:

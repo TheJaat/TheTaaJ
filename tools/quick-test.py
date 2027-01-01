@@ -81,7 +81,31 @@ DEFAULT_HOST_SECONDS = 60
 STALE_SECONDS = 3600
 BUILD_LOCK = ["flock", "/tmp/taaj-build.lock", "systemd-run", "--user", "--scope", "-q",
               "-p", "CPUQuota=400%", "-p", "IOWeight=50", "-p", "MemoryMax=4G", "nice", "-n", "15"]
-BOOT_LOCK = ["flock", "/tmp/taaj-test64.lock", "flock", "/tmp/taaj-build.lock", "nice", "-n", "19"]
+# Every step runs in a memory-capped scope, so that no one step can take
+# the shared machine down (2027-01-01: WSL went down to the OOM killer,
+# set off by a 5.4 GB python3 - this tool's own planner, in a bug since
+# fixed; quick-tests-1's Bugs, 7). A boot's QEMU gets 6 GB: test64's
+# largest guest is bigmem's 4 GB (i686-test's 8 GB is outside test64).
+BOOT_LOCK = ["flock", "/tmp/taaj-test64.lock", "flock", "/tmp/taaj-build.lock", "systemd-run", "--user", "--scope", "-q",
+             "-p", "MemoryMax=6G", "-p", "IOWeight=50", "nice", "-n", "19"]
+CHECK_SCOPE = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=2G", "nice", "-n", "15"]
+# The planner's own heap: a Makefile's expansion running away fails here,
+# alone, with a MemoryError, not in the OOM killer.
+PLANNER_DATA_MAX = 3 << 30
+
+
+def limit_self():
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
+    if soft == resource.RLIM_INFINITY or soft > PLANNER_DATA_MAX:
+        resource.setrlimit(resource.RLIMIT_DATA, (PLANNER_DATA_MAX, hard))
+
+
+def unlimit_child():
+    """For the programs run: the planner's own cap is not theirs (their
+    scopes cap them)."""
+    import resource
+    resource.setrlimit(resource.RLIMIT_DATA, (resource.getrlimit(resource.RLIMIT_DATA)[1],) * 2)
 # A file's stem that names nothing in particular.
 STEM_STOP = {"mod", "lib", "main", "test", "tests", "boot", "common", "user", "util", "arch", "config",
              "build", "entry", "context", "spec", "smp", "mmu", "timer", "traps", "controller", "energy"}
@@ -96,7 +120,7 @@ class Git:
         self.path = path
 
     def run(self, *args, check=True):
-        done = subprocess.run(["git", *args], cwd=self.path, capture_output=True, text=True)
+        done = subprocess.run(["git", *args], cwd=self.path, capture_output=True, text=True, preexec_fn=unlimit_child)
         if check and done.returncode != 0:
             raise RuntimeError(f"git {' '.join(args)} (in {self.path}): {done.stderr.strip()}")
         return done.stdout if done.returncode == 0 else None
@@ -115,15 +139,18 @@ class Git:
         if not paths:
             return {}
         done = subprocess.run(["git", "cat-file", "--batch"], cwd=self.path, capture_output=True,
-                              input="".join(f"{rev}:{p}\n" for p in paths).encode())
+                              input="".join(f"{rev}:{p}\n" for p in paths).encode(), preexec_fn=unlimit_child)
+        if done.returncode != 0:
+            raise RuntimeError(f"git cat-file --batch at {rev} (in {self.path}): {done.stderr.decode(errors='replace').strip()}")
         out, data, i = {}, done.stdout, 0
         for p in paths:
             end = data.index(b"\n", i)
             head = data[i:end].split()
             i = end + 1
-            if len(head) == 3 and head[1] == b"blob":
+            if len(head) == 3:   # any object has a body; only a blob's is kept
                 size = int(head[2])
-                out[p] = data[i:i + size].decode("utf-8", "replace")
+                if head[1] == b"blob":
+                    out[p] = data[i:i + size].decode("utf-8", "replace")
                 i += size + 1
         return out
 
@@ -149,16 +176,30 @@ class Git:
 # ---- the Makefile ------------------------------------------------------------
 
 class Makefile:
-    """The rules, variables and test64 parts of one Makefile's text."""
+    """The rules, variables and test64 parts of one Makefile's text.
 
-    ASSIGN = re.compile(r"^(?:export\s+|override\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:::=|:=|\?=|\+=|!=|=)\s*(.*)$")
+    Every place a name is set or a target's rule is, is kept: a variable
+    set again (`+=`, an `else` branch) or a target with two rules (the
+    `ifneq (HAVE_LLDB)` pattern: a FAIL rule, then the real one) is
+    claimed by each of its lines, and a variable's value is every
+    branch's joined. A `define` is a variable (used by `$(call NAME,...)`),
+    a pattern rule is kept as a pattern, a target-specific variable line
+    (`std64-test: TEST_LIBC_PACKAGE = yes`) belongs to its targets. A
+    changed line none of them claims is said by unclaimed()."""
+
+    ASSIGN = re.compile(r"^(?:export\s+|override\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*(::=|:=|\?=|\+=|!=|=)\s*(.*)$")
     CONDITIONAL = re.compile(r"^\s*(ifeq|ifneq|ifdef|ifndef|else|endif)\b")
 
     def __init__(self, text):
         self.text = text
         self.lines = text.split("\n")
-        self.vars = {}        # name: (value, first line, last line)
-        self.rules = {}       # target: (first line, last line, text, prerequisites)
+        self.vars = {}        # name: value, as make has it at the end
+        self.others = {}      # name: [values of its other settings]
+        self.var_lines = {}   # name: [(first line, last line)]
+        self.rules = {}       # target: (first line, last line, every rule's text, prerequisites)
+        self.extents = {}     # target: [(first line, last line)], its rules and its own variables
+        self.patterns = []    # (target pattern, first line, last line, text, prerequisites)
+        self.claimed = []     # (first, last): lines that are no one's rule (.PHONY and the like)
         self._parse()
 
     def _joined(self, i):
@@ -175,22 +216,54 @@ class Makefile:
                 break
         return " ".join(parts), j
 
+    def _set(self, name, value, first, last, append):
+        # Expanded as make would (the last setting wins, += appends); the
+        # other settings (an `else` branch) are kept apart in `others`, only
+        # searched, never expanded: joining them into the value made
+        # self-referring variables expand exponentially (quick-tests-1's
+        # Bugs, 7).
+        # In an else branch, the first branch's value is kept (the usual
+        # case is `ifeq ($(HAVE_CC),yes) ... else X = (empty) endif`: the
+        # tool's answer should be the build that has the thing).
+        old = self.vars.get(name)
+        if old is not None and not append and old != value and any(self._else):
+            self.others.setdefault(name, []).append(value)
+        else:
+            if old is not None and not append and old != value:
+                self.others.setdefault(name, []).append(old)
+            self.vars[name] = (old + " " + value) if old and append else value
+        self.var_lines.setdefault(name, []).append((first, last))
+
     def _parse(self):
         i = 0
+        self._else = []   # for each open conditional: in its else branch?
         while i < len(self.lines):
             line = self.lines[i]
+            c = self.CONDITIONAL.match(line)
+            if c and not line.startswith("\t"):
+                if c.group(1) == "endif":
+                    self._else = self._else[:-1]
+                elif c.group(1) == "else":
+                    if self._else:
+                        self._else[-1] = True
+                else:
+                    self._else.append(False)
             if not line or line.startswith("\t") or line.startswith("#") or self.CONDITIONAL.match(line) \
-                    or line.startswith("define ") or line.startswith("include ") or line.startswith("-include"):
+                    or line.startswith(("include ", "-include", "vpath", "export ", "unexport ")) and "=" not in line:
                 i += 1
+                continue
+            m = re.match(r"^define\s+([A-Za-z_][A-Za-z0-9_.-]*)", line)
+            if m:
+                j = i + 1
+                while j < len(self.lines) and not self.lines[j].startswith("endef"):
+                    j += 1
+                self._set(m.group(1), "\n".join(self.lines[i + 1:j]), i + 1, j + 1, False)
+                i = j + 1
                 continue
             text, j = self._joined(i)
             m = self.ASSIGN.match(text)
             if m and ":" not in text.split("=", 1)[0].rstrip(":+?!"):
-                name, value = m.group(1), m.group(2).strip()
-                old = self.vars.get(name)
-                if text.split("=", 1)[0].rstrip().endswith("+") and old:
-                    value = old[0] + " " + value
-                self.vars[name] = (value, i + 1, j)
+                self._set(m.group(1), m.group(3).strip(), i + 1, j, m.group(2) == "+=")
                 i = j
                 continue
             head = re.match(r"^([^:=#]+?)\s*::?(?!=)(.*)$", text)
@@ -198,11 +271,15 @@ class Makefile:
                 i = j
                 continue
             rest = head.group(2)
-            # A target-specific variable (`a b: PATH := ...`) is no rule.
-            if self.ASSIGN.match(rest.strip()) and not re.match(r"^\s*[\w./$()%-]+\s*:", rest):
+            targets = self.expand(head.group(1)).split()
+            # A target-specific variable (`a b: PATH := ...`): its targets' line.
+            if self.ASSIGN.match(rest.strip()) and not re.match(r"^\s*[\w./$()%-]+\s*:(?!=)", rest):
+                for target in targets:
+                    self.extents.setdefault(target, []).append((i + 1, j))
                 i = j
                 continue
-            if ":" in rest and not rest.lstrip().startswith("="):  # static pattern: T: PAT: PREREQS
+            # A static pattern rule: T: PAT: PREREQS (not a `$(X:a=b)` reference).
+            if re.match(r"^\s*[^\s$]*%[^\s]*\s*:", rest):
                 rest = rest.split(":", 1)[1]
             k = j
             while k < len(self.lines):
@@ -218,18 +295,46 @@ class Makefile:
                         k = ahead
                         continue
                 break
+            # Trailing conditional lines belong to what follows, not this rule.
+            # (only an opener: a trailing else or endif closes the rule's own)
+            while k > j and re.match(r"^\s*(ifeq|ifneq|ifdef|ifndef)\b", self.lines[k - 1]):
+                k -= 1
             body = "\n".join(self.lines[i:k])
-            prereqs = self.expand(rest.split("|")[0] + " " + (rest.split("|")[1] if "|" in rest else "")).split()
-            for target in self.expand(head.group(1)).split():
-                if "%" in target or target.startswith("."):
+            prereqs = self.expand(rest.replace("|", " ")).split()
+            special = [t for t in targets if t.startswith(".") and "/" not in t]
+            if special:
+                # .PHONY and the like: claimed, nobody's rule - the first
+                # .PHONY lists 172 targets, and a branch adding its new
+                # test there is not a change to all of them (the second
+                # code review). The new test is chosen by its own rule.
+                self.claimed.append((i + 1, k))
+                i = k
+                continue
+            for target in targets:
+                if "%" in target:
+                    self.patterns.append((target, i + 1, k, body, prereqs))
                     continue
-                if target in self.rules:  # a second rule for one target: both its texts
+                self.extents.setdefault(target, []).append((i + 1, k))
+                if target in self.rules:
                     first, last, old_text, old_pre = self.rules[target]
-                    self.rules[target] = (first, last, old_text + "\n" + body, old_pre + prereqs, )
-                    self.rules.setdefault("\0extra", []).append((target, i + 1, k))
+                    self.rules[target] = (first, last, old_text + "\n" + body, old_pre + prereqs)
                 else:
                     self.rules[target] = (i + 1, k, body, prereqs)
             i = k
+
+    EXPAND_MAX = 1 << 20   # a value this long is a runaway expansion, not a Makefile's
+
+    def _var(self, name, depth):
+        """NAME's value, expanded; a name already being expanded (X = $(X) y)
+        gives nothing rather than recursing."""
+        active = self.__dict__.setdefault("_active", set())
+        if name in active:
+            return ""
+        active.add(name)
+        try:
+            return self.expand(self.vars.get(name, ""), depth + 1)
+        finally:
+            active.discard(name)
 
     def expand(self, text, depth=0):
         """Variables and the few functions the rules use, expanded. An $(if)
@@ -259,6 +364,8 @@ class Makefile:
                 j += 1
             out.append(self._call(text[i + 2:j - 1], depth))
             i = j
+            if sum(map(len, out)) > self.EXPAND_MAX:
+                raise RuntimeError(f"Makefile: expanding {text[:60]!r} passed {self.EXPAND_MAX} bytes")
         return "".join(out)
 
     def _args(self, text):
@@ -302,10 +409,10 @@ class Makefile:
             return ""
         m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*):(.*)=(.*)$", inner)
         if m:
-            value = self.expand(self.vars.get(m.group(1), ("",))[0], depth + 1)
+            value = self._var(m.group(1), depth)
             return " ".join(self._subst_ref(w, m.group(2), m.group(3)) for w in value.split())
         name = self.expand(inner, depth + 1)
-        return self.expand(self.vars.get(name, ("",))[0], depth + 1)
+        return self._var(name, depth)
 
     @staticmethod
     def _subst_ref(word, pattern, replacement):
@@ -318,45 +425,86 @@ class Makefile:
         return word
 
     def parts(self):
-        value = self.vars.get("TEST64_PARTS", ("",))[0]
+        value = self.vars.get("TEST64_PARTS", "")
         return self.expand(value).split()
 
     def rule_of_line(self, number):
-        """The targets whose rule holds line NUMBER (1-based)."""
-        found = [t for t, r in self.rules.items() if t != "\0extra" and r[0] <= number <= r[1]]
-        for target, first, last in self.rules.get("\0extra", []):
-            if first <= number <= last:
-                found.append(target)
+        """The targets (and target patterns) whose rules or own variables
+        hold line NUMBER (1-based)."""
+        found = [t for t, spans in self.extents.items() if any(a <= number <= b for a, b in spans)]
+        found += [pat for pat, a, b, _, _ in self.patterns if a <= number <= b]
         return found
 
     def var_of_line(self, number):
-        return [n for n, (_, first, last) in self.vars.items() if first <= number <= last]
+        return [n for n, spans in self.var_lines.items() if any(a <= number <= b for a, b in spans)]
+
+    def unclaimed(self, number):
+        """Whether line NUMBER is code no rule, variable or define holds: a
+        conditional, an include, a line this parser does not read."""
+        if number < 1 or number > len(self.lines):
+            return False
+        line = self.lines[number - 1]
+        if not line.strip() or line.lstrip().startswith("#"):
+            return False
+        if any(a <= number <= b for a, b in self.claimed):
+            return False
+        return not self.rule_of_line(number) and not self.var_of_line(number)
+
+    def texts(self):
+        """(target or $(name), text) of every rule, pattern rule and
+        define: where a file or program can be named."""
+        out = [(t, r[2]) for t, r in self.rules.items()]
+        out += [(pat, text) for pat, _, _, text, _ in self.patterns]
+        out += [(f"$({n})", v) for n, v in self.vars.items() if "\n" in v]
+        out += [(f"$({n})", v) for n, vs in self.others.items() for v in vs]
+        return out
+
+    def direct_users_of_var(self, name):
+        """The targets whose own rule text names $(NAME) or $(call NAME,...)."""
+        use = re.compile(r"\$[({](?:call\s+)?" + re.escape(name) + r"[:,)}\s]")
+        found = {t for t, r in self.rules.items() if use.search(r[2])}
+        for t, spans in self.extents.items():
+            if any(use.search("\n".join(self.lines[a - 1:b])) for a, b in spans):
+                found.add(t)
+        return found
 
     def users_of_var(self, name, seen=None):
-        """The targets whose rule uses $(NAME), directly or through other
-        variables."""
+        """The targets whose rule uses $(NAME) or $(call NAME,...),
+        directly or through other variables and defines."""
         seen = seen if seen is not None else set()
         if name in seen:
             return set()
         seen.add(name)
-        use = re.compile(r"\$[({]" + re.escape(name) + r"[:)}]")
-        targets = {t for t, r in self.rules.items() if t != "\0extra" and use.search(r[2])}
-        for other, (value, _, _) in self.vars.items():
+        use = re.compile(r"\$[({](?:call\s+)?" + re.escape(name) + r"[:,)}\s]")
+        targets = {t for t, r in self.rules.items() if use.search(r[2])}
+        targets |= {pat for pat, _, _, text, prereqs in self.patterns if use.search(text)}
+        for t, spans in self.extents.items():
+            if any(use.search("\n".join(self.lines[a - 1:b])) for a, b in spans):
+                targets.add(t)
+        for other, value in list(self.vars.items()) + [(n, v) for n, vs in self.others.items() for v in vs]:
             if use.search(value):
                 targets |= self.users_of_var(other, seen)
         return targets
 
     def needing(self, targets):
-        """Every target whose prerequisites reach one of TARGETS."""
+        """Every target whose prerequisites reach one of TARGETS (a target
+        pattern reaches the prerequisites it matches)."""
         back = {}
         for t, r in self.rules.items():
-            if t == "\0extra":
-                continue
             for p in r[3]:
                 back.setdefault(p, set()).add(t)
+        for pat, _, _, _, prereqs in self.patterns:
+            for p in prereqs:
+                back.setdefault(p, set()).add(pat)
+        pats = [(t, re.compile("^" + re.escape(t).replace("%", ".+") + "$")) for t, *_ in self.patterns]
         found, todo = set(targets), list(targets)
         while todo:
-            for up in back.get(todo.pop(), ()):
+            t = todo.pop()
+            ups = set(back.get(t, ()))
+            if "%" in t:
+                rx = next((r for p, r in pats if p == t), None)
+                ups |= {u for p, us in back.items() if rx and rx.match(p) for u in us}
+            for up in ups:
                 if up not in found:
                     found.add(up)
                     todo.append(up)
@@ -496,7 +644,7 @@ class Change:
         self.merge_base = repo.merge_base(self.base, self.branch)
         if not self.merge_base:
             raise RuntimeError(f"{base} and {branch} have no merge base")
-        self.files = set(p for p in repo.run("diff", "--name-only", self.merge_base, self.branch).split("\n") if p)
+        self.files = set(p for p in repo.run("diff", "--no-renames", "--no-ext-diff", "--name-only", self.merge_base, self.branch).split("\n") if p)
         self.files.discard("kernel")
         self.files.discard("bootloader")
         self.kernel_range = None
@@ -504,14 +652,15 @@ class Change:
         old = repo.pointer(self.base, "kernel")
         if self.kernel_new and old and self.kernel_new != old and self.kernel_new != repo.pointer(self.merge_base, "kernel"):
             if not (self.kernel.has(self.kernel_new) and self.kernel.has(old)):
-                self.notes.append(f"the kernel's commits {old[:10]} or {self.kernel_new[:10]} are not in kernel/ "
-                                  "(git -C kernel fetch): its files are not known - kernel/kernel64/src/ taken as changed")
-                self.files.add("kernel/kernel64/src/(unknown)")
+                # Guessing would hide the abi's full test and the kernel's
+                # host tests (the code review of quick-tests-1): stop.
+                raise RuntimeError(f"the kernel's commits {old[:10]} or {self.kernel_new[:10]} are not in kernel/: "
+                                   "its changes are not known (git -C kernel fetch)")
             else:
                 start = self.kernel.merge_base(old, self.kernel_new) or old
                 if start != self.kernel_new:
                     self.kernel_range = (start, self.kernel_new)
-                    for f in self.kernel.run("diff", "--name-only", start, self.kernel_new).split("\n"):
+                    for f in self.kernel.run("diff", "--no-renames", "--no-ext-diff", "--name-only", start, self.kernel_new).split("\n"):
                         if f:
                             self.files.add("kernel/" + f)
         new_bl = repo.pointer(self.branch, "bootloader")
@@ -548,7 +697,7 @@ class Change:
         return out
 
     def makefile_changed_lines(self):
-        out = self.repo.run("diff", "-U0", self.merge_base, self.branch, "--", "Makefile")
+        out = self.repo.run("diff", "--no-renames", "--no-ext-diff", "--no-color", "-U0", self.merge_base, self.branch, "--", "Makefile")
         lines = set()
         for m in re.finditer(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", out, re.M):
             start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
@@ -654,6 +803,25 @@ def reexported(lib_text, unit):
     """Whether a crate's lib.rs re-exports module UNIT's items (`pub use
     UNIT::...`): its users then name them without the module."""
     return bool(re.search(r"^\s*pub use (?:self::|crate::)?" + re.escape(unit) + r"::", lib_text or "", re.M))
+
+
+def widened(change, crate, unit, path, text=None):
+    """UNIT, or ALL when its change can reach users under other names: a
+    module lib.rs re-exports, a private one (`mod M;`: used inside the
+    crate by the public modules, which are what users name), or a file
+    exporting a macro (used as `NAME::the_macro!`, not by module)."""
+    if not unit or unit == ALL:
+        return unit
+    lib = change.read(crate + "/src/lib.rs") or ""
+    if reexported(lib, unit):
+        return ALL
+    for m in re.finditer(r"^[ \t]*((?:#\[[^\]]*\][ \t]*\n?[ \t]*)*)(?:pub\((?:crate|super|self)\)\s+)?mod\s+"
+                         + re.escape(unit) + r"\s*[;{]", lib, re.M):
+        if "cfg(test)" not in m.group(1):   # a test module is no one's
+            return ALL
+    if "macro_export" in (text if text is not None else change.read(path) or ""):
+        return ALL
+    return unit
 
 
 # Where a crate's users are looked for: its own src/, and for user, its
@@ -778,6 +946,7 @@ def choose(change, test_map, makefile_text, base_makefile_text=None, wide=False)
         branch_files += ["kernel/" + f for f in change.kernel.files(change.kernel_new)]
     crates, lib_names = crate_dirs(change, branch_files)
     chosen_by_file = {f: False for f in files}
+    built = set()   # changed files a map line gave parts: built into what boots
 
     def map_file(path, kind, why_prefix, origin):
         hits = test_map.match(path)
@@ -789,6 +958,8 @@ def choose(change, test_map, makefile_text, base_makefile_text=None, wide=False)
                 elif t != "-":
                     plan.add(t, kind, f"{why_prefix}map line {number} ({pattern})")
                     chosen_by_file[origin] = True
+                    if kind == "direct":
+                        built.add(origin)
         return bool(hits)
 
     # 1. The map, line by line - but a crate's host tests only (its tests/,
@@ -797,52 +968,80 @@ def choose(change, test_map, makefile_text, base_makefile_text=None, wide=False)
     host_only = {f for f in files if crate_of(f, crates) and HOST_ONLY.search(f[len(crate_of(f, crates)):])}
     mapped = {f: (f in host_only) or map_file(f, "direct", f"{f}: ", f) for f in files}
 
-    # 2. touched-parts.py's reasons: new parts, changed rules, rules naming a file.
+    # 2. The Makefile: new parts; changed lines (a part's own rule, or a
+    # target, variable or define other parts' builds need); and every rule,
+    # pattern rule or define naming a changed file, by name or through a
+    # variable set to it (touched-parts.py's reasons, widened). A part's
+    # own rule is direct; a build or define it needs is via.
+    others = sorted(t for t in mk.rules if t.endswith("-test") and t not in part_set)
+    tests = part_set | set(others)
+
+    def resolve(keys, why):
+        """Chooses the tests KEYS reach: a test itself (direct), or the tests
+        whose builds need the target, pattern or define (via)."""
+        found = False
+        for key in keys:
+            if key in tests:
+                plan.add(key, "direct", why)
+                found = True
+                continue
+            if key.startswith("$("):
+                # Named in a test's own rule: direct. Reached only through a
+                # define or another variable (DISK_PROGRAMS, through
+                # make-test-disk, reaches every disk): via.
+                base = mk.users_of_var(key[2:-1])
+                own = mk.direct_users_of_var(key[2:-1])
+            else:
+                base = own = {key}
+            for t in sorted(base & tests):
+                plan.add(t, "direct" if t in own else "via", why)
+                found = True
+            for t in sorted((mk.needing(base) - base) & tests):
+                plan.add(t, "via", why + " (its build needs it)")
+                found = True
+        return found
+
     for part in part_set - set(base_mk.parts()):
         plan.add(part, "direct", "new in TEST64_PARTS")
     lines = change.makefile_changed_lines() if "Makefile" in change.files else set()
+    if "Makefile" in change.files:
+        chosen_by_file["Makefile"] = True
+    unclaimed = []
+    for n in sorted(lines):
+        targets = [t for t in mk.rule_of_line(n)]
+        variables = [v for v in mk.var_of_line(n) if v != "TEST64_PARTS"]
+        if mk.unclaimed(n):
+            unclaimed.append(n)
+        if targets and resolve(targets, f"Makefile line {n} (the rule of {', '.join(targets[:3])})"):
+            built.add("Makefile")
+        for var in variables:
+            if resolve([f"$({var})"], f"Makefile line {n} (${{{var}}})"):
+                built.add("Makefile")
+            elif any(mk.CONDITIONAL.match(l) and re.search(r"\$[({]" + re.escape(var) + r"[)}]", l) for l in mk.lines):
+                # Used only in conditionals (HAVE_LLDB): what it switches
+                # is not followed here - the default, and said.
+                unclaimed.append(n)
+    if unclaimed:
+        plan.notes.append(f"Makefile lines {', '.join(map(str, unclaimed[:8]))}{' ...' if len(unclaimed) > 8 else ''}: "
+                          "no rule or variable holds them, or they set a variable only conditionals read - @default taken")
+        for part in test_map.groups.get("default", []):
+            plan.add(part, "direct", "the default, for Makefile lines no rule holds")
+        built.add("Makefile")
     basenames = {}
     for f in files:
         basenames.setdefault(os.path.basename(f), []).append(f)
-    named_by_var = {n: os.path.basename(mk.expand(v)) for n, (v, _, _) in mk.vars.items()
-                    if len(mk.expand(v).split()) == 1 and "." in os.path.basename(mk.expand(v))}
-    others = sorted(t for t in mk.rules if t.endswith("-test") and t not in part_set and t != "\0extra")
-    for part in parts + others:
-        rule = mk.rules.get(part)
-        if not rule:
-            continue
-        first, last, text, _ = rule
-        if any(first <= n <= last for n in lines):
-            plan.add(part, "direct", "a line of its rule changed")
-        for name, paths in basenames.items():
-            if re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])", text):
-                plan.add(part, "direct", f"its rule names {name}")
-                for p in paths:
-                    chosen_by_file[p] = True
-        for var, name in named_by_var.items():
-            if name in basenames and re.search(r"\$[({]" + var + r"[)}]", text):
-                plan.add(part, "direct", f"its rule uses $({var}) = {name}")
-                for p in basenames[name]:
-                    chosen_by_file[p] = True
+    texts = mk.texts()
+    for name, paths in sorted(basenames.items()):
+        word = re.compile(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])")
+        keys = [k for k, text in texts if name in text and word.search(text)]
+        keys += [f"$({v})" for v, value in mk.vars.items() if "\n" not in value
+                 and any(os.path.basename(w) == name for w in mk.expand(value).split())]
+        if keys and resolve(keys, f"the Makefile names {name}"):
+            for p in paths:
+                chosen_by_file[p] = True
 
-    # 3. The Makefile's other changed lines: a target or a variable the
-    # parts' builds need.
-    if lines:
-        reached = set()
-        for n in sorted(lines):
-            for target in mk.rule_of_line(n):
-                if target not in part_set:
-                    reached.add(target)
-            for var in mk.var_of_line(n):
-                if var == "TEST64_PARTS":
-                    continue
-                reached |= {t for t in mk.users_of_var(var)}
-        for part in sorted(mk.needing(reached) & part_set):
-            plan.add(part, "via", "the Makefile: its build needs a changed target or variable")
-        chosen_by_file["Makefile"] = True
-
-    # 4. Scripts and helpers run by other scripts: the parts that run them.
-    # The scripts: the kernel's test scripts and the tools, read once.
+    # 4. Scripts and helpers run by other scripts: the tests whose rules
+    # (or builds, or defines) run those.
     script_dirs = ["kernel/kernel64/scripts", "tools"]
     scripts = change.read_many([p for p in branch_files if re.match(r"(kernel/kernel64/scripts|tools|tools/handtest)/[^/]+$", p)
                                 and not p.endswith((".png", ".ppm", ".wav", ".bin", ".gz"))])
@@ -858,11 +1057,14 @@ def choose(change, test_map, makefile_text, base_makefile_text=None, wide=False)
                     continue
                 seen.add(user_name)
                 todo.append(user_name)
-                for part in parts:
-                    rule = mk.rules.get(part)
-                    if rule and re.search(r"(?<![\w.-])" + re.escape(user_name) + r"(?![\w.-])", rule[2]):
-                        plan.add(part, "via", f"{f}: used by {user_name}")
-                        chosen_by_file[f] = True
+                word = re.compile(r"(?<![\w.-])" + re.escape(user_name) + r"(?![\w.-])")
+                keys = [k for k, t in texts if user_name in t and word.search(t)]
+                if keys:
+                    before = {p: list(r) for p, r in plan.reasons.items()}
+                    resolve(keys, f"{f}: used by {user_name}")
+                    for p, r in plan.reasons.items():  # found through another script: via
+                        plan.reasons[p] = before.get(p, []) + [("via", w) for k, w in r[len(before.get(p, [])):]]
+                    chosen_by_file[f] = True
 
     # 5. Crates: what uses a changed crate (its Cargo.toml's path
     # dependencies, transitively), by the modules changed: `NAME::M` in
@@ -871,11 +1073,9 @@ def choose(change, test_map, makefile_text, base_makefile_text=None, wide=False)
     units, origin_of = {}, {}
     for f in files:
         crate = crate_of(f, crates)
-        if not crate:
+        if not crate or f in host_only:   # its own tests: its host tests only
             continue
-        unit = unit_of(crate, f)
-        if unit and unit != ALL and reexported(change.read(crate + "/src/lib.rs"), unit):
-            unit = ALL
+        unit = widened(change, crate, unit_of(crate, f), f)
         if unit:
             units.setdefault(crate, set()).add(unit)
             origin_of.setdefault(crate, f)
@@ -905,9 +1105,7 @@ def choose(change, test_map, makefile_text, base_makefile_text=None, wide=False)
                     continue
                 reached_files.setdefault(path, (f"uses {what}", origin))
                 used_by.setdefault(user, origin)
-                unit = unit_of(user, path)
-                if unit and unit != ALL and reexported(change.read(user + "/src/lib.rs"), unit):
-                    unit = ALL
+                unit = widened(change, user, unit_of(user, path), path, texts.get(path, ""))
                 if unit and user != crate:
                     units.setdefault(user, set()).add(unit)
                     origin_of.setdefault(user, origin)
@@ -975,8 +1173,9 @@ def choose(change, test_map, makefile_text, base_makefile_text=None, wide=False)
         plan.checks["idl-check"] = "idl/, protocols/ or the idl tool changed"
 
     # 8. A change built into what boots shows in the first boots first, on
-    # both machines (tools/touched-parts.py's always-parts).
-    if plan.reasons:
+    # both machines (tools/touched-parts.py's always-parts). Not for a
+    # change only to tests' scripts: it is seen by the parts that run them.
+    if built:
         for part in test_map.groups.get("boot", []):
             plan.add(part, "direct", "always, with any part: the first boots")
     # Files nothing chose a part for.
@@ -995,10 +1194,12 @@ def choose(change, test_map, makefile_text, base_makefile_text=None, wide=False)
 # ---- times -------------------------------------------------------------------
 
 def read_times(paths):
-    """{name: seconds}: the first file that has a name wins; a time over
+    """{name: seconds}: the first file that has a name wins, and in a file
+    its last line (the times file is appended to); a time over
     STALE_SECONDS is a stalled record and is dropped."""
     times = {}
     for path in paths:
+        mine = {}
         try:
             text = open(path).read()
         except OSError:
@@ -1010,8 +1211,10 @@ def read_times(paths):
                     seconds = float(words[1])
                 except ValueError:
                     continue
-                if words[0] not in times and 0 <= seconds <= STALE_SECONDS:
-                    times[words[0]] = seconds
+                if 0 <= seconds <= STALE_SECONDS:
+                    mine[words[0]] = seconds
+        for name, seconds in mine.items():
+            times.setdefault(name, seconds)
     return times
 
 
@@ -1115,6 +1318,20 @@ def tree_head_check(tree, change):
         sub = None
     if kernel and sub != kernel:
         return f"the tree's kernel/ is at {str(sub)[:10]}, not the branch's {kernel[:10]} (git submodule update)"
+    loader = Git(tree).pointer("HEAD", "bootloader")
+    try:
+        sub = Git(os.path.join(tree, "bootloader")).rev("HEAD")
+    except RuntimeError:
+        sub = None
+    if loader and sub != loader:
+        return f"the tree's bootloader/ is at {str(sub)[:10]}, not the branch's {loader[:10]} (git submodule update)"
+    # Tracked files as the branch has them (untracked build outputs aside;
+    # a module's own edits too - every build bumps bootloader's revision.h).
+    dirty = [l for l in Git(tree).run("status", "--porcelain", "--untracked-files=no", "--ignore-submodules=dirty").split("\n") if l]
+    dirty += ["kernel/" + l[3:] for l in (Git(os.path.join(tree, "kernel")).run("status", "--porcelain", "--untracked-files=no",
+                                                                                 check=False) or "").split("\n") if l]
+    if dirty:
+        return f"the tree {tree} has changes not in {change.branch_name}: {', '.join(l.strip() for l in dirty[:5])}"
     return None
 
 
@@ -1129,12 +1346,12 @@ class Runner:
 
     def _call(self, argv, log):
         with open(log, "w") as f:
-            return subprocess.run(argv, cwd=self.tree, stdout=f, stderr=subprocess.STDOUT).returncode
+            return subprocess.run(argv, cwd=self.tree, stdout=f, stderr=subprocess.STDOUT, preexec_fn=unlimit_child).returncode
 
     def step(self, name, argv):
         """Runs one step; False when it failed and the run should stop."""
         os.makedirs(self.dir, exist_ok=True)
-        log = os.path.join(self.dir, re.sub(r"[^\w.-]", "_", name) + ".log")
+        log = os.path.join(self.dir, re.sub(r"[^\w.-]", "_", name)[:80] + ".log")
         self.out.write(f"quick-test: {name} ...\n")
         self.out.flush()
         start = self.clock()
@@ -1143,28 +1360,26 @@ class Runner:
         self.results.append((name, status, took, log))
         self.out.write(f"quick-test: {name}: {'passed' if status == 0 else 'FAILED (status %d, log %s)' % (status, log)}"
                        f" in {minutes(took)}\n")
-        return status == 0 or self.keep_going
+        # After a failed build the parts would test the last build (-o):
+        # --keep-going goes on only past checks, host tests and parts.
+        return status == 0 or (self.keep_going and not name.startswith(("build:", "host: kernel64-test's prerequisites")))
 
     def failed(self):
         return [r for r in self.results if r[1] != 0]
 
 
-def host_command(mk, line):
-    """A kernel64-test line made runnable: its variables expanded, $(MAKE)
-    as make, the host's triple asked of rustc."""
-    if "$(HOST_TRIPLE)" in line:
-        triple = subprocess.run(["rustc", "-vV"], capture_output=True, text=True).stdout
-        m = re.search(r"^host: (\S+)", triple, re.M)
-        line = line.replace("$(HOST_TRIPLE)", m.group(1) if m else "")
-    line = line.replace("$(MAKE)", "make")
-    return mk.expand(line)
+def host_command(line):
+    """A kernel64-test line, run by make itself: with the Makefile's own
+    variables and exports (PATH, the signing key, ...), as make kernel64-test
+    would run it - not expanded here (the code review of quick-tests-1)."""
+    return ["make", "--no-print-directory", "--eval", f"quick-test-host: ; {line}", "quick-test-host"]
 
 
 def run_plan(plan, change, run, runner, times_file=None):
     mk = plan.makefile
     steps = []
     if "ready-check" in plan.checks:
-        steps.append(("check: ready-check", ["python3", "tools/ready-check.py"]))
+        steps.append(("check: ready-check", CHECK_SCOPE + ["python3", "tools/ready-check.py"]))
     if "idl-check" in plan.checks:
         steps.append(("check: idl-check", BUILD_LOCK + ["make", "--no-print-directory", "idl-check"]))
     host_lines = mk.host_tests()
@@ -1176,19 +1391,31 @@ def run_plan(plan, change, run, runner, times_file=None):
         for d in sorted(plan.host):
             for i, line in enumerate(host_lines[d]):
                 steps.append((f"host: {d}" + (f" ({i + 1})" if len(host_lines[d]) > 1 else ""),
-                              BUILD_LOCK + ["sh", "-c", host_command(mk, line)]))
+                              BUILD_LOCK + host_command(line)))
     if plan.coverage:
         steps.append(("host: coverage", BUILD_LOCK + ["python3", "tools/coverage.py"] + sorted(plan.coverage)))
-    built = []
+    # The parts' prerequisites, built once. One that is itself a test (boot64-
+    # test's order-only smp64-test, a 20-CPU boot) is never built here:
+    # that step holds only the build lock, and a boot outside the test64
+    # lock makes the others' timing checks fail (quick-tests-1's first real
+    # run caught it, waiting for the lock). It is skipped for the parts (-o,
+    # as test64.sh does), and run as a part of its own only if chosen.
+    tests = set(mk.parts()) | {t for t in mk.rules if t.endswith("-test")}
+    built, skipped = [], []
     for part in run:
         for p in (mk.rules.get(part) or (0, 0, "", []))[3]:
-            if p in mk.rules and p not in built and p not in run:
+            if p in tests:   # run or not, never inside another part's step
+                if p not in skipped:
+                    skipped.append(p)
+            elif p not in mk.rules or p in run:
+                continue
+            elif p not in built:
                 built.append(p)
     if run:
         steps.append(("build: host-llvm", BUILD_LOCK + ["make", "--no-print-directory", "host-llvm"]))
         if built:
             steps.append(("build: " + " ".join(built), BUILD_LOCK + ["make", "--no-print-directory", "-j4"] + built))
-    skip = [a for p in built for a in ("-o", p)]
+    skip = [a for p in built + skipped for a in ("-o", p)]
     for part in run:
         steps.append((part, BOOT_LOCK + ["make", "--no-print-directory"] + skip + [part]))
     for name, argv in steps:
@@ -1224,7 +1451,7 @@ def run_plan(plan, change, run, runner, times_file=None):
 
 def enabled_parts(tree):
     """The parts make test64 would run here (optional ones where built)."""
-    done = subprocess.run(["make", "--no-print-directory", "-s", "test64-list"], cwd=tree, capture_output=True, text=True)
+    done = subprocess.run(["make", "--no-print-directory", "-s", "test64-list"], cwd=tree, capture_output=True, text=True, preexec_fn=unlimit_child)
     return set(done.stdout.split()) if done.returncode == 0 else None
 
 
@@ -1239,6 +1466,21 @@ def self_test(scratch):
     if S == ROOT or S.startswith(ROOT + os.sep) or ROOT.startswith(S + os.sep):
         print(f"quick-test: --self-test: {S} is this tree or holds it: give a scratch directory outside it")
         return 2
+    # Nor in any repository (the first checkout holds the user's files):
+    # SCRATCH and the directories above it have no .git.
+    up = S
+    while True:
+        if os.path.exists(os.path.join(up, ".git")):
+            print(f"quick-test: --self-test: {S} is inside the repository {up}: give a scratch directory outside any")
+            return 2
+        if os.path.dirname(up) == up:
+            break
+        up = os.path.dirname(up)
+    # A GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE from a hook would point the
+    # scratch repositories' git at a real one: none is passed on, to git
+    # here or to the Git objects the checks read with.
+    for name in [n for n in os.environ if n.startswith("GIT_")]:
+        del os.environ[name]
     work = os.path.join(S, "quick-test-self")
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
@@ -1249,7 +1491,7 @@ def self_test(scratch):
 
     def git(where, *args):
         assert os.path.realpath(where).startswith(work + os.sep), where
-        done = subprocess.run(["git", *args], cwd=where, env=env, capture_output=True, text=True)
+        done = subprocess.run(["git", *args], cwd=where, env=env, capture_output=True, text=True, preexec_fn=unlimit_child)
         if done.returncode:
             raise RuntimeError(f"git {args}: {done.stderr}")
         return done.stdout
@@ -1297,8 +1539,10 @@ def self_test(scratch):
         "\tcargo build $(USER_FLAGS)",
         "iso64: user64",
         "\tmkiso",
-        "boot64-test: iso64",
+        "boot64-test: iso64 | smp64-test",
         "\tkernel/kernel64/scripts/check-boot.sh",
+        "smp64-test: iso64",
+        "\tqemu -smp 20",
         "",
         "fsbench64-test: iso64",
         "\tkernel/kernel64/scripts/fs-test.sh $(BUILD_DIR)/user/fsbench",
@@ -1308,6 +1552,34 @@ def self_test(scratch):
         "\tkernel/kernel64/scripts/pipe-test.sh",
         "ground64-test: iso64",
         "\tcc $(GROUND_C)",
+        "ground64-test: GROUND_FLAGS = -g",
+        "define put-disk",
+        "\tsh tools/put-hosts.sh $(1)",
+        "endef",
+        "ifeq ($(X),y)",
+        "PIPE_KEYS = a",
+        "else",
+        "PIPE_KEYS = b",
+        "endif",
+        "build/%/lib.a:",
+        "\tsh tools/crypto-c.sh $*",
+        "cprogs: build/x86/lib.a",
+        "\tcc",
+        "disk64: iso64",
+        "\t$(call put-disk,x)",
+        ".PHONY: pipe64-test numa64-test fsbench64-test",
+        "HAVE_X = yes",
+        "ifeq ($(HAVE_X),yes)",
+        "NUMA_EXTRA = extra",
+        "endif",
+        "numa64-test: NUMA_FLAGS := -v",
+        "pipe64-test: cprogs disk64",
+        "\techo second rule $(PIPE_KEYS)",
+        "ifeq ($(HAVE_X),yes)",
+        "\techo have x",
+        "else",
+        "\techo no x",
+        "endif",
         "aarch64-test:",
         "\techo a",
         "mesa64-test:",
@@ -1386,7 +1658,7 @@ def self_test(scratch):
     mk_text = makefile
 
     def plan_for(branch, wide=False):
-        change = Change(Git(R), f"{base}...{branch}", Git(kgit))
+        change = Change(Git(R), branch if ".." in branch else f"{base}...{branch}", Git(kgit))
         return change, choose(change, tm, Git(R).show(change.branch, "Makefile"), Git(R).show(change.merge_base, "Makefile"), wide)
 
     def branch(name, edits, kernel_edits=None, start=None):
@@ -1454,6 +1726,12 @@ def self_test(scratch):
           any("used by check-boot.sh" in w for _, w in plan.reasons.get("boot64-test", []))
           and plan.kind("fsbench64-test") == "via", plan.reasons)
     check("kernel: heap's host tests not asked (heap did not change)", "heap" not in plan.host, plan.host)
+    change, plan = plan_for(branch("b-script", {}, {"kernel64/scripts/numa-test.sh": "#!/bin/sh\n# numa 2\n"}))
+    check("a test script alone: its parts, without the always-boots (nothing built changed)",
+          set(plan.reasons) == {"numa64-test"}, plan.reasons)
+    change, plan = plan_for(branch("b-hosttest", {"taajfs/tests/t.rs": "// t\n", "taajfs/src/x/tests.rs": "// t\n"}))
+    check("a crate's host tests alone: its host tests, no parts",
+          plan.reasons == {} and set(plan.host) == {"taajfs"} and plan.unmapped == [], (plan.reasons, plan.host))
     # A kernel-side abi change: the full test is asked for.
     change, plan = plan_for(branch("b-abi", {}, {"abi/src/lib.rs": "// abi 2\n"}))
     check("kernel/abi: !full said", plan.full and plan.full[0][0] == "kernel/abi/src/lib.rs", plan.full)
@@ -1467,6 +1745,29 @@ def self_test(scratch):
           plan.reasons)
     change, plan = plan_for(branch("b-new", {"Makefile": mk_text.replace("\taarch64-test \\", "\taarch64-test \\\n\ti686-test \\")}))
     check("Makefile: a part new in TEST64_PARTS", plan.kind("i686-test") == "direct", plan.reasons)
+    for name, old, new, want in [
+            ("b-define", "\tsh tools/put-hosts.sh $(1)", "\tsh tools/put-hosts.sh -v $(1)", "pipe64-test"),
+            ("b-pattern", "\tsh tools/crypto-c.sh $*", "\tsh tools/crypto-c.sh -v $*", "pipe64-test"),
+            ("b-second", "\techo second rule $(PIPE_KEYS)", "\techo 2nd rule $(PIPE_KEYS)", "pipe64-test"),
+            ("b-branch", "PIPE_KEYS = a", "PIPE_KEYS = c", "pipe64-test"),
+            ("b-target-var", "ground64-test: GROUND_FLAGS = -g", "ground64-test: GROUND_FLAGS = -O", "ground64-test"),
+            ("b-unclaimed", "ifeq ($(X),y)", "ifeq ($(X),z)", "boot64-test"),
+            ("b-endif", "\techo no x\nendif", "\techo no x, really\nendif", "pipe64-test"),
+            ("b-colon-eq", "numa64-test: NUMA_FLAGS := -v", "numa64-test: NUMA_FLAGS := -q", "numa64-test"),
+            ("b-cond-var", "HAVE_X = yes", "HAVE_X = no", "boot64-test")]:
+        change, plan = plan_for(branch(name, {"Makefile": mk_text.replace(old, new)}))
+        check(f"Makefile: {name} chooses {want}", want in plan.reasons, plan.reasons)
+    change, plan = plan_for(branch("b-phony", {"Makefile": mk_text.replace(".PHONY: pipe64-test numa64-test fsbench64-test",
+                                                                            ".PHONY: pipe64-test numa64-test fsbench64-test ground64-test")}))
+    check("Makefile: a .PHONY line is no change to the targets it lists", plan.reasons == {} and plan.notes == [], (plan.reasons, plan.notes))
+    check("Makefile: an else branch's value is kept apart, the first branch's expanded",
+          Makefile("ifeq ($(A),y)\nV = full\nelse\nV =\nendif\n").expand("$(V)") == "full")
+    check("Makefile: a target-specific := line is no rule", "NUMA_FLAGS" not in Makefile(mk_text).rules.get("numa64-test", (0, 0, "", []))[3])
+    change, plan = plan_for("b-unclaimed")
+    check("Makefile: a line no rule or variable holds is said", any("no rule or variable holds" in n for n in plan.notes), plan.notes)
+    for name, path in [("b-script-define", "tools/put-hosts.sh"), ("b-script-pattern", "tools/crypto-c.sh")]:
+        change, plan = plan_for(branch(name, {path: "#!/bin/sh\n# 2\n"}))
+        check(f"a script named only in a {name[9:]}: its users' parts", "pipe64-test" in plan.reasons, plan.reasons)
     change, plan = plan_for(branch("b-var", {}, {"kernel64/scripts/ground.c": "int main(){}\n"}))
     check("a file a rule's variable names (GROUND_C)", "ground64-test" in plan.reasons, plan.reasons)
     # Unmapped files; files the map says need no boot.
@@ -1511,8 +1812,32 @@ def self_test(scratch):
           len(run) == 5 and "i686-test" in run and len(listed) == WIDE - 2, (run, listed))
     check("order: boot64 first, then the shortest", order(["x-test", "boot64-test", "y-test"], {"x-test": 50, "y-test": 5})
           == ["boot64-test", "y-test", "x-test"])
-    check("times: a stalled record (over an hour) dropped, the first file wins",
-          _times_test(work) == {"a": 10.0, "b": 7.0})
+    check("times: a stalled record (over an hour) dropped, the first file wins, in a file its last line",
+          _times_test(work) == {"a": 12.0, "b": 7.0}, _times_test(work))
+    # The code review's cases: renames, private modules, exported macros.
+    change, plan = plan_for(branch("b-rename", {"docs/a.md": None, "odd/moved.txt": "a\n"}))
+    check("a rename: its old path is a change too", "docs/a.md" in change.files and "odd/moved.txt" in change.files, change.files)
+    change, plan = plan_for(branch("b-private", {"taajfs/src/lib.rs": "mod bitmap;\npub mod y;\n", "taajfs/src/bitmap.rs": "// b\n"}))
+    base_private = change.branch
+    branch("b-private-2", {"taajfs/src/bitmap.rs": "// b 2\n"}, start=base_private)
+    change, plan = plan_for(f"{base_private}..b-private-2")
+    check("(only bitmap.rs changed there)", change.files == {"taajfs/src/bitmap.rs"}, change.files)
+    check("a private module: the crate's users too (reached through its public modules)",
+          "fileserver" in plan.host and "taajfs" in plan.host, plan.host)
+    branch("b-macro", {"taajfs/src/mac.rs": "#[macro_export]\nmacro_rules! m { () => {} }\n"}, start=base_private)
+    change, plan = plan_for(f"{base_private}..b-macro")
+    check("a file exporting a macro: the crate's users too", "fileserver" in plan.host, plan.host)
+    change, plan = plan_for(branch("b-testmod", {"taajfs/src/lib.rs": "pub mod y;\n#[cfg(test)]\nmod tests;\n",
+                                                  "taajfs/src/tests.rs": "// t\n"}, start=base_private))
+    base_testmod = change.branch
+    branch("b-testmod-2", {"taajfs/src/tests.rs": "// t 2\n"}, start=base_testmod)
+    change, plan = plan_for(f"{base_testmod}..b-testmod-2")
+    check("a #[cfg(test)] module: its crate's host tests only", set(plan.host) == {"taajfs"}, plan.host)
+    # A failed build stops the run even with --keep-going: the parts would
+    # test the last build (-o).
+    check("a failed build stops --keep-going (and a failed part does not)",
+          Runner(os.path.join(work, "brk"), keep_going=True, out=io.StringIO(), call=lambda a, l: 1).step("build: x", ["b"]) is False
+          and Runner(os.path.join(work, "brk"), keep_going=True, out=io.StringIO(), call=lambda a, l: 1).step("x64-test", ["p"]) is True)
     # --run: the steps, their locks, stopping at the first failure.
     change, plan = plan_for(branch("b-run", {"taajfs/src/lib.rs": "// run\n"}))
     calls = []
@@ -1536,11 +1861,17 @@ def self_test(scratch):
           not ok and names[0] == "check: ready-check" and names[-1] == "fsbench64-test"
           and "host: taajfs" in names and any(n.startswith("build: ") for n in names)
           and "boot64-test" in names and names.index("boot64-test") < names.index("fsbench64-test"), names)
+    builds = [c for c in calls if "build:" in " ".join(c) or (len(c) > len(BUILD_LOCK) and c[:len(BUILD_LOCK)] == BUILD_LOCK
+                                                              and "-j4" in c)]
+    check("--run: a prerequisite that is a test (smp64-test) is not built under the build lock; the parts skip it",
+          not any("smp64-test" in c for c in builds) and "smp64-test" not in names, builds)
+    check("--run: every step in a memory-capped scope (the OOM of 2027-01-01)",
+          all(any(w.startswith("MemoryMax=") for w in c) for c in calls), [c for c in calls if not any(w.startswith("MemoryMax=") for w in c)])
     boot = [c for c in calls if c[-1] == "boot64-test"][0]
     hosts = [c for c in calls if "cargo test" in " ".join(c)]
     check("--run: parts under the test64 and build locks, host tests and builds under the build lock's scope",
           boot[:len(BOOT_LOCK)] == BOOT_LOCK and all(c[:len(BUILD_LOCK)] == BUILD_LOCK for c in hosts)
-          and "-o" in boot and "iso64" in boot, (boot, hosts))
+          and "-o" in boot and "iso64" in boot and boot[boot.index("smp64-test") - 1] == "-o", (boot, hosts))
     summary = open(os.path.join(tree, "build", "quick-test", "summary.txt")).read()
     check("--run: the summary says what failed and what was not run",
           "FAILED: fsbench64-test" in summary and summary.count("passed ") >= 3, summary)
@@ -1552,6 +1883,15 @@ def self_test(scratch):
     run_plan(plan, change, run, runner, times_file=os.path.join(tree, "times"))
     check("--run --keep-going: every step run after a failure", len(calls) == len(runner.results) and
           runner.results[-1][0] == run[-1], [r[0] for r in runner.results])
+    change, plan = plan_for(branch("b-tree", {"odd/t.txt": "t\n"}))
+    clean = tree_head_check(R, change)
+    write(R, "odd/t.txt", "edited\n")
+    dirty = tree_head_check(R, change)
+    git(R, "checkout", "-q", "--", "odd/t.txt")
+    git(R, "checkout", "-q", "b-rename")
+    moved = tree_head_check(R, change)
+    check("the tree check: clean passes; an edit, or another HEAD, refused",
+          clean is None and dirty and "odd/t.txt" in dirty and moved and "not b-tree" in moved, (clean, dirty, moved))
     # The guard: no self-test in the real tree.
     check("--self-test refuses this tree", self_test_guard(ROOT) and self_test_guard(os.path.join(ROOT, "build")))
     shutil.rmtree(work, ignore_errors=True)
@@ -1568,7 +1908,7 @@ def self_test_guard(path):
 def _times_test(work):
     a, b = os.path.join(work, "t1"), os.path.join(work, "t2")
     with open(a, "w") as f:
-        f.write("a 10 2027-01-01\nb 99999\n# c 3\n")
+        f.write("a 10 2027-01-01\nb 99999\n# c 3\na 12\n")
     with open(b, "w") as f:
         f.write("a 20\nb 7\n")
     return read_times([a, b, os.path.join(work, "none")])
@@ -1577,6 +1917,7 @@ def _times_test(work):
 # ---- main -------------------------------------------------------------------------
 
 def main(argv):
+    limit_self()
     args = [a for a in argv if not a.startswith("--")]
     flags = [a for a in argv if a.startswith("--")]
     known = {"--run", "--keep-going", "--wide", "--outside", "--check-map", "--self-test"}
@@ -1618,6 +1959,11 @@ def main(argv):
     run = say(plan, change, times, enabled, "--outside" in flags)
     if "--run" not in flags:
         return 0
+    if os.path.exists(os.path.join(tree, "build", "taaj-disk.img")):
+        # The first checkout's disk holds the user's files: no builds or
+        # boots there (CLAUDE.local.md); a branch is tested in its own tree.
+        print(f"quick-test: {tree} holds build/taaj-disk.img (a user's files): --run in a tree of its own (--tree=DIR)")
+        return 2
     problem = tree_head_check(tree, change)
     if problem:
         print(f"quick-test: {problem}")
