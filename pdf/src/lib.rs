@@ -1,4 +1,4 @@
-//! PDF files (pdf-1, K297): read, drawn into pixels, and their text
+//! PDF files (pdf-1, K298): read, drawn into pixels, and their text
 //! taken out - for `pdfrender`, the renderer that runs with no grants,
 //! and `pdfview`, the window that starts it.
 //!

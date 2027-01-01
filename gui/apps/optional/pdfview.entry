@@ -1,4 +1,4 @@
-# pdfview: PDF files in a window (pdf-1, K297) - one of the system's optional menu
+# pdfview: PDF files in a window (pdf-1, K298) - one of the system's optional menu
 # entries (ui-polish-1): shown when pdfview is installed (gui::apps, OPTIONAL).
 name PDF Viewer
 program pdfview

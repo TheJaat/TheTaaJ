@@ -1,6 +1,6 @@
-# pdf-1 (K297): a PDF viewer - our own renderer, in a process with no grants
+# pdf-1 (K298): a PDF viewer - our own renderer, in a process with no grants
 
-*Journal entry · MaK-WSL, 2027-01-01. On branch `pdf-1`, from main (fab70a843). TheTaaJ only: the new crate `pdf/` (the renderer, the protocol between the two programs, the viewer's logic), `user/src/bin/pdfview.rs` and `user/src/bin/pdfrender.rs` (new), their manifests, `ttf` (a font with no Unicode character map parsed), `gui` (the openers, a menu entry), `fuzz/` (a target), the Makefile, `docs/items/era-19.md` (K297, new), `docs/who-does-what.md`. No kernel change, no libc change.*
+*Journal entry · MaK-WSL, 2027-01-01. On branch `pdf-1`, from main (fab70a843). TheTaaJ only: the new crate `pdf/` (the renderer, the protocol between the two programs, the viewer's logic), `user/src/bin/pdfview.rs` and `user/src/bin/pdfrender.rs` (new), their manifests, `ttf` (a font with no Unicode character map parsed), `gui` (the openers, a menu entry), `fuzz/` (a target), the Makefile, `docs/items/era-19.md` (K298, new), `docs/who-does-what.md`. No kernel change, no libc change.*
 
 ## Why
 
@@ -8,7 +8,7 @@ The audit of the whole system (`origin/os-audit-1`, `docs/audit/full-os-audit.md
 
 ## Before starting (no rework)
 
-- The audit (`origin/os-audit-1`, `docs/audit/full-os-audit.md`, section 9): "PDF viewer - missing". `git log --all -i --grep=pdf` and `-S'| K297 '`: nothing; no branch names a PDF. `ports/docread` is TheJat-WSL's .odt/.docx-to-text reader (expat and minizip) - no PDF in it.
+- The audit (`origin/os-audit-1`, `docs/audit/full-os-audit.md`, section 9): "PDF viewer - missing". `git log --all -i --grep=pdf` and `-S'| K298 '`: nothing; no branch names a PDF. `ports/docread` is TheJat-WSL's .odt/.docx-to-text reader (expat and minizip) - no PDF in it.
 - What is in the tree to build on: `image` (our inflate, zlib and JPEG decoders, fuzzed), `ttf` (TrueType outlines and a rasteriser, fuzzed), `ttf::embedded` (DejaVu Sans and Sans Mono, built in), `/fonts/sans` and `/fonts/serif` on the run disks (DejaVu Sans's four faces, DejaVu Serif and its bold), `view` (the picture viewer this follows), `viewescape` and `escape` (the sandbox-escape pattern), `taaj::start` (a program started with only the handles given), `taaj::memory_pressure` (look-1's cache dropping).
 
 ## Design
@@ -95,7 +95,7 @@ This is the shape of Chrome's PDFium sandbox (a renderer process with no access 
 - **`gui`:** `.pdf` opens in `pdfview` (`launcher::opener`, `terminal::opener`), an optional menu entry "PDF Viewer" (`gui/apps/optional/pdfview.entry`, `apps.rs`), its icon (`look.rs`).
 - **`fuzz/`:** the targets `pdf` and `pdf_parts`, seeded in `tools/fuzz.sh`.
 - **The boot test `pdf64-test`:** `kernel/kernel64/scripts/pdf-test.sh` (TheKernel) and `tools/make-test-pdf.py`, in the Makefile and `TEST64_PARTS`, `docs/tier1-tests.md`. The Makefile builds `pdfview` and `pdfrender` with the apps (`APP_PROGRAMS`) and runs `pdf`'s host tests.
-- `docs/items/era-19.md` (K297), `docs/lanes.md` (the desktop lane), `docs/who-does-what.md`.
+- `docs/items/era-19.md` (K298), `docs/lanes.md` (the desktop lane), `docs/who-does-what.md`.
 
 ## Not done
 

@@ -46,7 +46,7 @@ All of it stays out of the kernel: the compositor, window manager, toolkit, font
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| K297 | **A PDF viewer** (the audit, `docs/audit/full-os-audit.md` section 9: "PDF viewer - missing"; the coordinator, 2027-01-01): our own renderer (`pdf/`, Rust, MIT; pdfium, BSD, the later fidelity path - MuPDF and poppler ruled out on their licences), in a process given nothing (`pdfrender`: no names, no files, no log; the file's bytes in, pixels and text out), the window (`pdfview`) trusting none of its answers; pages, zoom, search, copy, the screen reader, HiDPI, a page cache dropped on memory pressure | M | **Built on branch `pdf-1`** (journal `NNN-pdf-1.md`), not merged: its boot test `pdf64-test` passes; waits for the merge yes. What it does not draw yet (Type 1 fonts, shadings, JPX/JBIG2/CCITT pictures, soft masks beyond a picture's own, encryption) is in its Not done |
+| K298 | **A PDF viewer** (the audit, `docs/audit/full-os-audit.md` section 9: "PDF viewer - missing"; the coordinator, 2027-01-01): our own renderer (`pdf/`, Rust, MIT; pdfium, BSD, the later fidelity path - MuPDF and poppler ruled out on their licences), in a process given nothing (`pdfrender`: no names, no files, no log; the file's bytes in, pixels and text out), the window (`pdfview`) trusting none of its answers; pages, zoom, search, copy, the screen reader, HiDPI, a page cache dropped on memory pressure | M | **Built on branch `pdf-1`** (journal `NNN-pdf-1.md`), not merged: its boot test `pdf64-test` passes; waits for the merge yes. What it does not draw yet (Type 1 fonts, shadings, JPX/JBIG2/CCITT pictures, soft masks beyond a picture's own, encryption) is in its Not done |
 
 ### Added 2026-12-09: the terminal's gaps (for later)
 

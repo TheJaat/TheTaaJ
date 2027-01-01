@@ -1,4 +1,4 @@
-//! pdfrender - the PDF viewer's renderer (pdf-1, K297): the one program
+//! pdfrender - the PDF viewer's renderer (pdf-1, K298): the one program
 //! that reads a PDF's bytes, and it is given nothing else.
 //!
 //! `pdfview` starts it with `taaj::start` and only a standard input: no

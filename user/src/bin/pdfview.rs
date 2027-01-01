@@ -1,4 +1,4 @@
-//! pdfview [FILE] - a PDF in a window (pdf-1, K297).
+//! pdfview [FILE] - a PDF in a window (pdf-1, K298).
 //!
 //! pdfview never reads the PDF itself. It reads the file's bytes into a
 //! memory object, seals it, and hands it to `pdfrender` - a process it

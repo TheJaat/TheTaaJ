@@ -1243,7 +1243,7 @@ APP_PROGRAMS += gldemo
 APP_PROGRAMS += search
 # A reader of local web pages (K235's first step): HTML laid out in a window.
 APP_PROGRAMS += browse
-# PDF files in a window (pdf-1, K297): pdfview shows them, pdfrender -
+# PDF files in a window (pdf-1, K298): pdfview shows them, pdfrender -
 # started by it with nothing - reads and draws them.
 APP_PROGRAMS += pdfview
 APP_PROGRAMS += pdfrender
@@ -2763,7 +2763,7 @@ paint64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/paint-test.sh $(ISO64_IMG) $(PAINT64_LOG).disk $(PAINT64_LOG)
 	@echo "paint64-test passed"
 
-# The PDF viewer (pdf-1, K297): PDFs made on the host by
+# The PDF viewer (pdf-1, K298): PDFs made on the host by
 # tools/make-test-pdf.py, shown, moved through, zoomed and searched,
 # their pixels checked; a damaged file, an inflation bomb and deep
 # nesting contained; the renderer, run with nothing, probed for ways out
