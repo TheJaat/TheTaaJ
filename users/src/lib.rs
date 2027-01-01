@@ -40,8 +40,12 @@ pub const OLD: &str = "etc/users.old";
 pub const MADE: &str = "etc/users.made";
 /// What `etc/private` must list for users (users-1's view hides it):
 /// the lists, keyd's sealed keys, and the users' SSH key lists
-/// (logind-1: a user is not shown who else may log in).
-pub const PRIVATE: [&str; 5] = [USERS, OLD, MADE, "var/keys", remote::AUTHORIZED];
+/// (logind-1: a user is not shown who else may log in); and the lock
+/// every change to the packages holds (appstore-1): a user who could
+/// open it could hold a read lock on it, and every change would wait.
+pub const PRIVATE: [&str; 6] = [USERS, OLD, MADE, "var/keys", remote::AUTHORIZED, PACKAGES_LOCK];
+/// The packages' lock (`user/src/bin/common/pkgdisk.rs`'s `LOCK`).
+pub const PACKAGES_LOCK: &str = "packages/lock";
 
 /// The first user's number; numbers below are the system's.
 pub const FIRST_NUMBER: u32 = 1000;
@@ -1035,11 +1039,11 @@ mod tests {
 
     #[test]
     fn the_private_list_gets_the_users_files_once() {
-        let all = "etc/users\netc/users.old\netc/users.made\nvar/keys\netc/ssh/authorized\n";
+        let all = "etc/users\netc/users.old\netc/users.made\nvar/keys\netc/ssh/authorized\npackages/lock\n";
         assert_eq!(private_list(""), all);
         assert_eq!(private_list(all), all);
         assert_eq!(private_list("etc/mnt/key"), alloc::format!("etc/mnt/key\n{all}"));
-        assert_eq!(private_list("/etc/users/\n# mine\n"), "/etc/users/\n# mine\netc/users.old\netc/users.made\nvar/keys\netc/ssh/authorized\n");
+        assert_eq!(private_list("/etc/users/\n# mine\n"), "/etc/users/\n# mine\netc/users.old\netc/users.made\nvar/keys\netc/ssh/authorized\npackages/lock\n");
     }
 
     #[test]

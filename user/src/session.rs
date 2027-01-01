@@ -31,7 +31,9 @@ use crate::{println, Handle};
 /// - `keyring.kernels` (j102-reseal-1): seals the keyring's TPM copy to a
 ///   kernel of the caller's choosing - with `kernels`, which writes the
 ///   boot partition, an administrator's.
-pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels"];
+/// - `software.admin` (appstore-1): installs, updates and removes the
+///   machine's packages (softwared) - what `pkg` does with the whole disk.
+pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels", "software.admin"];
 
 /// Whether `name` is one of `names` - a const fn, for the assertions
 /// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.
@@ -128,6 +130,31 @@ pub fn home_keyed(files: &Files, home: &str, number: u32, log: &str) {
     }
 }
 
+/// `/etc/private` listing every path of `users::PRIVATE`: written, in
+/// one request, if it does not (the shell's `users` does the same).
+pub fn private_listed(files: &Files) -> Result<(), &'static str> {
+    let path = format!("/{}", fileserver::view::PRIVATE);
+    let mut bytes = Vec::new();
+    let existing = match files.read(&path, |piece| bytes.extend_from_slice(piece)) {
+        Ok(_) => core::str::from_utf8(&bytes).map_err(|_| "it is not text")?,
+        Err(FileError::Refused(Status::NotFound)) => "",
+        Err(error) => return Err(error.describe()),
+    };
+    let wanted = users::private_list(existing);
+    if wanted != existing {
+        match files.write(&path, wanted.as_bytes()) {
+            Ok(_) => {}
+            // A disk that cannot be written (code review round 1): no
+            // change to the packages can be made on it, so the lock a
+            // user might see holds nothing off - and a log-in must not
+            // fail for it, as it did not before.
+            Err(FileError::Refused(Status::ReadOnly)) => {}
+            Err(error) => return Err(error.describe()),
+        }
+    }
+    Ok(())
+}
+
 fn close_all(handles: impl IntoIterator<Item = Handle>) {
     for handle in handles {
         let _ = crate::close(handle);
@@ -145,6 +172,16 @@ pub fn names(files: &Files, services: &Services, who: Who, extra: Vec<(&str, Han
     let close_extra = |extra: &[(&str, Handle)]| close_all(extra.iter().map(|&(_, handle)| handle));
     let home = format!("/{}", who.home);
     // Made if an administrator took it away: the view needs it.
+    // Every view opened with `etc/private` listing what it must hide
+    // (users::PRIVATE): a view reads the list once, as it opens, and a
+    // path added to it since - the packages' lock (appstore-1), whose
+    // read lock held by a user would hold every change - would be shown
+    // to it for its whole life otherwise.
+    if let Err(why) = private_listed(files) {
+        println!("[{log}] /etc/private: {why}: no session");
+        close_extra(&extra);
+        return Err("/etc/private cannot be put right");
+    }
     if let Err(why) = make_home(files, who, log) {
         close_extra(&extra);
         return Err(why);
