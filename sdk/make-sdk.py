@@ -485,6 +485,13 @@ def reserved(root, tfstool, disk, programs):
             if entry:
                 names.add(entry.group(1))
     names |= set(Path(programs).read_text().split())
+    # The names no publisher's package may take (publishers-1:
+    # pkg::publishers::RESERVED), which TheTaaJ refuses an app anyway.
+    publishers = (root / "pkg" / "src" / "publishers.rs").read_text()
+    found = re.search(r"pub const RESERVED: \[&str; \d+\] = \[(.*?)\];", publishers, re.S)
+    if not found:
+        raise Stop("pkg/src/publishers.rs: no `pub const RESERVED` list")
+    names |= set(re.findall(r'"([^"]+)"', found.group(1)))
     for entry in sorted((root / "gui" / "apps").rglob("*.entry")):
         for line in entry.read_text().splitlines():
             if line.startswith("program "):

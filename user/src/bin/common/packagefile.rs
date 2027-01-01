@@ -64,3 +64,63 @@ pub fn trusted(files: &Files, root: &str) -> Trust {
     let (keys, policy) = taaj::signed::trusted(files, root);
     Trust { keys, policy }
 }
+
+/// What signed a package checked by [`check_either`].
+pub enum Signer {
+    /// A key the system trusts (`trusted`): a system package.
+    System,
+    /// A publisher's key (publishers-1): that publisher's name, and when
+    /// its key stops being taken (seconds since 1970), if it does.
+    #[allow(dead_code)] // pkg needs only the name; the packages service the end too
+    Publisher(String, Option<u64>),
+}
+
+/// The package in `file` checked against the system's keys first, then,
+/// if they did not sign it, against the publishers' taken now - never
+/// the two together (a publisher's hybrid key sharing the system's
+/// Ed25519 half must not turn the system's Ed25519 signatures into
+/// refusals), and a publisher's only with hybrid signatures. A package
+/// no key signed: why, as the system's check says it.
+pub fn check_either(file: &File, size: u64, system: &Trust, publishers: &taaj::signed::Publishers) -> Result<(Index, Signer), String> {
+    let why = match check(file, size, system) {
+        Ok(index) => return Ok((index, Signer::System)),
+        Err(why) => why,
+    };
+    if publishers.taken.is_empty() {
+        return Err(why);
+    }
+    let theirs = Trust { keys: publishers.keys(), policy: Policy::RequireHybrid };
+    let index = check(file, size, &theirs).map_err(|_| why)?;
+    let publisher = publishers.by_key(&index.signer).ok_or_else(|| String::from("signed by a publisher no longer trusted"))?;
+    let signer = Signer::Publisher(publisher.name.clone(), publisher.deadline());
+    Ok((index, signer))
+}
+
+/// The bytes of apps/NAME.entry in a checked package, if it has the
+/// file: at most one byte more than an entry may be, so a longer one is
+/// refused as too long.
+pub fn entry_bytes(file: &File, index: &Index) -> Result<Option<Vec<u8>>, String> {
+    let path = alloc::format!("apps/{}.entry", index.header.name);
+    let Some(entry) = index.files.iter().find(|entry| entry.path == path) else { return Ok(None) };
+    let length = usize::try_from(entry.size).unwrap_or(usize::MAX).min(pkg::publishers::ENTRY_MAX + 1);
+    let mut bytes = alloc::vec![0u8; length];
+    read_exactly(file, entry.offset, &mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// The names a package's menu entries show (every `apps/*.entry` in
+/// it, read as pkg::publishers::entry_shown reads them), lower-cased:
+/// a system package's, which no publisher's entry may take
+/// (publishers-1's second review). An entry that cannot be read shows
+/// nothing.
+#[allow(dead_code)] // the packages service's, not pkg's
+pub fn entries_shown(file: &File, index: &Index) -> Vec<String> {
+    let mut shown = Vec::new();
+    for entry in index.files.iter().filter(|entry| entry.kind == pkg::Kind::File && entry.path.starts_with("apps/") && entry.path.ends_with(".entry")) {
+        let mut bytes = alloc::vec![0u8; usize::try_from(entry.size).unwrap_or(usize::MAX).min(pkg::publishers::ENTRY_MAX)];
+        if read_exactly(file, entry.offset, &mut bytes).is_ok() {
+            shown.extend(pkg::publishers::entry_shown(&bytes).map(|name| name.to_lowercase()));
+        }
+    }
+    shown
+}

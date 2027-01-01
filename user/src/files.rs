@@ -2106,6 +2106,20 @@ impl Files {
         Ok(n == 1 && reply[1] == 1)
     }
 
+    /// Whose view this channel is (K108; publishers-1): the home the
+    /// file service keeps with it ("home/NAME"), or None - the whole
+    /// disk, or a service that does not tell (protocol::ACCESS_VIEW).
+    pub fn view_home(&self) -> Result<Option<String>, FileError> {
+        let mut reply = MessageBuffer::zeroed();
+        let n = exchange(self.requests, self.patience, Request::new(protocol::ACCESS, "", protocol::ACCESS_VIEW), &[], &mut reply)?;
+        // The payload is reply[1..=n] (as `read_only` reads it): the
+        // ACCESS byte, the view byte, then the home.
+        if n < 2 || reply[2] != 1 {
+            return Ok(None);
+        }
+        Ok(core::str::from_utf8(&reply[3..=n]).ok().map(String::from))
+    }
+
     /// Asks the service to answer nothing for `ticks` - a test of what
     /// its clients do meanwhile. This request itself is answered.
     pub fn stall(&self, ticks: u64) -> Result<(), FileError> {

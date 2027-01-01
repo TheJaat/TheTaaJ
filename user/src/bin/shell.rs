@@ -3411,6 +3411,24 @@ impl Shell {
                 // Super+F still makes its window cover the screen.
                 return (uses, 0);
             }
+            // A publisher's app (publishers-1): its names, cut by this
+            // session - outside a user's own, none that reaches the disk
+            // (an administrator's and the machine's `files` is all of it).
+            taaj::signed::Packaged::Published(uses, publisher) => {
+                // Its windows only through a door of its own, marked a
+                // third party's (no input method), outside a user's
+                // session: init's shell makes one, no other shell can.
+                // (`files` here is this shell's look channel: in every
+                // session the same view as the files it gives - a user's
+                // view, or the whole disk - so whose session it is reads
+                // the same from either.)
+                let given = taaj::signed::published_names(files, &uses, self.program_door_maker());
+                let names: Vec<&str> = given.iter().map(|&(name, _)| name).collect();
+                // `windows` here is asked for: the door is made after, and
+                // if it cannot be, the program gets none (said then).
+                println!("[shell] {name}: /{path}, signed by its package, published by {publisher}; given {}", if names.is_empty() { String::from("no names") } else { names.join(", ") });
+                return (given, gui::protocol::PERMIT_THIRD_PARTY);
+            }
             taaj::signed::Packaged::Unsigned(why) => {
                 println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                 tell!(self, "{name}: not signed ({why}): started with no names\n");
@@ -3991,6 +4009,33 @@ impl Shell {
         // nothing - 89 MB for clang in /bin at every `with files clang`
         // (clang-manifest-1) - and said "started with no names" of a
         // program started with names.
+        // A publisher's app (publishers-1) is never started `with files`,
+        // `with programs` or `with readonly`: those give the disk whole
+        // outside a user's session, and an app's own instructions could
+        // ask for it. Its package's mark in /system's GRANTS says whose it
+        // is - read, not hashed: the mark is the service's, not the file's.
+        if matches!(grant, Grant::Files | Grant::Programs | Grant::ReadOnly) {
+            let look = self.look.as_ref().or(self.files.as_ref());
+            let path = self.program_path(name);
+            let published = look.and_then(|files| taaj::signed::grants_of(files, &path));
+            // No GRANTS at all is a system package's manifest too long to
+            // carry (a publisher's always fits, with its mark): started
+            // as before (the second code review).
+            let too_long = || look.is_some_and(|files| matches!(files.read_attribute(&alloc::format!("/{}", path.trim_start_matches('/')), pkg::packaged::GRANTS), Err(FileError::Refused(fileserver::protocol::Status::NoAttribute))));
+            let refused = match &published {
+                Some(Ok((_, text))) => pkg::publishers::published_by(text).map(|(publisher, _)| alloc::format!("published by {publisher} - a publisher's app is started with its own names")),
+                // /system cannot say whose it is now (a publisher's key
+                // ended a moment ago?): not given the disk on a guess.
+                Some(Err(_)) if too_long() => None,
+                Some(Err(why)) => Some(alloc::format!("{why}")),
+                None => None,
+            };
+            if let Some(why) = refused {
+                close_all([image, stdout, stdin, stderr].into_iter().flatten());
+                tell!(self, "run: {name}: {why}: never `with files`, `with programs` or `with readonly`\n");
+                return None;
+            }
+        }
         let (from_manifest, permits) = match image {
             Some(image) if matches!(grant, Grant::Usual | Grant::UsualLooking | Grant::Checking) => self.signed_manifest(name, image),
             _ => (Vec::new(), 0),
@@ -4091,6 +4136,12 @@ impl Shell {
                 let others: Vec<(&str, &str)> = names.iter().copied().filter(|&given| given != ("windows", "windows")).collect();
                 let given = |names: &[(&str, &str)]| match self.program_door(permits) {
                     Some(door) => self.services.give(&label(name), &[("windows", door)], names),
+                    // A third party's app (publishers-1) never gets the
+                    // shared channel, which is unmarked: no windows.
+                    None if permits & gui::protocol::PERMIT_THIRD_PARTY != 0 => {
+                        println!("[shell] {name}: no door of its own could be made: no windows");
+                        self.services.narrow(&label(name), names)
+                    }
                     None => self.services.narrow(&label(name), &[names, &[("windows", "windows")]].concat()),
                 };
                 match given(&others).or_else(|error| {

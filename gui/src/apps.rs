@@ -1141,4 +1141,48 @@ mod tests {
         let shown = menu_with(BUILTIN, &[], OPTIONAL, |key| key == "/Samples");
         assert!(shown.entries.iter().any(|e| e.name == "Samples"));
     }
+
+    /// pkg::publishers::entry_program (publishers-1) reads a publisher's
+    /// entry as `parse` does, only tighter: whatever it takes, `parse`
+    /// takes too, with the same program and name. Fuzzed as the packs
+    /// are: good entries mutated, and random ones.
+    #[test]
+    fn entry_program_is_gui_s() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let bases: [&[u8]; 4] = [b"name Hello\nprogram hello\nicon app\ncategory games\n", b"program hello\n", b"# c\n  program\thello \nterminal yes\nname  Hi There \n", b"program hello\nopen /x\n"];
+        let alphabet = b"name program icon category terminal open hello mnt Editor #\n\t\r \x00\x1b\xff\xc3\xa9/-";
+        let mut taken = 0;
+        for round in 0..20_000 {
+            let mut bytes = bases[round % bases.len()].to_vec();
+            match next() % 4 {
+                0 => {
+                    for _ in 0..1 + next() % 3 {
+                        let at = (next() as usize) % bytes.len();
+                        bytes[at] = alphabet[(next() as usize) % alphabet.len()];
+                    }
+                }
+                1 => {
+                    let at = (next() as usize) % (bytes.len() + 1);
+                    let piece: Vec<u8> = (0..1 + next() % 10).map(|_| alphabet[(next() as usize) % alphabet.len()]).collect();
+                    bytes.splice(at..at, piece);
+                }
+                2 => bytes.truncate((next() as usize) % (bytes.len() + 1)),
+                _ => bytes = (0..next() % 80).map(|_| alphabet[(next() as usize) % alphabet.len()]).collect(),
+            }
+            if let Some((program, name)) = pkg::publishers::entry_program(&bytes) {
+                taken += 1;
+                let entry = parse(&bytes).unwrap_or_else(|why| panic!("{:?}: taken by pkg, refused by gui ({why})", String::from_utf8_lossy(&bytes)));
+                assert_eq!(entry.program, program, "{:?}", String::from_utf8_lossy(&bytes));
+                assert_eq!(entry.name, name.unwrap_or(program), "{:?}", String::from_utf8_lossy(&bytes));
+                assert!(entry.open.is_none());
+            }
+        }
+        assert!(taken > 100, "{taken}");
+    }
 }

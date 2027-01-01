@@ -15,6 +15,16 @@
 //!   pkg rollback          the set an update replaced, back in use (J102)
 //!   pkg confirm           that set let go, and its packages removed:
 //!                         the new set has run
+//!   pkg publisher list    the publishers' keys (publishers-1): each
+//!                         key's name, fingerprint, expiry, who added
+//!                         it, and whether it is trusted now
+//!   pkg publisher add NAME FILE [--expires DAY] [--fingerprint ID]
+//!                         a publisher's key trusted to sign third-party
+//!                         apps and nothing else: without --fingerprint
+//!                         it shows the key's and changes nothing
+//!   pkg publisher remove NAME
+//!                         its packages are no longer shown, nor given
+//!                         names
 //!   pkg system list       the packages installed (var/packages): the
 //!                         system's programs in /bin (J100)
 //!   pkg system update SOURCE
@@ -135,7 +145,7 @@ use pkgdisk::{at_root, OnDisk};
 
 taaj::program!(main);
 
-const USAGE: &str = "usage: pkg list | pkg add FILE... | pkg remove NAME... | pkg update [SOURCE] | pkg fetch NAME... | pkg rollback | pkg confirm | pkg system list | pkg system update SOURCE | pkg system rollback | pkg system confirm";
+const USAGE: &str = "usage: pkg list | pkg publisher list | pkg publisher add NAME FILE [--expires YYYY-MM-DD] [--fingerprint ID] | pkg publisher remove NAME | pkg add FILE... | pkg remove NAME... | pkg update [SOURCE] | pkg fetch NAME... | pkg rollback | pkg confirm | pkg system list | pkg system update SOURCE | pkg system rollback | pkg system confirm";
 
 /// The list in use: empty if there is none yet.
 fn read_list(files: &Files) -> Result<Active, String> {
@@ -169,9 +179,51 @@ fn put_in_use(files: &Files, list: &Active, keep: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The publisher whose key the package in use as `name` at `version`
+/// says signed it - its signature block's key id, unchecked - if one in
+/// `publishers` (the list as it is, expired ones too). For keeping the
+/// system's choices (what an update fetches, what meets a system
+/// package's need) off publishers' packages (publishers-1's second
+/// review): a package that claims a publisher's key and does not check
+/// is shown by no one either way. Reads the last BLOCK bytes only.
+fn claimed_publisher(files: &Files, publishers: &pkg::publishers::List, name: &str, version: Version) -> Option<String> {
+    if publishers.publishers.is_empty() {
+        return None;
+    }
+    let id = claimed_id(files, name, version)?;
+    publishers.publishers.iter().find(|publisher| publisher.id == id).map(|publisher| publisher.name.clone())
+}
+
+/// The key id the package in use as `name` at `version` claims, unchecked.
+fn claimed_id(files: &Files, name: &str, version: Version) -> Option<[u8; 32]> {
+    let file = files.open(&at_root(&active::file(name, version)), open::READ).ok()?;
+    let size = file.size().ok()?;
+    let mut tail = alloc::vec![0u8; pkg::signature::BLOCK];
+    packagefile::read_exactly(&file, size.checked_sub(tail.len() as u64)?, &mut tail).ok()?;
+    pkg::signature::claimed_id(&tail)
+}
+
+/// The names in `list` whose packages are not the system's: their
+/// signature blocks claim no key the system trusts (a publisher's, one
+/// removed, or anyone's) - never counted for the system's choices
+/// (publishers-1's third review: a removed publisher's package left in
+/// use was taken for the system's).
+fn published_in_use(files: &Files, list: &Active) -> Vec<String> {
+    let system: Vec<[u8; 32]> = packagefile::trusted(files, "/").keys.iter().map(|key| key.id::<crypto::Chosen>()).collect();
+    list.packages.iter().filter(|(name, version)| claimed_id(files, name, *version).is_none_or(|id| !system.contains(&id))).map(|(name, _)| name.clone()).collect()
+}
+
+/// `list` as the system sees it: without the publishers' packages.
+fn system_only(list: &Active, published: &[String]) -> Active {
+    Active { packages: list.packages.iter().filter(|(name, _)| !published.contains(name)).cloned().collect() }
+}
+
 /// Whether every package of `list` would have what it needs: `added`
-/// as given, the others as their files say.
-fn needs_met(files: &Files, list: &Active, added: &[Header]) -> Result<(), String> {
+/// as given, the others as their files say. `published`: the names of
+/// `list` and `added` a publisher's package holds - a system package's
+/// need is never met by one (the service leaves such a package out), so
+/// the system's packages are held to it among themselves too.
+fn needs_met(files: &Files, list: &Active, added: &[Header], published: &[String]) -> Result<(), String> {
     let mut headers: Vec<Header> = added.to_vec();
     for (name, version) in &list.packages {
         if !added.iter().any(|header| header.name == *name) {
@@ -179,7 +231,8 @@ fn needs_met(files: &Files, list: &Active, added: &[Header]) -> Result<(), Strin
         }
     }
     let all: Vec<&Header> = headers.iter().collect();
-    match active::unmet(&all) {
+    let system: Vec<&Header> = headers.iter().filter(|header| !published.contains(&header.name)).collect();
+    match active::unmet(&all).or_else(|| active::unmet(&system)) {
         None => Ok(()),
         Some(why) => {
             let wanted = why.least.map(|least| alloc::format!(" {least} or later")).unwrap_or_default();
@@ -228,11 +281,65 @@ fn list(files: &Files) -> Result<(), String> {
     if list.packages.is_empty() {
         println!("no packages in use");
     }
+    // A publisher's package says so (publishers-1): its summary is the
+    // publisher's own words.
+    let publishers = read_publishers(files).unwrap_or_default();
     for (name, version) in &list.packages {
+        let by = claimed_publisher(files, &publishers, name, *version).map(|publisher| alloc::format!("  [published by {publisher}]")).unwrap_or_default();
         match peek(files, name, *version) {
-            Ok(header) if !header.summary.is_empty() => println!("{name} {version}  {}", header.summary),
-            Ok(_) => println!("{name} {version}"),
+            Ok(header) if !header.summary.is_empty() => println!("{name} {version}{by}  {}", header.summary),
+            Ok(_) => println!("{name} {version}{by}"),
             Err(why) => println!("{name} {version}  ({why})"),
+        }
+    }
+    Ok(())
+}
+
+/// Who signed the package in use as `name` at `version`: its file
+/// checked as the service checks it - the signer's key, and its
+/// publisher's name if a publisher's. None if it does not check now.
+fn signer_in_use(files: &Files, keys: &packagefile::Trust, publishers: &taaj::signed::Publishers, name: &str, version: Version) -> Option<(pkg::PublicKey, Option<String>)> {
+    let path = at_root(&active::file(name, version));
+    let file = files.open(&path, open::READ).ok()?;
+    let size = file.size().ok()?;
+    let (index, signer) = packagefile::check_either(&file, size, keys, publishers).ok()?;
+    Some((index.signer, match signer {
+        packagefile::Signer::System => None,
+        packagefile::Signer::Publisher(publisher, _) => Some(publisher),
+    }))
+}
+
+/// A publisher's package checked as the packages service will check it
+/// (publishers-1), and against what is in use: its own rules
+/// (`taaj::signed::publisher_package`); continuity - a name in use, or
+/// kept by an update, is replaced only by a package the same key signed,
+/// never an older version; no system package in use needs its name.
+fn publisher_add(files: &Files, keys: &packagefile::Trust, publishers: &taaj::signed::Publishers, file: &taaj::files::File, index: &pkg::stream::Index, publisher: &str) -> Result<(), String> {
+    let entry = packagefile::entry_bytes(file, index)?;
+    taaj::signed::publisher_package(files, "/", index, publisher, entry.as_deref())?;
+    let clear = |which: &str, name: &str| if which == "in use" { alloc::format!("pkg remove {name}") } else { String::from("pkg confirm") };
+    let name = &index.header.name;
+    let list = read_list(files)?;
+    let kept = switch::read(&mut OnDisk(files), switch::PREVIOUS).ok().flatten().unwrap_or_default();
+    for (set, which) in [(&list, "in use"), (&kept, "kept by an update")] {
+        let Some(version) = set.version(name) else { continue };
+        match signer_in_use(files, keys, publishers, name, version) {
+            Some((key, _)) if key == index.signer => {
+                if which == "in use" && index.header.version < version {
+                    return Err(alloc::format!("{name} {version} is in use: a publisher's package is never replaced by an older version (pkg remove {name} first)"));
+                }
+            }
+            Some((_, None)) => return Err(alloc::format!("{name} {version} {which} is the system's: no publisher's package replaces it")),
+            // What clears it: the list in use, `pkg remove`; the set an
+            // update kept, `pkg confirm` (the code review).
+            Some((_, Some(other))) => return Err(alloc::format!("{name} {version} {which} was published by {other}: only the key that signed it may replace it ({})", clear(which, name))),
+            None => return Err(alloc::format!("{name} {version} {which} does not check now: {} first", clear(which, name))),
+        }
+    }
+    for (other, version) in &list.packages {
+        let needs_it = peek(files, other, *version).is_ok_and(|header| header.needs.iter().any(|need| need.name == *name));
+        if needs_it && signer_in_use(files, keys, publishers, other, *version).is_some_and(|(_, publisher)| publisher.is_none()) {
+            return Err(alloc::format!("the system's {other} needs a package named {name}: a publisher's never meets a system package's need"));
         }
     }
     Ok(())
@@ -242,22 +349,50 @@ fn list(files: &Files) -> Result<(), String> {
 /// also be the package its entry (the same place in `listed`) says.
 fn add(files: &Files, paths: &[String], listed: Option<&[Listed]>, keep: bool) -> Result<(), String> {
     let keys = packagefile::trusted(files, "/");
-    if keys.keys.is_empty() {
-        return Err(alloc::format!("no keys trusted in /{}: nothing can be added", active::TRUSTED));
+    let publishers = taaj::signed::publishers(files, "/", now());
+    if keys.keys.is_empty() && publishers.taken.is_empty() {
+        return Err(alloc::format!("no keys trusted in /{} and no publishers: nothing can be added", active::TRUSTED));
     }
     // Each checked, before anything is written.
     let mut added: Vec<(String, Header)> = Vec::new();
+    let mut said: Vec<String> = Vec::new();
+    let mut publishers_added: Vec<String> = Vec::new();
     for path in paths {
         let file = files.open(path, open::READ).map_err(|error| alloc::format!("{path}: {}", error.describe()))?;
         let size = file.size().map_err(|error| alloc::format!("{path}: {}", error.describe()))?;
-        let index = packagefile::check(&file, size, &keys).map_err(|why| alloc::format!("{path}: {why}"))?;
+        let (index, signer) = packagefile::check_either(&file, size, &keys, &publishers).map_err(|why| alloc::format!("{path}: {why}"))?;
         if let Some(entry) = listed.and_then(|listed| listed.get(added.len())) {
             entry.matches(&index.header).map_err(|why| alloc::format!("{path}: {why}"))?;
         }
         if added.iter().any(|(_, header)| header.name == index.header.name) {
             return Err(alloc::format!("{path}: {} is added twice", index.header.name));
         }
+        if let packagefile::Signer::Publisher(publisher, _) = &signer {
+            publisher_add(files, &keys, &publishers, &file, &index, publisher).map_err(|why| alloc::format!("{path}: published by {publisher}: {why}"))?;
+            // What it will be given, as Android's install screen says it:
+            // in a user's session all of it; elsewhere only what reaches
+            // no disk (pkg::publishers::OUTSIDE_USER).
+            let names: Vec<&str> = match taaj::signed::package_names(&index.manifest) {
+                taaj::signed::Packaged::Signed(uses) => uses.iter().map(|&(name, _)| name).collect(),
+                _ => Vec::new(),
+            };
+            let id = publishers.by_key(&index.signer).map(|p| pkg::publishers::hex(&p.id)).unwrap_or_default();
+            said.push(alloc::format!("pkg: {} {} is published by {publisher} ({id}); it asks for {}", index.header.name, index.header.version, if names.is_empty() { String::from("no names") } else { names.join(", ") }));
+            publishers_added.push(index.header.name.clone());
+        } else {
+            // A system package may replace a publisher's of its name: the
+            // system's always wins (the design's "never squatted").
+            let list = read_list(files)?;
+            if let Some(version) = list.version(&index.header.name) {
+                if let Some((_, Some(publisher))) = signer_in_use(files, &keys, &publishers, &index.header.name, version) {
+                    said.push(alloc::format!("pkg: the system's {} {} replaces {publisher}'s package of that name", index.header.name, index.header.version));
+                }
+            }
+        }
         added.push((path.clone(), index.header));
+    }
+    for line in &said {
+        println!("{line}");
     }
     let mut list = read_list(files)?;
     let mut replaced = Vec::new();
@@ -267,7 +402,9 @@ fn add(files: &Files, paths: &[String], listed: Option<&[Listed]>, keep: bool) -
         }
     }
     let headers: Vec<Header> = added.iter().map(|(_, header)| header.clone()).collect();
-    needs_met(files, &list, &headers)?;
+    let mut published: Vec<String> = published_in_use(files, &list).into_iter().filter(|name| !added.iter().any(|(_, header)| header.name == *name)).collect();
+    published.extend(publishers_added);
+    needs_met(files, &list, &headers, &published)?;
     // On the disk, each under a name of its own first: a copy cut off
     // never has a package's name.
     match files.make_directory(&at_root(active::DIRECTORY)) {
@@ -298,7 +435,8 @@ fn remove(files: &Files, names: &[String]) -> Result<(), String> {
         let version = list.without(name).ok_or_else(|| alloc::format!("{name} is not in use"))?;
         gone.push((name.clone(), version));
     }
-    needs_met(files, &list, &[])?;
+    let published = published_in_use(files, &list);
+    needs_met(files, &list, &[], &published)?;
     put_in_use(files, &list, false)?;
     for (name, version) in &gone {
         println!("pkg: {name} {version} no longer in use");
@@ -545,12 +683,18 @@ fn update(files: &Files, given: Option<&String>) -> Result<(), String> {
     let source = source(files, given)?;
     let index = take(files, &source)?;
     let list = read_list(files)?;
+    // A name a publisher's package holds that the system's index has is
+    // the system's to take, whatever the versions (publishers-1's second
+    // review): a publisher never keeps a system package or its update
+    // out by taking its name first.
+    let published = published_in_use(files, &list);
     let newer: Vec<String> = list
         .packages
         .iter()
-        .filter(|(name, version)| index.find(name).is_some_and(|listed| listed.version > *version))
+        .filter(|(name, version)| index.find(name).is_some_and(|listed| listed.version > *version || published.contains(name)))
         .map(|(name, _)| name.clone())
         .collect();
+    let list = system_only(&list, &published);
     if newer.is_empty() {
         println!("pkg: nothing in use has a newer version there");
         return Ok(());
@@ -596,6 +740,7 @@ fn fetch(files: &Files, names: &[String]) -> Result<(), String> {
     let source = source(files, None)?;
     let index = kept(files)?;
     let list = read_list(files)?;
+    let list = system_only(&list, &published_in_use(files, &list));
     fetch_and_add(files, &source, &with_needs(&index, &list, names)?, false)
 }
 
@@ -1127,6 +1272,140 @@ fn system_confirm(files: &Files) -> Result<(), String> {
     Ok(())
 }
 
+/// `pkg publisher ...` (publishers-1, docs/design/publishers.md): the
+/// publishers' keys, which sign third-party apps and nothing else.
+fn publisher(files: &Files, rest: &[String], user: Option<&str>) -> Result<(), String> {
+    match rest {
+        [command] if command == "list" => publisher_list(files),
+        [command, name, file, options @ ..] if command == "add" => {
+            let (mut expires, mut fingerprint) = (None, None);
+            let mut options = options.iter();
+            while let Some(option) = options.next() {
+                let value = options.next().ok_or_else(|| alloc::format!("{option} needs a value"))?;
+                match option.as_str() {
+                    "--expires" if expires.is_none() => expires = Some(pkg::publishers::parse_date(value).ok_or_else(|| alloc::format!("--expires {value}: not a day YYYY-MM-DD"))?),
+                    "--fingerprint" if fingerprint.is_none() => fingerprint = Some(value.as_str()),
+                    _ => return Err(String::from(USAGE)),
+                }
+            }
+            publisher_add_key(files, name, file, expires, fingerprint, user)
+        }
+        [command, name] if command == "remove" => publisher_remove(files, name),
+        _ => Err(String::from(USAGE)),
+    }
+}
+
+/// The list as it is on the disk: empty if there is none. One that does
+/// not read is never written over.
+fn read_publishers(files: &Files) -> Result<pkg::publishers::List, String> {
+    let path = at_root(pkg::publishers::LIST);
+    match read_at_most(files, &path, pkg::publishers::LIST_MAX) {
+        Ok(bytes) => pkg::publishers::List::parse::<crypto::Chosen>(&bytes).map_err(|bad| alloc::format!("{path}: {bad} - left as it is: mend or remove it by hand")),
+        Err(_) if matches!(files.stat(&path), Err(FileError::Refused(Status::NotFound))) => Ok(pkg::publishers::List::default()),
+        Err(why) => Err(why),
+    }
+}
+
+fn publisher_list(files: &Files) -> Result<(), String> {
+    let list = read_publishers(files)?;
+    let judged = taaj::signed::publishers(files, "/", now());
+    if list.publishers.is_empty() {
+        println!("no publishers trusted");
+    }
+    for publisher in &list.publishers {
+        let expires = publisher.expires.map_or(String::from("never"), pkg::publishers::date_text);
+        let state = match judged.not_taken.iter().find(|(p, _)| p.name == publisher.name) {
+            Some((_, why)) => alloc::format!("not trusted now: {why}"),
+            None => String::from("trusted"),
+        };
+        println!("{}  {}  expires {expires}  added by {}  {state}", publisher.name, pkg::publishers::hex(&publisher.id), publisher.added_by);
+    }
+    Ok(())
+}
+
+/// `list` put in the old one's place: written beside it, then one RENAME.
+fn write_publishers(files: &Files, list: &pkg::publishers::List) -> Result<(), String> {
+    match files.make_directory(&at_root(active::DIRECTORY)) {
+        Ok(()) | Err(FileError::Refused(Status::Exists)) => {}
+        Err(error) => return Err(alloc::format!("/{}: {}", active::DIRECTORY, error.describe())),
+    }
+    put_whole(files, &at_root(pkg::publishers::LIST), list.text().as_bytes())
+}
+
+fn publisher_add_key(files: &Files, name: &str, file: &str, expires: Option<u32>, fingerprint: Option<&str>, user: Option<&str>) -> Result<(), String> {
+    use pkg::publishers::{self, hex, Publisher};
+    let bytes = read_at_most(files, file, pkg::signature::PUBLIC_HYBRID)?;
+    let key = pkg::PublicKey::from_bytes(&bytes).filter(pkg::PublicKey::is_hybrid).ok_or_else(|| alloc::format!("{file}: not a hybrid public key ({} bytes): a publisher's key is hybrid, Ed25519 and ML-DSA-65 - taaj-sdk publisher makes one", pkg::signature::PUBLIC_HYBRID))?;
+    let id = hex(&key.id::<crypto::Chosen>());
+    if !publishers::valid_name(name) {
+        return Err(alloc::format!("{name}: a publisher's name is a-z, 0-9 and '-', a letter first, at most {}", publishers::NAME_MAX));
+    }
+    // First use: the fingerprint shown, nothing changed - until it is
+    // typed back, compared with the publisher's own.
+    let Some(fingerprint) = fingerprint else {
+        println!("pkg: the fingerprint of {file} is");
+        println!("  {id}");
+        println!("pkg: compare it with the one {name} gives you (their site, in person: `taaj-sdk publisher` prints it), then:");
+        println!("  pkg publisher add {name} {file} --fingerprint {id}");
+        return Err(String::from("not added: no --fingerprint"));
+    };
+    if fingerprint != id {
+        return Err(alloc::format!("{file}'s fingerprint is {id}, not {fingerprint}: not added"));
+    }
+    if let Some(why) = taaj::signed::system_name(files, "/", name) {
+        return Err(alloc::format!("{why}: a publisher's packages are named after it, so no publisher may take it"));
+    }
+    // Nor a name whose namespace holds a system package's (`rust` and
+    // `rust-late`): the system's names, then those installed or in use.
+    if let Some(reserved) = publishers::reserved_within(name) {
+        return Err(alloc::format!("the system's package {reserved} would be in {name}'s namespace ({name} or {name}-...)"));
+    }
+    // (Its own packages, left in use when it was removed, are not the
+    // system's: a publisher added again shows them again.)
+    let in_use = read_list(files)?;
+    let published = published_in_use(files, &in_use);
+    let installed: Vec<String> = installed(files)?.into_iter().map(|record| record.header.name).collect();
+    let system_in_use = in_use.packages.iter().filter(|(package, _)| !published.contains(package)).map(|(package, _)| package);
+    if let Some(system) = system_in_use.chain(installed.iter()).find(|package| publishers::in_namespace(package, name)) {
+        return Err(alloc::format!("the system's package {system} is in {name}'s namespace ({name} or {name}-...)"));
+    }
+    if taaj::signed::system_keys(files, "/").iter().any(|system| publishers::shares_half(system, &key)) {
+        return Err(String::from("that key is, or shares a half with, a key the system trusts for more: never a publisher's"));
+    }
+    if expires.is_some_and(|day| u64::from(day) * 86_400 <= now()) {
+        return Err(String::from("--expires: that day has come already"));
+    }
+    let added_by = user.filter(|user| pkg::developer::valid_user(user)).unwrap_or(publishers::MACHINE);
+    let publisher = Publisher::new::<crypto::Chosen>(name, key, expires, added_by).ok_or_else(|| String::from("not a publisher's key"))?;
+    let mut list = read_publishers(files)?;
+    list.add(publisher).map_err(|why| alloc::format!("{name}: {why}"))?;
+    write_publishers(files, &list)?;
+    let until = expires.map_or(String::from("no expiry"), |day| alloc::format!("until {}", publishers::date_text(day)));
+    println!("pkg: publisher {name} trusted ({id}), {until}: its packages may be added with pkg add, named {name} or {name}-..., each given at most {}", pkg::packaged::ALLOWED.join(", "));
+    Ok(())
+}
+
+fn publisher_remove(files: &Files, name: &str) -> Result<(), String> {
+    let mut list = read_publishers(files)?;
+    let gone = list.remove(name).map_err(|why| alloc::format!("{name}: {why}"))?;
+    // Its packages in use, said before it goes: they stop being shown.
+    // By the key id their signatures claim, unchecked - a publisher
+    // expired or revoked no longer checks, and its packages are named
+    // too (the second code review).
+    let mut signed = Vec::new();
+    for (package, version) in &read_list(files)?.packages {
+        if claimed_id(files, package, *version) == Some(gone.id) {
+            signed.push(alloc::format!("{package} {version}"));
+        }
+    }
+    write_publishers(files, &list)?;
+    println!("pkg: publisher {name} no longer trusted ({})", pkg::publishers::hex(&gone.id));
+    if !signed.is_empty() {
+        println!("pkg: its packages in use, no longer shown at /system and given no names: {} (pkg remove them, or add the publisher again)", signed.join(", "));
+    }
+    Ok(())
+}
+
 fn system(files: &Files, rest: &[String]) -> Result<(), String> {
     match rest {
         [command] if command == "list" => system_list(files),
@@ -1138,7 +1417,11 @@ fn system(files: &Files, rest: &[String]) -> Result<(), String> {
 }
 
 fn main() -> i64 {
-    let arguments = taaj::arguments();
+    let line = taaj::command_line();
+    let arguments = line.arguments;
+    // Who is adding a publisher, as the log-in set it (K108): said in the
+    // list's added-by, no more than a note - the audit log is the record.
+    let user = line.environment.iter().find_map(|word| word.strip_prefix("USER=")).map(String::from);
     let Some(files) = taaj::file_service() else {
         eprintln!("pkg: started without the file service");
         return 2;
@@ -1152,6 +1435,7 @@ fn main() -> i64 {
         Some((command, rest)) if command == "fetch" && !rest.is_empty() => fetch(&files, rest),
         Some((command, rest)) if command == "remove" && !rest.is_empty() => remove(&files, rest),
         Some((command, rest)) if command == "system" => system(&files, rest),
+        Some((command, rest)) if command == "publisher" => publisher(&files, rest, user.as_deref()),
         _ => {
             eprintln!("{USAGE}");
             return 2;

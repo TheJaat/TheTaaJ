@@ -1463,6 +1463,13 @@ struct Client {
     /// only the user's own keys and clicks reach it - no input method's
     /// text, nothing dropped on it.
     chooser: bool,
+    /// A publisher's app's window (publishers-1): opened through a door
+    /// marked PERMIT_THIRD_PARTY, or a popup of such a window. Kept with
+    /// the window for its whole life - the door may go before it (its
+    /// program lets go of `windows`) - and never the input method. Not
+    /// kept across a display's restart (`keep_window`): such a window
+    /// goes with the display, never comes back unmarked.
+    third_party: bool,
     /// Its frame request waiting for an answer (window-frames-1,
     /// `gui::frames`): one at most - a second answers the first,
     /// discarded.
@@ -6163,7 +6170,7 @@ impl Server {
                 return refuse(refusal.describe());
             }
         };
-        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, gpu: OnGpu::No, frame_held: None, scales: false, scale: 1, scale_next: 1, scale_told: 1, shrunk: None, drops: false, upload: None, texture_refused: false, placed: None };
+        let mut client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, third_party: false, frame: None, gpu: OnGpu::No, frame_held: None, scales: false, scale: 1, scale_next: 1, scale_told: 1, shrunk: None, drops: false, upload: None, texture_refused: false, placed: None };
         client.send(Event::Opened { id, format: self.screen.format });
         // High contrast already on: the new window's program draws in it
         // from the start (K127).
@@ -6184,6 +6191,12 @@ impl Server {
         if self.reader {
             client.send(Event::Reader(true));
         }
+        // A third party's (publishers-1): marked on the window itself, so
+        // that it stays marked when its door goes - and a dialog of a
+        // marked window is marked, door or no door (the fifth review: a
+        // dialog asked after the door was let go came unmarked).
+        client.third_party = program.is_some_and(|p| self.programs.get(p).is_some_and(|door| door.third_party))
+            || dialog.is_some_and(|(parent, _)| self.client(parent).is_some_and(|c| c.third_party));
         self.clients[slot] = Some(client);
         self.watch.opened(id);
         // The door it came through is its for its whole life
@@ -6309,6 +6322,15 @@ impl Server {
             }
             Some(Request::Resized { width, height }) => {
                 self.resized(slot, width, height, handles);
+                return true;
+            }
+            // Not a third party's (publishers-1): the desktop's picture is
+            // the user's setting, whoever's session it is.
+            Some(Request::Wallpaper { .. }) if self.client(id).is_some_and(|c| c.third_party) => {
+                println!("[display] window {id} asked to set the desktop's picture: refused, a third party's app");
+                for &handle in handles {
+                    let _ = taaj::close(handle);
+                }
                 return true;
             }
             Some(Request::Wallpaper { width, height }) if self.popups.get(id).is_none() => {
@@ -6472,6 +6494,18 @@ impl Server {
                 }
             }
             // An input method's window (K234): one at a time.
+            // Never a third party's window (publishers-1): the input
+            // method sees every key typed to the window with the focus,
+            // and types into it - an administrator's terminal too.
+            // Nor may it change the display's settings (the sixth review):
+            // the layout, the reader, sticky keys are the user's, whoever's
+            // session it is.
+            Some(Request::Setting { .. }) if self.client(id).is_some_and(|c| c.third_party) => {
+                println!("[display] window {id} asked to change a setting: refused, a third party's app");
+            }
+            Some(Request::InputMethod) if self.client(id).is_some_and(|c| c.third_party) || self.programs.third_party(id) => {
+                println!("[display] window {id} wants to be the input method: refused, a third party's app");
+            }
             Some(Request::InputMethod) => match self.ime.filter(|&ime| ime != id && self.client(ime).is_some()) {
                 Some(other) => println!("[display] window {id} wants to be the input method: window {other} is"),
                 None => {
@@ -7443,6 +7477,11 @@ impl Server {
         if client.chooser {
             return;
         }
+        // Nor a third party's (publishers-1): brought back, it would not
+        // be known as one, and could be the input method.
+        if client.third_party {
+            return;
+        }
         hold.keep(&kept_name(id), &window.kept(), &[client.channel, client.memory]);
     }
 
@@ -7583,7 +7622,7 @@ impl Server {
             self.desktop.set_motion(id, motion);
             self.desktop.set_opacity(id, opacity);
             let s = scale.unwrap_or(1);
-            let mut client = Client { id, channel, memory, pixels, width: pixels_width, height: pixels_height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, gpu: OnGpu::No, frame_held: None, scales: scale.is_some(), scale: s, scale_next: s, scale_told: s, shrunk, drops: false, upload: None, texture_refused: false, placed: None };
+            let mut client = Client { id, channel, memory, pixels, width: pixels_width, height: pixels_height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, third_party: false, frame: None, gpu: OnGpu::No, frame_held: None, scales: scale.is_some(), scale: s, scale_next: s, scale_told: s, shrunk, drops: false, upload: None, texture_refused: false, placed: None };
             client.shrink(Rect::new(0, 0, pixels_width, pixels_height));
             // Told the display's state, as a new window is after
             // `Opened` - every one, on or off: the program may have had
@@ -9399,7 +9438,8 @@ impl Server {
                     hold.keep(&program_name(id), &[permits], &[channel]);
                     hold.keep(PROGRAM_NUMBERS, &self.programs.next_number().to_le_bytes(), &[]);
                 }
-                println!("[display] program door {id}: at most {} windows, may cover the screen: {}{}", self.window_limit, if fullscreen { "yes" } else { "no" }, if opens { ", may ask to open files" } else { "" });
+                let third_party = permits & gui::protocol::PERMIT_THIRD_PARTY != 0;
+                println!("[display] program door {id}: at most {} windows, may cover the screen: {}{}{}", self.window_limit, if fullscreen { "yes" } else { "no" }, if opens { ", may ask to open files" } else { "" }, if third_party { ", a third party's" } else { "" });
             }
             Err(_) => {
                 let _ = taaj::close(channel);
@@ -9804,8 +9844,10 @@ impl Server {
             }
         };
         let told = self.clients[slot].as_ref().map_or(1, |client| client.scale_told);
+        // A third party's popup is a third party's (publishers-1).
+        let third_party = self.client(parent).is_some_and(|c| c.third_party) || program.is_some_and(|p| self.programs.get(p).is_some_and(|door| door.third_party));
         let scales = self.clients[slot].as_ref().is_some_and(|client| client.scales);
-        let mut client = Client { id, channel, memory, pixels, width: ask.width, height: ask.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, gpu: OnGpu::No, frame_held: None, scales, scale, scale_next: scale, scale_told: told, shrunk, drops: false, upload: None, texture_refused: false, placed: Some(rect) };
+        let mut client = Client { id, channel, memory, pixels, width: ask.width, height: ask.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, third_party, frame: None, gpu: OnGpu::No, frame_held: None, scales, scale, scale_next: scale, scale_told: told, shrunk, drops: false, upload: None, texture_refused: false, placed: Some(rect) };
         client.shrink(Rect::new(0, 0, ask.width, ask.height));
         client.send(Event::Opened { id, format: self.screen.format });
         // Where it went, first: before anything is drawn in it.

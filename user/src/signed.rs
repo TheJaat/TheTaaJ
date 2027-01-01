@@ -43,6 +43,7 @@ use fileserver::protocol::{Kind, Status};
 use pkg::active;
 use pkg::developer;
 use pkg::programs::{self, Verdict};
+use pkg::publishers;
 use pkg::release;
 use pkg::signature::{Policy, PublicKey, PUBLIC, PUBLIC_HYBRID};
 
@@ -181,29 +182,19 @@ fn read_small(files: &Files, path: &str, most: usize) -> Result<Vec<u8>, String>
     }
 }
 
-/// Whose session `files` is, as the file service shows it: the one home
-/// its view lists under /home. A user's session's view holds their own
-/// home and no other (users.md), bound by the log-in, so this is the file
-/// service's answer and nothing the session carries - an environment,
-/// a directory, a nested shell - can change it. None when the view lists
-/// no home, or more than one (the whole disk: an administrator's, the
-/// machine's), or cannot be listed.
+/// Whose session `files` is: the home of the view the file service
+/// keeps with the channel (K108: a user's session is given a view, bound
+/// by the log-in), asked of the service (`Files::view_home`), so nothing
+/// the session carries - an environment, a directory, a nested shell -
+/// can change it. None for the whole disk (an administrator's, the
+/// machine's), a service that does not tell, or no answer.
+///
+/// It counted the homes /home lists before (publishers-1's second
+/// review): a whole disk with one user - the first, an administrator -
+/// listed one home too, and was taken for that user's session.
 pub fn session_user(files: &Files) -> Option<String> {
-    let mut homes: Vec<String> = Vec::new();
-    let mut other = false;
-    files
-        .list("/home", |name, kind, _| {
-            if kind == Kind::Directory && developer::valid_user(name) {
-                homes.push(String::from(name));
-            } else {
-                other = true;
-            }
-        })
-        .ok()?;
-    match &homes[..] {
-        [one] if !other => Some(one.clone()),
-        _ => None,
-    }
+    let home = files.view_home().ok()??;
+    home.strip_prefix("home/").filter(|name| developer::valid_user(name)).map(String::from)
 }
 
 /// What [`developer`] says of a program.
@@ -308,6 +299,193 @@ pub fn developer_names(files: &Files, root: &str, user: &str) -> Result<Vec<&'st
     }
 }
 
+/// The publishers taken now (publishers-1, docs/design/publishers.md),
+/// as [`publishers`] read them.
+#[derive(Clone, Debug, Default)]
+pub struct Publishers {
+    /// Each publisher whose key is taken: in the list, not expired, not
+    /// revoked.
+    pub taken: Vec<publishers::Publisher>,
+    /// Each one in the list not taken, and why.
+    pub not_taken: Vec<(publishers::Publisher, publishers::NotTaken)>,
+    /// Why the list was not read, when it is there and could not be:
+    /// then no publisher is taken.
+    pub refused: Option<String>,
+}
+
+impl Publishers {
+    /// Their keys, to check a package's signature against with the
+    /// system's.
+    pub fn keys(&self) -> Vec<PublicKey> {
+        self.taken.iter().map(|publisher| publisher.key.clone()).collect()
+    }
+
+    /// The publisher taken whose key is `key`.
+    pub fn by_key(&self, key: &PublicKey) -> Option<&publishers::Publisher> {
+        self.taken.iter().find(|publisher| publisher.key == *key)
+    }
+
+    /// When the first of their keys stops being taken, if one does.
+    pub fn deadline(&self) -> Option<u64> {
+        self.taken.iter().filter_map(publishers::Publisher::deadline).min()
+    }
+}
+
+/// Every key the system trusts for more than a publisher's apps: the
+/// keys [`trusted`] gives, every root, every developer's key (K106's
+/// rest) - and every `.pub` in packages/trusted even if revoked (a key
+/// once the system's is never a publisher's).
+pub fn system_keys(files: &Files, root: &str) -> Vec<PublicKey> {
+    let (mut keys, _) = trusted(files, root);
+    for directory in [active::TRUSTED, release::ROOTS, developer::DEVELOPERS] {
+        keys.extend(public_keys(files, &alloc::format!("{root}{directory}")));
+    }
+    keys
+}
+
+/// The publishers' list `packages/publishers` read, `root` "" or "/",
+/// each entry's key judged at `now` (seconds since 1970, the machine's
+/// clock) by its expiry and by the root's revoked list. Never read by
+/// [`trusted`] or [`release_trusted`]: a publisher's key signs
+/// third-party packages and nothing else. No list: no publisher. A list
+/// there that cannot be read or does not parse: none either, saying why
+/// - never the entries that did read.
+pub fn publishers(files: &Files, root: &str, now: u64) -> Publishers {
+    let path = alloc::format!("{root}{}", publishers::LIST);
+    let list = match read_small(files, &path, publishers::LIST_MAX) {
+        Ok(bytes) => match publishers::List::parse::<Chosen>(&bytes) {
+            Ok(list) => list,
+            Err(bad) => return Publishers { refused: Some(alloc::format!("/{}: {bad}", publishers::LIST)), ..Publishers::default() },
+        },
+        Err(_) if missing(files, &path) => return Publishers::default(),
+        Err(why) => return Publishers { refused: Some(why), ..Publishers::default() },
+    };
+    let policy = policy(files, root);
+    let revoked_path = alloc::format!("{root}{}", release::REVOKED_LIST);
+    let ids = match read_small(files, &revoked_path, release::REVOKED_MAX) {
+        Ok(bytes) => release::open_revoked::<Chosen>(&bytes, &public_keys(files, &alloc::format!("{root}{}", release::ROOTS)), policy).ok(),
+        Err(_) if missing(files, &revoked_path) => Some(Vec::new()),
+        Err(_) => None,
+    };
+    let revoked = match &ids {
+        Some(ids) if ids.is_empty() => publishers::Revoked::None,
+        Some(ids) => publishers::Revoked::Ids(ids),
+        None => publishers::Revoked::Unreadable,
+    };
+    // A publisher's key sharing a half with a key the system trusts for
+    // more is never taken.
+    let system = system_keys(files, root);
+    let mut out = Publishers::default();
+    for publisher in list.publishers {
+        let why = if system.iter().any(|key| publishers::shares_half(key, &publisher.key)) {
+            Err(publishers::NotTaken::SystemKey)
+        } else {
+            publisher.taken(now, &revoked)
+        };
+        match why {
+            Ok(()) => out.taken.push(publisher),
+            Err(why) => out.not_taken.push((publisher, why)),
+        }
+    }
+    out
+}
+
+/// Whether `name` is the system's, as the disk `files` (root "" or "/")
+/// shows it - a name no publisher's package may take (the design's rule
+/// 5, with what the caller knows of the packages in use): why, if it is.
+/// One of `pkg::publishers::RESERVED`; a shell built-in
+/// (`lineedit::complete::BUILT_IN`, which the shell takes before any
+/// file); a program a menu's optional entry names (gui::apps::OPTIONAL:
+/// a publisher's `edit` would be listed as the system's editor);
+/// anything in the root or /bin (the shell looks there first); a system
+/// package installed in /bin (a record in var/packages). A name the disk
+/// cannot be asked about is taken as the system's: never loosened by a
+/// failure.
+pub fn system_name(files: &Files, root: &str, name: &str) -> Option<String> {
+    if publishers::reserved(name) {
+        return Some(alloc::format!("\"{name}\" is one of the system's own names"));
+    }
+    if lineedit::complete::BUILT_IN.iter().any(|&(builtin, _)| builtin == name) {
+        return Some(alloc::format!("\"{name}\" is a command of the shell's own"));
+    }
+    if gui::apps::OPTIONAL.iter().any(|&(_, text)| gui::apps::parse(text.as_bytes()).is_ok_and(|entry| entry.program == name)) {
+        return Some(alloc::format!("\"{name}\" is a system program the menu lists when it is installed"));
+    }
+    for path in [alloc::format!("{root}{name}"), alloc::format!("{root}bin/{name}"), alloc::format!("{root}{}", pkg::system::record_path(name))] {
+        match files.stat(&path) {
+            Err(FileError::Refused(Status::NotFound)) => {}
+            Ok(_) => return Some(alloc::format!("/{} is the system's", path.trim_start_matches('/'))),
+            Err(error) => return Some(alloc::format!("/{}: {} - taken as the system's", path.trim_start_matches('/'), error.describe())),
+        }
+    }
+    None
+}
+
+/// Whether `shown`, the name a publisher's menu entry gives, is one of
+/// the system's entries' (gui::apps::BUILTIN, OPTIONAL) or programs',
+/// case ignored: the menu keeps the first of two entries with one name,
+/// and a publisher's "Editor" must never be the one.
+fn system_entry_name(shown: &str) -> bool {
+    gui::apps::BUILTIN.iter().chain(gui::apps::OPTIONAL).filter_map(|&(_, text)| gui::apps::parse(text.as_bytes()).ok()).any(|entry| {
+        entry.name.trim().eq_ignore_ascii_case(shown.trim()) || entry.program.eq_ignore_ascii_case(shown.trim())
+    })
+}
+
+/// The rules a publisher's package must meet (the design's rules 1 to
+/// 5), but those about the other packages in use, which the caller
+/// knows: its name in its publisher `publisher`'s namespace and its
+/// paths in its own, files and directories only, no mode wider than
+/// 0755 (`pkg::publishers::confine`); its manifest only `uses` lines,
+/// each name one a package's program may have; its menu entry, `entry`
+/// (the bytes of apps/NAME.entry, if it has one), starting its own
+/// program under a name none of the system's entries has; its name none
+/// of the system's ([`system_name`]). Why not, if not.
+pub fn publisher_package(files: &Files, root: &str, index: &pkg::stream::Index, publisher: &str, entry: Option<&[u8]>) -> Result<(), String> {
+    let name = index.header.name.as_str();
+    publishers::confine(name, publisher, index.files.iter().map(|file| (file.kind, file.mode, file.path.as_str()))).map_err(|why| alloc::format!("{why}"))?;
+    publishers::manifest_ok(&index.manifest).map_err(|why| alloc::format!("{why}"))?;
+    if let Packaged::Unsigned(why) = package_names(&index.manifest) {
+        return Err(why);
+    }
+    let entry_path = alloc::format!("apps/{name}.entry");
+    if index.files.iter().any(|file| file.path == entry_path) {
+        let shown = publishers::entry_ok(name, entry.unwrap_or_default()).map_err(|why| alloc::format!("{why}"))?;
+        if let Some(shown) = shown.filter(|shown| system_entry_name(shown)) {
+            return Err(alloc::format!("its menu entry's name \"{shown}\" is one of the system's entries'"));
+        }
+    }
+    match system_name(files, root, name) {
+        Some(why) => Err(alloc::format!("{why}: no publisher's package may take it")),
+        None => Ok(()),
+    }
+}
+
+/// The names a publisher's program is given by a starter whose files
+/// are `files` (publishers-1): all of `uses` in a user's own session
+/// ([`session_user`]: the view of one home, the rest read-only); outside
+/// one - an administrator's or the machine's shell, whose `files` is
+/// the whole disk to write - only pkg::publishers::OUTSIDE_USER's, none
+/// that reaches the disk or starts programs. Whoever starts a program
+/// from /system calls this on what [`package`] says is `Published`.
+///
+/// `door`: the starter gives `windows` through a door of the program's
+/// own, marked a third party's (init's shell, gui::protocol::
+/// PERMIT_THIRD_PARTY): its windows may not be the input method, which
+/// sees and types the keys of whatever window has the focus - an
+/// administrator's terminal too. Outside a user's session `windows` is
+/// kept only then (publishers-1's third review).
+pub fn published_names<'a>(files: &Files, uses: &[(&'a str, &'a str)], door: bool) -> Vec<(&'a str, &'a str)> {
+    if session_user(files).is_some() {
+        uses.to_vec()
+    } else {
+        let mut given = publishers::outside_user(uses);
+        if door && uses.contains(&("windows", "windows")) {
+            given.push(("windows", "windows"));
+        }
+        given
+    }
+}
+
 /// What [`package`] says of a program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Packaged {
@@ -320,6 +498,10 @@ pub enum Packaged {
     Signed(Vec<(&'static str, &'static str)>),
     /// In /system, and not to be given names: why.
     Unsigned(String),
+    /// A publisher's package's program (publishers-1): these names, as
+    /// `Signed`'s - and the starter cuts them first by its session
+    /// ([`published_names`]). The publisher's name.
+    Published(Vec<(&'static str, &'static str)>, String),
 }
 
 /// A program a package carries (J99): `path` from the root (with or
@@ -396,6 +578,18 @@ pub fn package_with(grants: Option<Result<([u8; 32], String), String>>, image: H
 /// after that hash found it so, under the SHA-256 /system says now
 /// (spawn-fast-1, `taaj::images::Images::signed_lookup`).
 pub fn package_names(text: &str) -> Packaged {
+    // A publisher's package (publishers-1): /system's GRANTS carries its
+    // publisher's mark first, a line no manifest has.
+    if let Some((publisher, manifest)) = publishers::published_by(text) {
+        return match package_names(manifest) {
+            Packaged::Signed(uses) if publishers::manifest_ok(manifest).is_ok() => Packaged::Published(uses, String::from(publisher)),
+            Packaged::Signed(_) => Packaged::Unsigned(String::from("its publisher's manifest says more than uses lines")),
+            // Marked twice, or anything else: never a publisher's under
+            // a name it did not come with.
+            Packaged::Published(..) => Packaged::Unsigned(String::from("its publisher's mark is there twice")),
+            other => other,
+        };
+    }
     let names = match servicefile::manifest(text) {
         Ok(names) => names,
         Err(error) => return Packaged::Unsigned(alloc::format!("its package's manifest, line {}: {}", error.line, error.what)),

@@ -1041,7 +1041,7 @@ impl DeskPicture {
     }
 }
 
-/// Init's shell to server, on "windows.sessions" (K125, k125-lock-1): kind 5 (PROGRAM), a program's own door - `permits` a bit each: 1 if its windows may cover the screen when it asks (its manifest's `fullscreen`), 2 if they may ask the desk to open a file or folder (OpenPath; its manifest's `opens`, files-launch-1); no other bit - and exactly one handle: the receiving end of a channel whose sending end the shell gives the program as its "windows". Windows opened through it count against one program's limit (the setting desktop.window-limit). Not answered: refused (other bytes, other handles, the display's table of doors full), the handle is closed.
+/// Init's shell to server, on "windows.sessions" (K125, k125-lock-1): kind 5 (PROGRAM), a program's own door - `permits` a bit each: 1 if its windows may cover the screen when it asks (its manifest's `fullscreen`), 2 if they may ask the desk to open a file or folder (OpenPath; its manifest's `opens`, files-launch-1), 4 if it is a publisher's app, a third party's, whose windows may not be the input method (InputMethod; publishers-1) - a display before that bit refuses the door; no other bit - and exactly one handle: the receiving end of a channel whose sending end the shell gives the program as its "windows". Windows opened through it count against one program's limit (the setting desktop.window-limit). Not answered: refused (other bytes, other handles, the display's table of doors full), the handle is closed.
 ///
 /// Its handles, in order: channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -122,6 +122,9 @@ pub struct Door<H> {
     /// Its windows may ask the desk to open a file or folder
     /// (files-launch-1, `Request::OpenPath`).
     pub opens: bool,
+    /// A publisher's app (publishers-1, `PERMIT_THIRD_PARTY`): its
+    /// windows may not be the input method.
+    pub third_party: bool,
     /// Its windows open now.
     windows: Vec<Id>,
 }
@@ -130,7 +133,8 @@ impl<H> Door<H> {
     fn new(id: u32, channel: H, permits: u8) -> Door<H> {
         let fullscreen = permits & crate::protocol::PERMIT_FULLSCREEN != 0;
         let opens = permits & crate::protocol::PERMIT_OPENS != 0;
-        Door { id, channel, fullscreen, opens, windows: Vec::new() }
+        let third_party = permits & crate::protocol::PERMIT_THIRD_PARTY != 0;
+        Door { id, channel, fullscreen, opens, third_party, windows: Vec::new() }
     }
 }
 
@@ -247,6 +251,12 @@ impl<H: Copy + Eq> Programs<H> {
         self.doors.iter().any(|door| door.opens && door.windows.contains(&window))
     }
 
+    /// Whether window `window`'s program is a third party's
+    /// (publishers-1): its windows may not be the input method.
+    pub fn third_party(&self, window: Id) -> bool {
+        self.doors.iter().any(|door| door.third_party && door.windows.contains(&window))
+    }
+
     /// The next number (kept, so a display started again never gives one
     /// twice).
     pub fn next_number(&self) -> u32 {
@@ -327,6 +337,11 @@ mod tests {
         programs.opened(c, 10);
         assert!(programs.may_ask_open(10) && !programs.may_fullscreen(10));
         assert!(!programs.may_ask_open(1) && !programs.may_ask_open(77));
+        // A third party's (publishers-1): marked, per window, no power.
+        let d = programs.add(103, crate::protocol::PERMIT_THIRD_PARTY).unwrap();
+        programs.opened(d, 11);
+        assert!(programs.third_party(11) && !programs.may_fullscreen(11) && !programs.may_ask_open(11));
+        assert!(!programs.third_party(10) && !programs.third_party(77));
         // A door gone: forgotten, its windows nobody's.
         assert_eq!(programs.remove(a).map(|door| door.channel), Some(100));
         assert_eq!(programs.of(1), None);

@@ -558,7 +558,7 @@ def key_id(public):
     raise Fail(f"{public}: {len(data)} bytes is no public key (32 or 1984)")
 
 
-def sign(project, cpu, key=None, staged=None):
+def sign(project, cpu, key=None, staged=None, publisher=None):
     # Staged again unless the caller just did: the manifest, the entry and
     # the program are always the project's as it is now (code review, 2).
     if staged is None:
@@ -574,8 +574,14 @@ def sign(project, cpu, key=None, staged=None):
     if package.exists():
         package.unlink()
     run(command, stdout=subprocess.DEVNULL)
-    # Read back as TheTaaJ will: the signature first, under the key.
-    run([tool("pkgtool"), "show", str(package), "--trust", str(public)], stdout=subprocess.DEVNULL)
+    # Read back as TheTaaJ will: the signature first, under the key, and
+    # a third-party app's rules (publishers-1) - named after its
+    # publisher, its files in its own name, its entry starting it.
+    # The publisher's name: --publisher, or the app's own (as `run`
+    # names it). A machine that trusts you as acme takes acme and
+    # acme-... alone.
+    publisher = publisher or project.name
+    run([tool("pkgtool"), "show", str(package), "--publisher", f"{publisher}={public}"], stdout=subprocess.DEVNULL)
     say(f"{package}: signed by {key_id(public)[:16]}")
     return package, public
 
@@ -583,7 +589,25 @@ def sign(project, cpu, key=None, staged=None):
 def cmd_sign(args):
     project = Project(args.project)
     for cpu in cpus_of(args.cpu):
-        sign(project, cpu, args.key)
+        sign(project, cpu, args.key, publisher=args.publisher)
+
+
+def cmd_publisher(args):
+    """Your publisher's key (publishers-1): the developer key `sign`
+    signs with, its fingerprint, and what an administrator types to
+    trust it for your apps alone."""
+    seed, public = developer_key(args.key)
+    ident = key_id(public)
+    name = args.name or "NAME"
+    print(f"public      {public}  (send this to whoever installs your apps)")
+    print(f"fingerprint {ident}")
+    print(f"name        {name}  (your apps are named {name} or {name}-SOMETHING)")
+    print("An administrator of a TheTaaJ machine compares the fingerprint with yours, then types:")
+    print(f"  pkg publisher add {name} /PATH/TO/{public.name} --fingerprint {ident}")
+    print(f"  pkg add {name}-VERSION.pkg")
+    print("Your key then signs your apps on that machine and nothing else: no system program, no system name,")
+    print("no name beyond share/grants. Keep the seed to yourself; if it is lost or stolen, tell them to remove it:")
+    print(f"  pkg publisher remove {name}")
 
 
 def cmd_key(args):
@@ -618,8 +642,21 @@ def prepare_disk(project, package, public, run_dir):
             # The shell looks in /, /bin, then /system/bin: the system's
             # file of that name would be taken, never the app.
             raise Fail(f"the image has /{'/'.join(directory + [project.name])}: the shell would take it, not your app - rename the app")
-    trusted = f"packages/trusted/dev-{key_id(public)[:16]}.pub"
-    tfstool("put", disk, trusted, public)
+    # The developer's key as a publisher's (publishers-1), named as the
+    # app - a publisher's packages are named after it - never in
+    # packages/trusted: on this copy, as on a real machine, it signs this
+    # app and nothing else, and the app meets a third-party app's rules.
+    publishers = run_dir / "publishers"
+    if publishers.exists():
+        publishers.unlink()
+    try:
+        publishers.write_bytes(tfstool("get", disk, "packages/publishers", capture=True))
+    except Fail:
+        pass
+    else:
+        tfstool("rm", disk, "packages/publishers")
+    run([tool("pkgtool"), "publisher", "add", str(publishers), project.name, str(public), "--added-by", "taaj-sdk"], stdout=subprocess.DEVNULL)
+    tfstool("put", disk, "packages/publishers", publishers)
     tfstool("put", disk, f"packages/{package.name}", package)
     try:
         active = tfstool("get", disk, "packages/active", capture=True).decode()
@@ -631,7 +668,7 @@ def prepare_disk(project, package, public, run_dir):
     lines.append(f"{project.name} {project.version}")
     (run_dir / "active").write_text("\n".join(lines) + "\n")
     tfstool("put", disk, "packages/active", run_dir / "active")
-    say(f"{disk}: {package.name} in use, its key trusted on this copy ({trusted})")
+    say(f"{disk}: {package.name} in use, your key trusted on this copy as publisher {project.name} ({key_id(public)[:16]}...) - for this app only")
     return disk
 
 
@@ -865,6 +902,7 @@ def main():
             command.add_argument("--debug", action="store_true")
         if name == "sign":
             command.add_argument("--key", help="NAME.seed (default: your developer key)")
+            command.add_argument("--publisher", help="the publisher's name machines trust your key as (default: the app's)")
         command.set_defaults(func=func)
     runner = sub.add_parser("run", help="boot TheTaaJ in QEMU with the app, and start it")
     runner.add_argument("--project", default=".")
@@ -873,6 +911,10 @@ def main():
     runner.add_argument("--timeout", type=int, default=300, help="seconds to wait for the app (default 300)")
     runner.add_argument("--net", action="store_true", help="a network card (QEMU's user network)")
     runner.set_defaults(func=cmd_run)
+    publisher = sub.add_parser("publisher", help="your key as a publisher's: its fingerprint, and what an administrator types")
+    publisher.add_argument("--key", help="NAME.seed")
+    publisher.add_argument("--name", help="your publisher's name (your apps are named NAME or NAME-...)")
+    publisher.set_defaults(func=cmd_publisher)
     key = sub.add_parser("key", help="your developer key: made if missing, and where it is")
     key.add_argument("--key", help="NAME.seed")
     key.set_defaults(func=cmd_key)

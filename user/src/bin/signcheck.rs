@@ -12,6 +12,14 @@
 //!   - as /tmp/NAME (or any path outside /bin and /system) it is not signed;
 //!   - an image still mapped writable cannot be sealed, so is not signed;
 //!   - a /system program is signed by its package.
+//!
+//!   signcheck publishers   (publishers-1) the publishers' list read as
+//!                       the packages service reads it: each key taken is
+//!                       none of the keys /bin/signed, indexes, packages
+//!                       as the system's and system updates are checked
+//!                       against (`trusted`, `release_trusted`); and a
+//!                       publisher's manifest, marked as /system marks
+//!                       it, is a publisher's to the shell's check
 
 #![no_std]
 #![no_main]
@@ -72,8 +80,11 @@ fn main() -> i64 {
         return 1;
     };
     if names.is_empty() {
-        println!("usage: signcheck NAME...");
+        println!("usage: signcheck NAME... | signcheck publishers");
         return 2;
+    }
+    if names.len() == 1 && names[0] == "publishers" {
+        return publishers(&files);
     }
     let mut checks = Checks(0);
     let trust = Trust::load(&files, "");
@@ -148,5 +159,46 @@ fn main() -> i64 {
 
     let summary: String = alloc::format!("[signcheck] {} checks, all passed", checks.0);
     println!("{summary}");
+    0
+}
+
+/// `signcheck publishers` (publishers-1).
+fn publishers(files: &Files) -> i64 {
+    let mut checks = Checks(0);
+    let now = taaj::realtime_ns() / 1_000_000_000;
+    let judged = taaj::signed::publishers(files, "", now);
+    if let Some(why) = &judged.refused {
+        println!("[signcheck] FAILED: the publishers' list: {why}");
+        return 1;
+    }
+    let (trusted, _) = taaj::signed::trusted(files, "");
+    let (release, _) = taaj::signed::release_trusted(files, "");
+    checks.check(!trusted.is_empty(), "the system trusts a key");
+    for publisher in &judged.taken {
+        checks.check(!trusted.contains(&publisher.key), &alloc::format!("{}'s key is not among the system's", publisher.name));
+        checks.check(!release.contains(&publisher.key), &alloc::format!("{}'s key is not the release's", publisher.name));
+        println!("[signcheck] publisher {} taken, and no system key", publisher.name);
+    }
+    for (publisher, why) in &judged.not_taken {
+        println!("[signcheck] publisher {} not taken: {why}", publisher.name);
+    }
+    // The mark /system puts before a publisher's manifest makes it a
+    // publisher's; unmarked, the same text is a system package's.
+    let marked = alloc::format!("{}acme\nuses files\nuses windows\n", pkg::publishers::MARK);
+    checks.check(matches!(taaj::signed::package_names(&marked), taaj::signed::Packaged::Published(_, ref name) if name == "acme"), "a marked manifest is a publisher's");
+    checks.check(matches!(taaj::signed::package_names("uses files\n"), taaj::signed::Packaged::Signed(_)), "an unmarked one is not");
+    // Marked, and asking for more than uses: refused.
+    let more = alloc::format!("{}acme\nuses windows\nfullscreen\n", pkg::publishers::MARK);
+    checks.check(matches!(taaj::signed::package_names(&more), taaj::signed::Packaged::Unsigned(_)), "a publisher's manifest says only uses");
+    // This shell's session is the machine's (no user logged in): a
+    // publisher's program is cut to what reaches no disk.
+    let asked = [("files", "files"), ("windows", "windows"), ("tmp", "tmp"), ("net", "net")];
+    let given = taaj::signed::published_names(files, &asked, false);
+    checks.check(given == [("net", "net")], &alloc::format!("outside a user's session no files, no tmp, no windows ({given:?})"));
+    let given = taaj::signed::published_names(files, &asked, true);
+    checks.check(given == [("net", "net"), ("windows", "windows")], &alloc::format!("windows only through a door of its own ({given:?})"));
+    // The file service says this channel is no user's view.
+    checks.check(taaj::signed::session_user(files).is_none(), "the machine's shell is no user's session");
+    println!("[signcheck] publishers: {} taken, {} not taken; {} checks, all passed", judged.taken.len(), judged.not_taken.len(), checks.0);
     0
 }

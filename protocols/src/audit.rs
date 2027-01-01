@@ -1,4 +1,4 @@
-//! The `audit` protocol, version 1. The audit log (K113): what init and the registry do with their power, kept by auditd. Records come on "audit.in", which only they hold; reading takes "audit".
+//! The `audit` protocol, version 1. The audit log (K113): what init, the registry and the packages service do with their power, kept by auditd. Records come on "audit.in", which only they hold; reading takes "audit".
 //!
 //! Written by tools/idl from idl/audit.idl: change that, not this.
 

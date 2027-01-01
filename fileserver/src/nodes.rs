@@ -577,6 +577,21 @@ impl Nodes {
                 crate::query_answer(found.iter().filter(|found| view.visible(&join(&path, found))), request.number, out)
             }
             (protocol::STAT, Some(view)) => self.dispatch(store, &path, access, &request, None, out).inspect(|_| hide_size(view, &path, out)),
+            // Whose view the channel is (publishers-1): asked of the
+            // channel itself, the home its view keeps - or that it has
+            // none. A session's starters give a publisher's app `files`
+            // only on an answer of a view.
+            (protocol::ACCESS, _) if request.number == protocol::ACCESS_VIEW && request.name.is_empty() => {
+                let length = self.dispatch(store, &path, access, &request, None, out)?;
+                let home = view.as_ref().map_or("", |view| view.home.as_str());
+                let end = length + 1 + home.len();
+                if end > out.len() {
+                    return Err(Status::TooBig);
+                }
+                out[length] = u8::from(view.is_some());
+                out[length + 1..end].copy_from_slice(home.as_bytes());
+                Ok(end)
+            }
             _ => self.dispatch(store, &path, access, &request, renamed_to.as_deref(), out),
         };
         if self.watching && answered.is_ok() {
@@ -3073,6 +3088,13 @@ mod tests {
         let (mut store, mut nodes) = homes();
         let (store, nodes) = (&mut store, &mut nodes);
         let ann = view_of(nodes, store, "home/ann", true);
+        // Whose view it is (publishers-1): asked of the channel, the
+        // home (after the byte ACCESS gives: its root only read); of the
+        // root, none; with a name, as ACCESS always was.
+        assert_eq!(ask(nodes, store, ann, protocol::ACCESS, "", protocol::ACCESS_VIEW, &[]), (Status::Ok, b"\x01\x01home/ann".to_vec()));
+        assert_eq!(ask(nodes, store, ROOT, protocol::ACCESS, "", protocol::ACCESS_VIEW, &[]), (Status::Ok, vec![0, 0]));
+        assert_eq!(ask(nodes, store, ann, protocol::ACCESS, "", 0, &[]), (Status::Ok, vec![1]));
+        assert_eq!(ask(nodes, store, ann, protocol::ACCESS, "etc", protocol::ACCESS_VIEW, &[]), (Status::Ok, vec![1]));
         // Its home: read and changed.
         assert_eq!(read(nodes, store, ann, "home/ann/mine"), Ok(b"ann's".to_vec()));
         assert_eq!(write(nodes, store, ann, "home/ann/new", b"n"), Status::Ok);

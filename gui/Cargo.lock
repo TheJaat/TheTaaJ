@@ -10,6 +10,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "crypto"
+version = "0.1.0"
+
+[[package]]
 name = "edid"
 version = "0.1.0"
 
@@ -27,6 +31,7 @@ dependencies = [
  "edid",
  "gfx",
  "pattern",
+ "pkg",
  "script",
  "ttf",
 ]
@@ -36,6 +41,13 @@ name = "pattern"
 version = "0.1.0"
 dependencies = [
  "script",
+]
+
+[[package]]
+name = "pkg"
+version = "0.1.0"
+dependencies = [
+ "crypto",
 ]
 
 [[package]]
