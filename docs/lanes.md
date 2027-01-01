@@ -265,7 +265,7 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 
 | Item | Wave | Note |
 |---|---|---|
-| K184 | 3 | Per-file encryption: built (entries 802-804, 890, 891, 918); four of its six left points in `k184-rest-1`, five with `k184-rest-2`, all six with `k184-rest-3` (an administrator's own key; unmerged) |
+| K184 | 3 | Per-file encryption: built (entries 802-804, 890, 891, 918); its six left points all merged: `k184-rest-1` (entry 1131), `k184-rest-2` (1132) and `k184-rest-3` (an administrator's own key, 1133) |
 | J114 | 3 | Snapshots and clones: a commit's root kept, named and read-only - nearly free with copy-on-write. First of this lane's 2026-12-09 items |
 | J115 | 3 | Small files as fast as Linux: measured against ext4 on the same QEMU disk first, then fewer blocks and flushes per change. Step 0 on `smallfiles-1`: measured; the block checksum made faster |
 | K297 | 3 | TaajFS past one disk: version 26 past 10.6 TiB (`fs-big-1`) and pools of mirrors and stripes (`fs-pool-1`), both built and unmerged (rows-fix-3) |
