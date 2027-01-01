@@ -40,6 +40,14 @@ mod textarea;
 pub use textarea::*;
 mod scroll;
 pub use scroll::*;
+mod split;
+pub use split::*;
+mod progress;
+pub use progress::*;
+mod slider;
+pub use slider::*;
+mod spin;
+pub use spin::*;
 
 // ---- layout --------------------------------------------------------------
 
@@ -182,7 +190,7 @@ pub enum FieldOutcome {
 
 /// One line of text to type in: a cursor, a selection (Shift with the
 /// arrows), scrolled sideways to keep the cursor in sight.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq)]
 pub struct TextField {
     pub rect: Rect,
     text: Vec<char>,
@@ -192,19 +200,228 @@ pub struct TextField {
     left: usize,
     /// The most characters it takes.
     pub max: usize,
+    /// A password's (widgets-1): drawn as dots, never copied, cut nor
+    /// said, wiped when cleared, replaced or dropped.
+    password: bool,
+    /// A password shown as its text (the "show" toggle; off at first).
+    shown: bool,
+}
+
+/// A password field's first room, in characters: most are shorter, and it
+/// grows by `make_room`.
+const PASSWORD_ROOM: usize = 64;
+
+/// The room after a Vec's characters zeroed.
+fn wipe_spare_of(chars: &mut Vec<char>) {
+    for c in chars.spare_capacity_mut() {
+        // Safety: a valid, aligned, exclusive place for a char.
+        unsafe { core::ptr::write_volatile(c.as_mut_ptr(), '\0') };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Zeroes `chars` so that the compiler cannot leave the writes out (a
+/// password's characters, before their memory is given back).
+fn wipe_chars(chars: &mut [char]) {
+    for c in chars.iter_mut() {
+        // Safety: `c` is a valid, aligned, exclusive reference.
+        unsafe { core::ptr::write_volatile(c, '\0') };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// A password field's text handed out (toolkit 3.3, `TextField::secret`):
+/// zeroed when dropped. Never printed - its `Debug` says only its length.
+pub struct Secret {
+    text: String,
+}
+
+impl Secret {
+    /// Text made inside the toolkit (libtaajui's copy of a C string, a
+    /// paste) that may be a password's, zeroed when it goes.
+    pub(crate) fn wrap(text: String) -> Secret {
+        Secret { text }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Its length in characters.
+    pub fn len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+}
+
+impl core::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Secret(<{} characters>)", self.len())
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        // Safety: zero bytes keep the String valid UTF-8; each write is to
+        // its own initialised byte.
+        for byte in unsafe { self.text.as_bytes_mut() } {
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Written by hand: a password's copy gets its own room the same way,
+/// so that typing into it never frees an unwiped buffer.
+impl Clone for TextField {
+    fn clone(&self) -> TextField {
+        let mut text = Vec::with_capacity(self.text.capacity());
+        text.extend_from_slice(&self.text);
+        TextField { rect: self.rect, text, cursor: self.cursor, anchor: self.anchor, left: self.left, max: self.max, password: self.password, shown: self.shown }
+    }
+}
+
+/// A password's characters wiped before its field's memory goes.
+impl Drop for TextField {
+    fn drop(&mut self) {
+        if self.password {
+            self.wipe_all();
+        }
+    }
+}
+
+/// Written by hand: a password's text is never printed, only its length.
+impl core::fmt::Debug for TextField {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut out = f.debug_struct("TextField");
+        out.field("rect", &self.rect);
+        if self.password {
+            out.field("text", &core::format_args!("<{} characters>", self.text.len()));
+        } else {
+            out.field("text", &self.text());
+        }
+        out.field("cursor", &self.cursor).field("anchor", &self.anchor).field("left", &self.left).field("max", &self.max).field("password", &self.password).finish()
+    }
 }
 
 impl TextField {
     pub fn new(rect: Rect, max: usize) -> TextField {
-        TextField { rect, text: Vec::new(), cursor: 0, anchor: None, left: 0, max }
+        TextField { rect, text: Vec::new(), cursor: 0, anchor: None, left: 0, max, password: false, shown: false }
     }
 
+    /// A password field (toolkit 3.3), or a plain one again: its
+    /// characters drawn as dots (unless `set_shown`), its selection never
+    /// given to a copy or a cut (`selected_text` is None), the screen
+    /// reader told only how many there are, `text` empty - the program
+    /// reads it by `secret` - and its characters zeroed when cleared,
+    /// replaced or dropped. When it needs more room its characters are
+    /// moved by the field itself and the old room zeroed (`make_room`).
+    pub fn set_password(&mut self, on: bool) {
+        if on && !self.password {
+            // A fresh room: the old one may hold what was deleted while
+            // it was plain (wiped whole, as it is let go).
+            let mut room = Vec::with_capacity(self.text.len().max(PASSWORD_ROOM));
+            room.extend_from_slice(&self.text);
+            wipe_chars(&mut self.text);
+            wipe_spare_of(&mut self.text);
+            self.text = room;
+        }
+        self.password = on;
+    }
+
+    /// Room for `extra` more characters; a password's grown by the field,
+    /// the old room zeroed before it is let go (a Vec's own growth frees
+    /// the old one as it is).
+    fn make_room(&mut self, extra: usize) {
+        if !self.password || self.text.capacity() - self.text.len() >= extra {
+            return;
+        }
+        let wanted = (self.text.len() + extra).max(self.text.capacity().saturating_mul(2));
+        let mut room = Vec::with_capacity(wanted);
+        room.extend_from_slice(&self.text);
+        wipe_chars(&mut self.text);
+        wipe_spare_of(&mut self.text);
+        self.text = room;
+    }
+
+    pub fn is_password(&self) -> bool {
+        self.password
+    }
+
+    /// A password shown as its text, or as dots again (the "show"
+    /// toggle, toolkit 3.3; dots at first). Still never copied nor said.
+    pub fn set_shown(&mut self, shown: bool) {
+        self.shown = shown;
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
+    /// What the screen reader says of it (toolkit 3.3): "TEXT, edit"; a
+    /// password's "password field, 3 characters" - never the text.
+    pub fn spoken(&self) -> String {
+        match (self.password, self.text.len()) {
+            (false, _) => alloc::format!("{}, edit", self.text()),
+            (true, 0) => String::from("password field, empty"),
+            (true, 1) => String::from("password field, 1 character"),
+            (true, n) => alloc::format!("password field, {n} characters"),
+        }
+    }
+
+    /// The text; a password field's is empty - read it by `secret`.
     pub fn text(&self) -> String {
+        if self.password {
+            return String::new();
+        }
         self.text.iter().collect()
     }
 
-    /// Replaces the text, the cursor at its end.
+    /// The text as a `Secret`, zeroed when dropped (toolkit 3.3): how a
+    /// program reads a password field.
+    pub fn secret(&self) -> Secret {
+        let mut text = String::with_capacity(self.text.len() * 4);
+        text.extend(self.text.iter());
+        Secret { text }
+    }
+
+    /// Emptied (a password's characters zeroed).
+    pub fn clear(&mut self) {
+        self.set_text("");
+    }
+
+    /// Every character zeroed, and the room after them.
+    fn wipe_all(&mut self) {
+        wipe_chars(&mut self.text);
+        self.wipe_spare();
+    }
+
+    /// A password's room after its characters zeroed: what a removal
+    /// shifted out stays there otherwise.
+    fn wipe_spare(&mut self) {
+        if self.password {
+            wipe_spare_of(&mut self.text);
+        }
+    }
+
+    /// Replaces the text, the cursor at its end (a password's old text
+    /// zeroed, in its own room).
     pub fn set_text(&mut self, text: &str) {
+        if self.password {
+            wipe_chars(&mut self.text);
+            self.text.clear();
+            let count = text.chars().take(self.max).count();
+            self.make_room(count);
+            self.text.extend(text.chars().take(self.max));
+            self.wipe_spare();
+            self.cursor = self.text.len();
+            self.anchor = None;
+            self.follow();
+            return;
+        }
         self.text = text.chars().take(self.max).collect();
         self.cursor = self.text.len();
         self.anchor = None;
@@ -238,6 +455,9 @@ impl TextField {
     /// The selected text, if anything is selected (k275-capi-2: what a
     /// copy or cut hands the clipboard).
     pub fn selected_text(&self) -> Option<String> {
+        if self.password {
+            return None;
+        }
         let (from, to) = self.selection()?;
         Some(self.text[from..to].iter().collect())
     }
@@ -256,14 +476,20 @@ impl TextField {
     /// at the cursor once, not shifted per character (a 64 KiB paste).
     pub fn insert(&mut self, text: &str) -> bool {
         let took = self.take_selection();
-        let tail = self.text.split_off(self.cursor);
+        let mut tail = self.text.split_off(self.cursor);
         let room = self.max.saturating_sub(self.text.len() + tail.len());
         let before = self.text.len();
         let typed = text.chars().filter(|&c| c != '\r').map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).filter(|c| !c.is_control());
+        self.make_room(typed.clone().take(room).count() + tail.len());
         self.text.extend(typed.take(room));
         self.cursor = self.text.len();
         let added = self.cursor > before;
-        self.text.extend(tail);
+        self.text.extend_from_slice(&tail);
+        // The tail's own copy, zeroed before its memory goes.
+        if self.password {
+            wipe_chars(&mut tail);
+        }
+        self.wipe_spare();
         self.follow();
         took || added
     }
@@ -272,6 +498,7 @@ impl TextField {
         match self.selection() {
             Some((from, to)) => {
                 self.text.drain(from..to);
+                self.wipe_spare();
                 self.cursor = from;
                 self.anchor = None;
                 true
@@ -297,6 +524,7 @@ impl TextField {
             Key::Char(c) if !c.is_control() => {
                 let took = self.take_selection();
                 if self.text.len() < self.max {
+                    self.make_room(1);
                     self.text.insert(self.cursor, c);
                     self.cursor += 1;
                     FieldOutcome::Changed
@@ -344,6 +572,7 @@ impl TextField {
             Key::Enter => FieldOutcome::Submitted,
             _ => FieldOutcome::Nothing,
         };
+        self.wipe_spare();
         self.follow();
         outcome
     }
@@ -370,8 +599,25 @@ impl TextField {
                 surface.fill(Rect::new(sx, y - 2, (to - from) as u32 * CELL_WIDTH, text_height() + 4), theme.button);
             }
         }
-        let shown: String = self.text.iter().skip(self.left).take(cells).collect();
-        text_line(surface, x, y, &shown, cells, theme.text, glyphs, format);
+        if self.password && !self.shown {
+            // A dot per character, in the text's colour: drawn, not a
+            // glyph, so every font shows the same.
+            let dot = (text_height() / 3).clamp(3, CELL_WIDTH.saturating_sub(2).max(3));
+            let count = self.text.len().saturating_sub(self.left).min(cells);
+            for n in 0..count {
+                let dx = x + (n as u32 * CELL_WIDTH + (CELL_WIDTH - dot) / 2) as i32;
+                let dy = y + ((text_height() - dot) / 2) as i32;
+                surface.fill(Rect::new(dx, dy, dot, dot), theme.text);
+            }
+        } else if self.password {
+            // Shown: drawn from a Secret, zeroed after.
+            let mut shown = Secret { text: String::with_capacity(cells * 4) };
+            shown.text.extend(self.text.iter().skip(self.left).take(cells));
+            text_line(surface, x, y, shown.as_str(), cells, theme.text, glyphs, format);
+        } else {
+            let shown: String = self.text.iter().skip(self.left).take(cells).collect();
+            text_line(surface, x, y, &shown, cells, theme.text, glyphs, format);
+        }
         if focused {
             let cx = x + ((self.cursor - self.left) as u32 * CELL_WIDTH) as i32;
             surface.fill(Rect::new(cx - 1, y - 2, 2, text_height() + 4), theme.focus);
@@ -753,10 +999,7 @@ impl Form {
                 said.push_str(&String::from_utf8_lossy(button.label));
                 said.push_str(", button");
             }
-            Widget::Field(field) => {
-                said.push_str(&field.text());
-                said.push_str(", edit");
-            }
+            Widget::Field(field) => said.push_str(&field.spoken()),
             Widget::List(list) => match list.selected() {
                 Some(row) => said.push_str(&alloc::format!("{}, {} of {}", list.items()[row], row + 1, list.items().len())),
                 None => said.push_str(&alloc::format!("list, {} items", list.items().len())),
@@ -764,6 +1007,21 @@ impl Form {
             Widget::Label { text, .. } => said.push_str(text),
         }
         Some(said)
+    }
+
+    /// Control `index` drawn again alone, on the panel's colour (toolkit
+    /// 3.3): what moves by itself - a busy bar's frame - without the rest
+    /// of the form. Its rect, to damage; None if there is no such control
+    /// or its page is not shown.
+    pub fn draw_control(&self, index: usize, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format) -> Option<Rect> {
+        let control = self.control(index)?;
+        if !self.shown(index) {
+            return None;
+        }
+        let rect = control.rect();
+        surface.fill(rect, theme.panel);
+        control.draw(surface, theme, self.focus == Some(index), glyphs, format);
+        Some(rect)
     }
 
     /// The focus moved to `index` (if it takes it). A drop-down's list
@@ -786,12 +1044,33 @@ impl Form {
             return;
         }
         self.end_list();
+        // A spin box left this way (the program's set_focus, a page
+        // turned): what was typed taken all the same, without an event.
+        let _ = self.commit_spin();
         if let Some(Control::Scroll(area)) = self.focus.and_then(|focus| self.control_mut(focus)) {
             area.leave();
         }
         self.focus = Some(index);
         if let Some(Control::Scroll(area)) = self.control_mut(index) {
             area.enter(back);
+        }
+    }
+
+    /// The focus leaving a spin box by Tab or a press: what was typed in
+    /// it taken (`SpinBox::commit`) - `Changed(index)` if its value
+    /// changed, else `Redraw`. (A press that also makes an event of its
+    /// own - a slider pressed - says that one; the value is taken all the
+    /// same.)
+    fn commit_spin(&mut self) -> FormEvent {
+        let Some(index) = self.focus else { return FormEvent::Redraw };
+        let changed = match self.control_mut(index) {
+            Some(Control::Spin(spin)) => spin.commit() == ControlOutcome::Changed,
+            _ => false,
+        };
+        if changed {
+            FormEvent::Changed(index)
+        } else {
+            FormEvent::Redraw
         }
     }
 
@@ -1098,8 +1377,9 @@ impl Form {
                     return FormEvent::Redraw;
                 }
             }
+            let left = self.commit_spin();
             self.move_focus(shift);
-            return FormEvent::Redraw;
+            return left;
         }
         let Some(index) = self.focus else { return FormEvent::Nothing };
         let event = if let Some(n) = index.checked_sub(CONTROL_BASE) {
@@ -1135,6 +1415,8 @@ impl Form {
     /// itself, or on one of its pages - else of the form's first tabs.
     /// None: there are none.
     fn turn_page(&mut self, forward: bool) -> Option<FormEvent> {
+        // A spin box on the page going away: what was typed taken.
+        let _ = self.commit_spin();
         let mut tabs = None;
         let mut at = self.focus;
         for _ in 0..8 {
@@ -1181,8 +1463,8 @@ impl Form {
                 if let Some(Control::Scroll(area)) = self.focus.and_then(|focus| self.control_mut(focus)) {
                     area.leave();
                 }
+                event = self.commit_spin();
                 self.focus = Some(index);
-                event = FormEvent::Redraw;
             }
             let this = match &mut self.widgets[index] {
                 // Every button sees every report: a press held and let go
@@ -1199,7 +1481,9 @@ impl Form {
                 Widget::List(list) => list_event(index, list.pointer(x, y, buttons)),
                 _ => FormEvent::Nothing,
             };
-            if this != FormEvent::Nothing {
+            // A spin box's value taken as the focus left it is not hidden
+            // by a mere redraw of the pressed one.
+            if this != FormEvent::Nothing && !(this == FormEvent::Redraw && matches!(event, FormEvent::Changed(_))) {
                 event = this;
             }
         }
@@ -1217,11 +1501,13 @@ impl Form {
                 if let Some(Control::Scroll(area)) = self.focus.and_then(|focus| self.control_mut(focus)) {
                     area.leave();
                 }
+                event = self.commit_spin();
                 self.focus = Some(index);
-                event = FormEvent::Redraw;
             }
             let this = control_event(index, self.controls[n].control.pointer(x, y, buttons));
-            if this != FormEvent::Nothing {
+            // A spin box's value taken as the focus left it is not hidden
+            // by a mere redraw of the pressed one.
+            if this != FormEvent::Nothing && !(this == FormEvent::Redraw && matches!(event, FormEvent::Changed(_))) {
                 event = this;
             }
         }
@@ -1353,6 +1639,15 @@ pub enum Control {
     Text(TextArea),
     /// A form of its own, scrolled in a window of this one.
     Scroll(ScrollArea),
+    /// A divider between two sides the program lays out.
+    Split(SplitPane),
+    /// How much of a piece of work is done, or that it goes on: read,
+    /// never focused.
+    Progress(ProgressBar),
+    /// A value set by dragging a knob, or the arrows.
+    Slider(Slider),
+    /// A whole number typed, or stepped by its buttons and the arrows.
+    Spin(SpinBox),
 }
 
 impl Control {
@@ -1372,6 +1667,12 @@ impl Control {
             Control::Check(check) => check.rect,
             Control::Text(text) => text.rect(),
             Control::Scroll(area) => area.rect(),
+            // Its divider: what the pointer presses and the focus shows -
+            // the sides are the form's widgets.
+            Control::Split(split) => split.divider(),
+            Control::Progress(bar) => bar.rect,
+            Control::Slider(slider) => slider.rect,
+            Control::Spin(spin) => spin.rect,
         }
     }
 
@@ -1384,12 +1685,17 @@ impl Control {
             Control::Check(check) => check.rect = check.rect.offset(dx, dy),
             Control::Text(text) => text.set_rect(text.rect().offset(dx, dy)),
             Control::Scroll(area) => area.set_rect(area.rect().offset(dx, dy)),
+            Control::Split(split) => split.set_rect(split.rect.offset(dx, dy)),
+            Control::Progress(bar) => bar.rect = bar.rect.offset(dx, dy),
+            Control::Slider(slider) => slider.rect = slider.rect.offset(dx, dy),
+            Control::Spin(spin) => spin.set_rect(spin.rect.offset(dx, dy)),
         }
     }
 
     fn focusable(&self) -> bool {
         match self {
-            Control::Combo(_) | Control::Radio(_) | Control::Tabs(_) | Control::Check(_) | Control::Text(_) => true,
+            Control::Combo(_) | Control::Radio(_) | Control::Tabs(_) | Control::Check(_) | Control::Text(_) | Control::Split(_) | Control::Slider(_) | Control::Spin(_) => true,
+            Control::Progress(_) => false,
             Control::Scroll(area) => area.focusable(),
         }
     }
@@ -1418,6 +1724,10 @@ impl Control {
             Control::Check(check) => check.key(key),
             Control::Text(text) => text.key(key, shift),
             Control::Scroll(area) => area.key(key, shift, control),
+            Control::Split(split) => split.key(key, shift),
+            Control::Progress(_) => ControlOutcome::Nothing,
+            Control::Slider(slider) => slider.key(key),
+            Control::Spin(spin) => spin.key(key, shift),
         }
     }
 
@@ -1429,6 +1739,10 @@ impl Control {
             Control::Check(check) => check.pointer(x, y, buttons),
             Control::Text(text) => text.pointer(x, y, buttons),
             Control::Scroll(area) => area.pointer(x, y, buttons),
+            Control::Split(split) => split.pointer(x, y, buttons),
+            Control::Progress(_) => ControlOutcome::Nothing,
+            Control::Slider(slider) => slider.pointer(x, y, buttons),
+            Control::Spin(spin) => spin.pointer(x, y, buttons),
         }
     }
 
@@ -1437,7 +1751,10 @@ impl Control {
             Control::Combo(combo) => combo.wheel(clicks),
             Control::Text(text) => text.wheel(clicks),
             Control::Scroll(area) => area.wheel(x, y, clicks),
-            Control::Radio(_) | Control::Tabs(_) | Control::Check(_) => ControlOutcome::Nothing,
+            // A slider and a spin box under the pointer step: up more.
+            Control::Slider(slider) => slider.key(if clicks > 0 { Key::Up } else { Key::Down }),
+            Control::Spin(spin) => spin.key(if clicks > 0 { Key::Up } else { Key::Down }, false),
+            Control::Radio(_) | Control::Tabs(_) | Control::Check(_) | Control::Split(_) | Control::Progress(_) => ControlOutcome::Nothing,
         }
     }
 
@@ -1449,6 +1766,10 @@ impl Control {
             Control::Check(check) => check.draw(surface, theme, focused, glyphs, format),
             Control::Text(text) => text.draw(surface, theme, focused, glyphs, format),
             Control::Scroll(area) => area.draw(surface, theme, focused, glyphs, format),
+            Control::Split(split) => split.draw(surface, theme, focused, glyphs, format),
+            Control::Progress(bar) => bar.draw(surface, theme, glyphs, format),
+            Control::Slider(slider) => slider.draw(surface, theme, focused, glyphs, format),
+            Control::Spin(spin) => spin.draw(surface, theme, focused, glyphs, format),
         }
     }
 
@@ -1461,8 +1782,40 @@ impl Control {
             Control::Check(check) => check.spoken(),
             Control::Text(text) => text.spoken(),
             Control::Scroll(area) => area.spoken(),
+            Control::Split(split) => split.spoken(),
+            Control::Progress(bar) => bar.spoken(),
+            Control::Slider(slider) => slider.spoken(),
+            Control::Spin(spin) => spin.spoken(),
         }
     }
+}
+
+/// `number` and then `suffix` written into `buffer` as text: no allocation
+/// (a progress bar's per cent is drawn each frame). Cut if it does not
+/// fit (24 bytes hold any i64 and a short suffix).
+fn number_text<'a>(buffer: &'a mut [u8], number: i64, suffix: &[u8]) -> &'a str {
+    let mut digits = [0u8; 20];
+    let mut n = number.unsigned_abs();
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let minus: &[u8] = if number < 0 { b"-" } else { b"" };
+    let mut length = 0;
+    for &byte in minus.iter().chain(&digits[at..]).chain(suffix) {
+        if length == buffer.len() {
+            break;
+        }
+        buffer[length] = byte;
+        length += 1;
+    }
+    // Only ASCII was written (a suffix is the caller's ASCII).
+    core::str::from_utf8(&buffer[..length]).unwrap_or("")
 }
 
 /// A control's edge - 2 pixels in the accent's `focus` shade when it has
@@ -3048,4 +3401,100 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn a_password_field_is_drawn_as_dots_never_told_and_wiped() {
+        let theme = Theme::new(Format::XRGB8888);
+        let mut secret = TextField::new(Rect::new(0, 0, 120, 28), 8);
+        secret.set_password(true);
+        assert!(secret.is_password() && !secret.is_shown());
+        assert_eq!(secret.spoken(), "password field, empty");
+        for c in "q7".chars() {
+            secret.key(Key::Char(c), false);
+        }
+        assert_eq!(secret.spoken(), "password field, 2 characters");
+        secret.key(Key::Char('z'), false);
+        assert_eq!(secret.spoken(), "password field, 3 characters", "never the text");
+        assert_eq!(secret.text(), "", "not handed out as a String");
+        let read = secret.secret();
+        assert_eq!((read.as_str(), read.len(), read.is_empty()), ("q7z", 3, false));
+        assert_eq!(alloc::format!("{read:?}"), "Secret(<3 characters>)");
+        drop(read);
+        // Copy and cut refused: no selection is handed out.
+        secret.key(Key::Control(b'a'), false);
+        assert_eq!(secret.selected_text(), None);
+        let shown = alloc::format!("{secret:?}");
+        assert!(!shown.contains("q7z") && shown.contains("<3 characters>"), "{shown}");
+        // Its room taken at once: typing never moves it (no copy left
+        // behind in memory given back).
+        let room = secret.text.as_ptr();
+        assert!(secret.text.capacity() >= 8);
+        secret.key(Key::End, false);
+        for c in "abcdefgh".chars() {
+            secret.key(Key::Char(c), false);
+        }
+        assert_eq!(secret.text.as_ptr(), room);
+        // What a removal shifted out, and what a replace or clear leaves
+        // after the text, is zeroed.
+        secret.key(Key::Home, false);
+        secret.key(Key::Delete, false);
+        let spare = |field: &TextField| -> alloc::vec::Vec<char> {
+            let (len, cap) = (field.text.len(), field.text.capacity());
+            // Safety: reads the Vec's own allocation, all chars written.
+            (len..cap).map(|n| unsafe { *field.text.as_ptr().add(n) }).collect()
+        };
+        assert!(spare(&secret).iter().all(|&c| c == '\0'), "{:?}", spare(&secret));
+        secret.set_text("ab");
+        assert!(spare(&secret).iter().all(|&c| c == '\0'));
+        secret.insert("X");
+        assert!(spare(&secret).iter().all(|&c| c == '\0'));
+        secret.clear();
+        assert!(spare(&secret).iter().all(|&c| c == '\0'));
+        assert_eq!(secret.secret().as_str(), "");
+        // A clone has a room as big; a field grown past its first room
+        // (the field moves it, zeroing the old) keeps all of it, nothing
+        // left after.
+        let copy = secret.clone();
+        assert_eq!(copy.text.capacity(), secret.text.capacity());
+        drop(copy);
+        let mut long = TextField::new(Rect::new(0, 0, 120, 28), 8);
+        long.set_password(true);
+        long.max = 300;
+        for _ in 0..200 {
+            long.key(Key::Char('k'), false);
+        }
+        long.insert("pasted");
+        assert_eq!(long.secret().len(), 206);
+        assert!(long.text.capacity() > PASSWORD_ROOM);
+        assert!(spare(&long).iter().all(|&c| c == '\0'));
+        // Plain, then a password: a fresh room.
+        let mut was_plain = TextField::new(Rect::new(0, 0, 120, 28), 8);
+        was_plain.set_text("abcdef");
+        was_plain.key(Key::Backspace, false);
+        was_plain.set_password(true);
+        assert_eq!(was_plain.secret().as_str(), "abcde");
+        assert!(spare(&was_plain).iter().all(|&c| c == '\0'));
+        // Drawn as dots: a square per character in the text's colour,
+        // nothing else of it.
+        secret.set_text("abc");
+        let draw = |field: &TextField| {
+            let mut pixels = alloc::vec![0u32; 120 * 28];
+            let mut surface = Surface::new(&mut pixels, 120, 28, 120).unwrap();
+            field.draw(&mut surface, &theme, false, &mut None, &Format::XRGB8888);
+            pixels
+        };
+        let dot = (text_height() / 3).clamp(3, CELL_WIDTH.saturating_sub(2).max(3));
+        let dots = draw(&secret).iter().filter(|&&p| p == theme.text).count();
+        assert_eq!(dots as u32, 3 * dot * dot);
+        // Shown: as the plain text is.
+        secret.set_shown(true);
+        let mut plain = TextField::new(Rect::new(0, 0, 120, 28), 8);
+        plain.set_text("abc");
+        assert_eq!(draw(&secret), draw(&plain));
+        assert_eq!(secret.selected_text(), None, "shown, still never copied");
+        assert_eq!(secret.spoken(), "password field, 3 characters");
+        secret.set_password(false);
+        assert_eq!(secret.spoken(), "abc, edit");
+        assert_eq!(secret.text(), "abc");
+    }
 }

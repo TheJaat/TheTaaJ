@@ -624,6 +624,15 @@ Server to program: kind 30 (ACCENT, look-1), the accent colour - red, green, blu
 | 2 | green | u8 |
 | 3 | blue | u8 |
 
+## ReduceMotion (a reply)
+
+Server to program: kind 31 (REDUCE_MOTION, widgets-1, K231), reduce motion 1 on, 0 off: while on, the program moves nothing by itself (a busy progress bar stands still, striped). Sent as Accent is: to every window when it changes, and to a new one after Opened while it is on; to every kept window after the display restarts. A program that does not know it moves as before. (30 is ACCENT; provisional.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | on | u8 |
+
 ## PopupDone (a reply)
 
 Server to program, on a popup's channel: kind 28 (POPUP_DONE, k233-popup-1) - the popup ended: `why` 1 a press outside its chain, 2 its parent changed (closed, moved, resized, put away, lost the focus; the screens changed, a system screen came up), 3 another took its place. It is off the screen already; the server closes its end of the channel next.

@@ -133,7 +133,8 @@ int taaj_ui_app_destroy(taaj_ui_app *app);
 enum taaj_ui_signal {
     TAAJ_UI_SIGNAL_CLICKED = 1,  /* button: clicked, or Enter/space with the focus */
     TAAJ_UI_SIGNAL_TOGGLED = 2,  /* check box: event->checked is the new state */
-    TAAJ_UI_SIGNAL_CHANGED = 3,  /* entry, text view: the text changed */
+    TAAJ_UI_SIGNAL_CHANGED = 3,  /* entry, text view: the text changed; 1.4: a split pane's divider moved,
+                                  * a slider's or spin box's value */
     TAAJ_UI_SIGNAL_ACTIVATE = 4, /* entry: Enter; list: a row chosen (event->index); 1.4: a menu
                                   * bar's, menu's or dialog's choice (event->index) */
     TAAJ_UI_SIGNAL_SELECTED = 5, /* list: the selected row moved (event->index); 1.4: a drop-down,
@@ -255,6 +256,19 @@ taaj_ui_widget *taaj_ui_entry_new(taaj_ui_app *app, uint32_t max);
 int taaj_ui_entry_set_text(taaj_ui_widget *entry, const char *text);
 /* The length in bytes; the text into buffer (snprintf's way). */
 int taaj_ui_entry_get_text(taaj_ui_widget *entry, char *buffer, size_t size);
+/* A password entry (1.4), or a plain one again (0): its characters drawn
+ * as dots, its selection never copied or cut (Ctrl+Shift+C and X do
+ * nothing there), a screen reader told only how many there are
+ * ("password field, 6 characters"), and its characters zeroed in the
+ * library's memory when replaced, cleared (set_text "") or destroyed,
+ * and the library's own copies (of a set_text's string, of a paste)
+ * zeroed too. taaj_ui_entry_get_text gives the text into the caller's
+ * buffer, and keeps no copy: the caller wipes that buffer when done (explicit_bzero
+ * or a volatile loop - memset may be left out by the compiler).
+ * taaj_ui_entry_show_password(entry, 1) shows the text itself (a "show"
+ * toggle; off at first), still never copied nor said. */
+int taaj_ui_entry_set_password(taaj_ui_widget *entry, int on);
+int taaj_ui_entry_show_password(taaj_ui_widget *entry, int show);
 
 taaj_ui_widget *taaj_ui_check_new(taaj_ui_app *app, const char *label, int checked);
 int taaj_ui_check_set(taaj_ui_widget *check, int checked);
@@ -573,6 +587,64 @@ int taaj_ui_menu_popup(taaj_ui_widget *menu, taaj_ui_widget *window, int x, int 
 taaj_ui_widget *taaj_ui_dialog_new(taaj_ui_app *app, const char *message);
 int taaj_ui_dialog_add_button(taaj_ui_widget *dialog, const char *label); /* its index */
 int taaj_ui_dialog_show(taaj_ui_widget *dialog, taaj_ui_widget *window);
+
+/* A split pane (1.4): two widgets, added by taaj_ui_split_add - the
+ * first (left, or top), then the second (TAAJ_UI_ERANGE when both are
+ * there; a side destroyed leaves its place to the next added) -
+ * either side of a divider: side_by_side 1 puts them left and right, 0
+ * one over the other. The divider starts in the middle; the user drags
+ * it, or gives it the focus (Tab, a click) and moves it with the arrows
+ * (8 pixels; Shift: 64), Home and End. Each side keeps at least 16
+ * pixels. CHANGED when the user moved it. The position is the first
+ * side's size in pixels where it is (before the first layout: the place
+ * asked, or -1 for the middle); taaj_ui_split_set_position is kept within the room, and
+ * sends nothing - a place the room cannot hold yet is kept for a larger
+ * layout, until the user moves the divider. In the Tab order the divider
+ * comes between its two sides' widgets. */
+taaj_ui_widget *taaj_ui_split_new(taaj_ui_app *app, int side_by_side);
+int taaj_ui_split_add(taaj_ui_widget *split, taaj_ui_widget *child);
+int taaj_ui_split_get_position(taaj_ui_widget *split);
+int taaj_ui_split_set_position(taaj_ui_widget *split, int position);
+
+/* A progress bar (1.4): how much of a piece of work is done - `done` of
+ * `total` (0 of 100 at first; a total of 0 is taken as 1, done past it
+ * as all), drawn in the accent's shade with the per cent over it when it
+ * is a line of text high - or, busy, that work goes on: a band that
+ * moves one step at each taaj_ui_progress_pulse (call it every 50 ms or
+ * so while busy). Under reduce motion and high contrast the band stands
+ * still, striped, and pulse says 0. Never focused. _get: thousandths
+ * done, or -1 while busy. A screen reader hears "progress bar, 40 %" or
+ * "progress bar, busy". */
+taaj_ui_widget *taaj_ui_progress_new(taaj_ui_app *app);
+int taaj_ui_progress_set(taaj_ui_widget *bar, uint32_t done, uint32_t total);
+int taaj_ui_progress_set_busy(taaj_ui_widget *bar, int busy);
+int taaj_ui_progress_pulse(taaj_ui_widget *bar); /* 1 moved, 0 not */
+int taaj_ui_progress_get(taaj_ui_widget *bar);
+
+/* A slider (1.4): a value from min to max in steps (a max under min is
+ * min; a step under 1 is 1; max is always reachable), dragged along its
+ * track - across, or up and down with vertical 1 (up is more). Keys:
+ * Left/Down a step less, Right/Up a step more, Page Down/Up a tenth of
+ * the range, Home and End the ends; the wheel steps. CHANGED when the
+ * user moved it; taaj_ui_slider_set (kept in the range, on a step) sends
+ * nothing. _get puts the value in *value: 0, or TAAJ_UI_EINVAL for a NULL
+ * value. */
+taaj_ui_widget *taaj_ui_slider_new(taaj_ui_app *app, int min, int max, int step, int vertical);
+int taaj_ui_slider_get(taaj_ui_widget *slider, int *value);
+int taaj_ui_slider_set(taaj_ui_widget *slider, int value);
+
+/* A spin box (1.4): a whole number from min to max, typed (digits, and
+ * a minus first when min is below 0) or stepped: Up and Down, Page Up
+ * and Page Down (ten steps), its two buttons, the wheel. What is typed is
+ * taken at Enter, an arrow, a button, or the focus leaving (Tab, a press,
+ * taaj_ui_widget_grab_focus, its page put away) - outside the range at
+ * the nearest end, not a number the value as it was; kept in the range,
+ * not put on a step (the steps are what the keys and buttons move by).
+ * CHANGED when the value changed; _set sends nothing; _get as the
+ * slider's. It starts at 0 if that is in the range, else at min. */
+taaj_ui_widget *taaj_ui_spin_new(taaj_ui_app *app, int min, int max, int step);
+int taaj_ui_spin_get(taaj_ui_widget *spin, int *value);
+int taaj_ui_spin_set(taaj_ui_widget *spin, int value);
 
 /* A tooltip for any widget (NULL or "": none): shown, in a popup of the
  * display's under the widget, when the pointer has rested on it for 600

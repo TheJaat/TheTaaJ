@@ -38,7 +38,7 @@ enum Part {
 }
 
 /// The files, by the module an application names them by.
-const FILES: [(&str, &str, Part); 10] = [
+const FILES: [(&str, &str, Part); 14] = [
     ("widgets", include_str!("../src/widgets.rs"), Part::All),
     // The elements of toolkit 3.3 (widgets-1): files of their own,
     // re-exported as gui::widgets.
@@ -48,6 +48,10 @@ const FILES: [(&str, &str, Part); 10] = [
     ("widgets", include_str!("../src/widgets/check.rs"), Part::All),
     ("widgets", include_str!("../src/widgets/textarea.rs"), Part::All),
     ("widgets", include_str!("../src/widgets/scroll.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/split.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/progress.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/slider.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/spin.rs"), Part::All),
     (
         "toolkit",
         include_str!("../src/toolkit.rs"),

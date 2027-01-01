@@ -35,7 +35,7 @@ use crate::glyphs::Glyphs;
 use crate::text::{Key, Keys};
 use crate::toolkit::{text_height, Button, Looks, Metric, Press, Role, Theme};
 use crate::tooltip::Tooltips;
-use crate::widgets::{inset, text_line, ComboBox, ControlOutcome, Dialog, Menu, MenuBar, BarOutcome, RadioGroup, Tabs, List, ListOutcome, TextField, FieldOutcome, CELL_WIDTH, SCROLL_BAR};
+use crate::widgets::{inset, text_line, ComboBox, ControlOutcome, Dialog, Menu, MenuBar, BarOutcome, ProgressBar, RadioGroup, Slider, SpinBox, SplitPane, Tabs, List, ListOutcome, TextField, FieldOutcome, CELL_WIDTH, DIVIDER, SCROLL_BAR};
 
 pub mod backend;
 pub mod c;
@@ -368,7 +368,34 @@ pub enum Kind {
     /// only the shown one laid out over the room, drawn, hit and in the
     /// Tab order.
     Tabs(TabsData),
+    /// A split pane (1.4): two children either side of a divider the
+    /// user moves.
+    Split(SplitData),
+    /// A progress bar (1.4): never focused.
+    Progress(ProgressBar),
+    /// A slider (1.4).
+    Slider(Slider),
+    /// A spin box (1.4).
+    Spin(SpinBox),
 }
+
+/// A split pane's (1.4): the divider, the two sides' widgets.
+pub struct SplitData {
+    pub pane: SplitPane,
+    /// The first side's, then the second's: a side stays where it is
+    /// when the other is destroyed.
+    pub children: [Option<Handle>; 2],
+    /// Where the program put the divider before there was room for it;
+    /// `SPLIT_HALF`: in the middle. Taken at the first layout with room.
+    pub wanted: Option<u32>,
+}
+
+/// A split pane's divider first placed in its middle.
+pub const SPLIT_HALF: u32 = u32::MAX;
+/// The least each side of a split keeps, in pixels.
+pub const SPLIT_LEAST: u32 = 16;
+/// A spin box's buttons' width (the toolkit's).
+const SPIN_BUTTONS: u32 = 18;
 
 /// A menu to open at a place (1.4): its entries, and the menu while
 /// open over a window.
@@ -406,7 +433,7 @@ impl Kind {
             Destroy => !matches!(self, Kind::Canvas(_)),
             Clicked => matches!(self, Kind::Button(_)),
             Toggled => matches!(self, Kind::Check(_)),
-            Changed => matches!(self, Kind::Entry(_) | Kind::Text(_)),
+            Changed => matches!(self, Kind::Entry(_) | Kind::Text(_) | Kind::Split(_) | Kind::Slider(_) | Kind::Spin(_)),
             Activate => matches!(self, Kind::Entry(_) | Kind::List(_) | Kind::MenuBar(_) | Kind::Menu(_) | Kind::Dialog(_)),
             Selected => matches!(self, Kind::List(_) | Kind::Combo(_) | Kind::Radio(_) | Kind::Tabs(_)),
             Draw | Pointer => matches!(self, Kind::Drawing(_)),
@@ -418,7 +445,7 @@ impl Kind {
     /// Takes the keyboard's focus.
     fn focusable(&self) -> bool {
         match self {
-            Kind::Button(_) | Kind::Entry(_) | Kind::Check(_) | Kind::List(_) | Kind::Text(_) | Kind::Combo(_) | Kind::Radio(_) | Kind::Tabs(_) => true,
+            Kind::Button(_) | Kind::Entry(_) | Kind::Check(_) | Kind::List(_) | Kind::Text(_) | Kind::Combo(_) | Kind::Radio(_) | Kind::Tabs(_) | Kind::Split(_) | Kind::Slider(_) | Kind::Spin(_) => true,
             Kind::Drawing(drawing) => drawing.focusable,
             _ => false,
         }
@@ -446,6 +473,9 @@ pub struct WindowData {
     /// The accent colour as last told (look-1), 0xRRGGBB: `theme` is
     /// made with it.
     accent: u32,
+    /// Reduce motion, as last told (widgets-1): busy progress bars stand
+    /// still, as in high contrast.
+    reduce_motion: bool,
     glyphs: Option<Glyphs>,
     /// The window has the keyboard (drawn as focused).
     active: bool,
@@ -790,6 +820,7 @@ impl State {
             theme: Theme::of(format, looks),
             looks,
             accent: crate::accent::DEFAULT,
+            reduce_motion: false,
             glyphs: None,
             active: true,
             dirty: true,
@@ -856,6 +887,18 @@ impl State {
         let at = data.bar.push(&title);
         self.after_adding(tabs, child);
         Ok(at as i32)
+    }
+
+    /// A side added to a split pane (1.4): the first, then the second.
+    pub fn split_add(&mut self, split: Handle, child: Handle) -> Result<(), Error> {
+        let Kind::Split(data) = &self.objects.get(split)?.kind else { return Err(Error::Kind) };
+        let Some(side) = data.children.iter().position(Option::is_none) else { return Err(Error::Range) };
+        self.adopt(split, child)?;
+        if let Kind::Split(data) = &mut self.objects.get_mut(split)?.kind {
+            data.children[side] = Some(child);
+        }
+        self.after_adding(split, child);
+        Ok(())
     }
 
     pub fn box_add(&mut self, container: Handle, child: Handle, expand: bool) -> Result<(), Error> {
@@ -925,6 +968,7 @@ impl State {
             if let Ok(container) = self.objects.get_mut(parent) {
                 match &mut container.kind {
                     Kind::Box(data) => data.children.retain(|&(child, _)| child != handle),
+                    Kind::Split(data) => data.children.iter_mut().filter(|side| **side == Some(handle)).for_each(|side| *side = None),
                     Kind::Scroll(data) if data.child == Some(handle) => data.child = None,
                     Kind::Tabs(data) => {
                         if let Some(at) = data.pages.iter().position(|&page| page == handle) {
@@ -1005,6 +1049,7 @@ impl State {
                 Kind::Scroll(data) => stack.extend(data.child),
                 Kind::Box(data) => stack.extend(data.children.iter().rev().map(|&(child, _)| child)),
                 Kind::Tabs(data) => stack.extend(data.pages.iter().rev().copied()),
+                Kind::Split(data) => stack.extend(data.children.iter().rev().flatten().copied()),
                 _ => {}
             }
         }
@@ -1031,6 +1076,18 @@ impl State {
     fn focusable_in(&self, handle: Handle) -> Vec<Handle> {
         let mut all = Vec::new();
         self.subtree(handle, &mut all);
+        // A split pane's divider comes between its sides, not before
+        // them: the first side's widgets first (a form in a split starts
+        // at its field). The last split first, so one inside the first
+        // side of another is in order before that one moves.
+        for at in (0..all.len()).rev() {
+            let Ok(Object { kind: Kind::Split(data), .. }) = self.objects.get(all[at]) else { continue };
+            let Some(first) = data.children[0] else { continue };
+            let mut side = Vec::new();
+            self.subtree(first, &mut side);
+            let end = (at + 1 + side.len()).min(all.len());
+            all[at..end].rotate_left(1);
+        }
         all.retain(|&h| self.objects.get(h).is_ok_and(|object| object.kind.focusable()) && self.is_shown(h));
         all
     }
@@ -1081,6 +1138,10 @@ impl State {
         // A widget in no window yet takes it when it gets one? No - the
         // window gives the focus to its first; asking before is refused.
         let window = self.window_of(handle).ok_or(Error::Invalid)?;
+        // A spin box left this way: what was typed taken (CHANGED).
+        if let Some(leaving) = self.window_mut(window)?.focus.filter(|&focus| focus != handle) {
+            self.commit_spin(leaving);
+        }
         let data = self.window_mut(window)?;
         data.focus = Some(handle);
         data.dirty = true;
@@ -1205,6 +1266,23 @@ impl State {
                 (w, h.saturating_add(Tabs::height()))
             }
             Kind::Text(_) => (20 * CELL_WIDTH + 8, textview::ROW_HEIGHT * 5 + 8),
+            // The two sides and the divider, along the split; the larger
+            // across it.
+            Kind::Split(data) => {
+                let (mut along, mut across) = (DIVIDER, 0u32);
+                for side in data.children {
+                    // An empty side keeps its least.
+                    let (w, h) = side.map_or((SPLIT_LEAST, 0), |child| self.natural_depth(child, depth + 1));
+                    let (a, c) = if data.pane.is_side_by_side() { (w, h) } else { (h, w) };
+                    along = along.saturating_add(a.max(SPLIT_LEAST));
+                    across = across.max(c);
+                }
+                if data.pane.is_side_by_side() { (along, across) } else { (across, along) }
+            }
+            Kind::Progress(_) => (20 * CELL_WIDTH, line + 8),
+            Kind::Slider(slider) if slider.is_vertical() => (24, 120),
+            Kind::Slider(_) => (160, 24),
+            Kind::Spin(_) => (8 * CELL_WIDTH + SPIN_BUTTONS + 8, line + 12),
             Kind::Drawing(data) => data.min,
             Kind::Scroll(_) => (64, 64),
             Kind::Box(data) => {
@@ -1284,6 +1362,13 @@ impl State {
                 let room = Rect::new(rect.x, rect.y + bar as i32, rect.width, rect.height - bar);
                 children.extend(data.pages.iter().map(|&page| (page, room)));
             }
+            // The sides where the divider leaves them (placed first as
+            // below, on a copy: the tree is only read here).
+            Ok(Kind::Split(data)) => {
+                let mut pane = data.pane.clone();
+                place_split(&mut pane, data.wanted, rect);
+                children.extend(data.children.iter().zip([pane.first(), pane.second()]).filter_map(|(&child, side)| Some((child?, side))));
+            }
             Ok(Kind::Scroll(data)) => {
                 if let Some(child) = data.child {
                     let (_, h) = self.natural(child);
@@ -1325,7 +1410,15 @@ impl State {
             Kind::Radio(radio) => radio.rect = rect,
             Kind::MenuBar(bar) => bar.rect = rect,
             Kind::Tabs(data) => data.bar.rect = Rect::new(rect.x, rect.y, rect.width, Tabs::height().min(rect.height)),
+            Kind::Split(data) => {
+                if place_split(&mut data.pane, data.wanted, rect) {
+                    data.wanted = None;
+                }
+            }
             Kind::Text(view) => view.set_rect(rect),
+            Kind::Progress(bar) => bar.rect = rect,
+            Kind::Slider(slider) => slider.rect = rect,
+            Kind::Spin(spin) => spin.set_rect(rect),
             // A new size: new pixels, and the program asked to draw them.
             Kind::Drawing(data) if data.size != (rect.width, rect.height) => {
                 data.size = (rect.width, rect.height);
@@ -1371,6 +1464,9 @@ impl State {
             // Under the bar: the shown page's widget, or nothing - a press
             // on a page's empty room does not take the focus to the bar.
             Kind::Tabs(data) if !data.bar.rect.contains(x, y) => data.shown().and_then(|page| self.hit(page, x, y, depth + 1)),
+            // Off the divider: a side's widget, or nothing (a press on a
+            // side's empty room does not take the focus to the divider).
+            Kind::Split(data) if !data.pane.divider().contains(x, y) => data.children.iter().flatten().find_map(|&child| self.hit(child, x, y, depth + 1)),
             Kind::Scroll(data) => {
                 if scroll_bar(object.rect, data).is_some_and(|(track, _)| track.contains(x, y)) {
                     return Some(handle);
@@ -1458,6 +1554,14 @@ impl State {
                     self.emit(window, CEvent::new(Signal::Theme));
                 }
             }
+            RawEvent::ReduceMotion(on) => {
+                let Ok(data) = self.window_mut(window) else { return };
+                let changed = data.reduce_motion != on;
+                data.reduce_motion = on;
+                if changed {
+                    self.redraw_all(window);
+                }
+            }
             RawEvent::Accent(rgb) => {
                 let Ok(data) = self.window_mut(window) else { return };
                 let changed = data.accent != rgb;
@@ -1522,12 +1626,15 @@ impl State {
     /// taaj_ui_clipboard_paste_text while they run. The bytes are UTF-8
     /// by agreement only: a broken byte is U+FFFD.
     fn paste(&mut self, window: Handle, bytes: &[u8]) {
-        let text = String::from_utf8_lossy(bytes).into_owned();
+        // A Secret: pasted into a password entry, this copy is zeroed as it
+        // goes (the clipboard's own is the offerer's).
+        let secret = crate::widgets::Secret::wrap(String::from_utf8_lossy(bytes).into_owned());
+        let text = secret.as_str();
         let Ok(data) = self.window_mut(window) else { return };
         let focus = data.focus;
         let taken = focus.and_then(|focus| match &mut self.objects.get_mut(focus).ok()?.kind {
-            Kind::Entry(field) => Some(field.insert(&text)),
-            Kind::Text(view) => Some(view.insert(&text)),
+            Kind::Entry(field) => Some(field.insert(text)),
+            Kind::Text(view) => Some(view.insert(text)),
             _ => None,
         });
         match (taken, focus) {
@@ -1767,6 +1874,16 @@ impl State {
             Kind::Combo(combo) => control_outcome(combo.key(key), &mut events),
             Kind::Radio(radio) => control_outcome(radio.key(key), &mut events),
             Kind::Tabs(data) => control_outcome(data.bar.key(key), &mut events),
+            Kind::Slider(slider) => control_outcome(slider.key(key), &mut events),
+            Kind::Spin(spin) => control_outcome(spin.key(key, shift), &mut events),
+            Kind::Split(data) => {
+                let outcome = data.pane.key(key, shift);
+                // The user's place wins over one the program asked.
+                if outcome == ControlOutcome::Changed {
+                    data.wanted = None;
+                }
+                control_outcome(outcome, &mut events)
+            }
             Kind::Text(view) => {
                 let (taken, changed) = view.key(key, shift);
                 if changed {
@@ -1798,6 +1915,7 @@ impl State {
             return;
         }
         let at = data.focus.and_then(|focus| all.iter().position(|&h| h == focus));
+        let leaving = data.focus;
         let next = match (at, back) {
             (None, false) => 0,
             (None, true) => all.len() - 1,
@@ -1806,6 +1924,20 @@ impl State {
         };
         data.focus = all.get(next).copied();
         data.dirty = true;
+        if let Some(leaving) = leaving {
+            self.commit_spin(leaving);
+        }
+    }
+
+    /// The focus left `handle`: if a spin box, what was typed in it taken
+    /// (CHANGED if its value changed).
+    fn commit_spin(&mut self, handle: Handle) {
+        if let Ok(Object { kind: Kind::Spin(spin), .. }) = self.objects.get_mut(handle) {
+            if spin.commit() == ControlOutcome::Changed {
+                self.emit(handle, CEvent::new(Signal::Changed));
+            }
+            self.touch(handle);
+        }
     }
 
     fn pointer(&mut self, window: Handle, x: i32, y: i32, buttons: u8) {
@@ -1845,12 +1977,17 @@ impl State {
         let Some(target) = target else { return };
         if pressed {
             let focusable = self.objects.get(target).is_ok_and(|object| object.kind.focusable());
+            let mut leaving = None;
             if let Ok(data) = self.window_mut(window) {
                 data.grab = Some(target);
                 if focusable && data.focus != Some(target) {
+                    leaving = data.focus;
                     data.focus = Some(target);
                     data.dirty = true;
                 }
+            }
+            if let Some(leaving) = leaving {
+                self.commit_spin(leaving);
             }
         }
         if buttons == 0 {
@@ -1907,6 +2044,19 @@ impl State {
             }
             Kind::Tabs(data) => {
                 changed = control_outcome(data.bar.pointer(x, y, buttons), &mut events);
+            }
+            Kind::Slider(slider) => {
+                changed = control_outcome(slider.pointer(x, y, buttons), &mut events);
+            }
+            Kind::Spin(spin) => {
+                changed = control_outcome(spin.pointer(x, y, buttons), &mut events);
+            }
+            Kind::Split(data) => {
+                let outcome = data.pane.pointer(x, y, buttons);
+                if outcome == ControlOutcome::Changed {
+                    data.wanted = None;
+                }
+                changed = control_outcome(outcome, &mut events);
             }
             Kind::Text(view) => {
                 if pressed {
@@ -1974,6 +2124,20 @@ impl State {
                     data.offset = (i64::from(data.offset) - step).clamp(0, i64::from(most)) as u32;
                     true
                 }
+                // A slider or spin box under the pointer steps: up more.
+                Kind::Slider(_) | Kind::Spin(_) => {
+                    let key = if clicks > 0 { Key::Up } else { Key::Down };
+                    let outcome = match &mut object.kind {
+                        Kind::Slider(slider) => slider.key(key),
+                        Kind::Spin(spin) => spin.key(key, false),
+                        _ => ControlOutcome::Nothing,
+                    };
+                    if outcome == ControlOutcome::Changed {
+                        self.emit(handle, CEvent::new(Signal::Changed));
+                    }
+                    self.touch(handle);
+                    return;
+                }
                 Kind::Drawing(_) => {
                     let mut event = CEvent::new(Signal::Pointer);
                     event.x = x - ox - rect.x;
@@ -2004,7 +2168,14 @@ impl State {
         let mut all = Vec::new();
         self.subtree(window, &mut all);
         let mut canvases = Vec::new();
+        let still = self.window_mut(window).is_ok_and(|data| data.reduce_motion || data.looks.contrast);
         for handle in all {
+            // A busy progress bar stands still under reduce motion and
+            // in high contrast.
+            if let Ok(Object { kind: Kind::Progress(bar), .. }) = self.objects.get_mut(handle) {
+                bar.set_still(still);
+                continue;
+            }
             // A menu bar's menus stay inside the window.
             if let Ok(Object { kind: Kind::MenuBar(bar), .. }) = self.objects.get_mut(handle) {
                 bar.set_area(Rect::new(0, 0, width, height));
@@ -2651,6 +2822,8 @@ impl State {
         for _ in 0..=OBJECTS_MAX {
             let Some(handle) = at else { break };
             if matches!(self.objects.get(handle).map(|o| &o.kind), Ok(Kind::Tabs(_))) && self.is_shown(handle) {
+                // A spin box on the page put away: what was typed taken.
+                self.commit_spin(focus);
                 if let Ok(data) = self.window_mut(window) {
                     data.focus = Some(handle);
                     data.dirty = true;
@@ -2693,7 +2866,7 @@ impl State {
             Kind::Label(text) => text.clone(),
             Kind::Button(data) => alloc::format!("{}, button", data.label),
             Kind::Check(data) => alloc::format!("{}, check box, {}", data.label, if data.checked { "checked" } else { "not checked" }),
-            Kind::Entry(field) => alloc::format!("{}, edit", field.text()),
+            Kind::Entry(field) => field.spoken(),
             Kind::List(list) => match list.selected() {
                 Some(row) => alloc::format!("{}, {} of {}", list.items()[row], row + 1, list.items().len()),
                 None => alloc::format!("list, {} items", list.items().len()),
@@ -2705,6 +2878,10 @@ impl State {
             Kind::Menu(data) => data.open.as_ref().map_or_else(|| String::from("menu"), Menu::spoken),
             Kind::Dialog(data) => data.open.as_ref().map_or_else(|| alloc::format!("dialog, {}", data.message), Dialog::spoken),
             Kind::Tabs(data) => data.bar.spoken(),
+            Kind::Split(data) => data.pane.spoken(),
+            Kind::Progress(bar) => bar.spoken(),
+            Kind::Slider(slider) => slider.spoken(),
+            Kind::Spin(spin) => spin.spoken(),
             _ => return Err(Error::Kind),
         })
     }
@@ -2783,6 +2960,20 @@ fn bar_outcome(outcome: BarOutcome, events: &mut Vec<CEvent>) -> bool {
             true
         }
     }
+}
+
+/// A split pane given `rect`, its divider where the program wanted it
+/// (the middle, at first), once there is room: whether that was done.
+fn place_split(pane: &mut SplitPane, wanted: Option<u32>, rect: Rect) -> bool {
+    pane.set_rect(rect);
+    let Some(at) = wanted else { return false };
+    let length = if pane.is_side_by_side() { rect.width } else { rect.height };
+    if length == 0 {
+        return false;
+    }
+    pane.set_position(if at == SPLIT_HALF { length.saturating_sub(DIVIDER) / 2 } else { at });
+    // Kept for a later, larger layout until the room holds it.
+    at == SPLIT_HALF || pane.position() == at
 }
 
 fn control_outcome(outcome: ControlOutcome, events: &mut Vec<CEvent>) -> bool {
@@ -2920,6 +3111,15 @@ fn draw(objects: &Objects, handle: Handle, surface: &mut Surface, look: &Look, g
         Kind::MenuBar(bar) => bar.draw(surface, theme, glyphs, &look.format),
         // Drawn by `compose`, over the window, while open.
         Kind::Menu(_) | Kind::Dialog(_) => {}
+        Kind::Progress(bar) => bar.draw(surface, theme, glyphs, &look.format),
+        Kind::Slider(slider) => slider.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Spin(spin) => spin.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Split(data) => {
+            for &child in data.children.iter().flatten() {
+                draw(objects, child, surface, look, glyphs, depth + 1);
+            }
+            data.pane.draw(surface, theme, focused, glyphs, &look.format);
+        }
         Kind::Tabs(data) => {
             data.bar.draw(surface, theme, focused, glyphs, &look.format);
             if let Some(page) = data.shown() {

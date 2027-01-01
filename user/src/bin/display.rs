@@ -3782,6 +3782,11 @@ impl Server {
             self.stop_animations();
         }
         println!("[display] reduce motion {}", if on { "on: no animations" } else { "off" });
+        // Every window told (widgets-1): a program's own motion - a busy
+        // progress bar - stands still too.
+        for client in self.clients.iter().flatten() {
+            client.send(Event::ReduceMotion(on));
+        }
         if keep {
             if let Some(watched) = self.reduce_setting.as_mut() {
                 // The user's choice wins over a read still on its way,
@@ -6181,6 +6186,10 @@ impl Server {
         if self.accent != gui::accent::DEFAULT {
             client.send(Event::Accent(self.accent));
         }
+        // And reduce motion (widgets-1), if on.
+        if self.reduce_motion {
+            client.send(Event::ReduceMotion(true));
+        }
         if self.reader {
             client.send(Event::Reader(true));
         }
@@ -7596,6 +7605,7 @@ impl Server {
             client.send(Event::Light(self.light));
             client.send(Event::Subpixel(self.subpixel));
             client.send(Event::Accent(self.accent));
+            client.send(Event::ReduceMotion(self.reduce_motion));
             client.send(Event::Reader(self.reader));
             client.send(Event::Redraw);
             self.clients[slot] = Some(client);
@@ -9822,6 +9832,10 @@ impl Server {
         // And the accent colour (look-1), if one is chosen.
         if self.accent != gui::accent::DEFAULT {
             client.send(Event::Accent(self.accent));
+        }
+        // And reduce motion (widgets-1), if on.
+        if self.reduce_motion {
+            client.send(Event::ReduceMotion(true));
         }
         if self.reader {
             client.send(Event::Reader(true));

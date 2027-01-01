@@ -103,6 +103,8 @@ pub struct App {
     /// The accent colour, 0xRRGGBB, as last told (look-1,
     /// `Event::Accent`): `theme` is made with it.
     accent: u32,
+    /// Reduce motion, as last told (widgets-1, `Event::ReduceMotion`).
+    reduce_motion: bool,
     /// How text is drawn, as last told (K231, m8-small-1): put on the
     /// glyphs before each draw, as they may be made (by the widgets, or
     /// the program's own with the disk's fonts) after the display said.
@@ -144,6 +146,11 @@ struct Popups {
     /// The left button at the last pointer report: a press is its going
     /// down.
     buttons: u8,
+    /// `App::show_tip`, set by the first form drawn (widgets-1): reached
+    /// from `next` only through this, so a program that draws no form
+    /// links neither the tooltip's drawing nor the text it pulls in -
+    /// about 420 KB that filled the boot tests' disks.
+    show_tip: Option<fn(&mut App)>,
 }
 
 impl Popups {
@@ -162,7 +169,7 @@ impl App {
     pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open(title, width, height)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, control: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None, accent: gui::accent::DEFAULT, popups: Popups::default() }.settled())
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, control: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None, accent: gui::accent::DEFAULT, reduce_motion: false, popups: Popups::default() }.settled())
     }
 
     /// Asks the user for a file to open (K279), under `title`: the
@@ -217,7 +224,7 @@ impl App {
     pub fn open_on(server: crate::Handle, title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open_on(server, title, width, height, crate::window::OPEN_WAIT)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, control: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None, accent: gui::accent::DEFAULT, popups: Popups::default() }.settled())
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, control: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None, accent: gui::accent::DEFAULT, reduce_motion: false, popups: Popups::default() }.settled())
     }
 
     /// The theme for what the program was told: its looks and the
@@ -422,7 +429,10 @@ impl App {
             match ready {
                 None => {
                     if tip_due.is_some_and(|due| now_ms() >= due) {
-                        self.show_tip();
+                        match self.popups.show_tip {
+                            Some(show) => show(self),
+                            None => self.popups.tips.dismiss(),
+                        }
                         continue;
                     }
                     if until.is_some_and(|at| crate::ticks() >= at) {
@@ -561,6 +571,14 @@ impl App {
             Event::Contrast(on) if on == self.looks.contrast => {}
             Event::Light(on) if on == self.looks.light => {}
             Event::Accent(rgb) if rgb == self.accent => {}
+            Event::ReduceMotion(on) if on == self.reduce_motion => {}
+            // Reduce motion (widgets-1): what moves by itself stands still
+            // - drawn again, for a busy progress bar to show so.
+            Event::ReduceMotion(on) => {
+                self.reduce_motion = on;
+                let _ = crate::debug_write(if on { b"[app] reduce motion on\n" } else { b"[app] reduce motion off\n" });
+                return Some(AppEvent::Theme);
+            }
             Event::Redraw => {
                 let _ = crate::debug_write(b"[app] asked to draw again\n");
                 return Some(AppEvent::Theme);
@@ -668,6 +686,32 @@ impl App {
         self.window.damage(bounds);
     }
 
+    /// Control `index` of `form` drawn again alone, and only its place
+    /// shown (toolkit 3.3): a busy bar's frame, 20 times a second, without
+    /// drawing the window. With a drop-down's list open over the form, all
+    /// of it (`draw`): the list may lie over the control.
+    pub fn draw_control(&mut self, form: &Form, index: usize) {
+        if form.popup().is_some() {
+            self.draw(form);
+            return;
+        }
+        let theme = self.theme;
+        let format = self.format;
+        let mut surface = self.window.surface();
+        if let Some(rect) = form.draw_control(index, &mut surface, &theme, &mut self.glyphs, &format) {
+            self.window.damage(rect);
+        }
+    }
+
+    /// Whether what moves by itself - a busy progress bar's band, an
+    /// animation of the program's - should stand still (toolkit 3.3,
+    /// widgets-1): the user asked for reduce motion, or high contrast is
+    /// on (a moving band is hard to follow there). `ProgressBar::set_still`
+    /// takes it.
+    pub fn still(&self) -> bool {
+        self.reduce_motion || self.looks.contrast
+    }
+
     /// A key, the pointer, the wheel or Escape given to `form` (toolkit
     /// 3.3), as the guide's loop does by hand - with Shift and Ctrl as
     /// held: what the form says happened. Any other event: `Redraw` for
@@ -688,6 +732,7 @@ impl App {
     /// popup of the display's - or, refused, said to be drawn over the
     /// window (true); the tooltips taken as the form has them now.
     fn before_form(&mut self, form: &Form) -> bool {
+        self.popups.show_tip = Some(App::show_tip);
         if core::mem::take(&mut self.popups.end_list) {
             form.end_list();
         }

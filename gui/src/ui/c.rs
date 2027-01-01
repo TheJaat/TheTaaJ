@@ -483,13 +483,14 @@ pub extern "C" fn taaj_ui_entry_new(app: *mut c_void, max: u32) -> *mut c_void {
 #[no_mangle]
 pub unsafe extern "C" fn taaj_ui_entry_set_text(widget: *mut c_void, text: *const c_char) -> c_int {
     // Safety: as the caller promises.
+    // Held as a Secret: a password entry's new text leaves no copy here.
     let text = match unsafe { string(text, TEXT_MAX) } {
-        Ok(text) => text,
+        Ok(text) => crate::widgets::Secret::wrap(text),
         Err(error) => return error.code(),
     };
     code(on_kind(widget, |kind| match kind {
         Kind::Entry(field) => {
-            field.set_text(&text);
+            field.set_text(text.as_str());
             Ok(())
         }
         _ => Err(Error::Kind),
@@ -500,12 +501,14 @@ pub unsafe extern "C" fn taaj_ui_entry_set_text(widget: *mut c_void, text: *cons
 /// `buffer` is NULL (size 0) or `size` writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn taaj_ui_entry_get_text(widget: *mut c_void, buffer: *mut c_char, size: usize) -> c_int {
+    // Through a Secret, zeroed when dropped: a password's text leaves no
+    // copy here (the caller wipes its own buffer).
     let text = on_widget(widget, |state, handle| match &state.object(handle)?.kind {
-        Kind::Entry(field) => Ok(field.text()),
+        Kind::Entry(field) => Ok(field.secret()),
         _ => Err(Error::Kind),
     });
     // Safety: as the caller promises.
-    number(text.and_then(|text| unsafe { copy_out(&text, buffer, size) }))
+    number(text.and_then(|text| unsafe { copy_out(text.as_str(), buffer, size) }))
 }
 
 /// # Safety
@@ -1146,6 +1149,213 @@ pub extern "C" fn taaj_ui_tabs_select(widget: *mut c_void, at: c_int) -> c_int {
             state.keep_focus_shown(window);
         }
         Ok(())
+    }))
+}
+
+// ---- 1.4 (widgets-1): password entries, split panes ----------------------------------------
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_entry_set_password(widget: *mut c_void, on: c_int) -> c_int {
+    code(on_kind(widget, |kind| match kind {
+        Kind::Entry(field) => {
+            field.set_password(on != 0);
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_entry_show_password(widget: *mut c_void, show: c_int) -> c_int {
+    code(on_kind(widget, |kind| match kind {
+        Kind::Entry(field) => {
+            field.set_shown(show != 0);
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_split_new(app: *mut c_void, side_by_side: c_int) -> *mut c_void {
+    make(app, || {
+        let pane = SplitPane::new(Rect::default(), side_by_side != 0, 0, SPLIT_LEAST);
+        Ok(Kind::Split(SplitData { pane, children: [None, None], wanted: Some(SPLIT_HALF) }))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_split_add(widget: *mut c_void, child: *mut c_void) -> c_int {
+    let child = match handle(child) {
+        Ok(child) => child,
+        Err(error) => return error.code(),
+    };
+    code(on_widget(widget, |state, split| state.split_add(split, child)))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_split_get_position(widget: *mut c_void) -> c_int {
+    number(on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        // Laid out: where the divider is. Before: the place asked, or -1
+        // for the middle not yet known.
+        Kind::Split(data) => {
+            let r = data.pane.rect;
+            let laid_out = if data.pane.is_side_by_side() { r.width } else { r.height } > 0;
+            Ok(match data.wanted {
+                Some(SPLIT_HALF) if !laid_out => -1,
+                Some(at) if !laid_out => at.min(i32::MAX as u32) as i32,
+                _ => data.pane.position().min(i32::MAX as u32) as i32,
+            })
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_split_set_position(widget: *mut c_void, at: c_int) -> c_int {
+    let Ok(at) = u32::try_from(at) else { return Error::Range.code() };
+    code(on_widget(widget, |state, handle| {
+        let Kind::Split(data) = &mut state.object_mut(handle)?.kind else { return Err(Error::Kind) };
+        // Kept to the next layout, which has the room to keep it in.
+        data.wanted = Some(at.min(SPLIT_HALF - 1));
+        state.touch(handle);
+        Ok(())
+    }))
+}
+
+// ---- 1.4 (widgets-1): progress bars, sliders, spin boxes -----------------------------------
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_progress_new(app: *mut c_void) -> *mut c_void {
+    make(app, || Ok(Kind::Progress(ProgressBar::new(Rect::default()))))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_progress_set(widget: *mut c_void, done: u32, total: u32) -> c_int {
+    code(on_kind(widget, |kind| match kind {
+        Kind::Progress(bar) => {
+            bar.set(done, total);
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_progress_set_busy(widget: *mut c_void, busy: c_int) -> c_int {
+    code(on_kind(widget, |kind| match kind {
+        Kind::Progress(bar) => {
+            bar.set_busy(busy != 0);
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
+/// The busy band one frame on: 1 if it moved, 0 if not (not busy, or
+/// standing still).
+#[no_mangle]
+pub extern "C" fn taaj_ui_progress_pulse(widget: *mut c_void) -> c_int {
+    // Drawn again only when it moved: a still bar's pulses cost nothing.
+    number(on_widget(widget, |state, handle| {
+        let moved = match &mut state.object_mut(handle)?.kind {
+            Kind::Progress(bar) => bar.frame(),
+            _ => return Err(Error::Kind),
+        };
+        if moved {
+            state.touch(handle);
+        }
+        Ok(i32::from(moved))
+    }))
+}
+
+/// Thousandths done, or -1 while busy.
+#[no_mangle]
+pub extern "C" fn taaj_ui_progress_get(widget: *mut c_void) -> c_int {
+    number(on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::Progress(bar) if bar.is_busy() => Ok(-1),
+        Kind::Progress(bar) => Ok(bar.permille() as i32),
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_slider_new(app: *mut c_void, min: c_int, max: c_int, step: c_int, vertical: c_int) -> *mut c_void {
+    make(app, || Ok(Kind::Slider(Slider::new(Rect::default(), min, max, step, vertical != 0))))
+}
+
+/// The value into `*value` (a value may be negative: it is not the
+/// answer, which is 0 or an error).
+///
+/// # Safety
+/// `value` is NULL or a writable int.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_slider_get(widget: *mut c_void, value: *mut c_int) -> c_int {
+    if value.is_null() {
+        return Error::Invalid.code();
+    }
+    let got = on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::Slider(slider) => Ok(slider.value()),
+        _ => Err(Error::Kind),
+    });
+    match got {
+        Ok(got) => {
+            // Safety: not NULL, writable as the caller promises.
+            unsafe { *value = got };
+            0
+        }
+        Err(error) => error.code(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_slider_set(widget: *mut c_void, value: c_int) -> c_int {
+    code(on_kind(widget, |kind| match kind {
+        Kind::Slider(slider) => {
+            slider.set_value(value);
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_spin_new(app: *mut c_void, min: c_int, max: c_int, step: c_int) -> *mut c_void {
+    make(app, || Ok(Kind::Spin(SpinBox::new(Rect::default(), min, max, step))))
+}
+
+/// The value into `*value` (a value may be negative: it is not the
+/// answer, which is 0 or an error).
+///
+/// # Safety
+/// `value` is NULL or a writable int.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_spin_get(widget: *mut c_void, value: *mut c_int) -> c_int {
+    if value.is_null() {
+        return Error::Invalid.code();
+    }
+    let got = on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::Spin(spin) => Ok(spin.value()),
+        _ => Err(Error::Kind),
+    });
+    match got {
+        Ok(got) => {
+            // Safety: not NULL, writable as the caller promises.
+            unsafe { *value = got };
+            0
+        }
+        Err(error) => error.code(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_spin_set(widget: *mut c_void, value: c_int) -> c_int {
+    code(on_kind(widget, |kind| match kind {
+        Kind::Spin(spin) => {
+            spin.set_value(value);
+            Ok(())
+        }
+        _ => Err(Error::Kind),
     }))
 }
 

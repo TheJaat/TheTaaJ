@@ -776,6 +776,17 @@ static inline size_t window_accent_encode(unsigned char *out, size_t room, uint8
     return at;
 }
 
+/* Server to program: kind 31 (REDUCE_MOTION, widgets-1, K231), reduce motion 1 on, 0 off: while on, the program moves nothing by itself (a busy progress bar stands still, striped). Sent as Accent is: to every window when it changes, and to a new one after Opened while it is on; to every kept window after the display restarts. A program that does not know it moves as before. (30 is ACCENT; provisional.) Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_reduce_motion_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t on)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
 /* Server to program, on a popup's channel: kind 28 (POPUP_DONE, k233-popup-1) - the popup ended: `why` 1 a press outside its chain, 2 its parent changed (closed, moved, resized, put away, lost the focus; the screens changed, a system screen came up), 3 another took its place. It is off the screen already; the server closes its end of the channel next. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t window_popup_done_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t why)
 {

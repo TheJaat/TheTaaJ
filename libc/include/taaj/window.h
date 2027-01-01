@@ -178,6 +178,9 @@ enum taaj_window_kind {
     /* The accent colour (look-1): draw focus rings, selections and the
      * system's marks in it - taaj_ui's theme already does. */
     TAAJ_WINDOW_ACCENT = 20,     /* u.rgb: 0xRRGGBB; high contrast, when on, still wins */
+    /* Reduce motion (widgets-1): while u.on, move nothing by itself - a
+     * busy bar stands still; taaj_ui's progress bars already do. */
+    TAAJ_WINDOW_REDUCE_MOTION = 21, /* u.on: 1 on, 0 off */
 };
 
 /* u.chosen.status (gui::chooser::Status). */

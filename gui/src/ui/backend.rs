@@ -42,6 +42,8 @@ pub enum RawEvent {
     Light(bool),
     /// The accent colour, 0xRRGGBB (look-1, TAAJ_WINDOW_ACCENT).
     Accent(u32),
+    /// Reduce motion on or off (widgets-1).
+    ReduceMotion(bool),
     /// Ctrl+Shift+C (k275-capi-2): the display asks for what is
     /// selected - answered with `Backend::offer`, once, or not at all.
     Copy,
@@ -170,6 +172,8 @@ mod libc_windows {
     const KIND_CHOSEN: c_int = 17;
     /// TAAJ_WINDOW_ACCENT (look-1: 20, after PLACED's 19).
     const KIND_ACCENT: c_int = 20;
+    /// TAAJ_WINDOW_REDUCE_MOTION (widgets-1: 21, after ACCENT's 20).
+    const KIND_REDUCE_MOTION: c_int = 21;
     /// TAAJ_WINDOW_POPUP_DONE (k233-popup-1).
     const KIND_POPUP_DONE: c_int = 18;
     /// poll's POLLIN, and its struct pollfd.
@@ -406,6 +410,7 @@ mod libc_windows {
                     9 => RawEvent::Contrast(event.u.on != 0),
                     10 => RawEvent::Light(event.u.on != 0),
                     KIND_ACCENT => RawEvent::Accent(event.u.rgb),
+                    KIND_REDUCE_MOTION => RawEvent::ReduceMotion(event.u.on != 0),
                     KIND_POPUP_DONE => RawEvent::PopupDone(u8::try_from(event.u.on).unwrap_or(0)),
                     KIND_COPY => RawEvent::Copy,
                     KIND_CUT => RawEvent::Cut,

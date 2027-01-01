@@ -445,6 +445,9 @@ const POPUP_DONE: u8 = 28;
 const PLACED: u8 = 29;
 // look-1: the accent colour (29 is PLACED; provisional, checked at merge).
 const ACCENT: u8 = 30;
+// widgets-1: reduce motion, after ACCENT's 30 (provisional, checked at
+// merge as ACCENT's was).
+const REDUCE_MOTION: u8 = 31;
 
 /// `Event::Fullscreen`'s values (k125-lock-1).
 pub const FULL_OFF: u8 = 0;
@@ -548,6 +551,13 @@ pub enum Event<'a> {
     /// window, amber too, after the display restarts. A program that
     /// does not know it stays amber. Window event 30.
     Accent(u32),
+    /// Reduce motion turned on or off (K231, `abi::display::REDUCE_MOTION`, widgets-1):
+    /// while on, the program moves nothing by itself - a busy progress
+    /// bar stands still, striped. Sent as `Accent` is: to every window
+    /// when it changes, and to a new one after `Opened` while it is on;
+    /// to every kept window after the display restarts. A program that
+    /// does not know it moves as before. Window event 31.
+    ReduceMotion(bool),
     /// To the input method's window only (K234, `Request::InputMethod`):
     /// it was turned on (Ctrl+Space) - the keys meant for the window
     /// with the focus come to it now - or off.
@@ -712,6 +722,10 @@ impl<'a> Event<'a> {
                 writer.byte(ACCENT)?;
                 writer.bytes(&crate::accent::bytes(rgb))?;
             }
+            Event::ReduceMotion(on) => {
+                writer.byte(REDUCE_MOTION)?;
+                writer.byte(u8::from(on))?;
+            }
             Event::InputMethod(on) => {
                 writer.byte(INPUT_METHOD_ON)?;
                 writer.byte(u8::from(on))?;
@@ -822,6 +836,7 @@ impl<'a> Event<'a> {
             (LIGHT, 1) if rest[0] <= 1 => Some(Event::Light(rest[0] == 1)),
             (SUBPIXEL, 1) => crate::subpixel::Subpixel::from_byte(rest[0]).ok().map(Event::Subpixel),
             (ACCENT, 3) => Some(Event::Accent(crate::accent::from_bytes([rest[0], rest[1], rest[2]]))),
+            (REDUCE_MOTION, 1) if rest[0] <= 1 => Some(Event::ReduceMotion(rest[0] == 1)),
             (INPUT_METHOD_ON, 1) if rest[0] <= 1 => Some(Event::InputMethod(rest[0] == 1)),
             (REDRAW, 0) => Some(Event::Redraw),
             (BUFFERED, 1) if rest[0] <= 3 => Some(Event::Buffered(rest[0])),
@@ -1527,6 +1542,8 @@ mod tests {
             Event::Accent(0x2B6CB0),
             Event::Accent(0),
             Event::Accent(0xFFFFFF),
+            Event::ReduceMotion(true),
+            Event::ReduceMotion(false),
             Event::InputMethod(true),
             Event::InputMethod(false),
             Event::Redraw,

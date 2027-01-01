@@ -69,6 +69,8 @@ pub mod kind {
     pub const PLACED: c_int = 19;
     // 20 (look-1): the accent colour, after PLACED's 19.
     pub const ACCENT: c_int = 20;
+    // 21 (widgets-1): reduce motion, after ACCENT's 20.
+    pub const REDUCE_MOTION: c_int = 21;
 }
 
 /// TAAJ_WINDOW_CHOOSER_TITLE_MAX and _NAME_MAX.
@@ -763,6 +765,10 @@ pub unsafe extern "C" fn taaj_window_event(window: *mut CWindow, event: *mut Win
                 Event::Accent(rgb) => {
                     u.rgb = rgb;
                     kind::ACCENT
+                }
+                Event::ReduceMotion(on) => {
+                    u.on = on as c_int;
+                    kind::REDUCE_MOTION
                 }
                 // The pacer has it already (taaj::window's receive);
                 // passed on for a program that counts its frames.

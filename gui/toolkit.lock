@@ -16,6 +16,7 @@ app: App::pub fn choose_open_of(&self, title: &str, kinds: &str) -> bool
 app: App::pub fn choose_save(&self, title: &str, name: &str) -> bool
 app: App::pub fn choose_save_of(&self, title: &str, name: &str, kinds: &str) -> bool
 app: App::pub fn draw(&mut self, form: &Form)
+app: App::pub fn draw_control(&mut self, form: &Form, index: usize)
 app: App::pub fn draw_with(&mut self, form: &Form, also: impl FnOnce(&mut Surface, &Theme, &mut Option<Glyphs>, &Format))
 app: App::pub fn handle(&mut self, form: &mut Form, event: &AppEvent) -> FormEvent
 app: App::pub fn next(&mut self) -> AppEvent
@@ -27,6 +28,7 @@ app: App::pub fn open_on(server: crate::Handle, title: &[u8], width: u32, height
 app: App::pub fn read(&mut self, form: &Form)
 app: App::pub fn saved(&self, kept: bool)
 app: App::pub fn say(&mut self, text: &str)
+app: App::pub fn still(&self) -> bool
 app: App::pub fn take_drops(&mut self, kinds: Option<&str>) -> bool
 app: AppEvent.Chosen { status: gui::chooser::Status, name: String, file: Option<crate::files::File> }
 app: AppEvent.Close
@@ -154,8 +156,12 @@ widgets: ComboBox::pub fn spoken(&self) -> String
 widgets: ComboBox::pub fn wheel(&mut self, clicks: i32) -> ControlOutcome
 widgets: Control.Check(CheckBox)
 widgets: Control.Combo(ComboBox)
+widgets: Control.Progress(ProgressBar)
 widgets: Control.Radio(RadioGroup)
 widgets: Control.Scroll(ScrollArea)
+widgets: Control.Slider(Slider)
+widgets: Control.Spin(SpinBox)
+widgets: Control.Split(SplitPane)
 widgets: Control.Tabs(Tabs)
 widgets: Control.Text(TextArea)
 widgets: Control::pub fn rect(&self) -> Rect
@@ -187,6 +193,7 @@ widgets: Form::pub fn add_before(&mut self, control: Control, widget: usize) -> 
 widgets: Form::pub fn control(&self, index: usize) -> Option<&Control>
 widgets: Form::pub fn control_mut(&mut self, index: usize) -> Option<&mut Control>
 widgets: Form::pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: Form::pub fn draw_control(&self, index: usize, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format) -> Option<Rect>
 widgets: Form::pub fn draw_popup(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format, at: Option<(i32, i32)>)
 widgets: Form::pub fn end_list(&self) -> bool
 widgets: Form::pub fn escape(&mut self) -> FormEvent
@@ -284,6 +291,18 @@ widgets: Node.pub parent: bool
 widgets: OpenList.pub anchor: Rect
 widgets: OpenList.pub control: usize
 widgets: OpenList.pub rect: Rect
+widgets: ProgressBar.pub rect: Rect
+widgets: ProgressBar::pub fn animating(&self) -> bool
+widgets: ProgressBar::pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: ProgressBar::pub fn frame(&mut self) -> bool
+widgets: ProgressBar::pub fn is_busy(&self) -> bool
+widgets: ProgressBar::pub fn new(rect: Rect) -> ProgressBar
+widgets: ProgressBar::pub fn permille(&self) -> u32
+widgets: ProgressBar::pub fn set(&mut self, done: u32, total: u32)
+widgets: ProgressBar::pub fn set_busy(&mut self, busy: bool)
+widgets: ProgressBar::pub fn set_still(&mut self, still: bool)
+widgets: ProgressBar::pub fn spoken(&self) -> String
+widgets: ProgressBar::pub fn value(&self) -> (u32, u32)
 widgets: RadioGroup.pub rect: Rect
 widgets: RadioGroup::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
 widgets: RadioGroup::pub fn is_vertical(&self) -> bool
@@ -305,8 +324,47 @@ widgets: ScrollArea::pub fn scroll(&self) -> u32
 widgets: ScrollArea::pub fn scroll_to(&mut self, y: u32) -> bool
 widgets: ScrollArea::pub fn set_rect(&mut self, rect: Rect)
 widgets: ScrollArea::pub fn spoken(&self) -> String
+widgets: Secret::pub fn as_str(&self) -> &str
+widgets: Secret::pub fn is_empty(&self) -> bool
+widgets: Secret::pub fn len(&self) -> usize
 widgets: Size.Fill(u32)
 widgets: Size.Fixed(u32)
+widgets: Slider.pub rect: Rect
+widgets: Slider::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: Slider::pub fn is_vertical(&self) -> bool
+widgets: Slider::pub fn key(&mut self, key: Key) -> ControlOutcome
+widgets: Slider::pub fn new(rect: Rect, min: i32, max: i32, step: i32, vertical: bool) -> Slider
+widgets: Slider::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome
+widgets: Slider::pub fn range(&self) -> (i32, i32, i32)
+widgets: Slider::pub fn set_value(&mut self, value: i32)
+widgets: Slider::pub fn spoken(&self) -> String
+widgets: Slider::pub fn value(&self) -> i32
+widgets: SpinBox.pub rect: Rect
+widgets: SpinBox::pub fn button_rects(&self) -> (Rect, Rect)
+widgets: SpinBox::pub fn commit(&mut self) -> ControlOutcome
+widgets: SpinBox::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: SpinBox::pub fn field_text(&self) -> String
+widgets: SpinBox::pub fn key(&mut self, key: Key, shift: bool) -> ControlOutcome
+widgets: SpinBox::pub fn new(rect: Rect, min: i32, max: i32, step: i32) -> SpinBox
+widgets: SpinBox::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome
+widgets: SpinBox::pub fn range(&self) -> (i32, i32, i32)
+widgets: SpinBox::pub fn set_rect(&mut self, rect: Rect)
+widgets: SpinBox::pub fn set_value(&mut self, value: i32)
+widgets: SpinBox::pub fn spoken(&self) -> String
+widgets: SpinBox::pub fn value(&self) -> i32
+widgets: SplitPane.pub rect: Rect
+widgets: SplitPane::pub fn divider(&self) -> Rect
+widgets: SplitPane::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: SplitPane::pub fn first(&self) -> Rect
+widgets: SplitPane::pub fn is_side_by_side(&self) -> bool
+widgets: SplitPane::pub fn key(&mut self, key: Key, shift: bool) -> ControlOutcome
+widgets: SplitPane::pub fn new(rect: Rect, side_by_side: bool, at: u32, least: u32) -> SplitPane
+widgets: SplitPane::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome
+widgets: SplitPane::pub fn position(&self) -> u32
+widgets: SplitPane::pub fn second(&self) -> Rect
+widgets: SplitPane::pub fn set_position(&mut self, at: u32) -> bool
+widgets: SplitPane::pub fn set_rect(&mut self, rect: Rect)
+widgets: SplitPane::pub fn spoken(&self) -> String
 widgets: Tabs.pub rect: Rect
 widgets: Tabs::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
 widgets: Tabs::pub fn height() -> u32
@@ -338,16 +396,23 @@ widgets: TextArea::pub fn text(&self) -> String
 widgets: TextArea::pub fn wheel(&mut self, clicks: i32) -> ControlOutcome
 widgets: TextField.pub max: usize
 widgets: TextField.pub rect: Rect
+widgets: TextField::pub fn clear(&mut self)
 widgets: TextField::pub fn click(&mut self, x: i32)
 widgets: TextField::pub fn cursor(&self) -> usize
 widgets: TextField::pub fn delete_selection(&mut self) -> bool
 widgets: TextField::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
 widgets: TextField::pub fn insert(&mut self, text: &str) -> bool
+widgets: TextField::pub fn is_password(&self) -> bool
+widgets: TextField::pub fn is_shown(&self) -> bool
 widgets: TextField::pub fn key(&mut self, key: Key, shift: bool) -> FieldOutcome
 widgets: TextField::pub fn new(rect: Rect, max: usize) -> TextField
+widgets: TextField::pub fn secret(&self) -> Secret
 widgets: TextField::pub fn selected_text(&self) -> Option<String>
 widgets: TextField::pub fn selection(&self) -> Option<(usize, usize)>
+widgets: TextField::pub fn set_password(&mut self, on: bool)
+widgets: TextField::pub fn set_shown(&mut self, shown: bool)
 widgets: TextField::pub fn set_text(&mut self, text: &str)
+widgets: TextField::pub fn spoken(&self) -> String
 widgets: TextField::pub fn text(&self) -> String
 widgets: Tip.pub anchor: Rect
 widgets: Tip.pub index: usize
@@ -378,6 +443,8 @@ widgets: Widget::pub fn rect(&self) -> Rect
 widgets: pub const CELL_WIDTH: u32
 widgets: pub const COMBO_ROWS: usize
 widgets: pub const CONTROL_BASE: usize
+widgets: pub const DIVIDER: u32
+widgets: pub const FRAME_MS: u64
 widgets: pub const INSIDE_BASE: usize
 widgets: pub const SCROLL_BAR: u32
 widgets: pub const TEXT_AREA_MAX: usize
@@ -407,8 +474,13 @@ widgets: pub struct List
 widgets: pub struct Menu
 widgets: pub struct MenuBar
 widgets: pub struct Node
+widgets: pub struct ProgressBar
 widgets: pub struct RadioGroup
 widgets: pub struct ScrollArea
+widgets: pub struct Secret
+widgets: pub struct Slider
+widgets: pub struct SpinBox
+widgets: pub struct SplitPane
 widgets: pub struct Tabs
 widgets: pub struct TextArea
 widgets: pub struct TextField

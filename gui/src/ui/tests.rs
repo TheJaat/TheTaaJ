@@ -2459,3 +2459,341 @@ fn an_open_menu_keeps_the_window_s_wheel_and_goes_with_its_window() {
     assert_eq!(unsafe { taaj_ui_dialog_add_button(dialog, c"e".as_ptr()) }, Error::Range.code());
     assert_eq!(with(|state| Ok::<_, Error>(state.labels.len())).unwrap(), kept);
 }
+
+#[test]
+fn a_password_entry_shows_dots_and_tells_no_one() {
+    let t = start();
+    let w = window(t.app, 200, 120);
+    let column = taaj_ui_box_new(t.app, 1, 4, 4);
+    let secret = taaj_ui_entry_new(t.app, 16);
+    let plain = taaj_ui_entry_new(t.app, 16);
+    assert_eq!(taaj_ui_box_add(column, secret, 0), 0);
+    assert_eq!(taaj_ui_box_add(column, plain, 0), 0);
+    assert_eq!(taaj_ui_window_set_child(w, column), 0);
+    assert_eq!(taaj_ui_entry_set_password(secret, 1), 0);
+    assert_eq!(taaj_ui_entry_set_password(column, 1), Error::Kind.code());
+    assert_eq!(spoken(secret), "password field, empty");
+    assert_eq!(taaj_ui_widget_grab_focus(secret), 0);
+    typed(w, "s3cr");
+    settle(t.app);
+    assert_eq!(entry_text(secret), "s3cr", "the program reads it");
+    assert_eq!(spoken(secret), "password field, 4 characters");
+    // Drawn as four dots - squares in the text's colour - and, shown, as
+    // the plain entry draws the same text.
+    let theme = Theme::new(Format::XRGB8888);
+    let (sx, sy, sw, sh) = rect(secret);
+    let text_pixels = |w: *mut c_void| (0..sh).flat_map(|dy| (1..sw - 1).map(move |dx| (dx, dy))).filter(|&(dx, dy)| pixel(w, sx as u32 + dx, sy as u32 + dy) == theme.text).count();
+    let dot = (crate::toolkit::text_height() / 3).clamp(3, CELL_WIDTH.saturating_sub(2).max(3));
+    assert_eq!(taaj_ui_widget_grab_focus(plain), 0);
+    settle(t.app);
+    assert_eq!(text_pixels(w) as u32, 4 * dot * dot, "four dots, nothing of the letters");
+    assert_eq!(unsafe { taaj_ui_entry_set_text(plain, c"s3cr".as_ptr()) }, 0);
+    assert_eq!(taaj_ui_entry_show_password(secret, 1), 0);
+    assert_eq!(taaj_ui_entry_show_password(column, 1), Error::Kind.code());
+    settle(t.app);
+    let (px, py, _, _) = rect(plain);
+    // The text's pixels, where they are in each (the focus's ring and
+    // cursor are another colour).
+    let letters = |x0: i32, y0: i32| (0..sh).flat_map(|dy| (1..sw - 1).map(move |dx| (dx, dy))).filter(|&(dx, dy)| pixel(w, x0 as u32 + dx, y0 as u32 + dy) == theme.text).collect::<Vec<(u32, u32)>>();
+    assert!(!letters(px, py).is_empty());
+    assert_eq!(letters(sx, sy), letters(px, py), "shown: the text, as a plain entry's");
+    assert_eq!(spoken(secret), "password field, 4 characters", "shown, still not said");
+    assert_eq!(taaj_ui_entry_show_password(secret, 0), 0);
+    // Selected all and copied: with the password off, the text is
+    // offered (the selection is there); on, nothing.
+    assert_eq!(taaj_ui_widget_grab_focus(secret), 0);
+    assert_eq!(taaj_ui_entry_set_password(secret, 0), 0);
+    typed(w, "\x01");
+    push(w, RawEvent::Copy);
+    settle(t.app);
+    assert_eq!(offers(), vec![String::from("s3cr")], "a plain entry's selection is copied");
+    with(|state| {
+        state.backend.offers.clear();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(taaj_ui_entry_set_password(secret, 1), 0);
+    typed(w, "\x01");
+    push(w, RawEvent::Copy);
+    push(w, RawEvent::Cut);
+    settle(t.app);
+    assert!(offers().is_empty(), "a password is never copied");
+    assert_eq!(entry_text(secret), "s3cr", "nor cut");
+    // Plain again: said as it is.
+    assert_eq!(taaj_ui_entry_set_password(secret, 0), 0);
+    assert_eq!(spoken(secret), "s3cr, edit");
+}
+
+#[test]
+fn a_split_pane_lays_out_two_sides_and_moves() {
+    let t = start();
+    let w = window(t.app, 306, 100);
+    let split = taaj_ui_split_new(t.app, 1);
+    let left = unsafe { taaj_ui_button_new(t.app, c"Left".as_ptr()) };
+    let right = taaj_ui_entry_new(t.app, 8);
+    assert_eq!(taaj_ui_split_add(split, left), 0);
+    assert_eq!(taaj_ui_split_add(split, right), 0);
+    let third = taaj_ui_entry_new(t.app, 8);
+    assert_eq!(taaj_ui_split_add(split, third), Error::Range.code());
+    assert_eq!(taaj_ui_split_add(left, third), Error::Kind.code());
+    assert_eq!(taaj_ui_window_set_child(w, split), 0);
+    let mut seen: Seen = Vec::new();
+    taaj_ui_signal_connect(split, Signal::Changed as c_int, Some(record), &mut seen as *mut Seen as *mut c_void);
+    settle(t.app);
+    // In the middle: 150 each side of a 6-pixel divider.
+    assert_eq!(taaj_ui_split_get_position(split), 150);
+    assert_eq!(rect(left), (0, 0, 150, 100));
+    assert_eq!(rect(right), (156, 0, 150, 100));
+    assert_eq!(taaj_ui_widget_has_focus(left), 1, "the first side's widget takes the first focus");
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(split), 1, "then the divider");
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(right), 1, "then the second side");
+    assert_eq!(taaj_ui_widget_grab_focus(left), 0);
+    settle(t.app);
+    assert_eq!(pixel(w, 150, 2), Theme::new(Format::XRGB8888).button_edge);
+    assert_eq!(spoken(split), "left and right, split, 50 percent");
+    // The focus on the divider: it is lit, the arrows move it.
+    assert_eq!(taaj_ui_widget_grab_focus(split), 0);
+    settle(t.app);
+    assert_eq!(pixel(w, 150, 2), Theme::new(Format::XRGB8888).focus, "the divider lit");
+    typed(w, "\x1b[C");
+    settle(t.app);
+    assert_eq!(taaj_ui_split_get_position(split), 158);
+    assert_eq!(rect(right), (164, 0, 142, 100));
+    typed(w, "\x1b[F");
+    settle(t.app);
+    assert_eq!(taaj_ui_split_get_position(split), 306 - 6 - 16, "the right side keeps 16");
+    // Dragged: pressed 2 pixels into the divider, moved, let go.
+    push(w, RawEvent::Pointer { x: 286, y: 50, buttons: 1 });
+    push(w, RawEvent::Pointer { x: 102, y: 50, buttons: 1 });
+    push(w, RawEvent::Pointer { x: 102, y: 50, buttons: 0 });
+    settle(t.app);
+    assert_eq!(taaj_ui_split_get_position(split), 100);
+    assert_eq!(rect(left), (0, 0, 100, 100));
+    assert_eq!(seen.len(), 3, "each move said once");
+    assert!(seen.iter().all(|e| e.0 == Signal::Changed as i32));
+    // A press on a side: its widget, not the divider.
+    click(w, 200, 50);
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(right), 1);
+    // The program's own place: kept in the room (and wanted for a larger
+    // one), nothing sent.
+    assert_eq!(taaj_ui_split_set_position(split, 1000), 0);
+    assert_eq!(taaj_ui_split_set_position(split, -1), Error::Range.code());
+    settle(t.app);
+    assert_eq!(taaj_ui_split_get_position(split), 284);
+    assert_eq!(seen.len(), 3);
+    // The user's move wins over the place asked (kept for a larger room).
+    assert_eq!(taaj_ui_widget_grab_focus(split), 0);
+    typed(w, "\x1b[D");
+    settle(t.app);
+    assert_eq!(taaj_ui_split_get_position(split), 276, "moved, and not put back by the next layout");
+    assert_eq!(seen.len(), 4);
+    // A side destroyed: the other stays where it was.
+    taaj_ui_widget_destroy(left);
+    settle(t.app);
+    assert_eq!(rect(right), (282, 0, 24, 100));
+    // In high contrast: the divider in its edge colour.
+    let hc = Theme::high_contrast(Format::XRGB8888);
+    with(|state| {
+        state.window_mut(Handle(w as u64))?.theme = hc;
+        state.window_mut(Handle(w as u64))?.dirty = true;
+        Ok(())
+    })
+    .unwrap();
+    settle(t.app);
+    assert_eq!(pixel(w, 277, 2), hc.focus, "focused: the accent's shade");
+    assert_eq!(taaj_ui_widget_grab_focus(right), 0);
+    settle(t.app);
+    assert_eq!(pixel(w, 277, 2), hc.button_edge);
+    // One over the other.
+    let w2 = window(t.app, 100, 206);
+    let over = taaj_ui_split_new(t.app, 0);
+    let top = unsafe { taaj_ui_label_new(t.app, c"top".as_ptr()) };
+    assert_eq!(taaj_ui_split_add(over, top), 0);
+    assert_eq!(taaj_ui_split_set_position(over, 40), 0);
+    assert_eq!(taaj_ui_window_set_child(w2, over), 0);
+    settle(t.app);
+    assert_eq!(rect(top), (0, 0, 100, 40));
+    assert_eq!(spoken(over), "top and bottom, split, 20 percent", "40 of 200");
+    // A place the first layout cannot hold is kept for a larger one.
+    let w3 = window(t.app, 100, 50);
+    let wide = taaj_ui_split_new(t.app, 1);
+    assert_eq!(taaj_ui_split_get_position(wide), -1, "the middle, not known yet");
+    assert_eq!(taaj_ui_split_set_position(wide, 150), 0);
+    assert_eq!(taaj_ui_window_set_child(w3, wide), 0);
+    settle(t.app);
+    assert_eq!(taaj_ui_split_get_position(wide), 100 - 6 - 16, "as far as the room goes");
+    with(|state| {
+        let handle = Handle(wide as u64);
+        state.layout(handle, Rect::new(0, 0, 300, 50));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(taaj_ui_split_get_position(wide), 150, "placed once the room held it");
+    with(|state| match &state.object(Handle(wide as u64))?.kind {
+        Kind::Split(data) => {
+            assert_eq!(data.wanted, None);
+            assert_eq!(data.pane.position(), 150);
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_progress_bar_fills_and_its_busy_band_stands_still_when_asked() {
+    let t = start();
+    let w = window(t.app, 220, 60);
+    let bar = taaj_ui_progress_new(t.app);
+    assert_eq!(taaj_ui_window_set_child(w, bar), 0);
+    settle(t.app);
+    assert_eq!(taaj_ui_progress_get(bar), 0);
+    assert_eq!(spoken(bar), "progress bar, 0 %");
+    assert_eq!(taaj_ui_progress_set(bar, 1, 4), 0);
+    settle(t.app);
+    assert_eq!(taaj_ui_progress_get(bar), 250);
+    assert_eq!(spoken(bar), "progress bar, 25 %");
+    let theme = Theme::new(Format::XRGB8888);
+    let (_, _, width, _) = rect(bar);
+    assert_eq!(pixel(w, 2, 2), theme.focus, "the part done, in the accent's shade");
+    assert_eq!(pixel(w, width - 3, 2), theme.panel, "the rest");
+    assert_eq!(taaj_ui_widget_grab_focus(bar), Error::Kind.code(), "never focused");
+    // Busy: each pulse moves the band.
+    assert_eq!(taaj_ui_progress_set_busy(bar, 1), 0);
+    assert_eq!(taaj_ui_progress_get(bar), -1);
+    assert_eq!(spoken(bar), "progress bar, busy");
+    settle(t.app);
+    let mut seen = Vec::new();
+    for _ in 0..30 {
+        assert_eq!(taaj_ui_progress_pulse(bar), 1);
+        settle(t.app);
+        seen.push((1..width - 1).find(|&x| pixel(w, x, 2) == theme.focus));
+    }
+    assert!(seen.windows(2).any(|pair| pair[0] != pair[1]), "it moved: {seen:?}");
+    // Reduce motion: still, striped; pulses move nothing.
+    push(w, RawEvent::ReduceMotion(true));
+    settle(t.app);
+    assert_eq!(taaj_ui_progress_pulse(bar), 0);
+    settle(t.app);
+    assert_eq!(pixel(w, 1, 2), theme.focus, "the first stripe");
+    assert_eq!(pixel(w, 9, 2), theme.panel, "a gap");
+    push(w, RawEvent::ReduceMotion(false));
+    settle(t.app);
+    assert_eq!(taaj_ui_progress_pulse(bar), 1, "moving again");
+    // High contrast: still too.
+    push(w, RawEvent::Contrast(true));
+    settle(t.app);
+    assert_eq!(taaj_ui_progress_pulse(bar), 0);
+    let hc = Theme::high_contrast(Format::XRGB8888);
+    assert_eq!(pixel(w, 1, 2), hc.focus);
+    // An amount ends busy.
+    assert_eq!(taaj_ui_progress_set(bar, 3, 3), 0);
+    assert_eq!(taaj_ui_progress_get(bar), 1000);
+    assert_eq!(taaj_ui_progress_pulse(bar), 0);
+    assert_eq!(taaj_ui_progress_set(w, 1, 2), Error::Kind.code());
+}
+
+#[test]
+fn a_slider_and_a_spin_box_take_keys_the_pointer_and_the_wheel() {
+    let t = start();
+    let w = window(t.app, 240, 120);
+    let column = taaj_ui_box_new(t.app, 1, 4, 4);
+    let slider = taaj_ui_slider_new(t.app, 0, 100, 5, 0);
+    let spin = taaj_ui_spin_new(t.app, -10, 99, 3);
+    let after = taaj_ui_entry_new(t.app, 4);
+    for widget in [slider, spin, after] {
+        assert_eq!(taaj_ui_box_add(column, widget, 0), 0);
+    }
+    assert_eq!(taaj_ui_window_set_child(w, column), 0);
+    let mut seen: Seen = Vec::new();
+    for widget in [slider, spin] {
+        taaj_ui_signal_connect(widget, Signal::Changed as c_int, Some(record), &mut seen as *mut Seen as *mut c_void);
+    }
+    settle(t.app);
+    let get = |widget: *mut c_void, spin: bool| {
+        let mut value = -999;
+        let answer = unsafe { if spin { taaj_ui_spin_get(widget, &mut value) } else { taaj_ui_slider_get(widget, &mut value) } };
+        assert_eq!(answer, 0);
+        value
+    };
+    assert_eq!(get(slider, false), 0);
+    assert_eq!(get(spin, true), 0, "0 is in the range");
+    assert_eq!(unsafe { taaj_ui_slider_get(slider, null_mut()) }, Error::Invalid.code());
+    assert_eq!(unsafe { taaj_ui_spin_get(slider, &mut 0) }, Error::Kind.code());
+    // The slider has the first focus: Right, Page Up, End.
+    assert_eq!(taaj_ui_widget_has_focus(slider), 1);
+    assert_eq!(spoken(slider), "0, slider, 0 to 100");
+    typed(w, "\x1b[C\x1b[5~");
+    settle(t.app);
+    assert_eq!(get(slider, false), 15);
+    assert_eq!(seen.len(), 2);
+    let theme = Theme::new(Format::XRGB8888);
+    let (sx, sy, sw, sh) = rect(slider);
+    assert_eq!(pixel(w, (sx + 2) as u32, (sy + sh as i32 / 2) as u32), theme.focus, "the part up to the knob");
+    assert_eq!(pixel(w, (sx + sw as i32 - 3) as u32, (sy + sh as i32 / 2) as u32), theme.button_edge, "the rest of the track");
+    // A press at the end: the most.
+    click(w, sx + sw as i32 - 1, sy + sh as i32 / 2);
+    settle(t.app);
+    assert_eq!(get(slider, false), 100);
+    // The wheel over it: a step less.
+    push(w, RawEvent::Wheel { x: sx + 10, y: sy + 5, clicks: -1 });
+    settle(t.app);
+    assert_eq!(get(slider, false), 95);
+    assert_eq!(taaj_ui_slider_set(slider, 43), 0);
+    assert_eq!(get(slider, false), 45, "on a step");
+    let changes = seen.len();
+    // The spin box: Tab, typed, Tab away takes it.
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(spin), 1);
+    assert_eq!(spoken(spin), "0, spin box, -10 to 99");
+    typed(w, "\x7f42x\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(after), 1);
+    assert_eq!(get(spin, true), 42, "taken as the focus left");
+    assert_eq!(seen.len(), changes + 1);
+    // Left by the program's grab_focus: taken too, CHANGED.
+    assert_eq!(taaj_ui_widget_grab_focus(spin), 0);
+    settle(t.app);
+    typed(w, "\x7f\x7f7");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_grab_focus(after), 0);
+    settle(t.app);
+    assert_eq!(get(spin, true), 7);
+    assert_eq!(seen.len(), changes + 2);
+    let changes = seen.len() - 1;
+    // The cursor stays where the keys put it across a layout: a digit
+    // typed after Home goes first.
+    assert_eq!(taaj_ui_widget_grab_focus(spin), 0);
+    typed(w, "\x1b[H");
+    settle(t.app);
+    typed(w, "4\r");
+    settle(t.app);
+    assert_eq!(get(spin, true), 47);
+    let changes = changes + 1;
+    assert_eq!(taaj_ui_spin_set(spin, 42), 0);
+    // Its up button, a press; the wheel.
+    let (px, py, pw, _) = rect(spin);
+    click(w, px + pw as i32 - 4, py + 3);
+    settle(t.app);
+    assert_eq!(get(spin, true), 45);
+    push(w, RawEvent::Wheel { x: px + 4, y: py + 4, clicks: 1 });
+    settle(t.app);
+    assert_eq!(get(spin, true), 48);
+    assert_eq!(taaj_ui_spin_set(spin, 1000), 0);
+    assert_eq!(get(spin, true), 99);
+    assert_eq!(seen.len(), changes + 3, "the program's own set sends nothing");
+    // Vertical: up is more.
+    let w2 = window(t.app, 40, 140);
+    let upright = taaj_ui_slider_new(t.app, 0, 10, 1, 1);
+    assert_eq!(taaj_ui_window_set_child(w2, upright), 0);
+    settle(t.app);
+    typed(w2, "\x1b[A");
+    settle(t.app);
+    assert_eq!(get(upright, false), 1);
+}
