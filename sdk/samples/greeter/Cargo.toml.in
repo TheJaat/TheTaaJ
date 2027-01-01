@@ -1,0 +1,29 @@
+[package]
+name = "greeter"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A workspace of its own: no Cargo workspace above the project takes it in.
+[workspace]
+
+[dependencies]
+# The SDK's stable interface. .taaj-sdk is a link to the SDK that runs
+# `taaj-sdk build`, made by it (git ignores it). The Rust release is the
+# SDK's too: `taaj-sdk build` asks rustup for it, no rust-toolchain.toml.
+taaj-sdk = { path = ".taaj-sdk/rust/taaj-sdk" }
+
+# As TheTaaJ's own programs: no unwinding, small, one unit, stripped.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+# The crypto under the runtime fast rather than small, as TheTaaJ builds it.
+[profile.release.package.crypto]
+opt-level = 3

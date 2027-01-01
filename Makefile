@@ -1913,6 +1913,53 @@ else
 	@echo "Clang or lld not found: no C programs (sudo apt install clang lld)"
 endif
 
+# The SDK (sdk-1, docs/design/sdk.md; the developer's guide docs/sdk.md):
+# a standalone tarball with which an app is built, packaged, signed and
+# run without this tree - build/sdk/taaj-sdk-VERSION-linux-x86_64.tar.xz.
+# sdk/make-sdk.py puts it together from what the targets below build:
+# the C sysroots (libc.a, libtaajui.a, the headers, user.ld) for x86_64
+# and AArch64, the Rust facade generated from gui/toolkit.lock and the
+# crates behind it as source, pkgtool and tfstool, and an image - the
+# ISO and a disk made as the boot tests' are (no users: the desktop
+# comes up with a terminal), its programs signed by this tree's key,
+# whose private half never goes in. The toolkit's lock is checked
+# against the sources first (toolkit_api). The host tools are built
+# again with the remap wrapper as RUSTC_WRAPPER (not RUSTFLAGS, which
+# would replace the top .cargo/config.toml's -L for the host crypto C):
+# the tree's path would otherwise be in their panic strings, and
+# make-sdk.py refuses any file holding it.
+#   make sdk        the tarball, and its size
+#   make sdk-test   unpacked and used where the tree cannot be read; two
+#                   boots - run it under the test lock (sdk/sdk-test.sh)
+SDK_VERSION      = $(shell cat sdk/VERSION)
+SDK_DIR          = $(BUILD_DIR)/sdk
+SDK_TARBALL      = $(SDK_DIR)/taaj-sdk-$(SDK_VERSION)-linux-x86_64.tar.xz
+SDK_DISK         = $(SDK_DIR)/disk.img
+# 64 MiB, sparse: the test disk's programs and room for apps.
+SDK_DISK_BLOCKS  = 16384
+SDK_TOOLS_TARGET = $(CURDIR)/$(SDK_DIR)/tools-target
+# Outside the tree (sdk-test.sh hides ~/projects while it runs).
+SDK_TEST_SCRATCH ?= /var/tmp/taaj-sdk-test-$(shell id -u)
+.PHONY: sdk sdk-test
+sdk: iso64 cprogs64 taajui64 cprogs-aarch64 taajui-aarch64 tfstool-rs $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a $(CRYPTO_C_DIR)/aarch64/libtaaj_audited.a $(CRYPTO_C_DIR)/host/libtaaj_audited.a
+ifneq ($(HAVE_CC),yes)
+	@echo "ERROR: the SDK needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	@echo "Building the SDK..."
+	@cd gui && cargo test --release -q --test toolkit_api > /dev/null
+	@mkdir -p $(SDK_DIR)
+	cd tools/pkgtool && RUSTC_WRAPPER=$(CURDIR)/tools/rustc-remap.sh cargo build --release -q --target-dir $(SDK_TOOLS_TARGET)
+	cd tools/tfstool-rs && RUSTC_WRAPPER=$(CURDIR)/tools/rustc-remap.sh cargo build --release -q --target-dir $(SDK_TOOLS_TARGET)
+	$(call make-test-disk-from,$(SDK_DISK),$(USER_BIN),$(C_BIN),$(SDK_DISK_BLOCKS))
+	@echo $(sort $(DISK_PROGRAMS) $(APP_PROGRAMS) $(C_PROGRAMS)) > $(SDK_DIR)/programs.txt
+	@python3 -I sdk/make-sdk.py --root $(CURDIR) --out $(SDK_DIR) --iso $(ISO64_IMG) --disk $(SDK_DISK) \
+	    --pkgtool $(SDK_TOOLS_TARGET)/release/pkgtool --tfstool $(SDK_TOOLS_TARGET)/release/tfstool --programs $(SDK_DIR)/programs.txt \
+	    --commit $$(git rev-parse --short=12 HEAD)$$(git diff --quiet --ignore-submodules=dirty HEAD || echo -dirty) \
+	    --epoch $$(git log -1 --format=%ct) --os-version $(PACKAGE_VERSION)
+
+sdk-test: sdk
+	@sdk/sdk-test.sh $(SDK_TARBALL) $(SDK_TEST_SCRATCH)
+
 # libtaajui (K275, k275-capi-1): the window toolkit for C programs -
 # gui::ui's C names (gui/src/ui, libc/include/taaj/ui.h), a static
 # library linked before libc.a:

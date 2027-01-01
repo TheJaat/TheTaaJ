@@ -1,0 +1,21 @@
+# notes: the SDK's C sample - libtaajui's demo (taajui/c/notes.c in TheTaaJ's tree).
+[app]
+name = "notes"
+version = "0.1.0"
+language = "c"
+summary = "notes: libtaajui's demo (taajui/c/notes.c)"
+# What it may ask TheTaaJ for: a window.
+uses = ["windows"]
+# The least SDK and libtaajui (taaj/ui.h) it needs.
+sdk = "@SDK@"
+taajui = "@TAAJUI@"
+
+[c]
+sources = ["src/notes.c"]
+# More flags for clang, e.g. ["-DDEBUG"].
+cflags = []
+
+[menu]
+name = "Notes (C)"
+icon = "app"
+category = "accessories"

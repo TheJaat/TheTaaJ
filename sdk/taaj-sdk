@@ -1,0 +1,845 @@
+#!/usr/bin/env python3
+"""taaj-sdk - make, build, package, sign and run TheTaaJ apps (sdk-1).
+
+The SDK's command line (docs/design/sdk.md). It runs from an unpacked
+SDK - bin/taaj-sdk - and finds everything else there; it never needs
+TheTaaJ's source tree. Python 3.11 or later, standard library only.
+
+    taaj-sdk new NAME [--c] [--dir DIR]   a new app
+    taaj-sdk build [--cpu CPU|all] [--debug]
+    taaj-sdk package [--cpu CPU]          checked, staged in target/taaj/CPU/package
+    taaj-sdk sign [--cpu CPU] [--key SEED]  the signed NAME-VERSION.pkg
+    taaj-sdk run [--headless] [--timeout S] [--net]
+    taaj-sdk key | flags CPU | doctor | version
+
+The commands but `new`, `key`, `flags`, `doctor` and `version` work on the
+project in the current directory (the one with taaj-app.toml), or in
+--project DIR.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+if sys.version_info < (3, 11):
+    sys.exit("taaj-sdk: Python 3.11 or later is needed (tomllib)")
+import tomllib
+
+SDK = Path(__file__).resolve().parent.parent
+CPUS = ("x86_64", "aarch64")
+# The Rust target per CPU: x86_64's is TheTaaJ's own hard-float spec
+# (targets/x86_64-unknown-none-hardfloat.json in the tree), AArch64's is
+# Rust's own (hard float already).
+RUST_TARGET = {"x86_64": "x86_64-unknown-none-hardfloat", "aarch64": "aarch64-unknown-none"}
+# The least clang and lld: older ones were not tried. Any clang has both
+# targets (they are not per-distribution builds).
+LEAST_CLANG = 18
+# The names of packages and programs: pkg::valid_name's (lower-case
+# letters, digits, '+', '-', '.'), narrowed to what a menu entry's
+# `program` and a shell's typed name take: letters, digits and '-', at
+# most 32 (docs/app-guide.md, "Its entry in the panel's menu").
+NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+ICON = re.compile(r"^[a-z0-9-]{1,24}$")
+CATEGORIES = ("system", "accessories", "office", "graphics", "media", "internet", "games", "development")
+
+
+class Fail(Exception):
+    """A user-facing error: printed as 'taaj-sdk: WHY', exit status 1."""
+
+
+def check_name(name, what):
+    """An app's name: the package's, the program's and what is typed in a
+    shell. Never one the shell takes for something else first - a
+    built-in, a file in / or /bin, a program the system has or may have
+    (share/reserved, written by make sdk)."""
+    if not isinstance(name, str) or not NAME.match(name):
+        raise Fail(f"{what} {name!r}: lower-case letters, digits and '-', a letter first, at most 32")
+    taken = set((SDK / "share" / "reserved").read_text().split()) if (SDK / "share" / "reserved").is_file() else set()
+    if name in taken:
+        raise Fail(f"{what} {name!r}: TheTaaJ has a command or program of that name, which the shell would start "
+                   "instead of yours - pick another")
+
+
+def say(text):
+    print(f"taaj-sdk: {text}", flush=True)
+
+
+def read_version():
+    """VERSION: one 'key value' a line."""
+    values = {}
+    for line in (SDK / "VERSION").read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            key, _, value = line.partition(" ")
+            values[key] = value.strip()
+    return values
+
+
+def major_minor(text, what):
+    found = re.fullmatch(r"(\d+)\.(\d+)", text or "")
+    if not found:
+        raise Fail(f"{what} {text!r} is not MAJOR.MINOR")
+    return int(found.group(1)), int(found.group(2))
+
+
+def run(command, **options):
+    """Runs a command, its output shown; a failure is a Fail."""
+    result = subprocess.run(command, **options)
+    if result.returncode != 0:
+        raise Fail(f"{Path(command[0]).name} failed (exit status {result.returncode})")
+    return result
+
+
+def tool(name):
+    path = SDK / "bin" / name
+    if not path.is_file():
+        raise Fail(f"{path}: missing - is this an unpacked SDK?")
+    return str(path)
+
+
+# ---------------------------------------------------------------- the project
+
+class Project:
+    """taaj-app.toml and where the build's files go."""
+
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        path = self.root / "taaj-app.toml"
+        if not path.is_file():
+            raise Fail(f"no taaj-app.toml in {self.root} (taaj-sdk new NAME makes a project)")
+        try:
+            data = tomllib.loads(path.read_text())
+        except tomllib.TOMLDecodeError as error:
+            raise Fail(f"taaj-app.toml: {error}")
+        app = data.get("app", {})
+        self.name = app.get("name", "")
+        check_name(self.name, "taaj-app.toml: name")
+        self.version = app.get("version", "")
+        if not VERSION_RE.match(self.version):
+            raise Fail(f"taaj-app.toml: version {self.version!r} is not X.Y.Z")
+        self.language = app.get("language", "rust")
+        if self.language not in ("rust", "c"):
+            raise Fail(f"taaj-app.toml: language {self.language!r}: rust or c")
+        self.summary = app.get("summary", f"{self.name}, made with the TheTaaJ SDK")
+        # pkg's valid_summary: no control characters, no spaces at either
+        # end, at most 200 bytes.
+        if (not isinstance(self.summary, str) or any(ord(c) < 32 or 127 <= ord(c) < 160 for c in self.summary)
+                or self.summary.strip() != self.summary or len(self.summary.encode()) > 200):
+            raise Fail("taaj-app.toml: summary: no control characters, no spaces at either end, at most 200 bytes")
+        self.uses = app.get("uses", [])
+        if not isinstance(self.uses, list) or not all(isinstance(name, str) for name in self.uses):
+            raise Fail("taaj-app.toml: uses is a list of names, e.g. [\"windows\"]")
+        self.std = app.get("std", False)
+        if self.std:
+            raise Fail("taaj-app.toml: std = true - Rust's std is not in this SDK yet (SDK 1.1); no_std with alloc is")
+        self.wants = {key: app[key] for key in ("sdk", "toolkit", "taajui") if key in app}
+        menu = data.get("menu", {})
+        self.menu = None
+        if menu:
+            self.menu = {
+                "name": menu.get("name", self.name),
+                "icon": menu.get("icon", "app"),
+                "category": menu.get("category", "other"),
+            }
+        self.c = data.get("c", {})
+        self.target = self.root / "target" / "taaj"
+
+    def check_versions(self, version):
+        """The SDK this project asks for, and the interface: same major, not older."""
+        checks = [("sdk", "sdk", "the SDK")]
+        checks.append(("toolkit", "toolkit", "the toolkit") if self.language == "rust" else ("taajui", "taajui", "libtaajui"))
+        for key, ours, what in checks:
+            if key not in self.wants:
+                continue
+            want = major_minor(str(self.wants[key]), f"taaj-app.toml: {key}")
+            have = major_minor(version.get(ours), f"VERSION's {ours}")
+            if want[0] != have[0] or want[1] > have[1]:
+                raise Fail(f"this project needs {what} {want[0]}.{want[1]}; this SDK has {have[0]}.{have[1]} "
+                           f"(an SDK with {what} {want[0]}.y, y >= {want[1]}, builds it)")
+
+    def out(self, cpu):
+        return self.target / cpu
+
+
+# ---------------------------------------------------------------- new
+
+def template_name(relative):
+    """A template's file as the project has it: x.in is x (so that no
+    template is taken for the SDK's own file: Cargo.toml.in), and
+    gitignore is .gitignore (no hidden files in the SDK)."""
+    name = str(relative)
+    if name.endswith(".in"):
+        name = name[:-3]
+    if relative.name == "gitignore":
+        name = str(relative.parent / ".gitignore")
+    return name
+
+
+def cmd_new(args):
+    # TODO(app-template-1): when the SDK carries share/new-app.py (make sdk
+    # copies tools/new-app.py once it exists), hand `new` over to it - its
+    # templates are the project's real ones. Until then, these minimal ones.
+    check_name(args.name, "the name")
+    where = Path(args.dir or args.name).resolve()
+    if where.exists() and any(where.iterdir()):
+        raise Fail(f"{where} is there already and not empty")
+    version = read_version()
+    kind = "c" if args.c else "rust"
+    templates = SDK / "share" / "templates" / kind
+    values = {
+        "@NAME@": args.name,
+        "@TITLE@": args.name.replace("-", " ").capitalize(),
+        "@SDK@": version["sdk"],
+        "@TOOLKIT@": version["toolkit"],
+        "@TAAJUI@": version["taajui"],
+    }
+    for source in sorted(templates.rglob("*")):
+        if source.is_dir():
+            continue
+        relative = source.relative_to(templates)
+        # A template's file named x.in is written as x (so that no template
+        # file is taken for the SDK's own: Cargo.toml.in, gitignore.in).
+        name = template_name(relative)
+        text = source.read_text()
+        for key, value in values.items():
+            text = text.replace(key, value)
+        target = where / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    say(f"{where}: a new {'C' if args.c else 'Rust'} app, {args.name}. Next: cd {where.name} && taaj-sdk run")
+
+
+# ---------------------------------------------------------------- build
+
+def link_sdk(project):
+    """PROJECT/.taaj-sdk -> this SDK: the one place a project names it
+    (Cargo.toml's path to the facade). Pointed again at every build, so a
+    project moves from one SDK to another by running the other's
+    taaj-sdk."""
+    link = project.root / ".taaj-sdk"
+    if link.is_symlink() or link.exists():
+        if link.is_symlink() and Path(os.readlink(link)) == SDK:
+            return
+        if not link.is_symlink():
+            raise Fail(f"{link} is there and is not a link: move it away")
+        link.unlink()
+    link.symlink_to(SDK, target_is_directory=True)
+
+
+def rust_flags(cpu, project, sysroot_src):
+    """user/.cargo/config.toml's rustflags for CPU, with the SDK's places,
+    and the remaps. rustc takes the LAST --remap-path-prefix that
+    matches, so the most general comes first (as tools/rustc-remap.sh)."""
+    native = SDK / "rust" / "native" / cpu
+    script = SDK / "sysroot" / cpu / "lib" / "user.ld"
+    flags = ["-C", "relocation-model=pie"]
+    if cpu == "aarch64":
+        # As user/.cargo/config.toml's [target.aarch64-unknown-none]: a
+        # static PIE (this target links a static executable otherwise),
+        # 4 KiB pages in the file, segments 64 KiB apart (K205).
+        flags += ["-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000",
+                  "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext"]
+    flags += ["-L", f"native={native}", "-C", f"link-arg=-T{script}"]
+    # No place of this machine in the program (panic messages, debug
+    # information).
+    home = Path.home()
+    flags += [f"--remap-path-prefix={home}=~",
+              f"--remap-path-prefix={os.environ.get('CARGO_HOME') or home / '.cargo'}=/cargo",
+              f"--remap-path-prefix={os.environ.get('RUSTUP_HOME') or home / '.rustup'}=/rustup"]
+    if sysroot_src:
+        flags.append(f"--remap-path-prefix={sysroot_src}=/rustc/library")
+    flags += [f"--remap-path-prefix={SDK}=/taaj-sdk", f"--remap-path-prefix={project.root}=/app"]
+    return flags
+
+
+def rust_env(version):
+    """The SDK pins Rust, not the project: RUSTUP_TOOLCHAIN for every
+    rustup-run tool. Installed here, with rust-src (build-std) and
+    AArch64's target, when rustup lacks it."""
+    pin = version["rustc"]
+    if not shutil.which("rustup"):
+        raise Fail(f"no rustup: install it (https://rustup.rs), then build again - this SDK needs Rust {pin}")
+    env = dict(os.environ)
+    env["RUSTUP_TOOLCHAIN"] = pin
+    have = subprocess.run(["rustup", "component", "list", "--installed", "--toolchain", pin], capture_output=True, text=True)
+    targets = subprocess.run(["rustup", "target", "list", "--installed", "--toolchain", pin], capture_output=True, text=True)
+    if have.returncode != 0 or "rust-src" not in have.stdout or "aarch64-unknown-none" not in targets.stdout:
+        say(f"installing Rust {pin} with rust-src and aarch64-unknown-none (rustup, once)")
+        run(["rustup", "toolchain", "install", pin, "--profile", "minimal", "--component", "rust-src",
+             "--target", "aarch64-unknown-none"])
+    found = subprocess.run(["rustc", "-V"], env=env, capture_output=True, text=True).stdout
+    if not found.startswith(f"rustc {pin} "):
+        raise Fail(f"rustc under rustup is {found.strip() or 'unknown'}, not {pin}")
+    return env
+
+
+def rust_sysroot_src(env):
+    try:
+        sysroot = subprocess.run(["rustc", "--print", "sysroot"], env=env, capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return str(Path(sysroot) / "lib" / "rustlib" / "src" / "rust" / "library")
+
+
+def build_rust(project, cpu, debug, version):
+    env = rust_env(version)
+    target = RUST_TARGET[cpu]
+    # The pinned stable release builds core and alloc from rust-src
+    # (build-std), as the tree's USER_CARGO does.
+    env["RUSTC_BOOTSTRAP"] = "1"
+    env.pop("RUSTFLAGS", None)
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(rust_flags(cpu, project, rust_sysroot_src(env)))
+    # compiler_builtins' build-script output (share/cargo-config.toml):
+    # without it cargo builds the script for the host, with the host's cc.
+    command = ["cargo", "--config", str(SDK / "share" / "cargo-config.toml"), "build", "--bin", project.name,
+               "-Zbuild-std=core,alloc", "-Zbuild-std-features=compiler-builtins-mem"]
+    if not debug:
+        command.append("--release")
+    if cpu == "x86_64":
+        command += ["--target", str(SDK / "rust" / "targets" / f"{target}.json"), "-Zjson-target-spec"]
+    else:
+        command += ["--target", target]
+    say(f"building {project.name} for {cpu} (Rust)")
+    run(command, cwd=project.root, env=env)
+    built = project.root / "target" / target / ("debug" if debug else "release") / project.name
+    if not built.is_file():
+        raise Fail(f"cargo made no {built}")
+    return built
+
+
+def find_tool(names, what, hint):
+    for name in names:
+        path = shutil.which(name)
+        if path:
+            return path
+    raise Fail(f"no {what} ({' or '.join(names)}): {hint}")
+
+
+def clang_version(clang):
+    text = subprocess.run([clang, "--version"], capture_output=True, text=True).stdout
+    found = re.search(r"clang version (\d+)", text)
+    return int(found.group(1)) if found else 0
+
+
+def c_tools():
+    names = [os.environ["CC"]] if os.environ.get("CC") else ["clang"] + [f"clang-{n}" for n in range(30, LEAST_CLANG - 1, -1)]
+    clang = find_tool(names, "clang", "sudo apt install clang lld (clang 18 or later)")
+    if clang_version(clang) < LEAST_CLANG:
+        raise Fail(f"{clang} is older than clang {LEAST_CLANG}")
+    lds = [os.environ["LD"]] if os.environ.get("LD") else ["ld.lld"] + [f"ld.lld-{n}" for n in range(30, LEAST_CLANG - 1, -1)]
+    lld = find_tool(lds, "ld.lld", "sudo apt install lld")
+    return clang, lld
+
+
+def c_flags(cpu):
+    """The Makefile's TAAJ_CFLAGS / TAAJ_A64_CFLAGS, less -Werror (an app's
+    warnings are its own)."""
+    include = SDK / "sysroot" / cpu / "include"
+    flags = [f"--target={cpu}-unknown-none-elf", "-std=c11", "-O2", "-Wall", "-Wextra", "-ffreestanding", "-fno-ident",
+             "-fstack-protector-strong", "-Xclang", "-fstack-clash-protection", "-fPIE"]
+    if cpu == "x86_64":
+        flags.append("-mno-red-zone")
+    flags += ["-nostdlibinc", "-isystem", str(include)]
+    return flags
+
+
+def ld_flags(cpu):
+    """TAAJ_LDFLAGS / TAAJ_A64_LDFLAGS: static, position-independent with
+    no dynamic linker, the programs' linker script."""
+    script = SDK / "sysroot" / cpu / "lib" / "user.ld"
+    flags = ["-static", "-nostdlib", "--gc-sections", "-s", "-T", str(script), "-pie", "--no-dynamic-linker", "-z", "text"]
+    if cpu == "aarch64":
+        flags += ["-z", "max-page-size=4096", "--defsym=TAAJ_SEGMENT_SPACING=0x10000"]
+    return flags
+
+
+def c_libs(cpu):
+    lib = SDK / "sysroot" / cpu / "lib"
+    return [str(lib / "libtaajui.a"), str(lib / "libc.a")]
+
+
+def build_c(project, cpu, debug):
+    clang, lld = c_tools()
+    sources = project.c.get("sources", ["src/main.c"])
+    extra = project.c.get("cflags", [])
+    if not isinstance(sources, list) or not sources or not isinstance(extra, list):
+        raise Fail("taaj-app.toml: [c] sources (a list of .c files) and cflags (a list)")
+    objects_dir = project.out(cpu) / "obj"
+    objects_dir.mkdir(parents=True, exist_ok=True)
+    flags = c_flags(cpu) + [f"-ffile-prefix-map={project.root}=/app", f"-ffile-prefix-map={SDK}=/taaj-sdk"]
+    if debug:
+        flags = [flag for flag in flags if flag != "-O2"] + ["-O0", "-g"]
+    objects = []
+    say(f"building {project.name} for {cpu} (C, {Path(clang).name})")
+    for source in sources:
+        path = project.root / source
+        if not path.is_file():
+            raise Fail(f"taaj-app.toml: no source {source}")
+        digest = hashlib.sha256(source.encode()).hexdigest()[:8]
+        obj = objects_dir / f"{path.stem}-{digest}.o"
+        run([clang] + flags + extra + ["-c", str(path), "-o", str(obj)], cwd=project.root)
+        objects.append(str(obj))
+    built = project.out(cpu) / "link" / project.name
+    built.parent.mkdir(parents=True, exist_ok=True)
+    link = ld_flags(cpu)
+    if debug:
+        link = [flag for flag in link if flag != "-s"]
+    run([lld] + link + objects + c_libs(cpu) + ["-o", str(built)], cwd=project.root)
+    return built
+
+
+def cpus_of(value):
+    if value == "all":
+        return list(CPUS)
+    if value not in CPUS:
+        raise Fail(f"--cpu {value}: x86_64, aarch64 or all")
+    return [value]
+
+
+def build(project, cpu, debug=False):
+    version = read_version()
+    project.check_versions(version)
+    link_sdk(project)
+    built = build_rust(project, cpu, debug, version) if project.language == "rust" else build_c(project, cpu, debug)
+    out = project.out(cpu)
+    out.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(built, out / project.name)
+    os.chmod(out / project.name, 0o755)
+    size = (out / project.name).stat().st_size
+    say(f"{out / project.name}: {size} bytes")
+    return out / project.name
+
+
+def cmd_build(args):
+    project = Project(args.project)
+    for cpu in cpus_of(args.cpu):
+        build(project, cpu, args.debug)
+
+
+# ---------------------------------------------------------------- package, sign
+
+def grants():
+    """share/grants: what a package's manifest may ask for -
+    pkg::packaged::ALLOWED - and `max N`, pkg's USES_MAX; read from the
+    OS's source by make sdk."""
+    names, most = [], 0
+    for line in (SDK / "share" / "grants").read_text().splitlines():
+        words = line.split()
+        if not words or line.startswith("#"):
+            continue
+        if words[0] == "max":
+            most = int(words[1])
+        else:
+            names.append(words[0])
+    return names, most
+
+
+def manifest_text(project):
+    allowed, most = grants()
+    if len(project.uses) > most:
+        raise Fail(f"taaj-app.toml: uses names {len(project.uses)}; a manifest takes at most {most}")
+    seen = set()
+    lines = [f"# {project.name} {project.version}: written by taaj-sdk from taaj-app.toml"]
+    for name in project.uses:
+        if name in seen:
+            raise Fail(f"taaj-app.toml: uses names {name!r} twice")
+        seen.add(name)
+        if name not in allowed:
+            raise Fail(f"taaj-app.toml: uses {name!r} - a package's program may ask only for {', '.join(allowed)} "
+                       "(nothing that administers; TheTaaJ checks this again at every start)")
+        lines.append(f"uses {name}")
+    return "\n".join(lines) + "\n"
+
+
+def entry_text(project):
+    menu = project.menu
+    title = menu["name"]
+    if not isinstance(title, str) or not (0 < len(title) <= 32) or not all(32 <= ord(c) < 127 for c in title):
+        raise Fail("taaj-app.toml: [menu] name: printable ASCII, 1 to 32 characters")
+    if not ICON.match(menu["icon"]):
+        raise Fail("taaj-app.toml: [menu] icon: lower-case letters, digits and '-', at most 24 (e.g. app)")
+    category = menu["category"]
+    if category not in CATEGORIES + ("other",):
+        raise Fail(f"taaj-app.toml: [menu] category: one of {', '.join(CATEGORIES)} or other")
+    return f"# {project.name}: its entry in the panel's menu (taaj-sdk)\nname {title}\nprogram {project.name}\nicon {menu['icon']}\ncategory {category}\n"
+
+
+def stage(project, cpu):
+    """The package's files, checked, in target/taaj/CPU/package/."""
+    program = project.out(cpu) / project.name
+    if not program.is_file():
+        build(project, cpu)
+    staged = project.out(cpu) / "package"
+    if staged.exists():
+        shutil.rmtree(staged)
+    (staged / "bin").mkdir(parents=True)
+    shutil.copyfile(program, staged / "bin" / project.name)
+    (staged / "manifest").write_text(manifest_text(project))
+    if project.menu:
+        (staged / "apps").mkdir()
+        (staged / "apps" / f"{project.name}.entry").write_text(entry_text(project))
+    (staged / "package.json").write_text(json.dumps({"name": project.name, "version": project.version, "cpu": cpu,
+                                                     "summary": project.summary}, indent=1) + "\n")
+    say(f"{staged}: bin/{project.name}, manifest ({', '.join(project.uses) or 'no names'})"
+        + (f", apps/{project.name}.entry" if project.menu else ""))
+    return staged
+
+
+def cmd_package(args):
+    project = Project(args.project)
+    for cpu in cpus_of(args.cpu):
+        stage(project, cpu)
+
+
+def key_dir():
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "taaj-sdk" / "keys"
+
+
+def developer_key(path=None):
+    """The developer key: SEED and PUB. The default one is made on first
+    use, in the user's config directory (0700), never in a project or the
+    SDK. pkgtool writes the seed 0600 and never over another."""
+    if path:
+        seed = Path(path).resolve()
+        if seed.suffix != ".seed" or not seed.is_file():
+            raise Fail(f"--key {path}: a NAME.seed file (pkgtool key NAME makes one)")
+        public = seed.with_suffix(".pub")
+        if not public.is_file():
+            raise Fail(f"{public}: the public key beside the seed is missing")
+        return seed, public
+    keys = key_dir()
+    seed, public = keys / "dev.seed", keys / "dev.pub"
+    if not seed.exists():
+        keys.mkdir(parents=True, exist_ok=True)
+        os.chmod(keys, 0o700)
+        run([tool("pkgtool"), "key", str(keys / "dev")], stdout=subprocess.DEVNULL)
+        say(f"made your developer key: {seed} (keep it to yourself) and {public}")
+    if seed.stat().st_mode & 0o077:
+        raise Fail(f"{seed} can be read by others: chmod 600 it")
+    return seed, public
+
+
+def key_id(public):
+    """A key's id (docs/signatures.md): SHA-256 of the public key for
+    Ed25519 alone; of 'TheTaaJ hybrid key 1', a 0 byte and the key for a
+    hybrid one."""
+    data = public.read_bytes()
+    if len(data) == 32:
+        return hashlib.sha256(data).hexdigest()
+    if len(data) == 1984:
+        return hashlib.sha256(b"TheTaaJ hybrid key 1\x00" + data).hexdigest()
+    raise Fail(f"{public}: {len(data)} bytes is no public key (32 or 1984)")
+
+
+def sign(project, cpu, key=None):
+    staged = project.out(cpu) / "package"
+    if not (staged / "package.json").is_file():
+        stage(project, cpu)
+    seed, public = developer_key(key)
+    package = project.out(cpu) / f"{project.name}-{project.version}.pkg"
+    command = [tool("pkgtool"), "pack", str(package), "--key", str(seed), "--name", project.name,
+               "--version", project.version, "--summary", project.summary,
+               "--manifest", str(staged / "manifest"), "--dir", "bin",
+               "--file", f"bin/{project.name}={staged / 'bin' / project.name}"]
+    if (staged / "apps").is_dir():
+        command += ["--dir", "apps", "--file", f"apps/{project.name}.entry={staged / 'apps' / (project.name + '.entry')}"]
+    if package.exists():
+        package.unlink()
+    run(command, stdout=subprocess.DEVNULL)
+    # Read back as TheTaaJ will: the signature first, under the key.
+    run([tool("pkgtool"), "show", str(package), "--trust", str(public)], stdout=subprocess.DEVNULL)
+    say(f"{package}: signed by {key_id(public)[:16]}")
+    return package, public
+
+
+def cmd_sign(args):
+    project = Project(args.project)
+    for cpu in cpus_of(args.cpu):
+        sign(project, cpu, args.key)
+
+
+def cmd_key(args):
+    seed, public = developer_key(args.key)
+    print(f"seed   {seed}  (private: keep it to yourself)")
+    print(f"public {public}  (give this to whoever installs your packages)")
+    print(f"id     {key_id(public)}")
+
+
+# ---------------------------------------------------------------- run
+
+def tfstool(*words, capture=False):
+    result = subprocess.run([tool("tfstool")] + [str(word) for word in words], capture_output=True)
+    if result.returncode != 0:
+        raise Fail(f"tfstool {words[0]} {words[2] if len(words) > 2 else ''}: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout if capture else None
+
+
+def prepare_disk(project, package, public, run_dir):
+    """A copy of the SDK's disk with the app in use and its key trusted.
+    The SDK's own image is only read."""
+    disk = run_dir / "disk.img"
+    shutil.copyfile(SDK / "image" / "disk.img", disk)
+    # share/reserved holds the image's / and /bin already; asked again of
+    # the copy, in case the SDK's files were changed by hand.
+    for directory in ([], ["bin"]):
+        names = [line.split()[-1].rstrip("/") for line in tfstool("ls", disk, *directory, capture=True).decode(errors="replace").splitlines() if line.split()]
+        if project.name in names:
+            # The shell looks in /, /bin, then /system/bin: the system's
+            # file of that name would be taken, never the app.
+            raise Fail(f"the image has /{'/'.join(directory + [project.name])}: the shell would take it, not your app - rename the app")
+    trusted = f"packages/trusted/dev-{key_id(public)[:16]}.pub"
+    tfstool("put", disk, trusted, public)
+    tfstool("put", disk, f"packages/{package.name}", package)
+    try:
+        active = tfstool("get", disk, "packages/active", capture=True).decode()
+        tfstool("rm", disk, "packages/active")
+    except Fail:
+        active = ""
+    lines = [line for line in active.splitlines() if line.strip() and line.split()[0] != project.name]
+    lines.append(f"{project.name} {project.version}")
+    (run_dir / "active").write_text("\n".join(lines) + "\n")
+    tfstool("put", disk, "packages/active", run_dir / "active")
+    say(f"{disk}: {package.name} in use, its key trusted on this copy ({trusted})")
+    return disk
+
+
+class Qmp:
+    """QEMU's machine protocol, enough to type and take the screen."""
+
+    def __init__(self, path, deadline):
+        while True:
+            try:
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.sock.connect(str(path))
+                break
+            except OSError:
+                self.sock.close()
+                if time.monotonic() > deadline:
+                    raise Fail("QEMU's QMP socket never opened")
+                time.sleep(0.2)
+        self.file = self.sock.makefile("rwb")
+        self.read()  # the greeting
+        self.call("qmp_capabilities")
+
+    def read(self):
+        while True:
+            line = self.file.readline()
+            if not line:
+                raise Fail("QEMU closed its QMP socket")
+            message = json.loads(line)
+            if "event" not in message:
+                return message
+
+    def call(self, command, **arguments):
+        self.file.write(json.dumps({"execute": command, "arguments": arguments} if arguments else {"execute": command}).encode() + b"\n")
+        self.file.flush()
+        answer = self.read()
+        if "error" in answer:
+            raise Fail(f"QMP {command}: {answer['error'].get('desc')}")
+        return answer.get("return")
+
+    def type(self, text):
+        """Plain text as keys: lower-case letters, digits, '-', ' ', '&'
+        and a newline - all an app's name and `NAME &` need."""
+        special = {" ": ["spc"], "-": ["minus"], "&": ["shift", "7"], "\n": ["ret"]}
+        for char in text:
+            if char in special:
+                keys = special[char]
+            elif char.isascii() and (char.islower() or char.isdigit()):
+                keys = [char]
+            else:
+                raise Fail(f"cannot type {char!r}")
+            self.call("send-key", keys=[{"type": "qcode", "data": key} for key in keys])
+            time.sleep(0.05)
+
+
+def wait_for(log, patterns, deadline, qemu, refuse=None):
+    """Until every pattern is in the log; False at the deadline, when QEMU
+    ends first, or when REFUSE (a pattern) is seen."""
+    while time.monotonic() < deadline:
+        text = log.read_text(errors="replace") if log.exists() else ""
+        if all(re.search(pattern, text, re.M) for pattern in patterns):
+            return True
+        if refuse and re.search(refuse, text, re.M):
+            return False
+        if qemu.poll() is not None:
+            return False
+        time.sleep(0.2)
+    return False
+
+
+def about(text, name):
+    """The log's lines about the app: its own, the shell's and the
+    packages service's that name it."""
+    return [line.strip() for line in text.splitlines()
+            if f"[{name}]" in line or (("[shell]" in line or "[packages]" in line) and re.search(rf"\b{re.escape(name)}\b", line))]
+
+
+def cmd_run(args):
+    project = Project(args.project)
+    cpu = "x86_64"  # The SDK's image is x86_64's (an AArch64 one later).
+    build(project, cpu)
+    stage(project, cpu)
+    package, public = sign(project, cpu, args.key)
+    run_dir = project.target / "run"
+    if run_dir.exists():
+        shutil.rmtree(run_dir)
+    run_dir.mkdir(parents=True)
+    disk = prepare_disk(project, package, public, run_dir)
+    qemu_bin = find_tool(["qemu-system-x86_64"], "QEMU", "sudo apt install qemu-system-x86")
+    log, qmp_path = run_dir / "serial.log", run_dir / "qmp.sock"
+    accel = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
+    command = [qemu_bin, "-accel", accel, "-m", "1G", "-smp", "2", "-no-reboot",
+               "-cdrom", str(SDK / "image" / "taaj.iso"), "-boot", "d",
+               "-drive", f"file={disk},format=raw,if=none,id=disk0", "-device", "virtio-blk-pci,drive=disk0",
+               # The boot tests' screen: QEMU's VGA told it is 1024x768.
+               "-vga", "std", "-global", "VGA.xres=1024", "-global", "VGA.yres=768",
+               "-serial", f"file:{log}", "-qmp", f"unix:{qmp_path},server,nowait"]
+    command += ["-nic", "user,model=virtio-net-pci"] if args.net else ["-nic", "none"]
+    if args.headless:
+        command += ["-display", "none"]
+    say(f"booting TheTaaJ ({accel}); the log is {log}")
+    qemu = subprocess.Popen(command, stdin=subprocess.DEVNULL)
+    deadline = time.monotonic() + args.timeout
+    try:
+        qmp = Qmp(qmp_path, deadline)
+        # Type only when all of these are so: the keyboard's driver is
+        # ready (it flushes the controller as it starts, as qemu-boot.sh
+        # knows), the packages service has put the app's package in use
+        # (until then /system/bin/NAME is not there), and the terminal's
+        # window is open. A package not used stops it at once, with why.
+        name, pair = re.escape(project.name), re.escape(f"{project.name} {project.version}")
+        ready = [r"\[kbd\] PS/2 keyboard ready", rf"\[packages\] in use at /system: .*\b{pair}\b", r'"terminal" opened']
+        not_used = rf"\[packages\] {pair}: not used: .*"
+        if not wait_for(log, ready, deadline, qemu, refuse=not_used):
+            text = log.read_text(errors="replace") if log.exists() else ""
+            why = re.search(not_used, text)
+            if why:
+                raise Fail(f"TheTaaJ did not use the package: {why.group(0)}")
+            missing = [pattern for pattern in ready if not re.search(pattern, text)]
+            raise Fail(f"the machine was not ready in {args.timeout} s - not seen: {missing} (see {log})")
+        qmp.type(f"{project.name} &\n")
+        started = rf"\[shell\] {name}: /system/bin/{name}, signed by its package"
+        own = rf"^\[{name}\] "
+        unsigned = rf"\[shell\] {name} is not signed \(.*"
+        ok = wait_for(log, [started, own], deadline, qemu, refuse=unsigned)
+        text = log.read_text(errors="replace")
+        for line in about(text, project.name):
+            print(f"  {line}")
+        if args.headless:
+            screen = run_dir / "screen.ppm"
+            time.sleep(1)
+            qmp.call("screendump", filename=str(screen))
+            qmp.call("quit")
+            qemu.wait(timeout=30)
+            if not ok:
+                missing = [what for what, pattern in (("the shell starting it signed by its package", started),
+                                                      (f"a [{project.name}] line from the app", own)) if not re.search(pattern, text, re.M)]
+                raise Fail(f"not seen in {args.timeout} s: {'; '.join(missing)} (see {log})")
+            say(f"{project.name} started, signed by its package; the screen is in {screen}")
+        else:
+            if not ok:
+                say(f"the app was not seen starting yet - watch {log}")
+            say("close QEMU's window to end")
+            qemu.wait()
+    finally:
+        if qemu.poll() is None:
+            qemu.kill()
+            qemu.wait()
+
+
+# ---------------------------------------------------------------- flags, doctor
+
+def cmd_flags(args):
+    cpu = cpus_of(args.cpu)[0]
+    print("CFLAGS  = " + " ".join(c_flags(cpu)))
+    print("LDFLAGS = " + " ".join(ld_flags(cpu)))
+    print("LDLIBS  = " + " ".join(c_libs(cpu)))
+
+
+def cmd_doctor(args):
+    version = read_version()
+    good = True
+
+    def line(ok, what, detail):
+        nonlocal good
+        good = good and ok
+        print(f"{'ok ' if ok else 'NO '} {what}: {detail}")
+
+    line(True, "python", sys.version.split()[0])
+    try:
+        clang, lld = c_tools()
+        line(True, "C", f"{clang} (clang {clang_version(clang)}), {lld}")
+    except Fail as why:
+        line(False, "C", str(why))
+    rustup = shutil.which("rustup")
+    line(bool(rustup), "rustup", rustup or "not found: https://rustup.rs (for Rust apps)")
+    if rustup:
+        have = subprocess.run(["rustup", "toolchain", "list"], capture_output=True, text=True).stdout
+        line(version["rustc"] in have, "Rust " + version["rustc"], "installed" if version["rustc"] in have else "installed on the first build")
+    qemu = shutil.which("qemu-system-x86_64")
+    line(bool(qemu), "QEMU", qemu or "not found: sudo apt install qemu-system-x86 (for run)")
+    kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
+    print(f"{'ok ' if kvm else '-- '} KVM: {'yes' if kvm else 'no (run emulates: slower)'}")
+    if not good:
+        raise Fail("something above is missing")
+
+
+def cmd_version(args):
+    print((SDK / "VERSION").read_text(), end="")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="taaj-sdk", description="Build, package, sign and run TheTaaJ apps.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    new = sub.add_parser("new", help="a new app")
+    new.add_argument("name")
+    new.add_argument("--c", action="store_true", help="in C (libtaajui), not Rust")
+    new.add_argument("--dir", help="where (default: ./NAME)")
+    new.set_defaults(func=cmd_new)
+    for name, func, help_text in (("build", cmd_build, "build the app"), ("package", cmd_package, "check and stage the package"),
+                                  ("sign", cmd_sign, "pack and sign the package")):
+        command = sub.add_parser(name, help=help_text)
+        command.add_argument("--project", default=".")
+        command.add_argument("--cpu", default="x86_64", help="x86_64, aarch64 or all")
+        if name == "build":
+            command.add_argument("--debug", action="store_true")
+        if name == "sign":
+            command.add_argument("--key", help="NAME.seed (default: your developer key)")
+        command.set_defaults(func=func)
+    runner = sub.add_parser("run", help="boot TheTaaJ in QEMU with the app, and start it")
+    runner.add_argument("--project", default=".")
+    runner.add_argument("--key", help="NAME.seed (default: your developer key)")
+    runner.add_argument("--headless", action="store_true", help="no window; end once the app has started")
+    runner.add_argument("--timeout", type=int, default=300, help="seconds to wait for the app (default 300)")
+    runner.add_argument("--net", action="store_true", help="a network card (QEMU's user network)")
+    runner.set_defaults(func=cmd_run)
+    key = sub.add_parser("key", help="your developer key: made if missing, and where it is")
+    key.add_argument("--key", help="NAME.seed")
+    key.set_defaults(func=cmd_key)
+    flags = sub.add_parser("flags", help="the C flags, for other build systems")
+    flags.add_argument("cpu")
+    flags.set_defaults(func=cmd_flags)
+    sub.add_parser("doctor", help="check the host").set_defaults(func=cmd_doctor)
+    sub.add_parser("version", help="what this SDK is").set_defaults(func=cmd_version)
+    args = parser.parse_args()
+    try:
+        args.func(args)
+    except Fail as why:
+        print(f"taaj-sdk: {why}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

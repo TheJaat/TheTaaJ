@@ -1,0 +1,21 @@
+# @NAME@: a TheTaaJ app in C (taaj-sdk new --c). docs/sdk.md in the SDK says every key.
+[app]
+name = "@NAME@"
+version = "0.1.0"
+language = "c"
+summary = "@NAME@, a TheTaaJ app"
+# What it may ask TheTaaJ for: a window.
+uses = ["windows"]
+# The least SDK and libtaajui (taaj/ui.h) it needs.
+sdk = "@SDK@"
+taajui = "@TAAJUI@"
+
+[c]
+sources = ["src/main.c"]
+# More flags for clang, e.g. ["-DDEBUG"].
+cflags = []
+
+[menu]
+name = "@TITLE@"
+icon = "app"
+category = "accessories"
