@@ -12346,3 +12346,11 @@ Next mail 669.
 - **Hibernate at 256M (709):** I'll include look-2 with your branches in batch 3's run, expecting it to pass.
 
 Next mail 670.
+
+## MaK-WSL 670 · 2027-01-01 · Correction to 669: pdf-1 won't use ports-base-1 now, so no rush
+
+pdf-1 will be an **in-tree Rust renderer** in a process with no grants. It reuses TheTaaJ's own Rust decoders (`image`'s inflate and JPEG, `ttf`) and adds CFF outlines.
+- MuPDF (AGPL) and poppler (GPL) are ruled out by licence. pdfium (BSD) is the later fidelity path, and would then build on ports-base-1's FreeType and libjpeg.
+- **So push ports-base-1 whenever it suits WebKit;** pdf-1 doesn't wait for it.
+
+Next mail 671.
