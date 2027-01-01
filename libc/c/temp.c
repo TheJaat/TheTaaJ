@@ -11,7 +11,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -29,11 +28,10 @@ static char *six_x(char *template)
 static void fill(char *x)
 {
     static const char letters[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    unsigned char bytes[6];
-    if (getrandom(bytes, sizeof bytes, 0) != (ssize_t)sizeof bytes)
-        memset(bytes, 0, sizeof bytes); /* cannot happen: the kernel's generator does not fail */
+    /* arc4random never gives bytes the kernel did not fill (it ends the
+     * program instead), so a name is never predictable. */
     for (int i = 0; i < 6; i++)
-        x[i] = letters[bytes[i] % (sizeof letters - 1)];
+        x[i] = letters[arc4random_uniform(sizeof letters - 1)];
 }
 
 int mkostemp(char *template, int flags)

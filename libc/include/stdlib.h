@@ -186,7 +186,10 @@ char *mkdtemp(char *pattern);
 
 /* Random numbers from the kernel's generator (BSD's, and glibc's since
  * 2.36): unpredictable, unlike rand. arc4random_uniform's numbers below
- * `bound` are all equally likely. */
+ * `bound` are all equally likely. They never return bytes the kernel did
+ * not fill: if it cannot (the buffer is not the program's writable
+ * memory, or it keeps failing for want of memory), the program ends by
+ * SIGABRT, as on OpenBSD. */
 #include <stdint.h>
 uint32_t arc4random(void);
 void arc4random_buf(void *buffer, size_t length);

@@ -1861,7 +1861,9 @@ fn process_key() -> u64 {
     let mut bytes = [0u8; 8];
     let mut key = 0;
     while key == 0 {
-        let _ = taaj::random(&mut bytes);
+        // Ends the program if the kernel cannot give them: never an
+        // endless loop on a failing call.
+        crate::random::fill_or_end(&mut bytes);
         key = u64::from_le_bytes(bytes);
     }
     match KEY.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed) {

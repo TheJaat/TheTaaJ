@@ -85,6 +85,7 @@ extern uintptr_t __stack_chk_guard;
 #include <sys/param.h>
 #include <sys/times.h>
 #include <pwd.h>
+#include <sys/random.h>
 
 static int checks;
 static int failures;
@@ -786,6 +787,110 @@ static void scheduling(void)
     check(mlock(&attr, sizeof attr) == 0 && munlock(&attr, sizeof attr) == 0, "mlock of a stack variable: 0");
     errno = 0;
     check(mlock((void *)~(uintptr_t)4095, 8192) == -1 && errno == EINVAL, "mlock of a range that wraps: EINVAL");
+}
+
+/* Random bytes the kernel could not give (webkit-1, from the
+ * JavaScriptCore review): getrandom and getentropy fail whole, never
+ * with some bytes, and arc4random, which cannot say it failed, ends the
+ * program rather than hand back bytes the kernel did not fill. A buffer
+ * whose last page is read-only is a failure every run can make. */
+
+/* `pages` pages, the last made read-only: NULL if that could not be. */
+static unsigned char *random_trap(size_t pages)
+{
+    size_t size = pages * 4096;
+    unsigned char *at = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (at == MAP_FAILED)
+        return NULL;
+    memset(at, 0x5a, size);
+    if (mprotect(at + size - 4096, 4096, PROT_READ) != 0) {
+        munmap(at, size);
+        return NULL;
+    }
+    return at;
+}
+
+/* `clib random-unfilled N`: arc4random_buf (N 0), arc4random_buf past a
+ * megabyte (1), each into a buffer whose last page is read-only. Never
+ * returns if the library is right. */
+static int random_unfilled(const char *which)
+{
+    size_t pages = strcmp(which, "1") == 0 ? (1 << 20) / 4096 + 1 : 2;
+    unsigned char *at = random_trap(pages);
+    if (at == NULL)
+        return 2;
+    arc4random_buf(at, pages * 4096);
+    return 0; /* the bytes were not all filled, and it returned */
+}
+
+static void random_failures(void)
+{
+    unsigned char *two = random_trap(2);
+    check(two != NULL, "random: a buffer whose second page is read-only");
+    if (two != NULL) {
+        errno = 0;
+        check(getrandom(two, 8192, 0) == -1 && errno == EFAULT, "random: getrandom into a read-only page: -1, EFAULT");
+        errno = 0;
+        check(getentropy(two + 8192 - 200, 200) == -1 && errno == EFAULT, "random: getentropy into a read-only page: -1, EFAULT");
+        check(getentropy(two + 4096 - 200, 200) == 0, "random: getentropy up to the read-only page: 0");
+        munmap(two, 8192);
+    }
+    /* Past RANDOM_MAX (a megabyte) the kernel is asked piece by piece:
+     * the second piece failing is still a failure, not a short count. */
+    size_t big = (1 << 20) + 4096;
+    unsigned char *mega = random_trap(big / 4096);
+    check(mega != NULL, "random: a megabyte and a page, the last read-only");
+    if (mega != NULL) {
+        errno = 0;
+        check(getrandom(mega, big, 0) == -1 && errno == EFAULT, "random: getrandom whose second piece fails: -1, EFAULT");
+        check(getrandom(mega, big - 4096, 0) == (ssize_t)(big - 4096), "random: getrandom of the megabyte before it: all");
+        munmap(mega, big);
+    }
+
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    check(named > 0, "random: /proc/self/exe");
+    if (named <= 0)
+        return;
+    self[named] = '\0';
+    static const char *const cases[] = {"0", "1"};
+    static const char *const what[] = {"random: arc4random_buf into a read-only page ends the program (SIGABRT)",
+                                       "random: arc4random_buf whose second piece fails ends the program (SIGABRT)"};
+    for (int n = 0; n < 2; n++) {
+        /* Its standard error (the reason) goes to a pipe, read here. */
+        int err[2];
+        if (pipe(err) != 0) {
+            check(0, what[n]);
+            continue;
+        }
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, err[1], 2);
+        char *argv[] = {self, "random-unfilled", (char *)cases[n], NULL};
+        pid_t child;
+        int status = -1;
+        int error = posix_spawn(&child, self, &actions, NULL, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+        close(err[1]);
+        char said[200];
+        size_t length = 0;
+        ssize_t got;
+        while (error == 0 && length + 1 < sizeof said && (got = read(err[0], said + length, sizeof said - 1 - length)) > 0)
+            length += (size_t)got;
+        said[length] = '\0';
+        close(err[0]);
+        if (error == 0 && waitpid(child, &status, 0) != child)
+            status = -1;
+        int ended = error == 0 && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+        check(ended && strstr(said, "arc4random: the buffer is not this program's writable memory") != NULL, what[n]);
+        if (!ended)
+            printf("clib: random-unfilled %s: error %d, status %#x, said \"%s\"\n", cases[n], error, status, said);
+    }
+    uint32_t x = arc4random(), y = arc4random();
+    unsigned char a[16] = {0}, b[16] = {0};
+    arc4random_buf(a, sizeof a);
+    arc4random_buf(b, sizeof b);
+    check(x != y || memcmp(a, b, sizeof a) != 0, "random: arc4random and arc4random_buf still give bytes after");
 }
 
 static void clocks_and_dates(void)
@@ -8015,6 +8120,8 @@ int main(int argc, char **argv)
         return sem_child(argv[2]);
     if (argc > 2 && strcmp(argv[1], "unix-listener") == 0)
         return unix_listener_child(argv[2]);
+    if (argc > 2 && strcmp(argv[1], "random-unfilled") == 0)
+        return random_unfilled(argv[2]);
     if (argc > 1 && strcmp(argv[1], "stdio-child") == 0)
         return stdio_child();
     if (argc > 1 && strcmp(argv[1], "exit") == 0)
@@ -8053,6 +8160,16 @@ int main(int argc, char **argv)
         printf("clib pairs: %d checks, %d failed\n", checks, failures);
         return failures != 0;
     }
+    /* random-failsafe-1: random bytes that could not be had, alone
+     * (tools/clib-part-test.sh); webkit-1's library ports join this part. */
+    if (argc > 1 && strcmp(argv[1], "ports") == 0) {
+        random_failures();
+        if (failures == 0)
+            printf("ports: %d checks, all passed\n", checks);
+        else
+            printf("ports: %d of %d checks failed\n", failures, checks);
+        return failures != 0;
+    }
     /* eintr-1: the EINTR checks alone (tools/eintr-test.sh). */
     if (argc > 1 && strcmp(argv[1], "eintr") == 0) {
         interrupted_calls();
@@ -8070,6 +8187,7 @@ int main(int argc, char **argv)
     jumps();
     numbers();
     clocks_and_dates();
+    random_failures();
     cpu_time();
     scheduling();
     timers();

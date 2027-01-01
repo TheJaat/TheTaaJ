@@ -2,7 +2,10 @@
  *
  * TheTaaJ's kernel seeds its generator before the first program
  * starts, so getrandom never blocks and never fails for want of
- * entropy; both flags are accepted and change nothing. */
+ * entropy; both flags are accepted and change nothing. Either gives
+ * all the bytes asked for or -1: EFAULT for memory that is not the
+ * program's, EAGAIN (getrandom) or EIO (getentropy) if the kernel kept
+ * failing for want of memory. */
 #ifndef _SYS_RANDOM_H
 #define _SYS_RANDOM_H
 
