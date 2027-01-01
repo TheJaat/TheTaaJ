@@ -61,6 +61,19 @@ def unescape(text):
             out.append(chr(int(text[i + 3:end], 16)))
             i = end + 1
             continue
+        if n == "x":
+            out.append(chr(int(text[i + 2:i + 4], 16)))
+            i += 4
+            continue
+        if n == "\n":
+            # A line continuation: the newline and the next line's
+            # leading white space are not in the string.
+            i += 2
+            while i < len(text) and text[i] in " \t\r\n":
+                i += 1
+            continue
+        if n not in "ntr0\\\"'":
+            raise ValueError(f"\\{n}: an escape this does not read")
         out.append({"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "'": "'"}[n])
         i += 2
     return "".join(out)
@@ -216,6 +229,8 @@ def extract():
 # ---- .po ----------------------------------------------------------------------
 
 def quote(text):
+    if any(ord(c) < 0x20 and c not in "\t\n" for c in text):
+        raise SystemExit(f"{text!r}: a control character in a message")
     body = text.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t").replace("\n", "\\n")
     return f'"{body}"'
 
@@ -261,7 +276,7 @@ def parse_po(path):
                 entries[key] = {"plural": cur.get("msgid_plural"), "forms": forms, "fuzzy": fuzzy, "obsolete": cur.get("obsolete", False)}
         cur, fuzzy = {}, False
 
-    for number, raw in enumerate(open(path, encoding="utf-8"), 1):
+    for number, raw in enumerate(open(path, encoding="utf-8", newline="\n"), 1):
         line = raw.rstrip("\n")
         obsolete = line.startswith("#~")
         if obsolete:
@@ -270,6 +285,10 @@ def parse_po(path):
             finish()
             continue
         if line.startswith("#"):
+            # A comment after an entry's msgstr starts the next entry,
+            # blank line or not: its flags are the next one's.
+            if any(k.startswith("msgstr") for k in cur):
+                finish()
             if line.startswith("#,") and "fuzzy" in line:
                 fuzzy = True
             continue
@@ -301,14 +320,14 @@ def unescape_po(text, path, number):
     while i < len(body):
         c = body[i]
         if c == "\\":
-            n = body[i + 1]
-            out.append({"n": "\n", "t": "\t", '"': '"', "\\": "\\"}.get(n) or SystemExit(f"{path}:{number}: \\{n}"))
+            n = body[i + 1] if i + 1 < len(body) else ""
+            if n not in ("n", "t", '"', "\\"):
+                raise SystemExit(f"{path}:{number}: \\{n}: an escape this does not read")
+            out.append({"n": "\n", "t": "\t", '"': '"', "\\": "\\"}[n])
             i += 2
         else:
             out.append(c)
             i += 1
-    if any(isinstance(x, SystemExit) for x in out):
-        raise next(x for x in out if isinstance(x, SystemExit))
     return "".join(out)
 
 
@@ -464,6 +483,20 @@ def selftest():
     assert not braces_match("Remove {name}?", "Entfernen?", False)
     assert braces_match("{n} files", "eine Datei", True)
     assert not braces_match("{x}", "{x}{x}", False)
+    # Escapes (the code review's finding 10).
+    assert unescape("a\\x41\\\n    b\\u{e9}") == "aAb\u00e9"
+    bad_po = os.path.join(d, "bad.po")
+    open(bad_po, "w").write('msgid ""\nmsgstr "x\\"\n')
+    try:
+        parse_po(bad_po)
+        raise AssertionError("a lone backslash was taken")
+    except SystemExit as e:
+        assert "escape" in str(e), e
+    # A fuzzy flag after an entry with no blank line: the next entry's.
+    flags = os.path.join(d, "flags.po")
+    open(flags, "w", encoding="utf-8").write('msgid ""\nmsgstr "Language: de\\n"\n\nmsgid "a"\nmsgstr "A"\n#, fuzzy\nmsgid "b"\nmsgstr "B"\n')
+    got, _ = parse_po(flags)
+    assert not got[(None, "a")]["fuzzy"] and got[(None, "b")]["fuzzy"], got
     # The pseudo-locale keeps placeholders and directives.
     p = pseudo_text("Remove {name}? 50%d {{x}}")
     assert "{name}" in p and "%d" in p and "{{x}}" in p and p.startswith("[Rémóvé") and p.endswith("]"), p

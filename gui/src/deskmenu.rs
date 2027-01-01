@@ -45,15 +45,20 @@ impl DeskItem {
 
     /// What its row shows and the screen reader says - Arrange by what
     /// it would do: `by_name` is how the icons are now.
-    /// In the language (K307, i18n-1).
+    /// In the language (K307, i18n-1); `name` is the English, for logs.
     pub fn label(self, by_name: bool) -> &'static str {
-        intl::tr(match self {
+        intl::tr(self.name(by_name))
+    }
+
+    /// Its label in English: the log's words (tests read them).
+    pub fn name(self, by_name: bool) -> &'static str {
+        match self {
             DeskItem::Wallpaper => intl::tr_noop!("Change wallpaper..."),
             DeskItem::Settings => intl::tr_noop!("Settings"),
             DeskItem::Terminal => intl::tr_noop!("Open terminal"),
             DeskItem::Arrange if by_name => intl::tr_noop!("Arrange icons as installed"),
             DeskItem::Arrange => intl::tr_noop!("Arrange icons by name"),
-        })
+        }
     }
 
     /// The program it starts, if it starts one (the menu's LAUNCH).
@@ -242,11 +247,16 @@ impl Confirm {
     /// Its heading - its words in the language (K307, i18n-1), as the
     /// rest of the question's.
     pub fn title(&self) -> &'static str {
-        intl::tr(match self.power {
+        intl::tr(self.title_english())
+    }
+
+    /// Its heading in English: the log's words (tests read them).
+    pub fn title_english(&self) -> &'static str {
+        match self.power {
             Power::Restart => intl::tr_noop!("Restart the computer?"),
             Power::ShutDown => intl::tr_noop!("Shut down the computer?"),
             Power::Lock | Power::Sleep => intl::tr_noop!("Are you sure?"),
-        })
+        }
     }
 
     /// The line under it: the windows open, which are closed.

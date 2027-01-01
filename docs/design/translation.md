@@ -146,7 +146,7 @@ C ignores arguments past a format's last one, so `"eine Datei"` for `"%d files"`
   - **A program reads it at its start** (`taaj::intl::start`). A running window changes at its next start.
   - **The display watches it** (the panel, the menu, the desk's menu, the power question) and changes at once. It already watches settings without ever waiting on them (`taaj::settings::Watched`). A change reads the catalogues with the menu's patience, as the display already reads `/system/apps` in its loop.
 
-  What it read is kept per value of the setting, and a switch back reuses it. At most 4 values are kept; past that, a new one is English until the display restarts. So neither a session toggling the setting in a loop nor a package adding languages grows the display's memory without bound (finding 8).
+  What it read is kept per value of the setting as `intl` takes it (`wanted`, joined: `de` and `de:` are one), and a switch back reuses it. At most 4 values are kept; past that, a new one is English until the display restarts. So neither a session toggling the setting in a loop nor a package adding languages grows the display's memory without bound (finding 8).
   - Live switching in ordinary windows is **Not done**. A translated `&'static str` cannot be taken back (section 7), and a form would have to be built again.
 - **C programs:** gettext in C reads `LANGUAGE`, then `LC_ALL`, `LC_MESSAGES` and `LANG`, as glibc does.
   - Unlike glibc, it honours `LANGUAGE` in the "C" locale, as every TheTaaJ program is in it.
@@ -195,7 +195,7 @@ intl::tr(text)                           // a lookup of a string known only at r
 
 ### 8. The C API: libintl, with catalogues behind it
 
-`webkit-libc-2`'s `libintl.h` stays the header, with the same functions and the same `format_arg` attributes, and is **not forked**. This branch merges `origin/webkit-libc-2`, and `libc/c/intl.c` gets catalogues:
+`webkit-libc-2`'s `libintl.h` stays the header, with the same functions and the same `format_arg` attributes, and is **not forked**. **Not built in i18n-1** (section 12): `webkit-libc-2` is unmerged (46 files, two kernel ABI bits), and merging it would tie this branch to it. Its follow-up merges `origin/webkit-libc-2` (kernel first), and `libc/c/intl.c` gets catalogues:
 
 - `bindtextdomain`'s directory is used as given. Without one, the directory is `/system/share/locale`.
 - A domain given to `textdomain` or `dgettext` is checked as in section 6 before it reaches a path. One that fails is English.
@@ -248,6 +248,7 @@ Scripts that need K117's fonts on the disk (CJK, Indic) are drawn in labels as t
 - CJK and Indic text in buttons and the panel.
 - Converting the rest: the shell's messages, the other apps, and the installer's window. The installer is on `installer-gui-1`, unmerged, and is **not merged here**. Converting it is its follow-up, once it is on main.
 - Translations other than German.
+- **C's catalogues (section 8)**: `gettext` stays webkit-libc-2's identity function until that branch is merged; the shell already exports `LANGUAGE` for it.
 
 ## Security, in one place
 
@@ -306,3 +307,21 @@ An independent reviewer read this note before any code, in two rounds: design, t
   - (19) The power question's labels, and the locale package.
   - (20) `trnf!`, the "of" template, `tr_noop!` tables, cutting, and search.
   - (21) C's lock and categories.
+
+## The code review (2027-01-01) and what became of each point
+
+An independent review of the code (i18n-1's commits and the test) found twelve points. Each, and what was done:
+
+1. **A header line with a character across byte 13 panicked the reader** (`line[..13]`). Fixed (`line.get(..13)`), with a test that panicked before the fix. A catalogue is untrusted (section 2): a signed package could have crashed the display.
+2. **Section 6's rule could be got round by a link**: a package's link `share/locale/fr` to its own directory holding `LC_MESSAGES/taaj.mo`, or a package named `taaj`. Fixed in `pkg::catalogue_allowed`: no link at, under or above `share/locale`, and the system's domain only from the `locale` package, whatever the other's name. Tests for both.
+3. **Some display log lines followed the language** (the power question's title, the desk menu's choice). Fixed: they log the English (`Confirm::title_english`, `DeskItem::name`). **Kept, on purpose:** Settings' status lines (`[settings] sound: ...`, a write that failed) are logged as they are shown, in the language; its decisions (`asked: ...`) stay English. The menu search's log names the programs as shown. English boots log exactly as before; lang64-test reads the translated ones.
+4. **A language waiting for `/system` was tried again on every frame**, and said so each time. Fixed: its own retry time, in the loop's deadline, said once.
+5. **The display read with 1 s patience, and keyed its cache by the raw value.** Fixed: the menu's patience, and the key is the value as `intl` takes it.
+6. **The raw value was logged.** Fixed: only the checked names are (a value with a newline could have forged a log line).
+7. **Files says "1 entry" in English where it said "1 entries".** Kept: a label, not a log line; it is the plural form working.
+8. **The panel's pixel face now draws non-ASCII characters** (a window title "café") with DejaVu, where it drew `?`, in any language. Kept: it is what section 10 asks; ASCII is pixel for pixel as before.
+9. **Three spoken sentences of the desk menu were not translated, and gui's helpers looked up the default domain**, which is a packaged program's own. Fixed: the sentences through `trf!`, and a lookup in the default domain that misses tries the system's domain next (`intl::domains`), so the toolkit's words reach every program.
+10. **tools/i18n.py's parsing**: a lone backslash, `\x41` and line continuations, a control character in a message, a flag line with no blank line before it. Fixed, with tests in `selftest`.
+11. **lang64-test was not in test64, and the fuzzer's seeds were looked for in the wrong place.** Both fixed.
+12. **C programs stay English**: section 8 is not built in this branch (its journal's Not done). The shell's `LANGUAGE` is ready for it.
+

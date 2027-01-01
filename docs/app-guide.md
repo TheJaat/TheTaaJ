@@ -131,6 +131,24 @@ An entry's program may be one its own package carries in `bin/`: the shell finds
 - **Booted**: a step in a boot test script (TheKernel's `kernel64/scripts/*-test.sh`) that types to it and reads its log lines - `edit64-test` does this for greet:
   `greet &`, `Ada`, Ctrl+J, then it looks for `[greet] Hello, Ada!` and `[greet] closed`.
 
+## Translating your app (K307)
+
+The design is `docs/design/translation.md`; this is how an application uses it. English is the source and the default: a program that does nothing here is English, as before.
+
+1. **Read the language at the start**, before the window opens: `taaj::intl::start("greet", "greet")` - the program's name for the log, and its **domain**, the name of its catalogues (letters, digits, `-`, `_`). It asks settingsd for `language` (the manifest needs `uses settings`, and `uses packages` to read `/system`) and reads `/system/share/locale/LANG/LC_MESSAGES/greet.mo` and the system's own `taaj.mo`. Anything missing is English.
+2. **Mark the words shown**, with `gui::intl`'s macros (re-exported from the `intl` crate):
+   - `tr!("Back")` - a `&'static str`, so `Button::new(place, tr!("Back").as_bytes())` works as before;
+   - `trf!("Remove {name}?", name = file)` - a `String`, the placeholders filled by name; a translation may put them in any order, and one with other placeholders than the original's is never used;
+   - `trn!("{n} file", "{n} files", n)` and `trnf!(..., n, n = n)` - plural forms, by the catalogue's own rule;
+   - `trc!("menu", "Open")` - the same English in two places that translate differently;
+   - `tr_noop!("Slow")` in a table of constants, and `intl::tr(word)` where it is shown.
+3. **Keep the log in English.** Tests read it: `log!("asked: {name}")` with the English word, the screen with the translated one.
+4. **Extract and translate.** Add your sources to `locale/SOURCES` (or your package's own list), run `python3 tools/i18n.py extract` for the `.pot`, copy it to `LANG.po` and fill in the `msgstr`s; `python3 tools/i18n.py check` says what is missing and refuses a translation whose placeholders are not the original's; `compile PO MO` writes the `.mo`. No host gettext is needed.
+5. **Ship the catalogues** in your package, at `share/locale/LANG/LC_MESSAGES/DOMAIN.mo`, with **DOMAIN your package's name**: a package may carry only its own domain's catalogues (`pkg::catalogue_allowed`); the system's words (`taaj`) come only from the `locale` package.
+6. **Try it**: `setting set language de`, then start the program. The pseudo-locale (`setting set language en@pseudo`) shows every translated word in brackets and 40% longer: a word left plain was not marked, one cut short has too little room. With a catalogue loaded, the log names the first 32 words it did not have: `[intl] greet: not translated: "..."`.
+
+In C, `gettext`/`ngettext` from `libintl.h` and the shell's `LANGUAGE` are the way (the catalogues behind them are the design's section 8).
+
 ## In C: libtaajui
 
 A program written in C uses the same widgets through **libtaajui** (K275, `k275-capi-1`): the header `taaj/ui.h` (in the C library's include tree; its comments are the reference) and the static library `build/c/libtaajui.a` (`build/c-aarch64/` for AArch64), built by `make taajui64` / `make taajui-aarch64`. The shape is GTK's; the widgets are TheTaaJ's own, so a C program looks and behaves as the Rust ones do (the themes, high contrast, Tab between widgets). The example is `notes` (`taajui/c/notes.c`): a list of notes, a title field, New and Delete buttons, a text editor, a check box and a drawing area; `gui64-test` and `aarch64-gui-test` start it from the panel menu and drive it.
@@ -238,6 +256,7 @@ Writing the lock refuses a version that does not fit the change. Since 3.1 the c
 | 3.0 | Added (small-power-1, K279: the chooser's extension rules and K233's drops): `App::choose_open_of(title, kinds)` and `App::choose_save_of(title, name, kinds)` (a choice shown only the kinds of file named, `"png,jpg"`; a save's name given the first kind's extension when it has none), `App::take_drops(kinds)` (files dropped on the window taken, of those kinds or any) and `AppEvent::Dropped { name, writable, file }` (one dropped file, its one-file grant). A variant added to `AppEvent` is a change by the table above, as in 2.0, so the major goes up: a program written for 2.x needs only `AppEvent::Dropped { .. }` in an arm it ignores. First pushed without the lock (the independent review found `the_toolkit_is_as_its_lock_says` failing). |
 | 3.1 | Added (k275-theme-1, the theme stable; 2.3 on its branch, made 3.1 at stack-night-3's merge, after small-power-1's 3.0): `toolkit::Role` and `toolkit::Metric` (`#[non_exhaustive]`, numbered; `code`, `from_code`), `Theme::role`, `Theme::metric`, and `Theme::of` made stable. The dark theme's pressed button made darker (its text was 3.94:1). **At merge with small-power-1 (3.0):** whichever is second takes the next minor - these additions are then 3.1. |
 | 3.2 | Added (ui-font-setting-1, for the Settings window on a short screen): `widgets::spacing_to_fit(height, count, fills, fixed, least)` - the margin and gap that let a column's rows fit its height, the roomiest that fits. |
+| 3.3 | Added (i18n-1, K307: translations): `Button::draw_text` - a button's label beyond ASCII drawn as a label draws it (the bitmap font for ASCII, DejaVu for the rest; an ASCII label pixel for pixel as `draw`), which `Form` and `Dialog` use; and the `intl` crate, re-exported as `gui::intl` (`tr!`, `trf!`, `trn!`, `trnf!`, `trc!`, `tr_noop!`, `tr`, `dtr`, `fill`, the `Translations` a program installs), locked with the rest. |
 
 ## Later
 

@@ -10,6 +10,9 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
+msgid " {item} chosen."
+msgstr " {item} gewählt."
+
 msgid "(not given the system's handle: no more to say)"
 msgstr "(ohne den Zugang des Systems: mehr gibt es nicht zu sagen)"
 
@@ -81,6 +84,9 @@ msgstr "Zähler"
 
 msgid "Desktop"
 msgstr "Schreibtisch"
+
+msgid "Desktop menu: {items}.{first}"
+msgstr "Schreibtischmenü: {items}.{first}"
 
 msgid "Development"
 msgstr "Entwicklung"
@@ -456,6 +462,9 @@ msgstr "Ton an"
 
 msgid "your picture"
 msgstr "Ihr Bild"
+
+msgid "{item}, starting"
+msgstr "{item}, wird gestartet"
 
 msgid "{ms} ms"
 msgstr "{ms} ms"

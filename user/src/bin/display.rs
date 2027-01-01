@@ -1781,6 +1781,7 @@ struct Server {
     language_setting: Option<taaj::settings::Watched>,
     languages: Vec<(String, &'static gui::intl::Translations)>,
     language_pending: Option<String>,
+    language_retry_at: u64,
     /// The desktop's icons (ui-polish-1): which menu entries they are
     /// (`DESK_PROGRAMS` that the menu has), and which is chosen.
     desk_items: Vec<usize>,
@@ -3589,29 +3590,43 @@ impl Server {
     /// display starts before the packages service) is tried again when
     /// the menu's entries are (`language_pending`).
     fn set_language(&mut self, value: String) {
-        self.language_pending = None;
+        // The value as intl takes it (checked names, `de_DE:de`): the
+        // key of what was read, and all the log says of it - two values
+        // asking for the same catalogues are one (the code review's
+        // findings 5 and 6).
+        let wanted = gui::intl::language::wanted(&value).join(":");
         let before = gui::intl::language();
-        if gui::intl::language::wanted(&value).is_empty() {
+        if wanted.is_empty() {
+            self.language_pending = None;
             gui::intl::uninstall();
-        } else if let Some(&(_, kept)) = self.languages.iter().find(|(v, _)| *v == value) {
+        } else if let Some(&(_, kept)) = self.languages.iter().find(|(v, _)| *v == wanted) {
+            self.language_pending = None;
             gui::intl::install(kept);
         } else if self.languages.len() >= LANGUAGES_KEPT {
-            println!("[display] language {value}: {LANGUAGES_KEPT} languages read already - English until the display starts again");
+            self.language_pending = None;
+            println!("[display] language {wanted}: {LANGUAGES_KEPT} languages read already - English until the display starts again");
             gui::intl::uninstall();
         } else {
             let names = taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err());
             let Some(packages) = names.and_then(|names| taaj::services::Services::new(names).lookup("packages").ok()) else {
-                println!("[display] language {value}: no /system yet - read when it is");
+                // Said once, tried again a while on (`tick`), as the
+                // menu's entries are.
+                if self.language_pending.as_deref() != Some(value.as_str()) {
+                    println!("[display] language {wanted}: no /system yet - read when it is");
+                }
                 self.language_pending = Some(value);
+                self.language_retry_at = taaj::ticks() + MENU_FIRST_RETRY;
                 return;
             };
-            let files = taaj::files::Files::with_patience(packages, taaj::intl::PATIENCE);
+            self.language_pending = None;
+            // The menu's patience: the display's loop waits for it.
+            let files = taaj::files::Files::with_patience(packages, MENU_PATIENCE);
             let loaded = taaj::intl::load(&files, "display", &value, gui::intl::SYSTEM);
             let _ = taaj::close(packages);
             match loaded {
                 Some(translations) => {
                     let kept = gui::intl::keep(translations);
-                    self.languages.push((value.clone(), kept));
+                    self.languages.push((wanted, kept));
                     gui::intl::install(kept);
                 }
                 None => gui::intl::uninstall(),
@@ -3959,8 +3974,8 @@ impl Server {
             watched.retry(now);
         }
         // A language whose catalogues /system could not give yet.
-        if now >= self.menu_rest_until {
-            if let Some(value) = self.language_pending.take() {
+        if self.language_pending.is_some() && now >= self.language_retry_at {
+            if let Some(value) = self.language_pending.clone() {
                 self.set_language(value);
             }
         }
@@ -4972,7 +4987,7 @@ impl Server {
         self.close_desk_menu();
         let windows = self.desktop.stack().count();
         let ask = Confirm::new(power, windows);
-        println!("[display] the question: {} ({windows} window{} open)", ask.title(), if windows == 1 { "" } else { "s" });
+        println!("[display] the question: {} ({windows} window{} open)", ask.title_english(), if windows == 1 { "" } else { "s" });
         self.damage.add(ask.layout(self.desktop.screen()).panel);
         self.say(&ask.spoken());
         self.confirm = Some(ask);
@@ -4991,13 +5006,13 @@ impl Server {
             MenuAnswer::Chosen(power) => {
                 self.confirm = None;
                 self.damage.add(panel);
-                println!("[display] the question: {} - yes", ask.title());
+                println!("[display] the question: {} - yes", ask.title_english());
                 self.do_power(power);
             }
             MenuAnswer::Closed => {
                 self.confirm = None;
                 self.damage.add(panel);
-                println!("[display] the question: {} - cancelled", ask.title());
+                println!("[display] the question: {} - cancelled", ask.title_english());
                 self.say("cancelled");
             }
         }
@@ -5025,8 +5040,9 @@ impl Server {
         self.damage.add(menu.area());
         println!("[display] desk menu opened at ({}, {}){}", menu.area().x, menu.area().y, if keys { " by a key" } else { "" });
         let items: Vec<&str> = DeskItem::ALL.iter().map(|item| item.label(self.icons_by_name)).collect();
-        let first = if keys { format!(" {} chosen.", DeskItem::ALL[0].label(self.icons_by_name)) } else { String::new() };
-        self.say(&format!("Desktop menu: {}.{first}", items.join(", ")));
+        // Said in the language (K307), as the rows are shown.
+        let first = if keys { gui::intl::trf!(" {item} chosen.", item = DeskItem::ALL[0].label(self.icons_by_name)) } else { String::new() };
+        self.say(&gui::intl::trf!("Desktop menu: {items}.{first}", items = items.join(", "), first = first));
         self.desk_menu = Some(menu);
     }
 
@@ -5035,7 +5051,7 @@ impl Server {
     fn drop_overlays(&mut self, why: &str) {
         if let Some(ask) = self.confirm.take() {
             self.damage.add(ask.layout(self.desktop.screen()).panel);
-            println!("[display] the question: {} - closed for {why}", ask.title());
+            println!("[display] the question: {} - closed for {why}", ask.title_english());
         }
         if self.desk_menu.is_some() {
             println!("[display] desk menu closed for {why}");
@@ -5066,12 +5082,12 @@ impl Server {
                 self.hush();
             }
             MenuAnswer::Chosen(item) => {
-                println!("[display] desk menu: {}", item.label(self.icons_by_name));
+                println!("[display] desk menu: {}", item.name(self.icons_by_name));
                 self.close_desk_menu();
                 match item.program() {
                     Some(program) => {
                         if self.ask_shell(program) {
-                            self.say(&format!("{}, starting", item.label(self.icons_by_name)));
+                            self.say(&gui::intl::trf!("{item}, starting", item = item.label(self.icons_by_name)));
                         }
                     }
                     None => {
@@ -9265,6 +9281,7 @@ fn main() -> i64 {
         language_setting: None,
         languages: Vec::new(),
         language_pending: None,
+        language_retry_at: 0,
         installed: Vec::new(),
         desk_items: Vec::new(),
         desk: look::DeskIcons::new(),
@@ -9567,6 +9584,7 @@ fn main() -> i64 {
         let due = server.chrome_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.installed_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.language_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = if server.language_pending.is_some() { due.min(server.language_retry_at) } else { due };
         let due = server.desk_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         // And the kept wallpaper asked for, a moment after it changed.
         let due = server.wallpaper_due.map_or(due, |at| due.min(at));

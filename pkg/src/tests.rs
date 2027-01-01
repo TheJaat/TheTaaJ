@@ -345,10 +345,18 @@ fn the_policy_file() {
 
 #[test]
 fn catalogues_only_of_the_packages_own_domain() {
-    assert!(catalogue_allowed("notes", "share/locale/de/LC_MESSAGES/notes.mo"));
-    assert!(catalogue_allowed("locale", "share/locale/de/LC_MESSAGES/taaj.mo"));
-    assert!(!catalogue_allowed("notes", "share/locale/fr/LC_MESSAGES/taaj.mo"), "the system's words from another package");
-    assert!(!catalogue_allowed("notes", "share/locale/de/LC_MESSAGES/other.mo"));
-    assert!(catalogue_allowed("notes", "share/locale/de/LC_MESSAGES/README"), "not a catalogue");
-    assert!(catalogue_allowed("notes", "share/notes/taaj.mo") && catalogue_allowed("notes", "bin/notes"));
+    let file = Kind::File;
+    assert!(catalogue_allowed("notes", "share/locale/de/LC_MESSAGES/notes.mo", file));
+    assert!(catalogue_allowed("locale", "share/locale/de/LC_MESSAGES/taaj.mo", file));
+    assert!(!catalogue_allowed("notes", "share/locale/fr/LC_MESSAGES/taaj.mo", file), "the system's words from another package");
+    assert!(!catalogue_allowed("taaj", "share/locale/fr/LC_MESSAGES/taaj.mo", file), "a package named as the system's domain");
+    assert!(!catalogue_allowed("notes", "share/locale/de/LC_MESSAGES/other.mo", file));
+    assert!(catalogue_allowed("notes", "share/locale/de/LC_MESSAGES/README", file), "not a catalogue");
+    assert!(catalogue_allowed("notes", "share/notes/taaj.mo", file) && catalogue_allowed("notes", "bin/notes", file));
+    // Links at, under or above share/locale (the code review's finding 2).
+    for path in ["share/locale/fr", "share/locale/fr/LC_MESSAGES", "share/locale", "share", "share/locale/fr/LC_MESSAGES/notes.mo"] {
+        assert!(!catalogue_allowed("notes", path, Kind::Link), "a link at {path}");
+    }
+    assert!(catalogue_allowed("notes", "share/notes/fr", Kind::Link) && catalogue_allowed("notes", "share/localex", Kind::Link));
+    assert!(catalogue_allowed("notes", "share/locale/fr", Kind::Directory));
 }

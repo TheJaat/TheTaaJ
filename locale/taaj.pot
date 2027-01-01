@@ -8,6 +8,10 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
+#: user/src/bin/display.rs:5044
+msgid " {item} chosen."
+msgstr ""
+
 #: user/src/bin/settings.rs:685
 msgid "(not given the system's handle: no more to say)"
 msgstr ""
@@ -41,15 +45,15 @@ msgstr ""
 msgid "Any picture: wallpaper PATH"
 msgstr ""
 
-#: gui/src/deskmenu.rs:248
+#: gui/src/deskmenu.rs:258
 msgid "Are you sure?"
 msgstr ""
 
-#: gui/src/deskmenu.rs:54
+#: gui/src/deskmenu.rs:59
 msgid "Arrange icons as installed"
 msgstr ""
 
-#: gui/src/deskmenu.rs:55
+#: gui/src/deskmenu.rs:60
 msgid "Arrange icons by name"
 msgstr ""
 
@@ -85,7 +89,7 @@ msgstr ""
 msgid "Calendar"
 msgstr ""
 
-#: gui/src/deskmenu.rs:285
+#: gui/src/deskmenu.rs:295
 #: gui/src/look.rs:1450
 msgid "Cancel"
 msgstr ""
@@ -94,7 +98,7 @@ msgstr ""
 msgid "Centre"
 msgstr ""
 
-#: gui/src/deskmenu.rs:51
+#: gui/src/deskmenu.rs:56
 msgid "Change wallpaper..."
 msgstr ""
 
@@ -108,6 +112,10 @@ msgstr ""
 
 #: user/src/bin/settings.rs:332
 msgid "Desktop"
+msgstr ""
+
+#: user/src/bin/display.rs:5045
+msgid "Desktop menu: {items}.{first}"
 msgstr ""
 
 #: gui/src/apps.rs:286
@@ -241,7 +249,7 @@ msgstr ""
 msgid "Memory: {total} MiB, {free} MiB free"
 msgstr ""
 
-#: user/src/bin/display.rs:7579
+#: user/src/bin/display.rs:7595
 msgid "Menu."
 msgstr ""
 
@@ -265,7 +273,7 @@ msgstr ""
 msgid "No volume to set: {why}"
 msgstr ""
 
-#: gui/src/deskmenu.rs:255
+#: gui/src/deskmenu.rs:265
 msgid "No windows are open."
 msgstr ""
 
@@ -281,7 +289,7 @@ msgstr ""
 msgid "Open"
 msgstr ""
 
-#: gui/src/deskmenu.rs:53
+#: gui/src/deskmenu.rs:58
 msgid "Open terminal"
 msgstr ""
 
@@ -330,7 +338,7 @@ msgstr ""
 msgid "Restart"
 msgstr ""
 
-#: gui/src/deskmenu.rs:246
+#: gui/src/deskmenu.rs:256
 msgid "Restart the computer?"
 msgstr ""
 
@@ -346,7 +354,7 @@ msgstr ""
 msgid "Search"
 msgstr ""
 
-#: gui/src/deskmenu.rs:52
+#: gui/src/deskmenu.rs:57
 #: gui/apps/settings.entry:3
 msgid "Settings"
 msgstr ""
@@ -359,7 +367,7 @@ msgstr ""
 msgid "Shut down"
 msgstr ""
 
-#: gui/src/deskmenu.rs:247
+#: gui/src/deskmenu.rs:257
 msgid "Shut down the computer?"
 msgstr ""
 
@@ -444,7 +452,7 @@ msgstr ""
 msgid "TrueType"
 msgstr ""
 
-#: user/src/bin/display.rs:8312
+#: user/src/bin/display.rs:8328
 msgid "Type to search"
 msgstr ""
 
@@ -580,7 +588,7 @@ msgstr ""
 msgid "normal"
 msgstr ""
 
-#: user/src/bin/display.rs:5408
+#: user/src/bin/display.rs:5424
 msgid "nothing found for {query}"
 msgstr ""
 
@@ -611,7 +619,7 @@ msgstr ""
 msgid "quiet"
 msgstr ""
 
-#: user/src/bin/display.rs:5407
+#: user/src/bin/display.rs:5423
 msgid "search cleared"
 msgstr ""
 
@@ -637,6 +645,10 @@ msgstr ""
 msgid "your picture"
 msgstr ""
 
+#: user/src/bin/display.rs:5090
+msgid "{item}, starting"
+msgstr ""
+
 #: user/src/bin/settings.rs:448
 msgid "{ms} ms"
 msgstr ""
@@ -649,7 +661,7 @@ msgstr ""
 msgid "{name}, opening"
 msgstr ""
 
-#: user/src/bin/display.rs:5406
+#: user/src/bin/display.rs:5422
 msgid "{name}, {index} of {count}"
 msgstr ""
 
@@ -701,7 +713,7 @@ msgstr ""
 msgid "{name}: {word} ({value})"
 msgstr ""
 
-#: gui/src/deskmenu.rs:256
+#: gui/src/deskmenu.rs:266
 msgid "{n} window is open: work not saved in it is lost."
 msgid_plural "{n} windows are open: work not saved in them is lost."
 msgstr[0] ""
@@ -711,7 +723,7 @@ msgstr[1] ""
 msgid "{program} did not start: {why}"
 msgstr ""
 
-#: gui/src/deskmenu.rs:277
+#: gui/src/deskmenu.rs:287
 msgid "{title} {detail} Enter: {action}. Escape: cancel."
 msgstr ""
 

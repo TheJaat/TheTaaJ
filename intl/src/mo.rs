@@ -132,7 +132,7 @@ fn key_of(original: &[u8]) -> &[u8] {
 
 /// The header's charset, if it names one.
 fn charset(header: &str) -> Option<&str> {
-    let line = header.lines().find(|line| line.len() >= 13 && line[..13].eq_ignore_ascii_case("Content-Type:"))?;
+    let line = header.lines().find(|line| line.get(..13).is_some_and(|name| name.eq_ignore_ascii_case("Content-Type:")))?;
     let at = line.to_ascii_lowercase().find("charset=")?;
     Some(line[at + 8..].split(|c: char| c == ';' || c.is_whitespace()).next().unwrap_or(""))
 }
@@ -415,6 +415,10 @@ pub(crate) mod tests {
         assert_eq!(refusal(&build(&[(b"", latin), (b"a", b"b")], false)), Some(Refusal::Charset));
         assert_eq!(refusal(&build(&[(b"", b"Plural-Forms: nplurals=2; plural=n/;\n"), (b"a", b"b")], false)), Some(Refusal::PluralRule));
         assert!(refusal(&build(&[(b"", b"Project-Id-Version: x\n")], false)).is_none(), "no charset named: UTF-8");
+        // A character across byte 13 of a header line (the review's
+        // finding 1): sliced there, it panicked.
+        assert!(refusal(&build(&[(b"", "Content-Typ\u{e9}: x\n".as_bytes())], false)).is_none());
+        assert!(refusal(&build(&[(b"", "Content-Type\u{e9}: x\n".as_bytes())], false)).is_none());
     }
 
     #[test]

@@ -117,6 +117,20 @@ fn domain(translations: &'static Translations, name: Option<&str>) -> Option<&'s
     }
 }
 
+/// The domains a lookup tries: `name`'s; or for the default domain, the
+/// program's and then the system's - the toolkit's own words (the
+/// panel's, a dialog's Cancel) are looked up in the default domain by
+/// gui's helpers, and a packaged program's default domain is its own
+/// (the code review's finding 9).
+fn domains(translations: &'static Translations, name: Option<&str>) -> impl Iterator<Item = &'static Domain> {
+    let first = domain(translations, name);
+    let system = match (name, first) {
+        (None, Some(d)) if d.name != SYSTEM => domain(translations, Some(SYSTEM)),
+        _ => None,
+    };
+    first.into_iter().chain(system)
+}
+
 /// The lookup behind every macro: `message` (in `context`) in `name`'s
 /// catalogues (None: the default domain), or `message` itself.
 /// `quiet`: a miss is not reported (a string that was never meant to be
@@ -126,7 +140,7 @@ pub fn lookup<'a>(name: Option<&str>, context: Option<&str>, message: &'a str, q
         return message;
     }
     let Some(translations) = current() else { return message };
-    if let Some(found) = domain(translations, name).and_then(|d| d.get(context, message, Syntax::Braces)) {
+    if let Some(found) = domains(translations, name).find_map(|d| d.get(context, message, Syntax::Braces)) {
         return found;
     }
     if let (false, Some(missed)) = (quiet, translations.missed) {
@@ -139,7 +153,7 @@ pub fn lookup<'a>(name: Option<&str>, context: Option<&str>, message: &'a str, q
 pub fn lookup_plural<'a>(name: Option<&str>, context: Option<&str>, message: &'a str, plural: &'a str, n: u64) -> &'a str {
     let english = if n == 1 { message } else { plural };
     let Some(translations) = current() else { return english };
-    if let Some(found) = domain(translations, name).and_then(|d| d.get_plural(context, message, plural, n, Syntax::Braces)) {
+    if let Some(found) = domains(translations, name).find_map(|d| d.get_plural(context, message, plural, n, Syntax::Braces)) {
         return found;
     }
     if let Some(missed) = translations.missed {
@@ -270,6 +284,8 @@ mod tests {
         assert_eq!(trc!("menu", "Open"), "Öffnen");
         assert_eq!(dtr(SYSTEM, ", button"), ", Schaltfläche");
         assert_eq!(dtr(SYSTEM, "Settings"), "Settings", "not in that domain");
+        assert_eq!(tr!(", button"), ", Schaltfläche", "the default domain's miss looked up in the system's");
+        assert_eq!(dtr("app", ", button"), ", button", "a domain named: that one only");
         assert_eq!(dtr("nobody", "Settings"), "Settings");
         assert_eq!(trf!("Remove {name}?", name = "a.txt"), "a.txt entfernen?");
         assert_eq!(trnf!("{n} file", "{n} files", 3, n = 3), "3 Dateien");

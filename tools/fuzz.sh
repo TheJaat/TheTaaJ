@@ -68,7 +68,9 @@ seed() { # seed TARGET DIR
     intl)
         # The catalogues the build compiles (K307, i18n-1: German and the
         # pseudo-locale), so the fuzzer starts from whole .mo files.
-        cp "$ROOT"/build/locale/*.mo "$2"/ 2>/dev/null
+        for mo in "$ROOT"/build/locale/*/LC_MESSAGES/taaj.mo; do
+            [ -f "$mo" ] && cp "$mo" "$2/$(basename "$(dirname "$(dirname "$mo")")").mo"
+        done
         ;;
     png | jpeg)
         # The image crate's own test pictures (K122): every PNG colour

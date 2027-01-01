@@ -7273,6 +7273,17 @@ $(IPADIC_WORDS): tools/ipadic.sh tools/mkimewords/src/main.rs tools/mkimewords/C
 .PHONY: ipadic-words
 ipadic-words: $(IPADIC_WORDS)
 
+# The system in another language (K307, i18n-1): German after
+# `setting set language de`, the pseudo-locale with no string missed,
+# English again (lang-test.sh says the steps). The locale package in use
+# on its disk, as on the run disk.
+LANG64_LOG = $(BUILD_DIR)/lang64.log
+lang64-test: iso64 cprogs64 tfstool-rs locale-package64
+	$(call make-test-disk,$(LANG64_LOG).disk)
+	$(call put-locale-package,$(LANG64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/lang-test.sh x86_64 $(ISO64_IMG) $(LANG64_LOG).disk $(LANG64_LOG)
+	@echo "lang64-test passed"
+
 languages64-test: iso64 cprogs64 tfstool-rs $(IPADIC_WORDS)
 	$(call make-test-disk,$(LANGUAGES64_LOG).disk,$(LANGUAGES_DISK_BLOCKS),ime)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(LANGUAGES64_LOG).disk > /dev/null
@@ -9485,7 +9496,7 @@ locale-package64 locale-package-aarch64: tfstool-rs locale-catalogues
 	@$(PKGTOOL) pack $(LOCALE_PKG) --key $(SIGNING_KEY).seed --name locale --version $(PACKAGE_VERSION) \
 	    --summary "the system's translations: $(LOCALE_LANGUAGES)" --dir share --dir share/locale \
 	    $(foreach lang,$(LOCALE_LANGUAGES),--dir share/locale/$(lang) --dir share/locale/$(lang)/LC_MESSAGES --file share/locale/$(lang)/LC_MESSAGES/taaj.mo=$(LOCALE_DIR)/$(lang)/LC_MESSAGES/taaj.mo) > /dev/null
-.PHONY: locale-check locale-catalogues locale-package64 locale-package-aarch64 i18n-host-test
+.PHONY: locale-check locale-catalogues locale-package64 locale-package-aarch64 i18n-host-test lang64-test
 # put-locale-package DISK: the locale package, in use on DISK.
 put-locale-package = $(call put-store-package,$(1),$(LOCALE_PKG),locale)
 # The translations' host tests (K307): the tool's own, the catalogues
@@ -11638,6 +11649,7 @@ TEST64_PARTS = \
 	aarch64-edit-test \
 	languages64-test \
 	aarch64-languages-test \
+	lang64-test \
 	cxx64-test \
 	aarch64-cxx-test \
 	pipe64-test \

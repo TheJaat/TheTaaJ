@@ -72,7 +72,7 @@ pub fn start(program: &str, domain: &str) -> Option<&'static str> {
         return None;
     }
     let Some(packages) = crate::services().and_then(|services| services.lookup("packages").ok()) else {
-        log(&format!("{program}: {value}: no /system to read catalogues from: English"));
+        log(&format!("{program}: {}: no /system to read catalogues from: English", intl::language::wanted(&value).join(":")));
         return None;
     };
     let files = Files::with_patience(packages, PATIENCE);
@@ -92,6 +92,10 @@ pub fn load(files: &Files, program: &str, value: &str, domain: &str) -> Option<T
     if wanted.is_empty() || !intl::language::is_domain(domain) {
         return None;
     }
+    // The setting's value only as intl took it - checked names - in the
+    // log and as the language's name (the code review's finding 6: a
+    // value with a newline in it could have written a line of its own).
+    let value = wanted.join(":");
     let mut domains = Vec::new();
     let mut found = 0;
     for name in [domain, intl::SYSTEM] {
@@ -121,7 +125,7 @@ pub fn load(files: &Files, program: &str, value: &str, domain: &str) -> Option<T
         log(&format!("{program}: {value}: no catalogue: English"));
         return None;
     }
-    Some(Translations { language: String::from(value), domains, missed: Some(missed) })
+    Some(Translations { language: value, domains, missed: Some(missed) })
 }
 
 /// The catalogue at `path` under /system: None if there is none; read
