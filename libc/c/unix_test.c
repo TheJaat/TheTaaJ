@@ -201,6 +201,11 @@ static void patterns(void)
         {"\\[a]", "[a]"}, {"[\\]]", "]"}, {"*/*", "a/b"}, {"*", "a/b"}, {"a/*", "a/.b"}, {"a?b", "a/b"},
         {"a[/]b", "a/b"}, {"src/*.c", "src/x.c"}, {"*.[ch]", "x.h"}, {"*.[ch]", "x.o"}, {"x*y*z", "xyz"},
         {"*x", "xxxx"}, {"*?*", "ab"}, {"a*", "a"},
+        /* Character classes (libc-conf-1). */
+        {"[[:alpha:]]", "a"}, {"[[:alpha:]]", "1"}, {"[[:digit:]x]", "x"}, {"[![:digit:]]", "7"},
+        {"*[[:alpha:]]/*[[:alnum:]]", "a/b"}, {"[[:upper:][:punct:]]", "!"}, {"[[:space:]]", " "},
+        {"[[:xdigit:]]", "G"}, {"[[:nope:]]", "n"}, {"[[:alpha:]", "a"}, {"[[:alpha]", "a"},
+        {"[a[:digit:]]", "5"}, {"[[:blank:]]", "\t"}, {"[[:lower:]]", "A"},
     };
     int flags[] = {0, T_PATHNAME, T_PERIOD, T_PATHNAME | T_PERIOD, T_NOESCAPE};
     int host[] = {0, FNM_PATHNAME, FNM_PERIOD, FNM_PATHNAME | FNM_PERIOD, FNM_NOESCAPE};

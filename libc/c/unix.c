@@ -3,6 +3,7 @@
  * getopt (unistd.h), the environment (stdlib.h), fnmatch (fnmatch.h)
  * and glob (glob.h); and popen and pclose (stdio.h), around spawn.rs. */
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -612,6 +613,24 @@ int putenv(char *entry)
 /* Whether c is in the bracket expression at *pattern (just past '['),
  * and where it ends: *pattern is left past its ']'. -1 if it does not
  * end - then '[' is taken as itself. */
+/* Whether c is in the class named by the `length` bytes at name
+ * ("alpha" of "[:alpha:]"); -1 for a name POSIX does not give. */
+static int in_class(const char *name, size_t length, char c)
+{
+    static const struct {
+        const char *name;
+        int (*test)(int);
+    } classes[] = {
+        {"alnum", isalnum}, {"alpha", isalpha}, {"blank", isblank}, {"cntrl", iscntrl},
+        {"digit", isdigit}, {"graph", isgraph}, {"lower", islower}, {"print", isprint},
+        {"punct", ispunct}, {"space", isspace}, {"upper", isupper}, {"xdigit", isxdigit},
+    };
+    for (size_t n = 0; n < sizeof classes / sizeof classes[0]; n++)
+        if (strlen(classes[n].name) == length && memcmp(classes[n].name, name, length) == 0)
+            return classes[n].test((unsigned char)c) != 0;
+    return -1;
+}
+
 static int bracket(const char **pattern, char c, int flags)
 {
     const char *p = *pattern;
@@ -623,6 +642,24 @@ static int bracket(const char **pattern, char c, int flags)
     while (*p != ']' || first) {
         if (*p == '\0')
             return -1;
+        /* A character class, "[:alpha:]" (libc-conf-1): one of POSIX's
+         * twelve names, else the bracket is no bracket (as glibc). */
+        const char *end = p + 2;
+        if (p[0] == '[' && p[1] == ':')
+            while (*end != '\0' && !(end[0] == ':' && end[1] == ']'))
+                end++;
+        /* "[:" with no ":]" after it is no class: its '[' a character. */
+        if (p[0] == '[' && p[1] == ':' && *end != '\0') {
+            const char *name = p + 2;
+            int in = in_class(name, (size_t)(end - name), c);
+            if (in < 0)
+                return -1;
+            if (in)
+                found = 1;
+            p = end + 2;
+            first = 0;
+            continue;
+        }
         char low = *p++;
         if (low == '\\' && !(flags & FNM_NOESCAPE) && *p != '\0')
             low = *p++;
@@ -704,8 +741,9 @@ static int match(const char *pattern, const char *string, const char *start, int
 }
 
 /* Whether string matches the shell wildcard pattern: 0, or FNM_NOMATCH.
- * FNM_PATHNAME, FNM_PERIOD and FNM_NOESCAPE as POSIX says; no
- * character classes ("[[:digit:]]"). */
+ * FNM_PATHNAME, FNM_PERIOD and FNM_NOESCAPE as POSIX says; character
+ * classes ("[[:digit:]]") but not collating symbols or equivalence
+ * classes ("[[.a.]]", "[[=a=]]": only the C locale's characters here). */
 int fnmatch(const char *pattern, const char *string, int flags)
 {
     return match(pattern, string, string, flags);
