@@ -1,5 +1,18 @@
 # Making a windowed application for TheTaaJ
 
+## Quick start
+
+```sh
+tools/new-app.py myapp                 # a Rust application (--c: one in C on libtaajui)
+make user64                            # a quick check that it compiles (the user programs; + taajui64 for C)
+make run64                             # build everything and boot; in the terminal it opens with: myapp &
+make app64-test APP=myapp              # its boot test: builds the system, boots a PC (minutes)
+```
+
+`tools/new-app.py` writes a small working application - a window with a label, a text field, a button, a list, a menu bar and an About dialog (in C: About and Quit buttons, and an About window) - registers it (its manifest, its menu entry, the Makefile), writes its boot test, and prints what it made and what to do next. Edit `user/src/bin/myapp.rs` (`taajui/c/myapp.c` with `--c`): every part has a comment marked "Change:". The `&` after the name gives the shell back while the window is open. The boot test's log is `build/app64-myapp.log`; on a machine others share, run it under the test lock as any boot test. `--title "My App"` gives what the menu shows; `--dry-run` only says what it would make. It never overwrites anything. More in "The template" below.
+
+## The guide
+
 This guide makes a small application step by step: `greet`, a window with a field for a name, a button and a greeting (`user/src/bin/greet.rs`). It is built only on the toolkit's **stable interface**, version 1 (`gui::toolkit::VERSION`). The boot test `edit64-test` starts it, types a name and checks the greeting, so the guide and the program cannot drift apart unnoticed.
 
 ## What you need
@@ -205,6 +218,62 @@ taaj_ui_signal_connect(window, TAAJ_UI_SIGNAL_THEME, theme_changed, NULL);
 - Every call checks what it is given: a NULL, a stale handle, a widget of the wrong kind, an index out of range is an error code (negative `TAAJ_UI_E*`), or NULL with `taaj_ui_last_error()` for a call that makes an object. Nothing unwinds into C: a bug in the library itself ends the program with `[taajui] panic: ...` on standard error (and `libtaajui panic: ...` in the system log).
 - One thread. Handlers run between events with nothing held, and may call anything but run the loop again or destroy the app (`TAAJ_UI_EBUSY`).
 
+## The template (app-template-1)
+
+`tools/new-app.py NAME [--c] [--title TITLE] [--dry-run]` makes everything this guide describes for a new application, in one step, as a starting point:
+
+| What | Where | What to change |
+|---|---|---|
+| The application, in Rust on the stable toolkit only | `user/src/bin/NAME.rs` | everything: each part is marked "Change:" |
+| or, with `--c`, in C on libtaajui | `taajui/c/NAME.c` | the same |
+| Its manifest: `uses windows` | `user/manifests/NAME.manifest` | more `uses` lines, if it needs files or the network |
+| Its menu entry (TITLE, `icon app`, `category accessories`), one of the system's optional entries: shown when NAME is installed | `gui/apps/optional/NAME.entry`, listed in `gui::apps::OPTIONAL` | the icon and group (the list above) |
+| The shell's manifest list | a line in `user/manifests/list.rs`, in byte order | - |
+| The disk's list | `APP_PROGRAMS += NAME` (Rust) or `C_APP_PROGRAMS += NAME` (C), above the Makefile's line `# new-app: the applications' lines go above this one` | - |
+| Its boot test | `tools/app-tests/NAME-test.sh`, run by `make app64-test APP=NAME` | the steps and checks, as the application changes |
+
+NAME is lowercase letters, digits and `-`, starting with a letter, at most 24 - not a name the tree has already (a program in the Makefile's lists or put on the disks by name, a package, a manifest, a menu entry, a shell command, builtin or reserved word), nor one Cargo refuses for a program (`build`, `deps`, `examples`, `incremental`). TITLE is what the menu shows and the window's title: letters, digits, single spaces and `. _ : ; ! ? ( ) + & / -`, at most 24, no `??` (a C trigraph), and not a name a menu entry shows already. The tool refuses - and writes nothing - when a file it would make is there already or a line it would add is there; otherwise it makes them all (undone if anything fails half way) and lists each file made and each line added, so that all of it can be taken away again. It never runs `make`. The tool's own host tests, on scratch copies of the files it reads and changes: `make new-app-host-test`.
+
+**What the application does as made.** A label; a text field and an Add button that put lines in a list (Enter in the field, or the button); Enter on a row of the list says it. The Rust one has a menu bar - File > Quit, Help > About, the About a `Dialog` - opened by a click on a title or Ctrl+B (`App` gives a program no function keys, so F10, the editor's key, cannot open it). libtaajui has no menu bar or dialog yet, so the C one has About and Quit buttons at the top instead, and its About is a small window of its own (OK, Enter or Escape close it). Both: Tab and Shift+Tab move the focus; Escape closes an open menu or the About (in C, pressed in either window), and otherwise ends the program, as do Ctrl+Q and the close box. Both follow the theme - the widgets by themselves, and a line under the menu bar (the buttons, in C) drawn in `Role::Accent` / `TAAJ_UI_COLOR_ACCENT`, drawn again when the user switches light, dark, high contrast or the accent colour. The screen reader says the widget with the focus (Rust: `app.read`). Each thing it does is a `[NAME] ...` line in the log.
+
+**Its boot test** (`make app64-test APP=NAME`: the system built, a test disk with NAME on it, a PC booted, about two minutes): starts NAME from the shell (`NAME &`), types `milk` and Enter, `eggs`, Tab and space (the Add button), takes a picture of the screen, opens About (Rust: Ctrl+B, Right, Enter; C: Shift+Tab three times to About, space), closes it with Escape, ends NAME with Escape; then turns high contrast on and starts NAME again from the panel's menu (Ctrl+Escape, its name; Enter once the menu has chosen TITLE), sees it say the theme, ends it with Ctrl+Q. It then reads the log for each step, and the picture for the window's background and the accent line in the dark theme's colours. Each key waits for the line the program writes when it is ready for the next (`see:`, `next:` - `kernel64/scripts/qemu-boot.sh` says them all), so when the program changes, change its lines and the test together. It is not in `make test64`: each application's author runs their own. If the menu's search for NAME chooses another entry first (a name that another entry's name starts with: `note` and Notes), the test stops at that step and says so - pick another name, or add `down` keys before the Enter.
+
+**On other CPUs.** A Rust application is a program of `user/` like any other, so it is built for every CPU the system is (`make user-aarch64`, and the RISC-V, i686 and ARMv7 builds take every `user/src/bin` program) and goes on the RISC-V run disk with the other applications: keep it to the toolkit, which builds everywhere. A C one is built for the PC and AArch64 (`taajui64`, `taajui-aarch64`).
+
+**Taking one away.** Delete the four new files (and `tools/app-tests/` if it is then empty) and the four lines the tool listed - one in `list.rs`, one in `apps.rs`, two (a comment and the variable) in the Makefile. `git status` shows them all while they are not committed.
+
+## What the toolkit has
+
+The UI elements there are today, read from `gui/src/widgets.rs`, `gui/src/toolkit.rs`, `user/src/app.rs` (Rust) and `libc/include/taaj/ui.h` with `gui/src/ui` (C) - "stable" is the section below:
+
+| Element | Rust (`taaj::app`, `gui::widgets`, `gui::toolkit`) | C (libtaajui, `taaj/ui.h`) |
+|---|---|---|
+| Window | `App::open` (one per `App`) | `taaj_ui_window_new` (up to 8) |
+| Label | `Widget::Label`; `toolkit::Label` (`draw`, `draw_large`) | `taaj_ui_label_new` |
+| Button | `toolkit::Button` in `Widget::Button` | `taaj_ui_button_new` |
+| One-line text field | `TextField` in `Widget::Field` (selection, copy, paste) | `taaj_ui_entry_new` |
+| Multi-line text | - (the editor's `gui::text::Editor` is not stable) | `taaj_ui_text_new` (a text view) |
+| List | `List` in `Widget::List` (scroll bar, wheel, indents, icon room) | `taaj_ui_list_new` |
+| Tree | `Tree` (drawn beside a form, not in it) | - |
+| Grid / table of cells | `Grid` (drawn beside a form) | - |
+| Check box | - | `taaj_ui_check_new` |
+| Menu (a pop-up list of choices) | `Menu` | - |
+| Menu bar | `MenuBar` | - |
+| Dialog | `Dialog::new` (a message and buttons), `Dialog::asking` (with a field) | - (a second window does) |
+| Layout | `column`, `row`, `inset`, `Size::Fixed`/`Fill`, `spacing_to_fit` | vertical and horizontal boxes (`taaj_ui_box_new`) |
+| Scrolling | a `List`'s and a `Tree`'s own | a scroll area (`taaj_ui_scroll_new`) round any widget |
+| Drawing | `App::draw_with` (a `gfx::Surface`), `draw_picture`, `icon` | a drawing area and its canvas (`taaj_ui_drawing_new`; rectangles, lines, text, RGBA pictures) |
+| Keyboard focus | `Form` (Tab, Shift+Tab, a click) | automatic (Tab, `taaj_ui_widget_grab_focus`) |
+| Theme | `Theme::role`, `Theme::metric`, `AppEvent::Theme` | `taaj_ui_theme_color`, `_metric`, `_flags`, `TAAJ_UI_SIGNAL_THEME` |
+| Timers | `App::next_until`, `App::next_or` | `taaj_ui_timer_add` |
+| Clipboard | `AppEvent::Paste`, `AppEvent::Copy` | the entry's and text view's own; `TAAJ_UI_SIGNAL_COPY`/`_CUT`/`_PASTE` |
+| Files the user picks | `App::choose_open`, `choose_save` (and `_of`) | `taaj_ui_choose_open`, `_save` |
+| Files dropped | `App::take_drops`, `AppEvent::Dropped` (the file itself) | only the path, as a paste (`TAAJ_UI_SIGNAL_PASTE`) |
+| Notification, attention | `App::notify`, `App::attention` | - |
+| Screen reader | `App::read`, `App::say` | - |
+
+Not there yet, in either: slider, progress bar, spin box, radio buttons, combo box or drop-down list, tabs, tool tips, toolbar, status bar, date picker, colour picker, a password field, a split pane. (Tool tips and menus as pop-up windows of their own exist in the window protocol - `taaj::window::Window::popup`, K233 - but not in the toolkit; the editor draws its own status line.) A program can draw any of them itself meanwhile (`App::draw_with`, or a C drawing area), in the theme's colours.
+
 ## What is stable
 
 `gui::toolkit::VERSION` is (major, minor). **Stable** - an application may rely on it within one major version:
@@ -246,3 +315,4 @@ Writing the lock refuses a version that does not fit the change. Since 3.1 the c
 - An entry's icon and category, shown in the menu (the format passes them over today).
 - Themes beyond dark, light and high contrast (accent colours, K231), and a theme with larger text: the roles and metrics are ready for them.
 - libtaajui (the C interface, above): the theme by role in 1.3 (`k275-theme-1`); the clipboard came in 1.1 (`k275-capi-2`), the file chooser and the shared `libtaajui.so.1` in 1.2 (`k275-chooser-1`). Left: a dynamic `notes` on a disk with the `taajui` package, booted (built and linked by imaged's linker on the host only).
+- The template (app-template-1): libtaajui's menu bar and dialogs, so that the C template has what the Rust one has; function keys on `App` (F10 for the menu bar, as the editor has); an AArch64 boot of an application's test (`app64-test` is the PC's); the elements "What the toolkit has" lists as not there yet.

@@ -1282,6 +1282,15 @@ DISK_PROGRAMS += fstrim quota growfs
 APP_PROGRAMS += video
 # A drawing program (K236, paint-1): PNG files, saved with image::png::encode.
 APP_PROGRAMS += paint
+# The applications made by tools/new-app.py (app-template-1; docs/app-guide.md,
+# "The template"): a Rust one is `APP_PROGRAMS += NAME` (user/src/bin/NAME.rs),
+# a C one on libtaajui `C_APP_PROGRAMS += NAME` (taajui/c/NAME.c, built by
+# taajui64 and taajui-aarch64 as notes is, and put on the run disks beside
+# the other programs). Each is booted by `make app64-test APP=NAME`, which
+# runs its own tools/app-tests/NAME-test.sh. The tool adds its lines just
+# above the marker line under this one - keep the marker.
+C_APP_PROGRAMS =
+# new-app: the applications' lines go above this one
 # The video player's test film (video-1): made here, never downloaded -
 # 3 s of 160x120 Motion JPEG at 10 frames a second with a 440 Hz tone.
 TEST_CLIP = $(BUILD_DIR)/test-clip.avi
@@ -1638,7 +1647,7 @@ run-disk: $(SAMPLES_MADE) user64 cprogs64 taajui64 pdpmake64 tcc64 cxx64 zlib64 
 	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS) $(PAGED_DISK_PROGRAMS); do \
 	    $(call put-signed-program,$(RUN_DISK),$$program,$(USER_BIN)/$$program) || exit 1; \
 	done
-	@for program in $(C_PROGRAMS); do \
+	@for program in $(C_PROGRAMS) $(if $(filter yes,$(HAVE_CC)),$(C_APP_PROGRAMS)); do \
 	    $(call put-signed-program,$(RUN_DISK),$$program,$(C_BIN)/$$program) || exit 1; \
 	done
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_DISK) $(TZ_RUN_ZONES)
@@ -1950,6 +1959,12 @@ ifeq ($(HAVE_CC),yes)
 	@echo "  CC      $(NOTES_C)"
 	@clang $(TAAJ_CFLAGS) -c $(NOTES_C) -o $(C_BIN)/notes.o
 	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/notes.o $(TAAJUI_LDLIBS) -o $(C_BIN)/notes
+	@# The C applications tools/new-app.py made (C_APP_PROGRAMS), as notes.
+	@for app in $(C_APP_PROGRAMS); do \
+	    echo "  CC      $(TAAJUI_DIR)/c/$$app.c"; \
+	    clang $(TAAJ_CFLAGS) -c $(TAAJUI_DIR)/c/$$app.c -o $(C_BIN)/$$app.o \
+	        && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/$$app.o $(TAAJUI_LDLIBS) -o $(C_BIN)/$$app || exit 1; \
+	done
 else
 	@echo "Clang or lld not found: no libtaajui (sudo apt install clang lld)"
 endif
@@ -4380,6 +4395,11 @@ ifeq ($(HAVE_CC),yes)
 	@echo "  CC      $(NOTES_C) (AArch64)"
 	@clang $(TAAJ_A64_CFLAGS) -c $(NOTES_C) -o $(C_A64_BIN)/notes.o
 	@ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/notes.o $(TAAJUI_A64_A) $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/notes
+	@for app in $(C_APP_PROGRAMS); do \
+	    echo "  CC      $(TAAJUI_DIR)/c/$$app.c (AArch64)"; \
+	    clang $(TAAJ_A64_CFLAGS) -c $(TAAJUI_DIR)/c/$$app.c -o $(C_A64_BIN)/$$app.o \
+	        && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/$$app.o $(TAAJUI_A64_A) $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/$$app || exit 1; \
+	done
 else
 	@echo "Clang or lld not found: no libtaajui for AArch64 (sudo apt install clang lld)"
 endif
@@ -4421,7 +4441,7 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 taajui-aarch64 pdpmake-aarch64 tcc
 	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS) $(PAGED_DISK_PROGRAMS); do \
 	    $(call put-signed-program,$(RUN_A64_DISK),$$program,$(A64_USER_BIN)/$$program) || exit 1; \
 	done
-	@for program in $(C_PROGRAMS); do \
+	@for program in $(C_PROGRAMS) $(if $(filter yes,$(HAVE_CC)),$(C_APP_PROGRAMS)); do \
 	    $(call put-signed-program,$(RUN_A64_DISK),$$program,$(C_A64_BIN)/$$program) || exit 1; \
 	done
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_A64_DISK) $(TZ_RUN_ZONES)
@@ -7321,6 +7341,43 @@ edit64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(EDIT64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),greet)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/edit-test.sh x86_64 $(ISO64_IMG) $(EDIT64_LOG).disk $(EDIT64_LOG)
 	@echo "edit64-test passed"
+
+# An application's own boot test (app-template-1): `make app64-test
+# APP=NAME`, for an application tools/new-app.py made - a test disk with
+# NAME on it (a Rust one as edit64-test puts greet; a C one in /bin and
+# signed, as put-notes puts notes), booted by tools/app-tests/NAME-test.sh,
+# which the tool wrote with the application and which changes with it.
+# Not in test64: each application's author runs their own.
+APP64_LOG = $(BUILD_DIR)/app64-$(APP).log
+# What APP is, checked as make reads this - before the system is built
+# for it, so that a name mistyped costs nothing.
+ifneq ($(filter app64-test,$(MAKECMDGOALS)),)
+ifeq ($(APP),)
+$(error usage: make app64-test APP=NAME - an application tools/new-app.py made)
+endif
+ifeq ($(wildcard tools/app-tests/$(APP)-test.sh),)
+$(error app64-test: no tools/app-tests/$(APP)-test.sh - is $(APP) an application tools/new-app.py made?)
+endif
+ifeq ($(filter $(APP),$(APP_PROGRAMS) $(C_APP_PROGRAMS)),)
+$(error app64-test: $(APP) is in neither APP_PROGRAMS nor C_APP_PROGRAMS - the Makefile's new-app lines)
+endif
+ifneq ($(filter $(APP),$(C_APP_PROGRAMS)),)
+ifneq ($(HAVE_CC),yes)
+$(error app64-test: $(APP) is in C, and clang or ld.lld is not here (sudo apt install clang lld))
+endif
+endif
+endif
+.PHONY: app64-test
+app64-test: iso64 cprogs64 tfstool-rs $(if $(filter $(APP),$(C_APP_PROGRAMS)),taajui64)
+	$(call make-test-disk,$(APP64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),$(filter $(APP),$(APP_PROGRAMS)))
+	$(if $(filter $(APP),$(C_APP_PROGRAMS)),$(call sign-disk-for,$(APP64_LOG).disk,$(APP)=$(C_BIN)/$(APP)))
+	$(if $(filter $(APP),$(C_APP_PROGRAMS)),@$(TFSTOOL_RS) put $(APP64_LOG).disk bin/$(APP) $(C_BIN)/$(APP) > /dev/null)
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/app-tests/$(APP)-test.sh $(ISO64_IMG) $(APP64_LOG).disk $(APP64_LOG)
+	@echo "app64-test passed: $(APP)"
+# tools/new-app.py's host tests: on scratch copies, never this tree.
+.PHONY: new-app-host-test
+new-app-host-test:
+	python3 -I tools/new-app-test.py
 
 aarch64-edit-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
