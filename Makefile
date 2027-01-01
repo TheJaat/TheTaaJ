@@ -7768,6 +7768,9 @@ $(eval $(call webkit-port,libepoxy,,,testdata,programs))
 # The keymaps and their answer files, upstream's test data and its
 # tests that apply (built for TheTaaJ; testdata/) on the test disk.
 $(eval $(call webkit-port,libxkbcommon,,,testdata,programs,20))
+# nghttp2 1.72.0 (ports/nghttp2): libsoup's HTTP/2, the library only;
+# upstream's unit tests go on the test disk.
+$(eval $(call webkit-port,nghttp2,,,testdata,programs,15))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of

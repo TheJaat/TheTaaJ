@@ -1,0 +1,95 @@
+nghttp2 1.72.0 - an HTTP/2 library in C (framing, HPACK, flow control,
+streams), by Tatsuhiro Tsujikawa and the contributors. Licence: MIT
+(COPYING), which goes with the test disk as testdata/LICENSE and on
+WebKit's credits page.
+
+  from     https://github.com/nghttp2/nghttp2/releases/download/v1.72.0/nghttp2-1.72.0.tar.xz
+           sha256 19c0d906518f5bdd83d15a682380c5feada51af719ba80060d0d8b770ee7ef6e
+           (the latest release on 2027-01-01, published 2026-12-21).
+           The same SHA-256 is in the release's checksums.txt. The
+           tarball's signature (nghttp2-1.72.0.tar.xz.asc) was checked on
+           2027-01-01 in a scratch GnuPG home: a good signature by
+           Tatsuhiro Tsujikawa's key, primary fingerprint
+           F4F3 B914 74D1 EB29 889B D0EF 7E84 03D5 D673 C366 (signing
+           subkey 516B 6229 18D1 5C47 8AB1 EA3A 5339 A2BE 82E0 7DEC), the
+           key as GitHub publishes it for his account.
+           tools/build-nghttp2.sh checks the SHA-256 every time.
+
+Used by libsoup 3.8.2 (WebKit's Network process) for HTTP/2, over its
+own TLS streams (ALPN "h2"): a client session from
+nghttp2_session_client_new2, fed and drained with the older
+nghttp2_session_mem_recv and mem_send, requests by nghttp2_submit_request
+and nghttp2_submit_data (all in the library). libsoup sets the
+no_rfc9113_leading_and_trailing_ws_validation option only when its
+Meson check finds it: its port must see this nghttp2's header.
+
+The build (tools/build-nghttp2.sh): the release unchanged, no patch:
+nothing in the library reads the environment, opens a file, runs a
+program or loads code (the script checks its symbols: no getenv, open,
+openat, fopen, dlopen, dlsym, popen or system), and its clock is
+clock_gettime(CLOCK_MONOTONIC), with time() if that fails. nghttp2's
+CMakeLists.txt takes NDEBUG out of every build type, so its assertions
+stay in (upstream's choice, kept). By its own CMake files with the host's
+CMake and Ninja and tools/port-common.sh's toolchain file, release
+build, static: ENABLE_LIB_ONLY=ON (no nghttp, nghttpd, nghttpx, h2load,
+HPACK tools or examples), BUILD_SHARED_LIBS=OFF, BUILD_STATIC_LIBS=ON,
+ENABLE_DOC=OFF, ENABLE_HTTP3=OFF; BUILD_TESTING=ON so upstream's
+tests/main and tests/failmalloc are built too, for the test disk.
+Installed: OUT/lib/libnghttp2.a (308 KB x86_64),
+OUT/include/nghttp2/{nghttp2,nghttp2ver}.h.
+
+The boot test (ports/nghttp2/nghttp2-test.c, 152 checks, the same on
+x86_64 and aarch64):
+- HPACK: RFC 7541 Appendix C.3-C.6 decoded, each field and the dynamic
+  table's size and entries after every block; C.4 encoded to the same
+  bytes; every byte value; random header lists through one encoder and
+  decoder. Refused: index 0, an index past the table, an overflowing
+  integer, a table size past the limit or after a field, Huffman with
+  EOS, padding longer than 7 bits or not all ones, a truncated string, a
+  name or value of 65537 bytes (65536 decodes); random bytes. A 4 KB entry referenced 100000
+  times decodes with no memory held per reference.
+- Frames, end to end: a client with libsoup's options, SETTINGS and
+  connection window (not all of its callbacks: libsoup's
+  on_invalid_header_callback also resets a stream on an invalid field) and a server in memory;
+  the client's first bytes against the preface, SETTINGS and
+  WINDOW_UPDATE written out by hand; an 8 MB response with a
+  12000-byte header and trailers; the server stopped at the 6 MB stream
+  window until the client consumes.
+- Hostile servers: an HPACK bomb (below), the CONTINUATION flood of
+  CVE-2024-28182 (refused at the ninth CONTINUATION, on a live stream
+  and on one the client reset), SETTINGS and PING floods (refused at
+  1000 ACKs waiting), 33 SETTINGS entries (GOAWAY ENHANCE_YOUR_CALM; 32
+  taken), PUSH_PROMISE with push off (GOAWAY after the server's ACK,
+  the promised stream cancelled before it), a frame past 16384 bytes, a
+  window past 2^31-1, DATA past the 6 MB window (384 frames taken, the
+  385th refused), a first frame that is not
+  SETTINGS; 3000 rounds of random frames, every allocation counted (no
+  session held 1 MB).
+- upstream's 205 unit tests and 5 failmalloc tests, each in a child
+  program with munit's --no-fork (TheTaaJ has no fork).
+On the host the same test ran with AddressSanitizer and UBSan, with
+60000 fuzz rounds; upstream's tests passed there too. The review
+rebuilt the library with each limit raised in turn (CONTINUATIONs,
+ACKs waiting, SETTINGS entries, the header list, the 64 KB field, the
+Huffman end check): the test fails each time.
+
+The limits libsoup and WebKit should set (WebKit's integration list):
+- SETTINGS_MAX_HEADER_LIST_SIZE: libsoup sends none, so nghttp2 takes
+  any header list. One response of nine 16 KB frames (a 4 KB table
+  entry, then one-byte references to it) gave the header callback 547 MB
+  of values in 143451 fields, which libsoup copies into its
+  SoupMessageHeaders. With 262144 (256 KB, Chromium's value) submitted,
+  nghttp2 resets the stream at the limit (RST_STREAM PROTOCOL_ERROR)
+  and the connection lives. libsoup should add it to its SETTINGS. The
+  limit is per header block, each field counted with 32 bytes more:
+  trailers are a second block, so a response can bring about twice it.
+- Keep nghttp2's defaults, never raised: max_continuations 8,
+  max_settings 32, max_outbound_ack 1000, max_outbound_queue_size 5000,
+  the glitch rate limit (10000 burst, 330 a second),
+  max_deflate_dynamic_table_size 4096.
+- libsoup's own values are bounded: HEADER_TABLE_SIZE 65536 (an HPACK
+  size: filled with the smallest entries nghttp2 holds about 340 KB for
+  it, a connection), a 6 MB stream window and a 15 MB connection window
+  with no_auto_window_update: at most 15 MB a connection is buffered
+  when WebKit does not read, times the HTTP/2 connections libsoup
+  keeps; ENABLE_PUSH 0.

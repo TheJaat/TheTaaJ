@@ -525,6 +525,20 @@ GLib's configure requires both. It looks for ngettext as a function, and it incl
   - The integration list's keymap item: the platform gives its own keymap. WPE's get_modifiers never reports Meta or a consumed Caps Lock, on any keymap.
   - libc: imaxabs (the section below).
 
+### nghttp2 1.72.0
+
+- **Why:** libsoup's HTTP/2.
+- **Checked:** the tarball's signature is good, by Tatsuhiro Tsujikawa's key, and its SHA-256 matches the release's checksums.txt.
+- **Built:** the library only, static, unchanged: it reads no environment, opens no file and loads no code (the build script checks its symbols). Upstream's unit tests are built for the test disk.
+- **The test** (152 checks, the same on x86_64 and aarch64):
+  - HPACK known answers, RFC 7541 C.3-C.6, with the dynamic table after every block; C.4 encoded to the same bytes;
+  - malformed HPACK refused, and random input;
+  - a client set up as libsoup sets up its own, against a server in memory: its first bytes checked byte for byte, an 8 MB response, flow control;
+  - hostile servers: an HPACK bomb, the 2024 CONTINUATION flood (CVE-2024-28182), SETTINGS and PING floods, protocol violations, random frames, with every allocation counted;
+  - upstream's 205 unit tests and 5 failmalloc tests, with munit's --no-fork.
+- **Review:** one round, nothing blocking. It rebuilt the library with each limit raised in turn: the test failed each time, except that the 64 KB field check (given a length, not the bytes) and the DATA-past-the-window check (the window not yet in force without the server's ACK) could pass without their limits. Both now pass only with them. Its corrections to UPSTREAM are taken: libsoup calls the older mem_recv and mem_send, the HPACK table of 64 KB is about 340 KB of memory, assertions stay in.
+- **Finding:** libsoup sets no header list limit, so one hostile response gives it 547 MB of header values. It should send SETTINGS_MAX_HEADER_LIST_SIZE 262144 (integration list); the test shows nghttp2 then resets the stream at the limit.
+
 ### libc: imaxabs and imaxdiv
 
 libxkbcommon's expr.c calls `imaxabs`, which `inttypes.h` lacked. It now has C99's pair, `imaxabs` and `imaxdiv` with `imaxdiv_t`: llabs and lldiv for intmax_t, which is int64_t on every machine.
