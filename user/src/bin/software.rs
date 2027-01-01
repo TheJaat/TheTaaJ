@@ -315,7 +315,9 @@ impl Software {
     /// How many characters a row of the list holds (a scroll bar's room
     /// kept).
     fn cells(&self) -> usize {
-        self.form.list(LIST).map_or(40, |list| (list.rect.width.saturating_sub(SCROLL_BAR + 12) / CELL_WIDTH) as usize)
+        // At least room for the deepest indent and a word's start: `wrap`
+        // is never asked for rows narrower than that (code review round 3).
+        self.form.list(LIST).map_or(40, |list| (list.rect.width.saturating_sub(SCROLL_BAR + 12) / CELL_WIDTH) as usize).max(16)
     }
 
     /// The list's rows and the view's buttons, for the view now.
@@ -671,7 +673,7 @@ impl Software {
                         // A wait for another change (up to minutes) said
                         // once, so a screen reader's user knows why nothing
                         // moves.
-                        if answer.total == 0 && answer.text.starts_with("waiting for another change") && !asked.waiting {
+                        if answer.total == 0 && answer.text.starts_with("waiting for another change") /* pkgops::lock's WAITING */ && !asked.waiting {
                             asked.waiting = true;
                             self.app.say(answer.text);
                         }
