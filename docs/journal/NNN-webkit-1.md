@@ -572,6 +572,39 @@ libsoup's server takes a socket it is handed (soup_server_listen_socket) only if
   - conformance64-test passed.
 - **Review:** one round, nothing blocking. Its one note was the missing TCP-listener check, now added.
 
+### libsoup 3.8.2
+
+- **Why:** WebKit's Network process: HTTP/1.1 and HTTP/2, cookies, HSTS, the cache, WebSockets.
+- **Checked:** the SHA-256 matches GNOME's sha256sum file beside the tarball. GNOME publishes no signature for it.
+- **Built:** static, on the GLib, nghttp2, libpsl, Brotli and SQLite ports. Off: GSSAPI, NTLM's helper program (g_spawn), zstd, sysprof. The build script checks that the library starts no program and calls no getenv. Upstream's tests are built for the test disk.
+- **HTTPS is untested.** There is no TLS backend for GIO yet (design §9, decision 2), so every https:// request fails. The TLS backend comes after `tls` has TLS 1.2 and ALPN.
+- **Patched** (libsoup.patch, all under `__TAAJ__`):
+  - The client's HTTP/2 SETTINGS carry MAX_HEADER_LIST_SIZE 262144, the nghttp2 finding above.
+  - A fatal HTTP/2 error now fails the connection's requests. Upstream returns "no progress" with no error. One response of 9 header frames (more CONTINUATIONs than nghttp2 takes) left its request waiting for ever.
+  - A Content-Encoding of more than 8 codings is not decoded. Each coding is one decoder in a chain, and HTTP/1's 100 KiB header block holds about 16000. Measured on the host with ASan:
+
+    | Content-Encoding | Before | With the patch |
+    |---|---|---|
+    | 16000 times "gzip" | 445 MB, 0.32 s | 28 MB, under 0.01 s |
+    | 24000 times "br" | 629 MB, 0.50 s | 29 MB, under 0.01 s |
+    | a body gzipped 16000 times (1.27 MB) | 1.5 GB, 4.2 s | passed on undecoded |
+
+- **The tests patch** (libsoup-tests.patch): a test program has no `net`, not even loopback TCP. Upstream's test servers listen on named AF_UNIX sockets, and test sessions reach them through libsoup's remote-connectable property: always the live server that listened last. So a program with two servers live at once, and proxy tests, are not run.
+- **The test** (libsoup-test.c, 247 checks, the same on x86_64 and aarch64):
+  - upstream's tests: 32 programs, 372 paths passed and 80 skipped, each path skipped by name with its reason (curl, TLS, their own TCP sockets, more memory than the 512 MB machine has);
+  - HTTP/1.1 against servers written in the test: requests, keep-alive, chunked bodies, redirects, cookies with the Public Suffix List, gzip, deflate and Brotli, cancellation and timeouts;
+  - HTTP/2 through a pass-through stream that answers ALPN "h2". It is a GTlsBackend registered by the test program only, never by the library. The server is made with nghttp2;
+  - WebSockets: the handshake, messages, the close, a bad handshake;
+  - hostile servers: header bombs (HTTP/1 100 KiB, HTTP/2 262144), huge and malformed chunk lengths, gzip and Brotli bombs of 64 MiB read as streams, a redirect loop, 9 bad WebSocket frames;
+  - On the host, with ASan, UBSan and LeakSanitizer, the test's parts 2 to 5 passed against a host build with the same patches. Against the unpatched library, the checks of all three patches fail: 6 checks, one of them a 120 s hang.
+- **Findings** (UPSTREAM's list and the integration list):
+  - An HTTP/2 request cancelled while its server is quiet ends only when the read times out (60 to 120 s), and then every stream on the connection fails. It is not patched: the fix is in libsoup's read loop, and WebKit cancels loads on every navigation. The test cancels with data flowing, which works.
+  - "0x5" is taken as a chunk length. Content-Encoding names are matched by case, so "GZIP" is not decoded. The test pins both, so a fix shows.
+  - libsoup's HTTP/2 connection cannot mix synchronous and asynchronous requests. WebKit makes only asynchronous ones.
+  - A POST answered by 307 or 308 is not followed, and 301 to 303 turn it into a GET.
+  - Two of upstream's tests want more than 1.5 GiB, and server-mem-limit-test raises RLIMIT_DATA, which TheTaaJ's setrlimit only lowers.
+- **Review:** round 1 found one blocking bug, in the tests patch. Sessions went to the server that listened last even after it was freed, so three misc paths failed and were skipped for a wrong reason, and two paths passed without reaching their handler. Also, the patch's connectable bypasses proxies, so proxy-auth-cache-test's credential-leak checks passed with nothing checked. Now a freed server gives the one before it back: misc runs 19 of its 20 paths, and proxy-auth-cache-test is not run. Its note is taken too: the Connection: close check could not fail, because two connections were kept already. It now runs in a fresh session against a server that leaves the connection open, and it fails when the header is left out. Round 2 found two more. Every connection got the same address object, so misc's remote-address path failed; it was skipped for the wrong reason. Now each connection gets a new one, as from a resolver, and misc runs all 20 paths. Some skip reasons were also wrong: server's multi and import paths make their own TCP listeners. Round 3: nothing blocking. Its notes are taken: the build fails if Meson finds the host's Apache, and the 126-byte ping is now sent whole (it was 2 bytes short).
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.
@@ -619,4 +652,6 @@ This branch's final build, on TheJat-WSL, 2026-12-31, all passed:
 - conformance64-test, boot64-test, shm64-test;
 - libc-test.
 
-For the full test: pass64-test and aarch64-pass-test. A pass-part failure naming "pair ended" or "the copy closed" means a handle left behind on an error path. A hang in the pass part is a receive or a send waiting for a record that never came. Look at the "two threads" and "two programs" checks first.
+libsoup (2027-01-01, TheJat-WSL): libsoup64-test and libsoup-aarch64-test passed, 247 checks each, upstream 372 passed and 80 skipped on both.
+
+For the full test: pass64-test and aarch64-pass-test. For libsoup: libsoup64-test and libsoup-aarch64-test. A part-1 failure names the upstream program and its counts, and out/NAME.tap on the test disk holds its output. A hang in "http2" or "http2 hostile" is a request left waiting on a dead HTTP/2 connection (libsoup.patch's second hunk). A pass-part failure naming "pair ended" or "the copy closed" means a handle left behind on an error path. A hang in the pass part is a receive or a send waiting for a record that never came. Look at the "two threads" and "two programs" checks first.

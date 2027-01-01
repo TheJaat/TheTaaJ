@@ -1,0 +1,268 @@
+--- a/tests/test-utils.c
++++ b/tests/test-utils.c
+@@ -13,6 +13,156 @@
+ #include <locale.h>
+ #include <signal.h>
+ 
++#ifdef __TAAJ__
++#include <glib/gstdio.h>
++#include <gobject/gvaluecollector.h>
++
++/* TheTaaJ (ports/libsoup/libsoup-tests.patch): a test program may make no
++ * TCP connection, not even to its own machine. So every test server
++ * listens on named AF_UNIX sockets, and every test session connects to
++ * the live socket listened on last, whatever its URI names: a test with
++ * one server at a time runs as upstream wrote it (a server freed gives
++ * the one before it back). No proxy is used: the connectable gives no
++ * GProxyAddress, so tests of proxies cannot run. Each listener gets a URI of
++ * its own, http://127.0.0.1:PORT/ (or [::1]) with a port made up here, so
++ * that a session still tells two listeners apart. */
++#define TAAJ_TYPE_CONNECTABLE (taaj_connectable_get_type ())
++G_DECLARE_FINAL_TYPE (TaajConnectable, taaj_connectable, TAAJ, CONNECTABLE, GObject)
++
++struct _TaajConnectable {
++	GObject parent_instance;
++};
++
++static GMutex taaj_mutex;
++/* The live listeners' addresses, the last listened on first. */
++static GSList *taaj_live;
++static int taaj_next_port = 47001;
++
++static GSocketAddressEnumerator *
++taaj_connectable_enumerate (GSocketConnectable *connectable)
++{
++	GSocketAddress *address;
++	GSocketAddressEnumerator *enumerator;
++
++	g_mutex_lock (&taaj_mutex);
++	/* A new address object for each connection, as a resolver gives:
++	 * a socket keeps the object as its remote address, and tests tell
++	 * connections apart by it. */
++	address = g_unix_socket_address_new (taaj_live ? g_unix_socket_address_get_path (taaj_live->data) : "/tmp/no-test-server");
++	g_mutex_unlock (&taaj_mutex);
++	enumerator = g_socket_connectable_enumerate (G_SOCKET_CONNECTABLE (address));
++	g_object_unref (address);
++	return enumerator;
++}
++
++static void
++taaj_connectable_iface_init (GSocketConnectableIface *iface)
++{
++	iface->enumerate = taaj_connectable_enumerate;
++}
++
++G_DEFINE_FINAL_TYPE_WITH_CODE (TaajConnectable, taaj_connectable, G_TYPE_OBJECT,
++			       G_IMPLEMENT_INTERFACE (G_TYPE_SOCKET_CONNECTABLE, taaj_connectable_iface_init))
++
++static void
++taaj_connectable_class_init (TaajConnectableClass *klass)
++{
++}
++
++static void
++taaj_connectable_init (TaajConnectable *connectable)
++{
++}
++
++static void
++taaj_free_uris (GSList *uris)
++{
++	g_slist_free_full (uris, (GDestroyNotify)g_uri_unref);
++}
++
++/* A server's listeners, taken out of taaj_live when it is freed. */
++static void
++taaj_drop_live (GSList *addresses)
++{
++	g_mutex_lock (&taaj_mutex);
++	for (GSList *a = addresses; a; a = a->next)
++		taaj_live = g_slist_remove (taaj_live, a->data);
++	g_mutex_unlock (&taaj_mutex);
++	g_slist_free_full (addresses, g_object_unref);
++}
++
++/* @address, one of @server's listeners, is where sessions now go. */
++static void
++taaj_add_live (SoupServer *server, GSocketAddress *address)
++{
++	GSList *addresses = g_object_steal_data (G_OBJECT (server), "taaj-live");
++
++	addresses = g_slist_prepend (addresses, g_object_ref (address));
++	g_object_set_data_full (G_OBJECT (server), "taaj-live", addresses, (GDestroyNotify)taaj_drop_live);
++	g_mutex_lock (&taaj_mutex);
++	taaj_live = g_slist_prepend (taaj_live, address);
++	g_mutex_unlock (&taaj_mutex);
++}
++
++/* The server's sockets' names and directories, removed with it. */
++static void
++taaj_remove_paths (GSList *paths)
++{
++	for (GSList *p = paths; p; p = p->next) {
++		char *dir = g_path_get_dirname (p->data);
++
++		g_unlink (p->data);
++		g_rmdir (dir);
++		g_free (dir);
++	}
++	g_slist_free_full (paths, g_free);
++}
++
++/* A new listener for @server on a named socket in a new directory in
++ * TMPDIR: its made-up URI, which is kept on the server. */
++static GUri *
++taaj_listen (SoupServer *server, const char *scheme, const char *host)
++{
++	GError *error = NULL;
++	char *dir = g_dir_make_tmp ("soup-test-XXXXXX", &error);
++	char *path;
++	GSocket *socket;
++	GSocketAddress *address;
++	GUri *uri;
++	GSList *uris, *paths;
++
++	g_assert_no_error (error);
++	path = g_build_filename (dir, "socket", NULL);
++	g_free (dir);
++	paths = g_object_steal_data (G_OBJECT (server), "taaj-paths");
++	paths = g_slist_prepend (paths, g_strdup (path));
++	g_object_set_data_full (G_OBJECT (server), "taaj-paths", paths, (GDestroyNotify)taaj_remove_paths);
++	socket = g_socket_new (G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, &error);
++	g_assert_no_error (error);
++	address = g_unix_socket_address_new (path);
++	g_free (path);
++	g_socket_bind (socket, address, TRUE, &error);
++	g_assert_no_error (error);
++	g_socket_listen (socket, &error);
++	g_assert_no_error (error);
++	soup_server_listen_socket (server, socket, g_strcmp0 (scheme, "https") == 0 ? SOUP_SERVER_LISTEN_HTTPS : 0, &error);
++	g_assert_no_error (error);
++	g_object_unref (socket);
++
++	taaj_add_live (server, address);
++	g_mutex_lock (&taaj_mutex);
++	uri = g_uri_build (SOUP_HTTP_URI_FLAGS, scheme ? scheme : "http", NULL,
++			   g_strcmp0 (host, "::1") == 0 ? "::1" : "127.0.0.1", taaj_next_port++, "/", NULL, NULL);
++	g_mutex_unlock (&taaj_mutex);
++	g_object_unref (address);
++
++	uris = g_object_steal_data (G_OBJECT (server), "taaj-uris");
++	uris = g_slist_append (uris, g_uri_ref (uri));
++	g_object_set_data_full (G_OBJECT (server), "taaj-uris", uris, (GDestroyNotify)taaj_free_uris);
++	return uri;
++}
++#endif
++
+ #ifdef HAVE_APACHE
+ static gboolean apache_running;
+ static char *server_root = NULL;
+@@ -283,9 +433,57 @@
+ 	char *cafile;
+ 	GError *error = NULL;
+ 
++#ifdef __TAAJ__
++	{
++		/* The caller's properties, and remote-connectable (construct
++		 * only) to the last test server unless the caller names one. */
++		GObjectClass *klass = g_type_class_ref (SOUP_TYPE_SESSION);
++		GPtrArray *names = g_ptr_array_new ();
++		GArray *values = g_array_new (FALSE, TRUE, sizeof (GValue));
++		const char *name = propname;
++		gboolean named = FALSE;
++		guint i;
++
++		g_array_set_clear_func (values, (GDestroyNotify)g_value_unset);
++		va_start (args, propname);
++		while (name) {
++			GParamSpec *pspec = g_object_class_find_property (klass, name);
++			GValue value = G_VALUE_INIT;
++			char *collect_error = NULL;
++
++			g_assert_nonnull (pspec);
++			G_VALUE_COLLECT_INIT (&value, pspec->value_type, args, 0, &collect_error);
++			g_assert_null (collect_error);
++			if (g_str_equal (name, "remote-connectable"))
++				named = TRUE;
++			g_ptr_array_add (names, (gpointer)name);
++			g_array_append_val (values, value);
++			name = va_arg (args, const char *);
++		}
++		va_end (args);
++		if (!named) {
++			GValue value = G_VALUE_INIT;
++
++			g_value_init (&value, G_TYPE_SOCKET_CONNECTABLE);
++			g_value_take_object (&value, g_object_new (TAAJ_TYPE_CONNECTABLE, NULL));
++			g_ptr_array_add (names, (gpointer)"remote-connectable");
++			g_array_append_val (values, value);
++		}
++		session = (SoupSession *)g_object_new_with_properties (SOUP_TYPE_SESSION, names->len,
++									(const char **)names->pdata,
++									(const GValue *)values->data);
++		for (i = 0; i < values->len; i++)
++			g_value_unset (&g_array_index (values, GValue, i));
++		g_array_set_clear_func (values, NULL);
++		g_array_unref (values);
++		g_ptr_array_unref (names);
++		g_type_class_unref (klass);
++	}
++#else
+ 	va_start (args, propname);
+ 	session = (SoupSession *)g_object_new_valist (SOUP_TYPE_SESSION, propname, args);
+ 	va_end (args);
++#endif
+ 
+ 	if (tls_available) {
+ 		char *abs_cafile;
+@@ -412,10 +610,23 @@
+                 options = SOUP_SERVER_LISTEN_IPV4_ONLY;
+ 
+ 	socket = g_object_get_data (G_OBJECT (server), "listen-socket");
++#ifdef __TAAJ__
++	if (socket != NULL) {
++		GSocketAddress *address = g_socket_get_local_address (socket, &error);
++
++		g_assert_no_error (error);
++		taaj_add_live (server, address);
++		g_object_unref (address);
++		soup_server_listen_socket (server, socket, 0, &error);
++	} else
++		g_uri_unref (taaj_listen (server, "http", NULL));
++	(void)options;
++#else
+ 	if (socket != NULL)
+ 		soup_server_listen_socket (server, socket, 0, &error);
+ 	else
+ 		soup_server_listen_local (server, 0, options, &error);
++#endif
+ 	if (error) {
+ 		g_printerr ("Unable to create server: %s\n", error->message);
+ 		exit (1);
+@@ -554,6 +765,16 @@
+ 	GSList *uris, *u;
+ 	GUri *uri, *ret_uri = NULL;
+ 
++#ifdef __TAAJ__
++	/* The made-up URIs (soup_server_get_uris knows only IP listeners). */
++	for (u = g_object_get_data (G_OBJECT (server), "taaj-uris"); u; u = u->next) {
++		uri = u->data;
++		if ((!scheme || strcmp (g_uri_get_scheme (uri), scheme) == 0) &&
++		    (!host || strcmp (g_uri_get_host (uri), host) == 0))
++			return g_uri_ref (uri);
++	}
++	return NULL;
++#endif
+ 	uris = soup_server_get_uris (server);
+ 	for (u = uris; u; u = u->next) {
+ 		uri = u->data;
+@@ -577,6 +798,9 @@
+ 	SoupServerListenOptions options = 0;
+ 	GError *error = NULL;
+ 
++#ifdef __TAAJ__
++	return taaj_listen (server, scheme, host);
++#endif
+ 	if (!g_strcmp0 (scheme, "https"))
+ 		options |= SOUP_SERVER_LISTEN_HTTPS;
+ 

@@ -7775,6 +7775,12 @@ $(eval $(call webkit-port,nghttp2,,,testdata,programs,15))
 # Public Suffix List built in from one commit; the list, its tests and
 # upstream's tests go on the test disk.
 $(eval $(call webkit-port,libpsl,,,testdata,programs,15))
+# libsoup 3.8.2 (ports/libsoup): the network process's HTTP/1.1, HTTP/2,
+# cookies, HSTS and WebSockets, on GLib, nghttp2, libpsl, Brotli, SQLite
+# and zlib; no GSSAPI, no NTLM helper, no zstd, no TLS backend yet.
+# Upstream's tests that need no network (their servers on named AF_UNIX
+# sockets) and their files go on the test disk.
+$(eval $(call webkit-port,libsoup,glib64 nghttp264 libpsl64 brotli64 sqlite64,glib-aarch64 nghttp2-aarch64 libpsl-aarch64 brotli-aarch64 sqlite-aarch64,testdata,programs,30))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of

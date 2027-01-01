@@ -1,0 +1,79 @@
+--- a/libsoup/content-decoder/soup-content-decoder.c
++++ b/libsoup/content-decoder/soup-content-decoder.c
+@@ -81,6 +81,11 @@
+ 
+ typedef GConverter * (*SoupContentDecoderCreator) (void);
+ 
++#ifdef __TAAJ__
++/* The most codings one Content-Encoding may list and still be decoded. */
++#define MAX_CODINGS 8
++#endif
++
+ #if defined(WITH_BROTLI) || defined(WITH_ZSTD)
+ static SoupCompressionDictionaryDecoder *
+ soup_content_decoder_create_dictionary_decoder (SoupMessageHeaders *response_headers)
+@@ -180,6 +185,18 @@
+ 	if (!encodings)
+ 		return NULL;
+ 
++#ifdef __TAAJ__
++	/* Each listed coding is a decoder, and its stream's buffers, in a
++	 * chain: without a limit one response's 100 KiB header block lists
++	 * about 16000 and costs hundreds of megabytes. More than
++	 * MAX_CODINGS is taken as a coding this decoder does not know: the
++	 * body is passed on as it came. (curl allows 5, CVE-2022-32206.) */
++	if (g_slist_length (encodings) > MAX_CODINGS) {
++		soup_header_free_list (encodings);
++		return NULL;
++	}
++#endif
++
+ 	for (e = encodings; e; e = e->next) {
+ 		if (!g_hash_table_lookup (priv->decoders, e->data)) {
+ 			soup_header_free_list (encodings);
+--- a/libsoup/http2/soup-client-message-io-http2.c
++++ b/libsoup/http2/soup-client-message-io-http2.c
+@@ -492,6 +492,16 @@
+         g_warn_if_fail (io->in_callback == 0);
+         ret = nghttp2_session_mem_recv (io->session, buffer, read);
+         NGCHECK (ret);
++#ifdef __TAAJ__
++        /* A fatal error (more CONTINUATION frames than nghttp2 takes, a
++         * header block that does not decode, a flood) ends the session.
++         * Say so: "no progress and no error" leaves every stream waiting
++         * on the connection waiting for ever, its read source gone. */
++        if (ret < 0) {
++                g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED, "HTTP/2 error: %s", nghttp2_strerror (ret));
++                return FALSE;
++        }
++#endif
+         return ret > 0;
+ }
+ 
+@@ -2205,6 +2215,16 @@
+ }
+ 
+ #define MAX_HEADER_TABLE_SIZE 65536 /* Match size used by Chromium/Firefox */
++#ifdef __TAAJ__
++/* The most header data a response may carry, as SETTINGS_MAX_HEADER_LIST_SIZE
++ * counts it (each field's name and value and 32 bytes): Chromium's 256 KiB.
++ * nghttp2 resets a stream whose header list passes it (from the moment the
++ * SETTINGS frame is sent, not when the server acknowledges it). Without it
++ * one response's HPACK references can make hundreds of megabytes of header
++ * values. HTTP/1's header block is already limited to 100 KiB
++ * (HEADER_SIZE_LIMIT in http1/soup-message-io-data.c). */
++#define MAX_HEADER_LIST_SIZE (256 * 1024)
++#endif
+ 
+ SoupClientMessageIO *
+ soup_client_message_io_http2_new (SoupConnection *conn)
+@@ -2226,6 +2246,9 @@
+                 { NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, stream_window_size },
+                 { NGHTTP2_SETTINGS_HEADER_TABLE_SIZE, MAX_HEADER_TABLE_SIZE },
+                 { NGHTTP2_SETTINGS_ENABLE_PUSH, 0 },
++#ifdef __TAAJ__
++                { NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, MAX_HEADER_LIST_SIZE },
++#endif
+         };
+         NGCHECK (nghttp2_submit_settings (io->session, NGHTTP2_FLAG_NONE, settings, G_N_ELEMENTS (settings)));
+         NGCHECK (nghttp2_session_set_local_window_size (io->session, NGHTTP2_FLAG_NONE, 0, soup_connection_get_http2_initial_window_size (conn)));

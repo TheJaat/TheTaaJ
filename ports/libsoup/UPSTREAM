@@ -1,0 +1,165 @@
+libsoup 3.8.2 - an HTTP client and server library for GLib (HTTP/1.1,
+HTTP/2 on nghttp2, cookies, HSTS, caching, WebSockets), by the GNOME
+project. Licence: LGPL-2.0-or-later (COPYING), which goes with the test
+disk as testdata/LICENSE and on WebKit's credits page.
+
+  from     https://download.gnome.org/sources/libsoup/3.8/libsoup-3.8.2.tar.xz
+           sha256 9e15633566bf262f052a7cd5b873538df83477b966ac5c7ca9705b2d0bad9570
+           (the latest 3.8.x on 2027-01-01). The same SHA-256 is in
+           GNOME's libsoup-3.8.2.sha256sum beside it; GNOME publishes no
+           signature for it (no .sig or .asc). tools/build-libsoup.sh
+           checks the SHA-256 every time.
+
+Used by WebKit's Network process (NetworkDataTaskSoup, the cookie and
+HSTS stores, WebSockets), always through the asynchronous API.
+
+The build (tools/build-libsoup.sh): by its own Meson files with the
+host's Meson, Ninja and glib-mkenums and tools/port-common.sh's cross
+file, release build, static, on the GLib, nghttp2, libpsl, Brotli and
+SQLite ports and ports/zlib:
+- On: HTTP/1.1, HTTP/2, cookies with the Public Suffix List, the cookie
+  and HSTS databases (SQLite), gzip, deflate and Brotli decoding,
+  WebSockets with permessage-deflate, NTLM (built in; no helper).
+- Off: GSSAPI (Negotiate), NTLM's helper program ntlm_auth (it would be
+  started with g_spawn), zstd, sysprof, introspection, Vala,
+  documentation, installed tests, the TLS check (TheTaaJ has no TLS
+  backend for GIO yet), the fuzzers, autobahn. The wraps (subprojects)
+  are deleted: nothing is downloaded at configure time.
+- The script checks config.h (Brotli and nghttp2's option found; no
+  zstd, sysprof, NTLM helper or GSSAPI), every compile for -D__TAAJ__,
+  the library's symbols (no g_spawn, posix_spawn, exec, system, popen,
+  getenv) and strings (no host path, no ntlm_auth, no NTLMUSER). The
+  library reads the environment only through GLib's g_getenv, for
+  upstream's two switches SOUP_FORCE_HTTP1 and SOUP_SERVER_HTTP2.
+- Upstream's tests are built (not installed) for the test disk, linked
+  with GIO's own dependencies (PCRE2, libffi, zlib) by c_link_args,
+  since glib's pkg-config files keep those in Libs.private.
+Installed: OUT/lib/libsoup-3.0.a, OUT/include/libsoup-3.0/libsoup/.
+
+TLS: none yet. Design §9's decision 2: our own GIO TLS backend over
+taaj/tls.h, with TLS 1.2 and ALPN added to `tls` first, and no
+certificate exceptions ever. Until it exists, every https:// request
+fails ("TLS support is not available") and HTTPS is untested.
+
+ports/libsoup/libsoup.patch (__TAAJ__):
+1. http2/soup-client-message-io-http2.c: SETTINGS_MAX_HEADER_LIST_SIZE
+   262144 (Chromium's 256 KiB) in the client's SETTINGS. Without it
+   nghttp2 takes any header list: one response gave libsoup 547 MB of
+   header values (ports/nghttp2/UPSTREAM). nghttp2 resets a stream past
+   the limit (RST_STREAM PROTOCOL_ERROR) and the connection lives.
+   HTTP/1's header block is already limited to 100 KiB upstream.
+2. http2/soup-client-message-io-http2.c, io_read: a fatal error from
+   nghttp2_session_mem_recv (more than nghttp2's 8 CONTINUATION frames,
+   a header block that does not decode, a flood) is now an error
+   (G_IO_ERROR_FAILED). Upstream returns "no progress" with no error:
+   the read source is dropped, is_shutdown set, and every request
+   waiting on the connection waits for ever. One hostile response of 9
+   header frames hung a request with no end (the test waited 120 s).
+3. content-decoder/soup-content-decoder.c: a Content-Encoding of more
+   than 8 codings is not decoded (the body is passed on as it came, as
+   for a coding libsoup does not know). Each listed coding is a
+   decoder and a GConverterInputStream in a chain, and HTTP/1's 100 KiB
+   header block lists about 16000: measured on the host with ASan,
+   16000 "gzip" took 445 MB and 0.32 s, 24000 "br" 629 MB and 0.50 s,
+   and a body really gzipped 16000 times (1.27 MB) 1.5 GB and 4.2 s;
+   with the patch 28 MB and under 0.01 s. (curl allows 5,
+   CVE-2022-32206.)
+
+ports/libsoup/libsoup-tests.patch (tests/test-utils.c, __TAAJ__): a test
+program has no `net` right, not even loopback TCP. Every test server
+listens on a named AF_UNIX socket (a new directory in TMPDIR), and
+every test session is given remote-connectable, a GSocketConnectable
+that gives the live socket listened on last (when a server is freed,
+the one before it again); each listener gets a made-up URI,
+http://127.0.0.1:PORT/, so a session still tells listeners apart by
+URI. Each connection gets a new address object, as from a resolver.
+The sockets and their directories are removed with their server. A
+program whose servers are live all at once cannot run (redirect-test);
+no request goes through a proxy (the connectable gives no
+GProxyAddress), so proxy tests cannot run either. Two of misc-test's
+paths make a second server for a moment, and run differently:
+callback-unref's request goes to the new server and succeeds, where
+upstream's fails to connect (it still checks that a session freed from
+its finished callback leaves nothing live); informational/content-length
+reaches its own server's 101 handler, which upstream's never does.
+
+The boot test (ports/libsoup/libsoup-test.c, the same counts on x86_64
+and aarch64; see the file's head for every part):
+1. Upstream's tests with no network: 32 programs, each with --tap,
+   pinned passed and skipped counts, paths skipped by name (curl, TLS,
+   their own TCP sockets, more memory than the 512 MB machine has).
+   Not run:
+   http2-test (HTTP/2 only through TLS), websocket-test (its own TCP
+   listeners), redirect-test (its two servers live for the
+   whole program),
+   server-auth-test (curl), ssl-test (TLS), proxy-auth-cache-test
+   (proxies, and two servers at once), server-mem-limit-test
+   (its main raises RLIMIT_DATA to 2 GiB; TheTaaJ's setrlimit only
+   lowers it), and the Apache tests.
+2. HTTP/1.1 against servers written in the test, on named sockets
+   through remote-connectable: GET, HEAD, POST, 404; keep-alive (libsoup
+   never sends a request that is not idempotent on a kept idle
+   connection: a POST takes a new one); Connection: close; chunked
+   bodies with extensions and trailers; redirects (a POST answered by
+   301, 302 or 303 becomes a GET without its body; by 307 or 308 it is
+   not followed - libsoup follows those for safe methods only - and the
+   caller gets the redirect); cookies with the Public Suffix List
+   (co.uk and github.io refused as domains, the registrable domain
+   taken, a foreign domain, Secure over http, SameSite=None without
+   Secure, __Host- over http refused; sent to subdomains, not to
+   siblings; third parties by registrable domain; ACCEPT_NEVER; a
+   5000-byte value refused, 300 attributes taken); gzip, x-gzip,
+   deflate (zlib and raw) and br, whole and chunked, "gzip, br"
+   applied in order, an unknown coding passed on, 8 codings decoded
+   and 9 not (patch 3), 16000 codings at once; cancellation and the
+   session's timeout.
+3. HTTP/2 through a TEST-ONLY pass-through GTlsClientConnection that
+   answers ALPN "h2" (a GTlsBackend registered by the test program,
+   never by the library), against a server made with nghttp2: requests,
+   1 MiB bodies, 404, eight requests at once on one connection, a
+   stream cancelled once its headers came, and the client's SETTINGS
+   (262144, patch 1).
+4. WebSockets: the handshake, a text and a 100000-byte binary message
+   echoed, a clean close (1000); a wrong Sec-WebSocket-Accept refused.
+5. Hostile servers: header blocks of 90000 (taken), 103000 and 4 MB
+   (refused: "Header too big"); chunk lengths past 63 bits, with a
+   sign, a space, not hex, a line past 128 bytes, 2^63-1 then the end;
+   gzip and Brotli bombs of 64 MiB read as a stream 64 KiB at a time
+   (every byte counted) and stopped after 1 MiB; a redirect loop (the
+   21st answer refused, TOO_MANY_REDIRECTS); HTTP/2 header blocks of
+   250 KiB and 300 KiB through HPACK's table (the second reset by patch
+   1), 100 KiB and 300 KiB on the wire (the second past nghttp2's 8
+   CONTINUATIONs: fails at once by patch 2); bad WebSocket frames
+   (masked from the server, reserved bits, an unknown opcode, a
+   fragmented ping, a 126-byte ping: 1002; text not UTF-8: 1007; a 2^62
+   and a 200000-byte payload: 1009, closed at once with no close frame).
+On the host the same test ran with AddressSanitizer and UBSan (and
+LeakSanitizer) against a host build of the same release with both
+patches: all passed, nothing reported. Against the unpatched library
+the checks of all three patches fail (the 9 codings and 16000 codings,
+the SETTINGS value, the 300 KiB header list passing, the CONTINUATION
+hang).
+
+For upstream (not patched here unless marked):
+1. HTTP/2 fatal errors leave requests waiting for ever (patch 2).
+2. HTTP/2: no SETTINGS_MAX_HEADER_LIST_SIZE (patch 1).
+3. Content-Encoding: no limit on the number of codings (patch 3).
+4. HTTP/2: a cancelled request whose server has gone quiet - before its
+   headers, or in its body - is not ended until the connection's read
+   times out (60 s for a body, 120 s before the headers, with the
+   session's default timeout), and then the whole connection fails,
+   with every other stream on it. The GTask of run_until_read_async
+   and the read source do not watch the cancellable; only arriving data
+   or the timeout run the state machine. A page's stalled subresource
+   cancelled on navigation would hold its connection this way (WebKit
+   integration list).
+5. HTTP/1 chunk sizes: "0x5" is taken as 5 (g_ascii_strtoull's base 16
+   reads the prefix after the leading hex-digit check); RFC 9112 allows
+   hex digits alone. The test pins it, so that a fix shows.
+6. Content-Encoding names are matched by case ("GZIP" is not decoded);
+   RFC 9110 says they are case-insensitive, and browsers take any case.
+7. By reading, not tested: dcb or dcz listed twice in one
+   Content-Encoding puts the one dictionary decoder in the chain twice.
+8. Trailers of a chunked body are read line by line and dropped, any
+   number of them (no memory held; a server can keep a response open
+   there, as with a slow body).
