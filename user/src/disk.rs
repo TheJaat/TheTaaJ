@@ -368,8 +368,8 @@ pub struct Region {
     /// (`settle_early`).
     early: alloc::collections::VecDeque<Early>,
     /// Whether one of them failed - refused, or the driver not answering -
-    /// since `early_written` last said: then it says so, and the volume
-    /// writes those blocks again.
+    /// since `early_written` last said: then it says so, and the commit
+    /// fails.
     early_failed: bool,
 }
 

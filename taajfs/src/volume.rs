@@ -12716,6 +12716,8 @@ mod tests {
         assert!(sent >= 64);
         assert!(v.commit_held().is_err(), "a failed early write fails its commit");
         assert_eq!(v.device().held(), 0, "what was held is forgotten");
+        // And every write-back after it, not only the first (third review).
+        assert!(v.put("after", b"x").is_err(), "a later commit of this mount fails too");
         let mut inner = v.into_device().into_device().inner;
         inner.lose_power(|_| true);
         let mut v = Volume::mount(inner).unwrap();

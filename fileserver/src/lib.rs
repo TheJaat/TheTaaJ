@@ -2082,8 +2082,8 @@ pub trait Store {
     }
     /// Write-behind (speed-write-1): what is held, in whole runs of
     /// `writeback::EARLY_RUN` blocks, sent to the disk now and not
-    /// waited for - the commit later finds it written, and writes again
-    /// only what the disk failed. Changes nothing a reader sees or a
+    /// waited for - the commit later finds it written, or fails if the
+    /// disk did not say so. Changes nothing a reader sees or a
     /// crash leaves: only blocks no committed tree uses go. Nothing, by
     /// default.
     fn write_early(&mut self) {}

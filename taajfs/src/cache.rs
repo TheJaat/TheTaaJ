@@ -165,7 +165,7 @@ struct Entry {
     /// Sent to the device early (speed-write-1, `write_held_early`),
     /// these very bytes, and still held: the commit's write passes it
     /// over if the device says every early write was done
-    /// (`early_written`), and writes it again if not. Only ever so for
+    /// (`early_written`), and fails if not. Only ever so for
     /// a held entry; new bytes put in it clear it.
     early: bool,
 }
@@ -758,6 +758,11 @@ pub struct Cache<D: BlockDevice> {
     /// Whether the device said it does not write early (speed-write-1):
     /// then it is not asked again.
     no_early: bool,
+    /// Whether an early write failed (speed-write-1): every write-back
+    /// from then on fails, not only the first - a flush that is not a
+    /// commit may be the one that hears of it, and the commit after it
+    /// must not go on over blocks forgotten (third review).
+    early_broken: Option<DeviceError>,
     /// Every shard's arena (after `shards`: dropped after them).
     _memory: Memory,
     #[cfg(test)]
@@ -824,6 +829,7 @@ impl<D: BlockDevice> Cache<D> {
             misses: AtomicU64::new(0),
             sums_saved: AtomicU64::new(0),
             no_early: false,
+            early_broken: None,
             _memory: memory,
             #[cfg(test)]
             between: None,
@@ -986,7 +992,7 @@ impl<D: BlockDevice> Cache<D> {
     /// `durable`, flushed with them). If not, this fails as a failed
     /// write does.
     fn write_back_as(&mut self, durable: bool) -> Result<(), DeviceError> {
-        let Cache { device, shards, .. } = self;
+        let Cache { device, shards, early_broken, .. } = self;
         // Always asked, even with nothing marked early: a failure the
         // device noted for blocks since dropped or held anew is answered
         // here, not left for a later commit to take as its own.
@@ -998,7 +1004,8 @@ impl<D: BlockDevice> Cache<D> {
         // on could leave a commit that returned Ok with a block of its
         // tree spoiled after it. Everything held is forgotten (the rules
         // above), and the commit fails: nothing of it is taken as there.
-        if let Err(error) = device.get_mut().early_written() {
+        if let Err(error) = (*early_broken).map_or_else(|| device.get_mut().early_written(), Err) {
+            *early_broken = Some(error);
             for shard in shards.iter_mut() {
                 let shard = shard.get_mut();
                 let numbers: Vec<u64> = shard.held.iter().copied().collect();
