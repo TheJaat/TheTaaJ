@@ -763,6 +763,8 @@ fn words_that_are_not_rules() {
         assert!(parse_line(line).is_err(), "{line}");
     }
     assert_eq!(parse_line("  # a comment"), Ok(None));
+    // (The seventh code review: after a rule too.)
+    assert!(matches!(parse_line("in accept tcp port 22 # ssh"), Ok(Some(Line::Rule(_)))));
     assert_eq!(parse_line(""), Ok(None));
     assert_eq!(parse_line("listeners all"), Ok(Some(Line::Listeners(Listeners::All))));
     // Bits past the prefix are dropped.
@@ -1145,4 +1147,18 @@ fn fifth_review_synack_with_data_acked_partly() {
     assert_eq!(j(tcp(In, THERE, 40000, 80, ACK, 901, 101, 20), 0), Verdict::Pass);
     assert_eq!(j(tcp(Out, THERE, 40000, 80, ACK, 101, 921, 0), 0), Verdict::Pass);
     assert_eq!(state_of(&firewall, 0), ["established"]);
+}
+
+/// The seventh code review: a closed flow that saw a FIN stays closed
+/// for a late segment - not close-wait again, days long.
+#[test]
+fn a_closed_flow_stays_closed() {
+    let (firewall, rules, machine) = (Firewall::new(), no_rules(), Machine::new());
+    established(&firewall, &rules, &machine);
+    assert_eq!(firewall.judge(&rules, &machine, &tcp(Out, THERE, 40000, 80, FIN | ACK, 101, 901, 0), 1), Verdict::Pass);
+    assert_eq!(firewall.judge(&rules, &machine, &tcp(In, THERE, 40000, 80, ACK, 901, 102, 0), 1), Verdict::Pass);
+    firewall.ended(Ip::V4(HERE), 40000, Ip::V4(THERE), 80, 2);
+    assert_eq!(state_of(&firewall, 2), ["closed"]);
+    let _ = firewall.judge(&rules, &machine, &tcp(In, THERE, 40000, 80, ACK, 901, 102, 0), 3);
+    assert_eq!(state_of(&firewall, 3), ["closed"]);
 }

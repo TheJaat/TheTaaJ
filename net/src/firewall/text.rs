@@ -182,8 +182,11 @@ pub fn parse_limit(text: &str) -> Result<Limit, &'static str> {
 /// A line of /etc/firewall (or `netfilter`'s words): None for a blank
 /// line or a comment.
 pub fn parse_line(line: &str) -> Result<Option<Line>, &'static str> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
+    // (A comment runs to the end of the line, after a rule too - no
+    // word has a `#`: a hand-edited `... port 22 # ssh` is not a damaged
+    // file; the seventh code review.)
+    let line = line.split('#').next().unwrap_or("").trim();
+    if line.is_empty() {
         return Ok(None);
     }
     let words: Vec<&str> = line.split_ascii_whitespace().collect();

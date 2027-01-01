@@ -1791,9 +1791,19 @@ fn tcp_step(flow: &mut Flow, from_here: bool, tcp: &Tcp) -> Step {
     if syn && !ack && matches!(state, TcpState::TimeWait | TcpState::Close) {
         return Step::Reopen;
     }
+    // Closed stays closed: a late segment must not bring it back as
+    // close-wait or fin-wait, days long and not evictable (the seventh
+    // code review). The stack answers it "no connection".
+    if state == TcpState::Close {
+        return Step::Fits;
+    }
     let (me, other) = if from_here { (&mut flow.local, &mut flow.remote) } else { (&mut flow.remote, &mut flow.local) };
     if syn {
-        me.synced = true;
+        // (Only in the handshake: a forged SYN on a flow picked up would
+        // otherwise narrow its RST window - the seventh code review.)
+        if state.opening() {
+            me.synced = true;
+        }
         me.scale = tcp.scale;
         // A SYN's window is never scaled.
         me.maxwin = me.maxwin.max(u32::from(tcp.window));
