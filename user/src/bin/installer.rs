@@ -19,10 +19,13 @@
 //! - Nothing is written before Install, which needs the phrase typed;
 //!   the window cannot be closed while the installation runs.
 //!
-//! The passwords wait for widgets-1's secret field (the design review's
-//! B2: never spoken, never copied, wiped): until it is merged the user
-//! step has the name only, and Next there is refused - the installer is
-//! not on the disks yet (Not done, the journal).
+//! The passwords are typed in the toolkit's password fields (toolkit 3.3,
+//! widgets-1; the design review's B2): drawn as dots, never spoken - the
+//! reader says "password field, N characters" - never copied, zeroed on
+//! every change and when dropped. The window keeps the three fields
+//! themselves (moved between the steps' forms, never their text); a
+//! password is read from them only as a `Secret`, zeroed when it goes,
+//! and handed to the engine as a `Password`, wiped when it goes.
 //!
 //! Its manifest (`installer.manifest`): the windows, the disks to
 //! install on (only in an administrator's session, `ADMIN_ONLY`), the
@@ -41,6 +44,7 @@ use core::fmt::Write;
 use gui::toolkit::{text_width, Button};
 use gui::widgets::{column, inset, List, Form, FormEvent, Size, TextField, Widget};
 use gfx::Rect;
+use install::account::{self, Strength};
 use install::encryption::Protection;
 use install::wizard::{Refused, Step, Wizard};
 use taaj::app::{App, AppEvent};
@@ -121,6 +125,13 @@ struct Installer {
     /// What the person typed, kept across the steps' forms.
     name_text: String,
     phrase_text: String,
+    /// The password fields - the password, it again, the rehearsal -
+    /// while their step is not shown (`PASSWORD`, `AGAIN`, `REHEARSAL`);
+    /// in the form while it is, at `secret_at`.
+    secrets: [Option<TextField>; 3],
+    secret_at: [Option<usize>; 3],
+    /// The password's strength, once the user step's fields pass.
+    strength: Option<Strength>,
     /// The last refusal or problem, shown under the step's text.
     problem: Option<String>,
     progress: Option<Arc<Mutex<Progress>>>,
@@ -175,6 +186,9 @@ fn main() -> i64 {
         phrase: None,
         name_text: String::new(),
         phrase_text: String::new(),
+        secrets: [Some(secret_field()), Some(secret_field()), Some(secret_field())],
+        secret_at: [None; 3],
+        strength: None,
         problem: None,
         progress: None,
         shown: None,
@@ -326,6 +340,13 @@ impl Installer {
     fn moved(&mut self) {
         log!("step: {}", self.wizard.step().title());
         self.build();
+        // The rehearsal field as it was left (Back and Next again): the
+        // wizard told whether it holds the password.
+        if self.wizard.step() == Step::Rehearse {
+            if let Some(index) = self.secret_at[REHEARSAL] {
+                self.take_fields(index);
+            }
+        }
         // The list's first row chosen when the step opens with none: what
         // is shown under it is what Next takes.
         if self.wizard.step() == Step::Disk && self.wizard.disk().is_none() && !self.disks.is_empty() {
@@ -344,8 +365,10 @@ impl Installer {
         let focus = self.form.focus();
         let action = focus.and_then(|at| self.buttons.iter().find(|(index, _)| *index == at).map(|(_, action)| *action));
         let role = focus.map(|at| (Some(at) == self.list, Some(at) == self.name, Some(at) == self.phrase));
+        let secret = focus.and_then(|at| self.secret_at.iter().position(|&s| s == Some(at)));
         self.build();
         let again = match (action, role) {
+            (None, _) if secret.is_some() => secret.and_then(|k| self.secret_at[k]),
             (Some(Action::Plain), _) => None,
             (Some(action), _) => self.buttons.iter().find(|(_, a)| *a == action).map(|(index, _)| *index),
             (None, Some((true, _, _))) => self.list,
@@ -397,11 +420,80 @@ impl Installer {
     fn take_fields(&mut self, index: usize) {
         if Some(index) == self.name {
             self.name_text = self.form.field(index).map(|field| field.text()).unwrap_or_default();
-            // The passwords are widgets-1's (B2): until then no user is
-            // complete, and Next here is refused.
-            self.wizard.set_user(None);
+            self.check_user();
         } else if Some(index) == self.phrase {
             self.phrase_text = self.form.field(index).map(|field| field.text()).unwrap_or_default();
+        } else if Some(index) == self.secret_at[PASSWORD] || Some(index) == self.secret_at[AGAIN] {
+            self.check_user();
+        } else if Some(index) == self.secret_at[REHEARSAL] {
+            let (Some(password), Some(typed)) = (self.secret(PASSWORD), self.secret(REHEARSAL)) else { return };
+            let same = account::rehearsed(password.as_str().as_bytes(), typed.as_str().as_bytes());
+            self.wizard.set_rehearsed(same);
+        }
+    }
+
+    /// The user step's fields checked (`account`), the wizard told: a
+    /// user once the name and both passwords pass, else none - and what
+    /// is wrong shown under the step, once something is typed.
+    fn check_user(&mut self) {
+        let (Some(password), Some(again)) = (self.secret(PASSWORD), self.secret(AGAIN)) else { return };
+        let name = self.name_text.clone();
+        let checked = account::check_name(&name).map_err(|problem| problem.text()).and_then(|()| account::check_password(&name, password.as_str().as_bytes(), again.as_str().as_bytes()).map_err(|problem| problem.text()));
+        let typed = !password.is_empty() || !name.is_empty();
+        let before = (self.strength, self.problem.clone());
+        drop((password, again));
+        // A rehearsal typed for another password no longer counts.
+        if let Some(field) = self.secrets[REHEARSAL].as_mut() {
+            field.clear();
+        }
+        match checked {
+            Ok(strength) => {
+                self.strength = Some(strength);
+                self.problem = None;
+                if !self.wizard.set_user(Some((&name, strength))) {
+                    self.problem = Some(Refused::Layout.text(0));
+                }
+            }
+            Err(why) => {
+                self.strength = None;
+                self.wizard.set_user(None);
+                self.problem = typed.then(|| String::from(why));
+            }
+        }
+        // Made again only when what it shows changed: a field made again
+        // has its cursor at the end.
+        if (self.strength, self.problem.clone()) != before {
+            self.rebuild();
+        }
+    }
+
+    /// A password field's text, as a `Secret` (zeroed when dropped): from
+    /// the form while its step is shown, else from where it is kept.
+    fn secret(&self, which: usize) -> Option<gui::widgets::Secret> {
+        match self.secret_at[which] {
+            Some(index) => self.form.field(index).map(TextField::secret),
+            None => self.secrets[which].as_ref().map(TextField::secret),
+        }
+    }
+
+    /// The password fields taken back from the form (moved, never their
+    /// text), before the form is made again.
+    fn reclaim_secrets(&mut self) {
+        for which in 0..3 {
+            if let Some(index) = self.secret_at[which].take() {
+                if let Some(Widget::Field(field)) = self.form.widgets.get_mut(index) {
+                    self.secrets[which] = Some(core::mem::replace(field, TextField::new(Rect::default(), 0)));
+                }
+            }
+        }
+    }
+
+    /// Every password field emptied (zeroed): once the engine has its
+    /// copy, or the window ends.
+    fn clear_secrets(&mut self) {
+        self.reclaim_secrets();
+        for field in self.secrets.iter_mut().flatten() {
+            field.clear();
         }
     }
 
@@ -411,6 +503,7 @@ impl Installer {
         let Some(listed) = self.disks.get(row) else { return };
         match listed.target.identity() {
             Ok(identity) => {
+                log!("chosen: disk {}", listed.target.number);
                 let allowed = listed.refusal.is_none();
                 self.wizard.choose_disk(identity, allowed);
             }
@@ -423,9 +516,9 @@ impl Installer {
     /// Install: the phrase checked against the disk read again; the
     /// wizard's start; the engine on a thread of its own.
     fn install(&mut self) {
-        // The password: widgets-1's secret field's (B2), never a copy
-        // that is not wiped. Until it is merged there is none, the user
-        // step refuses Next, and Install is never reached with a user.
+        // The password from its field (B2): a wiped copy, for the engine.
+        // The fields cannot change after the user step without the wizard
+        // dropping its user, so it is the one checked and rehearsed.
         let Some(password) = self.password() else { return self.refused(Refused::User) };
         let Some(identity) = self.wizard.disk().cloned() else { return self.refused(Refused::NoDisk) };
         let Some(at) = self.disks.iter().position(|listed| listed.target.number == identity.number) else { return self.refused(Refused::NoDisk) };
@@ -444,6 +537,8 @@ impl Installer {
             Err(refused) => return self.refused(refused),
         };
         let setup = Setup { protection: start.protection, user: Some((start.user, password)) };
+        // The engine has its copy: the fields emptied (zeroed).
+        self.clear_secrets();
         let Some(files) = self.files.take() else {
             // Never: `start` runs once. Said, and the window closable.
             self.wizard.finished(false);
@@ -508,9 +603,12 @@ impl Installer {
         }
     }
 
-    /// The password typed in the user step (widgets-1's secret field).
+    /// The password typed in the user step, for the engine: its bytes in
+    /// a `Password` (wiped when dropped), the `Secret` it came from zeroed
+    /// as it goes.
     fn password(&self) -> Option<install_engine::Password> {
-        None
+        let secret = self.secret(PASSWORD)?;
+        (!secret.is_empty()).then(|| install_engine::Password::new(secret.as_str().as_bytes().to_vec()))
     }
 
     /// The step's text, as shown and said.
@@ -576,7 +674,7 @@ impl Installer {
             }
             Step::Done => alloc::format!(
                 "TheTaaJ is installed on disk {number}.\n\nTo start it: take out the stick or disc this system runs from, restart (the menu's Restart, or reboot in a terminal), and choose disk {number} in the computer's boot menu if it does not start by itself (often F12, F11, F8 or Escape at power-on): no boot entry was added.{}",
-                if self.wizard.plain() { "" } else { " At each start the disk asks for the password; then log in as the user you made." }
+                if self.wizard.plain() { " At the start, log in as the user you made." } else { " At each start, log in as the user you made: their name and password unlock the disk." }
             ),
             Step::Failed => match &self.installed {
                 Some((_, Err(why))) => why.clone(),
@@ -599,6 +697,7 @@ impl Installer {
         let row = gui::toolkit::text_height() + 6;
         let mut widgets = Vec::new();
         let mut buttons = Vec::new();
+        self.reclaim_secrets();
         self.list = None;
         self.name = None;
         self.phrase = None;
@@ -621,13 +720,40 @@ impl Installer {
                 y += height as i32 + 8;
             }
             Step::User => {
-                line(&mut y, &mut widgets, String::from("Name:"));
-                let mut field = TextField::new(Rect::new(body.x, y, body.width / 2, 28), NAME_MAX);
+                // A label and its field on one row: the reader says the
+                // label before the field (`Form::spoken`).
+                let label_width = 150;
+                let field_rect = |y: i32| Rect::new(body.x + label_width as i32, y, body.width - label_width - 60, 28);
+                widgets.push(Widget::Label { rect: Rect::new(body.x, y, label_width, 28), text: String::from("Name") });
+                let mut field = TextField::new(field_rect(y), NAME_MAX);
                 field.set_text(&self.name_text);
                 self.name = Some(widgets.len());
                 widgets.push(Widget::Field(field));
                 y += 36;
-                line(&mut y, &mut widgets, String::from("Password, and again: (widgets-1's secret field, not merged yet)"));
+                for (which, label) in [(PASSWORD, "Password"), (AGAIN, "Again")] {
+                    widgets.push(Widget::Label { rect: Rect::new(body.x, y, label_width, 28), text: String::from(label) });
+                    let mut field = self.secrets[which].take().unwrap_or_else(secret_field);
+                    field.rect = field_rect(y);
+                    self.secret_at[which] = Some(widgets.len());
+                    widgets.push(Widget::Field(field));
+                    y += 36;
+                }
+                line(&mut y, &mut widgets, match self.strength {
+                    Some(strength) => alloc::format!("Strength: {}. Keyboard: US.", strength.text()),
+                    None => String::from("Keyboard: US."),
+                });
+                y += 4;
+            }
+            Step::Rehearse => {
+                let label_width = 150;
+                widgets.push(Widget::Label { rect: Rect::new(body.x, y, label_width, 28), text: String::from("Password") });
+                let mut field = self.secrets[REHEARSAL].take().unwrap_or_else(secret_field);
+                field.rect = Rect::new(body.x + label_width as i32, y, body.width - label_width - 60, 28);
+                self.secret_at[REHEARSAL] = Some(widgets.len());
+                widgets.push(Widget::Field(field));
+                y += 36;
+                line(&mut y, &mut widgets, String::from("Keyboard: US."));
+                y += 4;
             }
             Step::Confirm => {
                 line(&mut y, &mut widgets, alloc::format!("Type \"{}\":", install::confirm::phrase(self.wizard.disk().map_or(0, |identity| identity.number))));
@@ -664,20 +790,33 @@ impl Installer {
         let mut form = Form::new(widgets);
         // The focus where the step is used: the list, the field, the
         // first button.
-        if let Some(index) = self.list.or(self.name).or(self.phrase).or(buttons.first().map(|(index, _)| *index)) {
+        if let Some(index) = self.list.or(self.name).or(self.secret_at[REHEARSAL]).or(self.phrase).or(buttons.first().map(|(index, _)| *index)) {
             form.set_focus(index);
         }
         if let (Some(index), Some(chosen)) = (self.list, self.wizard.disk().map(|identity| identity.number)) {
+            // Selected as it was (toolkit 3.3's `select_row`): Down from
+            // no row selected went to the second, so the first disk,
+            // chosen, showed no row selected.
             if let (Some(Widget::List(list)), Some(row)) = (form.widgets.get_mut(index), self.disks.iter().position(|listed| listed.target.number == chosen)) {
-                for _ in 0..row {
-                    let _ = list.key(gui::text::Key::Down);
-                }
+                list.select_row(row);
             }
         }
         self.form = form;
         self.buttons = buttons;
         self.app.draw(&self.form);
     }
+}
+
+/// The password fields, by their place in `Installer::secrets`.
+const PASSWORD: usize = 0;
+const AGAIN: usize = 1;
+const REHEARSAL: usize = 2;
+
+/// A password field (toolkit 3.3): dots, never spoken or copied.
+fn secret_field() -> TextField {
+    let mut field = TextField::new(Rect::default(), account::PASSWORD_MAX);
+    field.set_password(true);
+    field
 }
 
 const PLAIN_WARNING: &str = "Not encrypted: anyone who has this disk - a stolen computer, a disk taken out - can read everything on it, the users' files and passwords' hashes too.";

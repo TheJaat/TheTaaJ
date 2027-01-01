@@ -1268,6 +1268,9 @@ APP_PROGRAMS += widgets
 # A window drawn at its monitor's scale, that takes dropped files
 # (desktop-k232-1): monitors64-test drives it; the app guide's example.
 APP_PROGRAMS += sharp
+# The installer in a window (K12, installer-gui-1): installer-gui64-test
+# drives it; on the run disks beside `install`.
+APP_PROGRAMS += installer
 # The host's gdb debugging a program (K262, debug-server-1).
 DISK_PROGRAMS += debugserver
 # Indexes and queries (J112): files found by their attributes.
@@ -2578,6 +2581,26 @@ endif
 	$(call put-boot,$(INSTALL64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/install-test.sh $(ISO64_IMG) $(INSTALL64_LOG).disk $(INSTALL64_LOG)
 	@echo "install64-test passed"
+
+# The installer in a window (K12, installer-gui-1): driven by keys, it
+# refuses a wrong confirmation and leaves cancelled disks as they were
+# (their SHA-256 before and after), fails part way on a disk whose
+# writes fail (QEMU's blkdebug) leaving no table, and installs encrypted
+# with a first user and plain after the warning; the encrypted disk
+# boots by UEFI and by BIOS to its user's log-in, which unlocks it, the
+# plain one to its user's. Screenshots of the steps beside the log
+# (scripts/installer-gui-test.sh). The test disk is install64-test's,
+# with the installer on it.
+INSTALLERGUI64_LOG = $(BUILD_DIR)/installer-gui64.log
+.PHONY: installer-gui64-test
+installer-gui64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the installed disks boot with the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(INSTALLERGUI64_LOG).disk,$(BOOT_PUT_DISK_BLOCKS),installer)
+	$(call put-boot,$(INSTALLERGUI64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/installer-gui-test.sh $(ISO64_IMG) $(INSTALLERGUI64_LOG).disk $(INSTALLERGUI64_LOG)
+	@echo "installer-gui64-test passed"
 
 # Two kernels, A and B (K132), and a recovery start (K133): a disk laid
 # out as `install` makes one, booted by itself four times - B tried and
@@ -11465,6 +11488,7 @@ TEST64_PARTS = \
 	iommu64-amd-test \
 	intremap64-test \
 	install64-test \
+	installer-gui64-test \
 	ab64-test \
 	audio64-test \
 	audioextra64-test \
