@@ -1,6 +1,6 @@
 # webkit-1 (K235 step 2): WebKit WPE's design, and phase 2's library and kernel gaps - unnamed shared memory, memory_info, descriptors that travel through posix_spawn and over SOCK_SEQPACKET pairs
 
-*Journal entry · TheJat-WSL, 2026-12-31 (K235). Branch webkit-1. TheTaaJ: `docs/design/webkit.md`, `docs/browser.md`, `libc/src/{passing,shm,spawn,descriptors,pipes,sockets,interrupt}.rs`, `libc/c/unix.c`, `libc/c/unix_test.c`, `libc/include/sys/{socket,mman}.h`, `libc/programs/clib.c`, `user/src/lib.rs` (memory_info), `user/src/bin/pagecheck.rs`, `tools/clib-part-test.sh`, `Makefile`. TheKernel (webkit-1): `abi` (MEMORY_INFO, descriptors PAIR, SHM, BATCH, Plan, stream RIGHTS), `kernel64` (memory_info).*
+*Journal entry · TheJat-WSL, 2026-12-31 (K235). Branch webkit-1. TheTaaJ: `docs/design/webkit.md`, `docs/browser.md`, `libc/src/{passing,shm,spawn,descriptors,pipes,sockets,interrupt}.rs`, `libc/c/unix.c`, `libc/c/unix_test.c`, `libc/include/sys/{socket,mman}.h`, `libc/programs/{clib,cnet}.c`, `user/src/lib.rs` (memory_info), `user/src/bin/pagecheck.rs`, `tools/clib-part-test.sh`, `Makefile`. TheKernel (webkit-1): `abi` (MEMORY_INFO, descriptors PAIR, SHM, BATCH, Plan, stream RIGHTS), `kernel64` (memory_info).*
 
 ## Why
 
@@ -561,6 +561,16 @@ GLib's configure requires both. It looks for ngettext as a function, and it incl
 libxkbcommon's expr.c calls `imaxabs`, which `inttypes.h` lacked. It now has C99's pair, `imaxabs` and `imaxdiv` with `imaxdiv_t`: llabs and lldiv for intmax_t, which is int64_t on every machine.
 - **Tests:** clib's intmax_arithmetic (7 checks: signs, rounding towards zero either way, both ends of intmax_t, the struct's size), in the full run and the ports part: `make libcports64-test` (41 checks) and `make aarch64-libcports-test` passed, and so did conformance64-test.
 - **Review:** one round, nothing blocking.
+
+### libc: SO_ACCEPTCONN
+
+libsoup's server takes a socket it is handed (soup_server_listen_socket) only if `getsockopt(SO_ACCEPTCONN)` says it is listening, and the C library refused the option (ENOPROTOOPT). `getsockopt` now gives SO_ACCEPTCONN (30, Linux's number): 1 once listen() was called on a TCP socket or a named AF_UNIX socket, else 0. `setsockopt` still refuses it (ENOPROTOOPT), as Linux does.
+- **Tests:**
+  - clib's named_sockets: 0 before listen, 1 after, 0 on the accepted and the connecting ends. It now also runs in the ports part: `make libcports64-test` (107 checks) and `make aarch64-libcports-test` passed.
+  - clib's for_rust_std: 0 on a datagram socket, and setsockopt refused.
+  - A TCP listener needs a program with `net`, which `with programs` does not give. So the TCP checks are in cnet's names() (0 bound before listen, 1 on the listener, 0 on both ends of a connection). `make tcp64-test` passed ("cnet: self: 90 checks"), and so did `make aarch64-tcp-test`.
+  - conformance64-test passed.
+- **Review:** one round, nothing blocking. Its one note was the missing TCP-listener check, now added.
 
 ## Bugs
 

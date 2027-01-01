@@ -513,10 +513,18 @@ static void names(void)
           "getsockname after bind to port 0: the 127.0.0.1 it named, and the port it was given");
     errno = 0;
     check(accept(s, NULL, NULL) == -1 && errno == EINVAL, "accept before listen: EINVAL");
+    int accepting = -1;
+    socklen_t accepting_size = sizeof accepting;
+    check(getsockopt(s, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &accepting_size) == 0 && accepting == 0 &&
+              accepting_size == sizeof accepting,
+          "SO_ACCEPTCONN: 0 on a bound socket before listen");
     length = sizeof named;
     check(listen(s, 2) == 0 && getsockname(s, ADDRESS(named), &length) == 0 && named.sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
               named.sin_port != 0,
           "getsockname of the listener: 127.0.0.1, and its port");
+    accepting = -1;
+    check(getsockopt(s, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &accepting_size) == 0 && accepting == 1,
+          "SO_ACCEPTCONN: 1 on the TCP listener");
     int c = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in mine;
     length = sizeof mine;
@@ -524,6 +532,12 @@ static void names(void)
               mine.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && mine.sin_port != 0,
           "getsockname of a connection to 127.0.0.1: from 127.0.0.1");
     int a = accept(s, NULL, NULL);
+    accepting = -1;
+    check(a >= 0 && getsockopt(a, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &accepting_size) == 0 && accepting == 0,
+          "SO_ACCEPTCONN: 0 on the accepted connection");
+    accepting = -1;
+    check(getsockopt(c, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &accepting_size) == 0 && accepting == 0,
+          "SO_ACCEPTCONN: 0 on the connecting end");
     close(a);
     close(c);
     close(s);

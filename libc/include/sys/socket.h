@@ -93,6 +93,8 @@ struct sockaddr_storage {
  * always 0: each call already says its own) and the socket's type. */
 #define SO_ERROR 4
 #define SO_TYPE 3
+/* Whether the socket is listening (1) or not (0); getsockopt only. */
+#define SO_ACCEPTCONN 30
 /* Named for Rust's std and POSIX programs; refused by setsockopt and
  * getsockopt (ENOPROTOOPT): broadcasts, keepalives (the stack's own,
  * K35, are not asked for per socket), timeouts on a socket's reads and
@@ -163,7 +165,8 @@ int shutdown(int socket, int how);
 
 /* Socket options: SO_REUSEADDR (always so), TCP_NODELAY (only on: no
  * write is ever delayed), IPV6_V6ONLY (only off). getsockopt also says
- * SO_ERROR (0) and SO_TYPE. Any other: -1 with ENOPROTOOPT. */
+ * SO_ERROR (0), SO_TYPE and SO_ACCEPTCONN (1 once listen() was called
+ * on it, else 0). Any other: -1 with ENOPROTOOPT. */
 int setsockopt(int socket, int level, int option, const void *value, socklen_t length);
 int getsockopt(int socket, int level, int option, void *value, socklen_t *length);
 

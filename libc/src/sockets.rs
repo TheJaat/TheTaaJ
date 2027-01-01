@@ -125,6 +125,7 @@ const SO_TYPE: c_int = 3;
 const SO_ERROR: c_int = 4;
 const SO_SNDBUF: c_int = 7;
 const SO_RCVBUF: c_int = 8;
+const SO_ACCEPTCONN: c_int = 30;
 /// SO_SNDBUF's and SO_RCVBUF's value before any is set (k264-5): the
 /// network service's first ring for a connection's bytes each way
 /// (net/src/tcp.rs's RING_FIRST), and the least one may set.
@@ -1971,7 +1972,9 @@ fn is_datagram(socket: &Socket) -> bool {
 /// `getsockopt(fd, level, option, value, length)`: an option's value, an
 /// int, as setsockopt leaves it here: SO_ERROR why a connection made
 /// without waiting was not (k203-threads-2), else 0 (each other call says
-/// its own failure), SO_TYPE, SO_REUSEADDR as set (k264-5;
+/// its own failure), SO_TYPE, SO_ACCEPTCONN 1 once listen() was called
+/// on it (a TCP listener, or a named AF_UNIX socket), else 0 (libsoup's
+/// server takes a listening socket by it), SO_REUSEADDR as set (k264-5;
 /// a port is free again at once here either way), SO_SNDBUF and
 /// SO_RCVBUF as set (k264-5: 16 KiB before, 2 KiB the least; a hint),
 /// TCP_NODELAY 1 (never delayed), IPV6_V6ONLY 0 (every IPv6 socket
@@ -2014,6 +2017,7 @@ pub unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, option: c_int, valu
                     SOCK_STREAM
                 }
             }
+            (SOL_SOCKET, SO_ACCEPTCONN) => c_int::from(matches!(socket.is, Is::Listening(_) | Is::UnixBound { listening: true, .. })),
             (SOL_SOCKET, SO_REUSEADDR) => c_int::from(socket.reuse),
             (SOL_SOCKET, SO_SNDBUF) => socket.buffers[0],
             (SOL_SOCKET, SO_RCVBUF) => socket.buffers[1],
