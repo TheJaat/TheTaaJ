@@ -2,6 +2,8 @@
 #ifndef _FCNTL_H
 #define _FCNTL_H
 
+#include <sys/types.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -56,6 +58,8 @@ extern "C" {
 int open(const char *path, int flags, ...);
 /* open, with path taken from the directory dirfd is open on. */
 int openat(int dirfd, const char *path, int flags, ...);
+/* POSIX's older form: open(path, O_WRONLY | O_CREAT | O_TRUNC, mode). */
+int creat(const char *path, mode_t mode);
 
 /* fcntl(fd, command, ...): asks about or changes a descriptor.
  *

@@ -1099,9 +1099,14 @@ int fileno(FILE *stream)
     return stream->descriptor;
 }
 
+/* POSIX: unlink for a file, rmdir for a directory (unlink says EISDIR). */
 int remove(const char *path)
 {
-    return unlink(path);
+    if (unlink(path) == 0)
+        return 0;
+    if (errno != EISDIR)
+        return -1;
+    return rmdir(path);
 }
 
 /* ---- the same, with the stream's lock held (see the top) ---- */

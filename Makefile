@@ -11,7 +11,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
-        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test tlbstress64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test eintr64-test aarch64-eintr-test shm64-test aarch64-shm-test pass64-test aarch64-pass-test \
+        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test tlbstress64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test eintr64-test aarch64-eintr-test shm64-test aarch64-shm-test libcports64-test aarch64-libcports-test pass64-test aarch64-pass-test \
         llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test riscv64-netdebug-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test s390x-disk cprogs-s390x cprogs-mips64el cprogs-sparc64 mips64el-disk sparc64-disk kernel-ppc64le ppc64le-disk ppc64le-test cprogs-ppc64le numa64-test cpuoff64-test aarch64-numa-test
 
 # Default target
@@ -10112,6 +10112,20 @@ aarch64-eintr-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) sh tools/eintr-test.sh aarch64 $(KERNEL_A64_IMAGE) $(EINTR_A64_LOG).disk $(EINTR_A64_LOG) $(KERNEL64_DIR)/scripts $(C_A64_BIN)/clib
 	@echo "aarch64-eintr-test passed"
 
+# What webkit-1's library ports need of the C library (libintl.h,
+# creat, netinet/in.h's calls and macros, getservbyname, remove of a
+# directory, strftime's %z with no zone): clib's ports part alone.
+LIBCPORTS64_LOG   = $(BUILD_DIR)/libcports64.log
+LIBCPORTS_A64_LOG = $(BUILD_DIR)/aarch64/libcports.log
+libcports64-test: iso64 cprogs64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh x86_64 $(ISO64_IMG) $(LIBCPORTS64_LOG).disk $(LIBCPORTS64_LOG) $(KERNEL64_DIR)/scripts $(C_BIN)/clib ports message_catalogs glib_gaps
+	@echo "libcports64-test passed"
+
+aarch64-libcports-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LIBCPORTS_A64_LOG).disk $(LIBCPORTS_A64_LOG) $(KERNEL64_DIR)/scripts $(C_A64_BIN)/clib ports message_catalogs glib_gaps
+	@echo "aarch64-libcports-test passed"
+
 # Shared memory (J59, webkit-1): clib's shared_memory and
 # unnamed_shared_memory alone (tools/clib-part-test.sh) - shm_open by
 # name and with SHM_ANON, memfd_create - clib linked again, no new image.
@@ -11665,6 +11679,8 @@ TEST64_PARTS = \
 	aarch64-eintr-test \
 	shm64-test \
 	aarch64-shm-test \
+	libcports64-test \
+	aarch64-libcports-test \
 	pass64-test \
 	aarch64-pass-test \
 	ground64-test \
