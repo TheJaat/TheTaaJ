@@ -492,6 +492,12 @@ GLib's configure requires both. It looks for ngettext as a function, and it incl
   - upstream's four tests that need no display.
   - Without the patch, the build's name check fails. With that check skipped, the boot test fails 4 checks.
 
+### libc: imaxabs and imaxdiv
+
+libxkbcommon's expr.c calls `imaxabs`, which `inttypes.h` lacked. It now has C99's pair, `imaxabs` and `imaxdiv` with `imaxdiv_t`: llabs and lldiv for intmax_t, which is int64_t on every machine.
+- **Tests:** clib's intmax_arithmetic (7 checks: signs, rounding towards zero either way, both ends of intmax_t, the struct's size), in the full run and the ports part: `make libcports64-test` (41 checks) and `make aarch64-libcports-test` passed, and so did conformance64-test.
+- **Review:** one round, nothing blocking.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.

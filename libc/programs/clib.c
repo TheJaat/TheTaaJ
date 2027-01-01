@@ -86,6 +86,7 @@ extern uintptr_t __stack_chk_guard;
 #include <sys/times.h>
 #include <pwd.h>
 #include <libintl.h> /* webkit-1 */
+#include <inttypes.h>
 #include <netdb.h>
 #include <sys/poll.h> /* the older name, for GLib */
 
@@ -964,6 +965,24 @@ static void glib_gaps(void)
     check(!getservbyname("gopher", "tcp") && !getservbyname("80", "tcp") && !getservbyname("http", "sctp") &&
               !getservbyname(NULL, "tcp") && !getservbyname("HTTP", "tcp") && !getservbyname("", NULL),
           "getservbyname: no other names or protocols");
+}
+
+/* inttypes.h's imaxabs and imaxdiv (webkit-1, for libxkbcommon): C99's
+ * llabs and lldiv for intmax_t, the quotient rounded towards zero. */
+static void intmax_arithmetic(void)
+{
+    volatile intmax_t big = INTMAX_MAX, small = INTMAX_MIN + 1, seven = 7, minus_seven = -7, two = 2;
+    check(imaxabs(minus_seven) == 7 && imaxabs(seven) == 7 && imaxabs(0) == 0, "imaxabs");
+    check(imaxabs(small) == INTMAX_MAX && imaxabs(big) == INTMAX_MAX, "imaxabs at the ends it is defined for");
+    imaxdiv_t d = imaxdiv(minus_seven, two);
+    check(d.quot == -3 && d.rem == -1, "imaxdiv(-7, 2): {-3, -1}, towards zero");
+    d = imaxdiv(seven, -two);
+    check(d.quot == -3 && d.rem == 1, "imaxdiv(7, -2): {-3, 1}");
+    d = imaxdiv(big, two);
+    check(d.quot == INTMAX_MAX / 2 && d.rem == 1 && d.quot * 2 + d.rem == INTMAX_MAX, "imaxdiv of INTMAX_MAX");
+    d = imaxdiv(small - 1, seven);
+    check(d.quot * 7 + d.rem == INTMAX_MIN && d.rem <= 0 && d.rem > -7, "imaxdiv of INTMAX_MIN");
+    check(sizeof(imaxdiv_t) == 2 * sizeof(intmax_t), "imaxdiv_t is two intmax_t");
 }
 
 static void clocks_and_dates(void)
@@ -9494,6 +9513,7 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "ports") == 0) {
         message_catalogs();
         glib_gaps();
+        intmax_arithmetic();
         if (failures == 0)
             printf("ports: %d checks, all passed\n", checks);
         else
@@ -9519,6 +9539,7 @@ int main(int argc, char **argv)
     clocks_and_dates();
     message_catalogs();
     glib_gaps();
+    intmax_arithmetic();
     cpu_time();
     scheduling();
     timers();

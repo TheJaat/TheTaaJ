@@ -10253,16 +10253,17 @@ aarch64-eintr-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 
 # What webkit-1's library ports need of the C library (libintl.h,
 # creat, netinet/in.h's calls and macros, getservbyname, remove of a
-# directory, strftime's %z with no zone): clib's ports part alone.
+# directory, strftime's %z with no zone, inttypes.h's imaxabs and
+# imaxdiv): clib's ports part alone.
 LIBCPORTS64_LOG   = $(BUILD_DIR)/libcports64.log
 LIBCPORTS_A64_LOG = $(BUILD_DIR)/aarch64/libcports.log
 libcports64-test: iso64 cprogs64 tfstool-rs
-	@TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh x86_64 $(ISO64_IMG) $(LIBCPORTS64_LOG).disk $(LIBCPORTS64_LOG) $(KERNEL64_DIR)/scripts $(C_BIN)/clib ports message_catalogs glib_gaps
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh x86_64 $(ISO64_IMG) $(LIBCPORTS64_LOG).disk $(LIBCPORTS64_LOG) $(KERNEL64_DIR)/scripts $(C_BIN)/clib ports message_catalogs glib_gaps intmax_arithmetic
 	@echo "libcports64-test passed"
 
 aarch64-libcports-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LIBCPORTS_A64_LOG).disk $(LIBCPORTS_A64_LOG) $(KERNEL64_DIR)/scripts $(C_A64_BIN)/clib ports message_catalogs glib_gaps
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LIBCPORTS_A64_LOG).disk $(LIBCPORTS_A64_LOG) $(KERNEL64_DIR)/scripts $(C_A64_BIN)/clib ports message_catalogs glib_gaps intmax_arithmetic
 	@echo "aarch64-libcports-test passed"
 
 # Shared memory (J59, webkit-1): clib's shared_memory and
