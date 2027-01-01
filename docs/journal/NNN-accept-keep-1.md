@@ -95,7 +95,10 @@ First, whether main has it:
 
 ## Testing note
 
-MaK-WSL, 2027-01-01, on the final build (KVM):
-- tcp64-test (netsurvive's step 5 under load, the new check; failed on the base, 15 of 128), e1000-64-tcp-test, aarch64-tcp-test (the net restart boots), aarch64-net-test, netescape64-test, netstress64-test, boot64-test: being run.
+MaK-WSL, 2027-01-01, on the final build (3e1426286; x86 under KVM, AArch64 emulated), each once, all passed:
+- tcp64-test - netsurvive's step 5 under load, the new check: `128 of 128`. It failed on the base: 15 of 128.
+- e1000-64-tcp-test and aarch64-tcp-test, the other net restart boots: also `128 of 128`.
+- aarch64-net-test, netescape64-test, netstress64-test, boot64-test.
+- In none of them did net say a keep was still owed at its end.
 
 For the full test: tcp64-test's netsurvive line `128 of 128 connections asked for before the end under load were handed over after it`. A lower number means asks taken by the old net were lost at its end. A line `[net] N of its hold's keeps and forgets still found no room in init's queue at its end` says init did not take them within 2 s (Not done 1's window, at a clean end).
