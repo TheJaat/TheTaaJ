@@ -105,6 +105,11 @@ Round 2's fixes clean; 3 minor and 2 nits, all taken: `uses mdns` taken back fro
    - *Cause:* `else { return }` in the target's body; the target had been written but not built, and fuzz/Cargo.lock lacked the two crates.
    - *Fix:* `return 0`, as the other targets; the lock file updated.
    - *Proof:* the fuzz runs below: both targets built and ran 60 s each without a crash.
+8. **The boot test's dbus-daemon outlived it, holding both boot slots for about an hour** - every lane's boots on the machine stood still.
+   - *Evidence:* the coordinator found both boot locks (`/tmp/taaj-test64.lock`, `-b.lock`) held by `dbus-daemon --config-file=build/mdns64.log.d/dbus.conf --fork --nopidfile` for about 70 minutes, and stopped two of them. Then `ps` showed five more of mine: the one of the run just stopped (on the slot-1 lock, per `fuser`), and four from the first trials of Avahi in a namespace, hours old. All five were stopped by their PIDs.
+   - *Cause:* `--fork`: dbus-daemon made itself a daemon, no longer the script's child, so `kill $pids` at the end never reached it; and it kept every file the script had open, the boot slot's lock among them (flock passes its descriptor on). The network namespace did not end it: a namespace lives while any process in it does.
+   - *Fix:* dbus-daemon with `--nofork`, a child like every other helper; the script closes every descriptor above 2 as it starts (bash, as dash cannot name one above 9; the Makefile runs it with bash); a trap on EXIT, INT and TERM stops each helper and everything under it (TERM, then KILL after 5 s); after the boot the test fails if anything is left under it, or any dbus-daemon, avahi-daemon or ippeveprinter started with its files. (boot2.sh now also takes its locks with `flock -o`, the coordinator's change.)
+   - *Proof:* on the host, the same start and stop under a `flock` of a scratch lock: dbus-daemon and a `timeout sleep` in a subshell both gone after `stop_helpers`, `fuser` on the lock empty; and after the boots below, `fuser /tmp/taaj-test64*.lock` shows nothing of this test's.
 
 ## Tests (only what ran)
 
@@ -112,7 +117,7 @@ On MaK-WSL, 2027-01-01, each under the build lock (the machine shared with about
 
 - **Host tests:** `mdns` 45 passed (the reader, writer, cache with a fake clock, querier, responder - probing, the tie-break both ways, conflicts and renames, announcing, answering, known answers, §7.3, TC, legacy unicast, goodbyes, rate limits, the packet-size checks, escaping); `ipp` 11 passed (RFC 8010's examples - Print-Job and its answer, Get-Printer-Attributes, collections - byte for byte, hostile input, PWG Raster both ways, code 128, a page a line at a time); `net` 229 and 13 passed (multicast taken only while bound, TTL 255, on-link unicast only, no broadcast, IPv6 link-local pinned, fragments to the group dropped, `net.mdns`'s three requests); servicefile's `user_files` 10 passed (every handle granted or served is in init's `named`); `kernel/abi` 166 passed (MdnsDatagram).
 - **Coverage** (`tools/coverage.py mdns ipp net`): mdns 95.9% of 1479 lines, ipp 90.0% of 429, net 97.3% (its floor 97); the floors `mdns 95` and `ipp 90` added to tools/coverage-floor.
-- **Fuzz** (`tools/fuzz.sh run 60 mdns ipp`, 2 jobs each): mdns 60 s, 2232 edges, corpus 133, no crash; ipp 60 s, 602 edges, corpus 608, no crash. (`fuzz.sh run` with targets named now builds only those: the whole build stopped on `bt_classic`, broken on main, not this step's.)
+- **Fuzz** (`tools/fuzz.sh run 60 mdns ipp`, 2 jobs each): mdns 60 s, 2232 edges, corpus 133, no crash; ipp 60 s, 602 edges, corpus 608, no crash. (`fuzz.sh run` with targets named now builds only those: the whole build stopped on `bt_classic`, broken on main, not this step's - TheJat-WSL fixes it on `bt-fuzz-fix-1`, d88be02ab, left to that branch. The two meet at merge: bt-fuzz-fix-1 changes the target, this branch `fuzz.sh`'s build step; no conflict is expected, but whoever merges the second should run `tools/fuzz.sh build` once.)
 - **Build:** `make user64` (mdnsd, dns-sd, print, net, init), without warnings after bug 4; `make idl-check`.
 
 ## Testing note

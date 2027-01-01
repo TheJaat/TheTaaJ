@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # mdns-test.sh ISO DISK LOG - Multicast DNS, DNS-SD and driverless
 # printing against Linux's own (mdns-1, docs/design/mdns.md).
 #
@@ -46,6 +46,15 @@
 # it, naming the packages (docs/design/mdns.md: never a silent pass). Not
 # in test64; run it under the boots' lock.
 set -u
+# No file this script was given open beyond 0-2 - above all not a boot
+# lock's (boot2.sh's flock): a helper that outlived the test once held
+# both boot slots for about an hour (journal NNN-mdns-1, bug 8). Bash,
+# not dash: dash cannot close a descriptor above 9. (255 is bash's own,
+# the script being read.)
+for fd in /proc/$$/fd/*; do
+    fd=${fd##*/}
+    [ "$fd" -gt 2 ] 2>/dev/null && [ "$fd" -ne 255 ] && eval "exec $fd>&-" 2>/dev/null
+done
 ISO=$1
 DISK=$2
 LOG=$3
@@ -148,8 +157,36 @@ ip addr add 10.0.2.2/24 dev taaj0
 ip link set taaj0 up
 ip route add 224.0.0.0/4 dev taaj0
 
+# Every helper is this script's child, never a daemon of its own (no
+# --fork: bug 8), so that it can be stopped, and is stopped on every way
+# out - the end, a failure, INT or TERM.
 pids=
-dbus-daemon --config-file="$WORK/dbus.conf" --fork --nopidfile || fail "no dbus-daemon"
+descendants() { # every process under $1, deepest first
+    local child
+    for child in $(pgrep -P "$1"); do
+        descendants "$child"
+        echo "$child"
+    done
+}
+stop_helpers() {
+    local all
+    all=$(for pid in $pids; do descendants "$pid"; echo "$pid"; done)
+    [ -n "$all" ] || return 0
+    kill $all 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 $all 2>/dev/null || break
+        sleep 0.5
+    done
+    kill -KILL $all 2>/dev/null
+    wait 2>/dev/null
+    pids=
+}
+trap stop_helpers EXIT
+trap 'exit 1' INT TERM
+dbus-daemon --config-file="$WORK/dbus.conf" --nofork --nopidfile > "$WORK/dbus.log" 2>&1 &
+pids="$pids $!"
+sleep 1
+kill -0 $! 2>/dev/null || fail "no dbus-daemon: $(cat "$WORK/dbus.log")"
 LD_LIBRARY_PATH=$L "$A/usr/sbin/avahi-daemon" --no-drop-root --no-chroot --no-rlimits -f "$WORK/avahi.conf" > "$WORK/avahi.log" 2>&1 &
 pids="$pids $!"
 sleep 2
@@ -244,8 +281,11 @@ pids="$pids $!"
 echo "Booting TheTaaJ on a tap beside Avahi and ippeveprinter (log: $LOG)..."
 DISK="$DISK" SMP=2 QEMU_ARGS="-netdev tap,id=n0,ifname=taaj0,script=no,downscript=no -device virtio-net-pci,netdev=n0" \
     "$SCRIPTS/qemu-boot.sh" "$ISO" "$LOG" 420
-kill $pids 2>/dev/null
-wait 2>/dev/null
+stop_helpers
+# None may outlive the test (bug 8): nothing left under this script, and
+# no helper anywhere still started with this test's files.
+left=$(pgrep -P $$ | grep -vx "$BASHPID"; pgrep -f -- "config-file=$WORK/dbus.conf|-f $WORK/avahi.conf|-d $WORK/spool")
+[ -z "$left" ] || fail "helpers outlived the test: $(ps -o pid=,args= -p "$(echo $left | tr ' ' ,)")"
 
 # ----- the checks ----------------------------------------------------------
 log() { tr -d '\r' < "$LOG"; }

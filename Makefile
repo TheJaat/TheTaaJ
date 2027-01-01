@@ -10054,7 +10054,7 @@ MDNS64_LOG = $(BUILD_DIR)/mdns64.log
 .PHONY: mdns64-test
 mdns64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(MDNS64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),dns-sd print)
-	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) sh tools/mdns-test.sh $(ISO64_IMG) $(MDNS64_LOG).disk $(MDNS64_LOG)
+	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) bash tools/mdns-test.sh $(ISO64_IMG) $(MDNS64_LOG).disk $(MDNS64_LOG)
 	@echo "mdns64-test passed"
 
 # The network-escape fuzzer (K248's network step, escape-net-1):
