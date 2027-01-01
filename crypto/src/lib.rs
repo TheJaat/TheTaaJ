@@ -14,6 +14,7 @@
 //! | `hmac`, `hkdf`, `pbkdf2` | HMAC, HKDF and PBKDF2 over any `Hash` |
 //! | `cmac`, `ccm`, `keywrap` | AES-CMAC, AES-CCM, AES key wrap (802.11's, K218) |
 //! | `chacha20`, `poly1305`, `chacha20poly1305` | RFC 8439's AEAD |
+//! | `chacha20::hchacha20`, `chacha20poly1305::xseal`, `xopen` | XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha-03), for WireGuard's cookie reply (wireguard-1) |
 //! | `aes`, `gcm` | AES-128, -192, -256, and GCM over it |
 //! | `x25519` | key agreement (RFC 7748) |
 //! | `mlkem` | ML-KEM-768 (FIPS 203): post-quantum key encapsulation |
