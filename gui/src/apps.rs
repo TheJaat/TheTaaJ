@@ -131,6 +131,7 @@ pub const OPTIONAL: &[(&str, &str)] = &[
     ("paint.entry", include_str!("../apps/optional/paint.entry")),
     ("clock.entry", include_str!("../apps/optional/clock.entry")),
     ("calendar.entry", include_str!("../apps/optional/calendar.entry")),
+    ("contacts.entry", include_str!("../apps/optional/contacts.entry")),
     ("search.entry", include_str!("../apps/optional/search.entry")),
     ("player.entry", include_str!("../apps/optional/player.entry")),
     ("video.entry", include_str!("../apps/optional/video.entry")),

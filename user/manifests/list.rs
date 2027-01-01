@@ -32,6 +32,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("clipcheck", include_str!("clipcheck.manifest")),
     ("clock", include_str!("clock.manifest")),
     ("cnet", include_str!("cnet.manifest")),
+    ("contacts", include_str!("contacts.manifest")),
     ("counter", include_str!("counter.manifest")),
     ("cp", include_str!("cp.manifest")),
     ("cpupower", include_str!("cpupower.manifest")),

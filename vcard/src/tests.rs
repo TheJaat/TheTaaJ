@@ -401,6 +401,17 @@ fn fuzzed_cards() {
     }
 }
 
+/// A UID past FIELD_MAX refuses its card: cut, two such UIDs alike in
+/// their first FIELD_MAX bytes would be taken for one contact.
+#[test]
+fn a_uid_too_long_refuses_its_card() {
+    let text = std::format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:A\r\nUID:{}\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:4.0\r\nFN:B\r\nUID:{}\r\nEND:VCARD\r\n", "u".repeat(FIELD_MAX + 1), "u".repeat(FIELD_MAX));
+    let parsed = parse(text.as_bytes(), IMPORT_MAX).unwrap();
+    assert_eq!((parsed.refused, parsed.contacts.len()), (1, 1));
+    assert_eq!(parsed.first_refusal.unwrap().why, "a UID longer than the most");
+    assert_eq!(parsed.contacts[0].name, "B");
+}
+
 /// What libFuzzer found (fuzz/src/bin/vcard.rs, contacts-1's journal,
 /// "Bugs"): each made small, and kept.
 #[test]

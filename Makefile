@@ -1261,6 +1261,8 @@ APP_PROGRAMS += browse
 APP_PROGRAMS += clock
 # A month at a time (K236), on the toolkit.
 APP_PROGRAMS += calendar
+# The address book (contacts-1, K309): vCards in ~/Contacts; contacts64-test drives it.
+APP_PROGRAMS += contacts
 # The app guide's example (K275, toolkit-1): edit-test starts it.
 APP_PROGRAMS += greet
 # The toolkit's elements in one window (widgets-1): gui-test drives it.
@@ -2789,6 +2791,19 @@ paint64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/paint-test.sh $(ISO64_IMG) $(PAINT64_LOG).disk $(PAINT64_LOG)
 	@echo "paint64-test passed"
 
+# The address book (contacts-1, K309): three contacts made, one found and
+# its phone changed, one deleted after the question, two exported through
+# the chooser and read on the host as strict vCard 4.0, a vCard 3.0 file
+# of two imported, all four read back after a restart from the panel
+# menu (tools/app-tests/contacts-test.sh - app-template-1's place for an
+# application's own test).
+CONTACTS64_LOG = $(BUILD_DIR)/contacts64.log
+.PHONY: contacts64-test
+contacts64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(CONTACTS64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),contacts)
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/app-tests/contacts-test.sh $(ISO64_IMG) $(CONTACTS64_LOG).disk $(CONTACTS64_LOG)
+	@echo "contacts64-test passed"
+
 # The file chooser (K279, chooser-1): paint with no files saves, replaces
 # (asked first) and opens through the chooser's window; a second request
 # at once refused; a program that ends before its save is done leaves
@@ -3867,6 +3882,7 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a $(IPADIC_WORDS)
 	cd cookies && cargo test
 	cd gitwire && cargo test
 	cd mail && cargo test
+	cd vcard && cargo test
 	cd gdbremote && cargo test
 	cd wifi && cargo test
 	cd tls && cargo test --features audited,c
@@ -11472,6 +11488,7 @@ TEST64_PARTS = \
 	speech64-test \
 	video64-test \
 	paint64-test \
+	contacts64-test \
 	chooser64-test \
 	chooser-view64-test \
 	chooser-media64-test \

@@ -273,7 +273,7 @@ impl Card {
             Some(_) => return Err(Refusal { line: self.start, why: "a version other than 2.1, 3.0 or 4.0" }),
             None => return Err(Refusal { line: self.start, why: "no version" }),
         };
-        let mut reader = Reader { version, contact: Contact::default(), dropped: self.nested, seen: Seen::default(), prefs: (Vec::new(), Vec::new()) };
+        let mut reader = Reader { version, contact: Contact::default(), dropped: self.nested, seen: Seen::default(), prefs: (Vec::new(), Vec::new()), refused: None };
         for line in &raw {
             reader.property(line);
         }
@@ -415,6 +415,8 @@ struct Reader {
     seen: Seen,
     /// Each phone's and email's preference (1 most, 101 none), in order.
     prefs: (Vec<u8>, Vec<u8>),
+    /// Why the card is refused, found in a property (a UID too long).
+    refused: Option<&'static str>,
 }
 
 /// A property's parameters made text, and what they say.
@@ -579,7 +581,13 @@ impl Reader {
                 self.seen.note = !self.contact.note.is_empty();
             }
             "UID" => {
-                self.contact.uid = self.line(&text);
+                // Never cut: two long UIDs alike in their first FIELD_MAX
+                // bytes would be taken for one contact ("already here").
+                let (uid, cut) = clean_line_cut(&text, FIELD_MAX);
+                if cut {
+                    self.refused = Some("a UID longer than the most");
+                }
+                self.contact.uid = uid;
                 self.seen.uid = !self.contact.uid.is_empty();
             }
             _ if ONCE.contains(&name.as_str()) => match ONCE.iter().find(|&&once| once == name) {
@@ -685,6 +693,9 @@ impl Reader {
     }
 
     fn finish(mut self) -> Result<(Contact, usize), &'static str> {
+        if let Some(why) = self.refused {
+            return Err(why);
+        }
         // The most preferred first, else in the file's order.
         fn by_pref(list: &mut Vec<Typed>, prefs: &[u8]) {
             let mut paired: Vec<(u8, Typed)> = prefs.iter().copied().zip(list.drain(..)).collect();
