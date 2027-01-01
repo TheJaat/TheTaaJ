@@ -20,6 +20,7 @@ pub mod nic;
 pub mod power;
 pub mod registry;
 pub mod settings;
+pub mod software;
 pub mod swap;
 pub mod window;
 pub mod wlan;

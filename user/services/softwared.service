@@ -1,0 +1,16 @@
+# The Software window's changes (K236, appstore-1,
+# docs/design/software-window.md): installs, updates and removes
+# packages when an administrator's window asks on "software.admin"
+# (idl/software.idl), with pkg's own code (common/pkgops.rs), checking
+# every request itself. "software.admin" is in session::ADMIN_ONLY: no
+# user's session, no SSH session, no package's program has it; the
+# machine's shell gives it on only in an administrator's session.
+# Holds what pkg holds when an administrator runs it: the disk's files,
+# whole, and the network if there is one (an HTTPS repository; a
+# directory one needs none). Listens on nothing: it fetches only when
+# asked, from the kept /packages/source. After `packages`.
+unless recovery
+grant software.admin.in receive
+grant names send
+uses files net
+serves software.admin software.admin.out send
