@@ -276,16 +276,16 @@ impl Category {
     /// the language (K307, i18n-1; `intl::tr`).
     pub fn label(self) -> &'static str {
         intl::tr(match self {
-            Category::System => "System",
-            Category::Accessories => "Accessories",
-            Category::Office => "Office",
-            Category::Graphics => "Graphics",
-            Category::Media => "Sound and video",
-            Category::Internet => "Internet",
-            Category::Games => "Games and demos",
-            Category::Development => "Development",
-            Category::Other => "Other",
-            Category::Power => "Power",
+            Category::System => intl::tr_noop!("System"),
+            Category::Accessories => intl::tr_noop!("Accessories"),
+            Category::Office => intl::tr_noop!("Office"),
+            Category::Graphics => intl::tr_noop!("Graphics"),
+            Category::Media => intl::tr_noop!("Sound and video"),
+            Category::Internet => intl::tr_noop!("Internet"),
+            Category::Games => intl::tr_noop!("Games and demos"),
+            Category::Development => intl::tr_noop!("Development"),
+            Category::Other => intl::tr_noop!("Other"),
+            Category::Power => intl::tr_noop!("Power"),
         })
     }
 }

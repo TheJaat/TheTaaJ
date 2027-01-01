@@ -6798,6 +6798,21 @@ fn main() -> i64 {
             environment.push(entry.clone());
         }
     }
+    // LANGUAGE (K307, i18n-1): the machine's `language` setting, for C
+    // programs' gettext - Rust programs ask settingsd themselves
+    // (taaj::intl). Exported only when it asks for a language other
+    // than English, as the entries intl takes (`wanted`: checked names,
+    // at most 8), so an English machine's environment is as before.
+    // Not LANG: setlocale's C/UTF-8 is not the language. A quarter of a
+    // second at most, and nothing when settingsd is not there yet.
+    if let Ok(Some(value)) = taaj::settings::get(taaj::intl::SETTING, taaj::intl::PATIENCE / 4) {
+        let wanted = intl::language::wanted(&value);
+        if !wanted.is_empty() {
+            let entry = alloc::format!("LANGUAGE={}", wanted.join(":"));
+            println!("[shell] {entry}, from the language setting");
+            environment.push(entry);
+        }
+    }
     let mut language = sh::Shell::new(Keyboard { shell: &shell }, &environment, String::from("shell"), Vec::new());
     language.set_interactive(true);
     // SIGTERM caught from the start (stop-2): the session's end, passed on

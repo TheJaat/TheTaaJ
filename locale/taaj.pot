@@ -1,0 +1,720 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: TheTaaJ\n"
+"Report-Msgid-Bugs-To: \n"
+"Language: \n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#: user/src/bin/settings.rs:685
+msgid "(not given the system's handle: no more to say)"
+msgstr ""
+
+#: gui/src/widgets.rs:667
+msgid ", button"
+msgstr ""
+
+#: gui/src/widgets.rs:671
+msgid ", edit"
+msgstr ""
+
+#: gui/src/widgets.rs:677
+msgid ", {index} of {count}"
+msgstr ""
+
+#: gui/apps/optional/glspin.entry:3
+msgid "3D demo"
+msgstr ""
+
+#: user/src/bin/settings.rs:339
+#: user/src/bin/settings.rs:1019
+msgid "About this system"
+msgstr ""
+
+#: gui/src/apps.rs:280
+msgid "Accessories"
+msgstr ""
+
+#: user/src/bin/settings.rs:605
+msgid "Any picture: wallpaper PATH"
+msgstr ""
+
+#: gui/src/deskmenu.rs:248
+msgid "Are you sure?"
+msgstr ""
+
+#: gui/src/deskmenu.rs:54
+msgid "Arrange icons as installed"
+msgstr ""
+
+#: gui/src/deskmenu.rs:55
+msgid "Arrange icons by name"
+msgstr ""
+
+#: user/src/bin/settings.rs:369
+#: user/src/bin/settings.rs:393
+#: user/src/bin/settings.rs:426
+#: user/src/bin/settings.rs:542
+#: user/src/bin/settings.rs:608
+msgid "Back"
+msgstr ""
+
+#: user/src/bin/settings.rs:695
+msgid "Booted by {loader} ({arch})"
+msgstr ""
+
+#: user/src/bin/settings.rs:199
+msgid "Bounce keys"
+msgstr ""
+
+#: gui/apps/optional/netsurf.entry:3
+msgid "Browser"
+msgstr ""
+
+#: user/src/bin/settings.rs:692
+msgid "CPU: {cpu}"
+msgstr ""
+
+#: gui/apps/calc.entry:3
+msgid "Calculator"
+msgstr ""
+
+#: gui/apps/optional/calendar.entry:3
+msgid "Calendar"
+msgstr ""
+
+#: gui/src/deskmenu.rs:285
+#: gui/src/look.rs:1450
+msgid "Cancel"
+msgstr ""
+
+#: gui/src/wallpaper.rs:207
+msgid "Centre"
+msgstr ""
+
+#: gui/src/deskmenu.rs:51
+msgid "Change wallpaper..."
+msgstr ""
+
+#: gui/apps/optional/clock.entry:3
+msgid "Clock"
+msgstr ""
+
+#: gui/apps/counter.entry:3
+msgid "Counter"
+msgstr ""
+
+#: user/src/bin/settings.rs:332
+msgid "Desktop"
+msgstr ""
+
+#: gui/src/apps.rs:286
+msgid "Development"
+msgstr ""
+
+#: gui/apps/optional/docread.entry:4
+msgid "Documents"
+msgstr ""
+
+#: user/src/bin/settings.rs:590
+msgid "Drawn"
+msgstr ""
+
+#: gui/src/wallpaper.rs:60
+msgid "Dusk"
+msgstr ""
+
+#: gui/apps/optional/edit.entry:3
+msgid "Editor"
+msgstr ""
+
+#: gui/apps/fileman.entry:3
+msgid "Files"
+msgstr ""
+
+#: gui/src/wallpaper.rs:205
+msgid "Fill"
+msgstr ""
+
+#: user/src/bin/settings.rs:691
+msgid "Firmware: {firmware}"
+msgstr ""
+
+#: gui/src/wallpaper.rs:206
+#: user/src/bin/settings.rs:599
+msgid "Fit"
+msgstr ""
+
+#: user/src/bin/settings.rs:464
+msgid "Font"
+msgstr ""
+
+#: user/src/bin/settings.rs:463
+#: user/src/bin/settings.rs:1005
+#: user/src/bin/settings.rs:1007
+msgid "Font: {face}"
+msgstr ""
+
+#: user/src/bin/settings.rs:887
+msgid "Font: {face} (not kept: {why})"
+msgstr ""
+
+#: gui/src/apps.rs:285
+msgid "Games and demos"
+msgstr ""
+
+#: gui/src/apps.rs:282
+msgid "Graphics"
+msgstr ""
+
+#: user/src/bin/settings.rs:544
+msgid "Heard at once, kept for the next start"
+msgstr ""
+
+#: user/src/bin/settings.rs:173
+msgid "High contrast"
+msgstr ""
+
+#: gui/src/wallpaper.rs:60
+msgid "Hills"
+msgstr ""
+
+#: gui/src/apps.rs:284
+msgid "Internet"
+msgstr ""
+
+#: user/src/bin/fileman.rs:316
+msgid "Keep"
+msgstr ""
+
+#: user/src/bin/settings.rs:428
+msgid "Kept for the next start"
+msgstr ""
+
+#: user/src/bin/settings.rs:437
+msgid "Kept for the next start:"
+msgstr ""
+
+#: user/src/bin/settings.rs:438
+msgid "Kept: not known ({why})"
+msgstr ""
+
+#: user/src/bin/settings.rs:177
+msgid "Keyboard"
+msgstr ""
+
+#: user/src/bin/settings.rs:320
+msgid "Keyboard access"
+msgstr ""
+
+#: user/src/bin/settings.rs:175
+msgid "LCD bgr"
+msgstr ""
+
+#: user/src/bin/settings.rs:175
+msgid "LCD rgb"
+msgstr ""
+
+#: gui/src/apps.rs:372
+msgid "Lock"
+msgstr ""
+
+#: user/src/bin/settings.rs:224
+msgid "Loudness"
+msgstr ""
+
+#: user/src/bin/settings.rs:690
+msgid "Machine: {product}"
+msgstr ""
+
+#: user/src/bin/settings.rs:176
+msgid "Magnifier"
+msgstr ""
+
+#: gui/apps/optional/mail.entry:4
+msgid "Mail"
+msgstr ""
+
+#: user/src/bin/settings.rs:702
+msgid "Memory: {total} MiB, {free} MiB free"
+msgstr ""
+
+#: user/src/bin/display.rs:7579
+msgid "Menu."
+msgstr ""
+
+#: user/src/bin/settings.rs:179
+msgid "More layouts"
+msgstr ""
+
+#: user/src/bin/settings.rs:200
+msgid "Mouse keys"
+msgstr ""
+
+#: user/src/bin/settings.rs:202
+msgid "Mouse speed"
+msgstr ""
+
+#: gui/apps/optional/player.entry:3
+msgid "Music player"
+msgstr ""
+
+#: user/src/bin/settings.rs:666
+msgid "No volume to set: {why}"
+msgstr ""
+
+#: gui/src/deskmenu.rs:255
+msgid "No windows are open."
+msgstr ""
+
+#: user/src/bin/settings.rs:1111
+msgid "Not changed: {why}"
+msgstr ""
+
+#: gui/src/apps.rs:281
+msgid "Office"
+msgstr ""
+
+#: user/src/bin/fileman.rs:423
+msgid "Open"
+msgstr ""
+
+#: gui/src/deskmenu.rs:53
+msgid "Open terminal"
+msgstr ""
+
+#: gui/src/apps.rs:287
+msgid "Other"
+msgstr ""
+
+#: user/src/bin/settings.rs:183
+msgid "Others"
+msgstr ""
+
+#: gui/apps/optional/paint.entry:3
+msgid "Paint"
+msgstr ""
+
+#: user/src/bin/settings.rs:588
+msgid "Picture"
+msgstr ""
+
+#: gui/apps/optional/view.entry:3
+msgid "Pictures"
+msgstr ""
+
+#: user/src/bin/settings.rs:223
+msgid "Pitch"
+msgstr ""
+
+#: user/src/bin/settings.rs:172
+msgid "Pointer speed"
+msgstr ""
+
+#: gui/src/apps.rs:288
+msgid "Power"
+msgstr ""
+
+#: user/src/bin/fileman.rs:316
+#: user/src/bin/fileman.rs:423
+msgid "Remove"
+msgstr ""
+
+#: user/src/bin/fileman.rs:315
+msgid "Remove {name}?"
+msgstr ""
+
+#: gui/src/apps.rs:374
+msgid "Restart"
+msgstr ""
+
+#: gui/src/deskmenu.rs:246
+msgid "Restart the computer?"
+msgstr ""
+
+#: gui/apps/optional/samples.entry:5
+msgid "Samples"
+msgstr ""
+
+#: user/src/bin/settings.rs:186
+msgid "Screen reader"
+msgstr ""
+
+#: gui/apps/optional/search.entry:3
+msgid "Search"
+msgstr ""
+
+#: gui/src/deskmenu.rs:52
+#: gui/apps/settings.entry:3
+msgid "Settings"
+msgstr ""
+
+#: user/src/bin/settings.rs:610
+msgid "Shown at once, kept for the next start"
+msgstr ""
+
+#: gui/src/apps.rs:375
+msgid "Shut down"
+msgstr ""
+
+#: gui/src/deskmenu.rs:247
+msgid "Shut down the computer?"
+msgstr ""
+
+#: gui/src/apps.rs:373
+msgid "Sleep"
+msgstr ""
+
+#: user/src/bin/settings.rs:198
+msgid "Slow keys"
+msgstr ""
+
+#: user/src/bin/settings.rs:325
+msgid "Sound"
+msgstr ""
+
+#: gui/src/apps.rs:283
+msgid "Sound and video"
+msgstr ""
+
+#: user/src/bin/settings.rs:222
+msgid "Speed"
+msgstr ""
+
+#: gui/apps/optional/sc.entry:3
+msgid "Spreadsheet"
+msgstr ""
+
+#: user/src/bin/settings.rs:197
+msgid "Sticky keys"
+msgstr ""
+
+#: user/src/bin/settings.rs:322
+msgid "Sticky, slow, mouse keys"
+msgstr ""
+
+#: gui/src/apps.rs:279
+msgid "System"
+msgstr ""
+
+#: user/src/bin/settings.rs:341
+msgid "Tab, Enter: from the keyboard"
+msgstr ""
+
+#: gui/apps/terminal.entry:3
+msgid "Terminal"
+msgstr ""
+
+#: user/src/bin/settings.rs:175
+msgid "Text"
+msgstr ""
+
+#: user/src/bin/settings.rs:697
+msgid "The kernel did not say: {error}"
+msgstr ""
+
+#: user/src/bin/settings.rs:618
+msgid "The screen reader's voice:"
+msgstr ""
+
+#: user/src/bin/settings.rs:619
+msgid "The voice kept: not known ({why})"
+msgstr ""
+
+#: gui/src/wallpaper.rs:60
+msgid "TheTaaJ"
+msgstr ""
+
+#: user/src/bin/settings.rs:681
+msgid "TheTaaJ {release}, built {date}"
+msgstr ""
+
+#: user/src/bin/settings.rs:174
+msgid "Theme"
+msgstr ""
+
+#: user/src/bin/settings.rs:337
+msgid "This system"
+msgstr ""
+
+#: gui/src/look.rs:857
+#: gui/src/look.rs:864
+msgid "TrueType"
+msgstr ""
+
+#: user/src/bin/display.rs:8312
+msgid "Type to search"
+msgstr ""
+
+#: user/src/bin/settings.rs:703
+msgid "Up {duration}"
+msgstr ""
+
+#: gui/apps/optional/video.entry:3
+msgid "Video player"
+msgstr ""
+
+#: user/src/bin/settings.rs:329
+msgid "Voice"
+msgstr ""
+
+#: user/src/bin/settings.rs:327
+msgid "Volume and mute"
+msgstr ""
+
+#: user/src/bin/settings.rs:664
+msgid "Volume: {level}%"
+msgstr ""
+
+#: user/src/bin/settings.rs:665
+msgid "Volume: {level}%, muted"
+msgstr ""
+
+#: user/src/bin/settings.rs:334
+msgid "Wallpaper"
+msgstr ""
+
+#: user/src/bin/settings.rs:1150
+msgid "Wallpaper: not kept (no settings service)"
+msgstr ""
+
+#: user/src/bin/settings.rs:571
+msgid "Wallpaper: not known ({why})"
+msgstr ""
+
+#: user/src/bin/settings.rs:570
+msgid "Wallpaper: {picture}, {fit}"
+msgstr ""
+
+#: user/src/bin/settings.rs:1150
+msgid "Wallpaper: {word}"
+msgstr ""
+
+#: gui/apps/optional/wordgrinder.entry:3
+msgid "Writer"
+msgstr ""
+
+#: gui/src/wallpaper.rs:174
+msgid "centre"
+msgstr ""
+
+#: user/src/bin/settings.rs:174
+msgid "dark"
+msgstr ""
+
+#: user/src/bin/fileman.rs:311
+msgid "directories are removed with rm, when empty"
+msgstr ""
+
+#: gui/src/wallpaper.rs:142
+#: user/src/bin/settings.rs:1134
+msgid "drawn"
+msgstr ""
+
+#: user/src/bin/fileman.rs:209
+msgid "empty"
+msgstr ""
+
+#: input/src/access_kept.rs:52
+#: user/src/bin/settings.rs:222
+msgid "fast"
+msgstr ""
+
+#: input/src/access_kept.rs:52
+#: user/src/bin/settings.rs:222
+msgid "fastest"
+msgstr ""
+
+#: gui/src/wallpaper.rs:172
+msgid "fill"
+msgstr ""
+
+#: gui/src/wallpaper.rs:173
+msgid "fit"
+msgstr ""
+
+#: user/src/bin/settings.rs:175
+msgid "grey"
+msgstr ""
+
+#: user/src/bin/settings.rs:223
+msgid "high"
+msgstr ""
+
+#: user/src/bin/settings.rs:174
+msgid "light"
+msgstr ""
+
+#: gui/src/widgets.rs:679
+msgid "list, {count} items"
+msgstr ""
+
+#: user/src/bin/settings.rs:224
+msgid "loud"
+msgstr ""
+
+#: user/src/bin/settings.rs:223
+msgid "low"
+msgstr ""
+
+#: user/src/bin/settings.rs:125
+msgid "mute"
+msgstr ""
+
+#: user/src/bin/settings.rs:829
+#: user/src/bin/settings.rs:884
+msgid "no answer from settingsd in 5 s"
+msgstr ""
+
+#: user/src/bin/settings.rs:830
+#: user/src/bin/settings.rs:885
+msgid "no settings service"
+msgstr ""
+
+#: input/src/access_kept.rs:52
+#: user/src/bin/settings.rs:222
+#: user/src/bin/settings.rs:223
+#: user/src/bin/settings.rs:224
+msgid "normal"
+msgstr ""
+
+#: user/src/bin/display.rs:5408
+msgid "nothing found for {query}"
+msgstr ""
+
+#: user/src/bin/settings.rs:173
+#: user/src/bin/settings.rs:186
+#: user/src/bin/settings.rs:197
+#: user/src/bin/settings.rs:198
+#: user/src/bin/settings.rs:199
+#: user/src/bin/settings.rs:200
+msgid "off"
+msgstr ""
+
+#: user/src/bin/settings.rs:173
+#: user/src/bin/settings.rs:186
+#: user/src/bin/settings.rs:197
+#: user/src/bin/settings.rs:198
+#: user/src/bin/settings.rs:199
+#: user/src/bin/settings.rs:200
+msgid "on"
+msgstr ""
+
+#: gui/src/look.rs:857
+#: gui/src/look.rs:863
+msgid "pixel"
+msgstr ""
+
+#: user/src/bin/settings.rs:224
+msgid "quiet"
+msgstr ""
+
+#: user/src/bin/display.rs:5407
+msgid "search cleared"
+msgstr ""
+
+#: user/src/bin/settings.rs:828
+#: user/src/bin/settings.rs:883
+msgid "settingsd refused it"
+msgstr ""
+
+#: input/src/access_kept.rs:52
+#: user/src/bin/settings.rs:222
+msgid "slow"
+msgstr ""
+
+#: input/src/access_kept.rs:52
+msgid "slowest"
+msgstr ""
+
+#: user/src/bin/settings.rs:125
+msgid "unmute"
+msgstr ""
+
+#: gui/src/wallpaper.rs:145
+msgid "your picture"
+msgstr ""
+
+#: user/src/bin/settings.rs:448
+msgid "{ms} ms"
+msgstr ""
+
+#: user/src/bin/fileman.rs:194
+msgid "{name}  ({size} bytes)"
+msgstr ""
+
+#: user/src/bin/fileman.rs:263
+msgid "{name}, opening"
+msgstr ""
+
+#: user/src/bin/display.rs:5406
+msgid "{name}, {index} of {count}"
+msgstr ""
+
+#: user/src/bin/fileman.rs:215
+msgid "{name}/: {count} entry"
+msgid_plural "{name}/: {count} entries"
+msgstr[0] ""
+msgstr[1] ""
+
+#: user/src/bin/fileman.rs:227
+msgid "{name}: a picture, {width}x{height}"
+msgstr ""
+
+#: user/src/bin/fileman.rs:222
+msgid "{name}: cannot be read"
+msgstr ""
+
+#: user/src/bin/settings.rs:1089
+msgid "{name}: not kept (no settings service)"
+msgstr ""
+
+#: user/src/bin/fileman.rs:262
+msgid "{name}: opened in {program}"
+msgstr ""
+
+#: user/src/bin/fileman.rs:218
+msgid "{name}: {size} bytes"
+msgstr ""
+
+#: user/src/bin/fileman.rs:238
+msgid "{name}: {size} bytes - {first}"
+msgstr ""
+
+#: user/src/bin/settings.rs:456
+msgid "{name}: {state}"
+msgstr ""
+
+#: user/src/bin/settings.rs:514
+msgid "{name}: {value}"
+msgstr ""
+
+#: user/src/bin/settings.rs:989
+#: user/src/bin/settings.rs:1063
+#: user/src/bin/settings.rs:1089
+msgid "{name}: {word}"
+msgstr ""
+
+#: user/src/bin/settings.rs:513
+msgid "{name}: {word} ({value})"
+msgstr ""
+
+#: gui/src/deskmenu.rs:256
+msgid "{n} window is open: work not saved in it is lost."
+msgid_plural "{n} windows are open: work not saved in them is lost."
+msgstr[0] ""
+msgstr[1] ""
+
+#: user/src/bin/fileman.rs:267
+msgid "{program} did not start: {why}"
+msgstr ""
+
+#: gui/src/deskmenu.rs:277
+msgid "{title} {detail} Enter: {action}. Escape: cancel."
+msgstr ""
+
+#: user/src/bin/settings.rs:832
+msgid "{volume} (not kept for the next start: {why})"
+msgstr ""

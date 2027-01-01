@@ -1,0 +1,11 @@
+# The files tools/i18n.py extract reads for the system's domain, `taaj`
+# (K307, i18n-1): globs from the top of the tree. A program converted to
+# tr! is added here; `make locale-check` fails when the .pot and these
+# differ.
+gui/src/*.rs
+gui/apps/*.entry
+gui/apps/optional/*.entry
+input/src/access_kept.rs
+user/src/bin/settings.rs
+user/src/bin/fileman.rs
+user/src/bin/display.rs

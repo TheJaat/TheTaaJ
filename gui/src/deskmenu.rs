@@ -48,11 +48,11 @@ impl DeskItem {
     /// In the language (K307, i18n-1).
     pub fn label(self, by_name: bool) -> &'static str {
         intl::tr(match self {
-            DeskItem::Wallpaper => "Change wallpaper...",
-            DeskItem::Settings => "Settings",
-            DeskItem::Terminal => "Open terminal",
-            DeskItem::Arrange if by_name => "Arrange icons as installed",
-            DeskItem::Arrange => "Arrange icons by name",
+            DeskItem::Wallpaper => intl::tr_noop!("Change wallpaper..."),
+            DeskItem::Settings => intl::tr_noop!("Settings"),
+            DeskItem::Terminal => intl::tr_noop!("Open terminal"),
+            DeskItem::Arrange if by_name => intl::tr_noop!("Arrange icons as installed"),
+            DeskItem::Arrange => intl::tr_noop!("Arrange icons by name"),
         })
     }
 
@@ -243,9 +243,9 @@ impl Confirm {
     /// rest of the question's.
     pub fn title(&self) -> &'static str {
         intl::tr(match self.power {
-            Power::Restart => "Restart the computer?",
-            Power::ShutDown => "Shut down the computer?",
-            Power::Lock | Power::Sleep => "Are you sure?",
+            Power::Restart => intl::tr_noop!("Restart the computer?"),
+            Power::ShutDown => intl::tr_noop!("Shut down the computer?"),
+            Power::Lock | Power::Sleep => intl::tr_noop!("Are you sure?"),
         })
     }
 

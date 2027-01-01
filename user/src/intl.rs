@@ -63,11 +63,10 @@ pub fn start(program: &str, domain: &str) -> Option<&'static str> {
     let value = match crate::settings::get(SETTING, PATIENCE) {
         Ok(Some(value)) => value,
         Ok(None) => return None,
-        Err(why) => {
-            // Only worth a line when a language may have been wanted.
-            log(&format!("{program}: the language not read ({why}): English"));
-            return None;
-        }
+        // Not said: a program without the settings name, or started
+        // before settingsd, is English as it always was - its log as it
+        // always was too.
+        Err(_) => return None,
     };
     if intl::language::wanted(&value).is_empty() {
         return None;

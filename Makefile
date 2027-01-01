@@ -1605,7 +1605,7 @@ TEST_LIBC_DEV_PACKAGE ?= no
 # (k236-video-3; put-vplay below, by vplay64's rules).
 VPLAY ?= yes
 
-run-disk: $(SAMPLES_MADE) user64 cprogs64 taajui64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(IPADIC_WORDS) $(if $(filter 1 yes,$(NETSURF)),netsurf64) $(if $(filter 1 yes,$(VPLAY)),vplay64-for-disk) tfstool-rs roots terminfo-package64 $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64 cxx-package64)
+run-disk: $(SAMPLES_MADE) user64 cprogs64 taajui64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(IPADIC_WORDS) $(if $(filter 1 yes,$(NETSURF)),netsurf64) $(if $(filter 1 yes,$(VPLAY)),vplay64-for-disk) tfstool-rs roots terminfo-package64 locale-package64 $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64 cxx-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@# The volume's own size (fsck's "N of TOTAL blocks in use"), not the
@@ -1637,6 +1637,7 @@ endif
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-samples.sh $(RUN_DISK) $(SAMPLES_DIR)
 	@# TERM=taaj's entry, at /system/share/terminfo (term-taaj-1).
 	$(call put-terminfo-package,$(RUN_DISK))
+	$(call put-locale-package,$(RUN_DISK))
 	$(call put-site,$(RUN_DISK))
 	$(call put-complete,$(RUN_DISK))
 ifeq ($(RUN_DISK_BOOT),yes)
@@ -3822,6 +3823,8 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a $(IPADIC_WORDS)
 	cd tls && cargo test --features audited,c
 	cd ssh && cargo test --release --features audited
 	cd pkg && cargo test --features audited
+	@# The translations (K307): intl's reader, the tool, the catalogues.
+	$(MAKE) --no-print-directory i18n-host-test
 	cd keyring && cargo test --features audited
 	cd users && cargo test
 	cd tools/pkgtool && cargo test
@@ -4353,7 +4356,7 @@ aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 # TaajFS volume kept from one run to the next, its programs replaced
 # with the ones just built.
 RUN_A64_DISK = $(BUILD_DIR)/aarch64/taaj-disk.img
-run-aarch64-disk: user-aarch64 cprogs-aarch64 taajui-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 $(if $(filter 1 yes,$(VPLAY)),vplay-aarch64-for-disk) tfstool-rs roots terminfo-package-aarch64 $(IPADIC_WORDS) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package-aarch64 libc-dev-package-aarch64 cxx-package-aarch64)
+run-aarch64-disk: user-aarch64 cprogs-aarch64 taajui-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 $(if $(filter 1 yes,$(VPLAY)),vplay-aarch64-for-disk) tfstool-rs roots terminfo-package-aarch64 locale-package-aarch64 $(IPADIC_WORDS) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package-aarch64 libc-dev-package-aarch64 cxx-package-aarch64)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
@@ -4372,6 +4375,7 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 taajui-aarch64 pdpmake-aarch64 tcc
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-enabled.sh $(RUN_A64_DISK) sshd
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_A64_DISK)
 	$(call put-terminfo-package,$(RUN_A64_DISK))
+	$(call put-locale-package,$(RUN_A64_DISK))
 	$(call put-site,$(RUN_A64_DISK))
 	$(call put-complete,$(RUN_A64_DISK))
 ifeq ($(HAVE_CC),yes)
@@ -9457,6 +9461,39 @@ terminfo-package64 terminfo-package-aarch64: tfstool-rs
 	    --file share/terminfo/t/taaj=terminfo/t/taaj --file share/terminfo/taaj.ti=terminfo/taaj.ti > /dev/null
 # put-terminfo-package DISK: the terminfo package, in use on DISK.
 put-terminfo-package = $(call put-store-package,$(1),$(TERMINFO_PKG),terminfo)
+# The locale package (K307, i18n-1; docs/design/translation.md): the
+# system's translations, /system/share/locale/LANG/LC_MESSAGES/taaj.mo,
+# compiled from locale/LANG.po by tools/i18n.py (no msgfmt needed), and
+# the pseudo-locale en@pseudo made from locale/taaj.pot. The only
+# package that may carry the system's domain, taaj (pkg::catalogue_allowed).
+# locale-check first: the .pot in step with the sources, every .po's
+# placeholders the original's, German complete. One package for both
+# CPUs: it holds no program.
+LOCALE_DIR = $(BUILD_DIR)/locale
+LOCALE_PKG = $(BUILD_DIR)/locale-$(PACKAGE_VERSION).pkg
+LOCALE_LANGUAGES = de en@pseudo
+locale-check:
+	@python3 -I tools/i18n.py check
+locale-catalogues: locale-check
+	@mkdir -p $(LOCALE_DIR)
+	@python3 -I tools/i18n.py pseudo locale/taaj.pot $(LOCALE_DIR)/en@pseudo.po
+	@for lang in $(LOCALE_LANGUAGES); do \
+	    po=locale/$$lang.po; [ -f $$po ] || po=$(LOCALE_DIR)/$$lang.po; \
+	    mkdir -p $(LOCALE_DIR)/$$lang/LC_MESSAGES && python3 -I tools/i18n.py compile $$po $(LOCALE_DIR)/$$lang/LC_MESSAGES/taaj.mo || exit 1; \
+	done
+locale-package64 locale-package-aarch64: tfstool-rs locale-catalogues
+	@$(PKGTOOL) pack $(LOCALE_PKG) --key $(SIGNING_KEY).seed --name locale --version $(PACKAGE_VERSION) \
+	    --summary "the system's translations: $(LOCALE_LANGUAGES)" --dir share --dir share/locale \
+	    $(foreach lang,$(LOCALE_LANGUAGES),--dir share/locale/$(lang) --dir share/locale/$(lang)/LC_MESSAGES --file share/locale/$(lang)/LC_MESSAGES/taaj.mo=$(LOCALE_DIR)/$(lang)/LC_MESSAGES/taaj.mo) > /dev/null
+.PHONY: locale-check locale-catalogues locale-package64 locale-package-aarch64 i18n-host-test
+# put-locale-package DISK: the locale package, in use on DISK.
+put-locale-package = $(call put-store-package,$(1),$(LOCALE_PKG),locale)
+# The translations' host tests (K307): the tool's own, the catalogues
+# it compiles read by intl (intl/tests/catalogues.rs), intl's reader
+# and the packages' domain rule.
+i18n-host-test: locale-catalogues
+	@python3 -I tools/i18n.py selftest
+	cd intl && INTL_CATALOGUES=$(CURDIR)/$(LOCALE_DIR) cargo test
 imaged64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
 	@ld.lld $(TAAJ_FIXED_LDFLAGS) $(C_BIN)/chello.o $(LIBC_A) -o $(C_BIN)/chello-fixed
 	@SH=$(C_BIN)/sh IMAGEDASK=$(USER_BIN)/imagedask MAPLATE=$(USER_BIN)/maplate TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_X86) BUILD_PUB=$(CURDIR)/$(SIGNING_KEY).pub $(KERNEL64_DIR)/scripts/imaged-test.sh x86_64 $(ISO64_IMG) $(IMAGED64_LOG).disk $(IMAGED64_LOG) $(C_BIN)/chello-fixed
