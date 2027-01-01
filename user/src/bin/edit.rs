@@ -153,6 +153,9 @@ macro_rules! log {
 struct Edit {
     /// What `theme` was made from (K127, K231).
     looks: Looks,
+    /// The accent colour as last told (look-1): the selection and the
+    /// caret in it.
+    accent: u32,
     window: Window,
     theme: Theme,
     /// The TrueType fonts, for characters beyond ASCII (K43), with the
@@ -185,6 +188,17 @@ struct Edit {
     shift: bool,
     /// Everything to draw again: a menu or a dialog closed over the text.
     whole: bool,
+    /// What each row of the view shows as drawn (gui-fast-1, `print`):
+    /// 0 for not known. When the editor says every row changed - the
+    /// view moved - the rows' pixels are moved as far as the text did
+    /// and only the rows that differ drawn, as the terminal's scroll
+    /// does (term-scroll-1).
+    shown: [u64; ROWS],
+    /// The status line as last drawn (gui-fast-1): drawn again only when
+    /// it changes, so that an event that changed nothing - a key's code,
+    /// told before its bytes, or its release - sends no damage. None:
+    /// to be drawn.
+    status: Option<String>,
 }
 
 impl Edit {
@@ -262,6 +276,64 @@ impl Edit {
         Self::row_rect(row)
     }
 
+    /// What row `row` shows, as a number that changes when anything
+    /// `draw_row` draws it from does (FNV-1a): its characters, the
+    /// selection in it, the cursor in it and, on the cursor's row,
+    /// whether the window has the keys. Never 0. (The theme, the glyphs' way and what lies over the
+    /// text change only with `whole`, which draws every row.)
+    fn print(&self, row: usize) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut add = |v: u64| {
+            hash ^= v;
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        };
+        let visible = self.editor.visible(row);
+        for &c in visible {
+            add(c as u64);
+        }
+        add(0x1_0000_0000 | visible.len() as u64);
+        match self.editor.selected(row) {
+            Some((first, last)) => {
+                add(first as u64);
+                add(last as u64 | 0x2_0000_0000);
+            }
+            None => add(u64::MAX),
+        }
+        let (_, cursor_row) = self.editor.screen_cursor();
+        match self.editor.shown_at(row) {
+            Some((on, start, end)) if cursor_row == row && self.editor.cursor().0 == on => {
+                add((self.editor.cursor().1.clamp(start, end) - start) as u64 | 0x3_0000_0000);
+                // Only the cursor's row shows whether the window has the keys.
+                add(u64::from(self.focused) | 0x4_0000_0000);
+            }
+            _ => add(u64::MAX - 1),
+        }
+        hash | 1
+    }
+
+    /// The text's rows moved by `by` (up if positive) where that leaves
+    /// more of them showing what they must than not moving would: their
+    /// pixels and `shown` moved. Returns whether they were.
+    fn scroll_rows(&mut self, prints: &[u64; ROWS]) -> bool {
+        let matching = |by: isize| (0..ROWS).filter(|&row| row as isize + by >= 0 && ((row as isize + by) as usize) < ROWS && prints[row] == self.shown[(row as isize + by) as usize]).count();
+        let stay = matching(0);
+        let best = (1..ROWS as isize).flat_map(|by| [by, -by]).map(|by| (matching(by), by)).max_by_key(|&(count, by)| (count, -by.abs()));
+        let Some((_, by)) = best.filter(|&(count, _)| count > stay) else { return false };
+        let area = Self::row_rect(0).union(&Self::row_rect(ROWS - 1));
+        let pixels = by.unsigned_abs() as u32 * CELL_HEIGHT;
+        let mut surface = self.window.surface();
+        let mut shown = [0u64; ROWS];
+        if by > 0 {
+            surface.move_up(area, pixels);
+            shown[..ROWS - by as usize].copy_from_slice(&self.shown[by as usize..]);
+        } else {
+            surface.move_down(area, pixels);
+            shown[(-by) as usize..].copy_from_slice(&self.shown[..ROWS - (-by) as usize]);
+        }
+        self.shown = shown;
+        true
+    }
+
     /// The cell `column` of view row `row`, as the editor counts it - in
     /// the order the text is read: where a click there goes. The same
     /// cell but for right-to-left text, which is shown the other way.
@@ -294,11 +366,15 @@ impl Edit {
         if !self.editor.message().is_empty() {
             let _ = write!(status, "  {}", self.editor.message());
         }
+        if self.status.as_deref() == Some(status.as_str()) {
+            return Rect::default();
+        }
         let theme = self.theme;
         let format = self.window.format();
         let mut surface = self.window.surface();
         surface.fill(rect, theme.button);
         text_line(&mut surface, rect.x, rect.y + 2, &status, COLUMNS, theme.button_text, &mut self.glyphs, &format);
+        self.status = Some(status);
         rect
     }
 
@@ -308,15 +384,37 @@ impl Edit {
     fn redraw(&mut self) {
         let over = self.bar.open_menu().is_some() || self.dialog.is_some();
         let whole = core::mem::take(&mut self.whole) || over;
+        if whole {
+            self.status = None;
+        }
         let mut damage = self.draw_status();
-        let rows = match self.editor.take_damage() {
+        let taken = self.editor.take_damage();
+        let rows = match taken {
             _ if whole => 0..ROWS,
             Damage::None => 0..0,
             Damage::Rows { first, last } => first..last + 1,
             Damage::All => 0..ROWS,
         };
-        for row in rows {
-            damage = damage.union(&self.draw_row(row));
+        if taken == Damage::All && !whole {
+            // The view moved (gui-fast-1): the rows' pixels moved with
+            // the text, then only the rows that differ drawn.
+            let prints: [u64; ROWS] = core::array::from_fn(|row| self.print(row));
+            if self.scroll_rows(&prints) {
+                damage = damage.union(&Self::row_rect(0).union(&Self::row_rect(ROWS - 1)));
+            }
+            for row in 0..ROWS {
+                if prints[row] != self.shown[row] {
+                    damage = damage.union(&self.draw_row(row));
+                    self.shown[row] = prints[row];
+                }
+            }
+        } else {
+            for row in rows {
+                damage = damage.union(&self.draw_row(row));
+                if row < ROWS {
+                    self.shown[row] = self.print(row);
+                }
+            }
         }
         if whole {
             let theme = self.theme;
@@ -336,7 +434,10 @@ impl Edit {
             }
             damage = Rect::new(0, 0, WIDTH, HEIGHT);
         }
-        self.window.damage(damage);
+        // Nothing changed (gui-fast-1): no damage sent.
+        if !damage.is_empty() {
+            self.window.damage(damage);
+        }
     }
 
     /// The editor asks a question (Ctrl+F, Ctrl+L): in a dialog with a
@@ -777,6 +878,7 @@ fn main() -> i64 {
     };
     let mut edit = Edit {
         looks: Looks::default(),
+        accent: gui::accent::DEFAULT,
         window,
         theme,
         glyphs,
@@ -794,6 +896,8 @@ fn main() -> i64 {
         keys: Keys::new(),
         shift: false,
         whole: true,
+        shown: [0; ROWS],
+        status: None,
     };
     run(&mut edit, bounds, theme)
 }
@@ -930,10 +1034,20 @@ fn run(edit: &mut Edit, bounds: Rect, theme: Theme) -> i64 {
                 } else {
                     edit.looks.light = on;
                 }
-                edit.theme = Theme::of(format, edit.looks);
+                edit.theme = Theme::chosen_accented(format, edit.looks.contrast, edit.looks.light, edit.accent);
                 edit.window.surface().fill(Rect::new(0, 0, WIDTH, HEIGHT), edit.theme.panel);
                 edit.whole = true;
                 log!("{} {}", if matches!(event, Event::Contrast(_)) { "high contrast" } else { "light theme" }, if on { "on" } else { "off" });
+            }
+            // The accent colour (look-1): drawn again in it, as for a
+            // change of theme.
+            Event::Accent(rgb) => {
+                let format = edit.window.format();
+                edit.accent = rgb;
+                edit.theme = Theme::chosen_accented(format, edit.looks.contrast, edit.looks.light, rgb);
+                edit.window.surface().fill(Rect::new(0, 0, WIDTH, HEIGHT), edit.theme.panel);
+                edit.whole = true;
+                log!("accent {}", core::str::from_utf8(&gui::accent::value(rgb)).unwrap_or("?"));
             }
             // Subpixel text (K231, m8-small-1): the glyphs drawn the new
             // way, the text drawn again.
@@ -957,7 +1071,7 @@ fn run(edit: &mut Edit, bounds: Rect, theme: Theme) -> i64 {
                 let name = String::from(name);
                 edit.file_chosen(status, &name);
             }
-            Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Shown { .. } | Event::Buffered(_) | Event::Scale(_) | Event::Dropped { .. } | Event::Fullscreen(_) | Event::PopupDone(_) | Event::Placed { .. } => {}
+            Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Shown { .. } | Event::Buffered(_) | Event::Scale(_) | Event::Dropped { .. } | Event::Fullscreen(_) | Event::PopupDone(_) | Event::Placed { .. } | Event::ReduceMotion(_) => {}
         }
         // The screen reader (K127): the line moved to, the character
         // typed or moved over. Not while a dialog or a menu has the keys.

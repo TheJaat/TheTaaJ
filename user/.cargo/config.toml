@@ -232,3 +232,10 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+# The crypto crate fast rather than small (crypto-fast-1): at "s" its
+# X25519 and Ed25519 ran at a third of the host's speed on TheTaaJ
+# (cryptobench64), with the secrets of TLS, SSH, keyd and the disks
+# going through it.
+[profile.release.package.crypto]
+opt-level = 3

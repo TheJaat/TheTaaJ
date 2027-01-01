@@ -1,9 +1,11 @@
 # fileman: it opens windows on files it changes (the file manager, K121,
 # removes files when asked).
 uses windows
-# A file opened (desktop-basics-1): its kind's program started through
-# init, with that program's own manifest's rights - as search does.
-uses init
+# A file opened (files-launch-1): asked of the desk, whose terminal's
+# shell starts its kind's program with that program's own manifest's
+# rights, as for a desk icon - fileman starts nothing itself, and needs
+# no init.
+opens
 uses files
 uses tmp
 uses mnt

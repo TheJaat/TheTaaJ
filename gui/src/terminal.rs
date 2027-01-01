@@ -463,19 +463,15 @@ pub fn tab_label(number: usize, title: Option<&str>, split: bool, unseen: bool, 
 }
 
 /// The program that opens `path` (K274: a path Ctrl+clicked in the
-/// terminal): a directory in the file manager, a picture in the viewer,
-/// anything else in the editor - by its name, as the file manager's
-/// icons are chosen (`fileman::icon_of`). The one place the choice is
-/// made, until the desktop has a table of kinds and programs.
+/// terminal; a desk icon's, a menu entry's or Files' open, which the
+/// shell opens the same way): `launcher::opener`'s choice - a directory
+/// in the file manager, a picture in `view`, a sound in `player`, a film
+/// in `video`, a page in `browse`, anything else in `edit`. One table
+/// for every opener: the terminal's own (only pictures and the rest)
+/// opened every film Files asked the desk for in `edit`
+/// (stack-batch-2).
 pub fn opener(path: &str, directory: bool) -> &'static str {
-    let lower = path.to_ascii_lowercase();
-    if directory {
-        "fileman"
-    } else if [".png", ".jpg", ".jpeg"].iter().any(|end| lower.ends_with(end)) {
-        "view"
-    } else {
-        "edit"
-    }
+    crate::launcher::opener(path, directory)
 }
 
 /// A link's address (term-24, OSC 8) as a path to open, if it is one:
@@ -2181,6 +2177,37 @@ mod tests {
     }
 
     #[test]
+    fn the_terminal_opens_each_kind_with_the_program_files_names() {
+        // stack-batch-2: Files names a program by `launcher::opener`, and
+        // the shell starts the one `opener` here chooses (Files' Open goes
+        // through the desk to the shell's `open_link`). Before, this one
+        // knew only pictures, so clip.avi came up in edit, not video.
+        let cases = [
+            ("/0films/clip.avi", false, "video"),
+            ("/Samples/Videos/Bounce.AVI", false, "video"),
+            ("/music/a.wav", false, "player"),
+            ("/www/index.html", false, "browse"),
+            ("/www/old.HTM", false, "browse"),
+            ("/0open/a.png", false, "view"),
+            ("/p/x.JPG", false, "view"),
+            ("/p/x.jpeg", false, "view"),
+            ("/k232/note.txt", false, "edit"),
+            ("/0open/b.txt", false, "edit"),
+            ("/Makefile", false, "edit"),
+            ("/avi", false, "edit"),
+            ("/p/.png", false, "edit"),
+            ("/0films", true, "fileman"),
+            ("/a.png", true, "fileman"),
+        ];
+        for (path, directory, program) in cases {
+            assert_eq!(opener(path, directory), program, "{path}");
+            assert_eq!(opener(path, directory), crate::launcher::opener(path, directory), "{path}: the two openers differ");
+            let kind = |_: &str| -> Result<bool, &str> { Ok(directory) };
+            assert_eq!(open_link(path, kind).map(|(program, _)| program), Ok(program), "{path}: open_link");
+        }
+    }
+
+    #[test]
     fn a_clicked_path_opens_with_its_place_as_separate_arguments() {
         // edit-3. The files: /src/a.rs, /pics/x.png, /pics (a directory),
         // and one whose own name ends in ":3".
@@ -2197,6 +2224,13 @@ mod tests {
         assert_eq!(open_link("/pics/x.png:4", kind), Ok(("view", args(&["/pics/x.png"]))));
         assert_eq!(open_link("/pics:4", kind), Ok(("fileman", args(&["/pics"]))));
         assert_eq!(open_link("/nowhere:4", kind), Err(NotOpened::Missing("not found")));
+        // A film, a sound or a page with a place after it: opened by its
+        // kind's program, without the place (only `edit` takes one).
+        let kinds = |path: &str| if ["/f/clip.avi", "/f/a.wav", "/f/i.html"].contains(&path) { Ok(false) } else { Err("not found") };
+        assert_eq!(open_link("/f/clip.avi", kinds), Ok(("video", args(&["/f/clip.avi"]))));
+        assert_eq!(open_link("/f/clip.avi:3", kinds), Ok(("video", args(&["/f/clip.avi"]))));
+        assert_eq!(open_link("/f/a.wav:3:1", kinds), Ok(("player", args(&["/f/a.wav"]))));
+        assert_eq!(open_link("/f/i.html", kinds), Ok(("browse", args(&["/f/i.html"]))));
         // What a program wrote, whatever it holds, is one argument: the
         // shell's language never reads it, so `;` and `$(...)` are
         // letters of a name.

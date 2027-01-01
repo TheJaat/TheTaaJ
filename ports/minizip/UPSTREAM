@@ -10,8 +10,8 @@ are taken out with the sources into the build directory. No GPL.
   from     https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz
            sha256 bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16
            (zlib's release v1.3.2; only contrib/minizip's unzip.c,
-           unzip.h, ioapi.c, ioapi.h, ints.h, MiniZip64_info.txt and
-           LICENSE.Info-Zip are taken out of it)
+           unzip.h, ioapi.c, ioapi.h, ints.h, zip.c, zip.h, skipset.h,
+           MiniZip64_info.txt and LICENSE.Info-Zip are taken out of it)
 
 Why not WordGrinder's copy (ports/wordgrinder, office-wg-1): WordGrinder
 0.8 bundles minizip "Version 1.01e, February 12th, 2005" - twenty years
@@ -26,9 +26,13 @@ uses (ports/zlib is 1.3.2).
 Here: nothing but this file. tools/build-docread.sh downloads zlib's
 release into host-tools/, checks it, and compiles unzip.c and ioapi.c
 into libdocread.a with NOUNCRYPT (an encrypted entry is refused, never
-decrypted) and IOAPI_NO_64 (plain fopen: never called, since docread
-hands minizip its own functions over the file read into memory). No
-zip.c: docread never writes an archive. No patches.
+decrypted) and IOAPI_NO_64 (plain fopen, ftello and fseeko: never
+called by docread, which hands minizip its own functions over the file
+read into memory; WordGrinder's unzOpen and zipOpen do use them). Its
+zip.c is not in libdocread.a (docread never writes an archive), but
+WordGrinder compiles it with the same flags for its .odt export and
+links libdocread.a, in place of its own 1.01e (wordgrinder-doc-1): one
+minizip for both. No patches.
 
 How docread uses it (ports/docread/docread.c, archive_open and
 archive_read): every name in the directory checked (no absolute path,

@@ -103,7 +103,7 @@ const MAX_DIR_BLOCKS: usize = 64;
 /// enum is a closed set of cases: a `match` on it must handle every
 /// one, and a `Device` error carries what the device said instead of
 /// flattening it to -1.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Error {
     Device(DeviceError),
     Magic,
@@ -5930,6 +5930,27 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
+    /// The changes held so far committed with one commit of their own,
+    /// and holding going on (fs-meta-1: a change refused for want of
+    /// room tried again in what the held removals give back). If the
+    /// commit fails, the commit's own error - the request that asked for
+    /// it is answered with it, Full for a commit that does not fit, a
+    /// device's error for a write that failed - and the volume's next
+    /// `commit_held` fails with it too: the held changes are gone, as
+    /// for any commit that fails. Nothing held: nothing done.
+    pub fn commit_held_and_go_on(&mut self) -> Result<()> {
+        if !(self.holding && self.pending.is_some()) {
+            return Ok(());
+        }
+        let held = self.commit_held();
+        self.holding = true;
+        if let Err(error) = held {
+            self.lost = Some(error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Makes the volume one that keeps a copy of every metadata block
     /// (version 16, J116): every directory, inode, index and attribute
     /// block of the live tree and of each snapshot is written again with
@@ -7397,6 +7418,42 @@ impl<D: BlockDevice> Volume<D> {
                 ((entry.inode, entry.check), entry.kind, number)
             }
         };
+        self.metadata_at(pointer, kind, number)
+    }
+
+    /// `metadata` of `path`, and - for a plain file of 1 to `out.len()`
+    /// bytes - the whole file read into `out` (Some of its size; None if
+    /// it was not read whole): one walk of the path for both, where
+    /// `metadata` then `lookup` and `read_at` walked it twice
+    /// (fs-small-1: the file service's OPEN with FIRST). The read is
+    /// `read_at`'s, of the file the metadata describes.
+    pub fn metadata_and_first(&mut self, path: &str, out: &mut [u8]) -> Result<(Metadata, Option<usize>)> {
+        let root = self.root();
+        let names = components(path)?;
+        let Some((leaf, dirs)) = names.split_last() else {
+            return Ok((self.metadata_in_tree(root, path)?, None));
+        };
+        let firsts = self.descend_from(root, dirs)?;
+        let named = self.find_in(firsts[dirs.len()], leaf)?.ok_or(Error::NotFound)?;
+        let number = if named.kind == TYPE_LINKED { named.inode } else { 0 };
+        let entry = self.resolve(root, named)?;
+        let found = self.metadata_at((entry.inode, entry.check), entry.kind, number)?;
+        let size = found.size;
+        if entry.kind != TYPE_FILE || size == 0 || size > out.len() as u64 {
+            return Ok((found, None));
+        }
+        let size = size as usize;
+        let file = FileInfo::from(&entry).in_directory(dirs);
+        let first = match self.read_at(&file, 0, &mut out[..size]) {
+            Ok(n) if n == size => Some(n),
+            _ => None,
+        };
+        Ok((found, first))
+    }
+
+    /// What the file or directory at `pointer` (of `kind`) is, `number`
+    /// its name's (`metadata`).
+    fn metadata_at(&self, pointer: Ptr, kind: u32, number: u32) -> Result<Metadata> {
         // The number is the name's, not the block's: set on what the
         // cache keeps by block (`NameCache`) as it is handed out, never
         // kept with it.
@@ -11373,6 +11430,33 @@ mod tests {
             self.by_fua += 1;
             Ok(())
         }
+    }
+
+    /// fs-meta-1: the commit `commit_held_and_go_on` makes fails with
+    /// its own error - the device's here, not a Corrupt saying so - and
+    /// the next `commit_held` with it too; nothing held is on the disk,
+    /// and holding goes on. With nothing held it does nothing.
+    #[test]
+    fn a_held_commit_that_fails_says_its_own_error() {
+        let mut base = MemDevice::new(TOTAL);
+        format(&mut base, TOTAL).unwrap();
+        let mut v = Volume::mount(CachingDisk::new(base.blocks.clone(), None)).unwrap();
+        v.put("old", b"before").unwrap();
+        v.hold();
+        assert!(v.commit_held_and_go_on().is_ok(), "nothing held: nothing done");
+        v.put("new", b"held").unwrap();
+        v.device_mut().requests_left = Some(0);
+        match v.commit_held_and_go_on() {
+            Err(Error::Device(error)) => assert_eq!(error.what, "simulated power loss"),
+            other => panic!("the device's error, not {other:?}"),
+        }
+        assert!(v.holding, "holding goes on");
+        assert!(matches!(v.commit_held(), Err(Error::Device(_))), "and the next commit says it too");
+        let mut device = v.into_device();
+        device.lose_power(|_| true);
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(contents(&mut v, "old"), b"before");
+        assert!(matches!(v.lookup("new"), Err(Error::NotFound)), "the held change is not on the disk");
     }
 
     fn fua_cuts(ignore_unflushed: bool) -> (usize, usize) {
@@ -21511,6 +21595,40 @@ mod tests {
         assert!(reads > 0);
         let mut v = Arc::try_unwrap(volume).ok().expect("the readers are done").into_inner().unwrap();
         v.check_against_walk("readers beside a writer").unwrap();
+    }
+
+    /// `metadata_and_first` (fs-small-1) answers what `metadata` answers,
+    /// and a plain file of 1 to `out.len()` bytes read whole - the
+    /// root, a directory, an empty file, one longer than `out`, a hard
+    /// link's second name and a name that is not there each as
+    /// `metadata` and `read_at` say. (stack-batch-2: the function had no
+    /// host test of its own, and taajfs fell under its coverage floor.)
+    #[test]
+    fn metadata_and_first_is_metadata_and_the_whole_small_file() {
+        let mut v = fresh();
+        v.raise_version(VERSION_LINKS).unwrap();
+        v.make_directory("d").unwrap();
+        v.put("d/small", &pattern(100, 7)).unwrap();
+        v.put("d/big", &pattern(5000, 9)).unwrap();
+        v.create("d/empty").unwrap();
+        v.link("d/small", "again").unwrap();
+        let mut out = [0u8; 4096];
+        for path in ["", "d", "d/empty", "d/big"] {
+            let said = v.metadata(path).unwrap();
+            assert_eq!(v.metadata_and_first(path, &mut out).unwrap(), (said, None), "{path:?}: its metadata, nothing read");
+        }
+        for path in ["d/small", "again"] {
+            let said = v.metadata(path).unwrap();
+            out.fill(0);
+            assert_eq!(v.metadata_and_first(path, &mut out).unwrap(), (said, Some(100)), "{path:?}");
+            assert_eq!(&out[..100], &pattern(100, 7)[..], "{path:?}: the file's bytes");
+        }
+        // Exactly the room it has: read; a byte more than the room: not.
+        let mut exact = [0u8; 100];
+        assert_eq!(v.metadata_and_first("d/small", &mut exact).unwrap().1, Some(100));
+        assert_eq!(v.metadata_and_first("d/small", &mut exact[..99]).unwrap().1, None);
+        assert!(matches!(v.metadata_and_first("d/none", &mut out), Err(Error::NotFound)));
+        assert!(matches!(v.metadata_and_first("none/small", &mut out), Err(Error::NotFound)));
     }
 }
 

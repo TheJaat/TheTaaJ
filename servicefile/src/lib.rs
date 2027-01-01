@@ -839,6 +839,7 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
     let mut uses = Vec::new();
     let mut swap_said = false;
     let mut full_said = false;
+    let mut opens_said = false;
     for (line, words) in lines(text) {
         match words[..] {
             // A carried name (k261-cargo-1) is said with `carries`, and
@@ -876,6 +877,11 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
             ["fullscreen"] if !full_said => full_said = true,
             ["fullscreen"] => return Err(Error { line, what: "a second fullscreen line" }),
             ["fullscreen", ..] => return Err(Error { line, what: "fullscreen, alone" }),
+            // files-launch-1: its windows may ask the desk to open a file
+            // or folder (`opens`, below) - once, and nothing after it.
+            ["opens"] if !opens_said => opens_said = true,
+            ["opens"] => return Err(Error { line, what: "a second opens line" }),
+            ["opens", ..] => return Err(Error { line, what: "opens, alone" }),
             _ => return Err(Error { line, what: "not a line a manifest has" }),
         }
     }
@@ -901,6 +907,16 @@ pub fn swaps(text: &str) -> bool {
 /// only the user's Super+F makes its window full screen.
 pub fn fullscreen(text: &str) -> bool {
     lines(text).any(|(_, words)| words[..] == ["fullscreen"])
+}
+
+/// Whether a program whose manifest is `text` may ask the desk to open a
+/// file or folder from its windows (files-launch-1: the window request
+/// OpenPath, Files' Open): its manifest says `opens`. Not a name: whoever
+/// starts it tells the display with the program's door, as for
+/// `fullscreen`. What is opened is started by the terminal's shell with
+/// its own manifest's rights, never the asker's.
+pub fn opens(text: &str) -> bool {
+    lines(text).any(|(_, words)| words[..] == ["opens"])
 }
 
 /// The jit handle's name (jit-1): code made at run time - MEMORY_PROTECT's

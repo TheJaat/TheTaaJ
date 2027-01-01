@@ -12,6 +12,7 @@
 use abi::net::{self, Info, Ping};
 
 use crate::{Error, Handle};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub use ::net::{Ip, Ipv4, Ipv6};
 
@@ -82,6 +83,31 @@ pub struct Pong {
 
 pub struct Net {
     requests: Handle,
+    /// A shard's thread's connector (net-fast-4: TCP_CONNECTOR), once
+    /// asked for: CONNECTOR_UNKNOWN until then, CONNECTOR_NONE from a
+    /// service before it.
+    connector: AtomicU64,
+}
+
+const CONNECTOR_UNKNOWN: u64 = u64::MAX;
+const CONNECTOR_NONE: u64 = u64::MAX - 1;
+
+/// How many connections a listener asks a service for at once
+/// (net-fast-4: TCP_LISTEN_RINGED's LISTENER_ACCEPT count). One: a
+/// connection handed over is one the stack has taken off its queue of
+/// those waiting, so asking ahead would make more connections than the
+/// listener's backlog lets wait (libc's tests count on a full queue
+/// leaving the next connection unmade). The protocol takes more, for a
+/// program that asks for them itself.
+const ACCEPT_AHEAD: u8 = 1;
+const _: () = assert!(ACCEPT_AHEAD >= 1 && ACCEPT_AHEAD <= net::ACCEPT_AHEAD_MAX);
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        if let Some(connector) = self.connector_known() {
+            let _ = crate::close(connector);
+        }
+    }
 }
 
 const REPLY_MAX: usize = 1 + max(
@@ -193,7 +219,66 @@ pub fn hosts(name: &str) -> alloc::vec::Vec<Ip> {
 
 impl Net {
     pub fn new(requests: Handle) -> Net {
-        Net { requests }
+        Net { requests, connector: AtomicU64::new(CONNECTOR_UNKNOWN) }
+    }
+
+    /// The connector, if it has been asked for and given.
+    fn connector_known(&self) -> Option<Handle> {
+        match self.connector.load(Ordering::Acquire) {
+            CONNECTOR_UNKNOWN | CONNECTOR_NONE => None,
+            connector => Some(connector),
+        }
+    }
+
+    /// A shard's thread's connector (net-fast-4), asked for the first
+    /// time: None from a service before it (BAD_REQUEST, remembered), or
+    /// if it could not be had now (asked again next time).
+    fn connector(&self) -> Option<Handle> {
+        match self.connector.load(Ordering::Acquire) {
+            CONNECTOR_NONE => return None,
+            CONNECTOR_UNKNOWN => {}
+            connector => return Some(connector),
+        }
+        let (answer, theirs) = crate::channel_create().ok()?;
+        if crate::send(self.requests, &[net::TCP_CONNECTOR], &[theirs]).is_err() {
+            let _ = (crate::close(answer), crate::close(theirs));
+            return None;
+        }
+        let mut reply = [0u8; 1];
+        let mut handles = [0 as Handle; 1];
+        let received = crate::receive_until(answer, &mut reply, &mut handles, crate::ticks() + crate::ANSWER_WAIT);
+        let _ = crate::close(answer);
+        let got = match received {
+            Ok((1, 1)) if reply[0] == net::OK => handles[0],
+            Ok((_, count)) => {
+                if count == 1 {
+                    let _ = crate::close(handles[0]);
+                }
+                if count == 0 && reply[0] == net::BAD_REQUEST {
+                    // (Kept by the first to know, as below.)
+                    let _ = self.connector.compare_exchange(CONNECTOR_UNKNOWN, CONNECTOR_NONE, Ordering::AcqRel, Ordering::Acquire);
+                }
+                return None;
+            }
+            Err(_) => return None,
+        };
+        // Another thread may have asked at the same time: the first one
+        // kept, the other closed.
+        match self.connector.compare_exchange(CONNECTOR_UNKNOWN, got, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Some(got),
+            Err(kept) => {
+                let _ = crate::close(got);
+                (kept != CONNECTOR_UNKNOWN && kept != CONNECTOR_NONE).then_some(kept)
+            }
+        }
+    }
+
+    /// The connector `connector` no longer takes requests (the service
+    /// started again, say): let go, to be asked for again.
+    fn connector_gone(&self, connector: Handle) {
+        if self.connector.compare_exchange(connector, CONNECTOR_UNKNOWN, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            let _ = crate::close(connector);
+        }
     }
 
     /// The network service, if this program was given it.
@@ -389,19 +474,12 @@ impl Net {
     /// made or known not to be - half a minute at the longest, if
     /// nothing answers at all.
     pub fn tcp_connect(&self, to: impl Into<Ip>, port: u16) -> Result<TcpStream, NetError> {
-        let to = to.into();
-        let (ours, theirs) = crate::channel_create().map_err(NetError::Unreachable)?;
-        let mut reply = [0u8; REPLY_MAX];
-        let request = match to {
-            Ip::V4(v4) => net::connect_encode(v4.0, port).to_vec(),
-            Ip::V6(v6) => net::connect6_encode(v6.0, port).to_vec(),
-        };
-        match self.call(&request, Some(theirs), net::CONNECT_WAIT, &mut reply) {
-            Ok(2) => Ok(TcpStream::new(ours, u16::from_le_bytes([reply[1], reply[2]]), to, port)),
-            outcome => {
-                let _ = crate::close(ours);
-                Err(outcome.err().unwrap_or(NetError::Refused(net::BAD_REQUEST)))
-            }
+        // Asked as `tcp_connect_start` asks (net-fast-4: straight to a
+        // shard's thread where the service can), and waited for.
+        let connecting = self.tcp_connect_start(to, port)?;
+        match connecting.finish_by(crate::ticks() + net::CONNECT_WAIT + crate::ANSWER_WAIT) {
+            Ok((outcome, _answered)) => outcome,
+            Err(_still) => Err(NetError::Unreachable(Error::TimedOut)),
         }
     }
 
@@ -425,6 +503,32 @@ impl Net {
                 return Err(NetError::Unreachable(error));
             }
         };
+        // Straight to a shard's thread, the rings in the answer
+        // (net-fast-4); refused there (the service started again), or
+        // from a service before that, as before.
+        if let Some(connector) = self.connector() {
+            let address: &[u8] = match &to {
+                Ip::V4(v4) => &v4.0,
+                Ip::V6(v6) => &v6.0,
+            };
+            if let Some((request, length)) = net::connect_ringed_encode(address, port) {
+                match crate::send(connector, &request[..length], &[answer_theirs, theirs]) {
+                    Ok(()) => return Ok(Connecting { answer, ours, to, port }),
+                    // The service started again: let go, and asked for
+                    // anew next time. (Another thread of this program may
+                    // be about to send on it: closed, its number could
+                    // name a handle made next. Its send then goes to the
+                    // dead service's channel at worst, or fails: the
+                    // service's restart ends the program's connections
+                    // anyway.)
+                    Err(Error::PeerClosed) => self.connector_gone(connector),
+                    // Full (a burst of connects from many programs): this
+                    // one asked as before, the connector kept.
+                    Err(_) => {}
+                }
+                // Not sent: all four still ours.
+            }
+        }
         let request = match to {
             Ip::V4(v4) => net::connect_encode(v4.0, port).to_vec(),
             Ip::V6(v6) => net::connect6_encode(v6.0, port).to_vec(),
@@ -450,16 +554,27 @@ impl Net {
     }
 
     fn listen_as(&self, op: u8, port: u16) -> Result<TcpListener, NetError> {
-        let (ours, theirs) = crate::channel_create().map_err(NetError::Unreachable)?;
-        let [low, high] = port.to_le_bytes();
-        let mut reply = [0u8; REPLY_MAX];
-        match self.call(&[op, low, high], Some(theirs), 0, &mut reply) {
-            Ok(2) => Ok(TcpListener { channel: ours, port: u16::from_le_bytes([reply[1], reply[2]]), asked: false, six: op == net::TCP_LISTEN6 }),
-            outcome => {
-                let _ = crate::close(ours);
-                Err(outcome.err().unwrap_or(NetError::Refused(net::BAD_REQUEST)))
+        // Ringed (net-fast-4): each connection with its rings, several
+        // asked for at once; a service before that refuses the request,
+        // and is asked as before.
+        let ringed_op = if op == net::TCP_LISTEN6 { net::TCP_LISTEN6_RINGED } else { net::TCP_LISTEN_RINGED };
+        let six = op == net::TCP_LISTEN6;
+        for (op, ringed) in [(ringed_op, true), (op, false)] {
+            let (ours, theirs) = crate::channel_create().map_err(NetError::Unreachable)?;
+            let [low, high] = port.to_le_bytes();
+            let mut reply = [0u8; REPLY_MAX];
+            match self.call(&[op, low, high], Some(theirs), 0, &mut reply) {
+                Ok(2) => return Ok(TcpListener { channel: ours, port: u16::from_le_bytes([reply[1], reply[2]]), asked: 0, six, ringed }),
+                Err(NetError::Refused(net::BAD_REQUEST)) if ringed => {
+                    let _ = crate::close(ours);
+                }
+                outcome => {
+                    let _ = crate::close(ours);
+                    return Err(outcome.err().unwrap_or(NetError::Refused(net::BAD_REQUEST)));
+                }
             }
         }
+        Err(NetError::Refused(net::BAD_REQUEST))
     }
 
     /// A socket on `port` of this machine - or, for port 0, on a free
@@ -802,11 +917,14 @@ impl Drop for UdpSocket {
 pub struct TcpListener {
     channel: Handle,
     port: u16,
-    /// The service has been told one more connection will be taken,
-    /// and has not handed one over yet.
-    asked: bool,
+    /// How many connections the service has been told will be taken,
+    /// and has not handed over yet.
+    asked: u8,
     /// From `tcp_listen6`: connections come with IPv6's addresses.
     six: bool,
+    /// TCP_LISTEN_RINGED's (net-fast-4): connections come with their
+    /// rings.
+    ringed: bool,
 }
 
 impl TcpListener {
@@ -825,11 +943,19 @@ impl TcpListener {
     /// for one if that has not been asked yet, and looks whether it has
     /// come.
     pub fn acceptable(&mut self) -> Result<bool, NetError> {
-        if !self.asked {
-            crate::send(self.channel, &[net::LISTENER_ACCEPT], &[]).map_err(NetError::Unreachable)?;
-            self.asked = true;
-        }
+        self.ask()?;
         Ok(matches!(crate::poll(&[self.channel]), Ok(Some(_))))
+    }
+
+    /// The service told more connections will be taken, if none are
+    /// asked for now: one, or ACCEPT_AHEAD on a ringed listener.
+    fn ask(&mut self) -> Result<(), NetError> {
+        if self.asked == 0 {
+            let (message, count): (&[u8], u8) = if self.ringed { (&[net::LISTENER_ACCEPT, ACCEPT_AHEAD], ACCEPT_AHEAD) } else { (&[net::LISTENER_ACCEPT], 1) };
+            crate::send(self.channel, message, &[]).map_err(NetError::Unreachable)?;
+            self.asked = count;
+        }
+        Ok(())
     }
 
     /// The next connection made to the port. None if none has been by
@@ -837,29 +963,36 @@ impl TcpListener {
     /// wait - a few of them; more than that are not answered, and
     /// their makers try again.)
     pub fn accept_until(&mut self, deadline: u64) -> Result<Option<TcpStream>, NetError> {
-        if !self.asked {
-            crate::send(self.channel, &[net::LISTENER_ACCEPT], &[]).map_err(NetError::Unreachable)?;
-            self.asked = true;
-        }
+        self.ask()?;
         let mut message = [0u8; net::DATAGRAM6_HEADER];
-        let mut handles = [0u64; 1];
+        let mut handles = [0u64; 2];
         match crate::receive_until(self.channel, &mut message, &mut handles, deadline) {
-            Ok((length, 1)) => {
-                self.asked = false;
+            Ok((length, count @ (1 | 2))) => {
+                self.asked = self.asked.saturating_sub(1);
+                // Its rings with it, from a ringed listener (net-fast-4).
+                let rings = (count == 2).then_some(handles[1]);
                 let from = if self.six {
                     net::datagram6_decode(&message[..length]).map(|(from, port, _)| (Ip::from_ipv6(Ipv6(from)), port))
                 } else {
                     net::datagram_decode(&message[..length]).map(|(from, port, _)| (Ip::V4(Ipv4(from)), port))
                 };
                 match from {
-                    Some((from, from_port)) => Ok(Some(TcpStream::new(handles[0], self.port, from, from_port))),
-                    None => {
+                    Some((from, from_port)) if rings.is_none() || self.ringed => Ok(Some(TcpStream::with_rings(handles[0], self.port, from, from_port, rings))),
+                    _ => {
                         let _ = crate::close(handles[0]);
+                        if let Some(rings) = rings {
+                            let _ = crate::close(rings);
+                        }
                         Err(NetError::Refused(net::BAD_REQUEST))
                     }
                 }
             }
-            Ok(_) => Err(NetError::Refused(net::BAD_REQUEST)),
+            Ok((_, count)) => {
+                for &handle in &handles[..count.min(2)] {
+                    let _ = crate::close(handle);
+                }
+                Err(NetError::Refused(net::BAD_REQUEST))
+            }
             Err(Error::TimedOut) => Ok(None),
             Err(error) => Err(NetError::Unreachable(error)),
         }
@@ -908,20 +1041,35 @@ impl Connecting {
     /// no longer be: closed at once, its number could name the next
     /// handle made, and the wait would be on that.
     pub fn finish_keeping_answer(self) -> Result<(Result<TcpStream, NetError>, Answered), Connecting> {
+        self.finish_by(0)
+    }
+
+    /// As `finish_keeping_answer`, waiting for the answer until tick
+    /// `deadline`.
+    fn finish_by(self, deadline: u64) -> Result<(Result<TcpStream, NetError>, Answered), Connecting> {
         let mut reply = [0u8; REPLY_MAX];
-        let received = match crate::receive_until(self.answer, &mut reply, &mut [], 0) {
+        let mut handles = [0 as Handle; 1];
+        let received = match crate::receive_until(self.answer, &mut reply, &mut handles, deadline) {
             Err(Error::TimedOut) => return Err(self),
             received => received,
         };
         // The handles are taken from here on: no drop to close them.
         let this = core::mem::ManuallyDrop::new(self);
         let answered = Answered(this.answer);
+        // The rings, with the answer to TCP_CONNECT_RINGED (net-fast-4).
+        let rings = match received {
+            Ok((_, 1)) => Some(handles[0]),
+            _ => None,
+        };
         let outcome = match received {
-            Ok((3, _)) if reply[0] == net::OK => return Ok((Ok(TcpStream::new(this.ours, u16::from_le_bytes([reply[1], reply[2]]), this.to, this.port)), answered)),
+            Ok((3, _)) if reply[0] == net::OK => return Ok((Ok(TcpStream::with_rings(this.ours, u16::from_le_bytes([reply[1], reply[2]]), this.to, this.port, rings)), answered)),
             Ok((n, _)) if n > 0 && reply[0] != net::OK => NetError::Refused(reply[0]),
             Ok(_) => NetError::Refused(net::BAD_REQUEST),
             Err(error) => NetError::Unreachable(error),
         };
+        if let Some(rings) = rings {
+            let _ = crate::close(rings);
+        }
         let _ = crate::close(this.ours);
         Ok((Err(outcome), answered))
     }
@@ -955,8 +1103,10 @@ pub struct TcpStream {
     local_port: u16,
     peer: (Ip, u16),
     /// Bytes that arrived in one message or record and were not all
-    /// asked for yet: `held[start..end]`.
-    held: alloc::boxed::Box<[u8]>,
+    /// asked for yet: `held[start..end]`. Made at its first use
+    /// (net-fast-3): a connection whose records are read whole into
+    /// room enough (or that carries none) never makes it.
+    held: alloc::vec::Vec<u8>,
     start: usize,
     end: usize,
     /// The other side has said it has no more to send.
@@ -975,10 +1125,25 @@ pub struct TcpStream {
     in_moved: bool,
     /// Grown rings came: no second ones.
     grew: bool,
+    /// Within one write (net-fast-3, `write_pieces`): the service's
+    /// doorbell is rung after every few records, and the write's last,
+    /// not after each - fewer wakes of the service, which then sends
+    /// several records as one segment - and before any wait for room.
+    /// `bell_owed`: a record went in while it slept.
+    hold_bell: bool,
+    bell_owed: bool,
 }
 
 /// The longest a message or a record brings.
 const HELD_MAX: usize = max(net::STREAM_DATA_MAX, net::STREAM_RECORD_MAX);
+
+/// `held`, made HELD_MAX long if it is not yet.
+fn held_room(held: &mut alloc::vec::Vec<u8>) -> &mut [u8] {
+    if held.len() < HELD_MAX {
+        held.resize(HELD_MAX, 0);
+    }
+    held
+}
 
 const _: () = assert!(net::STREAM_RING_HEADER == ring::HEADER);
 const _: () = assert!(net::STREAM_RING_OUT + ring::size(net::STREAM_RING_CAPACITY) == net::STREAM_RING_MEMORY);
@@ -1041,15 +1206,19 @@ impl Drop for StreamRings {
 }
 
 impl TcpStream {
-    /// The connection on `channel`: its rings taken, if the service
+    /// The connection on `channel`. Without `rings`: its rings taken, if the service
     /// sent them - first, before anything else (abi::net's
-    /// STREAM_RINGS) - and answered.
-    fn new(channel: Handle, local_port: u16, to: Ip, port: u16) -> TcpStream {
+    /// STREAM_RINGS) - and answered. With `rings`, the memory that came
+    /// with it (net-fast-4: TCP_CONNECT_RINGED's answer, a ringed
+    /// listener's connection), taken as given - grown rings followed, as
+    /// answering 2 says, and no answer sent; memory that cannot be taken
+    /// cuts the connection off, as grown rings that cannot be do.
+    fn with_rings(channel: Handle, local_port: u16, to: Ip, port: u16, rings: Option<Handle>) -> TcpStream {
         let mut stream = TcpStream {
             channel,
             local_port,
             peer: (to, port),
-            held: alloc::vec![0u8; HELD_MAX].into_boxed_slice(),
+            held: alloc::vec::Vec::new(),
             start: 0,
             end: 0,
             ended: false,
@@ -1059,9 +1228,24 @@ impl TcpStream {
             out_moved: false,
             in_moved: false,
             grew: false,
+            hold_bell: false,
+            bell_owed: false,
         };
-        // Already there, if at all: no wait.
-        let _ = stream.receive_one(0);
+        match rings {
+            Some(memory) => {
+                stream.rings = StreamRings::take(memory, false);
+                if stream.rings.is_none() {
+                    stream.failed = Some(net::RESET);
+                    // Grown rings, if the service sends them, are not
+                    // taken for first ones.
+                    stream.grew = true;
+                }
+            }
+            // Already there, if at all: no wait.
+            None => {
+                let _ = stream.receive_one(0);
+            }
+        }
         stream
     }
 
@@ -1132,7 +1316,7 @@ impl TcpStream {
         let direct = out.is_some();
         let into: &mut [u8] = match out {
             Some(out) => out,
-            None => &mut self.held,
+            None => held_room(&mut self.held),
         };
         let taken = rings.arrived.next(into);
         if rings.arrived.room_needed_half() {
@@ -1288,7 +1472,7 @@ impl TcpStream {
                         }
                     }
                     ([net::STREAM_DATA, data @ ..], 0) => {
-                        self.held[..data.len()].copy_from_slice(data);
+                        held_room(&mut self.held)[..data.len()].copy_from_slice(data);
                         (self.start, self.end) = (0, data.len());
                     }
                     ([net::STREAM_END], 0) => self.ended = true,
@@ -1379,15 +1563,46 @@ impl TcpStream {
     /// sockets): whole messages or records while there is room for
     /// them. How many bytes; 0 if none could be.
     pub fn try_write(&mut self, data: &[u8]) -> Result<usize, NetError> {
+        let (written, sent) = self.write_pieces(data, false);
+        sent.map(|()| written).map_err(|(_, error)| error)
+    }
+
+    /// `data` to the service in pieces, waiting for room if `wait`
+    /// (else up to the first that finds none): how many bytes went in
+    /// whole pieces, and the failure if one came. The service's
+    /// doorbell is held (net-fast-3, `hold_bell`): a bell owed is rung
+    /// after every BELL_AFTER records, and after the last -
+    /// so a write of several records wakes it once or twice, not once
+    /// a record, and a long one still starts it early.
+    fn write_pieces(&mut self, data: &[u8], wait: bool) -> (usize, Result<(), (usize, NetError)>) {
+        const BELL_AFTER: usize = 2;
         let piece_max = if self.rings.is_some() { net::STREAM_RECORD_MAX } else { net::STREAM_DATA_MAX };
-        let mut written = 0;
-        for piece in data.chunks(piece_max) {
-            if !self.send(net::STREAM_RECORD_DATA, piece, false)? {
-                break;
+        let mut went = 0;
+        let mut sent = Ok(());
+        self.hold_bell = true;
+        for (n, piece) in data.chunks(piece_max).enumerate() {
+            match self.send(net::STREAM_RECORD_DATA, piece, wait) {
+                Ok(true) => went += piece.len(),
+                Ok(false) => break,
+                Err(error) => {
+                    sent = Err((went, error));
+                    break;
+                }
             }
-            written += piece.len();
+            if (n + 1) % BELL_AFTER == 0 {
+                if let Err(error) = self.ring_owed() {
+                    sent = Err((went, error));
+                    break;
+                }
+            }
         }
-        Ok(written)
+        self.hold_bell = false;
+        let rung = self.ring_owed();
+        match (sent, rung) {
+            (Err(failed), _) => (went, Err(failed)),
+            (Ok(()), Err(error)) => (went, Err((went, error))),
+            (Ok(()), Ok(())) => (went, Ok(())),
+        }
     }
 
     /// As `read_until`, for as long as it takes. 0 is the end.
@@ -1433,11 +1648,28 @@ impl TcpStream {
         }
     }
 
+    /// The doorbell a held write owes the service (`hold_bell`), rung.
+    fn ring_owed(&mut self) -> Result<(), NetError> {
+        if !core::mem::take(&mut self.bell_owed) {
+            return Ok(());
+        }
+        match crate::send(self.channel, &[net::STREAM_READY], &[]) {
+            Ok(()) | Err(Error::QueueFull) => Ok(()),
+            Err(Error::PeerClosed) => Err(self.closed()),
+            Err(error) => Err(NetError::Unreachable(error)),
+        }
+    }
+
     /// As `send`, through the ring of what is to be sent.
     fn send_to_ring(&mut self, tag: u32, piece: &[u8], wait: bool) -> Result<bool, NetError> {
         loop {
             if let Some(status) = self.failed {
                 return Err(NetError::Refused(status));
+            }
+            // Before anything that may wait for the service: what it
+            // owes it is rung.
+            if !self.out_moved && self.grown.is_some() {
+                self.ring_owed()?;
             }
             // The first ring's MOVED before anything in the grown one.
             if !self.leave(wait)? {
@@ -1447,6 +1679,10 @@ impl TcpStream {
             match rings.to_send.push(tag, &[piece]) {
                 Ok(()) => {
                     if rings.to_send.wake_needed() {
+                        if self.hold_bell && tag == net::STREAM_RECORD_DATA {
+                            self.bell_owed = true;
+                            return Ok(true);
+                        }
                         match crate::send(self.channel, &[net::STREAM_READY], &[]) {
                             // Full of messages: the service has some to
                             // read, and will look at the ring.
@@ -1473,6 +1709,10 @@ impl TcpStream {
                 }
                 Err(ring::Error::Full) if !wait => return Ok(false),
                 Err(ring::Error::Full) => {
+                    // The service told of what fills the ring, or it
+                    // would never make room.
+                    self.ring_owed()?;
+                    let Some(rings) = self.rings.as_mut() else { return Err(NetError::Refused(net::RESET)) };
                     // Woken by the service's doorbell for room - or by
                     // any message, after which the ring is tried again.
                     if rings.to_send.wait_room() && self.receive_one(u64::MAX).is_err() {
@@ -1485,6 +1725,8 @@ impl TcpStream {
                     self.failed.get_or_insert(net::RESET);
                     self.rings = None;
                     self.grown = None;
+                    // (No ring for a doorbell to be about.)
+                    self.bell_owed = false;
                 }
             }
         }
@@ -1504,13 +1746,7 @@ impl TcpStream {
     /// failure is kept). It said EPIPE, as if nothing had gone. As for
     /// `write`, handed over is not arrived.
     pub fn write_counted(&mut self, data: &[u8]) -> Result<(), (usize, NetError)> {
-        let piece_max = if self.rings.is_some() { net::STREAM_RECORD_MAX } else { net::STREAM_DATA_MAX };
-        let mut went = 0;
-        for piece in data.chunks(piece_max) {
-            self.send(net::STREAM_RECORD_DATA, piece, true).map_err(|error| (went, error))?;
-            went += piece.len();
-        }
-        Ok(())
+        self.write_pieces(data, true).1
     }
 
     /// No more will be written: the other side reads to the end and

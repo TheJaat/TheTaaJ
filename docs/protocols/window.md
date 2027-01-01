@@ -257,6 +257,15 @@ Program to server (K279's extension rules, small-power-1; 30, leaving 24-29 for 
 | after | name | text8 |
 | after | kinds | text |
 
+## OpenPath (request 31)
+
+Program to server (files-launch-1; 31, after ChooseKinds's 30 - 25-29 still K233's): open this file or folder as the desk opens one, if the program's manifest says `opens` (Program's permits bit 2). The display asks the terminal's shell, which starts the program that opens its kind (gui::launcher::opener) with the path as its one argument and that program's own manifest's rights - never the asking program's. Only while the window has the focus. The path: absolute, not the root alone, at most LAUNCH_MAX (56) bytes, printable ASCII with no blank, quote or backslash (gui::protocol::open_path_valid, abi::stream::launched_path's rule); any other is dropped. Nothing answers it.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 31 |
+| 1 | path | bytes |
+
 ## Popup (request 24)
 
 Program to server (k233-popup-1, K233, mail 543): a popup or dialog of this window - asked on its own channel, so only its owner can. `kind` 1 MENU (takes the keys and the pointer while open; a press outside its chain ends it), 2 TOOLTIP (takes nothing; any press ends it and goes on where it was aimed - only a menu's ending press is swallowed), 3 DIALOG (a framed window kept above this one, centred on it); `edge` 0 below the anchor (flipped above if it fits only there), 1 right of it (flipped left), a DIALOG's 0; the anchor (x and y are i32, here u32 of the same bits) in this window's pixels from its content's top-left, its sides 0 to SIZE_MAX, cut to the content (wholly outside: refused); the new window's size in this window's pixels, 1 to SIZE_MAX each; a title of at most TITLE_MAX bytes. A MENU or TOOLTIP only while this window (or the window under its menus) has the focus, at most 8 menus deep, one tool tip. The handles, as OPEN's: the new window's channel and its memory of width x height x 4 bytes; the answer, Opened or Refused, comes on the new channel. Ended with its parent.
@@ -333,7 +342,7 @@ Handles, in order: memory.
 
 ## Program (a reply)
 
-Init's shell to server, on "windows.sessions" (K125, k125-lock-1): kind 5 (PROGRAM), a program's own door - `permits` 1 if its windows may cover the screen when it asks (its manifest's `fullscreen`), else 0 - and exactly one handle: the receiving end of a channel whose sending end the shell gives the program as its "windows". Windows opened through it count against one program's limit (the setting desktop.window-limit). Not answered: refused (other bytes, other handles, the display's table of doors full), the handle is closed.
+Init's shell to server, on "windows.sessions" (K125, k125-lock-1): kind 5 (PROGRAM), a program's own door - `permits` a bit each: 1 if its windows may cover the screen when it asks (its manifest's `fullscreen`), 2 if they may ask the desk to open a file or folder (OpenPath; its manifest's `opens`, files-launch-1); no other bit - and exactly one handle: the receiving end of a channel whose sending end the shell gives the program as its "windows". Windows opened through it count against one program's limit (the setting desktop.window-limit). Not answered: refused (other bytes, other handles, the display's table of doors full), the handle is closed.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -603,6 +612,26 @@ Server to program: kind 25 (SUBPIXEL, m8-small-1, K231), draw text 0 in grey, 1 
 |---|---|---|
 | 0 | kind | u8 |
 | 1 | way | u8 |
+
+## Accent (a reply)
+
+Server to program: kind 30 (ACCENT, look-1), the accent colour - red, green, blue: the colour of a focus ring, a selection, anything the program marks as the system's (toolkit::Role::Accent, Focus, Selection; Theme::accented). Sent to every window when it changes, and to a new one after Opened while it is not the default amber (E8A838); to every kept window, amber too, after the display restarts. High contrast, when on, still wins. A program that does not know it stays amber. (29 is PLACED; provisional.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | red | u8 |
+| 2 | green | u8 |
+| 3 | blue | u8 |
+
+## ReduceMotion (a reply)
+
+Server to program: kind 31 (REDUCE_MOTION, widgets-1, K231), reduce motion 1 on, 0 off: while on, the program moves nothing by itself (a busy progress bar stands still, striped). Sent as Accent is: to every window when it changes, and to a new one after Opened while it is on; to every kept window after the display restarts. A program that does not know it moves as before. (30 is ACCENT; provisional.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | on | u8 |
 
 ## PopupDone (a reply)
 

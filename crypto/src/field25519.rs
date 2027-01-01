@@ -15,6 +15,7 @@ impl Fe {
     pub(crate) const ZERO: Fe = Fe([0; 5]);
     pub(crate) const ONE: Fe = Fe([1, 0, 0, 0, 0]);
 
+    #[cfg(test)]
     pub(crate) fn small(n: u64) -> Fe {
         Fe([n, 0, 0, 0, 0])
     }
@@ -127,8 +128,48 @@ impl Fe {
         Fe([t[0] as u64, t[1] as u64, t[2] as u64, t[3] as u64, t[4] as u64])
     }
 
+    /// self * self in 15 products, not 25 (crypto-fast-1): the cross
+    /// terms a_i a_j once, doubled.
     pub(crate) fn square(&self) -> Fe {
-        self.mul(self)
+        let [a0, a1, a2, a3, a4] = self.0;
+        let m = |x: u64, y: u64| u128::from(x) * u128::from(y);
+        let (a0_2, a1_2) = (2 * a0, 2 * a1);
+        let (a1_38, a2_38, a3_38) = (38 * a1, 38 * a2, 38 * a3);
+        let (a3_19, a4_19) = (19 * a3, 19 * a4);
+        let t0 = m(a0, a0) + m(a1_38, a4) + m(a2_38, a3);
+        let t1 = m(a0_2, a1) + m(a2_38, a4) + m(a3_19, a3);
+        let t2 = m(a0_2, a2) + m(a1, a1) + m(a3_38, a4);
+        let t3 = m(a0_2, a3) + m(a1_2, a2) + m(a4_19, a4);
+        let t4 = m(a0_2, a4) + m(a1_2, a3) + m(a2, a2);
+        Fe::reduce([t0, t1, t2, t3, t4])
+    }
+
+    /// self^(2^n): n squarings.
+    fn square_times(&self, n: u32) -> Fe {
+        let mut x = *self;
+        for _ in 0..n {
+            x = x.square();
+        }
+        x
+    }
+
+    /// (self^(2^250 - 1), self^11): the addition chain both exponents
+    /// below share (ref10's): 250 squarings and 10 products, where the
+    /// square-and-multiply over the exponent's bits took about 250 of
+    /// each.
+    fn pow_2_250_1(&self) -> (Fe, Fe) {
+        let z2 = self.square();
+        let z9 = z2.square_times(2).mul(self);
+        let z11 = z9.mul(&z2);
+        let z_5_0 = z11.square().mul(&z9); // 2^5 - 1
+        let z_10_0 = z_5_0.square_times(5).mul(&z_5_0);
+        let z_20_0 = z_10_0.square_times(10).mul(&z_10_0);
+        let z_40_0 = z_20_0.square_times(20).mul(&z_20_0);
+        let z_50_0 = z_40_0.square_times(10).mul(&z_10_0);
+        let z_100_0 = z_50_0.square_times(50).mul(&z_50_0);
+        let z_200_0 = z_100_0.square_times(100).mul(&z_100_0);
+        let z_250_0 = z_200_0.square_times(50).mul(&z_50_0);
+        (z_250_0, z11)
     }
 
     pub(crate) fn mul_small(&self, n: u32) -> Fe {
@@ -139,7 +180,9 @@ impl Fe {
         Fe::reduce(t)
     }
 
-    /// self ^ exponent, the exponent (public) little-endian.
+    /// self ^ exponent, the exponent (public) little-endian: the plain
+    /// square-and-multiply, kept for the tests to check the chains with.
+    #[cfg(test)]
     fn pow(&self, exponent: &[u8; 32]) -> Fe {
         let mut result = Fe::ONE;
         for bit in (0..256).rev() {
@@ -151,20 +194,16 @@ impl Fe {
         result
     }
 
-    /// 1 / self (0 for 0): self^(p - 2).
+    /// 1 / self (0 for 0): self^(p - 2) = self^(2^255 - 21).
     pub(crate) fn invert(&self) -> Fe {
-        let mut exponent = [0xffu8; 32];
-        exponent[0] = 0xeb;
-        exponent[31] = 0x7f;
-        self.pow(&exponent)
+        let (z_250_0, z11) = self.pow_2_250_1();
+        z_250_0.square_times(5).mul(&z11)
     }
 
     /// self^((p - 5) / 8) = self^(2^252 - 3), for square roots.
     pub(crate) fn pow_p58(&self) -> Fe {
-        let mut exponent = [0xffu8; 32];
-        exponent[0] = 0xfd;
-        exponent[31] = 0x0f;
-        self.pow(&exponent)
+        let (z_250_0, _) = self.pow_2_250_1();
+        z_250_0.square_times(2).mul(self)
     }
 
     pub(crate) fn is_zero(&self) -> bool {
@@ -180,6 +219,14 @@ impl Fe {
         self.to_bytes()[0] & 1 == 1
     }
 
+    /// a = b if `bit` is 1, the same work either way.
+    pub(crate) fn select(bit: u64, a: &mut Fe, b: &Fe) {
+        let mask = mask64(bit);
+        for i in 0..5 {
+            a.0[i] ^= mask & (a.0[i] ^ b.0[i]);
+        }
+    }
+
     /// Swaps a and b if `bit` is 1, the same work either way.
     pub(crate) fn swap(bit: u64, a: &mut Fe, b: &mut Fe) {
         let mask = mask64(bit);
@@ -188,5 +235,45 @@ impl Fe {
             a.0[i] ^= t;
             b.0[i] ^= t;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(seed: u64) -> Fe {
+        let mut bytes = [0u8; 32];
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        for byte in bytes.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *byte = x as u8;
+        }
+        Fe::from_bytes(&bytes)
+    }
+
+    /// The faster square and the two chains (crypto-fast-1) against the
+    /// plain product and square-and-multiply, on numbers of every size
+    /// the code meets, the largest limbs included.
+    #[test]
+    fn square_and_chains_match_the_plain_ways() {
+        let mut inverse_exponent = [0xffu8; 32];
+        inverse_exponent[0] = 0xeb;
+        inverse_exponent[31] = 0x7f;
+        let mut p58_exponent = [0xffu8; 32];
+        p58_exponent[0] = 0xfd;
+        p58_exponent[31] = 0x0f;
+        let big = Fe([(1 << 52) - 1; 5]);
+        for (i, x) in (0..200).map(sample).chain([Fe::ZERO, Fe::ONE, big, big.add(&big)]).enumerate() {
+            assert_eq!(x.square().to_bytes(), x.mul(&x).to_bytes(), "square {i}");
+            if i % 20 == 0 || i >= 200 {
+                assert_eq!(x.invert().to_bytes(), x.pow(&inverse_exponent).to_bytes(), "invert {i}");
+                assert_eq!(x.pow_p58().to_bytes(), x.pow(&p58_exponent).to_bytes(), "pow_p58 {i}");
+            }
+        }
+        let x = sample(7);
+        assert_eq!(x.mul(&x.invert()).to_bytes(), Fe::ONE.to_bytes());
     }
 }

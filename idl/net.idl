@@ -81,6 +81,37 @@ request TcpListen6 13
     handle answer
     handle listener
 
+# As TcpConnect, with fewer hops (net-fast-4): answered BoundRinged when made - the port here, and the connection's rings, memory of STREAM_RING_MEMORY bytes that the program maps and uses at once, following grown rings (as having answered StreamRingsTaken 2); nothing about them comes on `connection`. Answered Bound with no handle when there was no memory for rings (the stream in messages), or Status.
+request TcpConnectRinged 24
+    to: u32
+    port: u16
+    handle answer
+    handle connection
+
+# As TcpConnectRinged, to an address of either kind.
+request TcpConnect6Ringed 25
+    to_first: u64
+    to_last: u64
+    port: u16
+    handle answer
+    handle connection
+
+# As TcpListen, but on `listener` the program asks with AcceptMany, and each connection comes as ConnectionRinged (or as Connection, in messages, with no memory for rings).
+request TcpListenRinged 26
+    port: u16
+    handle answer
+    handle listener
+
+# As TcpListenRinged, the connections as ConnectionRinged6 (or Connection6).
+request TcpListen6Ringed 27
+    port: u16
+    handle answer
+    handle listener
+
+# A channel straight to one of the service's shards' threads (net-fast-4): TcpConnectRinged and TcpConnect6Ringed sent there are served by it, answered as on "net". Answered Connector, or Status. A service before it answers BAD_REQUEST.
+request TcpConnector 28
+    handle answer
+
 # IPv6's side of Info: answered Described6.
 request Info6 14
     handle answer
@@ -140,6 +171,17 @@ reply Status
 reply Bound
     status: u8
     port: u16
+
+# What TcpConnectRinged is answered (net-fast-4): OK, the port here, and the connection's rings.
+reply BoundRinged
+    status: u8
+    port: u16
+    handle rings
+
+# What TcpConnector is answered: OK and the channel to a shard's thread.
+reply Connector
+    status: u8
+    handle connector
 
 # What Info is answered: OK, then abi::net::Info's bytes. The card's address is six bytes: its first four as `mac_first`, its last two as `mac_last`. Then the counters, in abi::net's order (COUNTERS of them), and the name server DHCP named.
 reply Described
@@ -270,6 +312,26 @@ reply Connection
     address: u32
     port: u16
     handle connection
+
+# On a ringed listener's channel, from the program (net-fast-4): `count` more connections will be taken (1 to ACCEPT_AHEAD_MAX). `accept` is always 1 (LISTENER_ACCEPT).
+reply AcceptMany
+    accept: u8
+    count: u8
+
+# On a ringed listener's channel, to the program (net-fast-4): as Connection, with the connection's rings.
+reply ConnectionRinged
+    address: u32
+    port: u16
+    handle connection
+    handle rings
+
+# On a ringed IPv6 listener's channel, to the program: as Connection6, with the connection's rings.
+reply ConnectionRinged6
+    address_first: u64
+    address_last: u64
+    port: u16
+    handle connection
+    handle rings
 
 # On a connection's channel, both ways: the next bytes of the stream. `what` is always 1 (STREAM_DATA); STREAM_DATA_MAX bytes at most.
 reply StreamData

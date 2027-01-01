@@ -8,6 +8,7 @@ The same C program runs the measurements on both.
 make bench64                                  # build, boot both, write bench/results/DATE.md
 make bench64 PERF_LOCK=/path/to/perf.lock     # hold the host's perf lock for the timed part
 make bench64 BENCH_ARGS="--no-wait"           # a trial on a busy host (marked noisy)
+make bench64 BENCH_ARGS="--what switch"       # only the pipe, yield and getpid rows (or mem)
 BOOTS=5 RUNS=5 make bench64                   # how many are counted (the defaults)
 ```
 
@@ -73,6 +74,16 @@ qemu-system-x86_64 -accel kvm -cpu host -m 2G -smp 2 -display none -no-reboot
 | spawn | posix_spawnp of `taajbench exit`, and waitpid |
 | mem_touch | 256 mappings of 1 MiB, anonymous, one byte written in each 4 KiB page: a 4 KiB first-touch fault each (Linux: MADV_NOHUGEPAGE) |
 | mem_touch_big | one 256 MiB mapping touched the same way, big pages allowed (Linux: MADV_HUGEPAGE), per 4 KiB page |
+| mem_touch_read | mem_touch read instead of written: what a read of untouched memory costs (Linux maps its zero page) |
+| mem_file_first_touch | mem_file_touch's first mapping: on TheTaaJ each page asked of the file service and supplied (read-ahead of 32 pages, in one call), on Linux the page cache's pages mapped |
+| mem_file_touch | a 16 MiB file, written, fsynced and read whole once, mapped private read-only: one byte read in each 4 KiB page, the second of two mappings (fault-around maps a fault's neighbours on Linux) |
+| mmap_munmap | mmap and munmap of 1 MiB anonymous, never touched |
+| mmap_munmap_many | the same while 2000 other mappings of a page each are there, read-only and writable in turn (Linux merges neighbours alike): what finding room and keeping the record cost with many |
+| munmap_touched, mprotect_touched | munmap, and mprotect to read-only and back, of 1 MiB all touched, while a second thread spins on the other CPU in the same process: each change must reach its TLB (a shootdown) |
+| malloc_small, malloc_small_2t | malloc(64) and free in a loop, one thread, then two threads at once: ns a pair |
+| malloc_mixed | 2000 blocks of 16-1024 bytes made, then freed in another order, over and over: ns a block |
+| memcpy_4k, memcpy_big, memset_big | memcpy of 4 KiB in the cache, memcpy and memset of 16 MiB: GB/s |
+| strlen_4k | strlen of a 4095-byte string in the cache |
 | pipe_proc, pipe_thread | a byte back and forth through two pipes, between two processes or two threads: one round trip |
 | pipe_twowrite | pipe_thread with two 1-byte writes before each read, each echoed: one round trip of the two |
 | pipe_compute | 4 KiB chunks through a pipe whose writer and reader each compute 50 us a chunk: us a chunk, 50 if they run at once, 100 if they take turns |

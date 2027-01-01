@@ -117,7 +117,24 @@ pub fn release(held: &Held, presented: Option<u32>, now: u64) -> bool {
 
 /// How dark a shadow is where it is darkest, of 255 (K231): a hint of
 /// depth on dark and light themes alike, never hiding what is under it.
+/// The focused window's, and a popup's (look-1).
 pub const SHADOW_DARKEST: u32 = 96;
+/// The same for a window without the focus (look-1): two thirds of the
+/// focused one's, so the window with the keys stands out.
+pub const SHADOW_UNFOCUSED: u32 = 64;
+
+/// How dark a window's shadow is where it is darkest: focused (or a
+/// popup) or not.
+pub fn shadow_darkest(focused: bool) -> u8 {
+    (if focused { SHADOW_DARKEST } else { SHADOW_UNFOCUSED }) as u8
+}
+/// How dark a shadow is at `strength` (look-1's packs, `pack::SHADOW_MAX`):
+/// 0 none, 1 half, 2 `shadow_darkest`'s (the default), 3 half as dark
+/// again - focused or not, the unfocused always two thirds.
+pub fn shadow_of(focused: bool, strength: u8) -> u8 {
+    (u32::from(shadow_darkest(focused)) * u32::from(strength.min(3)) / 2) as u8
+}
+
 /// How far the shadow's core sits right of and below the frame; it then
 /// fades over the rest of `desktop::SHADOW` - light from above left, as
 /// the title bar's highlight and the buttons' edges already assume.
@@ -131,14 +148,15 @@ pub fn shadow_bands(frame: Rect) -> [Rect; 2] {
     [Rect::new(right, frame.y, s, frame.height + s), Rect::new(frame.x, bottom, frame.width, s)]
 }
 
-/// How dark `frame`'s shadow is at (x, y), of 255 (K231; moved here from
+/// How dark `frame`'s shadow is at (x, y), of 255, at most `darkest`
+/// (K231; look-1 made the darkest a parameter; moved here from
 /// display.rs by k229-blend-1): the frame's shape moved right and down
 /// by `SHADOW_OFFSET`, its edge fading to nothing at `SHADOW` from the
 /// frame - only in its bands, outside the frame. A mix towards black by
 /// the square of the distance from the core (no square root: the fade
 /// is a little faster than a blur's, and as smooth to the eye). 0
 /// outside the bands.
-pub fn shadow_alpha(frame: Rect, x: i32, y: i32) -> u8 {
+pub fn shadow_alpha(frame: Rect, darkest: u8, x: i32, y: i32) -> u8 {
     if !shadow_bands(frame).iter().any(|band| band.contains(x, y)) {
         return 0;
     }
@@ -151,7 +169,7 @@ pub fn shadow_alpha(frame: Rect, x: i32, y: i32) -> u8 {
     if d2 >= fade * fade {
         return 0;
     }
-    (SHADOW_DARKEST * (fade * fade - d2) as u32 / (fade * fade) as u32) as u8
+    (u32::from(darkest) * (fade * fade - d2) as u32 / (fade * fade) as u32) as u8
 }
 
 /// A rectangle of one colour laid over a piece the GPU draws
@@ -167,10 +185,11 @@ pub struct Shade {
 /// own grip - the 12x12 square and each pixel's colour (`grip`, None
 /// where it draws nothing; an XRGB pixel, made opaque) - and the frames
 /// of the windows
-/// above it whose shadows fall on it, bottom to top.
+/// above it whose shadows fall on it, bottom to top, each with how dark
+/// it is at its darkest (`shadow_darkest`).
 pub struct Over<'a> {
     pub grip: Option<(Rect, &'a dyn Fn(i32, i32) -> Option<u32>)>,
-    pub shadows: &'a [Rect],
+    pub shadows: &'a [(Rect, u8)],
 }
 
 /// The pixels of `area` for which `colour` is not 0, as rectangles of
@@ -229,11 +248,11 @@ pub fn shades(piece: Rect, over: &Over, out: &mut Vec<Shade>) {
             runs(part, |x, y| colour(x - grip.x, y - grip.y).map_or(0, |c| 0xFF00_0000 | (c & 0x00FF_FFFF)), out);
         }
     }
-    for &frame in over.shadows {
+    for &(frame, darkest) in over.shadows {
         for band in shadow_bands(frame) {
             let part = band.clip(&piece);
             if !part.is_empty() {
-                runs(part, |x, y| u32::from(shadow_alpha(frame, x, y)) << 24, out);
+                runs(part, |x, y| u32::from(shadow_alpha(frame, darkest, x, y)) << 24, out);
             }
         }
     }
@@ -323,8 +342,8 @@ mod tests {
                         }
                     }
                 }
-                for &frame in over.shadows {
-                    p = format.mix(p, 0, shadow_alpha(frame, x, y));
+                for &(frame, darkest) in over.shadows {
+                    p = format.mix(p, 0, shadow_alpha(frame, darkest, x, y));
                 }
                 cpu.push(p);
             }
@@ -369,7 +388,12 @@ mod tests {
         // shadows fall on it - one ending inside it (right and bottom
         // edges), one whose corner does, one over the grip, two that
         // overlap (darker together, as the CPU mixes twice).
-        let shadows = [Rect::new(-50, -40, 300, 200), Rect::new(500, 300, 100, 100), Rect::new(600, 440, 30, 30), Rect::new(100, 100, 60, 60), Rect::new(105, 104, 60, 60)];
+        // Focused and not (look-1), mixed.
+        let (f, u) = (shadow_darkest(true), shadow_darkest(false));
+        // Each strength: none, half, as ever, half as dark again.
+        assert_eq!([0, 1, 2, 3, 9].map(|s| shadow_of(true, s)), [0, 48, 96, 144, 144]);
+        assert_eq!([0, 1, 2, 3].map(|s| shadow_of(false, s)), [0, 32, 64, 96]);
+        let shadows = [(Rect::new(-50, -40, 300, 200), u), (Rect::new(500, 300, 100, 100), f), (Rect::new(600, 440, 30, 30), u), (Rect::new(100, 100, 60, 60), u), (Rect::new(105, 104, 60, 60), f)];
         let over = Over { grip: Some((grip, colour)), shadows: &shadows };
         for piece in [Rect::new(0, 0, 640, 480), Rect::new(240, 150, 30, 30), Rect::new(630, 470, 10, 10), Rect::new(0, 0, 1, 1), Rect::new(0, 240, 640, 1)] {
             let (cpu, gpu, count) = both_ways(piece, &over);
@@ -384,7 +408,7 @@ mod tests {
         shades(Rect::new(0, 0, 640, 480), &Over { grip: None, shadows: &[] }, &mut list);
         assert!(list.is_empty());
         // A shadow wholly elsewhere: nothing.
-        shades(Rect::new(0, 0, 640, 480), &Over { grip: None, shadows: &[Rect::new(700, 0, 50, 50)] }, &mut list);
+        shades(Rect::new(0, 0, 640, 480), &Over { grip: None, shadows: &[(Rect::new(700, 0, 50, 50), 96)] }, &mut list);
         assert!(list.is_empty());
     }
 
@@ -394,12 +418,12 @@ mod tests {
         // band down the content is one shade a column of equal alpha.
         let mut list = Vec::new();
         let frame = Rect::new(0, 100, 640, 200);
-        shades(Rect::new(0, 0, 1280, 800), &Over { grip: None, shadows: &[frame] }, &mut list);
+        shades(Rect::new(0, 0, 1280, 800), &Over { grip: None, shadows: &[(frame, 96)] }, &mut list);
         assert!(list.len() < 64, "{}", list.len());
         // Exactly the shadow's pixels, each once.
         for y in 90..320 {
             for x in 620..660 {
-                let alpha = shadow_alpha(frame, x, y);
+                let alpha = shadow_alpha(frame, 96, x, y);
                 let hits: Vec<_> = list.iter().filter(|s| s.rect.contains(x, y)).collect();
                 assert_eq!(hits.len(), usize::from(alpha != 0), "({x}, {y})");
                 if let Some(s) = hits.first() {
@@ -410,13 +434,16 @@ mod tests {
         // The shape, pinned (virgl64-test's glspin-check.py shadow looks
         // for exactly these on the screen): along a row beside the
         // frame, three at the darkest, then the fade.
-        let row: Vec<u8> = (640..648).map(|x| shadow_alpha(frame, x, 200)).collect();
+        let row: Vec<u8> = (640..648).map(|x| shadow_alpha(frame, shadow_darkest(true), x, 200)).collect();
         assert_eq!(row, [96, 96, 96, 92, 80, 61, 34, 0]);
+        // Without the focus (look-1): glspin-check.py knows these too.
+        let row: Vec<u8> = (640..648).map(|x| shadow_alpha(frame, shadow_darkest(false), x, 200)).collect();
+        assert_eq!(row, [64, 64, 64, 61, 53, 40, 23, 0]);
         // The shape: darkest at the core, nothing at the frame's own
         // pixels, fading out by SHADOW.
-        assert_eq!(shadow_alpha(frame, 640, 200), SHADOW_DARKEST as u8);
-        assert_eq!(shadow_alpha(frame, 639, 200), 0, "under the frame: none");
-        assert_eq!(shadow_alpha(frame, 640 + crate::desktop::SHADOW as i32 - 1, 200), 0);
-        assert!(shadow_alpha(frame, 644, 200) < shadow_alpha(frame, 643, 200));
+        assert_eq!(shadow_alpha(frame, 96, 640, 200), SHADOW_DARKEST as u8);
+        assert_eq!(shadow_alpha(frame, 96, 639, 200), 0, "under the frame: none");
+        assert_eq!(shadow_alpha(frame, 96, 640 + crate::desktop::SHADOW as i32 - 1, 200), 0);
+        assert!(shadow_alpha(frame, 96, 644, 200) < shadow_alpha(frame, 96, 643, 200));
     }
 }

@@ -86,7 +86,7 @@ use abi::rights::{READ, TRANSFER};
 use abi::FramebufferInfo;
 use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
-use gui::animation::{self, Animations, Kind};
+use gui::animation::{self, Animations, Faded, Kind};
 use gui::desktop::{Damage, Desktop, Id, Part, Power, PowerEvent, Response, BORDER, LEFT, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::frames::{self, Outcome};
 use gui::gesture::{self, Gestures, Pointing};
@@ -149,6 +149,21 @@ struct KeyTimes {
     /// How long each measured key took, in ns.
     took: [u64; abi::display::KEYS_MAX as usize],
     done: usize,
+    /// Keys a program's window was told (gui-fast-1): an editor typed
+    /// into or scrolled. Each from its arrival here to the end of the
+    /// composition that holds the next damage of the window it went to
+    /// - what the program drew for it - said every `wanted` keys, until
+    /// the next `display keys`. The keys of one window at a time: one
+    /// that goes to another starts the wait again.
+    window: Id,
+    window_arrived: [u64; KEYS_WAITING],
+    window_waiting: usize,
+    /// That window's damage came in this batch, after keys went to it.
+    window_drew: bool,
+    window_took: [u64; abi::display::KEYS_MAX as usize],
+    window_done: usize,
+    /// How many keys to a window make one line; 0 when none is timed.
+    window_wanted: usize,
 }
 
 /// Keys waiting for their echo at once, at most: more are not timed.
@@ -156,12 +171,27 @@ const KEYS_WAITING: usize = 64;
 
 impl KeyTimes {
     const fn new() -> KeyTimes {
-        KeyTimes { wanted: 0, arrived: [0; KEYS_WAITING], waiting: 0, echoed: 0, took: [0; abi::display::KEYS_MAX as usize], done: 0 }
+        KeyTimes {
+            wanted: 0,
+            arrived: [0; KEYS_WAITING],
+            waiting: 0,
+            echoed: 0,
+            took: [0; abi::display::KEYS_MAX as usize],
+            done: 0,
+            window: 0,
+            window_arrived: [0; KEYS_WAITING],
+            window_waiting: 0,
+            window_drew: false,
+            window_took: [0; abi::display::KEYS_MAX as usize],
+            window_done: 0,
+            window_wanted: 0,
+        }
     }
 
     fn start(&mut self, count: u32) {
         *self = KeyTimes::new();
         self.wanted = (count as usize).min(self.took.len());
+        self.window_wanted = self.wanted;
         println!("[display] key to screen: timing the next {} keys", self.wanted);
     }
 
@@ -179,6 +209,31 @@ impl KeyTimes {
         }
     }
 
+    /// A key pressed (or repeated) went to window `id`, not the
+    /// terminal's.
+    fn window_key(&mut self, id: Id) {
+        if self.window_wanted == 0 || id == 0 {
+            return;
+        }
+        if self.window != id {
+            self.window = id;
+            self.window_waiting = 0;
+            self.window_drew = false;
+        }
+        if self.window_waiting < KEYS_WAITING {
+            self.window_arrived[self.window_waiting] = taaj::monotonic_ns();
+            self.window_waiting += 1;
+        }
+    }
+
+    /// Window `id` sent damage: what it drew for the keys it was told,
+    /// if they wait.
+    fn window_damage(&mut self, id: Id) {
+        if self.window_waiting > 0 && id == self.window {
+            self.window_drew = true;
+        }
+    }
+
     /// The terminal wrote `count` characters, its next damage draws.
     fn wrote(&mut self, count: u32) {
         if self.waiting > 0 {
@@ -189,6 +244,7 @@ impl KeyTimes {
     /// A batch's composition has just ended. If it held the terminal's
     /// damage (`drawn`), what the terminal said it wrote is on the screen.
     fn shown(&mut self, drawn: bool) {
+        self.window_shown();
         if !drawn {
             return;
         }
@@ -215,6 +271,140 @@ impl KeyTimes {
                 took[took.len() - 1] / 1000
             );
             self.wanted = 0;
+        }
+    }
+}
+
+impl KeyTimes {
+    /// A batch's composition has just ended: the keys whose window's
+    /// damage it held are on the screen.
+    fn window_shown(&mut self) {
+        if !core::mem::take(&mut self.window_drew) || self.window_wanted == 0 {
+            return;
+        }
+        let now = taaj::monotonic_ns();
+        // Every key waiting counted: one past a line's last starts the
+        // next line.
+        for k in 0..self.window_waiting {
+            self.window_took[self.window_done] = now.saturating_sub(self.window_arrived[k]);
+            self.window_done += 1;
+            if self.window_done == self.window_wanted {
+                let took = &mut self.window_took[..self.window_done];
+                took.sort_unstable();
+                println!(
+                    "[display] key to a window's frame: {} keys to window {}, median {} us, worst {} us",
+                    took.len(),
+                    self.window,
+                    took[took.len() / 2] / 1000,
+                    took[took.len() - 1] / 1000
+                );
+                self.window_done = 0;
+            }
+        }
+        self.window_waiting = 0;
+    }
+}
+
+/// The frames watched (gui-fast-1, `display bench frames`, said again
+/// to end): every batch that drew the screen while it was on, timed from
+/// its damage taken to the screen flushed - what a frame costs the
+/// display, a scrolling terminal's or a dragged window's, as the main
+/// loop draws it - and how many took longer than a 60 Hz screen's frame
+/// (16.7 ms), the frames a user sees dropped. Meanwhile each window that
+/// opens is timed to its program's first frame on the screen: from its
+/// window's opening, and from the menu's start of it if the menu
+/// started it.
+#[derive(Default)]
+struct Watch {
+    on: bool,
+    started: u64,
+    /// Each drawn batch's cost, in ns, and the pixels it composed.
+    costs: Vec<u64>,
+    pixels: u64,
+    /// The menu's last start: when, and the program's name.
+    launched: Option<(u64, String)>,
+    /// Windows opened and not yet drawn by their program: the window,
+    /// when it opened, and when the menu started it.
+    opening: Vec<(Id, u64, Option<(u64, String)>)>,
+    /// Those whose program's first damage came in this batch.
+    first: Vec<(Id, u64, Option<(u64, String)>)>,
+}
+
+/// A 60 Hz screen's frame, in ns.
+const FRAME_60HZ: u64 = 16_666_667;
+
+impl Watch {
+    /// `display bench frames`: on, or off and what was seen said.
+    fn toggle(&mut self) {
+        if !self.on {
+            *self = Watch { on: true, started: taaj::monotonic_ns(), ..Watch::default() };
+            println!("[display] frames: watching");
+            return;
+        }
+        self.on = false;
+        let elapsed = taaj::monotonic_ns().saturating_sub(self.started).max(1);
+        let count = self.costs.len();
+        let over = self.costs.iter().filter(|&&cost| cost > FRAME_60HZ).count();
+        self.costs.sort_unstable();
+        let at = |p: usize| self.costs.get((count.saturating_sub(1) * p) / 100).copied().unwrap_or(0) / 1000;
+        println!(
+            "[display] frames: {count} drawn in {} ms ({} a second), each: median {} us, p99 {} us, worst {} us, {} pixels composed on average; {over} longer than a 60 Hz frame",
+            elapsed / 1_000_000,
+            count as u64 * 1_000_000_000 / elapsed,
+            at(50),
+            at(99),
+            at(100),
+            self.pixels / (count as u64).max(1),
+        );
+        self.opening.clear();
+        self.launched = None;
+    }
+
+    /// A drawn batch: what it cost, what it composed.
+    fn frame(&mut self, cost: u64, pixels: u64) {
+        if self.on && self.costs.len() < 100_000 {
+            self.costs.push(cost);
+            self.pixels += pixels;
+        }
+    }
+
+    /// The menu started `name`.
+    fn launch(&mut self, name: &str) {
+        if self.on {
+            self.launched = Some((taaj::monotonic_ns(), String::from(name)));
+        }
+    }
+
+    /// Window `id` opened.
+    fn opened(&mut self, id: Id) {
+        if self.on && self.opening.len() < 16 {
+            self.opening.push((id, taaj::monotonic_ns(), self.launched.take()));
+        }
+    }
+
+    /// Window `id`'s program sent damage.
+    fn damage(&mut self, id: Id) {
+        if let Some(at) = self.opening.iter().position(|o| o.0 == id) {
+            self.first.push(self.opening.swap_remove(at));
+        }
+    }
+
+    /// A batch's composition has just ended: the first frames it held
+    /// are on the screen.
+    fn shown(&mut self) {
+        if self.first.is_empty() {
+            return;
+        }
+        let now = taaj::monotonic_ns();
+        for (id, opened, launched) in self.first.drain(..) {
+            match launched {
+                Some((at, name)) => println!(
+                    "[display] frames: window {id}'s first frame on the screen {} us after it opened, {} us after the menu started {name}",
+                    now.saturating_sub(opened) / 1000,
+                    now.saturating_sub(at) / 1000
+                ),
+                None => println!("[display] frames: window {id}'s first frame on the screen {} us after it opened", now.saturating_sub(opened) / 1000),
+            }
         }
     }
 }
@@ -931,9 +1121,62 @@ struct Backdrop {
     /// The desk's width: the wallpaper covers it, band to foot.
     width: u32,
     /// The desktop's picture (K231), if a program gave one. High
-    /// contrast wins over it: the plain black desk stays.
+    /// contrast wins over it: the plain black desk stays. Changed only
+    /// through `set_wall`, which lets the desk's pixels go.
     wall: Option<Wall>,
+    /// The desk as drawn (gui-fast-1): the wallpaper - the picture, or
+    /// the generated one, or both - made once in pixels for the rows
+    /// from the band's end down, and copied from then on. Before, every
+    /// composition worked out each desk pixel again (`Wallpaper::rgb`, a
+    /// few multiplications a channel, or the picture's placement a
+    /// pixel at a time): ~5 ns a pixel, 10 of a whole 1920x1080 frame's
+    /// 14 ms. A copy is ~0.15 ns. Made again when the picture, the
+    /// theme or the desk's size changes (the size it was made for kept
+    /// with it); none if its memory cannot be had - then drawn as before.
+    /// Let go while memory runs low (`let_desk_go`, batch2-gui-fix-1).
+    desk: Option<(u32, u32, u32, Pixels)>,
+    /// The kernel's memory-pressure signal (K86), if it could be had:
+    /// waited on while the desk's pixels are kept, which are a cache -
+    /// 3.9 MiB at 1280x800, 7.9 at 1920x1080 - let go when it is ready
+    /// (batch2-gui-fix-1). Kept for good, they were in every
+    /// hibernation's snapshot and beside it, and on hibernate64-uefi-
+    /// test's 254 MiB machine that was past the margin about half the
+    /// time (stack-batch-2).
+    pressure: Option<Handle>,
+    /// The panel frosted (look-1, docs/design/look.md §4): the opacity
+    /// of the band's colour over the blurred wallpaper, or None - solid
+    /// (transparency off, high contrast, a format not of bytes).
+    glass: Option<u8>,
+    /// The frosted band as drawn, its rows above the line: the desk's
+    /// first rows - the wallpaper just below the panel, moved up -
+    /// blurred once, the band's colour laid over at `glass`; with the
+    /// band's colours and the opacity it was made for. Copied each frame
+    /// as the solid band was filled (1920 x 40 x 4 B = 300 KiB). Made
+    /// with the desk's pixels and let go with them (memory pressure):
+    /// until they are made again the band is drawn solid. None inside:
+    /// tried for these and the memory was not there - not tried again
+    /// at every frame, only when the desk or the colours change.
+    frost: Option<((u32, u32, u8), Option<Pixels>)>,
+    /// Whether the band was last drawn whole frosted (look-1): when the
+    /// glass comes or goes - made, let go under memory pressure, turned
+    /// off - the composition takes the whole band (`band_turned`), not
+    /// only what is damaged, or the panel would show solid patches in
+    /// glass, or glass in a solid band.
+    drawn_frosted: bool,
+    /// When memory was last seen low after the desk's pixels were let
+    /// go, in ns since the boot (0: never let go): not made again for
+    /// DESK_REST_NS after, so a machine near its low line does not make
+    /// and let go 4 MiB over and over.
+    low_at: u64,
 }
+
+/// How long memory must not be seen low before the desk's pixels are
+/// made again after they were let go (batch2-gui-fix-1): the desk is
+/// worked out a pixel at a time meanwhile, as before gui-fast-1 - the
+/// same pixels, so nothing on the screen changes either way. At most
+/// one 4 MiB make in this time, however near its low line a machine
+/// stays.
+const DESK_REST_NS: u64 = 30_000_000_000;
 
 /// The hold's name for the wallpaper (K204): not "window.", so that
 /// `restore_windows` never takes it for a window.
@@ -985,11 +1228,161 @@ impl Backdrop {
     fn make_wallpaper(&mut self) {
         let shade = if self.light { look::Shade::Light } else { look::Shade::Dark };
         self.wallpaper = look::Wallpaper::new(self.width, self.height, shade);
+        self.desk = None;
+        self.frost = None;
+    }
+
+    /// The desktop's picture now (None: the generated wallpaper); the
+    /// desk's pixels made again from it.
+    fn set_wall(&mut self, wall: Option<Wall>) {
+        self.wall = wall;
+        self.desk = None;
+        self.frost = None;
+    }
+
+    /// The pressure signal to wait on: only while the desk's pixels are
+    /// kept - it stays ready while memory is low, and with nothing left
+    /// to give back a wait on it would never sleep.
+    fn pressure_wait(&self) -> Option<Handle> {
+        self.pressure.filter(|_| self.desk.is_some())
+    }
+
+    /// Memory runs low (the pressure signal, batch2-gui-fix-1): the
+    /// desk's pixels given back to the machine, and not made again for
+    /// DESK_REST_NS - nor while memory stays low.
+    fn let_desk_go(&mut self) {
+        self.low_at = taaj::monotonic_ns().max(1);
+        // The frosted band too (look-1): drawn solid meanwhile.
+        self.frost = None;
+        if let Some((width, _, _, pixels)) = self.desk.take() {
+            let kib = u64::from(width) * u64::from(pixels.height) * 4 >> 10;
+            drop(pixels);
+            println!("[display] memory runs low: the desk's pixels ({kib} KiB) given back, drawn a pixel at a time until there is room again");
+        }
+    }
+
+    /// After the desk's pixels were let go: whether memory is low now,
+    /// a look without waiting - and if so, the rest starts again from
+    /// now. Looked at as the display wakes for anything, and before the
+    /// pixels are made, so they are made only after memory has not been
+    /// seen low for DESK_REST_NS (not while a hibernation writes its
+    /// image, which keeps it low).
+    fn note_pressure(&mut self) -> bool {
+        let low = self.pressure.is_some_and(|pressure| matches!(taaj::poll(&[pressure]), Ok(Some(_))));
+        if low {
+            self.low_at = taaj::monotonic_ns().max(1);
+        }
+        low
+    }
+
+    /// Whether the desk's pixels may be made now: memory not low, and
+    /// not seen low within DESK_REST_NS.
+    fn room_for_desk(&mut self) -> bool {
+        !self.note_pressure() && (self.low_at == 0 || taaj::monotonic_ns().saturating_sub(self.low_at) >= DESK_REST_NS)
     }
 
     /// Draws the part of the desktop inside `area` (screen coordinates)
-    /// on `region`, whose (0, 0) is `area`'s corner.
-    fn draw(&self, region: &mut Surface, area: Rect) {
+    /// on `region`, whose (0, 0) is `area`'s corner: the band and the
+    /// plain desk of high contrast filled, the wallpaper copied from the
+    /// desk's pixels (`desk`), made first if they are not.
+    fn draw(&mut self, region: &mut Surface, area: Rect) {
+        let rows = self.height.saturating_sub(self.band_end);
+        if self.contrast || rows == 0 || self.width == 0 {
+            return self.paint(region, area);
+        }
+        self.prepare();
+        let Some((_, _, _, pixels)) = &self.desk else {
+            return self.paint(region, area);
+        };
+        // The band's rows filled - or copied, frosted (look-1); below
+        // them, the desk's rows copied.
+        let band_rows = (self.band_end as i32 - area.y).clamp(0, area.height as i32) as u32;
+        if band_rows > 0 {
+            match self.frost.as_ref().and_then(|(_, frost)| frost.as_ref()).filter(|_| self.glass.is_some()) {
+                Some(frost) => region.copy(&frost.image(), Rect::new(area.x, area.y, area.width, band_rows), 0, 0),
+                None => self.paint(region, Rect::new(area.x, area.y, area.width, band_rows)),
+            }
+        }
+        if band_rows < area.height {
+            let top = area.y + band_rows as i32;
+            let from = Rect::new(area.x, top - self.band_end as i32, area.width, area.height - band_rows);
+            region.copy(&pixels.image(), from, 0, band_rows as i32);
+        }
+    }
+
+    /// Whether the band is drawn frosted now (after `prepare`).
+    fn frosted(&self) -> bool {
+        !self.contrast && self.glass.is_some() && self.desk.is_some() && self.frost.as_ref().is_some_and(|(_, frost)| frost.is_some())
+    }
+
+    /// Before a composition of `area` (look-1): the desk's pixels and
+    /// the glass made if they may be, and `area` grown to the whole band
+    /// if it reaches into the band and the band's glass came or went
+    /// since the band was last drawn whole.
+    fn band_turned(&mut self, area: Rect) -> Rect {
+        if !self.contrast && self.height > self.band_end && self.width > 0 {
+            self.prepare();
+        }
+        let frosted = self.frosted();
+        if area.y >= self.band_end as i32 || frosted == self.drawn_frosted {
+            return area;
+        }
+        self.drawn_frosted = frosted;
+        area.union(&Rect::new(0, 0, self.width, self.band_end))
+    }
+
+    /// The desk's pixels made if they are not (and there is room), and
+    /// the band's glass for them; the glass let go when it is off.
+    fn prepare(&mut self) {
+        let rows = self.height.saturating_sub(self.band_end);
+        let size = (self.width, self.height, self.band_end);
+        if self.desk.as_ref().is_none_or(|(w, h, b, _)| (*w, *h, *b) != size) {
+            self.desk = None;
+            let made = if self.room_for_desk() { Pixels::new(self.width, rows) } else { None };
+            if let Some(mut pixels) = made {
+                self.paint(&mut pixels.surface(), Rect::new(0, self.band_end as i32, self.width, rows));
+                self.desk = Some((size.0, size.1, size.2, pixels));
+            }
+            self.frost = None;
+        }
+        if self.glass.is_none() {
+            self.frost = None;
+        } else if self.desk.is_some() && self.glass.is_some_and(|glass| self.frost.as_ref().is_none_or(|(made, _)| *made != (self.band, self.band_line, glass))) {
+            self.make_frost();
+        }
+    }
+
+    /// The frosted band made (look-1): the desk's first rows copied,
+    /// blurred, the band's colour laid over at `glass`, then the line
+    /// along its foot. Solid if the memory is not there (and not tried
+    /// again for these colours and this desk).
+    fn make_frost(&mut self) {
+        self.frost = None;
+        let (Some(glass), Some((_, _, _, desk))) = (self.glass, self.desk.as_ref()) else { return };
+        let made = (self.band, self.band_line, glass);
+        self.frost = Some((made, None));
+        let above = self.band_end.saturating_sub(1);
+        if above == 0 || self.band_end > self.height {
+            return;
+        }
+        let Some(mut pixels) = Pixels::new(self.width, self.band_end) else { return };
+        let frosted = {
+            let mut surface = pixels.surface();
+            surface.copy(&desk.image(), Rect::new(0, 0, self.width, above.min(desk.height)), 0, 0);
+            // Made once: its buffers given back at once.
+            let frosted = gui::blur::frost(&mut surface, Rect::new(0, 0, self.width, above), self.band, glass, &self.format, &mut gui::blur::Pool::default());
+            surface.fill(Rect::new(0, above as i32, self.width, 1), self.band_line);
+            frosted
+        };
+        if frosted {
+            println!("[display] the panel frosted: {}x{}, its colour at {glass} of 255 over the blurred wallpaper", self.width, above);
+            self.frost = Some((made, Some(pixels)));
+        }
+    }
+
+    /// `draw` working out every pixel: the desk's pixels are made by it,
+    /// and it draws the band and high contrast's plain desk.
+    fn paint(&self, region: &mut Surface, area: Rect) {
         // The wallpaper from the band's end down - the user's picture, or
         // the generated one; the band, and the plain black desk in high
         // contrast, as ever.
@@ -1232,8 +1625,10 @@ const _: () = assert!(WM_HELD >= 3 * WINDOWS_MAX + 2 + 8);
 /// subpixel text's (m8-small-1, `desktop.text`), two more: 24. The
 /// system's text's face (ui-polish-1, `desktop.chrome-font`): 26.
 /// `desktop.*` (desktop-basics-1: the icons' order, the kept
-/// wallpaper): 28.
-const FIXED: usize = 6 + 2 * 9 + 1 + 1 + 1 + 1;
+/// wallpaper): 28. The memory-pressure signal while the desk's pixels
+/// are kept (batch2-gui-fix-1): 29. The accent colour's (look-1,
+/// `desktop.accent`), two more: 31.
+const FIXED: usize = 6 + 2 * 10 + 1 + 1 + 1 + 1 + 1;
 /// Each user's session's waits (K279, chooser-session-2): its door, its
 /// hold (closed: the session ended) and its chooser's requests (closed:
 /// its chooser ended, review point 3).
@@ -1508,7 +1903,45 @@ struct Server {
     screen: Screen,
     back: Pixels,
     backdrop: Backdrop,
+    /// The theme without the accent (look-1): what the system's own
+    /// screens (`compose_trusted`) are drawn in, so that the lock and the
+    /// log-in never follow a user's choice.
     theme: Theme,
+    /// The theme with the accent colour (look-1): everything else - the
+    /// frames, the panel, the menus (the notices keep `theme`).
+    accented: Theme,
+    /// The accent colour, 0xRRGGBB (`gui::accent`; the amber until told).
+    accent: u32,
+    /// Transparency (look-1, `gui::blur`): the panel and the start menu
+    /// frosted, windows' own opacity shown. On until settingsd or the
+    /// user says otherwise; high contrast turns it off whatever it is.
+    transparency: bool,
+    /// The frosted glass's opacities, the panel's and the menu's: the
+    /// least that keeps their texts AA over anything (`least_opacity`),
+    /// worked out when the theme changes (`band_colours`).
+    glass: (u8, u8),
+    /// Transparency in settingsd (`desktop.transparency`), as the accent.
+    transparency_setting: Option<taaj::settings::Watched>,
+    /// The corners' radius and the shadows' strength (look-1's packs,
+    /// `look::SHAPE_SETTING`): FRAME_RADIUS and 2 until told.
+    shape: (u8, u8),
+    /// The shape in settingsd, as the accent.
+    shape_setting: Option<taaj::settings::Watched>,
+    /// The frame a window had before the window manager's last
+    /// `Decision::Place` (look-1): the start of a morph, if a resize
+    /// follows that makes it fill a part of the screen or leave one.
+    /// Kept for the next decision only (`decided`).
+    placed_from: Option<(Id, Rect)>,
+    /// The blur's buffers while the start menu is open and frosted
+    /// (look-1, `gui::blur::Pool`): let go when it closes and when
+    /// memory runs low.
+    blur_pool: gui::blur::Pool,
+    /// What `fading` keeps for the menu and for the newest notification
+    /// (look-1): while a fade runs, empty otherwise.
+    fade_kept: [FadeKept; 2],
+    /// The shadows' pieces, one set for each darkness drawn (look-1:
+    /// `gui::shadow`, a few hundred bytes).
+    shadow_tiles: gui::shadow::Tiles,
     desktop: Desktop,
     clients: [Option<Client>; WINDOWS_MAX],
     /// The menus and tool tip open (K233, k233-popup-1): clients, not in
@@ -1600,6 +2033,10 @@ struct Server {
     /// display shows the theme it has (the session kept across a
     /// restart, or dark), so a boot may show dark for a moment.
     theme_setting: Option<taaj::settings::Watched>,
+    /// The accent colour in settingsd (`desktop.accent`, look-1), the
+    /// same way: read and watched, never waited for; amber until it
+    /// answers. Settings' Appearance page writes it there.
+    accent_setting: Option<taaj::settings::Watched>,
     /// Sticky, slow, bounce and mouse keys in settingsd (K127,
     /// k127-settings-1: `desktop.access`, `input::access_kept`), the same
     /// way: read and watched, written whenever the user turns one on or
@@ -1625,6 +2062,8 @@ struct Server {
     /// The GPU's blits this frame's plans asked for (`gpu_plan`).
     planned: core::cell::Cell<usize>,
     key_times: KeyTimes,
+    /// `display bench frames` (gui-fast-1).
+    watch: Watch,
     /// The modifier keys held now, from the drivers' KEY messages (K42).
     modifiers: u8,
     /// A window is being moved or resized by keys (K127, the window
@@ -1730,6 +2169,10 @@ struct Server {
     /// (a press, a release) sends it first, so the program sees the moves
     /// and the buttons in the order they came.
     hover: Option<(Id, i32, i32)>,
+    /// When the last OPEN_PATH_BURST windows' OpenPaths were asked of
+    /// the shell (files-launch-1), the oldest first: another only once
+    /// the oldest is a second old.
+    open_paths: [u64; OPEN_PATH_BURST],
     /// The panel menu's search (K233): what was typed while it is open,
     /// and the row chosen. Cleared when the menu opens - not when it
     /// closes, because the window manager closes it before it says which
@@ -1893,6 +2336,10 @@ fn program_name(id: u32) -> String {
 
 /// The next program door's number, `[next u32 LE]` (k125-lock-1).
 const PROGRAM_NUMBERS: &str = "program-numbers";
+/// The most windows' OpenPaths asked of the shell in any second
+/// (files-launch-1): a user opening files one after another asks fewer;
+/// a program asking in a loop is held to four programs a second.
+const OPEN_PATH_BURST: usize = 4;
 /// The lock (k125-lock-1): `Trusted::kept`, so that a display started
 /// again - after a crash, or one a program caused - comes back locked.
 const LOCK_KEPT: &str = "lock";
@@ -2540,8 +2987,15 @@ impl Server {
         } else {
             core::mem::take(&mut self.key_window[index])
         };
-        if let Some(client) = self.client(to) {
-            client.send_key(Event::KeyCode { code, down, modifiers: self.modifiers });
+        let sent = match self.client(to) {
+            Some(client) => {
+                client.send_key(Event::KeyCode { code, down, modifiers: self.modifiers });
+                true
+            }
+            None => false,
+        };
+        if sent && down && Some(to) != self.terminal {
+            self.key_times.window_key(to);
         }
         let Some(bytes) = bytes else { return };
         // To the window with the focus - the terminal's too (K115),
@@ -2598,11 +3052,18 @@ impl Server {
             // Its keys: a key's one byte (an arrow's three are not one).
             if let (true, Some(&[byte])) = (down, bytes) {
                 // L on the system's screen may lock: kept first, as every
-                // lock is (power-watch-1).
+                // lock is (power-watch-1). And the Enter that sets a
+                // passphrase being chosen: locked with it, kept before
+                // it is set (gaps-1, `Trusted::key_kept`).
                 let outcome = if self.trusted.screen() == TrustedScreen::Menu && matches!(byte, b'l' | b'L') {
                     self.lock_kept_first(|t| t.key(byte, now_ms()))
                 } else {
-                    self.trusted.key(byte, now_ms())
+                    let hold = &self.hold;
+                    self.trusted.key_kept(byte, now_ms(), &mut |_, bytes| {
+                        if let Some(hold) = hold {
+                            hold.keep(LOCK_KEPT, bytes, &[]);
+                        }
+                    })
                 };
                 self.trusted_said(outcome);
             }
@@ -3080,6 +3541,13 @@ impl Server {
             self.notices.remove(0);
         }
         self.notices.push((String::from(text), taaj::ticks() + NOTICE_TICKS));
+        // The newest fading in (look-1). Its damage is all the
+        // notices' room, not its own slot: if an older one ends during
+        // the fade, the newest moves up, and is drawn there each frame.
+        if self.animating() {
+            let area = self.notice_area();
+            self.animations.start_fade(Faded::Notices, area, taaj::monotonic_ns());
+        }
         println!("[display] notification: {text}");
         self.say(&format!("Notification: {text}"));
         let area = self.notice_area();
@@ -3276,8 +3744,22 @@ impl Server {
             Kind::Open => (frame, frame),
             Kind::Minimise => (frame, button),
             Kind::Restore => (button, frame),
+            // `morph` gives both ends.
+            Kind::Morph => (frame, frame),
         };
         if let Some(old) = self.animations.start(id, kind, taaj::monotonic_ns(), from, to) {
+            self.damage.add(old);
+        }
+    }
+
+    /// Window `id` maximised, snapped or put back (look-1): an outline
+    /// from `from` to `to`, if windows are animated. Its place is
+    /// already the new one; its size comes when its program answers.
+    fn morph(&mut self, id: Id, from: Rect, to: Rect) {
+        if !self.animating() || from == to {
+            return;
+        }
+        if let Some(old) = self.animations.start(id, Kind::Morph, taaj::monotonic_ns(), from, to) {
             self.damage.add(old);
         }
     }
@@ -3300,6 +3782,11 @@ impl Server {
             self.stop_animations();
         }
         println!("[display] reduce motion {}", if on { "on: no animations" } else { "off" });
+        // Every window told (widgets-1): a program's own motion - a busy
+        // progress bar - stands still too.
+        for client in self.clients.iter().flatten() {
+            client.send(Event::ReduceMotion(on));
+        }
         if keep {
             if let Some(watched) = self.reduce_setting.as_mut() {
                 // The user's choice wins over a read still on its way,
@@ -3847,6 +4334,21 @@ impl Server {
                 println!("[display] the theme: settingsd asked again ({} watched, read back)", gui::theme::SETTING);
             }
         }
+        if let Some(watched) = self.accent_setting.as_mut() {
+            if watched.retry(now) {
+                println!("[display] the accent: settingsd asked again ({} watched, read back)", gui::accent::SETTING);
+            }
+        }
+        if let Some(watched) = self.transparency_setting.as_mut() {
+            if watched.retry(now) {
+                println!("[display] transparency: settingsd asked again ({} watched, read back)", gui::blur::SETTING);
+            }
+        }
+        if let Some(watched) = self.shape_setting.as_mut() {
+            if watched.retry(now) {
+                println!("[display] the shape: settingsd asked again ({} watched, read back)", look::SHAPE_SETTING);
+            }
+        }
         if let Some(watched) = self.limit_setting.as_mut() {
             watched.retry(now);
         }
@@ -3988,6 +4490,7 @@ impl Server {
         self.light = on;
         self.keep_session();
         self.theme = Theme::chosen(self.format, self.contrast, on);
+        self.accented = Theme::chosen_accented(self.format, self.contrast, on, self.accent);
         self.backdrop.light = on;
         self.backdrop.make_wallpaper();
         self.band_colours();
@@ -4007,6 +4510,7 @@ impl Server {
         self.keep_session();
         let format = self.format;
         self.theme = Theme::chosen(format, on, self.light);
+        self.accented = Theme::chosen_accented(format, on, self.light, self.accent);
         self.backdrop.navy = if on { format.pixel(0, 0, 0) } else { format.pixel(0x10, 0x18, 0x30) };
         self.backdrop.contrast = on;
         self.band_colours();
@@ -4024,6 +4528,212 @@ impl Server {
         println!("[display] high contrast told to {told} windows");
         let screen = self.desktop.screen();
         self.damage.add(screen);
+    }
+
+    /// The accent colour (look-1, `gui::accent`): the frames, the panel
+    /// and the menus drawn in it - not the system's own screens, which
+    /// keep `theme` - and every window's program told, as for the light
+    /// theme. High contrast, when on, still wins (`chosen_accented`).
+    /// Kept in settingsd when a window or the shell asked (`keep`), not
+    /// when settingsd said it - as `set_light`, before the early return.
+    fn set_accent(&mut self, rgb: u32, keep: bool) {
+        let rgb = rgb & 0x00FF_FFFF;
+        let value = gui::accent::value(rgb);
+        let value = core::str::from_utf8(&value).unwrap_or("?");
+        if keep {
+            if let Some(watched) = self.accent_setting.as_mut() {
+                watched.forget_read();
+                if !watched.set(&format!("{}={value}", gui::accent::SETTING)) {
+                    println!("[display] the accent: settingsd did not take it - not kept");
+                }
+            }
+        }
+        if self.accent == rgb {
+            return;
+        }
+        self.accent = rgb;
+        self.accented = Theme::chosen_accented(self.format, self.contrast, self.light, rgb);
+        let mut told = 0;
+        for client in self.clients.iter().flatten() {
+            client.send(Event::Accent(rgb));
+            told += 1;
+        }
+        println!("[display] accent {value} ({}), told to {told} windows", gui::accent::name(rgb).unwrap_or("custom"));
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
+    /// Asks settingsd for the accent as kept (look-1), and to be told
+    /// when it changes - as `ask_theme`.
+    fn ask_accent(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] the accent: no settings to keep it in");
+            return;
+        };
+        let name = gui::accent::SETTING;
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            println!("[display] the accent: asked settingsd ({name})");
+        }
+        self.accent_setting = Some(watched);
+    }
+
+    /// Something from settingsd for the accent: kept, changed (Settings'
+    /// Appearance page writes it), none kept (amber stays), or refused as
+    /// untrusted text - the accent left as it is, and said.
+    fn accent_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.accent_setting.as_mut() else { return };
+        let read = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some((gui::accent::read(&text), text)),
+            taaj::settings::Event::Value(None) => None,
+            taaj::settings::Event::Changed(text) => gui::accent::changed(&text).map(|read| (read, text)),
+            taaj::settings::Event::Gone => {
+                println!("[display] the accent: settingsd went - looking again");
+                None
+            }
+            taaj::settings::Event::Nothing => None,
+        };
+        match read {
+            Some((Ok(rgb), _)) => self.set_accent(rgb, false),
+            Some((Err(why), text)) => println!("[display] the accent: {text:?} refused ({why:?}): kept as it is"),
+            None => {}
+        }
+    }
+
+    /// Transparency on or off (look-1, `gui::blur`): the panel's and the
+    /// start menu's glass, and windows' own opacity, everywhere drawn
+    /// (`compose_with`, `present_sharp`, `gpu_opacity` - `solid`). Kept
+    /// when the user asked (`keep`), as the accent.
+    fn set_transparency(&mut self, on: bool, keep: bool) {
+        if keep {
+            if let Some(watched) = self.transparency_setting.as_mut() {
+                watched.forget_read();
+                if !watched.set(&format!("{}={}", gui::blur::SETTING, if on { "on" } else { "off" })) {
+                    println!("[display] transparency: settingsd did not take it - not kept");
+                }
+            }
+        }
+        if self.transparency == on {
+            return;
+        }
+        self.transparency = on;
+        self.band_colours();
+        println!("[display] transparency {}{}", if on { "on" } else { "off" }, if on && self.contrast { " (high contrast keeps it off)" } else { "" });
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
+    /// Asks settingsd for transparency as kept, and to be told when it
+    /// changes - as `ask_accent`.
+    fn ask_transparency(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] transparency: no settings to keep it in");
+            return;
+        };
+        let name = gui::blur::SETTING;
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            println!("[display] transparency: asked settingsd ({name})");
+        }
+        self.transparency_setting = Some(watched);
+    }
+
+    /// Something from settingsd for transparency: kept, changed (Settings'
+    /// Appearance page asks the display, which writes it), none kept (on
+    /// stays), or refused - left as it is, and said.
+    fn transparency_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.transparency_setting.as_mut() else { return };
+        let read = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some((gui::blur::read(&text), text)),
+            taaj::settings::Event::Changed(text) => gui::blur::changed(&text).map(|read| (read, text)),
+            taaj::settings::Event::Gone => {
+                println!("[display] transparency: settingsd went - looking again");
+                None
+            }
+            taaj::settings::Event::Value(None) | taaj::settings::Event::Nothing => None,
+        };
+        match read {
+            Some((Ok(on), _)) => self.set_transparency(on, false),
+            Some((Err(why), text)) => println!("[display] transparency: {text:?} refused ({why:?}): kept as it is"),
+            None => {}
+        }
+    }
+
+    /// The corners' radius and the shadows' strength (look-1's packs):
+    /// every window drawn again. Kept when the user asked (`keep`).
+    fn set_shape(&mut self, shape: (u8, u8), keep: bool) {
+        if keep {
+            if let Some(watched) = self.shape_setting.as_mut() {
+                watched.forget_read();
+                if !watched.set(&format!("{}={}", look::SHAPE_SETTING, look::shape_value(shape))) {
+                    println!("[display] the shape: settingsd did not take it - not kept");
+                }
+            }
+        }
+        if self.shape == shape {
+            return;
+        }
+        self.shape = shape;
+        println!("[display] the shape: corners {} shadow {}", shape.0, shape.1);
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
+    /// Asks settingsd for the shape as kept - as `ask_accent`.
+    fn ask_shape(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] the shape: no settings to keep it in");
+            return;
+        };
+        let name = look::SHAPE_SETTING;
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            println!("[display] the shape: asked settingsd ({name})");
+        }
+        self.shape_setting = Some(watched);
+    }
+
+    /// Something from settingsd for the shape: kept or changed (a pack
+    /// loaded writes it), or refused - left as it is, and said.
+    fn shape_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.shape_setting.as_mut() else { return };
+        let read = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some((look::read_shape(&text), text)),
+            taaj::settings::Event::Changed(text) => look::changed_shape(&text).map(|read| (read, text)),
+            taaj::settings::Event::Gone => {
+                println!("[display] the shape: settingsd went - looking again");
+                None
+            }
+            taaj::settings::Event::Value(None) | taaj::settings::Event::Nothing => None,
+        };
+        match read {
+            Some((Some(shape), _)) => self.set_shape(shape, false),
+            Some((None, text)) => println!("[display] the shape: {text:?} refused: kept as it is"),
+            None => {}
+        }
+    }
+
+    /// Whether windows are drawn solid whatever their opacity (look-1):
+    /// high contrast, or transparency off.
+    fn solid(&self) -> bool {
+        self.contrast || !self.transparency
+    }
+
+    /// Whether the start menu is frosted (look-1): transparency on, not
+    /// high contrast, a format of bytes - and no window composed by the
+    /// GPU, whose pixels the back buffer has a hole for (the menu is
+    /// then solid, as the design says; the menu's blur is taken from
+    /// the back buffer).
+    ///
+    /// Solid too while the desk's pixels are let go (memory runs low,
+    /// `Backdrop::let_desk_go`): a frosted menu takes ~3 MiB of buffers
+    /// (`blur_pool`), given back then and not taken again until the
+    /// desk is made again.
+    fn menu_frosted(&self) -> bool {
+        !self.solid() && self.format.bytes() && self.backdrop.desk.is_some() && !self.clients.iter().flatten().any(|client| matches!(client.gpu, OnGpu::Yes { .. } | OnGpu::Memory { .. }))
     }
 
     /// `display zoom N` (K127): the desktop round the pointer, N times
@@ -4401,7 +5111,7 @@ impl Server {
             return;
         }
         let now = self.animated_at;
-        let mut over: Vec<Rect> = self.animations.outlines(now).collect();
+        let mut over: Vec<Rect> = self.animations.over(now).collect();
         if self.desktop.menu_open() {
             over.push(self.desktop.menu_area());
         }
@@ -4415,13 +5125,14 @@ impl Server {
             over.push(self.drag_rect(drag.label.len(), self.pointer_at));
         }
         over.extend(self.popup_rects());
-        let Server { screen, clients, desktop, animations, contrast, .. } = self;
+        let solid_all = self.solid();
+        let Server { screen, clients, desktop, animations, .. } = self;
         let windows: Vec<&gui::desktop::Window> = desktop.stack().filter(|w| !w.hidden()).collect();
         let layout = screen.layout;
         let mut pieces = Vec::new();
         for (n, window) in windows.iter().enumerate() {
             let Some(client) = clients.iter().flatten().find(|c| c.id == window.id && c.scale > 1) else { continue };
-            let solid = window.opacity == 255 || *contrast;
+            let solid = window.opacity == 255 || solid_all;
             if !solid || animations.frame(window.id, now).is_some_and(|frame| frame.fade.is_some()) {
                 continue;
             }
@@ -4574,6 +5285,19 @@ impl Server {
         self.backdrop.band = self.theme.band;
         self.backdrop.band_line = self.theme.band_line;
         self.backdrop.band_text = self.theme.band_text;
+        // The glass's opacities (look-1): from the theme's colours as
+        // 0xRRGGBB, whatever the screen's format.
+        let rgb = Theme::chosen(Format::XRGB8888, self.contrast, self.light);
+        self.glass = (gui::blur::least_opacity(rgb.band, &[rgb.band_text, rgb.band_muted]), gui::blur::least_opacity(rgb.menu, &[rgb.menu_text, rgb.menu_muted]));
+        // The band drawn again when its glass changes (at the start too:
+        // the first frame was drawn before this, solid) - the rest of the
+        // band would otherwise stay as it was until something damaged it.
+        let glass = (!self.solid() && self.format.bytes()).then_some(self.glass.0);
+        if self.backdrop.glass != glass {
+            self.backdrop.glass = glass;
+            let band = Rect::new(0, 0, self.desktop.screen().width, self.backdrop.band_end);
+            self.damage.add(band);
+        }
     }
 
     /// None of the desktop's icons chosen any more (a window took the
@@ -4745,6 +5469,7 @@ impl Server {
         // A console program (ui-polish-1): its name after '+', which the
         // shell starts in a new terminal (abi::stream::launched_in_terminal).
         let asked = if in_terminal { format!("+{name}") } else { name.clone() };
+        self.watch.launch(&name);
         match self.terminal.and_then(|id| self.client(id)) {
             Some(terminal) => {
                 terminal.send(Event::Launch(asked.as_bytes()));
@@ -5457,10 +6182,19 @@ impl Server {
         if self.subpixel != gui::subpixel::Subpixel::Grey {
             client.send(Event::Subpixel(self.subpixel));
         }
+        // And the accent colour (look-1), if one is chosen.
+        if self.accent != gui::accent::DEFAULT {
+            client.send(Event::Accent(self.accent));
+        }
+        // And reduce motion (widgets-1), if on.
+        if self.reduce_motion {
+            client.send(Event::ReduceMotion(true));
+        }
         if self.reader {
             client.send(Event::Reader(true));
         }
         self.clients[slot] = Some(client);
+        self.watch.opened(id);
         // The door it came through is its for its whole life
         // (chooser-session-2): which chooser its choices go to.
         self.routes.opened(id, door);
@@ -5669,6 +6403,8 @@ impl Server {
                 if self.terminal == Some(id) {
                     self.terminal_drew = true;
                 }
+                self.key_times.window_damage(id);
+                self.watch.damage(id);
             }
             Some(Request::Wrote(count)) => {
                 if self.terminal == Some(id) {
@@ -5721,6 +6457,27 @@ impl Server {
             Some(Request::Fullscreen(false)) => {
                 if self.fullscreen.is_some_and(|(on, _, _)| on == id) {
                     self.leave_fullscreen("its program asked");
+                }
+            }
+            // A file or folder to open as the desk opens one
+            // (files-launch-1: Files' Open): asked of the terminal's
+            // shell, which starts the program for its kind with that
+            // program's own manifest's rights. Only from a program whose
+            // manifest says `opens`, from the window with the focus - the
+            // user working in it - and not more than OPEN_PATH_BURST in a
+            // second: a program cannot fill the screen with them.
+            Some(Request::OpenPath(path)) => {
+                let now = taaj::ticks();
+                if !self.programs.may_ask_open(id) {
+                    println!("[display] window {id} asked to open {path}: refused - its program's manifest does not say opens");
+                } else if self.desktop.focus() != Some(id) {
+                    println!("[display] window {id} asked to open {path} without the focus: refused");
+                } else if self.open_paths[0] != 0 && now < self.open_paths[0].saturating_add(abi::TICKS_PER_SECOND) {
+                    println!("[display] window {id} asked to open {path}: refused - {OPEN_PATH_BURST} in the last second already");
+                } else if self.ask_shell(path) {
+                    self.open_paths.rotate_left(1);
+                    self.open_paths[OPEN_PATH_BURST - 1] = now.max(1);
+                    println!("[display] window {id} asked to open {path}: asked of the terminal's shell");
                 }
             }
             // An input method's window (K234): one at a time.
@@ -6051,7 +6808,7 @@ impl Server {
         if let Some(drag) = self.drag.as_ref() {
             above.push(self.drag_rect(drag.label.len(), self.pointer_at));
         }
-        above.extend(self.animations.outlines(self.animated_at));
+        above.extend(self.animations.over(self.animated_at));
         above.extend(self.popup_rects());
         if let Some(arrow) = self.screen.arrow_rect() {
             above.push(arrow);
@@ -6066,7 +6823,9 @@ impl Server {
         let pieces = gui::compose::visible(inside, &above)?;
         let theme = &self.theme;
         let colour = |x: i32, y: i32| gui::toolkit::grip_colour(theme, gui::desktop::GRIP as i32, x, y);
-        let shadows: Vec<Rect> = if self.contrast { Vec::new() } else { higher().map(|w| w.frame()).collect() };
+        let focus = self.desktop.focus();
+        let strength = self.shape.1;
+        let shadows: Vec<(Rect, u8)> = if self.contrast { Vec::new() } else { higher().map(|w| (w.frame(), gui::compose::shadow_of(focus == Some(w.id), strength))).filter(|&(_, darkest)| darkest > 0).collect() };
         let over = gui::compose::Over { grip: window.grip().map(|grip| (grip, &colour as &dyn Fn(i32, i32) -> Option<u32>)), shadows: &shadows };
         Some(
             pieces
@@ -6103,7 +6862,7 @@ impl Server {
     /// `compose` draws it (K231): its opacity, a share of it while it
     /// fades in, and solid in high contrast.
     fn gpu_opacity(&self, window: &gui::desktop::Window) -> u8 {
-        if self.contrast {
+        if self.solid() {
             return 255;
         }
         match self.animations.frame(window.id, self.animated_at).and_then(|frame| frame.fade) {
@@ -6531,7 +7290,7 @@ impl Server {
     fn take_wall(&mut self, memory: Handle, width: u32, height: u32, fit: Fit, xrgb: bool, from: &str) {
         if (width, height) == (0, 0) {
             let _ = taaj::close(memory);
-            self.backdrop.wall = None;
+            self.backdrop.set_wall(None);
             if let Some(hold) = &self.hold {
                 hold.forget(WALLPAPER_KEPT);
             }
@@ -6555,7 +7314,7 @@ impl Server {
                 return;
             };
             // The old one unmapped and closed (Wall's drop).
-            self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height, fit, xrgb });
+            self.backdrop.set_wall(Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height, fit, xrgb }));
             // The fit said for `wallpaper`'s only: a window's is always
             // filled, and its line is as it was (gui64-test reads it).
             let fit = if xrgb { format!(" ({})", fit.word()) } else { String::new() };
@@ -6672,7 +7431,7 @@ impl Server {
             println!("[display] the kept wallpaper cannot be used: let go");
             return;
         };
-        self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height, fit, xrgb });
+        self.backdrop.set_wall(Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height, fit, xrgb }));
         println!("[display] wallpaper {width}x{height}, {}, kept across the restart", fit.word());
         let screen = self.desktop.screen();
         self.damage.add(screen);
@@ -6845,6 +7604,8 @@ impl Server {
             client.send(Event::Contrast(self.contrast));
             client.send(Event::Light(self.light));
             client.send(Event::Subpixel(self.subpixel));
+            client.send(Event::Accent(self.accent));
+            client.send(Event::ReduceMotion(self.reduce_motion));
             client.send(Event::Reader(self.reader));
             client.send(Event::Redraw);
             self.clients[slot] = Some(client);
@@ -7247,6 +8008,35 @@ impl Server {
     /// Closes a program's window: its handles, its mapping, its place.
     fn close(&mut self, slot: usize) {
         let Some(client) = self.clients[slot].take() else { return };
+        // Its ghost (look-1), made first - its pixels are let go below:
+        // its frame and content as they were, fading
+        // and shrinking for a moment where it was. Not for a popup (it
+        // closes at once, as menus do), a window not shown, one whose
+        // pixels the GPU holds (`OnGpu::Yes`: no current image here), nor
+        // when windows are not animated; none if the memory is not there.
+        // Only the top window's: a ghost is drawn over every window, so
+        // one closing behind others (a program ending itself) would show
+        // over those in front. Not a full-screen one: its ghost would be
+        // its framed self at its desktop place, never seen so.
+        let top = self.desktop.stack().filter(|window| !window.hidden()).last().map(|window| window.id);
+        let fullscreen = self.fullscreen.is_some_and(|(id, _, _)| id == client.id);
+        if client.placed.is_none() && self.animating() && !matches!(client.gpu, OnGpu::Yes { .. }) && top == Some(client.id) && !fullscreen {
+            if let Some(window) = self.desktop.window(client.id).filter(|window| !window.hidden()).copied() {
+                let frame = window.frame();
+                let focused = self.desktop.focus() == Some(client.id);
+                let Server { animations, accented: theme, chrome, format, .. } = self;
+                let image = client.shown();
+                let made = animations.ghost(frame, taaj::monotonic_ns(), |pixels| {
+                    let Some(mut surface) = Surface::new(pixels, frame.width, frame.height, frame.width as usize) else { return };
+                    // Square: its corners would otherwise be black.
+                    look::draw_frame(&mut surface, &window, focused, 0, theme, chrome, format, -frame.x, -frame.y);
+                    surface.copy(&image, image.bounds(), window.content.x - frame.x, window.content.y - frame.y);
+                });
+                if let Some(number) = made {
+                    println!("[display] window {} closing: ghost {number}, {}x{}", client.id, frame.width, frame.height);
+                }
+            }
+        }
         // Its GPU pixels let go (k229-compose-1): out of the driver's
         // compositor's context.
         if client.gpu != OnGpu::No {
@@ -7345,6 +8135,12 @@ impl Server {
     /// on this server's copy of the desktop: the same `Response` - damage,
     /// focus, a delivery, a close - as when this server decided itself.
     fn decided(&mut self, decision: Decision) {
+        // The frame before a place, for the decision straight after it
+        // only (look-1): the manager's maximise, snap and putting back
+        // send their Resize next. A place with no resize (a move, or a
+        // maximise whose size did not change) leaves nothing behind for
+        // a later key resize to morph from.
+        let placed_from = self.placed_from.take();
         let response = match decision {
             // A new manager: told the screen as it is - its size, every
             // window bottom first, where it is, and the focus.
@@ -7398,6 +8194,10 @@ impl Server {
             // Where a window is, and whether it is put away, kept as it
             // changes (K204) - not at each step of a drag: at its end.
             Decision::Place { id, x, y } => {
+                // Where it was (look-1): a resize that follows may be a
+                // maximise, a snap or a putting back - `Decision::Resize`
+                // morphs from here.
+                self.placed_from = self.desktop.window(id).map(|window| (id, window.frame()));
                 let response = self.desktop.place(id, x, y);
                 self.keep_window(id);
                 // On another monitor, maybe (desktop-k232-1): its scale.
@@ -7455,6 +8255,17 @@ impl Server {
             Decision::TaskList { open } => self.show_task_list(open),
             Decision::Menu { open } => {
                 println!("[display] menu {}", if open { "opened" } else { "closed" });
+                // Fading in (look-1); closed, at once.
+                if open && self.animating() {
+                    let area = self.desktop.menu_area();
+                    self.animations.start_fade(Faded::Menu, area, taaj::monotonic_ns());
+                } else {
+                    self.animations.stop_fade(Faded::Menu);
+                }
+                // Its blur's buffers let go when it closes (look-1).
+                if !open {
+                    self.blur_pool = gui::blur::Pool::default();
+                }
                 // Over the windows: their popups end (k233-popup-1).
                 if open {
                     let ended = self.popups.end_all(gui::popup::PARENT);
@@ -7529,6 +8340,18 @@ impl Server {
             // Its program is asked to draw at that size (K40); the window
             // takes it when the program answers (`resized`).
             Decision::Resize { id, width, height } => {
+                // Maximised, snapped or put back (look-1): the manager
+                // placed it, then asks this size - an outline from the
+                // frame before the place to the one this size makes, if
+                // either fills a part of the screen (a key resize or a
+                // place of a new window does not).
+                let before = placed_from.filter(|&(placed, _)| placed == id).map(|(_, frame)| frame);
+                if let (Some(from), Some(at)) = (before, self.desktop.window(id).map(|window| window.frame())) {
+                    let to = Rect::new(at.x, at.y, width + 2 * BORDER, height + TITLE_HEIGHT + 2 * BORDER);
+                    if self.desktop.fills(from) || self.desktop.fills(to) {
+                        self.morph(id, from, to);
+                    }
+                }
                 // At its scale (desktop-k232-1): the manager's size is
                 // the desktop's.
                 let told = self.clients.iter().flatten().find(|client| client.id == id).map(|client| client.scale_told);
@@ -7948,9 +8771,14 @@ impl Server {
     /// (k229-blend-2): in each of its pieces a window's content and grip
     /// and the shadows of the windows above it.
     fn compose_with(&mut self, rect: Rect, plan: &Plan) {
-        let area = rect.clip(&self.desktop.screen());
+        let mut area = rect.clip(&self.desktop.screen());
         if area.is_empty() {
             return;
+        }
+        // The band all frosted or all solid (look-1): drawn whole when
+        // its glass came or went.
+        if !self.trusted.active() && self.fullscreen.is_none() {
+            area = self.backdrop.band_turned(area).clip(&self.desktop.screen());
         }
         let focus = self.desktop.focus();
         // The top window that reaches into the area: if its content
@@ -7961,7 +8789,7 @@ impl Server {
         let drag_label = self.drag.as_ref().map(|drag| (self.drag_rect(drag.label.len(), self.pointer_at), drag.label.clone()));
         // The animations' outlines (K231), over the windows too.
         let now = self.animated_at;
-        let over = self.animations.outlines(now).any(|outline| !outline.clip(&area).is_empty())
+        let over = self.animations.over(now).any(|outline| !outline.clip(&area).is_empty())
             || (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
             || (self.desktop.task_list_open() && !self.desktop.task_list_area().clip(&area).is_empty())
             || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty())
@@ -7988,23 +8816,42 @@ impl Server {
         let shown_layout = self.keyboard.shown_layout();
         let date = self.date_rect().map(|rect| (rect, Self::date_text()));
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
+            // The accented theme (look-1): everything here is the
+            // desktop's own, none of it a system screen. The notices,
+            // the date and the drag's label keep the plain theme's
+            // amber on navy (`plain`): `draw_notice_box` fills with the
+            // title's ink, which an accent may make white - a white box.
+            let (solid, frost_menu) = (self.solid(), self.menu_frosted());
+            let Server { back, backdrop, accented: theme, theme: plain, shadow_tiles, desktop, clients, notices, glyphs, format, clock_minute, contrast, glass, blur_pool, shape, search, animations, fade_kept, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
             match top {
-                // (Not where its grip is drawn over the content, K40; not
-                // when what is behind it shows through, K231.)
-                Some(window) if window.content.clip(&area) == area && window.grip().is_none_or(|grip| grip.clip(&area).is_empty()) && (window.opacity == 255 || *contrast) && animations.frame(window.id, now).is_none_or(|frame| frame.fade.is_none()) => {
+                // (Not when what is behind it shows through, K231.) Its
+                // grip (K40) drawn over the content after, as the full
+                // composition draws it: a terminal's bottom line, where
+                // the grip is, was composed from the desk up (gui-fast-1).
+                // Its pixels, as they are now, must cover the area too: while
+                // a resize waits for the program, they are the old size.
+                Some(window) if window.content.clip(&area) == area && content_of(window.id).is_some_and(|image| image.bounds().offset(window.content.x, window.content.y).clip(&area) == area) && (window.opacity == 255 || solid) && animations.frame(window.id, now).is_none_or(|frame| frame.fade.is_none()) => {
+                    let grip = window.grip().is_some_and(|grip| !grip.clip(&area).is_empty());
                     if let Some(image) = content_of(window.id) {
                         match plan.content_of(window.id) {
                             Some(keep) => {
                                 for k in keep {
                                     let (mut part, at) = region.region(k.offset(-area.x, -area.y));
                                     part.copy(&image, image.bounds(), window.content.x - area.x - at.x, window.content.y - area.y - at.y);
+                                    if grip {
+                                        draw_grip(&mut part, &window, theme, -area.x - at.x, -area.y - at.y);
+                                    }
                                 }
                             }
-                            None => region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y),
+                            None => {
+                                region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y);
+                                if grip {
+                                    draw_grip(&mut region, &window, theme, -area.x, -area.y);
+                                }
+                            }
                         }
                     }
                 }
@@ -8055,24 +8902,26 @@ impl Server {
                         // none in high contrast, where nothing is shaded.
                         // Not over the GPU's pieces of the windows below
                         // (k229-blend-2): the GPU lays it there, as a shade.
+                        // The focused window's darker (look-1).
+                        let darkest = gui::compose::shadow_of(focus == Some(window.id), shape.1);
                         if !*contrast {
                             match plan.shadow_of(window.id) {
                                 Some(keep) => {
                                     for k in keep {
                                         let (mut part, at) = region.region(k.offset(-area.x, -area.y));
-                                        draw_shadow(&mut part, window.frame(), format, -area.x - at.x, -area.y - at.y);
+                                        shadow_tiles.draw(&mut part, format, window.frame(), darkest, -area.x - at.x, -area.y - at.y);
                                     }
                                 }
-                                None => draw_shadow(&mut region, window.frame(), format, -area.x, -area.y),
+                                None => shadow_tiles.draw(&mut region, format, window.frame(), darkest, -area.x, -area.y),
                             }
                         }
-                        look::draw_frame(&mut region, window, focus == Some(window.id), theme, chrome, format, -area.x, -area.y);
+                        look::draw_frame(&mut region, window, focus == Some(window.id), look::frame_radius(desktop.fills(window.frame()), *contrast, u32::from(shape.0)), theme, chrome, format, -area.x, -area.y);
                         // Translucent (K231): mixed over what is drawn
                         // below it by now - solid in high contrast, where
                         // nothing may be faint.
                         // Fading in (K231): a share of that, growing.
                         if let Some(image) = content_of(window.id) {
-                            let opacity = if *contrast { 255 } else { window.opacity };
+                            let opacity = if solid { 255 } else { window.opacity };
                             let opacity = match animations.frame(window.id, now).and_then(|frame| frame.fade) {
                                 Some(share) => (u32::from(opacity) * share / animation::ONE) as u8,
                                 None => opacity,
@@ -8106,18 +8955,30 @@ impl Server {
                         if gui::desktop::with_shadow(popup.rect).clip(&area).is_empty() {
                             continue;
                         }
+                        // As dark as the focused window's: it is over it.
                         if !*contrast {
-                            draw_shadow(&mut region, popup.rect, format, -area.x, -area.y);
+                            shadow_tiles.draw(&mut region, format, popup.rect, gui::compose::shadow_of(true, shape.1), -area.x, -area.y);
                         }
                         if let Some(image) = content_of(popup.id) {
                             region.copy(&image, image.bounds(), popup.rect.x - area.x, popup.rect.y - area.y);
+                        }
+                    }
+                    // Closed windows' ghosts (look-1), fading and
+                    // shrinking where they were: over the windows, under
+                    // the outlines, the menu and the notices.
+                    for (ghost, at, alpha) in animations.ghosts(now) {
+                        if at.clip(&area).is_empty() {
+                            continue;
+                        }
+                        if let Some(image) = Image::new(&ghost.pixels, ghost.frame.width, ghost.frame.height, ghost.frame.width as usize) {
+                            region.blend_scaled(&image, image.bounds(), at.offset(-area.x, -area.y), alpha, format);
                         }
                     }
                     // The animations' outlines (K231): over the windows,
                     // under the menu and the notices.
                     for outline in animations.outlines(now) {
                         for band in animation::outline_bands(outline) {
-                            region.fill(band.offset(-area.x, -area.y), theme.title_focused);
+                            region.fill(band.offset(-area.x, -area.y), theme.focus);
                         }
                     }
                     // The clock (K119), in the band: the hour and minute,
@@ -8181,39 +9042,54 @@ impl Server {
                     // under the pointer) lit; a line and the group's name
                     // above each group's first when nothing is typed.
                     if desktop.menu_open() && !desktop.menu_area().clip(&area).is_empty() {
-                        let whole = desktop.menu_area().offset(-area.x, -area.y);
-                        region.fill(whole, theme.menu);
-                        look::outline(&mut region, whole, 1, theme.menu_line);
-                        let found = search.results(menu);
-                        let chosen = search.selected(found.len());
-                        let query = search.query();
-                        for (n, entry) in desktop.menu() {
-                            if entry.clip(&area).is_empty() {
-                                continue;
+                        // Fading in (look-1) for a moment after it opens.
+                        let share = animations.fade(Faded::Menu, now);
+                        let key = || {
+                            let shown = (desktop.menu_area(), search.selected(search.results(menu).len()), *menu_hover, menu.len(), theme.menu, theme.menu_lit);
+                            fade_key(&[search.query(), format!("{shown:?}").as_bytes()])
+                        };
+                        fading(&mut region, desktop.menu_area().offset(-area.x, -area.y), share, format, &mut fade_kept[0], key, (area.x, area.y), |region| {
+                            let whole = desktop.menu_area().offset(-area.x, -area.y);
+                            // Frosted glass (look-1): what lies under it
+                            // blurred, the menu's colour over it at the
+                            // least opacity that keeps its text AA; the
+                            // whole menu is in the area (the damage is
+                            // grown to it), so the blur is of all of it.
+                            if !(frost_menu && gui::blur::frost(region, whole, theme.menu, glass.1, format, blur_pool)) {
+                                region.fill(whole, theme.menu);
                             }
-                            if let Some(&program) = found.get(n) {
-                                let item = &menu[program];
-                                let icon = icons.get(entry_icon(item), look::MENU_ICON);
-                                let group = (query.is_empty() && gui::apps::starts_group(menu, program)).then(|| item.category.label());
-                                let row = look::Row { label: &item.name, icon: Some(icon), digit: (n < 9).then_some(n as u8 + 1), lit: n == chosen || *menu_hover == Some(n), group };
-                                look::draw_menu_row(&mut region, format, entry, &row, theme, chrome, -area.x, -area.y);
+                            look::outline(region, whole, 1, theme.menu_line);
+                            let found = search.results(menu);
+                            let chosen = search.selected(found.len());
+                            let query = search.query();
+                            for (n, entry) in desktop.menu() {
+                                if entry.clip(&area).is_empty() {
+                                    continue;
+                                }
+                                if let Some(&program) = found.get(n) {
+                                    let item = &menu[program];
+                                    let icon = icons.get(entry_icon(item), look::MENU_ICON);
+                                    let group = (query.is_empty() && gui::apps::starts_group(menu, program)).then(|| item.category.label());
+                                    let row = look::Row { label: &item.name, icon: Some(icon), digit: (n < 9).then_some(n as u8 + 1), lit: n == chosen || *menu_hover == Some(n), group };
+                                    look::draw_menu_row(region, format, entry, &row, theme, chrome, -area.x, -area.y);
+                                }
                             }
-                        }
-                        // The search line: what was typed, or that typing
-                        // searches.
-                        let line = desktop.menu_search();
-                        if !line.clip(&area).is_empty() {
-                            let field = Rect::new(line.x + 8, line.y + 8, line.width.saturating_sub(16), line.height.saturating_sub(14)).offset(-area.x, -area.y);
-                            look::fill_round(&mut region, format, field, 4, theme.menu_lit);
-                            let (text, ink) = if query.is_empty() {
-                                (String::from("Type to search"), theme.menu_muted)
-                            } else {
-                                (format!("{}_", String::from_utf8_lossy(query)), theme.menu_lit_text)
-                            };
-                            let shown = chrome.fit(&text, field.width.saturating_sub(16));
-                            let y = field.y + (field.height as i32 - chrome.height() as i32) / 2;
-                            chrome.draw(&mut region, format, field.x + 8, y, &shown, ink);
-                        }
+                            // The search line: what was typed, or that typing
+                            // searches.
+                            let line = desktop.menu_search();
+                            if !line.clip(&area).is_empty() {
+                                let field = Rect::new(line.x + 8, line.y + 8, line.width.saturating_sub(16), line.height.saturating_sub(14)).offset(-area.x, -area.y);
+                                look::fill_round(region, format, field, 4, theme.menu_lit);
+                                let (text, ink) = if query.is_empty() {
+                                    (String::from("Type to search"), theme.menu_muted)
+                                } else {
+                                    (format!("{}_", String::from_utf8_lossy(query)), theme.menu_lit_text)
+                                };
+                                let shown = chrome.fit(&text, field.width.saturating_sub(16));
+                                let y = field.y + (field.height as i32 - chrome.height() as i32) / 2;
+                                chrome.draw(region, format, field.x + 8, y, &shown, ink);
+                            }
+                        });
                     }
                     // The list behind "+N" (many-windows-2), over the
                     // windows: each row as a task bar button, the chosen
@@ -8244,11 +9120,16 @@ impl Server {
                     }
                     // The notifications (K126), over everything, newest
                     // last - their text beyond ASCII too, in DejaVu.
-                    for ((text, _), rect) in notices.iter().zip(notice_rects) {
+                    let newest = notices.len().saturating_sub(1);
+                    for (n, ((text, _), rect)) in notices.iter().zip(notice_rects).enumerate() {
                         if rect.clip(&area).is_empty() {
                             continue;
                         }
-                        draw_notice_box(&mut region, rect, theme, -area.x, -area.y);
+                        // The newest fading in (look-1).
+                        let share = if n == newest { animations.fade(Faded::Notices, now) } else { None };
+                        let key = || fade_key(&[text.as_bytes(), format!("{rect:?}").as_bytes()]);
+                        fading(&mut region, rect.offset(-area.x, -area.y), share, format, &mut fade_kept[1], key, (area.x, area.y), |region| {
+                        draw_notice_box(region, rect, plain, -area.x, -area.y);
                         if glyphs.is_none() {
                             *glyphs = Glyphs::new(TEXT_SCALE as usize);
                             if let Some(made) = glyphs.as_mut() {
@@ -8263,17 +9144,18 @@ impl Server {
                         // the display is given no file service, so it never
                         // waits for the disk while it draws - a notice in
                         // Chinese or an Indian script shows boxes.
-                        gui::widgets::text_line(&mut region, x, y, text, fits, theme.title_focused, glyphs, format);
+                        gui::widgets::text_line(region, x, y, text, fits, plain.title_focused, glyphs, format);
+                        });
                     }
                     // The date under the clock (ui-polish-1).
                     if let Some((rect, text)) = date.as_ref().filter(|(rect, _)| !rect.clip(&area).is_empty()) {
-                        draw_notice_box(&mut region, *rect, theme, -area.x, -area.y);
+                        draw_notice_box(&mut region, *rect, plain, -area.x, -area.y);
                         let y = rect.y + (rect.height as i32 - chrome.height() as i32) / 2;
-                        chrome.draw(&mut region, format, rect.x + 10 - area.x, y - area.y, text, theme.title_focused);
+                        chrome.draw(&mut region, format, rect.x + 10 - area.x, y - area.y, text, plain.title_focused);
                     }
                     if let Some((rect, label)) = drag_label.as_ref().filter(|(rect, _)| !rect.clip(&area).is_empty()) {
-                        draw_notice_box(&mut region, *rect, theme, -area.x, -area.y);
-                        region.text(rect.x + 8 - area.x, rect.y + 5 - area.y, label, TEXT_SCALE, theme.title_focused);
+                        draw_notice_box(&mut region, *rect, plain, -area.x, -area.y);
+                        region.text(rect.x + 8 - area.x, rect.y + 5 - area.y, label, TEXT_SCALE, plain.title_focused);
                     }
                 }
             }
@@ -8305,29 +9187,92 @@ fn summary(took: &mut [u64]) -> String {
     format!("least {} us, median {} us, p99 {} us ({} frames)", at(0) / 1000, at(50) / 1000, at(99) / 1000, took.len())
 }
 
-/// Draws a window's shadow (K231) - the display's own, not the
-/// toolkit's: programs draw no frames, so none draws a shadow. Its shape
-/// is `gui::compose::shadow_alpha`'s (the frame moved right and down,
-/// fading out at `SHADOW`), shared with the GPU's shades over a window
-/// composed there (k229-blend-1): a mix towards black, each pixel of
-/// its two bands by that. Within `desktop::with_shadow` (the desktop
-/// damages that much on every change to the frame).
-fn draw_shadow(surface: &mut Surface, frame: Rect, format: &Format, dx: i32, dy: i32) {
-    let f = frame.offset(dx, dy);
-    let black = format.pixel(0, 0, 0);
-    for band in gui::compose::shadow_bands(f) {
-        let band = band.clip(&surface.bounds());
-        for y in band.y..band.y + band.height as i32 {
-            for x in band.x..band.x + band.width as i32 {
-                let alpha = gui::compose::shadow_alpha(f, x, y);
-                if alpha == 0 {
-                    continue;
-                }
-                if let Some(under) = surface.get(x, y) {
-                    surface.put(x, y, format.mix(under, black, alpha));
-                }
+// A window's shadow (K231) is the display's own, not the toolkit's:
+// programs draw no frames, so none draws a shadow. Its shape is
+// `gui::compose::shadow_alpha`'s, shared with the GPU's shades over a
+// window composed there (k229-blend-1), drawn from pieces kept for each
+// darkness (`gui::shadow::Tiles`, look-1). Within `desktop::with_shadow`
+// (the desktop damages that much on every change to the frame).
+
+/// What `fading` keeps while a fade runs (look-1): the pixels under
+/// the part fading in, and what was drawn there with the key it was
+/// drawn for. Kept from frame to frame - asked afresh each frame, a
+/// 300x500 menu's 600 KiB mapped, faulted in and given back, the menu's
+/// frames took up to 4 ms in gui64-test, the budget being 2 - and let
+/// go when no fade runs (`Animations::fading`).
+#[derive(Default)]
+struct FadeKept {
+    under: Vec<u32>,
+    drawn: Vec<u32>,
+    /// What `drawn` holds: the caller's key for what it draws, and the
+    /// part's place on the screen. None: nothing yet.
+    key: Option<(u64, Rect)>,
+}
+
+impl FadeKept {
+    /// `count` pixels in `pixels`, asked only if it has fewer: false if
+    /// the memory is not there.
+    fn room(pixels: &mut Vec<u32>, count: usize) -> bool {
+        if pixels.len() < count {
+            pixels.clear();
+            if pixels.try_reserve_exact(count).is_err() {
+                return false;
+            }
+            pixels.resize(count, 0);
+        }
+        true
+    }
+}
+
+/// A key for what a fading part shows (FNV-1a over its pieces): drawn
+/// again only when it changes - a letter typed in the menu's search,
+/// the pointer on another row.
+fn fade_key(pieces: &[&[u8]]) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
+    for piece in pieces {
+        for &byte in piece.iter().chain(&[0xFF]) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
+        }
+    }
+    hash
+}
+
+/// Draws with `draw` on `region`, and where something fades in (look-1),
+/// `part` of it - the menu, a notification - laid over what was there
+/// before at `share` of 255: what was under it is kept first and laid
+/// back over at the rest. Drawn whole when `share` is None, or if the
+/// memory to keep it is not there.
+///
+/// While the fade runs what `draw` drew is kept with `key` (what it
+/// shows) and the part's place on the screen (`at`, the region's own
+/// place): the next frames copy it instead of drawing it all again,
+/// unless the key or the place changed. `draw` must draw inside `part`
+/// only.
+#[allow(clippy::too_many_arguments)]
+fn fading(region: &mut Surface, part: Rect, share: Option<u8>, format: &Format, kept: &mut FadeKept, key: impl FnOnce() -> u64, at: (i32, i32), draw: impl FnOnce(&mut Surface)) {
+    let part = part.clip(&region.bounds());
+    let Some(share) = share.filter(|_| !part.is_empty()) else { return draw(region) };
+    let count = part.width as usize * part.height as usize;
+    if !FadeKept::room(&mut kept.under, count) || !FadeKept::room(&mut kept.drawn, count) {
+        kept.key = None;
+        return draw(region);
+    }
+    if let Some(mut keep) = Surface::new(&mut kept.under[..count], part.width, part.height, part.width as usize) {
+        keep.copy(&region.image(), part, 0, 0);
+    }
+    let wanted = (key(), part.offset(at.0, at.1));
+    match Image::new(&kept.drawn[..count], part.width, part.height, part.width as usize).filter(|_| kept.key == Some(wanted)) {
+        Some(drawn) => region.copy(&drawn, drawn.bounds(), part.x, part.y),
+        None => {
+            draw(region);
+            if let Some(mut keep) = Surface::new(&mut kept.drawn[..count], part.width, part.height, part.width as usize) {
+                keep.copy(&region.image(), part, 0, 0);
+                kept.key = Some(wanted);
             }
         }
+    }
+    if let Some(image) = Image::new(&kept.under[..count], part.width, part.height, part.width as usize) {
+        region.blend(&image, image.bounds(), part.x, part.y, 255 - share, format);
     }
 }
 
@@ -8455,13 +9400,16 @@ impl Server {
             return;
         };
         let fullscreen = permits & gui::protocol::PERMIT_FULLSCREEN != 0;
-        match self.programs.add(channel, fullscreen) {
+        let opens = permits & gui::protocol::PERMIT_OPENS != 0;
+        match self.programs.add(channel, permits) {
             Ok(id) => {
                 if let Some(hold) = &self.hold {
-                    hold.keep(&program_name(id), &[u8::from(fullscreen)], &[channel]);
+                    // Its permissions as PROGRAM's byte: 0 or 1 as before
+                    // files-launch-1 (full screen), 2 for `opens`.
+                    hold.keep(&program_name(id), &[permits], &[channel]);
                     hold.keep(PROGRAM_NUMBERS, &self.programs.next_number().to_le_bytes(), &[]);
                 }
-                println!("[display] program door {id}: at most {} windows, may cover the screen: {}", self.window_limit, if fullscreen { "yes" } else { "no" });
+                println!("[display] program door {id}: at most {} windows, may cover the screen: {}{}", self.window_limit, if fullscreen { "yes" } else { "no" }, if opens { ", may ask to open files" } else { "" });
             }
             Err(_) => {
                 let _ = taaj::close(channel);
@@ -8497,7 +9445,7 @@ impl Server {
             let Some((data, handles)) = hold.take(&name) else { continue };
             let id = name.strip_prefix("program.").and_then(|n| n.parse::<u32>().ok());
             match (id, data.as_slice(), handles.as_slice()) {
-                (Some(id), &[flag], &[channel]) if flag <= 1 && self.programs.restore(id, channel, flag == 1).is_ok() => {
+                (Some(id), &[permits], &[channel]) if gui::protocol::program_door(&[gui::protocol::PROGRAM, permits]).is_some() && self.programs.restore(id, channel, permits).is_ok() => {
                     println!("[display] program door {id} kept across the restart");
                 }
                 _ => {
@@ -8881,6 +9829,14 @@ impl Server {
         if self.subpixel != gui::subpixel::Subpixel::Grey {
             client.send(Event::Subpixel(self.subpixel));
         }
+        // And the accent colour (look-1), if one is chosen.
+        if self.accent != gui::accent::DEFAULT {
+            client.send(Event::Accent(self.accent));
+        }
+        // And reduce motion (widgets-1), if on.
+        if self.reduce_motion {
+            client.send(Event::ReduceMotion(true));
+        }
         if self.reader {
             client.send(Event::Reader(true));
         }
@@ -9054,6 +10010,13 @@ fn main() -> i64 {
         light: false,
         width,
         wall: None,
+        desk: None,
+        // Any program may wait on it (K86): no grant.
+        pressure: taaj::memory_pressure().ok(),
+        glass: None,
+        frost: None,
+        drawn_frosted: false,
+        low_at: 0,
     };
 
     // Where the terminal's window goes: worked out from the screen's
@@ -9073,6 +10036,17 @@ fn main() -> i64 {
         back,
         backdrop,
         theme,
+        accented: theme,
+        accent: gui::accent::DEFAULT,
+        transparency: true,
+        glass: (255, 255),
+        transparency_setting: None,
+        shape: look::SHAPE_DEFAULT,
+        shape_setting: None,
+        shadow_tiles: gui::shadow::Tiles::new(),
+        placed_from: None,
+        fade_kept: Default::default(),
+        blur_pool: gui::blur::Pool::default(),
         desktop: Desktop::new(width, height),
         clients: [const { None }; WINDOWS_MAX],
         terminal: None,
@@ -9099,6 +10073,7 @@ fn main() -> i64 {
         volume_setting: None,
         volume: None,
         theme_setting: None,
+        accent_setting: None,
         access_setting: None,
         subpixel_setting: None,
         access_echoes: input::access_kept::Echoes::new(),
@@ -9108,6 +10083,7 @@ fn main() -> i64 {
         damage: Damage::default(),
         planned: core::cell::Cell::new(0),
         key_times: KeyTimes::new(),
+        watch: Watch::default(),
         modifiers: 0,
         key_mode: false,
         keyboard: Keyboard::new(),
@@ -9142,6 +10118,7 @@ fn main() -> i64 {
         pointer_at: (width as i32 / 2, height as i32 / 2),
         settings: Vec::new(),
         hover: None,
+        open_paths: [0; OPEN_PATH_BURST],
         search: gui::launcher::Search::new(),
         // The system's entries until the menu first opens (K275): the
         // window manager is told their count now, the packages' when it
@@ -9220,6 +10197,11 @@ fn main() -> i64 {
     // The theme as kept (theme-2): after the session's restore, so that
     // what settingsd keeps - the user's last choice, across boots - wins.
     server.ask_theme(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_accent(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_transparency(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_shape(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    // The glass's opacities for the theme as it starts (look-1).
+    server.band_colours();
     server.ask_chrome(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_desk_settings(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_can_suspend();
@@ -9239,7 +10221,7 @@ fn main() -> i64 {
     // check every value, but only on the host's CPU: this line is how an
     // AArch64 boot shows that NEON mixes as `mix_bytes` does.
     let (checked, wrong) = gfx::mix_check();
-    println!("[display] the blend's SIMD: {}, {wrong} of {checked} checked pixels differ from one at a time", gfx::MIX_SIMD);
+    println!("[display] the blend's SIMD: {}, {wrong} of {checked} checked pixels differ from one at a time", gfx::mix_simd());
     if layout.monitors().len() > 1 {
         print!("[display] {} monitors:", layout.monitors().len());
         for m in layout.monitors() {
@@ -9293,6 +10275,9 @@ fn main() -> i64 {
         VolumeSetting,
         Power,
         ThemeSetting,
+        AccentSetting,
+        TransparencySetting,
+        ShapeSetting,
         AccessSetting,
         SubpixelSetting,
         ChromeSetting,
@@ -9310,6 +10295,8 @@ fn main() -> i64 {
         Checker,
         LimitSetting,
         Program(u32),
+        /// Memory runs low (K86), while the desk's pixels are kept.
+        Pressure,
     }
     loop {
         // First, between batches, whoever asks if this loop is turning.
@@ -9365,6 +10352,21 @@ fn main() -> i64 {
                 wait_on(channel, From::ThemeSetting);
             }
         }
+        if let Some(watched) = &server.accent_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::AccentSetting);
+            }
+        }
+        if let Some(watched) = &server.transparency_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::TransparencySetting);
+            }
+        }
+        if let Some(watched) = &server.shape_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::ShapeSetting);
+            }
+        }
         if let Some(watched) = &server.access_setting {
             for channel in watched.waits() {
                 wait_on(channel, From::AccessSetting);
@@ -9418,6 +10420,10 @@ fn main() -> i64 {
                 wait_on(session.chooser, From::SessionChooser(session.id));
             }
         }
+        // Last: what is ready before it is taken first.
+        if let Some(pressure) = server.backdrop.pressure_wait() {
+            wait_on(pressure, From::Pressure);
+        }
         let waited = &waited[..count];
         // Key events a window had no room for, again; while any are held,
         // the next tick is looked at too (K?-lost-key).
@@ -9449,6 +10455,9 @@ fn main() -> i64 {
         let due = server.limit_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.volume_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.theme_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.accent_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.transparency_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.shape_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.access_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.subpixel_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.chrome_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
@@ -9486,6 +10495,11 @@ fn main() -> i64 {
                     return 5;
                 }
             }
+        }
+        // The desk's pixels let go for memory: whether it is still low
+        // (a look, no wait) - the rest before they are made again.
+        if server.backdrop.low_at != 0 && server.backdrop.desk.is_none() {
+            server.backdrop.note_pressure();
         }
         // Everything already waiting, up to BATCH, before any drawing.
         let mut taken = 0;
@@ -9610,6 +10624,9 @@ fn main() -> i64 {
                 }
                 // The theme, as kept or as changed (K231, theme-2).
                 From::ThemeSetting => server.theme_setting_event(waited[ready]),
+                From::AccentSetting => server.accent_setting_event(waited[ready]),
+                From::TransparencySetting => server.transparency_setting_event(waited[ready]),
+                From::ShapeSetting => server.shape_setting_event(waited[ready]),
                 // Sticky, slow, bounce and mouse keys, as kept or as
                 // changed (K127, k127-settings-1).
                 From::AccessSetting => server.access_setting_event(waited[ready]),
@@ -9703,6 +10720,15 @@ fn main() -> i64 {
                     server.session_chooser(id, waited[ready]);
                     break;
                 }
+                // Memory runs low: the desk's pixels given back. The
+                // signal stays ready, and is not waited on again while
+                // they are not kept: this batch ends here.
+                From::Pressure => {
+                    server.backdrop.let_desk_go();
+                    // And the menu's blur's buffers (look-1).
+                    server.blur_pool = gui::blur::Pool::default();
+                    break;
+                }
                 // The file chooser, about one choice (K279).
                 From::Choice(at) => {
                     if !server.choice_message(at) {
@@ -9726,10 +10752,20 @@ fn main() -> i64 {
                     }
                     None => continue,
                 },
-                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION | abi::display::STICKY_KEYS | abi::display::SLOW_KEYS | abi::display::BOUNCE_KEYS | abi::display::MOUSE_KEYS | abi::display::SUBPIXEL | abi::display::MOUSE_KEYS_SPEED => {
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION | abi::display::STICKY_KEYS | abi::display::SLOW_KEYS | abi::display::BOUNCE_KEYS | abi::display::MOUSE_KEYS | abi::display::SUBPIXEL | abi::display::MOUSE_KEYS_SPEED | abi::display::TRANSPARENCY => {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
+                // The accent colour (look-1): from a window (`search`'s
+                // "accent blue"), one byte - the palette's place.
+                abi::display::ACCENT => match gui::accent::PALETTE.get(usize::from(value)) {
+                    Some(&(_, rgb)) => {
+                        let [red, green, blue] = gui::accent::bytes(rgb);
+                        message[..4].copy_from_slice(&[kind, red, green, blue]);
+                        4
+                    }
+                    None => continue,
+                },
                 // The screen off when idle (K244): minutes, 0 never.
                 abi::display::BLANK => {
                     println!("[display] a window asked for a setting: {kind} {value}");
@@ -9759,6 +10795,10 @@ fn main() -> i64 {
             animations.advance(now, |id| desktop.window(id).filter(|window| !window.hidden()).map(|window| window.content), &mut |rect| damage.add(rect));
             now
         });
+        // The pixels kept under a fade (look-1) let go once none runs.
+        if !server.animations.fading() && server.fade_kept.iter().any(|kept| kept.under.capacity() > 0 || kept.drawn.capacity() > 0) {
+            server.fade_kept = Default::default();
+        }
         // At most one composition a tick for what the windows drew
         // (display-frame-1). A terminal printing a long output sends
         // damage after every few lines, and on one CPU the display woke
@@ -9796,11 +10836,31 @@ fn main() -> i64 {
                 server.damage.add(r);
             }
         }
+        // The frosted menu (look-1) is blurred from what lies under it:
+        // any damage that meets it takes in all of it, so it is composed
+        // whole (`Damage` only joins, never splits) - its blur never
+        // made of a part, with a seam where the part ended.
+        // `Damage::add` joins the cheapest pair when it holds four, and a
+        // join of two rectangles round the menu may cut through it: so
+        // until no rectangle meets part of the menu only, each such is
+        // grown to take it all in (bounded: each round grows one, and
+        // there are four at most).
+        if server.desktop.menu_open() && server.menu_frosted() {
+            let menu = server.desktop.menu_area();
+            for _ in 0..16 {
+                let partial = server.damage.rects().iter().copied().find(|rect| !rect.clip(&menu).is_empty() && rect.clip(&menu) != menu);
+                let Some(rect) = partial else { break };
+                server.damage.add(rect.union(&menu));
+            }
+        }
         let damage = if hold { Damage::default() } else { core::mem::take(&mut server.damage) };
         let drawn = server.screen.arrow_drawn(&mouse.arrow);
         // Whether this batch drew the screen: the windows' frame requests
         // waiting are answered by it (window-frames-1).
         let mut drew = false;
+        // When its drawing started, and the pixels it composed, for
+        // `display bench frames` (gui-fast-1).
+        let (mut frame_started, mut frame_pixels) = (0u64, 0u64);
         // The windows the GPU drew in it (k229-compose-1).
         let mut blitted: Vec<Id> = Vec::new();
         // The screen off (K244): nothing drawn; waking draws it all.
@@ -9808,6 +10868,10 @@ fn main() -> i64 {
             batch.moved = false;
         } else if !damage.is_empty() || batch.moved {
             drew = true;
+            if server.watch.on {
+                frame_started = taaj::monotonic_ns();
+                frame_pixels = damage.rects().iter().map(|r| r.clip(&server.desktop.screen())).map(|r| u64::from(r.width) * u64::from(r.height)).sum();
+            }
             server.drawn_tick = now;
             server.frames += 1;
             server.screen.hide_arrow(&mut mouse.arrow);
@@ -9864,6 +10928,9 @@ fn main() -> i64 {
         // serial the GPU's driver answers once it is on the screen, if
         // the GPU drew windows in it (k229-compose-1).
         let presented = server.screen.flush();
+        if drew && server.watch.on {
+            server.watch.frame(taaj::monotonic_ns().saturating_sub(frame_started), frame_pixels);
+        }
         // The windows that asked when their frame is shown, told: those
         // this batch drew, and those whose time has come (`gui::frames`).
         // A window the GPU drew waits for the driver's word (`Held`).
@@ -9888,6 +10955,7 @@ fn main() -> i64 {
         // for the next tick.
         if !hold {
             server.key_times.shown(core::mem::take(&mut server.terminal_drew));
+            server.watch.shown();
         }
         if batch.bench {
             server.bench(&mut mouse, pings);
@@ -10300,8 +11368,12 @@ impl Server {
             [abi::display::BENCH, abi::display::BENCH_COMPOSE] => batch.compose_bench = true,
             [abi::display::BENCH, abi::display::BENCH_TEXTURES_OFF] => self.set_textures(false),
             [abi::display::BENCH, abi::display::BENCH_TEXTURES_ON] => self.set_textures(true),
+            [abi::display::BENCH, gui::protocol::BENCH_FRAMES] => self.watch.toggle(),
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1, true),
+            [abi::display::ACCENT, red, green, blue] => self.set_accent(gui::accent::from_bytes([red, green, blue]), true),
+            [abi::display::TRANSPARENCY, on] if on <= 1 => self.set_transparency(on == 1, true),
+            [abi::display::SHAPE, corners, shadow] if u32::from(corners) <= look::RADIUS_MAX && shadow <= gui::pack::SHADOW_MAX => self.set_shape((corners, shadow), true),
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
             [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), None, mouse),
             // A monitor's scale (desktop-k232-1): `display scale N OUTPUT`.

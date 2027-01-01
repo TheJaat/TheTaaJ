@@ -129,11 +129,13 @@ fn admin(table: &mut Table<Handle>, message: &[u8], handles: &[Handle]) {
 const HOLD_AFTER: u64 = 20;
 
 /// What was asked of the hold, whose answers come in the same order.
+#[derive(Clone, Copy)]
 enum Asked {
-    /// The names kept.
-    List,
-    /// What is kept under this one.
-    Take(u64),
+    /// The names kept - asked this many times before, each answered
+    /// FAILED (gaps-1).
+    List(u32),
+    /// What is kept under this one - and as List's.
+    Take(u64, u32),
 }
 
 /// The narrowed namespaces in the hold (K146).
@@ -155,17 +157,42 @@ struct Held {
     owed: servicefile::backlog::Owed<(Vec<u8>, Vec<Handle>)>,
     /// A keep refused for the owed list's bounds was said.
     refused_said: bool,
+    /// The LIST and TAKEs init's queue had no room for (gaps-1): asked
+    /// again in order, at `asks_next`, never dropped. Before, a TAKE at a
+    /// start refused for room was not asked again - its program's
+    /// namespace stayed in the hold for ever, and the program lost it.
+    asks: servicefile::backlog::Backlog<(u8, alloc::string::String, Asked)>,
+    /// When to ask what waits in `asks` again, and the wait after that:
+    /// FIRST_WAIT once one went, else doubling up to MOST_WAIT - as the
+    /// owed keeps (`Owed::flush`). Never waited for here: init may be
+    /// waiting on the registry.
+    asks_next: u64,
+    asks_wait: u64,
 }
+
+/// How many times one LIST or TAKE answered "init could not ask keeper"
+/// (abi::keeper::FAILED) is asked again (gaps-1: before, it was dropped
+/// as a refused one was), each after the asks' doubling wait (up to
+/// MOST_WAIT ticks): five seconds at the least in all, besides init's
+/// own wait of up to a second before each FAILED (keeper-leak-1's
+/// `settle`).
+const ASK_AGAIN_MAX: u32 = 20;
 
 impl Held {
     fn new(channel: Option<Handle>) -> Held {
-        let mut held = Held { channel, asked: Default::default(), known: Vec::new(), next: (taaj::ticks() << 16) | 1, owed: servicefile::backlog::Owed::new(), refused_said: false };
-        held.ask(abi::keeper::LIST, "ns.", Asked::List);
+        let mut held = Held {
+            channel,
+            asked: Default::default(),
+            known: Vec::new(),
+            next: (taaj::ticks() << 16) | 1,
+            owed: servicefile::backlog::Owed::new(),
+            refused_said: false,
+            asks: servicefile::backlog::Backlog::new(),
+            asks_next: 0,
+            asks_wait: servicefile::backlog::FIRST_WAIT,
+        };
+        held.ask(abi::keeper::LIST, "ns.", Asked::List(0));
         held
-    }
-
-    fn send(&self, op: u8, name: &str, data: &[u8], handles: &[Handle]) -> bool {
-        Held::send_on(self.channel, op, name, data, handles).is_ok()
     }
 
     /// What is kept under `name` let go: now, or once init's queue has
@@ -247,10 +274,54 @@ impl Held {
         taaj::send(channel, &message, handles)
     }
 
+    /// `op` of `name` asked of the hold, its answer awaited as `asked`:
+    /// now if init has room and nothing asked waits, else in order after
+    /// what waits (`flush_asks`). One refused for good (init's end gone)
+    /// is not asked: nothing would answer it.
     fn ask(&mut self, op: u8, name: &str, asked: Asked) {
-        if self.send(op, name, &[], &[]) {
-            self.asked.push_back(asked);
+        let (channel, answers) = (self.channel, &mut self.asked);
+        let waited = !self.asks.is_empty();
+        let _ = self.asks.send((op, alloc::string::String::from(name), asked), |(op, name, asked)| Held::ask_on(channel, answers, *op, name, *asked));
+        if !waited && !self.asks.is_empty() {
+            self.asks_wait = servicefile::backlog::FIRST_WAIT;
+            self.asks_next = taaj::ticks() + self.asks_wait;
         }
+    }
+
+    /// `ask`, not now: behind what waits, asked again after `tries`
+    /// FAILED answers (gaps-1: init could not ask keeper just now, and
+    /// asking again at once would only be FAILED again) - FIRST_WAIT
+    /// doubled once for each, up to MOST_WAIT ticks.
+    fn ask_later(&mut self, op: u8, name: &str, asked: Asked, tries: u32) {
+        let _ = self.asks.send((op, alloc::string::String::from(name), asked), |_| servicefile::backlog::Try::Full);
+        let wait = (servicefile::backlog::FIRST_WAIT << tries.min(16)).min(servicefile::backlog::MOST_WAIT);
+        self.asks_next = self.asks_next.max(taaj::ticks() + wait);
+    }
+
+    fn ask_on(channel: Option<Handle>, answers: &mut alloc::collections::VecDeque<Asked>, op: u8, name: &str, asked: Asked) -> servicefile::backlog::Try {
+        use servicefile::backlog::Try;
+        match Held::send_on(channel, op, name, &[], &[]) {
+            Ok(()) => {
+                answers.push_back(asked);
+                Try::Sent
+            }
+            Err(Error::QueueFull) => Try::Full,
+            Err(_) => Try::Failed,
+        }
+    }
+
+    /// What was asked and found no room asked again, oldest first, as
+    /// far as init's queue has room.
+    fn flush_asks(&mut self) {
+        if self.asks.is_empty() {
+            return;
+        }
+        let (channel, answers) = (self.channel, &mut self.asked);
+        let before = self.asks.len();
+        let _ = self.asks.flush(|(op, name, asked)| Held::ask_on(channel, answers, *op, name, *asked));
+        let went = self.asks.len() < before;
+        self.asks_wait = if went { servicefile::backlog::FIRST_WAIT } else { (self.asks_wait * 2).clamp(servicefile::backlog::FIRST_WAIT, servicefile::backlog::MOST_WAIT) };
+        self.asks_next = taaj::ticks() + self.asks_wait;
     }
 
     /// A namespace was made for a program, answered on `channel`.
@@ -270,14 +341,19 @@ impl Held {
 
     /// When the next one is to be kept.
     fn wake(&self) -> Option<u64> {
-        self.channel.and(self.known.iter().filter_map(|known| known.2).chain(self.owed.deadline()).min())
+        let asks = (!self.asks.is_empty()).then_some(self.asks_next);
+        self.channel.and(self.known.iter().filter_map(|known| known.2).chain(self.owed.deadline()).chain(asks).min())
     }
 
     /// Those whose time has come, kept.
     fn keep(&mut self, table: &Table<Handle>) {
-        // What is owed first, at its time.
+        // What is owed first, at its time; and what was asked and found
+        // no room (gaps-1).
         if self.owed.deadline().is_some_and(|when| taaj::ticks() >= when) {
             self.flush_owed();
+        }
+        if !self.asks.is_empty() && taaj::ticks() >= self.asks_next {
+            self.flush_asks();
         }
         let now = taaj::ticks();
         for at in 0..self.known.len() {
@@ -309,19 +385,37 @@ impl Held {
     /// now init has said everything of its own - it did as it started
     /// this process, before it read anything asked here.
     fn answered(&mut self, table: &mut Table<Handle>, message: &[u8], handles: &[Handle]) {
+        // init could not ask keeper (FAILED): neither what is kept nor
+        // "nothing kept" - asked again (gaps-1), behind anything asked
+        // since, whose answers come first.
+        if abi::keeper::taken(message.first().copied()).is_none() {
+            close_all(handles);
+            let (op, name, again) = match self.asked.pop_front() {
+                None => return,
+                Some(Asked::List(tries)) => (abi::keeper::LIST, alloc::string::String::from("ns."), Asked::List(tries + 1)),
+                Some(Asked::Take(number, tries)) => (abi::keeper::TAKE, alloc::format!("ns.{number}"), Asked::Take(number, tries + 1)),
+            };
+            let (Asked::List(tries) | Asked::Take(_, tries)) = again;
+            if tries > ASK_AGAIN_MAX {
+                println!("[registry] init could not ask the hold for {name} {ASK_AGAIN_MAX} times: given up on");
+                return;
+            }
+            self.ask_later(op, &name, again, tries);
+            return;
+        }
         let kept = message.split_first().filter(|(&status, _)| status == abi::keeper::OK).map(|(_, rest)| rest);
         match (self.asked.pop_front(), kept, handles) {
-            (Some(Asked::List), Some(names), []) => {
+            (Some(Asked::List(_)), Some(names), []) => {
                 let numbers = names.split(|&b| b == b'\n').filter_map(|name| core::str::from_utf8(name).ok()?.strip_prefix("ns.")?.parse().ok());
                 let numbers: Vec<u64> = numbers.collect();
                 if !numbers.is_empty() {
                     println!("[registry] started again: {} programs' namespaces taken back", numbers.len());
                 }
                 for number in numbers {
-                    self.ask(abi::keeper::TAKE, &alloc::format!("ns.{number}"), Asked::Take(number));
+                    self.ask(abi::keeper::TAKE, &alloc::format!("ns.{number}"), Asked::Take(number, 0));
                 }
             }
-            (Some(Asked::Take(number)), Some(described), &[channel, ref given @ ..]) => {
+            (Some(Asked::Take(number, _)), Some(described), &[channel, ref given @ ..]) => {
                 // Handles given to it (K108) come after its channel; one
                 // that may not be given is not taken back.
                 let rights: Option<Vec<(Handle, u32)>> = given.iter().map(|&handle| given_rights(handle).map(|rights| (handle, rights))).collect();

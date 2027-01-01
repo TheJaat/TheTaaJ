@@ -15,7 +15,9 @@ use crate::text::Key;
 use crate::toolkit::{text_height, Theme};
 use crate::widgets::{inset, text_line, CELL_WIDTH};
 
-use super::TEXT_MAX;
+/// The most characters a text view holds, line ends counted (libtaajui's
+/// TAAJ_UI_TEXT_MAX).
+pub const TEXT_MAX: usize = 65536;
 
 /// One line's height: the font's, and a pixel above and below.
 pub const ROW_HEIGHT: u32 = 18;
@@ -187,6 +189,19 @@ impl TextView {
 
     pub fn top(&self) -> usize {
         self.top
+    }
+
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// Line `row`'s text ("" past the end).
+    pub fn line(&self, row: usize) -> String {
+        self.lines.get(row).map_or_else(String::new, |line| line.iter().collect())
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
     }
 
     pub fn set_rect(&mut self, rect: Rect) {
@@ -380,7 +395,7 @@ impl TextView {
         if r.width < 4 || r.height < 4 {
             return;
         }
-        surface.fill(r, if focused { theme.title_focused } else { theme.button_edge });
+        surface.fill(r, if focused { theme.focus } else { theme.button_edge });
         surface.fill(inset(r, 1), theme.panel);
         // The lines are drawn cut at the box's inside.
         let inside = inset(r, 2);
@@ -411,7 +426,145 @@ impl TextView {
         if focused && self.row >= self.top && self.row < self.top + self.rows_shown() && self.column >= self.left {
             let cx = x + ((self.column - self.left) as u32 * CELL_WIDTH) as i32;
             let cy = y0 + ((self.row - self.top) as u32 * ROW_HEIGHT) as i32;
-            area.fill(Rect::new(cx - 1, cy, 2, ROW_HEIGHT), theme.title_focused);
+            area.fill(Rect::new(cx - 1, cy, 2, ROW_HEIGHT), theme.focus);
+        }
+    }
+}
+
+// Its own tests, without libtaajui (the `c` feature): since widgets-1 the
+// Rust toolkit's TextArea is built on it too, so it is counted there.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(text: &str) -> TextView {
+        let mut view = TextView::default();
+        view.set_rect(Rect::new(0, 0, 10 + 5 * CELL_WIDTH, 8 + 3 * ROW_HEIGHT));
+        view.set_text(text);
+        view
+    }
+
+    #[test]
+    fn keys_move_edit_and_join_lines() {
+        let mut v = view("ab\r\ncd\nef");
+        assert_eq!((v.line_count(), v.line(1), v.line(9)), (3, String::from("cd"), String::new()));
+        assert_eq!(v.key(Key::End, false), (true, false));
+        assert_eq!(v.cursor(), (0, 2));
+        assert_eq!(v.key(Key::Right, false), (true, false), "past the end: the next line");
+        assert_eq!(v.cursor(), (1, 0));
+        assert_eq!(v.key(Key::Left, false), (true, false));
+        assert_eq!(v.cursor(), (0, 2));
+        v.key(Key::Left, false);
+        assert_eq!(v.cursor(), (0, 1));
+        v.key(Key::Home, false);
+        assert_eq!(v.key(Key::Left, false), (true, false), "at the very start: nowhere");
+        assert_eq!(v.key(Key::Backspace, false), (true, false));
+        v.key(Key::Down, false);
+        v.key(Key::Down, false);
+        v.key(Key::Down, false);
+        assert_eq!(v.cursor(), (2, 0));
+        v.key(Key::End, false);
+        assert_eq!(v.key(Key::Right, false), (true, false), "at the very end: nowhere");
+        assert_eq!(v.key(Key::Delete, false), (true, false));
+        v.key(Key::Up, false);
+        v.key(Key::End, false);
+        assert_eq!(v.key(Key::Delete, false), (true, true), "a line end: the next line joined");
+        assert_eq!(v.text(), "ab\ncdef");
+        v.key(Key::Home, false);
+        assert_eq!(v.key(Key::Backspace, false), (true, true), "at a line's start: joined to the one before");
+        assert_eq!(v.text(), "abcdef");
+        assert_eq!(v.key(Key::Delete, false), (true, true));
+        assert_eq!(v.key(Key::Backspace, false), (true, true));
+        assert_eq!(v.text(), "adef");
+        assert_eq!(v.key(Key::Enter, false), (true, true));
+        assert_eq!(v.key(Key::Char('x'), false), (true, true));
+        assert_eq!(v.text(), "a\nxdef");
+        assert_eq!(v.key(Key::Tab, false), (false, false), "Tab is the form's");
+        for _ in 0..6 {
+            v.key(Key::Enter, false);
+        }
+        v.key(Key::PageUp, false);
+        assert_eq!(v.cursor().0, 5, "a page: the rows shown less one");
+        v.key(Key::PageDown, false);
+        assert_eq!(v.cursor().0, 7);
+    }
+
+    #[test]
+    fn a_selection_is_copied_cut_and_typed_over() {
+        let mut v = view("one\ntwo\nthree");
+        assert_eq!(v.selection(), None);
+        assert_eq!(v.selected_text(), None);
+        assert!(!v.delete_selection());
+        v.key(Key::Right, true);
+        v.key(Key::Down, true);
+        assert_eq!(v.selected_text().as_deref(), Some("one\nt"));
+        assert_eq!(v.key(Key::Char('Z'), false), (true, true), "typed over");
+        assert_eq!(v.text(), "Zwo\nthree");
+        v.key(Key::Control(b'a'), false);
+        assert_eq!(v.selected_text().as_deref(), Some("Zwo\nthree"));
+        assert_eq!(v.key(Key::Backspace, false), (true, true), "the selection only");
+        assert_eq!(v.text(), "");
+        assert!(v.insert("a\tb\u{7}\nc\r\nd"));
+        assert_eq!(v.text(), "a b\nc\nd");
+        assert_eq!(v.cursor(), (2, 1));
+        v.key(Key::Home, false);
+        v.key(Key::Up, true);
+        assert!(v.insert("xy"), "a paste over the selection");
+        assert_eq!(v.text(), "a b\nxyd");
+        assert!(!v.insert(""));
+    }
+
+    #[test]
+    fn it_holds_at_most_text_max() {
+        let mut v = view(&"x".repeat(TEXT_MAX + 5));
+        assert_eq!(v.text().len(), TEXT_MAX);
+        assert_eq!(v.key(Key::Char('y'), false), (true, false));
+        assert_eq!(v.key(Key::Enter, false), (true, false));
+        assert!(!v.insert("zz"));
+    }
+
+    #[test]
+    fn the_wheel_and_a_click_move_the_view_and_cursor() {
+        let mut v = view("0\n1\n2\n3\n4\n5\n6\n7\nlong line here");
+        v.wheel(-1);
+        assert_eq!(v.top(), 3);
+        v.wheel(-9);
+        assert_eq!(v.top(), 6, "no further than the last page");
+        v.wheel(9);
+        assert_eq!(v.top(), 0);
+        v.key(Key::Control(b'a'), false);
+        assert_eq!(v.cursor(), (8, 14));
+        assert!(v.top() > 0 && v.rect() == Rect::new(0, 0, 10 + 5 * CELL_WIDTH, 8 + 3 * ROW_HEIGHT));
+        v.click(4 + 2 * CELL_WIDTH as i32, 4 + ROW_HEIGHT as i32);
+        assert_eq!(v.selection(), None);
+        assert_eq!(v.cursor().0, v.top() + 1);
+        v.key(Key::Home, false);
+        v.click(-50, -50);
+        assert_eq!(v.cursor(), (v.top(), 0));
+    }
+
+    #[test]
+    fn it_is_drawn_in_the_theme_s_roles_with_its_selection() {
+        for theme in [Theme::new(Format::XRGB8888), Theme::high_contrast(Format::XRGB8888)] {
+            let mut v = view("ab\ncd");
+            let (w, h) = (v.rect().width, v.rect().height);
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let mut surface = Surface::new(&mut pixels, w, h, w as usize).unwrap();
+            v.draw(&mut surface, &theme, false, &mut None, &Format::XRGB8888);
+            assert_eq!(pixels[0], theme.button_edge);
+            v.key(Key::Right, true);
+            v.key(Key::Down, true);
+            let mut surface = Surface::new(&mut pixels, w, h, w as usize).unwrap();
+            v.draw(&mut surface, &theme, true, &mut None, &Format::XRGB8888);
+            assert_eq!(pixels[0], theme.focus);
+            assert!(pixels.contains(&theme.button), "the selection");
+            // Too small to draw: nothing.
+            let mut tiny = TextView::new();
+            tiny.set_rect(Rect::new(0, 0, 3, 3));
+            let mut none = vec![7u32; 9];
+            let mut surface = Surface::new(&mut none, 3, 3, 3).unwrap();
+            tiny.draw(&mut surface, &theme, true, &mut None, &Format::XRGB8888);
+            assert!(none.iter().all(|&p| p == 7));
         }
     }
 }

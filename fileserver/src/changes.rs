@@ -77,6 +77,7 @@
 //! `Marked` (a service started, or a store served afresh after an
 //! unlock) marks `all`.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
@@ -281,15 +282,24 @@ impl Table {
     }
 }
 
-/// How many answers a client keeps (`Answers`): one a slot, by hash.
-pub const ANSWERS: usize = 256;
+/// How many answers a client keeps (`Answers`), in sets of `WAYS` by hash.
+pub const ANSWERS: usize = 4096;
+
+/// How many answers one set of `Answers` holds (fs-meta-1): a path whose
+/// hash meets another's takes the place of the oldest of its set, not of
+/// the one answer it met - a directory's worth of files fits.
+pub const WAYS: usize = 4;
 
 /// The answers a client keeps to its STATs (the client's side, above):
-/// at most `ANSWERS`, one a slot by the hash of the path and the STAT's
-/// number; a new one takes its slot's place. Kept: Ok for a directory or
+/// at most `ANSWERS`, in the set of the hash of the path and the STAT's
+/// number; a new one takes the place of its own older answer, or an empty
+/// one, or the set's oldest (the least tag). Kept: Ok for a directory or
 /// a file with one name, and NotFound. Never anything else.
 pub struct Answers {
-    slots: Vec<Option<Answer>>,
+    /// Each answer boxed (fs-meta-1): an empty slot costs a word, so the
+    /// table can hold a directory's worth of files - two slots each, a
+    /// STAT and a STAT_FOLLOW - for 32 KiB.
+    slots: Vec<Option<Box<Answer>>>,
 }
 
 struct Answer {
@@ -311,19 +321,26 @@ impl Answers {
         Answers { slots: Vec::new() }
     }
 
-    fn slot(path: &str, number: u64) -> usize {
+    /// The first slot of the set of `path` and `number`'s answer.
+    fn set(path: &str, number: u64) -> usize {
         let mut hash = OFFSET ^ number;
         for &byte in path.as_bytes() {
             hash = step(hash, byte);
         }
-        (hash % ANSWERS as u64) as usize
+        (hash % (ANSWERS / WAYS) as u64) as usize * WAYS
+    }
+
+    /// The slot that holds `path` and `number`'s answer, if one does.
+    fn find(&self, path: &str, number: u64) -> Option<usize> {
+        let set = Answers::set(path, number);
+        (set..set + WAYS).find(|&at| self.slots.get(at).and_then(|kept| kept.as_ref()).is_some_and(|kept| kept.number == number && kept.path == path))
     }
 
     /// The answer kept to STAT `number` of `path` (its status and
     /// payload), if `table` says it is still the answer.
     pub fn answer(&self, table: Table, path: &str, number: u64) -> Option<(Status, &[u8])> {
-        let kept = self.slots.get(Answers::slot(path, number))?.as_ref()?;
-        (kept.number == number && kept.path == path && table.valid(path, kept.tag)).then_some((kept.status, kept.payload.as_slice()))
+        let kept = self.slots[self.find(path, number)?].as_ref()?;
+        table.valid(path, kept.tag).then_some((kept.status, kept.payload.as_slice()))
     }
 
     /// The answer `status` with `payload` to STAT `number` of `path`,
@@ -340,21 +357,43 @@ impl Answers {
             Status::NotFound => true,
             _ => false,
         };
-        let slot = Answers::slot(path, number);
+        let own = self.find(path, number);
         if !keeps {
-            if let Some(kept) = self.slots.get_mut(slot) {
-                if kept.as_ref().is_some_and(|kept| kept.number == number && kept.path == path) {
-                    *kept = None;
-                }
+            if let Some(own) = own {
+                self.slots[own] = None;
+            }
+            return;
+        }
+        // Its own older answer: changed in place, nothing allocated (a
+        // writer keeps one at every write).
+        if let Some(kept) = own.and_then(|own| self.slots[own].as_mut()) {
+            kept.tag = tag;
+            kept.status = status;
+            kept.payload.clear();
+            if status == Status::Ok {
+                kept.payload.extend_from_slice(payload);
             }
             return;
         }
         if self.slots.is_empty() {
             self.slots.resize_with(ANSWERS, || None);
         }
+        let set = Answers::set(path, number);
+        let slot = (set..set + WAYS)
+            .find(|&at| self.slots[at].is_none())
+            .unwrap_or_else(|| (set..set + WAYS).min_by_key(|&at| self.slots[at].as_ref().map_or(0, |kept| kept.tag)).unwrap_or(set));
         let payload = if status == Status::Ok { payload.to_vec() } else { Vec::new() };
-        self.slots[slot] = Some(Answer { path: String::from(path), number, tag, status, payload });
+        self.slots[slot] = Some(Box::new(Answer { path: String::from(path), number, tag, status, payload }));
     }
+}
+
+/// The tag of a WRITE's answer (fs-meta-1: the file's STAT after the
+/// write), read `before` it was sent and `after` it came, by a writer
+/// whose answer for the file was still valid at `before`: `after` if it is
+/// exactly one more - the service's mark of that write alone (a write
+/// marks its file once, before it is made) - and else none.
+pub fn write_tag(before: u64, after: u64) -> Option<u64> {
+    (after == before.wrapping_add(1)).then_some(after)
 }
 
 /// The tag of an OPEN's answer, read `before` it was sent and `after` it
@@ -409,6 +448,12 @@ pub struct Marked<S> {
     /// tag - pinned again after every mark, which may have written over
     /// their slot (another path's hash in it, or theirs).
     pinned: Vec<String>,
+    /// The intent log (fs-meta-1, `intent`): each change logged after it
+    /// is made, or the window spoiled.
+    log: Option<crate::intent::Log>,
+    /// The change being made is one the log takes (`intent::Op`): its
+    /// mark only says the log is dirty, not spoiled.
+    logging: bool,
 }
 
 impl<S: Store> Marked<S> {
@@ -419,7 +464,35 @@ impl<S: Store> Marked<S> {
         if let Some((table, _)) = table {
             table.mark_all();
         }
-        Marked { inner, table: table.map(|(table, _)| table), handle: table.map(|(_, handle)| handle), ahead: None, pinned: Vec::new() }
+        Marked { inner, table: table.map(|(table, _)| table), handle: table.map(|(_, handle)| handle), ahead: None, pinned: Vec::new(), log: None, logging: false }
+    }
+
+    /// The intent log changes are logged in from now on (fs-meta-1): only
+    /// for a store with commit numbers (TaajFS's).
+    pub fn set_log(&mut self, log: Option<crate::intent::Log>) {
+        self.log = log.filter(|_| self.inner.committed_generation().is_some());
+    }
+
+    /// The disk's commit number now, for the log.
+    fn generation(&self) -> u64 {
+        self.inner.committed_generation().unwrap_or(0)
+    }
+
+    /// The change `op` made: logged.
+    fn logged(&mut self, op: crate::intent::Op, path: &str, number: u64, data: &[u8]) {
+        let generation = self.generation();
+        if let Some(log) = self.log.as_mut() {
+            log.append(op, generation, path, number, data);
+        }
+    }
+
+    /// A change the log does not take: nothing published until the next
+    /// commit.
+    fn spoil(&mut self) {
+        let generation = self.generation();
+        if let Some(log) = self.log.as_mut() {
+            log.spoil(generation);
+        }
     }
 
     pub fn inner(&self) -> &S {
@@ -430,6 +503,7 @@ impl<S: Store> Marked<S> {
     /// through this is marked by nobody: `changed_all` after, if it may
     /// change what paths are answered.
     pub fn inner_mut(&mut self) -> &mut S {
+        self.spoil();
         &mut self.inner
     }
 
@@ -439,12 +513,22 @@ impl<S: Store> Marked<S> {
 
     /// Anything may have changed.
     pub fn changed_all(&mut self) {
+        self.spoil();
         if let Some(table) = self.table {
             table.mark_all();
         }
     }
 
     fn mark(&mut self, path: &str) {
+        // Before the change: the log said dirty (one it takes) or spoiled.
+        if self.logging {
+            let generation = self.generation();
+            if let Some(log) = self.log.as_mut() {
+                log.dirty(generation);
+            }
+        } else {
+            self.spoil();
+        }
         let Some(table) = self.table else { return };
         if self.ahead.as_deref().is_some_and(|ahead| same_path(ahead, path)) {
             return;
@@ -524,6 +608,10 @@ impl<S: Store> Store for Marked<S> {
     fn stat_all(&mut self, path: &str, follow: bool) -> Result<StatAll, Status> {
         self.inner.stat_all(path, follow)
     }
+    // A read: nothing marked, as `read` and `stat_all` mark nothing.
+    fn stat_first(&mut self, path: &str, out: &mut [u8]) -> Result<(StatAll, Option<usize>), Status> {
+        self.inner.stat_first(path, out)
+    }
     fn set_mode(&mut self, path: &str, mode: u16) -> Result<(), Status> {
         self.mark(path);
         let held = self.inner.holds_changes();
@@ -595,27 +683,63 @@ impl<S: Store> Store for Marked<S> {
         self.inner.read(name, offset, out)
     }
     fn write(&mut self, name: &str, offset: u64, data: &[u8]) -> Result<u64, Status> {
+        self.logging = true;
         self.mark(name);
+        self.logging = false;
         let held = self.inner.holds_changes();
         let result = self.inner.write(name, offset, data);
+        if result.is_ok() {
+            self.logged(crate::intent::Op::Write, name, offset, data);
+        } else {
+            // A change that failed may have left part of itself: not one
+            // the log can make again.
+            self.spoil();
+        }
         self.all_if_failed(held, result)
     }
     fn write_whole(&mut self, name: &str, data: &[u8]) -> Result<u64, Status> {
+        self.logging = true;
         self.mark(name);
+        self.logging = false;
         let held = self.inner.holds_changes();
         let result = self.inner.write_whole(name, data);
+        if result.is_ok() {
+            self.logged(crate::intent::Op::WriteWhole, name, 0, data);
+        } else {
+            // A change that failed may have left part of itself: not one
+            // the log can make again.
+            self.spoil();
+        }
         self.all_if_failed(held, result)
     }
     fn truncate(&mut self, name: &str, length: u64) -> Result<(), Status> {
+        self.logging = true;
         self.mark(name);
+        self.logging = false;
         let held = self.inner.holds_changes();
         let result = self.inner.truncate(name, length);
+        if result.is_ok() {
+            self.logged(crate::intent::Op::Truncate, name, length, &[]);
+        } else {
+            // A change that failed may have left part of itself: not one
+            // the log can make again.
+            self.spoil();
+        }
         self.all_if_failed(held, result)
     }
     fn remove(&mut self, name: &str) -> Result<(), Status> {
+        self.logging = true;
         self.mark(name);
+        self.logging = false;
         let held = self.inner.holds_changes();
         let result = self.inner.remove(name);
+        if result.is_ok() {
+            self.logged(crate::intent::Op::Remove, name, 0, &[]);
+        } else {
+            // A change that failed may have left part of itself: not one
+            // the log can make again.
+            self.spoil();
+        }
         self.all_if_failed(held, result)
     }
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
@@ -653,6 +777,12 @@ impl<S: Store> Store for Marked<S> {
     }
     fn committed_generation(&self) -> Option<u64> {
         self.inner.committed_generation()
+    }
+    fn intents(&mut self) -> Option<&mut crate::intent::Log> {
+        self.log.as_mut()
+    }
+    fn set_intents(&mut self, log: Option<crate::intent::Log>) {
+        self.set_log(log);
     }
     fn cache_counts(&self) -> Option<(u64, u64)> {
         self.inner.cache_counts()
@@ -869,7 +999,10 @@ impl<S: Store> Store for Marked<S> {
         match (path, self.table) {
             (Some(path), Some(_)) => {
                 self.ahead = None;
+                // The open's change itself is logged (a write or truncate).
+                self.logging = true;
                 self.mark(path);
+                self.logging = false;
                 self.ahead = Some(String::from(path));
             }
             _ => self.ahead = None,
@@ -1340,6 +1473,39 @@ mod tests {
         assert!(answered <= ANSWERS && answered > ANSWERS / 2, "{answered}");
     }
 
+    /// fs-meta-1: a directory's worth of files - both numbers each - is
+    /// kept nearly whole (sets of `WAYS`, not one answer a slot), and a
+    /// full set lets go of its oldest answer, not a newer one.
+    #[test]
+    fn a_full_set_lets_go_of_its_oldest_answer() {
+        let (t, _words) = table();
+        let mut kept = Answers::new();
+        let file = stat_payload(Kind::File, 1);
+        for n in 0..500 {
+            for number in [0, crate::protocol::STAT_FOLLOW] {
+                kept.keep(&format!("tb-small/f{n:04}"), number, t.seq(), Status::Ok, &file);
+            }
+        }
+        let answered = (0..500).filter(|n| kept.answer(t, &format!("tb-small/f{n:04}"), crate::protocol::STAT_FOLLOW).is_some()).count();
+        assert!(answered >= 495, "{answered} of 500");
+        // Five answers in one set: the first (the least tag) goes.
+        let mut kept = Answers::new();
+        let set = Answers::set("p0", 0);
+        let mut same = (0..).map(|n| format!("p{n}")).filter(|path| Answers::set(path, 0) == set);
+        let paths: Vec<String> = (0..WAYS + 1).map(|_| same.next().expect("paths")).collect();
+        for (tag, path) in paths.iter().enumerate() {
+            kept.keep(path, 0, tag as u64 + 1, Status::Ok, &file);
+        }
+        assert!(kept.answer(t, &paths[0], 0).is_none(), "the oldest went");
+        assert!(paths[1..].iter().all(|path| kept.answer(t, path, 0).is_some()), "the newer stay");
+        // Kept again: its own place, nothing else lost.
+        kept.keep(&paths[1], 0, 9, Status::Ok, &file);
+        assert!(paths[1..].iter().all(|path| kept.answer(t, path, 0).is_some()));
+        // One not to keep lets go of its own only.
+        kept.keep(&paths[2], 0, 10, Status::Ok, &[]);
+        assert!(kept.answer(t, &paths[2], 0).is_none() && kept.answer(t, &paths[3], 0).is_some());
+    }
+
     #[test]
     fn an_open_is_tagged_as_its_changes_allow() {
         assert_eq!(open_tag(7, 9, false), Some(7), "an open that changes nothing: the count before it");
@@ -1368,7 +1534,8 @@ mod tests {
     /// what it kept whenever `valid` says it may - over thousands of
     /// random changes (made, written, emptied, removed, renamed - files
     /// and directories, symbolic and hard links made, modes changed) - always
-    /// answers what the store answers then.
+    /// answers what the store answers then. The answers of its writes are
+    /// kept too, as `write_tag` says (fs-meta-1).
     #[test]
     fn a_kept_answer_that_is_valid_is_always_the_answer() {
         const NAMES: [&str; 18] = [
@@ -1379,14 +1546,37 @@ mod tests {
             let mut s = Marked::new(disk(), Some((t, 1)));
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
             let mut kept: Vec<(String, u64, Result<StatAll, Status>)> = Vec::new();
-            let (mut hits, mut checked) = (0u32, 0u32);
+            let (mut hits, mut checked, mut writes_kept) = (0u32, 0u32, 0u32);
             for round in 0..4000 {
                 let path = rng.pick(&NAMES);
                 let other = rng.pick(&NAMES);
                 match rng.next() % 34 {
                     0 => drop(s.make_directory(path)),
-                    1 => drop(s.write(path, APPEND, b"")),
-                    2 => drop(s.write(path, 0, &vec![1u8; (rng.next() % 9000) as usize])),
+                    // A write, and its answer - the STAT after it, as the
+                    // service answers WRITE - kept as a writer keeps it
+                    // (fs-meta-1, `write_tag`).
+                    1 | 2 => {
+                        let before = t.seq();
+                        let data = if rng.next() % 2 == 0 { Vec::new() } else { vec![1u8; (rng.next() % 9000) as usize] };
+                        let written = s.write(path, if data.is_empty() { APPEND } else { 0 }, &data);
+                        // The answer, made before the next request.
+                        let answer = s.stat_all(path, false);
+                        // Another client's change, sometimes, between the
+                        // answer and the writer's reading of the count.
+                        if rng.next() % 4 == 0 {
+                            let _ = s.truncate(path, rng.next() % 100);
+                        }
+                        let after = t.seq();
+                        if let (Ok(size), Some(tag)) = (written, write_tag(before, after)) {
+                            if let Ok(all) = answer {
+                                if all.size == size && (all.meta.links <= 1 || all.kind == Kind::Directory) {
+                                    kept.retain(|(p, _, _)| p != path);
+                                    kept.push((String::from(path), tag, Ok(all)));
+                                    writes_kept += 1;
+                                }
+                            }
+                        }
+                    }
                     3 => drop(s.truncate(path, rng.next() % 100)),
                     4 => drop(s.remove(path)),
                     5 => drop(s.rename(path, other)),
@@ -1425,6 +1615,7 @@ mod tests {
                 }
             }
             assert!(hits > checked / 20, "seed {seed}: the model kept answers often enough to test something ({hits} of {checked})");
+            assert!(writes_kept > 10, "seed {seed}: writes' answers kept ({writes_kept})");
         }
     }
 
@@ -2064,18 +2255,22 @@ mod tests {
         kept.keep("x", 0, 0, Status::DiskError, &[]);
         assert!(kept.slots.is_empty(), "no table of slots for nothing");
         assert!(kept.answer(t, "x", 0).is_none());
-        // A refusal for another path in the same slot leaves the kept one.
+        // A refusal for another path in the same set leaves the kept one.
+        // (fs-meta-1 made the answers sets of WAYS, not one a slot;
+        // stack-batch-2 moved this test of changes-cover-1's to them.)
         let file = stat_payload(Kind::File, 1);
         kept.keep("p", 3, 0, Status::Ok, &file);
-        let slot = Answers::slot("p", 3);
-        // Another path, asked by the same STAT number, in the same slot.
+        let set = Answers::set("p", 3);
+        // Another path, asked by the same STAT number, in the same set.
         let number = 3;
-        let other = (0..).map(|n| format!("q{n}")).find(|path| Answers::slot(path, number) == slot).expect("a path in its slot");
+        let other = (0..).map(|n| format!("q{n}")).find(|path| Answers::set(path, number) == set).expect("a path in its set");
         kept.keep(&other, number, 0, Status::DiskError, &[]);
         assert!(kept.answer(t, "p", 3).is_some(), "another's refusal: what is kept stays");
-        // A newer answer for another path in the slot takes its place.
+        // A newer answer for another path in the set is kept beside it
+        // while the set has room (a full set lets go of its oldest:
+        // a_full_set_lets_go_of_its_oldest_answer).
         kept.keep(&other, number, 0, Status::NotFound, &[]);
-        assert!(kept.answer(t, "p", 3).is_none());
+        assert!(kept.answer(t, "p", 3).is_some());
         assert_eq!(kept.answer(t, &other, number), Some((Status::NotFound, &[][..])));
         // A file with no name (unlinked, still open) is kept: nothing else can change it.
         kept.keep("z", 0, 0, Status::Ok, &stat_payload(Kind::File, 0));
@@ -2108,6 +2303,248 @@ mod tests {
         assert_eq!(share_span(10, 11, 4), 0, "past it");
         assert_eq!(share_span(0, 0, 4), 0);
         assert_eq!(share_span(u64::MAX, 0, usize::MAX), usize::MAX);
+    }
+
+    /// fs-meta-1, the intent log's crash model: a TaajFS store whose held
+    /// windows are answered early only when the log published them (as the
+    /// request loop does), committed otherwise or at random deadlines; and
+    /// at random moments the service dies alone - what it held gone, the
+    /// disk at its last commit, the log in memory that outlives it. The
+    /// next service replays what the log left for that commit: every file
+    /// is then exactly as the last answers said - never a change that was
+    /// not answered (one appended and not published), never one lost. A
+    /// window with a change the log does not take (a rename) is committed
+    /// before its answer. A power cut, which takes the log too, leaves the
+    /// last commit.
+    #[test]
+    fn a_service_that_dies_alone_loses_nothing_it_answered() {
+        extern crate std;
+        use crate::intent::{left, replay, Log, Memory};
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use taajfs::{format_volume, MemDevice};
+
+        struct Outlives(Arc<Mutex<Vec<u8>>>);
+        impl Memory for Outlives {
+            fn write(&mut self, offset: u64, bytes: &[u8]) -> bool {
+                self.0.lock().unwrap().write(offset, bytes)
+            }
+            fn read(&self, offset: u64, out: &mut [u8]) -> bool {
+                Memory::read(&*self.0.lock().unwrap(), offset, out)
+            }
+            fn size(&self) -> u64 {
+                self.0.lock().unwrap().len() as u64
+            }
+        }
+        const NAMES: [&str; 5] = ["a", "b", "d/x", "d/y", "d/z"];
+        type Files = BTreeMap<&'static str, Vec<u8>>;
+        fn seen(store: &mut impl Store) -> Files {
+            let mut files = Files::new();
+            for name in NAMES {
+                if let Ok((Kind::File, size)) = store.stat(name) {
+                    let mut bytes = vec![0u8; size as usize];
+                    let n = store.read(name, 0, &mut bytes).unwrap();
+                    bytes.truncate(n);
+                    files.insert(name, bytes);
+                }
+            }
+            files
+        }
+        let mut replays = 0;
+        for seed in [3u64, 17, 2026, 77] {
+            // One with a log too small for most windows: those not
+            // published, committed before their answers.
+            let memory = Arc::new(Mutex::new(vec![0u8; if seed == 77 { 2 << 10 } else { 256 << 10 }]));
+            let mut device = MemDevice::new(1024);
+            format_volume(&mut device, 1024).unwrap();
+            let mut disk = DiskStore::mount(device).unwrap();
+            disk.make_directory("d").unwrap();
+            let mut s = Marked::new(disk, None);
+            let generation = s.committed_generation().unwrap();
+            s.set_log(Some(Log::new(Box::new(Outlives(memory.clone())), generation)));
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            // What the last answers said, and what the disk's last commit holds.
+            let mut answered = seen(&mut s);
+            let mut committed = answered.clone();
+            // Changes made since the last answer (a group of up to a few).
+            let mut pending = false;
+            // A REMOVE held since the last commit; and changes answered
+            // with the log unpublished (a window it could not hold, no
+            // REMOVE in it: answered as before the log, owed if lost).
+            let (mut removed, mut unsafe_answers) = (false, false);
+            let commit = |s: &mut Marked<DiskStore<MemDevice>>| {
+                s.commit_held().unwrap();
+                let generation = s.committed_generation().unwrap();
+                s.intents().unwrap().begin(generation);
+            };
+            s.hold();
+            for round in 0..1500 {
+                let path = rng.pick(&NAMES);
+                let other = rng.pick(&NAMES);
+                let data = vec![(round % 251) as u8; (rng.next() % 700) as usize];
+                match rng.next() % 10 {
+                    0 => drop(s.write(path, APPEND, &data)),
+                    1 => drop(s.write(path, rng.next() % 300, &data)),
+                    2 => drop(s.write_whole(path, &data)),
+                    3 => drop(s.truncate(path, rng.next() % 500)),
+                    // The directory too, once empty: a REMOVE logged.
+                    4 => {
+                        let _ = s.remove(if round % 7 == 0 { "d" } else { path });
+                        removed = true;
+                    }
+                    // Changes the log does not take: the window spoiled.
+                    5 if round % 4 == 0 => drop(s.make_directory("d")),
+                    5 => drop(s.rename(path, other)),
+                    6 if round % 2 == 0 => drop(s.write(path, 0, b"")),
+                    // A change appended and never answered, then the crash.
+                    6 => {
+                        let _ = s.write(path, APPEND, b"never answered");
+                        let device = s.into_inner().into_device();
+                        let mut disk = DiskStore::mount(device).unwrap();
+                        assert_eq!(seen(&mut disk), committed, "seed {seed} round {round}: the disk at its last commit");
+                        let found = left(&Outlives(memory.clone()), disk.committed_generation().unwrap()).expect("a log");
+                        assert!(found.dirty, "seed {seed} round {round}: an unpublished change: dirty");
+                        replay(&mut disk, &found.records).unwrap();
+                        disk.commit_held().unwrap();
+                        replays += 1;
+                        if unsafe_answers {
+                            // Owed (dirty), as before the log.
+                            answered = seen(&mut disk);
+                        }
+                        assert_eq!(seen(&mut disk), answered, "seed {seed} round {round}: replayed, as answered");
+                        s = Marked::new(disk, None);
+                        let generation = s.committed_generation().unwrap();
+            s.set_log(Some(Log::new(Box::new(Outlives(memory.clone())), generation)));
+                        committed = answered.clone();
+                        s.hold();
+                        pending = false;
+                        (removed, unsafe_answers) = (false, false);
+                        continue;
+                    }
+                    // A deadline's commit: what it put on the disk is there
+                    // whether answered yet or not.
+                    7 => {
+                        commit(&mut s);
+                        committed = seen(&mut s);
+                        answered = committed.clone();
+                        pending = false;
+                        (removed, unsafe_answers) = (false, false);
+                        s.hold();
+                        continue;
+                    }
+                    // The service dies alone.
+                    8 => {
+                        let now = seen(&mut s);
+                        let device = s.into_inner().into_device();
+                        let mut disk = DiskStore::mount(device).unwrap();
+                        assert_eq!(seen(&mut disk), committed, "seed {seed} round {round}: the disk at its last commit");
+                        let found = left(&Outlives(memory.clone()), disk.committed_generation().unwrap()).expect("a log");
+                        // Dirty if a change was not answered (one that
+                        // changed nothing may say either); else clean.
+                        assert!(found.dirty || now == answered, "seed {seed} round {round}: a change not answered: dirty");
+                        assert!(pending || unsafe_answers || !found.dirty, "seed {seed} round {round}: all answered: clean");
+                        assert!(!unsafe_answers || found.dirty, "seed {seed} round {round}: answered unpublished: dirty, owed");
+                        replay(&mut disk, &found.records).unwrap();
+                        disk.commit_held().unwrap();
+                        replays += 1;
+                        if unsafe_answers {
+                            answered = seen(&mut disk);
+                        }
+                        assert_eq!(seen(&mut disk), answered, "seed {seed} round {round}: replayed, as answered");
+                        s = Marked::new(disk, None);
+                        let generation = s.committed_generation().unwrap();
+            s.set_log(Some(Log::new(Box::new(Outlives(memory.clone())), generation)));
+                        committed = answered.clone();
+                        pending = false;
+                        (removed, unsafe_answers) = (false, false);
+                        s.hold();
+                        continue;
+                    }
+                    // A power cut: the log goes too.
+                    _ => {
+                        let device = s.into_inner().into_device();
+                        let mut disk = DiskStore::mount(device).unwrap();
+                        assert_eq!(seen(&mut disk), committed, "seed {seed} round {round}: a power cut leaves the last commit");
+                        memory.lock().unwrap().fill(0);
+                        answered = committed.clone();
+                        pending = false;
+                        (removed, unsafe_answers) = (false, false);
+                        s = Marked::new(disk, None);
+                        let generation = s.committed_generation().unwrap();
+            s.set_log(Some(Log::new(Box::new(Outlives(memory.clone())), generation)));
+                        s.hold();
+                        continue;
+                    }
+                }
+                pending = true;
+                // The group's answer, after one to three changes: early if
+                // the log published it, else after its commit.
+                if rng.next() % 3 == 0 {
+                    continue;
+                }
+                pending = false;
+                let published = s.intents().unwrap().publish();
+                if !published && (removed || rng.next() % 2 == 0) {
+                    (removed, unsafe_answers) = (false, false);
+                    commit(&mut s);
+                    committed = seen(&mut s);
+                    s.hold();
+                } else if !published {
+                    unsafe_answers = true;
+                }
+                answered = seen(&mut s);
+            }
+        }
+        assert!(replays > 100, "{replays}");
+    }
+
+    /// fs-meta-1: an answer kept again for its path takes its own place
+    /// in place - the new tag, status and payload, nothing of the old.
+    #[test]
+    fn an_answer_kept_again_is_the_new_one_whole() {
+        let (t, _words) = table();
+        let mut kept = Answers::new();
+        let mut one = stat_payload(Kind::File, 1);
+        let old = t.seq();
+        kept.keep("p", 0, old, Status::Ok, &one);
+        t.mark("p");
+        one[0] = 9;
+        one.push(0);
+        let new = t.seq();
+        kept.keep("p", 0, new, Status::Ok, &one);
+        assert_eq!(kept.answer(t, "p", 0), Some((Status::Ok, one.as_slice())), "the new tag (the old is marked past), the new payload whole");
+        kept.keep("p", 0, new, Status::NotFound, &[]);
+        assert_eq!(kept.answer(t, "p", 0), Some((Status::NotFound, &[][..])), "NotFound keeps no payload");
+        // A path's two numbers (0 and STAT_FOLLOW) are never in one set:
+        // the hash starts from the number, and FNV keeps the low bit's
+        // difference through every step.
+        assert_ne!(Answers::set("p", 0), Answers::set("p", crate::protocol::STAT_FOLLOW));
+    }
+
+    /// fs-meta-1, the writer's other rule (`files::Opened::write`): a
+    /// file opened at a path that was renamed away, and another file made
+    /// there, is no longer named by it - the path's mark is past the
+    /// writer's last tag, so its writes' answers are not kept for it.
+    #[test]
+    fn a_renamed_files_writes_are_not_kept_for_its_old_path() {
+        let (t, _words) = table();
+        let mut s = Marked::new(disk(), Some((t, 1)));
+        s.write("p", 0, b"f").unwrap();
+        let written = t.seq();
+        assert!(t.valid("p", written), "named until something changes it");
+        s.rename("p", "q").unwrap();
+        s.write("p", 0, b"g").unwrap();
+        assert!(!t.valid("p", written), "renamed away: not named, nothing kept");
+    }
+
+    /// fs-meta-1: a write's answer is kept only when the table moved by
+    /// its own mark alone.
+    #[test]
+    fn write_tags_fs_meta_1() {
+        assert_eq!(write_tag(7, 8), Some(8));
+        assert_eq!(write_tag(7, 7), None, "no mark: not a write that was made");
+        assert_eq!(write_tag(7, 9), None, "another change came between");
+        assert_eq!(write_tag(u64::MAX, 0), Some(0), "wrapping");
     }
 
 }

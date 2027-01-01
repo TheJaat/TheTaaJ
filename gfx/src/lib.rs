@@ -315,6 +315,22 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// `move_up`'s other way (gui-fast-1: an editor's view scrolled
+    /// back): each row of the part of `rect` on the surface takes the
+    /// pixels of the row `by` above it, the top `by` rows keeping what
+    /// they had. Nothing if `by` is not less than the part's height.
+    pub fn move_down(&mut self, rect: Rect, by: u32) {
+        let area = rect.clip(&self.bounds());
+        if area.is_empty() || by >= area.height {
+            return;
+        }
+        let (x, width) = (area.x as usize, area.width as usize);
+        for y in (area.y as usize + by as usize..area.y as usize + area.height as usize).rev() {
+            let from = (y - by as usize) * self.stride + x;
+            self.pixels.copy_within(from..from + width, y * self.stride + x);
+        }
+    }
+
     /// Fills the part of `rect` that is on the surface.
     pub fn fill(&mut self, rect: Rect, pixel: u32) {
         let area = rect.clip(&self.bounds());
@@ -380,6 +396,95 @@ impl<'a> Surface<'a> {
                 for (under, &over) in under.iter_mut().zip(line) {
                     *under = format.mix(*under, over, alpha);
                 }
+            }
+        }
+    }
+
+    /// Each pixel of `rect` on the surface mixed towards `colour` by
+    /// `alpha(x, y)` of 255, as `Format::mix` mixes; 0 leaves it as it
+    /// is. A window's shadow (K231): it was a `get`, a `mix` with its
+    /// three divisions and a `put` a pixel; here a row's pixels are
+    /// reached once, and an XRGB8888 screen's mixed as `mix_bytes` does,
+    /// bit for bit the same (gui-fast-1).
+    pub fn shade(&mut self, rect: Rect, colour: u32, format: &Format, alpha: impl Fn(i32, i32) -> u8) {
+        let area = rect.clip(&self.bounds());
+        let bytes = format.bytes();
+        for y in area.y..area.y + area.height as i32 {
+            let row = self.row(area.x, y, area.width);
+            for (n, pixel) in row.iter_mut().enumerate() {
+                let a = alpha(area.x + n as i32, y);
+                if a == 0 {
+                    continue;
+                }
+                *pixel = if bytes && a != 255 { mix_bytes(*pixel, colour, a) } else { format.mix(*pixel, colour, a) };
+            }
+        }
+    }
+
+    /// `from`, a rectangle of `source`, laid on `to` of this surface at
+    /// `alpha` of 255, stretched or shrunk to it (look-1: a closed
+    /// window's ghost, shrinking as it fades): each pixel of `to` takes
+    /// the source pixel its place falls on (nearest, in 16.16 fixed-point
+    /// steps, no division a pixel), mixed as `blend` mixes - a row's
+    /// pixels gathered, then `mix_row`'s four or eight at a time. `to`
+    /// is cut to the surface, `from` to `source` - and what is left of
+    /// `from` is what is stretched over the whole of `to`.
+    pub fn blend_scaled(&mut self, source: &Image, from: Rect, to: Rect, alpha: u8, format: &Format) {
+        let from = from.clip(&source.bounds());
+        let area = to.clip(&self.bounds());
+        if alpha == 0 || from.is_empty() || area.is_empty() {
+            return;
+        }
+        // Source steps per destination pixel, 16.16; the pixel's centre.
+        let step_x = (u64::from(from.width) << 16) / u64::from(to.width);
+        let step_y = (u64::from(from.height) << 16) / u64::from(to.height);
+        let source_at = |d: i64, step: u64, size: u32| (((d as u64) * step + step / 2) >> 16).min(u64::from(size) - 1) as usize;
+        let bytes = format.bytes();
+        let mut line = [0u32; WIDE];
+        for y in area.y..area.y + area.height as i32 {
+            let sy = from.y as usize + source_at(i64::from(y - to.y), step_y, from.height);
+            let row = &source.pixels[sy * source.stride..];
+            let mut x = area.x;
+            while x < area.x + area.width as i32 {
+                let count = ((area.x + area.width as i32 - x) as usize).min(WIDE);
+                for (n, pixel) in line[..count].iter_mut().enumerate() {
+                    *pixel = row[from.x as usize + source_at(i64::from(x + n as i32 - to.x), step_x, from.width)];
+                }
+                let under = self.row(x, y, count as u32);
+                if alpha == 255 {
+                    // Whole (a ghost's first frame): a copy, as `mix`
+                    // gives `over` at 255 in any format.
+                    under.copy_from_slice(&line[..count]);
+                } else if bytes {
+                    mix_row(under, &line[..count], alpha);
+                } else {
+                    for (under, &over) in under.iter_mut().zip(&line[..count]) {
+                        *under = format.mix(*under, over, alpha);
+                    }
+                }
+                x += count as i32;
+            }
+        }
+    }
+
+    /// Each pixel of `rect` on the surface mixed towards black by one
+    /// `alpha` of 255 (look-1: the long straight parts of a window's
+    /// shadow) - bit for bit `shade(rect, 0, format, |_, _| alpha)`, but
+    /// an XRGB8888 screen's rows through `mix_row` against a row of
+    /// black: four or eight pixels at a time where the CPU has the
+    /// instructions (`simd`).
+    pub fn darken(&mut self, rect: Rect, format: &Format, alpha: u8) {
+        if alpha == 0 {
+            return;
+        }
+        if !format.bytes() || alpha == 255 {
+            return self.shade(rect, 0, format, |_, _| alpha);
+        }
+        const BLACK: [u32; 64] = [0; 64];
+        let area = rect.clip(&self.bounds());
+        for y in area.y..area.y + area.height as i32 {
+            for piece in self.row(area.x, y, area.width).chunks_mut(BLACK.len()) {
+                mix_row(piece, &BLACK[..piece.len()], alpha);
             }
         }
     }
@@ -735,14 +840,68 @@ fn widen_by(out: &mut [u32], row: &[u32], skip: usize, scale: usize) {
 /// it has not - one at a time. Bit for bit the same pixels either way
 /// (the tests check every value through both).
 fn mix_row(under: &mut [u32], over: &[u32], alpha: u8) {
-    let done = simd::mix_row(under, over, alpha);
+    let done = simd::mix_row(simd::way(), under, over, alpha);
     for (under, &over) in under[done..].iter_mut().zip(&over[done..]) {
         *under = mix_bytes(*under, over, alpha);
     }
 }
 
+/// The rounded mean of each of the four bytes of `a` and `b`,
+/// (a + b + 1) / 2 a byte at a time - what SSE2's `pavgb`, AVX2's
+/// `vpavgb` and NEON's `urhadd` do (look-1's blur, `gui::blur`).
+pub fn avg_bytes(a: u32, b: u32) -> u32 {
+    // (a | b) - ((a ^ b) >> 1) per byte: the rounded-up mean with no
+    // carry from one byte into the next (the shifted bit masked off).
+    (a | b).wrapping_sub(((a ^ b) >> 1) & 0x7F7F_7F7F)
+}
+
+/// Each pixel of `out` the `avg_bytes` of the same pixels of `a` and `b`
+/// (look-1's blur): sixteen bytes at a time with SSE2 or NEON, 32 with
+/// AVX2 - the same bytes either way, the tests check every way. As far
+/// as the shortest of the three.
+pub fn avg_row(out: &mut [u32], a: &[u32], b: &[u32]) {
+    let count = out.len().min(a.len()).min(b.len());
+    let (out, a, b) = (&mut out[..count], &a[..count], &b[..count]);
+    let done = simd::avg_row(simd::way(), out, a, b);
+    for ((out, &a), &b) in out[done..].iter_mut().zip(&a[done..]).zip(&b[done..]) {
+        *out = avg_bytes(a, b);
+    }
+}
+
+/// Which instructions `mix_row` mixes with (batch2-gui-fix-1): one
+/// pixel at a time, four (SSE2 or NEON), or eight (AVX2, only with the
+/// proof that this CPU has it). `simd::way` chooses the widest the CPU
+/// has; the tests choose narrower ones too, so every way is run and
+/// checked on one machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    // Chosen by `simd::way` only where there is no SIMD; the tests ask
+    // for it everywhere.
+    #[cfg_attr(any(all(target_arch = "x86_64", target_feature = "sse2"), all(target_arch = "aarch64", target_feature = "neon")), allow(dead_code))]
+    Scalar,
+    #[cfg_attr(not(any(all(target_arch = "x86_64", target_feature = "sse2"), all(target_arch = "aarch64", target_feature = "neon"))), allow(dead_code))]
+    Four,
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Avx2(simd::HasAvx2),
+}
+
+impl Way {
+    /// Its name, as `mix_simd` says it.
+    fn name(self) -> &'static str {
+        match self {
+            Way::Scalar => "none",
+            Way::Four => MIX_SIMD,
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Way::Avx2(_) => "AVX2",
+        }
+    }
+}
+
 /// The instructions `blend` mixes with, four pixels at a time: "SSE2",
 /// "NEON", or "none" where every pixel goes through `mix_bytes`.
+///
+/// On x86-64 the blend takes AVX2 where the CPU has it (gui-fast-1):
+/// `mix_simd` says which this CPU uses.
 pub const MIX_SIMD: &str = if cfg!(all(target_arch = "x86_64", target_feature = "sse2")) {
     "SSE2"
 } else if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
@@ -750,6 +909,12 @@ pub const MIX_SIMD: &str = if cfg!(all(target_arch = "x86_64", target_feature = 
 } else {
     "none"
 };
+
+/// The instructions `blend` mixes with on this CPU: "AVX2" where an
+/// x86-64 has it, else `MIX_SIMD`.
+pub fn mix_simd() -> &'static str {
+    simd::way().name()
+}
 
 /// `mix_row` checked against `mix_bytes` on the machine it runs on
 /// (k229-2): every alpha, with rows of 16 pixels of scattered values,
@@ -795,8 +960,200 @@ pub fn mix_check() -> (u32, u32) {
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod simd {
     use core::arch::x86_64::*;
+    use core::sync::atomic::{AtomicU8, Ordering};
 
-    pub(crate) fn mix_row(under: &mut [u32], over: &[u32], alpha: u8) -> usize {
+    use super::Way;
+
+    /// Proof that this CPU has AVX2 and the system saves its registers:
+    /// made only by `avx2`, so `Way::Avx2` - which runs AVX2's
+    /// instructions - cannot be chosen on a CPU without them.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct HasAvx2(());
+
+    /// The widest way this CPU has: AVX2's eight pixels at a time, else
+    /// SSE2's four. Under test, no wider than the test asks
+    /// (`tests::narrowed`).
+    pub(crate) fn way() -> Way {
+        let widest = avx2().map_or(Way::Four, Way::Avx2);
+        #[cfg(test)]
+        let widest = super::tests::narrowed(widest);
+        widest
+    }
+
+    /// Mixed `way`'s way: how many pixels it did - a multiple of four,
+    /// the caller doing the rest one at a time. Eight pixels at a time
+    /// with AVX2 (gui-fast-1), the same arithmetic in each 128-bit
+    /// half, and a row's last 4 to 7 pixels through SSE2.
+    pub(crate) fn mix_row(way: Way, under: &mut [u32], over: &[u32], alpha: u8) -> usize {
+        match way {
+            Way::Scalar => 0,
+            Way::Four => mix_row_sse2(under, over, alpha),
+            Way::Avx2(HasAvx2(())) => {
+                // SAFETY: a `HasAvx2` is made only where `avx2` found
+                // AVX2 on this CPU, and the system saving its registers.
+                let done = unsafe { mix_row_avx2(under, over, alpha) };
+                done + mix_row_sse2(&mut under[done..], &over[done.min(over.len())..], alpha)
+            }
+        }
+    }
+
+    /// `avg_row`'s way: how many it did, a multiple of four; all three
+    /// slices are one length.
+    pub(crate) fn avg_row(way: Way, out: &mut [u32], a: &[u32], b: &[u32]) -> usize {
+        match way {
+            Way::Scalar => 0,
+            Way::Four => avg_row_sse2(out, a, b),
+            Way::Avx2(HasAvx2(())) => {
+                // SAFETY: a `HasAvx2` is made only where `avx2` found
+                // AVX2 on this CPU, and the system saving its registers.
+                let done = unsafe { avg_row_avx2(out, a, b) };
+                done + avg_row_sse2(&mut out[done..], &a[done..], &b[done..])
+            }
+        }
+    }
+
+    fn avg_row_sse2(out: &mut [u32], a: &[u32], b: &[u32]) -> usize {
+        let count = out.len() & !3;
+        // SAFETY: SSE2 is on for this build (the module's cfg). Each
+        // unaligned load and store covers pixels i..i + 4, with
+        // i + 4 <= count <= each slice's length (the caller's one).
+        unsafe {
+            let mut i = 0;
+            while i < count {
+                let x = _mm_loadu_si128(a.as_ptr().add(i).cast());
+                let y = _mm_loadu_si128(b.as_ptr().add(i).cast());
+                _mm_storeu_si128(out.as_mut_ptr().add(i).cast(), _mm_avg_epu8(x, y));
+                i += 4;
+            }
+        }
+        count
+    }
+
+    /// # Safety
+    ///
+    /// The CPU must have AVX2, and the system must save its registers.
+    #[target_feature(enable = "avx2")]
+    unsafe fn avg_row_avx2(out: &mut [u32], a: &[u32], b: &[u32]) -> usize {
+        let count = out.len() & !7;
+        let mut i = 0;
+        while i < count {
+            // SAFETY: AVX2 is there (the caller's promise); each
+            // unaligned load and store covers pixels i..i + 8 <= count.
+            unsafe {
+                let x = _mm256_loadu_si256(a.as_ptr().add(i).cast());
+                let y = _mm256_loadu_si256(b.as_ptr().add(i).cast());
+                _mm256_storeu_si256(out.as_mut_ptr().add(i).cast(), _mm256_avg_epu8(x, y));
+            }
+            i += 8;
+        }
+        count
+    }
+
+    /// AVX2's, if the CPU has it: asked once (`detect`), then kept.
+    pub(crate) fn avx2() -> Option<HasAvx2> {
+        static ASKED: AtomicU8 = AtomicU8::new(0);
+        kept(&ASKED, detect).then_some(HasAvx2(()))
+    }
+
+    /// `ask`'s answer, kept in `cell` (0 not asked yet, 1 no, 2 yes):
+    /// asked only the first time.
+    pub(crate) fn kept(cell: &AtomicU8, ask: impl FnOnce() -> bool) -> bool {
+        match cell.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let yes = ask();
+                cell.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+                yes
+            }
+        }
+    }
+
+    /// This CPU's answer to `has_avx2`, from CPUID and XGETBV.
+    #[cold]
+    #[inline(never)]
+    fn detect() -> bool {
+        #[allow(unused_unsafe)]
+        // SAFETY: every x86_64 CPU has CPUID, and leaves 0 and 1.
+        let (highest, leaf1) = unsafe { (__cpuid(0).eax, __cpuid(1)) };
+        has_avx2(
+            highest,
+            leaf1.ecx,
+            || {
+                #[allow(unused_unsafe)]
+                // SAFETY: leaf 7 is there: `has_avx2` asks only when leaf
+                // 0 said so.
+                unsafe { __cpuid_count(7, 0) }.ebx
+            },
+            || {
+                let (xcr0, _high): (u32, u32);
+                // SAFETY: `has_avx2` asks only when OSXSAVE is set, so
+                // XGETBV with ECX = 0 is allowed at any privilege; it
+                // reads, and changes nothing.
+                unsafe { core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") xcr0, out("edx") _high, options(nomem, nostack, preserves_flags)) };
+                xcr0
+            },
+        )
+    }
+
+    /// Whether AVX2 may be used: the CPU has it (CPUID leaf 7 EBX bit
+    /// 5) with AVX and OSXSAVE (leaf 1 ECX bits 28 and 27), and the
+    /// system saves the YMM registers (XCR0's SSE and AVX bits). Leaf 7
+    /// is read only if leaf 0's `highest` has it, XCR0 only with
+    /// OSXSAVE - each a question to the CPU, asked only when allowed.
+    pub(crate) fn has_avx2(highest: u32, leaf1_ecx: u32, leaf7_ebx: impl FnOnce() -> u32, xcr0: impl FnOnce() -> u32) -> bool {
+        let avx = (1 << 27) | (1 << 28);
+        if highest < 7 || leaf1_ecx & avx != avx {
+            return false;
+        }
+        if leaf7_ebx() & (1 << 5) == 0 {
+            return false;
+        }
+        xcr0() & 0b110 == 0b110
+    }
+
+    /// `mix_row`'s eight at a time: how many it did, a multiple of 8.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have AVX2, and the system must save its registers
+    /// (`avx2`).
+    #[target_feature(enable = "avx2")]
+    unsafe fn mix_row_avx2(under: &mut [u32], over: &[u32], alpha: u8) -> usize {
+        let count = under.len().min(over.len()) & !7;
+        let zero = _mm256_setzero_si256();
+        let a = _mm256_set1_epi16(i16::from(alpha));
+        let b = _mm256_set1_epi16(255 - i16::from(alpha));
+        let half = _mm256_set1_epi16(128);
+        let colours = _mm256_set1_epi32(0x00FF_FFFF);
+        let mut i = 0;
+        while i < count {
+            // SAFETY: pixels i..i + 8, with i + 8 <= count, no more than
+            // either slice's length; unaligned loads and stores.
+            unsafe {
+                let u = _mm256_loadu_si256(under.as_ptr().add(i).cast());
+                let o = _mm256_loadu_si256(over.as_ptr().add(i).cast());
+                // unpack and pack work within each 128-bit half, so each
+                // pixel comes back where it was.
+                let low = mix16(_mm256_unpacklo_epi8(u, zero), _mm256_unpacklo_epi8(o, zero), a, b, half);
+                let high = mix16(_mm256_unpackhi_epi8(u, zero), _mm256_unpackhi_epi8(o, zero), a, b, half);
+                let mixed = _mm256_and_si256(_mm256_packus_epi16(low, high), colours);
+                _mm256_storeu_si256(under.as_mut_ptr().add(i).cast(), mixed);
+            }
+            i += 8;
+        }
+        count
+    }
+
+    /// Sixteen channels in 16-bit lanes, as `mix8`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn mix16(under: __m256i, over: __m256i, a: __m256i, b: __m256i, half: __m256i) -> __m256i {
+        let t = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(over, a), _mm256_mullo_epi16(under, b)), half);
+        _mm256_srli_epi16::<8>(_mm256_add_epi16(t, _mm256_srli_epi16::<8>(t)))
+    }
+
+    pub(crate) fn mix_row_sse2(under: &mut [u32], over: &[u32], alpha: u8) -> usize {
         let count = under.len().min(over.len()) & !3;
         // SAFETY: SSE2 is on for this build (the module's cfg), so these
         // instructions exist. Each load and store is unaligned
@@ -840,9 +1197,23 @@ mod simd {
 /// is the final shift and the narrowing in one.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod simd {
+    use super::Way;
     use core::arch::aarch64::*;
 
-    pub(crate) fn mix_row(under: &mut [u32], over: &[u32], alpha: u8) -> usize {
+    /// NEON's four pixels at a time, in every AArch64 that runs
+    /// TheTaaJ's programs; under test, as the test asks.
+    pub(crate) fn way() -> Way {
+        #[cfg(test)]
+        return super::tests::narrowed(Way::Four);
+        #[cfg(not(test))]
+        Way::Four
+    }
+
+    /// Mixed `way`'s way: how many pixels it did, a multiple of four.
+    pub(crate) fn mix_row(way: Way, under: &mut [u32], over: &[u32], alpha: u8) -> usize {
+        if way == Way::Scalar {
+            return 0;
+        }
         let count = under.len().min(over.len()) & !3;
         // SAFETY: NEON is on for this build (the module's cfg). Each
         // load and store covers pixels i..i + 4, with i + 4 <= count,
@@ -868,6 +1239,28 @@ mod simd {
         count
     }
 
+    /// `avg_row`'s way: how many it did, a multiple of four; all three
+    /// slices are one length.
+    pub(crate) fn avg_row(way: Way, out: &mut [u32], a: &[u32], b: &[u32]) -> usize {
+        if way == Way::Scalar {
+            return 0;
+        }
+        let count = out.len() & !3;
+        // SAFETY: NEON is on for this build. Each load and store covers
+        // pixels i..i + 4 <= count <= each slice's length; `vld1q_u8`
+        // and `vst1q_u8` need no alignment.
+        unsafe {
+            let mut i = 0;
+            while i < count {
+                let x = vld1q_u8(a.as_ptr().add(i).cast());
+                let y = vld1q_u8(b.as_ptr().add(i).cast());
+                vst1q_u8(out.as_mut_ptr().add(i).cast(), vrhaddq_u8(x, y));
+                i += 4;
+            }
+        }
+        count
+    }
+
     /// Eight channel bytes mixed and rounded as `mix_bytes` does.
     #[inline(always)]
     fn mix8(under: uint8x8_t, over: uint8x8_t, a: uint8x8_t, b: uint8x8_t, half: uint16x8_t) -> uint8x8_t {
@@ -883,7 +1276,17 @@ mod simd {
 /// pixel goes through `mix_bytes`.
 #[cfg(not(any(all(target_arch = "x86_64", target_feature = "sse2"), all(target_arch = "aarch64", target_feature = "neon"))))]
 mod simd {
-    pub(crate) fn mix_row(_under: &mut [u32], _over: &[u32], _alpha: u8) -> usize {
+    use super::Way;
+
+    pub(crate) fn way() -> Way {
+        Way::Scalar
+    }
+
+    pub(crate) fn mix_row(_way: Way, _under: &mut [u32], _over: &[u32], _alpha: u8) -> usize {
+        0
+    }
+
+    pub(crate) fn avg_row(_way: Way, _out: &mut [u32], _a: &[u32], _b: &[u32]) -> usize {
         0
     }
 }
@@ -950,7 +1353,7 @@ mod tests {
                 let under = vec![0x5A00_0000 | u | (255 - u) << 8 | u << 16; over.len()];
                 let want = mixed_one_by_one(&under, &over, alpha);
                 let mut pixels = under.clone();
-                let done = simd::mix_row(&mut pixels, &over, alpha);
+                let done = simd::mix_row(simd::way(), &mut pixels, &over, alpha);
                 assert_eq!(&pixels[..done], &want[..done], "alpha {alpha}, under {u}");
                 assert_eq!(&pixels[done..], &under[done..], "the SIMD path went past what it said it did");
                 simd_did += done;
@@ -967,11 +1370,389 @@ mod tests {
     }
 
     #[test]
+    fn a_shade_is_mix_a_pixel_at_a_time_cut_to_the_surface() {
+        // gui-fast-1: `shade` against the get, mix, put it replaced -
+        // on XRGB8888 (`mix_bytes`) and on RGB565 (`mix`), a rectangle
+        // reaching off the surface, alphas 0 to 255 across it.
+        let rgb565 = Format { red_size: 5, red_shift: 11, green_size: 6, green_shift: 5, blue_size: 5, blue_shift: 0 };
+        for format in [Format::XRGB8888, rgb565] {
+            let mut pixels = canvas(12, 16);
+            let mut want = pixels.clone();
+            // 0 (left as it is) and 255 (the colour) among them.
+            let alpha = |x: i32, y: i32| match (x + y) % 7 {
+                0 => 0,
+                1 => 255,
+                _ => ((x * 37 + y * 101) & 0xFF) as u8,
+            };
+            let rect = Rect::new(-3, 2, 14, 20);
+            Surface::new(&mut pixels, 16, 12, 16).unwrap().shade(rect, 0x0012_3456, &format, alpha);
+            let mut slow = Surface::new(&mut want, 16, 12, 16).unwrap();
+            let area = rect.clip(&slow.bounds());
+            for y in area.y..area.y + area.height as i32 {
+                for x in area.x..area.x + area.width as i32 {
+                    let a = alpha(x, y);
+                    if a != 0 {
+                        let under = slow.get(x, y).unwrap();
+                        slow.put(x, y, format.mix(under, 0x0012_3456, a));
+                    }
+                }
+            }
+            assert_eq!(pixels, want);
+        }
+    }
+
+    #[test]
+    fn a_mean_of_rows_is_each_byte_s_rounded_mean_in_every_way() {
+        for (a, b) in [(0u32, 0u32), (0xFFFF_FFFF, 0), (0x0102_0304, 0x0403_0201), (0x00FF_00FF, 0x0001_0001), (0x8080_8080, 0x7F7F_7F7F)] {
+            let want = (0..4).fold(0u32, |out, k| {
+                let (x, y) = ((a >> (8 * k)) & 0xFF, (b >> (8 * k)) & 0xFF);
+                out | ((x + y + 1) / 2) << (8 * k)
+            });
+            assert_eq!((avg_bytes(a, b), avg_bytes(b, a)), (want, want), "{a:08x} {b:08x}");
+        }
+        // Every pair of byte values, and rows of each length to 40 (the
+        // SIMD widths and their rests), each way.
+        let values: Vec<u32> = (0..256u32).map(|v| v * 0x0101_0101 ^ 0x00FF_0000).collect();
+        let exact = |a: u32, b: u32| (0..4).fold(0u32, |w, s| w | ((((a >> (8 * s)) & 0xFF) + ((b >> (8 * s)) & 0xFF) + 1) / 2) << (8 * s));
+        for ask in [Ask::Scalar, Ask::Four, Ask::Widest] {
+            with_way(ask, || {
+                for &x in values.iter().step_by(if cfg!(debug_assertions) { 5 } else { 1 }) {
+                    let a: Vec<u32> = (0..256u32).map(|k| x.rotate_left(k % 32)).collect();
+                    let mut out = vec![0u32; 256];
+                    avg_row(&mut out, &a, &values);
+                    for k in 0..256 {
+                        assert_eq!(out[k], exact(a[k], values[k]), "{ask:?} {k}");
+                    }
+                }
+                for length in 0..40usize {
+                    let a: Vec<u32> = (0..length as u32).map(|k| k.wrapping_mul(0x9E37_79B9)).collect();
+                    let b: Vec<u32> = (0..length as u32 + 3).map(|k| k.wrapping_mul(0x85EB_CA6B)).collect();
+                    let mut out = vec![7u32; length + 1];
+                    avg_row(&mut out, &a, &b);
+                    assert!((0..length).all(|k| out[k] == avg_bytes(a[k], b[k])), "{ask:?} {length}");
+                    assert_eq!(out[length], 7, "as far as the shortest");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_scaled_blend_takes_the_nearest_pixel_in_every_way() {
+        // look-1: `blend_scaled` against the same worked out a pixel at a
+        // time - shrunk (a ghost at 90%), the same size, stretched; cut
+        // by the surface; XRGB8888 through each way of `mix_row`, rows
+        // wider than WIDE, RGB565, alphas 0 to 255.
+        let rgb565 = Format { red_size: 5, red_shift: 11, green_size: 6, green_shift: 5, blue_size: 5, blue_shift: 0 };
+        let source: Vec<u32> = (0..1200u32 * 6).map(|n| n.wrapping_mul(0x9E37_79B9) & 0x00FF_FFFF).collect();
+        let image = Image::new(&source, 1200, 6, 1200).unwrap();
+        let mut asks = vec![Ask::Scalar, Ask::Four];
+        if simd::way() != Way::Four {
+            asks.push(Ask::Widest);
+        }
+        let cases = [
+            (Rect::new(0, 0, 100, 6), Rect::new(5, 0, 90, 5)),
+            (Rect::new(10, 1, 50, 4), Rect::new(-7, -1, 50, 4)),
+            (Rect::new(0, 0, 30, 3), Rect::new(3, 2, 77, 9)),
+            (Rect::new(0, 0, 1200, 6), Rect::new(-40, 1, 1180, 6)),
+            (Rect::new(1190, 4, 40, 40), Rect::new(0, 0, 9, 9)),
+        ];
+        for ask in asks {
+            for format in [Format::XRGB8888, rgb565] {
+                for alpha in [0u8, 1, 128, 230, 255] {
+                    for (from, to) in cases {
+                        let mut pixels = canvas(12, 1200);
+                        let mut want = pixels.clone();
+                        with_way(ask, || Surface::new(&mut pixels, 1200, 12, 1200).unwrap().blend_scaled(&image, from, to, alpha, &format));
+                        let from = from.clip(&image.bounds());
+                        let mut slow = Surface::new(&mut want, 1200, 12, 1200).unwrap();
+                        let area = to.clip(&slow.bounds());
+                        if alpha != 0 && !from.is_empty() {
+                            for y in area.y..area.y + area.height as i32 {
+                                for x in area.x..area.x + area.width as i32 {
+                                    // The source pixel under the destination
+                                    // pixel's centre, in 16.16 steps - within a
+                                    // pixel of the exact one (checked).
+                                    let near = |d: i32, size: u32, onto: u32| {
+                                        let step = (u64::from(size) << 16) / u64::from(onto);
+                                        let fixed = ((d as u64 * step + step / 2) >> 16).min(u64::from(size) - 1);
+                                        let exact = ((2 * d + 1) as u64 * u64::from(size)) / (2 * u64::from(onto));
+                                        assert!(fixed.abs_diff(exact.min(u64::from(size) - 1)) <= 1);
+                                        fixed
+                                    };
+                                    let (sx, sy) = (near(x - to.x, from.width, to.width), near(y - to.y, from.height, to.height));
+                                    let over = source[(from.y as usize + sy as usize) * 1200 + from.x as usize + sx as usize];
+                                    let under = slow.get(x, y).unwrap();
+                                    slow.put(x, y, format.mix(under, over, alpha));
+                                }
+                            }
+                        }
+                        assert_eq!(pixels, want, "{ask:?}, {from:?} to {to:?}, alpha {alpha}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_darkening_is_a_shade_of_black_in_every_way() {
+        // look-1: `darken` against `shade` with one alpha - XRGB8888
+        // through each way `mix_row` has (rows longer than its 64-pixel
+        // pieces, and not a multiple of 4 or 8), RGB565 and the two ends
+        // through `shade` itself - a rectangle reaching off the surface.
+        let rgb565 = Format { red_size: 5, red_shift: 11, green_size: 6, green_shift: 5, blue_size: 5, blue_shift: 0 };
+        let mut asks = vec![Ask::Scalar, Ask::Four];
+        if simd::way() != Way::Four {
+            asks.push(Ask::Widest);
+        }
+        for ask in asks {
+            for format in [Format::XRGB8888, rgb565] {
+                for alpha in [0u8, 1, 64, 96, 127, 200, 254, 255] {
+                    let mut pixels = canvas(9, 150);
+                    let mut want = pixels.clone();
+                    let rect = Rect::new(-5, 2, 147, 20);
+                    with_way(ask, || Surface::new(&mut pixels, 150, 9, 150).unwrap().darken(rect, &format, alpha));
+                    Surface::new(&mut want, 150, 9, 150).unwrap().shade(rect, 0, &format, |_, _| alpha);
+                    assert_eq!(pixels, want, "{ask:?}, alpha {alpha}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moving_down_is_moving_up_the_other_way() {
+        // A part cut by the surface's bottom and left edges, moved down 3
+        // rows: each row has the one 3 above it, the top 3 kept, nothing
+        // outside the part touched.
+        let (width, height, stride) = (10u32, 8u32, 12usize);
+        let mut pixels = canvas(height, stride);
+        let before = pixels.clone();
+        let rect = Rect::new(-2, 2, 7, 9);
+        Surface::new(&mut pixels, width, height, stride).unwrap().move_down(rect, 3);
+        for y in 0..height as usize {
+            for x in 0..stride {
+                let inside = x < 5 && (2..8).contains(&y);
+                let want = if inside && y >= 5 { before[(y - 3) * stride + x] } else { before[y * stride + x] };
+                assert_eq!(pixels[y * stride + x], want, "({x}, {y})");
+            }
+        }
+        // As far as the part is high, or further: nothing.
+        let mut same = before.clone();
+        Surface::new(&mut same, width, height, stride).unwrap().move_down(rect, 6);
+        assert_eq!(same, before);
+    }
+
+    /// The SSE2 path alone (gui-fast-1): on a CPU with AVX2 `mix_row`
+    /// leaves it only a row's last few pixels.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn mixing_four_at_a_time_without_avx2_is_mix_bytes_for_every_value() {
+        let step = if cfg!(debug_assertions) { 15 } else { 1 };
+        let over: Vec<u32> = (0..256u32).step_by(step).map(|o| 0xAB00_0000 | o | o << 8 | (255 - o) << 16).collect();
+        for alpha in 1..255u8 {
+            for u in (0..256u32).step_by(step) {
+                let under: Vec<u32> = over.iter().map(|_| 0x5500_0000 | u | (255 - u) << 8 | u << 16).collect();
+                let want = mixed_one_by_one(&under, &over, alpha);
+                let mut pixels = under.clone();
+                let done = simd::mix_row_sse2(&mut pixels, &over, alpha);
+                assert_eq!(done, over.len() & !3);
+                assert_eq!(&pixels[..done], &want[..done], "alpha {alpha}, under {u}");
+                assert_eq!(&pixels[done..], &under[done..]);
+            }
+        }
+    }
+
+    #[test]
     fn the_display_s_check_of_the_mix_passes_here() {
-        assert_eq!(mix_check(), (254 * 4 * 16, 0));
+        for ask in [Ask::Scalar, Ask::Four, Ask::Widest] {
+            assert_eq!(with_way(ask, mix_check), (254 * 4 * 16, 0), "{ask:?}");
+        }
         if cfg!(target_arch = "x86_64") {
             assert_eq!(MIX_SIMD, "SSE2");
         }
+    }
+
+    /// How narrow a way a test asks `simd::way` for (batch2-gui-fix-1):
+    /// one pixel at a time, four (SSE2 or NEON), or the widest this CPU
+    /// has - never wider than it has. Each test thread its own.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Ask {
+        Scalar,
+        Four,
+        Widest,
+    }
+
+    std::thread_local! {
+        static ASKED: core::cell::Cell<Ask> = const { core::cell::Cell::new(Ask::Widest) };
+    }
+
+    /// `widest`, the CPU's, narrowed to what this thread's test asks.
+    #[cfg_attr(not(any(all(target_arch = "x86_64", target_feature = "sse2"), all(target_arch = "aarch64", target_feature = "neon"))), allow(dead_code))]
+    pub(crate) fn narrowed(widest: Way) -> Way {
+        match ASKED.with(core::cell::Cell::get) {
+            Ask::Widest => widest,
+            Ask::Four if widest != Way::Scalar => Way::Four,
+            _ => Way::Scalar,
+        }
+    }
+
+    /// `run` with `simd::way` narrowed to `ask` on this thread.
+    fn with_way<T>(ask: Ask, run: impl FnOnce() -> T) -> T {
+        struct Back;
+        impl Drop for Back {
+            fn drop(&mut self) {
+                ASKED.with(|asked| asked.set(Ask::Widest));
+            }
+        }
+        ASKED.with(|asked| asked.set(ask));
+        let _back = Back;
+        run()
+    }
+
+    /// Whether this CPU mixes eight at a time; if not, the line the
+    /// AVX2 tests print as they pass over it.
+    fn avx2_here() -> bool {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if simd::avx2().is_some() {
+            return true;
+        }
+        // No AVX2 way is built for other CPUs: nothing passed over.
+        if !cfg!(all(target_arch = "x86_64", target_feature = "sse2")) {
+            return false;
+        }
+        eprintln!("skipped: the AVX2 blend is not tested - this CPU has no AVX2 (or its system does not save the YMM registers)");
+        false
+    }
+
+    /// Rows of every width from 0 to 41 (more than five of AVX2's
+    /// eight and ten of SSE2's four, so every tail length), starting at
+    /// each of the first nine places (unaligned loads), at alphas 0 and
+    /// 255 and between, with black, white and scattered pixels: each
+    /// pixel as `mix_bytes` makes it, nothing either side touched, and
+    /// `simd::mix_row` doing `done` of them.
+    fn check_way_on_edges(ask: Ask, done: impl Fn(usize) -> usize) {
+        let mut under_all: Vec<u32> = (0..64u32).map(|n| n.wrapping_mul(0x9E37_79B9)).collect();
+        let mut over_all: Vec<u32> = (0..64u32).map(|n| n.wrapping_mul(0x85EB_CA6B) ^ 0x00F0_0F0F).collect();
+        for n in (0..64).step_by(5) {
+            (under_all[n], over_all[n]) = (0xFFFF_FFFF, 0);
+            (under_all[n + 2], over_all[n + 2]) = (0, 0x00FF_FFFF);
+        }
+        with_way(ask, || {
+            for alpha in [0u8, 1, 2, 77, 127, 128, 129, 199, 254, 255] {
+                for start in 0..9 {
+                    for width in 0..42 {
+                        let range = start..start + width;
+                        let want_row = mixed_one_by_one(&under_all[range.clone()], &over_all[range.clone()], alpha);
+                        let mut want = under_all.clone();
+                        want[range.clone()].copy_from_slice(&want_row);
+                        let mut pixels = under_all.clone();
+                        mix_row(&mut pixels[range.clone()], &over_all[range.clone()], alpha);
+                        assert_eq!(pixels, want, "{ask:?}: alpha {alpha}, start {start}, width {width}");
+                        let mut pixels = under_all.clone();
+                        let did = simd::mix_row(simd::way(), &mut pixels[range.clone()], &over_all[range.clone()], alpha);
+                        assert_eq!(did, done(width), "{ask:?}: width {width}");
+                        want[start + did..].copy_from_slice(&under_all[start + did..]);
+                        assert_eq!(pixels, want, "{ask:?}: alpha {alpha}, start {start}, width {width}: only what it said it did");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn one_at_a_time_when_asked_is_mix_bytes_on_every_edge() {
+        with_way(Ask::Scalar, || {
+            assert_eq!(simd::way(), Way::Scalar);
+            assert_eq!(mix_simd(), "none");
+        });
+        check_way_on_edges(Ask::Scalar, |_| 0);
+    }
+
+    #[test]
+    fn four_at_a_time_when_asked_is_mix_bytes_on_every_edge() {
+        let simd = cfg!(any(all(target_arch = "x86_64", target_feature = "sse2"), all(target_arch = "aarch64", target_feature = "neon")));
+        with_way(Ask::Four, || {
+            assert_eq!(simd::way(), if simd { Way::Four } else { Way::Scalar });
+            assert_eq!(mix_simd(), MIX_SIMD);
+        });
+        check_way_on_edges(Ask::Four, |width| if simd { width & !3 } else { 0 });
+    }
+
+    #[test]
+    fn eight_at_a_time_where_the_cpu_has_avx2_is_mix_bytes_on_every_edge() {
+        if !avx2_here() {
+            return;
+        }
+        with_way(Ask::Widest, || {
+            assert!(matches!(simd::way(), Way::Avx2(_)));
+            assert_eq!(mix_simd(), "AVX2");
+        });
+        // Eight at a time, then the last 4 to 7 through SSE2: all but
+        // the last 0 to 3, as SSE2 alone.
+        check_way_on_edges(Ask::Widest, |width| width & !3);
+    }
+
+    #[test]
+    fn every_way_mixes_every_value_as_mix_bytes() {
+        // Every channel value under and over at every alpha, 0 and 255
+        // too, through each way: one at a time, four, and AVX2's eight
+        // where the CPU has it. Rows of 256 / 18 pixels: a tail too.
+        let step = if cfg!(debug_assertions) { 15 } else { 1 };
+        let over: Vec<u32> = (0..256u32).step_by(step).map(|o| 0xC300_0000 | o | o << 8 | (255 - o) << 16).collect();
+        let mut asks = vec![Ask::Scalar, Ask::Four];
+        if avx2_here() {
+            asks.push(Ask::Widest);
+        }
+        for ask in asks {
+            with_way(ask, || {
+                for alpha in 0..=255u8 {
+                    for u in (0..256u32).step_by(step) {
+                        let under = vec![0x3C00_0000 | u | (255 - u) << 8 | u << 16; over.len()];
+                        let mut pixels = under.clone();
+                        mix_row(&mut pixels, &over, alpha);
+                        assert_eq!(pixels, mixed_one_by_one(&under, &over, alpha), "{ask:?}: alpha {alpha}, under {u}");
+                    }
+                }
+            });
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn the_cpu_is_asked_for_avx2_once_and_its_answer_kept() {
+        use core::sync::atomic::AtomicU8;
+        for answer in [false, true] {
+            let cell = AtomicU8::new(0);
+            let mut asked = 0;
+            assert_eq!(
+                simd::kept(&cell, || {
+                    asked += 1;
+                    answer
+                }),
+                answer
+            );
+            assert_eq!(simd::kept(&cell, || unreachable!("asked again")), answer);
+            assert_eq!(asked, 1);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn avx2_only_where_the_cpu_and_its_system_both_have_it() {
+        let (avx, osxsave, leaf7_avx2, xcr0_both) = ((1 << 28) | (1 << 27), 1 << 27, 1 << 5, 0b111);
+        let never = || -> u32 { unreachable!("a question the CPU may not be asked here") };
+        // No leaf 7, or no AVX or OSXSAVE: leaf 7 and XCR0 not asked.
+        assert!(!simd::has_avx2(6, avx, never, never));
+        assert!(!simd::has_avx2(7, osxsave, never, never));
+        assert!(!simd::has_avx2(7, 1 << 28, never, never));
+        // No AVX2 in leaf 7: XCR0 not asked.
+        assert!(!simd::has_avx2(7, avx, || !leaf7_avx2, never));
+        // The system saves SSE's registers but not AVX's, or AVX's only.
+        assert!(!simd::has_avx2(7, avx, || leaf7_avx2, || 0b011));
+        assert!(!simd::has_avx2(13, avx, || leaf7_avx2, || 0b101));
+        assert!(simd::has_avx2(7, avx, || leaf7_avx2, || xcr0_both));
+        assert!(simd::has_avx2(0x20, u32::MAX, || u32::MAX, || u32::MAX));
+        // This CPU's own answer, as the standard library finds it.
+        assert_eq!(simd::avx2().is_some(), std::is_x86_feature_detected!("avx2"));
     }
 
     #[test]

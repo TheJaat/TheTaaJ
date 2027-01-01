@@ -44,10 +44,13 @@
 
 extern crate alloc;
 
+pub mod accent;
 pub mod animation;
+pub mod blur;
 pub mod apps;
 pub mod calc;
 pub mod canvas;
+pub mod cells;
 pub mod chooser;
 pub mod compose;
 pub mod choosers;
@@ -61,23 +64,30 @@ pub mod glyphs;
 pub mod launcher;
 pub mod limits;
 pub mod look;
+pub mod pack;
 pub mod popup;
 pub mod idle;
 pub mod ime_credit;
 pub mod protocol;
 pub mod screen;
+pub mod shadow;
 pub mod spoken;
 pub mod subpixel;
 pub mod terminal;
 pub mod text;
 pub mod theme;
 pub mod toolkit;
+pub mod tooltip;
 pub mod trusted;
 // libtaajui's core and C names (K275, k275-capi-1): only with the `c`
 // feature, which only the taajui crate turns on - libc and the Rust
 // programs never carry its #[no_mangle] names.
 #[cfg(feature = "c")]
 pub mod ui;
+// The text view: libtaajui's text box, and the Rust toolkit's TextArea
+// (widgets-1) - so built without the `c` feature too.
+#[path = "ui/textview.rs"]
+pub mod textview;
 pub mod wallpaper;
 pub mod widgets;
 pub mod wm;

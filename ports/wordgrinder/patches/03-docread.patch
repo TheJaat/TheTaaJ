@@ -1,0 +1,260 @@
+diff -ruN a/build.lua b/build.lua
+--- a/build.lua
++++ b/build.lua
+@@ -353,6 +353,7 @@
+         "tests/load-0.6-v6.lua",
+         "tests/load-0.6.lua",
+         "tests/load-0.7.2.lua",
++        "tests/load-docx-through-docread.lua",
+         "tests/load-failed.lua",
+         "tests/move-while-selected.lua",
+         "tests/numbered-lists.lua",
+diff -ruN a/src/c/zip.c b/src/c/zip.c
+--- a/src/c/zip.c
++++ b/src/c/zip.c
+@@ -7,6 +7,7 @@
+ #include <zlib.h>
+ #include "unzip.h"
+ #include "zip.h"
++#include "docread.h"
+ 
+ static const int STACKSIZE = 64;
+ 
+@@ -198,12 +199,34 @@
+ 	return 1;
+ }
+ 
++/* TheTaaJ: wg.docread(bytes) - a Word (.docx) or OpenDocument (.odt)
++ * file's bytes as Markdown, through docread (ports/docread); or nil and
++ * why it was refused. */
++static int docread_cb(lua_State* L)
++{
++	size_t size;
++	const char* data = luaL_checklstring(L, 1, &size);
++	char* out = NULL;
++	size_t outsize = 0;
++	char why[256];
++	if (docread_memory(data, size, DOCREAD_MARKDOWN, NULL, &out, &outsize, why, sizeof why) != DOCREAD_OK)
++	{
++		lua_pushnil(L);
++		lua_pushstring(L, why);
++		return 2;
++	}
++	lua_pushlstring(L, out, outsize);
++	free(out);
++	return 1;
++}
++
+ void zip_init(void)
+ {
+ 	const static luaL_Reg funcs[] =
+ 	{
+ 		{ "compress",                  compress_cb },
+ 		{ "decompress",                decompress_cb },
++		{ "docread",                   docread_cb },
+ 		{ "readfromzip",               readfromzip_cb },
+ 		{ "writezip",                  writezip_cb },
+ 		{ NULL,                        NULL }
+diff -ruN a/src/lua/cli.lua b/src/lua/cli.lua
+--- a/src/lua/cli.lua
++++ b/src/lua/cli.lua
+@@ -10,6 +10,7 @@
+ {
+ 	["wg"] = Cmd.LoadDocumentSet,
+ 	["odt"] = Cmd.ImportODTFile,
++	["docx"] = Cmd.ImportDOCXFile,
+ 	["html"] = Cmd.ImportHTMLFile,
+ 	["txt"] = Cmd.ImportTextFile 
+ }
+diff -ruN a/src/lua/fileio.lua b/src/lua/fileio.lua
+--- a/src/lua/fileio.lua
++++ b/src/lua/fileio.lua
+@@ -601,7 +601,23 @@
+ 	return d
+ end
+ 
++-- TheTaaJ: the importer for a file that is not a document set, by its
++-- extension, or nil.
++function ImporterForFilename(filename)
++	local extension = filename:lower():match("%.([a-z]+)$")
++	if extension == "docx" then
++		return Cmd.ImportDOCXFile
++	elseif extension == "odt" then
++		return Cmd.ImportODTFile
++	end
++	return nil
++end
++
+ function Cmd.LoadDocumentSet(filename)
++	-- (An import adds a document: the set is not erased.)
++	if filename and ImporterForFilename(filename) then
++		return ImporterForFilename(filename)(filename)
++	end
+ 	if not ConfirmDocumentErasure() then
+ 		return false
+ 	end
+@@ -613,6 +629,13 @@
+ 		end
+ 	end
+ 
++	-- TheTaaJ: a Word or OpenDocument file is imported into the set as a
++	-- new document (docread for .docx), not loaded as a set.
++	local importer = ImporterForFilename(filename)
++	if importer then
++		return importer(filename)
++	end
++
+ 	ImmediateMessage("Loading...")
+ 	local d, e = loaddocument(filename)
+ 	if not d then
+diff -ruN a/src/lua/import/docx.lua b/src/lua/import/docx.lua
+--- a/src/lua/import/docx.lua
++++ b/src/lua/import/docx.lua
+@@ -0,0 +1,35 @@
++-- TheTaaJ: Word (.docx) files imported through docread (ports/docread),
++-- which reads them as Markdown, fed to WordGrinder's own Markdown
++-- importer.
++
++local DocRead = wg.docread
++
++-- A stream of a string, as much of a file as ImportMarkdownFileFromStream
++-- reads (fp:read("*a")).
++local function StringStream(s)
++	return {
++		read = function(self, what)
++			local all = s
++			s = ""
++			return all
++		end,
++	}
++end
++
++function Cmd.ImportDOCXFileFromStream(fp)
++	local bytes = fp:read("*a")
++	if not bytes then
++		return nil
++	end
++	local markdown, why = DocRead(bytes)
++	if not markdown then
++		-- (False: said here, not again by ImportFileWithUI.)
++		ModalMessage("Import failed", "docread: "..(why or "the file could not be read"))
++		return false
++	end
++	return Cmd.ImportMarkdownFileFromStream(StringStream(markdown))
++end
++
++function Cmd.ImportDOCXFile(filename)
++	return ImportFileWithUI(filename, "Import Word (DOCX) File", Cmd.ImportDOCXFileFromStream)
++end
+diff -ruN a/src/lua/import.lua b/src/lua/import.lua
+--- a/src/lua/import.lua
++++ b/src/lua/import.lua
+@@ -91,12 +91,19 @@
+ 
+ 	local fp = io.open(filename)
+ 	if not fp then
++		-- (TheTaaJ: said, not a silent failure.)
++		ModalMessage("Import failed", "The file '"..filename.."' could not be opened.")
++		QueueRedraw()
+ 		return nil
+ 	end
+ 
+ 	local document = callback(fp)
+ 	if not document then
+-		ModalMessage(nil, "The import failed, probably because the file could not be found.")
++		-- (TheTaaJ: false from an importer that said why itself.)
++		if document == nil then
++			ModalMessage(nil, "The import failed, probably because the file could not be found.")
++		end
++		fp:close()
+ 		QueueRedraw()
+ 		return false
+ 	end
+@@ -115,6 +122,9 @@
+ 				docname = f
+ 				break
+ 			end
++			-- (TheTaaJ: the next number; it looped for ever at a third
++			-- document of one name.)
++			id = id + 1
+ 		end
+ 	end
+ 
+diff -ruN a/src/lua/main.lua b/src/lua/main.lua
+--- a/src/lua/main.lua
++++ b/src/lua/main.lua
+@@ -145,7 +145,9 @@
+     RedrawScreen()
+ 
+     if filename then
+-        if not Cmd.LoadDocumentSet(filename) then
++        -- (TheTaaJ: not a Word or OpenDocument file's name, whose import
++        -- failed - a save would write a document set over it.)
++        if not Cmd.LoadDocumentSet(filename) and not ImporterForFilename(filename) then
+             -- As a special case, if we tried to load a document from the command line and it
+             -- doesn't exist, then we prime the document name so that saving the file is easy.
+             DocumentSet.name = filename
+diff -ruN a/src/lua/menu.lua b/src/lua/menu.lua
+--- a/src/lua/menu.lua
++++ b/src/lua/menu.lua
+@@ -85,6 +85,7 @@
+ local ImportMenu = CreateMenu("Import new document",
+ {
+ 	{"FIodt",  "O", "Import ODT file...",        nil,         Cmd.ImportODTFile},
++	{"FIdocx", "W", "Import Word (DOCX) file...", nil,       Cmd.ImportDOCXFile},
+ 	{"FIhtml", "H", "Import HTML file...",       nil,         Cmd.ImportHTMLFile},
+ 	{"FImd",   "M", "Import Markdown file...",   nil,         Cmd.ImportMarkdownFile},
+ 	{"FItxt",  "T", "Import text file...",       nil,         Cmd.ImportTextFile},
+diff -ruN a/tests/load-docx-through-docread.lua b/tests/load-docx-through-docread.lua
+--- a/tests/load-docx-through-docread.lua
++++ b/tests/load-docx-through-docread.lua
+@@ -0,0 +1,49 @@
++-- TheTaaJ (wordgrinder-doc-1): a Word file, written here with
++-- WordGrinder's own zip writer, loaded as File > Load does it: imported
++-- through docread as a new document of the set.
++require("tests/testsuite")
++
++local W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
++local base = os.tmpname()
++local filename = base..".docx"
++AssertEquals(true, wg.writezip(filename, {
++	["[Content_Types].xml"] = '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'..
++		'<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
++	["word/document.xml"] = '<?xml version="1.0"?><w:document '..W..'><w:body>'..
++		'<w:p><w:r><w:t>Hello from Word</w:t></w:r></w:p>'..
++		'<w:p><w:r><w:t xml:space="preserve">Some </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r></w:p>'..
++		'</w:body></w:document>',
++}))
++
++AssertEquals(true, Cmd.LoadDocumentSet(filename))
++DocumentSet:setCurrent(Leafname(filename))
++-- (The Markdown importer starts the document with an empty paragraph.)
++AssertEquals("\nHello from Word\nSome bold\n", Cmd.ExportToTextString())
++AssertEquals(true, Cmd.ExportToHTMLString():find("Some <b>bold</b>", 1, true) ~= nil)
++
++-- An OpenDocument file loads the same way, through WordGrinder's own
++-- importer: the document written out as .odt and loaded back.
++local odt = base..".odt"
++AssertEquals(true, Cmd.ExportODTFile(odt))
++AssertEquals(true, Cmd.LoadDocumentSet(odt))
++DocumentSet:setCurrent(Leafname(odt))
++AssertEquals(true, Cmd.ExportToTextString():find("Hello from Word\nSome bold\n", 1, true) ~= nil)
++os.remove(odt)
++
++-- Not a Word file: refused, nothing added.
++local bad = base.."-bad.docx"
++local fp = io.open(bad, "w")
++fp:write("not a zip")
++fp:close()
++local count = #DocumentSet:getDocumentList()
++AssertEquals(false, Cmd.LoadDocumentSet(bad))
++AssertEquals(count, #DocumentSet:getDocumentList())
++
++-- The same name a third time: a third document, named on.
++AssertEquals(true, Cmd.LoadDocumentSet(filename))
++AssertEquals(true, Cmd.LoadDocumentSet(filename))
++AssertNotNull(DocumentSet.documents[Leafname(filename).."-2"])
++
++os.remove(filename)
++os.remove(bad)
++os.remove(base)

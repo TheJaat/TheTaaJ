@@ -56,7 +56,7 @@ const SHOWN_MAX: usize = 200;
 /// window server (the display's message, and its value) - the settings
 /// window's rows (settings.rs, another lane's) and the shell's `display`
 /// commands, as words.
-const SETTINGS: [(&str, u8, u8); 49] = [
+const SETTINGS: [(&str, u8, u8); 57] = [
     ("pointer speed 0", abi::display::ACCEL, 0),
     ("pointer speed 1", abi::display::ACCEL, 1),
     ("pointer speed 2", abi::display::ACCEL, 2),
@@ -93,6 +93,16 @@ const SETTINGS: [(&str, u8, u8); 49] = [
     ("screen reader on", abi::display::READER, 1),
     ("theme dark", abi::display::THEME, 0),
     ("theme light", abi::display::THEME, 1),
+    // The accent colour (look-1): the palette's place, which the display
+    // turns into the colour (`gui::accent::PALETTE`).
+    ("accent amber", abi::display::ACCENT, 0),
+    ("accent blue", abi::display::ACCENT, 1),
+    ("accent teal", abi::display::ACCENT, 2),
+    ("accent green", abi::display::ACCENT, 3),
+    ("accent purple", abi::display::ACCENT, 4),
+    ("accent pink", abi::display::ACCENT, 5),
+    ("accent red", abi::display::ACCENT, 6),
+    ("accent graphite", abi::display::ACCENT, 7),
     // Subpixel text (K231, m8-small-1).
     ("text grey", abi::display::SUBPIXEL, 0),
     ("text rgb", abi::display::SUBPIXEL, 1),

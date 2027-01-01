@@ -81,8 +81,8 @@ extern "C" {
  * is taken away or changed, MINOR when something is added. The library
  * says its own with taaj_ui_version(). */
 #define TAAJ_UI_VERSION_MAJOR 1
-#define TAAJ_UI_VERSION_MINOR 3 /* 1.1: copy and paste (k275-capi-2); 1.2: the file chooser (k275-chooser-1);
-                                 * 1.3: the theme (k275-theme-1) */
+#define TAAJ_UI_VERSION_MINOR 4 /* 1.1: copy and paste (k275-capi-2); 1.2: the file chooser (k275-chooser-1);
+                                 * 1.3: the theme (k275-theme-1); 1.4: more widgets (widgets-1) */
 
 typedef struct taaj_ui_app taaj_ui_app;
 typedef struct taaj_ui_widget taaj_ui_widget;
@@ -133,9 +133,12 @@ int taaj_ui_app_destroy(taaj_ui_app *app);
 enum taaj_ui_signal {
     TAAJ_UI_SIGNAL_CLICKED = 1,  /* button: clicked, or Enter/space with the focus */
     TAAJ_UI_SIGNAL_TOGGLED = 2,  /* check box: event->checked is the new state */
-    TAAJ_UI_SIGNAL_CHANGED = 3,  /* entry, text view: the text changed */
-    TAAJ_UI_SIGNAL_ACTIVATE = 4, /* entry: Enter; list: a row chosen (event->index) */
-    TAAJ_UI_SIGNAL_SELECTED = 5, /* list: the selected row moved (event->index) */
+    TAAJ_UI_SIGNAL_CHANGED = 3,  /* entry, text view: the text changed; 1.4: a split pane's divider moved,
+                                  * a slider's or spin box's value */
+    TAAJ_UI_SIGNAL_ACTIVATE = 4, /* entry: Enter; list: a row chosen (event->index); 1.4: a menu
+                                  * bar's, menu's or dialog's choice (event->index) */
+    TAAJ_UI_SIGNAL_SELECTED = 5, /* list: the selected row moved (event->index); 1.4: a drop-down,
+                                  * radio buttons, tabs: the user's choice (event->index) */
     TAAJ_UI_SIGNAL_DRAW = 6,     /* drawing area: draw on event->canvas */
     TAAJ_UI_SIGNAL_POINTER = 7,  /* drawing area: x, y (its own), buttons, clicks (wheel) */
     TAAJ_UI_SIGNAL_KEY = 8,      /* drawing area with the focus; a window: a key nothing took */
@@ -253,6 +256,19 @@ taaj_ui_widget *taaj_ui_entry_new(taaj_ui_app *app, uint32_t max);
 int taaj_ui_entry_set_text(taaj_ui_widget *entry, const char *text);
 /* The length in bytes; the text into buffer (snprintf's way). */
 int taaj_ui_entry_get_text(taaj_ui_widget *entry, char *buffer, size_t size);
+/* A password entry (1.4), or a plain one again (0): its characters drawn
+ * as dots, its selection never copied or cut (Ctrl+Shift+C and X do
+ * nothing there), a screen reader told only how many there are
+ * ("password field, 6 characters"), and its characters zeroed in the
+ * library's memory when replaced, cleared (set_text "") or destroyed,
+ * and the library's own copies (of a set_text's string, of a paste)
+ * zeroed too. taaj_ui_entry_get_text gives the text into the caller's
+ * buffer, and keeps no copy: the caller wipes that buffer when done (explicit_bzero
+ * or a volatile loop - memset may be left out by the compiler).
+ * taaj_ui_entry_show_password(entry, 1) shows the text itself (a "show"
+ * toggle; off at first), still never copied nor said. */
+int taaj_ui_entry_set_password(taaj_ui_widget *entry, int on);
+int taaj_ui_entry_show_password(taaj_ui_widget *entry, int show);
 
 taaj_ui_widget *taaj_ui_check_new(taaj_ui_app *app, const char *label, int checked);
 int taaj_ui_check_set(taaj_ui_widget *check, int checked);
@@ -471,6 +487,180 @@ int taaj_ui_canvas_text(taaj_ui_canvas *canvas, int32_t x, int32_t y, const char
  * width * 4), mixed over what is there by its alpha. Each side at most
  * 8192. */
 int taaj_ui_canvas_image(taaj_ui_canvas *canvas, int32_t x, int32_t y, uint32_t width, uint32_t height, const uint8_t *rgba, size_t stride);
+
+/* ---- More widgets (1.4, widgets-1) ------------------------------------------
+ *
+ * Each looks and behaves as the Rust toolkit's of the same name
+ * (gui::widgets): the theme's colours, the accent's shade for the focus
+ * ring and what is chosen, high contrast; usable from the keyboard
+ * alone. A program's own calls (taaj_ui_combo_select ...) send no
+ * signal: only the user's choices do. */
+
+/* A drop-down: a box showing the chosen item, and the list of items that
+ * opens under it - a popup of the display's (K233), or, when the display
+ * refuses one (the window without the focus), drawn over the window.
+ * Keys: Up, Down, Page Up and Down, Home and End choose at once; a
+ * letter chooses the next item starting with it; Enter or space opens
+ * the list, where the same keys move the lit row, Enter or space chooses
+ * it and Escape closes it as it was (Escape is then not sent to the
+ * window's KEY handlers). A click on the box opens or closes it, on a row
+ * chooses it. TAAJ_UI_SIGNAL_SELECTED (event->index) when the user
+ * chooses another item. At most TAAJ_UI_ITEMS_MAX items. */
+taaj_ui_widget *taaj_ui_combo_new(taaj_ui_app *app);
+/* The new item's index; the first item is chosen when it comes. */
+int taaj_ui_combo_append(taaj_ui_widget *combo, const char *text);
+int taaj_ui_combo_count(taaj_ui_widget *combo);
+/* The chosen item, or -1 (no items). */
+int taaj_ui_combo_selected(taaj_ui_widget *combo);
+/* Chooses it (its list closed). TAAJ_UI_ERANGE past the end. */
+int taaj_ui_combo_select(taaj_ui_widget *combo, int index);
+int taaj_ui_combo_get(taaj_ui_widget *combo, int index, char *buffer, size_t size);
+
+/* Radio buttons: one group, one option chosen - one stop of the Tab
+ * order; Up and Left choose the one before, Down and Right the next
+ * (round at the ends), Home and End the first and last; a click chooses.
+ * `vertical`: one under another, else side by side. SELECTED
+ * (event->index) when the user chooses another. The first option added
+ * is chosen. At most TAAJ_UI_ITEMS_MAX. taaj_ui_radio_select sends no
+ * SELECTED. */
+taaj_ui_widget *taaj_ui_radio_new(taaj_ui_app *app, int vertical);
+int taaj_ui_radio_append(taaj_ui_widget *radio, const char *label); /* its index */
+int taaj_ui_radio_selected(taaj_ui_widget *radio);                   /* -1: none */
+int taaj_ui_radio_select(taaj_ui_widget *radio, int index);
+
+/* Tabs: a bar of titles over pages, one shown. Each page is a widget
+ * (often a box) the tabs own, as a container owns what is added to it
+ * (if _append fails, the caller keeps it); every page is laid out under
+ * the bar, only the shown one is drawn, clicked and in the Tab order, and
+ * a widget on another cannot take the focus (taaj_ui_widget_grab_focus:
+ * TAAJ_UI_EINVAL).
+ * With the focus, Left and Right (Home, End) show the page before or
+ * after; from anywhere inside, Ctrl+Tab and Ctrl+Page Down show the
+ * next, Ctrl+Shift+Tab and Ctrl+Page Up the one before (the window's
+ * first tabs when the focus is in none). A page hidden with the focus in
+ * it gives the focus to its tabs. SELECTED (event->index) when the user
+ * shows another page; taaj_ui_tabs_select, the program's own, sends
+ * none. */
+taaj_ui_widget *taaj_ui_tabs_new(taaj_ui_app *app);
+int taaj_ui_tabs_append(taaj_ui_widget *tabs, const char *title, taaj_ui_widget *page); /* its index */
+int taaj_ui_tabs_selected(taaj_ui_widget *tabs);                     /* -1: none */
+int taaj_ui_tabs_select(taaj_ui_widget *tabs, int index);
+
+/* A menu bar (1.4): menus' titles in a row, a box child like any
+ * other (put it first in a vertical box). A press on a title, or F10,
+ * opens its menu under it (F10: the window's first bar, its first menu;
+ * F10 again closes it); Left and Right move to the menu beside, Up, Down
+ * and Enter choose, Escape or a press elsewhere closes. While open it has
+ * the keys and the pointer. ACTIVATE when an entry is chosen:
+ * event->index is TAAJ_UI_MENU_ITEM(menu, item). At most TAAJ_UI_MENU_MAX
+ * menus, and entries in each. */
+#define TAAJ_UI_MENU_MAX 256
+#define TAAJ_UI_MENU_ITEM(menu, item) (((menu) << 16) | (item))
+#define TAAJ_UI_MENU_OF(index) ((index) >> 16)
+#define TAAJ_UI_ITEM_OF(index) ((index) & 0xffff)
+taaj_ui_widget *taaj_ui_menubar_new(taaj_ui_app *app);
+int taaj_ui_menubar_add_menu(taaj_ui_widget *bar, const char *title);           /* its index */
+int taaj_ui_menubar_add_item(taaj_ui_widget *bar, int menu, const char *label); /* its index in the menu */
+
+/* A menu to open at a place (1.4) - under the pointer, a right click's
+ * menu: in no window's tree until taaj_ui_menu_popup opens it over
+ * `window` with its top-left corner at (x, y) of the window (kept
+ * inside it). Then it has the keys and the pointer: Up, Down and Enter
+ * or a click choose - ACTIVATE, event->index the entry - and Escape or a
+ * press outside close it, choosing nothing. It can be opened again.
+ * TAAJ_UI_EBUSY: a menu or dialog is open over the window (or this menu
+ * over another) already; TAAJ_UI_ERANGE: it has no entries. Neither a
+ * menu nor a dialog can be added to a container (TAAJ_UI_EKIND). */
+taaj_ui_widget *taaj_ui_menu_new(taaj_ui_app *app);
+int taaj_ui_menu_append(taaj_ui_widget *menu, const char *label); /* its index */
+int taaj_ui_menu_popup(taaj_ui_widget *menu, taaj_ui_widget *window, int x, int y);
+
+/* A dialog (1.4): a message and a row of at most 4 buttons, shown over
+ * `window` by taaj_ui_dialog_show, in its middle. Until a button is
+ * chosen it has the keys and the pointer (Tab moves among the buttons,
+ * Enter or a click chooses, Escape chooses the last - the "no"): then it
+ * closes, and ACTIVATE says which (event->index). Shown again, it asks
+ * again. TAAJ_UI_EBUSY: a menu or dialog is open over the window (or this
+ * one over another) already; TAAJ_UI_ERANGE: no buttons. A label's text
+ * (at most 64 bytes: longer is TAAJ_UI_ERANGE) is kept until the program ends - the same text
+ * once: at most 256 different labels. */
+taaj_ui_widget *taaj_ui_dialog_new(taaj_ui_app *app, const char *message);
+int taaj_ui_dialog_add_button(taaj_ui_widget *dialog, const char *label); /* its index */
+int taaj_ui_dialog_show(taaj_ui_widget *dialog, taaj_ui_widget *window);
+
+/* A split pane (1.4): two widgets, added by taaj_ui_split_add - the
+ * first (left, or top), then the second (TAAJ_UI_ERANGE when both are
+ * there; a side destroyed leaves its place to the next added) -
+ * either side of a divider: side_by_side 1 puts them left and right, 0
+ * one over the other. The divider starts in the middle; the user drags
+ * it, or gives it the focus (Tab, a click) and moves it with the arrows
+ * (8 pixels; Shift: 64), Home and End. Each side keeps at least 16
+ * pixels. CHANGED when the user moved it. The position is the first
+ * side's size in pixels where it is (before the first layout: the place
+ * asked, or -1 for the middle); taaj_ui_split_set_position is kept within the room, and
+ * sends nothing - a place the room cannot hold yet is kept for a larger
+ * layout, until the user moves the divider. In the Tab order the divider
+ * comes between its two sides' widgets. */
+taaj_ui_widget *taaj_ui_split_new(taaj_ui_app *app, int side_by_side);
+int taaj_ui_split_add(taaj_ui_widget *split, taaj_ui_widget *child);
+int taaj_ui_split_get_position(taaj_ui_widget *split);
+int taaj_ui_split_set_position(taaj_ui_widget *split, int position);
+
+/* A progress bar (1.4): how much of a piece of work is done - `done` of
+ * `total` (0 of 100 at first; a total of 0 is taken as 1, done past it
+ * as all), drawn in the accent's shade with the per cent over it when it
+ * is a line of text high - or, busy, that work goes on: a band that
+ * moves one step at each taaj_ui_progress_pulse (call it every 50 ms or
+ * so while busy). Under reduce motion and high contrast the band stands
+ * still, striped, and pulse says 0. Never focused. _get: thousandths
+ * done, or -1 while busy. A screen reader hears "progress bar, 40 %" or
+ * "progress bar, busy". */
+taaj_ui_widget *taaj_ui_progress_new(taaj_ui_app *app);
+int taaj_ui_progress_set(taaj_ui_widget *bar, uint32_t done, uint32_t total);
+int taaj_ui_progress_set_busy(taaj_ui_widget *bar, int busy);
+int taaj_ui_progress_pulse(taaj_ui_widget *bar); /* 1 moved, 0 not */
+int taaj_ui_progress_get(taaj_ui_widget *bar);
+
+/* A slider (1.4): a value from min to max in steps (a max under min is
+ * min; a step under 1 is 1; max is always reachable), dragged along its
+ * track - across, or up and down with vertical 1 (up is more). Keys:
+ * Left/Down a step less, Right/Up a step more, Page Down/Up a tenth of
+ * the range, Home and End the ends; the wheel steps. CHANGED when the
+ * user moved it; taaj_ui_slider_set (kept in the range, on a step) sends
+ * nothing. _get puts the value in *value: 0, or TAAJ_UI_EINVAL for a NULL
+ * value. */
+taaj_ui_widget *taaj_ui_slider_new(taaj_ui_app *app, int min, int max, int step, int vertical);
+int taaj_ui_slider_get(taaj_ui_widget *slider, int *value);
+int taaj_ui_slider_set(taaj_ui_widget *slider, int value);
+
+/* A spin box (1.4): a whole number from min to max, typed (digits, and
+ * a minus first when min is below 0) or stepped: Up and Down, Page Up
+ * and Page Down (ten steps), its two buttons, the wheel. What is typed is
+ * taken at Enter, an arrow, a button, or the focus leaving (Tab, a press,
+ * taaj_ui_widget_grab_focus, its page put away) - outside the range at
+ * the nearest end, not a number the value as it was; kept in the range,
+ * not put on a step (the steps are what the keys and buttons move by).
+ * CHANGED when the value changed; _set sends nothing; _get as the
+ * slider's. It starts at 0 if that is in the range, else at min. */
+taaj_ui_widget *taaj_ui_spin_new(taaj_ui_app *app, int min, int max, int step);
+int taaj_ui_spin_get(taaj_ui_widget *spin, int *value);
+int taaj_ui_spin_set(taaj_ui_widget *spin, int value);
+
+/* A tooltip for any widget (NULL or "": none): shown, in a popup of the
+ * display's under the widget, when the pointer has rested on it for 600
+ * ms, or the keys (Tab) moved the focus to it 600 ms ago; gone with a
+ * press, a key, Escape (which it then takes), or the pointer moving off.
+ * One line, at most 38 characters shown. Not for a window or a canvas
+ * (TAAJ_UI_EKIND). A window with tooltips is told every move of the
+ * pointer; one without, only those with a button held. */
+int taaj_ui_widget_set_tooltip(taaj_ui_widget *widget, const char *text);
+
+/* What a screen reader says of the widget - its text, what it is, its
+ * state ("red, combo box, 1 of 3"; "OK, button") - snprintf's way. The
+ * display's reader does not read libtaajui's windows yet: this is for a
+ * program that says it itself, and for tests. TAAJ_UI_EKIND for a box, a
+ * scroll area, a drawing area, a window. */
+int taaj_ui_widget_get_spoken(taaj_ui_widget *widget, char *buffer, size_t size);
 
 /* The size of text in the toolkit's font, in pixels (one line). */
 int taaj_ui_text_size(const char *utf8, uint32_t *width, uint32_t *height);

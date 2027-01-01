@@ -25,6 +25,30 @@ use crate::toolkit::{text_height, Button, Press, Theme, GLYPH_WIDTH, TEXT_SCALE}
 /// font's height.
 pub const CELL_WIDTH: u32 = (GLYPH_WIDTH + 1) * TEXT_SCALE;
 
+// The elements added in toolkit 3.3 (widgets-1), each in a file of its
+// own, all part of `gui::widgets` (and of its lock: toolkit_api.rs
+// reads these files as this module).
+mod combo;
+pub use combo::*;
+mod radio;
+pub use radio::*;
+mod tabs;
+pub use tabs::*;
+mod check;
+pub use check::*;
+mod textarea;
+pub use textarea::*;
+mod scroll;
+pub use scroll::*;
+mod split;
+pub use split::*;
+mod progress;
+pub use progress::*;
+mod slider;
+pub use slider::*;
+mod spin;
+pub use spin::*;
+
 // ---- layout --------------------------------------------------------------
 
 /// A part's size along a row or column: so many pixels, or a share of
@@ -166,7 +190,7 @@ pub enum FieldOutcome {
 
 /// One line of text to type in: a cursor, a selection (Shift with the
 /// arrows), scrolled sideways to keep the cursor in sight.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq)]
 pub struct TextField {
     pub rect: Rect,
     text: Vec<char>,
@@ -176,19 +200,228 @@ pub struct TextField {
     left: usize,
     /// The most characters it takes.
     pub max: usize,
+    /// A password's (widgets-1): drawn as dots, never copied, cut nor
+    /// said, wiped when cleared, replaced or dropped.
+    password: bool,
+    /// A password shown as its text (the "show" toggle; off at first).
+    shown: bool,
+}
+
+/// A password field's first room, in characters: most are shorter, and it
+/// grows by `make_room`.
+const PASSWORD_ROOM: usize = 64;
+
+/// The room after a Vec's characters zeroed.
+fn wipe_spare_of(chars: &mut Vec<char>) {
+    for c in chars.spare_capacity_mut() {
+        // Safety: a valid, aligned, exclusive place for a char.
+        unsafe { core::ptr::write_volatile(c.as_mut_ptr(), '\0') };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Zeroes `chars` so that the compiler cannot leave the writes out (a
+/// password's characters, before their memory is given back).
+fn wipe_chars(chars: &mut [char]) {
+    for c in chars.iter_mut() {
+        // Safety: `c` is a valid, aligned, exclusive reference.
+        unsafe { core::ptr::write_volatile(c, '\0') };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// A password field's text handed out (toolkit 3.3, `TextField::secret`):
+/// zeroed when dropped. Never printed - its `Debug` says only its length.
+pub struct Secret {
+    text: String,
+}
+
+impl Secret {
+    /// Text made inside the toolkit (libtaajui's copy of a C string, a
+    /// paste) that may be a password's, zeroed when it goes.
+    pub(crate) fn wrap(text: String) -> Secret {
+        Secret { text }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Its length in characters.
+    pub fn len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+}
+
+impl core::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Secret(<{} characters>)", self.len())
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        // Safety: zero bytes keep the String valid UTF-8; each write is to
+        // its own initialised byte.
+        for byte in unsafe { self.text.as_bytes_mut() } {
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Written by hand: a password's copy gets its own room the same way,
+/// so that typing into it never frees an unwiped buffer.
+impl Clone for TextField {
+    fn clone(&self) -> TextField {
+        let mut text = Vec::with_capacity(self.text.capacity());
+        text.extend_from_slice(&self.text);
+        TextField { rect: self.rect, text, cursor: self.cursor, anchor: self.anchor, left: self.left, max: self.max, password: self.password, shown: self.shown }
+    }
+}
+
+/// A password's characters wiped before its field's memory goes.
+impl Drop for TextField {
+    fn drop(&mut self) {
+        if self.password {
+            self.wipe_all();
+        }
+    }
+}
+
+/// Written by hand: a password's text is never printed, only its length.
+impl core::fmt::Debug for TextField {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut out = f.debug_struct("TextField");
+        out.field("rect", &self.rect);
+        if self.password {
+            out.field("text", &core::format_args!("<{} characters>", self.text.len()));
+        } else {
+            out.field("text", &self.text());
+        }
+        out.field("cursor", &self.cursor).field("anchor", &self.anchor).field("left", &self.left).field("max", &self.max).field("password", &self.password).finish()
+    }
 }
 
 impl TextField {
     pub fn new(rect: Rect, max: usize) -> TextField {
-        TextField { rect, text: Vec::new(), cursor: 0, anchor: None, left: 0, max }
+        TextField { rect, text: Vec::new(), cursor: 0, anchor: None, left: 0, max, password: false, shown: false }
     }
 
+    /// A password field (toolkit 3.3), or a plain one again: its
+    /// characters drawn as dots (unless `set_shown`), its selection never
+    /// given to a copy or a cut (`selected_text` is None), the screen
+    /// reader told only how many there are, `text` empty - the program
+    /// reads it by `secret` - and its characters zeroed when cleared,
+    /// replaced or dropped. When it needs more room its characters are
+    /// moved by the field itself and the old room zeroed (`make_room`).
+    pub fn set_password(&mut self, on: bool) {
+        if on && !self.password {
+            // A fresh room: the old one may hold what was deleted while
+            // it was plain (wiped whole, as it is let go).
+            let mut room = Vec::with_capacity(self.text.len().max(PASSWORD_ROOM));
+            room.extend_from_slice(&self.text);
+            wipe_chars(&mut self.text);
+            wipe_spare_of(&mut self.text);
+            self.text = room;
+        }
+        self.password = on;
+    }
+
+    /// Room for `extra` more characters; a password's grown by the field,
+    /// the old room zeroed before it is let go (a Vec's own growth frees
+    /// the old one as it is).
+    fn make_room(&mut self, extra: usize) {
+        if !self.password || self.text.capacity() - self.text.len() >= extra {
+            return;
+        }
+        let wanted = (self.text.len() + extra).max(self.text.capacity().saturating_mul(2));
+        let mut room = Vec::with_capacity(wanted);
+        room.extend_from_slice(&self.text);
+        wipe_chars(&mut self.text);
+        wipe_spare_of(&mut self.text);
+        self.text = room;
+    }
+
+    pub fn is_password(&self) -> bool {
+        self.password
+    }
+
+    /// A password shown as its text, or as dots again (the "show"
+    /// toggle, toolkit 3.3; dots at first). Still never copied nor said.
+    pub fn set_shown(&mut self, shown: bool) {
+        self.shown = shown;
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
+    /// What the screen reader says of it (toolkit 3.3): "TEXT, edit"; a
+    /// password's "password field, 3 characters" - never the text.
+    pub fn spoken(&self) -> String {
+        match (self.password, self.text.len()) {
+            (false, _) => alloc::format!("{}, edit", self.text()),
+            (true, 0) => String::from("password field, empty"),
+            (true, 1) => String::from("password field, 1 character"),
+            (true, n) => alloc::format!("password field, {n} characters"),
+        }
+    }
+
+    /// The text; a password field's is empty - read it by `secret`.
     pub fn text(&self) -> String {
+        if self.password {
+            return String::new();
+        }
         self.text.iter().collect()
     }
 
-    /// Replaces the text, the cursor at its end.
+    /// The text as a `Secret`, zeroed when dropped (toolkit 3.3): how a
+    /// program reads a password field.
+    pub fn secret(&self) -> Secret {
+        let mut text = String::with_capacity(self.text.len() * 4);
+        text.extend(self.text.iter());
+        Secret { text }
+    }
+
+    /// Emptied (a password's characters zeroed).
+    pub fn clear(&mut self) {
+        self.set_text("");
+    }
+
+    /// Every character zeroed, and the room after them.
+    fn wipe_all(&mut self) {
+        wipe_chars(&mut self.text);
+        self.wipe_spare();
+    }
+
+    /// A password's room after its characters zeroed: what a removal
+    /// shifted out stays there otherwise.
+    fn wipe_spare(&mut self) {
+        if self.password {
+            wipe_spare_of(&mut self.text);
+        }
+    }
+
+    /// Replaces the text, the cursor at its end (a password's old text
+    /// zeroed, in its own room).
     pub fn set_text(&mut self, text: &str) {
+        if self.password {
+            wipe_chars(&mut self.text);
+            self.text.clear();
+            let count = text.chars().take(self.max).count();
+            self.make_room(count);
+            self.text.extend(text.chars().take(self.max));
+            self.wipe_spare();
+            self.cursor = self.text.len();
+            self.anchor = None;
+            self.follow();
+            return;
+        }
         self.text = text.chars().take(self.max).collect();
         self.cursor = self.text.len();
         self.anchor = None;
@@ -222,6 +455,9 @@ impl TextField {
     /// The selected text, if anything is selected (k275-capi-2: what a
     /// copy or cut hands the clipboard).
     pub fn selected_text(&self) -> Option<String> {
+        if self.password {
+            return None;
+        }
         let (from, to) = self.selection()?;
         Some(self.text[from..to].iter().collect())
     }
@@ -240,14 +476,20 @@ impl TextField {
     /// at the cursor once, not shifted per character (a 64 KiB paste).
     pub fn insert(&mut self, text: &str) -> bool {
         let took = self.take_selection();
-        let tail = self.text.split_off(self.cursor);
+        let mut tail = self.text.split_off(self.cursor);
         let room = self.max.saturating_sub(self.text.len() + tail.len());
         let before = self.text.len();
         let typed = text.chars().filter(|&c| c != '\r').map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).filter(|c| !c.is_control());
+        self.make_room(typed.clone().take(room).count() + tail.len());
         self.text.extend(typed.take(room));
         self.cursor = self.text.len();
         let added = self.cursor > before;
-        self.text.extend(tail);
+        self.text.extend_from_slice(&tail);
+        // The tail's own copy, zeroed before its memory goes.
+        if self.password {
+            wipe_chars(&mut tail);
+        }
+        self.wipe_spare();
         self.follow();
         took || added
     }
@@ -256,6 +498,7 @@ impl TextField {
         match self.selection() {
             Some((from, to)) => {
                 self.text.drain(from..to);
+                self.wipe_spare();
                 self.cursor = from;
                 self.anchor = None;
                 true
@@ -281,6 +524,7 @@ impl TextField {
             Key::Char(c) if !c.is_control() => {
                 let took = self.take_selection();
                 if self.text.len() < self.max {
+                    self.make_room(1);
                     self.text.insert(self.cursor, c);
                     self.cursor += 1;
                     FieldOutcome::Changed
@@ -328,6 +572,7 @@ impl TextField {
             Key::Enter => FieldOutcome::Submitted,
             _ => FieldOutcome::Nothing,
         };
+        self.wipe_spare();
         self.follow();
         outcome
     }
@@ -341,7 +586,7 @@ impl TextField {
 
     pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format) {
         let r = self.rect;
-        surface.fill(r, if focused { theme.title_focused } else { theme.button_edge });
+        surface.fill(r, if focused { theme.focus } else { theme.button_edge });
         let inside = inset(r, 1);
         surface.fill(inside, theme.panel);
         let y = r.y + (r.height.saturating_sub(text_height()) / 2) as i32;
@@ -354,11 +599,28 @@ impl TextField {
                 surface.fill(Rect::new(sx, y - 2, (to - from) as u32 * CELL_WIDTH, text_height() + 4), theme.button);
             }
         }
-        let shown: String = self.text.iter().skip(self.left).take(cells).collect();
-        text_line(surface, x, y, &shown, cells, theme.text, glyphs, format);
+        if self.password && !self.shown {
+            // A dot per character, in the text's colour: drawn, not a
+            // glyph, so every font shows the same.
+            let dot = (text_height() / 3).clamp(3, CELL_WIDTH.saturating_sub(2).max(3));
+            let count = self.text.len().saturating_sub(self.left).min(cells);
+            for n in 0..count {
+                let dx = x + (n as u32 * CELL_WIDTH + (CELL_WIDTH - dot) / 2) as i32;
+                let dy = y + ((text_height() - dot) / 2) as i32;
+                surface.fill(Rect::new(dx, dy, dot, dot), theme.text);
+            }
+        } else if self.password {
+            // Shown: drawn from a Secret, zeroed after.
+            let mut shown = Secret { text: String::with_capacity(cells * 4) };
+            shown.text.extend(self.text.iter().skip(self.left).take(cells));
+            text_line(surface, x, y, shown.as_str(), cells, theme.text, glyphs, format);
+        } else {
+            let shown: String = self.text.iter().skip(self.left).take(cells).collect();
+            text_line(surface, x, y, &shown, cells, theme.text, glyphs, format);
+        }
         if focused {
             let cx = x + ((self.cursor - self.left) as u32 * CELL_WIDTH) as i32;
-            surface.fill(Rect::new(cx - 1, y - 2, 2, text_height() + 4), theme.title_focused);
+            surface.fill(Rect::new(cx - 1, y - 2, 2, text_height() + 4), theme.focus);
         }
     }
 }
@@ -565,7 +827,14 @@ impl List {
     }
 
     pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format) {
-        let r = self.rect;
+        self.draw_at(surface, theme, focused, glyphs, format, 0, 0);
+    }
+
+    /// As `draw`, moved by (dx, dy): a drop-down's list drawn in its
+    /// popup (widgets-1), whose (0, 0) is the list's top-left.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_at(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format, dx: i32, dy: i32) {
+        let r = Rect::new(self.rect.x + dx, self.rect.y + dy, self.rect.width, self.rect.height);
         surface.fill(r, theme.panel);
         let width = if self.scrolls() { r.width - SCROLL_BAR } else { r.width };
         let cells = (width.saturating_sub(12) / CELL_WIDTH) as usize;
@@ -574,7 +843,7 @@ impl List {
             let selected = self.selected == Some(n);
             let row = Rect::new(r.x, y, width, self.row_height);
             if selected {
-                surface.fill(row, if focused { theme.title_focused } else { theme.title_unfocused });
+                surface.fill(row, if focused { theme.title_focused } else { theme.selection_unfocused });
             }
             let colour = if selected { theme.title_text } else { theme.text };
             let before = self.indent(n) + if self.icon_room > 0 { self.icon_room + 4 } else { 0 };
@@ -582,8 +851,8 @@ impl List {
             text_line(surface, r.x + 6 + before as i32, y + 4, item, cells, colour, glyphs, format);
         }
         if let Some((track, thumb)) = self.scroll_bar() {
-            surface.fill(track, theme.border);
-            surface.fill(inset(thumb, 1), theme.button_edge);
+            surface.fill(Rect::new(track.x + dx, track.y + dy, track.width, track.height), theme.border);
+            surface.fill(inset(Rect::new(thumb.x + dx, thumb.y + dy, thumb.width, thumb.height), 1), theme.button_edge);
         }
     }
 }
@@ -634,15 +903,68 @@ pub enum FormEvent {
 
 /// Widgets, and which has the keyboard's focus: Tab moves it forward,
 /// Shift+Tab back; a press on a widget gives it the focus.
+///
+/// Since toolkit 3.3 (widgets-1) a form also holds **controls** - the
+/// elements that came after `Widget` and cannot join it without a major
+/// version: `Form::add` gives each an index of its own, `CONTROL_BASE` and
+/// up, used wherever a widget's is (`focus`, `set_focus`, the events).
+/// Their events are the form's own: `Selected(index, n)` (a drop-down's,
+/// radio buttons' or tabs' choice), `Activated(index, n)` (a toolbar's
+/// button), `Changed(index)` (a slider's or spin box's value).
 pub struct Form {
     pub widgets: Vec<Widget>,
     focus: Option<usize>,
+    /// The controls (widgets-1), in the order added: index CONTROL_BASE + n.
+    controls: Vec<Placed>,
+    /// (index, tabs, page): the widget or control at `index` shows only
+    /// while the Tabs control `tabs` shows `page` (`set_page`).
+    pages: Vec<(usize, usize, usize)>,
+    /// Tooltips (`set_tooltip`): (index, text).
+    tips: Vec<(usize, String)>,
+    /// The buttons at the last pointer report: a control takes the focus
+    /// when pressed, not when a drag passes over it.
+    buttons: u8,
+}
+
+/// A control and its place in the Tab order.
+struct Placed {
+    control: Control,
+    /// Tab visits it just before this widget; None (or a widget that is
+    /// not there): after all of them.
+    before: Option<usize>,
+}
+
+/// A control's index in its form: `CONTROL_BASE` + the order it was
+/// added (widgets-1). Far above any form's widgets (a form has a few
+/// dozen), so it never moves when widgets are pushed later.
+pub const CONTROL_BASE: usize = 1 << 16;
+
+/// The open list of a form's drop-down (`Form::popup`): the control's
+/// index, the box it hangs from (the anchor of a popup), and where it
+/// goes over the window (`ComboBox::list_rect`, the size of a popup).
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OpenList {
+    pub control: usize,
+    pub anchor: Rect,
+    pub rect: Rect,
+}
+
+/// A tooltip of a form (`Form::tooltips`): the widget's or control's
+/// index, its place (the popup's anchor: the tooltip goes under it) and
+/// the text.
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Tip<'a> {
+    pub index: usize,
+    pub anchor: Rect,
+    pub text: &'a str,
 }
 
 impl Form {
     pub fn new(widgets: Vec<Widget>) -> Form {
         let focus = widgets.iter().position(Widget::focusable);
-        Form { widgets, focus }
+        Form { widgets, focus, controls: Vec::new(), pages: Vec::new(), tips: Vec::new(), buttons: 0 }
     }
 
     pub fn focus(&self) -> Option<usize> {
@@ -652,22 +974,32 @@ impl Form {
     /// The widget with the focus, as the screen reader says it (K127):
     /// the label before it, if any - its row's name - then what it is
     /// ("+1, button"; a field's text, "edit"; a list's row, "3 of 7").
+    /// A control (widgets-1) is said so too: the label before the widget
+    /// it comes before in the Tab order (the last label, for one added at
+    /// the end), then its own words ("red, combo box, 1 of 3").
     pub fn spoken(&self) -> Option<String> {
         let index = self.focus?;
         let mut said = String::new();
-        if let Some(Widget::Label { text, .. }) = self.widgets[..index].iter().rev().find(|w| !matches!(w, Widget::Button(_))) {
+        let upto = match index.checked_sub(CONTROL_BASE) {
+            Some(n) => self.controls.get(n)?.before.unwrap_or(self.widgets.len()).min(self.widgets.len()),
+            None => index,
+        };
+        // Labels on a hidden page are not this one's name.
+        let before = self.widgets[..upto].iter().enumerate().rev().find(|&(i, w)| !matches!(w, Widget::Button(_)) && (self.pages.is_empty() || self.shown(i)));
+        if let Some((_, Widget::Label { text, .. })) = before {
             said.push_str(text);
             said.push_str(", ");
+        }
+        if let Some(n) = index.checked_sub(CONTROL_BASE) {
+            said.push_str(&self.controls[n].control.spoken());
+            return Some(said);
         }
         match &self.widgets[index] {
             Widget::Button(button) => {
                 said.push_str(&String::from_utf8_lossy(button.label));
                 said.push_str(", button");
             }
-            Widget::Field(field) => {
-                said.push_str(&field.text());
-                said.push_str(", edit");
-            }
+            Widget::Field(field) => said.push_str(&field.spoken()),
             Widget::List(list) => match list.selected() {
                 Some(row) => said.push_str(&alloc::format!("{}, {} of {}", list.items()[row], row + 1, list.items().len())),
                 None => said.push_str(&alloc::format!("list, {} items", list.items().len())),
@@ -677,22 +1009,188 @@ impl Form {
         Some(said)
     }
 
+    /// Control `index` drawn again alone, on the panel's colour (toolkit
+    /// 3.3): what moves by itself - a busy bar's frame - without the rest
+    /// of the form. Its rect, to damage; None if there is no such control
+    /// or its page is not shown.
+    pub fn draw_control(&self, index: usize, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format) -> Option<Rect> {
+        let control = self.control(index)?;
+        if !self.shown(index) {
+            return None;
+        }
+        let rect = control.rect();
+        surface.fill(rect, theme.panel);
+        control.draw(surface, theme, self.focus == Some(index), glyphs, format);
+        Some(rect)
+    }
+
+    /// The focus moved to `index` (if it takes it). A drop-down's list
+    /// open elsewhere is closed: the keys go to the new focus.
     pub fn set_focus(&mut self, index: usize) {
-        if self.widgets.get(index).is_some_and(Widget::focusable) {
-            self.focus = Some(index);
+        if self.focusable(index) {
+            self.focus_to(index, false);
         }
     }
 
-    /// The next focusable widget, round to the first (`back`: before).
-    pub fn move_focus(&mut self, back: bool) {
-        let count = self.widgets.len();
-        let from = self.focus.unwrap_or(count - 1);
-        for step in 1..=count {
-            let index = if back { (from + count * 2 - step) % count } else { (from + step) % count };
-            if self.widgets[index].focusable() {
+    /// The focus to `index` from wherever it was: an open list closed, a
+    /// scroll area left empty, one entered at its first (`back`: last).
+    fn focus_to(&mut self, index: usize, back: bool) {
+        if self.focus == Some(index) {
+            // Tab round to the same scroll area (the form's only stop):
+            // in again at its first (last).
+            if let Some(Control::Scroll(area)) = self.control_mut(index) {
+                area.enter(back);
+            }
+            return;
+        }
+        self.end_list();
+        // A spin box left this way (the program's set_focus, a page
+        // turned): what was typed taken all the same, without an event.
+        let _ = self.commit_spin();
+        if let Some(Control::Scroll(area)) = self.focus.and_then(|focus| self.control_mut(focus)) {
+            area.leave();
+        }
+        self.focus = Some(index);
+        if let Some(Control::Scroll(area)) = self.control_mut(index) {
+            area.enter(back);
+        }
+    }
+
+    /// The focus leaving a spin box by Tab or a press: what was typed in
+    /// it taken (`SpinBox::commit`) - `Changed(index)` if its value
+    /// changed, else `Redraw`. (A press that also makes an event of its
+    /// own - a slider pressed - says that one; the value is taken all the
+    /// same.)
+    fn commit_spin(&mut self) -> FormEvent {
+        let Some(index) = self.focus else { return FormEvent::Redraw };
+        let changed = match self.control_mut(index) {
+            Some(Control::Spin(spin)) => spin.commit() == ControlOutcome::Changed,
+            _ => false,
+        };
+        if changed {
+            FormEvent::Changed(index)
+        } else {
+            FormEvent::Redraw
+        }
+    }
+
+    /// No focus (a scroll area's inner form, until it has the outer's).
+    fn clear_focus(&mut self) {
+        self.end_list();
+        self.focus = None;
+    }
+
+    /// The next focusable widget or control in the Tab order (`back`:
+    /// before), not round: whether there was one. From no focus: the
+    /// first (the last).
+    fn step_focus(&mut self, back: bool) -> bool {
+        let order = self.order();
+        let from = self.focus.and_then(|focus| order.iter().position(|&i| i == focus));
+        let next = match (from, back) {
+            (None, false) => order.iter().copied().find(|&i| self.focusable(i)),
+            (None, true) => order.iter().rev().copied().find(|&i| self.focusable(i)),
+            (Some(at), false) => order[at + 1..].iter().copied().find(|&i| self.focusable(i)),
+            (Some(at), true) => order[..at].iter().rev().copied().find(|&i| self.focusable(i)),
+        };
+        match next {
+            Some(index) => {
+                self.end_list();
                 self.focus = Some(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether anything in it takes the focus.
+    fn takes_focus(&self) -> bool {
+        self.order().into_iter().any(|i| self.focusable(i))
+    }
+
+    /// Every widget and control moved by (dx, dy): a scroll area's form
+    /// scrolled.
+    fn translate(&mut self, dx: i32, dy: i32) {
+        for widget in &mut self.widgets {
+            match widget {
+                Widget::Label { rect, .. } => *rect = rect.offset(dx, dy),
+                Widget::Button(button) => button.rect = button.rect.offset(dx, dy),
+                Widget::Field(field) => field.rect = field.rect.offset(dx, dy),
+                Widget::List(list) => list.rect = list.rect.offset(dx, dy),
+            }
+        }
+        for placed in &mut self.controls {
+            placed.control.translate(dx, dy);
+        }
+    }
+
+    /// The next focusable widget or control, round to the first (`back`:
+    /// before), in the Tab order.
+    pub fn move_focus(&mut self, back: bool) {
+        let order = self.order();
+        let count = order.len();
+        if count == 0 {
+            return;
+        }
+        let from = self.focus.and_then(|focus| order.iter().position(|&i| i == focus)).unwrap_or(count - 1);
+        for step in 1..=count {
+            let index = order[if back { (from + count * 2 - step) % count } else { (from + step) % count }];
+            if self.focusable(index) {
+                self.focus_to(index, back);
                 return;
             }
+        }
+    }
+
+    /// Every widget and control, in the Tab order: the widgets in their
+    /// order, each control just before the widget it was added before,
+    /// the others after them all, as added. Made on Tab, not per frame.
+    fn order(&self) -> Vec<usize> {
+        let count = self.widgets.len();
+        let mut order = Vec::with_capacity(count + self.controls.len());
+        for widget in 0..=count {
+            for (n, placed) in self.controls.iter().enumerate() {
+                let at = placed.before.filter(|&before| before < count).unwrap_or(count);
+                if at == widget {
+                    order.push(CONTROL_BASE + n);
+                }
+            }
+            if widget < count {
+                order.push(widget);
+            }
+        }
+        order
+    }
+
+    /// Whether widget or control `index` is there, shown, and takes the
+    /// focus.
+    fn focusable(&self, index: usize) -> bool {
+        let takes = match index.checked_sub(CONTROL_BASE) {
+            Some(n) => self.controls.get(n).is_some_and(|placed| placed.control.focusable()),
+            None => self.widgets.get(index).is_some_and(Widget::focusable),
+        };
+        takes && self.shown(index)
+    }
+
+    /// Whether widget or control `index` shows: on no page, or on the
+    /// page its tabs show (and those tabs shown themselves - tabs in
+    /// tabs; a loop of pages, a program's mistake, ends hidden).
+    fn shown(&self, index: usize) -> bool {
+        let mut at = index;
+        for _ in 0..8 {
+            let Some(&(_, tabs, page)) = self.pages.iter().find(|&&(i, _, _)| i == at) else { return true };
+            if self.control(tabs).and_then(Control::page) != Some(page) {
+                return false;
+            }
+            at = tabs;
+        }
+        false
+    }
+
+    /// The place of widget or control `index`.
+    fn rect_of(&self, index: usize) -> Option<Rect> {
+        match index.checked_sub(CONTROL_BASE) {
+            Some(n) => self.controls.get(n).map(|placed| placed.control.rect()),
+            None => self.widgets.get(index).map(Widget::rect),
         }
     }
 
@@ -724,37 +1222,249 @@ impl Form {
         }
     }
 
-    /// A key, to the widget with the focus - but Tab, which moves it.
-    pub fn key(&mut self, key: Key, shift: bool) -> FormEvent {
-        if key == Key::Tab {
-            self.move_focus(shift);
-            return FormEvent::Redraw;
+    /// A control added (widgets-1): its index, `CONTROL_BASE` and up. Tab
+    /// visits it after the widgets (and the controls added before it).
+    pub fn add(&mut self, control: Control) -> usize {
+        self.controls.push(Placed { control, before: None });
+        CONTROL_BASE + self.controls.len() - 1
+    }
+
+    /// A control added, Tab visiting it just before widget `widget` - its
+    /// label's row, where it is drawn. Its index, as `add`'s. The screen
+    /// reader says the last label before `widget` as its name.
+    pub fn add_before(&mut self, control: Control, widget: usize) -> usize {
+        self.controls.push(Placed { control, before: Some(widget) });
+        CONTROL_BASE + self.controls.len() - 1
+    }
+
+    /// The control at `index` (`CONTROL_BASE` and up).
+    pub fn control(&self, index: usize) -> Option<&Control> {
+        self.controls.get(index.checked_sub(CONTROL_BASE)?).map(|placed| &placed.control)
+    }
+
+    pub fn control_mut(&mut self, index: usize) -> Option<&mut Control> {
+        self.controls.get_mut(index.checked_sub(CONTROL_BASE)?).map(|placed| &mut placed.control)
+    }
+
+    /// Widget or control `index` is on page `page` of the Tabs control
+    /// `tabs`: drawn, focused and pointed at only while that page shows.
+    /// Again for the same index: moved to that page.
+    /// `tabs` not a Tabs control: nothing is done.
+    pub fn set_page(&mut self, index: usize, tabs: usize, page: usize) {
+        if !self.control(tabs).is_some_and(|c| c.page().is_some()) {
+            return;
         }
-        let Some(index) = self.focus else { return FormEvent::Nothing };
-        match &mut self.widgets[index] {
-            Widget::Button(_) if matches!(key, Key::Enter | Key::Char(' ')) => FormEvent::Clicked(index),
-            Widget::Field(field) => match field.key(key, shift) {
-                FieldOutcome::Nothing => FormEvent::Nothing,
-                FieldOutcome::Moved => FormEvent::Redraw,
-                FieldOutcome::Changed => FormEvent::Changed(index),
-                FieldOutcome::Submitted => FormEvent::Submitted(index),
-            },
-            Widget::List(list) => list_event(index, list.key(key)),
-            _ => FormEvent::Nothing,
+        self.pages.retain(|&(i, _, _)| i != index);
+        self.pages.push((index, tabs, page));
+        self.keep_focus_shown();
+    }
+
+    /// A tooltip for widget or control `index` ("" takes it away):
+    /// shown after a moment with the pointer on it, or with the focus
+    /// moved to it by the keys - `taaj::app` and libtaajui show it in a
+    /// popup of the display's (`gui::tooltip` decides when), one line,
+    /// cut to the display's 480 pixels.
+    pub fn set_tooltip(&mut self, index: usize, text: &str) {
+        self.tips.retain(|(i, _)| *i != index);
+        if !text.is_empty() {
+            self.tips.push((index, String::from(text)));
         }
     }
 
+    /// The tooltips of the widgets and controls that show now.
+    pub fn tooltips(&self) -> impl Iterator<Item = Tip<'_>> {
+        self.tips.iter().filter(|(index, _)| self.shown(*index)).filter_map(|(index, text)| Some(Tip { index: *index, anchor: self.rect_of(*index)?, text }))
+    }
+
+    /// The open drop-down's list, if one is open: where it hangs from
+    /// and where it goes over the window. `taaj::app` shows it as a
+    /// popup of the display's, or - refused - draws it with
+    /// `draw_popup` over the window.
+    pub fn popup(&self) -> Option<OpenList> {
+        let (n, combo) = self.controls.iter().enumerate().find_map(|(n, placed)| placed.control.combo().filter(|combo| combo.is_open()).map(|combo| (n, combo)))?;
+        Some(OpenList { control: CONTROL_BASE + n, anchor: combo.rect, rect: combo.list_rect() })
+    }
+
+    /// The open drop-down's list drawn: at `at` (a popup's (0, 0)), or
+    /// None: over the window, where `popup` says. `draw` never draws it,
+    /// so that it is drawn once, where it shows; a program that draws a
+    /// form itself calls this after `draw`.
+    pub fn draw_popup(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format, at: Option<(i32, i32)>) {
+        let Some(open) = self.popup() else { return };
+        if let Some(combo) = self.control(open.control).and_then(Control::combo) {
+            let (x, y) = at.unwrap_or((open.rect.x, open.rect.y));
+            combo.draw_list(surface, theme, glyphs, format, x, y);
+        }
+    }
+
+    /// Escape (widgets-1): an open drop-down's list closed - `Redraw`;
+    /// else `Nothing`, and the program does with Escape what it did
+    /// before (often: close). (`taaj::app` closes the list itself on
+    /// Escape or when the display ends its popup, and tells the program
+    /// `AppEvent::Theme`, draw again, rather than `Escape`.)
+    pub fn escape(&mut self) -> FormEvent {
+        if self.end_list() {
+            return FormEvent::Redraw;
+        }
+        FormEvent::Nothing
+    }
+
+    /// The open drop-down's list closed, the choice as it was - through
+    /// a shared borrow, for whoever only draws the form (`App::draw`
+    /// when the display ended the list's popup, or Escape closed it).
+    /// Whether one was open.
+    pub fn end_list(&self) -> bool {
+        let mut ended = false;
+        for combo in self.controls.iter().filter_map(|placed| placed.control.combo()) {
+            ended |= combo.end();
+        }
+        ended
+    }
+
+    /// The focus on a widget that is not shown (its page switched away)
+    /// moved to the tabs that hid it, or the first that takes it.
+    fn keep_focus_shown(&mut self) {
+        let Some(focus) = self.focus else { return };
+        if self.shown(focus) {
+            return;
+        }
+        // The nearest tabs above it that show (tabs on a hidden page of
+        // other tabs: those).
+        let mut at = focus;
+        if let Some(Control::Scroll(area)) = self.control_mut(focus) {
+            area.leave();
+        }
+        for _ in 0..8 {
+            let Some(tabs) = self.pages.iter().find(|&&(i, _, _)| i == at).map(|&(_, tabs, _)| tabs) else { break };
+            if self.focusable(tabs) {
+                self.focus = Some(tabs);
+                return;
+            }
+            at = tabs;
+        }
+        self.focus = None;
+        self.move_focus(false);
+    }
+
+    /// A key, to the widget with the focus - but Tab, which moves it.
+    pub fn key(&mut self, key: Key, shift: bool) -> FormEvent {
+        self.key_with(key, shift, false)
+    }
+
+    /// As `key`, knowing whether Ctrl is held (toolkit 3.3; `App::control`):
+    /// Ctrl+Tab and Ctrl+Shift+Tab, Ctrl+Page Down and Ctrl+Page Up show
+    /// the next and the last page of the tabs the focus is in (or the
+    /// form's first tabs).
+    pub fn key_with(&mut self, key: Key, shift: bool, control: bool) -> FormEvent {
+        if control {
+            let step = match key {
+                Key::Tab => Some(!shift),
+                Key::PageDown => Some(true),
+                Key::PageUp => Some(false),
+                _ => None,
+            };
+            // With no tabs to turn, the key is as without Ctrl: Ctrl+Tab
+            // moves the focus, as libtaajui's does.
+            if let Some(event) = step.and_then(|forward| self.turn_page(forward)) {
+                return event;
+            }
+        }
+        if key == Key::Tab {
+            self.end_list();
+            // A scroll area walks its own widgets first.
+            if let Some(Control::Scroll(area)) = self.focus.and_then(|focus| self.control_mut(focus)) {
+                if area.tab(shift) {
+                    return FormEvent::Redraw;
+                }
+            }
+            let left = self.commit_spin();
+            self.move_focus(shift);
+            return left;
+        }
+        let Some(index) = self.focus else { return FormEvent::Nothing };
+        let event = if let Some(n) = index.checked_sub(CONTROL_BASE) {
+            match self.controls.get_mut(n) {
+                Some(placed) => control_event(index, placed.control.key(key, shift, control)),
+                None => FormEvent::Nothing,
+            }
+        } else {
+            match &mut self.widgets[index] {
+                Widget::Button(_) if matches!(key, Key::Enter | Key::Char(' ')) => FormEvent::Clicked(index),
+                Widget::Field(field) => match field.key(key, shift) {
+                    FieldOutcome::Nothing => FormEvent::Nothing,
+                    FieldOutcome::Moved => FormEvent::Redraw,
+                    FieldOutcome::Changed => FormEvent::Changed(index),
+                    FieldOutcome::Submitted => FormEvent::Submitted(index),
+                },
+                Widget::List(list) => list_event(index, list.key(key)),
+                _ => FormEvent::Nothing,
+            }
+        };
+        self.after(event)
+    }
+
+    /// After an event: a page switched may have hidden the focus's widget.
+    fn after(&mut self, event: FormEvent) -> FormEvent {
+        if event != FormEvent::Nothing {
+            self.keep_focus_shown();
+        }
+        event
+    }
+
+    /// The next (or last) page of the tabs the focus is in - the tabs
+    /// itself, or on one of its pages - else of the form's first tabs.
+    /// None: there are none.
+    fn turn_page(&mut self, forward: bool) -> Option<FormEvent> {
+        // A spin box on the page going away: what was typed taken.
+        let _ = self.commit_spin();
+        let mut tabs = None;
+        let mut at = self.focus;
+        for _ in 0..8 {
+            let Some(index) = at else { break };
+            if self.control(index).is_some_and(|c| c.page().is_some()) {
+                tabs = Some(index);
+                break;
+            }
+            at = self.pages.iter().find(|&&(i, _, _)| i == index).map(|&(_, tabs, _)| tabs);
+        }
+        let tabs = tabs.or_else(|| (0..self.controls.len()).map(|n| CONTROL_BASE + n).find(|&i| self.control(i).is_some_and(|c| c.page().is_some()) && self.shown(i)));
+        let tabs = tabs?;
+        let outcome = match self.control_mut(tabs) {
+            Some(control) => control.turn(forward),
+            None => ControlOutcome::Nothing,
+        };
+        let event = control_event(tabs, outcome);
+        Some(self.after(event))
+    }
+
     /// The pointer, to the widget under it - and a press gives that one
-    /// the focus.
+    /// the focus. An open drop-down's list has it to itself: it lies over
+    /// the rest, and a press outside it only closes it.
     pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> FormEvent {
+        let pressed = buttons & LEFT != 0 && self.buttons & LEFT == 0;
+        self.buttons = buttons;
+        if let Some(open) = self.popup() {
+            let outcome = match self.control_mut(open.control) {
+                Some(control) => control.pointer(x, y, buttons),
+                None => ControlOutcome::Nothing,
+            };
+            let event = control_event(open.control, outcome);
+            return self.after(event);
+        }
         let mut event = FormEvent::Nothing;
         for index in 0..self.widgets.len() {
+            if !self.pages.is_empty() && !self.shown(index) {
+                continue;
+            }
             let over = self.widgets[index].rect().contains(x, y);
             let pressed = buttons & LEFT != 0 && over;
             let focus_moved = pressed && self.widgets[index].focusable() && self.focus != Some(index);
             if focus_moved {
+                if let Some(Control::Scroll(area)) = self.focus.and_then(|focus| self.control_mut(focus)) {
+                    area.leave();
+                }
+                event = self.commit_spin();
                 self.focus = Some(index);
-                event = FormEvent::Redraw;
             }
             let this = match &mut self.widgets[index] {
                 // Every button sees every report: a press held and let go
@@ -771,16 +1481,68 @@ impl Form {
                 Widget::List(list) => list_event(index, list.pointer(x, y, buttons)),
                 _ => FormEvent::Nothing,
             };
-            if this != FormEvent::Nothing {
+            // A spin box's value taken as the focus left it is not hidden
+            // by a mere redraw of the pressed one.
+            if this != FormEvent::Nothing && !(this == FormEvent::Redraw && matches!(event, FormEvent::Changed(_))) {
                 event = this;
             }
         }
-        event
+        // The controls, as the buttons: each sees every report (a slider's
+        // thumb is dragged outside it).
+        for n in 0..self.controls.len() {
+            let index = CONTROL_BASE + n;
+            if !self.shown(index) {
+                continue;
+            }
+            let over = self.controls[n].control.rect().contains(x, y);
+            if pressed && over && self.controls[n].control.focusable() && self.focus != Some(index) {
+                // Into a scroll area by a press: its own press gives its
+                // inner focus.
+                if let Some(Control::Scroll(area)) = self.focus.and_then(|focus| self.control_mut(focus)) {
+                    area.leave();
+                }
+                event = self.commit_spin();
+                self.focus = Some(index);
+            }
+            let this = control_event(index, self.controls[n].control.pointer(x, y, buttons));
+            // A spin box's value taken as the focus left it is not hidden
+            // by a mere redraw of the pressed one.
+            if this != FormEvent::Nothing && !(this == FormEvent::Redraw && matches!(event, FormEvent::Changed(_))) {
+                event = this;
+            }
+        }
+        self.after(event)
+    }
+
+    /// The wheel over (x, y) (toolkit 3.3): an open drop-down's list
+    /// scrolls, a slider or spin box under the pointer steps.
+    pub fn wheel(&mut self, x: i32, y: i32, clicks: i32) -> FormEvent {
+        if let Some(open) = self.popup() {
+            let outcome = self.control_mut(open.control).map_or(ControlOutcome::Nothing, |control| control.wheel(x, y, clicks));
+            return control_event(open.control, outcome);
+        }
+        for n in 0..self.controls.len() {
+            let index = CONTROL_BASE + n;
+            if self.shown(index) && self.controls[n].control.rect().contains(x, y) {
+                let outcome = self.controls[n].control.wheel(x, y, clicks);
+                return control_event(index, outcome);
+            }
+        }
+        FormEvent::Nothing
     }
 
     pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format) {
+        self.draw_as(surface, theme, glyphs, format, self.focus);
+    }
+
+    /// Drawn as if `focus` had the focus: a scroll area's form without
+    /// its ring while the outer focus is elsewhere.
+    fn draw_as(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format, focus: Option<usize>) {
         for (index, widget) in self.widgets.iter().enumerate() {
-            let focused = self.focus == Some(index);
+            if !self.pages.is_empty() && !self.shown(index) {
+                continue;
+            }
+            let focused = focus == Some(index);
             match widget {
                 Widget::Label { rect, text } => {
                     surface.fill(*rect, theme.panel);
@@ -792,11 +1554,17 @@ impl Form {
                     if focused {
                         // The focus: a line under the button's word.
                         let r = button.rect;
-                        surface.fill(Rect::new(r.x + 6, r.y + r.height as i32 - 5, r.width.saturating_sub(12), 2), theme.title_focused);
+                        surface.fill(Rect::new(r.x + 6, r.y + r.height as i32 - 5, r.width.saturating_sub(12), 2), theme.focus);
                     }
                 }
                 Widget::Field(field) => field.draw(surface, theme, focused, glyphs, format),
                 Widget::List(list) => list.draw(surface, theme, focused, glyphs, format),
+            }
+        }
+        for (n, placed) in self.controls.iter().enumerate() {
+            let index = CONTROL_BASE + n;
+            if self.shown(index) {
+                placed.control.draw(surface, theme, focus == Some(index), glyphs, format);
             }
         }
     }
@@ -809,6 +1577,254 @@ fn list_event(index: usize, outcome: ListOutcome) -> FormEvent {
         ListOutcome::Selected(row) => FormEvent::Selected(index, row),
         ListOutcome::Activated(row) => FormEvent::Activated(index, row),
     }
+}
+
+/// A control's outcome as the form's event.
+fn control_event(index: usize, outcome: ControlOutcome) -> FormEvent {
+    match outcome {
+        ControlOutcome::Nothing => FormEvent::Nothing,
+        ControlOutcome::Redraw => FormEvent::Redraw,
+        ControlOutcome::Selected(n) => FormEvent::Selected(index, n),
+        ControlOutcome::Activated(n) => FormEvent::Activated(index, n),
+        ControlOutcome::Changed => FormEvent::Changed(index),
+        // A scroll area's widget: its index `inside` the area.
+        ControlOutcome::Inner(event) => match event {
+            FormEvent::Nothing => FormEvent::Nothing,
+            FormEvent::Redraw => FormEvent::Redraw,
+            FormEvent::Clicked(i) => FormEvent::Clicked(inside(index, i)),
+            FormEvent::Changed(i) => FormEvent::Changed(inside(index, i)),
+            FormEvent::Submitted(i) => FormEvent::Submitted(inside(index, i)),
+            FormEvent::Selected(i, n) => FormEvent::Selected(inside(index, i), n),
+            FormEvent::Activated(i, n) => FormEvent::Activated(inside(index, i), n),
+        },
+    }
+}
+
+// ---- the controls (widgets-1) ------------------------------------------------------
+
+/// What a key or the pointer did to a control (toolkit 3.3). A form
+/// turns it into its own event (`FormEvent`).
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ControlOutcome {
+    Nothing,
+    /// It looks different: draw it again.
+    Redraw,
+    /// Its choice is now this one: a drop-down's item, a radio button,
+    /// a tab.
+    Selected(usize),
+    /// This one was pressed: a toolbar's button.
+    Activated(usize),
+    /// Its value changed: a slider's, a spin box's, a check box's, a
+    /// text area's text.
+    Changed,
+    /// What a form inside it said (a scroll area's): the form's event,
+    /// its indices the inner form's.
+    Inner(FormEvent),
+}
+
+/// An element added to a form with `Form::add` (toolkit 3.3): more come
+/// in later minor versions, so a `match` on it has a `_` arm.
+#[non_exhaustive]
+pub enum Control {
+    Combo(ComboBox),
+    /// Radio buttons: one stop of the Tab order, the arrows choose.
+    Radio(RadioGroup),
+    /// A tab bar: its pages are the form's widgets and controls put on
+    /// them (`Form::set_page`).
+    Tabs(Tabs),
+    /// A check box.
+    Check(CheckBox),
+    /// Lines of text to edit.
+    Text(TextArea),
+    /// A form of its own, scrolled in a window of this one.
+    Scroll(ScrollArea),
+    /// A divider between two sides the program lays out.
+    Split(SplitPane),
+    /// How much of a piece of work is done, or that it goes on: read,
+    /// never focused.
+    Progress(ProgressBar),
+    /// A value set by dragging a knob, or the arrows.
+    Slider(Slider),
+    /// A whole number typed, or stepped by its buttons and the arrows.
+    Spin(SpinBox),
+}
+
+impl Control {
+    /// The drop-down, if it is one.
+    fn combo(&self) -> Option<&ComboBox> {
+        match self {
+            Control::Combo(combo) => Some(combo),
+            _ => None,
+        }
+    }
+
+    pub fn rect(&self) -> Rect {
+        match self {
+            Control::Combo(combo) => combo.rect,
+            Control::Radio(radio) => radio.rect,
+            Control::Tabs(tabs) => tabs.rect,
+            Control::Check(check) => check.rect,
+            Control::Text(text) => text.rect(),
+            Control::Scroll(area) => area.rect(),
+            // Its divider: what the pointer presses and the focus shows -
+            // the sides are the form's widgets.
+            Control::Split(split) => split.divider(),
+            Control::Progress(bar) => bar.rect,
+            Control::Slider(slider) => slider.rect,
+            Control::Spin(spin) => spin.rect,
+        }
+    }
+
+    /// Moved by (dx, dy): a scroll area's form scrolled.
+    fn translate(&mut self, dx: i32, dy: i32) {
+        match self {
+            Control::Combo(combo) => combo.set_rect(combo.rect.offset(dx, dy)),
+            Control::Radio(radio) => radio.rect = radio.rect.offset(dx, dy),
+            Control::Tabs(tabs) => tabs.rect = tabs.rect.offset(dx, dy),
+            Control::Check(check) => check.rect = check.rect.offset(dx, dy),
+            Control::Text(text) => text.set_rect(text.rect().offset(dx, dy)),
+            Control::Scroll(area) => area.set_rect(area.rect().offset(dx, dy)),
+            Control::Split(split) => split.set_rect(split.rect.offset(dx, dy)),
+            Control::Progress(bar) => bar.rect = bar.rect.offset(dx, dy),
+            Control::Slider(slider) => slider.rect = slider.rect.offset(dx, dy),
+            Control::Spin(spin) => spin.set_rect(spin.rect.offset(dx, dy)),
+        }
+    }
+
+    fn focusable(&self) -> bool {
+        match self {
+            Control::Combo(_) | Control::Radio(_) | Control::Tabs(_) | Control::Check(_) | Control::Text(_) | Control::Split(_) | Control::Slider(_) | Control::Spin(_) => true,
+            Control::Progress(_) => false,
+            Control::Scroll(area) => area.focusable(),
+        }
+    }
+
+    /// The page shown, if it is tabs.
+    fn page(&self) -> Option<usize> {
+        match self {
+            Control::Tabs(tabs) => Some(tabs.selected().unwrap_or(usize::MAX)),
+            _ => None,
+        }
+    }
+
+    /// The next or last page, if it is tabs.
+    fn turn(&mut self, forward: bool) -> ControlOutcome {
+        match self {
+            Control::Tabs(tabs) => tabs.turn(forward),
+            _ => ControlOutcome::Nothing,
+        }
+    }
+
+    fn key(&mut self, key: Key, shift: bool, control: bool) -> ControlOutcome {
+        match self {
+            Control::Combo(combo) => combo.key(key),
+            Control::Radio(radio) => radio.key(key),
+            Control::Tabs(tabs) => tabs.key(key),
+            Control::Check(check) => check.key(key),
+            Control::Text(text) => text.key(key, shift),
+            Control::Scroll(area) => area.key(key, shift, control),
+            Control::Split(split) => split.key(key, shift),
+            Control::Progress(_) => ControlOutcome::Nothing,
+            Control::Slider(slider) => slider.key(key),
+            Control::Spin(spin) => spin.key(key, shift),
+        }
+    }
+
+    fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome {
+        match self {
+            Control::Combo(combo) => combo.pointer(x, y, buttons),
+            Control::Radio(radio) => radio.pointer(x, y, buttons),
+            Control::Tabs(tabs) => tabs.pointer(x, y, buttons),
+            Control::Check(check) => check.pointer(x, y, buttons),
+            Control::Text(text) => text.pointer(x, y, buttons),
+            Control::Scroll(area) => area.pointer(x, y, buttons),
+            Control::Split(split) => split.pointer(x, y, buttons),
+            Control::Progress(_) => ControlOutcome::Nothing,
+            Control::Slider(slider) => slider.pointer(x, y, buttons),
+            Control::Spin(spin) => spin.pointer(x, y, buttons),
+        }
+    }
+
+    fn wheel(&mut self, x: i32, y: i32, clicks: i32) -> ControlOutcome {
+        match self {
+            Control::Combo(combo) => combo.wheel(clicks),
+            Control::Text(text) => text.wheel(clicks),
+            Control::Scroll(area) => area.wheel(x, y, clicks),
+            // A slider and a spin box under the pointer step: up more.
+            Control::Slider(slider) => slider.key(if clicks > 0 { Key::Up } else { Key::Down }),
+            Control::Spin(spin) => spin.key(if clicks > 0 { Key::Up } else { Key::Down }, false),
+            Control::Radio(_) | Control::Tabs(_) | Control::Check(_) | Control::Split(_) | Control::Progress(_) => ControlOutcome::Nothing,
+        }
+    }
+
+    fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format) {
+        match self {
+            Control::Combo(combo) => combo.draw(surface, theme, focused, glyphs, format),
+            Control::Radio(radio) => radio.draw(surface, theme, focused, glyphs, format),
+            Control::Tabs(tabs) => tabs.draw(surface, theme, focused, glyphs, format),
+            Control::Check(check) => check.draw(surface, theme, focused, glyphs, format),
+            Control::Text(text) => text.draw(surface, theme, focused, glyphs, format),
+            Control::Scroll(area) => area.draw(surface, theme, focused, glyphs, format),
+            Control::Split(split) => split.draw(surface, theme, focused, glyphs, format),
+            Control::Progress(bar) => bar.draw(surface, theme, glyphs, format),
+            Control::Slider(slider) => slider.draw(surface, theme, focused, glyphs, format),
+            Control::Spin(spin) => spin.draw(surface, theme, focused, glyphs, format),
+        }
+    }
+
+    /// What the screen reader says of it.
+    pub fn spoken(&self) -> String {
+        match self {
+            Control::Combo(combo) => combo.spoken(),
+            Control::Radio(radio) => radio.spoken(),
+            Control::Tabs(tabs) => tabs.spoken(),
+            Control::Check(check) => check.spoken(),
+            Control::Text(text) => text.spoken(),
+            Control::Scroll(area) => area.spoken(),
+            Control::Split(split) => split.spoken(),
+            Control::Progress(bar) => bar.spoken(),
+            Control::Slider(slider) => slider.spoken(),
+            Control::Spin(spin) => spin.spoken(),
+        }
+    }
+}
+
+/// `number` and then `suffix` written into `buffer` as text: no allocation
+/// (a progress bar's per cent is drawn each frame). Cut if it does not
+/// fit (24 bytes hold any i64 and a short suffix).
+fn number_text<'a>(buffer: &'a mut [u8], number: i64, suffix: &[u8]) -> &'a str {
+    let mut digits = [0u8; 20];
+    let mut n = number.unsigned_abs();
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let minus: &[u8] = if number < 0 { b"-" } else { b"" };
+    let mut length = 0;
+    for &byte in minus.iter().chain(&digits[at..]).chain(suffix) {
+        if length == buffer.len() {
+            break;
+        }
+        buffer[length] = byte;
+        length += 1;
+    }
+    // Only ASCII was written (a suffix is the caller's ASCII).
+    core::str::from_utf8(&buffer[..length]).unwrap_or("")
+}
+
+/// A control's edge - 2 pixels in the accent's `focus` shade when it has
+/// the focus, else 1 in the edge colour - filled over `r`; the face
+/// inside it returned, for the control to fill.
+fn edge_and_face(surface: &mut Surface, r: Rect, theme: &Theme, focused: bool) -> Rect {
+    surface.fill(r, if focused { theme.focus } else { theme.button_edge });
+    let width = if focused { 2 } else { 1 };
+    Rect::new(r.x + width, r.y + width, r.width.saturating_sub(width as u32 * 2), r.height.saturating_sub(width as u32 * 2))
 }
 
 // ---- a menu --------------------------------------------------------------------
@@ -857,9 +1873,19 @@ impl Menu {
         (row < self.list.items().len()).then_some(Some(row))
     }
 
+    /// What the screen reader says (toolkit 3.3): the lit entry, "menu
+    /// item", its place.
+    pub fn spoken(&self) -> String {
+        let count = self.list.items().len();
+        match self.list.selected() {
+            Some(row) => alloc::format!("{}, menu item, {} of {}", self.list.items()[row], row + 1, count),
+            None => String::from("menu"),
+        }
+    }
+
     pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format) {
         let edge = Rect::new(self.list.rect.x - 1, self.list.rect.y - 1, self.list.rect.width + 2, self.list.rect.height + 2);
-        surface.fill(edge, theme.title_focused);
+        surface.fill(edge, theme.focus);
         self.list.draw(surface, theme, true, glyphs, format);
     }
 }
@@ -948,8 +1974,17 @@ impl Dialog {
         }
     }
 
+    /// What the screen reader says (toolkit 3.3): "dialog", then the
+    /// focus's words - the message (its label) and the button.
+    pub fn spoken(&self) -> String {
+        match self.form.spoken() {
+            Some(said) => alloc::format!("dialog, {said}"),
+            None => alloc::format!("dialog, {}", self.message),
+        }
+    }
+
     pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format) {
-        surface.fill(self.rect, theme.title_focused);
+        surface.fill(self.rect, theme.focus);
         surface.fill(inset(self.rect, 2), theme.panel);
         self.form.draw(surface, theme, glyphs, format);
     }
@@ -993,6 +2028,40 @@ impl MenuBar {
     /// The bar's height, for a program laying out its window.
     pub fn height() -> u32 {
         text_height() + 4
+    }
+
+    /// A menu added at the end (toolkit 3.3; libtaajui builds its bars
+    /// so): its index.
+    pub fn add_menu(&mut self, title: &str) -> usize {
+        self.menus.push((String::from(title), Vec::new()));
+        self.menus.len() - 1
+    }
+
+    /// An entry added at the end of menu `menu`: its index in the menu;
+    /// None if there is no such menu.
+    pub fn add_entry(&mut self, menu: usize, entry: &str) -> Option<usize> {
+        let (_, entries) = self.menus.get_mut(menu)?;
+        entries.push(String::from(entry));
+        Some(entries.len() - 1)
+    }
+
+    /// The menus' titles, in order.
+    pub fn titles(&self) -> impl Iterator<Item = &str> {
+        self.menus.iter().map(|(title, _)| title.as_str())
+    }
+
+    /// Where the menus may go: the window resized.
+    pub fn set_area(&mut self, area: Rect) {
+        self.area = area;
+    }
+
+    /// What the screen reader says (toolkit 3.3): the open menu's title,
+    /// "menu", and its lit entry; closed, "menu bar".
+    pub fn spoken(&self) -> String {
+        match &self.open {
+            Some((index, menu)) => alloc::format!("{}, menu, {}", self.menus[*index].0, menu.spoken()),
+            None => String::from("menu bar"),
+        }
     }
 
     /// Where menu `index`'s title is: its characters and a cell each
@@ -1510,7 +2579,7 @@ impl Grid {
             let r = self.cell_rect(n);
             let selected = self.selected == Some(n);
             if selected {
-                surface.fill(inset(r, 1), if focused { theme.title_focused } else { theme.title_unfocused });
+                surface.fill(inset(r, 1), if focused { theme.title_focused } else { theme.selection_unfocused });
             }
             if self.marked == Some(n) {
                 for edge in [Rect::new(r.x, r.y, r.width, 1), Rect::new(r.x, r.y + r.height as i32 - 1, r.width, 1), Rect::new(r.x, r.y, 1, r.height), Rect::new(r.x + r.width as i32 - 1, r.y, 1, r.height)] {
@@ -1596,6 +2665,253 @@ mod tests {
         let form = Form::new(vec![Widget::List(list)]);
         assert_eq!(form.spoken().as_deref(), Some("two, 2 of 2"), "no label before it: none said");
         assert_eq!(Form::new(vec![Widget::Label { rect: r, text: "x".into() }]).spoken(), None, "nothing focusable");
+    }
+
+    /// A form with a label, a drop-down added before the field (so named
+    /// by the label), the field and a button (widgets-1).
+    fn with_combo() -> (Form, usize) {
+        let mut form = Form::new(vec![
+            Widget::Label { rect: Rect::new(0, 0, 80, 20), text: "Colour".into() },
+            Widget::Field(TextField::new(Rect::new(0, 30, 100, 24), 20)),
+            Widget::Button(Button::new(Rect::new(0, 200, 60, 28), b"OK")),
+        ]);
+        let combo = form.add_before(Control::Combo(ComboBox::new(Rect::new(0, 60, 120, 28), &["red", "green", "blue"])), 1);
+        (form, combo)
+    }
+
+    #[test]
+    fn a_control_has_an_index_of_its_own_and_its_place_in_the_tab_order() {
+        let (mut form, combo) = with_combo();
+        assert_eq!(combo, CONTROL_BASE);
+        assert_eq!(form.focus(), Some(1), "the first widget that takes it, as before");
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(2));
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(combo), "round, to just before the field it was added before");
+        assert_eq!(form.spoken().as_deref(), Some("Colour, red, combo box, 1 of 3"));
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(1));
+        form.move_focus(true);
+        assert_eq!(form.focus(), Some(combo));
+        // One added at the end, after the button.
+        let last = form.add(Control::Combo(ComboBox::new(Rect::new(0, 240, 120, 28), &["a"])));
+        assert_eq!(last, CONTROL_BASE + 1);
+        form.set_focus(2);
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(last));
+        assert_eq!(form.spoken().as_deref(), Some("a, combo box, 1 of 1"), "no label just before the end: the field and button come between");
+        form.set_focus(combo);
+        assert_eq!(form.focus(), Some(combo));
+        form.set_focus(CONTROL_BASE + 7);
+        assert_eq!(form.focus(), Some(combo), "no such control: unchanged");
+        assert!(form.control(CONTROL_BASE + 7).is_none());
+        assert!(form.control(0).is_none(), "a widget's index is no control's");
+        assert!(matches!(form.control(combo), Some(Control::Combo(_))));
+        assert_eq!(form.control(combo).map(Control::rect), Some(Rect::new(0, 60, 120, 28)));
+        assert_eq!(form.control(combo).map(Control::spoken).as_deref(), Some("red, combo box, 1 of 3"));
+        // Its events are the form's own.
+        assert_eq!(form.key(Key::Down, false), FormEvent::Selected(combo, 1));
+        assert_eq!(form.key(Key::Enter, false), FormEvent::Redraw);
+        assert_eq!(form.popup(), Some(OpenList { control: combo, anchor: Rect::new(0, 60, 120, 28), rect: Rect::new(0, 88, 120, 3 * (text_height() + 8) + 2) }));
+        assert_eq!(form.key(Key::Down, false), FormEvent::Redraw);
+        assert_eq!(form.key(Key::Enter, false), FormEvent::Selected(combo, 2));
+        assert_eq!(form.popup(), None);
+    }
+
+    #[test]
+    fn an_open_list_has_the_pointer_to_itself_and_escape_or_tab_closes_it() {
+        let (mut form, combo) = with_combo();
+        // A press on the drop-down focuses and opens it.
+        assert_eq!(form.pointer(10, 70, LEFT), FormEvent::Redraw);
+        form.pointer(10, 70, 0);
+        assert_eq!(form.focus(), Some(combo));
+        let open = form.popup().expect("open");
+        // The OK button lies under the list's second row: a press there is
+        // the list's - the row chosen - and no click of the button.
+        let row_y = open.rect.y + 1 + (text_height() + 8) as i32 + 3;
+        form.widgets[2] = Widget::Button(Button::new(Rect::new(0, row_y - 5, 60, 28), b"OK"));
+        assert!(open.rect.contains(10, row_y));
+        assert_eq!(form.pointer(10, row_y, LEFT), FormEvent::Selected(combo, 1));
+        assert_eq!(form.pointer(10, row_y, 0), FormEvent::Nothing, "no click of the button under it");
+        assert_eq!(form.focus(), Some(combo), "the focus stayed");
+        // Open again, a press on the field outside it: it only closes
+        // the list, and the field does not take the focus.
+        form.key(Key::Enter, false);
+        assert_eq!(form.pointer(10, 35, LEFT), FormEvent::Redraw);
+        form.pointer(10, 35, 0);
+        assert!(form.popup().is_none());
+        assert_eq!(form.focus(), Some(combo));
+        // Escape closes it; with nothing open, Escape is the program's.
+        form.key(Key::Enter, false);
+        assert_eq!(form.escape(), FormEvent::Redraw);
+        assert_eq!(form.escape(), FormEvent::Nothing);
+        // Tab closes it and moves on.
+        form.key(Key::Enter, false);
+        assert_eq!(form.key(Key::Tab, false), FormEvent::Redraw);
+        assert!(form.popup().is_none());
+        assert_eq!(form.focus(), Some(1));
+        // Ended through a shared borrow (taaj::app's, at a draw).
+        form.set_focus(combo);
+        form.key(Key::Enter, false);
+        assert!(form.end_list());
+        assert!(!form.end_list());
+        // The wheel: closed, nothing; open, three rows have nothing to
+        // scroll; a long list scrolls.
+        form.end_list();
+        assert_eq!(form.wheel(5, 70, 1), FormEvent::Nothing);
+        form.key(Key::Enter, false);
+        assert_eq!(form.wheel(5, 70, 1), FormEvent::Nothing, "three rows: nothing to scroll");
+        let many: Vec<String> = (0..20).map(|n| alloc::format!("item {n}")).collect();
+        let mut long = Form::new(Vec::new());
+        let index = long.add(Control::Combo(ComboBox::new(Rect::new(0, 0, 120, 28), &many.iter().map(String::as_str).collect::<Vec<_>>())));
+        long.set_focus(index);
+        long.key(Key::Enter, false);
+        assert!(long.popup().is_some());
+        assert_eq!(long.wheel(5, 100, -1), FormEvent::Redraw, "scrolled down");
+        // The program moving the focus closes it.
+        long.add(Control::Combo(ComboBox::new(Rect::new(0, 300, 120, 28), &["x"])));
+        long.set_focus(index + 1);
+        assert!(long.popup().is_none(), "set_focus elsewhere closes the list");
+        // set_page with no Tabs control: nothing hidden.
+        form.set_page(1, combo, 0);
+        assert_eq!(form.tooltips().count(), 0);
+        form.set_focus(1);
+        assert_eq!(form.focus(), Some(1), "not hidden by a set_page to no tabs");
+    }
+
+    #[test]
+    fn the_list_is_drawn_only_where_it_is_asked() {
+        let (mut form, combo) = with_combo();
+        let theme = theme();
+        let (w, h) = (200u32, 260u32);
+        let mut pixels = vec![0u32; (w * h) as usize];
+        form.set_focus(combo);
+        form.key(Key::Enter, false);
+        let open = form.popup().unwrap();
+        let mut surface = Surface::new(&mut pixels, w, h, w as usize).unwrap();
+        form.draw(&mut surface, &theme, &mut None, &Format::XRGB8888);
+        let at = |pixels: &[u32], x: i32, y: i32| pixels[(y as u32 * w + x as u32) as usize];
+        assert_ne!(at(&pixels, open.rect.x, open.rect.y + open.rect.height as i32 - 1), theme.border, "draw leaves the list out");
+        let mut surface = Surface::new(&mut pixels, w, h, w as usize).unwrap();
+        form.draw_popup(&mut surface, &theme, &mut None, &Format::XRGB8888, None);
+        assert_eq!(at(&pixels, open.rect.x, open.rect.y + open.rect.height as i32 - 1), theme.border, "over the window, where popup says");
+        assert_eq!(at(&pixels, 0, 60), theme.focus, "the drop-down's ring: it has the focus");
+    }
+
+    #[test]
+    fn tabs_show_their_pages_and_ctrl_turns_them() {
+        // Tabs over two pages: a field on the first, radio buttons on the
+        // second; a button on no page, below.
+        let mut form = Form::new(vec![
+            Widget::Field(TextField::new(Rect::new(0, 40, 100, 24), 20)),
+            Widget::Button(Button::new(Rect::new(0, 200, 60, 28), b"OK")),
+        ]);
+        let tabs = form.add_before(Control::Tabs(Tabs::new(Rect::new(0, 0, 300, Tabs::height()), &["Text", "Size"])), 0);
+        let radio = form.add_before(Control::Radio(RadioGroup::new(Rect::new(0, 40, 200, 80), &["Small", "Large"], true)), 1);
+        form.set_page(0, tabs, 0);
+        form.set_page(radio, tabs, 1);
+        form.set_tooltip(radio, "How big");
+        assert_eq!(form.focus(), Some(0));
+        // The Tab order: tabs, the field (page 0), the button; the radio
+        // buttons hidden.
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(1));
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(tabs));
+        assert_eq!(form.spoken().as_deref(), Some("Text, tab, selected, 1 of 2"));
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(0));
+        assert_eq!(form.tooltips().count(), 0, "the radio buttons' tooltip hidden with them");
+        // Ctrl+Tab from the field: page 1; the field hidden, the focus goes
+        // to the tabs.
+        assert_eq!(form.key_with(Key::Tab, false, true), FormEvent::Selected(tabs, 1));
+        assert_eq!(form.focus(), Some(tabs));
+        assert_eq!(form.tooltips().count(), 1);
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(radio), "now on the Tab order");
+        assert_eq!(form.key(Key::Down, false), FormEvent::Selected(radio, 1));
+        assert_eq!(form.spoken().as_deref(), Some("Large, radio button, checked, 2 of 2"));
+        // Ctrl+Page Up from the radio buttons (on a page): back to page 0.
+        assert_eq!(form.key_with(Key::PageUp, false, true), FormEvent::Selected(tabs, 0));
+        assert_eq!(form.focus(), Some(tabs));
+        // Ctrl+Shift+Tab: round to the last; Ctrl+Page Down: round again.
+        assert_eq!(form.key_with(Key::Tab, true, true), FormEvent::Selected(tabs, 1));
+        assert_eq!(form.key_with(Key::PageDown, false, true), FormEvent::Selected(tabs, 0));
+        // From the button, on no page: the form's first tabs.
+        form.set_focus(1);
+        assert_eq!(form.key_with(Key::PageDown, false, true), FormEvent::Selected(tabs, 1));
+        assert_eq!(form.focus(), Some(1), "the button shows still");
+        // Ctrl with another key, and Ctrl+Tab with no tabs: as before.
+        let mut plain = Form::new(vec![Widget::Field(TextField::new(Rect::new(0, 0, 100, 24), 20))]);
+        assert_eq!(plain.key_with(Key::Tab, false, true), FormEvent::Redraw, "as Tab, with no tabs");
+        assert_eq!(plain.key_with(Key::PageDown, false, true), FormEvent::Nothing, "as Page Down, to the field");
+        assert_eq!(plain.key_with(Key::Char('a'), false, true), FormEvent::Changed(0));
+        // A press on a title shows its page; hidden widgets take no press.
+        form.set_focus(tabs);
+        let first = match form.control(tabs) {
+            Some(Control::Tabs(t)) => t.tab_rect(0).unwrap(),
+            _ => unreachable!(),
+        };
+        assert_eq!(form.pointer(first.x + 2, first.y + 5, LEFT), FormEvent::Selected(tabs, 0));
+        form.pointer(0, 0, 0);
+        assert_eq!(form.pointer(5, 70, LEFT), FormEvent::Nothing, "the radio buttons, hidden, are not pressed");
+        form.pointer(0, 0, 0);
+        // Drawn: only the shown page's.
+        let theme = theme();
+        let (w, h) = (300u32, 240u32);
+        let mut pixels = vec![0u32; (w * h) as usize];
+        let mut surface = Surface::new(&mut pixels, w, h, w as usize).unwrap();
+        form.draw(&mut surface, &theme, &mut None, &Format::XRGB8888);
+        assert_eq!(pixels[(40 * w) as usize], theme.button_edge, "the field's edge on page 0");
+        let mut pixels = vec![0u32; (w * h) as usize];
+        form.key_with(Key::Tab, false, true);
+        let mut surface = Surface::new(&mut pixels, w, h, w as usize).unwrap();
+        form.draw(&mut surface, &theme, &mut None, &Format::XRGB8888);
+        assert_eq!(pixels[(40 * w) as usize], theme.panel, "page 1 drawn: the radio buttons' panel, not the field's edge");
+    }
+
+    #[test]
+    fn tabs_in_tabs_give_the_focus_to_the_outer_ones() {
+        // Outer tabs; inner tabs on its page 0; a field on the inner page
+        // 0; a label on the outer page 1, a label and radio buttons after.
+        let mut form = Form::new(vec![
+            Widget::Field(TextField::new(Rect::new(0, 80, 100, 24), 20)),
+            Widget::Label { rect: Rect::new(0, 40, 100, 20), text: String::from("Hidden") },
+        ]);
+        let outer = form.add(Control::Tabs(Tabs::new(Rect::new(0, 0, 300, Tabs::height()), &["A", "B"])));
+        let inner = form.add(Control::Tabs(Tabs::new(Rect::new(0, 40, 300, Tabs::height()), &["C", "D"])));
+        let radio = form.add(Control::Radio(RadioGroup::new(Rect::new(0, 120, 200, 60), &["x", "y"], true)));
+        form.set_page(inner, outer, 0);
+        form.set_page(0, inner, 0);
+        form.set_page(1, outer, 1);
+        form.set_focus(0);
+        assert_eq!(form.turn_page(true), Some(FormEvent::Selected(inner, 1)), "the inner tabs, the field's own");
+        assert_eq!(form.focus(), Some(inner));
+        form.control_mut(inner).map(|c| c.turn(false));
+        form.set_focus(0);
+        form.control_mut(outer).map(|c| c.turn(true));
+        form.set_page(1, outer, 1);
+        assert_eq!(form.focus(), Some(outer), "past the hidden inner tabs, to the outer");
+        // The label on the page shown names the radio buttons; hidden, not.
+        form.set_focus(radio);
+        assert_eq!(form.spoken().as_deref(), Some("Hidden, x, radio button, checked, 1 of 2"));
+        form.control_mut(outer).map(|c| c.turn(true));
+        assert_eq!(form.spoken().as_deref(), Some("x, radio button, checked, 1 of 2"));
+    }
+
+    #[test]
+    fn tooltips_are_listed_for_what_shows() {
+        let (mut form, combo) = with_combo();
+        assert_eq!(form.tooltips().count(), 0);
+        form.set_tooltip(1, "Your name");
+        form.set_tooltip(combo, "A colour");
+        form.set_tooltip(combo, "The colour");
+        let tips: Vec<Tip> = form.tooltips().collect();
+        assert_eq!(tips, vec![Tip { index: 1, anchor: Rect::new(0, 30, 100, 24), text: "Your name" }, Tip { index: combo, anchor: Rect::new(0, 60, 120, 28), text: "The colour" }]);
+        form.set_tooltip(1, "");
+        assert_eq!(form.tooltips().count(), 1);
+        form.set_tooltip(99, "no such widget");
+        assert_eq!(form.tooltips().count(), 1, "nothing there: nothing listed");
     }
 
     #[test]
@@ -2085,4 +3401,100 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn a_password_field_is_drawn_as_dots_never_told_and_wiped() {
+        let theme = Theme::new(Format::XRGB8888);
+        let mut secret = TextField::new(Rect::new(0, 0, 120, 28), 8);
+        secret.set_password(true);
+        assert!(secret.is_password() && !secret.is_shown());
+        assert_eq!(secret.spoken(), "password field, empty");
+        for c in "q7".chars() {
+            secret.key(Key::Char(c), false);
+        }
+        assert_eq!(secret.spoken(), "password field, 2 characters");
+        secret.key(Key::Char('z'), false);
+        assert_eq!(secret.spoken(), "password field, 3 characters", "never the text");
+        assert_eq!(secret.text(), "", "not handed out as a String");
+        let read = secret.secret();
+        assert_eq!((read.as_str(), read.len(), read.is_empty()), ("q7z", 3, false));
+        assert_eq!(alloc::format!("{read:?}"), "Secret(<3 characters>)");
+        drop(read);
+        // Copy and cut refused: no selection is handed out.
+        secret.key(Key::Control(b'a'), false);
+        assert_eq!(secret.selected_text(), None);
+        let shown = alloc::format!("{secret:?}");
+        assert!(!shown.contains("q7z") && shown.contains("<3 characters>"), "{shown}");
+        // Its room taken at once: typing never moves it (no copy left
+        // behind in memory given back).
+        let room = secret.text.as_ptr();
+        assert!(secret.text.capacity() >= 8);
+        secret.key(Key::End, false);
+        for c in "abcdefgh".chars() {
+            secret.key(Key::Char(c), false);
+        }
+        assert_eq!(secret.text.as_ptr(), room);
+        // What a removal shifted out, and what a replace or clear leaves
+        // after the text, is zeroed.
+        secret.key(Key::Home, false);
+        secret.key(Key::Delete, false);
+        let spare = |field: &TextField| -> alloc::vec::Vec<char> {
+            let (len, cap) = (field.text.len(), field.text.capacity());
+            // Safety: reads the Vec's own allocation, all chars written.
+            (len..cap).map(|n| unsafe { *field.text.as_ptr().add(n) }).collect()
+        };
+        assert!(spare(&secret).iter().all(|&c| c == '\0'), "{:?}", spare(&secret));
+        secret.set_text("ab");
+        assert!(spare(&secret).iter().all(|&c| c == '\0'));
+        secret.insert("X");
+        assert!(spare(&secret).iter().all(|&c| c == '\0'));
+        secret.clear();
+        assert!(spare(&secret).iter().all(|&c| c == '\0'));
+        assert_eq!(secret.secret().as_str(), "");
+        // A clone has a room as big; a field grown past its first room
+        // (the field moves it, zeroing the old) keeps all of it, nothing
+        // left after.
+        let copy = secret.clone();
+        assert_eq!(copy.text.capacity(), secret.text.capacity());
+        drop(copy);
+        let mut long = TextField::new(Rect::new(0, 0, 120, 28), 8);
+        long.set_password(true);
+        long.max = 300;
+        for _ in 0..200 {
+            long.key(Key::Char('k'), false);
+        }
+        long.insert("pasted");
+        assert_eq!(long.secret().len(), 206);
+        assert!(long.text.capacity() > PASSWORD_ROOM);
+        assert!(spare(&long).iter().all(|&c| c == '\0'));
+        // Plain, then a password: a fresh room.
+        let mut was_plain = TextField::new(Rect::new(0, 0, 120, 28), 8);
+        was_plain.set_text("abcdef");
+        was_plain.key(Key::Backspace, false);
+        was_plain.set_password(true);
+        assert_eq!(was_plain.secret().as_str(), "abcde");
+        assert!(spare(&was_plain).iter().all(|&c| c == '\0'));
+        // Drawn as dots: a square per character in the text's colour,
+        // nothing else of it.
+        secret.set_text("abc");
+        let draw = |field: &TextField| {
+            let mut pixels = alloc::vec![0u32; 120 * 28];
+            let mut surface = Surface::new(&mut pixels, 120, 28, 120).unwrap();
+            field.draw(&mut surface, &theme, false, &mut None, &Format::XRGB8888);
+            pixels
+        };
+        let dot = (text_height() / 3).clamp(3, CELL_WIDTH.saturating_sub(2).max(3));
+        let dots = draw(&secret).iter().filter(|&&p| p == theme.text).count();
+        assert_eq!(dots as u32, 3 * dot * dot);
+        // Shown: as the plain text is.
+        secret.set_shown(true);
+        let mut plain = TextField::new(Rect::new(0, 0, 120, 28), 8);
+        plain.set_text("abc");
+        assert_eq!(draw(&secret), draw(&plain));
+        assert_eq!(secret.selected_text(), None, "shown, still never copied");
+        assert_eq!(secret.spoken(), "password field, 3 characters");
+        secret.set_password(false);
+        assert_eq!(secret.spoken(), "abc, edit");
+        assert_eq!(secret.text(), "abc");
+    }
 }

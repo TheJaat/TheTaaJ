@@ -185,7 +185,11 @@ grep -aEq '\[virglcheck\] [0-9]+ checks passed' "$LOG" \
 # virglcheck's two contexts: the first two made for a program (the
 # compositor's context may be made before them, for the terminal's
 # memory as a texture - k229-blend-2 - so they need not be 1 and 2).
-for context in $(grep -aoE '\[gpu\] 3D: context [0-9]+ made for a program' "$LOG" | head -2 | grep -oE '[0-9]+'); do
+# Their numbers taken after "context": the lines' "3D" is a number too,
+# and was taken as a context 3 that only a third program's context
+# (glspin's, when Mesa is built) made true (look-1, found in a tree
+# without Mesa: "context 3 was not closed", with 1 and 2 closed).
+for context in $(grep -aoE '\[gpu\] 3D: context [0-9]+ made for a program' "$LOG" | head -2 | grep -oE 'context [0-9]+' | grep -oE '[0-9]+'); do
     grep -aEq "\\[gpu\\] 3D: context $context closed, [0-9]+ resources freed\$" "$LOG" \
         || fail "context $context was not closed and freed cleanly when virglcheck ended" "$LOG"
 done

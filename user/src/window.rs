@@ -735,6 +735,23 @@ impl Window {
         }
     }
 
+    /// Open `path` as the desk opens a file or folder (files-launch-1,
+    /// `Request::OpenPath`): the terminal's shell starts the program that
+    /// opens its kind with that program's own rights, not this one's.
+    /// Only if this program's manifest says `opens`, while the window has
+    /// the focus, and not more than four in a second (the display
+    /// says why in its log when it refuses); nothing answers. False if
+    /// the path is not one the desk can carry (`open_path_valid`: an
+    /// absolute path of printable ASCII, no blank or quote, at most
+    /// LAUNCH_MAX bytes) or could not be sent.
+    pub fn open_path(&self, path: &str) -> bool {
+        let mut message = [0u8; 1 + gui::protocol::LAUNCH_MAX];
+        match Request::OpenPath(path).encode(&mut message) {
+            Some(n) => crate::send(self.channel, &message[..n], &[]).is_ok(),
+            None => false,
+        }
+    }
+
     /// One of the user's settings (K121's `settings`): `kind` is the
     /// display's message for it (`abi::display::ACCEL`...), `value` its
     /// value.

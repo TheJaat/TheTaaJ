@@ -41,7 +41,10 @@
 # memcmp, bcmp and strlen are libc.so's own C (libc/c/mem.c), exported;
 # in libc.so's copy of the Rust half the support library's are made
 # local, since a hidden definition would hide the C one too (the most
-# constraining visibility wins). libc.a and libc_nonshared.a keep theirs.
+# constraining visibility wins). On x86-64 libc_nonshared.a has mem.c's
+# too (mem-fast-2), as libc.a has (mem-fast-1): each program its own
+# copy still, but the fast one; elsewhere both keep the support
+# library's.
 #
 # A program is linked -pie -z now with user.ld, as a static PIE is, but
 # with libc_nonshared.a and libc.so in place of libc.a: imaged links it
@@ -174,8 +177,44 @@ PY
     [ -n "$builtins" ] || { echo "build-libc-so: no compiler_builtins in libc's Rust half" >&2; exit 1; }
     # shellcheck disable=SC2086 # one name per word
     (cd "$OUT/pic/builtins" && "$LLVM_AR" x ../rust.a $builtins)
+    # x86-64's dynamic programs get mem.c's memcpy family of their own,
+    # as its static ones do from libc.a (mem-fast-2; mem-fast-1 for
+    # libc.a): the support library's, weak, made local here - kept for
+    # its own calls - and mem.c in their place. Each program still has
+    # its own copy, as before: nothing it calls moves into libc.so. And
+    # hidden, as the support library's were: never exported - not by a
+    # program, nor by a shared library that takes these helpers
+    # (build-cxx.sh's libc++.so and libunwind.so), which would then give
+    # its memcpy to every library loaded after it. -fPIC for those. And
+    # weak, as the support library's were too: a program - or a library -
+    # with a memcpy of its own, that calls strlen, still links, its own
+    # memcpy winning, as before (the review of mem-fast-2).
+    mem_object=""
+    if [ "$ARCH" = x86_64 ]; then
+        # shellcheck disable=SC2086
+        clang $PIC_FLAGS -fno-builtin -fvisibility=hidden -c libc/c/mem.c -o "$OUT/pic/mem_nonshared.o"
+        # shellcheck disable=SC2046
+        "$LLVM_OBJCOPY" $(for name in $MEM_NAMES; do printf -- '--weaken-symbol=%s ' "$name"; done) "$OUT/pic/mem_nonshared.o"
+        for name in $MEM_NAMES; do
+            "${LLVM_READELF:-llvm-readelf}" -s "$OUT/pic/mem_nonshared.o" | awk -v n="$name" '$NF == n && $4 == "FUNC" && $5 == "WEAK" && $6 == "HIDDEN" { ok = 1 } END { exit !ok }' ||
+                { echo "build-libc-so: mem_nonshared.o's $name is not a weak hidden function" >&2; exit 1; }
+        done
+        mem_object=../mem_nonshared.o
+        # shellcheck disable=SC2046,SC2086
+        (cd "$OUT/pic/builtins" && for member in $builtins; do
+            "$LLVM_OBJCOPY" $(for name in $MEM_NAMES; do printf -- '--localize-symbol=%s ' "$name"; done) "$member"
+        done)
+    fi
     # shellcheck disable=SC2086
-    (cd "$OUT/pic/builtins" && "$LLVM_AR" rcs ../../libc_nonshared.a ../dynamic_start.o $builtins)
+    (cd "$OUT/pic/builtins" && "$LLVM_AR" rcs ../../libc_nonshared.a ../dynamic_start.o $mem_object $builtins)
+    if [ "$ARCH" = x86_64 ]; then
+        # Each defined once, by mem.c, or no libc_nonshared.a.
+        for name in $MEM_NAMES; do
+            whose=$("${LLVM_NM:-llvm-nm}" -A --defined-only --extern-only "$OUT/libc_nonshared.a" 2>/dev/null | awk -v n="$name" '$NF == n')
+            [ "$(echo "$whose" | wc -l)" = 1 ] && echo "$whose" | grep -q 'mem_nonshared.o' ||
+                { rm -f "$OUT/libc_nonshared.a"; echo "build-libc-so: libc_nonshared.a's $name is not mem.c's alone" >&2; exit 1; }
+        done
+    fi
 fi
 
 mkdir -p "$OUT/dynamic"

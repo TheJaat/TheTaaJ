@@ -20,7 +20,7 @@ use gfx::{Format, Rect, Surface};
 /// something is added to the stable interface, the major when anything
 /// in it is taken away or changed - an application built for one major
 /// version builds against any later minor one of it.
-pub const VERSION: (u16, u16) = (3, 2);
+pub const VERSION: (u16, u16) = (3, 3);
 
 use crate::desktop::{Window, LEFT};
 
@@ -102,6 +102,19 @@ pub struct Theme {
     pub desk_text: u32,
     pub desk_text_shadow: u32,
     pub desk_chosen: u32,
+    /// A selected row or cell of a list or grid without the focus, under
+    /// `title_text` (look-1): `title_unfocused` in every theme, but an
+    /// accent (`Theme::accented`) moves it - darker under white text,
+    /// lighter under dark text - until that text stays readable on it.
+    pub selection_unfocused: u32,
+    /// Lines and marks in the accent (look-1): focus rings, the caret, a
+    /// field's focused edge, the focused task's mark, the menu's lit-row
+    /// mark - `title_focused` in every theme, but an accent is moved away
+    /// from what they lie on (the window, a button, the panel, its
+    /// focused task, the menu, its lit row) until it is at least 3:1
+    /// against each (WCAG 1.4.11), as a ring must be seen.
+    /// `Role::Focus` and `Role::Accent`.
+    pub focus: u32,
 }
 
 impl Theme {
@@ -152,6 +165,8 @@ impl Theme {
             desk_text: p(0xF4, 0xF0, 0xE6),
             desk_text_shadow: p(0x04, 0x08, 0x10),
             desk_chosen: p(0x3C, 0x64, 0xA8),
+            selection_unfocused: p(0x78, 0x88, 0xA0),
+            focus: p(0xE8, 0xA8, 0x38),
         }
     }
 
@@ -199,6 +214,8 @@ impl Theme {
             desk_text: p(0x10, 0x18, 0x30),
             desk_text_shadow: p(0xFA, 0xFA, 0xF6),
             desk_chosen: p(0x9C, 0xC0, 0xEC),
+            selection_unfocused: p(0xC8, 0xD0, 0xDC),
+            focus: p(0xE8, 0xA8, 0x38),
         }
     }
 
@@ -214,6 +231,56 @@ impl Theme {
             (true, _) => Theme::high_contrast(format),
             (false, true) => Theme::light(format),
             (false, false) => Theme::new(format),
+        }
+    }
+
+    /// The theme for the user's choices with an accent colour (look-1,
+    /// `gui::accent`): `chosen`, then `accented` - except in high
+    /// contrast, whose yellow wins over any accent.
+    pub fn chosen_accented(format: Format, contrast: bool, light: bool, accent: u32) -> Theme {
+        let theme = Theme::chosen(format, contrast, light);
+        if contrast {
+            theme
+        } else {
+            theme.accented(format, accent)
+        }
+    }
+
+    /// This theme with `accent` (0xRRGGBB) where it has the amber
+    /// (look-1, docs/design/look.md §1): the focused title bar and its
+    /// top, the focused frame's edge and buttons, the start button and
+    /// the text on all of them (`gui::accent::shades`, every pair AA);
+    /// and the selection without the focus darkened or lightened if the
+    /// accent's text would not read on it; `focus`, the accent made 3:1
+    /// against what its marks lie on (`accent::seen`). The amber itself gives the
+    /// theme back as it is.
+    pub fn accented(self, format: Format, accent: u32) -> Theme {
+        if accent == crate::accent::DEFAULT {
+            return self;
+        }
+        let shades = crate::accent::shades(accent);
+        let p = |rgb: u32| format.pixel((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+        let rgb = |pixel: u32| {
+            let (r, g, b) = crate::look::channels(&format, pixel);
+            u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)
+        };
+        let unfocused = rgb(self.selection_unfocused);
+        // Every colour a mark of the accent's lies on: the window, a
+        // button (its focus underline), the panel and its focused task,
+        // the menu and its lit row.
+        let backs = [rgb(self.panel), rgb(self.button), rgb(self.band), rgb(self.band_active), rgb(self.menu), rgb(self.menu_lit)];
+        Theme {
+            title_focused: p(shades.accent),
+            title_focused_top: p(shades.top),
+            frame_focused: p(shades.dark),
+            title_button: p(shades.dark),
+            title_text: p(shades.ink),
+            start: p(shades.accent),
+            start_pressed: p(shades.dark),
+            start_text: p(shades.ink),
+            selection_unfocused: p(crate::accent::under(shades.ink, unfocused)),
+            focus: p(crate::accent::seen(accent, &backs)),
+            ..self
         }
     }
 
@@ -262,6 +329,8 @@ impl Theme {
             desk_text: white,
             desk_text_shadow: black,
             desk_chosen: p(0x00, 0x00, 0xA0),
+            selection_unfocused: white,
+            focus: yellow,
         }
     }
 
@@ -273,15 +342,15 @@ impl Theme {
         match role {
             Role::Window => self.panel,
             Role::Text => self.text,
-            Role::Accent => self.title_focused,
+            Role::Accent => self.focus,
             Role::Button => self.button,
             Role::ButtonPressed => self.button_pressed,
             Role::ButtonText => self.button_text,
             Role::Edge => self.button_edge,
-            Role::Focus => self.title_focused,
+            Role::Focus => self.focus,
             Role::Selection => self.title_focused,
             Role::SelectionText => self.title_text,
-            Role::SelectionUnfocused => self.title_unfocused,
+            Role::SelectionUnfocused => self.selection_unfocused,
             Role::TextSelection => self.button,
             Role::Border => self.border,
             Role::Alert => self.close,
@@ -703,6 +772,69 @@ mod tests {
         assert_ne!(t.text, t.panel);
     }
 
+    /// The three themes, and the dark and light ones with every palette
+    /// accent and a few custom ones (look-1): the ones whose ink is
+    /// navy, white and black, and a pale and a dark extreme.
+    fn every_theme() -> Vec<(String, Theme)> {
+        let f = Format::XRGB8888;
+        let mut themes = Vec::from([(String::from("dark"), Theme::new(f)), (String::from("light"), Theme::light(f)), (String::from("high contrast"), Theme::high_contrast(f))]);
+        let customs = [("pale", 0xFAFAF0), ("black", 0x000000), ("mid blue", 0x3484D8), ("grey", 0x777777), ("white", 0xFFFFFF)];
+        for (accent, rgb) in crate::accent::PALETTE.iter().copied().chain(customs) {
+            for light in [false, true] {
+                themes.push((alloc::format!("{} with {accent}", if light { "light" } else { "dark" }), Theme::chosen_accented(f, false, light, rgb)));
+            }
+        }
+        themes
+    }
+
+    #[test]
+    fn an_accent_colours_the_focused_parts_and_high_contrast_wins() {
+        let f = Format::XRGB8888;
+        let blue = 0x2B6CB0;
+        let t = Theme::chosen_accented(f, false, false, blue);
+        let s = crate::accent::shades(blue);
+        assert_eq!((t.title_focused, t.start, t.title_text, t.start_text), (blue, blue, 0xFFFFFF, 0xFFFFFF));
+        assert_eq!((t.frame_focused, t.title_button, t.start_pressed), (s.dark, s.dark, s.dark));
+        // A selection is the accent with its ink; the focus ring and
+        // marks are the accent made seen on the dark window (`focus`).
+        assert_eq!(t.role(Role::Selection), blue);
+        assert_eq!(t.role(Role::Accent), t.focus);
+        assert_eq!(t.role(Role::Focus), t.focus);
+        // What the accent does not touch stays the theme's.
+        let plain = Theme::new(f);
+        assert_eq!((t.panel, t.text, t.band, t.menu, t.close, t.title_unfocused), (plain.panel, plain.text, plain.band, plain.menu, plain.close, plain.title_unfocused));
+        // The amber is the theme as it was; high contrast ignores any.
+        assert_eq!(Theme::chosen_accented(f, false, true, crate::accent::DEFAULT), Theme::light(f));
+        assert_eq!(Theme::chosen_accented(f, true, false, blue), Theme::high_contrast(f));
+        // White text darkens the selection without the focus, which
+        // white text could not be read on.
+        assert_ne!(t.selection_unfocused, plain.selection_unfocused);
+        assert_eq!(plain.selection_unfocused, plain.title_unfocused);
+        // In another pixel format, the same colours.
+        let bgr = Format { red_shift: 0, blue_shift: 16, ..f };
+        let other = Theme::chosen_accented(bgr, false, false, blue);
+        assert_eq!(other.title_focused, bgr.pixel(0x2B, 0x6C, 0xB0));
+        assert_eq!(other.selection_unfocused, bgr.pixel(((t.selection_unfocused >> 16) & 0xFF) as u8, ((t.selection_unfocused >> 8) & 0xFF) as u8, t.selection_unfocused as u8));
+    }
+
+    /// An accent's focus ring, caret and marks are seen (look-1, WCAG
+    /// 1.4.11's 3:1) on the window, the panel and the menu - in every
+    /// accented theme. (The amber itself is the theme as it was: on the
+    /// light theme it is 1.8:1, a gap older than look-1, noted.)
+    #[test]
+    fn an_accent_s_focus_ring_is_seen() {
+        for (name, t) in every_theme().into_iter().filter(|(name, _)| name.contains(" with ") && !name.ends_with(" amber")) {
+            for (what, back) in [("window", t.panel), ("button", t.button), ("panel", t.band), ("focused task", t.band_active), ("menu", t.menu), ("lit menu row", t.menu_lit)] {
+                let ratio = contrast_ratio(t.focus, back);
+                assert!(ratio >= 300, "{name}: the focus ring on the {what} is {}.{:02}:1, under 3:1", ratio / 100, ratio % 100);
+            }
+        }
+        // Where the accent is seen already, it is the accent itself.
+        let f = Format::XRGB8888;
+        assert_eq!(Theme::chosen_accented(f, false, true, 0x2B6CB0).focus, 0x2B6CB0, "blue on the light theme");
+        assert_ne!(Theme::chosen_accented(f, false, false, 0x2B6CB0).focus, 0x2B6CB0, "blue lightened on the dark one");
+    }
+
     /// WCAG's contrast ratio of two XRGB8888 pixels, times 100.
     fn contrast_ratio(a: u32, b: u32) -> u32 {
         fn luminance(pixel: u32) -> f64 {
@@ -719,8 +851,7 @@ mod tests {
 
     #[test]
     fn every_theme_s_text_is_readable() {
-        let f = Format::XRGB8888;
-        for (name, t) in [("dark", Theme::new(f)), ("light", Theme::light(f)), ("high contrast", Theme::high_contrast(f))] {
+        for (name, t) in every_theme() {
             for (what, fore, back) in [
                 ("text on panel", t.text, t.panel),
                 ("button text", t.button_text, t.button),
@@ -737,6 +868,7 @@ mod tests {
                 ("menu text", t.menu_text, t.menu),
                 ("muted menu text", t.menu_muted, t.menu),
                 ("the lit menu row", t.menu_lit_text, t.menu_lit),
+                ("the power question's focused button", t.title_text, t.title_focused),
             ] {
                 let ratio = contrast_ratio(fore, back);
                 assert!(ratio >= 450, "{name}: {what} is {}.{:02}:1, under 4.5:1", ratio / 100, ratio % 100);
@@ -748,8 +880,7 @@ mod tests {
     /// and taaj/ui.h's "The theme"), in every theme.
     #[test]
     fn every_theme_keeps_the_roles_contrast_promises() {
-        let f = Format::XRGB8888;
-        for (name, t) in [("dark", Theme::new(f)), ("light", Theme::light(f)), ("high contrast", Theme::high_contrast(f))] {
+        for (name, t) in every_theme() {
             for (fore, back) in [
                 (Role::Text, Role::Window),
                 (Role::Text, Role::TextSelection),

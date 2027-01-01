@@ -125,8 +125,9 @@ fn the_event_is_laid_out_as_c_says() {
     assert_eq!(core::mem::size_of::<CEvent>(), 56);
     // 1.1 since k275-capi-2 (the clipboard: an addition), 1.2 since
     // k275-chooser-1 (the file chooser: another), 1.3 since
-    // k275-theme-1 (the theme: another).
-    assert_eq!(taaj_ui_version(), 1 << 16 | 3);
+    // k275-theme-1 (the theme: another), 1.4 since widgets-1 (more
+    // widgets: another - and the event's layout unchanged).
+    assert_eq!(taaj_ui_version(), 1 << 16 | 4);
 }
 
 #[test]
@@ -1403,7 +1404,7 @@ fn the_clipboard_signals_and_version() {
     assert_eq!(Signal::from_code(13), Some(Signal::Paste));
     assert_eq!(Signal::from_code(14), Some(Signal::Theme));
     assert_eq!(Signal::from_code(15), None);
-    assert_eq!(taaj_ui_version(), 1 << 16 | 3);
+    assert_eq!(taaj_ui_version(), 1 << 16 | 4, "1.4 since widgets-1");
     let words = unsafe { std::ffi::CStr::from_ptr(taaj_ui_strerror(Error::Nothing.code())) };
     assert!(words.to_str().unwrap().starts_with("nothing to answer"));
 }
@@ -1723,6 +1724,21 @@ fn the_theme_is_read_by_role_from_any_widget_in_the_window() {
     push(w, RawEvent::Contrast(false));
     settle(t.app);
     check(Theme::of(f, Looks { contrast: false, light: true }), 1);
+    // An accent (look-1): the accented roles answer it, the flags stay;
+    // high contrast still wins over it; the amber gives the theme back.
+    let blue = 0x2B6CB0;
+    push(w, RawEvent::Accent(blue));
+    settle(t.app);
+    check(Theme::chosen_accented(f, false, true, blue), 1);
+    assert_eq!(colour(w, 2), Ok(blue), "Accent");
+    assert_eq!(colour(w, 7), Ok(blue), "Focus");
+    push(w, RawEvent::Contrast(true));
+    settle(t.app);
+    check(Theme::high_contrast(f), 3);
+    push(w, RawEvent::Contrast(false));
+    push(w, RawEvent::Accent(crate::accent::DEFAULT));
+    settle(t.app);
+    check(Theme::light(f), 1);
 }
 
 /// What THEME handlers saw: the flags read from inside the handler.
@@ -1764,13 +1780,18 @@ fn the_theme_signal_comes_once_per_real_change() {
     push(w, RawEvent::Light(false));
     settle(t.app);
     assert_eq!(*THEME_SEEN.lock().unwrap(), vec![1, 3, 2], "each change, in order");
+    // The accent (look-1): told once per change, not for a repeat.
+    push(w, RawEvent::Accent(0x2B6CB0));
+    push(w, RawEvent::Accent(0x2B6CB0));
+    settle(t.app);
+    assert_eq!(*THEME_SEEN.lock().unwrap(), vec![1, 3, 2, 2], "an accent's change");
     // Each window its own: the other was told nothing.
     assert!(seen.is_empty());
     push(other, RawEvent::Contrast(true));
     settle(t.app);
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].0, Signal::Theme as i32);
-    assert_eq!(THEME_SEEN.lock().unwrap().len(), 3);
+    assert_eq!(THEME_SEEN.lock().unwrap().len(), 4, "the accent's change counted too (look-1 left it at 3)");
 }
 
 /// taaj/ui.h's role and metric numbers are the toolkit's (k275-theme-1):
@@ -1829,4 +1850,950 @@ fn the_header_s_theme_numbers_are_the_toolkit_s() {
     let flags = defines("TAAJ_UI_THEME_");
     assert!(flags.contains(&("LIGHT".to_owned(), THEME_LIGHT as u32)) && flags.contains(&("CONTRAST".to_owned(), THEME_CONTRAST as u32)));
     assert!(header.contains(&format!("TAAJ_UI_SIGNAL_THEME = {},", Signal::Theme as i32)));
+}
+
+// ---- 1.4 (widgets-1): the drop-down, its popup, tooltips ------------------------------
+
+fn spoken(widget: *mut c_void) -> String {
+    let mut buffer = [0 as c_char; 128];
+    let n = unsafe { taaj_ui_widget_get_spoken(widget, buffer.as_mut_ptr(), buffer.len()) };
+    assert!(n >= 0, "{n}");
+    unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy().into_owned()
+}
+
+/// The popups of the backend's window of `window`: (backend id, kind,
+/// anchor), the open ones.
+fn popups(window: *mut c_void) -> Vec<(usize, i32, Rect)> {
+    let parent = backend_id(window);
+    with(|state| Ok(state.backend.windows.iter().enumerate().filter(|(_, w)| w.open).filter_map(|(id, w)| w.popup.filter(|&(p, _, _)| p == parent).map(|(_, kind, anchor)| (id, kind, anchor))).collect())).unwrap()
+}
+
+fn push_to(id: usize, event: RawEvent) {
+    with(|state| {
+        state.backend.windows[id].events.push_back(event);
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn popup_pixel(id: usize, x: u32, y: u32) -> u32 {
+    with(|state| {
+        let w = &state.backend.windows[id];
+        Ok(w.pixels[(y * w.width + x) as usize])
+    })
+    .unwrap()
+}
+
+fn key_code(window: *mut c_void, code: u16, modifiers: u8) {
+    push(window, RawEvent::KeyCode { code, down: true, modifiers });
+}
+
+/// A window with a box: a drop-down of three colours, a button.
+fn combo_window(app: *mut c_void) -> (*mut c_void, *mut c_void, *mut c_void) {
+    let w = window(app, 240, 200);
+    let column = taaj_ui_box_new(app, 1, 8, 8);
+    let combo = taaj_ui_combo_new(app);
+    for colour in ["red", "green", "blue"] {
+        unsafe { taaj_ui_combo_append(combo, s(colour).as_ptr()) };
+    }
+    let button = unsafe { taaj_ui_button_new(app, c"OK".as_ptr()) };
+    assert_eq!(taaj_ui_box_add(column, combo, 0), 0);
+    assert_eq!(taaj_ui_box_add(column, button, 0), 0);
+    assert_eq!(taaj_ui_window_set_child(w, column), 0);
+    (w, combo, button)
+}
+
+#[test]
+fn a_drop_down_chooses_by_keys_and_says_so() {
+    let t = start();
+    let (w, combo, _) = combo_window(t.app);
+    assert_eq!(taaj_ui_combo_count(combo), 3);
+    assert_eq!(taaj_ui_combo_selected(combo), 0);
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    assert!(taaj_ui_signal_connect(combo, Signal::Selected as c_int, Some(record), data) > 0);
+    assert_eq!(taaj_ui_signal_connect(combo, Signal::Clicked as c_int, Some(record), data), Error::Kind.code());
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_grab_focus(combo), 0);
+    assert_eq!(spoken(combo), "red, combo box, 1 of 3");
+    typed(w, "\x1b[B");
+    settle(t.app);
+    assert_eq!(seen.len(), 1);
+    assert_eq!((seen[0].0, seen[0].1), (Signal::Selected as i32, 1));
+    assert_eq!(taaj_ui_combo_selected(combo), 1);
+    typed(w, "b");
+    settle(t.app);
+    assert_eq!(taaj_ui_combo_selected(combo), 2);
+    // The program's own choice sends nothing.
+    assert_eq!(taaj_ui_combo_select(combo, 0), 0);
+    assert_eq!(taaj_ui_combo_select(combo, 3), Error::Range.code());
+    settle(t.app);
+    assert_eq!(seen.len(), 2);
+    let mut buffer = [0 as c_char; 16];
+    assert_eq!(unsafe { taaj_ui_combo_get(combo, 2, buffer.as_mut_ptr(), buffer.len()) }, 4);
+    assert_eq!(unsafe { taaj_ui_combo_get(combo, 3, buffer.as_mut_ptr(), buffer.len()) }, Error::Range.code());
+    let button = unsafe { taaj_ui_button_new(t.app, c"x".as_ptr()) };
+    assert_eq!(taaj_ui_combo_count(button), Error::Kind.code());
+    assert_eq!(taaj_ui_combo_selected(null_mut()), Error::Invalid.code());
+    assert_eq!(unsafe { taaj_ui_combo_append(combo, null_mut()) }, Error::Invalid.code());
+    // The box's ring in the accent, with the focus.
+    let (x, y, _, _) = rect(combo);
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    assert_eq!(pixel(w, x as u32, y as u32), theme.focus);
+}
+
+#[test]
+fn a_drop_down_s_list_is_a_popup_driven_by_keys_and_the_pointer() {
+    let t = start();
+    let (w, combo, ok) = combo_window(t.app);
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    taaj_ui_signal_connect(combo, Signal::Selected as c_int, Some(record), data);
+    let mut keys_seen: Seen = Vec::new();
+    taaj_ui_signal_connect(w, Signal::Key as c_int, Some(record), &mut keys_seen as *mut Seen as *mut c_void);
+    settle(t.app);
+    let (cx, cy) = centre(combo);
+    click(w, cx, cy);
+    settle(t.app);
+    let open = popups(w);
+    assert_eq!(open.len(), 1, "the list opened as a popup");
+    let (list, kind, anchor) = open[0];
+    assert_eq!(kind, 1, "a MENU");
+    let (x, y, width, height) = rect(combo);
+    assert_eq!(anchor, Rect::new(x, y, width, height), "hung from the box");
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    assert_eq!(popup_pixel(list, 0, 0), theme.border, "drawn in it: its edge");
+    // Keys come to the popup (the display sends them there): Down, Enter.
+    push_to(list, RawEvent::Key(b"\x1b[B".to_vec()));
+    push_to(list, RawEvent::Key(b"\n".to_vec()));
+    settle(t.app);
+    assert_eq!(taaj_ui_combo_selected(combo), 1);
+    assert!(popups(w).is_empty(), "closed with the choice");
+    // Open again; a press on the third row of the popup chooses it.
+    click(w, cx, cy);
+    settle(t.app);
+    let list = popups(w)[0].0;
+    let row = (text_height() + 8) as i32;
+    push_to(list, RawEvent::Pointer { x: 5, y: 1 + 2 * row + 3, buttons: 1 });
+    push_to(list, RawEvent::Pointer { x: 5, y: 1 + 2 * row + 3, buttons: 0 });
+    settle(t.app);
+    assert_eq!(taaj_ui_combo_selected(combo), 2);
+    assert!(popups(w).is_empty());
+    // Open again; the display ends it (a press outside): closed, as it was.
+    click(w, cx, cy);
+    settle(t.app);
+    let list = popups(w)[0].0;
+    push_to(list, RawEvent::PopupDone(1));
+    settle(t.app);
+    assert!(popups(w).is_empty());
+    assert_eq!(taaj_ui_combo_selected(combo), 2);
+    // Open again; Escape closes it, and is not the window's.
+    click(w, cx, cy);
+    settle(t.app);
+    let list = popups(w)[0].0;
+    push_to(list, RawEvent::KeyCode { code: 1, down: true, modifiers: 0 });
+    settle(t.app);
+    assert!(popups(w).is_empty());
+    assert!(keys_seen.is_empty(), "Escape taken by the list: {keys_seen:?}");
+    let chosen: Vec<i32> = seen.iter().map(|e| e.1).collect();
+    assert_eq!(chosen, vec![1, 2]);
+    // Open, then the program moves the focus: the list closes.
+    click(w, cx, cy);
+    settle(t.app);
+    assert_eq!(popups(w).len(), 1);
+    assert_eq!(taaj_ui_widget_grab_focus(ok), 0);
+    settle(t.app);
+    assert!(popups(w).is_empty(), "closed when the focus went");
+    assert_eq!(spoken(combo), "blue, combo box, 3 of 3", "closed as it was, not expanded");
+    // Escape with nothing open is the window's.
+    key_code(w, 1, 0);
+    settle(t.app);
+    assert_eq!(keys_seen.len(), 1);
+}
+
+#[test]
+fn a_refused_popup_s_list_is_drawn_over_the_window_and_takes_the_pointer() {
+    let t = start();
+    let (w, combo, button) = combo_window(t.app);
+    let mut clicked: Seen = Vec::new();
+    taaj_ui_signal_connect(button, Signal::Clicked as c_int, Some(record), &mut clicked as *mut Seen as *mut c_void);
+    settle(t.app);
+    with(|state| {
+        state.backend.refuse_popups = true;
+        Ok(())
+    })
+    .unwrap();
+    let (cx, cy) = centre(combo);
+    click(w, cx, cy);
+    settle(t.app);
+    assert!(popups(w).is_empty());
+    let (x, y, _, h) = rect(combo);
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    assert_eq!(pixel(w, x as u32, (y + h as i32) as u32), theme.border, "the list's edge under the box");
+    // Asked once per opening: drawn again while open, it is not asked
+    // again (the display would now say yes).
+    with(|state| {
+        state.backend.refuse_popups = false;
+        state.touch(Handle(combo as u64));
+        Ok(())
+    })
+    .unwrap();
+    settle(t.app);
+    assert!(popups(w).is_empty(), "a redraw did not ask again");
+    assert_eq!(pixel(w, x as u32, (y + h as i32) as u32), theme.border, "still over the window");
+    // The button lies under the list's second row: a press there picks
+    // the row, and is no click.
+    let (bx, _) = centre(button);
+    let (_, button_y, _, button_h) = rect(button);
+    let row_y = y + h as i32 + 1 + (text_height() + 8) as i32 + 5;
+    assert!(row_y > button_y && row_y < button_y + button_h as i32, "the row is over the button");
+    click(w, bx, row_y);
+    settle(t.app);
+    assert!(clicked.is_empty(), "no click of the button under the list");
+    assert_eq!(taaj_ui_combo_selected(combo), 1);
+    assert_eq!(pixel(w, x as u32, (y + h as i32) as u32), theme.panel, "closed");
+    click(w, cx, cy);
+    settle(t.app);
+    assert_eq!(popups(w).len(), 1, "a new opening asks again");
+}
+
+#[test]
+fn a_tooltip_shows_after_a_rest_and_goes_with_a_press_or_escape() {
+    let t = start();
+    let (w, combo, button) = combo_window(t.app);
+    assert_eq!(unsafe { taaj_ui_widget_set_tooltip(button, c"Keep the colour".as_ptr()) }, 0);
+    assert_eq!(unsafe { taaj_ui_widget_set_tooltip(w, c"x".as_ptr()) }, Error::Kind.code());
+    settle(t.app);
+    let id = backend_id(w);
+    assert_eq!(with(|state| Ok(state.backend.motions.clone())).unwrap(), vec![(id, true)], "every move asked for");
+    let (bx, by) = centre(button);
+    push(w, RawEvent::Pointer { x: bx, y: by, buttons: 0 });
+    settle(t.app);
+    assert!(popups(w).is_empty(), "not yet");
+    // The loop waits for it: 600 ms later it shows.
+    taaj_ui_app_iterate(t.app, 1000);
+    let tips = popups(w);
+    assert_eq!(tips.len(), 1);
+    let (tip, kind, anchor) = tips[0];
+    assert_eq!(kind, 2, "a TOOLTIP");
+    let (x, y, width, height) = rect(button);
+    assert_eq!(anchor, Rect::new(x, y, width, height));
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    assert_eq!(popup_pixel(tip, 0, 0), theme.border);
+    assert_eq!(popup_pixel(tip, 2, 2), theme.button);
+    // Escape takes it away, and is not the window's.
+    let mut keys_seen: Seen = Vec::new();
+    taaj_ui_signal_connect(w, Signal::Key as c_int, Some(record), &mut keys_seen as *mut Seen as *mut c_void);
+    key_code(w, 1, 0);
+    settle(t.app);
+    assert!(popups(w).is_empty());
+    assert!(keys_seen.is_empty());
+    // Onto the drop-down (none) and back: again; the display ends it.
+    let (cx, cy) = centre(combo);
+    push(w, RawEvent::Pointer { x: cx, y: cy, buttons: 0 });
+    push(w, RawEvent::Pointer { x: bx, y: by, buttons: 0 });
+    settle(t.app);
+    taaj_ui_app_iterate(t.app, 1000);
+    let tip = popups(w)[0].0;
+    push_to(tip, RawEvent::PopupDone(1));
+    settle(t.app);
+    assert!(popups(w).is_empty());
+    // Tab onto it: shown for the focus too.
+    assert_eq!(taaj_ui_widget_grab_focus(combo), 0);
+    settle(t.app);
+    typed(w, "\t");
+    settle(t.app);
+    taaj_ui_app_iterate(t.app, 1000);
+    assert_eq!(popups(w).len(), 1, "the focus's tooltip");
+    typed(w, " ");
+    settle(t.app);
+    assert!(popups(w).is_empty(), "a key sends it away");
+    // A click focuses the button: no tooltip for that focus (only the
+    // keys' focus shows one), and the press sent the hover's away.
+    click(w, bx, by);
+    settle(t.app);
+    taaj_ui_app_iterate(t.app, 1000);
+    assert!(popups(w).is_empty(), "a click's focus shows no tooltip");
+    // No tooltips left: moves no longer asked.
+    assert_eq!(unsafe { taaj_ui_widget_set_tooltip(button, null_mut()) }, 0);
+    settle(t.app);
+    assert_eq!(with(|state| Ok(state.backend.motions.clone())).unwrap(), vec![(id, true), (id, false)]);
+    // A widget destroyed with its tooltip: counted out too.
+    assert_eq!(unsafe { taaj_ui_widget_set_tooltip(button, c"again".as_ptr()) }, 0);
+    settle(t.app);
+    taaj_ui_widget_destroy(button);
+    settle(t.app);
+    assert_eq!(with(|state| Ok(state.backend.motions.clone())).unwrap(), vec![(id, true), (id, false), (id, true), (id, false)]);
+}
+
+#[test]
+fn every_widget_says_what_it_is() {
+    let t = start();
+    let label = unsafe { taaj_ui_label_new(t.app, c"Name".as_ptr()) };
+    let button = unsafe { taaj_ui_button_new(t.app, c"OK".as_ptr()) };
+    let check = unsafe { taaj_ui_check_new(t.app, c"Loud".as_ptr(), 1) };
+    let entry = taaj_ui_entry_new(t.app, 10);
+    unsafe { taaj_ui_entry_set_text(entry, c"Ada".as_ptr()) };
+    let list = taaj_ui_list_new(t.app);
+    let text = taaj_ui_text_new(t.app);
+    let column = taaj_ui_box_new(t.app, 1, 0, 0);
+    assert_eq!(spoken(label), "Name");
+    assert_eq!(spoken(button), "OK, button");
+    assert_eq!(spoken(check), "Loud, check box, checked");
+    assert_eq!(spoken(entry), "Ada, edit");
+    assert_eq!(spoken(list), "list, 0 items");
+    unsafe { taaj_ui_list_append(list, c"one".as_ptr()) };
+    assert_eq!(spoken(list), "one, 1 of 1");
+    assert_eq!(spoken(text), "text, edit");
+    assert_eq!(unsafe { taaj_ui_widget_get_spoken(column, null_mut(), 0) }, Error::Kind.code());
+    assert_eq!(unsafe { taaj_ui_widget_get_spoken(button, null_mut(), 0) }, 10, "its length asked");
+}
+
+// ---- 1.4 (widgets-1): radio buttons and tabs --------------------------------------------
+
+#[test]
+fn radio_buttons_choose_by_arrows_and_clicks() {
+    let t = start();
+    let w = window(t.app, 240, 200);
+    let radio = taaj_ui_radio_new(t.app, 1);
+    for size in ["Small", "Medium", "Large"] {
+        unsafe { taaj_ui_radio_append(radio, s(size).as_ptr()) };
+    }
+    assert_eq!(taaj_ui_window_set_child(w, radio), 0);
+    let mut seen: Seen = Vec::new();
+    assert!(taaj_ui_signal_connect(radio, Signal::Selected as c_int, Some(record), &mut seen as *mut Seen as *mut c_void) > 0);
+    settle(t.app);
+    assert_eq!(taaj_ui_radio_selected(radio), 0);
+    assert_eq!(spoken(radio), "Small, radio button, checked, 1 of 3");
+    typed(w, "\x1b[A");
+    settle(t.app);
+    assert_eq!(taaj_ui_radio_selected(radio), 2, "Up from the first: round to the last");
+    typed(w, "\x1b[H");
+    settle(t.app);
+    assert_eq!(taaj_ui_radio_selected(radio), 0);
+    // A click on the second option.
+    let (x, y, _, _) = rect(radio);
+    let row = (text_height() + 8) as i32;
+    click(w, x + 30, y + row + 5);
+    settle(t.app);
+    assert_eq!(taaj_ui_radio_selected(radio), 1);
+    let chosen: Vec<i32> = seen.iter().map(|e| e.1).collect();
+    assert_eq!(chosen, vec![2, 0, 1]);
+    // The program's own choice: no signal; out of range refused.
+    assert_eq!(taaj_ui_radio_select(radio, 2), 0);
+    assert_eq!(taaj_ui_radio_select(radio, 3), Error::Range.code());
+    settle(t.app);
+    assert_eq!(seen.len(), 3);
+    // The chosen dot in the accent.
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    let dot = (x + 2 + 8, y + 2 * row + row / 2);
+    assert_eq!(pixel(w, dot.0 as u32, dot.1 as u32), theme.focus);
+    assert_eq!(taaj_ui_radio_selected(w), Error::Kind.code());
+}
+
+#[test]
+fn tabs_show_one_page_and_ctrl_turns_them() {
+    let t = start();
+    let w = window(t.app, 300, 240);
+    let tabs = taaj_ui_tabs_new(t.app);
+    let entry = taaj_ui_entry_new(t.app, 10);
+    let page2 = taaj_ui_box_new(t.app, 1, 4, 4);
+    let check = unsafe { taaj_ui_check_new(t.app, c"Loud".as_ptr(), 0) };
+    assert_eq!(taaj_ui_box_add(page2, check, 0), 0);
+    assert_eq!(unsafe { taaj_ui_tabs_append(tabs, c"Text".as_ptr(), entry) }, 0);
+    assert_eq!(unsafe { taaj_ui_tabs_append(tabs, c"Sound".as_ptr(), page2) }, 1);
+    assert_eq!(unsafe { taaj_ui_tabs_append(tabs, c"x".as_ptr(), null_mut()) }, Error::Invalid.code());
+    assert_eq!(taaj_ui_window_set_child(w, tabs), 0);
+    let mut seen: Seen = Vec::new();
+    taaj_ui_signal_connect(tabs, Signal::Selected as c_int, Some(record), &mut seen as *mut Seen as *mut c_void);
+    settle(t.app);
+    assert_eq!(taaj_ui_tabs_selected(tabs), 0);
+    // The first page laid out under the bar.
+    let (_, ey, _, _) = rect(entry);
+    assert_eq!(ey, Tabs::height() as i32);
+    // Focus: the tabs first, then the entry; the hidden check box not in
+    // the Tab order.
+    assert_eq!(taaj_ui_widget_grab_focus(entry), 0);
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(tabs), 1, "round past the hidden check box");
+    assert_eq!(spoken(tabs), "Text, tab, selected, 1 of 2");
+    // Ctrl+Tab from inside the first page: the second shows, the entry
+    // hides and the focus goes to the tabs.
+    assert_eq!(taaj_ui_widget_grab_focus(entry), 0);
+    key_code(w, 15, 2);
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_tabs_selected(tabs), 1);
+    assert_eq!(taaj_ui_widget_has_focus(tabs), 1);
+    key_code(w, 15, 0);
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(check), 1, "the second page's check box now in the Tab order");
+    // Ctrl+Page Up: back to the first.
+    key_code(w, 0x49, 2);
+    typed(w, "\x1b[5~");
+    settle(t.app);
+    assert_eq!(taaj_ui_tabs_selected(tabs), 0);
+    key_code(w, 0x49, 0);
+    // A click on the second title.
+    let (tx, ty, _, _) = rect(tabs);
+    let sound_x = tx + (4 * CELL_WIDTH + 24) as i32 + 4;
+    click(w, sound_x, ty + 6);
+    settle(t.app);
+    assert_eq!(taaj_ui_tabs_selected(tabs), 1);
+    let pages: Vec<i32> = seen.iter().map(|e| e.1).collect();
+    assert_eq!(pages, vec![1, 0, 1]);
+    // The hidden entry: not given the focus, by the program or a click
+    // where it would be (page 1's empty room there: the focus stays).
+    assert_eq!(taaj_ui_widget_grab_focus(entry), Error::Invalid.code());
+    assert_eq!(taaj_ui_widget_grab_focus(check), 0);
+    let (ex, ey, ew, eh) = rect(entry);
+    click(w, ex + ew as i32 - 4, ey + eh as i32 - 4);
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(entry), 0);
+    assert_eq!(taaj_ui_widget_has_focus(check), 1, "no focus to the bar from the page's room");
+    assert_eq!(taaj_ui_tabs_select(tabs, 0), 0);
+    assert_eq!(taaj_ui_tabs_select(tabs, 2), Error::Range.code());
+    settle(t.app);
+    assert_eq!(seen.len(), 3, "the program's own choice sends nothing");
+    // A page destroyed: its title goes with it.
+    taaj_ui_widget_destroy(entry);
+    settle(t.app);
+    assert_eq!(taaj_ui_tabs_selected(tabs), 0);
+    assert_eq!(spoken(tabs), "Sound, tab, selected, 1 of 1");
+}
+
+// ---- 1.4 (widgets-1): menus, the menu bar, dialogs ----------------------------------------
+
+#[test]
+fn a_menu_bar_opens_by_f10_and_a_press_and_chooses() {
+    let t = start();
+    let w = window(t.app, 300, 200);
+    let column = taaj_ui_box_new(t.app, 1, 0, 0);
+    let bar = taaj_ui_menubar_new(t.app);
+    let button = unsafe { taaj_ui_button_new(t.app, c"Go".as_ptr()) };
+    assert_eq!(taaj_ui_box_add(column, bar, 0), 0);
+    assert_eq!(taaj_ui_box_add(column, button, 0), 0);
+    assert_eq!(taaj_ui_window_set_child(w, column), 0);
+    assert_eq!(unsafe { taaj_ui_menubar_add_menu(bar, c"File".as_ptr()) }, 0);
+    assert_eq!(unsafe { taaj_ui_menubar_add_menu(bar, c"Edit".as_ptr()) }, 1);
+    for (menu, item) in [(0, "Open"), (0, "Quit"), (1, "Copy")] {
+        assert!(unsafe { taaj_ui_menubar_add_item(bar, menu, s(item).as_ptr()) } >= 0);
+    }
+    assert_eq!(unsafe { taaj_ui_menubar_add_item(bar, 2, c"x".as_ptr()) }, Error::Range.code());
+    let mut seen: Seen = Vec::new();
+    assert!(taaj_ui_signal_connect(bar, Signal::Activate as c_int, Some(record), &mut seen as *mut Seen as *mut c_void) > 0);
+    let mut keys: Seen = Vec::new();
+    taaj_ui_signal_connect(w, Signal::Key as c_int, Some(record), &mut keys as *mut Seen as *mut c_void);
+    settle(t.app);
+    assert_eq!(spoken(bar), "menu bar");
+    let (_, _, _, bar_height) = rect(bar);
+    assert_eq!(bar_height, MenuBar::height());
+    // F10: File opens; Down, Enter: Quit.
+    key_code(w, 68, 0);
+    settle(t.app);
+    assert_eq!(spoken(bar), "File, menu, Open, menu item, 1 of 2");
+    // The menu lies over the button: drawn in the focus shade's edge.
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    let (bx, by, _, _) = rect(button);
+    assert_ne!(pixel(w, (bx + 4) as u32, (by + 4) as u32), theme.button, "the open menu over the button's face");
+    typed(w, "\x1b[B\r");
+    settle(t.app);
+    assert_eq!(seen.iter().map(|e| e.1).collect::<Vec<_>>(), vec![1], "TAAJ_UI_MENU_ITEM(0, 1)");
+    assert_eq!(spoken(bar), "menu bar");
+    assert!(keys.is_empty(), "the open menu had the keys");
+    // A press on Edit's title; Right wraps to File; Escape closes.
+    let (x, y, _, _) = rect(bar);
+    click(w, x + (6 * CELL_WIDTH) as i32 + 4, y + 4);
+    settle(t.app);
+    assert_eq!(spoken(bar), "Edit, menu, Copy, menu item, 1 of 1");
+    typed(w, "\x1b[C");
+    settle(t.app);
+    assert_eq!(spoken(bar), "File, menu, Open, menu item, 1 of 2");
+    key_code(w, 1, 0);
+    settle(t.app);
+    assert_eq!(spoken(bar), "menu bar");
+    // Closed, keys are the window's again; F10 twice opens and closes.
+    typed(w, "q");
+    settle(t.app);
+    assert_eq!(keys.len(), 1);
+    key_code(w, 68, 0);
+    key_code(w, 68, 0);
+    settle(t.app);
+    assert_eq!(spoken(bar), "menu bar");
+    // A press on an entry chooses it: Edit, Copy.
+    click(w, x + (6 * CELL_WIDTH) as i32 + 4, y + 4);
+    settle(t.app);
+    let row = (text_height() + 8) as i32;
+    click(w, x + (6 * CELL_WIDTH) as i32 + 8, y + MenuBar::height() as i32 + 1 + row / 2);
+    settle(t.app);
+    assert_eq!(seen.iter().map(|e| e.1).collect::<Vec<_>>(), vec![1, 1 << 16]);
+}
+
+#[test]
+fn a_menu_opens_at_a_place_and_a_dialog_asks() {
+    let t = start();
+    let w = window(t.app, 320, 240);
+    let button = unsafe { taaj_ui_button_new(t.app, c"Go".as_ptr()) };
+    assert_eq!(taaj_ui_window_set_child(w, button), 0);
+    let menu = taaj_ui_menu_new(t.app);
+    assert_eq!(taaj_ui_menu_popup(menu, w, 10, 10), Error::Range.code(), "no entries");
+    for item in ["Cut", "Copy", "Paste"] {
+        unsafe { taaj_ui_menu_append(menu, s(item).as_ptr()) };
+    }
+    let mut seen: Seen = Vec::new();
+    assert!(taaj_ui_signal_connect(menu, Signal::Activate as c_int, Some(record), &mut seen as *mut Seen as *mut c_void) > 0);
+    let mut clicks: Seen = Vec::new();
+    taaj_ui_signal_connect(button, Signal::Clicked as c_int, Some(record), &mut clicks as *mut Seen as *mut c_void);
+    settle(t.app);
+    assert_eq!(taaj_ui_menu_popup(menu, w, 20, 30), 0);
+    assert_eq!(taaj_ui_menu_popup(menu, w, 20, 30), Error::Busy.code(), "one over a window");
+    settle(t.app);
+    assert_eq!(spoken(menu), "Cut, menu item, 1 of 3");
+    typed(w, "\x1b[B\x1b[B\r");
+    settle(t.app);
+    assert_eq!(seen.iter().map(|e| e.1).collect::<Vec<_>>(), vec![2]);
+    // Kept inside the window at its corner; a press outside closes it
+    // and reaches nothing under it.
+    assert_eq!(taaj_ui_menu_popup(menu, w, 1000, 1000), 0);
+    settle(t.app);
+    click(w, 5, 5);
+    settle(t.app);
+    assert!(clicks.is_empty(), "the press that closed the menu is no click");
+    assert_eq!(seen.len(), 1);
+    click(w, 5, 5);
+    settle(t.app);
+    assert_eq!(clicks.len(), 1, "closed: the window's again");
+    // A dialog: the message and two buttons in the middle; Tab to the
+    // second, Enter; Escape is the last.
+    let dialog = unsafe { taaj_ui_dialog_new(t.app, c"Save the changes?".as_ptr()) };
+    assert_eq!(taaj_ui_dialog_show(dialog, w), Error::Range.code(), "no buttons");
+    assert_eq!(unsafe { taaj_ui_dialog_add_button(dialog, c"Save".as_ptr()) }, 0);
+    assert_eq!(unsafe { taaj_ui_dialog_add_button(dialog, c"Cancel".as_ptr()) }, 1);
+    let mut answers: Seen = Vec::new();
+    taaj_ui_signal_connect(dialog, Signal::Activate as c_int, Some(record), &mut answers as *mut Seen as *mut c_void);
+    assert_eq!(taaj_ui_dialog_show(dialog, w), 0);
+    settle(t.app);
+    assert_eq!(spoken(dialog), "dialog, Save the changes?, Save, button");
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    // Its edge in the accent's shade, its panel inside, in the middle:
+    // as wide as the message or the buttons, at least 240.
+    let wide = (17 * CELL_WIDTH + 48).max(2 * 104 + 24).max(240).min(320 - 16);
+    let left = (320 - wide) / 2;
+    assert_eq!(pixel(w, left, 120), theme.focus);
+    assert_eq!(pixel(w, left + 3, 120), theme.panel);
+    assert_eq!(pixel(w, left + wide - 1, 120), theme.focus);
+    typed(w, "\t\r");
+    settle(t.app);
+    assert_eq!(taaj_ui_dialog_show(dialog, w), 0);
+    settle(t.app);
+    key_code(w, 1, 0);
+    settle(t.app);
+    assert_eq!(answers.iter().map(|e| e.1).collect::<Vec<_>>(), vec![1, 1]);
+    // The same labels again keep nothing more; a destroyed dialog frees
+    // its window.
+    let again = unsafe { taaj_ui_dialog_new(t.app, c"Again?".as_ptr()) };
+    unsafe { taaj_ui_dialog_add_button(again, c"Save".as_ptr()) };
+    assert_eq!(with(|state| Ok::<_, Error>(state.labels.len())).unwrap(), 2);
+    assert_eq!(taaj_ui_dialog_show(again, w), 0);
+    taaj_ui_widget_destroy(again);
+    settle(t.app);
+    assert_eq!(taaj_ui_menu_popup(menu, w, 0, 0), 0, "the window free again");
+    assert_eq!(unsafe { taaj_ui_menubar_add_menu(menu, c"x".as_ptr()) }, Error::Kind.code());
+}
+
+#[test]
+fn an_open_menu_keeps_the_window_s_wheel_and_goes_with_its_window() {
+    let t = start();
+    let w = window(t.app, 300, 200);
+    let list = taaj_ui_list_new(t.app);
+    for n in 0..40 {
+        unsafe { taaj_ui_list_append(list, s(&format!("row {n}")).as_ptr()) };
+    }
+    assert_eq!(taaj_ui_window_set_child(w, list), 0);
+    let menu = taaj_ui_menu_new(t.app);
+    unsafe { taaj_ui_menu_append(menu, c"One".as_ptr()) };
+    let hc = crate::toolkit::Theme::high_contrast(Format::XRGB8888);
+    settle(t.app);
+    assert_eq!(taaj_ui_menu_popup(menu, w, 20, 20), 0);
+    settle(t.app);
+    // The menu's edge in the accent's shade, exactly, one pixel outside
+    // its list at (20, 20).
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    assert_eq!(pixel(w, 19, 19), theme.focus);
+    // The wheel over the list under it scrolls nothing.
+    let before = pixel(w, 100, 150);
+    push(w, RawEvent::Wheel { x: 100, y: 150, clicks: -3 });
+    settle(t.app);
+    assert_eq!(pixel(w, 100, 150), before, "the list under the menu did not scroll");
+    // The same menu over a second window at once: refused.
+    let w2 = window(t.app, 200, 100);
+    settle(t.app);
+    assert_eq!(taaj_ui_menu_popup(menu, w2, 0, 0), Error::Busy.code());
+    // In a container: refused.
+    let column = taaj_ui_box_new(t.app, 1, 0, 0);
+    assert_eq!(taaj_ui_box_add(column, menu, 0), Error::Kind.code());
+    // Its window destroyed: closed, free to open over the other.
+    taaj_ui_widget_destroy(w);
+    settle(t.app);
+    assert_eq!(spoken(menu), "menu");
+    assert_eq!(taaj_ui_menu_popup(menu, w2, 0, 0), 0);
+    // In high contrast, the same roles.
+    with(|state| {
+        state.window_mut(Handle(w2 as u64))?.theme = hc;
+        state.window_mut(Handle(w2 as u64))?.dirty = true;
+        Ok(())
+    })
+    .unwrap();
+    settle(t.app);
+    assert_eq!(pixel(w2, 3, 1 + (text_height() + 8) / 2), hc.title_focused, "the lit entry");
+    assert_eq!(pixel(w2, 0, 0), hc.focus, "the edge");
+    // A dialog label too long is refused; a fifth button keeps nothing.
+    let dialog = unsafe { taaj_ui_dialog_new(t.app, c"?".as_ptr()) };
+    assert_eq!(unsafe { taaj_ui_dialog_add_button(dialog, s(&"x".repeat(65)).as_ptr()) }, Error::Range.code());
+    for label in ["a", "b", "c", "d"] {
+        assert!(unsafe { taaj_ui_dialog_add_button(dialog, s(label).as_ptr()) } >= 0);
+    }
+    let kept = with(|state| Ok::<_, Error>(state.labels.len())).unwrap();
+    assert_eq!(unsafe { taaj_ui_dialog_add_button(dialog, c"e".as_ptr()) }, Error::Range.code());
+    assert_eq!(with(|state| Ok::<_, Error>(state.labels.len())).unwrap(), kept);
+}
+
+#[test]
+fn a_password_entry_shows_dots_and_tells_no_one() {
+    let t = start();
+    let w = window(t.app, 200, 120);
+    let column = taaj_ui_box_new(t.app, 1, 4, 4);
+    let secret = taaj_ui_entry_new(t.app, 16);
+    let plain = taaj_ui_entry_new(t.app, 16);
+    assert_eq!(taaj_ui_box_add(column, secret, 0), 0);
+    assert_eq!(taaj_ui_box_add(column, plain, 0), 0);
+    assert_eq!(taaj_ui_window_set_child(w, column), 0);
+    assert_eq!(taaj_ui_entry_set_password(secret, 1), 0);
+    assert_eq!(taaj_ui_entry_set_password(column, 1), Error::Kind.code());
+    assert_eq!(spoken(secret), "password field, empty");
+    assert_eq!(taaj_ui_widget_grab_focus(secret), 0);
+    typed(w, "s3cr");
+    settle(t.app);
+    assert_eq!(entry_text(secret), "s3cr", "the program reads it");
+    assert_eq!(spoken(secret), "password field, 4 characters");
+    // Drawn as four dots - squares in the text's colour - and, shown, as
+    // the plain entry draws the same text.
+    let theme = Theme::new(Format::XRGB8888);
+    let (sx, sy, sw, sh) = rect(secret);
+    let text_pixels = |w: *mut c_void| (0..sh).flat_map(|dy| (1..sw - 1).map(move |dx| (dx, dy))).filter(|&(dx, dy)| pixel(w, sx as u32 + dx, sy as u32 + dy) == theme.text).count();
+    let dot = (crate::toolkit::text_height() / 3).clamp(3, CELL_WIDTH.saturating_sub(2).max(3));
+    assert_eq!(taaj_ui_widget_grab_focus(plain), 0);
+    settle(t.app);
+    assert_eq!(text_pixels(w) as u32, 4 * dot * dot, "four dots, nothing of the letters");
+    assert_eq!(unsafe { taaj_ui_entry_set_text(plain, c"s3cr".as_ptr()) }, 0);
+    assert_eq!(taaj_ui_entry_show_password(secret, 1), 0);
+    assert_eq!(taaj_ui_entry_show_password(column, 1), Error::Kind.code());
+    settle(t.app);
+    let (px, py, _, _) = rect(plain);
+    // The text's pixels, where they are in each (the focus's ring and
+    // cursor are another colour).
+    let letters = |x0: i32, y0: i32| (0..sh).flat_map(|dy| (1..sw - 1).map(move |dx| (dx, dy))).filter(|&(dx, dy)| pixel(w, x0 as u32 + dx, y0 as u32 + dy) == theme.text).collect::<Vec<(u32, u32)>>();
+    assert!(!letters(px, py).is_empty());
+    assert_eq!(letters(sx, sy), letters(px, py), "shown: the text, as a plain entry's");
+    assert_eq!(spoken(secret), "password field, 4 characters", "shown, still not said");
+    assert_eq!(taaj_ui_entry_show_password(secret, 0), 0);
+    // Selected all and copied: with the password off, the text is
+    // offered (the selection is there); on, nothing.
+    assert_eq!(taaj_ui_widget_grab_focus(secret), 0);
+    assert_eq!(taaj_ui_entry_set_password(secret, 0), 0);
+    typed(w, "\x01");
+    push(w, RawEvent::Copy);
+    settle(t.app);
+    assert_eq!(offers(), vec![String::from("s3cr")], "a plain entry's selection is copied");
+    with(|state| {
+        state.backend.offers.clear();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(taaj_ui_entry_set_password(secret, 1), 0);
+    typed(w, "\x01");
+    push(w, RawEvent::Copy);
+    push(w, RawEvent::Cut);
+    settle(t.app);
+    assert!(offers().is_empty(), "a password is never copied");
+    assert_eq!(entry_text(secret), "s3cr", "nor cut");
+    // Plain again: said as it is.
+    assert_eq!(taaj_ui_entry_set_password(secret, 0), 0);
+    assert_eq!(spoken(secret), "s3cr, edit");
+}
+
+#[test]
+fn a_split_pane_lays_out_two_sides_and_moves() {
+    let t = start();
+    let w = window(t.app, 306, 100);
+    let split = taaj_ui_split_new(t.app, 1);
+    let left = unsafe { taaj_ui_button_new(t.app, c"Left".as_ptr()) };
+    let right = taaj_ui_entry_new(t.app, 8);
+    assert_eq!(taaj_ui_split_add(split, left), 0);
+    assert_eq!(taaj_ui_split_add(split, right), 0);
+    let third = taaj_ui_entry_new(t.app, 8);
+    assert_eq!(taaj_ui_split_add(split, third), Error::Range.code());
+    assert_eq!(taaj_ui_split_add(left, third), Error::Kind.code());
+    assert_eq!(taaj_ui_window_set_child(w, split), 0);
+    let mut seen: Seen = Vec::new();
+    taaj_ui_signal_connect(split, Signal::Changed as c_int, Some(record), &mut seen as *mut Seen as *mut c_void);
+    settle(t.app);
+    // In the middle: 150 each side of a 6-pixel divider.
+    assert_eq!(taaj_ui_split_get_position(split), 150);
+    assert_eq!(rect(left), (0, 0, 150, 100));
+    assert_eq!(rect(right), (156, 0, 150, 100));
+    assert_eq!(taaj_ui_widget_has_focus(left), 1, "the first side's widget takes the first focus");
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(split), 1, "then the divider");
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(right), 1, "then the second side");
+    assert_eq!(taaj_ui_widget_grab_focus(left), 0);
+    settle(t.app);
+    assert_eq!(pixel(w, 150, 2), Theme::new(Format::XRGB8888).button_edge);
+    assert_eq!(spoken(split), "left and right, split, 50 percent");
+    // The focus on the divider: it is lit, the arrows move it.
+    assert_eq!(taaj_ui_widget_grab_focus(split), 0);
+    settle(t.app);
+    assert_eq!(pixel(w, 150, 2), Theme::new(Format::XRGB8888).focus, "the divider lit");
+    typed(w, "\x1b[C");
+    settle(t.app);
+    assert_eq!(taaj_ui_split_get_position(split), 158);
+    assert_eq!(rect(right), (164, 0, 142, 100));
+    typed(w, "\x1b[F");
+    settle(t.app);
+    assert_eq!(taaj_ui_split_get_position(split), 306 - 6 - 16, "the right side keeps 16");
+    // Dragged: pressed 2 pixels into the divider, moved, let go.
+    push(w, RawEvent::Pointer { x: 286, y: 50, buttons: 1 });
+    push(w, RawEvent::Pointer { x: 102, y: 50, buttons: 1 });
+    push(w, RawEvent::Pointer { x: 102, y: 50, buttons: 0 });
+    settle(t.app);
+    assert_eq!(taaj_ui_split_get_position(split), 100);
+    assert_eq!(rect(left), (0, 0, 100, 100));
+    assert_eq!(seen.len(), 3, "each move said once");
+    assert!(seen.iter().all(|e| e.0 == Signal::Changed as i32));
+    // A press on a side: its widget, not the divider.
+    click(w, 200, 50);
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(right), 1);
+    // The program's own place: kept in the room (and wanted for a larger
+    // one), nothing sent.
+    assert_eq!(taaj_ui_split_set_position(split, 1000), 0);
+    assert_eq!(taaj_ui_split_set_position(split, -1), Error::Range.code());
+    settle(t.app);
+    assert_eq!(taaj_ui_split_get_position(split), 284);
+    assert_eq!(seen.len(), 3);
+    // The user's move wins over the place asked (kept for a larger room).
+    assert_eq!(taaj_ui_widget_grab_focus(split), 0);
+    typed(w, "\x1b[D");
+    settle(t.app);
+    assert_eq!(taaj_ui_split_get_position(split), 276, "moved, and not put back by the next layout");
+    assert_eq!(seen.len(), 4);
+    // A side destroyed: the other stays where it was.
+    taaj_ui_widget_destroy(left);
+    settle(t.app);
+    assert_eq!(rect(right), (282, 0, 24, 100));
+    // In high contrast: the divider in its edge colour.
+    let hc = Theme::high_contrast(Format::XRGB8888);
+    with(|state| {
+        state.window_mut(Handle(w as u64))?.theme = hc;
+        state.window_mut(Handle(w as u64))?.dirty = true;
+        Ok(())
+    })
+    .unwrap();
+    settle(t.app);
+    assert_eq!(pixel(w, 277, 2), hc.focus, "focused: the accent's shade");
+    assert_eq!(taaj_ui_widget_grab_focus(right), 0);
+    settle(t.app);
+    assert_eq!(pixel(w, 277, 2), hc.button_edge);
+    // One over the other.
+    let w2 = window(t.app, 100, 206);
+    let over = taaj_ui_split_new(t.app, 0);
+    let top = unsafe { taaj_ui_label_new(t.app, c"top".as_ptr()) };
+    assert_eq!(taaj_ui_split_add(over, top), 0);
+    assert_eq!(taaj_ui_split_set_position(over, 40), 0);
+    assert_eq!(taaj_ui_window_set_child(w2, over), 0);
+    settle(t.app);
+    assert_eq!(rect(top), (0, 0, 100, 40));
+    assert_eq!(spoken(over), "top and bottom, split, 20 percent", "40 of 200");
+    // A place the first layout cannot hold is kept for a larger one.
+    let w3 = window(t.app, 100, 50);
+    let wide = taaj_ui_split_new(t.app, 1);
+    assert_eq!(taaj_ui_split_get_position(wide), -1, "the middle, not known yet");
+    assert_eq!(taaj_ui_split_set_position(wide, 150), 0);
+    assert_eq!(taaj_ui_window_set_child(w3, wide), 0);
+    settle(t.app);
+    assert_eq!(taaj_ui_split_get_position(wide), 100 - 6 - 16, "as far as the room goes");
+    with(|state| {
+        let handle = Handle(wide as u64);
+        state.layout(handle, Rect::new(0, 0, 300, 50));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(taaj_ui_split_get_position(wide), 150, "placed once the room held it");
+    with(|state| match &state.object(Handle(wide as u64))?.kind {
+        Kind::Split(data) => {
+            assert_eq!(data.wanted, None);
+            assert_eq!(data.pane.position(), 150);
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_progress_bar_fills_and_its_busy_band_stands_still_when_asked() {
+    let t = start();
+    let w = window(t.app, 220, 60);
+    let bar = taaj_ui_progress_new(t.app);
+    assert_eq!(taaj_ui_window_set_child(w, bar), 0);
+    settle(t.app);
+    assert_eq!(taaj_ui_progress_get(bar), 0);
+    assert_eq!(spoken(bar), "progress bar, 0 %");
+    assert_eq!(taaj_ui_progress_set(bar, 1, 4), 0);
+    settle(t.app);
+    assert_eq!(taaj_ui_progress_get(bar), 250);
+    assert_eq!(spoken(bar), "progress bar, 25 %");
+    let theme = Theme::new(Format::XRGB8888);
+    let (_, _, width, _) = rect(bar);
+    assert_eq!(pixel(w, 2, 2), theme.focus, "the part done, in the accent's shade");
+    assert_eq!(pixel(w, width - 3, 2), theme.panel, "the rest");
+    assert_eq!(taaj_ui_widget_grab_focus(bar), Error::Kind.code(), "never focused");
+    // Busy: each pulse moves the band.
+    assert_eq!(taaj_ui_progress_set_busy(bar, 1), 0);
+    assert_eq!(taaj_ui_progress_get(bar), -1);
+    assert_eq!(spoken(bar), "progress bar, busy");
+    settle(t.app);
+    let mut seen = Vec::new();
+    for _ in 0..30 {
+        assert_eq!(taaj_ui_progress_pulse(bar), 1);
+        settle(t.app);
+        seen.push((1..width - 1).find(|&x| pixel(w, x, 2) == theme.focus));
+    }
+    assert!(seen.windows(2).any(|pair| pair[0] != pair[1]), "it moved: {seen:?}");
+    // Reduce motion: still, striped; pulses move nothing.
+    push(w, RawEvent::ReduceMotion(true));
+    settle(t.app);
+    assert_eq!(taaj_ui_progress_pulse(bar), 0);
+    settle(t.app);
+    assert_eq!(pixel(w, 1, 2), theme.focus, "the first stripe");
+    assert_eq!(pixel(w, 9, 2), theme.panel, "a gap");
+    push(w, RawEvent::ReduceMotion(false));
+    settle(t.app);
+    assert_eq!(taaj_ui_progress_pulse(bar), 1, "moving again");
+    // High contrast: still too.
+    push(w, RawEvent::Contrast(true));
+    settle(t.app);
+    assert_eq!(taaj_ui_progress_pulse(bar), 0);
+    let hc = Theme::high_contrast(Format::XRGB8888);
+    assert_eq!(pixel(w, 1, 2), hc.focus);
+    // An amount ends busy.
+    assert_eq!(taaj_ui_progress_set(bar, 3, 3), 0);
+    assert_eq!(taaj_ui_progress_get(bar), 1000);
+    assert_eq!(taaj_ui_progress_pulse(bar), 0);
+    assert_eq!(taaj_ui_progress_set(w, 1, 2), Error::Kind.code());
+}
+
+#[test]
+fn a_slider_and_a_spin_box_take_keys_the_pointer_and_the_wheel() {
+    let t = start();
+    let w = window(t.app, 240, 120);
+    let column = taaj_ui_box_new(t.app, 1, 4, 4);
+    let slider = taaj_ui_slider_new(t.app, 0, 100, 5, 0);
+    let spin = taaj_ui_spin_new(t.app, -10, 99, 3);
+    let after = taaj_ui_entry_new(t.app, 4);
+    for widget in [slider, spin, after] {
+        assert_eq!(taaj_ui_box_add(column, widget, 0), 0);
+    }
+    assert_eq!(taaj_ui_window_set_child(w, column), 0);
+    let mut seen: Seen = Vec::new();
+    for widget in [slider, spin] {
+        taaj_ui_signal_connect(widget, Signal::Changed as c_int, Some(record), &mut seen as *mut Seen as *mut c_void);
+    }
+    settle(t.app);
+    let get = |widget: *mut c_void, spin: bool| {
+        let mut value = -999;
+        let answer = unsafe { if spin { taaj_ui_spin_get(widget, &mut value) } else { taaj_ui_slider_get(widget, &mut value) } };
+        assert_eq!(answer, 0);
+        value
+    };
+    assert_eq!(get(slider, false), 0);
+    assert_eq!(get(spin, true), 0, "0 is in the range");
+    assert_eq!(unsafe { taaj_ui_slider_get(slider, null_mut()) }, Error::Invalid.code());
+    assert_eq!(unsafe { taaj_ui_spin_get(slider, &mut 0) }, Error::Kind.code());
+    // The slider has the first focus: Right, Page Up, End.
+    assert_eq!(taaj_ui_widget_has_focus(slider), 1);
+    assert_eq!(spoken(slider), "0, slider, 0 to 100");
+    typed(w, "\x1b[C\x1b[5~");
+    settle(t.app);
+    assert_eq!(get(slider, false), 15);
+    assert_eq!(seen.len(), 2);
+    let theme = Theme::new(Format::XRGB8888);
+    let (sx, sy, sw, sh) = rect(slider);
+    assert_eq!(pixel(w, (sx + 2) as u32, (sy + sh as i32 / 2) as u32), theme.focus, "the part up to the knob");
+    assert_eq!(pixel(w, (sx + sw as i32 - 3) as u32, (sy + sh as i32 / 2) as u32), theme.button_edge, "the rest of the track");
+    // A press at the end: the most.
+    click(w, sx + sw as i32 - 1, sy + sh as i32 / 2);
+    settle(t.app);
+    assert_eq!(get(slider, false), 100);
+    // The wheel over it: a step less.
+    push(w, RawEvent::Wheel { x: sx + 10, y: sy + 5, clicks: -1 });
+    settle(t.app);
+    assert_eq!(get(slider, false), 95);
+    assert_eq!(taaj_ui_slider_set(slider, 43), 0);
+    assert_eq!(get(slider, false), 45, "on a step");
+    let changes = seen.len();
+    // The spin box: Tab, typed, Tab away takes it.
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(spin), 1);
+    assert_eq!(spoken(spin), "0, spin box, -10 to 99");
+    typed(w, "\x7f42x\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(after), 1);
+    assert_eq!(get(spin, true), 42, "taken as the focus left");
+    assert_eq!(seen.len(), changes + 1);
+    // Left by the program's grab_focus: taken too, CHANGED.
+    assert_eq!(taaj_ui_widget_grab_focus(spin), 0);
+    settle(t.app);
+    typed(w, "\x7f\x7f7");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_grab_focus(after), 0);
+    settle(t.app);
+    assert_eq!(get(spin, true), 7);
+    assert_eq!(seen.len(), changes + 2);
+    let changes = seen.len() - 1;
+    // The cursor stays where the keys put it across a layout: a digit
+    // typed after Home goes first.
+    assert_eq!(taaj_ui_widget_grab_focus(spin), 0);
+    typed(w, "\x1b[H");
+    settle(t.app);
+    typed(w, "4\r");
+    settle(t.app);
+    assert_eq!(get(spin, true), 47);
+    let changes = changes + 1;
+    assert_eq!(taaj_ui_spin_set(spin, 42), 0);
+    // Its up button, a press; the wheel.
+    let (px, py, pw, _) = rect(spin);
+    click(w, px + pw as i32 - 4, py + 3);
+    settle(t.app);
+    assert_eq!(get(spin, true), 45);
+    push(w, RawEvent::Wheel { x: px + 4, y: py + 4, clicks: 1 });
+    settle(t.app);
+    assert_eq!(get(spin, true), 48);
+    assert_eq!(taaj_ui_spin_set(spin, 1000), 0);
+    assert_eq!(get(spin, true), 99);
+    assert_eq!(seen.len(), changes + 3, "the program's own set sends nothing");
+    // Vertical: up is more.
+    let w2 = window(t.app, 40, 140);
+    let upright = taaj_ui_slider_new(t.app, 0, 10, 1, 1);
+    assert_eq!(taaj_ui_window_set_child(w2, upright), 0);
+    settle(t.app);
+    typed(w2, "\x1b[A");
+    settle(t.app);
+    assert_eq!(get(upright, false), 1);
 }

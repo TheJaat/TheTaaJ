@@ -113,6 +113,11 @@ pub const SHARDS_MAX: usize = 4;
 /// How many free ports `Stack::port_for` tries for the shard it wants:
 /// with 4 shards, the chance that none of 8 lands there is a tenth.
 const PORT_TRIES: usize = 8;
+/// The free ports `claim_tcp_port` looks at for one on the shard asked
+/// (net-fast-4): with four shards, one in 10,000 misses it, where
+/// PORT_TRIES' eight missed one in ten - a shard's thread asked straight
+/// hands a miss on to the shard it lands on.
+const CLAIM_TRIES: usize = 32;
 /// How many ports can be listened on at once (16 before K203: test_ftplib's
 /// servers, left running by failed set-ups, held them all), and how many
 /// connections to one such port may be waiting - half made, or made and
@@ -135,11 +140,15 @@ const ACK_EVERY: usize = 2;
 /// way held a connection through a card to 16 KiB a round trip. The
 /// receive side 1 MiB (net-fast-2; 256 KiB before), the most a window
 /// scale lets `Connection::new` take: on a tap TCP in went from 1.5 to
-/// 1.6 GB/s (with the program's ring the limit then). Only a limit:
-/// the buffer starts at 16 KiB and doubles as data waits in it, and
-/// gives the memory back once idle (`tcp::Ring`), as Linux grows a
-/// connection's receive buffer only as it is used.
-pub const TCP_BUFFERS: Buffers = Buffers { send: 256 * 1024, receive: 1024 * 1024 };
+/// 1.6 GB/s (with the program's ring the limit then). The send side 1
+/// MiB too (net-fast-3; 256 KiB before): on a tap with 2 CPUs TCP out
+/// went from 1.4-2.4 to 2.5-2.9 GB/s, and to 3.8-4.0 with the service
+/// sending a program's records together. Only a limit: the buffer
+/// starts at 16 KiB and doubles as data waits in it, and gives the
+/// memory back once idle (`tcp::Ring`), as Linux grows a connection's
+/// buffers only as they are used - though a connection to a slow
+/// reader may hold its whole 1 MiB to send, four times what it could.
+pub const TCP_BUFFERS: Buffers = Buffers { send: 1024 * 1024, receive: 1024 * 1024 };
 /// The longest TCP segment over IPv6 (K36): a frame less the two
 /// headers, IPv6's being 40 bytes.
 pub const MSS6: u16 = (FRAME_MAX - INNER6_AT - tcp::HEADER) as u16;
@@ -1582,6 +1591,46 @@ impl Stack {
         None
     }
 
+    /// A port for a connection from here to `remote_port` on `remote`,
+    /// found and set aside (`reserve_port`) at once, under the ports'
+    /// lock - so that two threads choosing ports (net-fast-4: the
+    /// control thread, and a shard's thread a program asked straight)
+    /// never choose the same one. Of the next CLAIM_TRIES free ports from
+    /// `*next` on (as `free_tcp_port` finds them), the first whose
+    /// connection is on shard `wanted` - or, with None, on the shard with
+    /// the fewest (as `port_for`) - else the first of them. None if
+    /// every dynamic port is taken. The caller makes the connection (on
+    /// the shard `shard_of` says), then calls `unreserve_port`.
+    pub fn claim_tcp_port(&self, wanted: Option<usize>, remote: Ip, remote_port: u16, next: &mut u16) -> Option<u16> {
+        let shards = self.shards.len();
+        let wanted = wanted.unwrap_or_else(|| self.least_loaded_shard());
+        let local = self.source_for(remote);
+        let listening = self.common.listening.read();
+        let mut ports = self.common.ports.lock();
+        let span = usize::from(u16::MAX - EPHEMERAL_FIRST) + 1;
+        let mut first = None;
+        let mut tried = 0;
+        for _ in 0..span {
+            let port = (*next).max(EPHEMERAL_FIRST);
+            *next = port.checked_add(1).unwrap_or(EPHEMERAL_FIRST);
+            if listening.contains(&port) || ports.contains_key(&port) {
+                continue;
+            }
+            first.get_or_insert(port);
+            if shards == 1 || shard_of(&self.keys, shards, local, port, remote, remote_port) == wanted {
+                first = Some(port);
+                break;
+            }
+            tried += 1;
+            if tried == CLAIM_TRIES {
+                break;
+            }
+        }
+        let port = first?;
+        *ports.entry(port).or_insert(0) += 1;
+        Some(port)
+    }
+
     /// `port` set aside for a connection another thread is to make
     /// (K203 step 3): not free (`tcp_port_free`) until `unreserve_port`.
     pub fn reserve_port(&self, port: u16) {
@@ -2656,10 +2705,14 @@ impl Stack {
     /// hands them out). False if the port is in use, or too many are
     /// listened on.
     pub fn tcp_listen(&mut self, port: u16) -> bool {
-        if port == 0 || !self.tcp_port_free(port) {
+        // The look and the taking under the listening lock, the ports'
+        // after it, as `claim_tcp_port` takes them (net-fast-4): a port
+        // a shard's thread claims meanwhile is not listened on as well.
+        let mut listening = self.common.listening.write();
+        if port == 0 || listening.contains(&port) || self.common.ports.lock().contains_key(&port) {
             return false;
         }
-        match self.common.listening.write().iter_mut().find(|listened| **listened == 0) {
+        match listening.iter_mut().find(|listened| **listened == 0) {
             Some(place) => {
                 *place = port;
                 true
@@ -2777,6 +2830,23 @@ impl Stack {
         let taken = shard.slots[place].as_mut().map_or(0, |slot| slot.connection.write_with(count, fill));
         shard.flush(&mut way, place, now, wire);
         taken
+    }
+
+    /// As `tcp_write_with`, but nothing sent yet (net-fast-3): what is
+    /// written goes out at the next `tcp_flush`, or with what is
+    /// written or arrives after it - so that records written one after
+    /// another go out as whole segments, not one segment each (Linux's
+    /// corking of a write until a segment's worth is there).
+    pub fn tcp_write_held(&mut self, n: usize, count: usize, fill: &mut dyn FnMut(&mut [u8], &mut [u8])) -> usize {
+        let Some((shard, place, _)) = self.tcp_mut(n) else { return 0 };
+        shard.slots[place].as_mut().map_or(0, |slot| slot.connection.write_with(count, fill))
+    }
+
+    /// Sends what connection `n` has to send now (after `tcp_write_held`).
+    pub fn tcp_flush(&mut self, n: usize, now: u64, wire: &mut dyn Wire) {
+        if let Some((shard, place, mut way)) = self.tcp_mut(n) {
+            shard.flush(&mut way, place, now, wire);
+        }
     }
 
     /// How many bytes `tcp_write` would take now on connection `n`.
@@ -4533,6 +4603,28 @@ mod tests {
         assert_eq!((stack.counters().refused, stack.counters().segments_in, stack.counters().bad), (2, 3, 1));
     }
 
+    /// net-fast-3: what is written held goes out at the flush, records
+    /// together in one segment.
+    #[test]
+    fn writes_held_go_out_together_at_the_flush() {
+        let (mut stack, mut wire) = with_peer();
+        assert!(stack.tcp_listen(7));
+        let (n, first) = accepted(&mut stack, &mut wire, 4000);
+        let fill = |text: &'static [u8]| move |one: &mut [u8], two: &mut [u8]| {
+            one.copy_from_slice(&text[..one.len()]);
+            two.copy_from_slice(&text[one.len()..one.len() + two.len()]);
+        };
+        assert_eq!(stack.tcp_write_held(n, 6, &mut fill(b"hello ")), 6);
+        assert_eq!(stack.tcp_write_held(n, 8, &mut fill(b"yourself")), 8);
+        assert!(segments(&mut wire).is_empty(), "held: nothing sent yet");
+        stack.tcp_flush(n, 6, &mut wire);
+        assert_eq!(segments(&mut wire), [(7, 4000, first + 1, 101, tcp::ACK | tcp::PSH, b"hello yourself".to_vec())]);
+        // No connection there: nothing taken, nothing sent.
+        assert_eq!(stack.tcp_write_held(n + 1, 3, &mut fill(b"bad")), 0);
+        stack.tcp_flush(n + 1, 6, &mut wire);
+        assert!(segments(&mut wire).is_empty());
+    }
+
     #[test]
     fn a_port_that_is_listened_on_takes_connections() {
         let (mut stack, mut wire) = with_peer();
@@ -5653,6 +5745,42 @@ mod tests {
         stack.unreserve_port(u16::MAX);
         assert_eq!(stack.free_tcp_port(&mut next), Some(u16::MAX));
         assert_eq!(next, EPHEMERAL_FIRST, "wrapped");
+    }
+
+    #[test]
+    fn a_claimed_port_is_set_aside_at_once_and_lands_on_the_shard_asked() {
+        // net-fast-4: two threads choosing ports never choose one twice.
+        let stack = sharded(4, 0x26);
+        let to = Ip::V4(GATEWAY);
+        let (mut a, mut b) = (EPHEMERAL_FIRST, EPHEMERAL_FIRST);
+        let first = stack.claim_tcp_port(Some(2), to, 80, &mut a).unwrap();
+        assert!(!stack.tcp_port_free(first), "set aside with the choice");
+        assert_eq!(stack.shard_of(first, to, 80), 2, "on the shard asked");
+        let second = stack.claim_tcp_port(Some(2), to, 80, &mut b).unwrap();
+        assert_ne!(first, second, "a second chooser from the same place passes it by");
+        let mut landed = [0usize; 4];
+        let mut next = EPHEMERAL_FIRST;
+        for _ in 0..64 {
+            let port = stack.claim_tcp_port(Some(1), to, 80, &mut next).unwrap();
+            landed[stack.shard_of(port, to, 80)] += 1;
+        }
+        assert!(landed[1] >= 60, "nearly always on the shard asked: {landed:?}");
+        stack.unreserve_port(first);
+        assert!(stack.tcp_port_free(first));
+        // Every port taken: None, and no endless loop; one shard, the
+        // first free.
+        let one = sharded(1, 0x27);
+        {
+            let mut ports = one.common.ports.lock();
+            for port in EPHEMERAL_FIRST..=u16::MAX {
+                ports.insert(port, 1);
+            }
+        }
+        let mut next = 60000;
+        assert_eq!(one.claim_tcp_port(None, to, 80, &mut next), None);
+        one.unreserve_port(EPHEMERAL_FIRST + 9);
+        assert_eq!(one.claim_tcp_port(None, to, 80, &mut next), Some(EPHEMERAL_FIRST + 9));
+        assert!(!one.tcp_port_free(EPHEMERAL_FIRST + 9));
     }
 
     #[test]

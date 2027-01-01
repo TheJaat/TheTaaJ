@@ -80,14 +80,25 @@ impl Aes {
         for (word, bytes) in w.iter_mut().zip(key.chunks_exact(4)) {
             word.copy_from_slice(bytes);
         }
+        // SubWord: on the CPU's AES instruction where it has one
+        // (crypto-fast-1) - the computed S-box made a key take 2 us, more
+        // than sealing 16 KiB with it.
+        let sub_word = |t: [u8; 4]| -> [u8; 4] {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if crate::hw::aes() {
+                return crate::hw::aes_sub_word(t);
+            }
+            t.map(s_box)
+        };
         let mut round_constant = 1u8;
         for i in words..total {
             let mut t = w[i - 1];
             if i % words == 0 {
-                t = [s_box(t[1]) ^ round_constant, s_box(t[2]), s_box(t[3]), s_box(t[0])];
+                t = sub_word([t[1], t[2], t[3], t[0]]);
+                t[0] ^= round_constant;
                 round_constant = double(round_constant);
             } else if words > 6 && i % words == 4 {
-                t = t.map(s_box);
+                t = sub_word(t);
             }
             let back = w[i - words];
             for (b, (p, q)) in w[i].iter_mut().zip(back.iter().zip(t)) {
@@ -116,6 +127,20 @@ impl Aes {
         for block in blocks {
             self.encrypt_portable(block);
         }
+    }
+
+    /// Counter mode over whole blocks with the CPU's instructions
+    /// (crypto-fast-1): `data` xored with the encryptions of `first` and
+    /// the blocks after it, whose last four bytes count up, wrapping.
+    /// False, and nothing done, where the CPU has no AES instructions.
+    #[allow(unused_variables)]
+    pub(crate) fn ctr32_hw(&self, first: &[u8; 16], data: &mut [u8]) -> bool {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if crate::hw::aes() {
+            crate::hw::aes_ctr32(&self.keys, self.rounds, first, data);
+            return true;
+        }
+        false
     }
 
     /// Encrypts one block in place.

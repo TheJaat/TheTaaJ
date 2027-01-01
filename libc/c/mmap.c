@@ -97,6 +97,95 @@ static struct mapping {
 } *mappings;
 static size_t mapping_count, mapping_room;
 
+/* Where each mapping is in `mappings`, by its start (mem-fast-2): munmap
+ * and mprotect of a whole mapping - nearly every call - find it at once,
+ * not by a walk of the list, which among a program's few thousand
+ * mappings took microseconds. Open addressing, probed one slot on,
+ * never more than half full; NO_SLOT is an empty slot. Starts are
+ * apart: mappings never overlap. The caller holds the lock. */
+#define NO_SLOT ((size_t)-1)
+static size_t *slots;
+static size_t slot_count; /* a power of two, or 0 */
+
+static size_t slot_of(const void *start)
+{
+    /* Fibonacci hashing of the page number: the product's bits from
+     * 32 up, which every bit of the page number reaches. */
+    unsigned long long page = (unsigned long long)(size_t)start >> 12;
+    return (size_t)((page * 0x9E3779B97F4A7C15ull) >> 32) & (slot_count - 1);
+}
+
+/* The mapping starting at `start`'s place in `mappings`, or NO_SLOT. */
+static size_t index_find(const void *start)
+{
+    if (slot_count == 0)
+        return NO_SLOT;
+    for (size_t s = slot_of(start);; s = (s + 1) & (slot_count - 1)) {
+        if (slots[s] == NO_SLOT || mappings[slots[s]].start == start)
+            return slots[s];
+    }
+}
+
+/* Room in the index for one more mapping than there are: 0, or -1 if
+ * there is no memory for it (and nothing changed). */
+static int index_room(void)
+{
+    if ((mapping_count + 1) * 2 <= slot_count)
+        return 0;
+    size_t count = slot_count ? slot_count * 2 : 64;
+    size_t *more = malloc(count * sizeof *more);
+    if (more == NULL)
+        return -1;
+    for (size_t s = 0; s < count; s++)
+        more[s] = NO_SLOT;
+    free(slots);
+    slots = more;
+    slot_count = count;
+    for (size_t i = 0; i < mapping_count; i++) {
+        size_t s = slot_of(mappings[i].start);
+        while (slots[s] != NO_SLOT)
+            s = (s + 1) & (slot_count - 1);
+        slots[s] = i;
+    }
+    return 0;
+}
+
+/* Mapping `i`, just put in the list, put in the index (index_room first). */
+static void index_add(size_t i)
+{
+    size_t s = slot_of(mappings[i].start);
+    while (slots[s] != NO_SLOT)
+        s = (s + 1) & (slot_count - 1);
+    slots[s] = i;
+}
+
+/* Mapping `i` taken out of the list, the last moved into its place: the
+ * index says so. */
+static void index_remove(size_t i)
+{
+    size_t mask = slot_count - 1, last = mapping_count - 1;
+    size_t hole = slot_of(mappings[i].start);
+    while (slots[hole] != i)
+        hole = (hole + 1) & mask;
+    /* Those after it that the hole would cut off from their own slot
+     * move back into it, so that every probe still reaches its mapping. */
+    for (size_t s = (hole + 1) & mask; slots[s] != NO_SLOT; s = (s + 1) & mask) {
+        size_t home = slot_of(mappings[slots[s]].start);
+        int stays = hole <= s ? (hole < home && home <= s) : (hole < home || home <= s);
+        if (!stays) {
+            slots[hole] = slots[s];
+            hole = s;
+        }
+    }
+    slots[hole] = NO_SLOT;
+    if (i != last) {
+        size_t s = slot_of(mappings[last].start);
+        while (slots[s] != last)
+            s = (s + 1) & mask;
+        slots[s] = i;
+    }
+}
+
 /* Writes `length` bytes of shared mapping `m` from `from` back to its
  * file - only what came from the file: a mapping never makes the file
  * longer, as on Unix. 0, or -1 with errno. The caller holds the lock. */
@@ -125,10 +214,36 @@ static void write_all_back(void)
     pthread_mutex_unlock(&lock);
 }
 
+#ifdef TAAJ_MMAP_TEST
+/* mmap_test.c's look inside (built so only on the host): every mapping
+ * found by the index at its own place, nothing else in it, no more than
+ * half full - a miss would only be slow, as munmap and find_locked then
+ * walk the list, so the calls alone cannot tell. */
+int __taaj_mmap_index_ok(void)
+{
+    size_t used = 0;
+    for (size_t s = 0; s < slot_count; s++) {
+        if (slots[s] == NO_SLOT)
+            continue;
+        if (slots[s] >= mapping_count)
+            return 0;
+        used++;
+    }
+    if (used != mapping_count || used * 2 > slot_count)
+        return 0;
+    for (size_t i = 0; i < mapping_count; i++)
+        if (index_find(mappings[i].start) != i)
+            return 0;
+    return 1;
+}
+#endif
+
 /* Adds `m` to the list. 0, or -1 if there is no room. The caller holds
  * the lock. */
 static int remember_locked(const struct mapping *m)
 {
+    if (index_room() != 0)
+        return -1;
     if (mapping_count == mapping_room) {
         size_t room = mapping_room ? mapping_room * 2 : 16;
         struct mapping *more = realloc(mappings, room * sizeof *more);
@@ -137,13 +252,17 @@ static int remember_locked(const struct mapping *m)
         mappings = more;
         mapping_room = room;
     }
-    mappings[mapping_count++] = *m;
+    mappings[mapping_count] = *m;
+    index_add(mapping_count++);
     return 0;
 }
 
 /* The mapping `from` is in, or NULL. The caller holds the lock. */
 static struct mapping *find_locked(const char *from)
 {
+    size_t at = index_find(from);
+    if (at != NO_SLOT)
+        return &mappings[at];
     for (size_t i = 0; i < mapping_count; i++) {
         const char *start = mappings[i].start;
         if (from >= start && from < start + mappings[i].length)
@@ -410,8 +529,8 @@ static void object_gone_locked(unsigned long long object)
 static int remember(void *start, size_t length, int fd, off_t offset, size_t file_bytes, int anonymous)
 {
     pthread_mutex_lock(&lock);
-    int result = 0;
-    if (mapping_count == mapping_room) {
+    int result = index_room();
+    if (result == 0 && mapping_count == mapping_room) {
         size_t room = mapping_room ? mapping_room * 2 : 16;
         struct mapping *more = realloc(mappings, room * sizeof *more);
         if (more == NULL)
@@ -432,7 +551,7 @@ static int remember(void *start, size_t length, int fd, off_t offset, size_t fil
         mappings[mapping_count].shared = 0;
         mappings[mapping_count].base = NULL;
         mappings[mapping_count].hold = 0;
-        mapping_count++;
+        index_add(mapping_count++);
     }
     pthread_mutex_unlock(&lock);
     return result;
@@ -564,7 +683,9 @@ int munmap(void *address, size_t length)
     char *from = address;
     size_t rounded = (length + PAGE - 1) / PAGE * PAGE;
     pthread_mutex_lock(&lock);
-    for (size_t i = 0; i < mapping_count; i++) {
+    /* A mapping's start, by the index; else the one `from` is in. */
+    size_t at = index_find(from);
+    for (size_t i = at != NO_SLOT ? at : 0; i < mapping_count; i++) {
         char *start = mappings[i].start, *end = start + mappings[i].length;
         if (from < start || from >= end)
             continue;
@@ -579,6 +700,7 @@ int munmap(void *address, size_t length)
             if (mappings[i].shared)
                 __taaj_object_close(mappings[i].hold);
             unsigned long long object = mappings[i].object;
+            index_remove(i);
             mappings[i] = mappings[--mapping_count];
             object_gone_locked(object);
         } else if (mappings[i].object != NO_OBJECT) {

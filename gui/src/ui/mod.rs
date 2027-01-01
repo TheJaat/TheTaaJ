@@ -34,11 +34,12 @@ use gfx::{Format, Image, Rect, Surface};
 use crate::glyphs::Glyphs;
 use crate::text::{Key, Keys};
 use crate::toolkit::{text_height, Button, Looks, Metric, Press, Role, Theme};
-use crate::widgets::{inset, text_line, List, ListOutcome, TextField, FieldOutcome, CELL_WIDTH, SCROLL_BAR};
+use crate::tooltip::Tooltips;
+use crate::widgets::{inset, text_line, ComboBox, ControlOutcome, Dialog, Menu, MenuBar, BarOutcome, ProgressBar, RadioGroup, Slider, SpinBox, SplitPane, Tabs, List, ListOutcome, TextField, FieldOutcome, CELL_WIDTH, DIVIDER, SCROLL_BAR};
 
 pub mod backend;
 pub mod c;
-pub mod textview;
+pub use crate::textview;
 
 #[cfg(test)]
 mod tests;
@@ -48,8 +49,13 @@ use textview::TextView;
 
 /// The C header's limits (TAAJ_UI_*_MAX): each bounds what a program
 /// can make the library hold, so no call takes unbounded memory.
-pub const TEXT_MAX: usize = 65536;
+pub const TEXT_MAX: usize = crate::textview::TEXT_MAX;
 pub const ITEMS_MAX: usize = 4096;
+/// The most menus on a bar, and entries in a menu (1.4): a menu's index
+/// and its entry's share ACTIVATE's `index`, 16 bits each.
+pub const MENU_MAX: usize = 256;
+/// The most buttons a dialog has (1.4): a row of them fits a window.
+pub const DIALOG_BUTTONS_MAX: usize = 4;
 pub const OBJECTS_MAX: usize = 4096;
 pub const TIMERS_MAX: usize = 64;
 pub const WINDOWS_MAX: usize = 8;
@@ -58,7 +64,7 @@ pub const SIDE_MAX: u32 = 2048;
 /// A picture's side given to a canvas.
 pub const IMAGE_SIDE_MAX: u32 = 8192;
 /// The interface's version, (major, minor): TAAJ_UI_VERSION_*.
-pub const VERSION: (u16, u16) = (1, 3);
+pub const VERSION: (u16, u16) = (1, 4);
 /// How long the loop waits on one window at a time when more than one
 /// is open: libc's taaj_window_wait takes one window, so the others are
 /// looked at this often.
@@ -156,6 +162,8 @@ pub mod keys {
 const LEFT_BUTTON: u8 = 1;
 /// The Escape key's code (Linux's, as the display sends every key).
 const ESCAPE_CODE: u16 = 1;
+/// F10's: it opens the window's menu bar (1.4), as in every desktop.
+const F10_CODE: u16 = 68;
 
 /// struct taaj_ui_event, as C lays it out (tests check the offsets the
 /// header's _Static_asserts in notes.c check).
@@ -328,6 +336,8 @@ pub struct Object {
     /// taaj_ui_widget_set_size_request.
     request: (u32, u32),
     handlers: Vec<Handler>,
+    /// taaj_ui_widget_set_tooltip (1.4).
+    tooltip: Option<String>,
 }
 
 pub enum Kind {
@@ -344,7 +354,76 @@ pub enum Kind {
     Text(TextView),
     Drawing(DrawingData),
     Canvas(CanvasData),
+    /// A drop-down (1.4, widgets-1).
+    Combo(ComboBox),
+    /// Radio buttons, one group (1.4).
+    Radio(RadioGroup),
+    /// A menu bar (1.4): in the tree; its open menu over the window.
+    MenuBar(MenuBar),
+    /// A menu (1.4), in no tree: opened over a window at a place.
+    Menu(MenuData),
+    /// A dialog (1.4), in no tree: shown over a window.
+    Dialog(DialogData),
+    /// Tabs (1.4): the bar, and a page for each title - its children,
+    /// only the shown one laid out over the room, drawn, hit and in the
+    /// Tab order.
+    Tabs(TabsData),
+    /// A split pane (1.4): two children either side of a divider the
+    /// user moves.
+    Split(SplitData),
+    /// A progress bar (1.4): never focused.
+    Progress(ProgressBar),
+    /// A slider (1.4).
+    Slider(Slider),
+    /// A spin box (1.4).
+    Spin(SpinBox),
 }
+
+/// A split pane's (1.4): the divider, the two sides' widgets.
+pub struct SplitData {
+    pub pane: SplitPane,
+    /// The first side's, then the second's: a side stays where it is
+    /// when the other is destroyed.
+    pub children: [Option<Handle>; 2],
+    /// Where the program put the divider before there was room for it;
+    /// `SPLIT_HALF`: in the middle. Taken at the first layout with room.
+    pub wanted: Option<u32>,
+}
+
+/// A split pane's divider first placed in its middle.
+pub const SPLIT_HALF: u32 = u32::MAX;
+/// The least each side of a split keeps, in pixels.
+pub const SPLIT_LEAST: u32 = 16;
+/// A spin box's buttons' width (the toolkit's).
+const SPIN_BUTTONS: u32 = 18;
+
+/// A menu to open at a place (1.4): its entries, and the menu while
+/// open over a window.
+pub struct MenuData {
+    pub items: Vec<String>,
+    pub open: Option<Menu>,
+}
+
+/// A question over a window (1.4): its message and buttons' labels, and
+/// the dialog while shown.
+pub struct DialogData {
+    pub message: String,
+    pub buttons: Vec<&'static str>,
+    pub open: Option<Dialog>,
+}
+
+pub struct TabsData {
+    pub bar: Tabs,
+    pub pages: Vec<Handle>,
+}
+
+impl TabsData {
+    /// The page shown.
+    fn shown(&self) -> Option<Handle> {
+        self.bar.selected().and_then(|at| self.pages.get(at).copied())
+    }
+}
+
 
 impl Kind {
     /// The signals a kind sends: connecting another is `Error::Kind`.
@@ -354,9 +433,9 @@ impl Kind {
             Destroy => !matches!(self, Kind::Canvas(_)),
             Clicked => matches!(self, Kind::Button(_)),
             Toggled => matches!(self, Kind::Check(_)),
-            Changed => matches!(self, Kind::Entry(_) | Kind::Text(_)),
-            Activate => matches!(self, Kind::Entry(_) | Kind::List(_)),
-            Selected => matches!(self, Kind::List(_)),
+            Changed => matches!(self, Kind::Entry(_) | Kind::Text(_) | Kind::Split(_) | Kind::Slider(_) | Kind::Spin(_)),
+            Activate => matches!(self, Kind::Entry(_) | Kind::List(_) | Kind::MenuBar(_) | Kind::Menu(_) | Kind::Dialog(_)),
+            Selected => matches!(self, Kind::List(_) | Kind::Combo(_) | Kind::Radio(_) | Kind::Tabs(_)),
             Draw | Pointer => matches!(self, Kind::Drawing(_)),
             Key => matches!(self, Kind::Drawing(_) | Kind::Window(_)),
             Close | Copy | Cut | Paste | Theme => matches!(self, Kind::Window(_)),
@@ -366,7 +445,7 @@ impl Kind {
     /// Takes the keyboard's focus.
     fn focusable(&self) -> bool {
         match self {
-            Kind::Button(_) | Kind::Entry(_) | Kind::Check(_) | Kind::List(_) | Kind::Text(_) => true,
+            Kind::Button(_) | Kind::Entry(_) | Kind::Check(_) | Kind::List(_) | Kind::Text(_) | Kind::Combo(_) | Kind::Radio(_) | Kind::Tabs(_) | Kind::Split(_) | Kind::Slider(_) | Kind::Spin(_) => true,
             Kind::Drawing(drawing) => drawing.focusable,
             _ => false,
         }
@@ -391,6 +470,12 @@ pub struct WindowData {
     pub format: Format,
     pub theme: Theme,
     looks: Looks,
+    /// The accent colour as last told (look-1), 0xRRGGBB: `theme` is
+    /// made with it.
+    accent: u32,
+    /// Reduce motion, as last told (widgets-1): busy progress bars stand
+    /// still, as in high contrast.
+    reduce_motion: bool,
     glyphs: Option<Glyphs>,
     /// The window has the keyboard (drawn as focused).
     active: bool,
@@ -412,6 +497,36 @@ pub struct WindowData {
     choosing: Option<Choosing>,
     /// A save picked and not yet said done (taaj_ui_choose_done).
     saving: bool,
+    /// Ctrl held, as last told (1.4).
+    control: bool,
+    /// The open drop-down's list and its popup (widgets-1).
+    list: Option<ListPopup>,
+    /// The tooltip's popup: the backend's window.
+    tip: Option<usize>,
+    /// When tooltips show (gui::tooltip).
+    tips: Tooltips,
+    /// The display asked for every pointer move (the window has tooltips).
+    motion: bool,
+    /// Tab moved the focus since the last draw: the keys' (its tooltip
+    /// shows), not a press's or the program's.
+    tabbed: bool,
+    /// What lies over the window and has the keys and the pointer to
+    /// itself (1.4): a menu bar's open menu, a menu, or a dialog.
+    overlay: Option<Handle>,
+}
+
+/// A drop-down's open list (widgets-1): in a popup of the display's, or
+/// refused one and drawn over the window.
+pub struct ListPopup {
+    /// The drop-down.
+    combo: Handle,
+    /// The popup, the backend's window; None: refused, drawn inline.
+    id: Option<usize>,
+    /// The list where the drop-down places it (`ComboBox::list_rect`),
+    /// in the drop-down's space: a popup's pointer is given to it there.
+    space: Rect,
+    /// The same in the window's coordinates.
+    rect: Rect,
 }
 
 pub struct BoxData {
@@ -465,7 +580,7 @@ pub struct CanvasData {
 
 impl Object {
     fn new(kind: Kind) -> Object {
-        Object { kind, parent: None, rect: Rect::default(), request: (0, 0), handlers: Vec::new() }
+        Object { kind, parent: None, rect: Rect::default(), request: (0, 0), handlers: Vec::new(), tooltip: None }
     }
 }
 
@@ -507,7 +622,18 @@ pub struct State {
     /// The loop is running (taaj_ui_app_run or _iterate): it is not
     /// entered again, and the app is not destroyed under it.
     pub running: bool,
+    /// Widgets with a tooltip (1.4): none, and no window looks for them.
+    tooltips: usize,
+    /// A list kept for walking a window's tree at each draw (1.4).
+    scratch: Vec<Handle>,
+    /// Dialogs' button labels, each text kept once (`static_label`).
+    labels: Vec<&'static str>,
 }
+
+/// The most different dialog button labels a program keeps, and the
+/// most bytes of each: 256 x 64 - what a program can leave kept.
+const LABELS_MAX: usize = 256;
+pub const LABEL_MAX: usize = 64;
 
 /// The one app's state, and the flag that guards it.
 struct Global {
@@ -566,7 +692,7 @@ pub fn app_new(backend: Backend) -> Result<u64, Error> {
             return Err(Error::Busy);
         }
         let app = APPS.fetch_add(1, Ordering::Relaxed);
-        *state = Some(State { app, backend, objects: Objects::default(), windows: Vec::new(), timers: Vec::new(), next_id: 1, calls: Vec::new(), quit: false, running: false });
+        *state = Some(State { app, backend, objects: Objects::default(), windows: Vec::new(), timers: Vec::new(), next_id: 1, calls: Vec::new(), quit: false, running: false, tooltips: 0, scratch: Vec::new(), labels: Vec::new() });
         Ok(app)
     })?
 }
@@ -636,12 +762,18 @@ impl State {
     /// A widget in no window yet is `Error::Invalid` (as grab_focus's), a
     /// canvas `Error::Kind` (it is no widget).
     pub fn looks_of(&self, handle: Handle) -> Result<Looks, Error> {
+        self.look_of(handle).map(|(looks, _)| looks)
+    }
+
+    /// `looks_of` and the window's accent colour (look-1): what the
+    /// theme's colours are answered from.
+    pub fn look_of(&self, handle: Handle) -> Result<(Looks, u32), Error> {
         if matches!(self.objects.get(handle)?.kind, Kind::Canvas(_)) {
             return Err(Error::Kind);
         }
         let window = self.window_of(handle).ok_or(Error::Invalid)?;
         match &self.objects.get(window)?.kind {
-            Kind::Window(data) => Ok(data.looks),
+            Kind::Window(data) => Ok((data.looks, data.accent)),
             _ => Err(Error::Kind),
         }
     }
@@ -687,6 +819,8 @@ impl State {
             format,
             theme: Theme::of(format, looks),
             looks,
+            accent: crate::accent::DEFAULT,
+            reduce_motion: false,
             glyphs: None,
             active: true,
             dirty: true,
@@ -694,6 +828,13 @@ impl State {
             paste: None,
             choosing: None,
             saving: false,
+            control: false,
+            list: None,
+            tip: None,
+            tips: Tooltips::new(),
+            motion: false,
+            tabbed: false,
+            overlay: None,
         };
         match self.make(Kind::Window(alloc::boxed::Box::new(data))) {
             Ok(handle) => {
@@ -712,7 +853,9 @@ impl State {
     /// holds (a cycle).
     fn adopt(&mut self, container: Handle, child: Handle) -> Result<(), Error> {
         let object = self.objects.get(child)?;
-        if matches!(object.kind, Kind::Window(_) | Kind::Canvas(_)) {
+        // Windows, canvases, and menus and dialogs (opened over a window,
+        // in no tree) are nobody's children.
+        if matches!(object.kind, Kind::Window(_) | Kind::Canvas(_) | Kind::Menu(_) | Kind::Dialog(_)) {
             return Err(Error::Kind);
         }
         if object.parent.is_some() {
@@ -729,6 +872,32 @@ impl State {
             at = self.objects.get(handle)?.parent;
         }
         self.objects.get_mut(child)?.parent = Some(container);
+        Ok(())
+    }
+
+    /// A page added to tabs (1.4): `child` shown under `title`. Its index.
+    pub fn tabs_append(&mut self, tabs: Handle, title: String, child: Handle) -> Result<i32, Error> {
+        let Kind::Tabs(data) = &self.objects.get(tabs)?.kind else { return Err(Error::Kind) };
+        if data.pages.len() >= ITEMS_MAX {
+            return Err(Error::Range);
+        }
+        self.adopt(tabs, child)?;
+        let Kind::Tabs(data) = &mut self.objects.get_mut(tabs)?.kind else { return Err(Error::Kind) };
+        data.pages.push(child);
+        let at = data.bar.push(&title);
+        self.after_adding(tabs, child);
+        Ok(at as i32)
+    }
+
+    /// A side added to a split pane (1.4): the first, then the second.
+    pub fn split_add(&mut self, split: Handle, child: Handle) -> Result<(), Error> {
+        let Kind::Split(data) = &self.objects.get(split)?.kind else { return Err(Error::Kind) };
+        let Some(side) = data.children.iter().position(Option::is_none) else { return Err(Error::Range) };
+        self.adopt(split, child)?;
+        if let Kind::Split(data) = &mut self.objects.get_mut(split)?.kind {
+            data.children[side] = Some(child);
+        }
+        self.after_adding(split, child);
         Ok(())
     }
 
@@ -799,7 +968,14 @@ impl State {
             if let Ok(container) = self.objects.get_mut(parent) {
                 match &mut container.kind {
                     Kind::Box(data) => data.children.retain(|&(child, _)| child != handle),
+                    Kind::Split(data) => data.children.iter_mut().filter(|side| **side == Some(handle)).for_each(|side| *side = None),
                     Kind::Scroll(data) if data.child == Some(handle) => data.child = None,
+                    Kind::Tabs(data) => {
+                        if let Some(at) = data.pages.iter().position(|&page| page == handle) {
+                            data.pages.remove(at);
+                            data.bar.remove(at);
+                        }
+                    }
                     Kind::Window(data) if data.child == Some(handle) => data.child = None,
                     _ => {}
                 }
@@ -810,10 +986,29 @@ impl State {
         // DESTROY handler sees its own; the order is the tree's).
         let mut order = Vec::new();
         self.subtree(handle, &mut order);
+        // An open menu bar, menu or dialog among them: its window is free
+        // again. A window among them: what was open over it is closed.
+        for window in self.windows.clone() {
+            let Ok(data) = self.window_mut(window) else { continue };
+            let Some(overlay) = data.overlay else { continue };
+            if order.contains(&overlay) {
+                data.overlay = None;
+                data.dirty = true;
+            } else if order.contains(&window) {
+                data.overlay = None;
+                self.close_overlay_object(overlay);
+            }
+        }
         for &gone in order.iter().rev() {
             let Some(object) = self.objects.remove(gone) else { continue };
+            if object.tooltip.is_some() {
+                self.tooltips -= 1;
+            }
             match &object.kind {
                 Kind::Window(data) => {
+                    for popup in data.list.as_ref().and_then(|list| list.id).into_iter().chain(data.tip) {
+                        self.backend.close(popup);
+                    }
                     self.backend.close(data.id);
                     self.windows.retain(|&window| window != gone);
                     // A choice still waiting is answered now, so its
@@ -853,9 +1048,27 @@ impl State {
                 Kind::Window(data) => stack.extend(data.child),
                 Kind::Scroll(data) => stack.extend(data.child),
                 Kind::Box(data) => stack.extend(data.children.iter().rev().map(|&(child, _)| child)),
+                Kind::Tabs(data) => stack.extend(data.pages.iter().rev().copied()),
+                Kind::Split(data) => stack.extend(data.children.iter().rev().flatten().copied()),
                 _ => {}
             }
         }
+    }
+
+    /// Whether `handle` shows: not on a page of tabs that shows another.
+    fn is_shown(&self, handle: Handle) -> bool {
+        let mut at = handle;
+        for _ in 0..=OBJECTS_MAX {
+            let Ok(object) = self.objects.get(at) else { return false };
+            let Some(parent) = object.parent else { return true };
+            if let Ok(Object { kind: Kind::Tabs(data), .. }) = self.objects.get(parent) {
+                if data.shown() != Some(at) {
+                    return false;
+                }
+            }
+            at = parent;
+        }
+        false
     }
 
     /// The widgets under `handle` that take the focus, in the order
@@ -863,7 +1076,19 @@ impl State {
     fn focusable_in(&self, handle: Handle) -> Vec<Handle> {
         let mut all = Vec::new();
         self.subtree(handle, &mut all);
-        all.retain(|&h| self.objects.get(h).is_ok_and(|object| object.kind.focusable()));
+        // A split pane's divider comes between its sides, not before
+        // them: the first side's widgets first (a form in a split starts
+        // at its field). The last split first, so one inside the first
+        // side of another is in order before that one moves.
+        for at in (0..all.len()).rev() {
+            let Ok(Object { kind: Kind::Split(data), .. }) = self.objects.get(all[at]) else { continue };
+            let Some(first) = data.children[0] else { continue };
+            let mut side = Vec::new();
+            self.subtree(first, &mut side);
+            let end = (at + 1 + side.len()).min(all.len());
+            all[at..end].rotate_left(1);
+        }
+        all.retain(|&h| self.objects.get(h).is_ok_and(|object| object.kind.focusable()) && self.is_shown(h));
         all
     }
 
@@ -905,9 +1130,18 @@ impl State {
         if !self.objects.get(handle)?.kind.focusable() {
             return Err(Error::Kind);
         }
+        // On a page of tabs that shows another (1.4): it cannot have the
+        // keys while it is not drawn.
+        if !self.is_shown(handle) {
+            return Err(Error::Invalid);
+        }
         // A widget in no window yet takes it when it gets one? No - the
         // window gives the focus to its first; asking before is refused.
         let window = self.window_of(handle).ok_or(Error::Invalid)?;
+        // A spin box left this way: what was typed taken (CHANGED).
+        if let Some(leaving) = self.window_mut(window)?.focus.filter(|&focus| focus != handle) {
+            self.commit_spin(leaving);
+        }
         let data = self.window_mut(window)?;
         data.focus = Some(handle);
         data.dirty = true;
@@ -977,7 +1211,11 @@ impl State {
     /// Milliseconds until the next timer is due (0 if one is), or None.
     pub fn next_timer(&self) -> Option<u64> {
         let now = self.backend.now_ms();
-        self.timers.iter().filter(|timer| !timer.removed).map(|timer| timer.due.saturating_sub(now)).min()
+        let timer = self.timers.iter().filter(|timer| !timer.removed).map(|timer| timer.due.saturating_sub(now)).min();
+        match (timer, self.next_tip()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     // ---- sizes and places ------------------------------------------------------
@@ -999,7 +1237,52 @@ impl State {
             Kind::Entry(field) => ((field.max.clamp(4, 16) as u32) * CELL_WIDTH + 8, line + 12),
             Kind::Check(data) => (CHECK_BOX + 8 + cells(&data.label) * CELL_WIDTH + 4, line + 8),
             Kind::List(list) => (12 * CELL_WIDTH, list.row_height * 4),
+            Kind::Combo(combo) => {
+                let widest = combo.items().iter().map(|item| cells(item)).max().unwrap_or(0).clamp(6, 32);
+                (widest * CELL_WIDTH + 36, ComboBox::height())
+            }
+            Kind::MenuBar(bar) => (bar.titles().map(|t| (cells(t) + 2) * CELL_WIDTH).sum::<u32>().max(CELL_WIDTH), MenuBar::height()),
+            // In no tree: over a window, as big as they are.
+            Kind::Menu(_) | Kind::Dialog(_) => (0, 0),
+            Kind::Radio(radio) => {
+                let count = radio.options().len() as u32;
+                let last = radio.option_rect(radio.options().len().saturating_sub(1));
+                match last {
+                    Some(r) if radio.is_vertical() => (radio.options().iter().map(|o| cells(o)).max().unwrap_or(0) * CELL_WIDTH + 40, r.height * count),
+                    // Its own row's height, not the one a layout stretched
+                    // it to: the size asked never grows by being given.
+                    Some(r) => ((r.x - radio.rect.x) as u32 + r.width, text_height() + 8),
+                    None => (40, text_height() + 8),
+                }
+            }
+            Kind::Tabs(data) => {
+                let bar = data.bar.titles().iter().map(|t| cells(t) * CELL_WIDTH + 24).sum::<u32>();
+                let (mut w, mut h) = (bar, 0u32);
+                for &page in &data.pages {
+                    let (pw, ph) = self.natural_depth(page, depth + 1);
+                    w = w.max(pw);
+                    h = h.max(ph);
+                }
+                (w, h.saturating_add(Tabs::height()))
+            }
             Kind::Text(_) => (20 * CELL_WIDTH + 8, textview::ROW_HEIGHT * 5 + 8),
+            // The two sides and the divider, along the split; the larger
+            // across it.
+            Kind::Split(data) => {
+                let (mut along, mut across) = (DIVIDER, 0u32);
+                for side in data.children {
+                    // An empty side keeps its least.
+                    let (w, h) = side.map_or((SPLIT_LEAST, 0), |child| self.natural_depth(child, depth + 1));
+                    let (a, c) = if data.pane.is_side_by_side() { (w, h) } else { (h, w) };
+                    along = along.saturating_add(a.max(SPLIT_LEAST));
+                    across = across.max(c);
+                }
+                if data.pane.is_side_by_side() { (along, across) } else { (across, along) }
+            }
+            Kind::Progress(_) => (20 * CELL_WIDTH, line + 8),
+            Kind::Slider(slider) if slider.is_vertical() => (24, 120),
+            Kind::Slider(_) => (160, 24),
+            Kind::Spin(_) => (8 * CELL_WIDTH + SPIN_BUTTONS + 8, line + 12),
             Kind::Drawing(data) => data.min,
             Kind::Scroll(_) => (64, 64),
             Kind::Box(data) => {
@@ -1072,6 +1355,20 @@ impl State {
                     children.push((child, Rect::new(0, 0, data.width, data.height)));
                 }
             }
+            // Every page over the room under the bar: switching shows one
+            // already laid out.
+            Ok(Kind::Tabs(data)) => {
+                let bar = Tabs::height().min(rect.height);
+                let room = Rect::new(rect.x, rect.y + bar as i32, rect.width, rect.height - bar);
+                children.extend(data.pages.iter().map(|&page| (page, room)));
+            }
+            // The sides where the divider leaves them (placed first as
+            // below, on a copy: the tree is only read here).
+            Ok(Kind::Split(data)) => {
+                let mut pane = data.pane.clone();
+                place_split(&mut pane, data.wanted, rect);
+                children.extend(data.children.iter().zip([pane.first(), pane.second()]).filter_map(|(&child, side)| Some((child?, side))));
+            }
             Ok(Kind::Scroll(data)) => {
                 if let Some(child) = data.child {
                     let (_, h) = self.natural(child);
@@ -1109,7 +1406,19 @@ impl State {
                 list.wheel(0);
             }
             Kind::Button(data) => data.press.rect = rect,
+            Kind::Combo(combo) => combo.set_rect(rect),
+            Kind::Radio(radio) => radio.rect = rect,
+            Kind::MenuBar(bar) => bar.rect = rect,
+            Kind::Tabs(data) => data.bar.rect = Rect::new(rect.x, rect.y, rect.width, Tabs::height().min(rect.height)),
+            Kind::Split(data) => {
+                if place_split(&mut data.pane, data.wanted, rect) {
+                    data.wanted = None;
+                }
+            }
             Kind::Text(view) => view.set_rect(rect),
+            Kind::Progress(bar) => bar.rect = rect,
+            Kind::Slider(slider) => slider.rect = rect,
+            Kind::Spin(spin) => spin.set_rect(rect),
             // A new size: new pixels, and the program asked to draw them.
             Kind::Drawing(data) if data.size != (rect.width, rect.height) => {
                 data.size = (rect.width, rect.height);
@@ -1152,6 +1461,12 @@ impl State {
         match &object.kind {
             Kind::Window(data) => data.child.and_then(|child| self.hit(child, x, y, depth + 1)),
             Kind::Box(data) => data.children.iter().find_map(|&(child, _)| self.hit(child, x, y, depth + 1)).or(Some(handle)),
+            // Under the bar: the shown page's widget, or nothing - a press
+            // on a page's empty room does not take the focus to the bar.
+            Kind::Tabs(data) if !data.bar.rect.contains(x, y) => data.shown().and_then(|page| self.hit(page, x, y, depth + 1)),
+            // Off the divider: a side's widget, or nothing (a press on a
+            // side's empty room does not take the focus to the divider).
+            Kind::Split(data) if !data.pane.divider().contains(x, y) => data.children.iter().flatten().find_map(|&child| self.hit(child, x, y, depth + 1)),
             Kind::Scroll(data) => {
                 if scroll_bar(object.rect, data).is_some_and(|(track, _)| track.contains(x, y)) {
                     return Some(handle);
@@ -1183,9 +1498,13 @@ impl State {
             RawEvent::KeyCode { code, down, modifiers } => {
                 if let Ok(data) = self.window_mut(window) {
                     data.shift = modifiers & crate::protocol::SHIFT != 0;
+                    data.control = modifiers & crate::protocol::CONTROL != 0;
                 }
                 if code == ESCAPE_CODE && down {
                     self.key(window, None, keys::ESCAPE);
+                }
+                if code == F10_CODE && down {
+                    self.menu_key(window);
                 }
             }
             RawEvent::Pointer { x, y, buttons } => self.pointer(window, x, y, buttons),
@@ -1226,7 +1545,7 @@ impl State {
                 } else {
                     data.looks.light = on;
                 }
-                data.theme = Theme::of(data.format, data.looks);
+                data.theme = Theme::chosen_accented(data.format, data.looks.contrast, data.looks.light, data.accent);
                 let changed = data.looks != was;
                 self.redraw_all(window);
                 // The program told only of a real change (k275-theme-1):
@@ -1235,10 +1554,28 @@ impl State {
                     self.emit(window, CEvent::new(Signal::Theme));
                 }
             }
+            RawEvent::ReduceMotion(on) => {
+                let Ok(data) = self.window_mut(window) else { return };
+                let changed = data.reduce_motion != on;
+                data.reduce_motion = on;
+                if changed {
+                    self.redraw_all(window);
+                }
+            }
+            RawEvent::Accent(rgb) => {
+                let Ok(data) = self.window_mut(window) else { return };
+                let changed = data.accent != rgb;
+                data.accent = rgb;
+                data.theme = Theme::chosen_accented(data.format, data.looks.contrast, data.looks.light, rgb);
+                self.redraw_all(window);
+                if changed {
+                    self.emit(window, CEvent::new(Signal::Theme));
+                }
+            }
             RawEvent::Copy | RawEvent::Cut => self.copy(window, matches!(event, RawEvent::Cut)),
             RawEvent::Paste(bytes) => self.paste(window, &bytes),
             RawEvent::Chosen { status, fd, name } => self.chosen(window, status, fd, &name),
-            RawEvent::Other => {}
+            RawEvent::PopupDone(_) | RawEvent::Other => {}
         }
     }
 
@@ -1289,12 +1626,15 @@ impl State {
     /// taaj_ui_clipboard_paste_text while they run. The bytes are UTF-8
     /// by agreement only: a broken byte is U+FFFD.
     fn paste(&mut self, window: Handle, bytes: &[u8]) {
-        let text = String::from_utf8_lossy(bytes).into_owned();
+        // A Secret: pasted into a password entry, this copy is zeroed as it
+        // goes (the clipboard's own is the offerer's).
+        let secret = crate::widgets::Secret::wrap(String::from_utf8_lossy(bytes).into_owned());
+        let text = secret.as_str();
         let Ok(data) = self.window_mut(window) else { return };
         let focus = data.focus;
         let taken = focus.and_then(|focus| match &mut self.objects.get_mut(focus).ok()?.kind {
-            Kind::Entry(field) => Some(field.insert(&text)),
-            Kind::Text(view) => Some(view.insert(&text)),
+            Kind::Entry(field) => Some(field.insert(text)),
+            Kind::Text(view) => Some(view.insert(text)),
             _ => None,
         });
         match (taken, focus) {
@@ -1412,7 +1752,68 @@ impl State {
         let Ok(data) = self.window_mut(window) else { return };
         let shift = data.shift;
         let focus = data.focus;
+        // A tooltip goes with any key (widgets-1); Escape is taken by a
+        // shown one - or by an open drop-down's list, which it closes -
+        // and not sent on to the window's KEY handlers.
+        let tip_shown = if special == keys::ESCAPE { data.tips.escape() } else { data.tips.key() };
+        if tip_shown {
+            self.close_tip(window);
+        }
+        // An open menu or dialog has the keys to itself.
+        if let Some(overlay) = self.window_mut(window).ok().and_then(|data| data.overlay) {
+            let key = match (key, special) {
+                (Some(key), _) => Some(key),
+                (None, keys::ESCAPE) => Some(Key::Char('\u{1b}')),
+                _ => None,
+            };
+            if let Some(key) = key {
+                self.overlay_key(window, overlay, key, shift);
+            }
+            return;
+        }
+        if key.is_none() && special == keys::ESCAPE {
+            if let Some(focus) = focus {
+                if self.close_list_of(focus) {
+                    return;
+                }
+            }
+            if tip_shown {
+                return;
+            }
+        }
+        // Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Page Down and Up: the next or
+        // last page of the tabs the focus is in (or the window's first).
+        let control = self.window_mut(window).is_ok_and(|data| data.control);
+        let turn = match key {
+            Some(Key::Tab) if control => Some(!shift),
+            Some(Key::PageDown) if control => Some(true),
+            Some(Key::PageUp) if control => Some(false),
+            _ => None,
+        };
+        if let Some(forward) = turn {
+            if let Some(tabs) = self.tabs_for(window, focus) {
+                if let Some(focus) = focus {
+                    self.close_list_of(focus);
+                }
+                let mut events = Vec::new();
+                if let Ok(Object { kind: Kind::Tabs(data), .. }) = self.objects.get_mut(tabs) {
+                    control_outcome(data.bar.turn(forward), &mut events);
+                }
+                self.touch(tabs);
+                for event in events {
+                    self.emit(tabs, event);
+                }
+                self.keep_focus_shown(window);
+                return;
+            }
+        }
         if key == Some(Key::Tab) {
+            if let Some(focus) = focus {
+                self.close_list_of(focus);
+            }
+            if let Ok(data) = self.window_mut(window) {
+                data.tabbed = true;
+            }
             self.move_focus(window, shift);
             return;
         }
@@ -1425,6 +1826,7 @@ impl State {
         if let (Some(key), Some(focus)) = (key, focus) {
             taken = self.key_to(focus, key, shift, code, modifiers);
             self.touch(focus);
+            self.keep_focus_shown(window);
         }
         if !taken {
             let mut event = CEvent::new(Signal::Key);
@@ -1469,6 +1871,19 @@ impl State {
                 }
             },
             Kind::List(list) => list_outcome(list.key(key), &mut events),
+            Kind::Combo(combo) => control_outcome(combo.key(key), &mut events),
+            Kind::Radio(radio) => control_outcome(radio.key(key), &mut events),
+            Kind::Tabs(data) => control_outcome(data.bar.key(key), &mut events),
+            Kind::Slider(slider) => control_outcome(slider.key(key), &mut events),
+            Kind::Spin(spin) => control_outcome(spin.key(key, shift), &mut events),
+            Kind::Split(data) => {
+                let outcome = data.pane.key(key, shift);
+                // The user's place wins over one the program asked.
+                if outcome == ControlOutcome::Changed {
+                    data.wanted = None;
+                }
+                control_outcome(outcome, &mut events)
+            }
             Kind::Text(view) => {
                 let (taken, changed) = view.key(key, shift);
                 if changed {
@@ -1500,6 +1915,7 @@ impl State {
             return;
         }
         let at = data.focus.and_then(|focus| all.iter().position(|&h| h == focus));
+        let leaving = data.focus;
         let next = match (at, back) {
             (None, false) => 0,
             (None, true) => all.len() - 1,
@@ -1508,11 +1924,49 @@ impl State {
         };
         data.focus = all.get(next).copied();
         data.dirty = true;
+        if let Some(leaving) = leaving {
+            self.commit_spin(leaving);
+        }
+    }
+
+    /// The focus left `handle`: if a spin box, what was typed in it taken
+    /// (CHANGED if its value changed).
+    fn commit_spin(&mut self, handle: Handle) {
+        if let Ok(Object { kind: Kind::Spin(spin), .. }) = self.objects.get_mut(handle) {
+            if spin.commit() == ControlOutcome::Changed {
+                self.emit(handle, CEvent::new(Signal::Changed));
+            }
+            self.touch(handle);
+        }
     }
 
     fn pointer(&mut self, window: Handle, x: i32, y: i32, buttons: u8) {
+        let now = self.backend.now_ms();
         let Ok(data) = self.window_mut(window) else { return };
         let pressed = buttons & LEFT_BUTTON != 0 && data.buttons & LEFT_BUTTON == 0;
+        if data.tips.pointer(x, y, pressed, now) {
+            self.close_tip(window);
+        }
+        // An open menu or dialog has the pointer to itself: a press
+        // outside a menu closes it.
+        let Ok(data) = self.window_mut(window) else { return };
+        if let Some(overlay) = data.overlay {
+            let was = data.buttons;
+            data.buttons = buttons;
+            self.overlay_pointer(window, overlay, x, y, buttons, was != buttons);
+            return;
+        }
+        // An open drop-down's list (drawn over the window: its popup was
+        // refused) has the pointer to itself - it lies over the rest, and
+        // a press outside it only closes it.
+        let Ok(data) = self.window_mut(window) else { return };
+        if let Some(combo) = data.list.as_ref().map(|list| list.combo) {
+            data.buttons = buttons;
+            let (ox, oy) = self.origin(combo);
+            self.combo_pointer(combo, x.saturating_sub(ox), y.saturating_sub(oy), buttons);
+            return;
+        }
+        let Ok(data) = self.window_mut(window) else { return };
         let any_before = data.buttons != 0;
         data.buttons = buttons;
         let grab = data.grab.filter(|_| any_before);
@@ -1523,12 +1977,17 @@ impl State {
         let Some(target) = target else { return };
         if pressed {
             let focusable = self.objects.get(target).is_ok_and(|object| object.kind.focusable());
+            let mut leaving = None;
             if let Ok(data) = self.window_mut(window) {
                 data.grab = Some(target);
                 if focusable && data.focus != Some(target) {
+                    leaving = data.focus;
                     data.focus = Some(target);
                     data.dirty = true;
                 }
+            }
+            if let Some(leaving) = leaving {
+                self.commit_spin(leaving);
             }
         }
         if buttons == 0 {
@@ -1543,6 +2002,7 @@ impl State {
         let rect = object.rect;
         let mut events = Vec::new();
         let mut changed = true;
+        let mut opened = false;
         match &mut object.kind {
             Kind::Button(data) => match data.press.pointer(x, y, buttons) {
                 Press::Clicked => events.push(CEvent::new(Signal::Clicked)),
@@ -1572,6 +2032,32 @@ impl State {
             Kind::List(list) => {
                 changed = list_outcome(list.pointer(x, y, buttons), &mut events);
             }
+            Kind::Combo(combo) => {
+                changed = control_outcome(combo.pointer(x, y, buttons), &mut events);
+            }
+            Kind::Radio(radio) => {
+                changed = control_outcome(radio.pointer(x, y, buttons), &mut events);
+            }
+            Kind::MenuBar(bar) => {
+                changed = bar_outcome(bar.pointer(x, y, buttons), &mut events);
+                opened = bar.open_menu().is_some();
+            }
+            Kind::Tabs(data) => {
+                changed = control_outcome(data.bar.pointer(x, y, buttons), &mut events);
+            }
+            Kind::Slider(slider) => {
+                changed = control_outcome(slider.pointer(x, y, buttons), &mut events);
+            }
+            Kind::Spin(spin) => {
+                changed = control_outcome(spin.pointer(x, y, buttons), &mut events);
+            }
+            Kind::Split(data) => {
+                let outcome = data.pane.pointer(x, y, buttons);
+                if outcome == ControlOutcome::Changed {
+                    data.wanted = None;
+                }
+                changed = control_outcome(outcome, &mut events);
+            }
             Kind::Text(view) => {
                 if pressed {
                     view.click(x, y);
@@ -1595,6 +2081,9 @@ impl State {
         if changed {
             self.touch(target);
         }
+        if opened {
+            self.take_overlay(window, target);
+        }
         for event in events {
             self.emit(target, event);
         }
@@ -1602,6 +2091,17 @@ impl State {
 
     /// The wheel, to the innermost widget under the pointer that scrolls.
     fn wheel(&mut self, window: Handle, x: i32, y: i32, clicks: i8) {
+        // Nothing under an open menu or dialog scrolls.
+        if self.window_mut(window).is_ok_and(|data| data.overlay.is_some()) {
+            return;
+        }
+        if let Some(combo) = self.window_mut(window).ok().and_then(|data| data.list.as_ref().map(|list| list.combo)) {
+            if let Ok(Object { kind: Kind::Combo(c), .. }) = self.objects.get_mut(combo) {
+                c.wheel(i32::from(clicks));
+            }
+            self.touch(combo);
+            return;
+        }
         let mut at = self.hit(window, x, y, 0);
         for _ in 0..=OBJECTS_MAX {
             let Some(handle) = at else { return };
@@ -1623,6 +2123,20 @@ impl State {
                     let step = 3 * text_height() as i64 * i64::from(clicks);
                     data.offset = (i64::from(data.offset) - step).clamp(0, i64::from(most)) as u32;
                     true
+                }
+                // A slider or spin box under the pointer steps: up more.
+                Kind::Slider(_) | Kind::Spin(_) => {
+                    let key = if clicks > 0 { Key::Up } else { Key::Down };
+                    let outcome = match &mut object.kind {
+                        Kind::Slider(slider) => slider.key(key),
+                        Kind::Spin(spin) => spin.key(key, false),
+                        _ => ControlOutcome::Nothing,
+                    };
+                    if outcome == ControlOutcome::Changed {
+                        self.emit(handle, CEvent::new(Signal::Changed));
+                    }
+                    self.touch(handle);
+                    return;
                 }
                 Kind::Drawing(_) => {
                     let mut event = CEvent::new(Signal::Pointer);
@@ -1654,11 +2168,28 @@ impl State {
         let mut all = Vec::new();
         self.subtree(window, &mut all);
         let mut canvases = Vec::new();
+        let still = self.window_mut(window).is_ok_and(|data| data.reduce_motion || data.looks.contrast);
         for handle in all {
+            // A busy progress bar stands still under reduce motion and
+            // in high contrast.
+            if let Ok(Object { kind: Kind::Progress(bar), .. }) = self.objects.get_mut(handle) {
+                bar.set_still(still);
+                continue;
+            }
+            // A menu bar's menus stay inside the window.
+            if let Ok(Object { kind: Kind::MenuBar(bar), .. }) = self.objects.get_mut(handle) {
+                bar.set_area(Rect::new(0, 0, width, height));
+                continue;
+            }
             let (wanted, size) = match self.objects.get(handle).map(|o| &o.kind) {
                 Ok(Kind::Drawing(data)) => (data.wanted, data.size),
                 _ => continue,
             };
+            // On a hidden page (1.4): asked when its page shows, still
+            // wanted.
+            if wanted && !self.is_shown(handle) {
+                continue;
+            }
             if !wanted || size.0 == 0 || size.1 == 0 {
                 continue;
             }
@@ -1695,6 +2226,7 @@ impl State {
 
     /// The window's pixels drawn from its widgets, and shown.
     pub fn compose(&mut self, window: Handle) {
+        let inline = self.sync_popups(window);
         let Ok(Object { kind: Kind::Window(data), .. }) = self.objects.get_mut(window) else { return };
         let id = data.id;
         let mut glyphs = data.glyphs.take();
@@ -1707,6 +2239,23 @@ impl State {
             surface.fill(surface.bounds(), look.theme.panel);
             if let Some(child) = data.child {
                 draw(objects, child, &mut surface, &look, &mut glyphs, 0);
+            }
+            // A menu bar's open menu, a menu or a dialog: over it all.
+            if let Some(overlay) = data.overlay {
+                match objects.get(overlay).map(|o| &o.kind) {
+                    Ok(Kind::MenuBar(bar)) => bar.draw(&mut surface, &look.theme, &mut glyphs, &look.format),
+                    Ok(Kind::Menu(MenuData { open: Some(menu), .. })) => menu.draw(&mut surface, &look.theme, &mut glyphs, &look.format),
+                    Ok(Kind::Dialog(DialogData { open: Some(dialog), .. })) => dialog.draw(&mut surface, &look.theme, &mut glyphs, &look.format),
+                    _ => {}
+                }
+            }
+            // A drop-down's list the display refused a popup for: over
+            // the window, under the drop-down.
+            if let Some((combo, (ox, oy))) = inline {
+                if let Ok(Object { kind: Kind::Combo(c), .. }) = objects.get(combo) {
+                    let r = c.list_rect();
+                    c.draw_list(&mut surface, &look.theme, &mut glyphs, &look.format, r.x + ox, r.y + oy);
+                }
             }
         }
         backend.damage(id, Rect::new(0, 0, width, height));
@@ -1776,6 +2325,580 @@ impl State {
     }
 }
 
+// ---- popups: drop-downs' lists and tooltips (1.4, widgets-1) --------------------------
+
+impl State {
+    /// The pointer to a drop-down whose list is open, in its space: its
+    /// choice sent as SELECTED.
+    fn combo_pointer(&mut self, combo: Handle, x: i32, y: i32, buttons: u8) {
+        let Ok(Object { kind: Kind::Combo(c), .. }) = self.objects.get_mut(combo) else { return };
+        let mut events = Vec::new();
+        if control_outcome(c.pointer(x, y, buttons), &mut events) {
+            self.touch(combo);
+        }
+        for event in events {
+            self.emit(combo, event);
+        }
+    }
+
+    /// `handle`'s list closed if it is a drop-down with its list open:
+    /// whether it was.
+    fn close_list_of(&mut self, handle: Handle) -> bool {
+        let closed = match self.objects.get_mut(handle) {
+            Ok(Object { kind: Kind::Combo(c), .. }) => c.close(),
+            _ => false,
+        };
+        if closed {
+            self.touch(handle);
+        }
+        closed
+    }
+
+    /// The window's tooltip popup closed (it went, or is to go).
+    fn close_tip(&mut self, window: Handle) {
+        let Ok(data) = self.window_mut(window) else { return };
+        if let Some(popup) = data.tip.take() {
+            self.backend.close(popup);
+        }
+    }
+
+    /// The window's list popup closed; the drop-down, if `ended`, too.
+    fn close_list_popup(&mut self, window: Handle, ended: bool) {
+        let Ok(data) = self.window_mut(window) else { return };
+        let Some(list) = data.list.take() else { return };
+        if let Some(popup) = list.id {
+            self.backend.close(popup);
+        }
+        if ended {
+            self.close_list_of(list.combo);
+        }
+    }
+
+    /// Before the window is drawn: its tooltips as they are now, and its
+    /// focused drop-down's open list in a popup of the display's (drawn
+    /// in it now) - or, refused, the drop-down to draw it over the
+    /// window (returned, with its origin).
+    fn sync_popups(&mut self, window: Handle) -> Option<(Handle, (i32, i32))> {
+        let now = self.backend.now_ms();
+        let tooltips = self.tooltips;
+        let Ok(data) = self.window_mut(window) else { return None };
+        let focus = data.focus;
+        // The tooltips, when any widget has one: their places in the
+        // window's coordinates.
+        if tooltips > 0 || data.tips.any() {
+            // Nothing allocated once warm: the tree walked into a kept
+            // list, the tooltips' texts borrowed (Tooltips keeps copies
+            // in strings it reuses).
+            let mut tips = core::mem::take(&mut data.tips);
+            let keyed = core::mem::take(&mut data.tabbed);
+            let mut all = core::mem::take(&mut self.scratch);
+            all.clear();
+            self.subtree(window, &mut all);
+            let state = &*self;
+            tips.set(all.iter().filter_map(|&handle| {
+                let object = state.objects.get(handle).ok()?;
+                let text = object.tooltip.as_deref()?;
+                if !state.is_shown(handle) {
+                    return None;
+                }
+                let (ox, oy) = state.origin(handle);
+                let r = object.rect;
+                Some((handle.0, Rect::new(r.x + ox, r.y + oy, r.width, r.height), text))
+            }));
+            tips.focus(focus.map(|f| f.0), keyed, now);
+            self.scratch = all;
+            let id = data_id(self, window);
+            let Ok(data) = self.window_mut(window) else { return None };
+            data.tips = tips;
+            let any = data.tips.any();
+            let shown = data.tips.shown();
+            if any != data.motion {
+                data.motion = any;
+                if let Some(id) = id {
+                    self.backend.motion(id, any);
+                }
+            }
+            if !shown {
+                self.close_tip(window);
+            }
+        }
+        // The list: only the focused drop-down's can be open - one whose
+        // drop-down lost the focus (the program moved it) is closed.
+        if let Ok(data) = self.window_mut(window) {
+            if data.list.as_ref().is_some_and(|list| Some(list.combo) != focus) {
+                self.close_list_popup(window, true);
+            }
+        }
+        let open = focus.and_then(|focus| match self.objects.get(focus) {
+            Ok(Object { kind: Kind::Combo(c), .. }) if c.is_open() => Some((focus, c.list_rect(), c.rect)),
+            _ => None,
+        });
+        let Some((combo, space, anchor)) = open else {
+            self.close_list_popup(window, false);
+            return None;
+        };
+        let origin = self.origin(combo);
+        let rect = Rect::new(space.x + origin.0, space.y + origin.1, space.width, space.height);
+        let anchor = Rect::new(anchor.x + origin.0, anchor.y + origin.1, anchor.width, anchor.height);
+        let Ok(data) = self.window_mut(window) else { return None };
+        let id = data.id;
+        let same = data.list.as_ref().is_some_and(|list| list.combo == combo && list.rect == rect);
+        if !same {
+            self.close_list_popup(window, false);
+            let popup = self.backend.popup(id, POPUP_MENU, anchor, (rect.width, rect.height));
+            if let Ok(data) = self.window_mut(window) {
+                data.list = Some(ListPopup { combo, id: popup, space, rect });
+            }
+        }
+        let Ok(data) = self.window_mut(window) else { return None };
+        let Some(popup) = data.list.as_ref().and_then(|list| list.id) else { return Some((combo, origin)) };
+        let theme = data.theme;
+        let format = data.format;
+        let mut glyphs = data.glyphs.take();
+        let State { backend, objects, .. } = self;
+        if let (Some(mut surface), Ok(Object { kind: Kind::Combo(c), .. })) = (backend.surface(popup), objects.get(combo)) {
+            c.draw_list(&mut surface, &theme, &mut glyphs, &format, 0, 0);
+        }
+        backend.damage(popup, Rect::new(0, 0, rect.width, rect.height));
+        if let Ok(data) = self.window_mut(window) {
+            data.glyphs = glyphs;
+        }
+        None
+    }
+
+    /// An event of the window's list popup: its keys are the window's
+    /// (the display sends them to the open menu), its pointer goes to the
+    /// drop-down as if on the list where it places it, its end closes
+    /// the list.
+    fn deliver_list(&mut self, window: Handle, event: RawEvent) {
+        let Ok(data) = self.window_mut(window) else { return };
+        let Some((combo, space)) = data.list.as_ref().map(|list| (list.combo, list.space)) else { return };
+        match event {
+            RawEvent::Key(_) | RawEvent::KeyCode { .. } => self.deliver(window, event),
+            RawEvent::Pointer { x, y, buttons } => self.combo_pointer(combo, space.x + x, space.y + y, buttons),
+            RawEvent::Wheel { clicks, .. } => {
+                if let Ok(Object { kind: Kind::Combo(c), .. }) = self.objects.get_mut(combo) {
+                    c.wheel(i32::from(clicks));
+                }
+                self.touch(combo);
+            }
+            RawEvent::PopupDone(_) | RawEvent::Gone => self.close_list_popup(window, true),
+            _ => {}
+        }
+    }
+
+    /// An event of the window's tooltip popup: its end (any press, the
+    /// window changed) sends the tooltip away.
+    fn deliver_tip(&mut self, window: Handle, event: RawEvent) {
+        if matches!(event, RawEvent::PopupDone(_) | RawEvent::Gone) {
+            self.close_tip(window);
+            if let Ok(data) = self.window_mut(window) {
+                data.tips.dismiss();
+            }
+        }
+    }
+
+    /// Milliseconds until a window's tooltip is due, if one waits.
+    fn next_tip(&self) -> Option<u64> {
+        let now = self.backend.now_ms();
+        self.windows.iter().filter_map(|&window| match self.objects.get(window).map(|o| &o.kind) {
+            Ok(Kind::Window(data)) => data.tips.due(),
+            _ => None,
+        }).map(|due| due.saturating_sub(now)).min()
+    }
+
+    /// The tooltips due now shown, each in a popup under its widget.
+    fn show_tips(&mut self) {
+        if self.tooltips == 0 {
+            return;
+        }
+        let now = self.backend.now_ms();
+        for at in 0..self.windows.len() {
+            let Some(&window) = self.windows.get(at) else { break };
+            let Ok(data) = self.window_mut(window) else { continue };
+            let (id, theme, format) = (data.id, data.theme, data.format);
+            // Not over an open list: a second popup of the window would
+            // end the list's (the display keeps one: "replaced").
+            if data.list.is_some() {
+                if data.tips.due().is_some() {
+                    data.tips.dismiss();
+                }
+                continue;
+            }
+            let Some((anchor, text)) = data.tips.take_due(now) else { continue };
+            let text = String::from(text);
+            let size = Tooltips::size(&text, theme.metric(Metric::CellWidth), theme.metric(Metric::TextHeight));
+            let Some(popup) = self.backend.popup(id, POPUP_TOOLTIP, anchor, size) else {
+                if let Ok(data) = self.window_mut(window) {
+                    data.tips.dismiss();
+                }
+                continue;
+            };
+            let Ok(data) = self.window_mut(window) else { continue };
+            let mut glyphs = data.glyphs.take();
+            if let Some(mut surface) = self.backend.surface(popup) {
+                let all = Rect::new(0, 0, size.0, size.1);
+                surface.fill(all, theme.border);
+                surface.fill(inset_safe(all, 1), theme.button);
+                let margin = crate::tooltip::MARGIN as i32;
+                text_line(&mut surface, margin, margin, &text, crate::tooltip::CELLS_MAX, theme.button_text, &mut glyphs, &format);
+            }
+            self.backend.damage(popup, Rect::new(0, 0, size.0, size.1));
+            if let Ok(data) = self.window_mut(window) {
+                data.glyphs = glyphs;
+                data.tip = Some(popup);
+            }
+        }
+    }
+
+    /// The backend windows the loop waits on: each window's, then its
+    /// popups' - (backend id, window, what: 0 the window, 1 its list, 2
+    /// its tooltip).
+    fn waited(&self) -> Vec<(usize, Handle, u8)> {
+        let mut all = Vec::new();
+        for &window in &self.windows {
+            let Ok(Object { kind: Kind::Window(data), .. }) = self.objects.get(window) else { continue };
+            all.push((data.id, window, 0));
+            if let Some(id) = data.list.as_ref().and_then(|list| list.id) {
+                all.push((id, window, 1));
+            }
+            if let Some(id) = data.tip {
+                all.push((id, window, 2));
+            }
+        }
+        all
+    }
+
+    /// F10: the window's first menu bar opens its first menu - or, open,
+    /// closes.
+    fn menu_key(&mut self, window: Handle) {
+        let Ok(data) = self.window_mut(window) else { return };
+        // Open: F10 closes a menu bar's menu; a menu or dialog keeps it.
+        if let Some(overlay) = data.overlay {
+            if let Ok(Object { kind: Kind::MenuBar(bar), .. }) = self.objects.get_mut(overlay) {
+                bar.close();
+                self.end_overlay(window);
+            }
+            return;
+        }
+        let mut all = Vec::new();
+        self.subtree(window, &mut all);
+        let Some(bar) = all.into_iter().find(|&h| matches!(self.objects.get(h).map(|o| &o.kind), Ok(Kind::MenuBar(_))) && self.is_shown(h)) else { return };
+        if let Ok(Object { kind: Kind::MenuBar(b), .. }) = self.objects.get_mut(bar) {
+            b.open(0);
+            if b.open_menu().is_none() {
+                return;
+            }
+        }
+        self.take_overlay(window, bar);
+    }
+
+    /// The overlay gone: the window's keys and pointer its own again.
+    fn end_overlay(&mut self, window: Handle) {
+        if let Ok(data) = self.window_mut(window) {
+            data.overlay = None;
+            data.dirty = true;
+        }
+    }
+
+    /// A key to the open menu bar, menu or dialog.
+    fn overlay_key(&mut self, window: Handle, overlay: Handle, key: Key, shift: bool) {
+        let mut events = Vec::new();
+        let mut ended = false;
+        match self.objects.get_mut(overlay).map(|o| &mut o.kind) {
+            Ok(Kind::MenuBar(bar)) => {
+                bar_outcome(bar.key(key), &mut events);
+                ended = bar.open_menu().is_none();
+            }
+            Ok(Kind::Menu(data)) => {
+                if let Some(menu) = data.open.as_mut() {
+                    match menu.key(key) {
+                        Some(chosen) => {
+                            ended = true;
+                            data.open = None;
+                            if let Some(index) = chosen {
+                                events.push(activate(index as i32));
+                            }
+                        }
+                        None => {}
+                    }
+                } else {
+                    ended = true;
+                }
+            }
+            Ok(Kind::Dialog(data)) => {
+                if let Some(dialog) = data.open.as_mut() {
+                    if let Some(index) = dialog.key(key, shift) {
+                        ended = true;
+                        data.open = None;
+                        events.push(activate(index as i32));
+                    }
+                } else {
+                    ended = true;
+                }
+            }
+            _ => ended = true,
+        }
+        if let Ok(data) = self.window_mut(window) {
+            data.dirty = true;
+        }
+        if ended {
+            self.end_overlay(window);
+        }
+        for event in events {
+            self.emit(overlay, event);
+        }
+    }
+
+    /// The pointer to the open menu bar, menu or dialog: in the window's
+    /// space (a menu bar's, its own).
+    /// `pressed`: the buttons changed - a dialog's button looks different.
+    fn overlay_pointer(&mut self, window: Handle, overlay: Handle, x: i32, y: i32, buttons: u8, pressed: bool) {
+        let (ox, oy) = self.origin(overlay);
+        let mut events = Vec::new();
+        let mut ended = false;
+        let mut changed = true;
+        match self.objects.get_mut(overlay).map(|o| &mut o.kind) {
+            Ok(Kind::MenuBar(bar)) => {
+                changed = bar_outcome(bar.pointer(x - ox, y - oy, buttons), &mut events);
+                ended = bar.open_menu().is_none();
+            }
+            Ok(Kind::Menu(data)) => match data.open.as_mut().map(|menu| menu.pointer(x, y, buttons)) {
+                Some(Some(chosen)) => {
+                    ended = true;
+                    data.open = None;
+                    if let Some(index) = chosen {
+                        events.push(activate(index as i32));
+                    }
+                }
+                Some(None) => changed = false,
+                None => ended = true,
+            },
+            Ok(Kind::Dialog(data)) => match data.open.as_mut().map(|dialog| dialog.pointer(x, y, buttons)) {
+                Some(Some(index)) => {
+                    ended = true;
+                    data.open = None;
+                    events.push(activate(index as i32));
+                }
+                Some(None) => changed = pressed,
+                None => ended = true,
+            },
+            _ => ended = true,
+        }
+        if changed {
+            if let Ok(data) = self.window_mut(window) {
+                data.dirty = true;
+            }
+        }
+        if ended {
+            self.end_overlay(window);
+        }
+        for event in events {
+            self.emit(overlay, event);
+        }
+    }
+
+    /// A menu's, dialog's or menu bar's open part closed (its window
+    /// gone).
+    fn close_overlay_object(&mut self, overlay: Handle) {
+        match self.objects.get_mut(overlay).map(|o| &mut o.kind) {
+            Ok(Kind::Menu(data)) => data.open = None,
+            Ok(Kind::Dialog(data)) => data.open = None,
+            Ok(Kind::MenuBar(bar)) => bar.close(),
+            _ => {}
+        }
+    }
+
+    /// Whether `object` is open over some window already.
+    fn is_overlay(&self, object: Handle) -> bool {
+        self.windows.iter().any(|&window| matches!(self.objects.get(window).map(|o| &o.kind), Ok(Kind::Window(data)) if data.overlay == Some(object)))
+    }
+
+    /// Menu `menu` opened over `window` at (x, y) of it (1.4).
+    pub fn menu_popup(&mut self, menu: Handle, window: Handle, x: i32, y: i32) -> Result<(), Error> {
+        let (width, height) = {
+            let data = self.window_mut(window)?;
+            if data.overlay.is_some() {
+                return Err(Error::Busy);
+            }
+            (data.width, data.height)
+        };
+        if self.is_overlay(menu) {
+            return Err(Error::Busy);
+        }
+        let Kind::Menu(data) = &mut self.objects.get_mut(menu)?.kind else { return Err(Error::Kind) };
+        if data.items.is_empty() {
+            return Err(Error::Range);
+        }
+        let cells = data.items.iter().map(|item| cells(item)).max().unwrap_or(0) + 2;
+        let names: Vec<&str> = data.items.iter().map(String::as_str).collect();
+        let mut opened = Menu::new(Rect::new(1, 1, width.saturating_sub(2), height.saturating_sub(2)), x, y, cells * CELL_WIDTH + 12, &names);
+        opened.list.select_row(0);
+        data.open = Some(opened);
+        self.take_overlay(window, menu);
+        Ok(())
+    }
+
+    /// Dialog `dialog` shown over `window` (1.4), its first button with
+    /// the focus.
+    pub fn dialog_show(&mut self, dialog: Handle, window: Handle) -> Result<(), Error> {
+        let (width, height) = {
+            let data = self.window_mut(window)?;
+            if data.overlay.is_some() {
+                return Err(Error::Busy);
+            }
+            (data.width, data.height)
+        };
+        if self.is_overlay(dialog) {
+            return Err(Error::Busy);
+        }
+        let Kind::Dialog(data) = &mut self.objects.get_mut(dialog)?.kind else { return Err(Error::Kind) };
+        if data.buttons.is_empty() {
+            return Err(Error::Range);
+        }
+        let buttons_width = data.buttons.len() as u32 * 104 + 24;
+        let wanted = (cells(&data.message) * CELL_WIDTH + 48).max(buttons_width).max(240);
+        let area = Rect::new(0, 0, width, height);
+        let opened = Dialog::new(area, wanted.min(width.saturating_sub(16)), &data.message, &data.buttons);
+        data.open = Some(opened);
+        self.take_overlay(window, dialog);
+        Ok(())
+    }
+
+    /// `overlay` over `window`: an open drop-down's list and a tooltip
+    /// closed, the keys and the pointer to it.
+    fn take_overlay(&mut self, window: Handle, overlay: Handle) {
+        if let Some(focus) = self.window_mut(window).ok().and_then(|data| data.focus) {
+            self.close_list_of(focus);
+        }
+        self.close_tip(window);
+        if let Ok(data) = self.window_mut(window) {
+            data.overlay = Some(overlay);
+            data.dirty = true;
+        }
+    }
+
+    /// A dialog's button label kept for the library's life: the toolkit's
+    /// buttons hold `&'static` labels. The same text is kept once, so a
+    /// program showing the same dialog again keeps nothing more.
+    pub fn static_label(&mut self, label: &str) -> Result<&'static str, Error> {
+        if let Some(&kept) = self.labels.iter().find(|&&kept| kept == label) {
+            return Ok(kept);
+        }
+        if self.labels.len() >= LABELS_MAX {
+            return Err(Error::Range);
+        }
+        let kept: &'static str = alloc::boxed::Box::leak(String::from(label).into_boxed_str());
+        self.labels.push(kept);
+        Ok(kept)
+    }
+
+    /// The tabs Ctrl+Tab turns: the focus's own, or the nearest it is on
+    /// a page of; else the window's first that shows.
+    fn tabs_for(&self, window: Handle, focus: Option<Handle>) -> Option<Handle> {
+        let mut at = focus;
+        for _ in 0..=OBJECTS_MAX {
+            let Some(handle) = at else { break };
+            let Ok(object) = self.objects.get(handle) else { break };
+            if matches!(object.kind, Kind::Tabs(_)) {
+                return Some(handle);
+            }
+            at = object.parent;
+        }
+        let mut all = Vec::new();
+        self.subtree(window, &mut all);
+        all.into_iter().find(|&h| matches!(self.objects.get(h).map(|o| &o.kind), Ok(Kind::Tabs(_))) && self.is_shown(h))
+    }
+
+    /// The focus on a widget whose page no longer shows moved to the
+    /// tabs that hid it (the nearest shown one above it).
+    fn keep_focus_shown(&mut self, window: Handle) {
+        let Ok(data) = self.window_mut(window) else { return };
+        let Some(focus) = data.focus else { return };
+        if self.is_shown(focus) {
+            return;
+        }
+        let mut at = self.objects.get(focus).ok().and_then(|o| o.parent);
+        for _ in 0..=OBJECTS_MAX {
+            let Some(handle) = at else { break };
+            if matches!(self.objects.get(handle).map(|o| &o.kind), Ok(Kind::Tabs(_))) && self.is_shown(handle) {
+                // A spin box on the page put away: what was typed taken.
+                self.commit_spin(focus);
+                if let Ok(data) = self.window_mut(window) {
+                    data.focus = Some(handle);
+                    data.dirty = true;
+                }
+                return;
+            }
+            at = self.objects.get(handle).ok().and_then(|o| o.parent);
+        }
+    }
+
+    /// Whether backend window `id` is still `window`'s own (what 0), its
+    /// list's popup (1) or its tooltip's (2).
+    fn still_waited(&self, id: usize, window: Handle, what: u8) -> bool {
+        let Ok(Object { kind: Kind::Window(data), .. }) = self.objects.get(window) else { return false };
+        match what {
+            0 => data.id == id,
+            1 => data.list.as_ref().and_then(|list| list.id) == Some(id),
+            _ => data.tip == Some(id),
+        }
+    }
+
+    /// `widget`'s tooltip set (None: taken away).
+    pub fn set_tooltip(&mut self, widget: Handle, text: Option<String>) -> Result<(), Error> {
+        let object = self.objects.get_mut(widget)?;
+        if matches!(object.kind, Kind::Window(_) | Kind::Canvas(_)) {
+            return Err(Error::Kind);
+        }
+        let had = object.tooltip.is_some();
+        object.tooltip = text;
+        let has = object.tooltip.is_some();
+        self.tooltips = self.tooltips + usize::from(has) - usize::from(had);
+        self.touch(widget);
+        Ok(())
+    }
+
+    /// What the screen reader says of `widget` (1.4): its words, as the
+    /// Rust toolkit's form says them.
+    pub fn spoken(&self, widget: Handle) -> Result<String, Error> {
+        Ok(match &self.objects.get(widget)?.kind {
+            Kind::Label(text) => text.clone(),
+            Kind::Button(data) => alloc::format!("{}, button", data.label),
+            Kind::Check(data) => alloc::format!("{}, check box, {}", data.label, if data.checked { "checked" } else { "not checked" }),
+            Kind::Entry(field) => field.spoken(),
+            Kind::List(list) => match list.selected() {
+                Some(row) => alloc::format!("{}, {} of {}", list.items()[row], row + 1, list.items().len()),
+                None => alloc::format!("list, {} items", list.items().len()),
+            },
+            Kind::Text(_) => String::from("text, edit"),
+            Kind::Combo(combo) => combo.spoken(),
+            Kind::Radio(radio) => radio.spoken(),
+            Kind::MenuBar(bar) => bar.spoken(),
+            Kind::Menu(data) => data.open.as_ref().map_or_else(|| String::from("menu"), Menu::spoken),
+            Kind::Dialog(data) => data.open.as_ref().map_or_else(|| alloc::format!("dialog, {}", data.message), Dialog::spoken),
+            Kind::Tabs(data) => data.bar.spoken(),
+            Kind::Split(data) => data.pane.spoken(),
+            Kind::Progress(bar) => bar.spoken(),
+            Kind::Slider(slider) => slider.spoken(),
+            Kind::Spin(spin) => spin.spoken(),
+            _ => return Err(Error::Kind),
+        })
+    }
+}
+
+/// A window's backend id.
+fn data_id(state: &State, window: Handle) -> Option<usize> {
+    match state.objects.get(window).map(|o| &o.kind) {
+        Ok(Kind::Window(data)) => Some(data.id),
+        _ => None,
+    }
+}
+
+/// TAAJ_POPUP_MENU and _TOOLTIP (libc's taaj/window.h).
+const POPUP_MENU: i32 = 1;
+const POPUP_TOOLTIP: i32 = 2;
+
 /// What drawing needs of its window.
 pub struct Look {
     pub theme: Theme,
@@ -1814,6 +2937,65 @@ fn key_code(key: Key) -> (u32, u32) {
         Key::PageUp => (keys::PAGE_UP, 0),
         Key::PageDown => (keys::PAGE_DOWN, 0),
         Key::Control(letter) => (u32::from(letter.to_ascii_lowercase()), keys::CONTROL),
+    }
+}
+
+/// A control's outcome (widgets-1) as signals; whether it took the key
+/// or changed anything.
+/// ACTIVATE with `index`.
+fn activate(index: i32) -> CEvent {
+    let mut event = CEvent::new(Signal::Activate);
+    event.index = index;
+    event
+}
+
+/// A menu bar's outcome as its signal: ACTIVATE, the menu's index in the
+/// upper half of `index`, the entry's in the lower (TAAJ_UI_MENU_ITEM).
+fn bar_outcome(outcome: BarOutcome, events: &mut Vec<CEvent>) -> bool {
+    match outcome {
+        BarOutcome::Nothing => false,
+        BarOutcome::Redraw => true,
+        BarOutcome::Chosen { menu, entry } => {
+            events.push(activate(((menu as i32) << 16) | entry as i32));
+            true
+        }
+    }
+}
+
+/// A split pane given `rect`, its divider where the program wanted it
+/// (the middle, at first), once there is room: whether that was done.
+fn place_split(pane: &mut SplitPane, wanted: Option<u32>, rect: Rect) -> bool {
+    pane.set_rect(rect);
+    let Some(at) = wanted else { return false };
+    let length = if pane.is_side_by_side() { rect.width } else { rect.height };
+    if length == 0 {
+        return false;
+    }
+    pane.set_position(if at == SPLIT_HALF { length.saturating_sub(DIVIDER) / 2 } else { at });
+    // Kept for a later, larger layout until the room holds it.
+    at == SPLIT_HALF || pane.position() == at
+}
+
+fn control_outcome(outcome: ControlOutcome, events: &mut Vec<CEvent>) -> bool {
+    match outcome {
+        ControlOutcome::Nothing => false,
+        ControlOutcome::Selected(index) => {
+            let mut event = CEvent::new(Signal::Selected);
+            event.index = index as i32;
+            events.push(event);
+            true
+        }
+        ControlOutcome::Activated(index) => {
+            let mut event = CEvent::new(Signal::Clicked);
+            event.index = index as i32;
+            events.push(event);
+            true
+        }
+        ControlOutcome::Changed => {
+            events.push(CEvent::new(Signal::Changed));
+            true
+        }
+        _ => true,
     }
 }
 
@@ -1896,7 +3078,7 @@ fn draw(objects: &Objects, handle: Handle, surface: &mut Surface, look: &Look, g
         }
         Kind::Button(data) => {
             // toolkit::Button::draw's look, with a label of any text.
-            surface.fill(r, if focused { theme.title_focused } else { theme.button_edge });
+            surface.fill(r, if focused { theme.focus } else { theme.button_edge });
             let face = inset_safe(r, if focused { 2 } else { 1 });
             let pressed = data.press.pressed();
             surface.fill(face, if pressed { theme.button_pressed } else { theme.button });
@@ -1911,10 +3093,10 @@ fn draw(objects: &Objects, handle: Handle, surface: &mut Surface, look: &Look, g
         Kind::Check(data) => {
             let y = r.y + (r.height.saturating_sub(CHECK_BOX) / 2) as i32;
             let square = Rect::new(r.x + 2, y, CHECK_BOX, CHECK_BOX);
-            surface.fill(square, if focused { theme.title_focused } else { theme.button_edge });
+            surface.fill(square, if focused { theme.focus } else { theme.button_edge });
             surface.fill(inset(square, 2), theme.panel);
             if data.checked {
-                surface.fill(inset(square, 4), theme.title_focused);
+                surface.fill(inset(square, 4), theme.focus);
             }
             let ty = r.y + (r.height.saturating_sub(line) / 2) as i32;
             let x = square.x + CHECK_BOX as i32 + 8;
@@ -1922,13 +3104,35 @@ fn draw(objects: &Objects, handle: Handle, surface: &mut Surface, look: &Look, g
             text_line(surface, x, ty, &data.label, (room / CELL_WIDTH) as usize, theme.text, glyphs, &look.format);
         }
         Kind::List(list) => list.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Combo(combo) => combo.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Radio(radio) => radio.draw(surface, theme, focused, glyphs, &look.format),
+        // The bar, and its open menu - drawn again over everything by
+        // `compose`, where it lies over the window.
+        Kind::MenuBar(bar) => bar.draw(surface, theme, glyphs, &look.format),
+        // Drawn by `compose`, over the window, while open.
+        Kind::Menu(_) | Kind::Dialog(_) => {}
+        Kind::Progress(bar) => bar.draw(surface, theme, glyphs, &look.format),
+        Kind::Slider(slider) => slider.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Spin(spin) => spin.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Split(data) => {
+            for &child in data.children.iter().flatten() {
+                draw(objects, child, surface, look, glyphs, depth + 1);
+            }
+            data.pane.draw(surface, theme, focused, glyphs, &look.format);
+        }
+        Kind::Tabs(data) => {
+            data.bar.draw(surface, theme, focused, glyphs, &look.format);
+            if let Some(page) = data.shown() {
+                draw(objects, page, surface, look, glyphs, depth + 1);
+            }
+        }
         Kind::Text(view) => view.draw(surface, theme, focused, glyphs, &look.format),
         Kind::Drawing(data) => {
             if let Some(image) = Image::new(&data.pixels, data.size.0, data.size.1, data.size.0 as usize) {
                 surface.copy(&image, image.bounds(), r.x, r.y);
             }
             if focused {
-                surface.fill(Rect::new(r.x, r.y + r.height as i32 - 2, r.width, 2), theme.title_focused);
+                surface.fill(Rect::new(r.x, r.y + r.height as i32 - 2, r.width, 2), theme.focus);
             }
         }
         Kind::Box(data) => {
@@ -2107,8 +3311,14 @@ pub fn theme_colour(theme: &Theme, which: i32) -> Option<u32> {
 /// screen's format. `Error::Range` for a role this library does not
 /// know (a later header's).
 pub fn theme_rgb(looks: Looks, which: i32) -> Result<u32, Error> {
+    theme_rgb_accented(looks, crate::accent::DEFAULT, which)
+}
+
+/// `theme_rgb` with the window's accent colour (look-1): `Accent`,
+/// `Focus` and `Selection` are it, and the text on them readable.
+pub fn theme_rgb_accented(looks: Looks, accent: u32, which: i32) -> Result<u32, Error> {
     let role = u32::try_from(which).ok().and_then(Role::from_code).ok_or(Error::Range)?;
-    Ok(Theme::of(Format::XRGB8888, looks).role(role))
+    Ok(Theme::chosen_accented(Format::XRGB8888, looks.contrast, looks.light, accent).role(role))
 }
 
 /// A size in `looks`' theme (taaj_ui_theme_metric): positive, or
@@ -2251,8 +3461,19 @@ fn turn(app: u64, timeout_ms: i32) -> Result<bool, Error> {
     // Wait for a window's event, or the next timer, or the time given.
     let ready = with_app(app, |state| {
         let wait = if state.quit { 0 } else { wait_for(timeout_ms, state.next_timer()) };
-        let windows = state.windows.clone();
+        let waited = state.waited();
         let mut ready = Vec::new();
+        if waited.len() > state.windows.len() {
+            // Popups open (1.4): the windows and their popups waited on
+            // together, at once, by their descriptors.
+            let ids: Vec<usize> = waited.iter().map(|&(id, _, _)| id).collect();
+            let mut found = Vec::new();
+            if let Some(id) = state.backend.wait_any(&ids, wait) {
+                found.extend(waited.iter().copied().filter(|&(at, _, _)| at == id));
+            }
+            return Ok(found);
+        }
+        let windows = state.windows.clone();
         match windows.len() {
             0 => {}
             1 => {
@@ -2284,15 +3505,26 @@ fn turn(app: u64, timeout_ms: i32) -> Result<bool, Error> {
                 }
             }
         }
-        Ok(ready)
+        Ok(ready.into_iter().filter_map(|window| waited.iter().copied().find(|&(_, w, what)| w == window && what == 0)).collect())
     })?;
-    // Each ready window's events, its handlers called after each.
-    for window in ready {
+    // Each ready window's (or popup's) events, its handlers called after
+    // each.
+    for (id, window, what) in ready {
         for _ in 0..State::events_per_turn() {
             let (calls, more) = with_app(app, |state| {
-                let event = state.take_event(window);
-                state.deliver(window, event);
-                let more = state.object(window).is_ok() && state.wait(window, 0) == Wait::Ready;
+                // Still there and still this window's (or popup's): a
+                // handler before may have closed it, and its backend slot
+                // been given to a new one.
+                if !state.still_waited(id, window, what) {
+                    return Ok((Vec::new(), false));
+                }
+                let event = state.backend.event(id);
+                match what {
+                    0 => state.deliver(window, event),
+                    1 => state.deliver_list(window, event),
+                    _ => state.deliver_tip(window, event),
+                }
+                let more = state.object(window).is_ok() && state.backend.wait(id, 0) == Wait::Ready;
                 Ok((core::mem::take(&mut state.calls), more))
             })?;
             run_calls(calls);
@@ -2302,6 +3534,11 @@ fn turn(app: u64, timeout_ms: i32) -> Result<bool, Error> {
             }
         }
     }
+    // Tooltips due (1.4).
+    with_app(app, |state| {
+        state.show_tips();
+        Ok(())
+    })?;
     // The timers due.
     let due = with_app(app, |state| Ok(state.timers_due()))?;
     for (id, callback, data) in due {

@@ -57,6 +57,9 @@ pub const FREED: usize = 0xf8ee_d0d0_f8ee_d0d1_u64 as usize;
 
 /// The class for a block of `whole` bytes (malloc's header included), or
 /// None if it is bigger than the largest.
+// Inlined into malloc's and free's fast paths (mem-fast-1): libc is
+// built for size, and a call each cost more than the work.
+#[inline(always)]
 pub fn class_of(whole: usize) -> Option<usize> {
     if whole <= SMALL_MAX {
         return Some(whole.div_ceil(ALIGNMENT).max(1));
@@ -113,6 +116,9 @@ pub unsafe fn class_of_block(block: *mut u8) -> usize {
 ///
 /// # Safety
 /// `block` is a free block: at least 16 bytes, aligned to 16.
+// Inlined into malloc's and free's fast paths (mem-fast-1): libc is
+// built for size, and a call each cost more than the work.
+#[inline(always)]
 unsafe fn next_of(block: *mut u8) -> *mut u8 {
     // SAFETY: the caller's promise.
     unsafe { block.cast::<*mut u8>().read() }
@@ -122,6 +128,9 @@ unsafe fn next_of(block: *mut u8) -> *mut u8 {
 ///
 /// # Safety
 /// As for `next_of`.
+// Inlined into malloc's and free's fast paths (mem-fast-1): libc is
+// built for size, and a call each cost more than the work.
+#[inline(always)]
 unsafe fn set_next(block: *mut u8, next: *mut u8) {
     // SAFETY: the caller's promise.
     unsafe { block.cast::<*mut u8>().write(next) }
@@ -280,6 +289,9 @@ unsafe fn has_room(piece: *mut Piece) -> bool {
 
 /// How many free blocks of `class` a thread keeps: 16 KiB's worth, at
 /// least 4 and at most 64.
+// Inlined into malloc's and free's fast paths (mem-fast-1): libc is
+// built for size, and a call each cost more than the work.
+#[inline(always)]
 pub const fn cache_limit(class: usize) -> usize {
     let blocks = 16 * 1024 / class_size(class);
     if blocks < 4 {
@@ -316,6 +328,7 @@ impl Cache {
     }
 
     /// A free block of `class`, or null if the cache has none.
+    #[inline(always)] // (mem-fast-1, as class_of)
     pub fn pop(&mut self, class: usize) -> *mut u8 {
         let list = &mut self.lists[class];
         let block = list.first;
@@ -331,6 +344,7 @@ impl Cache {
     ///
     /// # Safety
     /// `block` is a free block of `class`, on no other list.
+    #[inline(always)] // (mem-fast-1, as class_of)
     pub unsafe fn push(&mut self, class: usize, block: *mut u8) -> bool {
         let list = &mut self.lists[class];
         if list.count >= cache_limit(class) {

@@ -74,11 +74,32 @@ The patches (patches/, in order):
                          shell gives none) stopped it at start-up with a
                          Lua error; the root is taken, the settings in
                          /.wordgrinder.
+  03-docread.patch       Word files imported through docread
+                         (ports/docread, wordgrinder-doc-1):
+                         src/c/zip.c's wg.docread(bytes), the file's
+                         Markdown or nil and why; src/lua/import/docx.lua
+                         (Cmd.ImportDOCXFile: that Markdown into
+                         WordGrinder's own Markdown importer); "docx" in
+                         cli.lua's imports (`wordgrinder -c x.docx x.wg`)
+                         and "Import Word (DOCX) file..." in the Import
+                         menu; File > Load (and `wordgrinder x.docx`) of
+                         a .docx or .odt imports it as a new document of
+                         the set rather than failing as a set
+                         (fileio.lua); tests/load-docx-through-docread.lua
+                         in its suite (build.lua).
+
+The bundled minizip (src/c/emu/minizip, 1.01e of 2005) is not built: its
+unzOpen and the rest are the same names as in libdocread.a's minizip,
+and the link clashed. tools/build-wordgrinder.sh builds libdocread.a
+(tools/build-docread.sh, into OUT/docread) and links it - docread,
+expat, and zlib 1.3.2's minizip unzip.c and ioapi.c (ports/minizip) -
+and compiles that release's zip.c beside it, with the same NOCRYPT and
+IOAPI_NO_64: one minizip for both programs, the maintained one.
 
 What it does not do on TheTaaJ yet: the spelling checker (off by
 default) has no system dictionary - it looks for
 /etc/dictionaries-common/words, says "Failed to load system dictionary"
 and goes on with the user's own (extras/'s SCOWL lists are not
-installed; a later step, or the user's file named in its settings); no
-DOCX; the GUI frontend (X11 in 0.8) is not built - it runs in
+installed; a later step, or the user's file named in its settings); a
+.docx's tables come in as text (WordGrinder has no tables); the GUI frontend (X11 in 0.8) is not built - it runs in
 `term` or the console.

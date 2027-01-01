@@ -352,26 +352,67 @@ fn release_piece(piece: *mut u8) {
 }
 
 /// A block of `class`: from this thread's cache, or a batch from the
-/// pieces into it.
+/// pieces into it. Inlined, as everything on malloc's and free's way to
+/// and from the cache (mem-fast-1): libc is built for size, and the
+/// calls - class_of, the cache's pop, header, release, each its own -
+/// took malloc(64) and free to 9.7 ns a pair, Linux's musl 3.6.
 ///
 /// No signal handler runs on the thread meanwhile (signal-safe-1,
 /// `threads::without_handlers`): one that called malloc or free - not
 /// async-signal-safe, but common - would find the cache half changed,
 /// or wait for the pieces' lock its own thread held. A signal that
 /// comes meanwhile is delivered as this ends.
+///
+/// A thread that is not the C library's (`current_or_null` null: the
+/// taaj crate's, as spawn.rs's `forwarded`) has no cache: it takes from
+/// the pieces under their lock (`take_foreign`). It once used the main
+/// thread's cache, with no lock, while the main thread did too
+/// (mem-fast-2; clib's `foreign_mallocs`).
+#[inline(always)]
 fn take_small(class: usize) -> *mut u8 {
-    crate::threads::without_handlers(|| {
-        let cache = crate::threads::malloc_cache();
-        // SAFETY: this thread's own cache: nothing else uses it while
-        // this runs - no other thread, and no handler on this one.
-        unsafe {
-            let block = (*cache).pop(class);
-            if !block.is_null() {
-                return block;
-            }
-            with_pieces(|pieces| (*cache).refill(pieces, class, new_piece))
-        }
-    })
+    let thread = crate::threads::current_or_null();
+    if thread.is_null() {
+        return take_foreign(class);
+    }
+    handlers_wait(thread);
+    let cache = crate::threads::malloc_cache_of(thread);
+    // SAFETY: this thread's own cache: nothing else uses it while this
+    // runs - no other thread, and no handler on this one.
+    let block = unsafe {
+        let block = (*cache).pop(class);
+        if block.is_null() { refill(cache, class) } else { block }
+    };
+    handlers_go(thread);
+    block
+}
+
+/// `threads::without_handlers`'s two halves, inlined here (mem-fast-1):
+/// built for size, it and its closure stayed calls of their own on every
+/// malloc and free. The same steps: handlers held off; then, the work
+/// done, any signal that came meanwhile delivered. On `thread`, the
+/// running thread's record read once for both and the cache
+/// (mem-fast-2).
+#[inline(always)]
+fn handlers_wait(thread: *mut crate::threads::Thread) {
+    crate::threads::signals_wait_on(thread);
+}
+
+#[inline(always)]
+fn handlers_go(thread: *mut crate::threads::Thread) {
+    if crate::threads::signals_go_noting_on(thread) == Some(true) {
+        crate::threads::run_waiting();
+    }
+}
+
+/// take_small's batch from the pieces, out of line: the fast path stays
+/// small.
+///
+/// # Safety
+/// `cache` is this thread's own, as in take_small.
+#[inline(never)]
+unsafe fn refill(cache: *mut Cache, class: usize) -> *mut u8 {
+    // SAFETY: the caller's promise.
+    with_pieces(|pieces| unsafe { (*cache).refill(pieces, class, new_piece) })
 }
 
 /// Gives a block of `class` back: to this thread's cache, and half of
@@ -381,18 +422,61 @@ fn take_small(class: usize) -> *mut u8 {
 /// `block` is a block of `class` that take_small gave, not in use.
 ///
 /// As take_small, with no handler running meanwhile.
+///
+/// A thread that is not the C library's gives it to the pieces, under
+/// their lock (`give_foreign`), as take_small.
+#[inline(always)]
 unsafe fn give_small(block: *mut u8, class: usize) {
-    crate::threads::without_handlers(|| {
-        let cache = crate::threads::malloc_cache();
-        // SAFETY: this thread's own cache, as take_small's; the caller's
-        // promise for the block.
-        unsafe {
-            if !(*cache).push(class, block) {
-                with_pieces(|pieces| (*cache).drain(pieces, class, pieces::cache_limit(class) / 2, release_piece));
-                (*cache).push(class, block);
-            }
+    let thread = crate::threads::current_or_null();
+    if thread.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { give_foreign(block) };
+        return;
+    }
+    handlers_wait(thread);
+    let cache = crate::threads::malloc_cache_of(thread);
+    // SAFETY: this thread's own cache, as take_small's; the caller's
+    // promise for the block.
+    unsafe {
+        if !(*cache).push(class, block) {
+            drain(cache, class);
+            (*cache).push(class, block);
         }
-    })
+    }
+    handlers_go(thread);
+}
+
+/// take_small on a thread that is not the C library's: a block from the
+/// pieces themselves, under their lock. No signal handler runs on such
+/// a thread (it has no slot in signal.c's table), so none is held off.
+#[cold]
+#[inline(never)]
+fn take_foreign(class: usize) -> *mut u8 {
+    with_pieces(|pieces| pieces.take(class, new_piece))
+}
+
+/// give_small on a thread that is not the C library's: the block back to
+/// its piece, under the pieces' lock; a piece left with none in use goes
+/// back to the heap.
+///
+/// # Safety
+/// As give_small's.
+#[cold]
+#[inline(never)]
+unsafe fn give_foreign(block: *mut u8) {
+    // SAFETY: the caller's promise: a block of the pieces', free, on no
+    // other list.
+    with_pieces(|pieces| unsafe { pieces.give(block, release_piece) });
+}
+
+/// give_small's half of a full cache back to the pieces, out of line.
+///
+/// # Safety
+/// `cache` is this thread's own, as in give_small.
+#[inline(never)]
+unsafe fn drain(cache: *mut Cache, class: usize) {
+    // SAFETY: the caller's promise.
+    with_pieces(|pieces| unsafe { (*cache).drain(pieces, class, pieces::cache_limit(class) / 2, release_piece) });
 }
 
 /// A thread's last: its cache back to the pieces (threads.rs, from
@@ -433,6 +517,8 @@ extern "C" {
 
 /// Ends the program because of a mistake with a block: `what`, and the
 /// block's address, on standard error, then abort (SIGABRT).
+#[cold]
+#[inline(never)]
 fn mistake(what: &str, pointer: *mut c_void) -> ! {
     let mut line = [0u8; 160];
     let mut length = 0;
@@ -485,6 +571,7 @@ impl Header {
 /// malloc's, live or freed. (A pointer from anywhere else is the
 /// program's bug; it is caught if the bytes before it are nonsense, as
 /// they mostly are.)
+#[inline(always)]
 unsafe fn header(pointer: *mut c_void) -> Header {
     // SAFETY: the caller's promise; malloc wrote both words, aligned.
     let (size, word) = unsafe {
@@ -506,6 +593,7 @@ unsafe fn header(pointer: *mut c_void) -> Header {
 /// # Safety
 /// `start` has `size` bytes (and the guard's 8 after them, if guarded)
 /// and the 16-byte header before it, all the block's own.
+#[inline(always)]
 unsafe fn write_header(start: *mut u8, size: usize, alignment: usize, guarded: bool) {
     // SAFETY: the caller's promise.
     unsafe {
@@ -529,6 +617,7 @@ unsafe fn guard_intact(start: *mut u8, size: usize) -> bool {
 
 /// A block's class, if it is one of the pieces': malloc's own alignment
 /// and 8 KiB or less in all.
+#[inline(always)]
 fn class(whole: usize, alignment: usize) -> Option<usize> {
     if alignment == ALIGNMENT { pieces::class_of(whole) } else { None }
 }
@@ -537,6 +626,7 @@ fn class(whole: usize, alignment: usize) -> Option<usize> {
 /// more), behind a header of `alignment` bytes whose last 16 say the
 /// size and alignment; a guard after, if checking. All zero if
 /// `zeroed` (calloc).
+#[inline(always)]
 fn allocate(size: usize, alignment: usize, zeroed: bool) -> *mut c_void {
     let guarded = checking();
     let Some(whole) = size.checked_add(alignment).and_then(|n| n.checked_add(if guarded { GUARD } else { 0 })) else {
@@ -545,6 +635,15 @@ fn allocate(size: usize, alignment: usize, zeroed: bool) -> *mut c_void {
     let block = if let Some(class) = class(whole, alignment) {
         take_small(class)
     } else {
+        return allocate_big(size, whole, alignment, zeroed, guarded);
+    };
+    finish(block, size, whole, alignment, zeroed, guarded)
+}
+
+/// allocate's block from the heap (bigger than a class), out of line.
+#[inline(never)]
+fn allocate_big(size: usize, whole: usize, alignment: usize, zeroed: bool, guarded: bool) -> *mut c_void {
+    let block = {
         let Ok(layout) = Layout::from_size_align(whole, alignment) else {
             return no_memory();
         };
@@ -560,6 +659,14 @@ fn allocate(size: usize, alignment: usize, zeroed: bool) -> *mut c_void {
         // so (the journal entry's numbers).
         unsafe { if zeroed { alloc_zeroed(layout) } else { alloc(layout) } }
     };
+    finish(block, size, whole, alignment, zeroed, guarded)
+}
+
+/// allocate's end: the header written in `block` (from a class or the
+/// heap, of `whole` bytes), zeroed or filled as asked; null if `block`
+/// is.
+#[inline(always)]
+fn finish(block: *mut u8, size: usize, whole: usize, alignment: usize, zeroed: bool, guarded: bool) -> *mut c_void {
     if block.is_null() {
         return no_memory();
     }
@@ -587,6 +694,7 @@ fn allocate(size: usize, alignment: usize, zeroed: bool) -> *mut c_void {
 ///
 /// # Safety
 /// `pointer` is a live block of malloc's, and `header` its header.
+#[inline(always)]
 unsafe fn release(pointer: *mut c_void, header: Header) {
     let start = pointer.cast::<u8>();
     // SAFETY: the caller's promise: the block has its size, its guard
@@ -603,9 +711,20 @@ unsafe fn release(pointer: *mut c_void, header: Header) {
         let block = start.sub(header.alignment);
         match class(header.whole(), header.alignment) {
             Some(class) => give_small(block, class),
-            None => dealloc(block, Layout::from_size_align_unchecked(header.whole(), header.alignment)),
+            None => release_big(block, header),
         }
     }
+}
+
+/// release's block back to the heap (bigger than a class), out of line.
+///
+/// # Safety
+/// `block` is the heap's block of a live block of malloc's whose header
+/// was `header`.
+#[inline(never)]
+unsafe fn release_big(block: *mut u8, header: Header) {
+    // SAFETY: the caller's promise: the heap's block, of this layout.
+    unsafe { dealloc(block, Layout::from_size_align_unchecked(header.whole(), header.alignment)) }
 }
 
 /// The answer when there is no memory: null, and the reason in errno.
@@ -621,7 +740,73 @@ fn no_memory() -> *mut c_void {
 /// can be freed.
 #[no_mangle]
 pub extern "C" fn malloc(size: usize) -> *mut c_void {
+    // The commonest malloc (ipc-fast-2): a small block, unchecked, from
+    // this thread's cache - nothing called, so no register saved, where
+    // `allocate`'s calls (a refill, a signal delivered after, the heap
+    // for a big one) had it save four on every malloc. Anything else -
+    // TAAJ_MALLOC_CHECK, a big block, a thread with no record, an empty
+    // cache - `allocate`, as before, a jump.
+    if !checking() && size <= ALIGNMENT_MAX {
+        let thread = crate::threads::current_or_null();
+        if !thread.is_null() {
+            if let Some(class) = class(size + ALIGNMENT, ALIGNMENT) {
+                handlers_wait(thread);
+                let cache = crate::threads::malloc_cache_of(thread);
+                // SAFETY: this thread's own cache, as in take_small.
+                let block = unsafe { (*cache).pop(class) };
+                if !block.is_null() {
+                    // SAFETY: a block of the class, of `size + ALIGNMENT`
+                    // bytes or more, aligned to ALIGNMENT, as `finish`
+                    // writes it (unguarded, not zeroed).
+                    let start = unsafe {
+                        let start = block.add(ALIGNMENT);
+                        write_header(start, size, ALIGNMENT, false);
+                        start
+                    };
+                    if crate::threads::signals_go_noting_on(thread) == Some(true) {
+                        return deliver_then(start.cast());
+                    }
+                    return start.cast();
+                }
+                // Empty: a batch from the pieces, out of line.
+                // SAFETY: this thread's own cache, signals held off.
+                return unsafe { refill_and_take(thread, cache, class, size) };
+            }
+        }
+    }
+    allocate_out_of_line(size)
+}
+
+/// malloc's way when its quick one does not do (above), out of line so
+/// that malloc's own stays free of calls.
+#[inline(never)]
+fn allocate_out_of_line(size: usize) -> *mut c_void {
     allocate(size, ALIGNMENT, false)
+}
+
+/// malloc's quick way with its class empty in the cache: a batch from
+/// the pieces (take_small's refill), the block's header written, the
+/// signals held off let go - null, with errno, if there is no memory.
+///
+/// # Safety
+/// `cache` is the running `thread`'s own, signals held off
+/// (`handlers_wait`).
+#[cold]
+#[inline(never)]
+unsafe fn refill_and_take(thread: *mut crate::threads::Thread, cache: *mut Cache, class: usize, size: usize) -> *mut c_void {
+    // SAFETY: the caller's promise.
+    let block = unsafe { refill(cache, class) };
+    handlers_go(thread);
+    finish(block, size, size + ALIGNMENT, ALIGNMENT, false, false)
+}
+
+/// The signals that came while malloc's quick way held them off
+/// delivered (`handlers_go`), then its block.
+#[cold]
+#[inline(never)]
+fn deliver_then(block: *mut c_void) -> *mut c_void {
+    crate::threads::run_waiting();
+    block
 }
 
 /// `aligned_alloc(alignment, size)`: as malloc, on a multiple of
@@ -673,9 +858,84 @@ pub unsafe extern "C" fn free(pointer: *mut c_void) {
     if pointer.is_null() {
         return;
     }
+    // The commonest free (ipc-fast-2), as malloc's quick way: a small
+    // unguarded block of malloc's own alignment back to this thread's
+    // cache, nothing called. Its header as `header` and `release` read
+    // it: a word of ALIGNMENT is no freed block's (FREED) and no guarded
+    // one's; the size as `header` bounds it. Anything else - and a full
+    // cache - the usual way.
+    // SAFETY: by the caller's promise a block of malloc's: its header's
+    // two words before it, as `header` reads them.
+    let (size, word) = unsafe {
+        let at = pointer.cast::<u8>().sub(HEADER).cast::<usize>();
+        (at.read(), at.add(1).read())
+    };
+    if word == ALIGNMENT && size <= ALIGNMENT_MAX {
+        let thread = crate::threads::current_or_null();
+        if !thread.is_null() {
+            if let Some(class) = class(size + ALIGNMENT, ALIGNMENT) {
+                handlers_wait(thread);
+                let cache = crate::threads::malloc_cache_of(thread);
+                // SAFETY: as `release` and give_small: freed marked, and
+                // the block - ALIGNMENT bytes back - to this thread's
+                // own cache, if it has room.
+                let given = unsafe {
+                    let start = pointer.cast::<u8>();
+                    start.sub(HEADER / 2).cast::<usize>().write(pieces::FREED);
+                    (*cache).push(class, start.sub(ALIGNMENT))
+                };
+                if given {
+                    if crate::threads::signals_go_noting_on(thread) == Some(true) {
+                        deliver_waiting();
+                    }
+                    return;
+                }
+                // Full: the usual way's drain, out of line.
+                // SAFETY: the block marked freed, of `class`, on no list.
+                unsafe { drain_and_give(thread, cache, class, pointer.cast::<u8>().sub(ALIGNMENT)) };
+                return;
+            }
+        }
+    }
     // SAFETY: by the caller's promise a block of malloc's: header() reads
     // and checks its header, and release gives it back.
+    unsafe { free_out_of_line(pointer) };
+}
+
+/// free's way when its quick one does not do (above), out of line so
+/// that free's own stays free of calls.
+///
+/// # Safety
+/// As free's.
+#[inline(never)]
+unsafe fn free_out_of_line(pointer: *mut c_void) {
+    // SAFETY: the caller's promise.
     unsafe { release(pointer, header(pointer)) };
+}
+
+/// The signals that came while free's quick way held them off,
+/// delivered.
+#[cold]
+#[inline(never)]
+fn deliver_waiting() {
+    crate::threads::run_waiting();
+}
+
+/// free's quick way with a full cache: half of it back to the pieces,
+/// the block in, and the signals held off let go - as give_small.
+///
+/// # Safety
+/// `cache` is the running `thread`'s own, signals held off
+/// (`handlers_wait`); `block` a block of `class` not in use, on no list.
+#[cold]
+#[inline(never)]
+unsafe fn drain_and_give(thread: *mut crate::threads::Thread, cache: *mut Cache, class: usize, block: *mut u8) {
+    // SAFETY: the caller's promise.
+    unsafe {
+        drain(cache, class);
+        (*cache).push(class, block);
+    }
+    handlers_go(thread);
 }
 
 /// `calloc(count, size)`: room for `count` things of `size` bytes each,
@@ -786,4 +1046,87 @@ pub unsafe extern "C" fn strdup(s: *const c_char) -> *mut c_char {
         unsafe { ptr::copy_nonoverlapping(s, copy, length + 1) };
     }
     copy
+}
+
+/// `__taaj_test_foreign_malloc(rounds)`, for clib's checks only
+/// (mem-fast-2): two threads that are not the C library's (the taaj
+/// crate's, as spawn.rs's `forwarded`: no record, `current_or_null`
+/// null) and the calling thread each malloc and free `rounds` times at
+/// once, each block filled with its own thread's mark and checked
+/// before it is freed. 0 if every block held only its mark; the number
+/// that did not, else. A block handed to two threads at once shows here,
+/// or as free's "freed twice".
+#[no_mangle]
+pub extern "C" fn __taaj_test_foreign_malloc(rounds: core::ffi::c_int) -> core::ffi::c_int {
+    let rounds = rounds.max(0) as u32;
+    let mut threads = [None, None];
+    for (seed, slot) in threads.iter_mut().enumerate() {
+        *slot = taaj::thread::spawn_with(64 * 1024, move || { foreign_hammer(seed as u32 + 1, rounds); }).ok();
+    }
+    let mut wrong = foreign_hammer(0, rounds);
+    for thread in threads {
+        match thread {
+            Some(thread) => thread.join(),
+            None => wrong += 1_000_000,
+        }
+    }
+    wrong += FOREIGN_WRONG.swap(0, Ordering::Relaxed);
+    wrong.min(i32::MAX as u32) as core::ffi::c_int
+}
+
+/// What `foreign_hammer`'s threads found wrong.
+static FOREIGN_WRONG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// One thread's part of `__taaj_test_foreign_malloc`: what it found
+/// wrong (the taaj threads add theirs to FOREIGN_WRONG too).
+fn foreign_hammer(seed: u32, rounds: u32) -> u32 {
+    const HELD: usize = 32;
+    let mut held = [(ptr::null_mut::<u8>(), 0usize); HELD];
+    let mut state = (0x9e37_79b9u32 ^ seed.wrapping_mul(0x85eb_ca6b)) | 1;
+    let mut wrong = 0;
+    // A mark no other thread uses (seed 0..2, slot 0..31): seed in bits
+    // 5-6, the slot below (second review: seed * 61 + slot met another
+    // thread's marks).
+    let mark = |slot: usize| 0x80 | ((seed as u8 & 3) << 5) | slot as u8;
+    let look = |block: *mut u8, size: usize, slot: usize| {
+        // SAFETY: `size` bytes this thread was given and has not freed.
+        let bytes = unsafe { core::slice::from_raw_parts(block, size) };
+        bytes.iter().filter(|&&b| b != mark(slot)).count() as u32
+    };
+    for _ in 0..rounds {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let slot = state as usize % HELD;
+        let (block, size) = held[slot];
+        if block.is_null() {
+            let size = 1 + (state >> 8) as usize % 200;
+            let block = malloc(size).cast::<u8>();
+            if block.is_null() {
+                wrong += 1;
+                continue;
+            }
+            // SAFETY: `size` bytes just given.
+            unsafe { ptr::write_bytes(block, mark(slot), size) };
+            held[slot] = (block, size);
+        } else {
+            wrong += look(block, size, slot);
+            // SAFETY: malloc's, not freed.
+            unsafe { free(block.cast()) };
+            held[slot] = (ptr::null_mut(), 0);
+        }
+    }
+    for (slot, &(block, size)) in held.iter().enumerate() {
+        if !block.is_null() {
+            wrong += look(block, size, slot);
+            // SAFETY: malloc's, not freed.
+            unsafe { free(block.cast()) };
+        }
+    }
+    if seed != 0 {
+        FOREIGN_WRONG.fetch_add(wrong, Ordering::Relaxed);
+        0
+    } else {
+        wrong
+    }
 }

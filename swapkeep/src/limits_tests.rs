@@ -269,3 +269,26 @@ fn pages_kept_stop_at_the_cap_and_reading_starts_again_at_half() {
     // A max too small to halve is raised.
     assert_eq!(Kept::new(0).max(), 2);
 }
+
+/// swap-margin-1: after a write takes some of the pages kept, reading
+/// starts again under the cap, quietly - the kernel must see pages taken
+/// between a slow file service's writes - and only half said again.
+#[test]
+fn reading_starts_again_under_the_cap_after_a_write_said_only_at_half() {
+    let mut k = Kept::new(8);
+    assert_eq!(k.reads(8), (false, true), "the first stop said");
+    assert!(!k.room(8), "nothing taken: still stopped");
+    assert!(k.stopped());
+    assert!(k.room(7), "one taken: read again");
+    assert!(!k.stopped());
+    assert!(!k.room(7), "not stopped: nothing to start");
+    assert_eq!(k.reads(7), (true, false));
+    assert_eq!(k.reads(8), (false, false), "the stop after a quiet start not said");
+    assert!(k.room(6));
+    assert!(k.resumes(4), "half: said, the episode over");
+    assert!(!k.resumes(4), "and said once");
+    assert_eq!(k.reads(8), (false, true), "a new stop said again");
+    // At half while stopped, as before.
+    assert!(k.resumes(3));
+    assert!(!k.stopped());
+}

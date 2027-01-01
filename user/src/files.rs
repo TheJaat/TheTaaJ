@@ -58,7 +58,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 pub use fileserver::path;
 pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, MAP_PAGED, MAP_SHARE, MAP_SHARE_WRITE, NAME_MAX, PAGED_MAX, PATH_ROOM, SPACE_READ_ONLY};
@@ -247,12 +247,30 @@ pub struct Files {
     /// another channel later; at most MAPS_REFUSED_MAX are kept. Each
     /// `Files` has its own, as `windows`.
     maps_refused: Mutex<Vec<(Handle, u64)>>,
+    /// The channels whose service is from before REMOVE_KIND - it
+    /// refused one (fs-small-1) - and until when (`monotonic_ns`) that is
+    /// believed: unlink and rmdir there look and then remove, as before,
+    /// without a refused round trip first. For KIND_REFUSED_FOR only, as
+    /// the service may be started again from a newer build; at most
+    /// KIND_REFUSED_MAX. A handle closed and given to another channel
+    /// later only costs that channel the slower way. Only tried, never
+    /// waited for: unlink is called from signal handlers, and a handler
+    /// that found it held by the thread it stopped would wait forever
+    /// (a held one: not known, asked as REMOVE_KIND; not kept). Shared by
+    /// the `Files` moved from this one, as `root` is (libc's *at calls
+    /// make one each call, `beside`).
+    kind_refused: Arc<Mutex<Vec<(Handle, u64)>>>,
 }
 
 /// How long a refused MAP is remembered for its channel (`Files::map`).
 const MAPS_REFUSED_FOR: u64 = 10_000_000_000;
 /// The most channels remembered at once: the oldest goes first.
 const MAPS_REFUSED_MAX: usize = 8;
+/// How long a REMOVE_KIND refused is remembered for its channel
+/// (`Files::remove_kind`).
+const KIND_REFUSED_FOR: u64 = 10_000_000_000;
+/// How many channels `kind_refused` keeps: the oldest goes first.
+const KIND_REFUSED_MAX: usize = 8;
 
 /// Path requests made the old way on `requests` before a private root
 /// is opened (j115-13): a `Files` made for one or two requests - libc's
@@ -285,6 +303,9 @@ struct PrivateRoot {
     file: UnsafeCell<Option<File>>,
     /// Answers kept to STATs asked on it (j115-rest-1).
     kept: Kept,
+    /// Its service refused open::FIRST (one from before fs-meta-1):
+    /// files are opened on it without the flag from then on.
+    no_first: AtomicBool,
 }
 
 // SAFETY: `file` is written by one thread only, before `state` says
@@ -294,7 +315,7 @@ unsafe impl Sync for PrivateRoot {}
 
 impl PrivateRoot {
     fn new() -> Arc<PrivateRoot> {
-        Arc::new(PrivateRoot { state: AtomicU8::new(ROOT_NOT_YET), asked: AtomicU32::new(0), file: UnsafeCell::new(None), kept: Kept::new() })
+        Arc::new(PrivateRoot { state: AtomicU8::new(ROOT_NOT_YET), asked: AtomicU32::new(0), file: UnsafeCell::new(None), kept: Kept::new(), no_first: AtomicBool::new(false) })
     }
 
     /// The private root, if it is open - opened now if its time has
@@ -360,10 +381,12 @@ impl PrivateRoot {
 /// NotFound - each tagged with the table's count read before it was
 /// asked (`Table::seq`), and from an OPEN's answer, which is the file's
 /// STAT, as `fileserver::changes` says. Never kept: any other answer
-/// (Link among them), anything asked on another channel. At most
-/// `fileserver::changes::ANSWERS`, one a slot by the path's hash; a new
-/// one takes its slot's place (`fileserver::changes::Answers`, tested
-/// there with the OPEN's tag, `open_tag`).
+/// (Link among them), anything asked on another channel. And from a
+/// file's WRITE, whose answer is its STAT after it (fs-meta-1,
+/// `Opened::write`). At most `fileserver::changes::ANSWERS`, in sets by
+/// the path's hash; a new one takes the place of the set's oldest
+/// (`fileserver::changes::Answers`, tested there with the OPEN's tag,
+/// `open_tag`, and the WRITE's, `write_tag`).
 ///
 /// The table is mapped once, read-only (the service's 512 KiB), and
 /// unmapped with the private root (the last clone of the `Files`).
@@ -534,6 +557,7 @@ fn private_root_takes(op: u8, number: u64) -> bool {
         | protocol::WRITE
         | protocol::TRUNCATE
         | protocol::REMOVE
+        | protocol::REMOVE_KIND
         | protocol::STAT
         | protocol::MKDIR
         | protocol::RENAME
@@ -632,6 +656,7 @@ impl Files {
             root: PrivateRoot::new(),
             socket_twin: Arc::new(SocketTwin { slot: Mutex::new(None), plain: AtomicBool::new(false) }),
             maps_refused: Mutex::new(Vec::new()),
+            kind_refused: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -690,7 +715,7 @@ impl Files {
     /// `directory` (a name, resolved from where names are taken now):
     /// chdir.
     pub fn moved_to(&self, directory: &str) -> Files {
-        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, confined: self.confined, root: Arc::clone(&self.root), socket_twin: Arc::clone(&self.socket_twin), ..Files::new(self.requests) }
+        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, confined: self.confined, root: Arc::clone(&self.root), socket_twin: Arc::clone(&self.socket_twin), kind_refused: Arc::clone(&self.kind_refused), ..Files::new(self.requests) }
     }
 
     /// The same, with `directory` - an open directory - seen at `at`
@@ -1091,14 +1116,13 @@ impl Files {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
             let (channel, sent, _) = self.route_for(op, number, &name);
-            let request = Request { op, name: &sent, number, data };
             let mut reply = MessageBuffer::zeroed();
             // A named socket's request on `requests`: on this program's
             // own twin, or not at all (`socket_exchange`).
             let socket = matches!(op, protocol::SOCK_BIND | protocol::SOCK_CONNECT) && channel.line.is_none() && channel.channel == self.requests;
             let mut opened = None;
             let (ours, done) = if socket {
-                self.socket_exchange(request, make, &mut reply)?
+                self.socket_exchange(Request { op, name: &sent, number, data }, make, &mut reply)?
             } else {
                 let (ours, theirs) = make().map_err(FileError::Unreachable)?;
                 // An OPEN on the private root: its answer is the file's
@@ -1108,8 +1132,39 @@ impl Files {
                 // service marked that open's change alone, ahead
                 // (`Store::mark_ahead`), so nothing else came between.
                 let kept = (op == protocol::OPEN && number & (open::TWIN | open::VIEW) == 0).then(|| self.kept_on(&channel)).flatten();
+                // An open only to read, on the private root: its answer
+                // asked to carry a small file whole (fs-meta-1,
+                // open::FIRST), for its reads to need no message.
+                let first = kept.is_some()
+                    && number & (open::WRITE | open::CREATE | open::TRUNCATE | open::DIRECTORY) == 0
+                    && !self.root.no_first.load(Ordering::Relaxed);
                 let before = kept.map(|table| table.seq());
-                let done = exchange(channel, self.patience, request, &[theirs], &mut reply);
+                let asked = if first { number | open::FIRST } else { number };
+                let mut done = exchange(channel, self.patience, Request { op, name: &sent, number: asked, data }, &[theirs], &mut reply);
+                // A service from before refuses the flag (BadRequest,
+                // having done nothing, `theirs` closed with the request):
+                // asked again without it, on a new channel, and never
+                // again of it.
+                let mut ours = ours;
+                if first && matches!(done, Err(FileError::Refused(Status::BadRequest))) {
+                    let _ = crate::close(ours);
+                    let (again, theirs) = make().map_err(FileError::Unreachable)?;
+                    ours = again;
+                    done = exchange(channel, self.patience, Request { op, name: &sent, number, data }, &[theirs], &mut reply);
+                    // Any other answer (NotFound too) says it was the flag.
+                    if !matches!(done, Err(FileError::Refused(Status::BadRequest)) | Err(FileError::Unreachable(_))) {
+                        self.root.no_first.store(true, Ordering::Relaxed);
+                    }
+                }
+                // The STAT alone is the open's answer; what came after it
+                // is the file's bytes.
+                let mut carried = 0..0;
+                if let Ok(n) = done.as_mut() {
+                    if first && *n > protocol::STAT_SIZE {
+                        carried = 1 + protocol::STAT_SIZE..*n + 1;
+                        *n = protocol::STAT_SIZE;
+                    }
+                }
                 if let (Some(table), Some(before), Ok(_)) = (kept, before, &done) {
                     let changes = number & (open::CREATE | open::TRUNCATE) != 0;
                     if let Some(tag) = fileserver::changes::open_tag(before, table.seq(), changes) {
@@ -1117,7 +1172,7 @@ impl Files {
                             self.root.kept.keep(&sent, stat, tag, &done, &reply);
                         }
                         if let Ok(n) = done {
-                            opened = Opened::of(&self.root, table, &sent, tag, &reply[1..=n]);
+                            opened = Opened::of(&self.root, table, &sent, tag, &reply[1..=n], &reply[carried.clone()]);
                         }
                     }
                 }
@@ -1411,6 +1466,24 @@ impl Files {
         Ok(n)
     }
 
+    /// `read_from`, more than a message in one exchange (swap-readahead-1):
+    /// up to `out.len()` bytes of the file from `offset`, at most
+    /// protocol::READ_INTO_MAX, read with one READ_INTO_AT into `window`
+    /// and copied to `out`. Returns how many: fewer where the file ends.
+    /// A service that does not know READ_INTO_AT refuses it (BadRequest,
+    /// NotSupported): the caller reads with `read_from` instead.
+    pub fn read_from_with(&self, name: &str, offset: u64, out: &mut [u8], window: &mut ReadWindow) -> Result<usize, FileError> {
+        let length = out.len().min(protocol::READ_INTO_MAX);
+        window.ensure(length)?;
+        let (channel, sent, _) = self.route_for(protocol::READ_INTO_AT, offset, name);
+        let got = read_into_at(channel, self.patience, &sent, offset, window.memory, length)?;
+        // SAFETY: the window is at least `length` bytes, mapped to read;
+        // the service wrote its `got` bytes (at most `length`) and let
+        // the object go before it answered.
+        out[..got].copy_from_slice(unsafe { core::slice::from_raw_parts(window.base, got) });
+        Ok(got)
+    }
+
     /// Replaces the file's contents with `data`, creating it if needed.
     ///
     /// Data that fits one message goes in one request, WRITE_WHOLE
@@ -1488,6 +1561,15 @@ impl Files {
     pub fn sync(&self, path: &str) -> Result<(), FileError> {
         let mut reply = MessageBuffer::zeroed();
         self.call(protocol::STAT, path, protocol::STAT_SYNC, &[], &mut reply).map(|_| ())
+    }
+
+    /// `sync`, a symbolic link the path ends in followed (fs-bulk-1): the
+    /// service that serves what it names is the one asked - rm's sync of
+    /// the directory it removed in, reached through a link to another
+    /// service's.
+    pub fn sync_following(&self, path: &str) -> Result<(), FileError> {
+        let mut reply = MessageBuffer::zeroed();
+        self.call(protocol::STAT, path, protocol::STAT_SYNC | protocol::STAT_FOLLOW, &[], &mut reply).map(|_| ())
     }
 
     /// As `stat`, but a symbolic link the path ends in is said as itself
@@ -2102,12 +2184,82 @@ impl Files {
     /// Removes the file, or empty directory, `name`. Not a mount
     /// (MountPoint): unmount it first.
     pub fn remove(&self, name: &str) -> Result<(), FileError> {
+        self.remove_with(name, protocol::REMOVE_COMMIT)
+    }
+
+    /// `remove`, held as a write is where the file service can make it
+    /// again after its own crash (fs-meta-1): answered before its commit,
+    /// on the disk within 50 ms or at the next fsync or other change -
+    /// POSIX's unlink, which promises no more until the directory's
+    /// fsync. libc's unlink and rmdir; `remove` (on the disk before its
+    /// answer) for a program that orders other steps after it.
+    pub fn remove_held(&self, name: &str) -> Result<(), FileError> {
+        self.remove_with(name, 0)
+    }
+
+    /// `remove_held`, only if `name` itself is not a directory (a
+    /// symbolic link is removed as itself): IsDirectory if it is, and
+    /// nothing removed - checked by the service in the same request
+    /// (fs-small-1, protocol::REMOVE_KIND with REMOVE_FILE); by a look
+    /// first on a service from before it. libc's unlink.
+    pub fn remove_file_held(&self, name: &str) -> Result<(), FileError> {
+        self.remove_kind(name, protocol::REMOVE_FILE)
+    }
+
+    /// `remove_held`, only if `name` is a directory: NotDirectory if not
+    /// (protocol::REMOVE_KIND with REMOVE_DIRECTORY). libc's rmdir.
+    pub fn remove_directory_held(&self, name: &str) -> Result<(), FileError> {
+        self.remove_kind(name, protocol::REMOVE_DIRECTORY)
+    }
+
+    /// REMOVE_KIND with `kind`, or - on a service from before it, which
+    /// refuses it - an lstat and a plain REMOVE (`fileserver::remove_kinded`).
+    /// Which service: the channel the name's way starts on.
+    fn remove_kind(&self, name: &str, kind: u64) -> Result<(), FileError> {
+        let (way, _, mount) = self.route(name);
+        if mount {
+            return Err(FileError::Refused(Status::MountPoint));
+        }
+        let channel = way.channel;
+        let now = crate::monotonic_ns();
+        let before = self.kind_refused.try_lock().is_some_and(|mut refused| {
+            refused.retain(|&(_, until)| until > now);
+            refused.iter().any(|&(refusing, _)| refusing == channel)
+        });
+        let (answered, from_before) = fileserver::remove_kinded(
+            kind,
+            before,
+            || {
+                let mut reply = MessageBuffer::zeroed();
+                self.call(protocol::REMOVE_KIND, name, kind, &[], &mut reply).map(|_| ())
+            },
+            || self.lstat(name).map(|(found, _)| found),
+            || self.remove_with(name, 0),
+            |error| match error {
+                FileError::Refused(status) => Some(*status),
+                _ => None,
+            },
+            FileError::Refused,
+        );
+        if from_before && !before {
+            if let Some(mut refused) = self.kind_refused.try_lock() {
+                refused.retain(|&(refusing, _)| refusing != channel);
+                if refused.len() >= KIND_REFUSED_MAX {
+                    refused.remove(0);
+                }
+                refused.push((channel, now.saturating_add(KIND_REFUSED_FOR)));
+            }
+        }
+        answered
+    }
+
+    fn remove_with(&self, name: &str, number: u64) -> Result<(), FileError> {
         let (_, _, mount) = self.route(name);
         if mount {
             return Err(FileError::Refused(Status::MountPoint));
         }
         let mut reply = MessageBuffer::zeroed();
-        self.call(protocol::REMOVE, name, 0, &[], &mut reply).map(|_| ())
+        self.call(protocol::REMOVE, name, number, &[], &mut reply).map(|_| ())
     }
 
     /// Removes the file `name` and wipes its bytes (k184-wipe-1, `rm
@@ -2242,6 +2394,13 @@ impl ReadWindow {
         self.size
     }
 
+    /// At least `length` bytes (at most READ_INTO_MAX), made and mapped
+    /// now: a caller that must not make memory later (swapd, at its
+    /// start) makes it first.
+    pub fn reserve(&mut self, length: usize) -> Result<(), FileError> {
+        self.ensure(length.min(protocol::READ_INTO_MAX))
+    }
+
     /// At least `length` bytes (at most READ_INTO_MAX), mapped to read.
     fn ensure(&mut self, length: usize) -> Result<(), FileError> {
         if self.size >= length {
@@ -2293,30 +2452,71 @@ impl Drop for ReadWindow {
 /// bytes. Only for a file with one name, opened on the private root:
 /// a change through another name marks that name only.
 struct Opened {
-    /// Holds the table mapped for as long as this is kept.
-    _root: Arc<PrivateRoot>,
+    /// Holds the table mapped for as long as this is kept; its answers
+    /// take what this file's writes are answered (`write`).
+    root: Arc<PrivateRoot>,
     table: fileserver::changes::Table,
     path: String,
     tag: u64,
     size: u64,
+    /// The tag of the last answer this file's writes kept (fs-meta-1),
+    /// `tag` before the first: the path named this file then.
+    written: AtomicU64,
+    /// The whole file, as its OPEN's answer carried it (fs-meta-1,
+    /// `open::FIRST`): reads answered from it while `still`.
+    first: Option<Vec<u8>>,
 }
 
 impl Opened {
     /// From an OPEN's answer (`payload`, a STAT's), kept at `tag` for
     /// `path`: a plain file with one name, or nothing.
-    fn of(root: &Arc<PrivateRoot>, table: fileserver::changes::Table, path: &str, tag: u64, payload: &[u8]) -> Option<Box<Opened>> {
+    /// `first`: the bytes the answer carried after the STAT (`open::FIRST`),
+    /// kept only if they are the whole file.
+    fn of(root: &Arc<PrivateRoot>, table: fileserver::changes::Table, path: &str, tag: u64, payload: &[u8], first: &[u8]) -> Option<Box<Opened>> {
         let (kind, size) = protocol::stat(payload)?;
         // Without its metadata the answer says nothing of its names
         // (`meta` would say one): not kept, as `Answers::keep` keeps none.
         if payload.len() < protocol::STAT_SIZE_META || !fileserver::changes::shares_reads(kind, protocol::meta(payload).links) {
             return None;
         }
-        Some(Box::new(Opened { _root: Arc::clone(root), table, path: String::from(path), tag, size }))
+        let first = (!first.is_empty() && first.len() as u64 == size).then(|| first.to_vec());
+        Some(Box::new(Opened { root: Arc::clone(root), table, path: String::from(path), tag, size, written: AtomicU64::new(tag), first }))
     }
 
     /// Nothing about the file changed since its OPEN was answered.
     fn still(&self) -> bool {
         self.table.valid(&self.path, self.tag)
+    }
+
+    /// One WRITE (of at most `write_max("")` bytes) on `way`, its answer -
+    /// from a service from fs-meta-1 on, the file's STAT after it - kept
+    /// as the answer to a STAT of the path (as `Files::stat` asks, with
+    /// either number), tagged with the table's count after it
+    /// (`changes::write_tag`). Only if the path named this file until
+    /// then - unmarked since this file's last kept answer, read after
+    /// `before`, so a rename or a remove of it is seen - and the count
+    /// moved by the write's own mark alone: then the answer is what a
+    /// STAT asked after it would be.
+    fn write(&self, way: Way, patience: u64, offset: u64, data: &[u8]) -> Result<u64, FileError> {
+        let before = self.table.seq();
+        let named = self.table.valid(&self.path, self.written.load(Ordering::Acquire));
+        let mut reply = MessageBuffer::zeroed();
+        let done = exchange(way, patience, Request { op: protocol::WRITE, name: "", number: offset, data }, &[], &mut reply);
+        let after = self.table.seq();
+        let size = done.as_ref().ok().and_then(|&n| protocol::number(&reply[1..=n]));
+        if let (true, Some(tag), Some(_)) = (named, fileserver::changes::write_tag(before, after), size) {
+            // A STAT with its metadata, from a service from fs-meta-1 on
+            // (one from before answers the size alone: nothing kept). The
+            // service sends one only when its size is the written size.
+            if done.as_ref().is_ok_and(|&n| n >= protocol::STAT_SIZE_META) {
+                for stat in [0, protocol::STAT_FOLLOW] {
+                    self.root.kept.keep(&self.path, stat, tag, &done, &reply);
+                }
+                self.written.fetch_max(tag, Ordering::AcqRel);
+            }
+        }
+        done?;
+        size.ok_or(FileError::Refused(Status::BadRequest))
     }
 }
 
@@ -3105,6 +3305,13 @@ impl File {
         if n == 0 {
             return Some(0);
         }
+        // The whole file came with its OPEN (fs-meta-1): copied from
+        // there, which nothing changed since (`still` above).
+        if let Some(first) = &opened.first {
+            let start = offset as usize;
+            out[..n].copy_from_slice(&first[start..start + n]);
+            return Some(n);
+        }
         if share.object == 0 {
             share.reads = share.reads.saturating_add(1);
             if !fileserver::changes::maps_at(share.reads) {
@@ -3239,14 +3446,20 @@ impl File {
     /// Writes `data` from `offset` on, over what is there and past its
     /// end. Returns the file's size afterwards.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<u64, FileError> {
-        write_at(self.way(), self.patience, "", offset, data)
+        match self.opened.as_deref() {
+            Some(opened) if data.len() <= protocol::write_max("") => opened.write(self.way(), self.patience, offset, data),
+            _ => write_at(self.way(), self.patience, "", offset, data),
+        }
     }
 
     /// Adds `data` at the end - where the end is when the service
     /// writes, so two writers appending cannot write over each other.
     /// Returns the file's size afterwards.
     pub fn append(&self, data: &[u8]) -> Result<u64, FileError> {
-        write_at(self.way(), self.patience, "", protocol::APPEND, data)
+        match self.opened.as_deref() {
+            Some(opened) if data.len() <= protocol::write_max("") => opened.write(self.way(), self.patience, protocol::APPEND, data),
+            _ => write_at(self.way(), self.patience, "", protocol::APPEND, data),
+        }
     }
 
     /// Sets the size; growing fills with zeros.

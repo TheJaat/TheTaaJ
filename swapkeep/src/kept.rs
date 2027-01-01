@@ -48,11 +48,13 @@ pub fn max_pages(page_size: u64, batch: usize) -> usize {
 pub struct Kept {
     max: usize,
     stopped: bool,
+    /// Started again by `room`, not at half: the next stop is not said.
+    quiet: bool,
 }
 
 impl Kept {
     pub fn new(max: usize) -> Kept {
-        Kept { max: max.max(2), stopped: false }
+        Kept { max: max.max(2), stopped: false, quiet: false }
     }
 
     pub fn max(&self) -> usize {
@@ -73,7 +75,7 @@ impl Kept {
         }
         if pending >= self.max {
             self.stopped = true;
-            return (false, true);
+            return (false, !self.quiet);
         }
         (true, false)
     }
@@ -82,8 +84,28 @@ impl Kept {
     /// left: true if reading starts again now - the channels set aside
     /// are watched again, and that is said.
     pub fn resumes(&mut self, pending: usize) -> bool {
-        if self.stopped && pending <= self.max / 2 {
+        if pending <= self.max / 2 {
+            // Down to half: what follows is said again.
+            let said = self.stopped || self.quiet;
             self.stopped = false;
+            self.quiet = false;
+            return said;
+        }
+        false
+    }
+
+    /// After a write took some of the pages kept (swap-margin-1; swapd
+    /// calls it only then - a give-back or a drop waits for half), with
+    /// `pending` left: true if reading starts again now, under the cap -
+    /// not said, nor the stop that follows, until half are gone. A file
+    /// service slow to write after its restart works through them a few
+    /// writes at a time, and between those the kernel must see pages
+    /// taken: waiting for half, it saw none for as long as that took,
+    /// past a minute, and called reclaim stalled (HELD_UP_TICKS).
+    pub fn room(&mut self, pending: usize) -> bool {
+        if self.stopped && pending < self.max {
+            self.stopped = false;
+            self.quiet = true;
             return true;
         }
         false

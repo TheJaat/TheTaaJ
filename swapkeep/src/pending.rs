@@ -112,29 +112,63 @@ impl Waiting {
     /// came. At the first write that fails, it and the rest stay
     /// waiting - the file service that refused one run would refuse the
     /// next (swapd-safe-1) - and its error is returned.
-    pub fn write<E>(&mut self, page_size: u64, write: impl FnMut(u64, &[u8]) -> Result<(), E>) -> Result<(), E> {
-        self.write_and_sync(page_size, write, || Ok(()))
+    ///
+    /// Each write is made only if `go_on()` says so, asked before it:
+    /// the rest wait for the next call, and swapd reads its pager
+    /// channels in between, so the kernel sees pages taken while a slow
+    /// file service works through them. Writing all of them first, a run
+    /// at a time, the kernel saw nothing taken for as long as that took -
+    /// past a minute (HELD_UP_TICKS) it called reclaim stalled, and the
+    /// program swapping took every frame down to the reserve
+    /// (swap-margin-1: MaK's L2, a file service slow to write after its
+    /// restart). swapd's `go_on` is time, not a count: a bound on pages
+    /// or writes would hold back a fast disk with scattered pages.
+    pub fn write<E>(&mut self, page_size: u64, go_on: impl FnMut() -> bool, write: impl FnMut(u64, &[u8]) -> Result<(), E>) -> Result<(), E> {
+        self.write_and_sync(page_size, go_on, write, || Ok(()), |_| false)
     }
 
-    /// As `write`, and then, when every run was written, `sync()` before
-    /// the bytes are let go (write-batch-1): the file service answers a
-    /// write before its commit, so a file service killed or crashed in
-    /// between would lose these, the only copies (the kernel freed the
-    /// pages' frames when it sent them). A sync that fails keeps every
-    /// page of the round, to be written again, and its error is returned.
+    /// As `write`, and then, when it wrote any run (all of them, those
+    /// `go_on` let it write, or those before a write that failed),
+    /// `sync()` before their bytes are let go (write-batch-1): the file
+    /// service answers a write before its commit, so a file service
+    /// killed or crashed in between would lose these, the only copies
+    /// (the kernel freed the pages' frames when it sent them). A page
+    /// leaves only after a sync that covers its write succeeded - but
+    /// for a file service that restarts inside a round and whose next
+    /// one answers the later writes and the sync (nothing here can tell
+    /// the two apart: a follow-up, write-batch-1's journal). A sync
+    /// that fails keeps every page of the round, to be written again,
+    /// and its error is returned - or the failed write's, if one failed:
+    /// what the disk said first, which swapd judges the disk by.
+    ///
+    /// A write that failed because the file service may be gone (`gone`
+    /// says so of its error: swapd's FileError::Unreachable, the service
+    /// dead or not answering) is not followed by a sync, and the whole
+    /// round is kept: the writes before it may have died with that
+    /// service, uncommitted, and a sync would reach the next one, which
+    /// never had them, and succeed. Only a refusal from a service that
+    /// answered (busy, the disk full or failing, read-only) is followed
+    /// by the sync of what was written before it.
+    /// (batch2-swap-fix-1: a write that failed after others had been
+    /// written was not followed by a sync, and those others were let go
+    /// unsynced, whatever the failure.)
     /// (Carried here from swapd's `write_pending` when swap-margin-1 moved
-    /// that into this module: stack-batch-1.)
+    /// that into this module: stack-batch-1; and joined with
+    /// swap-margin-1's round 2 `go_on` in stack-batch-2: a round cut
+    /// short by `go_on` syncs what it wrote, and the rest wait.)
     pub fn write_and_sync<E>(
         &mut self,
         page_size: u64,
+        mut go_on: impl FnMut() -> bool,
         mut write: impl FnMut(u64, &[u8]) -> Result<(), E>,
         sync: impl FnOnce() -> Result<(), E>,
+        gone: impl Fn(&E) -> bool,
     ) -> Result<(), E> {
         let most = (self.run.capacity() / self.size).max(1);
         self.pages.sort_unstable_by_key(|page| (page.at, page.from));
         let mut written = 0;
         let mut failed = None;
-        while written < self.pages.len() {
+        while written < self.pages.len() && go_on() {
             let first = written;
             let mut last = first;
             while last + 1 < self.pages.len() && last + 1 - first < most && self.pages[last + 1].at == self.pages[last].at + page_size {
@@ -150,10 +184,12 @@ impl Waiting {
             }
             written = last + 1;
         }
-        if failed.is_none() && written > 0 {
+        if failed.as_ref().is_some_and(&gone) {
+            written = 0;
+        } else if written > 0 {
             if let Err(error) = sync() {
                 written = 0;
-                failed = Some(error);
+                failed = failed.or(Some(error));
             }
         }
         self.keep(|i, _| i >= written);
@@ -215,7 +251,7 @@ mod tests {
             w.push(at * PAGE, &page(n));
         }
         let mut writes = Vec::new();
-        let done: Result<(), ()> = w.write(PAGE, |at, bytes| {
+        let done: Result<(), ()> = w.write(PAGE, || true, |at, bytes| {
             writes.push((at / PAGE, bytes.chunks(SIZE).map(|b| b[0]).collect::<Vec<u8>>()));
             Ok(())
         });
@@ -235,7 +271,7 @@ mod tests {
             w.push(at * PAGE, &page(n));
         }
         let mut calls = 0;
-        let done = w.write(PAGE, |at, _| {
+        let done = w.write(PAGE, || true, |at, _| {
             calls += 1;
             if at == 5 * PAGE {
                 Err("gone")
@@ -260,13 +296,13 @@ mod tests {
         }
         let writes = core::cell::Cell::new(0);
         let mut synced_after = None;
-        let done = w.write_and_sync(PAGE, |_, _| {
+        let done = w.write_and_sync(PAGE, || true, |_, _| {
             writes.set(writes.get() + 1);
             Ok(())
         }, || {
             synced_after = Some(writes.get());
             Err("sync")
-        });
+        }, |_| false);
         assert_eq!(done, Err("sync"));
         assert_eq!(synced_after, Some(3), "the sync after the last write");
         let kept: Vec<(u64, u8)> = (0..w.len()).map(|i| (w.pages[i].at / PAGE, w.bytes(i)[0])).collect();
@@ -274,17 +310,294 @@ mod tests {
         assert_eq!(w.latest(3 * PAGE), Some(&page(3)[..]));
         // Then a round whose sync passes lets them go; a failed write is
         // not followed by a sync; nothing waiting asks for none.
-        assert_eq!(w.write_and_sync(PAGE, |_, _| Ok(()), || Ok::<(), &str>(())), Ok(()));
+        assert_eq!(w.write_and_sync(PAGE, || true, |_, _| Ok(()), || Ok::<(), &str>(()), |_| false), Ok(()));
         assert!(w.is_empty());
         let mut synced = false;
         w.push(PAGE, &page(4));
-        assert_eq!(w.write_and_sync(PAGE, |_, _| Err("gone"), || { synced = true; Ok(()) }), Err("gone"));
-        assert!(!synced, "no sync after a failed write");
+        assert_eq!(w.write_and_sync(PAGE, || true, |_, _| Err("gone"), || { synced = true; Ok(()) }, |_| false), Err("gone"));
+        assert!(!synced, "no sync after a first write that failed: nothing was written");
         assert_eq!(w.len(), 1);
         w.keep(|_, _| false);
-        assert_eq!(w.write_and_sync(PAGE, |_, _| Ok::<(), &str>(()), || { synced = true; Ok(()) }), Ok(()));
+        assert_eq!(w.write_and_sync(PAGE, || true, |_, _| Ok::<(), &str>(()), || { synced = true; Ok(()) }, |_| false), Ok(()));
         assert!(!synced, "no sync when nothing was written");
         same_memory(&w, p, d, r);
+    }
+
+    /// A file service as swapd sees it (batch2-swap-fix-1): a write is
+    /// answered before its commit, a sync commits what was written, and
+    /// a file service that dies loses what it had not committed.
+    #[derive(Default)]
+    struct Service {
+        committed: BTreeMap<u64, u8>,
+        written: BTreeMap<u64, u8>,
+    }
+
+    impl Service {
+        fn write(&mut self, at: u64, bytes: &[u8]) {
+            for (k, b) in bytes.chunks(SIZE).enumerate() {
+                assert!(b.iter().all(|&x| x == b[0]), "a page's bytes mixed");
+                self.written.insert(at + k as u64 * PAGE, b[0]);
+            }
+        }
+
+        fn sync(&mut self) {
+            self.committed.append(&mut self.written);
+        }
+
+        fn dies(&mut self) {
+            self.written.clear();
+        }
+    }
+
+    /// Every place's latest bytes, waiting or committed: what a FILL
+    /// would find after the file service died.
+    fn after_a_death(w: &Waiting, service: &Service, places: &BTreeMap<u64, u8>) {
+        for (&at, &n) in places {
+            assert_eq!(w.latest(at).map(|b| b[0]).or(service.committed.get(&at).copied()), Some(n), "place {at} lost");
+        }
+    }
+
+    #[test]
+    fn a_write_that_fails_after_others_syncs_them_before_they_go() {
+        // Runs of one page: 1 and 2 written, 5 refused, 9 never tried.
+        // The sync passes: 1 and 2 committed and let go; 5 and 9 wait,
+        // and the file service dying then loses nothing.
+        let mut w = Waiting::new(8, SIZE, 1);
+        let (p, d, r) = (w.pages.capacity(), w.data.capacity(), w.run.capacity());
+        let places: BTreeMap<u64, u8> = [(5, 1), (1, 2), (9, 3), (2, 4)].into_iter().map(|(at, n)| (at * PAGE, n)).collect();
+        for (&at, &n) in &places {
+            w.push(at, &page(n));
+        }
+        let service = core::cell::RefCell::new(Service::default());
+        let syncs = core::cell::Cell::new(0);
+        let done = w.write_and_sync(
+            PAGE,
+            || true,
+            |at, bytes| {
+                if at == 5 * PAGE {
+                    return Err("refused");
+                }
+                service.borrow_mut().write(at, bytes);
+                Ok(())
+            },
+            || {
+                assert_eq!(service.borrow().written.len(), 2, "the sync after both writes");
+                syncs.set(syncs.get() + 1);
+                service.borrow_mut().sync();
+                Ok(())
+            },
+            |error| *error == "gone",
+        );
+        assert_eq!(done, Err("refused"), "the write's error, which swapd judges the disk by");
+        assert_eq!(syncs.get(), 1);
+        let left: Vec<u64> = w.pages.iter().map(|page| page.at / PAGE).collect();
+        assert_eq!(left, vec![5, 9], "only what a sync covered let go");
+        let mut service = service.into_inner();
+        service.dies();
+        after_a_death(&w, &service, &places);
+        same_memory(&w, p, d, r);
+    }
+
+    #[test]
+    fn a_write_that_fails_after_others_and_a_sync_that_fails_keep_the_round() {
+        // As above, and the sync fails too (the file service gone): every
+        // page of the round kept, the write's error returned; the file
+        // service dying loses the uncommitted writes and no page.
+        for sync_error in ["sync failed", "gone"] {
+            let mut w = Waiting::new(8, SIZE, 1);
+            let places: BTreeMap<u64, u8> = [(5, 1), (1, 2), (9, 3), (2, 4)].into_iter().map(|(at, n)| (at * PAGE, n)).collect();
+            for (&at, &n) in &places {
+                w.push(at, &page(n));
+            }
+            let service = core::cell::RefCell::new(Service::default());
+            let done = w.write_and_sync(
+                PAGE,
+                || true,
+                |at, bytes| {
+                    if at == 5 * PAGE {
+                        return Err("refused");
+                    }
+                    service.borrow_mut().write(at, bytes);
+                    Ok(())
+                },
+                || Err(sync_error),
+                |error| *error == "gone",
+            );
+            assert_eq!(done, Err("refused"));
+            let kept: Vec<(u64, u8)> = (0..w.len()).map(|i| (w.pages[i].at / PAGE, w.bytes(i)[0])).collect();
+            assert_eq!(kept, vec![(1, 2), (2, 4), (5, 1), (9, 3)], "every page kept, in the order they came");
+            let mut service = service.into_inner();
+            service.dies();
+            assert!(service.committed.is_empty());
+            after_a_death(&w, &service, &places);
+            // The next round, with a file service that works, writes and
+            // commits them all.
+            let mut fresh = Service::default();
+            let fresh_cell = core::cell::RefCell::new(&mut fresh);
+            assert_eq!(w.write_and_sync(PAGE, || true, |at, b| { fresh_cell.borrow_mut().write(at, b); Ok::<(), &str>(()) }, || { fresh_cell.borrow_mut().sync(); Ok(()) }, |_| false), Ok(()));
+            assert!(w.is_empty());
+            fresh.dies();
+            after_a_death(&w, &fresh, &places);
+        }
+    }
+
+    #[test]
+    fn a_write_the_file_service_died_at_keeps_the_round_unsynced() {
+        // 1 and 2 written to a service that then dies, uncommitted; the
+        // write of 5 finds it gone. A sync now would reach the next
+        // service, which never had 1 and 2, and succeed: none is asked,
+        // and every page of the round stays.
+        let mut w = Waiting::new(8, SIZE, 1);
+        let places: BTreeMap<u64, u8> = [(5, 1), (1, 2), (9, 3), (2, 4)].into_iter().map(|(at, n)| (at * PAGE, n)).collect();
+        for (&at, &n) in &places {
+            w.push(at, &page(n));
+        }
+        let service = core::cell::RefCell::new(Service::default());
+        let mut synced = false;
+        let done = w.write_and_sync(
+            PAGE,
+            || true,
+            |at, bytes| {
+                if at == 5 * PAGE {
+                    service.borrow_mut().dies();
+                    return Err("gone");
+                }
+                service.borrow_mut().write(at, bytes);
+                Ok(())
+            },
+            || {
+                synced = true;
+                Ok(())
+            },
+            |error| *error == "gone",
+        );
+        assert_eq!(done, Err("gone"));
+        assert!(!synced, "no sync after the service was gone");
+        assert_eq!(w.len(), 4, "every page of the round kept");
+        after_a_death(&w, &service.into_inner(), &places);
+    }
+
+    /// Random pushes, drops and rounds through `write_and_sync` against
+    /// a file service whose writes and syncs fail now and then and which
+    /// dies now and then, losing what it had not committed: no place's
+    /// latest bytes are ever lost, nor memory taken (batch2-swap-fix-1).
+    #[test]
+    fn against_a_dying_file_service_no_page_is_lost() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..300 {
+            let most = 1 + next(24) as usize;
+            let mut w = Waiting::new(most, SIZE, 1 + next(6) as usize);
+            let (p, d, r) = (w.pages.capacity(), w.data.capacity(), w.run.capacity());
+            let mut service = Service::default();
+            let mut model: BTreeMap<u64, u8> = BTreeMap::new();
+            let mut stamp = 0u8;
+            for _ in 0..200 {
+                match next(5) {
+                    0 | 1 if w.len() < most => {
+                        let at = next(12) * PAGE;
+                        stamp = stamp.wrapping_add(1);
+                        w.push(at, &page(stamp));
+                        model.insert(at, stamp);
+                    }
+                    2 => {
+                        let at = next(12) * PAGE;
+                        w.keep(|_, page| page.at != at);
+                        service.committed.remove(&at);
+                        service.written.remove(&at);
+                        model.remove(&at);
+                    }
+                    3 => service.dies(),
+                    _ => {
+                        // A write refused by a service that answered,
+                        // or one the service died at (`gone`: the
+                        // service's uncommitted writes lost with it).
+                        let fail_at = if next(3) == 0 { 1 + next(4) } else { u64::MAX };
+                        let dies = next(2) == 0;
+                        let sync_fails = next(3) == 0;
+                        let mut runs = next(5) as usize;
+                        let go_on = move || {
+                            runs = runs.wrapping_sub(1);
+                            runs != usize::MAX
+                        };
+                        let cell = core::cell::RefCell::new(&mut service);
+                        let mut n = 0;
+                        let _ = w.write_and_sync(
+                            PAGE,
+                            go_on,
+                            |at, bytes| {
+                                n += 1;
+                                if n == fail_at && dies {
+                                    cell.borrow_mut().dies();
+                                    return Err("gone");
+                                }
+                                if n == fail_at {
+                                    return Err("refused");
+                                }
+                                cell.borrow_mut().write(at, bytes);
+                                Ok(())
+                            },
+                            || {
+                                if sync_fails {
+                                    return Err("sync");
+                                }
+                                cell.borrow_mut().sync();
+                                Ok(())
+                            },
+                            |error| *error == "gone",
+                        );
+                    }
+                }
+                // Whenever the file service dies, nothing is lost.
+                let mut dead = Service { committed: service.committed.clone(), written: BTreeMap::new() };
+                dead.dies();
+                after_a_death(&w, &dead, &model);
+                same_memory(&w, p, d, r);
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_asks_before_each_and_keeps_the_rest() {
+        let mut w = Waiting::new(8, SIZE, 2);
+        for at in [4, 1, 3, 2, 9, 6] {
+            w.push(at * PAGE, &page(at as u8));
+        }
+        let mut writes = Vec::new();
+        let mut asked = 0;
+        let done = w.write(
+            PAGE,
+            || {
+                asked += 1;
+                asked <= 2
+            },
+            |at, b| {
+                writes.push((at / PAGE, b.len() / SIZE));
+                Ok::<(), ()>(())
+            },
+        );
+        assert_eq!(done, Ok(()));
+        assert_eq!(writes, vec![(1, 2), (3, 2)], "two writes, a run of two each");
+        assert_eq!(asked, 3, "asked before each, and once more");
+        let left: Vec<u64> = w.pages.iter().map(|page| page.at / PAGE).collect();
+        assert_eq!(left, vec![9, 6], "the rest kept, in the order they came");
+        assert_eq!(w.latest(9 * PAGE), Some(&page(9)[..]));
+        // Told no at once: nothing written, nothing lost.
+        writes.clear();
+        assert_eq!(w.write(PAGE, || false, |at, b| { writes.push((at / PAGE, b.len() / SIZE)); Ok::<(), ()>(()) }), Ok(()));
+        assert!(writes.is_empty());
+        assert_eq!(w.len(), 2);
+        // A failure is a failure.
+        assert_eq!(w.write(PAGE, || true, |_, _| Err("gone")), Err("gone"));
+        assert_eq!(w.len(), 2);
+        // Nothing waiting: never asked.
+        let mut e = Waiting::new(2, SIZE, 1);
+        assert_eq!(e.write(PAGE, || panic!("asked with nothing to write"), |_, _| Ok::<(), ()>(())), Ok(()));
     }
 
     /// Random pushes, drops and writes that fail now and then, against a
@@ -325,8 +638,13 @@ mod tests {
                     }
                     _ => {
                         let fail = next(3) == 0;
+                        let mut runs = next(4) as usize;
                         let mut n = 0;
-                        let _ = w.write(PAGE, |at, bytes| {
+                        let go_on = move || {
+                            runs = runs.wrapping_sub(1);
+                            runs != usize::MAX
+                        };
+                        let _ = w.write(PAGE, go_on, |at, bytes| {
                             n += 1;
                             if fail && n > 1 {
                                 return Err(());
@@ -345,7 +663,7 @@ mod tests {
                 same_memory(&w, p, d, r);
             }
             while !w.is_empty() {
-                let _ = w.write(PAGE, |at, bytes| {
+                let _ = w.write(PAGE, || true, |at, bytes| {
                     for (k, b) in bytes.chunks(SIZE).enumerate() {
                         file.insert(at + k as u64 * PAGE, b[0]);
                     }

@@ -20,6 +20,11 @@
 #define NET_OP_UDP_BIND6 11
 #define NET_OP_TCP_CONNECT6 12
 #define NET_OP_TCP_LISTEN6 13
+#define NET_OP_TCP_CONNECT_RINGED 24
+#define NET_OP_TCP_CONNECT6_RINGED 25
+#define NET_OP_TCP_LISTEN_RINGED 26
+#define NET_OP_TCP_LISTEN6_RINGED 27
+#define NET_OP_TCP_CONNECTOR 28
 #define NET_OP_INFO6 14
 #define NET_OP_RESTART 15
 #define NET_OP_CRASH 23
@@ -203,6 +208,65 @@ static inline size_t net_tcp_listen6_encode(unsigned char *out, size_t room, uin
     return at;
 }
 
+/* As TcpConnect, with fewer hops (net-fast-4): answered BoundRinged when made - the port here, and the connection's rings, memory of STREAM_RING_MEMORY bytes that the program maps and uses at once, following grown rings (as having answered StreamRingsTaken 2); nothing about them comes on `connection`. Answered Bound with no handle when there was no memory for rings (the stream in messages), or Status. Handles: answer, connection. Its length, or 0 if it does not fit. */
+static inline size_t net_tcp_connect_ringed_encode(unsigned char *out, size_t room, uint32_t to, uint16_t port)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 24))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, to))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, port))
+        return 0;
+    return at;
+}
+
+/* As TcpConnectRinged, to an address of either kind. Handles: answer, connection. Its length, or 0 if it does not fit. */
+static inline size_t net_tcp_connect6_ringed_encode(unsigned char *out, size_t room, uint64_t to_first, uint64_t to_last, uint16_t port)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 25))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, to_first))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, to_last))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, port))
+        return 0;
+    return at;
+}
+
+/* As TcpListen, but on `listener` the program asks with AcceptMany, and each connection comes as ConnectionRinged (or as Connection, in messages, with no memory for rings). Handles: answer, listener. Its length, or 0 if it does not fit. */
+static inline size_t net_tcp_listen_ringed_encode(unsigned char *out, size_t room, uint16_t port)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 26))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, port))
+        return 0;
+    return at;
+}
+
+/* As TcpListenRinged, the connections as ConnectionRinged6 (or Connection6). Handles: answer, listener. Its length, or 0 if it does not fit. */
+static inline size_t net_tcp_listen6_ringed_encode(unsigned char *out, size_t room, uint16_t port)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 27))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, port))
+        return 0;
+    return at;
+}
+
+/* A channel straight to one of the service's shards' threads (net-fast-4): TcpConnectRinged and TcpConnect6Ringed sent there are served by it, answered as on "net". Answered Connector, or Status. A service before it answers BAD_REQUEST. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_tcp_connector_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 28))
+        return 0;
+    return at;
+}
+
 /* IPv6's side of Info: answered Described6. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t net_info6_encode(unsigned char *out, size_t room)
 {
@@ -331,6 +395,26 @@ static inline size_t net_bound_encode(unsigned char *out, size_t room, uint8_t s
     if (!taaj_put_u8(out, room, &at, status))
         return 0;
     if (!taaj_put_u16(out, room, &at, port))
+        return 0;
+    return at;
+}
+
+/* What TcpConnectRinged is answered (net-fast-4): OK, the port here, and the connection's rings. Handles: rings. Its length, or 0 if it does not fit. */
+static inline size_t net_bound_ringed_encode(unsigned char *out, size_t room, uint8_t status, uint16_t port)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, port))
+        return 0;
+    return at;
+}
+
+/* What TcpConnector is answered: OK and the channel to a shard's thread. Handles: connector. Its length, or 0 if it does not fit. */
+static inline size_t net_connector_encode(unsigned char *out, size_t room, uint8_t status)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
         return 0;
     return at;
 }
@@ -602,6 +686,41 @@ static inline size_t net_connection_encode(unsigned char *out, size_t room, uint
 {
     size_t at = 0;
     if (!taaj_put_u32(out, room, &at, address))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, port))
+        return 0;
+    return at;
+}
+
+/* On a ringed listener's channel, from the program (net-fast-4): `count` more connections will be taken (1 to ACCEPT_AHEAD_MAX). `accept` is always 1 (LISTENER_ACCEPT). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_accept_many_encode(unsigned char *out, size_t room, uint8_t accept, uint8_t count)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, accept))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, count))
+        return 0;
+    return at;
+}
+
+/* On a ringed listener's channel, to the program (net-fast-4): as Connection, with the connection's rings. Handles: connection, rings. Its length, or 0 if it does not fit. */
+static inline size_t net_connection_ringed_encode(unsigned char *out, size_t room, uint32_t address, uint16_t port)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, address))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, port))
+        return 0;
+    return at;
+}
+
+/* On a ringed IPv6 listener's channel, to the program: as Connection6, with the connection's rings. Handles: connection, rings. Its length, or 0 if it does not fit. */
+static inline size_t net_connection_ringed6_encode(unsigned char *out, size_t room, uint64_t address_first, uint64_t address_last, uint16_t port)
+{
+    size_t at = 0;
+    if (!taaj_put_u64(out, room, &at, address_first))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, address_last))
         return 0;
     if (!taaj_put_u16(out, room, &at, port))
         return 0;
