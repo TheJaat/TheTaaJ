@@ -42,7 +42,7 @@ HEADER = (
 
 # ---- Rust literals ----------------------------------------------------------
 
-LITERAL = r'"((?:[^"\\]|\\.)*)"'
+LITERAL = r'"((?:[^"\\]|\\[\s\S])*)"'
 MACRO = re.compile(r'\b(tr|trc|trn|trf|trnf|tr_noop)!\s*\(')
 DTR = re.compile(r'\bdtr\s*\(\s*(?:intl::)?SYSTEM\s*,\s*' + LITERAL)
 
@@ -450,10 +450,11 @@ def selftest():
         'const E: &str = intl::tr_noop!("Pointer \\"speed\\"\\n");\n'
         'let f = intl::dtr(intl::SYSTEM, ", button");\n'
         'let g = tr!("Back");\n'
+        'let h = tr!("Long \\\n        line");\n'
     )
     found = {}
     extract_rust(src, "a.rs", found)
-    assert set(found) == {(None, "Back"), (None, "Remove {name}?"), (None, "{n} file"), ("menu", "Open"), (None, 'Pointer "speed"\n'), (None, ", button")}, found
+    assert set(found) == {(None, "Back"), (None, "Remove {name}?"), (None, "{n} file"), ("menu", "Open"), (None, 'Pointer "speed"\n'), (None, ", button"), (None, "Long line")}, found
     assert found[(None, "Back")]["places"] == ["a.rs:1", "a.rs:7"]
     assert found[(None, "{n} file")]["plural"] == "{n} files"
     bad = os.path.join(d, "b.rs")

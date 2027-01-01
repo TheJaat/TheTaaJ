@@ -60,7 +60,8 @@ The design, its independent review (with a security round) and the code review a
    - Proof: the second run's pictures (below).
 7. **German's "no volume" line was cut at the window's edge** (the same run: the pseudo-locale's `[Ñó vólúmé tó sét: there is no sound car` - the reason is English and long, and German's "Keine Lautstärke einstellbar:" 11 characters longer still). Fix: "Keine Lautstärke: {why}", as long as the English. The pseudo-locale's own line stays cut: it is 40% longer on purpose, and the status line is one label of the window's width; wrapping it is left (Not done).
 8. **German too long for Settings' buttons and labels** (the second run's picture of Settings in German: "Zeigergeschwind", "Weitere Belegun", "Einrastende, langsame Tas", "Lautstärke und" cut at their edges - the pixel font is 12 pixels a character). Fixed in de.po with shorter words of the same meaning: Zeigertempo, Mehr Layouts, Tastenhilfen, Lautstärke, Maustempo. The layout itself is not changed.
-9. **Buttons and the panel drew only ASCII**: a translated button showed `?` for ä. Found by reading the drawing code before converting. Fixed by `Button::draw_text` and the pixel face's DejaVu (design section 10).
+9. **A slow /system would have left the display English for good** (the second code review's finding 1): with the menu's patience (0.2 s) a read could time out under load, and nothing read it again. Fixed: `load_checked` says a read failed, and the display tries again (2 s, five times, then every 30 s). The second round's other points (the desktop's icons sorted and found by their shown names, an icon's start spoken translated, line continuations extracted) are in the design's review section.
+10. **Buttons and the panel drew only ASCII**: a translated button showed `?` for ä. Found by reading the drawing code before converting. Fixed by `Button::draw_text` and the pixel face's DejaVu (design section 10).
 
 ## Tests
 

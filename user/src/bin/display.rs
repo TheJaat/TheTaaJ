@@ -1782,6 +1782,7 @@ struct Server {
     languages: Vec<(String, &'static gui::intl::Translations)>,
     language_pending: Option<String>,
     language_retry_at: u64,
+    language_tries: u32,
     /// The desktop's icons (ui-polish-1): which menu entries they are
     /// (`DESK_PROGRAMS` that the menu has), and which is chosen.
     desk_items: Vec<usize>,
@@ -2004,7 +2005,8 @@ fn desk_items(menu: &[gui::apps::Entry], by_name: bool) -> Vec<usize> {
     let mut items: Vec<usize> = DESK_PROGRAMS.iter().filter_map(|program| menu.iter().position(|entry| entry.program == *program)).collect();
     items.extend(menu.iter().enumerate().filter(|(_, entry)| entry.open.is_some()).map(|(n, _)| n));
     if by_name {
-        items.sort_by_key(|&n| menu[n].name.to_ascii_lowercase());
+        // By the names as shown (K307): alphabetical in the language.
+        items.sort_by_key(|&n| menu[n].shown().to_lowercase());
     }
     items
 }
@@ -3591,6 +3593,9 @@ impl Server {
     /// display starts before the packages service) is tried again when
     /// the menu's entries are (`language_pending`).
     fn set_language(&mut self, value: String) {
+        if self.language_pending.as_ref() != Some(&value) {
+            self.language_tries = 0;
+        }
         // The value as intl takes it (checked names, `de_DE:de`): the
         // key of what was read, and all the log says of it - two values
         // asking for the same catalogues are one (the code review's
@@ -3612,7 +3617,7 @@ impl Server {
             let Some(packages) = names.and_then(|names| taaj::services::Services::new(names).lookup("packages").ok()) else {
                 // Said once, tried again a while on (`tick`), as the
                 // menu's entries are.
-                if self.language_pending.as_deref() != Some(value.as_str()) {
+                if self.language_pending.as_deref().map(|v| gui::intl::language::wanted(v).join(":")) != Some(wanted.clone()) {
                     println!("[display] language {wanted}: no /system yet - read when it is");
                 }
                 self.language_pending = Some(value);
@@ -3622,20 +3627,33 @@ impl Server {
             self.language_pending = None;
             // The menu's patience: the display's loop waits for it.
             let files = taaj::files::Files::with_patience(packages, MENU_PATIENCE);
-            let loaded = taaj::intl::load(&files, "display", &value, gui::intl::SYSTEM);
+            let loaded = taaj::intl::load_checked(&files, "display", &value, gui::intl::SYSTEM);
             let _ = taaj::close(packages);
             match loaded {
-                Some(translations) => {
+                Ok(Some(translations)) => {
                     let kept = gui::intl::keep(translations);
                     self.languages.push((wanted, kept));
                     gui::intl::install(kept);
                 }
-                None => gui::intl::uninstall(),
+                Ok(None) => gui::intl::uninstall(),
+                // A catalogue there but not read in the menu's patience
+                // (a loaded machine): English for now, read again a
+                // while on - 2 s, 5 times, then every 30 s - as the
+                // menu's entries are (the second review's finding 1).
+                Err(()) => {
+                    gui::intl::uninstall();
+                    self.language_tries += 1;
+                    let wait = if self.language_tries <= 5 { MENU_FIRST_RETRY } else { MENU_RETRY };
+                    self.language_pending = Some(value);
+                    self.language_retry_at = taaj::ticks() + wait;
+                }
             }
         }
         if gui::intl::language() != before {
             println!("[display] language: {}", gui::intl::language().unwrap_or("English"));
             self.translate_menu();
+            // The desk's icons sorted again by the names shown.
+            self.desk_items = desk_items(&self.menu, self.icons_by_name);
             let screen = self.desktop.screen();
             self.damage.add(screen);
         }
@@ -4737,7 +4755,7 @@ impl Server {
         let Some(&entry) = self.desk_items.get(n) else { return };
         if let Some(name) = self.menu.get(entry).map(|entry| entry.name.clone()) {
             println!("[display] desktop icon: {name} opened");
-            self.say(&format!("{name}, starting"));
+            self.say(&gui::intl::trf!("{item}, starting", item = gui::intl::dtr_quiet(gui::intl::SYSTEM, &name)));
         }
         self.launch(entry as u8);
     }
@@ -9285,6 +9303,7 @@ fn main() -> i64 {
         languages: Vec::new(),
         language_pending: None,
         language_retry_at: 0,
+        language_tries: 0,
         installed: Vec::new(),
         desk_items: Vec::new(),
         desk: look::DeskIcons::new(),

@@ -325,3 +325,11 @@ An independent review of the code (i18n-1's commits and the test) found twelve p
 11. **lang64-test was not in test64, and the fuzzer's seeds were looked for in the wrong place.** Both fixed.
 12. **C programs stay English**: section 8 is not built in this branch (its journal's Not done). The shell's `LANGUAGE` is ready for it.
 
+
+A **second round** of the code review, on those fixes, found:
+
+1. **A /system too slow for the menu's patience left the display English for good** (nothing pending, nothing kept). Fixed: `taaj::intl::load_checked` tells "no catalogue" from "a read failed"; on a failed read the display keeps the value pending and reads again in 2 s, five times, then every 30 s. A catalogue refused stays refused: reading it again cannot help.
+2. **A Rust string with a line continuation was not extracted.** Fixed (the literal's pattern), with a case in `selftest`.
+3. **Opening a desktop icon spoke English.** Fixed (`{item}, starting`).
+4. **The desktop's icons sorted by the English names, and a typed letter found none in the pseudo-locale** (each starts with `[`). Fixed: sorted by the names shown, again when the language changes, and a letter compared with a label's first letter or digit.
+5. A nit (the "no /system yet" line said twice for two values asking the same): fixed.

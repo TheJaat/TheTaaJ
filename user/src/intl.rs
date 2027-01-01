@@ -87,10 +87,18 @@ pub fn start(program: &str, domain: &str) -> Option<&'static str> {
 /// with `files` (the packages service's /system), or None when there is
 /// not one catalogue for them. Each domain's catalogues logged.
 pub fn load(files: &Files, program: &str, value: &str, domain: &str) -> Option<Translations> {
+    load_checked(files, program, value, domain).ok().flatten()
+}
+
+/// `load`, telling apart "no catalogue" (Ok(None): English) and "none
+/// read because a read failed" (Err: a slow /system, worth trying
+/// again - the display does).
+#[allow(clippy::result_unit_err)]
+pub fn load_checked(files: &Files, program: &str, value: &str, domain: &str) -> Result<Option<Translations>, ()> {
     *PROGRAM.lock() = String::from(program);
     let wanted = intl::language::wanted(value);
     if wanted.is_empty() || !intl::language::is_domain(domain) {
-        return None;
+        return Ok(None);
     }
     // The setting's value only as intl took it - checked names - in the
     // log and as the language's name (the code review's finding 6: a
@@ -98,6 +106,7 @@ pub fn load(files: &Files, program: &str, value: &str, domain: &str) -> Option<T
     let value = wanted.join(":");
     let mut domains = Vec::new();
     let mut found = 0;
+    let mut failed = false;
     for name in [domain, intl::SYSTEM] {
         if domains.iter().any(|d: &Domain| d.name == name) {
             continue;
@@ -112,7 +121,10 @@ pub fn load(files: &Files, program: &str, value: &str, domain: &str) -> Option<T
                     catalogues.push(catalogue);
                 }
                 Ok(None) => {}
-                Err(why) => said.push(format!("{language} {name}.mo not read: {why}")),
+                Err((again, why)) => {
+                    failed |= again;
+                    said.push(format!("{language} {name}.mo not read: {why}"));
+                }
             }
         }
         if !said.is_empty() {
@@ -123,15 +135,17 @@ pub fn load(files: &Files, program: &str, value: &str, domain: &str) -> Option<T
     }
     if found == 0 {
         log(&format!("{program}: {value}: no catalogue: English"));
-        return None;
+        return if failed { Err(()) } else { Ok(None) };
     }
-    Some(Translations { language: value, domains, missed: Some(missed) })
+    Ok(Some(Translations { language: value, domains, missed: Some(missed) }))
 }
 
 /// The catalogue at `path` under /system: None if there is none; read
 /// into one buffer of at most FILE_MAX and one more byte (that byte
 /// means too big), parsed, and kept for good only if it is accepted.
-fn read(files: &Files, path: &str) -> Result<Option<Catalogue<'static>>, &'static str> {
+/// Err says why, and whether reading again may help (a file service that
+/// did not answer) - not for a catalogue refused, which stays so.
+fn read(files: &Files, path: &str) -> Result<Option<Catalogue<'static>>, (bool, &'static str)> {
     let mut bytes = Vec::new();
     let got = files.read(path, |piece| {
         let room = (intl::mo::FILE_MAX + 1).saturating_sub(bytes.len());
@@ -140,11 +154,11 @@ fn read(files: &Files, path: &str) -> Result<Option<Catalogue<'static>>, &'stati
     match got {
         Ok(_) => {}
         Err(FileError::Refused(Status::NotFound)) => return Ok(None),
-        Err(why) => return Err(why.describe()),
+        Err(why) => return Err((true, why.describe())),
     }
-    Catalogue::parse(&bytes).map_err(intl::Refusal::describe)?;
+    Catalogue::parse(&bytes).map_err(|refusal| (false, refusal.describe()))?;
     // Accepted: kept for the program's life (a lookup's &'static str
     // points into it), and parsed again from where it is kept.
     let kept: &'static [u8] = bytes.leak();
-    Catalogue::parse(kept).map(Some).map_err(intl::Refusal::describe)
+    Catalogue::parse(kept).map(Some).map_err(|refusal| (false, refusal.describe()))
 }

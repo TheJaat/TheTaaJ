@@ -1625,8 +1625,10 @@ impl DeskIcons {
                 return Keyed::Left;
             }
             Key::Letter(letter) => {
-                let letter = letter.to_ascii_lowercase();
-                (1..=count).map(|step| (at + step) % count).find(|&n| labels.get(n).and_then(|label| label.as_ref().bytes().next()).is_some_and(|first| first.to_ascii_lowercase() == letter))
+                // The label's first letter or digit (K307: a translated
+                // label may start with a bracket, the pseudo-locale's).
+                let letter = char::from(letter.to_ascii_lowercase());
+                (1..=count).map(|step| (at + step) % count).find(|&n| labels.get(n).and_then(|label| label.as_ref().chars().find(|c| c.is_alphanumeric())).is_some_and(|first| first.to_lowercase().eq(core::iter::once(letter))))
             }
         };
         match to {
