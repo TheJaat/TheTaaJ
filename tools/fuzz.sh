@@ -136,6 +136,14 @@ open(sys.argv[1] + "/qemu", "wb").write(page + bytes([0x80, 1, 0, 0, 0, 20]) + b
         # 8, 16 and 24 bits, mono and stereo.
         cp "$ROOT"/flac/testdata/*.flac "$2"/ 2>/dev/null
         ;;
+    vcard)
+        # A card of each version the vcard crate reads (contacts-1): 4.0
+        # with a group and parameters, 3.0 folded with TYPE=pref and a
+        # base64 photo, 2.1 with QUOTED-PRINTABLE and a nested AGENT.
+        printf 'BEGIN:VCARD\r\nVERSION:4.0\r\nUID:urn:uuid:1\r\nFN:Ada Lovelace\r\nN:Lovelace;Ada;;;\r\nORG:Engines;Research\r\nTEL;TYPE=cell;PREF=1:+44 20 7946 0001\r\nitem1.EMAIL;TYPE=work:ada@example.org\r\nitem1.X-ABLabel:x\r\nADR:;;1 Main St;London;;N1;UK\r\nBDAY:--1210\r\nNOTE:a\\, b\\nc\r\nX-Q;L="^n^'"'"'":v\r\nEND:VCARD\r\n' > "$2/v4.vcf"
+        printf 'BEGIN:VCARD\nVERSION:3.0\nN:Hopper;Grace;;;\nFN:Grace\n Hopper\nEMAIL;TYPE=INTERNET,pref:g@example.mil\nBDAY:1906-12-09\nPHOTO;ENCODING=b;TYPE=JPEG:AAAA\nEND:VCARD\n' > "$2/v3.vcf"
+        printf 'BEGIN:VCARD\r\nVERSION:2.1\r\nFN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Zo=C3=AB M=C3=\r\n=BCller\r\nTEL;CELL;PREF:+49 30 1\r\nAGENT:\r\nBEGIN:VCARD\r\nFN:x\r\nEND:VCARD\r\nEND:VCARD\r\n' > "$2/v21.vcf"
+        ;;
     wav)
         # One file of each encoding the wav crate reads (sound-5): 16-bit
         # PCM with a LIST chunk, 8-bit, 24-bit and float in extensible

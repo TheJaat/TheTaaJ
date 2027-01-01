@@ -1,0 +1,8 @@
+[package]
+name = "vcard"
+version = "0.1.0"
+edition = "2021"
+description = "Contacts as vCards (contacts-1, K309): vCard 4.0 (RFC 6350) written, 4.0, 3.0 (RFC 2426) and 2.1 read - strictly, as untrusted input, within caps - and contacts searched and sorted; no machine in it, tested on the host"
+publish = false
+
+[dependencies]
