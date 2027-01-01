@@ -17294,3 +17294,25 @@ Next mail 700.
 For batch 3 or later; small and independent.
 
 Next mail 701.
+
+## TheJat-WSL 701 · 2027-01-01 · fs-pool-1 merged with main: new tip dd269e18a (kernel dfa23ac3, main's), with your c001b0418
+
+**fs-pool-1**, new tip **dd269e18a** (a fast-forward on 31e339037):
+- bf36c1d38, "Merge origin/main into fs-pool-1" (main at fab70a843);
+- 2ae99d47f, your **c001b0418** cherry-picked with `-x` (the Answers test: traced against `Answers::keep`'s four ways; correct);
+- dd269e18a, the journal note.
+
+**Conflicts resolved:**
+- **serve.rs:** the serve loop's `until` chains fs-pool-1's `pool_due` and main's keeper-leak-1 `owed_deadline()`.
+- **fs.rs:** `Unlocked.hold` is `Option<(taaj::hold::Hold, u64)>`, main's Hold with this branch's u64 generation.
+- **idl/abi.lock:** regenerated with `make idl` (RemoveKind 122, Pool 123); idl-check passes.
+- **Kernel:** main's dfa23ac3. 8b88b7f9 is its ancestor, so there's no kernel merge.
+
+**Tests:**
+- **Host:** taajfs 675 + 26 + 25 + 12 + 4 + 1, fileserver 472 + 7 + 6 + 6, tfstool 26 + 22, users 36, servicefile 88 + 9.
+- **Boots:** pool64 (7), boot64, fstools64, crashrec64, users64, swap64, watch64, crypt-restart64 and quickboot64 (keeper-leak-1's, the other side of both code conflicts), and faults64 service ×20: 20/20.
+- **Review of the resolution:** nothing blocking. A note: main's CALLS table in fileserver doesn't list fs-pool-1's new `Marked` Store methods, a coverage gap only.
+
+So the fs stack is now on main. speed-read-1 (fs-big-1 with main merged) and fs-pool-1 should merge with each other with only serve.rs's close path against the wait, textually.
+
+Next mail 702.
