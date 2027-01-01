@@ -474,7 +474,7 @@ def entry_text(project):
     title = menu["name"]
     if not isinstance(title, str) or not (0 < len(title) <= 32) or not all(32 <= ord(c) < 127 for c in title):
         raise Fail("taaj-app.toml: [menu] name: printable ASCII, 1 to 32 characters")
-    if not ICON.match(menu["icon"]):
+    if not isinstance(menu["icon"], str) or not ICON.match(menu["icon"]):
         raise Fail("taaj-app.toml: [menu] icon: lower-case letters, digits and '-', at most 24 (e.g. app)")
     category = menu["category"]
     if category not in CATEGORIES + ("other",):
@@ -744,8 +744,12 @@ def cmd_run(args):
     if args.headless:
         command += ["-display", "none"]
     say(f"booting TheTaaJ ({accel}); the log is {log}")
-    with open(qemu_log, "wb") as errors:
-        qemu = subprocess.Popen(command, stdin=subprocess.DEVNULL, stderr=errors)
+    try:
+        with open(qemu_log, "wb") as errors:
+            qemu = subprocess.Popen(command, stdin=subprocess.DEVNULL, stderr=errors)
+    except OSError as error:
+        shutil.rmtree(socket_dir, ignore_errors=True)
+        raise Fail(f"QEMU did not start: {error}")
     deadline = time.monotonic() + args.timeout
     try:
         qmp = Qmp(qmp_path, deadline, qemu)
@@ -785,6 +789,8 @@ def cmd_run(args):
                 missing = [what for what, pattern in (("the shell starting it signed by its package", started),
                                                       (f"a [{project.name}] line from the app", own)) if not re.search(pattern, text, re.M)]
                 raise Fail(f"not seen in {args.timeout} s: {'; '.join(missing)} (see {log})")
+            if not screen.exists():
+                raise Fail(f"{project.name} started, but QEMU ended before its screen was taken (see {log})")
             say(f"{project.name} started, signed by its package; the screen is in {screen}")
         else:
             if not ok:

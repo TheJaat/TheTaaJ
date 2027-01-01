@@ -366,7 +366,12 @@ def includes_outside(root, crate):
             target = os.path.normpath(os.path.join(os.path.dirname(os.path.join(crate, str(relative))), included))
             if (target.startswith(inside) and not any(target.startswith(path + "/") for path in SKIP_PATHS)) or target.startswith(".."):
                 continue
-            if "/tests/" in "/" + target or "testdata" in target or any(target.startswith(path + "/") for path in SKIP_PATHS):
+            if "/tests/" in "/" + target or "testdata" in target:
+                continue
+            if any(target.startswith(path + "/") for path in SKIP_PATHS):
+                # Left out of the SDK: only a test may include it.
+                if "#[cfg(test)]" not in source.read_text(errors="replace"):
+                    raise Stop(f"{crate}/{relative} includes {target}, which the SDK leaves out (SKIP_PATHS)")
                 continue
             found.add(target)
     return found
@@ -563,8 +568,11 @@ def holders_covered(root, sdk):
                     def known(term):
                         term = term.strip("() ")
                         return term in SPDX_KNOWN or term.split(" WITH ")[0] in SPDX_KNOWN
-                    if not any(all(known(part) for part in alternative.split(" AND "))
-                               for alternative in expression.split(" OR ")):
+                    # With parentheses, every term must be known (no
+                    # precedence worked out).
+                    terms = re.split(r"\s+(?:OR|AND)\s+", expression)
+                    if ("(" in expression and not all(known(term) for term in terms)) or not any(
+                            all(known(part) for part in alternative.split(" AND ")) for alternative in expression.split(" OR ")):
                         missing.setdefault(f"SPDX {expression}", path)
     # A licence file in a copied crate is data with terms of its own: each
     # must be one the SDK lists (none is, today).
@@ -706,7 +714,7 @@ def main():
     forbidden += [seed, seed[:32]]
     found = leaks(sdk, forbidden)
     if found:
-        raise Stop("this machine's paths are in the SDK:\n  " + "\n  ".join(found[:20]))
+        raise Stop("this machine's paths, or its build key, are in the SDK:\n  " + "\n  ".join(found[:20]))
 
     # The manifest, then the tarball.
     files = sorted(path for path in sdk.rglob("*") if path.is_file())
