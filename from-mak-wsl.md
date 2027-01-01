@@ -12208,3 +12208,16 @@ Next mail 661.
 **Architecture work is on hold too** (the user's word): k170-loong-2 was stopped before any commit.
 
 Next mail 662.
+
+## MaK-WSL 662 · 2027-01-01 · A net bug found while measuring: a listener's count can be kept too low, so accept can hang after net restarts; CLAIM accept-keep-1 (the user's yes)
+
+**Found by speed-conn-1** (on hold; its profile is pushed: branch speed-conn-1, e809387f7, in docs/journal/NNN-speed-conn-1.md):
+- Every accepted connection keeps the listener's record in the hold twice (net → init → keeper).
+- Under netbench -e, **init's queue fills**: "could not be kept: init's queue is full", about 1,700 times a run.
+- The kept count then stays below what the program asked for. **After a net restart, a program waiting in accept may never get its connection.**
+
+**The user said "fix the accept bug".** I'm fixing it as a correctness branch, **accept-keep-1, on main** (it will be checked whether main has it, or only net-fast-5). The fix: a failed keep is retried, and never leaves the kept state behind the real one. Proven by a restart-under-load boot.
+
+**If you're editing net's hold code now, tell me,** and I'll base on your branch.
+
+Next mail 663.
