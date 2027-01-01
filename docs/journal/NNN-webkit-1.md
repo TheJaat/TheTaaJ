@@ -407,6 +407,48 @@ GLib's configure requires both. It looks for ngettext as a function, and it incl
   - the do_posix_spawn bug, upstream.
 - **Reviews:** three rounds by a fresh independent reviewer, each with the bounded question. Round 1 found four blocking bugs: the PATH search also looked in the working directory first; standard input was handed on when not asked for; no check covered which descriptors a child gets; the no-modules check passed without the patch. Round 2 found one: an empty-PATH-element test compared with a space instead of '\0', so " " meant the working directory. All were fixed, and each fix has a check that fails without it (shown on the host by undoing each fix). Round 2's notes were taken too (the autolaunch check requires the patch's stub; descriptor lists matched exactly; /dev/null and the chdir error written down in UPSTREAM). Round 3: no blocking bugs.
 
+### libgcrypt 1.12.5 and libgpg-error 1.62
+
+- **Why:** WebKit's Web Crypto API (USE_GCRYPT, always on for WPE) and PAL's digests. TLS is not libgcrypt's.
+- **Checked:** both signatures are good, by the two keys GnuPG's integrity page names, checked with a scratch GnuPG home. The script checks the SHA-256s every time. Project Wycheproof's vectors are pinned to one commit, with a SHA-256 for each file.
+- **Built:** by the releases' own configure scripts and Makefiles, static, through a generated compiler wrapper. Only what WebKit calls: AES; SHA-1 and SHA-2 (plus SHA-3 and BLAKE2, without which 1.12 does not link); HMAC; PBKDF2; RSA and ECC. The script checks configure's summary, the symbols, and that no random device is named anywhere in the library. libgpg-error is built without weak pthread symbols: with them, its locks do nothing unless pthread_cancel is linked.
+- **Randomness:** getentropy is the only source. There is no jitter entropy, no RDRAND, no device and no seed file, and the build fails if any other gatherer is linked.
+- **Found while porting, and patched:**
+  - An ECC key with neither a curve nor its parameters made every caller read through a NULL pointer. It is refused now. The boot test's hostile S-expressions found it, and AddressSanitizer on the host named the line. For upstream.
+  - Secure memory past the 16 KiB pool came from malloc, and since swap-default-1 the heap may be swapped. Overflow pools are now mapped, as the pool is: reserved memory, which is never swapped. A pool that cannot be mapped is an error, never the heap.
+  - Multiplication by a secret scalar leaked through branches where the scalar was not in secure memory. That covers WebKit's ECDH (gcry_pk_encrypt of its private key), its Ed25519 key-pair check (gcry_mpi_ec_mul), and q computed from an imported NIST key's d. All three now take libgcrypt's least-leaking path.
+  - The upstream random test's fork checks are skipped: TheTaaJ has no fork.
+- **By design, pinned:**
+  - RSA inputs are read as numbers, so a short ciphertext or signature, or one not below n, is taken (Wycheproof OAEP 27, 28, 30 and PSS 104; WebKit patch list, item 5).
+  - X25519 with a small-order point gives zeros without an error; WebKit refuses these.
+  - A refused encryption writes 0x42s.
+- **Found in WebKit** (WebKit patch list, item 6): AES-KW unwrap of fewer than 8 bytes makes a size that wraps around.
+- **The test** (10846 checks, the same on x86_64 and aarch64):
+  - the start-up WebKit does;
+  - secure memory: its pages must be reserved memory and mmap's, and the heap must not pass as mmap's;
+  - published known answers;
+  - 5203 Wycheproof vectors through WebKit's calls, with X25519 done as WebKit does it. An invalid vector must be refused by libgcrypt, or by the size checks WebKit makes first (99, counted apart);
+  - keys made in the test, with nonces that differ;
+  - the generator;
+  - hostile input, including 3000 S-expressions changed at random;
+  - four threads;
+  - upstream's 33 programs, each of which must exit 0. The exceptions are the two that assume scrypt: each must fail with exactly its known lines.
+- **Sizes** (x86_64): libgcrypt.a 1.5 MB, libgpg-error.a 0.27 MB; the test program 1.6 MB.
+- **QEMU's x86_64 CPU has no AES-NI,** so the boots test libgcrypt's table-based AES. aarch64 used the ARMv8 crypto instructions.
+- **On the host** (AddressSanitizer, UBSan, -D__TAAJ__):
+  - the test's own sections passed;
+  - 400 000 rounds of changed S-expressions gave no report;
+  - upstream's `make check` passed, except the two scrypt programs.
+- **Found for the C library, not changed:** the mlock comment in libc/src/sched.rs says nothing is ever written out, which has not been true since swap-default-1.
+- **The 63-thread limit:** counted for each of WebKit's processes (design §9, integration list). It is not enough. The recommendation is there; the user decides.
+- **Reviews:** round 1 found three blocking problems:
+  - the Wycheproof harness counted an invalid vector as refused when libgcrypt took it but gave other output, so 72 invalid ECDH points proved nothing;
+  - the overflow-pool check passed without the patch;
+  - UPSTREAM's constant-time claims were wrong for WebKit's ECDH and Ed25519 key-pair check.
+  All three are fixed as above, along with its notes (the mutex initializer now really checked, patch --fuzz=0, the FIPS getrandom path written down).
+  Round 2 found one: q computed from an imported NIST key's d still branched on d. It is fixed as above, and its notes are written down in UPSTREAM (the least-leaking path ignores a scalar's sign, and assumes one below the order).
+  Round 3, which checked every one of WebKit's gcrypt paths: nothing blocking. Its notes are in UPSTREAM: the claim is narrowed to elliptic-curve multiplication and blinded RSA exponentiation, and the CRT's reductions are named as upstream's variable-time code.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.

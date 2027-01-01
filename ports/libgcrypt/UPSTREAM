@@ -1,0 +1,260 @@
+libgcrypt 1.12.5 and libgpg-error 1.62 - the GnuPG project's
+cryptographic library and the error and runtime library it is built
+on, by Werner Koch, g10 Code GmbH and the GnuPG contributors. Licence:
+LGPL-2.1-or-later for both libraries (COPYING.LIB); some of libgcrypt's
+files are under other permissive licences (LICENSES in its tarball). A
+static link is allowed on the LGPL's section 6 terms: the work that
+uses the library must be given in a form that can be linked again with
+a changed library (its object files, or its source). The credits page
+that ships with WebKit carries the notices; the licence goes with the
+test disk as testdata/COPYING.LIB.
+
+  from     https://gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.5.tar.bz2
+           sha256 e44f3071bd66b6b06b7982af42bef28001984f7ea240f9fa74b575202686cbdd
+           https://gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.62.tar.bz2
+           sha256 d83366a8b18ed79fcd8225bf5711bf7091edde40728b6a490b8ad0a7c012efd7
+           (the latest releases on 2027-01-01: libgcrypt 1.12.5 of
+           2026-12-07, libgpg-error 1.62 of 2026-11-30. Both
+           signatures (the .sig beside each tarball) were checked on
+           2027-01-01 with a scratch GnuPG home holding only
+           gnupg.org/signature_key.asc: each is signed by
+           "Werner Koch (dist signing 2020)",
+           6DAA 6E64 A76D 2840 571B 4902 5288 97B8 2640 3ADA, and by
+           "Niibe Yutaka (GnuPG Release Key)",
+           AC8E 115B F73E 2D8D 47FA 9908 E98E 9B2D 19C6 C8BD, the keys
+           GnuPG's integrity page names. tools/build-libgcrypt.sh checks
+           the SHA-256s every time)
+
+           Project Wycheproof's test vectors, for the boot test only:
+           https://github.com/C2SP/wycheproof, commit
+           cb2308fa39a7451e03405ef4796d62dc9924d82d (2026-12-14),
+           testvectors_v1/, 21 files, each with its SHA-256 in
+           tools/build-libgcrypt.sh. Licence: Apache-2.0; the vectors are
+           never shipped.
+
+Used by WPE WebKit 2.54.6: OptionsWPE.cmake requires LibGcrypt 1.7.0
+or newer and always sets USE_GCRYPT. WebKit's Web Crypto API
+(WebCore/crypto/gcrypt, SourcesGCrypt.txt) and PAL's digests
+(PAL/pal/crypto/gcrypt/CryptoDigestGCrypt.cpp) are its only callers;
+the web and network processes call PAL::GCrypt::initialize at start
+(gcry_check_version, GCRYCTL_INIT_SECMEM 16384,
+GCRYCTL_INITIALIZATION_FINISHED). TLS is not libgcrypt's: it is
+TheTaaJ's own GIO backend (docs/design/webkit.md, section 9, 2).
+What WebKit calls, read from those sources:
+  ciphers   AES-128/192/256 in CBC, CTR, GCM and AESWRAP (AES-KW);
+            AES-CFB is NotSupportedError in WebKit's gcrypt code, so no
+            CFB
+  digests   SHA-1, SHA-256, SHA-384, SHA-512 (WebKit has no SHA-224 for
+            gcrypt: GCryptUtilities.cpp asserts it never comes)
+  MACs      HMAC with those four
+  KDFs      PBKDF2 (gcry_kdf_derive); HKDF is WebKit's own, on HMAC
+  pubkey    RSA (OAEP, PSS, PKCS #1 v1.5 signatures, keys of e 65537
+            made by gcry_pk_genkey), ECC: ECDSA and ECDH on NIST P-256,
+            P-384 and P-521 (ECDH as gcry_pk_encrypt of the private
+            scalar), Ed25519 (eddsa), X25519 (gcry_mpi_ec_mul on
+            Curve25519, in GCryptRFC7748.cpp)
+  random    gcry_pk_genkey's and ECDSA's and OAEP's and PSS's
+            randomness, gcry_mpi_randomize (X25519 keys),
+            GCRY_STRONG_RANDOM
+
+The build (tools/build-libgcrypt.sh): each release configured by its
+own configure script for $ARCH-unknown-linux-musl - the name only
+chooses configure's defaults; every answer comes from compiling and
+linking against TheTaaJ's headers and libc.a through the script's
+OUT/taaj-cc (clang with TheTaaJ's flags and -D__TAAJ__, linking through
+ports/mesa/taaj-cc with ld.lld) - and built static by its Makefiles.
+  libgpg-error: no NLS, no documentation, no language bindings, no
+  tests. Its lock object (src/gen-lock-obj.sh) is made by TheTaaJ's
+  compiler: 8 bytes, TheTaaJ's pthread_mutex_t, all zero when free
+  (the script checks the size by a compile against pthread.h, that
+  TheTaaJ's PTHREAD_MUTEX_INITIALIZER is all zero, and that the lock
+  object's initializer is its version and zeros). gl_cv_have_weak=no: with
+  weak pthread symbols (USE_POSIX_THREADS_WEAK) gpgrt takes its locks
+  only when pthread_cancel is linked, which a static TheTaaJ program
+  need not be, so its locks would silently do nothing in a threaded
+  program; the script fails if that configuration comes back.
+  libgcrypt, minimal (configure's summary is checked line by line):
+    --enable-ciphers=aes, --enable-pubkey-ciphers="rsa ecc",
+    --enable-digests="sha1 sha256 sha512 sha3 blake2" (SHA-3 and
+    BLAKE2 only because 1.12's kdf.c and md.c refer to them whatever is
+    chosen: without them the library does not link - an upstream bug to
+    report), --enable-kdfs=pkdf2 (no scrypt, no S2K),
+    --enable-random=getentropy, --disable-jent-support,
+    --disable-drng-support, --disable-padlock-support,
+    --disable-dev-random, --disable-hmac-binary-check, no
+    documentation. Left in because libgcrypt always builds them: its
+    KEM module (ML-KEM, sntrup761, Classic McEliece, ECDH-KEM), the
+    X448/Ed448 curves and the other named curves. WebKit reaches none.
+  The script fails unless libgcrypt.a has the calls WebKit makes and
+  getentropy as an undefined symbol, and has none of the other
+  gatherers' symbols (rndoldlinux, rndunix, rndegd, jitterentropy), no
+  ChaCha20, MD5 or DSA, and names no random device (/dev/random,
+  /dev/urandom, /dev/hwrng) anywhere in its bytes.
+
+Randomness (decided): getentropy, TheTaaJ's kernel generator, is the
+only source. TheTaaJ seeds it before the first program starts, so it
+never blocks and never fails for want of entropy (libc/include/
+sys/random.h). libgcrypt's standard generator (random-csprng.c) is
+seeded and reseeded from it through rndgetentropy.c, at most 256 bytes
+a call; for GCRY_VERY_STRONG_RANDOM rndgetentropy.c would take half
+from the jitter collector, which is not built, so all of it comes from
+getentropy. No RDRAND, no jitter entropy, no /dev/urandom polling, no
+seed file (nothing sets GCRYCTL_SET_RANDOM_SEED_FILE). The fast poll's
+mixing of the time and getrusage adds no trust. FIPS mode is off; its
+DRBG is compiled but not used. FIPS mode would be turned on by
+LIBGCRYPT_FORCE_FIPS_MODE in the environment or a file
+/etc/gcrypt/fips_enabled (nothing on TheTaaJ makes either); then
+rndgetentropy.c reads getrandom(GRND_RANDOM) instead, which is the same
+kernel generator (so libgcrypt.a also refers to getrandom). Fork
+detection is moot: TheTaaJ has no fork.
+
+Code generation: none. libgcrypt's assembly (x86-64: AES-NI, VAES,
+SHA-NI, SSSE3, AVX, AVX2, AVX-512, PCLMUL, GFNI and the MPI routines;
+AArch64: the ARMv8 crypto extensions, NEON and its MPI routines) is
+static code in the library's text, chosen at run time by cpuid and
+xgetbv (which also says whether the system saves the wider registers)
+or getauxval(AT_HWCAP), which TheTaaJ's libc answers from its kernel
+(hwcap-1). Nothing is written and then executed: no JIT, no W+X.
+
+Secure memory: WebKit asks for a 16 KiB pool. libgcrypt maps it
+(mmap, MAP_PRIVATE | MAP_ANONYMOUS), which on TheTaaJ is reserved
+memory (libc/c/mmap.c, __taaj_reserve): never swapped. Its mlock
+succeeds and does nothing (libc/src/sched.rs). Past 16 KiB, libgcrypt
+takes overflow pools (32 KiB each) for xmalloc-style secure
+allocations, such as RSA's private-key arithmetic, and upstream takes
+them from malloc. On TheTaaJ a program's heap may be swapped
+(swap-default-1: the heap is made of swapd's paged objects), while
+reserved memory never is (K208 chose that design), so
+ports/libgcrypt/libgcrypt.patch maps overflow pools as the main pool
+is, with no heap fallback: an overflow pool that cannot be mapped fails
+the allocation (xmalloc's callers end the program, as upstream does
+when its heap is exhausted), and a main pool that cannot be mapped ends
+the program where upstream would fall back to malloc. Built for TheTaaJ
+without mmap, secmem.c does not compile. So no secret of libgcrypt's
+secure memory reaches swap. The boot test checks it: each secure
+block's page is reserved memory (mprotect succeeds; the kernel's
+MEMORY_PROTECT takes nothing else) and inside a mapping mmap made
+(msync succeeds, which it does not for the heap: checked too). A
+hibernate image holds all memory, reserved memory with it: as with
+mlock on Linux, that is not secure memory's to prevent. Ordinary (non-secure) memory is heap:
+keys WebKit keeps in its own objects and in S-expressions built from
+its buffers may be swapped, as on Linux without mlock (WebKit's
+processes are given "swap" as every named program is).
+Note for the C library: sched.rs's comment "Nothing of a program's
+memory is ever written out" predates swap-default-1. mlock of heap
+memory cannot keep it from swap; this is reported, not changed here.
+
+Constant time (read from the sources; nothing measured it): RSA
+private-key operations are blinded by default (WebKit never passes
+no-blinding) and use CRT with its checks; MPI powm uses the
+fixed-window method on 64-bit machines, as both of TheTaaJ's for
+WebKit are (GCRYCTL_PRINT_CONFIG says "mpi-powm:fixed-window"); GCM's tag check and HMAC verify compare in
+constant time. Scalar multiplication (mpi/ec.c, _gcry_mpi_ec_mul_point)
+leaks least - no branch or table index on the scalar's bits - only
+when the context says GCRYECC_FLAG_LEAST_LEAK or the scalar is in
+secure memory; otherwise Weierstrass and Edwards curves use a
+double-and-add that branches on the bits. Montgomery curves (X25519)
+always use the ladder. Upstream sets the flag for signing, key
+generation, testkey and decryption, but not for gcry_pk_encrypt, which
+WebKit's ECDH uses with its private key as a non-secure MPI, nor for
+gcry_mpi_ec_mul, which WebKit's Ed25519 key-pair check uses with its
+private scalar, nor for computing q from d (_gcry_ecc_compute_public),
+which WebKit asks for by gcry_mpi_ec_get_point of every imported NIST
+key without q. The patch sets it for the three on TheTaaJ (below):
+every elliptic-curve scalar multiplication by a secret that WebKit's
+gcrypt code makes, read from its sources, leaks least, as every RSA
+exponentiation does with blinding (its base in secure memory). Plain
+arithmetic on RSA secrets is upstream's variable-time code: the CRT's
+reductions and its multiplication by u in each private operation,
+WebKit's own d mod (p-1) and (q-1) on export, and key generation's
+inverse of e. (Ed25519's q is computed from a scalar
+libgcrypt holds in secure memory, so upstream already takes the path.)
+The path leaking least takes a scalar's magnitude, not its sign, and on
+a Weierstrass curve assumes the scalar is below the order; a key with d
+of n or more, which hurts only its owner, can give a wrong point. So
+does upstream for a secure scalar. AES is constant time with AES-NI/VAES or the ARMv8 AES
+instructions. Without them libgcrypt falls back to its table-based C
+AES, which prefetches its tables before each block (a mitigation, not
+a guarantee against cache timing). The QEMU boots show exactly this
+case on x86-64: the emulated CPU offers no AES-NI ("hwflist:intel-cpu:
+intel-rdtsc" in the log), so the generic code is what the boots test;
+real hardware of the last ten years has AES-NI or ARMv8 AES.
+
+ports/libgcrypt/libgcrypt.patch (__TAAJ__ arms, and one fix for
+upstream):
+- cipher/ecc-curves.c, _gcry_mpi_ec_internal_new: an ECC key with
+  neither a curve's name nor its p and a, such as
+  "(public-key(ecc(q ...)))", is refused (GPG_ERR_EINVAL), as
+  _gcry_mpi_ec_p_new already refuses it for gcry_mpi_ec_new. Before,
+  every caller (key generation, testkey, sign, verify, encrypt,
+  decrypt, the keygrip of a compressed point, ECDH-KEM) took it on and
+  ec_p_init read p through a NULL pointer (found by the boot test's
+  hostile S-expressions; AddressSanitizer and UBSan on the host named
+  the line). A curve given by its parameters still works. WebKit always
+  names its curve, so web content cannot reach it; it is a bug all the
+  same. For upstream.
+- cipher/ecc.c, ecc_encrypt_raw; src/visibility.c, gcry_mpi_ec_mul;
+  cipher/ecc-misc.c, _gcry_ecc_compute_public: GCRYECC_FLAG_LEAST_LEAK
+  (above). Costs time: a multiplication that leaks least is slower.
+- src/secmem.c: pools mapped, never taken from malloc (above).
+- tests/random.c: the three checks that fork are skipped, as on
+  Windows: TheTaaJ has no fork.
+
+For upstream: the ECC NULL read (above); a build with
+--enable-digests lacking sha3 or blake2 does not link (kdf.c, md.c).
+
+Behaviour by design that the callers must mind (the boot test pins
+each, so a release that changes them is seen):
+- RSA inputs are read as numbers: a ciphertext or signature with
+  leading zero bytes is taken (Wycheproof OAEP 30, PSS 104), and a
+  ciphertext not below n is reduced modulo n before decrypting (OAEP 27,
+  28; the CVE-2013-4576 mitigation). RFC 8017 has such inputs refused:
+  that is WebKit's to do (docs/design/webkit.md, WebKit patch list).
+- X25519 of a point of small order gives an all-zero secret and no
+  error (gcry_ecc_mul_point, gcry_mpi_ec_mul): WebKit's
+  CryptoAlgorithmX25519 refuses it for every platform.
+- A refused encryption fills its output with 0x42, never leaving the
+  plaintext there.
+- GCM refuses a second encryption after its tag without a new IV.
+
+The boot test (ports/libgcrypt/libgcrypt-test.c, `make libgcrypt64-test`
+and `make libgcrypt-aarch64-test`; the same count on both machines):
+the build as WebKit starts it (version, secure memory and overflow
+pools, the standard generator, the algorithms present and the left-out
+ones refused, the configuration printed); published known answers
+(FIPS 180 SHA-1 and SHA-2 including the million a's fed in odd pieces,
+SP 800-38A CBC and CTR with the counter's wrap, the GCM paper's cases
+4, 6 and 16 with tag truncation and tampering, RFC 3394 AES-KW, RFC 2202
+and 4231 HMAC with gcry_mac_verify, RFC 6070 and other PBKDF2, RFC 8032
+Ed25519 with WebKit's S-expressions, RFC 7748 X25519); Project
+Wycheproof's 5203 vectors through the same calls as WebKit's (AES-GCM,
+AES-KW, AES-CBC, ECDH, ECDSA P1363, Ed25519, X25519 as
+GCryptRFC7748.cpp does it, HMAC, PBKDF2, RSA-OAEP with SHA-1 and
+SHA-256, RSA-PSS, RSASSA-PKCS1-v1_5): a valid vector must be accepted
+with the vector's output; an invalid one must be refused by the library
+(taking it, whatever the output, is wrong), or by the size checks
+WebKit makes before calling it - 99, counted apart and pinned (ECDSA
+and Ed25519 signature lengths and AES-KW key sizes, as WebKit checks
+them, and AES-KW inputs under 8 bytes, which WebKit does not check:
+the WebKit patch list, item 6); acceptable ones counted; one vector of 2^24 PBKDF2 iterations
+skipped; keys made in the test (RSA 2048, ECDSA and
+ECDH on the three NIST curves, Ed25519) with no two signatures or
+ciphertexts alike where a nonce or salt is used (ECDSA's r, OAEP, PSS)
+and alike where the scheme is deterministic (PKCS #1 v1.5, EdDSA);
+the generator (bytes differ, spread over 256 KiB, nonces); hostile
+input (broken and 100000-deep S-expressions, points off their curves,
+the wrong sizes, unknown curves, keys with no curve, a nonsense RSA
+key, garbled MPIs, missing keys, unknown modes, and 3000 S-expressions
+changed at random from a fixed generator, each also tried as a key);
+four threads hashing, encrypting and drawing at once; and upstream's
+33 test programs (tests/, built for TheTaaJ) each run on its own with
+GCRYPT_IN_REGRESSION_TEST=1, plus basic with every CPU feature off.
+t-kdf and t-fips-service-ind assume scrypt, which is not built: each
+must fail with exactly its known lines (the scrypt cases), and nothing
+else.
+On the host (x86-64 Linux, -D__TAAJ__, AddressSanitizer and UBSan,
+the same options and patch): the test program passed all but its
+upstream part (those programs run in the boots), its hostile
+S-expressions for 400 000 rounds with no report, and upstream's
+`make check` of the same 33 programs and basic-disable-all-hwf passed
+but t-kdf and t-fips-service-ind (scrypt, as above).

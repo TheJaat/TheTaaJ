@@ -7741,6 +7741,12 @@ $(eval $(call webkit-port,libffi,,,testdata,programs,20))
 # and gobject/tests programs (built for TheTaaJ) with the files they
 # read (testdata/) on the test disk, run by the test program.
 $(eval $(call webkit-port,glib,pcre264 libffi64 zlib64,pcre2-aarch64 libffi-aarch64 zlib-aarch64,testdata,programs,120))
+# libgcrypt 1.12.5 and libgpg-error 1.62 (ports/libgcrypt): WebKit's Web
+# Crypto (USE_GCRYPT), minimal - AES, SHA-1 and SHA-2, RSA and ECC, PBKDF2
+# - with getentropy its only source of randomness. Upstream's tests
+# (built for TheTaaJ) and Project Wycheproof's vectors (testdata/) on the
+# test disk, run by the test program.
+$(eval $(call webkit-port,libgcrypt,,,testdata,programs,60))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of

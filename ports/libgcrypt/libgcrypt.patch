@@ -1,0 +1,170 @@
+--- a/cipher/ecc-curves.c
++++ b/cipher/ecc-curves.c
+@@ -1303,6 +1303,16 @@
+   if (errc)
+     goto leave;
+ 
++  /* TheTaaJ: refused as _gcry_mpi_ec_p_new refuses it - a key with
++     neither a curve's name nor its p and a (such as "(public-key(ecc(q
++     ...)))") was taken on, and ec_p_init read p through a NULL pointer
++     (ports/libgcrypt/UPSTREAM).  */
++  if (!E.p || !E.a)
++    {
++      errc = GPG_ERR_EINVAL;
++      goto leave;
++    }
++
+   ec = _gcry_mpi_ec_p_internal_new (E.model, E.dialect, *r_flags,
+                                     E.p, E.a, E.b);
+   if (!ec)
+--- a/cipher/ecc-misc.c
++++ b/cipher/ecc-misc.c
+@@ -354,7 +354,20 @@
+       if (!Q)
+         Q = mpi_point_new (ec->nbits);
+       if (Q)
+-        _gcry_mpi_ec_mul_point (Q, ec->d, ec->G, ec);
++        {
++#ifdef __TAAJ__
++          /* TheTaaJ: d is secret whether or not it is in secure memory
++             (WebKit's imported EC keys are not, and it asks for q of
++             them), so the multiplication leaks least.  */
++          int was = ec->flags;
++
++          ec->flags |= GCRYECC_FLAG_LEAST_LEAK;
++          _gcry_mpi_ec_mul_point (Q, ec->d, ec->G, ec);
++          ec->flags = was;
++#else
++          _gcry_mpi_ec_mul_point (Q, ec->d, ec->G, ec);
++#endif
++        }
+     }
+ 
+   return Q;
+--- a/cipher/ecc.c
++++ b/cipher/ecc.c
+@@ -1310,7 +1310,15 @@
+   gcry_mpi_t mpi_e = NULL;
+   gcry_mpi_t data = NULL;
+   mpi_ec_t ec = NULL;
++#ifdef __TAAJ__
++  /* TheTaaJ: the data multiplied is a secret scalar - the ephemeral
++     key, or with (flags raw) the caller's private key, as WebKit's ECDH
++     gives it - so the multiplication leaks least, as ecc_decrypt_raw's
++     does, whether or not the scalar is in secure memory.  */
++  int flags = GCRYECC_FLAG_LEAST_LEAK;
++#else
+   int flags = 0;
++#endif
+   int no_error_on_infinity;
+ 
+   _gcry_pk_util_init_encoding_ctx (&ctx, PUBKEY_OP_ENCRYPT,
+--- a/src/secmem.c
++++ b/src/secmem.c
+@@ -394,6 +394,9 @@
+     log_bug ("secure memory is disabled");
+ 
+ 
++#if defined(__TAAJ__) && !(HAVE_MMAP && defined(MAP_ANONYMOUS))
++# error "TheTaaJ: secure memory must be mapped (HAVE_MMAP, MAP_ANONYMOUS)"
++#endif
+ #if HAVE_MMAP
+   {
+     size_t pgsize;
+@@ -431,8 +434,14 @@
+     }
+ # endif
+     if (pool->mem == (void *) -1)
++#ifdef __TAAJ__
++      /* TheTaaJ: never the heap, which may be swapped (swap-default-1). */
++      log_fatal ("can't mmap pool of %u bytes: %s\n",
++                 (unsigned) pool->size, strerror (errno));
++#else
+       log_info ("can't mmap pool of %u bytes: %s - using malloc\n",
+                 (unsigned) pool->size, strerror (errno));
++#endif
+     else
+       {
+         pool->is_mmapped = 1;
+@@ -660,7 +669,28 @@
+       if (!pool)
+         return NULL;  /* Not enough memory for a new pool descriptor.  */
+       pool->size = auto_expand? auto_expand : STANDARD_POOL_SIZE;
++#if defined(__TAAJ__) && defined(HAVE_MMAP) && defined(MAP_ANONYMOUS)
++      /* TheTaaJ: an overflow pool is mapped as the main pool is, never
++         taken from malloc: a program's heap may go to swap
++         (swap-default-1), anonymous mappings never do
++         (ports/libgcrypt/UPSTREAM).  No heap fallback.  */
++      {
++        long int pgsize_val = sysconf (_SC_PAGESIZE);
++        size_t pgsize = pgsize_val > 0? pgsize_val : DEFAULT_PAGE_SIZE;
++
++        pool->size = (pool->size + pgsize - 1) & ~(pgsize - 1);
++        pool->mem = mmap (0, pool->size, PROT_READ | PROT_WRITE,
++                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        if (pool->mem == (void *) -1)
++          pool->mem = NULL;
++        else
++          pool->is_mmapped = 1;
++      }
++#elif defined(__TAAJ__)
++# error "TheTaaJ: secure memory must be mapped (HAVE_MMAP, MAP_ANONYMOUS)"
++#else
+       pool->mem = malloc (pool->size);
++#endif
+       if (!pool->mem)
+         {
+           free (pool);
+--- a/src/visibility.c
++++ b/src/visibility.c
+@@ -27,6 +27,9 @@
+ #include "context.h"
+ #include "mpi.h"
+ #include "ec-context.h"
++#ifdef __TAAJ__
++#include "cipher.h"  /* GCRYECC_FLAG_LEAST_LEAK, for gcry_mpi_ec_mul.  */
++#endif
+ 
+ const char *
+ gcry_strerror (gcry_error_t err)
+@@ -618,8 +621,22 @@
+ gcry_mpi_ec_mul (gcry_mpi_point_t w, gcry_mpi_t n, gcry_mpi_point_t u,
+                  gcry_ctx_t ctx)
+ {
++#ifdef __TAAJ__
++  /* TheTaaJ: a caller's scalar may be secret without being in secure
++     memory (WebKit's Ed25519 key-pair check multiplies its private
++     scalar so), so the multiplication always leaks least, as it does
++     upstream for a scalar in secure memory.  Montgomery curves use
++     their ladder either way.  */
++  mpi_ec_t ec = _gcry_ctx_get_pointer (ctx, CONTEXT_TYPE_EC);
++  int was = ec->flags;
++
++  ec->flags |= GCRYECC_FLAG_LEAST_LEAK;
++  _gcry_mpi_ec_mul_point (w, n, u, ec);
++  ec->flags = was;
++#else
+   _gcry_mpi_ec_mul_point (w, n, u,
+                           _gcry_ctx_get_pointer (ctx, CONTEXT_TYPE_EC));
++#endif
+ }
+ 
+ int
+--- a/tests/random.c
++++ b/tests/random.c
+@@ -795,12 +795,15 @@
+     {
+       run_benchmark ();
+     }
++#ifndef __TAAJ__
++  /* TheTaaJ has no fork: the three checks fork the test.  */
+   else if (!in_recursion)
+     {
+       check_forking ();
+       check_nonce_forking ();
+       check_close_random_device ();
+     }
++#endif
+   /* For now we do not run the drgb_reinit check from "make check" due
+      to its high requirement for entropy.  */
+   if (!benchmark && !getenv ("GCRYPT_IN_REGRESSION_TEST"))
