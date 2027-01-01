@@ -1,0 +1,10 @@
+# pdfview: it opens windows on PDF files it only reads (pdf-1, K297).
+uses windows
+# Its renderer started through init (taaj::start): pdfrender, given
+# nothing but the file's bytes - the one process that reads the PDF.
+uses init
+uses files from files.look
+uses tmp from tmp.look
+uses mnt from mnt.look
+# /system: the signed packages in use, read-only to everyone (users-system-1)
+uses packages

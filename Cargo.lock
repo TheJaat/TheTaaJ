@@ -241,6 +241,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdf"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "ttf",
+]
+
+[[package]]
 name = "pkg"
 version = "0.1.0"
 dependencies = [
@@ -403,6 +411,7 @@ dependencies = [
  "ntfs",
  "nvme",
  "opus",
+ "pdf",
  "pkg",
  "protocols",
  "racecheck",

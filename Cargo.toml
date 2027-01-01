@@ -71,6 +71,7 @@ exclude = [
     "ntfs",
     "nvme",
     "opus",
+    "pdf",
     "pattern",
     "pkg",
     "protocols",

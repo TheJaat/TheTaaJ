@@ -57,6 +57,19 @@ pub const GLYPH_EMS: u32 = 8;
 /// How deep composite glyphs may nest (a file that loops is refused).
 const DEPTH_MAX: u32 = 8;
 
+/// How many glyphs one outline may be made of, counting every part of
+/// every composite (pdf-1's review): depth alone let a glyph naming
+/// itself 1,000 times, 8 deep, ask for 1000^8 parts. Real composites
+/// have a few parts each.
+const PARTS_MAX: u32 = 256;
+
+/// What an outline has taken so far: its parts and its points.
+struct Count {
+    parts: u32,
+    points: usize,
+    max_points: usize,
+}
+
 fn u16_at(data: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*data.get(at)?, *data.get(at + 1)?]))
 }
@@ -259,6 +272,20 @@ impl<'a> Font<'a> {
     /// The font in `data`; None if it is not a TrueType font this reads
     /// (an outline font with `glyf`, a Unicode character map).
     pub fn parse(data: &'a [u8]) -> Option<Font<'a>> {
+        Font::parse_with(data, true)
+    }
+
+    /// The font in `data` for its outlines and advances only (pdf-1): a
+    /// font embedded in a PDF is often a subset with no Unicode character
+    /// map, or none at all - its glyphs are chosen by number, or by the
+    /// PDF's own encodings (the `pdf` crate reads any `cmap` itself).
+    /// `glyph` then finds nothing; `outline` and `advance` work as for
+    /// `parse`.
+    pub fn parse_outlines(data: &'a [u8]) -> Option<Font<'a>> {
+        Font::parse_with(data, false)
+    }
+
+    fn parse_with(data: &'a [u8], unicode: bool) -> Option<Font<'a>> {
         let version = u32_at(data, 0)?;
         if version != 0x0001_0000 && version != 0x7472_7565 {
             return None; // not TrueType outlines ('OTTO' is CFF)
@@ -275,7 +302,7 @@ impl<'a> Font<'a> {
         };
         let (head, _) = table(b"head")?;
         let (maxp, _) = table(b"maxp")?;
-        let (cmap, _) = table(b"cmap")?;
+        let cmap = table(b"cmap").map(|(at, _)| at);
         let (loca, _) = table(b"loca")?;
         let (glyf, glyf_length) = table(b"glyf")?;
         let (hhea, _) = table(b"hhea")?;
@@ -286,7 +313,12 @@ impl<'a> Font<'a> {
         }
         let loca_long = i16_at(data, head + 50)? != 0;
         let glyphs = u16_at(data, maxp + 4)?;
-        let (cmap, cmap_format) = choose_cmap(data, cmap)?;
+        // Format 0 is none this reads: `glyph` finds nothing.
+        let (cmap, cmap_format) = match cmap.and_then(|cmap| choose_cmap(data, cmap)) {
+            Some(found) => found,
+            None if !unicode => (0, 0),
+            None => return None,
+        };
         let mut font = Font {
             data,
             glyf,
@@ -360,21 +392,31 @@ impl<'a> Font<'a> {
     /// `glyph`'s outline, in font units; an empty one for a glyph with
     /// nothing to draw. None if its data is broken.
     pub fn outline(&self, glyph: u16) -> Option<Outline> {
+        self.outline_within(glyph, usize::MAX)
+    }
+
+    /// `outline`, None if it has more than `max_points` points in all,
+    /// counting every part of a composite - stopped before they are made
+    /// (pdf-1's review, round 2: 256 parts of 65,535 points each is ~200
+    /// MB of points, from a glyph of a few kilobytes).
+    pub fn outline_within(&self, glyph: u16, max_points: usize) -> Option<Outline> {
         let mut outline = Outline::default();
-        self.add_glyph(glyph, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], &mut outline, 0)?;
+        let mut count = Count { parts: 0, points: 0, max_points };
+        self.add_glyph(glyph, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], &mut outline, 0, &mut count)?;
         Some(outline)
     }
 
     /// Adds `glyph`'s contours, transformed by `m` ([a, b, c, d, e, f]:
     /// x' = a x + c y + e, y' = b x + d y + f), to `outline`.
-    fn add_glyph(&self, glyph: u16, m: [f32; 6], outline: &mut Outline, depth: u32) -> Option<()> {
-        if depth > DEPTH_MAX {
+    fn add_glyph(&self, glyph: u16, m: [f32; 6], outline: &mut Outline, depth: u32, count: &mut Count) -> Option<()> {
+        count.parts += 1;
+        if depth > DEPTH_MAX || count.parts > PARTS_MAX {
             return None;
         }
         let Some(data) = self.glyph_data(glyph) else { return Some(()) };
         let contours = i16_at(data, 0)?;
         if contours >= 0 {
-            return self.add_simple(data, contours as usize, m, outline);
+            return self.add_simple(data, contours as usize, m, outline, count);
         }
         // A composite: other glyphs, each moved, perhaps scaled.
         const WORDS: u16 = 0x0001;
@@ -421,14 +463,14 @@ impl<'a> Font<'a> {
                 m[0] * dx + m[2] * dy + m[4],
                 m[1] * dx + m[3] * dy + m[5],
             ];
-            self.add_glyph(part, part_m, outline, depth + 1)?;
+            self.add_glyph(part, part_m, outline, depth + 1, count)?;
             if flags & MORE == 0 {
                 return Some(());
             }
         }
     }
 
-    fn add_simple(&self, data: &[u8], contours: usize, m: [f32; 6], outline: &mut Outline) -> Option<()> {
+    fn add_simple(&self, data: &[u8], contours: usize, m: [f32; 6], outline: &mut Outline, count: &mut Count) -> Option<()> {
         let mut ends = Vec::with_capacity(contours);
         for n in 0..contours {
             ends.push(u16_at(data, 10 + 2 * n)? as usize);
@@ -437,6 +479,10 @@ impl<'a> Font<'a> {
             Some(&last) => last + 1,
             None => return Some(()),
         };
+        count.points = count.points.saturating_add(points);
+        if count.points > count.max_points {
+            return None;
+        }
         let instructions = u16_at(data, 10 + 2 * contours)? as usize;
         let mut at = 12 + 2 * contours + instructions;
         // The flags, with their repeats.
@@ -992,6 +1038,65 @@ impl<'a> Fonts<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// pdf-1's review: a composite glyph naming itself as its parts,
+    /// many times, is refused after PARTS_MAX parts - not 1000^8.
+    #[test]
+    fn a_composite_of_itself_is_refused_quickly() {
+        let mut data = embedded::MONO.to_vec();
+        let table = |data: &[u8], tag: &[u8; 4]| {
+            let tables = u16_at(data, 4).unwrap() as usize;
+            let r = (0..tables).map(|n| 12 + 16 * n).find(|&r| &data[r..r + 4] == tag).unwrap();
+            (u32_at(data, r + 8).unwrap() as usize, u32_at(data, r + 12).unwrap() as usize)
+        };
+        let font = Font::parse(embedded::MONO).unwrap();
+        let glyph = font.glyph('a').unwrap();
+        // Glyph 'a''s data made a composite of 'a', MORE each time.
+        let (glyf, _) = table(&data, b"glyf");
+        let (start, end) = {
+            let f = Font::parse(&data).unwrap();
+            let d = f.glyph_data(glyph).unwrap();
+            let at = d.as_ptr() as usize - data.as_ptr() as usize;
+            (at, at + d.len())
+        };
+        assert!(start >= glyf && end - start >= 18);
+        data[start..start + 2].copy_from_slice(&(-1i16).to_be_bytes());
+        let mut at = start + 10;
+        while at + 8 <= end {
+            let more = if at + 16 <= end { 0x0020u16 } else { 0 };
+            data[at..at + 2].copy_from_slice(&(more | 0x0002).to_be_bytes());
+            data[at + 2..at + 4].copy_from_slice(&glyph.to_be_bytes());
+            data[at + 4..at + 6].copy_from_slice(&[0, 0]);
+            at += 6;
+        }
+        let f = Font::parse(&data).unwrap();
+        assert!(f.outline(glyph).is_none());
+        // And a glyph with more points than asked for is refused.
+        let font = Font::parse(embedded::MONO).unwrap();
+        let points = font.outline(glyph).unwrap().contours.iter().map(Vec::len).sum::<usize>();
+        assert!(points > 4);
+        assert!(font.outline_within(glyph, points).is_some());
+        assert!(font.outline_within(glyph, 4).is_none());
+    }
+
+    /// pdf-1: a font whose `cmap` is gone (as many a PDF's subsets) is
+    /// refused by `parse` and read by `parse_outlines`, its outlines and
+    /// advances the same.
+    #[test]
+    fn a_font_with_no_character_map_is_read_for_its_outlines() {
+        let mut data = embedded::MONO.to_vec();
+        let tables = u16_at(&data, 4).unwrap() as usize;
+        let record = (0..tables).map(|n| 12 + 16 * n).find(|&r| &data[r..r + 4] == b"cmap").unwrap();
+        data[record..record + 4].copy_from_slice(b"xmap");
+        assert!(Font::parse(&data).is_none());
+        let bare = Font::parse_outlines(&data).expect("outlines");
+        let whole = Font::parse(embedded::MONO).unwrap();
+        let a = whole.glyph('a').unwrap();
+        assert_eq!(bare.glyph('a'), None);
+        assert_eq!(bare.outline(a), whole.outline(a));
+        assert_eq!(bare.advance(a), whole.advance(a));
+        assert_eq!(bare.units_per_em, whole.units_per_em);
+    }
 
     #[test]
     fn a_character_map_alone_and_the_table_directory() {

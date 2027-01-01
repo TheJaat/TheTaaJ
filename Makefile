@@ -1243,6 +1243,10 @@ APP_PROGRAMS += gldemo
 APP_PROGRAMS += search
 # A reader of local web pages (K235's first step): HTML laid out in a window.
 APP_PROGRAMS += browse
+# PDF files in a window (pdf-1, K297): pdfview shows them, pdfrender -
+# started by it with nothing - reads and draws them.
+APP_PROGRAMS += pdfview
+APP_PROGRAMS += pdfrender
 # The time, a stopwatch and a timer (K236), on the toolkit.
 APP_PROGRAMS += clock
 # A month at a time (K236), on the toolkit.
@@ -2759,6 +2763,19 @@ paint64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/paint-test.sh $(ISO64_IMG) $(PAINT64_LOG).disk $(PAINT64_LOG)
 	@echo "paint64-test passed"
 
+# The PDF viewer (pdf-1, K297): PDFs made on the host by
+# tools/make-test-pdf.py, shown, moved through, zoomed and searched,
+# their pixels checked; a damaged file, an inflation bomb and deep
+# nesting contained; the renderer, run with nothing, probed for ways out
+# and made to crash, lie, spin and hog memory - each stopped, the system
+# fine after (scripts/pdf-test.sh).
+PDF64_LOG = $(BUILD_DIR)/pdf64.log
+.PHONY: pdf64-test
+pdf64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(PDF64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),pdfview pdfrender)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/pdf-test.sh $(ISO64_IMG) $(PDF64_LOG).disk $(PDF64_LOG)
+	@echo "pdf64-test passed"
+
 # The file chooser (K279, chooser-1): paint with no files saves, replaces
 # (asked first) and opens through the chooser's window; a second request
 # at once refused; a program that ends before its save is done leaves
@@ -3832,6 +3849,8 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a $(IPADIC_WORDS)
 	cd gfx && cargo test
 	cd ttf && cargo test --features c
 	cd image && cargo test --release --features c
+	@# The PDF renderer and viewer's logic (pdf-1), overflow checked.
+	cd pdf && cargo test
 	@# --features c: gui::ui, libtaajui's core and its C names (k275-capi-1).
 	cd gui && cargo test --features c
 	cd racecheck && cargo test
@@ -11374,6 +11393,7 @@ TEST64_PARTS = \
 	speech64-test \
 	video64-test \
 	paint64-test \
+	pdf64-test \
 	chooser64-test \
 	chooser-view64-test \
 	chooser-media64-test \

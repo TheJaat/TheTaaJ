@@ -1,6 +1,6 @@
 # The toolkit's stable interface (K275): gui/tests/toolkit_api.rs. Written by
 # TOOLKIT_LOCK=write cargo test --test toolkit_api - never by hand.
-version 3.2
+version 3.3
 app: App.pub format: Format
 app: App.pub glyphs: Option<Glyphs>
 app: App.pub looks: Looks
@@ -25,6 +25,7 @@ app: App::pub fn open_on(server: crate::Handle, title: &[u8], width: u32, height
 app: App::pub fn read(&mut self, form: &Form)
 app: App::pub fn saved(&self, kept: bool)
 app: App::pub fn say(&mut self, text: &str)
+app: App::pub fn scales(&mut self)
 app: App::pub fn take_drops(&mut self, kinds: Option<&str>) -> bool
 app: AppEvent.Chosen { status: gui::chooser::Status, name: String, file: Option<crate::files::File> }
 app: AppEvent.Close
