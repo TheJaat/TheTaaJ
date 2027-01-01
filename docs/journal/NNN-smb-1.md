@@ -152,6 +152,7 @@ All on MaK-WSL, 2027-01-01, under KVM.
 - **`fileserver`'s tests** (`cd fileserver && cargo test --release`): pass (415 and the rest), with `a_store_without_streams_refuses_them_at_the_open`.
 - **`servicefile`'s tests** (manifests and service files): pass. **`make idl-check`:** passes.
 - **The other boots,** on the final code: `netescape64-test` passed; `boot64-test` passed once its list of given names had `smb` (Bug 7). After code reviews 7-9 (streams refused, the libc and fileserver changes), `smb64-test` and `boot64-test` passed again on the final code; `netescape64-test` was last run before them.
+- **libc's `posix_spawn` change** (the input stream asked for before an O_CREAT file is made), on the final code: `make libc-test` passes, and the boots `basics64-test`, `conformance64-test` (api/spawn among the passing) and `netescape64-test` pass. `boot64-test` runs the C programs that spawn (`cexec`, `clib`, `cstdio`) and passed too. (`libcports64-test` is not in this tree.)
 - **Journal, marker and lanes checks:** `tools/journal-check.py`, `tools/marker-check.py` and `tools/lanes-check.py` pass.
 
 ## The goals
@@ -169,5 +170,7 @@ To run them:
 - `SAMBA_ROOT=~/opt/samba/root make smb64-test` runs the boot.
 - Without an smbd, both say SKIPPED (the host test "passed over") and exit 0. So a pass means something only where smbd exists.
 - smbd runs as whoever runs the test, on a free high port of 127.0.0.1, in its own process group.
+
+**Merging beside libc-conf-1** (on origin, not merged): it changes `libc/src/spawn.rs` too (about 280 lines), not the lines smb-1 changes. `git merge-tree` of the two merges spawn.rs cleanly; the only conflicts are `docs/who-does-what.md` and the `kernel` pointer, as with any two branches. Run `make libc-test` and `conformance64-test` after merging both.
 
 For the full test: `smb64-test` is in `test64`. Run it with `SAMBA_ROOT` set, or where Samba is installed. A failure at "the wrong password" or "mounted" on another Samba version would be Samba's NEGOTIATE (Bug 2's kind); read `build/smb64.log.smbd` and `build/smb64.log.d/samba/log/`. The crate's own tests need nothing but cargo.
