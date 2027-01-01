@@ -61,8 +61,13 @@ fn main() -> i64 {
             }
         }
         // One more, so a receiver asleep on the empty channel wakes and
-        // sees STOP.
-        let _ = taaj::send(to, &[0], &[]);
+        // sees STOP - tried again while the channel is full: dropped, the
+        // receiver drained the rest and waited for good, and the program
+        // never ended (stack-night-5's full test64: portrace64's dump had
+        // the receiver in a receive on an empty channel, main joining it).
+        while let Err(abi::Error::QueueFull) = taaj::send(to, &[0], &[]) {
+            taaj::yield_now();
+        }
     }) else {
         println!("portrace: FAILED - no sender");
         return 1;

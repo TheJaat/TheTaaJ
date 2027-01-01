@@ -891,8 +891,27 @@ fn lent_priority() {
     let server = taaj::thread::spawn(move || {
         nice(19);
         let mut request = [0u8; 8];
+        // The first request, the test's hello (below): answered, and the
+        // next waited for, in one call (CHANNEL_REPLY_RECEIVE). Lent
+        // nice 0 by the hello, this thread keeps that loan until it is in
+        // its channel's queue of waiters (ipc.rs `receive_serving`), so
+        // the busy threads cannot starve it before every later call can
+        // find it. With the answer copied straight to the waiting caller
+        // - the usual way - the kernel also joins the queue before the
+        // caller is woken and gives the loan back with interrupts off
+        // right after (threads.rs `wake_and_wait`): when the hello's call
+        // returns, the server is back at its own nice 19 for the plain
+        // request. (An answer queued because the caller was not yet
+        // waiting wakes it at once; the server, still lent, gets there a
+        // moment later - well before the plain request, 50 ms on.)
+        // Answered by a send and then a receive, the server could lose
+        // its CPU between the two still lent nice 0 and in no queue, and
+        // take the plain request with that loan: held back 100 ms there,
+        // it did (lend-stall-1).
+        let (length, _) = taaj::receive(server_end, &mut request, &mut []).expect("the hello");
+        assert_eq!(&request[..length], b"H", "the hello first");
+        let (mut length, _) = taaj::reply_receive(server_end, server_end, b"H", &[], &mut request, &mut [], None).map_err(|e| e.error).expect("a request");
         loop {
-            let (length, _) = taaj::receive(server_end, &mut request, &mut []).expect("a request");
             // Its own priority is its own while it serves: a loan is
             // not a change anyone else sees.
             let level = taaj::sched_get(abi::sched::THREAD, 0, abi::sched::PRIORITY).expect("its priority");
@@ -901,12 +920,24 @@ fn lent_priority() {
             if request[0] == b'Q' {
                 break;
             }
+            length = taaj::receive(server_end, &mut request, &mut []).expect("a request").0;
         }
     })
     .expect("the server");
-    // The server waiting for requests first: lowered to nice 19 once the
-    // busy threads wait for CPUs, it would never run to wait at all.
-    taaj::sleep_until_ns(taaj::monotonic_ns() + 20_000_000);
+    // The server waiting for requests first, before the busy threads
+    // take every CPU: at nice 19 it would otherwise never run to wait at
+    // all, and a call lends only to a server that waits at its end - a
+    // thread that has not yet is nobody the channel knows (lend-stall-1).
+    // A sleep of 20 ms was the wait once; on a busy host the server had
+    // not got to its receive by then, and the first call below stalled
+    // until something let a background thread run (30 s in one run, 282
+    // s with the server held back 100 ms). A call is the wait now, its
+    // answer a reply_receive (above): however late the server runs, it
+    // stays lent nice 0 until it is in its queue of waiters - in it
+    // already when this returns, as a rule (see the server).
+    let mut hello = [0u8; 8];
+    taaj::call(client, b"H", &[], &mut hello, &mut [], None).expect("the server's first answer");
+    assert_eq!(hello[0], b'H', "the server's first answer");
     let stop = Arc::new(AtomicBool::new(false));
     let mut busy = Vec::new();
     for _ in 0..BUSY {

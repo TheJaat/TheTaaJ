@@ -43,6 +43,15 @@
 //! `desktop.chrome-font` the same way, not waited for; the display
 //! watches it and draws in the new face at once. The row shows what is
 //! kept, read untrusted (`gui::look::kept_face`) as the window opens.
+//!
+//! "Wallpaper" (desktop-basics-1): a page of the desktop's picture - the
+//! drawn one or one of the sample pictures (`gui::wallpaper::SAMPLES`),
+//! and how it is laid: fill, fit or centre. Written to settingsd
+//! (`desktop.wallpaper`, `desktop.wallpaper-fit`), not waited for, as
+//! the Voice page writes; the display watches them and has `wallpaper`
+//! decode the picture and give it - the drawn one again if it cannot.
+//! Kept for the next start. Any other picture: `wallpaper PATH` in the
+//! terminal.
 
 #![no_std]
 #![no_main]
@@ -77,8 +86,9 @@ const WIDTH: u32 = 520;
 /// Sound button met here, each having made 464 alone; k127-settings-1's
 /// Keyboard access row made it 553 (one row and its gap, 45); and
 /// m8-small-1's Text row (subpixel text, K231) 598; ui-font-setting-1's
-/// Font row (K272) 643 - still within a 1024x768 screen under the panel.
-const HEIGHT: u32 = 643;
+/// Font row (K272) 643; desktop-basics-1's Desktop row (Wallpaper) 688
+/// - still within a 1024x768 screen under the panel (704 at most).
+const HEIGHT: u32 = 688;
 /// The heights asked for in turn when the screen is too short for the
 /// last (ui-font-setting-1): the window server refuses a window taller
 /// than the room under the panel, and has no way to say that room. 536
@@ -256,15 +266,20 @@ enum Part {
     /// access page's row `n`.
     Access,
     AccessSetting(usize, usize),
+    /// "Wallpaper", and the Wallpaper page's buttons: the drawn one
+    /// (None) or sample `n`; a fit.
+    Wallpaper,
+    Picture(Option<usize>),
+    Fit(gui::wallpaper::Fit),
 }
 
 /// The settings: a row each, "About this system", and the status line
 /// (the last widget).
 fn settings(bounds: gfx::Rect, face: &Result<Option<Face>, &'static str>) -> (Form, Vec<Part>) {
-    let mut sizes = Vec::from([Size::Fill(1); ROWS.len() + 4]);
+    let mut sizes = Vec::from([Size::Fill(1); ROWS.len() + 5]);
     sizes.push(Size::Fixed(24));
     // As roomy as the window's height allows (a short screen's is less).
-    let (margin, gap) = gui::widgets::spacing_to_fit(bounds.height, sizes.len() as u32, (ROWS.len() + 4) as u32, 24, ROW_LEAST);
+    let (margin, gap) = gui::widgets::spacing_to_fit(bounds.height, sizes.len() as u32, (ROWS.len() + 5) as u32, 24, ROW_LEAST);
     let parts = column(inset(bounds, margin), &sizes, gap);
     let mut widgets = Vec::new();
     let mut what = Vec::new();
@@ -302,11 +317,16 @@ fn settings(bounds: gfx::Rect, face: &Result<Option<Face>, &'static str>) -> (Fo
     widgets.push(Widget::Button(Button::new(places[2], b"Voice")));
     what.push(Part::Voice);
     let places = row(parts[ROWS.len() + 3], &[Size::Fixed(LABEL), Size::Fill(1)], 8);
+    widgets.push(Widget::Label { rect: places[0], text: String::from("Desktop") });
+    what.push(Part::Text);
+    widgets.push(Widget::Button(Button::new(places[1], b"Wallpaper")));
+    what.push(Part::Wallpaper);
+    let places = row(parts[ROWS.len() + 4], &[Size::Fixed(LABEL), Size::Fill(1)], 8);
     widgets.push(Widget::Label { rect: places[0], text: String::from("This system") });
     what.push(Part::Text);
     widgets.push(Widget::Button(Button::new(places[1], b"About this system")));
     what.push(Part::About);
-    widgets.push(Widget::Label { rect: parts[ROWS.len() + 4], text: String::from("Tab, Enter: from the keyboard") });
+    widgets.push(Widget::Label { rect: parts[ROWS.len() + 5], text: String::from("Tab, Enter: from the keyboard") });
     what.push(Part::Text);
     (Form::new(widgets), what)
 }
@@ -510,6 +530,72 @@ fn voice(bounds: gfx::Rect, now: &Result<speech::Voice, &'static str>) -> (Form,
     widgets.push(Widget::Button(Button::new(back[1], b"Back")));
     what.push(Part::Back);
     widgets.push(Widget::Label { rect: parts[parts.len() - 1], text: String::from("Heard at once, kept for the next start") });
+    what.push(Part::Text);
+    (Form::new(widgets), what)
+}
+
+/// The wallpaper kept: settingsd's two values, read untrusted - the
+/// picture as `SETTING` says (None: the drawn one), the fit.
+#[derive(Clone)]
+struct WallKept {
+    picture: Option<String>,
+    fit: gui::wallpaper::Fit,
+}
+
+fn kept_wallpaper() -> Result<WallKept, &'static str> {
+    use gui::wallpaper::{read, Choice, Fit, FIT_SETTING, SETTING};
+    let picture = match kept_value(SETTING)?.as_deref().map(read) {
+        Some(Some(Choice::Picture(path))) => Some(path),
+        _ => None,
+    };
+    let fit = kept_value(FIT_SETTING)?.as_deref().and_then(Fit::read).unwrap_or_default();
+    Ok(WallKept { picture, fit })
+}
+
+/// The Wallpaper page's first line.
+fn wallpaper_text(now: &Result<WallKept, &'static str>) -> String {
+    match now {
+        Ok(kept) => alloc::format!("Wallpaper: {}, {}", gui::wallpaper::shown(kept.picture.as_deref()), kept.fit.word()),
+        Err(why) => alloc::format!("Wallpaper: not known ({why})"),
+    }
+}
+
+/// The Wallpaper page (desktop-basics-1): what is kept, a row of
+/// pictures (drawn, the samples), a row of fits, how to keep any other
+/// picture, "Back", and its status line (the last widget).
+fn wallpaper(bounds: gfx::Rect, now: &Result<WallKept, &'static str>) -> (Form, Vec<Part>) {
+    let parts = column(inset(bounds, 16), &[Size::Fixed(24), Size::Fixed(33), Size::Fixed(33), Size::Fixed(24), Size::Fill(1), Size::Fixed(28), Size::Fixed(24)], 12);
+    let mut widgets = Vec::new();
+    let mut what = Vec::new();
+    widgets.push(Widget::Label { rect: parts[0], text: wallpaper_text(now) });
+    what.push(Part::Text);
+    // 84: "Picture", 7 characters of 12 pixels.
+    let mut sizes = Vec::from([Size::Fixed(84)]);
+    sizes.extend([Size::Fill(1); 1 + gui::wallpaper::SAMPLES.len()]);
+    let places = row(parts[1], &sizes, 8);
+    widgets.push(Widget::Label { rect: places[0], text: String::from("Picture") });
+    what.push(Part::Text);
+    widgets.push(Widget::Button(Button::new(places[1], b"Drawn")));
+    what.push(Part::Picture(None));
+    for (n, (word, _)) in gui::wallpaper::SAMPLES.iter().enumerate() {
+        widgets.push(Widget::Button(Button::new(places[2 + n], word.as_bytes())));
+        what.push(Part::Picture(Some(n)));
+    }
+    let mut sizes = Vec::from([Size::Fixed(84)]);
+    sizes.extend([Size::Fill(1); gui::wallpaper::Fit::ALL.len()]);
+    let places = row(parts[2], &sizes, 8);
+    widgets.push(Widget::Label { rect: places[0], text: String::from("Fit") });
+    what.push(Part::Text);
+    for (n, fit) in gui::wallpaper::Fit::ALL.iter().enumerate() {
+        widgets.push(Widget::Button(Button::new(places[1 + n], fit.label().as_bytes())));
+        what.push(Part::Fit(*fit));
+    }
+    widgets.push(Widget::Label { rect: parts[3], text: String::from("Any picture: wallpaper PATH") });
+    what.push(Part::Text);
+    let back = row(parts[5], &[Size::Fill(1), Size::Fixed(100)], 8);
+    widgets.push(Widget::Button(Button::new(back[1], b"Back")));
+    what.push(Part::Back);
+    widgets.push(Widget::Label { rect: parts[6], text: String::from("Shown at once, kept for the next start") });
     what.push(Part::Text);
     (Form::new(widgets), what)
 }
@@ -835,6 +921,8 @@ fn main() -> i64 {
     let mut access_now: Result<AccessKept, &'static str> = Err("not read");
     // The voice kept, while its page is shown.
     let mut voice_now: Result<speech::Voice, &'static str> = Err("not read");
+    // The wallpaper kept, while its page is shown.
+    let mut wall_now: Result<WallKept, &'static str> = Err("not read");
     let mut keeping = volume_keeping();
     let mut face_keeping = face_keeping();
     app.draw(&form);
@@ -1011,6 +1099,39 @@ fn main() -> i64 {
                             }
                             app.say(&said);
                         }
+                    }
+                    Part::Wallpaper => {
+                        wall_now = kept_wallpaper();
+                        (form, what) = wallpaper(app.bounds(), &wall_now);
+                        let text = wallpaper_text(&wall_now);
+                        log!("wallpaper: {text}");
+                        app.say(&text);
+                    }
+                    Part::Picture(_) | Part::Fit(_) => {
+                        use gui::wallpaper::{DRAWN, FIT_SETTING, SAMPLES, SETTING};
+                        let (setting, value, word) = match what[index] {
+                            Part::Picture(Some(n)) => (SETTING, SAMPLES[n].1, SAMPLES[n].0),
+                            Part::Picture(None) => (SETTING, DRAWN, "drawn"),
+                            Part::Fit(fit) => (FIT_SETTING, fit.word(), fit.word()),
+                            _ => unreachable!(),
+                        };
+                        let kept = keep_setting(&alloc::format!("{setting}={value}"));
+                        log!("asked: wallpaper {word} ({setting}={value}){}", if kept { "" } else { " - not taken by settingsd" });
+                        if let (true, Ok(now)) = (kept, wall_now.as_mut()) {
+                            match what[index] {
+                                Part::Fit(fit) => now.fit = fit,
+                                Part::Picture(None) => now.picture = None,
+                                _ => now.picture = Some(String::from(value)),
+                            }
+                        }
+                        if let Some(Widget::Label { text, .. }) = form.widgets.first_mut() {
+                            *text = wallpaper_text(&wall_now);
+                        }
+                        let said = if kept { alloc::format!("Wallpaper: {word}") } else { String::from("Wallpaper: not kept (no settings service)") };
+                        if let Some(Widget::Label { text, .. }) = form.widgets.last_mut() {
+                            text.clone_from(&said);
+                        }
+                        app.say(&said);
                     }
                     Part::Text => {}
                 }

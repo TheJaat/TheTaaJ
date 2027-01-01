@@ -129,6 +129,14 @@ const CONTROL_NEEDED: usize = QUEUE_AREA + 4096;
 const _: () = assert!(CONTROL_ANSWER < CONTROL_NEEDED);
 /// How long the card has to answer the control command: ticks.
 const CONTROL_WAIT: u32 = 100;
+/// Frames put in a transmit queue before the card is told of them
+/// (net-fast-1): told once a batch - when the service has sent what it
+/// had (`Card::kick`) - or every this many on the way, so that the card
+/// starts on a long batch while the rest is copied. Each doorbell is an
+/// exit to the hypervisor: one a frame was 45% of the CPUs' time in TCP
+/// out (net-fast-1's profile). Linux's virtio-net does the same
+/// (`xmit_more`: the doorbell after the last packet of a batch).
+const KICK_AFTER: u16 = 32;
 
 // A frame and its note fit a buffer.
 // Each transmit buffer is a slot of `transmit_free` (at most SLOTS_MAX).
@@ -376,6 +384,9 @@ struct Pair {
     /// not on a stack, nor moved with the card).
     joiner: Joiner,
     joined: alloc::boxed::Box<[u8]>,
+    /// Frames put in the transmit queue that the card has not been told
+    /// of yet (net-fast-1: `kick`).
+    unkicked: u16,
 }
 
 impl Pair {
@@ -390,6 +401,7 @@ impl Pair {
             area,
             joiner: Joiner::new(header, merged, RECEIVE_BUFFERS as u16),
             joined: alloc::vec![0u8; nic::JOINED_MAX].into_boxed_slice(),
+            unkicked: 0,
         }
     }
 
@@ -448,10 +460,25 @@ impl Pair {
             offered = true;
         }
         taaj::device::check_queue("nic", "receive", &self.receive);
-        if offered {
+        // With the event index (net-fast-1), only if the card asked: it
+        // ran short of buffers and is waiting for more. Without, always.
+        if offered && self.receive.should_notify() {
             registers.notify(self.receive_queue());
         }
         offered
+    }
+
+    /// Tells the card of the frames put in the transmit queue since the
+    /// last time (net-fast-1) - with the event index, only if it asked:
+    /// a card still sending looks at the queue again by itself.
+    fn kick(&mut self, registers: Registers) {
+        if self.unkicked == 0 {
+            return;
+        }
+        self.unkicked = 0;
+        if self.transmit.should_notify() {
+            registers.notify(self.transmit_queue());
+        }
     }
 
     /// Whether the next frame, whatever it is, has the buffers it needs:
@@ -479,10 +506,14 @@ impl Pair {
     /// card has been asked to say when a buffer comes back. (Asked first
     /// and looked at after: a buffer handed back between the two would
     /// otherwise be one nobody is told about.)
-    fn transmit_full(&mut self, accepted: u32) -> bool {
+    fn transmit_full(&mut self, registers: Registers, accepted: u32) -> bool {
         if self.room(accepted) {
             return false;
         }
+        // Full: the card told of every frame in the queue, so that it
+        // sends them while the driver waits for room (with TSO a few
+        // long frames fill the queue before KICK_AFTER is reached).
+        self.kick(registers);
         self.transmit.quiet(false);
         self.take_sent(accepted);
         if self.room(accepted) {
@@ -546,13 +577,19 @@ impl Pair {
             // below.
             unsafe {
                 let at = self.area.memory.add(offset);
-                at.write_bytes(0, size);
                 let end = from + size;
                 // The frame's part of this run (the note's is written
-                // after, below; what is past the frame is padding: zeroes).
+                // after, below).
                 let (first, last) = (from.max(header) - header, end.saturating_sub(header).min(frame.len()));
                 if last > first {
                     frame.copy_to_raw(first, at.add(header + first - from), last - first);
+                }
+                // What is past the frame is padding: zeroes - only that
+                // part zeroed (net-fast-1: every byte was, before the
+                // copy wrote over it, a second pass over every frame).
+                let padding = (header + frame.len()).max(from);
+                if end > padding {
+                    at.add(padding - from).write_bytes(0, end - padding);
                 }
             }
             *chunk = Buffer { physical: self.area.physical + offset as u64, length: size as u32, device_writes: false };
@@ -581,7 +618,12 @@ impl Pair {
         if let Some(slot) = self.sent_in.0.get_mut(descriptor as usize) {
             *slot = held;
         }
-        registers.notify(self.transmit_queue());
+        // The card is told at the batch's end (`Card::kick`), or now if
+        // the batch is long (net-fast-1).
+        self.unkicked += 1;
+        if self.unkicked >= KICK_AFTER {
+            self.kick(registers);
+        }
         true
     }
 }
@@ -834,17 +876,33 @@ impl Card {
         }
         let mut card =
             Card { registers, active: 1, pairs, accepted, address, link_up: net::link_up(accepted, status), header, entries, seen: 0, used: 0, control: None, rss: None, steering: 0 };
+        // The event index (net-fast-1), agreed for every queue at once:
+        // each told before its first request.
+        let event_idx = accepted & virtio::ring::FEATURE_EVENT_IDX != 0;
+        if event_idx {
+            println!("[nic] event index: a doorbell only when the card asks for one, an interrupt only when the driver does (EVENT_IDX)");
+        }
         for pair in card.pairs.iter_mut() {
+            if event_idx {
+                pair.receive.use_event_idx();
+                pair.transmit.use_event_idx();
+            }
             // Sent frames are looked for when a buffer is wanted, not
             // when the card says so: no interrupt needed for them.
             pair.transmit.quiet(true);
             for buffer in 0..RECEIVE_BUFFERS {
                 pair.offer(buffer);
             }
+            // Told always (the card has not looked at the queue yet);
+            // asked first, so that the next question starts from here.
+            let _ = pair.receive.should_notify();
             card.registers.notify(pair.receive_queue());
         }
         let wanted = card.pairs.len() as u16;
         if let Some(mut control) = control.filter(|_| wanted > 1) {
+            if event_idx {
+                control.queue.use_event_idx();
+            }
             control.queue.quiet(true);
             if control.pairs_set(card.registers, wanted) {
                 card.active = wanted;
@@ -1203,10 +1261,10 @@ impl Card {
     /// which may be that pair's - and then the card has been asked to
     /// say when one comes back on it.
     fn transmit_full(&mut self) -> bool {
-        let accepted = self.accepted;
+        let (accepted, registers) = (self.accepted, self.registers);
         let mut full = false;
         for pair in self.active() {
-            full |= pair.transmit_full(accepted);
+            full |= pair.transmit_full(registers, accepted);
         }
         full
     }
@@ -1216,6 +1274,15 @@ impl Card {
         let accepted = self.accepted;
         for pair in self.active() {
             pair.take_sent(accepted);
+        }
+    }
+
+    /// Tells the card of every frame put in a transmit queue and not yet
+    /// told of (net-fast-1): every pair's, used or not.
+    fn kick(&mut self) {
+        let registers = self.registers;
+        for pair in &mut self.pairs {
+            pair.kick(registers);
         }
     }
 
@@ -1265,18 +1332,24 @@ impl Card {
 }
 
 /// Whether a frame received was checked (K58), from its note's flags:
-/// by the card, or - from another guest of the same host, or a segment
-/// the host joined - its checksum still to be finished, here, which
-/// makes it checked too.
-fn checked(accepted: u32, note: &[u8], frame: &mut [u8]) -> bool {
+/// by the card, or - from this host or another guest of it, or a
+/// segment the host joined - its checksum left unfinished (NEEDS_CSUM):
+/// such bytes never crossed a wire, and the host vouches for them, so
+/// they count as checked without being summed, as Linux takes them
+/// (CHECKSUM_PARTIAL, net-fast-2: summing every byte of 64 KiB joined
+/// segments was the card service's busiest work on a tap). The sum's
+/// place is left as it came (the pseudo-header's part): nothing here
+/// reads it, nor sends the frame on. Only if the note's place for it
+/// fits the frame.
+fn checked(accepted: u32, note: &[u8], frame: &[u8]) -> bool {
     if accepted & net::FEATURE_GUEST_CSUM == 0 {
         return false;
     }
     let flags = note.first().copied().unwrap_or(0);
     match note.get(net::HEADER_CSUM_START..net::HEADER_CSUM_OFFSET + 2) {
         Some(&[a, b, c, d]) if flags & net::FLAG_NEEDS_CSUM != 0 => {
-            let hint = nic::Hint { checksum_start: u16::from_le_bytes([a, b]), checksum_offset: u16::from_le_bytes([c, d]), segment: 0 };
-            hint.finish(frame)
+            let (start, offset) = (usize::from(u16::from_le_bytes([a, b])), usize::from(u16::from_le_bytes([c, d])));
+            start + offset + 2 <= frame.len()
         }
         _ => flags & net::FLAG_DATA_VALID != 0,
     }
@@ -1397,6 +1470,10 @@ impl nic_service::Card for Card {
 
     fn transmit_full(&mut self) -> bool {
         Card::transmit_full(self)
+    }
+
+    fn kick(&mut self) {
+        Card::kick(self);
     }
 
     fn interrupt_seen(&mut self) {

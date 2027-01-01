@@ -42,7 +42,7 @@ A framebuffer is a wall of light bulbs wired to a grid of switches on a table: f
 
 The bootloader asks the firmware for a 32-bit mode (BIOS VBE or UEFI GOP, see [chapter 02](02-booting.md)) and gives the kernel a description. Since entry 011 the kernel no longer draws: it wraps the framebuffer in a device memory object, and sends init the description and the handle. init starts `display`, which maps it and draws from ring 3. The description travels as this structure in the kernel's ABI crate:
 
-`kernel/abi/src/lib.rs:2802-2813`
+`kernel/abi/src/lib.rs:5559-5570`
 
 ```rust
 pub struct FramebufferInfo {

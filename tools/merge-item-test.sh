@@ -19,7 +19,21 @@
 # changes - TheKernel's main too (merge-stop-1). SCRATCH is any directory to work in;
 # nothing outside it is written. Each check prints yes, or NO.
 set -u
-S=$(cd "$1" && pwd)
+# SCRATCH checked first, before anything is run (stack-batch-1). Run
+# without it on 2026-12-29 (stack-night-5's merge), `set -u` stopped only
+# the command substitution below and setup's subshell: S was left empty,
+# and the cases went on in the real tree - a test commit and an mt-test
+# branch in TheTaaJ and the kernel module, user.email and
+# submodule.kernel.url written into their configs. A directory that cannot
+# be entered leaves S empty the same way, so that stops here too.
+if [ $# -lt 1 ] || [ -z "$1" ]; then
+    echo "usage: sh tools/merge-item-test.sh SCRATCH - SCRATCH is a directory to work in; nothing outside it is written" >&2
+    exit 2
+fi
+S=$(cd "$1" && pwd) && [ -n "$S" ] || {
+    echo "merge-item-test.sh: cannot enter the SCRATCH directory '$1'" >&2
+    exit 2
+}
 CI=$(cd "$(dirname "$0")/.." && pwd)
 
 # The marker, in two pieces: merge-item.py numbers it on the lines a

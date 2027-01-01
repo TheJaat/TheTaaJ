@@ -1105,7 +1105,7 @@ blocked, not on what**: the next step is a kernel dump that names each
 blocked thread's wait (its handles and what it waits for), so the next
 hang says whether cmake waits on the child's process handle (an end not
 told) or on a pipe or poll (EOF or SIGCHLD lost). Not round 2's.
-- **Found (cmake-hang-1, docs/journal/NNN-cmake-hang-1.md)**: none of
+- **Found (cmake-hang-1, docs/journal/1562-cmake-hang-1.md)**: none of
   those - a SIGCHLD handler's write() waiting for the heap's lock its own
   thread held. libuv's handler unlocks its blocking lock pipe with a
   write; libc's write_stream allocated its message, so a SIGCHLD landing

@@ -276,7 +276,7 @@ pub fn capabilities(config: &mut impl ConfigSpace, address: Address) -> Vec<(u8,
 
 **Without a bus: virtio-mmio on AArch64.** Entry 058 found that QEMU's tree lists 32 virtio places at `0xa000000`-`0xa004000`, 0x200 bytes each, always. The kernel maps the whole stretch once and asks each place what it is. The question is in the `virtio` crate, written to take *a way to read a register* instead of an address:
 
-`virtio/src/lib.rs:159-176`
+`virtio/src/lib.rs:181-198`
 ```rust
     /// Reads what is at one place, through `read` (a register offset in,
     /// its value out). The order matters: nothing but the magic number
@@ -868,7 +868,7 @@ Notes:
 
 **Volatile and fences in the drivers.** The virtio queue publishes a request only after everything it names is in memory:
 
-`virtio/src/lib.rs:736-755`
+`virtio/src/lib.rs:1042-1061`
 ```rust
         // Into the available ring - and only then make it visible by
         // moving the index: the device may look the moment it moves.
@@ -1266,7 +1266,7 @@ Where it stops being accurate: in a restaurant the kitchen and the waiter see th
 
 **The queue** is in the `virtio` crate, pure logic over a pointer to the queue's memory. Free descriptors form a linked list through their own `next` fields, so the queue needs no memory beyond the ring itself. The layout of a legacy queue:
 
-`virtio/src/lib.rs:481-493`
+`virtio/src/lib.rs:662-674`
 ```rust
 impl Layout {
     /// Descriptors, then the available ring, then - on the next page -
@@ -1285,23 +1285,58 @@ impl Layout {
 
 A `const fn` can be evaluated at compile time when its arguments are constants.
 
-Taking a finished request back: read the used index, and only *after* seeing it changed, read the entry (a fence between), then return the chain's descriptors to the free list:
+Taking a finished request back: read the used index, and only *after* seeing it changed, read the entry (a fence between), then return the chain's descriptors to the free list. Both things the device writes there are checked (virtio-used-1), and with the event index (doorbell-1) the driver, finding nothing, asks to be interrupted at the next entry and then looks once more, so that an entry the device wrote meanwhile is not left without an interrupt:
 
-`virtio/src/lib.rs:630-642`
+`virtio/src/lib.rs:1064-1111`
 ```rust
     /// A request the device has finished: (its id, bytes it wrote). Its
     /// descriptors are free again.
+    ///
+    /// Only two things here come from the device, and both are checked
+    /// (virtio-used-1): the id - the head of a chain that is with the
+    /// device, or the entry is skipped - and the length - at most what
+    /// the chain lets it write, or cut to that. Freeing walks the
+    /// driver's own record of the chain, never the descriptor table. A
+    /// used index more than a ring ahead of what was taken breaks the
+    /// queue: None from then on.
     pub fn take_used(&mut self) -> Option<(u16, u32)> {
-        // What the device wrote, read from memory rather than from a
-        // line the CPU still held (K164).
-        self.sync_rings(self.layout.used, 4 + 8 * self.layout.size as usize, false);
-        if self.read16(self.layout.used + 2) == self.last_used {
-            return None;
-        }
-        fence(Ordering::SeqCst); // read the entry only after seeing the index
-        let entry = self.layout.used + 4 + 8 * (self.last_used % self.layout.size) as usize;
-        let (id, length) = (self.read32(entry) as u16, self.read32(entry + 4));
-        self.last_used = self.last_used.wrapping_add(1);
+        loop {
+            if self.broken {
+                return None;
+            }
+            // What the device wrote, read from memory rather than from a
+            // line the CPU still held (K164).
+            self.sync_rings(self.layout.used, 4 + 8 * self.layout.size as usize, false);
+            let index = self.read16(self.layout.used + 2);
+            if index == self.last_used {
+                if !self.event_idx || self.quiet {
+                    return None;
+                }
+                // Interrupt me at the next entry (EVENT_IDX, doorbell-
+                // 1) - then look once more: an entry the device wrote
+                // before it could see this word was judged by the old
+                // one, and may have raised no interrupt. Seen here, it
+                // is taken now; otherwise the device sees the new word
+                // before its next entry (the fence), and interrupts.
+                let at = self.used_event_at();
+                self.write16(at, self.last_used);
+                fence(Ordering::SeqCst);
+                self.sync_rings(at, 2, true);
+                self.sync_rings(self.layout.used + 2, 2, false);
+                if self.read16(self.layout.used + 2) == self.last_used {
+                    return None;
+                }
+                continue;
+            }
+            if index.wrapping_sub(self.last_used) > self.layout.size {
+                self.broken = true;
+                self.lies = self.lies.saturating_add(1);
+                return None;
+            }
+            fence(Ordering::SeqCst); // read the entry only after seeing the index
+            let entry = self.layout.used + 4 + 8 * (self.last_used % self.layout.size) as usize;
+            let (id, length) = (self.read32(entry), self.read32(entry + 4));
+            self.last_used = self.last_used.wrapping_add(1);
 ```
 
 The ring indexes are 16-bit and wrap: `wrapping_add` makes 65535 + 1 = 0 on purpose. A host test sends 70,000 requests so that they wrap.
@@ -1841,12 +1876,17 @@ Where it stops being accurate: the pigeonholes are shared at the level of cache 
 
 **virtio-net** (`nic`, entry 062) has two virtqueues: receive, kept full of 32 empty buffers, and transmit, with 8 buffers. A frame bigger than one message (1024 bytes) travels between programs as `PART` + `LAST` messages, with `DROP` for a half-sent frame. The details of the frame protocol and the network stack above it are in [14-networking](14-networking.md).
 
-**The Intel e1000** (entry 087) is the card QEMU, VirtualBox and VMware give by default (82540EM), plus the 82574L. The `e1000` crate holds the registers, descriptors and `Card<B: Bus>`; the client side is `taaj::nic_service`, shared by `nic` and `e1000` as `block_service` is shared by the disk drivers. Receiving walks the ring from `rx_next` while DD is set, reads the rest of the descriptor only after the fence, and gives each descriptor back by clearing DD and writing RDT:
+**The Intel e1000** (entry 087) is the card QEMU, VirtualBox and VMware give by default (82540EM), plus the 82574L. The `e1000` crate holds the registers, descriptors and `Card<B: Bus>`; the client side is `taaj::nic_service`, shared by `nic` and `e1000` as `block_service` is shared by the disk drivers. Receiving walks the ring from `rx_next` while DD is set, reads the rest of the descriptor only after the fence, and gives each descriptor back by clearing DD, then writes RDT once for all it took - or, as the driver asks (`give_back_in_batches`), once 16 are untold, as Linux's e1000e does (net-fast-1: each register write is an exit to the hypervisor):
 
-`e1000/src/lib.rs:504-545`
+`e1000/src/lib.rs:643-697`
 ```rust
     pub fn receive(&mut self, mut pass: impl FnMut(Option<&[u8]>, bool)) -> usize {
         let mut taken = 0;
+        // The last descriptor given back: the card told once, at the end
+        // (net-fast-1; a register write is an exit to the hypervisor, and
+        // Linux's e1000 too writes RDT once for many) - with
+        // `give_back_in_batches`, only once RX_TELL_AFTER are untold.
+        let mut given = None;
         while taken < RX_DESCRIPTORS {
             let at = layout::RX_RING + self.rx_next * desc::SIZE;
             let status = self.dma.read8(at + desc::RX_STATUS);
@@ -1859,7 +1899,15 @@ Where it stops being accurate: the pigeonholes are shared at the level of cache 
             let length = usize::from(self.dma.read16(at + desc::LENGTH)).min(BUFFER);
             let errors = self.dma.read8(at + desc::RX_ERRORS);
             let whole = status & desc::EOP != 0;
-            // ...
+            // Checked: the card looked at both sums (it did not say to
+            // ignore it), and found no error in either. A sum it found
+            // wrong is not a reason to drop the frame: it goes on
+            // unchecked, and is checked again in software - QEMU's
+            // 82574L calls some right ones wrong (K58: losing them took
+            // TCP in from 26 MB/s to 4).
+            let sums_wrong = errors & (desc::RX_TCPE | desc::RX_IPE) != 0;
+            let checked = !sums_wrong && status & desc::RX_IXSM == 0 && status & (desc::RX_TCPCS | desc::RX_IPCS) == desc::RX_TCPCS | desc::RX_IPCS;
+            let errors = errors & !(desc::RX_TCPE | desc::RX_IPE);
             if whole && !self.rx_discarding && errors == 0 {
                 pass(Some(self.dma.slice(layout::RX_BUFFERS + self.rx_next * BUFFER, length)), checked);
             } else if whole {
@@ -1872,20 +1920,30 @@ Where it stops being accurate: the pigeonholes are shared at the level of cache 
 
             // Given back: status cleared, then it is the card's again.
             self.dma.write8(at + desc::RX_STATUS, 0);
-            fence(Ordering::Release);
-            self.bus.write(reg::RDT, self.rx_next as u32);
+            given = Some(self.rx_next);
             self.rx_next = (self.rx_next + 1) % RX_DESCRIPTORS;
             taken += 1;
+        }
+        self.rx_untold += taken;
+        if let Some(last) = given {
+            if !self.rx_batching || self.rx_untold >= RX_TELL_AFTER {
+                self.rx_untold = 0;
+                // Every status cleared before the card may take them again.
+                fence(Ordering::Release);
+                self.bus.write(reg::RDT, last as u32);
+            }
         }
         taken
     }
 ```
 
-`impl FnMut(...)` is a closure the function may call several times and that may change what it captured; the driver passes one that hands each frame to the service. `Acquire` and `Release` fences are the one-directional forms: nothing after an acquire may move before it, nothing before a release may move after it. The loop is bounded by `RX_DESCRIPTORS` on purpose (see the table). The skipped lines read the card's checksum flags; that is later work (K58) than entry 087, whose first version left all checksums to the network stack.
+`impl FnMut(...)` is a closure the function may call several times and that may change what it captured; the driver passes one that hands each frame to the service. `Acquire` and `Release` fences are the one-directional forms: nothing after an acquire may move before it, nothing before a release may move after it. The loop is bounded by `RX_DESCRIPTORS` on purpose (see the table). The lines that read the card's checksum flags are later work (K58) than entry 087, whose first version left all checksums to the network stack.
 
-Setting up follows the manual's order: reset (CTRL.RST; this makes the card forget everything an earlier driver gave it, which makes a restart safe), mask interrupts, read the MAC address from RAL0/RAH0, link up, the receive ring (RDT = 31 of 32), the transmit ring.
+Setting up follows the manual's order: reset (CTRL.RST; this makes the card forget everything an earlier driver gave it, which makes a restart safe), mask interrupts, read the MAC address from RAL0/RAH0, link up, the receive ring (RDT = 255 of 256 since net-fast-1; 31 of 32 before), the transmit ring.
 
-Interrupts: the 82540EM has no MSI, only a pin, so its driver **polls** every tick (10 ms). The 82574L has MSI and MSI-X; the driver asks for MSI only, because MSI-X mode needs per-cause routing (the IVAR register) that this driver does not program. A difference from virtio that changed a test: the e1000 filters frames by destination address itself, so the driver never sees frames for other cards.
+Interrupts: the 82540EM has no MSI, only a pin, so its driver **polls** every tick (10 ms). The 82574L has MSI and MSI-X; the driver asks for MSI only, because MSI-X mode needs per-cause routing (the IVAR register) that this driver does not program. (Later, K79 gave the 82574L MSI-X: a vector each for receive, transmit and the rest.) A difference from virtio that changed a test: the e1000 filters frames by destination address itself, so the driver never sees frames for other cards.
+
+**Fewer exits** (net-fast-1). Every register access is an exit to the hypervisor, so the driver makes as few as Linux's e1000e does: TDT is written once a batch of frames (`batch_sends`, `kick`), not once a frame; RDT once 16 receive buffers are given back (`give_back_in_batches`); and an MSI-X vector of the queues alone is answered without reading ICR (`queue_interrupt_seen`), whose causes cleared themselves. The rings grew to 256 descriptors each way, so that a 64 KiB window of frames fits the receive ring and the transmit ring holds 25 of the longest segments to cut up (it held one). On QEMU's 82574L (bench-1's machine) this took TCP in from about 75 MB/s to 470 and out from 40 to 260, both now ahead of Linux's e1000e driver on the same card (about 260 and 230). Asking for a send-done interrupt only while the transmit ring is full, as virtio's queue does, was tried and left out: a reply then took a quarter longer, for no more throughput.
 
 ### Why this way
 
@@ -2163,59 +2221,63 @@ Where it stops being accurate: a job centre places everyone it can. TheTaaJ driv
 
 ### How TheTaaJ does it
 
-Entry 260 (K76) replaced `init`'s chain of `if`s with one table in the `devices` crate. Each row is a driver's name, its kind, its DMA pages and what it matches; the first matching row wins, so particular rows come first:
+Entry 260 (K76) replaced `init`'s chain of `if`s with one table in the `devices` crate, and k76-devmgr-1 made the table data: a text file, `devices/drivers.table`, which the crate reads when it is built (`table::parse`, in a `const`) and checks (`table::check`: a row that disagrees with a driver's own DMA layout stops the build, not the boot). Each row is a driver's name, its kind, its DMA pages and what it matches; the first matching row wins, so particular rows come first:
 
-`devices/src/lib.rs:80-94`
+`devices/drivers.table:71-82`
+```
+# Disks. blk: its virtqueue and the requests' headers (36 KiB), then
+# 128 KiB for each of the 8 requests it has in flight at most (K10) -
+# BLK_DMA_PAGES. A transitional disk (the legacy id, which also speaks the
+# modern interface) or a modern-only one (K81): blk speaks both.
+driver blk      disk 265 pci-ids 1af4 1001 1042
+driver blk      disk 265 mmio 2
+# ahci: the command list, received FISes and 8 command tables in a page,
+# then 128 KiB for each of 8 NCQ commands (K9; ahci::layout::needed_for).
+driver ahci     disk 257 pci-class 01 06 01
+# nvme: admin and I/O queues, a PRP list, 128 KiB and two edge pages for
+# each of 8 commands, a page for a block a write keeps part of (K8, K10).
+driver nvme     disk 286 pci-class 01 08 02
+```
+
+Each row's MATCH words become one of these:
+
+`devices/src/lib.rs:181-202`
 ```rust
-/// How a row matches a device.
+/// How a row matches a device (`drivers.table`'s MATCH words).
 #[derive(Debug, Clone, Copy)]
 pub enum Match {
-    /// A PCI function with this vendor, and one of these device numbers.
-    PciIds(u16, &'static [u16]),
-    /// A PCI function of this class, subclass and interface.
+    /// `pci-ids`: a PCI function with this vendor, and one of these
+    /// device numbers.
+    PciIds(u16, table::Ids),
+    /// `pci-class`: a PCI function of this class, subclass and interface.
     PciClass(u8, u8, u8),
-    /// A PCI function of this class and subclass, any interface: HD
-    /// Audio controllers say 0, or 0x80 for a vendor's own (K47).
+    /// `pci-subclass`: a PCI function of this class and subclass, any
+    /// interface: HD Audio controllers say 0, or 0x80 for a vendor's own
+    /// (K47).
     PciSubclass(u8, u8),
-    /// An Intel network card of a model the e1000 driver knows.
-    IntelCard,
-    /// A virtio device in memory of this kind, version 1 or 2.
+    /// `pci-list`: a PCI function in a driver's own list of models
+    /// (intel-display: Intel's built-in graphics, k217-kms-1).
+    PciList(table::List),
+    /// `mmio`: a virtio device in memory of this kind, version 1 or 2.
     Mmio(u32),
+    /// `dt`: a device-tree node (AArch64's and RISC-V's boards) whose
+    /// `compatible` list names this, as "vendor,device" (K76 step 2).
+    /// Not virtio's own "virtio,mmio": those are matched by their kind.
+    Dt(&'static str),
 }
 ```
 
-`devices/src/lib.rs:175-197`
+`devices/src/lib.rs:314-315`
 ```rust
-/// The drivers, the more particular first.
-pub const DRIVERS: &[Driver] = &[
-    // The virtqueue and the requests' headers - 36 KiB - then room for
-    // abi::block::SECTORS_MAX sectors (128 KiB) for each request in
-    // flight (user/src/bin/blk.rs): BLK_DMA_PAGES.
-    // A transitional disk (the legacy ids, which also speaks the modern
-    // interface) or a modern-only one (K81): blk speaks both.
-    Driver {
-        name: "blk",
-        kind: Kind::Disk,
-        dma_pages: BLK_DMA_PAGES,
-        matches: Match::PciIds(virtio::PCI_VENDOR, &[virtio::PCI_DEVICE_BLOCK, virtio::modern::PCI_DEVICE_BLOCK]),
-    },
-    Driver { name: "blk", kind: Kind::Disk, dma_pages: BLK_DMA_PAGES, matches: Match::Mmio(virtio::mmio::DEVICE_BLOCK) },
-    // A page for one port's command list, received FISes and a command
-    // table, then 128 KiB of data (ahci/src/lib.rs, `layout`).
-    Driver { name: "ahci", kind: Kind::Disk, dma_pages: AHCI_DMA_PAGES, matches: Match::PciClass(ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE) },
-    // A page each for the admin queues and one I/O queue pair, one for a
-    // PRP list, then 128 KiB of data and two pages for 4 KiB blocks' edges
-    // for each of 8 commands in flight (K10), and a page for a block a
-    // write keeps part of (nvme/src/lib.rs, `layout::needed_for`; K8).
-    Driver { name: "nvme", kind: Kind::Disk, dma_pages: NVME_DMA_PAGES, matches: Match::PciClass(nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE) },
-    // ...
+/// The drivers, the more particular first: the table's rows.
+pub const DRIVERS: &[Driver] = TABLE.rows();
 ```
 
-(The comment on the `ahci` row still describes its first, one-command layout; the constant `AHCI_DMA_PAGES` is the NCQ one, 257 pages.) `&'static [u16]` is a slice that lives for the whole program: the ID lists are constants compiled into the binary.
+`TABLE` is the parsed file, a constant: a table that does not parse, or fails a check, is a compile error. `table::Ids` holds a row's device numbers in the constant itself, so the ID lists are compiled into the binary.
 
 How many of a kind are driven is `Kind::most()`: four inputs, one plus three disks, two cards (for two networks), one of everything else. `Taken` counts as devices are found:
 
-`devices/src/lib.rs:318-327`
+`devices/src/lib.rs:421-430`
 ```rust
     /// Takes one device of `kind`: its number among those of its kind
     /// (0 for the first), or None if there are as many as are driven.
@@ -2753,7 +2815,7 @@ Where it stops being accurate: a date's order is a convention between people. A 
 
 Entry 232 (K163) read every native-order access in the kernel, the crates and the drivers, then ran every crate's tests **as a big-endian CPU** under Miri, Rust's interpreter: `cargo +nightly miri test --target s390x-unknown-linux-gnu`. Before the fixes, 12 of nvme's 14 tests and 21 of usb's 25 failed there. Now every field goes through `to_le`/`from_le` (on a little-endian CPU both compile to nothing), and the virtio queue knows which interface it serves:
 
-`virtio/src/lib.rs:670-683`
+`virtio/src/lib.rs:970-983`
 ```rust
     // Volatile: the device reads and writes this memory behind the
     // compiler's back.
@@ -2773,7 +2835,7 @@ Entry 232 (K163) read every native-order access in the kernel, the crates and th
 
 `Queue::new` is for a legacy device (CPU order), `Queue::modern` for a modern one (little-endian). The block request header follows the device too:
 
-`virtio/src/lib.rs:243-253`
+`virtio/src/lib.rs:382-392`
 ```rust
     /// The header, in the device's byte order: little-endian for one
     /// that speaks the modern interface, the CPU's own for a legacy one

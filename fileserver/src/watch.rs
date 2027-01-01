@@ -187,6 +187,17 @@ pub struct Watcher {
     pub key: u64,
     /// An event found the channel full: OVERFLOWED goes first.
     pub overflowed: bool,
+    /// The last message sent on the channel was OVERFLOWED
+    /// (batch1-watch-fix). While the channel is full that one is still
+    /// unread - it is the last in the queue - so an event lost then is
+    /// covered by it: the client looks again only after reading it.
+    /// Linux's inotify does the same (one IN_Q_OVERFLOW at the queue's
+    /// end, not another).
+    pub told_overflowed: bool,
+    /// The channel was found full in the `tell` going on: the rest of
+    /// its changes are not tried. They are all made already, so the look
+    /// the client takes after OVERFLOWED - owed or unread - sees them.
+    pub full: bool,
     /// Asked through a user's view (K108): it hears only of what the
     /// view shows (`seen`).
     pub view: Option<Arc<View>>,
@@ -225,7 +236,7 @@ impl Watcher {
             Some(home) => Some(View::restore(store, home)?),
             None => None,
         };
-        Some(Watcher { channel, path, directory: first & 1 == 1, key, overflowed: false, view })
+        Some(Watcher { channel, path, directory: first & 1 == 1, key, overflowed: false, told_overflowed: false, full: false, view })
     }
 }
 
@@ -512,8 +523,15 @@ impl Watchers {
 
     /// Every watch told of `changes`, in order. A channel that is full
     /// loses the event, and the watch hears OVERFLOWED first once there
-    /// is room; a channel whose client has gone ends its watch.
+    /// is room - once for all it lost (batch1-watch-fix: a burst of
+    /// changes told while the client drained found room for OVERFLOWED
+    /// and none for the next event, again and again, and the client
+    /// heard "events lost" 50 to 105 times for one overflow). A channel
+    /// whose client has gone ends its watch.
     pub fn tell(&mut self, changes: &[Change], channels: &mut impl WatchChannels) {
+        for watcher in &mut self.list {
+            watcher.full = false;
+        }
         for change in changes {
             let mut index = 0;
             while index < self.list.len() {
@@ -529,6 +547,8 @@ impl Watchers {
                     None => change.clone(),
                 };
                 let keep = match event(&watcher.path, watcher.directory, &change) {
+                    // Full already in this tell: lost, and covered.
+                    Some(_) if watcher.full => true,
                     Some(bytes) => tell_one(watcher, &bytes, channels),
                     None => true,
                 };
@@ -547,15 +567,44 @@ impl Watchers {
 fn tell_one(watcher: &mut Watcher, bytes: &[u8], channels: &mut impl WatchChannels) -> bool {
     if watcher.overflowed {
         match channels.send(watcher.channel, &[event::OVERFLOWED]) {
-            Sent::Done => watcher.overflowed = false,
-            Sent::Full => return true,
+            Sent::Done => {
+                // Said: the client looks again once it reads it - after
+                // every change of this tell, all made before it began - so
+                // the rest of this tell is covered, and not sent. The note
+                // stays the last in the queue: a loss after it, in a later
+                // tell, is covered while it is unread (`told_overflowed`),
+                // and a burst cannot fill the channel again behind it
+                // (watch64: a second "events lost" in one drain). Events
+                // sent after it would be safe only if a later loss owed a
+                // new note - which is what made the many notes.
+                watcher.overflowed = false;
+                watcher.told_overflowed = true;
+                watcher.full = true;
+                return true;
+            }
+            Sent::Full => {
+                watcher.full = true;
+                return true;
+            }
             Sent::Gone => return false,
         }
     }
     match channels.send(watcher.channel, bytes) {
-        Sent::Done => true,
+        Sent::Done => {
+            // An OVERFLOWED event (a roll back's) is a note as an owed
+            // one is: the rest of this tell after it, covered.
+            let note = bytes == [event::OVERFLOWED];
+            watcher.told_overflowed = note;
+            watcher.full |= note;
+            true
+        }
         Sent::Full => {
-            watcher.overflowed = true;
+            watcher.full = true;
+            // Covered by the OVERFLOWED last sent, still unread (the last
+            // in the queue); else one owed, to go before the next event.
+            if !watcher.told_overflowed {
+                watcher.overflowed = true;
+            }
             true
         }
         Sent::Gone => false,
@@ -643,7 +692,7 @@ mod tests {
 
     fn watch(watchers: &mut Watchers, channels: &mut Pretend, channel: u64, path: &str) {
         channels.held.push(channel + 1000);
-        watchers.add(Watcher { channel, path: String::from(path), directory: true, key: channel + 1000, overflowed: false, view: None }, channels);
+        watchers.add(Watcher { channel, path: String::from(path), directory: true, key: channel + 1000, overflowed: false, told_overflowed: false, full: false, view: None }, channels);
     }
 
     /// watch-sweep-1 (MaK-WSL): a watch on a quiet directory, closed, is
@@ -704,6 +753,212 @@ mod tests {
         assert_eq!((watchers.len(), channels.held.clone()), (1, vec![1001]));
     }
 
+    /// A channel of `room` messages that a client drains while the
+    /// service sends: before each send, `reads` decides how many it reads
+    /// (batch1-watch-fix). Each loss, and each message read, has its step.
+    struct Drained<F: FnMut(usize) -> usize> {
+        room: usize,
+        /// Each message queued with the step it was sent at.
+        queue: alloc::collections::VecDeque<(usize, Vec<u8>)>,
+        reads: F,
+        step: usize,
+        read: Vec<(usize, Vec<u8>)>,
+        /// The step each message read was sent at, as `read`.
+        sent_at: Vec<usize>,
+        lost: Vec<(usize, Vec<u8>)>,
+        /// The tell going on (the test counts them), and each message
+        /// sent: its tell, and whether it was OVERFLOWED.
+        tell: usize,
+        sends: Vec<(usize, bool)>,
+    }
+
+    impl<F: FnMut(usize) -> usize> Drained<F> {
+        fn new(room: usize, reads: F) -> Self {
+            Drained { room, queue: Default::default(), reads, step: 0, read: Vec::new(), sent_at: Vec::new(), lost: Vec::new(), tell: 0, sends: Vec::new() }
+        }
+        fn read_some(&mut self, most: usize) {
+            for _ in 0..most {
+                let Some((sent, message)) = self.queue.pop_front() else { break };
+                self.step += 1;
+                self.read.push((self.step, message));
+                self.sent_at.push(sent);
+            }
+        }
+    }
+
+    impl<F: FnMut(usize) -> usize> WatchChannels for Drained<F> {
+        fn closed(&mut self, _: u64) -> bool {
+            false
+        }
+        fn send(&mut self, _: u64, event: &[u8]) -> Sent {
+            let n = (self.reads)(self.step);
+            self.read_some(n);
+            self.step += 1;
+            if self.queue.len() >= self.room {
+                if event[0] != OVERFLOWED {
+                    self.lost.push((self.step, event.to_vec()));
+                }
+                return Sent::Full;
+            }
+            self.queue.push_back((self.step, event.to_vec()));
+            self.sends.push((self.tell, event[0] == OVERFLOWED));
+            Sent::Done
+        }
+        fn bind(&mut self, _: u64, _: u64) {}
+        fn let_go(&mut self, _: u64, _: u64) {}
+    }
+
+    fn changed(n: usize) -> Change {
+        Change::new(What::Changed, &alloc::format!("d/f{n}"))
+    }
+
+    /// watch64's drain (batch1-watch-fix): 32 messages of room, filled,
+    /// then a burst of 200 changes told while the client reads one
+    /// message before every other send - room for OVERFLOWED, none for
+    /// the event after it, as watch64 saw.
+    /// It hears OVERFLOWED once, not once a lost event.
+    #[test]
+    fn a_burst_told_while_draining_says_lost_once() {
+        let mut watchers = Watchers::new();
+        // Nothing read while the first 40 are told, then one message
+        // before every other send.
+        let drains = core::cell::Cell::new(false);
+        let sends = core::cell::Cell::new(0usize);
+        let mut channels = Drained::new(32, |_| {
+            sends.set(sends.get() + 1);
+            usize::from(drains.get() && sends.get() % 2 == 0)
+        });
+        watchers.add(Watcher { channel: 1, path: String::from("d"), directory: true, key: 1001, overflowed: false, told_overflowed: false, full: false, view: None }, &mut channels);
+        let first: Vec<Change> = (0..40).map(changed).collect();
+        watchers.tell(&first, &mut channels);
+        assert_eq!(channels.queue.len(), 32, "full: the last 8 lost");
+        drains.set(true);
+        let burst: Vec<Change> = (40..240).map(changed).collect();
+        watchers.tell(&burst, &mut channels);
+        channels.read_some(usize::MAX);
+        let overflowed = channels.read.iter().filter(|(_, m)| m[0] == OVERFLOWED).count();
+        assert_eq!(overflowed, 1, "one OVERFLOWED for the overflow");
+        // The next change, in a tell of its own, is heard after it.
+        watchers.tell(&[Change::new(What::Made, "d/z")], &mut channels);
+        channels.read_some(usize::MAX);
+        assert_eq!(channels.read.last().map(|(_, m)| m.clone()), Some([&[MADE][..], b"z"].concat()));
+    }
+
+    /// watch64's second failure (batch1-watch-fix): the burst of the
+    /// last commit comes while the client drains fast - room for
+    /// OVERFLOWED and many events. After the OVERFLOWED nothing more of
+    /// that tell is sent (the look again it asks for covers it): the
+    /// channel cannot fill again, nothing more is owed, and the next
+    /// change, in a tell of its own, is heard as itself.
+    #[test]
+    fn a_burst_that_fills_the_channel_again_owes_nothing_more() {
+        let mut watchers = Watchers::new();
+        let sends = core::cell::Cell::new(0usize);
+        let fast = core::cell::Cell::new(false);
+        let mut channels = Drained::new(32, |_| {
+            sends.set(sends.get() + 1);
+            // Fast for the first 40 sends of the burst, then not at all.
+            if fast.get() && sends.get() <= 40 { 3 } else { 0 }
+        });
+        watchers.add(Watcher { channel: 1, path: String::from("d"), directory: true, key: 1001, overflowed: false, told_overflowed: false, full: false, view: None }, &mut channels);
+        watchers.tell(&(0..40).map(changed).collect::<Vec<_>>(), &mut channels);
+        sends.set(0);
+        fast.set(true);
+        watchers.tell(&(40..240).map(changed).collect::<Vec<_>>(), &mut channels);
+        assert!(!watchers.list[0].overflowed, "nothing owed after the note");
+        channels.read_some(usize::MAX);
+        assert_eq!(channels.read.iter().filter(|(_, m)| m[0] == OVERFLOWED).count(), 1, "one OVERFLOWED in the drain");
+        watchers.tell(&[Change::new(What::Made, "d/z")], &mut channels);
+        channels.read_some(usize::MAX);
+        assert_eq!(channels.read.last().map(|(_, m)| m.clone()), Some([&[MADE][..], b"z"].concat()), "z as itself, no OVERFLOWED first");
+    }
+
+    /// An OVERFLOWED event (a roll back's) is a note as an owed one is:
+    /// nothing of its tell after it, and a loss later, while it is the
+    /// last in the queue, owes no other.
+    #[test]
+    fn an_overflowed_event_is_a_note() {
+        let watcher = || Watcher { channel: 1, path: String::from("d"), directory: true, key: 1001, overflowed: false, told_overflowed: false, full: false, view: None };
+        // Room for both: the note alone is sent.
+        let mut watchers = Watchers::new();
+        let mut channels = Drained::new(2, |_| 0);
+        watchers.add(watcher(), &mut channels);
+        watchers.tell(&[Change::new(What::Overflowed, "d"), changed(1)], &mut channels);
+        assert_eq!(channels.queue.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>(), [vec![OVERFLOWED]], "the note alone");
+        // Room for the note only: the next tell's loss is covered by it.
+        let mut watchers = Watchers::new();
+        let mut channels = Drained::new(1, |_| 0);
+        watchers.add(watcher(), &mut channels);
+        watchers.tell(&[Change::new(What::Overflowed, "d")], &mut channels);
+        watchers.tell(&[changed(2)], &mut channels);
+        assert!(!watchers.list[0].overflowed, "lost behind the note still unread: covered");
+    }
+
+    /// Whatever the client reads when, over many tells: every event lost
+    /// is followed by an OVERFLOWED read after it (the client looks again
+    /// after the loss), the events heard are in the order made, and
+    /// OVERFLOWED never comes twice in a row.
+    #[test]
+    fn every_lost_event_is_covered_by_an_overflowed_read_after_it() {
+        for seed in 1..200u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            };
+            let pace: Vec<usize> = (0..4096).map(|_| (next() % 4) as usize).collect();
+            let room = 1 + (next() % 8) as usize;
+            let mut watchers = Watchers::new();
+            let mut channels = Drained::new(room, move |step| pace[step % pace.len()]);
+            watchers.add(Watcher { channel: 1, path: String::from("d"), directory: true, key: 1001, overflowed: false, told_overflowed: false, full: false, view: None }, &mut channels);
+            // Change n made at made_at[n]: the step its tell began.
+            let mut made_at: Vec<usize> = Vec::new();
+            for _ in 0..30 {
+                let count = 1 + (next() % 12) as usize;
+                let first = made_at.len();
+                made_at.extend(core::iter::repeat_n(channels.step, count));
+                let batch: Vec<Change> = (first..first + count).map(changed).collect();
+                channels.tell += 1;
+                watchers.tell(&batch, &mut channels);
+            }
+            // The client drains the rest; one more change brings an
+            // OVERFLOWED still owed.
+            channels.read_some(usize::MAX);
+            made_at.push(channels.step);
+            channels.tell += 1;
+            watchers.tell(&[changed(made_at.len() - 1)], &mut channels);
+            channels.read_some(usize::MAX);
+            let heard: Vec<usize> = channels.read.iter().filter(|(_, m)| m[0] != OVERFLOWED).map(|(_, m)| String::from_utf8_lossy(&m[2..]).parse().unwrap()).collect();
+            // Each change never heard: an OVERFLOWED read after it was
+            // made, so the client's look again sees it.
+            for (n, &at) in made_at.iter().enumerate() {
+                if !heard.contains(&n) {
+                    assert!(channels.read.iter().any(|(step, m)| m[0] == OVERFLOWED && *step > at), "seed {seed}: f{n}, made at step {at}, never heard and no OVERFLOWED read after it");
+                }
+            }
+            assert!(heard.windows(2).all(|w| w[0] < w[1]), "seed {seed}: heard out of order: {heard:?}");
+            // No event read after the client's look again that is older
+            // than a loss that look covers: for each event lost, after
+            // the last OVERFLOWED read after the loss, nothing sent
+            // before the loss.
+            for &(lost_at, _) in &channels.lost {
+                let notes: Vec<usize> = (0..channels.read.len()).filter(|&i| channels.read[i].1[0] == OVERFLOWED && channels.read[i].0 > lost_at).collect();
+                let last = *notes.last().unwrap_or_else(|| panic!("seed {seed}: a loss at step {lost_at} with no OVERFLOWED read after it"));
+                assert!(
+                    (last + 1..channels.read.len()).all(|i| channels.read[i].1[0] == OVERFLOWED || channels.sent_at[i] > lost_at),
+                    "seed {seed}: an event sent before the loss at step {lost_at} read after the look again"
+                );
+            }
+            // Within one tell, nothing after an OVERFLOWED.
+            for w in channels.sends.windows(2) {
+                assert!(!(w[0].1 && w[0].0 == w[1].0), "seed {seed}: something sent after OVERFLOWED in one tell");
+            }
+            assert!(channels.read.windows(2).all(|w| !(w[0].1[0] == OVERFLOWED && w[1].1[0] == OVERFLOWED)), "seed {seed}: OVERFLOWED twice in a row");
+        }
+    }
+
     // ---- told of a roll back, a clone made or deleted (j114-rest-1) ------
 
     fn disk(blocks: u32) -> crate::disk::DiskStore<taajfs::MemDevice> {
@@ -714,7 +969,7 @@ mod tests {
 
     fn watch_as(watchers: &mut Watchers, channels: &mut Pretend, channel: u64, path: &str, directory: bool) {
         channels.held.push(channel + 1000);
-        watchers.add(Watcher { channel, path: String::from(path), directory, key: channel + 1000, overflowed: false, view: None }, channels);
+        watchers.add(Watcher { channel, path: String::from(path), directory, key: channel + 1000, overflowed: false, told_overflowed: false, full: false, view: None }, channels);
     }
 
     fn heard(channels: &Pretend, channel: u64) -> Vec<(u8, String)> {

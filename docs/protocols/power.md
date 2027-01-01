@@ -160,7 +160,7 @@ Handles, in order: events.
 
 ## Event (request 9)
 
-From power to a watcher (K159). `kind`: 1 the power button pressed, 2 a lid (value 1 open, 0 closed), 3 the power source (value 1 mains, 2 the battery), 4 the batteries' charge (value the percent: at each step of 5, and at once at 10 and 5 on battery), 5 about to suspend, 6 back from suspend (value 1) or a suspend that did not happen (value 0), 7 a thermal zone at a trip point (value tenths of a degree Celsius). `text`: a line to show.
+From power to a watcher (K159). `kind`: 1 the power button pressed, 2 a lid (value 1 open, 0 closed), 3 the power source (value 1 mains, 2 the battery), 4 the batteries' charge (value the percent: at each step of 5, and at once at 10 and 5 on battery), 5 about to suspend, 6 back from suspend (value 1) or a suspend that did not happen (value 0), 7 a thermal zone at a trip point (value tenths of a degree Celsius), 8 whether the batteries charge (power-watch-1: value 1 charging, 0 not - on the battery, or on the mains and full or held below full; told after the charge, where one is known). `text`: a line to show.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -260,4 +260,22 @@ PlatformDevices' answer, one per controller: devices::acpi_pins::Granted's bytes
 | 0 | controller | bytes |
 
 Handles, in order: device.
+
+## CanSuspend (request 18)
+
+From a program on "power.watch" (desktop-basics-1), passed on by init as Thermal is: can this machine suspend to RAM? For the desktop menu's Sleep, shown only where it can. Answered on `answer` with SuspendAbility, and the channel closed. 18: 17 is platform-dev-1's PlatformDevices.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 18 |
+
+Handles, in order: answer.
+
+## SuspendAbility (a reply)
+
+CanSuspend's answer: 1 if S3 is there (the DSDT's \_S3 and the kernel's FACS), else 0 - 0 too where power has no firmware (no ACPI).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | can | u8 |
 

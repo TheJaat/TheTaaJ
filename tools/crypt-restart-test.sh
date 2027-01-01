@@ -133,7 +133,14 @@ rm -f "$LOG.bob"
 # log-ins read" (the image is the volume itself: no partition).
 OLDER=$(TFSTOOL_USER= "$TFSTOOL" fsck "$DISK" | sed -n 's/^fsck: user slots: superblock [AB] names the copy at \([0-9]*\) (generation [0-9]*)$/\1/p')
 [ -n "$OLDER" ] || fail "fsck did not say where the older superblock's copy is"
-printf '\377' | dd of="$DISK" bs=1 seek=$((OLDER * 4096 + 30)) conv=notrunc status=none
+# The byte flipped, not set (stack-batch-1): byte 30 is the first slot's
+# tag (header 24 + 6), BLAKE2b keyed by the volume's random id - so 0xff
+# already one disk in 256, and then writing 0xff damaged nothing:
+# aarch64-crypt-restart-test failed "fsck with no key did not find the
+# damaged copy", fsck rightly finding the copy's BLAKE2b as named.
+AT=$((OLDER * 4096 + 30))
+WAS=$(dd if="$DISK" bs=1 skip=$AT count=1 status=none | od -An -tu1 | tr -d ' \n')
+printf "\\$(printf '%03o' $((WAS ^ 255)))" | dd of="$DISK" bs=1 seek=$AT conv=notrunc status=none
 st() { "$@" >> "$LOG.repair" 2>&1; echo $?; }
 [ "$(st env TFSTOOL_USER= "$TFSTOOL" fsck "$DISK")" -eq 1 ] || fail "fsck with no key did not find the damaged copy (log: $LOG.repair)"
 [ "$(st env TFSTOOL_USER= "$TFSTOOL" fsck "$DISK" --repair)" -eq 2 ] || fail "fsck with no key did not refuse to repair (log: $LOG.repair)"

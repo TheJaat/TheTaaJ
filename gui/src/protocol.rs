@@ -58,6 +58,10 @@ use gfx::{Format, Rect};
 
 /// The longest title, in bytes.
 pub const TITLE_MAX: usize = 32;
+/// The longest `Event::Launch`: a program's name (32), or a path an
+/// entry opens (desktop-basics-1: `apps::OPEN_MAX`) - what the terminal
+/// passes on after abi::stream::LAUNCH in its 64-byte message.
+pub const LAUNCH_MAX: usize = 56;
 /// The largest window, either way, in pixels.
 pub const SIZE_MAX: u32 = 2048;
 
@@ -272,6 +276,56 @@ pub const CHECKER: u8 = 6;
 /// True for a CHECKER message: the one byte, nothing after it.
 pub fn is_checker(bytes: &[u8]) -> bool {
     bytes == [CHECKER]
+}
+
+/// On the server's channel - wherever a window may be opened: the
+/// machine's `windows`, a session's door, a program's own door - the
+/// desktop's picture without a window (desktop-basics-1): what
+/// `wallpaper` sends at boot and when the setting changes, so that no
+/// window opens and closes on the screen for it. DESK_PICTURE, the
+/// picture's width and height (u32 each, both 0 for none: the drawn
+/// wallpaper again) and how it is laid (`wallpaper::Fit::code`), and
+/// exactly one handle: a sealed memory object of width x height pixels
+/// in XRGB8888 whatever the screen's format (the display converts where
+/// it differs), which the display maps read-only, as
+/// `Request::Wallpaper`'s. Anything a window may ask for, so it gives no
+/// right a window does not have. Not answered.
+pub const DESK_PICTURE: u8 = 7;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DeskPicture {
+    pub width: u32,
+    pub height: u32,
+    pub fit: crate::wallpaper::Fit,
+}
+
+impl DeskPicture {
+    /// The message's length.
+    pub const LENGTH: usize = 10;
+
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        if !wallpaper_sides(self.width, self.height) {
+            return None;
+        }
+        let out = out.get_mut(..Self::LENGTH)?;
+        out[0] = DESK_PICTURE;
+        out[1..5].copy_from_slice(&self.width.to_le_bytes());
+        out[5..9].copy_from_slice(&self.height.to_le_bytes());
+        out[9] = self.fit.code();
+        Some(Self::LENGTH)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<DeskPicture> {
+        let &[DESK_PICTURE, a, b, c, d, e, f, g, h, fit] = bytes else { return None };
+        let (width, height) = (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]));
+        let fit = crate::wallpaper::Fit::from_code(fit)?;
+        wallpaper_sides(width, height).then_some(DeskPicture { width, height, fit })
+    }
+
+    /// The bytes its memory must hold at least.
+    pub fn bytes(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height) * 4
+    }
 }
 
 /// On the checker, from the display: is this the session's user's
@@ -601,7 +655,7 @@ impl<'a> Event<'a> {
             Event::Copy => writer.byte(COPY)?,
             Event::Cut => writer.byte(CUT)?,
             Event::Launch(name) => {
-                if name.is_empty() || name.len() > TITLE_MAX {
+                if name.is_empty() || name.len() > LAUNCH_MAX {
                     return None;
                 }
                 writer.byte(LAUNCH)?;
@@ -736,7 +790,7 @@ impl<'a> Event<'a> {
             }),
             (COPY, 0) => Some(Event::Copy),
             (CUT, 0) => Some(Event::Cut),
-            (LAUNCH, 1..=TITLE_MAX) => Some(Event::Launch(rest)),
+            (LAUNCH, 1..=LAUNCH_MAX) => Some(Event::Launch(rest)),
             (CONTRAST, 1) if rest[0] <= 1 => Some(Event::Contrast(rest[0] == 1)),
             (READER, 1) if rest[0] <= 1 => Some(Event::Reader(rest[0] == 1)),
             (LIGHT, 1) if rest[0] <= 1 => Some(Event::Light(rest[0] == 1)),
@@ -1551,6 +1605,28 @@ mod tests {
         assert_eq!(Request::decode(&bytes), None);
         bytes[1] = 7;
         assert_eq!(Request::decode(&bytes), Some(Request::Wallpaper { width: 7, height: 5 }));
+        // The desktop's picture without a window (desktop-basics-1): the
+        // same sides, a known fit, exactly ten bytes.
+        use crate::wallpaper::Fit;
+        for picture in [DeskPicture { width: 1920, height: 1080, fit: Fit::Fill }, DeskPicture { width: 0, height: 0, fit: Fit::Fill }, DeskPicture { width: 1, height: SIZE_MAX, fit: Fit::Centre }, DeskPicture { width: 640, height: 480, fit: Fit::Fit }] {
+            let n = picture.encode(&mut out).unwrap();
+            assert_eq!(n, DeskPicture::LENGTH);
+            assert_eq!(DeskPicture::decode(&out[..n]), Some(picture));
+            assert_eq!(DeskPicture::decode(&out[..n - 1]), None);
+            let mut longer = out[..n].to_vec();
+            longer.push(0);
+            assert_eq!(DeskPicture::decode(&longer), None);
+        }
+        assert_eq!(DeskPicture { width: 0, height: 5, fit: Fit::Fill }.encode(&mut out), None);
+        assert_eq!(DeskPicture { width: SIZE_MAX + 1, height: 5, fit: Fit::Fill }.encode(&mut out), None);
+        assert_eq!(DeskPicture { width: 5, height: 5, fit: Fit::Fill }.encode(&mut [0u8; 9]), None);
+        assert_eq!(DeskPicture::decode(&[DESK_PICTURE, 5, 0, 0, 0, 5, 0, 0, 0, 3]), None);
+        assert_eq!(DeskPicture::decode(&[DESK_PICTURE, 0, 0, 0, 0, 5, 0, 0, 0, 0]), None);
+        assert_eq!(DeskPicture::decode(&[OPEN, 5, 0, 0, 0, 5, 0, 0, 0, 0]), None);
+        assert_eq!(DeskPicture { width: 3, height: 2, fit: Fit::Fit }.bytes(), 24);
+        // Never taken for another message on the server's channel.
+        assert!(Open::decode(&[DESK_PICTURE, 5, 0, 0, 0, 5, 0, 0, 0, 0]).is_none());
+        assert!(!is_session(&[DESK_PICTURE]) && program_door(&[DESK_PICTURE, 0]).is_none());
         // A drag carries 1 to CLIPBOARD_MAX bytes.
         assert_eq!(Request::Drag(0).encode(&mut out), None);
         assert_eq!(Request::Drag(CLIPBOARD_MAX + 1).encode(&mut out), None);
@@ -1687,5 +1763,19 @@ mod tests {
         assert_eq!(Event::decode(&[PLACED, 0, 0, 0, 0, 0, 0, 0]), None);
         let n = Event::Placed { x: -1, y: 2 }.encode(&mut out).unwrap();
         assert_eq!(&out[..n], &[29, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0]);
+    }
+    #[test]
+    fn a_launch_carries_a_path_an_entry_opens() {
+        let mut out = [0u8; 128];
+        let path = [b'/'].iter().chain([b'a'; LAUNCH_MAX - 1].iter()).copied().collect::<alloc::vec::Vec<u8>>();
+        let n = Event::Launch(&path).encode(&mut out).unwrap();
+        assert_eq!(Event::decode(&out[..n]), Some(Event::Launch(&path)));
+        let long = [b'a'; LAUNCH_MAX + 1];
+        assert_eq!(Event::Launch(&long).encode(&mut out), None);
+        out[0] = LAUNCH;
+        out[1..=LAUNCH_MAX + 1].copy_from_slice(&long);
+        assert_eq!(Event::decode(&out[..LAUNCH_MAX + 2]), None);
+        assert_eq!(LAUNCH_MAX, crate::apps::OPEN_MAX);
+        assert!(crate::apps::PROGRAM_MAX + 1 <= LAUNCH_MAX, "a program, and the terminal's '+' before it");
     }
 }
