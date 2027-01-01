@@ -606,6 +606,52 @@ libsoup's server takes a socket it is handed (soup_server_listen_socket) only if
   - Two of upstream's tests want more than 1.5 GiB, and server-mem-limit-test raises RLIMIT_DATA, which TheTaaJ's setrlimit only lowers.
 - **Review:** round 1 found one blocking bug, in the tests patch. Sessions went to the server that listened last even after it was freed, so three misc paths failed and were skipped for a wrong reason, and two paths passed without reaching their handler. Also, the patch's connectable bypasses proxies, so proxy-auth-cache-test's credential-leak checks passed with nothing checked. Now a freed server gives the one before it back: misc runs 19 of its 20 paths, and proxy-auth-cache-test is not run. Its note is taken too: the Connection: close check could not fail, because two connections were kept already. It now runs in a fresh session against a server that leaves the connection open, and it fails when the header is left out. Round 2 found two more. Every connection got the same address object, so misc's remote-address path failed; it was skipped for the wrong reason. Now each connection gets a new one, as from a resolver, and misc runs all 20 paths. Some skip reasons were also wrong: server's multi and import paths make their own TCP listeners. Round 3: nothing blocking. Its notes are taken: the build fails if Meson finds the host's Apache, and the 126-byte ping is now sent whole (it was 2 bytes short). The cancel patch had two rounds of its own. The first found requests waiting for a stream slot still sent after their cancel (now reset, with a check against a server taking one stream at a time); the second found nothing blocking.
 
+### GIO's TLS backend (ports/gio-taaj-tls)
+
+- **Why:** WebKit's Network process reaches HTTPS through libsoup, and libsoup through GIO's TLS backend. TheTaaJ has no GnuTLS or OpenSSL, so the backend is our own, over taaj/tls.h (TLS 1.3 and 1.2, ALPN). It follows docs/design/gio-tls.md, whose design was reviewed clean in 4 rounds.
+- **Built:** `libgio-taaj-tls.a`, static, with no GIO module. Each program registers it with `taaj_gio_tls_register ()` as the "taaj" backend at priority 100; the call returns TRUE only if the backend is GIO's default. Client connections only: a server connection, DTLS, a file database, client certificates, PKCS #11 and PKCS #12 are refused with an error.
+- **A refused certificate has no way past.** The check is inside taaj/tls.h's handshake, and the backend never emits `accept-certificate`. The build checks that the library references no `g_signal_emit*` and no `g_tls_connection_emit_accept_certificate`, and holds no string naming the signal; a mutant that emits it fails the build's check. The test connects handlers that return TRUE, through GIO and through libsoup, and checks that they never run.
+- **verify_chain fails closed; no libc call was added.** Before building, WebKit 2.54.6, libsoup 3.8.2 and GLib 2.90.3 were searched:
+  - nothing calls `g_tls_database_verify_chain*` or the database lookups;
+  - `g_tls_certificate_verify` is called only by GLib, when a PEM file of several certificates is loaded;
+  - WebKit loads one only under REMOTE_INSPECTOR, which is off in TheTaaJ's build.
+  
+  So `verify_chain` and certificate `verify` return G_TLS_CERTIFICATE_GENERIC_ERROR, and the designed `taaj_tls_check_chain` was not built (design §5 says why, and how to add it).
+- **Tests** (`make gio-taaj-tls64-test`, `gio-taaj-tls-aarch64-test`; 263 checks each, the same on both):
+  - GIO fetches from `openssl s_server`, speaking only TLS 1.3 and only 1.2. The test checks the version, the suite the server's page names, ALPN h2, the chain's DER, and notify:: handlers that call every getter.
+  - libsoup fetches over HTTP/2 through TLS 1.3 and 1.2 (ALPN h2), from a hand-written HTTP/2 responder in Python (the host has no h2 module), and over HTTP/1.1 from a server with no ALPN.
+  - Refused: another name, an expired leaf, an untrusted root. Each is refused again with a handler returning TRUE and validation-flags 0, through libsoup, with `database` NULL, with `use-system-certdb` FALSE, and by implicit handshakes (read, read_nonblocking, write). A refused connection stays refused. The servers' logs show that every such connection ended in the client's alert, with no request.
+  - server-identity forms: an IPv4 address is refused, a trailing dot is accepted, and empty or malformed names are refused before any byte is sent.
+  - A stream cut without close_notify, after a Content-Length and in a body delimited by the close, gives G_TLS_ERROR_EOF, or G_IO_ERROR_PARTIAL_INPUT with require-close-notify FALSE, and never a clean end. close_notify gives a clean end.
+  - Cancellation mid-read, and mid-handshake both blocking and async; a cancelled handshake leaves the connection unusable.
+  - TLS 1.2's Finished and the server's data in one segment. Implicit handshakes through write_nonblocking alone and read_nonblocking alone. A Finished followed by a bad record in one segment: the handshake fails, and the greeting that came with it is never read.
+  - Certificates: strict PEM and DER, including hostile ones, the PEM round trip WebKit asserts, and WebKit's IPC decode. The refused kinds.
+- **Host test** (`make gio-taaj-tls-host-test`, 281 checks): the same program against host builds of GLib 2.90.3, nghttp2, libpsl and libsoup 3.8.2, with the ports' patches, ASan, UBSan, LeakSanitizer and `G_DEBUG=fatal-warnings,fatal-criticals`. It adds:
+  - a reader thread and a writer thread moving 8 MiB each way;
+  - wake-up counts on a quiet connection and during a waiting handshake;
+  - close with a record pending to a peer that does not read, which returns at once;
+  - a KeyUpdate answered while the program only reads;
+  - an HTTP/2 POST of 8 MiB with a 4 KiB SO_SNDBUF;
+  - registration after GIO chose its default, and with GIO_USE_TLS=dummy.
+  
+  Three mutants were each caught: a cut stream read as a clean end (4 checks), no trust read as the system's (9), a failed handshake's plaintext kept (1).
+- **Deviations from the design, recorded there:**
+  - The server makes the B1 case, with Finished and data in one send, instead of a delaying base stream.
+  - Sources of a connection not yet begun report ready (a spurious first wake).
+  - flush returns at once while the stream is closing.
+  - A connection whose init failed leaves its base stream open.
+- **Test server note:** the HTTP/2 POST took 16 s with a 4 KiB send buffer. The library waited correctly for the socket; the server's delayed ACKs held it. The server now sets TCP_QUICKACK after each read and TCP_NODELAY, and the POST takes 65 ms, with 500 pushes that would block.
+- **Review:** round 1 found no trust bypass and one bug (Bugs, item 6). Its notes were taken:
+  - a connection's old property values are released outside its lock;
+  - the certificate getter returns a copy;
+  - taken plaintext is wiped;
+  - an earlier latched error is no longer dropped;
+  - new tests: refusals stay refused, implicit refusals, identity forms;
+  - pinned counts;
+  - the build's strings check can no longer pass on a tool failure.
+  
+  Round 2 was clean. Its two notes were taken: a comment corrected, and the IPv4 identity's refusal pinned to the certificate check.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.
@@ -615,6 +661,8 @@ libsoup's server takes a socket it is handed (soup_server_listen_socket) only if
    - A peer's pipe end was kept with whatever rights it came with, and could not then be handed on (EIO). It is now copied with exactly an end's rights, and one without DUPLICATE is refused.
    - Two clib checks could hang on a setup failure. They now end the readers or the child.
 4. **An older clib check** expected EOPNOTSUPP from sendmsg with control data on descriptor -1. It is EBADF now, as on Linux, since sendmsg looks at the socket first.
+5. **GIO's TLS backend closed a base stream it was never given** (found by its host test before the first commit). GIOStream's dispose closes a connection whose init failed, and close_fn called g_io_stream_close on a NULL base: a GLib critical. With a non-pollable base, it would have closed the caller's stream. A connection whose init failed now closes nothing.
+6. **A failed handshake's plaintext could be read** (found in review round 1). One receive can bring the Finished, data and a bad record. The data went into the buffer, the handshake reported G_TLS_ERROR_HANDSHAKE, and a later read still returned the data. The peer had been verified, so this was no trust bypass, but a failed connection must never be read from. A connection that never became connected now holds no plaintext. The bad12 test fails without the fix.
 
 ## Tests
 
@@ -655,4 +703,6 @@ This branch's final build, on TheJat-WSL, 2026-12-31, all passed:
 
 libsoup (2027-01-01, TheJat-WSL): libsoup64-test and libsoup-aarch64-test passed, 266 checks each (247 before the cancel patch), upstream 372 passed and 80 skipped on both.
 
-For the full test: pass64-test and aarch64-pass-test. For libsoup: libsoup64-test and libsoup-aarch64-test. A part-1 failure names the upstream program and its counts, and out/NAME.tap on the test disk holds its output. A hang in "http2" or "http2 hostile" is a request left waiting on a dead HTTP/2 connection (libsoup.patch's second hunk). A pass-part failure naming "pair ended" or "the copy closed" means a handle left behind on an error path. A hang in the pass part is a receive or a send waiting for a record that never came. Look at the "two threads" and "two programs" checks first.
+GIO's TLS backend (2027-01-01, TheJat-WSL): gio-taaj-tls64-test and gio-taaj-tls-aarch64-test passed, 263 checks each; gio-taaj-tls-host-test passed, 281 checks.
+
+For the full test: pass64-test and aarch64-pass-test. For libsoup: libsoup64-test and libsoup-aarch64-test. For GIO's TLS: gio-taaj-tls64-test and gio-taaj-tls-aarch64-test (they need openssl and python3 on the host; the servers' log is LOG.host, and a refusal's line there must be the client's alert). A part-1 failure names the upstream program and its counts, and out/NAME.tap on the test disk holds its output. A hang in "http2" or "http2 hostile" is a request left waiting on a dead HTTP/2 connection (libsoup.patch's second hunk). A pass-part failure naming "pair ended" or "the copy closed" means a handle left behind on an error path. A hang in the pass part is a receive or a send waiting for a record that never came. Look at the "two threads" and "two programs" checks first.

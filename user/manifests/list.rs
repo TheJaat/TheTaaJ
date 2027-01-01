@@ -48,6 +48,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("energy", include_str!("energy.manifest")),
     ("fileman", include_str!("fileman.manifest")),
     ("fstrim", include_str!("fstrim.manifest")),
+    ("gio-taaj-tls-test", include_str!("gio-taaj-tls-test.manifest")),
     ("git", include_str!("git.manifest")),
     ("gldemo", include_str!("gldemo.manifest")),
     ("glspin", include_str!("glspin.manifest")),

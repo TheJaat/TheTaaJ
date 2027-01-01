@@ -1,0 +1,5 @@
+# gio-taaj-tls-test (webkit-1, ports/gio-taaj-tls): the network, to
+# fetch over TLS from the test's servers on the host, and its files -
+# the certificates and the servers' ports - only read.
+uses net
+uses files from files.look

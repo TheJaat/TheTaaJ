@@ -7782,6 +7782,66 @@ $(eval $(call webkit-port,libpsl,,,testdata,programs,15))
 # sockets) and their files go on the test disk.
 $(eval $(call webkit-port,libsoup,glib64 nghttp264 libpsl64 brotli64 sqlite64,glib-aarch64 nghttp2-aarch64 libpsl-aarch64 brotli-aarch64 sqlite-aarch64,testdata,programs,30))
 
+# GIO's TLS backend over taaj/tls.h (ports/gio-taaj-tls, webkit-1;
+# docs/design/gio-tls.md): how libsoup, and WebKit's Network process,
+# reach HTTPS. A static library; each program registers it
+# (taaj_gio_tls_register). tools/build-gio-taaj-tls.sh builds it and
+# checks it can never run a handler of GIO's certificate-acceptance
+# signal (it emits no signal by name and holds no name of it).
+# gio-taaj-tls64-test and gio-taaj-tls-aarch64-test boot to its test
+# program (signed, `uses net`) against servers on this host
+# (tools/gio-taaj-tls-test.sh, ports/gio-taaj-tls/gio-taaj-tls-host.py):
+# GIO's fetches from openssl s_server over TLS 1.3 and 1.2, libsoup's
+# HTTP/2 (ALPN h2) and HTTP/1.1, the certificates refused (another name,
+# expired, an untrusted root; with accept-certificate handlers that
+# return TRUE), streams cut short without close_notify, cancellation;
+# the same count on both machines. gio-taaj-tls-host-test: the library
+# and the same program on the host, against host builds of GLib 2.90 and
+# libsoup with AddressSanitizer and UBSan, plus the cases a boot cannot
+# make happen reliably (threads, wake-up counts, KeyUpdate, registration
+# after GIO's default and with GIO_USE_TLS=dummy).
+GIO_TLS_X86_DIR = $(BUILD_DIR)/gio-taaj-tls/x86_64
+GIO_TLS_A64_DIR = $(BUILD_DIR)/gio-taaj-tls/aarch64
+GIO_TLS64_LOG = $(BUILD_DIR)/gio-taaj-tls64.log
+GIO_TLS_A64_LOG = $(BUILD_DIR)/aarch64/gio-taaj-tls.log
+# The program's own disk: the test disk and the program (about 6 MB).
+GIO_TLS_DISK_BLOCKS = 12288
+.PHONY: gio-taaj-tls64 gio-taaj-tls-aarch64 gio-taaj-tls64-test gio-taaj-tls-aarch64-test gio-taaj-tls-host-test
+gio-taaj-tls64: libc64 libsoup64
+ifeq ($(HAVE_CC),yes)
+	@tools/build-gio-taaj-tls.sh x86_64 $(GIO_TLS_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A)
+else
+	@echo "Clang or lld not found: no gio-taaj-tls (sudo apt install clang lld)"
+endif
+gio-taaj-tls-aarch64: cprogs-aarch64 libsoup-aarch64
+ifeq ($(HAVE_CC),yes)
+	@tools/build-gio-taaj-tls.sh aarch64 $(GIO_TLS_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_LDFLAGS)" $(C_A64_BIN)/libc.a
+else
+	@echo "Clang or lld not found: no gio-taaj-tls for AArch64 (sudo apt install clang lld)"
+endif
+gio-taaj-tls64-test: iso64 user64 cprogs64 tfstool-rs gio-taaj-tls64
+ifneq ($(HAVE_CC),yes)
+	@echo "FAIL: gio-taaj-tls needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(GIO_TLS64_LOG).disk,$(GIO_TLS_DISK_BLOCKS))
+	$(call sign-disk-for,$(GIO_TLS64_LOG).disk,gio-taaj-tls-test=$(GIO_TLS_X86_DIR)/gio-taaj-tls-test)
+	@TFSTOOL=$(TFSTOOL_RS) tools/gio-taaj-tls-test.sh x86_64 $(ISO64_IMG) $(GIO_TLS64_LOG).disk $(GIO_TLS64_LOG) \
+	    $(KERNEL64_DIR)/scripts $(GIO_TLS_X86_DIR)/gio-taaj-tls-test
+	@echo "gio-taaj-tls64-test passed"
+gio-taaj-tls-aarch64-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs gio-taaj-tls-aarch64
+ifneq ($(HAVE_CC),yes)
+	@echo "FAIL: gio-taaj-tls needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(GIO_TLS_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(GIO_TLS_DISK_BLOCKS))
+	$(call sign-disk-for,$(GIO_TLS_A64_LOG).disk,gio-taaj-tls-test=$(GIO_TLS_A64_DIR)/gio-taaj-tls-test)
+	@TFSTOOL=$(TFSTOOL_RS) tools/gio-taaj-tls-test.sh aarch64 $(KERNEL_A64_IMAGE) $(GIO_TLS_A64_LOG).disk $(GIO_TLS_A64_LOG) \
+	    $(KERNEL64_DIR)/scripts $(GIO_TLS_A64_DIR)/gio-taaj-tls-test
+	@echo "gio-taaj-tls-aarch64-test passed"
+gio-taaj-tls-host-test: crypto-c-host
+	@mkdir -p $(BUILD_DIR)
+	@tools/gio-taaj-tls-test.sh host $(BUILD_DIR)/gio-taaj-tls-host.log
+
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of
 # it (ports/ffmpeg/UPSTREAM), and vplay, the player made of them, which
