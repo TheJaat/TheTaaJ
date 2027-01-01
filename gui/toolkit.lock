@@ -122,6 +122,16 @@ widgets: #[non_exhaustive] pub struct Tip<'a>
 widgets: BarOutcome.Chosen { menu: usize, entry: usize }
 widgets: BarOutcome.Nothing
 widgets: BarOutcome.Redraw
+widgets: CheckBox.pub rect: Rect
+widgets: CheckBox::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: CheckBox::pub fn is_checked(&self) -> bool
+widgets: CheckBox::pub fn key(&mut self, key: Key) -> ControlOutcome
+widgets: CheckBox::pub fn label(&self) -> &str
+widgets: CheckBox::pub fn mark_rect(&self) -> Rect
+widgets: CheckBox::pub fn new(rect: Rect, label: &str, checked: bool) -> CheckBox
+widgets: CheckBox::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome
+widgets: CheckBox::pub fn set_checked(&mut self, checked: bool)
+widgets: CheckBox::pub fn spoken(&self) -> String
 widgets: ComboBox.pub rect: Rect
 widgets: ComboBox::pub fn close(&mut self) -> bool
 widgets: ComboBox::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
@@ -142,13 +152,17 @@ widgets: ComboBox::pub fn set_items(&mut self, items: Vec<String>)
 widgets: ComboBox::pub fn set_rect(&mut self, rect: Rect)
 widgets: ComboBox::pub fn spoken(&self) -> String
 widgets: ComboBox::pub fn wheel(&mut self, clicks: i32) -> ControlOutcome
+widgets: Control.Check(CheckBox)
 widgets: Control.Combo(ComboBox)
 widgets: Control.Radio(RadioGroup)
+widgets: Control.Scroll(ScrollArea)
 widgets: Control.Tabs(Tabs)
+widgets: Control.Text(TextArea)
 widgets: Control::pub fn rect(&self) -> Rect
 widgets: Control::pub fn spoken(&self) -> String
 widgets: ControlOutcome.Activated(usize)
 widgets: ControlOutcome.Changed
+widgets: ControlOutcome.Inner(FormEvent)
 widgets: ControlOutcome.Nothing
 widgets: ControlOutcome.Redraw
 widgets: ControlOutcome.Selected(usize)
@@ -162,6 +176,7 @@ widgets: Dialog::pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs
 widgets: Dialog::pub fn key(&mut self, key: Key, shift: bool) -> Option<usize>
 widgets: Dialog::pub fn new(area: Rect, width: u32, message: &str, buttons: &[&'static str]) -> Dialog
 widgets: Dialog::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> Option<usize>
+widgets: Dialog::pub fn spoken(&self) -> String
 widgets: FieldOutcome.Changed
 widgets: FieldOutcome.Moved
 widgets: FieldOutcome.Nothing
@@ -243,7 +258,10 @@ widgets: Menu::pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: 
 widgets: Menu::pub fn key(&mut self, key: Key) -> Option<Option<usize>>
 widgets: Menu::pub fn new(area: Rect, x: i32, y: i32, width: u32, entries: &[&str]) -> Menu
 widgets: Menu::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> Option<Option<usize>>
+widgets: Menu::pub fn spoken(&self) -> String
 widgets: MenuBar.pub rect: Rect
+widgets: MenuBar::pub fn add_entry(&mut self, menu: usize, entry: &str) -> Option<usize>
+widgets: MenuBar::pub fn add_menu(&mut self, title: &str) -> usize
 widgets: MenuBar::pub fn close(&mut self)
 widgets: MenuBar::pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format)
 widgets: MenuBar::pub fn height() -> u32
@@ -254,7 +272,10 @@ widgets: MenuBar::pub fn open(&mut self, index: usize)
 widgets: MenuBar::pub fn open_entry(&self) -> Option<usize>
 widgets: MenuBar::pub fn open_menu(&self) -> Option<usize>
 widgets: MenuBar::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> BarOutcome
+widgets: MenuBar::pub fn set_area(&mut self, area: Rect)
+widgets: MenuBar::pub fn spoken(&self) -> String
 widgets: MenuBar::pub fn title_rect(&self, index: usize) -> Rect
+widgets: MenuBar::pub fn titles(&self) -> impl Iterator<Item
 widgets: Node.pub depth: u8
 widgets: Node.pub expanded: bool
 widgets: Node.pub label: String
@@ -275,6 +296,15 @@ widgets: RadioGroup::pub fn push(&mut self, option: &str) -> usize
 widgets: RadioGroup::pub fn select(&mut self, index: usize)
 widgets: RadioGroup::pub fn selected(&self) -> Option<usize>
 widgets: RadioGroup::pub fn spoken(&self) -> String
+widgets: ScrollArea::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: ScrollArea::pub fn form(&self) -> &Form
+widgets: ScrollArea::pub fn form_mut(&mut self) -> &mut Form
+widgets: ScrollArea::pub fn new(rect: Rect, mut form: Form, height: u32) -> ScrollArea
+widgets: ScrollArea::pub fn rect(&self) -> Rect
+widgets: ScrollArea::pub fn scroll(&self) -> u32
+widgets: ScrollArea::pub fn scroll_to(&mut self, y: u32) -> bool
+widgets: ScrollArea::pub fn set_rect(&mut self, rect: Rect)
+widgets: ScrollArea::pub fn spoken(&self) -> String
 widgets: Size.Fill(u32)
 widgets: Size.Fixed(u32)
 widgets: Tabs.pub rect: Rect
@@ -292,6 +322,20 @@ widgets: Tabs::pub fn spoken(&self) -> String
 widgets: Tabs::pub fn tab_rect(&self, index: usize) -> Option<Rect>
 widgets: Tabs::pub fn titles(&self) -> &[String]
 widgets: Tabs::pub fn turn(&mut self, forward: bool) -> ControlOutcome
+widgets: TextArea::pub fn cursor(&self) -> (usize, usize)
+widgets: TextArea::pub fn delete_selection(&mut self) -> bool
+widgets: TextArea::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: TextArea::pub fn insert(&mut self, text: &str) -> bool
+widgets: TextArea::pub fn key(&mut self, key: Key, shift: bool) -> ControlOutcome
+widgets: TextArea::pub fn new(rect: Rect) -> TextArea
+widgets: TextArea::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome
+widgets: TextArea::pub fn rect(&self) -> Rect
+widgets: TextArea::pub fn selected_text(&self) -> Option<String>
+widgets: TextArea::pub fn set_rect(&mut self, rect: Rect)
+widgets: TextArea::pub fn set_text(&mut self, text: &str)
+widgets: TextArea::pub fn spoken(&self) -> String
+widgets: TextArea::pub fn text(&self) -> String
+widgets: TextArea::pub fn wheel(&mut self, clicks: i32) -> ControlOutcome
 widgets: TextField.pub max: usize
 widgets: TextField.pub rect: Rect
 widgets: TextField::pub fn click(&mut self, x: i32)
@@ -334,8 +378,12 @@ widgets: Widget::pub fn rect(&self) -> Rect
 widgets: pub const CELL_WIDTH: u32
 widgets: pub const COMBO_ROWS: usize
 widgets: pub const CONTROL_BASE: usize
+widgets: pub const INSIDE_BASE: usize
 widgets: pub const SCROLL_BAR: u32
+widgets: pub const TEXT_AREA_MAX: usize
 widgets: pub const TREE_INDENT: u32
+widgets: pub const fn inside(area: usize, index: usize) -> usize
+widgets: pub const fn split_inside(index: usize) -> Option<(usize, usize)>
 widgets: pub enum BarOutcome
 widgets: pub enum FieldOutcome
 widgets: pub enum FormEvent
@@ -350,6 +398,7 @@ widgets: pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect>
 widgets: pub fn spacing_to_fit(height: u32, count: u32, fills: u32, fixed: u32, least: u32) -> (u32, u32)
 widgets: pub fn text_laid_out(surface: &mut Surface, x: i32, y: i32, line: &crate::glyphs::Line, cells: usize, colour: &impl Fn(&crate::glyphs::Item) -> u32, glyphs: &mut Option<Glyphs>, format: &Format) -> u32
 widgets: pub fn text_line(surface: &mut Surface, x: i32, y: i32, text: &str, cells: usize, colour: u32, glyphs: &mut Option<Glyphs>, format: &Format) -> u32
+widgets: pub struct CheckBox
 widgets: pub struct ComboBox
 widgets: pub struct Dialog
 widgets: pub struct Form
@@ -359,6 +408,8 @@ widgets: pub struct Menu
 widgets: pub struct MenuBar
 widgets: pub struct Node
 widgets: pub struct RadioGroup
+widgets: pub struct ScrollArea
 widgets: pub struct Tabs
+widgets: pub struct TextArea
 widgets: pub struct TextField
 widgets: pub struct Tree

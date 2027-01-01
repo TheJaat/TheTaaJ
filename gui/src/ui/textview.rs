@@ -15,7 +15,9 @@ use crate::text::Key;
 use crate::toolkit::{text_height, Theme};
 use crate::widgets::{inset, text_line, CELL_WIDTH};
 
-use super::TEXT_MAX;
+/// The most characters a text view holds, line ends counted (libtaajui's
+/// TAAJ_UI_TEXT_MAX).
+pub const TEXT_MAX: usize = 65536;
 
 /// One line's height: the font's, and a pixel above and below.
 pub const ROW_HEIGHT: u32 = 18;
@@ -187,6 +189,19 @@ impl TextView {
 
     pub fn top(&self) -> usize {
         self.top
+    }
+
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// Line `row`'s text ("" past the end).
+    pub fn line(&self, row: usize) -> String {
+        self.lines.get(row).map_or_else(String::new, |line| line.iter().collect())
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
     }
 
     pub fn set_rect(&mut self, rect: Rect) {

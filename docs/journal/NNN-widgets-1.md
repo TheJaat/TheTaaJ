@@ -130,10 +130,21 @@ Host, in gui, per element: its pixels (dark, light, high contrast, an accent: th
 - libtaajui: `Kind::Radio`, `Kind::Tabs` (the bar and a page widget per title, owned as a container's children; every page laid out under the bar, only the shown one hit, drawn and in the Tab order; a destroyed page takes its title); `taaj_ui_radio_*`, `taaj_ui_tabs_*`; Ctrl+Tab and Ctrl+Page Up/Down.
 - The demo has two pages: "Choose" (the drop-down, the name, OK) and "Adjust" (radio buttons, Small, Medium, Large); gui-test turns the pages with Ctrl+Tab and Ctrl+Page Up and chooses a size with Down.
 
+### Group 3: the two toolkits level (commit 3)
+
+The coordinator's check of the code (app-template-1) found the toolkits unequal: Rust had no stable check box, multi-line text or scroll area, which C has; C had no menu bar, menu or dialog, which Rust has. This group makes each have the other's.
+
+- Rust: `gui/src/widgets/check.rs` (`CheckBox`), `textarea.rs` (`TextArea`: libtaajui's text view, whose module is now built without the `c` feature too - `gui::textview` - so both toolkits edit text the same way), `scroll.rs` (`ScrollArea`: a form of its own, laid out from the area's corner and moved as it scrolls, drawn through a region of the surface cut at the area's edge; Tab walks through it and out; the focus kept in view; `inside(area, widget)` names its widgets in the outer form's events - `ControlOutcome::Inner` carries them out). `MenuBar::add_menu`, `add_entry`, `set_area`, `titles` and `spoken`, `Menu::spoken`, `Dialog::spoken`, for libtaajui to build on and the screen reader.
+- libtaajui: `Kind::MenuBar` (in the tree; F10 opens the window's first), `Kind::Menu` and `Kind::Dialog` (in no tree; opened over a window). While one is open it is the window's **overlay**: it has the keys and the pointer, and is drawn last. ACTIVATE says what was chosen; a bar's `index` is `TAAJ_UI_MENU_ITEM(menu, item)`. A dialog's button labels are kept for the program's life (the toolkit's buttons hold `&'static` labels), each text once, at most 256.
+- The demo: pages "Notes" (a text area) and "List" (twelve buttons in a scroll area), and a "Bold" check box; gui-test checks each by the keys.
+
 ## Not done
 
 - Sizes that do not come from `Metric`: the radio mark (16 px), the tabs' padding, `Tabs::height()` and `ComboBox::height()` take no theme - the same in every theme today; a theme with bigger text would want `height_for(&Theme)`s, added beside them.
 - Writing `ComboBox.rect` directly (a `pub` field) does not move its list; `set_rect` does (the docs say so).
+- A drop-down or a tooltip inside a `ScrollArea` is not shown (the outer form looks only at its own controls); scroll areas in scroll areas are not supported (`inside` numbers one level). An area cut by the window's left or top edge draws nothing inside.
+- A menu bar inside a C scroll area draws its open menu unscrolled (put menu bars in the window's top box). A dialog's kept button labels outlive the app (`taaj_ui_app_destroy`) - at most 256 x 64 bytes per app made.
+- C's menus and dialogs are drawn over the window, not in the display's popups, so a menu cannot pass the window's edge; a dialog asks no typed answer (Rust's `Dialog::asking`).
 - libtaajui has no `taaj_ui_radio_count`/`_get` nor `taaj_ui_tabs_count` to match the drop-down's: additive, later.
 
 ## Bugs
@@ -167,6 +178,20 @@ Host, in gui, per element: its pixels (dark, light, high contrast, an accent: th
    - The screen reader named a control by a label on a hidden page: skipped now. Radio buttons and tabs now say their state ("checked", "selected"), not only imply it.
    - A radio group with none chosen showed no focus: the ring goes round the first.
    - The boot test pictured the second page and never looked at it: the picture is gone (the log lines check it); its comment describes the new steps.
+7. **Found in group 3's own tests** (mine): the dialog test asked for its edge at x 40, reckoning a cell 8 pixels wide; the message made it wider (the dialog's width follows the message), and the pixel was the panel. The test now reckons the width as `Dialog` does. The scroll area kept the focused button flush with its edge: a 4-pixel margin now, the tests held to it.
+8. **Found by the code review of group 3** (an independent reviewer), each fixed unless said:
+   - The reviewer read `gui/toolkit.lock` while it was being written again and saw entries gone; the lock as committed only grows (checked: `git diff` has no `-` lines).
+   - A drop-down inside a scroll area opened a list nobody drew, which then took the pointer and let Escape through to the program. Its list no longer stays open there (it is chosen by its keys); the docs say so.
+   - `ScrollArea::form_mut().set_focus(..)` while the outer focus was elsewhere drew a second ring: the inner form is drawn without its focus unless the area has the outer one.
+   - Tab stuck in a form whose only stop is a scroll area (round to the same index did nothing): it goes in again at the first.
+   - libtaajui's overlay: destroying a box that held the open menu bar left the window busy; one menu could be opened over two windows; a window destroyed left its menu "open". Now the destroyed subtree is checked, a menu or dialog open elsewhere is `TAAJ_UI_EBUSY`, and a destroyed window closes what was open over it; tested.
+   - The wheel reached a list under an open menu or dialog: not now; tested.
+   - Menus and dialogs could be added to a box (laid out at 0 x 0): `TAAJ_UI_EKIND`; tested.
+   - A refused fifth dialog button still kept its label, and a label could be 64 KiB: the count is checked first and labels are at most 64 bytes; tested. The kept labels outlive an app destroyed and made again (at most 256 x 64 bytes each time) - left, said in Not done.
+   - Every pointer move over an open dialog redrew the window: only a change of the buttons does. Tooltips stayed over a menu opened by F10 or a click on a title: closed now, as for menus and dialogs.
+   - `inside` could overflow a 32-bit `usize` past 127 controls: a debug assertion and the docs' limit.
+   - Tests: the open menu's edge and lit entry are checked exactly, and in high contrast.
+   - Not fixed, said in Not done: a menu bar inside a scroll area draws its menu at the wrong place.
 
 ## Tests
 

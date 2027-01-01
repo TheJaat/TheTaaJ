@@ -34,6 +34,12 @@ mod radio;
 pub use radio::*;
 mod tabs;
 pub use tabs::*;
+mod check;
+pub use check::*;
+mod textarea;
+pub use textarea::*;
+mod scroll;
+pub use scroll::*;
 
 // ---- layout --------------------------------------------------------------
 
@@ -764,10 +770,77 @@ impl Form {
     /// open elsewhere is closed: the keys go to the new focus.
     pub fn set_focus(&mut self, index: usize) {
         if self.focusable(index) {
-            if self.focus != Some(index) {
-                self.end_list();
+            self.focus_to(index, false);
+        }
+    }
+
+    /// The focus to `index` from wherever it was: an open list closed, a
+    /// scroll area left empty, one entered at its first (`back`: last).
+    fn focus_to(&mut self, index: usize, back: bool) {
+        if self.focus == Some(index) {
+            // Tab round to the same scroll area (the form's only stop):
+            // in again at its first (last).
+            if let Some(Control::Scroll(area)) = self.control_mut(index) {
+                area.enter(back);
             }
-            self.focus = Some(index);
+            return;
+        }
+        self.end_list();
+        if let Some(Control::Scroll(area)) = self.focus.and_then(|focus| self.control_mut(focus)) {
+            area.leave();
+        }
+        self.focus = Some(index);
+        if let Some(Control::Scroll(area)) = self.control_mut(index) {
+            area.enter(back);
+        }
+    }
+
+    /// No focus (a scroll area's inner form, until it has the outer's).
+    fn clear_focus(&mut self) {
+        self.end_list();
+        self.focus = None;
+    }
+
+    /// The next focusable widget or control in the Tab order (`back`:
+    /// before), not round: whether there was one. From no focus: the
+    /// first (the last).
+    fn step_focus(&mut self, back: bool) -> bool {
+        let order = self.order();
+        let from = self.focus.and_then(|focus| order.iter().position(|&i| i == focus));
+        let next = match (from, back) {
+            (None, false) => order.iter().copied().find(|&i| self.focusable(i)),
+            (None, true) => order.iter().rev().copied().find(|&i| self.focusable(i)),
+            (Some(at), false) => order[at + 1..].iter().copied().find(|&i| self.focusable(i)),
+            (Some(at), true) => order[..at].iter().rev().copied().find(|&i| self.focusable(i)),
+        };
+        match next {
+            Some(index) => {
+                self.end_list();
+                self.focus = Some(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether anything in it takes the focus.
+    fn takes_focus(&self) -> bool {
+        self.order().into_iter().any(|i| self.focusable(i))
+    }
+
+    /// Every widget and control moved by (dx, dy): a scroll area's form
+    /// scrolled.
+    fn translate(&mut self, dx: i32, dy: i32) {
+        for widget in &mut self.widgets {
+            match widget {
+                Widget::Label { rect, .. } => *rect = rect.offset(dx, dy),
+                Widget::Button(button) => button.rect = button.rect.offset(dx, dy),
+                Widget::Field(field) => field.rect = field.rect.offset(dx, dy),
+                Widget::List(list) => list.rect = list.rect.offset(dx, dy),
+            }
+        }
+        for placed in &mut self.controls {
+            placed.control.translate(dx, dy);
         }
     }
 
@@ -783,10 +856,7 @@ impl Form {
         for step in 1..=count {
             let index = order[if back { (from + count * 2 - step) % count } else { (from + step) % count }];
             if self.focusable(index) {
-                if self.focus != Some(index) {
-                    self.end_list();
-                }
-                self.focus = Some(index);
+                self.focus_to(index, back);
                 return;
             }
         }
@@ -982,6 +1052,9 @@ impl Form {
         // The nearest tabs above it that show (tabs on a hidden page of
         // other tabs: those).
         let mut at = focus;
+        if let Some(Control::Scroll(area)) = self.control_mut(focus) {
+            area.leave();
+        }
         for _ in 0..8 {
             let Some(tabs) = self.pages.iter().find(|&&(i, _, _)| i == at).map(|&(_, tabs, _)| tabs) else { break };
             if self.focusable(tabs) {
@@ -1019,13 +1092,19 @@ impl Form {
         }
         if key == Key::Tab {
             self.end_list();
+            // A scroll area walks its own widgets first.
+            if let Some(Control::Scroll(area)) = self.focus.and_then(|focus| self.control_mut(focus)) {
+                if area.tab(shift) {
+                    return FormEvent::Redraw;
+                }
+            }
             self.move_focus(shift);
             return FormEvent::Redraw;
         }
         let Some(index) = self.focus else { return FormEvent::Nothing };
         let event = if let Some(n) = index.checked_sub(CONTROL_BASE) {
             match self.controls.get_mut(n) {
-                Some(placed) => control_event(index, placed.control.key(key)),
+                Some(placed) => control_event(index, placed.control.key(key, shift, control)),
                 None => FormEvent::Nothing,
             }
         } else {
@@ -1099,6 +1178,9 @@ impl Form {
             let pressed = buttons & LEFT != 0 && over;
             let focus_moved = pressed && self.widgets[index].focusable() && self.focus != Some(index);
             if focus_moved {
+                if let Some(Control::Scroll(area)) = self.focus.and_then(|focus| self.control_mut(focus)) {
+                    area.leave();
+                }
                 self.focus = Some(index);
                 event = FormEvent::Redraw;
             }
@@ -1130,6 +1212,11 @@ impl Form {
             }
             let over = self.controls[n].control.rect().contains(x, y);
             if pressed && over && self.controls[n].control.focusable() && self.focus != Some(index) {
+                // Into a scroll area by a press: its own press gives its
+                // inner focus.
+                if let Some(Control::Scroll(area)) = self.focus.and_then(|focus| self.control_mut(focus)) {
+                    area.leave();
+                }
                 self.focus = Some(index);
                 event = FormEvent::Redraw;
             }
@@ -1145,13 +1232,13 @@ impl Form {
     /// scrolls, a slider or spin box under the pointer steps.
     pub fn wheel(&mut self, x: i32, y: i32, clicks: i32) -> FormEvent {
         if let Some(open) = self.popup() {
-            let outcome = self.control_mut(open.control).map_or(ControlOutcome::Nothing, |control| control.wheel(clicks));
+            let outcome = self.control_mut(open.control).map_or(ControlOutcome::Nothing, |control| control.wheel(x, y, clicks));
             return control_event(open.control, outcome);
         }
         for n in 0..self.controls.len() {
             let index = CONTROL_BASE + n;
             if self.shown(index) && self.controls[n].control.rect().contains(x, y) {
-                let outcome = self.controls[n].control.wheel(clicks);
+                let outcome = self.controls[n].control.wheel(x, y, clicks);
                 return control_event(index, outcome);
             }
         }
@@ -1159,11 +1246,17 @@ impl Form {
     }
 
     pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format) {
+        self.draw_as(surface, theme, glyphs, format, self.focus);
+    }
+
+    /// Drawn as if `focus` had the focus: a scroll area's form without
+    /// its ring while the outer focus is elsewhere.
+    fn draw_as(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format, focus: Option<usize>) {
         for (index, widget) in self.widgets.iter().enumerate() {
             if !self.pages.is_empty() && !self.shown(index) {
                 continue;
             }
-            let focused = self.focus == Some(index);
+            let focused = focus == Some(index);
             match widget {
                 Widget::Label { rect, text } => {
                     surface.fill(*rect, theme.panel);
@@ -1185,7 +1278,7 @@ impl Form {
         for (n, placed) in self.controls.iter().enumerate() {
             let index = CONTROL_BASE + n;
             if self.shown(index) {
-                placed.control.draw(surface, theme, self.focus == Some(index), glyphs, format);
+                placed.control.draw(surface, theme, focus == Some(index), glyphs, format);
             }
         }
     }
@@ -1208,6 +1301,16 @@ fn control_event(index: usize, outcome: ControlOutcome) -> FormEvent {
         ControlOutcome::Selected(n) => FormEvent::Selected(index, n),
         ControlOutcome::Activated(n) => FormEvent::Activated(index, n),
         ControlOutcome::Changed => FormEvent::Changed(index),
+        // A scroll area's widget: its index `inside` the area.
+        ControlOutcome::Inner(event) => match event {
+            FormEvent::Nothing => FormEvent::Nothing,
+            FormEvent::Redraw => FormEvent::Redraw,
+            FormEvent::Clicked(i) => FormEvent::Clicked(inside(index, i)),
+            FormEvent::Changed(i) => FormEvent::Changed(inside(index, i)),
+            FormEvent::Submitted(i) => FormEvent::Submitted(inside(index, i)),
+            FormEvent::Selected(i, n) => FormEvent::Selected(inside(index, i), n),
+            FormEvent::Activated(i, n) => FormEvent::Activated(inside(index, i), n),
+        },
     }
 }
 
@@ -1226,8 +1329,12 @@ pub enum ControlOutcome {
     Selected(usize),
     /// This one was pressed: a toolbar's button.
     Activated(usize),
-    /// Its value changed: a slider's, a spin box's.
+    /// Its value changed: a slider's, a spin box's, a check box's, a
+    /// text area's text.
     Changed,
+    /// What a form inside it said (a scroll area's): the form's event,
+    /// its indices the inner form's.
+    Inner(FormEvent),
 }
 
 /// An element added to a form with `Form::add` (toolkit 3.3): more come
@@ -1240,6 +1347,12 @@ pub enum Control {
     /// A tab bar: its pages are the form's widgets and controls put on
     /// them (`Form::set_page`).
     Tabs(Tabs),
+    /// A check box.
+    Check(CheckBox),
+    /// Lines of text to edit.
+    Text(TextArea),
+    /// A form of its own, scrolled in a window of this one.
+    Scroll(ScrollArea),
 }
 
 impl Control {
@@ -1256,12 +1369,28 @@ impl Control {
             Control::Combo(combo) => combo.rect,
             Control::Radio(radio) => radio.rect,
             Control::Tabs(tabs) => tabs.rect,
+            Control::Check(check) => check.rect,
+            Control::Text(text) => text.rect(),
+            Control::Scroll(area) => area.rect(),
+        }
+    }
+
+    /// Moved by (dx, dy): a scroll area's form scrolled.
+    fn translate(&mut self, dx: i32, dy: i32) {
+        match self {
+            Control::Combo(combo) => combo.set_rect(combo.rect.offset(dx, dy)),
+            Control::Radio(radio) => radio.rect = radio.rect.offset(dx, dy),
+            Control::Tabs(tabs) => tabs.rect = tabs.rect.offset(dx, dy),
+            Control::Check(check) => check.rect = check.rect.offset(dx, dy),
+            Control::Text(text) => text.set_rect(text.rect().offset(dx, dy)),
+            Control::Scroll(area) => area.set_rect(area.rect().offset(dx, dy)),
         }
     }
 
     fn focusable(&self) -> bool {
         match self {
-            Control::Combo(_) | Control::Radio(_) | Control::Tabs(_) => true,
+            Control::Combo(_) | Control::Radio(_) | Control::Tabs(_) | Control::Check(_) | Control::Text(_) => true,
+            Control::Scroll(area) => area.focusable(),
         }
     }
 
@@ -1281,11 +1410,14 @@ impl Control {
         }
     }
 
-    fn key(&mut self, key: Key) -> ControlOutcome {
+    fn key(&mut self, key: Key, shift: bool, control: bool) -> ControlOutcome {
         match self {
             Control::Combo(combo) => combo.key(key),
             Control::Radio(radio) => radio.key(key),
             Control::Tabs(tabs) => tabs.key(key),
+            Control::Check(check) => check.key(key),
+            Control::Text(text) => text.key(key, shift),
+            Control::Scroll(area) => area.key(key, shift, control),
         }
     }
 
@@ -1294,13 +1426,18 @@ impl Control {
             Control::Combo(combo) => combo.pointer(x, y, buttons),
             Control::Radio(radio) => radio.pointer(x, y, buttons),
             Control::Tabs(tabs) => tabs.pointer(x, y, buttons),
+            Control::Check(check) => check.pointer(x, y, buttons),
+            Control::Text(text) => text.pointer(x, y, buttons),
+            Control::Scroll(area) => area.pointer(x, y, buttons),
         }
     }
 
-    fn wheel(&mut self, clicks: i32) -> ControlOutcome {
+    fn wheel(&mut self, x: i32, y: i32, clicks: i32) -> ControlOutcome {
         match self {
             Control::Combo(combo) => combo.wheel(clicks),
-            Control::Radio(_) | Control::Tabs(_) => ControlOutcome::Nothing,
+            Control::Text(text) => text.wheel(clicks),
+            Control::Scroll(area) => area.wheel(x, y, clicks),
+            Control::Radio(_) | Control::Tabs(_) | Control::Check(_) => ControlOutcome::Nothing,
         }
     }
 
@@ -1309,6 +1446,9 @@ impl Control {
             Control::Combo(combo) => combo.draw(surface, theme, focused, glyphs, format),
             Control::Radio(radio) => radio.draw(surface, theme, focused, glyphs, format),
             Control::Tabs(tabs) => tabs.draw(surface, theme, focused, glyphs, format),
+            Control::Check(check) => check.draw(surface, theme, focused, glyphs, format),
+            Control::Text(text) => text.draw(surface, theme, focused, glyphs, format),
+            Control::Scroll(area) => area.draw(surface, theme, focused, glyphs, format),
         }
     }
 
@@ -1318,6 +1458,9 @@ impl Control {
             Control::Combo(combo) => combo.spoken(),
             Control::Radio(radio) => radio.spoken(),
             Control::Tabs(tabs) => tabs.spoken(),
+            Control::Check(check) => check.spoken(),
+            Control::Text(text) => text.spoken(),
+            Control::Scroll(area) => area.spoken(),
         }
     }
 }
@@ -1375,6 +1518,16 @@ impl Menu {
         }
         let row = self.list.top() + ((y - self.list.rect.y) as u32 / self.list.row_height) as usize;
         (row < self.list.items().len()).then_some(Some(row))
+    }
+
+    /// What the screen reader says (toolkit 3.3): the lit entry, "menu
+    /// item", its place.
+    pub fn spoken(&self) -> String {
+        let count = self.list.items().len();
+        match self.list.selected() {
+            Some(row) => alloc::format!("{}, menu item, {} of {}", self.list.items()[row], row + 1, count),
+            None => String::from("menu"),
+        }
     }
 
     pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format) {
@@ -1468,6 +1621,15 @@ impl Dialog {
         }
     }
 
+    /// What the screen reader says (toolkit 3.3): "dialog", then the
+    /// focus's words - the message (its label) and the button.
+    pub fn spoken(&self) -> String {
+        match self.form.spoken() {
+            Some(said) => alloc::format!("dialog, {said}"),
+            None => alloc::format!("dialog, {}", self.message),
+        }
+    }
+
     pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format) {
         surface.fill(self.rect, theme.focus);
         surface.fill(inset(self.rect, 2), theme.panel);
@@ -1513,6 +1675,40 @@ impl MenuBar {
     /// The bar's height, for a program laying out its window.
     pub fn height() -> u32 {
         text_height() + 4
+    }
+
+    /// A menu added at the end (toolkit 3.3; libtaajui builds its bars
+    /// so): its index.
+    pub fn add_menu(&mut self, title: &str) -> usize {
+        self.menus.push((String::from(title), Vec::new()));
+        self.menus.len() - 1
+    }
+
+    /// An entry added at the end of menu `menu`: its index in the menu;
+    /// None if there is no such menu.
+    pub fn add_entry(&mut self, menu: usize, entry: &str) -> Option<usize> {
+        let (_, entries) = self.menus.get_mut(menu)?;
+        entries.push(String::from(entry));
+        Some(entries.len() - 1)
+    }
+
+    /// The menus' titles, in order.
+    pub fn titles(&self) -> impl Iterator<Item = &str> {
+        self.menus.iter().map(|(title, _)| title.as_str())
+    }
+
+    /// Where the menus may go: the window resized.
+    pub fn set_area(&mut self, area: Rect) {
+        self.area = area;
+    }
+
+    /// What the screen reader says (toolkit 3.3): the open menu's title,
+    /// "menu", and its lit entry; closed, "menu bar".
+    pub fn spoken(&self) -> String {
+        match &self.open {
+            Some((index, menu)) => alloc::format!("{}, menu, {}", self.menus[*index].0, menu.spoken()),
+            None => String::from("menu bar"),
+        }
     }
 
     /// Where menu `index`'s title is: its characters and a cell each

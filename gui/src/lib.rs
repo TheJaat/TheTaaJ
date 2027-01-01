@@ -84,6 +84,10 @@ pub mod trusted;
 // programs never carry its #[no_mangle] names.
 #[cfg(feature = "c")]
 pub mod ui;
+// The text view: libtaajui's text box, and the Rust toolkit's TextArea
+// (widgets-1) - so built without the `c` feature too.
+#[path = "ui/textview.rs"]
+pub mod textview;
 pub mod wallpaper;
 pub mod widgets;
 pub mod wm;

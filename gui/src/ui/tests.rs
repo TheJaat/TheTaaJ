@@ -2263,3 +2263,199 @@ fn tabs_show_one_page_and_ctrl_turns_them() {
     assert_eq!(taaj_ui_tabs_selected(tabs), 0);
     assert_eq!(spoken(tabs), "Sound, tab, selected, 1 of 1");
 }
+
+// ---- 1.4 (widgets-1): menus, the menu bar, dialogs ----------------------------------------
+
+#[test]
+fn a_menu_bar_opens_by_f10_and_a_press_and_chooses() {
+    let t = start();
+    let w = window(t.app, 300, 200);
+    let column = taaj_ui_box_new(t.app, 1, 0, 0);
+    let bar = taaj_ui_menubar_new(t.app);
+    let button = unsafe { taaj_ui_button_new(t.app, c"Go".as_ptr()) };
+    assert_eq!(taaj_ui_box_add(column, bar, 0), 0);
+    assert_eq!(taaj_ui_box_add(column, button, 0), 0);
+    assert_eq!(taaj_ui_window_set_child(w, column), 0);
+    assert_eq!(unsafe { taaj_ui_menubar_add_menu(bar, c"File".as_ptr()) }, 0);
+    assert_eq!(unsafe { taaj_ui_menubar_add_menu(bar, c"Edit".as_ptr()) }, 1);
+    for (menu, item) in [(0, "Open"), (0, "Quit"), (1, "Copy")] {
+        assert!(unsafe { taaj_ui_menubar_add_item(bar, menu, s(item).as_ptr()) } >= 0);
+    }
+    assert_eq!(unsafe { taaj_ui_menubar_add_item(bar, 2, c"x".as_ptr()) }, Error::Range.code());
+    let mut seen: Seen = Vec::new();
+    assert!(taaj_ui_signal_connect(bar, Signal::Activate as c_int, Some(record), &mut seen as *mut Seen as *mut c_void) > 0);
+    let mut keys: Seen = Vec::new();
+    taaj_ui_signal_connect(w, Signal::Key as c_int, Some(record), &mut keys as *mut Seen as *mut c_void);
+    settle(t.app);
+    assert_eq!(spoken(bar), "menu bar");
+    let (_, _, _, bar_height) = rect(bar);
+    assert_eq!(bar_height, MenuBar::height());
+    // F10: File opens; Down, Enter: Quit.
+    key_code(w, 68, 0);
+    settle(t.app);
+    assert_eq!(spoken(bar), "File, menu, Open, menu item, 1 of 2");
+    // The menu lies over the button: drawn in the focus shade's edge.
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    let (bx, by, _, _) = rect(button);
+    assert_ne!(pixel(w, (bx + 4) as u32, (by + 4) as u32), theme.button, "the open menu over the button's face");
+    typed(w, "\x1b[B\r");
+    settle(t.app);
+    assert_eq!(seen.iter().map(|e| e.1).collect::<Vec<_>>(), vec![1], "TAAJ_UI_MENU_ITEM(0, 1)");
+    assert_eq!(spoken(bar), "menu bar");
+    assert!(keys.is_empty(), "the open menu had the keys");
+    // A press on Edit's title; Right wraps to File; Escape closes.
+    let (x, y, _, _) = rect(bar);
+    click(w, x + (6 * CELL_WIDTH) as i32 + 4, y + 4);
+    settle(t.app);
+    assert_eq!(spoken(bar), "Edit, menu, Copy, menu item, 1 of 1");
+    typed(w, "\x1b[C");
+    settle(t.app);
+    assert_eq!(spoken(bar), "File, menu, Open, menu item, 1 of 2");
+    key_code(w, 1, 0);
+    settle(t.app);
+    assert_eq!(spoken(bar), "menu bar");
+    // Closed, keys are the window's again; F10 twice opens and closes.
+    typed(w, "q");
+    settle(t.app);
+    assert_eq!(keys.len(), 1);
+    key_code(w, 68, 0);
+    key_code(w, 68, 0);
+    settle(t.app);
+    assert_eq!(spoken(bar), "menu bar");
+    // A press on an entry chooses it: Edit, Copy.
+    click(w, x + (6 * CELL_WIDTH) as i32 + 4, y + 4);
+    settle(t.app);
+    let row = (text_height() + 8) as i32;
+    click(w, x + (6 * CELL_WIDTH) as i32 + 8, y + MenuBar::height() as i32 + 1 + row / 2);
+    settle(t.app);
+    assert_eq!(seen.iter().map(|e| e.1).collect::<Vec<_>>(), vec![1, 1 << 16]);
+}
+
+#[test]
+fn a_menu_opens_at_a_place_and_a_dialog_asks() {
+    let t = start();
+    let w = window(t.app, 320, 240);
+    let button = unsafe { taaj_ui_button_new(t.app, c"Go".as_ptr()) };
+    assert_eq!(taaj_ui_window_set_child(w, button), 0);
+    let menu = taaj_ui_menu_new(t.app);
+    assert_eq!(taaj_ui_menu_popup(menu, w, 10, 10), Error::Range.code(), "no entries");
+    for item in ["Cut", "Copy", "Paste"] {
+        unsafe { taaj_ui_menu_append(menu, s(item).as_ptr()) };
+    }
+    let mut seen: Seen = Vec::new();
+    assert!(taaj_ui_signal_connect(menu, Signal::Activate as c_int, Some(record), &mut seen as *mut Seen as *mut c_void) > 0);
+    let mut clicks: Seen = Vec::new();
+    taaj_ui_signal_connect(button, Signal::Clicked as c_int, Some(record), &mut clicks as *mut Seen as *mut c_void);
+    settle(t.app);
+    assert_eq!(taaj_ui_menu_popup(menu, w, 20, 30), 0);
+    assert_eq!(taaj_ui_menu_popup(menu, w, 20, 30), Error::Busy.code(), "one over a window");
+    settle(t.app);
+    assert_eq!(spoken(menu), "Cut, menu item, 1 of 3");
+    typed(w, "\x1b[B\x1b[B\r");
+    settle(t.app);
+    assert_eq!(seen.iter().map(|e| e.1).collect::<Vec<_>>(), vec![2]);
+    // Kept inside the window at its corner; a press outside closes it
+    // and reaches nothing under it.
+    assert_eq!(taaj_ui_menu_popup(menu, w, 1000, 1000), 0);
+    settle(t.app);
+    click(w, 5, 5);
+    settle(t.app);
+    assert!(clicks.is_empty(), "the press that closed the menu is no click");
+    assert_eq!(seen.len(), 1);
+    click(w, 5, 5);
+    settle(t.app);
+    assert_eq!(clicks.len(), 1, "closed: the window's again");
+    // A dialog: the message and two buttons in the middle; Tab to the
+    // second, Enter; Escape is the last.
+    let dialog = unsafe { taaj_ui_dialog_new(t.app, c"Save the changes?".as_ptr()) };
+    assert_eq!(taaj_ui_dialog_show(dialog, w), Error::Range.code(), "no buttons");
+    assert_eq!(unsafe { taaj_ui_dialog_add_button(dialog, c"Save".as_ptr()) }, 0);
+    assert_eq!(unsafe { taaj_ui_dialog_add_button(dialog, c"Cancel".as_ptr()) }, 1);
+    let mut answers: Seen = Vec::new();
+    taaj_ui_signal_connect(dialog, Signal::Activate as c_int, Some(record), &mut answers as *mut Seen as *mut c_void);
+    assert_eq!(taaj_ui_dialog_show(dialog, w), 0);
+    settle(t.app);
+    assert_eq!(spoken(dialog), "dialog, Save the changes?, Save, button");
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    // Its edge in the accent's shade, its panel inside, in the middle:
+    // as wide as the message or the buttons, at least 240.
+    let wide = (17 * CELL_WIDTH + 48).max(2 * 104 + 24).max(240).min(320 - 16);
+    let left = (320 - wide) / 2;
+    assert_eq!(pixel(w, left, 120), theme.focus);
+    assert_eq!(pixel(w, left + 3, 120), theme.panel);
+    assert_eq!(pixel(w, left + wide - 1, 120), theme.focus);
+    typed(w, "\t\r");
+    settle(t.app);
+    assert_eq!(taaj_ui_dialog_show(dialog, w), 0);
+    settle(t.app);
+    key_code(w, 1, 0);
+    settle(t.app);
+    assert_eq!(answers.iter().map(|e| e.1).collect::<Vec<_>>(), vec![1, 1]);
+    // The same labels again keep nothing more; a destroyed dialog frees
+    // its window.
+    let again = unsafe { taaj_ui_dialog_new(t.app, c"Again?".as_ptr()) };
+    unsafe { taaj_ui_dialog_add_button(again, c"Save".as_ptr()) };
+    assert_eq!(with(|state| Ok::<_, Error>(state.labels.len())).unwrap(), 2);
+    assert_eq!(taaj_ui_dialog_show(again, w), 0);
+    taaj_ui_widget_destroy(again);
+    settle(t.app);
+    assert_eq!(taaj_ui_menu_popup(menu, w, 0, 0), 0, "the window free again");
+    assert_eq!(unsafe { taaj_ui_menubar_add_menu(menu, c"x".as_ptr()) }, Error::Kind.code());
+}
+
+#[test]
+fn an_open_menu_keeps_the_window_s_wheel_and_goes_with_its_window() {
+    let t = start();
+    let w = window(t.app, 300, 200);
+    let list = taaj_ui_list_new(t.app);
+    for n in 0..40 {
+        unsafe { taaj_ui_list_append(list, s(&format!("row {n}")).as_ptr()) };
+    }
+    assert_eq!(taaj_ui_window_set_child(w, list), 0);
+    let menu = taaj_ui_menu_new(t.app);
+    unsafe { taaj_ui_menu_append(menu, c"One".as_ptr()) };
+    let hc = crate::toolkit::Theme::high_contrast(Format::XRGB8888);
+    settle(t.app);
+    assert_eq!(taaj_ui_menu_popup(menu, w, 20, 20), 0);
+    settle(t.app);
+    // The menu's edge in the accent's shade, exactly, one pixel outside
+    // its list at (20, 20).
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    assert_eq!(pixel(w, 19, 19), theme.focus);
+    // The wheel over the list under it scrolls nothing.
+    let before = pixel(w, 100, 150);
+    push(w, RawEvent::Wheel { x: 100, y: 150, clicks: -3 });
+    settle(t.app);
+    assert_eq!(pixel(w, 100, 150), before, "the list under the menu did not scroll");
+    // The same menu over a second window at once: refused.
+    let w2 = window(t.app, 200, 100);
+    settle(t.app);
+    assert_eq!(taaj_ui_menu_popup(menu, w2, 0, 0), Error::Busy.code());
+    // In a container: refused.
+    let column = taaj_ui_box_new(t.app, 1, 0, 0);
+    assert_eq!(taaj_ui_box_add(column, menu, 0), Error::Kind.code());
+    // Its window destroyed: closed, free to open over the other.
+    taaj_ui_widget_destroy(w);
+    settle(t.app);
+    assert_eq!(spoken(menu), "menu");
+    assert_eq!(taaj_ui_menu_popup(menu, w2, 0, 0), 0);
+    // In high contrast, the same roles.
+    with(|state| {
+        state.window_mut(Handle(w2 as u64))?.theme = hc;
+        state.window_mut(Handle(w2 as u64))?.dirty = true;
+        Ok(())
+    })
+    .unwrap();
+    settle(t.app);
+    assert_eq!(pixel(w2, 3, 1 + (text_height() + 8) / 2), hc.title_focused, "the lit entry");
+    assert_eq!(pixel(w2, 0, 0), hc.focus, "the edge");
+    // A dialog label too long is refused; a fifth button keeps nothing.
+    let dialog = unsafe { taaj_ui_dialog_new(t.app, c"?".as_ptr()) };
+    assert_eq!(unsafe { taaj_ui_dialog_add_button(dialog, s(&"x".repeat(65)).as_ptr()) }, Error::Range.code());
+    for label in ["a", "b", "c", "d"] {
+        assert!(unsafe { taaj_ui_dialog_add_button(dialog, s(label).as_ptr()) } >= 0);
+    }
+    let kept = with(|state| Ok::<_, Error>(state.labels.len())).unwrap();
+    assert_eq!(unsafe { taaj_ui_dialog_add_button(dialog, c"e".as_ptr()) }, Error::Range.code());
+    assert_eq!(with(|state| Ok::<_, Error>(state.labels.len())).unwrap(), kept);
+}

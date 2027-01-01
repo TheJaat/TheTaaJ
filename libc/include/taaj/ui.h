@@ -134,7 +134,8 @@ enum taaj_ui_signal {
     TAAJ_UI_SIGNAL_CLICKED = 1,  /* button: clicked, or Enter/space with the focus */
     TAAJ_UI_SIGNAL_TOGGLED = 2,  /* check box: event->checked is the new state */
     TAAJ_UI_SIGNAL_CHANGED = 3,  /* entry, text view: the text changed */
-    TAAJ_UI_SIGNAL_ACTIVATE = 4, /* entry: Enter; list: a row chosen (event->index) */
+    TAAJ_UI_SIGNAL_ACTIVATE = 4, /* entry: Enter; list: a row chosen (event->index); 1.4: a menu
+                                  * bar's, menu's or dialog's choice (event->index) */
     TAAJ_UI_SIGNAL_SELECTED = 5, /* list: the selected row moved (event->index); 1.4: a drop-down,
                                   * radio buttons, tabs: the user's choice (event->index) */
     TAAJ_UI_SIGNAL_DRAW = 6,     /* drawing area: draw on event->canvas */
@@ -530,6 +531,48 @@ taaj_ui_widget *taaj_ui_tabs_new(taaj_ui_app *app);
 int taaj_ui_tabs_append(taaj_ui_widget *tabs, const char *title, taaj_ui_widget *page); /* its index */
 int taaj_ui_tabs_selected(taaj_ui_widget *tabs);                     /* -1: none */
 int taaj_ui_tabs_select(taaj_ui_widget *tabs, int index);
+
+/* A menu bar (1.4): menus' titles in a row, a box child like any
+ * other (put it first in a vertical box). A press on a title, or F10,
+ * opens its menu under it (F10: the window's first bar, its first menu;
+ * F10 again closes it); Left and Right move to the menu beside, Up, Down
+ * and Enter choose, Escape or a press elsewhere closes. While open it has
+ * the keys and the pointer. ACTIVATE when an entry is chosen:
+ * event->index is TAAJ_UI_MENU_ITEM(menu, item). At most TAAJ_UI_MENU_MAX
+ * menus, and entries in each. */
+#define TAAJ_UI_MENU_MAX 256
+#define TAAJ_UI_MENU_ITEM(menu, item) (((menu) << 16) | (item))
+#define TAAJ_UI_MENU_OF(index) ((index) >> 16)
+#define TAAJ_UI_ITEM_OF(index) ((index) & 0xffff)
+taaj_ui_widget *taaj_ui_menubar_new(taaj_ui_app *app);
+int taaj_ui_menubar_add_menu(taaj_ui_widget *bar, const char *title);           /* its index */
+int taaj_ui_menubar_add_item(taaj_ui_widget *bar, int menu, const char *label); /* its index in the menu */
+
+/* A menu to open at a place (1.4) - under the pointer, a right click's
+ * menu: in no window's tree until taaj_ui_menu_popup opens it over
+ * `window` with its top-left corner at (x, y) of the window (kept
+ * inside it). Then it has the keys and the pointer: Up, Down and Enter
+ * or a click choose - ACTIVATE, event->index the entry - and Escape or a
+ * press outside close it, choosing nothing. It can be opened again.
+ * TAAJ_UI_EBUSY: a menu or dialog is open over the window (or this menu
+ * over another) already; TAAJ_UI_ERANGE: it has no entries. Neither a
+ * menu nor a dialog can be added to a container (TAAJ_UI_EKIND). */
+taaj_ui_widget *taaj_ui_menu_new(taaj_ui_app *app);
+int taaj_ui_menu_append(taaj_ui_widget *menu, const char *label); /* its index */
+int taaj_ui_menu_popup(taaj_ui_widget *menu, taaj_ui_widget *window, int x, int y);
+
+/* A dialog (1.4): a message and a row of at most 4 buttons, shown over
+ * `window` by taaj_ui_dialog_show, in its middle. Until a button is
+ * chosen it has the keys and the pointer (Tab moves among the buttons,
+ * Enter or a click chooses, Escape chooses the last - the "no"): then it
+ * closes, and ACTIVATE says which (event->index). Shown again, it asks
+ * again. TAAJ_UI_EBUSY: a menu or dialog is open over the window (or this
+ * one over another) already; TAAJ_UI_ERANGE: no buttons. A label's text
+ * (at most 64 bytes: longer is TAAJ_UI_ERANGE) is kept until the program ends - the same text
+ * once: at most 256 different labels. */
+taaj_ui_widget *taaj_ui_dialog_new(taaj_ui_app *app, const char *message);
+int taaj_ui_dialog_add_button(taaj_ui_widget *dialog, const char *label); /* its index */
+int taaj_ui_dialog_show(taaj_ui_widget *dialog, taaj_ui_widget *window);
 
 /* A tooltip for any widget (NULL or "": none): shown, in a popup of the
  * display's under the widget, when the pointer has rested on it for 600

@@ -1148,3 +1148,125 @@ pub extern "C" fn taaj_ui_tabs_select(widget: *mut c_void, at: c_int) -> c_int {
         Ok(())
     }))
 }
+
+// ---- 1.4 (widgets-1): menus, the menu bar, dialogs ----------------------------------------
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_menubar_new(app: *mut c_void) -> *mut c_void {
+    make(app, || Ok(Kind::MenuBar(MenuBar::new(Rect::default(), Rect::default(), &[]))))
+}
+
+/// # Safety
+/// `title` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_menubar_add_menu(widget: *mut c_void, title: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let title = match unsafe { string(title, TEXT_MAX) } {
+        Ok(title) => title,
+        Err(error) => return error.code(),
+    };
+    number(on_kind(widget, |kind| {
+        let Kind::MenuBar(bar) = kind else { return Err(Error::Kind) };
+        if bar.titles().count() >= MENU_MAX {
+            return Err(Error::Range);
+        }
+        Ok(bar.add_menu(&title) as i32)
+    }))
+}
+
+/// # Safety
+/// `label` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_menubar_add_item(widget: *mut c_void, menu: c_int, label: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let label = match unsafe { string(label, TEXT_MAX) } {
+        Ok(label) => label,
+        Err(error) => return error.code(),
+    };
+    number(on_kind(widget, |kind| {
+        let Kind::MenuBar(bar) = kind else { return Err(Error::Kind) };
+        let menu = index(menu, bar.titles().count())?;
+        match bar.add_entry(menu, &label) {
+            Some(at) if at < MENU_MAX => Ok(at as i32),
+            _ => Err(Error::Range),
+        }
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_menu_new(app: *mut c_void) -> *mut c_void {
+    make(app, || Ok(Kind::Menu(MenuData { items: Vec::new(), open: None })))
+}
+
+/// # Safety
+/// `label` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_menu_append(widget: *mut c_void, label: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let label = match unsafe { string(label, TEXT_MAX) } {
+        Ok(label) => label,
+        Err(error) => return error.code(),
+    };
+    number(on_kind(widget, |kind| {
+        let Kind::Menu(data) = kind else { return Err(Error::Kind) };
+        if data.items.len() >= MENU_MAX {
+            return Err(Error::Range);
+        }
+        data.items.push(label);
+        Ok(data.items.len() as i32 - 1)
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_menu_popup(widget: *mut c_void, window: *mut c_void, x: c_int, y: c_int) -> c_int {
+    let window = match handle(window) {
+        Ok(window) => window,
+        Err(error) => return error.code(),
+    };
+    code(on_widget(widget, |state, menu| state.menu_popup(menu, window, x, y)))
+}
+
+/// # Safety
+/// `message` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_dialog_new(app: *mut c_void, message: *const c_char) -> *mut c_void {
+    // Safety: as the caller promises.
+    let message = match unsafe { string(message, TEXT_MAX) } {
+        Ok(message) => message,
+        Err(error) => return failed(error),
+    };
+    make(app, || Ok(Kind::Dialog(DialogData { message, buttons: Vec::new(), open: None })))
+}
+
+/// # Safety
+/// `label` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_dialog_add_button(widget: *mut c_void, label: *const c_char) -> c_int {
+    // Safety: as the caller promises. A button's label: a word or two.
+    let label = match unsafe { string(label, LABEL_MAX) } {
+        Ok(label) => label,
+        Err(error) => return error.code(),
+    };
+    number(on_widget(widget, |state, dialog| {
+        if !matches!(state.object(dialog)?.kind, Kind::Dialog(_)) {
+            return Err(Error::Kind);
+        }
+        let Kind::Dialog(data) = &state.object(dialog)?.kind else { return Err(Error::Kind) };
+        if data.buttons.len() >= DIALOG_BUTTONS_MAX {
+            return Err(Error::Range);
+        }
+        let kept = state.static_label(&label)?;
+        let Kind::Dialog(data) = &mut state.object_mut(dialog)?.kind else { return Err(Error::Kind) };
+        data.buttons.push(kept);
+        Ok(data.buttons.len() as i32 - 1)
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_dialog_show(widget: *mut c_void, window: *mut c_void) -> c_int {
+    let window = match handle(window) {
+        Ok(window) => window,
+        Err(error) => return error.code(),
+    };
+    code(on_widget(widget, |state, dialog| state.dialog_show(dialog, window)))
+}
