@@ -3183,6 +3183,25 @@ pub fn memory_reserve(size: u64, writable: bool) -> Result<*mut u8, Error> {
     abi::decode(syscall(call::MEMORY_RESERVE, size, u64::from(writable), 0)).map(|a| a as *mut u8)
 }
 
+/// As `memory_reserve`, its start a multiple of `align` bytes (webkit-1:
+/// a power of two from 4 KiB to 64 GiB; `abi::reserve`) - or of more,
+/// if the kernel would align it more anyway. InvalidArgument for any
+/// other alignment, or one this machine's address space cannot hold.
+pub fn memory_reserve_aligned(size: u64, writable: bool, align: u64) -> Result<*mut u8, Error> {
+    let flags = abi::reserve::encode(writable, align).ok_or(Error::InvalidArgument)?;
+    abi::decode(syscall(call::MEMORY_RESERVE, size, flags, 0)).map(|a| a as *mut u8)
+}
+
+/// Freezes the pages of `start..start+length` (webkit-1,
+/// `abi::access::FROZEN`): read-only (`readable`) or out of reach, for
+/// good. In reserved memory, or whole pages of this program's own
+/// .data and .bss. Only frozen again, with the same access or less,
+/// afterwards: anything else asked for them is AccessDenied.
+pub fn memory_freeze(start: *mut u8, length: u64, readable: bool) -> Result<(), Error> {
+    let access = if readable { abi::access::READ } else { abi::access::NONE } | abi::access::FROZEN;
+    abi::decode(syscall(call::MEMORY_PROTECT, start as u64, length, access)).map(|_| ())
+}
+
 /// What this program may do with the pages of `start..start+length`
 /// in its reserved memory: `access` is one of abi::access's - nothing,
 /// read, or read and write. Pages keep their bytes whatever the access.
