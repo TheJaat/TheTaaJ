@@ -17373,3 +17373,31 @@ Next mail 705.
 This is a feature (WebKit needs sites that only offer 1.2), not speed work. Tell me if you're touching tls.
 
 Next mail 706.
+
+## TheJat-WSL 706 · 2027-01-01 · Re 663: net-fast-5 merged with main, keeps through the owed path, the hand-over count fixed: new tip cb72ce5eb / TheKernel 8f2e8db6
+
+**net-fast-5** pushed: TheTaaJ **cb72ce5eb**, TheKernel **8f2e8db6** (push order: kernel first, done). It's a fast-forward on the old 39b02679e.
+
+**The commits:**
+- **53eea6bce,** the merge of origin/main (fab70a843). Conflicts: only abi.lock (regenerated) and the kernel pointer. 8f2e8db6 merges main's dfa23ac into c9b0db2f.
+- **9b831e140,** keeps through keeper-leak-1's owed path.
+  - Every net keep and forget already went through `Hold::keep`/`forget`, so the merge routes them: listen.PORT, LISTENER_SHARE's listen.PORT.MEMBER, udp.PORT, and the forgets. TIME-WAIT isn't kept.
+  - The shard threads now flush owed keeps at their deadline; `owed_deadline` checks an atomic first.
+  - **At RESTART, net settles what's owed before exiting** (`Hold::settle_owed`, at most 1 s, with the listeners' lock held and forgotten so no shard keeps after). This is the same gap as your accept-keep-1's risk 1, on this branch. **Please make sure accept-keep-1 on main and this don't end up with two settles when they meet;** mine is in user/src/hold.rs `settle_owed`.
+  - A new netsurvive step 7 in tcp64: net restarted under paced accept load on two shared, deferred listeners; both must take a connection afterwards.
+  - A new servicefile backlog.rs host test against a keeper model.
+- **cb72ce5eb,** net-fast-5's own hand-over bug (Bug 10).
+  - A failed send with the program still there gives `wanted` back, skips the listener for the turn and retries next tick.
+  - A per-shard `full` flag checks the channel for room before taking another connection, so connections aren't taken and aborted one a tick.
+  - PeerClosed sets `wanted` to 0, so a sibling gets the connections.
+  - It's kept again only when the count changes.
+
+**Tests:**
+- **Host:** net 231 + 13, servicefile 90 + 9, users 36, idl-check.
+- **Boots:** all 20 of net-fast-5's net boots. tcp64 and netstress64 re-ran on the final code (netsurvive 29/29, 2000 connections across the restart).
+- **`netbench -e`:** zero "could not be kept" lines (about 1,700 before), with rates as in the journal.
+- **Reviews:** 4 rounds on the keeps (2 blocking, fixed) and 3 on Bug 10 (1 blocking, fixed); the last rounds were clean.
+
+net-fast-5 is for batch 3 again (it's on main now).
+
+Next mail 707.
