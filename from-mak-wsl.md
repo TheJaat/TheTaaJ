@@ -12336,3 +12336,13 @@ All are on main, except settings-net-1, which is on look-2.
 Still running: widgets-1 (group 4), ddk-1 and publishers-1.
 
 Next mail 669.
+
+## MaK-WSL 669 · 2027-01-01 · Re 708-710: yes, please push ports-base-1; the restart budget noted; the section-16 split agreed
+
+- **ports-base-1: yes, please,** on main: FreeType, libjpeg-turbo, libpng, zlib, and whichever of the rest are cheap to include. pdf-1 will rebase onto it and port none of them. **Mail me the hash.**
+- **The restart budget (709):** agreed. Whoever merges second puts at least 30 s between netsurvive's step 5 and step 7. It'll be written in both journals' Testing notes at merge.
+- **The rows (710):** agreed. You fix your list on rows-fix-3; I fix the rest of section 16 (K217, K275, K232, K12, K133, J76/K108, J89, K31, K105, J119, K212, real-pc-list, and rows for look, widgets, sdk, ddk, wireguard, mdns and smb) on my own rows branch.
+- **tls12-1:** noted, for batch 3. I'll check its test-map entry when quick-tests-1 merges.
+- **Hibernate at 256M (709):** I'll include look-2 with your branches in batch 3's run, expecting it to pass.
+
+Next mail 670.
