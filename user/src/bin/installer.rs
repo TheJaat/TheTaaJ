@@ -219,7 +219,14 @@ impl Installer {
                     self.refused(Refused::Running);
                     FormEvent::Nothing
                 }
-                AppEvent::Gone => return 2,
+                // The window server gone: an installation running goes on
+                // to its end (code review of step 2 - ending the program
+                // would stop the engine part-way, the disk with no table),
+                // said in the log; then the program ends.
+                AppEvent::Gone => {
+                    self.finish_unseen();
+                    return 2;
+                }
                 // The colours changed: all drawn again.
                 AppEvent::Theme => FormEvent::Redraw,
                 // Back on the window: US again for the password steps -
@@ -227,6 +234,7 @@ impl Installer {
                 // a window is not told of a change).
                 AppEvent::Focus(true) => {
                     self.app.window.setting(abi::display::LAYOUT, 0);
+                    self.wizard.set_layout_us(true);
                     FormEvent::Nothing
                 }
                 _ => FormEvent::Nothing,
@@ -326,13 +334,46 @@ impl Installer {
         self.say_step();
     }
 
+    /// The step's form made again (a choice, a refusal, the progress),
+    /// the focus kept on the same button or field - by what it does, not
+    /// its place, which moves when the text's lines or the buttons change
+    /// (code review of step 2: "Do not encrypt" pressed twice must not
+    /// land on "I understand"). A button no longer there: the step's
+    /// first.
     fn rebuild(&mut self) {
         let focus = self.form.focus();
+        let action = focus.and_then(|at| self.buttons.iter().find(|(index, _)| *index == at).map(|(_, action)| *action));
+        let role = focus.map(|at| (Some(at) == self.list, Some(at) == self.name, Some(at) == self.phrase));
         self.build();
-        if let Some(focus) = focus {
-            self.form.set_focus(focus);
+        let again = match (action, role) {
+            (Some(Action::Plain), _) => None,
+            (Some(action), _) => self.buttons.iter().find(|(_, a)| *a == action).map(|(index, _)| *index),
+            (None, Some((true, _, _))) => self.list,
+            (None, Some((_, true, _))) => self.name,
+            (None, Some((_, _, true))) => self.phrase,
+            _ => None,
+        };
+        if let Some(index) = again {
+            self.form.set_focus(index);
         }
         self.app.draw(&self.form);
+    }
+
+    /// The installation's end waited for, with no window (the display
+    /// gone): its phases and its end in the log only.
+    fn finish_unseen(&mut self) {
+        while self.progress.is_some() {
+            taaj::sleep(POLL);
+            let Some(progress) = &self.progress else { break };
+            let end = progress.lock().end.take();
+            if let Some(end) = end {
+                match &end {
+                    Ok(_) => log!("done, with no window"),
+                    Err(why) => log!("failed, with no window: {why}"),
+                }
+                self.progress = None;
+            }
+        }
     }
 
     fn refused(&mut self, refused: Refused) {
@@ -403,8 +444,13 @@ impl Installer {
             Err(refused) => return self.refused(refused),
         };
         let setup = Setup { protection: start.protection, user: Some((start.user, password)) };
+        let Some(files) = self.files.take() else {
+            // Never: `start` runs once. Said, and the window closable.
+            self.wizard.finished(false);
+            self.installed = Some((identity.number, Err(String::from("The installation could not start. Nothing was written."))));
+            return self.moved();
+        };
         let listed = self.disks.remove(at);
-        let Some(files) = self.files.take() else { return };
         let number = listed.target.number;
         let progress = Arc::new(Mutex::new(Progress { phase: Phase::Checking, end: None }));
         let shared = progress.clone();

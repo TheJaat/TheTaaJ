@@ -11,6 +11,9 @@ uses files from files.look
 # into the new system. It is then mounted at /mnt in install's namespace,
 # but the copy does not go through it: the engine reads the files on a
 # channel of their own, with no mounts (round 2's X1).
-uses mnt
+uses mnt.release
+# init.power (round 1's S8): init told an installation is running, so that
+# switching off and resetting are refused until it ends.
+uses init.power
 # Its heap is never swapped (K292, the M5 review; installer-gui-1):
 swap no its engine, the installer window's too, makes a disk's keys and a first user's hash: a secret in swap outlives the boot's key in a hibernate image

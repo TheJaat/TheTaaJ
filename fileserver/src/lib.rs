@@ -684,23 +684,6 @@ pub mod protocol {
     /// before answers BadRequest. The client then keeps nothing.
     pub const CHANGES: u8 = LONG + 57;
 
-    /// RELEASE_DISK (installer-gui-1, an addition to version 3; its
-    /// number provisional until merged - 122 and 123 are other branches'):
-    /// `number` a disk besides the system's, as init names them
-    /// (1 `install.disk`, 2 `install.disk.2`, 3 `install.disk.3`), `name`
-    /// empty. mnt lets go of every volume it has mounted from that disk -
-    /// /mnt itself if it is that disk's, `/mnt/disk.N` - its changes written
-    /// first (errors passed over), then never writing
-    /// to it again, and for as long as it runs mounts nothing from it but,
-    /// once its installation is over (an EFI system partition in its
-    /// table, the installer's last write), its TaajFS to be read. Ok
-    /// once nothing of mnt's will write the disk: the installer asks it
-    /// before its first write, so a volume mnt held open cannot write its
-    /// cached blocks into the new system. Ok too for a disk mnt never
-    /// mounted (it will not now). Only for clients that may change files,
-    /// and not through a user's view; NotSupported from a service that
-    /// mounts no disks (fs), BadRequest from one before it.
-    pub const RELEASE_DISK: u8 = LONG + 60;
     pub const SHM_CREATE: u64 = 1;
     pub const SHM_EXCLUSIVE: u64 = 2;
     pub const SHM_WRITE: u64 = 4;
@@ -1946,13 +1929,6 @@ pub trait Store {
     fn cache_drop(&mut self) -> u64 {
         0
     }
-    /// RELEASE_DISK (installer-gui-1): every volume on disk `disk` (1 to
-    /// 3, init's `install.disk` names) let go, and none mounted from it
-    /// again to be written.
-    /// NotSupported (the default): a store that mounts no disks.
-    fn release_disk(&mut self, _disk: u64) -> Result<(), Status> {
-        Err(Status::NotSupported)
-    }
     /// The attributes of what `path` names (J111), by name. A store that
     /// keeps none: none, as a directory has.
     fn attributes(&mut self, path: &str) -> Result<alloc::vec::Vec<Attribute>, Status> {
@@ -2678,7 +2654,6 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             | protocol::STALL
             | protocol::CRASH
             | protocol::DROP_CACHE
-            | protocol::RELEASE_DISK
             | protocol::MKDIR
             | protocol::RENAME
             | protocol::TOUCH
@@ -2861,7 +2836,6 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         protocol::STALL if request.number <= protocol::STALL_MAX => Ok(0),
         protocol::CRASH => Ok(0),
         protocol::DROP_CACHE => Ok(put_number(out, store.cache_drop())),
-        protocol::RELEASE_DISK if request.name.is_empty() => store.release_disk(request.number).map(|()| 0),
         protocol::ACCESS => {
             out[0] = u8::from(access == Access::ReadOnly);
             Ok(1)
@@ -2909,7 +2883,6 @@ mod idl_tests {
             SockBind = protocol::SOCK_BIND, SockConnect = protocol::SOCK_CONNECT,
             Ring = protocol::RING,
             DropCache = protocol::DROP_CACHE,
-            ReleaseDisk = protocol::RELEASE_DISK,
         );
     }
 

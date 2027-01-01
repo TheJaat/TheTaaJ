@@ -78,7 +78,7 @@ pub trait Sticks {
     fn present(&mut self, slot: usize) -> bool;
     /// The stick in `slot` is gone: its mount was dropped.
     fn left(&mut self, _slot: usize) {}
-    /// Disk `disk` (0 to DISKS - 1) released (RELEASE_DISK,
+    /// Disk `disk` (0 to DISKS - 1) released (`Mounts::release_disk`,
     /// installer-gui-1): from now on `arrive` finds nothing on it. If the
     /// base - /mnt itself - is that disk's volume: an empty store to put
     /// in its place. (No default: a source of mounts that forgot it would
@@ -239,6 +239,35 @@ impl<K: Sticks> Mounts<K> {
 
     fn rest(path: &str) -> &str {
         first(path).1
+    }
+}
+
+impl<K: Sticks> Mounts<K> {
+    /// Disk `disk` (1 to 3, init's `install.disk` names) let go
+    /// (installer-gui-1, mnt_release's Release - a name of its own, in
+    /// `taaj::session::ADMIN_ONLY` and given only to the installers, not
+    /// a files request: review round 2's S-a): the disk's mount at
+    /// `disk.N` dropped, and /mnt's own volume if it is that disk's, each
+    /// written first; once this answers nothing here writes it again. Its slot is not "nothing in the
+    /// drive" but no mount: the base's answers, as for a disk not there.
+    pub fn release_disk(&mut self, disk: u64) -> Result<(), Status> {
+        let n = usize::try_from(disk).ok().filter(|n| (1..=DISKS).contains(n)).ok_or(Status::BadRequest)? - 1;
+        let slot = STICKS + n;
+        // Its changes written first, errors passed over (review round 2,
+        // S-b): a volume dropped with writes still in memory would be
+        // left half-updated on the disk - which, if the installation then
+        // stops before it writes, is said to be as it was. The base too:
+        // it may be this disk's (the store it is replaced by, below).
+        if let Some(mounted) = self.slots[slot].as_mut() {
+            let _ = mounted.volume.sync();
+        }
+        let _ = self.base.sync();
+        self.drop_slot(slot);
+        self.emptied[slot] = false;
+        if let Some(empty) = self.sticks.release(n) {
+            self.base = empty;
+        }
+        Ok(())
     }
 }
 
@@ -598,30 +627,6 @@ impl<K: Sticks> Store for Mounts<K> {
         self.base.user_key_volume()
     }
 
-    /// RELEASE_DISK (installer-gui-1): the disk's mount at `disk.N`
-    /// dropped, and /mnt's own volume if it is that disk's - without a
-    /// sync: the disk is about to be written over, and once this answers
-    /// nothing here writes it again. Its slot is not "nothing in the
-    /// drive" but no mount: the base's answers, as for a disk not there.
-    fn release_disk(&mut self, disk: u64) -> Result<(), Status> {
-        let n = usize::try_from(disk).ok().filter(|n| (1..=DISKS).contains(n)).ok_or(Status::BadRequest)? - 1;
-        let slot = STICKS + n;
-        // Its changes written first, errors passed over (review round 2,
-        // S-b): a volume dropped with writes still in memory would be
-        // left half-updated on the disk - which, if the installation then
-        // stops before it writes, is said to be as it was. The base too:
-        // it may be this disk's (the store it is replaced by, below).
-        if let Some(mounted) = self.slots[slot].as_mut() {
-            let _ = mounted.volume.sync();
-        }
-        let _ = self.base.sync();
-        self.drop_slot(slot);
-        self.emptied[slot] = false;
-        if let Some(empty) = self.sticks.release(n) {
-            self.base = empty;
-        }
-        Ok(())
-    }
 
     /// Every volume's changes on its disk now: each is tried, and the
     /// first that could not answers for all - a stick pulled out before
@@ -653,7 +658,7 @@ mod tests {
         read_only: [bool; SLOTS],
         arrived: Vec<usize>,
         left: Vec<usize>,
-        /// Disks released (RELEASE_DISK), and which disk the base is.
+        /// Disks released (`Mounts::release_disk`), and which disk the base is.
         released: Vec<usize>,
         base_is: Option<usize>,
     }
@@ -865,18 +870,11 @@ mod tests {
         world.borrow_mut().in_slot[0] = Some(vec![("a", b"on the stick")]);
         assert_eq!(read(&mut m, "disk.2/users"), Ok(b"ann".to_vec()));
         assert_eq!(read(&mut m, "usb/a"), Ok(b"on the stick".to_vec()));
-        // Through the request loop, as the installer asks: a name, a
-        // number out of range, a channel only to read - refused.
-        let ask = |m: &mut Mounts<TestSticks>, access, name, number| {
-            let mut out = [0u8; MESSAGE_MAX];
-            crate::answer_request(m, access, &Request::new(protocol::RELEASE_DISK, name, number), &mut out, None).map(|_| ())
-        };
-        assert_eq!(ask(&mut m, crate::Access::ReadWrite, "", 0), Err(Status::BadRequest));
-        assert_eq!(ask(&mut m, crate::Access::ReadWrite, "", 4), Err(Status::BadRequest));
-        assert_eq!(ask(&mut m, crate::Access::ReadOnly, "", 2), Err(Status::ReadOnly));
-        assert_eq!(ask(&mut m, crate::Access::ReadWrite, "disk.2", 2), Err(Status::BadRequest));
+        // A number out of range: refused, nothing let go.
+        assert_eq!(m.release_disk(0), Err(Status::BadRequest));
+        assert_eq!(m.release_disk(4), Err(Status::BadRequest));
         assert_eq!(m.mounted(), vec![0, disk2], "nothing let go by a refused request");
-        assert_eq!(ask(&mut m, crate::Access::ReadWrite, "", 2), Ok(()));
+        assert_eq!(m.release_disk(2), Ok(()));
         assert_eq!(m.mounted(), vec![0], "the stick stays");
         assert_eq!(world.borrow().released, vec![1]);
         assert!(world.borrow().left.contains(&disk2));
@@ -888,13 +886,9 @@ mod tests {
         assert_eq!(read(&mut m, "hello.txt"), Ok(b"the other disk".to_vec()), "another disk's base stays");
         // A disk that is the base's: /mnt itself emptied.
         world.borrow_mut().base_is = Some(0);
-        assert_eq!(ask(&mut m, crate::Access::ReadWrite, "", 1), Ok(()));
+        assert_eq!(m.release_disk(1), Ok(()));
         assert_eq!(read(&mut m, "hello.txt"), Err(Status::NotFound));
         assert_eq!(read(&mut m, "usb/a"), Ok(b"on the stick".to_vec()));
-        // A store that mounts no disks says so.
-        let mut out = [0u8; MESSAGE_MAX];
-        let request = Request::new(protocol::RELEASE_DISK, "", 1);
-        assert_eq!(crate::answer_request(&mut RamStore::new(), crate::Access::ReadWrite, &request, &mut out, None).map(|_| ()), Err(Status::NotSupported));
     }
 
     #[test]

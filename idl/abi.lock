@@ -1096,4 +1096,6 @@ block 5 WriteManyFua 13 first:u64 count:u32 &answer &memory
 block 5 Identity 14 &answer
 block 5 Described reply status:u8 sectors:u64 read_only:u8 depth:u8 discard:u8 discard_granularity:u32 discard_max:u32 write_many_fua:u8
 block 5 Answer reply status:u8 payload:bytes
-files 3 ReleaseDisk 124 name:text16 number:u64 data:bytes &answer
+mnt_release 1 Version 0 version:u16 &answer
+mnt_release 1 Release 1 disk:u8 &answer
+mnt_release 1 Answer reply status:u8

@@ -9,7 +9,10 @@ uses install.disk
 uses install.disk.2
 uses install.disk.3
 uses files from files.look
-uses mnt
+uses mnt.release
+# init.power (round 1's S8): init told an installation is running, so that
+# switching off and resetting are refused until it ends.
+uses init.power
 # Its window.
 uses windows
 # Its heap is never swapped (K292, the M5 review):

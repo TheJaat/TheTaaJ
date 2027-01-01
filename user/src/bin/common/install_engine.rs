@@ -14,7 +14,7 @@
 //!    (Argon2id, 64 MiB each - no memory, no write).
 //! 2. **The claim**: one installation at a time (S2) - an exclusive flock
 //!    on /boot, held until the end.
-//! 3. **mnt lets go of the disk** (B1, RELEASE_DISK): nothing it mounted
+//! 3. **mnt lets go of the disk** (B1; `mnt.release`, idl/mnt_release.idl): nothing it mounted
 //!    from it writes it again, and it mounts nothing of it.
 //! 4. **The old table erased**: the whole disk discarded where the disk
 //!    takes it (S5); then the first MiB, the last 33 sectors and the
@@ -43,7 +43,7 @@ use install::identity::Identity;
 use install::plan::{Layout, ERASED_HEAD, ERASED_TAIL};
 use taaj::disk::{Disk, Region, Window};
 use taaj::files::Files;
-use taaj::println;
+use taaj::{println, Handle};
 use taajfs::partition::{bios_boot, gpt_table, Partition, ESP_GUID, TAAJFS_GUID};
 
 const SECTOR: usize = abi::block::SECTOR;
@@ -115,6 +115,15 @@ impl Target {
     pub fn title(&self) -> String {
         let model = if self.model.is_empty() { "disk" } else { self.model.as_str() };
         alloc::format!("Disk {}: {model}, {}", self.number, install::size_text(self.sectors))
+    }
+
+    /// Its size, whether it is read-only, its model, serial number and
+    /// sector size, asked of the driver again.
+    pub fn refresh(&mut self) -> Result<(), String> {
+        let (sectors, read_only) = self.disk.info().map_err(|e| alloc::format!("disk {} does not answer ({})", self.number, e.describe()))?;
+        let (model, serial, logical) = self.disk.identity().unwrap_or((String::new(), String::new(), SECTOR as u32));
+        (self.sectors, self.read_only, self.model, self.serial, self.logical) = (sectors, read_only, model, serial, logical);
+        Ok(())
     }
 
     /// Its identity now: its size, model and serial number asked of the
@@ -332,6 +341,10 @@ struct Prepared {
     bios: Option<Vec<Vec<u8>>>,
     tree: Vec<(String, Kind)>,
     settings: Option<String>,
+    /// The running system's /etc/private, if it has one: written to the
+    /// new system with `users::PRIVATE` added when a user is made, as it
+    /// is otherwise.
+    private: Option<String>,
     user: Option<(String, users::Hash)>,
     keys: Option<Keys>,
     table: Vec<(u64, [u8; SECTOR])>,
@@ -393,7 +406,7 @@ fn prepare(files: &Files, layout: &Layout, setup: &Setup, say: &mut dyn FnMut(Ph
                 return Err(String::from("no random numbers for the password's salt"));
             }
             let hash = users::Hash::try_new(password.bytes(), salt, users::NEW_PARAMS).ok_or("there was not enough memory to hash the password (Argon2id needs 64 MiB)")?;
-            install::account::user_files(name, hash.clone()).map_err(|_| String::from("the user's name is not one"))?;
+            install::account::user_files(name, hash.clone(), "").map_err(|_| String::from("the user's name is not one"))?;
             Some((name.clone(), hash))
         }
         None => None,
@@ -405,22 +418,79 @@ fn prepare(files: &Files, layout: &Layout, setup: &Setup, say: &mut dyn FnMut(Ph
             Some(Keys::prepare(password.bytes(), &mut random, &mut |password, costs, salt| taaj::sealed::derive(password, costs, salt)).map_err(|e| String::from(e.text()))?)
         }
     };
-    Ok(Prepared { boot, bios, tree, settings, user, keys, table, loader })
+    let private = match files.read(install::account::PRIVATE_FILE, |_| {}) {
+        Err(taaj::files::FileError::Refused(fileserver::protocol::Status::NotFound)) => None,
+        _ => Some(read_file(files, install::account::PRIVATE_FILE)?),
+    }
+    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    Ok(Prepared { boot, bios, tree, settings, private, user, keys, table, loader })
 }
 
 /// mnt asked to let go of disk `number` (B1). Asked before the first
 /// write, and again before the erase and before the table (round 2,
 /// S-i: an mnt started again in between would not know). Anything but
-/// mnt's yes stops the installation - a program not given mnt too
-/// (round 2, S-c: the guard does not fall away unnoticed).
+/// mnt's yes stops the installation - a program not given `mnt.release`
+/// too (round 2, S-c: the guard does not fall away unnoticed). Asked on
+/// `mnt.release`, a name of its own (round 2, S-a): not a files request
+/// any program that may write through /mnt could send.
 fn release(number: usize) -> Result<(), String> {
+    use protocols::mnt_release as wire;
     let services = taaj::services().ok_or("no registry to find mnt in")?;
-    let handle = services.lookup("mnt").map_err(|error| alloc::format!("mnt could not be asked to let go of the disk ({})", error.describe()))?;
-    let mnt = Files::new(handle);
-    let answer = mnt.release_disk(number as u64);
-    let _ = taaj::close(handle);
-    answer.map_err(|error| alloc::format!("mnt did not let go of the disk ({}) - close what is open on it at /mnt and try again", error.describe()))
+    let channel = services.lookup("mnt.release").map_err(|error| alloc::format!("mnt could not be asked to let go of the disk ({})", error.describe()))?;
+    let asked = (|| {
+        let disk = u8::try_from(number).map_err(|_| String::from("no such disk"))?;
+        let mut request = [0u8; 8];
+        let n = wire::Release { disk }.encode(&mut request).ok_or("the request did not fit")?;
+        let (ours, theirs) = taaj::channel_create().map_err(|e| alloc::format!("no channel ({e:?})"))?;
+        if let Err(error) = taaj::send(channel, &request[..n], &[theirs]) {
+            let _ = taaj::close(theirs);
+            let _ = taaj::close(ours);
+            return Err(alloc::format!("mnt could not be asked ({error:?})"));
+        }
+        let mut reply = [0u8; 16];
+        let got = taaj::receive_until(ours, &mut reply, &mut [], taaj::ticks() + RELEASE_PATIENCE);
+        let _ = taaj::close(ours);
+        let (n, _) = got.map_err(|e| alloc::format!("mnt did not answer ({e:?})"))?;
+        match wire::Answer::decode(&reply[..n]) {
+            Some(wire::Answer { status: 0 }) => Ok(()),
+            Some(wire::Answer { status }) => Err(alloc::format!("mnt refused (status {status})")),
+            None => Err(String::from("mnt's answer could not be read")),
+        }
+    })();
+    let _ = taaj::close(channel);
+    asked.map_err(|why| alloc::format!("mnt did not let go of the disk: {why}"))
 }
+
+/// init told that an installation is running (abi::power::ASK_INSTALLING):
+/// the channel end kept, closed when dropped - the end of `run`.
+struct PowerHold(Handle);
+
+impl Drop for PowerHold {
+    fn drop(&mut self) {
+        let _ = taaj::close(self.0);
+    }
+}
+
+fn hold_power() -> Option<PowerHold> {
+    let power = taaj::services()?.lookup("init.power").ok()?;
+    let held = taaj::channel_create().ok().and_then(|(ours, theirs)| match taaj::send(power, abi::power::ASK_INSTALLING, &[theirs]) {
+        Ok(()) => Some(PowerHold(ours)),
+        Err(_) => {
+            let _ = taaj::close(theirs);
+            let _ = taaj::close(ours);
+            None
+        }
+    });
+    let _ = taaj::close(power);
+    if held.is_none() {
+        println!("[install] init could not be told of the installation: switching off is not refused meanwhile");
+    }
+    held
+}
+
+/// How long mnt's answer is waited for: 30 s (it writes the disk's
+/// volumes' changes first).
+const RELEASE_PATIENCE: u64 = 30 * abi::TICKS_PER_SECOND;
 
 /// Zeros over `count` sectors from `first`, a window's worth at a time.
 fn zero(disk: Disk, window: &mut Window, first: u64, count: u64) -> Result<Disk, String> {
@@ -528,17 +598,45 @@ fn make_taajfs(files: &Files, disk: Disk, layout: &Layout, prepared: &mut Prepar
         if done % 16 == 0 {
             say(Phase::Copying { done, of });
         }
+        // A file gone since the list was made (a live service's) is
+        // passed over, not a failure after the erase (code review of
+        // step 2); any other error stops the installation.
+        let gone = |e: &taaj::files::FileError| matches!(e, taaj::files::FileError::Refused(fileserver::protocol::Status::NotFound | fileserver::protocol::Status::IsLink | fileserver::protocol::Status::WrongType | fileserver::protocol::Status::IsDirectory | fileserver::protocol::Status::NotDirectory));
         if *kind == Kind::Directory {
             volume.make_directory(path)?;
             directories += 1;
         } else if *kind == Kind::Symlink {
-            let target = files.read_link(path).map_err(|e| alloc::format!("/{path}: {}", e.describe()))?;
-            volume.symlink(path, target.as_bytes())?;
+            match files.read_link(path) {
+                Ok(target) => volume.symlink(path, target.as_bytes())?,
+                Err(e) if gone(&e) => {
+                    println!("install: /{path} gone while copying: passed over");
+                    continue;
+                }
+                Err(e) => return Err(alloc::format!("/{path}: {}", e.describe())),
+            }
         } else {
-            let data = read_file(files, path)?;
+            let mut data = Vec::new();
+            match files.read(path, |piece| data.extend_from_slice(piece)) {
+                Ok(_) => {}
+                Err(e) if gone(&e) => {
+                    println!("install: /{path} gone while copying: passed over");
+                    continue;
+                }
+                Err(e) => return Err(alloc::format!("/{path}: {}", e.describe())),
+            }
             volume.put(path, &data)?;
             copied += 1;
             bytes += data.len();
+        }
+        // Its mode and owner as they are here (code review of step 2): a
+        // file only root may read stays so. A service that keeps none
+        // (mode 0) leaves the new volume's default. Not for links.
+        if *kind != Kind::Symlink {
+            if let Ok(meta) = files.metadata(path, false).map(|m| m.meta) {
+                if meta.mode != 0 {
+                    volume.owner(path, (meta.mode & 0o7777) as u16, meta.owner)?;
+                }
+            }
         }
     }
     if let Some(settings) = &prepared.settings {
@@ -548,7 +646,7 @@ fn make_taajfs(files: &Files, disk: Disk, layout: &Layout, prepared: &mut Prepar
     println!("install: TaajFS: {copied} files in {directories} directories, {} KiB", bytes / 1024);
     if let Some((name, hash)) = &prepared.user {
         say(Phase::User);
-        let written = install::account::user_files(name, hash.clone()).map_err(|_| String::from("the user's name is not one"))?;
+        let written = install::account::user_files(name, hash.clone(), prepared.private.as_deref().unwrap_or("")).map_err(|_| String::from("the user's name is not one"))?;
         for (path, text) in &written {
             volume.put(path, text.as_bytes())?;
         }
@@ -559,6 +657,10 @@ fn make_taajfs(files: &Files, disk: Disk, layout: &Layout, prepared: &mut Prepar
         volume.make_directory(&home)?;
         volume.owner(&home, install::account::HOME_MODE, users::FIRST_NUMBER)?;
         println!("install: the first user, {name}: an administrator (user {})", users::FIRST_NUMBER);
+    } else if let Some(text) = &prepared.private {
+        // No user made (the command line's plain install): the running
+        // system's private list as it is.
+        volume.put(install::account::PRIVATE_FILE, text.as_bytes())?;
     }
     volume.finish()
 }
@@ -671,6 +773,12 @@ fn write_table(disk: Disk, layout: &Layout, table: &[(u64, [u8; SECTOR])], loade
 /// whole of it, in the order above. `say` is told each phase.
 pub fn run(files: &Files, target: Target, confirmed: Confirmed, setup: Setup, say: &mut dyn FnMut(Phase)) -> Result<bool, Failure> {
     say(Phase::Checking);
+    // Everything about the disk asked of its driver again (code review of
+    // step 2): its size, whether it is read-only, its sector size - the
+    // list's may be older than the confirmation, and the layout, the
+    // survey and the refusal below are made from these.
+    let mut target = target;
+    target.refresh().map_err(untouched)?;
     let number = target.number;
     // S1: the confirmation is for this disk, as it is now; and the
     // command line's only for a plain disk.
@@ -706,9 +814,14 @@ pub fn run(files: &Files, target: Target, confirmed: Confirmed, setup: Setup, sa
     claim
         .flock(fileserver::protocol::flock::EXCLUSIVE | fileserver::protocol::flock::NOWAIT)
         .map_err(|e| match e {
-            taaj::files::FileError::Refused(fileserver::protocol::Status::WouldBlock) => untouched(String::from("Another installation is running: wait for it to end.")),
+            taaj::files::FileError::Refused(fileserver::protocol::Status::WouldBlock) => untouched(String::from("/boot is held by another program - another installation, or an update of the boot files: wait for it to end.")),
             e => untouched(alloc::format!("/boot could not be locked ({}).", e.describe())),
         })?;
+    // Switching off and resetting refused by init until this returns
+    // (round 1's S8): an installation cut part-way leaves a disk with no
+    // table. Without init.power (an older init, a test) it goes on: the
+    // guard is a kindness, not the safety - the table is written last.
+    let _hold = hold_power();
     // B1: mnt lets go of the disk before the first write.
     release(number).map_err(untouched)?;
     // From here, everything written. The disk is read once more just

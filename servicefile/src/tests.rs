@@ -344,11 +344,11 @@ fn the_files_init_is_built_with_are_right() {
         let at = read.grants.iter().position(|grant| grant.handle == "clean-pages");
         let wanted = match name.as_str() {
             "fs" => Some(7),
-            "mnt" => Some(6),
+            "mnt" => Some(7),
             "packages" => Some(4),
             _ => None,
         };
-        assert_eq!(at, wanted, "{name} is granted clean-pages at {at:?}: only fs (7), mnt (6) and packages (4)");
+        assert_eq!(at, wanted, "{name} is granted clean-pages at {at:?}: only fs (7), mnt (7) and packages (4)");
         if let Some(at) = at {
             // Its last grant, after none that may be left out: no other
             // startup handle moves with it, nor it with them.

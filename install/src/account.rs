@@ -168,19 +168,25 @@ pub fn rehearsed(password: &[u8], typed: &[u8]) -> bool {
 /// user (login.rs): the private list, the user list with them as user
 /// FIRST_NUMBER, an administrator, and the mark that the list was made.
 /// In the order the engine writes them; `hash` made by the caller
-/// (Argon2id, `users::Hash::try_new`, before anything is written).
-pub fn user_files(name: &str, hash: users::Hash) -> Result<[(&'static str, String); 3], users::AddError> {
+/// (Argon2id, `users::Hash::try_new`, before anything is written). The
+/// private list is the running system's (`live`, "" if it has none) with
+/// `users::PRIVATE` added: what its administrator made private stays so
+/// (code review of step 2).
+pub fn user_files(name: &str, hash: users::Hash, live: &str) -> Result<[(&'static str, String); 3], users::AddError> {
     let mut list = Vec::new();
     if !users::valid_name(name) {
         return Err(users::AddError::BadName);
     }
     list.push(users::User { name: String::from(name), number: users::FIRST_NUMBER, admin: true, hash });
     Ok([
-        ("etc/private", users::private_list("")),
+        (PRIVATE_FILE, users::private_list(live)),
         (users::USERS, users::format(&list)),
         (users::MADE, String::from(MADE_TEXT)),
     ])
 }
+
+/// The list of paths only administrators read (`users::private_list`).
+pub const PRIVATE_FILE: &str = "etc/private";
 
 /// `/etc/users.made`'s text, as useradd writes it.
 pub const MADE_TEXT: &str = "users were made: a lost or damaged /etc/users never starts without a log-in\n";
@@ -260,16 +266,17 @@ mod tests {
     #[test]
     fn the_first_user_is_an_administrator_the_log_in_reads() {
         let hash = users::Hash::try_new(b"Tulip7grove", [3; users::SALT], users::Params { passes: 1, memory: 64, lanes: 1 }).unwrap();
-        let [(private, private_text), (list, list_text), (made, _)] = user_files("ada", hash.clone()).unwrap();
+        let [(private, private_text), (list, list_text), (made, _)] = user_files("ada", hash.clone(), "srv/secret\n").unwrap();
         assert_eq!((private, list, made), ("etc/private", users::USERS, users::MADE));
         for path in users::PRIVATE {
             assert!(private_text.lines().any(|line| line == path), "{path}");
         }
+        assert!(private_text.lines().any(|line| line == "srv/secret"), "the running system's own private paths are kept");
         let read = users::parse(&list_text).unwrap();
         assert_eq!(read.len(), 1);
         assert_eq!((read[0].name.as_str(), read[0].number, read[0].admin), ("ada", users::FIRST_NUMBER, true));
         assert!(read[0].hash.check(b"Tulip7grove") && !read[0].hash.check(b"tulip7grove"));
         assert!(matches!(users::start(&users::Read::Text(list_text.clone()), &users::Read::Missing, true), users::Start::Login { from_old: false, .. }));
-        assert!(user_files("Ada", hash).is_err());
+        assert!(user_files("Ada", hash, "").is_err());
     }
 }

@@ -40,7 +40,7 @@ impl Version {
     }
 }
 
-/// The whole message is the ask: "power off" (ASK_OFF) or "reboot" (ASK_RESET); "lid" or "lid ACTION" (lid-1), "suspend" (suspend-1) and "battery" (battery-2), which init passes to the power service, and passes its answer back - power's text for lid and suspend, power's Batteries (protocol power) for battery; anything else is answered Refused. Asked on init's request channel instead, it is refused there too.
+/// The whole message is the ask: "power off" (ASK_OFF) or "reboot" (ASK_RESET); "lid" or "lid ACTION" (lid-1), "suspend" (suspend-1) and "battery" (battery-2), which init passes to the power service, and passes its answer back - power's text for lid and suspend, power's Batteries (protocol power) for battery; "installing" (installer-gui-1) with one handle, an installer's end of a channel it keeps open while it writes a disk: "power off" and "reboot" are answered Refused ("error: an installation is running ...") until that channel's other end closes, and "installing" itself is not answered; anything else is answered Refused. Asked on init's request channel instead, it is refused there too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ask<'a> {
     pub text: &'a str,
