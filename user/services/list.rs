@@ -58,6 +58,7 @@ const SERVICE_FILES: &[(&str, &str)] = &[
     ("usbstorage", include_str!("usbstorage.service")),
     ("vconsole", include_str!("vconsole.service")),
     ("volumed", include_str!("volumed.service")),
+    ("wireguard", include_str!("wireguard.service")),
     ("wlan", include_str!("wlan.service")),
     ("wm", include_str!("wm.service")),
 ];

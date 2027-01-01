@@ -1080,3 +1080,10 @@ imaged 5 LoadFile 5 version:u16 flags:u16 count:u8 length:u16 name:text &answer 
 power 2 CanSuspend 18 &answer
 power 2 SuspendAbility reply can:u8
 window 1 DeskPicture reply kind:u8 width:u32 height:u32 fit:u8 &memory
+wireguard 1 Version 0 version:u16 &answer
+wireguard 1 Import 1 name:text8 config:bytes &answer
+wireguard 1 Up 2 name:text8 &answer
+wireguard 1 Down 3 name:text8 &answer
+wireguard 1 Show 4 &answer
+wireguard 1 Set 5 words:text &answer
+wireguard 1 Answer reply status:u8 text:text
