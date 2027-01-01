@@ -50,7 +50,21 @@ So two of the six are an hour or so; two are a few hours (a new file system, a h
 
 ## The real run
 
-RESULTS-RUN
+`python3 tools/quick-test.py origin/main...origin/ssh-pq-tests-1 --run --tree=DIR`, in a detached worktree of ssh-pq-tests-1 (6dd4348cf, a new tree: nothing built), 2027-01-01 05:55-08:28Z on MaK-WSL, with four other agents building and booting. **Passed, in 153 minutes** (9160 s from start to end):
+
+| Step | Time |
+|---|---|
+| ready-check | 4 s |
+| host: kernel64-test's prerequisites (the crypto C, the IME words) | 3 min |
+| host: ssh (`cargo test --release --features audited`) / users / coverage ssh | 3 min / 12 s / 27 s |
+| build: host-llvm (built already, linked) | 1 s |
+| build: iso64 cprogs64 tfstool-rs user-aarch64 kernel-aarch64 git-aarch64 cprogs-aarch64 git64 user64 (one make -j4) | 9 min |
+| boot64-test, aarch64-test | 19, 12 min |
+| aarch64-git-ssh, git-ssh64, aarch64-ssh, ssh64 | 8, 4, 4, 19 min |
+| quickboot64, aarch64-sshd, sshd64 | 5, 7, 8 min |
+| users64, crypt-root64, hibernate-user64 | 14, 20, 17 min |
+
+The plan said about 83 minutes. The difference is waiting: each part waited for the test64 and build locks behind the other agents' boots (this run was started before Bugs 11: its times include the waits, and are not put in tools/test-times.txt). On a machine with no one else booting it would be about the estimate, or less. Two first starts did not count: one stopped by hand before it booted anything (Bugs 6), one killed with WSL (Bugs 7).
 
 ## Bugs
 
@@ -104,4 +118,4 @@ Found while building it, each fixed and kept by a self-test case:
 
 ## Testing note
 
-**quick-tests-1** (2027-01-01, MaK-WSL): a branch's own quick test before it joins a batch. `python3 tools/quick-test.py BRANCH` (or `BASE..BRANCH`) prints what the branch's changes can break - the checks, the host tests (kernel64-test's lines, coverage), and the test64 parts, each with why - and an estimate; `--run`, in a tree with BRANCH checked out, runs them: one build, then each part alone under `flock /tmp/taaj-test64.lock flock /tmp/taaj-build.lock`, every step in a memory-capped scope, stopping at the first failure, with `build/quick-test/summary.txt`. The paths-to-parts map is `tools/test-map.txt`: when a part is added to test64, name it there (ready-check runs `--check-map`); when a batch fails on a part a branch's quick test did not choose, add the line that would have. Parts reached only through other programs, crates or scripts are listed, not run, past 40 (`--wide`: run them). A change to kernel/abi or the toolchain pin says rule 15's full test. ssh-pq-tests-1's plan: 13 parts, RESULTS-RUNTIME.
+**quick-tests-1** (2027-01-01, MaK-WSL): a branch's own quick test before it joins a batch. `python3 tools/quick-test.py BRANCH` (or `BASE..BRANCH`) prints what the branch's changes can break - the checks, the host tests (kernel64-test's lines, coverage), and the test64 parts, each with why - and an estimate; `--run`, in a tree with BRANCH checked out, runs them: one build, then each part alone under `flock /tmp/taaj-test64.lock flock /tmp/taaj-build.lock`, every step in a memory-capped scope, stopping at the first failure, with `build/quick-test/summary.txt`. The paths-to-parts map is `tools/test-map.txt`: when a part is added to test64, name it there (ready-check runs `--check-map`); when a batch fails on a part a branch's quick test did not choose, add the line that would have. Parts reached only through other programs, crates or scripts are listed, not run, past 40 (`--wide`: run them). A change to kernel/abi or the toolchain pin says rule 15's full test. ssh-pq-tests-1 (its plan then; the map review has since added aarch64-keys-test): 12 parts, 2 host tests and coverage, run and passed in 153 minutes on the shared machine (about 83 estimated; the rest was waiting for the locks).
