@@ -87,6 +87,33 @@ fn init_reads_every_service_file() {
 }
 
 #[test]
+fn every_handle_granted_or_served_is_one_init_makes() {
+    // init makes each named handle itself (user/src/bin/init.rs: a
+    // `keeper.pair`, then its ends in the `named` table); a service file
+    // that grants or serves a name init has not made is "not started" at
+    // boot - mdns-1's first review found net.service granting net.mdns.in
+    // before init made it, which would have left the machine without its
+    // network. A file of places (`$n`) has its names made by init from
+    // the place, so only the other files are checked.
+    let init = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../user/src/bin/init.rs")).expect("user/src/bin/init.rs");
+    for (file, text) in services::FILES.iter().filter(|(_, text)| !text.contains("$n")) {
+        for (name, text) in servicefile::places(file, text, table_most).expect("read above") {
+            let service = servicefile::service(&name, &text).expect("read above");
+            let handles = service.grants.iter().map(|grant| grant.handle).chain(service.serves.iter().map(|serve| serve.handle));
+            // "names", "hold" and "crashes" are made for each service as
+            // it starts (init.rs's `handle`); usbaudio.link in the table of
+            // USB places.
+            let per_service = ["names", "hold", "crashes", "usbaudio.link"];
+            for handle in handles.filter(|handle| !handle.contains('$') && !handle.chars().any(|c| c.is_ascii_digit()) && !per_service.contains(handle)) {
+                // In `named`'s form - a name made but not in the table is
+                // no handle a service can be given (review 2, finding 4).
+                assert!(init.contains(&format!("(\"{handle}\", ")), "user/services/{file}.service grants or serves {handle}, which init.rs's `named` table does not have");
+            }
+        }
+    }
+}
+
+#[test]
 fn the_shell_reads_every_manifest() {
     // A manifest the shell cannot read gives its program nothing,
     // silently: keycheck's first, with two names on one `uses` line (K182).

@@ -1080,3 +1080,16 @@ imaged 5 LoadFile 5 version:u16 flags:u16 count:u8 length:u16 name:text &answer 
 power 2 CanSuspend 18 &answer
 power 2 SuspendAbility reply can:u8
 window 1 DeskPicture reply kind:u8 width:u32 height:u32 fit:u8 &memory
+mdns 1 Version 0 version:u16 &answer
+mdns 1 Resolve 1 family:u8 wait_ms:u16 name:text &answer
+mdns 1 Browse 2 wait_ms:u16 kind:text &answer
+mdns 1 Lookup 3 wait_ms:u16 instance:text8 kind:text &answer
+mdns 1 Status 4 &answer
+mdns 1 Publish 5 port:u16 instance:text8 kind:text8 txt:bytes &answer &keep
+mdns 1 Answer reply status:u8 text:text
+mdns 1 Addresses reply status:u8 addresses:bytes
+mdns 1 Instances reply status:u8 instances:bytes
+mdns 1 Service reply status:u8 port:u16 host:text8 addresses:bytes8 txt:bytes
+mdns 1 Published reply status:u8 instance:text
+net 1 MdnsBind 30 &answer &socket
+net 1 MdnsDatagram reply interface:u8 flags:u8 hops:u8 address_first:u64 address_last:u64 port:u16 data:bytes

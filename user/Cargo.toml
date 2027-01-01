@@ -46,6 +46,10 @@ cookies = { path = "../cookies" }
 # K260: git-remote-http, the smart HTTP protocol's framing.
 gitwire = { path = "../gitwire" }
 mail = { path = "../mail" }
+# Multicast DNS and DNS-SD (mdns-1): mdnsd's querier and responder, and
+# its programs' lists; IPP and PWG Raster for `print`.
+mdns = { path = "../mdns" }
+ipp = { path = "../ipp" }
 # FLAC files, for `play` (K238).
 flac = { path = "../flac" }
 # MIDI files for play (K242, midi-1).

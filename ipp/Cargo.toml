@@ -1,0 +1,8 @@
+[package]
+name = "ipp"
+version = "0.1.0"
+edition = "2021"
+description = "IPP (RFC 8010, RFC 8011) messages read strictly and written, and PWG Raster (PWG 5102.4) pages written and read - for driverless printing (mdns-1)"
+publish = false
+
+[dependencies]

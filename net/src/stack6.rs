@@ -91,6 +91,11 @@ pub(super) struct Six {
 }
 
 impl Six {
+    /// The groups may have changed (`Stack::set_mdns`): moved on.
+    pub(super) fn touch(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     fn preferred(&self) -> impl Iterator<Item = &Address6> {
         self.addresses.iter().filter(|a| a.state == State6::Preferred)
     }
@@ -151,6 +156,9 @@ impl Stack {
     pub fn groups6(&self, on: usize) -> Vec<Mac> {
         let Some(six) = self.tables.six.get(on).filter(|six| six.enabled) else { return Vec::new() };
         let mut groups = alloc::vec![Ipv6::ALL_NODES.multicast_mac()];
+        if self.tables.mdns {
+            groups.push(Ipv6::MDNS.multicast_mac());
+        }
         for address in &six.addresses {
             let group = address.address.solicited_node().multicast_mac();
             if !groups.contains(&group) {
@@ -177,7 +185,7 @@ impl Stack {
     /// else an address made from a router's prefix there - one in
     /// `to`'s network if there is one. "::" if there is none yet.
     pub(super) fn source_for6(&self, to: Ipv6) -> Ipv6 {
-        self.tables.source_for6(to)
+        self.tables.source_for6(to, self.pinned)
     }
 
     /// Writes an ICMPv6 message (its data already at INNER6_AT +
@@ -247,7 +255,7 @@ impl Stack {
             return true;
         }
         let Some(six) = self.tables.six.get(on).filter(|six| six.enabled) else { return false };
-        to == Ipv6::ALL_NODES || six.addresses.iter().any(|a| a.state != State6::Duplicate && (a.address == to || a.address.solicited_node() == to))
+        to == Ipv6::ALL_NODES || (self.tables.mdns && to == Ipv6::MDNS) || six.addresses.iter().any(|a| a.state != State6::Duplicate && (a.address == to || a.address.solicited_node() == to))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -339,7 +347,7 @@ impl Stack {
             ipv6::NEXT_UDP => match udp::parse_checked(header.source, header.destination, payload, checked) {
                 Ok(datagram) => {
                     self.counters.datagrams_in += 1;
-                    Received::Udp { from: Ip::V6(header.source), from_port: datagram.source_port, to_port: datagram.destination_port, payload: datagram.payload, packet }
+                    Received::Udp { from: Ip::V6(header.source), from_port: datagram.source_port, to: Ip::V6(header.destination), to_port: datagram.destination_port, hops: header.hop_limit, on, payload: datagram.payload, packet }
                 }
                 Err(Bad::Checksum) => Received::Dropped(Why::BadChecksum),
                 Err(_) => Received::Dropped(Why::Malformed),
@@ -554,7 +562,7 @@ impl Stack {
 /// this machine's (none yet: not asked) - in a frame of its own, not the
 /// control path's: a shard's send may ask (K203).
 pub(super) fn solicit(tables: &Tables, counters: &mut Counters, on: usize, target: Ipv6, wire: &mut dyn Wire) {
-    let source = tables.source_for6(target);
+    let source = tables.source_for6(target, None);
     if source.is_unspecified() {
         return;
     }
@@ -591,7 +599,7 @@ impl Tables {
     /// Where a packet for `to` goes: this machine; a group, on the first
     /// interface with IPv6; a link-local address, on that interface; a
     /// network on the wire, by the longest prefix; else the router.
-    pub(super) fn route6(&self, to: Ipv6) -> Route {
+    pub(super) fn route6(&self, to: Ipv6, pinned: Option<usize>) -> Route {
         if self.is_mine6(to) {
             return Route::Local;
         }
@@ -600,10 +608,23 @@ impl Tables {
         }
         let Some(first) = self.first6() else { return Route::None };
         if to.is_multicast() {
-            return Route::Group(first, to.multicast_mac());
+            // Out of the interface a datagram is pinned to (mdns-1: the
+            // mDNS group, on each interface in turn), if it has IPv6.
+            return match pinned {
+                Some(on) if self.six.get(on).is_some_and(|six| six.enabled) => Route::Group(on, to.multicast_mac()),
+                Some(_) => Route::None,
+                None => Route::Group(first, to.multicast_mac()),
+            };
         }
         if to.is_link_local() {
-            return Route::Via(first, Ip::V6(to));
+            // A link-local address means something on one wire only: the
+            // pinned interface's, if a datagram is pinned (mdns-1: a
+            // unicast answer to a peer on interface N goes out of N).
+            return match pinned {
+                Some(on) if self.six.get(on).is_some_and(|six| six.enabled) => Route::Via(on, Ip::V6(to)),
+                Some(_) => Route::None,
+                None => Route::Via(first, Ip::V6(to)),
+            };
         }
         let mut best: Option<(u8, usize)> = None;
         for (on, six) in self.six.iter().enumerate().filter(|(_, six)| six.enabled) {
@@ -629,14 +650,14 @@ impl Tables {
     /// for an address or a group that means something on one wire only;
     /// else an address made from a router's prefix there - one in
     /// `to`'s network if there is one. "::" if there is none yet.
-    pub(super) fn source_for6(&self, to: Ipv6) -> Ipv6 {
+    pub(super) fn source_for6(&self, to: Ipv6, pinned: Option<usize>) -> Ipv6 {
         if to.is_loopback() {
             return Ipv6::LOOPBACK;
         }
         if self.is_mine6(to) {
             return to;
         }
-        let on = match self.route6(to) {
+        let on = match self.route6(to, pinned) {
             Route::Via(on, _) | Route::Group(on, _) | Route::Everyone(on) => on,
             _ => return Ipv6::UNSPECIFIED,
         };
@@ -766,6 +787,43 @@ mod tests {
             assert_eq!(&question.data[..], &[1, 1, 0x52, 0x54, 0x00, 0x12, 0x34, 0x56], "with its card's address");
         }
         assert_eq!(stack.next_timer(), None, "then quiet");
+    }
+
+    #[test]
+    fn the_mdns_group_over_ipv6() {
+        let (mut stack, mut wire) = (stack(A_MAC), Sink::default());
+        stack.enable_ipv6(0, 0);
+        run(&mut stack, &mut wire, 0, 1000);
+        let own = v6("fe80::5054:ff:fe12:3456");
+        let generation = stack.generation6();
+        let datagram = |hop_limit: u8| {
+            let mut frame = vec![0u8; 14 + 40 + 8 + 1];
+            ethernet::write(&mut frame, Ipv6::MDNS.multicast_mac(), B_MAC, ipv6::ETHERTYPE);
+            frame[62] = b'q';
+            let length = udp::write(&mut frame[54..], v6("fe80::1"), Ipv6::MDNS, 5353, 5353, 1);
+            ipv6::write(&mut frame[14..], ipv6::NEXT_UDP, v6("fe80::1"), Ipv6::MDNS, hop_limit, length);
+            frame
+        };
+        assert_eq!(stack.receive(&datagram(255), 1000, &mut wire), Received::Dropped(Why::NotForUs));
+        stack.set_mdns(true);
+        assert_ne!(stack.generation6(), generation, "the card is told the new group");
+        assert!(stack.groups6(0).contains(&[0x33, 0x33, 0, 0, 0, 0xFB]));
+        assert!(matches!(stack.receive(&datagram(255), 1000, &mut wire), Received::Udp { to: Ip::V6(Ipv6::MDNS), hops: 255, on: 0, to_port: 5353, .. }));
+        assert!(matches!(stack.receive(&datagram(7), 1000, &mut wire), Received::Udp { hops: 7, .. }));
+        // Sent out of the interface asked for, from its link-local
+        // address, hop limit 255; an interface without IPv6: no route.
+        wire.0.clear();
+        assert_eq!(stack.send_udp_as(0, 255, 5353, Ipv6::MDNS, 5353, b"a", 1000, &mut wire), Sent::Sent);
+        let sent = read(&wire.0[0]).unwrap();
+        assert_eq!((sent.to_mac, sent.header.source, sent.header.destination, sent.header.hop_limit), (Ipv6::MDNS.multicast_mac(), own, Ipv6::MDNS, 255));
+        let second = stack.add_interface(Config { mac: B_MAC, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE }).unwrap();
+        assert_eq!(stack.send_udp_as(second, 255, 5353, Ipv6::MDNS, 5353, b"a", 1000, &mut wire), Sent::NoRoute);
+        // One machine: link-local only, out of the interface asked for -
+        // not out of the first one (review 1, finding 9).
+        assert_eq!(stack.send_udp_as(second, 255, 5353, v6("fe80::1"), 5353, b"a", 1000, &mut wire), Sent::NoRoute);
+        assert_eq!(stack.send_udp_as(0, 255, 5353, v6("2001:db8::1"), 5353, b"a", 1000, &mut wire), Sent::NoRoute);
+        stack.set_mdns(false);
+        assert!(!stack.groups6(0).contains(&[0x33, 0x33, 0, 0, 0, 0xFB]));
     }
 
     #[test]
@@ -948,7 +1006,7 @@ mod tests {
             pair.a.receive(&frame, pair.now, &mut more);
             for frame in more.0 {
                 match pair.b.receive(&frame, pair.now, &mut Sink::default()) {
-                    Received::Udp { from, from_port, to_port, payload, packet } => {
+                    Received::Udp { from, from_port, to_port, payload, packet, .. } => {
                         assert_eq!((from, from_port, to_port, payload), (Ip::V6(v6(A_OWN)), 5000, 7, &b"over six"[..]));
                         // Nobody has port 7 on B: A is told so.
                         let packet = packet.to_vec();

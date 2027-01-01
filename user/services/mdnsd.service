@@ -1,0 +1,28 @@
+# Multicast DNS and DNS-SD (mdns-1, RFC 6762 and 6763;
+# docs/design/mdns.md): `.local` names and the services on the link, for
+# every program (the resolver asks it) - and, only with
+# mdns.announce=yes, this machine's name and published services
+# announced. Off by default: a machine says nothing of itself on a
+# network until told to.
+#
+# What it holds, and no more:
+# - "net.mdns": net's Multicast DNS socket (UDP port 5353 and the groups
+#   224.0.0.251 and ff02::fb), and what "net" may - not net.admin, so a
+#   broken mdnsd cannot change the filter, the routes or the clock;
+# - "settings": mdns.announce and mdns.name, read (written by an
+#   administrator: the prefix `mdns.` is guarded).
+# No files, no other service. What comes from the link is read by the
+# `mdns` crate, strictly and within bounds (fuzzed).
+#
+# It serves "mdns" (questions: every user's session has it) and
+# "mdns.publish" (a service announced: administrators').
+# On a machine with a network card, or a USB bus that may have an
+# adapter, as net.
+when card usb
+unless recovery
+grant names send
+grant mdns.in receive
+grant mdns.publish.in receive
+uses net.mdns settings
+serves mdns mdns.out send
+serves mdns.publish mdns.publish.out send

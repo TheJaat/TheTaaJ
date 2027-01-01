@@ -31,7 +31,10 @@ use crate::{println, Handle};
 /// - `keyring.kernels` (j102-reseal-1): seals the keyring's TPM copy to a
 ///   kernel of the caller's choosing - with `kernels`, which writes the
 ///   boot partition, an administrator's.
-pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels"];
+/// - `mdns.publish` (mdns-1): announces a service of this machine's on
+///   the link, under a name of the caller's choosing - one that may be
+///   another machine's printer's. `mdns` (asking) is everyone's.
+pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels", "mdns.publish"];
 
 /// Whether `name` is one of `names` - a const fn, for the assertions
 /// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.

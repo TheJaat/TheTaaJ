@@ -41,6 +41,7 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 - Era 30 (the assistant);
 - E6-E8 and J97, which come later or wait for the user.
 - J51 (test programs out of the kernel image): not needed if K130 comes - the user's decision (U7).
+- K299 (mDNS, DNS-SD and driverless printing, `mdns-1`): built by MaK-WSL at TheJat-WSL's asking (mail 692); its files are `network`'s, so which lane keeps it is the user's call.
 - K186 (files after the disk driver is restarted), found by `ci` in entry 117: for the `services` lane to take into its table.
 - K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): taken by the `devices` lane, fixed on `devices-manager` (entry 260).
 - K276, a Linux compatibility layer: in no lane, the user's decision (U10: not for now, 2026-12-09). The user's other items of 2026-12-09 for TheJat-WSL's lanes are in their tables (`lanes-1`).

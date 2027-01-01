@@ -387,7 +387,11 @@ pub enum Received<'a> {
     Handled,
     /// A datagram for a program. If no program has `to_port`, the
     /// sender should be told so: `Stack::refuse_udp`, with `packet`.
-    Udp { from: Ip, from_port: u16, to_port: u16, payload: &'a [u8], packet: &'a [u8] },
+    /// `to` is where it was sent (this machine, everyone, or the mDNS
+    /// group), `hops` the TTL or hop limit it came with, `on` the
+    /// interface it came in on (mdns-1: Multicast DNS checks all three,
+    /// RFC 6762 11).
+    Udp { from: Ip, from_port: u16, to: Ip, to_port: u16, hops: u8, on: usize, payload: &'a [u8], packet: &'a [u8] },
     /// The answer to a ping sent from here.
     EchoReply { from: Ip, identifier: u16, sequence: u16, ttl: u8, data: &'a [u8] },
     /// An ICMP error about a datagram sent from `from_port` here to
@@ -625,6 +629,9 @@ pub struct Tables {
     offloads: Vec<Offloads>,
     /// Each interface's IPv6 (K36): off until `enable_ipv6`.
     six: Vec<six::Six>,
+    /// The mDNS groups (224.0.0.251, ff02::fb) are taken on every
+    /// interface (mdns-1, `set_mdns`): while net's mDNS socket is bound.
+    mdns: bool,
 }
 
 /// Who has which card address (ARP's and Neighbour Discovery's answers),
@@ -1110,6 +1117,9 @@ struct Way<'a> {
     tables: &'a Tables,
     /// The interface a datagram is pinned to (`send_udp_on`), if any.
     pinned: Option<usize>,
+    /// The TTL or hop limit a datagram goes with, if not the usual
+    /// (`send_udp_as`, mdns-1).
+    hops: Option<u8>,
     common: &'a Common,
     secret: &'a [u8; SECRET],
     /// Which shard a connection is on (`shard_of`): SipHash's key and
@@ -1148,6 +1158,8 @@ pub struct Stack {
     /// While a datagram is sent out of one interface whatever the routes
     /// say (`send_udp_on`: DHCP, asking a card's network for an address).
     pinned: Option<usize>,
+    /// While a datagram is sent with a TTL of its own (`send_udp_as`).
+    hops: Option<u8>,
     /// What the connections' first numbers are made from (`seed`): a
     /// BLAKE2s key.
     secret: [u8; SECRET],
@@ -1254,7 +1266,7 @@ impl Tables {
     fn source_for(&self, to: Ip, pinned: Option<usize>) -> Ip {
         match to {
             Ip::V4(to) => Ip::V4(self.source_for4(to, pinned)),
-            Ip::V6(to) => Ip::V6(self.source_for6(to)),
+            Ip::V6(to) => Ip::V6(self.source_for6(to, pinned)),
         }
     }
 
@@ -1266,7 +1278,7 @@ impl Tables {
             return to;
         }
         match self.route4(to, pinned) {
-            Route::Via(on, _) | Route::Everyone(on) => self.interfaces[on].address,
+            Route::Via(on, _) | Route::Everyone(on) | Route::Group(on, _) => self.interfaces[on].address,
             _ => self.interfaces[0].address,
         }
     }
@@ -1280,7 +1292,7 @@ impl Tables {
     fn route(&self, to: Ip, pinned: Option<usize>) -> Route {
         match to {
             Ip::V4(to) => self.route4(to, pinned),
-            Ip::V6(to) => self.route6(to),
+            Ip::V6(to) => self.route6(to, pinned),
         }
     }
 
@@ -1296,6 +1308,16 @@ impl Tables {
         }
         if let Some(on) = self.broadcast_of(to) {
             return Route::Everyone(on);
+        }
+        // A group (mdns-1): out of the interface asked for, else the
+        // first, to the group's card address - never to a router (224/4
+        // went to the default route before, as any address did).
+        if to.is_multicast() {
+            let on = pinned.unwrap_or(0);
+            return match self.interfaces.get(on) {
+                Some(config) if config.address != Ipv4::NONE => Route::Group(on, to.multicast_mac()),
+                _ => Route::None,
+            };
         }
         // (prefix, rank: 2 set, 1 a network, 0 a default; the route.)
         let mut best: Option<(u8, u8, usize, Ipv4)> = None;
@@ -1347,6 +1369,7 @@ impl Stack {
             rules: Vec::new(),
             offloads: alloc::vec![Offloads::default()],
             six: alloc::vec![six::Six::default()],
+            mdns: false,
         });
         let common = Common {
             neighbours: RwLock::new(Neighbours { table: [Neighbour::Free; NEIGHBOURS], waits: Vec::new() }),
@@ -1373,6 +1396,7 @@ impl Stack {
             frame: Frame::new(),
             counters: Counters::default(),
             pinned: None,
+            hops: None,
             secret: [0; SECRET],
             keys: ShardKeys::new(&[0; SECRET]),
             wholes: (0..WHOLES).map(|_| None).collect(),
@@ -1412,6 +1436,7 @@ impl Stack {
             frame: Frame::new(),
             counters: Counters::default(),
             pinned: None,
+            hops: None,
             secret: self.secret,
             keys: self.keys.clone(),
             wholes: Vec::new(),
@@ -1459,14 +1484,14 @@ impl Stack {
 
     /// The control path's way out, its frame and its counters.
     fn control(&mut self) -> (Way<'_>, &mut Frame, &mut Counters) {
-        let way = Way { tables: &self.tables, pinned: self.pinned, common: &self.common, secret: &self.secret, keys: &self.keys, shards: self.shards.len() };
+        let way = Way { tables: &self.tables, pinned: self.pinned, hops: self.hops, common: &self.common, secret: &self.secret, keys: &self.keys, shards: self.shards.len() };
         (way, &mut self.frame, &mut self.counters)
     }
 
     /// Shard `s`, and the way out its frames take - None if another
     /// stack serves it.
     fn shard(&mut self, s: usize) -> Option<(&mut Shard, Way<'_>)> {
-        let way = Way { tables: &self.tables, pinned: None, common: &self.common, secret: &self.secret, keys: &self.keys, shards: self.shards.len() };
+        let way = Way { tables: &self.tables, pinned: None, hops: None, common: &self.common, secret: &self.secret, keys: &self.keys, shards: self.shards.len() };
         Some((self.shards.get_mut(s)?.as_mut()?, way))
     }
 
@@ -2157,7 +2182,7 @@ impl Stack {
     fn receive_inner<'a>(&mut self, on: usize, frame: &'a [u8], checked: bool, now: u64, wire: &mut dyn Wire) -> Received<'a> {
         let received = match ethernet::parse(frame) {
             Some(frame) if frame.kind == ethernet::TYPE_ARP => self.receive_arp(frame.payload, on, now, wire),
-            Some(frame) if frame.kind == ethernet::TYPE_IPV4 => self.receive_ip(frame.payload, checked, now, wire),
+            Some(frame) if frame.kind == ethernet::TYPE_IPV4 => self.receive_ip(on, frame.payload, checked, now, wire),
             Some(frame) if frame.kind == ipv6::ETHERTYPE => self.receive_ip6(on, frame.from, frame.payload, checked, now, wire),
             Some(_) => Received::Dropped(Why::Unsupported),
             None => Received::Dropped(Why::Malformed),
@@ -2205,13 +2230,14 @@ impl Stack {
         Received::Handled
     }
 
-    fn receive_ip<'a>(&mut self, packet: &'a [u8], checked: bool, now: u64, wire: &mut dyn Wire) -> Received<'a> {
+    fn receive_ip<'a>(&mut self, on: usize, packet: &'a [u8], checked: bool, now: u64, wire: &mut dyn Wire) -> Received<'a> {
         let (header, payload) = match ipv4::parse(packet) {
             Ok(parsed) => parsed,
             Err(Bad::Checksum) => return Received::Dropped(Why::BadChecksum),
             Err(_) => return Received::Dropped(Why::Malformed),
         };
-        let to_everyone = self.is_broadcast(header.destination);
+        // The mDNS group (mdns-1) is taken as everyone is: UDP only.
+        let to_everyone = self.is_broadcast(header.destination) || (self.tables.mdns && header.destination == Ipv4::MDNS);
         if !self.is_mine(header.destination) && !to_everyone {
             return Received::Dropped(Why::NotForUs);
         }
@@ -2222,6 +2248,12 @@ impl Stack {
             return Received::Dropped(Why::Malformed);
         }
         if header.fragment {
+            // Never a piece sent to the mDNS group (review 1, finding 20):
+            // mDNS needs none, and put together it would come back as if
+            // from the first interface.
+            if header.destination == Ipv4::MDNS {
+                return Received::Dropped(Why::Unsupported);
+            }
             return self.piece(&header, payload, &packet[..header.header_length], now);
         }
         // The filter (K56): on whole packets only - a piece has no
@@ -2281,7 +2313,7 @@ impl Stack {
             ipv4::PROTOCOL_UDP => match udp::parse_checked(header.source, header.destination, payload, checked) {
                 Ok(datagram) => {
                     self.counters.datagrams_in += 1;
-                    Received::Udp { from: Ip::V4(header.source), from_port: datagram.source_port, to_port: datagram.destination_port, payload: datagram.payload, packet }
+                    Received::Udp { from: Ip::V4(header.source), from_port: datagram.source_port, to: Ip::V4(header.destination), to_port: datagram.destination_port, hops: header.ttl, on, payload: datagram.payload, packet }
                 }
                 Err(Bad::Checksum) => Received::Dropped(Why::BadChecksum),
                 Err(_) => Received::Dropped(Why::Malformed),
@@ -2330,7 +2362,7 @@ impl Stack {
         // same number and where its piece belongs. Never to everyone:
         // pieces sent to the whole network are a way to fill every
         // machine's memory.
-        if matches!(self.route4(to), Route::Everyone(_)) {
+        if matches!(self.route4(to), Route::Everyone(_) | Route::Group(..)) {
             return Sent::TooBig;
         }
         let mut whole = alloc::vec![0u8; udp::HEADER + payload.len()];
@@ -2364,6 +2396,65 @@ impl Stack {
         let sent = self.send_udp(from_port, to, to_port, payload, now, wire);
         self.pinned = None;
         sent
+    }
+
+    /// As `send_udp_on`, with TTL (or hop limit) `hops` (mdns-1:
+    /// Multicast DNS sends everything with 255, RFC 6762 11, and to its
+    /// group out of each interface in turn). A group over IPv6 goes out
+    /// of interface `on` too, from its link-local address. Anything else
+    /// only to interface `on`'s own link (mdns-1, review 1, finding 9):
+    /// an address in its IPv4 network, or an IPv6 link-local one - never
+    /// through a router, whatever the sender asks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_udp_as(&mut self, on: usize, hops: u8, from_port: u16, to: impl Into<Ip>, to_port: u16, payload: &[u8], now: u64, wire: &mut dyn Wire) -> Sent {
+        let to: Ip = to.into();
+        let Some(config) = self.tables.interfaces.get(on) else { return Sent::NoRoute };
+        let on_link = match to {
+            // Not the network's own address nor its broadcast: one
+            // machine (review 2, finding 1).
+            Ip::V4(to) => {
+                to.is_multicast()
+                    || (config.address != Ipv4::NONE
+                        && config.address.same_network(to, config.prefix)
+                        && (config.prefix >= 31 || (to != config.address.network_broadcast(config.prefix) && to != Ipv4::from_u32(config.address.to_u32() & Ipv4::mask(config.prefix)))))
+            }
+            Ip::V6(to) => to.is_multicast() || to.is_link_local(),
+        };
+        if !on_link {
+            return Sent::NoRoute;
+        }
+        self.hops = Some(hops);
+        let sent = self.send_udp_on(on, from_port, to, to_port, payload, now, wire);
+        self.hops = None;
+        sent
+    }
+
+    /// The mDNS groups taken on every interface, or not (mdns-1): on
+    /// while net's mDNS socket is bound. The groups the cards are to
+    /// take frames for change with it (`groups4`, `groups6`).
+    pub fn set_mdns(&mut self, on: bool) {
+        if self.tables.mdns == on {
+            return;
+        }
+        let mut tables = self.tables_mut();
+        tables.mdns = on;
+        for six in tables.six.iter_mut() {
+            six.touch();
+        }
+    }
+
+    pub fn mdns(&self) -> bool {
+        self.tables.mdns
+    }
+
+    /// The card addresses of the IPv4 groups interface `on`'s card is to
+    /// take frames for: the mDNS group's while it is taken.
+    pub fn groups4(&self, on: usize) -> Vec<Mac> {
+        if self.tables.mdns && on < self.tables.interfaces.len() {
+            alloc::vec![Ipv4::MDNS.multicast_mac()]
+        } else {
+            Vec::new()
+        }
     }
 
     /// A ping: `to` should send `data` back, with the same two numbers.
@@ -3309,11 +3400,14 @@ impl Way<'_> {
         match (to, self.tables.source_for(to, self.pinned)) {
             (Ip::V6(to), Ip::V6(source)) => {
                 let hop_limit = if to.is_multicast() && to.0[1] & 0x0F == 2 { crate::wire::ndp::HOP_LIMIT } else { self.tables.hop_limit6() };
-                ipv6::write(&mut frame.out[IP_AT..], protocol, source, to, hop_limit, inner);
+                ipv6::write(&mut frame.out[IP_AT..], protocol, source, to, self.hops.unwrap_or(hop_limit), inner);
             }
             (Ip::V4(to), Ip::V4(source)) => {
                 let identification = next_identification(self.common);
                 ipv4::write(&mut frame.out[IP_AT..], protocol, source, to, identification, inner);
+                if let Some(ttl) = self.hops {
+                    ipv4::set_ttl(&mut frame.out[IP_AT..], ttl);
+                }
             }
             _ => return Sent::NoRoute,
         }
@@ -3921,7 +4015,7 @@ mod tests {
         let segment = datagram(PEER, OURS, 5000, 7, b"hello");
         let frame = ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_UDP, &segment);
         match stack.receive(&frame, 0, &mut wire) {
-            Received::Udp { from, from_port, to_port, payload, packet } => {
+            Received::Udp { from, from_port, to_port, payload, packet, .. } => {
                 assert_eq!((from, from_port, to_port, payload), (Ip::V4(PEER), 5000, 7, &b"hello"[..]));
                 // The packet, without the frame's filling.
                 assert_eq!(packet, &frame[14..14 + 20 + 13]);
@@ -4174,6 +4268,74 @@ mod tests {
         }
         assert_eq!(whole, Some(data));
         assert_eq!(stack.counters().reassembled, 1);
+    }
+
+    #[test]
+    fn the_mdns_group_is_taken_only_while_asked_and_sent_to_with_ttl_255() {
+        let (mut stack, mut wire) = (stack(), Sink::default());
+        let to_group = |ttl: u8| {
+            let mut frame = ip_frame(PEER_MAC, PEER, Ipv4::MDNS, ipv4::PROTOCOL_UDP, &datagram(PEER, Ipv4::MDNS, 5353, 5353, b"q"));
+            ipv4::set_ttl(&mut frame[14..], ttl);
+            frame
+        };
+        assert_eq!(stack.receive(&to_group(255), 0, &mut wire), Received::Dropped(Why::NotForUs));
+        assert!(stack.groups4(0).is_empty() && !stack.mdns());
+        stack.set_mdns(true);
+        assert_eq!(stack.groups4(0), [[0x01, 0x00, 0x5E, 0, 0, 0xFB]]);
+        assert!(stack.groups4(5).is_empty());
+        match stack.receive(&to_group(255), 0, &mut wire) {
+            Received::Udp { from, to, to_port, hops, on, payload, .. } => {
+                assert_eq!((from, to, to_port, hops, on, payload), (Ip::V4(PEER), Ip::V4(Ipv4::MDNS), 5353, 255, 0, &b"q"[..]));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Its TTL is told as it came.
+        assert!(matches!(stack.receive(&to_group(1), 0, &mut wire), Received::Udp { hops: 1, .. }));
+        // A piece of a packet to the group: never taken.
+        let mut piece = to_group(255);
+        piece[14 + 6] = 0x20; // "more fragments"
+        ipv4::set_ttl(&mut piece[14..], 255);
+        assert_eq!(stack.receive(&piece, 0, &mut wire), Received::Dropped(Why::Unsupported));
+        // To this machine: `to` is its address.
+        let direct = ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_UDP, &datagram(PEER, OURS, 5353, 5353, b"q"));
+        assert!(matches!(stack.receive(&direct, 0, &mut wire), Received::Udp { to: Ip::V4(OURS), hops: ipv4::TTL, .. }));
+        // No TCP and no ping answered through the group.
+        let ping = ip_frame(PEER_MAC, PEER, Ipv4::MDNS, ipv4::PROTOCOL_ICMP, &echo(icmp::ECHO_REQUEST, 1, 1, b"hm"));
+        wire.0.clear();
+        assert_eq!(stack.receive(&ping, 0, &mut wire), Received::Dropped(Why::Unsupported));
+        assert!(wire.0.is_empty());
+        // Another group: not taken.
+        let other = ip_frame(PEER_MAC, PEER, Ipv4([224, 0, 0, 252]), ipv4::PROTOCOL_UDP, &datagram(PEER, Ipv4([224, 0, 0, 252]), 5355, 5355, b"q"));
+        assert_eq!(stack.receive(&other, 0, &mut wire), Received::Dropped(Why::NotForUs));
+
+        // Sent: to the group's card address, not the router; TTL 255.
+        wire.0.clear();
+        assert_eq!(stack.send_udp_as(0, 255, 5353, Ipv4::MDNS, 5353, b"answer", 0, &mut wire), Sent::Sent);
+        let (frame, header, payload) = read(&wire.0[0]);
+        assert_eq!((frame.to, header.destination, header.ttl), ([0x01, 0x00, 0x5E, 0, 0, 0xFB], Ipv4::MDNS, 255));
+        assert_eq!(&udp::parse(header.source, header.destination, payload).unwrap().payload[..], b"answer");
+        assert_eq!(ipv4::parse(&wire.0[0][14..]).map(|_| ()), Ok(()), "the checksum made again");
+        // The next datagram has the usual TTL again.
+        wire.0.clear();
+        stack.send_udp(5000, PEER, 7, b"x", 0, &mut wire);
+        assert!(wire.0.iter().all(|f| ethernet::parse(f).unwrap().kind != ethernet::TYPE_IPV4 || read(f).1.ttl == ipv4::TTL));
+        // A group is never sent to in pieces, and not out of a card that
+        // does not exist, or has no address.
+        assert_eq!(stack.send_udp_as(0, 255, 5353, Ipv4::MDNS, 5353, &vec![0; 3000], 0, &mut wire), Sent::TooBig);
+        assert_eq!(stack.send_udp_as(3, 255, 5353, Ipv4::MDNS, 5353, b"x", 0, &mut wire), Sent::NoRoute);
+        // To one machine: only on that interface's own network, never
+        // through the router.
+        // (Waiting: its card address is asked for first.)
+        assert!(matches!(stack.send_udp_as(0, 255, 5353, PEER, 5353, b"x", 0, &mut wire), Sent::Sent | Sent::Waiting));
+        // Nor to the network's broadcast or its own address.
+        assert_eq!(stack.send_udp_as(0, 255, 5353, Ipv4([10, 0, 2, 255]), 5353, b"x", 0, &mut wire), Sent::NoRoute);
+        assert_eq!(stack.send_udp_as(0, 255, 5353, Ipv4([10, 0, 2, 0]), 5353, b"x", 0, &mut wire), Sent::NoRoute);
+        assert_eq!(stack.send_udp_as(0, 255, 5353, FAR, 5353, b"x", 0, &mut wire), Sent::NoRoute);
+        let mut bare = Stack::new(Config { mac: OUR_MAC, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE });
+        assert_eq!(bare.send_udp(5353, Ipv4::MDNS, 5353, b"x", 0, &mut wire), Sent::NoRoute);
+        stack.set_mdns(false);
+        assert_eq!(stack.receive(&to_group(255), 0, &mut wire), Received::Dropped(Why::NotForUs));
+        assert_eq!(Ipv4([239, 255, 1, 2]).multicast_mac(), [0x01, 0x00, 0x5E, 0x7F, 1, 2]);
     }
 
     #[test]

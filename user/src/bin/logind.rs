@@ -110,7 +110,7 @@ taaj::program!(main);
 /// And /system, read-only (`packages`; the user's decision of
 /// 2026-12-22, users-system-1): the signed packages in use, which a
 /// developer's compiler over SSH needs (M4) and nobody can change.
-const REMOTE_NAMES: &[&str] = &["init", "imaged", "net", "dev", "settings", "packages"];
+const REMOTE_NAMES: &[&str] = &["init", "imaged", "net", "mdns", "dev", "settings", "packages"];
 // No name only an administrator's session has (settings-guard-1:
 // settings.admin, which changes ssh.admins - an administrator over SSH
 // too gets REMOTE_NAMES): checked as it is built.

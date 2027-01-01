@@ -67,13 +67,18 @@ pub fn log_line(name: &str, value: &str) -> String {
 ///   holders - the display drawing the lock, the log-in locking the
 ///   user's key ring. Lowered to nothing by a program in a session, the
 ///   machine would sleep with the ring unlocked and the windows showing.
+/// - `mdns.` (mdns-1): `mdns.announce`, whether the machine says its
+///   name, addresses and services to everyone on the link, and
+///   `mdns.name`, the name it says. Turned on from a session, a program
+///   would make the machine known on a network its administrator keeps
+///   it quiet on.
 ///
 /// A setting that weakens the log-in, keys, updates or the packet filter
 /// must be named under one of these, or this list given its prefix. The
 /// rest - every name in use besides those (terminal.*, desktop.*,
 /// audio.volume, audio.output, speech.*, power.* but suspend-wait, test.*) - says how the machine looks,
 /// sounds or behaves for whoever is at it, and stays on settings.change.
-pub const GUARDED_PREFIXES: &[&str] = &["ssh.", "desktop.window-limit", "swap.", "power.suspend-wait", "user.", "audio.machine-volume"];
+pub const GUARDED_PREFIXES: &[&str] = &["ssh.", "desktop.window-limit", "swap.", "power.suspend-wait", "user.", "audio.machine-volume", "mdns."];
 
 /// Whether a change to `name` is taken only on "settings.admin"
 /// (GUARDED_PREFIXES).

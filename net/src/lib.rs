@@ -52,6 +52,10 @@ pub mod wire;
 /// A card's address.
 pub type Mac = [u8; 6];
 
+/// Multicast DNS's port (RFC 6762 3): only the mDNS socket has it
+/// (mdns-1, `Stack::set_mdns`).
+pub const MDNS_PORT: u16 = 5353;
+
 /// The card address that means every card on the wire.
 pub const EVERYONE: Mac = [0xFF; 6];
 
@@ -64,6 +68,8 @@ impl Ipv4 {
     pub const NONE: Ipv4 = Ipv4([0; 4]);
     /// Every machine on this wire.
     pub const BROADCAST: Ipv4 = Ipv4([255; 4]);
+    /// 224.0.0.251: Multicast DNS's group (RFC 6762 3), mdns-1.
+    pub const MDNS: Ipv4 = Ipv4([224, 0, 0, 251]);
 
     /// From text: four numbers, 0 to 255, with dots between.
     pub fn parse(text: &str) -> Option<Ipv4> {
@@ -82,6 +88,17 @@ impl Ipv4 {
 
     pub fn to_u32(self) -> u32 {
         u32::from_be_bytes(self.0)
+    }
+
+    /// 224.0.0.0/4 (RFC 5771).
+    pub fn is_multicast(self) -> bool {
+        self.0[0] & 0xF0 == 224
+    }
+
+    /// The card address a packet to this multicast address goes to:
+    /// 01:00:5e and its low 23 bits (RFC 1112 6.4).
+    pub fn multicast_mac(self) -> Mac {
+        [0x01, 0x00, 0x5E, self.0[1] & 0x7F, self.0[2], self.0[3]]
     }
 
     pub fn from_u32(value: u32) -> Ipv4 {
@@ -131,6 +148,8 @@ impl Ipv6 {
     pub const LOOPBACK: Ipv6 = Ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     /// ff02::1: every machine on this wire.
     pub const ALL_NODES: Ipv6 = Ipv6([0xFF, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    /// ff02::fb: Multicast DNS's group (RFC 6762 3), mdns-1.
+    pub const MDNS: Ipv6 = Ipv6([0xFF, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFB]);
     /// ff02::2: every router on this wire.
     pub const ALL_ROUTERS: Ipv6 = Ipv6([0xFF, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
 

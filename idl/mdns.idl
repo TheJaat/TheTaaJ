@@ -1,0 +1,63 @@
+# Multicast DNS and DNS-SD (mdns-1, RFC 6762 and 6763; docs/design/mdns.md): what programs ask of the machine's mdnsd - `.local` names' addresses, the services on the link, and (on "mdns.publish", administrators') a service of this machine's announced. Each request comes with a channel for the answer first among its handles; each waits at most `wait_ms` (5000 at most) for answers from the link, and at most 32 wait at once (NO_ROOM past that). Statuses (mdns::client): 0 OK, 1 BAD_REQUEST, 2 NO_SUCH (nothing answered by then), 3 NO_ROOM, 4 NOT_ALLOWED, 5 HELD (announcing is off: published when it is turned on). Names and TXT strings come from the link: a program writing them to a terminal escapes them (mdns::client::escape).
+protocol mdns 1
+
+# `name`'s addresses (a `.local` name; BAD_REQUEST otherwise): `family` 4, 6 or 0 for both. Answered Addresses, or Answer with NO_SUCH.
+request Resolve 1
+    family: u8
+    wait_ms: u16
+    name: text
+    handle answer
+
+# The instances of service type `kind` (`_ipp._tcp.local`) heard by the deadline: answered Instances.
+request Browse 2
+    wait_ms: u16
+    kind: text
+    handle answer
+
+# Instance `instance` of `kind`: its host, port, TXT and the host's addresses. Answered Service, or Answer with NO_SUCH.
+request Lookup 3
+    wait_ms: u16
+    instance: text8
+    kind: text
+    handle answer
+
+# What mdnsd is doing: answered Answer with OK and its lines - the name announced, announcing on or off, the interfaces, the cache, the counters.
+request Status 4
+    handle answer
+
+# On "mdns.publish" only: `instance` of `kind` on `port`, with the TXT strings `txt` (each a length byte and its bytes; 1300 bytes at most), announced while `keep` is open - closed, it is said goodbye to. Answered Published once it is probed (with the name taken after any rename), or at once with HELD; or Answer (BAD_REQUEST, NO_ROOM: 16 at most, NOT_ALLOWED on "mdns").
+request Publish 5
+    port: u16
+    instance: text8
+    kind: text8
+    txt: bytes
+    handle answer
+    handle keep
+
+# A failure, or Status's lines.
+reply Answer
+    status: u8
+    text: text
+
+# Resolve's answer: OK, then each address, 16 bytes (an IPv4 one as ::ffff:a.b.c.d).
+reply Addresses
+    status: u8
+    addresses: bytes
+
+# Browse's answer: OK, then each instance's label, a length byte and its bytes - a label may hold any byte, dots too.
+reply Instances
+    status: u8
+    instances: bytes
+
+# Lookup's answer: OK, the port, the host's name, its addresses (16 bytes each), then the TXT strings (each a length byte and its bytes).
+reply Service
+    status: u8
+    port: u16
+    host: text8
+    addresses: bytes8
+    txt: bytes
+
+# Publish's answer: OK or HELD, and the instance's name now.
+reply Published
+    status: u8
+    instance: text

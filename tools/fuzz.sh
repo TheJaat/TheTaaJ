@@ -519,6 +519,27 @@ open(d+"/hosts","wb").write(b"\x03127.0.0.1 localhost loop\n::1 localhost\n# c\n
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
         ;;
+    mdns)
+        # mdns-1: a query (QU, _ipp._tcp PTR, a known answer) and an
+        # answer (PTR, SRV, TXT, A, AAAA, NSEC, compressed), each after
+        # the byte that chooses source and time.
+        printf '\000\000\000\000\000\000\001\000\001\000\000\000\000\004_ipp\004_tcp\005local\000\000\014\200\001\300\014\000\014\000\001\000\000\021\224\000\012\007Printer\300\014' > "$2/query"
+        printf '\001\000\000\204\000\000\000\000\005\000\000\000\000\004_ipp\004_tcp\005local\000\000\014\000\001\000\000\021\224\000\011\006Office\300\014\300\047\000\041\200\001\000\000\000\170\000\015\000\000\000\000\002\167\004linux\300\026\300\047\000\020\200\001\000\000\021\224\000\015\014rp=ipp/print\300\076\000\001\200\001\000\000\000\170\000\004\012\000\002\002\300\076\000\057\200\001\000\000\000\170\000\010\300\076\000\004\100\000\000\010' > "$2/answer"
+        ;;
+    ipp)
+        # mdns-1: RFC 8010's A.1 (Print-Job) and a Get-Printer-Attributes
+        # answer with a collection, a range and a resolution, and a PWG
+        # Raster page of two run-length lines.
+        printf '\002\000\000\002\000\000\000\001\001\107\000\022attributes-charset\000\005utf-8\110\000\033attributes-natural-language\000\005en-us\105\000\013printer-uri\000\034ipp://printer.example.com/ipp\102\000\010job-name\000\006foobar\042\000\014ipp-attribute-fidelity\000\001\001\002\041\000\006copies\000\004\000\000\000\024\003%%PDF-1.4' > "$2/print-job"
+        printf '\002\000\000\000\000\000\000\001\001\107\000\022attributes-charset\000\005utf-8\004\043\000\015printer-state\000\004\000\000\000\003\062\000\044pwg-raster-document-resolution-supported\000\011\000\000\001\054\000\000\001\054\003\063\000\013copies-supported\000\010\000\000\000\001\000\000\000\143\064\000\015media-col-default\000\000\112\000\000\000\012media-size\064\000\000\000\000\112\000\000\000\013x-dimension\041\000\000\000\004\000\000\122\010\067\000\000\000\000\067\000\000\000\000\003' > "$2/attributes"
+        python3 -I -c '
+import struct, sys
+h = bytearray(1796)
+h[0:9] = b"PwgRaster"
+for at, v in ((276, 300), (280, 300), (372, 8), (376, 2), (384, 8), (388, 8), (392, 8), (400, 18), (420, 1), (452, 1)):
+    h[at:at + 4] = struct.pack(">I", v)
+open(sys.argv[1] + "/raster", "wb").write(b"RaS2" + bytes(h) + bytes([1, 3, 0x40, 0xFD, 1, 2, 3, 4]))' "$2"
+        ;;
     usb_audio)
         # k240-uac2-1: QEMU's usb-audio (UAC1) with a 10.14 feedback
         # value after it, and a UAC2 DAC (a clock 0x29, two settings,

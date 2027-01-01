@@ -1450,7 +1450,7 @@ const SETTINGS_PATIENCE: u64 = 2 * abi::TICKS_PER_SECOND;
 // user's cargo, whose manifest says `carries build-code`, is given it as
 // itself. build-code itself is no namespace's (the second review's
 // design): init hands it to the signed, dynamic /bin/rustc alone.
-const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages", "jit", "carried.build-code"];
+const USER_NAMES: &[&str] = &["init", "imaged", "net", "mdns", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages", "jit", "carried.build-code"];
 // No name only an administrator's session has (settings-guard-1:
 // settings.admin, which changes ssh.admins): checked as it is built.
 const _: () = assert!(taaj::session::none_admin_only(USER_NAMES));
