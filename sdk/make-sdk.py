@@ -29,7 +29,7 @@ from pathlib import Path
 HOST = "linux-x86_64"
 CPUS = ("x86_64", "aarch64")
 # Where each CPU's C libraries are (the Makefile's C_BIN, C_A64_BIN).
-C_BIN = {"x86_64": "build/c", "aarch64": "build/c-aarch64"}
+# (--c-x86_64, --c-aarch64: the Makefile's C_BIN, C_A64_BIN.)
 
 # The modules of gui/toolkit.lock and the crate paths they are re-exported
 # from (gui/tests/toolkit_api.rs reads the same files: widgets, toolkit and
@@ -108,7 +108,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 # Directories of a crate not copied: builds, and what only its own tests use.
-SKIP_DIRS = {"target", "tests", "benches", "examples", "fuzz", ".cargo"}
+SKIP_DIRS = {"target", "tests", "testdata", "benches", "examples", "fuzz", ".cargo"}
+# Directories of particular crates not copied: what only their tests,
+# examples or tools use - crypto's scripts, tls's Mozilla roots (MPL-2.0,
+# for its examples), imedict's dictionary (a test's; its licences with
+# it). Left in, each would need its licence shipped (code review, 4).
+SKIP_PATHS = {"crypto/tools", "tls/roots", "imedict/data"}
+# The SPDX identifiers the shipped licences cover.
+SPDX_KNOWN = {"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "CC0-1.0"}
 
 
 class Stop(Exception):
@@ -349,17 +356,17 @@ def includes_outside(root, crate):
         relative = source.relative_to(base)
         if any(part in SKIP_DIRS for part in relative.parts) or (crate == "user" and relative.parts[:2] == ("src", "bin")):
             continue
+        # Inside what is copied of the crate: for user/ only src/ is (its
+        # linker script, user.ld, is one level up: bug 1).
+        inside = crate + "/src/" if crate == "user" else crate + "/"
         for module in re.findall(r'#\[path\s*=\s*"([^"]+)"\]', source.read_text(errors="replace")):
-            if not os.path.normpath(os.path.join(os.path.dirname(os.path.join(crate, str(relative))), module)).startswith(crate + "/"):
-                raise Stop(f"{crate}/{relative}: #[path] reaches outside the crate ({module}): make-sdk.py does not copy that")
-        for included in re.findall(r'include_(?:bytes|str)!\(\s*"([^"]+)"\s*\)', source.read_text(errors="replace")):
+            if not os.path.normpath(os.path.join(os.path.dirname(os.path.join(crate, str(relative))), module)).startswith(inside):
+                raise Stop(f"{crate}/{relative}: #[path] reaches outside what is copied of the crate ({module})")
+        for included in re.findall(r'include(?:_bytes|_str)?!\(\s*"([^"]+)"\s*\)', source.read_text(errors="replace")):
             target = os.path.normpath(os.path.join(os.path.dirname(os.path.join(crate, str(relative))), included))
-            # Inside what is copied of the crate: for user/ only src/ is
-            # (its linker script, user.ld, is one level up: bug 1).
-            inside = crate + "/src/" if crate == "user" else crate + "/"
-            if target.startswith(inside) or target.startswith(".."):
+            if (target.startswith(inside) and not any(target.startswith(path + "/") for path in SKIP_PATHS)) or target.startswith(".."):
                 continue
-            if "/tests/" in "/" + target or "testdata" in target:
+            if "/tests/" in "/" + target or "testdata" in target or any(target.startswith(path + "/") for path in SKIP_PATHS):
                 continue
             found.add(target)
     return found
@@ -409,6 +416,9 @@ def copy_crates(root, out):
             (target / "user" / "Cargo.toml").write_text(user_manifest(root, kept))
         else:
             copy_tree(root / crate, target / crate, skip=SKIP_DIRS | {"Cargo.lock", "rust-toolchain.toml", "Cargo.toml"})
+            for path in SKIP_PATHS:
+                if path.startswith(crate + "/") and (target / path).exists():
+                    shutil.rmtree(target / path)
             (target / crate / "Cargo.toml").write_text(library_manifest((root / crate / "Cargo.toml").read_text(), crate))
         extra |= includes_outside(root, crate)
     for path in sorted(extra):
@@ -462,10 +472,13 @@ def reserved(root, tfstool, disk, programs):
     names = set(re.findall(r'^\s*\("([^"]+)",', found.group(1), re.M))
     for directory in ("", "bin"):
         listing = subprocess.run([tfstool, "ls", disk] + ([directory] if directory else []), capture_output=True, text=True, check=True).stdout
+        # "  NAME   SIZE" or "  NAME/   dir" a line, then a count line
+        # ("  7 directories, 3 files, ...") - code review, 1: the name is
+        # the first word, not the last.
         for line in listing.splitlines():
-            words = line.split()
-            if words:
-                names.add(words[-1].rstrip("/"))
+            entry = re.match(r"^  (\S+?)/?\s+(?:dir|\d+)$", line)
+            if entry:
+                names.add(entry.group(1))
     names |= set(Path(programs).read_text().split())
     for entry in sorted((root / "gui" / "apps").rglob("*.entry")):
         for line in entry.read_text().splitlines():
@@ -492,7 +505,7 @@ def ui_version(root):
 def samples(root, sdk, values):
     """samples/: whole projects, the versions filled in as `new` fills a
     template's (x.in is x, gitignore .gitignore); the C one is libtaajui's
-    own demo, taajui/c/notes.c."""
+    own demo, taajui/c/notes.c (with notes_name.h)."""
     source = root / "sdk" / "samples"
     for path in sorted(source.rglob("*")):
         if not path.is_file():
@@ -506,7 +519,9 @@ def samples(root, sdk, values):
             text = text.replace(key, value)
         (sdk / "samples" / name).parent.mkdir(parents=True, exist_ok=True)
         (sdk / "samples" / name).write_text(text)
-    copy(root / "taajui" / "c" / "notes.c", sdk / "samples" / "notes" / "src" / "notes.c")
+    # notes.c and the header of its own it includes (bug 9).
+    for name in ("notes.c", "notes_name.h"):
+        copy(root / "taajui" / "c" / name, sdk / "samples" / "notes" / "src" / name)
 
 
 def fp128_licence(root):
@@ -537,8 +552,27 @@ def holders_covered(root, sdk):
                 last = name.split()[-1].rstrip(".")
                 if last not in licences:
                     missing.setdefault(name, path)
+    # SPDX lines: an identifier the shipped licences do not cover stops.
+    spdx = re.compile(r"SPDX-License-Identifier:\s*([^\n*]+?)\s*(?:\*/)?$", re.M)
+    for place in places:
+        for path in sorted(place.rglob("*")):
+            if path.is_file() and path.suffix in (".c", ".h", ".rs", ".s", ".S"):
+                for expression in spdx.findall(path.read_text(errors="replace")):
+                    # Covered if one OR alternative is, all of its AND parts
+                    # known ("X WITH Y" known as a whole, or X alone).
+                    def known(term):
+                        term = term.strip("() ")
+                        return term in SPDX_KNOWN or term.split(" WITH ")[0] in SPDX_KNOWN
+                    if not any(all(known(part) for part in alternative.split(" AND "))
+                               for alternative in expression.split(" OR ")):
+                        missing.setdefault(f"SPDX {expression}", path)
+    # A licence file in a copied crate is data with terms of its own: each
+    # must be one the SDK lists (none is, today).
+    for path in sorted((sdk / "rust" / "crates").rglob("*")):
+        if path.is_file() and re.match(r"(?i)(licen[cs]e|copying|notice)", path.name):
+            missing.setdefault(f"a licence file, {path.name}", path)
     if missing:
-        raise Stop("copyright holders no shipped licence names: " + "; ".join(f"{name} ({path})" for name, path in sorted(missing.items())[:10]))
+        raise Stop("copyright holders or licences no shipped licence covers: " + "; ".join(f"{name} ({path})" for name, path in sorted(missing.items())[:10]))
 
 
 def least_glibc(binaries):
@@ -559,7 +593,8 @@ def leaks(out, forbidden):
             data = path.read_bytes()
             for word in forbidden:
                 if word in data:
-                    found.append(f"{path.relative_to(out)}: {word.decode(errors='replace')}")
+                    shown = word.decode() if word.isascii() and word.decode().isprintable() else "the signing key's bytes"
+                    found.append(f"{path.relative_to(out)}: {shown}")
     return found
 
 
@@ -584,7 +619,8 @@ def tarball(out, name, epoch, destination):
 
 def main():
     parser = argparse.ArgumentParser()
-    for option in ("root", "out", "iso", "disk", "pkgtool", "tfstool", "commit", "epoch", "os-version", "programs"):
+    for option in ("root", "out", "iso", "disk", "pkgtool", "tfstool", "commit", "epoch", "os-version", "programs",
+                   "signing-seed", "c-x86_64", "c-aarch64", "crypto-c"):
         parser.add_argument("--" + option, required=True)
     args = parser.parse_args()
     root = Path(args.root).resolve()
@@ -624,9 +660,9 @@ def main():
         sysroot = sdk / "sysroot" / cpu
         copy_tree(root / "libc" / "include", sysroot / "include")
         for library in ("libc.a", "libtaajui.a"):
-            copy(root / C_BIN[cpu] / library, sysroot / "lib" / library, 0o644)
+            copy(Path(getattr(args, "c_" + cpu)).resolve() / library, sysroot / "lib" / library, 0o644)
         copy(root / "user" / "user.ld", sysroot / "lib" / "user.ld", 0o644)
-        copy(root / "build" / "crypto-c" / cpu / "libtaaj_audited.a", sdk / "rust" / "native" / cpu / "libtaaj_audited.a", 0o644)
+        copy(Path(args.crypto_c).resolve() / cpu / "libtaaj_audited.a", sdk / "rust" / "native" / cpu / "libtaaj_audited.a", 0o644)
 
     # Rust: the target spec, the crates, the facade.
     copy(root / "targets" / "x86_64-unknown-none-hardfloat.json", sdk / "rust" / "targets" / "x86_64-unknown-none-hardfloat.json", 0o644)
@@ -663,6 +699,11 @@ def main():
 
     # No place of this machine in anything shipped.
     forbidden = [str(root).encode(), str(Path.home()).encode()]
+    # The tree's private signing key, whose public half the image trusts:
+    # never in the SDK (the design's promise, checked). Its Ed25519 seed
+    # alone too (the first 32 bytes of a hybrid seed).
+    seed = Path(args.signing_seed).read_bytes()
+    forbidden += [seed, seed[:32]]
     found = leaks(sdk, forbidden)
     if found:
         raise Stop("this machine's paths are in the SDK:\n  " + "\n  ".join(found[:20]))
@@ -673,7 +714,7 @@ def main():
     tar = out_dir / f"{name}.tar.xz"
     tarball(stage, name, int(args.epoch), tar)
     unpacked = sum(path.stat().st_size for path in sdk.rglob("*") if path.is_file())
-    print(f"make-sdk: {tar.relative_to(root)}: {tar.stat().st_size} bytes ({unpacked} unpacked, {len(files) + 1} files); "
+    print(f"make-sdk: {tar}: {tar.stat().st_size} bytes ({unpacked} unpacked, {len(files) + 1} files); "
           f"toolkit {toolkit} ({sum(len(v) for v in items.values())} items, {len(support)} support types), libtaajui {taajui}, "
           f"rustc {rustc}; {len(crates)} crates ({len(kept)} of user's dependencies)")
     print(f"make-sdk: sha256 {sha256(tar)}")

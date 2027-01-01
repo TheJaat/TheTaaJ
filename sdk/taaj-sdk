@@ -26,6 +26,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -120,6 +121,14 @@ class Project:
         except tomllib.TOMLDecodeError as error:
             raise Fail(f"taaj-app.toml: {error}")
         app = data.get("app", {})
+        # Every table a table, every value its type: a wrong one is said,
+        # never a traceback (code review, 11).
+        for table in ("app", "menu", "c"):
+            if not isinstance(data.get(table, {}), dict):
+                raise Fail(f"taaj-app.toml: [{table}] is a table")
+        for key in ("name", "version", "language", "sdk", "toolkit", "taajui"):
+            if key in app and not isinstance(app[key], str):
+                raise Fail(f"taaj-app.toml: {key} is a string, in quotes (\"1.10\", not 1.10)")
         self.name = app.get("name", "")
         check_name(self.name, "taaj-app.toml: name")
         self.version = app.get("version", "")
@@ -189,8 +198,8 @@ def cmd_new(args):
     # templates are the project's real ones. Until then, these minimal ones.
     check_name(args.name, "the name")
     where = Path(args.dir or args.name).resolve()
-    if where.exists() and any(where.iterdir()):
-        raise Fail(f"{where} is there already and not empty")
+    if where.exists() and (not where.is_dir() or any(where.iterdir())):
+        raise Fail(f"{where} is there already and not an empty directory")
     version = read_version()
     kind = "c" if args.c else "rust"
     templates = SDK / "share" / "templates" / kind
@@ -214,7 +223,7 @@ def cmd_new(args):
         target = where / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
-    say(f"{where}: a new {'C' if args.c else 'Rust'} app, {args.name}. Next: cd {where.name} && taaj-sdk run")
+    say(f"{where}: a new {'C' if args.c else 'Rust'} app, {args.name}. Next: cd {os.path.relpath(where)} && taaj-sdk run")
 
 
 # ---------------------------------------------------------------- build
@@ -370,7 +379,8 @@ def build_c(project, cpu, debug):
     clang, lld = c_tools()
     sources = project.c.get("sources", ["src/main.c"])
     extra = project.c.get("cflags", [])
-    if not isinstance(sources, list) or not sources or not isinstance(extra, list):
+    if (not isinstance(sources, list) or not sources or not isinstance(extra, list)
+            or not all(isinstance(word, str) for word in sources + extra)):
         raise Fail("taaj-app.toml: [c] sources (a list of .c files) and cflags (a list)")
     objects_dir = project.out(cpu) / "obj"
     objects_dir.mkdir(parents=True, exist_ok=True)
@@ -472,20 +482,24 @@ def entry_text(project):
     return f"# {project.name}: its entry in the panel's menu (taaj-sdk)\nname {title}\nprogram {project.name}\nicon {menu['icon']}\ncategory {category}\n"
 
 
-def stage(project, cpu):
-    """The package's files, checked, in target/taaj/CPU/package/."""
+def stage(project, cpu, built=False):
+    """The package's files, checked, in target/taaj/CPU/package/. The
+    program is built first unless the caller just did: an old binary (or
+    a --debug one) is never staged (code review, 2)."""
     program = project.out(cpu) / project.name
-    if not program.is_file():
+    # The project file first: a grant refused is said before any build.
+    manifest, entry = manifest_text(project), entry_text(project) if project.menu else None
+    if not built:
         build(project, cpu)
     staged = project.out(cpu) / "package"
     if staged.exists():
         shutil.rmtree(staged)
     (staged / "bin").mkdir(parents=True)
     shutil.copyfile(program, staged / "bin" / project.name)
-    (staged / "manifest").write_text(manifest_text(project))
-    if project.menu:
+    (staged / "manifest").write_text(manifest)
+    if entry:
         (staged / "apps").mkdir()
-        (staged / "apps" / f"{project.name}.entry").write_text(entry_text(project))
+        (staged / "apps" / f"{project.name}.entry").write_text(entry)
     (staged / "package.json").write_text(json.dumps({"name": project.name, "version": project.version, "cpu": cpu,
                                                      "summary": project.summary}, indent=1) + "\n")
     say(f"{staged}: bin/{project.name}, manifest ({', '.join(project.uses) or 'no names'})"
@@ -515,6 +529,8 @@ def developer_key(path=None):
         public = seed.with_suffix(".pub")
         if not public.is_file():
             raise Fail(f"{public}: the public key beside the seed is missing")
+        if seed.stat().st_mode & 0o077:
+            raise Fail(f"{seed} can be read by others: chmod 600 it")
         return seed, public
     keys = key_dir()
     seed, public = keys / "dev.seed", keys / "dev.pub"
@@ -525,6 +541,8 @@ def developer_key(path=None):
         say(f"made your developer key: {seed} (keep it to yourself) and {public}")
     if seed.stat().st_mode & 0o077:
         raise Fail(f"{seed} can be read by others: chmod 600 it")
+    if not public.is_file():
+        raise Fail(f"{public} is missing: move {seed} away and `taaj-sdk key` makes a new pair")
     return seed, public
 
 
@@ -540,10 +558,11 @@ def key_id(public):
     raise Fail(f"{public}: {len(data)} bytes is no public key (32 or 1984)")
 
 
-def sign(project, cpu, key=None):
-    staged = project.out(cpu) / "package"
-    if not (staged / "package.json").is_file():
-        stage(project, cpu)
+def sign(project, cpu, key=None, staged=None):
+    # Staged again unless the caller just did: the manifest, the entry and
+    # the program are always the project's as it is now (code review, 2).
+    if staged is None:
+        staged = stage(project, cpu)
     seed, public = developer_key(key)
     package = project.out(cpu) / f"{project.name}-{project.version}.pkg"
     command = [tool("pkgtool"), "pack", str(package), "--key", str(seed), "--name", project.name,
@@ -591,7 +610,10 @@ def prepare_disk(project, package, public, run_dir):
     # share/reserved holds the image's / and /bin already; asked again of
     # the copy, in case the SDK's files were changed by hand.
     for directory in ([], ["bin"]):
-        names = [line.split()[-1].rstrip("/") for line in tfstool("ls", disk, *directory, capture=True).decode(errors="replace").splitlines() if line.split()]
+        # tfstool ls: "  NAME   SIZE" or "  NAME/   dir" a line, then a
+        # count line; the name is the first word (code review, 1).
+        listing = tfstool("ls", disk, *directory, capture=True).decode(errors="replace")
+        names = [entry.group(1) for entry in re.finditer(r"^  (\S+?)/?\s+(?:dir|\d+)$", listing, re.M)]
         if project.name in names:
             # The shell looks in /, /bin, then /system/bin: the system's
             # file of that name would be taken, never the app.
@@ -601,9 +623,10 @@ def prepare_disk(project, package, public, run_dir):
     tfstool("put", disk, f"packages/{package.name}", package)
     try:
         active = tfstool("get", disk, "packages/active", capture=True).decode()
-        tfstool("rm", disk, "packages/active")
     except Fail:
         active = ""
+    else:
+        tfstool("rm", disk, "packages/active")
     lines = [line for line in active.splitlines() if line.strip() and line.split()[0] != project.name]
     lines.append(f"{project.name} {project.version}")
     (run_dir / "active").write_text("\n".join(lines) + "\n")
@@ -615,7 +638,7 @@ def prepare_disk(project, package, public, run_dir):
 class Qmp:
     """QEMU's machine protocol, enough to type and take the screen."""
 
-    def __init__(self, path, deadline):
+    def __init__(self, path, deadline, qemu):
         while True:
             try:
                 self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -623,6 +646,10 @@ class Qmp:
                 break
             except OSError:
                 self.sock.close()
+                # QEMU that ended (a bad option, no KVM) is said at once,
+                # not after the whole timeout (code review, 3).
+                if qemu.poll() is not None:
+                    raise Fail(f"QEMU ended (status {qemu.returncode}) before it was ready")
                 if time.monotonic() > deadline:
                     raise Fail("QEMU's QMP socket never opened")
                 time.sleep(0.2)
@@ -688,37 +715,47 @@ def cmd_run(args):
     project = Project(args.project)
     cpu = "x86_64"  # The SDK's image is x86_64's (an AArch64 one later).
     build(project, cpu)
-    stage(project, cpu)
-    package, public = sign(project, cpu, args.key)
+    staged = stage(project, cpu, built=True)
+    package, public = sign(project, cpu, args.key, staged=staged)
     run_dir = project.target / "run"
     if run_dir.exists():
         shutil.rmtree(run_dir)
     run_dir.mkdir(parents=True)
     disk = prepare_disk(project, package, public, run_dir)
     qemu_bin = find_tool(["qemu-system-x86_64"], "QEMU", "sudo apt install qemu-system-x86")
-    log, qmp_path = run_dir / "serial.log", run_dir / "qmp.sock"
+    log, qemu_log = run_dir / "serial.log", run_dir / "qemu.log"
+    # QEMU's options are comma-separated: a path with a comma would end an
+    # option early, or add one (code review, 3).
+    for path in (SDK, run_dir):
+        if "," in str(path):
+            raise Fail(f"{path}: QEMU cannot take a path with a comma - move it")
+    # A Unix socket's path is at most 107 bytes: the socket is in a short
+    # directory of its own, not in a deep project.
+    socket_dir = Path(tempfile.mkdtemp(prefix="taaj-sdk-"))
+    qmp_path = socket_dir / "qmp.sock"
     accel = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
     command = [qemu_bin, "-accel", accel, "-m", "1G", "-smp", "2", "-no-reboot",
                "-cdrom", str(SDK / "image" / "taaj.iso"), "-boot", "d",
                "-drive", f"file={disk},format=raw,if=none,id=disk0", "-device", "virtio-blk-pci,drive=disk0",
                # The boot tests' screen: QEMU's VGA told it is 1024x768.
                "-vga", "std", "-global", "VGA.xres=1024", "-global", "VGA.yres=768",
-               "-serial", f"file:{log}", "-qmp", f"unix:{qmp_path},server,nowait"]
+               "-serial", f"file:{log}", "-qmp", f"unix:{qmp_path},server=on,wait=off"]
     command += ["-nic", "user,model=virtio-net-pci"] if args.net else ["-nic", "none"]
     if args.headless:
         command += ["-display", "none"]
     say(f"booting TheTaaJ ({accel}); the log is {log}")
-    qemu = subprocess.Popen(command, stdin=subprocess.DEVNULL)
+    with open(qemu_log, "wb") as errors:
+        qemu = subprocess.Popen(command, stdin=subprocess.DEVNULL, stderr=errors)
     deadline = time.monotonic() + args.timeout
     try:
-        qmp = Qmp(qmp_path, deadline)
+        qmp = Qmp(qmp_path, deadline, qemu)
         # Type only when all of these are so: the keyboard's driver is
         # ready (it flushes the controller as it starts, as qemu-boot.sh
         # knows), the packages service has put the app's package in use
         # (until then /system/bin/NAME is not there), and the terminal's
         # window is open. A package not used stops it at once, with why.
         name, pair = re.escape(project.name), re.escape(f"{project.name} {project.version}")
-        ready = [r"\[kbd\] PS/2 keyboard ready", rf"\[packages\] in use at /system: .*\b{pair}\b", r'"terminal" opened']
+        ready = [r"\[kbd\] PS/2 keyboard ready", rf"\[packages\] in use at /system: (?:.*[\s,])?{pair}(?:[\s,]|$)", r'"terminal" opened']
         not_used = rf"\[packages\] {pair}: not used: .*"
         if not wait_for(log, ready, deadline, qemu, refuse=not_used):
             text = log.read_text(errors="replace") if log.exists() else ""
@@ -737,10 +774,13 @@ def cmd_run(args):
             print(f"  {line}")
         if args.headless:
             screen = run_dir / "screen.ppm"
-            time.sleep(1)
-            qmp.call("screendump", filename=str(screen))
-            qmp.call("quit")
-            qemu.wait(timeout=30)
+            # A QEMU that ended has no screen to take: the reason below is
+            # the one given, not QMP's (code review, 9).
+            if qemu.poll() is None:
+                time.sleep(1)
+                qmp.call("screendump", filename=str(screen))
+                qmp.call("quit")
+                qemu.wait(timeout=30)
             if not ok:
                 missing = [what for what, pattern in (("the shell starting it signed by its package", started),
                                                       (f"a [{project.name}] line from the app", own)) if not re.search(pattern, text, re.M)]
@@ -751,10 +791,14 @@ def cmd_run(args):
                 say(f"the app was not seen starting yet - watch {log}")
             say("close QEMU's window to end")
             qemu.wait()
+    except Fail as failure:
+        errors = qemu_log.read_text(errors="replace").strip() if qemu_log.exists() else ""
+        raise Fail(f"{failure}" + (f"\nQEMU said ({qemu_log}):\n{errors[-2000:]}" if errors else "")) from None
     finally:
         if qemu.poll() is None:
             qemu.kill()
             qemu.wait()
+        shutil.rmtree(socket_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- flags, doctor

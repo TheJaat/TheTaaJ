@@ -40,11 +40,24 @@ fail() {
 }
 
 case "$(realpath -m "$SCRATCH")/" in
-    "$HIDE"/*) fail "SCRATCH ($SCRATCH) is under $HIDE, which the test hides: put it elsewhere (/var/tmp)" ;;
+    "$HIDE"/*|"$ROOT"/*) fail "SCRATCH ($SCRATCH) is under $HIDE or the tree, which the test hides: put it elsewhere (/var/tmp)" ;;
+    /|"$HOME"/|/var/tmp/|/tmp/) fail "SCRATCH ($SCRATCH) would delete too much: name a directory of its own" ;;
+esac
+# The tree must be under HIDE, or "the tree cannot be read" would not be
+# so (code review, 7).
+case "$ROOT/" in
+    "$HIDE"/*) ;;
+    *) fail "the tree ($ROOT) is not under $HIDE, which the test hides" ;;
 esac
 command -v unshare > /dev/null || fail "no unshare (util-linux)"
+# Only a directory this test made is emptied: a marker says so (code
+# review, 6 - SCRATCH=$HOME would otherwise be wiped).
+if [ -e "$SCRATCH" ] && [ -n "$(ls -A "$SCRATCH" 2> /dev/null)" ] && [ ! -e "$SCRATCH/.taaj-sdk-test" ]; then
+    fail "SCRATCH ($SCRATCH) is not empty and not this test's: name another"
+fi
 rm -rf "$SCRATCH"
 mkdir -p "$SCRATCH"
+: > "$SCRATCH/.taaj-sdk-test"
 SCRATCH=$(realpath "$SCRATCH")
 
 # 1. Unpacked, checked.
@@ -72,6 +85,9 @@ sdk="$SDK/bin/taaj-sdk"
 "$sdk" version
 # Refused: a name the shell takes first; a grant no package may have.
 if "$sdk" new ls 2> refused.log; then echo "sdk-test: new ls was not refused" >&2; exit 1; fi
+grep -q "TheTaaJ has a command or program of that name" refused.log || { cat refused.log; exit 1; }
+# ... and a file in the image's / (the shell looks there before /system/bin).
+if "$sdk" new welcome 2> refused.log; then echo "sdk-test: new welcome was not refused" >&2; exit 1; fi
 grep -q "TheTaaJ has a command or program of that name" refused.log || { cat refused.log; exit 1; }
 "$sdk" new rapp
 "$sdk" new capp --c

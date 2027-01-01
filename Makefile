@@ -1955,7 +1955,8 @@ endif
 	@python3 -I sdk/make-sdk.py --root $(CURDIR) --out $(SDK_DIR) --iso $(ISO64_IMG) --disk $(SDK_DISK) \
 	    --pkgtool $(SDK_TOOLS_TARGET)/release/pkgtool --tfstool $(SDK_TOOLS_TARGET)/release/tfstool --programs $(SDK_DIR)/programs.txt \
 	    --commit $$(git rev-parse --short=12 HEAD)$$(git diff --quiet --ignore-submodules=dirty HEAD || echo -dirty) \
-	    --epoch $$(git log -1 --format=%ct) --os-version $(PACKAGE_VERSION)
+	    --epoch $$(git log -1 --format=%ct) --os-version $(PACKAGE_VERSION) \
+	    --signing-seed $(SIGNING_KEY).seed --c-x86_64 $(C_BIN) --c-aarch64 $(C_A64_BIN) --crypto-c $(CRYPTO_C_DIR)
 
 sdk-test: sdk
 	@sdk/sdk-test.sh $(SDK_TARBALL) $(SDK_TEST_SCRATCH) $(SDK_DIR)/test-screens
