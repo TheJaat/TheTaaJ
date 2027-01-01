@@ -92,6 +92,13 @@ The password crosses one channel, from the shell to fs, both built into the kern
 ## Making an encrypted system disk
 
 - **The installer** (K12, `install --erase-target`) asks for the first user's name and password, makes the target encrypted with `FEATURE_USER_SLOTS`, writes that user's slot, and writes `/etc/users` with them as the administrator. The first boot then asks for a log-in.
+- **k109-3, as built (installer-gui-1, 2027-01-01; its journal has the whole design and its review).** What the line above left open:
+  - **Where the password is asked:** in the installer's window (`installer`), the first user's step, twice; plain ASCII only, 8 characters at least, not containing the name - the first start's log-in types it in the US layout, and a password that cannot be typed there locks the owner out of an encrypted disk.
+  - **Two Argon2id runs, two salts:** the slot's (NEW_COSTS, `Sealed::create_with_users`) and the user list's hash (`users::NEW_PARAMS`), as `useradd` makes a slot and a list line. Both run before anything is written: no memory for either, and the disk is untouched.
+  - **The keys:** the master key and the volume id from the kernel's random bytes (a zero id refused); the master key, the derived key and the password wiped once the volume is made.
+  - **The command line** (`install`) writes only with `--plain`: it asks for no password, so it makes no encrypted disk, and it never makes a plain one that was not asked for. Encrypted installs are the window's.
+  - **Plain in the window** only after two presses ("Do not encrypt", then "I understand: a plain disk"), with a warning, and "NOT encrypted" in the summary.
+  - **No recovery key:** a lost password loses the disk, said before the choice. A recovery slot (as `mkvol --recovery`'s) is a later step.
 - **`tfstool mkfs --encrypt=users`**, on the host, for test disks: the first slot's name and password from the command line.
 - **An existing plain system disk stays plain (user).** Encrypting it in place is K184's "not in the first slice": every block written again. Default: only new installs are encrypted, and `useradd` on a plain disk says so once.
 
@@ -116,7 +123,7 @@ The password crosses one channel, from the shell to fs, both built into the kern
 
 1. **`k109-1`** (taajfs, tfstool; built 2026-12-15, journal NNN-k109-1 - an encrypted volume is not grown, so "grown" below is shrink only): the slot block, `FEATURE_USER_SLOTS`, `tfstool mkfs --encrypt=users`. Host tests: the format; the bounds on costs; the binding (an older copy put back is refused); one Argon2id run per unlock, whatever the name; a full, a grown and a shrunk volume keeping both places whole; fsck and `tfstool check` knowing them.
 2. **`k109-2`** (fs, shell, init): locked start, `files.unlock` and `files.slots`, the log-in unlocking, the slot deciding a log-in, `SLOT_ADD`/`SLOT_REMOVE` from `useradd`, `passwd` and `userdel`, the services that wait started after the unlock; `crypt-root64-test`.
-3. **`k109-3`** (installer): encrypted installs; the AArch64 test.
+3. **`k109-3`** (installer): encrypted installs; the AArch64 test. Built as `installer-gui-1` (2027-01-01) for x86-64; the AArch64 test not yet.
 4. With users-4: keyd's ring unlocked by the same password.
 
 ## Alternatives not taken

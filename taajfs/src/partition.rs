@@ -193,19 +193,99 @@ fn partitions_of(disk_sectors: u64, mbr_types: &[u8], gpt_types: &[[u8; 16]], re
     if !found.is_empty() {
         return found;
     }
-    // A GPT disk says so in its MBR: an entry of type 0xEE.
-    let protective = sector0[510] == 0x55 && sector0[511] == 0xAA && (0..4).any(|n| sector0[446 + 16 * n + 4] == PROTECTIVE_TYPE);
-    if !protective || disk_sectors < 3 {
+    if !protective(&sector0) || disk_sectors < 3 {
         return Vec::new();
     }
     // The primary table, or - if it is damaged - the copy at the end.
-    gpt_at(1, disk_sectors, read, gpt_types).or_else(|| gpt_at(disk_sectors - 1, disk_sectors, read, gpt_types)).unwrap_or_default()
+    let wanted = |kind: &[u8; 16]| gpt_types.contains(kind);
+    let entries = gpt_entries(1, disk_sectors, read, &wanted, PARTITIONS_MAX).or_else(|| gpt_entries(disk_sectors - 1, disk_sectors, read, &wanted, PARTITIONS_MAX)).unwrap_or_default();
+    entries.iter().map(|entry| (entry.first, entry.count)).collect()
+}
+
+/// Whether sector 0 is a GPT disk's protective MBR: a boot record with an
+/// entry of type 0xEE.
+fn protective(sector0: &[u8; SECTOR]) -> bool {
+    sector0[510] == 0x55 && sector0[511] == 0xAA && (0..4).any(|n| sector0[446 + 16 * n + 4] == PROTECTIVE_TYPE)
+}
+
+/// A GPT entry in use: its type, where it lies, and its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GptEntry {
+    pub kind: [u8; 16],
+    pub first: u64,
+    pub count: u64,
+    /// Its name, UTF-16 read up to the first NUL (a character that is not
+    /// one taken as U+FFFD).
+    pub name: alloc::string::String,
+}
+
+/// An MBR entry in use: its type and where it lies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MbrEntry {
+    pub kind: u8,
+    pub first: u64,
+    pub count: u64,
+}
+
+/// What table a disk has, with every entry (the installer's survey, K12):
+/// a GPT - the primary, or its copy if the primary is damaged - an MBR, or
+/// none. Only entries that lie on the disk, where the table lets
+/// partitions be (a GPT's usable sectors), are kept; at most
+/// GPT_ENTRIES_LISTED of a GPT.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Table {
+    Gpt { entries: Vec<GptEntry>, primary: bool },
+    Mbr(Vec<MbrEntry>),
+    /// No table: a blank disk, or one volume from sector 0.
+    None,
+}
+
+/// The most entries of a GPT `table` keeps: the entries every tool makes.
+pub const GPT_ENTRIES_LISTED: usize = GPT_ENTRIES as usize;
+
+/// The table of a disk of `disk_sectors` sectors: see `Table`. A GPT's
+/// protective MBR whose tables are both damaged is `Gpt` with no entries,
+/// `primary` false. An MBR with no entry in use, or the boot sector of a
+/// volume that fills the disk (a FAT stick's: its bytes where entries
+/// would be are code), is `None` when no entry both has a type and fits.
+pub fn table(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Table {
+    let mut sector0 = [0u8; SECTOR];
+    if !read(0, &mut sector0) {
+        return Table::None;
+    }
+    if protective(&sector0) && disk_sectors >= 3 {
+        let any = |kind: &[u8; 16]| *kind != [0; 16];
+        if let Some(entries) = gpt_entries(1, disk_sectors, read, &any, GPT_ENTRIES_LISTED) {
+            return Table::Gpt { entries, primary: true };
+        }
+        let entries = gpt_entries(disk_sectors - 1, disk_sectors, read, &any, GPT_ENTRIES_LISTED).unwrap_or_default();
+        return Table::Gpt { entries, primary: false };
+    }
+    if sector0[510] != 0x55 || sector0[511] != 0xAA {
+        return Table::None;
+    }
+    let entries: Vec<MbrEntry> = (0..4)
+        .filter_map(|n| {
+            let entry = &sector0[446 + 16 * n..446 + 16 * (n + 1)];
+            let first = u64::from(u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]));
+            let count = u64::from(u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]));
+            let boot = entry[0] == 0 || entry[0] == 0x80;
+            let fits = first > 0 && count > 0 && first.checked_add(count).is_some_and(|end| end <= disk_sectors);
+            (entry[4] != 0 && boot && fits).then_some(MbrEntry { kind: entry[4], first, count })
+        })
+        .collect();
+    if entries.is_empty() {
+        Table::None
+    } else {
+        Table::Mbr(entries)
+    }
 }
 
 /// The GPT whose header is in sector `lba`: None if it is not a whole,
-/// consistent table; Some(the partitions it lists of one of `types`,
-/// PARTITIONS_MAX at most).
-fn gpt_at(lba: u64, disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool, types: &[[u8; 16]]) -> Option<Vec<(u64, u64)>> {
+/// consistent table; Some(its entries of the types `wanted` takes that
+/// lie where partitions may, the first `most` of them), in the table's
+/// order.
+fn gpt_entries(lba: u64, disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool, wanted: &dyn Fn(&[u8; 16]) -> bool, most: usize) -> Option<Vec<GptEntry>> {
     let mut header = [0u8; SECTOR];
     if !read(lba, &mut header) || &header[..8] != b"EFI PART" {
         return None;
@@ -240,7 +320,7 @@ fn gpt_at(lba: u64, disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTO
         return None;
     }
     // The entries, a sector at a time: their CRC over exactly `bytes`,
-    // and those of the types asked for that lie where partitions may.
+    // and those wanted that lie where partitions may.
     let mut crc = 0xFFFF_FFFF;
     let mut found = Vec::new();
     let mut entry = [0u8; 512];
@@ -259,10 +339,11 @@ fn gpt_at(lba: u64, disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTO
             }
             filled += 1;
             if filled as u64 == entry_size {
-                if found.len() < PARTITIONS_MAX && types.iter().any(|t| entry[..16] == t[..]) {
+                let kind: [u8; 16] = entry[..16].try_into().expect("16 bytes");
+                if found.len() < most && wanted(&kind) {
                     let (first, last) = (u64_at(&entry, 32), u64_at(&entry, 40));
                     if first >= first_usable && first <= last && last <= last_usable {
-                        found.push((first, last - first + 1));
+                        found.push(GptEntry { kind, first, count: last - first + 1, name: utf16_name(&entry[56..128]) });
                     }
                 }
                 filled = 0;
@@ -270,6 +351,12 @@ fn gpt_at(lba: u64, disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTO
         }
     }
     (!crc == entries_crc).then_some(found)
+}
+
+/// A GPT entry's name: UTF-16LE to the first NUL.
+fn utf16_name(bytes: &[u8]) -> alloc::string::String {
+    let units = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).take_while(|&unit| unit != 0);
+    char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
 }
 
 /// The sectors that make a disk of `disk_sectors` sectors a GPT disk with
@@ -565,6 +652,81 @@ mod tests {
         let g = LINUX_GUID;
         let text = alloc::format!("{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}", g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6]);
         assert_eq!(text, "0FC63DAF-8483-4772");
+    }
+
+    fn table_of(disk: &[[u8; SECTOR]]) -> Table {
+        table(disk.len() as u64, &mut |lba, out| match disk.get(lba as usize) {
+            Some(sector) => {
+                *out = *sector;
+                true
+            }
+            None => false,
+        })
+    }
+
+    #[test]
+    fn a_disk_s_whole_table_is_read_for_the_installer() {
+        // A GPT: every entry, any type, with its name.
+        let reserved = [0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE];
+        let mut disk = gpt_of(&[(ESP_GUID, 2048, 1000), (reserved, 3048, 100), (BASIC_DATA_GUID, 3148, 1500)]);
+        let Table::Gpt { entries, primary: true } = table_of(&disk) else { panic!("{:?}", table_of(&disk)) };
+        assert_eq!(entries.iter().map(|e| (e.kind, e.first, e.count)).collect::<Vec<_>>(), [(ESP_GUID, 2048, 1000), (reserved, 3048, 100), (BASIC_DATA_GUID, 3148, 1500)]);
+        assert!(entries.iter().all(|e| e.name == "a"));
+        // The primary damaged: the copy, said so.
+        disk[1][40] ^= 1;
+        let Table::Gpt { entries, primary: false } = table_of(&disk) else { panic!() };
+        assert_eq!(entries.len(), 3);
+        // Both damaged: a GPT disk with nothing readable.
+        let last = disk.len() - 1;
+        disk[last][40] ^= 1;
+        assert_eq!(table_of(&disk), Table::Gpt { entries: Vec::new(), primary: false });
+        // An MBR's entries in use; an empty one, one past the disk's end
+        // and one whose boot flag is neither 0 nor 0x80 left out.
+        let mut disk = vec![[0u8; SECTOR]; 8192];
+        disk[0] = mbr(&[(EXFAT_TYPE, 100, 200), (0, 300, 10), (LINUX_TYPE, 8000, 500), (0x0C, 400, 100)]);
+        disk[0][446 + 48] = 0x13;
+        assert_eq!(table_of(&disk), Table::Mbr(vec![MbrEntry { kind: EXFAT_TYPE, first: 100, count: 200 }]));
+        // A blank disk; a boot record with no entry in use.
+        let mut disk = vec![[0u8; SECTOR]; 8192];
+        assert_eq!(table_of(&disk), Table::None);
+        disk[0] = mbr(&[]);
+        assert_eq!(table_of(&disk), Table::None);
+        // A disk that cannot be read.
+        assert_eq!(table(8192, &mut |_, _| false), Table::None);
+    }
+
+    #[test]
+    fn any_sectors_give_a_table_never_a_panic() {
+        // Fuzzed: random bytes in the first sectors and the last, a GPT's
+        // header kept plausible half the time.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..2000 {
+            let mut disk = gpt_of(&[(ESP_GUID, 2048, 1000), (BASIC_DATA_GUID, 3148, 1500)]);
+            let changes = 1 + next() % 8;
+            for _ in 0..changes {
+                let lba = match next() % 4 { 0 => 0, 1 => 1, 2 => 2 + next() as usize % 32, _ => disk.len() - 1 - next() as usize % 33 };
+                let at = next() as usize % SECTOR;
+                disk[lba][at] = next() as u8;
+            }
+            if round % 2 == 0 {
+                disk[0][510] = 0x55;
+                disk[0][511] = 0xAA;
+            }
+            let length = disk.len() as u64;
+            let found = table_of(&disk);
+            if let Table::Gpt { entries, .. } = &found {
+                assert!(entries.iter().all(|e| e.count > 0 && e.first + e.count <= length));
+            }
+            if let Table::Mbr(entries) = &found {
+                assert!(entries.iter().all(|e| e.count > 0 && e.first + e.count <= length));
+            }
+        }
     }
 
     #[test]

@@ -3824,6 +3824,7 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a $(IPADIC_WORDS)
 	cd pkg && cargo test --features audited
 	cd keyring && cargo test --features audited
 	cd users && cargo test
+	cd install && cargo test
 	cd tools/pkgtool && cargo test
 	cd tools/mkiso && cargo test
 	cd syslog && cargo test
