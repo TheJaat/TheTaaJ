@@ -74,8 +74,11 @@ const SECOND: u64 = 1000;
 const MINUTE: u64 = 60 * SECOND;
 const TCP_OPENING: u64 = 30 * SECOND;
 const TCP_ESTABLISHED: u64 = 5 * 24 * 60 * MINUTE;
-const TCP_FIN_WAIT: u64 = 2 * MINUTE;
-const TCP_CLOSE_WAIT: u64 = MINUTE;
+// (Half closed, a side may go on sending for hours: as long as
+// established. The flow ends with the stack's connection anyway -
+// `ended` - review S2.)
+const TCP_FIN_WAIT: u64 = TCP_ESTABLISHED;
+const TCP_CLOSE_WAIT: u64 = TCP_ESTABLISHED;
 const TCP_LAST_ACK: u64 = 30 * SECOND;
 const TCP_TIME_WAIT: u64 = 2 * MINUTE;
 const TCP_CLOSE: u64 = 10 * SECOND;
@@ -1454,7 +1457,24 @@ impl Firewall {
         }
     }
 
-    /// Every flow let go (rules changed to ... nothing needs it; tests).
+    /// The stack let its TCP connection between these ends go (review
+    /// S2): its flow, if any, is closed - 10 s for the last segments
+    /// on the way, then gone. So a flow never outlives its connection by
+    /// the days an established one may wait.
+    pub fn ended(&self, local: Ip, local_port: u16, remote: Ip, remote_port: u16, now: u64) {
+        let exact = key(TCP, local, local_port, remote, remote_port, false);
+        let hash = self.hash(&exact);
+        let mut stripe = self.stripes[stripe_of(hash)].lock();
+        if let Some(at) = stripe.find(bucket_of(hash), &exact) {
+            let flow = &mut stripe.flows[usize::from(at)];
+            if matches!(flow.state, State::Tcp(state) if state != TcpState::Close) {
+                flow.state = State::Tcp(TcpState::Close);
+                flow.expires = flow.expires.min(now + TCP_CLOSE);
+            }
+        }
+    }
+
+    /// Every flow let go (tests).
     pub fn forget(&self) {
         for stripe in &self.stripes {
             *stripe.lock() = Stripe::new();

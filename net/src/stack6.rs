@@ -72,7 +72,7 @@ pub struct Address6 {
 #[derive(Default, Clone)]
 pub(super) struct Six {
     enabled: bool,
-    addresses: Vec<Address6>,
+    pub(super) addresses: Vec<Address6>,
     /// The router, and until when it is one.
     router: Option<(Ipv6, u64)>,
     /// Networks on the wire: a prefix, its length, and until when.
@@ -270,9 +270,9 @@ impl Stack {
         if header.next == ipv6::NEXT_FRAGMENT {
             return Received::Dropped(Why::Unsupported);
         }
-        // The filter (K56): its rules name IPv4 networks; those for
-        // packets from anywhere hold for IPv6 too.
-        if header.next != ipv6::NEXT_ICMP && self.tables.rules.iter().any(|rule| rule.prefix == 0 && rule.matches(Ipv4::NONE, header.next, payload)) {
+        // From a card, claiming this machine or ::1 (K305 review B1).
+        // The firewall judges each packet where its sum is checked.
+        if self.spoofed(Ip::V6(header.source), Ip::V6(header.destination)) {
             return Received::Dropped(Why::Filtered);
         }
         // The packet as it says it is, for an answer that quotes it.
@@ -290,6 +290,9 @@ impl Stack {
                     Err(Bad::Checksum) => return Received::Dropped(Why::BadChecksum),
                     Err(_) => return Received::Dropped(Why::Malformed),
                 };
+                if let Some(dropped) = self.judge_icmp(crate::firewall::ICMP6, Ip::V6(header.source), Ip::V6(header.destination), payload, to_group, header.hop_limit, now) {
+                    return dropped;
+                }
                 let neighbourly = header.hop_limit == ndp::HOP_LIMIT;
                 match message.kind {
                     icmpv6::NEIGHBOUR_SOLICIT if neighbourly => self.heard_solicit(on, &header, from_mac, &message, now, wire),
@@ -330,6 +333,9 @@ impl Stack {
                 Ok(_) if to_group => Received::Dropped(Why::NotForUs),
                 Ok(segment) => {
                     self.counters.segments_in += 1;
+                    if !self.judge_tcp(Ip::V6(header.source), Ip::V6(header.destination), &segment, now, wire) {
+                        return Received::Dropped(Why::Filtered);
+                    }
                     self.receive_tcp(Ip::V6(header.source), Ip::V6(header.destination), &segment, now, wire);
                     Received::Handled
                 }
@@ -338,6 +344,9 @@ impl Stack {
             },
             ipv6::NEXT_UDP => match udp::parse_checked(header.source, header.destination, payload, checked) {
                 Ok(datagram) => {
+                    if let Some(dropped) = self.judge_udp(Ip::V6(header.source), Ip::V6(header.destination), datagram.source_port, datagram.destination_port, to_group, header.hop_limit, packet, now, wire) {
+                        return dropped;
+                    }
                     self.counters.datagrams_in += 1;
                     Received::Udp { from: Ip::V6(header.source), from_port: datagram.source_port, to_port: datagram.destination_port, payload: datagram.payload, packet }
                 }

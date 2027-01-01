@@ -74,8 +74,8 @@ The states (as Linux's conntrack names them, from the opener's view):
 | SynSent2 | simultaneous open: the other side's own SYN (no ACK) while SynSent | 30 s |
 | SynRecv | the answer's SYN+ACK | 30 s |
 | Established | the opener's ACK of the SYN+ACK (or any ACK in SynRecv from the side that sent the first SYN) | 5 days |
-| FinWait | the first FIN (either side) | 2 min |
-| CloseWait | the other side's ACK of it, no FIN yet | 1 min |
+| FinWait | the first FIN (either side) | 5 days, as Established: a half-closed connection may go on sending for hours; the flow ends with the stack's connection (S2) |
+| CloseWait | the other side's ACK of it, no FIN yet | 5 days, as FinWait |
 | LastAck | the second FIN | 30 s |
 | TimeWait | the last FIN acknowledged | 2 min |
 | Close | a RST in the window | 10 s |

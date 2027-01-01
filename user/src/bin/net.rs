@@ -1218,14 +1218,22 @@ impl Service {
     /// `checked`: the card checked its checksums (K58).
     /// From interface `on`'s card (K57).
     fn frame(&mut self, on: usize, frame: &[u8], checked: bool, card: &Cards, now: u64) {
-        if let Some(count) = self.frames_in.get_mut(on) {
+        self.frame_as(on, on, frame, checked, false, card, now);
+    }
+
+    /// A frame received on interface `on`, counted as card `counted`'s
+    /// (a looped frame as the first's, as before K305); `own`: this
+    /// machine's to itself, never judged by the firewall.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_as(&mut self, counted: usize, on: usize, frame: &[u8], checked: bool, own: bool, card: &Cards, now: u64) {
+        if let Some(count) = self.frames_in.get_mut(counted) {
             *count += 1;
         }
         if self.lose() {
             return;
         }
         let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice), bells: &self.shared.bells, own: usize::MAX };
-        match self.stack.receive_on(on, frame, checked, now * MS_PER_TICK, &mut wire) {
+        match self.stack.receive_as(on, frame, checked, own, now * MS_PER_TICK, &mut wire) {
             // The time server's answer (K156): the clock set, and whoever
             // asked told.
             Received::Udp { from, from_port, to_port: NTP_FROM, payload, .. }
@@ -2946,8 +2954,10 @@ fn main() -> i64 {
             // every second segment. A segment it wrote for itself comes
             // back as checked: its sum was never made (K203).
             service.stack.begin_batch();
-            while let Some((looped, checked)) = service.stack.take_looped_checked() {
-                service.frame(0, &looped, checked, card, now);
+            // (With where each came from, K305: a packet put together
+            // from a card's pieces is judged as that card's.)
+            while let Some(looped) = service.stack.take_looped_from() {
+                service.frame_as(0, looped.on, &looped.frame, looped.checked, looped.own, card, now);
                 any = true;
             }
             service.end_of_batch(card, now);
