@@ -14,7 +14,18 @@
 //!      same port, taken by the same listener without asking again (it
 //!      had asked before), and a line both ways on it - after.
 //!
-//!   5. a request that the service dies serving (net.admin's CRASH,
+//!   5. under load (accept-keep-1): LOADED more listeners each say, at
+//!      once, that they will take ASKS connections - a keep of each
+//!      one's count in the service's hold each time - while LOAD_THREADS
+//!      threads make and take connections through loopback, which keeps
+//!      the hold busier still (two keeps each); the service is asked to
+//!      end meanwhile. Once it is back, every one of those asks is
+//!      answered: ASKS connections to each port, each handed over without
+//!      asking again. A count the old service had raised but its hold had
+//!      not yet been sent (init's queue full) was lost with it, and a
+//!      program waiting in accept waited for ever;
+//!
+//!   6. a request that the service dies serving (net.admin's CRASH,
 //!      K148): after the second time it is refused, and the service
 //!      stays - also for the same question twice with the service asked
 //!      to end in between, which is nobody's death (crash-count-1).
@@ -24,7 +35,11 @@
 #![no_std]
 #![no_main]
 
-use taaj::net::{Ip, Ipv4, Net, NetError, TcpStream};
+extern crate alloc;
+
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use taaj::net::{Ip, Ipv4, Net, NetError, TcpListener, TcpStream};
 use taaj::{println, Error};
 
 taaj::program!(main);
@@ -34,6 +49,13 @@ const LOOPBACK: Ipv4 = Ipv4([127, 0, 0, 1]);
 const WAIT: u64 = 200;
 /// How long the network service may take to come back: twenty.
 const BACK_WAIT: u64 = 2000;
+/// Step 5's listeners, and how many connections each says it will take,
+/// at once: LOADED * ASKS keeps, each listener's channel at most a
+/// queue's worth (abi::CHANNEL_QUEUE_MAX) ahead.
+const LOADED: usize = 16;
+const ASKS: usize = 8;
+/// And its threads making and taking connections meanwhile.
+const LOAD_THREADS: usize = 4;
 
 struct Checks {
     done: u32,
@@ -78,6 +100,108 @@ fn exchange(a: &mut TcpStream, b: &mut TcpStream) -> bool {
 fn gone(stream: &mut TcpStream) -> bool {
     let mut byte = [0u8; 1];
     matches!(stream.read_until(&mut byte, taaj::ticks() + BACK_WAIT), Err(NetError::Unreachable(Error::PeerClosed)))
+}
+
+/// Step 5's loaders: connections made to `listener` and taken from it,
+/// through loopback, until `stop` - each one two keeps of the listener's
+/// count (asked for, handed over), on the service's threads. How many
+/// went both ways, in `made`.
+fn load(net: Net, mut listener: TcpListener, stop: Arc<AtomicBool>, made: Arc<AtomicU32>) {
+    let port = listener.port();
+    while !stop.load(Ordering::Relaxed) {
+        // While the service is away, refused or gone at once: tried
+        // again a little later.
+        let Ok(out) = net.tcp_connect(LOOPBACK, port) else {
+            taaj::sleep(5);
+            continue;
+        };
+        match listener.accept_until(taaj::ticks() + WAIT) {
+            Ok(Some(taken)) => {
+                made.fetch_add(1, Ordering::Relaxed);
+                drop(taken);
+            }
+            _ => taaj::sleep(5),
+        }
+        drop(out);
+    }
+}
+
+/// Step 5: asks made just before the service ends are answered by the
+/// next (accept-keep-1).
+///
+/// Its end is the network service's fourth in this program (step 2's,
+/// this, step 6's two crashes; the third crash is refused, no end): init
+/// gives up on a service at its fifth end in 30 s (net.service keeps the
+/// default `restart 5 in 30`), so one more end in these steps, or an
+/// unexpected one meanwhile, would leave tcp-test with no network.
+fn under_load(net: &Net, checks: &mut Checks) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let made = Arc::new(AtomicU32::new(0));
+    let mut loaders = alloc::vec::Vec::new();
+    for _ in 0..LOAD_THREADS {
+        let (Some(own), Ok(listener)) = (Net::find(), net.tcp_listen(0)) else {
+            checks.check(false, "a loader's listener");
+            continue;
+        };
+        let (stop, made) = (Arc::clone(&stop), Arc::clone(&made));
+        match taaj::thread::spawn(move || load(own, listener, stop, made)) {
+            Ok(thread) => loaders.push(thread),
+            Err(_) => checks.check(false, "a loader's thread"),
+        }
+    }
+    let mut listeners = alloc::vec::Vec::new();
+    for _ in 0..LOADED {
+        match net.tcp_listen(0) {
+            Ok(listener) => listeners.push(listener),
+            Err(_) => checks.check(false, "a listener for the load"),
+        }
+    }
+    // The loaders going first, so the hold is busy before the asks.
+    let deadline = taaj::ticks() + WAIT;
+    while made.load(Ordering::Relaxed) < 20 && taaj::ticks() < deadline {
+        taaj::sleep(1);
+    }
+    // The asks, round by round over the listeners - each a keep - and
+    // the service asked to end right behind them. Raw, on the channels:
+    // `accept_until` asks once more itself if nothing is outstanding.
+    for _ in 0..ASKS {
+        for listener in &listeners {
+            checks.check(taaj::send(listener.channel(), &[abi::net::LISTENER_ACCEPT], &[]).is_ok(), "an ask sent");
+        }
+    }
+    checks.check(net.restart().is_ok(), "the network service asked to end under load");
+    let deadline = taaj::ticks() + BACK_WAIT;
+    while net.info().is_err() && taaj::ticks() < deadline {
+        taaj::sleep(10);
+    }
+    stop.store(true, Ordering::Relaxed);
+    loaders.into_iter().for_each(taaj::thread::JoinHandle::join);
+    println!("[netsurvive] {} connections made and taken by the loaders", made.load(Ordering::Relaxed));
+
+    // Every ask answered: ASKS connections to each port, each handed
+    // over on the listener's channel without asking again. One not
+    // handed over within WAIT is an ask lost: that listener's rest are
+    // not tried.
+    let mut answered = 0;
+    for listener in &listeners {
+        for _ in 0..ASKS {
+            let Ok(out) = net.tcp_connect(LOOPBACK, listener.port()) else { break };
+            let mut message = [0u8; abi::net::DATAGRAM6_HEADER];
+            let mut handles = [0u64; 1];
+            let handed = matches!(taaj::receive_until(listener.channel(), &mut message, &mut handles, taaj::ticks() + WAIT), Ok((_, 1)));
+            if handed {
+                let _ = taaj::close(handles[0]);
+            }
+            drop(out);
+            if !handed {
+                break;
+            }
+            answered += 1;
+        }
+    }
+    let asked = LOADED * ASKS;
+    println!("[netsurvive] {answered} of {asked} connections asked for before the end under load were handed over after it");
+    checks.check(answered == asked, "every connection asked for before the end under load handed over after it");
 }
 
 fn main() -> i64 {
@@ -135,7 +259,10 @@ fn main() -> i64 {
         checks.check(exchange(again, taken_again), "a line both ways on it");
     }
 
-    // 5: a request that kills.
+    // 5: the same under load.
+    under_load(&net, &mut checks);
+
+    // 6: a request that kills.
     for time in ["once", "twice"] {
         checks.check(matches!(net.crash(), Err(NetError::Unreachable(Error::PeerClosed))), "the service died serving a request");
         println!("[netsurvive] the network service died serving a request, {time}");

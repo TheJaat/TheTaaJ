@@ -35,6 +35,13 @@ static OWED: crate::sync::Mutex<Owed<Payload>> = crate::sync::Mutex::new(Owed::n
 /// the list has emptied.
 static REFUSED_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// A keep whose handle could not be copied was said; said again once a
+/// keep has gone through (accept-keep-1: a caller that tries again, as
+/// net does each second, says it once, not once a try). One flag for the
+/// process, not one a name: another name's failure meanwhile is not said
+/// either.
+static COPY_FAILED_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Overwrites `bytes` (a disk's key may be among what is kept).
 fn wipe(bytes: &mut [u8]) {
     for byte in bytes.iter_mut() {
@@ -126,6 +133,46 @@ impl Hold {
         OWED.lock().deadline()
     }
 
+    /// Everything owed sent before this service ends (accept-keep-1):
+    /// waiting for room in init's queue until tick `until`. How many keeps
+    /// and forgets are still owed then - lost with the process, as is
+    /// anything owed when a service crashes or is killed. A keep lost is
+    /// a record left behind its service's state: the network service's
+    /// count of a listener's connections wanted, lower than its program's,
+    /// and a program waiting in accept after the restart waited for ever.
+    /// The lock held throughout: another thread's keep meanwhile waits,
+    /// and is not sent ahead of what is owed. `last`: the process ends
+    /// now, and the owed list stays locked until it has - a keep another
+    /// thread makes after the settle (net's shard threads run on until
+    /// the exit) waits for ever, rather than being owed and lost with the
+    /// process (the review); the calling thread, too, must make no keep,
+    /// forget, take or list after it, or it waits on itself. What is
+    /// still owed is not wiped: the kernel
+    /// frees the process's pages with it.
+    pub fn settle_owed(&self, until: u64, last: bool) -> usize {
+        let mut owed = OWED.lock();
+        let channel = self.channel;
+        let (_, done) = owed.settle(crate::ticks, |name, op| self.send_op(name, op), |moved| {
+            // Nothing moved though the queue was said to have room: a
+            // tick before the next try, not a spin (the review).
+            if !moved {
+                crate::sleep(1);
+            }
+            crate::ticks() < until && crate::wait_writable(channel, Some(until)).unwrap_or(false)
+        });
+        for (sent, payload) in done {
+            let_go(payload, sent);
+        }
+        if owed.is_empty() {
+            REFUSED_SAID.store(false, core::sync::atomic::Ordering::Relaxed);
+        }
+        let left = owed.len();
+        if last {
+            core::mem::forget(owed);
+        }
+        left
+    }
+
     /// `op` under `name`: sent at once if nothing is owed and init has
     /// room, else owed - behind what is owed, in place of anything owed
     /// under the name (the last asked is what keeper must end with). All
@@ -211,9 +258,12 @@ impl Hold {
     /// (small-term-1: the terminal's history rooms).
     pub fn keep_checked(&self, name: &str, data: &[u8], handles: &[Handle]) -> bool {
         let Ok(copies) = Hold::copies(handles) else {
-            crate::println!("[hold] {name} could not be kept: a handle could not be copied");
+            if !COPY_FAILED_SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                crate::println!("[hold] {name} could not be kept: a handle could not be copied (and any more like it not said until a keep goes through)");
+            }
             return false;
         };
+        COPY_FAILED_SAID.store(false, core::sync::atomic::Ordering::Relaxed);
         if self.put(name, Op::Keep((data.to_vec(), copies))) == Put::Refused {
             // Once until the owed list is empty again: a burst refused is
             // one line, not one a keep.
