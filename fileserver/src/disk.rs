@@ -948,7 +948,9 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     fn unsent_bytes(&self) -> u64 {
         let unsent = self.volume.unsent_blocks();
         let (left, generation) = self.early_left;
-        let new = if generation == self.volume.superblock().generation { unsent.saturating_sub(left) } else { unsent };
+        // (Fewer than it left: blocks went without a commit - written to
+        // make room, or let go - so all of them count again.)
+        let new = if generation == self.volume.superblock().generation && unsent >= left { unsent - left } else { unsent };
         new as u64 * taajfs::format::BLOCK_SIZE as u64
     }
 

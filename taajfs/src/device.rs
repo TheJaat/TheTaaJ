@@ -175,7 +175,8 @@ pub trait BlockDevice {
     ///     of it may still land; two early writes of one block, the same;
     ///   - `flush` puts them on the medium with everything else: they are
     ///     writes like any other once answered;
-    ///   - a failed one is never lost: `early_written` says so.
+    ///   - a failed one is never lost: `early_written` says so, and the
+    ///     commit it was for fails.
     ///
     /// A layer between the cache and the disk that passes this on passes
     /// `early_written` on with it - else the cache would take a failed
@@ -186,8 +187,8 @@ pub trait BlockDevice {
 
     /// Every write sent early answered, waited for if need be: Ok if the
     /// device did each one sent since the last time this was asked. An
-    /// error: at least one of them failed, or was not answered - which,
-    /// is not known, so none is to be taken as written.
+    /// error: at least one of them failed, or was not answered in time -
+    /// and may still land - so the cache fails its write-back with it.
     fn early_written(&mut self) -> Result<(), DeviceError> {
         Ok(())
     }
@@ -629,12 +630,14 @@ pub struct EarlyDisk {
     failed: bool,
     /// Blocks sent early, and written the ordinary way, so far.
     pub sent_early: usize,
+    /// The numbers sent early, in order.
+    pub sent_numbers: Vec<u64>,
     pub written: usize,
 }
 
 impl EarlyDisk {
     pub fn new(blocks: Vec<Block>, requests_left: Option<usize>) -> EarlyDisk {
-        EarlyDisk { inner: CachingDisk::new(blocks, requests_left), flying: Vec::new(), fail_early: 0, failed: false, sent_early: 0, written: 0 }
+        EarlyDisk { inner: CachingDisk::new(blocks, requests_left), flying: Vec::new(), fail_early: 0, failed: false, sent_early: 0, sent_numbers: Vec::new(), written: 0 }
     }
 
     /// Every early write answered: in the disk's cache now.
@@ -693,6 +696,7 @@ impl BlockDevice for EarlyDisk {
                     return Err(DeviceError::new("write past the end"));
                 }
                 self.sent_early += 1;
+                self.sent_numbers.push(number);
                 if self.fail_early > 0 {
                     self.fail_early -= 1;
                     self.failed = true;

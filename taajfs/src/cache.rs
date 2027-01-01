@@ -374,6 +374,9 @@ struct Shard {
     /// maybe no longer held: checked when looked at. Emptied when what
     /// is held is written.
     recent: Vec<u64>,
+    /// Whether `recent` is kept: not once the device said it does not
+    /// write early (`Cache::no_early`).
+    looks: bool,
     clock: u64,
     /// Blocks put here to be written, counted (j78-cache-2): a miss
     /// notes it before it lets the shard go to read the device, and keeps
@@ -403,6 +406,7 @@ impl Shard {
             room_said: true,
             early: 0,
             recent: Vec::new(),
+            looks: true,
             clock: 0,
             writes: 0,
         }
@@ -615,7 +619,7 @@ impl Shard {
             if held {
                 self.held.insert(number);
             }
-            if dirty {
+            if dirty && self.looks {
                 self.recent.push(number);
             }
             return Ok(());
@@ -641,7 +645,9 @@ impl Shard {
         self.order.insert(clock, number);
         if dirty {
             self.held.insert(number);
-            self.recent.push(number);
+            if self.looks {
+                self.recent.push(number);
+            }
         }
         Ok(())
     }
@@ -760,6 +766,16 @@ pub struct Cache<D: BlockDevice> {
     /// block is kept: what another reader may do meanwhile.
     #[cfg(test)]
     missed: Option<Between<D>>,
+}
+
+#[cfg(test)]
+impl<D: BlockDevice> Cache<D> {
+    /// The device, for another module's test to look at, no lock taken
+    /// (the tests look between their calls, from one thread).
+    pub(crate) fn peek_device(&self) -> &D {
+        // SAFETY: as the tests' `d`.
+        unsafe { self.device.peek() }
+    }
 }
 
 /// `whole` split in `parts`: the first parts one more, so that together
@@ -965,16 +981,32 @@ impl<D: BlockDevice> Cache<D> {
     ///
     /// Blocks sent early (speed-write-1, `write_held_early`) are first
     /// waited for: if the device did every one (`early_written`), they
-    /// are written already and only the rest go now; if not, they go
-    /// again with the rest - they were held all along, their bytes
-    /// unchanged. Either way, they count as written only once the rest
-    /// are, and then as the rest do (with `durable`, flushed with them).
+    /// are written already and only the rest go now, and they count as
+    /// written only once the rest are, and then as the rest do (with
+    /// `durable`, flushed with them). If not, this fails as a failed
+    /// write does.
     fn write_back_as(&mut self, durable: bool) -> Result<(), DeviceError> {
         let Cache { device, shards, .. } = self;
         // Always asked, even with nothing marked early: a failure the
         // device noted for blocks since dropped or held anew is answered
         // here, not left for a later commit to take as its own.
-        let early_done = device.get_mut().early_written().is_ok();
+        //
+        // A failure fails this write-back, as a failed write of its own
+        // would (second review of speed-write-1): an early write that was
+        // not answered in time may still land later - its old bytes over
+        // the block's newer ones - so writing the block again and going
+        // on could leave a commit that returned Ok with a block of its
+        // tree spoiled after it. Everything held is forgotten (the rules
+        // above), and the commit fails: nothing of it is taken as there.
+        if let Err(error) = device.get_mut().early_written() {
+            for shard in shards.iter_mut() {
+                let shard = shard.get_mut();
+                let numbers: Vec<u64> = shard.held.iter().copied().collect();
+                shard.written(&numbers, false);
+                shard.recent.clear();
+            }
+            return Err(error);
+        }
         let (numbers, written) = {
             let mut held: Vec<(u64, &Block)> = Vec::new();
             let mut numbers: Vec<u64> = Vec::new();
@@ -983,7 +1015,7 @@ impl<D: BlockDevice> Cache<D> {
                 for &number in &shard.held {
                     let entry = &shard.blocks[&number];
                     numbers.push(number);
-                    if !(entry.early && early_done) {
+                    if !entry.early {
                         held.push((number, shard.arena.get(entry.slot)));
                     }
                 }
@@ -1447,6 +1479,11 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
             Ok(true) => sent,
             Ok(false) => {
                 *no_early = true;
+                for shard in shards.iter_mut() {
+                    let shard = shard.get_mut();
+                    shard.looks = false;
+                    shard.recent = Vec::new();
+                }
                 return 0;
             }
             // None marked: each is written at the commit as if never sent

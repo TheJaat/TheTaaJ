@@ -12664,9 +12664,20 @@ mod tests {
         let data = pattern(128 * BLOCK_SIZE, 11);
         let mut v = Volume::mount(Cache::new(EarlyDisk::new(early_base(), None), 512)).unwrap();
         v.put("gone", &gone).unwrap();
+        let blocks_of = |v: &mut Volume<Cache<EarlyDisk>>, path: &str| -> Vec<u64> {
+            let file = v.lookup(path).unwrap();
+            let inode = v.read_inode((file.inode, file.check)).unwrap();
+            v.file_blocks(&inode).unwrap().into_iter().map(|p| p.0).collect()
+        };
+        let gone_blocks = blocks_of(&mut v, "gone");
         v.delete("gone").unwrap();
         let sent = write_big_early(&mut v, &data).unwrap();
         assert!(sent >= 32, "the rest of the file still goes early ({sent})");
+        // The big file was given blocks "gone" had - else this tests
+        // nothing - and none of those went early.
+        let big = blocks_of(&mut v, "big");
+        assert!(big.iter().any(|n| gone_blocks.contains(n)), "the big file reuses none of the freed blocks");
+        assert!(v.device().peek_device().sent_numbers.iter().all(|n| !gone_blocks.contains(n)), "a block the other slot's tree reaches went early");
         // The power goes before the commit, with every early write landed.
         let slot = v.slot;
         let mut disk = v.into_device().into_device();
@@ -12692,21 +12703,24 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_early_write_is_written_again_by_the_commit() {
+    fn a_failed_early_write_fails_the_commit() {
+        // Second review of speed-write-1: a write not answered in time may
+        // still land later, over whatever the commit wrote there - so the
+        // commit fails, as it does when one of its own writes fails, and
+        // nothing of it is taken as on the disk.
         let data = pattern(96 * BLOCK_SIZE, 4);
         let mut device = EarlyDisk::new(early_base(), None);
         device.fail_early = 5;
         let mut v = Volume::mount(Cache::new(device, 256)).unwrap();
         let sent = write_big_early(&mut v, &data).unwrap();
         assert!(sent >= 64);
-        v.commit_held().unwrap();
-        let disk = v.into_device().into_device();
-        // Every block sent early went again: which failed was not known.
-        assert!(disk.written >= sent, "{} written by the commit, {sent} sent early", disk.written);
-        let mut inner = disk.inner;
-        inner.lose_power(|_| false);
+        assert!(v.commit_held().is_err(), "a failed early write fails its commit");
+        assert_eq!(v.device().held(), 0, "what was held is forgotten");
+        let mut inner = v.into_device().into_device().inner;
+        inner.lose_power(|_| true);
         let mut v = Volume::mount(inner).unwrap();
-        assert_eq!(contents(&mut v, "big"), data, "on the medium after the commit's flush");
+        assert!(v.lookup("big").is_err(), "the held changes are not there");
+        assert_eq!(contents(&mut v, "old"), b"before");
     }
 
     #[test]

@@ -620,11 +620,24 @@ impl Region {
         }
     }
 
-    /// One write sent early waited for; a failure noted.
+    /// One write sent early waited for; a failure noted. One not answered
+    /// at all (the driver slow past ANSWER_WAIT, or gone) may still be
+    /// read out of its window later: that window is never filled again -
+    /// a new one takes its place (second review of speed-write-1), so what
+    /// the driver may still write is only the bytes it was sent. (The
+    /// commit that follows fails all the same: `early_written`.)
     fn answered_early(&mut self, early: Early) {
         let _wait = Wait::start(Wait::WRITE);
-        if early.pending.wait().is_err() {
-            self.early_failed = true;
+        match early.pending.wait() {
+            Ok(()) => {}
+            Err(error) => {
+                self.early_failed = true;
+                if matches!(error, DiskError::Unreachable(_)) {
+                    if let Ok(fresh) = Window::new(self.window.sectors()) {
+                        *self.window_mut(early.window) = fresh;
+                    }
+                }
+            }
         }
     }
 
