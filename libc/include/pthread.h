@@ -272,6 +272,9 @@ int pthread_setcanceltype(int type, int *old);
 /* Signal 0: is the thread there? Others go to the process (TheTaaJ's
  * signals are a process's). Declared in signal.h too, as POSIX has it. */
 int pthread_kill(pthread_t thread, int signal);
+/* TheTaaJ: the most threads this process has had at once, the first
+ * among them (webkit-1's jsc thread check). libc has room for 64. */
+unsigned taaj_threads_peak(void);
 
 #ifdef __cplusplus
 }

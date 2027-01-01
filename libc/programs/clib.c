@@ -86,6 +86,7 @@ extern uintptr_t __stack_chk_guard;
 #include <sys/times.h>
 #include <pwd.h>
 #include <libintl.h> /* webkit-1 */
+#include <taaj/futex.h> /* webkit-1 */
 #include <inttypes.h>
 #include <netdb.h>
 #include <sys/poll.h> /* the older name, for GLib */
@@ -983,6 +984,93 @@ static void intmax_arithmetic(void)
     d = imaxdiv(small - 1, seven);
     check(d.quot * 7 + d.rem == INTMAX_MIN && d.rem <= 0 && d.rem > -7, "imaxdiv of INTMAX_MIN");
     check(sizeof(imaxdiv_t) == 2 * sizeof(intmax_t), "imaxdiv_t is two intmax_t");
+}
+
+/* taaj/futex.h and taaj_threads_peak (webkit-1, docs/design/jsc.md
+ * §4-5): libpas's lock on the kernel's private futexes, and the most
+ * threads the process has had at once. */
+static unsigned futex_word;
+static atomic_int futex_waiting;
+
+static void *futex_sleeper(void *unused)
+{
+    (void)unused;
+    atomic_store(&futex_waiting, 1);
+    while (__atomic_load_n(&futex_word, __ATOMIC_SEQ_CST) == 0)
+        taaj_futex_wait(&futex_word, 0, NULL);
+    return NULL;
+}
+
+static void *futex_holder(void *release)
+{
+    while (__atomic_load_n((unsigned *)release, __ATOMIC_SEQ_CST) == 0)
+        taaj_futex_wait(release, 0, NULL);
+    return NULL;
+}
+
+static void futexes_and_thread_peak(void)
+{
+    unsigned word = 5;
+    errno = 0;
+    check(taaj_futex_wait(&word, 4, NULL) == -1 && errno == EAGAIN, "taaj_futex_wait: EAGAIN when the word is not the value");
+    struct timespec ten_ms = {0, 10000000}, start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    errno = 0;
+    int waited = taaj_futex_wait(&word, 5, &ten_ms);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    long long ns = (end.tv_sec - start.tv_sec) * 1000000000LL + (end.tv_nsec - start.tv_nsec);
+    check(waited == -1 && errno == ETIMEDOUT && ns >= 10000000, "taaj_futex_wait: ETIMEDOUT, not before the timeout");
+    struct timespec zero = {0, 0}, negative = {-1, 0}, too_many = {0, 1000000000};
+    errno = 0;
+    check(taaj_futex_wait(&word, 5, &zero) == -1 && errno == ETIMEDOUT, "taaj_futex_wait: a zero timeout ends at once");
+    errno = 0;
+    check(taaj_futex_wait(&word, 5, &negative) == -1 && errno == EINVAL, "taaj_futex_wait: a negative timeout EINVAL");
+    errno = 0;
+    check(taaj_futex_wait(&word, 5, &too_many) == -1 && errno == EINVAL, "taaj_futex_wait: tv_nsec of a second EINVAL");
+    unsigned pair[2] = {0, 0};
+    errno = 0;
+    check(taaj_futex_wait((const unsigned *)((char *)pair + 1), 0, &zero) == -1 && errno == EINVAL,
+          "taaj_futex_wait: a word not 4-byte aligned EINVAL");
+    errno = 0;
+    check(taaj_futex_wait(NULL, 0, &zero) == -1 && errno == EFAULT, "taaj_futex_wait: a null word EFAULT");
+    check(taaj_futex_wake(&word, 1) == 0 && taaj_futex_wake(&word, 0) == 0, "taaj_futex_wake: nobody waiting, 0 woken");
+    errno = 0;
+    check(taaj_futex_wake(&word, -1) == -1 && errno == EINVAL, "taaj_futex_wake: a count below 0 EINVAL");
+    errno = 0;
+    check(taaj_futex_wake(NULL, 1) == -1 && errno == EFAULT, "taaj_futex_wake: a null word EFAULT");
+    /* A sleeper woken: it says it is about to wait, and is given 50 ms
+     * to be asleep; a round where it was not yet is tried again. */
+    int woken_one = 0, joined = 1;
+    for (int round = 0; round < 5 && !woken_one; round++) {
+        __atomic_store_n(&futex_word, 0, __ATOMIC_SEQ_CST);
+        atomic_store(&futex_waiting, 0);
+        pthread_t sleeper;
+        if (pthread_create(&sleeper, NULL, futex_sleeper, NULL) != 0) {
+            joined = 0;
+            break;
+        }
+        while (!atomic_load(&futex_waiting))
+            sched_yield();
+        usleep(50000);
+        __atomic_store_n(&futex_word, 1, __ATOMIC_SEQ_CST);
+        woken_one = taaj_futex_wake(&futex_word, 1) == 1;
+        joined &= pthread_join(sleeper, NULL) == 0;
+    }
+    check(woken_one && joined, "taaj_futex_wake: a sleeping thread woken, 1 told");
+    /* Three threads at once: the peak counts them and the first. */
+    unsigned release = 0;
+    pthread_t held[3];
+    int made = 0;
+    for (; made < 3; made++)
+        if (pthread_create(&held[made], NULL, futex_holder, &release) != 0)
+            break;
+    unsigned peak = taaj_threads_peak();
+    __atomic_store_n(&release, 1, __ATOMIC_SEQ_CST);
+    taaj_futex_wake(&release, 3);
+    for (int i = 0; i < made; i++)
+        pthread_join(held[i], NULL);
+    check(made == 3 && peak >= 4 && peak <= 64, "taaj_threads_peak: at least the 3 threads and the first, at most libc's 64");
+    check(taaj_threads_peak() >= peak, "taaj_threads_peak: never goes down");
 }
 
 static void clocks_and_dates(void)
@@ -9534,6 +9622,7 @@ int main(int argc, char **argv)
         message_catalogs();
         glib_gaps();
         intmax_arithmetic();
+        futexes_and_thread_peak();
         named_sockets();
         if (failures == 0)
             printf("ports: %d checks, all passed\n", checks);
@@ -9561,6 +9650,7 @@ int main(int argc, char **argv)
     message_catalogs();
     glib_gaps();
     intmax_arithmetic();
+    futexes_and_thread_peak();
     cpu_time();
     scheduling();
     timers();

@@ -962,6 +962,24 @@ void __taaj_signal_inherit(uint64_t mask, uint64_t ignored)
  * and which never was the program's (TheJat-WSL's review, mail 302;
  * threads-sched-2). Blocked, such a signal is handed to another thread
  * or kept pending for the process, as for any thread blocking it. */
+/* How many threads the process has now - the slots in use, the first
+ * thread's from the start - and the most it has had at once
+ * (taaj_threads_peak, pthread.h; webkit-1's jsc thread check). */
+static uint32_t threads_now = 1, threads_most = 1;
+
+static void thread_counted(void)
+{
+    uint32_t now = __atomic_fetch_add(&threads_now, 1, __ATOMIC_SEQ_CST) + 1;
+    uint32_t most = load32(&threads_most);
+    while (now > most && !__atomic_compare_exchange_n(&threads_most, &most, now, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        ;
+}
+
+unsigned taaj_threads_peak(void)
+{
+    return load32(&threads_most);
+}
+
 int __taaj_signal_thread_new(sigset_t *hold)
 {
     sigset_t mask = load(&me()->blocked);
@@ -992,6 +1010,7 @@ int __taaj_signal_thread_new(sigset_t *hold)
         forget_infos(i);
         forget_infos(WHERE_DEFERRED(i));
         __atomic_store_n(&slot->used, 1, __ATOMIC_SEQ_CST);
+        thread_counted();
         return i;
     }
     return -1;
@@ -1012,6 +1031,7 @@ void __taaj_signal_thread_free(int slot)
 {
     if (slot >= 0 && slot < SLOTS) {
         __atomic_store_n(&slots[slot].used, 0, __ATOMIC_SEQ_CST);
+        __atomic_fetch_sub(&threads_now, 1, __ATOMIC_SEQ_CST);
         tell_kernel();
     }
 }
@@ -1035,6 +1055,7 @@ void __taaj_signal_thread_end(void)
     forget_infos(slot);
     forget_infos(WHERE_DEFERRED(slot));
     __atomic_store_n(&self->used, 0, __ATOMIC_SEQ_CST);
+    __atomic_fetch_sub(&threads_now, 1, __ATOMIC_SEQ_CST);
     tell_kernel();
 }
 
