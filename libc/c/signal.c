@@ -2715,6 +2715,22 @@ int sigqueue(pid_t process, int signal, const union sigval value)
     return 0;
 }
 
+/* `__taaj_signal_notify(signal, value, code)`: as sigqueue to this
+ * program, with si_code `code` in place of SI_QUEUE - aio.c's
+ * SI_ASYNCIO, for a request's notification. 0 or an errno. */
+int __taaj_signal_notify(int signal, union sigval value, int code)
+{
+    if (signal <= 0 || signal >= NSIG)
+        return EINVAL;
+    struct taaj_info info = {0};
+    info.signal = (uint32_t)signal;
+    info.code = code;
+    info.pid = (uint32_t)getpid();
+    info.uid = (uint32_t)getuid();
+    info.value = (uint64_t)(uintptr_t)value.sival_ptr;
+    return __taaj_signal_queue_self(&info);
+}
+
 int sigemptyset(sigset_t *set)
 {
     *set = 0;

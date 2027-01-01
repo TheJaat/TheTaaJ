@@ -73,9 +73,47 @@ static void wide_conversions(void)
     }
 }
 
+/* %n (libc-conf-1): how many bytes so far, at each length - the same
+ * numbers as the host's, the ones cut off by the size included. */
+static void bytes_so_far(void)
+{
+    for (size_t size = 0; size <= 20; size += 4) {
+        int our_int = -1, their_int = -1;
+        signed char our_char = -1, their_char = -1;
+        short our_short = -1, their_short = -1;
+        long our_long = -1, their_long = -1;
+        long long our_ll = -1, their_ll = -1;
+        size_t our_size = 0, their_size = 0;
+        intmax_t our_max = -1, their_max = -1;
+        ptrdiff_t our_diff = -1, their_diff = -1;
+        char ours[32], theirs[32];
+        int our_count = taaj_snprintf(ours, size, "ab%ncd%hhn%s%hn-%ln%lln%zn%jn%tn!", &our_int, &our_char, "xyz",
+                                      &our_short, &our_long, &our_ll, &our_size, &our_max, &our_diff);
+        int their_count = snprintf(theirs, size, "ab%ncd%hhn%s%hn-%ln%lln%zn%jn%tn!", &their_int, &their_char, "xyz",
+                                   &their_short, &their_long, &their_ll, &their_size, &their_max, &their_diff);
+        checks++;
+        if (our_count != their_count || our_int != their_int || our_char != their_char || our_short != their_short
+            || our_long != their_long || our_ll != their_ll || our_size != their_size || our_max != their_max
+            || our_diff != their_diff || (size > 0 && strcmp(ours, theirs) != 0)) {
+            failures++;
+            printf("%%n, size %zu: ours %d %d %d %d %ld %lld, host %d %d %d %d %ld %lld\n", size, our_count, our_int,
+                   our_char, our_short, our_long, our_ll, their_count, their_int, their_char, their_short, their_long,
+                   their_ll);
+        }
+    }
+    int at = -1;
+    char text[8];
+    checks++;
+    if (taaj_snprintf(text, sizeof text, "%n", &at) != 0 || at != 0 || text[0] != '\0') {
+        failures++;
+        printf("%%n alone: %d\n", at);
+    }
+}
+
 int main(void)
 {
     wide_conversions();
+    bytes_so_far();
     /* Wide strings and characters, ASCII: as the host's. */
     SAME("%ls", L"wide");
     SAME("[%8ls][%-8ls][%.2ls]", L"wide", L"wide", L"wide");

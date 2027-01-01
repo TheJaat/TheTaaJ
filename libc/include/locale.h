@@ -64,12 +64,19 @@ struct lconv *localeconv(void);
 /* Locale objects (POSIX 2008): a locale a program holds and hands to
  * the *_l functions (iswalpha_l and the rest), or makes its thread's
  * own with uselocale, instead of changing the whole program's with
- * setlocale. There is one object: newlocale gives it for every name
- * setlocale takes ("C", "POSIX", "", a UTF-8 one) and fails with ENOENT
- * for any other; the *_l functions ignore it, and use the program's
- * LC_CTYPE. freelocale has nothing to free. libc++ is built on these
+ * setlocale. There is an object for each locale, "C" and the UTF-8 one
+ * (libc-conf-1): newlocale gives one for every name setlocale takes
+ * ("C", "POSIX", "" - the environment's, as setlocale reads it -, a
+ * UTF-8 one) and fails with ENOENT for any other. The two differ only
+ * in how text is read, and that - for the *_l functions and the
+ * multibyte ones alike - is the program's LC_CTYPE, setlocale's: the
+ * object passed is not asked, nor the thread's uselocale (and so
+ * nl_langinfo_l's CODESET is the program's too). Nothing else differs
+ * (the classes and case of a byte, the order of strings, the messages
+ * and names are the same in both), so the *_l functions are exact.
+ * freelocale has nothing to free. libc++ is built on these
  * (ports/llvm/libcxx/include/__locale_dir/support/taaj.h). */
-typedef struct __locale_struct *locale_t;
+#include <bits/locale_t.h>
 
 #define LC_CTYPE_MASK    (1 << LC_CTYPE)
 #define LC_NUMERIC_MASK  (1 << LC_NUMERIC)

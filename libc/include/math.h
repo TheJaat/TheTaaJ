@@ -80,6 +80,8 @@ typedef double double_t;
 #define M_2_SQRTPI 1.12837916709551257390
 #define M_SQRT2    1.41421356237309504880
 #define M_SQRT1_2  0.70710678118654752440
+/* XSI's name for the largest float, float.h's FLT_MAX. */
+#define MAXFLOAT   3.40282346638528859812e+38F
 
 #if defined(__clang__) || defined(__GNUC__)
 #define fpclassify(x) __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, x)

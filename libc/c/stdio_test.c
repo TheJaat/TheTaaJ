@@ -70,6 +70,11 @@ void taaj_clearerr(taaj_FILE *stream);
 int taaj_fileno(taaj_FILE *stream);
 int taaj_remove(const char *path);
 taaj_FILE *taaj_open_memstream(char **pointer, size_t *size);
+taaj_FILE *taaj_fmemopen(void *buffer, size_t size, const char *mode);
+typedef struct { long long offset; } taaj_fpos_t;
+int taaj_fgetpos(taaj_FILE *stream, taaj_fpos_t *place);
+int taaj_fsetpos(taaj_FILE *stream, const taaj_fpos_t *place);
+char *taaj_ctermid(char *s);
 void __taaj_flush_streams(void);
 
 /* The library's own BUFSIZ (libc/include/stdio.h), which the host's
@@ -730,6 +735,83 @@ int main(void)
         CHECK(taaj_fclose(file) == 0 && writes == 0 && size == 31 && strcmp(memory, "nothing written to a descriptor") == 0,
               "fclose: no write, no close, the caller told its string");
         free(memory);
+    }
+
+    /* A stream on a buffer of one size (fmemopen, libc-conf-1): libc-test's
+     * functional/memstream and regression/fgets-eof, step by step -
+     * musl's answers, which POSIX's text gives. */
+    {
+        char buffer[10];
+        memset(buffer, '?', sizeof buffer);
+        taaj_FILE *file = taaj_fmemopen(buffer, 10, "r+");
+        CHECK(file != NULL, "fmemopen r+ on ten bytes");
+        CHECK(taaj_fputs("hello", file) >= 0 && taaj_fputc(0, file) == 0 && taaj_fseek(file, 0, SEEK_SET) == 0,
+              "written: hello and a zero");
+        char word[8] = {0};
+        CHECK(taaj_fread(word, 1, 5, file) == 5 && memcmp(word, "hello", 5) == 0 && taaj_ftell(file) == 5,
+              "read back, at 5");
+        taaj_errno = 0;
+        CHECK(taaj_fseek(file, 6, SEEK_CUR) == -1 && taaj_errno == EINVAL && taaj_ftell(file) == 5,
+              "past the buffer's size: EINVAL, the stream stays");
+        CHECK(taaj_fseek(file, 10, SEEK_SET) == 0 && taaj_fputc('x', file) == 'x' && taaj_fflush(file) == EOF && taaj_ferror(file),
+              "a write at the end of the buffer does not fit: an error");
+        taaj_errno = 0;
+        CHECK(taaj_fileno(file) == -1 && taaj_errno == EBADF, "fileno: EBADF");
+        writes = 0;
+        CHECK(taaj_fclose(file) == 0 && writes == 0 && strcmp(buffer, "hello") == 0, "closed: no write, the buffer holds hello");
+
+        buffer[7] = 'x';
+        file = taaj_fmemopen(buffer, 10, "a+");
+        CHECK(file != NULL && taaj_ftell(file) == 5, "a+: at the first zero");
+        CHECK(taaj_fseek(file, 0, SEEK_SET) == 0 && taaj_fread(word, 1, 8, file) == 5 && taaj_feof(file),
+              "reading stops at the contents' end");
+        CHECK(taaj_fseek(file, 6, SEEK_SET) == 0 && taaj_ftell(file) == 6 && taaj_fgetc(file) == EOF && taaj_ftell(file) == 6,
+              "a move past the contents: nothing to read there");
+        CHECK(taaj_fseek(file, 0, SEEK_SET) == 0 && taaj_fgetc(file) == 'h' && taaj_fseek(file, 0, SEEK_CUR) == 0,
+              "h read, and the stream turned");
+        CHECK(taaj_fprintf(file, "%d", 104) == 3 && taaj_fflush(file) == 0 && taaj_ftell(file) == 8,
+              "a+ writes at the end, wherever the stream was");
+        CHECK(strcmp(buffer, "hello104") == 0, "and a zero after them");
+        taaj_fclose(file);
+
+        char four[] = "test";
+        char line[10];
+        file = taaj_fmemopen(four, sizeof four, "r");
+        CHECK(taaj_fgets(line, sizeof line, file) == line && strcmp(line, "test") == 0, "r: the whole buffer, its zero too");
+        CHECK(taaj_fgets(line, sizeof line, file) == NULL && line[0] == 't', "at the end: NULL, the line left alone");
+        taaj_fclose(file);
+
+        memset(buffer, 'z', sizeof buffer);
+        file = taaj_fmemopen(buffer, 10, "w");
+        CHECK(file != NULL && buffer[0] == 0, "w: empty, a zero at the start");
+        CHECK(taaj_fputs("abc", file) >= 0 && taaj_fflush(file) == 0 && memcmp(buffer, "abc", 4) == 0,
+              "written, a zero after them");
+        taaj_fclose(file);
+
+        file = taaj_fmemopen(NULL, 4, "w+");
+        CHECK(file != NULL && taaj_fputs("wxyz", file) >= 0 && taaj_fseek(file, 1, SEEK_SET) == 0
+              && taaj_fgetc(file) == 'x', "a buffer of its own (NULL): written and read");
+        taaj_fpos_t place;
+        CHECK(taaj_fgetpos(file, &place) == 0 && taaj_fgetc(file) == 'y' && taaj_fsetpos(file, &place) == 0
+              && taaj_fgetc(file) == 'y', "fgetpos and fsetpos: back to where it was");
+        taaj_fclose(file);
+
+        /* ungetc at the start pushes back before nothing: the place
+         * stays 0 (the review's bug: it wrapped below 0, and the next
+         * write went one byte before the buffer). */
+        memset(buffer, 0, sizeof buffer);
+        file = taaj_fmemopen(buffer, 10, "r+");
+        CHECK(taaj_ungetc('x', file) == 'x' && taaj_ftell(file) == 0 && taaj_fputc('y', file) == 'y'
+              && taaj_fflush(file) == 0 && buffer[0] == 'y', "ungetc at 0, then a write: at 0, inside the buffer");
+        taaj_fclose(file);
+
+        taaj_errno = 0;
+        CHECK(taaj_fmemopen(buffer, 0, "r") == NULL && taaj_errno == EINVAL, "a size of 0: EINVAL");
+        taaj_errno = 0;
+        CHECK(taaj_fmemopen(buffer, 10, "q") == NULL && taaj_errno == EINVAL, "a mode not known: EINVAL");
+        char name[9];
+        CHECK(taaj_ctermid(name) == name && strcmp(name, "/dev/tty") == 0 && strcmp(taaj_ctermid(NULL), "/dev/tty") == 0,
+              "ctermid: /dev/tty");
     }
 
     /* Changing direction without an fseek: more than C promises, and

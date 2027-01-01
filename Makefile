@@ -376,9 +376,12 @@ CPRIMES_LIMIT_X86 = $(if $(filter kvm,$(TAAJ_ACCEL)),$(CPRIMES_LIMIT_KVM),$(CPRI
 spell-keys = $(shell echo $(1) | sed 's/./& /g')
 LIBC_A       = $(C_BIN)/libc.a
 LIBC_C       = format stdio fcntl ctype stdlib inet float setjmp time abort fp128 math scan locale atexit signal mmap users unix fenv dlfcn \
-               temp wide threads syslog ioctl termios complex_ops $(addprefix libm/,$(LIBM)) $(addprefix musl/,$(LIBC_MUSL))
+               temp wide threads syslog ioctl termios complex_ops \
+               posix locale_l catalog monetary utmpx aio getdate \
+               $(addprefix libm/,$(LIBM)) $(addprefix musl/,$(LIBC_MUSL))
 # libc/c/musl: musl's string, random-number, strptime and search.h
-# functions (J86); its UPSTREAM says which and why.
+# functions (J86), and crypt (libc-conf-1); its UPSTREAM says which and
+# why.
 LIBC_MUSL    = memmem strtok strtok_r strverscmp random drand48 lrand48 mrand48 __rand48_step __seed48 seed48 srand48 \
                lcong48 strptime hsearch insque lsearch tsearch tdelete tdestroy tfind twalk \
                btowc c16rtomb c32rtomb internal mblen mbrlen mbrtoc16 mbrtoc32 mbrtowc mbsinit mbsnrtowcs mbsrtowcs \
@@ -388,7 +391,8 @@ LIBC_MUSL    = memmem strtok strtok_r strverscmp random drand48 lrand48 mrand48 
                wcscasecmp wcscasecmp_l wcscat wcschr wcscmp wcscpy wcscspn wcsdup wcslen wcsncasecmp wcsncasecmp_l \
                wcsncat wcsncmp wcsncpy wcsnlen wcspbrk wcsrchr wcsspn wcsstr wcstok wcswcs wmemchr wmemcmp wmemcpy \
                wmemmove wmemset \
-               regcomp regexec regerror tre-mem iconv iconv_close nftw ftw utf8_mbrtowc utf8_wcrtomb
+               regcomp regexec regerror tre-mem iconv iconv_close nftw ftw utf8_mbrtowc utf8_wcrtomb \
+               crypt crypt_r crypt_blowfish crypt_des crypt_md5 crypt_sha256 crypt_sha512 encrypt
 LIBC_C_X86   = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_X86))
 # The options each file of libc/c is compiled with, after TAAJ_CFLAGS
 # (or the other CPUs'): LIBC_PART_FLAGS for all (the reasons are below,

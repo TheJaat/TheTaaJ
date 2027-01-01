@@ -129,6 +129,25 @@ typedef uint64_t uintmax_t;
 #define SIZE_MAX UINT64_MAX
 #endif
 
+/* The limits of three other integer types (C99 7.18.3): sig_atomic_t
+ * (signal.h's, an int), wchar_t (the compiler's: a signed int on the
+ * PC, an unsigned one on AArch64 - wchar.h has them too) and wint_t
+ * (wchar.h's, an unsigned int). */
+#define SIG_ATOMIC_MIN INT32_MIN
+#define SIG_ATOMIC_MAX INT32_MAX
+/* wchar_t's range, as wchar.h has it - only where the compiler says it
+ * (clang, gcc: __WCHAR_MAX__; tcc does not, and gets neither header's). */
+#if defined(__WCHAR_MAX__) && !defined(WCHAR_MAX)
+#define WCHAR_MAX __WCHAR_MAX__
+#if __WCHAR_MAX__ > 0x7fffffff
+#define WCHAR_MIN 0U
+#else
+#define WCHAR_MIN (-__WCHAR_MAX__ - 1)
+#endif
+#endif
+#define WINT_MIN 0U
+#define WINT_MAX UINT32_MAX
+
 /* Constants of those types: INT64_C(1) << 40. */
 #define INT8_C(c) c
 #define INT16_C(c) c

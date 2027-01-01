@@ -217,6 +217,36 @@ void *bsearch(const void *key, const void *base, size_t count, size_t size,
 /* The program's name: argv[0] without its directories (BSD's). */
 const char *getprogname(void);
 
+/* system's status read as waitpid's is (POSIX has stdlib.h give the
+ * macros): WIFEXITED, WEXITSTATUS and the rest. */
+#include <bits/wait_status.h>
+
+/* XSI's radix-64 numbers: a64l reads up to six digits ('.', '/', 0-9,
+ * A-Z, a-z: 0 to 63, the least significant first) as a 32-bit number;
+ * l64a writes a number's low 32 bits so (static storage; "" for 0).
+ * (libc/c/posix.c) */
+long a64l(const char *text);
+char *l64a(long value);
+
+/* getsubopt(&options, keys, &value): the next suboption of a
+ * comma-separated list ("ro,size=4"): its index in the NULL-ended
+ * `keys`, with *value the text after '=' or NULL; -1 for one not in
+ * `keys` (*value then the whole suboption). The ',' becomes a 0 and
+ * *options moves past it. (libc/c/posix.c) */
+int getsubopt(char **options, char *const *keys, char **value);
+
+/* setkey (XSI): the DES key for encrypt (unistd.h), 64 chars of 0 or 1
+ * (libc/c/musl/encrypt.c, musl's). */
+#if defined(_XOPEN_SOURCE) || defined(_GNU_SOURCE) /* as encrypt (unistd.h) */
+void setkey(const char *key);
+#endif
+
+/* mktemp: the six X at the end of `pattern` made into a name no file
+ * has now; `pattern` returned, with "" in it if none was found. Only
+ * old programs: another can make the file between the check and the
+ * use - mkstemp makes it at once. (libc/c/temp.c) */
+char *mktemp(char *pattern);
+
 #ifdef __cplusplus
 }
 #endif

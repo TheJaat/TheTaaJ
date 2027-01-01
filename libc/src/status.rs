@@ -667,6 +667,30 @@ pub unsafe extern "C" fn rewinddir(dir: *mut Dir) {
     unsafe { (*dir).next = 0 };
 }
 
+/// `telldir(dir)` (XSI): where readdir has got to - the number of the
+/// next entry, which seekdir takes back.
+///
+/// # Safety
+/// `dir` must come from opendir and not have been closed.
+#[no_mangle]
+pub unsafe extern "C" fn telldir(dir: *mut Dir) -> c_long {
+    // SAFETY: the caller's promise.
+    unsafe { (*dir).next as c_long }
+}
+
+/// `seekdir(dir, place)` (XSI): readdir goes on from a place telldir
+/// gave. The names are the ones read when the DIR was opened, so a
+/// place stays good; one past the end (not telldir's) is the end.
+///
+/// # Safety
+/// `dir` must come from opendir and not have been closed.
+#[no_mangle]
+pub unsafe extern "C" fn seekdir(dir: *mut Dir, place: c_long) {
+    // SAFETY: the caller's promise.
+    let dir = unsafe { &mut *dir };
+    dir.next = usize::try_from(place).unwrap_or(usize::MAX).min(dir.entries.len());
+}
+
 /// `closedir(dir)`: done with it.
 ///
 /// # Safety

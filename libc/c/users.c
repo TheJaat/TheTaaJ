@@ -84,6 +84,21 @@ int getgrgid_r(gid_t gid, struct group *entry, char *buffer, size_t size, struct
     return 0;
 }
 
+/* The group list (libc-conf-1): weak, so a program that brings its own
+ * (a shim for systems without it) keeps it. */
+__attribute__((__weak__)) void setgrent(void)
+{
+}
+
+__attribute__((__weak__)) struct group *getgrent(void)
+{
+    return NULL;
+}
+
+__attribute__((__weak__)) void endgrent(void)
+{
+}
+
 uid_t getuid(void)
 {
     return 0;

@@ -989,3 +989,50 @@ int mkfifo(const char *path, mode_t mode)
     errno = ENOSYS;
     return -1;
 }
+
+/* mkfifoat (libc-conf-1): mkfifo, the path from the directory `dirfd`
+ * is open on - the same answers, asked with fstatat. It and mknod are
+ * weak, as posix.c's functions: a program's own wins. */
+__attribute__((__weak__)) int mkfifoat(int dirfd, const char *path, mode_t mode)
+{
+    if (dirfd == AT_FDCWD || (path != NULL && path[0] == '/'))
+        return mkfifo(path, mode);
+    if (path == NULL || *path == '\0') {
+        errno = ENOENT;
+        return -1;
+    }
+    struct stat status;
+    if (fstatat(dirfd, path, &status, AT_SYMLINK_NOFOLLOW) == 0) {
+        errno = EEXIST;
+        return -1;
+    }
+    if (errno != ENOENT)
+        return -1;
+    char parent[PATH_MAX];
+    size_t length = strlen(path);
+    if (length >= sizeof parent) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(parent, path, length + 1);
+    if (fstatat(dirfd, dirname(parent), &status, 0) != 0)
+        return -1;
+    errno = ENOSYS;
+    return -1;
+}
+
+/* mknod: POSIX's one portable use, a FIFO (mkfifo's answer); the other
+ * kinds - devices, and files made this way - need a privilege no
+ * program has here: EPERM. */
+__attribute__((__weak__)) int mknodat(int dirfd, const char *path, mode_t mode, dev_t device)
+{
+    if ((mode & S_IFMT) == S_IFIFO && device == 0)
+        return mkfifoat(dirfd, path, mode & ~(mode_t)S_IFMT);
+    errno = EPERM;
+    return -1;
+}
+
+__attribute__((__weak__)) int mknod(const char *path, mode_t mode, dev_t device)
+{
+    return mknodat(AT_FDCWD, path, mode, device);
+}

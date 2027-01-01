@@ -13,6 +13,8 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -370,7 +372,9 @@ static int wide_format(struct wide_out *out, const wchar_t *format, va_list *arg
             case HH: *(signed char *)to = (signed char)out->count; break;
             case H: *(short *)to = (short)out->count; break;
             case L: *(long *)to = (long)out->count; break;
-            case LL: *(long long *)to = (long long)out->count; break;
+            case LL: case BIG_L: *(long long *)to = (long long)out->count; break;
+            case J: *(intmax_t *)to = (intmax_t)out->count; break; /* these two stored an int (libc-conf-1's review) */
+            case T: *(ptrdiff_t *)to = (ptrdiff_t)out->count; break;
             case Z: *(size_t *)to = out->count; break;
             default: *(int *)to = (int)out->count; break;
             }

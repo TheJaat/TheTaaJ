@@ -316,6 +316,18 @@ int fdatasync(int fd);
 int syncfs(int fd);
 void sync(void);
 
+/* crypt (XSI): a password's one-way hash, crypt.h says how; encrypt:
+ * 64 bits (one a char, 0 or 1) enciphered - or, with `decrypt` not 0,
+ * deciphered - in place with DES and setkey's key (stdlib.h). musl's
+ * (libc/c/musl/crypt*.c, encrypt.c). */
+char *crypt(const char *key, const char *setting);
+/* encrypt only when asked for (_XOPEN_SOURCE, as glibc): a name many
+ * programs give a function of their own - the one place this library
+ * looks at a feature-test macro. */
+#if defined(_XOPEN_SOURCE) || defined(_GNU_SOURCE)
+void encrypt(char block[64], int decrypt);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

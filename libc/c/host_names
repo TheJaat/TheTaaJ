@@ -115,3 +115,7 @@ if_indextoname taaj_if_indextoname
 if_nameindex taaj_if_nameindex
 if_freenameindex taaj_if_freenameindex
 open_memstream taaj_open_memstream
+fmemopen taaj_fmemopen
+fgetpos taaj_fgetpos
+fsetpos taaj_fsetpos
+ctermid taaj_ctermid

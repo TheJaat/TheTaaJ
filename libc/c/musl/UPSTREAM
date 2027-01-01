@@ -21,12 +21,16 @@ Copied, unchanged but for their includes (below):
   misc/    nftw; legacy/ ftw
   locale/  iconv iconv_close, and the tables codepages.h legacychars.h
            jis0208.h gb18030.h big5.h hkscs.h ksc.h revjis.h
+  crypt/   crypt crypt_r crypt_blowfish crypt_des crypt_md5 crypt_sha256
+           crypt_sha512 encrypt, and crypt_des.h (libc-conf-1)
 
 TheTaaJ's own:
 
   musl.h   what musl's internal headers give these files - `hidden`,
            `weak_alias`, and LOCK and UNLOCK (random.c's lock: a spun
            int) - and nothing else
+  crypt_internal.h  what musl's src/include/crypt.h adds to <crypt.h>:
+           the hidden __crypt_r and the hashes' own functions
 
 TheTaaJ's changes to musl's files:
 
@@ -35,6 +39,11 @@ TheTaaJ's changes to musl's files:
   random.c              includes "musl.h" instead of "lock.h", and not
                         "fork_impl.h" (TheTaaJ has no fork)
   tre.h                 includes "musl.h", for `hidden`
+  crypt.c, crypt_r.c    include "crypt_internal.h" instead of <crypt.h>
+  crypt_md5.c, crypt_sha256.c, crypt_sha512.c, crypt_blowfish.c,
+  crypt_des.c           include "crypt_internal.h" too, so that their
+                        __crypt_* are hidden, not exported by libc.so
+  crypt_des.h           includes "musl.h", for `hidden`
   nftw.c                without pthread_setcancelstate (TheTaaJ has no
                         thread cancellation), a directory opened with
                         O_RDONLY | O_DIRECTORY (fdopendir's need), and ftw's

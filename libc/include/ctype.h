@@ -36,6 +36,25 @@ int isascii(int c);
 int toascii(int c);
 int tolower(int c);
 
+/* The same in a given locale (POSIX 2008): a byte's class and case are
+ * the same in both of TheTaaJ's locales (ASCII, locale.h), so these
+ * answer as the functions above (libc/c/locale_l.c). */
+#include <bits/locale_t.h>
+int isalnum_l(int c, locale_t locale);
+int isalpha_l(int c, locale_t locale);
+int isblank_l(int c, locale_t locale);
+int iscntrl_l(int c, locale_t locale);
+int isdigit_l(int c, locale_t locale);
+int isgraph_l(int c, locale_t locale);
+int islower_l(int c, locale_t locale);
+int isprint_l(int c, locale_t locale);
+int ispunct_l(int c, locale_t locale);
+int isspace_l(int c, locale_t locale);
+int isupper_l(int c, locale_t locale);
+int isxdigit_l(int c, locale_t locale);
+int tolower_l(int c, locale_t locale);
+int toupper_l(int c, locale_t locale);
+
 #ifdef __cplusplus
 }
 #endif

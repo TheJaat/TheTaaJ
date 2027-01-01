@@ -38,39 +38,9 @@
 extern "C" {
 #endif
 
-typedef unsigned long pthread_t;
-
-typedef struct {
-    int kind;   /* PTHREAD_MUTEX_NORMAL, _RECURSIVE or _ERRORCHECK, and
-                 * above the low 8 bits how many more times its owner
-                 * holds a recursive one */
-    int state;  /* 0 free; else the owner's id, and whether anyone waits */
-} pthread_mutex_t;
-
-typedef struct {
-    int kind;
-} pthread_mutexattr_t;
-
-typedef struct {
-    int sequence; /* moved on by every signal */
-    int clock;    /* timedwait's deadlines: CLOCK_REALTIME (0) or CLOCK_MONOTONIC */
-    void *mutex;  /* where a broadcast moves the waiters (K70) */
-} pthread_cond_t;
-
-typedef struct {
-    int clock; /* pthread_condattr_setclock's: CLOCK_REALTIME (0) or CLOCK_MONOTONIC; 0x100: process-shared (K211) */
-} pthread_condattr_t;
-
-typedef struct {
-    int detached;
-    int inherit;                 /* PTHREAD_INHERIT_SCHED (0) or PTHREAD_EXPLICIT_SCHED */
-    unsigned long stack_size;    /* 0: the default, 8 MiB */
-    void *stack_address;         /* the program's own stack, or 0 */
-    unsigned long guard_size;    /* said back; the guard is one page */
-    int policy;                  /* with PTHREAD_EXPLICIT_SCHED: SCHED_OTHER, _FIFO, _RR */
-    int priority;                /* and its priority (struct sched_param's) */
-    long spare[2];               /* 56 bytes in all, as glibc's */
-} pthread_attr_t;
+/* The types (bits/pthread_types.h): sys/types.h gives them too, as
+ * POSIX says. */
+#include <bits/pthread_types.h>
 
 /* pthread_attr_setinheritsched (threads-sched-1): the new thread's policy
  * is its creator's (the default), or the attributes'. Given before the
@@ -79,23 +49,7 @@ typedef struct {
 #define PTHREAD_INHERIT_SCHED 0
 #define PTHREAD_EXPLICIT_SCHED 1
 
-typedef struct {
-    int state;    /* how many read; all bits set: one writes */
-    int sequence; /* moved on by every unlock */
-} pthread_rwlock_t;
-
-typedef struct {
-    int unused;
-} pthread_rwlockattr_t;
-
 /* Barriers and spin locks (J59). */
-typedef struct {
-    unsigned count; /* how many it waits for */
-    unsigned here;  /* how many are here */
-    unsigned round; /* moved on as each round is let go */
-} pthread_barrier_t;
-typedef int pthread_barrierattr_t;
-typedef int pthread_spinlock_t;
 #define PTHREAD_BARRIER_SERIAL_THREAD (-1)
 #define PTHREAD_PROCESS_PRIVATE 0
 #define PTHREAD_PROCESS_SHARED 1
@@ -109,9 +63,6 @@ typedef int pthread_spinlock_t;
 #define PTHREAD_CANCEL_DISABLE 1
 #define PTHREAD_CANCEL_DEFERRED 0
 #define PTHREAD_CANCEL_ASYNCHRONOUS 1
-
-typedef int pthread_once_t;
-typedef unsigned pthread_key_t;
 
 #define PTHREAD_MUTEX_NORMAL 0
 #define PTHREAD_MUTEX_RECURSIVE 1
@@ -190,6 +141,20 @@ int pthread_rwlock_tryrdlock(pthread_rwlock_t *lock);
 int pthread_rwlock_wrlock(pthread_rwlock_t *lock);
 int pthread_rwlock_trywrlock(pthread_rwlock_t *lock);
 int pthread_rwlock_unlock(pthread_rwlock_t *lock);
+/* rdlock and wrlock, waiting only until `deadline` (a time of day,
+ * CLOCK_REALTIME's): ETIMEDOUT then. Taken at once if it is free,
+ * whatever the deadline; EINVAL for a deadline's nanoseconds outside
+ * 0..999999999 when there is waiting to do. */
+int pthread_rwlock_timedrdlock(pthread_rwlock_t *__restrict lock, const struct timespec *__restrict deadline);
+int pthread_rwlock_timedwrlock(pthread_rwlock_t *__restrict lock, const struct timespec *__restrict deadline);
+/* A read-write lock's and a barrier's attributes: only
+ * PTHREAD_PROCESS_PRIVATE - they wait with this program's own futexes,
+ * so PTHREAD_PROCESS_SHARED is EINVAL (a mutex or a condition can be
+ * shared, above). (libc/c/posix.c) */
+int pthread_rwlockattr_init(pthread_rwlockattr_t *attr);
+int pthread_rwlockattr_destroy(pthread_rwlockattr_t *attr);
+int pthread_rwlockattr_setpshared(pthread_rwlockattr_t *attr, int shared);
+int pthread_rwlockattr_getpshared(const pthread_rwlockattr_t *__restrict attr, int *__restrict shared);
 
 int pthread_once(pthread_once_t *once, void (*function)(void));
 
@@ -244,6 +209,8 @@ int pthread_barrier_destroy(pthread_barrier_t *barrier);
 int pthread_barrier_wait(pthread_barrier_t *barrier);
 int pthread_barrierattr_init(pthread_barrierattr_t *attr);
 int pthread_barrierattr_destroy(pthread_barrierattr_t *attr);
+int pthread_barrierattr_setpshared(pthread_barrierattr_t *attr, int shared);
+int pthread_barrierattr_getpshared(const pthread_barrierattr_t *__restrict attr, int *__restrict shared);
 int pthread_spin_init(pthread_spinlock_t *lock, int shared);
 int pthread_spin_destroy(pthread_spinlock_t *lock);
 int pthread_spin_lock(pthread_spinlock_t *lock);

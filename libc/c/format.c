@@ -20,8 +20,9 @@
  *
  * Conversions: d i u x X o c s p %, the floating-point ones f F e E g
  * G, and a A - hexadecimal floating point, every bit of the number (J33,
- * for long double too). Not here: n. A conversion that is not known is
- * printed as it was written.
+ * for long double too), and n - how many bytes so far, stored through
+ * the argument, at the length's type (libc-conf-1). A conversion that
+ * is not known is printed as it was written.
  *
  * A long double (%Lf) is printed to its own last bit, as a double is
  * (J33): the x87's 64 on the PC, 113 on AArch64. */
@@ -895,6 +896,23 @@ int __taaj_format(emit_fn emit, void *context, const char *format, va_list argum
              * string need not even end in a zero. */
             size_t count = spec.precision < 0 ? strlen(string) : strnlen(string, (size_t)spec.precision);
             put_padded(&out, &spec, string, count);
+            break;
+        }
+        case 'n': {
+            /* How many bytes so far (all of them, the ones snprintf had
+             * no room for too), into the argument: C's %n. */
+            size_t so_far = out.total;
+            switch (length) {
+            case CHAR:       *va_arg(arguments, signed char *) = (signed char)so_far; break;
+            case SHORT:      *va_arg(arguments, short *) = (short)so_far; break;
+            case LONG:       *va_arg(arguments, long *) = (long)so_far; break;
+            case LONG_LONG:
+            case LONG_DOUBLE: *va_arg(arguments, long long *) = (long long)so_far; break; /* %Ln: as %lln, glibc's and musl's */
+            case SIZE:       *va_arg(arguments, size_t *) = so_far; break;
+            case MAX:        *va_arg(arguments, intmax_t *) = (intmax_t)so_far; break;
+            case DIFFERENCE: *va_arg(arguments, ptrdiff_t *) = (ptrdiff_t)so_far; break;
+            default:         *va_arg(arguments, int *) = (int)so_far; break;
+            }
             break;
         }
         case '%':

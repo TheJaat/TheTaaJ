@@ -49,6 +49,16 @@ DIR *fdopendir(int fd);
  * for, closed by closedir). */
 int dirfd(DIR *dir);
 
+/* readdir_r (POSIX, obsolescent): the next entry copied into `entry`,
+ * *result pointing at it - or NULL at the end; 0, or an error number.
+ * (libc/c/posix.c) */
+int readdir_r(DIR *__restrict dir, struct dirent *__restrict entry, struct dirent **__restrict result);
+/* telldir and seekdir (XSI): where readdir has got to, and going back
+ * (or on) to such a place. The names are those read when the directory
+ * was opened, so a place stays good until closedir. */
+long telldir(DIR *dir);
+void seekdir(DIR *dir, long place);
+
 /* scandir(path, &list, keep, order): every entry of the directory that
  * keep (if not null) says yes to, each copied into memory of its own,
  * in a list made with malloc, sorted by order (if not null; alphasort:
