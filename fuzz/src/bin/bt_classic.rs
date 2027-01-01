@@ -220,7 +220,7 @@ fuzz::fuzz_target!(|data: &[u8]| {
             }
             11 => {
                 let Some(&[authenticated]) = take(1) else { break };
-                pairer.add_bond(Bond { peer: device, key: Secret([step; 16]), authenticated: authenticated & 1 == 1 });
+                pairer.add_bond(Bond { peer: device, key: Secret([step; 16]), authenticated: authenticated & 1 == 1, class: 0 });
             }
             13 => {
                 let Some(&[class, link]) = take(2) else { break };
