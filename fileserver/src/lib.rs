@@ -1725,9 +1725,16 @@ pub trait Store {
         self.stat(path).map(|_| ())
     }
     /// Sets the times last read and last changed (UTIMES; None: leave
-    /// it), as `set_mode`.
-    fn set_times(&mut self, path: &str, _accessed: Option<u64>, _modified: Option<u64>) -> Result<(), Status> {
-        self.stat(path).map(|_| ())
+    /// it). A store that keeps no times says NotSupported when asked to
+    /// set one (libc-conf-1): not `set_mode`'s quiet yes, since a program
+    /// reads the times back (make, tar, rsync) and a 0 from utimensat
+    /// that changed nothing is a wrong answer. Nothing to set: yes.
+    fn set_times(&mut self, path: &str, accessed: Option<u64>, modified: Option<u64>) -> Result<(), Status> {
+        self.stat(path)?;
+        if accessed.is_none() && modified.is_none() {
+            return Ok(());
+        }
+        Err(Status::NotSupported)
     }
     /// Whether the service may keep sealed copies of this store's files
     /// for MAP (J79), and give one to everyone who asks for the same
@@ -2721,6 +2728,13 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             let time = |at: usize| request.data.get(at..at + 8).map(|bytes| u64::from_le_bytes(bytes.try_into().expect("8 bytes")));
             let (Some(accessed), Some(modified)) = (time(0), time(8)) else { return Err(Status::BadRequest) };
             let given = |time: u64| (time != protocol::TIME_LEAVE).then_some(time);
+            // 0, the first nanosecond of 1970, is what STAT says of a
+            // time not kept: set, it would read back as some other time.
+            // Refused for every store (libc-conf-1): ENOTSUP, not a 0
+            // from utimensat that a later stat contradicts.
+            if accessed == 0 || modified == 0 {
+                return Err(Status::NotSupported);
+            }
             store.set_times(name, given(accessed), given(modified)).map(|()| 0)
         }
         protocol::SYMLINK if (1..=protocol::SYMLINK_MAX).contains(&request.data.len()) => store.symlink(name, request.data).map(|()| 0),

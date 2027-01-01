@@ -862,6 +862,41 @@ static void message_catalogs(void)
     check(poll(&none, 1, 0) == 0 && none.revents == 0, "sys/poll.h: poll, a negative descriptor ignored");
 }
 
+/* A file's times as set (libc-conf-1): utimensat and futimens give 0
+ * only when stat then says what was set - on the disk (TaajFS keeps
+ * times) and in /tmp (the file service's memory, which keeps what is
+ * set until the file changes) - and ENOTSUP for a time of 0, which
+ * STAT cannot tell from "not kept". Never a 0 that changed nothing. */
+static void file_times(void)
+{
+    const char *names[] = {"clibtimes", "/tmp/clibtimes"};
+    for (int n = 0; n < 2; n++) {
+        const char *name = names[n];
+        unlink(name);
+        int fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        check(fd >= 0, "times: a file made");
+        if (fd < 0)
+            continue;
+        struct timespec set[2] = {{1000000, 500}, {2000000, 250}};
+        struct stat st;
+        check(futimens(fd, set) == 0 && fstat(fd, &st) == 0 && st.st_atim.tv_sec == 1000000 && st.st_atim.tv_nsec == 500
+                  && st.st_mtim.tv_sec == 2000000 && st.st_mtim.tv_nsec == 250,
+              "times: futimens, and fstat says them");
+        struct timespec later[2] = {{3000000, 0}, {0, UTIME_OMIT}};
+        check(utimensat(AT_FDCWD, name, later, 0) == 0 && stat(name, &st) == 0 && st.st_atim.tv_sec == 3000000
+                  && st.st_mtim.tv_sec == 2000000 && st.st_mtim.tv_nsec == 250,
+              "times: utimensat, one left as it was");
+        struct timespec zero[2] = {{0, 0}, {0, 0}};
+        errno = 0;
+        check(futimens(fd, zero) == -1 && errno == ENOTSUP, "times: 1970's first nanosecond: ENOTSUP, not a 0 stat contradicts");
+        check(fstat(fd, &st) == 0 && st.st_atim.tv_sec == 3000000, "times: a refused change changed nothing");
+        struct timespec omit[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
+        check(futimens(fd, omit) == 0, "times: both left as they are: 0");
+        close(fd);
+        unlink(name);
+    }
+}
+
 /* GLib's further needs (webkit-1): creat, netinet/in.h's byte order
  * calls and address macros, PF_UNIX, getservbyname. */
 static void glib_gaps(void)
@@ -9826,6 +9861,7 @@ int main(int argc, char **argv)
         named_sockets();
         random_failures();
         held();
+        file_times();
         if (failures == 0)
             printf("ports: %d checks, all passed\n", checks);
         else
@@ -9855,6 +9891,7 @@ int main(int argc, char **argv)
     futexes_and_thread_peak();
     random_failures();
     held();
+    file_times();
     cpu_time();
     scheduling();
     timers();

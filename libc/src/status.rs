@@ -814,7 +814,8 @@ fn touch(dirfd: c_int, name: &str) -> Result<(), c_int> {
 /// time it was last read, and the time it last changed - now (null, or
 /// UTIME_NOW: a touch, its stamp moved too), a time, or left
 /// (UTIME_OMIT). `path` is taken from the directory `dirfd` is open on
-/// (at.rs). A store that keeps no times keeps only the touch.
+/// (at.rs). A store that keeps no times keeps only the touch, and says
+/// ENOTSUP to a time given (libc-conf-1: never 0 for times not set).
 ///
 /// # Safety
 /// `path` null or a string ending in a zero byte; `times` null or valid

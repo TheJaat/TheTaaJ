@@ -10124,17 +10124,18 @@ aarch64-eintr-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 # (random-failsafe-1: getrandom, getentropy and arc4random into a buffer
 # whose last page is read-only); taaj_names_held, and a tree of its own
 # holding only BOX_KEEPS's names (box-allowlist-1: CLIB_FAT=1, a FAT
-# second disk and clib again as fileman, so the starter holds mnt):
+# second disk and clib again as fileman, so the starter holds mnt);
+# a file's times as set, on the disk and in /tmp (libc-conf-1):
 # clib's ports part alone.
 LIBCPORTS64_LOG   = $(BUILD_DIR)/libcports64.log
 LIBCPORTS_A64_LOG = $(BUILD_DIR)/aarch64/libcports.log
 libcports64-test: iso64 cprogs64 tfstool-rs
-	@CLIB_FAT=1 TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh x86_64 $(ISO64_IMG) $(LIBCPORTS64_LOG).disk $(LIBCPORTS64_LOG) $(KERNEL64_DIR)/scripts $(C_BIN)/clib ports message_catalogs glib_gaps intmax_arithmetic futexes_and_thread_peak named_sockets random_failures held
+	@CLIB_FAT=1 TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh x86_64 $(ISO64_IMG) $(LIBCPORTS64_LOG).disk $(LIBCPORTS64_LOG) $(KERNEL64_DIR)/scripts $(C_BIN)/clib ports message_catalogs glib_gaps intmax_arithmetic futexes_and_thread_peak named_sockets random_failures held file_times
 	@echo "libcports64-test passed"
 
 aarch64-libcports-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@CLIB_FAT=1 TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LIBCPORTS_A64_LOG).disk $(LIBCPORTS_A64_LOG) $(KERNEL64_DIR)/scripts $(C_A64_BIN)/clib ports message_catalogs glib_gaps intmax_arithmetic futexes_and_thread_peak named_sockets random_failures held
+	@CLIB_FAT=1 TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LIBCPORTS_A64_LOG).disk $(LIBCPORTS_A64_LOG) $(KERNEL64_DIR)/scripts $(C_A64_BIN)/clib ports message_catalogs glib_gaps intmax_arithmetic futexes_and_thread_peak named_sockets random_failures held file_times
 	@echo "aarch64-libcports-test passed"
 
 # Shared memory (J59, webkit-1): clib's shared_memory and

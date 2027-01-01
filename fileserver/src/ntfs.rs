@@ -279,9 +279,17 @@ impl<D: Device> Store for NtfsStore<D> {
         Err(self.refuse_existing(path))
     }
 
-    fn set_times(&mut self, path: &str, _accessed: Option<u64>, _modified: Option<u64>) -> Result<(), Status> {
+    /// The volume's own time stamps are not written here yet, so a time
+    /// given is NotSupported (libc-conf-1): never a yes that changes
+    /// nothing, which a program would read back as a lie. Nothing given:
+    /// yes. Read-only: refused as every change is.
+    fn set_times(&mut self, path: &str, accessed: Option<u64>, modified: Option<u64>) -> Result<(), Status> {
         if self.writable() {
-            return self.stat_of(path).map(|_| ());
+            self.stat_of(path)?;
+            if accessed.is_none() && modified.is_none() {
+                return Ok(());
+            }
+            return Err(Status::NotSupported);
         }
         Err(self.refuse_existing(path))
     }
@@ -586,7 +594,8 @@ mod tests {
         // Modes, owners and times: taken, kept nowhere.
         assert_eq!(s.set_mode("big", 0o600), Ok(()));
         assert_eq!(s.set_owner("big", 1, 1), Ok(()));
-        assert_eq!(s.set_times("big", Some(1), None), Ok(()));
+        assert_eq!(s.set_times("big", Some(1), None), Err(Status::NotSupported), "no time written: not a quiet yes");
+        assert_eq!(s.set_times("big", None, None), Ok(()));
         assert_eq!(s.set_mode("nothing", 0o600), Err(Status::NotFound));
         // What is not a file, or not there, or not a name.
         assert_eq!(s.write("docs", 0, b"x"), Err(Status::IsDirectory));
