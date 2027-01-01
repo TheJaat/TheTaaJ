@@ -539,6 +539,23 @@ GLib's configure requires both. It looks for ngettext as a function, and it incl
 - **Review:** one round, nothing blocking. It rebuilt the library with each limit raised in turn: the test failed each time, except that the 64 KB field check (given a length, not the bytes) and the DATA-past-the-window check (the window not yet in force without the server's ACK) could pass without their limits. Both now pass only with them. Its corrections to UPSTREAM are taken: libsoup calls the older mem_recv and mem_send, the HPACK table of 64 KB is about 340 KB of memory, assertions stay in.
 - **Finding:** libsoup sets no header list limit, so one hostile response gives it 547 MB of header values. It should send SETTINGS_MAX_HEADER_LIST_SIZE 262144 (integration list); the test shows nghttp2 then resets the stream at the limit.
 
+### libpsl 0.23.3, the Public Suffix List built in
+
+- **Why:** libsoup's cookie and site decisions: no cookie for a public suffix, and first or third party by registrable domain.
+- **Checked:** the tarball's signature is good, by Tim Rühsen's key. The list is publicsuffix/list's at commit fb7b2f6c (2026-12-23, verified by GitHub); the git blob ids of the list and its tests match that commit, and all three SHA-256 are pinned.
+- **Built:** static, no IDNA library at run time (libsoup needs none: the built-in list holds every IDN rule in UTF-8 and punycode), no distribution file. The release ships a prebuilt list (older, 10231 suffixes) that psl.c's include finds before the one made from the pinned list; the script deletes it and checks the built-in SHA-1.
+- **Patched:** the library opens no file. psl_latest always gives the built-in list: upstream loads a newer `public_suffix_list.dat` from the working directory, which libsoup's psl_latest(NULL) would take. psl_load_file loads nothing, and psl_builtin_outdated looks at nothing. psl_load_fp stays, for streams a caller opened.
+- **The test** (105 checks, the same on x86_64 and aarch64):
+  - the pinned list: its SHA-1, time and counts;
+  - nothing loads, even with a newer fake list in the working directory;
+  - the list's 78 vectors, and every rule in its section;
+  - IDN in both forms;
+  - libsoup's cookie and base-domain decisions, copied from its code;
+  - hostile hosts and hostile streams into psl_load_fp;
+  - upstream's five tests.
+  - Against the unpatched library the loading checks fail.
+- **Review:** one round. It found that the test's copy of libsoup's soup_host_matches_host was not libsoup's: libsoup's is case-blind and matches a leading-dot cookie domain against the end of the host. It is now copied as it is, with the cases that tell the two apart (`.intranet` against `www.intranet`, `a.b.notatld` against `b.notatld`). Its notes are taken: the build checks the pinned SHA-1 in the library itself, the comments say what the rule checks cover, and UPSTREAM says to compare IDNA 2003 with UTS 46 when the list is pinned again.
+
 ### libc: imaxabs and imaxdiv
 
 libxkbcommon's expr.c calls `imaxabs`, which `inttypes.h` lacked. It now has C99's pair, `imaxabs` and `imaxdiv` with `imaxdiv_t`: llabs and lldiv for intmax_t, which is int64_t on every machine.

@@ -7771,6 +7771,10 @@ $(eval $(call webkit-port,libxkbcommon,,,testdata,programs,20))
 # nghttp2 1.72.0 (ports/nghttp2): libsoup's HTTP/2, the library only;
 # upstream's unit tests go on the test disk.
 $(eval $(call webkit-port,nghttp2,,,testdata,programs,15))
+# libpsl 0.23.3 (ports/libpsl): libsoup's public suffix decisions, the
+# Public Suffix List built in from one commit; the list, its tests and
+# upstream's tests go on the test disk.
+$(eval $(call webkit-port,libpsl,,,testdata,programs,15))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of

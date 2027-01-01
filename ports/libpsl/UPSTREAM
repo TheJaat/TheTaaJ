@@ -1,0 +1,90 @@
+libpsl 0.23.3 - the Public Suffix List's C library, by Tim Rühsen and
+the contributors. Licence: MIT (COPYING), with the Chromium-derived DAFSA
+lookup under a BSD licence (src/LICENSE.chromium); COPYING goes with the
+test disk as testdata/LICENSE and on WebKit's credits page. The list
+itself: Mozilla Public License 2.0.
+
+  from     https://github.com/rockdaboot/libpsl/releases/download/0.23.3/libpsl-0.23.3.tar.gz
+           sha256 93941f85a1e7bd593fa94f299233cb5dfc91cd144fd9a78a6ceb75001c5b03be
+           (the latest release on 2027-01-01). Its signature
+           (libpsl-0.23.3.tar.gz.sig) was checked on 2027-01-01 in a
+           scratch GnuPG home: a good signature by Tim Rühsen's key,
+           primary fingerprint 1CB2 7DBC 9861 4B2D 5841 646D 0830 2DB6
+           A267 0428, the key as GitHub publishes it for his account.
+  list     https://raw.githubusercontent.com/publicsuffix/list/fb7b2f6c14cfb03225337305b59adbc9a0fadc1e/public_suffix_list.dat
+           sha256 7ecd6f01abce58910eafb7c4c6995ef2110c2bb1c492e25744cc0c9f4546d041
+           tests/tests.txt at the same commit,
+           sha256 61a3a502cf471d1a919d5e43c10e910023b0c4230e1db506f8e2ff0b47d2234e
+           publicsuffix/list's latest commit on 2027-01-01 ("Add
+           poehali.ws (#3484)", 2026-12-23T14:21:45Z, verified by
+           GitHub); both files' git blob ids match the commit's tree
+           (d50b4e50 and 98377cfe). 10629 suffixes, 8 exceptions.
+           tools/build-libpsl.sh checks all three SHA-256 every time.
+           A newer list is a new commit here, tested like this one:
+           nothing updates it at run time.
+
+Used by libsoup 3.8.2 (soup-tld.c): psl_latest(NULL) once, then
+psl_is_public_suffix2, psl_unregistrable_domain and
+psl_registrable_domain, for soup_tld_domain_is_public_suffix (no cookie
+for a public suffix, soup-cookie-jar.c) and soup_tld_get_base_domain
+(first or third party; WebKit's PublicSuffixStoreSoup for sites).
+libsoup needs no IDNA library: the built-in list holds every IDN rule
+in UTF-8 and in punycode, so -Druntime=no (no libidn2, libidn or ICU).
+
+The build (tools/build-libpsl.sh): the release's Meson files with the
+host's Meson, Ninja and Python and tools/port-common.sh's cross file,
+release build, static, -Druntime=no -Dbuiltin=true -Dpsl_distfile=
+(none) -Ddocs=false -Dtests=false, with -D__TAAJ__ for every compile
+(checked). The list is compiled in by upstream's psl-make-dafsa, after
+the release's own prebuilt src/suffixes_dafsa.h is deleted: it holds
+an older list (10231 suffixes) and psl.c's #include finds it first,
+beside psl.c - an upstream trap: with -Dpsl_file a build silently keeps
+the release's list. The script checks that the built-in SHA-1 is the
+pinned list's, that the library calls no getenv, fopen, open, openat,
+stat, dlopen, popen or system and names no host path. Installed:
+OUT/lib/libpsl.a (74 KB x86_64), OUT/include/libpsl.h.
+
+What TheTaaJ changes (ports/libpsl/libpsl.patch, src/psl.c, under
+__TAAJ__): the library opens no file.
+- psl_latest always gives the built-in list. Upstream stats and loads
+  the name it is given, the distribution file and the file the
+  built-in list was made from, whichever is newer than the built-in
+  data; that last name is a bare "public_suffix_list.dat", so upstream
+  loads such a file from the process's working directory - libsoup's
+  psl_latest(NULL) included. The boot test shows it with the unpatched
+  library: a file there making example.com a public suffix is taken
+  (for upstream).
+- psl_load_file loads nothing; psl_builtin_outdated stats nothing and
+  gives 0.
+- psl_load_fp is kept: it parses a stream its caller opened (nothing in
+  libsoup or WebKit calls it); the test feeds it hostile streams.
+ports/libpsl/libpsl-tests.patch (tests/common.h, __TAAJ__): upstream's
+tests open their list and DAFSA files themselves and give the stream to
+psl_load_fp, so their file-against-built-in comparisons still run.
+
+The boot test (ports/libpsl/libpsl-test.c, 105 checks, the same on
+x86_64 and aarch64): the built-in list is the pinned one (SHA-1, time,
+name, counts against the file); nothing loads, with a newer fake list
+in the working directory; the list's 78 test vectors; every one of its
+rules (normal, wildcard, exception) in its section and as a registrable
+domain; IDN suffixes in UTF-8 and punycode; libsoup's decisions copied
+from soup-tld.c and soup-cookie-jar.c (cookies for public suffixes
+refused, base domains, first and third party with soup_host_matches_host
+as libsoup has it, PRIVATE rules as sites)
+and psl_is_cookie_domain_acceptable; hostile hosts (NULL, empty, dots,
+300 labels, 100 KB, random bytes) and 200 hostile list and DAFSA
+streams into psl_load_fp; upstream's five tests (test-is-public,
+test-is-public-all with 338910 checks, test-is-cookie-domain-acceptable,
+test-is-public-builtin, test-registrable-domain). On the host the same
+test with AddressSanitizer and UBSan, 400000 random hosts; against the
+unpatched library it fails the loading checks.
+
+No run-time case folding of non-ASCII: without an IDNA library,
+"ØYER.no" is not "øyer.no" (ASCII is lowercased by psl_str_to_utf8lower,
+other text refused). WebKit gives libsoup hosts from its URL parser,
+punycode and lowercase, so this never applies (integration list).
+
+When the list is pinned again: psl-make-dafsa makes the punycode forms
+with Python's IDNA 2003 codec, and WebKit's URL parser uses UTS 46. For
+this commit the review compared all 459 non-ASCII rules: no difference
+(none has ß, ς or a joiner). A new list is compared the same way.

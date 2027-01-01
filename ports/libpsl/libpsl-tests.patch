@@ -1,0 +1,32 @@
+diff --git a/tests/common.h b/tests/common.h
+index ecf8f16..5b7b4ae 100644
+--- a/tests/common.h
++++ b/tests/common.h
+@@ -16,6 +16,27 @@ extern "C" {
+ 
+ int run_valgrind(const char *valgrind, const char *executable);
+ 
++#if defined(__TAAJ__) && defined(LIBPSL_LIBPSL_H)
++/*
++ * TheTaaJ: psl_load_file opens no file. The tests open the list (and the
++ * DAFSA files) themselves and hand the stream to psl_load_fp, so the
++ * comparisons with the built-in list still run.
++ */
++#include <stdio.h>
++static inline psl_ctx_t *taaj_load_file(const char *name)
++{
++	FILE *fp;
++	psl_ctx_t *psl = NULL;
++
++	if (name && (fp = fopen(name, "rb"))) {
++		psl = psl_load_fp(fp);
++		fclose(fp);
++	}
++	return psl;
++}
++#define psl_load_file taaj_load_file
++#endif
++
+ #ifdef __cplusplus
+ }
+ #endif

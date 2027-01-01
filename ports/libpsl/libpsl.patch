@@ -1,0 +1,85 @@
+diff --git a/src/psl.c b/src/psl.c
+index 133b93b..9fbdd47 100644
+--- a/src/psl.c
++++ b/src/psl.c
+@@ -1181,6 +1181,15 @@ const char *psl_registrable_domain(const psl_ctx_t *psl, const char *domain)
+  */
+ psl_ctx_t *psl_load_file(const char *fname)
+ {
++#ifdef __TAAJ__
++	/*
++	 * TheTaaJ: the library opens no file; the list is the one built in
++	 * at build time. (psl_load_fp still parses a stream its caller
++	 * opened itself.)
++	 */
++	(void) fname;
++	return NULL;
++#else
+ 	FILE *fp;
+ 	psl_ctx_t *psl = NULL;
+ 
+@@ -1193,6 +1202,7 @@ psl_ctx_t *psl_load_file(const char *fname)
+ 	}
+ 
+ 	return psl;
++#endif
+ }
+ 
+ /**
+@@ -1532,12 +1542,17 @@ const char *psl_builtin_filename(void)
+  */
+ int psl_builtin_outdated(void)
+ {
++#ifdef __TAAJ__
++	/* TheTaaJ: the built-in list is the only one; nothing to look at. */
++	return 0;
++#else
+ 	struct_stat st;
+ 
+ 	if (func_sys_stat(_psl_filename, &st) == 0 && st.st_mtime > _psl_file_time)
+ 		return 1;
+ 
+ 	return 0;
++#endif
+ }
+ 
+ /**
+@@ -2083,6 +2098,7 @@ out:
+ }
+ 
+ /* if file is newer than the builtin data, insert it reverse sorted by mtime */
++#ifndef __TAAJ__
+ static int insert_file(const char *fname, const char **psl_fname, time_t *psl_mtime, int n)
+ {
+ 	struct_stat st;
+@@ -2104,6 +2120,7 @@ static int insert_file(const char *fname, const char **psl_fname, time_t *psl_mt
+ 
+ 	return n;
+ }
++#endif
+ 
+ /**
+  * psl_latest:
+@@ -2125,6 +2142,16 @@ static int insert_file(const char *fname, const char **psl_fname, time_t *psl_mt
+  */
+ psl_ctx_t *psl_latest(const char *fname)
+ {
++#ifdef __TAAJ__
++	/*
++	 * TheTaaJ: the built-in list, always. Upstream stats and loads FNAME,
++	 * the distribution file and the file the built-in list was made from
++	 * (its bare name, so a file of that name in the working directory)
++	 * whenever one is newer than the built-in data.
++	 */
++	(void) fname;
++	return (psl_ctx_t *) psl_builtin();
++#else
+ 	psl_ctx_t *psl;
+ 	const char *psl_fname[3];
+ 	time_t psl_mtime[3];
+@@ -2147,4 +2174,5 @@ psl_ctx_t *psl_latest(const char *fname)
+ 	/* if file loading failed or there is no file newer than the builtin data,
+ 	 * then return the builtin data. */
+ 	return psl ? psl : (psl_ctx_t *) psl_builtin();
++#endif
+ }
