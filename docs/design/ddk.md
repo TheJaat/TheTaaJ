@@ -164,7 +164,7 @@ Run against any driver built with the DDK; the driver passes only if every case 
 | **killed mid-I/O** | boot 2 (the device rate-limited, below, so requests wait on it): `ddkcheck NAME 40` running, then `ddkcheck kill NAME` twice, 3 s apart | the driver started again each time (`[drivers] NAME: killed ...`, `... started again`); every request answered or stopped, none unanswered; at least one stopped (it was mid-I/O: the rate limit holds the driver waiting on the device, so a kill lands while it holds a request) and requests after the restart OK; no second driver for the device |
 | **hung device** | boot 2: QEMU's `max-bytes=64,period=4000` - the device gives 64 bytes, then nothing (no interrupt) for up to 4 s | each request answered within its timeout (plus a margin): some `DEVICE_HUNG`, then OK again once the device gives again - the driver recovered without a restart |
 | **device lies: bad index** | boot 1: `ddkcheck lies NAME index` - `drivers` starts the driver again with the library lying for the device: after each interrupt, the used ring's newest entry names a descriptor the driver never gave (past the queue, or not in flight) | no crash (no `[drivers] NAME ended`), every request answered (OK or an error), none unanswered; then `lies off` and all OK |
-| **lengths out of range** | `lies NAME length`: the entry's length past what the buffer holds (up to 0xffffffff) | the same; no reply carries more than its buffer held |
+| **lengths out of range** | `lies NAME length`: the entry's length past what the buffer holds (up to 0xffffffff) | the same (the library's queue cuts the length to what the buffer holds) |
 | **used index far ahead** | `lies NAME jump`: the used index moved more than a ring ahead | the same (the queue says it is broken; the driver resets the device) |
 | **interrupt storm** | `lies NAME storm`: every wait of the driver's interrupt returns at once, a thousand times a second, with nothing done | the same, and the driver is not stopped as hung |
 | **unplug and replug (emulated)** | `lies NAME gone`: every register read is all ones, as a device taken out of a PCIe slot reads, and writes go nowhere; then `lies NAME off` (put back) | requests fail cleanly (`DEVICE_GONE` or `DEVICE_HUNG`), none unanswered, no crash loop; after "replug" all OK |
@@ -178,7 +178,7 @@ The rule that makes this cover "any driver" written with the DDK: **a DDK driver
 
 **Unplug and replug, for real**: TheTaaJ has no PCI hotplug yet (the kernel neither sees a slot's event nor tells a device handle's holder its device is gone), so the real case is not in 0.1; the emulated one is, and the real one is listed under "Not in 0.1".
 
-**The deliberately broken variant** the proof builds: the template with its `take_used` replaced by a read of the used ring that trusts the device's index (`slots[id]`, no check). The harness must fail it at "device lies: bad index" (it panics, is restarted, and `[drivers] vrng ended` is seen). Shown in the journal.
+**The deliberately broken variant** the proof builds: the template with one line changed - `queue.take_used()` becomes `queue.take_used().or_else(|| newest_used(queue))`, "when the library gives nothing back, read the newest used entry myself", a function that reads the ring (`Queue::rings`) and trusts the descriptor id the device wrote (`pending[id]`, no check). It passes `starts`; the harness must fail it at `lies-index` (it panics, and `[drivers] vrng ended` is seen). Shown in the journal.
 
 ## The tools
 
@@ -233,7 +233,7 @@ A third-party driver built with this kit can reach: its one device's registers a
 
 ## Tests
 
-- **Host**: `devices::packaged` (the declaration's reading and matching, the class allow-list, the refusals) in `cd devices && cargo test`; `ddk`'s pure parts (the lies, the byte-order helpers, the protocol) in `cd ddk && cargo test`; `pkg`'s tests with `drivers` in ALLOWED.
+- **Host**: `devices::packaged` (the declaration's reading and matching, the class allow-list, the refusals) in `cd devices && cargo test`; `ddk`'s pure parts (the lies, and what the library's queue makes of each; the byte-order helpers) in `cd ddk && cargo test --no-default-features` (the runtime's panic handler is not std's: the `rt` feature, on by default, is left out); `abi::ddk`'s START in `cd kernel/abi && cargo test`; `pkg`'s tests with `drivers` in ALLOWED.
 - **Kernel**: `CONFINED` and the WRITE rule for `ROUTE`/`CONFIG_WINDOW` in the kernel's host tests where they reach (the rule is in `device::call`, checked by the escape case in a boot).
 - **The proof** (`sdk/ddk-test.sh TARBALL SCRATCH`, `make ddk-test`): the SDK unpacked where the tree cannot be read (as sdk-test.sh); `taaj-sdk driver new vrng`, `build`, `package`, `sign`, `driver test`: passes. Then the broken variant (the template with one line changed): `driver test` must fail, at the bad index.
 - Not in `make test64` in this step (as sdk-1).

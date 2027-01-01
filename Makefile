@@ -1178,6 +1178,9 @@ DISK_PROGRAMS += beep play record
 DISK_PROGRAMS += soundlag
 # The power events (K159): the lid, the source, the batteries, suspend.
 DISK_PROGRAMS += powerwatch
+# The packaged drivers' harness's client (ddk-1): `taaj-sdk driver test`
+# types it; `drivers` starts it as the escape probe.
+DISK_PROGRAMS += ddkcheck
 # The CPU's temperature (K243), on a line of its own.
 DISK_PROGRAMS += temp energy
 # The CPUs' power policy from the shell (K157, k157-cpu-power-1): it says
@@ -1931,6 +1934,8 @@ endif
 #   make sdk        the tarball, and its size
 #   make sdk-test   unpacked and used where the tree cannot be read; two
 #                   boots - run it under the test lock (sdk/sdk-test.sh)
+#   make ddk-test   the DDK: the template driver through `taaj-sdk driver
+#                   test`, a broken one failed; three boots (sdk/ddk-test.sh)
 SDK_VERSION      = $(shell cat sdk/VERSION)
 SDK_DIR          = $(BUILD_DIR)/sdk
 SDK_TARBALL      = $(SDK_DIR)/taaj-sdk-$(SDK_VERSION)-linux-x86_64.tar.xz
@@ -1940,7 +1945,7 @@ SDK_DISK_BLOCKS  = 16384
 SDK_TOOLS_TARGET = $(CURDIR)/$(SDK_DIR)/tools-target
 # Outside the tree (sdk-test.sh hides ~/projects while it runs).
 SDK_TEST_SCRATCH ?= /var/tmp/taaj-sdk-test-$(shell id -u)
-.PHONY: sdk sdk-test
+.PHONY: sdk sdk-test ddk-test
 sdk: iso64 cprogs64 taajui64 cprogs-aarch64 taajui-aarch64 tfstool-rs $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a $(CRYPTO_C_DIR)/aarch64/libtaaj_audited.a $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 ifneq ($(HAVE_CC),yes)
 	@echo "ERROR: the SDK needs clang and lld (sudo apt install clang lld)"; exit 1
@@ -1960,6 +1965,14 @@ endif
 
 sdk-test: sdk
 	@sdk/sdk-test.sh $(SDK_TARBALL) $(SDK_TEST_SCRATCH) $(SDK_DIR)/test-screens
+
+# The DDK's proof (ddk-1, docs/design/ddk.md): the SDK unpacked where the
+# tree cannot be read, the template driver made, built, signed and put
+# through `taaj-sdk driver test` - every case passes; a broken variant
+# must fail at the bad index. Three boots: run it under the test lock.
+DDK_TEST_SCRATCH ?= /var/tmp/taaj-ddk-test-$(shell id -u)
+ddk-test: sdk
+	@sdk/ddk-test.sh $(SDK_TARBALL) $(DDK_TEST_SCRATCH)
 
 # libtaajui (K275, k275-capi-1): the window toolkit for C programs -
 # gui::ui's C names (gui/src/ui, libc/include/taaj/ui.h), a static

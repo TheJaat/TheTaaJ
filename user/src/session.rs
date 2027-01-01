@@ -31,7 +31,9 @@ use crate::{println, Handle};
 /// - `keyring.kernels` (j102-reseal-1): seals the keyring's TPM copy to a
 ///   kernel of the caller's choosing - with `kernels`, which writes the
 ///   boot partition, an administrator's.
-pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels"];
+/// - `drivers.admin` (ddk-1): stops and starts the packaged drivers, and
+///   makes their devices lie - the harness's, an administrator's.
+pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels", "drivers.admin"];
 
 /// Whether `name` is one of `names` - a const fn, for the assertions
 /// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.

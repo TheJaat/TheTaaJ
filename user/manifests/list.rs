@@ -37,6 +37,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("cpupower", include_str!("cpupower.manifest")),
     ("cpus", include_str!("cpus.manifest")),
     ("cwindow", include_str!("cwindow.manifest")),
+    ("ddkcheck", include_str!("ddkcheck.manifest")),
     ("debug", include_str!("debug.manifest")),
     ("debugserver", include_str!("debugserver.manifest")),
     ("devsign", include_str!("devsign.manifest")),

@@ -309,6 +309,156 @@ fn package_names(files: &Files, name: &str, path: &str, image: Handle, size: u64
     services.narrow(name, &given).map(|names| Some(Some(names))).map_err(|_| String::from("the registry did not make its names"))
 }
 
+/// The line a driver's package's manifest must hold for its program to be
+/// started as a packaged driver (ddk-1): a comment to
+/// `servicefile::manifest`, signed with the package all the same. It
+/// names the declaration too, by the SHA-256 of its bytes (the design's
+/// second review): the program's publisher chose that declaration - its
+/// devices, its DMA, its test - not only the name. No cycle: neither
+/// file's hash covers the manifest.
+pub fn driver_line(name: &str, declaration_sha256: &[u8; 32]) -> String {
+    let mut line = format!("# taaj-ddk driver {name} ");
+    for byte in declaration_sha256 {
+        line.push_str(&format!("{byte:02x}"));
+    }
+    line
+}
+
+/// The packages in use, read-only, and nothing else (ddk-1): the packages
+/// service's channel as a confined root (`Files::confined`) - its
+/// `bin/NAME` and `drivers/NAME.driver`, never the disk's own /system,
+/// which may say anything of itself, and never a file a package's
+/// symbolic link leads to outside /system (the design's third review: a
+/// link is followed by the client, from its namespace's root - on a view
+/// with the disk's files under it, a signed package's link `bin/NAME ->
+/// /tmp/x` would have named a file anyone may write). Its channel is
+/// closed when it goes.
+pub struct PackagesView {
+    pub files: Files,
+    channel: Handle,
+}
+
+impl Drop for PackagesView {
+    fn drop(&mut self) {
+        let _ = crate::close(self.channel);
+    }
+}
+
+/// `PackagesView`, if this program was given "packages".
+pub fn packages_view() -> Option<PackagesView> {
+    let channel = crate::services().and_then(|services| services.lookup("packages").ok())?;
+    Some(PackagesView { files: Files::confined(channel), channel })
+}
+
+/// Starts `/bin/ddkcheck` with `arguments` and **no names**, whatever its
+/// manifest says (ddk-1's harness: the escape probe, started by `drivers`
+/// in a driver's place when `drivers.admin` asks - an administrator's
+/// request). By that path on the disk's own files, the system's program:
+/// not by name (which looks in the root first), not a package's.
+pub fn start_probe(arguments: &[&str], given: Given) -> Result<Handle, String> {
+    let close_given = || {
+        for handle in [given.output, given.input, given.error].into_iter().flatten() {
+            let _ = crate::close(handle);
+        }
+    };
+    let (Some(init), Some(files)) = (crate::services().and_then(|_| kept(Kept::Init)), kept(Kept::Files)) else {
+        close_given();
+        return Err(String::from("not given init and the files"));
+    };
+    let files = Files::new(files);
+    let cache = crate::sync::Mutex::new(Images::new());
+    let read = crate::images::image_with(&cache, &files, "/bin/ddkcheck", false);
+    cache.lock().clear();
+    match read {
+        Ok((image, _)) => ask_init(init, "ddkcheck", "/bin/ddkcheck", Some(image), arguments, &[], given, None, Some(None)),
+        Err(_) => {
+            close_given();
+            Err(String::from("/bin/ddkcheck could not be read"))
+        }
+    }
+}
+
+/// Starts the packaged driver `name` (ddk-1, docs/design/ddk.md): the
+/// program `bin/NAME` of the packages in use, read through the packages
+/// service alone - never the root or /bin first, as `start` looks, nor
+/// the disk's own /system, which may say anything of itself (the
+/// design's first review) - and only if, in this order: the packages
+/// service says what its package signed for it (`taaj:grants`); that
+/// SHA-256 is `expected`, the declaration's; the image, read, sealed
+/// here and hashed, is those bytes (`signed::package_with`); and its
+/// package's manifest says it is a driver, with this declaration
+/// (`driver_line`: `declaration` is the SHA-256 of the declaration's
+/// bytes as `drivers` read them, through the same view). A package
+/// changed between the grant and the image is a hash that differs:
+/// refused, never a race won. Started with no names whatever the
+/// manifest asks (`given.services` is not looked at); the handles in
+/// `given` are handed over, started or not.
+pub fn start_driver(name: &str, expected: &[u8; 32], declaration: &[u8; 32], arguments: &[&str], given: Given) -> Result<Handle, String> {
+    let close_given = || {
+        for handle in [given.output, given.input, given.error].into_iter().flatten() {
+            let _ = crate::close(handle);
+        }
+    };
+    let refuse = |why: String| {
+        close_given();
+        Err(why)
+    };
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return refuse(String::from("not a program's name"));
+    }
+    let Some(init) = crate::services().and_then(|_| kept(Kept::Init)) else { return refuse(String::from("not given init")) };
+    let Some(view) = packages_view() else {
+        return refuse(String::from("not given the packages in use"));
+    };
+    let files = &view.files;
+    let path = format!("bin/{name}");
+    let result = (|| {
+        let (signed, text) = match files.read_attribute(&path, pkg::packaged::GRANTS) {
+            Ok((_, value)) => match pkg::packaged::grants(&value) {
+                Some((signed, text)) => (signed, String::from(text)),
+                None => return Err(String::from("/system's word on what its package grants it is not readable")),
+            },
+            Err(error) => return Err(format!("{path}: {}", error.describe())),
+        };
+        if signed != *expected {
+            return Err(String::from("its package signed other bytes than its declaration names (program-sha256)"));
+        }
+        let line = driver_line(name, declaration);
+        if !text.lines().any(|said| said.trim_end() == line) {
+            return Err(format!("its package's manifest does not say it is a driver with this declaration (\"{line}\")"));
+        }
+        // Read without the file service's shared copy: this program's
+        // own read, sealed below, is what is hashed and what runs.
+        let cache = crate::sync::Mutex::new(Images::new());
+        let read = crate::images::image_with(&cache, files, &path, false);
+        // A copy it kept of what it read: not kept here.
+        cache.lock().clear();
+        let (image, size) = read.map_err(|why| {
+            String::from(match why {
+                ImageError::Read(_) => "its file could not be read",
+                ImageError::Memory => "no memory for its file",
+                ImageError::Stat(_) | ImageError::NotFile | ImageError::Size(_) => "no such program in /system/bin",
+            })
+        })?;
+        match crate::signed::package_with(Some(Ok((signed, text))), image, size) {
+            crate::signed::Packaged::Signed(_) => Ok(image),
+            crate::signed::Packaged::Unsigned(why) => {
+                let _ = crate::close(image);
+                Err(why)
+            }
+            crate::signed::Packaged::NotPackage => {
+                let _ = crate::close(image);
+                Err(String::from("not a package's program"))
+            }
+        }
+    })();
+    drop(view);
+    match result {
+        Ok(image) => ask_init(init, name, &format!("/system/{path}"), Some(image), arguments, &[], given, None, Some(None)),
+        Err(why) => refuse(why),
+    }
+}
+
 /// Starts `name`, a program built into the kernel image that init starts
 /// for anyone who asks (init's RUNNABLE: `shell`, `term`, `hello`, ...),
 /// with `arguments`, `environment` and `given`, as `start_with_environment`

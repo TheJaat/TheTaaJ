@@ -41,6 +41,7 @@ exclude = [
     "console",
     "cookies",
     "crypto",
+    "ddk",
     "devices",
     "e1000",
     "edid",

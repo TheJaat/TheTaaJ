@@ -57,6 +57,8 @@ pub mod acpi_wake;
 pub mod suspend_hold;
 pub mod pin_retry;
 pub mod route_answer;
+/// Packaged drivers (ddk-1): the declarations, matching, the classes.
+pub mod packaged;
 /// The table's reader and its rules (K76, k76-devmgr-1).
 pub mod table;
 

@@ -10,6 +10,10 @@ uses settings settings.change settings.admin audit swap keyring keyring.admin ke
 # whose manifest says `uses jit` (servicefile's checks), and to a user's
 # session (USER_NAMES), whose programs may say so too.
 uses jit
+# The packaged drivers (ddk-1): `drivers` for a package's clients the
+# shell starts, `drivers.admin` for ddkcheck (list, kill, restart, the
+# harness's lies and escape probe).
+uses drivers drivers.admin
 # carried.build-code (k261-cargo-2): init's channel to ask on for
 # build-code - loading unsigned code, rustc's proc-macros - which init
 # hands, as a startup handle, to the signed, dynamic /bin/rustc alone
