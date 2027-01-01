@@ -7761,6 +7761,13 @@ $(eval $(call webkit-port,libtasn1,,,testdata,programs,20))
 # the test program for the cases that must abort (testdata/) on the
 # test disk.
 $(eval $(call webkit-port,libepoxy,,,testdata,programs))
+# libxkbcommon 1.13.3 (ports/libxkbcommon): how WebKit reads keys
+# (WPEKeymapXKB), with TheTaaJ's layouts as keymaps made from
+# input/src/lib.rs (input/src/xkb.rs): no xkeyboard-config, no
+# environment, no default include paths, no Compose file looked for.
+# The keymaps and their answer files, upstream's test data and its
+# tests that apply (built for TheTaaJ; testdata/) on the test disk.
+$(eval $(call webkit-port,libxkbcommon,,,testdata,programs,20))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of

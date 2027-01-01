@@ -1,0 +1,137 @@
+libxkbcommon 1.13.3 - the XKB keymap compiler and keyboard state
+library, by Daniel Stone, Ran Benita, Pierre Le Marre and the
+contributors. Licence: MIT and MIT-style X11 notices (LICENSE), which
+goes with the test disk as testdata/LICENSE and on WebKit's credits
+page.
+
+  from     https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.13.3.tar.gz
+           sha256 b50339154ec5351fe985cfa874cd3367e1e656b2688a1f23f3ed856fbb94d6f2
+           (the latest stable release on 2027-01-01; 1.14 is a beta).
+           xkbcommon.org publishes no release tarballs any more, so this
+           is GitHub's archive of the tag. Its content is identical
+           (diff -r) to a git clone of the tag at commit
+           0d62b9dd1598fae61c7432501ee038446a4f9cf8. The tag itself
+           (dc9d1117) is NOT signed: GitHub shows it "unsigned" and no
+           signature is published, so the SHA-256 above, taken on
+           2027-01-01 over HTTPS, is the only check.
+           tools/build-libxkbcommon.sh checks it every time.
+
+Used by WPE WebKit 2.54.6: WPEPlatform's WPEKeymapXKB.cpp (the only
+user: the Wayland and DRM platforms are not built). It compiles a
+keymap from a string (xkb_keymap_new_from_string) or, as a fallback,
+from rule names, keeps an xkb_state, and asks it keysyms, levels,
+consumed modifiers and the Caps Lock indicator. No xkb_compose call is
+built anywhere in WebKit.
+
+The build (tools/build-libxkbcommon.sh): the release's Meson files with
+the host's Meson, Ninja and bison (3.6 or later; the keymap grammar is
+made at build time) and tools/port-common.sh's cross file, release
+build, static, -Denable-x11=false -Denable-wayland=false
+-Denable-xkbregistry=false -Denable-tools=false -Denable-docs=false
+-Denable-bash-completion=false, with -D__TAAJ__ for every compile
+(checked). The compiled-in paths (xkb-config-root and the rest) are
+/none/...: they are never opened. The script fails unless libxkbcommon.a
+and its three headers and xkbcommon.pc are installed and no X11 or
+registry library or header; unless the library calls no getenv or
+secure_getenv and names no /usr/, /etc/, /home/ or /share/X11 path; and
+unless its keymap, state and Compose calls are there. Installed:
+OUT/lib/libxkbcommon.a (565 KB x86_64), OUT/include/xkbcommon/
+{xkbcommon,xkbcommon-compat,xkbcommon-compose,xkbcommon-keysyms,
+xkbcommon-names}.h,
+OUT/lib/pkgconfig/xkbcommon.pc.
+
+The keymaps (docs/design/webkit.md section 9, item 22): TheTaaJ keeps no
+xkeyboard-config. Its layouts are those of input/src/lib.rs, and
+input/src/xkb.rs writes each as one self-contained xkb keymap (every
+key, type, modifier and indicator in its text, nothing included) with
+an answer file, made by asking a real input::Decoder what every key
+gives with every Shift, Caps Lock and AltGr combination. The crate's
+own tests check every answer against the keymap's text by xkb's level
+rules, on the host (cargo test in input/); the boot test checks them
+with libxkbcommon itself. The build script makes them (cargo run
+--features xkb --example xkb-keymaps) and any change to the input crate
+is in its stamp, so a layout changed makes new keymaps and answers.
+
+What TheTaaJ changes (ports/libxkbcommon/libxkbcommon.patch; the policy
+under __TAAJ__, the bug fix for everyone):
+- src/context-priv.c: xkb_context_getenv returns NULL. So no
+  XKB_CONFIG_ROOT, XKB_CONFIG_EXTRA_PATH, extension paths, HOME,
+  XDG_CONFIG_HOME, XKB_DEFAULT_RULES/MODEL/LAYOUT/VARIANT/OPTIONS,
+  XKB_LOG_LEVEL, XKB_LOG_VERBOSITY, XLOCALEDIR or XCOMPOSEFILE is read:
+  nothing in a process's environment can make the library open a file.
+- src/context.c: no default include paths. A context never has pending
+  default includes, with or without XKB_CONTEXT_NO_DEFAULT_INCLUDES;
+  xkb_context_include_path_append_default (and reset_defaults) adds none
+  and returns 0 (WPE calls it and logs one error, once). A path the
+  program appends itself still works (the test's hostile includes).
+- src/xkbcomp/include.c: a keymap's include by absolute path, or with
+  %H, %S or %E, is refused (the include fails, so the keymap does).
+  Upstream fopen()s any absolute path a keymap's text names, whoever
+  wrote the text: for upstream too. FindFileInXkbPath refuses an
+  absolute name where upstream asserts: an absolute rules name given to
+  xkb_keymap_new_from_names ended the process on that assertion
+  (upstream bug). It also refuses a ".." component in any relative name
+  (a keymap's include, a rules file's include, a rules name), which
+  upstream lets reach a file outside the include paths
+  ("pc+us+../../x").
+- src/xkbcomp/rules.c: a rules file's "! include" by absolute path or
+  with %-expansions is refused, and left out as upstream leaves out one
+  it cannot find.
+- src/compose/parser.c: any include in a Compose file refuses the whole
+  table, before its path is read (%H, %L and %S would read the
+  environment and the locale's files; a relative path is opened from
+  the working directory).
+- src/compose/paths.c: no X locale directory is read (locale.alias,
+  compose.dir): every table, from a buffer or file too, resolved its
+  locale there; the name is kept as given.
+- src/compose/table.c: xkb_compose_table_new_from_locale returns NULL,
+  looking for no file.
+- src/xkbcomp/compat.c (for upstream, found by fuzzing): a global
+  indicator field upstream does not know ("indicator.foo = 1;" in a
+  keymap's compat section) stopped the process on an assertion in
+  LEDText, reachable from any keymap text; it is now named "default".
+
+The test patch (ports/libxkbcommon/libxkbcommon-tests.patch, test/ only,
+under __TAAJ__): buffercomp's %S and absolute-path keymaps must be
+refused; compose's XCOMPOSEFILE, locale and include cases must give no
+table; rulescomp's XKB_DEFAULT_* names are given directly (the same
+keymaps compiled); keysym-unicode runs in one process (no fork).
+buffercomp's refusal holds on the disk unpatched too (its keymaps name
+the host's build tree, which is not there): the boot test's own include
+checks are what show the refusals.
+
+The boot test (ports/libxkbcommon/libxkbcommon-test.c, 914 checks, the
+same on x86_64 and aarch64): the 17 keymaps compile with no message,
+and every answer (about 12000 key and modifier pairs) matches, by mask
+and by the modifier keys' actions, and again after the keymap is
+written out and compiled back; WPE's modifier code copied from
+WPEKeymapXKB.cpp (its masks, get_modifiers, translate_keyboard_state,
+get_entries_for_keyval's walk); the environment pointed at real data
+and ignored, no default paths, no Compose file by locale; hostile
+includes (absolute, %S, %E, %H, "..", an absolute rules name, rules includes,
+a chain past the depth limit, self and mutual includes); 4 MB texts of
+parentheses, braces, one name, one string and junk; a valid keymap of
+2000 keys; 3000 fuzzed keymaps and 300 fuzzed Compose tables; four
+threads; and upstream's 18 tests that apply: keysym, keysym-unicode,
+keymap, filecomp, rules-file, stringcomp, buffercomp, introspection,
+atom, utf8, state, keyseq, rulescomp, merge-modes, compose, utils,
+messages, modifiers. Not run: context, log, rules-file-includes and
+extensions-directories (they test the environment and default paths,
+which the patch removes); symbols-leak-test (Python); X11, Wayland,
+registry and tools tests (not built).
+
+On the host: the same test with AddressSanitizer and UBSan against the
+patched library (896 checks; 100000 fuzzed keymaps, 10000 Compose
+tables); libFuzzer on keymaps (seeded with the 17 keymaps and upstream's
+testcases and dictionary) for 13 minutes and on Compose tables for 2,
+which found the LEDText assertion and, once fixed, nothing more; and
+the test against the unpatched library, which fails the environment,
+default-path and include checks and stops on the absolute-rules-name
+assertion: those checks can fail.
+
+Not built, and unguarded if ever built: keymap-file-iterator.c (the
+tools' file lookup, which opens absolute paths) and libxkbregistry's
+rules XML lookup (no ".." check).
+
+For upstream: the absolute-path and ".." includes (include.c, rules.c),
+the absolute rules name's assertion, the LEDText assertion.

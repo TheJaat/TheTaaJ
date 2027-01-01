@@ -1,0 +1,153 @@
+diff --git a/test/buffercomp.c b/test/buffercomp.c
+index 2186e7b..ed9d23d 100644
+--- a/test/buffercomp.c
++++ b/test/buffercomp.c
+@@ -403,6 +403,11 @@ test_include_paths(struct xkb_context *ctx)
+         fprintf(stderr, "------\n*** %s: #%u ***\n", __func__, k);
+         keymap = test_compile_buffer(ctx, XKB_KEYMAP_FORMAT_TEXT_V1,
+                                      keymaps[k], strlen(keymaps[k]));
++#ifdef __TAAJ__
++        /* TheTaaJ refuses %-expansions and absolute paths in includes. */
++        assert(!keymap);
++        continue;
++#endif
+         assert(keymap);
+         char *got =
+             xkb_keymap_get_as_string(keymap, XKB_KEYMAP_USE_ORIGINAL_FORMAT);
+diff --git a/test/compose.c b/test/compose.c
+index d91f540..1d50022 100644
+--- a/test/compose.c
++++ b/test/compose.c
+@@ -593,6 +593,18 @@ test_XCOMPOSEFILE(struct xkb_context *ctx)
+     struct xkb_compose_table *table;
+     char *path;
+ 
++#ifdef __TAAJ__
++    /* TheTaaJ reads no environment: XCOMPOSEFILE names nothing. */
++    path = test_get_path("locale/en_US.UTF-8/Compose");
++    setenv("XCOMPOSEFILE", path, 1);
++    free(path);
++    table = xkb_compose_table_new_from_locale(ctx, "blabla",
++                                              XKB_COMPOSE_COMPILE_NO_FLAGS);
++    assert(!table);
++    unsetenv("XCOMPOSEFILE");
++    return;
++#endif
++
+     /* Error: directory */
+     path = test_get_path("locale/en_US.UTF-8");
+     setenv("XCOMPOSEFILE", path, 1);
+@@ -629,6 +641,21 @@ test_from_locale(struct xkb_context *ctx)
+     struct xkb_compose_table *table;
+     char *path;
+ 
++#ifdef __TAAJ__
++    /* TheTaaJ looks for no Compose file by locale. */
++    path = test_get_path("locale");
++    setenv("XLOCALEDIR", path, 1);
++    free(path);
++    table = xkb_compose_table_new_from_locale(ctx, "en_US.UTF-8",
++                                              XKB_COMPOSE_COMPILE_NO_FLAGS);
++    assert(!table);
++    table = xkb_compose_table_new_from_locale(ctx, "C",
++                                              XKB_COMPOSE_COMPILE_NO_FLAGS);
++    assert(!table);
++    unsetenv("XLOCALEDIR");
++    return;
++#endif
++
+     path = test_get_path("locale");
+     setenv("XLOCALEDIR", path, 1);
+     free(path);
+@@ -744,6 +771,31 @@ test_include(struct xkb_context *ctx)
+ {
+     char *path, *table_string;
+ 
++#ifdef __TAAJ__
++    /* TheTaaJ refuses every include in a Compose file: the table fails. */
++    path = test_get_path("locale/en_US.UTF-8/Compose");
++    assert(path);
++    char *tables[] = {
++        asprintf_safe("<dead_tilde> <space> : \"foo\" X\ninclude \"%s\"\n", path),
++        strdup("<dead_tilde> <space> : \"foo\" X\ninclude \"%H/x\"\n"),
++        strdup("<dead_tilde> <space> : \"foo\" X\ninclude \"%L\"\n"),
++        strdup("<dead_tilde> <space> : \"foo\" X\ninclude \"%S/en_US.UTF-8/Compose\"\n"),
++        strdup("include \"Compose\"\n<dead_tilde> <space> : \"foo\" X\n"),
++    };
++    for (size_t i = 0; i < ARRAY_SIZE(tables); i++) {
++        table_string = tables[i];
++        assert(table_string);
++        struct xkb_compose_table *table =
++            xkb_compose_table_new_from_buffer(ctx, table_string, strlen(table_string),
++                                              "", XKB_COMPOSE_FORMAT_TEXT_V1,
++                                              XKB_COMPOSE_COMPILE_NO_FLAGS);
++        assert(!table);
++        free(table_string);
++    }
++    free(path);
++    return;
++#endif
++
+     path = test_get_path("locale/en_US.UTF-8/Compose");
+     assert(path);
+ 
+diff --git a/test/keysym-unicode.c b/test/keysym-unicode.c
+index 6ba53fa..f65e5a9 100644
+--- a/test/keysym-unicode.c
++++ b/test/keysym-unicode.c
+@@ -138,6 +138,12 @@ main(int argc, char *argv[])
+         NUM_PROCESSES = 4;
+ 
+     const uint32_t max_codepoint = 0x10ffff;
++#ifdef __TAAJ__
++    /* TheTaaJ has no fork: the whole range in this one process. */
++    (void) NUM_PROCESSES;
++    test_unicode_keysyms_consistency(0, max_codepoint);
++    return EXIT_SUCCESS;
++#endif
+     const uint32_t chunk = max_codepoint / NUM_PROCESSES;
+     pid_t pids[NUM_PROCESSES];
+ 
+diff --git a/test/rulescomp.c b/test/rulescomp.c
+index 2dc12e8..31f1ef6 100644
+--- a/test/rulescomp.c
++++ b/test/rulescomp.c
+@@ -124,6 +124,16 @@ test_rmlvo(struct xkb_context *context, enum xkb_keymap_format format,
+     return ret;
+ }
+ 
++#ifdef __TAAJ__
++/*
++ * TheTaaJ reads no environment, so XKB_DEFAULT_* name nothing: where the
++ * context would take its names from them, the same names are given
++ * directly, and the same keymaps are compiled. A context that ignores
++ * the environment anyway (the last test) still sets it, unread.
++ */
++static bool taaj_names_direct = true;
++#endif
++
+ static int
+ test_rmlvo_env(struct xkb_context *ctx, enum xkb_keymap_format format,
+                const char *rules, const char *model, const char *layout,
+@@ -159,6 +169,11 @@ test_rmlvo_env(struct xkb_context *ctx, enum xkb_keymap_format format,
+     else
+         unsetenv("XKB_DEFAULT_OPTIONS");
+ 
++#ifdef __TAAJ__
++    if (taaj_names_direct)
++        ret = test_rmlvo_va(ctx, format, rules, model, layout, variant, options, ap);
++    else
++#endif
+     ret = test_rmlvo_va(ctx, format, NULL, NULL, NULL, NULL, NULL, ap);
+ 
+     va_end(ap);
+@@ -360,6 +375,9 @@ main(int argc, char *argv[])
+     xkb_context_unref(ctx);
+ 
+     ctx = test_get_context(0);
++#ifdef __TAAJ__
++    taaj_names_direct = false;
++#endif
+     assert(test_rmlvo_env(ctx, XKB_KEYMAP_FORMAT_TEXT_V1, "broken",
+                           "but", "ignored", "per", "ctx flags",
+                           KEY_A,          BOTH, XKB_KEY_a,                FINISH));

@@ -1,0 +1,292 @@
+diff --git a/src/compose/parser.c b/src/compose/parser.c
+index c854231..8a98efe 100644
+--- a/src/compose/parser.c
++++ b/src/compose/parser.c
+@@ -593,6 +593,17 @@ initial_eol:
+     }
+ 
+ include:
++#ifdef __TAAJ__
++    /*
++     * TheTaaJ: a Compose file includes nothing. An include opens any path
++     * it names (relative to the working directory, or after %H, %L and %S,
++     * which read the environment and the locale's files), so the table is
++     * refused before the path is even read.
++     */
++    scanner_err(s, XKB_ERROR_INVALID_COMPOSE_SYNTAX,
++                "include statements are not allowed on TheTaaJ");
++    goto fail;
++#endif
+     switch (tok = lex_include_string(s, table, &val)) {
+     case TOK_INCLUDE_STRING:
+         goto include_eol;
+diff --git a/src/compose/paths.c b/src/compose/paths.c
+index 02b39c8..c6de598 100644
+--- a/src/compose/paths.c
++++ b/src/compose/paths.c
+@@ -33,6 +33,23 @@ get_xlocaledir_path(struct xkb_context *ctx)
+  * such a file and return its matching value, according to @direction.
+  * @filename is relative to the xlocaledir.
+  */
++#ifdef __TAAJ__
++/*
++ * TheTaaJ: there is no X locale directory and none is read. Every table,
++ * from a file or a buffer too, resolves its locale through locale.alias
++ * here; the name is then kept as given.
++ */
++static char *
++resolve_name(struct xkb_context *ctx, const char *filename,
++             enum resolve_name_direction direction, const char *name)
++{
++    (void) ctx;
++    (void) filename;
++    (void) direction;
++    (void) name;
++    return NULL;
++}
++#else
+ static char *
+ resolve_name(struct xkb_context *ctx, const char *filename,
+              enum resolve_name_direction direction, const char *name)
+@@ -122,6 +139,7 @@ resolve_name(struct xkb_context *ctx, const char *filename,
+     unmap_file(string, string_size);
+     return match;
+ }
++#endif
+ 
+ char *
+ resolve_locale(struct xkb_context *ctx, const char *locale)
+diff --git a/src/compose/table.c b/src/compose/table.c
+index 24ed442..a8fa8bd 100644
+--- a/src/compose/table.c
++++ b/src/compose/table.c
+@@ -181,6 +181,22 @@ xkb_compose_table_new_from_locale(struct xkb_context *ctx,
+         return NULL;
+     }
+ 
++#ifdef __TAAJ__
++    /*
++     * TheTaaJ: no Compose file is looked for. The paths come from the
++     * environment (XCOMPOSEFILE, XDG_CONFIG_HOME, HOME) and the X locale
++     * directory, none of which TheTaaJ has; a table is made only from a
++     * file or buffer the program gives.
++     */
++    (void) table;
++    (void) path;
++    (void) file;
++    (void) ok;
++    log_err(ctx, XKB_ERROR_INVALID_COMPOSE_LOCALE,
++            "no Compose file for locale \"%s\": none is looked for on TheTaaJ\n",
++            locale ? locale : "(null)");
++    return NULL;
++#else
+     table = xkb_compose_table_new(ctx, locale, XKB_COMPOSE_FORMAT_TEXT_V1,
+                                   flags);
+     if (!table)
+@@ -231,6 +247,7 @@ found_path:
+ 
+     free(path);
+     return table;
++#endif
+ }
+ 
+ const xkb_keysym_t *
+diff --git a/src/context-priv.c b/src/context-priv.c
+index 3e50f3a..bc845f4 100644
+--- a/src/context-priv.c
++++ b/src/context-priv.c
+@@ -21,11 +21,22 @@
+ char *
+ xkb_context_getenv(struct xkb_context *ctx, const char *name)
+ {
++#ifdef __TAAJ__
++    /*
++     * TheTaaJ: the environment is never read. No include path, default
++     * rule name, log level or Compose file comes from it, so nothing a
++     * process's environment says can make the library open a file.
++     */
++    (void) ctx;
++    (void) name;
++    return NULL;
++#else
+     if (ctx->use_secure_getenv) {
+         return secure_getenv(name);
+     } else {
+         return getenv(name);
+     }
++#endif
+ }
+ 
+ bool
+diff --git a/src/context.c b/src/context.c
+index 873c670..ebaabf6 100644
+--- a/src/context.c
++++ b/src/context.c
+@@ -126,6 +126,8 @@ xkb_context_include_path_get_versioned_extensions_path(struct xkb_context *ctx)
+ #endif
+ }
+ 
++/* TheTaaJ: only append_default reads the extensions directories. */
++#ifndef __TAAJ__
+ static int
+ compare_str(const void *a, const void *b)
+ {
+@@ -223,6 +225,7 @@ err:
+ 
+     return ret;
+ }
++#endif /* !__TAAJ__ */
+ #endif
+ 
+ const char *
+@@ -242,6 +245,16 @@ xkb_context_include_path_get_system_path(struct xkb_context *ctx)
+ int
+ xkb_context_include_path_append_default(struct xkb_context *ctx)
+ {
++#ifdef __TAAJ__
++    /*
++     * TheTaaJ: there are no default include paths. No XKB data is kept on
++     * the disk; keymaps are given whole (xkb_keymap_new_from_string), and
++     * a path is searched only if the program appends it itself.
++     */
++    log_dbg(ctx, XKB_LOG_MESSAGE_NO_ID,
++            "No default include paths on TheTaaJ\n");
++    return 0;
++#else
+     /*
+      * We do not call `xkb_context_init_includes()` here, because either
+      * we already initialized the includes paths or we are doing it now.
+@@ -337,6 +350,7 @@ xkb_context_include_path_append_default(struct xkb_context *ctx)
+     }
+ 
+     return ret;
++#endif
+ }
+ 
+ /**
+@@ -535,7 +549,12 @@ xkb_context_new(enum xkb_context_flags flags)
+      * unlikely and would have already triggered issues when the `%`-expansion
+      * is used.
+      */
++#ifdef __TAAJ__
++    /* TheTaaJ: no default include paths, with or without the flag. */
++    ctx->pending_default_includes = false;
++#else
+     ctx->pending_default_includes = !(flags & XKB_CONTEXT_NO_DEFAULT_INCLUDES);
++#endif
+     darray_init(ctx->includes);
+     darray_init(ctx->failed_includes);
+ 
+diff --git a/src/xkbcomp/compat.c b/src/xkbcomp/compat.c
+index 057bec9..7fe5b2e 100644
+--- a/src/xkbcomp/compat.c
++++ b/src/xkbcomp/compat.c
+@@ -103,13 +103,16 @@ ReportSIBadType(CompatInfo *info, SymInterpInfo *si, const char *field,
+ static const char*
+ LEDText(CompatInfo *info, LedInfo *ledi)
+ {
+-    if (ledi == &info->default_led) {
+-        assert(xkb_atom_text(info->ctx, ledi->led.name) == NULL);
++    /*
++     * A global "indicator.FIELD = ...;" is set on an unnamed copy of the
++     * default map (HandleGlobalVar), not on info->default_led itself, so
++     * a name can be missing there too: an unknown FIELD then stopped the
++     * process on an assertion (or, with NDEBUG, printed a NULL string).
++     */
++    const char *name = xkb_atom_text(info->ctx, ledi->led.name);
++    if (ledi == &info->default_led || !name)
+         return "default";
+-    } else {
+-        assert(xkb_atom_text(info->ctx, ledi->led.name) != NULL);
+-        return xkb_atom_text(info->ctx, ledi->led.name);
+-    }
++    return name;
+ }
+ 
+ static inline bool
+diff --git a/src/xkbcomp/include.c b/src/xkbcomp/include.c
+index 74f832d..3a1cfc1 100644
+--- a/src/xkbcomp/include.c
++++ b/src/xkbcomp/include.c
+@@ -324,6 +324,31 @@ FindFileInXkbPath(struct xkb_context *ctx, const char* parent_file_name,
+                   bool required)
+ {
+     /* We do not handle absolute paths here */
++#ifdef __TAAJ__
++    /*
++     * TheTaaJ: a rules name from the caller (xkb_keymap_new_from_names)
++     * reaches here unchecked, and an absolute one ended the process on
++     * the assertion below: it is refused instead. And every relative name
++     * (a keymap's include, a rules file's, a rules name) stays inside the
++     * include paths: a ".." component is refused, or "pc+../../x" would
++     * open a file outside them.
++     */
++    bool dot_dot = false;
++    for (size_t at = 0; at < name_len; ) {
++        size_t end = at;
++        while (end < name_len && name[end] != '/')
++            end++;
++        if (end - at == 2 && name[at] == '.' && name[at + 1] == '.')
++            dot_dot = true;
++        at = end + 1;
++    }
++    if (is_absolute_path(name) || dot_dot) {
++        log_err(ctx, XKB_ERROR_INVALID_PATH,
++                "File \"%.*s\" refused: not a name in the include paths\n",
++                (unsigned int) name_len, name);
++        return NULL;
++    }
++#endif
+     assert(!is_absolute_path(name));
+ 
+     FILE *file = NULL;
+@@ -392,6 +417,22 @@ ProcessIncludeFile(struct xkb_context *ctx, const IncludeStmt *stmt,
+     const char *stmt_file = stmt->file;
+     size_t stmt_file_len = strlen(stmt_file);
+ 
++#ifdef __TAAJ__
++    /*
++     * TheTaaJ: a keymap names only files in the include paths the program
++     * appended itself. An absolute path would open any file the process
++     * can read, whatever the keymap's text came from, and %H, %S and %E
++     * come from the environment and the default paths, which TheTaaJ
++     * never reads; both are refused.
++     */
++    if (is_absolute_path(stmt_file) || memchr(stmt_file, '%', stmt_file_len)) {
++        log_err(ctx, XKB_ERROR_INVALID_PATH,
++                "Include \"%s\" refused: absolute paths and %%-expansions "
++                "are not allowed on TheTaaJ\n", stmt_file);
++        return NULL;
++    }
++#endif
++
+     /* Process %-expansion, if any */
+     // FIXME: use parent file name instead of “(unknow)”.
+     const ssize_t expanded = expand_path(ctx, "(unknown)",
+diff --git a/src/xkbcomp/rules.c b/src/xkbcomp/rules.c
+index 2d7246b..537ea9f 100644
+--- a/src/xkbcomp/rules.c
++++ b/src/xkbcomp/rules.c
+@@ -594,6 +594,22 @@ matcher_include(struct matcher *m, struct scanner *parent_scanner,
+     const char *stmt_file = inc.start;
+     size_t stmt_file_len = inc.len;
+ 
++#ifdef __TAAJ__
++    /*
++     * TheTaaJ: as in a keymap's includes (include.c), an absolute path and
++     * %H, %S and %E are refused; the include is then left out, as upstream
++     * leaves out one it cannot find.
++     */
++    if (stmt_file_len == 0 || is_absolute_path(stmt_file) ||
++        memchr(stmt_file, '%', stmt_file_len)) {
++        scanner_err(parent_scanner, XKB_ERROR_INVALID_PATH,
++                    "include \"%.*s\" refused: absolute paths and "
++                    "%%-expansions are not allowed on TheTaaJ",
++                    (unsigned int) stmt_file_len, stmt_file);
++        return;
++    }
++#endif
++
+     /* Process %-expansion, if any */
+     char buf[PATH_MAX] = {0};
+     const ssize_t expanded = expand_path(m->ctx, parent_scanner->file_name,

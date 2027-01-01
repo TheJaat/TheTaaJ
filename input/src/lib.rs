@@ -42,6 +42,10 @@ pub mod pty;
 pub mod serial;
 pub mod touch;
 pub mod usb;
+// The layouts as xkb keymaps, for WebKit (webkit-1): made on the host
+// only, by examples/xkb-keymaps.rs and the tests.
+#[cfg(any(test, feature = "xkb"))]
+pub mod xkb;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {

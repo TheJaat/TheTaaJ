@@ -492,6 +492,39 @@ GLib's configure requires both. It looks for ngettext as a function, and it incl
   - upstream's four tests that need no display.
   - Without the patch, the build's name check fails. With that check skipped, the boot test fails 4 checks.
 
+### libxkbcommon 1.13.3, and the layouts as keymaps
+
+- **Why:** WPE's WPEKeymapXKB reads every key through libxkbcommon: a keymap compiled from a string, a state, keysyms, levels, consumed modifiers and the Caps Lock indicator. WebKit calls no xkb_compose function.
+- **Checked:** xkbcommon.org publishes no tarballs now and the tag is not signed. GitHub's archive of the tag is the same as a clone of commit 0d62b9dd (diff -r); its SHA-256 is pinned.
+- **Keymaps** (design §9 item 22): made from input/src/lib.rs, with no xkeyboard-config on the disk. input/src/xkb.rs (the `xkb` feature, built on the host only) writes each of the 17 layouts as one self-contained keymap. It also writes an answer file, made by asking a real Decoder what every key gives with every Shift, Caps Lock and AltGr combination. How the keymap matches the Decoder:
+  - Lock is in every character key's type, so xkb's own capitals rule never applies and Caps Lock flips only capital pairs;
+  - an empty level has no symbol;
+  - the five dead keys are xkb's dead keysyms;
+  - the right Alt is ISO_Level3_Shift or Alt_R;
+  - Colemak's Caps Lock is a BackSpace;
+  - Meta and Alt are both Mod1.
+- **The check between the two:** a cargo test in input/ reads every answer against the keymap's text by xkb's level rules. A changed capitals rule fails it, tried by hand. The boot test checks the same with libxkbcommon. The build script puts the whole input crate in its stamp, so a layout changed makes new keymaps.
+- **Patched:**
+  - no environment;
+  - no default include paths;
+  - includes by absolute path, with %H, %S or %E, or with a ".." component refused, in keymaps and in rules;
+  - no include in a Compose file, no locale files read, no Compose file by locale;
+  - two upstream assertions fixed: an absolute rules name, and an unknown global indicator field (found by libFuzzer).
+  - A small test patch turns what three upstream tests asked of the environment into refusals, and runs keysym-unicode without fork.
+- **The test** (914 checks, the same on x86_64 and aarch64):
+  - all 17 keymaps compile, and every answer matches: by mask, by the modifier keys' actions, and after the keymap is written out and compiled back;
+  - WPE's modifier code, copied from WPEKeymapXKB.cpp;
+  - the environment pointed at real data and ignored;
+  - hostile includes, huge and deeply nested texts, fuzzed keymaps and Compose tables, four threads;
+  - 18 of upstream's tests.
+  - On the host: ASan and UBSan with 100000 fuzzed keymaps, and libFuzzer for 15 minutes. Against the unpatched library the environment, path and include checks fail, and the absolute rules name stops it on upstream's assertion.
+- **A bug in the test, found in the boot:** the thread part failed one check on aarch64 only. The test's path helper kept its result in shared static buffers, and the threads' answer files were read through it. Each caller now has its own buffer.
+- **Review:** one round, nothing blocking. Its notes are taken: a ".." component reached a file outside an appended include path (upstream behaviour; now refused, and checked against the same file inside), an absolute-path check that could not fail was removed, the threads part is guarded against no layouts, and buffercomp's refusal is noted as holding unpatched on the disk.
+- **Findings:**
+  - WebKit patch list items 7 (an unchecked modifier index is shifted) and 8 (the fallback keymap from names always fails on TheTaaJ, and its state is made from NULL).
+  - The integration list's keymap item: the platform gives its own keymap. WPE's get_modifiers never reports Meta or a consumed Caps Lock, on any keymap.
+  - libc: imaxabs (the section below).
+
 ### libc: imaxabs and imaxdiv
 
 libxkbcommon's expr.c calls `imaxabs`, which `inttypes.h` lacked. It now has C99's pair, `imaxabs` and `imaxdiv` with `imaxdiv_t`: llabs and lldiv for intmax_t, which is int64_t on every machine.

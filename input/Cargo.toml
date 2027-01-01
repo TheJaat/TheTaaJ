@@ -10,3 +10,13 @@ abi = { path = "../kernel/abi" }
 script = { path = "../script" }
 # The big dictionary (K234, imedict): read by `ime` from the disk and given here.
 imedict = { path = "../imedict" }
+
+[features]
+# The layouts as xkb keymaps (src/xkb.rs), for WebKit's libxkbcommon
+# (webkit-1): made on the host by examples/xkb-keymaps.rs, never built
+# into TheTaaJ's programs.
+xkb = []
+
+[[example]]
+name = "xkb-keymaps"
+required-features = ["xkb"]
