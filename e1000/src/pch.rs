@@ -448,6 +448,29 @@ pub mod mdi {
 /// E1000_GEN_POLL_TIMEOUT * 3 times 50 us, about 96 ms.
 pub const MDI_WAIT: u64 = 10;
 
+/// One MDI transaction on the MAC's MDIC register, as Linux's
+/// `e1000e_read_phy_reg_mdic` and `..._write_phy_reg_mdic` do it: the
+/// operation written, then MDIC read until READY for at most MDI_WAIT.
+/// Some(data) (a read's; a write's is not) if it ended without ERROR and
+/// answered for the register asked; None otherwise. `register` is masked
+/// to its five bits, `addr` to its five. The same register, bits and
+/// wait on igb's cards (igb-1), whose PHY code uses it too.
+pub fn mdic_transaction<B: Bus>(bus: &mut B, addr: u32, register: u32, write: Option<u16>) -> Option<u16> {
+    let register = register & mdi::MAX_REG;
+    let op = match write {
+        Some(data) => u32::from(data) | mdi::OP_WRITE,
+        None => mdi::OP_READ,
+    };
+    bus.write(mdi::MDIC, op | (register << mdi::REG_SHIFT) | ((addr & 0x1F) << mdi::PHY_SHIFT));
+    let mut mdic = 0;
+    wait(bus, MDI_WAIT, |bus| {
+        mdic = bus.read(mdi::MDIC);
+        mdic & mdi::READY != 0
+    });
+    let good = mdic & mdi::READY != 0 && mdic & mdi::ERROR == 0 && (mdic & mdi::REG_MASK) >> mdi::REG_SHIFT == register;
+    good.then_some(mdic as u16)
+}
+
 /// Why the PHY could not be reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhyError {
@@ -482,19 +505,8 @@ impl Phy {
         let register = register & mdi::MAX_REG;
         let retries = if self.retry_enabled { self.retry_count } else { 0 };
         for attempt in 0..=retries {
-            let op = match write {
-                Some(data) => u32::from(data) | mdi::OP_WRITE,
-                None => mdi::OP_READ,
-            };
-            bus.write(mdi::MDIC, op | (register << mdi::REG_SHIFT) | (self.addr << mdi::PHY_SHIFT));
-            let mut mdic = 0;
-            wait(bus, MDI_WAIT, |bus| {
-                mdic = bus.read(mdi::MDIC);
-                mdic & mdi::READY != 0
-            });
-            let good = mdic & mdi::READY != 0 && mdic & mdi::ERROR == 0 && (mdic & mdi::REG_MASK) >> mdi::REG_SHIFT == register;
-            if good {
-                return Ok(mdic as u16);
+            if let Some(data) = mdic_transaction(bus, self.addr, register, write) {
+                return Ok(data);
             }
             if attempt != retries {
                 // mdelay(10) between tries.
