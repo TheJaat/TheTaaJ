@@ -41,8 +41,10 @@
 //! would find room (abi::wait::WRITABLE), without waiting.
 
 use crate::descriptors::{broken_pipe, fail, with, Open};
-use crate::errno::{EAGAIN, EFAULT, EINTR, EINVAL, EMFILE, EPIPE, EIO, ENFILE, ENOMEM};
+use crate::errno::{EAGAIN, EBADMSG, EFAULT, EINTR, EINVAL, EMFILE, EPIPE, EIO, ENFILE, ENOMEM};
 use crate::interrupt::Unless;
+use crate::passing::{Adopted, Arrivals};
+use abi::stream::Rights;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -135,19 +137,33 @@ impl Reader {
     /// whole message when the channel refuses to cut it (BufferTooSmall).
     /// `receive` makes it, waiting (interrupt::receive) or not; what it
     /// says is handed back for `take_in`.
-    fn receive_into(held: &mut Held, asked: usize, mut receive: impl FnMut(&mut [u8]) -> Result<(usize, usize), Error>) -> Result<(usize, usize), Error> {
+    ///
+    /// Every receive has room for a message's handles (webkit-1, design
+    /// webkit.md §10), and a stream takes none: whatever came is closed
+    /// (`Arrivals`). A message with handles - only a raw send makes one
+    /// on a stream - read with no room for them was refused
+    /// (BufferTooSmall) and read as the end.
+    fn receive_into(held: &mut Held, asked: usize, mut receive: impl FnMut(&mut [u8], &mut [Handle]) -> Result<(usize, usize), Error>) -> Result<(usize, usize), Error> {
         held.taken = 0;
         held.length = 0;
-        match receive(&mut held.room[..asked]) {
-            Err(Error::BufferTooSmall) => receive(&mut held.room),
+        let mut arrivals = Arrivals::new();
+        let received = match receive(&mut held.room[..asked], arrivals.room()) {
+            Err(Error::BufferTooSmall) => receive(&mut held.room, arrivals.room()),
             received => received,
+        };
+        if let Ok((_, count)) = received {
+            arrivals.came(count);
         }
+        received
     }
 
     /// What one receive into `held.room` brought, taken in: a DATA
     /// message's bytes held, the end (the peer gone, or a pair's
     /// PAIR_SHUT) noted; anything else is not part of the stream.
-    fn take_in(&self, held: &mut Held, received: Result<(usize, usize), Error>) {
+    /// EMFILE if this program's handle table had no room for the
+    /// message's handles: the kernel left it where it was, and it is not
+    /// the end (§10) - it is read once descriptors are closed.
+    fn take_in(&self, held: &mut Held, received: Result<(usize, usize), Error>) -> Result<(), c_int> {
         match received {
             Ok((length, _)) if length > 1 && held.room[0] == abi::stream::DATA => {
                 held.taken = 1;
@@ -155,8 +171,10 @@ impl Reader {
             }
             Ok((1, _)) if self.pair && held.room[0] == PAIR_SHUT => held.ended = true,
             Ok(_) => {} // empty, or not part of the stream
+            Err(Error::TooManyHandles) => return Err(EMFILE),
             Err(_) => held.ended = true,
         }
+        Ok(())
     }
 
     /// Whether bytes taken from the channel wait here to be read. A
@@ -179,60 +197,74 @@ impl Reader {
     /// A read as `read(2)` makes it: `read`'s, or with O_NONBLOCK
     /// `read_now`'s - EAGAIN for nothing there yet.
     pub(crate) fn read_as_asked(&self, out: &mut [u8]) -> isize {
-        if !self.nonblocking.load(Ordering::Relaxed) {
-            return self.read(out);
-        }
-        match self.read_now(out) {
-            Some(n) => n as isize,
-            None => fail(EAGAIN),
-        }
+        let read = if self.nonblocking.load(Ordering::Relaxed) { self.read_now(out) } else { self.read(out) };
+        read.map_or_else(fail, |n| n as isize)
     }
 
-    /// As `read`, but never waiting: None if nothing is there now - or
+    /// As `read`, but never waiting: EAGAIN if nothing is there now - or
     /// if another thread is reading this end (it holds the bytes, and
     /// is waiting for the next message itself).
-    pub(crate) fn read_now(&self, out: &mut [u8]) -> Option<usize> {
-        let mut held = self.held.try_lock()?;
+    pub(crate) fn read_now(&self, out: &mut [u8]) -> Result<usize, c_int> {
+        let mut held = self.held.try_lock().ok_or(EAGAIN)?;
         loop {
             if held.has_bytes() {
-                return Some(held.hand_out(out));
+                return Ok(held.hand_out(out));
             }
             if held.ended {
-                return Some(0);
+                return Ok(0);
             }
             // A message, or the end, there now: the receive below does
             // not wait.
             if !matches!(taaj::poll(&[self.channel.0]), Ok(Some(_))) {
-                return None;
+                return Err(EAGAIN);
             }
-            let received = Self::receive_into(&mut held, asked_room(out.len()), |room| taaj::receive(self.channel.0, room, &mut []));
-            self.take_in(&mut held, received);
+            let received = Self::receive_into(&mut held, asked_room(out.len()), |room, handles| taaj::receive(self.channel.0, room, handles));
+            self.take_in(&mut held, received)?;
         }
     }
 
     /// Up to `out.len()` bytes, waiting until there are some; 0 at the
-    /// end, when every writer has closed its end and all was read. -1
-    /// with EINTR if a handler installed without SA_RESTART ran on this
-    /// thread while it waited (eintr-1, interrupt.rs).
-    pub(crate) fn read(&self, out: &mut [u8]) -> isize {
+    /// end, when every writer has closed its end and all was read.
+    /// EINTR if a handler installed without SA_RESTART ran on this
+    /// thread while it waited (eintr-1, interrupt.rs); EMFILE if a
+    /// message's handles found no room (`take_in`).
+    pub(crate) fn read(&self, out: &mut [u8]) -> Result<usize, c_int> {
         let unless = Unless::restartable();
         let mut held = self.held.lock();
         loop {
             if held.has_bytes() {
-                return held.hand_out(out) as isize;
+                return Ok(held.hand_out(out));
             }
             if held.ended {
-                return 0;
+                return Ok(0);
             }
             // A message or the end, or the handler's EINTR - waited for
             // in the receive (k264-6: interrupt::receive says why). No
             // more than was asked for (`asked_room`).
-            let received = Self::receive_into(&mut held, asked_room(out.len()), |room| crate::interrupt::receive(self.channel.0, room, &unless));
+            let received = Self::receive_into(&mut held, asked_room(out.len()), |room, handles| crate::interrupt::receive(self.channel.0, room, handles, &unless));
             if received == Err(Error::Interrupted) {
-                return fail(EINTR);
+                return Err(EINTR);
             }
-            self.take_in(&mut held, received);
+            self.take_in(&mut held, received)?;
         }
+    }
+}
+
+/// What one record read brought (`Reader::read_record`): how many bytes
+/// were given, and whether the record had more than fitted (MSG_TRUNC;
+/// the rest is dropped).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Record {
+    pub(crate) length: usize,
+    pub(crate) truncated: bool,
+}
+
+impl Record {
+    /// `data` given to `out`, as much as fits.
+    fn give(out: &mut [u8], data: &[u8]) -> Record {
+        let length = out.len().min(data.len());
+        out[..length].copy_from_slice(&data[..length]);
+        Record { length, truncated: length < data.len() }
     }
 }
 
@@ -240,41 +272,70 @@ impl Reader {
     /// One whole message read as a record (unix-named-1: a
     /// SOCK_SEQPACKET pair's end, a plain channel): its bytes, as many as
     /// fit in `out` - the rest dropped, as Linux drops what a
-    /// SOCK_SEQPACKET read has no room for - or 0 at the end (the peer
-    /// gone, or its PAIR_SHUT). `dont_wait`: EAGAIN if nothing is there
-    /// now, or another thread is reading. Waiting, a handler without
-    /// SA_RESTART ends it: EINTR. Records are not read in parts: the
-    /// message lands in `Held`'s room (not on the stack, signal-safe-1)
-    /// and is never held there.
-    pub(crate) fn read_record(&self, out: &mut [u8], dont_wait: bool) -> Result<usize, c_int> {
+    /// SOCK_SEQPACKET read has no room for (`Record::truncated`) - or 0
+    /// at the end (the peer gone, or its PAIR_SHUT). `dont_wait`: EAGAIN
+    /// if nothing is there now, or another thread is reading. Waiting, a
+    /// handler without SA_RESTART ends it: EINTR. Records are not read in
+    /// parts: the message lands in `Held`'s room (not on the stack,
+    /// signal-safe-1) and is never held there.
+    ///
+    /// A RIGHTS record (webkit-1, design webkit.md §10: sendmsg's
+    /// SCM_RIGHTS) gives its data the same way, and its descriptors to
+    /// `adopted` - adopted from the peer, not yet numbered - if the
+    /// caller asks for them (recvmsg with a control buffer); else they
+    /// are closed, as Linux drops descriptors a plain read does not ask
+    /// for. Every receive has room for a message's most handles, and any
+    /// not adopted is closed (`Arrivals`): a DATA or shut record, or one
+    /// of a kind not known, that a raw send made with handles leaves
+    /// none behind. A RIGHTS record whose head is not sound (its count,
+    /// its lengths: where its data starts is not known) is dropped,
+    /// every handle closed: EBADMSG. No room in this program's handle
+    /// table for a record's handles: EMFILE, the record left where it
+    /// is - not the end, as it was - so that it is read once
+    /// descriptors are closed.
+    pub(crate) fn read_record(&self, out: &mut [u8], dont_wait: bool, mut adopted: Option<&mut Adopted>) -> Result<Record, c_int> {
         let unless = Unless::restartable();
         let mut guard = if dont_wait { self.held.try_lock().ok_or(EAGAIN)? } else { self.held.lock() };
         let held = &mut *guard;
         // Bytes a read of the stream left (a record end read as a
         // stream, then as records): theirs first, as one record.
         if held.has_bytes() {
-            let n = held.hand_out(out);
+            let record = Record::give(out, &held.room[held.taken..held.length]);
             held.taken = held.length;
-            return Ok(n);
+            return Ok(record);
         }
         loop {
             if held.ended {
-                return Ok(0);
+                return Ok(Record { length: 0, truncated: false });
             }
             if dont_wait && !matches!(taaj::poll(&[self.channel.0]), Ok(Some(_))) {
                 return Err(EAGAIN);
             }
-            let message = &mut held.room;
-            match crate::interrupt::receive(self.channel.0, message, &unless) {
-                Ok((length, _)) if length >= 1 && message[0] == abi::stream::DATA => {
-                    let n = out.len().min(length - 1);
-                    out[..n].copy_from_slice(&message[1..1 + n]);
-                    return Ok(n);
+            let mut arrivals = Arrivals::new();
+            let length = match crate::interrupt::receive(self.channel.0, &mut held.room, arrivals.room(), &unless) {
+                Ok((length, count)) => {
+                    arrivals.came(count);
+                    length
                 }
-                Ok((1, _)) if message[0] == PAIR_SHUT => held.ended = true,
-                Ok(_) => {} // not part of the stream
                 Err(Error::Interrupted) => return Err(EINTR),
-                Err(_) => held.ended = true,
+                Err(Error::TooManyHandles) => return Err(EMFILE),
+                Err(_) => {
+                    held.ended = true;
+                    continue;
+                }
+            };
+            let message = &held.room[..length];
+            match message.first() {
+                Some(&abi::stream::DATA) => return Ok(Record::give(out, &message[1..])),
+                Some(&abi::stream::RIGHTS) => {
+                    let rights = Rights::decode(message, arrivals.count()).ok_or(EBADMSG)?;
+                    if let Some(adopted) = adopted.as_deref_mut() {
+                        adopted.take(&rights, &mut arrivals);
+                    }
+                    return Ok(Record::give(out, rights.data()));
+                }
+                Some(&PAIR_SHUT) if length == 1 => held.ended = true,
+                _ => {} // not part of the stream
             }
         }
     }
@@ -308,7 +369,14 @@ impl Reader {
             held.length = 0;
             match taaj::receive(self.channel.0, &mut held.room[..1], &mut []) {
                 Err(Error::BufferTooSmall) => return Some((true, false)),
-                received => self.take_in(&mut held, received),
+                received => {
+                    // (No handles fit: one with any is BufferTooSmall,
+                    // above, before the kernel looks for room for them.
+                    // Were it EMFILE, a read would say so: readable.)
+                    if self.take_in(&mut held, received).is_err() {
+                        return Some((true, false));
+                    }
+                }
             }
         }
     }

@@ -206,13 +206,24 @@ mod waits {
     /// pipe read by several programs in turn (multiprocessing.Pool's
     /// task pipe, its workers taking a lock first) lost its messages
     /// to that - Pool.map hung after its first task. Any other error is
-    /// the kernel's (the peer gone: PeerClosed).
-    pub(crate) fn receive(channel: Handle, buffer: &mut [u8], unless: &Unless) -> Result<(usize, usize), Error> {
+    /// the kernel's (the peer gone: PeerClosed; no room in this
+    /// program's handle table for the message's handles, TooManyHandles,
+    /// the message left where it was). `handles`: room for the handles
+    /// a message brings (webkit-1: every receive on a pipe or a pair
+    /// has room for a message's most, and closes what it does not use).
+    pub(crate) fn receive(channel: Handle, buffer: &mut [u8], handles: &mut [Handle], unless: &Unless) -> Result<(usize, usize), Error> {
         loop {
             if unless.ran() && !matches!(taaj::poll(&[channel]), Ok(Some(_))) {
                 return Err(Error::Interrupted);
             }
-            let packed = abi::decode(taaj::syscall5(abi::call::CHANNEL_RECEIVE, channel, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0, 0));
+            let packed = abi::decode(taaj::syscall5(
+                abi::call::CHANNEL_RECEIVE,
+                channel,
+                buffer.as_mut_ptr() as u64,
+                buffer.len() as u64,
+                handles.as_mut_ptr() as u64,
+                handles.len() as u64,
+            ));
             match packed {
                 Err(Error::Interrupted) => {}
                 Err(error) => return Err(error),

@@ -17,6 +17,10 @@
  *     page made code before anything was written in it is zeros (a
  *     jump there faults too: SIGSEGV, or SIGILL where zeros are an
  *     undefined instruction).
+ *   - frozen (webkit-1, taaj_freeze): a page frozen read-only is never
+ *     made code - mprotect EACCES, the kernel asked directly with every
+ *     handle below 256 (the jit handle among them) AccessDenied - and
+ *     code is never frozen (EINVAL).
  * Without it (jitdeny: the same program, with no manifest): every
  * PROT_EXEC is EACCES, and the code never runs - and the kernel, asked
  * directly past libc with every handle number below 256, refuses each
@@ -329,6 +333,23 @@ int main(void)
         check(mprotect(mapped, page, PROT_READ | PROT_WRITE) == -1 && errno == EACCES, "mmap's code made writable");
         check(munmap(mapped, page) == 0, "code unmapped");
     }
+
+    /* Frozen (webkit-1): a page frozen read-only is never made code,
+     * with the jit handle or without, by libc or by the kernel asked
+     * directly - and code is never frozen. */
+    unsigned char *frozen = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(frozen != MAP_FAILED && write_return(frozen, 5) > 0 && taaj_freeze(frozen, page, PROT_READ) == 0,
+          "a page with code written in it not frozen");
+    errno = 0;
+    check(frozen != MAP_FAILED && mprotect(frozen, page, PROT_READ | PROT_EXEC) == -1 && errno == EACCES,
+          "a frozen page made code, with the jit handle");
+    check(frozen != MAP_FAILED && no_handle_makes_code(frozen, page, ACCESS_DENIED),
+          "the kernel made a frozen page code, with some handle - the jit handle among them");
+    check(frozen != MAP_FAILED && call_faults(frozen, &value), "a frozen page's bytes ran");
+    errno = 0;
+    check(taaj_freeze(second, page, PROT_READ) == -1 && errno == EINVAL && !call_faults(second, &value) && value == 7,
+          "code frozen, or changed by the refusal");
+    printf(NAME ": frozen pages never become code, and code is never frozen\n");
 #else
     /* No jit handle: every PROT_EXEC refused, and nothing runs. */
     errno = 0;

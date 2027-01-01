@@ -184,6 +184,12 @@ extern "C" {
 intmax_t strtoimax(const char *text, char **end, int base);
 uintmax_t strtoumax(const char *text, char **end, int base);
 
+/* C99's other two (libxkbcommon uses imaxabs): llabs and lldiv for
+ * intmax_t. imaxabs(INTMAX_MIN), as llabs(LLONG_MIN), is undefined. */
+typedef struct { intmax_t quot, rem; } imaxdiv_t;
+intmax_t imaxabs(intmax_t number);
+imaxdiv_t imaxdiv(intmax_t numerator, intmax_t denominator);
+
 #ifdef __cplusplus
 }
 #endif

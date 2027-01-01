@@ -106,6 +106,22 @@
  * An object's size is set once, by its first ftruncate; another size
  * after that fails (ENOTSUP). close keeps its mappings.
  *
+ * shm_open(SHM_ANON, O_RDWR, mode) (FreeBSD's, close-on-exec) and
+ * memfd_create(name, flags) (Linux's; MFD_CLOEXEC the only flag - no
+ * sealing): an object with no name, the program's own, made when
+ * ftruncate sizes it (once, as above, up to 4 GiB) - no file service is
+ * asked. It lives while a descriptor or a mapping of it does. As for a
+ * named object, read and write are EBADF and lseek ESPIPE: it is mapped.
+ *
+ * taaj_shm_readonly(fd) (TheTaaJ's own, webkit-1): a new descriptor of
+ * the same object that can only read - O_RDONLY, refused a writable
+ * MAP_SHARED mapping (EACCES) and ftruncate (EINVAL), and so in every
+ * program it is handed to (posix_spawn, sendmsg's SCM_RIGHTS), since
+ * rights only shrink. Close-on-exec, the lowest free number. EBADF if
+ * fd is not open, EINVAL if it is no shared memory object or not yet
+ * sized, EMFILE with the table full. WebKit's read-only shared memory
+ * handles are made with it.
+ *
  * munmap with a mapping's start and its whole length gives it back,
  * address space and every page. Asked for part of one, it gives that
  * part's memory back and puts it out of reach (a touch faults, as on
@@ -119,9 +135,47 @@
  * of reach keeps its bytes. madvise(MADV_DONTNEED) gives a range's
  * memory back, and each page reads as zeros when next touched (for a
  * mapped file too: its bytes are not read in again); the other advice
- * changes nothing. Memory
+ * changes nothing - MADV_FREE, MADV_DONTDUMP and MADV_DODUMP included
+ * (Linux's numbers; libpas gives them). Memory
  * touched past the program's limit (setrlimit's RLIMIT_AS) ends the
- * program, "out of memory". The numbers are Linux's. */
+ * program, "out of memory". The numbers are Linux's.
+ *
+ * TheTaaJ's own, for JavaScriptCore (webkit-1):
+ *
+ * taaj_mmap_aligned(length, alignment)
+ *                      anonymous private read-write memory, as
+ *                      mmap(MAP_PRIVATE | MAP_ANONYMOUS) gives, whose
+ *                      start is a multiple of `alignment`: a power of
+ *                      two from the page size to TAAJ_MMAP_ALIGN_MAX (64
+ *                      GiB), else EINVAL. One reservation of the kernel
+ *                      (MEMORY_RESERVE's alignment), nothing trimmed: a
+ *                      64 GiB Gigacage on a 64 GiB boundary takes 64 GiB
+ *                      of address space and no memory. MAP_FAILED with
+ *                      errno: ENOMEM if the kernel refuses (no room, a
+ *                      machine whose address space cannot hold it, or a
+ *                      kernel too old for the alignment). munmap,
+ *                      mprotect and madvise take it as any mapping
+ * taaj_freeze(address, length, protection)
+ *                      the pages read-only (PROT_READ) or out of reach
+ *                      (PROT_NONE) for good - WTF's permanentlyFreezePages:
+ *                      MEMORY_PROTECT's FROZEN. Whole pages of anonymous
+ *                      memory (mmap's, taaj_mmap_aligned's - not malloc's,
+ *                      whose pieces may be swap), or of the program's own
+ *                      initialised and zeroed data (.data, .bss - not its
+ *                      code, constants or RELRO). 0, or -1 with EINVAL:
+ *                      another protection, not whole pages, not such
+ *                      memory, a freeze to more than a page already has,
+ *                      one that would leave more than 16 separate
+ *                      frozen ranges of the program's data (the kernel
+ *                      keeps at most 16), or a kernel too old for it. Afterwards only
+ *                      taaj_freeze again, with the same protection or
+ *                      less (PROT_READ to PROT_NONE), is taken: mprotect
+ *                      of a frozen page - to anything, PROT_EXEC too -
+ *                      madvise(MADV_DONTNEED) of it, and munmap of its
+ *                      mapping, whole or in part, fail with EACCES, and
+ *                      the mapping stays as it was. A system call is
+ *                      refused a frozen page to write (EFAULT), as any
+ *                      read-only page */
 
 #ifndef _SYS_MMAN_H
 #define _SYS_MMAN_H
@@ -142,6 +196,9 @@ extern "C" {
 #define MAP_FIXED 0x10
 #define MAP_ANONYMOUS 0x20
 #define MAP_ANON MAP_ANONYMOUS
+/* A file mapping, as opposed to MAP_ANONYMOUS: 0, as on Linux (the
+ * historical BSD name; WebKit passes it). */
+#define MAP_FILE 0
 #define MAP_NORESERVE 0x4000
 
 #define MAP_FAILED ((void *)-1)
@@ -155,6 +212,9 @@ extern "C" {
 #define MADV_SEQUENTIAL 2
 #define MADV_WILLNEED 3
 #define MADV_DONTNEED 4
+#define MADV_FREE 8
+#define MADV_DONTDUMP 16
+#define MADV_DODUMP 17
 #define POSIX_MADV_NORMAL MADV_NORMAL
 #define POSIX_MADV_RANDOM MADV_RANDOM
 #define POSIX_MADV_SEQUENTIAL MADV_SEQUENTIAL
@@ -182,6 +242,14 @@ int munlockall(void);
 int posix_madvise(void *address, size_t length, int advice);
 int shm_open(const char *name, int oflag, mode_t mode);
 int shm_unlink(const char *name);
+#define SHM_ANON ((char *)1)
+#define MFD_CLOEXEC 0x0001U
+int memfd_create(const char *name, unsigned int flags);
+int taaj_shm_readonly(int fd);
+/* TheTaaJ's own (webkit-1): above. */
+#define TAAJ_MMAP_ALIGN_MAX (1ULL << 36)
+void *taaj_mmap_aligned(size_t length, size_t alignment);
+int taaj_freeze(void *address, size_t length, int protection);
 
 #ifdef __cplusplus
 }

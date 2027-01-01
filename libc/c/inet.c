@@ -343,6 +343,37 @@ int getnameinfo(const struct sockaddr *address, socklen_t length, char *host, so
     return 0;
 }
 
+/* ---- getservbyname (webkit-1: GLib's service names) ---------------- */
+
+/* The names libc/src/netdb.rs's port_of gives getaddrinfo, the same
+ * ports (clib checks that the two agree), for TCP and UDP. */
+static char *no_aliases[] = { NULL };
+#define NET_PORT(port) (int)(TAAJ_NETWORK_ORDER ? (port) : (((port) >> 8) | (((port) & 0xff) << 8)))
+#define SERVICE(name, port) \
+    { { (char *)name, no_aliases, NET_PORT(port), (char *)"tcp" }, \
+      { (char *)name, no_aliases, NET_PORT(port), (char *)"udp" } }
+static struct servent services[][2] = {
+    SERVICE("ftp", 21), SERVICE("ssh", 22), SERVICE("telnet", 23), SERVICE("smtp", 25),
+    SERVICE("domain", 53), SERVICE("http", 80), SERVICE("ntp", 123), SERVICE("https", 443),
+};
+
+struct servent *getservbyname(const char *name, const char *proto)
+{
+    int which;
+    if (name == NULL)
+        return NULL;
+    if (proto == NULL || strcmp(proto, "tcp") == 0)
+        which = 0;
+    else if (strcmp(proto, "udp") == 0)
+        which = 1;
+    else
+        return NULL;
+    for (size_t n = 0; n < sizeof services / sizeof services[0]; n++)
+        if (strcmp(services[n][which].s_name, name) == 0)
+            return &services[n][which];
+    return NULL;
+}
+
 /* ---- net/if.h (cmake-2: libuv's uv_if_indextoname) ----------------- */
 
 #include <errno.h>

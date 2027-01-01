@@ -40,6 +40,11 @@ int openat(int dirfd, const char *path, int flags, ...)
     return __taaj_openat_mode(dirfd, path, flags, mode);
 }
 
+int creat(const char *path, mode_t mode)
+{
+    return __taaj_openat_mode(AT_FDCWD, path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+}
+
 int fcntl(int fd, int command, ...)
 {
     long argument = 0;

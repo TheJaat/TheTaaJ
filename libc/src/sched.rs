@@ -624,11 +624,13 @@ pub(crate) fn give_child(process: u64, level: Level) -> c_int {
 
 // ---- Memory locking (threads-sched-1, POSIX's _POSIX_MEMLOCK) -----------
 //
-// Nothing of a program's memory is ever written out to make room (no
-// swap; a mapped file's clean pages are read again, never a program's
-// own): every page is already locked in the sense mlock promises. So
-// these check their arguments as Linux does and succeed. If paging out
-// ever comes, they must become real: the kernel told which ranges stay.
+// These check their arguments as Linux does and succeed, but lock
+// nothing. Reserved memory (what mmap gives for anonymous memory,
+// __taaj_reserve) is never paged out. Since swap-default-1 the heap's
+// pieces (swapd's paged objects) can be written to swap, and a mapped
+// file's pages can be dropped and read again; mlock keeps neither in
+// memory. A secret that must never reach swap belongs in reserved
+// memory. Making these real needs the kernel told which ranges stay.
 
 const MCL_CURRENT: c_int = 1;
 const MCL_FUTURE: c_int = 2;
@@ -636,7 +638,7 @@ const MCL_ONFAULT: c_int = 4;
 
 /// The range `[address, address + length)` does not wrap: EINVAL if it
 /// does, as Linux's mlock. (Linux's ENOMEM for a range not mapped is not
-/// checked: nothing of it is paged out either way.)
+/// checked: nothing is locked either way.)
 fn range_ok(address: *const core::ffi::c_void, length: usize) -> bool {
     (address as usize).checked_add(length).is_some()
 }

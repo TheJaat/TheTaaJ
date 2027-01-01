@@ -166,6 +166,10 @@ int main(void)
     SAME("%#10x|", 255);
     SAME("%#010x|", 255);
     SAME("%-#10x|", 255);
+    /* The ' flag: grouping, by the "C" locale's separator "". */
+    SAME("%'lu", 238472938UL);
+    SAME("%'d %'10d| %-'8u|", -1234567, 1234567, 12345u);
+    SAME("%'.2f %'g %0'12.3f", 1234567.891, 1e7, -4321.5);
 
     /* Width, to the right and to the left. */
     SAME("[%5d]", 42);
