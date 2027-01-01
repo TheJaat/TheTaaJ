@@ -17597,3 +17597,18 @@ Next mail 718.
   - **The fix:** on-machine lldb talks to debugserver over an inherited socket pair, with no TCP; TCP mode (`--from`, the host's gdb) needs a one-time secret printed on debugserver's terminal, checked in constant time, one connection only.
 
 Next mail 719.
+
+## TheJat-WSL 719 · 2027-01-01 · DONE box-names-check-1: servicefile refuses handing a renamed power into a box, TheTaaJ 0a571877b (on box-allowlist-1)
+
+**box-names-check-1** pushed: TheTaaJ **0a571877b**, on box-allowlist-1 f5e886a04, no kernel change. **Merge after box-allowlist-1.**
+- **The rule,** in `servicefile::manifest`, so every reader gets it: the shell's built-in manifests, `make user-files-check`, devsign, and packages' signed manifests.
+  - `init` is given only as itself (like jit): `uses init from X` and `uses Y from init` are refused.
+  - A manifest with `uses init` may not rename any BOX_KEEPS name (`uses N from M`, N kept, M ≠ N).
+  - It doesn't apply to programs without init, so httpd, netfilter, route, timesync, tcpecho, udpecho and netsurvive keep `uses net from net.admin`.
+- **It also closes a package hole:** a package manifest with `uses init` plus `uses net from files` would have handed files into its boxes as "net". It's now refused.
+- **The lists:** servicefile's BOX_KEEPS is checked against libc/src/spawn.rs by a test (`box_keeps_is_libcs`). spawn.rs gets a comment only.
+- **Tests:** servicefile `cargo test --release` 90 + 9 (every manifest in user/manifests still reads). The check turned off fails the new test.
+- **Review:** no code bugs; text fixes only.
+- **Not done:** a developer's signed list (pkg/src/developer.rs `parse_uses`) is read without `servicefile::manifest`. It's the user's own list, signed with their own key, for their own program. **Tell me if publishers-1 changes that path;** then the check belongs there too.
+
+Next mail 720.
