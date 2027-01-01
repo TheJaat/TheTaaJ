@@ -430,7 +430,7 @@ impl Motion {
     }
 }
 
-/// Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither.
+/// Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes, sealed: one that is not sealed and cannot be sealed by the server is refused), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither.
 ///
 /// Its handles, in order: memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -973,6 +973,41 @@ impl SessionChooser {
         let mut at = 0;
         let kind = get_u8(message, &mut at)?;
         (at == message.len()).then_some(SessionChooser { kind })
+    }
+}
+
+/// Program to server, on "windows" or any door a window may be opened through (desktop-basics-1): kind 7 (DESK_PICTURE), the desktop's picture without a window - `wallpaper`'s - of width x height pixels (both 1 to SIZE_MAX, or both 0 for none: the drawn wallpaper again), laid as `fit` says (0 fill, 1 fit, 2 centre), in XRGB8888. Exactly one handle: a sealed memory object of at least width x height x 4 bytes (one not sealed, or that cannot be sealed, is refused, as Wallpaper's is). Not answered; refused: the handle closed, and why logged.
+///
+/// Its handles, in order: memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeskPicture {
+    pub kind: u8,
+    pub width: u32,
+    pub height: u32,
+    pub fit: u8,
+}
+
+impl DeskPicture {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.width)?;
+        put_u32(out, &mut at, self.height)?;
+        put_u8(out, &mut at, self.fit)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let width = get_u32(message, &mut at)?;
+        let height = get_u32(message, &mut at)?;
+        let fit = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(DeskPicture { kind, width, height, fit })
     }
 }
 
@@ -1543,7 +1578,7 @@ impl Cut {
     }
 }
 
-/// Server to program, to the terminal only: kind 13 (LAUNCH), the name of a program to start, 1 to TITLE_MAX bytes.
+/// Server to program, to the terminal only: kind 13 (LAUNCH), the name of a program to start, or (desktop-basics-1) a path to open or a desktop command, 1 to LAUNCH_MAX (56) bytes - what fits a 64-byte stream message after abi::stream::LAUNCH's 8 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Launch<'a> {
     pub kind: u8,
@@ -2231,6 +2266,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SessionChooser::decode(&out[..n]), Some(sent));
         assert_eq!(SessionChooser::decode(&out[..n + 1]), None);
+        let sent = DeskPicture { kind: 7, width: 0x1234_5678, height: 0x1234_5678, fit: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(DeskPicture::decode(&out[..n]), Some(sent));
+        assert_eq!(DeskPicture::decode(&out[..n + 1]), None);
         let sent = Program { kind: 7, permits: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Program::decode(&out[..n]), Some(sent));

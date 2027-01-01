@@ -12,6 +12,13 @@
 //! path, nor anything else on the disk. Each entry has an icon (K122): a
 //! folder, a picture (a .png or .jpg), a file - PNGs built in, from
 //! `user/icons` (made by `tools/make-icons.py`).
+//!
+//! A file opened (Enter, a click on the selected row, Open in the menu;
+//! desktop-basics-1) is shown by the program that opens its kind - a
+//! picture in `view`, a sound in `player`, a film in `video`, a page in
+//! `browse`, anything else in `edit` (`gui::launcher::opener`) - started
+//! through init as `search` starts it, with that program's own
+//! manifest's rights, not fileman's.
 
 #![no_std]
 #![no_main]
@@ -236,12 +243,28 @@ impl FileMan {
         }
     }
 
-    /// Enter, or a click on the selected row.
+    /// Enter, or a click on the selected row: a directory gone into, a
+    /// file opened by its kind's program.
     fn open(&mut self, at: usize) {
         let (name, dir, _) = self.entries[at].clone();
         if dir {
             self.path = self.full(&name);
             self.load();
+            return;
+        }
+        let path = self.full(&name);
+        let program = gui::launcher::opener(&path, false);
+        match taaj::start::start(program, &[path.as_str()], taaj::start::Given::default()) {
+            Ok(process) => {
+                let _ = taaj::close(process);
+                log!("opened {path} with {program}");
+                self.info(alloc::format!("{name}: opened in {program}"));
+                self.app.say(&alloc::format!("{name}, opening"));
+            }
+            Err(why) => {
+                log!("could not open {path} with {program}: {why}");
+                self.info(alloc::format!("{program} did not start: {why}"));
+            }
         }
     }
 

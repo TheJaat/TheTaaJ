@@ -131,6 +131,9 @@ fn main() -> i64 {
     let mut kept: Vec<Event> = Vec::new();
     let mut kept_wakes: Vec<Event> = Vec::new();
     let start = taaj::monotonic_ns();
+    // Every kind: a profile that ended without saying so may have left
+    // its samples-only mask (fs-pages-1).
+    trace.set_only(&[]);
     trace.set_on(true);
     // -c and -w keep every event of what they take apart: the rings read
     // every tick, not every tenth of a second - a burst (a program

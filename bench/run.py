@@ -482,6 +482,8 @@ def main():
     parser.add_argument("--work", default=None)
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--boots-only", action="store_true", help="only the boots, no benchmark runs")
+    parser.add_argument("--what", choices=["all", "files"], default="all",
+                        help="the benchmark's part: all (the table), or only the file rows (write-batch-1)")
     parser.add_argument("--ignore-pid", type=int, action="append", default=[],
                         help="a QEMU not to wait for (one left running, idle, that will never end): "
                              "recorded in the results")
@@ -496,8 +498,13 @@ def main():
     system = Taaj if args.system == "taaj" else Linux
     work = args.work or tempfile.mkdtemp(prefix="bench-", dir=os.path.dirname(os.path.abspath(args.out)))
     os.makedirs(work, exist_ok=True)
-    os.symlink(os.path.abspath(args.iso), os.path.join(work, "system.iso")) if not os.path.exists(
-        os.path.join(work, "system.iso")) else None
+    # This run's ISO, whatever a run before in the same --work left there
+    # (write-batch-1: a link kept from the first run booted every later
+    # run, of another build, from the first one's ISO).
+    iso_link = os.path.join(work, "system.iso")
+    if os.path.lexists(iso_link):
+        os.remove(iso_link)
+    os.symlink(os.path.abspath(args.iso), iso_link)
     disk = os.path.join(work, "disk.img")
 
     server = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "hostserver.py"),
@@ -568,10 +575,13 @@ def measure(args, system, work, disk, server, port, out):
     try:
         system.boot(machine, args.timeout)
         out["guest"] = system.setup(machine)
-        command = "taajbench all %s 10.0.2.2 %d" % (system.bench_dir, port)
+        if args.what == "files":
+            command = "taajbench files %s" % system.bench_dir
+        else:
+            command = "taajbench all %s 10.0.2.2 %d" % (system.bench_dir, port)
         own = {server.pid, machine.qemu.pid}
         for n in range(args.runs + 1):
-            text = quiet(own, lambda: system.run(machine, command, r"^taajbench: done all", args.timeout))
+            text = quiet(own, lambda: system.run(machine, command, r"^taajbench: done " + args.what, args.timeout))
             values = {name: float(value) for name, value, unit in RESULT.findall(text)}
             failed = FAILED.findall(text)
             print("run: %s run %d: %d values%s" % (system.name, n, len(values),
@@ -581,7 +591,7 @@ def measure(args, system, work, disk, server, port, out):
                 out.setdefault("failures", []).extend("run %d: %s" % (n, line) for line in failed)
             if n:
                 out["runs"].append(values)
-        if hasattr(system, "desktop"):
+        if hasattr(system, "desktop") and args.what == "all":
             for n in range(args.runs + 1):
                 values = quiet(own, lambda: system.desktop(machine, args.timeout))
                 print("run: %s desktop %d: %s" % (system.name, n, values), flush=True)

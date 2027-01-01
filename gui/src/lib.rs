@@ -51,6 +51,7 @@ pub mod canvas;
 pub mod chooser;
 pub mod compose;
 pub mod choosers;
+pub mod deskmenu;
 pub mod desktop;
 pub mod drag;
 pub mod escape;

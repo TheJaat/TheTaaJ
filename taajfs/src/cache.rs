@@ -1300,6 +1300,16 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         self.device.get_mut().user_key_is(user, key)
     }
 
+    /// Blocks `numbers`, free again before any commit used them: let go,
+    /// those held to be written with them - never written. Then the
+    /// device's own.
+    fn drop_unwritten(&mut self, numbers: &[u32]) {
+        let mask = self.shards.len() - 1;
+        for &number in numbers {
+            self.shards[number as usize & mask].get_mut().forget(number);
+        }
+        self.device.get_mut().drop_unwritten(numbers)
+    }
     /// The blocks held only to be read again let go (those waiting to be
     /// written stay: they go to the device, sealed, at the next flush);
     /// then the device's own.

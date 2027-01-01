@@ -2,6 +2,17 @@
 # - the system's handle with DEBUG for the kernel's snapshot (it reads
 # all of memory: "system" alone does not let it), and the files for
 # var/hibernate (a test disk's only: see the program).
+# Its heap is never swapped (batch1-hib-fix), for two reasons. It holds
+# the passphrase, the key made from it and the image's key (K292, as
+# keyring and mkvol): a secret in swap outlives the boot's key in the
+# image it writes. And while it makes or reads back an image, the
+# snapshot or the image's copy holds most of memory, and its heap was
+# the only memory in swap: at the swap level, reclaim took its own
+# buffers as fast as it touched them again - the same 256 pages stored
+# and filled a hundred thousand times, the write's copy from them
+# failing BadAddress or the resume going nowhere (hibernate64-uefi-test
+# on stack-batch-1, where the other services took a few MiB more).
+swap no it holds the passphrase and the image's keys, and its own buffers were the only pages reclaim could take while it holds the image
 uses system.debug
 # init.services: after a resume, init is asked to restart the drivers
 # (power-5).

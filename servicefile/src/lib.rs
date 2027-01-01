@@ -119,6 +119,7 @@ use alloc::vec::Vec;
 use abi::rights::{DEBUG, DUPLICATE, KILL, POWER, READ, RECEIVE, SEND, TRANSFER, WRITE};
 
 pub mod audit;
+pub mod backlog;
 pub mod config;
 pub mod alive;
 pub mod crashes;
@@ -970,3 +971,54 @@ pub fn code_checked<'a>(names: Vec<(&'a str, &'a str)>, signed: bool, dynamic: b
 
 /// The name a heap that may be swapped is given (swap-default-1).
 pub const SWAP_NAME: (&str, &str) = ("swap", "swap");
+
+/// What a program started only to look is given for each registry name
+/// its manifest asks for (desktop-basics-1 round 2b, the shell's
+/// `Grant::UsualLooking`): the files, /tmp and /mnt to read, the
+/// settings to read and watch, the display, the packages in use (which
+/// nobody may change), its heap's swap. An allow-list: a name not here -
+/// `disk`, `init`, `files.unlock`, anything added later - is not given
+/// at all, so nothing that may change a thing passes through it.
+pub const LOOKING: [(&str, &str); 11] = [
+    ("files", "files.look"),
+    ("files.look", "files.look"),
+    ("tmp", "tmp.look"),
+    ("tmp.look", "tmp.look"),
+    ("mnt", "mnt.look"),
+    ("mnt.look", "mnt.look"),
+    ("settings.change", "settings"),
+    ("settings", "settings"),
+    ("windows", "windows"),
+    ("packages", "packages"),
+    SWAP_NAME,
+];
+
+/// What `wallpaper --check` - a decoder's run and nothing more - is given
+/// of its manifest's names (round 2c, the shell's `Grant::Checking`): the
+/// files, /tmp and /mnt, to read. No windows, settings, packages or swap:
+/// a bug in the decoder can read what the person may, and do nothing
+/// else.
+pub const CHECKING: [(&str, &str); 6] = [
+    ("files", "files.look"),
+    ("files.look", "files.look"),
+    ("tmp", "tmp.look"),
+    ("tmp.look", "tmp.look"),
+    ("mnt", "mnt.look"),
+    ("mnt.look", "mnt.look"),
+];
+
+/// A manifest's names as `CHECKING` allows them (as `looking_only`).
+pub fn checking_only(names: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    allowed(names, &CHECKING)
+}
+
+fn allowed(names: &[(&'static str, &'static str)], table: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    names.iter().filter_map(|&(given, from)| table.iter().find(|&&(asked, _)| asked == from).map(|&(_, look)| (given, look))).collect()
+}
+
+/// A manifest's names (each the program's name and the registry's it is
+/// given from) as `LOOKING` allows them: the registry's name made its
+/// read-only one, or the name left out.
+pub fn looking_only(names: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    allowed(names, &LOOKING)
+}

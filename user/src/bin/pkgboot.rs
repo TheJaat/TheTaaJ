@@ -148,7 +148,7 @@ fn boot(files: &Files, signals: Handle, started: Started) -> Result<(), String> 
     // update of /bin cut off is finished before anything runs from it,
     // then tried or undone as /system's set is below.
     let (system_trying, system_kernel) = system_at_boot(files, started.booted);
-    let trying = match switch::at_boot(&mut OnDisk(files)).map_err(|why| {
+    let trying = match switch::at_boot(&mut OnDisk(files)).inspect(|_| sync_marks(files)).map_err(|why| {
         // Said, not only returned: init hears no "settled" then, and its
         // own grace marks no kernel put up by hand (the review's note).
         println!("[pkgboot] the set of packages could not be looked at ({why}): nothing tried or marked at this start");
@@ -316,12 +316,23 @@ fn kernel_word(files: &Files, signals: Handle) {
     }
 }
 
+/// The marks a start's look made - tried, rolled back - put on the disk
+/// (write-batch-1). Not said if it cannot: the next start looks again.
+fn sync_marks(files: &Files) {
+    if let Err(error) = files.sync("") {
+        println!("[pkgboot] the marks of this start could not be put on the disk: {}", error.describe());
+    }
+}
+
 /// The system's programs at this start (pkg::system::at_boot): said,
 /// never stopping the start - /system's set is looked at whatever this
 /// says. Whether a system update is being tried, and whether it carries
 /// a kernel.
 fn system_at_boot(files: &Files, booted: Option<u8>) -> (bool, bool) {
-    let trying = match system::at_boot(&mut OnDisk(files), booted) {
+    // What it marked (tried, rolled back) on the disk before it is said
+    // (write-batch-1: a write is answered before its commit) - a start
+    // cut off after the line must find the mark, or it tries again.
+    let trying = match system::at_boot(&mut OnDisk(files), booted).inspect(|_| sync_marks(files)) {
         Ok(system::Boot::Settled) => false,
         Ok(system::Boot::Trying { plan, finished }) => {
             if finished {

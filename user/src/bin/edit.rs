@@ -471,9 +471,8 @@ impl Edit {
         let text = self.editor.text();
         // Beside it first, then renamed over it in one step: a crash at
         // any point leaves the old text or the new one under FILE, never
-        // neither nor half (every write is committed before the file
-        // service answers it, and TaajFS's rename replaces a file in one
-        // commit). Before chooser-edit-1, the file was written over in
+        // neither nor half (the rename commits the held writes with it,
+        // and TaajFS's rename replaces a file in one commit). Before chooser-edit-1, the file was written over in
         // place. And beside the file FILE *is* - a symbolic link
         // followed, so the link stays - with the old file's mode and
         // attributes put on the new one before the rename: the same three

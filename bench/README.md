@@ -74,10 +74,17 @@ qemu-system-x86_64 -accel kvm -cpu host -m 2G -smp 2 -display none -no-reboot
 | mem_touch | 256 mappings of 1 MiB, anonymous, one byte written in each 4 KiB page: a 4 KiB first-touch fault each (Linux: MADV_NOHUGEPAGE) |
 | mem_touch_big | one 256 MiB mapping touched the same way, big pages allowed (Linux: MADV_HUGEPAGE), per 4 KiB page |
 | pipe_proc, pipe_thread | a byte back and forth through two pipes, between two processes or two threads: one round trip |
+| pipe_twowrite | pipe_thread with two 1-byte writes before each read, each echoed: one round trip of the two |
+| pipe_compute | 4 KiB chunks through a pipe whose writer and reader each compute 50 us a chunk: us a chunk, 50 if they run at once, 100 if they take turns |
+| pipe_latency, pipe_latency_slow | a writer that computes 200 us (5 ms) before each stamped 4 KiB write, a reader that waits for each: us from the write to the read's return |
 | yield, yield_2threads | sched_yield in a loop, alone and with a second thread yielding |
-| getpid | getpid in a loop |
+| getpid | getpid in a loop: the library's answer (TheTaaJ's libc keeps the number after the first ask, as glibc did before 2.25; Alpine's musl asks the kernel each time) |
+| getpid_syscall | the same as the system call itself, never a library's copy (Linux: `syscall(SYS_getpid)`; TheTaaJ: PROCESS_ID by the `syscall` instruction): the floor of every call |
+| clock_gettime | clock_gettime(CLOCK_MONOTONIC) in a loop |
 | tcp_out, tcp_in | 64 MiB guest to host and host to guest, on the user-mode network |
 | tcp_rtt | 64 bytes to the host's echo and back: median and 99th centile |
+
+`taajbench loop WHAT DIR SECONDS` (fs-pages-1) is not part of the table. It repeats one file operation for SECONDS, so a profiler can watch it: append (4 KiB writes, the file cut back every 4 MiB), create (create, write, close, unlink), stat, read (open, read, close) or unlink (create, close, unlink). It prints the count and the microseconds each.
 | tcp_connect | connect, a one-byte answer, close |
 | compose, drag_fps, pointer_move | TheTaaJ only: the display's own `display bench` (K114) |
 

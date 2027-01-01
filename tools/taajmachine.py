@@ -329,7 +329,7 @@ def killcheck_contents(name):
 
 
 def acked(text):
-    """The files killcheck said were written and committed."""
+    """The files killcheck said were written and synced (committed)."""
     return [m.decode() for m in re.findall(rb"killcheck: acked (\S+)", text)]
 
 

@@ -529,9 +529,12 @@ fn main() -> i64 {
             }
             // And the newest as `latest`, a name to remember. Kept to be
             // tried again if the disk is not there yet.
+            // Synced (write-batch-1: a write is answered before its
+            // commit) - a report is what a crash leaves.
             let written = files.write(path, report.as_bytes()).is_ok();
             if written {
                 let _ = files.write(LATEST, report.as_bytes());
+                let _ = files.sync(path);
                 // Said once it is on the disk: the boot tests wait for
                 // this before counting channels with `ps` - a write still
                 // under way holds one open (TheTaaJ K75's entry 171, bug 4).
@@ -575,6 +578,8 @@ fn main() -> i64 {
                     // before, on a loaded host, `log` found no file yet
                     // (crash reports are written first, in the same pass).
                     if !kept_once {
+                        // (write-batch-1: synced, so that it is.)
+                        let _ = files.sync(FILE);
                         println!("[logd] the system log is on the disk: {FILE}");
                         kept_once = true;
                     }

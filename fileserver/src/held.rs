@@ -15,6 +15,7 @@
 use abi::Error;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 /// The first try again, in ticks after the first refusal of a burst.
 pub const FIRST_WAIT: u64 = 1;
@@ -207,6 +208,127 @@ impl Owed {
     }
 }
 
+/// How long an open node waits before it is kept in the hold, in ticks
+/// (fs-pages-1): 10 to 20 ms at 100 ticks a second.
+pub const YOUNG_TICKS: u64 = 2;
+
+/// Open nodes not kept in the hold yet (fs-pages-1).
+///
+/// Every OPEN sent init a keep, with a copy of the node's channel, and
+/// every close a forget. A program that opens, reads and closes a file
+/// in 60 us sent two messages to a process on the other CPU for nothing;
+/// in a loop of them init's queue filled, the keeps and forgets waited
+/// as owed (`Owed`), and the file service spent about 45% of its own time
+/// going over them. So a node is kept once it has been open YOUNG_TICKS
+/// - or at once when it is asked for anything past plain reads, writes
+///   and its status (`plain`), or before any commit, or before the
+///   service stops - and a node closed before that is never kept, nor
+///   forgotten: no message at all.
+///
+/// What this gives up: a node younger than YOUNG_TICKS is not taken back
+/// by a service started after this one *died* (a crash, a kill): its
+/// client's next request on it fails, as one whose keep was owed when
+/// init's queue was full always did. A clean stop keeps every node
+/// first. No write is lost without a word: what the service held is
+/// told at the next fsync by the crash mark, which does not depend on
+/// the node being kept, and an fsync is a commit, before which every
+/// young node is kept.
+#[derive(Debug, Default)]
+pub struct Young {
+    /// Each young node, by number: the tick it was opened at.
+    by_id: BTreeMap<u64, u64>,
+    /// The same, in the order they age: (tick opened, number).
+    by_age: alloc::collections::BTreeSet<(u64, u64)>,
+}
+
+impl Young {
+    pub fn new() -> Young {
+        Young::default()
+    }
+
+    /// Open node `id` opened at tick `now`: to be kept once it has aged.
+    pub fn opened(&mut self, id: u64, now: u64) {
+        if let Some(old) = self.by_id.insert(id, now) {
+            self.by_age.remove(&(old, id));
+        }
+        self.by_age.insert((now, id));
+    }
+
+    /// Open node `id` closed: true if it was young (never kept: nothing
+    /// to forget), false if it was kept (its forget is owed).
+    pub fn closed(&mut self, id: u64) -> bool {
+        self.take(id)
+    }
+
+    /// Open node `id` taken out to be kept now; true if it was young.
+    pub fn take(&mut self, id: u64) -> bool {
+        match self.by_id.remove(&id) {
+            Some(since) => {
+                self.by_age.remove(&(since, id));
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn contains(&self, id: u64) -> bool {
+        self.by_id.contains_key(&id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    /// When the oldest young node is to be kept, if there is one.
+    pub fn deadline(&self) -> Option<u64> {
+        self.by_age.first().map(|&(since, _)| since.saturating_add(YOUNG_TICKS))
+    }
+
+    pub fn due(&self, now: u64) -> bool {
+        self.deadline().is_some_and(|when| now >= when)
+    }
+
+    /// The nodes that have aged by `now`, taken out, oldest first: to be
+    /// kept now.
+    pub fn aged(&mut self, now: u64) -> Vec<u64> {
+        let mut aged = Vec::new();
+        while let Some(&(since, id)) = self.by_age.first() {
+            if now < since.saturating_add(YOUNG_TICKS) {
+                break;
+            }
+            self.by_age.pop_first();
+            self.by_id.remove(&id);
+            aged.push(id);
+        }
+        aged
+    }
+
+    /// Every young node, taken out, oldest first: before a commit or a
+    /// stop.
+    pub fn all(&mut self) -> Vec<u64> {
+        self.by_id.clear();
+        core::mem::take(&mut self.by_age).into_iter().map(|(_, id)| id).collect()
+    }
+}
+
+/// Whether a request on an open file's channel, `op` with `number`, may
+/// leave its node young (`Young`): plain reads, writes, cuts and status.
+/// Anything else - a mapping, a lock, a ring, a stream, an fsync, a
+/// change of its modes or names, anything not known - keeps it first, so
+/// whatever the request ties to the node is taken back with it.
+pub fn plain(op: u8, number: u64) -> bool {
+    use crate::protocol;
+    match op {
+        protocol::READ | protocol::READ_INTO | protocol::READ_INTO_AT | protocol::WRITE | protocol::WRITE_FROM | protocol::TRUNCATE | protocol::SPACE | protocol::ATTRS | protocol::ATTR_READ => true,
+        protocol::STAT => number & protocol::STAT_SYNC == 0,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,4 +513,78 @@ mod tests {
             assert!(!for_room(error), "{error:?}");
         }
     }
+
+    #[test]
+    fn a_node_closed_young_is_never_kept_nor_forgotten() {
+        let mut young = Young::new();
+        assert_eq!((young.deadline(), young.due(u64::MAX)), (None, false));
+        young.opened(7, 100);
+        young.opened(8, 101);
+        assert_eq!(young.deadline(), Some(100 + YOUNG_TICKS));
+        assert!(young.contains(7) && young.contains(8));
+        // Closed before it aged: young, so nothing to forget.
+        assert!(young.closed(7));
+        assert!(!young.contains(7));
+        // Closed again (or one never young): kept, its forget owed.
+        assert!(!young.closed(7));
+        assert!(!young.closed(99));
+        assert_eq!(young.deadline(), Some(101 + YOUNG_TICKS));
+        assert_eq!(young.len(), 1);
+    }
+
+    #[test]
+    fn nodes_are_kept_once_they_have_aged_oldest_first() {
+        let mut young = Young::new();
+        young.opened(3, 10);
+        young.opened(1, 10);
+        young.opened(2, 11);
+        young.opened(4, 13);
+        assert!(!young.due(10 + YOUNG_TICKS - 1));
+        assert_eq!(young.aged(10 + YOUNG_TICKS - 1), Vec::<u64>::new());
+        assert!(young.due(10 + YOUNG_TICKS));
+        // Exactly those opened YOUNG_TICKS ago or more, by age then number.
+        assert_eq!(young.aged(11 + YOUNG_TICKS), [1, 3, 2]);
+        assert!(!young.contains(1) && !young.contains(2) && young.contains(4));
+        assert_eq!(young.deadline(), Some(13 + YOUNG_TICKS));
+        // A node opened again under its number (never, but safe) ages
+        // from the second time.
+        young.opened(4, 20);
+        assert_eq!(young.aged(13 + YOUNG_TICKS), Vec::<u64>::new());
+        assert_eq!(young.aged(20 + YOUNG_TICKS), [4]);
+        assert!(young.is_empty());
+        assert_eq!(young.deadline(), None);
+    }
+
+    #[test]
+    fn all_takes_every_young_node_and_take_one() {
+        let mut young = Young::new();
+        for (id, at) in [(5, 3), (6, 1), (7, 2)] {
+            young.opened(id, at);
+        }
+        assert!(young.take(7));
+        assert!(!young.take(7));
+        assert_eq!(young.all(), [6, 5]);
+        assert!(young.is_empty() && young.deadline().is_none());
+        // Ticks near the end of u64 do not wrap into "due".
+        young.opened(9, u64::MAX - 1);
+        assert_eq!(young.deadline(), Some(u64::MAX));
+        assert!(!young.due(u64::MAX - 1));
+        assert_eq!(young.aged(u64::MAX), [9]);
+    }
+
+    #[test]
+    fn only_plain_requests_leave_a_node_young() {
+        use crate::protocol;
+        for op in [protocol::READ, protocol::READ_INTO, protocol::READ_INTO_AT, protocol::WRITE, protocol::WRITE_FROM, protocol::TRUNCATE, protocol::SPACE, protocol::ATTRS, protocol::ATTR_READ] {
+            assert!(plain(op, 0), "op {op}");
+        }
+        assert!(plain(protocol::STAT, 0));
+        assert!(plain(protocol::WRITE, protocol::APPEND));
+        // An fsync keeps it first, as does anything that ties more to it.
+        assert!(!plain(protocol::STAT, protocol::STAT_SYNC));
+        for op in [protocol::MAP, protocol::LOCK, protocol::FLOCK, protocol::CHMOD, protocol::CHOWN, protocol::UTIMES, protocol::OPEN, protocol::ATTR_WRITE, protocol::ATTR_REMOVE, 0, 255] {
+            assert!(!plain(op, 0), "op {op}");
+        }
+    }
 }
+

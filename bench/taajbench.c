@@ -52,8 +52,32 @@
  *   pipe_proc        a byte back and forth through two pipes between two
  *                    processes - us a round trip (two switches)
  *   pipe_thread      the same between two threads of one process
+ *   pipe_twowrite    pipe_thread with two 1-byte writes before each read
+ *                    (a header and a body; two lines of line-buffered
+ *                    output): the echo thread answers each - us a round
+ *                    trip of the two
+ *   pipe_compute     4 KiB chunks through a pipe whose two ends both
+ *                    compute 50 us a chunk (a writer thread before each
+ *                    write, the reader after each read) - us a chunk: 50
+ *                    when the two run at once on two CPUs, 100 when they
+ *                    take turns on one (ipc-direct-1's check that a
+ *                    pipe's reader woken onto its writer's CPU does not
+ *                    cost a pipeline its second CPU)
+ *   pipe_latency     a writer thread that computes 200 us, then writes a
+ *                    4 KiB chunk stamped with the time; the reader, which
+ *                    computes 10 us a chunk and so waits for each: us from
+ *                    the write to the read's return, on average - the
+ *                    reader's wake-up, with the writer going on working
+ *   pipe_latency_slow  the same with 5 ms between writes (a slice's
+ *                    scale: a reader held on its writer's CPU to the tick
+ *                    would show here)
  *   yield            sched_yield in a loop, alone - ns a call
- *   getpid           getpid in a loop - ns a call
+ *   getpid           getpid in a loop - ns a call (the library's answer:
+ *                    TheTaaJ's libc keeps the number after the first
+ *                    ask, as glibc did before 2.25; musl asks each time)
+ *   getpid_syscall   the same as the system call itself, never a
+ *                    library's copy: the floor of every call - ns a call
+ *   clock_gettime    clock_gettime(CLOCK_MONOTONIC) in a loop - ns a call
  *   tcp_out          BIG MiB to the host, until it says it has all - MB/s
  *   tcp_in           BIG MiB from the host - MB/s
  *   tcp_rtt          64 bytes to the host's echo and back - median us
@@ -82,6 +106,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 extern char **environ;
 
@@ -98,6 +125,11 @@ extern char **environ;
 #define GETPIDS 1000000
 #define RTTS 2000
 #define CONNECTS 200
+
+/* pipe_compute: its chunks, and what each end computes for each. */
+#define STREAM_CHUNKS 400
+#define STREAM_CHUNK 4096
+#define STREAM_SPIN_US 50.0
 
 static char buffer[CHUNK];
 static char big[BIG_CHUNK];
@@ -347,6 +379,113 @@ static int files(const char *dir)
     return big_file(dir);
 }
 
+/* One file operation again and again for SECONDS, for a profiler to
+ * watch (fs-pages-1): `taajbench loop WHAT DIR SECONDS`, WHAT one of
+ * append (4 KiB writes to one file, cut back to nothing every 4 MiB),
+ * create (create, write 4 KiB, close, no fsync; then unlink), stat,
+ * read (open, read 4 KiB, close), readall (open, read 4 KiB, read to
+ * the end, close: what cat and fread do), pread (one descriptor, the
+ * same 4 KiB read again and again: fs-pages-2), unlink (create and
+ * close, then unlink: both timed). Prints how many and the microseconds
+ * each: not a result of the table. */
+static int loop(const char *what, const char *dir, int seconds)
+{
+    char name[480], file[512];
+    if (seconds < 1) {
+        printf("taajbench loop: SECONDS is 1 or more\n");
+        return 2;
+    }
+    snprintf(name, sizeof name, "%s/tb-loop", dir);
+    file[0] = 0;
+    memset(buffer, 'x', SMALL_SIZE);
+    int fd = -1;
+    struct stat st;
+    if (!strcmp(what, "append")) {
+        fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
+            failed("loop open");
+            return 1;
+        }
+    } else if (!strcmp(what, "stat") || !strcmp(what, "read") || !strcmp(what, "readall") || !strcmp(what, "pread")) {
+        int made = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (made < 0 || write(made, buffer, SMALL_SIZE) != SMALL_SIZE || fsync(made) != 0) {
+            failed("loop make");
+            if (made >= 0)
+                close(made);
+            unlink(name);
+            return 1;
+        }
+        close(made);
+    } else if (strcmp(what, "create") && strcmp(what, "unlink")) {
+        printf("taajbench loop: WHAT is append, create, stat, read, readall, pread or unlink\n");
+        return 1;
+    }
+    int reading = -1;
+    if (!strcmp(what, "pread")) {
+        /* A program's first few path requests go on its shared channel
+         * to the file service; from the fourth its private root is open
+         * (j115-13), and a file opened through it can be read with no
+         * message (fs-pages-2). A few looks first, as any program that
+         * reads a file again and again has made. */
+        for (int i = 0; i < 4; i++)
+            stat(name, &st);
+        reading = open(name, O_RDONLY);
+        if (reading < 0) {
+            failed("loop open");
+            unlink(name);
+            return 1;
+        }
+    }
+    long count = 0;
+    double start = now_us(), end = start + seconds * 1e6, at = start;
+    while (at < end) {
+        for (int i = 0; i < 64; i++, count++) {
+            int ok = 1;
+            if (fd >= 0) {
+                ok = write(fd, buffer, SMALL_SIZE) == SMALL_SIZE;
+                if (ok && (count + 1) % 1024 == 0)
+                    ok = ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0;
+            } else if (!strcmp(what, "stat")) {
+                ok = stat(name, &st) == 0 && st.st_size == SMALL_SIZE;
+            } else if (reading >= 0) {
+                ok = pread(reading, buffer, SMALL_SIZE, 0) == SMALL_SIZE;
+            } else if (!strcmp(what, "read") || !strcmp(what, "readall")) {
+                int r = open(name, O_RDONLY);
+                ok = r >= 0 && read(r, buffer, SMALL_SIZE) == SMALL_SIZE;
+                if (ok && what[4] == 'a')
+                    ok = read(r, buffer, SMALL_SIZE) == 0;
+                if (r >= 0)
+                    close(r);
+            } else {
+                snprintf(file, sizeof file, "%s-%d", name, i);
+                int c = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                ok = c >= 0 && (what[0] == 'u' || write(c, buffer, SMALL_SIZE) == SMALL_SIZE);
+                if (c >= 0)
+                    close(c);
+                ok = ok && unlink(file) == 0;
+            }
+            if (!ok) {
+                failed("loop");
+                if (fd >= 0)
+                    close(fd);
+                if (reading >= 0)
+                    close(reading);
+                unlink(file);
+                unlink(name);
+                return 1;
+            }
+        }
+        at = now_us();
+    }
+    if (fd >= 0)
+        close(fd);
+    if (reading >= 0)
+        close(reading);
+    unlink(name);
+    printf("taajbench: loop %s %ld in %.0f ms: %.2f us each\n", what, count, (at - start) / 1e3, (at - start) / (double)count);
+    return 0;
+}
+
 /* --- programs --- */
 
 static int spawn(void)
@@ -441,6 +580,24 @@ static double ping(int to, int from, int rounds)
     return (now_us() - start) / rounds;
 }
 
+/* pipe_twowrite's side: two writes, then both echoes read back. */
+static double ping_twice(int to, int from, int rounds)
+{
+    char c[2] = {'p', 'q'};
+    double start = now_us();
+    for (int n = 0; n < rounds; n++) {
+        if (write(to, &c[0], 1) != 1 || write(to, &c[1], 1) != 1)
+            return -1;
+        for (size_t got = 0; got < 2;) {
+            ssize_t r = read(from, c + got, 2 - got);
+            if (r <= 0)
+                return -1;
+            got += (size_t)r;
+        }
+    }
+    return (now_us() - start) / rounds;
+}
+
 struct pipes {
     int in, out;
 };
@@ -474,6 +631,131 @@ static void close_pipes(int down[2], int up[2])
     close(down[1]);
     close(up[0]);
     close(up[1]);
+}
+
+/* Busy for `us` microseconds: computing, as far as the scheduler can
+ * tell. */
+static void spin_us(double us)
+{
+    double end = now_us() + us;
+    while (now_us() < end)
+        ;
+}
+
+/* pipe_compute's writer: each chunk computed, then written whole. */
+static void *stream_writer(void *arg)
+{
+    int fd = *(int *)arg;
+    static char chunk[STREAM_CHUNK];
+    memset(chunk, 'x', sizeof chunk);
+    for (int i = 0; i < STREAM_CHUNKS; i++) {
+        spin_us(STREAM_SPIN_US);
+        size_t done = 0;
+        while (done < sizeof chunk) {
+            ssize_t n = write(fd, chunk + done, sizeof chunk - done);
+            if (n <= 0)
+                return NULL;
+            done += (size_t)n;
+        }
+    }
+    return NULL;
+}
+
+/* pipe_compute: us a chunk, or -1. */
+static double stream_compute(void)
+{
+    int fds[2];
+    if (pipe(fds) != 0)
+        return -1;
+    pthread_t thread;
+    double start = now_us();
+    if (pthread_create(&thread, NULL, stream_writer, &fds[1]) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    static char chunk[STREAM_CHUNK];
+    int bad = 0;
+    for (int i = 0; i < STREAM_CHUNKS && !bad; i++) {
+        size_t done = 0;
+        while (done < sizeof chunk) {
+            ssize_t n = read(fds[0], chunk + done, sizeof chunk - done);
+            if (n <= 0) {
+                bad = 1;
+                break;
+            }
+            done += (size_t)n;
+        }
+        spin_us(STREAM_SPIN_US);
+    }
+    double us = (now_us() - start) / STREAM_CHUNKS;
+    pthread_join(thread, NULL);
+    close(fds[0]);
+    close(fds[1]);
+    return bad ? -1 : us;
+}
+
+/* pipe_latency: what the writer computes between writes, and how many. */
+struct latency {
+    int fd;
+    int chunks;
+    double spin_us;
+};
+
+static void *latency_writer(void *arg)
+{
+    struct latency *l = arg;
+    static char chunk[STREAM_CHUNK];
+    for (int i = 0; i < l->chunks; i++) {
+        spin_us(l->spin_us);
+        double now = now_us();
+        memcpy(chunk, &now, sizeof now);
+        size_t done = 0;
+        while (done < sizeof chunk) {
+            ssize_t n = write(l->fd, chunk + done, sizeof chunk - done);
+            if (n <= 0)
+                return NULL;
+            done += (size_t)n;
+        }
+    }
+    return NULL;
+}
+
+/* us from a chunk's write to its read's return, on average, or -1. */
+static double stream_latency(int chunks, double writer_spin_us)
+{
+    int fds[2];
+    if (pipe(fds) != 0)
+        return -1;
+    struct latency l = {fds[1], chunks, writer_spin_us};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, latency_writer, &l) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    static char chunk[STREAM_CHUNK];
+    double total = 0;
+    int bad = 0;
+    for (int i = 0; i < chunks && !bad; i++) {
+        size_t done = 0;
+        while (done < sizeof chunk) {
+            ssize_t n = read(fds[0], chunk + done, sizeof chunk - done);
+            if (n <= 0) {
+                bad = 1;
+                break;
+            }
+            done += (size_t)n;
+        }
+        double sent;
+        memcpy(&sent, chunk, sizeof sent);
+        total += now_us() - sent;
+        spin_us(10);
+    }
+    pthread_join(thread, NULL);
+    close(fds[0]);
+    close(fds[1]);
+    return bad ? -1 : total / chunks;
 }
 
 static int switching(void)
@@ -539,6 +821,8 @@ static int switching(void)
     }
     ping(down[1], up[0], 100);
     rt = ping(down[1], up[0], PIPE_ROUNDS);
+    ping_twice(down[1], up[0], 100);
+    double twice = ping_twice(down[1], up[0], PIPE_ROUNDS);
     close(down[1]);
     pthread_join(thread, NULL);
     close(down[0]);
@@ -549,6 +833,32 @@ static int switching(void)
         return 1;
     }
     result("pipe_thread", rt, "us");
+    if (twice < 0) {
+        failed("two-write ping-pong");
+        return 1;
+    }
+    result("pipe_twowrite", twice, "us");
+
+    double chunk_us = stream_compute();
+    if (chunk_us < 0) {
+        failed("pipe_compute");
+        return 1;
+    }
+    result("pipe_compute", chunk_us, "us");
+
+    double latency = stream_latency(400, 200);
+    if (latency < 0) {
+        failed("pipe_latency");
+        return 1;
+    }
+    result("pipe_latency", latency, "us");
+
+    latency = stream_latency(100, 5000);
+    if (latency < 0) {
+        failed("pipe_latency_slow");
+        return 1;
+    }
+    result("pipe_latency_slow", latency, "us");
 
     /* sched_yield alone, and with a second thread yielding too. */
     double start = now_us();
@@ -574,13 +884,40 @@ static int switching(void)
     return 0;
 }
 
+/* getpid as the system call itself (spawn-fast-1), whatever the
+ * library keeps: Linux's syscall(2); TheTaaJ's PROCESS_ID (abi::call, 4)
+ * by the instruction, as its runtime makes it (user/src/lib.rs). */
+static long raw_getpid(void)
+{
+#if defined(__linux__)
+    return syscall(SYS_getpid);
+#elif defined(__x86_64__)
+    long result;
+    __asm__ volatile("syscall" : "=a"(result) : "a"(4L) : "rcx", "r11", "memory");
+    return result;
+#else
+    return getpid();
+#endif
+}
+
 static int syscall_cost(void)
 {
-    volatile pid_t sink = 0;
+    volatile long sink = 0;
     double start = now_us();
     for (int n = 0; n < GETPIDS; n++)
         sink += getpid();
     result("getpid", (now_us() - start) * 1e3 / GETPIDS, "ns");
+    start = now_us();
+    for (int n = 0; n < GETPIDS; n++)
+        sink += raw_getpid();
+    result("getpid_syscall", (now_us() - start) * 1e3 / GETPIDS, "ns");
+    struct timespec t;
+    start = now_us();
+    for (int n = 0; n < GETPIDS; n++) {
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        sink += t.tv_nsec;
+    }
+    result("clock_gettime", (now_us() - start) * 1e3 / GETPIDS, "ns");
     return sink == 0;
 }
 
@@ -741,6 +1078,8 @@ int main(int argc, char **argv)
         return 0;
     if (!strcmp(what, "pong"))
         return pong();
+    if (!strcmp(what, "loop") && argc > 4)
+        return loop(argv[2], argv[3], atoi(argv[4]));
     int bad = 0;
     double start = now_us();
     if (!strcmp(what, "files") && argc > 2)
@@ -763,7 +1102,7 @@ int main(int argc, char **argv)
         bad |= files(argv[2]);
         bad |= net(argv[3], atoi(argv[4]));
     } else {
-        printf("usage: taajbench all DIR HOST PORT | files DIR | spawn | mem | switch | syscall | net HOST PORT\n");
+        printf("usage: taajbench all DIR HOST PORT | files DIR | spawn | mem | switch | syscall | net HOST PORT | loop WHAT DIR SECONDS\n");
         return 2;
     }
     bad |= bad_values != 0;

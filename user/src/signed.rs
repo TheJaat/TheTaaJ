@@ -339,9 +339,19 @@ pub enum Packaged {
 /// Asked whether or not a key is trusted: /system shows only packages a
 /// trusted key signed, so with none there is nothing there to start.
 pub fn package(files: &Files, path: &str, image: Handle, size: u64) -> Packaged {
+    package_with(grants_of(files, path), image, size)
+}
+
+/// What /system says of the program at `path` (as [`package`] takes
+/// it): None if it is not in /system; else its GRANTS - the SHA-256 its
+/// package signed and its package's manifest - or why it is to be
+/// Unsigned. Read once for a start: libc's `posix_spawn` asks it before
+/// the image (spawn-fast-1), to look for an image already checked
+/// against that very SHA-256 (`taaj::images::Images::signed_lookup`).
+pub fn grants_of(files: &Files, path: &str) -> Option<Result<([u8; 32], String), String>> {
     let path = path.trim_start_matches('/');
     if !pkg::packaged::in_system(path) {
-        return Packaged::NotPackage;
+        return None;
     }
     // Asked from the root ('/' put back): `files` may be a view moved to
     // another directory - libc's posix_spawn with addchdir, or a C
@@ -350,12 +360,24 @@ pub fn package(files: &Files, path: &str, image: Handle, size: u64) -> Packaged 
     let value = match files.read_attribute(&alloc::format!("/{path}"), pkg::packaged::GRANTS) {
         Ok((_, value)) => value,
         Err(FileError::Refused(Status::NoAttribute)) => {
-            return Packaged::Unsigned(String::from("/system does not say what its package grants it (its manifest may be too long)"))
+            return Some(Err(String::from("/system does not say what its package grants it (its manifest may be too long)")))
         }
-        Err(error) => return Packaged::Unsigned(alloc::format!("/system does not say what its package grants it: {}", error.describe())),
+        Err(error) => return Some(Err(alloc::format!("/system does not say what its package grants it: {}", error.describe()))),
     };
-    let Some((signed, text)) = pkg::packaged::grants(&value) else {
-        return Packaged::Unsigned(String::from("/system's word on what its package grants it is not readable"));
+    Some(match pkg::packaged::grants(&value) {
+        Some((signed, text)) => Ok((signed, String::from(text))),
+        None => Err(String::from("/system's word on what its package grants it is not readable")),
+    })
+}
+
+/// [`package`], with /system's word already asked ([`grants_of`]): the
+/// image sealed, hashed and compared with the signed SHA-256, then the
+/// manifest read.
+pub fn package_with(grants: Option<Result<([u8; 32], String), String>>, image: Handle, size: u64) -> Packaged {
+    let (signed, text) = match grants {
+        None => return Packaged::NotPackage,
+        Some(Err(why)) => return Packaged::Unsigned(why),
+        Some(Ok(grants)) => grants,
     };
     if crate::memory_seal(image).is_err() {
         return Packaged::Unsigned(String::from("its image could not be sealed, so it could change after the check"));
@@ -365,6 +387,15 @@ pub fn package(files: &Files, path: &str, image: Handle, size: u64) -> Packaged 
         Ok(_) => return Packaged::Unsigned(String::from("its bytes are not the ones its package signed")),
         Err(why) => return Packaged::Unsigned(String::from(why)),
     }
+    package_names(&text)
+}
+
+/// The names a package's program gets from its package's manifest
+/// `text`, once its image is known to be the bytes the package signed:
+/// by [`package_with`]'s hash, or because it is an object kept sealed
+/// after that hash found it so, under the SHA-256 /system says now
+/// (spawn-fast-1, `taaj::images::Images::signed_lookup`).
+pub fn package_names(text: &str) -> Packaged {
     let names = match servicefile::manifest(text) {
         Ok(names) => names,
         Err(error) => return Packaged::Unsigned(alloc::format!("its package's manifest, line {}: {}", error.line, error.what)),

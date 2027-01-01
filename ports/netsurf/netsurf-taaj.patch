@@ -672,6 +672,20 @@ diff -ruN a/netsurf/content/handlers/image/image.c b/netsurf/content/handlers/im
  
  #ifdef WITH_PNG
  	error = nspng_init();
+diff -ruN a/netsurf/desktop/searchweb.c b/netsurf/desktop/searchweb.c
+--- a/netsurf/desktop/searchweb.c
++++ b/netsurf/desktop/searchweb.c
+@@ -53,7 +53,9 @@
+ } search_web_ctx;
+ 
+ 
+-static const char *default_providers = "Google|www.google.com|https://www.google.com/search?q=%s|https://www.google.com/favicon.ico|\n";
++/* TheTaaJ (ports/netsurf): DuckDuckGo's Lite pages, which work without
++ * JavaScript - NetSurf runs none, and Google's results page asks for it. */
++static const char *default_providers = "DuckDuckGo Lite|lite.duckduckgo.com|https://lite.duckduckgo.com/lite/?q=%s|https://lite.duckduckgo.com/favicon.ico|\n";
+ 
+ static const char *default_search_icon_url = "resource:icons/search.png";
+ 
 diff -ruN a/netsurf/frontends/framebuffer/fbtk/text.c b/netsurf/frontends/framebuffer/fbtk/text.c
 --- a/netsurf/frontends/framebuffer/fbtk/text.c
 +++ b/netsurf/frontends/framebuffer/fbtk/text.c
@@ -770,7 +784,84 @@ diff -ruN a/netsurf/frontends/framebuffer/gui.c b/netsurf/frontends/framebuffer/
  
  	febpp = 32;
  
-@@ -2066,6 +2073,12 @@
+@@ -1160,6 +1167,57 @@
+ 	return 0;
+ }
+ 
++/* TheTaaJ (ports/netsurf): whether what was typed in the address bar is
++ * words to search for, not an address - a blank in it, or no '.', ':'
++ * or '/' at all ("weather today", "taaj"; not "example.com",
++ * "localhost:8080" or "about:blank"). */
++static bool
++taaj_is_search(const char *text)
++{
++	if (*text == '\0') {
++		return false;
++	}
++	if (strchr(text, ' ') != NULL) {
++		return true;
++	}
++	return strpbrk(text, ".:/") == NULL && strcmp(text, "localhost") != 0;
++}
++
++/* TheTaaJ (ports/netsurf): the words as the default search provider's
++ * address - DuckDuckGo Lite (desktop/searchweb.c's default_providers),
++ * which works without JavaScript - each byte but a letter, a digit and
++ * "-_.~" written %XX, a blank '+'. NULL if there is no memory. */
++static char *
++taaj_search_address(const char *text)
++{
++	static const char start[] = "https://lite.duckduckgo.com/lite/?q=";
++	static const char hex[] = "0123456789ABCDEF";
++	size_t length = strlen(text);
++	char *address = malloc(sizeof start + 3 * length);
++	char *at;
++	if (address == NULL) {
++		return NULL;
++	}
++	memcpy(address, start, sizeof start - 1);
++	at = address + sizeof start - 1;
++	for (; *text != '\0'; text++) {
++		unsigned char c = (unsigned char) *text;
++		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++		    (c >= '0' && c <= '9') || c == '-' || c == '_' ||
++		    c == '.' || c == '~') {
++			*at++ = (char) c;
++		} else if (c == ' ') {
++			*at++ = '+';
++		} else {
++			*at++ = '%';
++			*at++ = hex[c >> 4];
++			*at++ = hex[c & 15];
++		}
++	}
++	*at = '\0';
++	return address;
++}
++
+ static int
+ fb_url_enter(void *pw, char *text)
+ {
+@@ -1167,7 +1225,17 @@
+ 	nsurl *url;
+ 	nserror error;
+ 
+-	error = nsurl_create(text, &url);
++	if (taaj_is_search(text)) {
++		char *address = taaj_search_address(text);
++		if (address == NULL) {
++			error = NSERROR_NOMEM;
++		} else {
++			error = nsurl_create(address, &url);
++			free(address);
++		}
++	} else {
++		error = nsurl_create(text, &url);
++	}
+ 	if (error != NSERROR_OK) {
+ 		fb_warn_user("Errorcode:", messages_get_errorcode(error));
+ 	} else {
+@@ -2066,6 +2134,12 @@
  
  	fb_update_back_forward(gw);
  
@@ -783,6 +874,31 @@ diff -ruN a/netsurf/frontends/framebuffer/gui.c b/netsurf/frontends/framebuffer/
  }
  
  static void
+diff -ruN a/netsurf/resources/en/welcome.html b/netsurf/resources/en/welcome.html
+--- a/netsurf/resources/en/welcome.html
++++ b/netsurf/resources/en/welcome.html
+@@ -20,10 +20,10 @@
+ 
+ <p class="intro">NetSurf is a small, fast open source web browser. We are always keen to improve our browser, so get in touch if you run into any problems. Thanks for choosing NetSurf!</p>
+ 
+-<form method="get" action="https://www.google.co.uk/search">
++<form method="get" action="https://lite.duckduckgo.com/lite/">
+ <div class="websearch">
+ <input type="text" name="q" size="42" maxlength="255">
+-<input type="submit" value="Google Search" name="btnG">
++<input type="submit" value="Search with DuckDuckGo Lite">
+ </div>
+ </form>
+ 
+@@ -43,7 +43,7 @@
+ 
+ <ul>
+ <li><a href="https://en.wikipedia.org/wiki/Main_Page">Wikipedia</a></li>
+-<li><a href="https://google.co.uk/">Google</a></li>
++<li><a href="https://lite.duckduckgo.com/lite/">DuckDuckGo Lite</a></li>
+ <li><a href="https://yahoo.co.uk/">Yahoo!</a></li>
+ <li><a href="https://www.imdb.com/">IMDB</a></li>
+ </ul>
 diff -ruN a/netsurf/tools/Makefile b/netsurf/tools/Makefile
 --- a/netsurf/tools/Makefile
 +++ b/netsurf/tools/Makefile

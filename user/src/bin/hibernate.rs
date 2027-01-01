@@ -95,16 +95,26 @@ fn usage() -> i64 {
     2
 }
 
-/// The image's file, for hibernate::Writing: each call one commit.
+/// The image's file, for hibernate::Writing: each call answered at once, on the disk by the sync after the header.
 struct ImageFile<'a>(&'a taaj::files::Files);
 
 impl hibernate::Out for ImageFile<'_> {
     fn replace(&mut self, data: &[u8]) -> bool {
-        self.0.write(FILE, data).is_ok()
+        said(self.0.write(FILE, data).map(|_| ()))
     }
     fn write_at(&mut self, at: u64, data: &[u8]) -> bool {
-        self.0.write_from(FILE, at, data).is_ok()
+        said(self.0.write_from(FILE, at, data).map(|_| ()))
     }
+}
+
+/// Whether a write of the image went; if not, the file service's answer
+/// said (stack-night-5: "writing /var/hibernate failed at page N" told
+/// nothing of why).
+fn said(written: Result<(), taaj::files::FileError>) -> bool {
+    if let Err(why) = written {
+        eprintln!("hibernate: the file service: {} ({why:?})", why.describe());
+    }
+    written.is_ok()
 }
 
 /// Where the image's key comes from: a passphrase, or keyd (which ring:
@@ -417,6 +427,13 @@ fn image(given: &Given, secret: &Secret) -> i64 {
     // first, and could leave the moved-from copy.
     crypto::ct::wipe(&mut k.0);
     let _ = files.make_directory("var");
+    // An image resumed before is never resumed again (`resume` put it
+    // aside as USED just before the restore, and back only if the kernel
+    // said no): gone before a new one is written (batch1-hib-fix). Kept,
+    // it held the disk's room for a second whole image - on the test's
+    // 256 MiB disk the two-CPU image no longer fitted once the services
+    // took a few MiB more ("the file system is full" at its last page).
+    let _ = files.remove(USED);
     // The header last (hibernate::Writing): a cut anywhere - power, or
     // init killing a run that took too long - leaves no image, never a
     // torn one taken for whole.
@@ -450,6 +467,13 @@ fn image(given: &Given, secret: &Secret) -> i64 {
     let _ = taaj::close(snapshot);
     if !writing.finish(&mut out, &header.encode_resume(&key, &resume)) {
         eprintln!("hibernate: writing /{FILE}'s header failed: no image");
+        return 1;
+    }
+    // On the disk before anything switches the machine off (write-batch-1:
+    // the file service answers a write before its commit). The header
+    // went last, so a commit before this one holds no torn image either.
+    if files.sync(FILE).is_err() {
+        eprintln!("hibernate: /{FILE} could not be put on the disk: no image");
         return 1;
     }
     println!(

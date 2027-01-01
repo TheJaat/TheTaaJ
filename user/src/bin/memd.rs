@@ -90,13 +90,18 @@ fn main() -> i64 {
             continue;
         }
         match waiter {
+            // With what the waiter has (swap-margin-1): a service that
+            // waits with far more than it starts with has grown while
+            // memory was short - swapd's kept pages did, before
+            // swap-margin-1 - and the log said only its name.
             Some(waiter) => println!(
-                "[memd] no memory left: {} \"{}\" ended, which had {} MiB, for {} \"{}\" waiting",
+                "[memd] no memory left: {} \"{}\" ended, which had {} MiB, for {} \"{}\" waiting, which has {} MiB",
                 chosen.pid,
                 chosen.name(),
                 chosen.memory >> 20,
                 waiter.pid,
-                waiter.name()
+                waiter.name(),
+                waiter.memory >> 20
             ),
             None => println!("[memd] no memory left: {} \"{}\" ended, which had {} MiB", chosen.pid, chosen.name(), chosen.memory >> 20),
         }

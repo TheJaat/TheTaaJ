@@ -52,7 +52,7 @@ use core::fmt::Write;
 use registry::protocol::{Admin, Request, BAD_REQUEST, GIVE, NOT_FOUND, OK};
 use registry::{Miss, Table};
 use taaj::rights::{DEBUG, DUPLICATE, KILL, POWER, READ, RECEIVE, SEND, TRANSFER, WRITE};
-use taaj::{println, Buffer, Handle};
+use taaj::{println, Buffer, Error, Handle};
 
 taaj::program!(main);
 
@@ -148,21 +148,103 @@ struct Held {
     /// The next number: of this life's own, as the last one's may still
     /// be in the hold.
     next: u64,
+    /// The KEEPs and FORGETs init's queue had no room for, sent again in
+    /// order (keeper-leak-1): a FORGET dropped, init kept the namespace -
+    /// and keeper its channel and the handles given to it - for ever; a
+    /// KEEP dropped, the namespace was lost at the next restart.
+    owed: servicefile::backlog::Owed<(Vec<u8>, Vec<Handle>)>,
+    /// A keep refused for the owed list's bounds was said.
+    refused_said: bool,
 }
 
 impl Held {
     fn new(channel: Option<Handle>) -> Held {
-        let mut held = Held { channel, asked: Default::default(), known: Vec::new(), next: (taaj::ticks() << 16) | 1 };
+        let mut held = Held { channel, asked: Default::default(), known: Vec::new(), next: (taaj::ticks() << 16) | 1, owed: servicefile::backlog::Owed::new(), refused_said: false };
         held.ask(abi::keeper::LIST, "ns.", Asked::List);
         held
     }
 
     fn send(&self, op: u8, name: &str, data: &[u8], handles: &[Handle]) -> bool {
-        let Some(channel) = self.channel else { return false };
+        Held::send_on(self.channel, op, name, data, handles).is_ok()
+    }
+
+    /// What is kept under `name` let go: now, or once init's queue has
+    /// room - in order, never dropped.
+    fn forget(&mut self, name: &str) {
+        self.put(name, servicefile::backlog::Op::Forget);
+    }
+
+    /// `op` sent now if nothing is owed and init has room, else owed in
+    /// place of anything owed under `name` (the last asked is what keeper
+    /// must end with). A keep's copies are closed if refused.
+    fn put(&mut self, name: &str, op: servicefile::backlog::Op<(Vec<u8>, Vec<Handle>)>) {
+        use servicefile::backlog::{Op, Try};
+        self.flush_owed();
+        if self.owed.is_empty() {
+            match Held::send_op(self.channel, name, &op) {
+                Try::Sent => return,
+                Try::Failed => {
+                    if let Op::Keep((_, copies)) = op {
+                        close_all(&copies);
+                    }
+                    return;
+                }
+                Try::Full => {}
+            }
+        }
+        let handles = match &op {
+            Op::Keep((_, copies)) => copies.len(),
+            Op::Forget => 0,
+        };
+        match self.owed.owe(name, op, handles, taaj::ticks()) {
+            Ok(Some((_, copies))) => close_all(&copies),
+            Ok(None) => {}
+            Err((_, copies)) => {
+                // Once until the owed list has emptied.
+                if !self.refused_said {
+                    self.refused_said = true;
+                    println!("[registry] {name} could not be kept: init's queue stayed full, and as many keeps as may wait wait already");
+                }
+                close_all(&copies);
+            }
+        }
+    }
+
+    fn send_op(channel: Option<Handle>, name: &str, op: &servicefile::backlog::Op<(Vec<u8>, Vec<Handle>)>) -> servicefile::backlog::Try {
+        use servicefile::backlog::{Op, Try};
+        let sent = match op {
+            Op::Keep((data, copies)) => Held::send_on(channel, abi::keeper::KEEP, name, data, copies),
+            Op::Forget => Held::send_on(channel, abi::keeper::FORGET, name, &[], &[]),
+        };
+        match sent {
+            Ok(()) => Try::Sent,
+            Err(Error::QueueFull) => Try::Full,
+            Err(_) => Try::Failed,
+        }
+    }
+
+    /// What is owed sent, as far as init's queue has room.
+    fn flush_owed(&mut self) {
+        if self.owed.is_empty() {
+            return;
+        }
+        let channel = self.channel;
+        for (sent, (_, copies)) in self.owed.flush(taaj::ticks(), |name, op| Held::send_op(channel, name, op)) {
+            if !sent {
+                close_all(&copies);
+            }
+        }
+        if self.owed.is_empty() {
+            self.refused_said = false;
+        }
+    }
+
+    fn send_on(channel: Option<Handle>, op: u8, name: &str, data: &[u8], handles: &[Handle]) -> Result<(), Error> {
+        let channel = channel.ok_or(Error::InvalidArgument)?;
         let mut message = alloc::vec![op, name.len() as u8];
         message.extend_from_slice(name.as_bytes());
         message.extend_from_slice(data);
-        taaj::send(channel, &message, handles).is_ok()
+        taaj::send(channel, &message, handles)
     }
 
     fn ask(&mut self, op: u8, name: &str, asked: Asked) {
@@ -182,17 +264,21 @@ impl Held {
         let Some(at) = self.known.iter().position(|known| known.0 == channel) else { return };
         let (_, number, due) = self.known.swap_remove(at);
         if due.is_none() {
-            self.send(abi::keeper::FORGET, &alloc::format!("ns.{number}"), &[], &[]);
+            self.forget(&alloc::format!("ns.{number}"));
         }
     }
 
     /// When the next one is to be kept.
     fn wake(&self) -> Option<u64> {
-        self.channel.and(self.known.iter().filter_map(|known| known.2).min())
+        self.channel.and(self.known.iter().filter_map(|known| known.2).chain(self.owed.deadline()).min())
     }
 
     /// Those whose time has come, kept.
     fn keep(&mut self, table: &Table<Handle>) {
+        // What is owed first, at its time.
+        if self.owed.deadline().is_some_and(|when| taaj::ticks() >= when) {
+            self.flush_owed();
+        }
         let now = taaj::ticks();
         for at in 0..self.known.len() {
             let (channel, number, Some(due)) = self.known[at] else { continue };
@@ -215,9 +301,7 @@ impl Held {
                 close_all(&copies);
                 continue;
             }
-            if !self.send(abi::keeper::KEEP, &alloc::format!("ns.{number}"), &described, &copies) {
-                close_all(&copies);
-            }
+            self.put(&alloc::format!("ns.{number}"), servicefile::backlog::Op::Keep((described, copies)));
         }
     }
 
@@ -254,7 +338,7 @@ impl Held {
                         println!("[registry] a program's namespace could not be taken back");
                         close_all(&[channel]);
                         close_all(&given);
-                        self.send(abi::keeper::FORGET, &alloc::format!("ns.{number}"), &[], &[]);
+                        self.forget(&alloc::format!("ns.{number}"));
                     }
                 }
             }

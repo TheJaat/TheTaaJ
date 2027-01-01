@@ -1155,6 +1155,9 @@ endef
 # The desktop's programs (K126: notify), on a line of their own: the
 # list above is shared with the libc lane's tools (J47, J48).
 DISK_PROGRAMS += notify calc settings view fileman
+# The desktop's kept picture (desktop-basics-1): read, decoded and given
+# to the display by `wallpaper`, which the first shell starts at boot.
+DISK_PROGRAMS += wallpaper
 # The sound card's test tone (K47), and WAV files played (K48).
 DISK_PROGRAMS += beep play record
 # The sound's delay (K239, k239-lead-1): the driver's lead and underruns.
@@ -1273,6 +1276,18 @@ $(TEST_CLIP): tools/make-test-avi.py
 	python3 -I tools/make-test-avi.py $@
 .PHONY: test-clip
 test-clip: $(TEST_CLIP)
+# The run disks' samples (desktop-basics-1): pictures, music and a film in
+# /Samples, made here by tools/make-samples.py (about 1.7 MB, never
+# downloaded) and put by tools/put-samples.sh - what view, player, video
+# and the wallpaper have to show on a machine just installed.
+SAMPLES_DIR = $(BUILD_DIR)/samples
+SAMPLES_MADE = $(SAMPLES_DIR)/.made
+$(SAMPLES_MADE): tools/make-samples.py tools/make-test-avi.py
+	@mkdir -p $(SAMPLES_DIR)
+	@python3 -I -B tools/make-samples.py $(SAMPLES_DIR) | tail -1
+	@touch $@
+.PHONY: samples
+samples: $(SAMPLES_MADE)
 # Bluetooth (K219, bt-4): the radios, a search, what was found.
 DISK_PROGRAMS += bt
 # Wi-Fi (K218, k218-sim-1): scan, join, leave, status - asked of wlan.
@@ -1590,7 +1605,7 @@ TEST_LIBC_DEV_PACKAGE ?= no
 # (k236-video-3; put-vplay below, by vplay64's rules).
 VPLAY ?= yes
 
-run-disk: user64 cprogs64 taajui64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(IPADIC_WORDS) $(if $(filter 1 yes,$(NETSURF)),netsurf64) $(if $(filter 1 yes,$(VPLAY)),vplay64-for-disk) tfstool-rs roots terminfo-package64 $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64 cxx-package64)
+run-disk: $(SAMPLES_MADE) user64 cprogs64 taajui64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(IPADIC_WORDS) $(if $(filter 1 yes,$(NETSURF)),netsurf64) $(if $(filter 1 yes,$(VPLAY)),vplay64-for-disk) tfstool-rs roots terminfo-package64 $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64 cxx-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@# The volume's own size (fsck's "N of TOTAL blocks in use"), not the
@@ -1619,6 +1634,7 @@ ifneq ($(RUN_DISK_BOOT),yes)
 endif
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-roots.sh $(RUN_DISK) $(ROOTS_DIR)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_DISK)
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-samples.sh $(RUN_DISK) $(SAMPLES_DIR)
 	@# TERM=taaj's entry, at /system/share/terminfo (term-taaj-1).
 	$(call put-terminfo-package,$(RUN_DISK))
 	$(call put-site,$(RUN_DISK))
@@ -4886,7 +4902,11 @@ user-armv7: $(CRYPTO_C_DIR)/armv7/libtaaj_audited.a user-files-check
 C_ARMV7_BIN       = $(BUILD_DIR)/c-armv7
 LIBC_ARMV7_RUST   = $(LIBC_DIR)/target/$(USER_ARMV7_TARGET)/release/libc.a
 LIBC_C_ARMV7      = $(LIBC_C_X86)
-TAAJ_ARMV7_CFLAGS = --target=armv7a-none-eabihf -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -marm \
+# -mtp=cp15 said, not left to clang (K175, stack-night-5): clang 21 and
+# later read TPIDRURO by `mrc` for ARMv7 by themselves, but clang 18 -
+# MaK-WSL's 18.1.3 and Ubuntu 24.04's - calls __aeabi_read_tp, which
+# nothing here defines, and ctls's link failed.
+TAAJ_ARMV7_CFLAGS = --target=armv7a-none-eabihf -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -marm -mtp=cp15 \
                     -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
                     $(TAAJ_STACK_FLAGS) -fPIE \
                     -nostdlibinc -isystem $(LIBC_DIR)/include
@@ -7142,7 +7162,8 @@ gui64-test: iso64 cprogs64 taajui64 tfstool-rs
 	@# than on any other. 16 MiB left 158 blocks free of the 160 asked
 	@# for (night-b5's journal entry). The kana method's words are not
 	@# here (languages64-test has them): kana converts a word at a time.
-	$(call make-test-disk,$(GUI64_LOG).disk,$(TEST_DISK_BLOCKS),ime gldemo browse clock calendar)
+	@# wallcheck: the sealed-wallpaper check (desktop-basics-1 round 2).
+	$(call make-test-disk,$(GUI64_LOG).disk,$(TEST_DISK_BLOCKS),ime gldemo browse clock calendar wallcheck)
 	$(call put-site,$(GUI64_LOG).disk)
 	@# The input methods' dictionary (k234-2), where put-fonts.sh puts it.
 	@$(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts/ime > /dev/null 2>&1; $(TFSTOOL_RS) put $(GUI64_LOG).disk fonts/ime/unihan.imedict imedict/data/unihan.imedict > /dev/null
@@ -9495,8 +9516,15 @@ IMAGED_RESTART64_LOG   = $(BUILD_DIR)/imaged-restart64.log
 IMAGED_RESTART_A64_LOG = $(BUILD_DIR)/aarch64/imaged-restart.log
 .PHONY: imaged-restart64-test aarch64-imaged-restart-test
 imaged-restart64-test aarch64-imaged-restart-test: TEST_LIBC_PACKAGE = yes
+# 64 MiB (fs-pages-2): every program and the base libc package filled
+# 32 MiB, and the next libc package (2.7 MB) was refused - "put: no free
+# blocks". Still a power of two, as QEMU wants an SD card's size.
+# (spawn-fast-1 found the same - 7800 of 8192 blocks used before the put,
+# on stack-night-4 itself - and made it 48 MiB; stack-batch-1 took
+# fs-pages-2's 64, the power of two.)
+IMAGED_RESTART_DISK_BLOCKS = 16384
 imaged-restart64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
-	$(call make-test-disk,$(IMAGED_RESTART64_LOG).disk,8192,pkg)
+	$(call make-test-disk,$(IMAGED_RESTART64_LOG).disk,$(IMAGED_RESTART_DISK_BLOCKS),pkg)
 	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) SIGNING=$(CURDIR)/$(SIGNING_KEY) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_X86) \
 	    $(KERNEL64_DIR)/scripts/imaged-restart-test.sh x86_64 $(ISO64_IMG) $(IMAGED_RESTART64_LOG).disk $(IMAGED_RESTART64_LOG)
 	@echo "imaged-restart64-test passed"
@@ -9504,7 +9532,7 @@ imaged-restart64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
 aarch64-imaged-restart-test: kernel-aarch64 user-aarch64 cprogs-aarch64 libc-package-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(IMAGED_RESTART_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),8192,pkg)
+	$(call make-test-disk-from,$(IMAGED_RESTART_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(IMAGED_RESTART_DISK_BLOCKS),pkg)
 	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_A64_BIN) SIGNING=$(CURDIR)/$(SIGNING_KEY) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_A64) \
 	    $(KERNEL64_DIR)/scripts/imaged-restart-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_RESTART_A64_LOG).disk $(IMAGED_RESTART_A64_LOG)
 	@echo "aarch64-imaged-restart-test passed"

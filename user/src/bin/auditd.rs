@@ -72,7 +72,11 @@ fn main() -> i64 {
                 line.push('\n');
                 let _ = files.make_directory("var");
                 let _ = files.make_directory("var/log");
-                if files.append(FILE, line.as_bytes()).is_err() && number == 0 {
+                // Each record on the disk before the next is taken
+                // (write-batch-1: an append is answered before its commit;
+                // a trail that loses its last records to a power cut is
+                // the trail an intruder wants).
+                if files.append(FILE, line.as_bytes()).and_then(|_| files.sync(FILE)).is_err() && number == 0 {
                     println!("[audit] could not write /{FILE}: keeping the records in memory only");
                 }
             }

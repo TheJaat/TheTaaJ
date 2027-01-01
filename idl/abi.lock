@@ -1089,3 +1089,6 @@ net 1 ConnectionRinged reply address:u32 port:u16 &connection &rings
 net 1 ConnectionRinged6 reply address_first:u64 address_last:u64 port:u16 &connection &rings
 net 1 Share reply share:u8 &listener
 net 1 Defer reply defer:u8
+power 2 CanSuspend 18 &answer
+power 2 SuspendAbility reply can:u8
+window 1 DeskPicture reply kind:u8 width:u32 height:u32 fit:u8 &memory

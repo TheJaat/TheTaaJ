@@ -289,10 +289,29 @@ const KEPT_MAX: usize = 1 << 20;
 /// decision. The shell holds the authority, so the shell decides who
 /// shares it; a list in a file would let any program that can write
 /// files grant itself more.
+/// What the shell did with a `wallpaper PATH` line (round 2b).
+enum Stored {
+    /// Nothing: `wallpaper` takes the line as it is.
+    NotAsked,
+    /// The picture is in the store, in this file: `wallpaper` is given it.
+    Into(&'static str),
+    /// It could not be put there; said why.
+    Failed,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Grant {
     /// What the lists say.
     Usual,
+    /// Only the files, /tmp and /mnt to read, from what the lists say
+    /// (`servicefile::checking_only`): `wallpaper --check`, which decodes
+    /// a picture and needs nothing else - no window, no settings.
+    Checking,
+    /// What the lists say, but only the names a program that looks may
+    /// have, each its read-only one (`servicefile::looking_only`, an
+    /// allow-list): `wallpaper` showing the kept picture or checking one
+    /// (desktop-basics-1 round 2). Signed programs only, as Usual.
+    UsualLooking,
     /// The files, to read and to change.
     Files,
     /// The files, to read.
@@ -407,6 +426,10 @@ struct Shell {
     /// loaded at the first program from a file and again whenever
     /// /bin/signed's change stamp moves.
     signed: RefCell<Option<(u64, taaj::signed::Trust)>>,
+    /// The `wallpaper` this shell started last (desktop-basics-1 round
+    /// 2): ended when another is started - the newest wins - so changes
+    /// in a row never leave many decoding at once.
+    wallpaper: Cell<Option<Handle>>,
     disk: Option<Disk>,
     /// The current directory: a resolved path from the root, "" for the
     /// root. Only a name - whether it is still there is found out when
@@ -2274,7 +2297,12 @@ impl Shell {
     /// lookup and signature check.
     fn tell_installed(&self) {
         let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return };
-        let found: Vec<String> = gui::apps::optional_programs().into_iter().filter(|program| matches!(files.stat(&self.program_path(program)), Ok((Kind::File, _)))).collect();
+        // A program in /bin; or, for an entry that opens a path (the
+        // samples' folder, desktop-basics-1), that path.
+        let found: Vec<String> = gui::apps::optional_programs()
+            .into_iter()
+            .filter(|key| if key.starts_with('/') { files.stat(key).is_ok() } else { matches!(files.stat(&self.program_path(key)), Ok((Kind::File, _))) })
+            .collect();
         let text = gui::apps::installed_setting(&found);
         let told = self.services.lookup("settings.change").is_ok_and(|settings| {
             let sent = taaj::settings::set_on(settings, &text);
@@ -2282,6 +2310,37 @@ impl Shell {
             sent
         });
         println!("[shell] the menu's optional programs: {} ({})", if found.is_empty() { String::from("none") } else { found.join(", ") }, if told { "told" } else { "no settings service" });
+    }
+
+    /// The kept wallpaper (desktop-basics-1): `wallpaper` started, which
+    /// reads `desktop.wallpaper` and, if it names a picture, reads and
+    /// decodes it - in its own process, with its own manifest's rights -
+    /// and gives the display the pixels. At boot (`boot`) it does nothing
+    /// for the drawn wallpaper, which the display shows anyway. Only with
+    /// a display and where `wallpaper` is installed; never waited for.
+    fn start_wallpaper(&self, boot: bool) {
+        if self.screen.is_none() {
+            return;
+        }
+        let Ok(Some(image)) = self.program_image("wallpaper") else { return };
+        // The newest wins: one still decoding is ended first (KILL; one
+        // that ended already is only let go).
+        if let Some(previous) = self.wallpaper.take() {
+            let ended = matches!(taaj::object_wait_until(&[previous], 0), Ok(Some(_)));
+            if !ended && taaj::kill(previous).is_ok() {
+                // Waited for, so that two never decode at once.
+                let _ = taaj::object_wait_until(&[previous], taaj::ticks() + abi::TICKS_PER_SECOND);
+                println!("[shell] the kept wallpaper: the one still running ended, the newest wins");
+            }
+            let _ = taaj::close(previous);
+        }
+        let arguments: Vec<String> = if boot { alloc::vec![String::from("--boot")] } else { Vec::new() };
+        // Its files to read only: it shows what is kept, never changes
+        // a file (`Grant::UsualLooking`).
+        if let Some(process) = self.start("wallpaper", &arguments, Some(image), Grant::UsualLooking, Output::Screen, Stdin { channel: None, keyboard: false }) {
+            self.wallpaper.set(Some(process));
+            println!("[shell] the kept wallpaper: wallpaper{} started", if boot { " --boot" } else { "" });
+        }
     }
 
     /// `terminal` (K?-more-terminals): another terminal and a shell for
@@ -3494,6 +3553,23 @@ impl Shell {
     /// `run NAME` says how the program ended; a program run by its name
     /// alone is a command, and says nothing unless it failed.
     fn run_program(&self, name: &str, arguments: &[String], explicit: bool, grant: Grant, environment: &[String]) {
+        // `wallpaper PATH` for a picture outside the public places: put
+        // in the store here first, and `wallpaper` given the store's name.
+        let stored: Vec<String>;
+        let mut kept_wallpaper = None;
+        let arguments = match self.wallpaper_into_store(name, arguments) {
+            Stored::NotAsked => arguments,
+            Stored::Into(kept) => {
+                kept_wallpaper = Some(kept);
+                stored = core::iter::once(String::from(kept)).chain(arguments[1..].iter().cloned()).collect();
+                &stored
+            }
+            Stored::Failed => {
+                self.failed.set(true);
+                self.status.set(1);
+                return;
+            }
+        };
         let image = match self.program_image(name) {
             Ok(None) if !explicit => {
                 self.failed.set(true);
@@ -3555,8 +3631,161 @@ impl Shell {
             Ok(Waited::Ended(codes)) => Ok(codes[0]),
             Err(error) => Err(error),
         };
+        if let (Ok(0), Some(kept)) = (code, kept_wallpaper) {
+            self.forget_other_wallpaper(kept);
+        }
         self.report(name, code, explicit);
         self.let_go(process);
+    }
+
+    /// `wallpaper PATH [FIT]` (desktop-basics-1 round 2b) where PATH is a
+    /// picture outside the places a wallpaper is shown from
+    /// (`gui::wallpaper::may_show`): the shell, which has this person's
+    /// files to change anyway, copies it into the store, so `wallpaper` -
+    /// which decodes, a parser's work - never holds a right to change a
+    /// file. The bytes are copied as they are (only the first ones looked
+    /// at, for the kind: `gui::wallpaper::store_file`) into a new file of
+    /// a name of its own in /var/wallpaper, made exclusively - never one
+    /// that is there already, a symbolic link put there among them; that
+    /// copy is decoded by `wallpaper --check`, started to look only
+    /// (`Grant::UsualLooking`); and only a copy that decodes is renamed
+    /// over the store's picture. Anything else - another `wallpaper`
+    /// line, a public picture, a path the setting could not hold - is
+    /// `wallpaper`'s own business (NotAsked).
+    fn wallpaper_into_store(&self, name: &str, arguments: &[String]) -> Stored {
+        use gui::wallpaper::{may_show, read, Choice, Fit, DRAWN};
+        let path = match arguments {
+            [path] | [path, _] if name == "wallpaper" && !path.starts_with('-') && path != DRAWN => path,
+            _ => return Stored::NotAsked,
+        };
+        if arguments.get(1).is_some_and(|word| Fit::read(word).is_none()) {
+            return Stored::NotAsked;
+        }
+        // The source's path as long as it is (it never goes in the
+        // setting: only the store's name does): a public picture is
+        // `wallpaper`'s, kept where it is; anything else is copied.
+        let absolute = path::display(&path::resolve(&self.directory.borrow(), path));
+        if matches!(read(&absolute), Some(Choice::Picture(public)) if may_show(&public)) || absolute.chars().any(char::is_control) {
+            return Stored::NotAsked;
+        }
+        let Some(files) = self.files.as_ref() else {
+            tell!(self, "wallpaper: {path}: this shell cannot change files, so it cannot put the picture in the store\n");
+            return Stored::Failed;
+        };
+        match self.store_wallpaper(files, &absolute) {
+            Ok(kept) => {
+                println!("[shell] wallpaper: {absolute} copied to {kept}, the store");
+                Stored::Into(kept)
+            }
+            Err(why) => {
+                println!("[shell] wallpaper: {absolute}: {why} - not kept");
+                tell!(self, "wallpaper: {path}: {why} - not kept\n");
+                Stored::Failed
+            }
+        }
+    }
+
+    /// Once `wallpaper` has kept `kept` (exit 0): the store's picture of
+    /// the other kind, which the setting no longer names, removed. Not
+    /// before - until then the setting may still name it.
+    fn forget_other_wallpaper(&self, kept: &str) {
+        let Some(files) = self.files.as_ref() else { return };
+        for other in gui::wallpaper::STORE_FILES.iter().filter(|&&file| file != kept) {
+            let _ = files.remove(other);
+        }
+    }
+
+    /// The copy `wallpaper_into_store` makes: which store file now holds
+    /// `absolute`'s picture, or why none does.
+    fn store_wallpaper(&self, files: &Files, absolute: &str) -> Result<&'static str, String> {
+        use gui::wallpaper::{store_file, FILE_MAX, STORE};
+        let describe = |error: FileError| String::from(error.describe());
+        let size = match files.stat(absolute) {
+            Ok((Kind::Directory, _)) => return Err(String::from("it is a directory")),
+            Ok((_, size)) if size > FILE_MAX => return Err(String::from("the file is too big (16 MB at most)")),
+            Ok((_, size)) => size,
+            Err(error) => return Err(describe(error)),
+        };
+        let from = files.open(absolute, taaj::files::open::READ).map_err(describe)?;
+        let mut first = [0u8; 8];
+        let got = from.read_at(0, &mut first).map_err(describe)?;
+        let Some(kept) = store_file(&first[..got]) else { return Err(String::from("not a PNG or JPEG picture")) };
+        // The store: plain directories (no symbolic link put there by
+        // someone who may write /var), made if they are not there.
+        let parent = &STORE[..STORE.rfind('/').unwrap_or(0)];
+        for directory in [parent, STORE] {
+            match files.lstat(directory) {
+                Ok((Kind::Directory, _)) => {}
+                Ok(_) => return Err(alloc::format!("{directory} is not a directory")),
+                Err(_) => files.make_directory(directory).map_err(describe)?,
+            }
+        }
+        // A name of its own, made only if nothing has it (EXCLUSIVE, the
+        // last name not followed): no file nor link someone else put
+        // there is ever written through.
+        // Copies an earlier shell left (it ended between the copy and the
+        // rename): only names of exactly that shape, files or links -
+        // `remove` takes a link itself, never what it names - never a
+        // directory.
+        let mut stale = Vec::new();
+        let _ = files.list(STORE, |entry, kind, _| {
+            if matches!(kind, Kind::File | Kind::Symlink) && gui::wallpaper::is_store_copy(entry) {
+                stale.push(alloc::format!("{STORE}/{entry}"));
+            }
+        });
+        for old in stale {
+            let _ = files.remove(&old);
+        }
+        let new = alloc::format!("{STORE}/{}", gui::wallpaper::store_copy_name(taaj::process_id(), taaj::ticks()));
+        use taaj::files::open::{CREATE, EXCLUSIVE, NOFOLLOW, WRITE};
+        let to = files.open(&new, WRITE | CREATE | EXCLUSIVE | NOFOLLOW).map_err(describe)?;
+        let copied = (|| -> Result<(), String> {
+            let mut piece = alloc::vec![0u8; 64 * 1024];
+            let mut at = 0u64;
+            while at < size {
+                let n = from.read_at(at, &mut piece).map_err(describe)?;
+                if n == 0 {
+                    break;
+                }
+                to.write_at(at, &piece[..n]).map_err(describe)?;
+                at += n as u64;
+                if at > FILE_MAX {
+                    return Err(String::from("the file grew too big"));
+                }
+            }
+            drop(to);
+            drop(from);
+            // What was written is a plain file of those bytes.
+            match files.lstat(&new) {
+                Ok((Kind::File, written)) if written == at => {}
+                _ => return Err(String::from("the copy in the store is not what was written")),
+            }
+            // Decoded by `wallpaper --check`, started to look only.
+            let image = self.program_image("wallpaper").ok().flatten().ok_or_else(|| String::from("there is no wallpaper program"))?;
+            let process = self
+                .start("wallpaper", &[String::from("--check"), new.clone()], Some(image), Grant::Checking, Output::Screen, Stdin { channel: None, keyboard: false })
+                .ok_or_else(|| String::from("wallpaper --check could not be started"))?;
+            let code = taaj::wait_any(&[process]).map_or(-1, |(_, code)| code);
+            let _ = taaj::close(process);
+            if code != 0 {
+                return Err(String::from("not a picture it can show"));
+            }
+            // Still the plain file of those bytes that was checked, just
+            // before it is renamed: nothing put in its place meanwhile.
+            match files.lstat(&new) {
+                Ok((Kind::File, now)) if now == at => {}
+                _ => return Err(String::from("the copy in the store changed while it was checked")),
+            }
+            files.rename(&new, kept).map_err(describe)
+        })();
+        if let Err(why) = copied {
+            let _ = files.remove(&new);
+            return Err(why);
+        }
+        // The other kind's picture stays until `wallpaper` has kept this
+        // one (`run_program`, `forget_other_wallpaper`): the setting may
+        // still name it.
+        Ok(kept)
     }
 
     /// Says how a program ended, if that needs saying. It is the
@@ -3711,8 +3940,13 @@ impl Shell {
         // (clang-manifest-1) - and said "started with no names" of a
         // program started with names.
         let (from_manifest, may_cover) = match image {
-            Some(image) if matches!(grant, Grant::Usual) => self.signed_manifest(name, image),
+            Some(image) if matches!(grant, Grant::Usual | Grant::UsualLooking | Grant::Checking) => self.signed_manifest(name, image),
             _ => (Vec::new(), false),
+        };
+        let looking: Vec<(&str, &str)> = match grant {
+            Grant::UsualLooking => servicefile::looking_only(&from_manifest),
+            Grant::Checking => servicefile::checking_only(&from_manifest),
+            _ => Vec::new(),
         };
         // An extra terminal's shell gets every name this one has but the
         // keys and the screen: its own come as its standard input and
@@ -3737,6 +3971,7 @@ impl Shell {
             Grant::ReadOnly => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc"), ("packages", "packages"), servicefile::SWAP_NAME],
             // A program run by name, from the disk: what its manifest says.
             Grant::Usual => &from_manifest,
+            Grant::UsualLooking | Grant::Checking => &looking,
         };
         // Who may start programs (has "init") may ask for their images
         // too (K216): libc's posix_spawn asks imaged for a dynamic one.
@@ -3800,7 +4035,7 @@ impl Shell {
             // its own limit, and whether it may cover the screen told
             // with it, from its manifest. Not made (no display, the
             // display's table full): the shared `windows`, as before.
-            names if names.contains(&("windows", "windows")) && matches!(grant, Grant::Usual) && self.program_door_maker() => {
+            names if names.contains(&("windows", "windows")) && matches!(grant, Grant::Usual | Grant::UsualLooking) && self.program_door_maker() => {
                 let others: Vec<(&str, &str)> = names.iter().copied().filter(|&given| given != ("windows", "windows")).collect();
                 let given = |names: &[(&str, &str)]| match self.program_door(may_cover) {
                     Some(door) => self.services.give(&label(name), &[("windows", door)], names),
@@ -6242,6 +6477,37 @@ impl Shell {
             self.open_pane(directory, piece.len() > abi::stream::PANE.len());
             return None;
         }
+        // The desktop's own (desktop-basics-1). The menu's power group:
+        // `poweroff`, `reboot` or `suspend`, the shell's own builtins at
+        // once, even while a program has the keys - the same path to
+        // init, the shell's rights, nothing of the display's (Restart and
+        // Shut down were asked about in the display first).
+        // The kept wallpaper's setting changed: `wallpaper` started, as
+        // at boot, without a line.
+        if let Some(command) = abi::stream::desktop_asked(piece) {
+            println!("[shell] the panel asked for {command}");
+            // Done here, not given back as a line: a line would be
+            // joined to whatever was half typed at the prompt (`ls` and
+            // `reboot` make `lsreboot`), or wait behind a program still
+            // running and switch the machine off minutes after the
+            // question (the review of desktop-basics-1). The builtins
+            // themselves: the same path and rights as typed.
+            match command {
+                "wallpaper" => self.start_wallpaper(false),
+                "suspend" => self.ask_power(abi::power::ASK_SUSPEND),
+                "poweroff" | "reboot" => self.power(command == "poweroff"),
+                _ => {}
+            }
+            return None;
+        }
+        // A menu entry or desktop icon that opens a path (desktop-basics-1,
+        // the samples' folder): opened as a Ctrl+clicked path is - its
+        // program chosen by what it is, the path an argument of its own.
+        if let Some(path) = abi::stream::launched_path(piece) {
+            println!("[shell] the panel asked to open {}", path.escape_debug());
+            self.open_clicked(path);
+            return None;
+        }
         // A console program (ui-polish-1): in a terminal of its own, as
         // `terminal --run NAME` typed.
         if let Some(name) = abi::stream::launched_in_terminal(piece) {
@@ -6470,6 +6736,7 @@ fn main() -> i64 {
         disk: service("disk.look").map(Disk::new),
         look: service("files.look").map(|look| private_root_now(taaj::with_mounts(Files::new(look), mount, true))),
         signed: RefCell::new(None),
+        wallpaper: Cell::new(None),
         directory: RefCell::new(String::new()),
         redirection: RefCell::new(Redirection::default()),
         jobs: RefCell::new(Vec::new()),
@@ -6613,6 +6880,7 @@ fn main() -> i64 {
     } else {
         println!("[shell] ready - type a command (try help)");
         shell.tell_installed();
+        shell.start_wallpaper(true);
     }
 
     // What the terminal sends at the prompt: keys, one at a time, for
@@ -6874,9 +7142,10 @@ fn run_line(shell: &Shell, language: &mut sh::Shell<Keyboard>, text: &str) {
 }
 
 /// Whether a piece of keys is a terminal's mark, not typing: the panel's
-/// LAUNCH (K119), a path to OPEN (K274), a PANE asked for (K271).
+/// LAUNCH (K119) - a program, the desktop's own word or a path (desktop-basics-1)
+/// - a path to OPEN (K274), a PANE asked for (K271).
 fn is_marked(piece: &[u8]) -> bool {
-    abi::stream::launched(piece).is_some() || abi::stream::launched_in_terminal(piece).is_some() || abi::stream::opened(piece).is_some() || abi::stream::pane_asked(piece).is_some() || piece.starts_with(abi::stream::START_IN)
+    abi::stream::launched(piece).is_some() || abi::stream::launched_in_terminal(piece).is_some() || abi::stream::desktop_asked(piece).is_some() || abi::stream::launched_path(piece).is_some() || abi::stream::opened(piece).is_some() || abi::stream::pane_asked(piece).is_some() || piece.starts_with(abi::stream::START_IN)
 }
 
 /// Where Tab's words come from (K267): this shell's files, commands and

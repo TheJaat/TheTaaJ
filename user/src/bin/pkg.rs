@@ -189,7 +189,7 @@ fn needs_met(files: &Files, list: &Active, added: &[Header]) -> Result<(), Strin
     }
 }
 
-/// `from` copied to `to`, a megabyte a commit (as `cp` copies).
+/// `from` copied to `to`, a megabyte a request (as `cp` copies).
 fn copy(files: &Files, from: &str, to: &str) -> Result<(), String> {
     files.write(to, &[]).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
     let mut held: Vec<u8> = Vec::new();

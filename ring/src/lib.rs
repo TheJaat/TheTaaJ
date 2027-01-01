@@ -860,8 +860,16 @@ mod tests {
                     assert_eq!(tag, read);
                     assert_eq!(&into[..length], &bytes_of(read, (read as usize * 29) % 400)[..]);
                     read += 1;
+                    // A send that finds the producer gone is not lost: a
+                    // wait_room that took its flag back (TAIL had moved)
+                    // still lets room_needed see it set, so the last
+                    // doorbell can come after the producer's last push
+                    // and its end, the door dropped with it. Seen once in
+                    // stack-night-5's kernel64-test (SendError here);
+                    // a lost doorbell still fails, by the producer's
+                    // recv_timeout.
                     if consumer.room_needed() {
-                        room_bell.send(()).unwrap();
+                        let _ = room_bell.send(());
                     }
                 }
                 None => {

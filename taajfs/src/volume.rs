@@ -2422,6 +2422,20 @@ impl<D: BlockDevice> Volume<D> {
         self.written.get(&number).copied().unwrap_or(known)
     }
 
+    /// `check_of` for a block of a file's data: a pointer that carries a
+    /// check is to the bytes it was made for - a data block is always
+    /// written somewhere new, never over one a tree reaches - so only one
+    /// that carries none is looked up (write-batch-1: a held append looked
+    /// up every block of its file, at every write).
+    fn data_check_of(&self, number: u32, known: u32) -> u32 {
+        #[cfg(test)]
+        assert!(known == 0 || self.written.get(&number).is_none_or(|&check| check == known), "data block {number}: a pointer's check {known} is not the one written");
+        if known != 0 {
+            return known;
+        }
+        self.check_of(number, known)
+    }
+
     /// Whether what is written now is written in version 8's layouts:
     /// no slot says less (see `raise_version`).
     fn checksumming(&self) -> bool {
@@ -3849,8 +3863,22 @@ impl<D: BlockDevice> Volume<D> {
                         pairs.push(((old.inode, old.check), (entry.inode, entry.check), depth + 1))
                     }
                     Some(old) => {
-                        self.subtree_blocks(old, depth, &mut gone)?;
-                        self.subtree_blocks(entry, depth, &mut came)?;
+                        // A file written again: only the blocks the two
+                        // versions do not share (write-batch-1).
+                        let shared = match self.file_changes(old, entry) {
+                            Ok(Some((was, is))) => {
+                                gone.extend(was);
+                                came.extend(is);
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(error) if damage(&error) => false,
+                            Err(error) => return Err(error),
+                        };
+                        if !shared {
+                            self.subtree_blocks(old, depth, &mut gone)?;
+                            self.subtree_blocks(entry, depth, &mut came)?;
+                        }
                     }
                     None => self.subtree_blocks(entry, depth, &mut came)?,
                 }
@@ -3860,6 +3888,81 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         Ok((gone, came))
+    }
+
+    /// The blocks only `old` reaches and those only `new` does, two
+    /// versions of a regular file of version 8 with as many levels of
+    /// index (write-batch-1): a pointer both have at one place names the
+    /// same blocks below it - nothing a committed tree reaches is written
+    /// over - so only the pointers that differ are followed. A commit of
+    /// one change to a 64 MiB file listed all 16,384 of its blocks twice,
+    /// for the free map to set each. None for files it does not compare
+    /// (`subtree_blocks` then lists both whole).
+    fn file_changes(&mut self, old: &DirEntry, new: &DirEntry) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        if old.kind != TYPE_FILE || new.kind != TYPE_FILE {
+            return Ok(None);
+        }
+        let was = self.read_inode((old.inode, old.check))?;
+        let is = self.read_inode((new.inode, new.check))?;
+        let fits = |inode: &Inode| inode.is_v8() && inode.inline.is_none() && inode.depth <= 2 && inode.blocks.len() == Inode::pointers8(inode.block_count, inode.depth) && inode.checks.len() == inode.blocks.len();
+        if !fits(&was) || !fits(&is) || was.depth != is.depth {
+            return Ok(None);
+        }
+        let (mut gone, mut came) = (Vec::new(), Vec::new());
+        self.push_meta(&mut gone, old.inode);
+        self.push_meta(&mut came, new.inode);
+        if was.attributes.0 != is.attributes.0 {
+            for number in self.attribute_blocks(was.attributes)? {
+                self.push_meta(&mut gone, number);
+            }
+            for number in self.attribute_blocks(is.attributes)? {
+                self.push_meta(&mut came, number);
+            }
+        }
+        // Pointers at one height, side by side: (old, new, height), 0 a
+        // data block's.
+        let pointers = |inode: &Inode| -> Vec<Ptr> { inode.blocks.iter().copied().zip(inode.checks.iter().copied()).collect() };
+        let depth = u32::from(was.depth);
+        let per = INDEX8_POINTERS;
+        // How many pointers the index block at place `at` of `height`
+        // holds, in a file of `count` blocks - those past are not read
+        // (as `file_layout8` reads), whatever a damaged block has there.
+        let holds = |count: u64, height: u32, at: usize| -> usize {
+            let below = count.div_ceil((per as u64).pow(height - 1)) as usize;
+            below.saturating_sub(at * per).min(per)
+        };
+        let mut pairs: Vec<(Vec<Ptr>, Vec<Ptr>, u32, usize)> = vec![(pointers(&was), pointers(&is), depth, 0)];
+        while let Some((olds, news, height, base)) = pairs.pop() {
+            for i in 0..olds.len().max(news.len()) {
+                let a = olds.get(i).copied().unwrap_or((0, 0));
+                let b = news.get(i).copied().unwrap_or((0, 0));
+                if a.0 == b.0 {
+                    continue;
+                }
+                if height == 0 {
+                    if a.0 != 0 {
+                        gone.push(a.0);
+                    }
+                    if b.0 != 0 {
+                        came.push(b.0);
+                    }
+                    continue;
+                }
+                let below = |v: &mut Self, pointer: Ptr, here: usize, out: &mut Vec<u32>| -> Result<Vec<Ptr>> {
+                    if pointer.0 == 0 {
+                        return Ok(Vec::new());
+                    }
+                    v.push_meta(out, pointer.0);
+                    let block = v.read_index(pointer)?;
+                    index8_pointers(pointer.0, &block, here)
+                };
+                let at = base + i;
+                let olds = below(self, a, holds(was.block_count, height, at), &mut gone)?;
+                let news = below(self, b, holds(is.block_count, height, at), &mut came)?;
+                pairs.push((olds, news, height - 1, at * per));
+            }
+        }
+        Ok(Some((gone, came)))
     }
 
     /// Every block `entry` reaches - a file's inode, index and data
@@ -4726,6 +4829,20 @@ impl<D: BlockDevice> Volume<D> {
         self.pending.is_some()
     }
 
+    /// How many blocks the changes held since `hold` were given
+    /// (write-batch-1): every block handed out since the last commit,
+    /// those a later held change dropped again included - so a measure
+    /// both of what a commit will write and of the space held back from
+    /// the tree before it, whose blocks the held changes replace. 0 with
+    /// nothing held.
+    pub fn held_blocks(&self) -> usize {
+        if self.pending.is_some() {
+            self.fresh.len()
+        } else {
+            0
+        }
+    }
+
     /// The same, saying which version of the format the volume now is.
     ///
     /// Discarding (J117): the blocks this commit frees are remembered,
@@ -5220,7 +5337,22 @@ impl<D: BlockDevice> Volume<D> {
             if map.is_err() {
                 self.next_record = None;
             }
-            written_map = Some(map?);
+            let map = map?;
+            // Blocks given out since the last commit that its tree does not
+            // reach - an inode, an index block, a file's tail, each written
+            // again by a later change held with it - are free in the map:
+            // never written (write-batch-1: an append held a block at a
+            // time wrote four or five for each). Not those a held file
+            // still reads (J29 part 2).
+            // (Only when this commit takes what is held, if anything is:
+            // a commit of another tree while changes stay held - none is
+            // made so, but if one were - leaves their blocks alone.)
+            let takes_held = self.pending.is_none_or(|pending| pending.0 == new_root.0);
+            let unwritten: Vec<u32> = if takes_held { self.fresh.iter().copied().filter(|&n| map.used.get(n as usize) == Some(false) && !self.is_held(n)).collect() } else { Vec::new() };
+            if !unwritten.is_empty() {
+                self.device.drop_unwritten(&unwritten);
+            }
+            written_map = Some(map);
         }
         let mut reserved = self.sb.reserved;
         // Version 17: the features word says whether the tree committed
@@ -6378,6 +6510,34 @@ impl<D: BlockDevice> Volume<D> {
         Ok((index, level))
     }
 
+    /// The index blocks of a version-8 inode by height, the inode's own
+    /// pointers first (its `depth`'s) and those that name data blocks
+    /// last (height 1) - what `write_inode8_from` may keep.
+    fn index_levels(&self, inode: &Inode) -> Result<Vec<Vec<Ptr>>> {
+        let count = inode.block_count;
+        let depth = u32::from(inode.depth);
+        let per = INDEX8_POINTERS as u64;
+        if depth > 2 || count > INODE8_POINTERS as u64 * per.pow(depth) || inode.blocks.len() != Inode::pointers8(count, inode.depth) || inode.checks.len() != inode.blocks.len() {
+            return Err(Error::Corrupt(format!("a file says it has {count} blocks under {depth} levels of index")));
+        }
+        let mut levels: Vec<Vec<Ptr>> = vec![inode.blocks.iter().copied().zip(inode.checks.iter().copied()).collect()];
+        for below in (1..depth).rev() {
+            let wanted = count.div_ceil(per.pow(below)) as usize;
+            let mut next = Vec::with_capacity(wanted);
+            for &pointer in levels.last().expect("one at least") {
+                let here = (wanted - next.len()).min(INDEX8_POINTERS);
+                if pointer.0 == 0 {
+                    next.resize(next.len() + here, (0, 0));
+                    continue;
+                }
+                let block = self.read_index(pointer)?;
+                next.extend(index8_pointers(pointer.0, &block, here)?);
+            }
+            levels.push(next);
+        }
+        Ok(levels)
+    }
+
     /// Data block `n` of a file, with its check, without reading every
     /// index block: None past its end. `cache` keeps the index block last
     /// read at each level, so a run of blocks reads each one once.
@@ -6502,28 +6662,66 @@ impl<D: BlockDevice> Volume<D> {
         meta.changed = time;
         let links = old.map_or(1, |inode| inode.links);
         let attributes = old.map_or((0, 0), |inode| inode.attributes);
-        self.write_inode8_as(size, kind, blocks, meta, stamp, time, links, attributes)
+        // The index blocks of the inode it replaces, where they are the
+        // same, kept (write-batch-1): an append changes the last one, not
+        // every one - a held append to a 100 MiB file wrote fifty new
+        // index blocks, and their copies, for each 4 KiB. Not while the
+        // tree takes copies on or off, nor under a ceiling (a shrink),
+        // nor repairing: there every block is written again.
+        let reuse = old.filter(|inode| inode.inline.is_none() && inode.kind != TYPE_SYMLINK && self.copies == self.sb.copies() && !self.repairing && self.ceiling == u32::MAX);
+        self.write_inode8_from(size, kind, blocks, meta, stamp, time, links, attributes, reuse)
     }
 
     /// The same, with the metadata, stamp, time, link count and
     /// attribute block given.
     #[allow(clippy::too_many_arguments)]
     fn write_inode8_as(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, meta: Meta, stamp: u64, time: u64, links: u16, attributes: Ptr) -> Result<Ptr> {
+        self.write_inode8_from(size, kind, blocks, meta, stamp, time, links, attributes, None)
+    }
+
+    /// The same, keeping each index block of `reuse` (the inode replaced)
+    /// whose pointers are the same, byte for byte.
+    #[allow(clippy::too_many_arguments)]
+    fn write_inode8_from(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, meta: Meta, stamp: u64, time: u64, links: u16, attributes: Ptr, reuse: Option<&Inode>) -> Result<Ptr> {
         let count = blocks.len();
         let mut level = Vec::with_capacity(count);
         for (number, known) in blocks {
-            level.push((number, self.check_of(number, known)));
+            level.push((number, self.data_check_of(number, known)));
         }
         let depth = self.depth8(count);
-        for _ in 0..depth {
+        let old = match reuse {
+            // A damaged old file is replaced all the same (`write_file`):
+            // its index blocks are then not kept, not an error.
+            Some(inode) if inode.is_v8() && inode.depth == depth && depth > 0 => match self.index_levels(inode) {
+                Ok(levels) => levels,
+                Err(error) if damage(&error) => Vec::new(),
+                Err(error) => return Err(error),
+            },
+            _ => Vec::new(),
+        };
+        for height in 1..=depth {
+            let olds = old.get((depth - height) as usize);
             let mut up = Vec::with_capacity(level.len().div_ceil(INDEX8_POINTERS));
-            for chunk in level.chunks(INDEX8_POINTERS) {
+            for (i, chunk) in level.chunks(INDEX8_POINTERS).enumerate() {
                 // An index block of nothing but holes is a hole itself.
                 if chunk.iter().all(|p| p.0 == 0) {
                     up.push((0, 0));
-                } else {
-                    up.push(self.write_meta(&index8_block(chunk))?);
+                    continue;
                 }
+                let block = index8_block(chunk);
+                let kept = match olds.and_then(|olds| olds.get(i)) {
+                    // (Its check: the one carried, else the bytes', just
+                    // found the same as `block`.)
+                    Some(&was) if was.0 != 0 && self.read_index(was).is_ok_and(|before| before == block) => Some((was.0, match self.check_of(was.0, was.1) {
+                        0 => block_check(&block),
+                        check => check,
+                    })),
+                    _ => None,
+                };
+                up.push(match kept {
+                    Some(pointer) => pointer,
+                    None => self.write_meta(&block)?,
+                });
             }
             level = up;
         }
@@ -8840,6 +9038,14 @@ impl<D: BlockDevice> Volume<D> {
                 v.commit(root)?;
                 return Ok(data.len());
             }
+            // A big file: only the index blocks over what changed are
+            // written again, and only those read (write-batch-1).
+            if let Some(new_inode) = v.write_sparse(&inode, offset, data, key, new_size)? {
+                let entry = DirEntry::new(&file.name, new_inode.0, new_size, TYPE_FILE).checked(new_inode.1);
+                let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
+                v.commit(root)?;
+                return Ok(data.len());
+            }
             let mut blocks = v.file_blocks_out(&inode, key)?;
             let mut done = 0;
             // The blocks written in one stretch, looked for first just
@@ -8920,6 +9126,123 @@ impl<D: BlockDevice> Volume<D> {
             v.commit(root)?;
             Ok(done)
         })
+    }
+
+    /// `write_at`'s work for a file of version 8 with index blocks, which
+    /// keeps as many levels of them (write-batch-1): the data blocks
+    /// written, then only the index blocks over them, each from the one
+    /// it replaces - not every pointer of the file read, checked and
+    /// written again, which made each write cost what the file holds (a
+    /// held 4 KiB append to a 64 MiB file: 58 us, where this is about 8).
+    /// The new inode; None, nothing done, for a file it does not take.
+    fn write_sparse(&mut self, inode: &Inode, offset: u64, data: &[u8], key: u16, new_size: u64) -> Result<Option<Ptr>> {
+        let end = offset + data.len() as u64;
+        let old_count = inode.block_count as usize;
+        let new_count = old_count.max(end.div_ceil(BLOCK_SIZE as u64) as usize);
+        let takes = inode.is_v8()
+            && inode.inline.is_none()
+            && inode.kind == TYPE_FILE
+            && inode.depth >= 1
+            && self.depth8(new_count) == inode.depth
+            && inode.blocks.len() == Inode::pointers8(inode.block_count, inode.depth)
+            && inode.checks.len() == inode.blocks.len()
+            && self.checksumming()
+            && !self.compression
+            && self.copies == self.sb.copies()
+            && !self.repairing
+            && self.ceiling == u32::MAX;
+        if !takes || data.is_empty() {
+            return Ok(None);
+        }
+        let mut cache = [None, None];
+        let first = (offset / BLOCK_SIZE as u64) as usize;
+        // Its stretch, as `write_at` looks for one.
+        let before = match first.checked_sub(1) {
+            Some(n) if n < old_count => self.data_pointer(inode, n, &mut cache)?,
+            _ => None,
+        };
+        let goal = before.map_or(0, |(number, _)| if number == 0 { 0 } else { number + 1 });
+        let want = u32::try_from(end.div_ceil(BLOCK_SIZE as u64) - first as u64).unwrap_or(u32::MAX);
+        let ahead = if first >= old_count && old_count > 0 { (old_count as u32).clamp(8, RUN_MOST) } else { 0 };
+        let rewrites = first < old_count && self.data_pointer(inode, first, &mut cache)?.is_some_and(|(number, _)| number != 0);
+        let want = if rewrites { 0 } else { want };
+        let mut changes: Vec<(usize, Ptr)> = Vec::new();
+        self.with_data_run(goal, want, ahead, |v| {
+            let mut done = 0;
+            while done < data.len() {
+                let at = offset + done as u64;
+                let index = (at / BLOCK_SIZE as u64) as usize;
+                let within = (at % BLOCK_SIZE as u64) as usize;
+                let chunk = (BLOCK_SIZE - within).min(data.len() - done);
+                let old = if index < old_count { v.data_pointer(inode, index, &mut cache)? } else { None };
+                // The bytes of the block this write does not touch kept;
+                // the result somewhere new.
+                let mut block = match old {
+                    Some(old) if old.0 != 0 && chunk < BLOCK_SIZE => v.read_checked(old)?,
+                    _ => empty_block(),
+                };
+                block[within..within + chunk].copy_from_slice(&data[done..done + chunk]);
+                changes.push((index, v.write_data(&block, key)?));
+                done += chunk;
+            }
+            Ok(())
+        })?;
+        // Up the levels: each index block over a change, from the one it
+        // replaces with the changes in it.
+        let per = INDEX8_POINTERS;
+        let depth = u32::from(inode.depth);
+        let mut cache = [None, None];
+        for height in 1..=depth {
+            let below = new_count.div_ceil(per.pow(height - 1));
+            let mut up = Vec::new();
+            let mut i = 0;
+            while i < changes.len() {
+                let c = changes[i].0 / per;
+                let mut entries = match self.index_pointer(inode, height, c, &mut cache)? {
+                    Some(was) if was.0 != 0 => index8_pointers(was.0, &self.read_index(was)?, per)?,
+                    _ => vec![(0, 0); per],
+                };
+                while i < changes.len() && changes[i].0 / per == c {
+                    entries[changes[i].0 % per] = changes[i].1;
+                    i += 1;
+                }
+                entries.truncate((below - c * per).min(per));
+                // An index block of nothing but holes is a hole itself.
+                let pointer = if entries.iter().all(|p| p.0 == 0) { (0, 0) } else { self.write_meta(&index8_block(&entries))? };
+                up.push((c, pointer));
+            }
+            changes = up;
+        }
+        let mut top: Vec<Ptr> = inode.blocks.iter().copied().zip(inode.checks.iter().copied()).collect();
+        top.resize(Inode::pointers8(new_count as u64, inode.depth), (0, 0));
+        for (c, pointer) in changes {
+            top[c] = pointer;
+        }
+        let time = self.time_now();
+        let stamp = self.next_stamp();
+        let meta = Meta { changed: time, ..inode.meta };
+        let new = Inode { links: inode.links, attributes: inode.attributes, ..Inode::new8(new_size, inode.kind, new_count as u64, inode.depth, top, meta, stamp, time) };
+        self.write_meta(&new.to_block()).map(Some)
+    }
+
+    /// The pointer to index block `c` of height `height` (1: it names
+    /// data blocks) under version-8 inode `inode`, which has `depth`
+    /// levels of them: None past its end, a hole as (0, 0).
+    fn index_pointer(&self, inode: &Inode, height: u32, c: usize, cache: &mut [Option<(u32, Block)>; 2]) -> Result<Option<Ptr>> {
+        let depth = u32::from(inode.depth);
+        let per = INDEX8_POINTERS;
+        let top = c / per.pow(depth - height);
+        let Some(&number) = inode.blocks.get(top) else { return Ok(None) };
+        let mut pointer = (number, inode.checks.get(top).copied().unwrap_or(0));
+        for level in (height..depth).rev() {
+            if pointer.0 == 0 {
+                return Ok(Some((0, 0)));
+            }
+            let span = per.pow(level - height);
+            let block = self.cached_index(&mut cache[(depth - 1 - level) as usize], pointer)?;
+            pointer = get_pointer(block, (c / span % per) * POINTER).ok_or_else(|| Error::Corrupt(format!("index block {} names a block past the volume", pointer.0)))?;
+        }
+        Ok(Some(pointer))
     }
 
     /// Replaces a file's whole contents - creating it if needed - in ONE
@@ -11705,17 +12028,22 @@ mod tests {
     fn held_changes_are_one_commit_and_the_same_tree() {
         let mut held = holding_volume();
         let generation = held.superblock().generation;
+        assert_eq!(held.held_blocks(), 0, "nothing held");
         held.hold();
         some_changes(&mut held);
         // Nothing committed, and every change read back as made.
         assert_eq!(held.superblock().generation, generation);
         assert!(held.has_held_changes());
+        // The blocks the held changes were given, counted (write-batch-1's
+        // back-pressure), and out of what is free.
+        assert!(held.held_blocks() > 0);
         assert_eq!(read(&mut held, "new"), b"written");
         assert_eq!(read(&mut held, "old"), b"before and after");
         assert!(matches!(held.lookup("gone"), Err(Error::NotFound)));
         held.commit_held().unwrap();
         assert_eq!(held.superblock().generation, generation + 1, "one commit for all of them");
         assert!(!held.has_held_changes());
+        assert_eq!(held.held_blocks(), 0, "committed: none held");
         // Every change in it carries that commit's stamp.
         assert_eq!(stamp_of(&mut held, "new"), u64::from(generation) + 1);
         assert_eq!(stamp_of(&mut held, "moved"), u64::from(generation) + 1);
@@ -12434,6 +12762,164 @@ mod tests {
             v.delete(path).unwrap();
         }
         assert_eq!(v.free_blocks(), free);
+    }
+
+    /// write-batch-1: a file written at random places - inside, at its
+    /// end, past it - a piece at a time, as one index level and as two,
+    /// in held windows and not, with and without copies, and a held
+    /// version read meanwhile: always what was written, and a clean
+    /// volume. The changes go through `write_sparse` once a file has
+    /// index blocks; the pieces cross both kinds of index block's edges.
+    #[test]
+    fn a_file_changed_in_pieces_through_its_index_reads_back() {
+        for copies in [false, true] {
+            let mut v = checked();
+            if copies {
+                v.allow_copies().unwrap();
+            }
+            // One level past 4 blocks, two past 600: index blocks of
+            // 341 pointers, so the first level has two or more (the
+            // second's one block: two need 116,281 blocks of data).
+            v.depths = (4, 600);
+            let mut model: Vec<u8> = Vec::new();
+            v.put("f", &[]).unwrap();
+            let mut seed = 12345u64;
+            let mut next = |n: u64| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) % n
+            };
+            let mut held = None;
+            for step in 0..900 {
+                let len = 1 + next(3 * BLOCK_SIZE as u64) as usize;
+                let at = match next(4) {
+                    0 => model.len(),
+                    1 => model.len() + next(3 * BLOCK_SIZE as u64) as usize,
+                    _ => next(model.len() as u64 + 1) as usize,
+                };
+                // Up to 1400 blocks: two levels for the second half.
+                let at = if at + len > 1400 * BLOCK_SIZE { next(model.len() as u64 - len as u64) as usize } else { at };
+                let bytes = pattern(len, step as u8);
+                let window = step % 50 < 25;
+                if window {
+                    v.hold();
+                }
+                v.write_at("f", at as u64, &bytes).unwrap();
+                if window && step % 5 == 4 {
+                    v.commit_held().unwrap();
+                }
+                if !window {
+                    v.commit_held().unwrap();
+                }
+                if model.len() < at + len {
+                    model.resize(at + len, 0);
+                }
+                model[at..at + len].copy_from_slice(&bytes);
+                if step % 97 == 0 {
+                    assert_eq!(contents(&mut v, "f"), model, "step {step}");
+                    // A version held from here on (J29): read after more
+                    // changes, it is still this one.
+                    if let Some((id, was)) = held.take() {
+                        let was: Vec<u8> = was;
+                        let mut buffer = vec![0u8; was.len()];
+                        assert_eq!(v.read_held(id, 0, &mut buffer).unwrap(), was.len());
+                        assert!(buffer == was, "held version at step {step}");
+                        v.release_hold(id);
+                    }
+                    v.commit_held().unwrap();
+                    held = Some((v.hold_file("f").unwrap(), model.clone()));
+                }
+            }
+            v.commit_held().unwrap();
+            let depth = inode_of(&mut v, "f").depth;
+            assert_eq!(depth, 2, "the file reached two levels");
+            if let Some((id, _)) = held {
+                v.release_hold(id);
+            }
+            let mut v = remount(v);
+            assert_eq!(contents(&mut v, "f"), model);
+            let report = crate::check::check(&mut v.into_device()).unwrap();
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+        }
+    }
+
+    /// write-batch-1: a version of a file held (J29) in the middle of a
+    /// window, through a block cache, then written over and committed: the
+    /// blocks only the held version reaches are not let go unwritten - it
+    /// reads back the same after the commit, and after the cache lets go
+    /// of what it kept.
+    #[test]
+    fn a_version_held_in_a_window_reads_back_after_its_commit() {
+        let mut v = checked();
+        v.depths = (4, 600);
+        v.put("f", &pattern(10 * BLOCK_SIZE, 1)).unwrap();
+        let mut v = Volume::mount(Cache::new(v.into_device(), 4096)).unwrap();
+        v.depths = (4, 600);
+        let mut model = pattern(10 * BLOCK_SIZE, 1);
+        v.hold();
+        for step in 0..20u8 {
+            let bytes = pattern(BLOCK_SIZE, step);
+            v.write_at("f", model.len() as u64, &bytes).unwrap();
+            model.extend_from_slice(&bytes);
+        }
+        let id = v.hold_file("f").unwrap();
+        let was = model.clone();
+        for step in 0..20u8 {
+            let bytes = pattern(BLOCK_SIZE + 7, step + 100);
+            v.write_at("f", (step as u64) * 3 * BLOCK_SIZE as u64, &bytes).unwrap();
+            let at = step as usize * 3 * BLOCK_SIZE;
+            if model.len() < at + bytes.len() {
+                model.resize(at + bytes.len(), 0);
+            }
+            model[at..at + bytes.len()].copy_from_slice(&bytes);
+        }
+        v.commit_held().unwrap();
+        v.device.cache_drop();
+        let mut buffer = vec![0u8; was.len()];
+        assert_eq!(v.read_held(id, 0, &mut buffer).unwrap(), was.len());
+        assert!(buffer == was, "the held version, after the commit");
+        v.release_hold(id);
+        assert_eq!(contents(&mut v, "f"), model);
+        let device = v.into_device().into_device();
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(contents(&mut v, "f"), model);
+        let report = crate::check::check(&mut v.into_device()).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+    }
+
+    /// write-batch-1: a held window of appends through a block cache
+    /// writes, at its commit, only the blocks its tree reaches - not each
+    /// inode and index block a later change in the window replaced - and
+    /// the volume after is whole on the disk alone.
+    #[test]
+    fn a_held_window_writes_only_what_its_commit_keeps() {
+        let mut v = checked();
+        v.depths = (4, 600);
+        v.put("f", &pattern(20 * BLOCK_SIZE, 1)).unwrap();
+        let count = std::rc::Rc::new(core::cell::Cell::new(0));
+        let mut v = Volume::mount(Cache::new(CountingWrites(v.into_device(), count.clone()), 4096)).unwrap();
+        v.depths = (4, 600);
+        let mut model = pattern(20 * BLOCK_SIZE, 1);
+        v.hold();
+        for step in 0..200 {
+            let bytes = pattern(BLOCK_SIZE, step as u8);
+            v.write_at("f", model.len() as u64, &bytes).unwrap();
+            model.extend_from_slice(&bytes);
+        }
+        let given = v.held_blocks();
+        let waiting = v.device.cache_held();
+        assert!(waiting >= given, "every block given out waits in the cache: {waiting} of {given}");
+        count.set(0);
+        v.commit_held().unwrap();
+        // 200 data blocks, an index block, an inode, the root and the
+        // free map's few: not the 200 inodes and index blocks between.
+        let written = count.get();
+        assert!((200..240).contains(&written), "the commit wrote {written} blocks of the {given} given out");
+        let device = v.into_device().into_device().0;
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(contents(&mut v, "f"), model);
+        let report = crate::check::check(&mut v.into_device()).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert!(given > 500, "the window gave out {given}");
     }
 
     #[test]
@@ -20969,9 +21455,12 @@ mod tests {
         }
         let volume = Arc::new(RwLock::new(v));
         let done = Arc::new(AtomicBool::new(false));
+        // Reads so far, all readers': the writer goes on past its rounds
+        // until there is one (below).
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut readers = Vec::new();
         for t in 0..4usize {
-            let (volume, done) = (volume.clone(), done.clone());
+            let (volume, done, seen) = (volume.clone(), done.clone(), seen.clone());
             readers.push(std::thread::spawn(move || {
                 let mut last = [0u64; FILES];
                 let mut reads = 0;
@@ -20987,13 +21476,21 @@ mod tests {
                         assert!(round >= last[n], "file {n} went back from version {} to {round}", last[n]);
                         last[n] = round;
                         reads += 1;
+                        seen.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 reads
             }));
         }
+        // The rounds, and on (at most a minute more) until a reader has
+        // read: on a loaded host - stack-night-5's confirmation test64,
+        // under coverage's 10 rounds - the writer ended them before any
+        // reader ran, and `reads > 0` failed with nothing proved wrong.
         let rounds = if crate::covering() { 10 } else { 60 };
-        for round in 1..=rounds {
+        let started = std::time::Instant::now();
+        let mut round = 0;
+        while round < rounds || (seen.load(Ordering::Relaxed) == 0 && started.elapsed() < std::time::Duration::from_secs(60)) {
+            round += 1;
             let mut v = volume.write().unwrap();
             // Some rounds held and committed as one, as the service's
             // groups are.

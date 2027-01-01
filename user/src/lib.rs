@@ -1173,8 +1173,22 @@ fn restarting(mut call: impl FnMut() -> u64) -> Result<u64, Error> {
     }
 }
 
+/// This process's number. Asked of the kernel once and then kept, as
+/// glibc kept getpid's answer (spawn-fast-1: bench-1's getpid row was the
+/// system call, 3.2 times Linux's): a process's number never changes -
+/// TheTaaJ has no fork, whose child would share the copy, and an exec,
+/// which keeps the number, starts the next program with memory of its
+/// own, this copy not in it. 0 is no process's number (the kernel's own
+/// threads'), so it means "not asked yet".
 pub fn process_id() -> u64 {
-    syscall(call::PROCESS_ID, 0, 0, 0)
+    static KNOWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let known = KNOWN.load(core::sync::atomic::Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    let id = syscall(call::PROCESS_ID, 0, 0, 0);
+    KNOWN.store(id, core::sync::atomic::Ordering::Relaxed);
+    id
 }
 
 pub fn ticks() -> u64 {
@@ -1182,15 +1196,90 @@ pub fn ticks() -> u64 {
 }
 
 /// Nanoseconds since the system started, from the CPU's counter: finer
-/// than `ticks`, and never going back.
+/// than `ticks`, and never going back. Read from the time page where it
+/// can be (`page_time`), else asked of the kernel.
 pub fn monotonic_ns() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some((line, count)) = page_time() {
+        return line.monotonic(count);
+    }
     abi::decode(syscall(call::CLOCK, abi::clock::MONOTONIC, 0, 0)).unwrap_or(0)
 }
 
 /// The time of day: nanoseconds since 1 January 1970, UTC - from the
-/// machine's real-time clock at boot, plus the time since.
+/// machine's real-time clock at boot, plus the time since. Read from the
+/// time page where it can be, as `monotonic_ns`.
 pub fn realtime_ns() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some((line, count)) = page_time() {
+        return line.realtime(line.monotonic(count));
+    }
     abi::decode(syscall(call::CLOCK, abi::clock::REALTIME, 0, 0)).unwrap_or(0)
+}
+
+/// The kernel's clock line and the counter read within it, from the time
+/// page (spawn-fast-1, abi::timepage: Linux's vDSO data page): the same
+/// sums CLOCK does, with no system call - 130 ns a reading on bench-1's
+/// machine without it. None if there is no page, or it says to ask
+/// CLOCK (abi::timepage::read): the caller then does.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn page_time() -> Option<(abi::timepage::Line, u64)> {
+    abi::timepage::read(time_page()?, abi::timepage::counter::X86_TSC, || {
+        let (low, high): (u32, u32);
+        // LFENCE first, as Linux's vDSO (rdtsc_ordered): the counter is
+        // read after the loads before it - the page's sequence number,
+        // and whatever this thread saw of another's reading - never
+        // early, so a reading made after another's is not behind it.
+        // SAFETY: LFENCE orders; RDTSC only reads the counter, which the
+        // kernel leaves readable in user mode (the page says so:
+        // counter::X86_TSC).
+        unsafe { core::arch::asm!("lfence", "rdtsc", out("eax") low, out("edx") high, options(nostack, preserves_flags)) };
+        (u64::from(high) << 32) | u64::from(low)
+    })
+}
+
+/// The time page, mapped read-only the first time it is wanted and kept
+/// for the program's life: its address; 0 not asked yet (or asked and
+/// not had for a passing reason - the handle table or memory full: asked
+/// again next time); 1 asked, none (an older kernel, or none made - CLOCK
+/// then, every time).
+#[cfg(target_arch = "x86_64")]
+fn time_page() -> Option<&'static abi::timepage::Page> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static AT: AtomicUsize = AtomicUsize::new(0);
+    const NONE: usize = 1;
+    let mut at = AT.load(Ordering::Acquire);
+    if at == 0 {
+        let mapped = abi::decode(syscall(call::TIME_PAGE, 0, 0, 0)).and_then(|handle| {
+            // The mapping holds the page; the handle is not needed after.
+            let mapped = memory_map(handle, false);
+            let _ = close(handle);
+            mapped
+        });
+        let mapped = match mapped {
+            Ok(address) => Some(address),
+            // None to be had: never asked again.
+            Err(Error::NotFound | Error::UnknownCall) => None,
+            // Out of handles or memory now: CLOCK this time, the page
+            // asked for again next time.
+            Err(_) => return None,
+        };
+        let mine = mapped.map_or(NONE, |address| address as usize);
+        // Two threads at once: the first's is kept, the other's let go.
+        at = match AT.compare_exchange(0, mine, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => mine,
+            Err(theirs) => {
+                if let Some(address) = mapped {
+                    let _ = memory_unmap(address);
+                }
+                theirs
+            }
+        };
+    }
+    // SAFETY: a read-only mapping of the kernel's time page, never
+    // unmapped (a `Page`'s words, which the kernel changes as atomics).
+    (at != NONE).then(|| unsafe { &*(at as *const abi::timepage::Page) })
 }
 
 /// Sets the time of day to `nanoseconds` since 1970 (K156): needs the
@@ -1659,8 +1748,19 @@ pub fn port_unbind(port: Handle, key: u64) -> Result<(), Error> {
 /// and returns how many, each now asleep until bound again. None if
 /// `deadline` passed first.
 pub fn port_wait(port: Handle, keys: &mut [u64], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    loop {
+        match port_wait_once(port, keys, deadline) {
+            Err(Error::Interrupted) => continue,
+            other => return other,
+        }
+    }
+}
+
+/// `port_wait`, once: Err(Interrupted) if a signal or THREAD_INTERRUPT
+/// ended the wait (`stop::port_wait` looks then whether it was SIGTERM).
+pub fn port_wait_once(port: Handle, keys: &mut [u64], deadline: Option<u64>) -> Result<Option<usize>, Error> {
     let deadline = deadline.unwrap_or(abi::wait::FOREVER);
-    match restarting(|| syscall5(call::PORT_WAIT, port, keys.as_mut_ptr() as u64, keys.len() as u64, deadline, 0)) {
+    match abi::decode(syscall5(call::PORT_WAIT, port, keys.as_mut_ptr() as u64, keys.len() as u64, deadline, 0)) {
         Ok(count) => Ok(Some(count as usize)),
         Err(Error::TimedOut) => Ok(None),
         Err(error) => Err(error),
@@ -2887,9 +2987,17 @@ pub fn suspend(handle: Handle, types: (u8, u8)) -> Result<u64, Error> {
 /// a lid, the source, the charge by steps of 5 and at the low levels,
 /// suspend and wake, a thermal trip. Asked on "power.watch", which the
 /// program's manifest must use; None without it. Closing the handle
-/// ends the watch.
+/// ends the watch. A program's: on its SERVICES handle - a service,
+/// which init starts with its names among its file's grants, asks on
+/// those (`power_watch_in`).
 pub fn power_watch() -> Option<Handle> {
-    let watch = services()?.lookup("power.watch").ok()?;
+    power_watch_in(&services()?)
+}
+
+/// `power_watch` on the registry channel `names` (power-watch-1): the
+/// display's, which display.service grants as its startup handle 10.
+pub fn power_watch_in(names: &services::Services) -> Option<Handle> {
+    let watch = names.lookup("power.watch").ok()?;
     // The service's handle is only for this one request: closed on
     // every path (battery-panel-1: the display asks again each minute
     // while it has no watch, and each ask kept one more handle).
@@ -2927,6 +3035,46 @@ pub fn power_ready(watch: Handle) -> Result<(), Error> {
     send(watch, &[abi::power::READY], &[])
 }
 
+/// Asks power, on "power.watch" (desktop-basics-1), whether this machine
+/// can suspend: the channel the answer comes on, for
+/// `power_can_suspend_answer` - never waited for here. `names` is where
+/// "power.watch" is looked up: the program's own services, or - for a
+/// service such as the display, whose names init gives among its file's
+/// grants - those. None if there is no power.watch or it did not take
+/// the ask.
+pub fn power_can_suspend_ask(names: &services::Services) -> Option<Handle> {
+    let watch = names.lookup("power.watch").ok()?;
+    let Ok((ours, theirs)) = channel_create() else {
+        let _ = close(watch);
+        return None;
+    };
+    let sent = send(watch, &[abi::power::CAN_SUSPEND], &[theirs]);
+    let _ = close(watch);
+    if sent.is_err() {
+        let _ = close(ours);
+        let _ = close(theirs);
+        return None;
+    }
+    Some(ours)
+}
+
+/// power's answer to `power_can_suspend_ask`, without waiting: None not
+/// yet; Some(Some(can)) its answer; Some(None) the channel closed with no
+/// answer (power not running yet, and init passed nothing on), to be
+/// asked again later. The channel is closed once this is Some.
+pub fn power_can_suspend_answer(answer: Handle) -> Option<Option<bool>> {
+    if !matches!(poll(&[answer]), Ok(Some(_))) {
+        return None;
+    }
+    let mut reply = [0u8; 8];
+    let can = match receive(answer, &mut reply, &mut []) {
+        Ok((n, _)) => Some(protocols::power::SuspendAbility::decode(&reply[..n]).is_some_and(|answer| answer.can == 1)),
+        Err(_) => None,
+    };
+    let _ = close(answer);
+    Some(can)
+}
+
 /// The size of a memory object, in bytes.
 pub fn memory_size(memory: Handle) -> Result<u64, Error> {
     abi::decode(syscall(call::MEMORY_SIZE, memory, 0, 0))
@@ -2951,7 +3099,7 @@ pub fn memory_read(memory: Handle, offset: u64, buffer: &mut [u8]) -> Result<(),
 /// `memory_read` with a deadline (loader-safe-1): `deadline`, in
 /// nanoseconds of `monotonic_ns`, ends every wait for a page a pager
 /// gives. A file service's clean paged object (or an alias of one) is
-/// read too. TimedOut if a page has not come by then, BadAddress if its
+/// read too, and a file's shared object (`abi::pager::FILE`, fs-pages-2). TimedOut if a page has not come by then, BadAddress if its
 /// pager cannot give it (a bad block) - never a fault, as a touch of a
 /// mapping of it would be. WrongType for any other paged object.
 pub fn memory_read_until(memory: Handle, offset: u64, buffer: &mut [u8], deadline: u64) -> Result<(), Error> {
@@ -3204,6 +3352,25 @@ pub(crate) fn heap_names() -> Option<services::Services> {
 /// 5460 ticks, no service slow, passed in 174 s. init still gives them
 /// their names and says where (NAMES_AT), so turning this on again is
 /// this line.
+///
+/// Still off after reclaim-recency-1, though reclaim now keeps a page
+/// used since its clock's hand last came by: with this on, swap64-test's
+/// first swapcheck 160 took 7217 ticks under KVM (24506 before, 6732
+/// with this off), but the test still failed at its second swapcheck -
+/// the services' heap pages that stayed idle through the first (no
+/// request reached them for minutes) were in swap, and their page-ins
+/// waited behind the second one's stores to swapd for minutes: term
+/// among them, so the shell read no keys. That is no question of which
+/// page reclaim takes; that journal says what is left.
+///
+/// Still off after its second round, which has swapd answer page-ins
+/// before it writes the stores it read (`swapkeep::order`) and the
+/// kernel keep places in a pager's channel for them: with this on,
+/// swapcheck 160 took 15369-22946 ticks and the services were slow to
+/// answer some 350 times, though no page-in waited for a frame or a
+/// place in the channel. Each page-in is one read through the file
+/// service while swapd writes; a service touching its swapped heap
+/// waits that once for each page.
 const NAMES_AT_HEAPS: bool = false;
 
 /// The startup handle NAMES_AT names (k286-2), if any: a service's

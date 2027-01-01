@@ -11,7 +11,8 @@
 //!   - two stores: `RamStore`, files in memory that vanish with the
 //!     service, and `DiskStore`, a TaajFS volume on a block device,
 //!     where every change is committed - copy-on-write - before the
-//!     reply goes out.
+//!     reply goes out, but plain writes, which the service holds for a
+//!     commit of their own within 50 ms (`writeback`, write-batch-1).
 //!
 //! The service itself (user/src/bin/fs.rs) only moves messages between
 //! a channel and `serve`.
@@ -60,6 +61,7 @@ pub mod rings;
 pub mod save;
 pub mod unlock;
 pub mod watch;
+pub mod writeback;
 
 pub use dev::DevStore;
 pub use disk::DiskStore;
@@ -443,6 +445,12 @@ pub mod protocol {
     pub const MAP_SHARE: u64 = 4;
     /// With MAP_SHARE: the mapping may be written.
     pub const MAP_SHARE_WRITE: u64 = 8;
+    /// With MAP_SHARE alone (fs-pages-2): asked for by libc's read() to
+    /// copy from, never mapped - a new object for it is refused (Busy)
+    /// while fewer than `shared::READ_ONLY_RESERVE` places would be left
+    /// for mappings. A service from before refuses it (BadRequest): the
+    /// client reads with requests.
+    pub const MAP_SHARE_READS: u64 = 16;
     /// The least a file must be, past it, to be answered with a paged
     /// object (MAP_PAGED): more than one MAP of a copy (MAP_MAX). A
     /// smaller file is read whole sooner than its pages are asked for
@@ -1665,6 +1673,13 @@ pub trait Store {
     fn changes(&self) -> Option<u64> {
         None
     }
+    /// The number of the last change that may have changed anything
+    /// (`changes::Table`'s `all`), 0 for a store whose changes are not
+    /// marked: the service drops what read-only shared objects hold when
+    /// it moves (fs-pages-2).
+    fn all_changed_at(&self) -> u64 {
+        0
+    }
     /// A change of `path` about to be made by the request now served
     /// (an OPEN that may make or empty it): marked now, once, and not
     /// again for that path until `mark_ahead(None)`, which the serve loop
@@ -1863,6 +1878,33 @@ pub trait Store {
     /// is answered at once. By default yes - it always looks, as before.
     fn holds_changes(&self) -> bool {
         true
+    }
+    /// Whether plain writes may be answered before their commit and held
+    /// for a later one (write-batch-1, `writeback`): a store that commits
+    /// - TaajFS's - and can say what it holds (`holds_changes`,
+    /// `held_bytes`). By default no: every change is committed before it
+    /// is answered, as before.
+    fn defers_writes(&self) -> bool {
+        false
+    }
+    /// The bytes of blocks given to the changes held since `hold`
+    /// (write-batch-1): what the next commit writes, about. 0 for a
+    /// store that holds nothing.
+    fn held_bytes(&self) -> u64 {
+        0
+    }
+    /// The bytes free on the store now, the held changes' blocks counted
+    /// as used (write-batch-1). As many as can be for a store that does
+    /// not say.
+    fn free_for_writes(&self) -> u64 {
+        u64::MAX
+    }
+    /// The number of the last commit on the disk, for a store that has
+    /// one (TaajFS's superblock generation): a mark of held writes
+    /// carries it, so a later commit - by anyone - makes the mark stale
+    /// (write-batch-1, `writeback::HELD_MARK`).
+    fn committed_generation(&self) -> Option<u64> {
+        None
     }
     /// Reads of the store's block cache so far, if it has one: from
     /// memory, and from the disk (the file service's times).
