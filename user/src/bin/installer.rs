@@ -138,6 +138,8 @@ struct Installer {
     secret_at: [Option<usize>; 3],
     /// The password's strength, once the user step's fields pass.
     strength: Option<Strength>,
+    /// Why the user step's fields do not pass yet, if they do not.
+    user_problem: Option<&'static str>,
     /// The last refusal or problem, shown under the step's text.
     problem: Option<String>,
     progress: Option<Arc<Mutex<Progress>>>,
@@ -195,6 +197,7 @@ fn main() -> i64 {
         secrets: [Some(secret_field()), Some(secret_field()), Some(secret_field())],
         secret_at: [None; 3],
         strength: None,
+        user_problem: None,
         problem: None,
         progress: None,
         shown: None,
@@ -332,7 +335,17 @@ impl Installer {
     fn back(&mut self) -> bool {
         self.problem = None;
         match self.wizard.back() {
-            Ok(Some(_)) => self.moved(),
+            Ok(Some(step)) => {
+                // Back past the rehearsal: typed again on the way forward,
+                // as the wizard says - its field emptied, not read again
+                // by `moved` (code review of step 5).
+                if matches!(step, Step::Welcome | Step::Disk | Step::User | Step::Encryption) {
+                    if let Some(field) = self.secrets[REHEARSAL].as_mut() {
+                        field.clear();
+                    }
+                }
+                self.moved()
+            }
             Ok(None) => {
                 log!("closed at {:?}", self.wizard.step());
                 return true;
@@ -407,7 +420,14 @@ impl Installer {
 
     fn refused(&mut self, refused: Refused) {
         let number = self.wizard.disk().map_or(0, |identity| identity.number);
-        let text = refused.text(number);
+        // The user step's own reason (too short, not the same, the name
+        // in it), said and shown, not only "not complete yet": act()
+        // clears the line that showed it (code review of step 5).
+        let text = match (refused, self.user_problem) {
+            (Refused::User, Some(why)) => String::from(why),
+            (Refused::NotRehearsed, _) => String::from("That is not the password chosen in the user step: type it once more, as you will at the log-in."),
+            _ => refused.text(number),
+        };
         log!("refused: {text}");
         self.app.say(&text);
         self.problem = Some(text);
@@ -452,8 +472,14 @@ impl Installer {
         if let Some(field) = self.secrets[REHEARSAL].as_mut() {
             field.clear();
         }
+        self.user_problem = checked.err();
         match checked {
             Ok(strength) => {
+                // Said when it changes: the line under the fields is not
+                // read by the screen reader as it is typed.
+                if self.strength != Some(strength) {
+                    self.app.say(&alloc::format!("Password strength: {}.", strength.text()));
+                }
                 self.strength = Some(strength);
                 self.problem = None;
                 if !self.wizard.set_user(Some((&name, strength))) {
@@ -494,8 +520,8 @@ impl Installer {
         }
     }
 
-    /// Every password field emptied (zeroed): once the engine has its
-    /// copy, or the window ends.
+    /// Every password field emptied (zeroed), once the engine has its
+    /// copy. (When the window ends, each field's own drop zeroes it.)
     fn clear_secrets(&mut self) {
         self.reclaim_secrets();
         for field in self.secrets.iter_mut().flatten() {
