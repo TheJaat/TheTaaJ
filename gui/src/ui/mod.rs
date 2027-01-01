@@ -35,7 +35,7 @@ use crate::glyphs::Glyphs;
 use crate::text::{Key, Keys};
 use crate::toolkit::{text_height, Button, Looks, Metric, Press, Role, Theme};
 use crate::tooltip::Tooltips;
-use crate::widgets::{inset, text_line, ComboBox, ControlOutcome, List, ListOutcome, TextField, FieldOutcome, CELL_WIDTH, SCROLL_BAR};
+use crate::widgets::{inset, text_line, ComboBox, ControlOutcome, RadioGroup, Tabs, List, ListOutcome, TextField, FieldOutcome, CELL_WIDTH, SCROLL_BAR};
 
 pub mod backend;
 pub mod c;
@@ -349,7 +349,26 @@ pub enum Kind {
     Canvas(CanvasData),
     /// A drop-down (1.4, widgets-1).
     Combo(ComboBox),
+    /// Radio buttons, one group (1.4).
+    Radio(RadioGroup),
+    /// Tabs (1.4): the bar, and a page for each title - its children,
+    /// only the shown one laid out over the room, drawn, hit and in the
+    /// Tab order.
+    Tabs(TabsData),
 }
+
+pub struct TabsData {
+    pub bar: Tabs,
+    pub pages: Vec<Handle>,
+}
+
+impl TabsData {
+    /// The page shown.
+    fn shown(&self) -> Option<Handle> {
+        self.bar.selected().and_then(|at| self.pages.get(at).copied())
+    }
+}
+
 
 impl Kind {
     /// The signals a kind sends: connecting another is `Error::Kind`.
@@ -361,7 +380,7 @@ impl Kind {
             Toggled => matches!(self, Kind::Check(_)),
             Changed => matches!(self, Kind::Entry(_) | Kind::Text(_)),
             Activate => matches!(self, Kind::Entry(_) | Kind::List(_)),
-            Selected => matches!(self, Kind::List(_) | Kind::Combo(_)),
+            Selected => matches!(self, Kind::List(_) | Kind::Combo(_) | Kind::Radio(_) | Kind::Tabs(_)),
             Draw | Pointer => matches!(self, Kind::Drawing(_)),
             Key => matches!(self, Kind::Drawing(_) | Kind::Window(_)),
             Close | Copy | Cut | Paste | Theme => matches!(self, Kind::Window(_)),
@@ -371,7 +390,7 @@ impl Kind {
     /// Takes the keyboard's focus.
     fn focusable(&self) -> bool {
         match self {
-            Kind::Button(_) | Kind::Entry(_) | Kind::Check(_) | Kind::List(_) | Kind::Text(_) | Kind::Combo(_) => true,
+            Kind::Button(_) | Kind::Entry(_) | Kind::Check(_) | Kind::List(_) | Kind::Text(_) | Kind::Combo(_) | Kind::Radio(_) | Kind::Tabs(_) => true,
             Kind::Drawing(drawing) => drawing.focusable,
             _ => false,
         }
@@ -784,6 +803,20 @@ impl State {
         Ok(())
     }
 
+    /// A page added to tabs (1.4): `child` shown under `title`. Its index.
+    pub fn tabs_append(&mut self, tabs: Handle, title: String, child: Handle) -> Result<i32, Error> {
+        let Kind::Tabs(data) = &self.objects.get(tabs)?.kind else { return Err(Error::Kind) };
+        if data.pages.len() >= ITEMS_MAX {
+            return Err(Error::Range);
+        }
+        self.adopt(tabs, child)?;
+        let Kind::Tabs(data) = &mut self.objects.get_mut(tabs)?.kind else { return Err(Error::Kind) };
+        data.pages.push(child);
+        let at = data.bar.push(&title);
+        self.after_adding(tabs, child);
+        Ok(at as i32)
+    }
+
     pub fn box_add(&mut self, container: Handle, child: Handle, expand: bool) -> Result<(), Error> {
         let Kind::Box(data) = &self.objects.get(container)?.kind else { return Err(Error::Kind) };
         if data.children.len() >= OBJECTS_MAX {
@@ -852,6 +885,12 @@ impl State {
                 match &mut container.kind {
                     Kind::Box(data) => data.children.retain(|&(child, _)| child != handle),
                     Kind::Scroll(data) if data.child == Some(handle) => data.child = None,
+                    Kind::Tabs(data) => {
+                        if let Some(at) = data.pages.iter().position(|&page| page == handle) {
+                            data.pages.remove(at);
+                            data.bar.remove(at);
+                        }
+                    }
                     Kind::Window(data) if data.child == Some(handle) => data.child = None,
                     _ => {}
                 }
@@ -911,9 +950,26 @@ impl State {
                 Kind::Window(data) => stack.extend(data.child),
                 Kind::Scroll(data) => stack.extend(data.child),
                 Kind::Box(data) => stack.extend(data.children.iter().rev().map(|&(child, _)| child)),
+                Kind::Tabs(data) => stack.extend(data.pages.iter().rev().copied()),
                 _ => {}
             }
         }
+    }
+
+    /// Whether `handle` shows: not on a page of tabs that shows another.
+    fn is_shown(&self, handle: Handle) -> bool {
+        let mut at = handle;
+        for _ in 0..=OBJECTS_MAX {
+            let Ok(object) = self.objects.get(at) else { return false };
+            let Some(parent) = object.parent else { return true };
+            if let Ok(Object { kind: Kind::Tabs(data), .. }) = self.objects.get(parent) {
+                if data.shown() != Some(at) {
+                    return false;
+                }
+            }
+            at = parent;
+        }
+        false
     }
 
     /// The widgets under `handle` that take the focus, in the order
@@ -921,7 +977,7 @@ impl State {
     fn focusable_in(&self, handle: Handle) -> Vec<Handle> {
         let mut all = Vec::new();
         self.subtree(handle, &mut all);
-        all.retain(|&h| self.objects.get(h).is_ok_and(|object| object.kind.focusable()));
+        all.retain(|&h| self.objects.get(h).is_ok_and(|object| object.kind.focusable()) && self.is_shown(h));
         all
     }
 
@@ -962,6 +1018,11 @@ impl State {
     pub fn grab_focus(&mut self, handle: Handle) -> Result<(), Error> {
         if !self.objects.get(handle)?.kind.focusable() {
             return Err(Error::Kind);
+        }
+        // On a page of tabs that shows another (1.4): it cannot have the
+        // keys while it is not drawn.
+        if !self.is_shown(handle) {
+            return Err(Error::Invalid);
         }
         // A widget in no window yet takes it when it gets one? No - the
         // window gives the focus to its first; asking before is refused.
@@ -1065,6 +1126,27 @@ impl State {
                 let widest = combo.items().iter().map(|item| cells(item)).max().unwrap_or(0).clamp(6, 32);
                 (widest * CELL_WIDTH + 36, ComboBox::height())
             }
+            Kind::Radio(radio) => {
+                let count = radio.options().len() as u32;
+                let last = radio.option_rect(radio.options().len().saturating_sub(1));
+                match last {
+                    Some(r) if radio.is_vertical() => (radio.options().iter().map(|o| cells(o)).max().unwrap_or(0) * CELL_WIDTH + 40, r.height * count),
+                    // Its own row's height, not the one a layout stretched
+                    // it to: the size asked never grows by being given.
+                    Some(r) => ((r.x - radio.rect.x) as u32 + r.width, text_height() + 8),
+                    None => (40, text_height() + 8),
+                }
+            }
+            Kind::Tabs(data) => {
+                let bar = data.bar.titles().iter().map(|t| cells(t) * CELL_WIDTH + 24).sum::<u32>();
+                let (mut w, mut h) = (bar, 0u32);
+                for &page in &data.pages {
+                    let (pw, ph) = self.natural_depth(page, depth + 1);
+                    w = w.max(pw);
+                    h = h.max(ph);
+                }
+                (w, h.saturating_add(Tabs::height()))
+            }
             Kind::Text(_) => (20 * CELL_WIDTH + 8, textview::ROW_HEIGHT * 5 + 8),
             Kind::Drawing(data) => data.min,
             Kind::Scroll(_) => (64, 64),
@@ -1138,6 +1220,13 @@ impl State {
                     children.push((child, Rect::new(0, 0, data.width, data.height)));
                 }
             }
+            // Every page over the room under the bar: switching shows one
+            // already laid out.
+            Ok(Kind::Tabs(data)) => {
+                let bar = Tabs::height().min(rect.height);
+                let room = Rect::new(rect.x, rect.y + bar as i32, rect.width, rect.height - bar);
+                children.extend(data.pages.iter().map(|&page| (page, room)));
+            }
             Ok(Kind::Scroll(data)) => {
                 if let Some(child) = data.child {
                     let (_, h) = self.natural(child);
@@ -1176,6 +1265,8 @@ impl State {
             }
             Kind::Button(data) => data.press.rect = rect,
             Kind::Combo(combo) => combo.set_rect(rect),
+            Kind::Radio(radio) => radio.rect = rect,
+            Kind::Tabs(data) => data.bar.rect = Rect::new(rect.x, rect.y, rect.width, Tabs::height().min(rect.height)),
             Kind::Text(view) => view.set_rect(rect),
             // A new size: new pixels, and the program asked to draw them.
             Kind::Drawing(data) if data.size != (rect.width, rect.height) => {
@@ -1219,6 +1310,9 @@ impl State {
         match &object.kind {
             Kind::Window(data) => data.child.and_then(|child| self.hit(child, x, y, depth + 1)),
             Kind::Box(data) => data.children.iter().find_map(|&(child, _)| self.hit(child, x, y, depth + 1)).or(Some(handle)),
+            // Under the bar: the shown page's widget, or nothing - a press
+            // on a page's empty room does not take the focus to the bar.
+            Kind::Tabs(data) if !data.bar.rect.contains(x, y) => data.shown().and_then(|page| self.hit(page, x, y, depth + 1)),
             Kind::Scroll(data) => {
                 if scroll_bar(object.rect, data).is_some_and(|(track, _)| track.contains(x, y)) {
                     return Some(handle);
@@ -1507,6 +1601,32 @@ impl State {
                 return;
             }
         }
+        // Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Page Down and Up: the next or
+        // last page of the tabs the focus is in (or the window's first).
+        let control = self.window_mut(window).is_ok_and(|data| data.control);
+        let turn = match key {
+            Some(Key::Tab) if control => Some(!shift),
+            Some(Key::PageDown) if control => Some(true),
+            Some(Key::PageUp) if control => Some(false),
+            _ => None,
+        };
+        if let Some(forward) = turn {
+            if let Some(tabs) = self.tabs_for(window, focus) {
+                if let Some(focus) = focus {
+                    self.close_list_of(focus);
+                }
+                let mut events = Vec::new();
+                if let Ok(Object { kind: Kind::Tabs(data), .. }) = self.objects.get_mut(tabs) {
+                    control_outcome(data.bar.turn(forward), &mut events);
+                }
+                self.touch(tabs);
+                for event in events {
+                    self.emit(tabs, event);
+                }
+                self.keep_focus_shown(window);
+                return;
+            }
+        }
         if key == Some(Key::Tab) {
             if let Some(focus) = focus {
                 self.close_list_of(focus);
@@ -1526,6 +1646,7 @@ impl State {
         if let (Some(key), Some(focus)) = (key, focus) {
             taken = self.key_to(focus, key, shift, code, modifiers);
             self.touch(focus);
+            self.keep_focus_shown(window);
         }
         if !taken {
             let mut event = CEvent::new(Signal::Key);
@@ -1571,6 +1692,8 @@ impl State {
             },
             Kind::List(list) => list_outcome(list.key(key), &mut events),
             Kind::Combo(combo) => control_outcome(combo.key(key), &mut events),
+            Kind::Radio(radio) => control_outcome(radio.key(key), &mut events),
+            Kind::Tabs(data) => control_outcome(data.bar.key(key), &mut events),
             Kind::Text(view) => {
                 let (taken, changed) = view.key(key, shift);
                 if changed {
@@ -1692,6 +1815,12 @@ impl State {
             Kind::Combo(combo) => {
                 changed = control_outcome(combo.pointer(x, y, buttons), &mut events);
             }
+            Kind::Radio(radio) => {
+                changed = control_outcome(radio.pointer(x, y, buttons), &mut events);
+            }
+            Kind::Tabs(data) => {
+                changed = control_outcome(data.bar.pointer(x, y, buttons), &mut events);
+            }
             Kind::Text(view) => {
                 if pressed {
                     view.click(x, y);
@@ -1786,6 +1915,11 @@ impl State {
                 Ok(Kind::Drawing(data)) => (data.wanted, data.size),
                 _ => continue,
             };
+            // On a hidden page (1.4): asked when its page shows, still
+            // wanted.
+            if wanted && !self.is_shown(handle) {
+                continue;
+            }
             if !wanted || size.0 == 0 || size.1 == 0 {
                 continue;
             }
@@ -1985,6 +2119,9 @@ impl State {
             tips.set(all.iter().filter_map(|&handle| {
                 let object = state.objects.get(handle).ok()?;
                 let text = object.tooltip.as_deref()?;
+                if !state.is_shown(handle) {
+                    return None;
+                }
                 let (ox, oy) = state.origin(handle);
                 let r = object.rect;
                 Some((handle.0, Rect::new(r.x + ox, r.y + oy, r.width, r.height), text))
@@ -2153,6 +2290,45 @@ impl State {
         all
     }
 
+    /// The tabs Ctrl+Tab turns: the focus's own, or the nearest it is on
+    /// a page of; else the window's first that shows.
+    fn tabs_for(&self, window: Handle, focus: Option<Handle>) -> Option<Handle> {
+        let mut at = focus;
+        for _ in 0..=OBJECTS_MAX {
+            let Some(handle) = at else { break };
+            let Ok(object) = self.objects.get(handle) else { break };
+            if matches!(object.kind, Kind::Tabs(_)) {
+                return Some(handle);
+            }
+            at = object.parent;
+        }
+        let mut all = Vec::new();
+        self.subtree(window, &mut all);
+        all.into_iter().find(|&h| matches!(self.objects.get(h).map(|o| &o.kind), Ok(Kind::Tabs(_))) && self.is_shown(h))
+    }
+
+    /// The focus on a widget whose page no longer shows moved to the
+    /// tabs that hid it (the nearest shown one above it).
+    fn keep_focus_shown(&mut self, window: Handle) {
+        let Ok(data) = self.window_mut(window) else { return };
+        let Some(focus) = data.focus else { return };
+        if self.is_shown(focus) {
+            return;
+        }
+        let mut at = self.objects.get(focus).ok().and_then(|o| o.parent);
+        for _ in 0..=OBJECTS_MAX {
+            let Some(handle) = at else { break };
+            if matches!(self.objects.get(handle).map(|o| &o.kind), Ok(Kind::Tabs(_))) && self.is_shown(handle) {
+                if let Ok(data) = self.window_mut(window) {
+                    data.focus = Some(handle);
+                    data.dirty = true;
+                }
+                return;
+            }
+            at = self.objects.get(handle).ok().and_then(|o| o.parent);
+        }
+    }
+
     /// Whether backend window `id` is still `window`'s own (what 0), its
     /// list's popup (1) or its tooltip's (2).
     fn still_waited(&self, id: usize, window: Handle, what: u8) -> bool {
@@ -2192,6 +2368,8 @@ impl State {
             },
             Kind::Text(_) => String::from("text, edit"),
             Kind::Combo(combo) => combo.spoken(),
+            Kind::Radio(radio) => radio.spoken(),
+            Kind::Tabs(data) => data.bar.spoken(),
             _ => return Err(Error::Kind),
         })
     }
@@ -2381,6 +2559,13 @@ fn draw(objects: &Objects, handle: Handle, surface: &mut Surface, look: &Look, g
         }
         Kind::List(list) => list.draw(surface, theme, focused, glyphs, &look.format),
         Kind::Combo(combo) => combo.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Radio(radio) => radio.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Tabs(data) => {
+            data.bar.draw(surface, theme, focused, glyphs, &look.format);
+            if let Some(page) = data.shown() {
+                draw(objects, page, surface, look, glyphs, depth + 1);
+            }
+        }
         Kind::Text(view) => view.draw(surface, theme, focused, glyphs, &look.format),
         Kind::Drawing(data) => {
             if let Some(image) = Image::new(&data.pixels, data.size.0, data.size.1, data.size.0 as usize) {

@@ -135,8 +135,8 @@ enum taaj_ui_signal {
     TAAJ_UI_SIGNAL_TOGGLED = 2,  /* check box: event->checked is the new state */
     TAAJ_UI_SIGNAL_CHANGED = 3,  /* entry, text view: the text changed */
     TAAJ_UI_SIGNAL_ACTIVATE = 4, /* entry: Enter; list: a row chosen (event->index) */
-    TAAJ_UI_SIGNAL_SELECTED = 5, /* list: the selected row moved (event->index); 1.4: a drop-down:
-                                  * the user's choice (event->index) */
+    TAAJ_UI_SIGNAL_SELECTED = 5, /* list: the selected row moved (event->index); 1.4: a drop-down,
+                                  * radio buttons, tabs: the user's choice (event->index) */
     TAAJ_UI_SIGNAL_DRAW = 6,     /* drawing area: draw on event->canvas */
     TAAJ_UI_SIGNAL_POINTER = 7,  /* drawing area: x, y (its own), buttons, clicks (wheel) */
     TAAJ_UI_SIGNAL_KEY = 8,      /* drawing area with the focus; a window: a key nothing took */
@@ -500,6 +500,36 @@ int taaj_ui_combo_selected(taaj_ui_widget *combo);
 /* Chooses it (its list closed). TAAJ_UI_ERANGE past the end. */
 int taaj_ui_combo_select(taaj_ui_widget *combo, int index);
 int taaj_ui_combo_get(taaj_ui_widget *combo, int index, char *buffer, size_t size);
+
+/* Radio buttons: one group, one option chosen - one stop of the Tab
+ * order; Up and Left choose the one before, Down and Right the next
+ * (round at the ends), Home and End the first and last; a click chooses.
+ * `vertical`: one under another, else side by side. SELECTED
+ * (event->index) when the user chooses another. The first option added
+ * is chosen. At most TAAJ_UI_ITEMS_MAX. taaj_ui_radio_select sends no
+ * SELECTED. */
+taaj_ui_widget *taaj_ui_radio_new(taaj_ui_app *app, int vertical);
+int taaj_ui_radio_append(taaj_ui_widget *radio, const char *label); /* its index */
+int taaj_ui_radio_selected(taaj_ui_widget *radio);                   /* -1: none */
+int taaj_ui_radio_select(taaj_ui_widget *radio, int index);
+
+/* Tabs: a bar of titles over pages, one shown. Each page is a widget
+ * (often a box) the tabs own, as a container owns what is added to it
+ * (if _append fails, the caller keeps it); every page is laid out under
+ * the bar, only the shown one is drawn, clicked and in the Tab order, and
+ * a widget on another cannot take the focus (taaj_ui_widget_grab_focus:
+ * TAAJ_UI_EINVAL).
+ * With the focus, Left and Right (Home, End) show the page before or
+ * after; from anywhere inside, Ctrl+Tab and Ctrl+Page Down show the
+ * next, Ctrl+Shift+Tab and Ctrl+Page Up the one before (the window's
+ * first tabs when the focus is in none). A page hidden with the focus in
+ * it gives the focus to its tabs. SELECTED (event->index) when the user
+ * shows another page; taaj_ui_tabs_select, the program's own, sends
+ * none. */
+taaj_ui_widget *taaj_ui_tabs_new(taaj_ui_app *app);
+int taaj_ui_tabs_append(taaj_ui_widget *tabs, const char *title, taaj_ui_widget *page); /* its index */
+int taaj_ui_tabs_selected(taaj_ui_widget *tabs);                     /* -1: none */
+int taaj_ui_tabs_select(taaj_ui_widget *tabs, int index);
 
 /* A tooltip for any widget (NULL or "": none): shown, in a popup of the
  * display's under the widget, when the pointer has rested on it for 600

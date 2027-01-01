@@ -100,7 +100,7 @@ int taaj_ui_widget_set_tooltip(taaj_ui_widget *widget, const char *text); /* NUL
 int taaj_ui_widget_get_spoken(taaj_ui_widget *widget, char *buffer, size_t size);
 ```
 
-A slider's or spin box's CHANGED carries the value in `event->index`. `Kind::sends` says which signals each sends (CONNECT of another stays `TAAJ_UI_EKIND`). Inside the library: a tab bar's pages are its children - only the shown one is laid out, drawn, hit and in the Tab order; Ctrl+Tab and Ctrl+PageUp/Down go to the tabs the focus is inside (else to the window's first tabs). The window's open drop-down or tooltip is a popup of libc's (`taaj_window_popup`), waited on in the loop with the windows by `poll` on their descriptors (`taaj_window_fd`) - not in 20 ms slices; hover reports come by a new libc call, `taaj_window_motion`; its keys and pointer are routed as in Rust, POPUP_DONE closes the list. The tooltip's 600 ms is a deadline the loop's wait takes as it takes a timer's. The busy bar's animation is a library timer, at most 20 frames a second, drawing and damaging only the bar; it stops under high contrast and reduce motion.
+A slider's or spin box's CHANGED carries the value in `event->index`. `Kind::sends` says which signals each sends (CONNECT of another stays `TAAJ_UI_EKIND`). Inside the library: a tab bar's pages are its children - all are laid out under the bar (switching shows one already placed), only the shown one is drawn, hit and in the Tab order; Ctrl+Tab and Ctrl+PageUp/Down go to the tabs the focus is inside (else to the window's first tabs). The window's open drop-down or tooltip is a popup of libc's (`taaj_window_popup`), waited on in the loop with the windows by `poll` on their descriptors (`taaj_window_fd`) - not in 20 ms slices; hover reports come by a new libc call, `taaj_window_motion`; its keys and pointer are routed as in Rust, POPUP_DONE closes the list. The tooltip's 600 ms is a deadline the loop's wait takes as it takes a timer's. The busy bar's animation is a library timer, at most 20 frames a second, drawing and damaging only the bar; it stops under high contrast and reduce motion.
 
 **Reduce motion.** Windows are not told it today (the display keeps it for its own animations). This branch adds window event 31 `ReduceMotion(on)` (not `Motion`: `Request::Motion` is the hover request), sent as `Contrast` is (at opening, at a popup's opening, on a real change, on the restart re-send), read by `taaj::app` (`App::reduce_motion`) and libtaajui (the indeterminate bar then shows a still pattern), and to libc as `TAAJ_WINDOW_REDUCE_MOTION` (21).
 
@@ -122,9 +122,19 @@ Host, in gui, per element: its pixels (dark, light, high contrast, an accent: th
 - `user/src/bin/widgets.rs` (new) and `user/manifests/widgets.manifest`: the demo; on gui64-test's and aarch64-gui-test's disks, and booted by `gui-test.sh` (kernel), which now also expects libtaajui 1.4 (and `chooser-test.sh`).
 - Versions: toolkit 3.3 (`gui/toolkit.lock`, app guide history), libtaajui 1.4.
 
+### Group 2: radio buttons and tabs (commit 2)
+
+- `gui/src/widgets/radio.rs` (new): `RadioGroup` - options one under another or side by side, one chosen, one stop of the Tab order, the arrows choosing (round at the ends); the ring and dot drawn by `disc`, a circle by whole pixels, symmetric at every size.
+- `gui/src/widgets/tabs.rs` (new): `Tabs` - the bar; `turn` (the next or last page, round), `remove`.
+- `Form`: `Control::Radio`, `Control::Tabs`; `set_page` now works - a widget or control on a page shows (is drawn, pressed, in the Tab order, given a tooltip) only while its page is shown; Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Page Down/Up turn the tabs the focus is on a page of, or the form's first; the focus on a hidden page goes to the tabs.
+- libtaajui: `Kind::Radio`, `Kind::Tabs` (the bar and a page widget per title, owned as a container's children; every page laid out under the bar, only the shown one hit, drawn and in the Tab order; a destroyed page takes its title); `taaj_ui_radio_*`, `taaj_ui_tabs_*`; Ctrl+Tab and Ctrl+Page Up/Down.
+- The demo has two pages: "Choose" (the drop-down, the name, OK) and "Adjust" (radio buttons, Small, Medium, Large); gui-test turns the pages with Ctrl+Tab and Ctrl+Page Up and chooses a size with Down.
+
 ## Not done
 
-(Written as the groups land; see the end.)
+- Sizes that do not come from `Metric`: the radio mark (16 px), the tabs' padding, `Tabs::height()` and `ComboBox::height()` take no theme - the same in every theme today; a theme with bigger text would want `height_for(&Theme)`s, added beside them.
+- Writing `ComboBox.rect` directly (a `pub` field) does not move its list; `set_rect` does (the docs say so).
+- libtaajui has no `taaj_ui_radio_count`/`_get` nor `taaj_ui_tabs_count` to match the drop-down's: additive, later.
 
 ## Bugs
 
@@ -143,6 +153,20 @@ Host, in gui, per element: its pixels (dark, light, high contrast, an accent: th
    - `Form::set_page` with no tabs hid a widget for good: now it does nothing unless `tabs` is a Tabs control. `OpenList` and `Tip` are `#[non_exhaustive]`, so a field can be added in a minor version.
    - Docs said Escape on a tooltip gives `AppEvent::Theme`; it gives nothing (the right behaviour) - the docs were fixed. A test that claimed a redraw does not ask a refused popup again did no redraw; it does now. A wheel test claimed a list scrolls and never saw it; it does now (20 items).
    - The demo's "Colour" label named the name field too: the field has its own "Name" label.
+
+5. **The disc had no pixels 2 wide** (mine, group 2): `disc` measured the next pixel out from the middle as an odd circle's (at 2 * half + 2 in twice the coordinates) for every width, so an even circle's first pixel each side was tested one pixel too far out: a 2-pixel disc was empty and even ones a pixel thin each side. Found by `a_disc_is_round_and_symmetric` ("2: the middle", 0 not 1). Fixed: the next pixel's centre is at 2 * half + 1 for an even width. Proof: the test at widths 1, 2, 5, 8 and 16.
+6. **Found by the code review of group 2** (an independent reviewer, reading the diff), each fixed:
+   - libtaajui let the program give the focus to a widget on a hidden page (`taaj_ui_widget_grab_focus` checked only the kind): the keys went to a widget not drawn. Now `TAAJ_UI_EINVAL`; tested.
+   - A side-by-side radio group's asked size took the height a layout had stretched it to, so the size a window asked only grew. Now its own row's.
+   - ui.h and the app guide said only the shown page is laid out; all are (so that turning shows one already placed). The docs say so now, and a drawing area on a hidden page is no longer asked to draw until its page shows (it stays wanted).
+   - A test said a click where a hidden entry would be does not reach it, and clicked nowhere. It clicks now, and a click on a page's empty room no longer gives the focus to the tab bar (the hit under the bar is the page's widget or none).
+   - The shown tab's face was filled one or two rows below the bar, over a widget placed flush under it: now inside the bar.
+   - Rust: tabs on a hidden page of other tabs gave the focus to the form's first widget, not the outer tabs: the walk goes up now; tested (`tabs_in_tabs_give_the_focus_to_the_outer_ones`).
+   - Ctrl+Tab with no tabs did nothing in Rust but moved the focus in C: both move it now (Ctrl+Page Up/Down go to the focus as without Ctrl).
+   - Titles and options past their bar's or group's end were drawn and pressed outside it: cut at its edge.
+   - The screen reader named a control by a label on a hidden page: skipped now. Radio buttons and tabs now say their state ("checked", "selected"), not only imply it.
+   - A radio group with none chosen showed no focus: the ring goes round the first.
+   - The boot test pictured the second page and never looked at it: the picture is gone (the log lines check it); its comment describes the new steps.
 
 ## Tests
 

@@ -1064,3 +1064,87 @@ pub unsafe extern "C" fn taaj_ui_widget_get_spoken(widget: *mut c_void, buffer: 
     // Safety: as the caller promises.
     number(text.and_then(|text| unsafe { copy_out(&text, buffer, size) }))
 }
+
+// ---- 1.4 (widgets-1): radio buttons and tabs --------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_radio_new(app: *mut c_void, vertical: c_int) -> *mut c_void {
+    make(app, || Ok(Kind::Radio(RadioGroup::new(Rect::default(), &[], vertical != 0))))
+}
+
+/// # Safety
+/// `label` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_radio_append(widget: *mut c_void, label: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let label = match unsafe { string(label, TEXT_MAX) } {
+        Ok(label) => label,
+        Err(error) => return error.code(),
+    };
+    number(on_kind(widget, |kind| {
+        let Kind::Radio(radio) = kind else { return Err(Error::Kind) };
+        if radio.options().len() >= ITEMS_MAX {
+            return Err(Error::Range);
+        }
+        Ok(radio.push(&label) as i32)
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_radio_selected(widget: *mut c_void) -> c_int {
+    number(on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::Radio(radio) => Ok(radio.selected().map_or(-1, |i| i as i32)),
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_radio_select(widget: *mut c_void, at: c_int) -> c_int {
+    code(on_kind(widget, |kind| {
+        let Kind::Radio(radio) = kind else { return Err(Error::Kind) };
+        radio.select(index(at, radio.options().len())?);
+        Ok(())
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_tabs_new(app: *mut c_void) -> *mut c_void {
+    make(app, || Ok(Kind::Tabs(TabsData { bar: Tabs::new(Rect::default(), &[]), pages: Vec::new() })))
+}
+
+/// # Safety
+/// `title` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_tabs_append(widget: *mut c_void, title: *const c_char, page: *mut c_void) -> c_int {
+    // Safety: as the caller promises.
+    let title = match unsafe { string(title, TEXT_MAX) } {
+        Ok(title) => title,
+        Err(error) => return error.code(),
+    };
+    let page = match handle(page) {
+        Ok(page) => page,
+        Err(error) => return error.code(),
+    };
+    number(on_widget(widget, |state, tabs| state.tabs_append(tabs, title, page)))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_tabs_selected(widget: *mut c_void) -> c_int {
+    number(on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::Tabs(data) => Ok(data.bar.selected().map_or(-1, |i| i as i32)),
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_tabs_select(widget: *mut c_void, at: c_int) -> c_int {
+    code(on_widget(widget, |state, handle| {
+        let Kind::Tabs(data) = &mut state.object_mut(handle)?.kind else { return Err(Error::Kind) };
+        data.bar.select(index(at, data.pages.len())?);
+        state.touch(handle);
+        if let Some(window) = state.window_of(handle) {
+            state.keep_focus_shown(window);
+        }
+        Ok(())
+    }))
+}

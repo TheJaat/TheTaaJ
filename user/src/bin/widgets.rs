@@ -1,6 +1,7 @@
 //! widgets - the toolkit's elements in one window (widgets-1), on the
-//! stable interface only (`gui::toolkit::VERSION` 3.3): a drop-down with
-//! its list in a popup of the display's, and tooltips. What each does is
+//! stable interface only (`gui::toolkit::VERSION` 3.3): tabs over two
+//! pages; a drop-down with its list in a popup of the display's, a name
+//! field and OK on the first; radio buttons on the second; tooltips. What each does is
 //! written to the log ("[widgets] ..."), which the GUI boot tests read.
 //!
 //! `widgets` opens it. Tab moves between the elements; each answers its
@@ -19,19 +20,21 @@ use core::fmt::Write;
 use gfx::Rect;
 
 use gui::toolkit::Button;
-use gui::widgets::{column, inset, ComboBox, Control, Form, FormEvent, Size, TextField, Widget};
+use gui::widgets::{column, inset, ComboBox, Control, Form, FormEvent, RadioGroup, Size, Tabs, TextField, Widget};
 use taaj::app::{App, AppEvent};
 use taaj::{eprintln, Buffer};
 
 taaj::program!(main);
 
-const WIDTH: u32 = 420;
-const HEIGHT: u32 = 300;
+const WIDTH: u32 = 480;
+const HEIGHT: u32 = 360;
 
-// The form's widgets, by their place (0 and 1 are labels).
+// The form's widgets, by their place.
+const COLOUR_LABEL: usize = 0;
 const NAME_LABEL: usize = 1;
 const NAME: usize = 2;
 const OK: usize = 3;
+const SIZE_LABEL: usize = 4;
 
 /// A line in the kernel's log, "[widgets] ...".
 macro_rules! log {
@@ -44,6 +47,8 @@ macro_rules! log {
 }
 
 const COLOURS: [&str; 6] = ["red", "orange", "yellow", "green", "blue", "violet"];
+const PAGES: [&str; 2] = ["Choose", "Adjust"];
+const SIZES: [&str; 3] = ["Small", "Medium", "Large"];
 
 fn main() -> i64 {
     let mut app = match App::open(b"widgets", WIDTH, HEIGHT) {
@@ -53,14 +58,27 @@ fn main() -> i64 {
             return 1;
         }
     };
-    let rows = column(inset(app.bounds(), 16), &[Size::Fixed(20), Size::Fixed(28), Size::Fixed(20), Size::Fixed(28), Size::Fixed(32), Size::Fill(1)], 8);
+    // The tab bar, then each page's rows under it.
+    let rows = column(inset(app.bounds(), 16), &[Size::Fixed(Tabs::height()), Size::Fixed(20), Size::Fixed(28), Size::Fixed(20), Size::Fixed(28), Size::Fixed(32), Size::Fill(1)], 8);
     let mut widgets = Vec::new();
-    widgets.push(Widget::Label { rect: rows[0], text: String::from("Colour") });
-    widgets.push(Widget::Label { rect: rows[2], text: String::from("Name") });
-    widgets.push(Widget::Field(TextField::new(rows[3], 24)));
-    widgets.push(Widget::Button(Button::new(Rect::new(rows[4].x, rows[4].y, 80, rows[4].height), b"OK")));
+    widgets.push(Widget::Label { rect: rows[1], text: String::from("Colour") });
+    widgets.push(Widget::Label { rect: rows[3], text: String::from("Name") });
+    widgets.push(Widget::Field(TextField::new(rows[4], 24)));
+    widgets.push(Widget::Button(Button::new(Rect::new(rows[5].x, rows[5].y, 80, rows[5].height), b"OK")));
+    widgets.push(Widget::Label { rect: rows[1], text: String::from("Size") });
     let mut form = Form::new(widgets);
-    let colour = form.add_before(Control::Combo(ComboBox::new(Rect::new(rows[1].x, rows[1].y, 180, rows[1].height), &COLOURS)), NAME_LABEL);
+    let tabs = form.add_before(Control::Tabs(Tabs::new(rows[0], &PAGES)), COLOUR_LABEL);
+    let colour = form.add_before(Control::Combo(ComboBox::new(Rect::new(rows[2].x, rows[2].y, 180, rows[2].height), &COLOURS)), NAME_LABEL);
+    let sizes = Rect::new(rows[2].x, rows[2].y, 200, (rows[4].y + rows[4].height as i32 - rows[2].y) as u32);
+    let size = form.add(Control::Radio(RadioGroup::new(sizes, &SIZES, true)));
+    // The pages: what shows under each title.
+    for index in [COLOUR_LABEL, NAME_LABEL, NAME, OK, colour] {
+        form.set_page(index, tabs, 0);
+    }
+    for index in [SIZE_LABEL, size] {
+        form.set_page(index, tabs, 1);
+    }
+    form.set_tooltip(size, "How big it is drawn");
     form.set_tooltip(NAME, "Your name, any length");
     form.set_tooltip(OK, "Says what was chosen");
     form.set_focus(colour);
@@ -85,6 +103,14 @@ fn main() -> i64 {
         match outcome {
             FormEvent::Selected(index, item) if index == colour => {
                 log!("colour: {}", COLOURS[item]);
+                app.draw(&form);
+            }
+            FormEvent::Selected(index, page) if index == tabs => {
+                log!("page: {}", PAGES[page]);
+                app.draw(&form);
+            }
+            FormEvent::Selected(index, item) if index == size => {
+                log!("size: {}", SIZES[item]);
                 app.draw(&form);
             }
             FormEvent::Clicked(OK) | FormEvent::Submitted(NAME) => {

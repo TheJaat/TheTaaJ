@@ -2148,3 +2148,118 @@ fn every_widget_says_what_it_is() {
     assert_eq!(unsafe { taaj_ui_widget_get_spoken(column, null_mut(), 0) }, Error::Kind.code());
     assert_eq!(unsafe { taaj_ui_widget_get_spoken(button, null_mut(), 0) }, 10, "its length asked");
 }
+
+// ---- 1.4 (widgets-1): radio buttons and tabs --------------------------------------------
+
+#[test]
+fn radio_buttons_choose_by_arrows_and_clicks() {
+    let t = start();
+    let w = window(t.app, 240, 200);
+    let radio = taaj_ui_radio_new(t.app, 1);
+    for size in ["Small", "Medium", "Large"] {
+        unsafe { taaj_ui_radio_append(radio, s(size).as_ptr()) };
+    }
+    assert_eq!(taaj_ui_window_set_child(w, radio), 0);
+    let mut seen: Seen = Vec::new();
+    assert!(taaj_ui_signal_connect(radio, Signal::Selected as c_int, Some(record), &mut seen as *mut Seen as *mut c_void) > 0);
+    settle(t.app);
+    assert_eq!(taaj_ui_radio_selected(radio), 0);
+    assert_eq!(spoken(radio), "Small, radio button, checked, 1 of 3");
+    typed(w, "\x1b[A");
+    settle(t.app);
+    assert_eq!(taaj_ui_radio_selected(radio), 2, "Up from the first: round to the last");
+    typed(w, "\x1b[H");
+    settle(t.app);
+    assert_eq!(taaj_ui_radio_selected(radio), 0);
+    // A click on the second option.
+    let (x, y, _, _) = rect(radio);
+    let row = (text_height() + 8) as i32;
+    click(w, x + 30, y + row + 5);
+    settle(t.app);
+    assert_eq!(taaj_ui_radio_selected(radio), 1);
+    let chosen: Vec<i32> = seen.iter().map(|e| e.1).collect();
+    assert_eq!(chosen, vec![2, 0, 1]);
+    // The program's own choice: no signal; out of range refused.
+    assert_eq!(taaj_ui_radio_select(radio, 2), 0);
+    assert_eq!(taaj_ui_radio_select(radio, 3), Error::Range.code());
+    settle(t.app);
+    assert_eq!(seen.len(), 3);
+    // The chosen dot in the accent.
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    let dot = (x + 2 + 8, y + 2 * row + row / 2);
+    assert_eq!(pixel(w, dot.0 as u32, dot.1 as u32), theme.focus);
+    assert_eq!(taaj_ui_radio_selected(w), Error::Kind.code());
+}
+
+#[test]
+fn tabs_show_one_page_and_ctrl_turns_them() {
+    let t = start();
+    let w = window(t.app, 300, 240);
+    let tabs = taaj_ui_tabs_new(t.app);
+    let entry = taaj_ui_entry_new(t.app, 10);
+    let page2 = taaj_ui_box_new(t.app, 1, 4, 4);
+    let check = unsafe { taaj_ui_check_new(t.app, c"Loud".as_ptr(), 0) };
+    assert_eq!(taaj_ui_box_add(page2, check, 0), 0);
+    assert_eq!(unsafe { taaj_ui_tabs_append(tabs, c"Text".as_ptr(), entry) }, 0);
+    assert_eq!(unsafe { taaj_ui_tabs_append(tabs, c"Sound".as_ptr(), page2) }, 1);
+    assert_eq!(unsafe { taaj_ui_tabs_append(tabs, c"x".as_ptr(), null_mut()) }, Error::Invalid.code());
+    assert_eq!(taaj_ui_window_set_child(w, tabs), 0);
+    let mut seen: Seen = Vec::new();
+    taaj_ui_signal_connect(tabs, Signal::Selected as c_int, Some(record), &mut seen as *mut Seen as *mut c_void);
+    settle(t.app);
+    assert_eq!(taaj_ui_tabs_selected(tabs), 0);
+    // The first page laid out under the bar.
+    let (_, ey, _, _) = rect(entry);
+    assert_eq!(ey, Tabs::height() as i32);
+    // Focus: the tabs first, then the entry; the hidden check box not in
+    // the Tab order.
+    assert_eq!(taaj_ui_widget_grab_focus(entry), 0);
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(tabs), 1, "round past the hidden check box");
+    assert_eq!(spoken(tabs), "Text, tab, selected, 1 of 2");
+    // Ctrl+Tab from inside the first page: the second shows, the entry
+    // hides and the focus goes to the tabs.
+    assert_eq!(taaj_ui_widget_grab_focus(entry), 0);
+    key_code(w, 15, 2);
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_tabs_selected(tabs), 1);
+    assert_eq!(taaj_ui_widget_has_focus(tabs), 1);
+    key_code(w, 15, 0);
+    typed(w, "\t");
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(check), 1, "the second page's check box now in the Tab order");
+    // Ctrl+Page Up: back to the first.
+    key_code(w, 0x49, 2);
+    typed(w, "\x1b[5~");
+    settle(t.app);
+    assert_eq!(taaj_ui_tabs_selected(tabs), 0);
+    key_code(w, 0x49, 0);
+    // A click on the second title.
+    let (tx, ty, _, _) = rect(tabs);
+    let sound_x = tx + (4 * CELL_WIDTH + 24) as i32 + 4;
+    click(w, sound_x, ty + 6);
+    settle(t.app);
+    assert_eq!(taaj_ui_tabs_selected(tabs), 1);
+    let pages: Vec<i32> = seen.iter().map(|e| e.1).collect();
+    assert_eq!(pages, vec![1, 0, 1]);
+    // The hidden entry: not given the focus, by the program or a click
+    // where it would be (page 1's empty room there: the focus stays).
+    assert_eq!(taaj_ui_widget_grab_focus(entry), Error::Invalid.code());
+    assert_eq!(taaj_ui_widget_grab_focus(check), 0);
+    let (ex, ey, ew, eh) = rect(entry);
+    click(w, ex + ew as i32 - 4, ey + eh as i32 - 4);
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_has_focus(entry), 0);
+    assert_eq!(taaj_ui_widget_has_focus(check), 1, "no focus to the bar from the page's room");
+    assert_eq!(taaj_ui_tabs_select(tabs, 0), 0);
+    assert_eq!(taaj_ui_tabs_select(tabs, 2), Error::Range.code());
+    settle(t.app);
+    assert_eq!(seen.len(), 3, "the program's own choice sends nothing");
+    // A page destroyed: its title goes with it.
+    taaj_ui_widget_destroy(entry);
+    settle(t.app);
+    assert_eq!(taaj_ui_tabs_selected(tabs), 0);
+    assert_eq!(spoken(tabs), "Sound, tab, selected, 1 of 1");
+}

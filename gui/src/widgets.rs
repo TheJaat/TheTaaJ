@@ -30,6 +30,10 @@ pub const CELL_WIDTH: u32 = (GLYPH_WIDTH + 1) * TEXT_SCALE;
 // reads these files as this module).
 mod combo;
 pub use combo::*;
+mod radio;
+pub use radio::*;
+mod tabs;
+pub use tabs::*;
 
 // ---- layout --------------------------------------------------------------
 
@@ -728,7 +732,9 @@ impl Form {
             Some(n) => self.controls.get(n)?.before.unwrap_or(self.widgets.len()).min(self.widgets.len()),
             None => index,
         };
-        if let Some(Widget::Label { text, .. }) = self.widgets[..upto].iter().rev().find(|w| !matches!(w, Widget::Button(_))) {
+        // Labels on a hidden page are not this one's name.
+        let before = self.widgets[..upto].iter().enumerate().rev().find(|&(i, w)| !matches!(w, Widget::Button(_)) && (self.pages.is_empty() || self.shown(i)));
+        if let Some((_, Widget::Label { text, .. })) = before {
             said.push_str(text);
             said.push_str(", ");
         }
@@ -973,14 +979,19 @@ impl Form {
         if self.shown(focus) {
             return;
         }
-        let tabs = self.pages.iter().find(|&&(i, _, _)| i == focus).map(|&(_, tabs, _)| tabs);
-        match tabs.filter(|&tabs| self.focusable(tabs)) {
-            Some(tabs) => self.focus = Some(tabs),
-            None => {
-                self.focus = None;
-                self.move_focus(false);
+        // The nearest tabs above it that show (tabs on a hidden page of
+        // other tabs: those).
+        let mut at = focus;
+        for _ in 0..8 {
+            let Some(tabs) = self.pages.iter().find(|&&(i, _, _)| i == at).map(|&(_, tabs, _)| tabs) else { break };
+            if self.focusable(tabs) {
+                self.focus = Some(tabs);
+                return;
             }
+            at = tabs;
         }
+        self.focus = None;
+        self.move_focus(false);
     }
 
     /// A key, to the widget with the focus - but Tab, which moves it.
@@ -1000,8 +1011,10 @@ impl Form {
                 Key::PageUp => Some(false),
                 _ => None,
             };
-            if let Some(forward) = step {
-                return self.turn_page(forward);
+            // With no tabs to turn, the key is as without Ctrl: Ctrl+Tab
+            // moves the focus, as libtaajui's does.
+            if let Some(event) = step.and_then(|forward| self.turn_page(forward)) {
+                return event;
             }
         }
         if key == Key::Tab {
@@ -1041,7 +1054,8 @@ impl Form {
 
     /// The next (or last) page of the tabs the focus is in - the tabs
     /// itself, or on one of its pages - else of the form's first tabs.
-    fn turn_page(&mut self, forward: bool) -> FormEvent {
+    /// None: there are none.
+    fn turn_page(&mut self, forward: bool) -> Option<FormEvent> {
         let mut tabs = None;
         let mut at = self.focus;
         for _ in 0..8 {
@@ -1053,13 +1067,13 @@ impl Form {
             at = self.pages.iter().find(|&&(i, _, _)| i == index).map(|&(_, tabs, _)| tabs);
         }
         let tabs = tabs.or_else(|| (0..self.controls.len()).map(|n| CONTROL_BASE + n).find(|&i| self.control(i).is_some_and(|c| c.page().is_some()) && self.shown(i)));
-        let Some(tabs) = tabs else { return FormEvent::Nothing };
+        let tabs = tabs?;
         let outcome = match self.control_mut(tabs) {
             Some(control) => control.turn(forward),
             None => ControlOutcome::Nothing,
         };
         let event = control_event(tabs, outcome);
-        self.after(event)
+        Some(self.after(event))
     }
 
     /// The pointer, to the widget under it - and a press gives that one
@@ -1221,6 +1235,11 @@ pub enum ControlOutcome {
 #[non_exhaustive]
 pub enum Control {
     Combo(ComboBox),
+    /// Radio buttons: one stop of the Tab order, the arrows choose.
+    Radio(RadioGroup),
+    /// A tab bar: its pages are the form's widgets and controls put on
+    /// them (`Form::set_page`).
+    Tabs(Tabs),
 }
 
 impl Control {
@@ -1228,52 +1247,68 @@ impl Control {
     fn combo(&self) -> Option<&ComboBox> {
         match self {
             Control::Combo(combo) => Some(combo),
+            _ => None,
         }
     }
 
     pub fn rect(&self) -> Rect {
         match self {
             Control::Combo(combo) => combo.rect,
+            Control::Radio(radio) => radio.rect,
+            Control::Tabs(tabs) => tabs.rect,
         }
     }
 
     fn focusable(&self) -> bool {
         match self {
-            Control::Combo(_) => true,
+            Control::Combo(_) | Control::Radio(_) | Control::Tabs(_) => true,
         }
     }
 
     /// The page shown, if it is tabs.
     fn page(&self) -> Option<usize> {
-        None
+        match self {
+            Control::Tabs(tabs) => Some(tabs.selected().unwrap_or(usize::MAX)),
+            _ => None,
+        }
     }
 
     /// The next or last page, if it is tabs.
-    fn turn(&mut self, _forward: bool) -> ControlOutcome {
-        ControlOutcome::Nothing
+    fn turn(&mut self, forward: bool) -> ControlOutcome {
+        match self {
+            Control::Tabs(tabs) => tabs.turn(forward),
+            _ => ControlOutcome::Nothing,
+        }
     }
 
     fn key(&mut self, key: Key) -> ControlOutcome {
         match self {
             Control::Combo(combo) => combo.key(key),
+            Control::Radio(radio) => radio.key(key),
+            Control::Tabs(tabs) => tabs.key(key),
         }
     }
 
     fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome {
         match self {
             Control::Combo(combo) => combo.pointer(x, y, buttons),
+            Control::Radio(radio) => radio.pointer(x, y, buttons),
+            Control::Tabs(tabs) => tabs.pointer(x, y, buttons),
         }
     }
 
     fn wheel(&mut self, clicks: i32) -> ControlOutcome {
         match self {
             Control::Combo(combo) => combo.wheel(clicks),
+            Control::Radio(_) | Control::Tabs(_) => ControlOutcome::Nothing,
         }
     }
 
     fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format) {
         match self {
             Control::Combo(combo) => combo.draw(surface, theme, focused, glyphs, format),
+            Control::Radio(radio) => radio.draw(surface, theme, focused, glyphs, format),
+            Control::Tabs(tabs) => tabs.draw(surface, theme, focused, glyphs, format),
         }
     }
 
@@ -1281,6 +1316,8 @@ impl Control {
     pub fn spoken(&self) -> String {
         match self {
             Control::Combo(combo) => combo.spoken(),
+            Control::Radio(radio) => radio.spoken(),
+            Control::Tabs(tabs) => tabs.spoken(),
         }
     }
 }
@@ -2210,6 +2247,107 @@ mod tests {
         form.draw_popup(&mut surface, &theme, &mut None, &Format::XRGB8888, None);
         assert_eq!(at(&pixels, open.rect.x, open.rect.y + open.rect.height as i32 - 1), theme.border, "over the window, where popup says");
         assert_eq!(at(&pixels, 0, 60), theme.focus, "the drop-down's ring: it has the focus");
+    }
+
+    #[test]
+    fn tabs_show_their_pages_and_ctrl_turns_them() {
+        // Tabs over two pages: a field on the first, radio buttons on the
+        // second; a button on no page, below.
+        let mut form = Form::new(vec![
+            Widget::Field(TextField::new(Rect::new(0, 40, 100, 24), 20)),
+            Widget::Button(Button::new(Rect::new(0, 200, 60, 28), b"OK")),
+        ]);
+        let tabs = form.add_before(Control::Tabs(Tabs::new(Rect::new(0, 0, 300, Tabs::height()), &["Text", "Size"])), 0);
+        let radio = form.add_before(Control::Radio(RadioGroup::new(Rect::new(0, 40, 200, 80), &["Small", "Large"], true)), 1);
+        form.set_page(0, tabs, 0);
+        form.set_page(radio, tabs, 1);
+        form.set_tooltip(radio, "How big");
+        assert_eq!(form.focus(), Some(0));
+        // The Tab order: tabs, the field (page 0), the button; the radio
+        // buttons hidden.
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(1));
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(tabs));
+        assert_eq!(form.spoken().as_deref(), Some("Text, tab, selected, 1 of 2"));
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(0));
+        assert_eq!(form.tooltips().count(), 0, "the radio buttons' tooltip hidden with them");
+        // Ctrl+Tab from the field: page 1; the field hidden, the focus goes
+        // to the tabs.
+        assert_eq!(form.key_with(Key::Tab, false, true), FormEvent::Selected(tabs, 1));
+        assert_eq!(form.focus(), Some(tabs));
+        assert_eq!(form.tooltips().count(), 1);
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(radio), "now on the Tab order");
+        assert_eq!(form.key(Key::Down, false), FormEvent::Selected(radio, 1));
+        assert_eq!(form.spoken().as_deref(), Some("Large, radio button, checked, 2 of 2"));
+        // Ctrl+Page Up from the radio buttons (on a page): back to page 0.
+        assert_eq!(form.key_with(Key::PageUp, false, true), FormEvent::Selected(tabs, 0));
+        assert_eq!(form.focus(), Some(tabs));
+        // Ctrl+Shift+Tab: round to the last; Ctrl+Page Down: round again.
+        assert_eq!(form.key_with(Key::Tab, true, true), FormEvent::Selected(tabs, 1));
+        assert_eq!(form.key_with(Key::PageDown, false, true), FormEvent::Selected(tabs, 0));
+        // From the button, on no page: the form's first tabs.
+        form.set_focus(1);
+        assert_eq!(form.key_with(Key::PageDown, false, true), FormEvent::Selected(tabs, 1));
+        assert_eq!(form.focus(), Some(1), "the button shows still");
+        // Ctrl with another key, and Ctrl+Tab with no tabs: as before.
+        let mut plain = Form::new(vec![Widget::Field(TextField::new(Rect::new(0, 0, 100, 24), 20))]);
+        assert_eq!(plain.key_with(Key::Tab, false, true), FormEvent::Redraw, "as Tab, with no tabs");
+        assert_eq!(plain.key_with(Key::PageDown, false, true), FormEvent::Nothing, "as Page Down, to the field");
+        assert_eq!(plain.key_with(Key::Char('a'), false, true), FormEvent::Changed(0));
+        // A press on a title shows its page; hidden widgets take no press.
+        form.set_focus(tabs);
+        let first = match form.control(tabs) {
+            Some(Control::Tabs(t)) => t.tab_rect(0).unwrap(),
+            _ => unreachable!(),
+        };
+        assert_eq!(form.pointer(first.x + 2, first.y + 5, LEFT), FormEvent::Selected(tabs, 0));
+        form.pointer(0, 0, 0);
+        assert_eq!(form.pointer(5, 70, LEFT), FormEvent::Nothing, "the radio buttons, hidden, are not pressed");
+        form.pointer(0, 0, 0);
+        // Drawn: only the shown page's.
+        let theme = theme();
+        let (w, h) = (300u32, 240u32);
+        let mut pixels = vec![0u32; (w * h) as usize];
+        let mut surface = Surface::new(&mut pixels, w, h, w as usize).unwrap();
+        form.draw(&mut surface, &theme, &mut None, &Format::XRGB8888);
+        assert_eq!(pixels[(40 * w) as usize], theme.button_edge, "the field's edge on page 0");
+        let mut pixels = vec![0u32; (w * h) as usize];
+        form.key_with(Key::Tab, false, true);
+        let mut surface = Surface::new(&mut pixels, w, h, w as usize).unwrap();
+        form.draw(&mut surface, &theme, &mut None, &Format::XRGB8888);
+        assert_eq!(pixels[(40 * w) as usize], theme.panel, "page 1 drawn: the radio buttons' panel, not the field's edge");
+    }
+
+    #[test]
+    fn tabs_in_tabs_give_the_focus_to_the_outer_ones() {
+        // Outer tabs; inner tabs on its page 0; a field on the inner page
+        // 0; a label on the outer page 1, a label and radio buttons after.
+        let mut form = Form::new(vec![
+            Widget::Field(TextField::new(Rect::new(0, 80, 100, 24), 20)),
+            Widget::Label { rect: Rect::new(0, 40, 100, 20), text: String::from("Hidden") },
+        ]);
+        let outer = form.add(Control::Tabs(Tabs::new(Rect::new(0, 0, 300, Tabs::height()), &["A", "B"])));
+        let inner = form.add(Control::Tabs(Tabs::new(Rect::new(0, 40, 300, Tabs::height()), &["C", "D"])));
+        let radio = form.add(Control::Radio(RadioGroup::new(Rect::new(0, 120, 200, 60), &["x", "y"], true)));
+        form.set_page(inner, outer, 0);
+        form.set_page(0, inner, 0);
+        form.set_page(1, outer, 1);
+        form.set_focus(0);
+        assert_eq!(form.turn_page(true), Some(FormEvent::Selected(inner, 1)), "the inner tabs, the field's own");
+        assert_eq!(form.focus(), Some(inner));
+        form.control_mut(inner).map(|c| c.turn(false));
+        form.set_focus(0);
+        form.control_mut(outer).map(|c| c.turn(true));
+        form.set_page(1, outer, 1);
+        assert_eq!(form.focus(), Some(outer), "past the hidden inner tabs, to the outer");
+        // The label on the page shown names the radio buttons; hidden, not.
+        form.set_focus(radio);
+        assert_eq!(form.spoken().as_deref(), Some("Hidden, x, radio button, checked, 1 of 2"));
+        form.control_mut(outer).map(|c| c.turn(true));
+        assert_eq!(form.spoken().as_deref(), Some("x, radio button, checked, 1 of 2"));
     }
 
     #[test]

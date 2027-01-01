@@ -143,6 +143,8 @@ widgets: ComboBox::pub fn set_rect(&mut self, rect: Rect)
 widgets: ComboBox::pub fn spoken(&self) -> String
 widgets: ComboBox::pub fn wheel(&mut self, clicks: i32) -> ControlOutcome
 widgets: Control.Combo(ComboBox)
+widgets: Control.Radio(RadioGroup)
+widgets: Control.Tabs(Tabs)
 widgets: Control::pub fn rect(&self) -> Rect
 widgets: Control::pub fn spoken(&self) -> String
 widgets: ControlOutcome.Activated(usize)
@@ -261,8 +263,35 @@ widgets: Node.pub parent: bool
 widgets: OpenList.pub anchor: Rect
 widgets: OpenList.pub control: usize
 widgets: OpenList.pub rect: Rect
+widgets: RadioGroup.pub rect: Rect
+widgets: RadioGroup::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: RadioGroup::pub fn is_vertical(&self) -> bool
+widgets: RadioGroup::pub fn key(&mut self, key: Key) -> ControlOutcome
+widgets: RadioGroup::pub fn new(rect: Rect, options: &[&str], vertical: bool) -> RadioGroup
+widgets: RadioGroup::pub fn option_rect(&self, index: usize) -> Option<Rect>
+widgets: RadioGroup::pub fn options(&self) -> &[String]
+widgets: RadioGroup::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome
+widgets: RadioGroup::pub fn push(&mut self, option: &str) -> usize
+widgets: RadioGroup::pub fn select(&mut self, index: usize)
+widgets: RadioGroup::pub fn selected(&self) -> Option<usize>
+widgets: RadioGroup::pub fn spoken(&self) -> String
 widgets: Size.Fill(u32)
 widgets: Size.Fixed(u32)
+widgets: Tabs.pub rect: Rect
+widgets: Tabs::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: Tabs::pub fn height() -> u32
+widgets: Tabs::pub fn key(&mut self, key: Key) -> ControlOutcome
+widgets: Tabs::pub fn new(rect: Rect, titles: &[&str]) -> Tabs
+widgets: Tabs::pub fn page_rect(&self, area: Rect) -> Rect
+widgets: Tabs::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome
+widgets: Tabs::pub fn push(&mut self, title: &str) -> usize
+widgets: Tabs::pub fn remove(&mut self, index: usize)
+widgets: Tabs::pub fn select(&mut self, index: usize)
+widgets: Tabs::pub fn selected(&self) -> Option<usize>
+widgets: Tabs::pub fn spoken(&self) -> String
+widgets: Tabs::pub fn tab_rect(&self, index: usize) -> Option<Rect>
+widgets: Tabs::pub fn titles(&self) -> &[String]
+widgets: Tabs::pub fn turn(&mut self, forward: bool) -> ControlOutcome
 widgets: TextField.pub max: usize
 widgets: TextField.pub rect: Rect
 widgets: TextField::pub fn click(&mut self, x: i32)
@@ -329,5 +358,7 @@ widgets: pub struct List
 widgets: pub struct Menu
 widgets: pub struct MenuBar
 widgets: pub struct Node
+widgets: pub struct RadioGroup
+widgets: pub struct Tabs
 widgets: pub struct TextField
 widgets: pub struct Tree
