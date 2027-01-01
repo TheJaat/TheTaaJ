@@ -814,8 +814,8 @@ fn touch(dirfd: c_int, name: &str) -> Result<(), c_int> {
 /// time it was last read, and the time it last changed - now (null, or
 /// UTIME_NOW: a touch, its stamp moved too), a time, or left
 /// (UTIME_OMIT). `path` is taken from the directory `dirfd` is open on
-/// (at.rs). A store that keeps no times keeps only the touch, and says
-/// ENOTSUP to a time given (libc-conf-1: never 0 for times not set).
+/// (at.rs). A store that keeps no times says ENOTSUP to a time given,
+/// having changed nothing (libc-conf-1: never 0 for times not set).
 ///
 /// # Safety
 /// `path` null or a string ending in a zero byte; `times` null or valid
@@ -829,12 +829,14 @@ pub unsafe extern "C" fn utimensat(dirfd: c_int, path: *const c_char, times: *co
     };
     // SAFETY: the caller's promise.
     let set = unsafe { times_of(times) }.and_then(|(read, changed, now)| {
-        if now {
-            touch(dirfd, name)?;
-        }
+        // The times first, the touch after (libc-conf-1): a store that
+        // refuses the times (ENOTSUP) has then changed nothing.
         if read.is_some() || changed.is_some() {
             let place = with(|state| crate::at::place(state, dirfd, name))?;
             place.files.set_times(&place.name, read, changed).map_err(reason)?;
+        }
+        if now {
+            touch(dirfd, name)?;
         }
         Ok(())
     });
@@ -860,11 +862,12 @@ pub unsafe extern "C" fn futimens(fd: c_int, times: *const Time) -> c_int {
         // SAFETY: the caller's promise.
         let (read, changed, now) = unsafe { times_of(times) }?;
         let file = file.lock();
-        if now {
-            file.file.touch().map_err(reason)?;
-        }
+        // As utimensat: the times, then the touch.
         if read.is_some() || changed.is_some() {
             file.file.set_times(read, changed).map_err(reason)?;
+        }
+        if now {
+            file.file.touch().map_err(reason)?;
         }
         Ok(())
     });

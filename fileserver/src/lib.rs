@@ -2733,6 +2733,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             // Refused for every store (libc-conf-1): ENOTSUP, not a 0
             // from utimensat that a later stat contradicts.
             if accessed == 0 || modified == 0 {
+                store.stat(name)?; // a missing file is NotFound first
                 return Err(Status::NotSupported);
             }
             store.set_times(name, given(accessed), given(modified)).map(|()| 0)

@@ -892,6 +892,9 @@ static void file_times(void)
         check(fstat(fd, &st) == 0 && st.st_atim.tv_sec == 3000000, "times: a refused change changed nothing");
         struct timespec omit[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
         check(futimens(fd, omit) == 0, "times: both left as they are: 0");
+        /* A write after: modified now, never back before the time set
+         * (/tmp's store keeps the clock's time of each change). */
+        check(write(fd, "x", 1) == 1 && fstat(fd, &st) == 0 && st.st_mtim.tv_sec > 2000000, "times: a write after them is later");
         close(fd);
         unlink(name);
     }

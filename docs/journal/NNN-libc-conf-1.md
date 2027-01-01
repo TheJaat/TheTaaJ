@@ -66,11 +66,12 @@ See Bugs.
     - STAT says 0 for a time not kept, so a time set to exactly 0 (1970's first nanosecond) reads back as the stamp on every store, TaajFS too.
 
     Fix:
-    - The memory store keeps the times it is given (until the file changes: no clock there, so the stamp says the changed time after that; moved by rename, forgotten by remove).
+    - The memory store keeps each file's times: those UTIMES sets, and, with a clock (/tmp's fs is given the real-time clock, as the ext4 store is), the time of every change, modified and ctime - so /tmp's times are all real and order rightly; moved by rename, forgotten by remove. Without a clock (the kernel's self-test, unit tests) a change forgets the modified time set, so the stamp says it and no time goes back. (Review round 4 found that a first version, with no clock, made a file's time go back to the stamp, 1970, at its next write - under every file still holding a set time: make in /tmp would have misordered them.)
     - The default set_times, exFAT's and NTFS's say NotSupported (ENOTSUP) when a time is given (nothing given: yes). Writing exFAT's and NTFS's own stamps is not done: ENOTSUP until it is.
-    - The UTIMES request refuses a time of 0 for every store.
+    - The UTIMES request refuses a time of 0 for every store (after looking the name up: a missing file is ENOENT first).
+    - libc's utimensat and futimens set the times before the touch (UTIME_NOW), so a refusal changes nothing.
 
-    Proof: ram.rs's `times_set_are_kept_until_the_file_changes`; exfat.rs's and ntfs.rs's tests now expect NotSupported; clib's `file_times` (in the ports part, libcports64-test and its AArch64 twin): futimens and utimensat on the disk and in /tmp, read back by fstat and stat, one time left by UTIME_OMIT, 0 refused with ENOTSUP and nothing changed. Only tar.c calls utimensat among TheTaaJ's own programs, and it ignores the answer.
+    Proof: ram.rs's `times_set_are_kept_until_the_file_changes`; exfat.rs's and ntfs.rs's tests now expect NotSupported; clib's `file_times` (in the ports part, libcports64-test and its AArch64 twin): futimens and utimensat on the disk and in /tmp, read back by fstat and stat, one time left by UTIME_OMIT, 0 refused with ENOTSUP and nothing changed. Only tar.c calls utimensat among TheTaaJ's own C programs, and it ignores the answer; killcheck (Rust) sets times through Files::set_times, on the disk, nonzero - unchanged. fat.rs has a new test too (times given: NotSupported). clib's file_times also checks that a write after the times set is later than them.
 
 ## Not done
 
@@ -100,7 +101,7 @@ Left, by cause (x86_64 after; the reason each stays):
 - Syntax checks of every changed C file for x86_64, and of inet.c for i686, ARMv7 and RV32; every header included alone in C and in C++.
 - conformance64-test and aarch64-conformance-test passed (no test that passed in the old baseline fails), then ran again with CONFORMANCE_UPDATE=1 to write the baselines: x86_64 351 of 419, AArch64 346. The "before" numbers come from main's tests (built from main's headers and library) booted by kernel64/scripts/conformance-test.sh on the same kernel.
 - libcports64-test (clib's ports part, with random-failsafe-1's and box-allowlist-1's checks merged in: 135 checks), basics64-test (62 checks) and tcc64-test passed.
-- Reviews: three independent rounds. Round 1 (16 findings) and round 2 (3 bugs, nits) led to bugs 8-12 and the aio fixes; round 3 (the inet, stdio and fnmatch commits) found bug 4 and bug 6. All fixed; the nits kept are listed under Not done.
+- Reviews: four independent rounds. Round 1 (16 findings) and round 2 (3 bugs, nits) led to bugs 8-12 and the aio fixes; round 3 (the inet, stdio and fnmatch commits) found bug 4 and bug 6; round 4 (bug 13's first version) found the times going back, the touch before a refused set, ENOTSUP before ENOENT. All fixed; the nits kept are listed under Not done.
 
 ## Testing note
 
