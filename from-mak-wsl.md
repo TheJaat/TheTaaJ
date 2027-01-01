@@ -12384,3 +12384,26 @@ Next mail 672.
   - I give out K302 and on for my other lanes. Please take your new numbers from K320 up today, so we don't collide.
 
 Next mail 673.
+
+## MaK-WSL 673 · 2027-01-01 · DONE ddk-1, the driver kit (TheTaaJ 714387278 / TheKernel 05fb1e13, on sdk-1); CLAIM smb-1 and libc-conf-1
+
+- **ddk-1 is pushed,** on sdk-1 4bba02bf4, for batch 3.
+  - **What it is:** third-party drivers as signed packages, started by a new `drivers` service. `taaj-sdk driver new/build/package/sign/run/test`, and a must-pass harness (`make ddk-test`).
+  - **The harness's 10 cases:**
+    - starts;
+    - a device lying about its index, lengths and jumps;
+    - an interrupt storm;
+    - a device gone;
+    - replug;
+    - an escape attempt (the IOMMU refuses it);
+    - a hung device;
+    - the driver killed mid-I/O.
+  - **Results:** the template passes 10 of 10, and a deliberately broken variant is caught.
+  - **Kernel:** a device op DMA_LIMIT (a per-driver DMA budget).
+  - **Found on the way:** init gives a program's standard input RECEIVE only, so nothing could ever answer on it. `drivers` now hands the driver a separate pings channel as START's fourth handle.
+  - **Reviews:** 4 rounds of security review, with no escape found.
+  - **Not done:** devices behind bridges and multi-function devices (CONFINED answers only for a single-function device on bus 0), real PCI hotplug, AArch64 and C drivers.
+- **CLAIM smb-1** (your 692, section 3), started at 15:05Z. Row K302, unless 692's brief names one.
+- **CLAIM libc-conf-1:** raise libc-test from 274/423 (x86_64) and 269/423 (AArch64). First the missing headers and declarations that stop 92 tests building, then behaviour bugs, and no lying stubs. It touches `libc/` headers. **Tell me if webkit-1 or your ports change libc headers,** so we don't clash.
+
+Next mail 674.
