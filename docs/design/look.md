@@ -100,7 +100,7 @@ All in `gui::animation`, all pure functions of the clock (`Animation::at(now)`),
 
 ## 4. Transparency and blur
 
-*As built (step 4, see the journal):* the blur is `gui::blur` (gfx has no allocator; `gfx::avg_row` is its SIMD part), halved and doubled **four** times, not two (two were a soft focus); the panel's glass is made once from the desk's first rows and copied; the start menu is blurred whenever it is composed (no cache across frames yet), with the damage grown to all of it; the switch is in Settings' Appearance page and the shell.
+*As built (step 4, see the journal):* the blur is `gui::blur` (gfx has no allocator; `gfx::avg_row` is its SIMD part), halved and doubled **four** times, not two (two were a soft focus); the panel's glass is made once from the desk's first rows and copied; the start menu is blurred whenever it is composed (no cache across frames yet), with the damage grown to all of it; the switch is in Settings' Appearance page and the shell. *look-2:* the menu's glass is kept (`gui::blur::Glass`: the blur with its tint, at full resolution, and the pixels it was made of), laid again only over exactly those pixels, and made ahead - half a second after the last change where the menu opens, with the display idle, and on the press that opens it - so the fade's frames only lay it (in an animation's frame a stale one is laid, and made again after it); the fade's and a deferred frame's buffers are asked on the press, before the fade (the blur's with the glass, if made then), the blur's kept while the menu is open or fading, the fade's while it fades - only the glass is kept while it is closed (all of them kept, the hibernation test's 256 MiB machine had too little for its snapshot). Bounded by the menu's size (~1.9 MiB for the glass at 300x818, ~0.9 MiB at 300x402), let go when memory runs low and while nothing is frosted.
 
 - **Blur:** dual-Kawase (`gfx::blur`), the method of KWin and Picom: the area under a blurred surface is downsampled twice (each step half the size, 5 taps) and upsampled twice (8 taps), at a quarter of the resolution in each axis, then laid under the surface's tint. Integer arithmetic on bytes, four pixels at a time through `Way`.
 - **Only what is damaged and under a blurred surface** is blurred again: the blurred picture of each surface is cached (`Blurred { area, pixels }`, a quarter-resolution copy - at 1920x40 for the panel, 480x10 pixels) and used as long as nothing under it changes (damage meeting `area` grown by the blur's reach invalidates it).
@@ -144,7 +144,7 @@ Designed later; not in look-1 unless items 1-5 are done.
 | Shadow tiles | <= 6 x ~400 B | first use of a strength | never (too small to matter) |
 | Corner masks | <= 9 x 64 B | first use of a radius | never (likewise) |
 | Blurred panel | width x band x 4 B (1920 wide: 300 KiB) | first frame with transparency | pressure, wallpaper or size change |
-| Blurred menu | its size / 16 x 4 B (<= 64 KiB) | menu opened | menu closed, pressure |
+| Blurred menu (look-2: `Glass`) | 2 x its size x 4 B (300x818: 1.9 MiB) kept; a third and the blur's buffers only while open or fading | ahead, while idle; the press | pressure, transparency off |
 | Close ghosts | <= 2 windows' frames (<= 2 x 8 MiB at 1920x1080; a larger window gets none) | window closed with animations on | animation end, pressure |
 | Desk slide | 2 x the desk's pixels | desk switched | animation end, pressure |
 

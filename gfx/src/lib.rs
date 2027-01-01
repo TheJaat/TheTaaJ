@@ -220,6 +220,22 @@ impl<'a> Image<'a> {
     pub fn get(&self, x: i32, y: i32) -> Option<u32> {
         self.bounds().contains(x, y).then(|| self.pixels[y as usize * self.stride + x as usize])
     }
+
+    /// Whether `from` of this image holds exactly the pixels of `other`
+    /// (look-2: a kept blur is used again only over what it was made
+    /// from). False if `from` is not all inside this image, or is not
+    /// `other`'s size. A row at a time, as slices: the compiler's own
+    /// comparison of memory, many bytes at once.
+    pub fn same(&self, from: Rect, other: &Image) -> bool {
+        if from.clip(&self.bounds()) != from || (from.width, from.height) != (other.width, other.height) {
+            return false;
+        }
+        (0..from.height as usize).all(|row| {
+            let mine = (from.y as usize + row) * self.stride + from.x as usize;
+            let theirs = row * other.stride;
+            self.pixels[mine..mine + from.width as usize] == other.pixels[theirs..theirs + from.width as usize]
+        })
+    }
 }
 
 /// Whether `length` pixels hold `height` rows of `width`, `stride` apart.
@@ -1904,6 +1920,23 @@ mod tests {
                 assert_eq!(pixels[y * 10 + x], expected, "({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn same_compares_a_part_with_a_whole_image() {
+        let pixels: Vec<u32> = (0..6 * 5).map(|n| 1000 + n).collect();
+        let image = Image::new(&pixels, 6, 5, 6).unwrap();
+        // (1, 1) to (3, 2) of it, with a stride of its own.
+        let part = [1007, 1008, 1009, 0, 1013, 1014, 1015, 0];
+        let other = Image::new(&part, 3, 2, 4).unwrap();
+        assert!(image.same(Rect::new(1, 1, 3, 2), &other));
+        assert!(!image.same(Rect::new(0, 1, 3, 2), &other), "other pixels");
+        assert!(!image.same(Rect::new(1, 1, 2, 2), &other), "another size");
+        assert!(!image.same(Rect::new(4, 4, 3, 2), &other), "not all inside");
+        let changed = [1007, 1008, 1009, 0, 1013, 1014, 1016, 0];
+        assert!(!image.same(Rect::new(1, 1, 3, 2), &Image::new(&changed, 3, 2, 4).unwrap()), "its last pixel");
+        // Nothing is nothing.
+        assert!(image.same(Rect::new(0, 0, 0, 0), &Image::new(&[], 0, 0, 0).unwrap()));
     }
 
     #[test]

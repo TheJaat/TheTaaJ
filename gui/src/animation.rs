@@ -288,6 +288,23 @@ impl Animations {
         self.fades.retain(|&(had, _, _)| had != what);
     }
 
+    /// What runs now, for the log (look-2): each fade, each window's
+    /// animation and the ghosts, as "menu fade, morph, 1 ghost".
+    pub fn what(&self) -> alloc::string::String {
+        let mut parts: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+        parts.extend(self.fades.iter().map(|(what, _, _)| alloc::format!("{} fade", if *what == Faded::Menu { "menu" } else { "notice" })));
+        parts.extend(self.running.iter().map(|animation| alloc::format!("{:?}", animation.kind).to_lowercase()));
+        if !self.ghosts.is_empty() {
+            parts.push(alloc::format!("{} ghost", self.ghosts.len()));
+        }
+        parts.join(", ")
+    }
+
+    /// Whether `what` is fading in.
+    pub fn is_fading(&self, what: Faded) -> bool {
+        self.fades.iter().any(|&(had, _, _)| had == what)
+    }
+
     /// Whether anything is fading in.
     pub fn fading(&self) -> bool {
         !self.fades.is_empty()
@@ -395,13 +412,16 @@ impl Animations {
 
     /// A frame was drawn at `now`, taking `cost` nanoseconds: counted,
     /// and the frames the tick would have drawn since the first one
-    /// started, but were not, counted as skipped.
-    pub fn drawn(&mut self, now: u64, cost: u64) {
+    /// started, but were not, counted as skipped. Whether it is the
+    /// longest yet (look-2: the display keeps where its time went).
+    pub fn drawn(&mut self, now: u64, cost: u64) -> bool {
         self.frames += 1;
+        let longest = cost >= self.longest;
         self.longest = self.longest.max(cost);
         self.total += cost;
         let due = (now.saturating_sub(self.since) / FRAME) as u32 + 1;
         self.skipped = due.saturating_sub(self.frames);
+        longest
     }
 }
 
@@ -657,11 +677,20 @@ mod tests {
     fn frames_not_drawn_in_time_are_counted_skipped() {
         let mut animations = Animations::default();
         animations.start(1, Kind::Open, 0, Rect::default(), Rect::default());
-        animations.drawn(0, 500_000);
-        animations.drawn(FRAME, 700_000);
+        assert!(animations.drawn(0, 500_000));
+        assert!(animations.drawn(FRAME, 700_000));
         assert_eq!((animations.frames, animations.skipped), (2, 0));
         // Busy for 40 ms: the next frame is drawn at 50 ms, three skipped.
-        animations.drawn(5 * FRAME, 300_000);
+        assert!(!animations.drawn(5 * FRAME, 300_000), "not the longest");
+        assert_eq!(animations.what(), "open");
+        animations.start_fade(Faded::Menu, Rect::new(0, 0, 4, 4), 0);
+        animations.start_fade(Faded::Notices, Rect::new(0, 0, 4, 4), 0);
+        animations.start(2, Kind::Morph, 0, Rect::default(), Rect::default());
+        assert!(animations.ghost(Rect::new(0, 0, 2, 2), 0, |_| ()).is_some());
+        assert_eq!(animations.what(), "menu fade, notice fade, open, morph, 1 ghost");
+        assert!(animations.is_fading(Faded::Menu) && animations.is_fading(Faded::Notices));
+        animations.stop_fade(Faded::Menu);
+        assert!(!animations.is_fading(Faded::Menu) && animations.is_fading(Faded::Notices));
         assert_eq!((animations.frames, animations.skipped, animations.longest), (3, 3, 700_000));
     }
 

@@ -1178,6 +1178,12 @@ struct Backdrop {
 /// stays.
 const DESK_REST_NS: u64 = 30_000_000_000;
 
+/// How long after the last change where the start menu opens its glass
+/// is made ahead (look-2, `Server::prepare_menu`): half a second, so a
+/// window that draws there all the time (a clock, a video) is blurred
+/// twice a second at most, and only while the menu is closed.
+const MENU_PREP_TICKS: u64 = abi::TICKS_PER_SECOND / 2;
+
 /// The hold's name for the wallpaper (K204): not "window.", so that
 /// `restore_windows` never takes it for a window.
 const WALLPAPER_KEPT: &str = "wallpaper";
@@ -1628,7 +1634,20 @@ const _: () = assert!(WM_HELD >= 3 * WINDOWS_MAX + 2 + 8);
 /// wallpaper): 28. The memory-pressure signal while the desk's pixels
 /// are kept (batch2-gui-fix-1): 29. The accent colour's (look-1,
 /// `desktop.accent`), two more: 31.
-const FIXED: usize = 6 + 2 * 10 + 1 + 1 + 1 + 1 + 1;
+///
+/// look-2: counted again, wait by wait, it was 37, not 31 - the
+/// registration's wait was never in the first six, and transparency's
+/// and the shape's watches (look-1) came without it - so with every
+/// window, choice, session and program open the list overran its
+/// array, a panic that ended the display (found by look-2's design
+/// review). Now: messages, keys, windows, the link, the registration,
+/// the manager's decisions, pings (7); thirteen settings watched, two
+/// waits each (reduce motion, screen-off, volume, theme, accent,
+/// transparency, shape, keyboard access, subpixel text, the system's
+/// face, the installed programs, `desktop.*`, the window limit: 26);
+/// power, the cursor plane's answer, the log-in's checker and the
+/// memory-pressure signal (4): 37.
+const FIXED: usize = 7 + 2 * 13 + 4;
 /// Each user's session's waits (K279, chooser-session-2): its door, its
 /// hold (closed: the session ended) and its chooser's requests (closed:
 /// its chooser ended, review point 3).
@@ -1932,13 +1951,27 @@ struct Server {
     /// follows that makes it fill a part of the screen or leave one.
     /// Kept for the next decision only (`decided`).
     placed_from: Option<(Id, Rect)>,
-    /// The blur's buffers while the start menu is open and frosted
-    /// (look-1, `gui::blur::Pool`): let go when it closes and when
-    /// memory runs low.
+    /// The start menu's looks (look-2): the blur's buffers
+    /// (`gui::blur::Pool`); what `fading` keeps for the menu and for the
+    /// newest notification; and the menu's frosted glass
+    /// (`gui::blur::Glass`), made ahead while the display is idle
+    /// (`prepare_menu`, due at `menu_prep_at`, ticks). Asked within the
+    /// menu's first frame (look-1), with the blur made in it, that frame
+    /// took 2.4-4.3 ms, against a budget of 2: now asked on the press
+    /// that opens it, before the fade starts, and kept while it is open
+    /// or fading (the fade's buffers only while it fades, as look-1:
+    /// the closing fade asks them in its first frame). Only the glass
+    /// (~0.9 MiB) is kept while it is closed:
+    /// all of them kept (3.9 MiB) left the hibernation test's 256 MiB
+    /// machine too little for its snapshot (look-2's Bugs). All let go
+    /// when memory runs low (`let_looks_go`), and the glass when the menu
+    /// is drawn solid.
     blur_pool: gui::blur::Pool,
-    /// What `fading` keeps for the menu and for the newest notification
-    /// (look-1): while a fade runs, empty otherwise.
     fade_kept: [FadeKept; 2],
+    menu_glass: gui::blur::Glass,
+    menu_prep_at: Option<u64>,
+    /// Whether the glass was made ahead once (said in the log once).
+    menu_prepared: bool,
     /// The shadows' pieces, one set for each darkness drawn (look-1:
     /// `gui::shadow`, a few hundred bytes).
     shadow_tiles: gui::shadow::Tiles,
@@ -1991,6 +2024,12 @@ struct Server {
     /// composed shows (`taaj::monotonic_ns`).
     animations: Animations,
     animated_at: u64,
+    /// Where the longest frame of the animations running went (look-2):
+    /// logged with it when the last ends.
+    frame_parts: FrameParts,
+    /// What parts of the frame being drawn took (look-2): on only while
+    /// an animation runs.
+    spent: Spent,
     /// At most one composition a tick for the windows' own damage
     /// (display-frame-1): the tick the screen was last drawn in, how
     /// many batches drew it, and how many a window's damage waited in
@@ -4717,6 +4756,158 @@ impl Server {
         self.contrast || !self.transparency
     }
 
+    /// The menu's looks given back (look-2): memory runs low.
+    fn let_looks_go(&mut self) {
+        let bytes = self.blur_pool.bytes() + self.menu_glass.bytes() + self.fade_kept.iter().map(FadeKept::bytes).sum::<usize>();
+        self.blur_pool = gui::blur::Pool::default();
+        self.menu_glass = gui::blur::Glass::default();
+        self.fade_kept = Default::default();
+        if bytes > 0 {
+            println!("[display] memory runs low: the menu's looks ({} KiB) given back", bytes >> 10);
+        }
+    }
+
+    /// The pressure signal to wait on (batch2-gui-fix-1): while the desk's
+    /// pixels or the menu's glass or blur buffers are kept - those are
+    /// made only while the desk is (`menu_frosted`), so after the signal
+    /// nothing is kept and the wait stops, as `Backdrop::pressure_wait`
+    /// says it must.
+    fn pressure_wait(&self) -> Option<Handle> {
+        let looks = self.blur_pool.bytes() > 0 || self.menu_glass.bytes() > 0;
+        self.backdrop.pressure_wait().or(self.backdrop.pressure.filter(|_| looks))
+    }
+
+    /// After a frame: what `fading` kept for a part no longer fading is
+    /// forgotten - what it drew may be stale by the next fade (the
+    /// menu's programs, the theme) - but its buffers kept for the next
+    /// (look-2), unless the desk's pixels are let go (memory low).
+    fn fades_ended(&mut self) {
+        for (kept, what) in self.fade_kept.iter_mut().zip([Faded::Menu, Faded::Notices]) {
+            if !self.animations.is_fading(what) {
+                kept.key = None;
+                if kept.bytes() > 0 {
+                    *kept = FadeKept::default();
+                }
+            }
+        }
+        // The menu closed and still: the blur's buffers, and what a
+        // deferred frame kept, given back - only the glass is kept while
+        // it is closed (the hibernation test's snapshot found too little
+        // memory with all of them kept).
+        if !self.desktop.menu_open() && !self.animations.is_fading(Faded::Menu) {
+            if self.blur_pool.bytes() > 0 {
+                self.blur_pool = gui::blur::Pool::default();
+            }
+            self.menu_glass.let_pending_go();
+        }
+    }
+
+    /// The start menu's glass made ahead (look-2), as macOS and Windows
+    /// prepare a menu before it is shown: while the menu is closed, the
+    /// back buffer where it opens is what its blur is made of, so once
+    /// the display is idle the glass is made of it (`Glass::make`) - the
+    /// glass only: the blur's buffers given back after. Opening the menu
+    /// then blurs nothing, unless something there changed since; the
+    /// glass is laid only over exactly what it was made of.
+    ///
+    /// Only when due (half a second after the last change there), with
+    /// nothing to draw, nothing moving, the menu closed and frosted, and
+    /// no system screen or window covering the screen, nor the screen
+    /// off; nothing is drawn.
+    fn prepare_menu(&mut self) {
+        if self.menu_prep_at.is_none_or(|at| taaj::ticks() < at) {
+            return;
+        }
+        // Drawn at the next tick: looked at again after.
+        if !self.damage.is_empty() || !self.animations.is_empty() {
+            return;
+        }
+        // Not now, and maybe not for long (the lock, a window covering
+        // the screen, the screen off): not due again until the screen
+        // under the menu is drawn again, as it is when those end - a
+        // time kept due would wake the display at every tick.
+        self.menu_prep_at = None;
+        if self.trusted.active() || self.fullscreen.is_some() || self.blanker.blank() {
+            return;
+        }
+        // Open (its own pixels are in the back buffer there), or no rows
+        // yet (it cannot open): nothing to make.
+        if self.desktop.menu_open() || self.desktop.menu_rows() == 0 {
+            return;
+        }
+        // Solid now (a window the GPU draws, transparency off): no glass.
+        if !self.menu_frosted() {
+            self.menu_glass = gui::blur::Glass::default();
+            self.blur_pool = gui::blur::Pool::default();
+            return;
+        }
+        self.menu_looks(false);
+    }
+
+    /// The menu's glass made of what an animation's frame laid it over
+    /// stale (`gui::blur::Glass::settle`), after that frame: the menu
+    /// drawn again with it, if it is still open there.
+    fn settle_menu_glass(&mut self) {
+        // Made or not (no memory), the menu drawn again: not deferred then,
+        // its glass is made there, or it is frosted or filled as without.
+        if let Some(place) = self.menu_glass.settle(&self.format, &mut self.blur_pool) {
+            // What the fade kept was drawn with the stale glass.
+            self.fade_kept[0].key = None;
+            if self.desktop.menu_open() && self.desktop.menu_area() == place {
+                self.damage.add(place);
+            }
+        }
+    }
+
+    /// What the menu's first frame would otherwise make (look-2), made
+    /// now: the rows' icons, and - if the menu is frosted - its glass,
+    /// of the back buffer where the menu opens, if the kept one is not
+    /// of what is there; on the `press` that opens it the fades' buffers
+    /// too. Made ahead (`prepare_menu`, not the press), the blur's
+    /// buffers are given back after: only the glass is kept while the
+    /// menu is closed.
+    fn menu_looks(&mut self, press: bool) {
+        let menu = self.desktop.menu_area();
+        let started = taaj::monotonic_ns();
+        // The menu's fade's buffers - none with animations off (reduce
+        // motion, high contrast). (A notification's are asked in its
+        // fade's first frame, as look-1 did: a few KiB.)
+        let count = menu.width as usize * menu.height as usize;
+        if press && self.animating() {
+            let kept = &mut self.fade_kept[0];
+            if !(FadeKept::room(&mut kept.under, count) && FadeKept::room(&mut kept.drawn, count)) {
+                *kept = FadeKept::default();
+            }
+        }
+        // Its rows' icons drawn (`look::Icons` keeps them): the first
+        // opening after a start drew two dozen, ~1.7 ms in its frame.
+        let rows = self.desktop.menu_rows().min(self.menu.len());
+        for entry in &self.menu[..rows] {
+            self.icons.get(entry_icon(entry), look::MENU_ICON);
+        }
+        if !self.menu_frosted() {
+            return;
+        }
+        // What a deferred frame keeps of what lies under the menu: asked
+        // now, not in that frame.
+        if press && self.animating() {
+            self.menu_glass.reserve_pending(count);
+        }
+        let Server { back, menu_glass, blur_pool, accented, glass, format, .. } = self;
+        let back = back.image();
+        if menu_glass.fits(&back, menu, menu, accented.menu, glass.1) {
+            return;
+        }
+        let made = menu_glass.make(&back, menu, menu, accented.menu, glass.1, format, blur_pool);
+        if !press {
+            self.blur_pool = gui::blur::Pool::default();
+        }
+        if !self.menu_prepared {
+            self.menu_prepared = true;
+            println!("[display] the start menu's glass made ahead: {}x{} in {} us{}", menu.width, menu.height, taaj::monotonic_ns().saturating_sub(started) / 1000, if made { "" } else { " - no memory for it" });
+        }
+    }
+
     /// Whether the start menu is frosted (look-1): transparency on, not
     /// high contrast, a format of bytes - and no window composed by the
     /// GPU, whose pixels the back buffer has a hole for (the menu is
@@ -4725,8 +4916,8 @@ impl Server {
     ///
     /// Solid too while the desk's pixels are let go (memory runs low,
     /// `Backdrop::let_desk_go`): a frosted menu takes ~3 MiB of buffers
-    /// (`blur_pool`), given back then and not taken again until the
-    /// desk is made again.
+    /// (`blur_pool`, `menu_glass`), given back then and not taken again
+    /// until the desk is made again.
     fn menu_frosted(&self) -> bool {
         !self.solid() && self.format.bytes() && self.backdrop.desk.is_some() && !self.clients.iter().flatten().any(|client| matches!(client.gpu, OnGpu::Yes { .. } | OnGpu::Memory { .. }))
     }
@@ -5288,6 +5479,14 @@ impl Server {
         // the first frame was drawn before this, solid) - the rest of the
         // band would otherwise stay as it was until something damaged it.
         let glass = (!self.solid() && self.format.bytes()).then_some(self.glass.0);
+        // The menu's glass and the blur's buffers not kept while nothing
+        // is frosted (look-2); made ahead again when it is.
+        if glass.is_none() {
+            self.menu_glass = gui::blur::Glass::default();
+            self.blur_pool = gui::blur::Pool::default();
+        } else {
+            self.menu_prep_at = Some(taaj::ticks() + MENU_PREP_TICKS);
+        }
         if self.backdrop.glass != glass {
             self.backdrop.glass = glass;
             let band = Rect::new(0, 0, self.desktop.screen().width, self.backdrop.band_end);
@@ -8245,16 +8444,11 @@ impl Server {
             Decision::TaskList { open } => self.show_task_list(open),
             Decision::Menu { open } => {
                 println!("[display] menu {}", if open { "opened" } else { "closed" });
-                // Fading in (look-1); closed, at once.
-                if open && self.animating() {
-                    let area = self.desktop.menu_area();
-                    self.animations.start_fade(Faded::Menu, area, taaj::monotonic_ns());
-                } else {
-                    self.animations.stop_fade(Faded::Menu);
-                }
-                // Its blur's buffers let go when it closes (look-1).
+                // Its looks kept for the next opening (look-2): the glass
+                // checked again, and made again if what is under it
+                // changed, once the display is idle.
                 if !open {
-                    self.blur_pool = gui::blur::Pool::default();
+                    self.menu_prep_at = Some(taaj::ticks() + MENU_PREP_TICKS);
                 }
                 // Over the windows: their popups end (k233-popup-1).
                 if open {
@@ -8290,8 +8484,23 @@ impl Server {
                         }
                     }
                     self.say(&said);
+                    // Its looks made now, on the press (look-2): its glass,
+                    // if it was not made ahead or what is under it changed
+                    // since, its rows' icons as read above, the fade's
+                    // buffers - its first frame then only lays them.
+                    if self.desktop.menu_rows() > 0 {
+                        self.menu_looks(true);
+                    }
                 } else {
                     self.hush();
+                }
+                // Fading in (look-1) from now, its glass ready; closed, at
+                // once.
+                if open && self.animating() && self.desktop.menu_rows() > 0 {
+                    let area = self.desktop.menu_area();
+                    self.animations.start_fade(Faded::Menu, area, taaj::monotonic_ns());
+                } else {
+                    self.animations.stop_fade(Faded::Menu);
                 }
                 self.desktop.set_menu(open)
             }
@@ -8352,6 +8561,110 @@ impl Server {
             }
         };
         self.apply(response);
+    }
+
+    /// The frosted menu's damage made whole (look-1): see the main
+    /// loop, where it is done before each frame.
+    fn menu_whole(&mut self) {
+        if self.desktop.menu_open() && self.menu_frosted() {
+            let menu = self.desktop.menu_area();
+            for _ in 0..16 {
+                let partial = self.damage.rects().iter().copied().find(|rect| !rect.clip(&menu).is_empty() && rect.clip(&menu) != menu);
+                let Some(rect) = partial else { break };
+                self.damage.add(rect.union(&menu));
+            }
+        }
+    }
+
+    /// One frame of the animations running, as the main loop draws it
+    /// on the CPU (look-2, for `animation_bench`): advanced to now, the
+    /// damage composed and sent to the screen - without the GPU's plan,
+    /// its blits and uploads, which the bench's vga boots have none of.
+    /// How long it took.
+    fn animation_frame(&mut self) -> (u64, Spent) {
+        let now = taaj::monotonic_ns();
+        self.animated_at = now;
+        self.spent = Spent { on: true, ..Spent::default() };
+        let Server { animations, desktop, damage, .. } = self;
+        animations.advance(now, |id| desktop.window(id).filter(|window| !window.hidden()).map(|window| window.content), &mut |rect| damage.add(rect));
+        self.fades_ended();
+        self.menu_whole();
+        self.flush();
+        self.screen.flush();
+        let took = taaj::monotonic_ns().saturating_sub(now);
+        self.settle_menu_glass();
+        (took, core::mem::take(&mut self.spent))
+    }
+
+    /// The start menu's fade timed (look-2): OPENINGS openings, each
+    /// frame drawn as the main loop draws it, a tick apart; the first
+    /// frame of each - the menu's whole drawing, its blur with it - and
+    /// the rest apart. Every other opening after what lies under the
+    /// menu changed: the terminal put under it, moved by a pixel.
+    fn animation_bench(&mut self, pings: Option<Handle>) {
+        if !self.animating() {
+            println!("[display] compose-bench: animations are off: no animation timed");
+            return;
+        }
+        const OPENINGS: usize = 40;
+        let frosted = self.menu_frosted();
+        let menu = self.desktop.menu_area();
+        let terminal = self.terminal.and_then(|id| self.desktop.window(id).map(|window| (id, window.frame())));
+        let (mut same, mut changed, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+        // The opening frames' parts: to the screen, the menu, its blur.
+        let mut parts = [Vec::new(), Vec::new(), Vec::new()];
+        // The press itself, before the fade's first frame (look-2: the
+        // menu's looks made there, its glass if what is under changed).
+        let mut pressed = Vec::new();
+        for n in 0..OPENINGS {
+            if n % 2 == 1 {
+                if let Some((id, _)) = terminal {
+                    let response = self.desktop.place(id, menu.x + 100 + (n / 2 % 2) as i32, menu.y + 60);
+                    self.apply(response);
+                }
+            }
+            self.flush();
+            self.screen.flush();
+            let press = taaj::monotonic_ns();
+            self.decided(Decision::Menu { open: true });
+            pressed.push(taaj::monotonic_ns().saturating_sub(press));
+            let mut first = true;
+            while !self.animations.is_empty() {
+                let (took, spent) = self.animation_frame();
+                if first {
+                    for (part, ns) in parts.iter_mut().zip([spent.present, spent.menu, spent.frost]) {
+                        part.push(ns);
+                    }
+                }
+                // Without a terminal nothing was moved under it: counted as same.
+                match (first, n % 2 == 1 && terminal.is_some()) {
+                    (true, false) => same.push(took),
+                    (true, true) => changed.push(took),
+                    (false, _) => rest.push(took),
+                }
+                first = false;
+                if let Some(channel) = pings {
+                    taaj::answer_pings(channel);
+                }
+                taaj::sleep_until_ns(self.animated_at + animation::FRAME);
+            }
+            self.decided(Decision::Menu { open: false });
+            self.flush();
+            self.screen.flush();
+        }
+        if let Some((id, frame)) = terminal {
+            let response = self.desktop.place(id, frame.x, frame.y);
+            self.apply(response);
+            self.flush();
+        }
+        let look = if frosted { "frosted" } else { "solid" };
+        println!("[display] compose-bench: the {look} menu's opening frame ({}x{}), nothing under it changed: {}", menu.width, menu.height, summary(&mut same));
+        println!("[display] compose-bench: the {look} menu's opening frame, what is under it changed: {}", summary(&mut changed));
+        println!("[display] compose-bench: the {look} menu's later frames: {}", summary(&mut rest));
+        println!("[display] compose-bench: the {look} menu's press, before its first frame: {}", summary(&mut pressed));
+        for (part, name) in parts.iter_mut().zip(["the back buffer to the screen", "the menu drawn", "its blur"]) {
+            println!("[display] compose-bench: the menu's opening frames, {name}: {}", summary(part));
+        }
     }
 
     /// Everything damaged, to the screen.
@@ -8663,6 +8976,7 @@ impl Server {
             self.desktop.set_opacity(id, opacity);
         }
         self.compose_bench_gpu(pings, part);
+        self.animation_bench(pings);
         self.compose(screen);
         if drawn {
             self.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
@@ -8812,7 +9126,7 @@ impl Server {
             // amber on navy (`plain`): `draw_notice_box` fills with the
             // title's ink, which an accent may make white - a white box.
             let (solid, frost_menu) = (self.solid(), self.menu_frosted());
-            let Server { back, backdrop, accented: theme, theme: plain, shadow_tiles, desktop, clients, notices, glyphs, format, clock_minute, contrast, glass, blur_pool, shape, search, animations, fade_kept, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
+            let Server { back, backdrop, accented: theme, theme: plain, spent, shadow_tiles, desktop, clients, notices, glyphs, format, clock_minute, contrast, glass, blur_pool, menu_glass, shape, search, animations, fade_kept, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -8846,7 +9160,41 @@ impl Server {
                     }
                 }
                 _ => {
-                    backdrop.draw(&mut region, area);
+                    // What an opaque window's content covers here (look-2),
+                    // the largest such: nothing below it is drawn there -
+                    // the desk's pixels round it only, and no window below
+                    // that it hides whole, shadow and all. A maximised
+                    // window's frame, or a snap's, composed its whole area
+                    // from the wallpaper up (2.5-3.3 ms at 1024x768 in
+                    // gui64-test, the budget 2). As the shortcut above:
+                    // its pixels as they are now must cover it, it must
+                    // be solid and not fading; and not with the GPU's
+                    // pieces in the plan (their holes are its own).
+                    let cover = if plan.content.is_empty() && plan.shadow.is_empty() {
+                        desktop
+                            .stack()
+                            .enumerate()
+                            .filter(|(_, window)| !window.hidden() && (window.opacity == 255 || solid) && animations.frame(window.id, now).is_none_or(|frame| frame.fade.is_none()))
+                            .filter(|(_, window)| content_of(window.id).is_some_and(|image| image.bounds().offset(window.content.x, window.content.y).clip(&window.content) == window.content))
+                            .map(|(n, window)| (n, window.content.clip(&area)))
+                            .filter(|(_, rect)| !rect.is_empty())
+                            .max_by_key(|(_, rect)| u64::from(rect.width) * u64::from(rect.height))
+                    } else {
+                        None
+                    };
+                    match cover {
+                        Some((_, inside)) => {
+                            let mut round = Vec::new();
+                            gui::compose::subtract(area, inside, &mut round);
+                            for part in round {
+                                let (mut sub, _) = region.region(part.offset(-area.x, -area.y));
+                                backdrop.draw(&mut sub, part);
+                            }
+                        }
+                        None => backdrop.draw(&mut region, area),
+                    }
+                    // All of `rect` that is in the area is under the cover.
+                    let covered = |rect: Rect| cover.is_some_and(|(_, inside)| rect.clip(&area).clip(&inside) == rect.clip(&area));
                     // The start button (ui-polish-1; K119's menu button):
                     // TheTaaJ's mark and name, at the panel's left end.
                     let start = desktop.menu_button();
@@ -8879,13 +9227,14 @@ impl Server {
                     // the windows.
                     let cells = look::desk_cells(desktop.desk_area(), desk_items.len());
                     for (n, (cell, &entry)) in cells.iter().zip(desk_items.iter()).enumerate() {
-                        let Some(entry) = menu.get(entry).filter(|_| !cell.clip(&area).is_empty()) else { continue };
+                        let Some(entry) = menu.get(entry).filter(|_| !cell.clip(&area).is_empty() && !covered(*cell)) else { continue };
                         let icon = icons.get(entry_icon(entry), look::DESK_ICON);
                         look::draw_desk_icon(&mut region, format, *cell, &entry.name, icon, desk.chosen() == Some(n), theme, chrome, -area.x, -area.y);
                     }
-                    for window in desktop.stack() {
-                        // Put away (K40): not drawn.
-                        if window.hidden() || window.outer().clip(&area).is_empty() {
+                    for (n, window) in desktop.stack().enumerate() {
+                        // Put away (K40): not drawn. Nor one hidden whole
+                        // under the cover (look-2).
+                        if window.hidden() || window.outer().clip(&area).is_empty() || (cover.is_some_and(|(top, _)| n < top) && covered(window.outer())) {
                             continue;
                         }
                         // Its shadow first, over the windows below (K231);
@@ -9038,15 +9387,25 @@ impl Server {
                             let shown = (desktop.menu_area(), search.selected(search.results(menu).len()), *menu_hover, menu.len(), theme.menu, theme.menu_lit);
                             fade_key(&[search.query(), format!("{shown:?}").as_bytes()])
                         };
+                        let started = spent.on.then(taaj::monotonic_ns);
                         fading(&mut region, desktop.menu_area().offset(-area.x, -area.y), share, format, &mut fade_kept[0], key, (area.x, area.y), |region| {
                             let whole = desktop.menu_area().offset(-area.x, -area.y);
+                            let frosting = spent.on.then(taaj::monotonic_ns);
                             // Frosted glass (look-1): what lies under it
                             // blurred, the menu's colour over it at the
                             // least opacity that keeps its text AA; the
                             // whole menu is in the area (the damage is
                             // grown to it), so the blur is of all of it.
-                            if !(frost_menu && gui::blur::frost(region, whole, theme.menu, glass.1, format, blur_pool)) {
+                            // The glass kept, if what is under it is what it
+                            // was made of (look-2: made ahead while idle). In
+                            // an animation's frame a stale one is laid, and
+                            // made again after it (`settle_menu_glass`).
+                            let defer = !animations.is_empty();
+                            if !(frost_menu && menu_glass.frost(region, whole, desktop.menu_area(), theme.menu, glass.1, format, blur_pool, defer) != gui::blur::Frosted::Not) {
                                 region.fill(whole, theme.menu);
+                            }
+                            if let Some(frosting) = frosting {
+                                spent.frost += taaj::monotonic_ns().saturating_sub(frosting);
                             }
                             look::outline(region, whole, 1, theme.menu_line);
                             let found = search.results(menu);
@@ -9080,6 +9439,9 @@ impl Server {
                                 chrome.draw(region, format, field.x + 8, y, &shown, ink);
                             }
                         });
+                        if let Some(started) = started {
+                            spent.menu += taaj::monotonic_ns().saturating_sub(started);
+                        }
                     }
                     // The list behind "+N" (many-windows-2), over the
                     // windows: each row as a task bar button, the chosen
@@ -9156,11 +9518,15 @@ impl Server {
             return;
         }
         // To the screen: as it is, or each pixel a square (K124).
+        let started = self.spent.on.then(taaj::monotonic_ns);
         let back = self.back.image();
         self.screen.present(&back, area);
         // Then the windows drawn at their monitor's scale, sharp
         // (desktop-k232-1).
         self.present_sharp(area);
+        if let Some(started) = started {
+            self.spent.present += taaj::monotonic_ns().saturating_sub(started);
+        }
     }
 }
 
@@ -9184,6 +9550,50 @@ fn summary(took: &mut [u64]) -> String {
 // darkness (`gui::shadow::Tiles`, look-1). Within `desktop::with_shadow`
 // (the desktop damages that much on every change to the frame).
 
+/// Where an animation's frame went (look-2), for the log's longest:
+/// the display's own CPU time in it (the rest of its wall time other
+/// programs ran, on one CPU), the rectangles composed and their pixels
+/// and time, and the time the screen's driver took (`Screen::flush`).
+#[derive(Clone, Default)]
+struct FrameParts {
+    /// What ran in it (`Animations::what`).
+    what: String,
+    cpu: u64,
+    compose: u64,
+    pixels: u64,
+    rects: u32,
+    flush: u64,
+    spent: Spent,
+}
+
+/// Parts of a frame's composition, timed while an animation runs
+/// (look-2): copying the back buffer to the screen, the start menu's
+/// drawing, and the blur in it.
+#[derive(Clone, Copy, Default)]
+struct Spent {
+    on: bool,
+    present: u64,
+    menu: u64,
+    frost: u64,
+}
+
+impl FrameParts {
+    fn said(&self) -> String {
+        format!(
+            "({}) used {} us of the display's CPU; composed {} rectangles, {} pixels, in {} us (to the screen {} us, the menu {} us, its blur {} us); the screen's flush {} us",
+            self.what,
+            self.cpu / 1000,
+            self.rects,
+            self.pixels,
+            self.compose / 1000,
+            self.spent.present / 1000,
+            self.spent.menu / 1000,
+            self.spent.frost / 1000,
+            self.flush / 1000
+        )
+    }
+}
+
 /// What `fading` keeps while a fade runs (look-1): the pixels under
 /// the part fading in, and what was drawn there with the key it was
 /// drawn for. Kept from frame to frame - asked afresh each frame, a
@@ -9200,6 +9610,10 @@ struct FadeKept {
 }
 
 impl FadeKept {
+    fn bytes(&self) -> usize {
+        (self.under.capacity() + self.drawn.capacity()) * 4
+    }
+
     /// `count` pixels in `pixels`, asked only if it has fewer: false if
     /// the memory is not there.
     fn room(pixels: &mut Vec<u32>, count: usize) -> bool {
@@ -9236,8 +9650,8 @@ fn fade_key(pieces: &[&[u8]]) -> u64 {
 /// While the fade runs what `draw` drew is kept with `key` (what it
 /// shows) and the part's place on the screen (`at`, the region's own
 /// place): the next frames copy it instead of drawing it all again,
-/// unless the key or the place changed. `draw` must draw inside `part`
-/// only.
+/// unless the key, the place or what lies under the part changed.
+/// `draw` must draw inside `part` only.
 #[allow(clippy::too_many_arguments)]
 fn fading(region: &mut Surface, part: Rect, share: Option<u8>, format: &Format, kept: &mut FadeKept, key: impl FnOnce() -> u64, at: (i32, i32), draw: impl FnOnce(&mut Surface)) {
     let part = part.clip(&region.bounds());
@@ -9247,11 +9661,19 @@ fn fading(region: &mut Surface, part: Rect, share: Option<u8>, format: &Format, 
         kept.key = None;
         return draw(region);
     }
-    if let Some(mut keep) = Surface::new(&mut kept.under[..count], part.width, part.height, part.width as usize) {
-        keep.copy(&region.image(), part, 0, 0);
-    }
     let wanted = (key(), part.offset(at.0, at.1));
-    match Image::new(&kept.drawn[..count], part.width, part.height, part.width as usize).filter(|_| kept.key == Some(wanted)) {
+    // What was drawn is used again only over what it was drawn over
+    // (look-2): a window that drew under the menu while it fades in, or
+    // what its glass is made of, shows at once - the frosted menu is
+    // drawn again, its glass made again of what changed.
+    let stride = part.width as usize;
+    let same_under = kept.key == Some(wanted) && Image::new(&kept.under[..count], part.width, part.height, stride).is_some_and(|under| region.image().same(part, &under));
+    if !same_under {
+        if let Some(mut keep) = Surface::new(&mut kept.under[..count], part.width, part.height, stride) {
+            keep.copy(&region.image(), part, 0, 0);
+        }
+    }
+    match Image::new(&kept.drawn[..count], part.width, part.height, stride).filter(|_| same_under) {
         Some(drawn) => region.copy(&drawn, drawn.bounds(), part.x, part.y),
         None => {
             draw(region);
@@ -10033,6 +10455,9 @@ fn main() -> i64 {
         placed_from: None,
         fade_kept: Default::default(),
         blur_pool: gui::blur::Pool::default(),
+        menu_glass: gui::blur::Glass::default(),
+        menu_prep_at: None,
+        menu_prepared: false,
         desktop: Desktop::new(width, height),
         clients: [const { None }; WINDOWS_MAX],
         terminal: None,
@@ -10048,6 +10473,8 @@ fn main() -> i64 {
         physical_told: [gui::screen::Physical::Unknown; gui::screen::MONITORS_MAX],
         animations: Animations::default(),
         animated_at: 0,
+        frame_parts: FrameParts::default(),
+        spent: Spent::default(),
         drawn_tick: u64::MAX,
         frames: 0,
         held: 0,
@@ -10407,7 +10834,7 @@ fn main() -> i64 {
             }
         }
         // Last: what is ready before it is taken first.
-        if let Some(pressure) = server.backdrop.pressure_wait() {
+        if let Some(pressure) = server.pressure_wait() {
             wait_on(pressure, From::Pressure);
         }
         let waited = &waited[..count];
@@ -10451,6 +10878,10 @@ fn main() -> i64 {
         let due = server.desk_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         // And the kept wallpaper asked for, a moment after it changed.
         let due = server.wallpaper_due.map_or(due, |at| due.min(at));
+        // And the start menu's glass made ahead (look-2).
+        // Not in the past: `prepare_menu` waits while something is drawn
+        // or moves, and a due time gone by would wake the loop at once.
+        let due = server.menu_prep_at.map_or(due, |at| due.min(at.max(taaj::ticks() + 1)));
         let due = server.installed_rebuilds.due().map_or(due, |at| due.min(at));
         // And /system's entries asked for again, until read once.
         let due = if server.menu_read { due } else { due.min(server.menu_rest_until.max(taaj::ticks() + 1)) };
@@ -10711,8 +11142,8 @@ fn main() -> i64 {
                 // they are not kept: this batch ends here.
                 From::Pressure => {
                     server.backdrop.let_desk_go();
-                    // And the menu's blur's buffers (look-1).
-                    server.blur_pool = gui::blur::Pool::default();
+                    // And the menu's looks (look-1, look-2).
+                    server.let_looks_go();
                     break;
                 }
                 // The file chooser, about one choice (K279).
@@ -10774,6 +11205,9 @@ fn main() -> i64 {
         // The popups' root looked at first (k233-popup-1): whatever this
         // batch did to it ends them.
         server.check_popups();
+        // What runs (look-2, for the log), before this frame drops the
+        // ones it ends.
+        let running = (!server.animations.is_empty()).then(|| server.animations.what());
         let animated = (!server.animations.is_empty()).then(|| {
             let now = taaj::monotonic_ns();
             server.animated_at = now;
@@ -10781,10 +11215,14 @@ fn main() -> i64 {
             animations.advance(now, |id| desktop.window(id).filter(|window| !window.hidden()).map(|window| window.content), &mut |rect| damage.add(rect));
             now
         });
-        // The pixels kept under a fade (look-1) let go once none runs.
-        if !server.animations.fading() && server.fade_kept.iter().any(|kept| kept.under.capacity() > 0 || kept.drawn.capacity() > 0) {
-            server.fade_kept = Default::default();
-        }
+        // The display's own CPU time when an animation's frame began
+        // (look-2): the frame's wall time less this is what others ran
+        // meanwhile, on one CPU.
+        let cpu_at = animated.map(|_| taaj::process_cpu_ns());
+        let mut parts = FrameParts::default();
+        server.spent = Spent { on: animated.is_some(), ..Spent::default() };
+        parts.what = running.unwrap_or_default();
+        server.fades_ended();
         // At most one composition a tick for what the windows drew
         // (display-frame-1). A terminal printing a long output sends
         // damage after every few lines, and on one CPU the display woke
@@ -10831,15 +11269,16 @@ fn main() -> i64 {
         // until no rectangle meets part of the menu only, each such is
         // grown to take it all in (bounded: each round grows one, and
         // there are four at most).
-        if server.desktop.menu_open() && server.menu_frosted() {
+        server.menu_whole();
+        let damage = if hold { Damage::default() } else { core::mem::take(&mut server.damage) };
+        // Where the closed menu would open drawn again (look-2): its
+        // glass looked at again, once the display is idle.
+        if !server.desktop.menu_open() {
             let menu = server.desktop.menu_area();
-            for _ in 0..16 {
-                let partial = server.damage.rects().iter().copied().find(|rect| !rect.clip(&menu).is_empty() && rect.clip(&menu) != menu);
-                let Some(rect) = partial else { break };
-                server.damage.add(rect.union(&menu));
+            if damage.rects().iter().any(|rect| !rect.clip(&menu).is_empty()) {
+                server.menu_prep_at = Some(taaj::ticks() + MENU_PREP_TICKS);
             }
         }
-        let damage = if hold { Damage::default() } else { core::mem::take(&mut server.damage) };
         let drawn = server.screen.arrow_drawn(&mouse.arrow);
         // Whether this batch drew the screen: the windows' frame requests
         // waiting are answered by it (window-frames-1).
@@ -10885,7 +11324,13 @@ fn main() -> i64 {
                     server.screen.gpu_show(area);
                     continue;
                 }
+                let started = animated.map(|_| taaj::monotonic_ns());
                 server.compose_with(*rect, &plan);
+                if let Some(started) = started {
+                    parts.compose += taaj::monotonic_ns().saturating_sub(started);
+                    parts.pixels += u64::from(area.width) * u64::from(area.height);
+                    parts.rects += 1;
+                }
                 composed.push(plan);
             }
             if server.zoom > 1 && !server.trusted.active() {
@@ -10913,7 +11358,11 @@ fn main() -> i64 {
         // A virtio GPU's screen (K123): what was drawn, shown - and the
         // serial the GPU's driver answers once it is on the screen, if
         // the GPU drew windows in it (k229-compose-1).
+        let flushed = animated.map(|_| taaj::monotonic_ns());
         let presented = server.screen.flush();
+        if let Some(flushed) = flushed {
+            parts.flush = taaj::monotonic_ns().saturating_sub(flushed);
+        }
         if drew && server.watch.on {
             server.watch.frame(taaj::monotonic_ns().saturating_sub(frame_started), frame_pixels);
         }
@@ -10924,15 +11373,21 @@ fn main() -> i64 {
         // What an animation's frame cost, from its time to the screen:
         // logged when the last ends (the measure the frames are kept to).
         if let Some(at) = animated {
-            server.animations.drawn(at, taaj::monotonic_ns().saturating_sub(at));
+            let took = taaj::monotonic_ns().saturating_sub(at);
+            parts.cpu = taaj::process_cpu_ns().saturating_sub(cpu_at.unwrap_or(0));
+            parts.spent = core::mem::take(&mut server.spent);
+            if server.animations.drawn(at, took) {
+                server.frame_parts = parts;
+            }
             if server.animations.is_empty() {
                 let a = &server.animations;
                 println!(
-                    "[display] animations ended: {} frames, {} skipped, longest {} us, mean {} us",
+                    "[display] animations ended: {} frames, {} skipped, longest {} us, mean {} us; the longest {}",
                     a.frames,
                     a.skipped,
                     a.longest / 1000,
-                    a.total / u64::from(a.frames.max(1)) / 1000
+                    a.total / u64::from(a.frames.max(1)) / 1000,
+                    core::mem::take(&mut server.frame_parts).said()
                 );
             }
         }
@@ -10943,6 +11398,11 @@ fn main() -> i64 {
             server.key_times.shown(core::mem::take(&mut server.terminal_drew));
             server.watch.shown();
         }
+        // The menu's glass made of what an animation's frame found under
+        // it, now the frame is on the screen (look-2); and made ahead, if
+        // due and nothing else is to do.
+        server.settle_menu_glass();
+        server.prepare_menu();
         if batch.bench {
             server.bench(&mut mouse, pings);
         }

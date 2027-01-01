@@ -1790,7 +1790,9 @@ fn the_theme_signal_comes_once_per_real_change() {
     settle(t.app);
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].0, Signal::Theme as i32);
-    assert_eq!(THEME_SEEN.lock().unwrap().len(), 3);
+    // And this window's handler nothing more: the four above (look-2:
+    // the count was left at 3 when look-1 added the accent's).
+    assert_eq!(THEME_SEEN.lock().unwrap().len(), 4);
 }
 
 /// taaj/ui.h's role and metric numbers are the toolkit's (k275-theme-1):
