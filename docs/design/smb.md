@@ -186,8 +186,8 @@ serves smb.admin smb.admin.out send
 | `make_directory` | CREATE with FILE_CREATE and FILE_DIRECTORY_FILE. |
 | `touch` | SET_INFO FileBasicInformation, LastWriteTime now. |
 | `time` | LastWriteTime as nanoseconds since 1970. |
-| `stamp` | max(LastWriteTime, ChangeTime), in 100 ns units. It grows whenever the server's clock does; a server whose clock goes back can make it not grow (said). |
-| `sync` | FLUSH of the open handles. |
+| `stamp` | max(LastWriteTime, ChangeTime), in 100 ns units: it changes whenever the server's times do (see Stamps below for this service's own changes). |
+| `sync` | FLUSH of the open handles, in one request's time across the shares. The serve loop calls it only to hold a commit, which smbfs never does (`holds_changes` is false): each WRITE is answered by the server before its request is, and a handle idle for 5 s is closed. |
 
 Also:
 - **Case:** `exact_names` is false (SMB folds case).
@@ -196,7 +196,7 @@ Also:
   - At most 16 handles, opened with share access READ|WRITE|DELETE.
   - Every handle at or under a path is closed before that path is removed or renamed.
   - A timer thread wakes the loop every 2 s, so a handle idle over 5 s is closed even when nothing more is asked (a Windows server holds others' deletes of an open file as delete-pending).
-- **Stamps:** max(LastWriteTime, ChangeTime, the time of this service's own last change to that path). The last keeps a stamp moving when a server holds LastWriteTime back while a handle is open, as Windows does.
+- **Stamps:** max(LastWriteTime, ChangeTime), or the time of this service's own last change to that path while smbfs still holds the file open and that time is later. The last keeps a stamp moving when a server holds LastWriteTime back while a handle is open, as Windows does. Once the handle is closed the server's times are the truth again: the stamp can then go back to them, which is still a change a cache sees.
 
 ### 3. `smb`: the command
 
@@ -394,6 +394,23 @@ Not built until mdns-1 is on origin (Not done). Listing a server's shares (srvsv
   - An unsigned "session deleted" takes the mount down with that reason.
   - The handle cache compares paths without ASCII case.
   - `sync` has one budget across shares.
-  - `touched` is recorded only after a rename succeeded.
   - The design's leftovers (the timer line, the refused-body paragraph, kept passwords) are fixed.
   - Not done: APPEND writes at the size last known to this service, so another client's appends in between can be overwritten (MS-SMB2's offset of all ones was not used); the skip of a test without smbd shows as SKIPPED in its output only.
+
+**Code review 4 (independent reviewer, the fixes above, 2027-01-01):** 0 blockers, 4 should-fix items, 7 nits.
+- **Should-fix:**
+  - A turn's input-stream reads set the budget, and the next request inherited what was left: the serve loop now calls `Extra::request` as each piece of work begins (a request on a channel, a turn of input streams, a ring's turn - its answers all go after it, so it shares one budget), and smbfs clears the budgets there.
+  - An exchange begun with a few ms of budget left timed out half-way and took the session down: none is begun with under 500 ms left (`EXCHANGE_MIN_MS`). One cut short by the budget still takes the session down, its reply owed (Not done: reading and dropping an owed reply).
+  - A CLOSE refused for time left the handle open on the server: kept in `unclosed` (at most 64; past that, said in the log) and closed at the next timer tick, never out of a client's request's time.
+  - The timer gave each share 8 s: now one request's time split across the shares it visits.
+- **Nits:** the unsigned "session deleted" and the sync PENDING have their own tests; the boot test's first listing is bounded to its own `ls` and checks `gone.txt`; the read-ahead and `touched` fold case too; `sync` is never called (said in the Store table); the `touched` after a rename is dropped (the handles on it are let go); the module comment says one budget per request. The kernel commit 138ab7b7's message claims a change (smbd's early end seen, SKIPPED) that was in e658499e: noted, not rewritten.
+
+**Code review 5 (independent reviewer, the fixes above, 2027-01-01):** 1 blocker, 2 should-fix items, 5 nits, all fixed: a test pattern that did not compile; each ring request given its own 8 s while the ring's answers all go after its turn (now one budget per turn); owed CLOSEs paid from clients' requests (now the timer's only); `between`'s doc moved back; the timer's split checked at compile time against `EXCHANGE_MIN_MS` (16 mounts at most); an overflow of `unclosed` logged; `unclosed` cleared when a mount goes down; a constant moved.
+
+**Code review 6 (independent reviewer, the fixes above, 2027-01-01):** 0 blockers, 3 should-fix items, 5 nits, all fixed:
+- A piece of work touching several mounts gave each its own 8 s: `Shares` now keeps one end (`piece_end`) for the piece, and each mount is limited to what is left of it.
+- The timer split 8 s evenly, as little as 500 ms a mount: now one 8 s end for the pass, the first mount moving on each tick; a mount reached with under 500 ms left is refused before any exchange and stays up. `sync` does the same.
+- A turn of streams shared one budget, so a stream on a slow server could spend the others' and have them closed (a read cut short, a write lost) by a refusal for time: each output and input stream's turn is now its own piece (`Extra::request` before each), and the request or ring requests after `empty_outputs` get their own.
+- Nits: the constant assertion (moot now), out-of-date comments, the sync PENDING test asserts the session down, and the budget's edge (exactly 500 ms left) is tested.
+
+**Code review 7 (independent reviewer, the fixes above, 2027-01-01):** 0 blockers, 2 should-fix items, both left as Not done (the journal's item 15), since they are the shared serve loop's stream rules and not smbfs's: each stream's turn has its own 8 s, so many streams on slow mounts can hold the loop past 10 s; and a stream that runs out of time mid-turn is closed (a read ends early, a write's gathered bytes are dropped). It found every earlier fix in place and no compile, borrow or lifetime error.

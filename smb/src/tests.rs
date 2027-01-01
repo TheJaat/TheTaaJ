@@ -291,6 +291,10 @@ enum Lie {
     Answer(usize, u32),
     /// The nth reply answered that many ms late (the clock moved on).
     Late(usize, u64),
+    /// The nth reply this status, neither signed nor sealed.
+    PlainAnswer(usize, u32),
+    /// The nth reply a STATUS_PENDING without the async flag.
+    SyncPending(usize),
 }
 
 struct Fake {
@@ -760,6 +764,27 @@ impl Link for Fake {
                     }
                     continue;
                 }
+                Lie::PlainAnswer(m, _) | Lie::SyncPending(m) if m == n => {
+                    let (code, sign) = match self.lie {
+                        Lie::PlainAnswer(_, code) => (code, false),
+                        _ => (status::PENDING, true),
+                    };
+                    let request = Header::decode(&{
+                        let mut r = message.clone();
+                        r[16] |= 1;
+                        r
+                    })
+                    .unwrap();
+                    let mut reply = Vec::new();
+                    Fake::reply_header(&request, code, 8).encode(&mut reply);
+                    reply.extend_from_slice(&Fake::error_body());
+                    let out = if sign { self.frame(reply, true, n) } else { Some(reply) };
+                    if let Some(out) = out {
+                        self.outbox.extend(wire::frame_prefix(out.len()));
+                        self.outbox.extend(out);
+                    }
+                    continue;
+                }
                 Lie::Late(m, ms) if m == n => self.now += ms,
                 _ => {}
             }
@@ -1127,6 +1152,26 @@ fn what_ends_a_session_and_what_does_not() {
     let _ = session.open("hello.txt", wire::access::READ_DATA, wire::FILE_OPEN, 0);
     assert!(matches!(session.echo(), Err(Error::TimedOut)));
     assert!(session.down().is_none() && !session.link().closed_by_client);
+    session.unlimit();
+    session.echo().unwrap();
+    // Said plain, as servers do once their keys are gone: down, with why.
+    let mut session = Session::connect(Fake::new("secret", Lie::PlainAnswer(4, status::USER_SESSION_DELETED)), &options("secret")).unwrap();
+    assert!(matches!(session.echo(), Err(Error::Down("the server ended the session"))));
+    assert_eq!(session.down(), Some("the server ended the session"));
+    // A PENDING that is not async: refused, never taken as final.
+    let mut session = Session::connect(Fake::new("secret", Lie::SyncPending(4)), &options("secret")).unwrap();
+    assert!(matches!(session.echo(), Err(Error::Malformed("a PENDING reply that is not async"))));
+    // (Its real reply still owed: the stream is out of step, so down.)
+    assert!(session.down().is_some() && session.link().closed_by_client);
+    // A budget all but spent: refused before the exchange, still up.
+    let mut session = Session::connect(Fake::new("secret", Lie::None), &options("secret")).unwrap();
+    session.limit(crate::client::EXCHANGE_MIN_MS - 1);
+    assert!(matches!(session.echo(), Err(Error::TimedOut)));
+    assert!(session.down().is_none());
+    // With exactly EXCHANGE_MIN_MS left (the fake clock moves 1 ms per
+    // reading, and `limit` reads it once), the exchange is begun.
+    session.limit(crate::client::EXCHANGE_MIN_MS + 1);
+    session.echo().unwrap();
     session.unlimit();
     session.echo().unwrap();
     // A silent server: down, and the link closed.

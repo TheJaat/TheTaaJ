@@ -2055,6 +2055,25 @@ pub trait Extra<S> {
     /// group of requests and every commit on its own (fs keeps the
     /// disk's key again when a commit moved its generation, k109key-2).
     fn between(&mut self, _store: &mut S) {}
+    /// Called as each piece of clients' work begins: each output or
+    /// input stream's turn, then a request on a channel, or a ring's
+    /// requests (up to TAKE_MAX, whose answers all go after the turn -
+    /// so one piece). smbfs gives each its own time with the server
+    /// (smb-1) - `between` alone would let a turn's stream reads spend
+    /// the next request's.
+    fn request(&mut self, _store: &mut S) {}
+}
+
+/// `Extra::request`, where there is an Extra.
+fn request_begins<S: Store>(service: &mut Service<S>) {
+    begin(&mut service.extra, service.store);
+}
+
+/// `Extra::request`, from the fields (the stream loops hold others).
+fn begin<'a, S: Store>(extra: &mut Option<&'a mut (dyn Extra<S> + 'a)>, store: &mut S) {
+    if let Some(extra) = extra.as_mut() {
+        extra.request(store);
+    }
 }
 
 impl Times {
@@ -2582,7 +2601,7 @@ pub fn serve_extra<'a, S: Store>(
             // is busy stopping services (the review).
             keep_all_young(&mut service);
             keeps_out_before_stop(&mut service);
-            empty_outputs(service.name, service.store, &mut service.nodes, &mut service.shared, &mut service.streams, &mut service.message);
+            empty_outputs(service.name, service.store, &mut service.extra, &mut service.nodes, &mut service.shared, &mut service.streams, &mut service.message);
             // Nothing held: no disk request at all, as an uncaught SIGTERM
             // made none (the review: woken from a suspend to RAM, init asks
             // the file service to stop before the disk's driver is started
@@ -2666,7 +2685,7 @@ pub fn serve_extra<'a, S: Store>(
             extra.between(service.store);
         }
         service.times.start();
-        send_inputs(service.store, &mut service.streams, &mut service.message);
+        send_inputs(service.store, &mut service.extra, &mut service.streams, &mut service.message);
         // An input stream that found no room, or has more to send: told
         // when there is room (K64's WRITABLE, through the port).
         for open in service.streams.iter().filter(|open| open.full) {
@@ -3072,7 +3091,8 @@ fn serve_ring<S: Store>(service: &mut Service<S>, id: u64) -> Served {
     }
     // Output streams emptied into their files first, as before any
     // request (`serve_request`).
-    empty_outputs(service.name, service.store, &mut service.nodes, &mut service.shared, &mut service.streams, &mut service.message);
+    empty_outputs(service.name, service.store, &mut service.extra, &mut service.nodes, &mut service.shared, &mut service.streams, &mut service.message);
+    request_begins(service);
     let mut took = 0;
     while took < TAKE_MAX {
         match service.rings[index].served.take(&mut service.message) {
@@ -3490,6 +3510,7 @@ fn send_ring_answers<S: Store>(service: &mut Service<S>, refused: Option<Status>
 /// goes once its group is on the disk. The channel is bound again if it
 /// stays.
 fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
+    request_begins(service);
     // (A stream's bytes, or a wake for nothing: OTHER in the times.)
     service.times.op = 0;
     // Changes are noted only while someone watches (J69), or copies are
@@ -3654,7 +3675,8 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // Before any request is served, every output stream is emptied into
     // its file: a program that waited for another to end, and then reads
     // what it wrote, finds all of it there.
-    empty_outputs(service.name, service.store, &mut service.nodes, &mut service.shared, &mut service.streams, &mut service.message);
+    empty_outputs(service.name, service.store, &mut service.extra, &mut service.nodes, &mut service.shared, &mut service.streams, &mut service.message);
+    request_begins(service);
     service.times.lap(OUTPUTS);
     let node = match from {
         0 => ROOT,
@@ -4809,7 +4831,7 @@ fn take_from(name: &str, store: &mut impl Store, nodes: &mut Nodes, shared: &mut
 }
 
 /// Everything already sent on the output streams, into their files.
-fn empty_outputs(name: &str, store: &mut impl Store, nodes: &mut Nodes, shared: &mut fileserver::shared::Shared, streams: &mut Vec<Open>, message: &mut [u8; MESSAGE_MAX]) {
+fn empty_outputs<'a, S: Store>(name: &str, store: &mut S, extra: &mut Option<&'a mut (dyn Extra<S> + 'a)>, nodes: &mut Nodes, shared: &mut fileserver::shared::Shared, streams: &mut Vec<Open>, message: &mut [u8; MESSAGE_MAX]) {
     let mut index = 0;
     while index < streams.len() {
         if !matches!(streams[index].stream, Stream::Out { .. }) {
@@ -4818,6 +4840,7 @@ fn empty_outputs(name: &str, store: &mut impl Store, nodes: &mut Nodes, shared: 
         }
         let mut open = true;
         let mut turns = 0;
+        begin(extra, store);
         // A turn takes up to STREAM_TURN messages; a few turns, so that
         // a writer that keeps the channel full cannot hold the requests
         // back for ever.
@@ -4834,11 +4857,12 @@ fn empty_outputs(name: &str, store: &mut impl Store, nodes: &mut Nodes, shared: 
 
 /// The input streams, sent on as far as their channels have room; one
 /// at its end is closed.
-fn send_inputs(store: &mut impl Store, streams: &mut Vec<Open>, message: &mut [u8; MESSAGE_MAX]) {
+fn send_inputs<'a, S: Store>(store: &mut S, extra: &mut Option<&'a mut (dyn Extra<S> + 'a)>, streams: &mut Vec<Open>, message: &mut [u8; MESSAGE_MAX]) {
     let mut index = 0;
     while index < streams.len() {
         let mut open = true;
         streams[index].full = false;
+        begin(extra, store);
         for _ in 0..STREAM_TURN {
             let Open { channel, stream, full, .. } = &mut streams[index];
             if !matches!(stream, Stream::In { .. }) {

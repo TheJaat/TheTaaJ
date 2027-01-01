@@ -67,6 +67,9 @@ What we give up: share listing over DCE/RPC, and Kerberos (libsmb2 has it only w
 10. **A sign-only session against a real server:** Samba always offers encryption.
 11. **`ls /mnt` does not show `smb`:** mnt's store does not know of the mount under it. `ls /mnt/smb` and everything under it work.
 12. **Programs started only to look** (`LOOKING`, `CHECKING`) are not given `smb`.
+13. **An exchange cut short by a request's 8 s** takes the mount down: its reply is still owed, and reading and dropping it at the next exchange is not built. None is begun with under 500 ms left.
+15. **Streams on a slow server** (code review 7): the serve loop gives each stream's turn its own 8 s, so many streams on slow mounts can hold the loop past a client's 10 s; and a stream whose turn runs out of time mid-way is closed, a read seen as its end, a write's gathered bytes dropped. Both are the shared loop's stream rules (`send_inputs`, `take_from`), made for local disks: the fix is a pass-wide deadline with deferred streams and errors told apart from the end, in `serve.rs`, or Not done 7's per-mount threads. `cp` and `cat`, which use requests, are not affected.
+14. **APPEND against other clients:** smbfs appends at the size it last knew, so another client's appends in between can be overwritten.
 
 ## Bugs
 
@@ -99,14 +102,19 @@ What we give up: share listing over DCE/RPC, and Kerberos (libsmb2 has it only w
    - Cause: `taaj::arguments()` gives the arguments without the program's name, and `smb` skipped the first one as if it were the name.
    - Fix: it matches the arguments whole, as `wifi` does.
    - Proof: the next boot (the Tests section).
-7. **Found by design review 2, before any boot** (all fixed; the design's "Reviews" section lists each):
+7. **boot64-test's list of names given to `ls` and `write` did not have `smb`.**
+   - Evidence: `FAIL: no output matching "\[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look efi=efi.look ..."`; the log said `... mnt=mnt.look smb=smb.look efi=efi.look ...`.
+   - Cause: the manifests of the programs that use files now use `smb` (or `smb from smb.look`), and `EXPECT_GIVE` lists the whole line.
+   - Fix: `smb=smb.look` and `smb` added to the two lines of `EXPECT_GIVE`.
+   - Proof: boot64-test's next run (the Tests section).
+8. **Found by design review 2, before any boot** (all fixed; the design's "Reviews" section lists each):
    - `/mnt/smb` was missing from `MOUNTS`, and `smb` had no manifest: nothing would have worked.
    - One file request could chain many 8 s exchanges and hold the serve loop for minutes.
    - A junction on a share took the mount down.
    - A short write was reported whole.
    - A mount that went down kept its connection.
    - The boot test's wrong-password text could never match.
-8. **Found by code review 3** (all but two fixed; the design's "Reviews" lists each): the boot test looked for the proxies' words in the wrong log; the serve loop could hold a change's answer behind 32 other requests; each Store call, not each request, had 8 s; a spent budget took a working mount down; a stamp kept from this machine's clock could hide other clients' changes.
+9. **Found by code reviews 3 to 7** (all but five fixed; the design's "Reviews" lists each): the boot test looked for the proxies' words in the wrong log; the serve loop could hold a change's answer behind 32 other requests; each Store call, not each request, had 8 s; a spent budget took a working mount down; a stamp kept from this machine's clock could hide other clients' changes; a turn's stream reads could spend the next request's time; an exchange begun with ms left, or a CLOSE refused for time, could take a mount down or leak a handle on the server; the timer gave each share 8 s.
 
 ## Tests
 
@@ -122,7 +130,7 @@ All on MaK-WSL, 2027-01-01, under KVM.
     - replies changed after and before signing;
     - silence, a closed connection, a plain reply in an encrypted session, another MessageId, endless PENDING, a compound;
     - no credits, a guest, no cipher, a bad mechListMIC, an unsigned last SESSION_SETUP;
-    - symbolic links and DFS, the session ended, a request's budget spent, names left out.
+    - symbolic links and DFS, the session ended (signed, and plain), a PENDING that is not async, a request's budget spent and its edge (500 ms left), names left out.
   - 200,000 rounds of decoder fuzzing, and 3,000 sessions with a reply changed at random before signing.
 - **`crypto`** (`cargo test --features legacy --lib legacy`): RFC 1321's MD5 suite and RFC 2202's HMAC-MD5 cases pass.
 - **Interop, the crate against Samba** (`tools/smb-host-test.sh`): passes against smbd 4.23.6 (Ubuntu's 4.23.6+dfsg-1ubuntu2.8).
@@ -142,8 +150,8 @@ All on MaK-WSL, 2027-01-01, under KVM.
   - `smb unmount box` unmounts it, and `ls /mnt/smb` shows the rest.
   - The last line ran: nothing hung.
 - **`servicefile`'s tests** (manifests and service files): pass. **`make idl-check`:** passes.
-- **The other boots:** NETESCAPE_BOOT64.
-- **Journal, marker and lanes checks:** CHECKS.
+- **The other boots,** on the final code: `netescape64-test` passed; `boot64-test` passed once its list of given names had `smb` (Bug 7). `smb64-test` passed again on the final code.
+- **Journal, marker and lanes checks:** `tools/journal-check.py`, `tools/marker-check.py` and `tools/lanes-check.py` pass.
 
 ## The goals
 

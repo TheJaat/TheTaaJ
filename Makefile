@@ -924,7 +924,8 @@ EXPECT_PTY   = ^ptytest: [0-9]+ checks, all passed
 # given with files and with readonly - /system's packages too, for a
 # compiler there (libc-dev-1, users-system-1) - and "swap" with them
 # (swap-default-1: its heap in swap), the whole list, to the end.
-EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look efi=efi.look dev proc packages swap\s*$$;\[registry\] shell gave write: files tmp mnt dev proc swap\s*$$;\[registry\] shell gave given: files tmp dev proc packages swap\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc packages swap\s*$$;^given: it may ask for: files tmp dev proc packages swap\s*$$
+# smb and smb.look too, for the programs that use files (smb-1).
+EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look smb=smb.look efi=efi.look dev proc packages swap\s*$$;\[registry\] shell gave write: files tmp mnt smb dev proc swap\s*$$;\[registry\] shell gave given: files tmp dev proc packages swap\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc packages swap\s*$$;^given: it may ask for: files tmp dev proc packages swap\s*$$
 # The keyboard as a program's standard input: lines typed to wc and to
 # cat (into a file) and ended with Ctrl+D; and a program stopped with
 # Ctrl+C while it waits for a line - what was typed to it is nobody's,

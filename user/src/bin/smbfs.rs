@@ -21,9 +21,10 @@
 //! A mount runs on a thread of its own (the connection, NEGOTIATE, two
 //! SESSION_SETUPs, TREE_CONNECT: up to about 40 s), the loop serving
 //! files meanwhile; its end comes back on a channel of the loop's own
-//! (`Admin`'s last). File requests run on the loop, each exchange with
-//! the server bounded by 8 s (`smb::client::EXCHANGE_MS`) - under the
-//! 10 s a client waits - and a mount whose server answered three times in
+//! (`Admin`'s last). File requests run on the loop, each with one budget
+//! of 8 s with the server for all its exchanges (`REQUEST_MS`, set at its
+//! first Store call, cleared by `Extra::request`) - under the 10 s a
+//! client waits - and a mount whose server answered three times in
 //! a row only after 4 s is taken down ("too slow"). A mount that is down
 //! answers every request at once with DiskError (EIO) until it is
 //! unmounted.
@@ -78,6 +79,8 @@ const REQUEST_MS: u64 = 8000;
 const TIMER_TICKS: u64 = 200;
 /// The paths whose stamp this service moved on itself, per mount.
 const TOUCHED_MAX: usize = 64;
+/// Handles whose CLOSE waits for the timer (`Share::unclosed`).
+const UNCLOSED_MAX: usize = 64;
 /// FILETIME's 1970.
 const EPOCH_1970: u64 = 116_444_736_000_000_000;
 
@@ -182,6 +185,10 @@ struct Share {
     /// open (Windows does), and smbfs keeps handles open - a client that
     /// caches by stamp would read stale bytes.
     touched: Vec<(String, u64)>,
+    /// Handles whose CLOSE was refused because the request's time ran
+    /// out before it began (the session up): closed at the timer's next
+    /// tick (`close_owed`), not left open on the server - some hold DELETE.
+    unclosed: Vec<FileId>,
 }
 
 fn status_of(error: &smb::Error) -> Status {
@@ -231,10 +238,25 @@ fn under(path: &str, top: &str) -> bool {
 }
 
 impl Share {
+    /// A handle closed, or kept to close later if this request's time
+    /// ran out first (`unclosed`). Any other failure: the session is down
+    /// (its handles gone with it) or the server said no (nothing to do).
+    fn close(&mut self, id: FileId) {
+        if let Err(smb::Error::TimedOut) = self.session.close(&id) {
+            if self.session.down().is_none() {
+                if self.unclosed.len() < UNCLOSED_MAX {
+                    self.unclosed.push(id);
+                } else {
+                    println!("[smbfs] {}: over {UNCLOSED_MAX} handles wait to be closed; one is left open on the server until `smb unmount {}`", self.name, self.name);
+                }
+            }
+        }
+    }
+
     /// This service changed `path`: its stamp from now on at least now.
     fn touched(&mut self, path: &str) {
         let now = TcpLink::filetime_now();
-        if let Some(entry) = self.touched.iter_mut().find(|(p, _)| p == path) {
+        if let Some(entry) = self.touched.iter_mut().find(|(p, _)| same(p, path)) {
             entry.1 = entry.1.max(now);
             return;
         }
@@ -278,7 +300,7 @@ impl Share {
         while n < self.held.len() {
             if now.saturating_sub(self.held[n].used) > HANDLE_IDLE_TICKS {
                 let held = self.held.swap_remove(n);
-                let _ = self.session.close(&held.id);
+                self.close(held.id);
             } else {
                 n += 1;
             }
@@ -291,6 +313,19 @@ impl Share {
         }
     }
 
+    /// What requests before could not close (`unclosed`): at the timer's
+    /// ticks only, so a client's request never pays for them.
+    fn close_owed(&mut self) {
+        while let Some(id) = self.unclosed.pop() {
+            if let Err(smb::Error::TimedOut) = self.session.close(&id) {
+                if self.session.down().is_none() {
+                    self.unclosed.push(id);
+                }
+                break;
+            }
+        }
+    }
+
     /// Every handle at or under `path` closed, and what is cached of it
     /// forgotten: before it is removed, renamed or cut.
     fn let_go(&mut self, path: &str) {
@@ -298,7 +333,7 @@ impl Share {
         while n < self.held.len() {
             if under(&self.held[n].path, path) {
                 let held = self.held.swap_remove(n);
-                let _ = self.session.close(&held.id);
+                self.close(held.id);
             } else {
                 n += 1;
             }
@@ -319,12 +354,12 @@ impl Share {
         }
         if let Some(n) = self.held.iter().position(|held| same(&held.path, path)) {
             let held = self.held.swap_remove(n);
-            let _ = self.session.close(&held.id);
+            self.close(held.id);
         }
         if self.held.len() >= HANDLES_MAX {
             let oldest = (0..self.held.len()).min_by_key(|&n| self.held[n].used).unwrap_or(0);
             let held = self.held.swap_remove(oldest);
-            let _ = self.session.close(&held.id);
+            self.close(held.id);
         }
         let (want, disposition) = if write {
             (access::READ_DATA | access::WRITE_DATA | access::APPEND_DATA | access::READ_ATTRIBUTES | access::WRITE_ATTRIBUTES, wire::FILE_OPEN_IF)
@@ -339,7 +374,7 @@ impl Share {
     fn info(&mut self, path: &str) -> Result<Info, smb::Error> {
         if path.is_empty() {
             let (id, info) = self.session.open("", access::READ_ATTRIBUTES, wire::FILE_OPEN, wire::FILE_DIRECTORY_FILE)?;
-            let _ = self.session.close(&id);
+            self.close(id);
             return Ok(info);
         }
         if let Some((dir, entries, _)) = &self.listing {
@@ -351,7 +386,7 @@ impl Share {
             }
         }
         let (id, info) = self.session.open(path, access::READ_ATTRIBUTES, wire::FILE_OPEN, 0)?;
-        let _ = self.session.close(&id);
+        self.close(id);
         Ok(info)
     }
 
@@ -360,7 +395,7 @@ impl Share {
         if !fresh {
             let (id, _) = self.session.open(directory, access::LIST_DIRECTORY | access::READ_ATTRIBUTES, wire::FILE_OPEN, wire::FILE_DIRECTORY_FILE)?;
             let listed = self.session.list(&id);
-            let _ = self.session.close(&id);
+            self.close(id);
             let mut entries = listed?;
             // In name order, each name once (Store::list's contract;
             // SMB's listings are in the server's order).
@@ -375,7 +410,7 @@ impl Share {
         let mut done = 0;
         while done < out.len() {
             if let Some((p, at, bytes, _)) = &self.ahead {
-                if p == path && offset >= *at && offset < *at + bytes.len() as u64 {
+                if same(p, path) && offset >= *at && offset < *at + bytes.len() as u64 {
                     let from = (offset - at) as usize;
                     let n = (bytes.len() - from).min(out.len() - done);
                     out[done..done + n].copy_from_slice(&bytes[from..from + n]);
@@ -402,7 +437,7 @@ impl Share {
         let n = self.handle(path, true)?;
         let id = self.held[n].id;
         let mut at = if offset == fileserver::protocol::APPEND { self.held[n].size } else { offset };
-        if self.ahead.as_ref().is_some_and(|(p, ..)| p == path) {
+        if self.ahead.as_ref().is_some_and(|(p, ..)| same(p, path)) {
             self.ahead = None;
         }
         self.listing = None;
@@ -428,6 +463,16 @@ impl Share {
 /// The root: a directory per mount, each holding its share.
 struct Shares {
     shares: Vec<Share>,
+    /// When the piece of work being served must be done with the
+    /// servers (ms, `now_ms`): one end for every mount it touches, so k
+    /// silent servers hold the loop 8 s, not k times 8 s. Set at its
+    /// first call to a share, cleared by `Extra::request`.
+    piece_end: Option<u64>,
+}
+
+/// The clock the sessions keep time by (`TcpLink::now`).
+fn now_ms() -> u64 {
+    taaj::ticks() * (1000 / abi::TICKS_PER_SECOND)
 }
 
 /// Where a path is: the root, a mount's directory, or in a share.
@@ -438,6 +483,16 @@ enum Place<'a> {
 }
 
 impl Shares {
+    /// Share `n`'s session limited to what is left of this piece's time
+    /// (`piece_end`).
+    fn budget(&mut self, n: usize) {
+        if !self.shares[n].session.limited() {
+            let now = now_ms();
+            let end = *self.piece_end.get_or_insert(now + REQUEST_MS);
+            self.shares[n].session.limit(end.saturating_sub(now));
+        }
+    }
+
     fn place<'a>(&self, path: &'a str) -> Result<Place<'a>, Status> {
         if path.is_empty() {
             return Ok(Place::Root);
@@ -460,13 +515,12 @@ impl Shares {
     fn share<'a>(&mut self, path: &'a str) -> Result<(&mut Share, &'a str), Status> {
         match self.place(path)? {
             Place::In(n, inside) => {
-                let share = &mut self.shares[n];
                 // One budget for the client's whole request, however many
                 // Store calls it makes (stat then read, say): set at the
-                // first, cleared between requests (`Admin::between`).
-                if !share.session.limited() {
-                    share.session.limit(REQUEST_MS);
-                }
+                // first, cleared as the next piece of work begins
+                // (`Admin::request`).
+                self.budget(n);
+                let share = &mut self.shares[n];
                 share.expire();
                 Ok((share, inside))
             }
@@ -567,7 +621,7 @@ impl Store for Shares {
         }
         let (id, _) = share.session.open(inside, access::WRITE_ATTRIBUTES, wire::FILE_OPEN, 0).map_err(|e| status_of(&e))?;
         let set = share.session.set_info(&id, wire::FILE_BASIC_INFORMATION, &wire::basic_information_write_time(now));
-        let _ = share.session.close(&id);
+        share.close(id);
         share.listing = None;
         share.touched(inside);
         set.map_err(|e| status_of(&e))
@@ -580,7 +634,7 @@ impl Store for Shares {
         }
         share.listing = None;
         let (id, _) = share.session.open(inside, access::READ_ATTRIBUTES, wire::FILE_CREATE, wire::FILE_DIRECTORY_FILE).map_err(|e| status_of(&e))?;
-        let _ = share.session.close(&id);
+        share.close(id);
         Ok(())
     }
 
@@ -622,7 +676,7 @@ impl Store for Shares {
         // The disposition set, not DELETE_ON_CLOSE: a directory not
         // empty is refused here, where CLOSE would not say.
         let set = share.session.set_info(&id, wire::FILE_DISPOSITION_INFORMATION, &[1]);
-        let _ = share.session.close(&id);
+        share.close(id);
         set.map_err(|e| status_of(&e))
     }
 
@@ -644,27 +698,27 @@ impl Store for Shares {
         if from_in.is_empty() || to_in.is_empty() {
             return Err(Status::ReadOnly);
         }
+        self.budget(from_mount);
         let share = &mut self.shares[from_mount];
-        if !share.session.limited() {
-            share.session.limit(REQUEST_MS);
-        }
         share.expire();
         share.let_go(from_in);
         share.let_go(to_in);
         let (id, _) = share.session.open(from_in, access::DELETE | access::READ_ATTRIBUTES, wire::FILE_OPEN, 0).map_err(|e| status_of(&e))?;
         let renamed = share.session.rename(&id, to_in);
-        let _ = share.session.close(&id);
-        renamed.map_err(|e| status_of(&e))?;
-        share.touched(to_in);
-        Ok(())
+        share.close(id);
+        renamed.map_err(|e| status_of(&e))
     }
 
     fn sync(&mut self) -> Result<(), Status> {
         let mut result = Ok(());
-        // One request's time across every share, not 8 s each.
-        let up = self.shares.iter().filter(|share| share.session.down().is_none()).count().max(1) as u64;
-        for share in self.shares.iter_mut().filter(|share| share.session.down().is_none()) {
-            share.session.limit(REQUEST_MS / up);
+        // One request's time across every share, not 8 s each (a share
+        // reached with under EXCHANGE_MIN_MS left is refused, and stays up).
+        for n in 0..self.shares.len() {
+            if self.shares[n].session.down().is_some() {
+                continue;
+            }
+            self.budget(n);
+            let share = &mut self.shares[n];
             let ids: Vec<FileId> = share.held.iter().filter(|held| held.writable).map(|held| held.id).collect();
             for id in ids {
                 if let Err(error) = share.session.flush(&id) {
@@ -715,6 +769,8 @@ enum Made {
 }
 
 struct Admin {
+    /// The timer's turn: which mount it visits first.
+    turn: usize,
     /// smb.admin's channel, then `done`'s receiving end, then the timer
     /// thread's.
     channels: [Handle; 3],
@@ -782,7 +838,7 @@ fn mount(net_channel: Handle, asked: Asked) -> Result<Share, (u8, String)> {
     // The password wiped now (Asked's Drop), before the share is handed
     // to the loop.
     drop(asked);
-    Ok(Share { name, server, port, share, user, session, held: Vec::new(), ahead: None, listing: None, said_down: false, said_skipped: 0, touched: Vec::new() })
+    Ok(Share { name, server, port, share, user, session, held: Vec::new(), ahead: None, listing: None, said_down: false, said_skipped: 0, touched: Vec::new(), unclosed: Vec::new() })
 }
 
 fn describe(share: &Share) -> String {
@@ -870,6 +926,15 @@ impl serve::Extra<Shares> for Admin {
         &self.channels
     }
 
+    /// Each piece of clients' work its own 8 s with the server: set at its
+    /// first Store call (`Shares::share`), cleared here.
+    fn request(&mut self, shares: &mut Shares) {
+        shares.piece_end = None;
+        for share in &mut shares.shares {
+            share.session.unlimit();
+        }
+    }
+
     /// A mount that went down in the requests just served is said once:
     /// it answers DiskError from now on, until it is unmounted.
     fn between(&mut self, shares: &mut Shares) {
@@ -880,6 +945,7 @@ impl serve::Extra<Shares> for Admin {
             if let (Some(why), false) = (share.session.down(), share.said_down) {
                 share.said_down = true;
                 share.held.clear();
+                share.unclosed.clear();
                 share.ahead = None;
                 share.listing = None;
                 println!("[smbfs] {} (//{}:{}/{}) is down: {why} - its files answer an I/O error until `smb unmount {}`", share.name, share.server, share.port, share.share, share.name);
@@ -900,11 +966,27 @@ impl serve::Extra<Shares> for Admin {
             return false;
         }
         if index == 2 {
-            // The timer: idle handles closed, within a request's time.
-            for share in shares.shares.iter_mut().filter(|share| share.session.down().is_none() && !share.held.is_empty()) {
-                share.session.limit(REQUEST_MS);
+            // The timer: idle handles closed, within one request's time
+            // for all the shares together (N silent servers must not hold
+            // the loop N times 8 s). A share reached with too little left
+            // is refused before any exchange and stays up; the start
+            // moves on at each tick, so each is first in its turn.
+            let count = shares.shares.len();
+            self.turn = self.turn.wrapping_add(1);
+            shares.piece_end = None;
+            for k in 0..count {
+                let n = (self.turn + k) % count;
+                let share = &shares.shares[n];
+                if share.session.down().is_some() || (share.held.is_empty() && share.unclosed.is_empty()) {
+                    continue;
+                }
+                shares.budget(n);
+                let share = &mut shares.shares[n];
+                share.close_owed();
                 share.expire();
+                share.session.unlimit();
             }
+            shares.piece_end = None;
             return false;
         }
         let Some(&reply) = handles.first() else { return false };
@@ -980,8 +1062,8 @@ fn main() -> i64 {
         }
         Err(_) => 0,
     };
-    let mut admin = Admin { channels: [admin, done_receiving, timer], done_sending, net, running: None };
-    let mut shares = Shares { shares: Vec::new() };
+    let mut admin = Admin { channels: [admin, done_receiving, timer], done_sending, net, running: None, turn: 0 };
+    let mut shares = Shares { shares: Vec::new(), piece_end: None };
     println!("[smbfs] ready: SMB 3.1.1 shares at /mnt/smb (smb mount)");
     let code = serve::serve_extra("smbfs", &mut shares, requests, look, None, Some(&mut admin as &mut dyn serve::Extra<Shares>), false);
     code

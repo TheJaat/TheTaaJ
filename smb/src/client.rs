@@ -41,6 +41,10 @@ pub const SETUP_TOTAL_MS: u64 = 30_000;
 /// the session down ("too slow").
 pub const SLOW_MS: u64 = 4_000;
 pub const SLOW_MAX: u32 = 3;
+/// The least of a `limit` an exchange is begun with: one begun with a
+/// few ms left would time out half-way and take the session down (its
+/// reply still owed); refused instead, it leaves the session in step.
+pub const EXCHANGE_MIN_MS: u64 = 500;
 /// The most a read or write moves: what one credit covers.
 pub const IO_MAX: u32 = 64 * 1024;
 /// The most credits kept, and asked for.
@@ -421,10 +425,10 @@ impl<L: Link> Session<L> {
             return Err(Error::Down(why));
         }
         let started = self.link.now();
-        // The caller's request has used its time: this exchange is not
-        // begun. Nothing is in flight, so the session stays in step and
+        // The caller's request has (all but) used its time: this exchange
+        // is not begun. Nothing is in flight, so the session stays in step and
         // up - a slow but working server is not lost for one long listing.
-        if started >= self.budget {
+        if self.budget.saturating_sub(started) < EXCHANGE_MIN_MS {
             return Err(Error::TimedOut);
         }
         let result = self.exchange(command, &frame, keyed, started.saturating_add(wait).min(self.budget));
