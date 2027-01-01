@@ -10113,18 +10113,21 @@ aarch64-eintr-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 	@echo "aarch64-eintr-test passed"
 
 # Random bytes that could not be had (random-failsafe-1): getrandom,
-# getentropy and arc4random into a buffer whose last page is read-only -
+# getentropy and arc4random into a buffer whose last page is read-only;
+# taaj_names_held, and a tree of its own holding only BOX_KEEPS's names
+# (box-allowlist-1: no file service, not mnt or efi either; a FAT
+# second disk and clib again as fileman, so the starter holds mnt) -
 # clib's ports part alone (tools/clib-part-test.sh), clib linked again,
 # no new image. webkit-1's library ports add their checks to this part.
 LIBCPORTS64_LOG   = $(BUILD_DIR)/libcports64.log
 LIBCPORTS_A64_LOG = $(BUILD_DIR)/aarch64/libcports.log
 libcports64-test: iso64 cprogs64 tfstool-rs
-	@TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh x86_64 $(ISO64_IMG) $(LIBCPORTS64_LOG).disk $(LIBCPORTS64_LOG) $(KERNEL64_DIR)/scripts $(C_BIN)/clib ports random_failures
+	@CLIB_FAT=1 TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh x86_64 $(ISO64_IMG) $(LIBCPORTS64_LOG).disk $(LIBCPORTS64_LOG) $(KERNEL64_DIR)/scripts $(C_BIN)/clib ports random_failures held
 	@echo "libcports64-test passed"
 
 aarch64-libcports-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LIBCPORTS_A64_LOG).disk $(LIBCPORTS_A64_LOG) $(KERNEL64_DIR)/scripts $(C_A64_BIN)/clib ports random_failures
+	@CLIB_FAT=1 TFSTOOL=$(TFSTOOL_RS) sh tools/clib-part-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LIBCPORTS_A64_LOG).disk $(LIBCPORTS_A64_LOG) $(KERNEL64_DIR)/scripts $(C_A64_BIN)/clib ports random_failures held
 	@echo "aarch64-libcports-test passed"
 
 BASICS64_LOG   = $(BUILD_DIR)/basics64.log

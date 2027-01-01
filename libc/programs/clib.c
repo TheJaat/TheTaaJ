@@ -86,6 +86,7 @@ extern uintptr_t __stack_chk_guard;
 #include <sys/times.h>
 #include <pwd.h>
 #include <sys/random.h>
+#include <taaj.h> /* box-allowlist-1 */
 
 static int checks;
 static int failures;
@@ -891,6 +892,84 @@ static void random_failures(void)
     arc4random_buf(a, sizeof a);
     arc4random_buf(b, sizeof b);
     check(x != y || memcmp(a, b, sizeof a) != 0, "random: arc4random and arc4random_buf still give bytes after");
+}
+
+/* taaj_names_held, and a tree of its own that keeps only the names
+ * libc's BOX_KEEPS lists (box-allowlist-1: until then a program given
+ * a Root kept every name but a list of file services that missed /mnt's
+ * and /efi's - a way out of its tree). */
+static const char *const box_keeps[] = {"init", "imaged", "swap", "net", "jit"};
+
+static int held_in(const char *list, ssize_t length, const char *name)
+{
+    for (ssize_t at = 0; at < length; at += (ssize_t)strlen(list + at) + 1)
+        if (strcmp(list + at, name) == 0)
+            return 1;
+    return 0;
+}
+
+/* `clib held-boxed`, started in a tree of its own: 0 if every name it
+ * holds is one a box keeps and /mnt is not there, else which check
+ * failed. */
+static int held_boxed(void)
+{
+    char names[4096];
+    ssize_t n = taaj_names_held(names, sizeof names);
+    if (n < 0)
+        return 1;
+    for (ssize_t at = 0; at < n; at += (ssize_t)strlen(names + at) + 1) {
+        int kept = 0;
+        for (size_t i = 0; i < sizeof box_keeps / sizeof *box_keeps; i++)
+            kept |= strcmp(names + at, box_keeps[i]) == 0;
+        if (!kept) {
+            printf("clib: held-boxed: still holds %s\n", names + at);
+            return 2;
+        }
+    }
+    errno = 0;
+    if (access("/mnt", F_OK) == 0 || errno != ENOENT)
+        return 3;
+    return 0;
+}
+
+static void held(void)
+{
+    char names[4096];
+    ssize_t n = taaj_names_held(names, sizeof names);
+    check(n > 0 && names[n - 1] == '\0' && held_in(names, n, "files"), "held: taaj_names_held lists \"files\", each name ending in a zero byte");
+    errno = 0;
+    check(taaj_names_held(names, 1) == -1 && errno == ERANGE, "held: taaj_names_held with too little room: -1, ERANGE");
+    if (n > 0) {
+        printf("clib: held:");
+        for (ssize_t at = 0; at < n; at += (ssize_t)strlen(names + at) + 1)
+            printf(" %s", names + at);
+        printf("\n");
+    }
+    /* The starter holds mnt where the machine has a FAT volume; the
+     * box must not, whether it does or not - and tmp, proc, dev and
+     * packages it always holds. */
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    check(named > 0, "held: /proc/self/exe");
+    if (named <= 0)
+        return;
+    self[named] = '\0';
+    mkdir("/tmp/held-box", 0755);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addroot_np(&actions, "/tmp/held-box");
+    char *argv[] = {self, "held-boxed", NULL};
+    pid_t child;
+    int status = -1;
+    int error = posix_spawn(&child, self, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (error == 0 && waitpid(child, &status, 0) != child)
+        status = -1;
+    int fine = error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    check(fine, "held: a child in a tree of its own holds only init, imaged, swap, net, jit; no /mnt");
+    if (!fine)
+        printf("clib: held-boxed: error %d, status %#x\n", error, status);
+    rmdir("/tmp/held-box");
 }
 
 static void clocks_and_dates(void)
@@ -8122,6 +8201,19 @@ int main(int argc, char **argv)
         return unix_listener_child(argv[2]);
     if (argc > 2 && strcmp(argv[1], "random-unfilled") == 0)
         return random_unfilled(argv[2]);
+    if (argc > 1 && strcmp(argv[1], "held-boxed") == 0)
+        return held_boxed();
+    /* tools/clib-part-test.sh with CLIB_FAT=1: clib started under a name
+     * whose manifest asks "mnt" (and "init"), so that `held` runs with a
+     * starter holding mnt - a box must still hold none. */
+    if (argc > 1 && strcmp(argv[1], "held-probe") == 0) {
+        held();
+        if (failures == 0)
+            printf("held-probe: %d checks, all passed\n", checks);
+        else
+            printf("held-probe: %d of %d checks failed\n", failures, checks);
+        return failures != 0;
+    }
     if (argc > 1 && strcmp(argv[1], "stdio-child") == 0)
         return stdio_child();
     if (argc > 1 && strcmp(argv[1], "exit") == 0)
@@ -8164,6 +8256,7 @@ int main(int argc, char **argv)
      * (tools/clib-part-test.sh); webkit-1's library ports join this part. */
     if (argc > 1 && strcmp(argv[1], "ports") == 0) {
         random_failures();
+        held();
         if (failures == 0)
             printf("ports: %d checks, all passed\n", checks);
         else
@@ -8188,6 +8281,7 @@ int main(int argc, char **argv)
     numbers();
     clocks_and_dates();
     random_failures();
+    held();
     cpu_time();
     scheduling();
     timers();

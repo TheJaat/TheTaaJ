@@ -613,13 +613,18 @@ pub unsafe extern "C" fn posix_spawn_file_actions_adddup2(actions: *mut FileActi
 ///
 /// It is a sandbox because of what the program is given, not because of
 /// what it is asked not to do: the directory's channel, mounted at "/"
-/// (J62), and a registry without "files", "files.look", /tmp's "tmp", /dev's "dev", /proc's "proc" or /system's "packages" in it, so it
-/// holds no channel to anything outside that directory, whatever it
-/// does - a program written without libc included. The service lets no
-/// name on a directory's channel out of it (".." is refused there). The
-/// directory is mounted to change, if this program may change it, and
-/// to read otherwise. Its other services and its descriptors it gets as
-/// any program would: what it is handed, it has.
+/// (J62), and a registry of only the names `BOX_KEEPS` lists (init,
+/// imaged, swap, net, jit: no file service, disk or handle on other
+/// processes), so it holds no channel to any file outside that
+/// directory, whatever it does - a program written without libc
+/// included. The service lets no name on a directory's channel out of
+/// it (".." is refused there). The directory is mounted to change, if
+/// this program may change it, and to read otherwise. Its descriptors
+/// it gets as any program would: what it is handed, it has - so a
+/// descriptor from 3 up left without close-on-exec (a directory's
+/// above all, which `openat` names files under) is a way out the
+/// starter gives it; a starter that means a box closes them
+/// (posix_spawn_file_actions_addclosefrom_np).
 ///
 /// # Safety
 /// `actions` made by posix_spawn_file_actions_init; `path` a string.
@@ -2014,13 +2019,49 @@ fn registry_label(name: &str) -> String {
     if label.is_empty() { String::from("program") } else { label }
 }
 
-/// A registry for a program in a tree of its own: this program's names,
-/// each meaning what it means here, but the file services - "files",
-/// "files.look", /tmp's "tmp" and "tmp.look" (J64), /dev's "dev" (J65)
-/// /proc's "proc" (J66) and /system's "packages" (J99): every file service, so every way out of
-/// the tree - and /dev and /proc too, though nothing there leads out: a
-/// box is what it was given, and it was given one directory. None if
-/// nothing is left.
+/// The only names a program in a tree of its own keeps of its
+/// starter's (box-allowlist-1): those that reach no file, disk or other
+/// process's memory - an allow-list, so that a service added later is
+/// not handed into a box until someone decides it may be.
+///
+/// - "init": to start programs; init hands a program only the registry
+///   its starter sends, so a box's children are boxed as it is, with its
+///   mounts (its "/" alone);
+/// - "imaged": the images of dynamic programs, from /system/lib alone,
+///   read-only (its file handover is asked only on build-code's
+///   channel, never a box's);
+/// - "swap": its heap's pages;
+/// - "net": the network, which is not the files (a Web browser's
+///   network process, boxed, needs it). It reaches this machine's
+///   loopback too: a service listening on 127.0.0.1 is reachable from
+///   a box (debugserver, while it runs, gives whoever connects the
+///   program it debugs), so such a service must check its client;
+/// - "jit": code pages made one way, writable then executable.
+///
+/// Until box-allowlist-1 a box kept every name but a written-out list of file
+/// services, which missed /mnt's and /efi's ("mnt", "mnt.look", "efi",
+/// "efi.look") and never named the raw disks, "system", "trace" or
+/// "files.slots" or "windows": each a way out of the tree (found by the
+/// review of WebKit's process design, and by this fix's own).
+///
+/// A name is matched as the starter holds it, not by the service behind
+/// it: a program whose manifest says `uses net from net.admin` would
+/// hand net.admin's powers into a box as "net". None of the manifests
+/// that do so today (httpd, netfilter, route, timesync, tcpecho,
+/// udpecho, netsurvive) holds "init", so none can start a box.
+pub(crate) const BOX_KEEPS: [&str; 5] = ["init", "imaged", "swap", "net", "jit"];
+
+/// Whether a program in a tree of its own may be given `name`
+/// (`BOX_KEEPS`).
+pub(crate) fn box_keeps(name: &str) -> bool {
+    BOX_KEEPS.contains(&name)
+}
+
+/// A registry for a program in a tree of its own: of this program's
+/// names, each meaning what it means here, only those `BOX_KEEPS` lists
+/// - no file service, disk, or handle on other processes: a box is what
+/// it was given, and it was given one directory. None if nothing is
+/// left.
 fn sandbox_registry(services: &taaj::services::Services, name: &str) -> Result<Option<Handle>, c_int> {
     let names = services.list().map_err(|_| EPERM)?;
     // Nor a carried name (k261-cargo-1), nor build-code (k261-cargo-2):
@@ -2028,7 +2069,7 @@ fn sandbox_registry(services: &taaj::services::Services, name: &str) -> Result<O
     let kept: Vec<(&str, &str)> = names
         .iter()
         .map(String::as_str)
-        .filter(|name| !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages") && !crate::imaged::withheld(name))
+        .filter(|name| box_keeps(name) && !crate::imaged::withheld(name))
         .map(|name| (name, name))
         .collect();
     if kept.is_empty() {
@@ -2040,7 +2081,7 @@ fn sandbox_registry(services: &taaj::services::Services, name: &str) -> Result<O
 /// A registry for a package's program (J99, j99-system-2): of `uses` -
 /// its package's names, as `taaj::signed::package` checked them - those
 /// this program has (`command::granted`); in a tree of its own
-/// (`confined`), not the file services, as `sandbox_registry`. None if
+/// (`confined`), only those `BOX_KEEPS` lists, as `sandbox_registry`. None if
 /// nothing is left: no names, no channel - an unsigned one's (`uses`
 /// empty) included.
 ///
@@ -2067,7 +2108,7 @@ fn package_registry(services: &taaj::services::Services, name: &str, uses: &[(&'
     let has: Vec<&str> = listed
         .iter()
         .map(String::as_str)
-        .filter(|name| !confined || !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages"))
+        .filter(|name| !confined || box_keeps(name))
         .filter(|name| crate::imaged::handed_on(name).is_some())
         .collect();
     let given = crate::command::granted(uses, &has);
@@ -2165,8 +2206,8 @@ fn ask_init(
                 return Err(code);
             }
         },
-        // In a tree of its own: every name this program has, but the
-        // files. None at all if those were all.
+        // In a tree of its own: of this program's names, only those
+        // BOX_KEEPS lists. None at all if it has none of them.
         (Some(_), None) => match sandbox_registry(&services, name) {
             Ok(registry) => registry,
             Err(code) => {
@@ -2176,7 +2217,7 @@ fn ask_init(
             }
         },
         // A package's program (j99-system-2): its package's names that
-        // this program has - in a tree of its own, but the files.
+        // this program has - in a tree of its own, only BOX_KEEPS's.
         (root, Some(uses)) => match package_registry(&services, name, uses, root.is_some(), listed) {
             Ok(registry) => registry,
             Err(code) => {
