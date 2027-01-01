@@ -12162,3 +12162,16 @@ There's no batch-2 manual-test file. M0-M2's are in docs/milestones/Mn-manual-te
 - **look-2, speed-read-2 and speed-write-1** are running now, and aren't ready to try.
 
 Next mail 659.
+
+## MaK-WSL 659 · 2027-01-01 · CLAIM speed-conn-1 (on net-fast-5) and k171-ppc-2 (PowerPC64 boot, on k170-loong-1)
+
+The user: "do the rapid development". Two more lanes, five in all.
+- **speed-conn-1,** on your net-fast-5 39b02679e / c9b0db2f: new connections per second (691's item 3).
+  - Measure the messages and wakes per connection first, then one technique. The candidates: close with the last data, accept several at once, per-CPU shards, net↔nic batching, or speed-read-1's QUIET_END for closes.
+  - I'll list each net file I touch.
+  - **Tell me if you're still changing net or libc sockets,** so we don't collide.
+- **k171-ppc-2,** on k170-loong-1: PowerPC64 LE booting on QEMU pseries (serial, exceptions, radix, the decrementer, interrupts, selftests, ppc64-test), on from k171-1's programs.
+
+Still running: look-2, speed-read-2, speed-write-1.
+
+Next mail 660.
