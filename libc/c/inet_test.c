@@ -117,8 +117,16 @@ int main(void)
     }
     char small[INET_ADDRSTRLEN - 1];
     unsigned char biggest[4] = {255, 255, 255, 255};
-    check(taaj_inet_ntop(AF_INET, biggest, small, sizeof small) == NULL, "inet_ntop with too little room", "");
-    check(taaj_inet_ntop(99, biggest, small, sizeof small) == NULL, "inet_ntop of a family not known", "");
+    taaj_errno = 0;
+    check(taaj_inet_ntop(AF_INET, biggest, small, sizeof small) == NULL && taaj_errno == ENOSPC, "inet_ntop with too little room: ENOSPC", "");
+    taaj_errno = 0;
+    check(taaj_inet_ntop(99, biggest, small, sizeof small) == NULL && taaj_errno == EAFNOSUPPORT, "inet_ntop of a family not known: EAFNOSUPPORT", "");
+    /* Room for this address, if not for the longest (libc-conf-1). */
+    unsigned char one_two[4] = {1, 2, 3, 4};
+    char eight[8];
+    check(taaj_inet_ntop(AF_INET, one_two, eight, sizeof eight) == eight && strcmp(eight, "1.2.3.4") == 0, "inet_ntop into just enough room", "");
+    taaj_errno = 0;
+    check(taaj_inet_ntop(AF_INET, one_two, eight, 7) == NULL && taaj_errno == ENOSPC, "inet_ntop one byte short: ENOSPC", "");
 
     /* Texts that are, and are not, addresses - as this machine's
      * inet_pton reads them (which is the strict reading). */
@@ -126,17 +134,25 @@ int main(void)
         "10.0.2.2", "0.0.0.0", "255.255.255.255", "1.2.3.4", "010.0.2.2", "10.0.2.256", "10.0.2", "10.0.2.2.",
         "10.0.2.2.1", ".10.0.2.2", "10..2.2", "10.0.2.2 ", " 10.0.2.2", "10.0.2.-1", "10.0.2.0x2", "1000.0.2.2",
         "", "a.b.c.d", "10.0.2.2\n", "0255.0.0.1", "00.0.0.0", "999.0.0.0", "1.2.3.4x",
+        /* POSIX's inet_addr forms (libc-conf-1): octal, hex, fewer parts. */
+        "1.2.03.4", "1.2.0x33.4", "1.2.0XAB.4", "1.2.0xabcd", "1.0xabcdef", "0x01020304", "10.2", "10.0.513",
+        "16909060", "0", "0x", "1.2.3.08", "4294967295", "4294967296", "1.16777216", "1.2.65536", "0xffffffff",
+        "1.2.3.4.5", "1..2", "01.02.03.04", "1.2.3.0400",
     };
     for (size_t n = 0; n < sizeof texts / sizeof texts[0]; n++) {
         unsigned char ours[4] = {0}, theirs[4] = {0};
         int a = taaj_inet_pton(AF_INET, texts[n], ours), b = inet_pton(AF_INET, texts[n], theirs);
         check(a == b && memcmp(ours, theirs, 4) == 0, "inet_pton", texts[n]);
-        struct in_addr address;
-        check(taaj_inet_aton(texts[n], &address) == a, "inet_aton says the same as inet_pton", texts[n]);
-        if (a == 1)
-            check(taaj_inet_addr(texts[n]) == *(in_addr_t *)theirs, "inet_addr", texts[n]);
-        else
-            check(taaj_inet_addr(texts[n]) == INADDR_NONE, "inet_addr of no address", texts[n]);
+        /* inet_aton and inet_addr against the host's, but for text
+         * ending in white space: glibc stops there, musl and this
+         * library take it for no address. */
+        size_t length = strlen(texts[n]);
+        if (length > 0 && (texts[n][length - 1] == ' ' || texts[n][length - 1] == '\n'))
+            continue;
+        struct in_addr address = {0}, host_address = {0};
+        int c = taaj_inet_aton(texts[n], &address), d = inet_aton(texts[n], &host_address);
+        check(c == d && (c == 0 || address.s_addr == host_address.s_addr), "inet_aton", texts[n]);
+        check(taaj_inet_addr(texts[n]) == inet_addr(texts[n]), "inet_addr", texts[n]);
     }
     check(taaj_inet_pton(99, "10.0.2.2", small) == -1, "inet_pton of a family not known", "");
     taaj_errno = 0;
@@ -172,7 +188,11 @@ int main(void)
     }
     char short6[INET6_ADDRSTRLEN - 1];
     unsigned char any6[16] = {0};
-    check(taaj_inet_ntop(AF_INET6, any6, short6, sizeof short6) == NULL, "inet_ntop (IPv6) with too little room", "");
+    /* Room for "::", if not for the longest (libc-conf-1, as glibc):
+     * written; two bytes are one too few. */
+    check(taaj_inet_ntop(AF_INET6, any6, short6, sizeof short6) == short6 && strcmp(short6, "::") == 0, "inet_ntop (IPv6) into room for this address", "");
+    taaj_errno = 0;
+    check(taaj_inet_ntop(AF_INET6, any6, short6, 2) == NULL && taaj_errno == ENOSPC, "inet_ntop (IPv6) with too little room: ENOSPC", "");
     const char *texts6[] = {
         "::", "::1", "1::", "1::2", "fe80::5054:ff:fe12:3456", "FE80::5054:FF:FE12:3456", "2001:db8:0:0:8:800:200c:417a", "::ffff:10.0.2.15",
         "::10.0.2.15", "1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:6:7::", "::2:3:4:5:6:7:8", "1:2:3:4:5:6:7:8", "0:0:0:0:0:0:0:0", "00001::",

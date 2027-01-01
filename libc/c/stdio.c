@@ -875,8 +875,19 @@ int getchar(void)
 
 static int ungetc_unlocked(int byte, FILE *stream)
 {
-    if (byte == EOF || begin_reading(stream) < 0 || stream->pushed != EOF)
+    if (byte == EOF || begin_reading(stream) < 0)
         return EOF;
+    if (stream->pushed != EOF) {
+        /* A second byte back (libc-conf-1): C promises one, but scanf
+         * gives back the character it read too far with ungetc, and the
+         * program's own ungetc after it must still work (libc-test's
+         * ungetc). The byte pushed before goes into the buffer's room
+         * already read, in front of the bytes still to come; with no
+         * such room (nothing read from this buffer yet) it fails. */
+        if (stream->buffer == NULL || stream->position == 0)
+            return EOF;
+        stream->buffer[--stream->position] = (unsigned char)stream->pushed;
+    }
     stream->pushed = (unsigned char)byte;
     stream->flags &= ~AT_END; /* there is something to read again */
     return stream->pushed;

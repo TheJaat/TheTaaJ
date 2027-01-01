@@ -842,6 +842,19 @@ int main(void)
         taaj_fclose(file);
     }
 
+    /* Two bytes back once something was read (libc-conf-1: scanf gives
+     * back the one it read too far, and the program's ungetc must still
+     * work): the later comes first, the place two back. */
+    {
+        make("push2", "xyz", 3);
+        taaj_FILE *file = taaj_fopen("push2", "r");
+        CHECK(taaj_fgetc(file) == 'x' && taaj_fgetc(file) == 'y', "two bytes read");
+        CHECK(taaj_ungetc('y', file) == 'y' && taaj_ungetc('x', file) == 'x', "two bytes back");
+        CHECK(taaj_ftell(file) == 0, "the place is two back");
+        CHECK(taaj_fgetc(file) == 'x' && taaj_fgetc(file) == 'y' && taaj_fgetc(file) == 'z', "read again in order");
+        taaj_fclose(file);
+    }
+
     /* Adding at the end. */
     {
         make("log", "one\n", 4);
