@@ -746,7 +746,7 @@ impl Peer {
                 tls::Error::Sent(tls::Alert::InternalError) => Why::Internal,
                 tls::Error::Sent(alert) => Why::Tls(alert as u8),
                 tls::Error::Received(code) => Why::ServerSaid(code),
-                tls::Error::NotReady | tls::Error::Closed => Why::Tls(80),
+                tls::Error::NotReady | tls::Error::Closed | tls::Error::Unsupported => Why::Tls(80),
             };
             // Our alert goes to the server; or the server's is
             // acknowledged. Then the network is left.

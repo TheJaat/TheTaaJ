@@ -290,6 +290,28 @@ fn wycheproof_hmac() {
     for_each_suite!(hmac);
 }
 
+/// SHA-384 and HMAC-SHA-384 through the suite (tls12-1: TLS 1.2's
+/// *_SHA384 suites): FIPS 180-4's "abc" and the empty message, RFC
+/// 4231's cases 1, 2 and 6 (a key longer than a block).
+fn sha384_kat<S: Suite>() {
+    assert_eq!(S::sha384(b"abc").to_vec(), hex("cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"), "{}", S::NAME);
+    assert_eq!(S::sha384(b"").to_vec(), hex("38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"), "{}", S::NAME);
+    let cases: [(Vec<u8>, &[u8], &str); 3] = [
+        (vec![0x0b; 20], b"Hi There", "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"),
+        (b"Jefe".to_vec(), b"what do ya want for nothing?", "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649"),
+        (vec![0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First", "4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952"),
+    ];
+    for (key, data, tag) in cases {
+        assert_eq!(S::hmac_sha384(&key, data).to_vec(), hex(tag), "{}: {:?}", S::NAME, core::str::from_utf8(data));
+    }
+}
+
+#[test]
+fn sha384_and_its_hmac_known_answers() {
+    knob();
+    for_each_suite!(sha384_kat);
+}
+
 fn hkdf<S: Suite>() {
     for (file, long) in [(include_str!("vectors/wycheproof-hkdf-sha256.txt"), false), (include_str!("vectors/wycheproof-hkdf-sha512.txt"), true)] {
         let mut results = Vec::new();

@@ -1,6 +1,7 @@
 //! tlsserve - a page over HTTPS from this machine (tls-3): TLS 1.3 as
-//! the server, with an ECDSA P-256 or Ed25519 key and its certificates,
-//! a short page for each connection.
+//! the server - and TLS 1.2 to a client that offers no 1.3 (tls12-1) -
+//! with an ECDSA P-256 or Ed25519 key and its certificates, a short page
+//! for each connection, and which version it was served over.
 //!
 //!   tlsserve PORT COUNT KEY CERTIFICATE...
 //!
@@ -21,7 +22,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use taaj::net::{Net, TcpStream};
 use taaj::{eprintln, println};
-use tls::{Connection, ServerConfig, SERVER_RANDOM};
+use tls::{Connection, ServerConfig, ServerOptions, Version, SERVER_RANDOM};
 
 taaj::program!(main);
 
@@ -29,9 +30,12 @@ taaj::program!(main);
 const PATIENCE: u64 = 3000;
 const PAGE: &[u8] = b"HTTP/1.0 200 ok\r\nContent-Type: text/plain\r\n\r\nhello over TLS from TheTaaJ\n";
 
-/// One connection: the handshake, a request, the page, close_notify.
-fn serve(stream: &mut TcpStream, config: ServerConfig) -> Result<(), String> {
-    let mut tls = Connection::<crypto::Chosen>::server(config).ok_or("the key is not the leaf certificate's")?;
+/// One connection: the handshake, a request, the page, close_notify;
+/// the version it was over.
+fn serve(stream: &mut TcpStream, config: ServerConfig) -> Result<&'static str, String> {
+    let options = ServerOptions { tls12: true, alpn: Vec::new() };
+    let mut tls = Connection::<crypto::Chosen>::server_with_options(config, options).ok_or("the key is not the leaf certificate's")?;
+    let mut version = "?";
     let deadline = taaj::ticks() + PATIENCE;
     let mut buffer = [0u8; 4096];
     let mut request = Vec::new();
@@ -42,7 +46,7 @@ fn serve(stream: &mut TcpStream, config: ServerConfig) -> Result<(), String> {
             stream.write(&out).map_err(|_| "the connection broke while sending")?;
         }
         if answered && !tls.wants_write() {
-            return Ok(());
+            return Ok(version);
         }
         loop {
             let n = tls.read(&mut buffer);
@@ -53,13 +57,18 @@ fn serve(stream: &mut TcpStream, config: ServerConfig) -> Result<(), String> {
         }
         // A request's end (an empty line), or the client done: the page.
         if !answered && (request.windows(4).any(|w| w == b"\r\n\r\n") || tls.peer_closed()) {
+            version = match tls.version() {
+                Some(Version::Tls12) => "1.2",
+                Some(Version::Tls13) => "1.3",
+                None => "?",
+            };
             tls.write(PAGE).map_err(|error| alloc::format!("{error:?}"))?;
             tls.close();
             answered = true;
             continue;
         }
         match stream.read_until(&mut buffer, deadline) {
-            Ok(Some(0)) => return if answered { Ok(()) } else { Err(String::from("the client went away")) },
+            Ok(Some(0)) => return if answered { Ok(version) } else { Err(String::from("the client went away")) },
             Ok(Some(n)) => {
                 if let Err(error) = tls.receive(&buffer[..n]) {
                     let _ = stream.write(&tls.take_output());
@@ -160,7 +169,7 @@ fn main() -> i64 {
         let config = ServerConfig { chain: certificates.clone(), key: key.clone(), random };
         crypto::ct::wipe(&mut random);
         match serve(&mut stream, config) {
-            Ok(()) => println!("tlsserve: served a page over TLS 1.3"),
+            Ok(version) => println!("tlsserve: served a page over TLS {version}"),
             Err(why) => println!("tlsserve: a connection failed: {why}"),
         }
         let _ = stream.shutdown();

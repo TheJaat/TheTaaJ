@@ -31,6 +31,18 @@ pub trait Suite {
     fn blake2s(out: &mut [u8], key: &[u8], data: &[u8]) -> Result<(), Error>;
     fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32];
     fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64];
+    /// SHA-384 (FIPS 180-4), and HMAC over it: TLS 1.2's PRF and
+    /// transcript hash for its *_SHA384 suites (tls12-1). This crate's
+    /// own in every suite - `Chosen`'s table takes SHA-2 and HMAC from
+    /// ours already; the audited suite's BearSSL SHA-384 is not wired.
+    fn sha384(data: &[u8]) -> [u8; 48] {
+        crate::sha2::sha384(data)
+    }
+    fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; 48] {
+        let mut out = [0u8; 48];
+        crate::hmac::hmac::<crate::sha2::Sha384>(key, data, &mut out);
+        out
+    }
     /// At most 255 outputs of the hash, else Length.
     fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], okm: &mut [u8]) -> Result<(), Error>;
     fn hkdf_sha512(salt: &[u8], ikm: &[u8], info: &[u8], okm: &mut [u8]) -> Result<(), Error>;

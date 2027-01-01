@@ -2781,7 +2781,7 @@ and that EncryptedExtensions were not checked: now an extension the client did n
 
 The cryptography is a type parameter: `Connection<crypto::Ours>` or `Connection<crypto::Audited>` (chapter 16 explains the two). The program `tlsget` uses the audited libraries, as the rule for real secrets says, and gets its randomness from the kernel:
 
-`user/src/bin/tlsget.rs:77-87`
+`user/src/bin/tlsget.rs:78-91`
 ```rust
     let mut random = [0u8; CLIENT_RANDOM];
     if taaj::random(&mut random).is_err() {
@@ -2790,11 +2790,16 @@ The cryptography is a type parameter: `Connection<crypto::Ours>` or `Connection<
     }
     let now = (taaj::realtime_ns() / 1_000_000_000) as i64;
     let config = ClientConfig { name: String::from(name), trust: Trust::Anchors(anchors), now, random };
-    let Some(mut tls) = Connection::<crypto::Audited>::client(config) else {
+    // 1.2 offered beside 1.3: 1.3 is preferred, and a server that speaks
+    // it cannot make tlsget speak 1.2 (the downgrade sentinel).
+    let options = ClientOptions { tls12: true, alpn: Vec::new() };
+    let Some(mut tls) = Connection::<crypto::Chosen>::client_with_options(config, options) else {
         eprintln!("tlsget: {name} is not a name a certificate can have");
         return 2;
     };
 ```
+
+(`crypto::Chosen` is the suite for real secrets since K180: each algorithm from the library that earned it.)
 
 Note `now`: certificate validity needs the right time, which is one more reason the network time of K156 matters.
 
@@ -2814,18 +2819,62 @@ From entry 323:
 `make tcp64-test` (and `aarch64-tcp-test`) starts `openssl s_server -tls1_3` on the host with the Ed25519 chain in `tls/tests/certs`, types `tlsget 10.0.2.2 PORT taaj.test root.der`, and requires:
 
 ```
-tlsget: TLS 1.3 with taaj.test, Aes128Gcm; its certificate checked
+tlsget: TLS 1.3 with taaj.test, TLS_AES_128_GCM_SHA256; its certificate checked
 HTTP/1.0 200 ok
 tlsget: N bytes, and the server closed it in order
 ```
 
-(the cipher may be `Aes128Gcm` or `ChaCha20Poly1305`). Entry 323 also gives, by hand, `tlsget 10.0.2.2 4433 other.test root.der`, which must say `tlsget: refused: a certificate that is not good, or not for this name`.
+(the suite may be `TLS_AES_128_GCM_SHA256` or `TLS_CHACHA20_POLY1305_SHA256`; before tls12-1 tlsget printed `Aes128Gcm`). Entry 323 also gives, by hand, `tlsget 10.0.2.2 4433 other.test root.der`, which must say `tlsget: refused: a certificate that is not good, or not for this name`.
 
 Host: `cd tls && cargo test --features audited`: RFC 8448's trace byte for byte, a client and a server of the crate talking, refused chains, every byte of a ServerHello and a leaf flipped, and, in `tls/tests/openssl.rs`, both directions against OpenSSL.
+
+### TLS 1.2 and ALPN, for the web (tls12-1)
+
+Many sites still speak only TLS 1.2, and HTTP/2 needs **ALPN** (Application-Layer Protocol Negotiation, RFC 7301: the client lists "h2", "http/1.1" in its hello and the server picks one). WebKit's network process needs both, through `taaj/tls.h`. So the `tls` crate speaks TLS 1.2 too, but only a **safe subset**, and only for a caller that asks:
+
+- **Opt-in.** `Connection::client` and `server` still speak TLS 1.3 alone. `client_with_options` and `server_with_options` take `ClientOptions`/`ServerOptions { tls12, alpn }`. The wifi crate's EAP methods need 1.3's exporter, so a silent fall to 1.2 there would give wrong keys. A client always offers 1.3 as well, and prefers it.
+- **Downgrade.** A server that could speak 1.3 but answers in 1.2 ends its random with `DOWNGRD\x01` (RFC 8446 4.1.3). Our client offered 1.3, so it refuses such a ServerHello. A man in the middle cannot strip 1.3 from the hello without the server saying so:
+
+`tls/src/tls12.rs:328-331`
+```rust
+        // The downgrade sentinel (RFC 8446 4.1.3): 1.3 was offered.
+        if !client.only12 && (random[24..] == DOWNGRADE_12 || random[24..] == DOWNGRADE_11) {
+            return Err(Alert::IllegalParameter);
+        }
+```
+
+(`only12` is the crate's own tests' switch, a 1.2-only client; nothing outside the crate can set it.)
+
+- **What 1.2 may use.** ECDHE key exchange only (X25519 or P-256), and six AEAD suites (AES-GCM and ChaCha20-Poly1305 with ECDSA or RSA certificates). There is no CBC, no RSA key transport, no SHA-1 and no compression. The **extended master secret** (RFC 7627) and the **renegotiation indication** (RFC 5746) are required. Renegotiation and resumption are refused. ChangeCipherSpec is taken at exactly one point per side: the early-CCS attack of CVE-2014-0224 is a CCS taken too soon.
+- **Nonces.** GCM's 8-byte explicit nonce is the record's sequence number, which only rises, so a nonce is never reused under a key. 1.2 has no KeyUpdate, so an AES-GCM key that has sealed about 2^34 AES blocks stops writing (close_notify) and says a new connection is needed. Reading goes on.
+- **Certificates** are checked exactly as in 1.3: the same anchors, name and time.
+
+C programs get it at creation, with a struct whose first field is its size, so later fields do not break compiled programs:
+
+```c
+const char *alpn[] = { "h2", "http/1.1" };
+struct taaj_tls_options options;
+memset(&options, 0, sizeof options);
+options.size = sizeof options;
+options.min_version = TAAJ_TLS_1_2;
+options.alpn = alpn;
+options.alpn_count = 2;
+taaj_tls *tls = taaj_tls_client_options(host, trust, &options);
+/* ... once taaj_tls_connected: */
+taaj_tls_version(tls);      /* TAAJ_TLS_1_2 or TAAJ_TLS_1_3 */
+taaj_tls_cipher_name(tls);  /* "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" */
+taaj_tls_alpn(tls);         /* "h2", or NULL */
+taaj_tls_peer_certificate(tls, 0, &length); /* the leaf, DER */
+```
+
+NULL options give the old 1.3-only client, whose ClientHello is byte for byte what it was. NetSurf and curl are unchanged until their owners opt in. There is still no call that skips the certificate check.
+
+**See it:** `make tls64-test` also runs `tlsget` against an `openssl s_server -tls1_2` with the ECDSA chain and with the RSA chain (`tlsget: TLS 1.2 with taaj.test, TLS_ECDHE_..._WITH_...; its certificate checked`), and `openssl s_client -tls1_2` against `tlsserve` (`tlsserve: served a page over TLS 1.2`). On the host, `cd tls && cargo test --features audited,c` has the 1.2 tests (`src/tests12.rs`), interop with OpenSSL in both directions (`tests/openssl12.rs`) and the C calls (`tests/c.rs`). The design is [docs/design/tls12.md](../docs/design/tls12.md).
 
 ### Read more
 
 - [323 Sockets that outlive the network service, and TLS 1.3](../docs/journal/323-net-8.md)
+- [TLS 1.2 and ALPN (tls12-1)](../docs/journal/NNN-tls12-1.md)
 - Chapter 16, [Security](16-security.md), for the two crypto suites and constant-time code.
 
 ## SSH: running a command on another machine
