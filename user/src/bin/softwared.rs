@@ -429,15 +429,11 @@ fn main() -> i64 {
         return 1;
     };
     https::set_names(names);
-    // An update's record left by a change cut off (the service ended
-    // before its switch) let go, its snapshot named (pkgops::tidy).
-    {
-        let mut said = Answer { channel: None, said: String::new() };
-        match pkgops::lock(&files, Patience::Seconds(LOCK_PATIENCE), &mut said) {
-            Ok(_lock) => pkgops::tidy(&files, &mut said),
-            Err(why) => println!("[softwared] the packages not looked at: {why}"),
-        }
-    }
+    // Nothing looked at, nor the lock taken, as it starts: pkgboot may be
+    // putting a start's set back at this moment, and a lock held here
+    // made it wait a second while the shell ran (update64-test's sixth
+    // boot). An update's record left by a change cut off is let go by
+    // the next update (pkgops::apply_update's tidy), as pkg's is.
     println!("[softwared] ready: software.admin");
     let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];

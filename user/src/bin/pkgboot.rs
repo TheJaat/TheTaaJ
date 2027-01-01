@@ -70,10 +70,15 @@ enum Held {
 /// after it, wait on pkgboot. A change from the Software window can be
 /// being made then: on a disk K109 locks, this runs after a log-in.
 fn hold_lock(files: &Files, seconds: u64) -> Held {
-    for tried in 0..=seconds {
+    // Tried every tenth of a second: a change holds it briefly, and the
+    // start's set must be settled before the shell runs (update64-test's
+    // sixth boot: a wait of a whole second let `pkg list` see the set
+    // before it was put back).
+    let tries = seconds * 10;
+    for tried in 0..=tries {
         match pkgdisk::try_lock(files) {
             Ok(Some(held)) => return Held::Yes(held),
-            Ok(None) if tried < seconds => taaj::sleep(abi::TICKS_PER_SECOND),
+            Ok(None) if tried < tries => taaj::sleep(abi::TICKS_PER_SECOND / 10),
             Ok(None) => {}
             // A disk that cannot be written: no change can be made to
             // it, so none need be held off. Any other failure (the file
