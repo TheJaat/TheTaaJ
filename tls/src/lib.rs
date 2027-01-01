@@ -52,6 +52,7 @@ pub mod c;
 pub mod codec;
 pub mod keyfile;
 pub mod keys;
+pub mod tls12;
 pub mod x509;
 
 use alloc::string::String;
@@ -71,14 +72,18 @@ pub const ALERT: u8 = 21;
 pub const HANDSHAKE: u8 = 22;
 pub const APPLICATION_DATA: u8 = 23;
 
-// Handshake message types (4).
+// Handshake message types (4; and TLS 1.2's, RFC 5246 7.4).
+const HELLO_REQUEST: u8 = 0;
 const CLIENT_HELLO: u8 = 1;
 const SERVER_HELLO: u8 = 2;
 const NEW_SESSION_TICKET: u8 = 4;
 const ENCRYPTED_EXTENSIONS: u8 = 8;
 const CERTIFICATE: u8 = 11;
+const SERVER_KEY_EXCHANGE: u8 = 12;
 const CERTIFICATE_REQUEST: u8 = 13;
+const SERVER_HELLO_DONE: u8 = 14;
 const CERTIFICATE_VERIFY: u8 = 15;
+const CLIENT_KEY_EXCHANGE: u8 = 16;
 const FINISHED: u8 = 20;
 const KEY_UPDATE: u8 = 24;
 
@@ -86,13 +91,29 @@ const KEY_UPDATE: u8 = 24;
 const SERVER_NAME: u16 = 0;
 const SUPPORTED_GROUPS: u16 = 10;
 const SIGNATURE_ALGORITHMS: u16 = 13;
+/// RFC 7301.
+const ALPN: u16 = 16;
+/// RFC 7627 (TLS 1.2).
+const EXTENDED_MASTER_SECRET: u16 = 23;
+/// RFC 5746 (TLS 1.2).
+const RENEGOTIATION_INFO: u16 = 0xFF01;
+/// RFC 8422 (TLS 1.2).
+const EC_POINT_FORMATS: u16 = 11;
+/// TLS 1.2's extensions: illegal in a TLS 1.3 server's messages (4.2).
+const TLS12_ONLY: [u16; 3] = [EXTENDED_MASTER_SECRET, RENEGOTIATION_INFO, EC_POINT_FORMATS];
 const PRE_SHARED_KEY: u16 = 41;
 const SUPPORTED_VERSIONS: u16 = 43;
 const KEY_SHARE: u16 = 51;
 const COOKIE: u16 = 44;
 
 const TLS13: u16 = 0x0304;
-const LEGACY_VERSION: u16 = 0x0303;
+/// TLS 1.2's version (RFC 5246), and TLS 1.3's legacy_version.
+const TLS12: u16 = 0x0303;
+const LEGACY_VERSION: u16 = TLS12;
+/// TLS_EMPTY_RENEGOTIATION_INFO_SCSV (RFC 5746, 3.3) and
+/// TLS_FALLBACK_SCSV (RFC 7507): cipher suite codes that are signals.
+const EMPTY_RENEGOTIATION_SCSV: u16 = 0x00FF;
+const FALLBACK_SCSV: u16 = 0x5600;
 const X25519: u16 = 0x001D;
 const SECP256R1: u16 = 0x0017;
 /// ML-KEM-768 and X25519 together (draft-ietf-tls-ecdhe-mlkem): a
@@ -188,11 +209,20 @@ pub enum Alert {
     DecryptError = 51,
     ProtocolVersion = 70,
     InternalError = 80,
+    /// A client that did not offer TLS 1.3 said it had fallen back to a
+    /// lower version (RFC 7507; tls12-1).
+    InappropriateFallback = 86,
     UserCanceled = 90,
+    /// Renegotiation asked for, refused (RFC 5246 7.2.2; tls12-1): a
+    /// warning, the connection goes on.
+    NoRenegotiation = 100,
     MissingExtension = 109,
     UnsupportedExtension = 110,
     /// A server that requires a client's certificate got none (k218-eap-1).
     CertificateRequired = 116,
+    /// ALPN: none of the client's protocols is one the server speaks
+    /// (RFC 7301 3.2; tls12-1).
+    NoApplicationProtocol = 120,
 }
 
 impl Alert {
@@ -212,12 +242,15 @@ impl Alert {
             Alert::UnknownCa => "a certificate signed by no one trusted",
             Alert::DecodeError => "a message that does not read",
             Alert::DecryptError => "a signature or Finished that does not check",
-            Alert::ProtocolVersion => "not TLS 1.3",
+            Alert::ProtocolVersion => "not a TLS version spoken here (1.3, or 1.2 where asked for)",
             Alert::InternalError => "a fault of its own",
+            Alert::InappropriateFallback => "a fallback to an older TLS than both sides speak",
             Alert::UserCanceled => "given up",
+            Alert::NoRenegotiation => "renegotiation, which is refused",
             Alert::MissingExtension => "an extension it must have is missing",
             Alert::UnsupportedExtension => "an extension it did not ask for",
             Alert::CertificateRequired => "no certificate from a client that must have one",
+            Alert::NoApplicationProtocol => "no application protocol both sides speak (ALPN)",
         }
     }
 }
@@ -231,8 +264,97 @@ pub enum Error {
     Received(u8),
     /// Application data before the handshake is done.
     NotReady,
-    /// Written after close().
+    /// Written after close(); or a TLS 1.2 connection's AES-GCM key has
+    /// sealed all it may (1.2 has no KeyUpdate), so it ended with
+    /// close_notify: a new connection is needed.
     Closed,
+    /// Not on this connection: the exporter and EAP-TLS's keys on a TLS
+    /// 1.2 one (tls12-1).
+    Unsupported,
+}
+
+/// A connection's TLS version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Version {
+    Tls12,
+    Tls13,
+}
+
+/// What a client offers beyond `ClientConfig` (tls12-1).
+#[derive(Clone, Debug, Default)]
+pub struct ClientOptions {
+    /// Offer TLS 1.2 as well as 1.3 (1.3 is always offered, and
+    /// preferred).
+    pub tls12: bool,
+    /// The application protocols offered (ALPN, RFC 7301), in the
+    /// client's order: each 1 to 255 bytes, none twice. Empty: none.
+    pub alpn: Vec<Vec<u8>>,
+}
+
+/// What a server takes beyond `ServerConfig` (tls12-1).
+#[derive(Clone, Debug, Default)]
+pub struct ServerOptions {
+    /// Take TLS 1.2 from a client that does not offer 1.3.
+    pub tls12: bool,
+    /// The application protocols it speaks (ALPN), in its order of
+    /// preference: the first a client offered is chosen; a client that
+    /// offers only others is refused (no_application_protocol). Empty: a
+    /// client's list is passed over.
+    pub alpn: Vec<Vec<u8>>,
+}
+
+/// Whether `list` is one ALPN may hold: 1 to 255 bytes a name, none
+/// twice, the whole under its 2-byte length.
+pub fn alpn_ok(list: &[Vec<u8>]) -> bool {
+    let total: usize = list.iter().map(|name| 1 + name.len()).sum();
+    let distinct = list.iter().enumerate().all(|(n, name)| !list[..n].contains(name));
+    list.iter().all(|name| (1..=255).contains(&name.len())) && distinct && total <= 0xFFFF - 2
+}
+
+/// A list of protocol names as ALPN's extension holds them (RFC 7301
+/// 3.1): none empty, and at least one.
+fn alpn_names(data: &[u8]) -> Result<Vec<&[u8]>, Alert> {
+    let mut reader = Reader::new(data);
+    let mut list = reader.vec16()?;
+    reader.end()?;
+    let mut names = Vec::new();
+    while !list.is_empty() {
+        let name = list.vec8()?.rest();
+        if name.is_empty() {
+            return Err(Alert::DecodeError);
+        }
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Err(Alert::DecodeError);
+    }
+    Ok(names)
+}
+
+/// A server's ALPN answer to `offered`: exactly one name, one offered.
+fn alpn_answer(offered: &[Vec<u8>], data: &[u8]) -> Result<Vec<u8>, Alert> {
+    match alpn_names(data)?[..] {
+        [name] if offered.iter().any(|ours| ours == name) => Ok(name.to_vec()),
+        _ => Err(Alert::IllegalParameter),
+    }
+}
+
+/// A server's ALPN answer: the extension, with the one name chosen.
+fn write_alpn(w: &mut Writer, name: &[u8]) {
+    w.u16(ALPN);
+    w.vector(2, |w| w.vector(2, |w| w.vector(1, |w| w.bytes(name))));
+}
+
+/// A server's choice among a client's ALPN list: its first that the
+/// client offered. None if the client sent none or the server has none;
+/// no_application_protocol if neither has one the other does.
+fn alpn_choose(ours: &[Vec<u8>], data: Option<&[u8]>) -> Result<Option<Vec<u8>>, Alert> {
+    let Some(data) = data else { return Ok(None) };
+    let theirs = alpn_names(data)?;
+    if ours.is_empty() {
+        return Ok(None);
+    }
+    ours.iter().find(|name| theirs.contains(&name.as_slice())).map(|name| Some(name.clone())).ok_or(Alert::NoApplicationProtocol)
 }
 
 /// Whom a client trusts to say who a server is.
@@ -381,6 +503,22 @@ enum State {
     WaitClientCertificate,
     WaitClientCertificateVerify,
     WaitClientFinished,
+    // TLS 1.2's (tls12-1), a client's: after the ServerHello, the
+    // server's Certificate, its ServerKeyExchange, then a
+    // CertificateRequest or ServerHelloDone (after a CertificateRequest,
+    // ServerHelloDone alone); its ChangeCipherSpec once our Finished is
+    // sent, then its Finished.
+    WaitCertificate12,
+    WaitServerKeyExchange12,
+    WaitServerHelloDone12,
+    WaitServerHelloDoneAfterRequest12,
+    WaitServerChangeCipherSpec12,
+    WaitServerFinished12,
+    // A server's: the ClientKeyExchange, then its ChangeCipherSpec (only
+    // once the master secret is made), then its Finished.
+    WaitClientKeyExchange12,
+    WaitClientChangeCipherSpec12,
+    WaitClientFinished12,
     // Either's.
     Connected,
     Failed(Error),
@@ -419,6 +557,18 @@ struct ClientSide {
     /// The extensions its ClientHello offered: the only ones a server
     /// may answer with (4.2).
     offered: Vec<u16>,
+    /// TLS 1.2 offered too (tls12-1); and, for this crate's tests alone,
+    /// TLS 1.2 only - a ClientHello as a 1.2 client sends it.
+    tls12: bool,
+    only12: bool,
+    /// The ALPN protocols offered.
+    alpn: Vec<Vec<u8>>,
+    /// The server's chain as it sent it, once it checked.
+    chain: Vec<Vec<u8>>,
+    /// TLS 1.2: the server's ECDHE group and point, from its
+    /// ServerKeyExchange; whether it sent a CertificateRequest.
+    server_share: Option<(u16, Vec<u8>)>,
+    requested12: bool,
 }
 
 /// The extensions a client of this crate offers.
@@ -443,6 +593,14 @@ struct ServerSide {
     /// CertificateVerify checks.
     client_chain: Vec<Vec<u8>>,
     client_key: Option<x509::PublicKey>,
+    /// TLS 1.2 taken (tls12-1); TLS 1.3 taken - false only in this
+    /// crate's tests, for a 1.2-only server.
+    tls12: bool,
+    tls13: bool,
+    /// The ALPN protocols it speaks, in its order.
+    alpn: Vec<Vec<u8>>,
+    /// TLS 1.2: the ECDHE group it chose.
+    group12: u16,
 }
 
 enum Side {
@@ -499,6 +657,23 @@ pub struct Connection<S: Suite> {
     /// (k218-eap-2), so that a caller can tell that from TLS's own
     /// internal_error.
     signer_refused: bool,
+    /// The version, once the ServerHello settled it.
+    version: Option<Version>,
+    /// The ALPN protocol agreed, if any.
+    alpn: Option<Vec<u8>>,
+    /// TLS 1.2 (tls12-1): the suite, both randoms, the master secret
+    /// (until both Finished check), the peer's keys until its
+    /// ChangeCipherSpec, the warnings taken in a row, the AES blocks
+    /// sealed under the write key (AES-GCM's bound), and whether that
+    /// bound was reached (close_notify sent, writes refused).
+    suite12: Option<tls12::CipherSuite>,
+    client_random: [u8; 32],
+    server_random: [u8; 32],
+    master12: [u8; tls12::MASTER],
+    pending_read: Option<Protection>,
+    warnings: u8,
+    blocks12: u64,
+    worn_out: bool,
     _suite: PhantomData<S>,
 }
 
@@ -508,6 +683,7 @@ impl<S: Suite> Drop for Connection<S> {
         keys::wipe(&mut self.server_handshake);
         keys::wipe(&mut self.master);
         keys::wipe(&mut self.exporter);
+        keys::wipe(&mut self.master12);
     }
 }
 
@@ -613,6 +789,16 @@ fn check_signature<S: Suite>(key: &x509::PublicKey, scheme: u16, content: &[u8],
     Ok(())
 }
 
+/// The AES blocks a TLS 1.2 record of `length` bytes costs its key: the
+/// content's, and one for the tag (RFC 8446 5.5's counting).
+fn blocks12(length: usize) -> u64 {
+    length.div_ceil(16) as u64 + 1
+}
+
+/// The most AES blocks a TLS 1.2 connection seals under one AES-GCM key:
+/// RFC 8446 5.5's bound is about 2^34.5.
+const BLOCKS_PER_KEY12: u64 = 1 << 34;
+
 /// A handshake message: its type, its length (3) and `body`.
 fn message(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + body.len());
@@ -643,6 +829,16 @@ impl<S: Suite> Connection<S> {
             closed: false,
             peer_closed: false,
             signer_refused: false,
+            version: None,
+            alpn: None,
+            suite12: None,
+            client_random: [0; 32],
+            server_random: [0; 32],
+            master12: [0; tls12::MASTER],
+            pending_read: None,
+            warnings: 0,
+            blocks12: 0,
+            worn_out: false,
             _suite: PhantomData,
         }
     }
@@ -650,7 +846,16 @@ impl<S: Suite> Connection<S> {
     /// A client: its ClientHello is ready to send at once (`take_output`).
     /// None if the name cannot be one a certificate has.
     pub fn client(config: ClientConfig) -> Option<Connection<S>> {
-        Connection::client_with(config, None)
+        Connection::client_with(config, None, ClientOptions::default(), false)
+    }
+
+    /// A client with options (tls12-1): TLS 1.2 offered beside 1.3, ALPN.
+    /// None, as `client`, or if the ALPN list is not one `alpn_ok` takes.
+    pub fn client_with_options(config: ClientConfig, options: ClientOptions) -> Option<Connection<S>> {
+        if !alpn_ok(&options.alpn) {
+            return None;
+        }
+        Connection::client_with(config, None, options, false)
     }
 
     /// A client with a certificate (k218-eap-1), sent if the server asks
@@ -662,10 +867,11 @@ impl<S: Suite> Connection<S> {
         if !fits || identity.chain.iter().any(|der| der.is_empty() || der.len() >= 1 << 24) {
             return None;
         }
-        Connection::client_with(config, Some(identity))
+        Connection::client_with(config, Some(identity), ClientOptions::default(), false)
     }
 
-    fn client_with(config: ClientConfig, identity: Option<ClientIdentity>) -> Option<Connection<S>> {
+    /// `only12`: a TLS 1.2 client, for this crate's tests of a server.
+    fn client_with(config: ClientConfig, identity: Option<ClientIdentity>, options: ClientOptions, only12: bool) -> Option<Connection<S>> {
         let name = config.name.strip_suffix('.').unwrap_or(&config.name);
         let labels_ok = name.split('.').all(|label| !label.is_empty() && label.len() <= 63);
         if name.is_empty() || name.len() > 253 || !labels_ok || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') {
@@ -673,8 +879,16 @@ impl<S: Suite> Connection<S> {
         }
         let mut random = config.random;
         let mut seed: [u8; 64] = random[128..].try_into().ok()?;
-        let (dk, _) = S::mlkem768_keypair(&seed);
+        let dk = (!only12).then(|| S::mlkem768_keypair(&seed).0);
         keys::wipe(&mut seed);
+        let tls12 = options.tls12 || only12;
+        let mut offered = OFFERED.to_vec();
+        if tls12 {
+            offered.extend_from_slice(&TLS12_ONLY);
+        }
+        if !options.alpn.is_empty() {
+            offered.push(ALPN);
+        }
         let mut side = ClientSide {
             name: String::from(name),
             trust: config.trust,
@@ -683,20 +897,29 @@ impl<S: Suite> Connection<S> {
             random: random[..32].try_into().ok()?,
             p256_seed: random[96..128].try_into().ok()?,
             p256: None,
-            mlkem: Some(dk),
+            mlkem: dk,
             // The hybrid's share and X25519's, for servers without ML-KEM
             // (without them a HelloRetryRequest would cost a round trip).
-            sent: alloc::vec![X25519MLKEM768, X25519],
+            // None from a 1.2 client.
+            sent: if only12 { Vec::new() } else { alloc::vec![X25519MLKEM768, X25519] },
             retry: None,
             session_id: random[32..64].to_vec(),
             key: None,
             requested: None,
             schemes: Vec::new(),
             identity,
-            offered: OFFERED.to_vec(),
+            offered,
+            tls12,
+            only12,
+            alpn: options.alpn,
+            chain: Vec::new(),
+            server_share: None,
+            requested12: false,
         };
+        let client_random = side.random;
         let shares = client_shares::<S>(&mut side).ok()?;
         let mut connection = Connection::new(Side::Client(side), State::WaitServerHello);
+        connection.client_random = client_random;
         let hello = connection.client_hello(&shares, None);
         keys::wipe(&mut random);
         connection.transcript.extend_from_slice(&hello);
@@ -707,16 +930,28 @@ impl<S: Suite> Connection<S> {
     /// A server, waiting for a ClientHello. None if the chain's leaf is not
     /// a certificate whose key is `seed`'s.
     pub fn server(config: ServerConfig) -> Option<Connection<S>> {
-        Connection::server_with(config, None)
+        Connection::server_with(config, None, ServerOptions::default(), true)
+    }
+
+    /// A server with options (tls12-1): TLS 1.2 taken from a client that
+    /// does not offer 1.3, ALPN. None, as `server`, or if the ALPN list is
+    /// not one `alpn_ok` takes.
+    pub fn server_with_options(mut config: ServerConfig, options: ServerOptions) -> Option<Connection<S>> {
+        if !alpn_ok(&options.alpn) {
+            config.key.wipe();
+            return None;
+        }
+        Connection::server_with(config, None, options, true)
     }
 
     /// A server that asks the client for its certificate (k218-eap-1), and
     /// checks it by `check`.
     pub fn server_asking_client(config: ServerConfig, check: ClientCheck) -> Option<Connection<S>> {
-        Connection::server_with(config, Some(check))
+        Connection::server_with(config, Some(check), ServerOptions::default(), true)
     }
 
-    fn server_with(mut config: ServerConfig, check: Option<ClientCheck>) -> Option<Connection<S>> {
+    /// `tls13` false: a TLS 1.2-only server, for this crate's tests.
+    fn server_with(mut config: ServerConfig, check: Option<ClientCheck>, options: ServerOptions, tls13: bool) -> Option<Connection<S>> {
         let leaf = x509::Certificate::parse(config.chain.first()?).ok()?;
         // The leaf's key must be the private key's: a server that signed
         // with another would be refused by every client.
@@ -739,6 +974,10 @@ impl<S: Suite> Connection<S> {
             check,
             client_chain: Vec::new(),
             client_key: None,
+            tls12: options.tls12 || !tls13,
+            tls13,
+            alpn: options.alpn,
+            group12: 0,
         };
         keys::wipe(&mut random);
         config.key.wipe();
@@ -784,12 +1023,48 @@ impl<S: Suite> Connection<S> {
         }
     }
 
+    /// The TLS version, once connected.
+    pub fn version(&self) -> Option<Version> {
+        self.version.filter(|_| self.state == State::Connected)
+    }
+
+    /// The IANA name of the cipher suite agreed, once connected.
+    pub fn suite_name(&self) -> Option<&'static str> {
+        match self.version()? {
+            Version::Tls13 => Some(tls12::name13(self.cipher)),
+            Version::Tls12 => self.suite12.map(|suite| suite.name),
+        }
+    }
+
+    /// The application protocol agreed by ALPN, once connected; None if
+    /// none was.
+    pub fn alpn(&self) -> Option<&[u8]> {
+        self.alpn.as_deref().filter(|_| self.state == State::Connected)
+    }
+
+    /// A client's: the server's certificates (DER, the leaf first) as it
+    /// sent them, once connected - a chain that checked. Empty before, and
+    /// on a server (see `client_certificate`).
+    pub fn peer_certificates(&self) -> &[Vec<u8>] {
+        match &self.side {
+            Side::Client(client) if self.state == State::Connected => &client.chain,
+            _ => &[],
+        }
+    }
+
+    /// Whether a TLS 1.2 connection's AES-GCM write key has sealed all it
+    /// may: close_notify was sent, writes are refused, reading goes on.
+    pub fn worn_out(&self) -> bool {
+        self.worn_out
+    }
+
     /// The exporter (7.5): `out.len()` bytes for `label` and `context`,
     /// the same at both ends of this connection and at no other. Only once
     /// connected. `label` at most 249 bytes, `out` at most 8160.
     pub fn export(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
         match self.state {
             State::Failed(error) => return Err(error),
+            State::Connected if self.version == Some(Version::Tls12) => return Err(Error::Unsupported),
             State::Connected => {}
             _ => return Err(Error::NotReady),
         }
@@ -851,6 +1126,17 @@ impl<S: Suite> Connection<S> {
             State::Connected => {}
             _ => return Err(Error::NotReady),
         }
+        // TLS 1.2 has no KeyUpdate: an AES-GCM key that would pass its
+        // bound ends the writing side first (docs/design/tls12.md).
+        let gcm = self.write.as_ref().is_some_and(|write| matches!(write.cipher(), Cipher::Aes128Gcm | Cipher::Aes256Gcm));
+        if self.version == Some(Version::Tls12) && gcm {
+            let needed: u64 = data.chunks(RECORD_MAX).map(|piece| blocks12(piece.len())).sum();
+            if self.blocks12.saturating_add(needed) > BLOCKS_PER_KEY12 {
+                self.worn_out = true;
+                self.close();
+                return Err(Error::Closed);
+            }
+        }
         for piece in data.chunks(RECORD_MAX) {
             self.seal(APPLICATION_DATA, piece)?;
         }
@@ -885,7 +1171,9 @@ impl<S: Suite> Connection<S> {
             let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
             // A protected record may be 256 bytes longer than its
             // content; one in the clear, not (5.1, 5.2).
-            let protected = header[0] == APPLICATION_DATA && self.read.is_some();
+            // In TLS 1.2 every record is protected once the read side has
+            // switched (tls12-1).
+            let protected = self.read.is_some() && (header[0] == APPLICATION_DATA || self.version == Some(Version::Tls12));
             if length > RECORD_MAX + if protected { 256 } else { 0 } {
                 break Err(Alert::RecordOverflow);
             }
@@ -924,7 +1212,7 @@ impl<S: Suite> Connection<S> {
     }
 
     fn send_alert(&mut self, alert: Alert) -> Result<(), Error> {
-        let level = if matches!(alert, Alert::CloseNotify | Alert::UserCanceled) { 1 } else { 2 };
+        let level = if matches!(alert, Alert::CloseNotify | Alert::UserCanceled | Alert::NoRenegotiation) { 1 } else { 2 };
         let body = [level, alert as u8];
         if self.write.is_some() {
             self.seal(ALERT, &body)
@@ -949,6 +1237,13 @@ impl<S: Suite> Connection<S> {
     /// A protected record of `kind`: the write keys moved on first if
     /// they have protected as many as they may.
     fn seal(&mut self, kind: u8, content: &[u8]) -> Result<(), Error> {
+        if self.version == Some(Version::Tls12) {
+            let Some(write) = self.write.as_mut() else { return Err(Error::Sent(Alert::InternalError)) };
+            if matches!(write.cipher(), Cipher::Aes128Gcm | Cipher::Aes256Gcm) {
+                self.blocks12 += blocks12(content.len());
+            }
+            return write.seal::<S>(kind, content, &mut self.outgoing).map_err(Error::Sent);
+        }
         if kind == APPLICATION_DATA && self.write.as_ref().is_some_and(|write| write.sequence() >= keys::RECORDS_PER_KEY) {
             self.seal(HANDSHAKE, &message(KEY_UPDATE, &[0]))?;
             if let Some(write) = self.write.as_mut() {
@@ -973,6 +1268,9 @@ impl<S: Suite> Connection<S> {
 
     /// One record.
     fn record(&mut self, header: &[u8; 5], body: &mut [u8]) -> Result<(), Alert> {
+        if self.version == Some(Version::Tls12) {
+            return self.record12(header, body);
+        }
         // A handshake message begun goes on in the next record, with
         // nothing else between (5.1).
         let mid_message = !self.messages.is_empty();
@@ -1013,7 +1311,13 @@ impl<S: Suite> Connection<S> {
     }
 
     fn alert(&mut self, content: &[u8]) -> Result<(), Alert> {
-        let &[_level, description] = content else { return Err(Alert::DecodeError) };
+        let &[level, description] = content else { return Err(Alert::DecodeError) };
+        // TLS 1.2 (tls12-1): a warning unrecognized_name, which misconfigured
+        // servers send, or user_canceled, passed over - at most 4 in a row.
+        if self.version == Some(Version::Tls12) && ((level == 1 && description == 112) || description == 90) {
+            self.warnings += 1;
+            return if self.warnings > 4 { Err(Alert::UnexpectedMessage) } else { Ok(()) };
+        }
         match description {
             0 => {
                 self.peer_closed = true;
@@ -1064,14 +1368,36 @@ impl<S: Suite> Connection<S> {
         let kind = whole[0];
         let body = &whole[4..];
         match (self.state, kind) {
-            (State::WaitServerHello | State::WaitSecondServerHello, SERVER_HELLO) => self.server_hello(whole).map(|()| true),
+            (State::WaitServerHello | State::WaitSecondServerHello, SERVER_HELLO) => self.server_hello(whole),
+            (State::WaitCertificate12, CERTIFICATE) => self.certificate12(whole).map(|()| false),
+            (State::WaitServerKeyExchange12, SERVER_KEY_EXCHANGE) => self.server_key_exchange12(whole).map(|()| false),
+            (State::WaitServerHelloDone12, CERTIFICATE_REQUEST) => self.certificate_request12(whole).map(|()| false),
+            (State::WaitServerHelloDone12 | State::WaitServerHelloDoneAfterRequest12, SERVER_HELLO_DONE) => self.server_hello_done12(whole).map(|()| false),
+            (State::WaitServerFinished12, FINISHED) => self.server_finished12(whole).map(|()| false),
+            (State::WaitClientKeyExchange12, CLIENT_KEY_EXCHANGE) => self.client_key_exchange12(whole).map(|()| false),
+            (State::WaitClientFinished12, FINISHED) => self.client_finished12(whole).map(|()| false),
+            // Renegotiation, refused (RFC 5746; tls12-1): a server's
+            // HelloRequest or a client's ClientHello after a 1.2 handshake
+            // is answered with a warning and passed over - never put in a
+            // transcript (RFC 5246 7.4.1.1).
+            (State::Connected, HELLO_REQUEST) if self.version == Some(Version::Tls12) && matches!(self.side, Side::Client(_)) => {
+                if !body.is_empty() {
+                    return Err(Alert::DecodeError);
+                }
+                self.send_alert(Alert::NoRenegotiation).map_err(|_| Alert::InternalError)?;
+                Ok(false)
+            }
+            (State::Connected, CLIENT_HELLO) if self.version == Some(Version::Tls12) && matches!(self.side, Side::Server(_)) => {
+                self.send_alert(Alert::NoRenegotiation).map_err(|_| Alert::InternalError)?;
+                Ok(false)
+            }
             (State::WaitEncryptedExtensions, ENCRYPTED_EXTENSIONS) => {
                 let mut reader = Reader::new(body);
                 let extensions = codec::extensions(&mut reader)?;
                 reader.end()?;
                 let Side::Client(client) = &self.side else { return Err(Alert::InternalError) };
                 for &(kind, data) in &extensions {
-                    if NOT_ENCRYPTED.contains(&kind) {
+                    if NOT_ENCRYPTED.contains(&kind) || TLS12_ONLY.contains(&kind) {
                         return Err(Alert::IllegalParameter);
                     }
                     if !client.offered.contains(&kind) {
@@ -1082,6 +1408,8 @@ impl<S: Suite> Connection<S> {
                         return Err(Alert::DecodeError);
                     }
                 }
+                let answer = extensions.iter().find(|&&(kind, _)| kind == ALPN).map(|&(_, data)| alpn_answer(&client.alpn, data)).transpose()?;
+                self.alpn = answer;
                 self.transcript.extend_from_slice(whole);
                 self.state = State::WaitCertificateOrRequest;
                 Ok(false)
@@ -1124,7 +1452,7 @@ impl<S: Suite> Connection<S> {
             (State::WaitClientCertificate, CERTIFICATE) => self.client_certificate_came(whole).map(|()| false),
             (State::WaitClientCertificateVerify, CERTIFICATE_VERIFY) => self.client_certificate_verify(whole).map(|()| false),
             (State::WaitClientFinished, FINISHED) => self.client_finished(whole).map(|()| true),
-            (State::Connected, NEW_SESSION_TICKET) if matches!(self.side, Side::Client(_)) => {
+            (State::Connected, NEW_SESSION_TICKET) if matches!(self.side, Side::Client(_)) && self.version == Some(Version::Tls13) => {
                 // Resumption is not done here: read, and passed over.
                 let mut reader = Reader::new(body);
                 reader.take(8)?; // lifetime, age_add
@@ -1136,7 +1464,7 @@ impl<S: Suite> Connection<S> {
                 reader.end()?;
                 Ok(false)
             }
-            (State::Connected, KEY_UPDATE) => {
+            (State::Connected, KEY_UPDATE) if self.version == Some(Version::Tls13) => {
                 let requested = match body {
                     [0] => false,
                     [1] => true,
@@ -1195,8 +1523,15 @@ impl<S: Suite> Connection<S> {
         w.bytes(&client.random);
         w.vector(1, |w| w.bytes(&client.session_id));
         w.vector(2, |w| {
-            for cipher in Cipher::ALL {
-                w.u16(cipher.code());
+            if !client.only12 {
+                for cipher in Cipher::ALL {
+                    w.u16(cipher.code());
+                }
+            }
+            if client.tls12 {
+                for suite in tls12::SUITES {
+                    w.u16(suite.code);
+                }
             }
         });
         w.vector(1, |w| w.u8(0));
@@ -1215,7 +1550,10 @@ impl<S: Suite> Connection<S> {
             w.vector(2, |w| {
                 w.vector(2, |w| {
                     for group in GROUPS {
-                        w.u16(group);
+                        // A 1.2 client has no use for a 1.3 group.
+                        if !(client.only12 && group == X25519MLKEM768) {
+                            w.u16(group);
+                        }
                     }
                 })
             });
@@ -1227,19 +1565,51 @@ impl<S: Suite> Connection<S> {
                     }
                 })
             });
-            w.u16(SUPPORTED_VERSIONS);
-            w.vector(2, |w| w.vector(1, |w| w.u16(TLS13)));
-            w.u16(KEY_SHARE);
-            w.vector(2, |w| {
+            // A 1.2 client (this crate's tests) sends neither: as the 1.2
+            // clients before 1.3 did.
+            if !client.only12 {
+                w.u16(SUPPORTED_VERSIONS);
                 w.vector(2, |w| {
-                    for share in shares {
-                        share.write(w);
-                    }
-                })
-            });
+                    w.vector(1, |w| {
+                        w.u16(TLS13);
+                        if client.tls12 {
+                            w.u16(TLS12);
+                        }
+                    })
+                });
+                w.u16(KEY_SHARE);
+                w.vector(2, |w| {
+                    w.vector(2, |w| {
+                        for share in shares {
+                            share.write(w);
+                        }
+                    })
+                });
+            }
             if let Some(cookie) = cookie {
                 w.u16(COOKIE);
                 w.vector(2, |w| w.vector(2, |w| w.bytes(cookie)));
+            }
+            // TLS 1.2's (tls12-1): the extended master secret (empty), the
+            // renegotiation indication (an empty renegotiated_connection),
+            // uncompressed points only.
+            if client.tls12 {
+                w.u16(EXTENDED_MASTER_SECRET);
+                w.vector(2, |_| {});
+                w.u16(RENEGOTIATION_INFO);
+                w.vector(2, |w| w.vector(1, |_| {}));
+                w.u16(EC_POINT_FORMATS);
+                w.vector(2, |w| w.vector(1, |w| w.u8(0)));
+            }
+            if !client.alpn.is_empty() {
+                w.u16(ALPN);
+                w.vector(2, |w| {
+                    w.vector(2, |w| {
+                        for name in &client.alpn {
+                            w.vector(1, |w| w.bytes(name));
+                        }
+                    })
+                });
             }
         });
         message(CLIENT_HELLO, &w.bytes)
@@ -1247,7 +1617,8 @@ impl<S: Suite> Connection<S> {
 
     /// A ServerHello, or a HelloRetryRequest (a ServerHello with
     /// RETRY_RANDOM).
-    fn server_hello(&mut self, whole: &[u8]) -> Result<(), Alert> {
+    /// Returns whether the keys it is read with changed (1.3's do).
+    fn server_hello(&mut self, whole: &[u8]) -> Result<bool, Alert> {
         let mut reader = Reader::new(&whole[4..]);
         if reader.u16()? != LEGACY_VERSION {
             return Err(Alert::ProtocolVersion);
@@ -1256,11 +1627,17 @@ impl<S: Suite> Connection<S> {
         let session_id = reader.vec8()?.rest();
         let cipher = reader.u16()?;
         let compression = reader.u8()?;
-        let extensions = codec::extensions(&mut reader)?;
+        // A 1.2 ServerHello may end here, with no extensions at all.
+        let extensions = if reader.is_empty() { Vec::new() } else { codec::extensions(&mut reader)? };
         reader.end()?;
-        let version = extensions.iter().find(|&&(kind, _)| kind == SUPPORTED_VERSIONS);
-        if version.map(|&(_, data)| data) != Some(&[0x03, 0x04][..]) {
-            return Err(Alert::ProtocolVersion);
+        match extensions.iter().find(|&&(kind, _)| kind == SUPPORTED_VERSIONS) {
+            Some(&(_, data)) if data == [0x03, 0x04] => {}
+            // Another version in it - 0x0303 too (4.2.1).
+            Some(_) => return Err(Alert::IllegalParameter),
+            None => {
+                let random: [u8; 32] = random.try_into().map_err(|_| Alert::DecodeError)?;
+                return self.server_hello12(whole, random, session_id.len(), cipher, compression, &extensions).map(|()| false);
+            }
         }
         let Side::Client(client) = &mut self.side else { return Err(Alert::InternalError) };
         if session_id != client.session_id.as_slice() || compression != 0 {
@@ -1268,7 +1645,7 @@ impl<S: Suite> Connection<S> {
         }
         let suite = Cipher::from_code(cipher).ok_or(Alert::IllegalParameter)?;
         if random == RETRY_RANDOM {
-            return self.hello_retry(whole, cipher, &extensions);
+            return self.hello_retry(whole, cipher, &extensions).map(|()| false);
         }
         // After a HelloRetryRequest: its cipher suite (4.1.4). The group:
         // one the ClientHello sent a share of.
@@ -1288,6 +1665,8 @@ impl<S: Suite> Connection<S> {
                     chosen = Some((group, share.vec16()?.rest()));
                     share.end()?;
                 }
+                // TLS 1.2's and EncryptedExtensions' own: not here (4.2).
+                kind if TLS12_ONLY.contains(&kind) || kind == ALPN => return Err(Alert::IllegalParameter),
                 // Not offered (pre_shared_key among them): not to be sent.
                 _ => return Err(Alert::UnsupportedExtension),
             }
@@ -1332,10 +1711,11 @@ impl<S: Suite> Connection<S> {
         client.mlkem = None;
         client.session_id = Vec::new();
         self.cipher = suite;
+        self.version = Some(Version::Tls13);
         self.transcript.extend_from_slice(whole);
         self.handshake_keys(&mut shared);
         self.state = State::WaitEncryptedExtensions;
-        Ok(())
+        Ok(true)
     }
 
     /// A HelloRetryRequest (4.1.4): the server wants a share of another
@@ -1364,6 +1744,7 @@ impl<S: Suite> Connection<S> {
                     }
                     cookie = Some(value.to_vec());
                 }
+                kind if TLS12_ONLY.contains(&kind) || kind == ALPN => return Err(Alert::IllegalParameter),
                 _ => return Err(Alert::UnsupportedExtension),
             }
             reader.end()?;
@@ -1419,6 +1800,7 @@ impl<S: Suite> Connection<S> {
             Trust::Anyone => x509::PublicKey::Ed25519([0; 32]),
         };
         client.key = Some(key);
+        client.chain = chain.iter().map(|der| der.to_vec()).collect();
         self.transcript.extend_from_slice(whole);
         self.state = State::WaitCertificateVerify;
         Ok(())
@@ -1520,8 +1902,9 @@ impl<S: Suite> Connection<S> {
 
     fn client_hello_came(&mut self, whole: &[u8]) -> Result<(), Alert> {
         let mut reader = Reader::new(&whole[4..]);
-        reader.u16()?; // legacy_version: supported_versions says
-        reader.take(32)?;
+        // legacy_version: only where supported_versions is not there (4.2.1).
+        let legacy = reader.u16()?;
+        let client_random: [u8; 32] = reader.take(32)?.try_into().map_err(|_| Alert::DecodeError)?;
         let session_id = reader.vec8()?.rest();
         if session_id.len() > 32 {
             return Err(Alert::IllegalParameter);
@@ -1531,24 +1914,48 @@ impl<S: Suite> Connection<S> {
         while !suites.is_empty() {
             offered.push(suites.u16()?);
         }
-        if reader.vec8()?.rest() != [0] {
+        let compression = reader.vec8()?.rest();
+        // A 1.2 ClientHello may end here, with no extensions.
+        let extensions = if reader.is_empty() { Vec::new() } else { codec::extensions(&mut reader)? };
+        reader.end()?;
+        let find = |kind: u16| extensions.iter().find(|&&(found, _)| found == kind).map(|&(_, data)| data);
+        let Side::Server(server) = &self.side else { return Err(Alert::InternalError) };
+        let (take12, take13) = (server.tls12, server.tls13);
+        let tls13 = match find(SUPPORTED_VERSIONS) {
+            Some(data) => {
+                let mut reader = Reader::new(data);
+                let mut versions = reader.vec8()?;
+                reader.end()?;
+                let (mut has13, mut has12) = (false, false);
+                while !versions.is_empty() {
+                    match versions.u16()? {
+                        TLS13 => has13 = true,
+                        TLS12 => has12 = true,
+                        _ => {}
+                    }
+                }
+                if has13 && take13 {
+                    true
+                } else if has12 && take12 {
+                    false
+                } else {
+                    return Err(Alert::ProtocolVersion);
+                }
+            }
+            None if legacy >= TLS12 && take12 => false,
+            None => return Err(Alert::ProtocolVersion),
+        };
+        if !tls13 {
+            return self.client_hello12(whole, client_random, &offered, compression, &extensions);
+        }
+        if compression != [0] {
             return Err(Alert::IllegalParameter);
         }
-        let extensions = codec::extensions(&mut reader)?;
-        reader.end()?;
         // pre_shared_key, if there, is the last (4.2.11).
         if extensions.iter().position(|&(kind, _)| kind == PRE_SHARED_KEY).is_some_and(|at| at + 1 != extensions.len()) {
             return Err(Alert::IllegalParameter);
         }
-        let find = |kind: u16| extensions.iter().find(|&&(found, _)| found == kind).map(|&(_, data)| data);
-        let mut versions = Reader::new(find(SUPPORTED_VERSIONS).ok_or(Alert::ProtocolVersion)?).vec8()?;
-        let mut tls13 = false;
-        while !versions.is_empty() {
-            tls13 |= versions.u16()? == TLS13;
-        }
-        if !tls13 {
-            return Err(Alert::ProtocolVersion);
-        }
+        let chosen = alpn_choose(&server.alpn, find(ALPN))?;
         self.cipher = Cipher::ALL.into_iter().find(|cipher| offered.contains(&cipher.code())).ok_or(Alert::HandshakeFailure)?;
         let list16 = |data: Option<&[u8]>| -> Result<Vec<u16>, Alert> {
             let mut reader = Reader::new(data.ok_or(Alert::MissingExtension)?);
@@ -1623,6 +2030,7 @@ impl<S: Suite> Connection<S> {
         keys::wipe(&mut server.secret);
         keys::wipe(&mut server.mlkem_random);
         let random = server.random;
+        self.version = Some(Version::Tls13);
         self.transcript.extend_from_slice(whole);
 
         // ServerHello, in the clear.
@@ -1643,9 +2051,16 @@ impl<S: Suite> Connection<S> {
         self.plain_record(HANDSHAKE, &hello);
         self.handshake_keys(&mut shared);
 
-        // EncryptedExtensions (none), Certificate, CertificateVerify,
-        // Finished: protected.
-        let mut flight = message(ENCRYPTED_EXTENSIONS, &[0, 0]);
+        // EncryptedExtensions (ALPN's answer, or none), Certificate,
+        // CertificateVerify, Finished: protected.
+        let mut w = Writer::new();
+        w.vector(2, |w| {
+            if let Some(name) = &chosen {
+                write_alpn(w, name);
+            }
+        });
+        self.alpn = chosen;
+        let mut flight = message(ENCRYPTED_EXTENSIONS, &w.bytes);
         self.transcript.extend_from_slice(&flight);
         let Side::Server(server) = &self.side else { return Err(Alert::InternalError) };
         // A client's certificate asked for (4.3.2): an empty context, and
@@ -1784,3 +2199,5 @@ impl<S: Suite> Connection<S> {
 mod rfc8448;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests12;

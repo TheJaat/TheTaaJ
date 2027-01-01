@@ -32,7 +32,7 @@ impl<S: Suite> Connection<S> {
         reader.vec16().unwrap();
         reader.vec8().unwrap();
         let offered = codec::extensions(&mut reader).unwrap().into_iter().map(|(kind, _)| kind).collect();
-        let side = ClientSide { name: String::from("server"), trust: Trust::Anyone, now: NOW, secret, random: [0; 32], p256_seed: [0; 32], p256: None, mlkem: None, sent: alloc::vec![X25519], retry: None, session_id, key: None, requested: None, schemes: Vec::new(), identity: None, offered };
+        let side = ClientSide { name: String::from("server"), trust: Trust::Anyone, now: NOW, secret, random: [0; 32], p256_seed: [0; 32], p256: None, mlkem: None, sent: alloc::vec![X25519], retry: None, session_id, key: None, requested: None, schemes: Vec::new(), identity: None, offered, tls12: false, only12: false, alpn: Vec::new(), chain: Vec::new(), server_share: None, requested12: false };
         let mut connection = Connection::new(Side::Client(side), State::WaitServerHello);
         connection.transcript.extend_from_slice(hello);
         connection

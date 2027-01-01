@@ -89,6 +89,7 @@ pub fn describe(error: Error) -> String {
         Error::Received(alert) => format!("the server ended the connection (alert {alert})"),
         Error::NotReady => String::from("not connected yet"),
         Error::Closed => String::from("closed"),
+        Error::Unsupported => String::from("not on this connection"),
     }
 }
 
