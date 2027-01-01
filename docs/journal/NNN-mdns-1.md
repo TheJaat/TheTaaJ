@@ -45,6 +45,7 @@ docs/design/mdns.md, written first and reviewed by an independent reviewer (the 
 - `mdnsd` (user/src/bin/mdnsd.rs, mdnsd.service): binds the socket (again each second while net is away), polls the interfaces every 2 s (the IPv6 link-local address once preferred), watches `mdns.announce` and `mdns.name`, serves `mdns` (questions) and `mdns.publish` (a service announced while its channel stays open). Started after net; `when card usb`, `unless recovery`. init makes its channels (`net.mdns.in`, `mdns.in`, `mdns.publish.in`), and closes them where it will not run.
 - `mdns` goes to every session (the console's USER_NAMES, SSH's REMOTE_NAMES, the shell's and logind's service files); `mdns.publish` is ADMIN_ONLY. `mdns.` settings are guarded (servicefile's GUARDED_PREFIXES).
 - The resolver (`Net::resolve_family`, so libc's `getaddrinfo` and every program): a `.local` name after /etc/hosts goes to mdnsd, waited 4 s, and never to the unicast name server. `ping` takes names.
+- The programs that take a host name from their user are given `mdns` by their manifests (ping, ssh, browse, netsurf, mail, git, cargo, python3, cnet; bug 5).
 - `dns-sd` (Apple's words): `-B TYPE [-t S]`, `-L INSTANCE TYPE`, `-G v4|v6|v4v6 NAME`, `-R INSTANCE TYPE PORT [K=V...]` (administrators), `-S`.
 
 ### Printing: the `ipp` crate and `print`
@@ -69,6 +70,10 @@ All 27 taken as said (17 as *Not done*); 2 minor and 6 nits, all taken:
 - **Minor:** mDNS unicast could go to the network's broadcast address (a legacy query "from" 10.0.2.255 answered to everyone) - net's `send_udp_as` refuses the network's own and broadcast addresses, and the engine takes neither as a source on the link; with `-u`, the plain-IPP fallback took the `_ipp._tcp` service of the same name, which anyone on the link can advertise pointing elsewhere - now used only if it names the same machine (host and addresses), otherwise said and not used.
 - **Nits:** the tie-break test now has the mirror case (theirs smaller: we take the name), which the old code failed; the servicefile test now checks `named`'s tuple form, not any mention of the name; a cached record wanted by a question that starts after its refresh times is refreshed again (§5.2); a name's `Display` escapes bidi and zero-width characters too; the design's rate figure; this journal's wording (what ran, below).
 
+### The code, round 3 (the same reviewer)
+
+Round 2's fixes clean; 3 minor and 2 nits, all taken: `uses mdns` taken back from tcpsend, udpsend and tlsget (IPv4 literals only) and lldb (gdb-remote to 127.0.0.1); the fuzz target that could not build written up (bug 7) and the fuzz and coverage runs recorded; the boots recorded below; the boot test's crash check also catches a kernel panic, a CPU exception and net or mdnsd restarted; `KEY_MDNS` 12 and 13, not 10 (net-fast-4's shard key `KEY_CONNECTS`, on its branches) - the check's comment now says which port's keys it lists.
+
 ## Not done
 
 - Announcing off on **public networks**: TheTaaJ has no network profile yet; announcing is off by default and an administrator's setting. When a profile exists, mdnsd watches it.
@@ -88,13 +93,26 @@ All 27 taken as said (17 as *Not done*); 2 minor and 6 nits, all taken:
    - *Evidence:* the first build of `user64` after main was merged in warned "unreachable pattern" at `KEY_MDNS_SOCKET => service.mdns_message(..)` in net.rs: `KEY_USB_INFO | KEY_WLAN_INFO` matched first.
    - *Cause:* `KEY_MDNS` (7) and `KEY_MDNS_SOCKET` (8) were chosen when 7 and 8 were free; main then gave 7 to the fourth card's frames (k218-sim-1's `KEY_FRAMES_4`) and 8 to the Wi-Fi station's INFO answer (`KEY_WLAN_INFO`). mdnsd's datagrams would never have been read, and a fourth card's frames would have been taken as `net.mdns` requests (harmless after `may_ask`, but the card's frames lost). The compiler saw only the second: the frames' keys are matched through `KEY_FRAMES_OF`, not by pattern.
    - *Fix:* 10 and 11; and a compile-time check in net.rs that every fixed key of the port differs and is below the slots' ranges.
-   - *Proof:* `make user64` builds without the warning; the check fails the build if 7 is put back (tried by hand, then undone).
+   - *Proof:* `make user64` builds without the warning (then 10 and 11; 12 and 13 since review 3, 10 being net-fast-4's shard key); the check fails the build if 7 is put back (tried by hand, then undone).
+5. **`ping NAME.local` found no address** (and so would every program but dns-sd and print).
+   - *Evidence:* the first `mdns64-test` boot: `[registry] ping asked for "mdns": it is not in its namespace`, then `ping: linuxpeer.local: no address found for the name` - while `dns-sd -G v4 linuxpeer.local` had just found 10.0.2.2.
+   - *Cause:* the resolver asks mdnsd through the name `mdns`, and a program started by the shell has only its manifest's names; only dns-sd's and print's manifests said `uses mdns`.
+   - *Fix:* `uses mdns` in the manifests of the programs that take a host name from their user: ping, ssh, browse, netsurf, mail, git, cargo, python3 and cnet (getaddrinfo). Not servers, timesync, pkg, lldb (gdb-remote to 127.0.0.1), the network's test programs, nor tcpsend, udpsend and tlsget (IPv4 literals only; review 3) - asking only, but not given where not needed.
+   - *Proof:* the second boot: `linuxpeer.local is 10.0.2.2` and ping's answers (below).
+6. **The boot test's own checks** (test bugs): "something crashed" matched the self-tests' crashes on purpose (peek, cli, port, memro, gs, echod), long before the test's first step; and "reached the end" matched the shell's copy of the typed `echo == end ==`. Now only lines from the first step's output on are checked for `panicked`, `killed:` or a crash report, and the end is the echo's own line. And the hostile sender's ghost answers ran 12 s from the step's start: on a loaded host (two boots at once) the second question began after them, and `ghost2.local` was not found - mdnsd keeps only answers a question is open for, as designed; the answers now go on until the next step starts. Also: mdnsd now says in the log which name it took (`this machine is taaj-2.local on the link`), which the test checks - a user had no way to learn the rename but `dns-sd -S`.
+7. **The fuzz target `mdns` did not build** (as committed first).
+   - *Evidence:* `tools/fuzz.sh run 60 mdns ipp`: `error[E0069]: return type is not ()` at fuzz/src/bin/mdns.rs:13 - `fuzz_target!`'s function returns an i32.
+   - *Cause:* `else { return }` in the target's body; the target had been written but not built, and fuzz/Cargo.lock lacked the two crates.
+   - *Fix:* `return 0`, as the other targets; the lock file updated.
+   - *Proof:* the fuzz runs below: both targets built and ran 60 s each without a crash.
 
 ## Tests (only what ran)
 
 On MaK-WSL, 2027-01-01, each under the build lock (the machine shared with about nine other sessions).
 
 - **Host tests:** `mdns` 45 passed (the reader, writer, cache with a fake clock, querier, responder - probing, the tie-break both ways, conflicts and renames, announcing, answering, known answers, §7.3, TC, legacy unicast, goodbyes, rate limits, the packet-size checks, escaping); `ipp` 11 passed (RFC 8010's examples - Print-Job and its answer, Get-Printer-Attributes, collections - byte for byte, hostile input, PWG Raster both ways, code 128, a page a line at a time); `net` 229 and 13 passed (multicast taken only while bound, TTL 255, on-link unicast only, no broadcast, IPv6 link-local pinned, fragments to the group dropped, `net.mdns`'s three requests); servicefile's `user_files` 10 passed (every handle granted or served is in init's `named`); `kernel/abi` 166 passed (MdnsDatagram).
+- **Coverage** (`tools/coverage.py mdns ipp net`): mdns 95.9% of 1479 lines, ipp 90.0% of 429, net 97.3% (its floor 97); the floors `mdns 95` and `ipp 90` added to tools/coverage-floor.
+- **Fuzz** (`tools/fuzz.sh run 60 mdns ipp`, 2 jobs each): mdns 60 s, 2232 edges, corpus 133, no crash; ipp 60 s, 602 edges, corpus 608, no crash. (`fuzz.sh run` with targets named now builds only those: the whole build stopped on `bt_classic`, broken on main, not this step's.)
 - **Build:** `make user64` (mdnsd, dns-sd, print, net, init), without warnings after bug 4; `make idl-check`.
 
 ## Testing note

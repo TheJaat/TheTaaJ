@@ -39,3 +39,5 @@ tools/mkiso 88
 fat 93
 ext4 87
 ntfs 90
+mdns 95
+ipp 90

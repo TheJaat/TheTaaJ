@@ -10,7 +10,7 @@ use mdns::name::Name;
 use mdns::wire::{self, Writer};
 
 fuzz::fuzz_target!(|data: &[u8]| {
-    let Some((&choice, packet)) = data.split_first() else { return };
+    let Some((&choice, packet)) = data.split_first() else { return 0 };
     if let Ok(message) = wire::parse(packet) {
         // What is read can be written, and reads back.
         let mut writer = Writer::new(message.id, message.flags, 9000);

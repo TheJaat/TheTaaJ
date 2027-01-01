@@ -5,7 +5,7 @@
 #
 #   tools/fuzz.sh build             builds every target
 #   tools/fuzz.sh run [SECONDS] [TARGET...]
-#                                   each target (default: all) for
+#                                   each target (default: all; named, only they are built) for
 #                                   SECONDS (default 60), one after
 #                                   another, FUZZ_JOBS processes each
 #   tools/fuzz.sh list              the targets
@@ -38,8 +38,11 @@ library() {
     return 1
 }
 
-build() {
+build() { # build [TARGET...]: those only (mdns-1: another target's
+    # break need not stop a run of these), or every target
     lib=$(library) || exit 1
+    bins=--bins
+    [ $# -gt 0 ] && bins=$(printf -- ' --bin %s' "$@")
     # sancov: a counter on every branch, the table of where they are, and
     # the comparisons' operands - what libFuzzer steers by (the flags
     # `cargo fuzz` gives). With --target, they reach the targets and the
@@ -47,7 +50,7 @@ build() {
     RUSTFLAGS="-C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=4 \
 -C llvm-args=-sanitizer-coverage-inline-8bit-counters -C llvm-args=-sanitizer-coverage-pc-table \
 -C llvm-args=-sanitizer-coverage-trace-compares -C link-arg=$lib -C link-arg=-lstdc++ --cfg fuzzing" \
-        cargo build --release --quiet --target $TRIPLE --bins
+        cargo build --release --quiet --target $TRIPLE $bins
 }
 
 # A target's first inputs, when its corpus is empty: what the build
@@ -734,7 +737,8 @@ run)
     seconds=${2:-60}
     shift $(( $# < 2 ? $# : 2 ))
     list=${*:-$(targets)}
-    build || exit 1
+    # Only the targets named, when named.
+    build "$@" || exit 1
     # FUZZ_JOBS processes (default a quarter of the CPUs: by day, other
     # sessions' timed boots share the machine; at night, more).
     jobs=${FUZZ_JOBS:-$(( $(nproc) > 4 ? $(nproc) / 4 : 1 ))}

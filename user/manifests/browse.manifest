@@ -2,4 +2,6 @@
 # shows (only read), and TCP connections out for pages fetched (browse-3; docs/browser.md: a page gets nothing else).
 uses windows
 uses net
+# NAME.local names of the link, through mdnsd (mdns-1): asking only.
+uses mdns
 uses files from files.look

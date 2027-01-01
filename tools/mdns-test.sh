@@ -191,9 +191,12 @@ group = ("224.0.0.251", 5353)
 if not wait("== ghost =="):
     sys.exit("no ghost step")
 # ghost.local from a packet whose IP TTL is 1 (off the link, or not
-# mDNS): never believed. ghost2.local at 255: believed.
-end = time.time() + 12
-while time.time() < end:
+# mDNS): never believed. ghost2.local at 255: believed. Sent until the
+# next step starts (at most 2 minutes): mdnsd keeps only answers a
+# question is open for, and on a loaded host the second question once
+# started after a fixed 12 s of them had ended.
+end = time.time() + 120
+while time.time() < end and b"\n== flood ==" not in open(log, "rb").read().replace(b"\r", b""):
     low.sendto(answer("ghost.local", "10.0.2.66"), group)
     high.sendto(answer("ghost2.local", "10.0.2.77"), group)
     time.sleep(0.2)
@@ -247,8 +250,11 @@ wait 2>/dev/null
 # ----- the checks ----------------------------------------------------------
 log() { tr -d '\r' < "$LOG"; }
 between() { log | sed -n "/^== $1 ==/,/^== $2 ==/p"; }
-grep -aq '== end ==' "$LOG" || fail "the machine did not reach the end"
-grep -aE 'panicked|crashed|page fault' "$LOG" | grep -v '^.*echo' && fail "something crashed"
+# The echo's own output, not the shell's copy of the typed line.
+log | grep -q '^== end ==$' || fail "the machine did not reach the end"
+# From the first step on: the self-tests before it crash programs on
+# purpose (peek, cli, port, memro, gs, echod).
+log | sed -n '/^== resolve ==$/,$p' | grep -E 'panicked|killed:|crash report|KERNEL PANIC|CPU EXCEPTION|^\[init\] (net|mdnsd) ended with code' && fail "something crashed"
 between resolve browse | grep -q '^linuxpeer.local  10.0.2.2$' || fail "dns-sd -G did not find linuxpeer.local at 10.0.2.2"
 between resolve browse | grep -q '^linuxpeer.local is 10.0.2.2$' || fail "ping did not resolve linuxpeer.local"
 between resolve browse | grep -q 'from 10.0.2.2: seq=' || fail "ping linuxpeer.local was not answered"
@@ -300,6 +306,7 @@ between ghost flood | grep -q '^ghost.local ' && fail "ghost.local was believed 
 between ghost flood | grep -q '^ghost2.local  10.0.2.77$' || fail "ghost2.local (TTL 255) was not found"
 between flood announce | grep -q '^linuxpeer.local  10.0.2.2$' || fail "linuxpeer.local was not found after the flood"
 grep -q 'flood sent' "$WORK/hostile.log" || fail "the hostile packets were not sent: $(cat "$WORK/hostile.log")"
+log | grep -q '^\[mdnsd\] this machine is taaj-2.local on the link$' || fail "mdnsd did not say it took taaj-2.local"
 grep -q 'taaj-2.local.10.0.2.15' "$WORK/resolved.txt" || fail "Avahi did not resolve taaj-2.local: $(cat "$WORK/resolved.txt")"
 grep -q '^=;taaj0;IPv4;TaajWeb;.*;taaj-2.local;10.0.2.15;8080;' "$WORK/browsed.txt" || fail "Avahi did not browse TaajWeb: $(cat "$WORK/browsed.txt")"
 cat "$WORK/raster.txt"

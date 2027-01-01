@@ -99,6 +99,9 @@ struct Mdnsd {
     host: String,
     /// Said once each: the socket refused, the name refused.
     said_refused: bool,
+    /// The host name last said claimed: a rename (`taaj-2`) is told in
+    /// the log, so the user learns the name the link knows.
+    host_said: Option<Name>,
 }
 
 fn main() -> i64 {
@@ -132,6 +135,7 @@ fn main() -> i64 {
         announce: false,
         host: String::from(HOST_DEFAULT),
         said_refused: false,
+        host_said: None,
     };
     println!("[mdnsd] started: a querier; announcing is off until mdns.announce=yes");
     loop {
@@ -546,6 +550,12 @@ impl Mdnsd {
                 if owned {
                     println!("[mdnsd] announced: \"{}\"", shared::escape(name.as_bytes()));
                 }
+            }
+        }
+        if let Some((name, true)) = self.engine.host_name() {
+            if self.host_said.as_ref() != Some(&name) {
+                println!("[mdnsd] this machine is {name} on the link");
+                self.host_said = Some(name);
             }
         }
     }
