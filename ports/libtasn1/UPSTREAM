@@ -1,0 +1,190 @@
+libtasn1 4.21.0 - GNU Libtasn1, an ASN.1 library (DER encoding and
+decoding against definitions), by Fabio Fiorina, Nikos Mavrogiannopoulos,
+Simon Josefsson and the contributors. Licence: LGPL-2.1-or-later for the
+library (COPYING.LESSERv2); its tools and tests are GPL-3.0-or-later
+(COPYING): no tool is built or shipped, and the tests only go on the
+test disk. A static link is allowed on the LGPL's section 6 terms: the
+work that uses the library must be given in a form that can be linked
+again with a changed library (its object files, or its source). The
+credits page that ships with WebKit carries the notices; the licence
+goes with the test disk as testdata/COPYING.LESSERv2.
+
+  from     https://ftp.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz
+           sha256 1d8a444a223cc5464240777346e125de51d8e6abf0b8bac742ac84609167dc87
+           (the latest release on 2027-01-01, of 2026-01-08; its
+           NEWS: CVE-2025-13151, a stack buffer overflow, fixed).
+           Signature: libtasn1-4.21.0.tar.gz.sig, checked on 2027-01-01
+           with a scratch GnuPG home: "Good signature from Simon
+           Josefsson", made 2026-01-08 13:41:36 UTC by the signing
+           subkey A3CC 9C87 0B9D 310A BAD4 CF2F 5172 2B08 FE47 45A2 of
+           the primary key B1D2 BD13 75BE CB78 4CF4 F8C4 D73C F638
+           C53C 06BE (the key in ftp.gnu.org's gnu-keyring.gpg).
+           That keyring's copy marks the key expired (2026-11-19), so
+           its validity on the signing date was read from the key's own
+           self-signatures, as keys.openpgp.org and
+           keyserver.ubuntu.com serve them (the same signatures in both,
+           more than the GNU keyring's): the primary key's self-
+           signature of 2025-03-12 11:46:44 UTC, the latest before the
+           signing date, gives it an expiry of 2026-05-03 11:46 UTC,
+           and the signing subkey's binding signature of 2025-03-12
+           11:47:22 UTC an expiry of 2026-05-03 11:46 UTC; the signature
+           of 2026-01-08 falls inside both, and was made by a subkey
+           with the signing flag. Later self-signatures (2026-04-16/17,
+           then 2026-10-20) extend both to 2027-05-24, so the key is
+           not expired today either; the GNU keyring's copy lacks the
+           newest. No revocation signature is in any copy. The release
+           is listed on ftp.gnu.org beside its .sig of the same date.
+           tools/build-libtasn1.sh checks the SHA-256 every time.
+
+           Project Wycheproof's files with DER keys, for the boot test
+           only: the libgcrypt port's commit
+           (cb2308fa39a7451e03405ef4796d62dc9924d82d, C2SP/wycheproof,
+           testvectors_v1/), the 8 files named with their SHA-256s in
+           tools/build-libtasn1.sh; ports/libtasn1/keys.py makes the
+           boot test's keys.txt from them. Licence: Apache-2.0; never
+           shipped. The test also carries, as hex: RFC 8410's Ed25519
+           SPKI and PKCS #8 examples (sections 4 and 10.3), RFC 9500's
+           test keys testECCP256, testECCP384 and testECCP521 (section
+           2.3, RFC 5915 ECPrivateKey with their d, qx, qy), and those
+           three as PKCS #8, made once by OpenSSL 3.5.5 (`openssl pkcs8
+           -topk8 -nocrypt -inform DER -outform DER`), an independent
+           encoder.
+
+           ports/libtasn1/WebCrypto.asn is WebKit's file
+           (Source/WebCore/PAL/pal/crypto/tasn1/WebCrypto.asn, WPE
+           2.54.6), unchanged; the definitions array in the boot test is
+           copied from PAL's tasn1/Utilities.cpp (BSD-2-Clause,
+           Metrological Group B.V. and Igalia S.L.).
+
+Used by WPE WebKit 2.54.6: OptionsWPE.cmake requires Libtasn1 (with
+USE_GCRYPT, always on). PAL's tasn1/Utilities.cpp is WebKit's only
+caller: asn1_array2tree of its static WebCrypto array once (under
+std::call_once), then asn1_create_element, asn1_der_decoding2 with
+ASN1_DECODE_FLAG_STRICT_DER, asn1_read_value_type and asn1_read_value
+(a BIT STRING's size in bits), asn1_der_coding and asn1_write_value.
+WebCore's gcrypt crypto code uses them to import and export
+SubjectPublicKeyInfo (spki) and PrivateKeyInfo (pkcs8) keys of RSA, EC
+(the curve as ECParameters, the private key as RFC 5915's
+ECPrivateKey), Ed25519 and X25519 (CurvePrivateKey). Everything it
+decodes comes from web content (importKey's keyData).
+
+The build (tools/build-libtasn1.sh): the release's configure for
+$ARCH-unknown-linux-musl - the name only chooses configure's defaults;
+every answer comes from compiling and linking against TheTaaJ's headers
+and libc.a through the script's OUT/taaj-cc (clang with TheTaaJ's
+flags, linking through ports/mesa/taaj-cc with ld.lld) - and its
+Makefiles, static: --disable-shared, --disable-doc, --disable-gtk-doc,
+--disable-valgrind-tests, --disable-ld-version-script (no symbol map:
+a static library), --disable-gcc-warnings, --disable-fuzzing, YACC=false.
+Only lib/ is built and installed (libtasn1.a, libtasn1.h,
+libtasn1.pc); the tools in src/ (asn1Parser, asn1Coding, asn1Decoding)
+are not built at all: their gnulib wants __fseterr or the stdio
+internals behind it, which TheTaaJ's C library does not give, and they
+are of no use to WebKit. The boot test makes the library calls
+upstream's shell tests make through them instead (below).
+  The ASN.1 grammar's parser is the release's lib/ASN1.c: the script
+  fails if lib/ASN1.y is newer (the tarball gives every file one time),
+  and YACC is false, so bison is never run.
+  Upstream's tests/threadsafety.sh (no call of a function POSIX calls
+  unsafe for threads) runs on the host over lib/*.c at each build.
+  libtasn1.a holds gnulib's c-ctype (c_isalnum and the rest, global
+  names) and rpl_strverscmp (configure cannot run its strverscmp check
+  when cross-compiling, so it guesses "no" and uses gnulib's); if
+  another static library in WebKit's link ever brings gnulib's c-ctype
+  too, the link fails loudly (duplicate symbols), it is not silent.
+  The script fails unless libtasn1.a has the calls WebKit makes.
+
+Memory and threads: the library allocates with malloc only; nothing is
+mapped, written out or executed. asn1_array2tree once, then
+asn1_create_element copies from the definitions tree, which is only
+read: four threads decoding and encoding against one tree are checked.
+
+ports/libtasn1/libtasn1.patch (each marked "TheTaaJ:" in the source;
+the first three for upstream, with the boot test's cases):
+- lib/decoding.c, asn1_get_length_der: a long-form length whose own
+  bytes run past the end (30 81 as the whole input) was read as the
+  value of the bytes that were there, 0 here, instead of refused; it
+  is -4 ("too short") now. Strict decoding took 30 81 as an empty
+  SEQUENCE. Found by the boot test (every key cut short at every
+  length: 121 were taken).
+- lib/decoding.c, asn1_get_object_id_der: an identifier whose last arc
+  is cut short (its last octet with bit 8 set, 06 04 2b 65 70 ff) was
+  read as the identifier without that arc (1.3.101.112, Ed25519's), and
+  one whose first arc never ends read as far as the bytes went; both
+  are ASN1_DER_ERROR now (X.690, 8.19.2). Found by the boot test (a
+  changed byte taken and encoded otherwise).
+- lib/decoding.c, asn1_der_decoding2: a SEQUENCE or SET of length 0 was
+  taken whatever it must hold - its members deleted, mandatory or not -
+  so 30 00 decoded as a SubjectPublicKeyInfo, an RSAPublicKey, anything;
+  it is ASN1_DER_ERROR now unless every member is OPTIONAL or DEFAULT.
+  (WebKit's reads of the missing members then failed, so no key came of
+  it, but the decoder said the input was its type.) Not changed, for
+  upstream with it: a SET that is not empty but lacks a mandatory
+  member is still taken (decoding.c moves up when the SET's length is
+  used up, checking nothing); WebKit's definitions have no SET.
+- lib/parser_aux.c, _asn1_expand_object_id: name2 one byte larger,
+  upstream's own later fix (commit 2f560e2b0ddc, 2026-01-14, "Fix likely
+  off by one error"); the copies into it were bounded (truncating), so
+  this was a name cut short, not an overflow.
+Upstream's C tests all pass with the patch, and so does its whole
+`make check` on the host (AddressSanitizer and UBSan), its fuzzers'
+reproducers included. libtasn1's master of 2026-11-01 still has the
+first three.
+
+Not changed, pinned by the test (libtasn1's strict decoding is "no BER
+constructs" - no indefinite lengths, no constructed strings - not full
+DER): lengths in a longer form than needed (30 81 59) are taken and
+encoded again in the short form; an INTEGER with a leading byte it does
+not need (02 02 00 01) and a BIT STRING whose unused bits are not zero
+are taken and kept as they were, so WebKit reads what the bytes say
+(it refuses a key that is not whole bytes). For upstream, as notes.
+The ASN.1 definitions parser (asn1_parser2tree, asn1_parser2array) ends
+the program with exit(1) on a value too long for its buffer
+(lib/ASN1.y, SAFE_COPY): only for a program that parses definitions
+files it did not write; WebKit parses none (its definitions are a
+static array).
+
+The test (ports/libtasn1/libtasn1-test.c; 163 checks, the same on
+x86_64 and aarch64), in the boot with upstream's test programs (built
+for TheTaaJ) and files, WebCrypto.asn and keys.txt:
+- the release and its version check;
+- WebKit's definitions array is exactly what 4.21.0's parser makes of
+  WebCrypto.asn (asn1_parser2array, entry by entry), and both trees
+  are built;
+- 410 Wycheproof keys (320 EC SPKI on P-256, P-384 and P-521, 85
+  Ed25519, 3 RSA, 2 RSA PKCS #8) decoded as WebKit decodes them, every
+  field compared with the file's numbers (the curve through
+  ECParameters, the RSAPublicKey and RSAPrivateKey inside), and each
+  made again from those numbers, byte for byte, in both trees; the RFC
+  8410 and RFC 9500 keys and their PKCS #8 forms the same way; RFC
+  8410's PKCS #8 with a [1] public key refused (WebKit's PrivateKeyInfo
+  has no [1]);
+- upstream's 24 C tests, each exiting 0, with its TESTS_ENVIRONMENT's
+  files; then the library calls of its shell tests: decoding.sh
+  (strict, and strict with ALLOW_INCORRECT_TIME), the 36 invalid-x509
+  and 3 invalid-pkcs7 files refused, crlf.sh, coding.sh (the
+  assignments file's encoding byte for byte; the invalid ones refused),
+  parser.sh (pkix.asn's C file byte for byte; the broken files
+  refused). What is left of the shell tests is the tools' own command
+  lines;
+- hostile DER: a table of what strict decoding refuses and takes (the
+  patch's three refusals among them: without the patch, 6 of its
+  entries are taken and the test fails, as do its checks of the length
+  and identifier readers and the cut keys');
+  every key cut short at every length (50 570, none taken); every byte
+  of every eleventh key changed five ways (21 988: 19 886 taken, 5
+  encoded otherwise - lengths written long); long-form lengths up to
+  eight bytes of 0xff and nine bytes, past the end, reserved, and
+  indefinite (which BER decoding takes and strict does not); a trailing
+  byte; 100 000 nested SEQUENCEs in the ANY of the parameters
+  (definite: taken, the ANY is copied whole; as the curve: refused;
+  indefinite: strict refuses, BER takes it, no recursion); a PKCS #8 of
+  100 000 attributes (CVE-2024-12133's shape), every member counted;
+  3000 keys changed at random (912 taken, 2088 refused), everything
+  taken encoding to the same bytes or to DER that is a fixed point;
+  the simple DER readers on random bytes;
+- four threads decoding and encoding every key against one tree.
+On the host (AddressSanitizer and UBSan, -DLIBTASN1_TEST_HOST, which
+leaves out the spawned tests: `make check` runs those): the test, and
+1 000 000 changed keys (313 546 taken, 26 encoded otherwise), gave no
+report; without sanitizers the test takes 0.13 s and 79 MB at most.

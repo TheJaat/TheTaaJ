@@ -7747,6 +7747,12 @@ $(eval $(call webkit-port,glib,pcre264 libffi64 zlib64,pcre2-aarch64 libffi-aarc
 # (built for TheTaaJ) and Project Wycheproof's vectors (testdata/) on the
 # test disk, run by the test program.
 $(eval $(call webkit-port,libgcrypt,,,testdata,programs,60))
+# libtasn1 4.21.0 (ports/libtasn1): the DER behind WebKit's Web Crypto
+# key formats (SPKI, PKCS #8, the RSA and EC keys inside them), the
+# library alone. Upstream's C tests (built for TheTaaJ, for the test
+# only), their files, WebKit's WebCrypto.asn and Project Wycheproof's
+# DER keys (testdata/) on the test disk, run by the test program.
+$(eval $(call webkit-port,libtasn1,,,testdata,programs,20))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of

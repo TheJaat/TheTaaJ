@@ -1,0 +1,53 @@
+--- a/lib/decoding.c
++++ b/lib/decoding.c
+@@ -143,6 +143,10 @@
+ 	      ans += der[punt];
+ 	      punt++;
+ 	    }
++	  /* TheTaaJ: the length's own bytes run past the end; not a
++	     shorter length read from those that are there. */
++	  if (punt <= k)
++	    return -4;
+ 	}
+       else
+ 	{			/* indefinite length method */
+@@ -493,6 +497,11 @@
+ 	}
+     }
+ 
++  /* TheTaaJ: an arc cut short (its last octet with bit 8 set) is an
++     error, not an identifier one arc shorter (X.690, 8.19.2). */
++  if (leading == 0 || parsed > len)
++    return ASN1_DER_ERROR;
++
+   if (INT_ADD_OVERFLOW (len, len_len))
+     return ASN1_DER_ERROR;
+ 
+@@ -1336,6 +1345,16 @@
+ 		    }
+ 		  else if (len3 == 0)
+ 		    {
++		      /* TheTaaJ: an empty SEQUENCE or SET is only one whose
++		         members are all OPTIONAL or DEFAULT. */
++		      for (p2 = p->down; p2; p2 = p2->right)
++			if (type_field (p2->type) != ASN1_ETYPE_TAG
++			    && !(p2->type & (CONST_OPTION | CONST_DEFAULT)))
++			  {
++			    result = ASN1_DER_ERROR;
++			    warn ();
++			    goto cleanup;
++			  }
+ 		      p2 = p->down;
+ 		      while (p2)
+ 			{
+--- a/lib/parser_aux.c
++++ b/lib/parser_aux.c
+@@ -741,7 +741,7 @@
+ _asn1_expand_object_id (list_type **list, asn1_node node)
+ {
+   asn1_node p, p2, p3, p4, p5;
+-  char name_root[ASN1_MAX_NAME_SIZE], name2[2 * ASN1_MAX_NAME_SIZE + 1];
++  char name_root[ASN1_MAX_NAME_SIZE], name2[2 * ASN1_MAX_NAME_SIZE + 2];
+   int move, tlen, tries;
+   unsigned max_constants;
+ 

@@ -449,6 +449,27 @@ GLib's configure requires both. It looks for ngettext as a function, and it incl
   Round 2 found one: q computed from an imported NIST key's d still branched on d. It is fixed as above, and its notes are written down in UPSTREAM (the least-leaking path ignores a scalar's sign, and assumes one below the order).
   Round 3, which checked every one of WebKit's gcrypt paths: nothing blocking. Its notes are in UPSTREAM: the claim is narrowed to elliptic-curve multiplication and blinded RSA exponentiation, and the CRT's reductions are named as upstream's variable-time code.
 
+### libtasn1 4.21.0
+
+- **Why:** WebKit's Web Crypto key formats. PAL's tasn1 code decodes and makes SubjectPublicKeyInfo and PKCS #8 keys (RSA, EC, Ed25519, X25519) against WebKit's own definitions; everything it decodes comes from a page's importKey.
+- **Checked:** the signature is good, by Simon Josefsson's signing subkey, made 2026-01-08. GnuPG calls the key expired with the GNU keyring's copy, so its validity on that date was read from the key's own self-signatures (keys.openpgp.org and keyserver.ubuntu.com have the full set): the primary key and the signing subkey were both valid until 2026-05-03, and later self-signatures extend both to 2027-05-24. No revocation. The script checks the SHA-256 every time.
+- **Built:** the library alone, static, by the release's configure and Makefiles; the release's own grammar parser (bison never runs); upstream's thread-safety check on the host at each build. The tools (asn1Parser, asn1Coding, asn1Decoding) are not built: their gnulib needs stdio internals TheTaaJ does not have, and WebKit needs none of them.
+- **Found while porting, and patched** (all for upstream; the first three are still in upstream's master):
+  - A length whose own bytes are cut off (`30 81` as the whole input) was read as the bytes that were there, so strict decoding took it as an empty SEQUENCE. The boot test's cut keys found it (121 taken).
+  - An object identifier whose last arc is cut short (`2b 65 70 ff`) was read without that arc: it came out as 1.3.101.112, Ed25519's identifier.
+  - An empty SEQUENCE was taken whatever it must hold: `30 00` decoded as a SubjectPublicKeyInfo. It is refused now unless every member is optional.
+  - Upstream's own later fix to a name buffer one byte short.
+- **By design, pinned:** strict decoding refuses BER forms but is not full DER. Lengths written longer than needed are taken and encoded again short. An INTEGER with an extra leading byte, and a BIT STRING with unused bits set, are kept as they came.
+- **The test** (163 checks, the same on x86_64 and aarch64):
+  - WebKit's definitions array is checked to be exactly what the parser makes of WebCrypto.asn;
+  - 410 Wycheproof keys, and the RFC 8410 and RFC 9500 keys with their PKCS #8 forms, are decoded as WebKit decodes them, each field compared, then made again byte for byte;
+  - upstream's 24 C tests, and its shell tests' library calls;
+  - hostile DER: the patch's refusals (each fails without the patch), every key cut at every length, every byte of some keys changed, lying lengths, 100 000-deep nesting, 100 000 attributes, 3000 random changes;
+  - four threads on one tree.
+- **On the host** (AddressSanitizer, UBSan): upstream's `make check` passed with the patch, and 1 000 000 random changes gave no report.
+- **Reviews:** round 1 found nothing blocking. It checked every caller of the length reader, valid identifiers, and the empty-SEQUENCE rule against the grammar, and that each hunk's revert fails a check. Its notes are taken: a pointer left uninitialised on a failure path, the BER nesting result now checked, the identifier reader's results checked on random bytes, comments made exact, and, for upstream, a SET that is not empty but lacks a member is still taken.
+- **The C library's mlock comment** (from the libgcrypt section) is corrected in its own commit: reserved memory is never paged; the heap's pieces and file pages can be.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.

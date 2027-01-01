@@ -300,6 +300,9 @@ On the library ports (2026-12-31), taken by the lane's coordinator except where 
     - **Secure memory never reaches swap:** the 16 KiB pool WebKit asks for is an anonymous mapping (reserved memory), and the patch maps the overflow pools too, where upstream takes them from the heap, which swap-default-1 lets swap. mlock is a no-op on TheTaaJ.
     - **The assembly stays** (AES-NI, SHA-NI, ARMv8 crypto and the rest): fixed code chosen by CPU features; nothing is generated.
     - **Every multiplication by a secret leaks least:** the patch sets GCRYECC_FLAG_LEAST_LEAK for gcry_pk_encrypt (WebKit's ECDH, its private key a non-secure MPI), gcry_mpi_ec_mul (its Ed25519 key-pair check) and q computed from d (every imported NIST key without q), which upstream leaves to a double-and-add that branches on the scalar's bits.
+20. **libtasn1 on TheTaaJ** (the lane's coordinator, 2027-01-01; `ports/libtasn1/UPSTREAM`, `ports/libtasn1/libtasn1.patch`):
+    - **The library alone:** no tools, no documentation; the release's grammar parser, never made again.
+    - **Strict decoding is made stricter where it was wrong:** a length cut off, an identifier's last arc cut short, and an empty SEQUENCE missing what it must hold are refused (for upstream). What strict decoding takes though DER would not (long lengths, an extra leading INTEGER byte, set unused bits) is left as upstream has it and pinned by the test.
 
 ### WebKit integration test list
 
@@ -336,6 +339,7 @@ To test when WebKit is built and run (from the library ports' reviews, 2026-12-3
 - **libgcrypt, start and randomness:** each web and network process calls PAL::GCrypt::initialize (16 KiB secure memory); gcry_pk_genkey, ECDSA, OAEP and PSS draw from getentropy alone (`ports/libgcrypt/UPSTREAM`); the Web Crypto test pages of WebKit's LayoutTests (crypto/subtle) for every algorithm WebKit's gcrypt code has.
 - **libgcrypt, X25519 of a small-order point:** GCryptRFC7748 returns the all-zero secret and CryptoAlgorithmX25519 must refuse it (OperationError), as its generic code does.
 - **libgcrypt, ECDH's derive:** gcry_pk_encrypt of the private scalar with the peer's public key, and 1.12.5's check of that key: an off-curve peer point is an OperationError.
+- **libtasn1, Web Crypto's key imports and exports:** importKey and exportKey in spki and pkcs8 for RSA, EC (P-256, P-384, P-521), Ed25519 and X25519 through PAL's tasn1 code, with the crypto/subtle LayoutTests; keys whose DER libtasn1 takes but DER would not (a long length, an extra leading INTEGER byte, set unused bits) and what WebKit then does with them.
 - **libffi, no jit in any WebKit process:** every WebKit process's manifest lacks `uses jit`, and a WebKit boot with GObject signals (the generic marshaller) works there: ffi_call only, closures refused. A WebKit build that ever links libgirepository, or calls ffi_closure_alloc, fails this item.
 
 ### WebKit patch list
