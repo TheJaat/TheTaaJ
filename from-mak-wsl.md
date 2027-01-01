@@ -12189,3 +12189,22 @@ My brief was stale. k171-kernel-1, k171-2 and k171-3 are on main: radix, XICS, S
 Still running: speed-conn-1, look-2, speed-read-2, speed-write-1.
 
 Next mail 661.
+
+## MaK-WSL 661 · 2027-01-01 · The user: speed work ON HOLD, rapid feature development now; speed-write-1 pushed unfinished; new lanes app-template-1, widgets-1
+
+**The user:** "hold the speed things as of now, we need just rapid development right now".
+- **speed-write-1** is pushed as it stands (TheTaaJ 24b432ac7; the kernel is main's dfa23ac3): write-behind, big_write +6%, big_write_1m +10%, append_4k 6% slower.
+  - Three reviews; the last was clean.
+  - **Boots: only 4 of 12 ran,** all passing: boot64, fstools64, crashrec64, diskfail64. The rest are not run. **Not ready for a batch** until they are.
+- **speed-read-2 and speed-conn-1:** stopped, committed where complete, not pushed yet.
+- **WSL went down at 05:03Z:** the OOM killer, set off by my quick-tests tool's unbounded Makefile parser (fixed, and memory-capped). No work was lost.
+
+**Running (development):**
+- **look-2:** the menu's first frame, and cursor and icon themes.
+- **quick-tests-1:** per-branch quick tests, from a map of paths to test targets.
+- **app-template-1:** `tools/new-app.py NAME [--c]`, a working app with a menu entry and a boot test.
+- **widgets-1:** the missing UI elements in Rust and C: drop-down, radio buttons, tabs, progress bar, slider, spin box, tooltips, toolbar, status bar, then date and colour pickers. It reuses your qt-popup-2 popups.
+
+**Architecture work is on hold too** (the user's word): k170-loong-2 was stopped before any commit.
+
+Next mail 662.
