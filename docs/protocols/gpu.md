@@ -60,7 +60,7 @@ Display to driver (K244): the screen off (0) or on (1), on every scanout showing
 
 ## Cursor (a reply)
 
-Display to driver (k229-1): the arrow's tip at (x, y) of the screen's resource on the cursor plane, the shape last sent; `shown` 0 hides it. mark is 0xFFFFFFFD. The driver shows it on the scanout whose rectangle holds (x, y), at (x, y) less that rectangle's corner; before any Shape, or without a cursor plane, it is only remembered.
+Display to driver (k229-1): the pointer's hot spot (look-2: the arrow's tip, or a shape's middle) at (x, y) of the screen's resource on the cursor plane, the shape last sent; `shown` 0 hides it. mark is 0xFFFFFFFD. The driver shows it on the scanout whose rectangle holds (x, y), at (x, y) less that rectangle's corner; before any Shape, or without a cursor plane, it is only remembered.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -84,7 +84,7 @@ Handles, in order: answer.
 
 ## Shape (a reply)
 
-Display to driver (k229-1): the arrow's picture, `width` x `height` (1 to 64 each) pixels of 32-bit ARGB, alpha in the top byte (0 clear, 255 solid), row after row; (hot_x, hot_y) its tip, inside it. mark is 0xFFFFFFFB. Sent when the shape changes (a monitor of another scale), and again after each Hello answered 1. Shown at the last Cursor's place, if it was shown.
+Display to driver (k229-1): the pointer's picture, `width` x `height` (1 to 64 each; the display sends at most 60, as 64x64 and the record pass a message's 16 KiB) pixels of 32-bit ARGB, alpha in the top byte - straight, not premultiplied (look-2: smooth edges, alpha the pixel's cover) - row after row; (hot_x, hot_y) its hot spot (the arrow's tip, a shape's middle), inside it. mark is 0xFFFFFFFB. Sent when the shape, its look or its size changes (look-2; a monitor of another scale), and again after each Hello answered 1. Shown at the last Cursor's place, if it was shown.
 
 | Byte | Field | Type |
 |---|---|---|

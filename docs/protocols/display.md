@@ -306,6 +306,17 @@ Transparency (look-1): 1 on, 0 off - the panel and the start menu frosted glass,
 | 0 | (what it is) | u8 = 38 |
 | 1 | on | u8 |
 
+## Themes (request 39)
+
+The cursor's and the icons' themes (look-2): the cursor's theme (0 thetaaj, 1 dark), its size 1 to 4, the icons' theme (0 thetaaj, 1 mono); 255 in any leaves that part as it is. High contrast draws its own cursor and mono icons whatever they say; the lock keeps the thetaaj cursor at the size chosen. Kept by settingsd as desktop.themes. (Provisional: the next free on 2027-01-01.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 39 |
+| 1 | cursor | u8 |
+| 2 | size | u8 |
+| 3 | icons | u8 |
+
 ## SizeAnswer (a reply)
 
 The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.

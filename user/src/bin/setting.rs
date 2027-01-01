@@ -37,6 +37,8 @@ enum Why {
     Plain(&'static str),
     /// A guarded setting asked on settings.change (GUARDED_REFUSAL).
     Guarded,
+    /// The pack refused before anything was written (look-2).
+    Whole(&'static str),
 }
 
 fn ask(settings: Handle, op: u8, text: &str, also: Option<Handle>) -> Result<alloc::vec::Vec<u8>, Why> {
@@ -67,6 +69,23 @@ fn ask(settings: Handle, op: u8, text: &str, also: Option<Handle>) -> Result<all
 /// The settings a pack is made of: each written (`load`) or read
 /// (`save`) under its own name.
 fn apply(settings: Handle, pack: &gui::pack::Pack) -> Result<(), Why> {
+    // The cursor's and the icons' themes share one setting with the
+    // cursor's size (look-2, `desktop.themes`): read first, before
+    // anything is written, and the pack's parts put in it - never kept
+    // is the default, exactly what shows; unreadable refuses the pack
+    // whole rather than guess the size (the user's).
+    let themes = if pack.cursor.is_some() || pack.icons.is_some() {
+        let kept = match ask(settings, GET, gui::cursor::SETTING, None) {
+            Ok(bytes) => core::str::from_utf8(&bytes).ok().and_then(gui::cursor::Themes::parse).ok_or(Why::Whole("desktop.themes is kept but unreadable"))?,
+            Err(Why::Plain("no such setting")) => gui::cursor::Themes::default(),
+            // Whatever the refusal, nothing was written: said so.
+            Err(Why::Plain(why) | Why::Whole(why)) => return Err(Why::Whole(why)),
+            Err(Why::Guarded) => return Err(Why::Whole("desktop.themes could not be read")),
+        };
+        Some(gui::cursor::Themes { cursor: pack.cursor.unwrap_or(kept.cursor), icons: pack.icons.unwrap_or(kept.icons), ..kept })
+    } else {
+        None
+    };
     // Only what changes is written: a setting written as it was is no
     // change to settingsd, but one never kept is - and the wallpaper's
     // has the display run `wallpaper` in the terminal's shell. Not kept,
@@ -107,6 +126,9 @@ fn apply(settings: Handle, pack: &gui::pack::Pack) -> Result<(), Why> {
     if let Some(on) = pack.transparency {
         set(gui::blur::SETTING, word(on))?;
     }
+    if let Some(themes) = themes {
+        set(gui::cursor::SETTING, &themes.write())?;
+    }
     Ok(())
 }
 
@@ -120,6 +142,12 @@ fn now(settings: Handle, name: &str) -> Option<gui::pack::Pack> {
     let get = |setting: &str| ask(settings, GET, setting, None).ok().map(|bytes| alloc::string::String::from_utf8_lossy(&bytes).into_owned());
     let shape = get(gui::look::SHAPE_SETTING).and_then(|value| gui::look::read_shape(&value)).unwrap_or(gui::look::SHAPE_DEFAULT);
     let face = gui::look::kept_face(get(gui::look::CHROME_SETTING).as_deref());
+    // Never kept: the default; kept but unreadable: no pack (look-2).
+    let themes = match ask(settings, GET, gui::cursor::SETTING, None) {
+        Ok(bytes) => gui::cursor::Themes::parse(core::str::from_utf8(&bytes).ok()?)?,
+        Err(Why::Plain("no such setting")) => gui::cursor::Themes::default(),
+        Err(_) => return None,
+    };
     Some(gui::pack::Pack {
         name: alloc::string::String::from(name),
         light: Some(get(gui::theme::SETTING).is_some_and(|value| gui::theme::read(&value) == Ok(true))),
@@ -134,6 +162,8 @@ fn now(settings: Handle, name: &str) -> Option<gui::pack::Pack> {
         shadow: Some(shape.1),
         animations: Some(!get(gui::animation::REDUCE_MOTION_SETTING).is_some_and(|value| gui::animation::read_reduce_motion(&value) == Ok(true))),
         transparency: Some(get(gui::blur::SETTING).is_none_or(|value| gui::blur::read(&value) != Ok(false))),
+        cursor: Some(themes.cursor),
+        icons: Some(themes.icons),
     })
 }
 
@@ -185,6 +215,10 @@ fn load(settings: Handle, name: Option<&str>) -> i64 {
         }
         Err(Why::Guarded) => {
             eprintln!("setting: a guarded setting - the pack is applied only in part");
+            1
+        }
+        Err(Why::Whole(why)) => {
+            eprintln!("setting: {why} - the pack is refused, nothing changed");
             1
         }
     }
@@ -258,7 +292,7 @@ fn main() -> i64 {
     };
     match done {
         Ok(()) => 0,
-        Err(Why::Plain(why)) => {
+        Err(Why::Plain(why) | Why::Whole(why)) => {
             eprintln!("setting: {why}");
             1
         }

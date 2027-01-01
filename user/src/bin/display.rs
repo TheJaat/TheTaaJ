@@ -85,7 +85,8 @@ use abi::display::{Pointer as Report, Touch, ABSOLUTE_MAX, TOUCH_MAX};
 use abi::rights::{READ, TRANSFER};
 use abi::FramebufferInfo;
 use console::font;
-use gfx::{Format, Image, Pointer, Rect, Surface};
+use gfx::{Format, Image, Rect, Surface};
+use gui::cursor::{Look, Shape as CursorShape, Sprite};
 use gui::animation::{self, Animations, Faded, Kind};
 use gui::desktop::{Damage, Desktop, Id, Part, Power, PowerEvent, Response, BORDER, LEFT, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::frames::{self, Outcome};
@@ -333,6 +334,12 @@ struct Watch {
 /// A 60 Hz screen's frame, in ns.
 const FRAME_60HZ: u64 = 16_666_667;
 
+/// How long the busy cursor waits for a started program's window
+/// (look-2), in ticks: 5 s, as Windows' "working in background".
+const BUSY_MOST: u64 = 5 * abi::TICKS_PER_SECOND;
+/// Starts waited for at once, at most.
+const BUSY_KEPT: usize = 8;
+
 impl Watch {
     /// `display bench frames`: on, or off and what was seen said.
     fn toggle(&mut self) {
@@ -470,9 +477,14 @@ struct Screen {
     /// pixels a square that many pixels wide there (K124, `gui::screen`):
     /// 1 but on a screen of many pixels.
     layout: Monitors,
-    /// The scale the arrow was last drawn at: rebuilt as it crosses to a
-    /// monitor of another scale.
-    arrow_scale: u32,
+    /// The pointer's pictures (look-2, `gui::cursor`), drawn once and
+    /// kept; the shape, the look and the size it is drawn in now (the
+    /// side in pixels follows from the monitor's scale, or the
+    /// magnifier's); and the side last fitted, the one kept when memory
+    /// runs low.
+    cursors: gui::cursor::Cursors,
+    cursor: (CursorShape, Look, u8),
+    cursor_side: u32,
     /// A virtio GPU's screen (K123): where the flushes are told, and what
     /// changed since the last one, in the screen's pixels - rectangles
     /// kept apart (gpu-2), so the host copies only what changed.
@@ -482,9 +494,9 @@ struct Screen {
     /// on when the driver answers 1 - the arrow is then the host's to
     /// draw over the screen, not drawn into it.
     plane: Plane,
-    /// What the driver was last told (idl/gpu.idl): the scale of the
-    /// arrow's picture, and where its tip is (None: hidden).
-    plane_shape: Option<u32>,
+    /// What the driver was last told (idl/gpu.idl): the picture's shape,
+    /// look and side (look-2), and where its hot spot is (None: hidden).
+    plane_shape: Option<(CursorShape, Look, u32)>,
     plane_at: Option<(u32, u32)>,
     /// A Cursor record for the next flush, after its rectangles.
     plane_record: Option<[u8; virtio::gpu::RECORD]>,
@@ -847,7 +859,7 @@ impl Screen {
     /// a new one, desktop-8): the arrow drawn into the screen at once,
     /// where the host's cursor went with the driver, and the next driver
     /// asked. False if the channel waited on changed.
-    fn plane_event(&mut self, arrow: &mut Pointer, x: i32, y: i32) -> bool {
+    fn plane_event(&mut self, arrow: &mut Sprite, x: i32, y: i32) -> bool {
         let Some(channel) = self.plane_channel() else { return false };
         // Three kinds of message come on it: the plane's one-byte answer;
         // the GPU composition's records (k229-compose-1), RECORD (16)
@@ -936,12 +948,12 @@ impl Screen {
     }
 
     /// Whether the arrow is shown, drawn or on the plane.
-    fn arrow_drawn(&self, arrow: &Pointer) -> bool {
+    fn arrow_drawn(&self, arrow: &Sprite) -> bool {
         arrow.shown().is_some() || (self.plane() && self.plane_at.is_some())
     }
 
     /// The arrow hidden, on either path.
-    fn put_arrow_away(&mut self, arrow: &mut Pointer) {
+    fn put_arrow_away(&mut self, arrow: &mut Sprite) {
         self.hide_arrow(arrow);
         self.plane_hide();
     }
@@ -991,20 +1003,44 @@ impl Screen {
         self.layout.desktop()
     }
 
-    /// The arrow, its tip at (x, y) of the desktop: on the monitor that
-    /// shows that point, where that pixel's square starts, as big as
-    /// that monitor's scale.
+    /// The sprite made the picture of the cursor chosen (`cursor`) at
+    /// `scale` - a monitor's, or the magnifier's times its zoom - drawn
+    /// (and kept in `cursors`) if it was not: hidden first if it
+    /// changes. Memory refused, the picture it has is kept. The key
+    /// of the picture asked for.
+    fn fit_arrow(&mut self, arrow: &mut Sprite, scale: u32) -> (CursorShape, Look, u32) {
+        let (shape, look, size) = self.cursor;
+        let key = (shape, look, gui::cursor::side(size, scale));
+        self.cursor_side = key.2;
+        if arrow.key() != Some(key) {
+            self.hide_arrow(arrow);
+            if let Some(picture) = self.cursors.get(key.0, key.1, key.2) {
+                arrow.set(picture);
+            }
+        }
+        key
+    }
+
+    /// The pointer, its hot spot at (x, y) of the desktop: on the monitor
+    /// that shows that point, where that pixel's square starts, as big as
+    /// its size at that monitor's scale (look-2: drawn at that size, not
+    /// made bigger by whole pixels).
     ///
-    /// On the GPU's cursor plane (k229-1): the arrow's picture sent if
-    /// its scale changed, then its place - nothing drawn, nothing
-    /// copied to the host. Damage never holds the arrow there.
-    fn show_arrow(&mut self, arrow: &mut Pointer, x: i32, y: i32) {
+    /// On the GPU's cursor plane (k229-1) if it fits there (at most
+    /// `gui::cursor::PLANE_MAX` a side): its picture sent if it changed,
+    /// then its place - nothing drawn, nothing copied to the host. A
+    /// bigger one is drawn into the screen, the plane hidden - one
+    /// choice, made here, so no picture is left on the other path.
+    fn show_arrow(&mut self, arrow: &mut Sprite, x: i32, y: i32) {
         let (desk_x, desk_y) = (x, y);
         let (x, y, scale) = self.layout.to_screen(x, y);
-        if self.plane() {
-            if self.plane_shape != Some(scale) && self.send_shape(scale) {
-                self.plane_shape = Some(scale);
-            }
+        let key = self.fit_arrow(arrow, scale);
+        // A shape the plane does not have and could not be sent (a full
+        // channel, no memory) is drawn in software this time, never the
+        // old shape left at the new place (look-2's review).
+        if self.plane() && key.2 <= gui::cursor::PLANE_MAX && (self.plane_shape == Some(key) || self.send_shape(key)) {
+            self.hide_arrow(arrow);
+            self.plane_shape = Some(key);
             let at = (x.max(0) as u32, y.max(0) as u32);
             if self.plane_at != Some(at) {
                 self.plane_at = Some(at);
@@ -1012,37 +1048,44 @@ impl Screen {
             }
             return;
         }
-        if scale != self.arrow_scale {
-            *arrow = Pointer::scaled(self.format.pixel(0, 0, 0), self.format.pixel(0xFF, 0xFF, 0xFF), scale);
-            self.arrow_scale = scale;
+        self.plane_hide();
+        let format = self.format;
+        arrow.show(&mut self.surface(), &format, x, y);
+        if let Some(covered) = arrow.covered() {
+            self.touch(covered);
         }
-        arrow.show(&mut self.surface(), x, y);
-        self.touch_arrow(x, y);
-        // In the desktop's pixels, as big as at the smallest scale.
-        let most = gfx::SCALE_MAX;
-        let at = Rect::new(desk_x, desk_y, gfx::POINTER_WIDTH as u32 * most, gfx::POINTER_HEIGHT as u32 * most);
+        // In the desktop's pixels: no smaller than on the screen.
+        let (hot_x, hot_y) = arrow.hot();
+        let at = Rect::new(desk_x - hot_x, desk_y - hot_y, arrow.side(), arrow.side());
         self.arrow_at = Some(at);
         self.arrow_touched.push(at);
     }
 
-    /// The arrow's picture at `scale`, to the GPU's driver (k229-1,
-    /// Shape): black outline, white inside, solid; clear around it; its
-    /// tip the hot spot. Whether it was sent (a full channel: tried
-    /// again at the next move).
-    fn send_shape(&mut self, scale: u32) -> bool {
+    /// The picture of `key` to the GPU's driver (k229-1, Shape; look-2:
+    /// any shape, look and size up to PLANE_MAX), straight ARGB - what
+    /// QEMU's virtio-gpu keeps as its cursor, which its GTK and SDL front
+    /// ends take straight - with its hot spot. Whether it was sent (a
+    /// full channel, or no memory: tried again at the next move).
+    fn send_shape(&mut self, key: (CursorShape, Look, u32)) -> bool {
         let Some(gpu) = self.gpu else { return false };
-        // The biggest arrow (36x57 at scale 3): 8 KiB, well inside a
-        // message and inside the plane's 64x64.
-        const MOST: usize = gfx::ARROW_PIXELS_MAX;
-        let mut picture = [0u32; MOST];
-        let Some((width, height)) = gfx::arrow_image(scale, 0xFF00_0000, 0xFFFF_FFFF, 0, &mut picture) else { return false };
-        let mut pixels = [0u8; 4 * MOST];
-        let count = (width * height) as usize;
-        for (bytes, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&picture[..count]) {
-            *bytes = pixel.to_le_bytes();
+        let Some(picture) = self.cursors.get(key.0, key.1, key.2) else { return false };
+        let (side, hot) = (picture.side, picture.hot);
+        let count = (side * side) as usize;
+        let mut argb = Vec::new();
+        if side > gui::cursor::PLANE_MAX || argb.try_reserve_exact(count).is_err() {
+            return false;
         }
-        let shape = protocols::gpu::Shape { mark: virtio::gpu::MARK_SHAPE, width: width as u16, height: height as u16, hot_x: 0, hot_y: 0, unused: 0, pixels: &pixels[..4 * count] };
-        let mut message = [0u8; virtio::gpu::RECORD + 4 * MOST];
+        argb.resize(count, 0);
+        picture.argb(&mut argb);
+        // Every buffer asked with try_reserve: no memory is a shape not
+        // sent (look-2's review), never the display ended.
+        let (mut pixels, mut message) = (Vec::new(), Vec::new());
+        if pixels.try_reserve_exact(4 * count).is_err() || message.try_reserve_exact(virtio::gpu::RECORD + 4 * count).is_err() {
+            return false;
+        }
+        pixels.extend(argb.iter().flat_map(|pixel| pixel.to_le_bytes()));
+        message.resize(virtio::gpu::RECORD + 4 * count, 0);
+        let shape = protocols::gpu::Shape { mark: virtio::gpu::MARK_SHAPE, width: side as u16, height: side as u16, hot_x: hot.0.max(0) as u16, hot_y: hot.1.max(0) as u16, unused: 0, pixels: &pixels };
         let Some(length) = shape.encode(&mut message) else { return false };
         length <= abi::MESSAGE_MAX as usize && taaj::send(gpu, &message[..length], &[]).is_ok()
     }
@@ -1059,9 +1102,9 @@ impl Screen {
         }
     }
 
-    fn hide_arrow(&mut self, arrow: &mut Pointer) {
-        if let Some((x, y)) = arrow.shown() {
-            self.touch_arrow(x, y);
+    fn hide_arrow(&mut self, arrow: &mut Sprite) {
+        if let Some(covered) = arrow.covered() {
+            self.touch(covered);
         }
         arrow.hide(&mut self.surface());
         // Where it was is the CPU's picture again, copied to the host:
@@ -1076,13 +1119,6 @@ impl Screen {
     /// the cursor plane.
     fn arrow_rect(&self) -> Option<Rect> {
         self.arrow_at
-    }
-
-    /// The most an arrow at (x, y) covers: drawn as big as the biggest
-    /// scale (`gfx::SCALE_MAX`).
-    fn touch_arrow(&mut self, x: i32, y: i32) {
-        let most = gfx::SCALE_MAX;
-        self.touch(Rect::new(x, y, gfx::POINTER_WIDTH as u32 * most, gfx::POINTER_HEIGHT as u32 * most));
     }
 }
 
@@ -1646,8 +1682,10 @@ const _: () = assert!(WM_HELD >= 3 * WINDOWS_MAX + 2 + 8);
 /// transparency, shape, keyboard access, subpixel text, the system's
 /// face, the installed programs, `desktop.*`, the window limit: 26);
 /// power, the cursor plane's answer, the log-in's checker and the
-/// memory-pressure signal (4): 37.
-const FIXED: usize = 7 + 2 * 13 + 4;
+/// memory-pressure signal (4): 37. And look-2's `desktop.themes`, the
+/// fourteenth setting watched (its own watch, as the accent's: the
+/// `desktop.` prefix's reads only the icons' order at its start): 39.
+const FIXED: usize = 7 + 2 * 14 + 4;
 /// Each user's session's waits (K279, chooser-session-2): its door, its
 /// hold (closed: the session ended) and its chooser's requests (closed:
 /// its chooser ended, review point 3).
@@ -1821,7 +1859,7 @@ struct Mouse {
     /// A mouse's and mouse keys' buttons, each its own share
     /// (bounce-mouse-keys-1): windows see the two together (`buttons`).
     held: Buttons,
-    arrow: Pointer,
+    arrow: Sprite,
     /// What a mouse's moves are multiplied by when fast (K46).
     acceleration: Acceleration,
 }
@@ -2076,6 +2114,13 @@ struct Server {
     /// same way: read and watched, never waited for; amber until it
     /// answers. Settings' Appearance page writes it there.
     accent_setting: Option<taaj::settings::Watched>,
+    /// The cursor's theme and size and the icons' theme (look-2,
+    /// `gui::cursor::Themes`), kept by settingsd as `desktop.themes`.
+    themes: gui::cursor::Themes,
+    themes_setting: Option<taaj::settings::Watched>,
+    /// Programs started from the menu or the desk whose window has not
+    /// opened yet (look-2's busy cursor): until when each is waited for.
+    busy: Vec<u64>,
     /// Sticky, slow, bounce and mouse keys in settingsd (K127,
     /// k127-settings-1: `desktop.access`, `input::access_kept`), the same
     /// way: read and watched, written whenever the user turns one on or
@@ -4373,6 +4418,11 @@ impl Server {
                 println!("[display] the accent: settingsd asked again ({} watched, read back)", gui::accent::SETTING);
             }
         }
+        if let Some(watched) = self.themes_setting.as_mut() {
+            if watched.retry(now) {
+                println!("[display] the themes: settingsd asked again ({} watched, read back)", gui::cursor::SETTING);
+            }
+        }
         if let Some(watched) = self.transparency_setting.as_mut() {
             if watched.retry(now) {
                 println!("[display] transparency: settingsd asked again ({} watched, read back)", gui::blur::SETTING);
@@ -4635,6 +4685,113 @@ impl Server {
         }
     }
 
+    /// The cursor's theme and size and the icons' theme (look-2,
+    /// `docs/design/look.md` §6): the cursor drawn anew at the next batch
+    /// (`update_cursor`), the icons drawn again in their theme. Kept in
+    /// settingsd when the user asked (`keep`), as the accent.
+    fn set_themes(&mut self, themes: gui::cursor::Themes, keep: bool) {
+        if keep {
+            if let Some(watched) = self.themes_setting.as_mut() {
+                watched.forget_read();
+                if !watched.set(&format!("{}={}", gui::cursor::SETTING, themes.write())) {
+                    println!("[display] the themes: settingsd did not take them - not kept");
+                }
+            }
+        }
+        if self.themes == themes {
+            return;
+        }
+        let icons = self.themes.icons != themes.icons;
+        self.themes = themes;
+        println!("[display] themes: the cursor {} at size {}; the icons {}", themes.cursor.name(), themes.size, themes.icons.name());
+        if icons {
+            // The old theme's icons are not drawn again.
+            self.icons.let_go();
+            let screen = self.desktop.screen();
+            self.damage.add(screen);
+        }
+    }
+
+    /// Asks settingsd for the themes as kept (look-2) - as `ask_accent`.
+    fn ask_themes(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] the themes: no settings to keep them in");
+            return;
+        };
+        let name = gui::cursor::SETTING;
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            println!("[display] the themes: asked settingsd ({name})");
+        }
+        self.themes_setting = Some(watched);
+    }
+
+    /// Something from settingsd for the themes: read strictly as
+    /// untrusted text (`Themes::parse`) - refused whole, what shows is
+    /// kept, and said.
+    fn themes_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.themes_setting.as_mut() else { return };
+        let text = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => text,
+            taaj::settings::Event::Changed(text) => match text.split_once('=') {
+                Some((name, value)) if name == gui::cursor::SETTING => String::from(value),
+                _ => return,
+            },
+            taaj::settings::Event::Gone => {
+                println!("[display] the themes: settingsd went - looking again");
+                return;
+            }
+            _ => return,
+        };
+        match gui::cursor::Themes::parse(&text) {
+            Some(themes) => self.set_themes(themes, false),
+            None => println!("[display] the themes: {text:?} refused: kept as they are"),
+        }
+    }
+
+    /// The icons' theme drawn (look-2): `mono` in high contrast,
+    /// whatever is chosen.
+    fn icon_theme(&self) -> look::IconTheme {
+        if self.contrast { look::IconTheme::Mono } else { self.themes.icons }
+    }
+
+    /// The cursor as it should be now (look-2): its shape from what is
+    /// under the pointer (`Desktop::cursor`) or a start waited for, its
+    /// look - high contrast's whatever is chosen, the trusted screens'
+    /// own, else the theme - and the size chosen (for the user's eyes:
+    /// the trusted screens' too). True if that changed: the batch then
+    /// draws it again. Its four shapes drawn ahead when the look or size
+    /// changes.
+    fn update_cursor(&mut self, x: i32, y: i32) -> bool {
+        let now = taaj::ticks();
+        self.busy.retain(|&until| until > now);
+        let trusted = self.trusted.active() || self.trusted.locked();
+        let shape = match self.desktop.cursor(x, y) {
+            _ if trusted => CursorShape::Arrow,
+            CursorShape::Arrow if !self.busy.is_empty() => CursorShape::Busy,
+            shape => shape,
+        };
+        let look = if self.contrast {
+            Look::Contrast
+        } else if trusted {
+            Look::Theme(gui::cursor::Theme::TheTaaJ)
+        } else {
+            Look::Theme(self.themes.cursor)
+        };
+        let cursor = (shape, look, self.themes.size);
+        if self.screen.cursor == cursor {
+            return false;
+        }
+        let (_, was_look, was_size) = self.screen.cursor;
+        self.screen.cursor = cursor;
+        if (was_look, was_size) != (look, cursor.2) {
+            let scale = self.screen.layout.monitors().first().map_or(1, |m| m.scale) * self.zoom.max(1);
+            self.screen.cursors.prepare(look, gui::cursor::side(cursor.2, scale));
+        }
+        true
+    }
+
     /// Transparency on or off (look-1, `gui::blur`): the panel's and the
     /// start menu's glass, and windows' own opacity, everywhere drawn
     /// (`compose_with`, `present_sharp`, `gpu_opacity` - `solid`). Kept
@@ -4882,8 +5039,9 @@ impl Server {
         // Its rows' icons drawn (`look::Icons` keeps them): the first
         // opening after a start drew two dozen, ~1.7 ms in its frame.
         let rows = self.desktop.menu_rows().min(self.menu.len());
+        let icon_theme = self.icon_theme();
         for entry in &self.menu[..rows] {
-            self.icons.get(entry_icon(entry), look::MENU_ICON);
+            self.icons.get_in(entry_icon(entry), look::MENU_ICON, icon_theme);
         }
         if !self.menu_frosted() {
             return;
@@ -5415,11 +5573,16 @@ impl Server {
         self.touch_view_release();
         self.keep_session();
         self.screen.hide_arrow(&mut mouse.arrow);
-        let format = self.format;
-        // (The magnifier shows on the first monitor: K232.)
+        // (The magnifier shows on the first monitor: K232.) The cursor
+        // drawn at its size times the zoom (look-2), its own shape and
+        // look.
         let scale = self.screen.layout.monitors()[0].scale * self.zoom;
-        mouse.arrow = Pointer::scaled(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF), scale);
-        self.screen.arrow_scale = scale;
+        self.screen.fit_arrow(&mut mouse.arrow, scale);
+        if self.zoom == 1 {
+            let size = self.screen.cursor.2;
+            let sides: Vec<u32> = self.screen.layout.monitors().iter().map(|m| gui::cursor::side(size, m.scale)).collect();
+            self.screen.cursors.keep_sides(&sides);
+        }
         println!("[display] zoom {}", self.zoom);
         let screen = self.desktop.screen();
         self.damage.add(screen);
@@ -5460,7 +5623,9 @@ impl Server {
         // The magnifier draws its own arrow, as big as the view: the
         // cursor plane's hidden meanwhile (k229-1).
         self.screen.plane_hide();
-        mouse.arrow.show(&mut self.screen.surface(), to_x + (x - left) * s, to_y + (y - top) * s);
+        self.screen.fit_arrow(&mut mouse.arrow, scale);
+        let format = self.format;
+        mouse.arrow.show(&mut self.screen.surface(), &format, to_x + (x - left) * s, to_y + (y - top) * s);
         let whole = Rect::new(0, 0, self.screen.fb.width, self.screen.fb.height);
         self.screen.touch(whole);
     }
@@ -5667,6 +5832,11 @@ impl Server {
         match self.terminal.and_then(|id| self.client(id)) {
             Some(terminal) => {
                 terminal.send(Event::Launch(asked.as_bytes()));
+                // The busy cursor (look-2) until a window next opens, or
+                // BUSY_MOST; at most a few starts waited for.
+                if self.busy.len() < BUSY_KEPT {
+                    self.busy.push(taaj::ticks() + BUSY_MOST);
+                }
                 if in_terminal {
                     println!("[display] menu: start {name} in a new terminal, asked of the terminal's shell");
                 } else {
@@ -6450,6 +6620,10 @@ impl Server {
         // Its content fades in (K231) - the window takes keys and clicks
         // already.
         self.animate(id, Kind::Open);
+        // A start waited for has its window (look-2): the oldest.
+        if !self.busy.is_empty() {
+            self.busy.remove(0);
+        }
         let frame = self.desktop.window(id).expect("just opened").frame();
         let title = self.title(id);
         println!(
@@ -9125,7 +9299,7 @@ impl Server {
             // the date and the drag's label keep the plain theme's
             // amber on navy (`plain`): `draw_notice_box` fills with the
             // title's ink, which an accent may make white - a white box.
-            let (solid, frost_menu) = (self.solid(), self.menu_frosted());
+            let (solid, frost_menu, icon_theme) = (self.solid(), self.menu_frosted(), self.icon_theme());
             let Server { back, backdrop, accented: theme, theme: plain, spent, shadow_tiles, desktop, clients, notices, glyphs, format, clock_minute, contrast, glass, blur_pool, menu_glass, shape, search, animations, fade_kept, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
@@ -9209,7 +9383,7 @@ impl Server {
                             if let Some(window) = desktop.window(id).filter(|_| !button.clip(&area).is_empty()) {
                                 let attention = clients.iter().flatten().any(|client| client.id == id && client.attention);
                                 let task = look::Task { focused: focus == Some(id), minimised: window.minimised, attention, hover: *panel_hover == Some(button) };
-                                let icon = icons.get(title_icon(window.title()), look::PANEL_ICON);
+                                let icon = icons.get_in(title_icon(window.title()), look::PANEL_ICON, icon_theme);
                                 look::draw_task(&mut region, format, button, &String::from_utf8_lossy(window.title()), Some(icon), task, theme, chrome, -area.x, -area.y);
                             }
                         }
@@ -9417,7 +9591,7 @@ impl Server {
                                 }
                                 if let Some(&program) = found.get(n) {
                                     let item = &menu[program];
-                                    let icon = icons.get(entry_icon(item), look::MENU_ICON);
+                                    let icon = icons.get_in(entry_icon(item), look::MENU_ICON, icon_theme);
                                     let group = (query.is_empty() && gui::apps::starts_group(menu, program)).then(|| item.category.label());
                                     let row = look::Row { label: &item.name, icon: Some(icon), digit: (n < 9).then_some(n as u8 + 1), lit: n == chosen || *menu_hover == Some(n), group };
                                     look::draw_menu_row(region, format, entry, &row, theme, chrome, -area.x, -area.y);
@@ -9454,7 +9628,7 @@ impl Server {
                                 let attention = clients.iter().flatten().any(|client| client.id == id && client.attention);
                                 region.fill(row.offset(-area.x, -area.y), backdrop.band);
                                 let task = look::Task { focused: chosen == Some(id), minimised: window.minimised, attention, hover: false };
-                                let icon = icons.get(title_icon(window.title()), look::PANEL_ICON);
+                                let icon = icons.get_in(title_icon(window.title()), look::PANEL_ICON, icon_theme);
                                 look::draw_task(&mut region, format, row, &String::from_utf8_lossy(window.title()), Some(icon), task, theme, chrome, -area.x, -area.y);
                             }
                         }
@@ -10440,7 +10614,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None, blits: Vec::new(), shows: Vec::new(), present: false, serial: 0, shades: Vec::new(), shades_dropped: 0, answers: Vec::new(), driver_ended: false, arrow_at: None, arrow_touched: Vec::new(), outputs: None, uploads: Vec::new(), textures: true, textures_all: false, textures_refused: false, redo: Vec::new(), drawn: Vec::new(), unbinds: Vec::new() },
+        screen: Screen { fb, base, bytes, format, layout, cursors: gui::cursor::Cursors::default(), cursor: (CursorShape::Arrow, Look::Theme(gui::cursor::Theme::TheTaaJ), gui::cursor::SIZE_DEFAULT), cursor_side: 0, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None, blits: Vec::new(), shows: Vec::new(), present: false, serial: 0, shades: Vec::new(), shades_dropped: 0, answers: Vec::new(), driver_ended: false, arrow_at: None, arrow_touched: Vec::new(), outputs: None, uploads: Vec::new(), textures: true, textures_all: false, textures_refused: false, redo: Vec::new(), drawn: Vec::new(), unbinds: Vec::new() },
         back,
         backdrop,
         theme,
@@ -10487,6 +10661,9 @@ fn main() -> i64 {
         volume: None,
         theme_setting: None,
         accent_setting: None,
+        themes: gui::cursor::Themes::default(),
+        themes_setting: None,
+        busy: Vec::new(),
         access_setting: None,
         subpixel_setting: None,
         access_echoes: input::access_kept::Echoes::new(),
@@ -10611,6 +10788,7 @@ fn main() -> i64 {
     // what settingsd keeps - the user's last choice, across boots - wins.
     server.ask_theme(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_accent(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_themes(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_transparency(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_shape(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     // The glass's opacities for the theme as it starts (look-1).
@@ -10665,7 +10843,7 @@ fn main() -> i64 {
         x: width as i32 / 2,
         y: height as i32 / 2,
         held: Buttons::new(),
-        arrow: Pointer::scaled(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF), screen_scale),
+        arrow: Sprite::new(),
         acceleration: Acceleration::new(server.acceleration),
     };
     // A kept session's zoom (desktop-19): the arrow is the mouse's.
@@ -10689,6 +10867,7 @@ fn main() -> i64 {
         Power,
         ThemeSetting,
         AccentSetting,
+        ThemesSetting,
         TransparencySetting,
         ShapeSetting,
         AccessSetting,
@@ -10768,6 +10947,11 @@ fn main() -> i64 {
         if let Some(watched) = &server.accent_setting {
             for channel in watched.waits() {
                 wait_on(channel, From::AccentSetting);
+            }
+        }
+        if let Some(watched) = &server.themes_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::ThemesSetting);
             }
         }
         if let Some(watched) = &server.transparency_setting {
@@ -10869,6 +11053,9 @@ fn main() -> i64 {
         let due = server.volume_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.theme_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.accent_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.themes_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        // The busy cursor's end, if no window opens first (look-2).
+        let due = server.busy.iter().min().map_or(due, |&at| due.min(at.max(taaj::ticks() + 1)));
         let due = server.transparency_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.shape_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.access_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
@@ -11042,6 +11229,7 @@ fn main() -> i64 {
                 // The theme, as kept or as changed (K231, theme-2).
                 From::ThemeSetting => server.theme_setting_event(waited[ready]),
                 From::AccentSetting => server.accent_setting_event(waited[ready]),
+                From::ThemesSetting => server.themes_setting_event(waited[ready]),
                 From::TransparencySetting => server.transparency_setting_event(waited[ready]),
                 From::ShapeSetting => server.shape_setting_event(waited[ready]),
                 // Sticky, slow, bounce and mouse keys, as kept or as
@@ -11142,8 +11330,12 @@ fn main() -> i64 {
                 // they are not kept: this batch ends here.
                 From::Pressure => {
                     server.backdrop.let_desk_go();
-                    // And the menu's looks (look-1, look-2).
+                    // And the menu's looks (look-1, look-2), and the
+                    // cursor's pictures but the one shown (look-2).
                     server.let_looks_go();
+                    let (shape, look, _) = server.screen.cursor;
+                    let side = server.screen.cursor_side;
+                    server.screen.cursors.let_go_but(shape, look, side);
                     break;
                 }
                 // The file chooser, about one choice (K279).
@@ -11278,6 +11470,10 @@ fn main() -> i64 {
             if damage.rects().iter().any(|rect| !rect.clip(&menu).is_empty()) {
                 server.menu_prep_at = Some(taaj::ticks() + MENU_PREP_TICKS);
             }
+        }
+        // The cursor's shape, look or size changed (look-2): drawn again.
+        if server.update_cursor(mouse.x, mouse.y) {
+            batch.moved = true;
         }
         let drawn = server.screen.arrow_drawn(&mouse.arrow);
         // Whether this batch drew the screen: the windows' frame requests
@@ -11819,6 +12015,12 @@ impl Server {
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1, true),
             [abi::display::ACCENT, red, green, blue] => self.set_accent(gui::accent::from_bytes([red, green, blue]), true),
             [abi::display::TRANSPARENCY, on] if on <= 1 => self.set_transparency(on == 1, true),
+            // The cursor's theme and size and the icons' theme (look-2):
+            // 255 leaves a part as it is.
+            [abi::display::THEMES, cursor, size, icons] => match self.themes.with_request(cursor, size, icons) {
+                Some(themes) => self.set_themes(themes, true),
+                None => println!("[display] themes {cursor} {size} {icons}: refused"),
+            },
             [abi::display::SHAPE, corners, shadow] if u32::from(corners) <= look::RADIUS_MAX && shadow <= gui::pack::SHADOW_MAX => self.set_shape((corners, shadow), true),
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
             [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), None, mouse),

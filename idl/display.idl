@@ -139,6 +139,12 @@ request Shape 37
 request Transparency 38
     on: u8
 
+# The cursor's and the icons' themes (look-2): the cursor's theme (0 thetaaj, 1 dark), its size 1 to 4, the icons' theme (0 thetaaj, 1 mono); 255 in any leaves that part as it is. High contrast draws its own cursor and mono icons whatever they say; the lock keeps the thetaaj cursor at the size chosen. Kept by settingsd as desktop.themes. (Provisional: the next free on 2027-01-01.)
+request Themes 39
+    cursor: u8
+    size: u8
+    icons: u8
+
 # The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 reply SizeAnswer
     kind: u8

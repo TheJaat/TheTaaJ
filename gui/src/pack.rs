@@ -77,6 +77,10 @@ pub struct Pack {
     /// motion on for someone who asked for none.
     pub animations: Option<bool>,
     pub transparency: Option<bool>,
+    /// The cursor's theme and the icons' (look-2): not the cursor's
+    /// size, which is for the user's eyes, as reduce motion is.
+    pub cursor: Option<crate::cursor::Theme>,
+    pub icons: Option<crate::look::IconTheme>,
 }
 
 /// Why a pack was refused: the line (counted from 1) where, and what.
@@ -105,7 +109,7 @@ pub enum Refused {
 }
 
 /// The keys, in the order `write` writes them.
-const KEYS: [&str; 10] = ["pack", "name", "theme", "accent", "wallpaper", "font", "corners", "shadow", "animations", "transparency"];
+const KEYS: [&str; 12] = ["pack", "name", "theme", "accent", "wallpaper", "font", "corners", "shadow", "animations", "transparency", "cursor", "icons"];
 
 fn on_off(value: &str) -> Option<bool> {
     match value {
@@ -215,7 +219,9 @@ pub fn parse(bytes: &[u8]) -> Result<Pack, Refused> {
             "corners" => pack.corners = Some(number(value, CORNERS_MAX).ok_or(bad)?),
             "shadow" => pack.shadow = Some(number(value, SHADOW_MAX).ok_or(bad)?),
             "animations" => pack.animations = Some(on_off(value).ok_or(bad)?),
-            _ => pack.transparency = Some(on_off(value).ok_or(bad)?),
+            "transparency" => pack.transparency = Some(on_off(value).ok_or(bad)?),
+            "cursor" => pack.cursor = Some(crate::cursor::Theme::named(value).ok_or(bad)?),
+            _ => pack.icons = Some(crate::look::IconTheme::named(value).ok_or(bad)?),
         }
     }
     if version != Some("1") {
@@ -258,6 +264,12 @@ pub fn write(pack: &Pack) -> String {
     if let Some(on) = pack.transparency {
         out += &alloc::format!("transparency = {}\n", word(on));
     }
+    if let Some(cursor) = pack.cursor {
+        out += &alloc::format!("cursor = {}\n", cursor.name());
+    }
+    if let Some(icons) = pack.icons {
+        out += &alloc::format!("icons = {}\n", icons.name());
+    }
     out
 }
 
@@ -281,8 +293,8 @@ pub fn why(refused: Refused) -> String {
 /// defaults of every setting it names), and a light one. Built in, so
 /// that `setting pack load NAME` needs no file service.
 pub const SYSTEM: [(&str, &str); 2] = [
-    ("thetaaj", "# TheTaaJ theme pack 1\npack = 1\nname = TheTaaJ\ntheme = dark\naccent = amber\nwallpaper = drawn\nfont = pixel\ncorners = 8\nshadow = 2\nanimations = on\ntransparency = on\n"),
-    ("daylight", "# TheTaaJ theme pack 1\npack = 1\nname = Daylight\ntheme = light\naccent = blue\nwallpaper = drawn\nfont = truetype\ncorners = 8\nshadow = 1\nanimations = on\ntransparency = on\n"),
+    ("thetaaj", "# TheTaaJ theme pack 1\npack = 1\nname = TheTaaJ\ntheme = dark\naccent = amber\nwallpaper = drawn\nfont = pixel\ncorners = 8\nshadow = 2\nanimations = on\ntransparency = on\ncursor = thetaaj\nicons = thetaaj\n"),
+    ("daylight", "# TheTaaJ theme pack 1\npack = 1\nname = Daylight\ntheme = light\naccent = blue\nwallpaper = drawn\nfont = truetype\ncorners = 8\nshadow = 1\nanimations = on\ntransparency = on\ncursor = thetaaj\nicons = thetaaj\n"),
 ];
 
 #[cfg(test)]
@@ -290,15 +302,20 @@ mod tests {
     use super::*;
     use alloc::vec::Vec;
 
-    const OCEAN: &str = "# TheTaaJ theme pack 1\npack = 1\nname = Ocean\ntheme = dark            # dark | light\naccent = #3484d8\nwallpaper = drawn\nfont = truetype\ncorners = 8\nshadow = 2\nanimations = on\ntransparency = on\n";
+    const OCEAN: &str = "# TheTaaJ theme pack 1\npack = 1\nname = Ocean\ntheme = dark            # dark | light\naccent = #3484d8\nwallpaper = drawn\nfont = truetype\ncorners = 8\nshadow = 2\nanimations = on\ntransparency = on\ncursor = dark\nicons = mono\n";
 
     #[test]
     fn a_pack_is_read_whole() {
         let pack = parse(OCEAN.as_bytes()).unwrap();
         assert_eq!(
             pack,
-            Pack { name: String::from("Ocean"), light: Some(false), accent: Some(0x3484D8), wallpaper: Some(String::from("drawn")), font: Some(Font::TrueType), corners: Some(8), shadow: Some(2), animations: Some(true), transparency: Some(true) }
+            Pack { name: String::from("Ocean"), light: Some(false), accent: Some(0x3484D8), wallpaper: Some(String::from("drawn")), font: Some(Font::TrueType), corners: Some(8), shadow: Some(2), animations: Some(true), transparency: Some(true), cursor: Some(crate::cursor::Theme::Dark), icons: Some(crate::look::IconTheme::Mono) }
         );
+        // The cursor's and the icons' themes by their names only (look-2);
+        // no size.
+        for bad in ["cursor = Dark", "cursor = ", "cursor = dark 2", "cursor = light", "icons = colour", "icons = mono mono", "size = 2"] {
+            assert!(parse(alloc::format!("pack = 1\nname = x\n{bad}\n").as_bytes()).is_err(), "{bad}");
+        }
         assert_eq!(parse(write(&pack).as_bytes()), Ok(pack.clone()));
         // Only the name and the version needed; spaces, tabs, CRLF,
         // comments and blank lines allowed; a palette name read.
@@ -387,7 +404,7 @@ mod tests {
             }
         };
         let seeds: Vec<&str> = [OCEAN, SYSTEM[0].1, SYSTEM[1].1].into();
-        let alphabet = b"pack=1\nname#theme light dark accent #0123456789abcdef wallpaper drawn font pixel truetype corners shadow animations transparency on off\r\t\x00\xff\xc3\xa9 /Samples/Pictures/hills.png";
+        let alphabet = b"pack=1\nname#theme light dark accent #0123456789abcdef wallpaper drawn font pixel truetype corners shadow animations transparency on off cursor icons thetaaj mono\r\t\x00\xff\xc3\xa9 /Samples/Pictures/hills.png";
         let rounds = if cfg!(debug_assertions) { 20_000 } else { 200_000 };
         let mut taken = 0;
         for round in 0..rounds {

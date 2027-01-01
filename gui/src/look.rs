@@ -696,8 +696,20 @@ impl Icon {
     /// it the icon covers, from 16 samples (4 x 4) - the last shape over
     /// a sample is its colour, a hole none.
     pub fn render(self, size: u32) -> Rendered {
+        self.render_in(size, IconTheme::TheTaaJ)
+    }
+
+    /// Drawn as `render` draws it, in `theme`: `Mono` (look-2: symbolic,
+    /// as GNOME's and macOS's template icons) is its coverage only - a
+    /// paint whose light differs from the icon's body (its first paint)
+    /// by more than MONO_APART left a hole, so the shapes inside it
+    /// show - tinted as it is laid (`draw_in`) with the ink of the label
+    /// beside it.
+    pub fn render_in(self, size: u32, theme: IconTheme) -> Rendered {
         let size = size.clamp(1, ICON_MAX);
         let paints = self.paints();
+        let mono = theme == IconTheme::Mono;
+        let body = paints.iter().find_map(|paint| paint.colour).map_or(0, light);
         let unit = 64.0 / size as f32;
         let mut pixels = vec![(0u8, 0u8, 0u8, 0u8); (size * size) as usize];
         for y in 0..size {
@@ -710,7 +722,12 @@ impl Icon {
                         let top = paints.iter().rev().find(|paint| {
                             paint.clip.is_none_or(|(x0, y0, x1, y1)| ux >= x0 && ux < x1 && uy >= y0 && uy < y1) && paint.shape.covers(ux, uy)
                         });
-                        if let Some(Some(colour)) = top.map(|paint| paint.colour) {
+                        let colour = match top.and_then(|paint| paint.colour) {
+                            Some(colour) if mono && light(colour).abs_diff(body) > MONO_APART => None,
+                            Some(_) if mono => Some((0xFF, 0xFF, 0xFF)),
+                            colour => colour,
+                        };
+                        if let Some(colour) = colour {
                             r += u32::from(colour.0);
                             g += u32::from(colour.1);
                             b += u32::from(colour.2);
@@ -723,7 +740,55 @@ impl Icon {
                 }
             }
         }
-        Rendered { icon: self, size, pixels }
+        Rendered { icon: self, size, mono, pixels }
+    }
+}
+
+/// A colour's light, 0 to 1000: how a `mono` icon tells its body's
+/// paints from the details drawn on it (Rec. 709's weights of the
+/// channels as they are - near enough to tell a body from a detail).
+fn light((r, g, b): Rgb) -> u32 {
+    (2126 * u32::from(r) + 7152 * u32::from(g) + 722 * u32::from(b)) / 2550
+}
+
+/// How far from the body's light a paint is a detail (a hole in a
+/// `mono` icon): a quarter.
+const MONO_APART: u32 = 250;
+
+/// How the display's own icons are drawn (look-2): the task bar's and
+/// the menu's. The start logo and the desk's icons keep their colours
+/// in either (`docs/design/look.md` §6).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum IconTheme {
+    /// In their own colours: the default.
+    #[default]
+    TheTaaJ,
+    /// Symbolic: one ink, the text colour of the label beside it.
+    Mono,
+}
+
+impl IconTheme {
+    pub const ALL: [IconTheme; 2] = [IconTheme::TheTaaJ, IconTheme::Mono];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            IconTheme::TheTaaJ => "thetaaj",
+            IconTheme::Mono => "mono",
+        }
+    }
+
+    /// A name from the list, nothing else.
+    pub fn named(name: &str) -> Option<IconTheme> {
+        IconTheme::ALL.into_iter().find(|theme| theme.name() == name)
+    }
+
+    /// Its number in the display's THEMES request.
+    pub fn number(self) -> u8 {
+        self as u8
+    }
+
+    pub fn numbered(number: u8) -> Option<IconTheme> {
+        IconTheme::ALL.get(usize::from(number)).copied()
     }
 }
 
@@ -735,6 +800,9 @@ pub const ICON_MAX: u32 = 128;
 pub struct Rendered {
     pub icon: Icon,
     pub size: u32,
+    /// Its coverage only (`IconTheme::Mono`): laid in the ink `draw_in`
+    /// is given.
+    pub mono: bool,
     pixels: Vec<(u8, u8, u8, u8)>,
 }
 
@@ -751,6 +819,13 @@ impl Rendered {
     /// mixed by its cover. With `shadow`, a soft dark copy two pixels
     /// down and right first - an icon on the wallpaper stands off it.
     pub fn draw(&self, surface: &mut Surface, format: &Format, x: i32, y: i32, shadow: bool) {
+        self.draw_in(surface, format, x, y, shadow, None);
+    }
+
+    /// As `draw`, a `mono` icon in `ink` (a pixel of `format`): the
+    /// colour of the label beside it. An icon in colour ignores it.
+    pub fn draw_in(&self, surface: &mut Surface, format: &Format, x: i32, y: i32, shadow: bool, ink: Option<u32>) {
+        let ink = ink.filter(|_| self.mono);
         let black = format.pixel(0, 0, 0);
         if shadow {
             for py in 0..self.size {
@@ -774,7 +849,7 @@ impl Rendered {
                 }
                 let (dx, dy) = (x + px as i32, y + py as i32);
                 if let Some(under) = surface.get(dx, dy) {
-                    surface.put(dx, dy, format.mix(under, format.pixel(r, g, b), a));
+                    surface.put(dx, dy, format.mix(under, ink.unwrap_or_else(|| format.pixel(r, g, b)), a));
                 }
             }
         }
@@ -798,18 +873,34 @@ impl Icons {
 
     /// `icon` at `size`, drawn now if it was not kept.
     pub fn get(&mut self, icon: Icon, size: u32) -> &Rendered {
+        self.get_in(icon, size, IconTheme::TheTaaJ)
+    }
+
+    /// `icon` at `size` in `theme` (`Icon::render_in`), drawn now if it
+    /// was not kept.
+    pub fn get_in(&mut self, icon: Icon, size: u32, theme: IconTheme) -> &Rendered {
         let size = size.clamp(1, ICON_MAX);
-        let at = match self.kept.iter().position(|r| r.icon == icon && r.size == size) {
+        let mono = theme == IconTheme::Mono;
+        let at = match self.kept.iter().position(|r| r.icon == icon && r.size == size && r.mono == mono) {
             Some(at) => at,
             None => {
                 if self.kept.len() >= ICONS_KEPT {
                     self.kept.remove(0);
                 }
-                self.kept.push(icon.render(size));
+                self.kept.push(icon.render_in(size, theme));
                 self.kept.len() - 1
             }
         };
         &self.kept[at]
+    }
+
+    /// All let go: the icons' theme changed.
+    pub fn let_go(&mut self) {
+        self.kept = Vec::new();
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.kept.iter().map(|r| r.pixels.capacity() * 4).sum()
     }
 }
 
@@ -1340,16 +1431,12 @@ pub fn draw_task(surface: &mut Surface, format: &Format, rect: Rect, title: &str
     }
     let mut x = face.x + 8;
     if let Some(icon) = icon.filter(|_| face.width >= PANEL_ICON + 24) {
-        icon.draw(surface, format, x, face.y + (face.height.saturating_sub(icon.size) / 2) as i32 - 1, false);
+        icon.draw_in(surface, format, x, face.y + (face.height.saturating_sub(icon.size) / 2) as i32 - 1, false, Some(task_ink(task, theme)));
         x += (icon.size + 6) as i32;
     }
     let room = (face.x + face.width as i32 - 6 - x).max(0) as u32;
     let shown = chrome.fit(title, room);
-    let ink = match (task.focused, task.minimised) {
-        (true, _) => theme.band_active_text,
-        (false, true) => theme.band_muted,
-        (false, false) => theme.band_text,
-    };
+    let ink = task_ink(task, theme);
     let y = face.y + (face.height.saturating_sub(chrome.height()) / 2) as i32 - 1;
     chrome.draw(surface, format, x, y, &shown, ink);
 }
@@ -1439,6 +1526,15 @@ pub struct Row<'a> {
     pub group: Option<&'a str>,
 }
 
+/// A task's label's colour - and its `mono` icon's (look-2).
+fn task_ink(task: Task, theme: &Theme) -> u32 {
+    match (task.focused, task.minimised) {
+        (true, _) => theme.band_active_text,
+        (false, true) => theme.band_muted,
+        (false, false) => theme.band_text,
+    }
+}
+
 /// One row of the menu (K119) at `rect`: its icon, its label, the digit
 /// that chooses it in a muted colour at the right; lit (chosen, or under
 /// the pointer) on the highlight with the accent along its left side.
@@ -1458,7 +1554,8 @@ pub fn draw_menu_row(surface: &mut Surface, format: &Format, rect: Rect, row: &R
     }
     let mut x = rect.x + 12;
     if let Some(icon) = row.icon {
-        icon.draw(surface, format, x, rect.y + (rect.height.saturating_sub(icon.size) / 2) as i32, false);
+        let ink = if row.lit { theme.menu_lit_text } else { theme.menu_text };
+        icon.draw_in(surface, format, x, rect.y + (rect.height.saturating_sub(icon.size) / 2) as i32, false, Some(ink));
         x += (icon.size + 10) as i32;
     }
     let digit_room = if row.digit.is_some() { 24 } else { 0 };
@@ -1879,6 +1976,75 @@ mod tests {
         // Past the surface's edge: cut, not wrapped.
         drawn.draw(&mut surface, &F, 30, 30, true);
         assert_eq!(surface.get(0, 0), Some(0x123456));
+    }
+
+    #[test]
+    fn mono_icons_are_coverage_with_holes_in_the_label_s_ink_readable_in_every_state() {
+        use crate::toolkit::Theme;
+        let format = Format::XRGB8888;
+        let mut themes = alloc::vec![Theme::high_contrast(format)];
+        for base in [Theme::new(format), Theme::light(format)] {
+            themes.push(base);
+            for (_, accent) in crate::accent::PALETTE {
+                themes.push(base.accented(format, accent));
+            }
+        }
+        for theme in &themes {
+            // Every state a task's and a menu row's label (and so its
+            // `mono` icon) is drawn in, on what it is drawn on: 3:1 or
+            // more (WCAG 1.4.11).
+            let mut pairs = alloc::vec![(theme.menu, theme.menu_text), (theme.menu_lit, theme.menu_lit_text)];
+            for focused in [false, true] {
+                for minimised in [false, true] {
+                    for hover in [false, true] {
+                        let task = Task { focused, minimised, hover, attention: false };
+                        let under = if focused { theme.band_active } else if hover { theme.band_hover } else { theme.band };
+                        pairs.push((under, task_ink(task, theme)));
+                    }
+                }
+            }
+            for (under, ink) in pairs {
+                assert!(crate::accent::ratio(under, ink) >= 300, "{:06x} on {:06x}: {}", ink, under, crate::accent::ratio(under, ink));
+            }
+        }
+        // Coverage, white (laid in the ink), with holes.
+        let count = |r: &Rendered| (0..32 * 32).filter(|n| r.at(n % 32, n / 32).unwrap().1 > 0).count();
+        for icon in Icon::ALL {
+            let mono = icon.render_in(32, IconTheme::Mono);
+            assert!(mono.mono && !icon.render(32).mono);
+            assert!(count(&mono) > 32, "{icon:?} drawn");
+            for n in 0..32 * 32 {
+                let (colour, cover) = mono.at(n % 32, n / 32).unwrap();
+                assert!(cover == 0 || colour == (0xFF, 0xFF, 0xFF), "{icon:?}");
+            }
+        }
+        assert!(count(&Icon::Terminal.render_in(32, IconTheme::Mono)) < count(&Icon::Terminal.render(32)), "the screen a hole");
+        // Laid in the ink given; an icon in colour keeps its own.
+        let mut pixels = alloc::vec![0u32; 32 * 32];
+        Icon::Files.render_in(32, IconTheme::Mono).draw_in(&mut Surface::new(&mut pixels, 32, 32, 32).unwrap(), &format, 0, 0, false, Some(0x0012_3456));
+        assert!(pixels.contains(&0x0012_3456));
+        let mut colour = alloc::vec![0u32; 32 * 32];
+        Icon::Files.render(32).draw_in(&mut Surface::new(&mut colour, 32, 32, 32).unwrap(), &format, 0, 0, false, Some(0x0012_3456));
+        assert!(!colour.contains(&0x0012_3456));
+        for theme in IconTheme::ALL {
+            assert_eq!(IconTheme::named(theme.name()), Some(theme));
+            assert_eq!(IconTheme::numbered(theme.number()), Some(theme));
+        }
+        assert_eq!(IconTheme::named("Mono"), None);
+        assert_eq!(IconTheme::numbered(2), None);
+    }
+
+    #[test]
+    fn icons_are_kept_by_theme_and_let_go() {
+        let mut icons = Icons::new();
+        let colour = icons.get(Icon::Files, 24).clone();
+        let mono = icons.get_in(Icon::Files, 24, IconTheme::Mono).clone();
+        assert_ne!(colour, mono);
+        assert_eq!(&mono, icons.get_in(Icon::Files, 24, IconTheme::Mono));
+        assert_eq!(&colour, icons.get(Icon::Files, 24));
+        assert!(icons.bytes() >= 2 * 24 * 24 * 4);
+        icons.let_go();
+        assert_eq!(icons.bytes(), 0);
     }
 
     #[test]

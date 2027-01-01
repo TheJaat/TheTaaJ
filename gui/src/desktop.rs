@@ -1606,6 +1606,20 @@ impl Desktop {
         self.stack().rev().find_map(|window| window.part(x, y).map(|part| (window.id, part)))
     }
 
+    /// The pointer's shape at (x, y) (look-2): Move while a window is
+    /// dragged by its title bar, Resize while one is resized or over a
+    /// grip, else the arrow. The display asks once a batch.
+    pub fn cursor(&self, x: i32, y: i32) -> crate::cursor::Shape {
+        use crate::cursor::Shape;
+        if self.drag.is_some() {
+            Shape::Move
+        } else if self.resizing.is_some() || (!self.menu_open && matches!(self.at(x, y), Some((_, Part::Grip)))) {
+            Shape::Resize
+        } else {
+            Shape::Arrow
+        }
+    }
+
     /// The pointer is at (x, y), with `buttons` held.
     pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> Response {
         let mut response = Response::default();
@@ -2912,12 +2926,16 @@ mod tests {
         // counter's content: 240x110 at (201, 173); its grip the last 12.
         assert_eq!(d.window(counter).unwrap().grip(), Some(Rect::new(429, 271, 12, 12)));
         assert_eq!(d.at(435, 277), Some((counter, Part::Grip)));
+        // Over the grip, the resizing cursor (look-2).
+        assert_eq!(d.cursor(435, 277), crate::cursor::Shape::Resize);
         // Pressed, dragged 60 right and 40 down, let go: that size asked.
         let r = d.pointer(435, 277, LEFT);
         assert_eq!(r.deliver, None);
         assert_eq!(d.pointer(495, 317, LEFT).resize, None);
+        assert_eq!(d.cursor(495, 317), crate::cursor::Shape::Resize, "while resized, wherever the pointer");
         let r = d.pointer(495, 317, 0);
         assert_eq!(r.resize, Some((counter, 300, 150)));
+        assert_eq!(d.cursor(495, 317), crate::cursor::Shape::Arrow);
         // Nothing changed until the program answers.
         assert_eq!(d.window(counter).unwrap().content.width, 240);
         let r = d.set_size(counter, 300, 150);
@@ -3199,7 +3217,9 @@ mod tests {
         let mut d = desktop();
         let (id, _) = d.open(b"w", 200, 100, true, Some((100, 100))).unwrap();
         d.pointer(110, 105, LEFT); // dragging it
+        assert_eq!(d.cursor(110, 105), crate::cursor::Shape::Move);
         d.close(id);
+        assert_eq!(d.cursor(110, 105), crate::cursor::Shape::Arrow);
         // The drag is over: moving does nothing, and does not panic.
         assert_eq!(d.pointer(300, 300, LEFT), Response::default());
         d.pointer(300, 300, 0);

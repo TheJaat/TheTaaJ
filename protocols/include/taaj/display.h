@@ -37,6 +37,7 @@
 #define DISPLAY_OP_ACCENT 36
 #define DISPLAY_OP_SHAPE 37
 #define DISPLAY_OP_TRANSPARENCY 38
+#define DISPLAY_OP_THEMES 39
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t display_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -401,6 +402,21 @@ static inline size_t display_transparency_encode(unsigned char *out, size_t room
     if (!taaj_put_u8(out, room, &at, 38))
         return 0;
     if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
+/* The cursor's and the icons' themes (look-2): the cursor's theme (0 thetaaj, 1 dark), its size 1 to 4, the icons' theme (0 thetaaj, 1 mono); 255 in any leaves that part as it is. High contrast draws its own cursor and mono icons whatever they say; the lock keeps the thetaaj cursor at the size chosen. Kept by settingsd as desktop.themes. (Provisional: the next free on 2027-01-01.) Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_themes_encode(unsigned char *out, size_t room, uint8_t cursor, uint8_t size, uint8_t icons)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 39))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, cursor))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, size))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, icons))
         return 0;
     return at;
 }

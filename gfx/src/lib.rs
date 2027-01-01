@@ -306,6 +306,19 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// The pixels of row `y` from column `x`, `count` of them, if all are
+    /// on the surface (look-2: the cursor's sprite saves and puts back
+    /// what it covers a row at a time).
+    pub fn line(&mut self, x: i32, y: i32, count: u32) -> Option<&mut [u32]> {
+        let bounds = self.bounds();
+        if count == 0 {
+            return Some(&mut []);
+        }
+        let last = i32::try_from(count - 1).ok().and_then(|more| x.checked_add(more));
+        let whole = bounds.contains(x, y) && last.is_some_and(|last| bounds.contains(last, y));
+        whole.then(|| self.row(x, y, count))
+    }
+
     /// The pixels of row `y` from column `x`, `count` of them - inside
     /// the surface: callers clip first.
     fn row(&mut self, x: i32, y: i32, count: u32) -> &mut [u32] {
@@ -1920,6 +1933,19 @@ mod tests {
                 assert_eq!(pixels[y * 10 + x], expected, "({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn a_line_is_given_only_if_all_of_it_is_on_the_surface() {
+        let mut pixels = [7u32; 4 * 3];
+        let mut surface = Surface::new(&mut pixels, 4, 3, 4).unwrap();
+        surface.line(1, 2, 3).unwrap().fill(9);
+        assert_eq!(surface.get(3, 2), Some(9));
+        assert_eq!(surface.get(0, 2), Some(7));
+        assert!(surface.line(2, 0, 3).is_none());
+        assert!(surface.line(-1, 0, 2).is_none());
+        assert!(surface.line(0, 3, 1).is_none());
+        assert_eq!(surface.line(9, 9, 0).map(|line| line.len()), Some(0));
     }
 
     #[test]

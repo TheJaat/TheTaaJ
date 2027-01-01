@@ -2123,6 +2123,41 @@ impl Shell {
                         _ => self.write(b"usage: display shape CORNERS SHADOW (0 to 8, 0 to 3)\n"),
                     }
                 }
+                // The cursor's theme and size, and the icons' theme
+                // (look-2): kept by the display; 255 leaves a part as it
+                // is (`gui::cursor::LEAVE`).
+                _ if rest == "cursor" || rest.starts_with("cursor ") => {
+                    let words: Vec<&str> = rest["cursor".len()..].split_whitespace().collect();
+                    let theme = words.first().and_then(|word| gui::cursor::Theme::named(word));
+                    let size = match words.get(1) {
+                        None => Some(gui::cursor::LEAVE),
+                        // One digit, as the setting reads it: not "02" or "+2".
+                        Some(&word) => match word.as_bytes() {
+                            &[digit @ b'1'..=b'4'] => Some(digit - b'0'),
+                            _ => None,
+                        },
+                    };
+                    match (theme, size, words.len() <= 2, self.screen) {
+                        (Some(theme), Some(size), true, Some(screen)) => {
+                            let _ = taaj::send(screen, &[abi::display::THEMES, theme.number(), size, gui::cursor::LEAVE], &[]);
+                            if size == gui::cursor::LEAVE {
+                                say!(self, "display: the cursor {}\n", theme.name());
+                            } else {
+                                say!(self, "display: the cursor {} at size {size}\n", theme.name());
+                            }
+                        }
+                        (_, _, _, None) => self.write(b"no display\n"),
+                        _ => self.write(b"usage: display cursor thetaaj|dark [SIZE 1 to 4]\n"),
+                    }
+                }
+                _ if rest == "icons" || rest.starts_with("icons ") => match (gui::look::IconTheme::named(rest["icons".len()..].trim()), self.screen) {
+                    (Some(theme), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::THEMES, gui::cursor::LEAVE, gui::cursor::LEAVE, theme.number()], &[]);
+                        say!(self, "display: the icons {}\n", theme.name());
+                    }
+                    (_, None) => self.write(b"no display\n"),
+                    _ => self.write(b"usage: display icons thetaaj|mono\n"),
+                },
                 // Transparency (look-1): the panel and the start menu
                 // frosted glass, windows' opacity shown - or all solid;
                 // kept by the display.
@@ -2298,7 +2333,7 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display bench frames, display bench textures off|on, display keys COUNT, display layout NAME, display theme light|dark, display accent NAME|#rrggbb, display transparency on|off, display shape CORNERS SHADOW, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display bench frames, display bench textures off|on, display keys COUNT, display layout NAME, display theme light|dark, display accent NAME|#rrggbb, display transparency on|off, display shape CORNERS SHADOW, display cursor THEME [SIZE], display icons THEME, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),
