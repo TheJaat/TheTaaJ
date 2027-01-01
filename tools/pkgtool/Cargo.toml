@@ -10,3 +10,5 @@ pkg = { path = "../../pkg", features = ["audited"] }
 crypto = { path = "../../crypto", features = ["audited"] }
 taajfs = { path = "../../taajfs" }
 tfstool = { path = "../tfstool-rs" }
+# Manifests read as the shell reads them (appstore-1: `details`).
+servicefile = { path = "../../servicefile" }

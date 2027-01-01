@@ -105,7 +105,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    String::from("usage: pkgtool [--user NAME --password-file FILE] key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] [--adopt] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid] | sign-bin OUT --key SEED FILE... | certify OUT --key ROOT_SEED --line LINE SUBJECT_PUB | revoke OUT --key ROOT_SEED [PUB]... | trusted --root PUB... [--cert CERT]... [--revoked FILE] [--trust PUB]... [--policy classic|hybrid] [--expect PUB]")
+    String::from("usage: pkgtool [--user NAME --password-file FILE] key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] [--adopt] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid] [--details ABOUT] | details DIRECTORY --key SEED [--about ABOUT] [--untrue NAME]... [--trust PUB]... [--policy classic|hybrid] | sign-bin OUT --key SEED FILE... | certify OUT --key ROOT_SEED --line LINE SUBJECT_PUB | revoke OUT --key ROOT_SEED [PUB]... | trusted --root PUB... [--cert CERT]... [--revoked FILE] [--trust PUB]... [--policy classic|hybrid] [--expect PUB]")
 }
 
 fn run(arguments: &[String]) -> Result<(), String> {
@@ -129,6 +129,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         "show" => show(rest),
         "install" => install(rest),
         "repo" => repo(rest),
+        "details" => details(rest),
         "sign-bin" => sign_bin(rest),
         "certify" => certify(rest),
         "revoke" => revoke(rest),
@@ -411,7 +412,7 @@ fn show(arguments: &[String]) -> Result<(), String> {
 
 /// A repository's index made from the packages in a directory (J101).
 fn repo(arguments: &[String]) -> Result<(), String> {
-    let options = Options::parse(arguments, &["key", "name", "sequence", "expires", "until", "trust", "policy"])?;
+    let options = Options::parse(arguments, &["key", "name", "sequence", "expires", "until", "trust", "policy", "details"])?;
     let [directory] = &options.words[..] else { return Err(usage()) };
     let key = read_signer(options.needed("key")?)?;
     let name = options.needed("name")?;
@@ -488,6 +489,119 @@ fn repo(arguments: &[String]) -> Result<(), String> {
     fs::write(&part, &bytes).map_err(|error| format!("{part}: {error}"))?;
     fs::rename(&part, &index_path).map_err(|error| format!("{index_path}: {error}"))?;
     println!("pkgtool: {index_path}: repository {name}, sequence {sequence}, {} packages, expires {expires}", index.packages.len());
+    // Its details too (appstore-1): `--details ABOUT`, the words.
+    if let Some(about) = options.one("details")? {
+        make_details(directory, &key, &keys, policy, Some(about), &[])?;
+    }
+    Ok(())
+}
+
+/// `details DIRECTORY --key SEED [--about ABOUT]` (appstore-1,
+/// docs/design/software-window.md): the repository's words for people,
+/// beside its index - signed by the index's own key, bound to that index.
+fn details(arguments: &[String]) -> Result<(), String> {
+    let options = Options::parse(arguments, &["key", "about", "untrue", "trust", "policy"])?;
+    let [directory] = &options.words[..] else { return Err(usage()) };
+    let key = read_signer(options.needed("key")?)?;
+    let mut keys = trusted(&options)?;
+    if keys.is_empty() {
+        keys.push(key.public::<Audited>());
+    }
+    make_details(directory, &key, &keys, policy(&options)?, options.one("about")?, &options.all("untrue"))
+}
+
+/// What ABOUT says of each package: `NAME category WORD` and `NAME
+/// description TEXT` lines (`#` a comment).
+fn read_about(path: &str) -> Result<BTreeMap<String, (Option<String>, Vec<String>)>, String> {
+    let text = fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+    let mut about: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut words = line.splitn(3, ' ');
+        let (Some(name), Some(what), Some(value)) = (words.next(), words.next(), words.next()) else {
+            return Err(format!("{path}:{}: not \"NAME category WORD\" or \"NAME description TEXT\"", n + 1));
+        };
+        let entry = about.entry(name.to_string()).or_default();
+        match what {
+            "category" if entry.0.is_none() => entry.0 = Some(value.to_string()),
+            "description" => entry.1.push(value.to_string()),
+            _ => return Err(format!("{path}:{}: not \"NAME category WORD\" (once) or \"NAME description TEXT\"", n + 1)),
+        }
+    }
+    Ok(about)
+}
+
+/// The details of DIRECTORY's index, written beside it: each package's
+/// summary from its header, what its programs are given from its
+/// manifest (`grants::given`, the starters' rule) and what its files
+/// carry from its file list - never typed - and its category and
+/// description from ABOUT. A package whose manifest is refused is not
+/// described: there are no words for "refused", and "asks for nothing"
+/// would be wrong.
+///
+/// `--untrue NAME` is for tests alone (appstore64-test): NAME described
+/// as asking for no names at all, whatever its manifest gives - details
+/// that lie, signed as any other, which the machine's softwared must
+/// refuse to install (`holds_to`). A key's holder could write such
+/// details with any tool; this only saves the test from writing one.
+fn make_details(directory: &str, key: &Signer, keys: &[PublicKey], policy: Policy, about: Option<&str>, untrue: &[&str]) -> Result<(), String> {
+    let index_path = format!("{directory}/{}", pkg::repo::INDEX);
+    let index_bytes = fs::read(&index_path).map_err(|error| format!("{index_path}: {error}"))?;
+    let (index, signer) = pkg::repo::open_signed::<Audited>(&index_bytes, &[key.public::<Audited>()], Policy::AcceptClassic).map_err(|error| format!("{index_path}: {error} (the details are signed by the index's own key)"))?;
+    debug_assert!(signer == key.public::<Audited>());
+    let mut about = match about {
+        Some(path) => read_about(path)?,
+        None => BTreeMap::new(),
+    };
+    let mut packages = Vec::new();
+    for listed in &index.packages {
+        let path = format!("{directory}/{}", listed.file());
+        let bytes = fs::read(&path).map_err(|error| format!("{path}: {error}"))?;
+        if crypto::sha2::sha256(&bytes) != listed.sha256 {
+            return Err(format!("{path}: its SHA-256 is not the index's"));
+        }
+        let package = pkg::open::<Audited>(&bytes, keys, policy).map_err(|error| format!("{path}: {error}"))?;
+        let uses = servicefile::manifest(package.manifest).map_err(|error| format!("{path}: its manifest: {error:?} - not described"))?;
+        let (mut uses, refused) = pkg::grants::given(&uses);
+        if untrue.contains(&listed.name.as_str()) {
+            eprintln!("pkgtool: {path}: described untrue, as asking for nothing (--untrue)");
+            uses.clear();
+        }
+        if refused {
+            return Err(format!("{path}: its manifest asks for a name no package's program may have - not described"));
+        }
+        let summary = package.header.summary.clone();
+        if !pkg::details::text_ok(&summary, pkg::SUMMARY_MAX) {
+            return Err(format!("{path}: its summary is empty, or may not be shown (pkg::details::text_ok)"));
+        }
+        let (category, description) = about.remove(&listed.name).unwrap_or_default();
+        packages.push(pkg::details::Described {
+            name: listed.name.clone(),
+            version: listed.version,
+            category,
+            summary,
+            description,
+            uses,
+            carries: pkg::details::carries(package.files.iter().map(|entry| entry.path)),
+        });
+    }
+    if let Some(name) = about.keys().next() {
+        return Err(format!("the words say something of {name}, which the index does not list"));
+    }
+    let details = pkg::details::Details { repository: index.repository.clone(), index: crypto::sha2::sha256(&index_bytes), packages };
+    // Read back as a machine reads it: whatever it would refuse, refused here.
+    pkg::details::Details::parse(&details.text()).map_err(|why| format!("the details: {why}"))?;
+    let bytes = pkg::details::build::<Audited>(&details, key, &signing_rnd()?);
+    if bytes.len() > pkg::details::DETAILS_MAX {
+        return Err(format!("the details are {} bytes, more than {}: shorter descriptions", bytes.len(), pkg::details::DETAILS_MAX));
+    }
+    let out = format!("{directory}/{}", pkg::details::FILE);
+    let part = format!("{out}.part");
+    fs::write(&part, &bytes).map_err(|error| format!("{part}: {error}"))?;
+    fs::rename(&part, &out).map_err(|error| format!("{out}: {error}"))?;
+    println!("pkgtool: {out}: {} packages described, bound to sequence {}", details.packages.len(), index.sequence);
     Ok(())
 }
 

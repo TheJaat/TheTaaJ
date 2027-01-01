@@ -88,6 +88,19 @@ Write to the kernel's log with a `[name]` prefix (`taaj::debug_write`), as greet
    - **What it may ask for:** what a user's own program may (`audio`, `dev`, `files`, `files.look`, `init`, `net`, `proc`, `tmp`, `tmp.look`, `windows`) and `packages`, for its own files in `/system`. Nothing that administers. A manifest that asks for anything else gives the program no names at all, and the shell says which name it asked for: `greet: not signed (the manifest of its package asks for "mnt", which no program from a package is given): started with no names`.
    - **What the log says:** `[shell] greet: /system/bin/greet, signed by its package`.
    - **Started from a C program** (`j99-system-2`): `posix_spawnp`, `execvp`, `system()`, `popen` and libc's `sh` look in the same places, in the same order (with no `PATH`; TheTaaJ sets none), and check the same signature. A package's program started so gets its package's manifest's names **that the program starting it has** - nothing can be handed on that the giver does not hold - and none of its starter's mounts: `/tmp` only if its manifest asks for `tmp` and the starter has it. If its bytes or its manifest do not check, it starts with no names and libc says why on standard error: `greet: not signed (...): started with no names`. So a program meant to start package programs that read files read-only should have `uses files.look` beside `uses files` (libc's `sh` does).
+5. **In a repository, for the Software window** (K236, appstore-1): a directory of packages with a signed `index` (`pkgtool repo DIR --key KEY.seed --name NAME`) is what `pkg update` and `pkg fetch` read. For the **Software** window to offer a package it must also be **described**: a `details` file beside the index, signed by the index's own key and bound to that one index. `pkgtool` makes it - never by hand - from the packages themselves and a file of your words:
+
+   ```sh
+   # about: NAME category WORD, NAME description TEXT (a paragraph a line)
+   greet category accessories
+   greet description Says hello in a window.
+   pkgtool repo DIR --key KEY.seed --name NAME --details about   # or: pkgtool details DIR --key KEY.seed --about about
+   ```
+
+   - **The summary** is the package's own (`pkgtool pack --summary`): a package without one cannot be described.
+   - **What it may use**, shown on the program's page in plain words (`pkg::grants::WORDS`: "Can open windows", "Can use the network and the internet", ...), is read from the package's manifest; **what it carries** beyond its own programs - `lib/` ("libraries other programs load"), `firmware/`, `apps/` (a menu entry), anything else but `bin/` ("files other programs may read") - from its files. Neither is typed, and the machine's service (`softwared`) refuses a package whose manifest or files are other than described.
+   - **Text** may not hide or reorder words: no control, bidirectional, zero-width or other invisible characters, at most 200 bytes of summary, 16 description lines of 1000 bytes, 8 KiB a package (`pkg::details::text_ok`).
+   - Every `pkgtool repo` makes a new index, so the details must be made again with it (`--details` does both). An index with no details, or details of another index, can still be taken by `pkg` at the shell; the window then lists its packages but installs none of them.
 
 ## Its entry in the panel's menu
 
