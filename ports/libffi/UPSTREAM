@@ -1,0 +1,94 @@
+libffi 3.8.3 - a portable foreign function interface library, by
+Anthony Green, Red Hat and the libffi contributors. Licence: MIT
+(LICENSE): the notice and permission notice go with every copy, so the
+credits page that ships with WebKit must carry them.
+
+  from     https://github.com/libffi/libffi/releases/download/v3.8.3/libffi-3.8.3.tar.gz
+           sha256 ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2
+           (the latest release on 2026-12-31, of 2026-12-04. libffi's
+           releases are not signed and GitHub gives no digest for the
+           asset; its tag v3.8.3 is not signed either, but the tagged
+           commit 0051b11c99779f8aa9ea912919c8421dea3e7a24 is verified by
+           GitHub. Every source file of the tarball (src/, include/,
+           testsuite/) is identical to that commit's tree, as downloaded
+           from GitHub's archive of it; the tarball adds only configure's
+           generated files and a shorter README.md.
+           tools/build-libffi.sh checks the SHA-256 every time)
+
+Used by GLib (2.90's meson.build requires libffi >= 3.0.0): GObject's
+g_cclosure_marshal_generic and g_cclosure_marshal_generic_va
+(gobject/gclosure.c) build a cif from the signal's GValue types and call
+the C callback through ffi_call. That is GObject's only use: it makes no
+closures. The only closure maker in GLib is libgirepository
+(girepository/girffi.c, ffi_closure_alloc), which WebKit does not link
+and which is built only for introspection, off. WebKit (WPE 2.54.6)
+calls nothing of libffi's itself (no ffi.h in its sources). So no WebKit
+process needs jit for libffi (docs/design/webkit.md, section 9).
+
+tools/build-libffi.sh compiles the release without its configure (which
+knows no TheTaaJ): fficonfig.h is this directory's (configure's answers
+for x86-64 Linux with clang, less dlfcn.h, memfd_create and mkostemp,
+which only Linux's trampoline code reads, and LIBFFI_GNU_SYMBOL_VERSIONING
+and LT_OBJDIR, which are for libtool's shared library), ffi.h is made from ffi.h.in,
+and the sources configure.host names for each machine are compiled
+with TheTaaJ's flags and -D__TAAJ__: prep_cif.c, types.c, raw_api.c,
+closures.c and tramp.c, with x86's ffi64.c, unix64.S, ffiw64.c and
+win64.S, or AArch64's ffi.c and sysv.S. Not built: java_raw_api.c
+(deprecated, unused) and debug.c (FFI_DEBUG). The script fails unless
+the library has the trampoline code table and the calls GObject uses,
+and has none of Linux's temporary-file, memfd or dlmalloc code.
+
+Code generation. ffi_call generates no code: x86-64's call plans are
+data read by fixed code in unix64.S. Only closures need code at run
+time - a trampoline per closure. Upstream's Linux ways are a dlmalloc
+arena mapped writable and executable at once, a temporary file mapped
+twice (writable, and executable), or static trampolines mapped
+executable from libffi's own file. TheTaaJ allows none of them: no page
+is ever writable and executable, and a file is never mapped as code.
+ports/libffi/libffi.patch therefore gives TheTaaJ:
+- static trampolines (FFI_EXEC_STATIC_TRAMP) whose code half is made
+  with TheTaaJ's jit handle, one way: each table is a private anonymous
+  mapping, the release's trampoline code table copied into its first
+  half while it is readable and writable, then one mprotect to readable
+  and executable (libc's PROT_EXEC: only in a program whose manifest says
+  `uses jit`; the page is never writable again). The second half, the
+  trampolines' parameters, stays readable and writable, never
+  executable;
+- closures (closures.c) only through those trampolines: each closure
+  is ordinary memory, listed so that ffi_tramp_is_present answers only
+  for closures ffi_closure_alloc made; with no static trampolines
+  ffi_closure_alloc gives NULL, and nothing falls back to other memory;
+- a table unmapped whole, in one munmap: TheTaaJ frees a mapping only
+  when it is given all of it;
+- ffi_tramp_arch referenced strongly: in a static link a weak reference
+  would leave the architecture's object, and so the code table, out of a
+  program whose first libffi call allocates a closure.
+So in a program not given jit - every WebKit process, every test
+program - closures are refused at the first try, and ffi_call works.
+In a program given jit they work, and no page is ever writable and
+executable.
+
+The boot test (ports/libffi/libffi-test.c, `make libffi64-test` and
+`make libffi-aarch64-test`; 151 checks, the same on both machines)
+runs: ffi_call with known answers for every scalar type, 24 arguments
+past the registers, structures by value in registers and in memory,
+variadic calls, struct offsets; libffi's refusals (bad ABI, empty
+structures, variadic float); four threads calling at once; closures
+refused without jit (NULL every time, the code pointer untouched) and
+mmap/mprotect with PROT_EXEC refused (EACCES); and upstream's 100
+ffi_call tests (testsuite/libffi.call without the 7 that make
+closures), in one program, each by its number, each required to exit
+with 0.
+On the host (x86-64 Linux, -D__TAAJ__, AddressSanitizer and UBSan) the
+patched TheTaaJ arms passed 265 of upstream's call, closures, complex,
+threads and bhaible tests; those left: closure_mmap_failure (it refuses
+executable mmap, which the TheTaaJ arm never asks for; the arm's own
+refusal was checked instead, with mprotect's PROT_EXEC refused: NULL
+every time, one attempt, no executable mmap), and complex_longdouble_abi
+and bhaible's testcases, which need upstream's own test harness to
+build. Closures with jit are not tested in a boot yet: that needs a test
+program with a manifest (as jitcheck has). It is on the follow-ups list,
+to be done before anything on TheTaaJ uses closures: the first review
+found the unmap bug above there, which the host (Linux splits mappings)
+could not show. That test should also free more than a table's worth
+of closures and check the freed tables' addresses are gone.

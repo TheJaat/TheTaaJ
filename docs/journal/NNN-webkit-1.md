@@ -330,6 +330,30 @@ keeps about 1600 of its 12288 free.
   - Round 1 found nothing blocking. It noted: the DFA check's failure came from PCRE2's own workspace, not the caller's; the leak check could not fail if nothing was counted; config.h still carried pcre2grep's JIT setting; and a comment, the licence note and the release date were inaccurate. All were fixed.
   - Round 2, on those fixes, found nothing blocking. It measured that PCRE2's DFA recurses on the C stack, one level per character for a recursive pattern, bounded only by the depth limit (about 2 MB of stack for 4000 levels; GRegex sets no limit, so upstream's 10 000 000 applies). The test now sets a depth limit for that case and expects DEPTHLIMIT, so it no longer depends on the stack's size.
 
+### libffi 3.8.3
+
+- **Why:** GObject's generic marshaller calls signal handlers through ffi_call; GLib cannot be built without libffi.
+- **Checked:** libffi's releases are not signed. Every source file in the tarball is identical to the tagged commit, which GitHub verifies. The script checks the tarball's SHA-256 every time.
+- **Built:** without its configure, which knows no TheTaaJ: a hand-written fficonfig.h, ffi.h made from ffi.h.in, and the sources configure.host names for each machine. The script fails unless the library has the trampoline code table and GObject's calls, and lacks Linux's temporary-file, memfd and dlmalloc code.
+- **No W+X, ever (the patch):** ffi_call makes no code, but closures need a trampoline made at run time. Upstream's Linux ways each need writable and executable memory, or a file mapped as code. On TheTaaJ:
+  - closures use static trampolines, whose code page is copied in while writable and then made readable and executable by one mprotect: the jit handle, one way;
+  - in a program not given jit, the first closure is refused (NULL) and nothing falls back;
+  - the closures made are listed, so libffi never takes memory of the caller's own for one of its trampolines.
+  GObject makes no closures, and WebKit calls nothing of libffi's, so no WebKit process needs jit for it (design §9, decision 16; on the integration list).
+- **Found while porting:** in a static link, tramp.c's weak reference to ffi_tramp_arch left the architecture's object out of a program whose first call allocated a closure. Static trampolines then quietly did not exist. The patch makes the reference strong on TheTaaJ.
+- **The test** (151 checks, x86_64 and aarch64):
+  - known answers for every scalar type, 24 arguments past the registers, structures in registers and in memory, variadic calls;
+  - the refusals;
+  - four threads;
+  - closures refused without jit, and PROT_EXEC refused;
+  - upstream's 100 ffi_call tests (all but the 7 that make closures), in one program, each required to exit with 0.
+- **On the host** (the TheTaaJ arms with AddressSanitizer and UBSan): 265 of upstream's call, closure, complex, thread and bhaible tests passed. The three left are one that refuses executable mmap, which the arm never uses (the arm's own refusal was checked instead), and two that need upstream's harness to build.
+- **Not yet tested:** closures in a boot with jit. That needs a test program with a manifest, as jitcheck has; it is on the follow-ups list.
+- **Sizes:** libffi.a 57 KB (x86_64); the test program 0.49 MB.
+- **Reviews:**
+  - Round 1 found one blocking bug, in the patch's closure path: a trampoline table was unmapped in two halves, as on Linux. TheTaaJ frees a mapping only when munmap is given all of it, so each freed table leaked its address space (8 KiB on x86_64, 32 KiB on aarch64), with its code half left executable. It is fixed: one munmap of the whole table. Round 1 confirmed the rest: no path makes a page writable and executable or maps a file as code; ffi_call never asks for jit; the hand-written headers match configure's (ffi.h byte for byte on x86_64). It noted that the jit path has never run in a boot, which is why that test must exist before anything uses closures.
+  - Round 2, on the fix, found nothing blocking: the one munmap takes libc's whole-mapping branch. It noted that one upstream test (longjmp.c) has no CHECK, and that what some tests only print is not compared; the test's comment now says so.
+
 ## Bugs
 
 1. **A record carrying handles read as the end of a pipe or a pair** (fixed in 12bdca2fd). Every receive had room for no handles, so a message with any came back BufferTooSmall and the reader marked the stream ended. A peer could end anyone's stream with one raw send. Each receive now has room for 8, and closes them.

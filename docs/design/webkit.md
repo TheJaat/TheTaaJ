@@ -282,6 +282,11 @@ On the library ports (2026-12-31), taken by the lane's coordinator except where 
 14. **libxml2 has only push, output and threads** (with the tree SAX2 always brings): what `XMLDocumentParserLibxml2.cpp`, `XMLDocumentParserScope.cpp` and `XMLErrors.cpp` use with XSLT off. No HTML, XPath, XPointer, XInclude, ISO-8859-2 to -16 decoders, HTTP, FTP, catalogs, legacy API, iconv, ICU or zlib (`ports/libxml2/UPSTREAM`). Encrypted media on GStreamer (`InitDataRegistry.cpp`), off now, would need XPath if it is ever turned on.
 15. **What a library port's own test covers.** A port's test proves the library is built right on TheTaaJ and is robust: upstream's test suites, known answers, identical results on x86_64 and aarch64, hostile input through the library's public API, threads, and checks that can actually fail. WebKit's own calling code (its font functions, its entity callbacks, its error handlers, its XHTML entity path, its subpixel path) is tested when WebKit itself is built and run: it goes on the integration test list below, which becomes WebKit's boot test. Port tests do not imitate WebKit further than they already do. Bugs found in WebKit's use of a library go on the patch list below, to be fixed in the WebKit port itself.
 
+16. **PCRE2's JIT is never built, and libffi makes closures only through the jit handle** (taken by the lane's coordinator, 2026-12-31, under the user's JIT rule). GRegex runs on PCRE2's interpreter: on PCRE2_ERROR_JIT_BADOPTION, G_REGEX_OPTIMIZE falls back to it (`ports/pcre2/UPSTREAM`). libffi's closures need a trampoline made at run time. On TheTaaJ these are static trampolines, whose code page is copied in while writable and then made readable and executable once, through the jit handle, never writable again. A program not given jit gets no closures: ffi_closure_alloc returns NULL at the first try, with no fallback (`ports/libffi/UPSTREAM`).
+    - **Only ffi_call is needed.** GObject's generic marshaller uses ffi_call alone. GLib's only closure maker is libgirepository, which WebKit neither links nor builds (introspection is off), and WebKit's own sources call nothing of libffi's. So no WebKit process holds jit for libffi.
+    - **GRegex does not matter to WebKit.** WebKit's sources call no GRegex function: its regular expressions are Yarr's. PCRE2's DFA recursion depth (GLib's g_regex_match_all uses pcre2_dfa_match with no depth limit of its own) is therefore GLib's concern, not WebKit's; the PCRE2 journal section records it.
+17. **Fontconfig's cache** (the coordinator, 2026-12-31): no cache is written at run time, and there is no per-user cache. A later step will have the image build make /fonts/fontconfig/cache, read-only at run time: it saves about 15 ms per Web process on x86_64. It is not done yet.
+
 ### WebKit integration test list
 
 To test when WebKit is built and run (from the library ports' reviews, 2026-12-31). Each is WebKit's own code, or a library path only WebKit's code reaches:
@@ -305,6 +310,7 @@ To test when WebKit is built and run (from the library ports' reviews, 2026-12-3
 - **Fontconfig, the link:** CMake's FindFontconfig imports libfontconfig.a alone; WebKit's link must add libexpat.a and FreeType (fontconfig.pc's Requires).
 - **Fontconfig, Skia's FontAccessible:** Skia opens each match's file with FreeType before taking it; the port test checks only that the file can be read.
 - **Fontconfig, WebKit's fallback on real pages:** SkiaSystemFallbackFontCache's clusters (CJK with Latin, emoji with ZWJ, scripts with marks) as WebKit cuts them, and its cache per locale; the port test runs the same queries on chosen clusters.
+- **libffi, no jit in any WebKit process:** every WebKit process's manifest lacks `uses jit`, and a WebKit boot with GObject signals (the generic marshaller) works there: ffi_call only, closures refused. A WebKit build that ever links libgirepository, or calls ffi_closure_alloc, fails this item.
 
 ### WebKit patch list
 

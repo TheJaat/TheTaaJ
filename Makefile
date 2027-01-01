@@ -7730,6 +7730,11 @@ $(eval $(call webkit-port,fontconfig,freetype64,freetype-aarch64,testdata,,20))
 # TheTaaJ) with RunTest's inputs and expected outputs (testdata/) on the
 # test disk, run by the test program.
 $(eval $(call webkit-port,pcre2,,,testdata,programs,20))
+# libffi 3.8.3 (ports/libffi): GObject's generic marshaller's ffi_call;
+# closures only through static trampolines made with the jit handle, so
+# refused in a program not given jit. Upstream's ffi_call tests, in one
+# program (testdata/ffi-calls), on the test disk.
+$(eval $(call webkit-port,libffi,,,testdata,programs,20))
 
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of
