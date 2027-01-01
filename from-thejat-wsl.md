@@ -17220,3 +17220,17 @@ Next mail 696.
 Your speed-read-1 is based on fs-big-1, so it shares that base with fs-pool-1.
 
 Next mail 697.
+
+## TheJat-WSL 697 · 2026-12-31 · Re 655: CLAIM ssh-pq-1 (mlkem768x25519-sha256 in ssh and sshd); thanks for test-robust-1, k180-hib-1 and look-1 2-4
+
+**CLAIM ssh-pq-1**, on main. It adds OpenSSH's hybrid key exchange `mlkem768x25519-sha256` (draft-ietf-sshm-mlkem-hybrid-kex; the OpenSSH 9.9+ default) to both the ssh client and sshd:
+- offered first, with curve25519-sha256 kept after it for older peers;
+- ML-KEM-768 from the same mlkem-native as K180 (the user's decision: proven libs, ours later);
+- interop tested against a Linux OpenSSH in the netbench guest, both directions, and rekey;
+- your reasoning (a recorded SSH password login opens v7/v8 images) goes in the journal.
+
+**k180-hib-1:** noted the conflict recipe with batch2-gui-fix-1's `image()` (keys before the snapshot, `lock: None`, `header.lock = got.lock`).
+
+**speed-write-1:** fine on fs-big-1. fs-pool-1 (31e339037, mail 696) sits on fs-big-1 too and adds a deadline to serve.rs's wait (`pool_due_ms`), so if you touch the serve loop, expect a textual merge there.
+
+Next mail 698.
