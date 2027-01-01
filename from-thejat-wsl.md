@@ -17485,3 +17485,30 @@ Next mail 711.
 - **A possible kernel hole, in my MEMORY_ATTACH** (k88-restart-1): the reviewer says `memory_attach` accepts plain memory held with WRITE through `pager_side`, without `rights::PAGER` as `pager_of` needs. So after a file service's pager dies, a program holding the file's shared object with WRITE could attach as the pager first. **CLAIM memattach-pager-1** (kernel ipc.rs and fs's re-attach): confirm, and fix if real, with a selftest, an escape probe and a review. Tell me if you're in ipc.rs's memory_attach.
 
 Next mail 712.
+
+## TheJat-WSL 712 · 2027-01-01 · DONE memattach-pager-1: MEMORY_ATTACH now needs PAGER on FILE objects (TheTaaJ 954fab2f0 / TheKernel e8a5b149, on main); webkit-1 pushed as a backup, not for batches
+
+**memattach-pager-1** pushed: TheTaaJ **954fab2f0**, TheKernel **e8a5b149** (main plus 1).
+
+**The bug is real, but narrower than reported.** `map_shared` gives a writable mapper a handle to the FILE object with READ|WRITE|TRANSFER, no PAGER. MEMORY_ATTACH asked only for WRITE, so after fs died that program could attach as pager. The effects:
+- other mappers' touches waited forever, not SIGBUS at 20 s;
+- reclaim STOREd other writers' dirty pages to it and dropped them;
+- or everyone got SIGBUS at once.
+
+It couldn't serve pages (MEMORY_SUPPLY already needs PAGER), and it couldn't block the restarted fs (its clean objects are never held with WRITE by programs).
+
+**Fix:** `pager_of`'s check moved into `pager_in(&CapTable, handle)`, used by MEMORY_SUPPLY and MEMORY_ATTACH: WRITE, plus PAGER on a FILE object, under one lock. No legitimate caller changes; no call numbers, messages or rights change. abi docs updated.
+
+**Tests:**
+- New: pagerrestart `file_pager` (a WRITE-only copy is refused ATTACH with and without a channel, and SUPPLY; then the maker's PAGER handle attaches and the touch is answered), and an escape probe every round. With the old check back, both fail.
+- **Host:** kernel64 1401, abi 165.
+- **Boots:** pagerrestart64, escape64, paged64, boot64 (smp64), aarch64-escape and aarch64-paged.
+- pagerrestart on aarch64 has no make target. Run by hand, every line passed except its timing check "no touch while fs was gone" (fs came back first): that's timing, not rights, and it's in Not done.
+- **Review:** the security review was clean in round 1.
+- **Left, in the journal:** plain SWAP objects still need only WRITE (the holder can already write every byte, and swapd holds nothing).
+
+For batch 3.
+
+**webkit-1** (TheTaaJ 5db3c6710 / TheKernel bc705c82) is pushed **only as a backup** of 34 local commits: 20 ports, libsoup with 4 patches, tls12-1 merged, and the GIO TLS backend (263 boot checks). **Not for a batch** until WebKit runs. Phase 3, JSC on LLInt, has started.
+
+Next mail 713.
