@@ -25,6 +25,12 @@ use crate::toolkit::{text_height, Button, Press, Theme, GLYPH_WIDTH, TEXT_SCALE}
 /// font's height.
 pub const CELL_WIDTH: u32 = (GLYPH_WIDTH + 1) * TEXT_SCALE;
 
+// The elements added in toolkit 3.3 (widgets-1), each in a file of its
+// own, all part of `gui::widgets` (and of its lock: toolkit_api.rs
+// reads these files as this module).
+mod combo;
+pub use combo::*;
+
 // ---- layout --------------------------------------------------------------
 
 /// A part's size along a row or column: so many pixels, or a share of
@@ -565,7 +571,14 @@ impl List {
     }
 
     pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format) {
-        let r = self.rect;
+        self.draw_at(surface, theme, focused, glyphs, format, 0, 0);
+    }
+
+    /// As `draw`, moved by (dx, dy): a drop-down's list drawn in its
+    /// popup (widgets-1), whose (0, 0) is the list's top-left.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_at(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format, dx: i32, dy: i32) {
+        let r = Rect::new(self.rect.x + dx, self.rect.y + dy, self.rect.width, self.rect.height);
         surface.fill(r, theme.panel);
         let width = if self.scrolls() { r.width - SCROLL_BAR } else { r.width };
         let cells = (width.saturating_sub(12) / CELL_WIDTH) as usize;
@@ -582,8 +595,8 @@ impl List {
             text_line(surface, r.x + 6 + before as i32, y + 4, item, cells, colour, glyphs, format);
         }
         if let Some((track, thumb)) = self.scroll_bar() {
-            surface.fill(track, theme.border);
-            surface.fill(inset(thumb, 1), theme.button_edge);
+            surface.fill(Rect::new(track.x + dx, track.y + dy, track.width, track.height), theme.border);
+            surface.fill(inset(Rect::new(thumb.x + dx, thumb.y + dy, thumb.width, thumb.height), 1), theme.button_edge);
         }
     }
 }
@@ -634,15 +647,68 @@ pub enum FormEvent {
 
 /// Widgets, and which has the keyboard's focus: Tab moves it forward,
 /// Shift+Tab back; a press on a widget gives it the focus.
+///
+/// Since toolkit 3.3 (widgets-1) a form also holds **controls** - the
+/// elements that came after `Widget` and cannot join it without a major
+/// version: `Form::add` gives each an index of its own, `CONTROL_BASE` and
+/// up, used wherever a widget's is (`focus`, `set_focus`, the events).
+/// Their events are the form's own: `Selected(index, n)` (a drop-down's,
+/// radio buttons' or tabs' choice), `Activated(index, n)` (a toolbar's
+/// button), `Changed(index)` (a slider's or spin box's value).
 pub struct Form {
     pub widgets: Vec<Widget>,
     focus: Option<usize>,
+    /// The controls (widgets-1), in the order added: index CONTROL_BASE + n.
+    controls: Vec<Placed>,
+    /// (index, tabs, page): the widget or control at `index` shows only
+    /// while the Tabs control `tabs` shows `page` (`set_page`).
+    pages: Vec<(usize, usize, usize)>,
+    /// Tooltips (`set_tooltip`): (index, text).
+    tips: Vec<(usize, String)>,
+    /// The buttons at the last pointer report: a control takes the focus
+    /// when pressed, not when a drag passes over it.
+    buttons: u8,
+}
+
+/// A control and its place in the Tab order.
+struct Placed {
+    control: Control,
+    /// Tab visits it just before this widget; None (or a widget that is
+    /// not there): after all of them.
+    before: Option<usize>,
+}
+
+/// A control's index in its form: `CONTROL_BASE` + the order it was
+/// added (widgets-1). Far above any form's widgets (a form has a few
+/// dozen), so it never moves when widgets are pushed later.
+pub const CONTROL_BASE: usize = 1 << 16;
+
+/// The open list of a form's drop-down (`Form::popup`): the control's
+/// index, the box it hangs from (the anchor of a popup), and where it
+/// goes over the window (`ComboBox::list_rect`, the size of a popup).
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OpenList {
+    pub control: usize,
+    pub anchor: Rect,
+    pub rect: Rect,
+}
+
+/// A tooltip of a form (`Form::tooltips`): the widget's or control's
+/// index, its place (the popup's anchor: the tooltip goes under it) and
+/// the text.
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Tip<'a> {
+    pub index: usize,
+    pub anchor: Rect,
+    pub text: &'a str,
 }
 
 impl Form {
     pub fn new(widgets: Vec<Widget>) -> Form {
         let focus = widgets.iter().position(Widget::focusable);
-        Form { widgets, focus }
+        Form { widgets, focus, controls: Vec::new(), pages: Vec::new(), tips: Vec::new(), buttons: 0 }
     }
 
     pub fn focus(&self) -> Option<usize> {
@@ -652,12 +718,23 @@ impl Form {
     /// The widget with the focus, as the screen reader says it (K127):
     /// the label before it, if any - its row's name - then what it is
     /// ("+1, button"; a field's text, "edit"; a list's row, "3 of 7").
+    /// A control (widgets-1) is said so too: the label before the widget
+    /// it comes before in the Tab order (the last label, for one added at
+    /// the end), then its own words ("red, combo box, 1 of 3").
     pub fn spoken(&self) -> Option<String> {
         let index = self.focus?;
         let mut said = String::new();
-        if let Some(Widget::Label { text, .. }) = self.widgets[..index].iter().rev().find(|w| !matches!(w, Widget::Button(_))) {
+        let upto = match index.checked_sub(CONTROL_BASE) {
+            Some(n) => self.controls.get(n)?.before.unwrap_or(self.widgets.len()).min(self.widgets.len()),
+            None => index,
+        };
+        if let Some(Widget::Label { text, .. }) = self.widgets[..upto].iter().rev().find(|w| !matches!(w, Widget::Button(_))) {
             said.push_str(text);
             said.push_str(", ");
+        }
+        if let Some(n) = index.checked_sub(CONTROL_BASE) {
+            said.push_str(&self.controls[n].control.spoken());
+            return Some(said);
         }
         match &self.widgets[index] {
             Widget::Button(button) => {
@@ -677,22 +754,88 @@ impl Form {
         Some(said)
     }
 
+    /// The focus moved to `index` (if it takes it). A drop-down's list
+    /// open elsewhere is closed: the keys go to the new focus.
     pub fn set_focus(&mut self, index: usize) {
-        if self.widgets.get(index).is_some_and(Widget::focusable) {
+        if self.focusable(index) {
+            if self.focus != Some(index) {
+                self.end_list();
+            }
             self.focus = Some(index);
         }
     }
 
-    /// The next focusable widget, round to the first (`back`: before).
+    /// The next focusable widget or control, round to the first (`back`:
+    /// before), in the Tab order.
     pub fn move_focus(&mut self, back: bool) {
-        let count = self.widgets.len();
-        let from = self.focus.unwrap_or(count - 1);
+        let order = self.order();
+        let count = order.len();
+        if count == 0 {
+            return;
+        }
+        let from = self.focus.and_then(|focus| order.iter().position(|&i| i == focus)).unwrap_or(count - 1);
         for step in 1..=count {
-            let index = if back { (from + count * 2 - step) % count } else { (from + step) % count };
-            if self.widgets[index].focusable() {
+            let index = order[if back { (from + count * 2 - step) % count } else { (from + step) % count }];
+            if self.focusable(index) {
+                if self.focus != Some(index) {
+                    self.end_list();
+                }
                 self.focus = Some(index);
                 return;
             }
+        }
+    }
+
+    /// Every widget and control, in the Tab order: the widgets in their
+    /// order, each control just before the widget it was added before,
+    /// the others after them all, as added. Made on Tab, not per frame.
+    fn order(&self) -> Vec<usize> {
+        let count = self.widgets.len();
+        let mut order = Vec::with_capacity(count + self.controls.len());
+        for widget in 0..=count {
+            for (n, placed) in self.controls.iter().enumerate() {
+                let at = placed.before.filter(|&before| before < count).unwrap_or(count);
+                if at == widget {
+                    order.push(CONTROL_BASE + n);
+                }
+            }
+            if widget < count {
+                order.push(widget);
+            }
+        }
+        order
+    }
+
+    /// Whether widget or control `index` is there, shown, and takes the
+    /// focus.
+    fn focusable(&self, index: usize) -> bool {
+        let takes = match index.checked_sub(CONTROL_BASE) {
+            Some(n) => self.controls.get(n).is_some_and(|placed| placed.control.focusable()),
+            None => self.widgets.get(index).is_some_and(Widget::focusable),
+        };
+        takes && self.shown(index)
+    }
+
+    /// Whether widget or control `index` shows: on no page, or on the
+    /// page its tabs show (and those tabs shown themselves - tabs in
+    /// tabs; a loop of pages, a program's mistake, ends hidden).
+    fn shown(&self, index: usize) -> bool {
+        let mut at = index;
+        for _ in 0..8 {
+            let Some(&(_, tabs, page)) = self.pages.iter().find(|&&(i, _, _)| i == at) else { return true };
+            if self.control(tabs).and_then(Control::page) != Some(page) {
+                return false;
+            }
+            at = tabs;
+        }
+        false
+    }
+
+    /// The place of widget or control `index`.
+    fn rect_of(&self, index: usize) -> Option<Rect> {
+        match index.checked_sub(CONTROL_BASE) {
+            Some(n) => self.controls.get(n).map(|placed| placed.control.rect()),
+            None => self.widgets.get(index).map(Widget::rect),
         }
     }
 
@@ -724,31 +867,220 @@ impl Form {
         }
     }
 
+    /// A control added (widgets-1): its index, `CONTROL_BASE` and up. Tab
+    /// visits it after the widgets (and the controls added before it).
+    pub fn add(&mut self, control: Control) -> usize {
+        self.controls.push(Placed { control, before: None });
+        CONTROL_BASE + self.controls.len() - 1
+    }
+
+    /// A control added, Tab visiting it just before widget `widget` - its
+    /// label's row, where it is drawn. Its index, as `add`'s. The screen
+    /// reader says the last label before `widget` as its name.
+    pub fn add_before(&mut self, control: Control, widget: usize) -> usize {
+        self.controls.push(Placed { control, before: Some(widget) });
+        CONTROL_BASE + self.controls.len() - 1
+    }
+
+    /// The control at `index` (`CONTROL_BASE` and up).
+    pub fn control(&self, index: usize) -> Option<&Control> {
+        self.controls.get(index.checked_sub(CONTROL_BASE)?).map(|placed| &placed.control)
+    }
+
+    pub fn control_mut(&mut self, index: usize) -> Option<&mut Control> {
+        self.controls.get_mut(index.checked_sub(CONTROL_BASE)?).map(|placed| &mut placed.control)
+    }
+
+    /// Widget or control `index` is on page `page` of the Tabs control
+    /// `tabs`: drawn, focused and pointed at only while that page shows.
+    /// Again for the same index: moved to that page.
+    /// `tabs` not a Tabs control: nothing is done.
+    pub fn set_page(&mut self, index: usize, tabs: usize, page: usize) {
+        if !self.control(tabs).is_some_and(|c| c.page().is_some()) {
+            return;
+        }
+        self.pages.retain(|&(i, _, _)| i != index);
+        self.pages.push((index, tabs, page));
+        self.keep_focus_shown();
+    }
+
+    /// A tooltip for widget or control `index` ("" takes it away):
+    /// shown after a moment with the pointer on it, or with the focus
+    /// moved to it by the keys - `taaj::app` and libtaajui show it in a
+    /// popup of the display's (`gui::tooltip` decides when), one line,
+    /// cut to the display's 480 pixels.
+    pub fn set_tooltip(&mut self, index: usize, text: &str) {
+        self.tips.retain(|(i, _)| *i != index);
+        if !text.is_empty() {
+            self.tips.push((index, String::from(text)));
+        }
+    }
+
+    /// The tooltips of the widgets and controls that show now.
+    pub fn tooltips(&self) -> impl Iterator<Item = Tip<'_>> {
+        self.tips.iter().filter(|(index, _)| self.shown(*index)).filter_map(|(index, text)| Some(Tip { index: *index, anchor: self.rect_of(*index)?, text }))
+    }
+
+    /// The open drop-down's list, if one is open: where it hangs from
+    /// and where it goes over the window. `taaj::app` shows it as a
+    /// popup of the display's, or - refused - draws it with
+    /// `draw_popup` over the window.
+    pub fn popup(&self) -> Option<OpenList> {
+        let (n, combo) = self.controls.iter().enumerate().find_map(|(n, placed)| placed.control.combo().filter(|combo| combo.is_open()).map(|combo| (n, combo)))?;
+        Some(OpenList { control: CONTROL_BASE + n, anchor: combo.rect, rect: combo.list_rect() })
+    }
+
+    /// The open drop-down's list drawn: at `at` (a popup's (0, 0)), or
+    /// None: over the window, where `popup` says. `draw` never draws it,
+    /// so that it is drawn once, where it shows; a program that draws a
+    /// form itself calls this after `draw`.
+    pub fn draw_popup(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format, at: Option<(i32, i32)>) {
+        let Some(open) = self.popup() else { return };
+        if let Some(combo) = self.control(open.control).and_then(Control::combo) {
+            let (x, y) = at.unwrap_or((open.rect.x, open.rect.y));
+            combo.draw_list(surface, theme, glyphs, format, x, y);
+        }
+    }
+
+    /// Escape (widgets-1): an open drop-down's list closed - `Redraw`;
+    /// else `Nothing`, and the program does with Escape what it did
+    /// before (often: close). (`taaj::app` closes the list itself on
+    /// Escape or when the display ends its popup, and tells the program
+    /// `AppEvent::Theme`, draw again, rather than `Escape`.)
+    pub fn escape(&mut self) -> FormEvent {
+        if self.end_list() {
+            return FormEvent::Redraw;
+        }
+        FormEvent::Nothing
+    }
+
+    /// The open drop-down's list closed, the choice as it was - through
+    /// a shared borrow, for whoever only draws the form (`App::draw`
+    /// when the display ended the list's popup, or Escape closed it).
+    /// Whether one was open.
+    pub fn end_list(&self) -> bool {
+        let mut ended = false;
+        for combo in self.controls.iter().filter_map(|placed| placed.control.combo()) {
+            ended |= combo.end();
+        }
+        ended
+    }
+
+    /// The focus on a widget that is not shown (its page switched away)
+    /// moved to the tabs that hid it, or the first that takes it.
+    fn keep_focus_shown(&mut self) {
+        let Some(focus) = self.focus else { return };
+        if self.shown(focus) {
+            return;
+        }
+        let tabs = self.pages.iter().find(|&&(i, _, _)| i == focus).map(|&(_, tabs, _)| tabs);
+        match tabs.filter(|&tabs| self.focusable(tabs)) {
+            Some(tabs) => self.focus = Some(tabs),
+            None => {
+                self.focus = None;
+                self.move_focus(false);
+            }
+        }
+    }
+
     /// A key, to the widget with the focus - but Tab, which moves it.
     pub fn key(&mut self, key: Key, shift: bool) -> FormEvent {
+        self.key_with(key, shift, false)
+    }
+
+    /// As `key`, knowing whether Ctrl is held (toolkit 3.3; `App::control`):
+    /// Ctrl+Tab and Ctrl+Shift+Tab, Ctrl+Page Down and Ctrl+Page Up show
+    /// the next and the last page of the tabs the focus is in (or the
+    /// form's first tabs).
+    pub fn key_with(&mut self, key: Key, shift: bool, control: bool) -> FormEvent {
+        if control {
+            let step = match key {
+                Key::Tab => Some(!shift),
+                Key::PageDown => Some(true),
+                Key::PageUp => Some(false),
+                _ => None,
+            };
+            if let Some(forward) = step {
+                return self.turn_page(forward);
+            }
+        }
         if key == Key::Tab {
+            self.end_list();
             self.move_focus(shift);
             return FormEvent::Redraw;
         }
         let Some(index) = self.focus else { return FormEvent::Nothing };
-        match &mut self.widgets[index] {
-            Widget::Button(_) if matches!(key, Key::Enter | Key::Char(' ')) => FormEvent::Clicked(index),
-            Widget::Field(field) => match field.key(key, shift) {
-                FieldOutcome::Nothing => FormEvent::Nothing,
-                FieldOutcome::Moved => FormEvent::Redraw,
-                FieldOutcome::Changed => FormEvent::Changed(index),
-                FieldOutcome::Submitted => FormEvent::Submitted(index),
-            },
-            Widget::List(list) => list_event(index, list.key(key)),
-            _ => FormEvent::Nothing,
+        let event = if let Some(n) = index.checked_sub(CONTROL_BASE) {
+            match self.controls.get_mut(n) {
+                Some(placed) => control_event(index, placed.control.key(key)),
+                None => FormEvent::Nothing,
+            }
+        } else {
+            match &mut self.widgets[index] {
+                Widget::Button(_) if matches!(key, Key::Enter | Key::Char(' ')) => FormEvent::Clicked(index),
+                Widget::Field(field) => match field.key(key, shift) {
+                    FieldOutcome::Nothing => FormEvent::Nothing,
+                    FieldOutcome::Moved => FormEvent::Redraw,
+                    FieldOutcome::Changed => FormEvent::Changed(index),
+                    FieldOutcome::Submitted => FormEvent::Submitted(index),
+                },
+                Widget::List(list) => list_event(index, list.key(key)),
+                _ => FormEvent::Nothing,
+            }
+        };
+        self.after(event)
+    }
+
+    /// After an event: a page switched may have hidden the focus's widget.
+    fn after(&mut self, event: FormEvent) -> FormEvent {
+        if event != FormEvent::Nothing {
+            self.keep_focus_shown();
         }
+        event
+    }
+
+    /// The next (or last) page of the tabs the focus is in - the tabs
+    /// itself, or on one of its pages - else of the form's first tabs.
+    fn turn_page(&mut self, forward: bool) -> FormEvent {
+        let mut tabs = None;
+        let mut at = self.focus;
+        for _ in 0..8 {
+            let Some(index) = at else { break };
+            if self.control(index).is_some_and(|c| c.page().is_some()) {
+                tabs = Some(index);
+                break;
+            }
+            at = self.pages.iter().find(|&&(i, _, _)| i == index).map(|&(_, tabs, _)| tabs);
+        }
+        let tabs = tabs.or_else(|| (0..self.controls.len()).map(|n| CONTROL_BASE + n).find(|&i| self.control(i).is_some_and(|c| c.page().is_some()) && self.shown(i)));
+        let Some(tabs) = tabs else { return FormEvent::Nothing };
+        let outcome = match self.control_mut(tabs) {
+            Some(control) => control.turn(forward),
+            None => ControlOutcome::Nothing,
+        };
+        let event = control_event(tabs, outcome);
+        self.after(event)
     }
 
     /// The pointer, to the widget under it - and a press gives that one
-    /// the focus.
+    /// the focus. An open drop-down's list has it to itself: it lies over
+    /// the rest, and a press outside it only closes it.
     pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> FormEvent {
+        let pressed = buttons & LEFT != 0 && self.buttons & LEFT == 0;
+        self.buttons = buttons;
+        if let Some(open) = self.popup() {
+            let outcome = match self.control_mut(open.control) {
+                Some(control) => control.pointer(x, y, buttons),
+                None => ControlOutcome::Nothing,
+            };
+            let event = control_event(open.control, outcome);
+            return self.after(event);
+        }
         let mut event = FormEvent::Nothing;
         for index in 0..self.widgets.len() {
+            if !self.pages.is_empty() && !self.shown(index) {
+                continue;
+            }
             let over = self.widgets[index].rect().contains(x, y);
             let pressed = buttons & LEFT != 0 && over;
             let focus_moved = pressed && self.widgets[index].focusable() && self.focus != Some(index);
@@ -775,11 +1107,48 @@ impl Form {
                 event = this;
             }
         }
-        event
+        // The controls, as the buttons: each sees every report (a slider's
+        // thumb is dragged outside it).
+        for n in 0..self.controls.len() {
+            let index = CONTROL_BASE + n;
+            if !self.shown(index) {
+                continue;
+            }
+            let over = self.controls[n].control.rect().contains(x, y);
+            if pressed && over && self.controls[n].control.focusable() && self.focus != Some(index) {
+                self.focus = Some(index);
+                event = FormEvent::Redraw;
+            }
+            let this = control_event(index, self.controls[n].control.pointer(x, y, buttons));
+            if this != FormEvent::Nothing {
+                event = this;
+            }
+        }
+        self.after(event)
+    }
+
+    /// The wheel over (x, y) (toolkit 3.3): an open drop-down's list
+    /// scrolls, a slider or spin box under the pointer steps.
+    pub fn wheel(&mut self, x: i32, y: i32, clicks: i32) -> FormEvent {
+        if let Some(open) = self.popup() {
+            let outcome = self.control_mut(open.control).map_or(ControlOutcome::Nothing, |control| control.wheel(clicks));
+            return control_event(open.control, outcome);
+        }
+        for n in 0..self.controls.len() {
+            let index = CONTROL_BASE + n;
+            if self.shown(index) && self.controls[n].control.rect().contains(x, y) {
+                let outcome = self.controls[n].control.wheel(clicks);
+                return control_event(index, outcome);
+            }
+        }
+        FormEvent::Nothing
     }
 
     pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format) {
         for (index, widget) in self.widgets.iter().enumerate() {
+            if !self.pages.is_empty() && !self.shown(index) {
+                continue;
+            }
             let focused = self.focus == Some(index);
             match widget {
                 Widget::Label { rect, text } => {
@@ -799,6 +1168,12 @@ impl Form {
                 Widget::List(list) => list.draw(surface, theme, focused, glyphs, format),
             }
         }
+        for (n, placed) in self.controls.iter().enumerate() {
+            let index = CONTROL_BASE + n;
+            if self.shown(index) {
+                placed.control.draw(surface, theme, self.focus == Some(index), glyphs, format);
+            }
+        }
     }
 }
 
@@ -809,6 +1184,114 @@ fn list_event(index: usize, outcome: ListOutcome) -> FormEvent {
         ListOutcome::Selected(row) => FormEvent::Selected(index, row),
         ListOutcome::Activated(row) => FormEvent::Activated(index, row),
     }
+}
+
+/// A control's outcome as the form's event.
+fn control_event(index: usize, outcome: ControlOutcome) -> FormEvent {
+    match outcome {
+        ControlOutcome::Nothing => FormEvent::Nothing,
+        ControlOutcome::Redraw => FormEvent::Redraw,
+        ControlOutcome::Selected(n) => FormEvent::Selected(index, n),
+        ControlOutcome::Activated(n) => FormEvent::Activated(index, n),
+        ControlOutcome::Changed => FormEvent::Changed(index),
+    }
+}
+
+// ---- the controls (widgets-1) ------------------------------------------------------
+
+/// What a key or the pointer did to a control (toolkit 3.3). A form
+/// turns it into its own event (`FormEvent`).
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ControlOutcome {
+    Nothing,
+    /// It looks different: draw it again.
+    Redraw,
+    /// Its choice is now this one: a drop-down's item, a radio button,
+    /// a tab.
+    Selected(usize),
+    /// This one was pressed: a toolbar's button.
+    Activated(usize),
+    /// Its value changed: a slider's, a spin box's.
+    Changed,
+}
+
+/// An element added to a form with `Form::add` (toolkit 3.3): more come
+/// in later minor versions, so a `match` on it has a `_` arm.
+#[non_exhaustive]
+pub enum Control {
+    Combo(ComboBox),
+}
+
+impl Control {
+    /// The drop-down, if it is one.
+    fn combo(&self) -> Option<&ComboBox> {
+        match self {
+            Control::Combo(combo) => Some(combo),
+        }
+    }
+
+    pub fn rect(&self) -> Rect {
+        match self {
+            Control::Combo(combo) => combo.rect,
+        }
+    }
+
+    fn focusable(&self) -> bool {
+        match self {
+            Control::Combo(_) => true,
+        }
+    }
+
+    /// The page shown, if it is tabs.
+    fn page(&self) -> Option<usize> {
+        None
+    }
+
+    /// The next or last page, if it is tabs.
+    fn turn(&mut self, _forward: bool) -> ControlOutcome {
+        ControlOutcome::Nothing
+    }
+
+    fn key(&mut self, key: Key) -> ControlOutcome {
+        match self {
+            Control::Combo(combo) => combo.key(key),
+        }
+    }
+
+    fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome {
+        match self {
+            Control::Combo(combo) => combo.pointer(x, y, buttons),
+        }
+    }
+
+    fn wheel(&mut self, clicks: i32) -> ControlOutcome {
+        match self {
+            Control::Combo(combo) => combo.wheel(clicks),
+        }
+    }
+
+    fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format) {
+        match self {
+            Control::Combo(combo) => combo.draw(surface, theme, focused, glyphs, format),
+        }
+    }
+
+    /// What the screen reader says of it.
+    pub fn spoken(&self) -> String {
+        match self {
+            Control::Combo(combo) => combo.spoken(),
+        }
+    }
+}
+
+/// A control's edge - 2 pixels in the accent's `focus` shade when it has
+/// the focus, else 1 in the edge colour - filled over `r`; the face
+/// inside it returned, for the control to fill.
+fn edge_and_face(surface: &mut Surface, r: Rect, theme: &Theme, focused: bool) -> Rect {
+    surface.fill(r, if focused { theme.focus } else { theme.button_edge });
+    let width = if focused { 2 } else { 1 };
+    Rect::new(r.x + width, r.y + width, r.width.saturating_sub(width as u32 * 2), r.height.saturating_sub(width as u32 * 2))
 }
 
 // ---- a menu --------------------------------------------------------------------
@@ -1596,6 +2079,152 @@ mod tests {
         let form = Form::new(vec![Widget::List(list)]);
         assert_eq!(form.spoken().as_deref(), Some("two, 2 of 2"), "no label before it: none said");
         assert_eq!(Form::new(vec![Widget::Label { rect: r, text: "x".into() }]).spoken(), None, "nothing focusable");
+    }
+
+    /// A form with a label, a drop-down added before the field (so named
+    /// by the label), the field and a button (widgets-1).
+    fn with_combo() -> (Form, usize) {
+        let mut form = Form::new(vec![
+            Widget::Label { rect: Rect::new(0, 0, 80, 20), text: "Colour".into() },
+            Widget::Field(TextField::new(Rect::new(0, 30, 100, 24), 20)),
+            Widget::Button(Button::new(Rect::new(0, 200, 60, 28), b"OK")),
+        ]);
+        let combo = form.add_before(Control::Combo(ComboBox::new(Rect::new(0, 60, 120, 28), &["red", "green", "blue"])), 1);
+        (form, combo)
+    }
+
+    #[test]
+    fn a_control_has_an_index_of_its_own_and_its_place_in_the_tab_order() {
+        let (mut form, combo) = with_combo();
+        assert_eq!(combo, CONTROL_BASE);
+        assert_eq!(form.focus(), Some(1), "the first widget that takes it, as before");
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(2));
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(combo), "round, to just before the field it was added before");
+        assert_eq!(form.spoken().as_deref(), Some("Colour, red, combo box, 1 of 3"));
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(1));
+        form.move_focus(true);
+        assert_eq!(form.focus(), Some(combo));
+        // One added at the end, after the button.
+        let last = form.add(Control::Combo(ComboBox::new(Rect::new(0, 240, 120, 28), &["a"])));
+        assert_eq!(last, CONTROL_BASE + 1);
+        form.set_focus(2);
+        form.move_focus(false);
+        assert_eq!(form.focus(), Some(last));
+        assert_eq!(form.spoken().as_deref(), Some("a, combo box, 1 of 1"), "no label just before the end: the field and button come between");
+        form.set_focus(combo);
+        assert_eq!(form.focus(), Some(combo));
+        form.set_focus(CONTROL_BASE + 7);
+        assert_eq!(form.focus(), Some(combo), "no such control: unchanged");
+        assert!(form.control(CONTROL_BASE + 7).is_none());
+        assert!(form.control(0).is_none(), "a widget's index is no control's");
+        assert!(matches!(form.control(combo), Some(Control::Combo(_))));
+        assert_eq!(form.control(combo).map(Control::rect), Some(Rect::new(0, 60, 120, 28)));
+        assert_eq!(form.control(combo).map(Control::spoken).as_deref(), Some("red, combo box, 1 of 3"));
+        // Its events are the form's own.
+        assert_eq!(form.key(Key::Down, false), FormEvent::Selected(combo, 1));
+        assert_eq!(form.key(Key::Enter, false), FormEvent::Redraw);
+        assert_eq!(form.popup(), Some(OpenList { control: combo, anchor: Rect::new(0, 60, 120, 28), rect: Rect::new(0, 88, 120, 3 * (text_height() + 8) + 2) }));
+        assert_eq!(form.key(Key::Down, false), FormEvent::Redraw);
+        assert_eq!(form.key(Key::Enter, false), FormEvent::Selected(combo, 2));
+        assert_eq!(form.popup(), None);
+    }
+
+    #[test]
+    fn an_open_list_has_the_pointer_to_itself_and_escape_or_tab_closes_it() {
+        let (mut form, combo) = with_combo();
+        // A press on the drop-down focuses and opens it.
+        assert_eq!(form.pointer(10, 70, LEFT), FormEvent::Redraw);
+        form.pointer(10, 70, 0);
+        assert_eq!(form.focus(), Some(combo));
+        let open = form.popup().expect("open");
+        // The OK button lies under the list's second row: a press there is
+        // the list's - the row chosen - and no click of the button.
+        let row_y = open.rect.y + 1 + (text_height() + 8) as i32 + 3;
+        form.widgets[2] = Widget::Button(Button::new(Rect::new(0, row_y - 5, 60, 28), b"OK"));
+        assert!(open.rect.contains(10, row_y));
+        assert_eq!(form.pointer(10, row_y, LEFT), FormEvent::Selected(combo, 1));
+        assert_eq!(form.pointer(10, row_y, 0), FormEvent::Nothing, "no click of the button under it");
+        assert_eq!(form.focus(), Some(combo), "the focus stayed");
+        // Open again, a press on the field outside it: it only closes
+        // the list, and the field does not take the focus.
+        form.key(Key::Enter, false);
+        assert_eq!(form.pointer(10, 35, LEFT), FormEvent::Redraw);
+        form.pointer(10, 35, 0);
+        assert!(form.popup().is_none());
+        assert_eq!(form.focus(), Some(combo));
+        // Escape closes it; with nothing open, Escape is the program's.
+        form.key(Key::Enter, false);
+        assert_eq!(form.escape(), FormEvent::Redraw);
+        assert_eq!(form.escape(), FormEvent::Nothing);
+        // Tab closes it and moves on.
+        form.key(Key::Enter, false);
+        assert_eq!(form.key(Key::Tab, false), FormEvent::Redraw);
+        assert!(form.popup().is_none());
+        assert_eq!(form.focus(), Some(1));
+        // Ended through a shared borrow (taaj::app's, at a draw).
+        form.set_focus(combo);
+        form.key(Key::Enter, false);
+        assert!(form.end_list());
+        assert!(!form.end_list());
+        // The wheel: closed, nothing; open, three rows have nothing to
+        // scroll; a long list scrolls.
+        form.end_list();
+        assert_eq!(form.wheel(5, 70, 1), FormEvent::Nothing);
+        form.key(Key::Enter, false);
+        assert_eq!(form.wheel(5, 70, 1), FormEvent::Nothing, "three rows: nothing to scroll");
+        let many: Vec<String> = (0..20).map(|n| alloc::format!("item {n}")).collect();
+        let mut long = Form::new(Vec::new());
+        let index = long.add(Control::Combo(ComboBox::new(Rect::new(0, 0, 120, 28), &many.iter().map(String::as_str).collect::<Vec<_>>())));
+        long.set_focus(index);
+        long.key(Key::Enter, false);
+        assert!(long.popup().is_some());
+        assert_eq!(long.wheel(5, 100, -1), FormEvent::Redraw, "scrolled down");
+        // The program moving the focus closes it.
+        long.add(Control::Combo(ComboBox::new(Rect::new(0, 300, 120, 28), &["x"])));
+        long.set_focus(index + 1);
+        assert!(long.popup().is_none(), "set_focus elsewhere closes the list");
+        // set_page with no Tabs control: nothing hidden.
+        form.set_page(1, combo, 0);
+        assert_eq!(form.tooltips().count(), 0);
+        form.set_focus(1);
+        assert_eq!(form.focus(), Some(1), "not hidden by a set_page to no tabs");
+    }
+
+    #[test]
+    fn the_list_is_drawn_only_where_it_is_asked() {
+        let (mut form, combo) = with_combo();
+        let theme = theme();
+        let (w, h) = (200u32, 260u32);
+        let mut pixels = vec![0u32; (w * h) as usize];
+        form.set_focus(combo);
+        form.key(Key::Enter, false);
+        let open = form.popup().unwrap();
+        let mut surface = Surface::new(&mut pixels, w, h, w as usize).unwrap();
+        form.draw(&mut surface, &theme, &mut None, &Format::XRGB8888);
+        let at = |pixels: &[u32], x: i32, y: i32| pixels[(y as u32 * w + x as u32) as usize];
+        assert_ne!(at(&pixels, open.rect.x, open.rect.y + open.rect.height as i32 - 1), theme.border, "draw leaves the list out");
+        let mut surface = Surface::new(&mut pixels, w, h, w as usize).unwrap();
+        form.draw_popup(&mut surface, &theme, &mut None, &Format::XRGB8888, None);
+        assert_eq!(at(&pixels, open.rect.x, open.rect.y + open.rect.height as i32 - 1), theme.border, "over the window, where popup says");
+        assert_eq!(at(&pixels, 0, 60), theme.focus, "the drop-down's ring: it has the focus");
+    }
+
+    #[test]
+    fn tooltips_are_listed_for_what_shows() {
+        let (mut form, combo) = with_combo();
+        assert_eq!(form.tooltips().count(), 0);
+        form.set_tooltip(1, "Your name");
+        form.set_tooltip(combo, "A colour");
+        form.set_tooltip(combo, "The colour");
+        let tips: Vec<Tip> = form.tooltips().collect();
+        assert_eq!(tips, vec![Tip { index: 1, anchor: Rect::new(0, 30, 100, 24), text: "Your name" }, Tip { index: combo, anchor: Rect::new(0, 60, 120, 28), text: "The colour" }]);
+        form.set_tooltip(1, "");
+        assert_eq!(form.tooltips().count(), 1);
+        form.set_tooltip(99, "no such widget");
+        assert_eq!(form.tooltips().count(), 1, "nothing there: nothing listed");
     }
 
     #[test]

@@ -77,6 +77,7 @@ pub mod terminal;
 pub mod text;
 pub mod theme;
 pub mod toolkit;
+pub mod tooltip;
 pub mod trusted;
 // libtaajui's core and C names (K275, k275-capi-1): only with the `c`
 // feature, which only the taajui crate turns on - libc and the Rust

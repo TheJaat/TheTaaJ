@@ -1,6 +1,7 @@
 # The toolkit's stable interface (K275): gui/tests/toolkit_api.rs. Written by
 # TOOLKIT_LOCK=write cargo test --test toolkit_api - never by hand.
-version 3.2
+version 3.3
+app: App.pub control: bool
 app: App.pub format: Format
 app: App.pub glyphs: Option<Glyphs>
 app: App.pub looks: Looks
@@ -16,6 +17,7 @@ app: App::pub fn choose_save(&self, title: &str, name: &str) -> bool
 app: App::pub fn choose_save_of(&self, title: &str, name: &str, kinds: &str) -> bool
 app: App::pub fn draw(&mut self, form: &Form)
 app: App::pub fn draw_with(&mut self, form: &Form, also: impl FnOnce(&mut Surface, &Theme, &mut Option<Glyphs>, &Format))
+app: App::pub fn handle(&mut self, form: &mut Form, event: &AppEvent) -> FormEvent
 app: App::pub fn next(&mut self) -> AppEvent
 app: App::pub fn next_or(&mut self, extra: &[crate::Handle], until: Option<u64>) -> Next
 app: App::pub fn next_until(&mut self, at: u64) -> Option<AppEvent>
@@ -113,9 +115,41 @@ toolkit: pub struct Button
 toolkit: pub struct Label
 toolkit: pub struct Looks
 toolkit: pub struct Theme
+widgets: #[non_exhaustive] pub enum Control
+widgets: #[non_exhaustive] pub enum ControlOutcome
+widgets: #[non_exhaustive] pub struct OpenList
+widgets: #[non_exhaustive] pub struct Tip<'a>
 widgets: BarOutcome.Chosen { menu: usize, entry: usize }
 widgets: BarOutcome.Nothing
 widgets: BarOutcome.Redraw
+widgets: ComboBox.pub rect: Rect
+widgets: ComboBox::pub fn close(&mut self) -> bool
+widgets: ComboBox::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: ComboBox::pub fn draw_list(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format, x: i32, y: i32)
+widgets: ComboBox::pub fn end(&self) -> bool
+widgets: ComboBox::pub fn escape(&mut self) -> bool
+widgets: ComboBox::pub fn height() -> u32
+widgets: ComboBox::pub fn is_open(&self) -> bool
+widgets: ComboBox::pub fn items(&self) -> &[String]
+widgets: ComboBox::pub fn key(&mut self, key: Key) -> ControlOutcome
+widgets: ComboBox::pub fn list_rect(&self) -> Rect
+widgets: ComboBox::pub fn new(rect: Rect, items: &[&str]) -> ComboBox
+widgets: ComboBox::pub fn open(&mut self) -> bool
+widgets: ComboBox::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ControlOutcome
+widgets: ComboBox::pub fn select(&mut self, index: usize)
+widgets: ComboBox::pub fn selected(&self) -> Option<usize>
+widgets: ComboBox::pub fn set_items(&mut self, items: Vec<String>)
+widgets: ComboBox::pub fn set_rect(&mut self, rect: Rect)
+widgets: ComboBox::pub fn spoken(&self) -> String
+widgets: ComboBox::pub fn wheel(&mut self, clicks: i32) -> ControlOutcome
+widgets: Control.Combo(ComboBox)
+widgets: Control::pub fn rect(&self) -> Rect
+widgets: Control::pub fn spoken(&self) -> String
+widgets: ControlOutcome.Activated(usize)
+widgets: ControlOutcome.Changed
+widgets: ControlOutcome.Nothing
+widgets: ControlOutcome.Redraw
+widgets: ControlOutcome.Selected(usize)
 widgets: Dialog.pub form: Form
 widgets: Dialog.pub message: String
 widgets: Dialog.pub rect: Rect
@@ -131,18 +165,31 @@ widgets: FieldOutcome.Moved
 widgets: FieldOutcome.Nothing
 widgets: FieldOutcome.Submitted
 widgets: Form.pub widgets: Vec<Widget>
+widgets: Form::pub fn add(&mut self, control: Control) -> usize
+widgets: Form::pub fn add_before(&mut self, control: Control, widget: usize) -> usize
+widgets: Form::pub fn control(&self, index: usize) -> Option<&Control>
+widgets: Form::pub fn control_mut(&mut self, index: usize) -> Option<&mut Control>
 widgets: Form::pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: Form::pub fn draw_popup(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format, at: Option<(i32, i32)>)
+widgets: Form::pub fn end_list(&self) -> bool
+widgets: Form::pub fn escape(&mut self) -> FormEvent
 widgets: Form::pub fn field(&self, index: usize) -> Option<&TextField>
 widgets: Form::pub fn field_mut(&mut self, index: usize) -> Option<&mut TextField>
 widgets: Form::pub fn focus(&self) -> Option<usize>
 widgets: Form::pub fn key(&mut self, key: Key, shift: bool) -> FormEvent
+widgets: Form::pub fn key_with(&mut self, key: Key, shift: bool, control: bool) -> FormEvent
 widgets: Form::pub fn list(&self, index: usize) -> Option<&List>
 widgets: Form::pub fn list_mut(&mut self, index: usize) -> Option<&mut List>
 widgets: Form::pub fn move_focus(&mut self, back: bool)
 widgets: Form::pub fn new(widgets: Vec<Widget>) -> Form
 widgets: Form::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> FormEvent
+widgets: Form::pub fn popup(&self) -> Option<OpenList>
 widgets: Form::pub fn set_focus(&mut self, index: usize)
+widgets: Form::pub fn set_page(&mut self, index: usize, tabs: usize, page: usize)
+widgets: Form::pub fn set_tooltip(&mut self, index: usize, text: &str)
 widgets: Form::pub fn spoken(&self) -> Option<String>
+widgets: Form::pub fn tooltips(&self) -> impl Iterator<Item
+widgets: Form::pub fn wheel(&mut self, x: i32, y: i32, clicks: i32) -> FormEvent
 widgets: FormEvent.Activated(usize, usize)
 widgets: FormEvent.Changed(usize)
 widgets: FormEvent.Clicked(usize)
@@ -211,6 +258,9 @@ widgets: Node.pub expanded: bool
 widgets: Node.pub label: String
 widgets: Node.pub loaded: bool
 widgets: Node.pub parent: bool
+widgets: OpenList.pub anchor: Rect
+widgets: OpenList.pub control: usize
+widgets: OpenList.pub rect: Rect
 widgets: Size.Fill(u32)
 widgets: Size.Fixed(u32)
 widgets: TextField.pub max: usize
@@ -226,6 +276,9 @@ widgets: TextField::pub fn selected_text(&self) -> Option<String>
 widgets: TextField::pub fn selection(&self) -> Option<(usize, usize)>
 widgets: TextField::pub fn set_text(&mut self, text: &str)
 widgets: TextField::pub fn text(&self) -> String
+widgets: Tip.pub anchor: Rect
+widgets: Tip.pub index: usize
+widgets: Tip.pub text: &'a str
 widgets: Tree.pub list: List
 widgets: Tree::pub fn collapse(&mut self, node: usize) -> TreeOutcome
 widgets: Tree::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
@@ -250,6 +303,8 @@ widgets: Widget.Label { rect: Rect, text: String }
 widgets: Widget.List(List)
 widgets: Widget::pub fn rect(&self) -> Rect
 widgets: pub const CELL_WIDTH: u32
+widgets: pub const COMBO_ROWS: usize
+widgets: pub const CONTROL_BASE: usize
 widgets: pub const SCROLL_BAR: u32
 widgets: pub const TREE_INDENT: u32
 widgets: pub enum BarOutcome
@@ -266,6 +321,7 @@ widgets: pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect>
 widgets: pub fn spacing_to_fit(height: u32, count: u32, fills: u32, fixed: u32, least: u32) -> (u32, u32)
 widgets: pub fn text_laid_out(surface: &mut Surface, x: i32, y: i32, line: &crate::glyphs::Line, cells: usize, colour: &impl Fn(&crate::glyphs::Item) -> u32, glyphs: &mut Option<Glyphs>, format: &Format) -> u32
 widgets: pub fn text_line(surface: &mut Surface, x: i32, y: i32, text: &str, cells: usize, colour: u32, glyphs: &mut Option<Glyphs>, format: &Format) -> u32
+widgets: pub struct ComboBox
 widgets: pub struct Dialog
 widgets: pub struct Form
 widgets: pub struct Grid

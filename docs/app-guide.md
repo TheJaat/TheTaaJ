@@ -205,6 +205,24 @@ taaj_ui_signal_connect(window, TAAJ_UI_SIGNAL_THEME, theme_changed, NULL);
 - Every call checks what it is given: a NULL, a stale handle, a widget of the wrong kind, an index out of range is an error code (negative `TAAJ_UI_E*`), or NULL with `taaj_ui_last_error()` for a call that makes an object. Nothing unwinds into C: a bug in the library itself ends the program with `[taajui] panic: ...` on standard error (and `libtaajui panic: ...` in the system log).
 - One thread. Handlers run between events with nothing held, and may call anything but run the loop again or destroy the app (`TAAJ_UI_EBUSY`).
 
+## More elements (widgets-1: toolkit 3.3, libtaajui 1.4)
+
+Beyond the label, button, field and list, a form holds **controls**: elements added with `Form::add(control)` or `Form::add_before(control, widget)` (Tab visits it just before `widget`; the screen reader names it by the label before that widget). Each gets an index of its own, `CONTROL_BASE` and up, used as a widget's is: `focus`, `set_focus`, and the form's events. `form.control(index)` gives it back to read (`Control::Combo(combo) => combo.selected()`); `Control` is `#[non_exhaustive]`, so a `match` on it has a `_` arm. Each element is also a plain struct, usable alone as `Grid` is.
+
+| Element | Rust (`gui::widgets`) | C (`taaj/ui.h`) | Keys | Says |
+|---|---|---|---|---|
+| Drop-down | `ComboBox::new(rect, &["red", "green"])`, `Control::Combo`; `selected`, `select`, `set_items` | `taaj_ui_combo_new`, `_append`, `_count`, `_selected`, `_select`, `_get`; SELECTED (`event->index`) | Up, Down, Page Up/Down, Home, End, a letter: choose at once. Enter or space opens the list (a popup of the display's); there the same keys move, Enter chooses, Escape closes it as it was | "red, combo box, 1 of 2" |
+
+The form's events: `FormEvent::Selected(index, item)` when the user chooses another item.
+
+**Tooltips.** `form.set_tooltip(index, "text")` (`""` takes it away) on any widget or control; in C `taaj_ui_widget_set_tooltip(widget, text)`. It shows under the widget 600 ms after the pointer rests on it, or the keys (Tab) move the focus to it; a press, a key, Escape or the pointer moving off sends it away. One line.
+
+**Through `taaj::app`.** `App::draw` does the popups: an open drop-down's list is asked as a MENU popup of the window (K233), drawn in it, and its keys and pointer come back through `app.next()` as the window's - the form sees one list wherever the display put it. If the display refuses a popup (the window without the focus), the list is drawn over the window. When the display ends the popup (a press outside), or Escape closes the list, `next` says `AppEvent::Theme` - draw again; Escape that sends a shown tooltip away gives nothing. So a program whose Escape closes it is not closed by either. `app.handle(&mut form, &event)` gives a key (with Shift and Ctrl), the pointer, the wheel or Escape to the form in one line, and `App::control` says whether Ctrl is held (`form.key_with(key, shift, control)`).
+
+**In C** the same: libtaajui waits on a window's popups with the window (`poll`), shows the tooltips, and routes the list's keys and pointer. `taaj_ui_widget_get_spoken(widget, buffer, size)` gives the screen reader's words for any widget.
+
+**The demo.** `widgets` (in `/bin` of the GUI boot tests' disks and of `make run64`'s) shows each element in one window; type `widgets` in the terminal. It logs what happens as `[widgets] ...`.
+
 ## What is stable
 
 `gui::toolkit::VERSION` is (major, minor). **Stable** - an application may rely on it within one major version:
@@ -239,6 +257,7 @@ Writing the lock refuses a version that does not fit the change. Since 3.1 the c
 | 3.0 | Added (small-power-1, K279: the chooser's extension rules and K233's drops): `App::choose_open_of(title, kinds)` and `App::choose_save_of(title, name, kinds)` (a choice shown only the kinds of file named, `"png,jpg"`; a save's name given the first kind's extension when it has none), `App::take_drops(kinds)` (files dropped on the window taken, of those kinds or any) and `AppEvent::Dropped { name, writable, file }` (one dropped file, its one-file grant). A variant added to `AppEvent` is a change by the table above, as in 2.0, so the major goes up: a program written for 2.x needs only `AppEvent::Dropped { .. }` in an arm it ignores. First pushed without the lock (the independent review found `the_toolkit_is_as_its_lock_says` failing). |
 | 3.1 | Added (k275-theme-1, the theme stable; 2.3 on its branch, made 3.1 at stack-night-3's merge, after small-power-1's 3.0): `toolkit::Role` and `toolkit::Metric` (`#[non_exhaustive]`, numbered; `code`, `from_code`), `Theme::role`, `Theme::metric`, and `Theme::of` made stable. The dark theme's pressed button made darker (its text was 3.94:1). **At merge with small-power-1 (3.0):** whichever is second takes the next minor - these additions are then 3.1. |
 | 3.2 | Added (ui-font-setting-1, for the Settings window on a short screen): `widgets::spacing_to_fit(height, count, fills, fixed, least)` - the margin and gap that let a column's rows fit its height, the roomiest that fits. |
+| 3.3 | Added (widgets-1, the usual elements): `widgets::ComboBox` (a drop-down), `COMBO_ROWS`; `Control` (`#[non_exhaustive]`: the elements a form holds beyond `Widget`) and `ControlOutcome`; `CONTROL_BASE`, `OpenList`, `Tip`; `Form::add`, `add_before`, `control`, `control_mut`, `set_page`, `set_tooltip`, `tooltips`, `popup`, `draw_popup`, `escape`, `end_list`, `key_with`, `wheel`; `App::control` and `App::handle`. No variant added to `Widget`, `FormEvent` or `AppEvent`: their events are the form's existing ones. libtaajui 1.4 with it: `taaj_ui_combo_*`, `taaj_ui_widget_set_tooltip`, `taaj_ui_widget_get_spoken`. |
 
 ## Later
 

@@ -81,8 +81,8 @@ extern "C" {
  * is taken away or changed, MINOR when something is added. The library
  * says its own with taaj_ui_version(). */
 #define TAAJ_UI_VERSION_MAJOR 1
-#define TAAJ_UI_VERSION_MINOR 3 /* 1.1: copy and paste (k275-capi-2); 1.2: the file chooser (k275-chooser-1);
-                                 * 1.3: the theme (k275-theme-1) */
+#define TAAJ_UI_VERSION_MINOR 4 /* 1.1: copy and paste (k275-capi-2); 1.2: the file chooser (k275-chooser-1);
+                                 * 1.3: the theme (k275-theme-1); 1.4: more widgets (widgets-1) */
 
 typedef struct taaj_ui_app taaj_ui_app;
 typedef struct taaj_ui_widget taaj_ui_widget;
@@ -135,7 +135,8 @@ enum taaj_ui_signal {
     TAAJ_UI_SIGNAL_TOGGLED = 2,  /* check box: event->checked is the new state */
     TAAJ_UI_SIGNAL_CHANGED = 3,  /* entry, text view: the text changed */
     TAAJ_UI_SIGNAL_ACTIVATE = 4, /* entry: Enter; list: a row chosen (event->index) */
-    TAAJ_UI_SIGNAL_SELECTED = 5, /* list: the selected row moved (event->index) */
+    TAAJ_UI_SIGNAL_SELECTED = 5, /* list: the selected row moved (event->index); 1.4: a drop-down:
+                                  * the user's choice (event->index) */
     TAAJ_UI_SIGNAL_DRAW = 6,     /* drawing area: draw on event->canvas */
     TAAJ_UI_SIGNAL_POINTER = 7,  /* drawing area: x, y (its own), buttons, clicks (wheel) */
     TAAJ_UI_SIGNAL_KEY = 8,      /* drawing area with the focus; a window: a key nothing took */
@@ -471,6 +472,50 @@ int taaj_ui_canvas_text(taaj_ui_canvas *canvas, int32_t x, int32_t y, const char
  * width * 4), mixed over what is there by its alpha. Each side at most
  * 8192. */
 int taaj_ui_canvas_image(taaj_ui_canvas *canvas, int32_t x, int32_t y, uint32_t width, uint32_t height, const uint8_t *rgba, size_t stride);
+
+/* ---- More widgets (1.4, widgets-1) ------------------------------------------
+ *
+ * Each looks and behaves as the Rust toolkit's of the same name
+ * (gui::widgets): the theme's colours, the accent's shade for the focus
+ * ring and what is chosen, high contrast; usable from the keyboard
+ * alone. A program's own calls (taaj_ui_combo_select ...) send no
+ * signal: only the user's choices do. */
+
+/* A drop-down: a box showing the chosen item, and the list of items that
+ * opens under it - a popup of the display's (K233), or, when the display
+ * refuses one (the window without the focus), drawn over the window.
+ * Keys: Up, Down, Page Up and Down, Home and End choose at once; a
+ * letter chooses the next item starting with it; Enter or space opens
+ * the list, where the same keys move the lit row, Enter or space chooses
+ * it and Escape closes it as it was (Escape is then not sent to the
+ * window's KEY handlers). A click on the box opens or closes it, on a row
+ * chooses it. TAAJ_UI_SIGNAL_SELECTED (event->index) when the user
+ * chooses another item. At most TAAJ_UI_ITEMS_MAX items. */
+taaj_ui_widget *taaj_ui_combo_new(taaj_ui_app *app);
+/* The new item's index; the first item is chosen when it comes. */
+int taaj_ui_combo_append(taaj_ui_widget *combo, const char *text);
+int taaj_ui_combo_count(taaj_ui_widget *combo);
+/* The chosen item, or -1 (no items). */
+int taaj_ui_combo_selected(taaj_ui_widget *combo);
+/* Chooses it (its list closed). TAAJ_UI_ERANGE past the end. */
+int taaj_ui_combo_select(taaj_ui_widget *combo, int index);
+int taaj_ui_combo_get(taaj_ui_widget *combo, int index, char *buffer, size_t size);
+
+/* A tooltip for any widget (NULL or "": none): shown, in a popup of the
+ * display's under the widget, when the pointer has rested on it for 600
+ * ms, or the keys (Tab) moved the focus to it 600 ms ago; gone with a
+ * press, a key, Escape (which it then takes), or the pointer moving off.
+ * One line, at most 38 characters shown. Not for a window or a canvas
+ * (TAAJ_UI_EKIND). A window with tooltips is told every move of the
+ * pointer; one without, only those with a button held. */
+int taaj_ui_widget_set_tooltip(taaj_ui_widget *widget, const char *text);
+
+/* What a screen reader says of the widget - its text, what it is, its
+ * state ("red, combo box, 1 of 3"; "OK, button") - snprintf's way. The
+ * display's reader does not read libtaajui's windows yet: this is for a
+ * program that says it itself, and for tests. TAAJ_UI_EKIND for a box, a
+ * scroll area, a drawing area, a window. */
+int taaj_ui_widget_get_spoken(taaj_ui_widget *widget, char *buffer, size_t size);
 
 /* The size of text in the toolkit's font, in pixels (one line). */
 int taaj_ui_text_size(const char *utf8, uint32_t *width, uint32_t *height);

@@ -131,6 +131,11 @@ void taaj_window_pace_by_tick(taaj_window *window, int on);
 
 /* Cut as taaj_window_open's title is. */
 void taaj_window_set_title(taaj_window *window, const char *title);
+/* Every move of the pointer over the window (1), as a POINTER event with
+ * buttons 0 when none is held - or only those from a press to its
+ * release (0), as a window starts (widgets-1: libtaajui's tooltips). The
+ * moves come at most one a frame. */
+void taaj_window_motion(taaj_window *window, int on);
 
 /* What the display says (gui::protocol::Event). Kinds not listed - the
  * terminal's own - come as TAAJ_WINDOW_OTHER, to be skipped: a later

@@ -34,7 +34,8 @@ use gfx::{Format, Image, Rect, Surface};
 use crate::glyphs::Glyphs;
 use crate::text::{Key, Keys};
 use crate::toolkit::{text_height, Button, Looks, Metric, Press, Role, Theme};
-use crate::widgets::{inset, text_line, List, ListOutcome, TextField, FieldOutcome, CELL_WIDTH, SCROLL_BAR};
+use crate::tooltip::Tooltips;
+use crate::widgets::{inset, text_line, ComboBox, ControlOutcome, List, ListOutcome, TextField, FieldOutcome, CELL_WIDTH, SCROLL_BAR};
 
 pub mod backend;
 pub mod c;
@@ -58,7 +59,7 @@ pub const SIDE_MAX: u32 = 2048;
 /// A picture's side given to a canvas.
 pub const IMAGE_SIDE_MAX: u32 = 8192;
 /// The interface's version, (major, minor): TAAJ_UI_VERSION_*.
-pub const VERSION: (u16, u16) = (1, 3);
+pub const VERSION: (u16, u16) = (1, 4);
 /// How long the loop waits on one window at a time when more than one
 /// is open: libc's taaj_window_wait takes one window, so the others are
 /// looked at this often.
@@ -328,6 +329,8 @@ pub struct Object {
     /// taaj_ui_widget_set_size_request.
     request: (u32, u32),
     handlers: Vec<Handler>,
+    /// taaj_ui_widget_set_tooltip (1.4).
+    tooltip: Option<String>,
 }
 
 pub enum Kind {
@@ -344,6 +347,8 @@ pub enum Kind {
     Text(TextView),
     Drawing(DrawingData),
     Canvas(CanvasData),
+    /// A drop-down (1.4, widgets-1).
+    Combo(ComboBox),
 }
 
 impl Kind {
@@ -356,7 +361,7 @@ impl Kind {
             Toggled => matches!(self, Kind::Check(_)),
             Changed => matches!(self, Kind::Entry(_) | Kind::Text(_)),
             Activate => matches!(self, Kind::Entry(_) | Kind::List(_)),
-            Selected => matches!(self, Kind::List(_)),
+            Selected => matches!(self, Kind::List(_) | Kind::Combo(_)),
             Draw | Pointer => matches!(self, Kind::Drawing(_)),
             Key => matches!(self, Kind::Drawing(_) | Kind::Window(_)),
             Close | Copy | Cut | Paste | Theme => matches!(self, Kind::Window(_)),
@@ -366,7 +371,7 @@ impl Kind {
     /// Takes the keyboard's focus.
     fn focusable(&self) -> bool {
         match self {
-            Kind::Button(_) | Kind::Entry(_) | Kind::Check(_) | Kind::List(_) | Kind::Text(_) => true,
+            Kind::Button(_) | Kind::Entry(_) | Kind::Check(_) | Kind::List(_) | Kind::Text(_) | Kind::Combo(_) => true,
             Kind::Drawing(drawing) => drawing.focusable,
             _ => false,
         }
@@ -415,6 +420,33 @@ pub struct WindowData {
     choosing: Option<Choosing>,
     /// A save picked and not yet said done (taaj_ui_choose_done).
     saving: bool,
+    /// Ctrl held, as last told (1.4).
+    control: bool,
+    /// The open drop-down's list and its popup (widgets-1).
+    list: Option<ListPopup>,
+    /// The tooltip's popup: the backend's window.
+    tip: Option<usize>,
+    /// When tooltips show (gui::tooltip).
+    tips: Tooltips,
+    /// The display asked for every pointer move (the window has tooltips).
+    motion: bool,
+    /// Tab moved the focus since the last draw: the keys' (its tooltip
+    /// shows), not a press's or the program's.
+    tabbed: bool,
+}
+
+/// A drop-down's open list (widgets-1): in a popup of the display's, or
+/// refused one and drawn over the window.
+pub struct ListPopup {
+    /// The drop-down.
+    combo: Handle,
+    /// The popup, the backend's window; None: refused, drawn inline.
+    id: Option<usize>,
+    /// The list where the drop-down places it (`ComboBox::list_rect`),
+    /// in the drop-down's space: a popup's pointer is given to it there.
+    space: Rect,
+    /// The same in the window's coordinates.
+    rect: Rect,
 }
 
 pub struct BoxData {
@@ -468,7 +500,7 @@ pub struct CanvasData {
 
 impl Object {
     fn new(kind: Kind) -> Object {
-        Object { kind, parent: None, rect: Rect::default(), request: (0, 0), handlers: Vec::new() }
+        Object { kind, parent: None, rect: Rect::default(), request: (0, 0), handlers: Vec::new(), tooltip: None }
     }
 }
 
@@ -510,6 +542,10 @@ pub struct State {
     /// The loop is running (taaj_ui_app_run or _iterate): it is not
     /// entered again, and the app is not destroyed under it.
     pub running: bool,
+    /// Widgets with a tooltip (1.4): none, and no window looks for them.
+    tooltips: usize,
+    /// A list kept for walking a window's tree at each draw (1.4).
+    scratch: Vec<Handle>,
 }
 
 /// The one app's state, and the flag that guards it.
@@ -569,7 +605,7 @@ pub fn app_new(backend: Backend) -> Result<u64, Error> {
             return Err(Error::Busy);
         }
         let app = APPS.fetch_add(1, Ordering::Relaxed);
-        *state = Some(State { app, backend, objects: Objects::default(), windows: Vec::new(), timers: Vec::new(), next_id: 1, calls: Vec::new(), quit: false, running: false });
+        *state = Some(State { app, backend, objects: Objects::default(), windows: Vec::new(), timers: Vec::new(), next_id: 1, calls: Vec::new(), quit: false, running: false, tooltips: 0, scratch: Vec::new() });
         Ok(app)
     })?
 }
@@ -704,6 +740,12 @@ impl State {
             paste: None,
             choosing: None,
             saving: false,
+            control: false,
+            list: None,
+            tip: None,
+            tips: Tooltips::new(),
+            motion: false,
+            tabbed: false,
         };
         match self.make(Kind::Window(alloc::boxed::Box::new(data))) {
             Ok(handle) => {
@@ -822,8 +864,14 @@ impl State {
         self.subtree(handle, &mut order);
         for &gone in order.iter().rev() {
             let Some(object) = self.objects.remove(gone) else { continue };
+            if object.tooltip.is_some() {
+                self.tooltips -= 1;
+            }
             match &object.kind {
                 Kind::Window(data) => {
+                    for popup in data.list.as_ref().and_then(|list| list.id).into_iter().chain(data.tip) {
+                        self.backend.close(popup);
+                    }
                     self.backend.close(data.id);
                     self.windows.retain(|&window| window != gone);
                     // A choice still waiting is answered now, so its
@@ -987,7 +1035,11 @@ impl State {
     /// Milliseconds until the next timer is due (0 if one is), or None.
     pub fn next_timer(&self) -> Option<u64> {
         let now = self.backend.now_ms();
-        self.timers.iter().filter(|timer| !timer.removed).map(|timer| timer.due.saturating_sub(now)).min()
+        let timer = self.timers.iter().filter(|timer| !timer.removed).map(|timer| timer.due.saturating_sub(now)).min();
+        match (timer, self.next_tip()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     // ---- sizes and places ------------------------------------------------------
@@ -1009,6 +1061,10 @@ impl State {
             Kind::Entry(field) => ((field.max.clamp(4, 16) as u32) * CELL_WIDTH + 8, line + 12),
             Kind::Check(data) => (CHECK_BOX + 8 + cells(&data.label) * CELL_WIDTH + 4, line + 8),
             Kind::List(list) => (12 * CELL_WIDTH, list.row_height * 4),
+            Kind::Combo(combo) => {
+                let widest = combo.items().iter().map(|item| cells(item)).max().unwrap_or(0).clamp(6, 32);
+                (widest * CELL_WIDTH + 36, ComboBox::height())
+            }
             Kind::Text(_) => (20 * CELL_WIDTH + 8, textview::ROW_HEIGHT * 5 + 8),
             Kind::Drawing(data) => data.min,
             Kind::Scroll(_) => (64, 64),
@@ -1119,6 +1175,7 @@ impl State {
                 list.wheel(0);
             }
             Kind::Button(data) => data.press.rect = rect,
+            Kind::Combo(combo) => combo.set_rect(rect),
             Kind::Text(view) => view.set_rect(rect),
             // A new size: new pixels, and the program asked to draw them.
             Kind::Drawing(data) if data.size != (rect.width, rect.height) => {
@@ -1193,6 +1250,7 @@ impl State {
             RawEvent::KeyCode { code, down, modifiers } => {
                 if let Ok(data) = self.window_mut(window) {
                     data.shift = modifiers & crate::protocol::SHIFT != 0;
+                    data.control = modifiers & crate::protocol::CONTROL != 0;
                 }
                 if code == ESCAPE_CODE && down {
                     self.key(window, None, keys::ESCAPE);
@@ -1258,7 +1316,7 @@ impl State {
             RawEvent::Copy | RawEvent::Cut => self.copy(window, matches!(event, RawEvent::Cut)),
             RawEvent::Paste(bytes) => self.paste(window, &bytes),
             RawEvent::Chosen { status, fd, name } => self.chosen(window, status, fd, &name),
-            RawEvent::Other => {}
+            RawEvent::PopupDone(_) | RawEvent::Other => {}
         }
     }
 
@@ -1432,7 +1490,30 @@ impl State {
         let Ok(data) = self.window_mut(window) else { return };
         let shift = data.shift;
         let focus = data.focus;
+        // A tooltip goes with any key (widgets-1); Escape is taken by a
+        // shown one - or by an open drop-down's list, which it closes -
+        // and not sent on to the window's KEY handlers.
+        let tip_shown = if special == keys::ESCAPE { data.tips.escape() } else { data.tips.key() };
+        if tip_shown {
+            self.close_tip(window);
+        }
+        if key.is_none() && special == keys::ESCAPE {
+            if let Some(focus) = focus {
+                if self.close_list_of(focus) {
+                    return;
+                }
+            }
+            if tip_shown {
+                return;
+            }
+        }
         if key == Some(Key::Tab) {
+            if let Some(focus) = focus {
+                self.close_list_of(focus);
+            }
+            if let Ok(data) = self.window_mut(window) {
+                data.tabbed = true;
+            }
             self.move_focus(window, shift);
             return;
         }
@@ -1489,6 +1570,7 @@ impl State {
                 }
             },
             Kind::List(list) => list_outcome(list.key(key), &mut events),
+            Kind::Combo(combo) => control_outcome(combo.key(key), &mut events),
             Kind::Text(view) => {
                 let (taken, changed) = view.key(key, shift);
                 if changed {
@@ -1531,8 +1613,23 @@ impl State {
     }
 
     fn pointer(&mut self, window: Handle, x: i32, y: i32, buttons: u8) {
+        let now = self.backend.now_ms();
         let Ok(data) = self.window_mut(window) else { return };
         let pressed = buttons & LEFT_BUTTON != 0 && data.buttons & LEFT_BUTTON == 0;
+        if data.tips.pointer(x, y, pressed, now) {
+            self.close_tip(window);
+        }
+        // An open drop-down's list (drawn over the window: its popup was
+        // refused) has the pointer to itself - it lies over the rest, and
+        // a press outside it only closes it.
+        let Ok(data) = self.window_mut(window) else { return };
+        if let Some(combo) = data.list.as_ref().map(|list| list.combo) {
+            data.buttons = buttons;
+            let (ox, oy) = self.origin(combo);
+            self.combo_pointer(combo, x.saturating_sub(ox), y.saturating_sub(oy), buttons);
+            return;
+        }
+        let Ok(data) = self.window_mut(window) else { return };
         let any_before = data.buttons != 0;
         data.buttons = buttons;
         let grab = data.grab.filter(|_| any_before);
@@ -1592,6 +1689,9 @@ impl State {
             Kind::List(list) => {
                 changed = list_outcome(list.pointer(x, y, buttons), &mut events);
             }
+            Kind::Combo(combo) => {
+                changed = control_outcome(combo.pointer(x, y, buttons), &mut events);
+            }
             Kind::Text(view) => {
                 if pressed {
                     view.click(x, y);
@@ -1622,6 +1722,13 @@ impl State {
 
     /// The wheel, to the innermost widget under the pointer that scrolls.
     fn wheel(&mut self, window: Handle, x: i32, y: i32, clicks: i8) {
+        if let Some(combo) = self.window_mut(window).ok().and_then(|data| data.list.as_ref().map(|list| list.combo)) {
+            if let Ok(Object { kind: Kind::Combo(c), .. }) = self.objects.get_mut(combo) {
+                c.wheel(i32::from(clicks));
+            }
+            self.touch(combo);
+            return;
+        }
         let mut at = self.hit(window, x, y, 0);
         for _ in 0..=OBJECTS_MAX {
             let Some(handle) = at else { return };
@@ -1715,6 +1822,7 @@ impl State {
 
     /// The window's pixels drawn from its widgets, and shown.
     pub fn compose(&mut self, window: Handle) {
+        let inline = self.sync_popups(window);
         let Ok(Object { kind: Kind::Window(data), .. }) = self.objects.get_mut(window) else { return };
         let id = data.id;
         let mut glyphs = data.glyphs.take();
@@ -1727,6 +1835,14 @@ impl State {
             surface.fill(surface.bounds(), look.theme.panel);
             if let Some(child) = data.child {
                 draw(objects, child, &mut surface, &look, &mut glyphs, 0);
+            }
+            // A drop-down's list the display refused a popup for: over
+            // the window, under the drop-down.
+            if let Some((combo, (ox, oy))) = inline {
+                if let Ok(Object { kind: Kind::Combo(c), .. }) = objects.get(combo) {
+                    let r = c.list_rect();
+                    c.draw_list(&mut surface, &look.theme, &mut glyphs, &look.format, r.x + ox, r.y + oy);
+                }
             }
         }
         backend.damage(id, Rect::new(0, 0, width, height));
@@ -1796,6 +1912,303 @@ impl State {
     }
 }
 
+// ---- popups: drop-downs' lists and tooltips (1.4, widgets-1) --------------------------
+
+impl State {
+    /// The pointer to a drop-down whose list is open, in its space: its
+    /// choice sent as SELECTED.
+    fn combo_pointer(&mut self, combo: Handle, x: i32, y: i32, buttons: u8) {
+        let Ok(Object { kind: Kind::Combo(c), .. }) = self.objects.get_mut(combo) else { return };
+        let mut events = Vec::new();
+        if control_outcome(c.pointer(x, y, buttons), &mut events) {
+            self.touch(combo);
+        }
+        for event in events {
+            self.emit(combo, event);
+        }
+    }
+
+    /// `handle`'s list closed if it is a drop-down with its list open:
+    /// whether it was.
+    fn close_list_of(&mut self, handle: Handle) -> bool {
+        let closed = match self.objects.get_mut(handle) {
+            Ok(Object { kind: Kind::Combo(c), .. }) => c.close(),
+            _ => false,
+        };
+        if closed {
+            self.touch(handle);
+        }
+        closed
+    }
+
+    /// The window's tooltip popup closed (it went, or is to go).
+    fn close_tip(&mut self, window: Handle) {
+        let Ok(data) = self.window_mut(window) else { return };
+        if let Some(popup) = data.tip.take() {
+            self.backend.close(popup);
+        }
+    }
+
+    /// The window's list popup closed; the drop-down, if `ended`, too.
+    fn close_list_popup(&mut self, window: Handle, ended: bool) {
+        let Ok(data) = self.window_mut(window) else { return };
+        let Some(list) = data.list.take() else { return };
+        if let Some(popup) = list.id {
+            self.backend.close(popup);
+        }
+        if ended {
+            self.close_list_of(list.combo);
+        }
+    }
+
+    /// Before the window is drawn: its tooltips as they are now, and its
+    /// focused drop-down's open list in a popup of the display's (drawn
+    /// in it now) - or, refused, the drop-down to draw it over the
+    /// window (returned, with its origin).
+    fn sync_popups(&mut self, window: Handle) -> Option<(Handle, (i32, i32))> {
+        let now = self.backend.now_ms();
+        let tooltips = self.tooltips;
+        let Ok(data) = self.window_mut(window) else { return None };
+        let focus = data.focus;
+        // The tooltips, when any widget has one: their places in the
+        // window's coordinates.
+        if tooltips > 0 || data.tips.any() {
+            // Nothing allocated once warm: the tree walked into a kept
+            // list, the tooltips' texts borrowed (Tooltips keeps copies
+            // in strings it reuses).
+            let mut tips = core::mem::take(&mut data.tips);
+            let keyed = core::mem::take(&mut data.tabbed);
+            let mut all = core::mem::take(&mut self.scratch);
+            all.clear();
+            self.subtree(window, &mut all);
+            let state = &*self;
+            tips.set(all.iter().filter_map(|&handle| {
+                let object = state.objects.get(handle).ok()?;
+                let text = object.tooltip.as_deref()?;
+                let (ox, oy) = state.origin(handle);
+                let r = object.rect;
+                Some((handle.0, Rect::new(r.x + ox, r.y + oy, r.width, r.height), text))
+            }));
+            tips.focus(focus.map(|f| f.0), keyed, now);
+            self.scratch = all;
+            let id = data_id(self, window);
+            let Ok(data) = self.window_mut(window) else { return None };
+            data.tips = tips;
+            let any = data.tips.any();
+            let shown = data.tips.shown();
+            if any != data.motion {
+                data.motion = any;
+                if let Some(id) = id {
+                    self.backend.motion(id, any);
+                }
+            }
+            if !shown {
+                self.close_tip(window);
+            }
+        }
+        // The list: only the focused drop-down's can be open - one whose
+        // drop-down lost the focus (the program moved it) is closed.
+        if let Ok(data) = self.window_mut(window) {
+            if data.list.as_ref().is_some_and(|list| Some(list.combo) != focus) {
+                self.close_list_popup(window, true);
+            }
+        }
+        let open = focus.and_then(|focus| match self.objects.get(focus) {
+            Ok(Object { kind: Kind::Combo(c), .. }) if c.is_open() => Some((focus, c.list_rect(), c.rect)),
+            _ => None,
+        });
+        let Some((combo, space, anchor)) = open else {
+            self.close_list_popup(window, false);
+            return None;
+        };
+        let origin = self.origin(combo);
+        let rect = Rect::new(space.x + origin.0, space.y + origin.1, space.width, space.height);
+        let anchor = Rect::new(anchor.x + origin.0, anchor.y + origin.1, anchor.width, anchor.height);
+        let Ok(data) = self.window_mut(window) else { return None };
+        let id = data.id;
+        let same = data.list.as_ref().is_some_and(|list| list.combo == combo && list.rect == rect);
+        if !same {
+            self.close_list_popup(window, false);
+            let popup = self.backend.popup(id, POPUP_MENU, anchor, (rect.width, rect.height));
+            if let Ok(data) = self.window_mut(window) {
+                data.list = Some(ListPopup { combo, id: popup, space, rect });
+            }
+        }
+        let Ok(data) = self.window_mut(window) else { return None };
+        let Some(popup) = data.list.as_ref().and_then(|list| list.id) else { return Some((combo, origin)) };
+        let theme = data.theme;
+        let format = data.format;
+        let mut glyphs = data.glyphs.take();
+        let State { backend, objects, .. } = self;
+        if let (Some(mut surface), Ok(Object { kind: Kind::Combo(c), .. })) = (backend.surface(popup), objects.get(combo)) {
+            c.draw_list(&mut surface, &theme, &mut glyphs, &format, 0, 0);
+        }
+        backend.damage(popup, Rect::new(0, 0, rect.width, rect.height));
+        if let Ok(data) = self.window_mut(window) {
+            data.glyphs = glyphs;
+        }
+        None
+    }
+
+    /// An event of the window's list popup: its keys are the window's
+    /// (the display sends them to the open menu), its pointer goes to the
+    /// drop-down as if on the list where it places it, its end closes
+    /// the list.
+    fn deliver_list(&mut self, window: Handle, event: RawEvent) {
+        let Ok(data) = self.window_mut(window) else { return };
+        let Some((combo, space)) = data.list.as_ref().map(|list| (list.combo, list.space)) else { return };
+        match event {
+            RawEvent::Key(_) | RawEvent::KeyCode { .. } => self.deliver(window, event),
+            RawEvent::Pointer { x, y, buttons } => self.combo_pointer(combo, space.x + x, space.y + y, buttons),
+            RawEvent::Wheel { clicks, .. } => {
+                if let Ok(Object { kind: Kind::Combo(c), .. }) = self.objects.get_mut(combo) {
+                    c.wheel(i32::from(clicks));
+                }
+                self.touch(combo);
+            }
+            RawEvent::PopupDone(_) | RawEvent::Gone => self.close_list_popup(window, true),
+            _ => {}
+        }
+    }
+
+    /// An event of the window's tooltip popup: its end (any press, the
+    /// window changed) sends the tooltip away.
+    fn deliver_tip(&mut self, window: Handle, event: RawEvent) {
+        if matches!(event, RawEvent::PopupDone(_) | RawEvent::Gone) {
+            self.close_tip(window);
+            if let Ok(data) = self.window_mut(window) {
+                data.tips.dismiss();
+            }
+        }
+    }
+
+    /// Milliseconds until a window's tooltip is due, if one waits.
+    fn next_tip(&self) -> Option<u64> {
+        let now = self.backend.now_ms();
+        self.windows.iter().filter_map(|&window| match self.objects.get(window).map(|o| &o.kind) {
+            Ok(Kind::Window(data)) => data.tips.due(),
+            _ => None,
+        }).map(|due| due.saturating_sub(now)).min()
+    }
+
+    /// The tooltips due now shown, each in a popup under its widget.
+    fn show_tips(&mut self) {
+        if self.tooltips == 0 {
+            return;
+        }
+        let now = self.backend.now_ms();
+        for at in 0..self.windows.len() {
+            let Some(&window) = self.windows.get(at) else { break };
+            let Ok(data) = self.window_mut(window) else { continue };
+            let (id, theme, format) = (data.id, data.theme, data.format);
+            // Not over an open list: a second popup of the window would
+            // end the list's (the display keeps one: "replaced").
+            if data.list.is_some() {
+                if data.tips.due().is_some() {
+                    data.tips.dismiss();
+                }
+                continue;
+            }
+            let Some((anchor, text)) = data.tips.take_due(now) else { continue };
+            let text = String::from(text);
+            let size = Tooltips::size(&text, theme.metric(Metric::CellWidth), theme.metric(Metric::TextHeight));
+            let Some(popup) = self.backend.popup(id, POPUP_TOOLTIP, anchor, size) else {
+                if let Ok(data) = self.window_mut(window) {
+                    data.tips.dismiss();
+                }
+                continue;
+            };
+            let Ok(data) = self.window_mut(window) else { continue };
+            let mut glyphs = data.glyphs.take();
+            if let Some(mut surface) = self.backend.surface(popup) {
+                let all = Rect::new(0, 0, size.0, size.1);
+                surface.fill(all, theme.border);
+                surface.fill(inset_safe(all, 1), theme.button);
+                let margin = crate::tooltip::MARGIN as i32;
+                text_line(&mut surface, margin, margin, &text, crate::tooltip::CELLS_MAX, theme.button_text, &mut glyphs, &format);
+            }
+            self.backend.damage(popup, Rect::new(0, 0, size.0, size.1));
+            if let Ok(data) = self.window_mut(window) {
+                data.glyphs = glyphs;
+                data.tip = Some(popup);
+            }
+        }
+    }
+
+    /// The backend windows the loop waits on: each window's, then its
+    /// popups' - (backend id, window, what: 0 the window, 1 its list, 2
+    /// its tooltip).
+    fn waited(&self) -> Vec<(usize, Handle, u8)> {
+        let mut all = Vec::new();
+        for &window in &self.windows {
+            let Ok(Object { kind: Kind::Window(data), .. }) = self.objects.get(window) else { continue };
+            all.push((data.id, window, 0));
+            if let Some(id) = data.list.as_ref().and_then(|list| list.id) {
+                all.push((id, window, 1));
+            }
+            if let Some(id) = data.tip {
+                all.push((id, window, 2));
+            }
+        }
+        all
+    }
+
+    /// Whether backend window `id` is still `window`'s own (what 0), its
+    /// list's popup (1) or its tooltip's (2).
+    fn still_waited(&self, id: usize, window: Handle, what: u8) -> bool {
+        let Ok(Object { kind: Kind::Window(data), .. }) = self.objects.get(window) else { return false };
+        match what {
+            0 => data.id == id,
+            1 => data.list.as_ref().and_then(|list| list.id) == Some(id),
+            _ => data.tip == Some(id),
+        }
+    }
+
+    /// `widget`'s tooltip set (None: taken away).
+    pub fn set_tooltip(&mut self, widget: Handle, text: Option<String>) -> Result<(), Error> {
+        let object = self.objects.get_mut(widget)?;
+        if matches!(object.kind, Kind::Window(_) | Kind::Canvas(_)) {
+            return Err(Error::Kind);
+        }
+        let had = object.tooltip.is_some();
+        object.tooltip = text;
+        let has = object.tooltip.is_some();
+        self.tooltips = self.tooltips + usize::from(has) - usize::from(had);
+        self.touch(widget);
+        Ok(())
+    }
+
+    /// What the screen reader says of `widget` (1.4): its words, as the
+    /// Rust toolkit's form says them.
+    pub fn spoken(&self, widget: Handle) -> Result<String, Error> {
+        Ok(match &self.objects.get(widget)?.kind {
+            Kind::Label(text) => text.clone(),
+            Kind::Button(data) => alloc::format!("{}, button", data.label),
+            Kind::Check(data) => alloc::format!("{}, check box, {}", data.label, if data.checked { "checked" } else { "not checked" }),
+            Kind::Entry(field) => alloc::format!("{}, edit", field.text()),
+            Kind::List(list) => match list.selected() {
+                Some(row) => alloc::format!("{}, {} of {}", list.items()[row], row + 1, list.items().len()),
+                None => alloc::format!("list, {} items", list.items().len()),
+            },
+            Kind::Text(_) => String::from("text, edit"),
+            Kind::Combo(combo) => combo.spoken(),
+            _ => return Err(Error::Kind),
+        })
+    }
+}
+
+/// A window's backend id.
+fn data_id(state: &State, window: Handle) -> Option<usize> {
+    match state.objects.get(window).map(|o| &o.kind) {
+        Ok(Kind::Window(data)) => Some(data.id),
+        _ => None,
+    }
+}
+
+/// TAAJ_POPUP_MENU and _TOOLTIP (libc's taaj/window.h).
+const POPUP_MENU: i32 = 1;
+const POPUP_TOOLTIP: i32 = 2;
+
 /// What drawing needs of its window.
 pub struct Look {
     pub theme: Theme,
@@ -1834,6 +2247,31 @@ fn key_code(key: Key) -> (u32, u32) {
         Key::PageUp => (keys::PAGE_UP, 0),
         Key::PageDown => (keys::PAGE_DOWN, 0),
         Key::Control(letter) => (u32::from(letter.to_ascii_lowercase()), keys::CONTROL),
+    }
+}
+
+/// A control's outcome (widgets-1) as signals; whether it took the key
+/// or changed anything.
+fn control_outcome(outcome: ControlOutcome, events: &mut Vec<CEvent>) -> bool {
+    match outcome {
+        ControlOutcome::Nothing => false,
+        ControlOutcome::Selected(index) => {
+            let mut event = CEvent::new(Signal::Selected);
+            event.index = index as i32;
+            events.push(event);
+            true
+        }
+        ControlOutcome::Activated(index) => {
+            let mut event = CEvent::new(Signal::Clicked);
+            event.index = index as i32;
+            events.push(event);
+            true
+        }
+        ControlOutcome::Changed => {
+            events.push(CEvent::new(Signal::Changed));
+            true
+        }
+        _ => true,
     }
 }
 
@@ -1942,6 +2380,7 @@ fn draw(objects: &Objects, handle: Handle, surface: &mut Surface, look: &Look, g
             text_line(surface, x, ty, &data.label, (room / CELL_WIDTH) as usize, theme.text, glyphs, &look.format);
         }
         Kind::List(list) => list.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Combo(combo) => combo.draw(surface, theme, focused, glyphs, &look.format),
         Kind::Text(view) => view.draw(surface, theme, focused, glyphs, &look.format),
         Kind::Drawing(data) => {
             if let Some(image) = Image::new(&data.pixels, data.size.0, data.size.1, data.size.0 as usize) {
@@ -2277,8 +2716,19 @@ fn turn(app: u64, timeout_ms: i32) -> Result<bool, Error> {
     // Wait for a window's event, or the next timer, or the time given.
     let ready = with_app(app, |state| {
         let wait = if state.quit { 0 } else { wait_for(timeout_ms, state.next_timer()) };
-        let windows = state.windows.clone();
+        let waited = state.waited();
         let mut ready = Vec::new();
+        if waited.len() > state.windows.len() {
+            // Popups open (1.4): the windows and their popups waited on
+            // together, at once, by their descriptors.
+            let ids: Vec<usize> = waited.iter().map(|&(id, _, _)| id).collect();
+            let mut found = Vec::new();
+            if let Some(id) = state.backend.wait_any(&ids, wait) {
+                found.extend(waited.iter().copied().filter(|&(at, _, _)| at == id));
+            }
+            return Ok(found);
+        }
+        let windows = state.windows.clone();
         match windows.len() {
             0 => {}
             1 => {
@@ -2310,15 +2760,26 @@ fn turn(app: u64, timeout_ms: i32) -> Result<bool, Error> {
                 }
             }
         }
-        Ok(ready)
+        Ok(ready.into_iter().filter_map(|window| waited.iter().copied().find(|&(_, w, what)| w == window && what == 0)).collect())
     })?;
-    // Each ready window's events, its handlers called after each.
-    for window in ready {
+    // Each ready window's (or popup's) events, its handlers called after
+    // each.
+    for (id, window, what) in ready {
         for _ in 0..State::events_per_turn() {
             let (calls, more) = with_app(app, |state| {
-                let event = state.take_event(window);
-                state.deliver(window, event);
-                let more = state.object(window).is_ok() && state.wait(window, 0) == Wait::Ready;
+                // Still there and still this window's (or popup's): a
+                // handler before may have closed it, and its backend slot
+                // been given to a new one.
+                if !state.still_waited(id, window, what) {
+                    return Ok((Vec::new(), false));
+                }
+                let event = state.backend.event(id);
+                match what {
+                    0 => state.deliver(window, event),
+                    1 => state.deliver_list(window, event),
+                    _ => state.deliver_tip(window, event),
+                }
+                let more = state.object(window).is_ok() && state.backend.wait(id, 0) == Wait::Ready;
                 Ok((core::mem::take(&mut state.calls), more))
             })?;
             run_calls(calls);
@@ -2328,6 +2789,11 @@ fn turn(app: u64, timeout_ms: i32) -> Result<bool, Error> {
             }
         }
     }
+    // Tooltips due (1.4).
+    with_app(app, |state| {
+        state.show_tips();
+        Ok(())
+    })?;
     // The timers due.
     let due = with_app(app, |state| Ok(state.timers_due()))?;
     for (id, callback, data) in due {

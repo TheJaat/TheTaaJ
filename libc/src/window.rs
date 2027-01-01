@@ -637,6 +637,16 @@ pub unsafe extern "C" fn taaj_window_set_title(window: *mut CWindow, title: *con
 /// # Safety
 /// `window` is NULL or open.
 #[no_mangle]
+pub unsafe extern "C" fn taaj_window_motion(window: *mut CWindow, on: c_int) {
+    // SAFETY: the caller's.
+    if let Some(window) = unsafe { window.as_mut() } {
+        window.window.motion(on != 0);
+    }
+}
+
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
 pub unsafe extern "C" fn taaj_window_wait(window: *mut CWindow, timeout_ms: c_int) -> c_int {
     // SAFETY: the caller's.
     let Some(window) = (unsafe { window.as_mut() }) else {

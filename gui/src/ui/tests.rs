@@ -125,8 +125,9 @@ fn the_event_is_laid_out_as_c_says() {
     assert_eq!(core::mem::size_of::<CEvent>(), 56);
     // 1.1 since k275-capi-2 (the clipboard: an addition), 1.2 since
     // k275-chooser-1 (the file chooser: another), 1.3 since
-    // k275-theme-1 (the theme: another).
-    assert_eq!(taaj_ui_version(), 1 << 16 | 3);
+    // k275-theme-1 (the theme: another), 1.4 since widgets-1 (more
+    // widgets: another - and the event's layout unchanged).
+    assert_eq!(taaj_ui_version(), 1 << 16 | 4);
 }
 
 #[test]
@@ -1403,7 +1404,7 @@ fn the_clipboard_signals_and_version() {
     assert_eq!(Signal::from_code(13), Some(Signal::Paste));
     assert_eq!(Signal::from_code(14), Some(Signal::Theme));
     assert_eq!(Signal::from_code(15), None);
-    assert_eq!(taaj_ui_version(), 1 << 16 | 3);
+    assert_eq!(taaj_ui_version(), 1 << 16 | 4, "1.4 since widgets-1");
     let words = unsafe { std::ffi::CStr::from_ptr(taaj_ui_strerror(Error::Nothing.code())) };
     assert!(words.to_str().unwrap().starts_with("nothing to answer"));
 }
@@ -1790,7 +1791,7 @@ fn the_theme_signal_comes_once_per_real_change() {
     settle(t.app);
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].0, Signal::Theme as i32);
-    assert_eq!(THEME_SEEN.lock().unwrap().len(), 3);
+    assert_eq!(THEME_SEEN.lock().unwrap().len(), 4, "the accent's change counted too (look-1 left it at 3)");
 }
 
 /// taaj/ui.h's role and metric numbers are the toolkit's (k275-theme-1):
@@ -1849,4 +1850,301 @@ fn the_header_s_theme_numbers_are_the_toolkit_s() {
     let flags = defines("TAAJ_UI_THEME_");
     assert!(flags.contains(&("LIGHT".to_owned(), THEME_LIGHT as u32)) && flags.contains(&("CONTRAST".to_owned(), THEME_CONTRAST as u32)));
     assert!(header.contains(&format!("TAAJ_UI_SIGNAL_THEME = {},", Signal::Theme as i32)));
+}
+
+// ---- 1.4 (widgets-1): the drop-down, its popup, tooltips ------------------------------
+
+fn spoken(widget: *mut c_void) -> String {
+    let mut buffer = [0 as c_char; 128];
+    let n = unsafe { taaj_ui_widget_get_spoken(widget, buffer.as_mut_ptr(), buffer.len()) };
+    assert!(n >= 0, "{n}");
+    unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy().into_owned()
+}
+
+/// The popups of the backend's window of `window`: (backend id, kind,
+/// anchor), the open ones.
+fn popups(window: *mut c_void) -> Vec<(usize, i32, Rect)> {
+    let parent = backend_id(window);
+    with(|state| Ok(state.backend.windows.iter().enumerate().filter(|(_, w)| w.open).filter_map(|(id, w)| w.popup.filter(|&(p, _, _)| p == parent).map(|(_, kind, anchor)| (id, kind, anchor))).collect())).unwrap()
+}
+
+fn push_to(id: usize, event: RawEvent) {
+    with(|state| {
+        state.backend.windows[id].events.push_back(event);
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn popup_pixel(id: usize, x: u32, y: u32) -> u32 {
+    with(|state| {
+        let w = &state.backend.windows[id];
+        Ok(w.pixels[(y * w.width + x) as usize])
+    })
+    .unwrap()
+}
+
+fn key_code(window: *mut c_void, code: u16, modifiers: u8) {
+    push(window, RawEvent::KeyCode { code, down: true, modifiers });
+}
+
+/// A window with a box: a drop-down of three colours, a button.
+fn combo_window(app: *mut c_void) -> (*mut c_void, *mut c_void, *mut c_void) {
+    let w = window(app, 240, 200);
+    let column = taaj_ui_box_new(app, 1, 8, 8);
+    let combo = taaj_ui_combo_new(app);
+    for colour in ["red", "green", "blue"] {
+        unsafe { taaj_ui_combo_append(combo, s(colour).as_ptr()) };
+    }
+    let button = unsafe { taaj_ui_button_new(app, c"OK".as_ptr()) };
+    assert_eq!(taaj_ui_box_add(column, combo, 0), 0);
+    assert_eq!(taaj_ui_box_add(column, button, 0), 0);
+    assert_eq!(taaj_ui_window_set_child(w, column), 0);
+    (w, combo, button)
+}
+
+#[test]
+fn a_drop_down_chooses_by_keys_and_says_so() {
+    let t = start();
+    let (w, combo, _) = combo_window(t.app);
+    assert_eq!(taaj_ui_combo_count(combo), 3);
+    assert_eq!(taaj_ui_combo_selected(combo), 0);
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    assert!(taaj_ui_signal_connect(combo, Signal::Selected as c_int, Some(record), data) > 0);
+    assert_eq!(taaj_ui_signal_connect(combo, Signal::Clicked as c_int, Some(record), data), Error::Kind.code());
+    settle(t.app);
+    assert_eq!(taaj_ui_widget_grab_focus(combo), 0);
+    assert_eq!(spoken(combo), "red, combo box, 1 of 3");
+    typed(w, "\x1b[B");
+    settle(t.app);
+    assert_eq!(seen.len(), 1);
+    assert_eq!((seen[0].0, seen[0].1), (Signal::Selected as i32, 1));
+    assert_eq!(taaj_ui_combo_selected(combo), 1);
+    typed(w, "b");
+    settle(t.app);
+    assert_eq!(taaj_ui_combo_selected(combo), 2);
+    // The program's own choice sends nothing.
+    assert_eq!(taaj_ui_combo_select(combo, 0), 0);
+    assert_eq!(taaj_ui_combo_select(combo, 3), Error::Range.code());
+    settle(t.app);
+    assert_eq!(seen.len(), 2);
+    let mut buffer = [0 as c_char; 16];
+    assert_eq!(unsafe { taaj_ui_combo_get(combo, 2, buffer.as_mut_ptr(), buffer.len()) }, 4);
+    assert_eq!(unsafe { taaj_ui_combo_get(combo, 3, buffer.as_mut_ptr(), buffer.len()) }, Error::Range.code());
+    let button = unsafe { taaj_ui_button_new(t.app, c"x".as_ptr()) };
+    assert_eq!(taaj_ui_combo_count(button), Error::Kind.code());
+    assert_eq!(taaj_ui_combo_selected(null_mut()), Error::Invalid.code());
+    assert_eq!(unsafe { taaj_ui_combo_append(combo, null_mut()) }, Error::Invalid.code());
+    // The box's ring in the accent, with the focus.
+    let (x, y, _, _) = rect(combo);
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    assert_eq!(pixel(w, x as u32, y as u32), theme.focus);
+}
+
+#[test]
+fn a_drop_down_s_list_is_a_popup_driven_by_keys_and_the_pointer() {
+    let t = start();
+    let (w, combo, ok) = combo_window(t.app);
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    taaj_ui_signal_connect(combo, Signal::Selected as c_int, Some(record), data);
+    let mut keys_seen: Seen = Vec::new();
+    taaj_ui_signal_connect(w, Signal::Key as c_int, Some(record), &mut keys_seen as *mut Seen as *mut c_void);
+    settle(t.app);
+    let (cx, cy) = centre(combo);
+    click(w, cx, cy);
+    settle(t.app);
+    let open = popups(w);
+    assert_eq!(open.len(), 1, "the list opened as a popup");
+    let (list, kind, anchor) = open[0];
+    assert_eq!(kind, 1, "a MENU");
+    let (x, y, width, height) = rect(combo);
+    assert_eq!(anchor, Rect::new(x, y, width, height), "hung from the box");
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    assert_eq!(popup_pixel(list, 0, 0), theme.border, "drawn in it: its edge");
+    // Keys come to the popup (the display sends them there): Down, Enter.
+    push_to(list, RawEvent::Key(b"\x1b[B".to_vec()));
+    push_to(list, RawEvent::Key(b"\n".to_vec()));
+    settle(t.app);
+    assert_eq!(taaj_ui_combo_selected(combo), 1);
+    assert!(popups(w).is_empty(), "closed with the choice");
+    // Open again; a press on the third row of the popup chooses it.
+    click(w, cx, cy);
+    settle(t.app);
+    let list = popups(w)[0].0;
+    let row = (text_height() + 8) as i32;
+    push_to(list, RawEvent::Pointer { x: 5, y: 1 + 2 * row + 3, buttons: 1 });
+    push_to(list, RawEvent::Pointer { x: 5, y: 1 + 2 * row + 3, buttons: 0 });
+    settle(t.app);
+    assert_eq!(taaj_ui_combo_selected(combo), 2);
+    assert!(popups(w).is_empty());
+    // Open again; the display ends it (a press outside): closed, as it was.
+    click(w, cx, cy);
+    settle(t.app);
+    let list = popups(w)[0].0;
+    push_to(list, RawEvent::PopupDone(1));
+    settle(t.app);
+    assert!(popups(w).is_empty());
+    assert_eq!(taaj_ui_combo_selected(combo), 2);
+    // Open again; Escape closes it, and is not the window's.
+    click(w, cx, cy);
+    settle(t.app);
+    let list = popups(w)[0].0;
+    push_to(list, RawEvent::KeyCode { code: 1, down: true, modifiers: 0 });
+    settle(t.app);
+    assert!(popups(w).is_empty());
+    assert!(keys_seen.is_empty(), "Escape taken by the list: {keys_seen:?}");
+    let chosen: Vec<i32> = seen.iter().map(|e| e.1).collect();
+    assert_eq!(chosen, vec![1, 2]);
+    // Open, then the program moves the focus: the list closes.
+    click(w, cx, cy);
+    settle(t.app);
+    assert_eq!(popups(w).len(), 1);
+    assert_eq!(taaj_ui_widget_grab_focus(ok), 0);
+    settle(t.app);
+    assert!(popups(w).is_empty(), "closed when the focus went");
+    assert_eq!(spoken(combo), "blue, combo box, 3 of 3", "closed as it was, not expanded");
+    // Escape with nothing open is the window's.
+    key_code(w, 1, 0);
+    settle(t.app);
+    assert_eq!(keys_seen.len(), 1);
+}
+
+#[test]
+fn a_refused_popup_s_list_is_drawn_over_the_window_and_takes_the_pointer() {
+    let t = start();
+    let (w, combo, button) = combo_window(t.app);
+    let mut clicked: Seen = Vec::new();
+    taaj_ui_signal_connect(button, Signal::Clicked as c_int, Some(record), &mut clicked as *mut Seen as *mut c_void);
+    settle(t.app);
+    with(|state| {
+        state.backend.refuse_popups = true;
+        Ok(())
+    })
+    .unwrap();
+    let (cx, cy) = centre(combo);
+    click(w, cx, cy);
+    settle(t.app);
+    assert!(popups(w).is_empty());
+    let (x, y, _, h) = rect(combo);
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    assert_eq!(pixel(w, x as u32, (y + h as i32) as u32), theme.border, "the list's edge under the box");
+    // Asked once per opening: drawn again while open, it is not asked
+    // again (the display would now say yes).
+    with(|state| {
+        state.backend.refuse_popups = false;
+        state.touch(Handle(combo as u64));
+        Ok(())
+    })
+    .unwrap();
+    settle(t.app);
+    assert!(popups(w).is_empty(), "a redraw did not ask again");
+    assert_eq!(pixel(w, x as u32, (y + h as i32) as u32), theme.border, "still over the window");
+    // The button lies under the list's second row: a press there picks
+    // the row, and is no click.
+    let (bx, _) = centre(button);
+    let (_, button_y, _, button_h) = rect(button);
+    let row_y = y + h as i32 + 1 + (text_height() + 8) as i32 + 5;
+    assert!(row_y > button_y && row_y < button_y + button_h as i32, "the row is over the button");
+    click(w, bx, row_y);
+    settle(t.app);
+    assert!(clicked.is_empty(), "no click of the button under the list");
+    assert_eq!(taaj_ui_combo_selected(combo), 1);
+    assert_eq!(pixel(w, x as u32, (y + h as i32) as u32), theme.panel, "closed");
+    click(w, cx, cy);
+    settle(t.app);
+    assert_eq!(popups(w).len(), 1, "a new opening asks again");
+}
+
+#[test]
+fn a_tooltip_shows_after_a_rest_and_goes_with_a_press_or_escape() {
+    let t = start();
+    let (w, combo, button) = combo_window(t.app);
+    assert_eq!(unsafe { taaj_ui_widget_set_tooltip(button, c"Keep the colour".as_ptr()) }, 0);
+    assert_eq!(unsafe { taaj_ui_widget_set_tooltip(w, c"x".as_ptr()) }, Error::Kind.code());
+    settle(t.app);
+    let id = backend_id(w);
+    assert_eq!(with(|state| Ok(state.backend.motions.clone())).unwrap(), vec![(id, true)], "every move asked for");
+    let (bx, by) = centre(button);
+    push(w, RawEvent::Pointer { x: bx, y: by, buttons: 0 });
+    settle(t.app);
+    assert!(popups(w).is_empty(), "not yet");
+    // The loop waits for it: 600 ms later it shows.
+    taaj_ui_app_iterate(t.app, 1000);
+    let tips = popups(w);
+    assert_eq!(tips.len(), 1);
+    let (tip, kind, anchor) = tips[0];
+    assert_eq!(kind, 2, "a TOOLTIP");
+    let (x, y, width, height) = rect(button);
+    assert_eq!(anchor, Rect::new(x, y, width, height));
+    let theme = crate::toolkit::Theme::new(Format::XRGB8888);
+    assert_eq!(popup_pixel(tip, 0, 0), theme.border);
+    assert_eq!(popup_pixel(tip, 2, 2), theme.button);
+    // Escape takes it away, and is not the window's.
+    let mut keys_seen: Seen = Vec::new();
+    taaj_ui_signal_connect(w, Signal::Key as c_int, Some(record), &mut keys_seen as *mut Seen as *mut c_void);
+    key_code(w, 1, 0);
+    settle(t.app);
+    assert!(popups(w).is_empty());
+    assert!(keys_seen.is_empty());
+    // Onto the drop-down (none) and back: again; the display ends it.
+    let (cx, cy) = centre(combo);
+    push(w, RawEvent::Pointer { x: cx, y: cy, buttons: 0 });
+    push(w, RawEvent::Pointer { x: bx, y: by, buttons: 0 });
+    settle(t.app);
+    taaj_ui_app_iterate(t.app, 1000);
+    let tip = popups(w)[0].0;
+    push_to(tip, RawEvent::PopupDone(1));
+    settle(t.app);
+    assert!(popups(w).is_empty());
+    // Tab onto it: shown for the focus too.
+    assert_eq!(taaj_ui_widget_grab_focus(combo), 0);
+    settle(t.app);
+    typed(w, "\t");
+    settle(t.app);
+    taaj_ui_app_iterate(t.app, 1000);
+    assert_eq!(popups(w).len(), 1, "the focus's tooltip");
+    typed(w, " ");
+    settle(t.app);
+    assert!(popups(w).is_empty(), "a key sends it away");
+    // A click focuses the button: no tooltip for that focus (only the
+    // keys' focus shows one), and the press sent the hover's away.
+    click(w, bx, by);
+    settle(t.app);
+    taaj_ui_app_iterate(t.app, 1000);
+    assert!(popups(w).is_empty(), "a click's focus shows no tooltip");
+    // No tooltips left: moves no longer asked.
+    assert_eq!(unsafe { taaj_ui_widget_set_tooltip(button, null_mut()) }, 0);
+    settle(t.app);
+    assert_eq!(with(|state| Ok(state.backend.motions.clone())).unwrap(), vec![(id, true), (id, false)]);
+    // A widget destroyed with its tooltip: counted out too.
+    assert_eq!(unsafe { taaj_ui_widget_set_tooltip(button, c"again".as_ptr()) }, 0);
+    settle(t.app);
+    taaj_ui_widget_destroy(button);
+    settle(t.app);
+    assert_eq!(with(|state| Ok(state.backend.motions.clone())).unwrap(), vec![(id, true), (id, false), (id, true), (id, false)]);
+}
+
+#[test]
+fn every_widget_says_what_it_is() {
+    let t = start();
+    let label = unsafe { taaj_ui_label_new(t.app, c"Name".as_ptr()) };
+    let button = unsafe { taaj_ui_button_new(t.app, c"OK".as_ptr()) };
+    let check = unsafe { taaj_ui_check_new(t.app, c"Loud".as_ptr(), 1) };
+    let entry = taaj_ui_entry_new(t.app, 10);
+    unsafe { taaj_ui_entry_set_text(entry, c"Ada".as_ptr()) };
+    let list = taaj_ui_list_new(t.app);
+    let text = taaj_ui_text_new(t.app);
+    let column = taaj_ui_box_new(t.app, 1, 0, 0);
+    assert_eq!(spoken(label), "Name");
+    assert_eq!(spoken(button), "OK, button");
+    assert_eq!(spoken(check), "Loud, check box, checked");
+    assert_eq!(spoken(entry), "Ada, edit");
+    assert_eq!(spoken(list), "list, 0 items");
+    unsafe { taaj_ui_list_append(list, c"one".as_ptr()) };
+    assert_eq!(spoken(list), "one, 1 of 1");
+    assert_eq!(spoken(text), "text, edit");
+    assert_eq!(unsafe { taaj_ui_widget_get_spoken(column, null_mut(), 0) }, Error::Kind.code());
+    assert_eq!(unsafe { taaj_ui_widget_get_spoken(button, null_mut(), 0) }, 10, "its length asked");
 }

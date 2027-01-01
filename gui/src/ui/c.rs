@@ -965,3 +965,102 @@ pub unsafe extern "C" fn taaj_ui_text_size(text: *const c_char, width: *mut u32,
     }
     0
 }
+
+// ---- 1.4 (widgets-1): the drop-down, tooltips, the spoken words ----------------------
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_combo_new(app: *mut c_void) -> *mut c_void {
+    make(app, || Ok(Kind::Combo(ComboBox::new(Rect::default(), &[]))))
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_combo_append(widget: *mut c_void, text: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let text = match unsafe { string(text, TEXT_MAX) } {
+        Ok(text) => text,
+        Err(error) => return error.code(),
+    };
+    number(on_kind(widget, |kind| {
+        let Kind::Combo(combo) = kind else { return Err(Error::Kind) };
+        if combo.items().len() >= ITEMS_MAX {
+            return Err(Error::Range);
+        }
+        // The choice kept (set_items puts it on the first).
+        let chosen = combo.selected();
+        let mut items = combo.items().to_vec();
+        items.push(text);
+        let count = items.len();
+        combo.set_items(items);
+        if let Some(chosen) = chosen {
+            combo.select(chosen);
+        }
+        Ok(count as i32 - 1)
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_combo_count(widget: *mut c_void) -> c_int {
+    number(on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::Combo(combo) => Ok(combo.items().len() as i32),
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_combo_selected(widget: *mut c_void) -> c_int {
+    number(on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::Combo(combo) => Ok(combo.selected().map_or(-1, |i| i as i32)),
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_combo_select(widget: *mut c_void, at: c_int) -> c_int {
+    code(on_kind(widget, |kind| {
+        let Kind::Combo(combo) = kind else { return Err(Error::Kind) };
+        let at = index(at, combo.items().len())?;
+        combo.close();
+        combo.select(at);
+        Ok(())
+    }))
+}
+
+/// # Safety
+/// `buffer` is NULL (size 0) or `size` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_combo_get(widget: *mut c_void, at: c_int, buffer: *mut c_char, size: usize) -> c_int {
+    let text = on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::Combo(combo) => Ok(combo.items()[index(at, combo.items().len())?].clone()),
+        _ => Err(Error::Kind),
+    });
+    // Safety: as the caller promises.
+    number(text.and_then(|text| unsafe { copy_out(&text, buffer, size) }))
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_widget_set_tooltip(widget: *mut c_void, text: *const c_char) -> c_int {
+    let text = if text.is_null() {
+        None
+    } else {
+        // Safety: as the caller promises.
+        match unsafe { string(text, TEXT_MAX) } {
+            Ok(text) if text.is_empty() => None,
+            Ok(text) => Some(text),
+            Err(error) => return error.code(),
+        }
+    };
+    code(on_widget(widget, |state, handle| state.set_tooltip(handle, text)))
+}
+
+/// # Safety
+/// `buffer` is NULL (size 0) or `size` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_widget_get_spoken(widget: *mut c_void, buffer: *mut c_char, size: usize) -> c_int {
+    let text = on_widget(widget, |state, handle| state.spoken(handle));
+    // Safety: as the caller promises.
+    number(text.and_then(|text| unsafe { copy_out(&text, buffer, size) }))
+}
