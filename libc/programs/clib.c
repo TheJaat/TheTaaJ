@@ -85,6 +85,8 @@ extern uintptr_t __stack_chk_guard;
 #include <sys/param.h>
 #include <sys/times.h>
 #include <pwd.h>
+#include <libintl.h> /* webkit-1 */
+#include <sys/poll.h> /* the older name, for GLib */
 
 static int checks;
 static int failures;
@@ -786,6 +788,73 @@ static void scheduling(void)
     check(mlock(&attr, sizeof attr) == 0 && munlock(&attr, sizeof attr) == 0, "mlock of a stack variable: 0");
     errno = 0;
     check(mlock((void *)~(uintptr_t)4095, 8192) == -1 && errno == EINVAL, "mlock of a range that wraps: EINVAL");
+}
+
+/* libintl.h (webkit-1): no catalogs, so each message is its own
+ * translation; the domain and the directories given are kept. */
+static void message_catalogs(void)
+{
+    const char *hello = "hello";
+    check(gettext(hello) == hello && dgettext("glib20", hello) == hello && dcgettext("x", hello, LC_MESSAGES) == hello,
+          "gettext: the message itself");
+    const char *one = "a file", *many = "files";
+    check(ngettext(one, many, 1) == one && ngettext(one, many, 0) == many && ngettext(one, many, 2) == many &&
+              ngettext(one, many, 0xffffffffUL) == many && dngettext("d", one, many, 1) == one &&
+              dcngettext("d", one, many, 5, LC_MESSAGES) == many,
+          "ngettext: the singular for 1 only");
+    check(strcmp(textdomain(NULL), "messages") == 0, "textdomain: \"messages\" at first");
+    char name[] = "glib20";
+    char *set = textdomain(name);
+    name[0] = 'X';
+    check(set != NULL && strcmp(set, "glib20") == 0 && strcmp(textdomain(NULL), "glib20") == 0,
+          "textdomain: a copy of the name kept");
+    check(strcmp(textdomain(""), "messages") == 0 && strcmp(textdomain(NULL), "messages") == 0,
+          "textdomain: \"\" goes back to \"messages\"");
+    check(strcmp(textdomain("glib20"), "glib20") == 0 && strcmp(textdomain("messages"), "messages") == 0 &&
+              strcmp(textdomain(NULL), "messages") == 0,
+          "textdomain: \"messages\" by name");
+    errno = 0;
+    check(bindtextdomain("webkit-intl-test", NULL) == NULL && errno == 0, "bindtextdomain: no directory bound yet");
+    char dir[] = "/share/locale";
+    char *bound = bindtextdomain("webkit-intl-test", dir);
+    dir[1] = 'X';
+    check(bound != NULL && strcmp(bound, "/share/locale") == 0 &&
+              strcmp(bindtextdomain("webkit-intl-test", NULL), "/share/locale") == 0,
+          "bindtextdomain: a copy of the directory kept");
+    check(strcmp(bindtextdomain("webkit-intl-test", "/other"), "/other") == 0 &&
+              strcmp(bindtextdomain("webkit-intl-test", NULL), "/other") == 0,
+          "bindtextdomain: bound again");
+    errno = 0;
+    check(bindtextdomain(NULL, "/x") == NULL && errno == EINVAL, "bindtextdomain: no domain, EINVAL");
+    errno = 0;
+    check(bindtextdomain("", "/x") == NULL && errno == EINVAL, "bindtextdomain: an empty domain, EINVAL");
+    /* 64 domains at most: fill what is left, then one more is refused. */
+    int taken = 0;
+    char domain[32];
+    for (int i = 0; i < 80; i++) {
+        snprintf(domain, sizeof domain, "webkit-intl-%d", i);
+        if (bindtextdomain(domain, "/d") != NULL)
+            taken++;
+    }
+    errno = 0;
+    check(taken == 63 && bindtextdomain("webkit-intl-past", "/d") == NULL && errno == ENOMEM,
+          "bindtextdomain: 64 domains (one bound before), then ENOMEM");
+    check(strcmp(bindtextdomain("webkit-intl-test", NULL), "/other") == 0, "bindtextdomain: bindings kept when full");
+    check(strcmp(bind_textdomain_codeset("glib20", "UTF-8"), "UTF-8") == 0 &&
+              strcmp(bind_textdomain_codeset("glib20", "utf-8"), "UTF-8") == 0 &&
+              strcmp(bind_textdomain_codeset("glib20", NULL), "UTF-8") == 0,
+          "bind_textdomain_codeset: UTF-8");
+    errno = 0;
+    check(bind_textdomain_codeset("glib20", "ISO-8859-1") == NULL && errno == EINVAL,
+          "bind_textdomain_codeset: another encoding, EINVAL");
+    errno = 0;
+    check(bind_textdomain_codeset(NULL, "UTF-8") == NULL && errno == EINVAL, "bind_textdomain_codeset: no domain, EINVAL");
+    errno = 0;
+    check(bind_textdomain_codeset("", "UTF-8") == NULL && errno == EINVAL,
+          "bind_textdomain_codeset: an empty domain, EINVAL");
+    /* sys/poll.h is poll.h. */
+    struct pollfd none = {-1, POLLIN, 0};
+    check(poll(&none, 1, 0) == 0 && none.revents == 0, "sys/poll.h: poll, a negative descriptor ignored");
 }
 
 static void clocks_and_dates(void)
@@ -9328,6 +9397,7 @@ int main(int argc, char **argv)
     jumps();
     numbers();
     clocks_and_dates();
+    message_catalogs();
     cpu_time();
     scheduling();
     timers();
