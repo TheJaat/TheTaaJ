@@ -2310,6 +2310,12 @@ static void for_rust_std(void)
               "getsockopt SO_TYPE: a datagram socket");
         value = -1;
         check(getsockopt(udp, SOL_SOCKET, SO_ERROR, &value, &length) == 0 && value == 0, "getsockopt SO_ERROR: none");
+        value = -1;
+        check(getsockopt(udp, SOL_SOCKET, SO_ACCEPTCONN, &value, &length) == 0 && value == 0,
+              "getsockopt SO_ACCEPTCONN: a datagram socket never listens");
+        errno = 0;
+        check(setsockopt(udp, SOL_SOCKET, SO_ACCEPTCONN, &value, sizeof value) == -1 && errno == ENOPROTOOPT,
+              "setsockopt SO_ACCEPTCONN: it is only read (ENOPROTOOPT)");
         errno = 0;
         check(getsockopt(udp, SOL_SOCKET, SO_RCVTIMEO, &value, &length) == -1 && errno == ENOPROTOOPT,
               "getsockopt of an option not here: ENOPROTOOPT");
@@ -9244,7 +9250,15 @@ static void named_sockets(void)
     check(bind(second, (struct sockaddr *)&address, length) == -1 && errno == EADDRINUSE, "named socket: the path bound again: EADDRINUSE");
     errno = 0;
     check(bind(listener, (struct sockaddr *)&address, length) == -1 && errno == EINVAL, "named socket: a socket bound twice: EINVAL");
+    int accepting = -1;
+    socklen_t accepting_length = sizeof accepting;
+    check(getsockopt(listener, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &accepting_length) == 0 && accepting == 0
+              && accepting_length == sizeof accepting,
+          "named socket: SO_ACCEPTCONN 0 before listen");
     check(listen(listener, 8) == 0, "named socket: listen");
+    accepting = -1;
+    check(getsockopt(listener, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &accepting_length) == 0 && accepting == 1,
+          "named socket: SO_ACCEPTCONN 1 once listening");
     struct pollfd wanted = {listener, POLLIN, 0};
     check(poll(&wanted, 1, 0) == 0, "named socket: poll: nobody waiting yet");
     check(fcntl(listener, F_SETFL, O_NONBLOCK) == 0, "named socket: the listener non-blocking");
@@ -9284,6 +9298,12 @@ static void named_sockets(void)
     int type = 0;
     socklen_t type_length = sizeof type;
     check(getsockopt(first, SOL_SOCKET, SO_TYPE, &type, &type_length) == 0 && type == SOCK_STREAM, "named socket: SO_TYPE SOCK_STREAM");
+    accepting = -1;
+    check(getsockopt(first, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &accepting_length) == 0 && accepting == 0,
+          "named socket: SO_ACCEPTCONN 0 on an accepted one");
+    accepting = -1;
+    check(getsockopt(one, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &accepting_length) == 0 && accepting == 0,
+          "named socket: SO_ACCEPTCONN 0 on a client");
     /* More than a message's worth one way: a stream. */
     static char bulk[40000];
     for (size_t i = 0; i < sizeof bulk; i++)
@@ -9514,6 +9534,7 @@ int main(int argc, char **argv)
         message_catalogs();
         glib_gaps();
         intmax_arithmetic();
+        named_sockets();
         if (failures == 0)
             printf("ports: %d checks, all passed\n", checks);
         else
