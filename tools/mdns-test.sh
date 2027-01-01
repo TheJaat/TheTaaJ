@@ -284,7 +284,21 @@ DISK="$DISK" SMP=2 QEMU_ARGS="-netdev tap,id=n0,ifname=taaj0,script=no,downscrip
 stop_helpers
 # None may outlive the test (bug 8): nothing left under this script, and
 # no helper anywhere still started with this test's files.
-left=$(pgrep -P $$ | grep -vx "$BASHPID"; pgrep -f -- "config-file=$WORK/dbus.conf|-f $WORK/avahi.conf|-d $WORK/spool")
+# Live ones only: not this check's own subshell, not one ending as it is
+# looked at (the first version failed on a process already gone), and
+# still there two seconds later.
+still() {
+    local p
+    for p in $(pgrep -P $$; pgrep -f -- "config-file=$WORK/dbus.conf|-f $WORK/avahi.conf|-d $WORK/spool"); do
+        [ "$p" = "$BASHPID" ] && continue
+        case $(ps -o stat= -p "$p" 2>/dev/null) in
+        "" | Z*) ;;
+        *) echo "$p" ;;
+        esac
+    done
+}
+left=$(still)
+[ -z "$left" ] || { sleep 2; left=$(still); }
 [ -z "$left" ] || fail "helpers outlived the test: $(ps -o pid=,args= -p "$(echo $left | tr ' ' ,)")"
 
 # ----- the checks ----------------------------------------------------------
