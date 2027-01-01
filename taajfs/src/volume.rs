@@ -1670,6 +1670,22 @@ const NAME_CACHE_MAX: usize = 16384;
 /// The longest chain whose every name a miss keeps (`NameCache`).
 const BULK_MAX: usize = 1024;
 
+/// The most bytes of parsed inodes `NameCache` keeps before it lets them
+/// all go (speed-read-2), each counted by `inode_kept_bytes`: a file in
+/// one to four blocks about 250 bytes, so about four thousand files; at
+/// least a thousand of any kind kept (INODE_KEPT_MOST).
+const INODES_KEPT_BYTES: usize = 1 << 20;
+
+/// The biggest parsed inode `NameCache` keeps. Past it, read from its
+/// block each time, as before: an inline file (version 19) of more than
+/// about 700 bytes, whose bytes the block cache keeps already, in its
+/// inode's block - kept here too, they would be a second copy, and a few
+/// hundred of them would fill INODES_KEPT_BYTES; and a file whose inode
+/// lists more than about 65 blocks: one of about 65 to 340 blocks (260
+/// KiB to 1.3 MiB), whose read costs far more than its inode. (A bigger
+/// file's inode lists its index blocks, a few: kept.)
+const INODE_KEPT_MOST: usize = 1 << 10;
+
 /// An entry as `NameCache` keeps it: everything but its name, which
 /// is the key it is kept under.
 #[derive(Clone, Copy)]
@@ -1727,6 +1743,28 @@ struct NameCache {
     count: usize,
     hits: u64,
     misses: u64,
+    /// A file's inode as `read_inode` parsed it, kept under its block's
+    /// pointer the same way, with the layout version it was parsed with
+    /// (speed-read-2, Linux's in-core inode): the reads of a file take it
+    /// from here, not from its block again (`Volume::inode_kept`).
+    /// Counted apart from the answers, in bytes (`inode_bytes`): at most
+    /// INODES_KEPT_BYTES, then all let go, as the answers are at
+    /// NAME_CACHE_MAX.
+    inodes: BTreeMap<Ptr, (u32, Arc<Inode>)>,
+    inode_bytes: usize,
+    inode_hits: u64,
+    inode_misses: u64,
+}
+
+/// What a parsed inode costs `NameCache` (INODES_KEPT_BYTES): its struct,
+/// its map entry, and the heap its lists and bytes hold.
+fn inode_kept_bytes(inode: &Inode) -> usize {
+    core::mem::size_of::<(Ptr, (u32, Arc<Inode>))>()
+        + core::mem::size_of::<Inode>()
+        + inode.blocks.capacity() * core::mem::size_of::<u64>()
+        + inode.checks.capacity() * core::mem::size_of::<u32>()
+        + inode.target.capacity()
+        + inode.inline.as_ref().map_or(0, |bytes| bytes.capacity())
 }
 
 impl NameCache {
@@ -1778,6 +1816,12 @@ impl NameCache {
             self.meta.remove(&pointer);
             self.count -= 1;
         }
+        let gone: Vec<Ptr> = self.inodes.range((number, 0)..=(number, u32::MAX)).map(|(&pointer, _)| pointer).collect();
+        for pointer in gone {
+            if let Some((_, inode)) = self.inodes.remove(&pointer) {
+                self.inode_bytes -= inode_kept_bytes(&inode);
+            }
+        }
     }
 
     /// Only the answers kept under a block `used` says is in use.
@@ -1793,6 +1837,15 @@ impl NameCache {
         });
         self.meta.retain(|&(block, _), _| live(block));
         self.count = count + self.meta.len();
+        let mut bytes = 0;
+        self.inodes.retain(|&(block, _), (_, inode)| {
+            let keep = live(block);
+            if keep {
+                bytes += inode_kept_bytes(inode);
+            }
+            keep
+        });
+        self.inode_bytes = bytes;
     }
 
     fn metadata(&mut self, pointer: Ptr, kind: u32) -> Option<Metadata> {
@@ -1816,10 +1869,41 @@ impl NameCache {
         }
     }
 
+    /// The inode kept under `pointer`, if it was parsed with layout
+    /// `version` (a volume raised since is parsed again).
+    fn inode(&mut self, pointer: Ptr, version: u32) -> Option<Arc<Inode>> {
+        let found = self.inodes.get(&pointer).filter(|(parsed, _)| *parsed == version).map(|(_, inode)| inode.clone());
+        match found {
+            Some(_) => self.inode_hits += 1,
+            None => self.inode_misses += 1,
+        }
+        found
+    }
+
+    fn put_inode(&mut self, pointer: Ptr, version: u32, inode: &Arc<Inode>) {
+        let bytes = inode_kept_bytes(inode);
+        if pointer.1 == 0 || bytes > INODE_KEPT_MOST {
+            return;
+        }
+        if self.inode_bytes + bytes > INODES_KEPT_BYTES {
+            self.forget_inodes();
+        }
+        if let Some((_, was)) = self.inodes.insert(pointer, (version, inode.clone())) {
+            self.inode_bytes -= inode_kept_bytes(&was);
+        }
+        self.inode_bytes += bytes;
+    }
+
+    fn forget_inodes(&mut self) {
+        self.inodes.clear();
+        self.inode_bytes = 0;
+    }
+
     fn forget(&mut self) {
         self.dirs.clear();
         self.meta.clear();
         self.count = 0;
+        self.forget_inodes();
     }
 }
 
@@ -2685,6 +2769,34 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::Magic);
         }
         Ok(inode)
+    }
+
+    /// `read_inode` with a memory (speed-read-2, Linux's in-core inode):
+    /// the inode kept under `pointer` (`NameCache::inodes`), or read,
+    /// checked and parsed as `read_inode` does and kept. For reads only:
+    /// a change starts from `read_inode`, never from a kept copy (it is
+    /// the same, but a change is no place to lean on a cache).
+    ///
+    /// Never stale, for the reasons `NameCache` gives: `pointer` names
+    /// the block's bytes (its number and CRC32), a block in use is never
+    /// written, and what is kept under a block goes when it is freed. A
+    /// pointer with no check is not kept.
+    fn inode_kept(&self, pointer: Ptr) -> Result<Arc<Inode>> {
+        let version = self.sb.version;
+        if let Some(inode) = self.names.lock().inode(pointer, version) {
+            return Ok(inode);
+        }
+        let inode = Arc::new(self.read_inode(pointer)?);
+        self.names.lock().put_inode(pointer, version, &inode);
+        Ok(inode)
+    }
+
+    /// How often a read found its file's inode kept, and did not
+    /// (`inode_kept`): for tests.
+    #[cfg(test)]
+    fn inode_counts(&self) -> (u64, u64) {
+        let names = self.names.lock();
+        (names.inode_hits, names.inode_misses)
     }
 
     /// Every block of the directory that starts at block `first`, in
@@ -8497,8 +8609,17 @@ impl<D: BlockDevice> Volume<D> {
             return Ok((found, None));
         }
         let size = size as usize;
-        let file = FileInfo::from(&entry).in_directory(dirs);
-        let first = match self.read_at(&file, 0, &mut out[..size]) {
+        // `read_at`'s read, of the entry itself: a `FileInfo` - its name
+        // and path, four strings - is made only where the volume keeps
+        // access times, whose change names the file by its path
+        // (speed-read-2).
+        let read = if self.access_times && self.checksumming() {
+            let file = FileInfo::from(&entry).in_directory(dirs);
+            self.read_at(&file, 0, &mut out[..size])
+        } else {
+            self.read_entry(entry.kind, (entry.inode, entry.check), entry.size, 0, &mut out[..size])
+        };
+        let first = match read {
             Ok(n) if n == size => Some(n),
             _ => None,
         };
@@ -8519,7 +8640,8 @@ impl<D: BlockDevice> Volume<D> {
             let DirMeta { meta, modified, .. } = dir_meta(&block, self.sb.version).unwrap_or(DirMeta::new(Meta::new(MODE_DIR), 0));
             Metadata::new(kind, 0, meta, modified, 0, 2)
         } else {
-            let inode = self.read_inode(pointer)?;
+            // Kept too, for the read that follows a STAT or an OPEN's.
+            let inode = self.inode_kept(pointer)?;
             let (meta, links) = if inode.is_v8() { (inode.meta, inode.links) } else { (Meta::new(MODE_FILE), 1) };
             Metadata::new(kind, inode.size, meta, inode.time, inode.stamp, links)
         };
@@ -9721,21 +9843,29 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     fn read_file(&self, file: &FileInfo, offset: u64, buffer: &mut [u8]) -> Result<usize> {
-        if file.kind == TYPE_DIR {
+        self.read_entry(file.kind, (file.inode, file.check), file.size, offset, buffer)
+    }
+
+    /// `read_file` of the file of `kind` and `size` whose inode is at
+    /// `pointer`: all it needs of a `FileInfo`, whose name and path an
+    /// OPEN's first bytes need not build (speed-read-2). The inode is the
+    /// kept one (`inode_kept`).
+    fn read_entry(&self, kind: u32, pointer: Ptr, size: u64, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        if kind == TYPE_DIR {
             return Err(Error::IsDirectory);
         }
         // The volume does not follow a symbolic link: it has no data.
-        if file.kind == TYPE_SYMLINK {
+        if kind == TYPE_SYMLINK {
             return Err(Error::IsLink);
         }
-        if file.kind == TYPE_SOCKET {
+        if kind == TYPE_SOCKET {
             return Err(Error::IsSocket);
         }
-        if offset >= file.size {
+        if offset >= size {
             return Ok(0);
         }
-        let length = (file.size - offset).min(buffer.len() as u64) as usize;
-        let inode = self.read_inode((file.inode, file.check))?;
+        let length = (size - offset).min(buffer.len() as u64) as usize;
+        let inode = self.inode_kept(pointer)?;
         // An inline file (version 19): its bytes are in the inode, read
         // with it. (Past what the inode holds, which only damage leaves:
         // zeros, as past a short file's blocks.)
@@ -15202,9 +15332,12 @@ mod tests {
         let file = v.lookup("f").unwrap();
         assert_eq!(v.read_all(&file).unwrap(), data);
         let saved = v.device().sums_saved();
+        let (hits, _) = v.inode_counts();
         assert_eq!(v.read_all(&file).unwrap(), data);
-        // The inode and all four blocks of data: nothing summed again.
-        assert_eq!(v.device().sums_saved(), saved + 5);
+        // All four blocks of data: nothing summed again. The inode is not
+        // read at all: the one parsed by the first read (speed-read-2).
+        assert_eq!(v.device().sums_saved(), saved + 4);
+        assert_eq!(v.inode_counts().0, hits + 1);
         // Damage on the device, under the cache: still the bytes kept...
         for &number in &blocks[1..] {
             v.device_mut().device_mut().blocks[number as usize][100] ^= 0x40;
@@ -22372,6 +22505,333 @@ mod tests {
         }
         let (hits, misses) = v.name_cache_counts();
         assert!(hits > misses, "the cache was hardly used: {hits} hits, {misses} misses");
+    }
+
+    // ---- speed-read-2: a file's inode kept --------------------------------
+
+    fn read_whole(v: &mut Volume<MemDevice>, path: &str) -> Vec<u8> {
+        let file = v.lookup(path).unwrap();
+        v.read_all(&file).unwrap()
+    }
+
+    fn kept_under(v: &Volume<MemDevice>, pointer: Ptr) -> bool {
+        v.names.lock().inodes.contains_key(&pointer)
+    }
+
+    /// What every kept inode rests on: its block is in use (a block freed
+    /// took it with it), and the bytes counted are what is kept.
+    fn kept_inodes_sound(v: &Volume<MemDevice>, what: &str) {
+        let names = v.names.lock();
+        for &(block, _) in names.inodes.keys() {
+            assert_eq!(v.used.get(block), Some(true), "{what}: an inode kept under free block {block}");
+        }
+        let bytes: usize = names.inodes.values().map(|(_, inode)| inode_kept_bytes(inode)).sum();
+        assert_eq!(names.inode_bytes, bytes, "{what}: the bytes counted");
+        assert!(bytes <= INODES_KEPT_BYTES, "{what}: {bytes} bytes kept");
+    }
+
+    #[test]
+    fn a_file_read_again_reads_its_inode_once() {
+        let mut v = served();
+        v.make_directory("d").unwrap();
+        v.put("d/a", &[5u8; 6000]).unwrap();
+        v.put("d/b", b"small").unwrap();
+        assert_eq!(read_whole(&mut v, "d/a"), vec![5u8; 6000]);
+        let (hits, misses) = v.inode_counts();
+        assert_eq!(read_whole(&mut v, "d/a"), vec![5u8; 6000]);
+        assert_eq!(v.inode_counts(), (hits + 1, misses), "the second read parsed the inode again");
+        // An OPEN's: the metadata's parse, then the first bytes from it.
+        let mut out = [0u8; 4096];
+        let (meta, first) = v.metadata_and_first("d/b", &mut out).unwrap();
+        assert_eq!((meta.size, first), (5, Some(5)));
+        assert_eq!(&out[..5], b"small");
+        assert_eq!(v.inode_counts(), (hits + 2, misses + 1), "the first bytes parsed the inode the metadata had");
+        // A file too big for the first bytes: its metadata only.
+        let (meta, first) = v.metadata_and_first("d/a", &mut out).unwrap();
+        assert_eq!((meta.size, first), (6000, None));
+    }
+
+    #[test]
+    fn an_unchecked_volume_keeps_no_inode() {
+        let mut v = fresh();
+        v.put("a", b"one").unwrap();
+        assert_eq!(read_whole(&mut v, "a"), b"one");
+        assert_eq!(read_whole(&mut v, "a"), b"one");
+        assert!(v.names.lock().inodes.is_empty(), "a pointer with no check names a block, not its bytes");
+        assert_eq!(v.inode_counts(), (0, 2));
+    }
+
+    #[test]
+    fn a_block_freed_forgets_its_inode() {
+        let mut v = served();
+        v.put("a", b"one").unwrap();
+        v.put("b", b"two").unwrap();
+        assert_eq!(read_whole(&mut v, "a"), b"one");
+        assert_eq!(read_whole(&mut v, "b"), b"two");
+        let a = v.lookup("a").unwrap();
+        let b = v.lookup("b").unwrap();
+        assert!(kept_under(&v, (a.inode, a.check)) && kept_under(&v, (b.inode, b.check)));
+        // A removal frees a's inode block, a rewrite b's.
+        v.delete("a").unwrap();
+        v.put("b", b"two, again").unwrap();
+        assert!(!kept_under(&v, (a.inode, a.check)), "a's inode kept across its block freed");
+        assert!(!kept_under(&v, (b.inode, b.check)), "b's old inode kept across its block freed");
+        assert_eq!(read_whole(&mut v, "b"), b"two, again");
+        let bytes: usize = v.names.lock().inodes.values().map(|(_, inode)| inode_kept_bytes(inode)).sum();
+        assert_eq!(v.names.lock().inode_bytes, bytes, "the count is what is kept");
+    }
+
+    #[test]
+    fn a_change_that_fails_forgets_the_inodes_of_what_it_took() {
+        let mut v = served();
+        v.put("a", b"one").unwrap();
+        assert_eq!(read_whole(&mut v, "a"), b"one");
+        // A write past what the volume can hold fails without a commit:
+        // the blocks it took are free again, and nothing kept under one.
+        let total = v.sb.total_blocks as usize;
+        assert!(v.put("big", &vec![1u8; total * BLOCK_SIZE]).is_err());
+        let used = v.used.clone();
+        for &(block, _) in v.names.lock().inodes.keys() {
+            assert_eq!(used.get(block), Some(true), "an inode kept under free block {block}");
+        }
+        assert_eq!(read_whole(&mut v, "a"), b"one");
+    }
+
+    #[test]
+    fn a_roll_back_reads_the_files_rolled_back_to() {
+        let mut v = served();
+        v.put("a", b"before").unwrap();
+        assert_eq!(read_whole(&mut v, "a"), b"before");
+        v.snapshot("s").unwrap();
+        v.put("a", b"after, longer").unwrap();
+        v.put("b", b"only after").unwrap();
+        assert_eq!(read_whole(&mut v, "a"), b"after, longer");
+        assert_eq!(read_whole(&mut v, "b"), b"only after");
+        v.roll_back("s").unwrap();
+        kept_inodes_sound(&v, "rolled back");
+        assert_eq!(read_whole(&mut v, "a"), b"before");
+        assert!(matches!(v.lookup("b"), Err(Error::NotFound)));
+        v.put("b", b"again").unwrap();
+        assert_eq!(read_whole(&mut v, "b"), b"again");
+    }
+
+    #[test]
+    fn a_held_file_let_go_takes_its_kept_inode_with_it() {
+        let mut v = served();
+        v.put("a", b"held bytes").unwrap();
+        let id = v.hold_file("a").unwrap();
+        let mut buffer = [0u8; 10];
+        assert_eq!(v.read_held(id, 0, &mut buffer).unwrap(), 10);
+        let a = v.lookup("a").unwrap();
+        assert!(kept_under(&v, (a.inode, a.check)));
+        // Removed: the held inode's block stays in use, and its inode kept.
+        v.delete("a").unwrap();
+        kept_inodes_sound(&v, "removed while held");
+        assert_eq!(v.read_held(id, 0, &mut buffer).unwrap(), 10);
+        assert_eq!(&buffer, b"held bytes");
+        // Let go: the block is free, and nothing kept under it.
+        v.release_hold(id);
+        kept_inodes_sound(&v, "let go");
+        assert!(!kept_under(&v, (a.inode, a.check)), "an inode kept across its block freed");
+        // Its blocks given out again read as what they now hold.
+        for n in 0..8 {
+            v.put(&format!("n{n}"), format!("new {n}").as_bytes()).unwrap();
+            assert_eq!(read_whole(&mut v, &format!("n{n}")), format!("new {n}").as_bytes());
+        }
+        kept_inodes_sound(&v, "given out again");
+    }
+
+    #[test]
+    fn a_shrunk_volume_reads_the_files_it_moved() {
+        let mut v = served();
+        let total = v.sb.total_blocks;
+        // A filler first, so the files are put in the volume's upper half.
+        v.put("filler", &pattern((total as usize * 6 / 10) * BLOCK_SIZE, 9)).unwrap();
+        for n in 0..30 {
+            v.put(&format!("f{n}"), &pattern(BLOCK_SIZE + n * 100, n as u8)).unwrap();
+        }
+        v.delete("filler").unwrap();
+        for n in 0..30 {
+            assert_eq!(read_whole(&mut v, &format!("f{n}")), pattern(BLOCK_SIZE + n * 100, n as u8));
+        }
+        let pointers = |v: &mut Volume<MemDevice>| -> Vec<Ptr> { (0..30).map(|n| v.lookup(&format!("f{n}")).map(|f| (f.inode, f.check)).unwrap()).collect() };
+        let before = pointers(&mut v);
+        assert!(before.iter().any(|&(block, _)| block >= total / 2), "no file in the half the shrink takes");
+        v.resize(total / 2).unwrap();
+        kept_inodes_sound(&v, "shrunk");
+        let after = pointers(&mut v);
+        assert!(before.iter().zip(&after).any(|(b, a)| b != a), "the shrink moved no inode");
+        for n in 0..30 {
+            assert_eq!(read_whole(&mut v, &format!("f{n}")), pattern(BLOCK_SIZE + n * 100, n as u8), "f{n} after the shrink");
+        }
+    }
+
+    #[test]
+    fn a_raised_volume_parses_its_inodes_again() {
+        let mut v = served();
+        v.put("a", b"one").unwrap();
+        assert_eq!(read_whole(&mut v, "a"), b"one");
+        let version = v.sb.version;
+        v.allow_inline().unwrap();
+        assert!(v.sb.version > version);
+        let (hits, misses) = v.inode_counts();
+        assert_eq!(read_whole(&mut v, "a"), b"one");
+        assert_eq!(v.inode_counts(), (hits, misses + 1), "an inode parsed with the old layout handed out");
+        assert_eq!(read_whole(&mut v, "a"), b"one");
+        assert_eq!(v.inode_counts(), (hits + 1, misses + 1));
+    }
+
+    #[test]
+    fn the_inodes_kept_are_bounded() {
+        let mut v = served();
+        v.put("a", b"one").unwrap();
+        let a = v.lookup("a").unwrap();
+        let inode = v.inode_kept((a.inode, a.check)).unwrap();
+        let bytes = inode_kept_bytes(&inode);
+        assert!(bytes < 400, "a small file's inode costs {bytes} bytes kept");
+        let mut names = v.names.lock();
+        for n in 1..(INODES_KEPT_BYTES / bytes * 2) as u64 {
+            names.put_inode((1_000_000 + n, 1), 1, &inode);
+            assert!(names.inode_bytes <= INODES_KEPT_BYTES, "{} bytes kept", names.inode_bytes);
+            assert_eq!(names.inode_bytes, names.inodes.len() * bytes);
+        }
+        // A long list, and an inline file's bytes past the most, are not
+        // kept at all.
+        names.forget_inodes();
+        let inline = Arc::new(Inode { inline: Some(vec![1; INODE_KEPT_MOST]), ..(*inode).clone() });
+        names.put_inode((6, 6), 1, &inline);
+        assert!(!names.inodes.contains_key(&(6, 6)), "an inline file's bytes kept");
+        let big = Arc::new(Inode { blocks: vec![7; INODE_KEPT_MOST / 8], ..(*inode).clone() });
+        names.put_inode((5, 5), 1, &big);
+        assert!(!names.inodes.contains_key(&(5, 5)), "a long list kept");
+        assert_eq!((names.inodes.len(), names.inode_bytes), (0, 0));
+        // Kept twice under one pointer: counted once.
+        names.put_inode((5, 5), 1, &inode);
+        names.put_inode((5, 5), 1, &inode);
+        assert_eq!(names.inode_bytes, bytes);
+    }
+
+    #[test]
+    fn an_open_s_first_bytes_keep_the_access_time_as_a_read_does() {
+        let mut v = served();
+        v.set_clock(clock_at_1000);
+        v.put("a", b"one").unwrap();
+        v.keep_access_times(true);
+        v.set_clock(clock_at_5000);
+        let before = v.metadata("a").unwrap().accessed;
+        let mut out = [0u8; 4096];
+        let (_, first) = v.metadata_and_first("a", &mut out).unwrap();
+        assert_eq!((first, &out[..3]), (Some(3), &b"one"[..]));
+        let after = v.metadata("a").unwrap().accessed;
+        assert!(after > before, "the read's time not kept: {before} -> {after}");
+        // The time's change wrote a new inode: read through it, not the old.
+        let (_, first) = v.metadata_and_first("a", &mut out).unwrap();
+        assert_eq!((first, &out[..3]), (Some(3), &b"one"[..]));
+        v.keep_access_times(false);
+        let kept = v.metadata("a").unwrap().accessed;
+        let (_, first) = v.metadata_and_first("a", &mut out).unwrap();
+        assert_eq!((first, &out[..3]), (Some(3), &b"one"[..]));
+        assert_eq!(v.metadata("a").unwrap().accessed, kept, "a time kept with the times off");
+    }
+
+    /// Random changes and reads against a plain map of each file's bytes:
+    /// every read, of an inode kept or read, the map's - through `read_at`,
+    /// an OPEN's first bytes, and a snapshot's read of the tree it named.
+    #[test]
+    fn random_changes_never_read_through_a_stale_inode() {
+        let mut v = served();
+        v.allow_inline().unwrap();
+        let mut model: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut seed: u64 = 0x1c0_de5e;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut snap: Option<BTreeMap<String, Vec<u8>>> = None;
+        let mut held = false;
+        let mut out = vec![0u8; 4096];
+        for step in 0..1500 {
+            let path = format!("f{}", next(12));
+            match next(12) {
+                0..=2 => {
+                    // Inline, one block, or several.
+                    let size = [next(200), next(4096) + 1, next(12000) + 1][next(3) as usize] as usize;
+                    let bytes: Vec<u8> = (0..size).map(|i| (i as u64 + step) as u8).collect();
+                    v.put(&path, &bytes).unwrap();
+                    model.insert(path, bytes);
+                }
+                3 if model.contains_key(&path) => {
+                    let bytes = model.get_mut(&path).unwrap();
+                    let at = next(bytes.len() as u64 + 1) as usize;
+                    let data = vec![step as u8 ^ 0x55; next(5000) as usize + 1];
+                    v.write_at(&path, at as u64, &data).unwrap();
+                    if bytes.len() < at + data.len() {
+                        bytes.resize(at + data.len(), 0);
+                    }
+                    bytes[at..at + data.len()].copy_from_slice(&data);
+                }
+                4 if model.contains_key(&path) => {
+                    let bytes = model.get_mut(&path).unwrap();
+                    let length = next(bytes.len() as u64 + 100) as usize;
+                    v.truncate(&path, length as u64).unwrap();
+                    bytes.resize(length, 0);
+                }
+                5 => {
+                    let removed = v.delete(&path);
+                    assert_eq!(removed.is_ok(), model.remove(&path).is_some(), "step {step}: delete {path}");
+                }
+                6 if model.contains_key(&path) => v.set_mode(&path, next(0o777) as u16).unwrap(),
+                7 if !held && snap.is_none() => {
+                    v.snapshot("s").unwrap();
+                    snap = Some(model.clone());
+                }
+                8 if !held && snap.is_some() && next(4) == 0 => {
+                    v.delete_snapshot("s").unwrap();
+                    snap = None;
+                }
+                9 if !held => {
+                    v.hold();
+                    held = true;
+                }
+                10 if held => {
+                    v.commit_held().unwrap();
+                    held = false;
+                }
+                11 if !held && next(10) == 0 => v = remount(v),
+                _ => {}
+            }
+            kept_inodes_sound(&v, &format!("step {step}"));
+            for _ in 0..3 {
+                let look = format!("f{}", next(12));
+                match model.get(&look) {
+                    Some(bytes) => {
+                        assert_eq!(&read_whole(&mut v, &look), bytes, "step {step}: {look}'s bytes");
+                        let (meta, first) = v.metadata_and_first(&look, &mut out).unwrap();
+                        assert_eq!(meta.size as usize, bytes.len(), "step {step}: {look}'s size");
+                        if (1..=out.len()).contains(&bytes.len()) {
+                            assert_eq!(first, Some(bytes.len()), "step {step}: {look}'s first bytes");
+                            assert_eq!(&out[..bytes.len()], &bytes[..], "step {step}: {look}'s first bytes");
+                        }
+                    }
+                    None => assert!(matches!(v.lookup(&look), Err(Error::NotFound)), "step {step}: {look}"),
+                }
+                if let Some(taken) = &snap {
+                    match (v.snapshot_lookup("s", &look), taken.get(&look)) {
+                        (Ok(file), Some(bytes)) => {
+                            let mut data = vec![0u8; file.size as usize];
+                            let got = v.snapshot_read_at(&file, 0, &mut data).unwrap();
+                            assert_eq!(&data[..got], &bytes[..], "step {step}: {look} in the snapshot");
+                        }
+                        (Err(Error::NotFound), None) => {}
+                        (got, want) => panic!("step {step}: {look} in the snapshot: {got:?}, the model has {}", want.is_some()),
+                    }
+                }
+            }
+        }
+        // (Fewer hits than misses: a third of the files are inline ones
+        // past INODE_KEPT_MOST, never kept, and a change every other step.)
+        let (hits, misses) = v.inode_counts();
+        assert!(hits * 2 > misses, "the inodes were hardly kept: {hits} hits, {misses} misses");
     }
 
     // ---- J115: sums made once ---------------------------------------------
