@@ -36,6 +36,7 @@ pub const OP_TOUCH: u8 = 26;
 pub const OP_CHOSEN: u8 = 27;
 pub const OP_SCALE: u8 = 32;
 pub const OP_ACCENT: u8 = 36;
+pub const OP_SHAPE: u8 = 37;
 pub const OP_TRANSPARENCY: u8 = 38;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
@@ -917,7 +918,39 @@ impl Accent {
     }
 }
 
-/// Transparency (look-1): 1 on, 0 off - the panel and the start menu frosted glass, windows' own opacity shown; off, all solid. High contrast turns it off whatever it says. Kept by settingsd as desktop.transparency. (37 is look-1's Shape; provisional.)
+/// The corners and the shadows (look-1's theme packs): the radius 0 to 8, the shadows' strength 0 to 3 (2 as before). Kept by settingsd as desktop.shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    pub corners: u8,
+    pub shadow: u8,
+}
+
+impl Shape {
+    pub const OP: u8 = 37;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.corners)?;
+        put_u8(out, &mut at, self.shadow)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let corners = get_u8(message, &mut at)?;
+        let shadow = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Shape { corners, shadow })
+    }
+}
+
+/// Transparency (look-1): 1 on, 0 off - the panel and the start menu frosted glass, windows' own opacity shown; off, all solid. High contrast turns it off whatever it says. Kept by settingsd as desktop.transparency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Transparency {
     pub on: u8,
@@ -1008,6 +1041,7 @@ pub enum Request<'a> {
     Chosen(Chosen<'a>),
     Scale(Scale),
     Accent(Accent),
+    Shape(Shape),
     Transparency(Transparency),
 }
 
@@ -1044,6 +1078,7 @@ impl<'a> Request<'a> {
             Chosen::OP => Chosen::decode(message).map(Request::Chosen),
             Scale::OP => Scale::decode(message).map(Request::Scale),
             Accent::OP => Accent::decode(message).map(Request::Accent),
+            Shape::OP => Shape::decode(message).map(Request::Shape),
             Transparency::OP => Transparency::decode(message).map(Request::Transparency),
             _ => None,
         }
@@ -1197,6 +1232,11 @@ mod written_tests {
         assert_eq!(Accent::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Accent(sent)));
         assert_eq!(Accent::decode(&out[..n + 1]), None);
+        let sent = Shape { corners: 7, shadow: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Shape::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Shape(sent)));
+        assert_eq!(Shape::decode(&out[..n + 1]), None);
         let sent = Transparency { on: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Transparency::decode(&out[..n]), Some(sent));

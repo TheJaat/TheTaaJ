@@ -64,6 +64,7 @@ pub mod glyphs;
 pub mod launcher;
 pub mod limits;
 pub mod look;
+pub mod pack;
 pub mod popup;
 pub mod idle;
 pub mod ime_credit;

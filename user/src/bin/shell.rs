@@ -2110,6 +2110,19 @@ impl Shell {
                     (_, None) => self.write(b"no display\n"),
                     _ => self.write(b"usage: display accent amber|blue|teal|green|purple|pink|red|graphite|#rrggbb\n"),
                 },
+                // The corners and the shadows (look-1's packs): the
+                // radius 0 to 8, the strength 0 to 3; kept by the display.
+                _ if rest == "shape" || rest.starts_with("shape ") => {
+                    let numbers: Vec<Option<u8>> = rest["shape".len()..].split_whitespace().map(|word| word.parse::<u8>().ok()).collect();
+                    match (numbers.as_slice(), self.screen) {
+                        (&[Some(corners), Some(shadow)], Some(screen)) if corners <= 8 && shadow <= 3 => {
+                            let _ = taaj::send(screen, &[abi::display::SHAPE, corners, shadow], &[]);
+                            say!(self, "display: corners {corners}, shadow {shadow}\n");
+                        }
+                        (_, None) => self.write(b"no display\n"),
+                        _ => self.write(b"usage: display shape CORNERS SHADOW (0 to 8, 0 to 3)\n"),
+                    }
+                }
                 // Transparency (look-1): the panel and the start menu
                 // frosted glass, windows' opacity shown - or all solid;
                 // kept by the display.
@@ -2285,7 +2298,7 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display bench frames, display bench textures off|on, display keys COUNT, display layout NAME, display theme light|dark, display accent NAME|#rrggbb, display transparency on|off, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display bench frames, display bench textures off|on, display keys COUNT, display layout NAME, display theme light|dark, display accent NAME|#rrggbb, display transparency on|off, display shape CORNERS SHADOW, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),

@@ -128,6 +128,13 @@ pub const SHADOW_UNFOCUSED: u32 = 64;
 pub fn shadow_darkest(focused: bool) -> u8 {
     (if focused { SHADOW_DARKEST } else { SHADOW_UNFOCUSED }) as u8
 }
+/// How dark a shadow is at `strength` (look-1's packs, `pack::SHADOW_MAX`):
+/// 0 none, 1 half, 2 `shadow_darkest`'s (the default), 3 half as dark
+/// again - focused or not, the unfocused always two thirds.
+pub fn shadow_of(focused: bool, strength: u8) -> u8 {
+    (u32::from(shadow_darkest(focused)) * u32::from(strength.min(3)) / 2) as u8
+}
+
 /// How far the shadow's core sits right of and below the frame; it then
 /// fades over the rest of `desktop::SHADOW` - light from above left, as
 /// the title bar's highlight and the buttons' edges already assume.
@@ -383,6 +390,9 @@ mod tests {
         // overlap (darker together, as the CPU mixes twice).
         // Focused and not (look-1), mixed.
         let (f, u) = (shadow_darkest(true), shadow_darkest(false));
+        // Each strength: none, half, as ever, half as dark again.
+        assert_eq!([0, 1, 2, 3, 9].map(|s| shadow_of(true, s)), [0, 48, 96, 144, 144]);
+        assert_eq!([0, 1, 2, 3].map(|s| shadow_of(false, s)), [0, 32, 64, 96]);
         let shadows = [(Rect::new(-50, -40, 300, 200), u), (Rect::new(500, 300, 100, 100), f), (Rect::new(600, 440, 30, 30), u), (Rect::new(100, 100, 60, 60), u), (Rect::new(105, 104, 60, 60), f)];
         let over = Over { grip: Some((grip, colour)), shadows: &shadows };
         for piece in [Rect::new(0, 0, 640, 480), Rect::new(240, 150, 30, 30), Rect::new(630, 470, 10, 10), Rect::new(0, 0, 1, 1), Rect::new(0, 240, 640, 1)] {

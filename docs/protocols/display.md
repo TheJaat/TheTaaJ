@@ -287,9 +287,19 @@ The accent colour (look-1): red, green and blue - the focused window's title bar
 | 2 | green | u8 |
 | 3 | blue | u8 |
 
+## Shape (request 37)
+
+The corners and the shadows (look-1's theme packs): the radius 0 to 8, the shadows' strength 0 to 3 (2 as before). Kept by settingsd as desktop.shape.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 37 |
+| 1 | corners | u8 |
+| 2 | shadow | u8 |
+
 ## Transparency (request 38)
 
-Transparency (look-1): 1 on, 0 off - the panel and the start menu frosted glass, windows' own opacity shown; off, all solid. High contrast turns it off whatever it says. Kept by settingsd as desktop.transparency. (37 is look-1's Shape; provisional.)
+Transparency (look-1): 1 on, 0 off - the panel and the start menu frosted glass, windows' own opacity shown; off, all solid. High contrast turns it off whatever it says. Kept by settingsd as desktop.transparency.
 
 | Byte | Field | Type |
 |---|---|---|

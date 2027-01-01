@@ -80,7 +80,7 @@ A custom colour may be any of 2^24. `ink` always finds a text colour that is AA 
 - **Square** when maximised or snapped (`Window::maximised` is Some) and in high contrast.
 - **Hit-testing** stays on the rectangle: a click in a rounded-off corner pixel still goes to the window, as today.
 
-**Corner radius and shadow strength settings** (for theme packs, item 5): `abi::display::SHAPE` = **37**: two bytes, the radius (0 to `RADIUS_MAX`, 8) and the shadow's strength (0 none, 1 light, 2 normal, 3 strong: the focused window's darkest 48, 96, 144; others two thirds of that). Kept as `desktop.corners` and `desktop.shadow`. Radius 0 is square.
+**Corner radius and shadow strength settings** (for theme packs, item 5): `abi::display::SHAPE` = **37**: two bytes, the radius (0 to `RADIUS_MAX`, 8) and the shadow's strength (0 none, 1 light, 2 normal, 3 strong: the focused window's darkest 48, 96, 144; others two thirds of that). Kept as one setting, `desktop.shape` ("C S", look-1 step 5). Radius 0 is square.
 
 ## 3. More animations
 

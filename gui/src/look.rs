@@ -1145,15 +1145,47 @@ fn inner_cover(radius: u32, i: u32, j: u32) -> u8 {
     corner_cover(radius - 1, i - 1, j - 1)
 }
 
-/// How round a window's top corners are drawn: square when it fills a
-/// part of the screen (`fills`: maximised or snapped,
-/// `Desktop::fills`) and in high contrast, where nothing is mixed.
-pub fn frame_radius(fills: bool, contrast: bool) -> u32 {
+/// How round a window's top corners are drawn: `radius` (the user's,
+/// FRAME_RADIUS unless a pack or `display shape` said otherwise; at most
+/// RADIUS_MAX) - square when it fills a part of the screen (`fills`:
+/// maximised or snapped, `Desktop::fills`) and in high contrast, where
+/// nothing is mixed.
+pub fn frame_radius(fills: bool, contrast: bool, radius: u32) -> u32 {
     if contrast || fills {
         0
     } else {
-        FRAME_RADIUS
+        radius.min(RADIUS_MAX)
     }
+}
+
+/// The corners and the shadows as settingsd keeps them (look-1's packs):
+/// `CORNERS,SHADOW`, as `8,2` - the radius (0 to RADIUS_MAX) and the
+/// strength (0 to 3, `compose::shadow_of`).
+pub const SHAPE_SETTING: &str = "desktop.shape";
+/// Today's: corners of FRAME_RADIUS, shadows as they were.
+pub const SHAPE_DEFAULT: (u8, u8) = (FRAME_RADIUS as u8, 2);
+
+/// The kept value read untrusted: two numbers in range and a comma,
+/// nothing else (spaces round it allowed).
+pub fn read_shape(value: &str) -> Option<(u8, u8)> {
+    let (corners, shadow) = value.trim().split_once(',')?;
+    let number = |text: &str, most: u32| -> Option<u8> {
+        let text = text.trim();
+        (!text.is_empty() && text.len() <= 2 && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.parse::<u32>().ok()).flatten().filter(|&n| n <= most).map(|n| n as u8)
+    };
+    Some((number(corners, RADIUS_MAX)?, number(shadow, 3)?))
+}
+
+/// The value kept for `shape`.
+pub fn shape_value((corners, shadow): (u8, u8)) -> alloc::string::String {
+    alloc::format!("{corners},{shadow}")
+}
+
+/// A watched change's text, `name=value`: the shape read (None inside
+/// for a value refused), if it is this setting's.
+pub fn changed_shape(text: &str) -> Option<Option<(u8, u8)>> {
+    let (name, value) = text.split_once('=')?;
+    (name == SHAPE_SETTING).then(|| read_shape(value))
 }
 
 /// Draws a window's frame - its edge, the title bar (a gentle gradient,
@@ -2036,9 +2068,20 @@ mod tests {
         assert!((frame.x..frame.x + frame.width as i32).all(|x| at(&square, x, frame.y + 1) != behind));
         // Which windows get which: square when filling a part of the
         // screen or in high contrast.
-        assert_eq!(frame_radius(false, false), FRAME_RADIUS);
-        assert_eq!(frame_radius(false, true), 0);
-        assert_eq!(frame_radius(true, false), 0);
+        assert_eq!(frame_radius(false, false, FRAME_RADIUS), FRAME_RADIUS);
+        assert_eq!(frame_radius(false, false, 3), 3);
+        assert_eq!(frame_radius(false, false, 50), RADIUS_MAX, "never past the masks");
+        assert_eq!(frame_radius(false, true, FRAME_RADIUS), 0);
+        assert_eq!(frame_radius(true, false, FRAME_RADIUS), 0);
+        // The kept shape, read untrusted.
+        assert_eq!((read_shape("8,2"), read_shape(" 0 , 3 ")), (Some((8, 2)), Some((0, 3))));
+        for bad in ["", "8", "9,2", "8,4", "8,2,1", "-1,2", "a,b", "08,2x", "100,1"] {
+            assert_eq!(read_shape(bad), None, "{bad:?}");
+        }
+        assert_eq!(read_shape(&shape_value(SHAPE_DEFAULT)), Some(SHAPE_DEFAULT));
+        assert_eq!(changed_shape("desktop.shape=4,1"), Some(Some((4, 1))));
+        assert_eq!(changed_shape("desktop.shape=4"), Some(None));
+        assert_eq!(changed_shape("desktop.shapes=4,1"), None);
     }
 
     #[test]

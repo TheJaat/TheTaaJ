@@ -35,6 +35,7 @@
 #define DISPLAY_OP_CHOSEN 27
 #define DISPLAY_OP_SCALE 32
 #define DISPLAY_OP_ACCENT 36
+#define DISPLAY_OP_SHAPE 37
 #define DISPLAY_OP_TRANSPARENCY 38
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
@@ -380,7 +381,20 @@ static inline size_t display_accent_encode(unsigned char *out, size_t room, uint
     return at;
 }
 
-/* Transparency (look-1): 1 on, 0 off - the panel and the start menu frosted glass, windows' own opacity shown; off, all solid. High contrast turns it off whatever it says. Kept by settingsd as desktop.transparency. (37 is look-1's Shape; provisional.) Handles: none. Its length, or 0 if it does not fit. */
+/* The corners and the shadows (look-1's theme packs): the radius 0 to 8, the shadows' strength 0 to 3 (2 as before). Kept by settingsd as desktop.shape. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_shape_encode(unsigned char *out, size_t room, uint8_t corners, uint8_t shadow)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 37))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, corners))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, shadow))
+        return 0;
+    return at;
+}
+
+/* Transparency (look-1): 1 on, 0 off - the panel and the start menu frosted glass, windows' own opacity shown; off, all solid. High contrast turns it off whatever it says. Kept by settingsd as desktop.transparency. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t display_transparency_encode(unsigned char *out, size_t room, uint8_t on)
 {
     size_t at = 0;

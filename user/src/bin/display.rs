@@ -1922,6 +1922,11 @@ struct Server {
     glass: (u8, u8),
     /// Transparency in settingsd (`desktop.transparency`), as the accent.
     transparency_setting: Option<taaj::settings::Watched>,
+    /// The corners' radius and the shadows' strength (look-1's packs,
+    /// `look::SHAPE_SETTING`): FRAME_RADIUS and 2 until told.
+    shape: (u8, u8),
+    /// The shape in settingsd, as the accent.
+    shape_setting: Option<taaj::settings::Watched>,
     /// The frame a window had before the window manager's last
     /// `Decision::Place` (look-1): the start of a morph, if a resize
     /// follows that makes it fill a part of the screen or leave one.
@@ -4334,6 +4339,11 @@ impl Server {
                 println!("[display] transparency: settingsd asked again ({} watched, read back)", gui::blur::SETTING);
             }
         }
+        if let Some(watched) = self.shape_setting.as_mut() {
+            if watched.retry(now) {
+                println!("[display] the shape: settingsd asked again ({} watched, read back)", look::SHAPE_SETTING);
+            }
+        }
         if let Some(watched) = self.limit_setting.as_mut() {
             watched.retry(now);
         }
@@ -4642,6 +4652,61 @@ impl Server {
         match read {
             Some((Ok(on), _)) => self.set_transparency(on, false),
             Some((Err(why), text)) => println!("[display] transparency: {text:?} refused ({why:?}): kept as it is"),
+            None => {}
+        }
+    }
+
+    /// The corners' radius and the shadows' strength (look-1's packs):
+    /// every window drawn again. Kept when the user asked (`keep`).
+    fn set_shape(&mut self, shape: (u8, u8), keep: bool) {
+        if keep {
+            if let Some(watched) = self.shape_setting.as_mut() {
+                watched.forget_read();
+                if !watched.set(&format!("{}={}", look::SHAPE_SETTING, look::shape_value(shape))) {
+                    println!("[display] the shape: settingsd did not take it - not kept");
+                }
+            }
+        }
+        if self.shape == shape {
+            return;
+        }
+        self.shape = shape;
+        println!("[display] the shape: corners {} shadow {}", shape.0, shape.1);
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
+    /// Asks settingsd for the shape as kept - as `ask_accent`.
+    fn ask_shape(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] the shape: no settings to keep it in");
+            return;
+        };
+        let name = look::SHAPE_SETTING;
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            println!("[display] the shape: asked settingsd ({name})");
+        }
+        self.shape_setting = Some(watched);
+    }
+
+    /// Something from settingsd for the shape: kept or changed (a pack
+    /// loaded writes it), or refused - left as it is, and said.
+    fn shape_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.shape_setting.as_mut() else { return };
+        let read = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some((look::read_shape(&text), text)),
+            taaj::settings::Event::Changed(text) => look::changed_shape(&text).map(|read| (read, text)),
+            taaj::settings::Event::Gone => {
+                println!("[display] the shape: settingsd went - looking again");
+                None
+            }
+            taaj::settings::Event::Value(None) | taaj::settings::Event::Nothing => None,
+        };
+        match read {
+            Some((Some(shape), _)) => self.set_shape(shape, false),
+            Some((None, text)) => println!("[display] the shape: {text:?} refused: kept as it is"),
             None => {}
         }
     }
@@ -6750,7 +6815,8 @@ impl Server {
         let theme = &self.theme;
         let colour = |x: i32, y: i32| gui::toolkit::grip_colour(theme, gui::desktop::GRIP as i32, x, y);
         let focus = self.desktop.focus();
-        let shadows: Vec<(Rect, u8)> = if self.contrast { Vec::new() } else { higher().map(|w| (w.frame(), gui::compose::shadow_darkest(focus == Some(w.id)))).collect() };
+        let strength = self.shape.1;
+        let shadows: Vec<(Rect, u8)> = if self.contrast { Vec::new() } else { higher().map(|w| (w.frame(), gui::compose::shadow_of(focus == Some(w.id), strength))).filter(|&(_, darkest)| darkest > 0).collect() };
         let over = gui::compose::Over { grip: window.grip().map(|grip| (grip, &colour as &dyn Fn(i32, i32) -> Option<u32>)), shadows: &shadows };
         Some(
             pieces
@@ -8746,7 +8812,7 @@ impl Server {
             // amber on navy (`plain`): `draw_notice_box` fills with the
             // title's ink, which an accent may make white - a white box.
             let (solid, frost_menu) = (self.solid(), self.menu_frosted());
-            let Server { back, backdrop, accented: theme, theme: plain, shadow_tiles, desktop, clients, notices, glyphs, format, clock_minute, contrast, glass, blur_pool, search, animations, fade_kept, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
+            let Server { back, backdrop, accented: theme, theme: plain, shadow_tiles, desktop, clients, notices, glyphs, format, clock_minute, contrast, glass, blur_pool, shape, search, animations, fade_kept, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -8827,7 +8893,7 @@ impl Server {
                         // Not over the GPU's pieces of the windows below
                         // (k229-blend-2): the GPU lays it there, as a shade.
                         // The focused window's darker (look-1).
-                        let darkest = gui::compose::shadow_darkest(focus == Some(window.id));
+                        let darkest = gui::compose::shadow_of(focus == Some(window.id), shape.1);
                         if !*contrast {
                             match plan.shadow_of(window.id) {
                                 Some(keep) => {
@@ -8839,7 +8905,7 @@ impl Server {
                                 None => shadow_tiles.draw(&mut region, format, window.frame(), darkest, -area.x, -area.y),
                             }
                         }
-                        look::draw_frame(&mut region, window, focus == Some(window.id), look::frame_radius(desktop.fills(window.frame()), *contrast), theme, chrome, format, -area.x, -area.y);
+                        look::draw_frame(&mut region, window, focus == Some(window.id), look::frame_radius(desktop.fills(window.frame()), *contrast, u32::from(shape.0)), theme, chrome, format, -area.x, -area.y);
                         // Translucent (K231): mixed over what is drawn
                         // below it by now - solid in high contrast, where
                         // nothing may be faint.
@@ -8881,7 +8947,7 @@ impl Server {
                         }
                         // As dark as the focused window's: it is over it.
                         if !*contrast {
-                            shadow_tiles.draw(&mut region, format, popup.rect, gui::compose::shadow_darkest(true), -area.x, -area.y);
+                            shadow_tiles.draw(&mut region, format, popup.rect, gui::compose::shadow_of(true, shape.1), -area.x, -area.y);
                         }
                         if let Some(image) = content_of(popup.id) {
                             region.copy(&image, image.bounds(), popup.rect.x - area.x, popup.rect.y - area.y);
@@ -9961,6 +10027,8 @@ fn main() -> i64 {
         transparency: true,
         glass: (255, 255),
         transparency_setting: None,
+        shape: look::SHAPE_DEFAULT,
+        shape_setting: None,
         shadow_tiles: gui::shadow::Tiles::new(),
         placed_from: None,
         fade_kept: Default::default(),
@@ -10117,6 +10185,7 @@ fn main() -> i64 {
     server.ask_theme(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_accent(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_transparency(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_shape(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     // The glass's opacities for the theme as it starts (look-1).
     server.band_colours();
     server.ask_chrome(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
@@ -10194,6 +10263,7 @@ fn main() -> i64 {
         ThemeSetting,
         AccentSetting,
         TransparencySetting,
+        ShapeSetting,
         AccessSetting,
         SubpixelSetting,
         ChromeSetting,
@@ -10276,6 +10346,11 @@ fn main() -> i64 {
         if let Some(watched) = &server.transparency_setting {
             for channel in watched.waits() {
                 wait_on(channel, From::TransparencySetting);
+            }
+        }
+        if let Some(watched) = &server.shape_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::ShapeSetting);
             }
         }
         if let Some(watched) = &server.access_setting {
@@ -10368,6 +10443,7 @@ fn main() -> i64 {
         let due = server.theme_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.accent_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.transparency_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.shape_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.access_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.subpixel_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.chrome_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
@@ -10536,6 +10612,7 @@ fn main() -> i64 {
                 From::ThemeSetting => server.theme_setting_event(waited[ready]),
                 From::AccentSetting => server.accent_setting_event(waited[ready]),
                 From::TransparencySetting => server.transparency_setting_event(waited[ready]),
+                From::ShapeSetting => server.shape_setting_event(waited[ready]),
                 // Sticky, slow, bounce and mouse keys, as kept or as
                 // changed (K127, k127-settings-1).
                 From::AccessSetting => server.access_setting_event(waited[ready]),
@@ -11282,6 +11359,7 @@ impl Server {
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1, true),
             [abi::display::ACCENT, red, green, blue] => self.set_accent(gui::accent::from_bytes([red, green, blue]), true),
             [abi::display::TRANSPARENCY, on] if on <= 1 => self.set_transparency(on == 1, true),
+            [abi::display::SHAPE, corners, shadow] if u32::from(corners) <= look::RADIUS_MAX && shadow <= gui::pack::SHADOW_MAX => self.set_shape((corners, shadow), true),
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
             [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), None, mouse),
             // A monitor's scale (desktop-k232-1): `display scale N OUTPUT`.
