@@ -188,19 +188,19 @@ msgid "Menu."
 msgstr "Menü."
 
 msgid "More layouts"
-msgstr "Weitere Belegungen"
+msgstr "Mehr Layouts"
 
 msgid "Mouse keys"
 msgstr "Maustasten"
 
 msgid "Mouse speed"
-msgstr "Mausgeschwindigkeit"
+msgstr "Maustempo"
 
 msgid "Music player"
 msgstr "Musikspieler"
 
 msgid "No volume to set: {why}"
-msgstr "Keine Lautstärke einstellbar: {why}"
+msgstr "Keine Lautstärke: {why}"
 
 msgid "No windows are open."
 msgstr "Keine Fenster sind offen."
@@ -236,7 +236,7 @@ msgid "Pitch"
 msgstr "Tonhöhe"
 
 msgid "Pointer speed"
-msgstr "Zeigergeschwindigkeit"
+msgstr "Zeigertempo"
 
 msgid "Power"
 msgstr "Ein/Aus"
@@ -296,7 +296,7 @@ msgid "Sticky keys"
 msgstr "Einrastende Tasten"
 
 msgid "Sticky, slow, mouse keys"
-msgstr "Einrastende, langsame Tasten, Maustasten"
+msgstr "Tastenhilfen"
 
 msgid "System"
 msgstr "System"
@@ -347,7 +347,7 @@ msgid "Voice"
 msgstr "Stimme"
 
 msgid "Volume and mute"
-msgstr "Lautstärke und Stumm"
+msgstr "Lautstärke"
 
 msgid "Volume: {level}%"
 msgstr "Lautstärke: {level} %"
@@ -471,6 +471,9 @@ msgstr "{ms} ms"
 
 msgid "{name}  ({size} bytes)"
 msgstr "{name}  ({size} Bytes)"
+
+msgid "{name}, icon {index} of {count}"
+msgstr "{name}, Symbol {index} von {count}"
 
 msgid "{name}, opening"
 msgstr "{name}, wird geöffnet"

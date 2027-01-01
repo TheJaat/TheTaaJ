@@ -2863,7 +2863,8 @@ impl Server {
             };
             let before = self.desk.chosen();
             let rows = look::desk_rows(self.desktop.desk_area());
-            let labels: Vec<String> = self.desk_items.iter().map(|&n| self.menu.get(n).map(|e| e.name.clone()).unwrap_or_default()).collect();
+            // The names as shown (K307): a letter finds the icon it starts.
+            let labels: Vec<String> = self.desk_items.iter().map(|&n| self.menu.get(n).map(|e| String::from(e.shown())).unwrap_or_default()).collect();
             // The icons that fit on the desk, not those cut off.
             let shown = self.desk_shown();
             match key.map(|key| self.desk.key(key, shown, rows, &labels)) {
@@ -4725,7 +4726,9 @@ impl Server {
         }
         let Some(name) = self.desk_items.get(n).and_then(|&entry| self.menu.get(entry)).map(|entry| entry.name.clone()) else { return };
         println!("[display] desktop icon: {name} chosen ({} of {})", n + 1, self.desk_shown());
-        self.say(&format!("{name}, icon {} of {}", n + 1, self.desk_shown()));
+        // Said as shown (K307), logged in English.
+        let shown = gui::intl::dtr_quiet(gui::intl::SYSTEM, &name);
+        self.say(&gui::intl::trf!("{name}, icon {index} of {count}", name = shown, index = n + 1, count = self.desk_shown()));
     }
 
     /// Desktop icon `n` opened (a double press, Enter): its program
@@ -8163,7 +8166,7 @@ impl Server {
                     for (n, (cell, &entry)) in cells.iter().zip(desk_items.iter()).enumerate() {
                         let Some(entry) = menu.get(entry).filter(|_| !cell.clip(&area).is_empty()) else { continue };
                         let icon = icons.get(entry_icon(entry), look::DESK_ICON);
-                        look::draw_desk_icon(&mut region, format, *cell, &entry.name, icon, desk.chosen() == Some(n), theme, chrome, -area.x, -area.y);
+                        look::draw_desk_icon(&mut region, format, *cell, entry.shown(), icon, desk.chosen() == Some(n), theme, chrome, -area.x, -area.y);
                     }
                     for window in desktop.stack() {
                         // Put away (K40): not drawn.

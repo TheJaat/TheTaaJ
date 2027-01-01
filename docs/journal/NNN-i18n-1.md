@@ -35,6 +35,8 @@ The design, its independent review (with a security round) and the code review a
 - **The installer's window**: it is on `installer-gui-1`, unmerged, and not merged here; converting it is its follow-up.
 - The rest of the programs (the shell's messages, the terminal, the other applications), live switching in ordinary windows (the display switches; a program at its next start), a per-user language, right-to-left layout, number and date formats, speech in other languages, CJK and Indic text in buttons and the panel, translations other than German.
 - lang64-test checks German and the pseudo-locale by the log (the catalogues read whole, the menu's search, Settings' status line, no miss); a pixel check of translated text on the screen is not in it (its screendumps are kept for a look).
+- Window titles are the programs' names (`settings`, `terminal`), untranslated: tests read them in the log.
+- The display's other spoken sentences (the window list, notifications, drags, the keyboard layout) are English; speech in other languages is not done anyway. Settings' status line is one label: a long translation is cut at the window's edge, not wrapped.
 - `aarch64-lang-test`: not made; the code is the same for both CPUs.
 
 ## Bugs
@@ -52,7 +54,13 @@ The design, its independent review (with a security round) and the code review a
 3. **The display would have retried a language waiting for /system on every frame**, logging each time (finding 4). Fixed before any boot: its own retry time, said once.
 4. **Display log lines in the language** (finding 3): the power question's and the desk menu's lines logged the translated words. Fixed: the English (`title_english`, `DeskItem::name`).
 5. **tools/i18n.py crashed on some input** (finding 10): a lone backslash in a `.po` (IndexError), `\x41` or a line continuation in Rust (KeyError), and lost a fuzzy flag with no blank line before it. Fixed; `selftest` checks each.
-6. **Buttons and the panel drew only ASCII**: a translated button showed `?` for ä. Found by reading the drawing code before converting. Fixed by `Button::draw_text` and the pixel face's DejaVu (design section 10).
+6. **The desktop's icons stayed English** (found by lang64-test's first run, in its picture of the pseudo-locale: "Settings", "Pictures" under the icons while the menu said `[Séttíñgs ~~]`).
+   - Cause: `draw_desk_icon` was given the entry's own name; the log check could not see it (the icons log nothing when drawn), and no lookup missed, so no `not translated` line either.
+   - Fix: the icons drawn, found by a typed letter and spoken by `Entry::shown`; the log keeps the English.
+   - Proof: the second run's pictures (below).
+7. **German's "no volume" line was cut at the window's edge** (the same run: the pseudo-locale's `[Ñó vólúmé tó sét: there is no sound car` - the reason is English and long, and German's "Keine Lautstärke einstellbar:" 11 characters longer still). Fix: "Keine Lautstärke: {why}", as long as the English. The pseudo-locale's own line stays cut: it is 40% longer on purpose, and the status line is one label of the window's width; wrapping it is left (Not done).
+8. **German too long for Settings' buttons and labels** (the second run's picture of Settings in German: "Zeigergeschwind", "Weitere Belegun", "Einrastende, langsame Tas", "Lautstärke und" cut at their edges - the pixel font is 12 pixels a character). Fixed in de.po with shorter words of the same meaning: Zeigertempo, Mehr Layouts, Tastenhilfen, Lautstärke, Maustempo. The layout itself is not changed.
+9. **Buttons and the panel drew only ASCII**: a translated button showed `?` for ä. Found by reading the drawing code before converting. Fixed by `Button::draw_text` and the pixel face's DejaVu (design section 10).
 
 ## Tests
 

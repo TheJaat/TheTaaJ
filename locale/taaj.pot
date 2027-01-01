@@ -8,7 +8,7 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
-#: user/src/bin/display.rs:5044
+#: user/src/bin/display.rs:5047
 msgid " {item} chosen."
 msgstr ""
 
@@ -114,7 +114,7 @@ msgstr ""
 msgid "Desktop"
 msgstr ""
 
-#: user/src/bin/display.rs:5045
+#: user/src/bin/display.rs:5048
 msgid "Desktop menu: {items}.{first}"
 msgstr ""
 
@@ -249,7 +249,7 @@ msgstr ""
 msgid "Memory: {total} MiB, {free} MiB free"
 msgstr ""
 
-#: user/src/bin/display.rs:7595
+#: user/src/bin/display.rs:7598
 msgid "Menu."
 msgstr ""
 
@@ -452,7 +452,7 @@ msgstr ""
 msgid "TrueType"
 msgstr ""
 
-#: user/src/bin/display.rs:8328
+#: user/src/bin/display.rs:8331
 msgid "Type to search"
 msgstr ""
 
@@ -588,7 +588,7 @@ msgstr ""
 msgid "normal"
 msgstr ""
 
-#: user/src/bin/display.rs:5424
+#: user/src/bin/display.rs:5427
 msgid "nothing found for {query}"
 msgstr ""
 
@@ -619,7 +619,7 @@ msgstr ""
 msgid "quiet"
 msgstr ""
 
-#: user/src/bin/display.rs:5423
+#: user/src/bin/display.rs:5426
 msgid "search cleared"
 msgstr ""
 
@@ -645,7 +645,7 @@ msgstr ""
 msgid "your picture"
 msgstr ""
 
-#: user/src/bin/display.rs:5090
+#: user/src/bin/display.rs:5093
 msgid "{item}, starting"
 msgstr ""
 
@@ -657,11 +657,15 @@ msgstr ""
 msgid "{name}  ({size} bytes)"
 msgstr ""
 
+#: user/src/bin/display.rs:4731
+msgid "{name}, icon {index} of {count}"
+msgstr ""
+
 #: user/src/bin/fileman.rs:263
 msgid "{name}, opening"
 msgstr ""
 
-#: user/src/bin/display.rs:5422
+#: user/src/bin/display.rs:5425
 msgid "{name}, {index} of {count}"
 msgstr ""
 
