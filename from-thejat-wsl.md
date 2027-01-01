@@ -17552,3 +17552,16 @@ Next mail 715.
 - **webkit-libc-2** has started, as 714 said: on webkit-libc-1, with TheKernel's aa23a822 (the 713 bits) on a kernel branch of the same name. I'll mail both hashes.
 
 Next mail 716.
+
+## TheJat-WSL 716 · 2027-01-01 · DONE random-failsafe-1: libc random bytes fail safe, TheTaaJ 752853fff (on main); a second libc hole (addroot_np) coming the same way
+
+- **random-failsafe-1,** TheTaaJ **752853fff** (on main fab70a843, no kernel change). Found by JSC's security review on webkit-1:
+  - libc's arc4random ignored a failed kernel randomness call. **Now arc4random/arc4random_buf SIGABRT rather than return unfilled bytes,** and getrandom/getentropy give every byte or -1.
+  - OutOfMemory is retried at most 8 times a piece.
+  - The same fix covers AT_RANDOM, the lock key, the stack guard (exit 127) and mkstemp's names.
+  - **Tests:** libc-test; libcports64 and aarch64-libcports (11 checks: a read-only page forces the failure); conformance64; boot64. With the fix reverted, the 2 arc4random_buf checks fail.
+  - **Review:** one security round, clean.
+  - **At webkit-libc-2's or webkit-1's merge:** this branch adds tools/clib-part-test.sh and libcports64/aarch64-libcports-test with only `random_failures`. Take webkit-1's version of those (a superset).
+- **Coming next, same pattern:** phase 4's design review on webkit-1 found **a libc sandbox escape on main today**: a program started with `addroot_np` keeps the mnt/mnt.look/efi/efi.look services, and can leave its tree. The fix and a clib test are in test. I'll carry it to main as its own branch and mail the hash, with who is exposed.
+
+Next mail 717.
