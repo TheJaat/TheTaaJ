@@ -3163,6 +3163,10 @@ fn main() -> i64 {
     // the terminal and the display, which hold settings.change and read
     // untrusted input, cannot let administrators in over SSH.
     let Ok((settings_admin_in, settings_admin_out)) = keeper.pair("settings.admin.in") else { return 2 };
+    // And "software.admin"'s (appstore-1): the Software window's changes
+    // to /packages, served by softwared - an administrator's session's
+    // alone (session::ADMIN_ONLY).
+    let Ok((software_admin_in, software_admin_out)) = keeper.pair("software.admin.in") else { return 2 };
     let Ok((audit_in, audit_out)) = keeper.pair("audit.in") else { return 2 };
     let Ok((audit_look_in, audit_look_out)) = keeper.pair("audit.look.in") else { return 2 };
     let Ok((swap_in, swap_out)) = keeper.pair("swap.in") else { return 2 };
@@ -3448,7 +3452,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 187] = [
+    let named: [(&str, Handle); 189] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -3473,6 +3477,8 @@ fn main() -> i64 {
         ("settings.change.out", settings_change_out),
         ("settings.admin.in", settings_admin_in),
         ("settings.admin.out", settings_admin_out),
+        ("software.admin.in", software_admin_in),
+        ("software.admin.out", software_admin_out),
         ("audit.in", audit_in),
         ("audit.out", audit_out),
         ("audit.look.in", audit_look_in),

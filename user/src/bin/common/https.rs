@@ -5,10 +5,31 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use pkg::fetch::{self, HEAD_MAX};
 use taaj::net::{Lookup, Net};
 use tls::{Anchors, ClientConfig, Connection, Trust, CLIENT_RANDOM};
+
+/// A service's names (softwared's, among its file's grants), for the
+/// network: a program's own come flagged (`taaj::services`), a
+/// service's by position, so it says which (`set_names`). 0: none.
+static NAMES: AtomicU64 = AtomicU64::new(0);
+
+/// The names to ask for "net" on, for a service not given them flagged.
+#[allow(dead_code)]
+pub fn set_names(names: taaj::Handle) {
+    NAMES.store(names, Ordering::Relaxed);
+}
+
+/// The network service: from the program's own names, else from those
+/// `set_names` gave.
+fn network() -> Option<Net> {
+    Net::find().or_else(|| {
+        let names = NAMES.load(Ordering::Relaxed);
+        (names != 0).then(|| taaj::services::Services::new(names)).and_then(|services| services.lookup("net").ok()).map(Net::new)
+    })
+}
 
 /// How long one file may take to come: two minutes.
 const PATIENCE: u64 = 12000;
@@ -28,7 +49,7 @@ pub fn get(host: &str, port: u16, anchors: &[Vec<u8>], path: &str, body: &mut dy
     let config = ClientConfig { name: String::from(host), trust: Trust::Anchors(anchors), now, random };
     let mut tls = Connection::<crypto::Chosen>::client(config).ok_or_else(|| alloc::format!("{host} is not a name a certificate can have"))?;
 
-    let net = Net::find().ok_or_else(|| String::from("no network for this program"))?;
+    let net = network().ok_or_else(|| String::from("no network for this program"))?;
     let address = match net.resolve(host, None) {
         Ok(addresses) if !addresses.is_empty() => addresses[0],
         Ok(_) => return Err(alloc::format!("{host}: no address")),

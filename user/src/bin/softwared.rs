@@ -416,10 +416,19 @@ fn main() -> i64 {
         println!("[softwared] started without its request channel");
         return 1;
     };
-    let Some(files) = taaj::file_service() else {
+    // A service's names come by position, after its request channel
+    // (`grant names send`, the second grant): not flagged, as a
+    // program's are, so neither taaj::file_service nor Net::find sees
+    // them (the first boot's "started without the disk's files").
+    let Some(names) = taaj::startup_handle(1) else {
+        println!("[softwared] started without its names");
+        return 1;
+    };
+    let Some(files) = taaj::services::Services::new(names).lookup("files").ok().map(Files::new) else {
         println!("[softwared] started without the disk's files");
         return 1;
     };
+    https::set_names(names);
     // An update's record left by a change cut off (the service ended
     // before its switch) let go, its snapshot named (pkgops::tidy).
     {
