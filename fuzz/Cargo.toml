@@ -42,6 +42,8 @@ console = { path = "../console" }
 # A monitor's EDID and its CTA-861 (k217-cta-1) and DisplayID
 # (k217-displayid-1) extensions.
 edid = { path = "../edid" }
+# Translations (K307, i18n-1): a catalogue comes from a package - anyone's.
+intl = { path = "../intl" }
 abi = { path = "../kernel/abi" }
 # The power service's battery reading (battery-trip-1): the firmware's AML.
 aml = { path = "../aml" }

@@ -342,3 +342,13 @@ fn the_policy_file() {
         assert_eq!(active::policy(Some(text)), Policy::RequireHybrid, "{text:?}");
     }
 }
+
+#[test]
+fn catalogues_only_of_the_packages_own_domain() {
+    assert!(catalogue_allowed("notes", "share/locale/de/LC_MESSAGES/notes.mo"));
+    assert!(catalogue_allowed("locale", "share/locale/de/LC_MESSAGES/taaj.mo"));
+    assert!(!catalogue_allowed("notes", "share/locale/fr/LC_MESSAGES/taaj.mo"), "the system's words from another package");
+    assert!(!catalogue_allowed("notes", "share/locale/de/LC_MESSAGES/other.mo"));
+    assert!(catalogue_allowed("notes", "share/locale/de/LC_MESSAGES/README"), "not a catalogue");
+    assert!(catalogue_allowed("notes", "share/notes/taaj.mo") && catalogue_allowed("notes", "bin/notes"));
+}

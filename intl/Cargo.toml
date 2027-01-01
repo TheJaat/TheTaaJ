@@ -1,0 +1,8 @@
+[package]
+name = "intl"
+version = "0.1.0"
+edition = "2021"
+description = "Translations (K307): GNU .mo catalogues read strictly, plural forms, placeholders checked, the language list - with no machine in it"
+publish = false
+
+[dependencies]

@@ -62,6 +62,7 @@ exclude = [
     "image",
     "imedict",
     "input",
+    "intl",
     "keyring",
     "lineedit",
     "mail",

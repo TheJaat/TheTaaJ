@@ -122,6 +122,7 @@ dependencies = [
  "hid",
  "image",
  "input",
+ "intl",
  "kernel64",
  "midi",
  "mp3",
@@ -178,6 +179,10 @@ dependencies = [
  "imedict",
  "script",
 ]
+
+[[package]]
+name = "intl"
+version = "0.1.0"
 
 [[package]]
 name = "kernel64"

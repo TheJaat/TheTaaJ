@@ -65,6 +65,11 @@ seed() { # seed TARGET DIR
                 [ "$(stat -c %s "$f")" -lt 65536 ] && cp "$f" "$2/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$f")"
         done 2>/dev/null
         ;;
+    intl)
+        # The catalogues the build compiles (K307, i18n-1: German and the
+        # pseudo-locale), so the fuzzer starts from whole .mo files.
+        cp "$ROOT"/build/locale/*.mo "$2"/ 2>/dev/null
+        ;;
     png | jpeg)
         # The image crate's own test pictures (K122): every PNG colour
         # type and interlacing, JPEG baseline and progressive.

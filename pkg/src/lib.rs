@@ -389,7 +389,28 @@ pub(crate) fn table<'a>(reader: &mut Reader<'a>) -> Result<(Header, &'a str, Vec
     }
     let paths: Vec<(&str, Kind)> = table.iter().map(|&(kind, _, path, ..)| (path, kind)).collect();
     check_paths(&paths)?;
+    if !table.iter().all(|&(_, _, path, ..)| catalogue_allowed(&header.name, path)) {
+        return Err(Error::Entry);
+    }
     Ok((header, manifest, table))
+}
+
+/// Where translations' catalogues are (K307, i18n-1):
+/// share/locale/LANG/LC_MESSAGES/DOMAIN.mo.
+pub const LOCALE: &str = "share/locale";
+/// The package whose catalogues hold the system's own domain.
+pub const SYSTEM_LOCALE_PACKAGE: &str = "locale";
+
+/// Whether package `package` may carry `path`: a catalogue only of its
+/// own domain - its name - and the system's (`taaj`) only from the
+/// `locale` package. The one-owner rule alone would let any signed
+/// package add `share/locale/fr/LC_MESSAGES/taaj.mo` for a language the
+/// system does not ship, and so put its words on the display's buttons
+/// and the power question (the design review's finding 15).
+pub fn catalogue_allowed(package: &str, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(LOCALE).and_then(|rest| rest.strip_prefix('/')) else { return true };
+    let Some(domain) = rest.rsplit('/').next().and_then(|name| name.strip_suffix(".mo")) else { return true };
+    domain == package || (package == SYSTEM_LOCALE_PACKAGE && domain == "taaj")
 }
 
 /// The sum of a table's sizes: how many bytes of files follow it.
