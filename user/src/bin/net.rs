@@ -837,6 +837,9 @@ struct Service {
     /// had one, by HOTPLUG's order: its link is looked at through its
     /// INFO answers, not by `link`.
     hot_slots: [Option<usize>; HOTPLUGS],
+    /// The closed channel the WireGuard tunnel's gone card was swapped
+    /// for (wireguard-1): closed when its card comes back.
+    wg_placeholder: Option<Handle>,
     /// `/etc/hosts`, read through "files.look" (hosts-1) for programs
     /// given the network and not the files: None until first asked.
     hosts: Option<taaj::net::HostsFile>,
@@ -1462,6 +1465,9 @@ impl Service {
                             if let Some(slot) = card.lock().get_mut(on) {
                                 *slot = Nic::new(ours);
                             }
+                            if let Some(old) = self.wg_placeholder.replace(ours) {
+                                let _ = taaj::close(old);
+                            }
                         }
                         self.groups_told = None;
                         println!("[net] the {what}'s card has gone: its interface and routes kept - nothing through it goes anywhere until it is back or `wg down`");
@@ -1518,6 +1524,11 @@ impl Service {
             cards[on] = Nic::new(driver);
         }
         drop(cards);
+        if which == WG {
+            if let Some(placeholder) = self.wg_placeholder.take() {
+                let _ = taaj::close(placeholder);
+            }
+        }
         self.hot_slots[which] = Some(on);
         self.link_up[on] = link_up;
         self.groups_told = None;
@@ -2808,6 +2819,7 @@ fn main() -> i64 {
         said6: alloc::vec::Vec::new(),
         registry,
         hot_slots: [None; HOTPLUGS],
+        wg_placeholder: None,
         hosts: None,
         ending: false,
         crashes: taaj::crash_record().map(|(crashes, died)| {
