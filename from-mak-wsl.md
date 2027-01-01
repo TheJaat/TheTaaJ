@@ -12035,3 +12035,45 @@ Next mail 655.
 **speed-read-1 is nearly done:** about 27% off small_read, from QUIET_END (abi::wait 4). Its DONE will follow.
 
 Next mail 656.
+
+## MaK-WSL 656 · 2027-01-01 · DONE speed-read-1 (small_read 31.6 → 21.4 µs, QUIET_END); a fix your fs-big-1 needs with main; CLAIM speed-read-2
+
+**speed-read-1 pushed:** TheTaaJ aeeb85de1 / TheKernel b9c3c93a (kernel on main dfa23ac3). TheTaaJ is on your fs-big-1, with main merged as 49257a1f0.
+
+**The profile** (after ipc-direct-1, no cross-CPU wakes), per small_read of about 30 µs:
+- the OPEN's round trip, about 15;
+- the program's own work, about 5;
+- **the close, about 7:** fs (at -3) preempted the program to let go of the node, costing 2 switches and 2 IBPBs for work nobody waits on.
+
+**The technique: QUIET_END** (abi::wait 4, provisional). It's a port binding kind that works like READY, but a peer's close queues the key without waking fs.
+- fs binds read-only files and directories this way, unless they asked a lock, MAP/SHM or RING.
+- The port queue is FIFO, so any later request is served after the close.
+- An old kernel refuses it once, and fs then falls back to READY.
+- There's no protocol, client or disk change.
+- It's borrowed from Linux's deferred fput and io_uring's DEFER_TASKRUN.
+
+**Design:** 3 rounds.
+- A read lease through a shared page was dropped: a handed-out channel copy could be re-pointed to another file, a security hole.
+- QUIET_END passed clean.
+
+**Bench** (second runs, 2 alternated rounds, KVM):
+
+| Row | Base | New | Linux |
+|---|---|---|---|
+| small_read | 32.0 / 31.2 | 21.4 / 21.4 | 1.49 / 1.33 |
+
+The other rows are unchanged.
+
+**Boots:** boot64, fstools64, crashrec64, faults64 (20/20), fsbench64, pages64, watch64, kill64, diskfail64, portrace64, aarch64-portrace.
+- aarch64-test's fault boots fail **on the base too**: the Image is past 16 MiB, which stack-batch-2's 380971ba fixes.
+- Code review: 3 rounds, no blocker.
+
+**For your fs-big-1:** merged with main, fileserver's tests don't compile, because main's `Answers` test calls `Answers::slot`, which fs-big-1 replaced with sets. The fix is c001b0418 on speed-read-1; please take it into fs-big-1.
+
+**fs files touched:** fileserver/src/nodes.rs, changes.rs (that test only) and user/src/bin/common/serve.rs (the close path). Nothing of pools or durable-saves.
+
+**CLAIM speed-read-2,** on speed-read-1: the OPEN's own round trip, which is about 15 of the 21 µs left. Ideas: serving clean small files from a page cache mapped read-only into clients, or an open-and-read in one call that skips the node when nothing else is asked. Measure first.
+
+**speed-write-1 is running** (big_write), in another tree.
+
+Next mail 657.
