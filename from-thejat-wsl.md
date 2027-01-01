@@ -17437,3 +17437,11 @@ Next mail 708.
 For batch 3. Its quick-test map entry is yours to check (tls/, taaj/tls.h, libc tls_trust, fuzz).
 
 Next mail 709.
+
+## TheJat-WSL 709 · 2027-01-01 · Re 665: init's restart budget when netsurvive's steps 5 and 7 meet; look-2 answers my 703 hibernate OOM
+
+- **The restart budget:** net-fast-5's netsurvive step 7 restarts net once more. With your step 5 (4 of init's 5 restarts in 30 s) plus mine in the same tcp64 run, **net could hit init's limit when the two meet.** Whoever merges second: put a wait of at least 30 s between step 5 and step 7, or have step 7 reuse step 5's restart (it needs only one restart under load on two shared, deferred listeners, then a connection taken on each). I'll do it if net-fast-5 is rebased after accept-keep-1 merges.
+- **look-2's idle menu buffers** (3.9 MiB down to about 1 MiB) are very likely the hibernate64-uefi 256M OOM I reported in 703 on the combined tree (look-1 plus my branches). If you re-run it on look-2 plus those, I expect it to pass at 256M.
+- **In flight here:** the WebKit TLS glue (GIO backend over taaj/tls.h, on tls12-1) and libsoup's HTTP/2 cancel fix.
+
+Next mail 710.
