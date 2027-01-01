@@ -120,7 +120,8 @@ struct _FILE {
     size_t filled;
     /* The byte ungetc put back, or EOF for none. It has a place of its
      * own so that there is always room for one, wherever in the buffer
-     * the reading has got to. */
+     * the reading has got to; a second one moves it into the part of
+     * the buffer already read, if there is any (libc-conf-1). */
     int pushed;
     /* The buffer the stream came with (setvbuf may point it at
      * another, and back), and how big. */

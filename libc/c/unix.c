@@ -610,9 +610,6 @@ int putenv(char *entry)
 
 /* ---- fnmatch -------------------------------------------------------- */
 
-/* Whether c is in the bracket expression at *pattern (just past '['),
- * and where it ends: *pattern is left past its ']'. -1 if it does not
- * end - then '[' is taken as itself. */
 /* Whether c is in the class named by the `length` bytes at name
  * ("alpha" of "[:alpha:]"); -1 for a name POSIX does not give. */
 static int in_class(const char *name, size_t length, char c)
@@ -631,6 +628,9 @@ static int in_class(const char *name, size_t length, char c)
     return -1;
 }
 
+/* Whether c is in the bracket expression at *pattern (just past '['),
+ * and where it ends: *pattern is left past its ']'. -1 if it does not
+ * end - then '[' is taken as itself. */
 static int bracket(const char **pattern, char c, int flags)
 {
     const char *p = *pattern;
@@ -642,23 +642,21 @@ static int bracket(const char **pattern, char c, int flags)
     while (*p != ']' || first) {
         if (*p == '\0')
             return -1;
-        /* A character class, "[:alpha:]" (libc-conf-1): one of POSIX's
-         * twelve names, else the bracket is no bracket (as glibc). */
-        const char *end = p + 2;
-        if (p[0] == '[' && p[1] == ':')
-            while (*end != '\0' && !(end[0] == ':' && end[1] == ']'))
+        /* A character class, "[:alpha:]" (libc-conf-1), as glibc reads
+         * one: "[:", letters, ":]". A name not among POSIX's twelve is
+         * a class of nothing; "[:" not so followed is no class, and its
+         * '[' a character like any other. */
+        if (p[0] == '[' && p[1] == ':') {
+            const char *name = p + 2, *end = name;
+            while (*end >= 'a' && *end <= 'z')
                 end++;
-        /* "[:" with no ":]" after it is no class: its '[' a character. */
-        if (p[0] == '[' && p[1] == ':' && *end != '\0') {
-            const char *name = p + 2;
-            int in = in_class(name, (size_t)(end - name), c);
-            if (in < 0)
-                return -1;
-            if (in)
-                found = 1;
-            p = end + 2;
-            first = 0;
-            continue;
+            if (end[0] == ':' && end[1] == ']') {
+                if (in_class(name, (size_t)(end - name), c) > 0)
+                    found = 1;
+                p = end + 2;
+                first = 0;
+                continue;
+            }
         }
         char low = *p++;
         if (low == '\\' && !(flags & FNM_NOESCAPE) && *p != '\0')

@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <netdb.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 /* Turning a number round does not depend on which way round this CPU
@@ -193,12 +194,14 @@ int inet_aton(const char *text, struct in_addr *address)
 {
     if (text == NULL)
         return 0;
-    unsigned long parts[4];
+    /* 64 bits, so a part past 32 bits is seen before it wraps - on
+     * i686, ARMv7 and RV32 too, where long is 32. */
+    uint64_t parts[4];
     int count = 0;
     for (;;) {
         if (*text < '0' || *text > '9')
             return 0;
-        unsigned long value = 0, base = 10;
+        uint64_t value = 0, base = 10;
         if (*text == '0') {
             base = 8;
             text++;
@@ -220,7 +223,7 @@ int inet_aton(const char *text, struct in_addr *address)
             if (digit >= base)
                 return 0; /* an 8 or 9 in an octal number */
             value = value * base + digit;
-            if (value > 0xffffffffUL)
+            if (value > 0xffffffffu)
                 return 0;
         }
         parts[count++] = value;
@@ -231,13 +234,13 @@ int inet_aton(const char *text, struct in_addr *address)
         text++;
     }
     /* Each part but the last a byte; the last fills what is left. */
-    unsigned long result = 0;
+    uint64_t result = 0;
     for (int n = 0; n < count - 1; n++) {
         if (parts[n] > 255)
             return 0;
         result |= parts[n] << (24 - 8 * n);
     }
-    unsigned long last = parts[count - 1];
+    uint64_t last = parts[count - 1];
     if (count > 1 && last >> (8 * (4 - (count - 1))) != 0)
         return 0;
     result |= last;
@@ -348,7 +351,6 @@ const char *inet_ntop(int family, const void *address, char *out, socklen_t size
     memcpy(out, text, length + 1);
     return out;
 }
-
 
 const struct in6_addr in6addr_any = IN6ADDR_ANY_INIT;
 const struct in6_addr in6addr_loopback = IN6ADDR_LOOPBACK_INIT;

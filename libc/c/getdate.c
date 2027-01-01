@@ -57,9 +57,9 @@ struct tm *getdate(const char *text)
     while (fgets(line, sizeof line, file) != NULL) {
         size_t length = strcspn(line, "\n");
         if (line[length] != '\n' && !feof(file)) {
-            /* A template of 1023 bytes or more (the line buffer's
-             * room, a last line without a new line aside): not read in
-             * pieces - skipped whole. */
+            /* A line that filled the buffer (1023 bytes with no new
+             * line read, even a last line of exactly that): not read
+             * in pieces - skipped whole. */
             int c;
             while ((c = getc(file)) != EOF && c != '\n')
                 ;
