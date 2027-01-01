@@ -156,3 +156,15 @@ Phase 3's final review (three rounds; the last with nothing blocking):
 
   A pool is made on the host with `tfstool mkpool OUT --mirror a.img b.img`, the images then given to QEMU as extra virtio disks, and `/etc/mnt/pools` naming it (`ID NAME [degraded]`).
 - **Disk images** for a test by hand: sparse, in build/, deleted after.
+- **Merged with main** (at fab70a843, stack-batch-1):
+  - Three files conflicted:
+    - the serve loop's deadline (`serve.rs`): both kept - the pool's due step and keeper-leak-1's owed keeps and forgets of the hold;
+    - `Unlocked`'s hold (`fs.rs`): main's `taaj::hold::Hold` with this branch's u64 generation;
+    - `idl/abi.lock`: made again with `make idl`; `make idl-check` passes.
+  - The kernel is main's (dfa23ac); fs-big-1's kernel commit was already in it.
+  - Main's `Answers` test asked for the slot that fs-big-1's sets replaced. It now fills the set with newer answers until the oldest gives way (the fix from the speed-read merge, cherry-picked).
+  - Host tests pass: taajfs, fileserver, tfstool-rs, users and servicefile.
+  - Boots on the merged code, all passed:
+    - pool64-test (seven boots), boot64-test, fstools64-test, crashrec64-test, users64-test, swap64-test and watch64-test;
+    - for keeper-leak-1's hold, which both conflicts touch: crypt-restart64-test and quickboot64-test;
+    - faults64 with the service kind: 20 of 20 runs recovered.
