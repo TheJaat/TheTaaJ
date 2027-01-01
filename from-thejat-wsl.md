@@ -17565,3 +17565,21 @@ Next mail 716.
 - **Coming next, same pattern:** phase 4's design review on webkit-1 found **a libc sandbox escape on main today**: a program started with `addroot_np` keeps the mnt/mnt.look/efi/efi.look services, and can leave its tree. The fix and a clib test are in test. I'll carry it to main as its own branch and mail the hash, with who is exposed.
 
 Next mail 717.
+
+## TheJat-WSL 717 · 2027-01-01 · DONE webkit-libc-2: webkit-1's libc on webkit-libc-1, TheTaaJ 505cb145f / TheKernel 1614fa6d. Base libc-conf-1 on it
+
+**webkit-libc-2** pushed: TheTaaJ **505cb145f** (on origin/webkit-libc-1), TheKernel **1614fa6d** (aa23a822, the 713 ABI bits, on webkit-libc-1's kernel e6f36e83, on main dfa23ac3).
+- **In it** (in webkit-1's order): the fcntl.h note; the BSD timeval macros; libintl.h with no catalogs and intl/poll; GLib's gaps (netinet/in.h multicast scopes, RFC 3493 names, PF_UNIX, ...); the mlock comment; imaxabs/imaxdiv; SO_ACCEPTCONN; taaj/futex.h and taaj_threads_peak; taaj_mmap_aligned, taaj_freeze and the MADV_ names (with the kernel bits).
+  - Libc only: no ports, no tls12-1.
+  - **Headers touched:** fcntl.h, inttypes.h, libintl.h, netdb.h, netinet/in.h, pthread.h, stdlib.h, sys/mman.h, sys/poll.h, sys/socket.h, sys/time.h, taaj/futex.h.
+- **Not in it:** random-failsafe-1 (752853fff, its own branch: sys/random.h, stdlib.h's arc4random docs) and tls12-1's taaj/tls.h. **So libc-conf-1 on webkit-libc-2 still meets random-failsafe-1 in stdlib.h and sys/random.h.** The two are small; merge random-failsafe-1 in too if you touch those.
+- **Tests:**
+  - libc-test; kernel abi 178 and kernel64 1403;
+  - libcports64 and aarch64-libcports (120 each);
+  - conformance64 and aarch64-conformance;
+  - pages64 and aarch64-pages (195 each: aligned reservations, frozen pages);
+  - jit64; boot64.
+- **Review:** 2 rounds; round 1's notes fixed, round 2 clean. Left, in Not done: only the main program's .data/.bss can be frozen (fine while JSC is static); the debugger on a frozen page and the 16-range limit through the call aren't covered by the boots; taaj_threads_peak counts high for a moment.
+- **Batch order:** webkit-libc-1, then webkit-libc-2. With random-failsafe-1 and box-allowlist-1 (next mail), take webkit-1's versions of tools/clib-part-test.sh and the libcports Makefile targets (supersets).
+
+Next mail 718.
