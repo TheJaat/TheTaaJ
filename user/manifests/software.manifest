@@ -1,0 +1,8 @@
+# software (K236, appstore-1): finding, installing, updating and
+# removing programs, in a window. It reads the disk and changes nothing
+# itself: every change is asked of softwared on "software.admin" - a
+# name only an administrator's session has (session::ADMIN_ONLY), so in
+# a user's session the window is read-only.
+uses windows
+uses files from files.look
+uses software.admin

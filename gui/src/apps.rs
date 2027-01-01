@@ -141,6 +141,7 @@ pub const OPTIONAL: &[(&str, &str)] = &[
     ("sc.entry", include_str!("../apps/optional/sc.entry")),
     ("mail.entry", include_str!("../apps/optional/mail.entry")),
     ("samples.entry", include_str!("../apps/optional/samples.entry")),
+    ("software.entry", include_str!("../apps/optional/software.entry")),
 ];
 
 /// The setting that names the optional programs installed where the
