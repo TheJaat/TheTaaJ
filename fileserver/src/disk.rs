@@ -72,6 +72,13 @@ const OWED_SAVE_EVERY: u32 = 64;
 
 pub struct DiskStore<D: BlockDevice> {
     volume: Volume<D>,
+    /// Write-behind (speed-write-1): the blocks held and not sent early
+    /// that the last `write_early` left - runs too short, blocks that may
+    /// not go. Not counted again by `unsent_bytes`, so that a store
+    /// holding 1 MiB of those does not look over all it holds after every
+    /// request (the review). With the generation it was left at: a commit
+    /// since took them all.
+    early_left: (usize, u64),
     /// A scrub under way (J116).
     scrub: Option<taajfs::Scrub>,
     /// A whole-volume trim under way (fstools-1).
@@ -245,7 +252,7 @@ impl<D: BlockDevice> DiskStore<D> {
         };
         // A volume with no id (volid-1) gets one at its first change, from
         // the source the service gives (`set_volume_id_source`); not now.
-        DiskStore { volume, scrub: None, trim: None, owed, owed_failed, owed_steps: 0, resting: None, sessions: alloc::collections::BTreeMap::new(), reseals: Vec::new(), clone_ids: BTreeMap::new() }
+        DiskStore { volume, early_left: (0, 0), scrub: None, trim: None, owed, owed_failed, owed_steps: 0, resting: None, sessions: alloc::collections::BTreeMap::new(), reseals: Vec::new(), clone_ids: BTreeMap::new() }
     }
 
     /// Where a volume without an id gets one, at its first change
@@ -934,6 +941,20 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn held_bytes(&self) -> u64 {
         self.volume.held_blocks() as u64 * taajfs::format::BLOCK_SIZE as u64
+    }
+
+    /// Only what came since the last `write_early` (`early_left`), in
+    /// the same commit's window.
+    fn unsent_bytes(&self) -> u64 {
+        let unsent = self.volume.unsent_blocks();
+        let (left, generation) = self.early_left;
+        let new = if generation == self.volume.superblock().generation { unsent.saturating_sub(left) } else { unsent };
+        new as u64 * taajfs::format::BLOCK_SIZE as u64
+    }
+
+    fn write_early(&mut self) {
+        self.volume.write_early(crate::writeback::EARLY_RUN);
+        self.early_left = (self.volume.unsent_blocks(), self.volume.superblock().generation);
     }
 
     fn free_for_writes(&self) -> u64 {

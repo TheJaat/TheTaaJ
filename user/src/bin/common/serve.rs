@@ -2992,6 +2992,13 @@ pub fn serve_extra<'a, S: Store>(
             // forgets what changed now.
             service.maps.forget_changed(&service.nodes);
             deferred.get_or_insert(taaj::ticks() + DEFER_TICKS);
+            // Write-behind (speed-write-1): the answers gone, the held
+            // runs that are whole sent to the disk while the writers make
+            // their next requests - not left for the commit, with every
+            // writer waiting for it (`fileserver::writeback::EARLY_FROM`).
+            if fileserver::writeback::should_write_early(service.store.unsent_bytes()) {
+                service.store.write_early();
+            }
             service.times.lap(UPKEEP);
             continue;
         }

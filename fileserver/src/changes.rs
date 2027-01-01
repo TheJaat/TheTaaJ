@@ -922,6 +922,14 @@ impl<S: Store> Store for Marked<S> {
     fn held_bytes(&self) -> u64 {
         self.inner.held_bytes()
     }
+    fn unsent_bytes(&self) -> u64 {
+        self.inner.unsent_bytes()
+    }
+    /// Nothing marked: the changes were marked when they were made, and
+    /// sending their blocks early changes nothing anyone sees.
+    fn write_early(&mut self) {
+        self.inner.write_early()
+    }
     fn free_for_writes(&self) -> u64 {
         self.inner.free_for_writes()
     }

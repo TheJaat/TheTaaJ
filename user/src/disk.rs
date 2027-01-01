@@ -334,6 +334,10 @@ impl Drop for Pending {
 /// request goes through `window`: one request to the driver for a
 /// block, or for a run of them as long as the window.
 pub struct Region {
+    /// (A caller that sends to it itself - the installer, mnt - does so
+    /// with no write sent early in flight: only the file service's cache
+    /// writes early, through `write_early`, and every request of the
+    /// region's own waits for those first.)
     pub disk: Disk,
     window: Window,
     /// Where it is: from sector `start`, `sectors` long.
@@ -357,6 +361,25 @@ pub struct Region {
     /// answered (j115-commit-2): a durable write by FUA alone is durable
     /// for itself only, so any write before it still needs the FLUSH.
     unflushed: bool,
+    /// Write-behind (speed-write-1, `write_early`): the requests sent
+    /// early and not yet answered, oldest first - each its window (which
+    /// no other request uses until it is answered), its sectors and its
+    /// answer to come. Every other request waits for all of them first
+    /// (`settle_early`).
+    early: alloc::collections::VecDeque<Early>,
+    /// Whether one of them failed - refused, or the driver not answering -
+    /// since `early_written` last said: then it says so, and the volume
+    /// writes those blocks again.
+    early_failed: bool,
+}
+
+/// A write sent early (`Region::write_early`): its window, its sectors
+/// `first..end`, and its answer to come.
+struct Early {
+    window: usize,
+    first: u64,
+    end: u64,
+    pending: Pending,
 }
 
 /// The time `fs` waits for the disk, by kind of request (J115): a read,
@@ -493,7 +516,7 @@ impl Region {
     pub fn new(disk: Disk, window: Window, start: u64, sectors: u64) -> Region {
         // (`unflushed` from the start: what was written before this
         // region was made is not known to be flushed.)
-        Region { disk, window, start, sectors, spare: alloc::vec::Vec::new(), depth: None, discard: None, fua: None, unflushed: true }
+        Region { disk, window, start, sectors, spare: alloc::vec::Vec::new(), depth: None, discard: None, fua: None, unflushed: true, early: alloc::collections::VecDeque::new(), early_failed: false }
     }
 
     /// Whether the disk takes discards: its granularity and the most
@@ -586,9 +609,29 @@ impl Region {
         Ok(start)
     }
 
+    /// Every write sent early answered (speed-write-1): waited for, oldest
+    /// first, a failure noted for `early_written`. Called before any other
+    /// request, so that nothing is read, written again, discarded or
+    /// flushed while an early write of it may still land, and no window
+    /// is used while the driver may still read it.
+    fn settle_early(&mut self) {
+        while let Some(early) = self.early.pop_front() {
+            self.answered_early(early);
+        }
+    }
+
+    /// One write sent early waited for; a failure noted.
+    fn answered_early(&mut self, early: Early) {
+        let _wait = Wait::start(Wait::WRITE);
+        if early.pending.wait().is_err() {
+            self.early_failed = true;
+        }
+    }
+
     /// The pieces - each no longer than a window, checked - written with
     /// several in flight at once, as `write_runs` says.
     fn send_pieces(&mut self, pieces: alloc::vec::Vec<(u64, Piece<'_>)>, fua: bool) -> Result<(), taajfs::DeviceError> {
+        self.settle_early();
         let _wait = Wait::start(Wait::WRITE);
         let windows = self.windows_at_once();
         let mut out: alloc::collections::VecDeque<(usize, Pending)> = alloc::collections::VecDeque::new();
@@ -658,6 +701,7 @@ impl Region {
     /// Sectors `first...` of the region, to or from `buffer` (a whole
     /// number of sectors), as many requests as the window needs.
     fn sectors_io(&mut self, write: bool, first: u64, buffer: &mut [u8]) -> Result<(), DiskError> {
+        self.settle_early();
         let count = (buffer.len() / block::SECTOR) as u64;
         if buffer.len() % block::SECTOR != 0 || first.checked_add(count).is_none_or(|end| end > self.sectors) {
             return Err(DiskError::Refused(block::BAD_REQUEST));
@@ -731,6 +775,7 @@ impl taajfs::BlockDevice for Region {
     }
 
     fn discard(&mut self, first: u64, count: u64) -> Result<(), taajfs::DeviceError> {
+        self.settle_early();
         let Some((granularity, max)) = self.discard_info() else { return Ok(()) };
         let end = first.checked_add(count).and_then(|end| end.checked_mul(BLOCK_SECTORS));
         if end.is_none_or(|end| end > self.sectors) {
@@ -751,6 +796,7 @@ impl taajfs::BlockDevice for Region {
     }
 
     fn read_block(&mut self, number: u64, buffer: &mut taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+        self.settle_early();
         let _wait = Wait::start(Wait::READ);
         let first = self.first_sector(number)?;
         self.disk.read_many(&mut self.window, first, BLOCK_SECTORS as u32).map_err(device_error("disk read"))?;
@@ -762,6 +808,7 @@ impl taajfs::BlockDevice for Region {
     /// flight at once (J78), as `write_runs` writes them; each copied out
     /// in order as its answer comes. Every request sent is waited for.
     fn read_blocks(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), taajfs::DeviceError> {
+        self.settle_early();
         let _wait = Wait::start(Wait::READ);
         const BLOCK: usize = taajfs::format::BLOCK_SIZE;
         let per_request = (self.window.sectors() as usize * block::SECTOR / BLOCK).max(1);
@@ -839,6 +886,7 @@ impl taajfs::BlockDevice for Region {
     }
 
     fn write_block(&mut self, number: u64, buffer: &taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+        self.settle_early();
         let _wait = Wait::start(Wait::WRITE);
         let first = self.first_sector(number)?;
         self.unflushed = true;
@@ -902,6 +950,79 @@ impl taajfs::BlockDevice for Region {
         }
     }
 
+    /// Write-behind (speed-write-1): each run cut into pieces as long as
+    /// a window and sent as WRITE_MANY, each in a window of its own, the
+    /// oldest early write waited for when every window is out - and this
+    /// returns with the last ones still in flight. A piece whose sectors
+    /// meet one still in flight waits for it first: two writes of a
+    /// sector in flight together may land in either order. `unflushed`
+    /// is set, so the next durable write flushes them with it; every
+    /// other request waits for them (`settle_early`); a failure is kept
+    /// for `early_written`. Never as FUA: they are made durable by the
+    /// commit's FLUSH, as every other write before its superblock.
+    fn write_early(&mut self, runs: &[(u64, &[&taajfs::format::Block])]) -> Result<bool, taajfs::DeviceError> {
+        let per = self.window.sectors() as usize / BLOCK_SECTORS as usize;
+        if per == 0 {
+            return Err(taajfs::DeviceError::new("a window smaller than a block"));
+        }
+        // Every piece checked before anything is sent.
+        let mut pieces = alloc::vec::Vec::new();
+        for &(first, blocks) in runs {
+            for (n, part) in blocks.chunks(per).enumerate() {
+                let start = self.piece_start(first + (n * per) as u64, part.len())?;
+                pieces.push((start, start + part.len() as u64 * BLOCK_SECTORS, Piece::Blocks(part)));
+            }
+        }
+        let windows = self.windows_at_once();
+        self.unflushed = true;
+        for (start, end, part) in pieces {
+            while self.early.iter().any(|early| early.first < end && start < early.end) {
+                let oldest = self.early.pop_front().expect("one in flight");
+                self.answered_early(oldest);
+            }
+            let free = (0..windows).find(|w| !self.early.iter().any(|early| early.window == *w));
+            let window = match free {
+                Some(window) => window,
+                None => {
+                    let oldest = self.early.pop_front().expect("every window out");
+                    let window = oldest.window;
+                    self.answered_early(oldest);
+                    window
+                }
+            };
+            let length = part.fill(self.window_mut(window).bytes());
+            let sectors = (length / block::SECTOR) as u32;
+            let pending = loop {
+                match self.disk.send_write_many(self.window_ref(window), start, sectors) {
+                    Ok(pending) => break pending,
+                    // The driver's queue full: our oldest answered, then
+                    // this one sent again (as `send_pieces`).
+                    Err(error) if queue_full(&error, self.early.len()) => {
+                        let oldest = self.early.pop_front().expect("one pending");
+                        self.answered_early(oldest);
+                    }
+                    Err(error) => {
+                        // What was sent stays in flight, settled by the
+                        // next request; none of it counts as written.
+                        self.early_failed = true;
+                        return Err(device_error("disk write")(error));
+                    }
+                }
+            };
+            self.early.push_back(Early { window, first: start, end, pending });
+        }
+        Ok(true)
+    }
+
+    /// Every early write answered: Ok if each since the last time was done.
+    fn early_written(&mut self) -> Result<(), taajfs::DeviceError> {
+        self.settle_early();
+        if core::mem::replace(&mut self.early_failed, false) {
+            return Err(taajfs::DeviceError::new("a write sent early failed"));
+        }
+        Ok(())
+    }
+
     /// `write_runs` or `write_runs_durable`, the blocks copied from where
     /// they lie straight into the windows (fs-bulk-1): the same requests,
     /// the same order and the same FUA rule, with no buffer of the run's
@@ -927,6 +1048,9 @@ impl taajfs::BlockDevice for Region {
         }
     }
     fn flush(&mut self) -> Result<(), taajfs::DeviceError> {
+        // What was sent early answered first: a FLUSH covers only writes
+        // the disk has done.
+        self.settle_early();
         let _wait = Wait::start(Wait::FLUSH);
         // Cleared only once the FLUSH is answered: a write sent before it
         // is then on the medium (`write_runs_durable`).
@@ -959,6 +1083,7 @@ impl fat::device::Sectors for Region {
     }
 
     fn flush(&mut self) -> Result<(), fat::device::DeviceError> {
+        self.settle_early();
         self.disk.flush().map_err(|_| fat::device::DeviceError::new("disk flush"))?;
         self.unflushed = false;
         Ok(())

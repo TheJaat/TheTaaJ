@@ -2074,6 +2074,19 @@ pub trait Store {
     fn held_bytes(&self) -> u64 {
         0
     }
+    /// The bytes of the blocks held that have not been sent to the disk
+    /// early (speed-write-1, `write_early`). 0 for a store that holds
+    /// nothing or cannot send early.
+    fn unsent_bytes(&self) -> u64 {
+        0
+    }
+    /// Write-behind (speed-write-1): what is held, in whole runs of
+    /// `writeback::EARLY_RUN` blocks, sent to the disk now and not
+    /// waited for - the commit later finds it written, and writes again
+    /// only what the disk failed. Changes nothing a reader sees or a
+    /// crash leaves: only blocks no committed tree uses go. Nothing, by
+    /// default.
+    fn write_early(&mut self) {}
     /// The bytes free on the store now, the held changes' blocks counted
     /// as used (write-batch-1). As many as can be for a store that does
     /// not say.

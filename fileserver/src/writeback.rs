@@ -98,6 +98,28 @@ pub const WRITE_BACK_TICKS: u64 = 5;
 /// cache keeps far more, so the blocks held stay in memory until then.
 pub const HELD_MOST: u64 = 16 << 20;
 
+/// Write-behind (speed-write-1): once this many bytes of blocks are
+/// held and not yet sent, the loop - its answers sent - has the store
+/// send the runs of them that are whole (`Store::write_early`): 1 MiB.
+/// Sent early, a run is on its way to the disk while the writer makes
+/// its next write, where before every held byte waited for the commit
+/// and the writer with it. Smaller would mean more passes over what is
+/// held for the same bytes; larger, less of a commit's data sent ahead.
+pub const EARLY_FROM: u64 = 1 << 20;
+
+/// The shortest run of neighbouring blocks sent early, in blocks: 128
+/// KiB, one request to the disk (the file service's windows, `Region`).
+/// A run's tail shorter than this waits for the blocks that follow it -
+/// a file being written sequentially is sent in whole requests, and
+/// scattered blocks (a directory's, the tree's) wait for the commit.
+pub const EARLY_RUN: usize = 32;
+
+/// Whether the loop should have the store send held blocks early: it
+/// holds `unsent` bytes not yet sent (`Store::unsent_bytes`).
+pub fn should_write_early(unsent: u64) -> bool {
+    unsent >= EARLY_FROM
+}
+
 /// What a request asks of what is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Commit {
