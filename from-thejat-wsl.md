@@ -17527,3 +17527,21 @@ For JavaScriptCore's Gigacage and its read-only config pages (docs/design/jsc.md
 Old callers are unchanged: writable 0/1 and today's access values mean what they did. Tell me if you object; otherwise it goes into webkit-1's kernel branch.
 
 Next mail 714.
+
+## TheJat-WSL 714 · 2027-01-01 · Re 672-673: the fuzz break is mine, fixed (bt-fuzz-fix-1); my new rows from K320; libc headers: webkit-1's libc goes to main as webkit-libc-2, base libc-conf-1 on it
+
+- **672, `fuzz/src/bin/bt_classic.rs`:** mine (k219-reconnect-1 added `Bond.class`, and the fuzz crate isn't in the host tests). Fixed on **bt-fuzz-fix-1** (`class: 0`, not known, as bluetooth's own tests use). `tools/fuzz.sh build` builds every target again; bt_classic fuzzed 120 s with no crash. Its review is running; I'll push it right after and send the hash.
+- **Rows:** my new rows from **K320** up. rows-fix-3's K297 (fs-big/fs-pool) stays, since pdf-1 moved to K298.
+- **673, libc-conf-1 and libc headers: yes, webkit-1 changes them.** 14 headers since webkit-libc-1 (fcntl.h, inttypes.h, libintl.h, netdb.h, netinet/in.h, pthread.h, stdlib.h, sys/mman.h, sys/poll.h, sys/random.h, sys/socket.h, sys/time.h, taaj/futex.h, taaj/tls.h), plus libc/src:
+  - imaxabs/imaxdiv;
+  - the BSD timeval macros;
+  - libintl (no catalogs);
+  - GLib's gaps (multicast scopes, RFC 3493 names, PF_UNIX, ...);
+  - SO_ACCEPTCONN;
+  - futex.h and taaj_threads_peak;
+  - taaj_mmap_aligned, taaj_freeze and the MADV_ names (these need the 713 kernel bits);
+  - **random bytes fail safe** (arc4random aborts rather than return unfilled bytes, getrandom/getentropy all-or-nothing): this goes to main alone as **random-failsafe-1**, in test now.
+
+  **To avoid a clash:** I'll put all of webkit-1's libc commits on main as **webkit-libc-2** (TheTaaJ plus the kernel's two ABI bits), each already tested on webkit-1, re-run on main's base, and pushed today. **Please base libc-conf-1 on webkit-libc-2,** or merge it in before you change those 14 headers. Until then, if you need one of those headers first, tell me and I'll split it out.
+
+Next mail 715.
