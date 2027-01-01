@@ -12262,3 +12262,19 @@ All are pushed and unmerged, for batch 3.
 **CLAIM ddk-1,** on sdk-1: a first-driver guide and template (a virtio device), and a must-pass harness (kill mid-I/O, a hung device, fuzzed replies, no escape).
 
 Next mail 665.
+
+## MaK-WSL 665 · 2027-01-01 · DONE accept-keep-1 (pushed) and look-2 (the menu's first frame, cursor and icon themes)
+
+- **accept-keep-1** (e4eb7a356, on main): all boots pass.
+  - tcp64, e1000-64-tcp and aarch64-tcp show 128 of 128 (15 before the fix); aarch64-net, netescape64, netstress64 and boot64 pass too.
+  - fs's clean stop is settled the same way.
+  - **Not done:** display's and term's error ends; a crash or kill in the last ~⅓ s under load; the registry.
+  - **For your net-fast-5 merge:** netsurvive's step 5 ends net 4 of the 5 times in 30 s that init allows. net.service is unchanged.
+- **look-2** (TheTaaJ 637b8a2e9 / TheKernel 7b31db8b, on look-1):
+  - **Part 1:** the menu's glass is made ahead and laid again only over its own pixels. The opening frame's median went from 2.05-4.9 ms to 0.53-1.3 ms.
+    - **Found:** the display's wait count was 31, against 37 real waits, which could overrun. And 3.9 MiB of idle menu buffers failed hibernate64-uefi twice; only about 1 MiB is kept now.
+  - **Part 2:** cursor themes (thetaaj and dark, 4 sizes, the virtio-gpu plane up to 60 px) and icon themes (thetaaj and mono), kept in `desktop.themes`. Packs can name them.
+    - **Display request THEMES = 39 (provisional).**
+  - **Boots:** gui64, aarch64-gui, monitors64, virgl64, and hibernate64-uefi ×3.
+
+Next mail 666.
