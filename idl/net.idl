@@ -132,6 +132,25 @@ request GatewaySet 22
     gateway: u32
     handle answer
 
+# The stateful firewall (K305, docs/design/firewall.md). net.admin's: the rules and policy from now on - `policy` is the listener policy (0 closed, 1 admin, 2 all; bit 7: log the policy's drops), `rules` FIREWALL_RULE_SIZE (56) bytes each, FIREWALL_RULES_MAX (64) at most. Answered Status: OK, NOT_ALLOWED, NO_ROOM or BAD_REQUEST.
+request FirewallSet 40
+    policy: u8
+    rules: bytes
+    handle answer
+
+# The firewall's rules in force: answered FirewallRules.
+request FirewallGet 41
+    handle answer
+
+# The firewall's counts: answered FirewallCounts.
+request FirewallStatus 42
+    handle answer
+
+# net.admin's: the firewall's flows from place `from` of its table: answered FirewallFlowList, or Status NOT_ALLOWED.
+request FirewallFlows 43
+    from: u32
+    handle answer
+
 # What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED, 11 NO_SUCH_ROUTE).
 reply Status
     status: u8
@@ -239,6 +258,24 @@ reply Pong
 reply Rules
     status: u8
     rules: bytes
+
+# What FirewallGet is answered: OK, the policy, how many rules, the rules (56 bytes each), then each rule's count (u64 each).
+reply FirewallRules
+    status: u8
+    policy: u8
+    count: u8
+    rules: bytes
+
+# What FirewallStatus is answered: OK and FIREWALL_COUNTS (11) counts, u64 each.
+reply FirewallCounts
+    status: u8
+    counts: bytes
+
+# What FirewallFlows is answered: OK, the place to ask from next (0: no more), and the flows (56 bytes each).
+reply FirewallFlowList
+    status: u8
+    next: u32
+    flows: bytes
 
 # What TimeSync is answered: OK (or NOT_ALLOWED if the clock could not be set), the time now (ns since 1970), how far the clock moved (ns), and the server's stratum.
 reply Time

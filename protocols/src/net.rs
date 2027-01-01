@@ -31,6 +31,10 @@ pub const OP_ROUTES: u8 = 19;
 pub const OP_ROUTE_ADD: u8 = 20;
 pub const OP_ROUTE_REMOVE: u8 = 21;
 pub const OP_GATEWAY_SET: u8 = 22;
+pub const OP_FIREWALL_SET: u8 = 40;
+pub const OP_FIREWALL_GET: u8 = 41;
+pub const OP_FIREWALL_STATUS: u8 = 42;
+pub const OP_FIREWALL_FLOWS: u8 = 43;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -799,6 +803,125 @@ impl GatewaySet {
     }
 }
 
+/// The stateful firewall (K305, docs/design/firewall.md). net.admin's: the rules and policy from now on - `policy` is the listener policy (0 closed, 1 admin, 2 all; bit 7: log the policy's drops), `rules` FIREWALL_RULE_SIZE (56) bytes each, FIREWALL_RULES_MAX (64) at most. Answered Status: OK, NOT_ALLOWED, NO_ROOM or BAD_REQUEST.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirewallSet<'a> {
+    pub policy: u8,
+    pub rules: &'a [u8],
+}
+
+impl<'a> FirewallSet<'a> {
+    pub const OP: u8 = 40;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.policy)?;
+        put_bytes(out, &mut at, self.rules)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let policy = get_u8(message, &mut at)?;
+        let rules = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(FirewallSet { policy, rules })
+    }
+}
+
+/// The firewall's rules in force: answered FirewallRules.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirewallGet;
+
+impl FirewallGet {
+    pub const OP: u8 = 41;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(FirewallGet)
+    }
+}
+
+/// The firewall's counts: answered FirewallCounts.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirewallStatus;
+
+impl FirewallStatus {
+    pub const OP: u8 = 42;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(FirewallStatus)
+    }
+}
+
+/// net.admin's: the firewall's flows from place `from` of its table: answered FirewallFlowList, or Status NOT_ALLOWED.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirewallFlows {
+    pub from: u32,
+}
+
+impl FirewallFlows {
+    pub const OP: u8 = 43;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.from)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let from = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(FirewallFlows { from })
+    }
+}
+
 /// What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED, 11 NO_SUCH_ROUTE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
@@ -1290,6 +1413,96 @@ impl<'a> Rules<'a> {
     }
 }
 
+/// What FirewallGet is answered: OK, the policy, how many rules, the rules (56 bytes each), then each rule's count (u64 each).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirewallRules<'a> {
+    pub status: u8,
+    pub policy: u8,
+    pub count: u8,
+    pub rules: &'a [u8],
+}
+
+impl<'a> FirewallRules<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_u8(out, &mut at, self.policy)?;
+        put_u8(out, &mut at, self.count)?;
+        put_bytes(out, &mut at, self.rules)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let policy = get_u8(message, &mut at)?;
+        let count = get_u8(message, &mut at)?;
+        let rules = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(FirewallRules { status, policy, count, rules })
+    }
+}
+
+/// What FirewallStatus is answered: OK and FIREWALL_COUNTS (11) counts, u64 each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirewallCounts<'a> {
+    pub status: u8,
+    pub counts: &'a [u8],
+}
+
+impl<'a> FirewallCounts<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_bytes(out, &mut at, self.counts)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let counts = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(FirewallCounts { status, counts })
+    }
+}
+
+/// What FirewallFlows is answered: OK, the place to ask from next (0: no more), and the flows (56 bytes each).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirewallFlowList<'a> {
+    pub status: u8,
+    pub next: u32,
+    pub flows: &'a [u8],
+}
+
+impl<'a> FirewallFlowList<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_u32(out, &mut at, self.next)?;
+        put_bytes(out, &mut at, self.flows)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let next = get_u32(message, &mut at)?;
+        let flows = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(FirewallFlowList { status, next, flows })
+    }
+}
+
 /// What TimeSync is answered: OK (or NOT_ALLOWED if the clock could not be set), the time now (ns since 1970), how far the clock moved (ns), and the server's stratum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Time {
@@ -1648,6 +1861,10 @@ pub enum Request<'a> {
     RouteAdd(RouteAdd),
     RouteRemove(RouteRemove),
     GatewaySet(GatewaySet),
+    FirewallSet(FirewallSet<'a>),
+    FirewallGet(FirewallGet),
+    FirewallStatus(FirewallStatus),
+    FirewallFlows(FirewallFlows),
 }
 
 impl<'a> Request<'a> {
@@ -1678,6 +1895,10 @@ impl<'a> Request<'a> {
             RouteAdd::OP => RouteAdd::decode(message).map(Request::RouteAdd),
             RouteRemove::OP => RouteRemove::decode(message).map(Request::RouteRemove),
             GatewaySet::OP => GatewaySet::decode(message).map(Request::GatewaySet),
+            FirewallSet::OP => FirewallSet::decode(message).map(Request::FirewallSet),
+            FirewallGet::OP => FirewallGet::decode(message).map(Request::FirewallGet),
+            FirewallStatus::OP => FirewallStatus::decode(message).map(Request::FirewallStatus),
+            FirewallFlows::OP => FirewallFlows::decode(message).map(Request::FirewallFlows),
             _ => None,
         }
     }
@@ -1808,6 +2029,25 @@ mod written_tests {
         assert_eq!(GatewaySet::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::GatewaySet(sent)));
         assert_eq!(GatewaySet::decode(&out[..n + 1]), None);
+        let sent = FirewallSet { policy: 7, rules: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FirewallSet::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::FirewallSet(sent)));
+        let sent = FirewallGet;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FirewallGet::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::FirewallGet(sent)));
+        assert_eq!(FirewallGet::decode(&out[..n + 1]), None);
+        let sent = FirewallStatus;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FirewallStatus::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::FirewallStatus(sent)));
+        assert_eq!(FirewallStatus::decode(&out[..n + 1]), None);
+        let sent = FirewallFlows { from: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FirewallFlows::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::FirewallFlows(sent)));
+        assert_eq!(FirewallFlows::decode(&out[..n + 1]), None);
         let sent = Status { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Status::decode(&out[..n]), Some(sent));
@@ -1857,6 +2097,15 @@ mod written_tests {
         let sent = Rules { status: 7, rules: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Rules::decode(&out[..n]), Some(sent));
+        let sent = FirewallRules { status: 7, policy: 7, count: 7, rules: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FirewallRules::decode(&out[..n]), Some(sent));
+        let sent = FirewallCounts { status: 7, counts: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FirewallCounts::decode(&out[..n]), Some(sent));
+        let sent = FirewallFlowList { status: 7, next: 0x1234_5678, flows: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FirewallFlowList::decode(&out[..n]), Some(sent));
         let sent = Time { status: 7, now: 0x1234_5678_9abc_def0, moved: -3, stratum: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Time::decode(&out[..n]), Some(sent));

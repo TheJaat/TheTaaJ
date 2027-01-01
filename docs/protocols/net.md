@@ -280,6 +280,49 @@ net.admin's (K209): interface `interface`'s router from now on, the default by w
 
 Handles, in order: answer.
 
+## FirewallSet (request 40)
+
+The stateful firewall (K305, docs/design/firewall.md). net.admin's: the rules and policy from now on - `policy` is the listener policy (0 closed, 1 admin, 2 all; bit 7: log the policy's drops), `rules` FIREWALL_RULE_SIZE (56) bytes each, FIREWALL_RULES_MAX (64) at most. Answered Status: OK, NOT_ALLOWED, NO_ROOM or BAD_REQUEST.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 40 |
+| 1 | policy | u8 |
+| 2 | rules | bytes |
+
+Handles, in order: answer.
+
+## FirewallGet (request 41)
+
+The firewall's rules in force: answered FirewallRules.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 41 |
+
+Handles, in order: answer.
+
+## FirewallStatus (request 42)
+
+The firewall's counts: answered FirewallCounts.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 42 |
+
+Handles, in order: answer.
+
+## FirewallFlows (request 43)
+
+net.admin's: the firewall's flows from place `from` of its table: answered FirewallFlowList, or Status NOT_ALLOWED.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 43 |
+| 1 | from | u32 |
+
+Handles, in order: answer.
+
 ## Status (a reply)
 
 What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED, 11 NO_SUCH_ROUTE).
@@ -444,6 +487,36 @@ What FilterGet is answered: OK and the rules, 8 bytes each as in FilterSet.
 |---|---|---|
 | 0 | status | u8 |
 | 1 | rules | bytes |
+
+## FirewallRules (a reply)
+
+What FirewallGet is answered: OK, the policy, how many rules, the rules (56 bytes each), then each rule's count (u64 each).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | policy | u8 |
+| 2 | count | u8 |
+| 3 | rules | bytes |
+
+## FirewallCounts (a reply)
+
+What FirewallStatus is answered: OK and FIREWALL_COUNTS (11) counts, u64 each.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | counts | bytes |
+
+## FirewallFlowList (a reply)
+
+What FirewallFlows is answered: OK, the place to ask from next (0: no more), and the flows (56 bytes each).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | next | u32 |
+| 5 | flows | bytes |
 
 ## Time (a reply)
 

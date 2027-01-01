@@ -36,14 +36,15 @@ The full OS audit (`os-audit-1`, `docs/audit/full-os-audit.md`, networking) foun
   - `/etc/firewall` (section 9): the firewall is on from before the first frame, with the built-in rules and `listeners closed` (S9); the file is read at once, waiting up to 3 s for the file service; not there, it is looked for again every 10 s (waiting 100 ms each time, the loop waiting on it) until it answers, once. A file not there: the built-in rules. A damaged one: said, with its line, and `/etc/firewall.good` (the last good one, netfilter's, S8) taken instead; if that does not read either, fail closed. Rules set by an administrator (FilterSet, now; FirewallSet, item 3) before the file could be read settle it: the file is not read over them, and the listener policy is the built-in one.
   - The firewall's log printed, as `[net] firewall: ...`, at each of the service's ticks.
   - The stack's `on_link`: an interface with no address yet has no network to be outside of, so DHCP's first answer - from the server, to everyone - is let in by the DISCOVER's group flow (found by the new host test; without it every boot's DHCP would have failed).
+- The protocol (Not done item 3): `kernel/abi` (TheKernel 7b4b6736) names FIREWALL_SET 40, FIREWALL_GET 41, FIREWALL_STATUS 42, FIREWALL_FLOWS 43 and their sizes; `idl/net.idl` has the four requests and their three answers (FirewallRules, FirewallCounts, FirewallFlowList), and `make idl` wrote `protocols/` (`net.rs`, `net.h`), `docs/protocols/net.md` and `idl/abi.lock` (seven lines added, none changed; `make idl-check` passes). The service serves them: FirewallSet and FirewallFlows on net.admin only (S10), FirewallGet and FirewallStatus on any name (as `netinfo` and settings-net-1's page read). FirewallFlows answers at most 256 flows (14 KiB, within a message) and where to ask from next. The service checks at build time that abi's sizes are `net::firewall`'s. `taaj::net` (`user/src/net.rs`) has `firewall`, `set_firewall`, `firewall_status`, `firewall_flows`; its private `call` takes an answer buffer of any size, so the firewall's larger answers are read into the heap, not onto every caller's stack.
 
 ## Not done
 
 The firewall is **not yet in force**: nothing calls `net::firewall` yet. What remains, in order (the design's section 15 says which review finding each answers):
 
 1. ~~The stack's part~~: done, above.
-2. ~~The service's part~~: done, above; the four requests (40-43) are served with item 3.
-3. **ABI and protocol**: `kernel/abi` constants, `idl/net.idl`, `protocols/` regenerated, `taaj::net` client calls.
+2. ~~The service's part~~: done, above.
+3. ~~ABI and protocol~~: done, above.
 4. **`netfilter`**: the new words, `status`, `flows`, `listeners`, `log`, `insert`, `delete`, `default`; writing `/etc/firewall`; its manifest gets "files".
 5. **The tests that listen through plain "net"** type `netfilter in accept tcp port N` first (B4): tcp64 (`cnet serve 8000`), sshd64, git-ssh, tls, debugserver, lldb.
 6. **`firewall64-test`** (the design's section 14) and the existing net boots; the per-packet cost on netstress64 and netbench, before and after.

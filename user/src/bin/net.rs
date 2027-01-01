@@ -860,6 +860,15 @@ struct Service {
     said_closed: alloc::collections::BTreeSet<(u8, u16)>,
 }
 
+// The firewall's bytes as the protocol says them (K305): `net::firewall`
+// writes them, `abi::net` names their sizes.
+const _: () = assert!(protocol::FIREWALL_RULE_SIZE == net::firewall::RULE_SIZE);
+const _: () = assert!(protocol::FIREWALL_RULES_MAX == net::firewall::RULES_MAX);
+const _: () = assert!(protocol::FIREWALL_FLOW_SIZE == net::firewall::FLOW_SIZE);
+const _: () = assert!(protocol::FIREWALL_COUNTS == net::firewall::COUNTS);
+// (The largest answer, FIREWALL_FLOWS', within a message.)
+const _: () = assert!(5 + protocol::FIREWALL_FLOWS_AT_ONCE * protocol::FIREWALL_FLOW_SIZE <= abi::MESSAGE_MAX as usize);
+
 /// Where the firewall's rules stand (K305; docs/design/firewall.md,
 /// section 9).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2591,6 +2600,77 @@ impl Service {
                     Some(_) => protocol::NO_ROOM,
                 };
                 answer(reply, &[status]);
+            }
+            // The stateful firewall (K305). Changing it is net.admin's;
+            // its flows too (review S10: everyone's connections are not
+            // every program's to see).
+            (&[protocol::FIREWALL_SET, policy, ref rules @ ..], &[reply]) => {
+                let status = if !admin {
+                    protocol::NOT_ALLOWED
+                } else if rules.len() % protocol::FIREWALL_RULE_SIZE != 0 {
+                    protocol::BAD_REQUEST
+                } else if rules.len() / protocol::FIREWALL_RULE_SIZE > protocol::FIREWALL_RULES_MAX {
+                    protocol::NO_ROOM
+                } else {
+                    let decoded: Option<alloc::vec::Vec<_>> = rules.as_chunks::<{ protocol::FIREWALL_RULE_SIZE }>().0.iter().map(|bytes| net::firewall::Rule::from_bytes(bytes)).collect();
+                    match (net::firewall::Policy::from_byte(policy), decoded) {
+                        (Some(policy), Some(rules)) => {
+                            let count = rules.len();
+                            match self.stack.set_firewall(net::firewall::Config { policy, rules }) {
+                                Ok(()) => {
+                                    println!("[net] firewall: {count} rule{} now, listeners {}", if count == 1 { "" } else { "s" }, net::firewall::text::listeners_word(policy.listeners));
+                                    self.wall_set_by_hand();
+                                    self.said_closed.clear();
+                                    protocol::OK
+                                }
+                                Err(_) => protocol::BAD_REQUEST,
+                            }
+                        }
+                        _ => protocol::BAD_REQUEST,
+                    }
+                };
+                answer(reply, &[status]);
+            }
+            ([protocol::FIREWALL_GET], &[reply]) => {
+                let mut message = alloc::vec![protocol::OK];
+                match self.stack.firewall() {
+                    Some((config, hits)) => {
+                        message.push(config.policy.to_byte());
+                        message.push(config.rules.len() as u8);
+                        for rule in &config.rules {
+                            message.extend_from_slice(&rule.to_bytes());
+                        }
+                        for hit in hits {
+                            message.extend_from_slice(&hit.to_le_bytes());
+                        }
+                    }
+                    // (Off: never, once the service has started; as "all
+                    // let in", no rules.)
+                    None => message.extend_from_slice(&[net::firewall::Policy { listeners: net::firewall::Listeners::All, log: false }.to_byte(), 0]),
+                }
+                answer(reply, &message);
+            }
+            ([protocol::FIREWALL_STATUS], &[reply]) => {
+                let mut message = alloc::vec![protocol::OK];
+                for count in self.stack.firewall_counts().to_array() {
+                    message.extend_from_slice(&count.to_le_bytes());
+                }
+                answer(reply, &message);
+            }
+            (&[protocol::FIREWALL_FLOWS, a, b, c, d], &[reply]) => {
+                if !admin {
+                    answer(reply, &[protocol::NOT_ALLOWED]);
+                } else {
+                    let from = u32::from_le_bytes([a, b, c, d]) as usize;
+                    let (flows, next) = self.stack.firewall_flows(from, protocol::FIREWALL_FLOWS_AT_ONCE, taaj::ticks() * MS_PER_TICK);
+                    let next = next.and_then(|next| u32::try_from(next).ok()).unwrap_or(0);
+                    let mut message = alloc::vec![protocol::OK];
+                    message.extend_from_slice(&next.to_le_bytes());
+                    for flow in &flows {
+                        message.extend_from_slice(&flow.to_bytes());
+                    }
+                    answer(reply, &message);
+                }
             }
             ([protocol::INFO], &[reply]) => {
                 // And after the Info, the shards (K203 step 3): how many,

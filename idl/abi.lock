@@ -1080,3 +1080,10 @@ imaged 5 LoadFile 5 version:u16 flags:u16 count:u8 length:u16 name:text &answer 
 power 2 CanSuspend 18 &answer
 power 2 SuspendAbility reply can:u8
 window 1 DeskPicture reply kind:u8 width:u32 height:u32 fit:u8 &memory
+net 1 FirewallSet 40 policy:u8 rules:bytes &answer
+net 1 FirewallGet 41 &answer
+net 1 FirewallStatus 42 &answer
+net 1 FirewallFlows 43 from:u32 &answer
+net 1 FirewallRules reply status:u8 policy:u8 count:u8 rules:bytes
+net 1 FirewallCounts reply status:u8 counts:bytes
+net 1 FirewallFlowList reply status:u8 next:u32 flows:bytes
