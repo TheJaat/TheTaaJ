@@ -7710,6 +7710,19 @@ $(eval $(call webkit-port,freetype,libpng64 brotli64,libpng-aarch64 brotli-aarch
 # host, which goes on the test disk. Emulated (AArch64), the test's
 # dictionary breaks and collation take a while.
 $(eval $(call webkit-port,icu,,,icudt79l.dat,,20,c++))
+# JavaScriptCore's shell, jsc (webkit-1 phase 3, docs/design/jsc.md):
+# WPE WebKit's release built as CMake's JSCOnly port, static, LLInt only
+# (no JIT, no WebAssembly), libpas with Gigacage, on ICU, in C++, with
+# ports/webkit/webkit.patch. jsc-host builds the same shell for the host
+# (tools/build-jsc.sh host), which picks the test slices' expected
+# results and is LLInt's speed reference. The test (ports/jsc/jsc-test.c)
+# runs our scripts, the collector's many-thread stress, a slice of JSC's
+# stress tests and of test262 and the benchmarks, with jsc and ICU's data
+# on the disk (testdata/).
+.PHONY: jsc-host
+jsc-host:
+	@tools/build-jsc.sh host $(BUILD_DIR)/jsc/host
+$(eval $(call webkit-port,jsc,icu64 jsc-host,icu-aarch64 jsc-host,testdata,programs,120,c++))
 # HarfBuzz 15.2.0 (ports/harfbuzz): text shaping, on ICU, in C++;
 # upstream's shaping tests and their fonts, its fuzzing corpus and its
 # MATH test font (testdata/, kept as directories) on the test disk.

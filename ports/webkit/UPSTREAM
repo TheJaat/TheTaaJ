@@ -1,0 +1,53 @@
+WPE WebKit 2.54.6 - the WebKit engine's WPE port, by the WebKit project
+(Apple, Igalia, Sony and others). Licences, as each file's header says:
+JavaScriptCore, WTF and bmalloc (libpas among it) are BSD-style (Apple's
+two-clause) and, for parts of JavaScriptCore's runtime from KJS, LGPL
+2.1 or later (Source/JavaScriptCore/COPYING.LIB); WTF carries code under
+the licences in Source/WTF/LICENSE-LLVM.txt, LICENSE-dragonbox.txt,
+LICENSE-libc++.txt and LICENSE-simde.txt. These files go with anything
+that ships jsc. (The disassemblers' and mimalloc's licences are not
+needed: neither is built.)
+
+  from     https://wpewebkit.org/releases/wpewebkit-2.54.6.tar.xz
+           sha256 4f13364740c9fb2d406fb838f5d0369cfc7e9e8037fee5f42b3c7283ac36ffcb
+           (the .sums file beside it agrees; it is from the same server,
+           a checksum and not a signature: docs/design/webkit.md section 1)
+  tests    JSTests and PerformanceTests from https://github.com/WebKit/WebKit.git
+           at the tag wpewebkit-2.54.6, commit
+           3f1dfdf6ae597b63ac06e648857e7bb259fd6767 (the release's tarball
+           has neither), fetched by tools/build-jsc.sh into host-tools/
+
+Phase 3 of the port (docs/design/jsc.md) builds JavaScriptCore's shell,
+jsc, alone: CMake's JSCOnly port, static, LLInt only (no JIT, DFG, FTL,
+WebAssembly or sampling profiler), libpas with Gigacage, on ICU 79
+(ports/icu). tools/build-jsc.sh unpacks only the parts it needs and
+applies webkit.patch, made with `git diff` against the pristine
+release: every change is under OS(TAAJ), BOS(TAAJ) or PAS_OS_TAAJ,
+which -D__TAAJ__ turns on (clang's none-elf targets name no OS), and
+nothing changes on Linux. What it changes, and why, is
+docs/design/jsc.md's table (section 2); in short:
+
+- the OS named: PlatformOS.h, BPlatform.h, pas_platform.h, InlineASM.h
+  (ELF symbols and labels), the offline assembler's ARM64 GOT arm and
+  its ELF output (JavaScriptCore/CMakeLists.txt), LLInt's opcode labels
+  (ELF .size needs them);
+- threads: the suspend handler copies the callee-saved registers into
+  TheTaaJ's PlatformRegisters (ThreadingPOSIX.cpp, PlatformRegisters.h),
+  as libc may run a handler with no saved context; GC markers at most 4
+  (Options.cpp); libpas's lock on TheTaaJ's futex (taaj/futex.h);
+- time and the machine: CLOCK_MONOTONIC for the monotonic and
+  continuous clocks, getrusage(RUSAGE_THREAD), sysconf, getrlimit for
+  the memory size, getentropy for randomness (no /dev/urandom);
+- memory: aligned reservations by taaj_mmap_aligned (the Gigacage's 64
+  GiB, the structure heap), MAP_NORESERVE, MADV_DONTNEED to decommit and
+  zero (TheTaaJ's MEMORY_DISCARD), no mincore, all pages counted
+  committed; the configuration pages frozen for good by taaj_freeze
+  (WTFConfig.cpp); the environment switches that would turn the Gigacage
+  or libpas off are not read;
+- jsc: ICU's data mapped from TAAJ_ICU_DATA before any ICU call, and
+  the most threads it had printed at exit when TAAJ_JSC_THREADS=1.
+
+To move to a new point release: unpack it into a git repository
+(commit it pristine), apply webkit.patch with --fuzz=0, fix what does
+not apply, regenerate the patch with `git diff`, and run
+`make jsc64-test jsc-aarch64-test`.

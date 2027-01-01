@@ -1,0 +1,12 @@
+# differences.txt - tests of jsc's boot slices (build/jsc/tests/manifest.txt,
+# by ports/jsc/select-tests.py) that pass on the host's jsc and must fail in
+# the boot, each with its reason: tools/build-jsc.sh marks them "fail" when
+# it puts the manifest on the test disk, and refuses a name not in it.
+#
+# ICU 79 (TheTaaJ's) puts the Julian calendar before a Gregorian change
+# set at ECMAScript's first day (IntlDateTimeFormat.cpp asks for that), so
+# a plain date 12 hours earlier, -271821-04-19 at noon, is formatted as the
+# Julian 11/19/271817 BC; the host's ICU 78 gave the Gregorian date. The
+# same plain dates a day later format alike on both.
+test/intl402/DateTimeFormat/prototype/format/temporal-objects-no-time-clip.js
+test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-objects-no-time-clip.js

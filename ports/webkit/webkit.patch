@@ -1,0 +1,1094 @@
+diff --git a/Source/JavaScriptCore/CMakeLists.txt b/Source/JavaScriptCore/CMakeLists.txt
+index 14cfc58..3b95e15 100644
+--- a/Source/JavaScriptCore/CMakeLists.txt
++++ b/Source/JavaScriptCore/CMakeLists.txt
+@@ -220,7 +220,7 @@ set(BUILD_VARIANTS
+ set(OFFLINE_ASM_INCLUDE_DIRS "")
+ set(OFFLINE_ASM_ARGS "")
+ set(OFFLINE_ASM_FORMAT_ARGS "")
+-if (CMAKE_SYSTEM_NAME MATCHES "Linux")
++if (CMAKE_SYSTEM_NAME MATCHES "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "TheTaaJ")
+     list(APPEND OFFLINE_ASM_FORMAT_ARGS --binary-format=ELF)
+ endif ()
+ if (MSVC AND NOT ENABLE_C_LOOP)
+diff --git a/Source/JavaScriptCore/assembler/ARM64Assembler.h b/Source/JavaScriptCore/assembler/ARM64Assembler.h
+index 206dc41..b7b6e00 100644
+--- a/Source/JavaScriptCore/assembler/ARM64Assembler.h
++++ b/Source/JavaScriptCore/assembler/ARM64Assembler.h
+@@ -4036,6 +4036,9 @@ public:
+         linuxPageFlush(current, end);
+ #elif OS(WINDOWS)
+         FlushInstructionCache(GetCurrentProcess(), code, size);
++#elif OS(TAAJ)
++        // libc's __clear_cache (no JIT is built: this is never reached).
++        __builtin___clear_cache(static_cast<char*>(code), static_cast<char*>(code) + size);
+ #else
+ #error "The cacheFlush support is missing on this platform."
+ #endif
+diff --git a/Source/JavaScriptCore/heap/BlockDirectory.cpp b/Source/JavaScriptCore/heap/BlockDirectory.cpp
+index c069adc..968e4ee 100644
+--- a/Source/JavaScriptCore/heap/BlockDirectory.cpp
++++ b/Source/JavaScriptCore/heap/BlockDirectory.cpp
+@@ -69,7 +69,8 @@ void BlockDirectory::updatePercentageOfPagedOutPages(SimpleStats& stats)
+     // FIXME: We should figure out a solution for Windows and PlayStation.
+     // QNX doesn't have mincore(), though the information can be had. But since all mapped
+     // pages are resident, does it matter?
+-#if OS(UNIX) && !PLATFORM(PLAYSTATION) && !OS(QNX) && !OS(HAIKU)
++    // TheTaaJ has no mincore either, and its reserved memory is never paged out.
++#if OS(UNIX) && !PLATFORM(PLAYSTATION) && !OS(QNX) && !OS(HAIKU) && !OS(TAAJ)
+     size_t pageSize = WTF::pageSize();
+     ASSERT(!(MarkedBlock::blockSize % pageSize));
+     auto numberOfPagesInMarkedBlock = MarkedBlock::blockSize / pageSize;
+diff --git a/Source/JavaScriptCore/jsc.cpp b/Source/JavaScriptCore/jsc.cpp
+index cf78648..7924db9 100644
+--- a/Source/JavaScriptCore/jsc.cpp
++++ b/Source/JavaScriptCore/jsc.cpp
+@@ -3642,10 +3642,68 @@ static void startTimeoutThreadIfNeeded(VM& vm)
+     startTimeoutTimer(timeoutDuration);
+ }
+ 
++#if OS(TAAJ)
++#include <fcntl.h>
++#include <pthread.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unicode/putil.h>
++#include <unicode/udata.h>
++#include <unistd.h>
++
++// TheTaaJ: ICU's data is one file, mapped read-only and given to ICU
++// before any other call (ports/icu/UPSTREAM says why each call is
++// there): TAAJ_ICU_DATA names it, else /share/icu/icudt79l.dat. ICU
++// checks the data's header, not its table of contents: the file is
++// trusted, as a shell's environment is (a Web process takes only the
++// system's path).
++static void taajLoadICUData()
++{
++    const char* path = getenv("TAAJ_ICU_DATA");
++    if (!path || !*path)
++        path = "/share/icu/icudt79l.dat";
++    int fd = open(path, O_RDONLY | O_CLOEXEC);
++    struct stat status { };
++    // A regular file, at least a page: ICU's header and table of
++    // contents, and nothing that grows or ends while mapped.
++    if (fd < 0 || fstat(fd, &status) || !S_ISREG(status.st_mode) || status.st_size < 4096) {
++        fprintf(stderr, "jsc: no ICU data at %s\n", path);
++        exit(EXIT_FAILURE);
++    }
++    void* mapping = mmap(nullptr, static_cast<size_t>(status.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
++    close(fd);
++    if (mapping == MAP_FAILED) {
++        fprintf(stderr, "jsc: cannot map the ICU data at %s\n", path);
++        exit(EXIT_FAILURE);
++    }
++    UErrorCode error = U_ZERO_ERROR;
++    u_setDataDirectory("");
++    u_setTimeZoneFilesDirectory("", &error);
++    udata_setCommonData(mapping, &error);
++    udata_setFileAccess(UDATA_NO_FILES, &error);
++    if (U_FAILURE(error)) {
++        fprintf(stderr, "jsc: ICU refused its data (%s)\n", u_errorName(error));
++        exit(EXIT_FAILURE);
++    }
++}
++
++// TAAJ_JSC_THREADS=1: the most threads the process had at once, at its
++// exit, for the boot test's thread check (docs/design/jsc.md section 5).
++static void taajReportThreads()
++{
++    fprintf(stderr, "jsc-threads-peak %u\n", taaj_threads_peak());
++}
++#endif
++
+ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+ 
+ int main(int argc, char** argv)
+ {
++#if OS(TAAJ)
++    taajLoadICUData();
++    if (const char* report = getenv("TAAJ_JSC_THREADS"); report && !strcmp(report, "1"))
++        atexit(taajReportThreads);
++#endif
+ #if OS(DARWIN)
+ #if __has_include(<libproc.h>)
+     // Let the kernel kill us when OOM
+@@ -4639,7 +4697,7 @@ int jscmain(int argc, char** argv)
+         enableSuperSampler();
+ 
+     bool gigacageDisableRequested = false;
+-#if GIGACAGE_ENABLED && !OS(WINDOWS)
++#if GIGACAGE_ENABLED && !OS(WINDOWS) && !OS(TAAJ)
+     if (char* gigacageEnabled = getenv("GIGACAGE_ENABLED")) {
+         if (!strcasecmp(gigacageEnabled, "no") || !strcasecmp(gigacageEnabled, "false") || !strcasecmp(gigacageEnabled, "0"))
+             gigacageDisableRequested = true;
+diff --git a/Source/JavaScriptCore/llint/LowLevelInterpreter.cpp b/Source/JavaScriptCore/llint/LowLevelInterpreter.cpp
+index dd0b44d..fab9338 100644
+--- a/Source/JavaScriptCore/llint/LowLevelInterpreter.cpp
++++ b/Source/JavaScriptCore/llint/LowLevelInterpreter.cpp
+@@ -637,7 +637,8 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+     LOCAL_LABEL_STRING(label) ":\n" \
+     OFFLINE_ASM_ALT_GLOBAL_LABEL(label)
+ 
+-#if OS(LINUX)
++// TheTaaJ too: the ELF format's .size directives name these labels.
++#if OS(LINUX) || OS(TAAJ)
+ #define OFFLINE_ASM_OPCODE_DEBUG_LABEL(label)  #label ":\n"
+ #else
+ #define OFFLINE_ASM_OPCODE_DEBUG_LABEL(label)
+diff --git a/Source/JavaScriptCore/offlineasm/arm64.rb b/Source/JavaScriptCore/offlineasm/arm64.rb
+index e792bb0..d0305e9 100644
+--- a/Source/JavaScriptCore/offlineasm/arm64.rb
++++ b/Source/JavaScriptCore/offlineasm/arm64.rb
+@@ -1458,8 +1458,8 @@ class Instruction
+             $asm.puts "ldr #{operands[1].arm64Operand(:quad)}, [#{operands[1].arm64Operand(:quad)}, #{operands[0].asmLabel}@GOTPAGEOFF]"
+             $asm.putStr("#endif")
+ 
+-            # On Linux, use ELF GOT relocation specifiers.
+-            $asm.putStr("#elif OS(LINUX)")
++            # On Linux and TheTaaJ, use ELF GOT relocation specifiers.
++            $asm.putStr("#elif OS(LINUX) || OS(TAAJ)")
+ 
+             $asm.puts "adrp #{operands[1].arm64Operand(:quad)}, :got:#{operands[0].asmLabel}"
+             $asm.putStr("#if CPU(ADDRESS32)")
+diff --git a/Source/JavaScriptCore/runtime/Options.cpp b/Source/JavaScriptCore/runtime/Options.cpp
+index 683bc60..9f69279 100644
+--- a/Source/JavaScriptCore/runtime/Options.cpp
++++ b/Source/JavaScriptCore/runtime/Options.cpp
+@@ -65,6 +65,8 @@
+ #if OS(LINUX)
+ #include <unistd.h>
+ extern "C" char **environ;
++#elif OS(TAAJ)
++#include <unistd.h>
+ #endif
+ 
+ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+@@ -455,6 +457,11 @@ int32_t Options::computePriorityDeltaOfWorkerThreads(int32_t twoCorePriorityDelt
+ 
+ unsigned Options::computeNumberOfGCMarkers(unsigned maxNumberOfGCMarkers)
+ {
++#if OS(TAAJ)
++    // TheTaaJ's libc has room for 63 threads besides the first; JSC's
++    // helpers stay well under it (docs/design/jsc.md section 5).
++    maxNumberOfGCMarkers = std::min(maxNumberOfGCMarkers, 4u);
++#endif
+     return computeNumberOfWorkerThreads(maxNumberOfGCMarkers);
+ }
+ 
+@@ -806,6 +813,12 @@ void Options::notifyOptionsChanged()
+     if (thresholdForGlobalLexicalBindingEpoch == 0 || thresholdForGlobalLexicalBindingEpoch == 1)
+         Options::thresholdForGlobalLexicalBindingEpoch() = UINT_MAX;
+ 
++#if OS(TAAJ)
++    // The thread budget (computeNumberOfGCMarkers) holds for markers
++    // asked for by JSC_numberOfGCMarkers or an argument too.
++    Options::numberOfGCMarkers() = std::min(Options::numberOfGCMarkers(), 4u);
++#endif
++
+ #if !ENABLE(OFFLINE_ASM_ALT_ENTRY)
+     if (Options::useGdbJITInfo())
+         dataLogLn("useGdbJITInfo should be used with OFFLINE_ASM_ALT_ENTRY");
+@@ -1101,7 +1114,7 @@ void Options::initializeWithOptionsCustomization(const ScopedLambda<void()>& opt
+             // Allow environment vars to override options if applicable.
+             // The env var should be the name of the option prefixed with
+             // "JSC_".
+-#if PLATFORM(COCOA) || OS(LINUX)
++#if PLATFORM(COCOA) || OS(LINUX) || OS(TAAJ)
+             bool hasBadOptions = false;
+ #if PLATFORM(COCOA)
+             char** envp = *_NSGetEnviron();
+@@ -1120,7 +1133,7 @@ void Options::initializeWithOptionsCustomization(const ScopedLambda<void()>& opt
+             }
+             if (hasBadOptions && Options::validateOptions())
+                 CRASH();
+-#endif // PLATFORM(COCOA) || OS(LINUX)
++#endif // PLATFORM(COCOA) || OS(LINUX) || OS(TAAJ)
+ 
+ #if !PLATFORM(COCOA)
+ #define OVERRIDE_OPTION_WITH_HEURISTICS(type_, name_, defaultValue_, availability_, description_) \
+diff --git a/Source/WTF/wtf/AvailableMemory.cpp b/Source/WTF/wtf/AvailableMemory.cpp
+index 95ea4ab..ea4258e 100644
+--- a/Source/WTF/wtf/AvailableMemory.cpp
++++ b/Source/WTF/wtf/AvailableMemory.cpp
+@@ -50,6 +50,8 @@
+ #include <sys/sysctl.h>
+ #include <sys/types.h>
+ #include <sys/user.h>
++#elif OS(TAAJ)
++#include <sys/resource.h>
+ #endif
+ #include <unistd.h>
+ #elif OS(WINDOWS)
+@@ -154,6 +156,14 @@ static size_t computeAvailableMemory()
+     if (!sysinfo(&info))
+         return info.totalram * info.mem_unit;
+     return availableMemoryGuess;
++#elif OS(TAAJ)
++    // The kernel's memory limit for this process (MEMORY_LIMIT): what it
++    // may use, which is what the collector's heuristics want. TheTaaJ
++    // has no _SC_PHYS_PAGES.
++    struct rlimit limit { };
++    if (getrlimit(RLIMIT_AS, &limit) || !limit.rlim_cur || limit.rlim_cur == RLIM_INFINITY)
++        return availableMemoryGuess;
++    return static_cast<size_t>(limit.rlim_cur);
+ #elif OS(UNIX) || OS(HAIKU)
+     long pages = sysconf(_SC_PHYS_PAGES);
+     long pageSize = sysconf(_SC_PAGE_SIZE);
+@@ -182,7 +192,7 @@ size_t availableMemory()
+     return availableMemory;
+ }
+ 
+-#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD)
++#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD) || OS(TAAJ)
+ MemoryStatus memoryStatus()
+ {
+ #if PLATFORM(IOS_FAMILY)
+@@ -204,6 +214,10 @@ MemoryStatus memoryStatus()
+     size_t memoryFootprint = 0;
+     if (!sysctl(mib.data(), mib.size(), &info, &infolen, nullptr, 0))
+         memoryFootprint = static_cast<size_t>(info.ki_rssize) * pageSize();
++#elif OS(TAAJ)
++    // TheTaaJ's libc has no call for the kernel's MEMORY_USED yet: a
++    // footprint of 0, as generic systems report.
++    size_t memoryFootprint = 0;
+ #endif
+ 
+     double percentInUse = static_cast<double>(memoryFootprint) / static_cast<double>(availableMemory());
+diff --git a/Source/WTF/wtf/AvailableMemory.h b/Source/WTF/wtf/AvailableMemory.h
+index 3a1b4ad..58adc0f 100644
+--- a/Source/WTF/wtf/AvailableMemory.h
++++ b/Source/WTF/wtf/AvailableMemory.h
+@@ -32,7 +32,7 @@ namespace WTF {
+ 
+ WTF_EXPORT_PRIVATE size_t availableMemory();
+ 
+-#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD)
++#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD) || OS(TAAJ)
+ struct MemoryStatus {
+     MemoryStatus(size_t memoryFootprint, double percentAvailableMemoryInUse)
+         : memoryFootprint(memoryFootprint)
+diff --git a/Source/WTF/wtf/CurrentTime.cpp b/Source/WTF/wtf/CurrentTime.cpp
+index f4b97e5..f955162 100644
+--- a/Source/WTF/wtf/CurrentTime.cpp
++++ b/Source/WTF/wtf/CurrentTime.cpp
+@@ -303,7 +303,7 @@ MonotonicTime MonotonicTime::now()
+     return fromMachAbsoluteTime(mach_absolute_time());
+ #elif OS(FUCHSIA)
+     return fromRawSeconds(zx_clock_get_monotonic() / static_cast<double>(ZX_SEC(1)));
+-#elif OS(LINUX) || OS(FREEBSD) || OS(OPENBSD) || OS(NETBSD)
++#elif OS(LINUX) || OS(FREEBSD) || OS(OPENBSD) || OS(NETBSD) || OS(TAAJ)
+     struct timespec ts { };
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+@@ -348,6 +348,11 @@ ContinuousTime ContinuousTime::now()
+     struct timespec ts { };
+     clock_gettime(CLOCK_BOOTTIME, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
++#elif OS(TAAJ)
++    // TheTaaJ's one monotonic clock (no CLOCK_BOOTTIME).
++    struct timespec ts { };
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+ #else
+     static double lastTime = 0;
+     double currentTimeNow = currentTime();
+@@ -366,6 +371,11 @@ ContinuousApproximateTime ContinuousApproximateTime::now()
+     struct timespec ts { };
+     clock_gettime(CLOCK_BOOTTIME, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
++#elif OS(TAAJ)
++    // TheTaaJ's one monotonic clock (no CLOCK_BOOTTIME).
++    struct timespec ts { };
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+ #else
+     static double lastTime = 0;
+     double currentTimeNow = currentTime();
+diff --git a/Source/WTF/wtf/InlineASM.h b/Source/WTF/wtf/InlineASM.h
+index 2937c45..7f6cd72 100644
+--- a/Source/WTF/wtf/InlineASM.h
++++ b/Source/WTF/wtf/InlineASM.h
+@@ -70,7 +70,8 @@
+     || OS(HPUX)                \
+     || OS(NETBSD)              \
+     || OS(OPENBSD)             \
+-    || OS(QNX)
++    || OS(QNX)                 \
++    || OS(TAAJ)
+     // ELF platform
+ #define HIDE_SYMBOL(name) ".hidden " #name
+ #else
+@@ -90,6 +91,7 @@
+     || OS(HURD)                \
+     || OS(NETBSD)              \
+     || OS(QNX)                 \
++    || OS(TAAJ)                \
+     || OS(WINDOWS)
+     // GNU as-compatible syntax.
+ #define LOCAL_LABEL_STRING(name) ".L" #name
+diff --git a/Source/WTF/wtf/NumberOfCores.cpp b/Source/WTF/wtf/NumberOfCores.cpp
+index 74e17da..94fad8c 100644
+--- a/Source/WTF/wtf/NumberOfCores.cpp
++++ b/Source/WTF/wtf/NumberOfCores.cpp
+@@ -33,7 +33,7 @@
+ 
+ #if OS(DARWIN)
+ #include <sys/sysctl.h>
+-#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
++#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU) || OS(TAAJ)
+ #include <unistd.h>
+ #elif OS(QNX)
+ #include <sys/syspage.h>
+@@ -75,7 +75,7 @@ int numberOfProcessorCores()
+     int sysctlResult = sysctl(name.data(), name.size(), &result, &length, 0, 0);
+ 
+     s_numberOfCores = sysctlResult < 0 ? defaultIfUnavailable : result;
+-#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
++#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU) || OS(TAAJ)
+     long sysconfResult = sysconf(_SC_NPROCESSORS_ONLN);
+ 
+     s_numberOfCores = sysconfResult < 0 ? defaultIfUnavailable : static_cast<int>(sysconfResult);
+diff --git a/Source/WTF/wtf/PlatformOS.h b/Source/WTF/wtf/PlatformOS.h
+index e3184e9..e9c5a92 100644
+--- a/Source/WTF/wtf/PlatformOS.h
++++ b/Source/WTF/wtf/PlatformOS.h
+@@ -126,6 +126,12 @@
+ #define WTF_OS_QNX 1
+ #endif
+ 
++/* OS(TAAJ) - TheTaaJ (its compiler targets are "none-elf": the
++   toolchain defines __TAAJ__). Not Linux: each arm is its own. */
++#if defined(__TAAJ__)
++#define WTF_OS_TAAJ 1
++#endif
++
+ /* OS(WINDOWS) - Any version of Windows */
+ #if defined(WIN32) || defined(_WIN32)
+ #define WTF_OS_WINDOWS 1
+@@ -142,6 +148,7 @@
+     || OS(LINUX)            \
+     || OS(NETBSD)           \
+     || OS(OPENBSD)          \
++    || OS(TAAJ)             \
+     || defined(unix)        \
+     || defined(__unix)      \
+     || defined(__unix__)
+diff --git a/Source/WTF/wtf/PlatformRegisters.h b/Source/WTF/wtf/PlatformRegisters.h
+index 37efb86..16c9a29 100644
+--- a/Source/WTF/wtf/PlatformRegisters.h
++++ b/Source/WTF/wtf/PlatformRegisters.h
+@@ -39,6 +39,8 @@
+ typedef ucontext_t mcontext_t;
+ #elif OS(QNX)
+ #include <ucontext.h>
++#elif OS(TAAJ)
++#include <stdint.h>
+ #else
+ #include <sys/ucontext.h>
+ #endif
+@@ -89,6 +91,29 @@ inline PlatformRegisters& registersFromUContext(ucontext_t* ucontext)
+ #endif
+ }
+ 
++#elif OS(TAAJ)
++
++// TheTaaJ has no ucontext.h, and libc runs a handler with no saved
++// context when it delivers a signal itself (a signal unblocked, or one
++// deferred while the thread held a lock of libc's). So the suspend
++// handler copies every callee-saved register here with its stack
++// pointer, and the collector scans this copy with the stack (the
++// integer callee-saved registers, then the low halves of AArch64's
++// d8-d15, which a compiler may use to keep a pointer). Caller-saved
++// registers are dead across the calls that led to the handler.
++#if CPU(X86_64)
++static constexpr size_t numberOfCalleeSavedRegisters = 6; // rbx, rbp, r12-r15
++#elif CPU(ARM64)
++static constexpr size_t numberOfCalleeSavedRegisters = 19; // x19-x29, d8-d15
++#else
++#error "TheTaaJ's PlatformRegisters: x86_64 or ARM64 only"
++#endif
++
++struct PlatformRegisters {
++    void* stackPointer;
++    uintptr_t calleeSaved[numberOfCalleeSavedRegisters];
++};
++
+ #else
+ 
+ struct PlatformRegisters {
+diff --git a/Source/WTF/wtf/RandomDevice.cpp b/Source/WTF/wtf/RandomDevice.cpp
+index 95921fd..ee8c929 100644
+--- a/Source/WTF/wtf/RandomDevice.cpp
++++ b/Source/WTF/wtf/RandomDevice.cpp
+@@ -29,7 +29,7 @@
+ 
+ #include <stdlib.h>
+ 
+-#if !OS(DARWIN) && !OS(FUCHSIA) && OS(UNIX)
++#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(TAAJ) && OS(UNIX)
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <unistd.h>
+@@ -49,9 +49,13 @@
+ #include <zircon/syscalls.h>
+ #endif
+ 
++#if OS(TAAJ)
++#include <unistd.h>
++#endif
++
+ namespace WTF {
+ 
+-#if !OS(DARWIN) && !OS(FUCHSIA) && OS(UNIX)
++#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(TAAJ) && OS(UNIX)
+ NEVER_INLINE NO_RETURN_DUE_TO_CRASH static void crashUnableToOpenURandom()
+ {
+     CRASH();
+@@ -63,7 +67,7 @@ NEVER_INLINE NO_RETURN_DUE_TO_CRASH static void crashUnableToReadFromURandom()
+ }
+ #endif
+ 
+-#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS)
++#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS) && !OS(TAAJ)
+ RandomDevice::RandomDevice()
+ {
+     int ret = 0;
+@@ -76,7 +80,7 @@ RandomDevice::RandomDevice()
+ }
+ #endif
+ 
+-#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS)
++#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS) && !OS(TAAJ)
+ RandomDevice::~RandomDevice()
+ {
+     close(m_fd);
+@@ -91,6 +95,15 @@ void RandomDevice::cryptographicallyRandomValues(std::span<uint8_t> buffer)
+     RELEASE_ASSERT(!CCRandomGenerateBytes(buffer.data(), buffer.size()));
+ #elif OS(FUCHSIA)
+     zx_cprng_draw(buffer.data(), buffer.size());
++#elif OS(TAAJ)
++    // getentropy, TheTaaJ's one source of randomness: a Web process has
++    // no files, so no /dev/urandom. At most 256 bytes a call; a failure
++    // crashes, as the /dev/urandom arm's does.
++    for (size_t done = 0; done < buffer.size();) {
++        size_t piece = std::min<size_t>(buffer.size() - done, 256);
++        RELEASE_ASSERT(!getentropy(buffer.subspan(done, piece).data(), piece));
++        done += piece;
++    }
+ #elif OS(UNIX)
+     ssize_t amountRead = 0;
+     while (static_cast<size_t>(amountRead) < buffer.size()) {
+diff --git a/Source/WTF/wtf/RandomDevice.h b/Source/WTF/wtf/RandomDevice.h
+index ce4af34..cdc7723 100644
+--- a/Source/WTF/wtf/RandomDevice.h
++++ b/Source/WTF/wtf/RandomDevice.h
+@@ -36,7 +36,7 @@ class RandomDevice {
+     WTF_MAKE_NONCOPYABLE(RandomDevice);
+     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(RandomDevice);
+ public:
+-#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS)
++#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS) || OS(TAAJ)
+     RandomDevice() = default;
+ #else
+     RandomDevice();
+@@ -49,7 +49,7 @@ public:
+     void cryptographicallyRandomValues(std::span<uint8_t> buffer);
+ 
+ private:
+-#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS)
++#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS) || OS(TAAJ)
+ #elif OS(UNIX)
+     int m_fd { -1 };
+ #else
+diff --git a/Source/WTF/wtf/WTFConfig.cpp b/Source/WTF/wtf/WTFConfig.cpp
+index 253b682..4a628b1 100644
+--- a/Source/WTF/wtf/WTFConfig.cpp
++++ b/Source/WTF/wtf/WTFConfig.cpp
+@@ -50,7 +50,7 @@
+ #if PLATFORM(COCOA)
+ #include <wtf/spi/cocoa/MachVMSPI.h>
+ #include <mach/mach.h>
+-#elif OS(LINUX)
++#elif OS(LINUX) || OS(TAAJ)
+ #include <sys/mman.h>
+ #endif
+ 
+@@ -226,6 +226,11 @@ void permanentlyFreezePages(void* base, size_t size, FreezePagePermission permis
+     result = vm_protect(mach_task_self(), reinterpret_cast<vm_address_t>(base), size, UpdateMaximumPermission, permission == FreezePagePermission::ReadOnly ? VM_PROT_READ : VM_PROT_NONE);
+ #elif OS(LINUX)
+     result = mprotect(base, size, permission == FreezePagePermission::ReadOnly ? PROT_READ : PROT_NONE);
++#elif OS(TAAJ)
++    // For good: no call makes these pages writable again (the kernel's
++    // MEMORY_PROTECT with FROZEN; they are the image's .data or .bss,
++    // which mprotect does not take).
++    result = taaj_freeze(base, size, permission == FreezePagePermission::ReadOnly ? PROT_READ : PROT_NONE);
+ #else
+     // FIXME: Implement equivalent for Windows, maybe with VirtualProtect.
+     // Also need to fix WebKitTestRunner.
+diff --git a/Source/WTF/wtf/posix/CPUTimePOSIX.cpp b/Source/WTF/wtf/posix/CPUTimePOSIX.cpp
+index 6638403..5be84bc 100644
+--- a/Source/WTF/wtf/posix/CPUTimePOSIX.cpp
++++ b/Source/WTF/wtf/posix/CPUTimePOSIX.cpp
+@@ -46,10 +46,21 @@ std::optional<CPUTime> CPUTime::get()
+ 
+ Seconds CPUTime::forCurrentThread()
+ {
++#if OS(TAAJ)
++    // TheTaaJ's kernel keeps no thread's CPU time, and its libc has no
++    // CLOCK_THREAD_CPUTIME_ID: RUSAGE_THREAD gives the process's time,
++    // never less than the thread's, so a watchdog that reads it ends a
++    // script early, never late.
++    struct rusage resource { };
++    int ret = getrusage(RUSAGE_THREAD, &resource);
++    RELEASE_ASSERT(!ret);
++    return timevalToSeconds(resource.ru_utime) + timevalToSeconds(resource.ru_stime);
++#else
+     struct timespec ts { };
+     int ret = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+     RELEASE_ASSERT(!ret);
+     return Seconds(ts.tv_sec) + Seconds::fromNanoseconds(ts.tv_nsec);
++#endif
+ }
+ 
+ }
+diff --git a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
+index ca44751..b73c97b 100644
+--- a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
++++ b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
+@@ -74,6 +74,11 @@ void* OSAllocator::tryReserveAndCommit(size_t bytes, Usage usage, void* address,
+ 
+ void* OSAllocator::tryReserveAndCommitImpl(size_t bytes, Usage usage, void* address, bool writable, bool executable, bool jitCageEnabled, unsigned numGuardPagesToAddOnEachEnd, bool uncommitted)
+ {
++#if OS(TAAJ)
++    // Guard pages are mapped over with MAP_FIXED, which TheTaaJ's mmap
++    // does not do; only the JIT and WebAssembly ask for them, both off.
++    RELEASE_ASSERT(!numGuardPagesToAddOnEachEnd);
++#endif
+     // All POSIX reservations start out logically committed.
+     int protection = PROT_READ;
+     if (writable)
+@@ -90,7 +95,7 @@ void* OSAllocator::tryReserveAndCommitImpl(size_t bytes, Usage usage, void* addr
+         else
+             flags |= MAP_EXECUTABLE_FOR_JIT;
+     }
+-#elif OS(LINUX) || OS(HAIKU)
++#elif OS(LINUX) || OS(HAIKU) || OS(TAAJ)
+     UNUSED_PARAM(jitCageEnabled);
+     if (uncommitted)
+         flags |= MAP_NORESERVE;
+@@ -134,7 +139,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+ 
+ void* OSAllocator::tryReserveUncommitted(size_t bytes, Usage usage, void* address, bool writable, bool executable, bool jitCageEnabled, unsigned numGuardPagesToAddOnEachEnd)
+ {
+-#if OS(LINUX) || OS(HAIKU)
++#if OS(LINUX) || OS(HAIKU) || OS(TAAJ)
+     UNUSED_PARAM(usage);
+     void* result = tryReserveAndCommitImpl(bytes, usage, address, writable, executable, jitCageEnabled, numGuardPagesToAddOnEachEnd, /* uncommitted */ true);
+     if (result)
+@@ -189,6 +194,21 @@ void* OSAllocator::tryReserveUncommittedAligned(size_t bytes, size_t alignment,
+ #endif
+ 
+     return aligned;
++#elif OS(TAAJ)
++    // The kernel places the reservation at the alignment itself
++    // (taaj_mmap_aligned): nothing to trim.
++    UNUSED_PARAM(usage);
++    UNUSED_PARAM(address);
++    UNUSED_PARAM(jitCageEnabled);
++    RELEASE_ASSERT(!executable && !numGuardPagesToAddOnEachEnd);
++    void* result = taaj_mmap_aligned(bytes, std::max(alignment, pageSize()));
++    if (result == MAP_FAILED)
++        return nullptr;
++    if (!writable && !tryProtect(result, bytes, true, false)) {
++        munmap(result, bytes);
++        return nullptr;
++    }
++    return result;
+ #else
+ #if HAVE(MAP_ALIGNED)
+ #ifndef MAP_NORESERVE
+@@ -260,7 +280,7 @@ void OSAllocator::commit(void* address, size_t bytes, bool writable, bool execut
+ 
+ void OSAllocator::decommit(void* address, size_t bytes)
+ {
+-#if OS(LINUX) || OS(HAIKU)
++#if OS(LINUX) || OS(HAIKU) || OS(TAAJ)
+     while (madvise(address, bytes, MADV_DONTNEED) == -1 && errno == EAGAIN) { }
+ #elif HAVE(MADV_FREE_REUSE)
+     while (madvise(address, bytes, MADV_FREE_REUSABLE) == -1 && errno == EAGAIN) { }
+@@ -276,7 +296,7 @@ void OSAllocator::decommit(void* address, size_t bytes)
+ 
+ void OSAllocator::hintMemoryNotNeededSoon(void* address, size_t bytes)
+ {
+-#if HAVE(MADV_DONTNEED)
++#if HAVE(MADV_DONTNEED) || OS(TAAJ)
+     while (madvise(address, bytes, MADV_DONTNEED) == -1 && errno == EAGAIN) { }
+ #else
+     UNUSED_PARAM(address);
+@@ -351,7 +371,8 @@ void OSAllocator::zeroFill(void* base, size_t size)
+     }
+ #endif
+ 
+-#if OS(LINUX)
++#if OS(LINUX) || OS(TAAJ)
++    // TheTaaJ: MEMORY_DISCARD, each page zeros when next touched.
+     int result = madvise(base, size, MADV_DONTNEED);
+     RELEASE_ASSERT(!result);
+ #else
+diff --git a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
+index a64641f..daab4ea 100644
+--- a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
++++ b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
+@@ -132,8 +132,47 @@ static LazyNeverDestroyed<Semaphore> globalSemaphoreForSuspendResume;
+ 
+ static std::atomic<Thread*> targetThread { nullptr };
+ 
++#if OS(TAAJ)
++// The callee-saved registers as they are at the handler's start, into
++// `saved` (PlatformRegisters.h says why). A register the handler's own
++// prologue saved and then reused is in the handler's frame, above the
++// stack pointer recorded later, so the stack scan finds it there.
++static ALWAYS_INLINE void copyCalleeSavedRegisters(uintptr_t* saved)
++{
++#if CPU(X86_64)
++    asm volatile(
++        "movq %%rbx, 0(%0)\n\t"
++        "movq %%rbp, 8(%0)\n\t"
++        "movq %%r12, 16(%0)\n\t"
++        "movq %%r13, 24(%0)\n\t"
++        "movq %%r14, 32(%0)\n\t"
++        "movq %%r15, 40(%0)\n\t"
++        : : "a"(saved) : "memory");
++#elif CPU(ARM64)
++    register uintptr_t* base asm("x9") = saved;
++    asm volatile(
++        "stp x19, x20, [%0, #0]\n\t"
++        "stp x21, x22, [%0, #16]\n\t"
++        "stp x23, x24, [%0, #32]\n\t"
++        "stp x25, x26, [%0, #48]\n\t"
++        "stp x27, x28, [%0, #64]\n\t"
++        "str x29, [%0, #80]\n\t"
++        "stp d8, d9, [%0, #88]\n\t"
++        "stp d10, d11, [%0, #104]\n\t"
++        "stp d12, d13, [%0, #120]\n\t"
++        "stp d14, d15, [%0, #136]\n\t"
++        : : "r"(base) : "memory");
++#endif
++}
++#endif
++
+ void Thread::signalHandlerSuspendResume(int, siginfo_t*, void* ucontext)
+ {
++#if OS(TAAJ)
++    // First, before any call: it lives until after sigsuspend.
++    PlatformRegisters platformRegisters;
++    copyCalleeSavedRegisters(platformRegisters.calleeSaved);
++#endif
+     // Touching a global variable atomic types from signal handlers is allowed.
+     Thread* thread = targetThread.load();
+ 
+@@ -163,6 +202,10 @@ void Thread::signalHandlerSuspendResume(int, siginfo_t*, void* ucontext)
+ #if HAVE(MACHINE_CONTEXT)
+     ucontext_t* userContext = static_cast<ucontext_t*>(ucontext);
+     thread->m_platformRegisters = &registersFromUContext(userContext);
++#elif OS(TAAJ)
++    UNUSED_PARAM(ucontext);
++    platformRegisters.stackPointer = approximateStackPointer;
++    thread->m_platformRegisters = &platformRegisters;
+ #else
+     UNUSED_PARAM(ucontext);
+     PlatformRegisters platformRegisters { approximateStackPointer };
+diff --git a/Source/bmalloc/bmalloc/BPlatform.h b/Source/bmalloc/bmalloc/BPlatform.h
+index b561227..107c916 100644
+--- a/Source/bmalloc/bmalloc/BPlatform.h
++++ b/Source/bmalloc/bmalloc/BPlatform.h
+@@ -58,10 +58,15 @@
+ #define BOS_DARWIN 1
+ #endif
+ 
+-#if defined(__unix) || defined(__unix__)
++#if defined(__unix) || defined(__unix__) || defined(__TAAJ__)
+ #define BOS_UNIX 1
+ #endif
+ 
++/* TheTaaJ: not Linux; its toolchain defines __TAAJ__. */
++#ifdef __TAAJ__
++#define BOS_TAAJ 1
++#endif
++
+ #ifdef __linux__
+ #define BOS_LINUX 1
+ #endif
+@@ -397,7 +402,7 @@
+ 
+ /* BENABLE(LIBPAS) is enabling libpas build. But this does not mean we use libpas for bmalloc replacement. */
+ #if !defined(BENABLE_LIBPAS)
+-#if (!BUSE(MIMALLOC) && !BUSE(SYSTEM_MALLOC)) && BCPU(ADDRESS64) && (BOS(DARWIN) || BOS(WINDOWS) || (BOS(LINUX) && (BCPU(X86_64) || BCPU(ARM64))) || BPLATFORM(PLAYSTATION))
++#if (!BUSE(MIMALLOC) && !BUSE(SYSTEM_MALLOC)) && BCPU(ADDRESS64) && (BOS(DARWIN) || BOS(WINDOWS) || ((BOS(LINUX) || BOS(TAAJ)) && (BCPU(X86_64) || BCPU(ARM64))) || BPLATFORM(PLAYSTATION))
+ #define BENABLE_LIBPAS 1
+ #ifndef PAS_BMALLOC
+ #define PAS_BMALLOC 1
+@@ -468,7 +473,7 @@
+ #endif
+ #endif
+ 
+-#if ((BOS(DARWIN) || BOS(LINUX)) && \
++#if ((BOS(DARWIN) || BOS(LINUX) || BOS(TAAJ)) && \
+     !BUSE(MIMALLOC) && \
+     (BCPU(X86_64) || (BCPU(ARM64) && !defined(__ILP32__) && (!BPLATFORM(IOS_FAMILY) || BPLATFORM(IOS)))))
+ #define GIGACAGE_ENABLED 1
+diff --git a/Source/bmalloc/bmalloc/CryptoRandom.cpp b/Source/bmalloc/bmalloc/CryptoRandom.cpp
+index 4724cad..e4a907e 100644
+--- a/Source/bmalloc/bmalloc/CryptoRandom.cpp
++++ b/Source/bmalloc/bmalloc/CryptoRandom.cpp
+@@ -116,6 +116,11 @@ void ARC4RandomNumberGenerator::stir()
+ #elif BOS(WINDOWS)
+     // TODO Generate random bytes - this appears to be unused when running libpas
+     BCRASH();
++#elif BOS(TAAJ)
++    // getentropy, TheTaaJ's one source of randomness (a Web process has
++    // no files, so no /dev/urandom); at most 256 bytes a call.
++    static_assert(sizeof(randomness) <= 256);
++    RELEASE_BASSERT(!getentropy(randomness, length));
+ #else
+     static std::once_flag onceFlag;
+     static int fd;
+diff --git a/Source/bmalloc/bmalloc/Environment.cpp b/Source/bmalloc/bmalloc/Environment.cpp
+index ebd375b..e9d9c50 100644
+--- a/Source/bmalloc/bmalloc/Environment.cpp
++++ b/Source/bmalloc/bmalloc/Environment.cpp
+@@ -194,13 +194,24 @@ Environment::Environment(const LockHolder&)
+ 
+ bool Environment::computeIsSystemHeapEnabled()
+ {
++#if BOS(TAAJ)
++    // TheTaaJ: the environment does not choose the heap.
++    return true;
++#else
+     return !isSystemHeapForceDisabled();
++#endif
+ }
+ 
+ bool Environment::computeShouldBmallocAllocateThroughSystemHeap()
+ {
+     if (!isLibpasOrMimallocBuilt())
+         return true;
++#if BOS(TAAJ)
++    // TheTaaJ: libpas and its hardening always, whatever the environment
++    // says (Malloc*, MallocStackLogging, WebKitSystemHeapOverrideEnablement,
++    // WebKitMallocForceEnabled); there is no sanitizer or Valgrind here.
++    return false;
++#endif
+     if (isSystemHeapForceDisabled())
+         return false;
+     if (isWebKitMallocForceEnabled())
+diff --git a/Source/bmalloc/bmalloc/Gigacage.cpp b/Source/bmalloc/bmalloc/Gigacage.cpp
+index d7e4fa0..74e58d9 100644
+--- a/Source/bmalloc/bmalloc/Gigacage.cpp
++++ b/Source/bmalloc/bmalloc/Gigacage.cpp
+@@ -282,6 +282,8 @@ bool shouldBeEnabled()
+             if (!gigacageEnabledForProcess())
+                 return;
+             
++#if !BOS(TAAJ)
++            // TheTaaJ: the environment cannot turn the cage off.
+             if (char* gigacageEnabled = getenv("GIGACAGE_ENABLED")) {
+                 if (!strcasecmp(gigacageEnabled, "no") || !strcasecmp(gigacageEnabled, "false") || !strcasecmp(gigacageEnabled, "0")) {
+                     fprintf(stderr, "Warning: disabling gigacage because GIGACAGE_ENABLED=%s!\n", gigacageEnabled);
+@@ -289,6 +291,7 @@ bool shouldBeEnabled()
+                 } else if (strcasecmp(gigacageEnabled, "yes") && strcasecmp(gigacageEnabled, "true") && strcasecmp(gigacageEnabled, "1"))
+                     fprintf(stderr, "Warning: invalid argument to GIGACAGE_ENABLED: %s\n", gigacageEnabled);
+             }
++#endif
+             
+             g_gigacageConfig.shouldBeEnabled = true;
+         });
+diff --git a/Source/bmalloc/bmalloc/VMAllocate.h b/Source/bmalloc/bmalloc/VMAllocate.h
+index 036636c..c75b9e9 100644
+--- a/Source/bmalloc/bmalloc/VMAllocate.h
++++ b/Source/bmalloc/bmalloc/VMAllocate.h
+@@ -75,7 +75,7 @@ namespace bmalloc {
+ #define BMALLOC_VM_TAG VM_TAG_FOR_TCMALLOC_MEMORY
+ #endif
+ 
+-#if BOS(LINUX)
++#if BOS(LINUX) || BOS(TAAJ)
+ #define BMALLOC_NORESERVE MAP_NORESERVE
+ #else
+ #define BMALLOC_NORESERVE 0
+@@ -164,6 +164,15 @@ inline void* tryVMAllocate(size_t vmAlignment, size_t vmSize, VMTag usage = VMTa
+     vmValidate(vmSize);
+     vmValidate(vmAlignment);
+ 
++#if BOS(TAAJ)
++    // TheTaaJ's kernel places the reservation at the alignment itself:
++    // no over-allocation and trim (Gigacage's 64 GiB cage would
++    // otherwise reserve 128 GiB and leave half of it dead).
++    BUNUSED(usage);
++    void* aligned = taaj_mmap_aligned(vmSize, vmAlignment);
++    return aligned == MAP_FAILED ? nullptr : aligned;
++#else
++
+     size_t mappedSize = vmAlignment + vmSize;
+     if (mappedSize < vmAlignment || mappedSize < vmSize) // Check for overflow
+         return nullptr;
+@@ -185,6 +194,7 @@ inline void* tryVMAllocate(size_t vmAlignment, size_t vmSize, VMTag usage = VMTa
+         vmDeallocate(alignedEnd, rightExtra);
+ 
+     return aligned;
++#endif
+ }
+ 
+ inline void* vmAllocate(size_t vmAlignment, size_t vmSize, VMTag usage = VMTag::Malloc)
+@@ -278,7 +288,12 @@ inline void vmDeallocate(void* p, size_t vmSize)
+ inline void vmRevokePermissions(void* p, size_t vmSize)
+ {
+     vmValidate(p, vmSize);
++#if BOS(TAAJ)
++    // Checked: the Gigacage's guard tail must not silently stay open.
++    RELEASE_BASSERT(!mprotect(p, vmSize, PROT_NONE));
++#else
+     mprotect(p, vmSize, PROT_NONE);
++#endif
+ }
+ 
+ #if BENABLE(MTE) && BOS(DARWIN)
+@@ -303,7 +318,7 @@ inline void vmZeroAndPurge(void* p, size_t vmSize, VMTag usage)
+         return;
+ #endif // BENABLE(MTE) && BOS(DARWIN)
+ 
+-#if BOS(LINUX)
++#if BOS(LINUX) || BOS(TAAJ)
+     BUNUSED(flags);
+     BUNUSED(tag);
+     int result = madvise(p, vmSize, MADV_DONTNEED);
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.c b/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.c
+index f2e5d1c..b75992a 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.c
++++ b/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.c
+@@ -61,6 +61,11 @@ void pas_committed_pages_vector_construct(pas_committed_pages_vector* vector,
+ 
+ #if PAS_OS(LINUX)
+     PAS_SYSCALL(mincore(object, size, (unsigned char*)vector->raw_data));
++#elif PAS_OS(TAAJ)
++    /* No mincore on TheTaaJ, whose reserved memory is never paged out:
++       every page counts as committed. */
++    for (size_t i = 0; i < num_pages; i++)
++        vector->raw_data[i] = (char)1;
+ #elif PAS_OS(WINDOWS)
+     MEMORY_BASIC_INFORMATION mem_info;
+ 
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.h b/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.h
+index 82c8475..177e128 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.h
++++ b/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.h
+@@ -55,7 +55,7 @@ static inline bool pas_committed_pages_vector_is_committed(pas_committed_pages_v
+                                                            size_t page_index)
+ {
+     PAS_ASSERT(page_index < vector->size);
+-#if PAS_OS(LINUX) || PAS_OS(WINDOWS)
++#if PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(TAAJ)
+     return vector->raw_data[page_index];
+ #else
+     return vector->raw_data[page_index] & (MINCORE_REFERENCED |
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_lock.c b/Source/bmalloc/libpas/src/libpas/pas_lock.c
+index 9ac1100..5a1e72f 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_lock.c
++++ b/Source/bmalloc/libpas/src/libpas/pas_lock.c
+@@ -33,7 +33,7 @@
+ #include <mach/thread_switch.h>
+ #endif
+ 
+-#if PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(FREEBSD)
++#if PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(FREEBSD) || PAS_OS(TAAJ)
+ 
+ #if PAS_OS(LINUX)
+ #include <linux/futex.h>
+@@ -43,6 +43,8 @@
+ #include <synchapi.h>
+ #elif PAS_OS(FREEBSD)
+ #include <sys/umtx.h>
++#elif PAS_OS(TAAJ)
++#include <taaj/futex.h>
+ #endif
+ 
+ #if PAS_OS(LINUX)
+@@ -55,6 +57,18 @@ static inline long pas_lock_futex_wake(unsigned* addr)
+ {
+     return syscall(SYS_futex, addr, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 0);
+ }
++#elif PAS_OS(TAAJ)
++/* TheTaaJ's private futexes (libc's taaj/futex.h). An early return
++   (EAGAIN, EINTR) is what the loop below expects of a futex. */
++static inline long pas_lock_futex_wait(unsigned* addr, unsigned val)
++{
++    return taaj_futex_wait(addr, val, NULL);
++}
++
++static inline long pas_lock_futex_wake(unsigned* addr)
++{
++    return taaj_futex_wake(addr, 1);
++}
+ #elif PAS_OS(WINDOWS)
+ static inline void pas_lock_futex_wait(unsigned* addr, unsigned val)
+ {
+@@ -115,6 +129,6 @@ void pas_lock_unlock_slow(pas_lock* lock)
+     pas_lock_futex_wake(&lock->futex);
+ }
+ 
+-#endif /* PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(FREEBSD) */
++#endif /* PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(FREEBSD) || PAS_OS(TAAJ) */
+ 
+ #endif /* LIBPAS_ENABLED */
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_lock.h b/Source/bmalloc/libpas/src/libpas/pas_lock.h
+index 5499c71..5d35ad5 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_lock.h
++++ b/Source/bmalloc/libpas/src/libpas/pas_lock.h
+@@ -165,7 +165,7 @@ static inline void pas_lock_testing_assert_held(pas_lock* lock)
+ 
+ PAS_END_EXTERN_C;
+ 
+-#elif PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(FREEBSD)
++#elif PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(FREEBSD) || PAS_OS(TAAJ)
+ 
+ PAS_BEGIN_EXTERN_C;
+ 
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_monotonic_time.c b/Source/bmalloc/libpas/src/libpas/pas_monotonic_time.c
+index 147d425..d97b536 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_monotonic_time.c
++++ b/Source/bmalloc/libpas/src/libpas/pas_monotonic_time.c
+@@ -36,7 +36,7 @@
+ #include <windows.h>
+ #endif
+ 
+-#if PAS_OS(LINUX) || PAS_PLATFORM(PLAYSTATION)
++#if PAS_OS(LINUX) || PAS_PLATFORM(PLAYSTATION) || PAS_OS(TAAJ)
+ #include <time.h>
+ #endif
+ 
+@@ -88,6 +88,16 @@ uint64_t pas_get_current_monotonic_time_nanoseconds(void)
+     return ts.tv_sec * 1.0e9 + ts.tv_nsec;
+ }
+ 
++#elif PAS_OS(TAAJ)
++
++uint64_t pas_get_current_monotonic_time_nanoseconds(void)
++{
++    /* TheTaaJ's one monotonic clock (no CLOCK_MONOTONIC_COARSE). */
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000u * 1000u * 1000u + (uint64_t)ts.tv_nsec;
++}
++
+ #elif PAS_PLATFORM(PLAYSTATION)
+ 
+ uint64_t pas_get_current_monotonic_time_nanoseconds(void)
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_page_malloc.c b/Source/bmalloc/libpas/src/libpas/pas_page_malloc.c
+index ac0e48a..2c29998 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_page_malloc.c
++++ b/Source/bmalloc/libpas/src/libpas/pas_page_malloc.c
+@@ -93,6 +93,8 @@ static bool madv_zero_supported = false;
+ #define PR_SET_VMA_ANON_NAME 0
+ #endif
+ 
++#elif PAS_OS(TAAJ)
++#define PAS_NORESERVE MAP_NORESERVE
+ #else
+ #define PAS_NORESERVE 0
+ #endif
+@@ -353,7 +355,9 @@ void pas_page_malloc_zero_fill(void* base, size_t size)
+ 
+     PAS_PROFILE(ZERO_FILL_PAGE, base, size, flags, tag);
+     PAS_MTE_HANDLE(ZERO_FILL_PAGE, base, size, flags, tag);
+-#if PAS_OS(LINUX)
++#if PAS_OS(LINUX) || PAS_OS(TAAJ)
++    /* TheTaaJ: MEMORY_DISCARD, each page zeros when next touched (its
++       mmap does no MAP_FIXED). */
+     result = madvise(base, size, MADV_DONTNEED);
+     PAS_ASSERT(!result);
+ #else
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_platform.h b/Source/bmalloc/libpas/src/libpas/pas_platform.h
+index cd5da30..a37db51 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_platform.h
++++ b/Source/bmalloc/libpas/src/libpas/pas_platform.h
+@@ -133,10 +133,14 @@
+ #define PAS_OS_DARWIN 1
+ #endif
+ 
+-#if defined(__unix) || defined(__unix__)
++#if defined(__unix) || defined(__unix__) || defined(__TAAJ__)
+ #define PAS_OS_UNIX 1
+ #endif
+ 
++#ifdef __TAAJ__
++#define PAS_OS_TAAJ 1
++#endif
++
+ #ifdef __linux__
+ #define PAS_OS_LINUX 1
+ #endif
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_random.h b/Source/bmalloc/libpas/src/libpas/pas_random.h
+index ab55b8c..3a1ce6b 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_random.h
++++ b/Source/bmalloc/libpas/src/libpas/pas_random.h
+@@ -69,7 +69,7 @@ static inline unsigned pas_get_secure_random(unsigned upper_bound)
+ 
+     /* Secure random is only supported on Darwin and FreeBSD at the moment due to arc4random being built into the
+       stdlib. Fall back to fast behavior on other operating systems. */
+-#if PAS_OS(DARWIN) || PAS_OS(FREEBSD)
++#if PAS_OS(DARWIN) || PAS_OS(FREEBSD) || PAS_OS(TAAJ)
+     rand_value = arc4random_uniform(upper_bound);
+ #else
+     pas_fast_random_state = pas_xorshift32(pas_fast_random_state);
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_thread_local_cache.c b/Source/bmalloc/libpas/src/libpas/pas_thread_local_cache.c
+index 0dd9fc6..f9853bd 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_thread_local_cache.c
++++ b/Source/bmalloc/libpas/src/libpas/pas_thread_local_cache.c
+@@ -278,6 +278,10 @@ static void dump_thread_diagnostics(pthread_t thread)
+ #endif
+ #if PAS_PLATFORM(PLAYSTATION)
+     getname_result = pthread_get_name_np(thread, thread_name);
++#elif PAS_OS(TAAJ)
++    /* TheTaaJ's threads have no names (no pthread_getname_np). */
++    thread_name[0] = 0;
++    getname_result = -1;
+ #else
+     getname_result = pthread_getname_np(thread, thread_name, sizeof(thread_name));
+ #endif
+diff --git a/Source/cmake/OptionsJSCOnly.cmake b/Source/cmake/OptionsJSCOnly.cmake
+index bac1101..2f935a6 100644
+--- a/Source/cmake/OptionsJSCOnly.cmake
++++ b/Source/cmake/OptionsJSCOnly.cmake
+@@ -25,6 +25,22 @@ endif ()
+ WEBKIT_OPTION_DEFINE(ENABLE_JSC_GLIB_API "Whether to enable the JavaScriptCore GLib API." PUBLIC OFF)
+ WEBKIT_OPTION_DEFINE(USE_SYSTEM_UNIFDEF "Whether to use a system-provided unifdef" PRIVATE OFF)
+ 
++# TheTaaJ (docs/design/jsc.md section 1): LLInt only, no JIT and no
++# WebAssembly (whose fast memory and sampling profiler need a machine
++# context TheTaaJ has not got), static, libpas; unifdef is the host's,
++# as the bundled one would be built for TheTaaJ.
++if (CMAKE_SYSTEM_NAME STREQUAL "TheTaaJ")
++    WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_JIT PRIVATE OFF)
++    WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_DFG_JIT PRIVATE OFF)
++    WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_FTL_JIT PRIVATE OFF)
++    WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_C_LOOP PRIVATE OFF)
++    WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEBASSEMBLY PRIVATE OFF)
++    WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_SAMPLING_PROFILER PRIVATE OFF)
++    WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_STATIC_JSC PUBLIC ON)
++    WEBKIT_OPTION_DEFAULT_PORT_VALUE(USE_SYSTEM_MALLOC PRIVATE OFF)
++    WEBKIT_OPTION_DEFAULT_PORT_VALUE(USE_SYSTEM_UNIFDEF PRIVATE ON)
++endif ()
++
+ WEBKIT_OPTION_END()
+ 
+ set(ALL_EVENT_LOOP_TYPES
+@@ -43,7 +59,8 @@ set(ENABLE_WEBINSPECTORUI OFF)
+ set(ENABLE_WEBGL OFF)
+ set(ENABLE_WEBGPU OFF)
+ 
+-if (WIN32)
++if (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "TheTaaJ")
++    # TheTaaJ: the gtest API tests are host programs.
+     set(ENABLE_API_TESTS OFF)
+ else ()
+     set(ENABLE_API_TESTS ON)

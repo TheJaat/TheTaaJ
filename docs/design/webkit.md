@@ -258,6 +258,7 @@ About eight to twelve weeks to phase 5 on x86-64 **(estimate)**, most of it libc
 The user's decisions:
 
 1. **The JIT: (a), the LLInt interpreter only.** The choice is taken again after LLInt is measured (phase 3).
+   **Measured (2027-01-01, docs/design/jsc.md section 9):** TheTaaJ's LLInt under KVM takes 1.06 to 1.09 times the host Linux jsc's time built with the same options (SunSpider 1.0.2 227 against 211 ms, V8 v6 1.7 against 1.56 s, LongSpider 57.1 against 54.0 s). The interpreter itself costs what it costs on Linux; what a JIT would gain is the same as on Linux, several times on heavy scripts. The decision stays the user's.
 2. **TLS: our own GIO backend over `taaj/tls.h`.** TLS 1.2 and ALPN are added to `tls` first. **No certificate exceptions, ever**: a refused certificate is an error page with no way past it, and no API that skips the check is built or exposed.
 3. **Builds:** WebKit builds may use `-j4` under a memory cap (MemoryMax about 12G), only while no QEMU or test run is going (no `qemu-system` process). Otherwise `-j2`.
 
