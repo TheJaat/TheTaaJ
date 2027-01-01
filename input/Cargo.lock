@@ -16,8 +16,13 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "imedict",
+ "intl",
  "script",
 ]
+
+[[package]]
+name = "intl"
+version = "0.1.0"
 
 [[package]]
 name = "script"

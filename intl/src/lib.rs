@@ -163,6 +163,11 @@ pub fn dtr<'a>(name: &str, message: &'a str) -> &'a str {
     lookup(Some(name), None, message, false)
 }
 
+/// `message` in domain `name`, a miss not reported.
+pub fn dtr_quiet<'a>(name: &str, message: &'a str) -> &'a str {
+    lookup(Some(name), None, message, true)
+}
+
 /// `message` in the default domain, in `context`.
 pub fn trc<'a>(context: &str, message: &'a str) -> &'a str {
     lookup(None, Some(context), message, false)

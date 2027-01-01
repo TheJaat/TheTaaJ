@@ -853,14 +853,15 @@ pub fn read_face(value: &str) -> Option<Face> {
 
 /// The Settings window's row for the face (K272, ui-font-setting-1):
 /// each button's word and the face it keeps, in the row's order.
-pub const FACE_BUTTONS: [(&str, Face); 2] = [("pixel", Face::Bitmap), ("TrueType", Face::TrueType)];
+/// The words are marked for translation (K307): shown through `intl::tr`.
+pub const FACE_BUTTONS: [(&str, Face); 2] = [(intl::tr_noop!("pixel"), Face::Bitmap), (intl::tr_noop!("TrueType"), Face::TrueType)];
 
 impl Face {
     /// Its word in the Settings window (`FACE_BUTTONS`).
     pub fn word(self) -> &'static str {
         match self {
-            Face::Bitmap => "pixel",
-            Face::TrueType => "TrueType",
+            Face::Bitmap => intl::tr_noop!("pixel"),
+            Face::TrueType => intl::tr_noop!("TrueType"),
         }
     }
 
@@ -986,9 +987,41 @@ impl Chrome {
     /// drawn. Only the glyphs: what is behind shows through.
     pub fn draw(&mut self, surface: &mut Surface, format: &Format, x: i32, y: i32, text: &str, colour: u32) -> u32 {
         if !self.sans() {
-            // The bitmap font draws ASCII; anything else is a '?'.
-            let bytes: Vec<u8> = text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c as u8 } else { b'?' }).collect();
-            return surface.text(x, y, &bytes, TEXT_SCALE, colour);
+            // The bitmap font draws ASCII. Anything else (a translation's
+            // "Einstellungen für Geräte", K307) is the built-in DejaVu
+            // Sans's glyph, in the bitmap's cell, its capitals' top about
+            // where the bitmap's are - before i18n-1 it was a '?'. A
+            // control character, or one no built-in font has, is still
+            // a '?'. ASCII text is drawn as before, pixel for pixel.
+            if text.is_ascii() {
+                let bytes: Vec<u8> = text.bytes().map(|c| if c.is_ascii_control() { b'?' } else { c }).collect();
+                return surface.text(x, y, &bytes, TEXT_SCALE, colour);
+            }
+            let cell = (GLYPH_WIDTH + 1) * TEXT_SCALE;
+            let baseline = y + SANS_SIZE as i32 - 1;
+            let mut pen = x;
+            for c in text.chars() {
+                let glyph = if c.is_ascii() || c.is_control() { None } else { self.glyph(c).cloned() };
+                match glyph {
+                    Some(glyph) => {
+                        if glyph.width > 0 {
+                            // Centred in the cell.
+                            let left = pen + (cell as i32 - glyph.advance as i32) / 2 + glyph.left;
+                            if glyph.subpixel {
+                                surface.coverage_rgb(left, baseline - glyph.top, glyph.width, &glyph.coverage, colour, format);
+                            } else {
+                                surface.coverage(left, baseline - glyph.top, glyph.width, &glyph.coverage, colour, format);
+                            }
+                        }
+                    }
+                    None => {
+                        let byte = if c.is_ascii() && !c.is_ascii_control() { c as u8 } else { b'?' };
+                        surface.text(pen, y, &[byte], TEXT_SCALE, colour);
+                    }
+                }
+                pen += cell as i32;
+            }
+            return (pen - x) as u32;
         }
         // The baseline: the capitals' top about where the bitmap's is.
         let baseline = y + SANS_SIZE as i32 - 1;
@@ -1414,7 +1447,7 @@ pub fn draw_question(surface: &mut Surface, format: &Format, ask: &crate::deskme
     let yes = layout.yes.offset(dx, dy);
     let no = layout.no.offset(dx, dy);
     draw_question_button(surface, format, yes, ask.action(), ask.yes_focused(), theme, chrome);
-    draw_question_button(surface, format, no, "Cancel", !ask.yes_focused(), theme, chrome);
+    draw_question_button(surface, format, no, intl::tr!("Cancel"), !ask.yes_focused(), theme, chrome);
 }
 
 // ---------------------------------------------------------------------

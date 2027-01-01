@@ -660,17 +660,23 @@ impl Form {
             said.push_str(", ");
         }
         match &self.widgets[index] {
+            // The toolkit's own words in the system's domain (K307): an
+            // app from a package gets them translated too.
             Widget::Button(button) => {
                 said.push_str(&String::from_utf8_lossy(button.label));
-                said.push_str(", button");
+                said.push_str(intl::dtr(intl::SYSTEM, ", button"));
             }
             Widget::Field(field) => {
                 said.push_str(&field.text());
-                said.push_str(", edit");
+                said.push_str(intl::dtr(intl::SYSTEM, ", edit"));
             }
             Widget::List(list) => match list.selected() {
-                Some(row) => said.push_str(&alloc::format!("{}, {} of {}", list.items()[row], row + 1, list.items().len())),
-                None => said.push_str(&alloc::format!("list, {} items", list.items().len())),
+                Some(row) => {
+                    let (index, count) = (row + 1, list.items().len());
+                    said.push_str(&list.items()[row]);
+                    said.push_str(&intl::fill(intl::dtr(intl::SYSTEM, ", {index} of {count}"), &[("index", &index), ("count", &count)]));
+                }
+                None => said.push_str(&intl::fill(intl::dtr(intl::SYSTEM, "list, {count} items"), &[("count", &list.items().len())])),
             },
             Widget::Label { text, .. } => said.push_str(text),
         }
@@ -788,7 +794,7 @@ impl Form {
                     text_line(surface, rect.x, y, text, (rect.width / CELL_WIDTH) as usize, theme.text, glyphs, format);
                 }
                 Widget::Button(button) => {
-                    button.draw(surface, theme);
+                    button.draw_text(surface, theme, glyphs, format);
                     if focused {
                         // The focus: a line under the button's word.
                         let r = button.rect;

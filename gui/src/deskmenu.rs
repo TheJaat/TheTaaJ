@@ -45,14 +45,15 @@ impl DeskItem {
 
     /// What its row shows and the screen reader says - Arrange by what
     /// it would do: `by_name` is how the icons are now.
+    /// In the language (K307, i18n-1).
     pub fn label(self, by_name: bool) -> &'static str {
-        match self {
+        intl::tr(match self {
             DeskItem::Wallpaper => "Change wallpaper...",
             DeskItem::Settings => "Settings",
             DeskItem::Terminal => "Open terminal",
             DeskItem::Arrange if by_name => "Arrange icons as installed",
             DeskItem::Arrange => "Arrange icons by name",
-        }
+        })
     }
 
     /// The program it starts, if it starts one (the menu's LAUNCH).
@@ -238,21 +239,21 @@ impl Confirm {
         self.yes
     }
 
-    /// Its heading.
+    /// Its heading - its words in the language (K307, i18n-1), as the
+    /// rest of the question's.
     pub fn title(&self) -> &'static str {
-        match self.power {
+        intl::tr(match self.power {
             Power::Restart => "Restart the computer?",
             Power::ShutDown => "Shut down the computer?",
             Power::Lock | Power::Sleep => "Are you sure?",
-        }
+        })
     }
 
     /// The line under it: the windows open, which are closed.
     pub fn detail(&self) -> String {
         match self.windows {
-            0 => String::from("No windows are open."),
-            1 => String::from("1 window is open: work not saved in it is lost."),
-            n => format!("{n} windows are open: work not saved in them is lost."),
+            0 => String::from(intl::tr!("No windows are open.")),
+            n => intl::trnf!("{n} window is open: work not saved in it is lost.", "{n} windows are open: work not saved in them is lost.", n, n = n),
         }
     }
 
@@ -268,12 +269,12 @@ impl Confirm {
 
     /// The action's button's label.
     pub fn action(&self) -> &'static str {
-        self.power.name()
+        intl::tr(self.power.name())
     }
 
     /// What the screen reader says as it comes up.
     pub fn spoken(&self) -> String {
-        format!("{} {} Enter: {}. Escape: cancel.", self.title(), self.detail(), self.action().to_ascii_lowercase())
+        intl::trf!("{title} {detail} Enter: {action}. Escape: cancel.", title = self.title(), detail = self.detail(), action = self.action().to_lowercase())
     }
 
     /// What the screen reader says of the focused button.
@@ -281,7 +282,7 @@ impl Confirm {
         if self.yes {
             self.action()
         } else {
-            "Cancel"
+            intl::tr!("Cancel")
         }
     }
 

@@ -127,6 +127,7 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "gfx",
+ "intl",
  "pattern",
  "script",
  "ttf",
@@ -170,8 +171,13 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "imedict",
+ "intl",
  "script",
 ]
+
+[[package]]
+name = "intl"
+version = "0.1.0"
 
 [[package]]
 name = "kernel64"
@@ -394,6 +400,7 @@ dependencies = [
  "image",
  "imedict",
  "input",
+ "intl",
  "keyring",
  "lineedit",
  "mail",

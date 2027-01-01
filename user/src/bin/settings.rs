@@ -62,6 +62,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use gui::intl::{self, tr, trf};
 use gui::toolkit::Button;
 use gui::widgets::{column, inset, row, Form, FormEvent, Size, Widget};
 use taaj::app::{App, AppEvent, Next};
@@ -72,6 +73,17 @@ use gui::look::{Face, CHROME_SETTING, FACE_BUTTONS};
 use taaj::{eprintln, Buffer, Handle};
 
 taaj::program!(main);
+
+/// A button's word as shown (K307, i18n-1): translated - but for a
+/// number, or a keyboard layout's code ("de", "ru"), which read the same
+/// in every language.
+fn shown(word: &'static str, kind: u8) -> &'static str {
+    if kind == abi::display::LAYOUT || !word.bytes().any(|b| b.is_ascii_alphabetic()) {
+        word
+    } else {
+        intl::tr(word)
+    }
+}
 
 /// 520 since layouts-2: "colemak" beside "us" and "dvorak" in the
 /// Keyboard row - in 440 pixels the row's three buttons were 74 pixels
@@ -110,7 +122,7 @@ enum Change {
 }
 
 /// Its two rows of buttons.
-const STEPS: [(&str, Change); 4] = [("-10", Change::By(-10)), ("+10", Change::By(10)), ("mute", Change::Mute), ("unmute", Change::Unmute)];
+const STEPS: [(&str, Change); 4] = [("-10", Change::By(-10)), ("+10", Change::By(10)), (intl::tr_noop!("mute"), Change::Mute), (intl::tr_noop!("unmute"), Change::Unmute)];
 const LEVELS: [(&str, Change); 5] = [("0", Change::To(0)), ("25", Change::To(25)), ("50", Change::To(50)), ("75", Change::To(75)), ("100", Change::To(100))];
 
 impl Change {
@@ -157,21 +169,21 @@ type Row = (&'static str, &'static [(&'static str, u8, u8)]);
 /// (`gui::subpixel`); the display keeps it (`desktop.text`) and tells
 /// every window.
 const ROWS: [Row; 9] = [
-    ("Pointer speed", &[("0", abi::display::ACCEL, 0), ("1", abi::display::ACCEL, 1), ("2", abi::display::ACCEL, 2), ("3", abi::display::ACCEL, 3)]),
-    ("High contrast", &[("off", abi::display::CONTRAST, 0), ("on", abi::display::CONTRAST, 1)]),
-    ("Theme", &[("dark", abi::display::THEME, 0), ("light", abi::display::THEME, 1)]),
-    ("Text", &[("grey", abi::display::SUBPIXEL, 0), ("LCD rgb", abi::display::SUBPIXEL, 1), ("LCD bgr", abi::display::SUBPIXEL, 2)]),
-    ("Magnifier", &[("1", abi::display::ZOOM, 1), ("2", abi::display::ZOOM, 2), ("3", abi::display::ZOOM, 3)]),
-    ("Keyboard", &[("us", abi::display::LAYOUT, 0), ("dvorak", abi::display::LAYOUT, 1), ("colemak", abi::display::LAYOUT, 7)]),
+    (intl::tr_noop!("Pointer speed"), &[("0", abi::display::ACCEL, 0), ("1", abi::display::ACCEL, 1), ("2", abi::display::ACCEL, 2), ("3", abi::display::ACCEL, 3)]),
+    (intl::tr_noop!("High contrast"), &[(intl::tr_noop!("off"), abi::display::CONTRAST, 0), (intl::tr_noop!("on"), abi::display::CONTRAST, 1)]),
+    (intl::tr_noop!("Theme"), &[(intl::tr_noop!("dark"), abi::display::THEME, 0), (intl::tr_noop!("light"), abi::display::THEME, 1)]),
+    (intl::tr_noop!("Text"), &[(intl::tr_noop!("grey"), abi::display::SUBPIXEL, 0), (intl::tr_noop!("LCD rgb"), abi::display::SUBPIXEL, 1), (intl::tr_noop!("LCD bgr"), abi::display::SUBPIXEL, 2)]),
+    (intl::tr_noop!("Magnifier"), &[("1", abi::display::ZOOM, 1), ("2", abi::display::ZOOM, 2), ("3", abi::display::ZOOM, 3)]),
+    (intl::tr_noop!("Keyboard"), &[("us", abi::display::LAYOUT, 0), ("dvorak", abi::display::LAYOUT, 1), ("colemak", abi::display::LAYOUT, 7)]),
     (
-        "More layouts",
+        intl::tr_noop!("More layouts"),
         &[("de", abi::display::LAYOUT, 2), ("fr", abi::display::LAYOUT, 3), ("uk", abi::display::LAYOUT, 4), ("es", abi::display::LAYOUT, 5), ("it", abi::display::LAYOUT, 6)],
     ),
     (
-        "Others",
+        intl::tr_noop!("Others"),
         &[("ch", abi::display::LAYOUT, 11), ("se", abi::display::LAYOUT, 8), ("fi", abi::display::LAYOUT, 9), ("pt", abi::display::LAYOUT, 10), ("ru", abi::display::LAYOUT, 12), ("gr", abi::display::LAYOUT, 13), ("ua", abi::display::LAYOUT, 14), ("bg", abi::display::LAYOUT, 15), ("rs", abi::display::LAYOUT, 16)],
     ),
-    ("Screen reader", &[("off", abi::display::READER, 0), ("on", abi::display::READER, 1)]),
+    (intl::tr_noop!("Screen reader"), &[(intl::tr_noop!("off"), abi::display::READER, 0), (intl::tr_noop!("on"), abi::display::READER, 1)]),
 ];
 
 /// The Keyboard access page's rows (K127, k127-settings-1): each off or
@@ -182,12 +194,12 @@ const ROWS: [Row; 9] = [
 /// "Mouse speed" (m8-small-1): mouse keys' speed, a level of
 /// `input::mousekeys::SPEEDS` - 2 is X's acceleration, the default.
 const ACCESS_ROWS: [Row; 5] = [
-    ("Sticky keys", &[("off", abi::display::STICKY_KEYS, 0), ("on", abi::display::STICKY_KEYS, 1)]),
-    ("Slow keys", &[("off", abi::display::SLOW_KEYS, 0), ("on", abi::display::SLOW_KEYS, input::access::SLOW_DEFAULT as u8)]),
-    ("Bounce keys", &[("off", abi::display::BOUNCE_KEYS, 0), ("on", abi::display::BOUNCE_KEYS, input::access::BOUNCE_DEFAULT as u8)]),
-    ("Mouse keys", &[("off", abi::display::MOUSE_KEYS, 0), ("on", abi::display::MOUSE_KEYS, 1)]),
+    (intl::tr_noop!("Sticky keys"), &[(intl::tr_noop!("off"), abi::display::STICKY_KEYS, 0), (intl::tr_noop!("on"), abi::display::STICKY_KEYS, 1)]),
+    (intl::tr_noop!("Slow keys"), &[(intl::tr_noop!("off"), abi::display::SLOW_KEYS, 0), (intl::tr_noop!("on"), abi::display::SLOW_KEYS, input::access::SLOW_DEFAULT as u8)]),
+    (intl::tr_noop!("Bounce keys"), &[(intl::tr_noop!("off"), abi::display::BOUNCE_KEYS, 0), (intl::tr_noop!("on"), abi::display::BOUNCE_KEYS, input::access::BOUNCE_DEFAULT as u8)]),
+    (intl::tr_noop!("Mouse keys"), &[(intl::tr_noop!("off"), abi::display::MOUSE_KEYS, 0), (intl::tr_noop!("on"), abi::display::MOUSE_KEYS, 1)]),
     (
-        "Mouse speed",
+        intl::tr_noop!("Mouse speed"),
         &[
             ("0", abi::display::MOUSE_KEYS_SPEED, 0),
             ("1", abi::display::MOUSE_KEYS_SPEED, 1),
@@ -207,9 +219,9 @@ const _: () = assert!(input::access_kept::SPEED_MAX == 4);
 /// `speech::Voice::default()`'s.
 type VoiceRow = (&'static str, &'static str, &'static [(&'static str, u16)]);
 const VOICE_ROWS: [VoiceRow; 3] = [
-    ("Speed", "speech.rate", &[("slow", 90), ("normal", 130), ("fast", 200), ("fastest", 300)]),
-    ("Pitch", "speech.pitch", &[("low", 85), ("normal", 115), ("high", 160)]),
-    ("Loudness", "speech.volume", &[("quiet", 40), ("normal", 80), ("loud", 100)]),
+    (intl::tr_noop!("Speed"), "speech.rate", &[(intl::tr_noop!("slow"), 90), (intl::tr_noop!("normal"), 130), (intl::tr_noop!("fast"), 200), (intl::tr_noop!("fastest"), 300)]),
+    (intl::tr_noop!("Pitch"), "speech.pitch", &[(intl::tr_noop!("low"), 85), (intl::tr_noop!("normal"), 115), (intl::tr_noop!("high"), 160)]),
+    (intl::tr_noop!("Loudness"), "speech.volume", &[(intl::tr_noop!("quiet"), 40), (intl::tr_noop!("normal"), 80), (intl::tr_noop!("loud"), 100)]),
 ];
 // Every button inside its setting's range, so what is written is what
 // the speaker uses (not brought in), and the middle the default.
@@ -287,10 +299,10 @@ fn settings(bounds: gfx::Rect, face: &Result<Option<Face>, &'static str>) -> (Fo
         let mut sizes = Vec::from([Size::Fixed(LABEL)]);
         sizes.extend(buttons.iter().map(|_| Size::Fill(1)));
         let places = row(parts[n], &sizes, 8);
-        widgets.push(Widget::Label { rect: places[0], text: String::from(*name) });
+        widgets.push(Widget::Label { rect: places[0], text: String::from(tr(name)) });
         what.push(Part::Text);
-        for (b, (word, _, _)) in buttons.iter().enumerate() {
-            widgets.push(Widget::Button(Button::new(places[b + 1], word.as_bytes())));
+        for (b, (word, kind, _)) in buttons.iter().enumerate() {
+            widgets.push(Widget::Button(Button::new(places[b + 1], shown(word, *kind).as_bytes())));
             what.push(Part::Setting(n, b));
         }
     }
@@ -301,32 +313,32 @@ fn settings(bounds: gfx::Rect, face: &Result<Option<Face>, &'static str>) -> (Fo
     widgets.push(Widget::Label { rect: places[0], text: face_text(face) });
     what.push(Part::Text);
     for (b, (word, _)) in FACE_BUTTONS.iter().enumerate() {
-        widgets.push(Widget::Button(Button::new(places[b + 1], word.as_bytes())));
+        widgets.push(Widget::Button(Button::new(places[b + 1], tr(word).as_bytes())));
         what.push(Part::Face(b));
     }
     let places = row(parts[ROWS.len() + 1], &[Size::Fixed(LABEL), Size::Fill(1)], 8);
-    widgets.push(Widget::Label { rect: places[0], text: String::from("Keyboard access") });
+    widgets.push(Widget::Label { rect: places[0], text: String::from(intl::tr!("Keyboard access")) });
     what.push(Part::Text);
-    widgets.push(Widget::Button(Button::new(places[1], b"Sticky, slow, mouse keys")));
+    widgets.push(Widget::Button(Button::new(places[1], intl::tr!("Sticky, slow, mouse keys").as_bytes())));
     what.push(Part::Access);
     let places = row(parts[ROWS.len() + 2], &[Size::Fixed(LABEL), Size::Fill(2), Size::Fill(1)], 8);
-    widgets.push(Widget::Label { rect: places[0], text: String::from("Sound") });
+    widgets.push(Widget::Label { rect: places[0], text: String::from(intl::tr!("Sound")) });
     what.push(Part::Text);
-    widgets.push(Widget::Button(Button::new(places[1], b"Volume and mute")));
+    widgets.push(Widget::Button(Button::new(places[1], intl::tr!("Volume and mute").as_bytes())));
     what.push(Part::Sound);
-    widgets.push(Widget::Button(Button::new(places[2], b"Voice")));
+    widgets.push(Widget::Button(Button::new(places[2], intl::tr!("Voice").as_bytes())));
     what.push(Part::Voice);
     let places = row(parts[ROWS.len() + 3], &[Size::Fixed(LABEL), Size::Fill(1)], 8);
-    widgets.push(Widget::Label { rect: places[0], text: String::from("Desktop") });
+    widgets.push(Widget::Label { rect: places[0], text: String::from(intl::tr!("Desktop")) });
     what.push(Part::Text);
-    widgets.push(Widget::Button(Button::new(places[1], b"Wallpaper")));
+    widgets.push(Widget::Button(Button::new(places[1], intl::tr!("Wallpaper").as_bytes())));
     what.push(Part::Wallpaper);
     let places = row(parts[ROWS.len() + 4], &[Size::Fixed(LABEL), Size::Fill(1)], 8);
-    widgets.push(Widget::Label { rect: places[0], text: String::from("This system") });
+    widgets.push(Widget::Label { rect: places[0], text: String::from(intl::tr!("This system")) });
     what.push(Part::Text);
-    widgets.push(Widget::Button(Button::new(places[1], b"About this system")));
+    widgets.push(Widget::Button(Button::new(places[1], intl::tr!("About this system").as_bytes())));
     what.push(Part::About);
-    widgets.push(Widget::Label { rect: parts[ROWS.len() + 5], text: String::from("Tab, Enter: from the keyboard") });
+    widgets.push(Widget::Label { rect: parts[ROWS.len() + 5], text: String::from(intl::tr!("Tab, Enter: from the keyboard")) });
     what.push(Part::Text);
     (Form::new(widgets), what)
 }
@@ -354,7 +366,7 @@ fn about(bounds: gfx::Rect) -> (Form, Vec<Part>) {
         what.push(Part::Text);
     }
     let back = row(parts[parts.len() - 1], &[Size::Fill(1), Size::Fixed(100)], 8);
-    widgets.push(Widget::Button(Button::new(back[1], b"Back")));
+    widgets.push(Widget::Button(Button::new(back[1], intl::tr!("Back").as_bytes())));
     what.push(Part::Back);
     (Form::new(widgets), what)
 }
@@ -372,13 +384,13 @@ fn sound(bounds: gfx::Rect, now: Result<(u8, bool), &'static str>) -> (Form, Vec
         for (n, buttons) in [&STEPS[..], &LEVELS[..]].into_iter().enumerate() {
             let places = row(parts[1 + n], &Vec::from([Size::Fill(1)]).repeat(buttons.len()), 8);
             for (place, (word, change)) in places.into_iter().zip(buttons) {
-                widgets.push(Widget::Button(Button::new(place, word.as_bytes())));
+                widgets.push(Widget::Button(Button::new(place, shown(word, 0).as_bytes())));
                 what.push(Part::Volume(*change));
             }
         }
     }
     let back = row(parts[4], &[Size::Fill(1), Size::Fixed(100)], 8);
-    widgets.push(Widget::Button(Button::new(back[1], b"Back")));
+    widgets.push(Widget::Button(Button::new(back[1], intl::tr!("Back").as_bytes())));
     what.push(Part::Back);
     widgets.push(Widget::Label { rect: parts[5], text: String::new() });
     what.push(Part::Text);
@@ -405,15 +417,15 @@ fn access(bounds: gfx::Rect, now: &Result<AccessKept, &'static str>) -> (Form, V
         let places = row(parts[1 + n], &sizes, 8);
         widgets.push(Widget::Label { rect: places[0], text: access_row_text(n, now) });
         what.push(Part::Text);
-        for (b, (word, _, _)) in buttons.iter().enumerate() {
-            widgets.push(Widget::Button(Button::new(places[b + 1], word.as_bytes())));
+        for (b, (word, kind, _)) in buttons.iter().enumerate() {
+            widgets.push(Widget::Button(Button::new(places[b + 1], shown(word, *kind).as_bytes())));
             what.push(Part::AccessSetting(n, b));
         }
     }
     let back = row(parts[parts.len() - 2], &[Size::Fill(1), Size::Fixed(100)], 8);
-    widgets.push(Widget::Button(Button::new(back[1], b"Back")));
+    widgets.push(Widget::Button(Button::new(back[1], intl::tr!("Back").as_bytes())));
     what.push(Part::Back);
-    widgets.push(Widget::Label { rect: parts[parts.len() - 1], text: String::from("Kept for the next start") });
+    widgets.push(Widget::Label { rect: parts[parts.len() - 1], text: String::from(intl::tr!("Kept for the next start")) });
     what.push(Part::Text);
     (Form::new(widgets), what)
 }
@@ -422,34 +434,34 @@ fn access(bounds: gfx::Rect, now: &Result<AccessKept, &'static str>) -> (Form, V
 /// not known.
 fn access_text(now: &Result<AccessKept, &'static str>) -> String {
     match now {
-        Ok(_) => String::from("Kept for the next start:"),
-        Err(why) => alloc::format!("Kept: not known ({why})"),
+        Ok(_) => String::from(intl::tr!("Kept for the next start:")),
+        Err(why) => trf!("Kept: not known ({why})", why = why),
     }
 }
 
 /// Row `n`'s label: its name, and what is kept for it ("Slow keys: 300
 /// ms", "Mouse keys: off"), or the name alone if that is not known.
 fn access_row_text(n: usize, now: &Result<AccessKept, &'static str>) -> String {
-    let name = ACCESS_ROWS[n].0;
+    let name = tr(ACCESS_ROWS[n].0);
     let Ok(kept) = now else { return String::from(name) };
-    let on = |on: bool| String::from(if on { "on" } else { "off" });
-    let delay = |ms: Option<u16>| ms.map_or_else(|| String::from("off"), |ms| alloc::format!("{ms} ms"));
+    let on = |on: bool| String::from(if on { tr("on") } else { tr("off") });
+    let delay = |ms: Option<u16>| ms.map_or_else(|| String::from(tr("off")), |ms| trf!("{ms} ms", ms = ms));
     let state = match n {
         0 => on(kept.sticky),
         1 => delay(kept.slow_ms),
         2 => delay(kept.bounce_ms),
         3 => on(kept.mouse_keys),
-        _ => String::from(input::access_kept::SPEED_WORDS[usize::from(kept.mouse_speed_level().min(input::access_kept::SPEED_MAX))]),
+        _ => String::from(tr(input::access_kept::SPEED_WORDS[usize::from(kept.mouse_speed_level().min(input::access_kept::SPEED_MAX))])),
     };
-    alloc::format!("{name}: {state}")
+    trf!("{name}: {state}", name = name, state = state)
 }
 
 /// The Font row's label: "Font: pixel", "Font: TrueType", or the name
 /// alone when settingsd did not say or keeps a value it cannot read.
 fn face_text(face: &Result<Option<Face>, &'static str>) -> String {
     match face {
-        Ok(Some(face)) => alloc::format!("Font: {}", face.word()),
-        _ => String::from("Font"),
+        Ok(Some(face)) => trf!("Font: {face}", face = tr(face.word())),
+        _ => String::from(intl::tr!("Font")),
     }
 }
 
@@ -489,7 +501,7 @@ fn kept_voice() -> Result<speech::Voice, &'static str> {
 
 /// Row `n` of the Voice page's label: "Speed: 130", or the name alone.
 fn voice_row_text(n: usize, now: &Result<speech::Voice, &'static str>) -> String {
-    let name = VOICE_ROWS[n].0;
+    let name = tr(VOICE_ROWS[n].0);
     let Ok(voice) = now else { return String::from(name) };
     let value = match n {
         0 => voice.rate,
@@ -498,8 +510,8 @@ fn voice_row_text(n: usize, now: &Result<speech::Voice, &'static str>) -> String
     };
     // Its button's word too, when it is one of them.
     match VOICE_ROWS[n].2.iter().find(|(_, v)| *v == value) {
-        Some((word, _)) => alloc::format!("{name}: {word} ({value})"),
-        None => alloc::format!("{name}: {value}"),
+        Some((word, _)) => trf!("{name}: {word} ({value})", name = name, word = tr(word), value = value),
+        None => trf!("{name}: {value}", name = name, value = value),
     }
 }
 
@@ -522,14 +534,14 @@ fn voice(bounds: gfx::Rect, now: &Result<speech::Voice, &'static str>) -> (Form,
         widgets.push(Widget::Label { rect: places[0], text: voice_row_text(n, now) });
         what.push(Part::Text);
         for (b, (word, _)) in buttons.iter().enumerate() {
-            widgets.push(Widget::Button(Button::new(places[b + 1], word.as_bytes())));
+            widgets.push(Widget::Button(Button::new(places[b + 1], tr(word).as_bytes())));
             what.push(Part::VoiceSetting(n, b));
         }
     }
     let back = row(parts[parts.len() - 2], &[Size::Fill(1), Size::Fixed(100)], 8);
-    widgets.push(Widget::Button(Button::new(back[1], b"Back")));
+    widgets.push(Widget::Button(Button::new(back[1], intl::tr!("Back").as_bytes())));
     what.push(Part::Back);
-    widgets.push(Widget::Label { rect: parts[parts.len() - 1], text: String::from("Heard at once, kept for the next start") });
+    widgets.push(Widget::Label { rect: parts[parts.len() - 1], text: String::from(intl::tr!("Heard at once, kept for the next start")) });
     what.push(Part::Text);
     (Form::new(widgets), what)
 }
@@ -555,8 +567,8 @@ fn kept_wallpaper() -> Result<WallKept, &'static str> {
 /// The Wallpaper page's first line.
 fn wallpaper_text(now: &Result<WallKept, &'static str>) -> String {
     match now {
-        Ok(kept) => alloc::format!("Wallpaper: {}, {}", gui::wallpaper::shown(kept.picture.as_deref()), kept.fit.word()),
-        Err(why) => alloc::format!("Wallpaper: not known ({why})"),
+        Ok(kept) => trf!("Wallpaper: {picture}, {fit}", picture = intl::tr_quiet(&gui::wallpaper::shown(kept.picture.as_deref())), fit = tr(kept.fit.word())),
+        Err(why) => trf!("Wallpaper: not known ({why})", why = why),
     }
 }
 
@@ -573,29 +585,29 @@ fn wallpaper(bounds: gfx::Rect, now: &Result<WallKept, &'static str>) -> (Form, 
     let mut sizes = Vec::from([Size::Fixed(84)]);
     sizes.extend([Size::Fill(1); 1 + gui::wallpaper::SAMPLES.len()]);
     let places = row(parts[1], &sizes, 8);
-    widgets.push(Widget::Label { rect: places[0], text: String::from("Picture") });
+    widgets.push(Widget::Label { rect: places[0], text: String::from(intl::tr!("Picture")) });
     what.push(Part::Text);
-    widgets.push(Widget::Button(Button::new(places[1], b"Drawn")));
+    widgets.push(Widget::Button(Button::new(places[1], intl::tr!("Drawn").as_bytes())));
     what.push(Part::Picture(None));
     for (n, (word, _)) in gui::wallpaper::SAMPLES.iter().enumerate() {
-        widgets.push(Widget::Button(Button::new(places[2 + n], word.as_bytes())));
+        widgets.push(Widget::Button(Button::new(places[2 + n], tr(word).as_bytes())));
         what.push(Part::Picture(Some(n)));
     }
     let mut sizes = Vec::from([Size::Fixed(84)]);
     sizes.extend([Size::Fill(1); gui::wallpaper::Fit::ALL.len()]);
     let places = row(parts[2], &sizes, 8);
-    widgets.push(Widget::Label { rect: places[0], text: String::from("Fit") });
+    widgets.push(Widget::Label { rect: places[0], text: String::from(intl::tr!("Fit")) });
     what.push(Part::Text);
     for (n, fit) in gui::wallpaper::Fit::ALL.iter().enumerate() {
-        widgets.push(Widget::Button(Button::new(places[1 + n], fit.label().as_bytes())));
+        widgets.push(Widget::Button(Button::new(places[1 + n], tr(fit.label()).as_bytes())));
         what.push(Part::Fit(*fit));
     }
-    widgets.push(Widget::Label { rect: parts[3], text: String::from("Any picture: wallpaper PATH") });
+    widgets.push(Widget::Label { rect: parts[3], text: String::from(intl::tr!("Any picture: wallpaper PATH")) });
     what.push(Part::Text);
     let back = row(parts[5], &[Size::Fill(1), Size::Fixed(100)], 8);
-    widgets.push(Widget::Button(Button::new(back[1], b"Back")));
+    widgets.push(Widget::Button(Button::new(back[1], intl::tr!("Back").as_bytes())));
     what.push(Part::Back);
-    widgets.push(Widget::Label { rect: parts[6], text: String::from("Shown at once, kept for the next start") });
+    widgets.push(Widget::Label { rect: parts[6], text: String::from(intl::tr!("Shown at once, kept for the next start")) });
     what.push(Part::Text);
     (Form::new(widgets), what)
 }
@@ -603,8 +615,8 @@ fn wallpaper(bounds: gfx::Rect, now: &Result<WallKept, &'static str>) -> (Form, 
 /// The Voice page's first line.
 fn voice_text(now: &Result<speech::Voice, &'static str>) -> String {
     match now {
-        Ok(_) => String::from("The screen reader's voice:"),
-        Err(why) => alloc::format!("The voice kept: not known ({why})"),
+        Ok(_) => String::from(intl::tr!("The screen reader's voice:")),
+        Err(why) => trf!("The voice kept: not known ({why})", why = why),
     }
 }
 
@@ -649,8 +661,9 @@ fn kept_value(name: &str) -> Result<Option<String>, &'static str> {
 /// "Volume: 70%" (", muted"), or why there is none.
 fn volume_text(now: Result<(u8, bool), &'static str>) -> String {
     match now {
-        Ok((level, muted)) => alloc::format!("Volume: {level}%{}", if muted { ", muted" } else { "" }),
-        Err(why) => alloc::format!("No volume to set: {why}"),
+        Ok((level, false)) => trf!("Volume: {level}%", level = level),
+        Ok((level, true)) => trf!("Volume: {level}%, muted", level = level),
+        Err(why) => trf!("No volume to set: {why}", why = why),
     }
 }
 
@@ -665,28 +678,29 @@ fn card() -> Result<(Audio, (u8, bool)), &'static str> {
 fn about_lines() -> Vec<String> {
     let build = taaj::build!();
     let mut lines = Vec::from([
-        alloc::format!("TheTaaJ {}, built {}", taaj::machine::RELEASE, build.date),
+        trf!("TheTaaJ {release}, built {date}", release = taaj::machine::RELEASE, date = build.date),
         alloc::format!("TheTaaJ {}, TheKernel {}", build.commit, build.kernel_commit),
     ]);
     let Some(system) = taaj::services().and_then(|services| services.lookup("system").ok()) else {
-        lines.push(String::from("(not given the system's handle: no more to say)"));
+        lines.push(String::from(intl::tr!("(not given the system's handle: no more to say)")));
         return lines;
     };
     match taaj::machine::Machine::read(system) {
         Ok(machine) => {
-            lines.push(alloc::format!("Machine: {}", machine.product()));
-            lines.push(alloc::format!("Firmware: {}", machine.firmware()));
-            lines.push(alloc::format!("CPU: {}", machine.cpu()));
+            lines.push(trf!("Machine: {product}", product = machine.product()));
+            lines.push(trf!("Firmware: {firmware}", firmware = machine.firmware()));
+            lines.push(trf!("CPU: {cpu}", cpu = machine.cpu()));
+            // The machine's own words (taaj::machine): not translated yet.
             lines.push(machine.cores());
-            lines.push(alloc::format!("Booted by {} ({})", machine.loader(), machine.get("arch")));
+            lines.push(trf!("Booted by {loader} ({arch})", loader = machine.loader(), arch = machine.get("arch")));
         }
-        Err(error) => lines.push(alloc::format!("The kernel did not say: {:?}", error)),
+        Err(error) => lines.push(trf!("The kernel did not say: {error}", error = alloc::format!("{error:?}"))),
     }
     if let Ok(info) = taaj::system_info(system) {
         const MIB: u64 = 1024 * 1024;
         let page = taaj::page_size();
-        lines.push(alloc::format!("Memory: {} MiB, {} MiB free", info.frames_total * page / MIB, info.frames_free * page / MIB));
-        lines.push(alloc::format!("Up {}", taaj::machine::duration(info.ticks / info.ticks_per_second.max(1))));
+        lines.push(trf!("Memory: {total} MiB, {free} MiB free", total = info.frames_total * page / MIB, free = info.frames_free * page / MIB));
+        lines.push(trf!("Up {duration}", duration = taaj::machine::duration(info.ticks / info.ticks_per_second.max(1))));
     }
     lines
 }
@@ -811,11 +825,11 @@ fn finish_keeping(volume: Keeping<(u8, bool)>, face: Keeping<Face>) {
 fn kept_text(value: (u8, bool), how: Kept) -> Option<String> {
     let why = match how {
         Kept::Yes => return None,
-        Kept::Refused => "settingsd refused it",
-        Kept::NoAnswer => "no answer from settingsd in 5 s",
-        Kept::NotSent => "no settings service",
+        Kept::Refused => intl::tr!("settingsd refused it"),
+        Kept::NoAnswer => intl::tr!("no answer from settingsd in 5 s"),
+        Kept::NotSent => intl::tr!("no settings service"),
     };
-    Some(alloc::format!("{} (not kept for the next start: {why})", volume_text(Ok(value))))
+    Some(trf!("{volume} (not kept for the next start: {why})", volume = volume_text(Ok(value)), why = why))
 }
 
 /// The window's next event, or None when the kept volume's answer has
@@ -866,11 +880,11 @@ fn show_face(form: &mut Form, what: &[Part], face: &Result<Option<Face>, &'stati
 fn face_kept_text(face: Face, how: Kept) -> Option<String> {
     let why = match how {
         Kept::Yes => return None,
-        Kept::Refused => "settingsd refused it",
-        Kept::NoAnswer => "no answer from settingsd in 5 s",
-        Kept::NotSent => "no settings service",
+        Kept::Refused => intl::tr!("settingsd refused it"),
+        Kept::NoAnswer => intl::tr!("no answer from settingsd in 5 s"),
+        Kept::NotSent => intl::tr!("no settings service"),
     };
-    Some(alloc::format!("Font: {} (not kept: {why})", face.word()))
+    Some(trf!("Font: {face} (not kept: {why})", face = tr(face.word()), why = why))
 }
 
 /// A font write ended: logged, and a failure said in the status line
@@ -890,6 +904,8 @@ fn said_face_kept(app: &mut App, form: &mut Form, face: Face, how: Kept) {
 }
 
 fn main() -> i64 {
+    // The language (K307): read before anything is shown.
+    taaj::intl::start("settings", intl::SYSTEM);
     // The tallest window the screen has room for (`HEIGHTS`).
     let mut opened = Err(taaj::window::WindowError::Invalid);
     for height in HEIGHTS {
@@ -969,10 +985,12 @@ fn main() -> i64 {
                         let (word, kind, value) = buttons[b];
                         app.window.setting(kind, value);
                         log!("asked: {name} {word}");
+                        // Shown and said in the language (K307); logged in English.
+                        let said = trf!("{name}: {word}", name = tr(name), word = shown(word, kind));
                         if let Some(Widget::Label { text, .. }) = form.widgets.last_mut() {
-                            *text = alloc::format!("{name}: {word}");
+                            text.clone_from(&said);
                         }
-                        app.say(&alloc::format!("{name}: {word}"));
+                        app.say(&said);
                     }
                     Part::Face(b) => {
                         let (word, face) = FACE_BUTTONS[b];
@@ -984,9 +1002,9 @@ fn main() -> i64 {
                             Some((face, how)) => {
                                 // Not even sent: the label as kept.
                                 face_now = face_keeping.kept().map_or(face_opened, |kept| Ok(Some(kept)));
-                                face_kept_text(face, how).unwrap_or_else(|| alloc::format!("Font: {word}"))
+                                face_kept_text(face, how).unwrap_or_else(|| trf!("Font: {face}", face = tr(word)))
                             }
-                            None => alloc::format!("Font: {word}"),
+                            None => trf!("Font: {face}", face = tr(word)),
                         };
                         log!("asked: Font {word} ({})", face.setting());
                         show_face(&mut form, &what, &face_now);
@@ -998,7 +1016,7 @@ fn main() -> i64 {
                     Part::About => {
                         (form, what) = about(app.bounds());
                         log!("about: {} lines", what.len() - 1);
-                        app.say("About this system");
+                        app.say(intl::tr!("About this system"));
                     }
                     Part::Back => {
                         audio = None;
@@ -1041,10 +1059,12 @@ fn main() -> i64 {
                         if let Some(Widget::Label { text, .. }) = what.iter().position(|p| matches!(p, Part::AccessSetting(row, 0) if *row == n)).and_then(|at| form.widgets.get_mut(at.wrapping_sub(1))) {
                             *text = access_row_text(n, &access_now);
                         }
+                        // Shown and said in the language (K307); logged in English.
+                        let said = trf!("{name}: {word}", name = tr(name), word = shown(word, kind));
                         if let Some(Widget::Label { text, .. }) = form.widgets.last_mut() {
-                            *text = alloc::format!("{name}: {word}");
+                            text.clone_from(&said);
                         }
-                        app.say(&alloc::format!("{name}: {word}"));
+                        app.say(&said);
                     }
                     Part::Voice => {
                         voice_now = kept_voice();
@@ -1066,7 +1086,7 @@ fn main() -> i64 {
                         if let Some(Widget::Label { text, .. }) = what.iter().position(|p| matches!(p, Part::VoiceSetting(row, 0) if *row == n)).and_then(|at| form.widgets.get_mut(at.wrapping_sub(1))) {
                             *text = voice_row_text(n, &voice_now);
                         }
-                        let said = if kept { alloc::format!("{name}: {word}") } else { alloc::format!("{name}: not kept (no settings service)") };
+                        let said = if kept { trf!("{name}: {word}", name = tr(name), word = tr(word)) } else { trf!("{name}: not kept (no settings service)", name = tr(name)) };
                         if let Some(Widget::Label { text, .. }) = form.widgets.last_mut() {
                             text.clone_from(&said);
                         }
@@ -1088,7 +1108,7 @@ fn main() -> i64 {
                                         None => volume_text(Ok(wanted)),
                                     }
                                 }
-                                Err(why) => alloc::format!("Not changed: {}", why.describe()),
+                                Err(why) => trf!("Not changed: {why}", why = why.describe()),
                             };
                             log!("{said}");
                             if let Some(Widget::Label { text, .. }) = form.widgets.first_mut() {
@@ -1111,7 +1131,7 @@ fn main() -> i64 {
                         use gui::wallpaper::{DRAWN, FIT_SETTING, SAMPLES, SETTING};
                         let (setting, value, word) = match what[index] {
                             Part::Picture(Some(n)) => (SETTING, SAMPLES[n].1, SAMPLES[n].0),
-                            Part::Picture(None) => (SETTING, DRAWN, "drawn"),
+                            Part::Picture(None) => (SETTING, DRAWN, intl::tr_noop!("drawn")),
                             Part::Fit(fit) => (FIT_SETTING, fit.word(), fit.word()),
                             _ => unreachable!(),
                         };
@@ -1127,7 +1147,7 @@ fn main() -> i64 {
                         if let Some(Widget::Label { text, .. }) = form.widgets.first_mut() {
                             *text = wallpaper_text(&wall_now);
                         }
-                        let said = if kept { alloc::format!("Wallpaper: {word}") } else { String::from("Wallpaper: not kept (no settings service)") };
+                        let said = if kept { trf!("Wallpaper: {word}", word = tr(word)) } else { String::from(intl::tr!("Wallpaper: not kept (no settings service)")) };
                         if let Some(Widget::Label { text, .. }) = form.widgets.last_mut() {
                             text.clone_from(&said);
                         }

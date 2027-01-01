@@ -56,7 +56,8 @@ pub const PATH_MAX: usize = 200;
 /// The pictures Settings offers (desktop-basics-1): the samples the run
 /// disk carries in /Samples/Pictures, each with its button's word. Any
 /// other picture is kept with `wallpaper PATH` (the shell's).
-pub const SAMPLES: [(&str, &str); 3] = [("Hills", "/Samples/Pictures/hills.png"), ("Dusk", "/Samples/Pictures/dusk.png"), ("TheTaaJ", "/Samples/Pictures/taaj.png")];
+/// Their names marked for translation (K307), shown through `intl::tr`.
+pub const SAMPLES: [(&str, &str); 3] = [(intl::tr_noop!("Hills"), "/Samples/Pictures/hills.png"), (intl::tr_noop!("Dusk"), "/Samples/Pictures/dusk.png"), (intl::tr_noop!("TheTaaJ"), "/Samples/Pictures/taaj.png")];
 
 /// The places a kept wallpaper is shown from (desktop-basics-1 round
 /// 2): public pictures anyone may see - the samples, and pictures the
@@ -138,10 +139,10 @@ pub fn read_shown(value: &str) -> Result<Choice, ()> {
 /// "your picture" for the store's, or the picture's file name.
 pub fn shown(value: Option<&str>) -> String {
     match value.map_or(Ok(Choice::Drawn), read_shown) {
-        Ok(Choice::Drawn) | Err(()) => String::from("drawn"),
+        Ok(Choice::Drawn) | Err(()) => String::from(intl::tr_noop!("drawn")),
         Ok(Choice::Picture(path)) => match SAMPLES.iter().find(|(_, sample)| *sample == path) {
             Some((word, _)) => String::from(*word),
-            None if STORE_FILES.contains(&path.as_str()) => String::from("your picture"),
+            None if STORE_FILES.contains(&path.as_str()) => String::from(intl::tr_noop!("your picture")),
             None => String::from(path.rsplit('/').next().unwrap_or(&path)),
         },
     }
@@ -168,9 +169,9 @@ impl Fit {
     /// Its word in `FIT_SETTING`, and on the wire (`code`).
     pub fn word(self) -> &'static str {
         match self {
-            Fit::Fill => "fill",
-            Fit::Fit => "fit",
-            Fit::Centre => "centre",
+            Fit::Fill => intl::tr_noop!("fill"),
+            Fit::Fit => intl::tr_noop!("fit"),
+            Fit::Centre => intl::tr_noop!("centre"),
         }
     }
 
@@ -201,9 +202,9 @@ impl Fit {
     /// Said and shown: "Fill", "Fit", "Centre".
     pub fn label(self) -> &'static str {
         match self {
-            Fit::Fill => "Fill",
-            Fit::Fit => "Fit",
-            Fit::Centre => "Centre",
+            Fit::Fill => intl::tr_noop!("Fill"),
+            Fit::Fit => intl::tr_noop!("Fit"),
+            Fit::Centre => intl::tr_noop!("Centre"),
         }
     }
 }

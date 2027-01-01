@@ -254,3 +254,37 @@ pub fn answered(answer: crate::Handle) -> Option<bool> {
     let mut reply = [0u8; 8];
     Some(matches!(crate::receive(answer, &mut reply, &mut []), Ok((1.., _)) if reply[0] == abi::settings::OK))
 }
+
+/// What settingsd keeps for `name`, asked through the "settings" name
+/// this program was given and waited for at most `patience` ticks:
+/// Some(text), None if it keeps nothing for it, Err why it did not say
+/// (no settings name, no answer in time, not text). For a program that
+/// reads a setting once, at its start (the language, K307's
+/// `taaj::intl::start`; the settings window's pages).
+pub fn get(name: &str, patience: u64) -> Result<Option<alloc::string::String>, &'static str> {
+    let settings = crate::services().and_then(|services| services.lookup("settings").ok()).ok_or("no settings service")?;
+    let mut message = [0u8; 1 + 2 + abi::settings::NAME_MAX];
+    let Some(n) = protocols::settings::Get { name }.encode(&mut message) else {
+        let _ = crate::close(settings);
+        return Err("not a setting's name");
+    };
+    let Ok((answer, theirs)) = crate::channel_create() else {
+        let _ = crate::close(settings);
+        return Err("no channel");
+    };
+    let sent = crate::send(settings, &message[..n], &[theirs]);
+    let _ = crate::close(settings);
+    if sent.is_err() {
+        let _ = crate::close(theirs);
+        let _ = crate::close(answer);
+        return Err("settingsd did not take the request");
+    }
+    let mut reply = MessageBuffer::zeroed();
+    let got = crate::receive_until(answer, &mut reply[..], &mut [], crate::ticks() + patience);
+    let _ = crate::close(answer);
+    match got {
+        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::OK => core::str::from_utf8(&reply[1..n]).map(|text| Some(alloc::string::String::from(text))).map_err(|_| "not text"),
+        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::NO_SUCH => Ok(None),
+        _ => Err("no answer from settingsd"),
+    }
+}

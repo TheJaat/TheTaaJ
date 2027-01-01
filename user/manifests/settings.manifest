@@ -11,3 +11,6 @@ uses system
 # said "there is no sound card" and nothing was kept.
 uses audio
 uses settings from settings.change
+# Its language (K307, i18n-1): the catalogues in /system/share/locale,
+# read-only through the packages service, as the display reads /system.
+uses packages

@@ -1773,6 +1773,14 @@ struct Server {
     /// are, as last read.
     installed_setting: Option<taaj::settings::Watched>,
     installed: Vec<String>,
+    /// `language` (K307, i18n-1): the panel's, the menus' and the power
+    /// question's words in it, switched as it changes. What was read for
+    /// each value, kept (a lookup's words point into it) and installed
+    /// again on a switch back - at most LANGUAGES_KEPT values; and the
+    /// value still to read, while /system could not be asked.
+    language_setting: Option<taaj::settings::Watched>,
+    languages: Vec<(String, &'static gui::intl::Translations)>,
+    language_pending: Option<String>,
     /// The desktop's icons (ui-polish-1): which menu entries they are
     /// (`DESK_PROGRAMS` that the menu has), and which is chosen.
     desk_items: Vec<usize>,
@@ -1960,6 +1968,10 @@ fn menu_built(menu: gui::apps::Menu) -> Vec<gui::apps::Entry> {
 /// millisecond; a packages service that has not answered by then is
 /// not waited for - the menu opens with what it had.
 const MENU_PATIENCE: u64 = abi::TICKS_PER_SECOND / 5;
+/// The most values of `language` whose catalogues the display keeps
+/// (K307): a session switching in a loop, or packages adding languages,
+/// cannot grow its memory past them.
+const LANGUAGES_KEPT: usize = 4;
 /// After /system did not answer, or answered badly: not asked again for
 /// this long, so that a menu opened often never waits each time.
 const MENU_RETRY: u64 = 30 * abi::TICKS_PER_SECOND;
@@ -3547,6 +3559,80 @@ impl Server {
         self.installed_setting = Some(taaj::settings::Watched::start(settings, name, name));
     }
 
+    /// Asks settingsd for the language (K307), and to be told when it
+    /// changes.
+    fn ask_language(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else { return };
+        let name = taaj::intl::SETTING;
+        self.language_setting = Some(taaj::settings::Watched::start(settings, name, name));
+    }
+
+    /// Something from settingsd for the language: switched to.
+    fn language_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.language_setting.as_mut() else { return };
+        let value = match watched.event(channel) {
+            taaj::settings::Event::Value(value) => value.unwrap_or_default(),
+            // The watch is of a prefix: `language-x=...` is not ours.
+            taaj::settings::Event::Changed(text) => match text.strip_prefix("language=") {
+                Some(value) => String::from(value),
+                None => return,
+            },
+            taaj::settings::Event::Gone | taaj::settings::Event::Nothing => return,
+        };
+        self.set_language(value);
+    }
+
+    /// The display's words in the language `value` asks for: read from
+    /// /system (the menu's patience, as its entries are read) unless read
+    /// before; English for none. A /system that cannot be asked yet (the
+    /// display starts before the packages service) is tried again when
+    /// the menu's entries are (`language_pending`).
+    fn set_language(&mut self, value: String) {
+        self.language_pending = None;
+        let before = gui::intl::language();
+        if gui::intl::language::wanted(&value).is_empty() {
+            gui::intl::uninstall();
+        } else if let Some(&(_, kept)) = self.languages.iter().find(|(v, _)| *v == value) {
+            gui::intl::install(kept);
+        } else if self.languages.len() >= LANGUAGES_KEPT {
+            println!("[display] language {value}: {LANGUAGES_KEPT} languages read already - English until the display starts again");
+            gui::intl::uninstall();
+        } else {
+            let names = taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err());
+            let Some(packages) = names.and_then(|names| taaj::services::Services::new(names).lookup("packages").ok()) else {
+                println!("[display] language {value}: no /system yet - read when it is");
+                self.language_pending = Some(value);
+                return;
+            };
+            let files = taaj::files::Files::with_patience(packages, taaj::intl::PATIENCE);
+            let loaded = taaj::intl::load(&files, "display", &value, gui::intl::SYSTEM);
+            let _ = taaj::close(packages);
+            match loaded {
+                Some(translations) => {
+                    let kept = gui::intl::keep(translations);
+                    self.languages.push((value.clone(), kept));
+                    gui::intl::install(kept);
+                }
+                None => gui::intl::uninstall(),
+            }
+        }
+        if gui::intl::language() != before {
+            println!("[display] language: {}", gui::intl::language().unwrap_or("English"));
+            self.translate_menu();
+            let screen = self.desktop.screen();
+            self.damage.add(screen);
+        }
+    }
+
+    /// The menu's entries' search made for the names shown in the
+    /// language now (`Entry::translate`).
+    fn translate_menu(&mut self) {
+        for entry in &mut self.menu {
+            entry.translate();
+        }
+    }
+
     /// Something from settingsd for the installed programs: the menu
     /// made again with them, if they changed.
     fn installed_setting_event(&mut self, channel: Handle) {
@@ -3868,6 +3954,15 @@ impl Server {
         }
         if let Some(watched) = self.installed_setting.as_mut() {
             watched.retry(now);
+        }
+        if let Some(watched) = self.language_setting.as_mut() {
+            watched.retry(now);
+        }
+        // A language whose catalogues /system could not give yet.
+        if now >= self.menu_rest_until {
+            if let Some(value) = self.language_pending.take() {
+                self.set_language(value);
+            }
         }
         // A rebuild for desktop.installed held back, at its gap's end.
         if self.installed_rebuilds.tick(now) {
@@ -4825,7 +4920,12 @@ impl Server {
     /// The power group made again for the menu as it is (Sleep known
     /// since, or the screen's rows changed).
     fn refresh_power(&mut self) {
-        let entries = self.with_power(self.menu.clone());
+        let mut entries = self.with_power(self.menu.clone());
+        // Their search in the language too (K307), before they are
+        // compared: an entry made now has none yet.
+        for entry in &mut entries {
+            entry.translate();
+        }
         if entries != self.menu {
             self.menu = entries;
             self.desk_items = desk_items(&self.menu, self.icons_by_name);
@@ -5114,6 +5214,7 @@ impl Server {
         }
         let rows = self.menu_rows();
         self.menu = entries;
+        self.translate_menu();
         // The system's own come first, all of them (a host test). The
         // power group is the display's own: not counted.
         let optional = self.menu.iter().filter(|entry| entry.optional).count();
@@ -5296,13 +5397,15 @@ impl Server {
         self.damage.add(self.desktop.menu_button());
         let found = self.search.results(&self.menu);
         let query = core::str::from_utf8(self.search.query()).unwrap_or("");
-        let names: Vec<&str> = found.iter().map(|&n| self.menu[n].name.as_str()).collect();
-        let chosen = found.get(self.search.selected(found.len())).map(|&n| self.menu[n].name.as_str());
+        // The names as shown (K307: in the language; in English, as
+        // before).
+        let names: Vec<&str> = found.iter().map(|&n| self.menu[n].shown()).collect();
+        let chosen = found.get(self.search.selected(found.len())).map(|&n| self.menu[n].shown());
         println!("[display] menu search \"{query}\": {} - chosen {}", if names.is_empty() { String::from("nothing") } else { names.join(", ") }, chosen.unwrap_or("none"));
         let said = match chosen {
-            Some(name) => format!("{name}, {} of {}", self.search.selected(found.len()) + 1, found.len()),
-            None if query.is_empty() => String::from("search cleared"),
-            None => format!("nothing found for {query}"),
+            Some(name) => gui::intl::trf!("{name}, {index} of {count}", name = name, index = self.search.selected(found.len()) + 1, count = found.len()),
+            None if query.is_empty() => String::from(gui::intl::tr!("search cleared")),
+            None => gui::intl::trf!("nothing found for {query}", query = query),
         };
         self.say(&said);
     }
@@ -7473,7 +7576,7 @@ impl Server {
                     self.close_desk_menu();
                     // Its entries with the digit that starts each - the
                     // rows shown; the search reaches the rest.
-                    let mut said = String::from("Menu.");
+                    let mut said = String::from(gui::intl::tr!("Menu."));
                     // As many as the screen shows (ui-polish-1), a digit
                     // for the first nine only - the digits that choose.
                     let shown = self.desktop.menu_rows().min(self.menu.len());
@@ -7483,9 +7586,9 @@ impl Server {
                             said.push_str(&format!(" {}:", entry.category.label()));
                         }
                         if n < 9 {
-                            said.push_str(&format!(" {}, {}.", n + 1, entry.name));
+                            said.push_str(&format!(" {}, {}.", n + 1, entry.shown()));
                         } else {
-                            said.push_str(&format!(" {}.", entry.name));
+                            said.push_str(&format!(" {}.", entry.shown()));
                         }
                     }
                     self.say(&said);
@@ -8195,7 +8298,7 @@ impl Server {
                                 let item = &menu[program];
                                 let icon = icons.get(entry_icon(item), look::MENU_ICON);
                                 let group = (query.is_empty() && gui::apps::starts_group(menu, program)).then(|| item.category.label());
-                                let row = look::Row { label: &item.name, icon: Some(icon), digit: (n < 9).then_some(n as u8 + 1), lit: n == chosen || *menu_hover == Some(n), group };
+                                let row = look::Row { label: item.shown(), icon: Some(icon), digit: (n < 9).then_some(n as u8 + 1), lit: n == chosen || *menu_hover == Some(n), group };
                                 look::draw_menu_row(&mut region, format, entry, &row, theme, chrome, -area.x, -area.y);
                             }
                         }
@@ -8206,7 +8309,7 @@ impl Server {
                             let field = Rect::new(line.x + 8, line.y + 8, line.width.saturating_sub(16), line.height.saturating_sub(14)).offset(-area.x, -area.y);
                             look::fill_round(&mut region, format, field, 4, theme.menu_lit);
                             let (text, ink) = if query.is_empty() {
-                                (String::from("Type to search"), theme.menu_muted)
+                                (String::from(gui::intl::tr!("Type to search")), theme.menu_muted)
                             } else {
                                 (format!("{}_", String::from_utf8_lossy(query)), theme.menu_lit_text)
                             };
@@ -9159,6 +9262,9 @@ fn main() -> i64 {
         icons: look::Icons::new(),
         chrome_setting: None,
         installed_setting: None,
+        language_setting: None,
+        languages: Vec::new(),
+        language_pending: None,
         installed: Vec::new(),
         desk_items: Vec::new(),
         desk: look::DeskIcons::new(),
@@ -9224,6 +9330,7 @@ fn main() -> i64 {
     server.ask_desk_settings(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_can_suspend();
     server.ask_installed(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_language(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_access(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_subpixel(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     // The batteries' charge and the source, for the panel (K159): asked
@@ -9297,6 +9404,7 @@ fn main() -> i64 {
         SubpixelSetting,
         ChromeSetting,
         InstalledSetting,
+        LanguageSetting,
         DeskSetting,
         Plane,
         Client(usize),
@@ -9385,6 +9493,11 @@ fn main() -> i64 {
                 wait_on(channel, From::InstalledSetting);
             }
         }
+        if let Some(watched) = &server.language_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::LanguageSetting);
+            }
+        }
         if let Some(watched) = &server.desk_setting {
             for channel in watched.waits() {
                 wait_on(channel, From::DeskSetting);
@@ -9453,6 +9566,7 @@ fn main() -> i64 {
         let due = server.subpixel_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.chrome_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.installed_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.language_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.desk_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         // And the kept wallpaper asked for, a moment after it changed.
         let due = server.wallpaper_due.map_or(due, |at| due.min(at));
@@ -9618,6 +9732,7 @@ fn main() -> i64 {
                 From::ChromeSetting => server.chrome_setting_event(waited[ready]),
                 From::DeskSetting => server.desk_setting_event(waited[ready]),
                 From::InstalledSetting => server.installed_setting_event(waited[ready]),
+                From::LanguageSetting => server.language_setting_event(waited[ready]),
                 // The GPU's driver about its cursor plane (k229-1).
                 From::Plane => {
                     let same = server.screen.plane_event(&mut mouse.arrow, mouse.x, mouse.y);

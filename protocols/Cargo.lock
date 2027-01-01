@@ -25,10 +25,15 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "gfx",
+ "intl",
  "pattern",
  "script",
  "ttf",
 ]
+
+[[package]]
+name = "intl"
+version = "0.1.0"
 
 [[package]]
 name = "pattern"

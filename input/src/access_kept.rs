@@ -48,7 +48,8 @@ pub const SPEED_MAX: u8 = crate::mousekeys::SPEEDS.len() as u8 - 1;
 
 /// Each speed level in words, for the settings window and the screen
 /// reader.
-pub const SPEED_WORDS: [&str; crate::mousekeys::SPEEDS.len()] = ["slowest", "slow", "normal", "fast", "fastest"];
+/// Marked for translation (K307): the settings window shows them through `intl::tr`.
+pub const SPEED_WORDS: [&str; crate::mousekeys::SPEEDS.len()] = [intl::tr_noop!("slowest"), intl::tr_noop!("slow"), intl::tr_noop!("normal"), intl::tr_noop!("fast"), intl::tr_noop!("fastest")];
 
 /// What is kept: which of the four are on, and the two delays.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
