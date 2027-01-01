@@ -1,0 +1,200 @@
+# map-limit-1: a program's page tables counted against it, its mappings bounded, and a helper that cannot outlive its starter (K299, K300)
+
+*Journal entry · MaK-WSL, 2027-01-01. On main (fab70a843; TheKernel dfa23ac3). TheKernel: abi (MAPPINGS_MAX, PROCESS_LIFELINE, init::ENDS_WITH_ASKER), kernel64 (account.rs, paging.rs, protections.rs, regions.rs, process.rs, ipc.rs, syscall.rs, programs.rs, selftest/user.rs). TheTaaJ: user (lib.rs, start.rs, init.rs, the new mapflood.rs and tether.rs).*
+
+## Why
+
+pdf-1's design review sandboxes a PDF renderer as a process with **no grants**, and found two gaps in the kernel.
+
+**Gap 1 (HIGH): mappings had no limit, and page tables were not counted.** MEMORY_MAP records a region in the process's list (the kernel's heap) and makes the page tables that map it (frames). Neither was counted against the process:
+- account.rs said so: "Not counted: page tables and the kernel's own bookkeeping, which are small beside these".
+- The only brake was `mm::with_share`'s half-reserve gate, which stops a call only when the *machine* is nearly out of memory.
+
+So any process holding one memory object could map it again and again, and use up the machine's memory for nothing. It can always make that object: MEMORY_CREATE needs no grant. Mapped private (K201), a plain object is mapped in 4 KiB pages, one table per 2 MiB, so a 16 MiB object costs eight tables (32 KiB) per mapping.
+
+**Verified before the fix** (main's kernel, x86_64 under KVM, 2 CPUs, 511 MiB). `mapflood` is a new program the self-test starts with no handle at all. It lowers its limit to 64 MiB, makes a 16 MiB object and maps it private 4096 times:
+
+```
+mapflood: 4096 mappings of a 16 MiB object, then None; its account 16428 KiB at the start, 16456 KiB after, its limit 65536 KiB
+[selftest] mappings: mapflood exited Some(2); the machine's free memory fell by 147924 KiB while it ran, its account said at most 16460 KiB; nothing leaked
+```
+
+- It was never refused.
+- The machine lost 144 MiB, and the program's account grew by 28 KiB.
+- Only its self-imposed 4096 stopped it: with more mappings it would have taken the machine down to the gate's reserve. memd then ends the program with the biggest account, which was not this one.
+
+The region records have a second, worse end. The list is a `Vec` in the kernel's 256 MiB heap:
+- grown past what the heap has, `Vec::insert` panics the kernel;
+- MEMORY_PROTECT's ranges (`Protections::changed`) are a second unbounded list per reservation, rebuilt with `Vec::with_capacity` at every change: one page in every two of many reservations made read-only fills the heap the same way.
+
+**Gap 2 (MEDIUM): nothing ends a process when its starter dies.** A compromised renderer runs on after pdfview ends. init starts nearly every program, so the kernel has no notion of "the starter" to watch.
+
+## Design
+
+### Gap 1: count the tables, bound the records
+
+Two costs, two answers. Linux does the same for both: it charges page tables to the memory cgroup, and limits VMAs by `vm.max_map_count`.
+
+**1. Page tables are the process's own memory: charged, exactly.**
+- `PageTables` counts the frames of tables it makes (`made`, in `next_table` and `split`), and `take_made` hands the count over.
+- Every use of a process's tables goes through `Process::tables()`, whose guard, when let go (still under the lock), adds what was made to `own_pages` and charges it to the account with `charge_forced`.
+- Tables are freed only when the process's tables are destroyed (unmapping leaves an empty table behind, for the next mapping there). `own_pages` is already given back exactly then (`Drop`, the exec reap), so the charge lives exactly as long as the frames.
+- The charge is *forced*: a table is made deep inside a mapping or a fault, and refusing it there would leave the work half done.
+- So the refusals come before the work:
+  - **MEMORY_MAP** holds the most the mapping's tables can take (`mapping_tables`, already computed for the gate) against the account first, and is refused with OutOfMemory, nothing taken, if that passes the limit;
+  - **a paged object's fault** (whose tables are made at the touch, not the map) ends a process already past its limit, as a touch of reserved memory at its limit does;
+  - reserved memory, copy-on-write copies and loads already charge their pages first, and are refused at the limit.
+- A process goes past its limit by at most what one call or one fault makes (a few tables). Then everything else it asks for is refused.
+- Nothing is freed at unmap. The tables stay charged until the end, as they stay allocated. Mapping again reuses them (first fit from the same base), so 10,000 map-and-unmap cycles add nothing (the self-test checks this).
+
+**2. The records are the kernel's heap: bounded per process, and by the heap's share.**
+- `abi::MAPPINGS_MAX` (65,536 - the measurements below say how far that is above the busiest program) bounds a process's **regions** (mappings, reservations, late images, regions still leaving) plus its reservations' **protection ranges**.
+- It is checked before every region is made (`Process::room_for_region`: MEMORY_MAP, MEMORY_RESERVE, op::ALLOCATE, PROCESS_MAP_IMAGE, AArch64's port pages).
+- It is also checked in MEMORY_PROTECT. `Protections::set_within` builds the new list apart, with `try_reserve`, and commits it only if it stays within the room left. So a change that would split more past the cap, or find no heap, is refused with OutOfMemory and changes nothing (Linux's mprotect gives ENOMEM past max_map_count too).
+- The regions' list grows only through `mm::with_heap_share`, which keeps the last quarter of the heap for every other call (k85-half-1's rule). `Regions::allocate_aligned` asks `try_reserve` too, so no growth can panic the kernel.
+- At the cap a process's records are about 65,536 x 72 bytes (4.5 MiB) of heap. What many processes at the cap together can take is bounded by the heap share, not by the cap (see Not done).
+
+**Changes that are coming, and how the count holds.**
+- *FROZEN.* `abi::access::FROZEN` (mail 713, for JSC; on no branch yet) will narrow whole pages of the main image's writable segments, one way. Those pages are the image's, not a reservation's, so they are not in `pieces` today. Whatever record FROZEN keeps, each split it makes must be counted in the same place as MEMORY_PROTECT's:
+  - given only the room left (`MAPPINGS_MAX - records`),
+  - added to `pieces` under the mappings' lock,
+  - taken back out when the region goes.
+  Otherwise a program could split its image past the cap. This branch uses neither the FROZEN bit nor MEMORY_RESERVE's coming flags.
+- *memattach-pager-1's rule* (TheKernel e8a5b149: `pager_in`, WRITE plus PAGER on FILE objects, for MEMORY_SUPPLY and MEMORY_ATTACH) is untouched here. This branch changes neither path.
+
+### Gap 2: a lifeline, a handle whose closing ends the process
+
+The capability-style answer, as Fuchsia's job killed when its last handle closes, or Windows' KILL_ON_JOB_CLOSE:
+- **PROCESS_LIFELINE(process)**, call 119 (118 is held on webkit-libc-1), makes a new kind of handle, `Object::Lifeline`:
+  - it needs KILL on the process handle, so whoever could end the process anyway may tie its life to a handle, and gains nothing else;
+  - it has TRANSFER only (no DUPLICATE), so there is one holder;
+  - dropped, it kills the process (as PROCESS_KILL does, following an exec): closed by its holder, closed with every other handle when the holder ends (exited, killed, crashed), or buried unread in a message;
+  - "crashed" needs nothing of its own: a crashed process's handles are closed like any other's.
+- **Opt-in:** nothing changes for a process nobody made a lifeline of.
+- **No gap between start and tie (`abi::init::ENDS_WITH_ASKER`):** a flag bit (13) of init's Run. init makes the lifeline right after the spawn and before it answers, and sends "ok" with two handles.
+  - If the asker is gone before it reads the answer, the lifeline is buried with the channel, and the program ended.
+  - Only with a reply channel of the asker's own (REPLY), never with EXEC.
+- **The Rust API:**
+  - `taaj::start::start_tied(name, arguments, given) -> Tied { process, lifeline }`;
+  - `taaj::lifeline(process)` for a program holding a launcher itself.
+
+Why not in init alone (init watching the asker): init starts the program but does not know the asker's process - it knows a channel. And a kernel object covers the direct spawners (launcher holders) as well.
+
+## Measured: how many records the busiest programs hold
+
+TO BE FILLED
+
+## What changed
+
+**TheKernel, abi**
+- `MAPPINGS_MAX` - the most regions plus protection ranges a process may have.
+- `call::PROCESS_LIFELINE` (119).
+- `init::ENDS_WITH_ASKER` (Run flag bit 13) and `Run::ends_with_asker`, with a test that it is a bit of its own.
+
+**TheKernel, kernel64**
+- `paging.rs`:
+  - `PageTables::made` counts the frames of every table made (`next_table`, `split`), and `take_made` hands them over. The root and K94's shadow are not in it: not counted, one or two frames a process, bounded by K103's count of processes.
+  - `has_leaf_table` says whether a page would go into a table that is there already.
+- `account.rs`:
+  - `charge_forced` charges past the limit, for memory taken where a refusal would leave work half done.
+  - `over` says whether an account is past its limit.
+  - A host test of both.
+- `process.rs`:
+  - **Tables.** `Process::tables()` returns a guard that charges, when let go, whatever tables were made under it (to `own_pages` and the account). Every use of a process's tables goes through it, except the two teardowns.
+  - **MEMORY_MAP.** `map_memory` holds `mapping_tables` against the account first.
+  - **Touches.** `tables_refused` refuses a touch that would make tables in a process past its limit: the zero page read in `fill`, and a paged object's page in `paged_fault`.
+  - **Records.** `room_for_region` checks before every region is made (MEMORY_MAP, MEMORY_RESERVE, op::ALLOCATE, PROCESS_MAP_IMAGE, port pages). It refuses at `MAPPINGS_MAX`, says so once, keeps the peak, and grows the list from the heap's share.
+  - **MEMORY_PROTECT.** `protect_memory` gives the protection list only the room left, from the heap's share, and counts the ranges in `pieces`. `unmap_memory_of` takes them back out.
+  - **Lifelines.** `Lifeline` kills its process when dropped, and says so unless the process had ended already.
+- `protections.rs`: `set_within` builds the new list apart, with `try_reserve`, and commits it only within the room given. Refused, nothing changes. `set` is `set_within` with no bound. A host test.
+- `regions.rs`:
+  - `allocate_aligned` reserves before inserting, so it never panics for heap.
+  - `growth` and `grow` let the caller grow the list from the heap's share.
+  - A host test.
+- `ipc.rs`:
+  - `Object::Lifeline`.
+  - `lifeline`: KILL on a process handle, TRANSFER only, refused before it is made if the table is full, so it is never dropped under the table's lock.
+- `syscall.rs`: PROCESS_LIFELINE is dispatched. It and MEMORY_PROTECT are listed as calls that allocate.
+- `programs.rs`, `selftest/user.rs`: `mapflood` and `tether`, and the self-tests `mappings` and `lifelines`.
+
+**TheTaaJ**
+- `user/src/lib.rs`: `taaj::lifeline`.
+- `user/src/start.rs`:
+  - `start_tied` / `Tied`.
+  - `ask_init` asks for ENDS_WITH_ASKER when tied. It takes exactly two handles on a tied "ok" and one on any other. Anything else is closed, and a process that came with the wrong count is killed.
+- `user/src/bin/init.rs`: ENDS_WITH_ASKER is accepted only with the asker's own reply channel and never with EXEC. The lifeline is made before the answer, and the program is ended if it cannot be made or sent.
+- New programs:
+  - `user/src/bin/mapflood.rs` - the flood, the refusal, the charge, and 10,000 map/unmap cycles;
+  - `user/src/bin/tether.rs` - a starter tied to one of its two children.
+
+## Not done
+
+**What a process with no grant can still take (K301).** The review's adversarial round looked for every other way a process holding nothing could use up the kernel's memory, or end it, once mappings are bounded. Bounded already:
+- handles (HANDLES_MAX, 1024);
+- threads and their kernel stacks (THREADS_MAX, 64);
+- the signal queue (`put` answers Full);
+- alarms (one per process);
+- futex waiters (by threads);
+- memory objects (their pages charged; 4 GiB each);
+- paged objects (their lists charged, `lists_cost`);
+- late images (IMAGES_MAX, 32);
+- channels (4096 an account).
+
+Not bounded:
+- **Scheduling groups in a chain** (sched.rs `Group.parent`, no depth limit). SCHED_GROUP_CREATE needs no grant (a parent of 0, or any group handle with no rights, ipc.rs ~2254). `create(g); close(g); g = n` a few thousand times, holding one handle, then closing it, drops the chain recursively and overflows the 60 KiB kernel stack. **Ends the machine.**
+- **Composed memory objects in a chain** (memory_object.rs `compose`, ~1366). A composed object is sealed, owned and not paged, so it is accepted as a piece of the next. Each is kept by the next's `parts` and dropped recursively, the same overflow. Composed objects carry no account, so a long chain also fills the heap, and an infallible `Arc::new` then panics. **Ends the machine.**
+- **Port bindings** (ipc.rs ~4811, ~4863). Ports are counted as channels (4096), but each may hold BINDINGS_MAX (4096) keys, and each binding pushes a `Watch` (infallible) on the channel end watched. That is about 4 million per process, well past the heap.
+- **Queued messages** (ipc.rs ~779). MessageBytes charges a message's bytes only, so an empty one costs nothing. Channels nested in each other's queues reach about 262,000 queued messages (some 80-90 MiB of heap) per process, and handles in flight are outside HANDLES_MAX.
+- **PROCESS_NOTIFY** (process.rs `notify_on_end`). One entry per call, no bound and no dedupe. It needs a process handle, which a process with no grant has none of, but any program holding a child's can grow the list without end.
+
+The first two should come first. K301 holds all five.
+
+**This change's own limits:**
+- **Interrupts off for O(MAPPINGS_MAX) work.** The regions list is a sorted Vec:
+  - an insert moves the tail (up to 65,536 x 72 bytes);
+  - MEMORY_PROTECT copies and sorts a reservation's ranges;
+  - first fit scans the list;
+  - all of it under the mappings' IrqLock.
+  A process at the cap makes each of its own calls slow, and holds interrupts off on its CPU for milliseconds (more under TCG). A tree is the cure. Until then the cap's value bounds it (see Measured).
+- **Many processes at the cap.** 65,536 records is about 4.5 MiB of heap per process. Fifty such processes would fill the 256 MiB heap, but every growth asks the heap's share, so the last quarter stays for other calls: they are refused, not the machine. An account-wide count (as K103's) would bound them by the account instead.
+- **Tables are kept until the end.** An unmapped range's empty tables are not freed, and stay charged. A process that maps a great span once keeps paying for its tables. This is as before (only now counted). Freeing empty tables at unmap is a change of its own.
+- **Aligned reservations (mail 713).** MEMORY_RESERVE's coming flags ask for an alignment (bits 8-15, log2), up to 64 GiB for JSC's cage. Aligning costs the area, not tables, and nothing is charged until touched. But each 2 MiB window touched makes a table (4 KiB, charged), and a 64 GiB cage touched everywhere sparsely costs up to 32,768 tables (128 MiB) plus their upper levels. JSC's account limit must allow for that. A process past its limit is refused the next table (`tables_refused`), never the kernel. The records count one region per reservation, whatever its alignment.
+- **A lifeline ends one process.** What the tied process started itself runs on, as a process kill does today. A tied helper with no grant cannot start anything, so pdfview's case is covered. A whole tree would need a job object.
+- **exec lets its lifelines go.** A program that execs closes every handle it does not pass on, so its tied children end, as its other handles end. A lifeline of itself ends its next self.
+- **libc.** posix_spawn has no way to ask for a tie yet (`posix_spawnattr_setflags` with a TheTaaJ flag and a lifeline kept in libc's child table). No C program needs it today.
+- **init's own crash** between the spawn and the lifeline leaves that one child untied. init's end is the system's end anyway.
+
+## Bugs
+
+**1. Reads of reserved memory made tables past the limit (review, before any boot).**
+- *Evidence.* The first version checked the limit before MEMORY_MAP and before a paged object's touch only. The independent review found the third way tables are made: a read of reserved memory never written maps the shared zero page (`fill`, K92). It charges no frame, so it met no refusal, though it can make tables. A process with no grant could reserve 64 GiB (RESERVE_MAX) again and again and read a byte every 2 MiB, making a table (4 KiB) a read, charged but never refused.
+- *Cause.* The design assumed every table-making path already charged a page first. The zero page and a paged object's pages are charged to nobody here.
+- *Fix.* `tables_refused`, in both places: a touch in a process past its limit that would have to make a table (`PageTables::has_leaf_table` false) is OverLimit. The paged fault's first check (any touch, past the limit) is narrowed to the same rule, as the review also asked. A touch into a table that is there costs nothing and goes on.
+- *Proof.* mapflood's third phase (added for the review's second round, which found the first proof covered MEMORY_MAP only): reservations of 64 GiB read by the kernel a byte every 2 MiB, refused with OutOfMemory within a few tables of the limit (Tests). A system call's paged page past the limit now fails the call with OutOfMemory too (it was passed over, and failed later as BadAddress).
+
+**2. heapcheck's exact count of a filled page (boot 1).**
+- *Evidence.* `panic: ... heapcheck.rs:92: the two pages the kernel filled were counted, left: 3637248, right: 3633152`. One page more than two.
+- *Cause.* The two pages a receive filled in a new reservation took a page table to map, now counted.
+- *Fix.* heapcheck expects the two pages plus at most one table a level (a whole number of pages, at most five), and the same tables still counted after the unmap. Tables are kept until the end.
+- *Proof.* Boot 3 (Tests).
+
+**4. tether never knew its mode (boot 4).**
+- *Evidence.* `[tether] FAILED (14): no such mode ""`, then the self-test's panic "its children were not both started". In "killed" the self-test had killed tether before it got that far, so the first run seemed to pass.
+- *Cause.* The self-test sent the mode as bare bytes. A program's arguments are words each ended by a zero (`abi::arguments::decode`), so there was no word.
+- *Fix.* The mode is sent with its zero.
+- *Then (boot 5).* "killed" passed, with the refusals. "crashed" panicked the self-test the same way: tether crashed as soon as "loose" was started, and its lifeline ended "tied" before the self-test (looking once a tick) had seen it. That was the lifeline working, too fast for the test. tether now waits 50 ticks before it crashes.
+- *Proof.* Boot 6 (Tests).
+
+**3. mapflood's 10,000 cycles grew by one table (boot 2).**
+- *Evidence.* `10000 mappings of a page made and unmapped: 65508 KiB before, 65512 KiB after`.
+- *Cause.* The first cycle's mapping went to an address with no table left by the floods. Its table is kept and serves every cycle after. One table, not one a cycle: a leak would have been 10,000.
+- *Fix.* The count starts after one cycle.
+- *Proof.* Boot 3.
+
+## Tests
+
+TO BE FILLED
+
+## Testing note
+
+TO BE FILLED
