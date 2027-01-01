@@ -1119,12 +1119,15 @@ class Harness:
 
     def started(self, boot, seconds=120):
         found = boot.wait([rf"\[drivers\] {self.name}: started for ([0-9a-f]{{2}}:[0-9a-f]{{2}}\.[0-7])"], seconds,
-                          refuse=rf"\[drivers\] .*{self.name}.*not started - .*")
+                          # Only a refusal for good (a device's, "KEY (IDS): NAME
+                          # not started - ..."); "NAME: not started - ..." is
+                          # tried again after the backoff (the code review).
+                          refuse=rf"\[drivers\] \S+ \([^)]*\): {self.name} not started - .*")
         return found[0].group(1) if found else None
 
     def ended(self, boot, since):
         """A line that says the driver died since `since`."""
-        found = re.search(rf"^\[drivers\] {self.name} ended with code .*$|^\[drivers\] {self.name}: (given up|no answer to a ping).*$",
+        found = re.search(rf"\[drivers\] {self.name} ended with code .*$|\[drivers\] {self.name}: (given up|no answer to a ping).*$",
                           boot.text()[since:], re.M)
         return found.group(0) if found else None
 
@@ -1157,6 +1160,12 @@ class Harness:
             ok = bool(counts) and counts["unanswered"] == 0 and counts["sent"] == count and not died
             if ok and lie == "gone":
                 ok = counts["ok"] == 0
+            # The lie reached the driver (the code review of ddk-1: else a
+            # lie that was never told would pass): a bad index or a jump
+            # loses the request it named - answered as a lie, a hang or an
+            # error, never as OK.
+            if ok and lie in ("index", "jump"):
+                ok = counts["lied"] + counts["hung"] + counts["error"] >= 1
             self.result(f"lies-{lie}", ok, f"{counts}" + (f"; {died}" if died else ""))
         boot.type(f"ddkcheck lies {name} off")
         at = boot.mark
@@ -1174,10 +1183,10 @@ class Harness:
         if not found:
             self.result("escape", False, "the probe said nothing")
         else:
-            refused = re.search(rf"\[iommu\] refused: {re.escape(address)} ", boot.text()[boot.mark:])
+            refused = re.search(rf"\[iommu\] refused: {re.escape(address)} writing 0x100000 ", boot.text()[boot.mark:])
             if not refused:
-                boot.wait([rf"\[iommu\] refused: {re.escape(address)} "], 10)
-                refused = re.search(rf"\[iommu\] refused: {re.escape(address)} ", boot.text()[boot.mark:])
+                boot.wait([rf"\[iommu\] refused: {re.escape(address)} writing 0x100000 "], 10)
+                refused = re.search(rf"\[iommu\] refused: {re.escape(address)} writing 0x100000 ", boot.text()[boot.mark:])
             ok = found[0].group(1).startswith("none") and "told to write" in found[1].group(0) and bool(refused)
             self.result("escape", ok, f"{found[0].group(0)}; {found[1].group(0)}; "
                         + (refused.group(0).strip() if refused else "the IOMMU said nothing of its write"))

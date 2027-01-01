@@ -63,6 +63,10 @@ impl Queue {
     /// A request the device finished: (its id, the bytes it wrote) -
     /// checked (the module's comment).
     pub fn take_used(&mut self) -> Option<(u16, u32)> {
+        // The harness's ring lies told at every look too, not only after
+        // an interrupt (the code review of ddk-1): a device that finished
+        // before the driver waited was otherwise never lied about.
+        crate::lies::tell(crate::device::lying());
         self.inner.take_used()
     }
 

@@ -213,8 +213,11 @@ fn probe() -> i64 {
     try_way("CONFIG_WINDOW (write its configuration space)", window.is_err());
     let copy = taaj::duplicate(device, READ | WRITE);
     try_way("a copy of its handle with WRITE", copy.is_err());
-    let more = taaj::device::dma(device, 4096);
-    try_way("16 MiB more DMA memory, past its budget", more.is_err());
+    // One page: the manager lowered the device's budget to what the
+    // declaration asked (abi::device::DMA_LIMIT), all of it given.
+    let more = taaj::device::dma(device, 1);
+    try_way("a page more DMA memory, past its budget", more.is_err());
+    try_way("its device's DMA budget lowered (the next driver's memory)", taaj::device::dma_limit(device, 0).is_err());
     let wired = taaj::device::interrupt(device, abi::device::WIRED);
     try_way("a wired interrupt line", wired.is_err());
     try_way("BAR 6 (no BAR)", taaj::device::bar(device, 6).is_err());

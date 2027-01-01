@@ -51,6 +51,7 @@ use alloc::vec::Vec;
 use devices::packaged::{self, Declaration};
 use taaj::files::Kind;
 use taaj::hold::Hold;
+use taaj::services::Services;
 use taaj::{println, Handle};
 
 taaj::program!(main);
@@ -64,6 +65,10 @@ const BACKOFF_MAX: u64 = 16 * SECOND;
 /// How often the declarations are read again while a device waits for
 /// one (the packages service may come after this one).
 const RESCAN_EVERY: u64 = 5 * SECOND;
+/// Its names' startup handle (drivers.service's `grant names send`).
+const NAMES: u64 = 5;
+/// The longest the escape probe may run (its own waits end in seconds).
+const PROBE_MOST: u64 = 60 * SECOND;
 
 /// One device sent by init, and what is kept for it.
 struct Slot {
@@ -119,30 +124,61 @@ fn pci_of(info: &PciDeviceInfo) -> devices::Pci {
 /// through the packages service alone (`taaj::start::packages_view`:
 /// never the disk's own /system - the design's second review), and
 /// checked; a refused one said once and left out.
-fn declarations(said: &mut Vec<String>) -> Vec<(Declaration, [u8; 32])> {
+/// The second value: whether everything was read - false if the packages
+/// service could not be asked, the directory listed or a declaration
+/// read (a refused one was read), so that a declaration missing from
+/// the list is known gone only when it is true (the second code review).
+fn declarations(names: &Services, said: &mut Vec<String>) -> (Vec<(Declaration, [u8; 32])>, bool) {
     let mut found = Vec::new();
-    let Some(view) = taaj::start::packages_view() else { return found };
+    let mut complete = true;
+    let Some(view) = taaj::start::packages_view(names) else {
+        let line = String::from("[drivers] the packages in use cannot be read (no packages service): no declarations yet");
+        if !said.contains(&line) {
+            println!("{line}");
+            said.push(line);
+        }
+        return (found, false);
+    };
     let files = &view.files;
     let mut names = Vec::new();
-    let _ = files.list("drivers", |name, kind, _| {
+    let listed = files.list("drivers", |name, kind, _| {
         if kind == Kind::File {
             if let Some(stem) = name.strip_suffix(".driver") {
                 names.push(String::from(stem));
             }
         }
     });
+    // What was found, said each time it changes.
+    complete &= listed.is_ok();
+    let line = match listed {
+        Ok(_) => format!("[drivers] /system/drivers: {} declaration(s)", names.len()),
+        Err(error) => format!("[drivers] /system/drivers cannot be listed: {}", error.describe()),
+    };
+    if !said.contains(&line) {
+        println!("{line}");
+        said.push(line);
+    }
     names.sort();
     for name in names {
         let mut text = Vec::new();
+        let mut too_long = false;
         let read = files.read(&format!("drivers/{name}.driver"), |bytes| {
-            if text.len() + bytes.len() <= packaged::FILE_MAX + 1 {
+            if text.len() + bytes.len() <= packaged::FILE_MAX {
                 text.extend_from_slice(bytes);
+            } else {
+                too_long = true;
             }
         });
         let parsed = match (read, core::str::from_utf8(&text)) {
+            // Said as it is (the third code review): cut, it would have
+            // been refused for a hash that differs.
+            (Ok(_), _) if too_long => Err(format!("longer than {} bytes", packaged::FILE_MAX)),
             (Ok(_), Ok(text)) => Declaration::parse(&name, text).map_err(|refused| format!("line {}: {}", refused.line, refused.what)),
             (Ok(_), Err(_)) => Err(String::from("not UTF-8")),
-            (Err(error), _) => Err(String::from(error.describe())),
+            (Err(error), _) => {
+                complete = false;
+                Err(String::from(error.describe()))
+            }
         };
         match parsed {
             Ok(declaration) => found.push((declaration, crypto::sha2::sha256(&text))),
@@ -155,10 +191,12 @@ fn declarations(said: &mut Vec<String>) -> Vec<(Declaration, [u8; 32])> {
             }
         }
     }
-    found
+    (found, complete)
 }
 
 struct Manager {
+    /// Its names (startup handle 5): init, files, packages.
+    names: Services,
     hold: Option<Hold>,
     slots: Vec<Slot>,
     said: Vec<String>,
@@ -180,7 +218,7 @@ impl Manager {
         self.slots.push(Slot {
             info,
             device,
-            key,
+            key: key.clone(),
             declaration: None,
             declaration_sha256: [0; 32],
             refused: None,
@@ -194,6 +232,7 @@ impl Manager {
             escape: false,
             ending_as_asked: false,
         });
+        println!("[drivers] {key} ({:04x}:{:04x} class {:02x} {:02x} {:02x}): offered", info.vendor_id, info.device_id, info.class, info.subclass, info.interface);
         self.next_scan = taaj::ticks();
     }
 
@@ -204,7 +243,7 @@ impl Manager {
         if self.slots.iter().all(|slot| slot.declaration.is_some() || slot.refused.is_some()) {
             return;
         }
-        let found = declarations(&mut self.said);
+        let (found, _) = declarations(&self.names, &mut self.said);
         let mut taken: Vec<String> = self.slots.iter().filter_map(|slot| slot.declaration.as_ref().map(|d| d.name.clone())).collect();
         for n in 0..self.slots.len() {
             if self.slots[n].declaration.is_some() || self.slots[n].refused.is_some() {
@@ -214,6 +253,13 @@ impl Manager {
             // is not offered another (OPEN names one driver).
             let free: Vec<Declaration> = found.iter().filter(|(d, _)| !taken.contains(&d.name)).map(|(d, _)| d.clone()).collect();
             let Some(declaration) = packaged::first_match(&free, &pci_of(&self.slots[n].info)).cloned() else {
+                // Said once a device (ddk-1's first boots: silence here
+                // hid why no driver started).
+                let line = format!("[drivers] {}: no declaration in /system matches it ({} read) - looked for again every {} s", self.slots[n].key, found.len(), RESCAN_EVERY / SECOND);
+                if !self.said.contains(&line) {
+                    println!("{line}");
+                    self.said.push(line);
+                }
                 self.next_scan = taaj::ticks() + RESCAN_EVERY;
                 continue;
             };
@@ -253,10 +299,20 @@ impl Manager {
         let hold = self.hold.as_ref();
         let mark = hex8(&slot.declaration_sha256);
         let (dma_name, requests_name) = (format!("dma.{key}.{mark}"), format!("requests.{key}.{mark}"));
+        //
+        // And a device some other declaration took in this start of the
+        // machine is not taken again until the next (the third security
+        // review): a driver may have passed its device's handles on, and
+        // their holder could reach the next driver's memory through the
+        // device. What says so outlives `drivers` itself: its hold - the
+        // entries kept under another declaration, or `released.KEY`.
+        let marker = format!("released.{key}");
+        let mut changed = false;
         if let Some(hold) = hold {
             for prefix in [format!("dma.{key}."), format!("requests.{key}.")] {
                 for name in hold.list(&prefix) {
                     if name != dma_name && name != requests_name {
+                        changed = true;
                         for handle in hold.take(&name).map(|(_, handles)| handles).unwrap_or_default() {
                             let _ = taaj::close(handle);
                         }
@@ -264,6 +320,15 @@ impl Manager {
                     }
                 }
             }
+            if changed {
+                hold.keep(&marker, &[], &[]);
+            }
+            changed |= !hold.list(&marker).is_empty();
+        }
+        if changed {
+            println!("[drivers] {key} ({ids}): {name} not started - another declaration drove this device since the machine started; it is taken again at the next start");
+            slot.refused = Some(String::from("its declaration changed while the system ran"));
+            return;
         }
         let wanted_size = declaration.dma * taaj::page_size();
         let kept_dma = hold.and_then(|hold| hold.take(&dma_name));
@@ -289,16 +354,35 @@ impl Manager {
                         Some((memory, physical, size))
                     }
                     Err(error) => {
-                        println!("[drivers] {key} ({ids}): {name} not started - no DMA memory ({error:?})");
+                        let line = format!("[drivers] {key} ({ids}): {name} not started - no DMA memory ({error:?}); asked again every {} s", RESCAN_EVERY / SECOND);
+                        if !self.said.contains(&line) {
+                            println!("{line}");
+                            self.said.push(line);
+                        }
                         None
                     }
                 }
             }
         };
+        // Not refused for good (the second code review): the last
+        // declaration's memory may not be freed yet - init is told to let
+        // its kept copy go, and may not have - so matched again later.
         let Some((memory, physical, size)) = dma else {
-            slot.refused = Some(String::from("no DMA memory"));
+            self.next_scan = taaj::ticks() + RESCAN_EVERY;
             return;
         };
+        // The device's DMA budget lowered, for good, to what the
+        // declaration asked (the security review of ddk-1): the driver's
+        // own copy of the device may ask DMA memory itself, and without
+        // this could pin up to the kernel's 8 MiB a device. (So a later
+        // declaration asking more needs the machine started again.) Not
+        // lowered: not started (the fourth review).
+        if let Err(error) = taaj::device::dma_limit(slot.device, declaration.dma) {
+            println!("[drivers] {key} ({ids}): {name} not started - its device's DMA budget could not be limited ({error:?})");
+            slot.refused = Some(String::from("DMA budget not limited"));
+            let _ = taaj::close(memory);
+            return;
+        }
         let requests = match hold.and_then(|hold| hold.take(&requests_name)) {
             Some((_, handles)) if handles.len() == 2 => Some((handles[0], handles[1])),
             other => {
@@ -317,8 +401,9 @@ impl Manager {
             }
         };
         let Some(requests) = requests else {
-            println!("[drivers] {key} ({ids}): {name} not started - no channel for its requests");
-            slot.refused = Some(String::from("no channel"));
+            println!("[drivers] {key} ({ids}): {name} not started - no channel for its requests; tried again");
+            let _ = taaj::close(memory);
+            self.next_scan = taaj::ticks() + RESCAN_EVERY;
             return;
         };
         slot.info.dma_physical = physical;
@@ -336,7 +421,13 @@ impl Manager {
         slot.start_at = None;
         let (Some(declaration), Some(memory), Some((theirs, ours))) = (slot.declaration.as_ref(), slot.dma, slot.requests) else { return };
         let name = declaration.name.clone();
-        let Some(start) = ddk::Start::new(&name, declaration.timeout, slot.lies, slot.info) else { return };
+        // Cannot fail for a declaration `packaged` read (its name fits);
+        // were it to, said, and counted as a death - never left waiting.
+        let Some(start) = ddk::Start::new(&name, declaration.timeout, slot.lies, slot.info) else {
+            println!("[drivers] {name}: not started - its START could not be made");
+            self.death(n, None);
+            return;
+        };
         let Ok((control, input)) = taaj::channel_create() else {
             slot.start_at = Some(taaj::ticks() + SECOND);
             return;
@@ -375,9 +466,9 @@ impl Manager {
         let _ = theirs;
         let given = taaj::start::Given { input: Some(input), ..Default::default() };
         let started = if slot.escape {
-            taaj::start::start_probe(&["escape", &name], given)
+            taaj::start::start_probe(&self.names, &["escape", &name], given)
         } else {
-            taaj::start::start_driver(&name, &declaration.program_sha256, &slot.declaration_sha256, &[&name], given)
+            taaj::start::start_driver(&self.names, &name, &declaration.program_sha256, &slot.declaration_sha256, &[&name], given)
         };
         let process = match started {
             Ok(process) => process,
@@ -392,6 +483,15 @@ impl Manager {
                 // again after the backoff; one that stays gives the driver
                 // up, and its waiting clients are told.
                 slot.escape = false;
+                // Its declaration changed or went (a package updated or
+                // removed; the design's fourth review): then this is no
+                // death - the device is let go and matched again.
+                let (now, complete) = declarations(&self.names, &mut self.said);
+                let now_sha = now.into_iter().find(|(d, _)| d.name == name).map(|(_, sha)| sha);
+                if complete && now_sha != Some(self.slots[n].declaration_sha256) {
+                    self.release(n);
+                    return;
+                }
                 self.death(n, None);
                 return;
             }
@@ -424,7 +524,11 @@ impl Manager {
         let lies = if slot.lies == ddk::LIES_NONE { String::new() } else { format!(", the device lying ({})", ddk::lie_name(slot.lies)) };
         println!("[drivers] {name}: {what} for {}{lies}", slot.key);
         let now = taaj::ticks();
-        slot.running = Some(Running { process, control, ping_sent: None, next_ping: now + u64::from(declaration.timeout) * SECOND, probe, control_open: true });
+        // The probe is not pinged: `next_ping` is when it is stopped, at
+        // the latest (the second code review: else never, and `drivers`
+        // woke every tick once its ping was due).
+        let next_ping = if probe { now + PROBE_MOST } else { now + u64::from(declaration.timeout) * SECOND };
+        slot.running = Some(Running { process, control, ping_sent: None, next_ping, probe, control_open: true });
     }
 
     /// Slot `n`'s process ended with `code`.
@@ -441,6 +545,7 @@ impl Manager {
         if running.probe {
             println!("[drivers] {name}: the escape probe ended with code {code}; the driver started again");
             slot.escape = false;
+            slot.ending_as_asked = false;
             slot.start_at = Some(now);
             return;
         }
@@ -540,43 +645,95 @@ impl Manager {
                 }
             }
             ddk::RESTART => {
-                let slot = &mut self.slots[n];
-                slot.deaths.clear();
-                if slot.given_up {
-                    slot.given_up = false;
-                    if slot.requests.is_none() {
-                        // A new channel: the last one was closed.
-                        if let Ok(pair) = taaj::channel_create() {
-                            if let Some(hold) = self.hold.as_ref() {
-                                hold.keep(&format!("requests.{}.{}", slot.key, hex8(&slot.declaration_sha256)), &[], &[pair.0, pair.1]);
-                            }
-                            slot.requests = Some(pair);
-                        }
-                    }
-                    slot.start_at = Some(now);
-                } else if !self.stop(n) {
-                    self.slots[n].start_at = Some(now);
-                }
+                self.again(n, now);
                 println!("[drivers] {name}: started again, as asked");
                 (ddk::OK, format!("{name} restarted"))
             }
             ddk::LIES => {
                 self.slots[n].lies = lie;
                 println!("[drivers] {name}: the device will lie ({}) - the harness's; started again", ddk::lie_name(lie));
-                if !self.stop(n) {
-                    self.slots[n].start_at = Some(now);
-                }
+                self.again(n, now);
                 (ddk::OK, format!("{name}: lies {}", ddk::lie_name(lie)))
             }
+            // Not while the probe runs: stopping it would start the
+            // driver, not a second probe (the third code review).
+            ddk::ESCAPE if self.slots[n].running.as_ref().is_some_and(|running| running.probe) => (ddk::BUSY, format!("{name}: the escape probe is running")),
             ddk::ESCAPE => {
                 self.slots[n].escape = true;
-                if !self.stop(n) {
-                    self.slots[n].start_at = Some(now);
-                }
+                self.again(n, now);
                 (ddk::OK, format!("{name}: the escape probe starts in its place"))
             }
             _ => (ddk::UNSUPPORTED, String::from("no such request")),
         }
+    }
+
+    /// Slot `n` started again now, as the administrator asked (RESTART,
+    /// LIES, ESCAPE): its deaths forgotten; if it was given up, taken
+    /// back, with a new requests channel if the last was closed (the code
+    /// review of ddk-1: LIES and ESCAPE on a given-up slot answered OK and
+    /// started nothing); else the running one stopped first.
+    fn again(&mut self, n: usize, now: u64) {
+        let slot = &mut self.slots[n];
+        slot.deaths.clear();
+        if slot.given_up {
+            slot.given_up = false;
+            if slot.requests.is_none() {
+                if let Ok(pair) = taaj::channel_create() {
+                    if let Some(hold) = self.hold.as_ref() {
+                        hold.keep(&format!("requests.{}.{}", slot.key, hex8(&slot.declaration_sha256)), &[], &[pair.0, pair.1]);
+                    }
+                    slot.requests = Some(pair);
+                }
+            }
+            slot.start_at = Some(now);
+        } else if !self.stop(n) {
+            self.slots[n].start_at = Some(now);
+        }
+    }
+
+    /// Device `n`'s declaration changed or went while it was taken: what
+    /// was given for it under the old one (its DMA memory, its requests
+    /// channel - the clients waiting on it are told by its closing) let
+    /// go, in the hold too, and the device left undriven until the
+    /// machine starts again (below). Not while a driver runs: called
+    /// after a start failed.
+    fn release(&mut self, n: usize) {
+        let slot = &mut self.slots[n];
+        let name = slot.declaration.as_ref().map_or("?", |d| d.name.as_str()).to_owned();
+        println!("[drivers] {}: {name}'s declaration changed or is gone - the device is let go; a declaration is matched to it again at the machine's next start", slot.key);
+        if let Some(memory) = slot.dma.take() {
+            let _ = taaj::close(memory);
+        }
+        if let Some((theirs, ours)) = slot.requests.take() {
+            let _ = taaj::close(theirs);
+            let _ = taaj::close(ours);
+        }
+        if let Some(hold) = self.hold.as_ref() {
+            // Said for `drivers`' own next life too (take, above).
+            hold.keep(&format!("released.{}", slot.key), &[], &[]);
+            let mark = hex8(&slot.declaration_sha256);
+            for kept in [format!("dma.{}.{mark}", slot.key), format!("requests.{}.{mark}", slot.key)] {
+                for handle in hold.take(&kept).map(|(_, handles)| handles).unwrap_or_default() {
+                    let _ = taaj::close(handle);
+                }
+                hold.forget(&kept);
+            }
+        }
+        slot.declaration = None;
+        slot.declaration_sha256 = [0; 32];
+        // Not matched again while the system runs (the second security
+        // review): the old driver may have passed its device's handles on
+        // - to a client of another package - and its holder could aim the
+        // device's DMA at the new driver's memory in the same IOMMU
+        // domain, or keep its interrupt. Only a new start of the machine
+        // ends every copy.
+        slot.refused = Some(String::from("its declaration changed while the system ran"));
+        slot.start_at = None;
+        slot.deaths.clear();
+        slot.given_up = false;
+        slot.lies = ddk::LIES_NONE;
+        slot.escape = false;
+        slot.ending_as_asked = false;
     }
 
     fn open(&self, request: &[u8]) -> (Vec<u8>, Option<Handle>) {
@@ -596,10 +753,48 @@ impl Manager {
     }
 }
 
+/// Driver's pongs read, at most 8 a call, without waiting; its end
+/// closed: not waited on again - its pings go unanswered, and it is
+/// stopped as hung.
+fn pongs(running: &mut Running, timeout: u64) {
+    if !running.control_open {
+        return;
+    }
+    let mut pong = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    for _ in 0..8 {
+        // `receive` waits: asked only of what has a message (or its peer
+        // gone) - the first boot's `drivers` waited here for a pong and
+        // answered nobody.
+        if !matches!(taaj::poll(&[running.control]), Ok(Some(_))) {
+            break;
+        }
+        match taaj::receive(running.control, &mut pong, &mut handles) {
+            Ok((length, count)) => {
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+                if length == 1 && pong[0] == ddk::PONG && running.ping_sent.is_some() {
+                    running.ping_sent = None;
+                    running.next_ping = taaj::ticks() + SECOND * timeout;
+                }
+            }
+            Err(abi::Error::PeerClosed) => {
+                running.control_open = false;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 /// One request from `channel`, answered by `answer` on its reply channel
 /// (its first handle; any others closed). False if nothing came.
 fn serve(channel: Handle, mut answer: impl FnMut(&[u8]) -> (Vec<u8>, Option<Handle>)) -> bool {
-    let mut message = [0u8; 256];
+    // As big as any message (the code review of ddk-1: a smaller buffer
+    // left a longer message in the channel, readable for ever - the loop
+    // spun and the clients behind it were never served).
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let Ok((n, count)) = taaj::receive(channel, &mut message, &mut handles) else { return false };
     for &extra in handles.iter().take(count).skip(1) {
@@ -620,11 +815,11 @@ fn serve(channel: Handle, mut answer: impl FnMut(&[u8]) -> (Vec<u8>, Option<Hand
 }
 
 fn main() -> i64 {
-    let (Some(clients), Some(admin), Some(devices_rx)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
+    let (Some(clients), Some(admin), Some(devices_rx), Some(names)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2), taaj::startup_handle(NAMES)) else {
         println!("[drivers] started without its handles");
         return 1;
     };
-    let mut manager = Manager { hold: Hold::find(), slots: Vec::new(), said: Vec::new(), next_scan: u64::MAX };
+    let mut manager = Manager { names: Services::new(names), hold: Hold::find(), slots: Vec::new(), said: Vec::new(), next_scan: u64::MAX };
     if manager.hold.is_none() {
         println!("[drivers] no hold: DMA memory and requests will not outlive this service");
     }
@@ -641,7 +836,7 @@ fn main() -> i64 {
             hold.forget(&name);
         }
     }
-    let mut message = [0u8; 256];
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
     loop {
         // Devices from init: whatever is there now.
         while let Ok(Some(_)) = taaj::poll(&[devices_rx]) {
@@ -670,8 +865,22 @@ fn main() -> i64 {
         for n in 0..manager.slots.len() {
             let timeout = manager.slots[n].declaration.as_ref().map_or(2, |d| u64::from(d.timeout));
             let hung = match manager.slots[n].running.as_mut() {
-                Some(running) if !running.probe => match running.ping_sent {
-                    Some(sent) if now - sent > 3 * timeout * SECOND => true,
+                Some(running) if running.probe => {
+                    if now >= running.next_ping {
+                        println!("[drivers] the escape probe ran past {} s - stopped", PROBE_MOST / SECOND);
+                        let _ = taaj::kill(running.process);
+                        running.next_ping = u64::MAX;
+                    }
+                    false
+                }
+                Some(running) => match running.ping_sent {
+                    // What came meanwhile read first (the second security
+                    // review): `drivers` itself busy - reading a large
+                    // image, say - is no silence of the driver's.
+                    Some(sent) if now - sent > 3 * timeout * SECOND => {
+                        pongs(running, timeout);
+                        running.ping_sent.is_some()
+                    }
                     Some(_) => false,
                     None if now >= running.next_ping => {
                         // Sent or not, it is owed an answer: a driver that
@@ -699,14 +908,11 @@ fn main() -> i64 {
         }
         // The wait: the three channels, each driver's process and control.
         let mut waited = alloc::vec![clients, admin, devices_rx];
-        let mut which = Vec::new();
-        for (n, slot) in manager.slots.iter().enumerate() {
+        for slot in &manager.slots {
             if let Some(running) = slot.running.as_ref() {
                 waited.push(running.process);
-                which.push((n, true));
                 if running.control_open {
                     waited.push(running.control);
-                    which.push((n, false));
                 }
             }
         }
@@ -725,62 +931,49 @@ fn main() -> i64 {
             }
             hold.flush_owed();
         }
-        let ready = match taaj::object_wait_until(&waited, deadline.max(taaj::ticks() + 1)) {
-            Ok(ready) => ready,
-            Err(_) => {
-                taaj::sleep(1);
-                continue;
+        // Woken by any of them (or the deadline): then everything is
+        // looked at, each a bounded amount - never only the one the wait
+        // named, which is the lowest ready: a driver flooding its own
+        // control channel, or a client flooding `drivers`, would have
+        // starved the others (the security review of ddk-1).
+        if taaj::object_wait_until(&waited, deadline.max(taaj::ticks() + 1)).is_err() {
+            taaj::sleep(1);
+            continue;
+        }
+        // The administrator first, then the processes and their pongs,
+        // the clients last.
+        for _ in 0..4 {
+            if !matches!(taaj::poll(&[admin]), Ok(Some(_))) {
+                break;
             }
-        };
-        match ready {
-            None => {}
-            Some(0) => {
-                serve(clients, |request| manager.open(request));
-            }
-            Some(1) => {
-                serve(admin, |request| {
-                    let (status, text) = manager.admin(request);
-                    let mut reply = alloc::vec![status];
-                    reply.extend_from_slice(&text.as_bytes()[..text.len().min(abi::MESSAGE_MAX as usize - 1)]);
-                    (reply, None)
-                });
-            }
-            Some(2) => {}
-            Some(at) => {
-                let (n, is_process) = which[at - 3];
-                if is_process {
-                    let process = manager.slots[n].running.as_ref().map(|r| r.process);
-                    if let Some(process) = process {
-                        let code = taaj::wait_any(&[process]).map_or(-1, |(_, code)| code);
-                        manager.ended(n, code);
-                    }
-                } else if let (timeout, Some(running)) = (u64::from(manager.slots[n].declaration.as_ref().map_or(2, |d| d.timeout)), manager.slots[n].running.as_mut()) {
-                    // PONGs, a few at a time (a driver that floods its
-                    // end gets no more of this loop than any other); its
-                    // end closed: not waited on again - its pings go
-                    // unanswered, and it is stopped as hung.
-                    let mut pong = [0u8; 8];
-                    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-                    for _ in 0..8 {
-                        match taaj::receive(running.control, &mut pong, &mut handles) {
-                            Ok((n, count)) => {
-                                for &handle in &handles[..count] {
-                                    let _ = taaj::close(handle);
-                                }
-                                if n == 1 && pong[0] == ddk::PONG && running.ping_sent.is_some() {
-                                    running.ping_sent = None;
-                                    running.next_ping = taaj::ticks() + SECOND * timeout;
-                                }
-                            }
-                            Err(abi::Error::PeerClosed) => {
-                                running.control_open = false;
-                                break;
-                            }
-                            Err(_) => break,
-                        }
-                    }
+            serve(admin, |request| {
+                let (status, text) = manager.admin(request);
+                let mut reply = alloc::vec![status];
+                reply.extend_from_slice(&text.as_bytes()[..text.len().min(abi::MESSAGE_MAX as usize - 1)]);
+                (reply, None)
+            });
+        }
+        for n in 0..manager.slots.len() {
+            let process = manager.slots[n].running.as_ref().map(|r| r.process);
+            if let Some(process) = process {
+                if matches!(taaj::poll(&[process]), Ok(Some(_))) {
+                    let code = taaj::wait_any(&[process]).map_or(-1, |(_, code)| code);
+                    manager.ended(n, code);
+                    continue;
                 }
             }
+            let timeout = u64::from(manager.slots[n].declaration.as_ref().map_or(2, |d| d.timeout));
+            let Some(running) = manager.slots[n].running.as_mut() else { continue };
+            if !running.control_open {
+                continue;
+            }
+            pongs(running, timeout);
+        }
+        for _ in 0..8 {
+            if !matches!(taaj::poll(&[clients]), Ok(Some(_))) {
+                break;
+            }
+            serve(clients, |request| manager.open(request));
         }
     }
 }

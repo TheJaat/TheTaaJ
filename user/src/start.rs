@@ -344,9 +344,12 @@ impl Drop for PackagesView {
     }
 }
 
-/// `PackagesView`, if this program was given "packages".
-pub fn packages_view() -> Option<PackagesView> {
-    let channel = crate::services().and_then(|services| services.lookup("packages").ok())?;
+/// `PackagesView`, if `names` give "packages". The names are passed, not
+/// `crate::services()`: a service's are a startup handle its file grants
+/// (`grant names send`), which `services()` does not read (ddk-1's first
+/// boot: `drivers` found no packages service, ever).
+pub fn packages_view(names: &crate::services::Services) -> Option<PackagesView> {
+    let channel = names.lookup("packages").ok()?;
     Some(PackagesView { files: Files::confined(channel), channel })
 }
 
@@ -355,27 +358,38 @@ pub fn packages_view() -> Option<PackagesView> {
 /// in a driver's place when `drivers.admin` asks - an administrator's
 /// request). By that path on the disk's own files, the system's program:
 /// not by name (which looks in the root first), not a package's.
-pub fn start_probe(arguments: &[&str], given: Given) -> Result<Handle, String> {
+pub fn start_probe(names: &crate::services::Services, arguments: &[&str], given: Given) -> Result<Handle, String> {
     let close_given = || {
         for handle in [given.output, given.input, given.error].into_iter().flatten() {
             let _ = crate::close(handle);
         }
     };
-    let (Some(init), Some(files)) = (crate::services().and_then(|_| kept(Kept::Init)), kept(Kept::Files)) else {
-        close_given();
-        return Err(String::from("not given init and the files"));
+    let (init, channel) = match (names.lookup("init"), names.lookup("files")) {
+        (Ok(init), Ok(channel)) => (init, channel),
+        (init, channel) => {
+            // The one found closed (the third code review).
+            for found in [init.ok(), channel.ok()].into_iter().flatten() {
+                let _ = crate::close(found);
+            }
+            close_given();
+            return Err(String::from("not given init and the files"));
+        }
     };
-    let files = Files::new(files);
+    let files = Files::new(channel);
     let cache = crate::sync::Mutex::new(Images::new());
     let read = crate::images::image_with(&cache, &files, "/bin/ddkcheck", false);
     cache.lock().clear();
-    match read {
+    drop(files);
+    let _ = crate::close(channel);
+    let started = match read {
         Ok((image, _)) => ask_init(init, "ddkcheck", "/bin/ddkcheck", Some(image), arguments, &[], given, None, Some(None)),
         Err(_) => {
             close_given();
             Err(String::from("/bin/ddkcheck could not be read"))
         }
-    }
+    };
+    let _ = crate::close(init);
+    started
 }
 
 /// Starts the packaged driver `name` (ddk-1, docs/design/ddk.md): the
@@ -393,7 +407,7 @@ pub fn start_probe(arguments: &[&str], given: Given) -> Result<Handle, String> {
 /// refused, never a race won. Started with no names whatever the
 /// manifest asks (`given.services` is not looked at); the handles in
 /// `given` are handed over, started or not.
-pub fn start_driver(name: &str, expected: &[u8; 32], declaration: &[u8; 32], arguments: &[&str], given: Given) -> Result<Handle, String> {
+pub fn start_driver(names: &crate::services::Services, name: &str, expected: &[u8; 32], declaration: &[u8; 32], arguments: &[&str], given: Given) -> Result<Handle, String> {
     let close_given = || {
         for handle in [given.output, given.input, given.error].into_iter().flatten() {
             let _ = crate::close(handle);
@@ -406,8 +420,9 @@ pub fn start_driver(name: &str, expected: &[u8; 32], declaration: &[u8; 32], arg
     if name.is_empty() || name.contains('/') || name == "." || name == ".." {
         return refuse(String::from("not a program's name"));
     }
-    let Some(init) = crate::services().and_then(|_| kept(Kept::Init)) else { return refuse(String::from("not given init")) };
-    let Some(view) = packages_view() else {
+    let Ok(init) = names.lookup("init") else { return refuse(String::from("not given init")) };
+    let Some(view) = packages_view(names) else {
+        let _ = crate::close(init);
         return refuse(String::from("not given the packages in use"));
     };
     let files = &view.files;
@@ -453,10 +468,12 @@ pub fn start_driver(name: &str, expected: &[u8; 32], declaration: &[u8; 32], arg
         }
     })();
     drop(view);
-    match result {
+    let started = match result {
         Ok(image) => ask_init(init, name, &format!("/system/{path}"), Some(image), arguments, &[], given, None, Some(None)),
         Err(why) => refuse(why),
-    }
+    };
+    let _ = crate::close(init);
+    started
 }
 
 /// Starts `name`, a program built into the kernel image that init starts

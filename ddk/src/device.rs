@@ -7,7 +7,7 @@ use crate::lies;
 use abi::PciDeviceInfo;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use taaj::Handle;
 
 /// TheTaaJ's runtime, the `taaj` crate: `rt::program!(main)`,
@@ -33,8 +33,61 @@ pub mod kinds {
 /// The lie the harness asked for (abi::ddk::LIES_*), for this process.
 static LIES: AtomicU8 = AtomicU8::new(ddk::LIES_NONE);
 
-fn lying() -> u8 {
-    LIES.load(Ordering::Relaxed)
+/// The manager's channel (standard input), for the pings answered while
+/// the driver waits for its device too (`Interrupt::wait`).
+static CONTROL: AtomicU64 = AtomicU64::new(0);
+
+/// Held around each look at the manager's channel and the receive after
+/// it (the third code review): a driver waiting for its interrupt on one
+/// thread and for requests on another would otherwise both see one ping,
+/// and the one that lost would wait in `receive` for the next.
+static PINGS: taaj::sync::Mutex<()> = taaj::sync::Mutex::new(());
+
+/// Answers every ping waiting on `control`, without waiting; exits the
+/// driver if the manager's end closed (it is gone, or stopping it). False
+/// if the channel cannot be read (then not to be waited on: it would be
+/// ready for ever).
+fn answer_pings(control: Handle) -> bool {
+    let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let _held = PINGS.lock();
+    loop {
+        // `receive` waits: asked only of what has a message, or whose
+        // manager is gone (the first boot: a driver waited here for a
+        // ping, and served nothing).
+        if control == 0 || !matches!(taaj::poll(&[control]), Ok(Some(_))) {
+            return true;
+        }
+        // Any message whole, its handles closed: one left in the channel
+        // would make it ready for ever.
+        match taaj::receive(control, &mut message, &mut handles) {
+            Ok((n, count)) => {
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+                if n == 1 && message[0] == ddk::PING {
+                    let _ = taaj::send(control, &[ddk::PONG], &[]);
+                }
+            }
+            Err(Error::PeerClosed) => taaj::exit(0),
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Set at the driver's first wait for requests: it has set its device
+/// up by then.
+static SERVING: AtomicBool = AtomicBool::new(false);
+
+/// The lie told now. "Gone" only once the driver serves (the code review
+/// of ddk-1): a device taken out of a running machine, not one that was
+/// never there - told from the start, the driver could not set it up,
+/// ended, and was given up before a request came.
+pub(crate) fn lying() -> u8 {
+    match LIES.load(Ordering::Relaxed) {
+        ddk::LIES_GONE if !SERVING.load(Ordering::Relaxed) => ddk::LIES_NONE,
+        lie => lie,
+    }
 }
 
 /// The device, as the manager gave it.
@@ -52,6 +105,7 @@ impl Device {
     /// start). Err says why not - the driver should say it and exit 1.
     pub fn take() -> Result<Device, &'static str> {
         let control = taaj::stdin().ok_or("no standard input: not started by drivers")?;
+        CONTROL.store(control, Ordering::Relaxed);
         let mut message = [0u8; ddk::Start::SIZE + 1];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let deadline = taaj::ticks() + 5 * abi::TICKS_PER_SECOND;
@@ -265,31 +319,62 @@ impl Interrupt {
     pub fn wait(&self, deadline: u64) -> Waited {
         match lying() {
             ddk::LIES_STORM => {
+                let _ = answer_pings(CONTROL.load(Ordering::Relaxed));
                 if let Ok(Some(_)) = taaj::poll(&[self.handle]) {
                     let _ = taaj::interrupt_wait(self.handle);
                 }
                 if STORM_COUNT.fetch_add(1, Ordering::Relaxed) % STORM_BURST == STORM_BURST - 1 {
                     taaj::sleep(1);
                 }
+                // Its deadline still kept (the code review of ddk-1): a
+                // driver waiting out a silent device must see it pass.
+                if taaj::ticks() >= deadline {
+                    return Waited::TimedOut;
+                }
                 return Waited::Fired;
             }
             ddk::LIES_GONE => {
                 // A device taken out raises nothing.
-                let now = taaj::ticks();
-                if deadline > now {
-                    taaj::sleep(deadline - now);
+                // Pings still answered meanwhile.
+                let mut control = CONTROL.load(Ordering::Relaxed);
+                loop {
+                    if !answer_pings(control) {
+                        control = 0;
+                    }
+                    let now = taaj::ticks();
+                    if now >= deadline {
+                        return Waited::TimedOut;
+                    }
+                    if control == 0 {
+                        taaj::sleep(deadline - now);
+                        return Waited::TimedOut;
+                    }
+                    if !matches!(taaj::object_wait_until(&[control], deadline), Ok(Some(_))) {
+                        return Waited::TimedOut;
+                    }
                 }
-                return Waited::TimedOut;
             }
             _ => {}
         }
-        match taaj::object_wait_until(&[self.handle], deadline) {
-            Ok(Some(_)) => {
-                let _ = taaj::interrupt_wait(self.handle);
-                lies::tell(lying());
-                Waited::Fired
+        // The manager's pings answered while the device is waited for
+        // (ddk-1's first full harness run: a driver waiting out a hung
+        // device, request after request, answered none for 3 s and was
+        // stopped as hung).
+        let mut control = CONTROL.load(Ordering::Relaxed);
+        loop {
+            if !answer_pings(control) {
+                control = 0;
             }
-            _ => Waited::TimedOut,
+            let waited: &[Handle] = if control == 0 { &[self.handle] } else { &[self.handle, control] };
+            match taaj::object_wait_until(waited, deadline) {
+                Ok(Some(0)) => {
+                    let _ = taaj::interrupt_wait(self.handle);
+                    lies::tell(lying());
+                    return Waited::Fired;
+                }
+                Ok(Some(_)) => continue,
+                _ => return Waited::TimedOut,
+            }
         }
     }
 }
@@ -391,16 +476,28 @@ impl Requests {
     /// and its INFO asked by clients; when the manager's channel closes
     /// (it is gone for good, or stopping this driver) the driver exits.
     pub fn next(&mut self, deadline: u64) -> Option<Request> {
+        SERVING.store(true, Ordering::Relaxed);
         let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let mut control_readable = true;
         loop {
-            self.pings();
-            match taaj::object_wait_until(&[self.receive, self.control], deadline) {
+            // A manager's channel that cannot be read is not waited on:
+            // it would be ready for ever (the third security review).
+            control_readable &= answer_pings(self.control);
+            let waited: &[Handle] = if control_readable { &[self.receive, self.control] } else { &[self.receive] };
+            match taaj::object_wait_until(waited, deadline) {
                 Ok(Some(0)) => {}
                 Ok(Some(_)) => continue,
                 _ => return None,
             }
-            let Ok((n, count)) = taaj::receive(self.receive, &mut message, &mut handles) else { continue };
+            let (n, count) = match taaj::receive(self.receive, &mut message, &mut handles) {
+                Ok(received) => received,
+                // Its requests channel closed (the manager gave the
+                // driver up, or let its device go): nothing more will
+                // come - not a channel to spin on.
+                Err(Error::PeerClosed) => taaj::exit(0),
+                Err(_) => continue,
+            };
             // One handle, the reply channel; any more closed; none: it
             // cannot be answered, dropped.
             for &extra in handles.iter().take(count).skip(1) {
@@ -424,16 +521,6 @@ impl Requests {
     /// Answers the manager's pings now, without waiting: for a driver
     /// busy with one request for long. Exits if its channel closed.
     pub fn pings(&mut self) {
-        let mut message = [0u8; 8];
-        loop {
-            match taaj::receive(self.control, &mut message, &mut []) {
-                Ok((1, _)) if message[0] == ddk::PING => {
-                    let _ = taaj::send(self.control, &[ddk::PONG], &[]);
-                }
-                Ok(_) => {}
-                Err(Error::PeerClosed) => taaj::exit(0),
-                Err(_) => return,
-            }
-        }
+        let _ = answer_pings(self.control);
     }
 }

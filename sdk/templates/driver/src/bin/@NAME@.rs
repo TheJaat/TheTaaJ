@@ -76,9 +76,14 @@ fn main() -> i64 {
     let size = queue.as_ref().map_or(0, |queue| usize::from(queue.size()));
     let info = *device.info();
     println!("[@NAME@] ready: {:02x}:{:02x}.{}, a queue of {size}", info.bus, info.device, info.function);
+    // One slot per descriptor of this queue; `reset` gets the same size
+    // back (the same device, the same room) - a driver whose queues may
+    // change size on a restart must size this again there.
     let mut driver = Driver { device, pci, queue, interrupt, pending: vec![None; size], tried_at: 0 };
     loop {
-        let Some(request) = requests.next(u64::MAX) else { continue };
+        // None with no deadline: the wait itself failed - not a loop to
+        // spin in; the manager starts a new copy.
+        let Some(request) = requests.next(u64::MAX) else { return 1 };
         let wanted = request.payload.first().copied().map_or(0, usize::from);
         if request.op != READ {
             request.reply(ddk::UNSUPPORTED, &[]);
@@ -110,6 +115,10 @@ impl Driver {
         queue.notify();
         let deadline = ticks() + self.device.timeout();
         loop {
+            // Never past the deadline, however often the interrupt fires.
+            if ticks() >= deadline {
+                return Err(ddk::DEVICE_HUNG);
+            }
             let taken = queue.take_used();
             if let Some((used, written)) = taken {
                 let Some(asked) = self.pending[used as usize].take() else { continue };

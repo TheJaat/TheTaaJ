@@ -112,7 +112,7 @@ for case in starts lies-index lies-length lies-jump lies-storm lies-gone replug 
 done
 grep -q "^FAIL lies-index:" "$BAD" || fail "the broken variant was not failed at lies-index ($BAD)"
 grep -q "^PASS starts:" "$BAD" || fail "the broken variant did not even start ($BAD): not the bug the test means"
-grep -aq '^\[drivers\] vrng ended with code' "$SCRATCH/vbad/target/taaj/test/boot1.log" || fail "the broken variant did not die at the lie"
+grep -aq '\[drivers\] vrng ended with code' "$SCRATCH/vbad/target/taaj/test/boot1.log" || fail "the broken variant did not die at the lie"
 grep -aq 'panicked\|panic' "$SCRATCH/vbad/target/taaj/test/boot1.log" || echo "ddk-test: (no panic line seen in the log)"
 rm -rf "$SCRATCH"
 echo "ddk-test: passed - the template driver made, built, signed and passed the harness outside the tree; the broken variant failed at lies-index"

@@ -273,10 +273,11 @@ mod tests {
         assert_eq!(declaration.program_sha256[0], 0x3b);
         assert_eq!(declaration.program_sha256[31], 0x01);
         assert_eq!((declaration.dma, declaration.timeout, declaration.test.as_slice()), (4, 1, &[0x10u8, 0x20][..]));
-        // QEMU's virtio-rng-pci, modern: class ff 00 00 ("other").
-        assert!(declaration.matches(&pci(0x1af4, 0x1044, (0xff, 0x00, 0x00))));
-        assert!(!declaration.matches(&pci(0x1af4, 0x1005, (0xff, 0x00, 0x00))));
-        assert!(!declaration.matches(&pci(0x1af5, 0x1044, (0xff, 0x00, 0x00))));
+        // QEMU's virtio-rng-pci, modern: class 00 ff 00 (PCI_CLASS_OTHERS,
+        // 0x00ff - as its boot log says it, `class 00.ff.00`).
+        assert!(declaration.matches(&pci(0x1af4, 0x1044, (0x00, 0xff, 0x00))));
+        assert!(!declaration.matches(&pci(0x1af4, 0x1005, (0x00, 0xff, 0x00))));
+        assert!(!declaration.matches(&pci(0x1af5, 0x1044, (0x00, 0xff, 0x00))));
         // The same ids on a class that is the system's: never.
         assert!(!declaration.matches(&pci(0x1af4, 0x1044, (0x01, 0x00, 0x00))));
     }

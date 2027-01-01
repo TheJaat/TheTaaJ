@@ -214,6 +214,12 @@ pub fn confined(handle: Handle) -> u64 {
     device(handle, op::CONFINED, 0, 0).unwrap_or(0)
 }
 
+/// Lowers the device's DMA budget to `pages`, for every holder, for good
+/// (ddk-1, abi::device::DMA_LIMIT): never raises it.
+pub fn dma_limit(handle: Handle, pages: u64) -> Result<(), Error> {
+    device(handle, op::DMA_LIMIT, pages, 0).map(|_| ())
+}
+
 /// Whether the device's DMA sees the CPUs' caches (K164). If not, its
 /// driver makes its DMA memory agree with them around each transfer
 /// (`dma_sync`, or `sync_through` and `sync_physical`). A kernel that
