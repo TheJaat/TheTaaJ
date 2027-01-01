@@ -72,10 +72,16 @@ const NAME_MAX: usize = 32;
 /// reads.
 macro_rules! log {
     ($($arg:tt)*) => {{
-        let mut line = Buffer::<200>::new();
+        // 400: a failure's text is ~250 bytes. One cut short still ends its
+        // line (installer-gui64-test: a cut failure ran into the next
+        // line, with no newline).
+        let mut line = Buffer::<400>::new();
         let _ = write!(line, "[installer] ");
         let _ = writeln!(line, $($arg)*);
         let _ = taaj::debug_write(line.as_bytes());
+        if !line.as_bytes().ends_with(b"\n") {
+            let _ = taaj::debug_write(b"...\n");
+        }
     }};
 }
 
@@ -780,12 +786,20 @@ impl Installer {
             Step::Installing => &[],
             Step::Done | Step::Failed => &[(Action::Close, b"Close")],
         };
+        // Each at least 96 wide with room round its label - or, when that
+        // is wider than the window (the plain warning's four buttons were
+        // cut at the right edge in installer-gui64-test's screenshot),
+        // each just its label and a little room.
+        let roomy = |label: &[u8]| (text_width(label) + 32).max(96);
+        let tight = |label: &[u8]| text_width(label) + 16;
+        let wide: u32 = actions.iter().map(|&(_, label)| roomy(label) + 12).sum();
+        let (width_of, gap): (&dyn Fn(&[u8]) -> u32, i32) = if wide <= rows[3].width + 12 { (&roomy, 12) } else { (&tight, 8) };
         let mut x = rows[3].x;
         for &(action, label) in actions {
-            let width = (text_width(label) + 32).max(96);
+            let width = width_of(label);
             buttons.push((widgets.len(), action));
             widgets.push(Widget::Button(Button::new(Rect::new(x, rows[3].y, width, rows[3].height), label)));
-            x += width as i32 + 12;
+            x += width as i32 + gap;
         }
         let mut form = Form::new(widgets);
         // The focus where the step is used: the list, the field, the

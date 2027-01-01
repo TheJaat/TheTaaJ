@@ -264,13 +264,17 @@ pub struct Failure {
 
 impl Failure {
     /// What the window and the command say.
+    /// The reason ended as a sentence (a driver's or a file's error has
+    /// no full stop: "... disk write (error 1) Disk 3 now has ...", seen
+    /// in installer-gui64-test's screenshot) - and no "The installation
+    /// did not finish" in front: the window's title says it, the command
+    /// says "install: failed:".
     pub fn text(&self, number: usize) -> String {
+        let why = self.why.trim_end();
+        let stop = if why.ends_with(['.', '!', '?']) { "" } else { "." };
         match self.left {
-            Left::Untouched => alloc::format!("{} Nothing was written: disk {number} is as it was.", self.why),
-            Left::NoTable => alloc::format!(
-                "The installation did not finish: {} Disk {number} now has no partition table: it does not start and holds nothing usable. Its old contents are lost. Install again.",
-                self.why
-            ),
+            Left::Untouched => alloc::format!("{why}{stop} Nothing was written: disk {number} is as it was."),
+            Left::NoTable => alloc::format!("{why}{stop} Disk {number} now has no partition table: it does not start and holds nothing usable. Its old contents are lost. Install again."),
         }
     }
 }
