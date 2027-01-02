@@ -46,6 +46,7 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 - K276, a Linux compatibility layer: in no lane, the user's decision (U10: not for now, 2026-12-09). The user's other items of 2026-12-09 for TheJat-WSL's lanes are in their tables (`lanes-1`).
 - J90 (a shared libc): out of `libc`'s table, to `sched`'s with K216 (U9, 2026-12-09); `sched`'s session adds its row (rule 6).
 - K305 (a stateful firewall, the OS audit's finding): MaK-WSL builds it on `firewall-1` at the user's word (2027-01-01); it is Era 12's, so the `network` lane may take it into its table.
+- K311 (network settings kept across a boot, settings-net-1's Not done): MaK-WSL builds it on `net-keep-1` (2027-01-02), on settings-net-1, firewall-1 and dhcp-renew-1; Era 12's, so the `network` lane may take it into its table.
 
 ## Across lanes
 

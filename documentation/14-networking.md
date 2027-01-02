@@ -2900,6 +2900,70 @@ Host: `cd ssh && cargo test --release --features audited`: the client against a 
 - The ssh-1 journal entry in [docs/journal](../docs/journal/).
 - Chapter 16, [Security](16-security.md), for the two crypto suites and constant-time code.
 
+## Settings kept across a boot: /etc/network
+
+### The idea
+
+An address set by hand (settings-net-1's `route address N ...`, the Settings app's Network page) lives in the network service's memory. Started again, or after a boot, the machine would ask DHCP again. Since net-keep-1, an administrator can **keep** an interface's setting: it is written to `/etc/network`, one line per card, and the service applies it at every start.
+
+### An analogy
+
+A note taped inside a desk drawer, saying "this desk's phone is extension 250". A new person at the desk reads it, and does not ask the switchboard for a number. The note names the desk, not the person: a card is found by its MAC address, whatever slot it is in.
+
+### How TheTaaJ does it
+
+- **The file.** `/etc/network` holds lines like `interface 52:54:00:12:34:56 address 10.0.2.50/24 router 10.0.2.2 dns 10.0.2.3 route 10.77.0.0/16 via 10.0.2.2`. `net::kept` reads it strictly. A line that does not read (an unknown word, an address twice, a control character, more than 8 KiB) makes the whole file **damaged**. A line that reads but that no machine can have (a router off its network) is **invalid**: only that line is skipped.
+- **Written as `/etc/firewall` is.** The writer is `taaj::net::keep_interface`, used by `route` and the Settings page. It:
+  1. asks the service (KeepReady, 44) whether it has read the file;
+  2. takes the interface's setting from the service;
+  3. merges it into the file (`Kept::keep_card`);
+  4. reads the new text back with the service's parser;
+  5. writes the last good copy `/etc/network.good`, then the file, each as `/etc/network.new` renamed.
+
+  Only an administrator's session can write `/etc`, and only `net.admin` can change an address.
+- **Read at start, and when a card comes.**
+  - At start: the file, waiting at most 3 s for the file service. Damaged, its last good copy; that damaged too, nothing (every card DHCP's).
+  - Each card's line is applied at that card's addressing point. The card gets its address, router, name server and routes, and **no DHCP client at all**: a kept interface is never renewed and never asked about.
+  - A card whose line is missing or invalid asks DHCP (the invalid line is said in the log).
+  - A USB adapter plugged in later: the file is read again for it.
+  - The Wi-Fi station's line is always skipped, since one address would be taken on every network it joins.
+- **Not read yet.**
+  - If the file service did not answer, the service tries again every 10 s, and gives up after 2 minutes.
+  - Until then, address and route changes are refused (TIMED_OUT); otherwise the late read would overwrite them.
+- **A restart of the service** (K59) keeps what was live, not what the file says. Each fixed card's way is in init's hold as `manual.N`: by hand (with the setting) or DHCP's. It is checked again when taken back.
+- **Commands.**
+  - `route address N A/P [via R] [dns S] trial 0 --keep`: set at once, untried. If this cuts the machine off, it does so at every boot: the way back is a recovery start and `rm /etc/network /etc/network.good`.
+  - `route address N keep --keep`: a trial confirmed, then kept.
+  - `route address N dhcp trial 0 --keep`: the line taken away.
+  - `route address N save`: the live setting kept.
+  - `route add|del ... --keep`: routes are kept with an address by hand.
+  - `--keep` on a trial is refused.
+  - The Settings page's Keep (after the 20 s trial) keeps the setting in the file too.
+
+### Why this way
+
+| Choice | Taken | Not taken |
+|---|---|---|
+| Where | A file in `/etc`, as `/etc/firewall` | A guarded setting: a value is 256 bytes at most, and a file gives the strict parse with a last good copy |
+| Keyed by | The card's MAC | The interface number: a USB adapter's number depends on when it was plugged in |
+| Damage | The last good copy, else DHCP | No network: a typo must never cut a machine off |
+| Kept interfaces | No DHCP client | DHCP alongside: a renewal must never touch an address set by hand |
+
+### See it work
+
+`make netkeep64-test` (kernel64/scripts/netkeep-test.sh) runs five boots on one disk, wired to `netkeep-wire.py`, a router, name server and DHCP server written in Python that notes what it was asked:
+
+1. The address is kept. `netsurvive` restarts the service, and the address comes back from the hold.
+2. After a reboot the address is back by hand: `ping 10.0.2.2` is answered, `cnet resolve taaj.test` resolves through 10.0.2.3, and DHCP is never asked. The Wi-Fi station's line is skipped, and keeping its address is refused.
+3. The host damages the file and gives the last good copy an invalid line: the machine says so and takes DHCP's address. The address is kept again, then the interface goes back to DHCP.
+4. After a reboot the interface is DHCP's.
+5. A USB adapter plugged in after the start gets the line the host wrote for it.
+
+### Read more
+
+- [net-keep-1: network settings kept across a boot](../docs/journal/NNN-net-keep-1.md)
+- `docs/design/net-keep.md`
+
 ## Summary
 
 - The `net` crate is the whole protocol stack (Ethernet, ARP, IPv4, IPv6, ICMP, UDP, TCP, DHCP, DNS, NTP, HTTP parsing) with no I/O and no clock of its own, so it is tested on the host, two stacks on one simulated wire. The network service (`user/src/bin/net.rs`) is the only program that drives it.
